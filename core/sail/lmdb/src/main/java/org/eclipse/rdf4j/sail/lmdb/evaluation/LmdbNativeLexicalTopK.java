@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.util.List;
 
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
@@ -123,7 +124,12 @@ final class LmdbNativeLexicalTopK {
 				if (!LmdbNativeDistinctRootCount.eligible(view) || view.pageCount() < 2) {
 					return null;
 				}
-				boolean iri = bySubject || view.lexicalPageCount() != view.pageCount();
+				// An overlay has no whole-plane proof. Pick a candidate order from its first term.
+				// The header pass must independently certify every unpruned range before sorting.
+				long covered = view.lexicalPageCount();
+				boolean iri = bySubject || (covered < 0
+						? ValueIds.termKind(view.keyAt(0)) == ValueIds.TERM_KIND_IRI
+						: covered != view.pageCount());
 				if (iri && expression != null && expression.lengthOrder()) {
 					return null;
 				}
@@ -139,7 +145,7 @@ final class LmdbNativeLexicalTopK {
 		try (var reader = row.source.openWorkerDictionaryReader();
 				var dependent = join == null ? null : row.source.newProbe(row.cursorCancellation())) {
 			// Only an unconditional driver can seed an order threshold without probing its join.
-			if ((join == null || iri) && !visit(view, capacity, null, null)) {
+			if ((join == null || iri || view.lexicalPageCount() < 0) && !visit(view, capacity, null, null)) {
 				return null;
 			}
 			var metrics = step.explainSortMetrics();
@@ -167,6 +173,8 @@ final class LmdbNativeLexicalTopK {
 	private boolean visit(NativeAdjacency view, int capacity, NativeSpillSort sort, NativeProbe dependent)
 			throws IOException {
 		long count = view.pageCount();
+		boolean overlay = view.lexicalPageCount() < 0;
+		int remaining = 4096;
 		for (long start = 0; start < count; start += LEXICAL_GROUP_PAGES) {
 			row.cancellation.check();
 			long end = Math.min(count, start + LEXICAL_GROUP_PAGES);
@@ -187,12 +195,29 @@ final class LmdbNativeLexicalTopK {
 					if (!pages.advance()) {
 						throw new IllegalStateException("Incomplete lexical Top-K page traversal");
 					}
-					if (iri) {
-						if (!LmdbNativeValueRunExtrema.iriBounds(view, pages, page, bounds)) {
+					boolean proven = iri ? LmdbNativeValueRunExtrema.iriBounds(view, pages, page, bounds)
+							: view.readLexicalBounds(page, bounds);
+					if (!proven) {
+						if (!overlay) {
 							return false;
 						}
-					} else if (!view.readLexicalBounds(page, bounds)) {
-						throw new IllegalStateException("Incomplete lexical Top-K bounds");
+						// Dirty slices never seed a cutoff or inherit an adjacent page's evidence.
+						// Bound the validation pass and decline mixed or incompatible orders.
+						if (sort == null) {
+							if (pages.rowCount() > remaining) {
+								return false;
+							}
+							remaining -= pages.rowCount();
+							for (int i = 0; i < pages.rowCount(); i++) {
+								row.cancellation.check();
+								if (label(pages.rowAt(i)) == null) {
+									return false;
+								}
+							}
+						} else {
+							collect(pages, sort, dependent, filter == null);
+						}
+						continue;
 					}
 					int match = iri ? iriDecision(view, page) : decision(pages);
 					if (sort == null) {

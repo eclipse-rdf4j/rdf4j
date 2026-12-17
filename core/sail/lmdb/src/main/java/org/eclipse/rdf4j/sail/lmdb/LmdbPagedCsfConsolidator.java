@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
  */
 final class LmdbPagedCsfConsolidator {
 
+	// Includes one reusable BaseSlices directory (256 triples of longs, 6 KiB) for the entire fold.
 	private static final long FIXED_WORKSPACE_BYTES = 16L << 20;
 
 	private static void checkCancellation() {
@@ -435,7 +436,11 @@ final class LmdbPagedCsfConsolidator {
 		private final int[] partitions;
 		private final int[] order;
 		private final long[] pairCounts;
-		private final LmdbAdjacencyRunCodec.RunCursor cursor = new LmdbAdjacencyRunCodec.RunCursor();
+		private final LmdbAdjacencyRunCodec.RunCursor cursor = new LmdbAdjacencyRunCodec.RunCursor(
+				LmdbPagedCsfConsolidator::checkCancellation);
+		private LmdbAdjacencyRunCodec.BaseSlices slices;
+		private ImmutablePagedQuadCsfIndex sliceSource;
+		private long sliceRef;
 		private int cursorRecord = -1;
 
 		OverlayUpdates(LatestRows rows, LmdbAdjacencyContextCatalog contexts, int[] records, int[] partitions,
@@ -504,6 +509,21 @@ final class LmdbPagedCsfConsolidator {
 					contextTarget, contextOffset);
 		}
 
+		@Override
+		public long sharedPageOrdinal(int index, ImmutablePagedQuadCsfIndex source, long sourceRef,
+				long from, int length) {
+			resolve(order[index]);
+			if (slices == null) {
+				slices = new LmdbAdjacencyRunCodec.BaseSlices();
+			}
+			if (source != sliceSource || sourceRef != sliceRef || from == 0) {
+				slices.capture(cursor, source, sourceRef);
+				sliceSource = source;
+				sliceRef = sourceRef;
+			}
+			return slices.sharedOrdinal(from, length);
+		}
+
 		private void resolve(int ordered) {
 			if (cursorRecord == ordered) {
 				return;
@@ -516,6 +536,7 @@ final class LmdbPagedCsfConsolidator {
 			}
 			LmdbAdjacencyRunCodec.resolve(generation.catalog(), handle, cursor);
 			cursorRecord = ordered;
+			sliceSource = null;
 		}
 	}
 

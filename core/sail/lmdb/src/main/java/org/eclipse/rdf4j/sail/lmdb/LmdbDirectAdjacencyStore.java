@@ -14,6 +14,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -1737,7 +1738,17 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 						prefix.planeStatistics());
 				LmdbPagedCsfConsolidator.Result result = LmdbPagedCsfConsolidator.consolidate(projection, account,
 						workspaceRegionBytes);
-				metrics.recordBaseFold(prefix.retainedBytes(), result.base().retainedBytes());
+				try {
+					rebuildSummaries(base, result.base(), prefix);
+					metrics.recordBaseFold(prefix.retainedBytes(), result);
+				} catch (RuntimeException | Error failure) {
+					try {
+						result.base().close();
+					} catch (RuntimeException | Error closeFailure) {
+						failure.addSuppressed(closeFailure);
+					}
+					throw failure;
+				}
 				logger.debug("Folded {} overlay generations / {} rows into paged CSF: {} shared shards, {} replaced, "
 						+ "{} newly allocated native bytes", result.foldedGenerationCount(), result.foldedRowCount(),
 						result.rewrite().sharedShardCount(), result.rewrite().replacedShardCount(),
@@ -1754,6 +1765,36 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				}
 				metrics.recordCompaction(Math.max(0L, System.nanoTime() - started));
 			}
+		}
+
+		private void rebuildSummaries(LmdbInMemoryAdjacencyIndex previous, LmdbInMemoryAdjacencyIndex updated,
+				LmdbAdjacencyOverlaySet prefix) {
+			if (previous.summaries() == null) {
+				return;
+			}
+			updated.beginSummaries(account);
+			var summaries = updated.summaries();
+			if (summaries == null) {
+				return;
+			}
+			// Skip dictionary admission for a lagging prefix. For a current fold, use the same bounded
+			// admission as startup to tolerate brief publication contention, then recheck under the guard.
+			// Only identity-proven pages may be retained if dictionary IDs could already have been recycled.
+			try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS, LmdbLexicalAccumulator.WORKER_BYTES + 1024);
+					var snapshot = scratch == null || valueStore == null
+							|| tripleStore.getDataRevision() != updated.baseRevision()
+									? null
+									: valueStore.tryLexicalBuildSnapshot();
+					var worker = snapshot == null || tripleStore.getDataRevision() != updated.baseRevision()
+							? null
+							: snapshot.openWorker(Thread.currentThread()::isInterrupted)) {
+				summaries.fold(updated, previous, previous.summaries(), prefix, worker);
+			} catch (IOException failure) {
+				throw new UncheckedIOException(failure);
+			}
+			logger.debug("Folded adjacency summaries shared={} copied={} rebuilt={} missing={} retainedBytes={}",
+					summaries.sharedPages, summaries.copiedPages, summaries.rebuiltPages, summaries.missingPages,
+					summaries.bytes);
 		}
 
 		/** The overlay set without its first {@code count} generations, or null when nothing remains. */

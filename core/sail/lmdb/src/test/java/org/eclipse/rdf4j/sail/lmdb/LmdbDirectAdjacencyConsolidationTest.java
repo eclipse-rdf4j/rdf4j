@@ -736,6 +736,51 @@ class LmdbDirectAdjacencyConsolidationTest {
 	}
 
 	@Test
+	void persistentFoldProvesShiftedPageRangesOnlyForTheirOriginalBase() throws Exception {
+		store.eagerFoldingForTest(false);
+		int plane = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+		int degree = 50_000;
+		commitAdds(S1, P1, 10_000, degree);
+		assertThat(store.buildNowForTest()).isTrue();
+		commitRemove(S1, P1, uri(10_000), 0, true);
+		store.pauseApplierForTest(false);
+		commitAdd(S1, P1, uri(60_001), G1, true);
+		store.pauseApplierForTest(false);
+		try (LmdbAdjacencyReadView pinned = store.acquire(tripleStore.getDataRevision())) {
+			assertThat(pinned.isExact()).isTrue();
+			var before = store.publishedStateForTest();
+			var original = before.base().csfBase();
+			long reference = original.findLocalReference(before.base().predicateCatalog().ordinalForRaw(P1), plane, S1);
+			var generation = before.overlays().generation(before.overlays().generationCount() - 1);
+			long handle = generation.find(S1, plane, P1);
+			var cursor = new LmdbAdjacencyRunCodec.RunCursor();
+			LmdbAdjacencyRunCodec.resolve(generation.catalog(), handle, cursor);
+			var slices = new LmdbAdjacencyRunCodec.BaseSlices();
+			slices.capture(cursor, original, reference);
+			assertThat(slices.sharedOrdinal(0, 1)).isNegative();
+			// This range crosses several directory leaves and follows the removal of the first pair.
+			assertThat(slices.sharedOrdinal(12_000, 11_000)).isEqualTo(11_999);
+			assertThat(slices.sharedOrdinal(45_000, 5_000)).isNegative();
+			slices.capture(cursor, original, reference + 1);
+			assertThat(slices.sharedOrdinal(12_000, 11_000)).isNegative();
+
+			store.consolidateNowForTest();
+			var after = store.publishedStateForTest();
+			assertThat(after.overlays()).isNull();
+			var replacement = after.base().csfBase();
+			assertThat(replacement).isNotSameAs(original);
+			slices.capture(cursor, replacement, reference);
+			assertThat(slices.sharedOrdinal(12_000, 11_000)).isNegative();
+			try (LmdbAdjacencyReadView current = store.acquire(tripleStore.getDataRevision())) {
+				assertThat(store.tryCount(current, S1, P1, -1, -1, true)).isEqualTo(degree);
+				assertThat(store.tryHas(current, S1, P1, uri(10_000), -1, true)).isZero();
+				assertThat(store.tryHas(current, S1, P1, uri(60_001), G1, true)).isOne();
+				assertThat(store.tryHas(pinned, S1, P1, uri(60_001), G1, true)).isOne();
+			}
+		}
+	}
+
+	@Test
 	void deltaMergeReencodesForeignPersistentSuffixAlongsideNewRows() throws Exception {
 		store.eagerFoldingForTest(false);
 		int supernodeEdges = Math.toIntExact(store.options().supernodeEdges());

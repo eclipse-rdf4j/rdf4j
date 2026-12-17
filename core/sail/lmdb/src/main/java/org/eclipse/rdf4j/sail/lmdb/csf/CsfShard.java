@@ -381,7 +381,13 @@ final class CsfShard {
 		if (pageCount == 1) {
 			return Long.compareUnsigned(row, firstRow) < 0 ? -1 : 0;
 		}
-		return floorPageRadix(row);
+		int floor = floorPageRadix(row);
+		// Composing source fragments can put a multi-row head and its continuations in one shard. The first
+		// matching lower fence then belongs to the continuation, while the head ends with the requested row.
+		if (floor > 0 && pageUniqueRows(floor) == 0 && pageFirstRow(floor) == row) {
+			return floor - 1;
+		}
+		return floor;
 	}
 
 	private int floorPageRadix(long row) {

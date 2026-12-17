@@ -99,6 +99,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		int copyPairsAt(int index, long fromOrdinal, int length, long[] neighborTarget, int neighborOffset,
 				long[] contextTarget, int contextOffset);
+
+		/**
+		 * Returns the replacement ordinal of an intact slice of this exact source row, or -1 without proof. Only the
+		 * fold's immutable directory can give this guarantee. Probes are in increasing source order.
+		 */
+		@InternalUseOnly
+		default long sharedPageOrdinal(int index, ImmutablePagedQuadCsfIndex source, long sourceRef,
+				long from, int length) {
+			return -1;
+		}
 	}
 
 	/** Diagnostics for one structurally shared rewrite. */
@@ -117,8 +127,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	private final long[] partitionRowCounts;
 	private final long[] partitionQuadCounts;
 	private final CsfShard[] shards;
-	private final long[] partitionShardRadixDescriptors;
-	private final int[] partitionShardRadixBounds;
+	private final PartitionRouting[] partitionRouting;
 	private final long[] shardFirstRowOrdinals;
 	private final long[] shardFirstQuadOrdinals;
 	private final int[] shardFirstPageIds;
@@ -140,6 +149,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	private ImmutablePagedQuadCsfIndex(int predicateCount, int[] partitionShardStarts, int[] partitionShardCounts,
 			long[] partitionRowCounts, long[] partitionQuadCounts, CsfShard[] shards,
 			MemoryReservation indexReservation) {
+		this(predicateCount, partitionShardStarts, partitionShardCounts, partitionRowCounts, partitionQuadCounts,
+				shards, indexReservation, null);
+	}
+
+	private ImmutablePagedQuadCsfIndex(int predicateCount, int[] partitionShardStarts, int[] partitionShardCounts,
+			long[] partitionRowCounts, long[] partitionQuadCounts, CsfShard[] shards,
+			MemoryReservation indexReservation, ImmutablePagedQuadCsfIndex previous) {
 		this.predicateCount = predicateCount;
 		this.partitionShardStarts = partitionShardStarts;
 		this.partitionShardCounts = partitionShardCounts;
@@ -147,9 +163,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		this.partitionQuadCounts = partitionQuadCounts;
 		this.shards = shards;
 		this.indexReservation = Objects.requireNonNull(indexReservation, "indexReservation");
-		this.partitionShardRadixDescriptors = new long[partitionShardStarts.length];
-		this.partitionShardRadixBounds = new int[CsfRadixDirectory.totalBoundsLength(partitionShardCounts)];
-		buildPartitionShardRadixDirectories();
+		this.partitionRouting = new PartitionRouting[partitionShardStarts.length];
 		this.shardFirstRowOrdinals = new long[shards.length];
 		this.shardFirstQuadOrdinals = new long[shards.length];
 		this.shardFirstPageIds = new int[shards.length];
@@ -161,6 +175,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			long quadOrdinal = 0;
 			int start = partitionShardStarts[partition];
 			int end = start + partitionShardCounts[partition];
+			if (end - start > 1) {
+				partitionRouting[partition] = routingForPartition(previous, partition, start, end - start);
+			}
 			for (int shard = start; shard < end; shard++) {
 				shardFirstRowOrdinals[shard] = rowOrdinal;
 				shardFirstQuadOrdinals[shard] = quadOrdinal;
@@ -182,8 +199,14 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		this.pageCount = Math.toIntExact(pages);
 		this.nativeBytes = nativeTotal;
 		this.usedPageBytes = usedTotal;
-		this.pageShardHints = new int[pageShardBucketCount(pageCount)];
-		this.densePageShardBuckets = buildPageShardDirectory();
+		if (previous != null && previous.pageCount == pageCount
+				&& Arrays.equals(previous.shardFirstPageIds, shardFirstPageIds)) {
+			this.pageShardHints = previous.pageShardHints;
+			this.densePageShardBuckets = previous.densePageShardBuckets;
+		} else {
+			this.pageShardHints = new int[pageShardBucketCount(pageCount)];
+			this.densePageShardBuckets = buildPageShardDirectory();
+		}
 		this.modeledJavaBytes = Math.addExact(modeledIndexBytes(predicateCount, partitionShardCounts, shards.length,
 				pageCount), modeledDensePageShardBytes());
 	}
@@ -456,7 +479,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			totalShards = Math.addExact(totalShards, fragment.shards.length);
 		}
 		PageShardDirectorySizing routing = new PageShardDirectorySizing();
-		long bounds = 0;
+		long partitionRoutingBytes = 0;
 		for (int partition = 0; partition < partitions; partition++) {
 			int count = 0;
 			boolean haveFence = false;
@@ -477,10 +500,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					haveFence = true;
 				}
 			}
-			bounds = Math.addExact(bounds, CsfRadixDirectory.boundsLength(count));
+			partitionRoutingBytes = Math.addExact(partitionRoutingBytes, routingBytes(count));
 		}
 		MemoryReservation reservation = requireReservation(
-				budget.reserve(0, modeledRootJavaBytes(predicates, bounds, totalShards, routing)));
+				budget.reserve(0, modeledRootJavaBytes(predicates, partitionRoutingBytes, totalShards, routing)));
 		CsfShard[] merged = null;
 		int retained = 0;
 		try {
@@ -514,12 +537,12 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 	}
 
-	private static long modeledRootJavaBytes(int predicates, long partitionBounds, int shards,
+	private static long modeledRootJavaBytes(int predicates, long partitionRoutingBytes, int shards,
 			PageShardDirectorySizing routing) {
 		if (routing.pageCount > (long) MAX_PAGE_ID + 1L) {
 			throw new IllegalArgumentException("CSF page count exceeds packed-handle bound: " + routing.pageCount);
 		}
-		return Math.addExact(modeledIndexBytes(predicates, partitionBounds, shards,
+		return Math.addExact(modeledIndexBytes(predicates, partitionRoutingBytes, shards,
 				Math.toIntExact(routing.pageCount)), routing.modeledDenseBytes());
 	}
 
@@ -922,6 +945,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 						for (CsfShard replacement : replacements) {
 							newShards[output++] = replacement;
 							allocatedShardCount++;
+							sharedNativeBytes = Math.addExact(sharedNativeBytes,
+									replacement.nativeBytes() - replacement.exclusiveNativeBytes());
 							allocatedNativeBytes = Math.addExact(allocatedNativeBytes,
 									replacement.exclusiveNativeBytes());
 							newRows[partition] = Math.addExact(newRows[partition], replacement.rowCount());
@@ -949,7 +974,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 						+ " planned shards");
 			}
 			ImmutablePagedQuadCsfIndex rewritten = new ImmutablePagedQuadCsfIndex(newPredicateCount, newStarts,
-					newCounts, newRows, newQuads, newShards, rootReservation);
+					newCounts, newRows, newQuads, newShards, rootReservation, this);
 			transferred = true;
 			return new RewriteResult(rewritten, sharedShardCount, replacedShardCount, allocatedShardCount,
 					allocatedNativeBytes, sharedNativeBytes);
@@ -991,64 +1016,54 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	}
 
 	private List<RewriteGroup> rewriteGroups(int partition, int updateStart, int updateEnd, RowUpdateSource updates) {
-		List<RewriteGroup> groups = new ArrayList<>();
 		int oldPartitionCount = predicateCount * PLANE_COUNT;
 		if (partition >= oldPartitionCount || partitionShardCounts[partition] == 0) {
-			if (updateStart >= 0) {
-				groups.add(new RewriteGroup(partition, -1, -1, updateStart, updateEnd));
-			}
-			return groups;
+			return updateStart < 0 ? List.of() : List.of(new RewriteGroup(partition, -1, -1, updateStart, updateEnd));
 		}
 
 		int start = partitionShardStarts[partition];
 		int end = start + partitionShardCounts[partition];
-		int shard = start;
-		while (shard < end) {
-			int from = shard;
-			long lastRow = shards[shard].lastRow();
-			shard++;
-			// A logical row is never split between independently rewritable groups. MAX_PAGES may force one row over
-			// several physical shards; overlapping row fences keep those shards in the same replacement unit.
-			while (shard < end && Long.compareUnsigned(shards[shard].firstRow(), lastRow) <= 0) {
-				if (Long.compareUnsigned(shards[shard].lastRow(), lastRow) > 0) {
-					lastRow = shards[shard].lastRow();
-				}
-				shard++;
-			}
-			groups.add(new RewriteGroup(partition, from, shard, 0, 0));
-		}
-
 		if (updateStart < 0) {
-			return groups;
+			return List.of(new RewriteGroup(partition, start, end, 0, 0));
 		}
-		int cursor = updateStart;
-		for (int i = 0; i < groups.size(); i++) {
-			RewriteGroup group = groups.get(i);
-			group.updateFrom = cursor;
-			if (i + 1 == groups.size()) {
-				cursor = updateEnd;
-			} else {
-				long nextFirstRow = shards[groups.get(i + 1).oldShardFrom].firstRow();
-				while (cursor < updateEnd
-						&& Long.compareUnsigned(updates.rowAt(cursor), nextFirstRow) < 0) {
-					cursor++;
-				}
+		List<RewriteGroup> groups = new ArrayList<>();
+		int untouched = start;
+		for (int cursor = updateStart; cursor < updateEnd;) {
+			long key = updates.rowAt(cursor);
+			int from = Math.max(start, floorShard(partition, start, end - start, key));
+			// A stitched source range can start inside the last key of the preceding shard. Include the
+			// entire connected run of overlapping fences, even for an update to another key in that shard.
+			while (from > start && shards[from - 1].lastRow() == shards[from].firstRow()) {
+				from--;
 			}
-			group.updateTo = cursor;
+			int to = from + 1;
+			while (to < end && shards[to - 1].lastRow() == shards[to].firstRow()) {
+				to++;
+			}
+			if (untouched < from) {
+				groups.add(new RewriteGroup(partition, untouched, from, 0, 0));
+			}
+			int first = cursor++;
+			while (cursor < updateEnd && (to == end
+					|| Long.compareUnsigned(updates.rowAt(cursor), shards[to].firstRow()) < 0)) {
+				cursor++;
+			}
+			groups.add(new RewriteGroup(partition, from, to, first, cursor));
+			untouched = to;
 		}
-		if (cursor != updateEnd) {
-			throw new IllegalStateException("failed to route every CSF row update in partition " + partition);
+		if (untouched < end) {
+			groups.add(new RewriteGroup(partition, untouched, end, 0, 0));
 		}
 		return groups;
 	}
 
 	private void planReplacement(RewriteGroup group, RowUpdateSource updates) {
-		if (group.oldShardCount() == 1) {
+		if (group.oldShardCount() > 0) {
 			group.pagePlan = pageRewritePlan(group, updates);
 			return;
 		}
 		try (Builder builder = sizingBuilder(1)) {
-			streamMergedRows(group, updates, builder);
+			streamMergedRows(new PageWindow(0, 0, group.updateFrom, group.updateTo), updates, builder);
 			group.fullPlan = builder.finishPlan();
 		}
 	}
@@ -1063,7 +1078,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		CsfShard[] retained = null;
 		int retainedCount = 0;
 		try (Builder builder = materializingBuilder(group.fullPlan, shardOnlyBudget)) {
-			streamMergedRows(group, updates, builder);
+			streamMergedRows(new PageWindow(0, 0, group.updateFrom, group.updateTo), updates, builder);
 			temporary = builder.finishIndex();
 			retained = temporary.shards.clone();
 			for (CsfShard shard : retained) {
@@ -1087,162 +1102,277 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	}
 
 	private PageRewritePlan pageRewritePlan(RewriteGroup group, RowUpdateSource updates) {
-		CsfShard source = shards[group.oldShardFrom];
+		KeyDomain domain = new KeyDomain(this, group.partition);
+		int first = domain.pageStart(group.oldShardFrom);
+		int end = domain.pageStart(group.oldShardTo);
 		List<PageWindow> windows = new ArrayList<>();
 		PageWindow current = null;
 		for (int update = group.updateFrom; update < group.updateTo; update++) {
-			PageWindow candidate = pageWindow(source, updates.rowAt(update), update);
-			if (current != null && candidate.fromPage <= current.toPage) {
+			PageWindow candidate = pageWindow(domain, first, end, updates.rowAt(update), update);
+			if (current != null && (candidate.fromPage < current.toPage
+					|| candidate.fromPage == current.toPage && !current.includesExtent && !candidate.includesExtent)) {
 				current.toPage = Math.max(current.toPage, candidate.toPage);
+				current.includesExtent |= candidate.includesExtent;
 				current.updateTo = update + 1;
 			} else {
 				current = candidate;
 				windows.add(current);
 			}
 		}
-		for (PageWindow window : windows) {
-			window.replacements = collectReplacementPages(source, window, updates);
-		}
-
-		List<CsfShard.PageSpec> output = new ArrayList<>(source.pageCount() + windows.size() * 2);
-		int oldPage = 0;
+		List<CsfShard.PageSpec> output = new ArrayList<>(end - first);
+		int oldPage = first;
 		for (PageWindow window : windows) {
 			for (; oldPage < window.fromPage; oldPage++) {
-				output.add(CsfShard.PageSpec.shared(source, oldPage));
+				output.add(sharedPage(oldPage));
 			}
-			for (CompactCsfPageEncoder.PageImage replacement : window.replacements) {
-				output.add(CsfShard.PageSpec.encoded(replacement));
+			int update = window.updateFrom;
+			if (window.toPage - window.fromPage > 1 && window.updateTo == update + 1
+					&& pageFirstRow(window.fromPage) == updates.rowAt(update)
+					&& isExtentContinuation(window.fromPage + 1, updates.rowAt(update))) {
+				if (!updates.tombstoneAt(update)) {
+					new ExtentRewrite(updates, update).append(window, output);
+				}
+			} else {
+				CollectingSink sink = new CollectingSink();
+				try (Builder target = new Builder(1, sink)) {
+					streamMergedRows(window, updates, target);
+					target.finishPartitions();
+				}
+				for (CompactCsfPageEncoder.PageImage image : sink.images) {
+					output.add(CsfShard.PageSpec.encoded(image));
+				}
 			}
 			oldPage = window.toPage;
 		}
-		for (; oldPage < source.pageCount(); oldPage++) {
-			output.add(CsfShard.PageSpec.shared(source, oldPage));
+		for (; oldPage < end; oldPage++) {
+			output.add(sharedPage(oldPage));
 		}
 		CsfShard.PageSpec[] pages = output.toArray(CsfShard.PageSpec[]::new);
 		return new PageRewritePlan(pages, shardSlices(pages));
 	}
 
-	private PageWindow pageWindow(CsfShard shard, long row, int update) {
-		int pageCount = shard.pageCount();
-		int floor = shard.floorPage(row);
-		if (floor < 0) {
-			if (pageCount > 0 && !hasContinuationAfter(shard, 0)) {
-				return new PageWindow(0, 1, update, update + 1);
-			}
-			return new PageWindow(0, 0, update, update + 1);
-		}
-		boolean continuation = shard.pageIsContinuation(floor);
-		int localRow = shard.findRow(floor, row);
-		if (localRow >= 0 && !continuation) {
-			int to = floor + 1;
-			if (localRow == 0) {
-				while (to < pageCount && shard.pageIsContinuation(to, row)) {
-					to++;
-				}
-			}
-			return new PageWindow(floor, to, update, update + 1);
-		}
-		if (!continuation && Long.compareUnsigned(row, shard.pageLastRow(floor)) <= 0) {
-			return new PageWindow(floor, floor + 1, update, update + 1);
-		}
-
-		int after = floor + 1;
-		while (after < pageCount && shard.pageIsContinuation(after)) {
-			after++;
-		}
-		if (after < pageCount) {
-			if (!hasContinuationAfter(shard, after)) {
-				return new PageWindow(after, after + 1, update, update + 1);
-			}
-			return new PageWindow(after, after, update, update + 1);
-		}
-		if (!continuation && !hasContinuationAfter(shard, floor)) {
-			return new PageWindow(floor, floor + 1, update, update + 1);
-		}
-		return new PageWindow(after, after, update, update + 1);
+	private CsfShard.PageSpec sharedPage(int page) {
+		int shard = shardForPage(page);
+		return CsfShard.PageSpec.shared(shards[shard], page - shardFirstPageIds[shard]);
 	}
 
-	private static boolean hasContinuationAfter(CsfShard shard, int page) {
-		return page >= 0 && page + 1 < shard.pageCount() && !shard.pageIsContinuation(page)
-				&& shard.pageIsContinuation(page + 1, shard.pageFirstRow(page));
+	private long pageFirstRow(int page) {
+		int shard = shardForPage(page);
+		return shards[shard].pageFirstRow(page - shardFirstPageIds[shard]);
 	}
 
-	private List<CompactCsfPageEncoder.PageImage> collectReplacementPages(CsfShard source, PageWindow window,
-			RowUpdateSource updates) {
-		CollectingSink sink = new CollectingSink();
-		try (Builder target = new Builder(1, sink)) {
-			PageRows baseRows = new PageRows(source, window.fromPage, window.toPage);
-			int update = window.updateFrom;
-			long[] neighbors = new long[4096];
-			long[] contexts = new long[4096];
-			while (baseRows.hasRow() || update < window.updateTo) {
-				boolean takeUpdate;
-				boolean replaceBase = false;
-				if (!baseRows.hasRow()) {
-					takeUpdate = true;
-				} else if (update >= window.updateTo) {
-					takeUpdate = false;
-				} else {
-					int comparison = Long.compareUnsigned(updates.rowAt(update), baseRows.row());
-					takeUpdate = comparison <= 0;
-					replaceBase = comparison == 0;
+	private PageWindow pageWindow(KeyDomain domain, int first, int end, long row, int update) {
+		int start = domain.pageStart(partitionShardStarts[domain.partition]);
+		int from = Math.min(end, start + domain.pageBound(row, false));
+		int to = from;
+		if (from < end && Long.compareUnsigned(pageFirstRow(from), row) <= 0) {
+			// The head of a fragmented row may be the final key of a multi-row page.
+			int shard = shardForPage(from);
+			long last = shards[shard].pageLastRow(from - shardFirstPageIds[shard]);
+			to = start + domain.pageBound(last, true);
+		} else if (from < end && (from + 1 == end || !isExtentContinuation(from + 1, pageFirstRow(from + 1)))) {
+			to++;
+		} else if (from == end && end > first && !isExtentContinuation(end - 1, pageFirstRow(end - 1))) {
+			from--;
+		}
+		return new PageWindow(from, to, update, update + 1);
+	}
+
+	/**
+	 * Walk a sorted replacement against the old physical pages. An insertion or deletion can shift every subsequent
+	 * ordinal, so match on both coordinates and then verify every pair. Encode just the gaps between matches. A
+	 * surviving continuation cannot become the head without being re-encoded.
+	 */
+	private final class ExtentRewrite {
+		private final RowUpdateSource updates;
+		private final int update;
+		private final long count;
+		private final long[] neighbors = new long[4096];
+		private final long[] contexts = new long[4096];
+		private final long[] oldNeighbors = new long[4096];
+		private final long[] oldContexts = new long[4096];
+		private long ordinal;
+		private int offset;
+		private int limit;
+
+		ExtentRewrite(RowUpdateSource updates, int update) {
+			this.updates = updates;
+			this.update = update;
+			count = updates.pairCountAt(update);
+		}
+
+		void append(PageWindow window, List<CsfShard.PageSpec> output) {
+			if (appendProvenPages(window, output)) {
+				return;
+			}
+			CompactCsfPageReader reader = new CompactCsfPageReader();
+			long gap = 0;
+			int previousMatch = -1;
+			int packableQuads = 0;
+			for (int page = window.fromPage; page < window.toPage && ordinal < count; page++) {
+				page(page, reader);
+				long neighbor = reader.firstNeighbor();
+				long context = reader.contextAt(0, 0);
+				while (ordinal < count && compare(neighbor, context) < 0) {
+					advance();
 				}
-				if (takeUpdate) {
-					if (!updates.tombstoneAt(update)) {
-						emitUpdateRow(target, updates, update, neighbors, contexts);
+				long start = ordinal;
+				if (reader.continuation() == (start > 0) && matches(reader)) {
+					encodeGap(output, gap, start, previousMatch + 1 == page ? packableQuads : 0);
+					output.add(sharedPage(page));
+					gap = ordinal;
+					previousMatch = page;
+					// Only grow a page that has room in both the input scratch chunk and the encoded slab.
+					packableQuads = packableQuads(reader.capacity(), reader.quadCount());
+				}
+			}
+			// Check the seam against a shared last page, even when no further source fence remains.
+			while (ordinal < count) {
+				advance();
+			}
+			encodeGap(output, gap, count, previousMatch + 1 == window.toPage ? packableQuads : 0);
+		}
+
+		/** Reuse whole immutable intervals even when the overlay's leaf and CSF page boundaries differ. */
+		private boolean appendProvenPages(PageWindow window, List<CsfShard.PageSpec> output) {
+			long sourceRef = packLocalReference(window.fromPage, 0);
+			long from = 0;
+			long gap = 0;
+			int previous = -1;
+			int packable = 0;
+			for (int page = window.fromPage; page < window.toPage; page++) {
+				long address = pageAddress(page);
+				int length = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.QUAD_COUNT_AT);
+				long start = updates.sharedPageOrdinal(update, ImmutablePagedQuadCsfIndex.this, sourceRef,
+						from, length);
+				from = Math.addExact(from, length);
+				if (start < 0 || (page == window.fromPage) != (start == 0)) {
+					continue;
+				}
+				if (start < gap || start > count - length) {
+					throw new IllegalStateException("invalid CSF replacement slice");
+				}
+				if (start > gap) {
+					checkGap(gap, start, previous, page);
+					encodeGap(output, gap, start, previous + 1 == page ? packable : 0);
+				}
+				output.add(sharedPage(page));
+				previous = page;
+				gap = start + length;
+				packable = packableQuads(UnsafeAccess.getIntLE(address + CompactCsfPageFormat.CAPACITY_AT), length);
+			}
+			if (previous < 0) {
+				return false;
+			}
+			if (gap < count) {
+				checkGap(gap, count, previous, -1);
+				encodeGap(output, gap, count, previous + 1 == window.toPage ? packable : 0);
+			}
+			return true;
+		}
+
+		// The encoder checks order inside a gap. Only its seams with the proven pages still need checking.
+		private void checkGap(long from, long to, int before, int after) {
+			CompactCsfPageReader reader = new CompactCsfPageReader();
+			if (before >= 0) {
+				page(before, reader);
+				int last = reader.fiberCount() - 1;
+				checkBoundary(from, reader.lastNeighbor(), reader.contextAt(last, reader.fiberContextCount(last) - 1),
+						1);
+			}
+			if (after >= 0) {
+				page(after, reader);
+				checkBoundary(to - 1, reader.firstNeighbor(), reader.contextAt(0, 0), -1);
+			}
+		}
+
+		private void checkBoundary(long at, long neighbor, long context, int expectedOrder) {
+			if (updates.copyPairsAt(update, at, 1, oldNeighbors, 0, oldContexts, 0) != 1) {
+				throw new IllegalStateException("short copy of replacement CSF boundary");
+			}
+			int order = Long.compareUnsigned(oldNeighbors[0], neighbor);
+			if ((order == 0 ? Long.compareUnsigned(oldContexts[0], context) : order) != expectedOrder) {
+				throw new IllegalStateException("row pairs must be strictly unsigned (neighbor,context) ascending");
+			}
+		}
+
+		private static int packableQuads(int capacity, int quads) {
+			return capacity <= NativeSlabAllocator.MAX_PAGE_BYTES / 2 && quads * 24L <= ROW_CHUNK_ROUGH_BYTES / 2
+					? quads
+					: 0;
+		}
+
+		private boolean matches(CompactCsfPageReader reader) {
+			int quads = reader.quadCount();
+			if (quads > count - ordinal) {
+				return false;
+			}
+			for (int from = 0; from < quads;) {
+				int length = Math.min(oldNeighbors.length, quads - from);
+				if (reader.copyRow(0, from, length, oldNeighbors, 0, oldContexts, 0) != length) {
+					throw new IllegalStateException("short copy of CSF continuation page");
+				}
+				for (int i = 0; i < length; i++) {
+					if (compare(oldNeighbors[i], oldContexts[i]) != 0) {
+						return false;
 					}
-					update++;
-					if (replaceBase) {
-						baseRows.advance();
-					}
-				} else {
-					emitBasePageRow(target, baseRows, neighbors, contexts);
-					baseRows.advance();
+					advance();
 				}
+				from += length;
 			}
-			target.finishPartitions();
+			return true;
 		}
-		return sink.images;
-	}
 
-	private static void emitBasePageRow(Builder target, PageRows baseRows, long[] neighbors, long[] contexts) {
-		long logicalRow = baseRows.row();
-		target.beginRow(0, 0, logicalRow);
-		CompactCsfPageReader reader = baseRows.reader;
-		int localRow = baseRows.localRow;
-		long total = 0;
-		int page = baseRows.page;
-		int row = localRow;
-		do {
-			baseRows.source.page(page, reader);
-			total = Math.addExact(total, reader.rowQuadCount(row));
-			page++;
-			row = 0;
-		} while (localRow == 0 && page < baseRows.toPage
-				&& baseRows.source.pageIsContinuation(page, logicalRow));
-		long copiedTotal = 0;
-		page = baseRows.page;
-		row = localRow;
-		while (copiedTotal < total) {
-			baseRows.source.page(page, reader);
-			int pageEdges = reader.rowQuadCount(row);
-			int from = 0;
-			while (from < pageEdges) {
-				int requested = Math.min(neighbors.length, pageEdges - from);
-				int copied = reader.copyRow(row, from, requested, neighbors, 0, contexts, 0);
-				if (copied != requested) {
-					throw new IllegalStateException("base CSF page copied " + copied + " of " + requested);
+		private void load() {
+			if (offset == limit) {
+				limit = (int) Math.min(count - ordinal, neighbors.length);
+				if (updates.copyPairsAt(update, ordinal, limit, neighbors, 0, contexts, 0) != limit) {
+					throw new IllegalStateException("short copy of replacement CSF row");
 				}
-				for (int i = 0; i < copied; i++) {
-					target.pair(neighbors[i], contexts[i]);
-				}
-				from += copied;
-				copiedTotal += copied;
+				offset = 0;
 			}
-			page++;
-			row = 0;
 		}
-		target.endRow();
+
+		private int compare(long neighbor, long context) {
+			load();
+			int order = Long.compareUnsigned(neighbors[offset], neighbor);
+			return order == 0 ? Long.compareUnsigned(contexts[offset], context) : order;
+		}
+
+		private void advance() {
+			load();
+			long neighbor = neighbors[offset];
+			long context = contexts[offset++];
+			if (++ordinal < count && compare(neighbor, context) <= 0) {
+				throw new IllegalStateException("row pairs must be strictly unsigned (neighbor,context) ascending");
+			}
+		}
+
+		private void encodeGap(List<CsfShard.PageSpec> output, long from, long to, int packableQuads) {
+			if (from == to) {
+				return;
+			}
+			// Fold insertions at a page boundary into the underfilled left page. Otherwise repeated appends
+			// would leave a separate one-pair continuation for every committed revision.
+			if (packableQuads > 0) {
+				output.remove(output.size() - 1);
+				from -= packableQuads;
+			}
+			CollectingSink sink = new CollectingSink();
+			try (Builder target = new Builder(1, sink)) {
+				if (from == 0) {
+					target.beginRow(0, 0, updates.rowAt(update));
+				} else {
+					target.beginContinuationRow(0, 0, updates.rowAt(update));
+				}
+				emitUpdatePairs(target, updates, update, oldNeighbors, oldContexts, from, to);
+				target.endRow();
+				target.finishPartitions();
+			}
+			for (CompactCsfPageEncoder.PageImage image : sink.images) {
+				output.add(CsfShard.PageSpec.encoded(image));
+			}
+		}
 	}
 
 	private static int[] shardSlices(CsfShard.PageSpec[] pages) {
@@ -1259,14 +1389,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			while (end < pages.length && continuation(pages[end]) && end - start < CsfShard.MAX_PAGES) {
 				end++;
 			}
-			if (end - start > CsfShard.MAX_PAGES) {
-				end = start + CsfShard.MAX_PAGES;
-				while (end > start && end < pages.length && continuation(pages[end])) {
-					end--;
-				}
-			}
-			if (end <= start || end - start > CsfShard.MAX_PAGES) {
-				throw new IllegalStateException("one CSF extent exceeds the maximum shard page count");
+			// Extending a split to the end of a continuation chain may consume the entire tail.
+			// The terminal boundary is appended once below, even when no split is needed.
+			if (end == pages.length) {
+				break;
 			}
 			boundaries.add(end);
 			start = end;
@@ -1291,63 +1417,14 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		int toPage;
 		final int updateFrom;
 		int updateTo;
-		List<CompactCsfPageEncoder.PageImage> replacements;
+		boolean includesExtent;
 
 		PageWindow(int fromPage, int toPage, int updateFrom, int updateTo) {
 			this.fromPage = fromPage;
 			this.toPage = toPage;
+			this.includesExtent = toPage - fromPage > 1;
 			this.updateFrom = updateFrom;
 			this.updateTo = updateTo;
-		}
-	}
-
-	private final class PageRows {
-		private final CsfShard source;
-		private final int toPage;
-		private final CompactCsfPageReader reader = new CompactCsfPageReader();
-		private int page;
-		private int localRow;
-		private boolean ready;
-		private long row;
-
-		PageRows(CsfShard source, int fromPage, int toPage) {
-			this.source = source;
-			this.page = fromPage;
-			this.toPage = toPage;
-			advance();
-		}
-
-		boolean hasRow() {
-			return ready;
-		}
-
-		long row() {
-			if (!ready) {
-				throw new IllegalStateException("page-row iterator is exhausted");
-			}
-			return row;
-		}
-
-		void advance() {
-			if (ready) {
-				localRow++;
-			}
-			ready = false;
-			while (page < toPage) {
-				source.page(page, reader);
-				if (reader.continuation()) {
-					page++;
-					localRow = 0;
-					continue;
-				}
-				if (localRow < reader.rowCount()) {
-					row = reader.rowAt(localRow);
-					ready = true;
-					return;
-				}
-				page++;
-				localRow = 0;
-			}
 		}
 	}
 
@@ -1388,8 +1465,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 	}
 
-	private void streamMergedRows(RewriteGroup group, RowUpdateSource updates, Builder target) {
-		BaseGroupRows baseRows = new BaseGroupRows(group.oldShardFrom, group.oldShardTo);
+	private void streamMergedRows(PageWindow group, RowUpdateSource updates, Builder target) {
+		BaseGroupRows baseRows = new BaseGroupRows(group.fromPage, group.toPage);
 		int update = group.updateFrom;
 		long[] neighbors = new long[4096];
 		long[] contexts = new long[4096];
@@ -1423,8 +1500,12 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	private static void emitUpdateRow(Builder target, RowUpdateSource updates, int update, long[] neighbors,
 			long[] contexts) {
 		target.beginRow(0, 0, updates.rowAt(update));
-		long total = updates.pairCountAt(update);
-		long at = 0;
+		emitUpdatePairs(target, updates, update, neighbors, contexts, 0, updates.pairCountAt(update));
+		target.endRow();
+	}
+
+	private static void emitUpdatePairs(Builder target, RowUpdateSource updates, int update, long[] neighbors,
+			long[] contexts, long at, long total) {
 		while (at < total) {
 			int requested = (int) Math.min(neighbors.length, total - at);
 			int copied = updates.copyPairsAt(update, at, requested, neighbors, 0, contexts, 0);
@@ -1436,11 +1517,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			at += copied;
 		}
-		target.endRow();
 	}
 
 	private void emitBaseRow(Builder target, BaseGroupRows baseRows, long[] neighbors, long[] contexts) {
-		RowCursor cursor = new RowCursor();
+		RowCursor cursor = baseRows.cursor;
 		resolve(baseRows.localReference(), cursor);
 		target.beginRow(0, 0, baseRows.row());
 		long total = cursor.edgeCount();
@@ -1460,18 +1540,18 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	}
 
 	private final class BaseGroupRows {
-		private final int shardEnd;
+		private final RowCursor cursor = new RowCursor();
+		private final int end;
 		private final CompactCsfPageReader reader = new CompactCsfPageReader();
-		private int shardIndex;
-		private int localPage;
+		private int page;
 		private int localRow;
 		private boolean ready;
 		private long row;
 		private long localReference;
 
-		private BaseGroupRows(int shardStart, int shardEnd) {
-			this.shardIndex = shardStart < 0 ? 0 : shardStart;
-			this.shardEnd = shardEnd < 0 ? 0 : shardEnd;
+		private BaseGroupRows(int from, int end) {
+			this.page = from;
+			this.end = end;
 			advance();
 		}
 
@@ -1495,27 +1575,17 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		void advance() {
 			ready = false;
-			while (shardIndex < shardEnd) {
-				CsfShard shard = shards[shardIndex];
-				while (localPage < shard.pageCount()) {
-					shard.page(localPage, reader);
-					if (reader.continuation()) {
-						localPage++;
-						localRow = 0;
-						continue;
-					}
-					if (localRow < reader.rowCount()) {
-						row = reader.rowAt(localRow);
-						localReference = packLocalReference(shardFirstPageIds[shardIndex] + localPage, localRow);
-						localRow++;
-						ready = true;
-						return;
-					}
-					localPage++;
-					localRow = 0;
+			while (page < end) {
+				if (localRow == 0) {
+					page(page, reader);
 				}
-				shardIndex++;
-				localPage = 0;
+				if (!reader.continuation() && localRow < reader.rowCount()) {
+					row = reader.rowAt(localRow);
+					localReference = packLocalReference(page, localRow++);
+					ready = true;
+					return;
+				}
+				page++;
 				localRow = 0;
 			}
 		}
@@ -1525,8 +1595,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		final int partition;
 		final int oldShardFrom;
 		final int oldShardTo;
-		int updateFrom;
-		int updateTo;
+		final int updateFrom;
+		final int updateTo;
 		BuildPlan fullPlan;
 		PageRewritePlan pagePlan;
 
@@ -1616,7 +1686,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			throw new IllegalArgumentException("partition shard count length does not match predicate count");
 		}
 		return Math.addExact(arrayBytes(partitions, Long.BYTES),
-				arrayBytes(CsfRadixDirectory.totalBoundsLength(partitionShardCounts), Integer.BYTES));
+				routingBytes(partitionShardCounts));
 	}
 
 	private int partitionIndex(long predicateOrdinal, int plane) {
@@ -1634,8 +1704,11 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	}
 
 	private int floorShard(int partition, int start, int count, long row) {
-		int floor = CsfRadixDirectory.floorShards(shards, start, count, row, partitionShardRadixBounds,
-				partitionShardRadixDescriptors[partition]);
+		if (count == 1) {
+			return floorSingleShard(start, row);
+		}
+		PartitionRouting routing = partitionRouting[partition];
+		int floor = CsfRadixDirectory.floorShards(shards, start, count, row, routing.bounds, routing.descriptor);
 		// A raw source-range split can start a shard inside the preceding shard's last row. Its first fence
 		// identifies the continuation, while a handle must identify the head in the preceding shard.
 		while (floor > start && shards[floor].firstRow() == row && shards[floor].pageIsContinuation(0, row)) {
@@ -1644,23 +1717,44 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		return floor;
 	}
 
-	private void buildPartitionShardRadixDirectories() {
-		int boundsOffset = 0;
-		for (int partition = 0; partition < partitionShardCounts.length; partition++) {
-			int count = partitionShardCounts[partition];
-			if (count >= 2) {
-				int start = partitionShardStarts[partition];
-				long descriptor = CsfRadixDirectory.descriptor(boundsOffset, count, shards[start].firstRow(),
-						shards[start + count - 1].firstRow());
-				partitionShardRadixDescriptors[partition] = descriptor;
-				CsfRadixDirectory.buildShardBounds(shards, start, count, partitionShardRadixBounds, boundsOffset,
-						descriptor);
-				boundsOffset = Math.addExact(boundsOffset, CsfRadixDirectory.boundsLength(count));
+	/** Bounds are relative to one partition. A preceding partition can split without invalidating this path. */
+	private record PartitionRouting(long descriptor, int[] bounds) {
+	}
+
+	private PartitionRouting routingForPartition(ImmutablePagedQuadCsfIndex previous, int partition, int start,
+			int count) {
+		if (previous != null && partition < previous.partitionShardCounts.length
+				&& previous.partitionShardCounts[partition] == count) {
+			int oldStart = previous.partitionShardStarts[partition];
+			int i = 0;
+			while (i < count && previous.shards[oldStart + i].firstRow() == shards[start + i].firstRow()) {
+				i++;
+			}
+			if (i == count) {
+				return previous.partitionRouting[partition];
 			}
 		}
-		if (boundsOffset != partitionShardRadixBounds.length) {
-			throw new IllegalStateException("partition shard radix sizing mismatch");
+		long descriptor = CsfRadixDirectory.descriptor(0, count, shards[start].firstRow(),
+				shards[start + count - 1].firstRow());
+		int[] bounds = new int[CsfRadixDirectory.boundsLength(count)];
+		CsfRadixDirectory.buildShardBounds(shards, start, count, bounds, 0, descriptor);
+		return new PartitionRouting(descriptor, bounds);
+	}
+
+	boolean sharesRoutingForTest(ImmutablePagedQuadCsfIndex other, int partition) {
+		return partitionRouting[partition] != null && partitionRouting[partition] == other.partitionRouting[partition];
+	}
+
+	private static long routingBytes(int shardCount) {
+		return shardCount < 2 ? 0 : 32 + arrayBytes(CsfRadixDirectory.boundsLength(shardCount), Integer.BYTES);
+	}
+
+	private static long routingBytes(int[] counts) {
+		long bytes = 0;
+		for (int count : counts) {
+			bytes = Math.addExact(bytes, routingBytes(count));
 		}
+		return bytes;
 	}
 
 	private void page(int globalPageId, CompactCsfPageReader target) {
@@ -1844,16 +1938,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		if (partitionShardCounts.length != partitions) {
 			throw new IllegalArgumentException("partition shard count length does not match predicate count");
 		}
-		return modeledIndexBytes(predicates, CsfRadixDirectory.totalBoundsLength(partitionShardCounts), shards, pages);
+		return modeledIndexBytes(predicates, routingBytes(partitionShardCounts), shards, pages);
 	}
 
-	private static long modeledIndexBytes(int predicates, long partitionBounds, int shards, int pages) {
+	private static long modeledIndexBytes(int predicates, long partitionRoutingBytes, int shards, int pages) {
 		long partitions = Math.multiplyExact((long) predicates, PLANE_COUNT);
 		long bytes = MODELED_INDEX_FIXED_BYTES;
 		bytes = Math.addExact(bytes, arrayBytes(partitions, Integer.BYTES) * 2);
 		bytes = Math.addExact(bytes, arrayBytes(partitions, Long.BYTES) * 2);
 		bytes = Math.addExact(bytes, arrayBytes(partitions, Long.BYTES));
-		bytes = Math.addExact(bytes, arrayBytes(partitionBounds, Integer.BYTES));
+		bytes = Math.addExact(bytes, partitionRoutingBytes);
 		bytes = Math.addExact(bytes, arrayBytes(shards, 8) * 4);
 		bytes = Math.addExact(bytes, arrayBytes(pageShardBucketCount(pages), Integer.BYTES));
 		return bytes;
@@ -4744,6 +4838,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 	}
 
+	/** Receives disjoint runs of physically identical pages in increasing partition-relative ordinal order. */
+	@InternalUseOnly
+	@FunctionalInterface
+	public interface SharedPageRangeConsumer {
+		void accept(int oldOrdinal, int newOrdinal, int count);
+	}
+
 	/** Zero-copy sorted key domain backed by shard/page row-coordinate columns. */
 	@Experimental
 	public static final class KeyDomain {
@@ -4792,14 +4893,102 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return new PageCursor(owner, partition, 0L, pageCount());
 		}
 
+		private int pageStart(int shard) {
+			return shard == owner.shards.length ? owner.pageCount : owner.shardFirstPageIds[shard];
+		}
+
 		public long pageCount() {
 			int start = owner.partitionShardStarts[partition];
-			int end = start + owner.partitionShardCounts[partition];
-			long pages = 0L;
-			for (int shard = start; shard < end; shard++) {
-				pages = Math.addExact(pages, owner.shards[shard].pageCount());
+			return pageStart(start + owner.partitionShardCounts[partition]) - pageStart(start);
+		}
+
+		/** First physical page whose unsigned upper key fence reaches key, or pageCount() if none. */
+		@InternalUseOnly
+		public long firstPageEndingAtOrAfter(long key) {
+			return pageBound(key, false);
+		}
+
+		/** First physical page whose unsigned lower key fence exceeds key, or pageCount() if none. */
+		@InternalUseOnly
+		public long firstPageStartingAfter(long key) {
+			return pageBound(key, true);
+		}
+
+		private int pageBound(long key, boolean after) {
+			int start = pageStart(owner.partitionShardStarts[partition]);
+			int low = start;
+			int high = start + (int) pageCount();
+			while (low < high) {
+				int mid = low + high >>> 1;
+				int shard = owner.shardForPage(mid);
+				int local = mid - owner.shardFirstPageIds[shard];
+				long fence = after ? owner.shards[shard].pageFirstRow(local) : owner.shards[shard].pageLastRow(local);
+				if (Long.compareUnsigned(fence, key) < 0 || after && fence == key) {
+					low = mid + 1;
+				} else {
+					high = mid;
+				}
 			}
-			return pages;
+			return low - start;
+		}
+
+		/**
+		 * Merge pinned domains in (root, neighbor, context) order. Skip whole shared shards in one step. Within a
+		 * replaced shard only identical native addresses prove reuse, even for equal page fences.
+		 */
+		@InternalUseOnly
+		public void forEachSharedPageRange(KeyDomain previous, SharedPageRangeConsumer consumer) {
+			int oldStart = previous.pageStart(previous.owner.partitionShardStarts[previous.partition]);
+			int newStart = pageStart(owner.partitionShardStarts[partition]);
+			int oldEnd = oldStart + (int) previous.pageCount();
+			int newEnd = newStart + (int) pageCount();
+			int oldPage = oldStart;
+			int newPage = newStart;
+			int shared = 0;
+			CompactCsfPageReader left = new CompactCsfPageReader();
+			CompactCsfPageReader right = new CompactCsfPageReader();
+			while (oldPage < oldEnd && newPage < newEnd) {
+				int oldIndex = previous.owner.shardForPage(oldPage);
+				int newIndex = owner.shardForPage(newPage);
+				CsfShard oldShard = previous.owner.shards[oldIndex];
+				CsfShard newShard = owner.shards[newIndex];
+				int oldLocal = oldPage - previous.owner.shardFirstPageIds[oldIndex];
+				int newLocal = newPage - owner.shardFirstPageIds[newIndex];
+				int same = 0;
+				if (oldShard == newShard && oldLocal == newLocal) {
+					same = oldShard.pageCount() - oldLocal;
+				} else if (oldShard.validatedPageAddress(oldLocal) == newShard.validatedPageAddress(newLocal)) {
+					same = 1;
+				}
+				if (same != 0) {
+					shared += same;
+					oldPage += same;
+					newPage += same;
+					continue;
+				}
+				if (shared != 0) {
+					consumer.accept(oldPage - oldStart - shared, newPage - newStart - shared, shared);
+					shared = 0;
+				}
+				int order = Long.compareUnsigned(oldShard.pageFirstRow(oldLocal), newShard.pageFirstRow(newLocal));
+				if (order == 0) {
+					oldShard.page(oldLocal, left);
+					newShard.page(newLocal, right);
+					order = Long.compareUnsigned(left.firstNeighbor(), right.firstNeighbor());
+					if (order == 0) {
+						order = Long.compareUnsigned(left.contextAt(0, 0), right.contextAt(0, 0));
+					}
+				}
+				if (order <= 0) {
+					oldPage++;
+				}
+				if (order >= 0) {
+					newPage++;
+				}
+			}
+			if (shared != 0) {
+				consumer.accept(oldPage - oldStart - shared, newPage - newStart - shared, shared);
+			}
 		}
 
 		/** Opens a cursor over an exact physical-page ordinal range in this partition. */
@@ -4934,15 +5123,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			this.owner = owner;
 			this.shardIndex = owner.partitionShardStarts[partition];
 			this.shardEnd = shardIndex + owner.partitionShardCounts[partition];
-			long skip = fromPage;
-			while (shardIndex < shardEnd) {
-				int shardPages = owner.shards[shardIndex].pageCount();
-				if (skip < shardPages) {
-					localPage = Math.toIntExact(skip);
-					break;
-				}
-				skip -= shardPages;
-				shardIndex++;
+			if (fromPage < toPage && fromPage != 0) {
+				int globalPage = owner.shardFirstPageIds[shardIndex] + Math.toIntExact(fromPage);
+				shardIndex = owner.shardForPage(globalPage);
+				localPage = globalPage - owner.shardFirstPageIds[shardIndex];
 			}
 			pagesRemaining = toPage - fromPage;
 		}
@@ -6326,17 +6510,18 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		ImmutablePagedQuadCsfIndex finish(PartitionAccumulator[] accumulators) {
 			PageShardDirectorySizing routing = new PageShardDirectorySizing();
-			long bounds = 0;
+			long partitionRoutingBytes = 0;
 			for (List<CsfShard> list : partitions) {
 				if (list != null) {
-					bounds = Math.addExact(bounds, CsfRadixDirectory.boundsLength(list.size()));
+					partitionRoutingBytes = Math.addExact(partitionRoutingBytes, routingBytes(list.size()));
 					for (CsfShard shard : list) {
 						routing.addShard(shard.pageCount());
 					}
 				}
 			}
 			MemoryReservation reservation = requireReservation(
-					budget.reserve(0, modeledRootJavaBytes(predicateCount, bounds, shardCount, routing)));
+					budget.reserve(0,
+							modeledRootJavaBytes(predicateCount, partitionRoutingBytes, shardCount, routing)));
 			try {
 				int[] starts = new int[partitions.length];
 				int[] counts = new int[partitions.length];

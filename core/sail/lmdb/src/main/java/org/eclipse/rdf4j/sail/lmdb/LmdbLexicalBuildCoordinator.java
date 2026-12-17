@@ -339,42 +339,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						continue;
 					}
 					physicalRoots += cursor.roots();
-					boolean compatible = iri || cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL) == cursor.quads();
-					boolean missing = false;
-					if (compatible) {
-						acc.reset();
-						int rows = cursor.roots();
-						for (int i = 0; i < rows; i++) {
-							roots++;
-							long id = cursor.rootAt(i);
-							if (iri && ValueIds.termKind(id) != ValueIds.TERM_KIND_IRI) {
-								continue;
-							}
-							if (!(iri ? acc.acceptIri(id) : acc.accept(id, cursor.rootQuadCount(i)))) {
-								compatible = false;
-								missing = acc.missingRecord();
-								break;
-							}
-						}
-					}
-					if (acc.unavailable() || stop) {
+					int result = reducePage(cursor, acc, fragment.data, offset, iris, resources);
+					roots += result < 0 ? ~result : result;
+					if (stop || acc.unavailable()) {
 						break;
 					}
-					if (compatible) {
-						if (iri) {
-							if (iris > 0) {
-								acc.writeIri(fragment.data, offset);
-							}
-							// Compact pages have positive int-sized counts. A negative tag disallows
-							// whole-page prefix arithmetic when other RDF terms are present.
-							fragment.data[offset + WORDS - 1] = (resources ? 0L : Long.MIN_VALUE)
-									| (iris << 32) | cursor.quads();
-						} else {
-							acc.write(fragment.data, offset);
-						}
+					if (result > 0) {
 						valid++;
-					} else if (!missing) {
-						fragment.data[offset + 5] = -1;
 					}
 					visited++;
 					offset += WORDS;
@@ -427,6 +398,61 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				notifyAll();
 			}
 		}
+	}
+
+	// Use identical term-kind and missing-record semantics for startup and replacement pages.
+	static boolean reducePage(ImmutablePagedQuadCsfIndex.PageCursor cursor, LmdbLexicalAccumulator acc, long[] target)
+			throws IOException {
+		long iris = cursor.kindQuads(true, ValueIds.TERM_KIND_IRI);
+		int result = reducePage(cursor, acc, target, 0, iris,
+				iris + cursor.kindQuads(true, ValueIds.TERM_KIND_BNODE) == cursor.quads());
+		return result > 0 || target[5] == -1;
+	}
+
+	// Return the visited root count, complemented for an unproven page. An IRI pass also visits blank
+	// nodes without fetching their dictionary records. The adaptive controller measures all visits.
+	private static int reducePage(ImmutablePagedQuadCsfIndex.PageCursor cursor, LmdbLexicalAccumulator acc,
+			long[] target, int offset, long iris, boolean resources) throws IOException {
+		boolean iri = iris > 0 || resources;
+		boolean compatible = iri || cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL) == cursor.quads();
+		int visited = 0;
+		boolean missing = false;
+		if (compatible) {
+			acc.reset();
+			int rows = cursor.roots();
+			for (int i = 0; i < rows; i++) {
+				visited++;
+				long id = cursor.rootAt(i);
+				if (iri && ValueIds.termKind(id) != ValueIds.TERM_KIND_IRI) {
+					continue;
+				}
+				if (!(iri ? acc.acceptIri(id) : acc.accept(id, cursor.rootQuadCount(i)))) {
+					compatible = false;
+					missing = acc.missingRecord();
+					break;
+				}
+			}
+		}
+		if (acc.unavailable()) {
+			return ~visited;
+		}
+		if (compatible) {
+			if (iri) {
+				if (iris > 0) {
+					acc.writeIri(target, offset);
+				}
+				// Compact pages have positive int-sized counts. A negative tag disallows
+				// whole-page prefix arithmetic when other RDF terms are present.
+				target[offset + WORDS - 1] = (resources ? 0L : Long.MIN_VALUE)
+						| (iris << 32) | cursor.quads();
+			} else {
+				acc.write(target, offset);
+			}
+			return visited;
+		} else if (!missing) {
+			target[offset + 5] = -1;
+		}
+		return ~visited;
 	}
 
 	private void reduce(LmdbLexicalAccumulator acc) throws IOException {
@@ -487,6 +513,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	void install(LmdbInMemoryAdjacencyIndex base, long[] predicates) {
 		if (!enabled()) {
 			return;
+		}
+		if (!discarded && !mapIncomplete && processed > 0) {
+			base.beginSummaries(account);
 		}
 		long installed = 0;
 		long installedEligible = 0;

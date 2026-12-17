@@ -319,6 +319,26 @@ class LmdbAdjacencyRunCodecTest {
 	}
 
 	@Test
+	void directSlicesRetainTheResolvedDomainWithoutReopeningEachLeaf() {
+		LmdbAdjacencyArena arena = newArena(1 << 20);
+		LmdbAdjacencyArenaCatalog catalog = newCatalog(arena);
+		LmdbAdjacencyContextCatalog contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+		for (boolean ordered : new boolean[] { true, false }) {
+			long value = ordered ? ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 42)
+					: ValueIds.createId(ValueIds.T_URI, 42);
+			long ref = LmdbAdjacencyRunCodec.encode(source(new long[][] { { value, 0 }, { value + 256, 0 } }),
+					contexts, arena);
+			var slices = LmdbAdjacencyRunCodec.directSlices(catalog, contexts, catalog.packHandle(0, ref), 1);
+			assertThat(slices).hasSize(2);
+			for (var slice : slices) {
+				assertThat(slice.factsKnown).isTrue();
+				assertThat(LmdbAdjacencyRunCodec.orderedIntegerDomain(slice)).isEqualTo(ordered);
+				assertThat(LmdbAdjacencyRunCodec.contextsPresent(slice)).isFalse();
+			}
+		}
+	}
+
+	@Test
 	void orderedIntegerTagBitReflectsTheNeighborDomain() {
 		LmdbAdjacencyArena arena = newArena(1 << 20);
 		LmdbAdjacencyArenaCatalog catalog = newCatalog(arena);

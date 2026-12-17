@@ -132,6 +132,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	/** Lazily populated for partition planning only. Bound scratch to one long window per view. */
 	private long[] domainWorkDeltaPrefix;
 	private long domainKeyCount;
+	private LmdbOverlayPages overlayPages;
+	private boolean pagesPlanned;
 	private long enumeratedOrdinal = -1;
 	private long enumerationBaseOrdinal;
 	private int enumerationChangeIndex;
@@ -404,6 +406,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		domainCountDeltaPrefix = null;
 		domainWorkDeltaPrefix = null;
 		domainKeyCount = 0L;
+		overlayPages = null;
+		pagesPlanned = false;
 		enumeratedOrdinal = -1L;
 		enumerationBaseOrdinal = 0L;
 		enumerationChangeIndex = 0;
@@ -725,63 +729,64 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
-	public boolean readLexicalGroup(long firstPage, long[] target) {
-		ensureOpen();
-		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
-				&& base.lexicalGroup(basePredicateOrdinal, plane, baseKeys.pageCount(), firstPage, target);
+	public boolean readLexicalGroup(long page, long[] target) {
+		page = physicalPage(page, LEXICAL_GROUP_PAGES);
+		return page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
+				&& base.lexicalGroup(basePredicateOrdinal, plane, baseKeys.pageCount(), page, target);
 	}
 
 	@Override
 	public boolean readIriBounds(long page, long[] target) {
-		ensureOpen();
-		return baseOnly && baseKeys != null && base.iriBounds(basePredicateOrdinal, plane, page, target);
+		page = physicalPage(page, 1);
+		return page >= 0 && base.iriBounds(basePredicateOrdinal, plane, page, target);
 	}
 
 	@Override
 	public boolean iriPrefixGroup(long page, String prefix, long[] counts) {
-		ensureOpen();
-		return baseOnly && baseKeys != null
+		page = physicalPage(page, LEXICAL_GROUP_PAGES);
+		return page >= 0
 				&& base.iriGroup(basePredicateOrdinal, plane, baseKeys.pageCount(), page, prefix, counts);
 	}
 
 	@Override
 	public boolean hasIriPrefix(String prefix) {
 		ensureOpen();
-		return baseOnly && baseKeys != null && base.hasIriPrefix(basePredicateOrdinal, plane, prefix);
+		return baseKeys != null && (baseOnly || overlayPages() != null)
+				&& base.hasIriPrefix(basePredicateOrdinal, plane, prefix);
 	}
 
 	@Override
 	public int iriPrefixDecision(long page, String prefix) {
-		ensureOpen();
-		return baseOnly && baseKeys != null ? base.iriPrefixDecision(basePredicateOrdinal, plane, page, prefix) : 0;
+		page = physicalPage(page, 1);
+		return page >= 0 ? base.iriPrefixDecision(basePredicateOrdinal, plane, page, prefix) : 0;
 	}
 
 	@Override
 	public void publishIriPrefixDecision(long page, String prefix, int decision) {
-		ensureOpen();
-		if (baseOnly && baseKeys != null) {
+		page = physicalPage(page, 1);
+		if (page >= 0) {
 			base.publishIriPrefixDecision(basePredicateOrdinal, plane, baseKeys.pageCount(), page, prefix, decision);
 		}
 	}
 
 	@Override
 	public long iriPrefixWeight(long page, String prefix) {
-		ensureOpen();
-		return baseOnly && baseKeys != null ? base.iriPrefixWeight(basePredicateOrdinal, plane, page, prefix) : -1;
+		page = physicalPage(page, 1);
+		return page >= 0 ? base.iriPrefixWeight(basePredicateOrdinal, plane, page, prefix) : -1;
 	}
 
 	@Override
 	public void publishIriPrefixWeight(long page, String prefix, long matched) {
-		ensureOpen();
-		if (baseOnly && baseKeys != null) {
+		page = physicalPage(page, 1);
+		if (page >= 0) {
 			base.publishIriPrefixWeight(basePredicateOrdinal, plane, baseKeys.pageCount(), page, prefix, matched);
 		}
 	}
 
 	@Override
 	public long lexicalLengthSum(long page) {
-		ensureOpen();
-		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
+		page = physicalPage(page, 1);
+		return page >= -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
 				? base.lexicalLengthSum(basePredicateOrdinal, plane, baseKeys.pageCount(), page)
 				: -1;
 	}
@@ -791,13 +796,13 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		ensureOpen();
 		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
 				? base.lexicalPageCount(basePredicateOrdinal, plane, baseKeys.pageCount())
-				: 0;
+				: -1;
 	}
 
 	@Override
 	public boolean incompatibleLexicalPage(long page) {
-		ensureOpen();
-		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
+		page = physicalPage(page, 1);
+		return page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
 				&& base.incompatibleLexicalPage(basePredicateOrdinal, plane, baseKeys.pageCount(), page);
 	}
 
@@ -807,40 +812,86 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	private boolean lexicalBounds(long page, long[] bounds, boolean publish) {
-		ensureOpen();
-		// An overlay (including this transaction's writes) invalidates even the predicate-wide summary.
-		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
+		page = physicalPage(page, 1);
+		return page >= -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
 				&& base.lexicalBounds(basePredicateOrdinal, plane, baseKeys.pageCount(), page, bounds, publish);
+	}
+
+	/** Reject a dense set before allocating any key-domain arrays solely to expose pages. */
+	private LmdbOverlayPages overlayPages() {
+		if (!pagesPlanned) {
+			overlayPages = overlays.pages(base, predicate, plane, applicableGenerationCount,
+					() -> domainChangeKeys == null ? candidateCount(null) : domainChangeKeys.length,
+					count -> {
+						if (domainChangeKeys == null) {
+							prepareKeyDomain(null, count);
+						}
+						return LmdbOverlayPages.plan(this, baseKeys, domainChangeKeys, domainChangeRuns,
+								domainCountDeltaPrefix, domainKeyCount);
+					});
+			if (overlayPages != null) {
+				domainChangeKeys = overlayPages.keys;
+				domainChangeRuns = overlayPages.runs;
+				domainCountDeltaPrefix = overlayPages.deltas;
+				domainKeyCount = overlayPages.keyCount;
+			}
+			pagesPlanned = true;
+		}
+		return overlayPages;
+	}
+
+	/** Page -1 is the whole immutable plane. Never translate a miss into that special ordinal. */
+	private long physicalPage(long page, int length) {
+		ensureOpen();
+		if (baseKeys == null) {
+			return -2;
+		}
+		if (baseOnly) {
+			return page;
+		}
+		if (page < 0 || overlayPages() == null) {
+			return -2;
+		}
+		long physical = overlayPages.physical(page, length);
+		return physical < 0 ? -2 : physical;
 	}
 
 	@Override
 	public DirectPageCursor openPageCursor() {
 		ensureOpen();
-		if (!baseOnly || baseKeys == null) {
-			return null;
+		if (baseOnly) {
+			return baseKeys == null ? null : new DirectPageCursor(baseKeys.pageCursor(), format);
 		}
-		return new DirectPageCursor(baseKeys.pageCursor(), format);
+		return overlayPages() == null ? null
+				: new DirectPageCursor(overlayPages.new Cursor(this, baseKeys, 0, overlayPages.pageCount()), format);
 	}
 
 	@Override
 	public long pageCount() {
 		ensureOpen();
-		return baseOnly && baseKeys != null ? baseKeys.pageCount() : -1L;
+		if (baseOnly) {
+			return baseKeys == null ? -1L : baseKeys.pageCount();
+		}
+		return overlayPages() == null ? -1L : overlayPages.pageCount();
 	}
 
 	@Override
 	public long quadCount() {
 		ensureOpen();
-		return baseOnly && baseCsf != null ? baseCsf.quadCount(basePredicateOrdinal, plane) : -1L;
+		if (baseOnly) {
+			return baseCsf == null ? -1L : baseCsf.quadCount(basePredicateOrdinal, plane);
+		}
+		return overlayPages() == null ? -1L : estimatedWorkBeforeKey(domainKeyCount);
 	}
 
 	@Override
 	public NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor openPageCursor(long fromPage, long toPage) {
 		ensureOpen();
-		if (!baseOnly || baseKeys == null) {
-			return null;
+		if (baseOnly) {
+			return baseKeys == null ? null : new DirectPageCursor(baseKeys.pageCursor(fromPage, toPage), format);
 		}
-		return new DirectPageCursor(baseKeys.pageCursor(fromPage, toPage), format);
+		return overlayPages() == null ? null
+				: new DirectPageCursor(overlayPages.new Cursor(this, baseKeys, fromPage, toPage), format);
 	}
 
 	@Override
@@ -965,52 +1016,121 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 	static final class DirectPageCursor
 			implements NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor {
-		private final ImmutablePagedQuadCsfIndex.PageCursor delegate;
+		private ImmutablePagedQuadCsfIndex.PageCursor delegate;
+		private final LmdbOverlayPages.Cursor overlay;
+		private LmdbOverlayPages.Fragment replacement;
+		private long[] countContexts;
 		private final LmdbStoreFormat format;
 
 		DirectPageCursor(ImmutablePagedQuadCsfIndex.PageCursor delegate, LmdbStoreFormat format) {
+			this.overlay = null;
 			this.delegate = delegate;
 			this.format = format;
 		}
 
+		private DirectPageCursor(LmdbOverlayPages.Cursor overlay, LmdbStoreFormat format) {
+			this.overlay = overlay;
+			this.format = format;
+		}
+
+		private boolean partial() {
+			return overlay != null && overlay.partial;
+		}
+
+		private int physicalRow(int row) {
+			if (!partial()) {
+				return row;
+			}
+			if (row < 0 || row >= overlay.rows) {
+				throw new IllegalArgumentException("visible row out of range: " + row);
+			}
+			return overlay.offset + row;
+		}
+
 		long countContext(long context, boolean existenceOnly) {
-			return delegate.countContext(context, existenceOnly);
+			if (!partial()) {
+				return delegate.countContext(context, existenceOnly);
+			}
+			if (hasCommonContext()) {
+				return commonContext() != context ? 0 : existenceOnly ? 1 : quadCount();
+			}
+			if (countContexts == null) {
+				countContexts = new long[256];
+			}
+			long matches = 0;
+			for (int row = 0; row < rowCount(); row++) {
+				int size = Math.toIntExact(rowQuadCount(row));
+				for (int offset = 0; offset < size;) {
+					int n = copyRowQuads(row, offset, Math.min(size - offset, countContexts.length), null,
+							countContexts);
+					if (n <= 0) {
+						throw new IllegalStateException("incomplete visible context range");
+					}
+					for (int i = 0; i < n; i++) {
+						if (countContexts[i] == context) {
+							if (existenceOnly) {
+								return 1;
+							}
+							matches++;
+						}
+					}
+					offset += n;
+				}
+			}
+			return matches;
 		}
 
 		@Override
 		public boolean advance() {
-			return delegate.advance();
+			if (overlay == null) {
+				return delegate.advance();
+			}
+			if (!overlay.advance()) {
+				return false;
+			}
+			delegate = overlay.delegate;
+			replacement = overlay.replacement;
+			return true;
 		}
 
 		@Override
 		public int rowCount() {
-			return delegate.roots();
+			return partial() ? overlay.rows : delegate.roots();
 		}
 
 		@Override
 		public int fiberCount() {
-			return delegate.fibers();
+			return partial() ? overlay.fibers : delegate.fibers();
 		}
 
 		@Override
 		public long quadCount() {
-			return delegate.quads();
+			return partial() ? overlay.quads : delegate.quads();
 		}
 
 		@Override
 		public long firstRow() {
-			return delegate.firstRoot();
+			return partial() ? rowAt(0) : delegate.firstRoot();
 		}
 
 		@Override
 		public long firstNeighbor() {
-			return delegate.firstNeighbor();
+			return partial() ? neighborAt(0, 0) : delegate.firstNeighbor();
 		}
 
 		@Override
 		public int headerTermKindMask(
 				NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn column) {
 			Objects.requireNonNull(column, "column");
+			if (replacement != null) {
+				if (column != TermKindColumn.ROW) {
+					return ALL_TERM_KINDS;
+				}
+				int kind = ValueIds.termKind(replacement.key);
+				return kind <= ValueIds.TERM_KIND_UNKNOWN || kind > ValueIds.TERM_KIND_TRIPLE
+						? ALL_TERM_KINDS
+						: 1 << kind;
+			}
 			int count = column == NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn.ROW
 					? delegate.roots()
 					: delegate.fibers();
@@ -1034,18 +1154,23 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 		@Override
 		public long headerTermKindCount(TermKindColumn column, int kind) {
+			if (partial()) {
+				int mask = headerTermKindMask(column);
+				return mask == ALL_TERM_KINDS ? -1 : mask == (1 << kind) ? quadCount() : 0;
+			}
 			return delegate.kindQuads(column == TermKindColumn.ROW, kind);
 		}
 
 		@Override
 		public boolean headerDisjointIds() {
-			return Long.compareUnsigned(delegate.maxNeighbor(), delegate.firstRoot()) < 0
-					|| Long.compareUnsigned(delegate.minNeighbor(), delegate.lastRoot()) > 0;
+			return replacement == null && (Long.compareUnsigned(delegate.maxNeighbor(), delegate.firstRoot()) < 0
+					|| Long.compareUnsigned(delegate.minNeighbor(), delegate.lastRoot()) > 0);
 		}
 
 		@Override
 		public int headerValueType(TermKindColumn column) {
-			if (format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION || !format.inlinesLiterals()) {
+			if (partial() || format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION
+					|| !format.inlinesLiterals()) {
 				return 0;
 			}
 			int type = delegate.valueType(column == TermKindColumn.ROW);
@@ -1054,24 +1179,25 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 		@Override
 		public long headerMinimumValueId() {
-			return delegate.minValueId();
+			return partial() ? 0 : delegate.minValueId();
 		}
 
 		@Override
 		public long headerMaximumValueId() {
-			return delegate.maxValueId();
+			return partial() ? 0 : delegate.maxValueId();
 		}
 
 		@Override
 		public boolean headerOrderedIntegerNeighbors() {
-			return format != null && format.getVersion() == LmdbStoreFormat.CURRENT_VERSION
+			return replacement == null && format != null && format.getVersion() == LmdbStoreFormat.CURRENT_VERSION
 					&& format.inlinesLiterals() && format.usesOrderedNumericIds()
 					&& delegate.neighborsAreOrderedIntegers();
 		}
 
 		@Override
 		public int headerLiteralDatatypeTag(TermKindColumn column) {
-			if (format == null || headerTermKindMask(column) != 1 << ValueIds.TERM_KIND_LITERAL) {
+			if (replacement != null || format == null
+					|| headerTermKindMask(column) != 1 << ValueIds.TERM_KIND_LITERAL) {
 				return 0;
 			}
 			boolean rows = column == TermKindColumn.ROW;
@@ -1088,27 +1214,33 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 		@Override
 		public boolean hasUnitFiberWeights() {
-			return delegate.hasUnitFiberWeights();
+			return replacement != null ? replacement.fibers == replacement.size : delegate.hasUnitFiberWeights();
 		}
 
 		@Override
 		public boolean hasCommonContext() {
-			return delegate.hasCommonContext();
+			return replacement != null ? replacement.common : delegate.hasCommonContext();
 		}
 
 		@Override
 		public long commonContext() {
-			return delegate.commonContext();
+			return replacement != null ? replacement.commonContext() : delegate.commonContext();
 		}
 
 		@Override
 		public int copyRowQuads(int rowIndex, int fromQuad, int length, long[] neighbors, long[] contexts) {
-			return delegate.copyRootQuads(rowIndex, fromQuad, length, neighbors, contexts);
+			rowIndex = physicalRow(rowIndex);
+			return replacement != null ? replacement.copyQuads(fromQuad, length, neighbors, contexts)
+					: delegate.copyRootQuads(rowIndex, fromQuad, length, neighbors, contexts);
 		}
 
 		@Override
 		public int copyRootCounts(int fromRow, int length, long[] rootTarget, int rootOffset, long[] countTarget,
 				int countOffset) {
+			if (partial()) {
+				return NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.super.copyRootCounts(fromRow, length,
+						rootTarget, rootOffset, countTarget, countOffset);
+			}
 			return delegate.copyRootCounts(fromRow, length, rootTarget, rootOffset, countTarget, countOffset);
 		}
 
@@ -1119,54 +1251,67 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 		@Override
 		public long rowAt(int rowIndex) {
-			return delegate.rootAt(rowIndex);
+			rowIndex = physicalRow(rowIndex);
+			return replacement != null ? replacement.key
+					: delegate.rootAt(rowIndex);
 		}
 
 		@Override
 		public long rowQuadCount(int rowIndex) {
-			return delegate.rootQuadCount(rowIndex);
+			rowIndex = physicalRow(rowIndex);
+			return replacement != null ? replacement.size
+					: delegate.rootQuadCount(rowIndex);
 		}
 
 		@Override
 		public int rowFiberCount(int rowIndex) {
-			return delegate.rootFiberCount(rowIndex);
+			rowIndex = physicalRow(rowIndex);
+			return replacement != null ? replacement.fibers
+					: delegate.rootFiberCount(rowIndex);
 		}
 
 		@Override
 		public long neighborAt(int rowIndex, int localFiber) {
-			return delegate.neighborAt(rowIndex, localFiber);
+			rowIndex = physicalRow(rowIndex);
+			return replacement != null ? replacement.neighbor(localFiber)
+					: delegate.neighborAt(rowIndex, localFiber);
 		}
 
 		@Override
 		public long fiberContextCount(int rowIndex, int localFiber) {
-			return delegate.neighborContextCount(rowIndex, localFiber);
+			rowIndex = physicalRow(rowIndex);
+			return replacement != null ? replacement.weight(localFiber)
+					: delegate.neighborContextCount(rowIndex, localFiber);
 		}
 
 		@Override
 		public int copyRowFibers(int rowIndex, int fromFiber, int length, long[] neighborTarget, int neighborOffset,
 				long[] multiplicityTarget, int multiplicityOffset) {
-			return delegate.copyRootFibers(rowIndex, fromFiber, length, neighborTarget, neighborOffset,
-					multiplicityTarget, multiplicityOffset);
+			rowIndex = physicalRow(rowIndex);
+			return replacement != null ? replacement.copyFibers(fromFiber, length, neighborTarget, neighborOffset,
+					multiplicityTarget, multiplicityOffset)
+					: delegate.copyRootFibers(rowIndex, fromFiber, length, neighborTarget, neighborOffset,
+							multiplicityTarget, multiplicityOffset);
 		}
 
 		@Override
 		public boolean uniformRowTermKind() {
-			return delegate.rowsHaveUniformTermKind();
+			return replacement != null || delegate.rowsHaveUniformTermKind();
 		}
 
 		@Override
 		public boolean uniformRowLiteralDatatype() {
-			return delegate.rowsHaveUniformLiteralDatatype();
+			return replacement == null && delegate.rowsHaveUniformLiteralDatatype();
 		}
 
 		@Override
 		public boolean uniformNeighborTermKind() {
-			return delegate.neighborsHaveUniformTermKind();
+			return replacement == null && delegate.neighborsHaveUniformTermKind();
 		}
 
 		@Override
 		public boolean uniformNeighborLiteralDatatype() {
-			return delegate.neighborsHaveUniformLiteralDatatype();
+			return replacement == null && delegate.neighborsHaveUniformLiteralDatatype();
 		}
 	}
 
@@ -1650,19 +1795,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		prepareKeyDomain(null);
 	}
 
-	private void prepareKeyDomain(Runnable cancellationPoll) {
-		if (domainChangeKeys != null) {
-			return;
-		}
-		long baseCount = baseKeys == null ? 0 : baseKeys.keyCount();
-		if (baseOnly) {
-			domainChangeKeys = NO_KEYS;
-			domainChangeRuns = NO_KEYS;
-			domainCountDeltaPrefix = new int[1];
-			domainKeyCount = baseCount;
-			return;
-		}
-
+	private int candidateCount(Runnable cancellationPoll) {
 		boolean latestSnapshot = applicableGenerationCount == overlays.generationCount();
 		int candidateCount;
 		if (latestSnapshot) {
@@ -1681,6 +1814,17 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 				}
 			}
 		}
+		return candidateCount;
+	}
+
+	private void prepareKeyDomain(Runnable cancellationPoll) {
+		if (domainChangeKeys == null) {
+			prepareKeyDomain(cancellationPoll, baseOnly ? 0 : candidateCount(cancellationPoll));
+		}
+	}
+
+	private void prepareKeyDomain(Runnable cancellationPoll, int candidateCount) {
+		long baseCount = baseKeys == null ? 0 : baseKeys.keyCount();
 		if (candidateCount == 0) {
 			domainChangeKeys = NO_KEYS;
 			domainChangeRuns = NO_KEYS;
@@ -1690,7 +1834,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		}
 
 		long[] candidates = new long[candidateCount];
-		if (latestSnapshot) {
+		if (applicableGenerationCount == overlays.generationCount()) {
 			int[] candidate = { 0 };
 			overlays.forEachLatestRow((generation, generationIndex, row) -> {
 				if (cancellationPoll != null) {

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -34,12 +35,13 @@ import org.junit.jupiter.params.provider.ValueSource;
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class LmdbNativeLexicalTopKTest {
 	private SailRepository repository;
+	private LmdbStore store;
 	private String workers;
 
 	@BeforeAll
 	void populate(@TempDir File dir) {
 		workers = System.setProperty("rdf4j.lmdb.adjacency.lexicalWorkers", "2");
-		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+		store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setDirectAdjacencyMaxBytes(1L << 30));
@@ -47,6 +49,7 @@ class LmdbNativeLexicalTopKTest {
 		try (var connection = repository.getConnection()) {
 			var vf = connection.getValueFactory();
 			var label = vf.createIRI("urn:label");
+			var delta = vf.createIRI("urn:delta");
 			var iri = vf.createIRI("urn:iri");
 			var mixed = vf.createIRI("urn:mixed");
 			var link = vf.createIRI("urn:link");
@@ -61,6 +64,7 @@ class LmdbNativeLexicalTopKTest {
 				connection.add(subject, bulk, value);
 				if (i < 8192) {
 					connection.add(s, label, value);
+					connection.add(s, delta, value);
 					connection.add(s, mixed, subject);
 					connection.add(s, iri, vf.createIRI("urn:shared:🌲" + (200000 - i)));
 					if (i % 5 == 0) {
@@ -190,6 +194,29 @@ class LmdbNativeLexicalTopKTest {
 		check(generated, "?s ?o", "?s <urn:label> ?o FILTER CONTAINS(?o, '22')", "?o", "Pages");
 		check(generated, "?s ?o", "?s <urn:label> ?o FILTER STRSTARTS(?o, 'Middle')",
 				"DESC(STR(?o))", "Pages");
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void overlayKeepsCleanPagesRankable(boolean generated) throws Exception {
+		AdjacencyEngagementTestAccess.eagerFolding(store, false);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI("urn:delta");
+			connection.begin();
+			for (int i = 0; i < 6; i++) {
+				connection.add(vf.createIRI("urn:delta:" + generated + i), predicate,
+						vf.createLiteral("!" + generated + i));
+			}
+			connection.remove(vf.createIRI("urn:s:" + (generated ? 0 : 1)), predicate, null);
+			connection.commit();
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			check(generated, "?s ?o", "?s <urn:delta> ?o", "?o ?s", "Pages");
+			check(generated, "?s ?o", "?s <urn:delta> ?o", "STRLEN(?o) ?o", "Pages");
+			check(generated, "?s ?o", "?s <urn:delta> ?o", "STR(?s) ?o", "Pages");
+		} finally {
+			AdjacencyEngagementTestAccess.eagerFolding(store, true);
+		}
 	}
 
 	private void check(boolean generated, String selection, String body, String order, String metric) {

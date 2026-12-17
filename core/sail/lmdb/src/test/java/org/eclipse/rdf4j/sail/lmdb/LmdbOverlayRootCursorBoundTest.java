@@ -22,12 +22,14 @@ import java.util.TreeMap;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbOverlayRootCursorBoundTest {
 	private static final long PREDICATE = uri(100);
 	private static final long NEIGHBOR = uri(200);
+	private static final long GRAPH = uri(75);
 	private static final int PLANE = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 
 	@ParameterizedTest
@@ -42,7 +44,17 @@ class LmdbOverlayRootCursorBoundTest {
 		verifyDomain(emptyBase, true);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void visiblePageWindowsMatchMergedRuns(boolean emptyBase) throws Exception {
+		verifyDomain(emptyBase, true, true);
+	}
+
 	private void verifyDomain(boolean emptyBase, boolean extraEdges) throws Exception {
+		verifyDomain(emptyBase, extraEdges, false);
+	}
+
+	private void verifyDomain(boolean emptyBase, boolean extraEdges, boolean verifyPages) throws Exception {
 		// Exercise the full unsigned coordinate contract, as the CSF row/neighbor cursor tests do. Numeric
 		// literal signs do not set the raw id's sign bit: double encodings store that sign in their low bits.
 		long negative = Long.MIN_VALUE + uri(50);
@@ -115,6 +127,9 @@ class LmdbOverlayRootCursorBoundTest {
 								base.contextCatalog(), Runnable::run)) {
 					assertThat(adjacency.keyCount()).isEqualTo(expected.size());
 					List<Long> model = new ArrayList<>(expected.keySet());
+					if (verifyPages) {
+						assertVisiblePages(adjacency, model);
+					}
 					long work = 0;
 					for (int i = 0; i < model.size(); i++) {
 						assertThat(adjacency.estimatedWorkBeforeKey(i)).isEqualTo(work);
@@ -198,6 +213,210 @@ class LmdbOverlayRootCursorBoundTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@Test
+	void cleanPagesKeepTheirPhysicalProofsAfterAnInsertionAndRebind() throws Exception {
+		long[] roots = new long[2100];
+		for (int i = 0; i < roots.length; i++) {
+			roots[i] = uri(1000 + i);
+		}
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new Scanner(roots), LmdbAdjacencyCoverage.full(), account,
+				1L << 20, 1L << 17)) {
+			long ordinal = base.bindPredicate(PREDICATE);
+			long physical = base.keyDomain(ordinal, PLANE).pageCount();
+			assertThat(physical).isGreaterThan(1);
+			long[] proof = { roots[0], roots[1], 1, 2, 3 };
+			assertThat(base.lexicalBounds(ordinal, PLANE, physical, 0, proof, true)).isTrue();
+			assertThat(base.lexicalBounds(ordinal, PLANE, physical, -1, proof, true)).isTrue();
+			base.publishIriPrefixDecision(ordinal, PLANE, physical, 0, "urn:base", 1);
+			LmdbAdjacencyArena delta = new LmdbAdjacencyArena(1L << 14);
+			LmdbAdjacencyArenaCatalog catalog = base.arenaCatalog().appendRetained(delta);
+			var encoder = LmdbAdjacencyRunCodec.writingEncoder(base.contextCatalog(), delta);
+			for (int i = 1; i <= 1000; i++) {
+				encoder.accept(uri(i), 0);
+			}
+			var generation = new LmdbAdjacencyDeltaGeneration(2L, delta, catalog,
+					account.tryCharge(MemoryKind.DELTA, delta.capacityBytes()),
+					account.tryCharge(MemoryKind.JAVA_METADATA, LmdbAdjacencyDeltaGeneration.modeledJavaBytes(1)),
+					new long[] { uri(1) }, new byte[] { PLANE }, new long[] { PREDICATE },
+					new long[] { encoder.finish().rootRef });
+			base.contextCatalog().retain();
+			var overlays = new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { generation },
+					base.contextCatalog(), new long[0]);
+			try {
+				var state = new LmdbAdjacencyPublishedState(1L, base, overlays, null, 2L, Long.MAX_VALUE,
+						AdjacencyServingState.ROW_EXACT, 1L, LmdbAdjacencyPlaneStatistics.empty());
+				try (var view = LmdbAdjacencyReadView.exact(2L, state, null);
+						var adjacency = new LmdbDirectNativeAdjacency(view, PREDICATE, ordinal, PLANE,
+								new LmdbAdjacencyArenaCatalog[] { base.arenaCatalog(), catalog }, base.contextCatalog(),
+								Runnable::run)) {
+					long beforePlan = account.totalChargedBytes();
+					long shift = adjacency.pageCount() - physical;
+					long afterPlan = account.totalChargedBytes();
+					assertThat(afterPlan).isGreaterThan(beforePlan);
+					try (var sibling = new LmdbDirectNativeAdjacency(view, PREDICATE, ordinal, PLANE,
+							new LmdbAdjacencyArenaCatalog[] { base.arenaCatalog(), catalog }, base.contextCatalog(),
+							Runnable::run)) {
+						assertThat(sibling.pageCount()).isEqualTo(adjacency.pageCount());
+						assertThat(account.totalChargedBytes()).isEqualTo(afterPlan);
+					}
+					assertThat(shift).isPositive();
+					long[] copy = new long[5];
+					assertThat(adjacency.readLexicalBounds(-1, copy)).isFalse();
+					assertThat(adjacency.publishLexicalBounds(-1, proof)).isFalse();
+					assertThat(adjacency.readLexicalBounds(0, copy)).isFalse();
+					assertThat(adjacency.publishLexicalBounds(0, proof)).isFalse();
+					assertThat(adjacency.iriPrefixDecision(0, "urn:base")).isZero();
+					adjacency.publishIriPrefixDecision(0, "urn:base", -1);
+					assertThat(adjacency.readLexicalBounds(shift, copy)).isTrue();
+					assertThat(copy).containsExactly(proof);
+					assertThat(adjacency.iriPrefixDecision(shift, "urn:base")).isOne();
+					adjacency.publishIriPrefixWeight(shift, "urn:base:some", 4);
+					assertThat(base.iriPrefixWeight(ordinal, PLANE, 0, "urn:base:some")).isEqualTo(4);
+					try (var cursor = adjacency.openPageCursor(0, shift + 1)) {
+						adjacency.rebind(uri(101), -1);
+						long count = 0;
+						for (long i = 0; i < shift; i++) {
+							assertThat(cursor.advance()).isTrue();
+							assertThat(cursor.firstRow()).isEqualTo(uri(1));
+							assertThat(cursor.firstNeighbor()).isEqualTo(uri(1 + count));
+							count += cursor.quadCount();
+						}
+						assertThat(count).isEqualTo(1000);
+						assertThat(cursor.advance()).isTrue();
+						assertThat(cursor.firstRow()).isEqualTo(roots[0]);
+						assertThat(cursor.advance()).isFalse();
+					}
+				}
+			} finally {
+				overlays.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void generationCutReplacesAllContinuationsAndKeepsExactFiberWeights() throws Exception {
+		long[] roots = new long[32_768];
+		for (int i = 0; i < roots.length; i++) {
+			roots[i] = uri(1000 + i);
+		}
+		int plane = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new Scanner(roots), LmdbAdjacencyCoverage.full(), account,
+				1L << 20, 1L << 17)) {
+			long ordinal = base.bindPredicate(PREDICATE);
+			assertThat(base.keyDomain(ordinal, plane).pageCount()).isGreaterThan(1);
+			var sources = new LmdbAdjacencyArenaCatalog[3];
+			sources[0] = base.arenaCatalog();
+			var generations = new LmdbAdjacencyDeltaGeneration[2];
+			for (int i = 0; i < generations.length; i++) {
+				var delta = new LmdbAdjacencyArena(1L << 12);
+				sources[i + 1] = base.arenaCatalog().appendRetained(delta);
+				long handle = 0;
+				if (i == 0) {
+					var encoder = LmdbAdjacencyRunCodec.writingEncoder(base.contextCatalog(), delta);
+					encoder.accept(uri(5), 0);
+					encoder.accept(uri(5), GRAPH);
+					encoder.accept(uri(6), GRAPH);
+					handle = encoder.finish().rootRef;
+				}
+				generations[i] = new LmdbAdjacencyDeltaGeneration(i + 2L, delta, sources[i + 1],
+						account.tryCharge(MemoryKind.DELTA, delta.capacityBytes()),
+						account.tryCharge(MemoryKind.JAVA_METADATA, LmdbAdjacencyDeltaGeneration.modeledJavaBytes(1)),
+						new long[] { NEIGHBOR }, new byte[] { (byte) plane }, new long[] { PREDICATE },
+						new long[] { handle });
+			}
+			base.contextCatalog().retain();
+			var overlays = new LmdbAdjacencyOverlaySet(generations, base.contextCatalog(), new long[0]);
+			try {
+				var state = new LmdbAdjacencyPublishedState(1L, base, overlays, null, 3L, Long.MAX_VALUE,
+						AdjacencyServingState.ROW_EXACT, 1L, LmdbAdjacencyPlaneStatistics.empty());
+				try (var historical = LmdbAdjacencyReadView.exact(2L, state, null);
+						var latest = LmdbAdjacencyReadView.exact(3L, state, null)) {
+					account.refuseKindForTest(MemoryKind.JAVA_METADATA);
+					try (var refused = new LmdbDirectNativeAdjacency(historical, PREDICATE, ordinal, plane, sources,
+							base.contextCatalog(), Runnable::run)) {
+						assertThat(refused.openPageCursor()).isNull();
+						assertThat(refused.pageCount()).isEqualTo(-1L);
+						assertThat(refused.size(refused.find(NEIGHBOR))).isEqualTo(3L);
+					} finally {
+						account.clearRefusalForTest();
+					}
+					try (var old = new LmdbDirectNativeAdjacency(historical, PREDICATE, ordinal, plane, sources,
+							base.contextCatalog(), Runnable::run);
+							var current = new LmdbDirectNativeAdjacency(latest, PREDICATE, ordinal, plane, sources,
+									base.contextCatalog(), Runnable::run);
+							var pages = old.openPageCursor()) {
+						assertThat(old.pageCount()).isOne();
+						assertThat(old.quadCount()).isEqualTo(3);
+						assertThat(current.pageCount()).isZero();
+						assertThat(current.quadCount()).isZero();
+						assertThat(pages.advance()).isTrue();
+						assertThat(pages.hasUnitFiberWeights()).isFalse();
+						assertThat(pages.hasCommonContext()).isFalse();
+						assertThat(pages.countContext(GRAPH, false)).isEqualTo(2);
+						assertThat(pages.countContext(GRAPH, true)).isOne();
+						assertThat(pages.countContext(0, false)).isOne();
+						long[] ids = new long[3];
+						long[] weights = new long[3];
+						assertThat(pages.copyRowFibers(0, 0, 3, ids, 1, weights, 1)).isEqualTo(2);
+						assertThat(ids).containsExactly(0, uri(5), uri(6));
+						assertThat(weights).containsExactly(0, 2, 1);
+						assertThat(pages.advance()).isFalse();
+					}
+				}
+			} finally {
+				overlays.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void assertVisiblePages(LmdbDirectNativeAdjacency adjacency, List<Long> model) {
+		long pages = adjacency.pageCount();
+		assertThat(pages).isPositive();
+		List<Long> rows = new ArrayList<>();
+		long quads = 0;
+		try (var all = adjacency.openPageCursor()) {
+			for (long page = 0; page < pages; page++) {
+				assertThat(all.advance()).isTrue();
+				try (var range = adjacency.openPageCursor(page, page + 1)) {
+					assertThat(range.advance()).isTrue();
+					assertThat(range.rowCount()).isEqualTo(all.rowCount());
+					assertThat(range.quadCount()).isEqualTo(all.quadCount());
+					long pageQuads = 0;
+					for (int row = 0; row < range.rowCount(); row++) {
+						long root = range.rowAt(row);
+						rows.add(root);
+						assertThat(root).isEqualTo(all.rowAt(row));
+						long run = adjacency.find(root);
+						int size = Math.toIntExact(adjacency.size(run));
+						assertThat(range.rowQuadCount(row)).isEqualTo(size);
+						assertThat(range.rowFiberCount(row)).isEqualTo(size);
+						long[] neighbors = new long[size];
+						long[] contexts = new long[size];
+						assertThat(range.copyRowQuads(row, 0, size, neighbors, contexts)).isEqualTo(size);
+						for (int i = 0; i < size; i++) {
+							assertThat(neighbors[i]).isEqualTo(adjacency.neighborAt(run, i));
+							assertThat(contexts[i]).isEqualTo(adjacency.contextAt(run, i));
+							assertThat(range.neighborAt(row, i)).isEqualTo(neighbors[i]);
+							assertThat(range.fiberContextCount(row, i)).isOne();
+						}
+						pageQuads += size;
+					}
+					assertThat(all.countContext(0, false)).isEqualTo(pageQuads);
+					assertThat(range.quadCount()).isEqualTo(pageQuads);
+					quads += pageQuads;
+					assertThat(range.advance()).isFalse();
+				}
+			}
+			assertThat(all.advance()).isFalse();
+		}
+		assertThat(rows).containsExactlyElementsOf(model);
+		assertThat(adjacency.quadCount()).isEqualTo(quads);
+	}
+
 	private static long uri(long ordinal) {
 		return ValueIds.createId(ValueIds.T_URI, ordinal);
 	}
@@ -222,6 +441,7 @@ class LmdbOverlayRootCursorBoundTest {
 
 		@Override
 		public void scanContexts(ContextConsumer consumer) {
+			consumer.context(GRAPH);
 		}
 
 		@Override

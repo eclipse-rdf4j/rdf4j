@@ -112,6 +112,12 @@ final class LmdbAdjacencyMemoryAccount {
 			this.bytes = bytes;
 		}
 
+		/** Independently owned allocation from the same store budget. */
+		synchronized Charge trySibling(MemoryKind kind, long bytes) {
+			ensureOpen();
+			return account.tryCharge(kind, bytes);
+		}
+
 		synchronized long bytes() {
 			return bytes;
 		}

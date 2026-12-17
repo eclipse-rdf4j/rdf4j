@@ -148,7 +148,7 @@ final class LmdbAdjacencyRunCodec {
 		/**
 		 * Facts about the whole source that a merge needs when it writes a singleton node over this slice, recorded by
 		 * {@link #wholePersistentSource} from the resolution it performs anyway so the merge resolves the source once
-		 * instead of four times per row; unknown (false) for slices built elsewhere.
+		 * instead of four times per row; direct leaves also retain facts from their resolved cursor.
 		 */
 		final boolean factsKnown;
 		final int singletonLevel;
@@ -157,6 +157,11 @@ final class LmdbAdjacencyRunCodec {
 
 		SourceSlice(LmdbAdjacencyArenaCatalog catalog, long handle, long sourceOrdinal, long count,
 				long firstNeighbor, long firstContext, int kind) {
+			this(catalog, handle, sourceOrdinal, count, firstNeighbor, firstContext, kind, null);
+		}
+
+		private SourceSlice(LmdbAdjacencyArenaCatalog catalog, long handle, long sourceOrdinal, long count,
+				long firstNeighbor, long firstContext, int kind, RunCursor resolved) {
 			this.catalog = catalog;
 			this.handle = handle;
 			this.registry = null;
@@ -167,10 +172,12 @@ final class LmdbAdjacencyRunCodec {
 			this.firstNeighbor = firstNeighbor;
 			this.firstContext = firstContext;
 			this.kind = kind;
-			this.factsKnown = false;
+			// Reopening a CSF row walks its continuation pages. Copy the immutable facts once per
+			// slice without retaining the mutable cursor or deriving the domain from a single value.
+			this.factsKnown = resolved != null;
 			this.singletonLevel = 0;
-			this.contextsPresent = false;
-			this.orderedIntegerDomain = false;
+			this.contextsPresent = resolved != null && resolved.contextsPresent;
+			this.orderedIntegerDomain = resolved != null && (resolved.tag & TAG_ORDERED_INTEGER) != 0;
 		}
 
 		SourceSlice(LmdbAdjacencySourceRegistry registry, int sourceId, long sourceRef, long sourceOrdinal, long count,
@@ -222,7 +229,7 @@ final class LmdbAdjacencyRunCodec {
 			for (long from = 0; from < cursor.edgeCount; from += targetEdges) {
 				long count = Math.min(targetEdges, cursor.edgeCount - from);
 				result.add(new SourceSlice(catalog, handle, from, count, neighborAt(cursor, from),
-						contextAt(contexts, cursor, from), kind));
+						contextAt(contexts, cursor, from), kind, cursor));
 			}
 			return;
 		}
@@ -258,7 +265,7 @@ final class LmdbAdjacencyRunCodec {
 				long take = Math.min(targetEdges, count - from);
 				long ordinal = sourceOrdinal + from;
 				result.add(new SourceSlice(catalog, childHandle, ordinal, take, neighborAt(child, ordinal),
-						contextAt(contexts, child, ordinal), kind));
+						contextAt(contexts, child, ordinal), kind, child));
 			}
 		}
 	}
@@ -314,6 +321,90 @@ final class LmdbAdjacencyRunCodec {
 			this.sourceId = sourceId;
 			this.sourceRef = sourceRef;
 			this.kind = kind;
+		}
+	}
+
+	/**
+	 * Fold-local proof of unchanged CSF ranges in one persistent overlay run. Directory leaves are usually much shorter
+	 * than a CSF page. Merge consecutive leaves in both ordinal spaces before probing page coverage. If a row has more
+	 * disjoint slices than fit, fall back to the ordinary exact comparison.
+	 */
+	static final class BaseSlices {
+		private static final int STRIDE = 3;
+		private final long[] ranges = new long[256 * STRIDE];
+		private int size;
+		private int position;
+		private long sourceCount;
+
+		void capture(RunCursor cursor, ImmutablePagedQuadCsfIndex source, long sourceRef) {
+			size = 0;
+			position = 0;
+			sourceCount = -1;
+			if (cursor.codec == CODEC_COMPOSITE && cursor.compositeVersion == PERSISTENT_COMPOSITE_VERSION
+					&& cursor.boundContext < 0 && !collect(cursor, source, sourceRef, 0)) {
+				size = 0;
+			}
+		}
+
+		private boolean collect(RunCursor node, ImmutablePagedQuadCsfIndex source, long sourceRef, long start) {
+			node.pollCancellation();
+			long at = start;
+			int children = node.segment.get(LmdbAdjacencyArena.U32_LE, node.baseOffset + 4);
+			for (int i = 0; i < children; i++) {
+				PersistentChild child = persistentChild(node, i);
+				if (child.kind == PERSISTENT_CHILD_NODE) {
+					if (!collect(resolvePersistentChild(node, child), source, sourceRef, at)) {
+						return false;
+					}
+				} else if (child.kind == LEAF_CSF_SLICE && child.sourceRef == sourceRef
+						&& node.registry.csf(child.sourceId) == source) {
+					// Registries are local to a base generation. The same numeric ID and local row reference
+					// can denote a different row after a prefix fold. Require the pinned CSF object above.
+					if (sourceCount < 0) {
+						sourceCount = resolvePersistentChild(node, child).edgeCount;
+					}
+					if (child.sourceOrdinal < 0 || child.sourceOrdinal > sourceCount - child.count) {
+						throw new IllegalStateException("persistent leaf source slice is out of range");
+					}
+					if (!append(child.sourceOrdinal, at, child.count)) {
+						return false;
+					}
+				}
+				at = Math.addExact(at, child.count);
+			}
+			if (at - start != node.edgeCount) {
+				throw new IllegalStateException("persistent directory has inconsistent edge count");
+			}
+			return true;
+		}
+
+		private boolean append(long oldStart, long newStart, long count) {
+			if (size > 0) {
+				long previousEnd = ranges[size - STRIDE + 1];
+				if (oldStart < previousEnd) {
+					return false;
+				}
+				if (oldStart == previousEnd && newStart - oldStart == ranges[size - 1]) {
+					ranges[size - STRIDE + 1] += count;
+					return true;
+				}
+			}
+			if (size == ranges.length) {
+				return false;
+			}
+			ranges[size++] = oldStart;
+			ranges[size++] = oldStart + count;
+			ranges[size++] = newStart - oldStart;
+			return true;
+		}
+
+		long sharedOrdinal(long from, int length) {
+			while (position < size && ranges[position + 1] <= from) {
+				position += STRIDE;
+			}
+			return position < size && ranges[position] <= from && ranges[position + 1] - from >= length
+					? from + ranges[position + 2]
+					: -1;
 		}
 	}
 

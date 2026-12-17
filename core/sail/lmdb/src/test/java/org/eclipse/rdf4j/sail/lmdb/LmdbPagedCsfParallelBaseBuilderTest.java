@@ -223,10 +223,97 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			verify(worker).close();
 			coordinator.install(base, new long[] { PREDICATE });
 			verify(base).installLexicalPage(eq(PREDICATE), eq(plane), eq(0L), any(), eq(0));
-			verify(base, never()).installLexicalPage(eq(PREDICATE), eq(plane), eq(1L), any(), eq(6));
+			verify(base, never()).installLexicalPage(eq(PREDICATE), eq(plane), eq(1L), any(),
+					eq(LmdbInMemoryAdjacencyIndex.IRI_WORDS));
 		}
 		verify(fragment).retain();
 		verify(fragment).close();
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void lexicalRootVisitsAreIndependentOfDictionaryReads() throws Exception {
+		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
+		var previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		events.start();
+		logger.addAppender(events);
+		logger.setLevel(Level.INFO);
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		var worker = mock(LmdbLexicalAccumulator.class);
+		when(snapshot.openWorker(any())).thenReturn(worker);
+		var fragment = mock(ImmutablePagedQuadCsfIndex.class);
+		var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
+		when(fragment.predicateCount()).thenReturn(1);
+		when(fragment.pageCount()).thenReturn(1);
+		when(fragment.keyDomain(0, 0)).thenReturn(domain);
+		when(domain.pageCount()).thenReturn(1L);
+		when(domain.pageCursor(0, 1)).thenReturn(cursor);
+		when(cursor.advance()).thenReturn(true, false);
+		when(cursor.roots()).thenReturn(2);
+		when(cursor.quads()).thenReturn(3L);
+		when(cursor.kindQuads(true, ValueIds.TERM_KIND_BNODE)).thenReturn(3L);
+		when(cursor.rootAt(0)).thenReturn(ValueIds.createId(ValueIds.T_BNODE, 1));
+		when(cursor.rootAt(1)).thenReturn(ValueIds.createId(ValueIds.T_BNODE, 2));
+		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 1, 1, System.nanoTime())) {
+			coordinator.completed(0, 0, fragment, 0, System.nanoTime(), 0, 2, 2, 2, PREDICATE, PREDICATE);
+			coordinator.finish();
+			coordinator.install(mock(LmdbInMemoryAdjacencyIndex.class), new long[] { PREDICATE });
+			assertThat(events.list.stream().map(ILoggingEvent::getFormattedMessage))
+					.anyMatch(message -> message.contains("keys=2 dictionaryReads=0"));
+		} finally {
+			logger.setLevel(previous);
+			logger.detachAppender(events);
+			events.stop();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void foldSharesAlignedBlocksAndRepacksShiftedPagesWithoutReusingHoles() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var previous = mock(LmdbInMemoryAdjacencyIndex.class);
+		var next = mock(LmdbInMemoryAdjacencyIndex.class);
+		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
+		when(next.predicateCatalog()).thenReturn(catalog);
+		when(catalog.rawForOrdinal(0)).thenReturn(PREDICATE);
+		when(next.baseRevision()).thenReturn(2L);
+		var prefix = mock(LmdbAdjacencyOverlaySet.class);
+		when(prefix.hasApplicableRows(2, 1, PREDICATE)).thenReturn(true);
+		var before = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		var after = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		when(previous.keyDomain(0, 1)).thenReturn(before);
+		when(next.keyDomain(0, 1)).thenReturn(after);
+		when(after.pageCount()).thenReturn(129L);
+		doAnswer(call -> {
+			ImmutablePagedQuadCsfIndex.SharedPageRangeConsumer ranges = call.getArgument(1);
+			ranges.accept(0, 0, 64);
+			ranges.accept(64, 65, 64);
+			return null;
+		}).when(after).forEachSharedPageRange(eq(before), any());
+		try (var updated = LmdbPageSummaries.create(1, account)) {
+			try (var old = LmdbPageSummaries.create(1, account)) {
+				long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+				for (int i = 0; i < 128; i++) {
+					words[0] = words[1] = i + 1;
+					words[5] = i;
+					assertThat(old.install(1, 128, i, words, 0)).isTrue();
+				}
+				updated.fold(next, previous, old, prefix, null);
+				assertThat(updated.sharedPages).isEqualTo(64);
+				assertThat(updated.copiedPages).isEqualTo(64);
+				assertThat(updated.missingPages).isOne();
+				assertThat(updated.plane(1).data(0)).isSameAs(old.plane(1).data(0));
+				assertThat(updated.plane(1).data(65)).isNotSameAs(old.plane(1).data(64));
+			}
+			var plane = updated.plane(1);
+			assertThat(plane.data(64)[0]).isZero();
+			assertThat(plane.sum).isEqualTo(127 * 128 / 2);
+			assertThat(plane.data(128)[0]).isEqualTo(128);
+			assertThat(account.totalChargedBytes()).isEqualTo(updated.bytes);
+		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 

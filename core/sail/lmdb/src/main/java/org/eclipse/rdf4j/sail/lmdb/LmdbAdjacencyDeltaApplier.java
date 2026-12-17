@@ -214,8 +214,9 @@ final class LmdbAdjacencyDeltaApplier {
 
 			// ---------------- subpass B: replay identical merges into the reserved arena ----------------
 			RowPlan emit = new RowPlan(0);
-			EmitState emitState = new EmitState(arena, catalog, extendedContexts);
+			EmitState emitState = new EmitState(arena, catalog, extendedContexts, Math.toIntExact(plan.changedRows));
 			mergeDirection(outgoing, true, extendedContexts, emit, plan, emitState, oldCursor);
+			int split = emitState.directory.size;
 			mergeDirection(incoming, false, extendedContexts, emit, plan, emitState, oldCursor);
 			if (emit.changedRows != plan.changedRows || emit.changedRunBytes != plan.changedRunBytes
 					|| plan.cursor != plan.size || plan.cachedChangedRowCursor != plan.cachedChangedRowCount) {
@@ -227,7 +228,7 @@ final class LmdbAdjacencyDeltaApplier {
 			}
 
 			// merge the two direction-sorted directory slices into one strictly sorted directory
-			Directory directory = emitState.directory.sortedCopy();
+			Directory directory = emitState.directory.merge(split);
 
 			long actualBytes = arena.capacityBytes();
 			if (actualBytes != reservedBytes) {
@@ -313,10 +314,16 @@ final class LmdbAdjacencyDeltaApplier {
 
 	private int[] sortedOrder(boolean outgoingDirection) {
 		int[] order = new int[sealed.eventCount];
-		for (int i = 0; i < order.length; i++) {
+		boolean sorted = true;
+		for (int i = 1; i < order.length; i++) {
 			order[i] = i;
+			if (sorted && compareEvents(i - 1, i, outgoingDirection) > 0) {
+				sorted = false;
+			}
 		}
-		mergeSort(order, new int[order.length], 0, order.length, outgoingDirection);
+		if (!sorted) {
+			mergeSort(order, new int[order.length], 0, order.length, outgoingDirection);
+		}
 		return order;
 	}
 
@@ -327,6 +334,9 @@ final class LmdbAdjacencyDeltaApplier {
 		int mid = (from + to) >>> 1;
 		mergeSort(values, scratch, from, mid, outgoingDirection);
 		mergeSort(values, scratch, mid, to, outgoingDirection);
+		if (compareEvents(values[mid - 1], values[mid], outgoingDirection) <= 0) {
+			return;
+		}
 		System.arraycopy(values, from, scratch, from, to - from);
 		int left = from;
 		int right = mid;
@@ -498,10 +508,11 @@ final class LmdbAdjacencyDeltaApplier {
 		final LmdbAdjacencyArena arena;
 		final LmdbAdjacencyArenaCatalog catalog;
 		final LmdbAdjacencyContextCatalog contexts;
-		final Directory directory = new Directory();
+		final Directory directory;
 
 		EmitState(LmdbAdjacencyArena arena, LmdbAdjacencyArenaCatalog catalog,
-				LmdbAdjacencyContextCatalog contexts) {
+				LmdbAdjacencyContextCatalog contexts, int rows) {
+			directory = new Directory(rows);
 			this.arena = arena;
 			this.catalog = catalog;
 			this.contexts = contexts;
@@ -509,19 +520,20 @@ final class LmdbAdjacencyDeltaApplier {
 	}
 
 	private static final class Directory {
-		long[] keys = new long[8];
-		byte[] planes = new byte[8];
-		long[] predicates = new long[8];
-		long[] runRefs = new long[8];
+		final long[] keys;
+		final byte[] planes;
+		final long[] predicates;
+		final long[] runRefs;
 		int size;
 
+		Directory(int count) {
+			keys = new long[count];
+			planes = new byte[count];
+			predicates = new long[count];
+			runRefs = new long[count];
+		}
+
 		void add(long key, int plane, long predicate, long runRef) {
-			if (size == keys.length) {
-				keys = Arrays.copyOf(keys, keys.length * 2);
-				planes = Arrays.copyOf(planes, planes.length * 2);
-				predicates = Arrays.copyOf(predicates, predicates.length * 2);
-				runRefs = Arrays.copyOf(runRefs, runRefs.length * 2);
-			}
 			keys[size] = key;
 			planes[size] = (byte) plane;
 			predicates[size] = predicate;
@@ -529,35 +541,30 @@ final class LmdbAdjacencyDeltaApplier {
 			size++;
 		}
 
-		/** Sorts by unsigned (rawKey, plane, rawPredicate); each direction pass appended in this order already. */
-		Directory sortedCopy() {
-			Integer[] order = new Integer[size];
-			for (int i = 0; i < size; i++) {
-				order[i] = i;
+		// The two streams never have the same plane. Predicate order is already final within each stream.
+		private boolean before(int a, int b) {
+			int cmp = Long.compareUnsigned(keys[a], keys[b]);
+			return cmp < 0 || cmp == 0 && planes[a] < planes[b];
+		}
+
+		Directory merge(int split) {
+			if (split == 0 || split == size || before(split - 1, split)) {
+				return this;
 			}
-			Arrays.sort(order, (a, b) -> {
-				int cmp = Long.compareUnsigned(keys[a], keys[b]);
-				if (cmp != 0) {
-					return cmp;
-				}
-				cmp = Byte.compare(planes[a], planes[b]);
-				if (cmp != 0) {
-					return cmp;
-				}
-				return Long.compareUnsigned(predicates[a], predicates[b]);
-			});
-			Directory sorted = new Directory();
-			sorted.keys = new long[size];
-			sorted.planes = new byte[size];
-			sorted.predicates = new long[size];
-			sorted.runRefs = new long[size];
+			Directory sorted = new Directory(size);
+			int left = 0;
+			int right = split;
+			while (left < split && right < size) {
+				int i = before(left, right) ? left++ : right++;
+				sorted.add(keys[i], planes[i], predicates[i], runRefs[i]);
+			}
+			int from = left == split ? right : left;
+			int remaining = size - sorted.size;
+			System.arraycopy(keys, from, sorted.keys, sorted.size, remaining);
+			System.arraycopy(planes, from, sorted.planes, sorted.size, remaining);
+			System.arraycopy(predicates, from, sorted.predicates, sorted.size, remaining);
+			System.arraycopy(runRefs, from, sorted.runRefs, sorted.size, remaining);
 			sorted.size = size;
-			for (int i = 0; i < size; i++) {
-				sorted.keys[i] = keys[order[i]];
-				sorted.planes[i] = planes[order[i]];
-				sorted.predicates[i] = predicates[order[i]];
-				sorted.runRefs[i] = runRefs[order[i]];
-			}
 			return sorted;
 		}
 	}

@@ -87,6 +87,63 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void foldRetainsUntouchedBoundsAndReplacesDeletedWinner(boolean synchronous) throws Exception {
+		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, Boolean.toString(synchronous));
+		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		repository = new SailRepository(store);
+		try (var writer = repository.getConnection()) {
+			var label = iri("label");
+			var a = iri("a");
+			var z = iri("z");
+			writer.begin();
+			writer.add(a, RDF.TYPE, PERSON);
+			writer.add(z, label, VF.createLiteral("a sufficiently long label"));
+			writer.commit();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			long typeId, labelId, aId, zId;
+			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				typeId = source.idOf(RDF.TYPE);
+				labelId = source.idOf(label);
+				aId = source.idOf(a);
+				zId = source.idOf(z);
+			}
+			int out = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+			int in = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			try (var pinned = direct.acquire(backing.getTripleStore().getDataRevision())) {
+				var old = pinned.state().base();
+				long[] ids = new long[2];
+				assertThat(old.iriBounds(old.bindPredicate(typeId), out, 0, ids)).isTrue();
+				assertThat(ids).containsExactly(aId, aId);
+				assertThat(old.lexicalLengthSum(old.bindPredicate(labelId), in, 1, -1)).isEqualTo(25);
+				writer.begin();
+				writer.remove(a, RDF.TYPE, PERSON);
+				writer.add(z, RDF.TYPE, MACHINE);
+				writer.commit();
+				direct.awaitCompactionForTest();
+				var next = direct.publishedStateForTest().base();
+				assertThat(next).isNotSameAs(old);
+				var work = direct.snapshotMetrics().foldWork;
+				assertThat(work.sharedPages()).isPositive();
+				assertThat(work.rebuiltPages()).isPositive();
+				assertThat(work.newNativeBytes()).isPositive();
+				assertThat(next.lexicalLengthSum(next.bindPredicate(labelId), in, 1, -1)).isEqualTo(25);
+				assertThat(next.iriBounds(next.bindPredicate(typeId), out, 0, ids)).isTrue();
+				assertThat(ids).containsExactly(zId, zId);
+				assertThat(old.iriBounds(old.bindPredicate(typeId), out, 0, ids)).isTrue();
+				assertThat(ids).containsExactly(aId, aId);
+			}
+		}
+	}
+
 	@ParameterizedTest(name = "automatic fold restores type-count metadata with synchronousMaintenance={0}")
 	@ValueSource(booleans = { true, false })
 	void automaticFoldsRestoreDistinctCountsAndKeepPinnedSnapshots(boolean synchronousMaintenance) throws Exception {

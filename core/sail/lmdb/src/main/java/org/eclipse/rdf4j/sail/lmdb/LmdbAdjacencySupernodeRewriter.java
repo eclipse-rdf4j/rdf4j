@@ -353,7 +353,7 @@ final class LmdbAdjacencySupernodeRewriter {
 		for (int leaf = 0; leaf < source.size();) {
 			if (!rewrite[leaf]) {
 				output.add(new Leaf(source.get(leaf)));
-				ordered &= LmdbAdjacencyRunCodec.orderedIntegerDomain(source.get(leaf));
+				ordered = ordered && LmdbAdjacencyRunCodec.orderedIntegerDomain(source.get(leaf));
 				leaf++;
 				continue;
 			}
@@ -405,8 +405,6 @@ final class LmdbAdjacencySupernodeRewriter {
 		for (Leaf leaf : output) {
 			resultCount = Math.addExact(resultCount, leaf.count);
 			contextsPresent |= leaf.firstContext != 0;
-			ordered &= leaf.reused == null ? ValueIds.isOrderedInteger(leaf.firstNeighbor)
-					: LmdbAdjacencyRunCodec.orderedIntegerDomain(leaf.reused);
 		}
 		return new RewritePlan(true, resultCount == 0, output, resultCount, contextsPresent, ordered, decoded, encoded,
 				source.size());
