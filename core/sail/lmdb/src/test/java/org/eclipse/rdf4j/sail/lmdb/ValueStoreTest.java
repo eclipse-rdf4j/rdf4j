@@ -30,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.system.MemoryUtil.memByteBuffer;
 import static org.lwjgl.util.lmdb.LMDB.MDB_BAD_TXN;
 import static org.lwjgl.util.lmdb.LMDB.MDB_CREATE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
@@ -192,6 +193,48 @@ public class ValueStoreTest {
 		// per reopen and would exhaust the 57-bit value space after a few dozen reopen cycles
 		assertTrue("value counter must continue compactly across reopen: first=" + firstValue + " second="
 				+ secondValue, secondValue <= firstValue + 16);
+	}
+
+	@Test
+	public void orderedWorkerReadsAvoidRepeatedKeySeeks() throws Exception {
+		var config = new LmdbStoreConfig();
+		var store = new CountingValueStore(new File(dataDir, "ordered-worker"), config);
+		try (var triples = new TripleStore(new File(dataDir, "ordered-triples"), config, store)) {
+			long[] ids = new long[2304];
+			byte[][] expected = new byte[ids.length][];
+			ValueStore.ValueDataReader<byte[]> copy = (address, length) -> {
+				byte[] bytes = new byte[length];
+				memByteBuffer(address, length).get(bytes);
+				return bytes;
+			};
+			store.startTransaction(true);
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(store.createLiteral("ordered dictionary scan label number " + i));
+			}
+			store.commit();
+			for (int i = 0; i < ids.length; i++) {
+				expected[i] = store.withData(ids[i], copy);
+				assertNotNull(expected[i]);
+			}
+			try (var pinned = triples.getTxnManager().reserveReadTxn(false);
+					var txn = pinned.startPinned(triples::getDataRevision);
+					var reservation = store.reserveReadSnapshot();
+					var snapshot = reservation.start(txn);
+					var reader = snapshot.openWorkerDictionaryReader()) {
+				assertNotNull(reader);
+				store.encodedKeys = 0;
+				for (int i = 0; i < ids.length; i++) {
+					assertArrayEquals(expected[i], store.withData(ids[i], copy));
+				}
+				assertTrue("Dense scan encoded " + store.encodedKeys + " seek keys",
+						store.encodedKeys < ids.length / 4);
+				for (int i : new int[] { 2, 2, 3, 100, 105, 108, 109, 110, 1701, 0, 1 }) {
+					assertArrayEquals(expected[i], store.withData(ids[i], copy));
+				}
+			}
+		} finally {
+			store.close();
+		}
 	}
 
 	@Test
@@ -5235,6 +5278,14 @@ public class ValueStoreTest {
 	private static final class CountingValueStore extends ValueStore {
 
 		private int readTransactionCount;
+		private int encodedKeys;
+
+		@Override
+		protected ByteBuffer id2data(ByteBuffer buffer, long id) {
+			encodedKeys++;
+			return super.id2data(buffer, id);
+		}
+
 		private Value borrowedLookup;
 		private Long borrowedLookupId;
 

@@ -6722,6 +6722,68 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		});
 	}
 
+	/**
+	 * Merge a stream of increasing requests with the ID section of a single read cursor. ID keys are ordered unsigned
+	 * varints. Their numeric distance says nothing about the number of intervening records. Bound the walk and back off
+	 * after a miss so sparse probes do not turn into a dictionary scan. No borrowed address is retained here. The
+	 * caller must reset after any other operation that moves or renews the cursor.
+	 */
+	private static final class DictionaryScan {
+		private static final int MAX_STEPS = 16;
+		private static final int RETRY_AFTER = 32;
+		private long previous = -1L;
+		private int increasing;
+
+		void reset() {
+			previous = -1L;
+			increasing = 0;
+		}
+
+		boolean find(ValueStore store, long cursor, ByteBuffer buffer, MDBVal key, MDBVal data, long id)
+				throws IOException {
+			long from = previous;
+			// An error, including a failed key encoding, must not leave a reusable position.
+			previous = -1L;
+			if (from >= 0 && id > from) {
+				if (increasing >= 2) {
+					if (advance(cursor, key, data, id)) {
+						previous = id;
+						return true;
+					}
+					increasing = -RETRY_AFTER;
+				} else {
+					increasing++;
+				}
+			} else {
+				increasing = 0;
+			}
+			LmdbUtil.setMDBValData(key, store.id2data(buffer.clear(), id).flip());
+			if (E(mdb_cursor_get(cursor, key, data, MDB_SET)) != MDB_SUCCESS) {
+				return false;
+			}
+			previous = id;
+			return true;
+		}
+
+		private static boolean advance(long cursor, MDBVal key, MDBVal data, long id) throws IOException {
+			for (int step = 0; step < MAX_STEPS; step++) {
+				if (E(mdb_cursor_get(cursor, key, data, MDB_NEXT)) != MDB_SUCCESS) {
+					return false;
+				}
+				long address = LmdbUtil.mdbValDataAddress(key);
+				int size = LmdbUtil.mdbValSize(key);
+				if (size < 2 || LmdbUtil.getByte(address) != ID_KEY || Varint.lengthAt(address + 1) != size - 1) {
+					return false;
+				}
+				long found = Varint.readUnsigned(address + 1);
+				if (found >= id) {
+					return found == id && Varint.calcLengthUnsigned(id) == size - 1;
+				}
+			}
+			return false;
+		}
+	}
+
 	/** Result-local, direct-mapped cache. Never retain a transaction, a native buffer or a borrowed record. */
 	static final class Utf8Projection implements PackedResults.Dictionary {
 		private static final int SLOTS = 1024;
@@ -6777,8 +6839,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			ValueStore store = snapshot.valueStore();
 			try {
 				return store.withSnapshotDictionary(snapshot, (stack, txn) -> {
-					var reader = new Reader(store, stack, txn);
-					return capture.applyAsInt(reader);
+					PointerBuffer handle = stack.mallocPointer(1);
+					E(mdb_cursor_open(txn, store.dbi, handle));
+					long cursor = handle.get(0);
+					try {
+						return capture.applyAsInt(new Reader(store, stack, cursor));
+					} finally {
+						mdb_cursor_close(cursor);
+					}
 				});
 			} catch (IOException e) {
 				throw new SailException(e);
@@ -6787,14 +6855,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 		private final class Reader {
 			private final ValueStore store;
-			private final long txn;
+			private final long cursor;
+			private final DictionaryScan scan = new DictionaryScan();
 			private final ByteBuffer buffer;
 			private final MDBVal key;
 			private final MDBVal value;
 
-			Reader(ValueStore store, MemoryStack stack, long txn) {
+			Reader(ValueStore store, MemoryStack stack, long cursor) {
 				this.store = store;
-				this.txn = txn;
+				this.cursor = cursor;
 				buffer = store.idBuffer(stack);
 				key = MDBVal.malloc(stack);
 				value = MDBVal.malloc(stack);
@@ -6856,17 +6925,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 			/** Borrow the record only inside the snapshot transaction, without allocating a buffer per miss. */
 			private int record(long id) {
-				LmdbUtil.setMDBValData(key, store.id2data(buffer.clear(), id).flip());
-				int rc = mdb_get(txn, store.dbi, key, value);
-				if (rc == MDB_NOTFOUND) {
-					return -1;
-				}
-				if (rc != MDB_SUCCESS) {
-					try {
-						E(rc);
-					} catch (IOException e) {
-						throw new SailException(e);
+				try {
+					if (!scan.find(store, cursor, buffer, key, value, id)) {
+						return -1;
 					}
+				} catch (IOException e) {
+					throw new SailException(e);
 				}
 				int length = LmdbUtil.mdbValSize(value);
 				if (length == 0) {
@@ -12213,6 +12277,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private MDBVal key;
 		private MDBVal data;
 		private DictionaryReadAhead ahead;
+		private final DictionaryScan scan = new DictionaryScan();
 
 		private WorkerDictionaryReader(ReadContext context, ValueStoreRevision.Lazy revision, EpochReservation epoch) {
 			this.context = context;
@@ -12300,9 +12365,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					}
 				}
 			}
-			LmdbUtil.setMDBValData(key, id2data(encodedKey.clear(), id).flip());
-			int rc = E(mdb_cursor_get(cursor.handle, key, data, MDB_SET));
-			if (rc == MDB_NOTFOUND) {
+			if (!scan.find(ValueStore.this, cursor.handle, encodedKey, key, data, id)) {
 				throw new MissingRetainedValueException(id);
 			}
 			long address = LmdbUtil.mdbValDataAddress(data);
@@ -12312,6 +12375,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					// The last key is only a second point known to lie inside this same mapping. It need not be
 					// physically last. Hint nothing beyond it, even on a fragmented database. Moving a read-only
 					// cursor does not invalidate the payload, which remains borrowed until the transaction ends.
+					scan.reset();
 					if (E(mdb_cursor_get(cursor.handle, key, data, MDB_LAST)) == MDB_SUCCESS) {
 						ahead.boundBy(LmdbUtil.mdbValDataAddress(key));
 					}
@@ -12323,6 +12387,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 		/** Caller holds the lease's transaction monitor. */
 		private void releaseCursor() {
+			scan.reset();
 			if (cursor != null) {
 				reader.recordCursors.release(cursor, false);
 				cursor = null;
