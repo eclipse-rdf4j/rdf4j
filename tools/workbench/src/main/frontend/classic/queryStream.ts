@@ -7988,7 +7988,7 @@ namespace workbench {
              */
             private scrollMode = '';
             private floatingSignature = '';
-            private pageEndIntent = false;
+            private pageEndIntent: 'native' | 'follow' | null = null;
             private reflowAnchor: { row: number; within: number; end: boolean } = null;
             private viewportMeasurement: { width: number; height: number } = null;
             private tablePosition: ResultScrollPosition = { logical: 0, physical: 0, committed: 0 };
@@ -8220,6 +8220,7 @@ namespace workbench {
                     return;
                 }
                 this.suspended = true;
+                this.pageEndIntent = null;
                 this.windowListeners.forEach((entry) => entry[0].removeEventListener(entry[1], entry[2], entry[3]));
             }
 
@@ -9143,11 +9144,11 @@ namespace workbench {
             private followPageEnd(renderedEnd: number) {
                 var view = this.pageView();
                 var documentElement = this.document.documentElement;
-                if (!this.pageEndIntent || !view || !documentElement || this.scrollMode !== 'page') {
+                if (this.pageEndIntent !== 'follow' || !view || !documentElement || this.scrollMode !== 'page') {
                     return;
                 }
                 if (renderedEnd >= this.source.rowCount() && this.pageAtBottom()) {
-                    this.pageEndIntent = false;
+                    this.pageEndIntent = null;
                     return;
                 }
                 view.scrollTo(view.scrollX, documentElement.scrollHeight);
@@ -9159,14 +9160,26 @@ namespace workbench {
                     var editable = target && (target.isContentEditable
                         || /^(?:INPUT|TEXTAREA|SELECT)$/.test(target.tagName || ''));
                     var toEnd = event.key === 'End' || (event.key === 'ArrowDown' && (event.metaKey || event.ctrlKey));
-                    this.pageEndIntent = toEnd && !editable && !event.defaultPrevented;
+                    this.pageEndIntent = null;
+                    if (toEnd && !editable && !event.defaultPrevented && this.scrollMode === 'page'
+                            && this.active && !this.rendersAllRows() && !this.pageAtBottom()) {
+                        // A scrollTo during the browser's End animation can be undone by a later native frame.
+                        this.pageEndIntent = 'onscrollend' in this.document ? 'native' : 'follow';
+                    }
+                };
+                var onScrollEnd = () => {
+                    if (this.pageEndIntent === 'native') {
+                        this.pageEndIntent = 'follow';
+                        this.requestScheduledRender();
+                    }
                 };
                 var cancel = (event: any) => {
                     if (!event || event.type !== 'wheel' || event.deltaY < 0) {
-                        this.pageEndIntent = false;
+                        this.pageEndIntent = null;
                     }
                 };
                 this.listenWindow(view, 'keydown', onKey, false);
+                this.listenWindow(this.document, 'scrollend', onScrollEnd, false);
                 this.listenWindow(view, 'wheel', cancel, { passive: true });
                 this.listenWindow(view, 'touchstart', cancel, { passive: true });
                 this.listenWindow(view, 'mousedown', cancel, false);
