@@ -13,7 +13,7 @@
 // @ts-check
 const { test, expect } = require('@playwright/test');
 const { PNG } = require('pngjs');
-const { serverBaseUrl, uniqueRepositoryId, workbenchBaseUrl } = require('./workbench-test-helpers.js');
+const { serverBaseUrl, uniqueRepositoryId, waitForRoute, workbenchBaseUrl } = require('./workbench-test-helpers.js');
 
 const SERVER_BASE_URL = serverBaseUrl();
 const WORKBENCH_BASE_URL = workbenchBaseUrl();
@@ -57,7 +57,7 @@ test.afterAll(async ({ request }) => {
 	})}`);
 });
 
-test('shows partial rows on a real query timeout, cleans up, then executes again', async ({ page }, testInfo) => {
+test('shows partial rows on a real query timeout, cleans up, then executes again', async ({ page, browserName }, testInfo) => {
 	test.setTimeout(90000);
 	await page.setViewportSize({ width: 390, height: 844 });
 	const monitor = monitorPage(page);
@@ -71,15 +71,28 @@ test('shows partial rows on a real query timeout, cleans up, then executes again
 			navigationEvents.events.push(frame.url());
 		}
 	});
+	let pageModelRequest;
+	page.on('response', response => {
+		const request = response.request();
+		if (!pageModelRequest && request.url() === QUERY_URL && request.method() === 'GET'
+				&& request.resourceType() === 'fetch' && request.headers().accept === NDJSON_ACCEPT) {
+			pageModelRequest = request;
+		}
+	});
 	page.on('requestfailed', request => {
 		if (/\/query(?:[?#]|$)/.test(request.url())) {
 			const failure = request.failure()?.errorText || 'unknown error';
+			// Chromium can report an abort after the page has read the model through EOF.
+			// Only this response is checked by its status, terminal record and rendered route below.
+			if (browserName === 'chromium' && request === pageModelRequest && failure === 'net::ERR_ABORTED') {
+				return;
+			}
 			monitor.errors.push(`Query request failed: ${request.method()} ${request.url()} (${request.resourceType()}) ${failure}`);
 		}
 	});
 	// The compact stream sends several hundred thousand rows in the one second before the timeout (about 100 MB),
 	// more than Chromium's inspector keeps for response.text(), so the page keeps its own copy of the body.
-	await captureQueryResponseBodies(page);
+	await captureQueryResponseBodies(page, QUERY_URL);
 	await page.addInitScript(() => {
 		const inputEventBuffer = { events: new Array(32), next: 0, count: 0, dropped: 0 };
 		const recordInputEvent = event => {
@@ -150,6 +163,10 @@ test('shows partial rows on a real query timeout, cleans up, then executes again
 		}
 	});
 	await page.goto(QUERY_URL, { waitUntil: 'domcontentloaded' });
+	await waitForRoute(page, 'query');
+	const model = await page.evaluate(() => window.__queryTimeoutPageModel);
+	expect(model).toMatchObject({ status: 200, body: expect.any(String) });
+	expect(summarizeTerminalSafely(model.body)).toMatchObject({ type: 'end' });
 	await page.locator('#query-form').waitFor({ state: 'visible' });
 	await page.locator('.CodeMirror').first().waitFor({ state: 'visible' });
 	await page.locator('#query-options-toggle').click();
@@ -974,12 +991,18 @@ function monitorPage(page) {
 	return monitor;
 }
 
-async function captureQueryResponseBodies(page) {
-	await page.addInitScript(acceptType => {
+async function captureQueryResponseBodies(page, modelUrl = null) {
+	await page.addInitScript(({ acceptType, modelUrl }) => {
 		window.__queryTimeoutCapturedResponses = [];
 		const originalFetch = window.fetch.bind(window);
 		window.fetch = (input, init) => originalFetch(input, init).then(response => {
 			const headers = new Headers(init && init.headers || {});
+			if (!window.__queryTimeoutPageModel && response.url === modelUrl
+					&& (!init?.method || init.method === 'GET') && headers.get('Accept') === acceptType) {
+				window.__queryTimeoutPageModel = response.clone().text().then(
+					body => ({ status: response.status, body }),
+					error => ({ status: response.status, error: error.message }));
+			}
 			if (init && init.method === 'POST' && (headers.get('Accept') || '').includes(acceptType)) {
 				const entry = { status: response.status, body: '', complete: false };
 				window.__queryTimeoutCapturedResponses.push(entry);
@@ -993,7 +1016,7 @@ async function captureQueryResponseBodies(page) {
 			}
 			return response;
 		});
-	}, NDJSON_ACCEPT);
+	}, { acceptType: NDJSON_ACCEPT, modelUrl });
 }
 
 /**
