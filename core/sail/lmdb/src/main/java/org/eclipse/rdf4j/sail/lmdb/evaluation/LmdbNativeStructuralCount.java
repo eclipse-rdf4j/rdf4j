@@ -15,8 +15,11 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -25,6 +28,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel;
@@ -32,7 +36,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.WeightedTreeKernel;
 
 /** The proposal is metadata-only. A selected terminal opens the complete snapshot or declines before publication. */
 record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, JaninoKernel program, int partition,
-		long partitionKeys, double work) {
+		long partitionKeys, double work, LmdbNativeCostVector lexicalWork) {
 	static final String SERIAL = "structuralCount(serial)";
 	static final String PARALLEL = "structuralCount(parallel)";
 
@@ -41,13 +45,26 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		int partition = -1;
 		long size = 0;
 		double work = 0;
+		var lexical = LmdbNativeCostVector.zero();
 		for (int i = 0; i < plan.leaves().size(); i++) {
 			var leaf = plan.leaves().get(i);
 			long keys = source.adjacencyKeyDomainCardinality(leaf.predicate(), leaf.bySubject()).orElse(-1L);
 			if (keys < 0) {
 				return null;
 			}
-			work += keys;
+			if (leaf.filter() != null && leaf.filter().lexical()) {
+				// A filter on the key runs once per key. A neighbor filter visits the run payload.
+				double visits = keys;
+				if (!leaf.filterRoot()) {
+					var count = source.exactPredicateCount(leaf.predicate());
+					visits = count.isPresent() ? count.getAsLong()
+							: keys * source.meanFanOut(leaf.predicate(), leaf.bySubject()).orElse(1D);
+				}
+				lexical = lexical.plus(lexicalWork(leaf.filter(), visits));
+			}
+			work += leaf.graph() == null ? keys
+					: keys * Math.max(1D, source.meanFanOut(leaf.predicate(), leaf.bySubject()).orElse(1D))
+							* (leaf.graph().shared() ? 9D : 1D);
 			// An additive root has no mandatory driver. Split using the widest plane, retaining both open ends.
 			if (mandatory == 0 ? partition < 0 || keys > size
 					: (mandatory & (1 << i)) != 0 && (partition < 0 || keys < size)) {
@@ -57,12 +74,23 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		}
 		var program = new LmdbNativeStructuralKernel(plan.expression(), plan.leaves().size(),
 				mandatory == 0 ? -1 : partition, plan.distinctRoot());
-		return new LmdbNativeStructuralCount(plan.leaves(), program, partition, size, work);
+		return new LmdbNativeStructuralCount(plan.leaves(), program, partition, size, work, lexical);
+	}
+
+	static LmdbNativeCostVector lexicalWork(LmdbNativeStructuralFilter filter, double visits) {
+		// Both kernels call Bound.test: the ID cache and dictionary callback run in Java
+		// independently of the scalar operations in the prepared expression.
+		return NativeScalarCosts.expression(filter.plan())
+				.scale(visits)
+				.plus(LmdbNativeCostVector.bounds(Feature.INTERPRETED_ROW, 0D, visits, visits))
+				.plus(LmdbNativeCostVector.bounds(Feature.INDEX_SEEK, 0D, visits, visits));
 	}
 
 	int workers(RowState row) {
+		// Telemetry allocates a VALUES collector even without VALUES. Structural kernels consume
+		// adjacency views directly and publish their own synchronized counters in either mode.
 		if (row.parallelOwnership != RowState.ParallelOwnership.QUERY || row.encounterOrderRequired
-				|| row.exactValuesMetrics != null || !LmdbNativeParallelPipelines.enabled()
+				|| !LmdbNativeParallelPipelines.enabled()
 				|| !LmdbNativeParallelPipelines.rangePartitionEnabled()) {
 			return 1;
 		}
@@ -71,28 +99,33 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 	}
 
 	LmdbNativeCostQuote quote(int workers) {
+		return quote(workers, workers);
+	}
+
+	// The physical inventory counts work across all partitions. Pricing uses the critical path.
+	LmdbNativeCostQuote quote(int workers, int lanes) {
 		// Each input is scanned once in batches. Only non-driver inputs are probed per driver key.
 		// An additive root may visit every key in the union. Charge one merge per input lane there.
 		boolean tree = program instanceof LmdbNativeWeightedTree;
 		double probes = program instanceof LmdbNativeStructuralKernel scalar && scalar.driver() >= 0
 				? (double) partitionKeys * (leaves.size() - 1)
 				: work;
-		double rows = work / workers;
+		double rows = work / lanes;
 		// Pages decode two primitive lanes per key. No row binding or row-batch materialization is performed.
 		var cost = LmdbNativeCostVector.point(Feature.OPEN, leaves.size())
 				.plus(LmdbNativeCostVector.point(Feature.WORKER_START, workers == 1 ? 0 : workers))
 				.plus(LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 0D, rows, work))
 				.plus(LmdbNativeCostVector.bounds(Feature.DECODED_ROW, 0D, 2 * rows, 2 * work))
 				.plus(LmdbNativeCostVector.bounds(tree ? Feature.ADJACENCY_PROBE : Feature.MEMBERSHIP_TEST,
-						0D, probes / workers, probes));
+						0D, probes / lanes, probes));
+		// Dictionary readers contend, so even wide partitions get at most two-way lexical speedup.
+		if (!lexicalWork.isZero()) {
+			cost = cost.plus(lexicalWork.scale(1D / Math.min(lanes, 2)));
+		}
 		for (var leaf : leaves) {
 			if (leaf.filter() != null && leaf.filter().lexical()) {
-				// Dictionary access and decoding contend across readers. DBLP label scans showed little
-				// scaling for the exact scalar evaluator. Charge the lookup and the scalar expression
-				// separately, retaining an open upper bound for variable-width text.
-				double reads = work / Math.min(workers, 2);
-				cost = cost.plus(NativeScalarCosts.expression(leaf.filter().plan()).scale(reads))
-						.plus(LmdbNativeCostVector.bounds(Feature.INDEX_SEEK, 0D, reads, work));
+				// Each worker opens its scalar context and binds a matcher with a private ID cache.
+				cost = cost.plus(LmdbNativeCostVector.point(Feature.OPEN, 2D * workers));
 			} else if (leaf.diagonal()) {
 				cost = cost.plus(LmdbNativeCostVector.bounds(Feature.MEMBERSHIP_TEST, 0D, rows, work));
 			}
@@ -105,7 +138,11 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 	}
 
 	boolean executeGroups(RowState row, StructuralCountKernel.GroupConsumer groups) throws IOException {
-		return execute(row, 1, SERIAL, groups) != null;
+		return executeGroups(row, 1, groups);
+	}
+
+	boolean executeGroups(RowState row, int workers, StructuralCountKernel.GroupConsumer groups) throws IOException {
+		return execute(row, workers, workers == 1 ? SERIAL : PARALLEL, groups) != null;
 	}
 
 	private BigInteger execute(RowState row, int workers, String route, StructuralCountKernel.GroupConsumer groups)
@@ -118,6 +155,9 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				bytes += LmdbNativeStructuralFilter.WORKSPACE_BYTES;
 			}
 		}
+		if (workers > 1 && groups != null) {
+			bytes += 4096L + 2L * Long.BYTES * GroupPage.CAPACITY;
+		}
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
 				.reserveIfAvailable(Math.multiplyExact(bytes, workers))) {
 			if (memory == null) {
@@ -127,19 +167,32 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 			JaninoKernel kernel = program instanceof LmdbNativeWeightedTree tree ? tree.select((long) work, route)
 					: ((LmdbNativeStructuralKernel) program).select((long) work, route);
 			try {
+				BigInteger result;
 				if (workers == 1) {
-					return scan(row, row.source, row.source.newProbe(row.cursorCancellation()), kernel,
+					result = scan(row, row.source, row.source.newProbe(row.cursorCancellation()), kernel,
 							row.cancellation,
 							new long[] { 0L, -1L }, new AtomicInteger(), row.telemetryTarget, groups);
-				}
-				try (var tasks = LmdbNativeParallelPipelines.tryReserveTasks(true, workers)) {
-					if (tasks == null) {
-						return null;
+				} else {
+					try (var tasks = LmdbNativeParallelPipelines.tryReserveTasks(true, workers)) {
+						if (tasks == null) {
+							return null;
+						}
+						int granted = tasks.grantedWorkers();
+						long[] cuts = cuts(row, granted);
+						result = cuts == null ? null : parallel(row, kernel, cuts, granted, groups);
 					}
-					int granted = tasks.grantedWorkers();
-					long[] cuts = cuts(row, granted);
-					return cuts == null ? null : parallel(row, kernel, cuts, granted);
 				}
+				if (result != null && row.runtimePlan != null) {
+					if (kernel != program) {
+						row.runtimePlan.janinoActivated(route, new SlotPlan[0]);
+					} else {
+						row.runtimePlan.janinoDeclined("INTERPRETED[structural count]");
+					}
+					for (var leaf : leaves) {
+						row.runtimePlan.structuralAccess(route, leaf.predicate(), leaf.bySubject());
+					}
+				}
+				return result;
 			} finally {
 				kernel.close();
 			}
@@ -173,12 +226,14 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		}
 	}
 
-	private BigInteger parallel(RowState row, JaninoKernel kernel, long[] cuts, int workers)
+	private BigInteger parallel(RowState row, JaninoKernel kernel, long[] cuts, int workers,
+			StructuralCountKernel.GroupConsumer groups)
 			throws IOException {
 		var stop = new NativeCancellationToken(row.cancellation);
 		var owner = NativeLmdbQuerySource.captureCursorCancellation(stop);
 		var deadline = LmdbNativeProbeDeadline.currentOrNull();
 		var next = new AtomicInteger();
+		var ready = groups == null ? null : new ArrayBlockingQueue<GroupPage>(workers);
 		var futures = new ArrayList<Future<BigInteger>>(workers);
 		var sources = row.source.openParallelSources(workers);
 		if (sources == null) {
@@ -197,16 +252,25 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 			}
 			for (var source : sources) {
 				var context = NativeExecutionContext.captureWorkerContext();
+				var page = ready == null ? null : new GroupPage(ready, stop);
 				futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
 					try (var scope = context.activate();
 							var inherited = LmdbNativeProbeDeadline.inherit(deadline)) {
-						return scan(row, source, source.newProbe(owner.forWorker()), kernel, stop, cuts, next,
-								row.telemetryTarget, null);
+						var result = scan(row, source, source.newProbe(owner.forWorker()), kernel, stop, cuts, next,
+								row.telemetryTarget, page);
+						if (page != null) {
+							page.flush();
+							ready.add(page);
+						}
+						return result;
 					} catch (Throwable problem) {
 						stop.requestCancellation();
 						throw problem;
 					}
 				}));
+			}
+			if (ready != null) {
+				GroupPage.collect(ready, workers, groups, stop);
 			}
 			BigInteger total = BigInteger.ZERO;
 			for (var future : futures) {
@@ -231,12 +295,145 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		throw new AssertionError("Worker failure was not propagated");
 	}
 
+	/**
+	 * Only the coordinator touches the result builder, term resolver and global ranker. Each worker owns one reusable
+	 * page. A wide weight ends its page so retained arbitrary-precision values stay bounded.
+	 */
+	private static final class GroupPage implements StructuralCountKernel.GroupConsumer {
+		private static final int CAPACITY = 1024;
+		private final long[] keys = new long[CAPACITY];
+		private final long[] weights = new long[CAPACITY];
+		private final Semaphore consumed = new Semaphore(0);
+		private final ArrayBlockingQueue<GroupPage> ready;
+		private final NativeCancellationToken stop;
+		private int size;
+		private BigInteger wide;
+
+		private GroupPage(ArrayBlockingQueue<GroupPage> ready, NativeCancellationToken stop) {
+			this.ready = ready;
+			this.stop = stop;
+		}
+
+		@Override
+		public void accept(long key, long weight, BigInteger exact) {
+			keys[size] = key;
+			weights[size++] = weight;
+			if (size == CAPACITY || exact != null) {
+				wide = exact;
+				flush();
+			}
+		}
+
+		private void flush() {
+			if (size == 0) {
+				return;
+			}
+			ready.add(this);
+			try {
+				while (!consumed.tryAcquire(10, TimeUnit.MILLISECONDS)) {
+					stop.check();
+					LmdbNativeProbeDeadline.poll(0);
+				}
+			} catch (InterruptedException interrupted) {
+				Thread.currentThread().interrupt();
+				throw new QueryEvaluationException(interrupted);
+			}
+			size = 0;
+			wide = null;
+		}
+
+		private static void collect(ArrayBlockingQueue<GroupPage> ready, int workers,
+				StructuralCountKernel.GroupConsumer output, NativeCancellationToken stop) throws InterruptedException {
+			while (workers > 0) {
+				stop.check();
+				LmdbNativeProbeDeadline.poll(0);
+				var page = ready.poll(10, TimeUnit.MILLISECONDS);
+				if (page == null) {
+					continue;
+				}
+				if (page.size == 0) {
+					workers--;
+					continue;
+				}
+				for (int i = 0; i < page.size; i++) {
+					output.accept(page.keys[i], page.weights[i], i + 1 == page.size ? page.wide : null);
+				}
+				page.consumed.release();
+			}
+		}
+	}
+
 	// A stackless probe deadline disables suppression. Preserve real close failures even during replay.
 	private static void closeProbe(NativeProbe probe, Throwable failure, Throwable retained) {
 		retained = KernelRuntime.closeResource(probe, retained);
 		if (retained != failure) {
 			NativeStructuralWorkers.rethrow(retained);
 		}
+	}
+
+	/**
+	 * A common graph variable is a second join key. For a small exact graph domain, replay just the worker's root
+	 * partition once per graph. Every result must contain a driver quad. A ninth graph declines before any scalar
+	 * result is published, keeping both scratch and repeat work bounded.
+	 */
+	private BigInteger namedRange(NativeAdjacency[] views, StructuralCountCursor[] cursors, long lower,
+			long upper, StructuralCountKernel kernel, KernelCancellation signal) {
+		var driver = leaves.get(partition).graph();
+		long[] graphs = new long[8];
+		int size = 1;
+		if (driver.shared()) {
+			size = 0;
+			var view = views[partition];
+			long first = lower == 0 ? 0 : view.lowerBoundKeyOrdinal(lower);
+			long last = upper == -1L ? view.keyCount() : view.lowerBoundKeyOrdinal(upper);
+			try (var runs = view.openKeyRunCursor(first, last)) {
+				if (runs == null) {
+					return null;
+				}
+				int ticks = 0;
+				while (runs.advance()) {
+					long n = runs.runSize();
+					for (long j = 0; j < n; j++) {
+						if (++ticks % KernelRuntime.SCAN_BATCH_ROWS == 0) {
+							KernelRuntime.checkCancelled(signal);
+						}
+						long graph = runs.contextAt(j);
+						if (!driver.accepts(graph)) {
+							continue;
+						}
+						int at = 0;
+						while (at < size && graphs[at] != graph) {
+							at++;
+						}
+						if (at == size) {
+							if (size == graphs.length) {
+								return null;
+							}
+							graphs[size++] = graph;
+						}
+					}
+				}
+			}
+		}
+		var total = BigInteger.ZERO;
+		var scalar = (LmdbNativeStructuralKernel) program;
+		for (int g = 0; g < size; g++) {
+			long graph = graphs[g];
+			for (int i = 0; i < views.length; i++) {
+				var scope = leaves.get(i).graph();
+				cursors[i] = StructuralCountCursor.openNamed(views[i], lower, upper,
+						raw -> (graph == 0 || graph == raw) && scope.accepts(raw), signal);
+				if (cursors[i] == null) {
+					return null;
+				}
+			}
+			total = total.add(kernel.count(cursors, scalar::wide, null));
+			for (int i = 0; i < cursors.length; i++) {
+				cursors[i].close();
+				cursors[i] = null;
+			}
+		}
+		return total;
 	}
 
 	private BigInteger scan(RowState owner, NativeLmdbQuerySource source, NativeProbe probe, JaninoKernel kernel,
@@ -270,6 +467,12 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 							return null;
 						}
 					}
+					if (leaf.graph() != null) {
+						if (!LmdbNativeDistinctRootCount.eligible(views[i])) {
+							return null;
+						}
+						continue;
+					}
 					var filter = leaf.filter();
 					if (filter != null && filters[i] == null) {
 						filters[i] = filter.bind(owner, source, cancellation);
@@ -296,7 +499,13 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 						return null;
 					}
 				}
-				if (program instanceof LmdbNativeWeightedTree tree) {
+				if (leaves.get(partition).graph() != null) {
+					var subtotal = namedRange(views, cursors, lower, upper, (StructuralCountKernel) kernel, signal);
+					if (subtotal == null) {
+						return null;
+					}
+					partial = partial.add(subtotal);
+				} else if (program instanceof LmdbNativeWeightedTree tree) {
 					try {
 						partial = partial.add(
 								tree.count(edges, partition, (WeightedTreeKernel) kernel, filters[partition], groups));

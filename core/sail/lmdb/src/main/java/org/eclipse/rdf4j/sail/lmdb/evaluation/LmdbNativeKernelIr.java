@@ -3267,6 +3267,10 @@ final class LmdbNativeKernelIr {
 	static final int AGG_AVG_DISTINCT = 10;
 	static final int AGG_ROW_STATE = 11;
 
+	/** Unary integer expression consumed directly by SUM. The worker's bind owns the source and any search text. */
+	record LexicalInput(int bindId, int kind) {
+	}
+
 	/**
 	 * One projected aggregate. Count kinds emit plain longs; SUM/AVG emit their engine-side group ordinal so exact RDF
 	 * arithmetic can be materialized from the hook sidecar without storing objects in generated code.
@@ -3274,6 +3278,7 @@ final class LmdbNativeKernelIr {
 	static final class AggregateOutput {
 		final int kind;
 		final int col; // -1 for COUNT_STAR
+		final LexicalInput lexicalInput;
 		/** Domain whose checked encounter order permits last-seen DISTINCT counting, or -1 for hash-only. */
 		final int orderedDomain;
 		/**
@@ -3299,11 +3304,17 @@ final class LmdbNativeKernelIr {
 		}
 
 		private AggregateOutput(int kind, int col, int orderedDomain, boolean hookDistinct, int[] rowCols) {
+			this(kind, col, orderedDomain, hookDistinct, rowCols, null);
+		}
+
+		private AggregateOutput(int kind, int col, int orderedDomain, boolean hookDistinct, int[] rowCols,
+				LexicalInput lexicalInput) {
 			this.rowCols = rowCols.clone();
 			this.kind = kind;
 			this.col = col;
 			this.orderedDomain = orderedDomain;
 			this.hookDistinct = hookDistinct;
+			this.lexicalInput = lexicalInput;
 		}
 
 		static AggregateOutput rowState(int[] columns) {
@@ -3331,6 +3342,10 @@ final class LmdbNativeKernelIr {
 
 		static AggregateOutput sum(int col) {
 			return new AggregateOutput(AGG_SUM, col);
+		}
+
+		static AggregateOutput lexicalSum(int inputCol, LexicalInput input) {
+			return new AggregateOutput(AGG_SUM, inputCol, -1, false, new int[0], input);
 		}
 
 		static AggregateOutput sumDistinct(int col) {
@@ -3542,6 +3557,10 @@ final class LmdbNativeKernelIr {
 						.append(outputs[i].orderedDomain)
 						// the worker variant emits different code for the same kind/col, so it must key differently
 						.append(outputs[i].hookDistinct ? "!" : "");
+				LexicalInput input = outputs[i].lexicalInput;
+				if (input != null) {
+					key.append("lex").append(input.kind()).append('#').append(input.bindId());
+				}
 				for (int column : outputs[i].rowCols) {
 					key.append('/').append(column);
 				}

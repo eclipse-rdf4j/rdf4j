@@ -36,6 +36,15 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 
 	// Input ordinals only. Neither predicate IDs nor source objects enter a compiled shape.
 	record Factor(Mode mode, int edge, int pair, List<Factor> children) {
+		private int terminalChild() {
+			if (pair < 0 && children.size() == 1) {
+				var child = children.getFirst();
+				if (child.mode == Mode.EDGE && child.pair < 0 && child.children.isEmpty()) {
+					return child.edge;
+				}
+			}
+			return -1;
+		}
 	}
 
 	static LmdbNativeStructuralCount tryCreate(SlotPlan input, int[] groups, AggregateSpec[] aggregates, RowState row) {
@@ -68,7 +77,9 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 		}
 		var tree = new LmdbNativeWeightedTree(root, builder.ordered, distinct);
 		return new LmdbNativeStructuralCount(List.copyOf(builder.leaves), tree, builder.driver,
-				builder.driverKeys, builder.work);
+				builder.driverKeys, builder.work, builder.rootFilter != null && builder.rootFilter.lexical()
+						? LmdbNativeStructuralCount.lexicalWork(builder.rootFilter, builder.driverKeys)
+						: LmdbNativeCostVector.zero());
 	}
 
 	private record Branch(Mode mode, int slot, SlotPlan input, long mask) {
@@ -358,6 +369,10 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 				if (f.children.isEmpty() && f.pair < 0) {
 					yield edge.degree(key);
 				}
+				int terminal = f.terminalChild();
+				if (terminal >= 0) {
+					yield edge.sumDegrees(key, inputs[terminal], presence);
+				}
 				var pair = f.pair < 0 ? null : inputs[f.pair];
 				edge.bind(key);
 				if (pair != null) {
@@ -441,6 +456,8 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 				String edge = "e[" + f.edge + "]";
 				if (f.children.isEmpty() && f.pair < 0) {
 					value = edge + ".degree(" + key + ")";
+				} else if (f.terminalChild() >= 0) {
+					value = edge + ".sumDegrees(" + key + ",e[" + f.terminalChild() + "]," + presence + ")";
 				} else {
 					String pair = f.pair < 0 ? "null" : "e[" + f.pair + "]";
 					code.append(edge).append(".bind(").append(key).append(");\n");

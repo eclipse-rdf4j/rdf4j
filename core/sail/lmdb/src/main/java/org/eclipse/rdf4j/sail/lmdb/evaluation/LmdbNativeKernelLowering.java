@@ -41,6 +41,9 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindHook;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftGroup;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
@@ -692,11 +695,6 @@ final class LmdbNativeKernelLowering {
 			outerFilters.add(new MaskedFilter(filterPlan.filter, filterPlan.filterMask));
 			core = filterPlan.arg;
 		}
-		if (core instanceof LeftJoinPlan) {
-			// v1 boundary: OPTIONAL introduces maybe-null key columns whose grouping story is not yet proven.
-			declineDistinct(declineTarget, "distinct-sink:optional");
-			return null;
-		}
 		long retained = 0L;
 		for (int slot : distinctSlots) {
 			if (slot >= 0 && slot < 64) {
@@ -711,7 +709,12 @@ final class LmdbNativeKernelLowering {
 		builder.preferScans = preferScans;
 		builder.scanPredicates = scanPredicates;
 		builder.scanVariablePredicates = scanVariablePredicates;
-		builder.distinctRetainedMask = retained;
+		// Only prune a complete flat join. A nested arm can produce a slot needed by a later sibling,
+		// an OPTIONAL condition, or an enclosing filter even if it is absent from the final key.
+		if (core instanceof MultiJoinPlan join && outerFilters.isEmpty()
+				&& Arrays.stream(join.children).allMatch(child -> child instanceof PatternPlan)) {
+			builder.distinctRetainedMask = retained;
+		}
 		List<MaskedFilter> coreFilters = new ArrayList<>(0);
 		if (!builder.lowerJoinOperand(core, coreFilters, row)) {
 			declineDistinct(declineTarget, builder.reason);
@@ -879,13 +882,13 @@ final class LmdbNativeKernelLowering {
 			return null;
 		}
 		List<LmdbNativeKernelIr.Node> pipeline = new ArrayList<>(lowered.kernel.pipeline);
-		for (LmdbNativeKernelIr.Node node : pipeline) {
-			if (node instanceof LmdbNativeKernelIr.LeftProbe || node instanceof LmdbNativeKernelIr.LeftGroup
-					|| node instanceof LmdbNativeKernelIr.Union || node instanceof LmdbNativeKernelIr.PathExpand) {
-				declineDistinct(declineTarget, "distinct-sink:node:" + node.getClass().getSimpleName());
-				return null;
-			}
-		}
+		// A branch can restart its key stream or leave a projected slot UNKNOWN. Use the full tuple
+		// deduplicator across all arms. No prefix or local uniqueness proof crosses this boundary.
+		boolean branched = pipeline.stream()
+				.anyMatch(node -> node instanceof LmdbNativeKernelIr.LeftProbe
+						|| node instanceof LmdbNativeKernelIr.LeftGroup || node instanceof LmdbNativeKernelIr.Union
+						|| node instanceof LmdbNativeKernelIr.LexicalFrameLeftJoin
+						|| node instanceof LmdbNativeKernelIr.PathExpand);
 		for (int i = 0; i < pipeline.size(); i++) {
 			if (pipeline.get(i) instanceof LmdbNativeKernelIr.ProbeClose) {
 				LmdbNativeKernelIr.ProbeClose close = (LmdbNativeKernelIr.ProbeClose) pipeline.get(i);
@@ -929,7 +932,7 @@ final class LmdbNativeKernelLowering {
 		// bound view that guarantees non-empty runs — a zero-run key would otherwise become a phantom witness, which
 		// the rebuilt AdjacencyRequest enforces at bind time via keysImplyNonEmptyRuns().
 		LmdbNativeKernelBindings.AdjacencyRequest[] adjacencyRequests = bindings.adjacencies;
-		if (distinctDeadValueDemotionEnabled()) {
+		if (!branched && distinctDeadValueDemotionEnabled()) {
 			for (int i = 0; i < pipeline.size(); i++) {
 				if (!(pipeline.get(i) instanceof LmdbNativeKernelIr.EnumerateAdjKeys)) {
 					continue;
@@ -967,7 +970,7 @@ final class LmdbNativeKernelLowering {
 		// themselves. Non-looping nodes (guards, Exists, semi ProbeClose, single-row seeds, alias copies) do not
 		// affect grouping.
 		List<Integer> aligned = new ArrayList<>();
-		boolean chain = true;
+		boolean chain = !branched;
 		for (LmdbNativeKernelIr.Node node : pipeline) {
 			int[] loopCols;
 			boolean[] uniqueCols;
@@ -4348,7 +4351,8 @@ final class LmdbNativeKernelLowering {
 			if (lowerHookFilter(masked)) {
 				return;
 			}
-			if (lowerRowWitness(masked)) {
+			if (lowerRowWitness(masked) || masked.mask >= 0 && Long.bitCount(masked.mask) > MAX_HOOK_ARGS
+					&& lowerKernelResidual(masked)) {
 				return;
 			}
 			residualFilters.add(masked);
@@ -6613,6 +6617,11 @@ final class LmdbNativeKernelLowering {
 				pipeline = orientReusableProducers(pipeline, columnCount, unionKey,
 						LmdbNativeWeightedPipeline.plainCounts(terminal));
 				pipeline = orientObjectExtrema(pipeline, terminal);
+				// The orientation heuristic needs to see which operand has reusable scalar work. Only after that
+				// decision can we move a terminal-only expression into its SUM and remove the intermediate columns.
+				if (!bindHooks.isEmpty()) {
+					fuseLexicalSums(pipeline, groupCols, outputs);
+				}
 			}
 			Kernel semanticKernel = new Kernel(columnCount, pipeline, terminal);
 			List<Node> sipPipeline = new ArrayList<>(semanticKernel.pipeline);
@@ -6624,8 +6633,10 @@ final class LmdbNativeKernelLowering {
 				var aggregate = (LmdbNativeKernelIr.Aggregate) kernel.terminal;
 				for (int i = 0; i < outs.length; i++) {
 					if (aggregate.outputs[i].kind == LmdbNativeKernelIr.AGG_SUM) {
-						int producer = booleanIntegerBind(kernel, aggregate.outputs[i].col);
-						if (producer >= 0) {
+						var input = aggregate.outputs[i].lexicalInput;
+						int producer = input == null ? booleanIntegerBind(kernel, aggregate.outputs[i].col)
+								: input.bindId();
+						if (producer >= 0 && bindHooks.get(producer).booleanIntegerIds() != null) {
 							outs[i] = new LmdbNativeKernelBindings.AggOut(outs[i].spec, outs[i].encoding, producer);
 						}
 					}
@@ -6651,6 +6662,91 @@ final class LmdbNativeKernelLowering {
 					distinctExpected, kernelResiduals.toArray(new MaskedFilter[0]));
 			return new Lowered(kernel,
 					withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots()), kernel));
+		}
+
+		/**
+		 * Fold a pure unary BIND and its exact aliases only in a straight-line suffix. The scan/projection schedule
+		 * then sees the source column as the SUM input and supplies its multiplicity directly. Other aggregates, group
+		 * keys and any use outside this suffix must continue to see RDF IDs. In particular row reducers can replace the
+		 * worker terminal with an ordered input stream, so their caller excludes this rewrite.
+		 */
+		private void fuseLexicalSums(List<Node> pipeline, int[] groups, AggregateOutput[] outputs) {
+			for (int i = pipeline.size() - 1; i >= 0; i--) {
+				Node node = pipeline.get(i);
+				if (node instanceof BindAlias) {
+					continue;
+				}
+				if (!(node instanceof BindHook bind)) {
+					break;
+				}
+				var binding = bindHooks.get(bind.bindId);
+				if (binding.normalizesNullableInput()) {
+					continue;
+				}
+				if (bind.effectful || !binding.registerInput) {
+					break;
+				}
+				var recipe = binding.lexicalInteger();
+				if (recipe == null || bind.args.length != 1 || bind.args[0].kind != Operand.COL
+						|| binding.argSlots[0] != recipe.slot()
+						|| binding.scalarPlan().dependencyMask() != (1L << recipe.slot())) {
+					continue;
+				}
+				int source = bind.args[0].index;
+				BitSet aliases = lexicalAliases(pipeline, i, source, bind.dstCol);
+				if (aliases == null || !consumedOnlyBySums(aliases, groups, outputs)) {
+					continue;
+				}
+				var input = new LmdbNativeKernelIr.LexicalInput(bind.bindId, recipe.kind());
+				for (int channel = 0; channel < outputs.length; channel++) {
+					if (outputs[channel].col >= 0 && aliases.get(outputs[channel].col)) {
+						outputs[channel] = AggregateOutput.lexicalSum(source, input);
+					}
+				}
+				for (int j = pipeline.size() - 1; j >= i; j--) {
+					Node step = pipeline.get(j);
+					if (aliases.get(step instanceof BindAlias alias ? alias.dstCol : ((BindHook) step).dstCol)) {
+						pipeline.remove(j);
+					}
+				}
+			}
+		}
+
+		private BitSet lexicalAliases(List<Node> pipeline, int index, int source, int target) {
+			BitSet aliases = new BitSet();
+			aliases.set(target);
+			for (int i = index + 1; i < pipeline.size(); i++) {
+				Node step = pipeline.get(i);
+				int dest = step instanceof BindAlias alias ? alias.dstCol : ((BindHook) step).dstCol;
+				if (dest == source || aliases.get(dest)) {
+					return null;
+				}
+				if (Kernel.readsColumns(step, aliases)) {
+					if (step instanceof BindHook hook && !bindHooks.get(hook.bindId).normalizesNullableInput()) {
+						return null;
+					}
+					aliases.set(dest);
+				}
+			}
+			return aliases;
+		}
+
+		private static boolean consumedOnlyBySums(BitSet aliases, int[] groups, AggregateOutput[] outputs) {
+			for (int group : groups) {
+				if (aliases.get(group)) {
+					return false;
+				}
+			}
+			boolean used = false;
+			for (AggregateOutput output : outputs) {
+				if (output.col >= 0 && aliases.get(output.col)) {
+					if (output.kind != LmdbNativeKernelIr.AGG_SUM || output.lexicalInput != null) {
+						return false;
+					}
+					used = true;
+				}
+			}
+			return used;
 		}
 
 		/** Follow exact aliases in the final program. Any other write must have its own producer proof. */

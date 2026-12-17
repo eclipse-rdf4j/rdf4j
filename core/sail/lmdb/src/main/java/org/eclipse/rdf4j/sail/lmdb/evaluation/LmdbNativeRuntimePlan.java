@@ -498,6 +498,13 @@ final class LmdbNativeRuntimePlan {
 			publishIfAllowed();
 		}
 
+		void structuralAccess(String route, long predicate, boolean bySubject) {
+			long unbound = NativeLmdbQuerySource.UNKNOWN_ID;
+			adjacencyAccessAt(route).selected(true,
+					bySubject ? "STRUCTURAL_COUNT[subject]" : "STRUCTURAL_COUNT[object]",
+					null, unbound, predicate, unbound, unbound);
+		}
+
 		/** A complete wildcard view is opened without term restrictions. The consumer applies any bindings. */
 		void wildcardAccess(String where, boolean bySubject, String operation) {
 			long unbound = NativeLmdbQuerySource.UNKNOWN_ID;

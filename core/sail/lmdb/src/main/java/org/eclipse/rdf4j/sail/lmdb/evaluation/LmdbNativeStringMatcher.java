@@ -96,7 +96,15 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		return bytes <= Integer.MAX_VALUE ? new Recipe(needle, (int) bytes, kind, mode) : null;
 	}
 
-	record Recipe(String needle, int utf8Length, Kind kind, CaseMode mode) {
+	record Recipe(String needle, int utf8Length, Kind kind, CaseMode mode, NativePackedLexical packed) {
+		Recipe(String needle, int utf8Length, Kind kind, CaseMode mode) {
+			this(needle, utf8Length, kind, mode, mode == CaseMode.NONE ? NativePackedLexical.compile(switch (kind) {
+			case STARTS_WITH -> NativeLexicalOps.Kind.STARTS;
+			case ENDS_WITH -> NativeLexicalOps.Kind.ENDS;
+			case CONTAINS -> NativeLexicalOps.Kind.CONTAINS;
+			}, needle) : null);
+		}
+
 		boolean supportsDefaultLocale() {
 			if (mode == CaseMode.NONE) {
 				return true;

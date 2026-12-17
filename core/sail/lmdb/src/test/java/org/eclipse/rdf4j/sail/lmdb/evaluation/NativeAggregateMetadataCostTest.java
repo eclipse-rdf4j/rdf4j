@@ -193,6 +193,38 @@ class NativeAggregateMetadataCostTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void structuralFilterReportsActualKernelAndPhysicalAccess(boolean interpreted) {
+		property(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(!interpreted));
+		property(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, Boolean.toString(interpreted));
+		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?o FILTER CONTAINS(STR(?o), 'o') }";
+		property("rdf4j.lmdb.parallel.threads", "2");
+		property("rdf4j.lmdb.parallel.maxTasks", "2");
+		for (String route : List.of(LmdbNativeStructuralCount.SERIAL, LmdbNativeStructuralCount.PARALLEL)) {
+			assertEquals(genericRows(query), rows(query, route));
+			var plan = explain(query, route);
+			assertEquals(route, metric(plan, LmdbNativeExplain.EXECUTION_PATH));
+			assertEquals(route.equals(LmdbNativeStructuralCount.SERIAL) ? 1L : 2L,
+					longMetric(plan, interpreted ? "structuralCountInterpretedWorkersActual"
+							: "structuralCountGeneratedWorkersActual"));
+			assertTrue(plan.toString().contains("adjacencyAccess:\n      used: true"), plan::toString);
+			assertTrue(plan.toString().contains("janino:\n      used: " + !interpreted), plan::toString);
+			JsonNode quote = candidate(quotes(plan), route);
+			assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+			assertEquals(OBJECT_COUNT, expected(quote, INDEX_SEEK));
+			assertEquals(OBJECT_COUNT, expected(quote, SCANNED_ROW));
+		}
+		// The filter reads p0 neighbors, never the unrelated p2 plane.
+		String star = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?o ; <" + EX
+				+ "p2> ?x FILTER CONTAINS(STR(?o), 'o') }";
+		var serial = LmdbNativeStructuralCount.SERIAL;
+		assertEquals(genericRows(star), rows(star, serial));
+		var joined = candidate(quotes(explain(star, serial)), serial);
+		assertEquals(SUBJECTS, expected(joined, INDEX_SEEK));
+		assertEquals(2 * SUBJECTS, expected(joined, SCANNED_ROW));
+	}
+
 	@Test
 	void filteredObjectCountsCompareSerialRunsWithBothParallelKernels() throws Exception {
 		// Keep the reservation quote independent of the host's processor count.
@@ -242,6 +274,9 @@ class NativeAggregateMetadataCostTest {
 				JsonNode parallel = candidate(inventory, route);
 				JsonNode prefix = candidate(inventory, LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS);
 				assertNotNull(parallel, route);
+				String structural = LmdbNativeStructuralCount.SERIAL;
+				assertEquals(roots, expected(candidate(inventory, structural), INDEX_SEEK));
+				assertEquals(reference, rows(query, structural));
 				assertNotNull(prefix, "the serial prefix must compete with parallel IR");
 				assertEquals(route, metric(plan, LmdbNativeExplain.EXECUTION_PATH),
 						() -> expression + " on " + roots + " roots: " + plan);
@@ -258,6 +293,8 @@ class NativeAggregateMetadataCostTest {
 				assertEquals(0D, prefix.path("total").path(GROUP_UPDATE.name()).path("low").asDouble(Double.NaN));
 
 				GenericPlanNode small = explain(repeated, null);
+				assertEquals(OBJECT_COUNT, expected(candidate(quotes(small), structural), INDEX_SEEK));
+				assertEquals(repeatedReference, rows(repeated, structural));
 				assertEquals(LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
 						metric(small, LmdbNativeExplain.EXECUTION_PATH));
 				assertEquals(OBJECT_COUNT, expected(candidate(quotes(small),

@@ -1853,7 +1853,10 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	private void addOrderedKernelStrategies(List<LmdbNativeStrategy<Void, List<BindingSet>>> strategies, RowState row,
 			AggContext values, boolean wildcard) {
-		String staticDecline = LmdbNativeKernelExecution.hasFusionOpportunity(arg) ? null : "no-fusion-opportunity";
+		String staticDecline = LmdbNativeKernelExecution.hasFusionOpportunity(arg)
+				|| LmdbNativeKernelExecution.canSinkSlice(arg, row.boundMask(), orderSlots, limit, offset)
+						? null
+						: "no-fusion-opportunity";
 		if (LmdbNativeJaninoCodegen.enabled()) {
 			String tag = wildcard ? LmdbNativeAttemptMetrics.PATH_IR_KERNEL_WILDCARD
 					: LmdbNativeAttemptMetrics.PATH_IR_KERNEL;

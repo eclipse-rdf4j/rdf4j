@@ -27,10 +27,74 @@ record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression
 	private static final int MAX_LEAF_OCCURRENCES = 16;
 
 	record Leaf(long predicate, boolean bySubject, boolean diagonal, boolean complement,
-			LmdbNativeStructuralFilter filter, boolean filterRoot) {
+			LmdbNativeStructuralFilter filter, boolean filterRoot, GraphScope graph) {
+		Leaf(long predicate, boolean bySubject, boolean diagonal, boolean complement,
+				LmdbNativeStructuralFilter filter, boolean filterRoot) {
+			this(predicate, bySubject, diagonal, complement, filter, filterRoot, null);
+		}
+
 		Leaf(long predicate, boolean bySubject, boolean diagonal) {
 			this(predicate, bySubject, diagonal, false, null, false);
 		}
+	}
+
+	/** Named graph IDs are runtime bindings, never part of the generated program. */
+	record GraphScope(long wanted, ContextConstraint allowed, boolean shared) {
+		boolean accepts(long graph) {
+			return graph != 0 && (wanted < 0 || wanted == graph) && allowed.contains(graph);
+		}
+	}
+
+	/** A named star has either private graph variables or one graph shared by every edge. */
+	private static LmdbNativeStructuralPlan namedStar(SlotPlan input, int root, boolean distinct) {
+		SlotPlan[] edges;
+		if (input instanceof MultiJoinPlan join && join.filters.length == 0) {
+			edges = join.children;
+		} else if (input instanceof JoinPlan join) {
+			edges = new SlotPlan[] { join.left, join.right };
+		} else {
+			return null;
+		}
+		if (edges.length < 2 || edges.length > MAX_LEAF_OCCURRENCES) {
+			return null;
+		}
+		long endpoints = 1L << root;
+		long graphs = 0L;
+		boolean correlated = false;
+		for (SlotPlan edge : edges) {
+			if (!(edge instanceof PatternPlan p) || !p.namedContextScope || p.range != null
+					|| !p.p.isConstant() || p.p.hasSlot() || p.p.constant <= 0
+					|| !p.s.hasSlot() || !p.o.hasSlot() || p.s.isConstant() || p.o.isConstant()
+					|| p.s.slot != root && p.o.slot != root || p.c.bindConstant) {
+				return null;
+			}
+			long other = 1L << (p.s.slot == root ? p.o.slot : p.s.slot);
+			if ((endpoints & other) != 0L) {
+				return null;
+			}
+			endpoints |= other;
+			if (p.c.hasSlot()) {
+				long graph = 1L << p.c.slot;
+				correlated |= (graphs & graph) != 0;
+				graphs |= graph;
+			}
+		}
+		if ((endpoints & graphs) != 0 || correlated && (distinct || Long.bitCount(graphs) != 1)) {
+			return null;
+		}
+		Map<Leaf, Integer> leaves = new LinkedHashMap<>();
+		Expr result = null;
+		for (SlotPlan edge : edges) {
+			var p = (PatternPlan) edge;
+			if (correlated && !p.c.hasSlot()) {
+				return null;
+			}
+			var scope = new GraphScope(p.c.constant, p.contexts, correlated);
+			var leaf = new Leaf(p.p.constant, p.s.slot == root, false, false, null, false, scope);
+			var next = new Input(leaves.computeIfAbsent(leaf, ignored -> leaves.size()));
+			result = result == null ? next : new Binary(Op.JOIN, result, next);
+		}
+		return new LmdbNativeStructuralPlan(root, List.copyOf(leaves.keySet()), result, distinct);
 	}
 
 	sealed interface Expr permits Input, Binary {
@@ -103,7 +167,11 @@ record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression
 			roots = filter.filterMask;
 		}
 		for (; roots != 0; roots &= roots - 1) {
-			var plan = compileRoot(input, row, Long.numberOfTrailingZeros(roots), count.distinct);
+			int root = Long.numberOfTrailingZeros(roots);
+			var plan = compileRoot(input, row, root, count.distinct);
+			if (plan == null) {
+				plan = namedStar(input, root, count.distinct);
+			}
 			if (plan != null) {
 				return plan;
 			}

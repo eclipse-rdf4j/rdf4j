@@ -701,7 +701,8 @@ final class LmdbNativeKernelEmitter {
 			if (usesRunCounts) {
 				source.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRunCounts;\n");
 			}
-			source.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;\n")
+			source.append("import org.eclipse.rdf4j.sail.lmdb.ValueIds;\n")
+					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;\n")
@@ -3186,6 +3187,27 @@ final class LmdbNativeKernelEmitter {
 			methods.add(code.toString());
 		}
 
+		private static void emitLexicalSum(StringBuilder source, AggregateOutput output, int channel, String weight) {
+			String id = "v" + output.col;
+			String arguments = channel + ", g, " + output.lexicalInput.bindId() + ", " + id + ", " + weight;
+			boolean length = NativeLexicalInteger.isLengthKind(output.lexicalInput.kind());
+			if (length) {
+				source.append("        if (ValueIds.getIdType(")
+						.append(id)
+						.append(") == ValueIds.T_SHORTSTRING) {\n")
+						.append("            hooks.accumulatePackedLength(")
+						.append(arguments)
+						.append(", KernelRuntime.packedStringLength(ValueIds.getValue(")
+						.append(id)
+						.append(")));\n")
+						.append("        } else {\n    ");
+			}
+			source.append("        hooks.accumulateLexicalInteger(").append(arguments).append(");\n");
+			if (length) {
+				source.append("        }\n");
+			}
+		}
+
 		private void emitMarginalUpdate(Aggregate aggregate, int request, int[] channels) {
 			StringBuilder source = new StringBuilder("    private void updateMarginal" + request + "(long n) {\n"
 					+ "        updateMarginal" + request + "(n, -1);\n    }\n\n"
@@ -3240,6 +3262,10 @@ final class LmdbNativeKernelEmitter {
 					break;
 				case LmdbNativeKernelIr.AGG_SUM:
 				case LmdbNativeKernelIr.AGG_AVG:
+					if (output.lexicalInput != null) {
+						emitLexicalSum(source, output, i, "n");
+						break;
+					}
 					source.append("        if (")
 							.append(aggregateInputPresent(value))
 							.append(") hooks.accumulateNumericWeighted(")
@@ -3392,6 +3418,10 @@ final class LmdbNativeKernelEmitter {
 					break;
 
 				case LmdbNativeKernelIr.AGG_SUM:
+					if (output.lexicalInput != null) {
+						emitLexicalSum(source, output, i, "1L");
+						break;
+					}
 					source.append("        if (")
 							.append(aggregateInputPresent(value))
 							.append(") {\n")

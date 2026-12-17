@@ -4019,4 +4019,43 @@ class LmdbNativeKernelLoweringTest {
 			return EmptyRecordIterator.INSTANCE;
 		}
 	}
+
+	@Test
+	void wideFilterFeedsDistinct() {
+		var plan = new MultiJoinPlan(
+				new SlotPlan[] { pattern(Term.slot(0), Term.slot(1)), pattern(Term.slot(1), Term.slot(2)),
+						pattern(Term.slot(2), Term.slot(3)) },
+				new MaskedFilter[] { new MaskedFilter(bindings -> true, 0b1111L) });
+		var lowered = LmdbNativeKernelLowering.lowerDistinctRows(plan, freshRow(), null, false, new int[] { 0 });
+		assertNotNull(lowered);
+		assertEquals(1, lowered.bindings.kernelResiduals.length);
+		assertTrue(lowered.kernel.shapeKey().contains("fr0("));
+	}
+
+	@Test
+	void branchDistinct() {
+		var left = pattern(Term.slot(0), Term.slot(1));
+		var right = pattern(Term.slot(0), Term.slot(2));
+		for (SlotPlan branch : List.of(new LeftJoinPlan(left, right), new UnionPlan(left, right))) {
+			var lowered = LmdbNativeKernelLowering.lowerDistinctRows(branch, freshRow(), null, false,
+					new int[] { 0, 2 });
+			assertNotNull(lowered, branch.getClass().getName());
+		}
+	}
+
+	@Test
+	void singleScanCanFeedDistinct() {
+		var input = pattern(Term.slot(0), Term.slot(1));
+		assertNotNull(LmdbNativeKernelExecution.proposeDistinctRows(input, freshRow(), null, new int[] { 0 }, true));
+	}
+
+	@Test
+	void wideOuterFilterFeedsDistinct() {
+		var join = new MultiJoinPlan(new SlotPlan[] { pattern(Term.slot(0), Term.slot(1)),
+				pattern(Term.slot(1), Term.slot(2)), pattern(Term.slot(2), Term.slot(3)) }, new MaskedFilter[0]);
+		var plan = new FilterPlan(join, bindings -> true, 0b1111L);
+		var lowered = LmdbNativeKernelLowering.lowerDistinctRows(plan, freshRow(), null, false, new int[] { 0 });
+		assertNotNull(lowered);
+		assertEquals(1, lowered.bindings.kernelResiduals.length);
+	}
 }

@@ -895,7 +895,8 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				allRowsSelected &= accepted;
 			}
 			// Root/domain metadata counts IDs. It proves RDF-term DISTINCT only for a canonical dictionary.
-			boolean domainEligible = canonicalPatternIds(source) && allRowsSelected && groupFields.length == 0;
+			boolean domainEligible = (distinctFields[S] || distinctFields[O]) && allRowsSelected
+					&& groupFields.length == 0 && canonicalPatternIds(source);
 			long totalQuads = 0L;
 			long possiblyExcludedQuads = 0L;
 			// Establish complete graph coverage before using any global node cardinality. A mixed-context page
@@ -914,6 +915,9 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				views[p] = view;
 				if (view == null) {
 					return unavailable(exact, "adjacency view unavailable");
+				}
+				if (!domainEligible) {
+					continue;
 				}
 				try (AdjacencyPageCursor pages = view.openPageCursor()) {
 					if (pages == null) {
@@ -971,6 +975,9 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 					telemetry.planeVisited();
 				}
 				try (AdjacencyPageCursor pages = view.openPageCursor()) {
+					if (pages == null) {
+						return unavailable(exact, "page cursor unavailable");
+					}
 					while (pages.advance()) {
 						checkCancelled(cancellation);
 						if (telemetry != null) {

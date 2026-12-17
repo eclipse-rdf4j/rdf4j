@@ -81,10 +81,16 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		LmdbNativeProducerSchedule schedule = lowered.kernel.producerSchedules.forNode(producer);
 		if (schedule == null || schedule.firstIndex != 0 || schedule.nextIndex != lowered.kernel.pipeline.size()
 				|| !schedule.aggregate || schedule.contextObserved || schedule.outputMask != (1 << ROOT)
-				|| schedule.programMask() != (1 << ROOT)) {
+				|| (schedule.programMask() & ~(1 << ROOT)) != 0) {
 			return false;
 		}
 		boolean binding = false;
+		for (var output : ((LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal).outputs) {
+			binding |= output.lexicalInput != null;
+		}
+		if (!binding && schedule.programMask() == 0) {
+			return false;
+		}
 		for (Node node : schedule.programs.get(ROOT)) {
 			if (node instanceof BindHook bind && !bind.effectful
 					&& lowered.bindings.bindHooks[bind.bindId].scalarPlan() != null || node instanceof BindAlias) {
@@ -889,6 +895,14 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 					new LmdbNativeWork.RowBounds(programFloor, ceiling)));
 			if (LmdbNativeKernelIr.isFilter(node)) {
 				programFloor = 0D;
+			}
+		}
+		// Fused SUM still performs the worker's string operation once per surviving root.
+		for (var output : ((LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal).outputs) {
+			if (output.lexicalInput != null) {
+				var binding = lowered.bindings.bindHooks[output.lexicalInput.bindId()];
+				operations.add(LmdbNativeCostVectors.repeated(NativeScalarCosts.expression(binding.scalarPlan()), roots,
+						new LmdbNativeWork.RowBounds(programFloor, ceiling)));
 			}
 		}
 		// A surviving root contributes its adjacency multiplicity in one event per fragment. Selectivity

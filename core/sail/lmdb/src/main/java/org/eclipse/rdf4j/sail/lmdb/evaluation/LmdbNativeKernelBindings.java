@@ -175,6 +175,15 @@ final class LmdbNativeKernelBindings {
 			return inline == null ? null : inline.booleanIntegerIds();
 		}
 
+		NativeLexicalInteger lexicalInteger() {
+			var inline = copy == null ? computed : copy.computed;
+			if (inline != null) {
+				return inline.lexicalInteger();
+			}
+			var value = copy == null ? computedValue : copy.computedValue;
+			return value == null ? null : value.lexicalInteger();
+		}
+
 		NativeScalarPlan scalarPlan() {
 			if (copy != null) {
 				if (copy.computed != null) {

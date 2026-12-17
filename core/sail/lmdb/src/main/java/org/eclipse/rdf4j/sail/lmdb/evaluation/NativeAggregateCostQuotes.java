@@ -160,7 +160,9 @@ final class NativeAggregateCostQuotes {
 		proposal.observeAggregateOpening(NativeAggregateExecutionEvent.describe(owner, displayTag, actual));
 		// The placeholder's missing proof is supplied by the complete physical quote here. An existing
 		// missing proof such as an unquoted mapped origin still belongs to the recipe.
-		PhysicalQuote quoted = physicalQuote(proposal.tag, legacy, actual, inferred == null);
+		NativePhysicalWorkQuote producer = proposal.producerWork();
+		PhysicalQuote quoted = producer == null ? physicalQuote(proposal.tag, legacy, actual, inferred == null)
+				: new PhysicalQuote(producer, null);
 		NativePhysicalWorkQuote physical = quoted == null ? null : quoted.estimate();
 		NativePhysicalWorkQuote partial = quoted == null ? null : quoted.partial();
 		if (partial != null) {
@@ -176,7 +178,7 @@ final class NativeAggregateCostQuotes {
 		if (representation != null && estimate == null) {
 			estimate = proposal.directTimingQuote();
 		}
-		if (partial == null && (physical != null || representation != null)) {
+		if (producer == null && partial == null && (physical != null || representation != null)) {
 			if (!estimate.workEvidence().isComplete() && proposal.costQuote() != null
 					&& proposal.costQuote().hasExpectedWork()) {
 				// The aggregate extends the executable's profile with reduction and output work. This

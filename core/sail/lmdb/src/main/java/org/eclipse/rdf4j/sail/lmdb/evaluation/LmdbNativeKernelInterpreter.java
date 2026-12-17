@@ -5193,8 +5193,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				break;
 			case LmdbNativeKernelIr.AGG_SUM:
 			case LmdbNativeKernelIr.AGG_AVG:
-				if (KernelHooks.isBoundValue(hooks, value))
+				if (output.lexicalInput != null) {
+					hooks.accumulateLexicalInteger(i, group, output.lexicalInput.bindId(), value, weight);
+				} else if (KernelHooks.isBoundValue(hooks, value)) {
 					hooks.accumulateNumericWeighted(i, group, value, weight);
+				}
 				break;
 			case LmdbNativeKernelIr.AGG_SUM_DISTINCT:
 			case LmdbNativeKernelIr.AGG_AVG_DISTINCT:
@@ -6204,7 +6207,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 			case LmdbNativeKernelIr.AGG_SUM:
 			case LmdbNativeKernelIr.AGG_AVG:
-				if (KernelHooks.isBoundValue(hooks, value)) {
+				if (output.lexicalInput != null) {
+					hooks.accumulateLexicalInteger(i, g, output.lexicalInput.bindId(), value, multiplicity);
+				} else if (KernelHooks.isBoundValue(hooks, value)) {
 					hooks.accumulateNumeric(i, g, value);
 				}
 				break;

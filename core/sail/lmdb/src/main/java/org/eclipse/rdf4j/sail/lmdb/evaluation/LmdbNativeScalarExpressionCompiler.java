@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.text.ILike;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -322,6 +323,29 @@ final class LmdbNativeScalarExpressionCompiler {
 		}
 		if (FN.CONCAT.stringValue().equals(entry.uri)) {
 			return withConcatAnalysis(() -> compileConcatValue(call, args, entry.evaluator));
+		}
+		if (entry.implementationClass == ILike.class) {
+			Value pattern = constantOperand(args.get(1));
+			Value escape = args.size() == 3 ? constantOperand(args.get(2)) : null;
+			if (pattern != null && (args.size() == 2 || escape != null)) {
+				var input = compileChildValue(args.getFirst());
+				if (input == null) {
+					return null;
+				}
+				try {
+					var matcher = new ILike().prepare(pattern, escape);
+					return value(input.requiredMask, row -> {
+						var text = input.evaluator.eval(row);
+						return text.stringLiteral() ? LmdbNativeValueCodec.DecodedValue.bool(matcher.test(text.label()))
+								: LmdbNativeValueCodec.DecodedValue.ERROR;
+					});
+				} catch (ValueExprEvaluationException invalidPattern) {
+					return value(input.requiredMask, row -> {
+						input.evaluator.eval(row);
+						return LmdbNativeValueCodec.DecodedValue.ERROR;
+					});
+				}
+			}
 		}
 		if (FN.REPLACE.stringValue().equals(entry.uri)) {
 			Value flags = args.size() == 4 ? constantOperand(args.get(3)) : null;
@@ -802,7 +826,7 @@ final class LmdbNativeScalarExpressionCompiler {
 	}
 
 	/** The input to STRLEN, which can be either a validated string or a physical length summary. */
-	record LengthInput(LmdbNativeCompiledString text, int summarySlot) {
+	record LengthInput(LmdbNativeCompiledString text, int summarySlot, NativeLexicalInteger lexical) {
 		private NativeResultCell summary(LmdbNativeSlotReader row) {
 			return summarySlot == NO_SLOT ? null : row.summaryCell(summarySlot);
 		}
@@ -815,6 +839,12 @@ final class LmdbNativeScalarExpressionCompiler {
 			NativeResultCell summary = summary(row);
 			if (summary != null) {
 				return summaryLength(summary);
+			}
+			if (lexical != null && !text.invocationShared()) {
+				int count = lexical.evaluate(row, row.id(lexical.slot()));
+				if (count >= 0) {
+					return Math.min(count, stopAfter);
+				}
 			}
 			String value = text.evaluator.eval(row);
 			return value == null ? LENGTH_ERROR : countCodePoints(value, stopAfter);
@@ -870,7 +900,8 @@ final class LmdbNativeScalarExpressionCompiler {
 		}
 		int summarySlot = operand instanceof Var variable && !variable.hasValue() ? slots.slot(variable.getName())
 				: NO_SLOT;
-		LengthInput input = new LengthInput(text, summarySlot);
+		LengthInput input = new LengthInput(text, summarySlot,
+				NativeLexicalInteger.compile(call, slots, source, codec));
 		return new CompiledLength(text.requiredMask, input::count, input);
 	}
 

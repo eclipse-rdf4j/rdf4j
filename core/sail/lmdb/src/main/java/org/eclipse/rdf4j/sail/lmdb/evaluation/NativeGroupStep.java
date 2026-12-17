@@ -1597,16 +1597,30 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		if (existsIntersection != null && !LmdbNativeStrategyPreview.active()) {
 			existsIntersection.prepare(source, row);
 		}
-		if (replaySafe && !typeMatrixOwned && havingCondition == null && LmdbNativePackedFtree.enabled()) {
+		// The enclosing HAVING step remains authoritative. Only a proved COUNT guard can also
+		// prune completed groups before rendering, replay or ranking.
+		var guard = LmdbNativeKernelLowering.recognizeHaving(havingCondition, aggregates);
+		if (replaySafe && !typeMatrixOwned && (havingCondition == null || groupSlots.length == 1
+				&& guard != null && aggregates[guard.outputIndex].kind == AggKind.COUNT)
+				&& LmdbNativePackedFtree.enabled()) {
 			var plan = LmdbNativeStructuralPlan.tryCreate(arg, groupSlots, aggregates, row);
 			var structural = plan == null ? LmdbNativeWeightedTree.tryCreate(arg, groupSlots, aggregates, row)
 					: LmdbNativeStructuralCount.prepare(plan, row.source);
-			if (groupSlots.length == 1) {
+			if (groupSlots.length == 1 || groupSlots.length == 2) {
 				var groups = LmdbNativeStructuralGroups.prepare(arg, groupSlots, aggregates, row);
 				if (groups != null) {
 					String tag = LmdbNativeStructuralCount.SERIAL;
-					arbiter.offer(tag, () -> estimatedProposal(() -> groups.execute(this, row, metrics),
-							tag, LmdbNativeWork.exact(groups.work())).withCostQuote(groups.quote()));
+					arbiter.offer(tag, () -> estimatedProposal(() -> groups.execute(this, row, metrics, 1),
+							tag, LmdbNativeWork.exact(groups.work())).withProducerWork(groups.quote(), groups.quote()));
+					int workers = groups.workers(row);
+					if (workers > 1) {
+						String parallel = LmdbNativeStructuralCount.PARALLEL;
+						arbiter.offer(parallel,
+								() -> estimatedProposal(() -> groups.execute(this, row, metrics, workers),
+										parallel, LmdbNativeWork.exact(groups.work()))
+												.withProducerWork(groups.parallelQuote(workers, 1),
+														groups.parallelQuote(workers, workers)));
+					}
 				}
 			}
 			if (structural != null) {
@@ -2300,19 +2314,23 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	private void offerStructuralCount(LmdbNativeCandidateOffers<List<BindingSet>> arbiter, RowState row,
 			LmdbNativeAttemptMetrics metrics, LmdbNativeStructuralCount structural, int workers) throws IOException {
 		String tag = workers == 1 ? LmdbNativeStructuralCount.SERIAL : LmdbNativeStructuralCount.PARALLEL;
-		arbiter.offer(tag, () -> estimatedProposal(() -> {
-			BigInteger count = structural.execute(row, workers, tag);
-			if (count == null) {
-				return null;
-			}
-			if (row.runtimePlan != null) {
-				row.runtimePlan.activate(tag, new SlotPlan[0]);
-			}
-			metrics.deferStrategy(explainTarget, tag);
-			QueryBindingSet result = new QueryBindingSet(1);
-			result.addBinding(aggregates[0].name, SimpleValueFactory.getInstance().createLiteral(count));
-			return List.of(result);
-		}, tag, LmdbNativeWork.exact(structural.work())).withCostQuote(structural.quote(workers)));
+		arbiter.offer(tag, () -> {
+			var elapsed = structural.quote(workers);
+			var total = workers == 1 ? elapsed : structural.quote(workers, 1);
+			return estimatedProposal(() -> {
+				BigInteger count = structural.execute(row, workers, tag);
+				if (count == null) {
+					return null;
+				}
+				if (row.runtimePlan != null) {
+					row.runtimePlan.activate(tag, new SlotPlan[0]);
+				}
+				metrics.deferStrategy(explainTarget, tag);
+				QueryBindingSet result = new QueryBindingSet(1);
+				result.addBinding(aggregates[0].name, SimpleValueFactory.getInstance().createLiteral(count));
+				return List.of(result);
+			}, tag, LmdbNativeWork.exact(structural.work())).withProducerWork(total, elapsed);
+		});
 	}
 
 	private LmdbNativeStrategyProposal<List<BindingSet>> estimatedProposal(

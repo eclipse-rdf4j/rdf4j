@@ -12,6 +12,13 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.math.BigInteger;
@@ -25,6 +32,7 @@ import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -58,10 +66,22 @@ class LmdbNativeWeightedTreeTest {
 				for (int i = 0; i < 256; i++) {
 					connection.add(vf.createIRI("urn:ex:x"), vf.createIRI("urn:ex:wide"), vf.createLiteral(i));
 				}
+				for (int i = 0; i < 2050; i++) {
+					var root = vf.createIRI("urn:ex:root" + i);
+					connection.add(root, vf.createIRI("urn:ex:start"), vf.createIRI("urn:ex:b"));
+					connection.add(root, vf.createIRI("urn:ex:another"), vf.createLiteral(1));
+				}
+				connection.add(vf.createIRI("urn:ex:root2049"), vf.createIRI("urn:ex:another"), vf.createLiteral(2));
 				connection.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			try (var connection = repository.getConnection()) {
+				checkBothModes(connection, """
+						PREFIX : <urn:ex:>
+						SELECT (COUNT(*) AS ?c) WHERE {
+						    ?a :start ?b ; :another ?v . ?b :q ?x .
+						} GROUP BY ?a ORDER BY DESC(?c) LIMIT 1
+						""", BigInteger.valueOf(6));
 				// Two :x edges contribute three matches each. :y, :c and :e each contribute one.
 				check(connection, "?a :p ?b OPTIONAL { ?b :q ?x OPTIONAL { ?x :r ?z } }", 9);
 				check(connection, "?a :p ?b . ?b :q ?x . ?x :r ?z", 6);
@@ -92,8 +112,13 @@ class LmdbNativeWeightedTreeTest {
 
 	private static void check(SailRepositoryConnection connection, String argument, String body, BigInteger expected) {
 		String sparql = "PREFIX : <urn:ex:> SELECT (COUNT(" + argument + ") AS ?c) WHERE { " + body + " }";
+		checkBothModes(connection, sparql, expected);
+	}
+
+	private static void checkBothModes(SailRepositoryConnection connection, String sparql, BigInteger expected) {
 		var previous = new HashMap<String, String>();
 		try {
+			previous.put("rdf4j.lmdb.parallel.threads", System.setProperty("rdf4j.lmdb.parallel.threads", "2"));
 			previous.put(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY,
 					System.setProperty(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, "0"));
 			previous.put(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY,
@@ -125,6 +150,34 @@ class LmdbNativeWeightedTreeTest {
 				assertThat(((Literal) rows.next().getValue("c")).integerValue()).as(sparql).isEqualTo(expected);
 				assertThat(rows.hasNext()).as(sparql).isFalse();
 			}
+		}
+	}
+
+	@Test
+	void longRootRunsUsePhysicalFiberBatches() {
+		var view = mock(NativeAdjacency.class);
+		var runs = mock(NativeAdjacency.KeyRunCursor.class);
+		var child = mock(NativeAdjacency.class);
+		when(view.keyCount()).thenReturn(1L);
+		when(view.openKeyRunCursor(0L, 1L)).thenReturn(runs);
+		when(runs.nextKey()).thenReturn(7L);
+		when(runs.runSize()).thenReturn(1024L);
+		when(runs.copyFibers(anyLong(), anyInt(), any(), anyInt(), any(), anyInt())).thenAnswer(call -> {
+			long start = call.getArgument(0);
+			int n = Math.min((int) (1024 - start) / 2, (int) call.getArgument(1));
+			long[] ids = call.getArgument(2);
+			long[] weights = call.getArgument(4);
+			for (int i = 0; i < n; i++) {
+				ids[i] = start / 2 + i + 1;
+				weights[i] = 2;
+			}
+			return n;
+		});
+		when(child.size(anyLong())).thenReturn(3L);
+		try (var parent = new WeightedTreeCursor(view, null); var tail = new WeightedTreeCursor(child, null)) {
+			assertThat(parent.range(0L, -1L)).isTrue();
+			assertThat(parent.sumDegrees(7L, tail, false)).isEqualTo(3072L);
+			verify(runs, never()).neighborAt(anyLong());
 		}
 	}
 }

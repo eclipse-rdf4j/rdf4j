@@ -1020,6 +1020,35 @@ class LmdbNativeIrAggregateParityMatrixTest {
 	}
 
 	@Test
+	void lexicalIntegerSumsMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			assertAggregatesMatchGeneric(connection, "mixed string terms and typed errors", """
+					SELECT (SUM(STRLEN(?v)) AS ?length)
+					       (SUM(STRLEN(STRBEFORE(?v, "-"))) AS ?before)
+					       (SUM(STRLEN(STRAFTER(?v, "-"))) AS ?after)
+					       (SUM(STRLEN(STRAFTER(?v, "a"))) AS ?another)
+					       (COUNT(STRSTARTS(?v, "🌲")) AS ?validPredicates)
+					       (SUM(xsd:integer(STRSTARTS(?v, "🌲"))) AS ?trees)
+					       (SUM(xsd:integer(STRENDS(?v, "1"))) AS ?ones)
+					       (SUM(xsd:integer(CONTAINS(?v, "a"))) AS ?matches)
+					       (COUNT(*) AS ?inputs)
+					WHERE { ?s ex:lexical ?v }
+					""");
+			assertAggregatesMatchGeneric(connection, "optional argument and repeated matches", """
+					SELECT (SUM(STRLEN(STR(?object))) AS ?length)
+					       (SUM(STRLEN(STRBEFORE(?label, "λ"))) AS ?before)
+					       (SUM(xsd:integer(CONTAINS(?label, "a"))) AS ?matches)
+					WHERE { ?s ex:label ?label OPTIONAL { ?s ex:blocked ?object } }
+					""");
+			assertAggregatesMatchGeneric(connection, "distinct and non-distinct consumers share one binding", """
+					SELECT (SUM(?length) AS ?sum) (SUM(DISTINCT ?length) AS ?unique)
+					       (COUNT(?length) AS ?bound) (AVG(?length) AS ?average)
+					WHERE { ?s ex:lexical ?v BIND(STRLEN(?v) AS ?length) }
+					""");
+		}
+	}
+
+	@Test
 	void booleanIntegerBindingsMatchGenericAcrossComposition() {
 		for (String query : List.of(
 				"SELECT (SUM(xsd:integer(STRSTARTS(?label, 'z'))) AS ?sum) WHERE { ?s ex:label ?label }",

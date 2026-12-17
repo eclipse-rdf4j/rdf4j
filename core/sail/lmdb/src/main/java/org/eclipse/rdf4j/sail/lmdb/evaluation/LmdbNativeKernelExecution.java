@@ -1437,7 +1437,7 @@ final class LmdbNativeKernelExecution {
 					"disabled");
 			return null;
 		}
-		if (distinctSlots == null || distinctSlots.length == 0 || !hasFusionOpportunity(arg)) {
+		if (distinctSlots == null || distinctSlots.length == 0 || scanCount(arg, 0) == 0) {
 			// Quiet: the plain kernel rung still gets its own opportunity, so recording this structural mismatch
 			// would double-count in the decline census.
 			return null;
@@ -1612,10 +1612,15 @@ final class LmdbNativeKernelExecution {
 		return true;
 	}
 
+	static boolean canSinkSlice(SlotPlan arg, long bound, int[] orderSlots, long limit, long offset) {
+		return (limit >= 0 || offset > 0) && scanCount(arg, 0) == 1
+				&& orderedRowsMayStream(arg, bound, orderSlots);
+	}
+
 	private static RowCursor tryOpenOrderedRows(SlotPlan arg, RowState row, TupleExpr originalExpr, int[] orderSlots,
 			boolean[] orderAscending, long limit, long offset, boolean strictCompare,
 			ParallelExecution parallelExecution, KernelTier tier, Boolean wildcardFamily) throws IOException {
-		if (!hasFusionOpportunity(arg)
+		if (!hasFusionOpportunity(arg) && !canSinkSlice(arg, row.boundMask(), orderSlots, limit, offset)
 				|| !LmdbNativeJaninoCodegen.enabled() && !LmdbNativeKernelInterpreter.enabled()) {
 			return null;
 		}

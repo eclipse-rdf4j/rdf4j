@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.memoReadMask;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralCount.PARALLEL;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralCount.SERIAL;
 
 import java.io.IOException;
@@ -43,10 +44,19 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 
 	static LmdbNativeStructuralGroups prepare(SlotPlan arg, int[] groupSlots, AggregateSpec[] aggregates,
 			RowState row) {
-		if (groupSlots.length != 1 || aggregates.length == 0 || row.encounterOrderRequired) {
+		if (groupSlots.length < 1 || groupSlots.length > 2 || aggregates.length == 0 || row.encounterOrderRequired) {
 			return null;
 		}
-		int group = groupSlots[0];
+		if (groupSlots.length == 2) {
+			// Either end of the grouping edge can be the root of the independent subtree.
+			var first = prepare(arg, groupSlots[0], groupSlots[1], aggregates, row);
+			return first != null ? first : prepare(arg, groupSlots[1], groupSlots[0], aggregates, row);
+		}
+		return prepare(arg, groupSlots[0], -1, aggregates, row);
+	}
+
+	private static LmdbNativeStructuralGroups prepare(SlotPlan arg, int group, int requiredRoot,
+			AggregateSpec[] aggregates, RowState row) {
 		long assured = SlotPlan.assuredMask(arg);
 		if ((assured & (1L << group)) == 0) {
 			return null;
@@ -57,7 +67,8 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 				return null;
 			}
 		}
-		if (Arrays.stream(aggregates).allMatch(a -> a.kind == AggKind.COUNT && (!a.distinct || a.slot == group))) {
+		if (requiredRoot < 0 && Arrays.stream(aggregates)
+				.allMatch(a -> a.kind == AggKind.COUNT && (!a.distinct || a.slot == group))) {
 			var roots = LmdbNativeStructuralPlan.tryCreateRoot(arg, group, row);
 			if (roots != null) {
 				return prepare(roots, null, row, aggregates);
@@ -65,7 +76,11 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			// A deeper tree can also stream complete groups. This is especially useful when an
 			// invariant filter restricts the grouping key before any descendants are visited.
 			var tree = LmdbNativeWeightedTree.rooted(arg, row, 1L << group, false);
-			if (tree != null && (tree.leaves().size() > 2 || tree.leaves().get(tree.partition()).filter() != null)) {
+			// A small number of high-fanout groups cannot split a long run across workers. Prefer
+			// the inverse sequential merge when the average two-edge traversal spans a full page.
+			if (tree != null && (tree.leaves().size() != 2 || tree.partitionKeys() == 0
+					|| tree.work() / tree.partitionKeys() < 1024
+					|| tree.leaves().get(tree.partition()).filter() != null)) {
 				var quote = new LmdbNativeCostQuote(tree.quote(1).startup(), LmdbNativeCostVector.zero(),
 						Double.NaN, false, true);
 				return new LmdbNativeStructuralGroups(null, tree, null, tree.work(), quote);
@@ -97,6 +112,9 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 				return null;
 			}
 			int root = edge.s.slot == group ? edge.o.slot : edge.s.slot;
+			if (requiredRoot >= 0 && root != requiredRoot) {
+				continue;
+			}
 			for (var spec : aggregates) {
 				if (spec.kind != AggKind.COUNT && spec.kind != AggKind.MIN && spec.kind != AggKind.MAX
 						&& spec.kind != AggKind.SAMPLE
@@ -153,22 +171,39 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 				new LmdbNativeCostQuote(cost, LmdbNativeCostVector.zero(), Double.NaN, false, true));
 	}
 
-	List<BindingSet> execute(NativeGroupIteration owner, RowState row, LmdbNativeAttemptMetrics metrics)
+	int workers(RowState row) {
+		// A bridge merges different roots into one group in key order. Only complete groups are independent.
+		return bridge == null && LmdbNativePackedFtree.parallelGroupsEnabled() ? producer.workers(row) : 1;
+	}
+
+	LmdbNativeCostQuote parallelQuote(int workers, int lanes) {
+		var cost = producer.quote(workers, lanes)
+				.startup()
+				.plus(LmdbNativeCostVector.bounds(Feature.SCANNED_ROW,
+						0, producer.partitionKeys(), work));
+		return new LmdbNativeCostQuote(cost, LmdbNativeCostVector.zero(), Double.NaN, false, true);
+	}
+
+	List<BindingSet> execute(NativeGroupIteration owner, RowState row, LmdbNativeAttemptMetrics metrics, int workers)
 			throws IOException {
 		List<BindingSet> result;
 		if (bridge == null) {
 			try (var output = owner.collectResults()) {
-				boolean complete = producer.executeGroups(row, new CountOutput(owner, output));
+				boolean complete = producer.executeGroups(row, workers, new CountOutput(owner, output));
 				result = complete ? output.finish() : null;
 			}
 		} else {
 			result = project(owner, row, metrics);
 		}
 		if (result != null) {
+			String route = workers == 1 ? SERIAL : PARALLEL;
 			if (row.runtimePlan != null) {
-				row.runtimePlan.activate(SERIAL, new SlotPlan[0]);
+				if (bridge != null) {
+					row.runtimePlan.structuralAccess(route, bridge.predicate(), bridge.outgoing());
+				}
+				row.runtimePlan.activate(route, new SlotPlan[0]);
 			}
-			metrics.deferStrategy(owner.explainTarget, SERIAL);
+			metrics.deferStrategy(owner.explainTarget, route);
 		}
 		return result;
 	}
@@ -178,6 +213,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		private final NativeGroupIteration owner;
 		private final NativeReplayBindingList.Builder output;
 		private final boolean[] distinct;
+		private final LmdbNativeKernelIr.Having guard;
 		private long group;
 		private long count;
 		private BigInteger wide;
@@ -186,6 +222,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			this.owner = owner;
 			this.output = output;
 			this.distinct = orderColumns(owner);
+			this.guard = LmdbNativeKernelLowering.recognizeHaving(owner.havingCondition, owner.aggregates);
 		}
 
 		private static boolean[] orderColumns(NativeGroupIteration owner) {
@@ -212,6 +249,10 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 
 		@Override
 		public void accept(long key, long weight, BigInteger wide) {
+			if (guard != null && wide == null
+					&& !guard.accepts(owner.aggregates[guard.outputIndex].distinct ? 1L : weight)) {
+				return;
+			}
 			this.group = key;
 			this.count = weight;
 			this.wide = wide;
@@ -262,7 +303,8 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 					}
 					BigInteger bound = upperBound(probe);
 					if (bound.multiply(BigInteger.valueOf(edges.quadCount())).bitLength() > 63) {
-						return projectWide(owner, row, runs, edges.quadCount(), bound);
+						return owner.groupSlots.length == 1 ? projectWide(owner, row, runs, edges.quadCount(), bound)
+								: null;
 					}
 					return projectBounded(owner, row, metrics, runs);
 				}
@@ -286,7 +328,8 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 					int mark = row.mark();
 					try {
 						row.bind(plan.rootSlot(), root);
-						row.bind(owner.groupSlots[0], group);
+						int other = owner.groupSlots[0] == plan.rootSlot() ? owner.groupSlots[1] : owner.groupSlots[0];
+						row.bind(other, group);
 						table.add(row, wide == null ? weight : wide.longValueExact());
 					} finally {
 						row.rollback(mark);

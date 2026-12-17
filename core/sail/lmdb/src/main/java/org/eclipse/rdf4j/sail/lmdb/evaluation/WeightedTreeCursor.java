@@ -33,6 +33,7 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	private long neighbor;
 	private long weight;
 	private int polls;
+	private Batch batch;
 
 	// The range is partitioned on roots, never on descendant keys. Cache repeated terminal probes locally.
 	private final long[] keys = new long[256];
@@ -127,6 +128,60 @@ public final class WeightedTreeCursor implements AutoCloseable {
 			}
 		}
 		return false;
+	}
+
+	/** A two-edge tail needs only the child's degree. Batch distinct neighbours and retain parent quad weights. */
+	public long sumDegrees(long key, WeightedTreeCursor child, boolean presence) {
+		bind(key);
+		long total = 0L;
+		if (size < 8 || presence) {
+			while (next(null)) {
+				long degree = child.degree(neighbor);
+				if (presence && degree != 0L) {
+					return 1L;
+				}
+				total = Math.addExact(total, Math.multiplyExact(weight, degree));
+			}
+			return total;
+		}
+		if (batch == null) {
+			batch = new Batch();
+		}
+		while (offset < size) {
+			int n = 0;
+			poll();
+			if (roots != null) {
+				n = roots.copyFibers(offset, batch.keys.length, batch.keys, 0, batch.weights, 0);
+				if (n <= 0) {
+					throw new IllegalStateException("Missing weighted root fibers");
+				}
+				for (int i = 0; i < n; i++) {
+					offset += batch.weights[i];
+				}
+			} else {
+				while (n < batch.keys.length && next(null)) {
+					batch.keys[n] = neighbor;
+					batch.weights[n++] = weight;
+				}
+			}
+			child.view.findBatch(batch.keys, 0, n, batch.handles, 0);
+			for (int i = 0; i < n; i++) {
+				long run = batch.handles[i];
+				if (run == NativeAdjacency.NOT_COVERED) {
+					throw new Uncovered();
+				}
+				if (run != NativeAdjacency.NOT_FOUND) {
+					total = Math.addExact(total, Math.multiplyExact(batch.weights[i], child.view.size(run)));
+				}
+			}
+		}
+		return total;
+	}
+
+	private static final class Batch {
+		private final long[] keys = new long[128];
+		private final long[] weights = new long[128];
+		private final long[] handles = new long[128];
 	}
 
 	public long neighbor() {

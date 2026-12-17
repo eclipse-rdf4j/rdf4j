@@ -2231,7 +2231,7 @@ final class LmdbNativeParallelKernelAggregate {
 				}
 				lexicalWork |= (output.kind == LmdbNativeKernelIr.AGG_MIN_ID
 						|| output.kind == LmdbNativeKernelIr.AGG_MAX_ID)
-						&& rootAliases.get(output.col);
+						&& rootAliases.get(output.col) || output.lexicalInput != null;
 			}
 			default -> {
 				return false;

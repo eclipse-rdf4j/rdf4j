@@ -879,6 +879,33 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void repeatedFiberBatchesResumeAtTheLastExtent() {
+		int count = 80000;
+		long[] neighbors = new long[count];
+		for (int i = 0; i < count; i++) {
+			neighbors[i] = id(1, 1000000L + i);
+		}
+		try (var index = build(1, 0, 0, List.of(new Row(id(1, 77), neighbors, new long[count])))) {
+			var cursor = index.keyDomain(0, 0).cursor(0, 1);
+			assertThat(cursor.advance()).isTrue();
+			assertThat(cursor.edgeCount()).isEqualTo(count);
+			long[] keys = new long[128];
+			long[] weights = new long[128];
+			long before = CompactCsfPageReader.DECODES.sum();
+			for (int start = 0; start < count; start += keys.length) {
+				assertThat(cursor.copyFibers(start, keys.length, keys, 0, weights, 0)).isEqualTo(keys.length);
+				assertThat(keys[0]).isEqualTo(neighbors[start]);
+				assertThat(keys[keys.length - 1]).isEqualTo(neighbors[start + keys.length - 1]);
+			}
+			assertThat(CompactCsfPageReader.DECODES.sum() - before)
+					.as("one resume per batch plus the crossed page boundaries")
+					.isLessThanOrEqualTo(count / keys.length + index.pageCount());
+			assertThat(cursor.copyFibers(0, 1, keys, 0, weights, 0)).isOne();
+			assertThat(keys[0]).isEqualTo(neighbors[0]);
+		}
+	}
+
+	@Test
 	void scalarAccessOnAMultiPageRunLoadsOnePageNotTheWholeChain() {
 		int count = 80_000;
 		long[] neighbours = new long[count];

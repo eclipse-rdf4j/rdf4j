@@ -74,6 +74,25 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		return starLeaves(expression) == inputs;
 	}
 
+	// On a shared positive prefix every OPTIONAL matches and every EXISTS witness contributes one.
+	// Repeated factors still need their full multiplicity; defer those to the ordinary expression.
+	private static int alignedWeights(Expr expression) {
+		if (expression instanceof Input input) {
+			return 1 << input.index();
+		}
+		var binary = (Binary) expression;
+		int left = alignedWeights(binary.left());
+		int right = alignedWeights(binary.right());
+		if (left < 0 || right < 0 || (left & right) != 0) {
+			return -1;
+		}
+		return switch (binary.op()) {
+		case JOIN, OPTIONAL -> left | right;
+		case EXISTS -> left;
+		case UNION, NOT_EXISTS -> -1;
+		};
+	}
+
 	StructuralCountKernel select(long rows, String route) {
 		if (!LmdbNativeJaninoCodegen.enabled()) {
 			return this;
@@ -149,6 +168,7 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		long[] stack = new long[32];
 		long[] degrees = new long[inputs];
 		boolean simpleStar = star();
+		int aligned = alignedWeights(expression);
 		boolean alternatives = expression instanceof Binary b && b.op() == Op.UNION && length == 3;
 		boolean constrained = expression instanceof Binary b && b.op() == Op.JOIN && length == 5
 				&& (code[2] == ~Op.UNION.ordinal() || code[3] == ~Op.UNION.ordinal());
@@ -171,8 +191,9 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 					if (!driving.refill()) {
 						break;
 					}
-					if (groups == null && simpleStar) {
-						long batch = StructuralCountKernel.alignedStar(cursors, driving, distinct);
+					if (aligned >= 0) {
+						long batch = StructuralCountKernel.alignedStar(cursors, driving, distinct ? 0 : aligned,
+								groups);
 						if (batch >= 0) {
 							if (total > Long.MAX_VALUE - batch) {
 								high = high.add(BigInteger.valueOf(total));
@@ -248,10 +269,11 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		}
 		if (driver >= 0) {
 			out.append("StructuralCountCursor root = c").append(driver).append(";\nwhile (root.refill()) {\n");
-			if (star()) {
-				out.append("long batch = groups != null ? -1L : StructuralCountKernel.alignedStar(inputs, root, ")
-						.append(distinct)
-						.append(");\n")
+			int aligned = alignedWeights(expression);
+			if (aligned >= 0) {
+				out.append("long batch = StructuralCountKernel.alignedStar(inputs, root, ")
+						.append(distinct ? 0 : aligned)
+						.append(", groups);\n")
 						.append("""
 								if (batch >= 0L) {
 								  if (total > Long.MAX_VALUE - batch) {
@@ -259,7 +281,7 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 								    total = 0L;
 								  }
 								  total += batch;
-								  continue;
+								  if (root.index == root.limit) { continue; }
 								}
 								""");
 			}

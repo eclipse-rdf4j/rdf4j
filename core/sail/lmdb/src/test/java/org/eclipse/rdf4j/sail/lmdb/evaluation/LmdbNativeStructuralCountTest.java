@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.math.BigInteger;
+import java.util.HashMap;
 import java.util.Random;
 
 import org.eclipse.rdf4j.model.Literal;
@@ -28,6 +29,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 class LmdbNativeStructuralCountTest {
 	@TempDir
@@ -180,6 +183,54 @@ class LmdbNativeStructuralCountTest {
 				long value = ((Literal) rows.next().getValue("c")).longValue();
 				assertThat(rows.hasNext()).isFalse();
 				return value;
+			}
+		}
+	}
+
+	@Test
+	void graphDegrees() {
+		check("GRAPH :g1 { ?s :self ?x } GRAPH :g2 { ?s :self ?y }", 1);
+		check("GRAPH ?g { ?s :self ?x . ?s :self ?y }", 4);
+		check("GRAPH ?g { ?s :self ?x } GRAPH ?h { ?s :self ?y }", 6);
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void branchDistinctPreservesUnboundAndOverlappingKeys() {
+		var previous = new HashMap<String, String>();
+		try {
+			for (String key : new String[] { LmdbNativeJaninoCodegen.ENABLED_PROPERTY,
+					LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY }) {
+				previous.put(key, System.setProperty(key, key.equals(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY)
+						? "0"
+						: "true"));
+			}
+			checkBranchResults();
+		} finally {
+			previous.forEach((key, value) -> {
+				if (value == null) {
+					System.clearProperty(key);
+				} else {
+					System.setProperty(key, value);
+				}
+			});
+		}
+	}
+
+	private void checkBranchResults() {
+		try (var connection = repository.getConnection()) {
+			for (var body : new String[] { "?s :p ?v OPTIONAL { ?s :q ?o }",
+					"{ ?s :q ?o } UNION { ?s :p ?v } UNION { ?s :q ?o }" }) {
+				var query = (SailTupleQuery) connection.prepareTupleQuery(
+						"PREFIX : <urn:ex:> SELECT DISTINCT ?o WHERE { " + body + " }");
+				for (String strategy : new String[] { "irKernelDistinctInterpreted", "irKernelDistinct" }) {
+					query.setForcedLmdbExecutionStrategy(strategy);
+					try (var rows = query.evaluate()) {
+						assertThat(rows.stream()
+								.map(row -> row.hasBinding("o") ? row.getValue("o").stringValue() : "-")
+								.toList()).containsExactlyInAnyOrder("urn:ex:a", "urn:ex:b", "urn:ex:c", "-");
+					}
+				}
 			}
 		}
 	}

@@ -117,6 +117,7 @@ class LmdbNativeStructuralGroupsTest {
 			for (int i = 0; i < 256; i++) {
 				connection.add(vf.createIRI("urn:ex:a"), vf.createIRI("urn:ex:wide"), vf.createLiteral(i));
 			}
+			connection.add(vf.createIRI("urn:ex:other"), vf.createIRI("urn:ex:wide"), vf.createLiteral(1));
 			connection.commit();
 		}
 		assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
@@ -127,6 +128,9 @@ class LmdbNativeStructuralGroupsTest {
 		var count = BigInteger.ONE.shiftLeft(64);
 		check("SELECT (?s AS ?g) (COUNT(*) AS ?n) {" + body + "} GROUP BY ?s ORDER BY DESC(?n) LIMIT 1",
 				"urn:ex:a=" + count);
+		checkStrategy("structuralCount(parallel)",
+				"SELECT (?s AS ?g) (COUNT(*) AS ?n) {" + body + "} GROUP BY ?s ORDER BY DESC(?n) LIMIT 2",
+				"urn:ex:a=" + count, "urn:ex:other=1");
 		check("SELECT ?g (COUNT(*) AS ?n) {" + body + " ; :p ?g } GROUP BY ?g ORDER BY DESC(?n) LIMIT 2",
 				"urn:ex:x=" + count.shiftLeft(1), "urn:ex:y=" + count);
 	}
@@ -142,10 +146,53 @@ class LmdbNativeStructuralGroupsTest {
 		check("SELECT (COUNT(DISTINCT ?g) AS ?n) { ?s :p ?g ; :q ?v }", "2");
 	}
 
+	@Test
+	void parallelRootsKeepWeightedGroupsAndRankGlobally() {
+		checkStrategy("structuralCount(parallel)", """
+				SELECT ?g (COUNT(*) AS ?n) {
+				    ?s :p ?g ; :link ?mid .
+				    ?mid :q ?v ; :r ?other .
+				} GROUP BY ?g ORDER BY DESC(?n) LIMIT 2
+				""", "urn:ex:x=10", "urn:ex:y=4");
+		checkStrategy("structuralCount(parallel)",
+				"SELECT ?g (COUNT(*) AS ?n) { ?g :p ?s ; :q ?v } GROUP BY ?g ORDER BY DESC(?n) LIMIT 1",
+				"urn:ex:a=6");
+	}
+
+	@Test
+	void batchedTailCountsDuplicateContextsAndMissingChildren() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			for (int i = 0; i < 260; i++) {
+				var middle = vf.createIRI("urn:ex:middle" + i);
+				connection.add(vf.createIRI("urn:ex:a"), vf.createIRI("urn:ex:first"), middle);
+				if (i % 2 == 0) {
+					connection.add(middle, vf.createIRI("urn:ex:last"), vf.createLiteral(i));
+				}
+				if (i % 4 == 0) {
+					connection.add(vf.createIRI("urn:ex:a"), vf.createIRI("urn:ex:first"), middle,
+							vf.createIRI("urn:ex:graph"));
+				}
+			}
+			connection.add(vf.createIRI("urn:ex:b"), vf.createIRI("urn:ex:first"), vf.createIRI("urn:ex:middle0"));
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+		String query = "SELECT ?g (COUNT(*) AS ?n) { ?g :first ?s . ?s :last ?v } GROUP BY ?g ORDER BY DESC(?n)";
+		for (String strategy : new String[] { "structuralCount(serial)", "structuralCount(parallel)" }) {
+			checkStrategy(strategy, query, "urn:ex:a=195", "urn:ex:b=1");
+		}
+	}
+
 	private void check(String query, String... expected) {
+		checkStrategy("structuralCount(serial)", query, expected);
+	}
+
+	private void checkStrategy(String strategy, String query, String... expected) {
 		try (var connection = repository.getConnection()) {
 			var prepared = (SailTupleQuery) connection.prepareTupleQuery("PREFIX : <urn:ex:> " + query);
-			prepared.setForcedLmdbExecutionStrategy("structuralCount(serial)");
+			prepared.setForcedLmdbExecutionStrategy(strategy);
 			var values = new ArrayList<String>();
 			try (var rows = prepared.evaluate()) {
 				while (rows.hasNext()) {
@@ -155,6 +202,32 @@ class LmdbNativeStructuralGroupsTest {
 				}
 			}
 			assertThat(values).containsExactly(expected);
+		}
+	}
+
+	@Test
+	void weightedHaving() {
+		check("SELECT ?g (COUNT(*) AS ?n) { ?s :p ?g ; :q ?v } GROUP BY ?g HAVING(COUNT(*) > 2) ORDER BY DESC(?n) LIMIT 1",
+				"urn:ex:x=6");
+	}
+
+	@Test
+	void weightedPairGroupsRespectBothKeyOrders() {
+		for (String keys : new String[] { "?s ?g", "?g ?s" }) {
+			try (var connection = repository.getConnection()) {
+				var query = (SailTupleQuery) connection.prepareTupleQuery(
+						"PREFIX : <urn:ex:> SELECT ?s ?g (COUNT(*) AS ?n) { ?s :p ?g ; :q ?v } GROUP BY "
+								+ keys + " ORDER BY ?s ?g");
+				query.setForcedLmdbExecutionStrategy("structuralCount(serial)");
+				try (var rows = query.evaluate()) {
+					assertThat(rows.stream()
+							.map(r -> r.getValue("s").stringValue() + "/"
+									+ r.getValue("g").stringValue() + "=" + r.getValue("n").stringValue())
+							.toList())
+									.containsExactly("urn:ex:a/urn:ex:x=4", "urn:ex:a/urn:ex:y=2",
+											"urn:ex:b/urn:ex:x=2");
+				}
+			}
 		}
 	}
 }

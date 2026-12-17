@@ -5161,6 +5161,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private int firstLocalRow;
 		private long edgeCount;
 		private long distinctNeighborCount;
+		// Keep only the last logical coordinate. Other consumers may rebind the shared reader.
+		private long extentStart;
+		private int extentId;
 		private long cachedPairOrdinal = -1;
 		private long cachedNeighbor;
 		private long cachedContext;
@@ -5288,6 +5291,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			edgeCount = -1;
 			distinctNeighborCount = -1;
 			cachedPairOrdinal = -1;
+			extentStart = 0;
 			cachedContextOrdinal = -1;
 			localRow++;
 			ordinal++;
@@ -5376,6 +5380,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					edgeCount = countTarget[countOffset + lastOutput];
 					distinctNeighborCount = -1;
 					cachedPairOrdinal = -1;
+					extentStart = 0;
 					cachedContextOrdinal = -1;
 					ready = true;
 				}
@@ -5459,10 +5464,11 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (requested == 0) {
 				return 0;
 			}
-			long global = 0;
-			int pageId = firstPageId;
-			int row = firstLocalRow;
 			int output = 0;
+			boolean resume = extentStart > 0 && fromOrdinal >= extentStart;
+			long global = resume ? extentStart : 0L;
+			int pageId = resume ? extentId : firstPageId;
+			int row = resume ? 0 : firstLocalRow;
 			CompactCsfPageReader reader = this;
 			while (pageId != CompactCsfPageFormat.NO_PAGE && output < requested) {
 				if (pageId != firstPageId) {
@@ -5471,6 +5477,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					if (!reader.continuation() || reader.firstRow() != key) {
 						throw new IllegalStateException("CSF extent chain changes row coordinate");
 					}
+					extentStart = global;
+					extentId = pageId;
 				}
 				int pageEdges = reader.rowQuadCount(row);
 				long pageEnd = global + pageEdges;
@@ -5512,9 +5520,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				return 0;
 			}
 			int copied = 0;
-			long global = 0L;
-			int pageId = firstPageId;
-			int row = firstLocalRow;
+			boolean resume = extentStart > 0 && fromOrdinal >= extentStart;
+			long global = resume ? extentStart : 0L;
+			int pageId = resume ? extentId : firstPageId;
+			int row = resume ? 0 : firstLocalRow;
 			CompactCsfPageReader reader = this;
 			while (pageId != CompactCsfPageFormat.NO_PAGE && copied < length) {
 				if (pageId != firstPageId) {
@@ -5523,6 +5532,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					if (!reader.continuation() || reader.firstRow() != key) {
 						throw new IllegalStateException("CSF extent chain changes row coordinate");
 					}
+					extentStart = global;
+					extentId = pageId;
 				}
 				int pageQuads = reader.rowQuadCount(row);
 				long pageEnd = global + pageQuads;
@@ -5560,9 +5571,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (cachedPairOrdinal == ordinal) {
 				return;
 			}
-			long global = 0;
-			int pageId = firstPageId;
-			int row = firstLocalRow;
+			boolean resume = extentStart > 0 && ordinal >= extentStart;
+			long global = resume ? extentStart : 0L;
+			int pageId = resume ? extentId : firstPageId;
+			int row = resume ? 0 : firstLocalRow;
 			CompactCsfPageReader reader = this;
 			while (pageId != CompactCsfPageFormat.NO_PAGE) {
 				if (pageId != firstPageId) {
@@ -5571,6 +5583,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					if (!reader.continuation() || reader.firstRow() != key) {
 						throw new IllegalStateException("CSF extent chain changes row coordinate");
 					}
+					extentStart = global;
+					extentId = pageId;
 				}
 				int pageEdges = reader.rowQuadCount(row);
 				long pageEnd = global + pageEdges;

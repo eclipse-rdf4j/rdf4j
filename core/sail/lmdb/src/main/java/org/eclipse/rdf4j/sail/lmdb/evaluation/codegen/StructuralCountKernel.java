@@ -70,28 +70,66 @@ public interface StructuralCountKernel extends JaninoKernel {
 		return key;
 	}
 
-	/** Try to consume an entire simple star. Never infer equal sparse domains from matching endpoints. */
+	/** Consume the longest common prefix of the current batches. Keep mismatches and overflow for scalar replay. */
 	static long alignedStar(StructuralCountCursor[] inputs, StructuralCountCursor driver, boolean distinct) {
-		int size = driver.limit;
-		long total = size;
-		boolean weighted = false;
-		for (var input : inputs) {
+		return alignedStar(inputs, driver, distinct ? 0 : -1, null);
+	}
+
+	static long alignedStar(StructuralCountCursor[] inputs, StructuralCountCursor driver, int weights,
+			GroupConsumer groups) {
+		int size = driver.limit - driver.index;
+		StructuralCountCursor weighted = null;
+		boolean multiple = false;
+		for (int lane = 0; lane < inputs.length; lane++) {
+			var input = inputs[lane];
 			if (input != driver) {
 				if (input.index == input.limit && !input.refill()) {
 					return -1;
 				}
-				if (input.limit - input.index < size || driver.keys[0] != input.keys[input.index]
-						|| driver.keys[size - 1] != input.keys[input.index + size - 1]
-						|| !Arrays.equals(driver.keys, 0, size, input.keys, input.index, input.index + size)) {
+				size = Math.min(size, input.limit - input.index);
+				int mismatch = Arrays.mismatch(driver.keys, driver.index, driver.index + size,
+						input.keys, input.index, input.index + size);
+				if (mismatch == 0) {
 					return -1;
+				}
+				if (mismatch > 0) {
+					size = mismatch;
 				}
 			}
-			if (!distinct && !input.unit) {
-				if (weighted || input.index != 0 || input.limit != size || input.batchTotal < 0) {
+			if ((weights & (1 << lane)) != 0 && !input.unit) {
+				multiple |= weighted != null;
+				weighted = input;
+			}
+		}
+		long total = size;
+		if (groups != null) {
+			total = 0;
+			for (int i = 0; i < size; i++) {
+				long product;
+				try {
+					product = weighted == null ? 1 : product(inputs, weights, i);
+				} catch (ArithmeticException overflow) {
+					// The caller replays only the outstanding suffix through the ordinary wide path.
+					if (i == 0) {
+						return -1;
+					}
+					size = i;
+					break;
+				}
+				groups.accept(driver.keys[driver.index + i], product, null);
+			}
+		} else if (weighted != null) {
+			if (!multiple && weighted.index == 0 && size == weighted.limit && weighted.batchTotal >= 0) {
+				total = weighted.batchTotal;
+			} else {
+				total = 0;
+				try {
+					for (int i = 0; i < size; i++) {
+						total = Math.addExact(total, product(inputs, weights, i));
+					}
+				} catch (ArithmeticException overflow) {
 					return -1;
 				}
-				weighted = true;
-				total = input.batchTotal;
 			}
 		}
 		for (var input : inputs) {
@@ -99,5 +137,16 @@ public interface StructuralCountKernel extends JaninoKernel {
 		}
 		driver.alignedBatches++;
 		return total;
+	}
+
+	private static long product(StructuralCountCursor[] inputs, int weights, int i) {
+		long product = 1;
+		for (int lane = 0; lane < inputs.length; lane++) {
+			var input = inputs[lane];
+			if ((weights & (1 << lane)) != 0 && !input.unit) {
+				product = Math.multiplyExact(product, input.counts[input.index + i]);
+			}
+		}
+		return product;
 	}
 }

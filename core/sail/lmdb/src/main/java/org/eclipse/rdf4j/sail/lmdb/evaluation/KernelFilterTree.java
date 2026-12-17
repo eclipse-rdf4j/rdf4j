@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Or;
+import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -48,7 +49,7 @@ record KernelFilterTree(FragmentIR ir, List<Site> sites) {
 		}
 		ValueExpr expression = plan.expression();
 		if (!(expression instanceof And || expression instanceof Or || expression instanceof Not
-				|| expression instanceof FunctionCall)) {
+				|| expression instanceof FunctionCall || expression instanceof Regex)) {
 			return null;
 		}
 		Builder builder = new Builder(plan.dependencyMask());
@@ -178,6 +179,9 @@ record KernelFilterTree(FragmentIR ir, List<Site> sites) {
 				closedLeaf = true;
 				return left == null || right == null ? null : new FragmentNode.SameTerm(left, right);
 			}
+			if (expr instanceof Regex regex) {
+				return addString(LmdbNativeExpressionCompiler.storedRegex(regex, plan.frozenSlotResolver()));
+			}
 			if (expr instanceof FunctionCall call) {
 				Kind kind = switch (KernelScalar.operation(call)) {
 				case CONTAINS -> Kind.CONTAINS;
@@ -192,12 +196,7 @@ record KernelFilterTree(FragmentIR ir, List<Site> sites) {
 				}
 				var stored = LmdbNativeExpressionCompiler.storedString(call.getArgs().getFirst(),
 						plan.frozenSlotResolver(), kind, needle);
-				if (stored == null || stored.recipe() == null) {
-					return null;
-				}
-				int argument = Long.bitCount(mask & ((1L << stored.slot()) - 1));
-				sites.add(new Site(argument, strings.size(), null));
-				strings.add(stored);
+				return addString(stored);
 			} else {
 				KernelTermKindProof proof = plan.termKindProof(expr, slots);
 				if (proof == KernelTermKindProof.unknown()) {
@@ -205,6 +204,16 @@ record KernelFilterTree(FragmentIR ir, List<Site> sites) {
 				}
 				sites.add(new Site(-1, -1, proof));
 			}
+			return new FragmentNode.Escape(sites.size() - 1);
+		}
+
+		private FragmentNode addString(StoredString stored) {
+			if (stored == null || stored.recipe() == null && stored.operation() == null) {
+				return null;
+			}
+			int argument = Long.bitCount(mask & ((1L << stored.slot()) - 1));
+			sites.add(new Site(argument, strings.size(), null));
+			strings.add(stored);
 			return new FragmentNode.Escape(sites.size() - 1);
 		}
 	}

@@ -39,6 +39,28 @@ import org.junit.jupiter.api.Test;
 
 class StructuralCountCursorTest {
 	@Test
+	void alignedPrefixMultipliesWeightsAndLeavesSparseTail() {
+		var left = mock(NativeAdjacency.class);
+		var right = mock(NativeAdjacency.class);
+		var leftPages = pages(new long[][] { { 1, 2, 4 } },
+				new long[][] { { 2, 3, 5 } }, 0, 1);
+		var rightPages = pages(new long[][] { { 1, 2, 3, 4 } },
+				new long[][] { { 7, 11, 13, 17 } }, 0, 1);
+		when(left.openPageCursor()).thenReturn(leftPages);
+		when(right.openPageCursor()).thenReturn(rightPages);
+		try (var a = StructuralCountCursor.open(left, 0, -1, false, null);
+				var b = StructuralCountCursor.open(right, 0, -1, false, null)) {
+			assertTrue(a.refill());
+			var lanes = new StructuralCountCursor[] { a, b };
+			assertEquals(47L, StructuralCountKernel.alignedStar(lanes, a, false));
+			assertEquals(2, a.index);
+			assertEquals(2, b.index);
+			assertEquals(17, b.degree(4));
+			assertEquals(1, StructuralCountKernel.alignedStar(lanes, a, true));
+		}
+	}
+
+	@Test
 	void unsignedWindowIncludesEveryContinuationOfItsFirstRoot() {
 		long k = Long.MIN_VALUE;
 		long[][] keys = { { 1 }, { 2, k }, { k }, { k, k + 1, k + 2 }, { k + 3 } };

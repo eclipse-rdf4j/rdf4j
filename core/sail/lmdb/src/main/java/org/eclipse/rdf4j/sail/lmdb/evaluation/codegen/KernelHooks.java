@@ -225,6 +225,22 @@ public interface KernelHooks {
 		accumulateNumeric(aggregateId, groupId, valueId);
 	}
 
+	/** A computed length is only a candidate until the worker has proved the ID belongs to its dictionary. */
+	@InternalUseOnly
+	default void accumulatePackedLength(int aggregateId, int groupId, int bindId, long inputId, long weight,
+			int length) {
+		accumulateLexicalInteger(aggregateId, groupId, bindId, inputId, weight);
+	}
+
+	/** SUM over a unary string expression. Other hook implementations retain their ordinary BIND and numeric path. */
+	@InternalUseOnly
+	default void accumulateLexicalInteger(int aggregateId, int groupId, int bindId, long inputId, long weight) {
+		long value = computeBind(bindId, inputId, -1L);
+		if (isBoundValue(value)) {
+			accumulateNumericWeighted(aggregateId, groupId, value, weight);
+		}
+	}
+
 	/** Installs one kernel column for an exact row-valued aggregate. */
 	default void setAggregateInput(int column, long value) {
 		throw new UnsupportedOperationException("row aggregate inputs are not supported");

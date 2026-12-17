@@ -396,6 +396,17 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (scratch.summaryCell(stored.slot()) != null) {
 			return KernelTermKindProof.ALL_OUTCOMES;
 		}
+		var operation = stored.operationFor(id);
+		if (operation != null) {
+			NativeExpressionDomain.checkReader(scratch);
+			int result = codec.lexical(scratch, stored.slot(), id, stored.lexical(), operation);
+			NativeExpressionDomain.checkReader(scratch);
+			return switch (result) {
+			case 1 -> KernelTermKindProof.TRUE_BIT;
+			case 0 -> KernelTermKindProof.FALSE_BIT;
+			default -> KernelTermKindProof.ALL_OUTCOMES;
+			};
+		}
 		if (storedMatchers == null) {
 			if (codec.storeForSource(source) == null || !memory.tryReserve(arrayBytes(filters.length, Long.BYTES))) {
 				return KernelTermKindProof.ALL_OUTCOMES;
@@ -1091,6 +1102,51 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		accumulateNumericInput(aggregateId, groupId, valueId, weight);
 	}
 
+	@Override
+	public void accumulatePackedLength(int aggregateId, int groupId, int bindId, long inputId, long weight,
+			int length) {
+		var recipe = binds[bindId].lexicalInteger();
+		if (length < 0 || recipe == null || recipe.operation() != NativeLexicalOps.LENGTH
+				|| !recipe.codec().ownsPackedString(scratch, recipe.slot(), inputId)) {
+			accumulateLexicalInteger(aggregateId, groupId, bindId, inputId, weight);
+			return;
+		}
+		if (weight <= 0L) {
+			throw new IllegalArgumentException("nonpositive aggregate weight");
+		}
+		NativeExpressionDomain.checkReader(scratch);
+		NativeCancellationToken.checkpoint();
+		accumulateLexicalValue(aggregateId, groupId, length, weight);
+	}
+
+	@Override
+	public void accumulateLexicalInteger(int aggregateId, int groupId, int bindId, long inputId, long weight) {
+		if (weight <= 0L) {
+			throw new IllegalArgumentException("nonpositive aggregate weight");
+		}
+		NativeExpressionDomain.checkReader(scratch);
+		if (!isBoundValue(inputId)) {
+			return;
+		}
+		// Resolve through the worker's own bind. A retained plan or generated class cannot own a store or a needle.
+		var recipe = binds[bindId].lexicalInteger();
+		int value = recipe == null ? NativeLexicalInteger.DECLINED : recipe.evaluate(scratch, inputId);
+		NativeExpressionDomain.checkReader(scratch);
+		if (value == NativeLexicalInteger.DECLINED) {
+			KernelHooks.super.accumulateLexicalInteger(aggregateId, groupId, bindId, inputId, weight);
+		} else {
+			accumulateLexicalValue(aggregateId, groupId, value, weight);
+		}
+	}
+
+	private void accumulateLexicalValue(int aggregateId, int groupId, int value, long weight) {
+		requireNumericAccumulator(aggregateId, groupId);
+		ensureNumericCapacity(aggregateId, groupId);
+		if ((numericStates[aggregateId][groupId] & NUMERIC_ERROR) == 0) {
+			accumulateInteger(aggregateId, groupId, value, weight);
+		}
+	}
+
 	private void accumulateNumericInput(int aggregateId, int groupId, long valueId, long weight) {
 		requireNumericAccumulator(aggregateId, groupId);
 		ensureNumericCapacity(aggregateId, groupId);
@@ -1187,14 +1243,20 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (value < 0L) {
 			return false;
 		}
+		accumulateInteger(aggregateId, groupId, value, weight);
+		return true;
+	}
+
+	private void accumulateInteger(int aggregateId, int groupId, long value, long weight) {
 		if (!accumulateCompact(aggregateId, groupId, value, INTEGER_SCALE, weight)) {
-			Literal contribution = AggContext.integerLiteral(value * weight);
+			// Either multiplication or addition can have overflowed. Neither changed the original accumulator.
+			Literal contribution = SimpleValueFactory.getInstance()
+					.createLiteral(BigInteger.valueOf(value).multiply(BigInteger.valueOf(weight)));
 			Literal sum = AggState.addNumeric(numericSumAt(aggregateId, groupId), contribution);
 			long count = numericCountAfter(aggregateId, groupId, weight);
 			replaceNumericSum(aggregateId, groupId, sum);
 			setNumericCount(aggregateId, groupId, count);
 		}
-		return true;
 	}
 
 	@Override

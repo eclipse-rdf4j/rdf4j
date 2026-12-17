@@ -19,10 +19,12 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -56,6 +58,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
@@ -111,6 +114,34 @@ class LmdbNativeGroupedLengthFoldTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			assertThat(total(evaluate(connection, QUERY, false))).isEqualTo(9L);
 			assertThat(phases(connection, QUERY)).contains(FOLD, WEIGHTED).doesNotContain("spill");
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "3")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "3")
+	void weightedWorkersApplySeparatorsOnceAcrossInterleavedGroups() throws IOException {
+		try (var connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			var predicate = factory.createIRI(PREDICATE);
+			var graph = factory.createIRI("urn:extra");
+			connection.begin();
+			for (int group = 0; group < 7; group++) {
+				var key = factory.createIRI("urn:key:" + group);
+				connection.add(key, predicate, factory.createLiteral("😀", "fr"));
+				connection.add(key, predicate, factory.createLiteral("😀", "fr"), graph);
+				connection.add(key, predicate, factory.createLiteral("x" + group));
+				connection.add(key, predicate, factory.createLiteral(""));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			// Each key contributes four code points and three two-code-point separators.
+			assertThat(total(evaluate(connection, QUERY, false))).isEqualTo(70L);
+			assertThat(phases(connection, QUERY)).containsOnlyOnce(FOLD, WEIGHTED, WEIGHTED + "-parallel");
+			assertThat(phases(connection, QUERY.replace("AS ?total) {", "AS ?total) FROM <urn:extra> {")))
+					.contains(FOLD)
+					.doesNotContain(WEIGHTED, WEIGHTED + "-parallel");
 		}
 	}
 
@@ -332,6 +363,79 @@ class LmdbNativeGroupedLengthFoldTest {
 	void weightedCountsNeedAnImmutableViewInTheMeasuredDirection() throws IOException {
 		RowState row = exactCountedRuns(false);
 		assertThat(lengthFold().prepare(row).properties()).contains("grain=GROUP_VALUE_PAIR");
+	}
+
+	private static RowState twoWorkers(NativeLmdbQuerySource.ParallelSource first,
+			NativeLmdbQuerySource.ParallelSource second, LmdbPrefixRunCursor full) throws IOException {
+		RowState row = exactCountedRuns(true);
+		var source = row.source;
+		when(source.adjacencyKeyDomainCardinality(7L, false)).thenReturn(OptionalLong.of(2L));
+		var adjacency = source.newProbe(row.cursorCancellation()).adjacency(7L, false);
+		when(adjacency.supportsKeyEnumeration()).thenReturn(true);
+		when(adjacency.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(adjacency.keyCount()).thenReturn(2L);
+		when(adjacency.keyAt(1L)).thenReturn(16L);
+		when(source.openParallelSources(2)).thenReturn(new NativeLmdbQuerySource.ParallelSource[] { first, second });
+		when(source.prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(), any()))
+				.thenReturn(full);
+		return row;
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	void unavailableWorkerLeavesTheSequentialCursorIntactForExactWideSums() throws IOException {
+		var first = mock(NativeLmdbQuerySource.ParallelSource.class);
+		var missing = mock(NativeLmdbQuerySource.ParallelSource.class);
+		var partial = mock(LmdbPrefixRunCursor.class);
+		when(first.prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(), any()))
+				.thenReturn(partial);
+		var full = mock(LmdbPrefixRunCursor.class);
+		RowState row = twoWorkers(first, missing, full);
+		when(row.source.exactPredicateCount(7L)).thenReturn(OptionalLong.of(Long.MAX_VALUE));
+		when(full.next()).thenReturn(true, true, false);
+		when(full.runRowCount()).thenReturn(Long.MAX_VALUE - 1L, 1L);
+		when(full.prefixValue(anyInt())).thenReturn(8L, 16L);
+		when(row.source.lazyValue(anyLong(), anyInt()))
+				.thenReturn(SimpleValueFactory.getInstance().createLiteral("x😀"));
+		try (var result = lengthFold().prepare(row).evaluate(row.base, row.cancellation)) {
+			var expected = BigInteger.valueOf(Long.MAX_VALUE)
+					.multiply(BigInteger.valueOf(3))
+					.subtract(BigInteger.valueOf(4));
+			assertThat(((Literal) result.next().getValue("total")).integerValue()).isEqualTo(expected);
+		}
+		verify(partial, never()).next();
+		verify(partial).close();
+		verify(first).close();
+		verify(missing).close();
+		verify(full).close();
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	void incompleteWorkerCoverageClosesEveryReaderWithoutReplaying() throws IOException {
+		var first = mock(NativeLmdbQuerySource.ParallelSource.class);
+		var second = mock(NativeLmdbQuerySource.ParallelSource.class);
+		var left = mock(LmdbPrefixRunCursor.class);
+		var right = mock(LmdbPrefixRunCursor.class);
+		var full = mock(LmdbPrefixRunCursor.class);
+		RowState row = twoWorkers(first, second, full);
+		when(first.prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(), any()))
+				.thenReturn(left);
+		when(second.prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(), any()))
+				.thenReturn(right);
+		when(right.seekTo(16L)).thenReturn(true);
+		// Both ranges are empty despite the proof of one nonempty root per range.
+		try (var result = lengthFold().prepare(row).evaluate(row.base, row.cancellation)) {
+			assertThatThrownBy(result::next).hasMessageContaining("did not cover its value roots");
+		}
+		verify(full, never()).next();
+		verify(full).close();
+		verify(left).close();
+		verify(right).close();
+		verify(first).close();
+		verify(second).close();
 	}
 
 	@Test

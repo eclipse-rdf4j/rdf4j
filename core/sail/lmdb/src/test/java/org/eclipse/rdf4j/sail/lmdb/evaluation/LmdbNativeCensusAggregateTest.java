@@ -389,7 +389,9 @@ class LmdbNativeCensusAggregateTest {
 					NativeAdjacency realView = realProbe.adjacency(predicate, outgoing);
 					assertThat(realView).as("the fixture admits actual page-backed predicate adjacency").isNotNull();
 					NativeAdjacency view = mock(NativeAdjacency.class, delegatesTo(realView));
+					AtomicBoolean opened = new AtomicBoolean();
 					doAnswer(pageOpen -> {
+						assertThat(opened.getAndSet(true)).as("non-distinct census needs one pass per view").isFalse();
 						maximumPageBytes.accumulateAndGet(memory.usedBytes(), Math::max);
 						return realView.openPageCursor();
 					}).when(view).openPageCursor();

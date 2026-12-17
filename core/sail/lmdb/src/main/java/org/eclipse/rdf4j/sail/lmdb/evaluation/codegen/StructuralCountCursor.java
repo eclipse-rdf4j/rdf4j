@@ -49,6 +49,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 	private final boolean diagonal;
 	private final boolean complement;
 	private final LongPredicate filter;
+	private final LongPredicate graph;
 	private final boolean filterRoot;
 	private final int acceptedKinds;
 	private int neighborTicks;
@@ -75,13 +76,22 @@ public final class StructuralCountCursor implements AutoCloseable {
 			KernelCancellation cancellation) {
 		KernelRuntime.checkCancelled(cancellation);
 		var cursor = new StructuralCountCursor(adjacency, lower, upper, diagonal, complement, filter, filterRoot,
-				acceptedKinds, cancellation);
+				acceptedKinds, cancellation, null);
 		return cursor.pages == null && cursor.runs == null ? null : cursor;
+	}
+
+	/** Named scopes need the exact context payload, which is mandatory on logical runs. */
+	public static StructuralCountCursor openNamed(NativeAdjacency adjacency, long lower, long upper,
+			LongPredicate graph, KernelCancellation cancellation) {
+		var cursor = new StructuralCountCursor(adjacency, lower, upper, false, false, null, false, -1,
+				cancellation, graph);
+		return cursor.runs == null ? null : cursor;
 	}
 
 	private StructuralCountCursor(NativeAdjacency adjacency, long lower, long upper, boolean diagonal,
 			boolean complement, LongPredicate filter, boolean filterRoot, int acceptedKinds,
-			KernelCancellation cancellation) {
+			KernelCancellation cancellation, LongPredicate graph) {
+		this.graph = graph;
 		this.adjacency = adjacency;
 		this.diagonal = diagonal;
 		this.complement = complement;
@@ -104,7 +114,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 		index = limit = row = rows = 0;
 		carry = 0L;
 		exhausted = false;
-		pages = openPages(adjacency);
+		pages = graph == null ? openPages(adjacency) : null;
 		if (pages == null && adjacency.supportsKeyEnumeration() && (!diagonal || adjacency.runsNeighborOrdered())) {
 			long from = lower == 0L ? 0L : adjacency.lowerBoundKeyOrdinal(lower);
 			long to = upper == -1L ? adjacency.keyCount() : adjacency.lowerBoundKeyOrdinal(upper);
@@ -328,7 +338,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 
 	private void fillRuns() {
 		unit = true;
-		if (!diagonal && (filter == null || filterRoot)) {
+		if (graph == null && !diagonal && (filter == null || filterRoot)) {
 			int n = runs.fillRootCounts(keys, 0, counts, 0, KernelRuntime.SCAN_BATCH_ROWS);
 			exhausted = n == 0;
 			for (int i = 0; i < n; i++) {
@@ -348,7 +358,16 @@ public final class StructuralCountCursor implements AutoCloseable {
 			long key = runs.key();
 			long size = runs.runSize();
 			long weight = 0L;
-			if (filter != null && !filterRoot) {
+			if (graph != null) {
+				for (long j = 0; j < size; j++) {
+					if (++neighborTicks % KernelRuntime.SCAN_BATCH_ROWS == 0) {
+						checkCancelled();
+					}
+					if (graph.test(runs.contextAt(j))) {
+						weight++;
+					}
+				}
+			} else if (filter != null && !filterRoot) {
 				for (long j = 0; j < size; j++) {
 					if (acceptsNeighbor(key, runs.neighborAt(j))) {
 						weight++;
