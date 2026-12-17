@@ -20,13 +20,14 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
- * An unrestricted incoming plane filtered before subject expansion. The consumer still owns grouping, projection,
- * ordering and demand. A continued object can span pages and each page contributes only its own fiber weights. Neither
- * disjoint pages nor a lexical ordering of the object IDs is assumed.
+ * An unrestricted plane filtered before neighbor expansion. The consumer still owns grouping, projection, ordering and
+ * demand. A continued root can span pages and each page contributes only its own fiber weights. Neither disjoint pages
+ * nor a lexical ordering of the root IDs is assumed.
  */
 final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	private final RowState row;
 	private final PatternPlan pattern;
+	private final boolean bySubject;
 	private final NativeBooleanFilter filter;
 	private final LmdbQueryMemoryManager.Reservation memory;
 	private LmdbNativePageProgram program;
@@ -38,18 +39,19 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	private int nextRow;
 	private int fibers;
 	private int nextFiber;
-	private long subject;
-	private long object;
+	private long neighbor;
+	private long root;
 	private long remaining;
 	private int mark = -1;
 	private boolean all;
 	private boolean closed;
 	private int tick;
 
-	private LmdbNativePageFilterCursor(RowState row, PatternPlan pattern, NativeBooleanFilter filter,
+	private LmdbNativePageFilterCursor(RowState row, PatternPlan pattern, NativeBooleanFilter filter, boolean bySubject,
 			LmdbQueryMemoryManager.Reservation memory) {
 		this.row = row;
 		this.pattern = pattern;
+		this.bySubject = bySubject;
 		this.filter = filter;
 		this.memory = memory;
 	}
@@ -57,29 +59,32 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	static LmdbNativePageFilterCursor tryOpen(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row)
 			throws IOException {
 		if (!(input instanceof PatternPlan pattern) || !pattern.s.hasSlot() || pattern.statementOrder != null
-				|| !LmdbNativeValueRunExtrema.unrestricted(pattern) || mask != (1L << pattern.o.slot)
+				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)
+				|| (mask != (1L << pattern.o.slot) && mask != (1L << pattern.s.slot))
 				|| row.encounterOrderRequired || row.preserveScanDirection || row.directLmdbSweep
 				|| row.pageProgram != null
 				|| !filter.capabilities().replaySafe()
 				|| !LmdbNativeStructuralPlan.cleanInput(row) || !LmdbAdjacencyAggregatePlan.enabled()) {
 			return null;
 		}
-		var predicate = LmdbNativePagePredicate.compile(filter, pattern.o.slot);
-		if (predicate == null) {
+		boolean bySubject = mask == (1L << pattern.s.slot);
+		var predicate = LmdbNativePagePredicate.compile(filter, bySubject ? pattern.s.slot : pattern.o.slot);
+		if (predicate == null || bySubject && predicate.iriPrefix() == null) {
 			return null;
 		}
 		var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L);
 		if (memory == null) {
 			return null;
 		}
-		var cursor = new LmdbNativePageFilterCursor(row, pattern, filter, memory);
+		var cursor = new LmdbNativePageFilterCursor(row, pattern, filter, bySubject, memory);
 		boolean opened = false;
 		Throwable primary = null;
 		try {
 			cursor.probe = row.source.newProbe(row.cursorCancellation());
-			cursor.view = cursor.probe.adjacency(pattern.p.constant, false);
+			cursor.view = cursor.probe.adjacency(pattern.p.constant, bySubject);
 			if (!LmdbNativeDistinctRootCount.eligible(cursor.view)
-					|| predicate.requiresLexicalBounds() && !LmdbNativePagePredicate.hasBounds(cursor.view)) {
+					|| predicate.requiresLexicalBounds() && predicate.iriPrefix() == null
+							&& !LmdbNativePagePredicate.hasBounds(cursor.view)) {
 				return null;
 			}
 			cursor.pages = cursor.view.openPageCursor();
@@ -92,7 +97,10 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 			}
 			if (row.runtimePlan != null) {
 				row.runtimePlan.adjacencyAccessAt(LmdbNativeExplain.describe(pattern, row.layout))
-						.selected(true, "PAGE_FILTER[direction=object-to-subject]", null,
+						.selected(true,
+								bySubject ? "PAGE_FILTER[direction=subject-to-object]"
+										: "PAGE_FILTER[direction=object-to-subject]",
+								null,
 								LmdbNativeAggregateCompiler.UNKNOWN, pattern.p.constant,
 								LmdbNativeAggregateCompiler.UNKNOWN, LmdbNativeAggregateCompiler.UNKNOWN);
 			}
@@ -122,11 +130,12 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 			if (nextFiber == fibers && !advanceObject()) {
 				return false;
 			}
-			subject = pages.neighborAt(nextRow - 1, nextFiber);
+			neighbor = pages.neighborAt(nextRow - 1, nextFiber);
 			remaining = pages.fiberContextCount(nextRow - 1, nextFiber++);
 		}
 		mark = row.mark();
-		if (!row.bind(pattern.o.slot, object) || !row.bind(pattern.s.slot, subject)) {
+		if (!row.bind(pattern.o.slot, bySubject ? neighbor : root)
+				|| !row.bind(pattern.s.slot, bySubject ? root : neighbor)) {
 			throw new IllegalStateException("Unexpected bound slot on an unrestricted adjacency scan");
 		}
 		remaining--;
@@ -154,11 +163,14 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 			}
 			row.cancellation.poll(tick++);
 			int index = nextRow++;
-			object = pages.rowAt(index);
+			root = pages.rowAt(index);
 			if (!all) {
 				int saved = row.mark();
 				try {
-					if (!row.bind(pattern.o.slot, object) || !filter.acceptRun(row, pages.rowQuadCount(index))) {
+					boolean accepted = row.bind(bySubject ? pattern.s.slot : pattern.o.slot, root)
+							&& filter.acceptRun(row, pages.rowQuadCount(index));
+					program.observeFilter(root, accepted);
+					if (!accepted) {
 						continue;
 					}
 				} finally {

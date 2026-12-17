@@ -34,12 +34,20 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
  * A proof about the set of rows passing a FILTER. Negative means empty, positive means the entire page. Zero always
  * runs the original expression. Failure to pass may include errors, so never invert a FILTER proof.
  */
-record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test) {
+record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String iriPrefix) {
+	LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test) {
+		this(requiresLexicalBounds, test, null);
+	}
+
 	interface Test {
 		int evaluate(long[] bounds, AdjacencyPageCursor page);
 	}
 
 	static boolean hasBounds(NativeAdjacency view) {
+		long covered = view.lexicalPageCount();
+		if (covered >= 0) {
+			return covered > 0;
+		}
 		long n = view.pageCount();
 		long[] scratch = new long[5];
 		return n > 0 && (view.readLexicalBounds(0, scratch) || view.readLexicalBounds(n / 2, scratch)
@@ -130,7 +138,7 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test) {
 		return expr instanceof Var v && !v.hasValue() && slots.slot(v.getName()) == slot;
 	}
 
-	private static LmdbNativePagePredicate compile(ValueExpr expr, LmdbNativeSlotResolver slots, int slot) {
+	static LmdbNativePagePredicate compile(ValueExpr expr, LmdbNativeSlotResolver slots, int slot) {
 		if (expr instanceof And and) {
 			return combine(compile(and.getLeftArg(), slots, slot), compile(and.getRightArg(), slots, slot), true);
 		}
@@ -182,7 +190,15 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test) {
 		} else {
 			return null;
 		}
-		return input(arg instanceof Str str ? str.getArg() : arg, slots, slot) ? prefix(needle) : null;
+		if (!input(arg instanceof Str str ? str.getArg() : arg, slots, slot)) {
+			return null;
+		}
+		var predicate = prefix(needle);
+		// An IRI is a valid string operand only under STR. Keep this proof out of combinations
+		// and transformations whose complete truth value is not the prefix test itself.
+		return arg instanceof Str && predicate != null && needle.length() <= 256
+				? new LmdbNativePagePredicate(true, predicate.test, needle)
+				: predicate;
 	}
 
 	private static LmdbNativePagePredicate integer(CompareOp op, boolean left, long value) {

@@ -963,6 +963,17 @@ final class NativeSpillSort implements AutoCloseable {
 		claimedBytes = 0L;
 	}
 
+	/** A full retained run proves at least K rows at or before its worst key, even if earlier runs spilled. */
+	long fullTopKLeadingKey() {
+		if (retainRows <= 0 || buffer.size != retainRows) {
+			return 0;
+		}
+		if (top == null) {
+			top = new NativeTopKBuffer(buffer, comparator);
+		}
+		return buffer.rows[top.heap[0] * slotCount];
+	}
+
 	void add(long[] row, long ordinal) throws IOException {
 		if (closed || finished)
 			throw new IllegalStateException("Native sort is not accepting rows");

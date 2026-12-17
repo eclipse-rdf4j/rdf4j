@@ -444,7 +444,10 @@ final class NativeAggregateCostQuotes {
 				}
 			}
 		}
-		reducer.add(DECODED_ROW, 0D, multiply(rows, valueReads),
+		// Only the page quote proves a primitive weighted contribution with no value decode. Keep the
+		// original ceiling for the scalar fallback if page access is unavailable at execution time.
+		boolean weighted = producerWork != null && producerWork.weightedLengthPages();
+		reducer.add(DECODED_ROW, 0D, weighted ? 0D : multiply(rows, valueReads),
 				LmdbNativeCostVector.upperMultiply(description.highRows, valueReads));
 		// Output adapters operate once per group. Reuse the merge estimate's available key domains instead of
 		// charging an adapter for every input row. Sampled domains change expectation only; the all-distinct

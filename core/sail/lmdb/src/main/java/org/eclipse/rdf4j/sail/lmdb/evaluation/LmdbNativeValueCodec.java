@@ -624,34 +624,61 @@ final class LmdbNativeValueCodec {
 		}
 		if (strAccess && !ValueIds.isDouble(id) && ValueIds.getIdType(id) == ValueIds.T_URI
 				&& !valueStore.getFormat().isLegacy()) {
-			return new IriReader(op).evaluate(id);
+			return iri(row, id, op, op.startsNeedle(), null);
 		}
 		return lexical(valueStore, id, strAccess, op, pageProgram(row));
 	}
 
-	/** On a cold namespace, release the borrowed local name before resolving the namespace and retry once. */
-	private final class IriReader
-			implements ValueStore.ValueDataReader<Decision>, Function<ValueStoreRecordVisitor.Record, Decision> {
-		private final NativeLexicalOps operation;
-		private long missing;
-		private int result;
+	// Never retain the owning codec, operation, prepared matcher or borrowed record across invocations.
+	private static final ThreadLocal<IriReader> IRI_READER = ThreadLocal.withInitial(IriReader::new);
 
-		IriReader(NativeLexicalOps operation) {
-			this.operation = operation;
+	private int iri(LmdbNativeSlotReader row, long id, NativeLexicalOps operation, String prefix, byte[] encoded) {
+		IriReader reader = IRI_READER.get();
+		if (reader.owner != null) {
+			reader = new IriReader();
 		}
-
-		int evaluate(long id) {
-			var decision = literalDecision(valueStore, id, this, this);
-			if (decision == Decision.DECLINE && missing != 0) {
+		reader.owner = this;
+		reader.operation = operation;
+		reader.prefix = prefix;
+		reader.encoded = encoded;
+		reader.missing = 0;
+		try {
+			var decision = literalDecision(valueStore, id, reader, reader);
+			if (decision == Decision.DECLINE && reader.missing != 0) {
+				// Resolve a cold namespace outside the borrowed local-name callback and retry once.
 				try {
-					namespace(missing);
+					namespace(reader.missing);
 				} catch (IOException e) {
 					throw new SailException(e);
 				}
-				decision = literalDecision(valueStore, id, this, this);
+				decision = literalDecision(valueStore, id, reader, reader);
 			}
-			return decision == Decision.TRUE ? result : -1;
+			if (decision != Decision.TRUE) {
+				return -1;
+			}
+			if (prefix != null) {
+				var program = pageProgram(row);
+				if (program != null) {
+					program.observeIriPrefix(id, prefix, reader.result == 1);
+				}
+			}
+			return reader.result;
+		} finally {
+			reader.owner = null;
+			reader.operation = null;
+			reader.prefix = null;
+			reader.encoded = null;
 		}
+	}
+
+	private static final class IriReader
+			implements ValueStore.ValueDataReader<Decision>, Function<ValueStoreRecordVisitor.Record, Decision> {
+		private LmdbNativeValueCodec owner;
+		private NativeLexicalOps operation;
+		private String prefix;
+		private byte[] encoded;
+		private long missing;
+		private int result;
 
 		@Override
 		public Decision read(long address, int length) {
@@ -665,18 +692,20 @@ final class LmdbNativeValueCodec {
 		@Override
 		public Decision apply(ValueStoreRecordVisitor.Record record) {
 			return record.kind() == ValueStoreRecordView.Kind.IRI
-					? scan(record.referenceId(), 0, record.lexicalByteLength(), record)
+					? scan(record.referenceId(), 0, 0, record)
 					: Decision.DECLINE;
 		}
 
 		private Decision scan(long namespaceId, long address, int length, ValueStoreRecordVisitor.Record record) {
-			CachedText namespace = namespaces.get(metaIndex(namespaceId));
+			CachedText namespace = owner.namespaces.get(metaIndex(namespaceId));
 			if (namespace == null || namespace.id != namespaceId) {
 				missing = namespaceId;
 				return Decision.DECLINE;
 			}
-			byte[] scratch = record == null ? null : utf8Scratch(Math.min(length, LmdbNativeStringMatcher.CHUNK_BYTES));
-			result = operation.scanIri(namespace.text, address, length, record, scratch);
+			byte[] scratch = record == null ? null : utf8Scratch(LmdbNativeStringMatcher.CHUNK_BYTES);
+			result = operation == null
+					? NativeLexicalOps.iriPrefix(namespace.text, prefix, encoded, address, length, record, scratch)
+					: operation.scanIri(namespace.text, address, length, record, scratch);
 			return result < 0 ? Decision.DECLINE : Decision.TRUE;
 		}
 	}
@@ -768,8 +797,11 @@ final class LmdbNativeValueCodec {
 			default -> Decision.DECLINE;
 			};
 		}
+		boolean iriPrefix = strAccess && ValueIds.getIdType(id) == ValueIds.T_URI
+				&& recipe.kind() == LmdbNativeStringMatcher.Kind.STARTS_WITH
+				&& recipe.mode() == LmdbNativeStringMatcher.CaseMode.NONE;
 		CoreDatatype datatype = literalDatatype(valueStore, id, strAccess);
-		if (datatype == null) {
+		if (!iriPrefix && datatype == null) {
 			return Decision.DECLINE;
 		}
 		boolean decoded = prepared != null && row instanceof RowState scratch ? scratch.hasDecodedValue(slot, id, this)
@@ -796,6 +828,13 @@ final class LmdbNativeValueCodec {
 		}
 		if (!matcher.admitted()) {
 			return Decision.DECLINE;
+		}
+		if (iriPrefix) {
+			return switch (iri(row, id, null, recipe.needle(), matcher.directPrefix())) {
+			case 1 -> Decision.TRUE;
+			case 0 -> Decision.FALSE;
+			default -> Decision.DECLINE;
+			};
 		}
 		// A nested store callback must not overwrite an outer invocation's pending arguments.
 		LiteralReader reader = LITERAL_READER.get();

@@ -1538,6 +1538,52 @@ public interface NativeLmdbQuerySource {
 			return false;
 		}
 
+		/** Whether the immutable plane has any reusable STRSTARTS(STR(IRI), prefix) page proofs. */
+		@InternalUseOnly
+		default boolean hasIriPrefix(String prefix) {
+			return false;
+		}
+
+		/** Returns +1 for all matches, -1 for no matches and zero for an unproven page. */
+		@InternalUseOnly
+		default int iriPrefixDecision(long page, String prefix) {
+			return 0;
+		}
+
+		/** Publish only after proving a uniform decision for every root of the complete physical page. */
+		@InternalUseOnly
+		default void publishIriPrefixDecision(long page, String prefix, int decision) {
+		}
+
+		/** Exact matching quad multiplicity for a partially matching page and identical prefix, else -1. */
+		@InternalUseOnly
+		default long iriPrefixWeight(long page, String prefix) {
+			return -1;
+		}
+
+		/** Publish only for a complete page scan with a positive matched weight strictly below the page total. */
+		@InternalUseOnly
+		default void publishIriPrefixWeight(long page, String prefix, long matched) {
+		}
+
+		/** Exact sum of code point lengths weighted by quads. Page -1 addresses the entire incoming domain. */
+		@InternalUseOnly
+		default long lexicalLengthSum(long page) {
+			return -1;
+		}
+
+		/** Number of incoming pages with valid prefix and length bounds, or -1 when coverage is unknown. */
+		@InternalUseOnly
+		default long lexicalPageCount() {
+			return -1;
+		}
+
+		/** True when construction proved that the page is outside the supported lexical domain. */
+		@InternalUseOnly
+		default boolean incompatibleLexicalPage(long page) {
+			return false;
+		}
+
 		/** Retain proven bounds for a completed page or a whole-domain extremum if the base budget permits. */
 		@InternalUseOnly
 		default boolean publishLexicalBounds(long page, long[] bounds) {

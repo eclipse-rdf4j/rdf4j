@@ -23,6 +23,171 @@ import org.junit.jupiter.api.Test;
 class LmdbPagedCsfBaseBuilderTest {
 
 	@Test
+	void iriPrefixDecisionsArePlaneLocalBoundedAndChargedToTheBase() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			int outgoing = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+			int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			long ordinal = base.bindPredicate(id(1, 5));
+			long pages = base.keyDomain(ordinal, outgoing).pageCount();
+			String prefix = "https://example.org/海🌐/";
+			long initial = account.totalChargedBytes();
+			long retained = base.retainedBytes();
+			assertThat(base.hasIriPrefix(ordinal, outgoing, prefix)).isFalse();
+			base.publishIriPrefixDecision(ordinal, outgoing, pages, 0, prefix, 0);
+			base.publishIriPrefixDecision(ordinal, outgoing, pages, pages, prefix, 1);
+			base.publishIriPrefixDecision(ordinal, outgoing, pages, 0, "a".repeat(257), 1);
+			base.publishIriPrefixDecision(ordinal, outgoing, Long.MAX_VALUE, 0, prefix, 1);
+			assertThat(base.lexicalBytes()).isZero();
+			account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+			base.publishIriPrefixDecision(ordinal, outgoing, pages, 0, prefix, 1);
+			assertThat(base.iriPrefixDecision(ordinal, outgoing, 0, prefix)).isZero();
+			assertThat(account.totalChargedBytes()).isEqualTo(initial);
+			account.clearRefusalForTest();
+			base.publishIriPrefixDecision(ordinal, outgoing, pages, 0, prefix, 1);
+			long first = base.lexicalBytes();
+			assertThat(first).isGreaterThan(pages + prefix.length() * Character.BYTES);
+			assertThat(base.hasIriPrefix(ordinal, outgoing, prefix)).isTrue();
+			assertThat(base.hasIriPrefix(ordinal, outgoing, "https://")).isTrue();
+			assertThat(base.hasIriPrefix(ordinal, outgoing, prefix + "x")).isFalse();
+			assertThat(base.iriPrefixDecision(ordinal, outgoing, 0, "https://")).isEqualTo(1);
+			assertThat(base.iriPrefixDecision(ordinal, outgoing, 0, prefix + "x")).isZero();
+			assertThat(base.iriPrefixDecision(ordinal, outgoing, -1, prefix)).isZero();
+			assertThat(base.iriPrefixDecision(ordinal, outgoing, pages, prefix)).isZero();
+			base.publishIriPrefixDecision(ordinal, outgoing, pages, 0, "urn:other", -1);
+			assertThat(base.iriPrefixDecision(ordinal, outgoing, 0, "urn:other")).isEqualTo(-1);
+			assertThat(base.iriPrefixDecision(ordinal, outgoing, 0, "https://example.org/海🌍/")).isEqualTo(-1);
+			assertThat(base.hasIriPrefix(ordinal, outgoing, "urn:other")).isTrue();
+			assertThat(base.iriPrefixDecision(ordinal, outgoing, 0, prefix)).isEqualTo(1);
+			assertThat(base.lexicalBytes()).isEqualTo(first);
+			assertThat(base.iriPrefixDecision(ordinal, incoming, 0, prefix)).isZero();
+			base.publishIriPrefixDecision(ordinal, incoming, base.keyDomain(ordinal, incoming).pageCount(),
+					0, prefix, -1);
+			assertThat(base.iriPrefixDecision(ordinal, incoming, 0, prefix)).isEqualTo(-1);
+			assertThat(base.iriPrefixDecision(ordinal, incoming, 0, prefix + "x")).isEqualTo(-1);
+			assertThat(base.iriPrefixDecision(ordinal, incoming, 0, "https://")).isZero();
+			assertThat(base.hasIriPrefix(ordinal, incoming, prefix + "x")).isTrue();
+			assertThat(base.hasIriPrefix(ordinal, incoming, "https://")).isFalse();
+			int inferred = LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED;
+			assertThat(base.hasIriPrefix(ordinal, inferred, prefix)).isFalse();
+			String longest = "🌐".repeat(128);
+			base.publishIriPrefixDecision(ordinal, inferred, 1, 0, longest, 1);
+			assertThat(base.iriPrefixDecision(ordinal, inferred, 0, longest)).isEqualTo(1);
+			int other = LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED;
+			for (int i = 0; i < 4; i++) {
+				base.publishIriPrefixDecision(ordinal, other, 1, 0, "urn:absent" + i, -1);
+			}
+			long charged = base.lexicalBytes();
+			base.publishIriPrefixDecision(ordinal, other, 1, 0, "urn:absent4", -1);
+			assertThat(base.lexicalBytes()).isEqualTo(charged);
+			assertThat(base.iriPrefixDecision(ordinal, other, 0, "urn:absent4")).isZero();
+			for (int i = 0; i < 4; i++) {
+				assertThat(base.iriPrefixDecision(ordinal, other, 0, "urn:absent" + i)).isEqualTo(-1);
+			}
+			assertThat(base.retainedBytes() - retained).isEqualTo(base.lexicalBytes());
+			assertThat(account.totalChargedBytes() - initial).isEqualTo(base.lexicalBytes());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void partialIriPrefixWeightsCannotProveBooleanDecisionsOrOtherPrefixes() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			int plane = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+			long ordinal = base.bindPredicate(id(1, 5));
+			String prefix = "https://example.org/";
+			assertThat(base.iriPrefixWeight(ordinal, plane, 0, prefix)).isEqualTo(-1);
+			base.publishIriPrefixWeight(ordinal, plane, 2, 0, prefix, 0);
+			base.publishIriPrefixWeight(ordinal, plane, 2, 0, prefix, Long.MAX_VALUE);
+			assertThat(base.lexicalBytes()).isZero();
+			base.publishIriPrefixWeight(ordinal, plane, 2, 0, prefix, 1);
+			assertThat(base.hasIriPrefix(ordinal, plane, prefix)).isTrue();
+			assertThat(base.iriPrefixWeight(ordinal, plane, 0, prefix)).isEqualTo(1);
+			assertThat(base.iriPrefixWeight(ordinal, plane, 1, prefix)).isEqualTo(-1);
+			assertThat(base.iriPrefixDecision(ordinal, plane, 0, prefix)).isZero();
+			for (String other : new String[] { "https://", prefix + "more", "urn:other" }) {
+				assertThat(base.hasIriPrefix(ordinal, plane, other)).isFalse();
+				assertThat(base.iriPrefixWeight(ordinal, plane, 0, other)).isEqualTo(-1);
+				assertThat(base.iriPrefixDecision(ordinal, plane, 0, other)).isZero();
+			}
+			long charged = base.lexicalBytes();
+			base.publishIriPrefixWeight(ordinal, plane, 2, 1, prefix, Long.MAX_VALUE - 1);
+			assertThat(base.iriPrefixWeight(ordinal, plane, 1, prefix)).isEqualTo(Long.MAX_VALUE - 1);
+			assertThat(base.iriPrefixDecision(ordinal, plane, 1, prefix)).isZero();
+			assertThat(base.lexicalBytes()).isEqualTo(charged);
+			base.publishIriPrefixDecision(ordinal, plane, 2, 1, "https://", 1);
+			assertThat(base.iriPrefixWeight(ordinal, plane, 1, "https://")).isEqualTo(-1);
+			assertThat(base.iriPrefixWeight(ordinal, plane, 1, prefix)).isEqualTo(Long.MAX_VALUE - 1);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void eagerBoundsRequireCoverageAndPreserveZeroWeightedLengths() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			int explicit = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			int inferred = LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED;
+			long predicate = id(1, 5);
+			long ordinal = base.bindPredicate(predicate);
+			long pages = base.keyDomain(ordinal, explicit).pageCount();
+			long initial = account.totalChargedBytes();
+			long[] range = { 0, -1, 12, 13, 2L << 32 | 3, -1 };
+			long[] winners = { 0, 0, 77, 16, 12, 13, 2L << 32 | 3, 7 };
+			assertThat(base.installLexicalWinners(predicate, explicit, 77, 16)).isFalse();
+			account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+			assertThat(base.installLexicalPage(predicate, explicit, 0, winners, 2)).isFalse();
+			assertThat(base.lexicalBytes()).isZero();
+			account.clearRefusalForTest();
+			assertThat(base.installLexicalPage(predicate, explicit, pages, winners, 2)).isFalse();
+			for (long page = 0; page < pages; page++) {
+				assertThat(base.installLexicalPage(predicate, explicit, page, range, 0)).isTrue();
+				assertThat(base.installLexicalWinners(predicate, explicit, 77, 16)).isFalse();
+				assertThat(base.lexicalLengthSum(ordinal, explicit, pages, page)).isEqualTo(-1);
+				assertThat(base.lexicalLengthSum(ordinal, explicit, pages, -1)).isEqualTo(-1);
+				assertThat(base.installLexicalPage(predicate, explicit, page, winners, 2)).isTrue();
+				assertThat(base.installLexicalPage(predicate, explicit, page, winners, 2)).isTrue();
+				assertThat(base.lexicalBounds(ordinal, explicit, pages, page, range, true)).isTrue();
+				long[] copy = new long[5];
+				assertThat(base.lexicalBounds(ordinal, explicit, pages, page, copy, false)).isTrue();
+				assertThat(copy).startsWith(77L, 16L);
+			}
+			assertThat(base.lexicalPageCount(ordinal, explicit, pages)).isEqualTo(pages);
+			assertThat(base.lexicalLengthSum(ordinal, explicit, pages, -1)).isEqualTo(7 * pages);
+			assertThat(base.installLexicalWinners(predicate, explicit, 77, 16)).isTrue();
+			assertThat(base.lexicalLengthSum(ordinal, inferred, 1, -1)).isEqualTo(-1);
+			long[] empty = { 0, -2, 0, 0, 0, 0 };
+			assertThat(base.installLexicalPage(predicate, inferred, 0, empty, 0)).isTrue();
+			assertThat(base.lexicalLengthSum(ordinal, inferred, 1, -1)).isZero();
+			assertThat(base.installLexicalWinners(predicate, inferred, 77, 16)).isFalse();
+			assertThat(account.totalChargedBytes() - initial).isEqualTo(base.lexicalBytes());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void incompatiblePagesStaySeparateFromMissingAndCompleteProofs() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED;
+			long predicate = id(1, 5);
+			long ordinal = base.bindPredicate(predicate);
+			assertThat(base.incompatibleLexicalPage(ordinal, plane, 1, 0)).isFalse();
+			assertThat(base.installLexicalPage(predicate, plane, 0, new long[6], 0)).isTrue();
+			assertThat(base.incompatibleLexicalPage(ordinal, plane, 1, 0)).isTrue();
+			assertThat(base.lexicalPageCount(ordinal, plane, 1)).isZero();
+			assertThat(base.lexicalLengthSum(ordinal, plane, 1, -1)).isEqualTo(-1);
+			assertThat(base.installLexicalWinners(predicate, plane, 77, 16)).isFalse();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void groupRequiresEveryPageAndNeverOverwritesExactWinners() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
 		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),

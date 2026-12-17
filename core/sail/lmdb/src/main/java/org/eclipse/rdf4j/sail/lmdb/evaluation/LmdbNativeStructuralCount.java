@@ -583,6 +583,10 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 						: "structuralCountGeneratedWorkersActual", 1);
 				for (var cursor : cursors) {
 					if (cursor != null) {
+						if (cursor.iriPrefixPagesResolved > 0) {
+							LmdbNativeExplain.addRuntimeMetric(target, "iriPrefixPagesResolvedActual",
+									cursor.iriPrefixPagesResolved);
+						}
 						LmdbNativeExplain.addRuntimeMetric(target, "structuralCountPagesActual", cursor.pagesVisited);
 						LmdbNativeExplain.addRuntimeMetric(target, "structuralCountPagesSkippedActual",
 								cursor.pagesSkipped);

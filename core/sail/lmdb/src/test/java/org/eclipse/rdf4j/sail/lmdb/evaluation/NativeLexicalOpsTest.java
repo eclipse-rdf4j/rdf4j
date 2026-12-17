@@ -13,8 +13,10 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
@@ -29,15 +31,86 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Decision;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcherTest.ObservedStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcherTest.Probe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 
 final class NativeLexicalOpsTest {
+
+	@Test
+	void iriPrefixDecidedByNamespaceNeverBorrowsLocalBytes() {
+		String namespace = "https://example.org/🐾/東京/";
+		var local = mock(ValueStoreRecordVisitor.Record.class);
+		byte[] scratch = new byte[LmdbNativeStringMatcher.CHUNK_BYTES];
+		for (String needle : List.of("", "https://", namespace, "https://example.org/🐾/大阪/", "urn:")) {
+			assertEquals(namespace.startsWith(needle) ? 1 : 0,
+					NativeLexicalOps.starts(needle).scanIri(namespace, 0, 8192, local, scratch));
+		}
+		verifyNoInteractions(local);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void iriPrefixUsesPreparedMatcherAcrossUnicodeBoundaryAndReentry(boolean overlay, @TempDir File directory)
+			throws Exception {
+		try (var store = new ObservedStore(directory, false); var probe = new Probe(store)) {
+			String namespace = "https://example.org/🐾/東京/";
+			String text = namespace + "é😀" + "x".repeat(4200) + "z";
+			long id = store.insert(List.of(Values.iri(text)))[0];
+			if (overlay) {
+				store.warmOverlay();
+			} else {
+				store.clearCompressedValueOverlay();
+			}
+			var row = probe.reader(id);
+			var codec = new LmdbNativeValueCodec(store);
+			for (String needle : List.of("", "urn:", namespace, namespace + "é😀", namespace + "é🐾",
+					text.substring(0, text.length() - 1), text, text + "longer", text.replace('z', 'a'))) {
+				var recipe = LmdbNativeStringMatcher.compile(needle, Kind.STARTS_WITH, CaseMode.NONE);
+				assertEquals(Decision.DECLINE, codec.matchStoredLiteral(row, 0, false, recipe));
+				assertEquals(text.startsWith(needle) ? Decision.TRUE : Decision.FALSE,
+						codec.matchStoredLiteral(row, 0, true, recipe));
+			}
+			var reader = store.lastRawReader;
+			var op = NativeLexicalOps.starts(namespace + "é");
+			store.onNextRead(() -> assertEquals(0, codec.lexical(row, 0, id, true, NativeLexicalOps.starts("urn:"))));
+			assertEquals(1, codec.lexical(row, 0, id, true, op));
+			assertEquals(1, codec.lexical(row, 0, id, true, op));
+			assertSame(reader, store.lastRawReader);
+			var token = new NativeCancellationToken();
+			try (var scope = token.enter()) {
+				token.requestCancellation();
+				assertThrows(KernelQueryCancelledException.class,
+						() -> codec.lexical(row, 0, id, true, NativeLexicalOps.starts(namespace)));
+			}
+			assertEquals(1, codec.lexical(row, 0, id, true, op));
+		}
+	}
+
+	@Test
+	void malformedLocalPartDeclinesWhenPrefixCrossesNamespace() {
+		String namespace = "urn:test:";
+		byte[] damaged = { 0, 1, 'a', (byte) 0x80 };
+		for (String needle : List.of("a", "b")) {
+			var op = NativeLexicalOps.starts(namespace + needle);
+			try (var stack = MemoryStack.stackPush()) {
+				long address = MemoryUtil.memAddress(stack.bytes(damaged));
+				assertEquals(-1, op.scanIri(namespace, address + 2, 2, null, null));
+			}
+			ValueStoreRecordVisitor.visitOwnedBytes(damaged, record -> assertEquals(-1,
+					op.scanIri(namespace, 0, 2, record, new byte[2])));
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })

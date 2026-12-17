@@ -684,7 +684,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			orderElems = ((Order) node).getElements();
 			orderAboveProjection = true;
 			node = ((Order) node).getArg();
-			if (!supportedOrder(orderElems)) {
+			if (!supportedOrder(orderElems)
+					&& !(limit > 0 && LmdbNativeTopKExpression.aboveProjection(orderElems, node))) {
 				return null;
 			}
 		}
@@ -770,9 +771,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				required.add(name);
 			} else {
 				// M-F5 ORDER BY expressions: hidden computed sort-key slot, evaluated once per row after the inner
-				// tree (error ⇒ unbound key, which the ValueComparator orders first). Only reachable below the
-				// projection — supportedOrder still declines expression keys at the above-projection peel sites,
-				// where names would need alias remapping inside the expression.
+				// tree (error ⇒ unbound key, which the ValueComparator orders first). Admitted below the projection
+				// or for a lexical Top-K key proven safe to evaluate before projection.
 				String hidden = "#orderKey" + i;
 				pendingAggregateExpressions.add(new PendingAggregateExpression(slot(hidden), orderExpr));
 				orderSourceNames[i] = hidden;

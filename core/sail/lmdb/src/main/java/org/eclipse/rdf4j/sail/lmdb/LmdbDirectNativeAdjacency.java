@@ -732,6 +732,63 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public boolean hasIriPrefix(String prefix) {
+		ensureOpen();
+		return baseOnly && baseKeys != null && base.hasIriPrefix(basePredicateOrdinal, plane, prefix);
+	}
+
+	@Override
+	public int iriPrefixDecision(long page, String prefix) {
+		ensureOpen();
+		return baseOnly && baseKeys != null ? base.iriPrefixDecision(basePredicateOrdinal, plane, page, prefix) : 0;
+	}
+
+	@Override
+	public void publishIriPrefixDecision(long page, String prefix, int decision) {
+		ensureOpen();
+		if (baseOnly && baseKeys != null) {
+			base.publishIriPrefixDecision(basePredicateOrdinal, plane, baseKeys.pageCount(), page, prefix, decision);
+		}
+	}
+
+	@Override
+	public long iriPrefixWeight(long page, String prefix) {
+		ensureOpen();
+		return baseOnly && baseKeys != null ? base.iriPrefixWeight(basePredicateOrdinal, plane, page, prefix) : -1;
+	}
+
+	@Override
+	public void publishIriPrefixWeight(long page, String prefix, long matched) {
+		ensureOpen();
+		if (baseOnly && baseKeys != null) {
+			base.publishIriPrefixWeight(basePredicateOrdinal, plane, baseKeys.pageCount(), page, prefix, matched);
+		}
+	}
+
+	@Override
+	public long lexicalLengthSum(long page) {
+		ensureOpen();
+		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
+				? base.lexicalLengthSum(basePredicateOrdinal, plane, baseKeys.pageCount(), page)
+				: -1;
+	}
+
+	@Override
+	public long lexicalPageCount() {
+		ensureOpen();
+		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
+				? base.lexicalPageCount(basePredicateOrdinal, plane, baseKeys.pageCount())
+				: 0;
+	}
+
+	@Override
+	public boolean incompatibleLexicalPage(long page) {
+		ensureOpen();
+		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
+				&& base.incompatibleLexicalPage(basePredicateOrdinal, plane, baseKeys.pageCount(), page);
+	}
+
+	@Override
 	public boolean publishLexicalBounds(long page, long[] bounds) {
 		return lexicalBounds(page, bounds, true);
 	}

@@ -25,12 +25,22 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private final LmdbNativePagePredicate predicate;
 	private final long[] bounds = new long[5];
 	private AdjacencyPageCursor learning;
+	private AdjacencyPageCursor iriPage;
+	private long iriWeight;
+	private long iriHits;
 	private long ordinal;
 	private int next;
 	private int rows;
 	private long groupEnd;
 	private int groupDecision;
 	private boolean allMatch;
+	private final boolean reduceLengths;
+	private long lengthSum = -1;
+	private long lengthPages;
+
+	long lengthSum() {
+		return lengthSum;
+	}
 
 	boolean allMatch() {
 		return allMatch;
@@ -49,13 +59,20 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private long reduced;
 
 	static LmdbNativePageProgram create(NativeAdjacency view, RowState row, LmdbNativePagePredicate predicate) {
+		return create(view, row, predicate, false);
+	}
+
+	static LmdbNativePageProgram create(NativeAdjacency view, RowState row, LmdbNativePagePredicate predicate,
+			boolean reduceLengths) {
 		if (row.pageProgram != null) {
 			return null;
 		}
-		return row.pageProgram = new LmdbNativePageProgram(view, row, predicate);
+		return row.pageProgram = new LmdbNativePageProgram(view, row, predicate, reduceLengths);
 	}
 
-	private LmdbNativePageProgram(NativeAdjacency view, RowState row, LmdbNativePagePredicate predicate) {
+	private LmdbNativePageProgram(NativeAdjacency view, RowState row, LmdbNativePagePredicate predicate,
+			boolean reduceLengths) {
+		this.reduceLengths = reduceLengths;
 		this.view = view;
 		this.row = row;
 		this.predicate = predicate;
@@ -64,7 +81,12 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	@Override
 	public int decision(long pageOrdinal, AdjacencyPageCursor page) {
 		learning = null;
-		int result = classify(pageOrdinal, page);
+		iriPage = null;
+		lengthSum = reduceLengths ? view.lexicalLengthSum(pageOrdinal) : -1;
+		int result = lengthSum >= 0 ? 1 : classify(pageOrdinal, page);
+		if (lengthSum >= 0) {
+			lengthPages++;
+		}
 		allMatch = result > 0;
 		if (result == 0) {
 			ambiguous++;
@@ -78,6 +100,20 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	}
 
 	private int classify(long pageOrdinal, AdjacencyPageCursor page) {
+		if (predicate != null && predicate.iriPrefix() != null
+				&& LmdbNativePageProof.iriPrefixRoots(page)) {
+			int proof = view.iriPrefixDecision(pageOrdinal, predicate.iriPrefix());
+			if (proof != 0) {
+				iriHits++;
+				return proof;
+			}
+			iriPage = page;
+			ordinal = pageOrdinal;
+			iriWeight = 0;
+			next = 0;
+			rows = page.rowCount();
+			return 0;
+		}
 		if (predicate != null && !predicate.requiresLexicalBounds()) {
 			return predicate.test().evaluate(null, page);
 		}
@@ -95,6 +131,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (view.readLexicalBounds(pageOrdinal, bounds)) {
 			return predicate == null ? 0 : predicate.test().evaluate(bounds, page);
 		}
+		if (view.incompatibleLexicalPage(pageOrdinal)) {
+			return 0;
+		}
 		unlearned++;
 		learning = page;
 		ordinal = pageOrdinal;
@@ -106,6 +145,34 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		bounds[3] = 0;
 		bounds[4] = (long) Integer.MAX_VALUE << 32;
 		return 0;
+	}
+
+	// Mixed matches are only reusable for unrestricted, non-distinct COUNT with exactly the same prefix.
+	long mixedIriWeight(long pageOrdinal) {
+		if (predicate == null || predicate.iriPrefix() == null) {
+			return -1;
+		}
+		long weight = view.iriPrefixWeight(pageOrdinal, predicate.iriPrefix());
+		if (weight >= 0) {
+			iriHits++;
+		}
+		return weight;
+	}
+
+	// A LIMIT, gap or different scalar expression cannot establish a complete page observation.
+	void observeIriPrefix(long id, String prefix, boolean accepted) {
+		if (iriPage != null && predicate.iriPrefix().equals(prefix) && next < rows && iriPage.rowAt(next) == id) {
+			if (accepted) {
+				iriWeight = Math.addExact(iriWeight, iriPage.rowQuadCount(next));
+			}
+			next++;
+		}
+	}
+
+	void observeFilter(long id, boolean accepted) {
+		if (iriPage != null) {
+			observeIriPrefix(id, predicate.iriPrefix(), accepted);
+		}
 	}
 
 	void observe(long id, long address, int size, int length, boolean language) {
@@ -186,6 +253,16 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public void finishPage() {
+		if (iriPage != null) {
+			if (next == rows && rows > 0) {
+				if (iriWeight == 0 || iriWeight == iriPage.quadCount()) {
+					view.publishIriPrefixDecision(ordinal, predicate.iriPrefix(), iriWeight == 0 ? -1 : 1);
+				} else {
+					view.publishIriPrefixWeight(ordinal, predicate.iriPrefix(), iriWeight);
+				}
+			}
+			iriPage = null;
+		}
 		if (learning != null) {
 			while (next < rows) {
 				if (!inline()) {
@@ -202,8 +279,15 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	@Override
 	public void close() {
 		learning = null;
+		iriPage = null;
 		row.pageProgram = null;
 		var target = row.telemetryTarget;
+		if (iriHits > 0) {
+			LmdbNativeExplain.addRuntimeMetric(target, "iriPrefixPagesResolvedActual", iriHits);
+		}
+		if (lengthPages > 0) {
+			LmdbNativeExplain.addRuntimeMetric(target, "lexicalLengthPagesActual", lengthPages);
+		}
 		LmdbNativeExplain.addRuntimeMetric(target, "lexicalPagesConsideredActual", accepted + rejected + ambiguous);
 		LmdbNativeExplain.addRuntimeMetric(target, "lexicalPagesAcceptedActual", accepted);
 		LmdbNativeExplain.addRuntimeMetric(target, "lexicalPagesRejectedActual", rejected);

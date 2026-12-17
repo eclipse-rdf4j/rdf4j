@@ -6731,6 +6731,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private static final class DictionaryScan {
 		private static final int MAX_STEPS = 16;
 		private static final int RETRY_AFTER = 32;
+		private long seeks;
+		private long advances;
 		private long previous = -1L;
 		private int increasing;
 
@@ -6757,6 +6759,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			} else {
 				increasing = 0;
 			}
+			seeks++;
 			LmdbUtil.setMDBValData(key, store.id2data(buffer.clear(), id).flip());
 			if (E(mdb_cursor_get(cursor, key, data, MDB_SET)) != MDB_SUCCESS) {
 				return false;
@@ -6765,8 +6768,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			return true;
 		}
 
-		private static boolean advance(long cursor, MDBVal key, MDBVal data, long id) throws IOException {
+		private boolean advance(long cursor, MDBVal key, MDBVal data, long id) throws IOException {
 			for (int step = 0; step < MAX_STEPS; step++) {
+				advances++;
 				if (E(mdb_cursor_get(cursor, key, data, MDB_NEXT)) != MDB_SUCCESS) {
 					return false;
 				}
@@ -12253,14 +12257,96 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
+	 * Take before the adjacency statement family is pinned. Forward retirement may proceed, but cleanup cannot
+	 * physically remove or recycle any reverse record until the last worker has closed and the guard is released.
+	 * Workers can therefore start fresh committed dictionary readers after the statement pin and across map growth.
+	 */
+	LexicalBuildSnapshot tryLexicalBuildSnapshot() throws IOException {
+		if (format.isLegacy()) {
+			logger.info("Skipping eager lexical adjacency metadata for a legacy dictionary");
+			return null;
+		}
+		// A brief statistics read at startup can occupy the gate. Retry here, before taking any statement
+		// reader, but never wait indefinitely for a writer that may itself be awaiting the startup build.
+		long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(25);
+		while (!Thread.currentThread().isInterrupted()) {
+			CleanupReservation guard = tryReserveCleanupIdentity();
+			if (guard != null) {
+				return new LexicalBuildSnapshot(guard);
+			}
+			long remaining = deadline - System.nanoTime();
+			if (remaining <= 0L) {
+				logger.info("Skipping eager lexical adjacency metadata after 25 ms of dictionary admission contention");
+				return null;
+			}
+			LockSupport.parkNanos(this, Math.min(remaining, TimeUnit.MICROSECONDS.toNanos(100)));
+		}
+		return null;
+	}
+
+	final class LexicalBuildSnapshot implements SailClosable {
+		private final CleanupReservation guard;
+
+		private LexicalBuildSnapshot(CleanupReservation guard) {
+			this.guard = guard;
+		}
+
+		LmdbLexicalAccumulator openWorker(BooleanSupplier cancelled) {
+			if (cancelled.getAsBoolean() || !guard.isCurrent() || readContext.get().borrowedTxn != 0L
+					|| isWriteTransactionOwner()) {
+				return null;
+			}
+			return new LmdbLexicalAccumulator(new WorkerDictionaryReader(this), format, cancelled);
+		}
+
+		/**
+		 * The guard preserves ID meaning between reads. Pin a lazy epoch only while pairing a native transaction with
+		 * its committed dictionary identity. A longer pin would retain every subsequent writer revision.
+		 */
+		private Txn tryRetainReader() throws IOException {
+			ValueReadScope scope = new ValueReadScope(null);
+			try {
+				Txn reader = txnManager.tryCreateRetainedReadTxnUnderReadLock(scope::open);
+				if (reader == null) {
+					logger.info("Stopping eager lexical worker because no dictionary reader is available");
+					return null;
+				}
+				boolean accepted = false;
+				try {
+					ValueStoreRevision.Lazy revision = scope.captured;
+					accepted = guard.isCurrent() && scope.reservation != null && revision.association() != null
+							&& revision.association().isCommitted() && retainedReaderCompatible(reader, revision);
+					return accepted ? reader : null;
+				} finally {
+					if (!accepted) {
+						reader.close();
+						logger.info("Stopping eager lexical worker because its dictionary identity is unavailable");
+					}
+				}
+			} catch (ValueReadAdmissionException contention) {
+				logger.info("Stopping eager lexical worker during dictionary publication");
+				return null;
+			} finally {
+				scope.releaseReservation();
+			}
+		}
+
+		@Override
+		public void close() {
+			guard.close();
+		}
+	}
+
+	/**
 	 * A worker-owned dictionary reader. A query may pin its value identity for much longer than a native dictionary
 	 * transaction: release the transaction after a bounded input window and let ordinary reader pressure reclaim it
 	 * between accesses. No read barrier is held while the worker runs other operators or publishes its results.
 	 */
-	private final class WorkerDictionaryReader implements SailClosable {
+	final class WorkerDictionaryReader implements SailClosable {
 		// Count native payload lookups, since a reducing kernel may consume its entire input before emitting a row.
 		private static final int READS_PER_LEASE = 1_024;
 
+		private final LexicalBuildSnapshot build;
 		private final ReadContext context;
 		private final WorkerDictionaryReader previous;
 		private final ValueStoreRevision.Lazy revision;
@@ -12270,6 +12356,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private int reads;
 		private MemoryStack workerStack;
 		private OverlayRecordVisitor<?> overlayVisitor;
+		private ValueOverlayRegistry.SnapshotLease lexicalOverlay;
+		private long lexicalOverlayVersion;
 
 		private ReadCursorPool.Cursor cursor;
 		private long cursorVersion;
@@ -12279,7 +12367,17 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private DictionaryReadAhead ahead;
 		private final DictionaryScan scan = new DictionaryScan();
 
+		// Eager workers only read explicit page IDs. Leave the thread's ordinary lookups untouched.
+		private WorkerDictionaryReader(LexicalBuildSnapshot build) {
+			this.build = build;
+			context = null;
+			previous = null;
+			revision = null;
+			epoch = null;
+		}
+
 		private WorkerDictionaryReader(ReadContext context, ValueStoreRevision.Lazy revision, EpochReservation epoch) {
+			this.build = null;
 			this.context = context;
 			this.previous = context.workerDictionaryReader;
 			this.revision = revision;
@@ -12298,24 +12396,91 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			return (OverlayRecordVisitor<T>) overlayVisitor;
 		}
 
+		long seeks() {
+			return scan.seeks;
+		}
+
+		long advances() {
+			return scan.advances;
+		}
+
+		/** Optional work cannot queue behind a resize or consume an ordinary reader under pressure. */
+		Boolean readLexical(long id, LmdbLexicalAccumulator accumulator) throws IOException {
+			long stamp = txnManager.lockManager().tryReadLock();
+			if (stamp == 0L) {
+				logger.info("Stopping eager lexical worker because the dictionary map is exclusively locked");
+				return null;
+			}
+			ownership.lock();
+			try {
+				if (!retainReader()) {
+					return null;
+				}
+				if (valueOverlayEnabled) {
+					// One lease per retained native snapshot. A renewed transaction must recheck its exact view.
+					if (lexicalOverlay != null && lexicalOverlayVersion != reader.version()) {
+						lexicalOverlay.close();
+						lexicalOverlay = null;
+					}
+					if (lexicalOverlay == null) {
+						lexicalOverlay = borrowValueOverlay(reader.get());
+						lexicalOverlayVersion = reader.version();
+					}
+					if (lexicalOverlay != null) {
+						OverlayRecordVisitor<Boolean> visitor = overlayVisitor();
+						visitor.reader = accumulator;
+						try {
+							if (lexicalOverlay.visitRecord(id, visitor)) {
+								return visitor.result;
+							}
+						} finally {
+							visitor.reader = null;
+							visitor.result = null;
+						}
+					}
+				}
+				if ((cursor == null || cursorVersion != reader.version()) && accumulator.stopped()) {
+					return null;
+				}
+				return readNative(id, accumulator);
+			} finally {
+				finishRead(stamp);
+			}
+		}
+
+		private boolean retainReader() throws IOException {
+			if (reader != null && !reader.isNativeActive()) {
+				releaseReader();
+			}
+			if (reader == null) {
+				reader = build == null ? tryRetainValueReader(revision) : build.tryRetainReader();
+				if (reader != null) {
+					reader.setIdleReaderReclaimer(this::reclaimIdle);
+					if (build == null && !retainedReaderCompatible(reader, revision)) {
+						releaseReader();
+					}
+				}
+			}
+			return reader != null;
+		}
+
+		private void finishRead(long stamp) {
+			try {
+				if (reader != null && (++reads == READS_PER_LEASE || txnManager.hasQueuedOrdinaryReaders())) {
+					releaseReader();
+				}
+			} finally {
+				ownership.unlock();
+				txnManager.lockManager().unlockRead(stamp);
+			}
+		}
+
 		private <T> T read(long id, ValueDataReader<T> consumer,
 				Function<ValueStoreRecordVisitor.Record, T> overlayReader) throws IOException {
 			long stamp = txnManager.acquireReadBarrier();
 			ownership.lock();
 			try {
-				if (reader != null && !reader.isNativeActive()) {
-					releaseReader();
-				}
-				if (reader == null) {
-					reader = tryRetainValueReader(revision);
-					if (reader != null) {
-						reader.setIdleReaderReclaimer(this::reclaimIdle);
-						if (!retainedReaderCompatible(reader, revision)) {
-							releaseReader();
-						}
-					}
-				}
-				if (reader != null) {
+				if (retainReader()) {
 					MemoryStack previousStack = context.stack;
 					try {
 						if (workerStack == null) {
@@ -12333,14 +12498,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					}
 				}
 			} finally {
-				try {
-					if (reader != null && (++reads == READS_PER_LEASE || txnManager.hasQueuedOrdinaryReaders())) {
-						releaseReader();
-					}
-				} finally {
-					ownership.unlock();
-					txnManager.lockManager().unlockRead(stamp);
-				}
+				finishRead(stamp);
 			}
 			return readTransaction(context, env,
 					(stack, txn) -> readData(stack, txn, id, consumer, overlayReader, null));
@@ -12428,6 +12586,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private void releaseReader() {
 			reads = 0;
 			if (reader != null) {
+				if (lexicalOverlay != null) {
+					lexicalOverlay.close();
+					lexicalOverlay = null;
+				}
 				synchronized (reader) {
 					releaseCursor();
 				}
@@ -12439,6 +12601,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 		@Override
 		public void close() {
+			if (build != null) {
+				closeReader();
+				return;
+			}
 			context.workerDictionaryReader = previous;
 			try {
 				closeReader();

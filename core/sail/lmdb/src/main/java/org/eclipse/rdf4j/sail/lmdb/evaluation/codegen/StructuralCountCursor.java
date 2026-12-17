@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 import java.util.function.LongPredicate;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
@@ -40,6 +41,18 @@ public final class StructuralCountCursor implements AutoCloseable {
 
 	public long pagesVisited;
 	public long pagesSkipped;
+	public long iriPrefixPagesResolved;
+
+	/** A worker-local filter may certify that its entire predicate is a pure STR prefix test on the root. */
+	@InternalUseOnly
+	public interface IriPrefixFilter extends LongPredicate {
+		String iriPrefix();
+	}
+
+	private final String iriPrefix;
+	private long pageOrdinal;
+	private int observed;
+	private long matched;
 	public long alignedBatches;
 
 	private final NativeAdjacency adjacency;
@@ -97,6 +110,9 @@ public final class StructuralCountCursor implements AutoCloseable {
 		this.complement = complement;
 		this.filter = filter;
 		this.filterRoot = filterRoot;
+		this.iriPrefix = filterRoot && !diagonal && filter instanceof IriPrefixFilter prefix
+				? prefix.iriPrefix()
+				: null;
 		this.acceptedKinds = acceptedKinds;
 		this.cancellation = cancellation;
 		moveToRange(lower, upper);
@@ -128,6 +144,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 	}
 
 	private AdjacencyPageCursor openPages(NativeAdjacency adjacency) {
+		pageOrdinal = -1;
 		long count = lower == 0L ? -1L : adjacency.pageCount();
 		if (count <= 0L) {
 			return adjacency.openPageCursor();
@@ -150,7 +167,9 @@ public final class StructuralCountCursor implements AutoCloseable {
 				}
 			}
 		}
-		return adjacency.openPageCursor(Math.max(0L, low - 1L), count);
+		long first = Math.max(0L, low - 1L);
+		pageOrdinal = first - 1;
+		return adjacency.openPageCursor(first, count);
 	}
 
 	public boolean refill() {
@@ -201,6 +220,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 	private void advancePage() {
 		while (pages.advance()) {
 			pagesVisited++;
+			pageOrdinal++;
 			KernelRuntime.checkCancelled(cancellation);
 			rows = pages.rowCount();
 			if (rows == 0) {
@@ -213,6 +233,21 @@ public final class StructuralCountCursor implements AutoCloseable {
 					&& (pages.headerDisjointIds() || (LmdbNativePageProof.possibleTermKinds(pages, TermKindColumn.ROW)
 							& LmdbNativePageProof.possibleTermKinds(pages, TermKindColumn.NEIGHBOR)) == 0);
 			unfilteredPage = filter == null;
+			observed = -1;
+			if (iriPrefix != null && LmdbNativePageProof.iriPrefixRoots(pages)) {
+				int proof = adjacency.iriPrefixDecision(pageOrdinal, iriPrefix);
+				if (proof != 0) {
+					iriPrefixPagesResolved++;
+					if (proof < 0) {
+						pagesSkipped++;
+						continue;
+					}
+					unfilteredPage = true;
+				} else {
+					observed = 0;
+					matched = 0;
+				}
+			}
 			if (filter != null && acceptedKinds >= 0) {
 				var column = filterRoot ? TermKindColumn.ROW : TermKindColumn.NEIGHBOR;
 				var outcomes = LmdbNativePageProof.termKindFilterOutcomes(
@@ -280,6 +315,14 @@ public final class StructuralCountCursor implements AutoCloseable {
 		carry = 0L;
 		row += n;
 		if (row == rows && !exhausted) {
+			// Workers may start or finish inside a page. Only a full physical page proves a reusable result.
+			if (observed == rows) {
+				if (matched == 0 || matched == pageQuads) {
+					adjacency.publishIriPrefixDecision(pageOrdinal, iriPrefix, matched == 0 ? -1 : 1);
+				} else {
+					adjacency.publishIriPrefixWeight(pageOrdinal, iriPrefix, matched);
+				}
+			}
 			// Only the last root can continue. Inspect the next accepted header before publishing that lane.
 			advancePage();
 			if (!exhausted && limit != 0 && keys[limit - 1] == pages.firstRow()) {
@@ -308,8 +351,18 @@ public final class StructuralCountCursor implements AutoCloseable {
 			}
 			return weight;
 		}
-		if (!unfilteredPage && !filter.test(key)) {
-			return 0L;
+		if (!unfilteredPage) {
+			boolean accepted = (iriPrefix == null || ValueIds.termKind(key) != ValueIds.TERM_KIND_BNODE)
+					&& filter.test(key);
+			if (observed >= 0) {
+				observed++;
+				if (accepted) {
+					matched = Math.addExact(matched, total);
+				}
+			}
+			if (!accepted) {
+				return 0L;
+			}
 		}
 		if (!diagonal || disjoint) {
 			return total;

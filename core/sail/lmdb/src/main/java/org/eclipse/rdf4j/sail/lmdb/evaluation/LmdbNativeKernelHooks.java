@@ -386,17 +386,22 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public PageProgram pageProgram(NativeLmdbQuerySource.NativeAdjacency view, int adjacency, int filter, int bind) {
-		if (scratch.pageProgram != null || adjacencyRequests[adjacency].bySubject || view.pageCount() <= 0) {
+		if (scratch.pageProgram != null || view.pageCount() <= 0
+				|| adjacencyRequests[adjacency].bySubject && filter < 0) {
 			return null;
 		}
 		LmdbNativePagePredicate predicate;
 		int sumOfTrue = -1;
+		boolean reduceLengths = false;
 		if (filter >= 0) {
 			var hook = filters[filter];
 			if (hook.argSlots.length != 1) {
 				return null;
 			}
 			predicate = LmdbNativePagePredicate.compile(hook.source.filter, hook.argSlots[0]);
+			if (adjacencyRequests[adjacency].bySubject && (predicate == null || predicate.iriPrefix() == null)) {
+				return null;
+			}
 			// A suffix or CONTAINS scan can still learn bounds from the dictionary records it already reads.
 			if (predicate == null && (hook.scalar == null || hook.scalar.tree() == null
 					|| hook.scalar.tree().strings().isEmpty())) {
@@ -408,7 +413,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				return null;
 			}
 			if (recipe.operation() == NativeLexicalOps.LENGTH) {
-				// Every value has the same code point length. The ordinary witness supplies its integer
+				reduceLengths = true;
+				// When the weighted summary is absent and every length is equal, the witness supplies its integer
 				// contribution, multiplied by the exact page weight, even when the weight exceeds an int.
 				predicate = new LmdbNativePagePredicate(true,
 						(bounds, page) -> bounds != null && bounds[4] >>> 32 == (int) bounds[4] ? 1 : 0);
@@ -429,7 +435,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			pageMemoryReserved = true;
 		}
 		pageSumBind = sumOfTrue;
-		return LmdbNativePageProgram.create(view, scratch, predicate);
+		return LmdbNativePageProgram.create(view, scratch, predicate, reduceLengths);
 	}
 
 	@Override
@@ -1168,7 +1174,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		NativeExpressionDomain.checkReader(scratch);
 		NativeCancellationToken.checkpoint();
-		accumulateLexicalValue(aggregateId, groupId, length, weight);
+		if (!accumulatePageLength(aggregateId, groupId)) {
+			accumulateLexicalValue(aggregateId, groupId, length, weight);
+		}
 	}
 
 	@Override
@@ -1178,6 +1186,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		NativeExpressionDomain.checkReader(scratch);
 		if (!isBoundValue(inputId)) {
+			return;
+		}
+		if (accumulatePageLength(aggregateId, groupId)) {
 			return;
 		}
 		if (bindId == pageSumBind && scratch.pageProgram != null && scratch.pageProgram.allMatch()) {
@@ -1195,7 +1206,17 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 	}
 
-	private void accumulateLexicalValue(int aggregateId, int groupId, int value, long weight) {
+	// The producer schedule only enables length reduction for one ungrouped SUM over the page key.
+	// A positive decision emits a single witness. Its summary already includes the original quad multiplicity.
+	private boolean accumulatePageLength(int aggregateId, int groupId) {
+		if (scratch.pageProgram == null || scratch.pageProgram.lengthSum() < 0) {
+			return false;
+		}
+		accumulateLexicalValue(aggregateId, groupId, scratch.pageProgram.lengthSum(), 1);
+		return true;
+	}
+
+	private void accumulateLexicalValue(int aggregateId, int groupId, long value, long weight) {
 		requireNumericAccumulator(aggregateId, groupId);
 		ensureNumericCapacity(aggregateId, groupId);
 		if ((numericStates[aggregateId][groupId] & NUMERIC_ERROR) == 0) {

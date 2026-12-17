@@ -1289,6 +1289,45 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
+		public boolean hasIriPrefix(String prefix) {
+			return pageCount() > 0 && delegate.hasIriPrefix(prefix);
+		}
+
+		@Override
+		public int iriPrefixDecision(long page, String prefix) {
+			return page >= 0 && page < pageCount() ? delegate.iriPrefixDecision(fromPage + page, prefix) : 0;
+		}
+
+		@Override
+		public void publishIriPrefixDecision(long page, String prefix, int decision) {
+			if (page >= 0 && page < pageCount()) {
+				delegate.publishIriPrefixDecision(fromPage + page, prefix, decision);
+			}
+		}
+
+		@Override
+		public long iriPrefixWeight(long page, String prefix) {
+			return page >= 0 && page < pageCount() ? delegate.iriPrefixWeight(fromPage + page, prefix) : -1;
+		}
+
+		@Override
+		public void publishIriPrefixWeight(long page, String prefix, long matched) {
+			if (page >= 0 && page < pageCount()) {
+				delegate.publishIriPrefixWeight(fromPage + page, prefix, matched);
+			}
+		}
+
+		@Override
+		public long lexicalLengthSum(long page) {
+			return page >= 0 && page < pageCount() ? delegate.lexicalLengthSum(fromPage + page) : -1;
+		}
+
+		@Override
+		public boolean incompatibleLexicalPage(long page) {
+			return page >= 0 && page < pageCount() && delegate.incompatibleLexicalPage(fromPage + page);
+		}
+
+		@Override
 		public boolean publishLexicalBounds(long page, long[] bounds) {
 			return page >= 0 && page < pageCount() && delegate.publishLexicalBounds(fromPage + page, bounds);
 		}

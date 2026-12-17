@@ -58,6 +58,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private static final long MAX_LEXICAL_BYTES = 32L << 20;
 	private static final int PAGE_BOUND_WORDS = 5;
 	private long[][] lexicalBounds;
+	private IriPrefixPages[] iriPrefixes;
 	private long lexicalBytes;
 	private final long statementCount;
 	private final long incidenceCount;
@@ -201,58 +202,328 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		return arenaCatalog;
 	}
 
+	private static final int MAX_IRI_PREFIXES_PER_PLANE = 4;
+
 	/**
-	 * Lazily retain independent page and whole-domain summaries per incoming plane. The pinned base owns both the data
-	 * and its memory charge. Base replacement starts with neither, including when underlying arenas are shared. Publish
-	 * and copy under the same lock so concurrent readers can never see a partially learned page.
+	 * Keep a short list of STR(IRI) prefixes on each immutable predicate plane. An unrelated query can still scan
+	 * normally but cannot evict a sibling worker's evidence. Prefix comparison is exact, including non-ASCII IRIs.
 	 */
-	synchronized boolean lexicalBounds(long ordinal, int plane, long pages, long page, long[] bounds, boolean publish) {
-		boolean whole = page == -1;
-		if (ordinal < 0 || ordinal >= predicateCatalog.size() || page < -1 || page >= pages || pages <= 0
-				|| bounds.length < (whole ? 2 : PAGE_BOUND_WORDS)
-				|| (!whole && pages > MAX_LEXICAL_BYTES / (PAGE_BOUND_WORDS * Long.BYTES))) {
-			return false;
+	private static final class IriPrefixPages {
+		final String prefix;
+		// Zero is unknown, ±1 are uniform decisions. A partial page stores its matched quad count plus one.
+		final long[] decisions;
+		final IriPrefixPages next;
+		boolean accepted;
+		boolean rejected;
+
+		IriPrefixPages(String prefix, int pages, IriPrefixPages next) {
+			this.prefix = prefix;
+			this.decisions = new long[pages];
+			this.next = next;
 		}
-		// Two slots per incoming direction: learning a global winner must never allocate page storage.
-		long slots = predicateCatalog.size() * 4L;
-		if (slots > MAX_LEXICAL_BYTES / Long.BYTES) {
-			return false;
-		}
-		int index = (int) (ordinal * 4 + (LmdbAdjacencyPlane.isExplicit(plane) ? 0 : 2) + (whole ? 0 : 1));
-		long[] data = lexicalBounds == null ? null : lexicalBounds[index];
-		int offset = whole ? 0 : (int) page * PAGE_BOUND_WORDS;
-		if (!publish) {
-			if (data == null || (data[offset] == 0 && data[offset + 1] == 0)) {
-				return false;
+
+		int implies(long decision, String requested) {
+			if (decision == 0 || decision > 1) {
+				return 0;
 			}
-			System.arraycopy(data, offset, bounds, 0, whole ? 2 : PAGE_BOUND_WORDS);
-			return true;
+			// A page matching every root also matches every shorter prefix, and rejects disjoint prefixes.
+			if (decision > 0) {
+				if (prefix.startsWith(requested)) {
+					return 1;
+				}
+				return requested.startsWith(prefix) ? 0 : -1;
+			}
+			// An absent prefix rules out all of its extensions.
+			return requested.startsWith(prefix) ? -1 : 0;
 		}
-		boolean range = !whole && bounds[0] == 0 && (bounds[1] == -1 || bounds[1] == -2);
-		if (!range && (whole ? bounds[0] == 0 && bounds[1] == 0 : bounds[0] == 0 || bounds[1] == 0)) {
+	}
+
+	private static boolean validIriPrefix(String prefix) {
+		return prefix != null && !prefix.isEmpty() && prefix.length() <= 256;
+	}
+
+	private int iriPrefixSlot(long ordinal, int plane) {
+		if (ordinal < 0 || ordinal >= predicateCatalog.size() || plane < 0 || plane >= LmdbAdjacencyPlane.PLANE_COUNT
+				|| predicateCatalog.size() > MAX_LEXICAL_BYTES / (Long.BYTES * LmdbAdjacencyPlane.PLANE_COUNT)) {
+			return -1;
+		}
+		return (int) ordinal * LmdbAdjacencyPlane.PLANE_COUNT + plane;
+	}
+
+	synchronized boolean hasIriPrefix(long ordinal, int plane, String prefix) {
+		int slot = iriPrefixSlot(ordinal, plane);
+		if (iriPrefixes == null || slot < 0 || !validIriPrefix(prefix)) {
 			return false;
 		}
-		if (data == null) {
-			int length = whole ? 2 : (int) (pages + pages / LEXICAL_GROUP_PAGES) * PAGE_BOUND_WORDS;
-			long growth = LmdbPredicateLabelSynopsis.arrayBytes(length, Long.BYTES)
-					+ (lexicalBounds == null ? LmdbPredicateLabelSynopsis.arrayBytes(slots, Long.BYTES) : 0);
+		for (IriPrefixPages proof = iriPrefixes[slot]; proof != null; proof = proof.next) {
+			if (proof.prefix.equals(prefix) || proof.accepted && proof.implies(1, prefix) != 0
+					|| proof.rejected && proof.implies(-1, prefix) != 0) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	synchronized int iriPrefixDecision(long ordinal, int plane, long page, String prefix) {
+		int slot = iriPrefixSlot(ordinal, plane);
+		if (iriPrefixes == null || slot < 0 || !validIriPrefix(prefix)) {
+			return 0;
+		}
+		for (IriPrefixPages proof = iriPrefixes[slot]; proof != null; proof = proof.next) {
+			if (page < 0 || page >= proof.decisions.length) {
+				return 0;
+			}
+			int decision = proof.implies(proof.decisions[(int) page], prefix);
+			if (decision != 0) {
+				return decision;
+			}
+		}
+		return 0;
+	}
+
+	synchronized long iriPrefixWeight(long ordinal, int plane, long page, String prefix) {
+		int slot = iriPrefixSlot(ordinal, plane);
+		if (iriPrefixes == null || slot < 0 || page < 0 || !validIriPrefix(prefix)) {
+			return -1;
+		}
+		for (IriPrefixPages proof = iriPrefixes[slot]; proof != null; proof = proof.next) {
+			if (proof.prefix.equals(prefix) && page < proof.decisions.length) {
+				long encoded = proof.decisions[(int) page];
+				return encoded > 1 ? encoded - 1 : -1;
+			}
+		}
+		return -1;
+	}
+
+	synchronized void publishIriPrefixDecision(long ordinal, int plane, long pages, long page, String prefix,
+			int decision) {
+		if (decision == 1 || decision == -1) {
+			publishIriPrefix(ordinal, plane, pages, page, prefix, decision);
+		}
+	}
+
+	synchronized void publishIriPrefixWeight(long ordinal, int plane, long pages, long page, String prefix,
+			long matched) {
+		if (matched > 0 && matched < Long.MAX_VALUE) {
+			publishIriPrefix(ordinal, plane, pages, page, prefix, matched + 1);
+		}
+	}
+
+	private void publishIriPrefix(long ordinal, int plane, long pages, long page, String prefix, long decision) {
+		int slot = iriPrefixSlot(ordinal, plane);
+		if (slot < 0 || page < 0 || page >= pages || pages > MAX_LEXICAL_BYTES / Long.BYTES
+				|| !validIriPrefix(prefix)) {
+			return;
+		}
+		IriPrefixPages head = iriPrefixes == null ? null : iriPrefixes[slot];
+		IriPrefixPages proof = head;
+		int count = 0;
+		while (proof != null) {
+			if (proof.decisions.length != pages || proof.implies(proof.decisions[(int) page], prefix) != 0) {
+				return;
+			}
+			if (proof.prefix.equals(prefix)) {
+				if (proof.decisions[(int) page] != 0) {
+					return;
+				}
+				break;
+			}
+			count++;
+			proof = proof.next;
+		}
+		if (proof == null) {
+			if (count >= MAX_IRI_PREFIXES_PER_PLANE) {
+				return;
+			}
+			int slots = (int) predicateCatalog.size() * LmdbAdjacencyPlane.PLANE_COUNT;
+			// Model uncompressed references for the holder (three references and two flags) and String.
+			long growth = 48L + 32L + LmdbPredicateLabelSynopsis.arrayBytes(prefix.length(), Character.BYTES)
+					+ LmdbPredicateLabelSynopsis.arrayBytes(pages, Long.BYTES)
+					+ (iriPrefixes == null ? LmdbPredicateLabelSynopsis.arrayBytes(slots, Long.BYTES) : 0);
 			long original = metadataCharge.bytes();
 			if (growth > MAX_LEXICAL_BYTES - lexicalBytes || !metadataCharge.adjustTo(original + growth)) {
-				return false;
+				return;
 			}
 			try {
-				data = new long[length];
-				if (lexicalBounds == null) {
-					lexicalBounds = new long[(int) slots][];
+				proof = new IriPrefixPages(prefix, (int) pages, head);
+				if (iriPrefixes == null) {
+					iriPrefixes = new IriPrefixPages[slots];
 				}
-				lexicalBounds[index] = data;
+				iriPrefixes[slot] = proof;
 				lexicalBytes += growth;
 			} catch (RuntimeException | Error failure) {
 				metadataCharge.adjustTo(original);
 				throw failure;
 			}
 		}
-		if (whole) {
+		proof.decisions[(int) page] = decision;
+		proof.accepted |= decision == 1;
+		proof.rejected |= decision == -1;
+	}
+
+	// Independent arrays per incoming direction. In particular, discovering a non-string page does not allocate a
+	// dense table of lexical bounds, and learning a global winner still only requires two longs.
+	private static final int WHOLE = 0;
+	private static final int BOUNDS = 1;
+	private static final int LENGTHS = 2;
+	private static final int INCOMPATIBLE = 3;
+	private static final int ARRAYS_PER_PLANE = 4;
+
+	synchronized long lexicalBytes() {
+		return lexicalBytes;
+	}
+
+	private int lexicalSlot(long ordinal, int plane, int kind) {
+		if (ordinal < 0 || ordinal >= predicateCatalog.size() || LmdbAdjacencyPlane.isOutgoing(plane)
+				|| predicateCatalog.size() > MAX_LEXICAL_BYTES / (Long.BYTES * 2 * ARRAYS_PER_PLANE)) {
+			return -1;
+		}
+		int direction = LmdbAdjacencyPlane.isExplicit(plane) ? 0 : 1;
+		return ((int) ordinal * 2 + direction) * ARRAYS_PER_PLANE + kind;
+	}
+
+	private long[] lexicalArray(int index, int size, boolean allocate) {
+		if (index < 0) {
+			return null;
+		}
+		if (lexicalBounds != null && lexicalBounds[index] != null) {
+			long[] data = lexicalBounds[index];
+			return data.length == size ? data : null;
+		}
+		if (!allocate) {
+			return null;
+		}
+		int slots = (int) predicateCatalog.size() * 2 * ARRAYS_PER_PLANE;
+		long growth = LmdbPredicateLabelSynopsis.arrayBytes(size, Long.BYTES)
+				+ (lexicalBounds == null ? LmdbPredicateLabelSynopsis.arrayBytes(slots, Long.BYTES) : 0);
+		long original = metadataCharge.bytes();
+		if (growth > MAX_LEXICAL_BYTES - lexicalBytes || !metadataCharge.adjustTo(original + growth)) {
+			return null;
+		}
+		try {
+			long[] data = new long[size];
+			if (lexicalBounds == null) {
+				lexicalBounds = new long[slots][];
+			}
+			lexicalBounds[index] = data;
+			lexicalBytes += growth;
+			return data;
+		} catch (RuntimeException | Error failure) {
+			metadataCharge.adjustTo(original);
+			throw failure;
+		}
+	}
+
+	private long[] pageBounds(long ordinal, int plane, long pages, boolean allocate) {
+		if (pages <= 0 || pages > MAX_LEXICAL_BYTES / (PAGE_BOUND_WORDS * Long.BYTES)) {
+			return null;
+		}
+		// Two counters after the aligned groups: all proven ranges and the subset with exact winner IDs.
+		int size = (int) (pages + pages / LEXICAL_GROUP_PAGES) * PAGE_BOUND_WORDS + 2;
+		return lexicalArray(lexicalSlot(ordinal, plane, BOUNDS), size, allocate);
+	}
+
+	synchronized long lexicalPageCount(long ordinal, int plane, long pages) {
+		long[] data = pageBounds(ordinal, plane, pages, false);
+		return data == null ? 0 : data[data.length - 2];
+	}
+
+	synchronized boolean incompatibleLexicalPage(long ordinal, int plane, long pages, long page) {
+		if (page < 0 || page >= pages || pages > MAX_LEXICAL_BYTES * 8) {
+			return false;
+		}
+		long[] bits = lexicalArray(lexicalSlot(ordinal, plane, INCOMPATIBLE), (int) ((pages + 63) >>> 6), false);
+		return bits != null && (bits[(int) (page >>> 6)] & 1L << page) != 0;
+	}
+
+	synchronized long lexicalLengthSum(long ordinal, int plane, long pages, long page) {
+		if (page < -1 || page >= pages || pages <= 0 || pages > MAX_LEXICAL_BYTES / Long.BYTES) {
+			return -1;
+		}
+		long[] sums = lexicalArray(lexicalSlot(ordinal, plane, LENGTHS), (int) pages + 2, false);
+		if (sums == null) {
+			return -1;
+		}
+		if (page == -1) {
+			return sums[(int) pages] == pages ? sums[(int) pages + 1] : -1;
+		}
+		return ~sums[(int) page];
+	}
+
+	// Build results are attached by merged page ordinal. The immutable base owns both storage and charges.
+	synchronized boolean installLexicalPage(long predicateId, int plane, long page, long[] words, int offset) {
+		long ordinal = bindPredicate(predicateId);
+		var domain = keyDomain(ordinal, plane);
+		if (domain == null || page < 0 || page >= domain.pageCount() || LmdbAdjacencyPlane.isOutgoing(plane)) {
+			return false;
+		}
+		long pages = domain.pageCount();
+		if (words[offset] == 0 && words[offset + 1] == 0) {
+			if (pages > MAX_LEXICAL_BYTES * 8) {
+				return false;
+			}
+			long[] bits = lexicalArray(lexicalSlot(ordinal, plane, INCOMPATIBLE), (int) ((pages + 63) >>> 6), true);
+			if (bits == null) {
+				return false;
+			}
+			bits[(int) (page >>> 6)] |= 1L << page;
+			return true;
+		}
+		if (!publishPage(ordinal, plane, pages, page, words, offset)) {
+			return false;
+		}
+		long value = words[offset + PAGE_BOUND_WORDS];
+		if (value >= 0) {
+			// Complemented sums distinguish zero from unavailable without initializing a sentinel array. The
+			// final two words count completed pages and reduce their sums. Overflow disables only this reduction.
+			int count = (int) pages;
+			long[] sums = lexicalArray(lexicalSlot(ordinal, plane, LENGTHS), count + 2, true);
+			if (sums != null && sums[(int) page] == 0) {
+				sums[(int) page] = ~value;
+				sums[count]++;
+				long total = sums[count + 1];
+				sums[count + 1] = total < 0 || value > Long.MAX_VALUE - total ? -1 : total + value;
+			}
+		}
+		return true;
+	}
+
+	synchronized boolean installLexicalWinners(long predicateId, int plane, long min, long max) {
+		long ordinal = bindPredicate(predicateId);
+		var domain = keyDomain(ordinal, plane);
+		if (domain == null || min == 0 || max == 0) {
+			return false;
+		}
+		long pages = domain.pageCount();
+		long[] data = pageBounds(ordinal, plane, pages, false);
+		return data != null && data[data.length - 1] == pages
+				&& lexicalBounds(ordinal, plane, pages, -1, new long[] { min, max }, true);
+	}
+
+	/** Publish and copy under the same lock so concurrent readers can never see a partially learned page. */
+	synchronized boolean lexicalBounds(long ordinal, int plane, long pages, long page, long[] bounds, boolean publish) {
+		boolean whole = page == -1;
+		if (page < -1 || page >= pages || pages <= 0 || bounds.length < (whole ? 2 : PAGE_BOUND_WORDS)) {
+			return false;
+		}
+		if (publish && !whole) {
+			return publishPage(ordinal, plane, pages, page, bounds, 0);
+		}
+		if (publish && bounds[0] == 0 && bounds[1] == 0) {
+			return false;
+		}
+		long[] data = whole ? lexicalArray(lexicalSlot(ordinal, plane, WHOLE), 2, publish)
+				: pageBounds(ordinal, plane, pages, false);
+		if (data == null) {
+			return false;
+		}
+		if (!publish) {
+			int offset = whole ? 0 : (int) page * PAGE_BOUND_WORDS;
+			if (data[offset] == 0 && data[offset + 1] == 0) {
+				return false;
+			}
+			System.arraycopy(data, offset, bounds, 0, whole ? 2 : PAGE_BOUND_WORDS);
+		} else {
 			// MIN and MAX can arrive independently and concurrently.
 			if (bounds[0] != 0) {
 				data[0] = bounds[0];
@@ -260,36 +531,54 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			if (bounds[1] != 0) {
 				data[1] = bounds[1];
 			}
-		} else {
-			boolean fresh = data[offset] == 0 && data[offset + 1] == 0;
-			if (fresh || !range) {
-				System.arraycopy(bounds, 0, data, offset, PAGE_BOUND_WORDS);
-			}
+		}
+		return true;
+	}
+
+	private boolean publishPage(long ordinal, int plane, long pages, long page, long[] bounds, int source) {
+		boolean range = bounds[source] == 0 && (bounds[source + 1] == -1 || bounds[source + 1] == -2);
+		if (!range && (bounds[source] == 0 || bounds[source + 1] == 0)) {
+			return false;
+		}
+		long[] data = pageBounds(ordinal, plane, pages, true);
+		if (data == null) {
+			return false;
+		}
+		int offset = (int) page * PAGE_BOUND_WORDS;
+		boolean fresh = data[offset] == 0 && data[offset + 1] == 0;
+		if (!range && data[offset] == 0) {
+			data[data.length - 1]++;
+		}
+		if (fresh || !range) {
+			System.arraycopy(bounds, source, data, offset, PAGE_BOUND_WORDS);
+		}
+		if (fresh) {
+			data[data.length - 2]++;
 			long group = page / LEXICAL_GROUP_PAGES;
-			if (fresh && group < pages / LEXICAL_GROUP_PAGES) {
-				mergeLexicalGroup(data, (int) (pages + group) * PAGE_BOUND_WORDS, bounds);
+			if (group < pages / LEXICAL_GROUP_PAGES) {
+				mergeLexicalGroup(data, (int) (pages + group) * PAGE_BOUND_WORDS, offset);
 			}
 		}
 		return true;
 	}
 
 	// Each page contributes exactly once, even if two queries learn the same base concurrently.
-	private static void mergeLexicalGroup(long[] data, int start, long[] page) {
+	private static void mergeLexicalGroup(long[] data, int start, int offset) {
 		if (data[start]++ == 0) {
 			data[start + 1] = -1;
-			System.arraycopy(page, 2, data, start + 2, 3);
+			System.arraycopy(data, offset + 2, data, start + 2, 3);
 		} else {
-			if (Long.compareUnsigned(page[2], data[start + 2]) < 0) {
-				data[start + 2] = page[2];
+			if (Long.compareUnsigned(data[offset + 2], data[start + 2]) < 0) {
+				data[start + 2] = data[offset + 2];
 			}
-			if (Long.compareUnsigned(page[3], data[start + 3]) > 0) {
-				data[start + 3] = page[3];
+			if (Long.compareUnsigned(data[offset + 3], data[start + 3]) > 0) {
+				data[start + 3] = data[offset + 3];
 			}
 			long lengths = data[start + 4];
-			data[start + 4] = Math.min(page[4] >>> 32, lengths >>> 32) << 32
-					| Math.max((int) page[4], (int) lengths);
+			data[start + 4] = Math.min(data[offset + 4] >>> 32, lengths >>> 32) << 32
+					| Math.max((int) data[offset + 4], (int) lengths);
 		}
-		if (page[0] == 0 && page[1] == -2) {
+		if (data[offset] == 0 && data[offset + 1] == -2) {
 			data[start + 1] = -2;
 		}
 	}
@@ -300,7 +589,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 				|| target.length < PAGE_BOUND_WORDS) {
 			return false;
 		}
-		long[] data = lexicalBounds[(int) (ordinal * 4 + (LmdbAdjacencyPlane.isExplicit(plane) ? 1 : 3))];
+		long[] data = pageBounds(ordinal, plane, pages, false);
 		int start = (int) (pages + first / LEXICAL_GROUP_PAGES) * PAGE_BOUND_WORDS;
 		if (data == null || data[start] != LEXICAL_GROUP_PAGES) {
 			return false;
@@ -774,6 +1063,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 				nativeCharge.close();
 			}
 			lexicalBounds = null;
+			iriPrefixes = null;
 			metadataCharge.close();
 		}
 	}

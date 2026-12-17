@@ -50,6 +50,7 @@ final class LmdbNativePageFilterCursorTest {
 		when(view.supportsKeyEnumeration()).thenReturn(true);
 		when(view.keysImplyNonEmptyRuns()).thenReturn(true);
 		when(view.pageCount()).thenReturn(3L);
+		when(view.lexicalPageCount()).thenReturn(2L);
 		when(view.keyCount()).thenReturn(3L);
 		when(view.openPageCursor()).thenReturn(pages);
 		when(view.readLexicalBounds(anyLong(), any())).thenAnswer(call -> {

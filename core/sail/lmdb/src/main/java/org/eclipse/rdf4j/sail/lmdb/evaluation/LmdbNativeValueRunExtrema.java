@@ -93,6 +93,13 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 			}
 			long[] bounds = headers(incoming, row);
 			if (bounds == null) {
+				long[] winners = new long[2];
+				if (incoming.readLexicalBounds(-1, winners) && winners[0] != 0 && winners[1] != 0) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyLexicalExtremaHitsActual", 1);
+					bounds = winners;
+				}
+			}
+			if (bounds == null) {
 				while (source instanceof SyntheticValueSource synthetic) {
 					source = synthetic.delegate;
 				}

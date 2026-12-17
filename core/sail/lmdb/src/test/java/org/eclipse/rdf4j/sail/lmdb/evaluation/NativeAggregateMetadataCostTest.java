@@ -50,6 +50,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -225,8 +226,193 @@ class NativeAggregateMetadataCostTest {
 		assertEquals(2 * SUBJECTS, expected(joined, SCANNED_ROW));
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void iriPrefixProofsExcludeBlankNodeErrorsOnMixedSubjectPages(boolean interpreted) throws Exception {
+		property(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, Boolean.toString(interpreted));
+		System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(!interpreted));
+		var vf = SimpleValueFactory.getInstance();
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			var links = vf.createIRI("urn:mixed");
+			var object = vf.createIRI("urn:object");
+			for (int i = 0; i < 3000; i++) {
+				var iri = vf.createIRI("https://documents.example/" + i);
+				connection.add(iri, links, object);
+				connection.add(vf.createBNode(), links, object);
+				if (i % 2 == 0) {
+					connection.add(iri, links, object, vf.createIRI(GRAPH));
+				}
+			}
+			connection.commit();
+		}
+		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+		for (String prefix : List.of("https://documents.", "http://www.w3c", "https://documents.example/1")) {
+			String body = " WHERE { ?s <urn:mixed> ?o FILTER STRSTARTS(STR(?s), '" + prefix + "') }";
+			String query = "SELECT (COUNT(*) AS ?c)" + body;
+			var expected = genericRows(query);
+			assertEquals(expected, rows(query, LmdbNativeStructuralCount.SERIAL));
+			var plan = explain(query, null);
+			assertNotNull(longMetric(plan, "iriPrefixPagesResolvedActual"), plan::toString);
+			assertEquals(longMetric(plan, "lexicalCountPagesActual"),
+					longMetric(plan, "iriPrefixPagesResolvedActual"), plan::toString);
+			assertEquals(expected, rows(query, null));
+			assertEquals(expected, rows(query, LmdbNativeStructuralCount.SERIAL));
+			assertEquals(genericRows("SELECT ?s" + body), rows("SELECT ?s" + body, null));
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void iriPrefixPagesRespectDirectionAndMultiplicity(boolean interpreted) throws Exception {
+		property("rdf4j.lmdb.parallel.threads", "2");
+		property("rdf4j.lmdb.parallel.maxTasks", "2");
+		property(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, Boolean.toString(interpreted));
+		System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(!interpreted));
+		var vf = SimpleValueFactory.getInstance();
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			var links = vf.createIRI("urn:links");
+			for (int i = 0; i < 3000; i++) {
+				var s = vf.createIRI("http://www.w3c.example/resources/s" + i);
+				var o = vf.createIRI("https://example.org/vocab#item" + i);
+				connection.add(s, links, o);
+				if (i % 3 == 0) {
+					connection.add(s, links, o, vf.createIRI(GRAPH));
+				}
+			}
+			connection.commit();
+		}
+		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+		for (String slot : List.of("?s", "?o")) {
+			String body = " WHERE { ?s <urn:links> ?o FILTER STRSTARTS(STR(" + slot + "), 'http://www.w3c') }";
+			String query = "SELECT (COUNT(*) AS ?c)" + body;
+			var expected = genericRows(query);
+			assertEquals(expected, rows(query, null));
+			var plan = explain(query, null);
+			var hits = longMetric(plan, "iriPrefixPagesResolvedActual");
+			assertTrue(hits != null && hits > 0, plan::toString);
+			for (String route : List.of(LmdbNativeStructuralCount.SERIAL, LmdbNativeStructuralCount.PARALLEL)) {
+				assertEquals(expected, rows(query, route), route);
+				var forced = explain(query, route);
+				assertNotNull(longMetric(forced, "iriPrefixPagesResolvedActual"), forced::toString);
+			}
+			for (String projection : List.of("SELECT ?s ?o", "SELECT DISTINCT ?o", "SELECT (COUNT(?s) AS ?c)")) {
+				assertEquals(genericRows(projection + body), rows(projection + body, null));
+			}
+			for (String prefix : List.of("http://www.", "http://www.w3c.example/resources/s15",
+					"https://example.org/vocab#item1", "urn:other:")) {
+				String changed = query.replace("http://www.w3c", prefix);
+				assertEquals(genericRows(changed), rows(changed, null));
+			}
+			String raw = query.replace("STR(" + slot + ")", slot);
+			assertEquals(genericRows(raw), rows(raw, null));
+			String limited = "SELECT ?s ?o" + body.replace("http://www.w3c", "http://www.w3c.example/resources/s1")
+					+ " LIMIT 1";
+			assertEquals(genericRows(limited).size(), rows(limited, null).size());
+			String afterLimit = query.replace("http://www.w3c", "http://www.w3c.example/resources/s1");
+			assertEquals(genericRows(afterLimit), rows(afterLimit, null));
+		}
+		// A previous all-true subject proof and an all-false object proof must not apply to a changed plane.
+		try (var connection = repository.getConnection()) {
+			connection.prepareUpdate("INSERT DATA { <urn:foreign> <urn:links> <http://www.w3c.example/new> }")
+					.execute();
+		}
+		String changed = "SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:links> ?o FILTER STRSTARTS(STR(?o), 'http://www.w3c') }";
+		assertEquals(genericRows(changed), rows(changed, null));
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void eagerAndLazyLexicalPagesMatchOrdinaryEvaluation(boolean interpreted) throws Exception {
+		property(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, Boolean.toString(interpreted));
+		System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(!interpreted));
+		try (var connection = repository.getConnection()) {
+			connection.prepareUpdate("""
+					INSERT DATA {
+						<urn:a> <urn:label> "Common name", "Candace", "Cal" .
+						<urn:b> <urn:label> "Common name", "Comet", "Zürich", "🐾" .
+						<urn:a> <urn:tag> <urn:one>, <urn:two> .
+						GRAPH <urn:g> { <urn:a> <urn:label> "Common name" }
+					}
+					""").execute();
+		}
+		String body = "?s <urn:label> ?o";
+		var queries = List.of(
+				"SELECT (MIN(?o) AS ?min) (MAX(?o) AS ?max) WHERE { " + body + " }",
+				"SELECT (COUNT(*) AS ?c) WHERE { " + body + " FILTER REGEX(?o, '^Com') }",
+				"SELECT (COUNT(*) AS ?c) WHERE { " + body + " FILTER(STRSTARTS(?o, 'C') && STRLEN(?o) > 10) }",
+				"SELECT (COUNT(*) AS ?c) WHERE { " + body + " FILTER(?o >= 'Ca' && ?o < 'Cb') }",
+				"SELECT (SUM(xsd:integer(STRSTARTS(?o, 'C'))) AS ?c) WHERE { " + body + " }",
+				"SELECT (SUM(STRLEN(?o)) AS ?c) WHERE { " + body + " }",
+				"SELECT (SUM(DISTINCT STRLEN(?o)) AS ?c) WHERE { " + body + " }",
+				"SELECT ?s (SUM(STRLEN(?o)) AS ?c) WHERE { " + body + " FILTER(STRLEN(?o)>4) } GROUP BY ?s",
+				"SELECT DISTINCT ?o WHERE { " + body + " . ?s <urn:tag> ?t FILTER STRSTARTS(?o,'C') } "
+						+ "ORDER BY ?o LIMIT 2 OFFSET 1",
+				"SELECT (SUM(STRLEN(?o)) AS ?c) WHERE { GRAPH <urn:g> { " + body + " } }");
+		String workers = "rdf4j.lmdb.adjacency.lexicalWorkers";
+		property(workers, "0");
+		for (String cap : List.of("0", "2")) {
+			System.setProperty(workers, cap);
+			assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+			for (String query : queries) {
+				assertEquals(genericRows(query), rows(query, null), () -> "lexicalWorkers=" + cap + " " + query);
+			}
+		}
+	}
+
+	@Test
+	void weightedLengthPagesCoverBothParallelKernelsAndLanguageTaggedStrings() throws Exception {
+		property("rdf4j.lmdb.adjacency.lexicalWorkers", "2");
+		property("rdf4j.lmdb.parallel.threads", "2");
+		property("rdf4j.lmdb.parallel.maxTasks", "2");
+		var values = SimpleValueFactory.getInstance();
+		var label = values.createIRI(EX + "weighted");
+		var context = values.createIRI(GRAPH);
+		long length = 0;
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 8192; i++) {
+				var subject = values.createIRI(EX + "s" + i);
+				String text = i % 2 == 0 ? "海🌐" + i : Integer.toString(i);
+				var value = i % 2 == 0 ? values.createLiteral(text, "zh") : values.createLiteral(text);
+				connection.add(subject, label, value);
+				if (i % 3 == 0) {
+					connection.add(subject, label, value, context);
+				}
+				length += text.codePointCount(0, text.length()) * (i % 3 == 0 ? 2 : 1);
+			}
+			connection.commit();
+		}
+		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+		String query = "SELECT (SUM(STRLEN(?o)) AS ?count) WHERE { ?s <" + label + "> ?o }";
+		List<String> expected = List.of("count=\"" + length + "\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+		assertEquals(expected, genericRows(query));
+		var unforced = explain(query, null);
+		property(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true");
+		for (boolean interpreted : List.of(true, false)) {
+			System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, Boolean.toString(interpreted));
+			System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(!interpreted));
+			String mode = interpreted ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED
+					: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL;
+			assertEquals(expected, rows(query, mode));
+			var result = explain(query, mode);
+			Long pages = longMetric(result, "lexicalPagesConsideredActual");
+			assertNotNull(pages, result::toString);
+			assertTrue(pages > 1);
+			assertEquals(pages, longMetric(result, "lexicalLengthPagesActual"), result::toString);
+			var quote = candidate(quotes(result), mode);
+			assertNotNull(quote, result::toString);
+			assertEquals(pages.doubleValue(), expected(quote, SCANNED_ROW), quote::toString);
+			assertEquals(0D, expected(quote, DECODED_ROW), quote::toString);
+		}
+		assertEquals("adjacencyLexicalLength", metric(unforced, LmdbNativeExplain.EXECUTION_PATH), unforced::toString);
+	}
+
 	@Test
 	void filteredObjectCountsCompareSerialRunsWithBothParallelKernels() throws Exception {
+		// This test observes the transition from a cold plane to query-learned summaries.
+		property("rdf4j.lmdb.adjacency.lexicalWorkers", "0");
 		// Keep the reservation quote independent of the host's processor count.
 		property("rdf4j.lmdb.parallel.threads", "8");
 		property("rdf4j.lmdb.parallel.maxTasks", "8");

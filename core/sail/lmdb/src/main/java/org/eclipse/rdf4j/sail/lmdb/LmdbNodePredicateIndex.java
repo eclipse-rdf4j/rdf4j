@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Objects;
+import java.util.function.LongConsumer;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -84,6 +85,13 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 	static LmdbNodePredicateIndex build(ImmutablePagedQuadCsfIndex adjacency,
 			LmdbAdjacencyPredicateCatalog predicates, LmdbAdjacencyMemoryAccount account,
 			LmdbNodePredicateOptions options) {
+		return build(adjacency, predicates, account, options, bytes -> {
+		});
+	}
+
+	static LmdbNodePredicateIndex build(ImmutablePagedQuadCsfIndex adjacency,
+			LmdbAdjacencyPredicateCatalog predicates, LmdbAdjacencyMemoryAccount account,
+			LmdbNodePredicateOptions options, LongConsumer beforeReservation) {
 		Objects.requireNonNull(adjacency, "adjacency");
 		Objects.requireNonNull(predicates, "predicates");
 		Objects.requireNonNull(account, "account");
@@ -110,6 +118,7 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 				"Sized LMDB node-predicate projection: repository={}, nativeBytes={}, modeledJavaBytes={}, elapsedMillis={}",
 				account.repositoryId(), plan.nativeBytes(), plan.modeledJavaBytes(), elapsedMillis(startedNanos));
 
+		beforeReservation.accept(Math.addExact(plan.nativeBytes(), plan.modeledJavaBytes()));
 		Charge nativeCharge = account.tryCharge(MemoryKind.NODE_PREDICATE_NATIVE, plan.nativeBytes());
 		if (nativeCharge == null) {
 			throw new LmdbAdjacencyMemoryRefusedException("node-predicate CSF native reservation of "

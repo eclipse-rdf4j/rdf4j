@@ -1015,6 +1015,22 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		long emitCap = NativeSliceMath.limitPlusOffset(limit, Math.max(0L, offset));
 
 		PackedRowComparator comparator = orderComparator(values);
+		if (orderSlots.length > 0 && limit > 0 && safeTopKCapacity(emitCap, sortLayout.liveToPlan.length)
+				&& forcedExecutionStrategyName() == null && !snapshotRows) {
+			try {
+				var ranked = LmdbNativeLexicalTopK.tryRank(this, row, values, comparator, (int) emitCap);
+				if (ranked != null) {
+					row.acceptScalarFilterAttempt();
+					recordSortLayoutMetrics(row.slots.length, sortLayout);
+					LmdbNativeExplain.recordExecutionPath(originalExpr, "lexicalPageTopK");
+					LmdbNativeDispatchLoop.logDirect(originalExpr, "ORDER BY dispatch", "lexicalPageTopK",
+							"Bounded order using incoming lexical page extrema");
+					return ranked;
+				}
+			} catch (IOException e) {
+				throw new QueryEvaluationException(e);
+			}
+		}
 		SlotPlan orderedPrefix = orderedPrefix(row);
 		if (orderedPrefix != null) {
 			return evaluateOrderedPrefix(row, orderedPrefix, values, comparator, emitCap);
@@ -1218,7 +1234,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		}
 	}
 
-	private NativeSpillSort querySort(RowState row, int width, PackedRowComparator comparator, int retainRows,
+	NativeSpillSort querySort(RowState row, int width, PackedRowComparator comparator, int retainRows,
 			LmdbNativeAttemptMetrics metrics) {
 		long runBytes = retainRows >= 0 && NativeTopKBuffer.fitsMemoBudget(width, retainRows)
 				? Long.MAX_VALUE
@@ -1340,7 +1356,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		return true;
 	}
 
-	private LmdbNativeAttemptMetrics explainSortMetrics() {
+	LmdbNativeAttemptMetrics explainSortMetrics() {
 		return originalExpr != null && originalExpr.isRuntimeTelemetryEnabled()
 				? LmdbNativeAttemptMetrics.root(originalExpr)
 				: null;

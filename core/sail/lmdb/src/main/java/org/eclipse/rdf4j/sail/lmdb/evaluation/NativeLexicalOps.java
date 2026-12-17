@@ -50,13 +50,15 @@ final class NativeLexicalOps {
 	private final int[] needle;
 	private final int[] prefix;
 	private final byte[] startsBytes;
+	private final String startsText;
 
 	private NativeLexicalOps(Kind kind, int[] needle, String text) {
 		pipeline = null;
 		packed = text == null ? null : NativePackedLexical.compile(kind, text);
 		this.kind = kind;
 		this.needle = needle;
-		startsBytes = kind == Kind.STARTS && text != null ? text.getBytes(StandardCharsets.UTF_8) : null;
+		startsText = kind == Kind.STARTS ? text : null;
+		startsBytes = startsText != null ? startsText.getBytes(StandardCharsets.UTF_8) : null;
 		asciiPattern = (needle.length == 1 || kind == Kind.DOT && needle.length == 3 && needle[2] < 128)
 				&& needle[0] < 128
 						? needle[0] * 0x0101010101010101L
@@ -75,6 +77,7 @@ final class NativeLexicalOps {
 		needle = null;
 		prefix = null;
 		startsBytes = null;
+		startsText = null;
 		asciiPattern = -1;
 	}
 
@@ -92,7 +95,7 @@ final class NativeLexicalOps {
 	}
 
 	String startsNeedle() {
-		return kind == Kind.STARTS ? new String(needle, 0, needle.length) : null;
+		return startsText;
 	}
 
 	int width() {
@@ -198,20 +201,28 @@ final class NativeLexicalOps {
 	}
 
 	static boolean matchesBytes(long address, int size, byte[] utf8) {
-		boolean matched = utf8.length <= size;
-		for (int i = 0; matched && i < utf8.length; i++) {
+		return matchesBytes(address, size, utf8, 0);
+	}
+
+	private static boolean matchesBytes(long address, int size, byte[] utf8, int offset) {
+		boolean matched = utf8.length - offset <= size;
+		for (int i = 0; matched && i < utf8.length - offset; i++) {
 			if (i != 0 && i % LmdbNativeStringMatcher.CHUNK_BYTES == 0) {
 				NativeCancellationToken.checkpoint();
 			}
-			matched = MemoryUtil.memGetByte(address + i) == utf8[i];
+			matched = MemoryUtil.memGetByte(address + i) == utf8[offset + i];
 		}
 		return matched;
 	}
 
 	static int matchPrefix(long address, int size, byte[] utf8) {
-		boolean matched = matchesBytes(address, size, utf8);
+		return matchPrefix(address, size, utf8, 0);
+	}
+
+	private static int matchPrefix(long address, int size, byte[] utf8, int offset) {
+		boolean matched = matchesBytes(address, size, utf8, offset);
 		// Only validate the remaining bytes. LENGTH skips whole ASCII words and polls once per chunk.
-		int skip = matched ? utf8.length : 0;
+		int skip = matched ? utf8.length - offset : 0;
 		if (skip == size) {
 			NativeCancellationToken.checkpoint();
 		} else if (LENGTH.scan(address + skip, size - skip, null, null) < 0) {
@@ -220,7 +231,62 @@ final class NativeLexicalOps {
 		return matched ? 1 : 0;
 	}
 
+	/**
+	 * An IRI is decoded as two independent strings. A mismatch in the namespace, or a prefix wholly contained in it,
+	 * cannot depend on any character of the local name, even a replacement character. Delay even asking for an
+	 * overlay's lexical length, since determining that may decompress the entire local name.
+	 */
+	static int iriPrefix(String namespace, String text, byte[] utf8, long address, int size,
+			ValueStoreRecordVisitor.Record record, byte[] scratch) {
+		NativeCancellationToken.checkpoint();
+		int common = Math.min(namespace.length(), text.length());
+		for (int i = 0; i < common;) {
+			int n = Math.min(common - i, LmdbNativeStringMatcher.CHUNK_BYTES);
+			if (!namespace.regionMatches(i, text, i, n)) {
+				return 0;
+			}
+			i += n;
+			if (i < common) {
+				NativeCancellationToken.checkpoint();
+			}
+		}
+		if (common == text.length()) {
+			return 1;
+		}
+		// Both strings are well formed. Two surrogate code units contribute two bytes each to the boundary.
+		int offset = common;
+		if (text.length() != utf8.length) {
+			for (int i = 0; i < common; i++) {
+				if (i != 0 && i % LmdbNativeStringMatcher.CHUNK_BYTES == 0) {
+					NativeCancellationToken.checkpoint();
+				}
+				char ch = text.charAt(i);
+				offset += ch < 128 ? 0 : ch < 2048 || Character.isSurrogate(ch) ? 1 : 2;
+			}
+		}
+		if (record == null) {
+			return matchPrefix(address, size, utf8, offset);
+		}
+		int length = record.lexicalByteLength();
+		int needed = utf8.length - offset;
+		boolean matched = needed <= length;
+		for (int i = 0; matched && i < needed;) {
+			NativeCancellationToken.checkpoint();
+			int n = Math.min(needed - i, Math.min(scratch.length, LmdbNativeStringMatcher.CHUNK_BYTES));
+			record.copyLexical(i, scratch, 0, n);
+			matched = Arrays.equals(utf8, offset + i, offset + i + n, scratch, 0, n);
+			i += n;
+		}
+		if ((!matched || needed != length) && LENGTH.scan(0, length, record, scratch) < 0) {
+			return -1;
+		}
+		return matched ? 1 : 0;
+	}
+
 	int scanIri(String namespace, long address, int size, ValueStoreRecordVisitor.Record record, byte[] scratch) {
+		if (startsText != null) {
+			return iriPrefix(namespace, startsText, startsBytes, address, size, record, scratch);
+		}
 		Sink sink = sink();
 		for (int i = 0; i < namespace.length();) {
 			if ((i & 1023) == 0) {
@@ -230,7 +296,7 @@ final class NativeLexicalOps {
 			sink.accept(point);
 			i += Character.charCount(point);
 		}
-		return scanUnicode(address, size, record, scratch, 0L, sink);
+		return scanUnicode(address, record == null ? size : record.lexicalByteLength(), record, scratch, 0L, sink);
 	}
 
 	private int scanAscii(long address, int size) {

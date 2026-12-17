@@ -39,6 +39,18 @@ public final class LmdbNativePageProof {
 	private LmdbNativePageProof() {
 	}
 
+	/** STR is defined for IRIs and raises a filter error for blank nodes. Exclude literal and triple roots. */
+	public static boolean iriPrefixRoots(AdjacencyPageCursor page) {
+		int mask = possibleTermKinds(page, TermKindColumn.ROW);
+		int resources = (1 << ValueIds.TERM_KIND_IRI) | (1 << ValueIds.TERM_KIND_BNODE);
+		if (mask != 0 && (mask & ~resources) == 0) {
+			return true;
+		}
+		long iris = page.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_IRI);
+		long blanks = page.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_BNODE);
+		return iris >= 0 && blanks >= 0 && page.quadCount() > 0 && iris == page.quadCount() - blanks;
+	}
+
 	/**
 	 * Returns the possible RDF term kinds for the selected column of the currently positioned page.
 	 *

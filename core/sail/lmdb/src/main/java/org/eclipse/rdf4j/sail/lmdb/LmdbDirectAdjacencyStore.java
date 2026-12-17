@@ -1359,8 +1359,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			LmdbInMemoryAdjacencyIndex index;
 			long baseRevision;
 			try {
-				try (LmdbAdjacencyBuildTxnFamily sourceFamily = new LmdbAdjacencyBuildTxnFamily(tripleStore,
-						options.buildThreads())) {
+				// Prevent retirement and reuse before pinning the triple snapshot.
+				try (ValueStore.LexicalBuildSnapshot lexical = valueStore == null
+						|| LmdbLexicalBuildCoordinator.workerLimit() == 0
+								? null
+								: valueStore.tryLexicalBuildSnapshot();
+						LmdbAdjacencyBuildTxnFamily sourceFamily = new LmdbAdjacencyBuildTxnFamily(tripleStore,
+								options.buildThreads())) {
 					baseRevision = sourceFamily.snapshotRevision();
 					hold.narrowTo(baseRevision);
 					// Resolve selected predicates only after pinning: a dictionary ID always commits before the
@@ -1373,7 +1378,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					index = LmdbPagedCsfBaseBuilder.build(sourceFamily, coverage, account, baseArenaRegionBytes,
 							workspaceRegionBytes, options.buildThreads(), metrics, nodePredicateOptions(),
 							valueStore == null ? ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE
-									: valueStore::literalDatatypeIds);
+									: valueStore::literalDatatypeIds,
+							lexical);
 				}
 			} catch (Exception | Error failure) {
 				awaitStartupBuild = false;

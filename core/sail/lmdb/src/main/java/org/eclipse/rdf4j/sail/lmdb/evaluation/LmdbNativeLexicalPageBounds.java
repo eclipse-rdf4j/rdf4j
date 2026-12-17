@@ -91,6 +91,42 @@ final class LmdbNativeLexicalPageBounds {
 		return value;
 	}
 
+	// A cached total is usable only for a complete, unrestricted domain. Filtered, partial and disjoint
+	// worker domains may still reduce individual pages via the shared kernel page program.
+	static BigInteger lengthSum(ExtensionPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+		if (aggregates.length != 1 || aggregates[0].kind != AggKind.SUM || aggregates[0].distinct
+				|| aggregates[0].resultDemand != NativeAggregateResultDemand.FULL_VALUE
+				|| input.copies.length != 1 || input.copies[0].targetSlot != aggregates[0].slot
+				|| !(input.arg instanceof PatternPlan pattern) || !LmdbNativeValueRunExtrema.unrestricted(pattern)
+				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		var binding = new LmdbNativeKernelBindings.BindHook(input.copies[0], new int[] { pattern.o.slot });
+		var recipe = binding.lexicalInteger();
+		if (!binding.registerInput || recipe == null || recipe.operation() != NativeLexicalOps.LENGTH
+				|| recipe.slot() != pattern.o.slot || binding.scalarPlan().dependencyMask() != (1L << recipe.slot())) {
+			return null;
+		}
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
+			if (memory == null) {
+				return null;
+			}
+			row.cancellation.check();
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var view = probe.adjacency(pattern.p.constant, false)) {
+				if (!LmdbNativeDistinctRootCount.eligible(view)) {
+					return null;
+				}
+				long total = view.lexicalLengthSum(-1);
+				if (total < 0) {
+					return null;
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLengthPagesActual", view.pageCount());
+				return BigInteger.valueOf(total);
+			}
+		}
+	}
+
 	static BigInteger count(FilterPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
 		if (aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT || aggregates[0].distinct
 				|| !(input.arg instanceof PatternPlan pattern) || !LmdbNativeValueRunExtrema.unrestricted(pattern)
@@ -102,8 +138,10 @@ final class LmdbNativeLexicalPageBounds {
 				&& (count.slot < 0 || count.slot != pattern.o.slot && count.slot != pattern.s.slot)) {
 			return null;
 		}
-		var predicate = LmdbNativePagePredicate.compile(input.filter, pattern.o.slot);
-		if (predicate == null || row.pageProgram != null) {
+		boolean bySubject = pattern.s.hasSlot() && input.filterMask == (1L << pattern.s.slot);
+		int slot = bySubject ? pattern.s.slot : pattern.o.slot;
+		var predicate = LmdbNativePagePredicate.compile(input.filter, slot);
+		if (predicate == null || bySubject && predicate.iriPrefix() == null || row.pageProgram != null) {
 			return null;
 		}
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
@@ -111,7 +149,7 @@ final class LmdbNativeLexicalPageBounds {
 				return null;
 			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
-					var view = probe.adjacency(pattern.p.constant, false)) {
+					var view = probe.adjacency(pattern.p.constant, bySubject)) {
 				if (!LmdbNativeDistinctRootCount.eligible(view) || !worthReducing(view, predicate)) {
 					return null;
 				}
@@ -123,6 +161,14 @@ final class LmdbNativeLexicalPageBounds {
 					long ordinal = 0, total = 0;
 					while (pages.advance()) {
 						row.cancellation.check();
+						long matched = program.mixedIriWeight(ordinal);
+						if (matched >= 0) {
+							input.filter.recordPageOutcome(true, matched);
+							input.filter.recordPageOutcome(false, pages.quadCount() - matched);
+							total = Math.addExact(total, matched);
+							ordinal++;
+							continue;
+						}
 						int decision = program.decision(ordinal++, pages);
 						if (decision != 0) {
 							input.filter.recordPageOutcome(decision > 0, pages.quadCount());
@@ -136,7 +182,10 @@ final class LmdbNativeLexicalPageBounds {
 							long weight = pages.rowQuadCount(i);
 							int mark = row.mark();
 							try {
-								if (row.bind(pattern.o.slot, pages.rowAt(i)) && input.filter.acceptRun(row, weight)) {
+								long key = pages.rowAt(i);
+								boolean accepted = row.bind(slot, key) && input.filter.acceptRun(row, weight);
+								program.observeFilter(key, accepted);
+								if (accepted) {
 									total = Math.addExact(total, weight);
 								}
 							} finally {
@@ -162,14 +211,32 @@ final class LmdbNativeLexicalPageBounds {
 			return false;
 		}
 		long n = view.pageCount();
+		if (predicate.iriPrefix() != null && view.hasIriPrefix(predicate.iriPrefix())) {
+			int sample = (int) Math.min(16, n);
+			int hits = 0;
+			for (int i = 0; i < sample; i++) {
+				long page = n / sample * i + n % sample * i / sample;
+				if (view.iriPrefixDecision(page, predicate.iriPrefix()) != 0
+						|| view.iriPrefixWeight(page, predicate.iriPrefix()) >= 0) {
+					hits++;
+				}
+			}
+			if (hits > 0 && hits * 4 >= sample * 3) {
+				return true;
+			}
+		}
 		if (n <= 4) {
 			return LmdbNativePagePredicate.hasBounds(view);
+		}
+		long covered = view.lexicalPageCount();
+		if (covered >= 0 && covered < n - n / 4) {
+			return false;
 		}
 		int samples = (int) Math.min(16, n);
 		int resolved = 0;
 		long[] bounds = new long[5];
 		for (int i = 0; i < samples; i++) {
-			if (predicate.decide(view, n / samples * i, null, bounds) != 0) {
+			if (predicate.decide(view, n / samples * i + n % samples * i / samples, null, bounds) != 0) {
 				resolved++;
 			}
 		}

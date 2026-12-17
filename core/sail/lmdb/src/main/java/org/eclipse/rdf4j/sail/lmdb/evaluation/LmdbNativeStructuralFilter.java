@@ -12,7 +12,6 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.Arrays;
-import java.util.function.LongPredicate;
 
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Regex;
@@ -23,6 +22,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExpressionCompiler.StoredString;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /** A pure, single-slot restriction. Only the immutable recipe can cross a worker boundary. */
@@ -133,7 +133,16 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		return new Bound(scratch, exact, context.codec());
 	}
 
-	final class Bound implements LongPredicate, AutoCloseable {
+	final class Bound implements StructuralCountCursor.IriPrefixFilter, AutoCloseable {
+		@Override
+		public String iriPrefix() {
+			if (!lexical()) {
+				return null;
+			}
+			var predicate = LmdbNativePagePredicate.compile(plan.expression(), plan.frozenSlotResolver(), slot);
+			return predicate == null ? null : predicate.iriPrefix();
+		}
+
 		private final RowState scratch;
 		private final LmdbNativeCompiledBoolean exact;
 		// Store IDs are nonzero. Evict on collision and never retain a dictionary record or decoded string.

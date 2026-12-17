@@ -13,7 +13,15 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,7 +34,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 class LmdbPagedCsfParallelBaseBuilderTest {
 
@@ -70,9 +87,198 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		}
 	}
 
+	@Test
+	void lexicalContinuationWeightsFollowPhysicalPagesInBothPlanes(@TempDir File directory) throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(false);
+		var store = new ValueStore(directory, StoreProperties.forDictionary(directory), config, false, null,
+				LmdbStoreFormat.forNewStore(config), false);
+		try {
+			store.startTransaction(true);
+			long[] rows = { store.storeValue(store.createLiteral("Z")), store.storeValue(store.createLiteral("Alpha")),
+					store.storeValue(store.createLiteral("Moon")) };
+			store.commit();
+			for (int workers : new int[] { 1, 4 }) {
+				var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+				try (var lease = store.tryLexicalBuildSnapshot();
+						var family = new FragmentedFamily(rows);
+						var index = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+								1L << 20, 1L << 16, workers, null, LmdbNodePredicateOptions.ALL_PLANES,
+								ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE, lease)) {
+					for (int plane : new int[] { 1, 3 }) {
+						var domain = index.keyDomain(0, plane);
+						long pages = domain.pageCount();
+						assertThat(pages).isGreaterThan(1);
+						assertThat(index.lexicalLengthSum(0, plane, pages, -1)).isEqualTo(1 + 3 * 5 + 4);
+						var cursor = domain.pageCursor();
+						long page = 0;
+						while (cursor.advance()) {
+							long expected = 0;
+							for (int i = 0; i < cursor.roots(); i++) {
+								long root = cursor.rootAt(i);
+								expected += cursor.rootQuadCount(i) * (root == rows[0] ? 1 : root == rows[1] ? 5 : 4);
+							}
+							assertThat(index.lexicalLengthSum(0, plane, pages, page++)).isEqualTo(expected);
+						}
+					}
+				}
+				assertThat(account.totalChargedBytes()).isZero();
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	void optionalReadersDeclineOrFailWithoutLeakingFragments() throws Exception {
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var family = new FragmentedFamily();
+				var index = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+						1L << 20, 1L << 16, 4, null, LmdbNodePredicateOptions.ALL_PLANES,
+						ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE, snapshot)) {
+			assertThat(index.nodePredicateIndexOrNull()).isNotNull();
+			assertThat(index.lexicalBytes()).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		when(snapshot.openWorker(any())).thenThrow(new IllegalStateException("reader fault"));
+		try (var family = new FragmentedFamily()) {
+			assertThatThrownBy(() -> LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+					1L << 20, 1L << 16, 4, null, LmdbNodePredicateOptions.ALL_PLANES,
+					ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE, snapshot))
+							.isInstanceOf(IllegalStateException.class)
+							.hasMessage("reader fault");
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void projectionAndBaseReclaimProvisionalReservations() {
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		long capacity = 8L << 20;
+		var account = new LmdbAdjacencyMemoryAccount(capacity);
+		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 4, 8, 1, 0)) {
+			assertThat(account.availableBytes()).isLessThan(capacity);
+			coordinator.beforeProjectionReservation(capacity);
+			assertThat(account.availableBytes()).isEqualTo(capacity);
+		}
+		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 4, 8, 1, 0);
+				var charge = coordinator.protect(LmdbAdjacencyCsfMemoryBudget.incremental(account))
+						.reserve(capacity, 0)) {
+			assertThat(account.availableBytes()).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void pressureDuringAChunkPublishesOnlyCompletedPages() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		var worker = mock(LmdbLexicalAccumulator.class);
+		var fragment = mock(ImmutablePagedQuadCsfIndex.class);
+		var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		when(fragment.predicateCount()).thenReturn(1);
+		when(fragment.pageCount()).thenReturn(2);
+		when(fragment.keyDomain(0, plane)).thenReturn(domain);
+		when(domain.pageCount()).thenReturn(2L);
+		when(domain.pageCursor(0, 2)).thenReturn(cursor);
+		when(cursor.advance()).thenReturn(true, true, false);
+		when(cursor.quads()).thenReturn(1L);
+		when(cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL)).thenReturn(1L);
+		when(cursor.roots()).thenReturn(1);
+		when(cursor.rootAt(0)).thenReturn(100L, 200L);
+		when(cursor.rootQuadCount(0)).thenReturn(1L);
+		when(snapshot.openWorker(any())).thenReturn(worker);
+		when(worker.accept(100, 1)).thenReturn(true);
+		doAnswer(call -> {
+			long[] words = call.getArgument(0);
+			words[0] = words[1] = 100;
+			return null;
+		}).when(worker).write(any(), eq(0));
+		var started = new CountDownLatch(1);
+		var resume = new CountDownLatch(1);
+		var pressure = new AtomicBoolean();
+		when(worker.accept(200, 1)).thenAnswer(call -> {
+			started.countDown();
+			assertThat(resume.await(10, TimeUnit.SECONDS)).isTrue();
+			pressure.set(true);
+			return false;
+		});
+		when(worker.unavailable()).thenAnswer(call -> pressure.get());
+		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 2, 2, 1, System.nanoTime())) {
+			coordinator.completed(1, plane, fragment, 0, System.nanoTime(), 0, 2, 2, 2, PREDICATE, PREDICATE);
+			coordinator.workerFinished();
+			try {
+				assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+				// The mandatory worker can finish and the projection can reserve while page two is outstanding.
+				coordinator.workerFinished();
+				coordinator.beforeProjectionReservation(1024);
+				verify(fragment, never()).close();
+			} finally {
+				resume.countDown();
+			}
+			coordinator.finish();
+			verify(worker).close();
+			coordinator.install(base, new long[] { PREDICATE });
+			verify(base).installLexicalPage(eq(PREDICATE), eq(plane), eq(0L), any(), eq(0));
+			verify(base, never()).installLexicalPage(eq(PREDICATE), eq(plane), eq(1L), any(), eq(6));
+		}
+		verify(fragment).retain();
+		verify(fragment).close();
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void inactivePlanesHaveZeroStartAndEndTimes() {
+		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
+		var previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		events.start();
+		logger.addAppender(events);
+		logger.setLevel(Level.DEBUG);
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var coordinator = new LmdbLexicalBuildCoordinator(mock(ValueStore.LexicalBuildSnapshot.class),
+				account, 1, 0, 0, System.nanoTime())) {
+			coordinator.install(mock(LmdbInMemoryAdjacencyIndex.class), new long[0]);
+			assertThat(events.list.stream()
+					.map(ILoggingEvent::getFormattedMessage)
+					.filter(message -> message.startsWith("Adjacency plane:")))
+							.hasSize(4)
+							.allSatisfy(message -> assertThat(message).contains("startMillis=0 endMillis=0"));
+		} finally {
+			logger.setLevel(previous);
+			logger.detachAppender(events);
+			events.stop();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void controllerRespectsCapacityAndHysteresis() {
+		var controller = new LmdbLexicalBuildCoordinator.Controller();
+		long tick = 400_000_000;
+		assertThat(controller.target(tick, 0, 4, Long.MAX_VALUE)).isOne();
+		assertThat(controller.target(2 * tick, 100, 4, Long.MAX_VALUE)).isEqualTo(2);
+		assertThat(controller.target(3 * tick, 300, 4, Long.MAX_VALUE)).isEqualTo(3);
+		assertThat(controller.target(4 * tick, 400, 4, Long.MAX_VALUE)).isEqualTo(3);
+		assertThat(controller.target(5 * tick, 420, 4, Long.MAX_VALUE)).isEqualTo(2);
+		assertThat(controller.target(6 * tick, 500, 4, 0)).isOne();
+	}
+
 	private static final class FragmentedFamily implements AdjacencySourceFamily {
-		private final FragmentedScanner[] scanners = { new FragmentedScanner(), new FragmentedScanner(),
-				new FragmentedScanner(), new FragmentedScanner() };
+		private final FragmentedScanner[] scanners = new FragmentedScanner[4];
+
+		FragmentedFamily() {
+			this(new long[] { FragmentedScanner.ROW - 128, FragmentedScanner.ROW, FragmentedScanner.ROW + 128 });
+		}
+
+		FragmentedFamily(long[] rows) {
+			for (int i = 0; i < scanners.length; i++) {
+				scanners[i] = new FragmentedScanner(rows);
+			}
+		}
 
 		@Override
 		public AdjacencySourceScanner primary() {
@@ -107,6 +313,12 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		private static final long ROW = 2_932_299_266L;
 		private static final long CONTEXT = ValueIds.createId(ValueIds.T_URI, 5);
 
+		private final long[] rows;
+
+		FragmentedScanner(long[] rows) {
+			this.rows = rows;
+		}
+
 		@Override
 		public void scanPredicates(PredicateConsumer consumer) {
 			consumer.predicate(PREDICATE);
@@ -123,20 +335,20 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			String fields = (plane & 1) == 0 ? "spoc" : "posc";
 			byte[] boundary = { 1 };
 			return new ScanRange[] { ScanRange.ordinary(new LmdbKeyRange(null, boundary, fields)),
-					new ScanRange(new LmdbKeyRange(boundary, null, fields), true, PREDICATE, ROW) };
+					new ScanRange(new LmdbKeyRange(boundary, null, fields), true, PREDICATE, rows[1]) };
 		}
 
 		@Override
 		public void scanRange(int plane, LmdbAdjacencyCoverage coverage, ScanRange range, GroupConsumer consumer) {
 			if (range.startsWithContinuation()) {
-				consumer.begin(ROW, PREDICATE, plane);
+				consumer.begin(rows[1], PREDICATE, plane);
 				consumer.pair(OBJECT, CONTEXT);
 				consumer.pair(OBJECT + 128, 0);
 				consumer.end();
-				emit(ROW + 128, plane, consumer);
+				emit(rows[2], plane, consumer);
 			} else {
-				emit(ROW - 128, plane, consumer);
-				emit(ROW, plane, consumer);
+				emit(rows[0], plane, consumer);
+				emit(rows[1], plane, consumer);
 			}
 		}
 

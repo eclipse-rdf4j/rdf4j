@@ -18,6 +18,7 @@ import java.io.File;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -30,6 +31,223 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValueRunAggregateTest {
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void orderedTopKSkipsLexicallyWorsePages(boolean generated, @TempDir File dir) {
+		String key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY;
+		String previous = System.setProperty(key, Boolean.toString(generated));
+		String interpreter = System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY,
+				Boolean.toString(!generated));
+		String workers = "rdf4j.lmdb.adjacency.lexicalWorkers";
+		String previousWorkers = System.setProperty(workers, "2");
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI("urn:label");
+			var graph = vf.createIRI("urn:graph");
+			connection.begin();
+			for (int i = 10000; i < 16000; i++) {
+				var subject = vf.createIRI("urn:s:" + i);
+				var label = vf.createLiteral("shared-prefix-🌲-" + i);
+				connection.add(subject, predicate, label);
+				connection.add(subject, predicate, label, graph);
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String direction : new String[] { "ASC", "DESC" }) {
+				String query = "SELECT ?s ?o WHERE { ?s <urn:label> ?o } ORDER BY " + direction
+						+ "(?o) ?s OFFSET 3 LIMIT 7";
+				try (var rows = connection.prepareTupleQuery(query).evaluate()) {
+					for (int n = 3; n < 10; n++) {
+						int expected = direction.equals("ASC") ? 10000 + n / 2 : 15999 - n / 2;
+						var bindings = rows.next();
+						assertThat(bindings.getValue("o").stringValue()).isEqualTo("shared-prefix-🌲-" + expected);
+						assertThat(bindings.getValue("s").stringValue()).isEqualTo("urn:s:" + expected);
+					}
+					assertThat(rows.hasNext()).isFalse();
+				}
+				assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.containsPattern("lexicalTopKPagesSkippedActual=[1-9]");
+			}
+			String distinct = "SELECT DISTINCT ?o WHERE { ?s <urn:label> ?o } ORDER BY DESC(?o) OFFSET 1 LIMIT 4";
+			try (var rows = connection.prepareTupleQuery(distinct).evaluate()) {
+				for (int n = 15998; n >= 15995; n--) {
+					assertThat(rows.next().getValue("o").stringValue()).isEqualTo("shared-prefix-🌲-" + n);
+				}
+				assertThat(rows.hasNext()).isFalse();
+			}
+			// More rows than one physical page. Only a full heap may establish the cutoff.
+			String deep = "SELECT ?s WHERE { ?s <urn:label> ?o } ORDER BY ?o OFFSET 3000 LIMIT 2";
+			try (var rows = connection.prepareTupleQuery(deep).evaluate()) {
+				for (int i = 0; i < 2; i++) {
+					assertThat(rows.next().getValue("s").stringValue()).isEqualTo("urn:s:11500");
+				}
+				assertThat(rows.hasNext()).isFalse();
+			}
+			assertThat(connection.prepareTupleQuery(deep).explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalTopKPagesSkippedActual=[1-9]");
+			// A new best value and a mixed domain must never reuse a previous base's cutoff.
+			connection.add(vf.createIRI("urn:first"), predicate, vf.createLiteral("A"));
+			String first = "SELECT ?s WHERE { ?s <urn:label> ?o } ORDER BY ?o LIMIT 1";
+			try (var rows = connection.prepareTupleQuery(first).evaluate()) {
+				assertThat(rows.next().getValue("s").stringValue()).isEqualTo("urn:first");
+			}
+			connection.add(vf.createIRI("urn:language"), predicate, vf.createLiteral("Zebra", "fr"));
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			// Language-tagged pages require RDF term ordering even when their labels lie outside the cutoff.
+			for (String order : new String[] { "ASC", "DESC" }) {
+				String all = "SELECT ?o WHERE { ?s <urn:label> ?o } ORDER BY " + order + "(?o)";
+				String bounded = all + " LIMIT 12";
+				try (var expected = connection.prepareTupleQuery(all).evaluate();
+						var actual = connection.prepareTupleQuery(bounded).evaluate()) {
+					for (int n = 0; n < 12; n++) {
+						assertThat(actual.next()).isEqualTo(expected.next());
+					}
+					assertThat(actual.hasNext()).isFalse();
+				}
+				assertThat(connection.prepareTupleQuery(bounded).explain(Explanation.Level.Telemetry).toString())
+						.containsPattern("lexicalTopKPagesSkippedActual=[1-9]");
+			}
+			connection.add(vf.createIRI("urn:number"), predicate, vf.createLiteral(5));
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			assertThat(connection.prepareTupleQuery(first).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("lexicalTopKPagesSkippedActual");
+		} finally {
+			repository.shutDown();
+			restore(workers, previousWorkers);
+			restore(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, interpreter);
+			restore(key, previous);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void eagerPageMetadataReducesLengthBeforeTheFirstQuery(boolean generated, @TempDir File dir) {
+		String key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY;
+		String previous = System.setProperty(key, Boolean.toString(generated));
+		String workers = "rdf4j.lmdb.adjacency.lexicalWorkers";
+		String previousWorkers = System.setProperty(workers, "2");
+		String threshold = System.setProperty(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, "0");
+		String synchronous = System.setProperty(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true");
+		String interpreter = System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY,
+				Boolean.toString(!generated));
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try {
+			long length = 0;
+			try (var connection = repository.getConnection()) {
+				var vf = connection.getValueFactory();
+				var predicate = vf.createIRI("urn:ex:label");
+				var graph = vf.createIRI("urn:ex:g");
+				var mixed = vf.createIRI("urn:ex:mixed");
+				connection.begin();
+				for (int i = 0; i < 5000; i++) {
+					var subject = vf.createIRI("urn:ex:s" + i);
+					String text = (i % 2 == 0 ? "Common-🌲" : "Zebra-") + i;
+					var label = vf.createLiteral(text);
+					connection.add(subject, predicate, label);
+					connection.add(subject, mixed, label);
+					if (i % 5 == 0) {
+						connection.add(subject, predicate, label, graph);
+						connection.add(subject, mixed, label, graph);
+					}
+					length += text.codePointCount(0, text.length()) * (i % 5 == 0 ? 2 : 1);
+				}
+				connection.add(vf.createIRI("urn:ex:numeric"), mixed, vf.createLiteral(17));
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var connection = repository.getConnection()) {
+				String query = "SELECT (SUM(STRLEN(?o)) AS ?c) WHERE { ?s <urn:ex:label> ?o }";
+				assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.contains("lexicalLengthPagesActual=", "nativeExecutionPath=adjacencyLexicalLength");
+				check(connection, "SUM(STRLEN(?o))", ":label ?o", Long.toString(length), "lexicalLengthPagesActual");
+				String path = generated ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE
+						: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED;
+				var forced = (SailTupleQuery) connection.prepareTupleQuery(query);
+				forced.setForcedLmdbExecutionStrategy(path);
+				try (var result = forced.evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).isEqualTo(Long.toString(length));
+				}
+				assertThat(forced.explain(Explanation.Level.Telemetry).toString())
+						.contains("lexicalLengthPagesActual=", "nativeExecutionPath=" + path);
+				// The numeric value disqualifies its own page only. The remaining string pages still reduce
+				// directly while STR(17) contributes two code points through the ordinary expression.
+				String partial = "SELECT (SUM(STRLEN(STR(?o))) AS ?c) WHERE { ?s <urn:ex:mixed> ?o }";
+				var fallback = (SailTupleQuery) connection.prepareTupleQuery(partial);
+				fallback.setForcedLmdbExecutionStrategy(path);
+				try (var result = fallback.evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).isEqualTo(Long.toString(length + 2));
+				}
+				assertThat(fallback.explain(Explanation.Level.Telemetry).toString())
+						.contains("lexicalLengthPagesActual=", "lexicalPagesAmbiguousActual=");
+				assertThat(connection.prepareTupleQuery(partial).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("nativeExecutionPath=adjacencyLexicalLength");
+				var extrema = "SELECT (MIN(?o) AS ?min) (MAX(?o) AS ?max) WHERE { ?s <urn:ex:label> ?o }";
+				assertThat(connection.prepareTupleQuery(extrema).explain(Explanation.Level.Telemetry).toString())
+						.contains("adjacencyLexicalExtremaHitsActual=");
+				check(connection, "MIN(?o)", ":label ?o", "Common-🌲0", "adjacencyLexicalExtremaHitsActual");
+				check(connection, "MAX(?o)", ":label ?o", "Zebra-999", "adjacencyLexicalExtremaHitsActual");
+				// A is outside the range of all pages, while N lies between the alternating C and Z labels.
+				check(connection, "COUNT(*)", ":label ?o FILTER REGEX(?o, '^Absent')", "0", "lexicalCountPagesActual");
+				try (var result = connection.prepareTupleQuery("""
+						SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:ex:label> ?o FILTER REGEX(?o, '^Never') }
+						""").evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).isEqualTo("0");
+				}
+				connection.begin();
+				connection.prepareUpdate("INSERT DATA { <urn:ex:x> <urn:ex:label> 'extra' }").execute();
+				try (var result = connection.prepareTupleQuery(query).evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).isEqualTo(Long.toString(length + 5));
+				}
+				assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("nativeExecutionPath=adjacencyLexicalLength", "lexicalLengthPagesActual=");
+				connection.rollback();
+				connection.begin();
+				connection.prepareUpdate("""
+						PREFIX : <urn:ex:>
+						DELETE DATA {
+							:s0 :label "Common-🌲0" .
+							GRAPH :g { :s0 :label "Common-🌲0" }
+						}
+						""").execute();
+				assertThat(connection.prepareTupleQuery(extrema).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("adjacencyLexicalExtremaHitsActual=");
+				connection.commit();
+				try (var result = connection.prepareTupleQuery(extrema).evaluate()) {
+					var row = result.next();
+					assertThat(row.getValue("min").stringValue()).isEqualTo("Common-🌲10");
+					assertThat(row.getValue("max").stringValue()).isEqualTo("Zebra-999");
+				}
+				try (var result = connection.prepareTupleQuery(query).evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).isEqualTo(Long.toString(length - 18));
+				}
+			}
+		} finally {
+			repository.shutDown();
+			restore(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, threshold);
+			restore(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, synchronous);
+			restore(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, interpreter);
+			restore(workers, previousWorkers);
+			restore(key, previous);
+		}
+	}
+
+	private static void restore(String key, String previous) {
+		if (previous == null) {
+			System.clearProperty(key);
+		} else {
+			System.setProperty(key, previous);
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	void learnedPagesProvePrefixCounts(boolean generated, @TempDir File dir) {
