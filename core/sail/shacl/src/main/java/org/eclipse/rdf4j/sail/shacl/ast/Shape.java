@@ -825,7 +825,9 @@ abstract public class Shape implements ConstraintComponent, Identifiable {
 					} else {
 						Shape shape = s.shallowClone();
 						shape.target.add(target);
-						shape.constraintComponents.add(constraintComponent);
+						// The target chain and the validation report settings are stored in the constraint component,
+						// so every split shape needs its own copy, otherwise the last target would be used for all.
+						shape.constraintComponents.add(constraintComponent.deepClone());
 						temp.add(shape);
 
 					}

@@ -67,15 +67,9 @@ public class W3cRepositoryComplianceTest extends AbstractW3cComplianceTest {
 
 	private static final Set<String> TESTS_FAILING_DUE_TO_DEVIATING_VALIDATION_RESULTS = Set.of(
 			"/core/misc/severity-002.ttl",
-			"/core/node/class-002.ttl",
-			"/core/node/datatype-001.ttl",
 			"/core/node/hasValue-001.ttl",
 			"/core/node/maxExclusive-001.ttl",
-			"/core/node/maxInclusive-001.ttl",
-			"/core/node/maxLength-001.ttl",
 			"/core/node/minExclusive-001.ttl",
-			"/core/node/minLength-001.ttl",
-			"/core/node/pattern-001.ttl",
 			"/core/path/path-complex-002.ttl",
 			"/core/path/path-strange-001.ttl",
 			"/core/path/path-strange-002.ttl"
