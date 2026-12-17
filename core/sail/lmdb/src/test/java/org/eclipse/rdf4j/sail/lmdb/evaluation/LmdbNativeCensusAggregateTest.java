@@ -165,6 +165,40 @@ class LmdbNativeCensusAggregateTest {
 	}
 
 	@Test
+	void mixedRootKindsUseBulkMultiplicities() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			connection.clear();
+			var p = vf.createIRI(EX + "mixed");
+			// Unequal populations keep the change of ID tag inside a page, away from even shard boundaries.
+			for (int i = 0; i < 513; i++) {
+				var subject = i % 7 == 0 ? vf.createBNode("b" + i) : vf.createIRI(EX + i);
+				connection.add(subject, p, vf.createLiteral(i));
+				if (i % 3 == 0) {
+					connection.add(subject, p, vf.createLiteral(-i - 1));
+				}
+				if (i % 5 == 0) {
+					connection.add(subject, p, vf.createIRI(EX + "object" + i));
+				}
+			}
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		String query = "SELECT (COUNT(?s) AS ?n) WHERE { ?s ?p ?o FILTER(isBlank(?s)) }";
+		assertParity(query, LmdbNativeCensusAggregate.PATH);
+		assertThat(telemetry(query, LmdbNativeCensusAggregate.PATH)).containsPattern("rootKindBatches=[1-9]")
+				.contains("neighbor:0,context:0");
+		String both = "SELECT ?p (COUNT(*) AS ?n) (SUM(IF(isBlank(?s), 3, -1)) AS ?sum) "
+				+ "WHERE { ?s ?p ?o FILTER(isIRI(?o) || isBlank(?s)) } GROUP BY ?p";
+		assertParity(both, LmdbNativeCensusAggregate.PATH);
+		assertThat(telemetry(both, LmdbNativeCensusAggregate.PATH)).containsPattern("neighborKindPages=[1-9]");
+		String distinct = query.replace("COUNT(?s)", "COUNT(DISTINCT ?s)");
+		assertParity(distinct, LmdbNativeCensusAggregate.PATH);
+		assertThat(telemetry(distinct, LmdbNativeCensusAggregate.PATH)).doesNotContain("rootKindBatches=");
+	}
+
+	@Test
 	void globalCensusUsesExactStructuralReductionInEveryMode() {
 		System.setProperty(NATIVE, "false");
 		List<BindingSet> expected = rows(CENSUS);

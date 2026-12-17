@@ -114,6 +114,24 @@ class LmdbNativeStringExtremaTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void decisiveUnicodeLosersDoNotDecodeTheirTails(boolean overlay) throws Exception {
+		try (ObservedStore store = openStore("unicode-prefix-" + overlay)) {
+			long[] ids = store.insert(List.of(VF.createLiteral("a minimum"), VF.createLiteral("龍 maximum"),
+					VF.createLiteral("Å" + "long tail ".repeat(2048))));
+			store.useOverlay(overlay);
+			store.measureWorkFor(ids[2]);
+			try (Extrema evaluation = new Extrema(store)) {
+				assertFalse(evaluation.hooks.replacesWinner(ids[2], ids[0], true, POSITION));
+				assertFalse(evaluation.hooks.replacesWinner(ids[2], ids[1], false, POSITION));
+				assertEquals(2, store.reads(ids[2]), "losers stay undecoded and uncached");
+				assertEquals(0, store.overlayLengthReads);
+				assertEquals(0, store.overlayCopiedBytes);
+			}
+		}
+	}
+
 	@Test
 	void reusesTheIncumbentAfterTheSharedCodecEntryIsEvicted() throws Exception {
 		try (ObservedStore store = openStore("incumbent-cache")) {

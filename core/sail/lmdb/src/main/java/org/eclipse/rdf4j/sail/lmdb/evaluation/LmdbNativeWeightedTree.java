@@ -27,6 +27,19 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.WeightedTreeKernel;
  * absent grandchild cannot accidentally produce a null extension for every intermediate row.
  */
 record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinct) implements WeightedTreeKernel {
+	int mandatoryRoots() {
+		int mask = 0;
+		for (var factor : factors) {
+			if (factor.mode == Mode.EDGE) {
+				mask |= 1 << factor.edge;
+				if (factor.pair >= 0) {
+					mask |= 1 << factor.pair;
+				}
+			}
+		}
+		return mask;
+	}
+
 	private enum Mode {
 		EDGE,
 		OPTIONAL,
@@ -88,7 +101,7 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 	private static final class Builder {
 		private final RowState row;
 		private final List<Leaf> leaves = new ArrayList<>();
-		private int remaining = 16;
+		private int remaining = LmdbNativeStructuralPlan.MAX_LEAF_OCCURRENCES;
 		private int ordered;
 		private int driver = -1;
 		private long driverKeys;
@@ -142,7 +155,9 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 							edges++;
 						}
 					}
-					if (edges > mostEdges || edges == mostEdges && score > best) {
+					// Wide trees benefit from proving a small shared domain empty before expanding any edges.
+					if (edges > mostEdges
+							|| edges == mostEdges && (patterns.size() > 16 ? score < best : score > best)) {
 						mostEdges = edges;
 						best = score;
 						roots = bit;

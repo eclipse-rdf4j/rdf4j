@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -58,6 +59,19 @@ class LmdbNativeLexicalSumTest {
 				new ValueConstant(VF.createLiteral("a")));
 		assertSum(directory, new FunctionCall(XSD.INTEGER.stringValue(), starts), Input.INLINE, 2,
 				"apple", "pear", "apple");
+	}
+
+	@Test
+	void generatedAndInterpretedSumsUseAnchoredPredicates(@TempDir File directory) throws Exception {
+		var starts = new FunctionCall(FN.STARTS_WITH.stringValue(), Var.of("value"),
+				new ValueConstant(VF.createLiteral("Com")));
+		assertSum(directory, new FunctionCall(XSD.INTEGER.stringValue(), starts), Input.STORED, 2,
+				"Computer", "Com", "company", "Not Computer", "Co");
+		var regex = new Regex(Var.of("value"), new ValueConstant(VF.createLiteral("^C.m")), null);
+		for (Input input : List.of(Input.STORED, Input.INLINE)) {
+			assertSum(directory, new FunctionCall(XSD.INTEGER.stringValue(), regex.clone()), input, 2,
+					"Com", "C😀m", "C\nm", "XCom", "C");
+		}
 	}
 
 	@Test

@@ -199,6 +199,66 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		}
 	}
 
+	// A bounded proof before cost enumeration avoids planning every alternative for an impossible wide join.
+	// A preview or forced strategy must still see its ordinary proposals.
+	boolean provesEmpty(RowState row) throws IOException {
+		if (partitionKeys > 256 || leaves.size() < 2) {
+			return false;
+		}
+		row.cancellation.check();
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(81920L)) {
+			if (memory == null || !emptyIntersection(row)) {
+				return false;
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "structuralCountEmptyDomainsActual", 1L);
+			return true;
+		}
+	}
+
+	// Probe only mandatory root inputs. A missing key disproves a match even with filters, graph constraints
+	// or a second shared variable. A surviving key proves nothing, so the full kernel still checks it.
+	private boolean emptyIntersection(RowState row) throws IOException {
+		int required = program instanceof LmdbNativeWeightedTree tree ? tree.mandatoryRoots()
+				: LmdbNativeStructuralKernel.mandatory(((LmdbNativeStructuralKernel) program).expression());
+		if ((required & (1 << partition)) == 0 || Integer.bitCount(required) < 2) {
+			return false;
+		}
+		var driver = leaves.get(partition);
+		try (var probe = row.source.newProbe(row.cursorCancellation());
+				var keys = probe.adjacency(driver.predicate(), driver.bySubject())) {
+			if (!LmdbNativeDistinctRootCount.eligible(keys) || keys.keyCount() != partitionKeys) {
+				return false;
+			}
+			int remaining = (int) partitionKeys;
+			long[] candidates = new long[remaining];
+			for (int i = 0; i < remaining; i++) {
+				candidates[i] = keys.keyAt(i);
+			}
+			for (int mask = required & ~(1 << partition); mask != 0; mask &= mask - 1) {
+				row.cancellation.check();
+				var leaf = leaves.get(Integer.numberOfTrailingZeros(mask));
+				try (var other = probe.adjacency(leaf.predicate(), leaf.bySubject())) {
+					if (!LmdbNativeDistinctRootCount.eligible(other)) {
+						return false;
+					}
+					int kept = 0;
+					for (int i = 0; i < remaining; i++) {
+						long key = candidates[i];
+						long at = other.lowerBoundKeyOrdinal(key);
+						if (at < other.keyCount() && other.keyAt(at) == key) {
+							candidates[kept++] = key;
+						}
+					}
+					if (kept == 0) {
+						return true;
+					}
+					remaining = kept;
+				}
+			}
+		}
+		return false;
+	}
+
 	private long[] cuts(RowState row, int workers) throws IOException {
 		var leaf = leaves.get(partition);
 		var probe = row.source.newProbe(row.cursorCancellation());

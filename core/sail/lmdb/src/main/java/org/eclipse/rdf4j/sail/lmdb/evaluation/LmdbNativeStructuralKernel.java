@@ -163,9 +163,9 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 	@Override
 	public BigInteger count(StructuralCountCursor[] cursors, Function<long[], BigInteger> overflow,
 			GroupConsumer groups) {
-		int[] code = new int[32];
+		int[] code = new int[2 * LmdbNativeStructuralPlan.MAX_LEAF_OCCURRENCES - 1];
 		int length = emit(expression, code, 0);
-		long[] stack = new long[32];
+		long[] stack = new long[LmdbNativeStructuralPlan.MAX_LEAF_OCCURRENCES];
 		long[] degrees = new long[inputs];
 		boolean simpleStar = star();
 		int aligned = alignedWeights(expression);
@@ -175,8 +175,9 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		StructuralCountCursor driving = driver < 0 ? null : cursors[driver];
 		BigInteger high = BigInteger.ZERO;
 		long total = 0;
+		int required = inputs > 3 ? mandatory(expression) : 0;
 		int merged = 0;
-		for (;;) {
+		keys: for (;;) {
 			long key;
 			if (driving == null) {
 				if ((merged++ & 1023) == 0) {
@@ -219,6 +220,14 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 						degrees[i] = cursor.degree(key);
 						if (degrees[i] != 0L) {
 							cursor.index++;
+						} else if ((required & (1 << i)) != 0) {
+							if (cursor.index == cursor.limit) {
+								break keys;
+							}
+							if (i < driver) {
+								driving.index++;
+							}
+							continue keys;
 						}
 					}
 				}
@@ -294,6 +303,7 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 					    if (key == -1L) { break; }
 					""");
 		}
+		int required = inputs > 3 ? mandatory(expression) : 0;
 		for (int i = 0; i < inputs; i++) {
 			String c = "c" + i;
 			out.append("long d").append(i).append(" = ");
@@ -309,6 +319,15 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 						    ? (%1$s.unit ? 1L : %1$s.counts[%1$s.index]) : %1$s.degree(key);
 						if (d%2$d != 0L) { %1$s.index++; }
 						""".formatted(c, i));
+				if ((required & (1 << i)) != 0) {
+					out.append("else { if (")
+							.append(c)
+							.append(".index == ")
+							.append(c)
+							.append(".limit) { return high.add(BigInteger.valueOf(total)); } ")
+							.append(i < driver ? "root.index++; " : "")
+							.append("continue; }\n");
+				}
 			}
 		}
 		out.append("long value;\ntry {\nvalue = ")

@@ -4053,12 +4053,35 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (varyingField != TripleIndex.OBJ_IDX || predicate <= 0 || object > 0 || !offersUniversalCandidate(view)) {
 			return null;
 		}
+		// The complete incoming plane enumerates every distinct object, including the objects of subjects
+		// outside a fixed subject/context restriction. Proving the superset is sufficient. Bound this
+		// planning-time walk and never materialize an overlay key domain to obtain the proof.
+		String indexName = tripleStore.getIndexName(subject, predicate, object, context);
+		try (var incoming = bindCompleteAdjacency(view, predicate, false, explicit)) {
+			if (incoming != null && incoming.pageCount() >= 0 && incoming.keysImplyNonEmptyRuns()) {
+				long count = incoming.keyCount();
+				if (count > 0 && count <= 4096) {
+					long minimum = Long.MAX_VALUE;
+					long maximum = Long.MIN_VALUE;
+					for (long ordinal = 0; ordinal < count; ordinal++) {
+						long id = incoming.keyAt(ordinal);
+						if (!ValueIds.isOrderedInteger(id)) {
+							return null;
+						}
+						long value = ValueIds.orderedIntegerValue(id);
+						minimum = Math.min(minimum, value);
+						maximum = Math.max(maximum, value);
+					}
+					return new OrderedIntegerDomain(indexName, minimum, maximum);
+				}
+			}
+		}
 		LmdbDirectNativeAdjacency adjacency = bindCompleteAdjacency(view, predicate, true, explicit);
 		if (adjacency == null) {
 			return null;
 		}
 		try {
-			return adjacency.orderedIntegerDomain(tripleStore.getIndexName(subject, predicate, object, context));
+			return adjacency.orderedIntegerDomain(indexName);
 		} finally {
 			adjacency.close();
 		}

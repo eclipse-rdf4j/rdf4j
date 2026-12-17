@@ -39,6 +39,28 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 final class NativeLexicalOpsTest {
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void anchoredPrefixFiltersUseStoredBytes(boolean overlay, @TempDir File directory) throws Exception {
+		try (var store = new ObservedStore(directory, false); var probe = new Probe(store)) {
+			List<String> labels = List.of("Computer", "Compute😀", "Comp", "Company", "community", "A Computer",
+					"Co", "C", "😀Com", "C\nm", "C😀m", "C" + "x".repeat(8192));
+			long[] ids = store.insert(labels.stream().map(Values::literal).toList());
+			if (overlay) {
+				store.warmOverlay();
+			} else {
+				store.clearCompressedValueOverlay();
+			}
+			for (String pattern : List.of("^C", "^Co", "^Com", "^C.m", "^😀C", "^Computer")) {
+				var filter = probe.compile(new Regex(Var.of("v"), new ValueConstant(Values.literal(pattern)), null));
+				var reference = Pattern.compile(pattern);
+				for (int i = 0; i < labels.size(); i++) {
+					probe.expectByteMatch(filter, ids[i], reference.matcher(labels.get(i)).find(), overlay);
+				}
+			}
+		}
+	}
+
 	@Test
 	void simpleRegexReadsBytesWithoutDecodingLabel(@TempDir File directory) throws Exception {
 		try (var store = new ObservedStore(directory, false); var probe = new Probe(store)) {
@@ -116,6 +138,8 @@ final class NativeLexicalOpsTest {
 					new byte[] { 1, 0, 0, 'c', 'o', 'm', (byte) 0xf4, (byte) 0x90, (byte) 0x80, (byte) 0x80 })) {
 				store.injectRecord(id, record, overlay);
 				assertEquals(-1, codec.lexical(row, 0, id, false, NativeLexicalOps.regex("c.m")));
+				assertEquals(-1, codec.lexical(row, 0, id, false, NativeLexicalOps.regex("^com")));
+				assertEquals(-1, codec.lexical(row, 0, id, false, NativeLexicalOps.starts("xyz")));
 				assertEquals(-1, codec.lexical(row, 0, id, false, NativeLexicalOps.LENGTH));
 			}
 		}
@@ -123,7 +147,8 @@ final class NativeLexicalOpsTest {
 
 	@Test
 	void declinesUnsupportedPatternsAndOversizedNeedles() {
-		for (String pattern : List.of("^.m", "c.$", "c.m+", "c..", "c.*", "(.)", "c.\\", "c.m|", "com", "c.\ud800")) {
+		for (String pattern : List.of("^.m", "c.$", "c.m+", "c..", "c.*", "(.)", "c.\\", "c.m|", "com", "c.\ud800",
+				"^foo$", "^C.*", "^C|B", "^C\\.", "^C?", "^C\ud800", "^" + "a".repeat(65))) {
 			assertNull(NativeLexicalOps.regex(pattern));
 		}
 		assertNull(NativeLexicalOps.before("a".repeat(65)));

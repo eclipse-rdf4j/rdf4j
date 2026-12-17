@@ -165,7 +165,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				&& (predicate != UNKNOWN || pattern.p.lookup(row.slots) == UNKNOWN);
 	}
 
-	private static boolean enabled() {
+	static boolean enabled() {
 		String configured = LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY);
 		return configured == null || Boolean.parseBoolean(configured);
 	}
@@ -467,7 +467,20 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		if (groupField == TripleIndex.SUBJ_IDX || groupField == TripleIndex.OBJ_IDX) {
 			return groupedDirectional(owner, fixedPredicate, groupField == TripleIndex.SUBJ_IDX);
 		}
-		Counts counts = planeCounts(owner.source, fixedPredicate);
+		Counts counts;
+		if (pattern.range != null && pattern.range.firstVaryingField() == TripleIndex.OBJ_IDX
+				&& !needsDistinct(TripleIndex.SUBJ_IDX)) {
+			// One incoming run supplies both its bag multiplicity and a DISTINCT object. The cursor applies
+			// the exact directional bounds, residual range and any context restrictions.
+			RootCounts selected = rootCounts(owner.source, fixedPredicate, false, true);
+			if (selected == null) {
+				return null;
+			}
+			LmdbNativeExplain.addRuntimeMetric(owner.explainTarget, "adjacencyRangeRunsActual", selected.roots);
+			counts = new Counts(selected.rows, 0L, selected.rows == 0L ? 0L : 1L, selected.roots);
+		} else {
+			counts = planeCounts(owner.source, fixedPredicate);
+		}
 		if (counts == null) {
 			return null;
 		}

@@ -91,7 +91,8 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 	private static final int O = TripleIndex.OBJ_IDX;
 	private static final int C = TripleIndex.CONTEXT_IDX;
 	private static final int KINDS = 6;
-	private static final int COMBINATIONS = KINDS * KINDS * KINDS;
+	private static final int KIND_PAIRS = KINDS * KINDS;
+	private static final int COMBINATIONS = KIND_PAIRS * KINDS;
 	private static final int BATCH = 1024;
 
 	private final NativeLmdbQuerySource source;
@@ -158,7 +159,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			return new RecipeCount(0D, 0D, 0D, 0D, 0D, false, false, reason);
 		}
 
-		/** Every count is exact, so the quote is a point: the recipe knows which pages it will open. */
+		/** Price every bucket inspected on a mixed page, even when some have no contribution. */
 		LmdbNativeWork work(int channelCount) {
 			// The scalar estimate includes per-channel reduction and collector bookkeeping. Keep that
 			// weighting out of the physical contribution count, which the feature model prices separately.
@@ -289,14 +290,16 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 							reduced = true;
 						} else if (common && !neighbors) {
 							decoded = rows;
-							updates = rows;
+							int buckets = kindBuckets(ids, true, false, rows);
+							updates = buckets == 0 ? rows : buckets;
 							payload = true;
-							reduced = rows < quads;
+							reduced = updates < quads;
 						} else {
 							decoded = rows + (common ? quads : 2D * quads);
-							updates = quads;
+							int buckets = common ? kindBuckets(ids, rootKind, true, quads) : 0;
+							updates = buckets == 0 ? quads : buckets;
 							payload = true;
-							reduced = false;
+							reduced = updates < quads;
 						}
 						if (hypothesis == 0) {
 							decodedPayload += decoded;
@@ -995,10 +998,10 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 							}
 							continue;
 						}
-						boolean rootKind = (kindMask & (1 << S)) == 0 || pages.uniformRowTermKind();
-						boolean neighborKind = (kindMask & (1 << O)) == 0 || pages.uniformNeighborTermKind();
-						boolean needRoots = (requiredIds & (1 << S)) != 0 || !rootKind;
-						boolean needNeighbors = (requiredIds & (1 << O)) != 0 || !neighborKind;
+						boolean mixedRoots = (kindMask & (1 << S)) != 0 && !pages.uniformRowTermKind();
+						boolean mixedNeighbors = (kindMask & (1 << O)) != 0 && !pages.uniformNeighborTermKind();
+						boolean needRoots = (requiredIds & (1 << S)) != 0 || mixedRoots;
+						boolean needNeighbors = (requiredIds & (1 << O)) != 0 || mixedNeighbors;
 						ids[S] = pages.firstRow();
 						ids[O] = pages.firstNeighbor();
 						if (common && !needRoots && !needNeighbors) {
@@ -1007,6 +1010,36 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 								telemetry.headerBulkCountPage();
 							}
 							continue;
+						}
+						// On a common-context page graphIds is free. Use it for the finite histogram and
+						// representatives, reusing the other two page buffers for roots when possible.
+						int buckets = common ? kindBuckets(requiredIds, mixedRoots, needNeighbors,
+								needNeighbors ? pages.quadCount() : pages.rowCount()) : 0;
+						if (buckets != 0 && !needNeighbors) {
+							Arrays.fill(graphIds, 0, KINDS, 0L);
+							int rows = pages.rowCount();
+							for (int from = 0; from < rows;) {
+								checkCancelled(cancellation);
+								int length = Math.min(BATCH, rows - from);
+								int copied = pages.copyRootCounts(from, length, neighbors, 0, multiplicities, 0);
+								if (copied <= 0 || copied > length) {
+									return unavailable(exact, "page root counts unavailable");
+								}
+								if (telemetry != null) {
+									telemetry.rootIdsDecoded(copied);
+									telemetry.rootKindBatch();
+								}
+								for (int i = 0; i < copied; i++) {
+									long root = neighbors[i];
+									addKind(graphIds, ValueIds.termKind(root), root, ids[O], multiplicities[i]);
+								}
+								from += copied;
+							}
+							collector.acceptKinds(ids, graphIds, KINDS);
+							continue;
+						}
+						if (buckets != 0) {
+							Arrays.fill(graphIds, 0, buckets, 0L);
 						}
 						for (int r = 0; r < pages.rowCount(); r++) {
 							checkCancelled(cancellation);
@@ -1022,6 +1055,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 								continue;
 							}
 							if (common) {
+								int base = buckets > KINDS ? ValueIds.termKind(ids[S]) * KINDS : 0;
 								int from = 0;
 								int copied;
 								while ((copied = pages.copyRowFibers(r, from, BATCH, neighbors, 0, multiplicities,
@@ -1032,8 +1066,13 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 										telemetry.neighborIdsDecoded(copied);
 									}
 									for (int i = 0; i < copied; i++) {
-										ids[O] = neighbors[i];
-										collector.accept(ids, multiplicities[i]);
+										if (buckets != 0) {
+											addKind(graphIds, base + ValueIds.termKind(neighbors[i]), ids[S],
+													neighbors[i], multiplicities[i]);
+										} else {
+											ids[O] = neighbors[i];
+											collector.accept(ids, multiplicities[i]);
+										}
 									}
 								}
 							} else {
@@ -1061,6 +1100,12 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 								}
 							}
 						}
+						if (buckets != 0) {
+							collector.acceptKinds(ids, graphIds, buckets);
+							if (telemetry != null) {
+								telemetry.neighborKindPage();
+							}
+						}
 					}
 				}
 			}
@@ -1085,6 +1130,19 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				NativeContextClosingIteration.throwFailure(cleanup);
 			}
 		}
+	}
+
+	/** Grouping, constants and unresolved DISTINCT domains require actual IDs. Tiny pages cost less directly. */
+	private static int kindBuckets(int requiredIds, boolean mixedRoots, boolean mixedNeighbors, long entries) {
+		int buckets = mixedRoots && mixedNeighbors ? KIND_PAIRS : KINDS;
+		return (requiredIds & ((1 << S) | (1 << O))) == 0 && entries > buckets ? buckets : 0;
+	}
+
+	// The graph buffer holds at most 36 counts followed by 36 representative subjects and objects.
+	private static void addKind(long[] buffer, int bucket, long subject, long object, long count) {
+		buffer[bucket] = Math.addExact(buffer[bucket], count);
+		buffer[KIND_PAIRS + bucket] = subject;
+		buffer[2 * KIND_PAIRS + bucket] = object;
 	}
 
 	private <T> T unavailable(boolean exact, String reason) {
@@ -1399,6 +1457,16 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 
 		private boolean metadataResult(Channel channel) {
 			return channel.distinct && !channel.sum && channel.field >= 0 && exactDistinct[channel.field] >= 0L;
+		}
+
+		private void acceptKinds(long[] ids, long[] buffer, int buckets) {
+			for (int i = 0; i < buckets; i++) {
+				if (buffer[i] != 0) {
+					ids[S] = buffer[KIND_PAIRS + i];
+					ids[O] = buffer[2 * KIND_PAIRS + i];
+					accept(ids, buffer[i]);
+				}
+			}
 		}
 
 		void accept(long[] ids, long multiplicity) {

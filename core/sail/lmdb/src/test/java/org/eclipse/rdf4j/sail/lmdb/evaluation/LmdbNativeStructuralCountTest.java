@@ -19,6 +19,7 @@ import java.util.HashMap;
 import java.util.Random;
 
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
@@ -77,6 +78,35 @@ class LmdbNativeStructuralCountTest {
 	@AfterEach
 	void close() {
 		repository.shutDown();
+	}
+
+	@Test
+	void disjointWideJoinsAvoidAlternativePlanning() {
+		var star = new StringBuilder("PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE { ?s :x ?end . ");
+		for (int i = 0; i < 23; i++) {
+			star.append("?s :p ?o").append(i).append(" . ");
+		}
+		try (var connection = repository.getConnection()) {
+			var query = connection.prepareTupleQuery(star.append("}").toString());
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("structuralCountEmptyDomainsActual=1")
+					.doesNotContain("irAggregate=", "nestedLoop=");
+		}
+	}
+
+	@Test
+	void wideJoinsKeepAnExactEmptyDomain() {
+		var star = new StringBuilder();
+		var chain = new StringBuilder();
+		for (int i = 0; i < 23; i++) {
+			star.append("?s :p ?o").append(i).append(" . ");
+			chain.append("?v").append(i).append(" :q ?v").append(i + 1).append(" . ");
+		}
+		assertThat(count(star.toString(), "structuralCount(serial)")).isEqualTo(4);
+		star.append("?s :self ?end . ?s :x ?last .");
+		assertThat(count(star.toString(), "structuralCount(serial)")).isZero();
+		chain.append("?v23 :x ?end .");
+		assertThat(count(chain.toString(), "structuralCount(serial)")).isZero();
 	}
 
 	@Test

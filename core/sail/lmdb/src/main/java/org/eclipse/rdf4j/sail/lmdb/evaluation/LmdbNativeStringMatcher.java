@@ -186,6 +186,13 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 
 	/** The caller holds the native record lease for the duration of the lexical scan. */
 	Decision match(long address, int length) {
+		if (kind == Kind.STARTS_WITH && mode == CaseMode.NONE) {
+			return switch (NativeLexicalOps.matchPrefix(address, length, needle)) {
+			case 1 -> Decision.TRUE;
+			case 0 -> Decision.FALSE;
+			default -> Decision.DECLINE;
+			};
+		}
 		return match(null, 0, address, length, null, null);
 	}
 
@@ -333,6 +340,16 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 				from = 0;
 			}
 			for (int i = from; i < count; i++) {
+				// Once the answer is fixed only validation remains, including the ASCII-only casing guard.
+				if ((found || !possible) && continuations == 0) {
+					while (i <= count - Long.BYTES
+							&& (readWord(buffer, offset, address, scratch, base, i) & HIGH_BITS) == 0) {
+						i += Long.BYTES;
+					}
+					if (i == count) {
+						break;
+					}
+				}
 				byte next = readByte(buffer, offset, address, scratch, base, i);
 				int unsigned = next & 0xff;
 				// The ASCII answer is definitive only when the entire label can use ASCII casing. In the

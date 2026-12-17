@@ -40,6 +40,23 @@ class LmdbNativeStructuralKernelTest {
 	private static final Input C = new Input(2);
 
 	@Test
+	void wideMandatoryInputsSkipGapsOnBothSidesOfDriver() {
+		Expr join = A;
+		long[][] degrees = new long[31][5];
+		for (int i = 0; i < degrees.length; i++) {
+			Arrays.fill(degrees[i], 1L);
+			if (i > 0) {
+				join = new Binary(Op.JOIN, join, new Input(i));
+			}
+		}
+		degrees[0][0] = 0;
+		degrees[30][1] = 0;
+		degrees[30][2] = 3;
+		degrees[0][4] = 0;
+		parity(join, 15, false, BigInteger.valueOf(4), degrees);
+	}
+
+	@Test
 	void exactPromotionAlsoHandlesZeroAndDistinct() {
 		var max = BigInteger.valueOf(Long.MAX_VALUE);
 		Expr join = new Binary(Op.JOIN, A, B);

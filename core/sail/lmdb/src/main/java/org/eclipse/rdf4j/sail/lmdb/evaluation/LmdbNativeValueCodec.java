@@ -1044,6 +1044,11 @@ final class LmdbNativeValueCodec {
 				}
 				byte next = MemoryUtil.memGetByte(lexical + i);
 				if (next < 0) {
+					int second = i + 1 < lexicalLength ? MemoryUtil.memGetByte(lexical + i + 1) & 255 : -1;
+					ExtremaOrder prefix = compareNonAsciiPrefix(next & 255, second, i);
+					if (prefix != ExtremaOrder.EQUAL) {
+						return finishRaw(prefix, lexical, lexicalLength);
+					}
 					return plainString(decodeUtf8(lexical, lexicalLength));
 				}
 				ExtremaOrder order = compareAsciiByte(next, i);
@@ -1081,10 +1086,15 @@ final class LmdbNativeValueCodec {
 				}
 				try {
 					int next = record.lexicalByteAt(i);
+					ExtremaOrder order;
 					if (next >= 128) {
-						return decodeOverlayString(record);
+						order = compareNonAsciiPrefix(next, record.lexicalByteAt(i + 1), i);
+						if (order == ExtremaOrder.EQUAL) {
+							return decodeOverlayString(record);
+						}
+					} else {
+						order = next < 0 ? order(i - incumbent.length()) : compareAsciiByte(next, i);
 					}
-					ExtremaOrder order = next < 0 ? order(i - incumbent.length()) : compareAsciiByte(next, i);
 					if (next < 0 || order != ExtremaOrder.EQUAL) {
 						if (replaces(order)) {
 							replacement = decodeOverlayString(record);
@@ -1103,6 +1113,20 @@ final class LmdbNativeValueCodec {
 			byte[] bytes = utf8Scratch(length);
 			record.copyLexical(0, bytes, 0, length);
 			return plainString(new String(bytes, 0, length, StandardCharsets.UTF_8));
+		}
+
+		// All preceding bytes matched ASCII. Even a malformed high byte decodes above ASCII (U+FFFD).
+		// A complete two-byte sequence gives one exact UTF-16 unit. EQUAL here means that the prefix
+		// cannot decide the order, so leave surrogate ordering, malformed tails and ties to the decoder.
+		private ExtremaOrder compareNonAsciiPrefix(int first, int second, int offset) {
+			if (offset == incumbent.length() || incumbent.charAt(offset) < 128) {
+				return ExtremaOrder.AFTER;
+			}
+			if (first >= 0xc2 && first <= 0xdf && second >= 0x80 && second <= 0xbf) {
+				int unit = ((first & 0x1f) << 6) | (second & 0x3f);
+				return order(unit - incumbent.charAt(offset));
+			}
+			return ExtremaOrder.EQUAL;
 		}
 
 		private ExtremaOrder compareAsciiByte(int next, int offset) {

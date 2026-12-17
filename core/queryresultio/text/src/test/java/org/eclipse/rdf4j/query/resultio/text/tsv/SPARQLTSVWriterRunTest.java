@@ -13,8 +13,11 @@ package org.eclipse.rdf4j.query.resultio.text.tsv;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -24,6 +27,8 @@ import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet.Term;
 import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
 import org.junit.jupiter.api.Test;
@@ -31,6 +36,49 @@ import org.junit.jupiter.api.Test;
 class SPARQLTSVWriterRunTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	void acceptsDetachedUtf8Batches() {
+		var bytes = new ByteArrayOutputStream();
+		var writer = new SPARQLResultsTSVWriter(bytes);
+		writer.startQueryResult(List.of("o", "s", "missing"));
+		var sink = assertInstanceOf(WriterBindingSet.BatchSink.class, writer);
+		assertTrue(sink.acceptsWriterBatches());
+		var batch = new WriterBindingSet.Batch();
+		String[] names = { "s", "o" };
+		batch.add(names, new Term[] { new Term(Value.Type.BNode, "b".getBytes(StandardCharsets.UTF_8)),
+				new Term(Value.Type.IRI, "urn:雪".getBytes(StandardCharsets.UTF_8)) }, 2);
+		batch.add(names, new Term[] { null, new Term(Value.Type.Literal, "a\tb".getBytes(StandardCharsets.UTF_8)) }, 1);
+		sink.handleBatch(batch);
+		writer.endQueryResult();
+		assertEquals("?o\t?s\t?missing\n<urn:雪>\t_:b\t\n\"a\\tb\"\t\t\n", bytes.toString(StandardCharsets.UTF_8));
+	}
+
+	@Test
+	void batchesAndModelRowsShareEncodingAndOrdering() {
+		String label = "雪".repeat(24000) + "\r\n\t\"\\";
+		var model = new MapBindingSet();
+		model.addBinding("o", VF.createLiteral(label));
+		var batch = new WriterBindingSet.Batch();
+		batch.add(new String[] { "o" },
+				new Term[] { new Term(Value.Type.Literal, label.getBytes(StandardCharsets.UTF_8)) }, 1);
+		var expected = new ByteArrayOutputStream();
+		var actual = new ByteArrayOutputStream();
+		var direct = new SPARQLResultsTSVWriter(actual);
+		var ordinary = new SPARQLResultsTSVWriter(expected);
+		for (var writer : List.of(direct, ordinary)) {
+			writer.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, false);
+			writer.startQueryResult(List.of("o", "o"));
+			writer.handleSolution(model);
+		}
+		direct.handleBatch(batch);
+		ordinary.handleSolution(model);
+		for (var writer : List.of(direct, ordinary)) {
+			writer.handleSolution(model);
+			writer.endQueryResult();
+		}
+		assertArrayEquals(expected.toByteArray(), actual.toByteArray());
+	}
 
 	@Test
 	void rendersReorderedConstantsOnce() {

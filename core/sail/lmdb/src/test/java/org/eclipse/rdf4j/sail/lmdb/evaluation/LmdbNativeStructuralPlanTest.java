@@ -108,14 +108,14 @@ class LmdbNativeStructuralPlanTest {
 	void capsExpressionSizeBeforeDeduplicatingLeaves() {
 		SlotPlan repeated = edge(0, 9, 1);
 		SlotPlan different = repeated;
-		for (int i = 1; i < 16; i++) {
+		for (int i = 1; i < 31; i++) {
 			repeated = SlotPlan.union(repeated, edge(0, 9, 1));
 			different = SlotPlan.union(different, edge(0, 9 + i, 1));
 		}
 		assertThat(plan(repeated, STAR).leaves()).hasSize(1);
-		assertThat(plan(different, STAR).leaves()).hasSize(16);
+		assertThat(plan(different, STAR).leaves()).hasSize(31);
 		assertThat(plan(SlotPlan.union(repeated, edge(0, 9, 1)), STAR)).isNull();
-		assertThat(plan(SlotPlan.union(different, edge(0, 25, 1)), STAR)).isNull();
+		assertThat(plan(SlotPlan.union(different, edge(0, 40, 1)), STAR)).isNull();
 	}
 
 	@Test

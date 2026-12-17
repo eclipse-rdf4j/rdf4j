@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalPipeline.Sink;
@@ -48,19 +49,21 @@ final class NativeLexicalOps {
 	private final Kind kind;
 	private final int[] needle;
 	private final int[] prefix;
+	private final byte[] startsBytes;
 
 	private NativeLexicalOps(Kind kind, int[] needle, String text) {
 		pipeline = null;
 		packed = text == null ? null : NativePackedLexical.compile(kind, text);
 		this.kind = kind;
 		this.needle = needle;
+		startsBytes = kind == Kind.STARTS && text != null ? text.getBytes(StandardCharsets.UTF_8) : null;
 		asciiPattern = (needle.length == 1 || kind == Kind.DOT && needle.length == 3 && needle[2] < 128)
 				&& needle[0] < 128
 						? needle[0] * 0x0101010101010101L
 						: -1L;
 		// KMP also handles overlapping suffix matches without a second pass over a compressed record.
-		prefix = new int[needle.length];
-		for (int i = 1; i < needle.length; i++) {
+		prefix = kind == Kind.STARTS ? null : new int[needle.length];
+		for (int i = 1; prefix != null && i < needle.length; i++) {
 			prefix[i] = advance(prefix[i - 1], needle[i]);
 		}
 	}
@@ -71,6 +74,7 @@ final class NativeLexicalOps {
 		packed = null;
 		needle = null;
 		prefix = null;
+		startsBytes = null;
 		asciiPattern = -1;
 	}
 
@@ -135,8 +139,25 @@ final class NativeLexicalOps {
 		return compile(Kind.CONTAINS, text);
 	}
 
-	/** Only an unflagged Java Pattern consisting of one literal, one dot, and one literal. */
+	/** Unflagged fixed-width prefixes, or an unanchored literal, dot, literal. */
 	static NativeLexicalOps regex(String pattern) {
+		String syntax = "\\.^$|?*+()[]{}";
+		if (pattern.startsWith("^") && pattern.length() > 1 && pattern.length() <= 1 + MAX_POINTS * 2
+				&& pattern.charAt(1) != '.') {
+			NativeLexicalOps literal = starts(pattern.substring(1));
+			if (literal == null) {
+				return null;
+			}
+			boolean dots = false;
+			for (int point : literal.needle) {
+				if (point == '.') {
+					dots = true;
+				} else if (syntax.indexOf(point) >= 0) {
+					return null;
+				}
+			}
+			return dots ? new NativeLexicalOps(() -> new Prefix(literal.needle, true)) : literal;
+		}
 		if (pattern.length() < 3 || pattern.length() > 5 || pattern.codePointCount(0, pattern.length()) != 3) {
 			return null;
 		}
@@ -144,7 +165,6 @@ final class NativeLexicalOps {
 		if (op == null || op.needle.length != 3 || op.needle[1] != '.') {
 			return null;
 		}
-		String syntax = "\\.^$|?*+()[]{}";
 		return syntax.indexOf(op.needle[0]) < 0 && syntax.indexOf(op.needle[2]) < 0 ? op : null;
 	}
 
@@ -153,6 +173,9 @@ final class NativeLexicalOps {
 	}
 
 	int scan(long address, int size, ValueStoreRecordVisitor.Record record, byte[] scratch) {
+		if (address != 0 && startsBytes != null) {
+			return matchPrefix(address, size, startsBytes);
+		}
 		// Restrict speculative ASCII work to one chunk. A high bit anywhere requires full Unicode validation,
 		// including the suffix after a successful match.
 		if (address != 0 && asciiPattern >= 0L && size <= LmdbNativeStringMatcher.CHUNK_BYTES) {
@@ -163,6 +186,25 @@ final class NativeLexicalOps {
 			}
 		}
 		return scanUnicode(address, size, record, scratch, 0L, pipeline == null ? null : pipeline.open());
+	}
+
+	/** The needle is valid UTF-8. On mismatch validation must restart at a known character boundary. */
+	static int matchPrefix(long address, int size, byte[] utf8) {
+		boolean matched = utf8.length <= size;
+		for (int i = 0; matched && i < utf8.length; i++) {
+			if (i != 0 && i % LmdbNativeStringMatcher.CHUNK_BYTES == 0) {
+				NativeCancellationToken.checkpoint();
+			}
+			matched = MemoryUtil.memGetByte(address + i) == utf8[i];
+		}
+		// Only validate the remaining bytes. LENGTH skips whole ASCII words and polls once per chunk.
+		int skip = matched ? utf8.length : 0;
+		if (skip == size) {
+			NativeCancellationToken.checkpoint();
+		} else if (LENGTH.scan(address + skip, size - skip, null, null) < 0) {
+			return -1;
+		}
+		return matched ? 1 : 0;
 	}
 
 	int scanIri(String namespace, long address, int size, ValueStoreRecordVisitor.Record record, byte[] scratch) {
@@ -291,7 +333,36 @@ final class NativeLexicalOps {
 	}
 
 	Sink sink() {
+		if (kind == Kind.STARTS) {
+			return new Prefix(needle, false);
+		}
 		return pipeline == null ? new Match() : pipeline.open();
+	}
+
+	/** Prefixes never restart at a later offset, even across compressed chunks or the two parts of an IRI. */
+	private static final class Prefix implements Sink {
+		private final int[] points;
+		private final boolean dots;
+		private int offset;
+
+		private Prefix(int[] points, boolean dots) {
+			this.points = points;
+			this.dots = dots;
+		}
+
+		@Override
+		public void accept(int point) {
+			if (offset >= 0 && offset < points.length) {
+				int expected = points[offset];
+				boolean matches = dots && expected == '.' ? dotMatches(point) : expected == point;
+				offset = matches ? offset + 1 : -1;
+			}
+		}
+
+		@Override
+		public int finish() {
+			return offset == points.length ? 1 : 0;
+		}
 	}
 
 	/** Only a bounded dynamic argument is copied. Never hold the first callback open for a second lookup. */

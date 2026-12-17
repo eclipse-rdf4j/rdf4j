@@ -23,8 +23,8 @@ import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
  * lookup, while each occurrence keeps its own place in the bag expression.
  */
 record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression, boolean distinctRoot) {
-	// Every internal node is binary. Sixteen leaf occurrences give at most 31 nodes, even with shared inputs.
-	private static final int MAX_LEAF_OCCURRENCES = 16;
+	// Reserve the sign bit for the unavailable aligned-weight mask.
+	static final int MAX_LEAF_OCCURRENCES = Integer.SIZE - 1;
 
 	record Leaf(long predicate, boolean bySubject, boolean diagonal, boolean complement,
 			LmdbNativeStructuralFilter filter, boolean filterRoot, GraphScope graph) {
