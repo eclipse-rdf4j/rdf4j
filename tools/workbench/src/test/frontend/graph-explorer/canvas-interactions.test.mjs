@@ -19,7 +19,16 @@ const makeView = (graphOverride, extraProps = {}, {
 } = {}) => {
   let frames = 0;
   let resize;
-  globalThis.requestAnimationFrame = () => ++frames;
+  let nextFrame;
+  globalThis.requestAnimationFrame = callback => {
+    nextFrame = callback;
+    return ++frames;
+  };
+  const paint = () => {
+    const callback = nextFrame;
+    nextFrame = undefined;
+    callback?.();
+  };
   globalThis.cancelAnimationFrame = () => {};
   globalThis.window = {
     devicePixelRatio: 1,
@@ -50,7 +59,10 @@ const makeView = (graphOverride, extraProps = {}, {
     dataset: {},
     style: {},
     getBoundingClientRect: () => bounds,
-    getContext: () => ({}),
+    getContext: () => ({
+      setTransform() {}, clearRect() {}, beginPath() {}, closePath() {}, moveTo() {}, lineTo() {}, arc() {},
+      stroke() {}, fill() {}, fillRect() {}, fillText() {}, measureText: text => ({ width: text.length * 7 }),
+    }),
   };
   const commits = [],
     transforms = [];
@@ -91,7 +103,7 @@ const makeView = (graphOverride, extraProps = {}, {
   };
   const boxes = [];
   const view = new CanvasGraph(canvas, overlay, () => props);
-  return { view, props, commits, transforms, boxes, listeners, resize, histories: () => histories };
+  return { view, props, commits, transforms, boxes, listeners, resize, paint, overlay, histories: () => histories };
 };
 const touch = (id, x, y, timeStamp = performance.now()) => ({ pointerId: id, pointerType: "touch", x, y, timeStamp });
 test("a second finger takes over node dragging and midpoint motion pans during a pinch", () => {
@@ -395,7 +407,7 @@ test("hovering a node reports it to the tooltip sink with the pointer position, 
   view.dispose();
 });
 
-test("with communities shown, the links of the dot view are told apart by community, and a long one follows a short way round", () => {
+function communityGraph() {
   // Three groups of eight nodes round a centre node each, far apart; the centres are linked in a triangle.
   const nodes = [], edges = [];
   const link = (a, b) => edges.push(edge("e" + edges.length, "n" + a, "n" + b));
@@ -408,13 +420,48 @@ test("with communities shown, the links of the dot view are told apart by commun
     }
     link(group * 8, ((group + 1) % 3) * 8);
   });
+  return { nodes, edges, revision: 1 };
+}
+
+test("with communities shown, the links of the dot view are told apart by community, and a long one follows a short way round", () => {
+  const graph = communityGraph();
   // Not unless asked for: every link is then drawn alike, and straight.
-  const plain = makeView({ nodes, edges, revision: 1 }).view.overlay.dataset;
+  const plain = makeView(graph).view.overlay.dataset;
   assert.deepEqual([plain.communities, plain.faintLinks, plain.bundledLinks], ["0", "0", "0"]);
-  const { view } = makeView({ nodes, edges, revision: 1 }, { showCommunities: true });
+  const { view } = makeView(graph, { showCommunities: true });
   const data = view.overlay.dataset;
   assert.equal(data.communities, "3");
   assert.equal(data.faintLinks, "3", "the three links between the centres");
   // The longest side of the triangle of centres is drawn over the third centre.
   assert.equal(data.bundledLinks, "1");
+});
+
+test("a community hover survives graph updates before and after the pointer moves", () => {
+  const { view, props, listeners, paint, overlay } = makeView(communityGraph(), {
+    showCommunities: true, transform: { x: 200, y: 150, k: 0.15 },
+  });
+  const refresh = () => {
+    props.graph = { ...props.graph, revision: props.graph.revision + 1 };
+    view.update();
+  };
+  try {
+    paint();
+    assert.equal(overlay.dataset.communityRegions, "3");
+    refresh();
+    // Between the centre of the second ring (800, 150) and its outer node (890, 150).
+    view.moveAt(mouse(845, 150));
+    paint();
+    assert.equal(overlay.dataset.pointedCommunity, "Node 8");
+    refresh();
+    paint();
+    assert.equal(overlay.dataset.pointedCommunity, "Node 8");
+    listeners.pointerleave();
+    paint();
+    assert.equal(overlay.dataset.pointedCommunity, "");
+    refresh();
+    paint();
+    assert.equal(overlay.dataset.pointedCommunity, "");
+  } finally {
+    view.dispose();
+  }
 });

@@ -238,6 +238,8 @@ export class CanvasGraph {
   private outward: number[][] = [];
   /** The regions of the nodes where they stand, in graph coordinates; null while they move. */
   private regions: CommunityRegion[] | null = null;
+  /** The pointer over the background, in client coordinates, even between a graph update and its next frame. */
+  private communityPointer: Point | null = null;
   /** The community whose region the pointer is in, when it is on no node. */
   private hoverRegion = -1;
   /** The tooltip sink: the hovered node with the pointer position, or null to hide it. Set by LargeGraphCanvas. */
@@ -283,6 +285,7 @@ export class CanvasGraph {
     this.measureViewport();
     this.resize = new ResizeObserver(this.measureViewport);
     this.resize.observe(overlay);
+    overlay.addEventListener("pointerleave", this.clearCommunityHover);
     overlay.addEventListener("wheel", this.wheel, { passive: false });
     overlay.addEventListener("gesturestart", this.gestureStart, { passive: false });
     overlay.addEventListener("gesturechange", this.gestureChange, { passive: false });
@@ -531,6 +534,7 @@ export class CanvasGraph {
     this.bundled = bundled[0].concat(bundled[1]);
     this.strongBundled = bundled[0].length;
     this.regions = null;
+    if (!this.communities) this.communityPointer = null;
     this.hoverRegion = -1;
     this.overlay.dataset.communities = String(this.communities?.members.length ?? 0);
     this.overlay.dataset.bundledLinks = String(this.bundled.length);
@@ -761,6 +765,7 @@ export class CanvasGraph {
         ? origin[2 * i + axis] + (positions[2 * i + axis] - origin[2 * i + axis]) * t : positions[2 * i + axis];
       regions = this.communities ? communityRegions(this.communities, at(0), at(1)) : [];
       this.regions = origin ? null : regions;
+      this.hoverRegion = this.regionAtPointer(regions);
     }
     const regionNames: string[] = [];
     ctx.font = "600 13px system-ui";
@@ -985,6 +990,7 @@ export class CanvasGraph {
   }
   downAt(e: Contact) {
     if (e.button !== undefined && e.button !== 0) return;
+    this.clearCommunityHover();
     this.freeze();
     this.onHover?.(null, e);
     this.contacts.set(e.pointerId, e);
@@ -1073,11 +1079,23 @@ export class CanvasGraph {
       midpoint: { x: (aa.x + bb.x) / 2, y: (aa.y + bb.y) / 2 },
     };
   }
+  private clearCommunityHover = () => {
+    this.communityPointer = null;
+    if (this.hoverRegion >= 0) {
+      this.hoverRegion = -1;
+      this.request();
+    }
+  };
+  private regionAtPointer(regions: CommunityRegion[] | null) {
+    if (!this.communityPointer || !regions?.length) return -1;
+    const at = this.world(this.communityPointer);
+    return regions.find(({ hull }) => withinHull(hull, at.x, at.y))?.community ?? -1;
+  }
   moveAt(e: Contact) {
     if (!this.contacts.has(e.pointerId)) {
       const hit = this.hit(e);
-      const at = this.world(e);
-      const region = hit >= 0 ? -1 : (this.regions?.find(({ hull }) => withinHull(hull, at.x, at.y))?.community ?? -1);
+      this.communityPointer = hit < 0 && this.communities ? e : null;
+      const region = this.regionAtPointer(this.regions);
       if (hit !== this.hover || region !== this.hoverRegion) {
         this.hover = hit;
         this.hoverRegion = region;
@@ -1221,6 +1239,7 @@ export class CanvasGraph {
     clearTimeout(this.hold);
     clearTimeout(this.wheelTimer);
     this.resize.disconnect();
+    this.overlay.removeEventListener("pointerleave", this.clearCommunityHover);
     this.overlay.removeEventListener("wheel", this.wheel);
     this.overlay.removeEventListener("gesturestart", this.gestureStart);
     this.overlay.removeEventListener("gesturechange", this.gestureChange);
