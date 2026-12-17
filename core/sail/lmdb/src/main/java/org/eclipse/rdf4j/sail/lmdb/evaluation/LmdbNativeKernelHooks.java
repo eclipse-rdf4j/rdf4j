@@ -76,6 +76,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final boolean orderedArithmetic;
 	private final KernelHooks keyHooks;
 	private final LmdbNativeValueCodec codec;
+	private boolean pageMemoryReserved;
+	private int pageSumBind = -1;
+	private final LmdbNativeKernelBindings.AdjacencyRequest[] adjacencyRequests;
 	private final LmdbNativeKernelBindings.FilterHook[] filters;
 	private final LmdbNativeKernelBindings.BindHook[] binds;
 	private final long[][] bindInputs;
@@ -198,6 +201,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			this.scratch.recomputeBoundMask();
 			this.codec = liveRow.source.nativeValueCodec();
 			this.scalarInput = new KernelScalarInput(scratch);
+			this.adjacencyRequests = bindings.adjacencies;
 			this.filters = filterHooks;
 			this.binds = bindHooks;
 			this.bindInputs = new long[binds.length][];
@@ -378,6 +382,54 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	public LmdbStoreFormat storedIdFormat() {
 		var store = codec == null ? null : codec.storeForSource(source);
 		return store == null ? null : store.getFormat();
+	}
+
+	@Override
+	public PageProgram pageProgram(NativeLmdbQuerySource.NativeAdjacency view, int adjacency, int filter, int bind) {
+		if (scratch.pageProgram != null || adjacencyRequests[adjacency].bySubject || view.pageCount() <= 0) {
+			return null;
+		}
+		LmdbNativePagePredicate predicate;
+		int sumOfTrue = -1;
+		if (filter >= 0) {
+			var hook = filters[filter];
+			if (hook.argSlots.length != 1) {
+				return null;
+			}
+			predicate = LmdbNativePagePredicate.compile(hook.source.filter, hook.argSlots[0]);
+			// A suffix or CONTAINS scan can still learn bounds from the dictionary records it already reads.
+			if (predicate == null && (hook.scalar == null || hook.scalar.tree() == null
+					|| hook.scalar.tree().strings().isEmpty())) {
+				return null;
+			}
+		} else {
+			var recipe = binds[bind].lexicalInteger();
+			if (recipe == null) {
+				return null;
+			}
+			if (recipe.operation() == NativeLexicalOps.LENGTH) {
+				// Every value has the same code point length. The ordinary witness supplies its integer
+				// contribution, multiplied by the exact page weight, even when the weight exceeds an int.
+				predicate = new LmdbNativePagePredicate(true,
+						(bounds, page) -> bounds != null && bounds[4] >>> 32 == (int) bounds[4] ? 1 : 0);
+			} else {
+				// NativeLexicalInteger only binds STARTS to an integer cast of STRSTARTS or a literal
+				// anchored regex. A proven true page contributes one per quad and false contributes zero.
+				predicate = LmdbNativePagePredicate.prefix(recipe.operation().startsNeedle());
+				if (predicate != null) {
+					sumOfTrue = bind;
+				}
+			}
+		}
+		// An active program is exclusive to this scratch row. Keep one reservation across repeated openings.
+		if (!pageMemoryReserved) {
+			if (!memory.tryReserve(512L)) {
+				return null;
+			}
+			pageMemoryReserved = true;
+		}
+		pageSumBind = sumOfTrue;
+		return LmdbNativePageProgram.create(view, scratch, predicate);
 	}
 
 	@Override
@@ -1126,6 +1178,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		NativeExpressionDomain.checkReader(scratch);
 		if (!isBoundValue(inputId)) {
+			return;
+		}
+		if (bindId == pageSumBind && scratch.pageProgram != null && scratch.pageProgram.allMatch()) {
+			accumulateLexicalValue(aggregateId, groupId, 1, weight);
 			return;
 		}
 		// Resolve through the worker's own bind. A retained plan or generated class cannot own a store or a needle.

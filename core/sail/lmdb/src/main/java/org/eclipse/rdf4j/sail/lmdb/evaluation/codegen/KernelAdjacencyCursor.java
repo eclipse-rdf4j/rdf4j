@@ -71,6 +71,16 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	private final long[] contextNeighbors;
 	private long[] contexts;
 
+	private KernelHooks.PageProgram pageProgram;
+	private int pageDecision;
+	private boolean reducePage;
+	private long pageOrdinal;
+
+	void bindPageProgram(KernelHooks.PageProgram pageProgram, boolean reduce) {
+		this.pageProgram = pageProgram;
+		this.reducePage = reduce;
+	}
+
 	private int pageRow = -1;
 	private int pageRows;
 	private int pageRootBatchFrom = -1;
@@ -537,9 +547,16 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 			pageRows = 0;
 			pageRootBatchFrom = -1;
 			pageRootBatchSize = 0;
-			while (pages.advance()) {
+			while (true) {
+				if (pageProgram != null && pageOrdinal != 0L) {
+					pageProgram.finishPage();
+				}
+				if (!pages.advance()) {
+					return false;
+				}
 				checkCancelled();
-				if (pageAccept != null && !pageAccept.test(pages)) {
+				pageDecision = pageProgram == null ? 0 : pageProgram.decision(pageOrdinal++, pages);
+				if (pageAccept != null && !pageAccept.test(pages) || pageDecision < 0) {
 					continue;
 				}
 				pageRows = pages.rowCount();
@@ -550,10 +567,18 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 					pageRow = 0;
 					pageRootBatchFrom = -1;
 					pageRootBatchSize = 0;
+					if (pageDecision > 0 && reducePage) {
+						// A single witness is sufficient for the proven aggregate. No downstream consumer
+						// can inspect its neighbors or graph, and the complete bag weight comes from the header.
+						pageRows = 1;
+						root = pages.firstRow();
+						rootQuads = pages.quadCount();
+						rootReady = true;
+						return true;
+					}
 					return exposePageRoot();
 				}
 			}
-			return false;
 		}
 	}
 
@@ -834,6 +859,15 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	public long rootId() {
 		checkRoot();
 		return root;
+	}
+
+	/** True only for the first pure root test installed by the current projection site. */
+	public boolean wholePageMatches() {
+		return pageDecision > 0;
+	}
+
+	boolean pageRejected() {
+		return pageDecision < 0;
 	}
 
 	/** Returns the exact physical quad count represented by the current root fragment. */

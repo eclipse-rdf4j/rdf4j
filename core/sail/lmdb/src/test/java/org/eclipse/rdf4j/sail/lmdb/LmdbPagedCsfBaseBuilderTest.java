@@ -23,6 +23,34 @@ import org.junit.jupiter.api.Test;
 class LmdbPagedCsfBaseBuilderTest {
 
 	@Test
+	void groupRequiresEveryPageAndNeverOverwritesExactWinners() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			long[] copy = new long[5];
+			long[] range = { 0, -1, 42, 55, 3L << 32 | 12 };
+			for (int i = 63; i > 0; i--) {
+				assertThat(base.lexicalBounds(0, plane, 65, i, range, true)).isTrue();
+			}
+			assertThat(base.lexicalBounds(0, plane, 65, 1, range, true)).isTrue();
+			assertThat(base.lexicalGroup(0, plane, 65, 0, copy)).isFalse();
+			long[] tagged = { 0, -2, 17, Long.MIN_VALUE, 1L << 32 | 20 };
+			assertThat(base.lexicalBounds(0, plane, 65, 0, tagged, true)).isTrue();
+			assertThat(base.lexicalGroup(0, plane, 65, 1, copy)).isFalse();
+			assertThat(base.lexicalGroup(0, plane, 65, 64, copy)).isFalse();
+			assertThat(base.lexicalGroup(0, plane, 65, 0, copy)).isTrue();
+			assertThat(copy).containsExactly(tagged);
+			long[] winners = { 16, 9, 42, 55, 3L << 32 | 12 };
+			assertThat(base.lexicalBounds(0, plane, 65, 2, winners, true)).isTrue();
+			assertThat(base.lexicalBounds(0, plane, 65, 2, range, true)).isTrue();
+			assertThat(base.lexicalBounds(0, plane, 65, 2, copy, false)).isTrue();
+			assertThat(copy).containsExactly(winners);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void lazyLexicalBoundsRespectTheBaseBudgetAndLifetime() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
 		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),

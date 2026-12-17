@@ -57,6 +57,8 @@ class LmdbNativeValueRunAggregateTest {
 						"SELECT (MIN(?o) AS ?c) WHERE { ?s <urn:ex:label> ?o }").evaluate()) {
 					assertThat(result.next().getValue("c").stringValue()).isEqualTo("shared-A");
 				}
+				check(connection, "COUNT(*)", ":label ?o FILTER STRSTARTS(?o, 'shared-A')", "2",
+						"lexicalPagesAmbiguousActual");
 				check(connection, "COUNT(*)", ":label ?o FILTER STRSTARTS(?o, 'sha')", "4", "lexicalCountPagesActual");
 				check(connection, "COUNT(?s)", ":label ?o FILTER REGEX(?o, '^zzz')", "0", "lexicalCountPagesActual");
 				check(connection, "COUNT(*)", ":label ?o FILTER STRSTARTS(?o, 'shared-ABC')", "0",

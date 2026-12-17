@@ -15,6 +15,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 
 /**
  * Engine-side callbacks for the value tier of generated kernels. A kernel keeps loop control (which rows are visited,
@@ -26,6 +28,23 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 @Experimental
 @InternalUseOnly
 public interface KernelHooks {
+
+	/** Bound to one fixed incoming plane. A partial traversal must close without publishing its unfinished page. */
+	@InternalUseOnly
+	interface PageProgram extends AutoCloseable {
+		/** Negative rejects the page, zero retains ordinary execution, positive proves every key matches. */
+		int decision(long pageOrdinal, AdjacencyPageCursor page);
+
+		void finishPage();
+
+		@Override
+		void close();
+	}
+
+	/** A generated class retains only structural hook indexes. The worker supplies its own values and snapshot. */
+	default PageProgram pageProgram(NativeAdjacency view, int adjacency, int filter, int bind) {
+		return null;
+	}
 
 	/**
 	 * Equality/hashing at the terminal DISTINCT/GROUP BY boundary. Upstream filters and probes continue to use this

@@ -19,17 +19,33 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterValue;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelAdjacencyCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelProjectionCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Contracts for the flattened page/root partition plan used by IR workers. The plan stores one descriptor per plane,
@@ -343,6 +359,123 @@ class LmdbNativeKernelPartitionsPageTest {
 		assertEquals(7L, plan.unitCount());
 		assertEquals(1, plan.plane(0).predicateOrdinal());
 		assertEquals(LmdbNativeKernelPartitions.UnitKind.PAGE, plan.plane(0).kind());
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void workerSkipsRejectedPagesReducesAcceptedPagesAndFiltersOnlyTheBoundary(boolean generated) throws Exception {
+		var view = new PageAdjacency(3, 6, false) {
+			@Override
+			public AdjacencyPageCursor openPageCursor() {
+				return new Pages(0, 3, false) {
+					@Override
+					public int rowCount() {
+						return 2;
+					}
+
+					@Override
+					public int fiberCount() {
+						return 2;
+					}
+
+					@Override
+					public long quadCount() {
+						return 5L;
+					}
+
+					@Override
+					public long firstRow() {
+						return 10L + 2 * firstPageOrdinal();
+					}
+
+					@Override
+					public long rowAt(int index) {
+						assertEquals(1, firstPageOrdinal(), "conclusive pages must never read the payload");
+						return firstRow() + index;
+					}
+
+					@Override
+					public long rowQuadCount(int index) {
+						return 2L + index;
+					}
+				};
+			}
+		};
+		var hooks = mock(KernelHooks.class, CALLS_REAL_METHODS);
+		List<Long> visited = new ArrayList<>();
+		List<Long> filtered = new ArrayList<>();
+		when(hooks.pageProgram(view, 0, 0, -1)).thenReturn(new KernelHooks.PageProgram() {
+			@Override
+			public int decision(long ordinal, AdjacencyPageCursor page) {
+				visited.add(ordinal);
+				return 1 - Math.toIntExact(ordinal);
+			}
+
+			@Override
+			public void finishPage() {
+			}
+
+			@Override
+			public void close() {
+			}
+		});
+		when(hooks.testFilter(eq(0), anyLong(), anyLong(), anyLong())).thenAnswer(invocation -> {
+			long key = invocation.getArgument(1);
+			filtered.add(key);
+			return key < 13;
+		});
+		Kernel ir = new Kernel(2, List.of(new EnumerateAdjKeys(0, 0, 1),
+				new FilterValue(0, new Operand[] { Operand.col(0) }, true)),
+				new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
+						OutputMods.none()));
+		var execution = generated ? KernelCompilationTestSupport.compile(ir)
+				: LmdbNativeKernelInterpreter.forAggregate(ir);
+		assertNotNull(execution);
+		try {
+			execution.bind(new KernelContext(new NativeAdjacency[] { view }, new long[0], new long[0], new long[0][],
+					hooks));
+			long[] result = new long[1];
+			assertEquals(1, execution.fill(result, 1));
+			assertEquals(7L, result[0]);
+			assertEquals(List.of(0L, 1L, 2L), visited);
+			assertEquals(List.of(12L, 13L), filtered);
+		} finally {
+			execution.close();
+		}
+	}
+
+	@Test
+	void workerPageBoundsUseGlobalOrdinalsAndRejectOutsideWindow() {
+		long[][] metadata = new long[7][];
+		var source = new PageAdjacency(7, 7, true) {
+			@Override
+			public boolean readLexicalBounds(long page, long[] target) {
+				var published = metadata[Math.toIntExact(page)];
+				if (published == null) {
+					return false;
+				}
+				System.arraycopy(published, 0, target, 0, published.length);
+				return true;
+			}
+
+			@Override
+			public boolean publishLexicalBounds(long page, long[] bounds) {
+				metadata[Math.toIntExact(page)] = bounds.clone();
+				return true;
+			}
+		};
+		var left = new LmdbNativeKernelPartitions.PageWindowView(source, 1, 3);
+		var right = new LmdbNativeKernelPartitions.PageWindowView(source, 3, 7);
+		long[] bounds = { 11, 13, 17, 19, 23 };
+		assertTrue(right.publishLexicalBounds(0, bounds));
+		assertArrayEquals(bounds, metadata[3]);
+		assertFalse(left.readLexicalBounds(0, new long[5]));
+		assertFalse(left.readLexicalBounds(2, new long[5]));
+		assertFalse(right.publishLexicalBounds(-1, bounds));
+		assertFalse(right.publishLexicalBounds(4, bounds));
+		long[] actual = new long[5];
+		assertTrue(right.readLexicalBounds(0, actual));
+		assertArrayEquals(bounds, actual);
 	}
 
 	@Test
@@ -796,7 +929,7 @@ class LmdbNativeKernelPartitionsPageTest {
 		}
 	}
 
-	private static final class Pages implements AdjacencyPageCursor {
+	private static class Pages implements AdjacencyPageCursor {
 		private final int to;
 		private final boolean contexts;
 		private int page;

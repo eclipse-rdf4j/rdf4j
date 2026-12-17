@@ -4444,6 +4444,9 @@ final class LmdbNativeKernelEmitter {
 				source.append("                    case ")
 						.append(level)
 						.append(": accepted = ")
+						.append(level == LmdbNativeProducerSchedule.ROOT && schedule.canBypassRootTest(kernel)
+								? "physical.wholePageMatches() || "
+								: "")
 						.append(site.programs.get(level))
 						.append("(); break;\n");
 			}
@@ -4691,6 +4694,11 @@ final class LmdbNativeKernelEmitter {
 			int siteId = site.id;
 			Node producer = schedule.producer;
 			if (producer instanceof EnumerateAdjKeys keys) {
+				var pageSite = schedule.pageSite(kernel);
+				if (pageSite != null) {
+					return "KernelProjectionCursor.fixed(a" + keys.adjacency + ", hooks, " + keys.adjacency + ", "
+							+ pageSite.filter() + ", " + pageSite.bind() + ", " + pageSite.reduce() + ")";
+				}
 				return keys.wildcard
 						? "KernelProjectionCursor.wildcardKeys(wa" + keys.adjacency + ", "
 								+ keys.runtimePredicate.token() + ")"

@@ -50,6 +50,10 @@ interface NativeBooleanFilter {
 		return accept(row);
 	}
 
+	/** Preserve optimizer feedback when an exact page proof replaces the individual filter calls. */
+	default void recordPageOutcome(boolean accepted, long rows) {
+	}
+
 	/** Null keeps the full row protocol, including any unrecognized decorator. */
 	default KernelScalar.Binding scalarBinding() {
 		return null;
@@ -166,6 +170,11 @@ final class PlannedNativeBooleanFilter implements NativeBooleanFilter {
 	@Override
 	public boolean acceptRun(RowState row, long rows) {
 		return delegate.acceptRun(row, rows);
+	}
+
+	@Override
+	public void recordPageOutcome(boolean accepted, long rows) {
+		delegate.recordPageOutcome(accepted, rows);
 	}
 
 	@Override
@@ -333,6 +342,11 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 	@Override
 	public boolean acceptRun(RowState row, long rows) {
 		return record(delegate.acceptRun(row, rows), rows);
+	}
+
+	@Override
+	public void recordPageOutcome(boolean accepted, long rows) {
+		record(accepted, rows);
 	}
 
 	@Override

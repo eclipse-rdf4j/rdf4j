@@ -184,6 +184,10 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		return match(buffer, offset, 0, length, null, null);
 	}
 
+	byte[] directPrefix() {
+		return kind == Kind.STARTS_WITH && mode == CaseMode.NONE ? needle : null;
+	}
+
 	/** The caller holds the native record lease for the duration of the lexical scan. */
 	Decision match(long address, int length) {
 		if (kind == Kind.STARTS_WITH && mode == CaseMode.NONE) {

@@ -605,6 +605,11 @@ final class LmdbNativeValueCodec {
 				&& owned.ownsStoreIds(valueStore) && owned.kind(id) == NativeIdKind.STORE;
 	}
 
+	private static LmdbNativePageProgram pageProgram(LmdbNativeSlotReader reader) {
+		return reader instanceof RowState state ? state.pageProgram
+				: reader instanceof KernelScalarInput input ? input.pageProgram() : null;
+	}
+
 	/** The generated worker can supply the current ID without copying it into its scratch row. */
 	int lexical(LmdbNativeSlotReader row, int slot, long id, boolean strAccess, NativeLexicalOps op) {
 		if (valueStore == null || row.summaryCell(slot) != null
@@ -621,7 +626,7 @@ final class LmdbNativeValueCodec {
 				&& !valueStore.getFormat().isLegacy()) {
 			return new IriReader(op).evaluate(id);
 		}
-		return lexical(valueStore, id, strAccess, op);
+		return lexical(valueStore, id, strAccess, op, pageProgram(row));
 	}
 
 	/** On a cold namespace, release the borrowed local name before resolving the namespace and retry once. */
@@ -684,10 +689,11 @@ final class LmdbNativeValueCodec {
 			}
 			source = scope.delegate;
 		}
-		return source.idSpace() instanceof ValueStore store ? lexical(store, id, strAccess, op) : -1;
+		return source.idSpace() instanceof ValueStore store ? lexical(store, id, strAccess, op, null) : -1;
 	}
 
-	private static int lexical(ValueStore store, long id, boolean strAccess, NativeLexicalOps op) {
+	private static int lexical(ValueStore store, long id, boolean strAccess, NativeLexicalOps op,
+			LmdbNativePageProgram program) {
 		if (id == 0L || id == NativeLmdbQuerySource.UNKNOWN_ID || store.getFormat().isLegacy()) {
 			return -1;
 		}
@@ -706,10 +712,13 @@ final class LmdbNativeValueCodec {
 		reader.datatype = datatype;
 		reader.strAccess = strAccess;
 		reader.operation = op;
+		reader.program = program;
+		reader.id = id;
 		try {
 			return literalDecision(store, id, reader, reader) == Decision.TRUE ? reader.result : -1;
 		} finally {
 			reader.operation = null;
+			reader.program = null;
 			reader.datatype = null;
 		}
 	}
@@ -805,6 +814,8 @@ final class LmdbNativeValueCodec {
 			}
 		}
 		reader.matcher = matcher;
+		reader.program = pageProgram(row);
+		reader.id = id;
 		reader.datatype = datatype;
 		reader.strAccess = strAccess;
 		try {
@@ -816,6 +827,7 @@ final class LmdbNativeValueCodec {
 			return decision;
 		} finally {
 			reader.matcher = null;
+			reader.program = null;
 			reader.datatype = null;
 		}
 	}
@@ -831,6 +843,8 @@ final class LmdbNativeValueCodec {
 		private int nextMatch;
 		private LmdbNativeStringMatcher matcher;
 		private NativeLexicalOps operation;
+		private LmdbNativePageProgram program;
+		private long id;
 		private int result;
 		private CoreDatatype datatype;
 		private boolean strAccess;
@@ -888,8 +902,26 @@ final class LmdbNativeValueCodec {
 				return Decision.DECLINE;
 			}
 			int lexical = header.languageOffset + header.languageLength;
-			return operation == null ? matcher.match(address + lexical, length - lexical)
-					: scan(address + lexical, length - lexical, null, null);
+			int size = length - lexical;
+			long bytes = address + lexical;
+			if (program != null && program.observing() && (header.languageLength > 0
+					|| header.referenceId == 0 || datatype == CoreDatatype.XSD.STRING)) {
+				// Reuse prefix validation for the length proof. Even a failed match must validate its suffix.
+				byte[] prefix = operation == null ? matcher.directPrefix() : operation.directPrefix();
+				int points = NativeLexicalOps.LENGTH.scan(bytes, size, null, null);
+				if (points >= 0) {
+					program.observe(id, bytes, size, points, header.languageLength > 0);
+					if (prefix != null) {
+						result = NativeLexicalOps.matchesBytes(bytes, size, prefix) ? 1 : 0;
+						return operation != null || result != 0 ? Decision.TRUE : Decision.FALSE;
+					}
+					if (operation == NativeLexicalOps.LENGTH) {
+						result = points;
+						return Decision.TRUE;
+					}
+				}
+			}
+			return operation == null ? matcher.match(bytes, size) : scan(bytes, size, null, null);
 		}
 
 		@Override

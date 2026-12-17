@@ -36,7 +36,7 @@ final class LmdbNativeLexicalPageBounds {
 			while (pages.advance()) {
 				row.cancellation.check();
 				String low = null, high = null;
-				if (view.readLexicalBounds(ordinal, bounds)) {
+				if (view.readLexicalBounds(ordinal, bounds) && bounds[0] != 0) {
 					low = codec.decode(bounds[0], ValuePosition.OBJECT).label();
 					high = codec.decode(bounds[1], ValuePosition.OBJECT).label();
 				} else {
@@ -83,7 +83,7 @@ final class LmdbNativeLexicalPageBounds {
 		}
 	}
 
-	private static long prefix(String text) {
+	static long prefix(String text) {
 		long value = 0;
 		for (int i = 0; i < Math.min(4, text.length()); i++) {
 			value |= (long) text.charAt(i) << (48 - i * 16);
@@ -102,56 +102,48 @@ final class LmdbNativeLexicalPageBounds {
 				&& (count.slot < 0 || count.slot != pattern.o.slot && count.slot != pattern.s.slot)) {
 			return null;
 		}
-		var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(input.filter),
-				pattern.o.slot);
-		if (filter == null || filter.stored() == null) {
+		var predicate = LmdbNativePagePredicate.compile(input.filter, pattern.o.slot);
+		if (predicate == null || row.pageProgram != null) {
 			return null;
 		}
-		var recipe = filter.stored().recipe();
-		if (recipe.kind() != LmdbNativeStringMatcher.Kind.STARTS_WITH
-				|| recipe.mode() != LmdbNativeStringMatcher.CaseMode.NONE) {
-			return null;
-		}
-		String needle = recipe.needle();
-		if (needle.isEmpty()) {
-			return null;
-		}
-		long mask = -1L << (64 - 16 * Math.min(4, needle.length()));
-		long target = prefix(needle);
-		int length = needle.codePointCount(0, needle.length());
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
 			if (memory == null) {
 				return null;
 			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, false)) {
-				long[] bounds = new long[5];
-				if (!LmdbNativeDistinctRootCount.eligible(view) || !view.readLexicalBounds(0, bounds)) {
+				if (!LmdbNativeDistinctRootCount.eligible(view) || !worthReducing(view, predicate)) {
 					return null;
 				}
-				try (var pages = view.openPageCursor()) {
-					if (pages == null) {
+				try (var pages = view.openPageCursor();
+						var program = LmdbNativePageProgram.create(view, row, predicate)) {
+					if (pages == null || program == null) {
 						return null;
 					}
 					long ordinal = 0, total = 0;
 					while (pages.advance()) {
 						row.cancellation.check();
-						if (ordinal != 0 && !view.readLexicalBounds(ordinal, bounds)) {
-							return null;
-						}
-						ordinal++;
-						long low = bounds[2] & mask;
-						long high = bounds[3] & mask;
-						if ((int) bounds[4] < length || Long.compareUnsigned(target, low) < 0
-								|| Long.compareUnsigned(target, high) > 0) {
+						int decision = program.decision(ordinal++, pages);
+						if (decision != 0) {
+							input.filter.recordPageOutcome(decision > 0, pages.quadCount());
+							if (decision > 0) {
+								total = Math.addExact(total, pages.quadCount());
+							}
 							continue;
 						}
-						// A padded prefix alone cannot distinguish a short string from trailing NULs.
-						if (needle.length() > 4 || low != target || high != target
-								|| bounds[4] >>> 32 < needle.length()) {
-							return null;
+						for (int i = 0; i < pages.rowCount(); i++) {
+							row.cancellation.check();
+							long weight = pages.rowQuadCount(i);
+							int mark = row.mark();
+							try {
+								if (row.bind(pattern.o.slot, pages.rowAt(i)) && input.filter.acceptRun(row, weight)) {
+									total = Math.addExact(total, weight);
+								}
+							} finally {
+								row.rollback(mark);
+							}
 						}
-						total = Math.addExact(total, pages.quadCount());
+						program.finishPage();
 					}
 					if (ordinal != view.pageCount()) {
 						return null;
@@ -161,5 +153,26 @@ final class LmdbNativeLexicalPageBounds {
 				}
 			}
 		}
+	}
+
+	// Only bypass parallel competition when a bounded sample indicates little residual work. The sample
+	// changes cost, never correctness. Every actual page still has to pass its own proof.
+	private static boolean worthReducing(NativeAdjacency view, LmdbNativePagePredicate predicate) {
+		if (!predicate.requiresLexicalBounds()) {
+			return false;
+		}
+		long n = view.pageCount();
+		if (n <= 4) {
+			return LmdbNativePagePredicate.hasBounds(view);
+		}
+		int samples = (int) Math.min(16, n);
+		int resolved = 0;
+		long[] bounds = new long[5];
+		for (int i = 0; i < samples; i++) {
+			if (predicate.decide(view, n / samples * i, null, bounds) != 0) {
+				resolved++;
+			}
+		}
+		return resolved * 4 >= samples * 3;
 	}
 }

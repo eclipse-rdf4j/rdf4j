@@ -131,6 +131,11 @@ final class LmdbNativeFactorAlgebra {
 				return LmdbNativeFactorRows.scalar(new FilterCursor(
 						logical(openOrdered(filter.arg, row), row), filter.filter, row), row.slots.length);
 			}
+			// Expressions and projected aliases can enter through factor algebra without opening FilterPlan.
+			var pages = LmdbNativePageFilterCursor.tryOpen(filter.arg, filter.filter, filter.filterMask, row);
+			if (pages != null) {
+				return LmdbNativeFactorRows.scalar(pages, row.slots.length);
+			}
 			LmdbNativeFactorCursor input = open(filter.arg, row);
 			try {
 				return LmdbNativeFactorRows.restrict(input, filter.filter, row, reads);

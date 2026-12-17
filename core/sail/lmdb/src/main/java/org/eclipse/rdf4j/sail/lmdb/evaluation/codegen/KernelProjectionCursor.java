@@ -405,7 +405,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 
 	private boolean acceptsPage(AdjacencyPageCursor page) {
 		pagesVisited++;
-		boolean accepted = program.acceptsPage(planePredicate, page)
+		boolean accepted = (cursor == null || !cursor.pageRejected()) && program.acceptsPage(planePredicate, page)
 				&& (!page.hasCommonContext() || acceptsContext(page.commonContext()));
 		if (!accepted) {
 			pagesSkipped++;
@@ -720,6 +720,15 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		return new PlaneSource(view, null, null, null, -1L, -1L, false);
 	}
 
+	/** Generated and interpreted sites both bind a new worker-local program for each physical scan. */
+	public static Source fixed(NativeAdjacency view, KernelHooks hooks, int adjacency, int filter, int bind,
+			boolean reduce) {
+		PlaneSource source = new PlaneSource(view, null, null, null, -1L, -1L, false);
+		source.pageProgram = hooks == null ? null : hooks.pageProgram(view, adjacency, filter, bind);
+		source.reduce = reduce;
+		return source;
+	}
+
 	public static Source probe(NativeAdjacency view, long root) {
 		return new PlaneSource(view, null, null, null, root, -1L, true);
 	}
@@ -789,6 +798,8 @@ public final class KernelProjectionCursor implements AutoCloseable {
 	};
 
 	private static final class PlaneSource implements Source {
+		private KernelHooks.PageProgram pageProgram;
+		private boolean reduce;
 		private NativeAdjacency fixed;
 		private NativeLmdbQuerySource.DynamicAdjacency dynamic;
 		private NativeLmdbQuerySource.WildcardAdjacency wildcard;
@@ -920,8 +931,12 @@ public final class KernelProjectionCursor implements AutoCloseable {
 				}
 				return KernelAdjacencyCursor.openRun(view, root, run, cancellation, null);
 			}
-			return fixed != null ? KernelAdjacencyCursor.open(fixed, proof, contexts, cancellation, null)
+			var cursor = fixed != null ? KernelAdjacencyCursor.open(fixed, proof, contexts, cancellation, null)
 					: KernelAdjacencyCursor.open(wildcard, proof, contexts, cancellation, null);
+			if (cursor != null && pageProgram != null) {
+				cursor.bindPageProgram(pageProgram, reduce);
+			}
+			return cursor;
 		}
 
 		@Override
@@ -941,6 +956,11 @@ public final class KernelProjectionCursor implements AutoCloseable {
 
 		@Override
 		public void close() {
+			if (pageProgram != null) {
+				var owned = pageProgram;
+				pageProgram = null;
+				owned.close();
+			}
 			if (row != null) {
 				row.close();
 				row = null;

@@ -67,9 +67,12 @@ final class RowState implements LmdbNativeSlotReader {
 	NativeLmdbQuerySource.AdjacencyAccessObserver probeWorkObserver;
 	/** Scratch-row-only mandate for a bounded, snapshot-pinned LMDB sweep. */
 	boolean directLmdbSweep;
+	LmdbNativePageProgram pageProgram;
 	PathResultMemo pathEstimateMemos;
 	/** Replay the ordinary generic source order without mandating adjacency or LMDB. */
 	boolean encounterOrderRequired;
+	/** A reducer observes the original scan direction even when it can consume grouped rows. */
+	boolean preserveScanDirection;
 	NativeRowDemand demand = NativeRowDemand.ALL;
 	private long demandRowsConsumed;
 	/** The root result consumer reads this carrier without binding or nesting other operators on it. */
@@ -189,6 +192,7 @@ final class RowState implements LmdbNativeSlotReader {
 		this.directLmdbSweep = original.directLmdbSweep;
 		this.pathEstimateMemos = original.pathEstimateMemos;
 		this.encounterOrderRequired = encounterOrder;
+		this.preserveScanDirection = original.preserveScanDirection;
 		this.demand = original.demand;
 		this.demandRowsConsumed = original.demandRowsConsumed;
 		this.terminalKernelOutput = original.terminalKernelOutput;
@@ -505,6 +509,7 @@ final class RowState implements LmdbNativeSlotReader {
 		copy.lateralOccurrence = lateralOccurrence;
 		copy.logicalSolutionIdentity = logicalSolutionIdentity;
 		copy.encounterOrderRequired = encounterOrderRequired;
+		copy.preserveScanDirection = preserveScanDirection;
 		copy.demand = demand;
 		copy.demandRowsConsumed = demandRowsConsumed;
 		copy.parallelOwnership = parallelOwnership;
@@ -548,6 +553,7 @@ final class RowState implements LmdbNativeSlotReader {
 		copy.lateralOccurrence = lateralOccurrence;
 		copy.logicalSolutionIdentity = logicalSolutionIdentity;
 		copy.encounterOrderRequired = encounterOrderRequired;
+		copy.preserveScanDirection = preserveScanDirection;
 		copy.parallelOwnership = parallelOwnership;
 		return copy;
 	}
@@ -595,6 +601,7 @@ final class RowState implements LmdbNativeSlotReader {
 		lexicalScopeDepth = parent.lexicalScopeDepth;
 		logicalSolutionIdentity = parent.logicalSolutionIdentity;
 		encounterOrderRequired = parent.encounterOrderRequired;
+		preserveScanDirection = parent.preserveScanDirection;
 		parallelOwnership = parent.parallelOwnership;
 	}
 

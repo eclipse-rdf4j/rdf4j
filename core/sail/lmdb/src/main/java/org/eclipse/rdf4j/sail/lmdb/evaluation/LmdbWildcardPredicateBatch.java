@@ -349,8 +349,9 @@ final class LmdbWildcardPredicateBatch {
 	}
 
 	static boolean filtersRoots(BatchCursor cursor) {
-		return cursor instanceof PredicateMajorPayloadCursor payload && payload.scan != null
-				&& payload.scan.rootFilters() > 0;
+		return cursor instanceof LmdbNativePageFilterCursor
+				|| cursor instanceof PredicateMajorPayloadCursor payload && payload.scan != null
+						&& payload.scan.rootFilters() > 0;
 	}
 
 	/** General bag-preserving wildcard candidate for an arbitrary multi-join consumer. */
@@ -508,6 +509,13 @@ final class LmdbWildcardPredicateBatch {
 		if (!pattern.p.isConstant() && !enabled()) {
 			return null;
 		}
+		if (!scan.bySubject() && scan.rootFilters() == 1) {
+			MaskedFilter root = scan.filters().getFirst();
+			BatchCursor pages = LmdbNativePageFilterCursor.tryOpen(pattern, root.filter, root.mask, row);
+			if (pages != null) {
+				return wrapResidualFilters(scan, row, pages);
+			}
+		}
 		int nodeSlot = scan.bySubject() ? pattern.s.slot : pattern.o.slot;
 		var shape = new Shape(SlotPlan.singleton(), pattern, null, nodeSlot, pattern.p.slot, scan.bySubject(),
 				false, true, new MaskedFilter[0], Demand.PAYLOAD);
@@ -515,6 +523,10 @@ final class LmdbWildcardPredicateBatch {
 		if (cursor == null) {
 			return null;
 		}
+		return wrapResidualFilters(scan, row, cursor);
+	}
+
+	private static BatchCursor wrapResidualFilters(LmdbNativeFilteredScan scan, RowState row, BatchCursor cursor) {
 		for (int i = scan.rootFilters(); i < scan.filters().size(); i++) {
 			MaskedFilter filter = scan.filters().get(i);
 			cursor = new FilterBatchCursor(cursor, filter.filter, row, filter.mask);

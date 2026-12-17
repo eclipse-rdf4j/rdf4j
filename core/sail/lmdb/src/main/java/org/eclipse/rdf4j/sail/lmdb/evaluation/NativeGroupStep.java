@@ -3362,6 +3362,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	}
 
 	boolean initialize(RowState row) {
+		row.preserveScanDirection |= !NativeGroupResultCursor.allowsReorderedGrouping(this);
 		if (resultMemoryScope == null) {
 			resultMemoryScope = row.memoryScope;
 		}

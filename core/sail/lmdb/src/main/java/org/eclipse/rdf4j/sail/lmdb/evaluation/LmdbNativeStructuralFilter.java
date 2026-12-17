@@ -103,7 +103,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 	}
 
 	/** Only unflagged fixed-width patterns with optional start anchor and dot wildcards. */
-	private static boolean boundedRegex(Regex regex) {
+	static boolean boundedRegex(Regex regex) {
 		if (regex.getFlagsArg() != null
 				&& !"".equals(LmdbNativeScalarExpressionCompiler.simpleStringConstant(regex.getFlagsArg()))) {
 			return false;

@@ -267,6 +267,12 @@ final class NativeFilterLease {
 		}
 
 		@Override
+		public void recordPageOutcome(boolean accepted, long rows) {
+			entry.used = true;
+			entry.attempt.recordPageOutcome(accepted, rows);
+		}
+
+		@Override
 		public KernelScalar.Binding scalarBinding() {
 			var binding = entry.attempt.scalarBinding();
 			return binding == null ? null : binding.observe(input -> {

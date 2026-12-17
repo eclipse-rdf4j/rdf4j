@@ -234,6 +234,7 @@ class NativeAggregateMetadataCostTest {
 		var values = SimpleValueFactory.getInstance();
 		var label = values.createIRI(EX + "label");
 		var category = values.createIRI(EX + "category");
+		var uniform = values.createIRI(EX + "uniform");
 		// Enough distinct roots to amortize worker startup. Both predicates have the same number of rows.
 		int roots = 65_536;
 		try (var connection = repository.getConnection()) {
@@ -242,11 +243,14 @@ class NativeAggregateMetadataCostTest {
 				var value = values.createLiteral((i % 2 == 0 ? "Company " : "Service ") + i);
 				var company = values.createIRI(EX + "company" + i);
 				connection.add(company, label, value);
+				var clustered = values.createLiteral("Commercial name " + i);
+				connection.add(company, uniform, clustered);
 				var repeated = values.createLiteral("Company " + i % OBJECT_COUNT);
 				connection.add(company, category, repeated);
 				if (i % 16 == 0) {
 					var affiliate = values.createIRI(EX + "affiliate" + i);
 					connection.add(affiliate, label, value);
+					connection.add(affiliate, uniform, clustered);
 					connection.add(affiliate, category, repeated);
 				}
 			}
@@ -301,6 +305,41 @@ class NativeAggregateMetadataCostTest {
 						LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS), SCANNED_ROW));
 				assertTrue(price(small, LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS) < price(small, route));
 				assertEquals(repeatedReference, rows(repeated, null));
+			}
+		}
+		// A complete scan of a fresh incoming plane learns its page bounds. Exercise both worker partitioning
+		// and the serial paths against the same metadata without routing through the dedicated COUNT shortcut.
+		String pattern = "WHERE { ?s <" + uniform + "> ?o ";
+		String learn = "SELECT (COUNT(*) AS ?count) " + pattern + " FILTER REGEX(?o, '^C') }";
+		String sum = "SELECT (SUM(<http://www.w3.org/2001/XMLSchema#integer>(STRSTARTS(?o, 'Com'))) AS ?count) "
+				+ pattern + "}";
+		String absent = sum.replace("'Com'", "'Zur'");
+		long total = roots + roots / 16;
+		for (boolean interpreted : List.of(false, true)) {
+			System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(!interpreted));
+			System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, Boolean.toString(interpreted));
+			String serial = interpreted ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED
+					: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE;
+			String parallel = interpreted ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED
+					: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL;
+			var first = explain(learn, parallel);
+			Long pages = longMetric(first, "lexicalPagesConsideredActual");
+			assertNotNull(pages, first::toString);
+			assertTrue(pages > 1);
+			assertEquals(pages, longMetric(first, interpreted ? "lexicalPagesAcceptedActual"
+					: "lexicalPagesLearnedActual"), first::toString);
+			for (String mode : List.of(serial, parallel)) {
+				assertEquals(List.of("count=\"" + total + "\"^^<http://www.w3.org/2001/XMLSchema#integer>"),
+						rows(sum, mode));
+				assertEquals(List.of("count=\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>"), rows(absent, mode));
+				var accepted = explain(sum, mode);
+				var rejected = explain(absent, mode);
+				assertEquals(pages, longMetric(accepted, "lexicalPagesAcceptedActual"), accepted::toString);
+				assertEquals(pages, longMetric(rejected, "lexicalPagesRejectedActual"), rejected::toString);
+				assertEquals(total, longMetric(rejected, "lexicalRowsRejectedActual"));
+				if (mode.equals(parallel)) {
+					assertEquals(0L, longMetric(rejected, "nativeIrParallelRootsVisitedActual"));
+				}
 			}
 		}
 	}

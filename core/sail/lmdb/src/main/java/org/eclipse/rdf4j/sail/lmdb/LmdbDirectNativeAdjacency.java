@@ -725,6 +725,13 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public boolean readLexicalGroup(long firstPage, long[] target) {
+		ensureOpen();
+		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
+				&& base.lexicalGroup(basePredicateOrdinal, plane, baseKeys.pageCount(), firstPage, target);
+	}
+
+	@Override
 	public boolean publishLexicalBounds(long page, long[] bounds) {
 		return lexicalBounds(page, bounds, true);
 	}

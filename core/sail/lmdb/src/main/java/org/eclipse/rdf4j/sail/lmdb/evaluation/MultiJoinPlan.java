@@ -323,8 +323,7 @@ final class MultiJoinPlan implements SlotPlan {
 			row.runtimePlan.actualOrder(plan.order);
 		}
 		SlotPlan[] ordered = plan.order;
-		RowCursor cursor = ordered[0].open(row);
-		cursor = applyFilters(cursor, plan.filterDepth, 0, row);
+		RowCursor cursor = openFirst(ordered[0], plan.filterDepth, row);
 		long leftProduced = ordered[0].producedMask();
 		for (int i = 1; i < upToExclusive; i++) {
 			cursor = new JoinCursor(cursor, ordered[i], row, leftProduced);
@@ -332,6 +331,27 @@ final class MultiJoinPlan implements SlotPlan {
 			leftProduced |= ordered[i].producedMask();
 		}
 		return cursor;
+	}
+
+	/** Only the first scheduled predicate can move into the producer without crossing another filter. */
+	private RowCursor openFirst(SlotPlan first, int[] depths, RowState row) throws IOException {
+		RowCursor cursor = null;
+		for (int i = 0; i < depths.length; i++) {
+			if (depths[i] != 0) {
+				continue;
+			}
+			if (cursor == null) {
+				if (first instanceof PatternPlan && row.boundMask() == 0L && SlotPlan.encounterOrderReplaySafe(this)) {
+					cursor = LmdbNativePageFilterCursor.tryOpen(first, filters[i].filter, filters[i].mask, row);
+				}
+				if (cursor != null) {
+					continue;
+				}
+				cursor = first.open(row);
+			}
+			cursor = new FilterCursor(cursor, filters[i].filter, row);
+		}
+		return cursor == null ? first.open(row) : cursor;
 	}
 
 	/**

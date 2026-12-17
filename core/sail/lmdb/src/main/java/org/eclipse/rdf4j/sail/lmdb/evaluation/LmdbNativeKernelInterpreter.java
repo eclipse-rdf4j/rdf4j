@@ -1322,6 +1322,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private final class ProjectionProgram implements KernelProjectionCursor.Program {
 		final LmdbNativeProducerSchedule schedule;
 		final boolean directAggregate;
+		final boolean canBypassRootTest;
 		final int[] physicalColumns;
 		final Op[] entry = new Op[LmdbNativeProducerSchedule.GRAINS];
 		final long[][] saved = new long[LmdbNativeProducerSchedule.GRAINS][];
@@ -1335,6 +1336,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		ProjectionProgram(LmdbNativeProducerSchedule schedule) {
 			this.schedule = schedule;
 			this.directAggregate = directAggregate(schedule);
+			this.canBypassRootTest = schedule.canBypassRootTest(kernel);
 			var layout = schedule.layout;
 			physicalColumns = new int[] { -1, layout.predicateCol(), layout.rootCol(), layout.neighborCol(),
 					layout.contextCol() };
@@ -1458,6 +1460,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		private KernelProjectionCursor.Source source(KernelProjectionCursor.Owner reusableOwner) {
 			Node producer = schedule.producer;
 			if (producer instanceof EnumerateAdjKeys keys) {
+				var pageSite = schedule.pageSite(kernel);
+				if (pageSite != null) {
+					return KernelProjectionCursor.fixed(context.adjacencies[keys.adjacency], hooks, keys.adjacency,
+							pageSite.filter(), pageSite.bind(), pageSite.reduce());
+				}
 				return keys.wildcard
 						? KernelProjectionCursor.wildcardKeys(context.wildcardAdjacencies[keys.adjacency],
 								read(keys.runtimePredicate))
@@ -1513,7 +1520,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			if (directAggregate) {
 				return true;
 			}
-			if (entry[level] != null) {
+			if (entry[level] != null && !(canBypassRootTest && level == LmdbNativeProducerSchedule.ROOT
+					&& physical.wholePageMatches())) {
 				ProjectionProgram previous = activeProjection;
 				activeProjection = this;
 				try {

@@ -91,6 +91,10 @@ final class NativeLexicalOps {
 		return pipeline == null ? kind.ordinal() : Kind.values().length;
 	}
 
+	String startsNeedle() {
+		return kind == Kind.STARTS ? new String(needle, 0, needle.length) : null;
+	}
+
 	int width() {
 		return needle.length;
 	}
@@ -189,7 +193,11 @@ final class NativeLexicalOps {
 	}
 
 	/** The needle is valid UTF-8. On mismatch validation must restart at a known character boundary. */
-	static int matchPrefix(long address, int size, byte[] utf8) {
+	byte[] directPrefix() {
+		return startsBytes;
+	}
+
+	static boolean matchesBytes(long address, int size, byte[] utf8) {
 		boolean matched = utf8.length <= size;
 		for (int i = 0; matched && i < utf8.length; i++) {
 			if (i != 0 && i % LmdbNativeStringMatcher.CHUNK_BYTES == 0) {
@@ -197,6 +205,11 @@ final class NativeLexicalOps {
 			}
 			matched = MemoryUtil.memGetByte(address + i) == utf8[i];
 		}
+		return matched;
+	}
+
+	static int matchPrefix(long address, int size, byte[] utf8) {
+		boolean matched = matchesBytes(address, size, utf8);
 		// Only validate the remaining bytes. LENGTH skips whole ASCII words and polls once per chunk.
 		int skip = matched ? utf8.length : 0;
 		if (skip == size) {

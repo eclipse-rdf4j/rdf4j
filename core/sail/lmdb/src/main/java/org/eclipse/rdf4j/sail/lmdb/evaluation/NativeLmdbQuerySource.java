@@ -1520,11 +1520,21 @@ public interface NativeLmdbQuerySource {
 
 		/**
 		 * Copies an exact lexical summary of an immutable incoming page into five longs (minimum and maximum term IDs,
-		 * lower and upper lexical prefixes, packed length bounds). Page -1 addresses the whole incoming domain and
-		 * supplies only the two winner IDs, either of which may still be unknown (zero).
+		 * lower and upper lexical prefixes, packed length bounds). Zero in the first word marks a range without winner
+		 * IDs. In that case the second word is -1 for plain strings or -2 if language tags occur. Page -1 addresses the
+		 * whole incoming domain and supplies only the two winner IDs, either of which may still be unknown (zero).
 		 */
 		@InternalUseOnly
 		default boolean readLexicalBounds(long page, long[] target) {
+			return false;
+		}
+
+		@InternalUseOnly
+		int LEXICAL_GROUP_PAGES = 64;
+
+		/** Complete aligned group of consecutive pages. No individual winner IDs are implied. */
+		@InternalUseOnly
+		default boolean readLexicalGroup(long firstPage, long[] target) {
 			return false;
 		}
 

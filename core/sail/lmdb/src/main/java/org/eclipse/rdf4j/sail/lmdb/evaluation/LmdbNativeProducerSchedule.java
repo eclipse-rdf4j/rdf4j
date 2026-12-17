@@ -488,6 +488,42 @@ final class LmdbNativeProducerSchedule {
 				fold, weightedNumeric, contextObserved, outputMask, useful, wildcard);
 	}
 
+	/**
+	 * Only the first pure root test may eliminate a page. Replacing every root by one weighted witness additionally
+	 * requires an ungrouped, single-channel reduction with no downstream value/graph dependence. The bind and filter
+	 * indexes are structural. Their operation, constants and adjacency identity are resolved by each worker.
+	 */
+	record PageSite(int filter, int bind, boolean reduce) {
+	}
+
+	boolean canBypassRootTest(Kernel kernel) {
+		var site = pageSite(kernel);
+		return site != null && site.filter() >= 0 && programs.get(ROOT).size() == 1;
+	}
+
+	PageSite pageSite(Kernel kernel) {
+		if (!(producer instanceof EnumerateAdjKeys keys) || keys.wildcard || keys.keyCol < 0) {
+			return null;
+		}
+		var terminal = aggregate && kernel.terminal instanceof Aggregate agg && agg.groupCols.length == 0
+				&& agg.outputs.length == 1 && !contextObserved && layout.contextMatch() == null
+				&& !layout.excludeDefault() && outputMask == 1 << ROOT ? agg.outputs[0] : null;
+		if (instructionGrains.length > 0 && instructionGrains[0] == ROOT
+				&& programs.get(ROOT).getFirst() instanceof FilterValue filter && filter.reusable
+				&& filter.args.length == 1 && filter.args[0].kind == Operand.COL
+				&& filter.args[0].index == keys.keyCol) {
+			boolean reduce = terminal != null && instructionGrains.length == 1
+					&& (terminal.kind == LmdbNativeKernelIr.AGG_COUNT_STAR
+							|| terminal.kind == LmdbNativeKernelIr.AGG_COUNT && terminal.col == keys.keyCol);
+			return new PageSite(filter.filterId, -1, reduce);
+		}
+		if (terminal != null && instructionGrains.length == 0 && terminal.kind == LmdbNativeKernelIr.AGG_SUM
+				&& terminal.lexicalInput != null && terminal.col == keys.keyCol) {
+			return new PageSite(-1, terminal.lexicalInput.bindId(), true);
+		}
+		return null;
+	}
+
 	int programMask() {
 		return programMask;
 	}

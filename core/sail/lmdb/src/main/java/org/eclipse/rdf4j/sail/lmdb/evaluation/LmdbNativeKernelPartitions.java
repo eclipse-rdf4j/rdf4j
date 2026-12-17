@@ -1284,6 +1284,23 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
+		public boolean readLexicalBounds(long page, long[] target) {
+			return page >= 0 && page < pageCount() && delegate.readLexicalBounds(fromPage + page, target);
+		}
+
+		@Override
+		public boolean publishLexicalBounds(long page, long[] bounds) {
+			return page >= 0 && page < pageCount() && delegate.publishLexicalBounds(fromPage + page, bounds);
+		}
+
+		@Override
+		public boolean readLexicalGroup(long page, long[] target) {
+			return page >= 0 && page <= pageCount() - LEXICAL_GROUP_PAGES
+					&& (fromPage + page) % LEXICAL_GROUP_PAGES == 0
+					&& delegate.readLexicalGroup(fromPage + page, target);
+		}
+
+		@Override
 		public AdjacencyPageCursor openPageCursor() {
 			AdjacencyPageCursor cursor = delegate.openPageCursor(fromPage, toPage);
 			if (cursor == null) {
