@@ -169,8 +169,7 @@ test('shows partial rows on a real query timeout, cleans up, then executes again
 	expect(summarizeTerminalSafely(model.body)).toMatchObject({ type: 'end' });
 	await page.locator('#query-form').waitFor({ state: 'visible' });
 	await page.locator('.CodeMirror').first().waitFor({ state: 'visible' });
-	await page.locator('#query-options-toggle').click();
-	await page.locator('#query-timeout').fill(String(QUERY_TIMEOUT_SECONDS));
+	await setQueryTimeout(page);
 
 	const values = Array.from({ length: VALUES_PER_DIMENSION }, (_, index) => String(index)).join(' ');
 	const timeoutQuery = `SELECT ?a ?b ?c WHERE { VALUES ?a { ${values} } VALUES ?b { ${values} } `
@@ -465,8 +464,7 @@ test('construct timeout leaves visibly incomplete graph statements without downl
 	await page.goto(QUERY_URL, { waitUntil: 'domcontentloaded' });
 	await page.locator('#query-form').waitFor({ state: 'visible' });
 	await page.locator('.CodeMirror').first().waitFor({ state: 'visible' });
-	await page.locator('#query-options-toggle').click();
-	await page.locator('#query-timeout').fill(String(QUERY_TIMEOUT_SECONDS));
+	await setQueryTimeout(page);
 
 	const subjects = valuesIris('s', VALUES_PER_DIMENSION);
 	const predicates = valuesIris('p', VALUES_PER_DIMENSION);
@@ -1046,6 +1044,15 @@ function repositoryConfiguration(repositoryId) {
    rdfs:label "Disposable query timeout fixture" ;
    config:rep.impl [ config:rep.type "openrdf:SailRepository" ;
       config:sail.impl [ config:sail.type "openrdf:MemoryStore" ; config:mem.persist false ] ].`;
+}
+
+async function setQueryTimeout(page) {
+	await page.locator('#query-options-toggle').click();
+	await page.locator('#query-timeout').fill(String(QUERY_TIMEOUT_SECONDS));
+	// On a narrow screen the opening panel can move Execute between pointer-down and pointer-up.
+	const panel = page.locator('#query-options-panel');
+	await expect.poll(() => panel.evaluate(element =>
+		element.getAnimations().some(animation => animation.playState === 'running'))).toBe(false);
 }
 
 async function setEditor(page, query) {
