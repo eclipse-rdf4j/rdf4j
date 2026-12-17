@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.model.vocabulary.MATHF;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs.NumericKind;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * mathf:mod(x, y): the remainder of {@code x / y} with the sign of the dividend, following XPath {@code op:numeric-mod}
@@ -46,11 +47,11 @@ public class Mod extends MathFunction {
 		try {
 			switch (kind) {
 			case INTEGER: {
-				BigInteger divisor = right.integerValue();
+				BigInteger divisor = QueryOperands.integerValue(right);
 				if (divisor.signum() == 0) {
 					throw new ValueExprEvaluationException("Division by zero in " + getURI());
 				}
-				return valueFactory.createLiteral(left.integerValue().remainder(divisor));
+				return valueFactory.createLiteral(QueryOperands.integerValue(left).remainder(divisor));
 			}
 			case DECIMAL: {
 				BigDecimal divisor = FunctionArgs.toDecimal(this, right);
@@ -60,9 +61,10 @@ public class Mod extends MathFunction {
 				return valueFactory.createLiteral(FunctionArgs.toDecimal(this, left).remainder(divisor));
 			}
 			case FLOAT:
-				return valueFactory.createLiteral(left.floatValue() % right.floatValue());
+				return valueFactory.createLiteral(QueryOperands.floatValue(left) % QueryOperands.floatValue(right));
 			default:
-				return valueFactory.createLiteral(left.doubleValue() % right.doubleValue());
+				return valueFactory
+						.createLiteral(FunctionArgs.toDouble(this, left) % FunctionArgs.toDouble(this, right));
 			}
 		} catch (NumberFormatException e) {
 			throw new ValueExprEvaluationException("Not a valid number in " + getURI(), e);

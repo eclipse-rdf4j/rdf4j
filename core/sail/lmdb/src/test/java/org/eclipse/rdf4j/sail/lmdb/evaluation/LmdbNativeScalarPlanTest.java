@@ -17,16 +17,24 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import java.io.File;
+import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
+import javax.xml.datatype.DatatypeFactory;
+import javax.xml.datatype.XMLGregorianCalendar;
+
 import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
@@ -54,11 +62,15 @@ import org.eclipse.rdf4j.query.algebra.ValueExprTripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Seconds;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Year;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Rand;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.RepositoryBNode;
+import org.eclipse.rdf4j.sail.base.SailDataset;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
@@ -70,9 +82,92 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @Isolated("Temporarily replaces a built-in function in the shared registry")
 class LmdbNativeScalarPlanTest {
+
+	@Test
+	void nativeCalendarConstantReadsSuppliedCalendar() {
+		String lexical = "2017-01-01T00:59:60.25+01:00";
+		XMLGregorianCalendar calendar = DatatypeFactory.newDefaultInstance().newXMLGregorianCalendar(lexical);
+		AtomicInteger reads = new AtomicInteger();
+		Literal value = new SimpleLiteral(" \t" + lexical + "\n", CoreDatatype.XSD.DATETIME) {
+			@Override
+			public XMLGregorianCalendar calendarValue() {
+				reads.incrementAndGet();
+				return calendar;
+			}
+		};
+		var expression = new FunctionCall(new Seconds().getURI(), new ValueConstant(value));
+		var worker = new NativeScalarPlan.WorkerContext(mock(NativeLmdbQuerySource.class),
+				mock(LmdbNativeValueCodec.class), null);
+		var step = planOf(expression).bindValue(worker);
+		assertThat(step).isNotNull();
+
+		assertThat(LmdbNativeValueCodec.toValue(step.value(reader())))
+				.isEqualTo(SimpleValueFactory.getInstance().createLiteral("60.25", CoreDatatype.XSD.DECIMAL));
+		assertThat(reads.get()).isPositive();
+		assertThat(calendar.toXMLFormat()).isEqualTo(lexical);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "17", "18446744073709551615" })
+	void nativeIntegerConstantReadsSuppliedValue(String lexical) {
+		BigInteger integer = new BigInteger(lexical);
+		AtomicInteger reads = new AtomicInteger();
+		Literal value = new SimpleLiteral(" \t" + lexical + "\n", CoreDatatype.XSD.INTEGER) {
+			@Override
+			public BigInteger integerValue() {
+				reads.incrementAndGet();
+				return integer;
+			}
+		};
+		var factory = SimpleValueFactory.getInstance();
+		var expression = new MathExpr(new ValueConstant(value), new ValueConstant(factory.createLiteral(1)),
+				MathExpr.MathOp.PLUS);
+		var worker = new NativeScalarPlan.WorkerContext(mock(NativeLmdbQuerySource.class),
+				mock(LmdbNativeValueCodec.class), null);
+		var step = planOf(expression).bindValue(worker);
+		assertThat(step).isNotNull();
+
+		assertThat(LmdbNativeValueCodec.toValue(step.value(reader())))
+				.isEqualTo(factory.createLiteral(integer.add(BigInteger.ONE)));
+		assertThat(reads.get()).isPositive();
+	}
+
+	@Test
+	void defaultParallelDictionaryReaderCanBeClosed() {
+		var source = mock(NativeLmdbQuerySource.ParallelSource.class, CALLS_REAL_METHODS);
+		try (var reader = source.openWorkerDictionaryReader()) {
+			assertThat(reader).isNotNull();
+		}
+	}
+
+	@Test
+	void nativeStrategyPreservesCustomLiteralFactory(@TempDir File directory) throws Exception {
+		var dictionary = new ValueStore(directory, new LmdbStoreConfig());
+		try {
+			var dataset = mock(SailDataset.class, withSettings().extraInterfaces(NativeLmdbQuerySource.class));
+			var source = (NativeLmdbQuerySource) dataset;
+			when(source.hasCanonicalIds()).thenReturn(true);
+			when(source.idSpace()).thenReturn(dictionary);
+			var factory = new LmdbNativeEvaluationStrategyFactory(null);
+			var statistics = new EvaluationStatistics();
+			var stock = (LmdbNativeEvaluationStrategy) factory.createEvaluationStrategy(null,
+					new SailDatasetTripleTermSource(dictionary, dataset), statistics);
+			assertThat(stock.nativeSource()).isSameAs(source);
+
+			var custom = new SimpleValueFactory() {
+			};
+			var extended = (LmdbNativeEvaluationStrategy) factory.createEvaluationStrategy(null,
+					new SailDatasetTripleTermSource(custom, dataset), statistics);
+			assertThat(extended.valueFactory()).isSameAs(custom);
+			assertThat(extended.nativeSource()).isNull();
+		} finally {
+			dictionary.close();
+		}
+	}
 
 	@ParameterizedTest
 	@CsvSource({ "'[', X, fallback", "'', -, fallback", "(b), $2, ac", "z, $, fallback", "b, $, fallback" })

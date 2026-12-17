@@ -494,6 +494,17 @@ abstract public class Shape implements ConstraintComponent, Identifiable {
 		return deactivated;
 	}
 
+	/**
+	 * @return true if every node conforms to this shape because it is deactivated or does not have any constraint. A
+	 *         constraint that is a shape, e.g. a property shape that only has a path, does not count as constraint if
+	 *         every node conforms to it.
+	 */
+	public boolean isAlwaysSatisfied() {
+		return deactivated || constraintComponents.stream()
+				.allMatch(c -> c instanceof VoidConstraintComponent
+						|| (c instanceof Shape && ((Shape) c).isAlwaysSatisfied()));
+	}
+
 	public Boolean getRdfsSubClassReasoningOverride() {
 		return rdfsSubClassReasoningOverride;
 	}

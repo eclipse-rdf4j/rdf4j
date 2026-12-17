@@ -192,11 +192,11 @@ class LmdbNativeQuoteIntervalTest {
 
 		LmdbNativeCostVector perRow = LmdbNativeCostVectors.perRow(Feature.OUTPUT_MATERIALIZATION, Double.NaN, row);
 		assertThat(perRow.high(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(UNBOUNDED);
-		assertThat(perRow.expected(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(1.5D);
+		assertThat(perRow.expected(Feature.OUTPUT_MATERIALIZATION)).isNaN();
 
 		LmdbNativeCostVector sweep = LmdbNativeCostVectors.sweep(row, Feature.INTERPRETED_ROW);
 		assertThat(sweep.high(Feature.SCANNED_ROW)).isEqualTo(UNBOUNDED);
-		assertThat(sweep.expected(Feature.SCANNED_ROW)).isEqualTo(1.5D);
+		assertThat(sweep.expected(Feature.SCANNED_ROW)).isNaN();
 	}
 
 	@Test
@@ -318,6 +318,8 @@ class LmdbNativeQuoteIntervalTest {
 		assertThat(ranked.winner()).isEqualTo(1);
 		assertThat(ranked.eliminatedBy()).containsOnlyNulls();
 		assertThat(ranked.nanos()[1].known()).isFalse();
+		assertThat(ranked.expectedNanos()[1]).isFinite().isPositive();
+		assertThat(ranked.quotedExpectedNanos()[1]).isNaN();
 	}
 
 	@Test

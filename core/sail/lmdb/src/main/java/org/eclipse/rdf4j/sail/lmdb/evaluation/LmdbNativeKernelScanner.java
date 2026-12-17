@@ -86,6 +86,19 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 		this.cursors = new ReusableCursor[scanSites.length];
 	}
 
+	/** Choose the instrumented cursor once per worker/site, retaining the ordinary reopen contract. */
+	void observe(LmdbNativePhysicalAccessTrace.Worker worker) {
+		for (int i = 0; i < cursors.length; i++) {
+			if (cursors[i] == null) {
+				var counters = worker.counters("SCAN", i);
+				if (counters != null) {
+					cursors[i] = new ObservedCursor(counters, runtimePlan == null ? null
+							: runtimePlan.adjacencyAccessAt("JaninoScan[" + i + "]"));
+				}
+			}
+		}
+	}
+
 	private static LmdbNativeKernelBindings.ScanSite[] scanSites(StatementOrder[] scanOrders) {
 		LmdbNativeKernelBindings.ScanSite[] sites = new LmdbNativeKernelBindings.ScanSite[scanOrders.length];
 		for (int i = 0; i < sites.length; i++) {
@@ -120,12 +133,18 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 		this.rootPartition = partition;
 	}
 
+	void clearRootScanRestriction() {
+		rootScanId = -1;
+		rootPartition = null;
+	}
+
 	@Override
 	public KernelQuadCursor open(int scanId, long subj, long pred, long obj, long context) {
 		try {
-			NativeLmdbQuerySource.AdjacencyAccessObserver observer = runtimePlan == null ? null
-					: runtimePlan.adjacencyAccessAt("JaninoScan[" + scanId + "]");
 			ReusableCursor cursor = cursors[scanId];
+			NativeLmdbQuerySource.AdjacencyAccessObserver observer = cursor instanceof ObservedCursor observed
+					? observed.observer
+					: runtimePlan == null ? null : runtimePlan.adjacencyAccessAt("JaninoScan[" + scanId + "]");
 			if (cursor == null) {
 				cursor = new ReusableCursor();
 				cursors[scanId] = cursor;
@@ -241,7 +260,7 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 	 * the iterator: the owning probe closes it on its next open or when the scanner shuts down, which is the contract
 	 * {@code NativeProbe} already documents.
 	 */
-	private static final class ReusableCursor implements KernelQuadCursor {
+	private static class ReusableCursor implements KernelQuadCursor {
 
 		private RecordIterator delegate;
 
@@ -261,6 +280,57 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 		@Override
 		public void close() {
 			delegate = null;
+		}
+	}
+
+	private static final class ObservedCursor extends ReusableCursor
+			implements NativeLmdbQuerySource.AdjacencyAccessObserver {
+		private final LmdbNativePhysicalAccessTrace.Counters counters;
+		private final NativeLmdbQuerySource.AdjacencyAccessObserver observer;
+		private boolean hit;
+
+		ObservedCursor(LmdbNativePhysicalAccessTrace.Counters counters,
+				NativeLmdbQuerySource.AdjacencyAccessObserver telemetry) {
+			this.counters = counters;
+			observer = PatternPlan.combineAccessObservers(telemetry, this);
+		}
+
+		@Override
+		public void access(boolean used, String reason, StatementOrder order, long s, long p, long o, long c) {
+			// A statement may be considered and rejected. Only a completed source measurement describes actual work.
+		}
+
+		@Override
+		public void measurement(boolean adjacency, long scanned, long matched, long filtered, boolean censored,
+				boolean physicalScanCount) {
+			if (physicalScanCount) {
+				counters.measuredScans++;
+				counters.decoded += scanned;
+				counters.rejected += filtered;
+			}
+		}
+
+		@Override
+		void reset(RecordIterator delegate) {
+			super.reset(delegate);
+			if (delegate != null) {
+				counters.probes++;
+				counters.lookups++;
+				hit = false;
+			}
+		}
+
+		@Override
+		public int fill(long[] quadBuffer, int maxRows) {
+			int count = super.fill(quadBuffer, maxRows);
+			if (count > 0) {
+				if (!hit) {
+					counters.hits++;
+					hit = true;
+				}
+				counters.accepted += count;
+			}
+			return count;
 		}
 	}
 }

@@ -26,7 +26,6 @@ import org.eclipse.rdf4j.http.client.QueryResponseHeartbeat;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
-import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.resultio.BasicQueryWriterSettings;
@@ -103,7 +102,7 @@ public class TupleQueryResultView extends QueryResultView {
 							TupleQueryResult resultToReport = origin == null ? pendingResult
 									: BNodeOriginTransport.map(pendingResult, origin);
 							reportingStarted = true;
-							QueryResults.report(resultToReport, qrWriter);
+							ParallelJsonTupleResult.report(resultToReport, qrWriter);
 						} catch (QueryInterruptedException e) {
 							if (isExplicitlyCancelled(model)) {
 								return;
@@ -141,8 +140,9 @@ public class TupleQueryResultView extends QueryResultView {
 						TupleQueryResult resultToReport = origin == null ? tupleQueryResult
 								: BNodeOriginTransport.map(tupleQueryResult, origin);
 						reportingStarted = true;
-						QueryResults.report(resultToReport, qrWriter);
+						ParallelJsonTupleResult.report(resultToReport, qrWriter);
 						heartbeat.complete();
+						heartbeat.close();
 					} catch (QueryInterruptedException e) {
 						handleHeartbeatFailure(model, response, e, "Query evaluation took too long");
 					} catch (QueryEvaluationException e) {
@@ -162,6 +162,7 @@ public class TupleQueryResultView extends QueryResultView {
 	}
 
 	public static void configureWriter(TupleQueryResultWriter writer, HttpServletRequest request) throws IOException {
+		configureJsonFormatting(writer);
 		if (!writer.getSupportedSettings().contains(BasicQueryWriterSettings.JSONP_CALLBACK)) {
 			return;
 		}

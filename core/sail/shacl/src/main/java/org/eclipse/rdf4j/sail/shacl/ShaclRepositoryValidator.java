@@ -147,6 +147,11 @@ public class ShaclRepositoryValidator {
 	}
 
 	private ValidationQuery generateValidationQuery(Shape shape, Resource[] dataGraph) {
+		if (shape.isAlwaysSatisfied()) {
+			// there is nothing to validate, the shape is deactivated or does not have any constraint
+			return null;
+		}
+
 		if (!shape.canValidateOnRepository()) {
 			logger.debug("Skipping shape {}: it can not be validated with SPARQL queries", shape.getId());
 			skippedShapeListener.accept(shape);

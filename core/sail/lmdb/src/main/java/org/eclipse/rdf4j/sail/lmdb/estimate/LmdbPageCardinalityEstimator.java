@@ -106,6 +106,11 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 			long keyPrefixesRead, long pageCacheHits) {
 	}
 
+	/** First key and approximate physical size of one scan range on a pinned statement index. */
+	@InternalUseOnly
+	public record RankedRange(byte[] firstKey, long estimatedRows) {
+	}
+
 	/** Exact physical key cardinality in a plain bytewise-key database. */
 	public record ExactCount(long entries, ExactWork work) {
 	}
@@ -321,6 +326,29 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 
 		private ReadView(SnapshotCache snapshot) {
 			this.snapshot = snapshot;
+		}
+
+		/** Returns null when the borrowed snapshot cannot certify plain index keys for this inclusive range. */
+		@InternalUseOnly
+		public List<RankedRange> partitionByRank(String dbName, byte[] first, byte[] last, int partitions)
+				throws IOException {
+			return partitionByRank(dbName, first, last, partitions, () -> false, null);
+		}
+
+		/** With a chunk measure, adjust physical cuts for sampled occupancy and return unknown logical weights. */
+		@InternalUseOnly
+		public List<RankedRange> partitionByRank(String dbName, byte[] first, byte[] last, int partitions,
+				BooleanSupplier cancelled, ChunkRowMeasure chunks) throws IOException {
+			SnapshotCache current = openSnapshot();
+			LmdbBtreeRangeCounter.checkCancelled(cancelled);
+			if (current.meta.txnId() != current.txnId) {
+				return null;
+			}
+			LmdbDb db = namedDb(current, dbName);
+			if (db == null || db.isEmpty() || db.flags() != 0) {
+				return null;
+			}
+			return exactCounter(current, dbName).partitionByRank(db, first, last, partitions, cancelled, chunks);
 		}
 
 		public long totalEntries(String dbName) throws IOException {

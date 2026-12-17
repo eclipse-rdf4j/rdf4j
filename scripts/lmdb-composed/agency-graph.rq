@@ -1,0 +1,10 @@
+PREFIX pc: <urn:rdf4j:lmdb:procurement:>
+SELECT ?archive ?buyer ?award ?supplier ?value ?certificate
+WHERE {
+  GRAPH ?archive {
+    { SELECT ?buyer ?award ?supplier ?value ?certificate WHERE {
+        ?award pc:contractingAuthority ?buyer ; pc:awardedTo ?supplier ; pc:awardValue ?value .
+        OPTIONAL { ?supplier pc:holdsCertificate ?certificate }
+    } }
+  }
+}

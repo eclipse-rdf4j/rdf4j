@@ -12,13 +12,16 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.HashMap;
+import java.util.function.LongSupplier;
 
 /** Per-site keyed replay entries. The caller owns the row representation and admission policy. */
 abstract class NativeOptionalReplayCache<R> {
 	private final int[] inputs;
 	private final GroupKey lookupKey;
 	private final R rejected;
-	private final HashMap<GroupKey, R> entries = new HashMap<>();
+	private HashMap<GroupKey, R> entries;
+	private long publishedBytes, readerBytes, detachedReaderBytes;
+	private final LongSupplier eviction = this::evictPublished;
 
 	NativeOptionalReplayCache(int[] inputs, R rejected) {
 		this.inputs = inputs;
@@ -28,7 +31,19 @@ abstract class NativeOptionalReplayCache<R> {
 
 	/** Returns null for a miss. Completed empty results and rejected entries are both retained. */
 	final R lookupRows(long[] row) {
-		return entries.get(lookupKey.refill(row, inputs));
+		R hit;
+		long release;
+		synchronized (this) {
+			release = detachedReaderBytes;
+			detachedReaderBytes = 0L;
+			lookupKey.refill(row, inputs);
+			hit = entries == null ? null : entries.get(lookupKey);
+			readerBytes = hit == null || hit == rejected ? 0L : retainedBytes(hit);
+		}
+		if (release != 0L) {
+			releaseBytes(release);
+		}
+		return hit;
 	}
 
 	final boolean isRejected(R rows) {
@@ -41,14 +56,47 @@ abstract class NativeOptionalReplayCache<R> {
 	}
 
 	final void publish(GroupKey key, R rows) {
-		entries.put(key, rows);
+		boolean first;
+		synchronized (this) {
+			first = entries == null;
+			if (first) {
+				entries = new HashMap<>();
+			}
+			entries.put(key, rows);
+			publishedBytes += retainedBytes(rows);
+		}
+		if (first) {
+			registerEviction(eviction);
+		}
 	}
 
 	final void reject(GroupKey key) {
-		entries.put(key, rejected);
+		publish(key, rejected);
 	}
 
-	final void clearEntries() {
-		entries.clear();
+	/** A consumer can hold its last hit across a kernel yield. Its charge follows it until the next lookup. */
+	final synchronized long discardPublished() {
+		long released = publishedBytes - readerBytes;
+		detachedReaderBytes += readerBytes;
+		readerBytes = 0L;
+		publishedBytes = 0L;
+		entries = null;
+		return released;
 	}
+
+	private long evictPublished() {
+		long released = discardPublished();
+		onEviction(released);
+		return released;
+	}
+
+	void onEviction(long bytes) {
+		// Only caches with an additional local ceiling need to update that ceiling.
+	}
+
+	abstract long retainedBytes(R rows);
+
+	abstract void registerEviction(LongSupplier discard);
+
+	abstract void releaseBytes(long bytes);
 }

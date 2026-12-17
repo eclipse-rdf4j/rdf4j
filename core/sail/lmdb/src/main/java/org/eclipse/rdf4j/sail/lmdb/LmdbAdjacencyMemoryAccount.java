@@ -36,6 +36,8 @@ final class LmdbAdjacencyMemoryAccount {
 		BASE,
 		DELTA,
 		PENDING,
+		/** Pending-key arrays still held by a reader after their commit-log record releases them. */
+		RETAINED_PENDING_KEYS,
 		RETAINED_SNAPSHOT,
 		BUILD_COUNTERS,
 		BUILD_OUTPUT,
@@ -52,7 +54,9 @@ final class LmdbAdjacencyMemoryAccount {
 		/** Bit-packed fixed-predicate root-to-label-pattern synopses and their routing metadata. */
 		LABEL_SYNOPSIS,
 		/** Bit-packed all-predicate root-domain synopses and their exact quad multiplicities. */
-		DOMAIN_SYNOPSIS
+		DOMAIN_SYNOPSIS,
+		/** Optional directional degree histograms and coordinated key samples. */
+		DEGREE_SYNOPSIS
 	}
 
 	private final long maxBytes;
@@ -163,8 +167,9 @@ final class LmdbAdjacencyMemoryAccount {
 				throw new IllegalArgumentException(
 						"split of " + childBytes + " bytes exceeds remaining charge of " + bytes);
 			}
+			Charge child = new Charge(account, kind, childBytes);
 			bytes -= childBytes;
-			return new Charge(account, kind, childBytes);
+			return child;
 		}
 
 		@Override

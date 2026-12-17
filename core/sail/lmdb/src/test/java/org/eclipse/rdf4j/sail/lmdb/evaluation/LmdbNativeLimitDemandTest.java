@@ -105,6 +105,7 @@ class LmdbNativeLimitDemandTest {
 			connection.commit();
 			try (var recording = new Recording()) {
 				recording.enable(AGGREGATE_EVENT);
+				recording.enable("org.eclipse.rdf4j.lmdb.NativeStrategyDecision");
 				recording.start();
 				try (var results = connection.prepareTupleQuery(GROUPED + "LIMIT 1").evaluate()) {
 					assertThat(results.hasNext()).isTrue();
@@ -117,14 +118,23 @@ class LmdbNativeLimitDemandTest {
 		} finally {
 			repository.shutDown();
 		}
-		List<String> opened = RecordingFile.readAllEvents(recordingFile)
+		var events = RecordingFile.readAllEvents(recordingFile);
+		List<String> choices = events.stream()
+				.filter(event -> event.getEventType().getName().equals("org.eclipse.rdf4j.lmdb.NativeStrategyDecision"))
+				.filter(event -> event.getBoolean("admitted"))
+				.filter(event -> event.getThread().getJavaThreadId() == caller)
+				.map(event -> event.getString("decisionPoint") + " " + event.getString("candidate")
+						+ " " + event.getDouble("expectedNanos") + " " + event.getString("eliminatedBy")
+						+ (event.getBoolean("winner") ? " winner: " + event.getString("reason") : ""))
+				.toList();
+		List<String> opened = events
 				.stream()
 				.filter(event -> event.getEventType().getName().equals(AGGREGATE_EVENT))
 				.filter(event -> event.getLong("ownerThreadId") == caller)
 				.filter(event -> "OPEN_RETURNED".equals(event.getString("outcome")))
 				.map(event -> event.getString("strategy"))
 				.toList();
-		assertThat(opened).as("the limited query opens an incremental group producer")
+		assertThat(opened).as("the limited query opens an incremental group producer. Decisions: %s", choices)
 				.anyMatch(
 						strategy -> strategy.equals("orderedDistinctGroups") || strategy.equals("orderedPrefixGroups"));
 	}

@@ -33,6 +33,16 @@ class LmdbOverlayRootCursorBoundTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void keyBoundsMatchUnsignedModelAcrossMembershipChanges(boolean emptyBase) throws Exception {
+		verifyDomain(emptyBase, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void ordinalWeightsIncludeReplacementsInsertionsAndTombstones(boolean emptyBase) throws Exception {
+		verifyDomain(emptyBase, true);
+	}
+
+	private void verifyDomain(boolean emptyBase, boolean extraEdges) throws Exception {
 		// Exercise the full unsigned coordinate contract, as the CSF row/neighbor cursor tests do. Numeric
 		// literal signs do not set the raw id's sign bit: double encodings store that sign in their low bits.
 		long negative = Long.MIN_VALUE + uri(50);
@@ -79,6 +89,9 @@ class LmdbOverlayRootCursorBoundTest {
 					LmdbAdjacencyRunCodec.Encoder encoder = LmdbAdjacencyRunCodec.writingEncoder(
 							base.contextCatalog(), delta);
 					encoder.accept(change.getValue(), 0L);
+					if (extraEdges) {
+						encoder.accept(uri(300), 0L);
+					}
 					runs[row] = encoder.finish().rootRef;
 				}
 				row++;
@@ -100,6 +113,47 @@ class LmdbOverlayRootCursorBoundTest {
 								base.bindPredicate(PREDICATE), PLANE,
 								new LmdbAdjacencyArenaCatalog[] { base.arenaCatalog(), catalog },
 								base.contextCatalog(), Runnable::run)) {
+					assertThat(adjacency.keyCount()).isEqualTo(expected.size());
+					List<Long> model = new ArrayList<>(expected.keySet());
+					long work = 0;
+					for (int i = 0; i < model.size(); i++) {
+						assertThat(adjacency.estimatedWorkBeforeKey(i)).isEqualTo(work);
+						work += extraEdges && changes.containsKey(model.get(i)) ? 2L : 1L;
+					}
+					assertThat(adjacency.estimatedWorkBeforeKey(model.size())).isEqualTo(work);
+					for (int from = model.size(); from >= 0; from--) {
+						if (from < model.size()) {
+							assertThat(adjacency.keyAt(from)).isEqualTo(model.get(from));
+						}
+						for (int end = from; end <= model.size(); end++) {
+							try (var range = adjacency.openKeyRunCursor(from, end)) {
+								for (int i = from; i < end; i++) {
+									assertThat(range.advance()).isTrue();
+									assertThat(range.key()).isEqualTo(model.get(i));
+								}
+								assertThat(range.advance()).isFalse();
+							}
+						}
+					}
+					if (extraEdges) {
+						return;
+					}
+					// A one-key tail window should visit no more candidates than seeking its first key.
+					int[] keyPolls = { 0 };
+					try (var tail = adjacency.rootScanCursorFromKey(expected.lastKey(), () -> keyPolls[0]++)) {
+						keyPolls[0] = 0;
+						assertThat(tail.advance()).isTrue();
+						assertThat(tail.key()).isEqualTo(expected.lastKey());
+					}
+					int[] ordinalPolls = { 0 };
+					try (var tail = adjacency.rootScanCursor(expected.size() - 1, expected.size(),
+							() -> ordinalPolls[0]++)) {
+						ordinalPolls[0] = 0;
+						assertThat(tail.advance()).isTrue();
+						assertThat(tail.key()).isEqualTo(expected.lastKey());
+						assertThat(ordinalPolls[0]).as("merge polls to reach last key").isEqualTo(keyPolls[0]);
+						assertThat(tail.advance()).isFalse();
+					}
 					for (long target : new long[] { 0L, uri(10), uri(12), uri(20), uri(30), uri(40),
 							Long.MAX_VALUE, Long.MIN_VALUE, negative, inserted, -1L }) {
 						try (var cursor = adjacency.rootScanCursorFromKey(target, null)) {

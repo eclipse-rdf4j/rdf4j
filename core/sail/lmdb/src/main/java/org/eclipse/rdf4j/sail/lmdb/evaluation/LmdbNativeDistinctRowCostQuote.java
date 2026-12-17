@@ -135,8 +135,9 @@ final class LmdbNativeDistinctRowCostQuote {
 		LmdbNativeCostVector startup = LmdbNativeCostVector.point(Feature.OPEN, 1D);
 		LmdbNativeCostVector merge = LmdbNativeCostVector.zero();
 		if (workers > 1) {
-			producer = producer.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(
-					LmdbNativeStaticPrior.ParallelShape.rows(original, row, row.boundMask()), workers));
+			producer = LmdbNativeCostVectors.partitionedWorkerWork(producer, workers,
+					LmdbNativeStaticPrior.parallelSpeedup(
+							LmdbNativeStaticPrior.ParallelShape.rows(original, row, row.boundMask()), workers));
 			merge = parallelMerge(original, lowered, row, terminalRows, keys, workers,
 					fallback.high(Feature.DISTINCT_UPDATE));
 			startup = startup.plus(LmdbNativeCostVector.point(Feature.WORKER_START, workers));

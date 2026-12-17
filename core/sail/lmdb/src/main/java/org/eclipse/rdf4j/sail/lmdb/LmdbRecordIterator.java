@@ -581,12 +581,17 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		boolean seek = useIndex || resumeExclusive != null || !Arrays.equals(startTuple, state.minTuple)
 				|| range != null && range.lowKey() != null;
 		if (seek) {
+			// A partition can start inside a chunk. Clamp the logical seek as well as the LMDB anchor seek,
+			// otherwise the decoder will feed every worker the earlier rows in its first chunk.
+			if (range != null && range.decodedBounds() != null) {
+				range.decodedBounds().clampLowerBound(startTuple);
+			}
 			state.minKeyBuf.clear();
 			for (long value : startTuple) {
 				Varint.writeUnsigned(state.minKeyBuf, value);
 			}
 			state.minKeyBuf.flip();
-			if (range != null && range.lowKey() != null
+			if (range != null && range.decodedBounds() == null && range.lowKey() != null
 					&& compareKeyBuffer(range.lowKey()) < 0) {
 				state.minKeyBuf.clear();
 				state.minKeyBuf.put(range.lowKey()).flip();

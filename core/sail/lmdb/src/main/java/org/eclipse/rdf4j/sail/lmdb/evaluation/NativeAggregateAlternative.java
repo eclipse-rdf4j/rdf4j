@@ -120,11 +120,25 @@ interface NativeAggregateAlternative extends QueryEvaluationStep {
 
 	/** Exact visible plane metadata bounds a root sweep without decoding or enumerating its rows. */
 	static LmdbNativeWork rootSweep(NativeLmdbQuerySource source, boolean outgoing, long predicate) throws IOException {
+		RootSweep sweep = rootSweepCounts(source, outgoing, predicate);
+		return sweep == null ? LmdbNativeWork.UNKNOWN : sweep.work();
+	}
+
+	record RootSweep(int planes, double roots) {
+		LmdbNativeWork work() {
+			double mergeLevels = Math.log(Math.max(1, planes)) / Math.log(2D);
+			// Root decode, grouping update, bounded merge and final output. Distinct roots may overlap across planes.
+			return LmdbNativeWork.between(planes + roots, planes + roots * (3D + mergeLevels));
+		}
+	}
+
+	static RootSweep rootSweepCounts(NativeLmdbQuerySource source, boolean outgoing, long predicate)
+			throws IOException {
 		NativeCancellationToken cancellation = NativeCancellationToken.forSource(source);
 		try (NativeLmdbQuerySource.NativeProbe probe = source.newProbe();
 				NativeLmdbQuerySource.WildcardAdjacency planes = probe.wildcardAdjacency(outgoing)) {
 			if (planes == null) {
-				return LmdbNativeWork.UNKNOWN;
+				return null;
 			}
 			double roots = 0D;
 			for (int index = 0; index < planes.predicateCount(); index++) {
@@ -136,14 +150,11 @@ interface NativeAggregateAlternative extends QueryEvaluationStep {
 				planes.bind(index);
 				long count = planes.keyCount();
 				if (count < 0L) {
-					return LmdbNativeWork.UNKNOWN;
+					return null;
 				}
 				roots += count;
 			}
-			double planesWork = planes.predicateCount();
-			double mergeLevels = Math.log(Math.max(1, planes.predicateCount())) / Math.log(2D);
-			// Root decode, grouping update, bounded merge and final output. Distinct roots may overlap across planes.
-			return LmdbNativeWork.between(planesWork + roots, planesWork + roots * (3D + mergeLevels));
+			return new RootSweep(planes.predicateCount(), roots);
 		}
 	}
 }

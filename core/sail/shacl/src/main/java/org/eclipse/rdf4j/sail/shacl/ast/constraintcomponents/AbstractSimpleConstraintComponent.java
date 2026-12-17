@@ -312,6 +312,13 @@ public abstract class AbstractSimpleConstraintComponent extends AbstractConstrai
 	}
 
 	@Override
+	public boolean canValidateOnRepository() {
+		// All simple constraint components implement getSparqlFilterExpression. This includes the components that
+		// prefer ValidationApproach.Transactional for the ShaclSail, e.g. sh:minInclusive.
+		return true;
+	}
+
+	@Override
 	public SourceConstraintComponent getConstraintComponent() {
 		throw new ShaclUnsupportedException(this.getClass().getSimpleName());
 	}

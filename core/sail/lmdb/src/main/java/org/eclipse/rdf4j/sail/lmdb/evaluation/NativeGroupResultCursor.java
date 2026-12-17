@@ -279,10 +279,14 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			this(input, channels, streaming, tag, lengthFold, null);
 		}
 
-		LmdbNativeCandidate.Completion completion(int[] groups, RowState row) {
+		LmdbNativeCandidate.Completion completion(int[] groups, RowState row, NativeRowDemand demand) {
 			long varying = NativeSlotOrder.mask(groups) & input.producedMask() & ~row.boundMask();
 			if (varying == 0L || !streaming && prefixSlots == null) {
 				return LmdbNativeCandidate.Completion.FULL_INPUT;
+			}
+			// Only a bounded consumer needs the population and lookahead of a streaming group prefix.
+			if (!demand.bounded()) {
+				return LmdbNativeCandidate.Completion.ROWS;
 			}
 			double inputRows = LmdbNativeWork.rowsOut(input, row, row.boundMask());
 			double groupsOut = keyPopulation(input, varying, row, inputRows);
@@ -583,7 +587,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		StringBuilder telemetry = new StringBuilder("[");
 		NativeAggregateCostQuotes quotes = new NativeAggregateCostQuotes(iteration, row, telemetry);
 		LmdbNativeOffers<NativeResultCursor> offers = new LmdbNativeOffers<NativeResultCursor>(
-				LmdbNativeDecisionPoint.GROUP_PHYSICAL).fallbackEstimate(LmdbNativeCostVectors.sweepWork(row))
+				LmdbNativeDecisionPoint.GROUP_PHYSICAL)
 						.inputSpread(LmdbNativeCostVectors.rowSpread(iteration.arg, row, row.boundMask()));
 		// A streaming producer must never be drained merely to choose its representation.
 		GroupingPlan table = tablePlan(iteration);
@@ -597,7 +601,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		}
 		GroupingPlan ordered = orderedPlan(iteration, row, demand);
 		PrefixTrial trial = !preview && ordered != null && (iteration.havingCondition == null || having != null)
-				&& canTrial(iteration, ordered, row, demand) ? new PrefixTrial(having != null, iteration, demand)
+				&& canTrial(iteration, ordered, row, demand) ? new PrefixTrial(having != null, iteration)
 						: null;
 		if (ordered != null) {
 			offerGroupingPlan(offers, quotes, ordered, row, trial);
@@ -614,6 +618,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		LmdbNativeDispatchLoop<Void, NativeResultCursor> loop = new LmdbNativeDispatchLoop<>(
 				LmdbNativeDecisionPoint.GROUP_PHYSICAL, offers.strategies(), iteration.explainTarget)
 						.label(iteration.decisionPoint())
+						.trace(iteration.arg, row)
 						.demand(demand, false)
 						.sharedRow(retryGroupMemory ? fullAttempt.row : null)
 						.parallelGroupMemoryRefusals(retryGroupMemory)
@@ -708,13 +713,11 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 				plan.tag(), () -> {
 				});
 		quotes.attach(proposal.withAggregatePhysicalPlan(physical));
-		if (demand.bounded()) {
-			LmdbNativeCandidate.Completion completion = plan.completion(iteration.groupSlots, row);
-			proposal.withCompletion(completion);
-			if (trial != null) {
-				trial.expectedGroups = plan.groupPopulationForTrial(iteration.groupSlots, row, completion.outputs());
-				trial.expectedLogicalInputs = LmdbNativeWork.rowsOut(iteration.arg, row, row.boundMask());
-			}
+		LmdbNativeCandidate.Completion completion = plan.completion(iteration.groupSlots, row, demand);
+		proposal.withCompletion(completion);
+		if (trial != null) {
+			trial.expectedGroups = plan.groupPopulationForTrial(iteration.groupSlots, row, completion.outputs());
+			trial.expectedLogicalInputs = LmdbNativeWork.rowsOut(iteration.arg, row, row.boundMask());
 		}
 		if (proposal.coldAnchor() == null && physical.retention() == NativeAggregatePhysicalPlan.Retention.STREAMING) {
 			NativeAggregatePhysicalPlan.ColdAnchor child = NativeLogicalResultTransferPlan
@@ -823,7 +826,11 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 	}
 
 	static boolean allowsReorderedGrouping(NativeGroupIteration iteration) {
-		for (AggregateSpec aggregate : iteration.aggregates) {
+		return allowsReorderedGrouping(iteration.aggregates);
+	}
+
+	static boolean allowsReorderedGrouping(AggregateSpec[] aggregates) {
+		for (AggregateSpec aggregate : aggregates) {
 			if (!aggregate.reducer.canReorderInput()) {
 				return false;
 			}
@@ -1100,7 +1107,6 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		private final LmdbNativeKernelIr.Having guard;
 		private final String guardName;
 		private final long minimumPassingGroupRows;
-		private final long requested;
 		private long observedGroups, passedGuard;
 		private double completedGroupRowsLowerBound;
 		private double expectedGroups = Double.NaN;
@@ -1113,12 +1119,11 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		private boolean started;
 		private boolean declined;
 
-		PrefixTrial(boolean hasHaving, NativeGroupIteration iteration, NativeRowDemand demand) {
+		PrefixTrial(boolean hasHaving, NativeGroupIteration iteration) {
 			this.hasHaving = hasHaving;
 			guard = LmdbNativeKernelLowering.recognizeHaving(iteration.havingCondition, iteration.aggregates);
 			guardName = guard == null ? null : iteration.aggregates[guard.outputIndex].name;
 			minimumPassingGroupRows = minimumPassingGroupRows(guard);
-			requested = demand.rows();
 		}
 
 		private static long minimumPassingGroupRows(LmdbNativeKernelIr.Having guard) {
@@ -1142,12 +1147,10 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		}
 
 		private double guardedReplayRows() {
-			if (!started) {
-				return Math.min(expectedGroups, requested);
-			}
 			// The trial stops at the first accepted group, so it has no representative sample of the suffix.
 			// Allow every unseen group to pass. With a positive count floor, account for the input a passing
-			// group needs in addition to the row each nonempty group already requires.
+			// group needs in addition to the row each nonempty group already requires. Use this estimate
+			// before spending any trial work, when the entire input is still unseen.
 			double unseenGroups = Math.max(0D, expectedGroups - observedGroups);
 			double unassignedRows = expectedLogicalInputs - completedGroupRowsLowerBound - unseenGroups;
 			if (minimumPassingGroupRows > 1L && Double.isFinite(unassignedRows) && unassignedRows >= 0D) {
@@ -1156,11 +1159,14 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			return passedGuard + unseenGroups;
 		}
 
-		void price(LmdbNativeStaticPrior prior, LmdbNativeCandidate.Completion completion, double orderedPrice,
+		void price(LmdbNativeStaticPrior prior, LmdbNativeCandidate.Completion completion, LmdbNativeCostVector ordered,
 				DoubleSupplier replacementPrice) {
+			if (started || !Double.isFinite(completion.inputs()) || !(expectedGroups > 0D)
+					|| !Double.isFinite(expectedGroups)) {
+				return;
+			}
 			double alternativePrice = replacementPrice.getAsDouble();
-			if (started || !(alternativePrice > 0D) || !Double.isFinite(orderedPrice)
-					|| !Double.isFinite(completion.inputs()) || !Double.isFinite(expectedGroups)) {
+			if (!(alternativePrice > 0D) || !Double.isFinite(alternativePrice)) {
 				return;
 			}
 			inputPrice = prior.expected(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.INTERPRETED_ROW, 1D)
@@ -1170,11 +1176,24 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 							1D)
 					.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.INTERPRETED_ROW,
 							hasHaving ? 1D : 0D)));
-			// Include both the disposable trial and the replacement in the break-even test.
-			// A single ordered scan can reuse seeks and other physical work the generic quote overestimates.
-			double drainPrice = Math.min(orderedPrice, completion.inputs() * inputPrice + expectedGroups * groupPrice);
+			// The access recipe can price its seeks even when it cannot estimate residual cursor visits.
+			// Spread those seeks over the completed groups along with the reducer's per-group work.
+			double seeks = ordered.expected(LmdbNativeCostVector.Feature.INDEX_SEEK);
+			if (Double.isFinite(seeks)) {
+				groupPrice += prior.expected(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.INDEX_SEEK,
+						seeks / expectedGroups));
+			}
+			double drainPrice = completion.inputs() * inputPrice + expectedGroups * groupPrice;
+			double orderedPrice = prior.expected(ordered);
+			if (Double.isFinite(orderedPrice)) {
+				drainPrice = Math.min(orderedPrice, drainPrice);
+			}
+			if (!Double.isFinite(drainPrice)) {
+				return;
+			}
 			this.replacementPrice = replacementPrice;
-			budget = 2D * alternativePrice < drainPrice ? alternativePrice : 0D;
+			// Leave one charge of headroom because the next input or completed group can cross the budget.
+			budget = Math.min(alternativePrice, drainPrice - alternativePrice - Math.max(inputPrice, groupPrice));
 			orderedWorkAfterBudget = drainPrice - budget;
 		}
 
@@ -1211,8 +1230,11 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		private void charge(double price) {
 			budget -= price;
 			if (budget < 0D) {
-				if (replacementPrice.getAsDouble() >= orderedWorkAfterBudget + budget) {
-					// The trial work is already spent. Compare the replacement against the remaining ordered work.
+				double remaining = orderedWorkAfterBudget + budget;
+				double replacement = replacementPrice.getAsDouble();
+				// The budget crossed at the granularity of a row or group. A saving within that same charge
+				// comes from the headroom reserved for crossing the budget, so keep the live cursor.
+				if (!(replacement + Math.max(inputPrice, groupPrice) < remaining)) {
 					budget = Double.POSITIVE_INFINITY;
 					return;
 				}
@@ -1294,6 +1316,13 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 				LmdbNativeCandidateOffers<List<BindingSet>> offer(
 						LmdbNativeCandidateOffers.Proposer<List<BindingSet>> proposer) throws IOException {
 					arbiter.offer(() -> map(proposer.propose(), quotes, trial));
+					return this;
+				}
+
+				@Override
+				LmdbNativeCandidateOffers<List<BindingSet>> offerScoped(String id,
+						LmdbNativeCandidateOffers.ScopedProposer<List<BindingSet>> proposer) {
+					arbiter.offerScoped(id, exclusions -> map(proposer.propose(exclusions), quotes, trial));
 					return this;
 				}
 

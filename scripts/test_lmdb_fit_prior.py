@@ -18,6 +18,11 @@ SPEC.loader.exec_module(FIT)
 
 class LmdbFitPriorTest(unittest.TestCase):
 
+    def test_physical_probe_and_replay_prices_match_the_selector(self):
+        self.assertEqual(FIT.HAND_PRIOR.get("ADJACENCY_PROBE"), 65.0)
+        self.assertEqual(FIT.HAND_PRIOR.get("REPLAY_PUBLICATION_ROW"), FIT.HAND_PRIOR["OUTPUT_MATERIALIZATION"])
+
+
     def test_constant_single_feature_converges_without_oscillation(self):
         rows = [([1.0], 10.0, None), ([1.0], 10.0, None)]
         self.assertAlmostEqual(FIT.nnls(rows, 1)[0], 10.0, places=6)
@@ -48,6 +53,7 @@ class LmdbFitPriorTest(unittest.TestCase):
 
 
 class LmdbFitPriorInputTest(unittest.TestCase):
+    RECEIPT = "traceVersion\tscope\trequested\tserving\tterminal\tdemand\tstate\tresult\tcomplete"
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -77,6 +83,47 @@ class LmdbFitPriorInputTest(unittest.TestCase):
         # not five: clipping the negative residual would silently change the fitted objective.
         line = next(line for line in output.getvalue().splitlines() if line.startswith("SCANNED_ROW"))
         self.assertAlmostEqual(float(line.split()[2]), 0.0, places=6)
+
+    def test_fit_only_complete_matching_exhausted_receipts(self):
+        path = self.write_measurements("trace.tsv", ["OPEN"], [([1], 10), ([2], 20)])
+        header, chosen, rival = path.read_text().splitlines()
+        rival = rival.replace("nestedLoop\tchosen", "kernel\t-")
+        receipt = ["1", "outer", "kernel", "kernel", "EXHAUSTED", "all", "warm", "bag1", "true"]
+        first = chosen + "\t" + "\t".join(receipt).replace("kernel", "nestedLoop")
+        for index, value in ((None, None), (2, "other"), (3, "fallback"), (4, "DEMAND_SATISFIED"),
+                             (4, "FAILED"), (5, "1"), (6, "cold"), (7, "bag2"), (8, "false"), (7, "")):
+            with self.subTest(index=index, value=value):
+                fields = receipt.copy()
+                if index is not None:
+                    fields[index] = value
+                second = rival + "\t" + "\t".join(fields)
+                path.write_text("\n".join([header + "\t" + self.RECEIPT, second, first]) + "\n")
+                names, rows = FIT.load([path])
+                self.assertEqual(names, ["OPEN"])
+                self.assertEqual(sorted(target for _, target, _ in rows), [10, 20] if index is None else [10])
+
+    def test_failed_chosen_run_cannot_validate_training_rivals(self):
+        path = self.write_measurements("failed.tsv", ["OPEN"], [([1], 10), ([2], 20)])
+        header, chosen, rival = path.read_text().splitlines()
+        path.write_text("\n".join([header + "\t" + self.RECEIPT,
+                                   chosen + "\t1\tinner\thash\thash\tFAILED\tall\twarm\tbag1\tfalse",
+                                   rival.replace("chosen", "-") + "\t1\tinner\tprobe\tprobe\tEXHAUSTED"
+                                   "\tall\twarm\tbag1\ttrue"]))
+        self.assertEqual(FIT.load([path], "inner")[1], [])
+
+    def test_inner_and_outer_measurements_never_share_a_fit(self):
+        path = self.write_measurements("both.tsv", ["OPEN"], [([1], 10), ([2], 20)])
+        header, outer, inner = path.read_text().splitlines()
+        path.write_text("\n".join([header + "\t" + self.RECEIPT,
+                                   outer + "\t1\touter\tnestedLoop\tnestedLoop\tEXHAUSTED\tall\twarm\tbag1\ttrue",
+                                   inner + "\t1\tinner\thash\thash\tEXHAUSTED\tall\twarm\tbag1\ttrue"]))
+        self.assertEqual([t for _, t, _ in FIT.load([path])[1]], [10])
+        self.assertEqual([t for _, t, _ in FIT.load([path], "inner")[1]], [20])
+
+    def test_missing_feature_is_not_fitted_as_zero(self):
+        path = self.write_measurements("missing.tsv", ["OPEN", "HASH_PROBE"], [([1, ""], 10), ([1, 0], 20)])
+        _, rows = FIT.load([path])
+        self.assertEqual([target for _, target, _ in rows], [20])
 
     def test_joint_r_squared_scores_the_measurements_not_the_pinned_residuals(self):
         path = self.write_measurements("joint.tsv", ["OPEN", "SCANNED_ROW"],

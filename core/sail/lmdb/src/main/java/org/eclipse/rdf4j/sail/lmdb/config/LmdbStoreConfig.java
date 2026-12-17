@@ -640,16 +640,18 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 
 	/**
 	 * Settings for a store that holds one transaction's spilled changes. That store is deleted with its transaction, so
-	 * forced syncs buy no durability and would make every buffered statement wait for the disk.
+	 * forced syncs buy no durability. A scan must also release decoded values as it advances. Each concurrent spill
+	 * would otherwise retain its own cache of potentially large literals on the heap that triggered the spill.
 	 */
 	@InternalUseOnly
 	public LmdbStoreConfig forTemporaryOverflow() {
-		if (!forceSync) {
+		if (!forceSync && getValueCacheSize() == 0) {
 			return this;
 		}
 		try {
 			LmdbStoreConfig overflow = (LmdbStoreConfig) clone();
 			overflow.forceSync = false;
+			overflow.valueCacheSize = 0;
 			return overflow;
 		} catch (CloneNotSupportedException e) {
 			throw new AssertionError(e);

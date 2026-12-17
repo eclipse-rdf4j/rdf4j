@@ -437,6 +437,10 @@ class LmdbNativeAggregateExplanationRouteTest {
 		assertThat(findMetric(plan, LmdbNativeExplain.EXECUTION_PATH))
 				.as("the forced aggregate family must retain the lowered wildcard specialization")
 				.contains(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD);
+		GenericPlanNode unforced = explain(PURE_WILDCARD_QUERY, null, Explanation.Level.Telemetry);
+		assertThat(findMetric(unforced, LmdbNativeExplain.EXECUTION_PATH))
+				.as("an exact indexed count dominates both wildcard execution tiers")
+				.isEqualTo(LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT);
 	}
 
 	@Test

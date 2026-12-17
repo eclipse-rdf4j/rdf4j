@@ -62,7 +62,7 @@ class LmdbNativePackedFtreeChunkOpenQuoteTest {
 		LmdbNativeCostQuote serial = quote(1_000_000);
 		LmdbNativeCostQuote parallel = new LmdbNativeCostQuote(serial.startup(), serial.streaming().scale(0.5D),
 				serial.outputRows(), false, false,
-				serial.chunked().scaled(0.5D, 2 * LmdbNativePackedFtree.ROOT_BATCH_SIZE));
+				serial.chunked().partitioned(2, 2D, 2 * LmdbNativePackedFtree.ROOT_BATCH_SIZE));
 		assertThat(parallel.forSlice(1D).expected(Feature.OPEN)).isEqualTo(2D);
 		assertThat(parallel.total().expected(Feature.OPEN)).isEqualTo(serial.total().expected(Feature.OPEN));
 	}

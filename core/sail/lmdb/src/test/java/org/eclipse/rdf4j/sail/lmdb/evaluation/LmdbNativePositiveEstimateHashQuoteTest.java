@@ -75,7 +75,7 @@ class LmdbNativePositiveEstimateHashQuoteTest {
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED;
 	private static final String NS = "urn:positive-estimate-hash:";
 	private static final int BUILD_ROWS = 512;
-	private static final int PROBE_ROWS = 1024;
+	private static final int PROBE_ROWS = 8192;
 	private static final IRI VALUE = SimpleValueFactory.getInstance().createIRI(NS + "value");
 	private static final IRI BUILD = SimpleValueFactory.getInstance().createIRI(NS + "build");
 	private static final IRI PROBE = SimpleValueFactory.getInstance().createIRI(NS + "probe");
@@ -199,6 +199,11 @@ class LmdbNativePositiveEstimateHashQuoteTest {
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
 			assertThat(compiled).as("the ordinary compiler must retain the complete parsed row query")
 					.isInstanceOf(NativeRowsStep.class);
+			NativeHashQuoteTestFixture.assertSmallerFirstChainPreferred((NativeRowsStep) compiled);
+			parsed = NativeHashQuoteTestFixture.probeFirst(parsed, PROBE);
+			compiled = LmdbNativeAggregateCompiler.tryCompile(parsed,
+					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
+			assertThat(compiled).isInstanceOf(NativeRowsStep.class);
 			NativeRowsStep template = (NativeRowsStep) compiled;
 			assertThat(template.arg).isInstanceOf(MultiJoinPlan.class);
 			MultiJoinPlan original = (MultiJoinPlan) template.arg;
@@ -235,7 +240,9 @@ class LmdbNativePositiveEstimateHashQuoteTest {
 				assertThat(planned.buildRowsEstimate).isEqualTo(BUILD_ROWS * estimateFraction);
 				assertThat(LmdbNativeCostVectors.rows(planned.probe, row, 0L))
 						.isEqualTo(PROBE_ROWS * estimateFraction);
-				assertThat(LmdbNativeWork.rowsOut(join, row, 0L)).isPositive().isLessThanOrEqualTo(BUILD_ROWS);
+				assertThat(LmdbNativeWork.rowsOut(join, row, 0L))
+						.as("probe-first membership expects one match per sampled probe; this is not a physical bound")
+						.isEqualTo(PROBE_ROWS * estimateFraction);
 				long beforeQuote = LmdbNativeKernelLowering.HASH_JOIN_LOWERINGS.get();
 				LmdbNativeCostQuote quote = LmdbNativeKernelHashCostQuote.quote(join, row, Feature.INTERPRETED_ROW,
 						LmdbNativeWork.rowsOut(join, row, 0L), LmdbNativeKernelExecution.rowFillSize(true));

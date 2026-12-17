@@ -19,6 +19,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.FactorizedTail.TOO_LARGE;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.FactorizedTail.addCloseFailure;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.FactorizedTail.rethrowCloseFailure;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -28,6 +29,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 
 @Experimental
 final class BranchResult {
@@ -66,6 +68,9 @@ final class Branch {
 	final FactorizedTail.MemoBudget budget;
 	final RuntimeBuildAdmission scanOnceAdmission;
 	NativeLmdbQuerySource.NativeProbe probe;
+	private Term runKey;
+	private NativeAdjacency runs;
+	private BranchResult lastRunResult = ZERO_RESULT;
 	HashMap<GroupKey, BranchResult> memo;
 	GroupKey probeKey;
 	LongHashSet scanOnceProbeKeys;
@@ -95,11 +100,69 @@ final class Branch {
 		this.varyingQuadPos = varyingQuadPos;
 		this.budget = budget;
 		this.filters = filters;
+		this.runKey = memoEnabled && valueQuadPos.length == 0 && filters.length == 0
+				? directRunKey(pattern, NativeSlotOrder.mask(memoKeySlots))
+				: null;
 		this.freshSlots = freshSlots;
 		this.freshQuadPos = freshQuadPos;
 		this.scanOnceAdmission = memoEnabled && varyingSlot >= 0
 				? new RuntimeBuildAdmission(0L, SCAN_ONCE_MIN_MISSES)
 				: null;
+	}
+
+	/** A whole, unrestricted predicate run, with exactly one endpoint supplied by the prefix or a constant. */
+	static Term directRunKey(PatternPlan pattern, long boundMask) {
+		if (pattern.p.constant <= 0 || pattern.namedContextScope || pattern.contexts.isFixed()
+				|| pattern.c.hasSlot() || pattern.c.isConstant() || pattern.range != null
+				|| pattern.statementOrder != null
+				|| pattern.hasRepeatedSlot()) {
+			return null;
+		}
+		int endpoints = pattern.physicalMask(boundMask)
+				& (LmdbNativeAccessFacts.SUBJECT | LmdbNativeAccessFacts.OBJECT);
+		return switch (endpoints) {
+		case LmdbNativeAccessFacts.SUBJECT -> pattern.s;
+		case LmdbNativeAccessFacts.OBJECT -> pattern.o;
+		default -> null;
+		};
+	}
+
+	/** Null retains the ordinary per-key scan, memo and scan-once admission path. */
+	private BranchResult directResult(RowState row) throws IOException {
+		boolean bySubject = runKey == pattern.s;
+		long key = runKey.lookup(row.slots);
+		if (key <= 0 || (bySubject ? pattern.o : pattern.s).lookup(row.slots) != UNKNOWN
+				|| row.directLmdbSweep || row.encounterOrderRequired) {
+			return null;
+		}
+		row.cursorCancellation().checkpoint();
+		if (row.source instanceof SyntheticValueSource source && source.synthetic(key)) {
+			return ZERO_RESULT;
+		}
+		if (runs == null) {
+			// The branch, its probe and its view are worker-local. Never retain a handle across lookups.
+			NativeLmdbQuerySource.NativeProbe owner = probe(row);
+			runs = owner == null ? null
+					: owner.adjacency(pattern.p.constant, bySubject, pattern.adjacencyAccessObserver(row));
+			if (runs == null) {
+				runKey = null;
+				return null;
+			}
+		}
+		long handle = runs.find(key);
+		if (handle <= 0) {
+			return handle == NativeAdjacency.NOT_FOUND ? ZERO_RESULT : null;
+		}
+		long count = runs.size(handle);
+		if (count == 0) {
+			return ZERO_RESULT;
+		}
+		// A count includes repeated neighbors in different contexts. A witness observes only non-emptiness.
+		long multiplicity = existenceOnly ? 1L : count;
+		if (lastRunResult.count != multiplicity) {
+			lastRunResult = new BranchResult(multiplicity, null);
+		}
+		return lastRunResult;
 	}
 
 	NativeLmdbQuerySource.NativeProbe probe(RowState row) {
@@ -124,6 +187,15 @@ final class Branch {
 		probe = null;
 		LongCountMap ownedCountTable = countTable;
 		countTable = null;
+		NativeAdjacency ownedRuns = runs;
+		runs = null;
+		if (ownedRuns != null) {
+			try {
+				ownedRuns.close();
+			} catch (RuntimeException | Error problem) {
+				failure = addCloseFailure(failure, problem);
+			}
+		}
 		if (ownedProbe != null) {
 			try {
 				ownedProbe.close();
@@ -176,6 +248,12 @@ final class Branch {
 		if (countTable != null) {
 			long count = countTable.get(row.slots[varyingSlot]);
 			return count == 0 ? ZERO_RESULT : new BranchResult(count, null);
+		}
+		if (runKey != null) {
+			BranchResult direct = directResult(row);
+			if (direct != null) {
+				return direct;
+			}
 		}
 		if (!memoEnabled) {
 			return scan(row);

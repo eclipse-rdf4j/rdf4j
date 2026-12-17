@@ -191,7 +191,18 @@ final class LmdbPagedCsfConsolidator {
 				}
 				newCsf.close(); // replacement arena catalog owns its retained root reference
 				transferred = true;
-				return new Result(replacement, rewrite, nodePredicateRewrite, overlays.generationCount(), latest.size);
+				try {
+					replacement.retainDegreeSynopses(oldBase, overlays, account);
+					return new Result(replacement, rewrite, nodePredicateRewrite, overlays.generationCount(),
+							latest.size);
+				} catch (RuntimeException | Error failure) {
+					try {
+						replacement.close();
+					} catch (RuntimeException | Error closeFailure) {
+						failure.addSuppressed(closeFailure);
+					}
+					throw failure;
+				}
 			} finally {
 				if (newNodePredicates != null) {
 					newNodePredicates.close();

@@ -501,49 +501,67 @@ public final class PageCodec {
 				throw new IllegalStateException("corrupt token dictionary");
 		}
 
-		private int bindToken(int command) {
-			// Adjacent 16-bit offsets are one bounded unaligned load, including the last token.
-			int offsets = segment.get(FfmAccess.INT_LE, dictionaryOffset + 1 + 2L * command);
-			int start = offsets & 0xffff;
-			int end = offsets >>> 16;
-			if (end < start || tableEnd + (long) end > dictionaryBytes)
-				throw new IllegalStateException("corrupt token offset");
-			runOffset = dictionaryOffset + tableEnd + start;
-			return end - start;
-		}
-
 		private boolean advance() {
 			if (commandPosition == encodedBytes) {
 				knownLength = runEnd;
 				return false;
 			}
-			int command = segment.get(ValueLayout.JAVA_BYTE, encodedOffset + commandPosition++) & 255;
+			int command = segment.get(ValueLayout.JAVA_BYTE, encodedOffset + commandPosition) & 255;
+			int nextPosition = commandPosition + 1;
 			int length;
-			if (command < tokens)
-				length = bindToken(command);
-			else if (command >= 64 && command <= 191) {
+			long nextOffset;
+			if (command < tokens) {
+				// Adjacent 16-bit offsets are one bounded unaligned load, including the last token.
+				int offsets = segment.get(FfmAccess.INT_LE, dictionaryOffset + 1 + 2L * command);
+				int start = offsets & 0xffff;
+				int end = offsets >>> 16;
+				if (end < start || tableEnd + (long) end > dictionaryBytes)
+					throw new IllegalStateException("corrupt token offset");
+				nextOffset = dictionaryOffset + tableEnd + start;
+				length = end - start;
+			} else if (command >= 64 && command <= 191) {
 				length = command - 63;
-				if (commandPosition > encodedBytes - length)
+				if (nextPosition > encodedBytes - length)
 					throw new IllegalStateException("corrupt token literal");
-				runOffset = encodedOffset + commandPosition;
-				commandPosition += length;
+				nextOffset = encodedOffset + nextPosition;
+				nextPosition += length;
 			} else
 				throw new IllegalStateException("corrupt token command");
+			// A failed read must leave the cursor at the same command for later reads and length validation.
+			int nextEnd = Math.addExact(runEnd, length);
+			commandPosition = nextPosition;
 			runStart = runEnd;
-			runEnd = Math.addExact(runEnd, length);
+			runEnd = nextEnd;
+			runOffset = nextOffset;
 			return true;
 		}
 
+		@Override
 		public int byteAt(int index) {
-			if (index < 0 || knownLength >= 0 && index >= knownLength)
+			int value = byteAtOrEnd(index);
+			if (value < 0) {
 				throw new IndexOutOfBoundsException(index);
+			}
+			return value;
+		}
+
+		@Override
+		public int byteAtOrEnd(int index) {
+			if (index < 0) {
+				throw new IndexOutOfBoundsException(index);
+			}
+			if (knownLength >= 0 && index >= knownLength) {
+				return -1;
+			}
 			if (index < runStart) {
 				commandPosition = runStart = runEnd = 0;
 				runOffset = 0;
 			}
-			while (index >= runEnd)
-				if (!advance())
-					throw new IndexOutOfBoundsException(index);
+			while (index >= runEnd) {
+				if (!advance()) {
+					return -1;
+				}
+			}
 			return segment.get(ValueLayout.JAVA_BYTE, runOffset + index - runStart) & 255;
 		}
 
@@ -553,7 +571,7 @@ public final class PageCodec {
 			Objects.checkFromIndexSize(offset, count, target.length);
 			if (count == 0)
 				return;
-			if (from + count == knownLength) {
+			if (from + count == knownLength && (commandPosition == 0 || from < runStart)) {
 				copyToEnd(from, target, offset, count);
 				return;
 			}

@@ -14,10 +14,107 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
 
+import java.util.List;
+import java.util.Map;
+
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbFusedRuntimeTelemetryTest {
+
+	@Test
+	void boundFusedSessionSharesTheEnclosingRowsPerQueryCap() {
+		var manager = LmdbQueryMemoryManager.createForTesting(32L << 20, 8L << 20);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		var layout = new NativeSlotLayout(Map.of(), null);
+		layout.freeze(List.of());
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		try (var reservation = row.memoryScope.ledger(manager).reserve(7L << 20, null);
+				var session = LmdbFusedSipFactorizedRuntime.create(7L, row)) {
+			assertEquals(1L << 20, session.remainingBytes());
+			assertTrue(session.claim(1L << 20));
+			assertFalse(session.claim(1L));
+			assertEquals(manager.usedBytes(), row.memoryScope.ledger(manager).usedBytes());
+		} finally {
+			row.memoryScope.close();
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
+	@Test
+	void workerReturnsItsBatchButKeepsAnInstalledDomainWithTheRoot() {
+		try (var root = LmdbFusedSipFactorizedRuntime.enter(7L, 1024L)) {
+			long before = root.session().remainingBytes();
+			long[] keys = { -1L, 2L, 7L, 2L };
+			LmdbFusedKernelRuntime.installExactDomain(0, keys, 0, keys.length);
+			long withDomain = root.session().remainingBytes();
+			assertTrue(withDomain <= before - 16L - keys.length * Long.BYTES);
+			try (var child = LmdbFusedSipFactorizedRuntime.inherit(root.session())) {
+				var batch = child.session().batch(8, 1);
+				for (int i = 0; i < 16; i++) {
+					batch.addRoot(i);
+				}
+				LmdbFusedKernelRuntime.installExactDomain(0, keys, 0, keys.length);
+				long after = root.session().remainingBytes();
+				LmdbFusedKernelRuntime.installExactDomain(0, keys, 0, keys.length);
+				assertEquals(after, root.session().remainingBytes());
+			}
+			assertEquals(withDomain, root.session().remainingBytes());
+			assertFalse(root.session().mayContain(0, 3L));
+		}
+	}
+
+	@Test
+	void sparseDomainDirectoryCanDeclineWithoutRejectingSolutions() {
+		try (var root = LmdbFusedSipFactorizedRuntime.enter(7L, 1024L)) {
+			LmdbFusedKernelRuntime.installAffineDomain(1 << 17, 2L, 1L, 1);
+			assertTrue(root.session().mayContain(1 << 17, 3L));
+			assertEquals(1024L, root.session().remainingBytes());
+		}
+	}
+
+	@Test
+	void unsortedDomainYieldsToOtherOperatorsAndKeepsItsInputIntact() {
+		long[] terms = { -1L, 2L, 7L, 2L };
+		try (var scope = LmdbFusedSipFactorizedRuntime.enter(17L, 1L)) {
+			LmdbFusedKernelRuntime.installExactDomain(0, terms, 0, terms.length);
+			assertTrue(scope.session().mayContain(0, 3L), "under pressure the guard must bypass");
+		}
+		try (var scope = LmdbFusedSipFactorizedRuntime.enter(17L, 1024L)) {
+			LmdbFusedKernelRuntime.installExactDomain(0, terms, 0, terms.length);
+			assertTrue(scope.session().mayContain(0, -1L));
+			assertFalse(scope.session().mayContain(0, 3L));
+			assertTrue(scope.session().telemetry().domains().getFirst().claimedBytes() >= terms.length * Long.BYTES);
+			assertEquals(-1L, terms[0]);
+			assertEquals(2L, terms[3]);
+		}
+	}
+
+	@Test
+	void fusedWorkBorrowsOnlyAvailableSharedMemory() {
+		var manager = LmdbQueryMemoryManager.createForTesting(16L << 20, 16L << 20);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try (var ledger = manager.openQuery();
+				var sibling = ledger.reserve(6L << 20, null);
+				var session = LmdbFusedSipFactorizedRuntime.create(1L, true)) {
+			assertTrue(session.claim(9L << 20));
+			assertEquals(15L << 20, manager.usedBytes());
+			assertFalse(session.claim(2L << 20));
+			session.release(9L << 20);
+			assertTrue(session.claim(10L << 20));
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
 
 	@Test
 	void mergesRuntimeSipFactorizationAndFilterTelemetryAcrossWorkers() throws Exception {
