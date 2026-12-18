@@ -29,6 +29,8 @@ final class CsfShardDirectory {
 	private final int height;
 	final int partition;
 	final CsfShard shard;
+	// Only the first shard of a partition carries its full membership and locator.
+	final CsfRootDomain.Route route;
 	final int size;
 	final int pages;
 	final long rows;
@@ -39,11 +41,14 @@ final class CsfShardDirectory {
 	private CsfShardDirectory() {
 		left = right = null;
 		shard = null;
+		route = null;
 		height = size = partition = pages = 0;
 		rows = quads = nativeBytes = usedBytes = 0;
 	}
 
-	private CsfShardDirectory(CsfShardDirectory left, int partition, CsfShard shard, CsfShardDirectory right) {
+	private CsfShardDirectory(CsfShardDirectory left, int partition, CsfShard shard, CsfShardDirectory right,
+			CsfRootDomain.Route route) {
+		this.route = route;
 		this.left = left;
 		this.right = right;
 		this.shard = shard;
@@ -57,29 +62,34 @@ final class CsfShardDirectory {
 		usedBytes = Math.addExact(Math.addExact(left.usedBytes, shard.usedPageBytes()), right.usedBytes);
 	}
 
-	static CsfShardDirectory build(CsfShard[] shards, int[] counts) {
-		return build(shards, 0, shards.length, counts, new int[2]);
+	static CsfShardDirectory build(CsfShard[] shards, int[] counts, CsfRootDomain.Route[] routes) {
+		return build(shards, 0, shards.length, counts, routes, new int[2]);
 	}
 
-	private static CsfShardDirectory build(CsfShard[] shards, int from, int to, int[] counts, int[] cursor) {
+	private static CsfShardDirectory build(CsfShard[] shards, int from, int to, int[] counts,
+			CsfRootDomain.Route[] routes, int[] cursor) {
 		if (from == to) {
 			return EMPTY;
 		}
 		int mid = (from + to) >>> 1;
-		CsfShardDirectory left = build(shards, from, mid, counts, cursor);
+		CsfShardDirectory left = build(shards, from, mid, counts, routes, cursor);
 		while (cursor[1] == counts[cursor[0]]) {
 			cursor[0]++;
 			cursor[1] = 0;
 		}
 		int partition = cursor[0];
+		var route = routes != null && cursor[1] == 0 ? routes[partition] : null;
 		cursor[1]++;
-		CsfShardDirectory right = build(shards, mid + 1, to, counts, cursor);
-		return new CsfShardDirectory(left, partition, shards[mid], right);
+		CsfShardDirectory right = build(shards, mid + 1, to, counts, routes, cursor);
+		return new CsfShardDirectory(left, partition, shards[mid], right, route);
 	}
 
 	void retain() {
 		if (this != EMPTY && owners.getAndIncrement() == 0) {
 			shard.retain();
+			if (route != null) {
+				route.retain();
+			}
 			left.retain();
 			right.retain();
 		}
@@ -88,9 +98,20 @@ final class CsfShardDirectory {
 	void release() {
 		if (this != EMPTY && owners.decrementAndGet() == 0) {
 			shard.release();
+			if (route != null) {
+				route.release();
+			}
 			left.release();
 			right.release();
 		}
+	}
+
+	CsfShardDirectory withRoute(int index, CsfRootDomain.Route replacement) {
+		if (index == left.size) {
+			return replacement == route ? this : new CsfShardDirectory(left, partition, shard, right, replacement);
+		}
+		return index < left.size ? with(left.withRoute(index, replacement), right)
+				: with(left, right.withRoute(index - left.size - 1, replacement));
 	}
 
 	CsfShardDirectory at(int index) {
@@ -258,7 +279,7 @@ final class CsfShardDirectory {
 			return join(left, right.at(0), right.drop(1));
 		}
 		int mid = (from + to) >>> 1;
-		CsfShardDirectory pivot = new CsfShardDirectory(EMPTY, partition, shards[mid], EMPTY);
+		CsfShardDirectory pivot = new CsfShardDirectory(EMPTY, partition, shards[mid], EMPTY, null);
 		return join(splice(left, EMPTY, partition, shards, from, mid), pivot,
 				splice(EMPTY, right, partition, shards, mid + 1, to));
 	}
@@ -294,7 +315,8 @@ final class CsfShardDirectory {
 	}
 
 	private CsfShardDirectory with(CsfShardDirectory left, CsfShardDirectory right) {
-		return left == this.left && right == this.right ? this : new CsfShardDirectory(left, partition, shard, right);
+		return left == this.left && right == this.right ? this
+				: new CsfShardDirectory(left, partition, shard, right, route);
 	}
 
 	private static CsfShardDirectory balance(CsfShardDirectory left, CsfShardDirectory pivot, CsfShardDirectory right) {

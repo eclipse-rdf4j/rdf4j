@@ -221,8 +221,26 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 		this.modeledJavaBytes = Math.addExact(modeledIndexBytes(predicateCount, partitionShardCounts, shards.length,
 				pageCount), modeledDensePageShardBytes());
-		this.directory = candidate == null ? CsfShardDirectory.build(shards, partitionShardCounts) : candidate;
 		this.rootRoutes = buildRootRoutes(previous);
+		try {
+			if (candidate == null) {
+				this.directory = CsfShardDirectory.build(shards, partitionShardCounts, rootRoutes);
+			} else {
+				// The flat cache is admitted only for small rewrites. Preserve its routes if the next fold grows.
+				if (rootRoutes != null) {
+					for (int i = 0; i < rootRoutes.length; i++) {
+						if (rootRoutes[i] != null) {
+							candidate = candidate.withRoute(partitionShardStarts[i], rootRoutes[i]);
+						}
+					}
+				}
+				this.directory = candidate;
+			}
+		} catch (RuntimeException | Error failure) {
+			releaseRoutes(rootRoutes);
+			CsfAdaptiveMemory.releaseClaim(routeClaim);
+			throw failure;
+		}
 		directory.retain();
 		if (candidate == null) {
 			// The builder transfers one reference per shard. A rewrite owns its temporary references separately.
@@ -257,11 +275,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				|| partitionRowCounts.length == 0 || previous != null && pageCount > 256) {
 			return null;
 		}
-		int minDensity = Integer.getInteger(
-				ROOT_DOMAINS + ".minDensityPercent", DEFAULT_MIN_DENSITY_PERCENT);
-		if (minDensity < 1 || minDensity > 100) {
-			minDensity = DEFAULT_MIN_DENSITY_PERCENT;
-		}
+		int minDensity = rootDensity();
 		boolean mixedResources = Boolean.parseBoolean(
 				System.getProperty(ROOT_DOMAINS + ".mixedResources", "true"));
 		routeClaim = CsfAdaptiveMemory.tryClaim(16L + 8L * partitionRowCounts.length);
@@ -281,42 +295,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			boolean admitted = false;
 			for (int partition = 0; partition < routes.length; partition++) {
-				long rows = partitionRowCounts[partition];
-				if (rows < 128 || rows > Integer.MAX_VALUE - 64) {
-					continue;
-				}
-				int start = partitionShardStarts[partition];
-				int end = start + partitionShardCounts[partition];
-				long first = shards[start].firstRow();
-				long last = shards[end - 1].lastRow();
-				int tag = (int) first & 127;
-				if ((tag != 2 && tag != 6) || first < 0 || last < first) {
-					continue;
-				}
-				// Compare against the inclusive span. Scale the bounded count to avoid overflow.
-				long span = (last >>> 7) - (first >>> 7) + 1;
-				long maxSlots = rows * 100 / minDensity;
-				if (span > maxSlots) {
-					continue;
-				}
-				var retained = unchangedRoute(previous, partition, start, end);
-				if (retained != null && (!retained.domain.mixedResources()
-						|| mixedResources && span * 2 <= maxSlots)) {
-					retained.retain();
-					routes[partition] = retained;
-					admitted = true;
-					continue;
-				}
-				int pages = (end == shards.length ? pageCount : shardFirstPageIds[end]) - shardFirstPageIds[start];
-				int groups = ((int) rows + 63) >>> 6;
-				long base = first & ~0x7ff80L;
-				var route = (last & 127) == tag
-						? tryRoute(interner, partition, base, last, groups, pages)
-						: null;
-				// Matching endpoints do not guarantee homogeneous keys between them.
-				if (route == null && mixedResources && span * 2 <= maxSlots) {
-					route = tryRoute(interner, partition, base & ~127L, last, groups, pages);
-				}
+				var route = partitionRoute(interner, partition, previous, minDensity, mixedResources);
 				routes[partition] = route;
 				admitted |= route != null;
 			}
@@ -331,6 +310,49 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			CsfAdaptiveMemory.releaseClaim(routeClaim);
 			throw failure;
 		}
+	}
+
+	private CsfRootDomain.Route partitionRoute(CsfDomainInterner interner, int partition,
+			ImmutablePagedQuadCsfIndex previous, int minDensity, boolean mixedResources) {
+		long rows = partitionRows(partition);
+		if (rows < 128 || rows > Integer.MAX_VALUE - 64) {
+			return null;
+		}
+		int start = partitionStart(partition);
+		int end = start + partitionSize(partition);
+		long first = shardAt(start).firstRow();
+		long last = shardAt(end - 1).lastRow();
+		int tag = (int) first & 127;
+		if ((tag != 2 && tag != 6) || first < 0 || last < first) {
+			return null;
+		}
+		// Compare against the inclusive span. Scale the bounded count to avoid overflow.
+		long span = (last >>> 7) - (first >>> 7) + 1;
+		long maxSlots = rows * 100 / minDensity;
+		if (span > maxSlots) {
+			return null;
+		}
+		var retained = unchangedRoute(previous, partition, start, end);
+		if (retained != null && (!retained.domain.mixedResources()
+				|| mixedResources && span * 2 <= maxSlots)) {
+			retained.retain();
+			return retained;
+		}
+		int pages = (end == shardCount() ? pageCount : firstPage(end)) - firstPage(start);
+		// Never rescan a large changed partition on a directory splice.
+		if (shards == null && pages > 256) {
+			return null;
+		}
+		int groups = ((int) rows + 63) >>> 6;
+		long base = first & ~0x7ff80L;
+		var route = (last & 127) == tag
+				? tryRoute(interner, partition, base, last, groups, pages)
+				: null;
+		// Matching endpoints do not guarantee homogeneous keys between them.
+		if (route == null && mixedResources && span * 2 <= maxSlots) {
+			route = tryRoute(interner, partition, base & ~127L, last, groups, pages);
+		}
+		return route;
 	}
 
 	// Absolute page references are reusable only when the head page and every shard are unchanged.
@@ -392,7 +414,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		int[] ranks = new int[pages];
 		int head = -1;
 		int rank = 0;
-		var cursor = new KeyCursor(this, partition, false, 0, partitionRowCounts[partition]);
+		var cursor = new KeyCursor(this, partition, false, 0, partitionRows(partition));
 		while (cursor.advance()) {
 			long key = cursor.key();
 			long offset = CsfRootDomain.offset(base, key);
@@ -412,8 +434,27 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		return new CsfRootDomain.Route(domain, starts, heads, ranks);
 	}
 
+	private CsfRootDomain.Route routeFor(int partition) {
+		if (shards != null) {
+			return rootRoutes == null ? null : rootRoutes[partition];
+		}
+		int start = directory.start(partition);
+		if (start == directory.size) {
+			return null;
+		}
+		var head = directory.at(start);
+		return head.partition == partition ? head.route : null;
+	}
+
+	// The locator is immutable. Rebase all its handles by the same signed page displacement.
+	private long routeShift(int partition, CsfRootDomain.Route route) {
+		return shards == null && route != null
+				? (long) (firstPage(partitionStart(partition)) - route.firstPage()) << LOCAL_ROW_BITS
+				: 0;
+	}
+
 	CsfRootDomain rootDomain(int predicate, int plane) {
-		var route = rootRoutes == null ? null : rootRoutes[partitionIndex(predicate, plane)];
+		var route = routeFor(partitionIndex(predicate, plane));
 		return route == null ? null : route.domain;
 	}
 
@@ -771,7 +812,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	}
 
 	public int shardCount() {
-		return directory.size;
+		return shards != null ? shards.length : directory.size;
 	}
 
 	public long nativeBytes() {
@@ -830,9 +871,14 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 	private long findLocalReferenceByPartition(int partition, long rawRowId, LookupCursor cursor, long rawContext,
 			Runnable cancellationPoll) {
-		if (rootRoutes != null && rootRoutes[partition] != null) {
+		var route = shards == null ? cursor.directoryRoute(this, partition)
+				: rootRoutes == null ? null : rootRoutes[partition];
+		if (route != null) {
 			cursor.singlePageContextMiss = false;
-			long reference = cursor.directReference(rootRoutes[partition], rawRowId);
+			long reference = cursor.directReference(route, rawRowId);
+			if (shards == null && reference != 0) {
+				reference += cursor.routeShift;
+			}
 			if (reference == 0 || rawContext < 0) {
 				return reference;
 			}
@@ -911,8 +957,11 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		if (ordinal < 0 || ordinal >= rows) {
 			throw new IllegalArgumentException("row ordinal out of range: " + ordinal + " of " + rows);
 		}
-		if (cursor == null && rootRoutes != null && rootRoutes[partition] != null) {
-			return rootRoutes[partition].reference((int) ordinal);
+		if (cursor == null) {
+			var route = routeFor(partition);
+			if (route != null) {
+				return route.reference((int) ordinal) + routeShift(partition, route);
+			}
 		}
 		if (cursor != null && cursor.globalPage >= 0 && ordinal >= cursor.firstOrdinal && ordinal < cursor.endOrdinal) {
 			return packLocalReference(cursor.globalPage, Math.toIntExact(ordinal - cursor.firstOrdinal));
@@ -1166,10 +1215,19 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				while (end < updates.size() && updates.partitionAt(end) == partition) {
 					end++;
 				}
+				int head = candidate.start(partition);
+				var firstShard = head < candidate.size ? candidate.at(head) : null;
+				var retained = firstShard != null && firstShard.partition == partition ? firstShard.route : null;
+				if (retained != null) {
+					candidate = candidate.withRoute(head, null);
+				}
 				for (RewriteGroup group : rewriteGroups(partition, first, end, updates)) {
 					planReplacement(group, updates, buffers);
 					CsfShard[] replacements = materializeReplacement(group, updates, budget, buffers);
 					pending.add(replacements);
+					if (retained != null && !preservesRoute(retained, group, updates, replacements)) {
+						retained = null;
+					}
 					int from = group.oldShardFrom + (allocated - replaced);
 					long before = candidate.quads;
 					candidate = candidate.replace(from, from + group.oldShardCount(), partition, replacements);
@@ -1180,9 +1238,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 						allocatedBytes = Math.addExact(allocatedBytes, shard.exclusiveNativeBytes());
 					}
 				}
+				if (retained != null) {
+					candidate = candidate.withRoute(head, retained);
+				}
 				first = end;
 			}
-			ImmutablePagedQuadCsfIndex rewritten = publishRewrite(newPredicateCount, candidate, totals, budget);
+			ImmutablePagedQuadCsfIndex rewritten = publishRewrite(newPredicateCount, candidate, totals, budget,
+					updates);
 			return new RewriteResult(rewritten, directory.size - replaced, replaced, allocated, allocatedBytes,
 					candidate.nativeBytes - allocatedBytes);
 		} finally {
@@ -1194,8 +1256,88 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 	}
 
+	// A replacement can change degrees freely. The locator addresses row heads, so it remains exact
+	// only if all edits replace existing keys and every affected page keeps its row coordinates.
+	private boolean preservesRoute(CsfRootDomain.Route route, RewriteGroup group, RowUpdateSource updates,
+			CsfShard[] replacements) {
+		if (replacements.length != group.oldShardCount()) {
+			return false;
+		}
+		for (int i = group.updateFrom; i < group.updateTo; i++) {
+			if (updates.tombstoneAt(i) || route.domain.rank(updates.rowAt(i)) < 0) {
+				return false;
+			}
+		}
+		for (int i = 0; i < replacements.length; i++) {
+			var old = shardAt(group.oldShardFrom + i);
+			var replacement = replacements[i];
+			if (old.pageCount() != replacement.pageCount()) {
+				return false;
+			}
+			for (int page = 0; page < old.pageCount(); page++) {
+				if (old.pageIsContinuation(page) != replacement.pageIsContinuation(page)
+						|| old.summaryInt(page, CompactCsfPageFormat.ROW_COUNT_AT) != replacement.summaryInt(page,
+								CompactCsfPageFormat.ROW_COUNT_AT)) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	private static int rootDensity() {
+		int minDensity = Integer.getInteger(
+				ROOT_DOMAINS + ".minDensityPercent", DEFAULT_MIN_DENSITY_PERCENT);
+		if (minDensity < 1 || minDensity > 100) {
+			minDensity = DEFAULT_MIN_DENSITY_PERCENT;
+		}
+		return minDensity;
+	}
+
+	private static ImmutablePagedQuadCsfIndex publishDirectory(int predicates, CsfShardDirectory candidate,
+			long[] totals, long bytes, MemoryReservation reservation, RowUpdateSource updates) {
+		if (updates.size() == 0 || !Boolean.parseBoolean(System.getProperty(ROOT_DOMAINS, "true"))) {
+			return new ImmutablePagedQuadCsfIndex(predicates, candidate, totals, bytes, reservation);
+		}
+		var created = new ArrayList<CsfRootDomain.Route>();
+		// The reservation covers both the pending directory and its final root. The temporary reader owns
+		// no separate storage and pins the candidate only until the final root retains the spliced paths.
+		try (var reader = new ImmutablePagedQuadCsfIndex(predicates, candidate, totals, bytes, NO_RESERVATION)) {
+			var interner = new CsfDomainInterner();
+			int minDensity = rootDensity();
+			boolean mixed = Boolean.parseBoolean(System.getProperty(ROOT_DOMAINS + ".mixedResources", "true"));
+			for (int first = 0; first < updates.size();) {
+				int partition = updates.partitionAt(first);
+				do {
+					first++;
+				} while (first < updates.size() && updates.partitionAt(first) == partition);
+				if (reader.routeFor(partition) != null || reader.partitionRows(partition) < 128) {
+					continue;
+				}
+				// Seed a bounded neighborhood of surviving predicates. Interning always verifies all words.
+				for (int other = Math.max(0, partition - 2 * PLANE_COUNT); other < Math
+						.min((long) predicates * PLANE_COUNT, (long) partition + 2 * PLANE_COUNT + 1); other++) {
+					var prior = reader.routeFor(other);
+					if (prior != null) {
+						interner.intern(prior.domain);
+					}
+				}
+				var route = reader.partitionRoute(interner, partition, null, minDensity, mixed);
+				if (route != null) {
+					created.add(route);
+					candidate = candidate.withRoute(candidate.start(partition), route);
+				}
+			}
+			return new ImmutablePagedQuadCsfIndex(predicates, candidate, totals, bytes, reservation);
+		} finally {
+			for (var route : created) {
+				route.release();
+			}
+		}
+	}
+
 	private ImmutablePagedQuadCsfIndex publishRewrite(int predicates, CsfShardDirectory candidate, long[] totals,
-			MemoryBudget budget) {
+			MemoryBudget budget, RowUpdateSource updates) {
 		if (candidate.pages > MAX_PAGE_ID + 1) {
 			throw new IllegalArgumentException("CSF page count exceeds packed-handle bound: " + candidate.pages);
 		}
@@ -1211,7 +1353,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					+ arrayBytes(partitions, Long.BYTES);
 			MemoryReservation reservation = requireReservation(budget.reserve(0, bytes));
 			try {
-				return new ImmutablePagedQuadCsfIndex(predicates, candidate, totals, bytes, reservation);
+				return publishDirectory(predicates, candidate, totals, bytes, reservation, updates);
 			} catch (RuntimeException | Error failure) {
 				reservation.close();
 				throw failure;
@@ -4087,7 +4229,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		private long findCold(long key) {
 			if (keyDomain.route != null) {
-				return keyDomain.route.find(key);
+				long reference = keyDomain.route.find(key);
+				return reference == 0 ? 0 : reference + keyDomain.routeShift;
 			}
 			if (rowCount == 0) {
 				return 0;
@@ -4406,6 +4549,20 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private PackedLongVector.NativeSearchState searchState;
 
 		private RankMemo ranks;
+		private ImmutablePagedQuadCsfIndex routeOwner;
+		private int routePartition;
+		private CsfRootDomain.Route route;
+		private long routeShift;
+
+		private CsfRootDomain.Route directoryRoute(ImmutablePagedQuadCsfIndex index, int partition) {
+			if (routeOwner != index || routePartition != partition) {
+				route = index.routeFor(partition);
+				routeShift = index.routeShift(partition, route);
+				routePartition = partition;
+				routeOwner = index;
+			}
+			return route;
+		}
 
 		// One entry per shared root domain per worker. No page pointers or handles.
 		private static final class RankMemo {
@@ -4523,6 +4680,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		@Override
 		public void close() {
 			ranks = null;
+			route = null;
+			routeOwner = null;
 			PackedLongVector.NativeSearchState state = searchState;
 			searchState = null;
 			if (state != null) {
@@ -5256,6 +5415,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private final ImmutablePagedQuadCsfIndex owner;
 		private final int partition;
 		private final CsfRootDomain.Route route;
+		private final long routeShift;
 
 		private final long firstRow;
 		private final long rows;
@@ -5263,7 +5423,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private KeyDomain(ImmutablePagedQuadCsfIndex owner, int partition) {
 			this.owner = owner;
 			this.partition = partition;
-			route = owner.rootRoutes == null ? null : owner.rootRoutes[partition];
+			route = owner.routeFor(partition);
+			routeShift = owner.routeShift(partition, route);
 			firstRow = owner.shards == null ? owner.directory.beforePartition(partition, false) : 0;
 			rows = owner.shards == null ? owner.directory.beforePartition(partition + 1, false) - firstRow
 					: owner.partitionRows(partition);

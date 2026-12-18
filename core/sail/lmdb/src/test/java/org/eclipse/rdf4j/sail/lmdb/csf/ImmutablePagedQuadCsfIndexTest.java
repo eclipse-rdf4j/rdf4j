@@ -26,6 +26,8 @@ import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class ImmutablePagedQuadCsfIndexTest {
@@ -1231,14 +1233,15 @@ class ImmutablePagedQuadCsfIndexTest {
 		assertThat(mergeBudget.liveBytes).hasValue(0);
 	}
 
-	@Test
-	void foldedDomainReusesMembershipButRelocatesShiftedPages() {
+	@ParameterizedTest
+	@ValueSource(ints = { 2, 260 })
+	void foldedDomainReusesMembershipButRelocatesShiftedPages(int predicates) {
 		long before = CsfAdaptiveMemory.claimedBytes();
 		var budget = new TrackingBudget();
 		long key = id(1, 1);
 		Updates delete = new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { true },
 				new long[][] { {} }, new long[][] { {} });
-		try (var original = CsfFragmentTestSupport.buildFragments(2, List.of(builder -> {
+		try (var original = CsfFragmentTestSupport.buildFragments(predicates, List.of(builder -> {
 			builder.beginRow(0, 0, key);
 			builder.pair(id(1, 400), 0);
 			builder.endRow();
@@ -1247,7 +1250,8 @@ class ImmutablePagedQuadCsfIndexTest {
 				builder.pair(id(1, 500 + i), 0);
 				builder.endRow();
 			}
-		}), budget); var shifted = original.rewrite(2, delete, budget).index()) {
+			appendUnrelatedPartitions(builder, predicates);
+		}), budget); var shifted = original.rewrite(predicates, delete, budget).index()) {
 			assertThat(shifted.rootDomain(1, 0)).isNotNull().isSameAs(original.rootDomain(1, 0));
 			assertThat(shifted.pageCount()).isEqualTo(original.pageCount() - 1);
 			long oldRef = original.findLocalReference(1, 0, key);
@@ -1255,13 +1259,23 @@ class ImmutablePagedQuadCsfIndexTest {
 			assertThat(newRef).isNotEqualTo(oldRef);
 			assertSinglePageRow(original, oldRef, id(1, 501));
 			assertSinglePageRow(shifted, newRef, id(1, 501));
+			try (var lookup = shifted.partitionLookup(1, 0);
+					var cursor = new ImmutablePagedQuadCsfIndex.LookupCursor()) {
+				assertThat(lookup.find(key)).isEqualTo(newRef);
+				assertThat(lookup.find(id(1, 257))).isZero();
+				assertThat(shifted.keyDomain(1, 0).quadsBeforeKey(255)).isEqualTo(255);
+				assertThat(shifted.findLocalReference(1, 0, key, cursor)).isEqualTo(newRef);
+				assertThat(original.findLocalReference(1, 0, key, cursor)).isEqualTo(oldRef);
+				assertThat(shifted.findLocalReference(1, 0, id(1, 257), cursor)).isZero();
+			}
 		}
 		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
 		assertThat(budget.liveBytes).hasValue(0);
 	}
 
-	@Test
-	void foldedMembershipSurvivesSourceRetirementAndRejoinsExactly() {
+	@ParameterizedTest
+	@ValueSource(ints = { 2, 260 })
+	void foldedMembershipSurvivesSourceRetirementAndRejoinsExactly(int predicates) {
 		long before = CsfAdaptiveMemory.claimedBytes();
 		var budget = new TrackingBudget();
 		long key = id(1, 127);
@@ -1271,7 +1285,7 @@ class ImmutablePagedQuadCsfIndexTest {
 				new long[][] { { id(1, 900) } }, new long[][] { { 0 } });
 		ImmutablePagedQuadCsfIndex changed;
 		CsfRootDomain shared;
-		try (var original = CsfFragmentTestSupport.buildFragments(2, List.of(builder -> {
+		try (var original = CsfFragmentTestSupport.buildFragments(predicates, List.of(builder -> {
 			for (int p = 0; p < 2; p++) {
 				for (int i = 1; i <= 256; i++) {
 					builder.beginRow(p, 0, id(1, i));
@@ -1279,21 +1293,63 @@ class ImmutablePagedQuadCsfIndexTest {
 					builder.endRow();
 				}
 			}
+			appendUnrelatedPartitions(builder, predicates);
 		}), budget)) {
 			shared = original.rootDomain(0, 0);
 			assertThat(shared).isNotNull().isSameAs(original.rootDomain(1, 0));
-			changed = original.rewrite(2, delete, budget).index();
+			changed = original.rewrite(predicates, delete, budget).index();
 		}
 		try (changed) {
 			assertThat(changed.rootDomain(1, 0)).isSameAs(shared);
 			assertThat(changed.rootDomain(0, 0)).isNotNull().isNotSameAs(shared);
 			assertThat(changed.findLocalReference(0, 0, key)).isZero();
 			assertSinglePageRow(changed, changed.findLocalReference(1, 0, key), id(1, 501));
-			try (var restored = changed.rewrite(2, restore, budget).index()) {
+			try (var restored = changed.rewrite(predicates, restore, budget).index()) {
 				assertThat(restored.rootDomain(0, 0)).isSameAs(shared);
 				assertThat(restored.rootDomain(1, 0)).isSameAs(shared);
 				assertSinglePageRow(restored, restored.findLocalReference(0, 0, key), id(1, 900));
 				assertThat(changed.findLocalReference(0, 0, key)).isZero();
+			}
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	private static void appendUnrelatedPartitions(ImmutablePagedQuadCsfIndex.Builder builder, int predicates) {
+		for (int p = 2; p < predicates; p++) {
+			builder.beginRow(p, 0, id(1, 1));
+			builder.pair(id(1, 500 + p), 0);
+			builder.endRow();
+		}
+	}
+
+	@Test
+	void largeFoldKeepsRankProofOnlyWhenEveryReplacedKeySurvives() {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		long key = id(1, 140_000);
+		long replacement = id(1, 140_001);
+		long value = id(1, 900);
+		var change = new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { false },
+				new long[][] { { value } }, new long[][] { { 0 } });
+		var swap = new Updates(new int[] { 0, 0 }, new long[] { key, replacement }, new boolean[] { true, false },
+				new long[][] { {}, { value } }, new long[][] { {}, { 0 } });
+		try (var original = CsfFragmentTestSupport.buildFragments(260, List.of(builder -> {
+			for (int i = 1; i <= 270_000; i++) {
+				builder.beginRow(0, 0, id(1, 2 * i));
+				builder.pair(id(1, 500), 0);
+				builder.endRow();
+			}
+		}), budget); var edited = original.rewrite(260, change, budget).index()) {
+			assertThat(original.pageCount()).isGreaterThan(256);
+			assertThat(original.rootDomain(0, 0)).isNotNull();
+			assertThat(edited.rootDomain(0, 0)).isSameAs(original.rootDomain(0, 0));
+			assertSinglePageRow(edited, edited.findLocalReference(0, 0, key), value);
+			try (var swapped = edited.rewrite(260, swap, budget).index()) {
+				assertThat(swapped.rootDomain(0, 0)).isNotSameAs(original.rootDomain(0, 0));
+				assertThat(swapped.findLocalReference(0, 0, key)).isZero();
+				assertSinglePageRow(swapped, swapped.findLocalReference(0, 0, replacement), value);
+				assertThat(edited.findLocalReference(0, 0, replacement)).isZero();
 			}
 		}
 		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);

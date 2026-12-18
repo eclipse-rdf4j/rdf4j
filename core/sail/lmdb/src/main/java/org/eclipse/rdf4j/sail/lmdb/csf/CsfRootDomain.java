@@ -141,6 +141,10 @@ final class CsfRootDomain {
 			domain.acquire();
 		}
 
+		int firstPage() {
+			return pages[0];
+		}
+
 		long reference(int rank) {
 			int group = rank >>> 6;
 			long through = -1L >>> (63 - (rank & 63));
