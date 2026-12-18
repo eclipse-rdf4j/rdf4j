@@ -111,7 +111,11 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	private final LmdbAdjacencyOverlaySet.LatestRowLookup latestRowLookup = new LmdbAdjacencyOverlaySet.LatestRowLookup();
 	/** Independent of the payload cursor so a degree probe cannot evict a materialized run. */
 	private ImmutablePagedQuadCsfIndex.RowCursor baseMetadataCursor;
-	private long singletonHandle;
+	private static final int SHORT_RUN_LIMIT = 8;
+	private long shortHandle;
+	private int shortCount;
+	private long[] shortNeighbors;
+	private boolean shortNeighborsReady;
 
 	/** Single-threaded probe scope (probe contract): one materialized run cached per adapter. */
 	private long cachedHandle = Long.MIN_VALUE;
@@ -447,7 +451,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		enumerationBaseOrdinal = 0L;
 		enumerationChangeIndex = 0;
 		baseMetadataCursor = null;
-		singletonHandle = 0;
+		shortHandle = 0;
 		// Disarm the resolve cache before another predicate is bound or close releases the buffers.
 		cachedHandle = Long.MIN_VALUE;
 		cachedSize = -1L;
@@ -669,11 +673,13 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		if (baseCsf != null && sourceIndexOf(runHandle) == 0 && sources[0].isCsfHandle(localOf(runHandle))) {
 			ensureOpen();
 			var row = baseMetadata();
-			singletonHandle = 0;
+			shortHandle = 0;
 			baseCsf.resolveContextSlice(runHandle & LmdbAdjacencyArena.MAX_U40_VALUE, row, -1L);
 			long count = row.edgeCount();
-			if (count == 1) {
-				singletonHandle = runHandle;
+			if (count <= SHORT_RUN_LIMIT) {
+				shortHandle = runHandle;
+				shortCount = (int) count;
+				shortNeighborsReady = false;
 			}
 			return count;
 		}
@@ -686,10 +692,24 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		if (runHandle == decodedHandle && decodedBase != null && decodedToken > 0) {
 			return decodedBase.decodedNeighborAt(decodedToken, runOffset);
 		}
-		// A singleton reached through size already has its row coordinates. No buffer is needed.
-		if (runOffset == 0 && runHandle != 0 && runHandle == singletonHandle) {
-			recordBaseProbes(1L);
-			return baseMetadataCursor.neighborAt(0);
+		// Reuse the coordinates resolved by size. Keep the generic decoder and its window
+		// available for interleaved overlay reads.
+		if (runHandle == shortHandle && runHandle != 0 && runOffset >= 0 && runOffset < shortCount) {
+			if (shortCount == 1) {
+				recordBaseProbes(1L);
+				return baseMetadataCursor.neighborAt(0);
+			}
+			if (!shortNeighborsReady) {
+				if (shortNeighbors == null) {
+					shortNeighbors = new long[SHORT_RUN_LIMIT];
+				}
+				if (baseMetadataCursor.copy(0, shortCount, shortNeighbors, 0, null, 0) != shortCount) {
+					throw new IllegalStateException("incomplete CSF neighbor run");
+				}
+				shortNeighborsReady = true;
+				recordBaseProbes(shortCount);
+			}
+			return shortNeighbors[(int) runOffset];
 		}
 		resolve(runHandle);
 		checkElementOffset(runOffset);
@@ -1587,7 +1607,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			long last;
 			if (cursor.directBaseRun) {
 				var row = baseMetadata();
-				singletonHandle = 0;
+				shortHandle = 0;
 				baseCsf.resolve(cursor.baseCursor.localReference(), row);
 				if (!row.orderedIntegerDomain()) {
 					return null;

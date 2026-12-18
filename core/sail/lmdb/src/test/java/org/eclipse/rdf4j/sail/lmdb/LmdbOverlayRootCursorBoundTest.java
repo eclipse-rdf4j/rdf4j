@@ -13,6 +13,10 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -287,6 +291,38 @@ class LmdbOverlayRootCursorBoundTest {
 				assertThat(account.totalChargedBytes()).isEqualTo(planned);
 			} finally {
 				overlays.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2, 4, 8 })
+	void readingShortBaseRunsAfterSizeDoesNotResolveTheHandleAgain(int degree) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		long[] roots = new long[degree];
+		for (int i = 0; i < degree; i++) {
+			roots[i] = uri(1000 + i);
+		}
+		try (var base = LmdbPagedCsfBaseBuilder.build(new Scanner(roots), LmdbAdjacencyCoverage.full(), account,
+				1L << 20, 1L << 17)) {
+			var state = new LmdbAdjacencyPublishedState(1L, base, null, null, 1L, Long.MAX_VALUE,
+					AdjacencyServingState.ROW_EXACT, 1L, LmdbAdjacencyPlaneStatistics.empty());
+			var catalog = spy(base.arenaCatalog());
+			try (var view = LmdbAdjacencyReadView.exact(1L, state, null);
+					var adjacency = new LmdbDirectNativeAdjacency(view, PREDICATE, base.bindPredicate(PREDICATE),
+							LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, new LmdbAdjacencyArenaCatalog[] { catalog },
+							base.contextCatalog(), Runnable::run)) {
+				long handle = adjacency.find(NEIGHBOR);
+				assertThat(adjacency.size(handle)).isEqualTo(degree);
+				clearInvocations(catalog);
+				for (int i = degree - 1; i >= 0; i--) {
+					assertThat(adjacency.neighborAt(handle, i)).isEqualTo(roots[i]);
+				}
+				verify(catalog, never()).unpackSlot(LmdbDirectNativeAdjacency.localOf(handle));
+				assertThatThrownBy(() -> adjacency.neighborAt(handle, degree))
+						.isInstanceOf(IllegalArgumentException.class);
+				assertThat(adjacency.contextAt(handle, 0)).isZero();
 			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
