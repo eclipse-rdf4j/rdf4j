@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
+import java.util.Set;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
@@ -381,6 +382,19 @@ class LmdbNativeKeyedAccessPricingTest {
 					assertThat(total.low(feature)).isEqualTo(rows);
 					assertThat(total.high(feature)).isEqualTo(rows);
 				}
+			}
+			var scan = PhysicalAccessPlanner.select(request, Set.of(probe.requirement()));
+			assertThat(scan.kind()).isEqualTo(PhysicalAccessPlan.Kind.LMDB_AUTO);
+			var fallback = LmdbNativePlanExecutionProfile.serialRowPhases(pattern, row, Feature.GENERATED_ROW, rows,
+					new AccessAssignment(List.of(scan)));
+			var work = fallback.startup().plus(fallback.streaming());
+			assertThat(work.expected(Feature.ADJACENCY_PROBE)).isZero();
+			assertThat(work.expected(Feature.SCANNED_ROW))
+					.isEqualTo(scan.scan().vector(1, 1).expected(Feature.SCANNED_ROW));
+			assertThat(work.expected(Feature.GENERATED_ROW)).isEqualTo(rows);
+			if (!expired) {
+				assertThat(work.low(Feature.GENERATED_ROW)).isEqualTo(rows);
+				assertThat(work.high(Feature.GENERATED_ROW)).isEqualTo(rows);
 			}
 			verify(source, never()).newProbe();
 		} finally {

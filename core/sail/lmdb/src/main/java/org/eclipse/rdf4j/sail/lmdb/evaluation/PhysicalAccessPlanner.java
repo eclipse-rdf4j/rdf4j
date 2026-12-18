@@ -89,8 +89,9 @@ final class PhysicalAccessPlanner {
 		}
 		Integer prefix = key == UNKNOWN_ID || index == null ? null : index.prefixMask();
 		var scan = facts.quoteWithPrefix(mask, prefix, pinnedDegree);
+		// Denying the probe changes scan work, but the output population belongs to the pinned snapshot.
 		var fallback = new PhysicalAccessPlan(request.occurrence(), pattern, forward, scope, Kind.LMDB_AUTO,
-				scan.withoutAdjacency());
+				scan.withoutAdjacency(), pinnedDegree >= 0);
 		boolean allowScan = index != null && LmdbNativeKernelLowering.scanSourcesEnabled();
 		if (row.directLmdbSweep || !capabilities.allKeys()
 				|| enumeration && !capabilities.enumerateKeys()
