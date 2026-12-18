@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 
 import java.util.Arrays;
 
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+
 /** Independently decodable 256-value block-packed long vector. */
 final class PackedLongVector {
 
@@ -474,14 +476,10 @@ final class PackedLongVector {
 		boolean typed = (mode & MODE_FOR_TYPED_PAYLOAD) != 0;
 		long targetResidual;
 		if (typed) {
-			if ((target & 0x7fL) != (long) type << 1) {
+			targetResidual = typedTargetResidual(target, base, type);
+			if (targetResidual < 0) {
 				return -1;
 			}
-			long payloadTarget = target >>> 7;
-			if (payloadTarget < base) {
-				return -1;
-			}
-			targetResidual = payloadTarget - base;
 		} else {
 			if (Long.compareUnsigned(target, base) < 0) {
 				return -1;
@@ -623,12 +621,12 @@ final class PackedLongVector {
 
 		boolean typed = (mode & MODE_FOR_TYPED_PAYLOAD) != 0;
 		int type = header >>> TYPE_SHIFT & 0x3f;
-		long prefix = typed ? base << 7 : base;
+		int shift = typed ? typedShift(base) : 0;
+		long prefix = typed ? restoreTypedId(base, type) : base;
 		long targetKey = target - prefix;
-		long targetResidual = typed ? targetKey >>> 7 : targetKey;
+		long targetResidual = targetKey >>> shift;
 		if (width == 0) {
-			long key = typed ? (long) type << 1 : 0;
-			return targetKey == key ? blockStart : -1;
+			return targetKey == 0 ? blockStart : -1;
 		}
 		if (width < Long.SIZE && targetResidual >>> width != 0) {
 			return -1;
@@ -648,7 +646,7 @@ final class PackedLongVector {
 				low = arraySearchBoundary(radix, radixAt, bucket, count, radixStride, payload, width, radixBits);
 				int end = arraySearchBoundary(radix, radixAt, bucket + 1, count, radixStride, payload, width,
 						radixBits);
-				high = verifyRadixTail(payload, width, typed, type, targetKey, blockStart, low, end);
+				high = verifyRadixTail(payload, width, shift, targetKey, blockStart, low, end);
 				if (high < -1) {
 					return -high - 2;
 				}
@@ -659,7 +657,7 @@ final class PackedLongVector {
 				low = nativeSearchBoundary(blockRadix, bucket, count, radixStride, payload, width, radixBits);
 				int end = nativeSearchBoundary(blockRadix, bucket + 1, count, radixStride, payload, width,
 						radixBits);
-				high = verifyRadixTail(payload, width, typed, type, targetKey, blockStart, low, end);
+				high = verifyRadixTail(payload, width, shift, targetKey, blockStart, low, end);
 				if (high < -1) {
 					return -high - 2;
 				}
@@ -668,7 +666,7 @@ final class PackedLongVector {
 		while (low <= high) {
 			int lane = low + high >>> 1;
 			long residual = readBits(payload, lane * width, width);
-			long key = typed ? residual << 7 | (long) type << 1 : residual;
+			long key = residual << shift;
 			int comparison = Long.compareUnsigned(key, targetKey);
 			if (comparison < 0) {
 				low = lane + 1;
@@ -682,14 +680,14 @@ final class PackedLongVector {
 	}
 
 	/** Returns a binary-search high lane, or {@code -ordinal-2} when the bucket tail itself is an exact hit. */
-	private static int verifyRadixTail(long payload, int width, boolean typed, int type, long targetKey,
+	private static int verifyRadixTail(long payload, int width, int shift, long targetKey,
 			int blockStart, int low, int end) {
 		int lane = end - 1;
 		if (lane < low) {
 			return -1;
 		}
 		long residual = readBits(payload, lane * width, width);
-		long key = typed ? residual << 7 | (long) type << 1 : residual;
+		long key = residual << shift;
 		int comparison = Long.compareUnsigned(key, targetKey);
 		if (comparison == 0) {
 			return -(blockStart + lane) - 2;
@@ -1237,9 +1235,10 @@ final class PackedLongVector {
 		// then coincide with raw unsigned extrema, including ranges crossing Long.MAX_VALUE.
 		int type = compoundType(first);
 		boolean typed = type >= 0 && (varying & 0x7fL) == 0;
+		int shift = (varying & 0xffL) == 0 && ValueIds.isCoreLiteralReference(first) ? 8 : 7;
 		if (typed) {
 			considerPlan(scratch, MODE_FOR_TYPED_PAYLOAD, type,
-					unsignedWidth((last >>> 7) - (base >>> 7)), count, base >>> 7, count);
+					unsignedWidth((last >>> shift) - (base >>> shift)), count, typedBase(base, shift), count);
 		}
 		if (hint != Hint.SORTED_SEQUENTIAL_IDS) {
 			return;
@@ -1258,8 +1257,8 @@ final class PackedLongVector {
 		// delta is divisible by 128, so typed delta planning requires no additional scan either.
 		considerPlan(scratch, MODE_DELTA_RAW, 0, unsignedWidth(deltaBits), count, first, count - 1);
 		if (typed) {
-			considerPlan(scratch, MODE_DELTA_TYPED_PAYLOAD, type, unsignedWidth(deltaBits >>> 7), count,
-					first >>> 7, count - 1);
+			considerPlan(scratch, MODE_DELTA_TYPED_PAYLOAD, type, unsignedWidth(deltaBits >>> shift), count,
+					typedBase(first, shift), count - 1);
 		}
 	}
 
@@ -1288,7 +1287,7 @@ final class PackedLongVector {
 		for (int lane = 0; lane < plan.count; lane++) {
 			long residual = switch (plan.mode) {
 			case MODE_FOR_RAW -> values[from + lane] - plan.base;
-			case MODE_FOR_TYPED_PAYLOAD -> (values[from + lane] >>> 7) - plan.base;
+			case MODE_FOR_TYPED_PAYLOAD -> (values[from + lane] >>> typedShift(plan.base)) - payloadBase(plan.base);
 			default -> throw new IllegalStateException("search radix requires a FOR block");
 			};
 			int bucket = radixBucket(residual, plan.width, radixBits);
@@ -1306,7 +1305,7 @@ final class PackedLongVector {
 		for (int lane = 0; lane < plan.count; lane++) {
 			long residual = switch (plan.mode) {
 			case MODE_FOR_RAW -> values[lane] - plan.base;
-			case MODE_FOR_TYPED_PAYLOAD -> (values[lane] >>> 7) - plan.base;
+			case MODE_FOR_TYPED_PAYLOAD -> (values[lane] >>> typedShift(plan.base)) - payloadBase(plan.base);
 			default -> throw new IllegalStateException("search radix requires a FOR block");
 			};
 			int bucket = radixBucket(residual, plan.width, radixBits);
@@ -1352,8 +1351,34 @@ final class PackedLongVector {
 		return (int) (value >>> 1 & 0x3f);
 	}
 
+	// A typed base needs at most 57 bits. For homogeneous stored literals, bit 63 marks
+	// an eight-bit tag and bit 62 holds its top bit. Adding an ordinal residual or delta
+	// cannot carry into either flag. Mixed tags retain the seven-bit representation.
+	private static long typedBase(long value, int shift) {
+		return shift == 8 ? Long.MIN_VALUE | ((value & 0x80L) << 55) | (value >>> 8) : value >>> 7;
+	}
+
+	private static int typedShift(long base) {
+		return base < 0 ? 8 : 7;
+	}
+
+	private static long payloadBase(long base) {
+		return base & (-1L >>> 7);
+	}
+
 	private static long restoreTypedId(long payload, int type) {
-		return payload << 7 | (long) type << 1;
+		long tag = (long) type << 1;
+		return payload < 0 ? (payload << 8) | ((payload >>> 55) & 0x80L) | tag : (payload << 7) | tag;
+	}
+
+	private static long typedTargetResidual(long target, long base, int type) {
+		int shift = typedShift(base);
+		long first = restoreTypedId(base, type);
+		if (Long.compareUnsigned(target, first) < 0) {
+			return -1;
+		}
+		long difference = target - first;
+		return (difference & ((1L << shift) - 1)) == 0 ? difference >>> shift : -1;
 	}
 
 	private static int unsignedWidth(long value) {
@@ -1375,7 +1400,10 @@ final class PackedLongVector {
 	private static void packBlock(byte[] target, int at, long[] values, int from, int count, int mode, int width,
 			long base) {
 		boolean delta = (mode & MODE_DELTA_RAW) != 0;
-		int shift = (mode & MODE_FOR_TYPED_PAYLOAD) == 0 ? 0 : 7;
+		int shift = (mode & MODE_FOR_TYPED_PAYLOAD) == 0 ? 0 : typedShift(base);
+		if (shift != 0) {
+			base = payloadBase(base);
+		}
 		int start = delta ? 1 : 0;
 		long word = 0;
 		int used = 0;
@@ -1408,7 +1436,10 @@ final class PackedLongVector {
 	 */
 	private static void packBlock(long address, long[] values, int count, int mode, int width, long base) {
 		boolean delta = (mode & MODE_DELTA_RAW) != 0;
-		int shift = (mode & MODE_FOR_TYPED_PAYLOAD) == 0 ? 0 : 7;
+		int shift = (mode & MODE_FOR_TYPED_PAYLOAD) == 0 ? 0 : typedShift(base);
+		if (shift != 0) {
+			base = payloadBase(base);
+		}
 		int start = delta ? 1 : 0;
 		long word = 0;
 		int used = 0;
@@ -2108,15 +2139,10 @@ final class PackedLongVector {
 			boolean typed = (header & MODE_FOR_TYPED_PAYLOAD) != 0;
 			long targetResidual;
 			if (typed) {
-				if ((target & 0x7fL) != (long) type << 1) {
+				targetResidual = typedTargetResidual(target, cachedBase, type);
+				if (targetResidual < 0) {
 					return -1;
 				}
-				long payloadTarget = target >>> 7;
-				long base = cachedBase;
-				if (payloadTarget < base) {
-					return -1;
-				}
-				targetResidual = payloadTarget - base;
 			} else {
 				long base = cachedBase;
 				if (Long.compareUnsigned(target, base) < 0) {
@@ -2433,28 +2459,24 @@ final class PackedLongVector {
 			boolean typed = (mode & MODE_FOR_TYPED_PAYLOAD) != 0;
 			int type = header >>> TYPE_SHIFT & 0x3f;
 			long base = cachedBlockBase;
-			long prefix = typed ? base << 7 : base;
+			int shift = typed ? typedShift(base) : 0;
+			long prefix = typed ? restoreTypedId(base, type) : base;
 			if (Long.compareUnsigned(target, cachedBlockFirst) < 0) {
 				return -1;
 			}
 			long targetKey = target - prefix;
-			long targetResidual = typed ? targetKey >>> 7 : targetKey;
+			long targetResidual = targetKey >>> shift;
 
 			if (width == 0) {
-				long key = typed ? (long) type << 1 : 0;
-				if (targetKey == key) {
-					return rememberHit(blockStart, prefix + key);
-				}
-				return Long.compareUnsigned(key, targetKey) < 0
-						? rememberFloor(blockStart + count - 1, prefix + key)
-						: -1;
+				return targetKey == 0 ? rememberHit(blockStart, prefix)
+						: rememberFloor(blockStart + count - 1, prefix);
 			}
 			if (width < Long.SIZE && targetResidual >>> width != 0) {
-				return rememberLastLane(blockStart, count, width, prefix, typed, type);
+				return rememberLastLane(blockStart, count, width, prefix, shift);
 			}
 			int adaptiveBits = adaptiveSearchState > 0 ? adaptiveSearchState : 0;
 			if (!searchIndexed && adaptiveBits == 0) {
-				return binarySearchForBlock(targetKey, prefix, typed, type, width, blockStart, 0, count - 1);
+				return binarySearchForBlock(targetKey, prefix, shift, width, blockStart, 0, count - 1);
 			}
 
 			int radixBits = adaptiveBits != 0 ? adaptiveBits : searchRadixBits;
@@ -2478,7 +2500,7 @@ final class PackedLongVector {
 				return -1;
 			}
 			long residual = readBits(cachedBlockPayload, candidate * width, width);
-			long key = typed ? residual << 7 | (long) type << 1 : residual;
+			long key = residual << shift;
 			int comparison = Long.compareUnsigned(key, targetKey);
 			if (comparison == 0) {
 				return rememberHit(blockStart + candidate, prefix + key);
@@ -2487,7 +2509,7 @@ final class PackedLongVector {
 				return rememberFloor(blockStart + candidate, prefix + key);
 			}
 
-			return binarySearchForBlock(targetKey, prefix, typed, type, width, blockStart, low, candidate - 1);
+			return binarySearchForBlock(targetKey, prefix, shift, width, blockStart, low, candidate - 1);
 		}
 
 		private void recordAdaptiveSearchUse() {
@@ -2526,7 +2548,7 @@ final class PackedLongVector {
 			adaptiveSearchState = bits;
 		}
 
-		private int binarySearchForBlock(long targetKey, long prefix, boolean typed, int type, int width,
+		private int binarySearchForBlock(long targetKey, long prefix, int shift, int width,
 				int blockStart, int low, int high) {
 			int floorLane = low - 1;
 			long floorKey = 0;
@@ -2534,7 +2556,7 @@ final class PackedLongVector {
 			while (low <= high) {
 				int lane = low + high >>> 1;
 				long residual = readBits(cachedBlockPayload, lane * width, width);
-				long key = typed ? residual << 7 | (long) type << 1 : residual;
+				long key = residual << shift;
 				int comparison = Long.compareUnsigned(key, targetKey);
 				if (comparison < 0) {
 					floorLane = lane;
@@ -2552,7 +2574,7 @@ final class PackedLongVector {
 			}
 			if (!floorKnown) {
 				long residual = readBits(cachedBlockPayload, floorLane * width, width);
-				floorKey = typed ? residual << 7 | (long) type << 1 : residual;
+				floorKey = residual << shift;
 			}
 			return rememberFloor(blockStart + floorLane, prefix + floorKey);
 		}
@@ -2588,10 +2610,10 @@ final class PackedLongVector {
 			return floorLane >= 0 ? rememberFloor(blockStart + floorLane, floorValue) : -1;
 		}
 
-		private int rememberLastLane(int blockStart, int count, int width, long prefix, boolean typed, int type) {
+		private int rememberLastLane(int blockStart, int count, int width, long prefix, int shift) {
 			int lane = count - 1;
 			long residual = readBits(cachedBlockPayload, lane * width, width);
-			long key = typed ? residual << 7 | (long) type << 1 : residual;
+			long key = residual << shift;
 			return rememberFloor(blockStart + lane, prefix + key);
 		}
 

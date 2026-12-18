@@ -50,7 +50,7 @@ test('loads directly from file and every statement selects its real partition', 
     // away from the revision the embedded fixtures are actually encoded in.
     const decodedVersion = await page.evaluate(() =>
         window.Rdf4jAdjacencyTutorialTesting.pages.get('0:0').header.version);
-    expect(decodedVersion).toBe(6);
+    expect(decodedVersion).toBe(7);
     await expect(page.locator('#format-badge')).toHaveText(`v${decodedVersion}`);
 });
 
@@ -84,7 +84,7 @@ test('steps and controls expose logical arrays and physical bytes', async ({ pag
 
     // Header fields are read out of the decoded page rather than hard-coded in the renderer.
     await expect(page.locator('[data-header-field="magic"]')).toContainText('0x50435346');
-    await expect(page.locator('[data-header-field="version"]')).toContainText('6');
+    await expect(page.locator('[data-header-field="version"]')).toContainText('7');
 
     await page.locator('[data-action="section"][data-section="rowIds"]').first().click();
     await expect(page.locator('[data-testid="vector-inspector"] h3')).toHaveText('rowIds vector');

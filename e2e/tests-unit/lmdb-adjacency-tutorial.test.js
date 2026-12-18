@@ -114,7 +114,26 @@ test('compact columns factor first values and omit page-wide invariants', () => 
     assert.equal(singleton.commonContext, 514n);
 });
 
-test('embedded v6 pages decode through vector directories and packed lanes', () => {
+test('typed blocks preserve the top datatype bit in both packing modes', () => {
+    for (const mode of [1, 3]) {
+        for (const tag of [12n, 140n]) {
+            const bytes = new Uint8Array(29);
+            const view = new DataView(bytes.buffer);
+            view.setUint32(0, 2, true);
+            view.setUint32(4, 1, true);
+            view.setUint32(8, 16, true);
+            view.setUint32(12, 29, true);
+            bytes[16] = mode | (6 << 2);
+            bytes[17] = 1;
+            view.setUint16(18, 2, true);
+            view.setBigUint64(20, (1n << 63n) | ((tag & 128n) << 55n) | 5n, true);
+            bytes[28] = mode === 1 ? 2 : 1;
+            assert.deepEqual(Array.from(core.decodeVector(bytes).values), [1280n + tag, 1536n + tag]);
+        }
+    }
+});
+
+test('embedded v7 pages decode through vector directories and packed lanes', () => {
     const pageFixtures = fixtures(core);
     assert.deepEqual(Array.from(pageFixtures.keys()), ['0:0', '0:1', '0:2', '0:3', '1:0', '1:1', 'scale']);
     const expectedSizes = new Map([
@@ -128,11 +147,11 @@ test('embedded v6 pages decode through vector directories and packed lanes', () 
     ]);
 
     // Deliberate tripwires: when the fixtures are regenerated for a new format revision, update both
-    // literals below AND the "v6" strings rendered in the tutorial masthead and physical-page lesson.
+    // literals below AND the "v7" strings rendered in the tutorial masthead and physical-page lesson.
     for (const [key, bytes] of pageFixtures) {
         const page = core.decodePage(bytes);
-        assert.equal(page.header.version, 6);
-        assert.equal(page.header.formatHash, 0x6c42a1bf);
+        assert.equal(page.header.version, 7);
+        assert.equal(page.header.formatHash, 0x74d29f86);
         assert.deepEqual([page.header.usedBytes, page.header.capacity], expectedSizes.get(key));
 
         const mixed = key === '0:0' || key === '0:1';

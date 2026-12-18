@@ -15,8 +15,8 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 final class CompactCsfPageFormat {
 
 	static final int MAGIC = 0x50435346; // PCSF
-	static final int VERSION = 6;
-	static final int FORMAT_HASH = 0x6c42a1bf;
+	static final int VERSION = 7;
+	static final int FORMAT_HASH = 0x74d29f86;
 	static final int HEADER_BYTES = 128;
 
 	static final int FLAG_CONTINUATION = 1;
