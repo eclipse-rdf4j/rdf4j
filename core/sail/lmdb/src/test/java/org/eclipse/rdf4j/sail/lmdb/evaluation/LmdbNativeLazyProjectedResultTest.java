@@ -25,6 +25,8 @@ import java.io.ObjectOutputStream;
 import java.io.OutputStreamWriter;
 import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.ConcurrentModificationException;
 import java.util.HashSet;
@@ -130,19 +132,47 @@ public class LmdbNativeLazyProjectedResultTest {
 	}
 
 	@Test
-	void streamingTsvDoesNotDuplicateUniqueIrisOrTheirAlternatingNamespaces() {
-		assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean);
+	void streamingTsvDoesNotDuplicateUniqueIrisOrTheirAlternatingNamespaces(@TempDir Path directory) throws Exception {
+		assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean bean
+				&& bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		// Inline mocks in other tests instrument real dictionary and cursor reads for the rest of the JVM.
+		// Measure the complete query with an uninstrumented store, including adjacency and the writer.
+		Path transcript = directory.resolve("export.log");
+		Process child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+				"-ea", "-Xmx512m", "--enable-native-access=ALL-UNNAMED", "-cp", System.getProperty("java.class.path"),
+				ExportAllocation.class.getName(), directory.resolve("store").toString())
+						.redirectErrorStream(true)
+						.redirectOutput(transcript.toFile())
+						.start();
+		try {
+			boolean finished = child.waitFor(60, TimeUnit.SECONDS);
+			assertThat(finished).as("TSV allocation child did not exit: %s", Files.readString(transcript)).isTrue();
+			assertThat(child.exitValue()).as("TSV allocation child: %s", Files.readString(transcript)).isZero();
+		} finally {
+			if (child.isAlive()) {
+				child.destroyForcibly();
+				child.waitFor();
+			}
+		}
+	}
+
+	private static final class ExportAllocation {
+		static void main(String[] args) {
+			var test = new LmdbNativeLazyProjectedResultTest();
+			test.dataDir = new File(args[0]);
+			try {
+				test.setUp();
+				test.checkExportAllocation();
+			} finally {
+				test.tearDown();
+			}
+		}
+	}
+
+	private void checkExportAllocation() {
 		var bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
-		// Read the IDs from the statement index. Other tests spy on the adjacency key cursor, and its
-		// instrumentation would otherwise charge per-root allocations to the dictionary and writer.
-		repository.shutDown();
-		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc")
-				.setNativeEvaluationEnabled(true)
-				.setDirectAdjacencyEnabled(false));
-		repository = new SailRepository(store);
+		assertThat(bean.isThreadAllocatedMemoryEnabled()).isTrue();
 		try (var connection = repository.getConnection()) {
-			assertThat(AdjacencyEngagementTestAccess.adjacencyPresent(store)).isFalse();
 			var vf = connection.getValueFactory();
 			var predicate = vf.createIRI(EX, "unique");
 			String subjects = EX + "s".repeat(84) + "/";
