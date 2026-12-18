@@ -14,20 +14,26 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.nio.ByteBuffer;
+import java.nio.BufferUnderflowException;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.atomic.LongAccumulator;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.impl.GeneratedBNode;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.RepositoryBNode;
@@ -37,8 +43,11 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Decision;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Dates;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
+import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordView;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
 import org.lwjgl.system.MemoryUtil;
 
@@ -58,9 +67,24 @@ final class LmdbNativeValueCodec {
 	/** Shared across codec instances, retaining only bounded byte storage per decoding thread. */
 	private static final ThreadLocal<byte[]> UTF8_SCRATCH = new ThreadLocal<>();
 
-	static final AtomicLong ZERO_COPY_READS = new AtomicLong();
+	// Diagnostic deltas are observed after the workers finish. Stripe their updates so independent readers
+	// do not contend on a single cache line for every payload.
+	static final LongAccumulator ZERO_COPY_READS = new LongAccumulator(Long::sum, 0L);
+
+	// ValueStore preserves lexical Boolean labels. Keep that contract during delegation, reconstruction and
+	// the inline round-trip check, even though the default CoreDatatype overload canonicalizes "0" and "1".
+	static final ValueFactory TERM_FACTORY = new SimpleValueFactory() {
+		@Override
+		public Literal createLiteral(String label, CoreDatatype datatype) {
+			if (datatype == CoreDatatype.XSD.BOOLEAN && ("0".equals(label) || "1".equals(label))) {
+				return createLiteral(label, datatype.getIri(), datatype);
+			}
+			return super.createLiteral(label, datatype);
+		}
+	};
 
 	private final ValueStore valueStore;
+
 	/**
 	 * Direct-mapped decode cache. Each slot holds ONE immutable (id, value) pair behind a single atomic reference: the
 	 * codec is shared by every parallel kernel worker of a query, so readers and writers race freely, and a
@@ -69,16 +93,15 @@ final class LmdbNativeValueCodec {
 	 * nondeterministic COUNT(DISTINCT) answers (LIBRARY query 3, 2026-08-16 theme run). An immutable pair makes every
 	 * read and write atomic; a lost race merely re-decodes.
 	 */
-	private final AtomicReferenceArray<CachedDecode>[] cache;
+	private final AtomicReferenceArray<CacheEntry>[] cache;
 
-	private static final class CachedDecode {
-		final long id;
-		final DecodedValue value;
+	private sealed interface CacheEntry permits CachedDecode, CachedNumber {
+	}
 
-		CachedDecode(long id, DecodedValue value) {
-			this.id = id;
-			this.value = value;
-		}
+	private record CachedDecode(long id, DecodedValue value) implements CacheEntry {
+	}
+
+	private record CachedNumber(long id, LmdbNativeNumericValue number) implements CacheEntry {
 	}
 
 	private static final class CachedText {
@@ -109,7 +132,7 @@ final class LmdbNativeValueCodec {
 			throw new IllegalArgumentException("negative decode cache budget");
 		}
 		this.valueStore = valueStore;
-		cache = (AtomicReferenceArray<CachedDecode>[]) new AtomicReferenceArray<?>[5];
+		cache = (AtomicReferenceArray<CacheEntry>[]) new AtomicReferenceArray<?>[5];
 		for (int bank = 0; bank < cache.length; bank++) {
 			cache[bank] = new AtomicReferenceArray<>(totalBudget / cache.length
 					+ (bank < totalBudget % cache.length ? 1 : 0));
@@ -123,6 +146,13 @@ final class LmdbNativeValueCodec {
 	/** Exact dictionary ownership for returning a decoded input's original store ID. */
 	boolean decodesIdSpace(Object idSpace) {
 		return valueStore != null && valueStore == idSpace;
+	}
+
+	ValueStore storeForSource(NativeLmdbQuerySource source) {
+		while (source instanceof SyntheticValueSource synthetic) {
+			source = synthetic.delegate;
+		}
+		return decodesIdSpace(source.idSpace()) ? valueStore : null;
 	}
 
 	DecodedValue decode(long id) {
@@ -149,16 +179,19 @@ final class LmdbNativeValueCodec {
 	}
 
 	private DecodedValue decodeKnown(long id, int positionMask) {
-		AtomicReferenceArray<CachedDecode> bank = cache[ValuePosition.cacheBank(positionMask)];
+		AtomicReferenceArray<CacheEntry> bank = cache[ValuePosition.cacheBank(positionMask)];
 		if (bank.length() == 0) {
 			return decodeUncached(id, positionMask);
 		}
 		int cacheIndex = cacheIndex(id, bank.length());
-		CachedDecode cached = bank.get(cacheIndex);
-		if (cached != null && cached.id == id) {
+		CacheEntry entry = bank.get(cacheIndex);
+		if (entry instanceof CachedDecode cached && cached.id == id) {
 			return cached.value;
 		}
-		DecodedValue decoded = decodeUncached(id, positionMask);
+		// Only an inline ID proves a canonical spelling. Dictionary numbers retain their source label on disk.
+		DecodedValue decoded = entry instanceof CachedNumber cached && cached.id == id && ValueIds.isInlined(id)
+				? cached.number.asValue()
+				: decodeUncached(id, positionMask);
 		bank.set(cacheIndex, new CachedDecode(id, decoded));
 		return decoded;
 	}
@@ -177,18 +210,11 @@ final class LmdbNativeValueCodec {
 				Value term = valueStore.getLazyValue(id, positionMask);
 				return term == null ? DecodedValue.ERROR : DecodedValue.triple(term);
 			}
-			StoredPayload data = readStoredPayload(id);
-			if (data == null) {
-				return DecodedValue.ERROR;
-			}
-			return switch (data.type) {
-			case URI_VALUE -> DecodedValue.iri(namespace(data.referenceId) + data.text);
-			case BNODE_VALUE -> DecodedValue.bnode(data.text);
-			case LITERAL_VALUE -> decodeStoredLiteral(data);
-			default -> DecodedValue.ERROR;
-			};
+			return decodeStoredPayload(readStoredPayload(id));
 		} catch (IOException e) {
 			throw new SailException(e);
+		} catch (KernelQueryCancelledException | LmdbNativeProbeDeadlineExceeded | QueryInterruptedException signal) {
+			throw signal;
 		} catch (RuntimeException e) {
 			return DecodedValue.ERROR;
 		}
@@ -205,7 +231,7 @@ final class LmdbNativeValueCodec {
 		if (decoded.termValue != null) {
 			return decoded.termValue;
 		}
-		SimpleValueFactory vf = SimpleValueFactory.getInstance();
+		ValueFactory vf = TERM_FACTORY;
 		if (decoded.iri()) {
 			return vf.createIRI(decoded.label());
 		}
@@ -243,12 +269,7 @@ final class LmdbNativeValueCodec {
 			return nativeTripleTermsEnabled() ? DecodedValue.triple(value) : DecodedValue.ERROR;
 		}
 		if (value instanceof Literal) {
-			Literal literal = (Literal) value;
-			String language = literal.getLanguage().orElse(null);
-			CoreDatatype coreDatatype = literal.getCoreDatatype();
-			String datatype = literal.getDatatype().stringValue();
-			return DecodedValue.literal(literal.getLabel(), language, datatype, coreDatatype,
-					literal.getBaseDirection());
+			return DecodedValue.suppliedLiteral((Literal) value);
 		}
 		if (value instanceof IRI) {
 			return DecodedValue.iri(value.stringValue());
@@ -276,15 +297,57 @@ final class LmdbNativeValueCodec {
 		return valueStore == null || valueStore.inlinesLiterals();
 	}
 
+	boolean supportsModernCalendars() {
+		return valueStore != null && valueStore.getFormat() != null && !valueStore.getFormat().isLegacy();
+	}
+
 	static long packInline(DecodedValue value, LmdbStoreFormat format) {
-		if (value.error() || !value.literal() || value.language().isPresent() || value.label() == null) {
+		if (value.error() || !value.literal() || value.language().isPresent()) {
 			return NativeLmdbQuerySource.UNKNOWN_ID;
 		}
 		CoreDatatype datatype = value.coreDatatype();
 		if (datatype == null || datatype == CoreDatatype.NONE) {
 			return NativeLmdbQuerySource.UNKNOWN_ID;
 		}
-		return format.tryInline(SimpleValueFactory.getInstance().createLiteral(value.label(), datatype));
+		if (!format.inlinesLiterals()) {
+			return NativeLmdbQuerySource.UNKNOWN_ID;
+		}
+		if (!format.isLegacy()) {
+			long typed = packTyped(value, format.usesOrderedNumericIds(), format.usesZeroFractionDateTimeIds());
+			if (typed != 0L) {
+				return typed;
+			}
+		}
+		return format.tryInline(TERM_FACTORY.createLiteral(value.label(), datatype));
+	}
+
+	/** Zero requests the lexical round-trip check. UNKNOWN_ID is a proven dictionary-only result. */
+	private static long packTyped(DecodedValue value, boolean ordered, boolean zeroFractions) {
+		if (value == DecodedValue.TRUE || value == DecodedValue.FALSE) {
+			return ValueIds.createId(ValueIds.T_BOOLEAN, value == DecodedValue.TRUE ? 1L : 0L);
+		}
+		long calendar = value.packedCalendarId();
+		if (calendar != 0L) {
+			if (value.calendarHasNegativeZeroOffset()) {
+				return NativeLmdbQuerySource.UNKNOWN_ID;
+			}
+			return zeroFractions ? calendar : 0L;
+		}
+		if (value.originalLabel() != null || !value.numeric()) {
+			return 0L;
+		}
+		CoreDatatype.XSD type = value.coreDatatype().asXSDDatatypeOrNull();
+		BigDecimal exact = value.decimalValue();
+		if (exact != null) {
+			if (exact.scale() < 0 || type.isIntegerDatatype() && exact.scale() != 0) {
+				return 0L;
+			}
+			if (type.isIntegerDatatype() && !LmdbNativeNumericCast.fitsInteger(exact, type)) {
+				return NativeLmdbQuerySource.UNKNOWN_ID;
+			}
+		}
+		long packed = Values.packCanonicalNumber(type, exact, value.floatingValue(), ordered);
+		return packed == 0L ? NativeLmdbQuerySource.UNKNOWN_ID : packed;
 	}
 
 	static long packInline(DecodedValue value, boolean orderedNumericIds) {
@@ -297,14 +360,17 @@ final class LmdbNativeValueCodec {
 
 	static long packInline(DecodedValue value, boolean inlineLiterals, boolean orderedNumericIds,
 			boolean zeroFractionDateTimeIds) {
-		if (!inlineLiterals || value.error() || !value.literal() || value.language().isPresent()
-				|| value.label() == null) {
+		if (!inlineLiterals || value.error() || !value.literal() || value.language().isPresent()) {
 			return NativeLmdbQuerySource.UNKNOWN_ID;
 		}
 		CoreDatatype coreDatatype = value.coreDatatype();
 		if (coreDatatype == null || coreDatatype == CoreDatatype.NONE) {
 			// non-core datatypes are never inlined by the store
 			return NativeLmdbQuerySource.UNKNOWN_ID;
+		}
+		long typed = packTyped(value, orderedNumericIds, zeroFractionDateTimeIds);
+		if (typed != 0L) {
+			return typed;
 		}
 		try {
 			// delegate to the store's own inline encoder so minted ids are id-equal to store ids under every
@@ -325,79 +391,150 @@ final class LmdbNativeValueCodec {
 
 	private DecodedValue decodeInlined(long id) {
 		return switch (ValueIds.getIdType(id)) {
-		case ValueIds.T_DOUBLE -> DecodedValue.floating(Double.toString(decodeDouble(id)), decodeDouble(id),
-				CoreDatatype.XSD.DOUBLE);
-		case ValueIds.T_DECIMAL -> decodeInlinedDecimal(id);
-		case ValueIds.T_FLOAT -> {
-			float value = Float.intBitsToFloat((int) decodeZigZag(ValueIds.getValue(id)));
-			yield DecodedValue.floating(Float.toString(value), value, CoreDatatype.XSD.FLOAT);
-		}
-		case ValueIds.T_DATETIME -> dateLiteral(id, CoreDatatype.XSD.DATETIME);
-		case ValueIds.T_DATETIMESTAMP -> dateLiteral(id, CoreDatatype.XSD.DATETIMESTAMP);
-		case ValueIds.T_DATE -> dateLiteral(id, CoreDatatype.XSD.DATE);
-		case ValueIds.T_INTEGER -> integerLiteral(decodeZigZag(ValueIds.getValue(id)), CoreDatatype.XSD.INTEGER);
-		case ValueIds.T_LONG -> integerLiteral(decodeZigZag(ValueIds.getValue(id)), CoreDatatype.XSD.LONG);
-		case ValueIds.T_INT -> integerLiteral(decodeZigZag(ValueIds.getValue(id)), CoreDatatype.XSD.INT);
-		case ValueIds.T_SHORT -> integerLiteral(decodeZigZag(ValueIds.getValue(id)), CoreDatatype.XSD.SHORT);
-		case ValueIds.T_BYTE -> integerLiteral((byte) ValueIds.getValue(id), CoreDatatype.XSD.BYTE);
-		case ValueIds.T_UNSIGNEDLONG -> unsignedLongLiteral(id);
-		case ValueIds.T_UNSIGNEDINT -> integerLiteral(decodeZigZag(ValueIds.getValue(id)),
-				CoreDatatype.XSD.UNSIGNED_INT);
-		case ValueIds.T_UNSIGNEDSHORT -> integerLiteral(decodeZigZag(ValueIds.getValue(id)),
-				CoreDatatype.XSD.UNSIGNED_SHORT);
-		case ValueIds.T_UNSIGNEDBYTE -> integerLiteral(ValueIds.getValue(id), CoreDatatype.XSD.UNSIGNED_BYTE);
-		case ValueIds.T_POSITIVE_INTEGER -> integerLiteral(decodeZigZag(ValueIds.getValue(id)),
-				CoreDatatype.XSD.POSITIVE_INTEGER);
-		case ValueIds.T_NEGATIVE_INTEGER -> integerLiteral(decodeZigZag(ValueIds.getValue(id)),
-				CoreDatatype.XSD.NEGATIVE_INTEGER);
-		case ValueIds.T_NON_NEGATIVE_INTEGER -> integerLiteral(decodeZigZag(ValueIds.getValue(id)),
-				CoreDatatype.XSD.NON_NEGATIVE_INTEGER);
-		case ValueIds.T_NON_POSITIVE_INTEGER -> integerLiteral(decodeZigZag(ValueIds.getValue(id)),
-				CoreDatatype.XSD.NON_POSITIVE_INTEGER);
-		case ValueIds.T_BOOLEAN -> DecodedValue.literal(Boolean.toString(ValueIds.getValue(id) != 0), null,
-				CoreDatatype.XSD.BOOLEAN.getIri().stringValue(), CoreDatatype.XSD.BOOLEAN);
+		case ValueIds.T_DOUBLE -> DecodedValue.floating(decodeDouble(id), CoreDatatype.XSD.DOUBLE);
+		case ValueIds.T_DECIMAL -> DecodedValue.decimal(inlineDecimal(id), CoreDatatype.XSD.DECIMAL);
+		case ValueIds.T_FLOAT -> DecodedValue.floating(decodeFloat(id), CoreDatatype.XSD.FLOAT);
+		case ValueIds.T_DATETIME, ValueIds.T_DATETIMESTAMP, ValueIds.T_DATE -> dateLiteral(id);
+		case ValueIds.T_BOOLEAN -> DecodedValue.bool(ValueIds.getValue(id) != 0);
 		case ValueIds.T_SHORTSTRING -> DecodedValue.literal(decodeShortString(id), null,
 				CoreDatatype.XSD.STRING.getIri().stringValue(), CoreDatatype.XSD.STRING);
-		case ValueIds.T_ORD_INTEGER -> integerLiteral(ValueIds.orderedIntegerValue(id), CoreDatatype.XSD.INTEGER);
-		case ValueIds.T_ORD_LONG -> integerLiteral(ValueIds.orderedIntegerValue(id), CoreDatatype.XSD.LONG);
-		case ValueIds.T_ORD_INT -> integerLiteral(ValueIds.orderedIntegerValue(id), CoreDatatype.XSD.INT);
-		case ValueIds.T_ORD_SHORT -> integerLiteral(ValueIds.orderedIntegerValue(id), CoreDatatype.XSD.SHORT);
-		case ValueIds.T_ORD_BYTE -> integerLiteral(ValueIds.orderedIntegerValue(id), CoreDatatype.XSD.BYTE);
-		case ValueIds.T_ORD_POSITIVE_INTEGER -> integerLiteral(ValueIds.orderedIntegerValue(id),
-				CoreDatatype.XSD.POSITIVE_INTEGER);
-		case ValueIds.T_ORD_NEGATIVE_INTEGER -> integerLiteral(ValueIds.orderedIntegerValue(id),
-				CoreDatatype.XSD.NEGATIVE_INTEGER);
-		case ValueIds.T_ORD_NON_NEGATIVE_INTEGER -> integerLiteral(ValueIds.orderedIntegerValue(id),
-				CoreDatatype.XSD.NON_NEGATIVE_INTEGER);
-		case ValueIds.T_ORD_NON_POSITIVE_INTEGER -> integerLiteral(ValueIds.orderedIntegerValue(id),
-				CoreDatatype.XSD.NON_POSITIVE_INTEGER);
-		default -> DecodedValue.ERROR;
+		default -> {
+			long integer = inlineInteger(id);
+			if (integer != NO_INLINE_INTEGER) {
+				CoreDatatype.XSD type = Values.coreDatatypeOfInlined(id);
+				BigDecimal value = BigDecimal.valueOf(integer);
+				// Format 2 allowed out-of-range integers. Preserve the term, without a numeric value.
+				yield validInlineInteger(value, type) ? DecodedValue.decimal(value, type)
+						: DecodedValue.decimal(Long.toString(integer), null, type);
+			}
+			if (ValueIds.getIdType(id) == ValueIds.T_UNSIGNEDLONG) {
+				yield DecodedValue.decimal(wideUnsignedLong(id), CoreDatatype.XSD.UNSIGNED_LONG);
+			}
+			yield DecodedValue.ERROR;
+		}
 		};
 	}
 
-	private DecodedValue decodeInlinedDecimal(long id) {
-		long encoded = ValueIds.getValue(id);
-		int scale = (byte) (encoded & 0xFF);
-		long unscaled = decodeZigZag(encoded >>> 8);
-		BigDecimal value = new BigDecimal(BigInteger.valueOf(unscaled), scale);
-		return DecodedValue.decimal(value.toPlainString(), value, CoreDatatype.XSD.DECIMAL);
+	/** A plan or runtime ID can have the same bits as an inlined term. Only the owning store may interpret it. */
+	boolean ownsInlineId(LmdbNativeSlotReader row, long id) {
+		return inlinesLiterals() && ownsInlineId(row, id, valueStore);
 	}
 
-	private static DecodedValue integerLiteral(long value, CoreDatatype datatype) {
-		return DecodedValue.decimal(Long.toString(value), BigDecimal.valueOf(value), datatype);
+	static boolean ownsInlineId(LmdbNativeSlotReader row, long id, ValueStore store) {
+		if (id == 0 || id == NativeLmdbQuerySource.UNKNOWN_ID || !ValueIds.isInlined(id)) {
+			return false;
+		}
+		NativeTermAuthority authority = row.termAuthority();
+		return authority == null || authority instanceof LmdbNativeTermAuthority lmdb && lmdb.ownsStoreIds(store)
+				&& authority.kind(id) == NativeIdKind.STORE;
 	}
 
-	private static DecodedValue unsignedLongLiteral(long id) {
-		String label = Long.toUnsignedString(decodeZigZag(ValueIds.getValue(id)));
-		return DecodedValue.decimal(label, new BigDecimal(new BigInteger(label)), CoreDatatype.XSD.UNSIGNED_LONG);
+	LmdbNativeNumericValue inlineNumber(long id, int positionMask) {
+		return switch (ValueIds.getIdType(id)) {
+		case ValueIds.T_FLOAT -> LmdbNativeNumericValue.floating(decodeFloat(id), CoreDatatype.XSD.FLOAT);
+		case ValueIds.T_DOUBLE -> LmdbNativeNumericValue.floating(decodeDouble(id));
+		default -> inlineExactNumber(id, positionMask);
+		};
 	}
 
-	private DecodedValue dateLiteral(long id, CoreDatatype datatype) {
+	/**
+	 * For a proven store ID, use the ordinary bounded decode bank for an exact number without its label. A subsequent
+	 * lexical consumer upgrades the same slot using the canonical inline spelling.
+	 */
+	LmdbNativeNumericValue inlineExactNumber(long id, int positionMask) {
+		if (!ValueIds.isInlined(id)) {
+			return null;
+		}
+		boolean decimal = ValueIds.getIdType(id) == ValueIds.T_DECIMAL;
+		long integer = decimal ? 0L : inlineInteger(id);
+		boolean wideUnsigned = integer == NO_INLINE_INTEGER && ValueIds.getIdType(id) == ValueIds.T_UNSIGNEDLONG;
+		if (integer == NO_INLINE_INTEGER && !wideUnsigned) {
+			return null;
+		}
+		AtomicReferenceArray<CacheEntry> bank = cache[ValuePosition.cacheBank(positionMask)];
+		int index = bank.length() == 0 ? -1 : cacheIndex(id, bank.length());
+		if (index >= 0) {
+			CacheEntry entry = bank.get(index);
+			if (entry instanceof CachedNumber cached && cached.id == id) {
+				return cached.number;
+			}
+			if (entry instanceof CachedDecode cached && cached.id == id) {
+				return LmdbNativeNumericValue.from(cached.value);
+			}
+		}
+		LmdbNativeNumericValue number;
+		if (decimal) {
+			number = LmdbNativeNumericValue.decimal(inlineDecimal(id));
+		} else if (wideUnsigned) {
+			number = LmdbNativeNumericValue.decimal(wideUnsignedLong(id), CoreDatatype.XSD.UNSIGNED_LONG);
+		} else {
+			BigDecimal value = BigDecimal.valueOf(integer);
+			CoreDatatype.XSD type = Values.coreDatatypeOfInlined(id);
+			if (!validInlineInteger(value, type)) {
+				// Never cache an invalid legacy term as a label-free, validated number.
+				return null;
+			}
+			number = LmdbNativeNumericValue.decimal(value, type);
+		}
+		if (index >= 0) {
+			bank.set(index, new CachedNumber(id, number));
+		}
+		return number;
+	}
+
+	private boolean validInlineInteger(BigDecimal value, CoreDatatype.XSD type) {
+		LmdbStoreFormat format = valueStore == null ? null : valueStore.getFormat();
+		return format != null && format.getVersion() == LmdbStoreFormat.CURRENT_VERSION
+				|| LmdbNativeNumericCast.fitsInteger(value, type);
+	}
+
+	// The signed inline payload is narrower than a long, so Long.MIN_VALUE cannot be a valid result.
+	static final long NO_INLINE_INTEGER = Long.MIN_VALUE;
+
+	/** Only for IDs whose owning store has been established by the caller. */
+	static long inlineInteger(long id) {
+		if (ValueIds.isOrderedInteger(id)) {
+			return ValueIds.orderedIntegerValue(id);
+		}
+		return switch (ValueIds.getIdType(id)) {
+		case ValueIds.T_INTEGER, ValueIds.T_LONG, ValueIds.T_INT, ValueIds.T_SHORT,
+				ValueIds.T_UNSIGNEDINT, ValueIds.T_UNSIGNEDSHORT, ValueIds.T_POSITIVE_INTEGER,
+				ValueIds.T_NEGATIVE_INTEGER, ValueIds.T_NON_NEGATIVE_INTEGER,
+				ValueIds.T_NON_POSITIVE_INTEGER ->
+			decodeZigZag(ValueIds.getValue(id));
+		case ValueIds.T_BYTE -> (byte) ValueIds.getValue(id);
+		case ValueIds.T_UNSIGNEDBYTE -> ValueIds.getValue(id);
+		case ValueIds.T_UNSIGNEDLONG -> {
+			long value = decodeZigZag(ValueIds.getValue(id));
+			yield value < 0 ? NO_INLINE_INTEGER : value;
+		}
+		default -> NO_INLINE_INTEGER;
+		};
+	}
+
+	/** The upper end of unsignedLong can fit in the signed ZigZag payload as a negative bit pattern. */
+	private static BigDecimal wideUnsignedLong(long id) {
+		long bits = decodeZigZag(ValueIds.getValue(id));
+		return new BigDecimal(BigInteger.valueOf(bits & Long.MAX_VALUE).setBit(Long.SIZE - 1));
+	}
+
+	private static BigDecimal inlineDecimal(long id) {
+		return BigDecimal.valueOf(inlineDecimalCoefficient(id), inlineDecimalScale(id));
+	}
+
+	static long inlineDecimalCoefficient(long id) {
+		return decodeZigZag(ValueIds.getValue(id) >>> Byte.SIZE);
+	}
+
+	static int inlineDecimalScale(long id) {
+		return (byte) ValueIds.getValue(id);
+	}
+
+	private DecodedValue dateLiteral(long id) {
 		if (valueStore != null && valueStore.getFormat().isLegacy()) {
 			return fromValue(valueStore.getFormat().unpackLiteral(id, SimpleValueFactory.getInstance()));
 		}
-		return DecodedValue.literal(Dates.formatDateTime(ValueIds.getValue(id), datatype), null,
-				datatype.getIri().stringValue(), datatype);
+		return DecodedValue.packedCalendar(id);
 	}
 
 	private DecodedValue decodeStoredLiteral(StoredPayload data) throws IOException {
@@ -463,46 +600,751 @@ final class LmdbNativeValueCodec {
 		return (int) ((id * 0x9E3779B97F4A7C15L) >>> 58) & (META_CACHE_SIZE - 1);
 	}
 
-	private StoredPayload readStoredPayload(long id) throws IOException {
-		return valueStore.withData(id, (address, length) -> {
+	Decision matchStoredLiteral(LmdbNativeSlotReader row, int slot, boolean strAccess,
+			LmdbNativeStringMatcher.Recipe recipe) {
+		if (row.summaryCell(slot) != null) {
+			return Decision.DECLINE;
+		}
+		long id = row.id(slot);
+		if (id == 0L || id == NativeLmdbQuerySource.UNKNOWN_ID) {
+			return Decision.ERROR;
+		}
+		if (valueStore == null || valueStore.getFormat().isLegacy()) {
+			return Decision.DECLINE;
+		}
+		NativeTermAuthority authority = row.termAuthority();
+		if (!(authority instanceof LmdbNativeTermAuthority owned) || !owned.ownsStoreIds(valueStore)
+				|| owned.kind(id) != NativeIdKind.STORE || !ValueIds.isLiteralReference(id)) {
+			return Decision.DECLINE;
+		}
+		boolean tagged = ValueIds.isCoreLiteralReference(id);
+		if (tagged && !valueStore.getFormat().usesCoreDatatypeLiteralReferences()) {
+			return Decision.DECLINE;
+		}
+		CoreDatatype datatype = tagged ? ValueIds.coreDatatypeOfCoreLiteral(id) : CoreDatatype.NONE;
+		if ((tagged && datatype == CoreDatatype.NONE)
+				|| (!strAccess && datatype != CoreDatatype.NONE && !stringDatatype(datatype))) {
+			return Decision.DECLINE;
+		}
+		if (row.hasDecodedValue(slot, this) || cachedDecodeExists(id, row.positionMask(slot))) {
+			return Decision.DECLINE;
+		}
+		// LCASE and UCASE consult the current default even when a prepared plan is reused.
+		if (!recipe.supportsDefaultLocale()) {
+			return Decision.DECLINE;
+		}
+		SyntheticValueSource scope = row.evaluationScope();
+		NativeExecutionContext execution = scope == null ? null : scope.executionContext();
+		if (execution == null || execution.isClosed()) {
+			return Decision.DECLINE;
+		}
+		LmdbNativeStringMatcher matcher = execution.stringMatcher(recipe);
+		if (!matcher.admitted()) {
+			return Decision.DECLINE;
+		}
+		// A nested store callback must not overwrite an outer invocation's pending arguments.
+		LiteralReader reader = LITERAL_READER.get();
+		Object generation = null;
+		Object matcherKey = matcher.memoKey();
+		if (reader.matcher != null) {
+			reader = new LiteralReader();
+		} else {
+			generation = valueStore.valuePayloadGeneration();
+			if (generation != null) {
+				Decision remembered = reader.rememberedDecision(matcherKey, generation, strAccess, id);
+				if (remembered != null) {
+					NativeCancellationToken.checkpoint();
+					return remembered;
+				}
+			}
+		}
+		reader.matcher = matcher;
+		reader.datatype = datatype;
+		reader.strAccess = strAccess;
+		try {
+			Decision decision = literalDecision(id, reader, reader);
+			if (generation != null && (decision == Decision.TRUE || decision == Decision.FALSE)
+					&& valueStore.valuePayloadGeneration() == generation) {
+				reader.rememberDecision(matcherKey, generation, strAccess, id, decision);
+			}
+			return decision;
+		} finally {
+			reader.matcher = null;
+			reader.datatype = null;
+		}
+	}
+
+	// Both callbacks run synchronously on the calling thread. Between reads the carrier keeps only a bounded set
+	// of matcher and dictionary identities and Boolean outcomes. These identities retain no query or payload.
+	private static final ThreadLocal<LiteralReader> LITERAL_READER = ThreadLocal.withInitial(LiteralReader::new);
+
+	private static final class LiteralReader
+			implements ValueStore.ValueDataReader<Decision>, Function<ValueStoreRecordVisitor.Record, Decision> {
+		private static final int RECENT_MATCHES = 8;
+		private LiteralMatchMemo[] recentMatches;
+		private int nextMatch;
+		private LmdbNativeStringMatcher matcher;
+		private CoreDatatype datatype;
+		private boolean strAccess;
+
+		private Decision rememberedDecision(Object matcherKey, Object generation, boolean strAccess, long id) {
+			if (recentMatches != null) {
+				for (LiteralMatchMemo entry : recentMatches) {
+					if (entry == null) {
+						break;
+					}
+					if (entry.matcherKey == matcherKey && entry.generation == generation
+							&& entry.strAccess == strAccess && entry.id == id) {
+						return entry.decision;
+					}
+				}
+			}
+			return null;
+		}
+
+		private void rememberDecision(Object matcherKey, Object generation, boolean strAccess, long id,
+				Decision decision) {
+			if (recentMatches == null) {
+				recentMatches = new LiteralMatchMemo[RECENT_MATCHES];
+			}
+			LiteralMatchMemo entry = recentMatches[nextMatch];
+			if (entry == null) {
+				entry = new LiteralMatchMemo();
+				recentMatches[nextMatch] = entry;
+			}
+			// Reuse a fixed number of entries on this thread, including for streams of unique values.
+			nextMatch = (nextMatch + 1) % RECENT_MATCHES;
+			entry.matcherKey = matcherKey;
+			entry.generation = generation;
+			entry.strAccess = strAccess;
+			entry.id = id;
+			entry.decision = decision;
+		}
+
+		@Override
+		public Decision read(long address, int length) {
+			return matchRawLiteral(address, length, datatype, strAccess, matcher);
+		}
+
+		@Override
+		public Decision apply(ValueStoreRecordVisitor.Record record) {
+			return matchOverlayLiteral(record, datatype, strAccess, matcher);
+		}
+	}
+
+	private static final class LiteralMatchMemo {
+		private Object matcherKey;
+		private Object generation;
+		private long id;
+		private boolean strAccess;
+		private Decision decision;
+	}
+
+	private DecodedValue decodeStoredPayload(StoredPayload data) throws IOException {
+		if (data == null) {
+			return DecodedValue.ERROR;
+		}
+		return switch (data.type) {
+		case URI_VALUE -> DecodedValue.iri(namespace(data.referenceId) + data.text);
+		case BNODE_VALUE -> DecodedValue.bnode(data.text);
+		case LITERAL_VALUE -> decodeStoredLiteral(data);
+		default -> DecodedValue.ERROR;
+		};
+	}
+
+	/**
+	 * A stored literal ID is only a preliminary check. The scoped record reader still proves the datatype from the same
+	 * payload metadata as the ordinary decoder before comparing lexical bytes.
+	 */
+	boolean supportsStoredStringExtrema(NativeTermAuthority authority, long candidate, long incumbent, int position) {
+		if (valueStore == null || !(authority instanceof LmdbNativeTermAuthority owned)
+				|| !owned.ownsStoreIds(valueStore) || cacheBankCapacity(ValuePosition.cacheBank(position)) == 0) {
+			return false;
+		}
+		LmdbStoreFormat format = valueStore.getFormat();
+		return !format.isLegacy() && mayBeStoredString(candidate, format) && mayBeStoredString(incumbent, format);
+	}
+
+	private static boolean mayBeStoredString(long id, LmdbStoreFormat format) {
+		return ValueIds.isLiteralReference(id) && (!ValueIds.isCoreLiteralReference(id)
+				|| format.usesCoreDatatypeLiteralReferences()
+						&& ValueIds.coreDatatypeOfCoreLiteral(id) == CoreDatatype.XSD.STRING);
+	}
+
+	sealed interface ExtremaCandidate permits DecodedValue, ExtremaOrder {
+	}
+
+	enum ExtremaOrder implements ExtremaCandidate {
+		BEFORE(-1),
+		EQUAL(0),
+		AFTER(1);
+
+		final int comparison;
+
+		ExtremaOrder(int comparison) {
+			this.comparison = comparison;
+		}
+	}
+
+	/**
+	 * The caller has checked store ownership and has an authoritative decoded plain-string incumbent. Preserve the
+	 * candidate's decoded result when comparison must fall back. Also cache a replacing candidate under its own
+	 * dictionary ID in the current callback, so the next comparison can use it without visiting its payload again.
+	 */
+	ExtremaCandidate compareStoredStringCandidate(long id, int position, String incumbent, boolean min,
+			Runnable cancellationPoll) {
+		AtomicReferenceArray<CacheEntry> bank = cache[ValuePosition.cacheBank(position)];
+		int slot = cacheIndex(id, bank.length());
+		if (bank.get(slot) instanceof CachedDecode cached && cached.id == id) {
+			return cached.value;
+		}
+		ExtremaReader reader = EXTREMA_READER.get();
+		if (reader.codec != null) {
+			reader = new ExtremaReader();
+		}
+		reader.codec = this;
+		reader.incumbent = incumbent;
+		reader.cancellationPoll = cancellationPoll;
+		reader.min = min;
+		try {
+			ExtremaCandidate result = valueStore.withData(id, reader, reader);
+			if (result == null) {
+				result = DecodedValue.ERROR;
+			}
+			DecodedValue decoded = result instanceof DecodedValue value ? value : reader.replacement;
+			if (decoded != null) {
+				bank.set(slot, new CachedDecode(id, decoded));
+			}
+			return result;
+		} catch (IOException e) {
+			throw new SailException(e);
+		} finally {
+			reader.codec = null;
+			reader.incumbent = null;
+			reader.cancellationPoll = null;
+			reader.replacement = null;
+		}
+	}
+
+	// As with LiteralReader, the result outlives the callback, but the borrowed payload and the query do not.
+	private static final ThreadLocal<ExtremaReader> EXTREMA_READER = ThreadLocal.withInitial(ExtremaReader::new);
+
+	private static final class ExtremaReader
+			implements ValueStore.ValueDataReader<ExtremaCandidate>,
+			Function<ValueStoreRecordVisitor.Record, ExtremaCandidate> {
+		private LmdbNativeValueCodec codec;
+		private String incumbent;
+		private Runnable cancellationPoll;
+		private DecodedValue replacement;
+		private boolean min;
+
+		@Override
+		public ExtremaCandidate read(long address, int length) throws IOException {
 			if (length == 0) {
+				return DecodedValue.ERROR;
+			}
+			LiteralHeader header;
+			try {
+				byte type = rawType(address);
+				if (type != LITERAL_VALUE) {
+					return codec.decodeStoredPayload(readRawPayload(type, address, length));
+				}
+				header = readLiteralHeader(address, length);
+				if (!codec.isStoredSimpleString(header.referenceId, header.direction, header.languageLength)) {
+					return codec.decodeStoredLiteral(readRawLiteral(address, length, header));
+				}
+			} catch (BufferUnderflowException | IndexOutOfBoundsException | IllegalArgumentException
+					| ArithmeticException | IllegalStateException malformed) {
+				return DecodedValue.ERROR;
+			}
+			long lexical = address + header.languageOffset;
+			int lexicalLength = length - header.languageOffset;
+			for (int i = 0; i < lexicalLength; i++) {
+				if ((i & (LmdbNativeStringMatcher.CHUNK_BYTES - 1)) == 0) {
+					cancellationPoll.run();
+				}
+				byte next = MemoryUtil.memGetByte(lexical + i);
+				if (next < 0) {
+					return plainString(decodeUtf8(lexical, lexicalLength));
+				}
+				ExtremaOrder order = compareAsciiByte(next, i);
+				if (order != ExtremaOrder.EQUAL) {
+					return finishRaw(order, lexical, lexicalLength);
+				}
+			}
+			return finishRaw(order(lexicalLength - incumbent.length()), lexical, lexicalLength);
+		}
+
+		private ExtremaOrder finishRaw(ExtremaOrder order, long lexical, int length) {
+			if (replaces(order)) {
+				replacement = plainString(decodeUtf8(lexical, length));
+			}
+			return order;
+		}
+
+		@Override
+		public ExtremaCandidate apply(ValueStoreRecordVisitor.Record record) {
+			try {
+				if (record.kind() != ValueStoreRecordView.Kind.LITERAL
+						|| !codec.isStoredSimpleString(record.referenceId(), record.direction(),
+								record.languageByteLength())) {
+					return codec.decodeStoredPayload(readOverlayPayload(record));
+				}
+			} catch (IOException e) {
+				throw new SailException(e);
+			} catch (IllegalStateException | IndexOutOfBoundsException | IllegalArgumentException
+					| ArithmeticException malformed) {
+				return DecodedValue.ERROR;
+			}
+			for (int i = 0;; i++) {
+				if ((i & (LmdbNativeStringMatcher.CHUNK_BYTES - 1)) == 0) {
+					cancellationPoll.run();
+				}
+				try {
+					int next = record.lexicalByteAt(i);
+					if (next >= 128) {
+						return decodeOverlayString(record);
+					}
+					ExtremaOrder order = next < 0 ? order(i - incumbent.length()) : compareAsciiByte(next, i);
+					if (next < 0 || order != ExtremaOrder.EQUAL) {
+						if (replaces(order)) {
+							replacement = decodeOverlayString(record);
+						}
+						return order;
+					}
+				} catch (IllegalStateException | IndexOutOfBoundsException | IllegalArgumentException
+						| ArithmeticException malformed) {
+					return DecodedValue.ERROR;
+				}
+			}
+		}
+
+		private static DecodedValue decodeOverlayString(ValueStoreRecordVisitor.Record record) {
+			int length = record.lexicalByteLength();
+			byte[] bytes = utf8Scratch(length);
+			record.copyLexical(0, bytes, 0, length);
+			return plainString(new String(bytes, 0, length, StandardCharsets.UTF_8));
+		}
+
+		private ExtremaOrder compareAsciiByte(int next, int offset) {
+			// Equal preceding ASCII bytes each occupy one UTF-16 code unit. A difference here fixes the order
+			// even when the remaining bytes would decode to Unicode characters or replacements.
+			return offset == incumbent.length() ? ExtremaOrder.AFTER : order(next - incumbent.charAt(offset));
+		}
+
+		private static ExtremaOrder order(int result) {
+			return result < 0 ? ExtremaOrder.BEFORE : result > 0 ? ExtremaOrder.AFTER : ExtremaOrder.EQUAL;
+		}
+
+		private boolean replaces(ExtremaOrder order) {
+			return min ? order == ExtremaOrder.BEFORE : order == ExtremaOrder.AFTER;
+		}
+
+		private static DecodedValue plainString(String label) {
+			return DecodedValue.literal(label, null, CoreDatatype.XSD.STRING.getIri().stringValue(),
+					CoreDatatype.XSD.STRING);
+		}
+	}
+
+	private boolean isStoredSimpleString(long referenceId, int direction, int languageLength) throws IOException {
+		return direction == 0 && languageLength == 0
+				&& (referenceId == 0L || referenceId > 0L && ValueIds.getIdType(referenceId) == ValueIds.T_URI
+						&& CoreDatatype.XSD.STRING.getIri().stringValue().equals(datatypeIri(referenceId)));
+	}
+
+	/** The caller has checked the slot's owner, reference format and numeric datatype tag. */
+	Decision storedNumericValidity(LmdbNativeSlotReader row, int slot, CoreDatatype.XSD type) {
+		long id = row.id(slot);
+		if (row.summaryCell(slot) != null || row.hasDecodedValue(slot, this)) {
+			return Decision.DECLINE;
+		}
+		var bank = cache[ValuePosition.cacheBank(row.positionMask(slot))];
+		if (bank.length() != 0) {
+			CacheEntry entry = bank.get(cacheIndex(id, bank.length()));
+			if (entry instanceof CachedNumber cached && cached.id == id) {
+				return Decision.TRUE;
+			}
+			if (entry instanceof CachedDecode cached && cached.id == id) {
+				return Decision.DECLINE;
+			}
+		}
+		return readNumeric(id, type, numericReader(), false);
+	}
+
+	/**
+	 * Reuse the position bank for exact arithmetic and comparison. A numeric entry is not a full decode. Later STR,
+	 * sameTerm, DISTINCT or projection still resolve the original dictionary spelling.
+	 */
+	LmdbNativeNumericValue storedExactNumber(LmdbNativeSlotReader row, int slot, long id) {
+		if (!ValueIds.isCoreLiteralReference(id)
+				|| !(ValueIds.coreDatatypeOfCoreLiteral(id) instanceof CoreDatatype.XSD type)
+				|| !(type.isIntegerDatatype() || type == CoreDatatype.XSD.DECIMAL)
+				|| valueStore == null || !valueStore.getFormat().usesCoreDatatypeLiteralReferences()
+				|| !(row.termAuthority() instanceof LmdbNativeTermAuthority authority)
+				|| !authority.ownsStoreIds(valueStore) || authority.kind(id) != NativeIdKind.STORE
+				|| row.summaryCell(slot) != null || row.hasDecodedValue(slot, this)) {
+			return null;
+		}
+		var bank = cache[ValuePosition.cacheBank(row.positionMask(slot))];
+		int index = bank.length() == 0 ? -1 : cacheIndex(id, bank.length());
+		if (index >= 0) {
+			CacheEntry entry = bank.get(index);
+			if (entry instanceof CachedNumber cached && cached.id == id) {
+				return cached.number;
+			}
+			if (entry instanceof CachedDecode cached && cached.id == id) {
 				return null;
 			}
-			ZERO_COPY_READS.incrementAndGet();
-			ByteBuffer buffer = MemoryUtil.memByteBuffer(address, length);
-			byte type = buffer.get();
-			return switch (type) {
-			case URI_VALUE -> {
-				long namespaceId = Varint.readUnsigned(buffer);
-				yield new StoredPayload(type, namespaceId, 0, null,
-						decodeUtf8(buffer, buffer.position(), buffer.remaining()));
-			}
-			case BNODE_VALUE, NAMESPACE_VALUE -> new StoredPayload(type, 0L, 0, null,
-					decodeUtf8(buffer, buffer.position(), buffer.remaining()));
-			case LITERAL_VALUE -> {
-				long datatypeId = Varint.readUnsigned(buffer);
-				int directionAndLangLength = buffer.get() & 0xFF;
-				int direction = directionAndLangLength >>> 6;
-				int languageLength;
-				if (direction == 3) {
-					// The develop writer already uses this extended header for tags longer than 63 bytes.
-					direction = directionAndLangLength & 0x3F;
-					languageLength = Math.toIntExact(Varint.readUnsigned(buffer));
-				} else {
-					languageLength = directionAndLangLength & 0x3F;
+		}
+		var reader = numericReader();
+		try {
+			return switch (readNumeric(id, type, reader, true)) {
+			case TRUE -> {
+				var number = LmdbNativeNumericValue.decimal(reader.exact, type);
+				if (index >= 0) {
+					bank.set(index, new CachedNumber(id, number));
 				}
-				if (languageLength < 0 || languageLength > buffer.remaining()) {
-					throw new IllegalArgumentException("Invalid stored language length: " + languageLength);
-				}
-				String language = languageLength == 0 ? null
-						: decodeUtf8(buffer, buffer.position(), languageLength);
-				buffer.position(buffer.position() + languageLength);
-				yield new StoredPayload(type, datatypeId, direction, language,
-						decodeUtf8(buffer, buffer.position(), buffer.remaining()));
+				yield number;
 			}
-			default -> null;
+			case ERROR, FALSE -> LmdbNativeNumericValue.ERROR;
+			case DECLINE -> null;
 			};
-		}, LmdbNativeValueCodec::readOverlayPayload);
+		} finally {
+			reader.exact = null;
+		}
+	}
+
+	private static NumericReader numericReader() {
+		var reader = NUMERIC_READER.get();
+		// A cancellation checkpoint or a store callback can enter the same codec recursively.
+		return reader.type == null ? reader : new NumericReader();
+	}
+
+	private Decision readNumeric(long id, CoreDatatype.XSD type, NumericReader reader, boolean parse) {
+		reader.type = type;
+		reader.parse = parse;
+		try {
+			Decision result = valueStore.withData(id, reader, reader);
+			if (result == null) {
+				return Decision.ERROR;
+			}
+			// Validate the reference after releasing the record. The first occurrence of each datatype may
+			// populate the same bounded IRI and namespace memos as the full decoder.
+			if ((result == Decision.TRUE || result == Decision.FALSE)
+					&& !type.getIri().stringValue().equals(datatypeIri(reader.reference))) {
+				return Decision.DECLINE;
+			}
+			return result;
+		} catch (IOException e) {
+			throw new SailException(e);
+		} catch (IllegalStateException | IllegalArgumentException | ArithmeticException | IndexOutOfBoundsException
+				| BufferUnderflowException malformed) {
+			// Both the literal header and its datatype records follow the decoder's malformed-record rules.
+			return Decision.ERROR;
+		} finally {
+			reader.type = null;
+		}
+	}
+
+	private static final ThreadLocal<NumericReader> NUMERIC_READER = ThreadLocal.withInitial(NumericReader::new);
+
+	/**
+	 * XML Schema numeric tokens and whitespace are entirely ASCII. A byte above 127 cannot participate in a valid
+	 * token, including when the ordinary UTF-8 decoder would emit a replacement character. Expose only the lexical
+	 * bytes to the shared grammar and never retain a borrowed record beyond the callback.
+	 */
+	private static final class NumericReader implements ValueStore.ValueDataReader<Decision>,
+			Function<ValueStoreRecordVisitor.Record, Decision>, CharSequence {
+		private static final int CHUNK = LmdbNativeStringMatcher.CHUNK_BYTES;
+		private CoreDatatype.XSD type;
+		private boolean parse;
+		private long reference;
+		private BigDecimal exact;
+		private char[] digits;
+		private ValueStoreRecordVisitor.Record record;
+		private long address;
+		private int length;
+		private int base;
+		private byte[] bytes;
+
+		@Override
+		public Decision read(long address, int length) {
+			if (length == 0) {
+				return Decision.ERROR;
+			}
+			if (rawType(address) != LITERAL_VALUE) {
+				return Decision.DECLINE;
+			}
+			var header = readLiteralHeader(address, length);
+			if (!typedLiteral(header.referenceId, header.direction, header.languageLength)) {
+				return Decision.DECLINE;
+			}
+			this.address = address + header.languageOffset;
+			return validate(length - header.languageOffset);
+		}
+
+		@Override
+		public Decision apply(ValueStoreRecordVisitor.Record record) {
+			if (record.kind() != ValueStoreRecordView.Kind.LITERAL
+					|| !typedLiteral(record.referenceId(), record.direction(), record.languageByteLength())) {
+				return Decision.DECLINE;
+			}
+			int size = record.lexicalByteLength();
+			if (bytes == null) {
+				bytes = new byte[CHUNK];
+			}
+			this.record = record;
+			return validate(size);
+		}
+
+		private boolean typedLiteral(long reference, int direction, int languageLength) {
+			this.reference = reference;
+			return reference > 0 && ValueIds.getIdType(reference) == ValueIds.T_URI && direction == 0
+					&& languageLength == 0;
+		}
+
+		private Decision validate(int size) {
+			length = size;
+			base = -1;
+			try {
+				if (parse && size > CHUNK) {
+					return Decision.DECLINE;
+				}
+				if (!QueryOperands.isValidNumericLexical(this, type)) {
+					return Decision.FALSE;
+				}
+				if (parse) {
+					if (digits == null) {
+						digits = new char[CHUNK];
+					}
+					// Validation guarantees that only the outer XML whitespace needs stripping.
+					int start = 0;
+					int end = size;
+					while (charAt(start) <= ' ') {
+						start++;
+					}
+					while (charAt(end - 1) <= ' ') {
+						end--;
+					}
+					for (int i = start; i < end; i++) {
+						digits[i] = charAt(i);
+					}
+					exact = new BigDecimal(digits, start, end - start);
+				}
+				return Decision.TRUE;
+			} finally {
+				record = null;
+				address = 0;
+				length = 0;
+			}
+		}
+
+		@Override
+		public int length() {
+			return length;
+		}
+
+		@Override
+		public char charAt(int index) {
+			Objects.checkIndex(index, length);
+			int chunk = index & -CHUNK;
+			if (chunk != base) {
+				NativeCancellationToken.checkpoint();
+				base = chunk;
+				if (record != null) {
+					record.copyLexical(base, bytes, 0, Math.min(length - base, CHUNK));
+				}
+			}
+			return (char) ((record == null ? MemoryUtil.memGetByte(address + index) : bytes[index - base]) & 0xff);
+		}
+
+		@Override
+		public String subSequence(int start, int end) {
+			Objects.checkFromToIndex(start, end, length);
+			var text = new StringBuilder(end - start);
+			for (int i = start; i < end; i++) {
+				text.append(charAt(i));
+			}
+			return text.toString();
+		}
+
+		@Override
+		public String toString() {
+			return subSequence(0, length);
+		}
+	}
+
+	/** The caller has certified a stored language datatype. Only the record header proves tag presence. */
+	Decision storedLanguagePresence(LmdbNativeSlotReader row, int slot) {
+		long id = row.id(slot);
+		if (row.hasDecodedValue(slot, this) || cachedDecodeExists(id, row.positionMask(slot))) {
+			return Decision.DECLINE;
+		}
+		return literalDecision(id, (address, length) -> {
+			if (length == 0) {
+				return Decision.ERROR;
+			}
+			if (rawType(address) != LITERAL_VALUE) {
+				return Decision.DECLINE;
+			}
+			return readLiteralHeader(address, length).languageLength > 0 ? Decision.TRUE : Decision.FALSE;
+		}, record -> {
+			if (record.kind() != ValueStoreRecordView.Kind.LITERAL) {
+				return Decision.DECLINE;
+			}
+			return record.languageByteLength() > 0 ? Decision.TRUE : Decision.FALSE;
+		});
+	}
+
+	private Decision literalDecision(long id, ValueStore.ValueDataReader<Decision> raw,
+			Function<ValueStoreRecordVisitor.Record, Decision> overlay) {
+		try {
+			Decision result = valueStore.withData(id, raw, overlay);
+			return result == null ? Decision.ERROR : result;
+		} catch (IOException e) {
+			throw new SailException(e);
+		} catch (IllegalStateException | IllegalArgumentException | ArithmeticException | IndexOutOfBoundsException
+				| BufferUnderflowException malformed) {
+			// As in decodeUncached, invalid token offsets, lengths or commands are expression errors.
+			// Storage failures, query cancellation and speculative deadlines must still unwind the scan.
+			return Decision.ERROR;
+		}
+	}
+
+	private boolean cachedDecodeExists(long id, int positionMask) {
+		AtomicReferenceArray<CacheEntry> bank = cache[ValuePosition.cacheBank(positionMask)];
+		if (bank.length() == 0) {
+			return false;
+		}
+		return bank.get(cacheIndex(id, bank.length())) instanceof CachedDecode entry && entry.id == id;
+	}
+
+	private static Decision matchRawLiteral(long address, int length, CoreDatatype datatype, boolean strAccess,
+			LmdbNativeStringMatcher matcher) {
+		if (length == 0) {
+			return Decision.ERROR;
+		}
+		if (rawType(address) != LITERAL_VALUE) {
+			return Decision.DECLINE;
+		}
+		LiteralHeader header;
+		try {
+			header = readLiteralHeader(address, length);
+		} catch (BufferUnderflowException | ArithmeticException | IllegalArgumentException malformed) {
+			// Keep the regular decoder in charge of errors from malformed record headers.
+			return Decision.DECLINE;
+		}
+		if (!canMatchLiteral(datatype, header.referenceId, header.direction, header.languageLength, strAccess)) {
+			return Decision.DECLINE;
+		}
+		int lexical = header.languageOffset + header.languageLength;
+		return matcher.match(address + lexical, length - lexical);
+	}
+
+	private static Decision matchOverlayLiteral(ValueStoreRecordVisitor.Record record, CoreDatatype datatype,
+			boolean strAccess, LmdbNativeStringMatcher matcher) {
+		if (record.kind() != ValueStoreRecordView.Kind.LITERAL
+				|| !canMatchLiteral(datatype, record.referenceId(), record.direction(), record.languageByteLength(),
+						strAccess)) {
+			return Decision.DECLINE;
+		}
+		// The matcher completes synchronously under this callback. Only its decision can escape the record lease.
+		return matcher.match(record,
+				utf8Scratch(Math.min(record.lexicalByteLength(), LmdbNativeStringMatcher.CHUNK_BYTES)));
+	}
+
+	private static boolean canMatchLiteral(CoreDatatype datatype, long datatypeId, int direction,
+			int languageLength, boolean strAccess) {
+		if (datatypeId < 0L || (datatypeId != 0L && ValueIds.getIdType(datatypeId) != ValueIds.T_URI)
+				|| direction > 2) {
+			return false;
+		}
+		if (languageLength > 0) {
+			// The decoder derives the datatype of a language-tagged literal from its header.
+			CoreDatatype languageDatatype = direction == 0 ? CoreDatatype.RDF.LANGSTRING
+					: CoreDatatype.RDF.DIRLANGSTRING;
+			return datatype == CoreDatatype.NONE || datatype == languageDatatype;
+		}
+		if (direction != 0 || datatype == CoreDatatype.RDF.LANGSTRING || datatype == CoreDatatype.RDF.DIRLANGSTRING) {
+			return false;
+		}
+		if (datatypeId == 0L) {
+			return datatype == CoreDatatype.NONE || datatype == CoreDatatype.XSD.STRING;
+		}
+		return datatype != CoreDatatype.NONE && (strAccess || datatype == CoreDatatype.XSD.STRING);
+	}
+
+	/** Called exactly once per nonempty native payload, inside its read callback. */
+	private static byte rawType(long address) {
+		ZERO_COPY_READS.accumulate(1L);
+		return MemoryUtil.memGetByte(address);
+	}
+
+	// Validate the entire encoded width before using Varint's native reader. Noncanonical widths must advance
+	// by the stored width, not by the length of the decoded value.
+	private static int checkedWidth(long address, int remaining) {
+		if (remaining <= 0) {
+			throw new BufferUnderflowException();
+		}
+		int width = Varint.lengthAt(address);
+		if (width > remaining) {
+			throw new BufferUnderflowException();
+		}
+		return width;
+	}
+
+	private static LiteralHeader readLiteralHeader(long address, int length) {
+		int offset = 1 + checkedWidth(address + 1, length - 1);
+		if (offset == length) {
+			throw new BufferUnderflowException();
+		}
+		long referenceId = Varint.readUnsigned(address + 1);
+		int directionAndLangLength = MemoryUtil.memGetByte(address + offset++) & 0xff;
+		int direction = directionAndLangLength >>> 6;
+		int languageLength;
+		if (direction == 3) {
+			direction = directionAndLangLength & 0x3f;
+			int width = checkedWidth(address + offset, length - offset);
+			languageLength = Math.toIntExact(Varint.readUnsigned(address + offset));
+			offset += width;
+		} else {
+			languageLength = directionAndLangLength & 0x3f;
+		}
+		if (languageLength < 0 || languageLength > length - offset) {
+			throw new IllegalArgumentException("Invalid stored language length: " + languageLength);
+		}
+		return new LiteralHeader(referenceId, direction, languageLength, offset);
+	}
+
+	private record LiteralHeader(long referenceId, int direction, int languageLength, int languageOffset) {
+	}
+
+	private StoredPayload readStoredPayload(long id) throws IOException {
+		return valueStore.withData(id,
+				(address, length) -> length == 0 ? null : readRawPayload(rawType(address), address, length),
+				LmdbNativeValueCodec::readOverlayPayload);
+	}
+
+	private static StoredPayload readRawPayload(byte type, long address, int length) {
+		return switch (type) {
+		case URI_VALUE -> {
+			int offset = 1 + checkedWidth(address + 1, length - 1);
+			long namespaceId = Varint.readUnsigned(address + 1);
+			yield new StoredPayload(type, namespaceId, 0, null, decodeUtf8(address + offset, length - offset));
+		}
+		case BNODE_VALUE, NAMESPACE_VALUE -> new StoredPayload(type, 0L, 0, null,
+				decodeUtf8(address + 1, length - 1));
+		case LITERAL_VALUE -> readRawLiteral(address, length, readLiteralHeader(address, length));
+		default -> null;
+		};
+	}
+
+	private static StoredPayload readRawLiteral(long address, int length, LiteralHeader header) {
+		String language = header.languageLength == 0 ? null
+				: decodeUtf8(address + header.languageOffset, header.languageLength);
+		int lexical = header.languageOffset + header.languageLength;
+		return new StoredPayload(LITERAL_VALUE, header.referenceId, header.direction, language,
+				decodeUtf8(address + lexical, length - lexical));
 	}
 
 	private static StoredPayload readOverlayPayload(ValueStoreRecordVisitor.Record record) {
@@ -545,16 +1387,13 @@ final class LmdbNativeValueCodec {
 		return bytes;
 	}
 
-	private static String decodeUtf8(ByteBuffer buffer, int offset, int length) {
-		// Share the overlay decoder's bounded staging bytes. The String constructor specializes
-		// ASCII/Latin-1 and malformed UTF-8 without allocating a CharsetDecoder and CharBuffer.
-		// Absolute bulk get preserves the caller's position/limit/mark and checks the full range.
-		java.util.Objects.checkFromIndexSize(offset, length, buffer.limit());
-		if (buffer.hasArray()) {
-			return new String(buffer.array(), buffer.arrayOffset() + offset, length, StandardCharsets.UTF_8);
+	/** The caller has checked the interval against the borrowed payload. Only the owned string escapes. */
+	private static String decodeUtf8(long address, int length) {
+		if (length == 0) {
+			return "";
 		}
 		byte[] scratch = utf8Scratch(length);
-		buffer.get(offset, scratch, 0, length);
+		MemoryUtil.memCopy(address, scratch, 0, length);
 		return new String(scratch, 0, length, StandardCharsets.UTF_8);
 	}
 
@@ -598,7 +1437,11 @@ final class LmdbNativeValueCodec {
 		return (encoded >>> 1) ^ -(encoded & 0x1);
 	}
 
-	private static double decodeDouble(long id) {
+	static float decodeFloat(long id) {
+		return Float.intBitsToFloat((int) decodeZigZag(ValueIds.getValue(id)));
+	}
+
+	static double decodeDouble(long id) {
 		int sign = (int) ((id >> 1) & 1);
 		long mantissa = (id >> 2) & 0x000fffffffffffffL;
 		int exponent9 = (int) ((id >>> 54) & 0x1FF);
@@ -625,12 +1468,157 @@ final class LmdbNativeValueCodec {
 		return CoreDatatype.fromString(iri);
 	}
 
-	static final class DecodedValue {
+	private static boolean stringDatatype(CoreDatatype datatype) {
+		return datatype == CoreDatatype.XSD.STRING || datatype == CoreDatatype.RDF.LANGSTRING
+				|| datatype == CoreDatatype.RDF.DIRLANGSTRING;
+	}
+
+	static sealed class DecodedValue implements ExtremaCandidate {
 		private static final long OBJECT_BYTES = 64L;
 		private static final long STRING_BYTES = 40L;
 		private static final long NUMERIC_OBJECT_BYTES = 96L;
 		private static final long FLOATING_OBJECT_BYTES = 24L;
 		private static final long UNKNOWN_OWNERSHIP = -1L;
+
+		private static final DecodedValue TRUE = literal("true", null, CoreDatatype.XSD.BOOLEAN.getIri().stringValue(),
+				CoreDatatype.XSD.BOOLEAN);
+		private static final DecodedValue FALSE = literal("false", null,
+				CoreDatatype.XSD.BOOLEAN.getIri().stringValue(),
+				CoreDatatype.XSD.BOOLEAN);
+
+		static DecodedValue packedCalendar(long id) {
+			return new PackedCalendar(id, false);
+		}
+
+		static DecodedValue convertedCalendar(long id) {
+			// A cast across calendar types spells UTC as -00:00. Identity casts retain the source spelling.
+			return new PackedCalendar(id, ((ValueIds.getValue(id) >>> 49) & 0x7f) == 64);
+		}
+
+		long packedCalendarId() {
+			return 0L;
+		}
+
+		boolean calendarHasNegativeZeroOffset() {
+			return false;
+		}
+
+		/** Carry the payload through nested date functions without enlarging ordinary numeric or string values. */
+		private static final class PackedCalendar extends DecodedValue {
+			private final long id;
+			private final boolean negativeZero;
+
+			private PackedCalendar(long id, boolean negativeZero) {
+				this(id, negativeZero, Values.coreDatatypeOfInlined(id));
+			}
+
+			private PackedCalendar(long id, boolean negativeZero, CoreDatatype.XSD type) {
+				super(Kind.LITERAL, null, null, type.getIri().stringValue(), type, null, null,
+						Literal.BaseDirection.NONE);
+				this.id = id;
+				this.negativeZero = negativeZero;
+			}
+
+			@Override
+			long packedCalendarId() {
+				return id;
+			}
+
+			@Override
+			boolean calendarHasNegativeZeroOffset() {
+				return negativeZero;
+			}
+
+			@Override
+			String label() {
+				String text = Dates.formatDateTime(ValueIds.getValue(id), coreDatatype());
+				return negativeZero ? text.substring(0, text.length() - 1) + "-00:00" : text;
+			}
+
+			@Override
+			long ownedBytes() {
+				return super.ownedBytes() + 16L;
+			}
+		}
+
+		static DecodedValue bool(boolean value) {
+			return value ? TRUE : FALSE;
+		}
+
+		/** Keep the caller's literal for value access and retain its original RDF spelling for term operations. */
+		static DecodedValue suppliedLiteral(Literal literal) {
+			CoreDatatype datatype = literal.getCoreDatatype();
+			String label = literal.getLabel();
+			String language = literal.getLanguage().orElse(null);
+			String datatypeIri = literal.getDatatype().stringValue();
+			Literal.BaseDirection direction = literal.getBaseDirection();
+			return datatype instanceof CoreDatatype.XSD type && type.isNumericDatatype()
+					? new SuppliedNumber(literal, label, language, datatypeIri, type, direction)
+					: new DecodedValue(Kind.LITERAL, label, language, datatypeIri, datatype, null, null, direction,
+							literal);
+		}
+
+		/** Read a supplied number lazily so term and text operations need only the original label. */
+		private static final class SuppliedNumber extends DecodedValue {
+			// Numeric reads produce a BigDecimal or a Double. The distinct sentinel also caches failed validation.
+			private static final Number INVALID = BigInteger.ZERO;
+			private volatile Number number;
+
+			private SuppliedNumber(Literal literal, String label, String language, String datatypeIri,
+					CoreDatatype.XSD type, Literal.BaseDirection direction) {
+				super(Kind.LITERAL, label, language, datatypeIri, type, null, null, direction, literal);
+			}
+
+			private Number number() {
+				Number cached = number;
+				if (cached == null) {
+					cached = readNumber();
+					number = cached;
+				}
+				return cached;
+			}
+
+			private Number readNumber() {
+				Literal literal = originalLiteral();
+				CoreDatatype.XSD type = (CoreDatatype.XSD) coreDatatype();
+				if (QueryOperands.validatedNumericOperand(literal, type) == null) {
+					return INVALID;
+				}
+				try {
+					return switch (type) {
+					case FLOAT -> (double) QueryOperands.floatValue(literal);
+					case DOUBLE -> QueryOperands.doubleValue(literal);
+					case DECIMAL -> QueryOperands.decimalValue(literal);
+					default -> new BigDecimal(QueryOperands.integerValue(literal));
+					};
+				} catch (IllegalArgumentException e) {
+					return INVALID;
+				}
+			}
+
+			@Override
+			BigDecimal decimalValue() {
+				return number() instanceof BigDecimal exact ? exact : null;
+			}
+
+			@Override
+			Double floatingValue() {
+				return number() instanceof Double binary ? binary : null;
+			}
+
+			@Override
+			boolean numeric() {
+				return number() != INVALID;
+			}
+
+			@Override
+			long ownedBytes() {
+				long valueBytes = ((CoreDatatype.XSD) coreDatatype()).isFloatingPointDatatype()
+						? FLOATING_OBJECT_BYTES
+						: NUMERIC_OBJECT_BYTES + 4L * originalLabel().length();
+				return Math.addExact(super.ownedBytes(), 8L + valueBytes);
+			}
+		}
 
 		static final DecodedValue ERROR = new DecodedValue(Kind.ERROR, null, null, null, CoreDatatype.NONE, null,
 				null, Literal.BaseDirection.NONE);
@@ -643,7 +1631,7 @@ final class LmdbNativeValueCodec {
 		private final BigDecimal decimalValue;
 		private final Double floatingValue;
 		private final Literal.BaseDirection baseDirection;
-		/** Carries a lazy triple term or a blank node whose admitted authority must survive a scalar operation. */
+		/** Retains a supplied literal, scoped resource, or detached calendar constant. */
 		private final Value termValue;
 
 		private DecodedValue(Kind kind, String label, String language, String datatypeIri, CoreDatatype coreDatatype,
@@ -665,6 +1653,17 @@ final class LmdbNativeValueCodec {
 			this.termValue = termValue;
 		}
 
+		/** Give the generic calendar parser a stable literal identity without retaining a store-backed input. */
+		DecodedValue asConstant() {
+			if (!literal() || language != null || termValue != null
+					|| !(coreDatatype instanceof CoreDatatype.XSD type) || !type.isCalendarDatatype()) {
+				return this;
+			}
+			String lexical = label();
+			return new DecodedValue(kind, lexical, null, datatypeIri, type, null, null, baseDirection,
+					TERM_FACTORY.createLiteral(lexical, type));
+		}
+
 		/** A SPARQL 1.2 triple term (RDF-star). The carried value is typically a lazy store-backed TripleTerm. */
 		static DecodedValue triple(Value tripleTerm) {
 			return new DecodedValue(Kind.TRIPLE, null, null, null, CoreDatatype.NONE, null, null,
@@ -679,16 +1678,38 @@ final class LmdbNativeValueCodec {
 			return termValue;
 		}
 
+		Literal originalLiteral() {
+			return termValue instanceof Literal literal ? literal : null;
+		}
+
 		static DecodedValue literal(String label, String language, String datatypeIri, CoreDatatype datatype) {
 			return literal(label, language, datatypeIri, datatype, Literal.BaseDirection.NONE);
 		}
 
 		static DecodedValue literal(String label, String language, String datatypeIri, CoreDatatype datatype,
 				Literal.BaseDirection baseDirection) {
-			BigDecimal decimal = decimalValue(label, datatype);
-			Double floating = floatingValue(label, datatype);
+			// Keep the RDF spelling even when the number has surrounding XML whitespace or is ill-typed.
+			// Interpret only valid operands, before Java parsing can accept extensions such as hex floats.
+			BigDecimal decimal = null;
+			Double floating = null;
+			if (datatype instanceof CoreDatatype.XSD type && type.isNumericDatatype()) {
+				String lexical = XMLDatatypeUtil.collapseWhiteSpace(label);
+				if (QueryOperands.isValidNumericLexical(lexical, type)) {
+					if (type.isFloatingPointDatatype()) {
+						floating = parseFloatingLabel(lexical, type);
+					} else {
+						decimal = new BigDecimal(lexical);
+					}
+				}
+			}
 			return new DecodedValue(Kind.LITERAL, label, language, datatypeIri, datatype, decimal, floating,
 					baseDirection);
+		}
+
+		// Only validated packed and computed numbers can omit the original spelling. For dictionary
+		// and supplied terms the original label remains authoritative, even for numerically equal values.
+		static DecodedValue decimal(BigDecimal value, CoreDatatype datatype) {
+			return decimal(null, value, datatype);
 		}
 
 		static DecodedValue decimal(String label, BigDecimal value, CoreDatatype datatype) {
@@ -696,9 +1717,16 @@ final class LmdbNativeValueCodec {
 					Literal.BaseDirection.NONE);
 		}
 
-		static DecodedValue floating(String label, double value, CoreDatatype datatype) {
-			return new DecodedValue(Kind.LITERAL, label, null, datatype.getIri().stringValue(), datatype, null, value,
-					Literal.BaseDirection.NONE);
+		static DecodedValue floating(double value, CoreDatatype datatype) {
+			return new DecodedValue(Kind.LITERAL, null, null, datatype.getIri().stringValue(), datatype, null,
+					datatype == CoreDatatype.XSD.FLOAT ? (float) value : value, Literal.BaseDirection.NONE);
+		}
+
+		private static String floatingLabel(double value, CoreDatatype datatype) {
+			if (Double.isInfinite(value)) {
+				return value > 0 ? XMLDatatypeUtil.POSITIVE_INFINITY : XMLDatatypeUtil.NEGATIVE_INFINITY;
+			}
+			return datatype == CoreDatatype.XSD.FLOAT ? Float.toString((float) value) : Double.toString(value);
 		}
 
 		static DecodedValue iri(String iri) {
@@ -729,17 +1757,19 @@ final class LmdbNativeValueCodec {
 			if (error()) {
 				return 0L;
 			}
-			if (termValue != null) {
+			long bytes = OBJECT_BYTES;
+			if (termValue instanceof Literal) {
+				bytes = Math.addExact(bytes, AggContext.ownedValueBytes(termValue));
+			} else if (termValue != null) {
 				return UNKNOWN_OWNERSHIP;
 			}
-			long bytes = OBJECT_BYTES;
 			bytes = Math.addExact(bytes, stringBytes(label));
 			bytes = Math.addExact(bytes, stringBytes(language));
 			bytes = Math.addExact(bytes, stringBytes(datatypeIri));
 			if (decimalValue != null) {
 				// The lexical form bounds the decimal's digit storage. Four bytes per character covers the unscaled
 				// magnitude and object headers without materializing BigInteger or its byte array for this estimate.
-				long lexicalLength = label == null ? 0L : label.length();
+				long lexicalLength = label == null ? decimalValue.precision() : label.length();
 				bytes = Math.addExact(bytes, NUMERIC_OBJECT_BYTES);
 				bytes = Math.addExact(bytes, Math.multiplyExact(4L, lexicalLength));
 			}
@@ -766,6 +1796,16 @@ final class LmdbNativeValueCodec {
 		}
 
 		String label() {
+			if (label != null) {
+				return label;
+			}
+			if (decimalValue != null) {
+				return decimalValue.toPlainString();
+			}
+			return floatingValue == null ? null : floatingLabel(floatingValue, coreDatatype);
+		}
+
+		String originalLabel() {
 			return label;
 		}
 
@@ -797,6 +1837,33 @@ final class LmdbNativeValueCodec {
 			return decimalValue != null || floatingValue != null;
 		}
 
+		// A failed decode can also mean that a supplied literal cannot provide its typed value.
+		// Only reject an invalid spelling or facet here, so valid values can still use the evaluator.
+		boolean invalidNumericLexical() {
+			return coreDatatype() instanceof CoreDatatype.XSD type && type.isNumericDatatype() && !numeric()
+					&& !QueryOperands.isValidNumericLexical(label(), type);
+		}
+
+		/** Returns null for an ill-typed Boolean. */
+		Boolean booleanValue() {
+			Literal literal = originalLiteral();
+			if (literal != null) {
+				if (QueryOperands.validatedNumericOperand(literal, CoreDatatype.XSD.BOOLEAN) == null) {
+					return null;
+				}
+				try {
+					return QueryOperands.booleanValue(literal);
+				} catch (IllegalArgumentException e) {
+					return null;
+				}
+			}
+			return switch (XMLDatatypeUtil.collapseWhiteSpace(label())) {
+			case "true", "1" -> true;
+			case "false", "0" -> false;
+			default -> null;
+			};
+		}
+
 		/** Exact xsd:string construction shape; permits duplicate-key probing before allocating a Literal. */
 		boolean plainStringLiteral() {
 			return kind == Kind.LITERAL && coreDatatype == CoreDatatype.XSD.STRING && language == null
@@ -804,40 +1871,19 @@ final class LmdbNativeValueCodec {
 		}
 
 		boolean stringLiteral() {
-			return literal() && (coreDatatype == CoreDatatype.XSD.STRING
-					|| coreDatatype == CoreDatatype.RDF.LANGSTRING
-					|| coreDatatype == CoreDatatype.RDF.DIRLANGSTRING);
+			return literal() && stringDatatype(coreDatatype);
 		}
 
 		String stringValue() {
-			return label;
+			return label();
 		}
 
-		private static BigDecimal decimalValue(String label, CoreDatatype datatype) {
-			CoreDatatype.XSD xsd = datatype == null ? null : datatype.asXSDDatatypeOrNull();
-			if (xsd == null || !xsd.isDecimalDatatype()) {
-				return null;
-			}
-			try {
-				if (xsd.isIntegerDatatype()) {
-					return new BigDecimal(new BigInteger(label));
-				}
-				return new BigDecimal(label);
-			} catch (NumberFormatException e) {
-				return null;
-			}
-		}
-
-		private static Double floatingValue(String label, CoreDatatype datatype) {
-			CoreDatatype.XSD xsd = datatype == null ? null : datatype.asXSDDatatypeOrNull();
-			if (xsd == null || !xsd.isFloatingPointDatatype()) {
-				return null;
-			}
-			try {
-				return Double.parseDouble(label);
-			} catch (NumberFormatException e) {
-				return null;
-			}
+		private static double parseFloatingLabel(String label, CoreDatatype.XSD type) {
+			return switch (label) {
+			case XMLDatatypeUtil.POSITIVE_INFINITY -> Double.POSITIVE_INFINITY;
+			case XMLDatatypeUtil.NEGATIVE_INFINITY -> Double.NEGATIVE_INFINITY;
+			default -> type == CoreDatatype.XSD.FLOAT ? Float.parseFloat(label) : Double.parseDouble(label);
+			};
 		}
 	}
 

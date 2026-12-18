@@ -206,7 +206,7 @@ All entries below are **scalar functions**. A temporal argument `dt` must be an 
 
 Durations accept `xsd:duration`, `xsd:yearMonthDuration`, `xsd:dayTimeDuration`, or `xsd:string` literals containing valid XSD duration syntax. For example, `"P1M"^^xsd:duration` is one calendar month and `"PT15M"^^xsd:duration` is fifteen minutes. A language-tagged duration string is not accepted. Arithmetic keeps a literal's fixed offset; `dtf:dateAdd` does not apply regional daylight-saving transitions. `dtf:atTimeZone` does apply the requested region's rules: an offset-free time in a daylight-saving gap moves forward by the gap, and an ambiguous time uses the earlier offset.
 
-For `dtf:parseDate`, an unquoted `y` in a pattern without an era marker `G` is interpreted as the proleptic year `u`, so `"yyyy-MM-dd"` works with strict date resolution. `dtf:atTimeZone` promotes date inputs to date-times and returns `xsd:dateTime` for `xsd:dateTimeStamp` inputs. Arithmetic outside the implementation's supported temporal or integer range is an evaluation error.
+For `dtf:parseDate`, an unquoted `y` in a pattern without an era marker `G` is interpreted as the proleptic year `u`, so `"yyyy-MM-dd"` works with strict date resolution. `dtf:atTimeZone` promotes date inputs to date-times and returns `xsd:dateTime` for `xsd:dateTimeStamp` inputs. The resolved offset must be a whole number of minutes between `-14:00` and `+14:00` inclusive. Offsets outside these XSD limits, including some historical regional offsets, cause an evaluation error. Arithmetic outside the implementation's supported temporal or integer range is an evaluation error.
 
 ## Aggregates
 
@@ -503,7 +503,7 @@ A **magic property** is an executable predicate in a graph pattern. It consumes 
 
 </div>
 
-The object must have the number of result columns shown above. A produced row with a mismatched column count raises a query evaluation error. A single output variable can also be written as a one-element collection, such as `(?value)`. Output constants and already-bound output variables constrain the result by exact RDF term equality: the integer `2` does not match decimal `2.0` or `"2"^^xsd:int`. Use distinct variables for separate output columns.
+The object must have the number of result columns shown above. A produced row with a mismatched column count raises a query evaluation error. A single output variable can also be written as a one-element collection, such as `(?value)`. Output constants and already-bound output variables constrain the result by exact RDF term equality. The integer `2` does not match decimal `2.0` or `"2"^^xsd:int`. If an output variable appears more than once, the row matches only when all its columns contain the same RDF term.
 
 #### One array value versus several solutions
 
@@ -575,10 +575,10 @@ A `crs` argument can be an IRI, an integer EPSG code such as `3857`, or a litera
 | `geox:area(geometry [, units])` | 6.2.0-M2 | `xsd:double` | Polygon area, subtracting holes and summing polygon components in collections; points and lines contribute zero. Without `units`, uses planar coordinates and squared CRS units. `uom:metre` selects spherical square metres for CRS84/EPSG:4326; for a projected CRS it leaves the planar calculation unchanged. |
 | `geox:length(geometry [, units])` | 6.2.0-M2 | `xsd:double` | Line length, or polygon perimeter including hole boundaries, summed across components; points contribute zero. Without `units`, uses planar CRS units. `uom:metre` selects great-circle metres for CRS84/EPSG:4326; for a projected CRS it leaves the planar calculation unchanged. |
 | `geox:centroid(geometry)` | 6.2.0-M2 | `geo:wktLiteral` | Planar geometric centroid as a point in the input CRS. An empty geometry produces an empty point. |
-| `geox:transform(geometry, crs)` | 6.2.0-M2 | `geo:wktLiteral` | Reprojects to `crs`, including the axis swap between CRS84 and EPSG:4326. An unsupported change of CRS is an error. Projection to EPSG:3857 rejects latitudes at or beyond either pole. |
+| `geox:transform(geometry, crs)` | 6.2.0-M2 | `geo:wktLiteral` | Reprojects to `crs`, including the axis swap between CRS84 and EPSG:4326. Preserves elevation (Z) and measure (M) values. An unsupported change of CRS is an error. Projection to EPSG:3857 rejects latitudes at or beyond either pole. |
 | `geox:simplify(geometry, tolerance)` | 6.2.0-M2 | `geo:wktLiteral` | Douglas-Peucker simplification in the input CRS. `tolerance` is a numeric distance in CRS units; negative values and `NaN` are errors. |
 | `geox:makePoint(x, y [, crs])` | 6.2.0-M2 | `geo:wktLiteral` | Constructs a point from finite numeric coordinates. Defaults to CRS84, with `x` as longitude and `y` as latitude. An explicit CRS labels the supplied coordinates; it does not transform them. |
-| `geox:asGeoJSON(geometry)` | 6.2.0-M2 | `rdf:JSON` | Serializes a GeoJSON geometry object in CRS84 longitude/latitude order. EPSG:4326 axes are swapped and EPSG:3857 coordinates are reprojected first. Other source CRSs are rejected. |
+| `geox:asGeoJSON(geometry)` | 6.2.0-M2 | `rdf:JSON` | Serializes a GeoJSON geometry object in CRS84 longitude/latitude order. EPSG:4326 axes are swapped and EPSG:3857 coordinates are reprojected first. Exterior rings run counterclockwise and holes run clockwise. Other source CRSs and non-finite coordinate values are rejected. |
 | `geox:closestPoint(a, b)` | 6.2.0-M2 | `geo:wktLiteral` | A point on `a` minimizing planar distance to `b`, after transforming `b` into `a`'s CRS when necessary. Returns the point in `a`'s CRS. Either geometry being empty is an error. |
 
 </div>

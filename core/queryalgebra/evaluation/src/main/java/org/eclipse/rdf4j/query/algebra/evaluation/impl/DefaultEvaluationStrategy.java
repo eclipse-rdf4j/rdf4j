@@ -208,6 +208,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.OrderComparator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.XMLDatatypeMathUtil;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
@@ -399,7 +400,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 								Var resultVar = resultVars.get(i);
 								Value varValue = resultVar.getValue();
 								String varName = resultVar.getName();
-								Value boundValue = bindings.getValue(varName);
+								// A previous result column may already have bound this variable.
+								Value boundValue = resultBindings.getValue(varName);
 								if (mapper != null) {
 									result = result == boundValue || result == varValue ? result
 											: mapper.mapPreservingInputs(result, originals);
@@ -1715,7 +1717,14 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			TupleFunctionRegistry registry) {
 		TupleFunction func = registry.get(expr.getURI())
 				.orElseThrow(() -> new QueryEvaluationException("Unknown tuple function '" + expr.getURI() + "'"));
+		return prepareResolvedTupleFunction(expr, context, func);
+	}
 
+	/** Prepares a tuple operator with the implementation already selected by the enclosing backend plan. */
+	@InternalUseOnly
+	protected final QueryEvaluationStep prepareResolvedTupleFunction(TupleFunctionCall expr,
+			QueryEvaluationContext context,
+			TupleFunction func) {
 		List<ValueExpr> args = expr.getArgs();
 		QueryValueEvaluationStep[] argSteps = new QueryValueEvaluationStep[args.size()];
 		BlankNodeEffects effects = BlankNodeEffects.of(func);
@@ -2301,7 +2310,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	private static boolean isNumeric(Value argValue) {
 		if (argValue instanceof Literal lit) {
 			CoreDatatype.XSD datatype = lit.getCoreDatatype().asXSDDatatypeOrNull();
-			return datatype != null && datatype.isNumericDatatype();
+			return datatype != null && datatype.isNumericDatatype()
+					&& QueryOperands.validatedNumericOperand(lit, datatype) != null;
 		} else {
 			return false;
 		}

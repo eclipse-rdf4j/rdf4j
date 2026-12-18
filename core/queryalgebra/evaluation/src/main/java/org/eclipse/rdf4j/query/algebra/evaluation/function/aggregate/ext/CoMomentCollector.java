@@ -36,6 +36,8 @@ class CoMomentCollector extends ExtensionCollector {
 	private double m2x;
 	private double m2y;
 	private double coMoment;
+	private int exponentX = Double.MIN_EXPONENT - 1;
+	private int exponentY = Double.MIN_EXPONENT - 1;
 
 	CoMomentCollector(Statistic statistic) {
 		this.statistic = statistic;
@@ -45,6 +47,25 @@ class CoMomentCollector extends ExtensionCollector {
 	public void addTuple(List<Value> tuple) {
 		double x = NumericValues.asDouble(tuple.get(0));
 		double y = NumericValues.asDouble(tuple.get(1));
+		if (statistic == Statistic.CORRELATION) {
+			// Correlation is invariant under independent positive changes of scale. Keep each series
+			// near unit magnitude so even the individual products in Welford's update stay in range.
+			int nextX = Math.max(exponentX, Math.getExponent(x));
+			int nextY = Math.max(exponentY, Math.getExponent(y));
+			if (nextX != exponentX || nextY != exponentY) {
+				int shiftX = exponentX - nextX;
+				int shiftY = exponentY - nextY;
+				meanX = Math.scalb(meanX, shiftX);
+				meanY = Math.scalb(meanY, shiftY);
+				m2x = Math.scalb(m2x, 2 * shiftX);
+				m2y = Math.scalb(m2y, 2 * shiftY);
+				coMoment = Math.scalb(coMoment, shiftX + shiftY);
+				exponentX = nextX;
+				exponentY = nextY;
+			}
+			x = Math.scalb(x, -exponentX);
+			y = Math.scalb(y, -exponentY);
+		}
 		n++;
 		double dx = x - meanX;
 		meanX += dx / n;

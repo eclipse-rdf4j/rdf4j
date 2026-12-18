@@ -20,7 +20,6 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
-import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs;
 
 /**
  * Exact order-statistic collector behind {@code agg:median}, {@code agg:percentileCont} and {@code agg:percentileDisc}.
@@ -47,23 +46,13 @@ class QuantileCollector extends ExtensionCollector {
 
 	@Override
 	public void addTuple(List<Value> tuple) {
-		Literal p = NumericValues.asNumeric(tuple.get(1));
-		BigDecimal f;
-		try {
-			f = FunctionArgs.numericKind(p) == FunctionArgs.NumericKind.INTEGER ? new BigDecimal(p.integerValue())
-					: new BigDecimal(p.getLabel());
-		} catch (NumberFormatException e) {
-			throw new ValueExprEvaluationException("percentile fraction is not a valid number: " + p);
-		}
-		if (f.signum() < 0 || f.compareTo(BigDecimal.ONE) > 0) {
-			throw new ValueExprEvaluationException("percentile fraction must be between 0 and 1: " + p);
-		}
+		BigDecimal f = NumericValues.fraction(tuple.get(1));
 		if (fraction == null) {
 			fraction = f;
 		} else if (fraction.compareTo(f) != 0) {
 			throw new ValueExprEvaluationException(
 					"percentile fraction must be the same for every solution of a group, got " + fraction + " and "
-							+ p);
+							+ tuple.get(1));
 		}
 		values.add(tuple.get(0));
 	}
@@ -106,6 +95,14 @@ class QuantileCollector extends ExtensionCollector {
 		if (hi == null) {
 			return vf.createLiteral(low);
 		}
-		return vf.createLiteral(low + (values.key(hi) - low) * frac.doubleValue());
+		double high = values.key(hi);
+		if (low == high) {
+			return vf.createLiteral(low);
+		}
+		double weight = frac.doubleValue();
+		double span = high - low;
+		// Round once for tiny spans. Only split the products when the span itself overflows.
+		return vf.createLiteral(Double.isFinite(span) ? Math.fma(span, weight, low)
+				: low * (1 - weight) + high * weight);
 	}
 }

@@ -20,7 +20,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -34,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
@@ -77,8 +82,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentCompiler;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentIR;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -162,6 +171,85 @@ class LmdbNativeKernelIrEmitterTest {
 						new OutputMods(new int[] { 0 }, new boolean[] { true }, false, -1L, 0L)));
 		List<long[]> rows = run(ir, context().domains(new long[] { 5, 9, 7 }));
 		assertRows(rows, new long[][] { { 9 }, { 7 }, { 5 } }, "descending full sort without a limit");
+	}
+
+	@ParameterizedTest(name = "compiled={0}, ordered={1}")
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void unorderedDistinctLimitAndOffsetStopAndCloseThePlanCursor(boolean compiled, boolean ordered) throws Exception {
+		var union = new Union(List.of(List.of(new PlanRows(0, new int[] { 0 })),
+				List.of(new PlanRows(1, new int[] { 0 }))));
+		Kernel ir = materializedRows(List.of(union),
+				new OutputMods(ordered ? new int[] { 0 } : null, null, false, 2L, 1L));
+		assertFalse(ir.resumable);
+		long[] input = { 5L, 5L, 7L, 9L, 11L, 13L };
+		AtomicInteger rowsRead = new AtomicInteger();
+		KernelPlan plan = mock(KernelPlan.class);
+		KernelPlan.Cursor cursor = mock(KernelPlan.Cursor.class);
+		when(plan.open()).thenReturn(cursor);
+		when(cursor.fill(any(long[].class), anyInt())).thenAnswer(invocation -> {
+			int row = rowsRead.get();
+			if (row == input.length) {
+				return 0;
+			}
+			invocation.<long[]>getArgument(0)[0] = input[row];
+			rowsRead.incrementAndGet();
+			return 1;
+		});
+		KernelPlan latePlan = mock(KernelPlan.class);
+		when(latePlan.open()).thenAnswer(ignored -> new FixturePlan(1, new long[][] { { 3L } }).open());
+		ContextBuilder context = context().plans(plan, latePlan);
+		assertRows(compiled ? run(ir, context) : runInterpreted(ir, context),
+				ordered ? new long[][] { { 5 }, { 7 } } : new long[][] { { 7 }, { 9 } });
+		verify(cursor).close();
+		verify(latePlan, times(ordered ? 1 : 0)).open();
+		assertEquals(ordered ? input.length : 4, rowsRead.get());
+	}
+
+	@ParameterizedTest(name = "compiled={0}")
+	@ValueSource(booleans = { false, true })
+	void unorderedLimitPropagatesCursorCleanupFailure(boolean compiled) throws Exception {
+		Kernel ir = materializedRows(List.of(new PlanRows(0, new int[] { 0 })),
+				new OutputMods(null, null, false, 1L, 0L));
+		KernelPlan plan = mock(KernelPlan.class);
+		KernelPlan.Cursor cursor = mock(KernelPlan.Cursor.class);
+		var failure = new IllegalStateException("close failed");
+		when(plan.open()).thenReturn(cursor);
+		when(cursor.fill(any(long[].class), anyInt())).thenReturn(1, 0);
+		doThrow(failure).when(cursor).close();
+		ContextBuilder context = context().plans(plan);
+		assertSame(failure, assertThrows(IllegalStateException.class, () -> {
+			if (compiled) {
+				run(ir, context);
+			} else {
+				runInterpreted(ir, context);
+			}
+		}));
+		verify(cursor).fill(any(long[].class), anyInt());
+		verify(cursor).close();
+	}
+
+	@ParameterizedTest(name = "compiled={0}")
+	@ValueSource(booleans = { false, true })
+	void unorderedZeroLimitNeverOpensThePlan(boolean compiled) throws Exception {
+		Kernel ir = materializedRows(List.of(new PlanRows(0, new int[] { 0 })),
+				new OutputMods(null, null, false, 0L, 9L));
+		KernelPlan plan = mock(KernelPlan.class);
+		ContextBuilder context = context().plans(plan);
+		assertTrue((compiled ? run(ir, context) : runInterpreted(ir, context)).isEmpty());
+		verify(plan, never()).open();
+	}
+
+	private static Kernel materializedRows(List<Node> pipeline, OutputMods mods) {
+		String previous = System.setProperty(LmdbNativeKernelIr.RESUMABLE_PROPERTY, "false");
+		try {
+			return new Kernel(1, pipeline, new Emit(new int[] { 0 }, true, mods));
+		} finally {
+			if (previous == null) {
+				System.clearProperty(LmdbNativeKernelIr.RESUMABLE_PROPERTY);
+			} else {
+				System.setProperty(LmdbNativeKernelIr.RESUMABLE_PROPERTY, previous);
+			}
+		}
 	}
 
 	// M8 kernel hash join: the build sub-pipeline drains once into the LongRowMap before the main loop, the probe
@@ -446,6 +534,27 @@ class LmdbNativeKernelIrEmitterTest {
 		assertEquals(7, hooks.lastFilterId);
 		assertEquals(-1L, hooks.lastA1);
 		assertEquals(-1L, hooks.lastA2);
+	}
+
+	@ParameterizedTest(name = "compiled={0}")
+	@ValueSource(booleans = { false, true })
+	void directScalarPreservesCustomFilterHooks(boolean compiled) throws Exception {
+		FragmentIR predicate = FragmentIR.predicate(new FragmentNode.IsBound(new FragmentNode.Argument(0)));
+		var direct = new KernelScalar.Direct(predicate, FragmentCompiler.compilePredicate(predicate));
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.TRUTH, row -> true, direct, null);
+		var filter = new FilterValue(7, new Operand[] { Operand.col(0) }, true, null, binding);
+		Kernel ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+		TestHooks hooks = new TestHooks();
+		hooks.filterAccept = id -> id == 2L;
+		ContextBuilder inputs = context().domains(new long[] { 1L, 2L, 3L }).hooks(hooks);
+
+		assertRows(compiled ? run(ir, inputs) : runInterpreted(ir, inputs), new long[][] { { 2L } });
+		assertEquals(3, hooks.filterCalls);
+		assertEquals(7, hooks.lastFilterId);
+
+		ContextBuilder noHooks = context().domains(new long[] { 1L, 2L, 3L }).hooks(null);
+		assertRows(compiled ? run(ir, noHooks) : runInterpreted(ir, noHooks),
+				new long[][] { { 1L }, { 2L }, { 3L } });
 	}
 
 	// ------------------------------------------------------------------
@@ -1122,8 +1231,9 @@ class LmdbNativeKernelIrEmitterTest {
 
 	@Test
 	void flatRootWitnessStopsAtTheFirstMatchingDecodedNeighbor() throws Exception {
-		Kernel ir = new Kernel(2, List.of(new EnumerateAdjKeys(0, 0, -1),
-				new Exists(false, List.of(new Probe(1, Operand.col(0), 1)))),
+		// The witness must read the first decoded neighbor to bind its dependent probe.
+		Kernel ir = new Kernel(3, List.of(new EnumerateAdjKeys(0, 0, -1),
+				new Exists(false, List.of(new Probe(1, Operand.col(0), 1), new Probe(2, Operand.col(1), 2)))),
 				new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
 						OutputMods.none()));
 		checkDecodedAccess(ir, new long[][] { { 1 } });
@@ -1139,8 +1249,13 @@ class LmdbNativeKernelIrEmitterTest {
 			when(cursor.bindSize(4)).thenReturn(-1);
 			when(cursor.neighborAtInt(0)).thenReturn(7L);
 			when(cursor.neighborAtInt(1)).thenReturn(9L);
+			var dependency = mock(LmdbDecodedNativeAdjacency.class);
+			var witness = mock(LmdbDecodedNativeAdjacency.DecodedBoundRunCursor.class);
+			when(dependency.openDecodedBoundRunCursor()).thenReturn(witness);
+			when(dependency.openBoundRunCursor()).thenReturn(witness);
+			when(witness.bind(7L)).thenReturn(1L);
 			ContextBuilder bindings = context().adjacencies(new FixtureAdjacency(new long[][] { { 1, 3 }, { 4, 5 } }),
-					decoded).domains(new long[] { 1, 4 });
+					decoded, dependency).domains(new long[] { 1, 4 });
 			assertRows(interpreted ? runInterpreted(ir, bindings, 1) : drain(ir, bindings, 1), expected, ir.shapeKey());
 			verify(cursor).bindSize(1);
 			verify(cursor).bindSize(4);
@@ -1152,9 +1267,10 @@ class LmdbNativeKernelIrEmitterTest {
 
 	@Test
 	void flatRootExistsEmitsConcreteDecodedAndExactFallbackPaths() {
-		Kernel ir = new Kernel(2,
+		// The first neighbor is an input to the second probe. Only the last probe can elide the payload.
+		Kernel ir = new Kernel(3,
 				List.of(new EnumerateAdjKeys(0, 0, -1),
-						new Exists(false, List.of(new Probe(1, Operand.col(0), 1)))),
+						new Exists(false, List.of(new Probe(1, Operand.col(0), 1), new Probe(2, Operand.col(1), 2)))),
 				new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
 						OutputMods.none()));
 

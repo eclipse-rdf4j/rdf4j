@@ -15,16 +15,24 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.collection.factory.api.CollectionFactory;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
+import org.eclipse.rdf4j.common.iteration.SingletonIteration;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
@@ -32,23 +40,50 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.Extension;
+import org.eclipse.rdf4j.query.algebra.ExtensionElem;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunction;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The root host (M-A1a): every root query the native engine sees must produce a classified plan — a native compile when
@@ -189,6 +224,74 @@ public class LmdbNativeGenericRootHostTest {
 				.isZero();
 	}
 
+	@Test
+	void orderedRootReusesOccurrenceEffectsOnFallback() {
+		var checks = new AtomicInteger();
+		class ObservedOrderElem extends OrderElem implements BlankNodeEffects.Provider {
+			ObservedOrderElem() {
+				super(Var.of("o"));
+			}
+
+			@Override
+			public BlankNodeEffects blankNodeEffects() {
+				checks.incrementAndGet();
+				return BlankNodeEffects.NONE;
+			}
+		}
+
+		loadData();
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var values = repository.getValueFactory();
+			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			var pattern = new StatementPattern(Var.of("s"), Var.of("p", values.createIRI(EX, "p")), Var.of("o"));
+			var root = new QueryRoot(new Order(pattern, new ObservedOrderElem()));
+			OrderedEvaluation.require(root);
+			var step = strategy.precompile(root, new QueryEvaluationContext.Minimal(null));
+
+			assertThat(step).isInstanceOf(GenericRootPlan.class);
+			assertThat(QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance())))
+					.extracting(row -> row.getValue("o"))
+					.containsExactly(values.createLiteral("Bravo"), values.createLiteral("alpha"));
+			assertThat(checks)
+					.as("native admission and the generic host share the same occurrence-effects result")
+					.hasValue(1);
+		}
+	}
+
+	@Test
+	void unorderedNativeRootDoesNotInspectUnusedOccurrenceEffects() {
+		var checks = new AtomicInteger();
+		class ObservedRoot extends QueryRoot implements BlankNodeEffects.Provider {
+			ObservedRoot(StatementPattern pattern) {
+				super(pattern);
+			}
+
+			@Override
+			public BlankNodeEffects blankNodeEffects() {
+				checks.incrementAndGet();
+				return BlankNodeEffects.NONE;
+			}
+		}
+
+		loadData();
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var values = repository.getValueFactory();
+			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			var pattern = new StatementPattern(Var.of("s"), Var.of("p", values.createIRI(EX, "p")), Var.of("o"));
+			var step = strategy.precompile(new ObservedRoot(pattern), new QueryEvaluationContext.Minimal(null));
+
+			assertThat(step).isNotInstanceOf(GenericRootPlan.class);
+			assertThat(QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance())))
+					.extracting(row -> row.getValue("o"))
+					.containsExactlyInAnyOrder(values.createLiteral("Bravo"), values.createLiteral("alpha"));
+			assertThat(checks)
+					.as("an unordered native plan needs no generic occurrence admission")
+					.hasValue(0);
+		}
+	}
+
 	/** Explain must classify the hosted plan so the coverage census can read decline reasons from explain output. */
 	@Test
 	public void explainClassifiesHostedGenericRoot() {
@@ -322,6 +425,388 @@ public class LmdbNativeGenericRootHostTest {
 					.containsExactly(vf.createLiteral("2000", XSD.GYEAR),
 							vf.createLiteral("2000-02-29Z", XSD.DATE));
 		}));
+	}
+
+	@Test
+	void hostedNowRecordsActualMetricsOnTheLogicalPattern() {
+		loadData();
+		withProperty(FORCE_FLAG, "true", () -> {
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var values = repository.getValueFactory();
+				var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+						null, null, 0L, new EvaluationStatistics(), false);
+				strategy.setTrackResultSize(true);
+				strategy.setTrackTime(true);
+				var pattern = new StatementPattern(Var.of("s"), Var.of("p", values.createIRI(EX, "p")), Var.of("o"));
+				var root = new QueryRoot(
+						new Extension(pattern, new ExtensionElem(new FunctionCall("NOW"), "observed")));
+				root.setExecutionSummaryEnabled(true);
+				pattern.setRuntimeTelemetryEnabled(true);
+
+				var step = strategy.precompile(root);
+				assertThat(root.getStringMetricPlanned(LmdbNativeExplain.PHYSICAL_PLAN)).contains("GenericRootPlan");
+				assertThat(QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance()))).hasSize(2);
+				assertThat(pattern.getResultSizeActual()).isEqualTo(2);
+				assertThat(pattern.getTotalTimeNanosActual()).isNotNegative();
+			}
+		});
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void hostedNowHonorsExplicitClock(boolean decorated) {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var values = repository.getValueFactory();
+			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			Literal fixed = values.createLiteral("2001-02-03T04:05:06Z", XSD.DATETIME);
+			var context = new QueryEvaluationContext.Minimal(fixed, null);
+			var step = prepareHostedNow(strategy, context, decorated);
+
+			assertThat(evaluateHostedNow(step)).isEqualTo(fixed);
+			assertThat(evaluateHostedNow(step)).isEqualTo(fixed);
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false, false", "true, false", "false, true", "true, true" })
+	void retainedHostedNowUsesCallerFactoryOncePerExecution(boolean decorated, boolean customSource) {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var calls = new AtomicInteger();
+			var clock = new SimpleValueFactory() {
+				@Override
+				public Literal createLiteral(Date date) {
+					return createLiteral("2008-01-03T00:00:0" + calls.incrementAndGet() + "Z", XSD.DATETIME);
+				}
+			};
+			var values = customSource ? clock : repository.getValueFactory();
+			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			if (customSource) {
+				assertThat(strategy.nativeSource()).isNull();
+			}
+			var context = new QueryEvaluationContext.Minimal(null, clock);
+			assertThat(context.getNow().getLabel()).isEqualTo("2008-01-03T00:00:01Z");
+			var step = prepareHostedNow(strategy, context, decorated);
+			assertThat(calls.get()).isOne();
+			assertThat(evaluateHostedNow(step).stringValue()).isEqualTo("2008-01-03T00:00:02Z");
+			assertThat(evaluateHostedNow(step).stringValue()).isEqualTo("2008-01-03T00:00:03Z");
+			assertThat(calls.get()).isEqualTo(3);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void retainedHostedNowRespectsOverriddenClock(boolean decorated) {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var values = repository.getValueFactory();
+			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			var fixed = values.createLiteral("2001-02-03T04:05:06Z", XSD.DATETIME);
+			var context = new QueryEvaluationContext.Minimal(null) {
+				@Override
+				public Literal getNow() {
+					return fixed;
+				}
+			};
+			var step = prepareHostedNow(strategy, context, decorated);
+			assertThat(evaluateHostedNow(step)).isEqualTo(fixed);
+			assertThat(evaluateHostedNow(step)).isEqualTo(fixed);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void retainedHostedNowRefreshesPreviouslyComputedClock(boolean decorated) {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var values = repository.getValueFactory();
+			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			var context = new QueryEvaluationContext.Minimal(null);
+			Literal previouslyComputed = context.getNow();
+			var step = prepareHostedNow(strategy, context, decorated);
+
+			Value first = evaluateHostedNow(step);
+			assertThat(first).isInstanceOf(Literal.class).isNotSameAs(previouslyComputed);
+			assertThat(evaluateHostedNow(step)).isInstanceOf(Literal.class)
+					.isNotSameAs(first)
+					.isNotSameAs(previouslyComputed);
+		}
+	}
+
+	private static QueryEvaluationStep prepareHostedNow(LmdbNativeEvaluationStrategy strategy,
+			QueryEvaluationContext context, boolean decorated) {
+		var columns = IntStream.range(0, LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS)
+				.mapToObj(i -> "v" + i)
+				.toList();
+		String projection = columns.stream().map(name -> "?" + name).collect(Collectors.joining(" "));
+		String query = "SELECT ?now WHERE { { SELECT ?x " + projection + " WHERE { VALUES ?x { 1 } } } "
+				+ "BIND(NOW() AS ?now) }";
+		var queryContext = decorated ? strategy.createArrayBindingContext(context,
+				Stream.concat(Stream.of("x", "now"), columns.stream()).toArray(String[]::new)) : context;
+		var step = strategy.precompile(new SPARQLParser().parseQuery(query, null).getTupleExpr(), queryContext);
+		assertThat(step).isInstanceOf(GenericRootPlan.class);
+		return step;
+	}
+
+	private static Value evaluateHostedNow(QueryEvaluationStep step) {
+		var rows = QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance()));
+		assertThat(rows).hasSize(1);
+		return rows.getFirst().getValue("now");
+	}
+
+	@Test
+	void retainedHostedNowPlanKeepsItsPreparedTupleFunction() {
+		var function = new TupleFunction() {
+			@Override
+			public String getURI() {
+				return "urn:test:lmdb-hosted-now-retained-tuple-function";
+			}
+
+			@Override
+			public CloseableIteration<? extends List<? extends Value>> evaluate(ValueFactory values, Value... args) {
+				return new SingletonIteration<>(List.of(values.createLiteral("original"), args[0]));
+			}
+		};
+		var registry = TupleFunctionRegistry.getInstance();
+		var previous = registry.add(function);
+		try {
+			withProperty(FORCE_FLAG, "true", () -> {
+				try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+					var values = repository.getValueFactory();
+					var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+							null, null, 0L, new EvaluationStatistics(), false);
+					var call = new TupleFunctionCall();
+					call.setURI(function.getURI());
+					call.addArg(new FunctionCall("NOW"));
+					call.addResultVar(Var.of("implementation"));
+					call.addResultVar(Var.of("observed"));
+					var step = strategy.precompile(new QueryRoot(call));
+					assertThat(step).isInstanceOf(GenericRootPlan.class);
+					var input = EmptyBindingSet.getInstance();
+					var first = QueryResults.asList(step.evaluate(input));
+					assertThat(first).hasSize(1);
+					Value firstNow = first.getFirst().getValue("observed");
+					assertThat(firstNow).isInstanceOf(Literal.class);
+
+					registry.remove(function);
+					var rows = QueryResults.asList(step.evaluate(input));
+					assertThat(rows).singleElement().satisfies(row -> {
+						assertThat(row.getValue("implementation")).isEqualTo(values.createLiteral("original"));
+						assertThat(row.getValue("observed")).isInstanceOf(Literal.class).isNotSameAs(firstNow);
+					});
+				}
+			});
+		} finally {
+			registry.remove(function);
+			previous.ifPresent(registry::add);
+		}
+	}
+
+	@Test
+	void independentHostedQueriesKeepTheirOwnNowInAReentrantCallback() {
+		withProperty(FORCE_FLAG, "true", () -> {
+			try (var outerDataset = NativeQuerySourceAccess.openExplicitDataset(store);
+					var innerDataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var values = repository.getValueFactory();
+				var outer = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, outerDataset),
+						null, null, 0L, new EvaluationStatistics(), false);
+				var inner = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, innerDataset),
+						null, null, 0L, new EvaluationStatistics(), false);
+				var outerContext = new QueryEvaluationContext.Minimal(null);
+				var innerContext = new QueryEvaluationContext.Minimal(null);
+				assertThat(outer.getQueryExecutionPolicy()).isSameAs(inner.getQueryExecutionPolicy());
+				assertThat(outerContext.getExecutionIdentity()).isNotSameAs(innerContext.getExecutionIdentity());
+				var input = EmptyBindingSet.getInstance();
+				var nestedPlan = new AtomicReference<QueryEvaluationStep>();
+				var innerNow = new AtomicReference<Value>();
+				var function = new TupleFunction() {
+					@Override
+					public String getURI() {
+						return "urn:test:lmdb-hosted-now-reentrant";
+					}
+
+					@Override
+					public CloseableIteration<? extends List<? extends Value>> evaluate(ValueFactory factory,
+							Value... args) {
+						Value now = args[1];
+						assertThat(now).isInstanceOf(Literal.class);
+						if (((Literal) args[0]).booleanValue()) {
+							innerNow.set(now);
+						} else {
+							assertThat(QueryResults.asList(nestedPlan.get().evaluate(input))).hasSize(1);
+							assertThat(innerNow.get()).isNotNull().isNotSameAs(now);
+						}
+						return new SingletonIteration<>(List.of(now));
+					}
+				};
+				var registry = TupleFunctionRegistry.getInstance();
+				var previous = registry.add(function);
+				try {
+					var innerStep = inner.precompile(reentrantNowRoot(function.getURI(), values, true), innerContext);
+					var outerStep = outer.precompile(reentrantNowRoot(function.getURI(), values, false), outerContext);
+					assertThat(innerStep).isInstanceOf(GenericRootPlan.class);
+					assertThat(outerStep).isInstanceOf(GenericRootPlan.class);
+					nestedPlan.set(innerStep);
+					assertThat(QueryResults.asList(outerStep.evaluate(input))).hasSize(1);
+				} finally {
+					registry.remove(function);
+					previous.ifPresent(registry::add);
+				}
+			}
+		});
+	}
+
+	private static Stream<Arguments> nativeCallbackQueries() {
+		String bind = "SELECT ?s ?n WHERE { %s BIND(NOW() AS ?n) }";
+		return Stream.of(Arguments.of(bind, false, false), Arguments.of(bind, true, false),
+				Arguments.of(bind + " ORDER BY STR(?s) LIMIT 2", false, true),
+				Arguments.of("SELECT ?s (NOW() AS ?n) WHERE { %s } GROUP BY ?s", false, true));
+	}
+
+	@ParameterizedTest
+	@MethodSource("nativeCallbackQueries")
+	void hostedCallbackKeepsIndependentNativeInvocationsIsolated(String query, boolean occupiedTarget,
+			boolean sameStrategy) {
+		loadData();
+		try (var outerDataset = NativeQuerySourceAccess.openExplicitDataset(store);
+				var innerDataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var values = repository.getValueFactory();
+			var outer = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, outerDataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			var inner = sameStrategy ? outer
+					: new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, innerDataset),
+							null, null, 0L, new EvaluationStatistics(), false);
+			assertThat(inner.getQueryExecutionPolicy()).isSameAs(outer.getQueryExecutionPolicy());
+			var parser = new SPARQLParser();
+			String pattern = "?s <" + EX + "p> ?o . ";
+			var nested = inner.precompile(parser.parseQuery(query.formatted(pattern), null).getTupleExpr(),
+					new QueryEvaluationContext.Minimal(null));
+			assertThat(nested).isInstanceOf(NativeResultStep.class);
+			var input = new MapBindingSet();
+			if (occupiedTarget) {
+				input.addBinding("n", values.createLiteral(1));
+			}
+			var callback = new Function() {
+				@Override
+				public String getURI() {
+					return "urn:test:lmdb-hosted-now-native-callback";
+				}
+
+				@Override
+				public Determinism getDeterminism() {
+					return Determinism.VOLATILE;
+				}
+
+				@Override
+				public Value evaluate(ValueFactory factory, Value... args) {
+					Value first = evaluateInner();
+					Value second = evaluateInner();
+					// Independent queries can start in the same millisecond. Check the actual NOW instances.
+					assertThat(first).isNotSameAs(args[0]);
+					assertThat(second).isNotSameAs(args[0]).isNotSameAs(first);
+					return args[0];
+				}
+
+				private Value evaluateInner() {
+					var rows = QueryResults.asList(nested.evaluate(input));
+					assertThat(rows).hasSize(2);
+					Value now = rows.getFirst().getValue("n");
+					assertThat(now).isInstanceOf(Literal.class);
+					assertThat(rows.getLast().getValue("n")).isSameAs(now);
+					return now;
+				}
+			};
+			var registry = FunctionRegistry.getInstance();
+			var previous = registry.add(callback);
+			try {
+				// A wide subquery forces generic hosting while still allowing native children.
+				String columns = IntStream.range(0, LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS)
+						.mapToObj(i -> "?v" + i)
+						.collect(Collectors.joining(" "));
+				String host = "SELECT ?s ?checked ?after WHERE { { SELECT ?s " + columns + " WHERE { " + pattern
+						+ "} } BIND(<" + callback.getURI() + ">(NOW()) AS ?checked) BIND(NOW() AS ?after) }";
+				var step = outer.precompile(parser.parseQuery(host, null).getTupleExpr(),
+						new QueryEvaluationContext.Minimal(null));
+				assertThat(step).isInstanceOf(GenericRootPlan.class);
+				var rows = QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance()));
+				assertThat(rows).hasSize(2)
+						.allSatisfy(row -> assertThat(row.getValue("after"))
+								.isInstanceOf(Literal.class)
+								.isSameAs(row.getValue("checked")));
+			} finally {
+				registry.remove(callback);
+				previous.ifPresent(registry::add);
+			}
+		}
+	}
+
+	private static Stream<Arguments> recursiveQueries() {
+		String guarded = "SELECT ?s ?n WHERE { %s BIND(NOW() AS ?n) FILTER(<%s>(?n)) }";
+		return Stream.of(Arguments.of("SELECT ?s WHERE { %s FILTER(<%s>(NOW())) }", false, false),
+				Arguments.of("DESCRIBE ?s WHERE { %s FILTER(<%s>(NOW())) }", false, false),
+				Arguments.of("SELECT ?s ?b WHERE { %s FILTER(<%s>(NOW())) BIND(BNODE('x') AS ?b) } ORDER BY ?s",
+						false, false),
+				Arguments.of(guarded, false, true), Arguments.of(guarded, true, false));
+	}
+
+	@ParameterizedTest
+	@MethodSource("recursiveQueries")
+	void reenteringTheSamePreparedRootStartsANewQuery(String template, boolean outerOccupied, boolean innerOccupied) {
+		loadData();
+		var observed = new ArrayList<Value>();
+		var retained = new AtomicReference<QueryEvaluationStep>();
+		var empty = EmptyBindingSet.getInstance();
+		var occupied = new MapBindingSet();
+		occupied.addBinding("n", repository.getValueFactory().createLiteral(41));
+		var callback = new Function() {
+			@Override
+			public String getURI() {
+				return "urn:test:lmdb-reenter-prepared-root";
+			}
+
+			@Override
+			public Determinism getDeterminism() {
+				return Determinism.VOLATILE;
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... args) {
+				observed.add(args[0]);
+				if (observed.size() == 1) {
+					assertThat(QueryResults.asList(retained.get().evaluate(innerOccupied ? occupied : empty)))
+							.hasSize(2);
+				}
+				return factory.createLiteral(true);
+			}
+		};
+		var registry = FunctionRegistry.getInstance();
+		var previous = registry.add(callback);
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var values = repository.getValueFactory();
+			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			String query = template.formatted("?s <" + EX + "p> ?o .", callback.getURI());
+			retained.set(strategy.precompile(new SPARQLParser().parseQuery(query, null).getTupleExpr()));
+			assertThat(QueryResults.asList(retained.get().evaluate(outerOccupied ? occupied : empty))).hasSize(2);
+			assertThat(observed).hasSize(4);
+			assertThat(observed.get(0)).isInstanceOf(Literal.class).isSameAs(observed.get(3));
+			assertThat(observed.get(1)).isInstanceOf(Literal.class)
+					.isSameAs(observed.get(2))
+					.isNotSameAs(observed.get(0));
+		} finally {
+			registry.remove(callback);
+			previous.ifPresent(registry::add);
+		}
+	}
+
+	private static QueryRoot reentrantNowRoot(String function, ValueFactory values, boolean inner) {
+		var call = new TupleFunctionCall();
+		call.setURI(function);
+		call.addArg(new ValueConstant(values.createLiteral(inner)));
+		call.addArg(new FunctionCall("NOW"));
+		call.addResultVar(Var.of("observed"));
+		return new QueryRoot(call);
 	}
 
 	private void withProperty(String name, String value, Runnable action) {

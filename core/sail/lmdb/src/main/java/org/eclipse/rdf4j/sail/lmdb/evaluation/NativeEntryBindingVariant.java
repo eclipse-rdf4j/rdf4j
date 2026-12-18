@@ -152,12 +152,15 @@ final class EntryBindingCompatibilityPlan implements SlotPlan {
 
 	@Override
 	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
-		return arg.estimateWork(row, boundMask & ~restoredMask);
+		long inputMask = boundMask & ~restoredMask;
+		return arg.estimateWork(row, inputMask)
+				.plus(LmdbNativeWork.between(0D, 2D * slots.length)
+						.times(LmdbNativeCostVectors.rowBounds(arg, row, inputMask)));
 	}
 
 	@Override
 	public double estimateRows(RowState row, long boundMask) {
-		return arg.estimateRows(row, boundMask & ~restoredMask);
+		return LmdbNativeWork.rowsOut(arg, row, boundMask & ~restoredMask);
 	}
 }
 

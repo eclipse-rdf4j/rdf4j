@@ -531,7 +531,33 @@ final class DrainGuardPlan implements SlotPlan {
 
 	@Override
 	public double estimateRows(RowState row, long boundMask) {
-		return delegate.estimateRows(row, boundMask);
+		return LmdbNativeWork.rowsOut(delegate, row, boundMask);
+	}
+
+	record DrainCost(long mask, double opens, LmdbNativeWork.RowBounds bounds) {
+		LmdbNativeCostVector apply(LmdbNativeCostVector work) {
+			return LmdbNativeCostVectors.repeated(work, opens, bounds);
+		}
+	}
+
+	/** The drain is lazy and its AFTER_FIRST_ROW frame includes the delegate's first result. */
+	DrainCost drainCost(RowState row, long mask) {
+		double rows = LmdbNativeCostVectors.rows(delegate, row, mask);
+		LmdbNativeWork.RowBounds bounds = LmdbNativeCostVectors.rowBounds(delegate, row, mask);
+		return switch (trigger) {
+		case BEFORE_FIRST_PULL -> new DrainCost(mask, 1D, LmdbNativeWork.RowBounds.ONE);
+		case AFTER_FIRST_ROW -> new DrainCost(mask | delegate.producedMask(),
+				bounds.high() == 0D ? 0D : Double.isFinite(rows) ? Math.min(1D, Math.max(0D, rows)) : 1D,
+				new LmdbNativeWork.RowBounds(Math.min(1D, bounds.low()), Math.min(1D, bounds.high())));
+		case ON_EMPTY -> new DrainCost(mask, bounds.low() > 0D || rows > 0D ? 0D : 1D,
+				new LmdbNativeWork.RowBounds(bounds.high() == 0D ? 1D : 0D, bounds.low() > 0D ? 0D : 1D));
+		};
+	}
+
+	@Override
+	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
+		DrainCost cost = drainCost(row, boundMask);
+		return delegate.estimateWork(row, boundMask).plus(drained.estimateWork(row, cost.mask()).times(cost.bounds()));
 	}
 
 	@Override

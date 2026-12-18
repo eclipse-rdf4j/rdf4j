@@ -21,6 +21,21 @@ final class LmdbAdjacencyLookupContext implements AutoCloseable {
 	private long boundRawPredicate;
 	private long boundPredicateOrdinal;
 
+	private boolean directOutgoingGraph;
+	private boolean directIncomingGraph;
+
+	boolean directGraphProbe(boolean outgoing) {
+		return outgoing ? directOutgoingGraph : directIncomingGraph;
+	}
+
+	void rememberDirectGraphProbe(boolean outgoing) {
+		if (outgoing) {
+			directOutgoingGraph = true;
+		} else {
+			directIncomingGraph = true;
+		}
+	}
+
 	long memoizedPredicateOrdinal(Object owner, long rawPredicateId) {
 		if (boundPredicateOwner == owner && boundRawPredicate == rawPredicateId) {
 			return boundPredicateOrdinal;
@@ -49,5 +64,7 @@ final class LmdbAdjacencyLookupContext implements AutoCloseable {
 			cursor.close();
 		}
 		boundPredicateOwner = null;
+		directOutgoingGraph = false;
+		directIncomingGraph = false;
 	}
 }

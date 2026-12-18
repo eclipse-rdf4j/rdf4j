@@ -32,6 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
@@ -276,6 +277,12 @@ class LmdbProjectedCaptureLifetimeTest {
 
 		private ObservedStore(File directory, LmdbStoreConfig config) {
 			super(directory, config);
+		}
+
+		@Override
+		public ValueFactory getValueFactory() {
+			// Instrument only dictionary capture. Query expressions use the stock factory.
+			return SimpleValueFactory.getInstance();
 		}
 
 		@Override

@@ -56,7 +56,7 @@ final class NativeAggregateCostQuotes {
 	}
 
 	private record SnapshotRow(String strategy, NativePhysicalWorkQuote physical, NativePhysicalWorkQuote estimate,
-			String representation) {
+			String representation, boolean modeledWork) {
 	}
 
 	/** Already-computed quote data only; it retains no row, producer callback, source or ranking machinery. */
@@ -68,7 +68,8 @@ final class NativeAggregateCostQuotes {
 		void publish(TupleExpr target) {
 			StringBuilder json = new StringBuilder("[");
 			for (SnapshotRow row : rows) {
-				appendQuote(json, row.strategy(), row.physical(), row.estimate(), row.representation());
+				appendQuote(json, row.strategy(), row.physical(), row.estimate(), row.representation(),
+						row.modeledWork());
 			}
 			LmdbNativeExplain.setRuntimeMetric(target, METRIC, json.append(']').toString());
 		}
@@ -133,51 +134,77 @@ final class NativeAggregateCostQuotes {
 	}
 
 	<T> LmdbNativeStrategyProposal<T> attach(LmdbNativeStrategyProposal<T> proposal, String displayTag) {
+		if (unconditionalGlobalGroup()) {
+			proposal.markGlobalAggregateOutput();
+		}
+		if (fullConcat) {
+			proposal.markUnpricedSupplement();
+		}
 		NativePhysicalWorkQuote inferred = proposal.typedQuote();
 		NativePhysicalWorkQuote legacy = inferred == null ? proposal.directTimingQuote() : inferred;
+		NativeAggregatePhysicalPlan actual = proposal.aggregatePhysicalPlan();
+		if (proposal.costQuote() == null && actual != null && actual.retention() == null
+				&& actual.producer() instanceof NativeAggregateAlternative.Prepared
+				&& Double.isFinite(proposal.work.point())) {
+			// A prepared recipe's weighted traversal estimate is neither a minimum number of
+			// interpreted rows nor a ceiling on its storage work. Keep the known open separately.
+			var modeled = LmdbNativeCostVector.bounds(INTERPRETED_ROW, 0D, proposal.work.point(),
+					Double.POSITIVE_INFINITY);
+			proposal.withCostQuote(new LmdbNativeCostQuote(legacy.startup(), modeled, proposal.estRows, false, false));
+		}
 		// A producer can decline to certify the physical vector. In that case the proposal's existing
 		// execution-profile quote is still the fallback; the inferred row interval is only a last estimate.
 		if (proposal.costQuote() != null) {
 			legacy = new NativePhysicalWorkQuote(proposal.costQuote(), legacy.workEvidence());
 		}
-		NativeAggregatePhysicalPlan actual = proposal.aggregatePhysicalPlan();
 		proposal.observeAggregateOpening(NativeAggregateExecutionEvent.describe(owner, displayTag, actual));
 		// The placeholder's missing proof is supplied by the complete physical quote here. An existing
 		// missing proof such as an unquoted mapped origin still belongs to the recipe.
 		PhysicalQuote quoted = physicalQuote(proposal.tag, legacy, actual, inferred == null);
 		NativePhysicalWorkQuote physical = quoted == null ? null : quoted.estimate();
+		NativePhysicalWorkQuote partial = quoted == null ? null : quoted.partial();
+		if (partial != null) {
+			proposal.withPartialCostQuote(partial.quote());
+		}
 		if (quoted != null && quoted.coldAnchor() != null) {
 			proposal.withColdAnchor(quoted.coldAnchor());
 		}
-		NativePhysicalWorkQuote estimate = physical != null ? physical
-				: inferred != null || proposal.costQuote() != null ? legacy : null;
+		NativePhysicalWorkQuote estimate = partial != null ? partial
+				: physical != null ? physical
+						: inferred != null || proposal.costQuote() != null ? legacy : null;
 		String representation = physicalRepresentation(actual);
-		if (representation != null) {
-			if (estimate == null) {
-				estimate = proposal.directTimingQuote();
-			}
+		if (representation != null && estimate == null) {
+			estimate = proposal.directTimingQuote();
 		}
-		if (physical != null || representation != null) {
-			if (estimate.workEvidence().isComplete()) {
-				proposal.withPhysicalQuote(estimate);
-			} else {
-				proposal.withIncompletePhysicalWork(estimate, estimate.workEvidence().missingProof());
+		if (partial == null && (physical != null || representation != null)) {
+			if (!estimate.workEvidence().isComplete() && proposal.costQuote() != null
+					&& proposal.costQuote().hasExpectedWork()) {
+				// The aggregate extends the executable's profile with reduction and output work. This
+				// remains a model even when the input grain cannot certify a physical ceiling.
+				proposal.withCostQuote(estimate.quote());
 			}
+			proposal.withPhysicalQuote(estimate);
 		}
 		if (telemetry != null || snapshotRows != null) {
 			if (snapshotRows != null) {
-				snapshotRows.add(new SnapshotRow(displayTag, physical, estimate, representation));
+				snapshotRows.add(new SnapshotRow(displayTag, physical, estimate, representation,
+						proposal.hasModeledExecutionWork()));
 			}
 			if (telemetry != null) {
-				appendQuote(telemetry, displayTag, physical, estimate, representation);
+				appendQuote(telemetry, displayTag, physical, estimate, representation,
+						proposal.hasModeledExecutionWork());
 				LmdbNativeExplain.setRuntimeMetric(target, METRIC, telemetry.toString() + ']');
 			}
 		}
 		return proposal;
 	}
 
+	private boolean unconditionalGlobalGroup() {
+		return owner.groupSlots.length == 0 && owner.havingCondition == null;
+	}
+
 	private static void appendQuote(StringBuilder json, String strategy, NativePhysicalWorkQuote physical,
-			NativePhysicalWorkQuote estimate, String representation) {
+			NativePhysicalWorkQuote estimate, String representation, boolean modeledWork) {
 		if (json.length() > 1) {
 			json.append(',');
 		}
@@ -197,7 +224,7 @@ final class NativeAggregateCostQuotes {
 			vector(json, total);
 		}
 		json.append(",\"workEvidenceComplete\":")
-				.append(estimate != null && estimate.workEvidence().isComplete());
+				.append(estimate == null ? modeledWork : estimate.workEvidence().isComplete());
 		json.append(",\"partialEstimate\":");
 		if (estimate == null || estimate.workEvidence().isComplete()) {
 			json.append("null");
@@ -245,7 +272,15 @@ final class NativeAggregateCostQuotes {
 		return quote == null ? null : quote.estimate();
 	}
 
-	private record PhysicalQuote(NativePhysicalWorkQuote estimate, NativeAggregatePhysicalPlan.ColdAnchor coldAnchor) {
+	private record PhysicalQuote(NativePhysicalWorkQuote estimate, NativeAggregatePhysicalPlan.ColdAnchor coldAnchor,
+			NativePhysicalWorkQuote partial) {
+		PhysicalQuote(NativePhysicalWorkQuote estimate, NativeAggregatePhysicalPlan.ColdAnchor coldAnchor) {
+			this(estimate, coldAnchor, null);
+		}
+
+		static PhysicalQuote partial(LmdbNativeCostQuote quote, NativePhysicalWorkEvidence evidence) {
+			return new PhysicalQuote(null, null, new NativePhysicalWorkQuote(quote, evidence));
+		}
 	}
 
 	private PhysicalQuote physicalQuote(String strategy, NativePhysicalWorkQuote legacy,
@@ -280,21 +315,34 @@ final class NativeAggregateCostQuotes {
 		}
 		double rows = description.rows;
 		LmdbNativeCostVector.Builder total = LmdbNativeCostVector.builder().add(OPEN, 1D);
+		LmdbNativeCostVector.Builder startup = LmdbNativeCostVector.builder().add(OPEN, 1D);
 		description.addTo(total);
 		if (producerWork != null) {
 			total.add(producerWork.extra());
+			if (producerWork.coordinator() != null) {
+				// Worker partials and the coordinator reduce independently. Coordinator merges happen before
+				// result publication and cannot receive the producer's worker speedup.
+				total.add(producerWork.coordinator());
+				startup.add(producerWork.coordinator());
+			}
 		}
+		boolean partitionedEvents = actual != null
+				&& actual.producer() instanceof NativeAggregateKernelInput producer
+				&& producer.quotesPartitionedEventWork();
+		// Ordered workers emit row inputs. Membership, value reduction, event sorting and publication share
+		// one coordinator store and must remain serial when the producer receives a worker speedup.
+		LmdbNativeCostVector.Builder reducer = partitionedEvents ? LmdbNativeCostVector.builder() : total;
 		double minimum = dependency ? description.lowRows > 0D ? 1D : 0D : description.lowRows;
 		if (dependency) {
 			// Cardinality of repeated dependency tuples is unknown before opening. Retain an explicit interval;
 			// prefix availability proves absence of sorting, not any particular compression ratio.
-			total.add(INTERPRETED_ROW, minimum, multiply(rows, domain.recipes.length),
+			reducer.add(INTERPRETED_ROW, minimum, multiply(rows, domain.recipes.length),
 					LmdbNativeCostVector.upperMultiply(description.highRows, domain.recipes.length));
 			// Domain reuse executes each recipe at most once per distinct dependency tuple. The number of tuples
 			// is estimated by input rows; it may be lower and cannot exceed their proven upper bound.
-			total.add(LmdbNativeCostVectors.repeated(NativeScalarCosts.additionalCopies(domain.recipes), rows,
+			reducer.add(LmdbNativeCostVectors.repeated(NativeScalarCosts.additionalCopies(domain.recipes), rows,
 					new LmdbNativeWork.RowBounds(0D, description.highRows)));
-			total.add(DECODED_ROW, 0D, multiply(rows, domain.dependencies.length),
+			reducer.add(DECODED_ROW, 0D, multiply(rows, domain.dependencies.length),
 					LmdbNativeCostVector.upperMultiply(description.highRows, domain.dependencies.length));
 			if (!projectedDomain) {
 				double comparisons = sortComparisons(rows);
@@ -304,7 +352,7 @@ final class NativeAggregateCostQuotes {
 						Math.ceil(LmdbNativeCostVector.upperMultiply(description.highRows, recordBytes) / arenaBytes));
 				// Two bounded sorts restore exact membership and encounter order. External runs add merge passes.
 				double mergePasses = Math.ceil(Math.log(runs) / Math.log(2D));
-				total.add(SORT_N_LOG2_N, 0D, multiply(2D, comparisons),
+				reducer.add(SORT_N_LOG2_N, 0D, multiply(2D, comparisons),
 						LmdbNativeCostVector.upperMultiply(2D + mergePasses, maximumComparisons));
 			}
 		}
@@ -322,7 +370,7 @@ final class NativeAggregateCostQuotes {
 			int recordsPerInput = owner.aggregates.length + 1;
 			if (partialWidth > 0) {
 				// The compact stream owns the group markers and additive lanes. Only the other lanes need events.
-				addCompactPartialWork(total, description, partialWidth, false);
+				addCompactPartialWork(reducer, description, partialWidth, false);
 				recordsPerInput = 0;
 				for (AggregateSpec aggregate : owner.aggregates) {
 					if (aggregate.reducer.additiveLongs() == 0) {
@@ -352,12 +400,12 @@ final class NativeAggregateCostQuotes {
 			// Membership and encounter sorting precede the at-most-one-row-per-group output sort. Spill merge
 			// passes extend the ceiling; expected charges the conservative all-eligible, all-distinct row case.
 			double expected = add(multiply(2D, maximumSort), sortComparisons(rows));
-			total.add(SORT_N_LOG2_N, 0D, expected,
+			reducer.add(SORT_N_LOG2_N, 0D, expected,
 					LmdbNativeCostVector.upperMultiply(1D + passes,
 							LmdbNativeCostVector.upperAdd(LmdbNativeCostVector.upperMultiply(2D, maximumSortHigh),
 									upperSortComparisons(description.highRows))));
 		} else if (compact) {
-			addCompactPartialWork(total, description,
+			addCompactPartialWork(reducer, description,
 					NativeTypedGroupStore.compactWidth(owner.groupSlots.length, owner.aggregates), true);
 		} else if (retainedGroups && !streaming
 				&& (actual == null || actual.retention() != NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE)) {
@@ -376,12 +424,12 @@ final class NativeAggregateCostQuotes {
 			// Group/distinct membership can spill under the same query ledger. Do not claim a spill in the fitted
 			// resident case; retain an external-merge ceiling when cardinality or shared pressure is uncertain.
 			double passes = Math.ceil(Math.log(maximumRuns) / Math.log(2D));
-			total.add(SORT_N_LOG2_N, 0D, runs > 1D ? comparisons : 0D,
+			reducer.add(SORT_N_LOG2_N, 0D, runs > 1D ? comparisons : 0D,
 					LmdbNativeCostVector.upperMultiply(1D + passes, maximumComparisons));
 		}
-		total.add(GROUP_UPDATE, minimum, rows, description.highRows);
+		reducer.add(GROUP_UPDATE, minimum, rows, description.highRows);
 		if (distinctChannels != 0) {
-			total.add(DISTINCT_UPDATE, 0D, multiply(rows, distinctChannels),
+			reducer.add(DISTINCT_UPDATE, 0D, multiply(rows, distinctChannels),
 					LmdbNativeCostVector.upperMultiply(description.highRows, distinctChannels));
 		}
 		long valueReads = 0L;
@@ -394,14 +442,21 @@ final class NativeAggregateCostQuotes {
 				}
 			}
 		}
-		total.add(DECODED_ROW, 0D, multiply(rows, valueReads),
+		reducer.add(DECODED_ROW, 0D, multiply(rows, valueReads),
 				LmdbNativeCostVector.upperMultiply(description.highRows, valueReads));
-		// Output adapters are real work even when the number of groups is not known. The all-distinct input is
-		// a conservative estimate/ceiling, not an exact group count or a measured output counter.
+		// Output adapters operate once per group. Reuse the merge estimate's available key domains instead of
+		// charging an adapter for every input row. Sampled domains change expectation only; the all-distinct
+		// physical input remains the conservative ceiling, not an exact measured group count.
 		double outputHigh = owner.groupSlots.length == 0 ? 1D : description.highRows;
-		double outputExpected = owner.groupSlots.length == 0 ? 1D : Math.min(rows, outputHigh);
-		double outputLow = owner.groupSlots.length == 0 && owner.havingCondition == null ? 1D : 0D;
-		total.add(OUTPUT_MATERIALIZATION, outputLow, outputExpected, outputHigh);
+		double outputExpected = LmdbNativeStaticPrior.ParallelShape.groupRows(owner.arg, row, row.boundMask(),
+				owner.groupSlots, Math.min(rows, outputHigh));
+		double outputLow = unconditionalGlobalGroup() ? 1D : 0D;
+		reducer.add(OUTPUT_MATERIALIZATION, outputLow, outputExpected, outputHigh);
+		if (partitionedEvents) {
+			LmdbNativeCostVector coordinator = reducer.build();
+			total.add(coordinator);
+			startup.add(coordinator);
+		}
 		LmdbNativeCostVector operations = total.build();
 		NativePhysicalWorkEvidence evidence = description.workEvidence();
 		// Child/source-owned feature totals cannot stand in for a combined total once this reducer adds work.
@@ -428,9 +483,14 @@ final class NativeAggregateCostQuotes {
 			evidence = evidence
 					.withMissingProof("FULL GROUP_CONCAT additional text materialization/copy work is unproved");
 		}
-		NativePhysicalWorkQuote estimate = NativePhysicalWorkQuote.of(
-				LmdbNativeCostVector.builder().add(OPEN, 1D).build(),
-				operations, outputExpected, evidence);
+		CardinalityEstimate cardinality = CardinalityEstimate.modeled(outputLow, outputExpected, outputHigh);
+		PhysicalWorkEstimate work = new PhysicalWorkEstimate(startup.build(), operations, cardinality, evidence);
+		NativePhysicalWorkQuote estimate = work.finiteQuote();
+		if (estimate == null) {
+			LmdbNativeCostQuote partial = work.planningQuote();
+			return PhysicalQuote.partial(outputHigh == 0D ? partial.withProvenEmptyOutput() : partial,
+					evidence.withMissingProof("the selected work has missing expected quantities"));
+		}
 		if (outputHigh == 0D) {
 			// A grouped reducer cannot emit a key when its input is proved empty. Unlike an estimated zero,
 			// this is a physical output proof that survives the conversion into the selector quote.
@@ -532,9 +592,8 @@ final class NativeAggregateCostQuotes {
 			Input child = describe(filter.arg, row, boundMask);
 			if (child != null) {
 				NativeScalarCosts.ScalarWork scalar = filter.filter.scalarWork();
-				LmdbNativeCostVector perInput = scalar == null
-						? LmdbNativeCostVector.bounds(INTERPRETED_ROW, 1D, 1D, LmdbNativeCostQuote.UNBOUNDED_COUNT)
-						: scalar.features();
+				LmdbNativeCostVector perInput = LmdbNativeCostVector.point(INTERPRETED_ROW, 1D)
+						.plus(NativeScalarCosts.additionalFilter(filter.filter));
 				LmdbNativeCostVector filterWork = LmdbNativeCostVectors.repeated(perInput, child.rows,
 						new LmdbNativeWork.RowBounds(child.lowRows, child.highRows));
 				NativePhysicalWorkEvidence inherited = withoutOwnedTotals(child.workEvidence,
@@ -563,6 +622,7 @@ final class NativeAggregateCostQuotes {
 		// Retain its partial vector without claiming a complete physical-work proof.
 		if (plan instanceof JoinPlan || plan instanceof MultiJoinPlan || plan instanceof UnionPlan
 				|| plan instanceof FilterPlan || plan instanceof LeftJoinPlan || plan instanceof MinusPlan
+				|| plan instanceof OptionalConditionCheckPlan
 				|| plan instanceof LateralPlan || plan instanceof RowDistinctPlan
 				|| plan instanceof MergeOrderedJoinPlan
 				|| plan instanceof NativeAliasJoinPlan
@@ -735,10 +795,11 @@ final class NativeAggregateCostQuotes {
 				out.append(',');
 			}
 			string(out, feature.name());
+			double expected = vector.expected(feature);
 			out.append(":{\"low\":")
 					.append(vector.low(feature))
 					.append(",\"expected\":")
-					.append(vector.expected(feature))
+					.append(Double.isFinite(expected) ? Double.toString(expected) : "null")
 					.append(",\"high\":")
 					.append(Double.isFinite(vector.high(feature)) ? Double.toString(vector.high(feature)) : "null")
 					.append('}');

@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVectors.BranchRole;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVectors.TailMemo;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
 import org.junit.jupiter.api.Test;
 
@@ -155,14 +156,66 @@ class LmdbNativeFactorizedQuoteTest {
 
 	private static LmdbNativeCostVectors.TailBranch tail(BranchRole role, int scanOnceSlot, int valueSpecs,
 			int distinctSpecs) {
-		return new LmdbNativeCostVectors.TailBranch(role, scanOnceSlot, valueSpecs, distinctSpecs);
+		return new LmdbNativeCostVectors.TailBranch(role, scanOnceSlot, valueSpecs, distinctSpecs,
+				new NativeBooleanFilter[0], new int[0], TailMemo.BRANCH_RESULT);
 	}
 
 	private static LmdbNativeCostVector tailQuote(StatsSource source, SlotPlan branch,
 			LmdbNativeCostVectors.TailBranch consumer, int rowSpecs) {
 		SlotPlan[] order = { star(P1, A, 9_000D), branch };
-		return LmdbNativeCostVectors.factorizedTail(order, 1, new LmdbNativeCostVectors.TailBranch[] { consumer },
-				rowSpecs, false, 27_000D, row(source), 0L);
+		return LmdbNativeCostVectors.factorizedTail(new MultiJoinPlan.OrderedPlan(order, new int[0]),
+				new MaskedFilter[0], new NativeBooleanFilter[0], new LmdbNativeCostVectors.TailBranch[] { consumer },
+				rowSpecs, false, 27_000D, row(source), 1);
+	}
+
+	@Test
+	void aTailOpensOneRawCursorForEachUncachedKey() {
+		LmdbNativeCostVector quote = tailQuote(stats(), star(P2, B, 9_000D), tail(BranchRole.COUNT, -1, 0, 0), 1);
+		assertThat(quote.expected(Feature.BRANCH_OPEN)).isEqualTo(3_000D);
+		assertThat(quote.high(Feature.BRANCH_OPEN)).isGreaterThanOrEqualTo(9_000D);
+	}
+
+	@Test
+	void coveredTailPricesDirectoryProbesAndKeepsTheCursorFallbackCeiling() {
+		StatsSource source = stats().adjacencyServed(true);
+		PatternPlan branch = star(P2, B, 9_000D);
+		for (BranchRole role : new BranchRole[] { BranchRole.COUNT, BranchRole.EXISTS }) {
+			LmdbNativeCostVector quote = tailQuote(source, branch, tail(role, role == BranchRole.COUNT ? S : -1, 0, 0),
+					1);
+			assertThat(quote.expected(Feature.BRANCH_OPEN)).isZero();
+			assertThat(quote.expected(Feature.SCANNED_ROW)).isEqualTo(prefix().expected(Feature.SCANNED_ROW));
+			assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(prefix().expected(Feature.INDEX_SEEK));
+			assertThat(quote.expected(Feature.HASH_PROBE)).isEqualTo(9_000D);
+			assertThat(quote.high(Feature.BRANCH_OPEN)).isGreaterThanOrEqualTo(9_000D);
+		}
+		assertThat(tailQuote(source, branch, tail(BranchRole.ENUM, -1, 0, 1), 0)
+				.expected(Feature.BRANCH_OPEN)).isPositive();
+	}
+
+	@Test
+	void groupedPairsCannotMemoizeDistinctValuesFromAnotherBranchSlot() {
+		RowState row = row(stats());
+		PatternPlan graphEdge = new PatternPlan(Term.slot(S), Term.constant(P2), Term.slot(B), Term.slot(3),
+				ContextConstraint.UNRESTRICTED, true, null, "", null, 9_000D, coveringProfile(100_000L));
+		MultiJoinPlan join = new MultiJoinPlan(new SlotPlan[] { star(P1, A, 9_000D), graphEdge }, new MaskedFilter[0]);
+		MultiJoinPlan.OrderedPlan order = join.deriveExplicit(0L, join.children);
+		try {
+			for (int distinct : new int[] { B, 3 }) {
+				AggregateSpec[] specs = { AggregateSpec.slot("n", distinct, true, AggKind.COUNT) };
+				FactorizedTail tail = FactorizedTail.probe(order, join.filters, 0L, new int[] { B }, specs);
+				assertThat(tail).isNotNull();
+				try {
+					assertThat(tail.groupedMemoEnabled).isEqualTo(distinct == B);
+					LmdbNativeCostVector quote = new FactorizedTail.Selection(order, tail)
+							.tailWork(join.filters, row, true, 27_000D, 1);
+					assertThat(quote.expected(Feature.BRANCH_OPEN)).isEqualTo(distinct == B ? 3_000D : 9_000D);
+				} finally {
+					tail.discardUnopenedProbe();
+				}
+			}
+		} finally {
+			row.memoryScope.close();
+		}
 	}
 
 	@Test
@@ -189,6 +242,43 @@ class LmdbNativeFactorizedQuoteTest {
 	}
 
 	@Test
+	void aSkewedWorkerMayAttemptASweepBelowTheAverageThreshold() {
+		// 9,000 probes over ten workers are below the combined floor. A single worker can still cross it.
+		LmdbNativeCostVector quote = countWithSweep(star(P1, A, 9_000D), 10);
+		assertThat(quote.expected(Feature.BRANCH_OPEN)).isEqualTo(9_000D);
+		assertThat(quote.high(Feature.BRANCH_OPEN)).isEqualTo(100_000D + 10D);
+	}
+
+	@Test
+	void anOpaquePrefixCannotBoundBranchCursorOpens() {
+		SlotPlan prefix = new SlotPlan() {
+			@Override
+			public RowCursor open(RowState row) {
+				throw new UnsupportedOperationException();
+			}
+
+			@Override
+			public long producedMask() {
+				return 1L << S;
+			}
+		};
+		assertThat(countWithSweep(prefix, 1).high(Feature.BRANCH_OPEN)).isEqualTo(LmdbNativeCostQuote.UNBOUNDED_COUNT);
+	}
+
+	private static LmdbNativeCostVector countWithSweep(SlotPlan prefix, int workers) {
+		SlotPlan[] order = { prefix, star(P2, B, 9_000D) };
+		RowState row = row(stats());
+		try {
+			return LmdbNativeCostVectors.factorizedTail(new MultiJoinPlan.OrderedPlan(order, new int[0]),
+					new MaskedFilter[0], new NativeBooleanFilter[0],
+					new LmdbNativeCostVectors.TailBranch[] { tail(BranchRole.COUNT, S, 0, 0) },
+					1, false, 1D, row, workers);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
 	void scanOnceCapsTheSeeksWhenTheBranchPlaneIsCheaperThanProbing() {
 		LmdbNativeCostVector memo = tailQuote(stats(), star(P2, B, 9_000D), tail(BranchRole.COUNT, -1, 0, 0), 1);
 		LmdbNativeCostVector quote = tailQuote(stats(), star(P2, B, 9_000D), tail(BranchRole.COUNT, S, 0, 0), 1);
@@ -196,6 +286,7 @@ class LmdbNativeFactorizedQuoteTest {
 		// is swept once instead of probing the remaining keys
 		assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(
 				prefix().expected(Feature.INDEX_SEEK) + 1_024D * probe().expected(Feature.INDEX_SEEK) + 1D);
+		assertThat(quote.expected(Feature.BRANCH_OPEN)).isEqualTo(1_025D);
 		assertThat(quote.expected(Feature.SCANNED_ROW)).isEqualTo(prefix().expected(Feature.SCANNED_ROW)
 				+ 1_024D * probe().expected(Feature.SCANNED_ROW) + 9_000D);
 		// the admission may still refuse: the memo form stays the ceiling

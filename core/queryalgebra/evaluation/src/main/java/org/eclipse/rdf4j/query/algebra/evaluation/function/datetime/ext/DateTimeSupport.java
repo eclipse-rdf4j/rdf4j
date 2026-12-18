@@ -185,10 +185,10 @@ public final class DateTimeSupport {
 					int oh = c.digits(2);
 					c.expect(':');
 					int om = c.digits(2);
-					if (oh > 14 || om > 59 || (oh == 14 && om != 0)) {
+					int seconds = (oh * 60 + om) * 60;
+					if (om > 59 || !isXsdOffset(seconds)) {
 						return null;
 					}
-					int seconds = (oh * 60 + om) * 60;
 					offset = ZoneOffset.ofTotalSeconds(z == '-' ? -seconds : seconds);
 				} else {
 					return null;
@@ -208,6 +208,10 @@ public final class DateTimeSupport {
 		} catch (DateTimeException | NumberFormatException | IndexOutOfBoundsException e) {
 			return null;
 		}
+	}
+
+	private static boolean isXsdOffset(int seconds) {
+		return Math.abs(seconds) <= 14 * 60 * 60 && seconds % 60 == 0;
 	}
 
 	private static final class Cursor {
@@ -291,11 +295,10 @@ public final class DateTimeSupport {
 			}
 		}
 		if (t.offset != null) {
-			if (t.offset.getTotalSeconds() == 0) {
-				sb.append('Z');
-			} else {
-				sb.append(t.offset.getId());
+			if (!isXsdOffset(t.offset.getTotalSeconds())) {
+				throw new ValueExprEvaluationException("Time zone offset cannot be represented in XSD: " + t.offset);
 			}
+			sb.append(t.offset.getId());
 		}
 		return sb.toString();
 	}
@@ -370,9 +373,12 @@ public final class DateTimeSupport {
 	/** Seconds since the epoch of the value (UTC assumed when no timezone), with nanosecond precision. */
 	static BigDecimal epochSeconds(Temporal t) {
 		Instant instant = t.toInstant();
-		return BigDecimal.valueOf(instant.getEpochSecond())
-				.add(BigDecimal.valueOf(instant.getNano(), 9))
-				.stripTrailingZeros();
+		BigDecimal seconds = BigDecimal.valueOf(instant.getEpochSecond());
+		int nanos = instant.getNano();
+		if (nanos != 0) {
+			seconds = seconds.add(BigDecimal.valueOf(nanos, 9));
+		}
+		return seconds.stripTrailingZeros();
 	}
 
 	static Literal decimalLiteral(ValueFactory vf, BigDecimal value) {
