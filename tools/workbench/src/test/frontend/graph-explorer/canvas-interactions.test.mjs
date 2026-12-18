@@ -465,3 +465,29 @@ test("a community hover survives graph updates before and after the pointer move
     view.dispose();
   }
 });
+
+test("a node moving under a stationary pointer suppresses community hover until it moves away", () => {
+  const { view, props, paint, overlay } = makeView(communityGraph(), {
+    showCommunities: true, transform: { x: 200, y: 150, k: 0.15 },
+  });
+  const moveHub = x => {
+    const nodes = props.graph.nodes.map(node => node.id === "n8" ? { ...node, x } : node);
+    props.graph = { ...props.graph, nodes, revision: props.graph.revision + 1 };
+    props.expansionRevision = props.graph.revision; // Apply the positions in one frame.
+    view.update();
+    paint();
+  };
+  try {
+    paint();
+    view.moveAt(mouse(845, 150));
+    paint();
+    assert.equal(overlay.dataset.pointedCommunity, "Node 8");
+    moveHub(4300);
+    assert.deepEqual(view.screenPoint("n8"), { x: 845, y: 150 });
+    assert.equal(overlay.dataset.pointedCommunity, "");
+    moveHub(4000);
+    assert.equal(overlay.dataset.pointedCommunity, "Node 8");
+  } finally {
+    view.dispose();
+  }
+});

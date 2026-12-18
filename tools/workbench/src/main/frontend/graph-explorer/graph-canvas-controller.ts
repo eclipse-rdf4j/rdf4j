@@ -765,7 +765,9 @@ export class CanvasGraph {
         ? origin[2 * i + axis] + (positions[2 * i + axis] - origin[2 * i + axis]) * t : positions[2 * i + axis];
       regions = this.communities ? communityRegions(this.communities, at(0), at(1)) : [];
       this.regions = origin ? null : regions;
-      this.hoverRegion = this.regionAtPointer(regions);
+      // A graph update can move a node under the pointer without a pointer event.
+      this.hoverRegion = this.communityPointer && this.hit(this.communityPointer) >= 0
+        ? -1 : this.regionAtPointer(regions);
     }
     const regionNames: string[] = [];
     ctx.font = "600 13px system-ui";
