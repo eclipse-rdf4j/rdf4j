@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -178,19 +179,13 @@ final class NativeLexicalOpsTest {
 				long id = ids[i];
 				var row = probe.reader(id);
 				byte[] utf8 = label.getBytes(StandardCharsets.UTF_8);
-				// An optional second length byte and a five-byte positive quad multiplicity.
-				int header = utf8.length < 128 ? 6 : 7;
-				byte[] page = new byte[header + utf8.length];
-				page[0] = (byte) (utf8.length < 128 ? utf8.length : 128 | utf8.length & 127);
-				if (header == 7) {
-					page[1] = (byte) (utf8.length >>> 7);
-				}
-				for (int j = header - 5; j < header - 1; j++) {
-					page[j] = -1;
-				}
-				page[header - 1] = 7;
+				// An uncompressed row with the largest positive five-byte multiplicity.
+				var encoded = new ByteArrayOutputStream();
+				writeUnsigned(encoded, utf8.length << 2 | 1);
+				writeUnsigned(encoded, Integer.MAX_VALUE);
+				encoded.writeBytes(utf8);
+				byte[] page = encoded.toByteArray();
 				long weight = Integer.MAX_VALUE;
-				System.arraycopy(utf8, 0, page, header, utf8.length);
 				int length = label.codePointCount(0, label.length());
 				assertEquals(length, codec.lexical(row, 0, id, false, NativeLexicalOps.LENGTH));
 				assertEquals(length,
@@ -221,6 +216,27 @@ final class NativeLexicalOpsTest {
 				}
 			}
 		}
+	}
+
+	private static void writeUnsigned(ByteArrayOutputStream encoded, int value) {
+		while (value >= 128) {
+			encoded.write(value | 128);
+			value >>>= 7;
+		}
+		encoded.write(value);
+	}
+
+	@Test
+	void compressedPageCarriesSplitScalarsAndWeightsAcrossRows() {
+		// a🌲z, a🌳z (weight 257), a🌳#, empty, z. The first prefix ends inside a four-byte scalar.
+		byte[] page = { 24, 'a', (byte) 0xf0, (byte) 0x9f, (byte) 0x8c, (byte) 0xb2, 'z',
+				11, 4, (byte) 0x81, 2, (byte) 0xb3, 'z', 6, 5, '#', 0, 4, 'z' };
+		assertEquals(258, NativeLexicalOps.contains("a🌳").pageReducer().applyAsLong(page));
+		assertEquals(259, NativeLexicalOps.ends("z").pageReducer().applyAsLong(page));
+		assertEquals(258, NativeLexicalOps.regex("a.z").pageReducer().applyAsLong(page));
+		assertEquals(516, NativeLexicalOps.before("z").pageReducer().applyAsLong(page));
+		assertEquals(258, NativeLexicalOps.after("🌳").pageReducer().applyAsLong(page));
+		assertEquals(261, NativeLexicalOps.contains("").pageReducer().applyAsLong(page));
 	}
 
 	@ParameterizedTest

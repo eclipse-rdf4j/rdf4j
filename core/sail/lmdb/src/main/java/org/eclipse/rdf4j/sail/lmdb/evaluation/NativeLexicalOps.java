@@ -189,6 +189,7 @@ final class NativeLexicalOps {
 	final class PageReducer implements ToLongFunction<byte[]> {
 		private final byte[] bytes;
 		private final int dot;
+		private final byte[] label = new byte[4096];
 		private long[] output;
 
 		private PageReducer(byte[] bytes, int dot) {
@@ -207,37 +208,61 @@ final class NativeLexicalOps {
 
 		@Override
 		public long applyAsLong(byte[] data) {
-			return reduce(data, bytes, dot, output);
+			return reduce(data, bytes, dot, output, label);
 		}
 	}
 
-	private long reduce(byte[] data, byte[] bytes, int dot, long[] output) {
+	private long reduce(byte[] data, byte[] bytes, int dot, long[] output, byte[] label) {
 		int row = 0;
 		long sum = 0;
-		int nextCheck = 0;
+		int untilCheck = 0;
+		int previous = 0;
 		for (int at = 0; at < data.length;) {
-			if (at >= nextCheck) {
+			if (untilCheck <= 0) {
 				NativeCancellationToken.checkpoint();
-				nextCheck = at + LmdbNativeStringMatcher.CHUNK_BYTES;
+				untilCheck = LmdbNativeStringMatcher.CHUNK_BYTES;
 			}
-			int size = data[at++] & 255;
-			for (int shift = 7; size >= 1 << shift && shift < 31; shift += 7) {
-				size = (size ^ (1 << shift)) | (data[at++] & 255) << shift;
+			// LmdbLexicalRuns encodes the suffix length followed by optional prefix and weight fields.
+			int header = data[at++] & 255;
+			for (int shift = 7; header >= 1 << shift; shift += 7) {
+				header = (header ^ (1 << shift)) | (data[at++] & 255) << shift;
 			}
-			int weight = data[at++] & 255;
-			for (int shift = 7; weight >= 1 << shift && shift < 31; shift += 7) {
-				weight = (weight ^ (1 << shift)) | (data[at++] & 255) << shift;
+			int size = header >>> 2;
+			int prefix = (header & 2) == 0 ? 0 : data[at++] & 255;
+			int weight = 1;
+			if ((header & 1) != 0) {
+				weight = data[at++] & 255;
+				for (int shift = 7; shift < 31 && weight >= 1 << shift; shift += 7) {
+					weight = (weight ^ (1 << shift)) | (data[at++] & 255) << shift;
+				}
 			}
-			int end = at + size;
+			byte[] text = data;
+			int start = at;
+			at += size;
+			if (prefix == 0) {
+				previous = start;
+			} else {
+				if (previous >= 0) {
+					System.arraycopy(data, previous, label, 0, prefix);
+				}
+				System.arraycopy(data, start, label, prefix, size);
+				previous = -1;
+				text = label;
+				start = 0;
+				size += prefix;
+			}
+			// Bound cancellation by expanded work even for repeated labels and empty strings.
+			untilCheck -= size + 1;
+			int end = start + size;
 			int contribution;
 			if (kind == Kind.ENDS) {
-				contribution = size >= bytes.length && Arrays.equals(data, end - bytes.length, end,
+				contribution = size >= bytes.length && Arrays.equals(text, end - bytes.length, end,
 						bytes, 0, bytes.length) ? 1 : 0;
 			} else {
-				int match = first(data, at, end, bytes, dot);
+				int match = first(text, start, end, bytes, dot);
 				contribution = match < 0 ? 0 : switch (kind) {
-				case BEFORE -> points(data, at, match);
-				case AFTER -> points(data, match + bytes.length, end);
+				case BEFORE -> points(text, start, match);
+				case AFTER -> points(text, match + bytes.length, end);
 				default -> 1;
 				};
 			}
@@ -247,7 +272,6 @@ final class NativeLexicalOps {
 				output[row++] = weighted;
 			}
 			sum += weighted;
-			at = end;
 		}
 		return sum;
 	}

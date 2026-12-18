@@ -19,6 +19,8 @@ import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
 
 /** Validated UTF-8 runs for one physical incoming page. Only complete pages are published. */
 final class LmdbLexicalRuns {
+	// Includes a provisional admission link while parallel builders are still active.
+	private static final int PAGE_OVERHEAD = 224;
 	final byte[] data;
 	final LmdbAdjacencySharedCharge charge;
 
@@ -30,26 +32,73 @@ final class LmdbLexicalRuns {
 	// A store's adjacency budget can be much larger than the JVM heap. Keep both the initial
 	// admission and each subsequent allocation sensitive to the smaller of the two.
 	static final class Budget {
+		static final int DIRECTORY_BYTES = 640;
 		private final LmdbAdjacencyMemoryAccount account;
-		private volatile long remaining;
+		private final long limit;
+		private long remaining;
+		// Only the build retains these links. Neither published pages nor shared folds refer to a fragment.
+		private final Candidate[] buckets = new Candidate[32];
+		private final long[] bytesByBucket = new long[buckets.length];
+		private int worst;
+
+		private record Candidate(LmdbLexicalRuns[] pages, int page, Candidate next) {
+		}
 
 		Budget(LmdbAdjacencyMemoryAccount account) {
 			this.account = account;
 			Runtime vm = Runtime.getRuntime();
 			long heap = vm.maxMemory() - vm.totalMemory() + vm.freeMemory();
-			remaining = Math.min(heap, account.availableBytes()) / 32;
+			limit = Math.min(heap, account.availableBytes()) / 32;
+			remaining = limit;
 		}
 
-		private synchronized Charge reserve(int length) {
-			long bytes = 192L + length;
-			if (bytes > remaining || !LmdbAdjacencyMemoryAccount.fitsHeap(bytes * 4)) {
+		// Rank by charged bytes per dictionary lookup avoided. Require at least a twofold improvement
+		// before displacing an earlier page, so similar pages never churn as workers finish out of order.
+		private synchronized Charge reserve(long bytes, int bucket) {
+			if (bytes > limit || !LmdbAdjacencyMemoryAccount.fitsHeap(bytes * 4)) {
 				return null;
 			}
-			var charge = account.tryChargeKeepingHeadroom(MemoryKind.JAVA_METADATA, bytes, bytes * 8);
-			if (charge != null) {
-				remaining -= bytes;
+			if (bytes > remaining) {
+				long available = remaining;
+				for (int i = worst; i > bucket + 1 && available < bytes; i--) {
+					available += bytesByBucket[i];
+				}
+				if (available < bytes) {
+					return null;
+				}
 			}
+			// A refusal must not evict already admitted pages. Copy only after reclaiming their space.
+			var charge = account.tryChargeKeepingHeadroom(MemoryKind.JAVA_METADATA, bytes, bytes * 8);
+			if (charge == null) {
+				return null;
+			}
+			while (remaining < bytes) {
+				var candidate = buckets[worst];
+				var old = candidate.pages[candidate.page];
+				candidate.pages[candidate.page] = null;
+				long released = PAGE_OVERHEAD + (long) old.data.length;
+				old.charge.close();
+				remaining += released;
+				bytesByBucket[worst] -= released;
+				buckets[worst] = candidate.next;
+				while (worst > 0 && buckets[worst] == null) {
+					worst--;
+				}
+			}
+			remaining -= bytes;
 			return charge;
+		}
+
+		private synchronized void publish(LmdbLexicalRuns[] pages, int page, LmdbLexicalRuns runs, int bucket) {
+			buckets[bucket] = new Candidate(pages, page, buckets[bucket]);
+			pages[page] = runs;
+			bytesByBucket[bucket] += PAGE_OVERHEAD + (long) runs.data.length;
+			worst = Math.max(worst, bucket);
+		}
+
+		void releaseCandidates() {
+			// The coordinator has joined every worker. The fragments now own all remaining pages.
+			Arrays.fill(buckets, null);
 		}
 	}
 
@@ -59,8 +108,11 @@ final class LmdbLexicalRuns {
 		private Charge workspace;
 		private byte[] data;
 		private int used;
-		private boolean dictionary;
-		private long pageBudget;
+		private int dictionary;
+		private byte[] previous;
+		private int previousAt;
+		private int previousLength;
+		private final byte[] prefix = new byte[255];
 
 		Builder(Budget budget) {
 			this.budget = budget;
@@ -68,36 +120,65 @@ final class LmdbLexicalRuns {
 		}
 
 		void reset() {
-			pageBudget = budget.remaining - 192;
-			used = pageBudget > 0 ? 0 : -1;
-			dictionary = false;
+			used = budget.limit > PAGE_OVERHEAD ? 0 : -1;
+			dictionary = previousLength = previousAt = 0;
+			previous = null;
 		}
 
 		void decline() {
 			used = -1;
 		}
 
-		// Each entry is an unsigned LEB128 byte length and quad weight followed by the label bytes.
+		// PageReducer reads a LEB128 suffix length with two low flags, then the optional prefix byte,
+		// optional LEB128 quad weight and suffix bytes. A prefix can split a UTF-8 scalar.
 		void append(long address, int size, ValueStoreRecordVisitor.Record record, long packed, long weight) {
-			if (used < 0 || weight <= 0 || weight > Integer.MAX_VALUE || (long) used + size > pageBudget
+			if (used < 0 || weight <= 0 || weight > Integer.MAX_VALUE
+					|| (long) used + size - Math.min(previousLength, size) + PAGE_OVERHEAD > budget.limit
 					|| !ensureCapacity((long) used + size + 10)) {
 				decline();
 				return;
 			}
-			write(size);
-			write((int) weight);
+			int start = used;
+			write(size << 2 | (weight == 1 ? 0 : 1));
+			if (weight != 1) {
+				write((int) weight);
+			}
+			int label = used;
 			if (address != 0) {
 				LmdbUtil.copyMemoryToByteArray(address, data, used, size);
-				dictionary = true;
+				dictionary++;
 			} else if (record != null) {
 				record.copyLexical(0, data, used, size);
-				dictionary = true;
+				dictionary++;
 			} else {
 				for (int i = 0; i < size; i++) {
 					data[used + i] = (byte) (packed >>> ((size - i) * 8));
 				}
 			}
-			used += size;
+			// Keep long labels contiguous. A compressed row must fit the reducer's bounded scratch.
+			int n = size <= 4096 ? Math.min(previousLength, size) : 0;
+			if (n >= 3) {
+				int different = Arrays.mismatch(previous, previousAt, previousAt + n, data, label, label + n);
+				n = different < 0 ? n : different;
+			}
+			previousLength = Math.min(prefix.length, size);
+			if (n >= 3) {
+				System.arraycopy(data, label, prefix, 0, previousLength);
+				previous = prefix;
+				previousAt = 0;
+				used = start;
+				write((size - n) << 2 | (weight == 1 ? 2 : 3));
+				data[used++] = (byte) n;
+				if (weight != 1) {
+					write((int) weight);
+				}
+				System.arraycopy(data, label + n, data, used, size - n);
+				used += size - n;
+			} else {
+				previous = data;
+				previousAt = label;
+				used += size;
+			}
 		}
 
 		private void write(int value) {
@@ -116,12 +197,16 @@ final class LmdbLexicalRuns {
 			if (capacity > Integer.MAX_VALUE - 8 || !LmdbAdjacencyMemoryAccount.fitsHeap(capacity * 4)) {
 				return false;
 			}
-			var charge = account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, 64 + capacity, capacity * 8);
+			var charge = account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, 384 + capacity, capacity * 8);
 			if (charge == null) {
 				return false;
 			}
 			try {
-				data = data == null ? new byte[(int) capacity] : Arrays.copyOf(data, (int) capacity);
+				byte[] grown = data == null ? new byte[(int) capacity] : Arrays.copyOf(data, (int) capacity);
+				if (previous == data) {
+					previous = grown;
+				}
+				data = grown;
 			} catch (RuntimeException | Error failure) {
 				charge.close();
 				throw failure;
@@ -134,15 +219,25 @@ final class LmdbLexicalRuns {
 		}
 
 		LmdbLexicalRuns finish() {
-			if (!dictionary || used <= 0) {
+			return finish(null, 0);
+		}
+
+		LmdbLexicalRuns finish(LmdbLexicalRuns[] pages, int page) {
+			if (dictionary == 0 || used <= 0) {
 				return null;
 			}
-			var charge = budget.reserve(used);
+			long bytes = PAGE_OVERHEAD + (long) used;
+			int bucket = Long.SIZE - Long.numberOfLeadingZeros((bytes - 1) / dictionary);
+			var charge = budget.reserve(bytes, bucket);
 			if (charge == null) {
 				return null;
 			}
 			try {
-				return new LmdbLexicalRuns(Arrays.copyOf(data, used), charge);
+				var runs = new LmdbLexicalRuns(Arrays.copyOf(data, used), charge);
+				if (pages != null) {
+					budget.publish(pages, page, runs, bucket);
+				}
+				return runs;
 			} catch (RuntimeException | Error failure) {
 				charge.close();
 				throw failure;
@@ -154,6 +249,7 @@ final class LmdbLexicalRuns {
 			if (workspace != null) {
 				workspace.close();
 				workspace = null;
+				previous = null;
 				data = null;
 			}
 		}

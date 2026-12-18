@@ -238,6 +238,121 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void repeatedPrefixesFitWhenTheRawPageExceedsTheRunBudget(@TempDir File dir) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		ValueStore store = newDictionary(dir);
+		try {
+			long[] ids = new long[512];
+			store.startTransaction(true);
+			String common = "shared-🐾-prefix/".repeat(8);
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(store.createLiteral(common + (i % 2 == 0 ? "🌲" : "🌳") + i));
+			}
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false);
+					var builder = new LmdbLexicalRuns.Builder(new LmdbLexicalRuns.Budget(account))) {
+				worker.collectRuns(builder);
+				worker.reset();
+				for (int i = 0; i < ids.length; i++) {
+					assertTrue(worker.accept(ids[i], i % 7 == 0 ? 257 : 1));
+				}
+				var runs = builder.finish();
+				assertNotNull(runs);
+				try (var charge = runs.charge) {
+					assertTrue(charge.bytes() < 8192, "retain the common prefix only once");
+				}
+			}
+		} finally {
+			store.close();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void unitWeightsAddNoPerLabelBytesToUnrelatedLabels(@TempDir File dir) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		ValueStore store = newDictionary(dir);
+		try {
+			long[] ids = new long[64];
+			store.startTransaction(true);
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(store.createLiteral((char) ('!' + i) + "-dictionary"));
+			}
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false);
+					var builder = new LmdbLexicalRuns.Builder(new LmdbLexicalRuns.Budget(account))) {
+				worker.collectRuns(builder);
+				worker.reset();
+				for (long id : ids) {
+					assertTrue(worker.accept(id, 1));
+				}
+				var runs = builder.finish();
+				assertNotNull(runs);
+				try (var charge = runs.charge) {
+					assertTrue(runs.data.length <= 1 + ids.length * (1 + "!-dictionary".length()));
+				}
+			}
+		} finally {
+			store.close();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void denseLaterPagesCanDisplaceSparsePagesWithoutChurningPeers(@TempDir File dir) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		var pages = new LmdbLexicalRuns[3];
+		ValueStore store = newDictionary(dir);
+		try {
+			long[] sparse = new long[50];
+			long[] dense = new long[512];
+			store.startTransaction(true);
+			for (int i = 0; i < sparse.length; i++) {
+				sparse[i] = store.storeValue(store.createLiteral((char) ('!' + i) + "x".repeat(625)));
+			}
+			for (int i = 0; i < dense.length; i++) {
+				dense[i] = store.storeValue(store.createLiteral("dictionary/" + i));
+			}
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false);
+					var builder = new LmdbLexicalRuns.Builder(new LmdbLexicalRuns.Budget(account))) {
+				worker.collectRuns(builder);
+				for (int page = 0; page < pages.length; page++) {
+					worker.reset();
+					for (long id : page == 2 ? dense : sparse) {
+						assertTrue(worker.accept(id, 1));
+					}
+					if (page == 2) {
+						account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+						assertNull(builder.finish(pages, page));
+						assertNotNull(pages[0], "refused replacements must leave earlier pages intact");
+						account.clearRefusalForTest();
+					}
+					builder.finish(pages, page);
+					if (page < 2) {
+						assertNotNull(pages[0]);
+						assertNull(pages[1]);
+					}
+				}
+				assertNull(pages[0]);
+				assertNotNull(pages[2]);
+			}
+			assertEquals(pages[2].charge.bytes(), account.totalChargedBytes());
+		} finally {
+			for (var page : pages) {
+				if (page != null) {
+					page.charge.close();
+				}
+			}
+			store.close();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void refusedPageCopiesKeepBoundsAndReleaseScratch(@TempDir File dir) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
 		ValueStore store = newDictionary(dir);

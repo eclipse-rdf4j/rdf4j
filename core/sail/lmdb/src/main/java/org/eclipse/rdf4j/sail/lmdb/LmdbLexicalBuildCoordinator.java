@@ -95,7 +95,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		this.workers = workers;
 		this.start = start;
 		limit = Math.min(workerLimit(), Math.max(1, workers - 1));
-		scratch = 1024L + ranges * 128L + predicates * 32L + limit * LmdbLexicalAccumulator.WORKER_BYTES;
+		scratch = 1024L + LmdbLexicalRuns.Budget.DIRECTORY_BYTES + ranges * 128L + predicates * 32L
+				+ limit * LmdbLexicalAccumulator.WORKER_BYTES;
 		overhead = snapshot == null || limit == 0 || !LmdbAdjacencyMemoryAccount.fitsHeap(scratch) ? null
 				: account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, scratch, scratch);
 		discarded = overhead == null;
@@ -351,7 +352,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					}
 					if (result > 0) {
 						if (!iri && fragment.runs != null) {
-							fragment.runs[offset / WORDS] = runs.finish();
+							runs.finish(fragment.runs, offset / WORDS);
 						}
 						valid++;
 					}
@@ -641,6 +642,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 			}
 		}
+		runsBudget.releaseCandidates();
 		if (interrupted) {
 			Thread.currentThread().interrupt();
 		}
