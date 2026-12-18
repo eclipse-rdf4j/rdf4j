@@ -369,6 +369,19 @@ class LmdbNativeKeyedAccessPricingTest {
 			} else {
 				assertThat(choices.getFirst().scan().outputRows()).isEqualTo(forward ? 0D : 277D);
 			}
+			var probe = choices.getFirst();
+			double rows = probe.scan().outputRows();
+			var phases = LmdbNativePlanExecutionProfile.serialRowPhases(pattern, row, Feature.GENERATED_ROW, rows,
+					new AccessAssignment(List.of(probe)));
+			var total = phases.startup().plus(phases.streaming());
+			assertThat(total.expected(Feature.ADJACENCY_PROBE)).isOne();
+			for (var feature : List.of(Feature.DECODED_ROW, Feature.GENERATED_ROW)) {
+				assertThat(total.expected(feature)).as(feature.name()).isEqualTo(rows);
+				if (!expired) {
+					assertThat(total.low(feature)).isEqualTo(rows);
+					assertThat(total.high(feature)).isEqualTo(rows);
+				}
+			}
 			verify(source, never()).newProbe();
 		} finally {
 			row.memoryScope.close();
