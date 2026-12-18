@@ -162,6 +162,10 @@ final class LmdbAdjacencyPersistentRowRewriter {
 	private static Rewrite rewriteChild(LmdbAdjacencySourceRegistry registry, TreeChild old,
 			LmdbAdjacencySupernodeRewriter.SortedMutationSource mutations, int from, int to, ContextCatalog contexts,
 			int maxLeafEdges, long maxLeafBytes, Counters counters, boolean relocate) {
+		if (old.kind == LmdbAdjacencyRunCodec.LEAF_CSF_SLICE && to - from == 1) {
+			// A short borrowed suffix is still part of the original row, not a materialized leaf.
+			return rewriteRange(registry, old, mutations, from, to, contexts, maxLeafEdges, maxLeafBytes, counters);
+		}
 		if (old.kind != LmdbAdjacencyRunCodec.PERSISTENT_CHILD_NODE) {
 			return rewriteLeaf(registry, old, mutations, from, to, contexts, maxLeafEdges, maxLeafBytes, counters);
 		}
@@ -203,7 +207,36 @@ final class LmdbAdjacencyPersistentRowRewriter {
 		}
 		// An untouched subtree still needs local IDs if a sibling changes. The top-level plan
 		// discards all staged directories when every mutation was idempotent.
+		if (old.level == 0 && changed) {
+			joinAdjacentSlices(output);
+		}
 		return new Rewrite(changed, packNodes(old.level, output));
+	}
+
+	// A restored edge can close a gap between slices. Only coalesce contiguous ordinals in
+	// the very same immutable source row. This pass is bounded by the touched directory.
+	private static void joinAdjacentSlices(ArrayList<TreeChild> children) {
+		int written = 0;
+		for (int i = 0; i < children.size(); i++) {
+			TreeChild right = children.get(i);
+			if (written > 0 && right.kind == LmdbAdjacencyRunCodec.LEAF_CSF_SLICE) {
+				TreeChild left = children.get(written - 1);
+				if (left.kind == right.kind && left.sourceId == right.sourceId && left.sourceRef == right.sourceRef
+						&& left.sourceOrdinal + left.count == right.sourceOrdinal) {
+					children.set(written - 1, TreeChild.reused(left.firstNeighbor, left.firstContext,
+							left.count + right.count, left.sourceOrdinal, left.sourceId, left.sourceRef, left.kind,
+							-1));
+					continue;
+				}
+			}
+			if (written != i) {
+				children.set(written, right);
+			}
+			written++;
+		}
+		if (written < children.size()) {
+			children.subList(written, children.size()).clear();
+		}
 	}
 
 	// A borrowed range may cover millions of pairs. Seek the first touched window by ordinal,
@@ -213,6 +246,9 @@ final class LmdbAdjacencyPersistentRowRewriter {
 			int maxLeafEdges, long maxLeafBytes, Counters counters) {
 		var cursor = new LmdbAdjacencyRunCodec.RunCursor();
 		LmdbAdjacencyRunCodec.resolvePersistentSource(registry, old.sourceId, old.sourceRef, old.kind, cursor);
+		// Isolated edits need only one small input window. Keep the normal output capacity
+		// so a single insertion can stay in one leaf and subsequent edits can reuse it.
+		int windowEdges = to - from == 1 ? Math.min(256, maxLeafEdges) : maxLeafEdges;
 		long start = old.sourceOrdinal;
 		long end = Math.addExact(start, old.count);
 		var output = new ArrayList<TreeChild>();
@@ -228,9 +264,33 @@ final class LmdbAdjacencyPersistentRowRewriter {
 					high = middle;
 				}
 			}
+			if (old.kind == LmdbAdjacencyRunCodec.LEAF_CSF_SLICE && to - from == 1 && start == old.sourceOrdinal) {
+				// low is the first strictly greater pair. A deletion needs no new payload.
+				if (!mutations.addAt(from)) {
+					if (low == start || compareFence(cursor, contexts, low - 1, mutations, from, counters) != 0) {
+						return new Rewrite(false, List.of(old));
+					}
+					if (low - 1 > start) {
+						output.add(range(old, cursor, contexts, start, low - 1));
+					}
+					if (low < end) {
+						output.add(range(old, cursor, contexts, low, end));
+					}
+					return new Rewrite(true, output);
+				}
+				// Match both neighbor and graph before reusing an omitted source pair.
+				if (low == end && end < cursor.edgeCount()
+						&& compareFence(cursor, contexts, end, mutations, from, counters) == 0) {
+					return new Rewrite(true, List.of(range(old, cursor, contexts, start, end + 1)));
+				}
+				if (low == start && start > 0
+						&& compareFence(cursor, contexts, start - 1, mutations, from, counters) == 0) {
+					return new Rewrite(true, List.of(range(old, cursor, contexts, start - 1, end)));
+				}
+			}
 			long position = Math.max(start, low - 1);
-			long window = start + (position - start) / maxLeafEdges * maxLeafEdges;
-			long limit = Math.min(window + maxLeafEdges, end);
+			long window = start + (position - start) / windowEdges * windowEdges;
+			long limit = Math.min(window + windowEdges, end);
 			int next = from + 1;
 			while (next < to
 					&& (limit == end || compareFence(cursor, contexts, limit, mutations, next, counters) > 0)) {

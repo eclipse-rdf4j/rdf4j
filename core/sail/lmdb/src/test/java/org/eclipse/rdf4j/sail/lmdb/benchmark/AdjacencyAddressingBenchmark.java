@@ -321,6 +321,9 @@ public class AdjacencyAddressingBenchmark {
 
 		@Param("false")
 		public boolean namedEdits;
+		/** Remove and restore a different existing neighbor at each pair of commits. */
+		@Param("false")
+		public boolean scattered;
 		@Param("false")
 		public boolean traceWork;
 
@@ -454,6 +457,12 @@ public class AdjacencyAddressingBenchmark {
 		for (int i = 0; i < state.edits; i++) {
 			int key = keys[(i / 2) % keys.length];
 			boolean add = (i & 1) == 0;
+			if (state.scattered) {
+				// A prime stride spreads writes across the tested powers of ten. Skip the reserved midpoint.
+				int rank = (int) ((i / 2L * 104_729) % state.hubDegree);
+				key = rank < state.hubDegree / 2 ? rank + 1 : rank + 2;
+				add = !add;
+			}
 			state.writer.begin(IsolationLevels.READ_COMMITTED);
 			state.edit(key, add);
 			long before = System.nanoTime();

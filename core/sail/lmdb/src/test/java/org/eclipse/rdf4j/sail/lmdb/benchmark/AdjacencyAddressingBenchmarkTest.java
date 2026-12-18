@@ -71,6 +71,19 @@ class AdjacencyAddressingBenchmarkTest {
 	}
 
 	@Test
+	void scatteredHubEditsRestoreDifferentExistingNeighbors() throws Exception {
+		Hub hub = new Hub();
+		hub.hubDegree = 32;
+		hub.edits = 7;
+		hub.scattered = true;
+		hub.setup();
+		try (AutoCloseable cleanup = hub::finish) {
+			assertThat(benchmark.repeatedHubUpdates(hub)).isEqualTo(31);
+			assertThat(hub.committed).isEqualTo(7);
+		}
+	}
+
+	@Test
 	void coldReadAndWarmReadSeeEveryRealChange() throws Exception {
 		for (String stage : new String[] { "immediate", "applied", "foldSubmitted", "folded", "released" }) {
 			verifyCold(stage, "queried");
