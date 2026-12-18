@@ -201,6 +201,41 @@ class LmdbNativeStructuralCountTest {
 	}
 
 	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void overlappingJoinUsesVisibleDegreesAfterBothBranchesChange() {
+		String setting = "rdf4j.lmdb.directAdjacency.weightedWords";
+		String prior = System.setProperty(setting, "true");
+		try {
+			checkOverlappingJoinUsesVisibleDegreesAfterBothBranchesChange();
+		} finally {
+			if (prior == null) {
+				System.clearProperty(setting);
+			} else {
+				System.setProperty(setting, prior);
+			}
+		}
+	}
+
+	private void checkOverlappingJoinUsesVisibleDegreesAfterBothBranchesChange() {
+		String body = "?s :x ?a ; :y ?b";
+		check(body, count(body, "nestedLoop"));
+		try (var connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + body + "}");
+			query.setForcedLmdbExecutionStrategy("structuralCount(serial)");
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("structuralCountAlignedBatchesActual=[1-9]");
+			connection.prepareUpdate("""
+					PREFIX : <urn:ex:>
+					DELETE WHERE { :root12 :x ?a } ;
+					DELETE WHERE { :root12 :y ?b } ;
+					INSERT DATA { :root12 :x 8,9 ; :y 10,11,12 . :new :x 1 ; :y 2,3 . }
+					""").execute();
+		}
+		check(body, count(body, "nestedLoop"));
+	}
+
+	@Test
 	void transactionLocalWritesCannotReuseBaseCounts() {
 		try (var connection = repository.getConnection()) {
 			connection.begin();

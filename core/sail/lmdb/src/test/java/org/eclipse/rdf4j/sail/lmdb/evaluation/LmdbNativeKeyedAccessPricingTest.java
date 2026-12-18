@@ -19,6 +19,9 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 
@@ -29,6 +32,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessCapabilities;
@@ -38,6 +42,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.IndexDescrip
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -322,13 +328,73 @@ class LmdbNativeKeyedAccessPricingTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void newlyBoundProbeUsesPinnedDegreeBeforeOpening(boolean forward) {
+		String property = "rdf4j.lmdb.directAdjacency.priceBoundDegree";
+		String previous = System.setProperty(property, "true");
+		try {
+			checkPinnedDegree(forward, false);
+			checkPinnedDegree(forward, true);
+		} finally {
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
+	}
+
+	private static void checkPinnedDegree(boolean forward, boolean expired) {
+		var source = source();
+		withCompleteProbe(source, true, true);
+		var pattern = compile(source, Var.of("s"), Var.of("o"), null);
+		var layout = new NativeSlotLayout(Map.of("s", pattern.s.slot, "o", pattern.o.slot), null);
+		layout.freeze(List.of("s", "o"));
+		var budget = new PlanningBudget(1, 8, 4096L, expired ? 0L : 10L, () -> 0L);
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance(), null, null,
+				new NativeCancellationToken(null, null, budget));
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		try {
+			row.slots[forward ? pattern.s.slot : pattern.o.slot] = K;
+			row.recomputeBoundMask();
+			var request = new PhysicalAccessPlanner.AccessRequest(0, pattern, row, row.boundMask(), row.boundMask());
+			var choices = PhysicalAccessPlanner.alternatives(request, source.accessMetadata());
+			assertThat(choices).isNotEmpty();
+			assertThat(choices.getFirst().kind()).isEqualTo(PhysicalAccessPlan.Kind.ADJACENCY_PROBE);
+			assertThat(choices.getFirst().pinnedDegree()).isEqualTo(!expired);
+			if (expired) {
+				assertThat(choices.getFirst().scan().outputRows()).isEqualTo(forward ? 2D : 5D);
+			} else {
+				assertThat(choices.getFirst().scan().outputRows()).isEqualTo(forward ? 0D : 277D);
+			}
+			verify(source, never()).newProbe();
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
 	private static void withCompleteProbe(NativeLmdbQuerySource source, boolean complete) {
+		withCompleteProbe(source, complete, false);
+	}
+
+	private static void withCompleteProbe(NativeLmdbQuerySource source, boolean complete, boolean withDegree) {
 		when(source.accessMetadata()).thenReturn(new AccessMetadata() {
 			private final SnapshotScope scope = new SnapshotScope();
 
 			@Override
 			public SnapshotScope scope() {
 				return scope;
+			}
+
+			@Override
+			public NativeLmdbQuerySource.DegreeFact degree(StorageRequest request, long key) {
+				if (!withDegree || key != K || (request.bySubject() ? request.subject() : request.object()) != K) {
+					return AccessMetadata.super.degree(request, key);
+				}
+				return new NativeLmdbQuerySource.DegreeFact(OptionalLong.of(request.bySubject() ? 0 : 277),
+						OptionalDouble.empty(), NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT);
 			}
 
 			@Override

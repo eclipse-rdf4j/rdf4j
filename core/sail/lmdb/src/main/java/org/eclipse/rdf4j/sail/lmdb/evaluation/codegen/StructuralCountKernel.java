@@ -70,6 +70,104 @@ public interface StructuralCountKernel extends JaninoKernel {
 		return key;
 	}
 
+	/**
+	 * Both inputs must be mandatory and independent. The interpreter and generated terminal share this entry point.
+	 * Cursor lanes already reflect context, filter and overlay visibility. Only equal prefixes are safe for OPTIONAL.
+	 */
+	static long innerPair(StructuralCountCursor[] inputs, StructuralCountCursor driver, int weights,
+			GroupConsumer groups) {
+		var other = inputs[0] == driver ? inputs[1] : inputs[0];
+		if (!driver.weightedWords || groups != null || driver.limit - driver.index < 8) {
+			return alignedStar(inputs, driver, weights, groups);
+		}
+		if (other.index == other.limit && !other.refill()) {
+			return -1;
+		}
+		int size = Math.min(driver.limit - driver.index, other.limit - other.index);
+		if (size < 8 || Arrays.equals(driver.keys, driver.index, driver.index + size,
+				other.keys, other.index, other.index + size)) {
+			return alignedStar(inputs, driver, weights, groups);
+		}
+
+		// Consume only through the smaller inclusive batch end. The next batch may still contribute to this word.
+		long end = driver.keys[driver.limit - 1];
+		long last = other.keys[other.limit - 1];
+		if (Long.compareUnsigned(last, end) < 0) {
+			end = last;
+		}
+		int a = driver.index;
+		int b = other.index;
+		// References use seven low tag bits. For tightly packed raw IDs use every bit of the key instead.
+		int shift = Long.compareUnsigned(driver.keys[a + 7] - driver.keys[a], 64) < 0 ? 0 : 7;
+		if (Long.compareUnsigned(driver.keys[a + 7] - driver.keys[a], 64L << shift) >= 0
+				|| Long.compareUnsigned(other.keys[b + 7] - other.keys[b], 64L << shift) >= 0) {
+			return -1;
+		}
+		long tagMask = (1L << shift) - 1;
+		long total = 0;
+		while (a < driver.limit && b < other.limit) {
+			long first = Long.compareUnsigned(driver.keys[a], other.keys[b]) <= 0 ? driver.keys[a] : other.keys[b];
+			if (Long.compareUnsigned(first, end) > 0) {
+				break;
+			}
+			long base = first & (-64L << shift);
+			long through = base | ((64L << shift) - 1);
+			if (Long.compareUnsigned(through, end) > 0) {
+				through = end;
+			}
+			long m = membership(driver, a, through, shift, tagMask, first);
+			long n = membership(other, b, through, shift, tagMask, first);
+			// An occupied word returning zero signals mixed tags. Replay the untouched batch instead.
+			if (m == 0 && Long.compareUnsigned(driver.keys[a], through) <= 0
+					|| n == 0 && Long.compareUnsigned(other.keys[b], through) <= 0) {
+				return -1;
+			}
+			long selected = m & n;
+			try {
+				if (weights == 0 || driver.unit && other.unit) {
+					total = Math.addExact(total, Long.bitCount(selected));
+				} else if (selected != 0) {
+					long left = Long.compress(selected, m);
+					long right = Long.compress(selected, n);
+					while (left != 0) {
+						long x = driver.counts[a + Long.numberOfTrailingZeros(left)];
+						long y = other.counts[b + Long.numberOfTrailingZeros(right)];
+						total = Math.addExact(total, Math.multiplyExact(x, y));
+						left &= left - 1;
+						right &= right - 1;
+					}
+				}
+			} catch (ArithmeticException overflow) {
+				return -1;
+			}
+			a += Long.bitCount(m);
+			b += Long.bitCount(n);
+		}
+		if (a == driver.index) {
+			return -1;
+		}
+		driver.index = a;
+		other.index = b;
+		driver.alignedBatches++;
+		return total;
+	}
+
+	private static long membership(StructuralCountCursor cursor, int index, long end, int shift,
+			long tagMask, long first) {
+		long mask = 0;
+		for (int i = index; i < cursor.limit; i++) {
+			long key = cursor.keys[i];
+			if (Long.compareUnsigned(key, end) > 0) {
+				break;
+			}
+			if (((key ^ first) & tagMask) != 0) {
+				return 0;
+			}
+			mask |= 1L << (key >>> shift);
+		}
+		return mask;
+	}
+
 	/** Consume the longest common prefix of the current batches. Keep mismatches and overflow for scalar replay. */
 	static long alignedStar(StructuralCountCursor[] inputs, StructuralCountCursor driver, boolean distinct) {
 		return alignedStar(inputs, driver, distinct ? 0 : -1, null);

@@ -29,6 +29,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 /**
  * Plan 27 Milestone 7: overlay consolidation and the no-overlap quiescent rebuild. Retained old states keep pinned
@@ -785,6 +787,74 @@ class LmdbDirectAdjacencyConsolidationTest {
 	}
 
 	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void nextHubEditRetainsSlicesAcrossAnOrdinaryPrefixFold() throws Exception {
+		checkPrefixFoldRetention(true);
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void prefixFoldCanDisableSourceRetention() throws Exception {
+		checkPrefixFoldRetention(false);
+	}
+
+	private void checkPrefixFoldRetention(boolean useDefault) throws Exception {
+		String property = "rdf4j.lmdb.directAdjacency.retainFoldSources";
+		String prior = useDefault ? System.clearProperty(property) : System.setProperty(property, "false");
+		try {
+			store.eagerFoldingForTest(false);
+			// Stay below automatic shape compaction so the intended suffix survives until the next edit.
+			int edges = 15_000;
+			commitAdds(S1, P1, 10_000, edges);
+			assertThat(store.buildNowForTest()).isTrue();
+			// Retired sources must not force a full hub merge at an ID chunk boundary.
+			var registry = store.publishedStateForTest().base().arenaCatalog().sourceRegistry();
+			int live = registry.activeSourceCount();
+			try (var scratch = new LmdbAdjacencyArena(4096)) {
+				for (int i = 0; i < 600; i++) {
+					registry.release(registry.registerArena(scratch, null, null));
+				}
+			}
+			assertThat(registry.activeSourceCount()).isEqualTo(live);
+			for (int i = 1; i <= 2; i++) {
+				commitAdd(S1, P2, uri(60_000 + i));
+				store.pauseApplierForTest(false);
+			}
+			try (var pinned = store.acquire(tripleStore.getDataRevision())) {
+				commitAdd(S1, P1, uri(60_003));
+				store.pauseApplierForTest(false);
+				store.consolidatePrefixNowForTest(2);
+				var folded = store.publishedStateForTest();
+				assertThat(folded.baseRevision()).isEqualTo(folded.appliedRevision() - 1);
+				assertThat(folded.overlays().generationCount()).isOne();
+				if (!useDefault) {
+					assertThat(folded.base().arenaCatalog().sourceRegistry()).isNotSameAs(registry);
+					return;
+				}
+				assertThat(folded.base().arenaCatalog().sourceRegistry()).isSameAs(registry);
+				var before = store.snapshotMetrics();
+				commitAdd(S1, P1, uri(60_004));
+				store.pauseApplierForTest(false);
+				var after = store.snapshotMetrics();
+				assertThat(after.structurallySharedRows - before.structurallySharedRows)
+						.as("one sliced hub rewrite despite the retained suffix")
+						.isOne();
+				assertThat(after.decodedRepairPairs - before.decodedRepairPairs).isLessThan(edges / 2L);
+				assertThat(probe(pinned, S1, P1)).hasSize(edges);
+				try (var latest = store.acquire(tripleStore.getDataRevision())) {
+					assertThat(probe(latest, S1, P1)).hasSize(edges + 2);
+				}
+			}
+		} finally {
+			if (prior == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, prior);
+			}
+		}
+	}
+
+	@Test
 	void deltaMergeReencodesForeignPersistentSuffixAlongsideNewRows() throws Exception {
 		store.eagerFoldingForTest(false);
 		int supernodeEdges = Math.toIntExact(store.options().supernodeEdges());
@@ -806,6 +876,9 @@ class LmdbDirectAdjacencyConsolidationTest {
 		try (LmdbAdjacencyReadView pinned = store.acquire(pinnedRevision)) {
 			assertThat(pinned.isExact()).isTrue();
 			List<Long> pinnedObjects = objectIds(probe(pinned, S1, P1));
+			// Force the capacity boundary so this remains a foreign-registry test in either mode.
+			var registry = originalBase.arenaCatalog().sourceRegistry();
+			registry.limitSourceIdsForTest(registry.highestAssignedSourceId());
 			store.consolidatePrefixNowForTest(2);
 
 			LmdbAdjacencyPublishedState folded = store.publishedStateForTest();

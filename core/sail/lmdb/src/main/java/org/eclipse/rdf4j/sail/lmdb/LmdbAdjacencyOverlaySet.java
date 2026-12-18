@@ -46,6 +46,7 @@ final class LmdbAdjacencyOverlaySet {
 	private final LmdbAdjacencySourceRegistry[] sourceRegistries;
 	private final Object appendLineage;
 	private final LatestRowNode latestRows;
+	private final LmdbAdjacencyBlockOverlay blocks;
 	/** Plane statistics of base plus these generations; null for sets built before statistics were carried here. */
 	private final LmdbAdjacencyPlaneStatistics planeStatistics;
 	private final AtomicLong refs = new AtomicLong(1);
@@ -77,13 +78,24 @@ final class LmdbAdjacencyOverlaySet {
 		this.metadataBytes = computeMetadataBytes(owned);
 		this.sourceRegistries = sourceRegistries(owned);
 		this.appendLineage = new Object();
-		this.latestRows = latestRows(owned);
+		if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.directAdjacency.blockOverlay")) {
+			var index = LmdbAdjacencyBlockOverlay.EMPTY;
+			for (int i = 0; i < owned.length; i++) {
+				index = index.with(owned[i], i);
+			}
+			this.blocks = index;
+			this.latestRows = null;
+		} else {
+			this.blocks = null;
+			this.latestRows = latestRows(owned);
+		}
 		this.planeStatistics = planeStatistics;
 	}
 
 	private LmdbAdjacencyOverlaySet(GenerationSequence generations, LmdbAdjacencyContextCatalog contextCatalog,
 			long[] extraSelectedRawPredicateIds, long liveLogicalBytes, long metadataBytes,
 			LmdbAdjacencySourceRegistry[] sourceRegistries, Object appendLineage, LatestRowNode latestRows,
+			LmdbAdjacencyBlockOverlay blocks,
 			LmdbAdjacencyPlaneStatistics planeStatistics) {
 		this.generations = generations;
 		this.contextCatalog = contextCatalog;
@@ -94,6 +106,7 @@ final class LmdbAdjacencyOverlaySet {
 		this.sourceRegistries = sourceRegistries;
 		this.appendLineage = appendLineage;
 		this.latestRows = latestRows;
+		this.blocks = blocks;
 		this.planeStatistics = planeStatistics;
 	}
 
@@ -217,7 +230,8 @@ final class LmdbAdjacencyOverlaySet {
 				extraSelectedRawPredicateIds, liveLogicalBytes,
 				saturatingAdd(metadataBytes, generation.metadataBytes()),
 				registries, appendLineage,
-				with(latestRows, generation, generationCount()), planeStatistics);
+				blocks == null ? with(latestRows, generation, generationCount()) : null,
+				blocks == null ? null : blocks.with(generation, generationCount()), planeStatistics);
 	}
 
 	/**
@@ -258,29 +272,53 @@ final class LmdbAdjacencyOverlaySet {
 		validateAscending(replacement);
 		LmdbAdjacencyDeltaGeneration merged = replacement[from];
 		LatestRowNode root = latestRows;
+		var updated = blocks;
 		for (int row = 0; row < merged.rowCount(); row++) {
-			root = remapMergedRow(root, merged, from, toInclusive, row);
+			if (updated == null) {
+				root = remapMergedRow(root, merged, from, toInclusive, row);
+			} else {
+				LatestRowNode current = findLatest(merged.rowKeyAt(row), merged.rowPlaneAt(row),
+						merged.rowPredicateAt(row));
+				if (current == null || current.generationIndex < from) {
+					throw new IllegalStateException("No current row for merged generation " + from);
+				}
+				if (current.generationIndex <= toInclusive) {
+					updated = updated.put(merged, from, row);
+				}
+			}
 		}
 		int shift = removed - 1;
 		for (int index = toInclusive + 1; index < count; index++) {
 			LmdbAdjacencyDeltaGeneration later = generation(index);
 			for (int row = 0; row < later.rowCount(); row++) {
-				root = renumberRow(root, later, index, index - shift, row);
+				if (updated == null) {
+					root = renumberRow(root, later, index, index - shift, row);
+				} else {
+					LatestRowNode current = findLatest(later.rowKeyAt(row), later.rowPlaneAt(row),
+							later.rowPredicateAt(row));
+					if (current == null) {
+						throw new IllegalStateException("Missing row for generation " + index);
+					}
+					if (current.generation == later) {
+						updated = updated.put(later, index - shift, row);
+					}
+				}
 			}
 		}
 		return new LmdbAdjacencyOverlaySet(GenerationSequence.fromOwned(replacement), contextCatalog,
 				extraSelectedRawPredicateIds == null || extraSelectedRawPredicateIds.length == 0 ? NO_PREDICATES
 						: extraSelectedRawPredicateIds,
 				liveLogicalBytes, computeMetadataBytes(replacement), sourceRegistries(replacement), new Object(), root,
+				updated,
 				planeStatistics);
 	}
 
 	/** Test seam: how many nodes of this set's latest-row index are the same objects as in {@code other}'s. */
 	int latestRowNodesSharedWithForTest(LmdbAdjacencyOverlaySet other) {
 		Set<LatestRowNode> theirs = Collections.newSetFromMap(new IdentityHashMap<>());
-		collectNodes(other.latestRows, theirs);
+		other.forEachNode(theirs::add);
 		int[] shared = { 0 };
-		forEachNode(latestRows, node -> {
+		forEachNode(node -> {
 			if (theirs.contains(node)) {
 				shared[0]++;
 			}
@@ -288,8 +326,12 @@ final class LmdbAdjacencyOverlaySet {
 		return shared[0];
 	}
 
-	private static void collectNodes(LatestRowNode node, Set<LatestRowNode> into) {
-		forEachNode(node, into::add);
+	private void forEachNode(Consumer<LatestRowNode> consumer) {
+		if (blocks != null) {
+			blocks.forEach(consumer);
+		} else {
+			forEachNode(latestRows, consumer);
+		}
 	}
 
 	private static void forEachNode(LatestRowNode node, Consumer<LatestRowNode> consumer) {
@@ -315,7 +357,8 @@ final class LmdbAdjacencyOverlaySet {
 	}
 
 	synchronized long metadataBytes() {
-		return saturatingAdd(metadataBytes, pagePlanBytes);
+		long generationBytes = saturatingAdd(metadataBytes, pagePlanBytes);
+		return blocks == null ? generationBytes : saturatingAdd(generationBytes, blocks.metadataBytes());
 	}
 
 	long retainedBytes() {
@@ -378,18 +421,33 @@ final class LmdbAdjacencyOverlaySet {
 	 * result shares this set's lifetime and needs no per-lookup allocation or mutable reader state.
 	 */
 	LatestRowNode findLatest(long rawKey, int plane, long rawPredicateId) {
-		return findLatest(latestRows, rawKey, plane, rawPredicateId);
+		return blocks == null ? findLatest(latestRows, rawKey, plane, rawPredicateId)
+				: blocks.find(rawKey, plane, rawPredicateId);
 	}
 
 	int latestRowCount() {
-		return latestRows == null ? 0 : latestRows.size;
+		return blocks != null ? blocks.size : latestRows == null ? 0 : latestRows.size;
 	}
 
 	void forEachLatestRow(LatestRowConsumer consumer) {
-		forEachLatestRow(latestRows, consumer);
+		if (blocks != null) {
+			blocks.forEach(node -> consumer.accept(node.generation, node.generationIndex, node.rowIndex));
+		} else {
+			forEachLatestRow(latestRows, consumer);
+		}
 	}
 
 	int latestRowCount(int plane, long rawPredicateId) {
+		if (blocks != null) {
+			int[] count = { 0 };
+			blocks.forEach(node -> {
+				if (node.generation.rowPlaneAt(node.rowIndex) == plane
+						&& node.generation.rowPredicateAt(node.rowIndex) == rawPredicateId) {
+					count[0]++;
+				}
+			});
+			return count[0];
+		}
 		return latestRowCount(latestRows, plane, rawPredicateId);
 	}
 
@@ -735,7 +793,7 @@ final class LmdbAdjacencyOverlaySet {
 		private final int height;
 		private final int size;
 
-		private LatestRowNode(LmdbAdjacencyDeltaGeneration generation, int generationIndex, int rowIndex,
+		LatestRowNode(LmdbAdjacencyDeltaGeneration generation, int generationIndex, int rowIndex,
 				LatestRowNode left,
 				LatestRowNode right) {
 			this.generation = generation;

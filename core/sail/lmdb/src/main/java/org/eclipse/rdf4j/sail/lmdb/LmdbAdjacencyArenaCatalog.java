@@ -13,7 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
-import java.util.BitSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -494,7 +494,8 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 			List<LmdbAdjacencyRunCodec.SourceSlice> slices) {
 		int[] ids = new int[slices.size()];
 		int count = 0;
-		BitSet seenIds = new BitSet(); // a merged band retains thousands of slices; a linear scan per slice was O(n²)
+		// Size scratch by live sources, independent of the largest historical ID.
+		var seenIds = new HashSet<Integer>();
 		for (LmdbAdjacencyRunCodec.SourceSlice slice : slices) {
 			int id;
 			if (slice.persistentSource()) {
@@ -509,8 +510,7 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 						? acquireCsfSource(registry, slice.catalog.csfSource(slot))
 						: acquireArenaSource(registry, slice.catalog.arena(slot), slice.catalog.deltaOwners[slot]);
 			}
-			if (!seenIds.get(id)) {
-				seenIds.set(id);
+			if (seenIds.add(id)) {
 				ids[count++] = id;
 			} else {
 				registry.release(id);

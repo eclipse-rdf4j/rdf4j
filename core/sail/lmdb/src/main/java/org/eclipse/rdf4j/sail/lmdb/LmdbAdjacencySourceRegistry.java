@@ -12,7 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
-import java.util.BitSet;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
@@ -124,7 +124,12 @@ final class LmdbAdjacencySourceRegistry {
 				return;
 			}
 			activeIds.remove(entry.identity);
-			chunks[sourceId >>> CHUNK_SHIFT][sourceId & CHUNK_MASK] = null;
+			int index = sourceId >>> CHUNK_SHIFT;
+			Entry[] chunk = chunks[index];
+			chunk[sourceId & CHUNK_MASK] = null;
+			if (index < (nextId >>> CHUNK_SHIFT) && isEmpty(chunk)) {
+				chunks[index] = null;
+			}
 			released = entry;
 		}
 		RuntimeException failure = null;
@@ -179,6 +184,10 @@ final class LmdbAdjacencySourceRegistry {
 		return entry(sourceId).csf != null;
 	}
 
+	synchronized int dependencyDepth(int sourceId) {
+		return entry(sourceId).dependencyDepth;
+	}
+
 	synchronized int activeSourceCount() {
 		return activeIds.size();
 	}
@@ -220,7 +229,9 @@ final class LmdbAdjacencySourceRegistry {
 		int retained = 0;
 		boolean physicalRetained = false;
 		try {
+			int depth = 0;
 			for (int dependency : retainedDependencies) {
+				depth = Math.max(depth, entry(dependency).dependencyDepth + 1);
 				retain(dependency);
 				retained++;
 			}
@@ -242,7 +253,8 @@ final class LmdbAdjacencySourceRegistry {
 			long physicalBytes = csf == null ? owner == null ? arena.capacityBytes() : owner.bytes()
 					: csf.nativeBytes();
 			long logicalBytes = csf == null ? arena.capacityBytes() : csf.usedPageBytes();
-			Entry entry = new Entry(identity, arena, owner, csf, retainedDependencies, physicalBytes, logicalBytes);
+			Entry entry = new Entry(identity, arena, owner, csf, retainedDependencies, depth, physicalBytes,
+					logicalBytes);
 			chunks[sourceId >>> CHUNK_SHIFT][sourceId & CHUNK_MASK] = entry;
 			activeIds.put(identity, sourceId);
 			return sourceId;
@@ -285,6 +297,15 @@ final class LmdbAdjacencySourceRegistry {
 		return entry;
 	}
 
+	private static boolean isEmpty(Entry[] chunk) {
+		for (Entry entry : chunk) {
+			if (entry != null) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private void ensureChunk(int chunkIndex) {
 		if (chunkIndex >= chunks.length) {
 			int length = chunks.length;
@@ -306,13 +327,13 @@ final class LmdbAdjacencySourceRegistry {
 		int count = 0;
 		// a merged band depends on thousands of retained sources; this runs under the registry monitor, which the
 		// applier thread needs for every preparation, so it must stay linear
-		BitSet seen = new BitSet();
+		// Historical IDs may be arbitrarily far apart even for two live dependencies.
+		var seen = new HashSet<Integer>();
 		for (int value : values) {
 			if (value <= 0) {
 				throw new IllegalArgumentException("invalid adjacency dependency source ID: " + value);
 			}
-			if (!seen.get(value)) {
-				seen.set(value);
+			if (seen.add(value)) {
 				result[count++] = value;
 			}
 		}
@@ -325,18 +346,20 @@ final class LmdbAdjacencySourceRegistry {
 		final LmdbAdjacencyDeltaArenaOwner owner;
 		final ImmutablePagedQuadCsfIndex csf;
 		final int[] dependencies;
+		final int dependencyDepth;
 		final long physicalBytes;
 		final long logicalBytes;
 		long references = 1;
 		long currentReferences;
 
 		Entry(Object identity, LmdbAdjacencyArena arena, LmdbAdjacencyDeltaArenaOwner owner,
-				ImmutablePagedQuadCsfIndex csf, int[] dependencies, long physicalBytes, long logicalBytes) {
+				ImmutablePagedQuadCsfIndex csf, int[] dependencies, int depth, long physicalBytes, long logicalBytes) {
 			this.identity = identity;
 			this.arena = arena;
 			this.owner = owner;
 			this.csf = csf;
 			this.dependencies = dependencies;
+			this.dependencyDepth = depth;
 			this.physicalBytes = physicalBytes;
 			this.logicalBytes = logicalBytes;
 		}

@@ -58,6 +58,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
@@ -912,6 +913,129 @@ public class LmdbNativePropertyPathTest {
 			restoreProperty(PARALLEL_ENABLED, enabled);
 			restoreProperty(PARALLEL_THREADS, threads);
 			restoreProperty(PARALLEL_MAX_TASKS, maxTasks);
+		}
+	}
+
+	@Test
+	void denseDiscoverySeparatesOverlappingOrdinalsAndSparseTails() {
+		var discovered = new PathDiscoveredRuns(true);
+		long[] ids = new long[1026];
+		for (int i = 0; i < 512; i++) {
+			ids[i * 2] = ValueIds.createId(ValueIds.T_URI, i + 1);
+			ids[i * 2 + 1] = ValueIds.createId(ValueIds.T_BNODE, i + 2);
+		}
+		ids[1024] = ValueIds.createId(ValueIds.T_URI, 4097);
+		ids[1025] = ValueIds.createId(ValueIds.T_BNODE, 8193);
+		LmdbNativeChunkPipeline.sortUnsigned(ids);
+		discovered.addSortedDistinct(ids);
+		for (long id : ids) {
+			assertThat(discovered.contains(id)).isTrue();
+		}
+		assertThat(discovered.contains(ValueIds.createId(ValueIds.T_BNODE, 1))).isFalse();
+		assertThat(discovered.contains(ValueIds.createId(ValueIds.T_URI, 513))).isFalse();
+		assertThat(discovered.contains(ValueIds.createId(ValueIds.T_URI, 8193))).isFalse();
+		assertThat(discovered.contains(ValueIds.createId(ValueIds.T_LITERAL, 1))).isFalse();
+	}
+
+	@Test
+	void pathCannotChainEdgesFromDifferentNamedGraphs() throws Exception {
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			conn.add(vf.createIRI(EX, "inGraph"), vf.createIRI(EX, "p"), vf.createIRI(EX, "other"),
+					vf.createIRI(EX, "g2"));
+		}
+		assertThat(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		assertThat(rows(q("SELECT * WHERE { ex:e ex:p+ ex:other }"))).hasSize(1);
+		assertThat(rows(q("SELECT * WHERE { GRAPH ex:g1 { ex:e ex:p+ ex:other } }"))).isEmpty();
+		assertThat(rows(q("SELECT ?g WHERE { GRAPH ?g { ex:e ex:p+ ex:other } }"))).isEmpty();
+	}
+
+	@Test
+	void parallelSlicesSkipKnownMissingRoots() throws Exception {
+		Thread caller = Thread.currentThread();
+		var workers = new AtomicInteger();
+		var source = new PathGraphSource(new long[][] { { 10, 20 }, { 10, 30 }, { 10, 40 }, { 20, 50 }, { 40, 60 } },
+				new NativeLmdbQuerySource.NativeAdjacency() {
+					@Override
+					public long find(long key) {
+						if (Thread.currentThread() != caller) {
+							workers.incrementAndGet();
+						}
+						return key == 10L || key == 20L || key == 40L ? key : NOT_FOUND;
+					}
+
+					@Override
+					public long size(long run) {
+						return run == 10L ? 3 : 1;
+					}
+
+					@Override
+					public long neighborAt(long run, long offset) {
+						return run == 10L ? 20 + 10 * offset : run == 20L ? 50 : 60;
+					}
+
+					@Override
+					public long contextAt(long run, long offset) {
+						return 0;
+					}
+				});
+		String enabled = System.setProperty(PARALLEL_ENABLED, "true");
+		String threads = System.setProperty(PARALLEL_THREADS, "2");
+		String maxTasks = System.setProperty(PARALLEL_MAX_TASKS, "2");
+		String minimum = System.setProperty(PATH_FRONTIER_PARALLEL_MIN, "2");
+		try {
+			assertThat(pathRows(source)).containsExactly(20L, 30L, 40L, 50L, 60L);
+			assertThat(workers).as("only roots 20 and 40 need worker-local handles").hasValue(2);
+		} finally {
+			restoreProperty(PARALLEL_ENABLED, enabled);
+			restoreProperty(PARALLEL_THREADS, threads);
+			restoreProperty(PARALLEL_MAX_TASKS, maxTasks);
+			restoreProperty(PATH_FRONTIER_PARALLEL_MIN, minimum);
+		}
+	}
+
+	@Test
+	void serialFrontierReusesPlannedRunsAndExpandsCycleStartOnce() throws Exception {
+		var lookups = new AtomicInteger();
+		long other = (1L << 56) | 20L;
+		long[][] edges = { { 10, 20 }, { 10, other }, { 20, 40 }, { other, 40 }, { 40, 10 }, { 50, 60 } };
+		var source = new PathGraphSource(edges, new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				lookups.incrementAndGet();
+				for (int i = 0; i < edges.length; i++) {
+					if (edges[i][0] == key) {
+						return i + 1;
+					}
+				}
+				return NOT_FOUND;
+			}
+
+			@Override
+			public long size(long run) {
+				return run == 1 ? 2 : 1;
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				return edges[(int) (run - 1 + offset)][1];
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				return 0;
+			}
+		});
+		String enabled = System.setProperty(PARALLEL_ENABLED, "true");
+		String threads = System.setProperty(PARALLEL_THREADS, "2");
+		String minimum = System.setProperty(PATH_FRONTIER_PARALLEL_MIN, "512");
+		try {
+			assertThat(pathRows(source)).containsExactly(20L, other, 40L, 10L);
+			assertThat(lookups).hasValue(4);
+		} finally {
+			restoreProperty(PARALLEL_ENABLED, enabled);
+			restoreProperty(PARALLEL_THREADS, threads);
+			restoreProperty(PATH_FRONTIER_PARALLEL_MIN, minimum);
 		}
 	}
 

@@ -89,7 +89,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	 */
 	static final int VERSION = LmdbStoreFormat.CURRENT_VERSION;
 	static final String CORE_LITERAL_REFERENCE_MARKER_FILE = "lmdbrdf.ver";
-	static final String CORE_LITERAL_REFERENCE_MARKER = "rdf4j-lmdb-core-literal-reference-v1\n";
+	static final String CORE_LITERAL_REFERENCE_MARKER = "rdf4j-lmdb-core-literal-reference-byte-v1\n";
 
 	/**
 	 * A detached snapshot of the native LMDB statistics for the databases in the value and triple environments.

@@ -37,8 +37,8 @@ class LmdbIndexRebuildGrowthTest {
 	Path directory;
 
 	@ParameterizedTest
-	@CsvSource({ "2,false,false", "2,true,false", "8,false,false", "8,true,false",
-			"2,false,true", "2,true,true", "8,false,true", "8,true,true" })
+	@CsvSource({ "2,false,false", "2,true,false", "9,false,false", "9,true,false",
+			"2,false,true", "2,true,true", "9,false,true", "9,true,true" })
 	void capacityDerivedStatementRebuildKeepsEverySourceRow(int format, boolean inline, boolean inferred)
 			throws Exception {
 		Path output = directory.resolve("rebuild-child.log");

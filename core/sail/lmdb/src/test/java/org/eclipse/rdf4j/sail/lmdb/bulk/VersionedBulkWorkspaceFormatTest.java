@@ -58,7 +58,7 @@ class VersionedBulkWorkspaceFormatTest {
 		try (BulkLoadWorkspace ignored = BulkLoadWorkspace.open(target, null)) {
 			Properties persisted = BulkLoadWorkspace.inspect(BulkLoadWorkspace.controlDirectory(target));
 			assertThat(persisted.getProperty("version")).isEqualTo("3");
-			assertThat(persisted.getProperty(FORMAT_PROPERTY)).isEqualTo("8");
+			assertThat(persisted.getProperty(FORMAT_PROPERTY)).isEqualTo("9");
 		}
 	}
 
@@ -111,7 +111,7 @@ class VersionedBulkWorkspaceFormatTest {
 						RDFFormat.NTRIPLES);
 
 		assertThat(result.storedStatements()).isEqualTo(1);
-		assertThat(storeProperties(target).getProperty("version")).isEqualTo("8");
+		assertThat(storeProperties(target).getProperty("version")).isEqualTo("9");
 		assertThat(Files.exists(BulkLoadWorkspace.controlDirectory(target))).isFalse();
 		SailRepository repository = new SailRepository(new LmdbStore(target.toFile(), config()));
 		repository.init();
@@ -122,7 +122,7 @@ class VersionedBulkWorkspaceFormatTest {
 		} finally {
 			repository.shutDown();
 		}
-		assertThat(storeProperties(target).getProperty("version")).isEqualTo("8");
+		assertThat(storeProperties(target).getProperty("version")).isEqualTo("9");
 	}
 
 	@ParameterizedTest
@@ -194,7 +194,7 @@ class VersionedBulkWorkspaceFormatTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "2", "7", "9", "-1", "garbage", "", "+8", "08" })
+	@ValueSource(strings = { "2", "7", "8", "10", "-1", "garbage", "", "+9", "09" })
 	void unknownOrMalformedWorkspaceFormatIsRejectedBeforeRecoveryChangesFiles(String version) throws Exception {
 		Path target = temporaryDirectory.resolve("unknown");
 		interruptAfter(target, BulkLoadPhase.BUILD_NATIVE_RUNS);
@@ -211,7 +211,7 @@ class VersionedBulkWorkspaceFormatTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "3,missing", "2,8" })
+	@CsvSource({ "3,missing", "2,9" })
 	void workspaceSchemaAndFormatMustAgree(String schemaVersion, String encodedFormat) throws Exception {
 		Path target = temporaryDirectory.resolve("inconsistent-state");
 		try (BulkLoadWorkspace ignored = BulkLoadWorkspace.open(target, null)) {
@@ -247,7 +247,7 @@ class VersionedBulkWorkspaceFormatTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "6", "7", "9", "broken" })
+	@ValueSource(strings = { "6", "7", "8", "broken" })
 	void unsupportedNativeFormatIsPreservedInsteadOfBeingDiscardedDuringRecovery(String version) throws Exception {
 		Path target = temporaryDirectory.resolve("unknown-native");
 		interruptPublication(target, LmdbBulkLoadGeneration.PublicationStage.MANIFEST_DURABLE);

@@ -2374,7 +2374,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 				}
 				long subject = typeRoots.key();
 				subjectIds[size] = subject;
-				int idType = ValueIds.getIdType(subject);
+				int idType = ValueIds.physicalType(subject);
 				if (size == 0) {
 					uniformSubjectIdType = idType;
 					minimumSubjectValue = ValueIds.getValue(subject);
@@ -2432,7 +2432,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		}
 
 		private int interpolatedLowerBound(long subject, int fromIndex) {
-			if (uniformSubjectIdType < 0 || ValueIds.getIdType(subject) != uniformSubjectIdType
+			if (uniformSubjectIdType < 0 || ValueIds.physicalType(subject) != uniformSubjectIdType
 					|| minimumSubjectValue < 0L || maximumSubjectValue < minimumSubjectValue) {
 				return -1;
 			}
@@ -2794,7 +2794,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		}
 
 		private void appendDirectEdge(long sourceType, long sourceAndEdgeMultiplicity, long target) {
-			int idType = ValueIds.getIdType(target);
+			int idType = ValueIds.physicalType(target);
 			if (uniformTargetIdType == EMPTY_TARGET_ID_TYPE) {
 				uniformTargetIdType = idType;
 			} else if (uniformTargetIdType != idType) {
@@ -2831,7 +2831,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 						&& termKind != ValueIds.TERM_KIND_TRIPLE) {
 					continue;
 				}
-				int idType = ValueIds.getIdType(targetIds[i]);
+				int idType = ValueIds.physicalType(targetIds[i]);
 				if (uniformTargetIdType == EMPTY_TARGET_ID_TYPE) {
 					uniformTargetIdType = idType;
 				} else if (uniformTargetIdType != idType) {

@@ -1568,10 +1568,7 @@ final class PartitionValueDictionaryBuilder {
 			// Retain the per-partition counter for verifyCounts even when allocating globally.
 			long local = nextByType[ValueIds.T_LITERAL]++;
 			long ordinal = literalBuckets == null ? local : literalBuckets[literalBucket(key)]++;
-			long limit = config.usesCoreDatatypeLiteralReferences()
-					? ValueIds.MAX_CORE_LITERAL_REFERENCE_ORDINAL
-					: MAX_ID_ORDINAL;
-			if (ordinal <= 0L || ordinal > limit) {
+			if (ordinal <= 0L || ordinal > MAX_ID_ORDINAL) {
 				throw new IOException("Partition dictionary ID range exhausted for T_LITERAL");
 			}
 			return config.referenceId(ValueIds.T_LITERAL, ordinal, literal.getCoreDatatype());

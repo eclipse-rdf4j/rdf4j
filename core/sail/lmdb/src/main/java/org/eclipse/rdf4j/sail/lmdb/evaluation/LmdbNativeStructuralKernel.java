@@ -193,8 +193,9 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 						break;
 					}
 					if (aligned >= 0) {
-						long batch = StructuralCountKernel.alignedStar(cursors, driving, distinct ? 0 : aligned,
-								groups);
+						long batch = simpleStar && inputs == 2
+								? StructuralCountKernel.innerPair(cursors, driving, distinct ? 0 : aligned, groups)
+								: StructuralCountKernel.alignedStar(cursors, driving, distinct ? 0 : aligned, groups);
 						if (batch >= 0) {
 							if (total > Long.MAX_VALUE - batch) {
 								high = high.add(BigInteger.valueOf(total));
@@ -280,7 +281,9 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 			out.append("StructuralCountCursor root = c").append(driver).append(";\nwhile (root.refill()) {\n");
 			int aligned = alignedWeights(expression);
 			if (aligned >= 0) {
-				out.append("long batch = StructuralCountKernel.alignedStar(inputs, root, ")
+				out.append("long batch = StructuralCountKernel.")
+						.append(star() && inputs == 2 ? "innerPair" : "alignedStar")
+						.append("(inputs, root, ")
 						.append(distinct ? 0 : aligned)
 						.append(", groups);\n")
 						.append("""

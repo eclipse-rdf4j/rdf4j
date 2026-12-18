@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 import java.util.function.LongPredicate;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
@@ -31,6 +32,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 	private static final int CAPACITY = 1024;
 	public static final long WORKSPACE_BYTES = 512L + 2L * CAPACITY * Long.BYTES;
 
+	final boolean weightedWords = LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.directAdjacency.weightedWords");
 	public final long[] keys = new long[CAPACITY];
 	public final long[] counts = new long[CAPACITY];
 	public int index;

@@ -158,7 +158,15 @@ final class LmdbPagedCsfConsolidator {
 					contexts = oldContexts;
 				}
 
-				catalog = oldBase.arenaCatalog().freshBaseWithCsf(newCsf);
+				// A concurrently appended suffix can still refer to persistent children in the
+				// previous registry. Bound the live dependency chain, allowing a busy store
+				// to retire old sources without periodically re-encoding the entire suffix.
+				var previous = oldBase.arenaCatalog();
+				boolean preserveSources = Boolean.parseBoolean(
+						LmdbRuntimeProperties.getProperty("rdf4j.lmdb.directAdjacency.retainFoldSources", "true"))
+						&& previous.sourceRegistry().activeSourceCount() < 256
+						&& previous.hasSourceCapacityFor(4);
+				catalog = preserveSources ? previous.baseOnlyWithCsf(newCsf) : previous.freshBaseWithCsf(newCsf);
 				if (contextArena != null) {
 					LmdbAdjacencyArenaCatalog withContexts = catalog.appendRetained(contextArena);
 					catalog.close();

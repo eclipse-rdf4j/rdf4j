@@ -40,6 +40,70 @@ class LmdbNativeStructuralKernelTest {
 	private static final Input C = new Input(2);
 
 	@Test
+	void overlappingJoinReplaysOverflowWithoutConsumingEarlierWords() {
+		String setting = "rdf4j.lmdb.directAdjacency.weightedWords";
+		String prior = System.setProperty(setting, "true");
+		try {
+			checkOverlappingJoinReplaysOverflowWithoutConsumingEarlierWords();
+		} finally {
+			if (prior == null) {
+				System.clearProperty(setting);
+			} else {
+				System.setProperty(setting, prior);
+			}
+		}
+	}
+
+	private void checkOverlappingJoinReplaysOverflowWithoutConsumingEarlierWords() {
+		var left = new long[160];
+		var right = new long[160];
+		Arrays.fill(left, 2L);
+		Arrays.fill(right, 3L);
+		right[0] = 0;
+		left[140] = 1L << 61;
+		right[140] = 4;
+		var join = new Binary(Op.JOIN, A, B);
+		parity(join, 1, false, BigInteger.ONE.shiftLeft(63).add(BigInteger.valueOf(158 * 6)), left, right);
+		parity(join, 0, true, BigInteger.valueOf(159), left, right);
+	}
+
+	@Test
+	void overlappingWeightsUseAlignedBatchesAcrossRankBoundaries() {
+		String setting = "rdf4j.lmdb.directAdjacency.weightedWords";
+		String prior = System.setProperty(setting, "true");
+		try {
+			checkOverlappingWeightsUseAlignedBatchesAcrossRankBoundaries();
+		} finally {
+			if (prior == null) {
+				System.clearProperty(setting);
+			} else {
+				System.setProperty(setting, prior);
+			}
+		}
+	}
+
+	private void checkOverlappingWeightsUseAlignedBatchesAcrossRankBoundaries() {
+		var random = new Random(1773);
+		for (int offset : new int[] { 1, 63 }) {
+			long[][] degrees = new long[2][257];
+			long expected = 0;
+			for (int i = 0; i < degrees[0].length; i++) {
+				long a = degrees[0][i] = i < offset ? 1 : random.nextInt(5);
+				long b = degrees[1][i] = i < offset ? 0 : random.nextInt(5);
+				expected += a * b;
+			}
+			var join = new Binary(Op.JOIN, A, B);
+			parity(join, 0, false, BigInteger.valueOf(expected), degrees);
+			var program = new LmdbNativeStructuralKernel(join, 2, 0, false);
+			try (var left = cursor(degrees[0]); var right = cursor(degrees[1])) {
+				assertThat(program.count(new StructuralCountCursor[] { left, right }, program::wide))
+						.isEqualTo(BigInteger.valueOf(expected));
+				assertThat(left.alignedBatches).isPositive();
+			}
+		}
+	}
+
+	@Test
 	void wideMandatoryInputsSkipGapsOnBothSidesOfDriver() {
 		Expr join = A;
 		long[][] degrees = new long[31][5];

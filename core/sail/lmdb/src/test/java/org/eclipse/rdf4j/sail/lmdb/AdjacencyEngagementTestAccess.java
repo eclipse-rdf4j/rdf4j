@@ -33,6 +33,14 @@ public final class AdjacencyEngagementTestAccess {
 	private AdjacencyEngagementTestAccess() {
 	}
 
+	/** Drain previously scheduled acceleration work before obtaining the measured view. */
+	public static void awaitAdaptiveAcceleration(LmdbStore store) {
+		LmdbDirectAdjacencyStore direct = adjacency(store);
+		if (direct != null) {
+			direct.awaitAdaptiveAccelerationForTest();
+		}
+	}
+
 	/** True when the store built (or is building) an in-memory adjacency index at all. */
 	public static boolean adjacencyPresent(LmdbStore store) {
 		return adjacency(store) != null;

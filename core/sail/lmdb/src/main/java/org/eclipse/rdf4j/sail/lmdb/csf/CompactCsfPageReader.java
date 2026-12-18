@@ -346,13 +346,17 @@ class CompactCsfPageReader {
 		if ((flags & CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR) == 0) {
 			long counts = pageAddress
 					+ CompactCsfPageFormat.vectorOffset(pageAddress, CompactCsfPageFormat.ROW_QUAD_COUNTS_OFFSET_AT);
-			return Math.toIntExact(PackedLongVector.nativeGet(counts, rowIndex));
+			return hasFlag(flags, CompactCsfPageFormat.FLAG_QUAD_PLANES) ? CsfDegreeBlock.count(counts, rows, rowIndex)
+					: Math.toIntExact(PackedLongVector.nativeGet(counts, rowIndex));
 		}
 		if ((flags & CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE) != 0) {
 			return 1;
 		}
 		long starts = pageAddress
 				+ CompactCsfPageFormat.vectorOffset(pageAddress, CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT);
+		if (hasFlag(flags, CompactCsfPageFormat.FLAG_FIBER_PLANES)) {
+			return CsfDegreeBlock.count(starts, rows, rowIndex);
+		}
 		long from = PackedLongVector.nativeGet(starts, rowIndex);
 		long to = rowIndex + 1 == rows ? UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.FIBER_COUNT_AT)
 				: PackedLongVector.nativeGet(starts, rowIndex + 1);
@@ -382,6 +386,13 @@ class CompactCsfPageReader {
 	void copyRowQuadCounts(int fromRow, int length, long[] target, int targetOffset) {
 		checkRowRange(fromRow, length, target, targetOffset);
 		if (length == 0) {
+			return;
+		}
+		if (flag(CompactCsfPageFormat.FLAG_QUAD_PLANES) || (flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)
+				&& flag(CompactCsfPageFormat.FLAG_FIBER_PLANES))) {
+			for (int i = 0; i < length; i++) {
+				target[targetOffset + i] = rowQuadCount(fromRow + i);
+			}
 			return;
 		}
 		// Page fragments may share a non-unit degree even when their context counts differ.
@@ -415,6 +426,10 @@ class CompactCsfPageReader {
 		if (flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)) {
 			return rowFiberStart(rowIndex);
 		}
+		if (flag(CompactCsfPageFormat.FLAG_QUAD_PLANES)) {
+			checkRow(rowIndex);
+			return CsfDegreeBlock.before(rowQuadCountsAddress(), rowCount, rowIndex);
+		}
 		// Multi-context pages encode counts, not offsets. Sum the shorter end of this one bounded page.
 		if (rowIndex <= rowCount / 2) {
 			int quads = 0;
@@ -430,11 +445,17 @@ class CompactCsfPageReader {
 		return quads;
 	}
 
+	private int explicitQuadCount(int rowIndex) {
+		return flag(CompactCsfPageFormat.FLAG_QUAD_PLANES)
+				? CsfDegreeBlock.count(rowQuadCountsAddress(), rowCount, rowIndex)
+				: Math.toIntExact(PackedLongVector.nativeGet(rowQuadCountsAddress(), rowIndex));
+	}
+
 	int rowQuadCount(int rowIndex) {
 		checkRow(rowIndex);
 		return flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)
 				? rowFiberOffset(rowIndex + 1) - rowFiberOffset(rowIndex)
-				: Math.toIntExact(PackedLongVector.nativeGet(rowQuadCountsAddress(), rowIndex));
+				: explicitQuadCount(rowIndex);
 	}
 
 	int rowFiberStart(int rowIndex) {
@@ -587,7 +608,7 @@ class CompactCsfPageReader {
 		int rowFiberEnd = rowFiberOffset(rowIndex + 1);
 		int rowFibers = rowFiberEnd - rowFiberStart;
 		int rowQuads = flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR) ? rowFibers
-				: Math.toIntExact(PackedLongVector.nativeGet(rowQuadCountsAddress(), rowIndex));
+				: explicitQuadCount(rowIndex);
 		if (fromOrdinal > rowQuads) {
 			throw new IllegalArgumentException("quad offset out of range: " + fromOrdinal + " of " + rowQuads);
 		}
@@ -662,7 +683,7 @@ class CompactCsfPageReader {
 		int rowFiberEnd = rowFiberOffset(rowIndex + 1);
 		int rowFibers = rowFiberEnd - rowFiberStart;
 		int rowQuads = flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR) ? rowFibers
-				: Math.toIntExact(PackedLongVector.nativeGet(rowQuadCountsAddress(), rowIndex));
+				: explicitQuadCount(rowIndex);
 		if (fromOrdinal < 0 || fromOrdinal > rowQuads || length < 0) {
 			throw new IllegalArgumentException("invalid row copy range");
 		}
@@ -759,7 +780,7 @@ class CompactCsfPageReader {
 		int rowFiberEnd = rowFiberOffset(rowIndex + 1);
 		int rowFibers = rowFiberEnd - rowFiberStart;
 		int rowQuads = flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR) ? rowFibers
-				: Math.toIntExact(PackedLongVector.nativeGet(rowQuadCountsAddress(), rowIndex));
+				: explicitQuadCount(rowIndex);
 		if (fromOrdinal < 0 || fromOrdinal > rowQuads) {
 			throw new IllegalArgumentException("fromOrdinal out of range");
 		}
@@ -810,7 +831,7 @@ class CompactCsfPageReader {
 		int end = rowFiberOffset(rowIndex + 1);
 		int fibers = end - start;
 		int quads = flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR) ? fibers
-				: Math.toIntExact(PackedLongVector.nativeGet(rowQuadCountsAddress(), rowIndex));
+				: explicitQuadCount(rowIndex);
 		if (targetOrdinal < 0 || targetOrdinal >= quads) {
 			throw new IllegalArgumentException("row ordinal out of range: " + targetOrdinal + " of " + quads);
 		}
@@ -849,6 +870,10 @@ class CompactCsfPageReader {
 	private int rowFiberOffset(int rowOrdinal) {
 		if (flag(CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE)) {
 			return rowOrdinal;
+		}
+		if (flag(CompactCsfPageFormat.FLAG_FIBER_PLANES)) {
+			return rowOrdinal == rowCount ? fiberCount
+					: CsfDegreeBlock.before(rowFiberStartsAddress(), rowCount, rowOrdinal);
 		}
 		return rowOrdinal == rowCount ? fiberCount
 				: Math.toIntExact(PackedLongVector.nativeGet(rowFiberStartsAddress(), rowOrdinal));
@@ -984,7 +1009,8 @@ class CompactCsfPageReader {
 		}
 		validateStatistics(address, flags, rowCount, quadCount);
 		validateVectorSections(address, flags, usedBytes, rowCount, fiberCount, quadCount);
-		if (!hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE)) {
+		if (!hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE)
+				&& !hasFlag(flags, CompactCsfPageFormat.FLAG_FIBER_PLANES)) {
 			int offset = CompactCsfPageFormat.vectorOffset(address, CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT);
 			long vectorAddress = address + offset;
 			if (PackedLongVector.nativeGet(vectorAddress, 0) != 0
@@ -1054,7 +1080,7 @@ class CompactCsfPageReader {
 			int packed = UnsafeAccess.getUnsignedShortLE(address + offsetField);
 			boolean required = sectionRequired(section, flags, rowCount, fiberCount, quadCount);
 			if (!required) {
-				if (packed != 0) {
+				if (packed != 0 || (flags & CsfDegreeBlock.flag(section)) != 0) {
 					throw new IllegalStateException(
 							"omitted CSF vector has a physical section at field " + offsetField);
 				}
@@ -1064,6 +1090,11 @@ class CompactCsfPageReader {
 			int length = end - offset - (packed & 7);
 			if (offset < CompactCsfPageFormat.headerBytes(flags) || length < 12) {
 				throw new IllegalStateException("malformed or overlapping CSF vector at field " + offsetField);
+			}
+			if ((flags & CsfDegreeBlock.flag(section)) != 0) {
+				CsfDegreeBlock.validate(address + offset, length, rowCount, section == 1 ? fiberCount : quadCount);
+				end = offset;
+				continue;
 			}
 			int expected = expectedVectorSize(section, rowCount, fiberCount, quadCount);
 			int actual = PackedLongVector.nativeSize(address + offset, length, true);

@@ -533,6 +533,8 @@ class ImmutablePagedQuadCsfIndexTest {
 		List<Row> rows = irregularRows(2_500);
 		long before = CsfAdaptiveMemory.claimedBytes();
 		try (ImmutablePagedQuadCsfIndex index = build(1, 0, 0, rows)) {
+			long indexOnly = CsfAdaptiveMemory.claimedBytes();
+			assertThat(indexOnly > before).isEqualTo(index.rootDomain(0, 0) != null);
 			ImmutablePagedQuadCsfIndex.PartitionLookup lookup = index.partitionLookup(0, 0);
 			long[] probes = new long[5_000];
 			long[] references = new long[probes.length];
@@ -542,11 +544,12 @@ class ImmutablePagedQuadCsfIndexTest {
 			lookup.findBatch(probes, 0, probes.length, references, 0);
 			lookup.findBatch(probes, 0, probes.length, references, 0);
 			if (lookup.exactDictionaryReady()) {
-				assertThat(CsfAdaptiveMemory.claimedBytes()).isGreaterThan(before);
+				assertThat(CsfAdaptiveMemory.claimedBytes()).isGreaterThan(indexOnly);
 			}
 			lookup.close();
-			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(indexOnly);
 		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
 	}
 
 	@Test

@@ -103,7 +103,7 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 
 	/** Locate a known base member so a removal adjusts only the count of its owning partition. */
 	int partitionOfMember(long id) {
-		int type = ValueIds.isDouble(id) ? TYPE_SLOTS : ValueIds.getIdType(id);
+		int type = ValueIds.isDouble(id) ? TYPE_SLOTS : ValueIds.physicalType(id);
 		long position = -1L;
 		for (int i = 0; i < partitions.length; i++) {
 			Partition partition = partitions[i];
@@ -158,7 +158,7 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 			return unsignedBinarySearch(leftDoubles, nodeId) >= 0
 					&& unsignedBinarySearch(rightDoubles, nodeId) >= 0;
 		}
-		int type = ValueIds.getIdType(nodeId);
+		int type = ValueIds.physicalType(nodeId);
 		return type >= 0 && type < TYPE_SLOTS
 				&& contains(nodeId, type, leftFirst, leftSpans, leftDense, leftSparse)
 				&& contains(nodeId, type, rightFirst, rightSpans, rightDense, rightSparse);

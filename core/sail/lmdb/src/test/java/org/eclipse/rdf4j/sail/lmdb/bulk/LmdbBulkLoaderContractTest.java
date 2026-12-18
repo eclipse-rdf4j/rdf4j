@@ -1112,7 +1112,7 @@ class LmdbBulkLoaderContractTest {
 		assertThat(ValueIds.coreDatatypeOfCoreLiteral(coreId)).isSameAs(CoreDatatype.XSD.INTEGER);
 		assertThat(ValueIds.getIdType(customId)).isEqualTo(ValueIds.T_LITERAL);
 		assertThat(Files.readString(target.resolve("lmdbrdf.ver")))
-				.isEqualTo("rdf4j-lmdb-core-literal-reference-v1\n");
+				.isEqualTo("rdf4j-lmdb-core-literal-reference-byte-v1\n");
 	}
 
 	@Test

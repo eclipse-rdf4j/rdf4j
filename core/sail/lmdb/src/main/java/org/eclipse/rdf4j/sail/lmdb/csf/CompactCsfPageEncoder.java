@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 
 /** Encodes one immutable columnar CSF page image. */
@@ -29,6 +30,7 @@ final class CompactCsfPageEncoder {
 	private static final int CONTEXT_TAILS = 7;
 
 	private final PackedLongVector.WriteScratch vectorScratch = new PackedLongVector.WriteScratch();
+	private final boolean degreePlanes = LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.directAdjacency.degreePlanes");
 	private final VectorValues vectorValues = new VectorValues();
 	private final CompactCsfPageStatistics statistics = new CompactCsfPageStatistics();
 	private final CsfPageData.View wholeView = new CsfPageData.View();
@@ -205,7 +207,9 @@ final class CompactCsfPageEncoder {
 				layout.acceleratorDescriptor);
 
 		for (int section = 0; section < layout.offsets.length; section++) {
-			if (layout.lengths[section] > 0) {
+			if ((layout.flags & CsfDegreeBlock.flag(section)) != 0) {
+				CsfDegreeBlock.write(address + layout.offsets[section], layout.lengths[section], data, section);
+			} else if (layout.lengths[section] > 0) {
 				vectorValues.configure(data, section);
 				PackedLongVector.writeNative(address + layout.offsets[section], layout.lengths[section], vectorValues,
 						hint(section), vectorScratch);
@@ -218,6 +222,13 @@ final class CompactCsfPageEncoder {
 			int cursor) {
 		vectorValues.configure(data, section);
 		int length = PackedLongVector.measure(vectorValues, hint, vectorScratch);
+		if (degreePlanes && CsfDegreeBlock.flag(section) != 0) {
+			int bytes = CsfDegreeBlock.measure(data, section);
+			if (bytes <= length) {
+				length = bytes;
+				layout.flags |= CsfDegreeBlock.flag(section);
+			}
+		}
 		int offset = LeBytes.align8(cursor);
 		layout.offsets[section] = offset;
 		layout.lengths[section] = length;
@@ -341,6 +352,17 @@ final class CompactCsfPageEncoder {
 
 		wholeView.whole(data);
 		flags |= statistics.measureExtrema(wholeView, flags);
+		if (degreePlanes) {
+			for (int section = ROW_FIBER_STARTS; section <= ROW_QUAD_COUNTS; section++) {
+				if (vectors[section] != null) {
+					int bytes = CsfDegreeBlock.measure(wholeView, section);
+					if (bytes <= vectors[section].length) {
+						vectors[section] = CsfDegreeBlock.encode(wholeView, section, bytes);
+						flags |= CsfDegreeBlock.flag(section);
+					}
+				}
+			}
+		}
 		int cursor = CompactCsfPageFormat.headerBytes(flags);
 		for (int i = 0; i < vectors.length; i++) {
 			if (vectors[i] != null) {
