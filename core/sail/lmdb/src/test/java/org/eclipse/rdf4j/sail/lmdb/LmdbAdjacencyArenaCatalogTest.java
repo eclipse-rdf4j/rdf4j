@@ -18,6 +18,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -164,6 +165,41 @@ class LmdbAdjacencyArenaCatalogTest {
 			first.close();
 			second.close();
 		}
+	}
+
+	@Test
+	void overlappingRegistryLifetimesChargeSharedLeavesOnce() {
+		var account = new LmdbAdjacencyMemoryAccount(1 << 20);
+		var original = new LmdbAdjacencySourceRegistry();
+		var rotated = original.rotated();
+		try (var shared = owner(account, 4096); var fresh = owner(account, 8192)) {
+			int oldId = original.registerArena(shared.arena(), shared, null);
+			int freshId = rotated.registerArena(fresh.arena(), fresh, null);
+			int newId = rotated.registerArena(shared.arena(), shared, null);
+			assertThat(newId).isNotEqualTo(oldId);
+			original.activateCurrent(oldId);
+			rotated.activateCurrent(freshId);
+			rotated.activateCurrent(newId);
+			try {
+				var seen = new IdentityHashMap<LmdbAdjacencyDeltaArenaOwner, Boolean>();
+				assertThat(original.uniqueCurrentBytes(seen) + rotated.uniqueCurrentBytes(seen)).isEqualTo(12288);
+				assertThat(account.chargedBytes(MemoryKind.DELTA)).isEqualTo(12288);
+			} finally {
+				original.deactivateCurrent(oldId);
+				original.release(oldId);
+				try {
+					assertThat(account.chargedBytes(MemoryKind.DELTA)).isEqualTo(12288);
+					assertThat(rotated.currentDeltaPhysicalBytes()).isEqualTo(12288);
+				} finally {
+					rotated.deactivateCurrent(newId);
+					rotated.deactivateCurrent(freshId);
+					rotated.release(newId);
+					rotated.release(freshId);
+				}
+			}
+			assertThat(account.chargedBytes(MemoryKind.RETAINED_SNAPSHOT)).isEqualTo(12288);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test

@@ -805,6 +805,13 @@ class LmdbDirectAdjacencyConsolidationTest {
 		checkPressuredPrefixFold(100_000, 8);
 	}
 
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void pressuredPrefixFoldRelocatesNestedHubDirectories() throws Exception {
+		// Alternating repaired and untouched windows overflow a 64-child directory.
+		checkPressuredPrefixFold(300_000, 34);
+	}
+
 	private void checkPressuredPrefixFold(int degree, int windows) throws Exception {
 		store.eagerFoldingForTest(false);
 		commitAdds(S1, P1, 10_000, degree);

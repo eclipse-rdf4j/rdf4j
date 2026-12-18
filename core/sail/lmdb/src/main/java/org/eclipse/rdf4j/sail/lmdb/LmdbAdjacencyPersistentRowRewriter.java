@@ -112,7 +112,7 @@ final class LmdbAdjacencyPersistentRowRewriter {
 	static Plan plan(LmdbAdjacencyDeltaApplier.OldRun old,
 			LmdbAdjacencySupernodeRewriter.SortedMutationSource mutations, ContextCatalog contexts,
 			long targetLeafEdges,
-			long targetLeafBytes) {
+			long targetLeafBytes, boolean relocate) {
 		LmdbAdjacencyRunCodec.PersistentNode rootNode = LmdbAdjacencyRunCodec.persistentNode(old.catalog, old.handle);
 		LmdbAdjacencySourceRegistry registry = old.catalog.sourceRegistry();
 		long firstNeighbor = LmdbAdjacencyRunCodec.neighborAt(old.catalog, old.handle, 0);
@@ -120,7 +120,7 @@ final class LmdbAdjacencyPersistentRowRewriter {
 		TreeChild oldRoot = TreeChild.reused(firstNeighbor, firstContext, rootNode.edgeCount(), 0,
 				old.catalog.sourceIdFor(old.handle, LmdbAdjacencyRunCodec.LEAF_RUN_SLICE),
 				old.catalog.unpackLocalRef(old.handle), LmdbAdjacencyRunCodec.PERSISTENT_CHILD_NODE, rootNode.level());
-		return plan(registry, oldRoot, mutations, contexts, targetLeafEdges, targetLeafBytes);
+		return plan(registry, oldRoot, mutations, contexts, targetLeafEdges, targetLeafBytes, relocate);
 	}
 
 	static Plan planRange(LmdbAdjacencyDeltaApplier.OldRun old,
@@ -129,17 +129,17 @@ final class LmdbAdjacencyPersistentRowRewriter {
 		var slice = LmdbAdjacencyRunCodec.wholePersistentSource(old.catalog, old.contexts, old.handle);
 		var range = TreeChild.reused(slice.firstNeighbor, slice.firstContext, slice.count, slice.sourceOrdinal,
 				slice.sourceId, slice.sourceRef, slice.kind, -1);
-		return plan(slice.registry, range, mutations, contexts, targetLeafEdges, targetLeafBytes);
+		return plan(slice.registry, range, mutations, contexts, targetLeafEdges, targetLeafBytes, false);
 	}
 
 	private static Plan plan(LmdbAdjacencySourceRegistry registry, TreeChild oldRoot,
 			LmdbAdjacencySupernodeRewriter.SortedMutationSource mutations, ContextCatalog contexts,
-			long targetLeafEdges, long targetLeafBytes) {
+			long targetLeafEdges, long targetLeafBytes, boolean relocate) {
 		Counters counters = new Counters();
 		int maxLeafEdges = Math.toIntExact(Math.max(1, Math.min(4_096L, targetLeafEdges)));
 		long maxLeafBytes = Math.max(1, Math.min(64L << 10, targetLeafBytes));
 		Rewrite rewrite = rewriteChild(registry, oldRoot, mutations, 0, mutations.size(), contexts, maxLeafEdges,
-				maxLeafBytes, counters);
+				maxLeafBytes, counters, relocate);
 		if (!rewrite.changed) {
 			return new Plan(false, registry, oldRoot, counters);
 		}
@@ -161,7 +161,7 @@ final class LmdbAdjacencyPersistentRowRewriter {
 
 	private static Rewrite rewriteChild(LmdbAdjacencySourceRegistry registry, TreeChild old,
 			LmdbAdjacencySupernodeRewriter.SortedMutationSource mutations, int from, int to, ContextCatalog contexts,
-			int maxLeafEdges, long maxLeafBytes, Counters counters) {
+			int maxLeafEdges, long maxLeafBytes, Counters counters, boolean relocate) {
 		if (old.kind != LmdbAdjacencyRunCodec.PERSISTENT_CHILD_NODE) {
 			return rewriteLeaf(registry, old, mutations, from, to, contexts, maxLeafEdges, maxLeafBytes, counters);
 		}
@@ -185,22 +185,25 @@ final class LmdbAdjacencyPersistentRowRewriter {
 			while (mutation < to && mutationChildren[mutation - from] == childIndex) {
 				mutation++;
 			}
-			if (childMutationFrom == mutation) {
+			if (childMutationFrom == mutation
+					&& (!relocate || child.kind != LmdbAdjacencyRunCodec.PERSISTENT_CHILD_NODE)) {
 				output.add(child);
 				continue;
 			}
 			Rewrite childRewrite = rewriteChild(registry, child, mutations, childMutationFrom, mutation, contexts,
-					maxLeafEdges, maxLeafBytes, counters);
+					maxLeafEdges, maxLeafBytes, counters, relocate);
 			changed |= childRewrite.changed;
 			output.addAll(childRewrite.children);
 		}
 		if (mutation != to) {
 			throw new IllegalStateException("persistent mutation routing did not consume every mutation");
 		}
-		if (!changed) {
+		if (!changed && !relocate) {
 			return new Rewrite(false, List.of(old));
 		}
-		return new Rewrite(true, packNodes(old.level, output));
+		// An untouched subtree still needs local IDs if a sibling changes. The top-level plan
+		// discards all staged directories when every mutation was idempotent.
+		return new Rewrite(changed, packNodes(old.level, output));
 	}
 
 	// A borrowed range may cover millions of pairs. Seek the first touched window by ordinal,

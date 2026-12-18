@@ -298,26 +298,45 @@ final class LmdbAdjacencySupernodeRewriter {
 		}
 	}
 
-	// A flat directory has bounded fanout. Import only terminal slices whose references
-	// are physical offsets. Nested directories still contain registry-local child IDs.
+	// Only terminal slices have registry-independent offsets. Rebuild directory descriptors with
+	// destination IDs, bounding the walk by the work of two full levels regardless of hub degree.
+	private static final int MAX_REBASE_CHILDREN = LmdbAdjacencyRunCodec.PERSISTENT_FANOUT
+			* (LmdbAdjacencyRunCodec.PERSISTENT_FANOUT + 1);
+
 	static boolean canRebase(LmdbAdjacencyDeltaApplier.OldRun old, LmdbAdjacencySourceRegistry target) {
-		if (!target.sameFamily(old.catalog.sourceRegistry())
-				|| !LmdbAdjacencyRunCodec.persistentComposite(old.catalog, old.handle)) {
+		var registry = old.catalog.sourceRegistry();
+		if (!target.sameFamily(registry) || !LmdbAdjacencyRunCodec.persistentComposite(old.catalog, old.handle)) {
 			return false;
 		}
 		var root = LmdbAdjacencyRunCodec.persistentNode(old.catalog, old.handle);
-		if (root.level() != 0 || !target.hasCapacityFor(root.childCount() + 1)) {
-			return false;
+		int remaining = rebaseBudget(registry, root, MAX_REBASE_CHILDREN);
+		return remaining >= 0 && target.hasCapacityFor(MAX_REBASE_CHILDREN - remaining + 1);
+	}
+
+	private static int rebaseBudget(LmdbAdjacencySourceRegistry registry, LmdbAdjacencyRunCodec.PersistentNode node,
+			int remaining) {
+		remaining -= node.childCount();
+		if (remaining < 0) {
+			return -1;
 		}
-		for (int i = 0; i < root.childCount(); i++) {
-			var child = root.child(i);
-			if (child.kind != LmdbAdjacencyRunCodec.LEAF_CSF_SLICE
+		for (int i = 0; i < node.childCount(); i++) {
+			var child = node.child(i);
+			if (child.kind == LmdbAdjacencyRunCodec.PERSISTENT_CHILD_NODE) {
+				var nested = LmdbAdjacencyRunCodec.persistentNode(registry, child.sourceId, child.sourceRef);
+				if (nested.level() != node.level() - 1) {
+					return -1;
+				}
+				remaining = rebaseBudget(registry, nested, remaining);
+				if (remaining < 0) {
+					return -1;
+				}
+			} else if (child.kind != LmdbAdjacencyRunCodec.LEAF_CSF_SLICE
 					&& (child.kind != LmdbAdjacencyRunCodec.LEAF_RUN_SLICE
-							|| old.catalog.sourceRegistry().deltaOwner(child.sourceId) == null)) {
-				return false;
+							|| registry.deltaOwner(child.sourceId) == null)) {
+				return -1;
 			}
 		}
-		return true;
+		return remaining;
 	}
 
 	static RewritePlan plan(LmdbAdjacencyDeltaApplier.OldRun old, SortedMutationSource mutations,
@@ -330,7 +349,7 @@ final class LmdbAdjacencySupernodeRewriter {
 		}
 		if (LmdbAdjacencyRunCodec.persistentComposite(old.catalog, old.handle)) {
 			return new RewritePlan(LmdbAdjacencyPersistentRowRewriter.plan(old, mutations, contexts, targetLeafEdges,
-					targetLeafBytes));
+					targetLeafBytes, foreignSources));
 		}
 		long oldCount = LmdbAdjacencyRunCodec.edgeCount(old.catalog, old.handle);
 		long byteBoundEdges = Math.max(1, targetLeafBytes / (Long.BYTES * 2));
