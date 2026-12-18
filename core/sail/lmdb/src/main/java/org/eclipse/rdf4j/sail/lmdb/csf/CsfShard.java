@@ -150,6 +150,17 @@ final class CsfShard {
 		return UnsafeAccess.getIntLE(address + INTEGER_ROWS_AT) != 0;
 	}
 
+	/** A mixed page remains a candidate. A uniform page can reject a disjoint graph without opening it. */
+	boolean pageMayContainContext(int page, long context) {
+		return context < 0 || (summaryInt(page, 0) & CompactCsfPageFormat.FLAG_COMMON_CONTEXT) == 0
+				|| summaryLong(page, CompactCsfPageFormat.COMMON_CONTEXT_AT) == context;
+	}
+
+	long pageCommonContext(int page) {
+		return (summaryInt(page, 0) & CompactCsfPageFormat.FLAG_COMMON_CONTEXT) == 0 ? -1L
+				: summaryLong(page, CompactCsfPageFormat.COMMON_CONTEXT_AT);
+	}
+
 	boolean hasCommonContext() {
 		return UnsafeAccess.getIntLE(address + UNIFORM_GRAPH_AT) != 0;
 	}

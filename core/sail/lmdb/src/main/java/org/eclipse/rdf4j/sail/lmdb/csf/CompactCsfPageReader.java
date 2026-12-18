@@ -295,14 +295,6 @@ class CompactCsfPageReader {
 		return flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT);
 	}
 
-	/** Conservative header-only test on an already validated immutable page; mixed pages remain candidates. */
-	static boolean mayContainContext(long pageAddress, long rawContext) {
-		return rawContext < 0
-				|| (UnsafeAccess.getUnsignedShortLE(pageAddress + CompactCsfPageFormat.FLAGS_AT)
-						& CompactCsfPageFormat.FLAG_COMMON_CONTEXT) == 0
-				|| UnsafeAccess.getLongLE(pageAddress + CompactCsfPageFormat.COMMON_CONTEXT_AT) == rawContext;
-	}
-
 	long commonContext() {
 		if (!hasCommonContext()) {
 			throw new IllegalStateException("page does not have a common context");

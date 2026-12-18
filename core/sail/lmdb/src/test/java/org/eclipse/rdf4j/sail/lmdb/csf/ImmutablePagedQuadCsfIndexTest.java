@@ -896,12 +896,15 @@ class ImmutablePagedQuadCsfIndexTest {
 
 						ImmutablePagedQuadCsfIndex.RowCursor cursor = new ImmutablePagedQuadCsfIndex.RowCursor();
 						index.resolve(reference, cursor, wanted);
+						assertThat(cursor.edgeCount()).isEqualTo(2);
+						assertThat(CompactCsfPageReader.DECODES.sum() - before)
+								.as("uniform fragment degrees come from the shard")
+								.isZero();
+						assertThat(cursor.neighborAt(0)).isEqualTo(id(1, 21));
+						assertThat(cursor.neighborAt(1)).isEqualTo(Long.MIN_VALUE + 130);
 						assertThat(CompactCsfPageReader.DECODES.sum() - before)
 								.as("only the two matching physical fragments are materialized")
 								.isEqualTo(2);
-						assertThat(cursor.edgeCount()).isEqualTo(2);
-						assertThat(cursor.neighborAt(0)).isEqualTo(id(1, 21));
-						assertThat(cursor.neighborAt(1)).isEqualTo(Long.MIN_VALUE + 130);
 						assertThat(cursor.lowerBound(0, Long.MIN_VALUE + 130, wanted)).isEqualTo(1);
 						long[] neighbors = new long[2];
 						long[] contexts = new long[2];

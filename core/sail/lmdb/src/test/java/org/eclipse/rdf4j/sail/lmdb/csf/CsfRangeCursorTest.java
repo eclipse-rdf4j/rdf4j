@@ -141,6 +141,33 @@ class CsfRangeCursorTest {
 	}
 
 	@Test
+	void contextProofsDoNotOpenPageHeaders() throws IOException {
+		assertSummaryReads("ImmutablePagedQuadCsfIndex$RowCursor", "nextContextCandidate", "contextSpanCommonContext");
+		assertSummaryReads("ImmutablePagedQuadCsfIndex$KeyCursor", "advance");
+	}
+
+	private static void assertSummaryReads(String owner, String... names) throws IOException {
+		try (var bytes = CsfRangeCursorTest.class.getResourceAsStream(owner + ".class")) {
+			var methods = ClassFile.of()
+					.parse(bytes.readAllBytes())
+					.methods()
+					.stream()
+					.filter(method -> List.of(names).contains(method.methodName().stringValue()))
+					.toList();
+			assertThat(methods).hasSize(names.length);
+			for (var method : methods) {
+				assertThat(method.code()
+						.orElseThrow()
+						.elementStream()
+						.filter(InvokeInstruction.class::isInstance)
+						.map(instruction -> ((InvokeInstruction) instruction).name().stringValue()))
+								.as(owner + "." + method.methodName().stringValue())
+								.doesNotContain("pageAddress", "validatedPageAddress");
+			}
+		}
+	}
+
+	@Test
 	void advancingDoesNotResolvePayload() throws IOException {
 		try (var bytes = getClass().getResourceAsStream("ImmutablePagedQuadCsfIndex$PageCursor.class")) {
 			var advance = ClassFile.of()
@@ -164,6 +191,13 @@ class CsfRangeCursorTest {
 		var plan = plan();
 		var index = build(plan);
 		var cursor = index.keyDomain(0, 0).pageCursor();
+		var keys = index.keyDomain(0, 0).cursor();
+		var candidates = index.keyDomain(0, 0).contextCandidateCursor(0);
+		assertThat(keys.advance()).isTrue();
+		var row = new ImmutablePagedQuadCsfIndex.RowCursor();
+		long reference = index.findLocalReference(0, 0, 130);
+		index.resolveContextSlice(reference, row, -1);
+		assertThat(row.edgeCount()).isEqualTo(2);
 		try (var retained = ImmutablePagedQuadCsfIndex.mergeMaterializedFragments(plan,
 				new ImmutablePagedQuadCsfIndex[] { index }, (nativeBytes, javaBytes) -> () -> {
 				})) {
@@ -171,6 +205,18 @@ class CsfRangeCursorTest {
 				assertThat(cursor.advance()).isTrue();
 				assertThat(cursor.quads()).isEqualTo(2);
 			}
+			assertThatThrownBy(() -> index.resolveContextSlice(reference, row, -1))
+					.isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(() -> index.resolve(reference, row, 0)).isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(() -> index.resolve(reference, row)).isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(keys::key).isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(keys::edgeCount).isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(candidates::advance).isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(() -> keys.fillRootCounts(new long[1], 0, new long[1], 0, 1))
+					.isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(row::edgeCount).isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(() -> row.contextSpanCommonContext(0)).isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(() -> row.nextContextCandidate(0, 0)).isInstanceOf(IllegalStateException.class);
 			assertThatThrownBy(cursor::quads).isInstanceOf(IllegalStateException.class);
 			assertThatThrownBy(() -> cursor.rootAt(0)).isInstanceOf(IllegalStateException.class);
 			assertThat(retained.keyDomain(0, 0).pageCursor().advance()).isTrue();
