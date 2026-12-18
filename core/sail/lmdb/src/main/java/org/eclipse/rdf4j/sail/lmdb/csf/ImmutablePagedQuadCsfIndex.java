@@ -5014,37 +5014,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		private void resolve(ImmutablePagedQuadCsfIndex owner, long localReference) {
-			if (this.owner == owner && this.localReference == localReference && boundContext < 0) {
-				return;
-			}
-			this.localReference = Long.MIN_VALUE;
-			borrowedNextQuad = -1L;
-			if (this.owner != owner) {
-				this.owner = owner;
-				loadedPageId = CompactCsfPageFormat.NO_PAGE;
-			}
-			int pageId = unpackPageId(localReference);
-			int localRow = unpackLocalRow(localReference);
-			loadPage(pageId);
-			if (localRow >= this.rowCount() || this.continuation()) {
-				throw new IllegalArgumentException("CSF handle does not identify a first-row coordinate");
-			}
-			boolean lastRow = localRow == this.rowCount() - 1;
-			long row = lastRow ? this.lastRow() : 0;
-			long count = this.rowQuadCount(localRow);
-			boolean ordered = this.allOrderedIntegerNeighbors();
-			boolean singlePage = !lastRow || pageId + 1 == owner.pageCount
-					|| !owner.isExtentContinuation(pageId + 1, row);
-			count = resolveContiguous(pageId, row, count, singlePage, ordered);
-			this.localReference = localReference;
-			this.boundContext = -1L;
-			this.contextSlice = false;
-			this.firstPageId = pageId;
-			this.firstLocalRow = localRow;
-			this.expectedRow = row;
-			this.edgeCount = count;
-			this.orderedIntegerDomain = ordered;
-			this.singlePageRow = singlePage;
+			resolvePhysicalRow(owner, localReference, -1L, false);
 		}
 
 		private void resolve(ImmutablePagedQuadCsfIndex owner, long localReference, long rawContext) {
@@ -5112,8 +5082,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		private void resolveContextSlice(ImmutablePagedQuadCsfIndex owner, long localReference, long rawContext) {
+			resolvePhysicalRow(owner, localReference, rawContext, true);
+		}
+
+		private void resolvePhysicalRow(ImmutablePagedQuadCsfIndex owner, long localReference, long rawContext,
+				boolean slice) {
 			if (this.owner == owner && this.localReference == localReference && boundContext == rawContext
-					&& contextSlice) {
+					&& contextSlice == slice) {
 				return;
 			}
 			this.localReference = Long.MIN_VALUE;
@@ -5124,25 +5099,29 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			int page = unpackPageId(localReference);
 			int localRow = unpackLocalRow(localReference);
-			long address = owner.pageAddress(page);
-			int rows = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ROW_COUNT_AT);
-			if (localRow >= rows || (UnsafeAccess.getUnsignedShortLE(address + CompactCsfPageFormat.FLAGS_AT)
-					& CompactCsfPageFormat.FLAG_CONTINUATION) != 0) {
+			int shardId = owner.shardForPage(page);
+			CsfShard shard = owner.shardAt(shardId);
+			int localPage = page - owner.firstPage(shardId);
+			int rows = shard.summaryInt(localPage, CompactCsfPageFormat.ROW_COUNT_AT);
+			int flags = shard.summaryInt(localPage, 0);
+			if (localRow >= rows || (flags & CompactCsfPageFormat.FLAG_CONTINUATION) != 0) {
 				throw new IllegalArgumentException("CSF handle does not identify a first-row coordinate");
 			}
-			long row = localRow == rows - 1
-					? UnsafeAccess.getLongLE(address + CompactCsfPageFormat.LAST_ROW_AT)
-					: 0L;
 			boolean last = localRow == rows - 1;
-			long count = CompactCsfPageReader.trustedRowQuadCount(address, localRow);
-			boolean ordered = (UnsafeAccess.getUnsignedShortLE(address + CompactCsfPageFormat.FLAGS_AT)
-					& CompactCsfPageFormat.FLAG_ALL_ORDERED_INTEGER_NEIGHBORS) != 0;
+			long row = last ? shard.pageLastRow(localPage) : 0L;
+			// Page extrema count quads, including repeated neighbors in different contexts.
+			// Only a nonuniform page needs the count vector. Payload binding waits for the first read.
+			int minimum = shard.summaryInt(localPage, CompactCsfPageFormat.MIN_ROW_DEGREE_AT);
+			long count = minimum == shard.summaryInt(localPage, CompactCsfPageFormat.MAX_ROW_DEGREE_AT)
+					? minimum
+					: CompactCsfPageReader.trustedRowQuadCount(shard.validatedPageAddress(localPage), localRow);
+			boolean ordered = (flags & CompactCsfPageFormat.FLAG_ALL_ORDERED_INTEGER_NEIGHBORS) != 0;
 			boolean singlePage = !last || page + 1 == owner.pageCount
 					|| !owner.isExtentContinuation(page + 1, row);
 			count = resolveContiguous(page, row, count, singlePage, ordered);
 			this.localReference = localReference;
 			this.boundContext = rawContext;
-			this.contextSlice = true;
+			this.contextSlice = slice;
 			this.firstPageId = page;
 			this.firstLocalRow = localRow;
 			this.expectedRow = row;

@@ -577,6 +577,33 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void rowDegreeDefersBindingUntilPayloadIsRequested() {
+		for (int lastDegree : new int[] { 2, 3 }) {
+			try (var index = build(1, 0, 0, List.of(
+					new Row(10L, new long[] { 20, 20 }, new long[] { 0, 500 }),
+					new Row(42L, lastDegree == 2 ? new long[] { 23, 25 } : new long[] { 23, 25, 27 },
+							new long[lastDegree])))) {
+				assertThat(index.pageCount()).isOne();
+				long first = index.findLocalReference(0, 0, 10L);
+				long last = index.findLocalReference(0, 0, 42L);
+				var row = new ImmutablePagedQuadCsfIndex.RowCursor();
+				long before = CompactCsfPageReader.DECODES.sum();
+				index.resolve(first, row);
+				assertThat(row.edgeCount()).isEqualTo(2);
+				index.resolveContextSlice(last, row, -1L);
+				assertThat(row.edgeCount()).isEqualTo(lastDegree);
+				index.resolve(last, row);
+				assertThat(row.edgeCount()).isEqualTo(lastDegree);
+				assertThat(CompactCsfPageReader.DECODES.sum() - before).isZero();
+				assertThat(row.neighborAt(lastDegree - 1)).isEqualTo(lastDegree == 2 ? 25L : 27L);
+				assertThat(CompactCsfPageReader.DECODES.sum() - before).isOne();
+				index.resolve(first, row);
+				assertThat(row.contextAt(1)).isEqualTo(500L);
+			}
+		}
+	}
+
+	@Test
 	void contextMetadataAndPageCountsKeepContinuationCoordinatesAndMixedPagesExact() {
 		try (ImmutablePagedQuadCsfIndex index = buildFragments(0, 0, List.of(
 				List.of(new Row(10L, new long[] { 5L }, new long[] { 0L }),
@@ -1183,7 +1210,9 @@ class ImmutablePagedQuadCsfIndexTest {
 			index.resolve(reference, resolved);
 			assertThat(resolved.edgeCount()).isEqualTo(2);
 			assertThat(resolved.singlePageRow()).isFalse();
-			assertThat(CompactCsfPageReader.DECODES.sum() - before).as("only the head is bound").isOne();
+			assertThat(CompactCsfPageReader.DECODES.sum() - before)
+					.as("shard summaries cover the head and continuation")
+					.isZero();
 			assertThat(resolved.neighborAt(0)).isEqualTo(id(1, 1024));
 			assertThat(CompactCsfPageReader.DECODES.sum() - before).isOne();
 			assertThat(resolved.neighborAt(1)).isEqualTo(id(1, 1025));
