@@ -71,7 +71,9 @@
 							<execution>
 								<id>attach-jelly-wrapper-javadocs</id>
 								<phase>package</phase>
-								<goals><goal>jar</goal></goals>
+								<goals>
+									<goal>jar</goal>
+								</goals>
 								<configuration>
 									<classifier>javadoc</classifier>
 									<classesDirectory>${project.basedir}/src/main/javadoc</classesDirectory>
