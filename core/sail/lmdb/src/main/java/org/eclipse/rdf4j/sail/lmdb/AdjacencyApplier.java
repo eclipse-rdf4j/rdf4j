@@ -80,9 +80,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private final ConcurrentLinkedQueue<Runnable> inbox = new ConcurrentLinkedQueue<>();
 	private final Set<AdjacencyState<B, O>> liveStates = ConcurrentHashMap.newKeySet();
 	private final Set<AdjacencyRetentionHold> holds = ConcurrentHashMap.newKeySet();
-	/** Busy-wait budget before a waiter parks: spins, then yields (see {@link #awaitApplied}). */
-	static final int SPINS_BEFORE_YIELD = 2_048;
-	static final int SPINS_BEFORE_PARK = SPINS_BEFORE_YIELD + 64;
+	/** After a short spin, wait for publication. A scheduler yield can outlast the entire fold. */
+	private static final int SPINS_BEFORE_PARK = 16_384;
 
 	private final ReentrantLock waitLock = new ReentrantLock();
 	private final Condition changed = waitLock.newCondition();
@@ -310,11 +309,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			if (state.appliedRevision() >= revision) {
 				return true;
 			}
-			if (spin < SPINS_BEFORE_YIELD) {
-				Thread.onSpinWait();
-			} else {
-				Thread.yield();
-			}
+			Thread.onSpinWait();
 		}
 		waitLock.lock();
 		try {

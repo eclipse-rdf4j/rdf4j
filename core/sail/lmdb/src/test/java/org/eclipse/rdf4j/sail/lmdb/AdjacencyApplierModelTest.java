@@ -20,6 +20,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import java.io.IOException;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.instruction.InvokeInstruction;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -638,6 +641,28 @@ class AdjacencyApplierModelTest {
 			harness.run(Op.RESUME);
 			harness.settle();
 			assertEquals(harness.log.headRevision(), harness.applier.state().appliedRevision());
+		}
+	}
+
+	@Test
+	void publicationWaitDoesNotYieldTheCommitterToTheScheduler() throws IOException {
+		// A single yield can cost an entire scheduling slice. Check the wait policy without a wall-clock assertion.
+		try (var bytes = AdjacencyApplier.class.getResourceAsStream("AdjacencyApplier.class")) {
+			var wait = ClassFile.of()
+					.parse(bytes.readAllBytes())
+					.methods()
+					.stream()
+					.filter(method -> method.methodName().equalsString("awaitApplied"))
+					.findFirst()
+					.orElseThrow();
+			assertFalse(wait.code()
+					.orElseThrow()
+					.elementStream()
+					.filter(InvokeInstruction.class::isInstance)
+					.map(InvokeInstruction.class::cast)
+					.anyMatch(call -> call.owner().asInternalName().equals("java/lang/Thread")
+							&& call.name().equalsString("yield")),
+					"commit waits must avoid Thread.yield");
 		}
 	}
 
