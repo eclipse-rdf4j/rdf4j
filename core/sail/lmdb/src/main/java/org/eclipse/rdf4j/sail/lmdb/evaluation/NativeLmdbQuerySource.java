@@ -22,6 +22,7 @@ import java.util.OptionalLong;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -1578,6 +1579,15 @@ public interface NativeLmdbQuerySource {
 		default void publishIriPrefixWeight(long page, String prefix, long matched) {
 		}
 
+		/**
+		 * Reduce a complete incoming string-literal page or return -1. The callback borrows read-only unsigned LEB128
+		 * byte lengths and quad weights followed by the corresponding UTF-8 labels.
+		 */
+		@InternalUseOnly
+		default long reduceLexicalRuns(long page, ToLongFunction<byte[]> reducer) {
+			return -1;
+		}
+
 		/** Exact sum of code point lengths weighted by quads. Page -1 addresses the entire incoming domain. */
 		@InternalUseOnly
 		default long lexicalLengthSum(long page) {
@@ -1717,6 +1727,18 @@ public interface NativeLmdbQuerySource {
 			long quadCount();
 
 			long firstRow();
+
+			/** Last physical root, including the prefix of any run continuing on the next page. */
+			@InternalUseOnly
+			default long lastRow() {
+				return rowAt(rowCount() - 1);
+			}
+
+			/** Upper bound on each physical row's quad count. A logical row may span several pages. */
+			@InternalUseOnly
+			default long headerMaxRowDegree() {
+				return quadCount();
+			}
 
 			/** First neighbor stored in the page header; does not decode the neighbor vector. */
 			default long firstNeighbor() {

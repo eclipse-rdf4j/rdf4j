@@ -238,6 +238,33 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void refusedPageCopiesKeepBoundsAndReleaseScratch(@TempDir File dir) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		ValueStore store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long id = store.storeValue(store.createLiteral("dictionary label"));
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false);
+					var builder = new LmdbLexicalRuns.Builder(new LmdbLexicalRuns.Budget(account))) {
+				worker.collectRuns(builder);
+				worker.reset();
+				assertTrue(worker.accept(id, 3));
+				account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+				assertNull(builder.finish());
+				long[] words = new long[6];
+				worker.write(words, 0);
+				assertEquals(48, words[5]);
+				assertTrue(account.refusedBytes() > 0);
+			}
+			assertEquals(0, account.totalChargedBytes());
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void consumesBorrowedOverlayChunksWithoutSeeking(@TempDir File dir) throws Exception {
 		ValueStore store = newDictionary(dir, true);
 		try {

@@ -31,16 +31,21 @@ final class LmdbAdjacencyCsfMemoryBudget implements ImmutablePagedQuadCsfIndex.M
 
 	/** Each streamed shard or root owns its charges independently, including after fragment roots are merged. */
 	static ImmutablePagedQuadCsfIndex.MemoryBudget incremental(LmdbAdjacencyMemoryAccount account) {
+		return incremental(account, MemoryKind.BASE, MemoryKind.JAVA_METADATA);
+	}
+
+	static ImmutablePagedQuadCsfIndex.MemoryBudget incremental(LmdbAdjacencyMemoryAccount account,
+			MemoryKind nativeKind, MemoryKind metadataKind) {
 		Objects.requireNonNull(account, "account");
 		return (nativeBytes, modeledJavaBytes) -> {
-			Charge nativeCharge = account.tryCharge(MemoryKind.BASE, nativeBytes);
+			Charge nativeCharge = account.tryCharge(nativeKind, nativeBytes);
 			if (nativeCharge == null) {
 				throw new LmdbAdjacencyMemoryRefusedException(
 						"paged CSF native reservation of " + nativeBytes + " bytes refused");
 			}
 			Charge metadataCharge = null;
 			try {
-				metadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, modeledJavaBytes);
+				metadataCharge = account.tryCharge(metadataKind, modeledJavaBytes);
 				if (metadataCharge == null) {
 					throw new LmdbAdjacencyMemoryRefusedException(
 							"paged CSF metadata reservation of " + modeledJavaBytes + " bytes refused");

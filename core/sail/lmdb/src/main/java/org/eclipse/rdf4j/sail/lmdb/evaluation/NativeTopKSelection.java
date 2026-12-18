@@ -140,6 +140,15 @@ final class NativeTopKSelection<T> {
 		return candidate;
 	}
 
+	/** Equal leading scores can lose only when encounter order is the sole remaining tie-breaker. */
+	boolean rejectsLaterIntegerUpperBound(long upperBound) {
+		if (heap.size() < capacity || capacity == 0 || ascending[0] || heap.element().kinds[0] != INTEGER) {
+			return false;
+		}
+		long cutoff = heap.element().primitives[0];
+		return upperBound < cutoff || upperBound == cutoff && ascending.length == 1;
+	}
+
 	/** Promote the current keys and recycle the heap's worst entry. The payload is set only after admission. */
 	Entry<T> admit() {
 		return admit(nextOrdinal++, 0L);

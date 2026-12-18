@@ -16,6 +16,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.Executor;
+import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -827,6 +828,15 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public long reduceLexicalRuns(long page, ToLongFunction<byte[]> reducer) {
+		page = physicalPage(page, 1);
+		byte[] runs = page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
+				? base.lexicalRuns(basePredicateOrdinal, plane, baseKeys.pageCount(), page)
+				: null;
+		return runs == null ? -1 : reducer.applyAsLong(runs);
+	}
+
+	@Override
 	public long lexicalLengthSum(long page) {
 		page = physicalPage(page, 1);
 		return page >= -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
@@ -1168,6 +1178,16 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		@Override
 		public long firstRow() {
 			return partial() ? rowAt(0) : delegate.firstRoot();
+		}
+
+		@Override
+		public long lastRow() {
+			return partial() ? rowAt(rowCount() - 1) : delegate.lastRoot();
+		}
+
+		@Override
+		public long headerMaxRowDegree() {
+			return replacement != null ? replacement.size : delegate.maxRowDegree();
 		}
 
 		@Override

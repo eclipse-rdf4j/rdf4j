@@ -691,6 +691,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		private static final class WriterBuffers {
 			private Value[][] values = new Value[1][];
 			private Term[][] terms = new Term[1][];
+			private long[] termIds;
 			private Value[] spare;
 			private int base;
 			private int touchedTerms;
@@ -1017,6 +1018,12 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		/** Called only while the dictionary reader is active. Retain complete, independently owned terms only. */
 		public int captureTerms(int start, int length, LongFunction<Term> resolve) {
 			assert Thread.holdsLock(producer);
+			// Terms belong to this capture. Never carry a hit across pulls or dictionary readers.
+			Term[] previous = null;
+			if (buffers.termIds == null) {
+				buffers.termIds = new long[columns.length];
+			}
+			long[] ids = buffers.termIds;
 			for (int offset = 0; offset < length; offset++) {
 				int physicalRow = physicalRow(start + offset);
 				Term[] terms = buffers.terms(offset, columns.length);
@@ -1027,12 +1034,13 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 						if (!isBound(id)) {
 							terms[i] = null;
 						} else {
-							terms[i] = resolve.apply(id);
+							terms[i] = previous != null && ids[i] == id ? previous[i] : resolve.apply(id);
 							if (terms[i] == null) {
 								return offset;
 							}
 							bound++;
 						}
+						ids[i] = id;
 					}
 				} catch (RuntimeException failure) {
 					if (offset == 0) {
@@ -1042,6 +1050,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					return offset;
 				}
 				sizes[offset] = bound;
+				previous = terms;
 			}
 			return length;
 		}

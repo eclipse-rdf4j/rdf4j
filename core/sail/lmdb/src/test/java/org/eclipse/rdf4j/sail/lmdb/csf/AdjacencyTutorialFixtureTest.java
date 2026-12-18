@@ -307,8 +307,8 @@ class AdjacencyTutorialFixtureTest {
 				CompactCsfPageFormat.CONTEXT_TAILS_OFFSET_AT };
 		int previousEnd = CompactCsfPageFormat.HEADER_BYTES;
 		for (int offsetField : offsetFields) {
-			int offset = LeBytes.getInt(page, offsetField);
-			int length = LeBytes.getInt(page, offsetField + Integer.BYTES);
+			int offset = LeBytes.getUnsignedShort(page, offsetField) & ~7;
+			int length = CompactCsfPageTest.vectorLength(page, offsetField);
 			if (offset == 0) {
 				assertThat(length).isZero();
 				continue;
@@ -321,7 +321,7 @@ class AdjacencyTutorialFixtureTest {
 		}
 		int descriptor = LeBytes.getInt(page, CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
 		int acceleratorOffset = LeBytes.getInt(page, CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
-		int acceleratorLength = LeBytes.getInt(page, CompactCsfPageFormat.ACCELERATOR_LENGTH_AT);
+		int acceleratorLength = acceleratorOffset == 0 ? 0 : page.length - acceleratorOffset;
 		if (expectAccelerators) {
 			/*
 			 * Large pages earn a row-lookup accelerator, which the encoder writes into slab bytes past the encoded

@@ -236,7 +236,7 @@ final class LmdbPagedCsfBaseBuilder {
 				if (coverage.isFull() && nodePredicateOptions.enabled()) {
 					try {
 						nodePredicateIndex = LmdbNodePredicateIndex.build(csf, predicateCatalog, account,
-								nodePredicateOptions, lexical::beforeProjectionReservation);
+								nodePredicateOptions, lexical::beforeProjectionReservation, requestedBuildThreads);
 					} catch (LmdbAdjacencyMemoryRefusedException e) {
 						nodePredicateIndex = null;
 						log.warn("Node-predicate projection refused by the memory account; the paged adjacency base "

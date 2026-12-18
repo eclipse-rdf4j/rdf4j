@@ -559,6 +559,16 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 				if (pageAccept != null && !pageAccept.test(pages) || pageDecision < 0) {
 					continue;
 				}
+				long weight = -1;
+				if (reducePage && pageDecision == 0 && pageProgram != null) {
+					weight = pageProgram.reducedWeight(pageOrdinal - 1, pages);
+					if (weight == 0) {
+						continue;
+					}
+					if (weight > 0) {
+						pageDecision = 1;
+					}
+				}
 				pageRows = pages.rowCount();
 				if (pageRows < 0) {
 					throw new IllegalStateException("page cursor returned a negative row count");
@@ -569,10 +579,10 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 					pageRootBatchSize = 0;
 					if (pageDecision > 0 && reducePage) {
 						// A single witness is sufficient for the proven aggregate. No downstream consumer
-						// can inspect its neighbors or graph, and the complete bag weight comes from the header.
+						// can inspect its neighbors or graph, and its weight includes all matching quads.
 						pageRows = 1;
 						root = pages.firstRow();
-						rootQuads = pages.quadCount();
+						rootQuads = weight > 0 ? weight : pages.quadCount();
 						rootReady = true;
 						return true;
 					}

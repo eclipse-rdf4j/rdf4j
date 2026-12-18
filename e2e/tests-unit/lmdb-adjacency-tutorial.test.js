@@ -114,27 +114,30 @@ test('compact columns factor first values and omit page-wide invariants', () => 
     assert.equal(singleton.commonContext, 514n);
 });
 
-test('embedded v5 pages decode through vector directories and packed lanes', () => {
+test('embedded v6 pages decode through vector directories and packed lanes', () => {
     const pageFixtures = fixtures(core);
     assert.deepEqual(Array.from(pageFixtures.keys()), ['0:0', '0:1', '0:2', '0:3', '1:0', '1:1', 'scale']);
     const expectedSizes = new Map([
-        ['0:0', [496, 512]],
-        ['0:1', [488, 512]],
-        ['0:2', [288, 512]],
-        ['0:3', [288, 512]],
-        ['1:0', [288, 512]],
-        ['1:1', [288, 512]],
-        ['scale', [1536, 1536]]
+        ['0:0', [416, 512]],
+        ['0:1', [408, 512]],
+        ['0:2', [192, 256]],
+        ['0:3', [192, 256]],
+        ['1:0', [192, 256]],
+        ['1:1', [192, 256]],
+        ['scale', [1488, 1536]]
     ]);
 
     // Deliberate tripwires: when the fixtures are regenerated for a new format revision, update both
-    // literals below AND the "v5" strings rendered in the tutorial masthead and physical-page lesson.
+    // literals below AND the "v6" strings rendered in the tutorial masthead and physical-page lesson.
     for (const [key, bytes] of pageFixtures) {
         const page = core.decodePage(bytes);
-        assert.equal(page.header.version, 5);
-        assert.equal(page.header.formatHash, 0x5c42a19d);
+        assert.equal(page.header.version, 6);
+        assert.equal(page.header.formatHash, 0x6c42a1bf);
         assert.deepEqual([page.header.usedBytes, page.header.capacity], expectedSizes.get(key));
 
+        const mixed = key === '0:0' || key === '0:1';
+        assert.equal(page.header.headerBytes, mixed ? 144 : 128);
+        assert.equal(page.sections[0].offset, page.header.headerBytes);
         if (key === '0:0') {
             assert.deepEqual([page.header.minNeighbor, page.header.maxNeighbor], [130n, 642n]);
             assert.deepEqual([page.header.minRowDegree, page.header.maxRowDegree], [1, 3]);
@@ -156,7 +159,10 @@ test('embedded v5 pages decode through vector directories and packed lanes', () 
         }
 
         for (const section of page.sections.filter((candidate) => candidate.vector)) {
+            const descriptor = new DataView(bytes.buffer, bytes.byteOffset).getUint16(section.descriptorAt, true);
             assert.equal(section.offset % 8, 0);
+            assert.equal(descriptor & ~7, section.offset);
+            assert.equal(descriptor & 7, -section.length & 7);
             assert.equal(section.vector.directory.at(-1), section.length);
             assert.equal(section.vector.values.length, section.vector.count);
             assert.ok(section.vector.blocks.every((block) => block.count <= 256));

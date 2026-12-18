@@ -60,7 +60,8 @@ final class CompactCsfPageEncoder {
 		long fingerprint = 0x9e3779b97f4a7c15L;
 		boolean rowNeighborOne = true;
 		boolean rowQuadEqualsNeighbor = true;
-		int rowTraitFlags = columnTraitFlags(data, true);
+		layout.reset();
+		int rowTraitFlags = columnTraitFlags(data, true, layout);
 		for (int row = 0; row < data.rowCount; row++) {
 			int fibers = data.rowFiberCount(row);
 			int quads = data.rowQuadCount(row);
@@ -72,7 +73,7 @@ final class CompactCsfPageEncoder {
 		}
 		boolean contextCountOne = true;
 		boolean allOrderedIntegers = true;
-		int neighborTraitFlags = columnTraitFlags(data, false);
+		int neighborTraitFlags = columnTraitFlags(data, false, layout);
 		long commonContext = data.context(0);
 		boolean oneCommonContext = true;
 		for (int fiber = 0; fiber < data.fiberCount; fiber++) {
@@ -89,7 +90,6 @@ final class CompactCsfPageEncoder {
 		}
 		oneCommonContext &= contextCountOne;
 
-		layout.reset();
 		layout.flags = (continuation ? CompactCsfPageFormat.FLAG_CONTINUATION : 0)
 				| (rowNeighborOne ? CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE : 0)
 				| (rowQuadEqualsNeighbor ? CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR : 0)
@@ -107,7 +107,8 @@ final class CompactCsfPageEncoder {
 		layout.firstNeighbor = data.neighbor(0);
 		layout.lastNeighbor = data.neighbor(data.fiberCount - 1);
 
-		int cursor = CompactCsfPageFormat.HEADER_BYTES;
+		layout.flags |= layout.statistics.measureExtrema(data, layout.flags);
+		int cursor = CompactCsfPageFormat.headerBytes(layout.flags);
 		cursor = measureSection(data, layout, ROW_IDS, PackedLongVector.Hint.SORTED_RANDOM_ACCESS_IDS, cursor);
 		if (!rowNeighborOne) {
 			cursor = measureSection(data, layout, ROW_FIBER_STARTS,
@@ -165,13 +166,19 @@ final class CompactCsfPageEncoder {
 			throw new IllegalStateException("page data changed after native layout measurement");
 		}
 
-		// Compute once at emission, after all candidate page sizes and split points have been tried.
-		int valueFlag = statistics.measure(data, layout.flags);
 		UnsafeAccess.clear(address, layout.usedBytes);
-		statistics.write(address);
+		layout.statistics.measureBounds(data, layout.flags);
+		layout.statistics.write(address, layout.flags);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.MAGIC_AT, CompactCsfPageFormat.MAGIC);
 		UnsafeAccess.putShortLE(address + CompactCsfPageFormat.VERSION_AT, (short) CompactCsfPageFormat.VERSION);
-		UnsafeAccess.putShortLE(address + CompactCsfPageFormat.FLAGS_AT, (short) (layout.flags | valueFlag));
+		int flags = layout.flags;
+		if (layout.legacyRows) {
+			flags |= columnTraitFlags(data, true, null);
+		}
+		if (layout.legacyNeighbors) {
+			flags |= columnTraitFlags(data, false, null);
+		}
+		UnsafeAccess.putShortLE(address + CompactCsfPageFormat.FLAGS_AT, (short) flags);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.CAPACITY_AT, layout.capacity);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.USED_AT, layout.usedBytes);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.PAGE_ID_AT, layout.pageId);
@@ -194,7 +201,6 @@ final class CompactCsfPageEncoder {
 		writeSection(address, CompactCsfPageFormat.CONTEXT_TAILS_OFFSET_AT, layout, CONTEXT_TAILS);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.FORMAT_HASH_AT, CompactCsfPageFormat.FORMAT_HASH);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT, layout.acceleratorOffset);
-		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.ACCELERATOR_LENGTH_AT, layout.acceleratorLength);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT,
 				layout.acceleratorDescriptor);
 
@@ -325,7 +331,17 @@ final class CompactCsfPageEncoder {
 
 		int[] offsets = new int[8];
 		int[] lengths = new int[8];
-		int cursor = CompactCsfPageFormat.HEADER_BYTES;
+		int flags = (continuation ? CompactCsfPageFormat.FLAG_CONTINUATION : 0)
+				| (rowNeighborOne ? CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE : 0)
+				| (rowQuadEqualsNeighbor ? CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR : 0)
+				| (contextCountOne ? CompactCsfPageFormat.FLAG_CONTEXT_COUNT_ONE : 0)
+				| (oneCommonContext ? CompactCsfPageFormat.FLAG_COMMON_CONTEXT : 0)
+				| (allOrderedIntegers ? CompactCsfPageFormat.FLAG_ALL_ORDERED_INTEGER_NEIGHBORS : 0)
+				| rowTraitFlags | neighborTraitFlags;
+
+		wholeView.whole(data);
+		flags |= statistics.measureExtrema(wholeView, flags);
+		int cursor = CompactCsfPageFormat.headerBytes(flags);
 		for (int i = 0; i < vectors.length; i++) {
 			if (vectors[i] != null) {
 				cursor = LeBytes.align8(cursor);
@@ -365,17 +381,8 @@ final class CompactCsfPageEncoder {
 			throw new IllegalStateException("heap-oracle accelerator crossed the original page capacity class");
 		}
 		byte[] page = new byte[used];
-		int flags = (continuation ? CompactCsfPageFormat.FLAG_CONTINUATION : 0)
-				| (rowNeighborOne ? CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE : 0)
-				| (rowQuadEqualsNeighbor ? CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR : 0)
-				| (contextCountOne ? CompactCsfPageFormat.FLAG_CONTEXT_COUNT_ONE : 0)
-				| (oneCommonContext ? CompactCsfPageFormat.FLAG_COMMON_CONTEXT : 0)
-				| (allOrderedIntegers ? CompactCsfPageFormat.FLAG_ALL_ORDERED_INTEGER_NEIGHBORS : 0)
-				| rowTraitFlags | neighborTraitFlags;
-
-		wholeView.whole(data);
-		flags |= statistics.measure(wholeView, flags);
-		statistics.write(page);
+		statistics.measureBounds(wholeView, flags);
+		statistics.write(page, flags);
 		LeBytes.putInt(page, CompactCsfPageFormat.MAGIC_AT, CompactCsfPageFormat.MAGIC);
 		LeBytes.putShort(page, CompactCsfPageFormat.VERSION_AT, CompactCsfPageFormat.VERSION);
 		LeBytes.putShort(page, CompactCsfPageFormat.FLAGS_AT, flags);
@@ -401,7 +408,6 @@ final class CompactCsfPageEncoder {
 		writeSection(page, CompactCsfPageFormat.CONTEXT_TAILS_OFFSET_AT, offsets[7], lengths[7]);
 		LeBytes.putInt(page, CompactCsfPageFormat.FORMAT_HASH_AT, CompactCsfPageFormat.FORMAT_HASH);
 		LeBytes.putInt(page, CompactCsfPageFormat.ACCELERATOR_OFFSET_AT, oracleLayout.acceleratorOffset);
-		LeBytes.putInt(page, CompactCsfPageFormat.ACCELERATOR_LENGTH_AT, oracleLayout.acceleratorLength);
 		LeBytes.putInt(page, CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT,
 				oracleLayout.acceleratorDescriptor);
 
@@ -628,13 +634,12 @@ final class CompactCsfPageEncoder {
 	}
 
 	private static void writeSection(byte[] page, int offsetField, int offset, int length) {
-		LeBytes.putInt(page, offsetField, offset);
-		LeBytes.putInt(page, offsetField + 4, length);
+		LeBytes.putShort(page, offsetField, CompactCsfPageFormat.vectorDescriptor(offset, length));
 	}
 
 	private static void writeSection(long address, int offsetField, Layout layout, int section) {
-		UnsafeAccess.putIntLE(address + offsetField, layout.offsets[section]);
-		UnsafeAccess.putIntLE(address + offsetField + Integer.BYTES, layout.lengths[section]);
+		UnsafeAccess.putShortLE(address + offsetField, (short) CompactCsfPageFormat.vectorDescriptor(
+				layout.offsets[section], layout.lengths[section]));
 	}
 
 	private static long[] toLongs(int[] source, int length) {
@@ -653,7 +658,7 @@ final class CompactCsfPageEncoder {
 		return type >= 36 && type <= 44;
 	}
 
-	private int columnTraitFlags(CsfPageData.View data, boolean rows) {
+	private int columnTraitFlags(CsfPageData.View data, boolean rows, Layout sizing) {
 		int size = rows ? data.rowCount : data.fiberCount;
 		int firstKind = ValueIds.termKind(rows ? data.row(0) : data.neighbor(0));
 		boolean uniformKind = true;
@@ -676,14 +681,24 @@ final class CompactCsfPageEncoder {
 				uniformDatatype = false;
 				continue;
 			}
-			if (tag == 0) {
+			if (tag == 0 && sizing == null) {
 				ensureLegacyCapacity(legacyCount + 1);
 				legacyLiteralIds[legacyCount++] = id;
 			}
 		}
 		uniformDatatype &= firstTag >= 0;
 		if (uniformDatatype && firstTag == 0) {
-			uniformDatatype = resolveUniformLegacyDatatype(legacyCount);
+			// Datatype bits do not affect layout. Only resolve the winning split, during emission.
+			if (sizing != null) {
+				if (rows) {
+					sizing.legacyRows = true;
+				} else {
+					sizing.legacyNeighbors = true;
+				}
+				uniformDatatype = false;
+			} else {
+				uniformDatatype = resolveUniformLegacyDatatype(legacyCount);
+			}
 		}
 		int uniformKindFlag = rows ? CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND
 				: CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND;
@@ -724,7 +739,7 @@ final class CompactCsfPageEncoder {
 	private int columnTraitFlags(CsfPageData data, boolean rows) {
 		CsfPageData.View view = new CsfPageData.View();
 		view.whole(data);
-		return columnTraitFlags(view, rows);
+		return columnTraitFlags(view, rows, null);
 	}
 
 	private static long mix(long fingerprint, long value) {
@@ -733,9 +748,12 @@ final class CompactCsfPageEncoder {
 	}
 
 	static final class Layout {
+		private final CompactCsfPageStatistics statistics = new CompactCsfPageStatistics();
 		final int[] offsets = new int[8];
 		final int[] lengths = new int[8];
 		int flags;
+		boolean legacyRows;
+		boolean legacyNeighbors;
 		int classIndex;
 		int capacity;
 		int usedBytes;
@@ -757,6 +775,7 @@ final class CompactCsfPageEncoder {
 			Arrays.fill(offsets, 0);
 			Arrays.fill(lengths, 0);
 			flags = 0;
+			legacyRows = legacyNeighbors = false;
 			classIndex = -1;
 			capacity = 0;
 			usedBytes = 0;

@@ -132,7 +132,7 @@ class CompactCsfPageReader {
 	}
 
 	private char vectorOffset(int offsetField) {
-		return (char) UnsafeAccess.getIntLE(address + offsetField);
+		return (char) CompactCsfPageFormat.vectorOffset(address, offsetField);
 	}
 
 	private long rowIdsAddress() {
@@ -332,7 +332,7 @@ class CompactCsfPageReader {
 		if (rowIndex < 0 || rowIndex >= rows) {
 			throw new IllegalArgumentException("row index out of range: " + rowIndex + " of " + rows);
 		}
-		int vectorOffset = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
+		int vectorOffset = CompactCsfPageFormat.vectorOffset(pageAddress, CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
 		return PackedLongVector.nativeGet(pageAddress + vectorOffset, rowIndex);
 	}
 
@@ -345,14 +345,14 @@ class CompactCsfPageReader {
 		int flags = UnsafeAccess.getUnsignedShortLE(pageAddress + CompactCsfPageFormat.FLAGS_AT);
 		if ((flags & CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR) == 0) {
 			long counts = pageAddress
-					+ UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ROW_QUAD_COUNTS_OFFSET_AT);
+					+ CompactCsfPageFormat.vectorOffset(pageAddress, CompactCsfPageFormat.ROW_QUAD_COUNTS_OFFSET_AT);
 			return Math.toIntExact(PackedLongVector.nativeGet(counts, rowIndex));
 		}
 		if ((flags & CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE) != 0) {
 			return 1;
 		}
 		long starts = pageAddress
-				+ UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT);
+				+ CompactCsfPageFormat.vectorOffset(pageAddress, CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT);
 		long from = PackedLongVector.nativeGet(starts, rowIndex);
 		long to = rowIndex + 1 == rows ? UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.FIBER_COUNT_AT)
 				: PackedLongVector.nativeGet(starts, rowIndex + 1);
@@ -966,10 +966,9 @@ class CompactCsfPageReader {
 		int quadCount = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.QUAD_COUNT_AT);
 		if (capacity < NativeSlabAllocator.PAGE_GRANULARITY || capacity > NativeSlabAllocator.MAX_PAGE_BYTES
 				|| capacity % NativeSlabAllocator.PAGE_GRANULARITY != 0
-				|| usedBytes < CompactCsfPageFormat.HEADER_BYTES || usedBytes > capacity || (usedBytes & 7) != 0
+				|| usedBytes < CompactCsfPageFormat.headerBytes(flags) || usedBytes > capacity || (usedBytes & 7) != 0
 				|| rowCount <= 0 || rowCount > CompactCsfPageFormat.MAX_ROWS_PER_PAGE || fiberCount < rowCount
 				|| quadCount < fiberCount || pageId < 0 || nextExtent < CompactCsfPageFormat.NO_PAGE
-				|| UnsafeAccess.getIntLE(address + CompactCsfPageFormat.RESERVED_AT) != 0
 				|| (flags & ~CompactCsfPageFormat.KNOWN_FLAGS) != 0
 				|| hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE) && fiberCount != rowCount
 				|| hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR) && quadCount != fiberCount
@@ -986,7 +985,7 @@ class CompactCsfPageReader {
 		validateStatistics(address, flags, rowCount, quadCount);
 		validateVectorSections(address, flags, usedBytes, rowCount, fiberCount, quadCount);
 		if (!hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE)) {
-			int offset = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT);
+			int offset = CompactCsfPageFormat.vectorOffset(address, CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT);
 			long vectorAddress = address + offset;
 			if (PackedLongVector.nativeGet(vectorAddress, 0) != 0
 					|| PackedLongVector.nativeGet(vectorAddress, rowCount - 1) >= fiberCount) {
@@ -1004,19 +1003,21 @@ class CompactCsfPageReader {
 				|| (long) max * (rowCount - 1) + min < quadCount || Long.compareUnsigned(low, high) > 0) {
 			throw new IllegalStateException("malformed CSF page bounds");
 		}
-		validateKindCounts(address + CompactCsfPageFormat.ROW_KIND_QUADS_AT, quadCount);
-		validateKindCounts(address + CompactCsfPageFormat.NEIGHBOR_KIND_QUADS_AT, quadCount);
+		if (!hasFlag(flags, CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND)) {
+			validateKindCounts(address + CompactCsfPageFormat.kindStart(flags, true), quadCount);
+		}
+		if (!hasFlag(flags, CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND)) {
+			validateKindCounts(address + CompactCsfPageFormat.kindStart(flags, false), quadCount);
+		}
 		boolean rows = hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_EXTREMA);
 		boolean neighbors = hasFlag(flags, CompactCsfPageFormat.FLAG_NEIGHBOR_EXTREMA);
-		long first = UnsafeAccess.getLongLE(address + CompactCsfPageFormat.MIN_VALUE_ID_AT);
-		long last = UnsafeAccess.getLongLE(address + CompactCsfPageFormat.MAX_VALUE_ID_AT);
 		if (rows || neighbors) {
+			long first = UnsafeAccess.getLongLE(address + CompactCsfPageFormat.MIN_VALUE_ID_AT);
+			long last = UnsafeAccess.getLongLE(address + CompactCsfPageFormat.MAX_VALUE_ID_AT);
 			int type = CompactCsfPageStatistics.valueType(first);
 			if (rows && neighbors || type == 0 || type != CompactCsfPageStatistics.valueType(last)) {
 				throw new IllegalStateException("malformed CSF value extrema");
 			}
-		} else if (first != 0 || last != 0) {
-			throw new IllegalStateException("unmarked CSF value extrema");
 		}
 	}
 
@@ -1031,21 +1032,37 @@ class CompactCsfPageReader {
 
 	private static void validateVectorSections(long address, int flags, int usedBytes, int rowCount, int fiberCount,
 			int quadCount) {
-		int previousEnd = CompactCsfPageFormat.HEADER_BYTES;
-		for (int section = 0; section < VECTOR_OFFSET_FIELDS.length; section++) {
+		int descriptor = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
+		int acceleratorOffset = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
+		int end = usedBytes;
+		if (descriptor == 0) {
+			if (acceleratorOffset != 0) {
+				throw new IllegalStateException("malformed absent CSF page accelerator");
+			}
+		} else {
+			int contextCounts = hasFlag(flags, CompactCsfPageFormat.FLAG_CONTEXT_COUNT_ONE) ? 0 : fiberCount;
+			int expectedLength = CompactCsfPageAccelerators.expectedLength(descriptor, rowCount, fiberCount - rowCount,
+					contextCounts, quadCount - fiberCount);
+			if (expectedLength <= 0 || acceleratorOffset < CompactCsfPageFormat.headerBytes(flags)
+					|| (acceleratorOffset & 7) != 0 || acceleratorOffset != usedBytes - expectedLength) {
+				throw new IllegalStateException("malformed CSF page accelerator section");
+			}
+			end = acceleratorOffset;
+		}
+		for (int section = VECTOR_OFFSET_FIELDS.length - 1; section >= 0; section--) {
 			int offsetField = VECTOR_OFFSET_FIELDS[section];
-			int offset = UnsafeAccess.getIntLE(address + offsetField);
-			int length = UnsafeAccess.getIntLE(address + offsetField + Integer.BYTES);
+			int packed = UnsafeAccess.getUnsignedShortLE(address + offsetField);
 			boolean required = sectionRequired(section, flags, rowCount, fiberCount, quadCount);
 			if (!required) {
-				if (offset != 0 || length != 0) {
+				if (packed != 0) {
 					throw new IllegalStateException(
 							"omitted CSF vector has a physical section at field " + offsetField);
 				}
 				continue;
 			}
-			if (offset < CompactCsfPageFormat.HEADER_BYTES || offset > Character.MAX_VALUE || (offset & 7) != 0
-					|| length < 12 || offset < previousEnd || offset > usedBytes - length) {
+			int offset = packed & ~7;
+			int length = end - offset - (packed & 7);
+			if (offset < CompactCsfPageFormat.headerBytes(flags) || length < 12) {
 				throw new IllegalStateException("malformed or overlapping CSF vector at field " + offsetField);
 			}
 			int expected = expectedVectorSize(section, rowCount, fiberCount, quadCount);
@@ -1053,28 +1070,10 @@ class CompactCsfPageReader {
 			if (actual != expected) {
 				throw new IllegalStateException("CSF vector contains " + actual + " values, expected " + expected);
 			}
-			previousEnd = Math.addExact(offset, length);
+			end = offset;
 		}
-		int vectorEnd = LeBytes.align8(previousEnd);
-		int descriptor = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
-		int acceleratorOffset = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
-		int acceleratorLength = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ACCELERATOR_LENGTH_AT);
-		if (descriptor == 0) {
-			if (acceleratorOffset != 0 || acceleratorLength != 0 || vectorEnd != usedBytes) {
-				throw new IllegalStateException("malformed absent CSF page accelerator");
-			}
-			return;
-		}
-		int neighborValues = fiberCount - rowCount;
-		int contextCountValues = hasFlag(flags, CompactCsfPageFormat.FLAG_CONTEXT_COUNT_ONE) ? 0 : fiberCount;
-		int contextTailValues = quadCount - fiberCount;
-		int expectedLength = CompactCsfPageAccelerators.expectedLength(descriptor, rowCount, neighborValues,
-				contextCountValues, contextTailValues);
-		if (expectedLength <= 0 || acceleratorOffset != vectorEnd || acceleratorOffset > Character.MAX_VALUE
-				|| (acceleratorOffset & 7) != 0 || acceleratorLength != expectedLength
-				|| acceleratorOffset > usedBytes - acceleratorLength
-				|| acceleratorOffset + acceleratorLength != usedBytes) {
-			throw new IllegalStateException("malformed CSF page accelerator section");
+		if (end != CompactCsfPageFormat.headerBytes(flags)) {
+			throw new IllegalStateException("malformed CSF page metadata length");
 		}
 	}
 

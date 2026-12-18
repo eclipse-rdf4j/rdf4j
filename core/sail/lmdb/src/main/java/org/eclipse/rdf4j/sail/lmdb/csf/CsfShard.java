@@ -343,7 +343,7 @@ final class CsfShard {
 		long pageAddress = validatedPageAddress(localPage);
 		int rows = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ROW_COUNT_AT);
 		long rowIds = pageAddress
-				+ UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
+				+ CompactCsfPageFormat.vectorOffset(pageAddress, CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
 		int descriptor = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
 		int bits = CompactCsfPageAccelerators.rowRadixBits(descriptor);
 		if (bits == 0) {

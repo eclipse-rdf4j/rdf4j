@@ -2178,6 +2178,18 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				LmdbNativeDecisionPoint.GROUP, costQuotes::attach)
 						.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 		try {
+			if (rankedOutput != null && forcedExecutionStrategy == null && havingCondition == null
+					&& !LmdbNativeStrategyPreview.active() && LmdbNativePackedFtree.enabled()
+					&& LmdbAdjacencyAggregatePlan.enabled()) {
+				var ranked = LmdbNativeStructuralGroups.tryWeightedTopK(this, row);
+				if (ranked != null) {
+					String route = LmdbNativeStructuralCount.SERIAL;
+					metrics.deferStrategy(explainTarget, route);
+					LmdbNativeDispatchLoop.logDirect(explainTarget, decisionPoint(), route,
+							"Rank weighted groups by count using subject-page extrema");
+					return ranked;
+				}
+			}
 			offerCandidates(row, metrics, originalArg, offers);
 			boolean retryParallelGroupMemory = canRetryParallelGroupMemory();
 			LmdbNativeDispatchLoop<Void, List<BindingSet>> loop = new LmdbNativeDispatchLoop<>(

@@ -33,6 +33,84 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbNativeValueRunAggregateTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
+	void eagerStringScansUseWeightedPageLabels(boolean generated, @TempDir File dir) {
+		String key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY;
+		String previous = System.setProperty(key, Boolean.toString(generated));
+		String workers = "rdf4j.lmdb.adjacency.lexicalWorkers";
+		String previousWorkers = System.setProperty(workers, "2");
+		String threshold = System.setProperty(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, "0");
+		String synchronous = System.setProperty(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true");
+		String interpreter = System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY,
+				Boolean.toString(!generated));
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI("urn:label");
+			var graph = vf.createIRI("urn:graph");
+			connection.begin();
+			for (int i = 1000; i < 2000; i++) {
+				var subject = vf.createIRI("urn:s:" + i);
+				var label = vf.createLiteral(i + (i % 2 == 0 ? "x🌲z#a#" : "xyz-long"), "en");
+				connection.add(subject, predicate, label);
+				if (i % 2 == 0) {
+					connection.add(subject, predicate, label, graph);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String path = generated ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE
+					: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED;
+			for (String[] operation : new String[][] {
+					{ "SUM(STRLEN(STRBEFORE(?o, '#')))", "", "7000" },
+					{ "SUM(STRLEN(STRAFTER(?o, '#')))", "", "2000" },
+					{ "SUM(<http://www.w3.org/2001/XMLSchema#integer>(STRENDS(?o, '#')))", "", "1000" },
+					{ "COUNT(*)", "FILTER CONTAINS(?o, 'xyz')", "500" },
+					{ "COUNT(*)", "FILTER REGEX(?o, 'xyz')", "500" },
+					{ "COUNT(*)", "FILTER CONTAINS(?o, '🌲z')", "1000" },
+					{ "COUNT(?s)", "FILTER REGEX(?o, 'x.z')", "1500" }
+			}) {
+				String query = "SELECT (" + operation[0] + " AS ?c) WHERE { ?s <urn:label> ?o " + operation[1] + " }";
+				for (String execution : operation[0].startsWith("COUNT")
+						? new String[] { path, LmdbNativeStructuralCount.SERIAL }
+						: new String[] { path }) {
+					var forced = (SailTupleQuery) connection.prepareTupleQuery(query);
+					forced.setForcedLmdbExecutionStrategy(execution);
+					try (var result = forced.evaluate()) {
+						assertThat(result.next().getValue("c").stringValue()).as(query).isEqualTo(operation[2]);
+					}
+					assertThat(forced.explain(Explanation.Level.Telemetry).toString()).as(query)
+							.contains("nativeExecutionPath=" + execution)
+							.containsPattern("lexicalScanPagesActual=[1-9]");
+				}
+			}
+			// Changing a graph weight invalidates the page even if all dictionary IDs are unchanged.
+			connection.begin();
+			connection.remove(vf.createIRI("urn:s:1000"), predicate, vf.createLiteral("1000x🌲z#a#", "en"), graph);
+			connection.commit();
+			for (String execution : new String[] { path, LmdbNativeStructuralCount.SERIAL }) {
+				var query = (SailTupleQuery) connection.prepareTupleQuery(
+						"SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:label> ?o FILTER CONTAINS(?o, '🌲z') }");
+				query.setForcedLmdbExecutionStrategy(execution);
+				try (var result = query.evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).isEqualTo("999");
+				}
+			}
+		} finally {
+			repository.shutDown();
+			restore(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, threshold);
+			restore(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, synchronous);
+			restore(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, interpreter);
+			restore(workers, previousWorkers);
+			restore(key, previous);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
 	void orderedTopKSkipsLexicallyWorsePages(boolean generated, @TempDir File dir) {
 		String key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY;
 		String previous = System.setProperty(key, Boolean.toString(generated));

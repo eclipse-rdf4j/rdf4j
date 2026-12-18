@@ -1197,6 +1197,31 @@ public class LmdbNativeLazyProjectedResultTest {
 	}
 
 	@Test
+	void packedUtf8ReusesEqualColumnIdsWithinEachCapture() throws Exception {
+		var source = new DetachedStubSource();
+		long[] rows = { 130, 258, 130, 386, 130, 386, 130, 514, 130, 514 };
+		var producer = packedProducer(source, rows, new int[] { 0, 1 }, new String[] { "s", "leaf" }, 1L, Map.of());
+		var result = new PackedWriterResult(producer);
+		var writer = new SPARQLResultsJSONWriter(new ByteArrayOutputStream());
+		writer.startQueryResult(result.getBindingNames());
+		try (var cursor = WriterBindingSet.forWriter(result, writer, result)) {
+			int[] reads = { 0 };
+			assertThat(cursor.hasNext()).isTrue();
+			result.dictionary = (owner, page, start, length) -> page.captureTerms(start, length, id -> {
+				reads[0]++;
+				return new Utf8BindingSet.Term(Value.Type.IRI, new byte[] { (byte) (id >>> 7) });
+			});
+			for (int i = 0; i < 5; i++) {
+				var terms = ((Utf8BindingSet) cursor.next()).utf8Terms();
+				assertThat(terms[0].lexical()).containsExactly((byte) (rows[2 * i + 1] >>> 7));
+				assertThat(terms[1].lexical()).containsExactly((byte) 1);
+			}
+			assertThat(reads[0]).as("two head terms and three read-ahead terms").isEqualTo(5);
+		}
+		writer.endQueryResult();
+	}
+
+	@Test
 	void packedNonAdjacentCollisionsReuseBothDetachedValues() {
 		var source = new DetachedStubSource();
 		long[] rows = { 42, 8, 1639, 8, 42, 8, 1639, 8, 42, 8 };
@@ -1424,6 +1449,7 @@ public class LmdbNativeLazyProjectedResultTest {
 		private final NativeProjectedBindingSet.CaptureScratch scratch = new NativeProjectedBindingSet.CaptureScratch();
 		private WriterBindingSet view;
 		private int pending;
+		private NativeProjectedBindingSet.PackedResults.Dictionary dictionary;
 
 		PackedWriterResult(NativeRowsIteration producer) {
 			this.producer = producer;
@@ -1451,7 +1477,7 @@ public class LmdbNativeLazyProjectedResultTest {
 				pending--;
 				return packed.take(view);
 			}
-			assertThat(packed.prepareCurrent(null, scratch, view, null)).isSameAs(view);
+			assertThat(packed.prepareCurrent(null, scratch, view, dictionary)).isSameAs(view);
 			BindingSet head = producer.next();
 			assertThat(head).isSameAs(view);
 			int ahead = Math.min(31, packed.getAsInt());
@@ -1618,6 +1644,11 @@ public class LmdbNativeLazyProjectedResultTest {
 		private int accesses;
 		/** The projection epoch; a caller that rebinds a term advances it by two. */
 		private long epoch;
+
+		@Override
+		public Object projectedValueSnapshot() {
+			return snapshot;
+		}
 
 		@Override
 		public boolean withProjectedValueAccess(ValueResolutionScope scope,

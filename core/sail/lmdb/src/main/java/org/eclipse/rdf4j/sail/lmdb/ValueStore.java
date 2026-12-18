@@ -12359,6 +12359,17 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	private static final long LEXICAL_ADMISSION_NANOS = TimeUnit.MILLISECONDS.toNanos(25);
+
+	private boolean retryLexicalAdmission(long deadline) {
+		long remaining = deadline - System.nanoTime();
+		if (remaining <= 0L || Thread.currentThread().isInterrupted()) {
+			return false;
+		}
+		LockSupport.parkNanos(this, Math.min(remaining, TimeUnit.MICROSECONDS.toNanos(100)));
+		return !Thread.currentThread().isInterrupted();
+	}
+
 	/**
 	 * Take before the adjacency statement family is pinned. Forward retirement may proceed, but cleanup cannot
 	 * physically remove or recycle any reverse record until the last worker has closed and the guard is released.
@@ -12371,18 +12382,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		// A brief statistics read at startup can occupy the gate. Retry here, before taking any statement
 		// reader, but never wait indefinitely for a writer that may itself be awaiting the startup build.
-		long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(25);
+		long deadline = System.nanoTime() + LEXICAL_ADMISSION_NANOS;
 		while (!Thread.currentThread().isInterrupted()) {
 			CleanupReservation guard = tryReserveCleanupIdentity();
 			if (guard != null) {
 				return new LexicalBuildSnapshot(guard);
 			}
-			long remaining = deadline - System.nanoTime();
-			if (remaining <= 0L) {
-				logger.info("Skipping eager lexical adjacency metadata after 25 ms of dictionary admission contention");
+			if (!retryLexicalAdmission(deadline)) {
+				logger.info("Skipping eager lexical adjacency metadata during dictionary admission contention");
 				return null;
 			}
-			LockSupport.parkNanos(this, Math.min(remaining, TimeUnit.MICROSECONDS.toNanos(100)));
 		}
 		return null;
 	}
@@ -12426,9 +12435,6 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						logger.info("Stopping eager lexical worker because its dictionary identity is unavailable");
 					}
 				}
-			} catch (ValueReadAdmissionException contention) {
-				logger.info("Stopping eager lexical worker during dictionary publication");
-				return null;
 			} finally {
 				scope.releaseReservation();
 			}
@@ -12509,6 +12515,25 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 		/** Optional work cannot queue behind a resize or consume an ordinary reader under pressure. */
 		Boolean readLexical(long id, LmdbLexicalAccumulator accumulator) throws IOException {
+			long deadline = 0;
+			while (true) {
+				try {
+					return tryReadLexical(id, accumulator);
+				} catch (ValueReadAdmissionException contention) {
+					// The cleanup guard protects ID meaning, but publication can still race reader start.
+					// Retry only after releasing the native barrier, reader permit and ownership lock.
+					if (deadline == 0) {
+						deadline = System.nanoTime() + LEXICAL_ADMISSION_NANOS;
+					}
+					if (accumulator.stopped() || !retryLexicalAdmission(deadline)) {
+						logger.info("Stopping eager lexical worker during dictionary publication");
+						return null;
+					}
+				}
+			}
+		}
+
+		private Boolean tryReadLexical(long id, LmdbLexicalAccumulator accumulator) throws IOException {
 			long stamp = txnManager.lockManager().tryReadLock();
 			if (stamp == 0L) {
 				logger.info("Stopping eager lexical worker because the dictionary map is exclusively locked");

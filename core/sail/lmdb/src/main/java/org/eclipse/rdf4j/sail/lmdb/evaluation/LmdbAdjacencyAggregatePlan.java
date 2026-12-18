@@ -686,12 +686,96 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		// still use exact (root, neighbour) runs. The structural scan declines before publishing any key.
 		if (owner.arg == pattern && !needsDistinct(neighbor) && LmdbNativePackedFtree.enabled()) {
 			var roots = LmdbNativeStructuralPlan.tryCreateRoot(pattern, groupSlot, row);
+			if (roots != null && columns[0] >= 0 && !ascending[0] && !channels[columns[0]].distinct
+					&& rankDegrees(row, outgoing, columns.length == 1, retained, best, rank)) {
+				return best.results(offset, group -> group);
+			}
 			var producer = roots == null ? null : LmdbNativeStructuralCount.prepare(roots, row.source);
 			if (producer != null && producer.executeGroups(row, (root, rows, wide) -> rank.accept(root, rows, 0L))) {
 				return best.results(offset, group -> group);
 			}
 		}
 		return scanDirectional(owner, predicate, outgoing, false, rank) ? best.results(offset, group -> group) : null;
+	}
+
+	private boolean rankDegrees(RowState row, boolean outgoing, boolean countOnly, int retained,
+			NativeTopKSelection<DirectionalGroup> best, DirectionalGroupConsumer rank) throws IOException {
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(81920L)) {
+			if (memory == null) {
+				return false;
+			}
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var view = probe.adjacency(predicate, outgoing)) {
+				if (!LmdbNativeDistinctRootCount.eligible(view)) {
+					return false;
+				}
+				// Every visible key has positive degree. If the totals coincide every score is one, so the
+				// stable heap would keep exactly the first retained keys, even with an OFFSET.
+				if (countOnly && view.keyCount() == view.quadCount()) {
+					long end = Math.min(view.keyCount(), retained);
+					try (var keys = view.openKeyRunCursor(0, end)) {
+						if (keys == null) {
+							return false;
+						}
+						for (int i = 0; i < end; i++) {
+							row.cancellation.poll(i);
+							if (!keys.advance()) {
+								throw new IllegalStateException("Incomplete unit-degree key domain");
+							}
+							rank.accept(keys.key(), 1L, 0L);
+						}
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyDegreeKeysSkippedActual",
+								view.keyCount() - end);
+						return true;
+					}
+				}
+				try (var pages = view.openPageCursor();
+						var phase = NativeExecutionPhaseEvent.start("adjacency-degree-pruning", row.cancellation)) {
+					if (pages == null) {
+						return false;
+					}
+					long pending = UNKNOWN, degree = 0, skipped = 0;
+					while (pages.advance()) {
+						row.cancellation.check();
+						int rows = pages.rowCount();
+						if (rows == 0) {
+							continue;
+						}
+						int start = 0;
+						if (pending != UNKNOWN) {
+							if (pending == pages.firstRow()) {
+								degree = Math.addExact(degree, pages.rowQuadCount(0));
+								if (rows == 1) {
+									continue;
+								}
+								start++;
+							}
+							rank.accept(pending, degree, 0L);
+						}
+						// Never discard a boundary fragment. A later fragment can push an otherwise losing
+						// row over the cutoff. Unit-degree pages need only the first and last header IDs.
+						long maximum = pages.headerMaxRowDegree();
+						if (best.rejectsLaterIntegerUpperBound(maximum)) {
+							skipped++;
+						} else {
+							for (int i = start; i < rows - 1; i++) {
+								row.cancellation.poll(i);
+								rank.accept(pages.rowAt(i), pages.rowQuadCount(i), 0L);
+							}
+						}
+						pending = pages.lastRow();
+						degree = maximum == 1 ? 1L : pages.rowQuadCount(rows - 1);
+					}
+					if (pending != UNKNOWN) {
+						rank.accept(pending, degree, 0L);
+					}
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyDegreePagesSkippedActual",
+							skipped);
+					phase.complete();
+					return true;
+				}
+			}
+		}
 	}
 
 	private final class DirectionalTopKResult implements CloseableIteration<BindingSet> {

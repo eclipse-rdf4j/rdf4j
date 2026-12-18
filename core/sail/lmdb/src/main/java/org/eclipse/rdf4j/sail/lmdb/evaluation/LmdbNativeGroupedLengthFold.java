@@ -18,6 +18,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Featur
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.SCANNED_ROW;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.concurrent.Future;
 
@@ -57,6 +58,20 @@ final class LmdbNativeGroupedLengthFold {
 		if (quads <= 0L || groups <= 0L || values <= 0L || groups > quads || values > quads) {
 			return null;
 		}
+		// An incoming page covers all copies of its value, including graph multiplicities.
+		// Filtered datasets need per-group counts after applying the context restriction.
+		if (contexts == null && plane.groupBySubject() && demand.length()) {
+			row.cancellation.check();
+			try (var probe = source.newProbe(row.cursorCancellation());
+					var incoming = probe.adjacency(predicate, false)) {
+				if (incoming != null && incoming.pageCount() > 0 && incoming.quadCount() == quads) {
+					long sum = incoming.lexicalLengthSum(-1L);
+					if (sum >= 0) {
+						return new Metadata(new Summary(groups, quads, BigInteger.valueOf(sum)));
+					}
+				}
+			}
+		}
 		int groupField = plane.groupBySubject() ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
 		int valueField = plane.groupBySubject() ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
 		LmdbPrefixRunPlan ordered = source.prefixRunPlan(new int[] { groupField, valueField }, UNKNOWN, predicate,
@@ -91,6 +106,40 @@ final class LmdbNativeGroupedLengthFold {
 				var adjacency = probe.adjacency(predicate, bySubject)) {
 			// A merged overlay can reconstruct entire runs even to enumerate their domain.
 			return adjacency != null && adjacency.pageCount() >= 0L;
+		}
+	}
+
+	private record Metadata(Summary summary) implements PreparedScope {
+		@Override
+		public LmdbNativeWork estimateWork() {
+			return LmdbNativeWork.between(4D, 4D);
+		}
+
+		@Override
+		public LmdbNativeCostVector costs() {
+			return LmdbNativeCostVector.bounds(INDEX_SEEK, 4D, 4D, 4D);
+		}
+
+		@Override
+		public String properties() {
+			return "GROUPED_LENGTH_FOLD[grain=WEIGHTED_LENGTH_SUM, output=SCALAR]";
+		}
+
+		@Override
+		public ScopeReader open(NativeCancellationToken cancellation) {
+			return token -> {
+				try (var phase = NativeExecutionPhaseEvent.startNested(PHASE, token);
+						var weighted = NativeExecutionPhaseEvent.startNested(WEIGHTED_PHASE, token);
+						var metadata = NativeExecutionPhaseEvent.startNested(WEIGHTED_PHASE + "-metadata", token)) {
+					token.check();
+					LmdbNativeProbeDeadline.poll(0);
+					LmdbPrefixRunPlan.recordDirectionalMetadataCount(true);
+					metadata.complete();
+					weighted.complete();
+					phase.complete();
+					return summary;
+				}
+			};
 		}
 	}
 

@@ -42,6 +42,44 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 	private record Bridge(long predicate, boolean outgoing) {
 	}
 
+	static List<BindingSet> tryWeightedTopK(NativeGroupIteration owner, RowState row) throws IOException {
+		var order = owner.rankedOutput.order();
+		if (owner.groupSlots.length != 1 || order.variables() == null || order.variables().length != 1
+				|| order.ascending()[0] || !order.filters().isEmpty() || row.encounterOrderRequired
+				|| !SlotPlan.encounterOrderReplaySafe(owner.arg)) {
+			return null;
+		}
+		boolean count = false, extrema = false;
+		for (var spec : owner.aggregates) {
+			if (spec.distinct || spec.slot < 0 || spec.resultDemand != NativeAggregateResultDemand.FULL_VALUE) {
+				return null;
+			}
+			switch (spec.kind) {
+			case COUNT -> count |= spec.name.equals(order.variables()[0]);
+			case MIN, MAX -> extrema = true;
+			case SAMPLE -> {
+			}
+			default -> {
+				return null;
+			}
+			}
+		}
+		if (!count || !extrema) {
+			return null;
+		}
+		var groups = prepare(owner.arg, owner.groupSlots, owner.aggregates, row);
+		if (groups == null || groups.bridge == null || !groups.bridge.outgoing
+				|| !(groups.plan.expression() instanceof Input)
+				|| Arrays.stream(owner.aggregates).anyMatch(spec -> spec.slot != groups.plan.rootSlot())) {
+			return null;
+		}
+		var witness = groups.plan.leaves().get(0);
+		if (!witness.bySubject() || witness.diagonal() || witness.graph() != null || witness.filter() != null) {
+			return null;
+		}
+		return LmdbNativeWeightedTopK.execute(owner, row, groups.bridge.predicate, witness.predicate());
+	}
+
 	static LmdbNativeStructuralGroups prepare(SlotPlan arg, int[] groupSlots, AggregateSpec[] aggregates,
 			RowState row) {
 		if (groupSlots.length < 1 || groupSlots.length > 2 || aggregates.length == 0 || row.encounterOrderRequired) {

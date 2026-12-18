@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
@@ -232,6 +233,42 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	@Test
+	void publicationDoesNotCancelAdmittedLexicalWorkers() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		var worker = mock(LmdbLexicalAccumulator.class);
+		var opened = new CountDownLatch(1);
+		var release = new CountDownLatch(1);
+		var cancelled = new AtomicBoolean();
+		when(snapshot.openWorker(any())).thenAnswer(call -> {
+			BooleanSupplier signal = call.getArgument(0);
+			opened.countDown();
+			assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+			cancelled.set(signal.getAsBoolean());
+			return worker;
+		});
+		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 1, 1, System.nanoTime())) {
+			// Hold the worker through the former 250 ms publication deadline.
+			Thread unblock = Thread.startVirtualThread(() -> {
+				try {
+					if (opened.await(10, TimeUnit.SECONDS)) {
+						Thread.sleep(400);
+					}
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				} finally {
+					release.countDown();
+				}
+			});
+			coordinator.finish();
+			unblock.join();
+			verify(worker).close();
+			assertThat(cancelled).isFalse();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void lexicalRootVisitsAreIndependentOfDictionaryReads() throws Exception {
 		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
 		var previous = logger.getLevel();
@@ -272,7 +309,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	@Test
-	void foldSharesAlignedBlocksAndRepacksShiftedPagesWithoutReusingHoles() {
+	void foldSharesAlignedBlocksAndRepacksShiftedPagesWithoutReusingHoles(@TempDir File directory) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		var previous = mock(LmdbInMemoryAdjacencyIndex.class);
 		var next = mock(LmdbInMemoryAdjacencyIndex.class);
@@ -301,17 +338,44 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 					words[5] = i;
 					assertThat(old.install(1, 128, i, words, 0)).isTrue();
 				}
+				var config = new LmdbStoreConfig().setInlineLiterals(false);
+				var store = new ValueStore(directory, StoreProperties.forDictionary(directory), config, false, null,
+						LmdbStoreFormat.forNewStore(config), false);
+				try (var builder = new LmdbLexicalRuns.Builder(new LmdbLexicalRuns.Budget(account))) {
+					store.startTransaction(true);
+					long first = store.storeValue(store.createLiteral("shared"));
+					long shifted = store.storeValue(store.createLiteral("shifted"));
+					store.commit();
+					try (var snapshot = store.tryLexicalBuildSnapshot();
+							var worker = snapshot.openWorker(() -> false)) {
+						worker.collectRuns(builder);
+						for (int page : new int[] { 0, 64 }) {
+							worker.reset();
+							assertThat(worker.accept(page == 0 ? first : shifted, 1)).isTrue();
+							var runs = builder.finish();
+							assertThat(runs).isNotNull();
+							try (var charge = runs.charge) {
+								old.installRuns(1, page, runs);
+							}
+						}
+					}
+				} finally {
+					store.close();
+				}
 				updated.fold(next, previous, old, prefix, null);
+				assertThat(updated.plane(1).lexicalRuns(0)).isSameAs(old.plane(1).lexicalRuns(0));
+				assertThat(updated.plane(1).lexicalRuns(65)).isSameAs(old.plane(1).lexicalRuns(64));
+				assertThat(updated.plane(1).lexicalRuns(64)).isNull();
 				assertThat(updated.sharedPages).isEqualTo(64);
 				assertThat(updated.copiedPages).isEqualTo(64);
 				assertThat(updated.missingPages).isOne();
-				assertThat(updated.plane(1).data(0)).isSameAs(old.plane(1).data(0));
-				assertThat(updated.plane(1).data(65)).isNotSameAs(old.plane(1).data(64));
+				assertThat(updated.plane(1).block(0).data).isSameAs(old.plane(1).block(0).data);
+				assertThat(updated.plane(1).block(65).data).isNotSameAs(old.plane(1).block(64).data);
 			}
 			var plane = updated.plane(1);
-			assertThat(plane.data(64)[0]).isZero();
+			assertThat(plane.block(64).data[0]).isZero();
 			assertThat(plane.sum).isEqualTo(127 * 128 / 2);
-			assertThat(plane.data(128)[0]).isEqualTo(128);
+			assertThat(plane.block(128).data[0]).isEqualTo(128);
 			assertThat(account.totalChargedBytes()).isEqualTo(updated.bytes);
 		}
 		assertThat(account.totalChargedBytes()).isZero();

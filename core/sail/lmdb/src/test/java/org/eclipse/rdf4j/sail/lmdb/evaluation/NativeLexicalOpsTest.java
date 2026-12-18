@@ -20,6 +20,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
@@ -172,6 +173,20 @@ final class NativeLexicalOpsTest {
 				String label = labels.get(i);
 				long id = ids[i];
 				var row = probe.reader(id);
+				byte[] utf8 = label.getBytes(StandardCharsets.UTF_8);
+				// An optional second length byte and a five-byte positive quad multiplicity.
+				int header = utf8.length < 128 ? 6 : 7;
+				byte[] page = new byte[header + utf8.length];
+				page[0] = (byte) (utf8.length < 128 ? utf8.length : 128 | utf8.length & 127);
+				if (header == 7) {
+					page[1] = (byte) (utf8.length >>> 7);
+				}
+				for (int j = header - 5; j < header - 1; j++) {
+					page[j] = -1;
+				}
+				page[header - 1] = 7;
+				long weight = Integer.MAX_VALUE;
+				System.arraycopy(utf8, 0, page, header, utf8.length);
 				int length = label.codePointCount(0, label.length());
 				assertEquals(length, codec.lexical(row, 0, id, false, NativeLexicalOps.LENGTH));
 				assertEquals(length,
@@ -180,6 +195,12 @@ final class NativeLexicalOpsTest {
 					int index = label.indexOf(needle);
 					int before = index < 0 ? 0 : label.codePointCount(0, index);
 					int after = index < 0 ? 0 : label.codePointCount(index + needle.length(), label.length());
+					assertEquals(before * weight, NativeLexicalOps.before(needle).pageReducer().applyAsLong(page));
+					assertEquals(after * weight, NativeLexicalOps.after(needle).pageReducer().applyAsLong(page));
+					assertEquals(label.endsWith(needle) ? weight : 0,
+							NativeLexicalOps.ends(needle).pageReducer().applyAsLong(page));
+					assertEquals(label.contains(needle) ? weight : 0,
+							NativeLexicalOps.contains(needle).pageReducer().applyAsLong(page));
 					assertEquals(before, codec.lexical(row, 0, id, false, NativeLexicalOps.before(needle)));
 					assertEquals(after, codec.lexical(row, 0, id, false, NativeLexicalOps.after(needle)));
 					assertEquals(label.startsWith(needle) ? 1 : 0,
@@ -191,6 +212,7 @@ final class NativeLexicalOpsTest {
 				}
 				for (String pattern : List.of("c.m", "😀.é", "a.a")) {
 					boolean found = Pattern.compile(pattern).matcher(label).find();
+					assertEquals(found ? weight : 0, NativeLexicalOps.regex(pattern).pageReducer().applyAsLong(page));
 					assertEquals(found ? 1 : 0, codec.lexical(row, 0, id, false, NativeLexicalOps.regex(pattern)));
 				}
 			}

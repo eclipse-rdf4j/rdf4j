@@ -50,7 +50,7 @@ test('loads directly from file and every statement selects its real partition', 
     // away from the revision the embedded fixtures are actually encoded in.
     const decodedVersion = await page.evaluate(() =>
         window.Rdf4jAdjacencyTutorialTesting.pages.get('0:0').header.version);
-    expect(decodedVersion).toBe(5);
+    expect(decodedVersion).toBe(6);
     await expect(page.locator('#format-badge')).toHaveText(`v${decodedVersion}`);
 });
 
@@ -78,21 +78,21 @@ test('steps and controls expose logical arrays and physical bytes', async ({ pag
     await expect(page.locator('[data-tutorial-step="8"]')).toBeVisible();
     await expect(page.locator('[data-testid="vector-inspector"]')).toBeVisible();
     await expect(page.locator('[data-testid="selected-packed-lane"]')).toBeVisible();
-    await expect(page.locator('[data-testid="used-byte"]')).toHaveCount(496);
-    await expect(page.locator('[data-testid="slack-byte"]')).toHaveCount(16);
+    await expect(page.locator('[data-testid="used-byte"]')).toHaveCount(416);
+    await expect(page.locator('[data-testid="slack-byte"]')).toHaveCount(96);
     await expect(page.locator('[data-testid="slack-byte"]').first()).toHaveText('--');
 
     // Header fields are read out of the decoded page rather than hard-coded in the renderer.
     await expect(page.locator('[data-header-field="magic"]')).toContainText('0x50435346');
-    await expect(page.locator('[data-header-field="version"]')).toContainText('5');
+    await expect(page.locator('[data-header-field="version"]')).toContainText('6');
 
     await page.locator('[data-action="section"][data-section="rowIds"]').first().click();
     await expect(page.locator('[data-testid="vector-inspector"] h3')).toHaveText('rowIds vector');
 
     await page.locator('[data-control="direction"][data-value="incoming"]').click();
     await expect(page.locator('#partition-chip')).toContainText('plane 1');
-    await expect(page.locator('[data-testid="used-byte"]')).toHaveCount(488);
-    await expect(page.locator('[data-testid="slack-byte"]')).toHaveCount(24);
+    await expect(page.locator('[data-testid="used-byte"]')).toHaveCount(408);
+    await expect(page.locator('[data-testid="slack-byte"]')).toHaveCount(104);
 });
 
 test('shared row and neighbour fibre lead to distinct context lanes', async ({ page }) => {

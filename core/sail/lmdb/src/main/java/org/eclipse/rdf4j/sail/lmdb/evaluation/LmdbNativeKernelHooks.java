@@ -393,6 +393,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		LmdbNativePagePredicate predicate;
 		int sumOfTrue = -1;
 		boolean reduceLengths = false;
+		NativeLexicalOps scan = null;
 		if (filter >= 0) {
 			var hook = filters[filter];
 			if (hook.argSlots.length != 1) {
@@ -402,8 +403,13 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			if (adjacencyRequests[adjacency].bySubject && (predicate == null || predicate.iriPrefix() == null)) {
 				return null;
 			}
+			if (predicate == null) {
+				var single = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(hook.source.filter),
+						hook.argSlots[0]);
+				scan = single == null ? null : single.pageOperation();
+			}
 			// A suffix or CONTAINS scan can still learn bounds from the dictionary records it already reads.
-			if (predicate == null && (hook.scalar == null || hook.scalar.tree() == null
+			if (predicate == null && scan == null && (hook.scalar == null || hook.scalar.tree() == null
 					|| hook.scalar.tree().strings().isEmpty())) {
 				return null;
 			}
@@ -421,6 +427,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			} else {
 				// NativeLexicalInteger only binds STARTS to an integer cast of STRSTARTS or a literal
 				// anchored regex. A proven true page contributes one per quad and false contributes zero.
+				scan = recipe.operation();
 				predicate = LmdbNativePagePredicate.prefix(recipe.operation().startsNeedle());
 				if (predicate != null) {
 					sumOfTrue = bind;
@@ -435,7 +442,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			pageMemoryReserved = true;
 		}
 		pageSumBind = sumOfTrue;
-		return LmdbNativePageProgram.create(view, scratch, predicate, reduceLengths);
+		var program = LmdbNativePageProgram.create(view, scratch, predicate, reduceLengths);
+		if (program != null && scan != null) {
+			program.scan(scan, filter < 0 ? null : filters[filter].source.filter);
+		}
+		return program;
 	}
 
 	@Override

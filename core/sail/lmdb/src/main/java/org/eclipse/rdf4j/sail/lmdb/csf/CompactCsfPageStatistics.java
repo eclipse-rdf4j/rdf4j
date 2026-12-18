@@ -28,15 +28,11 @@ final class CompactCsfPageStatistics {
 	private int minDegree;
 	private int maxDegree;
 
-	int measure(CsfPageData.View data, int flags) {
-		Arrays.fill(counts, 0);
+	void measureBounds(CsfPageData.View data, int flags) {
 		boolean uniformRows = (flags & CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND) != 0;
 		boolean uniformNeighbors = (flags & CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND) != 0;
-		if (uniformRows) {
-			count(0, data.row(0), data.quadCount);
-		}
-		if (uniformNeighbors) {
-			count(KINDS, data.neighbor(0), data.quadCount);
+		if (!uniformRows || !uniformNeighbors) {
+			Arrays.fill(counts, 0);
 		}
 		minDegree = Integer.MAX_VALUE;
 		maxDegree = 0;
@@ -61,7 +57,12 @@ final class CompactCsfPageStatistics {
 				count(KINDS, neighbor, data.fiberContextCount(i));
 			}
 		}
+	}
 
+	// Only this proof changes the encoded size. Leave full degree, kind and neighbor scans until emission.
+	int measureExtrema(CsfPageData.View data, int flags) {
+		boolean uniformRows = (flags & CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND) != 0;
+		boolean uniformNeighbors = (flags & CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND) != 0;
 		// At most one coordinate in an RDF statement is a literal. Cover both orientations with one pair.
 		if (uniformNeighbors && extrema(data, false)) {
 			return CompactCsfPageFormat.FLAG_NEIGHBOR_EXTREMA;
@@ -80,10 +81,20 @@ final class CompactCsfPageStatistics {
 		}
 	}
 
-	static int kindOffset(boolean rows, int kind) {
+	static long kindQuads(long address, boolean rows, int kind) {
 		int index = kind - ValueIds.TERM_KIND_IRI;
-		int base = rows ? CompactCsfPageFormat.ROW_KIND_QUADS_AT : CompactCsfPageFormat.NEIGHBOR_KIND_QUADS_AT;
-		return index < 0 || index >= KINDS ? -1 : base + Integer.BYTES * index;
+		if (index < 0 || index >= KINDS) {
+			return -1;
+		}
+		int flags = UnsafeAccess.getUnsignedShortLE(address + CompactCsfPageFormat.FLAGS_AT);
+		if ((flags & (rows ? CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND
+				: CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND)) != 0) {
+			int field = rows ? CompactCsfPageFormat.FIRST_ROW_AT : CompactCsfPageFormat.FIRST_NEIGHBOR_AT;
+			return ValueIds.termKind(UnsafeAccess.getLongLE(address + field)) == kind
+					? UnsafeAccess.getIntLE(address + CompactCsfPageFormat.QUAD_COUNT_AT)
+					: 0;
+		}
+		return UnsafeAccess.getIntLE(address + CompactCsfPageFormat.kindStart(flags, rows) + index * Integer.BYTES);
 	}
 
 	static int valueType(long id) {
@@ -147,27 +158,37 @@ final class CompactCsfPageStatistics {
 		return true;
 	}
 
-	void write(long address) {
+	void write(long address, int flags) {
 		UnsafeAccess.putLongLE(address + CompactCsfPageFormat.MIN_NEIGHBOR_AT, minNeighbor);
 		UnsafeAccess.putLongLE(address + CompactCsfPageFormat.MAX_NEIGHBOR_AT, maxNeighbor);
-		UnsafeAccess.putLongLE(address + CompactCsfPageFormat.MIN_VALUE_ID_AT, minValueId);
-		UnsafeAccess.putLongLE(address + CompactCsfPageFormat.MAX_VALUE_ID_AT, maxValueId);
+		if ((flags & CompactCsfPageFormat.EXTREMA) != 0) {
+			UnsafeAccess.putLongLE(address + CompactCsfPageFormat.MIN_VALUE_ID_AT, minValueId);
+			UnsafeAccess.putLongLE(address + CompactCsfPageFormat.MAX_VALUE_ID_AT, maxValueId);
+		}
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.MIN_ROW_DEGREE_AT, minDegree);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.MAX_ROW_DEGREE_AT, maxDegree);
-		for (int i = 0; i < counts.length; i++) {
-			UnsafeAccess.putIntLE(address + CompactCsfPageFormat.ROW_KIND_QUADS_AT + i * Integer.BYTES, counts[i]);
+		int from = (flags & CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND) == 0 ? 0 : KINDS;
+		int to = (flags & CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND) == 0 ? counts.length : KINDS;
+		int start = CompactCsfPageFormat.kindStart(flags, true);
+		for (int i = from; i < to; i++) {
+			UnsafeAccess.putIntLE(address + start + (i - from) * Integer.BYTES, counts[i]);
 		}
 	}
 
-	void write(byte[] page) {
+	void write(byte[] page, int flags) {
 		LeBytes.putLong(page, CompactCsfPageFormat.MIN_NEIGHBOR_AT, minNeighbor);
 		LeBytes.putLong(page, CompactCsfPageFormat.MAX_NEIGHBOR_AT, maxNeighbor);
-		LeBytes.putLong(page, CompactCsfPageFormat.MIN_VALUE_ID_AT, minValueId);
-		LeBytes.putLong(page, CompactCsfPageFormat.MAX_VALUE_ID_AT, maxValueId);
+		if ((flags & CompactCsfPageFormat.EXTREMA) != 0) {
+			LeBytes.putLong(page, CompactCsfPageFormat.MIN_VALUE_ID_AT, minValueId);
+			LeBytes.putLong(page, CompactCsfPageFormat.MAX_VALUE_ID_AT, maxValueId);
+		}
 		LeBytes.putInt(page, CompactCsfPageFormat.MIN_ROW_DEGREE_AT, minDegree);
 		LeBytes.putInt(page, CompactCsfPageFormat.MAX_ROW_DEGREE_AT, maxDegree);
-		for (int i = 0; i < counts.length; i++) {
-			LeBytes.putInt(page, CompactCsfPageFormat.ROW_KIND_QUADS_AT + i * Integer.BYTES, counts[i]);
+		int from = (flags & CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND) == 0 ? 0 : KINDS;
+		int to = (flags & CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND) == 0 ? counts.length : KINDS;
+		int start = CompactCsfPageFormat.kindStart(flags, true);
+		for (int i = from; i < to; i++) {
+			LeBytes.putInt(page, start + (i - from) * Integer.BYTES, counts[i]);
 		}
 	}
 }

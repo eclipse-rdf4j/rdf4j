@@ -72,6 +72,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private final Plane[] planes = { new Plane(), new Plane(), new Plane(), new Plane() };
 	private final Object draining = new Object();
 	private boolean mapIncomplete;
+	private final LmdbLexicalRuns.Budget runsBudget;
 
 	private static final class Plane {
 		long first = Long.MAX_VALUE;
@@ -90,6 +91,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			int workers, int ranges, int predicates, long start) {
 		this.snapshot = snapshot;
 		this.account = account;
+		runsBudget = new LmdbLexicalRuns.Budget(account);
 		this.workers = workers;
 		this.start = start;
 		limit = Math.min(workerLimit(), Math.max(1, workers - 1));
@@ -152,7 +154,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (discarded || stop || index.pageCount() == 0) {
 			return;
 		}
-		long bytes = 64L + (long) index.pageCount() * WORDS * Long.BYTES;
+		long bytes = 96L + (long) index.pageCount() * (WORDS * Long.BYTES + Long.BYTES);
 		Charge charge = !LmdbAdjacencyMemoryAccount.fitsHeap(bytes) ? null
 				: account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, scratch + bytes);
 		if (charge == null) {
@@ -227,6 +229,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		final int plane;
 		final Charge charge;
 		final long[] data;
+		final LmdbLexicalRuns[] runs;
 		long dictionary;
 		long inline;
 		long eligible;
@@ -243,6 +246,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			this.plane = plane;
 			this.charge = charge;
 			data = new long[index.pageCount() * WORDS];
+			runs = LmdbAdjacencyPlane.isOutgoing(plane) ? null : new LmdbLexicalRuns[index.pageCount()];
 		}
 
 		Chunk next(boolean incomingIris) {
@@ -309,13 +313,15 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 	private void run() {
 		long cpu = cpuTime();
-		try (LmdbLexicalAccumulator acc = snapshot.openWorker(() -> stop)) {
+		try (LmdbLexicalAccumulator acc = snapshot.openWorker(() -> stop);
+				var runs = new LmdbLexicalRuns.Builder(runsBudget)) {
 			if (acc == null) {
 				synchronized (this) {
 					refusals++;
 				}
 				return;
 			}
+			acc.collectRuns(runs);
 			Chunk chunk;
 			while ((chunk = claim()) != null) {
 				long begin = System.nanoTime();
@@ -344,6 +350,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						break;
 					}
 					if (result > 0) {
+						if (!iri && fragment.runs != null) {
+							fragment.runs[offset / WORDS] = runs.finish();
+						}
 						valid++;
 					}
 					visited++;
@@ -378,6 +387,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 			}
 			if (reduce) {
+				acc.collectRuns(null);
 				reduce(acc);
 			}
 			synchronized (this) {
@@ -496,7 +506,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			workerFinished();
 		}
 		synchronized (draining) {
-			drain(pages <= 1024 ? 250 : 10);
+			// Projection speed must not decide which pages retain proofs. Once the range producers
+			// have joined, drain all admitted work unless interrupted or explicitly discarded.
+			drain();
 		}
 		if (failure instanceof Error error) {
 			throw error;
@@ -550,6 +562,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						} else {
 							installed++;
 							if (f.data[i + 1] != 0) {
+								if (f.runs != null && f.runs[i / WORDS] != null && base.summaries() != null) {
+									base.summaries().installRuns(p * 4 + plane, (int) page, f.runs[i / WORDS]);
+								}
 								installedEligible++;
 							}
 						}
@@ -589,20 +604,23 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					i, f.plane, f.completed, f.eligible, f.dictionary, f.inline,
 					continuations, millis(f.nanos));
 		}
+		var summaries = base.summaries();
 		logger.info("Adjacency lexical: workers={} pages={} processed={} eligible={} installed={} domains={} keys={} "
 				+ "dictionaryReads={} inlineReads={} repeats={} seeks={} advances={} firstMillis={} lastMillis={} "
-				+ "workerMillis={} cpuMillis={} scratchBytes={} retainedBytes={} refusals={} discarded={} peakActive={} installedEligible={}",
+				+ "workerMillis={} cpuMillis={} scratchBytes={} retainedBytes={} refusals={} discarded={} peakActive={} installedEligible={} "
+				+ "scanPages={} scanBytes={}",
 				launched, pages, processed, eligible, installed, domains, keys, dictionary, inline, repeated, seeks,
 				advances, firstWork == 0 ? 0 : millis(firstWork - start), lastWork == 0 ? 0 : millis(lastWork - start),
 				millis(workerNanos), millis(workerCpu), scratch, base.lexicalBytes(), refusals,
-				discarded || mapIncomplete, peakActive, installedEligible);
+				discarded || mapIncomplete, peakActive, installedEligible,
+				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes);
 	}
 
 	private static long millis(long nanos) {
 		return TimeUnit.NANOSECONDS.toMillis(nanos);
 	}
 
-	private void drain(long graceMillis) {
+	private void drain() {
 		ExecutorService executor;
 		synchronized (this) {
 			executor = pool;
@@ -612,22 +630,15 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		executor.shutdown();
 		boolean interrupted = false;
-		try {
-			if (executor.awaitTermination(graceMillis, TimeUnit.MILLISECONDS)) {
-				return;
-			}
-		} catch (InterruptedException e) {
-			interrupted = true;
-		}
-		synchronized (this) {
-			stop = true;
-			notifyAll();
-		}
 		while (!executor.isTerminated()) {
 			try {
-				executor.awaitTermination(1, TimeUnit.MINUTES);
+				executor.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS);
 			} catch (InterruptedException e) {
 				interrupted = true;
+				synchronized (this) {
+					stop = true;
+					notifyAll();
+				}
 			}
 		}
 		if (interrupted) {
@@ -645,11 +656,18 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				stop = true;
 				notifyAll();
 			}
-			drain(0);
+			drain();
 			for (int i = 0; i < fragments.length; i++) {
 				Fragment f = fragments[i];
 				if (f != null) {
 					fragments[i] = null;
+					if (f.runs != null) {
+						for (var runs : f.runs) {
+							if (runs != null) {
+								runs.charge.close();
+							}
+						}
+					}
 					f.index.close();
 					f.charge.close();
 				}

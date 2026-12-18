@@ -23,6 +23,61 @@ import org.junit.jupiter.api.Test;
 class LmdbPagedCsfBaseBuilderTest {
 
 	@Test
+	void literalSummaryBlockFitsSixWordsPerPageAndMetadata() {
+		var account = new LmdbAdjacencyMemoryAccount(4096);
+		try (var summaries = LmdbPageSummaries.create(1, account)) {
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[1] = -1;
+			words[5] = 7;
+			for (int page = 0; page < 64; page++) {
+				assertThat(summaries.install(0, 64, page, words, 0)).isTrue();
+			}
+			assertThat(summaries.plane(0).sum).isEqualTo(64 * 7);
+			assertThat(summaries.bytes).isEqualTo(account.totalChargedBytes()).isLessThanOrEqualTo(4096);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void sparseSummaryPromotionPreservesKnownPagesAndRefusesWithoutMutation() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			base.beginSummaries(account);
+			var summaries = base.summaries();
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[5] = -1;
+			assertThat(summaries.install(plane, 64, 63, words, 0)).isTrue();
+			assertThat(summaries.bytes).isLessThan(1024);
+			assertThat(base.incompatibleLexicalPage(0, plane, 64, 63)).isTrue();
+			assertThat(base.incompatibleLexicalPage(0, plane, 64, 62)).isFalse();
+			words[0] = 12;
+			words[1] = 13;
+			words[5] = 7;
+			assertThat(summaries.install(plane, 64, 3, words, 0)).isTrue();
+			assertThat(base.lexicalLengthSum(0, plane, 64, 3)).isEqualTo(7);
+			long charged = account.totalChargedBytes();
+			account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+			words[0] = 42;
+			words[words.length - 1] = 1L << 32 | 1;
+			assertThat(summaries.install(plane, 64, 4, words, 0)).isFalse();
+			assertThat(account.totalChargedBytes()).isEqualTo(charged);
+			assertThat(base.iriBounds(0, plane, 4, new long[2])).isFalse();
+			account.clearRefusalForTest();
+			assertThat(summaries.install(plane, 64, 4, words, 0)).isTrue();
+			long[] ids = new long[2];
+			assertThat(base.iriBounds(0, plane, 4, ids)).isTrue();
+			assertThat(ids).containsExactly(42, 13);
+			assertThat(base.lexicalLengthSum(0, plane, 64, 3)).isEqualTo(7);
+			assertThat(base.lexicalLengthSum(0, plane, 64, 4)).isEqualTo(-1);
+			assertThat(base.incompatibleLexicalPage(0, plane, 64, 63)).isTrue();
+			assertThat(summaries.plane(plane).known).isEqualTo(3);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void overlayPlanAdmissionTracksAvailableMemoryAcrossPredicates() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
 		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),

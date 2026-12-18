@@ -30,11 +30,13 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
  */
 final class LmdbPageSummaries implements AutoCloseable {
 	private static final int GROUP = LEXICAL_GROUP_PAGES;
-	static final int SUMMARY = GROUP * IRI_WORDS;
+	private static final int LITERAL_WORDS = 6;
 	private final Plane[] planes;
 	private final LmdbAdjacencyMemoryAccount account;
 	private final Charge directory;
 	long bytes;
+	long runPages;
+	long runBytes;
 	long sharedPages;
 	long copiedPages;
 	long rebuiltPages;
@@ -64,17 +66,57 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
-	private static final class Block {
-		final LmdbAdjacencySharedCharge charge;
+	// One bit per incompatible page distinguishes it from an unknown gap, even without a payload.
+	// Only blocks containing resource summaries need room for packed UTF-16 prefixes.
+	static final class Block {
+		private final int width;
+		private long incompatible;
+		private final LmdbAdjacencySharedCharge charge;
 		final long[] data;
 		int literals;
 		int resources;
 		int known;
 		long sum;
 
-		Block(int pages, Charge reservation) {
-			data = new long[(pages + pages / GROUP) * IRI_WORDS];
+		private Block(int width, int length, Charge reservation) {
+			this.width = width;
+			data = width == 0 ? null : new long[length];
 			charge = new LmdbAdjacencySharedCharge(reservation);
+		}
+
+		int offset(long page) {
+			return (int) (page % GROUP) * width;
+		}
+
+		int summary() {
+			return GROUP * width;
+		}
+
+		boolean literal(int at) {
+			return width != 0 && data[at + 1] != 0 && (width == LITERAL_WORDS || data[at + IRI_WORDS - 1] == 0);
+		}
+
+		private int pageWidth(int page) {
+			if ((incompatible & (1L << page)) != 0) {
+				return 0;
+			}
+			int at = offset(page);
+			if (width == IRI_WORDS && data[at + IRI_WORDS - 1] != 0) {
+				return IRI_WORDS;
+			}
+			return literal(at) ? LITERAL_WORDS : -1;
+		}
+
+		private void copyFrom(Block previous, int size) {
+			incompatible = previous.incompatible;
+			known = previous.known;
+			literals = previous.literals;
+			sum = previous.sum;
+			if (previous.width == LITERAL_WORDS) {
+				for (int i = 0; i < size; i++) {
+					System.arraycopy(previous.data, i * LITERAL_WORDS, data, i * width, LITERAL_WORDS);
+				}
+			}
 		}
 	}
 
@@ -82,6 +124,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private final AtomicInteger refs = new AtomicInteger(1);
 		private final Charge directory;
 		private final Block[] blocks;
+		private LmdbLexicalRuns[] runs;
+		private Charge runsDirectory;
+		private long runPages;
+		private long runBytes;
 		final int pages;
 		long bytes;
 		long min;
@@ -105,16 +151,41 @@ final class LmdbPageSummaries implements AutoCloseable {
 						b.charge.close();
 					}
 				}
+				if (runs != null) {
+					for (var entry : runs) {
+						if (entry != null) {
+							entry.charge.close();
+						}
+					}
+					runsDirectory.close();
+				}
 				directory.close();
 			}
 		}
 
-		long[] data(long page) {
+		byte[] lexicalRuns(long page) {
+			if (runs == null || page < 0 || page >= pages) {
+				return null;
+			}
+			var entry = runs[(int) page];
+			return entry == null ? null : entry.data;
+		}
+
+		Block block(long page) {
 			if (page < 0 || page >= pages) {
 				return null;
 			}
-			Block b = blocks[(int) page / GROUP];
-			return b == null ? null : b.data;
+			return blocks[(int) page / GROUP];
+		}
+
+		long[] iriData(long page) {
+			Block b = block(page);
+			return b != null && b.width == IRI_WORDS ? b.data : null;
+		}
+
+		boolean incompatible(long page) {
+			Block b = block(page);
+			return b != null && (b.incompatible & (1L << page)) != 0;
 		}
 
 		private void attach(int index, Block b) {
@@ -131,7 +202,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return sum < 0 || value < 0 || value > Long.MAX_VALUE - sum ? -1 : sum + value;
 	}
 
-	static int offset(long page) {
+	static int iriOffset(long page) {
 		return (int) (page % GROUP) * IRI_WORDS;
 	}
 
@@ -165,6 +236,40 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
+	void installRuns(int slot, int page, LmdbLexicalRuns runs) {
+		attachRuns(planes[slot], page, runs);
+	}
+
+	private void attachRuns(Plane target, int page, LmdbLexicalRuns runs) {
+		if (target.runs == null) {
+			var charge = reserve(80L + target.pages * 8L);
+			if (charge == null) {
+				return;
+			}
+			try {
+				target.runs = new LmdbLexicalRuns[target.pages];
+			} catch (RuntimeException | Error failure) {
+				charge.close();
+				throw failure;
+			}
+			target.runsDirectory = charge;
+			target.bytes += charge.bytes();
+			bytes += charge.bytes();
+			target.runBytes += charge.bytes();
+			runBytes += charge.bytes();
+		}
+		assert target.runs[page] == null;
+		runs.charge.retain();
+		target.runs[page] = runs;
+		long size = runs.charge.bytes();
+		target.bytes += size;
+		target.runBytes += size;
+		target.runPages++;
+		bytes += size;
+		runBytes += size;
+		runPages++;
+	}
+
 	boolean install(int slot, long count, long page, long[] words, int source) {
 		if (slot < 0 || page < 0 || page >= count) {
 			return false;
@@ -177,40 +282,65 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	private boolean write(Plane p, int page, long[] words, int source) {
+		int width = words[source + IRI_WORDS - 1] != 0 ? IRI_WORDS : words[source + 1] != 0 ? LITERAL_WORDS : 0;
+		if (width == 0 && words[source + 5] != -1) {
+			return false;
+		}
+		return write(p, page, words, source, width);
+	}
+
+	private boolean write(Plane p, int page, long[] words, int source, int width) {
 		int index = page / GROUP;
 		Block b = p.blocks[index];
-		if (b == null) {
+		if (b == null || b.width < width) {
 			int size = Math.min(GROUP, p.pages - index * GROUP);
-			var charge = reserve(208L + (size + size / GROUP) * IRI_WORDS * Long.BYTES);
+			int length = (size + size / GROUP) * width;
+			var charge = reserve(224L + length * Long.BYTES);
 			if (charge == null) {
 				return false;
 			}
+			// Promotion is confined to unpublished blocks. Keep the old allocation charged until
+			// the wider copy succeeds. Aligned shared blocks never pass through write().
+			Block replacement;
 			try {
-				b = new Block(size, charge);
-				p.attach(index, b);
-				bytes += charge.bytes();
+				replacement = new Block(width, length, charge);
+				if (b != null) {
+					replacement.copyFrom(b, size);
+				}
 			} catch (RuntimeException | Error failure) {
 				charge.close();
 				throw failure;
 			}
+			long delta = charge.bytes();
+			if (b != null) {
+				delta -= b.charge.bytes();
+				b.charge.close();
+			}
+			p.blocks[index] = b = replacement;
+			p.bytes += delta;
+			bytes += delta;
 		}
-		int at = offset(page);
-		long[] data = b.data;
-		System.arraycopy(words, source, data, at, IRI_WORDS);
 		b.known++;
 		p.known++;
-		if (data[at + IRI_WORDS - 1] != 0) {
+		if (width == 0) {
+			b.incompatible |= 1L << page;
+			return true;
+		}
+		int at = b.offset(page);
+		long[] data = b.data;
+		System.arraycopy(words, source, data, at, width);
+		if (width == IRI_WORDS) {
 			p.resources++;
 			if (++b.resources == GROUP) {
-				LmdbInMemoryAdjacencyIndex.reduceIriGroup(data, at, SUMMARY);
+				LmdbInMemoryAdjacencyIndex.reduceIriGroup(data, b.summary() - IRI_WORDS, b.summary());
 			}
-		} else if (data[at + 1] != 0) {
+		} else {
 			p.literals++;
 			b.literals++;
 			b.sum = add(b.sum, data[at + 5]);
 			p.sum = add(p.sum, data[at + 5]);
-			if (data.length > SUMMARY) {
-				LmdbInMemoryAdjacencyIndex.mergeLexicalGroup(data, SUMMARY, at);
+			if (b.width == LITERAL_WORDS && data.length > b.summary()) {
+				LmdbInMemoryAdjacencyIndex.mergeLexicalGroup(data, b.summary(), at);
 			}
 		}
 		return true;
@@ -229,6 +359,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 					source.refs.incrementAndGet();
 					planes[slot] = source;
 					bytes += source.bytes;
+					runBytes += source.runBytes;
+					runPages += source.runPages;
 					sharedPages += source.known;
 					missingPages += source.pages - source.known;
 				}
@@ -267,6 +399,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		void copy(Plane source, int from, int to, int count) {
 			fill(to);
+			if (source.runs != null) {
+				for (int i = 0; i < count; i++) {
+					var entry = source.runs[from + i];
+					if (entry != null) {
+						attachRuns(target, to + i, entry);
+					}
+				}
+			}
 			while (count > 0) {
 				Block b = source.blocks[from / GROUP];
 				int size = Math.min(GROUP, source.pages - from);
@@ -282,10 +422,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 					from += size;
 					count -= size;
 				} else {
-					int at = offset(from);
-					if (b != null && (b.data[at + 1] | b.data[at + 5] | b.data[at + IRI_WORDS - 1]) != 0
-							&& write(target, position, b.data, at)) {
-						copiedPages++;
+					if (b != null) {
+						int width = b.pageWidth(from);
+						if (width >= 0 && write(target, position, b.data, b.offset(from), width)) {
+							copiedPages++;
+						}
 					}
 					from++;
 					position++;

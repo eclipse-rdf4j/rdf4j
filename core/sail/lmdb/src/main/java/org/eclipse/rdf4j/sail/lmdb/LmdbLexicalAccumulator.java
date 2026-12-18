@@ -40,6 +40,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private final LmdbStoreFormat format;
 	private final BooleanSupplier cancelled;
 
+	private LmdbLexicalRuns.Builder runs;
+	private long runWeight;
 	private long dictionaryReads, inlineReads, repeats;
 	private boolean unavailable, missingRecord;
 	private long lastId;
@@ -64,7 +66,14 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		reset();
 	}
 
+	void collectRuns(LmdbLexicalRuns.Builder builder) {
+		runs = builder;
+	}
+
 	void reset() {
+		if (runs != null) {
+			runs.reset();
+		}
 		shortest = Integer.MAX_VALUE;
 		longest = 0;
 		sum = 0;
@@ -90,6 +99,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			return false;
 		}
 		if (id == lastId && asIri == iri) {
+			// A continuation may start with a borrowed record from the previous page.
+			if (!iri && runs != null) {
+				runs.decline();
+			}
 			repeats++;
 		} else {
 			lastId = 0;
@@ -106,6 +119,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	}
 
 	boolean accept(long id, long weight) throws IOException {
+		runWeight = weight;
 		if (weight < 0 || !prepare(id, false)) {
 			return false;
 		}
@@ -429,6 +443,13 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		}
 		if (pending != 0) {
 			return false;
+		}
+		if (!iri && runs != null) {
+			if (length > MAX_UNITS) {
+				runs.decline();
+			} else {
+				runs.append(address, size, record, packed, runWeight);
+			}
 		}
 		units = length;
 		points = count;

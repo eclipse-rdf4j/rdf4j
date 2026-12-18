@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalPipeline.Sink;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalPipeline.Stage;
@@ -173,6 +174,122 @@ final class NativeLexicalOps {
 			return null;
 		}
 		return syntax.indexOf(op.needle[0]) < 0 && syntax.indexOf(op.needle[2]) < 0 ? op : null;
+	}
+
+	/** Only direct constant operands apply to the validated page bytes. */
+	PageReducer pageReducer() {
+		if (pipeline != null || kind == Kind.LENGTH || kind == Kind.STARTS) {
+			return null;
+		}
+		byte[] bytes = new String(needle, 0, needle.length).getBytes(StandardCharsets.UTF_8);
+		int dot = kind == Kind.DOT ? new String(needle, 0, 1).getBytes(StandardCharsets.UTF_8).length : -1;
+		return new PageReducer(bytes, dot);
+	}
+
+	final class PageReducer implements ToLongFunction<byte[]> {
+		private final byte[] bytes;
+		private final int dot;
+		private long[] output;
+
+		private PageReducer(byte[] bytes, int dot) {
+			this.bytes = bytes;
+			this.dot = dot;
+		}
+
+		boolean filter(NativeLmdbQuerySource.NativeAdjacency view, long ordinal, long[] weights) {
+			output = weights;
+			try {
+				return view.reduceLexicalRuns(ordinal, this) >= 0;
+			} finally {
+				output = null;
+			}
+		}
+
+		@Override
+		public long applyAsLong(byte[] data) {
+			return reduce(data, bytes, dot, output);
+		}
+	}
+
+	private long reduce(byte[] data, byte[] bytes, int dot, long[] output) {
+		int row = 0;
+		long sum = 0;
+		int nextCheck = 0;
+		for (int at = 0; at < data.length;) {
+			if (at >= nextCheck) {
+				NativeCancellationToken.checkpoint();
+				nextCheck = at + LmdbNativeStringMatcher.CHUNK_BYTES;
+			}
+			int size = data[at++] & 255;
+			for (int shift = 7; size >= 1 << shift && shift < 31; shift += 7) {
+				size = (size ^ (1 << shift)) | (data[at++] & 255) << shift;
+			}
+			int weight = data[at++] & 255;
+			for (int shift = 7; weight >= 1 << shift && shift < 31; shift += 7) {
+				weight = (weight ^ (1 << shift)) | (data[at++] & 255) << shift;
+			}
+			int end = at + size;
+			int contribution;
+			if (kind == Kind.ENDS) {
+				contribution = size >= bytes.length && Arrays.equals(data, end - bytes.length, end,
+						bytes, 0, bytes.length) ? 1 : 0;
+			} else {
+				int match = first(data, at, end, bytes, dot);
+				contribution = match < 0 ? 0 : switch (kind) {
+				case BEFORE -> points(data, at, match);
+				case AFTER -> points(data, match + bytes.length, end);
+				default -> 1;
+				};
+			}
+			// Each page has an int-sized quad count and each contribution is at most the int-sized label length.
+			long weighted = (long) contribution * weight;
+			if (output != null) {
+				output[row++] = weighted;
+			}
+			sum += weighted;
+			at = end;
+		}
+		return sum;
+	}
+
+	private static int first(byte[] data, int at, int end, byte[] bytes, int dot) {
+		if (bytes.length == 0) {
+			return at;
+		}
+		for (int i = at; i <= end - bytes.length; i++) {
+			if (data[i] != bytes[0]) {
+				continue;
+			}
+			if (dot < 0) {
+				if (bytes.length == 1 || Arrays.equals(data, i + 1, i + bytes.length, bytes, 1, bytes.length)) {
+					return i;
+				}
+			} else if (Arrays.equals(data, i, i + dot, bytes, 0, dot)) {
+				// Dot consumes one scalar, excluding the Java regex line terminators.
+				int middle = i + dot;
+				int lead = data[middle] & 255;
+				int width = lead < 128 ? 1 : lead < 224 ? 2 : lead < 240 ? 3 : 4;
+				int point = width == 1 ? lead : lead & (127 >>> width);
+				for (int j = 1; j < width; j++) {
+					point = point << 6 | data[middle + j] & 63;
+				}
+				int suffix = middle + width;
+				int stop = suffix + bytes.length - dot - 1;
+				if (dotMatches(point) && stop <= end
+						&& Arrays.equals(data, suffix, stop, bytes, dot + 1, bytes.length)) {
+					return i;
+				}
+			}
+		}
+		return -1;
+	}
+
+	private static int points(byte[] data, int start, int end) {
+		int points = 0;
+		for (int i = start; i < end; i++) {
+			points += data[i] >= -64 ? 1 : 0;
+		}
+		return points;
 	}
 
 	private static boolean dotMatches(int point) {

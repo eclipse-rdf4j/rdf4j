@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -1326,6 +1327,11 @@ final class LmdbNativeKernelPartitions {
 			if (page >= 0 && page < pageCount()) {
 				delegate.publishIriPrefixWeight(fromPage + page, prefix, matched);
 			}
+		}
+
+		@Override
+		public long reduceLexicalRuns(long page, ToLongFunction<byte[]> reducer) {
+			return page >= 0 && page < pageCount() ? delegate.reduceLexicalRuns(fromPage + page, reducer) : -1;
 		}
 
 		@Override

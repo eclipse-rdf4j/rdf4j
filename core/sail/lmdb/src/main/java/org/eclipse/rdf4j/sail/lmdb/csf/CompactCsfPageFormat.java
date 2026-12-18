@@ -15,9 +15,9 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 final class CompactCsfPageFormat {
 
 	static final int MAGIC = 0x50435346; // PCSF
-	static final int VERSION = 5;
-	static final int FORMAT_HASH = 0x5c42a19d;
-	static final int HEADER_BYTES = 224;
+	static final int VERSION = 6;
+	static final int FORMAT_HASH = 0x6c42a1bf;
+	static final int HEADER_BYTES = 128;
 
 	static final int FLAG_CONTINUATION = 1;
 	static final int FLAG_ROW_NEIGHBOR_ONE = 1 << 1;
@@ -37,55 +37,67 @@ final class CompactCsfPageFormat {
 			| FLAG_UNIFORM_NEIGHBOR_TERM_KIND | FLAG_UNIFORM_NEIGHBOR_LITERAL_DATATYPE
 			| FLAG_ROW_EXTREMA | FLAG_NEIGHBOR_EXTREMA;
 
-	static final int MAGIC_AT = 0;
-	static final int VERSION_AT = 4; // u16
-	static final int FLAGS_AT = 6; // u16
-	static final int CAPACITY_AT = 8;
-	static final int USED_AT = 12;
-	static final int PAGE_ID_AT = 16;
-	static final int NEXT_EXTENT_AT = 20;
-	static final int ROW_COUNT_AT = 24;
-	static final int FIBER_COUNT_AT = 28;
-	static final int QUAD_COUNT_AT = 32;
-	static final int RESERVED_AT = 36;
-	static final int FIRST_ROW_AT = 40;
-	static final int LAST_ROW_AT = 48;
-	static final int FIRST_NEIGHBOR_AT = 56;
-	static final int LAST_NEIGHBOR_AT = 64;
-	static final int COMMON_CONTEXT_AT = 72;
+	// First 64 bytes cover common pruning and count operations.
+	static final int VERSION_AT = 0;
+	static final int FLAGS_AT = 2;
+	static final int ROW_COUNT_AT = 4;
+	static final int FIBER_COUNT_AT = 8;
+	static final int QUAD_COUNT_AT = 12;
+	static final int MIN_ROW_DEGREE_AT = 16;
+	static final int MAX_ROW_DEGREE_AT = 20;
+	static final int FIRST_ROW_AT = 24;
+	static final int LAST_ROW_AT = 32;
+	static final int MIN_NEIGHBOR_AT = 40;
+	static final int MAX_NEIGHBOR_AT = 48;
+	static final int COMMON_CONTEXT_AT = 56;
 
-	static final int ROW_IDS_OFFSET_AT = 80;
-	static final int ROW_IDS_LENGTH_AT = 84;
-	static final int ROW_FIBER_STARTS_OFFSET_AT = 88;
-	static final int ROW_FIBER_STARTS_LENGTH_AT = 92;
-	static final int ROW_QUAD_COUNTS_OFFSET_AT = 96;
-	static final int ROW_QUAD_COUNTS_LENGTH_AT = 100;
-	static final int FIRST_NEIGHBORS_OFFSET_AT = 104;
-	static final int FIRST_NEIGHBORS_LENGTH_AT = 108;
-	static final int NEIGHBOR_TAILS_OFFSET_AT = 112;
-	static final int NEIGHBOR_TAILS_LENGTH_AT = 116;
-	static final int CONTEXT_COUNTS_OFFSET_AT = 120;
-	static final int CONTEXT_COUNTS_LENGTH_AT = 124;
-	static final int FIRST_CONTEXTS_OFFSET_AT = 128;
-	static final int FIRST_CONTEXTS_LENGTH_AT = 132;
-	static final int CONTEXT_TAILS_OFFSET_AT = 136;
-	static final int CONTEXT_TAILS_LENGTH_AT = 140;
-	static final int FORMAT_HASH_AT = 144;
-	/* Optional accelerators consume only unused bytes in the already-selected slab capacity class. */
-	static final int ACCELERATOR_OFFSET_AT = 148;
-	static final int ACCELERATOR_LENGTH_AT = 152;
-	static final int ACCELERATOR_DESCRIPTOR_AT = 156;
+	// Endpoint neighbors delimit rows and may differ from page extrema.
+	static final int FIRST_NEIGHBOR_AT = 64;
+	static final int LAST_NEIGHBOR_AT = 72;
+	static final int MAGIC_AT = 80;
+	static final int FORMAT_HASH_AT = 84;
+	static final int CAPACITY_AT = 88;
+	static final int USED_AT = 92;
+	static final int PAGE_ID_AT = 96;
+	static final int NEXT_EXTENT_AT = 100;
+	static final int ACCELERATOR_OFFSET_AT = 104;
+	static final int ACCELERATOR_DESCRIPTOR_AT = 108;
 
-	// Endpoint neighbors at 56/64 delimit rows, and need not be the page-wide extrema.
-	static final int MIN_NEIGHBOR_AT = 160;
-	static final int MAX_NEIGHBOR_AT = 168;
-	static final int MIN_VALUE_ID_AT = 176;
-	static final int MAX_VALUE_ID_AT = 184;
-	static final int MIN_ROW_DEGREE_AT = 192;
-	static final int MAX_ROW_DEGREE_AT = 196;
-	// Three quad-weighted counts per column in ValueIds kind order (IRI, literal, blank node).
-	static final int ROW_KIND_QUADS_AT = 200;
-	static final int NEIGHBOR_KIND_QUADS_AT = 212;
+	// Eight unsigned shorts. Zero denotes an omitted vector.
+	static final int ROW_IDS_OFFSET_AT = 112;
+	static final int ROW_FIBER_STARTS_OFFSET_AT = 114;
+	static final int ROW_QUAD_COUNTS_OFFSET_AT = 116;
+	static final int FIRST_NEIGHBORS_OFFSET_AT = 118;
+	static final int NEIGHBOR_TAILS_OFFSET_AT = 120;
+	static final int CONTEXT_COUNTS_OFFSET_AT = 122;
+	static final int FIRST_CONTEXTS_OFFSET_AT = 124;
+	static final int CONTEXT_TAILS_OFFSET_AT = 126;
+
+	// Optional sections follow the fixed prefix, owned by the same immutable page.
+	static final int MIN_VALUE_ID_AT = HEADER_BYTES;
+	static final int MAX_VALUE_ID_AT = HEADER_BYTES + Long.BYTES;
+	static final int EXTREMA = FLAG_ROW_EXTREMA | FLAG_NEIGHBOR_EXTREMA;
+	private static final int KIND_BYTES = 3 * Integer.BYTES;
+
+	static int kindStart(int flags, boolean rows) {
+		int start = HEADER_BYTES + ((flags & EXTREMA) == 0 ? 0 : 2 * Long.BYTES);
+		return rows || (flags & FLAG_UNIFORM_ROW_TERM_KIND) != 0 ? start : start + KIND_BYTES;
+	}
+
+	static int headerBytes(int flags) {
+		return LeBytes
+				.align8(kindStart(flags, false) + ((flags & FLAG_UNIFORM_NEIGHBOR_TERM_KIND) == 0 ? KIND_BYTES : 0));
+	}
+
+	// A nonempty aligned vector starts below 64 KiB. Store trailing padding in the three free bits
+	// so validation can recover the exact byte length from the next section boundary.
+	static int vectorDescriptor(int offset, int length) {
+		return offset | (-length & 7);
+	}
+
+	static int vectorOffset(long address, int field) {
+		return UnsafeAccess.getUnsignedShortLE(address + field) & ~7;
+	}
 
 	static final int NO_PAGE = -1;
 	static final int MAX_ROWS_PER_PAGE = 1024;

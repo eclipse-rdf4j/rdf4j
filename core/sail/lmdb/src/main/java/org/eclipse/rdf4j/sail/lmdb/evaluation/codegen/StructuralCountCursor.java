@@ -43,12 +43,15 @@ public final class StructuralCountCursor implements AutoCloseable {
 	public long pagesSkipped;
 	public long iriPrefixPagesResolved;
 
-	/** A worker-local filter may certify that its entire predicate is a pure STR prefix test on the root. */
+	/** A pure root filter may prove an IRI prefix or supply weighted matches for a complete literal page. */
 	@InternalUseOnly
-	public interface IriPrefixFilter extends LongPredicate {
+	public interface PageFilter extends LongPredicate {
 		String iriPrefix();
+
+		boolean filterPage(NativeAdjacency view, long ordinal, long[] weights);
 	}
 
+	private final PageFilter pageFilter;
 	private final String iriPrefix;
 	private long pageOrdinal;
 	private int observed;
@@ -110,9 +113,8 @@ public final class StructuralCountCursor implements AutoCloseable {
 		this.complement = complement;
 		this.filter = filter;
 		this.filterRoot = filterRoot;
-		this.iriPrefix = filterRoot && !diagonal && filter instanceof IriPrefixFilter prefix
-				? prefix.iriPrefix()
-				: null;
+		this.pageFilter = filterRoot && !diagonal && filter instanceof PageFilter root ? root : null;
+		this.iriPrefix = pageFilter == null ? null : pageFilter.iriPrefix();
 		this.acceptedKinds = acceptedKinds;
 		this.cancellation = cancellation;
 		moveToRange(lower, upper);
@@ -302,6 +304,9 @@ public final class StructuralCountCursor implements AutoCloseable {
 			}
 			limit = n;
 		} else {
+			// Keep physical lane alignment until the normal range clipping and continuation merge.
+			boolean scanned = !unfilteredPage && pageFilter != null && n == rows
+					&& pageFilter.filterPage(adjacency, pageOrdinal, counts);
 			for (int i = 0; i < n; i++) {
 				if (i != 0 && i % KernelRuntime.SCAN_BATCH_ROWS == 0) {
 					KernelRuntime.checkCancelled(cancellation);
@@ -312,7 +317,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 					break;
 				}
 				if (Long.compareUnsigned(key, lower) >= 0) {
-					long weight = pageWeight(row + i, key, counts[i]);
+					long weight = scanned ? counts[i] : pageWeight(row + i, key, counts[i]);
 					if (i == 0) {
 						weight = Math.addExact(weight, carry);
 					}

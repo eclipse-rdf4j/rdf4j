@@ -55,6 +55,21 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		return new LmdbNativeStructuralFilter(slot, plan, accepted, null);
 	}
 
+	NativeLexicalOps pageOperation() {
+		if (!lexical()) {
+			return null;
+		}
+		if (stored == null || stored.recipe() == null) {
+			return plan.expression() instanceof Regex regex ? NativeLexicalInteger.regexOperation(regex) : null;
+		}
+		var recipe = stored.recipe();
+		return switch (recipe.kind()) {
+		case CONTAINS -> NativeLexicalOps.contains(recipe.needle());
+		case ENDS_WITH -> NativeLexicalOps.ends(recipe.needle());
+		case STARTS_WITH -> null;
+		};
+	}
+
 	boolean lexical() {
 		return acceptedKinds < 0;
 	}
@@ -133,7 +148,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		return new Bound(scratch, exact, context.codec());
 	}
 
-	final class Bound implements StructuralCountCursor.IriPrefixFilter, AutoCloseable {
+	final class Bound implements StructuralCountCursor.PageFilter, AutoCloseable {
 		@Override
 		public String iriPrefix() {
 			if (!lexical()) {
@@ -141,6 +156,22 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 			}
 			var predicate = LmdbNativePagePredicate.compile(plan.expression(), plan.frozenSlotResolver(), slot);
 			return predicate == null ? null : predicate.iriPrefix();
+		}
+
+		private final NativeLexicalOps.PageReducer reducer;
+		private long scannedPages;
+
+		long scannedPages() {
+			return scannedPages;
+		}
+
+		@Override
+		public boolean filterPage(NativeLmdbQuerySource.NativeAdjacency view, long ordinal, long[] weights) {
+			if (reducer != null && reducer.filter(view, ordinal, weights)) {
+				scannedPages++;
+				return true;
+			}
+			return false;
 		}
 
 		private final RowState scratch;
@@ -153,6 +184,8 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		private final LmdbNativeStringMatcher[] prepared = new LmdbNativeStringMatcher[1];
 
 		private Bound(RowState scratch, LmdbNativeCompiledBoolean exact, LmdbNativeValueCodec codec) {
+			var operation = pageOperation();
+			reducer = operation == null ? null : operation.pageReducer();
 			this.codec = codec;
 			this.scratch = scratch;
 			this.exact = exact;

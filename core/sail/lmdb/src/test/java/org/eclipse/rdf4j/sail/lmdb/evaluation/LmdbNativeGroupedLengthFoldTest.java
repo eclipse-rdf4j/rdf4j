@@ -138,7 +138,11 @@ class LmdbNativeGroupedLengthFoldTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			// Each key contributes four code points and three two-code-point separators.
 			assertThat(total(evaluate(connection, QUERY, false))).isEqualTo(70L);
-			assertThat(phases(connection, QUERY)).containsOnlyOnce(FOLD, WEIGHTED, WEIGHTED + "-parallel");
+			assertThat(phases(connection, QUERY)).containsOnlyOnce(FOLD, WEIGHTED, WEIGHTED + "-metadata");
+			// Reverse the grouping to exercise the worker path without incoming length metadata.
+			String reversed = QUERY.replace("?key <", "?value <").replace("> ?value", "> ?key");
+			assertThat(total(evaluate(connection, reversed, false))).isEqualTo(28L * 9 + (28 - 9) * 2);
+			assertThat(phases(connection, reversed)).containsOnlyOnce(FOLD, WEIGHTED, WEIGHTED + "-parallel");
 			assertThat(phases(connection, QUERY.replace("AS ?total) {", "AS ?total) FROM <urn:extra> {")))
 					.contains(FOLD)
 					.doesNotContain(WEIGHTED, WEIGHTED + "-parallel");
@@ -360,6 +364,23 @@ class LmdbNativeGroupedLengthFoldTest {
 	}
 
 	@Test
+	void weightedDomainProofAvoidsOpeningRunsEvenForEmptyLabels() throws IOException {
+		for (long sum : new long[] { 0L, 17L, Long.MAX_VALUE }) {
+			RowState row = exactCountedRuns(true);
+			when(row.source.adjacencyKeyDomainCardinality(7L, true)).thenReturn(OptionalLong.of(2L));
+			var incoming = row.source.newProbe(row.cursorCancellation()).adjacency(7L, false);
+			when(incoming.quadCount()).thenReturn(4L);
+			when(incoming.lexicalLengthSum(-1L)).thenReturn(sum);
+			try (var result = lengthFold().prepare(row).evaluate(row.base, row.cancellation)) {
+				assertThat(((Literal) result.next().getValue("total")).integerValue())
+						.isEqualTo(BigInteger.valueOf(sum).add(BigInteger.TWO));
+			}
+			verify(row.source, never()).prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(),
+					any());
+		}
+	}
+
+	@Test
 	void weightedCountsNeedAnImmutableViewInTheMeasuredDirection() throws IOException {
 		RowState row = exactCountedRuns(false);
 		assertThat(lengthFold().prepare(row).properties()).contains("grain=GROUP_VALUE_PAIR");
@@ -480,6 +501,7 @@ class LmdbNativeGroupedLengthFoldTest {
 		when(source.prefixRunPlan(any(), anyLong(), anyLong(), anyLong(), anyLong())).thenReturn(plan);
 		var immutable = mock(NativeLmdbQuerySource.NativeAdjacency.class);
 		when(immutable.pageCount()).thenReturn(1L);
+		when(immutable.lexicalLengthSum(-1L)).thenReturn(-1L);
 		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
 		when(probe.adjacency(7L, true)).thenReturn(immutable);
 		if (immutableIncoming) {

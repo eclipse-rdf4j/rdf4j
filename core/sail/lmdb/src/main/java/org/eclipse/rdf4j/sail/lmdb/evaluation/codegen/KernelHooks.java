@@ -35,6 +35,11 @@ public interface KernelHooks {
 		/** Negative rejects the page, zero retains ordinary execution, positive proves every key matches. */
 		int decision(long pageOrdinal, AdjacencyPageCursor page);
 
+		/** A single-channel aggregate may also collapse a mixed page into one weighted witness. */
+		default long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
+			return -1;
+		}
+
 		void finishPage();
 
 		@Override
