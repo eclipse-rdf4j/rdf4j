@@ -13445,7 +13445,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 * One tree statistic, without reading queue records; retained backlog remains visible after auxiliary work ends.
 	 */
 	boolean hasDeferredValueMaintenance() throws IOException {
-		if (hasRetiredIds()) {
+		if (hasRetiredIds() || hasCheckpointRanges()) {
 			return true;
 		}
 		return readTransaction(env, (stack, txn) -> {

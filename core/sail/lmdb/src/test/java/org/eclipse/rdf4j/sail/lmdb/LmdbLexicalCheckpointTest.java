@@ -236,6 +236,10 @@ class LmdbLexicalCheckpointTest {
 					}
 				}
 				if (cleanup != null) {
+					assertTrue(values.hasCheckpointRanges(), "the pinned reader must keep the checkpoint pending");
+					var status = store.getStartupStatus();
+					assertTrue(status.retainedValueMaintenance(), "checkpoint ranges are retained maintenance");
+					assertTrue(status.backgroundWorkPending(), "checkpoint cleanup is still blocked by the reader");
 					assertTrue(values.getId(row(firstRow).getSubject()) > 0);
 					assertTrue(values.getId(row(FIRST_LARGE).getObject()) > 0);
 				}
