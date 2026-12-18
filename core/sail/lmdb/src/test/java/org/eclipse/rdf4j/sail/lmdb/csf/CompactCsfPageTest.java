@@ -23,6 +23,33 @@ import org.junit.jupiter.api.Test;
 class CompactCsfPageTest {
 
 	@Test
+	void rewriteEncoderBorrowsOnlyWholePages() {
+		CsfPageData source = new CsfPageData();
+		for (int i = 1; i <= 2; i++) {
+			source.beginRow(id(ValueIds.T_URI, i));
+			source.appendPair(10, 1, true);
+			source.appendPair(10, 2, false);
+			source.appendPair(20, 3, true);
+			source.endRow();
+		}
+		CsfPageData.View view = new CsfPageData.View();
+		view.whole(source);
+		assertThat(view.materialize()).isSameAs(source);
+		view.rows(source, 1, 2);
+		CsfPageData row = view.materialize();
+		assertThat(row).isNotSameAs(source);
+		assertThat(row.rowCount).isOne();
+		assertThat(row.rows[0]).isEqualTo(source.rows[1]);
+		assertThat(row.quadCount).isEqualTo(3);
+		view.rowFibers(source, 1, 0, 2, 1, 1);
+		CsfPageData slice = view.materialize();
+		assertThat(slice.quadCount).isEqualTo(2);
+		assertThat(slice.contexts).startsWith(2L, 3L);
+		assertThat(slice.fiberContextStarts).startsWith(0, 1, 2);
+		assertThat(slice.fiberContextCounts).startsWith(1, 1);
+	}
+
+	@Test
 	void compactHeaderFitsTwoCacheLines() {
 		assertThat(CompactCsfPageFormat.HEADER_BYTES).isEqualTo(128);
 		byte[] page = encodeRows(1).bytes();

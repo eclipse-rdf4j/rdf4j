@@ -1038,8 +1038,17 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	}
 
 	private static final class RewriteBuffers {
-		final long[] neighbors = new long[4096];
-		final long[] contexts = new long[4096];
+		private long[] neighbors = new long[1];
+		private long[] contexts = new long[1];
+
+		// A single-pair edit on a functional page needs only one pair of scratch slots.
+		void prepare(long pairs) {
+			if (pairs > neighbors.length && neighbors.length < 4096) {
+				int size = Integer.highestOneBit((int) Math.min(pairs, 4096) - 1) << 1;
+				neighbors = new long[size];
+				contexts = new long[size];
+			}
+		}
 	}
 
 	private void validateUpdates(RowUpdateSource updates, int partitionCount) {
@@ -1542,8 +1551,6 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	private void streamMergedRows(PageWindow group, RowUpdateSource updates, Builder target, RewriteBuffers buffers) {
 		BaseGroupRows baseRows = new BaseGroupRows(group.fromPage, group.toPage);
 		int update = group.updateFrom;
-		long[] neighbors = buffers.neighbors;
-		long[] contexts = buffers.contexts;
 		while (baseRows.hasRow() || update < group.updateTo) {
 			boolean takeUpdate;
 			boolean replaceBase = false;
@@ -1558,14 +1565,15 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			if (takeUpdate) {
 				if (!updates.tombstoneAt(update)) {
-					emitUpdateRow(target, updates, update, neighbors, contexts);
+					buffers.prepare(updates.pairCountAt(update));
+					emitUpdateRow(target, updates, update, buffers.neighbors, buffers.contexts);
 				}
 				update++;
 				if (replaceBase) {
 					baseRows.advance();
 				}
 			} else {
-				emitBaseRow(target, baseRows, neighbors, contexts);
+				emitBaseRow(target, baseRows, buffers);
 				baseRows.advance();
 			}
 		}
@@ -1593,7 +1601,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 	}
 
-	private void emitBaseRow(Builder target, BaseGroupRows baseRows, long[] neighbors, long[] contexts) {
+	private void emitBaseRow(Builder target, BaseGroupRows baseRows, RewriteBuffers buffers) {
 		// Reuse the current decoder for complete rows. Only a page's last key can span more pages.
 		CompactCsfPageReader reader = baseRows.reader;
 		int rowIndex = baseRows.localRow - 1;
@@ -1604,6 +1612,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 		target.beginRow(0, 0, baseRows.row());
 		long total = extent ? baseRows.cursor.edgeCount() : reader.rowQuadCount(rowIndex);
+		buffers.prepare(total);
+		long[] neighbors = buffers.neighbors;
+		long[] contexts = buffers.contexts;
 		long at = 0;
 		while (at < total) {
 			int requested = (int) Math.min(neighbors.length, total - at);
