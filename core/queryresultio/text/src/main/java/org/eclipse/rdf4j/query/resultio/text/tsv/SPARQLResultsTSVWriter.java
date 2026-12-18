@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryResultHandlerException;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
@@ -155,6 +156,9 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 			Bytes bytes = ((Utf8Writer) writer).raw();
 			boolean plain = xsdStringToPlainLiteral();
 			for (int r = 0; r < batch.size(); r++) {
+				if (Thread.currentThread().isInterrupted()) {
+					throw new QueryInterruptedException();
+				}
 				Term[] terms = batch.terms(r);
 				for (int i = 0; i < columns.length; i++) {
 					if (i > 0) {

@@ -127,6 +127,10 @@ final class LmdbAdjacencyOverlaySet {
 	private HashMap<PageKey, PagePlan> pagePlans;
 	private long pagePlanBytes;
 
+	boolean hasCachedPages(LmdbInMemoryAdjacencyIndex base, long predicate, int plane, int visibleGenerations) {
+		return cached(new PageKey(predicate, plane, visibleGenerations), base) != null;
+	}
+
 	private synchronized LmdbOverlayPages cached(PageKey key, LmdbInMemoryAdjacencyIndex base) {
 		for (PagePlan p = pagePlans == null ? null : pagePlans.get(key); p != null; p = p.next) {
 			if (p.base.refersTo(base)) {

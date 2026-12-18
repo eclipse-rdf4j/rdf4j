@@ -149,7 +149,7 @@ public abstract class TimeLimitIteration<E> extends IterationWrapper<E> {
 		return pull(null);
 	}
 
-	/** Apply the same timeout, cancellation and failure precedence to a bulk pull from this iteration's delegate. */
+	/** Drain an optional batch unless explicitly closed. An expired time limit still takes precedence. */
 	@InternalUseOnly
 	public final void pullBatch(Runnable pull) {
 		pull(Objects.requireNonNull(pull));
@@ -157,12 +157,12 @@ public abstract class TimeLimitIteration<E> extends IterationWrapper<E> {
 
 	private E pull(Runnable batch) {
 		checkInterrupted();
-		if (isClosed()) {
-			throw new NoSuchElementException("The iteration has been closed.");
-		}
-		checkInterrupted();
-		if (!beginDelegateCall()) {
+		if (isClosed() || !beginDelegateCall()) {
 			checkInterrupted();
+			if (batch != null) {
+				// A writer callback can close the result after the preceding solution.
+				return null;
+			}
 			throw new NoSuchElementException("The iteration has been closed.");
 		}
 		E result;

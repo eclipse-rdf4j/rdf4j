@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.resultio.text.tsv;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
@@ -26,6 +27,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet.Term;
@@ -52,6 +54,31 @@ class SPARQLTSVWriterRunTest {
 		sink.handleBatch(batch);
 		writer.endQueryResult();
 		assertEquals("?o\t?s\t?missing\n<urn:雪>\t_:b\t\n\"a\\tb\"\t\t\n", bytes.toString(StandardCharsets.UTF_8));
+	}
+
+	@Test
+	void interruptionDuringBatchOutputStopsBeforeTheNextRow() {
+		var output = new ByteArrayOutputStream() {
+			@Override
+			public void write(byte[] bytes, int offset, int length) {
+				super.write(bytes, offset, length);
+				Thread.currentThread().interrupt();
+			}
+		};
+		var writer = new SPARQLResultsTSVWriter(output);
+		writer.startQueryResult(List.of("o"));
+		var batch = new WriterBindingSet.Batch();
+		// Force output to the underlying stream within the first row.
+		var terms = new Term[] { new Term(Value.Type.Literal, "x".repeat(70000).getBytes(StandardCharsets.UTF_8)) };
+		batch.add(new String[] { "o" }, terms, 1);
+		batch.add(new String[] { "o" }, terms, 1);
+		try {
+			assertThrows(QueryInterruptedException.class, () -> writer.handleBatch(batch));
+			assertTrue(Thread.currentThread().isInterrupted());
+			assertTrue(output.size() < 140000);
+		} finally {
+			Thread.interrupted();
+		}
 	}
 
 	@Test

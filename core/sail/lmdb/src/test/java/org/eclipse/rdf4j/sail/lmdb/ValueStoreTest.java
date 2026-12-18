@@ -5292,32 +5292,36 @@ public class ValueStoreTest {
 	@Test
 	public void testNextIdCorrectlyIncrements() throws Exception {
 		valueStore.startTransaction(true);
-		long lastId = 0;
+		long lastIri = 0;
 		for (int i = 0; i < 10; i++) {
-			lastId = valueStore.storeValue(Values.iri("some:iri" + i));
+			lastIri = valueStore.storeValue(Values.iri("some:iri" + i));
 		}
 		valueStore.commit();
 
 		valueStore.close();
 		valueStore = createValueStore();
 
-		long id = valueStore.storeValue(Values.iri("some:new"));
-		// value of the next ID should be one greater than the last ID stored before closing the store
-		assertEquals(ValueIds.getValue(lastId) + 1, ValueIds.getValue(id));
+		IRI subject = Values.iri("some:new");
+		long subjectOrdinal = ValueIds.referenceOrdinal(valueStore.storeValue(subject));
+		assertEquals(ValueIds.referenceOrdinal(lastIri) + 1, subjectOrdinal);
 
-		lastId = id;
-		id = valueStore.storeValue(SimpleValueFactory.getInstance()
-				.createTripleTerm(Values.iri("some:new"),
-						Values.iri("some:new1"), Values.iri("some:new2")));
-		assertEquals(ValueIds.getValue(lastId) + 3, ValueIds.getValue(id));
+		// Two new child IRIs advance the IRI sequence. The triple term starts its own sequence.
+		IRI predicate = Values.iri("some:new1");
+		IRI object = Values.iri("some:new2");
+		TripleTerm triple = Values.tripleTerm(subject, predicate, object);
+		long tripleId = valueStore.storeValue(triple);
+		assertEquals(subjectOrdinal + 1, ValueIds.referenceOrdinal(valueStore.getId(predicate)));
+		assertEquals(subjectOrdinal + 2, ValueIds.referenceOrdinal(valueStore.getId(object)));
+		assertEquals(1L, ValueIds.referenceOrdinal(tripleId));
 
-		lastId = id;
 		valueStore.close();
 		valueStore = createValueStore();
 
-		id = valueStore.storeValue(Values.iri("some:new3"));
-		// value of the next ID should be one greater than the last ID stored before closing the store
-		assertEquals(ValueIds.getValue(lastId) + 1, ValueIds.getValue(id));
+		assertEquals(tripleId, valueStore.getId(triple));
+		long nextIri = valueStore.storeValue(Values.iri("some:new3"));
+		assertEquals(subjectOrdinal + 3, ValueIds.referenceOrdinal(nextIri));
+		long nextTriple = valueStore.storeValue(Values.tripleTerm(object, predicate, subject));
+		assertEquals(2L, ValueIds.referenceOrdinal(nextTriple));
 	}
 
 	private long storeValueAndReopen(Value value, LmdbStoreConfig config) throws Exception {

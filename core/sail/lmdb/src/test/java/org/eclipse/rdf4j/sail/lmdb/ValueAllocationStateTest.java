@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.lmdb.LmdbUtil.Transaction;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
@@ -94,6 +95,62 @@ class ValueAllocationStateTest {
 			reopened.commit();
 			assertThat(ValueIds.referenceOrdinal(blank)).isEqualTo(2);
 			assertThat(ValueIds.referenceOrdinal(literal)).isEqualTo(101);
+		} finally {
+			reopened.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void standaloneWritesRecoverBoundsInsideTheirExistingWriter(boolean batch, @TempDir File directory)
+			throws Exception {
+		var config = new LmdbStoreConfig();
+		var store = new LmdbStore(directory, config);
+		store.init();
+		store.shutDown();
+		var properties = new StoreProperties(directory);
+		assertThat(properties.load()).isTrue();
+		var factory = SimpleValueFactory.getInstance();
+		var iri = factory.createIRI("urn:existing");
+		var first = factory.createBNode("first");
+		var second = factory.createBNode("second");
+		var triple = factory.createTripleTerm(first, iri, iri);
+		var values = new File(directory, "values");
+		var seed = new ValueStore(values, properties, config);
+		try {
+			seed.storeValue(iri);
+			seed.storeValue(first);
+		} finally {
+			seed.close();
+		}
+
+		LmdbCompatibilityFixtures.nativePut(directory.toPath(), "gc_meta", ValueAllocationState.KEY, null);
+		var reopened = new ValueStore(values, properties, config) {
+			private boolean writing;
+
+			@Override
+			<T> T writeTransaction(Transaction<T> transaction) throws IOException {
+				// Fail before a second top-level native writer can block on this thread's own lock.
+				assertThat(writing).as("nested standalone writer").isFalse();
+				writing = true;
+				try {
+					return super.writeTransaction(transaction);
+				} finally {
+					writing = false;
+				}
+			}
+		};
+		try {
+			if (batch) {
+				long[] ids = new long[1];
+				reopened.storeValues(new Value[] { second }, ids, 1);
+				assertThat(ValueIds.referenceOrdinal(ids[0])).isEqualTo(2);
+				assertThat(reopened.getId(second)).isEqualTo(ids[0]);
+			} else {
+				long id = reopened.storeValue(triple);
+				assertThat(ValueIds.referenceOrdinal(id)).isEqualTo(1);
+				assertThat(reopened.getId(triple)).isEqualTo(id);
+			}
 		} finally {
 			reopened.close();
 		}

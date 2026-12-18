@@ -76,9 +76,7 @@ class SailQueryExecutionTimeoutTest {
 		repositoryConnection = new SailRepositoryConnection(mock(SailRepository.class), sailConnection);
 	}
 
-	@Test
-	void bufferedWriterPullObservesExpiredQuery() throws InterruptedException {
-		var closed = new CountDownLatch(1);
+	private TupleQueryResult timedWriterResult(CountDownLatch closed, int seconds) {
 		class Source extends AbstractCloseableIteration<BindingSet>
 				implements WriterBindingSet.Source, Utf8BindingSet.Source {
 			private WriterBindingSet view;
@@ -91,7 +89,7 @@ class SailQueryExecutionTimeoutTest {
 			public void enableWriterRows(WriterBindingSet view) {
 				this.view = view;
 				view.enableBatch((destination, maximumRows) -> {
-					throw new AssertionError("A timed-out query must not drain buffered rows");
+					throw new AssertionError("A closed query must not drain buffered rows");
 				});
 			}
 
@@ -111,16 +109,62 @@ class SailQueryExecutionTimeoutTest {
 				closed.countDown();
 			}
 		}
+		when(sailConnection.evaluate(any(), any(), any(), anyBoolean())).thenAnswer(invocation -> new Source());
+		var query = repositoryConnection.prepareTupleQuery("SELECT * WHERE { ?s ?p ?o }");
+		query.setMaxExecutionTime(seconds);
+		return query.evaluate();
+	}
+
+	@Test
+	void closingTimedResultDuringSolutionEndsReportingNormally() {
+		var closed = new CountDownLatch(1);
+		var result = timedWriterResult(closed, 30);
+		class Handler extends AbstractTupleQueryResultHandler implements WriterBindingSet.BatchSink {
+			private boolean ended;
+
+			@Override
+			public boolean acceptsWriterRows() {
+				return true;
+			}
+
+			@Override
+			public boolean acceptsWriterBatches() {
+				return true;
+			}
+
+			@Override
+			public void handleSolution(BindingSet row) {
+				assertThat(row).isInstanceOf(WriterBindingSet.class);
+				result.close();
+			}
+
+			@Override
+			public void handleBatch(WriterBindingSet.Batch batch) {
+				throw new AssertionError("Unexpected batch after explicit close");
+			}
+
+			@Override
+			public void endQueryResult() {
+				ended = true;
+			}
+		}
+		var handler = new Handler();
+		QueryResults.report(result, handler);
+		assertThat(handler.ended).isTrue();
+		assertThat(closed.getCount()).isZero();
+		assertThatThrownBy(result::next).isInstanceOf(NoSuchElementException.class);
+	}
+
+	@Test
+	void bufferedWriterPullObservesExpiredQuery() throws InterruptedException {
+		var closed = new CountDownLatch(1);
 		class Handler extends AbstractTupleQueryResultHandler implements WriterBindingSet.Sink {
 			@Override
 			public boolean acceptsWriterRows() {
 				return true;
 			}
 		}
-		when(sailConnection.evaluate(any(), any(), any(), anyBoolean())).thenAnswer(invocation -> new Source());
-		var query = repositoryConnection.prepareTupleQuery("SELECT * WHERE { ?s ?p ?o }");
-		query.setMaxExecutionTime(MAX_EXECUTION_TIME_SECONDS);
-		try (var result = query.evaluate();
+		try (var result = timedWriterResult(closed, MAX_EXECUTION_TIME_SECONDS);
 				var cursor = WriterBindingSet.forWriter(result, new Handler(),
 						QueryResults.reportingIterator(result))) {
 			assertThat(cursor.next()).isInstanceOf(WriterBindingSet.class);

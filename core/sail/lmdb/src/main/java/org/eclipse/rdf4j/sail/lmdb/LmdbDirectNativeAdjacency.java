@@ -956,6 +956,12 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		return baseOnly && baseKeys != null ? baseKeys.shardStartPage(page) : -1L;
 	}
 
+	/** A retained snapshot keeps any cached directory alive for the rest of this binding. */
+	boolean hasPageDirectory() {
+		ensureOpen();
+		return baseOnly ? baseKeys != null : overlays.hasCachedPages(base, predicate, plane, applicableGenerationCount);
+	}
+
 	@Override
 	public long pageCount() {
 		ensureOpen();

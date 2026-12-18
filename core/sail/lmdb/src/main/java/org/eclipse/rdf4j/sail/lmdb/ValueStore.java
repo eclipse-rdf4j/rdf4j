@@ -4824,8 +4824,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 * Missing or stale family metadata must not make startup or the first query walk the dictionary. Reconstruct only
 	 * when allocation is requested, under the native writer, before any free slot can be removed.
 	 */
-	private void recoverAllocationBounds() throws IOException {
-		writeTransaction((stack, txn) -> {
+	private void recoverAllocationBounds(long activeWriter) throws IOException {
+		withAllocationWriter(activeWriter, (stack, txn) -> {
 			// No owner record describes the unused part of a predicate reservation.
 			allocations.observe(ValueIds.T_URI, RESERVED_PREDICATE_ID_COUNT);
 			PointerBuffer handle = stack.mallocPointer(1);
@@ -4868,13 +4868,29 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		});
 	}
 
+	private <T> T withAllocationWriter(long activeWriter, Transaction<T> operation) throws IOException {
+		if (activeWriter == 0L || writeTxn != 0L) {
+			// Scalar preallocation needs a writer. Explicit transactions retain their usual replay and mutation
+			// tracking.
+			return writeTransaction(operation);
+		}
+		// A standalone writer lives only in its callback. Opening a second writer would wait on our own lock.
+		try (MemoryStack stack = stackPush()) {
+			return operation.exec(stack, activeWriter);
+		}
+	}
+
 	private long nextId(byte valueType) throws IOException {
 		return nextId(valueType, CoreDatatype.NONE);
 	}
 
 	private long nextId(byte valueType, CoreDatatype coreDatatype) throws IOException {
+		return nextId(valueType, coreDatatype, 0L);
+	}
+
+	private long nextId(byte valueType, CoreDatatype coreDatatype, long activeWriter) throws IOException {
 		if (allocationRecoveryPending) {
-			recoverAllocationBounds();
+			recoverAllocationBounds(activeWriter);
 		}
 		if (activeFreshValueSession != null) {
 			freshValueSessionSpoiled = true;
@@ -4882,7 +4898,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		int idType = valueIdType(valueType);
 		if (freeIdsAvailable && isValueReclamationEnabled()) {
 			// next id from store
-			Long reusedId = writeTransaction((stack, txn) -> {
+			Long reusedId = withAllocationWriter(activeWriter, (stack, txn) -> {
 				long cursor = 0;
 				try {
 					PointerBuffer pp = stack.mallocPointer(1);
@@ -10708,7 +10724,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				return alternativeId;
 			}
 
-			long newId = nextId(data[0], coreDatatype);
+			long newId = nextId(data[0], coreDatatype, txn);
 			idBuffer.clear();
 			idVal.mv_data(id2data(idBuffer, newId).flip());
 			long activeWriteTxn = currentWriteTxn(txn);
@@ -10775,7 +10791,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			if (alternativeId != LmdbValue.UNKNOWN_ID) {
 				return alternativeId;
 			}
-			long newId = nextId(data[0], coreDatatype);
+			long newId = nextId(data[0], coreDatatype, txn);
 			idBuffer.clear();
 			idVal.mv_data(id2data(idBuffer, newId).flip());
 			dataVal.mv_size(data.length);
@@ -10797,7 +10813,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			if (alternativeId != LmdbValue.UNKNOWN_ID) {
 				return alternativeId;
 			}
-			long newId = nextId(data[0], coreDatatype);
+			long newId = nextId(data[0], coreDatatype, txn);
 			idBuffer.clear();
 			ByteBuffer idBb = id2data(idBuffer, newId).flip();
 			idVal.mv_data(idBb);
@@ -11060,7 +11076,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				incrementRefCount(stack2, writeTxn, pred);
 				incrementRefCount(stack2, writeTxn, obj);
 
-				long id = nextId(TRIPLE_VALUE);
+				long id = nextId(TRIPLE_VALUE, CoreDatatype.NONE, writeTxn);
 				MDBVal keyVal = MDBVal.malloc(stack2);
 				MDBVal dataVal = MDBVal.calloc(stack2);
 				ByteBuffer keyBuf = stack2.malloc(TripleIndex.MAX_KEY_LENGTH);

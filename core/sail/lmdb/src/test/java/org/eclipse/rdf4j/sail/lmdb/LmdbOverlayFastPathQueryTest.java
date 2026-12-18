@@ -600,6 +600,27 @@ class LmdbOverlayFastPathQueryTest {
 		}
 	}
 
+	@Test
+	void orderedIntegerProofLeavesColdIncomingOverlayUnmaterialized() throws IOException {
+		var numbers = iri("numbers");
+		commit(connection -> {
+			for (int i = -2048; i <= 2048; i++) {
+				connection.add(A, numbers, VF.createLiteral(i));
+			}
+		});
+		long predicate = backing.valueStore().getId(numbers);
+		try (var view = direct.acquire(backing.getTripleStore().getDataRevision())) {
+			var overlays = view.state().overlays();
+			long before = overlays.metadataBytes();
+			var domain = direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true);
+			assertThat(domain).isNotNull();
+			assertThat(domain.minValue()).isEqualTo(-2048);
+			assertThat(domain.maxValue()).isEqualTo(2048);
+			assertThat(overlays.metadataBytes()).as("planning must not build an incoming page directory")
+					.isEqualTo(before);
+		}
+	}
+
 	private void commit(Consumer<RepositoryConnection> change) {
 		try (RepositoryConnection connection = repository.getConnection()) {
 			connection.begin();
