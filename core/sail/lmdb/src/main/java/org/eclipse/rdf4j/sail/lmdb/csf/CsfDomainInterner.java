@@ -17,15 +17,8 @@ import java.util.HashMap;
 final class CsfDomainInterner {
 	private final HashMap<CsfRootDomain, CsfRootDomain> candidates = new HashMap<>();
 
-	private boolean reused;
-
-	boolean reused() {
-		return reused;
-	}
-
 	CsfRootDomain intern(CsfRootDomain domain) {
 		var existing = candidates.size() >= 4096 ? candidates.get(domain) : candidates.putIfAbsent(domain, domain);
-		reused = existing != null;
 		return existing == null ? domain : existing;
 	}
 }

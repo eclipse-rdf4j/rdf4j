@@ -163,6 +163,9 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 	@Override
 	public BigInteger count(StructuralCountCursor[] cursors, Function<long[], BigInteger> overflow,
 			GroupConsumer groups) {
+		if (cursors[0].countEntries != null) {
+			cursors[0].countEntries.interpreted++;
+		}
 		int[] code = new int[2 * LmdbNativeStructuralPlan.MAX_LEAF_OCCURRENCES - 1];
 		int length = emit(expression, code, 0);
 		long[] stack = new long[LmdbNativeStructuralPlan.MAX_LEAF_OCCURRENCES];
@@ -271,6 +274,9 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 				public final class CLASS implements StructuralCountKernel {
 				public BigInteger count(StructuralCountCursor[] inputs, java.util.function.Function overflow,
 				        StructuralCountKernel.GroupConsumer groups) {
+				if (inputs[0].countEntries != null) {
+				    inputs[0].countEntries.generated++;
+				}
 				BigInteger high = BigInteger.ZERO;
 				long total = 0L;
 				""".replace("CLASS", name));

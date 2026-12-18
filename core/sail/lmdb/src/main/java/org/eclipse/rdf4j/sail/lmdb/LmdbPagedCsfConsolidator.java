@@ -164,9 +164,14 @@ final class LmdbPagedCsfConsolidator {
 				var previous = oldBase.arenaCatalog();
 				boolean preserveSources = Boolean.parseBoolean(
 						LmdbRuntimeProperties.getProperty("rdf4j.lmdb.directAdjacency.retainFoldSources", "true"))
-						&& previous.sourceRegistry().activeSourceCount() < 256
 						&& previous.hasSourceCapacityFor(4);
-				catalog = preserveSources ? previous.baseOnlyWithCsf(newCsf) : previous.freshBaseWithCsf(newCsf);
+				if (!preserveSources) {
+					catalog = previous.freshBaseWithCsf(newCsf);
+				} else if (previous.sourceRegistry().activeSourceCount() >= 256) {
+					catalog = previous.rotatedBaseWithCsf(newCsf);
+				} else {
+					catalog = previous.baseOnlyWithCsf(newCsf);
+				}
 				if (contextArena != null) {
 					LmdbAdjacencyArenaCatalog withContexts = catalog.appendRetained(contextArena);
 					catalog.close();

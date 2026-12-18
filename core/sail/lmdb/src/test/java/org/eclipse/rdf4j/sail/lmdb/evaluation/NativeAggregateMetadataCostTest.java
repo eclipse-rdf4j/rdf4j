@@ -29,6 +29,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.math.BigInteger;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -72,6 +73,7 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -209,6 +211,10 @@ class NativeAggregateMetadataCostTest {
 			assertEquals(route.equals(LmdbNativeStructuralCount.SERIAL) ? 1L : 2L,
 					longMetric(plan, interpreted ? "structuralCountInterpretedWorkersActual"
 							: "structuralCountGeneratedWorkersActual"));
+			assertTrue(positiveMetric(plan, interpreted ? "structuralCountInterpretedEntriesActual"
+					: "structuralCountGeneratedEntriesActual"), plan::toString);
+			assertEquals(0L, longMetric(plan, interpreted ? "structuralCountGeneratedEntriesActual"
+					: "structuralCountInterpretedEntriesActual"), plan::toString);
 			assertTrue(plan.toString().contains("adjacencyAccess:\n      used: true"), plan::toString);
 			assertTrue(plan.toString().contains("janino:\n      used: " + !interpreted), plan::toString);
 			JsonNode quote = candidate(quotes(plan), route);
@@ -406,6 +412,63 @@ class NativeAggregateMetadataCostTest {
 				assertEquals(genericRows(query), rows(query, null), () -> "lexicalWorkers=" + cap + " " + query);
 			}
 		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
+	void integerRangesUseShardProofsInBothKernels() throws Exception {
+		var values = SimpleValueFactory.getInstance();
+		var year = values.createIRI(EX + "year");
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 16_384; i++) {
+				connection.add(values.createIRI(EX + "record" + i), year,
+						values.createLiteral(BigInteger.valueOf(i)));
+			}
+			connection.commit();
+		}
+		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + year + "> ?year FILTER (?year >= 7777) }";
+		List<String> expected = List.of("count=\"8607\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+		assertEquals(expected, genericRows(query));
+		// Preserve the exact ordered index as a competing control. Force the residual expression for the
+		// adjacency proof so the optimizer cannot replace it with a POSC range before kernel lowering.
+		assertEquals(expected, rows(query, null));
+		property("rdf4j.lmdb.parallel.threads", "2");
+		property("rdf4j.lmdb.parallel.maxTasks", "2");
+		property("rdf4j.lmdb.native.rangePushdown", "false");
+		property(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true");
+		for (boolean interpreted : List.of(true, false)) {
+			System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, Boolean.toString(interpreted));
+			System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(!interpreted));
+			String serial = interpreted ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED
+					: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE;
+			String parallel = interpreted ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED
+					: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL;
+			for (String route : List.of(serial, parallel)) {
+				assertEquals(expected, rows(query, route));
+				var result = explain(query, route);
+				assertEquals(route, metric(result, LmdbNativeExplain.EXECUTION_PATH), result::toString);
+				assertEquals(1L, longMetric(result, "nativeAdjacencyShardsRejectedActual"), result::toString);
+				assertEquals(2L, longMetric(result, "nativeAdjacencyShardsReducedActual"), result::toString);
+				assertEquals(4L, longMetric(result, route.equals(serial) ? "nativeIrPagesVisitedActual"
+						: "nativeIrParallelPagesVisitedActual"), result::toString);
+				assertEquals(1L, longMetric(result, "lexicalPagesAmbiguousActual"), result::toString);
+				assertTrue(positiveMetric(result, interpreted ? "nativeIrInterpretedFillEntriesActual"
+						: "nativeIrGeneratedFillEntriesActual"), result::toString);
+				assertEquals(0L, longMetric(result, interpreted ? "nativeIrGeneratedFillEntriesActual"
+						: "nativeIrInterpretedFillEntriesActual"), result::toString);
+				if (route.equals(parallel)) {
+					assertEquals(2L, longMetric(result, "nativeIrParallelWorkersStartedActual"), result::toString);
+				}
+			}
+		}
+	}
+
+	private static boolean positiveMetric(GenericPlanNode result, String key) {
+		Long count = longMetric(result, key);
+		return count != null && count > 0;
 	}
 
 	@Test

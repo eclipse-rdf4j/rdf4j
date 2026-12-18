@@ -54,6 +54,35 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbNativeKernelPartitionsPageTest {
 
 	@Test
+	void shardCutsCoverIrregularWindowsAndRefuseOversizedOrUnavailableShards() {
+		var initial = LmdbNativeParallelKernelAggregate.aggregateWindows(17, 2, 0);
+		var directory = new PageAdjacency(17, 17, false) {
+			@Override
+			public long shardStartPage(long page) {
+				return page < 3 ? 0 : page < 9 ? 3 : page < 12 ? 9 : 12;
+			}
+		};
+		var aligned = initial.alignToShards(directory, 2);
+		assertEquals(4, aligned.count());
+		long[] pair = new long[2];
+		long from = 0;
+		for (long to : new long[] { 3, 9, 12, 17 }) {
+			assertTrue(aligned.claim(pair));
+			assertArrayEquals(new long[] { from, to }, pair);
+			from = to;
+		}
+		assertFalse(aligned.claim(pair));
+		assertSame(initial, initial.alignToShards(new PageAdjacency(17, 17, false), 2));
+		assertSame(initial, initial.alignToShards(new PageAdjacency(17, 17, false) {
+			@Override
+			public long shardStartPage(long page) {
+				return page < 11 ? 0 : 11;
+			}
+		}, 2));
+		assertSame(initial, initial.alignToShards(directory, 5));
+	}
+
+	@Test
 	void skewedRootWindowsCoverEveryKeyAndSharePhysicalRows() {
 		int workers = 4;
 		var directory = new PageAdjacency(-1, 1600, false) {

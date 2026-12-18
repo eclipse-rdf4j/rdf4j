@@ -26,6 +26,24 @@ class ImmutablePagedQuadCsfStreamingTest {
 	private static final long ROW = 2;
 
 	@Test
+	void seeksLateHubPairsWithoutOpeningIntermediatePages() {
+		try (var index = fragment(new TrackingBudget(), new TrackingBudget(), 0, PAIRS, false)) {
+			assertThat(index.shardCount()).isGreaterThan(1);
+			var cursor = new ImmutablePagedQuadCsfIndex.RowCursor();
+			long ref = index.findLocalReference(0, 0, ROW);
+			long before = CsfPageTestAccess.decodes();
+			index.resolve(ref, cursor);
+			assertThat(cursor.edgeCount()).isEqualTo(PAIRS);
+			assertThat(cursor.lowerBound(0, neighbor(PAIRS - 1), context(PAIRS - 1))).isEqualTo(PAIRS - 1);
+			assertThat(cursor.contextAt(PAIRS - 1)).isEqualTo(context(PAIRS - 1));
+			assertThat(CsfPageTestAccess.decodes() - before).as("head and target pages only").isBetween(1L, 2L);
+			assertThat(cursor.lowerBound(0, neighbor(PAIRS), 0)).isEqualTo(PAIRS);
+			assertThat(cursor.lowerBound(11, neighbor(2), 0)).isEqualTo(11);
+			assertThat(cursor.neighborAt(0)).isEqualTo(neighbor(0));
+		}
+	}
+
+	@Test
 	void buildsAndMergesAnEmptyCatalogWithoutNativeShards() {
 		TrackingBudget output = new TrackingBudget();
 		TrackingBudget staging = new TrackingBudget();

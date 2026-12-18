@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.Arrays;
 import java.util.List;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -159,6 +160,24 @@ class LmdbAdjacencySupernodeRewriterTest {
 	}
 
 	@Test
+	void firstEditDoesNotEnumerateUntouchedRanges() {
+		try (var arena = new LmdbAdjacencyArena(8L << 20);
+				var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+				var base = LmdbAdjacencyArenaCatalog.of(arena)) {
+			long handle = base.packHandle(0, encodeEvenNeighbors(arena, contexts, 524_288));
+			var old = new LmdbAdjacencyDeltaApplier.OldRun(base, contexts, handle);
+			var edit = mutations(new long[] { 525_289 }, new boolean[] { true });
+			var rewrite = LmdbAdjacencySupernodeRewriter.plan(old, edit, contexts, 256, 1L << 20,
+					base.sourceRegistry());
+			assertThat(rewrite.edgeCount()).isEqualTo(524_289);
+			assertThat(rewrite.fenceProbes()).isLessThanOrEqualTo(32);
+			assertThat(rewrite.reusedSlices()).hasSizeLessThanOrEqualTo(2);
+			assertThat(rewrite.directoryBytes()).isLessThanOrEqualTo(256);
+			assertThat(rewrite.decodedPairs()).isLessThanOrEqualTo(256);
+		}
+	}
+
+	@Test
 	void alternatingEditsReleaseUnreachableSourceHistory() {
 		checkAlternatingEdits(8192, 8);
 	}
@@ -168,7 +187,16 @@ class LmdbAdjacencySupernodeRewriterTest {
 		checkAlternatingEdits(524288, 4096);
 	}
 
+	@Test
+	void nestedDirectoriesRetainOnlyReachableSources() {
+		checkAlternatingEdits(8192, 8, true);
+	}
+
 	private static void checkAlternatingEdits(int edges, int leafSize) {
+		checkAlternatingEdits(edges, leafSize, false);
+	}
+
+	private static void checkAlternatingEdits(int edges, int leafSize, boolean splitDirectory) {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
 		try (var arena = new LmdbAdjacencyArena(8L << 20);
 				var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
@@ -182,10 +210,17 @@ class LmdbAdjacencySupernodeRewriterTest {
 					long key = 1001 + (i / 2 % 3) * (edges - 2L);
 					boolean add = (i & 1) == 0;
 					var old = new LmdbAdjacencyDeltaApplier.OldRun(latest, contexts, handle);
-					var edit = mutations(new long[] { key }, new boolean[] { add });
+					// Force a second directory level, then alternate edits at distant positions
+					// while releasing every prior catalog before writing the replacement.
+					int operations = splitDirectory && i < 2 ? 129 : 1;
+					long[] keys = new long[operations];
+					boolean[] additions = new boolean[operations];
+					Arrays.setAll(keys, index -> key + index * 64L);
+					Arrays.fill(additions, add);
+					var edit = mutations(keys, additions);
 					var rewrite = LmdbAdjacencySupernodeRewriter.plan(old, edit, contexts, leafSize, 1L << 20,
 							registry);
-					assertThat(rewrite.decodedPairs()).isLessThan(12L * leafSize);
+					assertThat(rewrite.decodedPairs()).isLessThan(12L * leafSize * operations);
 					var sizing = new LmdbAdjacencyArenaSizingPlan(1L << 20);
 					rewrite.plan(sizing);
 					sizing.seal();
@@ -200,10 +235,14 @@ class LmdbAdjacencySupernodeRewriterTest {
 						latest = next;
 						handle = latest.packHandle(1, rewrite.write(target, latest));
 					}
-					assertThat(LmdbAdjacencyRunCodec.edgeCount(latest, handle)).isEqualTo(add ? edges + 1 : edges);
+					if (operations > 1) {
+						assertThat(LmdbAdjacencyRunCodec.persistentNode(latest, handle).level()).isPositive();
+					}
+					assertThat(LmdbAdjacencyRunCodec.edgeCount(latest, handle))
+							.isEqualTo(add ? edges + operations : edges);
 					assertThat(LmdbAdjacencyRunCodec.neighborAt(latest, handle, (key - 999) / 2))
 							.isEqualTo(add ? key : key + 1);
-					assertThat(registry.activeSourceCount()).as("live sources after edit %s", i).isLessThan(64);
+					assertThat(registry.activeSourceCount()).as("live sources after edit %s", i).isLessThan(10);
 				}
 				for (int i = 0; i < edges; i++) {
 					assertThat(LmdbAdjacencyRunCodec.neighborAt(latest, handle, i)).isEqualTo(1000 + 2L * i);

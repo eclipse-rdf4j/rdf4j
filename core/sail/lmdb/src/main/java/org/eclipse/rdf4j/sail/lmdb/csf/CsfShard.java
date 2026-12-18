@@ -44,6 +44,7 @@ final class CsfShard {
 	// Unused header words. The flag is independent of the context so every raw ID remains representable.
 	private static final int UNIFORM_GRAPH_AT = 12;
 	private static final int GRAPH_AT = 48;
+	private static final int INTEGER_ROWS_AT = 56;
 	private static final int ENTRY_BYTES = 32;
 	private static final int PAGE_ADDRESS_AT = 0;
 	private static final int FIRST_ROW_AT = 8;
@@ -106,6 +107,9 @@ final class CsfShard {
 			CompactCsfPageReader.validatePage(source);
 			writeSummary(i, source);
 		}
+		if (integerRowFencesCoverPages()) {
+			UnsafeAccess.putIntLE(address + INTEGER_ROWS_AT, 1);
+		}
 		long graph = summaryLong(0, CompactCsfPageFormat.COMMON_CONTEXT_AT);
 		for (int i = 0; i < pageCount; i++) {
 			if ((summaryInt(i, 0) & CompactCsfPageFormat.FLAG_COMMON_CONTEXT) == 0
@@ -115,6 +119,31 @@ final class CsfShard {
 		}
 		UnsafeAccess.putLongLE(address + GRAPH_AT, graph);
 		UnsafeAccess.putIntLE(address + UNIFORM_GRAPH_AT, 1);
+	}
+
+	// A pair of integer endpoints alone cannot certify the interior or another value family.
+	private boolean integerRowFencesCoverPages() {
+		if (!ValueIds.isOrderedInteger(firstRow) || !ValueIds.isOrderedInteger(lastRow)) {
+			return false;
+		}
+		long low = ValueIds.orderedIntegerValue(firstRow);
+		long high = ValueIds.orderedIntegerValue(lastRow);
+		for (int page = 0; page < pageCount; page++) {
+			if ((summaryInt(page, 0) & CompactCsfPageFormat.FLAG_ROW_EXTREMA) == 0) {
+				return false;
+			}
+			long min = summaryValue(page, true);
+			long max = summaryValue(page, false);
+			if (!ValueIds.isOrderedInteger(min) || !ValueIds.isOrderedInteger(max)
+					|| ValueIds.orderedIntegerValue(min) < low || ValueIds.orderedIntegerValue(max) > high) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	boolean hasIntegerRowBounds() {
+		return UnsafeAccess.getIntLE(address + INTEGER_ROWS_AT) != 0;
 	}
 
 	boolean hasCommonContext() {

@@ -437,7 +437,8 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 	 * result is published, keeping both scratch and repeat work bounded.
 	 */
 	private BigInteger namedRange(NativeAdjacency[] views, StructuralCountCursor[] cursors, long lower,
-			long upper, StructuralCountKernel kernel, KernelCancellation signal) {
+			long upper, StructuralCountKernel kernel, KernelCancellation signal,
+			StructuralCountCursor.CountEntries entries) {
 		var driver = leaves.get(partition).graph();
 		long[] graphs = new long[8];
 		int size = 1;
@@ -487,6 +488,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					return null;
 				}
 			}
+			cursors[0].countEntries = entries;
 			total = total.add(kernel.count(cursors, scalar::wide, null));
 			for (int i = 0; i < cursors.length; i++) {
 				cursors[i].close();
@@ -504,6 +506,10 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		var cursors = new StructuralCountCursor[views.length];
 		var edges = new WeightedTreeCursor[views.length];
 		var filters = new LmdbNativeStructuralFilter.Bound[views.length];
+		boolean telemetry = LmdbNativeExplain.recordsRuntimeTelemetry(target);
+		var entries = telemetry && program instanceof LmdbNativeStructuralKernel
+				? new StructuralCountCursor.CountEntries()
+				: null;
 		Throwable failure = null;
 		try {
 			var signal = LmdbNativeProbeDeadline.currentKernelCancellation(cancellation);
@@ -560,7 +566,8 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					}
 				}
 				if (leaves.get(partition).graph() != null) {
-					var subtotal = namedRange(views, cursors, lower, upper, (StructuralCountKernel) kernel, signal);
+					var subtotal = namedRange(views, cursors, lower, upper, (StructuralCountKernel) kernel, signal,
+							entries);
 					if (subtotal == null) {
 						return null;
 					}
@@ -574,10 +581,17 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					}
 				} else {
 					var scalar = (LmdbNativeStructuralKernel) program;
+					cursors[0].countEntries = entries;
 					partial = partial.add(((StructuralCountKernel) kernel).count(cursors, scalar::wide, groups));
 				}
 			}
-			if (LmdbNativeExplain.recordsRuntimeTelemetry(target)) {
+			if (telemetry) {
+				if (entries != null) {
+					LmdbNativeExplain.addObservedMetric(target, "structuralCountInterpretedEntriesActual",
+							entries.interpreted);
+					LmdbNativeExplain.addObservedMetric(target, "structuralCountGeneratedEntriesActual",
+							entries.generated);
+				}
 				LmdbNativeExplain.addRuntimeMetric(target, kernel == program
 						? "structuralCountInterpretedWorkersActual"
 						: "structuralCountGeneratedWorkersActual", 1);

@@ -89,6 +89,11 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 	}
 
 	@Override
+	public long shardStartPage(long page) {
+		return keys.shardStartPage(page);
+	}
+
+	@Override
 	public long quadCount() {
 		return quadCount;
 	}

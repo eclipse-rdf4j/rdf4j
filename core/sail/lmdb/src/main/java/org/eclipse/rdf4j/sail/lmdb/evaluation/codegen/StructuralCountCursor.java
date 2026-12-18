@@ -45,6 +45,15 @@ public final class StructuralCountCursor implements AutoCloseable {
 	public long pagesSkipped;
 	public long iriPrefixPagesResolved;
 
+	/** Optional worker-local telemetry, attached only to the first input and retained across graph replays. */
+	@InternalUseOnly
+	public static final class CountEntries {
+		public long interpreted;
+		public long generated;
+	}
+
+	public CountEntries countEntries;
+
 	/** A pure root filter may prove an IRI prefix or supply weighted matches for a complete literal page. */
 	@InternalUseOnly
 	public interface PageFilter extends LongPredicate {

@@ -794,6 +794,57 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void pressuredPrefixFoldRetainsOnlyReachableHubRanges() throws Exception {
+		store.eagerFoldingForTest(false);
+		int degree = 15_000;
+		commitAdds(S1, P1, 10_000, degree);
+		assertThat(store.buildNowForTest()).isTrue();
+		for (int i = 1; i <= 2; i++) {
+			commitAdd(S1, P2, uri(60_000 + i));
+			store.pauseApplierForTest(false);
+		}
+		commitAdd(S1, P1, uri(17_500), G1, true);
+		store.pauseApplierForTest(false);
+		var old = store.publishedStateForTest().base().arenaCatalog().sourceRegistry();
+		var pressure = new ArrayList<Integer>();
+		try (var pinned = store.acquire(tripleStore.getDataRevision())) {
+			try {
+				while (old.activeSourceCount() < 256) {
+					try (var scratch = new LmdbAdjacencyArena(4096)) {
+						pressure.add(old.registerArena(scratch, null, null));
+					}
+				}
+				store.consolidatePrefixNowForTest(2);
+			} finally {
+				pressure.forEach(old::release);
+			}
+			var folded = store.publishedStateForTest();
+			var current = folded.base().arenaCatalog().sourceRegistry();
+			assertThat(current).isNotSameAs(old);
+			assertThat(folded.overlays().generationCount()).isOne();
+			var before = store.snapshotMetrics();
+			commitAdd(S1, P1, uri(60_004));
+			store.pauseApplierForTest(false);
+			var after = store.snapshotMetrics();
+			assertThat(after.structurallySharedRows - before.structurallySharedRows).isOne();
+			assertThat(after.decodedRepairPairs - before.decodedRepairPairs).isLessThan(degree / 2L);
+			assertThat(current.activeSourceCount()).isLessThan(10);
+			assertThat(store.tryHas(pinned, S1, P1, uri(17_500), G1, true)).isOne();
+			assertThat(store.tryHas(pinned, S1, P1, uri(60_004), -1, true)).isZero();
+		}
+		// The replacement owns the older graph slice independently of the released registry.
+		commitRemove(S1, P1, uri(10_000), 0, true);
+		store.pauseApplierForTest(false);
+		try (var latest = store.acquire(tripleStore.getDataRevision())) {
+			assertThat(store.tryCount(latest, S1, P1, -1, -1, true)).isEqualTo(degree + 1);
+			assertThat(store.tryHas(latest, S1, P1, uri(17_500), G1, true)).isOne();
+			assertThat(store.tryHas(latest, S1, P1, uri(60_004), -1, true)).isOne();
+			assertThat(store.tryHas(latest, S1, P1, uri(10_000), -1, true)).isZero();
+		}
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
 	void prefixFoldCanDisableSourceRetention() throws Exception {
 		checkPrefixFoldRetention(false);
 	}
@@ -876,9 +927,12 @@ class LmdbDirectAdjacencyConsolidationTest {
 		try (LmdbAdjacencyReadView pinned = store.acquire(pinnedRevision)) {
 			assertThat(pinned.isExact()).isTrue();
 			List<Long> pinnedObjects = objectIds(probe(pinned, S1, P1));
-			// Force the capacity boundary so this remains a foreign-registry test in either mode.
+			// Leave enough IDs for the tiered policy to avoid an automatic whole-base fold,
+			// but too few for the requested prefix fold to preserve its registry.
 			var registry = originalBase.arenaCatalog().sourceRegistry();
-			registry.limitSourceIdsForTest(registry.highestAssignedSourceId());
+			registry.limitSourceIdsForTest(registry.highestAssignedSourceId() + 3);
+			assertThat(registry.hasCapacityFor(2)).isTrue();
+			assertThat(registry.hasCapacityFor(4)).isFalse();
 			store.consolidatePrefixNowForTest(2);
 
 			LmdbAdjacencyPublishedState folded = store.publishedStateForTest();

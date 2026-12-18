@@ -115,6 +115,7 @@ final class LmdbNativeKernelExecution {
 		if (counters == null) {
 			return;
 		}
+		publishKernelEntries(target, counters);
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrPagesVisitedActual", counters.pagesVisited());
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrPagesSkippedActual", counters.pagesSkipped());
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrRootsVisitedActual", counters.rootsVisited());
@@ -132,6 +133,12 @@ final class LmdbNativeKernelExecution {
 		publishWildcardWork(target, counters);
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrPlanRowsOpensActual", counters.planRowsOpens());
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrAggregateInputRowsActual", counters.aggregateInputRows());
+	}
+
+	static void publishKernelEntries(TupleExpr target, KernelWorkCounters counters) {
+		LmdbNativeExplain.addObservedMetric(target, "nativeIrGeneratedFillEntriesActual", counters.fillEntries(true));
+		LmdbNativeExplain.addObservedMetric(target, "nativeIrInterpretedFillEntriesActual",
+				counters.fillEntries(false));
 	}
 
 	static void publishWildcardWork(TupleExpr target, KernelWorkCounters counters) {

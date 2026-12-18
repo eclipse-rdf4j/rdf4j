@@ -2558,6 +2558,7 @@ final class LmdbNativeKernelEmitter {
 						""");
 			}
 			source.append("    public int fill(long[] rowBuffer, int maxRows) {\n")
+					.append(telemetryEnabled() ? "        workCounters.recordFillEntry(true);\n" : "")
 					.append("        if (maxRows <= 0) return 0;\n")
 					.append("        try { return fillOpen(rowBuffer, maxRows); }\n")
 					.append("        catch (RuntimeException failure) { KernelRuntime.closeAfterFailure(this, failure); throw failure; }\n")

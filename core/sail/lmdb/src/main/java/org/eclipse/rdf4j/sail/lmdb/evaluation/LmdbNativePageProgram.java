@@ -89,6 +89,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	}
 
 	private long accepted;
+	private long shardsRejected;
+	private long shardsReduced;
 	private long rejected;
 	private long ambiguous;
 	private long unlearned;
@@ -114,6 +116,24 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		this.view = view;
 		this.row = row;
 		this.predicate = predicate;
+	}
+
+	@Override
+	public int tryAdvanceShard(AdjacencyPageCursor pages) {
+		if (predicate == null || !(predicate.test() instanceof LmdbNativePagePredicate.IntegerTest test)) {
+			return 0;
+		}
+		int consumed = pages.tryAdvanceIntegerShard(test);
+		if (consumed != 0) {
+			allMatch = consumed > 0;
+			if (allMatch) {
+				shardsReduced++;
+			} else {
+				shardsRejected++;
+				reduced += pages.quadCount();
+			}
+		}
+		return consumed;
 	}
 
 	@Override
@@ -360,6 +380,10 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		iriPage = null;
 		row.pageProgram = null;
 		var target = row.telemetryTarget;
+		if (shardsReduced > 0 || shardsRejected > 0) {
+			LmdbNativeExplain.addRuntimeMetric(target, "nativeAdjacencyShardsReducedActual", shardsReduced);
+			LmdbNativeExplain.addRuntimeMetric(target, "nativeAdjacencyShardsRejectedActual", shardsRejected);
+		}
 		if (iriHits > 0) {
 			LmdbNativeExplain.addRuntimeMetric(target, "iriPrefixPagesResolvedActual", iriHits);
 		}

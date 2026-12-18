@@ -61,7 +61,6 @@ public class ValueIds {
 	public static final int CORE_LITERAL_DATATYPE_BITS = 6;
 	@Experimental
 	public static final long MAX_CORE_LITERAL_REFERENCE_ORDINAL = (1L << 55) - 1L;
-	private static final long VALUE_MASK = (1L << 56) - 1L;
 	private static final int CORE_LITERAL_DATATYPE_MASK = (1 << CORE_LITERAL_DATATYPE_BITS) - 1;
 	private static final CoreDatatype[] CORE_DATATYPES_BY_TAG = new CoreDatatype[CORE_LITERAL_DATATYPE_MASK + 1];
 	private static final byte[] XSD_TAGS = new byte[CoreDatatype.XSD.values().length];
@@ -238,7 +237,19 @@ public class ValueIds {
 	}
 
 	private static int typeInfo(long id) {
-		return id == -1L ? UNKNOWN_TYPE & 255 : TYPE_INFO[(int) id & 255];
+		if (id == -1L) {
+			return UNKNOWN_TYPE & 255;
+		}
+		int info = TYPE_INFO[(int) id & 255];
+		// Every valid dictionary ID has a positive ordinal. Only the first 256 IDs and negative
+		// values can violate that invariant. Inline payloads, including zero, have their own codecs.
+		if (id < 256L) {
+			int type = (byte) info;
+			if (type == T_CORE_LITERAL || type >= T_PTR && type <= T_TRIPLE && id < 128L) {
+				return UNKNOWN_TYPE & 255;
+			}
+		}
+		return info;
 	}
 
 	/**
@@ -296,22 +307,23 @@ public class ValueIds {
 
 	@Experimental
 	public static boolean isCoreLiteralReference(long id) {
-		return !isDouble(id) && getIdType(id) == T_CORE_LITERAL;
+		return getIdType(id) == T_CORE_LITERAL;
 	}
 
 	@Experimental
 	public static boolean isLiteralReference(long id) {
-		if (isDouble(id)) {
-			return false;
-		}
 		int type = getIdType(id);
 		return type == T_LITERAL || type == T_CORE_LITERAL;
 	}
 
-	/** Original ValueStore ordinal, with any core-datatype tag removed. */
+	/** Original ValueStore ordinal for a dictionary reference or pointer, or zero for a non-addressable ID. */
 	@Experimental
 	public static long referenceOrdinal(long id) {
-		return isCoreLiteralReference(id) ? id >>> 8 : getValue(id) & VALUE_MASK;
+		int type = getIdType(id);
+		if (type == T_CORE_LITERAL) {
+			return id >>> 8;
+		}
+		return type >= T_PTR && type <= T_TRIPLE ? id >>> 7 : 0L;
 	}
 
 	@Experimental
@@ -424,9 +436,6 @@ public class ValueIds {
 	 */
 	@Experimental
 	public static boolean isReference(long id) {
-		if (isDouble(id)) {
-			return false;
-		}
 		int type = getIdType(id);
 		return type >= T_URI && type <= T_CORE_LITERAL;
 	}

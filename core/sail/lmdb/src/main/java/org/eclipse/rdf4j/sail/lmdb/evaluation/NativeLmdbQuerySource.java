@@ -19,6 +19,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
+import java.util.function.LongBinaryOperator;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -1729,6 +1730,16 @@ public interface NativeLmdbQuerySource {
 				return false;
 			}
 
+			/**
+			 * Classify the minimum and maximum ordered integer root IDs. Return the number of consumed pages, negative
+			 * for rejection and positive for an exact count with firstRow() as witness. Zero declines without
+			 * advancing. Only an unrestricted reduction may consume the count.
+			 */
+			@InternalUseOnly
+			default int tryAdvanceIntegerShard(LongBinaryOperator classify) {
+				return 0;
+			}
+
 			int rowCount();
 
 			int fiberCount();
@@ -1906,6 +1917,12 @@ public interface NativeLmdbQuerySource {
 
 		/** Number of physical pages in an exact immutable view, or {@code -1} when page partitioning is unavailable. */
 		default long pageCount() {
+			return -1L;
+		}
+
+		/** First local page of the shard containing this page, or -1 if the visible directory cannot certify it. */
+		@InternalUseOnly
+		default long shardStartPage(long page) {
 			return -1L;
 		}
 

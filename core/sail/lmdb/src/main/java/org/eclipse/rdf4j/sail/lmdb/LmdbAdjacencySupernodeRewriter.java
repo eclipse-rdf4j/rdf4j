@@ -298,22 +298,55 @@ final class LmdbAdjacencySupernodeRewriter {
 		}
 	}
 
+	// A pressure rollover can preserve CSF ranges by physical identity. Never import an
+	// ordinary arena or a nested directory whose child IDs belong to the previous domain.
+	static boolean canRebase(LmdbAdjacencyDeltaApplier.OldRun old, LmdbAdjacencySourceRegistry target,
+			long targetLeafEdges) {
+		if (!target.sameFamily(old.catalog.sourceRegistry())
+				|| !LmdbAdjacencyRunCodec.persistentComposite(old.catalog, old.handle)) {
+			return false;
+		}
+		var root = LmdbAdjacencyRunCodec.persistentNode(old.catalog, old.handle);
+		if (root.level() != 0 || !target.hasCapacityFor(root.childCount() + 1)) {
+			return false;
+		}
+		long leafEdges = Math.min(4096L, targetLeafEdges);
+		long remaining = 8 * leafEdges;
+		for (int i = 0; i < root.childCount(); i++) {
+			var child = root.child(i);
+			if (child.kind != LmdbAdjacencyRunCodec.LEAF_CSF_SLICE) {
+				if (child.kind != LmdbAdjacencyRunCodec.LEAF_RUN_SLICE || child.count > leafEdges
+						|| child.count > remaining) {
+					return false;
+				}
+				remaining -= child.count;
+			}
+		}
+		return true;
+	}
+
 	static RewritePlan plan(LmdbAdjacencyDeltaApplier.OldRun old, SortedMutationSource mutations,
 			ContextCatalog contexts, long targetLeafEdges, long targetLeafBytes,
 			LmdbAdjacencySourceRegistry targetRegistry) {
 		boolean foreignSources = old.catalog.sourceRegistry() != targetRegistry;
-		if (foreignSources) {
+		if (foreignSources && !canRebase(old, targetRegistry, targetLeafEdges)) {
 			throw new IllegalArgumentException(
 					"foreign rows must use the streaming merge path before destination sizing");
 		}
 		if (LmdbAdjacencyRunCodec.persistentComposite(old.catalog, old.handle)) {
 			return new RewritePlan(LmdbAdjacencyPersistentRowRewriter.plan(old, mutations, contexts, targetLeafEdges,
-					targetLeafBytes));
+					targetLeafBytes, foreignSources));
 		}
 		long oldCount = LmdbAdjacencyRunCodec.edgeCount(old.catalog, old.handle);
 		long byteBoundEdges = Math.max(1, targetLeafBytes / (Long.BYTES * 2));
 		long effectiveEdges = Math.max(1, Math.min(Math.min(targetLeafEdges, byteBoundEdges),
 				LmdbAdjacencyRunCodec.BLOCK_FOR_MAX_EDGES));
+		if (oldCount > effectiveEdges && !LmdbAdjacencyRunCodec.structurallySliced(old.catalog, old.handle)) {
+			// A plain CSF or encoded run already provides indexed ordinal access. Split it only
+			// around actual edits, preserving untouched prefixes and suffixes as whole ranges.
+			return new RewritePlan(LmdbAdjacencyPersistentRowRewriter.planRange(old, mutations, contexts,
+					effectiveEdges, targetLeafBytes));
+		}
 		List<LmdbAdjacencyRunCodec.SourceSlice> source = LmdbAdjacencyRunCodec.directSlices(old.catalog, old.contexts,
 				old.handle, effectiveEdges);
 		int[] mutationLeaf = new int[mutations.size()];

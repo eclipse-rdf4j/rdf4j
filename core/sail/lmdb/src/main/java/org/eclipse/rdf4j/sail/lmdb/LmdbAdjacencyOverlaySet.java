@@ -358,6 +358,9 @@ final class LmdbAdjacencyOverlaySet {
 
 	synchronized long metadataBytes() {
 		long generationBytes = saturatingAdd(metadataBytes, pagePlanBytes);
+		for (var registry : sourceRegistries) {
+			generationBytes = saturatingAdd(generationBytes, registry.currentDependencyBytes());
+		}
 		return blocks == null ? generationBytes : saturatingAdd(generationBytes, blocks.metadataBytes());
 	}
 

@@ -556,6 +556,7 @@ final class LmdbAdjacencyRunCodec {
 			node.set(LmdbAdjacencyArena.U16_LE, at + 42, (short) 0);
 			node.set(LmdbAdjacencyArena.U32_LE, at + 44, 0);
 		}
+		registry.recordNodeSources(target, ref, children);
 		return ref;
 	}
 
@@ -2483,7 +2484,7 @@ final class LmdbAdjacencyRunCodec {
 		return resolved;
 	}
 
-	private static void resolvePersistentSource(LmdbAdjacencySourceRegistry registry, int sourceId, long sourceRef,
+	static void resolvePersistentSource(LmdbAdjacencySourceRegistry registry, int sourceId, long sourceRef,
 			int kind, RunCursor target) {
 		resolvePersistentSource(registry, sourceId, sourceRef, kind, target, -1L);
 	}

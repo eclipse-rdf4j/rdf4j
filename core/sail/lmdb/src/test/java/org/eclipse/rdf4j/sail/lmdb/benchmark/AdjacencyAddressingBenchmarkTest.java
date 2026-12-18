@@ -54,6 +54,8 @@ class AdjacencyAddressingBenchmarkTest {
 			hub.hubDegree = 32;
 			hub.edits = 7;
 			hub.outgoing = outgoing;
+			hub.namedEdits = !outgoing;
+			hub.traceWork = true;
 			hub.setup();
 			try (AutoCloseable cleanup = hub::finish) {
 				assertThat(benchmark.repeatedHubUpdates(hub)).isEqualTo(33);
@@ -61,6 +63,8 @@ class AdjacencyAddressingBenchmarkTest {
 				for (int i = 0; i < hub.edits; i++) {
 					assertThat(hub.commit[i]).isPositive();
 					assertThat(hub.apply[i]).isNotNegative();
+					assertThat(hub.work[i + 1].revision()).isEqualTo(hub.work[i].revision() + 1);
+					assertThat(hub.work[i + 1].liveSources()).isPositive();
 				}
 			}
 		}

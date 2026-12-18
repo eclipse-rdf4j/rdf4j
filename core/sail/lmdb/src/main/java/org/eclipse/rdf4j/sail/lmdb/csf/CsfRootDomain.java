@@ -13,12 +13,34 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 
 import java.util.Arrays;
 
-/** Immutable membership shared within one index. A rank has meaning only in this domain. */
+/** Immutable membership shared across partitions and retained snapshots. A rank has meaning only in this domain. */
 final class CsfRootDomain {
 	private final long base;
 	private final long[] words;
 	private final int[] ranks;
 	private final int hash;
+	private int owners;
+
+	boolean mixedResources() {
+		return (base & 127) == 0;
+	}
+
+	// One charge for the immutable words and rank prefixes, independent of page locators and index lifetimes.
+	static long membershipBytes(int words) {
+		return (96L + 12L * words + 7L) & ~7L;
+	}
+
+	private synchronized void acquire() {
+		if (owners++ != 0) {
+			CsfAdaptiveMemory.releaseClaim(membershipBytes(words.length));
+		}
+	}
+
+	private synchronized void release() {
+		if (--owners == 0) {
+			CsfAdaptiveMemory.releaseClaim(membershipBytes(words.length));
+		}
+	}
 
 	CsfRootDomain(long base, long[] words) {
 		this.base = base;
@@ -41,6 +63,24 @@ final class CsfRootDomain {
 		}
 		int tag = (int) key & 127;
 		return tag == 2 || tag == 6 ? (ordinal << 1) | (tag >>> 2) : -1;
+	}
+
+	/** Counts stored keys strictly below an arbitrary unsigned probe, including gaps between resource tags. */
+	long lowerBound(long key, long rows) {
+		long ordinal = (key >>> 7) - (base >>> 7);
+		if (ordinal < 0) {
+			return 0;
+		}
+		int tag = (int) key & 127;
+		long position = mixedResources()
+				? (ordinal << 1) + (tag > 2 ? 1 : 0) + (tag > 6 ? 1 : 0)
+				: ordinal + (tag > (base & 127) ? 1 : 0);
+		if (position >= words.length * 64L) {
+			return rows;
+		}
+		int word = (int) (position >>> 6);
+		long below = (1L << (position & 63)) - 1;
+		return ranks[word] + Long.bitCount(words[word] & below);
 	}
 
 	int rank(long key) {
@@ -70,6 +110,22 @@ final class CsfRootDomain {
 		private final int[] priorPages;
 		private final int[] pages;
 		private final int[] firstRanks;
+		private int owners = 1;
+
+		static long locatorBytes(int groups, int pages) {
+			return 128L + 12L * groups + 4L * (groups & 1) + 8L * pages + 8L * (pages & 1);
+		}
+
+		synchronized void retain() {
+			owners++;
+		}
+
+		synchronized void release() {
+			if (--owners == 0) {
+				CsfAdaptiveMemory.releaseClaim(locatorBytes(starts.length, pages.length));
+				domain.release();
+			}
+		}
 
 		Route(CsfRootDomain domain, long[] starts, int[] pages, int[] firstRanks) {
 			this.domain = domain;
@@ -82,6 +138,7 @@ final class CsfRootDomain {
 				priorPages[i] = prior;
 				prior += Long.bitCount(starts[i]);
 			}
+			domain.acquire();
 		}
 
 		long reference(int rank) {

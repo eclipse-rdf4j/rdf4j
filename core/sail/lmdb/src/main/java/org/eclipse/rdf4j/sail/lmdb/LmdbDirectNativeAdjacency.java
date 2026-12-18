@@ -14,8 +14,10 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.concurrent.Executor;
+import java.util.function.LongBinaryOperator;
 import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -99,6 +101,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	 * close a view early; probe close is idempotent and releases anything they leave behind.
 	 */
 	private LmdbDirectNativeAdjacency probeNext;
+	private LmdbDirectNativeAdjacency firstRankPeer;
+	private IdentityHashMap<Object, LmdbDirectNativeAdjacency> otherRankPeers;
 	private boolean probeOwned;
 
 	/** One non-shared group-search hint for this operator-owned adjacency request. */
@@ -459,9 +463,36 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		if (!probeOwned) {
 			probeOwned = true;
 			probeNext = head;
+			firstRankPeer = head == null ? null : head.firstRankPeer;
+			Object identity = baseKeys == null ? null : baseKeys.directRankIdentity();
+			if (identity != null) {
+				if (firstRankPeer == null) {
+					firstRankPeer = this;
+				} else {
+					var peer = firstRankPeer.peerFor(identity, this);
+					if (peer != null) {
+						rankCursor().shareRanksWith(peer.rankCursor());
+					}
+				}
+			}
 			return this;
 		}
 		return head;
+	}
+
+	// Match once at bind time. A lone predicate needs no memo, and a single domain needs no map.
+	private LmdbDirectNativeAdjacency peerFor(Object identity, LmdbDirectNativeAdjacency candidate) {
+		if (baseKeys.directRankIdentity() == identity) {
+			return this;
+		}
+		if (otherRankPeers == null) {
+			otherRankPeers = new IdentityHashMap<>(4);
+		}
+		return otherRankPeers.putIfAbsent(identity, candidate);
+	}
+
+	ImmutablePagedQuadCsfIndex.LookupCursor rankCursor() {
+		return searchContext.csfCursor();
 	}
 
 	LmdbDirectNativeAdjacency probeNext() {
@@ -920,6 +951,12 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public long shardStartPage(long page) {
+		ensureOpen();
+		return baseOnly && baseKeys != null ? baseKeys.shardStartPage(page) : -1L;
+	}
+
+	@Override
 	public long pageCount() {
 		ensureOpen();
 		if (baseOnly) {
@@ -1144,6 +1181,15 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 				}
 			}
 			return matches;
+		}
+
+		@Override
+		public int tryAdvanceIntegerShard(LongBinaryOperator classify) {
+			if (overlay != null || format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION
+					|| !format.inlinesLiterals() || !format.usesOrderedNumericIds()) {
+				return 0;
+			}
+			return delegate.tryAdvanceIntegerShard(classify);
 		}
 
 		@Override

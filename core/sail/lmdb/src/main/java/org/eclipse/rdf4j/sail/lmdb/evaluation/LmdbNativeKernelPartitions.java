@@ -927,6 +927,41 @@ final class LmdbNativeKernelPartitions {
 			cuts = weightedCuts(directory, units, count);
 		}
 
+		private OrdinalWindows(long[] cuts, int count) {
+			this.cuts = cuts;
+			this.count = count;
+			width = remainder = 0;
+		}
+
+		/**
+		 * Snap interior page cuts down to shard starts before any claims. Keep ordinary page splitting if one aligned
+		 * window would exceed a worker's fair share or there are too few independent shards.
+		 */
+		OrdinalWindows alignToShards(NativeLmdbQuerySource.NativeAdjacency directory, int workers) {
+			if (cuts != null || count < workers || count == Integer.MAX_VALUE) {
+				return this;
+			}
+			long pages = width * count + remainder;
+			long limit = 1 + (pages - 1) / workers;
+			long[] aligned = new long[count + 1];
+			int last = 0;
+			for (int i = 1; i < count; i++) {
+				long page = width * i + Math.min(remainder, i);
+				long start = directory.shardStartPage(page);
+				if (start < aligned[last] || start > page || start - aligned[last] > limit) {
+					return this;
+				}
+				if (start > aligned[last]) {
+					aligned[++last] = start;
+				}
+			}
+			if (last + 1 < workers || pages - aligned[last] > limit) {
+				return this;
+			}
+			aligned[++last] = pages;
+			return new OrdinalWindows(aligned, last);
+		}
+
 		private static long[] weightedCuts(NativeLmdbQuerySource.NativeAdjacency directory, long units, int count) {
 			if (directory == null || count < 2 || units == count || count == Integer.MAX_VALUE) {
 				return null;

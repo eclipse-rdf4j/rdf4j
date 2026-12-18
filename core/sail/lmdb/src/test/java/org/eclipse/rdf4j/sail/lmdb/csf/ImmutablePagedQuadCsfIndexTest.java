@@ -26,6 +26,7 @@ import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.junit.jupiter.api.Test;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class ImmutablePagedQuadCsfIndexTest {
 	private static final String SHARD_TARGET_PAGES_PROPERTY = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages";
@@ -438,10 +439,13 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.rootDomains.minDensityPercent", value = "25")
 	void onlyRepeatedUnsortedBatchesCanPromoteThePartitionDictionary() {
 		List<Row> rows = irregularRows(2_500);
 		try (ImmutablePagedQuadCsfIndex index = build(1, 0, 0, rows);
 				ImmutablePagedQuadCsfIndex.PartitionLookup lookup = index.partitionLookup(0, 0)) {
+			// Exercise the packed fallback. Direct domains have no need for an ephemeral dictionary.
+			assertThat(index.rootDomain(0, 0)).isNull();
 			long[] probes = new long[5_000];
 			long[] references = new long[probes.length];
 			for (int i = 0; i < probes.length; i++) {
@@ -1179,6 +1183,10 @@ class ImmutablePagedQuadCsfIndexTest {
 			index.resolve(reference, resolved);
 			assertThat(resolved.edgeCount()).isEqualTo(2);
 			assertThat(resolved.singlePageRow()).isFalse();
+			assertThat(CompactCsfPageReader.DECODES.sum() - before).as("only the head is bound").isOne();
+			assertThat(resolved.neighborAt(0)).isEqualTo(id(1, 1024));
+			assertThat(CompactCsfPageReader.DECODES.sum() - before).isOne();
+			assertThat(resolved.neighborAt(1)).isEqualTo(id(1, 1025));
 			assertThat(CompactCsfPageReader.DECODES.sum() - before).isEqualTo(2);
 
 			ImmutablePagedQuadCsfIndex.RowCursor slice = new ImmutablePagedQuadCsfIndex.RowCursor();
@@ -1192,6 +1200,75 @@ class ImmutablePagedQuadCsfIndexTest {
 			assertThat(CompactCsfPageReader.DECODES.sum() - before).isEqualTo(2);
 		}
 		assertThat(mergeBudget.liveBytes).hasValue(0);
+	}
+
+	@Test
+	void foldedDomainReusesMembershipButRelocatesShiftedPages() {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		long key = id(1, 1);
+		Updates delete = new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { true },
+				new long[][] { {} }, new long[][] { {} });
+		try (var original = CsfFragmentTestSupport.buildFragments(2, List.of(builder -> {
+			builder.beginRow(0, 0, key);
+			builder.pair(id(1, 400), 0);
+			builder.endRow();
+			for (int i = 1; i <= 256; i++) {
+				builder.beginRow(1, 0, id(1, i));
+				builder.pair(id(1, 500 + i), 0);
+				builder.endRow();
+			}
+		}), budget); var shifted = original.rewrite(2, delete, budget).index()) {
+			assertThat(shifted.rootDomain(1, 0)).isNotNull().isSameAs(original.rootDomain(1, 0));
+			assertThat(shifted.pageCount()).isEqualTo(original.pageCount() - 1);
+			long oldRef = original.findLocalReference(1, 0, key);
+			long newRef = shifted.findLocalReference(1, 0, key);
+			assertThat(newRef).isNotEqualTo(oldRef);
+			assertSinglePageRow(original, oldRef, id(1, 501));
+			assertSinglePageRow(shifted, newRef, id(1, 501));
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
+	void foldedMembershipSurvivesSourceRetirementAndRejoinsExactly() {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		long key = id(1, 127);
+		Updates delete = new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { true },
+				new long[][] { {} }, new long[][] { {} });
+		Updates restore = new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { false },
+				new long[][] { { id(1, 900) } }, new long[][] { { 0 } });
+		ImmutablePagedQuadCsfIndex changed;
+		CsfRootDomain shared;
+		try (var original = CsfFragmentTestSupport.buildFragments(2, List.of(builder -> {
+			for (int p = 0; p < 2; p++) {
+				for (int i = 1; i <= 256; i++) {
+					builder.beginRow(p, 0, id(1, i));
+					builder.pair(id(1, 500 + p), 0);
+					builder.endRow();
+				}
+			}
+		}), budget)) {
+			shared = original.rootDomain(0, 0);
+			assertThat(shared).isNotNull().isSameAs(original.rootDomain(1, 0));
+			changed = original.rewrite(2, delete, budget).index();
+		}
+		try (changed) {
+			assertThat(changed.rootDomain(1, 0)).isSameAs(shared);
+			assertThat(changed.rootDomain(0, 0)).isNotNull().isNotSameAs(shared);
+			assertThat(changed.findLocalReference(0, 0, key)).isZero();
+			assertSinglePageRow(changed, changed.findLocalReference(1, 0, key), id(1, 501));
+			try (var restored = changed.rewrite(2, restore, budget).index()) {
+				assertThat(restored.rootDomain(0, 0)).isSameAs(shared);
+				assertThat(restored.rootDomain(1, 0)).isSameAs(shared);
+				assertSinglePageRow(restored, restored.findLocalReference(0, 0, key), id(1, 900));
+				assertThat(changed.findLocalReference(0, 0, key)).isZero();
+			}
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		assertThat(budget.liveBytes).hasValue(0);
 	}
 
 	@Test

@@ -33,6 +33,36 @@ public final class AdjacencyEngagementTestAccess {
 	private AdjacencyEngagementTestAccess() {
 	}
 
+	/** Measurements for a pinned, fully applied hub benchmark revision. Worker timers are cumulative. */
+	public record HubWork(long revision, int liveSources, int sourceHighWater, long generations, long structuralRows,
+			long decodedPairs, long encodedPairs, long fenceProbes, long directoryBytes, long retainedBytes,
+			long baseFolds, long copiedPages, long rebuiltPages, long newNativeBytes, long prepareNanos,
+			long publicationNanos, long compactionNanos) {
+	}
+
+	public static HubWork hubWork(LmdbStore store) {
+		var direct = adjacency(store);
+		if (direct == null) {
+			return new HubWork(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+		}
+		var metrics = direct.snapshotMetrics();
+		var timing = direct.phaseTimings();
+		try (var view = direct.acquire(metrics.appliedRevision)) {
+			if (!view.fullyApplied()) {
+				throw new IllegalStateException("Missing applied hub revision " + metrics.appliedRevision);
+			}
+			var registry = view.base().arenaCatalog().sourceRegistry();
+			var work = metrics.foldWork;
+			return new HubWork(metrics.appliedRevision, registry.activeSourceCount(),
+					registry.highestAssignedSourceId(),
+					metrics.overlayGenerationCount, metrics.structurallySharedRows, metrics.decodedRepairPairs,
+					metrics.encodedRepairPairs, metrics.fenceProbes, metrics.compositeDirectoryBytes,
+					metrics.retainedOldGenerationBytes, metrics.baseFolds, work.copiedPages(), work.rebuiltPages(),
+					work.newNativeBytes(), timing.preparationNanos(), timing.publicationNanos(),
+					timing.compactionNanos());
+		}
+	}
+
 	/** Drain previously scheduled acceleration work before obtaining the measured view. */
 	public static void awaitAdaptiveAcceleration(LmdbStore store) {
 		LmdbDirectAdjacencyStore direct = adjacency(store);

@@ -2284,6 +2284,21 @@ final class LmdbNativeParallelKernelAggregate {
 
 	static final AtomicLong DONATION_GROUPS = new AtomicLong();
 
+	private static boolean integerShardReduction(LmdbNativeKernelLowering.Lowered lowered) {
+		var root = LmdbNativeKernelPartitions.partitionableRootProducer(lowered.kernel.pipeline);
+		var schedule = root == null ? null : lowered.kernel.producerSchedules.forNode(root);
+		var site = schedule == null ? null : schedule.pageSite(lowered.kernel);
+		if (site == null || !site.reduce() || site.filter() < 0) {
+			return false;
+		}
+		var hook = lowered.bindings.filterHooks[site.filter()];
+		if (hook.argSlots.length != 1) {
+			return false;
+		}
+		var predicate = LmdbNativePagePredicate.compile(hook.source.filter, hook.argSlots[0]);
+		return predicate != null && predicate.test() instanceof LmdbNativePagePredicate.IntegerTest;
+	}
+
 	private static KeyWindows aggregateDonation(LmdbNativeKernelLowering.Lowered lowered, RowState row,
 			OrdinalWindows ranges, int workers) {
 		int keys = LmdbRuntimeProperties.getInteger(LmdbNativeParallelKernelRows.DONATION_WINDOW_KEYS, 0);
@@ -2328,9 +2343,13 @@ final class LmdbNativeParallelKernelAggregate {
 		// Page, dictionary and externally ordered partitions have their own unit or ordinal contracts.
 		boolean weightRoots = !splitDictionary && orderedInput == null && partitionPlan != null
 				&& !partitionPlan.usesPages() && rootAdjacency >= 0;
-		OrdinalWindows ranges = rootTasks ? null
+		OrdinalWindows initial = rootTasks ? null
 				: aggregateWindows(units, threads, splitDictionary ? rootKeys : 0L,
 						weightRoots ? directory : null);
+		OrdinalWindows ranges = !rootTasks && rootAdjacency >= 0 && partitionPlan != null
+				&& partitionPlan.usesPages() && integerShardReduction(lowered)
+						? initial.alignToShards(directory, threads)
+						: initial;
 		ConcurrentLinkedQueue<RootTask> taskQueue = rootTasks ? new ConcurrentLinkedQueue<>() : null;
 		if (composedWork != null) {
 			for (int index = 0; index < composedWork.size(); index++) {
@@ -4379,6 +4398,7 @@ final class LmdbNativeParallelKernelAggregate {
 			LmdbNativeExplain.setRuntimeMetric(target, VALUE_FILTER_EVALUATIONS_METRIC,
 					total.valueFilterEvaluations());
 			LmdbNativeExplain.setRuntimeMetric(target, PLAN_ROWS_OPENS_METRIC, total.planRowsOpens());
+			LmdbNativeKernelExecution.publishKernelEntries(target, total);
 			LmdbNativeKernelExecution.publishWildcardWork(target, total);
 			LmdbNativeExplain.setRuntimeMetric(target, WORKER_COUNTERS_METRIC, render(workerCounters));
 			LmdbNativeExplain.setRuntimeMetric(target, WORKER_OVERLAP_NANOS_METRIC, workerOverlapNanos());

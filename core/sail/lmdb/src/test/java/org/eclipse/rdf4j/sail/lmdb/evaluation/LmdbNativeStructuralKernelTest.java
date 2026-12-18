@@ -182,7 +182,12 @@ class LmdbNativeStructuralKernelTest {
 						.map(LmdbNativeStructuralKernelTest::cursor)
 						.toArray(StructuralCountCursor[]::new);
 				try {
+					assertThat(cursors[0].countEntries).isNull();
+					var entries = new StructuralCountCursor.CountEntries();
+					cursors[0].countEntries = entries;
 					assertThat(kernel.count(cursors, program::wide)).isEqualTo(expected);
+					assertThat(entries.interpreted).isEqualTo(kernel == program ? 1L : 0L);
+					assertThat(entries.generated).isEqualTo(kernel == compiled ? 1L : 0L);
 					checkGroups(program, kernel, inputs);
 				} finally {
 					for (var cursor : cursors) {

@@ -14,10 +14,59 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.base.CoreDatatype.RDF;
+import org.eclipse.rdf4j.model.base.CoreDatatype.XSD;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 
 class ValueIdClassificationTest {
+	private static final CoreDatatype[] GOLDEN_DATATYPES = {
+			XSD.ENTITIES, XSD.ENTITY, XSD.ID, XSD.IDREF, XSD.IDREFS, XSD.NCNAME, XSD.NMTOKEN, XSD.NMTOKENS,
+			XSD.NOTATION, XSD.NAME, XSD.QNAME, XSD.ANYURI, XSD.BASE64BINARY, XSD.BOOLEAN, XSD.BYTE, XSD.DATE,
+			XSD.DATETIME, XSD.DATETIMESTAMP, XSD.DAYTIMEDURATION, XSD.DECIMAL, XSD.DOUBLE, XSD.DURATION, XSD.FLOAT,
+			XSD.GDAY, XSD.GMONTH, XSD.GMONTHDAY, XSD.GYEAR, XSD.GYEARMONTH, XSD.HEXBINARY, XSD.INT, XSD.INTEGER,
+			XSD.LANGUAGE, XSD.LONG, XSD.NEGATIVE_INTEGER, XSD.NON_NEGATIVE_INTEGER, XSD.NON_POSITIVE_INTEGER,
+			XSD.NORMALIZEDSTRING, XSD.POSITIVE_INTEGER, XSD.SHORT, XSD.STRING, XSD.TIME, XSD.TOKEN, XSD.UNSIGNED_BYTE,
+			XSD.UNSIGNED_INT, XSD.UNSIGNED_LONG, XSD.UNSIGNED_SHORT, XSD.YEARMONTHDURATION, RDF.HTML, RDF.JSON,
+			RDF.XMLLITERAL, RDF.DIRLANGSTRING, RDF.LANGSTRING, CoreDatatype.GEO.WKT_LITERAL
+	};
+
+	@Test
+	void nonReferencesCannotAliasDictionaryOrdinals() {
+		for (long id : new long[] { LmdbValue.UNKNOWN_ID, 0L, 2L, 4L, 0xecL, 0x123401L, 0x123420L, 0x12340aL, 0x1234feL,
+				Long.MIN_VALUE | 0x182L, Long.MIN_VALUE | 0x1ecL }) {
+			assertThat(ValueIds.isReference(id)).as("ID %x", id).isFalse();
+			assertThat(ValueIds.isLiteralReference(id)).isFalse();
+			assertThat(ValueIds.isCoreLiteralReference(id)).isFalse();
+			assertThat(ValueIds.referenceOrdinal(id)).as("ID %x", id).isZero();
+		}
+		assertThat(ValueIds.referenceOrdinal(0x180)).isEqualTo(3L);
+	}
+
+	@Test
+	void malformedDictionaryAddressesDoNotProvideTermProofs() {
+		for (long id : new long[] { 2L, 4L, 6L, 8L, 22L, 100L, 0xecL, Long.MIN_VALUE | 0x182L,
+				Long.MIN_VALUE | 0x1ecL }) {
+			assertThat(ValueIds.termKind(id)).as("ID %x", id).isEqualTo(ValueIds.TERM_KIND_UNKNOWN);
+			assertThat(ValueIds.encodedCoreDatatypeTag(id)).isZero();
+		}
+	}
+
+	@Test
+	void fullWidthDictionaryOrdinalsRoundTripAcrossAllCommonFamilies() {
+		for (int type = 0; type <= 4; type++) {
+			for (long ordinal : new long[] { 1L, 2L, 1L << 50, 1L << 55, (1L << 56) - 1 }) {
+				long id = ValueIds.createId(type, ordinal);
+				assertThat(id).isEqualTo((ordinal << 7) | (type << 1));
+				assertThat(ValueIds.getIdType(id)).isEqualTo(type);
+				assertThat(ValueIds.referenceOrdinal(id)).isEqualTo(ordinal);
+				assertThat(ValueIds.isReference(id)).isEqualTo(type != 0);
+			}
+		}
+	}
+
 	@Test
 	void unknownIsNeverAnEmbeddedDouble() {
 		long unknown = LmdbValue.UNKNOWN_ID;
@@ -33,6 +82,8 @@ class ValueIdClassificationTest {
 
 	@Test
 	void commonEncodingsRetainBothPayloadParities() {
+		int[] inlineTags = { 31, 20, 23, 17, 18, 16, 14, 40, 38, 34, 35, 36, 33, 30, 39, 15, 45, 44, 46, 43,
+				31, 33, 30, 39, 15, 38, 34, 35, 36 };
 		for (int discriminator = 0; discriminator < 256; discriminator++) {
 			long id = 0x123400L | discriminator;
 			if ((discriminator & 1) != 0) {
@@ -43,11 +94,12 @@ class ValueIdClassificationTest {
 			int type = (discriminator & 127) / 2;
 			if (type <= 4 || type >= 16 && type <= 44) {
 				assertThat(ValueIds.getIdType(id)).isEqualTo(type);
+				assertThat(ValueIds.termKind(id)).isEqualTo(type == 0 ? 5 : type <= 4 ? type : 2);
 				assertThat(ValueIds.createId(type, id >>> 7)).isEqualTo(id);
 				assertThat(ValueIds.isReference(id)).isEqualTo(type >= 1 && type <= 4);
 				assertThat(ValueIds.isInlined(id)).isEqualTo(type >= 16);
 				if (type >= 16) {
-					assertThat(ValueIds.encodedCoreDatatypeTag(id)).isPositive();
+					assertThat(ValueIds.encodedCoreDatatypeTag(id)).isEqualTo(inlineTags[type - 16]);
 				}
 			}
 		}
@@ -61,6 +113,7 @@ class ValueIdClassificationTest {
 			int code = 2 * (pair < 10 ? pair + 6 : pair + 35) + (tag % 2 == 0 ? 128 : 0);
 			tags[code] = tag;
 			CoreDatatype datatype = ValueIds.coreDatatypeForTag(tag);
+			assertThat(datatype).isSameAs(GOLDEN_DATATYPES[tag - 1]);
 			for (long ordinal : new long[] { 1, 2, 123456, 1L << 50, (1L << 55) - 1 }) {
 				long id = ValueIds.createCoreLiteralReferenceId(ordinal, datatype);
 				assertThat(id).isEqualTo((ordinal << 8) | code);
@@ -79,7 +132,66 @@ class ValueIdClassificationTest {
 			assertThat(ValueIds.termKind(256L | code)).isEqualTo(ValueIds.TERM_KIND_UNKNOWN);
 			assertThat(ValueIds.isReference(256L | code)).isFalse();
 		}
+		assertThat(Varint.calcLengthUnsigned(8_192_005_130L)).isEqualTo(6);
+		assertThat(Varint.calcLengthUnsigned(ValueIds.createId(ValueIds.T_URI, 123456))).isEqualTo(4);
+		assertThat(Varint.calcLengthUnsigned((123456L << 8) | 2)).isEqualTo(5);
 		assertThat(Varint.calcLengthUnsigned(ValueIds.createCoreLiteralReferenceId(1_000_000, CoreDatatype.XSD.STRING)))
 				.isEqualTo(5);
+	}
+
+	@Test
+	void doubleExponentEdgesPreserveRawBitsOrUseTheDictionary() {
+		var factory = SimpleValueFactory.getInstance();
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		for (double value : new double[] { 0.0, Double.MIN_VALUE, 0x1.0p-254, -0x1.fffffffffffffp255,
+				Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.NaN }) {
+			long id = format.tryInline(factory.createLiteral(value));
+			assertThat(ValueIds.isDouble(id)).as("double %s", value).isTrue();
+			assertThat(Double.doubleToRawLongBits(format.unpackLiteral(id, factory).doubleValue()))
+					.isEqualTo(Double.doubleToRawLongBits(value));
+		}
+		for (double value : new double[] { -0.0, 0x1.0p-255, 0x1.0p256 }) {
+			assertThat(format.tryInline(factory.createLiteral(value))).isEqualTo(LmdbValue.UNKNOWN_ID);
+		}
+	}
+
+	@Test
+	void sevenAsciiPrototypeAddsOneCharacterButCannotReplaceShortUtf8() {
+		var factory = SimpleValueFactory.getInstance();
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		for (String label : new String[] { "", "\0", "\0a", "a\0", "A\0B\0C\0", "1234567", "\0\0\0\0\0\0\0",
+				"abcdef\177" }) {
+			long payload = asciiPayload(label);
+			assertThat(payload).isBetween(0L, (1L << 52) - 1);
+			char[] decoded = new char[(int) payload & 7];
+			for (int i = 0; i < decoded.length; i++) {
+				decoded[i] = (char) ((payload >>> (3 + 7 * i)) & 127);
+			}
+			assertThat(new String(decoded)).isEqualTo(label);
+			long current = format.tryInline(factory.createLiteral(label));
+			assertThat(current != LmdbValue.UNKNOWN_ID).isEqualTo(label.length() <= 6);
+		}
+		assertThat(asciiPayload("12345678")).isNegative();
+		for (String label : new String[] { "ééé", "漢字", "😀ab" }) {
+			assertThat(asciiPayload(label)).isNegative();
+			long current = format.tryInline(factory.createLiteral(label));
+			assertThat(ValueIds.encodedCoreDatatypeTag(current)).isEqualTo(40);
+			assertThat(format.unpackLiteral(current, factory).getLabel()).isEqualTo(label);
+		}
+	}
+
+	// Test-only payload. No discriminator is reserved for this candidate.
+	private static long asciiPayload(String label) {
+		if (label.length() > 7) {
+			return -1;
+		}
+		long payload = label.length();
+		for (int i = 0; i < label.length(); i++) {
+			if (label.charAt(i) > 127) {
+				return -1;
+			}
+			payload |= (long) label.charAt(i) << (3 + 7 * i);
+		}
+		return payload;
 	}
 }

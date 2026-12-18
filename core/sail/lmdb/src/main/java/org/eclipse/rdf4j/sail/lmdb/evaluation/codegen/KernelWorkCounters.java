@@ -46,6 +46,8 @@ public final class KernelWorkCounters {
 	private long interpretedWildcardScans;
 	private long planRowsOpens;
 	private long aggregateInputRows;
+	private long generatedFillEntries;
+	private long interpretedFillEntries;
 	private Physical physical;
 
 	/** Bind-time bridge from the generated kernel's package to its evaluation-owned worker counters. */
@@ -114,6 +116,21 @@ public final class KernelWorkCounters {
 		if (physical != null) {
 			physical.build(site, table.observedRows(), table.observedBytes());
 		}
+	}
+
+	/** Count actual execution independently of compilation, binding or route selection. */
+	@InternalUseOnly
+	public void recordFillEntry(boolean generated) {
+		if (generated) {
+			generatedFillEntries = increment(generatedFillEntries);
+		} else {
+			interpretedFillEntries = increment(interpretedFillEntries);
+		}
+	}
+
+	@InternalUseOnly
+	public long fillEntries(boolean generated) {
+		return generated ? generatedFillEntries : interpretedFillEntries;
 	}
 
 	public void recordBind() {
@@ -217,6 +234,8 @@ public final class KernelWorkCounters {
 	/** Adds a completed worker or kernel snapshot to this worker-confined accumulator. */
 	public void add(KernelWorkCounters other) {
 		Objects.requireNonNull(other, "other");
+		generatedFillEntries = add(generatedFillEntries, other.generatedFillEntries);
+		interpretedFillEntries = add(interpretedFillEntries, other.interpretedFillEntries);
 		fusedWildcardScans = add(fusedWildcardScans, other.fusedWildcardScans);
 		fusedWildcardRows = add(fusedWildcardRows, other.fusedWildcardRows);
 		genericWildcardScans = add(genericWildcardScans, other.genericWildcardScans);

@@ -508,6 +508,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 	@Override
 	public int fill(long[] rowBuffer, int maxRows) {
+		if (telemetry) {
+			workCounters.recordFillEntry(false);
+		}
 		if (maxRows <= 0)
 			return 0;
 		try {

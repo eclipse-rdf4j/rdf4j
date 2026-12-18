@@ -15,6 +15,7 @@ import java.io.File;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Objects;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
@@ -27,6 +28,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess.HubWork;
 import org.eclipse.rdf4j.sail.lmdb.JaninoCeilingKernels;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
@@ -316,19 +318,32 @@ public class AdjacencyAddressingBenchmark {
 		@Param("true")
 		public boolean outgoing = true;
 
+		@Param("false")
+		public boolean namedEdits;
+		@Param("false")
+		public boolean traceWork;
+
+		HubWork[] work;
 		private final BitSet present = new BitSet();
 		int committed;
 		long[] commit;
 		long[] apply;
 
+		private Resource graph(int key) {
+			return namedEdits && (key == 0 || key == hubDegree / 2 + 1 || key == hubDegree + 2)
+					? iri("graph" + key)
+					: null;
+		}
+
 		private void edit(int key, boolean add) {
 			IRI edge = iri("edge" + key);
 			IRI subject = outgoing ? START : edge;
 			IRI object = outgoing ? edge : START;
+			Resource context = graph(key);
 			if (add) {
-				writer.add(subject, KNOWS, object);
+				writer.add(subject, KNOWS, object, context);
 			} else {
-				writer.remove(subject, KNOWS, object);
+				writer.remove(subject, KNOWS, object, context);
 			}
 		}
 
@@ -353,6 +368,10 @@ public class AdjacencyAddressingBenchmark {
 				publishBase();
 				pin();
 				verify(pinned, present);
+				if (traceWork) {
+					work = new HubWork[edits + 1];
+					work[0] = AdjacencyEngagementTestAccess.hubWork(store);
+				}
 			} catch (Exception | Error failure) {
 				LmdbTestUtil.cleanup(failure, this);
 				throw failure;
@@ -368,6 +387,7 @@ public class AdjacencyAddressingBenchmark {
 					Value edge = outgoing ? statement.getObject() : statement.getSubject();
 					int key = Integer.parseInt(edge.stringValue().substring("urn:address:edge".length()));
 					require(!actual.get(key) && edge.equals(iri("edge" + key)), "Invalid hub neighbor");
+					require(Objects.equals(statement.getContext(), graph(key)), "Invalid hub graph");
 					actual.set(key);
 				}
 			}
@@ -380,6 +400,45 @@ public class AdjacencyAddressingBenchmark {
 				verify(writer, present);
 				report("hub commit", commit);
 				report("hub await applied", apply);
+				if (traceWork) {
+					long maxDecoded = 0;
+					long maxEncoded = 0;
+					long maxProbes = 0;
+					long maxDirectory = 0;
+					long maxRetained = 0;
+					long maxGenerations = 0;
+					long peakSources = 0;
+					int rotations = 0;
+					int nonStructural = 0;
+					for (int i = 0; i < committed; i++) {
+						HubWork previous = work[i];
+						HubWork current = work[i + 1];
+						maxDecoded = Math.max(maxDecoded, current.decodedPairs() - previous.decodedPairs());
+						maxEncoded = Math.max(maxEncoded, current.encodedPairs() - previous.encodedPairs());
+						maxProbes = Math.max(maxProbes, current.fenceProbes() - previous.fenceProbes());
+						maxDirectory = Math.max(maxDirectory, current.directoryBytes() - previous.directoryBytes());
+						maxRetained = Math.max(maxRetained, current.retainedBytes());
+						maxGenerations = Math.max(maxGenerations, current.generations());
+						peakSources = Math.max(peakSources, current.liveSources());
+						if (current.sourceHighWater() < previous.sourceHighWater()) {
+							rotations++;
+						}
+						if (current.structuralRows() == previous.structuralRows()) {
+							nonStructural++;
+						}
+						if (i == 0 || commit[i] + apply[i] >= 5_000_000L
+								|| current.sourceHighWater() < previous.sourceHighWater()
+								|| current.structuralRows() == previous.structuralRows()) {
+							System.out.printf("hub edit=%d commitNs=%d awaitNs=%d before=%s after=%s%n",
+									i, commit[i], apply[i], previous, current);
+						}
+					}
+					System.out.printf("hub maxima decoded=%d encoded=%d probes=%d directory=%d retained=%d "
+							+ "generations=%d sources=%d observedRollovers=%d nonStructural=%d%n",
+							maxDecoded, maxEncoded, maxProbes, maxDirectory, maxRetained, maxGenerations, peakSources,
+							rotations, nonStructural);
+					System.out.println("hub final " + work[committed]);
+				}
 			}
 		}
 	}
@@ -403,6 +462,9 @@ public class AdjacencyAddressingBenchmark {
 			state.apply[i] = System.nanoTime() - committed;
 			state.commit[i] = committed - before;
 			state.present.set(key, add);
+			if (state.traceWork) {
+				state.work[i + 1] = AdjacencyEngagementTestAccess.hubWork(state.store);
+			}
 			state.committed++;
 			if (i == 0 || (i + 1) % 1024 == 0) {
 				state.verify(state.writer, state.present);

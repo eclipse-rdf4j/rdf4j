@@ -13,12 +13,183 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.IOException;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.instruction.InvokeInstruction;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class CsfRootDomainTest {
+	@Test
+	void directBatchesStayAtConstantProbeCostWithoutBuildingAnotherDictionary() {
+		try (var index = build(); var lookup = index.partitionLookup(0, 0)) {
+			assertThat(index.rootDomain(0, 0)).isNotNull();
+			long before = CsfAdaptiveMemory.claimedBytes();
+			long[] probes = new long[8192];
+			long[] references = new long[probes.length];
+			long[] expected = new long[probes.length];
+			int hits = 0;
+			for (int i = 0; i < probes.length; i++) {
+				probes[i] = key((i * 37) % 8200);
+				expected[i] = index.findLocalReference(0, 0, probes[i]);
+				if (expected[i] != 0) {
+					hits++;
+				}
+			}
+			for (int round = 0; round < 4; round++) {
+				assertThat(lookup.findBatch(probes, 0, probes.length, references, 0)).isEqualTo(hits);
+				assertThat(references).containsExactly(expected);
+				assertThat(lookup.observedBatchProbes()).isZero();
+				assertThat(lookup.exactDictionaryReady()).isFalse();
+				assertThat(lookup.lastBatchEstimate().pointWork()).isEqualTo(4L * probes.length);
+			}
+			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		}
+	}
+
+	@Test
+	void directInsertionRanksCoverMixedKindsAndUnsignedEndpoints() {
+		try (var index = CsfFragmentTestSupport.buildFragments(2, List.of(CsfRootDomainTest::feedMixed),
+				(nativeBytes, javaBytes) -> () -> {
+				})) {
+			for (int p = 0; p < 2; p++) {
+				assertThat(index.rootDomain(p, 0) != null).isEqualTo(p == 0);
+				var keys = index.keyDomain(p, 0);
+				var cursor = keys.cursor();
+				long ordinal = 0;
+				boolean present = cursor.advance();
+				for (long id = 0; id <= key(4098); id += (id & 127) < 8 ? 1 : 120) {
+					while (present && cursor.key() < id) {
+						ordinal++;
+						present = cursor.advance();
+					}
+					assertThat(keys.lowerBoundOrdinal(id)).isEqualTo(ordinal);
+					assertThat(keys.contains(id)).isEqualTo(present && cursor.key() == id);
+				}
+				for (long id : new long[] { Long.MAX_VALUE, Long.MIN_VALUE, -1L }) {
+					assertThat(keys.lowerBoundOrdinal(id)).isEqualTo(keys.keyCount());
+					assertThat(keys.contains(id)).isFalse();
+				}
+			}
+		}
+	}
+
+	@Test
+	void sharedRankLocatesPrivatePagesAndNeverLeaksAnInteriorHole() {
+		try (var index = CsfFragmentTestSupport.buildFragments(5, List.of(builder -> {
+			for (int p = 0; p < 5; p++) {
+				for (int i = 1; i <= 8194; i++) {
+					if (i == (p == 4 ? 4096 : 4095)) {
+						continue;
+					}
+					builder.beginRow(p, 0, key(i));
+					for (int j = 1; j <= p + 1; j++) {
+						builder.pair(key(j), p);
+					}
+					builder.endRow();
+				}
+			}
+		}), (nativeBytes, javaBytes) -> () -> {
+		}); var first = new ImmutablePagedQuadCsfIndex.LookupCursor()) {
+			assertThat(index.rootDomain(0, 0)).isNotNull();
+			for (int i : new int[] { 1, 4095, 4096, 8194, 8195 }) {
+				long start = first.rankCalculations();
+				long hits = first.rankReuses();
+				for (int p = 0; p < 4; p++) {
+					assertThat(index.rootDomain(p, 0)).isSameAs(index.rootDomain(0, 0));
+					try (var cursor = new ImmutablePagedQuadCsfIndex.LookupCursor(true)) {
+						cursor.shareRanksWith(first);
+						long ref = index.findLocalReference(p, 0, key(i), cursor, p);
+						assertThat(ref).isEqualTo(index.findLocalReference(p, 0, key(i)));
+						assertThat(ref != 0).isEqualTo(i != 4095 && i <= 8194);
+					}
+				}
+				assertThat(first.rankCalculations() - start).isOne();
+				assertThat(first.rankReuses() - hits).isEqualTo(3);
+				assertThat(index.findLocalReference(4, 0, key(i), first) != 0)
+						.isEqualTo(i != 4096 && i <= 8194);
+				assertThat(first.rankCalculations() - start).isEqualTo(2);
+			}
+		}
+	}
+
+	@Test
+	void partitionProbesCannotBypassWorkerRankReuse() throws IOException {
+		try (var bytes = getClass().getResourceAsStream("ImmutablePagedQuadCsfIndex.class")) {
+			var calls = ClassFile.of()
+					.parse(bytes.readAllBytes())
+					.methods()
+					.stream()
+					.filter(method -> method.methodName().equalsString("findLocalReferenceByPartition"))
+					.flatMap(method -> method.code().orElseThrow().elementStream())
+					.filter(InvokeInstruction.class::isInstance)
+					.map(InvokeInstruction.class::cast)
+					.map(call -> call.owner().asInternalName() + "." + call.name().stringValue())
+					.toList();
+			assertThat(calls).isNotEmpty()
+					.noneMatch(call -> call.endsWith("CsfRootDomain$Route.find")
+							|| call.endsWith("CsfRootDomain.rank"));
+		}
+	}
+
+	@Test
+	void graphMissOnHeadChecksLaterContinuationsBeforeRejecting() {
+		String property = "rdf4j.lmdb.directAdjacency.rootDomains";
+		String prior = System.setProperty(property, "true");
+		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+			for (int i = 1; i <= 256; i++) {
+				builder.beginRow(0, 0, key(i));
+				builder.pair(key(1), 0);
+				builder.endRow();
+			}
+		}, builder -> {
+			builder.beginContinuationRow(0, 0, key(256));
+			builder.pair(key(2), 42);
+			builder.endRow();
+		}), (nativeBytes, javaBytes) -> () -> {
+		}); var lookup = new ImmutablePagedQuadCsfIndex.LookupCursor(true)) {
+			assertThat(index.rootDomain(0, 0)).isNotNull();
+			var polls = new AtomicInteger();
+			long ref = index.findLocalReference(0, 0, key(256), lookup);
+			assertThat(ref).isPositive();
+			assertThat(index.findLocalReference(0, 0, key(256), lookup, 42, polls::incrementAndGet)).isEqualTo(ref);
+			assertThat(polls).hasValue(1);
+			assertThat(index.findLocalReference(0, 0, key(256), lookup, 43)).isZero();
+			assertThat(lookup.singlePageContextMiss()).isFalse();
+		} finally {
+			restore(property, prior);
+		}
+	}
+
+	@Test
+	void directMembershipProvesInteriorGraphMissAndClearsItOnNextProbe() {
+		String property = "rdf4j.lmdb.directAdjacency.rootDomains";
+		String prior = System.setProperty(property, "true");
+		try (var index = build(); var lookup = new ImmutablePagedQuadCsfIndex.LookupCursor(true)) {
+			assertThat(index.rootDomain(0, 0)).isNotNull();
+			long built = CsfAdaptiveMemory.claimedBytes();
+			for (int p = 0; p < 2; p++) {
+				assertThat(index.findLocalReference(p, 0, key(5), lookup, 42)).isZero();
+				assertThat(lookup.singlePageContextMiss()).as("known interior row").isTrue();
+				assertThat(index.findLocalReference(p, 0, key(13), lookup, 42)).isZero();
+				assertThat(lookup.singlePageContextMiss()).as("hole in membership").isFalse();
+				for (int i = 1; i <= 256; i++) {
+					assertThat(index.findLocalReference(p, 0, key(i), lookup, 0))
+							.isEqualTo(index.findLocalReference(p, 0, key(i)));
+					assertThat(lookup.singlePageContextMiss()).isFalse();
+				}
+			}
+			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(built);
+		} finally {
+			restore(property, prior);
+		}
+	}
+
 	@Test
 	void defaultUsesTwelvePercentIncludingMixedResourcesUnlessDisabled() {
 		String enabled = "rdf4j.lmdb.directAdjacency.rootDomains";
