@@ -2563,7 +2563,7 @@ final class PathCursor implements RowCursor {
 				}
 				next = level.ids;
 			} else {
-				if (expandSerialLevel(currentLevel, planned.handles)) {
+				if (expandSerialLevel(currentLevel, planned)) {
 					csrFrontierLevels++;
 				}
 				next = finishNextLevel();
@@ -2593,7 +2593,7 @@ final class PathCursor implements RowCursor {
 		return true;
 	}
 
-	private boolean expandSerialLevel(long[] currentLevel, long[] handles) throws IOException {
+	private boolean expandSerialLevel(long[] currentLevel, PlannedFrontier planned) throws IOException {
 		boolean allCsr = true;
 		for (int stepIndex = 0; stepIndex < plan.steps.length; stepIndex++) {
 			PathStep step = plan.steps[stepIndex];
@@ -2602,7 +2602,7 @@ final class PathCursor implements RowCursor {
 				allCsr = false;
 				expandProbeLevel(currentLevel, step);
 			} else {
-				expandCachedLevel(currentLevel, cached, handles);
+				expandCachedLevel(currentLevel, cached, planned.handlesFor(stepIndex));
 			}
 		}
 		return allCsr;
@@ -2768,7 +2768,28 @@ final class PathCursor implements RowCursor {
 	private static final class PlannedFrontier implements AutoCloseable {
 		private Reservation scratch;
 		private long[] handles;
+		private long[][] alternatives;
 		private long[] keys;
+
+		private long[] handlesFor(int step) {
+			return alternatives == null ? handles : alternatives[step];
+		}
+
+		// Preserve serial key order. An uncached step or a declined optional allocation
+		// leaves just that step on the ordinary scan or batched lookup path.
+		private long[] retainAlternative(int step, int steps) {
+			long bytes = 16L + (long) Long.BYTES * keys.length;
+			if (alternatives == null) {
+				bytes += 16L + (long) Long.BYTES * steps;
+			}
+			if (!scratch.tryGrowIfAvailable(bytes)) {
+				return null;
+			}
+			if (alternatives == null) {
+				alternatives = new long[steps][];
+			}
+			return alternatives[step] = new long[keys.length];
+		}
 
 		private PlannedFrontier(long[] keys) {
 			this.keys = keys;
@@ -2826,13 +2847,14 @@ final class PathCursor implements RowCursor {
 					planned.handles = new long[keys.length];
 				}
 			}
+			long[] retained = single ? planned.handles : planned.retainAlternative(step, plan.steps.length);
 			long total = 0L;
 			int selected = 0;
 			for (int base = 0; base < keys.length;) {
 				cancellation.checkpointNow();
 				int count = Math.min(PathPlan.BATCH_ROWS, keys.length - base);
-				long[] runs = single ? planned.handles : buffer;
-				int at = single ? base : 0;
+				long[] runs = retained != null ? retained : buffer;
+				int at = retained != null ? base : 0;
 				view.findBatch(keys, base, count, runs, at);
 				for (int i = 0; i < count; i++) {
 					long handle = runs[at + i];

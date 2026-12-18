@@ -1040,6 +1040,56 @@ public class LmdbNativePropertyPathTest {
 	}
 
 	@Test
+	void serialAlternationReusesPlannedRunsWithInverseScan() throws Exception {
+		// (p|^p)+ has a cached outgoing view and a statement scan in the opposite direction.
+		long[][] edges = { { 10, 20 }, { 30, 10 } };
+		List<Long> lookups = new ArrayList<>();
+		var source = new PathGraphSource(edges, new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				lookups.add(key);
+				return key == 10 ? 1 : key == 30 ? 2 : NOT_FOUND;
+			}
+
+			@Override
+			public long size(long run) {
+				return 1;
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				return edges[Math.toIntExact(run - 1)][1];
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				return 0;
+			}
+		});
+		PatternPlan step = new PatternPlan(Term.slot(0), Term.constant(PathGraphSource.PREDICATE), Term.slot(1),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, edges.length);
+		PathStep[] alternatives = {
+				new PathStep(step, TripleIndex.SUBJ_IDX, TripleIndex.OBJ_IDX),
+				new PathStep(step, TripleIndex.OBJ_IDX, TripleIndex.SUBJ_IDX)
+		};
+		var path = new PathPlan(step, alternatives, 0, NativeLmdbQuerySource.UNKNOWN_ID, 1,
+				NativeLmdbQuerySource.UNKNOWN_ID, false);
+		String enabled = System.setProperty(PARALLEL_ENABLED, "true");
+		String threads = System.setProperty(PARALLEL_THREADS, "2");
+		String minimum = System.setProperty(PATH_FRONTIER_PARALLEL_MIN, "512");
+		try {
+			assertThat(pathRows(source, path)).containsExactly(20L, 30L, 10L);
+			assertThat(source.parallelSourceOpens).hasValue(0);
+			assertThat(lookups).as("one outgoing lookup per expanded key, including the miss at 20")
+					.containsExactly(10L, 20L, 30L);
+		} finally {
+			restoreProperty(PARALLEL_ENABLED, enabled);
+			restoreProperty(PARALLEL_THREADS, threads);
+			restoreProperty(PATH_FRONTIER_PARALLEL_MIN, minimum);
+		}
+	}
+
+	@Test
 	void frontierWeightsRespectQueryMemory() throws Exception {
 		LmdbQueryMemoryManager previous = LmdbNativeHashJoin.queryMemoryOverride;
 		String enabled = System.setProperty(PARALLEL_ENABLED, "true");
@@ -1201,13 +1251,16 @@ public class LmdbNativePropertyPathTest {
 	}
 
 	private static List<Long> pathRows(PathGraphSource source) throws IOException {
+		return pathRows(source, pathPlan(source));
+	}
+
+	private static List<Long> pathRows(PathGraphSource source, PathPlan path) throws IOException {
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
 		layout.freeze(List.of("start", "target"));
 		RowState row = new RowState(source, layout, new QueryBindingSet());
 		Arrays.fill(row.slots, NativeLmdbQuerySource.UNKNOWN_ID);
 		row.slots[0] = 10L;
 		row.recomputeBoundMask();
-		PathPlan path = pathPlan(source);
 		List<Long> rows = new ArrayList<>();
 		try (RowCursor cursor = path.open(row)) {
 			while (cursor.next()) {
