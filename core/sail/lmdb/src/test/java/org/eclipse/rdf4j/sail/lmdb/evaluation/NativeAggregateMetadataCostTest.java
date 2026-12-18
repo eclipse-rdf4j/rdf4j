@@ -418,6 +418,18 @@ class NativeAggregateMetadataCostTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
 	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
 	void integerRangesUseShardProofsInBothKernels() throws Exception {
+		checkIntegerShards("?year >= 7777", 8607, 2, 1);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
+	void disjointIntegerRangesUseShardProofsInBothKernels() throws Exception {
+		// The two boundary shards each have one ambiguous page. Shards 0 and 2 are uniform.
+		checkIntegerShards("?year < 7777 || ?year >= 15000", 9161, 1, 2);
+	}
+
+	private void checkIntegerShards(String condition, int matches, int accepted, int mixed) throws Exception {
 		var values = SimpleValueFactory.getInstance();
 		var year = values.createIRI(EX + "year");
 		try (var connection = repository.getConnection()) {
@@ -429,8 +441,8 @@ class NativeAggregateMetadataCostTest {
 			connection.commit();
 		}
 		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
-		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + year + "> ?year FILTER (?year >= 7777) }";
-		List<String> expected = List.of("count=\"8607\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + year + "> ?year FILTER (" + condition + ") }";
+		List<String> expected = List.of("count=\"" + matches + "\"^^<http://www.w3.org/2001/XMLSchema#integer>");
 		assertEquals(expected, genericRows(query));
 		// Preserve the exact ordered index as a competing control. Force the residual expression for the
 		// adjacency proof so the optimizer cannot replace it with a POSC range before kernel lowering.
@@ -451,10 +463,11 @@ class NativeAggregateMetadataCostTest {
 				var result = explain(query, route);
 				assertEquals(route, metric(result, LmdbNativeExplain.EXECUTION_PATH), result::toString);
 				assertEquals(1L, longMetric(result, "nativeAdjacencyShardsRejectedActual"), result::toString);
-				assertEquals(2L, longMetric(result, "nativeAdjacencyShardsReducedActual"), result::toString);
-				assertEquals(4L, longMetric(result, route.equals(serial) ? "nativeIrPagesVisitedActual"
+				assertEquals((long) accepted, longMetric(result, "nativeAdjacencyShardsReducedActual"),
+						result::toString);
+				assertEquals(4L * mixed, longMetric(result, route.equals(serial) ? "nativeIrPagesVisitedActual"
 						: "nativeIrParallelPagesVisitedActual"), result::toString);
-				assertEquals(1L, longMetric(result, "lexicalPagesAmbiguousActual"), result::toString);
+				assertEquals((long) mixed, longMetric(result, "lexicalPagesAmbiguousActual"), result::toString);
 				assertTrue(positiveMetric(result, interpreted ? "nativeIrInterpretedFillEntriesActual"
 						: "nativeIrGeneratedFillEntriesActual"), result::toString);
 				assertEquals(0L, longMetric(result, interpreted ? "nativeIrGeneratedFillEntriesActual"

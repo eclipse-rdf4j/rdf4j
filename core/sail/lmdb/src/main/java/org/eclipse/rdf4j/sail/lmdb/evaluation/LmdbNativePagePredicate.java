@@ -192,6 +192,15 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 		if (a == null || b == null) {
 			return null;
 		}
+		if (a.test instanceof IntegerTest left && b.test instanceof IntegerTest right) {
+			// Preserve the shard classifier. The same certified bounds cover both comparisons.
+			IntegerTest combined = (min, max) -> {
+				long x = left.applyAsLong(min, max);
+				long y = right.applyAsLong(min, max);
+				return and ? Math.min(x, y) : Math.max(x, y);
+			};
+			return new LmdbNativePagePredicate(false, combined);
+		}
 		return new LmdbNativePagePredicate(a.requiresLexicalBounds || b.requiresLexicalBounds, (bounds, page) -> {
 			int x = a.test.evaluate(bounds, page);
 			int y = b.test.evaluate(bounds, page);
@@ -267,22 +276,19 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 	}
 
 	private static LmdbNativePagePredicate integer(CompareOp op, boolean left, long value) {
-		return new LmdbNativePagePredicate(false, new IntegerTest(op, left, value));
+		IntegerTest test = (min, max) -> compare(op, left, Long.compare(ValueIds.orderedIntegerValue(min), value),
+				Long.compare(ValueIds.orderedIntegerValue(max), value));
+		return new LmdbNativePagePredicate(false, test);
 	}
 
-	record IntegerTest(CompareOp op, boolean left, long value) implements Test, LongBinaryOperator {
+	@FunctionalInterface
+	interface IntegerTest extends Test, LongBinaryOperator {
 		@Override
-		public int evaluate(long[] bounds, AdjacencyPageCursor page) {
+		default int evaluate(long[] bounds, AdjacencyPageCursor page) {
 			if (page == null || page.headerValueType(TermKindColumn.ROW) != ValueIds.T_ORD_INTEGER) {
 				return 0;
 			}
 			return (int) applyAsLong(page.headerMinimumValueId(), page.headerMaximumValueId());
-		}
-
-		@Override
-		public long applyAsLong(long min, long max) {
-			return compare(op, left, Long.compare(ValueIds.orderedIntegerValue(min), value),
-					Long.compare(ValueIds.orderedIntegerValue(max), value));
 		}
 	}
 

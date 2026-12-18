@@ -120,6 +120,28 @@ class LmdbNativePagePredicateTest {
 	}
 
 	@Test
+	void nestedIntegerProofKeepsShardCapabilityOnlyForCompatibleInputs() {
+		var lower = new Compare(new ValueConstant(Values.literal(BigInteger.ZERO)), Var.of("v"), CompareOp.LE);
+		var upper = new Compare(Var.of("v"), new ValueConstant(Values.literal(BigInteger.TEN)), CompareOp.LT);
+		var other = new Compare(Var.of("v"), new ValueConstant(Values.literal(BigInteger.valueOf(20))), CompareOp.GE);
+		var predicate = compile(new Or(new And(lower, upper), other));
+		assertThat(predicate.test()).isInstanceOf(LmdbNativePagePredicate.IntegerTest.class);
+		var proof = (LmdbNativePagePredicate.IntegerTest) predicate.test();
+		long zero = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS);
+		long nine = ValueIds.createId(ValueIds.T_ORD_LONG, ValueIds.ORDERED_BIAS + 9);
+		long ten = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 10);
+		long twenty = ValueIds.createId(ValueIds.T_ORD_SHORT, ValueIds.ORDERED_BIAS + 20);
+		assertThat(proof.applyAsLong(zero, nine)).isOne();
+		assertThat(proof.applyAsLong(ten, ten)).isEqualTo(-1);
+		assertThat(proof.applyAsLong(ten, twenty)).isZero();
+		assertThat(proof.applyAsLong(twenty, twenty)).isOne();
+		assertThat(proof.evaluate(null, mock(AdjacencyPageCursor.class))).isZero();
+		var lexical = new Compare(Var.of("v"), new ValueConstant(Values.literal("D")), CompareOp.LT);
+		assertThat(compile(new Or(lower.clone(), lexical)).test())
+				.isNotInstanceOf(LmdbNativePagePredicate.IntegerTest.class);
+	}
+
+	@Test
 	void typedComparisonRequiresProvedFamilyAndPreservesOperandDirection() {
 		var page = mock(AdjacencyPageCursor.class);
 		var comparison = compile(new Compare(new ValueConstant(Values.literal(BigInteger.TWO)),
