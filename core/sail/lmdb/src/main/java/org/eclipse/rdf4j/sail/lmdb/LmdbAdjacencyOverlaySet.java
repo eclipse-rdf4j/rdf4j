@@ -353,9 +353,16 @@ final class LmdbAdjacencyOverlaySet {
 	}
 
 	long nativeBytes() {
+		if (sourceRegistries.length == 0) {
+			return 0;
+		}
+		if (sourceRegistries.length == 1) {
+			return sourceRegistries[0].currentDeltaPhysicalBytes();
+		}
+		var seen = new IdentityHashMap<LmdbAdjacencyDeltaArenaOwner, Boolean>();
 		long bytes = 0;
 		for (LmdbAdjacencySourceRegistry registry : sourceRegistries) {
-			bytes = Math.addExact(bytes, registry.currentDeltaPhysicalBytes());
+			bytes = Math.addExact(bytes, registry.uniqueCurrentBytes(seen));
 		}
 		return bytes;
 	}

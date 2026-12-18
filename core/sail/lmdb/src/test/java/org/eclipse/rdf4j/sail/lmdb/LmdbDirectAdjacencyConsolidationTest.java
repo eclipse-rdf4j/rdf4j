@@ -795,15 +795,36 @@ class LmdbDirectAdjacencyConsolidationTest {
 	@Test
 	@ResourceLock(Resources.SYSTEM_PROPERTIES)
 	void pressuredPrefixFoldRetainsOnlyReachableHubRanges() throws Exception {
+		checkPressuredPrefixFold(15_000, 1);
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void pressuredPrefixFoldSharesDisjointRepairedHubWindows() throws Exception {
+		// These separated repairs span more than 32,768 pairs but have just one physical owner.
+		checkPressuredPrefixFold(100_000, 8);
+	}
+
+	private void checkPressuredPrefixFold(int degree, int windows) throws Exception {
 		store.eagerFoldingForTest(false);
-		int degree = 15_000;
 		commitAdds(S1, P1, 10_000, degree);
+		if (windows > 1) {
+			// Keep the complete replacement below the automatic quarter-base fold threshold.
+			for (int i = 2; i <= 4; i++) {
+				commitAdds(uri(i), P1, 10_000, degree);
+			}
+		}
 		assertThat(store.buildNowForTest()).isTrue();
 		for (int i = 1; i <= 2; i++) {
-			commitAdd(S1, P2, uri(60_000 + i));
+			commitAdd(S1, P2, uri(degree + 45_000 + i));
 			store.pauseApplierForTest(false);
 		}
-		commitAdd(S1, P1, uri(17_500), G1, true);
+		tripleStore.startTransaction();
+		for (int i = 0; i < windows; i++) {
+			tripleStore.storeTriple(S1, P1, uri(17_500 + 8192 * i), G1, true);
+		}
+		tripleStore.commit();
+		store.applyCommitted(tripleStore.drainDirectAdjacencyCommitDelta());
 		store.pauseApplierForTest(false);
 		var old = store.publishedStateForTest().base().arenaCatalog().sourceRegistry();
 		var pressure = new ArrayList<Integer>();
@@ -823,22 +844,27 @@ class LmdbDirectAdjacencyConsolidationTest {
 			assertThat(current).isNotSameAs(old);
 			assertThat(folded.overlays().generationCount()).isOne();
 			var before = store.snapshotMetrics();
-			commitAdd(S1, P1, uri(60_004));
+			commitAdd(S1, P1, uri(degree + 45_004));
 			store.pauseApplierForTest(false);
 			var after = store.snapshotMetrics();
 			assertThat(after.structurallySharedRows - before.structurallySharedRows).isOne();
-			assertThat(after.decodedRepairPairs - before.decodedRepairPairs).isLessThan(degree / 2L);
+			assertThat(after.decodedRepairPairs - before.decodedRepairPairs)
+					.isLessThanOrEqualTo(Math.min(8192L, degree / 2L - 1));
 			assertThat(current.activeSourceCount()).isLessThan(10);
-			assertThat(store.tryHas(pinned, S1, P1, uri(17_500), G1, true)).isOne();
-			assertThat(store.tryHas(pinned, S1, P1, uri(60_004), -1, true)).isZero();
+			for (int i = 0; i < windows; i++) {
+				assertThat(store.tryHas(pinned, S1, P1, uri(17_500 + 8192 * i), G1, true)).isOne();
+			}
+			assertThat(store.tryHas(pinned, S1, P1, uri(degree + 45_004), -1, true)).isZero();
 		}
 		// The replacement owns the older graph slice independently of the released registry.
 		commitRemove(S1, P1, uri(10_000), 0, true);
 		store.pauseApplierForTest(false);
 		try (var latest = store.acquire(tripleStore.getDataRevision())) {
-			assertThat(store.tryCount(latest, S1, P1, -1, -1, true)).isEqualTo(degree + 1);
-			assertThat(store.tryHas(latest, S1, P1, uri(17_500), G1, true)).isOne();
-			assertThat(store.tryHas(latest, S1, P1, uri(60_004), -1, true)).isOne();
+			assertThat(store.tryCount(latest, S1, P1, -1, -1, true)).isEqualTo(degree + windows);
+			for (int i = 0; i < windows; i++) {
+				assertThat(store.tryHas(latest, S1, P1, uri(17_500 + 8192 * i), G1, true)).isOne();
+			}
+			assertThat(store.tryHas(latest, S1, P1, uri(degree + 45_004), -1, true)).isOne();
 			assertThat(store.tryHas(latest, S1, P1, uri(10_000), -1, true)).isZero();
 		}
 	}

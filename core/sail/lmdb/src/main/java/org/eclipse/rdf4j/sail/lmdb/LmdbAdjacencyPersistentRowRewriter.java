@@ -112,7 +112,7 @@ final class LmdbAdjacencyPersistentRowRewriter {
 	static Plan plan(LmdbAdjacencyDeltaApplier.OldRun old,
 			LmdbAdjacencySupernodeRewriter.SortedMutationSource mutations, ContextCatalog contexts,
 			long targetLeafEdges,
-			long targetLeafBytes, boolean rebase) {
+			long targetLeafBytes) {
 		LmdbAdjacencyRunCodec.PersistentNode rootNode = LmdbAdjacencyRunCodec.persistentNode(old.catalog, old.handle);
 		LmdbAdjacencySourceRegistry registry = old.catalog.sourceRegistry();
 		long firstNeighbor = LmdbAdjacencyRunCodec.neighborAt(old.catalog, old.handle, 0);
@@ -120,7 +120,7 @@ final class LmdbAdjacencyPersistentRowRewriter {
 		TreeChild oldRoot = TreeChild.reused(firstNeighbor, firstContext, rootNode.edgeCount(), 0,
 				old.catalog.sourceIdFor(old.handle, LmdbAdjacencyRunCodec.LEAF_RUN_SLICE),
 				old.catalog.unpackLocalRef(old.handle), LmdbAdjacencyRunCodec.PERSISTENT_CHILD_NODE, rootNode.level());
-		return plan(registry, oldRoot, mutations, contexts, targetLeafEdges, targetLeafBytes, rebase);
+		return plan(registry, oldRoot, mutations, contexts, targetLeafEdges, targetLeafBytes);
 	}
 
 	static Plan planRange(LmdbAdjacencyDeltaApplier.OldRun old,
@@ -129,14 +129,13 @@ final class LmdbAdjacencyPersistentRowRewriter {
 		var slice = LmdbAdjacencyRunCodec.wholePersistentSource(old.catalog, old.contexts, old.handle);
 		var range = TreeChild.reused(slice.firstNeighbor, slice.firstContext, slice.count, slice.sourceOrdinal,
 				slice.sourceId, slice.sourceRef, slice.kind, -1);
-		return plan(slice.registry, range, mutations, contexts, targetLeafEdges, targetLeafBytes, false);
+		return plan(slice.registry, range, mutations, contexts, targetLeafEdges, targetLeafBytes);
 	}
 
 	private static Plan plan(LmdbAdjacencySourceRegistry registry, TreeChild oldRoot,
 			LmdbAdjacencySupernodeRewriter.SortedMutationSource mutations, ContextCatalog contexts,
-			long targetLeafEdges, long targetLeafBytes, boolean rebase) {
+			long targetLeafEdges, long targetLeafBytes) {
 		Counters counters = new Counters();
-		counters.rebase = rebase;
 		int maxLeafEdges = Math.toIntExact(Math.max(1, Math.min(4_096L, targetLeafEdges)));
 		long maxLeafBytes = Math.max(1, Math.min(64L << 10, targetLeafBytes));
 		Rewrite rewrite = rewriteChild(registry, oldRoot, mutations, 0, mutations.size(), contexts, maxLeafEdges,
@@ -186,8 +185,7 @@ final class LmdbAdjacencyPersistentRowRewriter {
 			while (mutation < to && mutationChildren[mutation - from] == childIndex) {
 				mutation++;
 			}
-			if (childMutationFrom == mutation
-					&& !(counters.rebase && child.kind == LmdbAdjacencyRunCodec.LEAF_RUN_SLICE)) {
+			if (childMutationFrom == mutation) {
 				output.add(child);
 				continue;
 			}
@@ -330,9 +328,7 @@ final class LmdbAdjacencyPersistentRowRewriter {
 				mutation++;
 			}
 		}
-		// A pressure rotation cannot reuse registry-local arena IDs. Copy only the admitted
-		// bounded leaf set, without turning an idempotent mutation into a changed row.
-		if (!changed && !(counters.rebase && old.kind == LmdbAdjacencyRunCodec.LEAF_RUN_SLICE)) {
+		if (!changed) {
 			return new Rewrite(false, List.of(old));
 		}
 		counters.encodedPairs = Math.addExact(counters.encodedPairs, output);
@@ -543,7 +539,12 @@ final class LmdbAdjacencyPersistentRowRewriter {
 						ref, LmdbAdjacencyRunCodec.LEAF_RUN_SLICE);
 			}
 			if (node == null) {
-				int id = registry == previous ? sourceId : registry.sourceIdForCsf(previous.csf(sourceId));
+				int id = sourceId;
+				if (registry != previous) {
+					id = kind == LmdbAdjacencyRunCodec.LEAF_CSF_SLICE
+							? registry.sourceIdForCsf(previous.csf(sourceId))
+							: registry.sourceIdForArena(previous.arena(sourceId));
+				}
 				return new LmdbAdjacencyRunCodec.PersistentChild(firstNeighbor, firstContext, count, sourceOrdinal,
 						id, sourceRef, kind);
 			}
@@ -561,7 +562,6 @@ final class LmdbAdjacencyPersistentRowRewriter {
 	}
 
 	private static final class Counters {
-		boolean rebase;
 		long decodedPairs;
 		long encodedPairs;
 		long visitedNodes;

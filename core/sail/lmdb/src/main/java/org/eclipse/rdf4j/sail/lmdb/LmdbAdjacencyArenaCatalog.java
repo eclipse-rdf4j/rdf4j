@@ -342,8 +342,11 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 		ImmutablePagedQuadCsfIndex primaryCsf = baseCatalog.csfBase;
 		for (LmdbAdjacencyRunCodec.SourceSlice slice : slices) {
 			if (slice.persistentSource()) {
-				if (slice.registry != baseCatalog.sourceRegistry && (slice.kind != LmdbAdjacencyRunCodec.LEAF_CSF_SLICE
-						|| !slice.registry.sameFamily(baseCatalog.sourceRegistry))) {
+				if (slice.registry != baseCatalog.sourceRegistry
+						&& (!slice.registry.sameFamily(baseCatalog.sourceRegistry)
+								|| slice.kind != LmdbAdjacencyRunCodec.LEAF_CSF_SLICE
+										&& (slice.kind != LmdbAdjacencyRunCodec.LEAF_RUN_SLICE
+												|| slice.registry.deltaOwner(slice.sourceId) == null))) {
 					throw new IllegalArgumentException("persistent adjacency source belongs to another registry");
 				}
 				continue;
@@ -542,7 +545,12 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 						continue;
 					}
 					// Import by physical identity, never by a source ID from the previous namespace.
-					id = acquireCsfSource(registry, slice.registry.csf(slice.sourceId));
+					if (slice.kind == LmdbAdjacencyRunCodec.LEAF_CSF_SLICE) {
+						id = acquireCsfSource(registry, slice.registry.csf(slice.sourceId));
+					} else {
+						var owner = slice.registry.deltaOwner(slice.sourceId);
+						id = registry.registerArena(owner.arena(), owner, null);
+					}
 				} else {
 					int slot = slice.catalog.unpackSlot(slice.handle);
 					id = slice.kind == LmdbAdjacencyRunCodec.LEAF_CSF_SLICE

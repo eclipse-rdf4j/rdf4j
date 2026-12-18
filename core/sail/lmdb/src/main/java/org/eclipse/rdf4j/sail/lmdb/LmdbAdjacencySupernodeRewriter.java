@@ -298,10 +298,9 @@ final class LmdbAdjacencySupernodeRewriter {
 		}
 	}
 
-	// A pressure rollover can preserve CSF ranges by physical identity. Never import an
-	// ordinary arena or a nested directory whose child IDs belong to the previous domain.
-	static boolean canRebase(LmdbAdjacencyDeltaApplier.OldRun old, LmdbAdjacencySourceRegistry target,
-			long targetLeafEdges) {
+	// A flat directory has bounded fanout. Import only terminal slices whose references
+	// are physical offsets. Nested directories still contain registry-local child IDs.
+	static boolean canRebase(LmdbAdjacencyDeltaApplier.OldRun old, LmdbAdjacencySourceRegistry target) {
 		if (!target.sameFamily(old.catalog.sourceRegistry())
 				|| !LmdbAdjacencyRunCodec.persistentComposite(old.catalog, old.handle)) {
 			return false;
@@ -310,16 +309,12 @@ final class LmdbAdjacencySupernodeRewriter {
 		if (root.level() != 0 || !target.hasCapacityFor(root.childCount() + 1)) {
 			return false;
 		}
-		long leafEdges = Math.min(4096L, targetLeafEdges);
-		long remaining = 8 * leafEdges;
 		for (int i = 0; i < root.childCount(); i++) {
 			var child = root.child(i);
-			if (child.kind != LmdbAdjacencyRunCodec.LEAF_CSF_SLICE) {
-				if (child.kind != LmdbAdjacencyRunCodec.LEAF_RUN_SLICE || child.count > leafEdges
-						|| child.count > remaining) {
-					return false;
-				}
-				remaining -= child.count;
+			if (child.kind != LmdbAdjacencyRunCodec.LEAF_CSF_SLICE
+					&& (child.kind != LmdbAdjacencyRunCodec.LEAF_RUN_SLICE
+							|| old.catalog.sourceRegistry().deltaOwner(child.sourceId) == null)) {
+				return false;
 			}
 		}
 		return true;
@@ -329,13 +324,13 @@ final class LmdbAdjacencySupernodeRewriter {
 			ContextCatalog contexts, long targetLeafEdges, long targetLeafBytes,
 			LmdbAdjacencySourceRegistry targetRegistry) {
 		boolean foreignSources = old.catalog.sourceRegistry() != targetRegistry;
-		if (foreignSources && !canRebase(old, targetRegistry, targetLeafEdges)) {
+		if (foreignSources && !canRebase(old, targetRegistry)) {
 			throw new IllegalArgumentException(
 					"foreign rows must use the streaming merge path before destination sizing");
 		}
 		if (LmdbAdjacencyRunCodec.persistentComposite(old.catalog, old.handle)) {
 			return new RewritePlan(LmdbAdjacencyPersistentRowRewriter.plan(old, mutations, contexts, targetLeafEdges,
-					targetLeafBytes, foreignSources));
+					targetLeafBytes));
 		}
 		long oldCount = LmdbAdjacencyRunCodec.edgeCount(old.catalog, old.handle);
 		long byteBoundEdges = Math.max(1, targetLeafBytes / (Long.BYTES * 2));

@@ -605,7 +605,7 @@ final class LmdbAdjacencyDeltaApplier {
 					boolean foreign = old != null
 							&& old.catalog.sourceRegistry() != base.arenaCatalog().sourceRegistry();
 					if (structural && (!foreign || LmdbAdjacencySupernodeRewriter.canRebase(old,
-							base.arenaCatalog().sourceRegistry(), supernodeChunkEdges))) {
+							base.arenaCatalog().sourceRegistry()))) {
 						planSupernodeRow(order, i, end, key, plane, predicate, outgoingDirection, old,
 								encodeContexts, plan);
 					} else {

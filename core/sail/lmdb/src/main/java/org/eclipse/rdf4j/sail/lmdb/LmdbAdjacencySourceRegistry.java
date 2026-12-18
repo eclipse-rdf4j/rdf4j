@@ -160,6 +160,19 @@ final class LmdbAdjacencySourceRegistry {
 		return currentDeltaPhysicalBytes;
 	}
 
+	// During a prefix rotation two namespaces can name the same delta arena. Their IDs
+	// are unrelated, so reconcile physical ownership only for mixed-registry sets.
+	synchronized long uniqueCurrentBytes(IdentityHashMap<LmdbAdjacencyDeltaArenaOwner, Boolean> seen) {
+		long bytes = 0;
+		for (int sourceId : activeIds.values()) {
+			Entry source = entry(sourceId);
+			if (source.owner != null && source.currentReferences > 0 && seen.put(source.owner, Boolean.TRUE) == null) {
+				bytes = Math.addExact(bytes, source.physicalBytes);
+			}
+		}
+		return bytes;
+	}
+
 	void release(int sourceId) {
 		Entry released;
 		synchronized (this) {
@@ -217,6 +230,12 @@ final class LmdbAdjacencySourceRegistry {
 			throw new IllegalArgumentException("adjacency source is not an arena: " + sourceId);
 		}
 		return entry.arena;
+	}
+
+	// The source catalog remains pinned throughout planning and acquisition. A rotation
+	// borrows the same owner, including its existing physical memory charge.
+	synchronized LmdbAdjacencyDeltaArenaOwner deltaOwner(int sourceId) {
+		return entry(sourceId).owner;
 	}
 
 	synchronized ImmutablePagedQuadCsfIndex csf(int sourceId) {
