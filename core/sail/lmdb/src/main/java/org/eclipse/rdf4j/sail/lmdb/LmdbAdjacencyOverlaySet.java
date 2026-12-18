@@ -73,8 +73,6 @@ final class LmdbAdjacencyOverlaySet {
 		this.contextCatalog = contextCatalog;
 		this.extraSelectedRawPredicateIds = extraSelectedRawPredicateIds == null
 				|| extraSelectedRawPredicateIds.length == 0 ? NO_PREDICATES : extraSelectedRawPredicateIds;
-		this.liveLogicalBytes = liveLogicalBytes >= 0 ? liveLogicalBytes
-				: computeLiveLogicalBytes(owned);
 		this.metadataBytes = computeMetadataBytes(owned);
 		this.sourceRegistries = sourceRegistries(owned);
 		this.appendLineage = new Object();
@@ -89,6 +87,7 @@ final class LmdbAdjacencyOverlaySet {
 			this.blocks = null;
 			this.latestRows = latestRows(owned);
 		}
+		this.liveLogicalBytes = liveLogicalBytes >= 0 ? liveLogicalBytes : computeLiveLogicalBytes();
 		this.planeStatistics = planeStatistics;
 	}
 
@@ -535,25 +534,16 @@ final class LmdbAdjacencyOverlaySet {
 		return left > Long.MAX_VALUE - right ? Long.MAX_VALUE : left + right;
 	}
 
-	private static long computeLiveLogicalBytes(LmdbAdjacencyDeltaGeneration[] generations) {
-		long total = 0;
-		for (int generationIndex = 0; generationIndex < generations.length; generationIndex++) {
-			LmdbAdjacencyDeltaGeneration generation = generations[generationIndex];
-			for (int row = 0; row < generation.rowCount(); row++) {
-				boolean shadowed = false;
-				for (int newer = generationIndex + 1; newer < generations.length; newer++) {
-					if (generations[newer].find(generation.rowKeyAt(row), generation.rowPlaneAt(row),
-							generation.rowPredicateAt(row)) != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
-						shadowed = true;
-						break;
-					}
-				}
-				if (!shadowed && !generation.tombstoneAt(row)) {
-					total = saturatingAdd(total, generation.logicalBytesAt(row));
-				}
+	// Prefix removal already rebuilt the latest-row index. Each surviving version is
+	// represented once, so no row needs a search through newer generations.
+	private long computeLiveLogicalBytes() {
+		long[] total = { 0 };
+		forEachLatestRow((generation, generationIndex, row) -> {
+			if (!generation.tombstoneAt(row)) {
+				total[0] = saturatingAdd(total[0], generation.logicalBytesAt(row));
 			}
-		}
-		return total;
+		});
+		return total[0];
 	}
 
 	private static long computeMetadataBytes(LmdbAdjacencyDeltaGeneration[] generations) {
