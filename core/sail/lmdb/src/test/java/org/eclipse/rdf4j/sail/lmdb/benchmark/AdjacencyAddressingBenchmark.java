@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess.ColdWork;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess.HubWork;
 import org.eclipse.rdf4j.sail.lmdb.JaninoCeilingKernels;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
@@ -486,6 +487,17 @@ public class AdjacencyAddressingBenchmark {
 		@Param("immediate")
 		public String stage = "immediate";
 
+		@Param("queried")
+		public String edit = "queried";
+		@Param("16384")
+		public int padding = 16384;
+
+		private static final IRI OTHER = iri("other");
+		private static final IRI ADJACENT = iri("adjacent");
+		private static final IRI HUB = iri("hub");
+		private Resource subject;
+		private IRI predicate;
+		private boolean changesBag;
 		int committed;
 		int reads;
 		long[] commit;
@@ -493,29 +505,95 @@ public class AdjacencyAddressingBenchmark {
 		long[] drain;
 		long[] warm;
 		long[] sinceCommit;
+		ColdWork[] before;
+		ColdWork[] after;
 
 		@Setup(Level.Iteration)
 		public void setup() throws Exception {
 			try {
-				require(fanout > 0 && trials > 0, "Invalid cold sequence dimensions");
-				require("immediate".equals(stage) || "applied".equals(stage), "Unknown publication stage");
+				require(fanout > 0 && trials > 0 && padding > 0, "Invalid cold sequence dimensions");
+				switch (stage) {
+				case "immediate", "applied", "foldSubmitted", "folded", "released" -> {
+				}
+				default -> throw new IllegalArgumentException(stage);
+				}
+				subject = switch (edit) {
+				case "queried", "unrelated" -> middle(0);
+				case "adjacent" -> ADJACENT;
+				case "far" -> iri("padding" + (padding - 1));
+				case "shared" -> START;
+				case "hub" -> HUB;
+				case "new" -> null; // Allocate a fresh root at each commit.
+				default -> throw new IllegalArgumentException(edit);
+				};
+				predicate = switch (edit) {
+				case "unrelated" -> OTHER;
+				case "shared" -> KNOWS;
+				default -> WORKS;
+				};
+				changesBag = "queried".equals(edit) || "shared".equals(edit);
 				committed = reads = 0;
 				commit = new long[trials];
 				first = new long[trials];
 				drain = new long[trials];
 				warm = new long[trials];
 				sinceCommit = new long[trials];
+				before = new ColdWork[trials];
+				after = new ColdWork[trials];
 				open();
+				// Identical input across edits. KNOWS and its twin have equal root sets. Physical block placement
+				// and sharing depend on the implementation and cannot be inferred from these logical labels.
+				IRI twin = iri("twin");
+				writer.add(START, KNOWS, middle(0));
+				writer.add(ADJACENT, WORKS, TARGET);
+				writer.add(middle(0), OTHER, TARGET);
+				writer.add(EXTRA, WORKS, EXTRA);
+				writer.add(START, twin, TARGET);
 				for (int i = 0; i < fanout; i++) {
-					writer.add(START, KNOWS, middle(i));
+					if (i > 0) {
+						writer.add(START, KNOWS, middle(i));
+					}
 					writer.add(middle(i), WORKS, TARGET);
 				}
+				for (int i = 0; i < padding; i++) {
+					IRI root = iri("padding" + i);
+					writer.add(root, WORKS, TARGET);
+					writer.add(root, KNOWS, TARGET);
+					writer.add(root, twin, TARGET);
+					writer.add(HUB, WORKS, root);
+				}
 				publishBase();
-				pin();
-				read(pinned, false, -1, 0);
+				if ("folded".equals(stage) || "foldSubmitted".equals(stage)) {
+					AdjacencyEngagementTestAccess.eagerFolding(store, false);
+				}
 			} catch (Exception | Error failure) {
 				LmdbTestUtil.cleanup(failure, this);
 				throw failure;
+			}
+		}
+
+		private void verifyEdge(SailRepositoryConnection reader, boolean expected) {
+			require(reader.hasStatement(subject, predicate, EXTRA, false) == expected, "Wrong edit visibility");
+		}
+
+		private void prepareStage() {
+			switch (stage) {
+			case "immediate" -> {
+			}
+			case "released" -> {
+				pinned.close();
+				pinned = null;
+			}
+			case "applied" -> AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			case "folded" -> {
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				AdjacencyEngagementTestAccess.foldHead(store);
+			}
+			case "foldSubmitted" -> {
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				AdjacencyEngagementTestAccess.submitFoldWithPublicationPaused(store);
+			}
+			default -> throw new IllegalArgumentException(stage);
 			}
 		}
 
@@ -557,7 +635,18 @@ public class AdjacencyAddressingBenchmark {
 		@TearDown(Level.Iteration)
 		public void finish() throws Exception {
 			try (Fixture ignored = this) {
-				read(pinned, false, -1, 0);
+				for (int i = 0; i < committed; i++) {
+					ColdWork b = before[i];
+					ColdWork a = after[i];
+					// Publication may race the traversal. These are observed endpoints and engagement deltas,
+					// not proof of the route for each individual row. Kernel counters are process-wide.
+					System.out.printf("cold trial=%d revision=%d applied=%d->%d base=%d->%d hits=%d fallbacks=%d "
+							+ "kernelViews=%d decodedViews=%d decodedRepairPairs=%d rewrittenLeaves=%d "
+							+ "compactionBytes=%d%n", i, a.revision(), b.applied(), a.applied(), b.base(), a.base(),
+							a.hits() - b.hits(), a.fallbacks() - b.fallbacks(), a.kernelViews() - b.kernelViews(),
+							a.decodedViews() - b.decodedViews(), a.decodedPairs() - b.decodedPairs(),
+							a.rewrittenLeaves() - b.rewrittenLeaves(), a.compactionBytes() - b.compactionBytes());
+				}
 				report("commit", commit);
 				report("commit return to first", sinceCommit);
 				report("traversal to first", first);
@@ -575,23 +664,48 @@ public class AdjacencyAddressingBenchmark {
 	public int coldTraversalAfterCommit(Cold state) throws Exception {
 		try (var reader = state.repository.getConnection()) {
 			for (int i = 0; i < state.trials; i++) {
-				boolean add = (i & 1) == 0;
+				boolean fresh = "new".equals(state.edit);
+				boolean add = fresh || (i & 1) == 0;
+				if (fresh) {
+					state.subject = iri("new" + i);
+				}
+				state.pin();
+				state.read(state.pinned, !add && state.changesBag, -1, 0);
+				state.verifyEdge(state.pinned, !add);
 				state.writer.begin(IsolationLevels.READ_COMMITTED);
 				if (add) {
-					state.writer.add(middle(0), WORKS, EXTRA);
+					state.writer.add(state.subject, state.predicate, EXTRA);
 				} else {
-					state.writer.remove(middle(0), WORKS, EXTRA);
+					state.writer.remove(state.subject, state.predicate, EXTRA);
 				}
+				ColdWork prior = state.before[i] = AdjacencyEngagementTestAccess.coldWork(state.store);
 				long before = System.nanoTime();
 				state.writer.commit();
 				long committed = System.nanoTime();
-				if ("applied".equals(state.stage)) {
-					state.awaitApplied();
+				try {
+					state.prepareStage();
+					state.read(reader, add && state.changesBag, i, committed);
+					ColdWork observed = state.after[i] = AdjacencyEngagementTestAccess.coldWork(state.store);
+					require(observed.revision() == prior.revision() + 1, "Expected one committed revision");
+					require(observed.builds() == prior.builds(), "Unexpected adjacency rebuild");
+					if ("folded".equals(state.stage)) {
+						require(observed.base() == observed.revision(), "Fold did not publish the edit");
+					}
+					state.commit[i] = committed - before;
+					state.read(reader, add && state.changesBag, i, 0);
+				} finally {
+					if ("foldSubmitted".equals(state.stage)) {
+						AdjacencyEngagementTestAccess.resumeAndAwaitIdle(state.store);
+					}
 				}
-				state.read(reader, add, i, committed);
-				state.commit[i] = committed - before;
+				state.verifyEdge(reader, add);
+				if (state.pinned != null) {
+					state.read(state.pinned, !add && state.changesBag, -1, 0);
+					state.verifyEdge(state.pinned, !add);
+					state.pinned.close();
+					state.pinned = null;
+				}
 				state.committed++;
-				state.read(reader, add, i, 0);
 			}
 		}
 		return state.committed;

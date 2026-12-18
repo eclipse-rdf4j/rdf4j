@@ -72,22 +72,41 @@ class AdjacencyAddressingBenchmarkTest {
 
 	@Test
 	void coldReadAndWarmReadSeeEveryRealChange() throws Exception {
-		for (String stage : new String[] { "immediate", "applied" }) {
-			Cold cold = new Cold();
-			cold.trials = 3;
-			cold.fanout = 4;
-			cold.stage = stage;
-			cold.setup();
-			try (AutoCloseable cleanup = cold::finish) {
-				assertThat(benchmark.coldTraversalAfterCommit(cold)).isEqualTo(3);
-				assertThat(cold.reads).isEqualTo(7);
-				for (int i = 0; i < cold.trials; i++) {
-					assertThat(cold.first[i]).isPositive().isLessThanOrEqualTo(cold.drain[i]);
-					assertThat(cold.sinceCommit[i]).isGreaterThanOrEqualTo(cold.first[i]);
-					assertThat(cold.warm[i]).isPositive();
+		for (String stage : new String[] { "immediate", "applied", "foldSubmitted", "folded", "released" }) {
+			verifyCold(stage, "queried");
+		}
+		for (String edit : new String[] { "unrelated", "adjacent", "far", "shared", "hub", "new" }) {
+			verifyCold("immediate", edit);
+		}
+	}
+
+	private void verifyCold(String stage, String edit) throws Exception {
+		Cold cold = new Cold();
+		cold.trials = 3;
+		cold.fanout = 4;
+		cold.padding = 32;
+		cold.stage = stage;
+		cold.edit = edit;
+		cold.setup();
+		try (AutoCloseable cleanup = cold::finish) {
+			assertThat(benchmark.coldTraversalAfterCommit(cold)).isEqualTo(3);
+			assertThat(cold.reads).isEqualTo(("released".equals(stage) ? 3 : 4) * cold.trials);
+			assertThat(cold.pinned).isNull();
+			for (int i = 0; i < cold.trials; i++) {
+				assertThat(cold.first[i]).isPositive().isLessThanOrEqualTo(cold.drain[i]);
+				assertThat(cold.sinceCommit[i]).isGreaterThanOrEqualTo(cold.first[i]);
+				assertThat(cold.warm[i]).isPositive();
+				var observed = cold.after[i];
+				assertThat(observed.revision()).isEqualTo(cold.before[0].revision() + i + 1);
+				if ("applied".equals(stage) || "folded".equals(stage) || "foldSubmitted".equals(stage)) {
+					assertThat(observed.applied()).isEqualTo(observed.revision());
+				}
+				if ("folded".equals(stage)) {
+					assertThat(observed.base()).isEqualTo(observed.revision());
+				} else if ("foldSubmitted".equals(stage)) {
+					assertThat(observed.base()).isLessThan(observed.revision());
 				}
 			}
-			assertThat(cold.reads).isEqualTo(8);
 		}
 	}
 }

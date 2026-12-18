@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 
@@ -31,6 +32,50 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 public final class AdjacencyEngagementTestAccess {
 
 	private AdjacencyEngagementTestAccess() {
+	}
+
+	/** Store counters and publication watermarks only. This never opens a reader or acquires an adjacency view. */
+	public record ColdWork(long revision, long applied, long base, long hits, long fallbacks, long builds,
+			long decodedPairs, long rewrittenLeaves, long compactionBytes, long kernelViews, long decodedViews) {
+	}
+
+	public static ColdWork coldWork(LmdbStore store) {
+		var metrics = adjacency(store).snapshotMetrics();
+		long fallbacks = 0;
+		for (FallbackReason reason : FallbackReason.values()) {
+			fallbacks += metrics.fallbacks(reason);
+		}
+		return new ColdWork(metrics.currentDataRevision, metrics.appliedRevision, metrics.baseRevision,
+				metrics.lookupHits, fallbacks, metrics.buildsStarted, metrics.decodedRepairPairs,
+				metrics.rewrittenLeaves, metrics.compactionBytesWritten, kernelViewsServed(),
+				decodedKernelViewsServed());
+	}
+
+	/** Wait on publication alone, without probing readiness through a query. */
+	public static void awaitAppliedHead(LmdbStore store) {
+		if (!adjacency(store).awaitHeadAppliedForTest(120, TimeUnit.SECONDS)) {
+			throw new IllegalStateException("Commit did not reach the adjacency applier");
+		}
+	}
+
+	public static void foldHead(LmdbStore store) {
+		adjacency(store).consolidateNowForTest();
+	}
+
+	/** Hold publication after fold submission. The worker may finish before the read starts. */
+	public static void submitFoldWithPublicationPaused(LmdbStore store) {
+		var direct = adjacency(store);
+		direct.pauseApplierForTest(true);
+		direct.requestFoldForTest();
+		ApplierStepping.stepUntil(direct, direct::compactionInFlightForTest, "fold submitted");
+	}
+
+	public static void resumeAndAwaitIdle(LmdbStore store) {
+		var direct = adjacency(store);
+		direct.pauseApplierForTest(false);
+		if (!direct.awaitApplierIdleForTest(120, TimeUnit.SECONDS)) {
+			throw new IllegalStateException("Pending fold did not finish");
+		}
 	}
 
 	/** Measurements for a pinned, fully applied hub benchmark revision. Worker timers are cumulative. */
