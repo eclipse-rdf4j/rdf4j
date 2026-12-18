@@ -34,9 +34,18 @@ final class CsfShard {
 	static final long MODELED_JAVA_BYTES = 192;
 
 	private static final int MAGIC = 0x53435346; // SCSF
-	private static final int VERSION = 4;
-	// The fixed prefix through FIRST_NEIGHBOR is transposed, followed by extrema and six kind columns.
-	private static final int MIN_VALUE = CompactCsfPageFormat.FIRST_NEIGHBOR_AT + Long.BYTES;
+	private static final int VERSION = 5;
+	// Cumulative column widths. Flags, counts and common context share the decoder offsets.
+	// The first root is already in the routing entry. Keep physical sizes here for sizing folds.
+	private static final int PAGE_CAPACITY = 24;
+	private static final int PAGE_USED = 28;
+	static final int MIN_ROW_DEGREE = 32;
+	static final int MAX_ROW_DEGREE = 36;
+	static final int LAST_ROW = 40;
+	static final int MIN_NEIGHBOR = 48;
+	static final int MAX_NEIGHBOR = 56;
+	static final int FIRST_NEIGHBOR = 64;
+	private static final int MIN_VALUE = 72;
 	private static final int MAX_VALUE = MIN_VALUE + Long.BYTES;
 	private static final int KIND_COUNTS = MAX_VALUE + Long.BYTES;
 	private static final int SUMMARY_BYTES = KIND_COUNTS + 6 * Integer.BYTES;
@@ -102,11 +111,6 @@ final class CsfShard {
 		this.retainedPhysicalBytes = retainedPhysicalBytes;
 		this.reservation = Objects.requireNonNull(reservation, "reservation");
 		this.summaries = address + summaryOffset(pageCount);
-		for (int i = 0; i < pageCount; i++) {
-			long source = pageAddress(i);
-			CompactCsfPageReader.validatePage(source);
-			writeSummary(i, source);
-		}
 		if (integerRowFencesCoverPages()) {
 			UnsafeAccess.putIntLE(address + INTEGER_ROWS_AT, 1);
 		}
@@ -235,6 +239,7 @@ final class CsfShard {
 			writeHeader(address, metrics.pageCount, metrics.rowCount, metrics.quadCount, metrics.firstRow,
 					metrics.lastRow);
 
+			Columns columns = new Columns(address, metrics.pageCount);
 			long outputPageBytes = 0;
 			long rowOrdinal = 0;
 			long quadOrdinal = 0;
@@ -243,9 +248,9 @@ final class CsfShard {
 				long source = spec.shared() ? spec.source.validatedPageAddress(spec.sourcePage) : 0;
 				CompactCsfPageEncoder.PageImage image = spec.image;
 				int capacity = image != null ? image.capacity()
-						: UnsafeAccess.getIntLE(source + CompactCsfPageFormat.CAPACITY_AT);
+						: spec.source.summaryInt(spec.sourcePage, PAGE_CAPACITY);
 				int used = image != null ? image.usedBytes()
-						: UnsafeAccess.getIntLE(source + CompactCsfPageFormat.USED_AT);
+						: spec.source.summaryInt(spec.sourcePage, PAGE_USED);
 				int uniqueRows = image != null ? (image.continuation() ? 0 : image.rowCount())
 						: spec.source.pageUniqueRows(spec.sourcePage);
 				long pageAddress;
@@ -260,6 +265,14 @@ final class CsfShard {
 				} else {
 					pageAddress = source;
 				}
+				if (image != null) {
+					columns.publish(i - from, pageAddress, image.firstRow(), image.summary(), 0);
+				} else {
+					if (flatten) {
+						CompactCsfPageReader.validatePage(pageAddress);
+					}
+					columns.copy(i - from, spec.source, spec.sourcePage);
+				}
 				long entry = address + HEADER_BYTES + (long) (i - from) * ENTRY_BYTES;
 				UnsafeAccess.putLongLE(entry + PAGE_ADDRESS_AT, pageAddress);
 				UnsafeAccess.putLongLE(entry + FIRST_ROW_AT,
@@ -268,7 +281,7 @@ final class CsfShard {
 				UnsafeAccess.putIntLE(entry + UNIQUE_ROWS_AT, uniqueRows);
 				UnsafeAccess.putIntLE(entry + FIRST_QUAD_ORDINAL_AT, (int) quadOrdinal);
 				quadOrdinal = Math.addExact(quadOrdinal, image != null ? image.quadCount()
-						: UnsafeAccess.getIntLE(source + CompactCsfPageFormat.QUAD_COUNT_AT));
+						: spec.source.summaryInt(spec.sourcePage, CompactCsfPageFormat.QUAD_COUNT_AT));
 				rowOrdinal = Math.addExact(rowOrdinal, uniqueRows);
 			}
 			if (outputPageBytes != metrics.ownedPageCapacityBytes || rowOrdinal != metrics.rowCount
@@ -374,7 +387,7 @@ final class CsfShard {
 
 	long pageLastRow(int localPage) {
 		checkPage(localPage);
-		return summaryLong(localPage, CompactCsfPageFormat.LAST_ROW_AT);
+		return summaryLong(localPage, LAST_ROW);
 	}
 
 	int findRow(int localPage, long row) {
@@ -413,27 +426,72 @@ final class CsfShard {
 		return total;
 	}
 
-	// Columns belong to the same immutable allocation as the directory. Offsets denote cumulative
-	// column widths. Only validated pages may supply metadata that lets a query omit a payload read.
-	private void writeSummary(int page, long source) {
-		int flags = UnsafeAccess.getUnsignedShortLE(source + CompactCsfPageFormat.FLAGS_AT);
-		UnsafeAccess.putIntLE(intColumn(page, 0), flags);
-		for (int field = CompactCsfPageFormat.ROW_COUNT_AT; field <= CompactCsfPageFormat.MAX_ROW_DEGREE_AT; field += Integer.BYTES) {
-			UnsafeAccess.putIntLE(intColumn(page, field), UnsafeAccess.getIntLE(source + field));
+	/** Transpose temporary build statistics once, directly into the final shard allocation. */
+	private static final class Columns {
+		private final long start;
+		private final int pages;
+
+		Columns(long address, int pages) {
+			this.start = address + summaryOffset(pages);
+			this.pages = pages;
 		}
-		for (int field = CompactCsfPageFormat.FIRST_ROW_AT; field <= CompactCsfPageFormat.FIRST_NEIGHBOR_AT; field += Long.BYTES) {
-			UnsafeAccess.putLongLE(longColumn(page, field), UnsafeAccess.getLongLE(source + field));
+
+		private void putInt(int page, int field, int value) {
+			UnsafeAccess.putIntLE(start + (long) field * pages + (long) page * Integer.BYTES, value);
 		}
-		if ((flags & CompactCsfPageFormat.EXTREMA) != 0) {
-			UnsafeAccess.putLongLE(longColumn(page, MIN_VALUE),
-					UnsafeAccess.getLongLE(source + CompactCsfPageFormat.MIN_VALUE_ID_AT));
-			UnsafeAccess.putLongLE(longColumn(page, MAX_VALUE),
-					UnsafeAccess.getLongLE(source + CompactCsfPageFormat.MAX_VALUE_ID_AT));
+
+		private void putLong(int page, int field, long value) {
+			UnsafeAccess.putLongLE(start + (long) field * pages + (long) page * Long.BYTES, value);
 		}
-		for (int i = 0; i < 6; i++) {
-			int kind = ValueIds.TERM_KIND_IRI + i % 3;
-			UnsafeAccess.putIntLE(intColumn(page, KIND_COUNTS + i * Integer.BYTES),
-					Math.toIntExact(CompactCsfPageStatistics.kindQuads(source, i < 3, kind)));
+
+		void publish(int page, long source, long first, byte[] stats, int offset) {
+			CompactCsfPageReader.validatePage(source);
+			int flags = UnsafeAccess.getUnsignedShortLE(source + CompactCsfPageFormat.FLAGS_AT);
+			int rows = UnsafeAccess.getIntLE(source + CompactCsfPageFormat.ROW_COUNT_AT);
+			int quads = UnsafeAccess.getIntLE(source + CompactCsfPageFormat.QUAD_COUNT_AT);
+			CompactCsfPageStatistics.validate(stats, offset, flags, rows, quads);
+			if (first != LeBytes.getLong(stats, offset + CompactCsfPageStatistics.FIRST_ROW_AT)) {
+				throw new IllegalStateException("CSF page fence differs from its summary");
+			}
+			putInt(page, 0, flags);
+			putInt(page, CompactCsfPageFormat.ROW_COUNT_AT, rows);
+			putInt(page, CompactCsfPageFormat.FIBER_COUNT_AT,
+					UnsafeAccess.getIntLE(source + CompactCsfPageFormat.FIBER_COUNT_AT));
+			putInt(page, CompactCsfPageFormat.QUAD_COUNT_AT, quads);
+			putLong(page, CompactCsfPageFormat.COMMON_CONTEXT_AT,
+					UnsafeAccess.getLongLE(source + CompactCsfPageFormat.COMMON_CONTEXT_AT));
+			putInt(page, PAGE_CAPACITY, UnsafeAccess.getIntLE(source + CompactCsfPageFormat.CAPACITY_AT));
+			putInt(page, PAGE_USED, UnsafeAccess.getIntLE(source + CompactCsfPageFormat.USED_AT));
+			putInt(page, MIN_ROW_DEGREE, LeBytes.getInt(stats, offset + CompactCsfPageStatistics.MIN_ROW_DEGREE_AT));
+			putInt(page, MAX_ROW_DEGREE, LeBytes.getInt(stats, offset + CompactCsfPageStatistics.MAX_ROW_DEGREE_AT));
+			// The six staging longs from last root through maximum value keep their relative order.
+			for (int field = LAST_ROW; field <= MAX_VALUE; field += Long.BYTES) {
+				putLong(page, field,
+						LeBytes.getLong(stats, offset + CompactCsfPageStatistics.LAST_ROW_AT + field - LAST_ROW));
+			}
+			for (int field = KIND_COUNTS; field < SUMMARY_BYTES; field += Integer.BYTES) {
+				putInt(page, field,
+						LeBytes.getInt(stats, offset + CompactCsfPageStatistics.KIND_COUNTS_AT + field - KIND_COUNTS));
+			}
+		}
+
+		// A retained immutable image was validated before its first publication. Relocation
+		// changes directory ordinals only, and does not require reading the retained payload.
+		void copy(int page, CsfShard source, int previous) {
+			for (int field = 0; field < CompactCsfPageFormat.COMMON_CONTEXT_AT; field += Integer.BYTES) {
+				putInt(page, field, source.summaryInt(previous, field));
+			}
+			putLong(page, CompactCsfPageFormat.COMMON_CONTEXT_AT,
+					source.summaryLong(previous, CompactCsfPageFormat.COMMON_CONTEXT_AT));
+			for (int field = PAGE_CAPACITY; field < LAST_ROW; field += Integer.BYTES) {
+				putInt(page, field, source.summaryInt(previous, field));
+			}
+			for (int field = LAST_ROW; field < KIND_COUNTS; field += Long.BYTES) {
+				putLong(page, field, source.summaryLong(previous, field));
+			}
+			for (int field = KIND_COUNTS; field < SUMMARY_BYTES; field += Integer.BYTES) {
+				putInt(page, field, source.summaryInt(previous, field));
+			}
 		}
 	}
 
@@ -538,16 +596,16 @@ final class CsfShard {
 			long source = spec.shared() ? spec.source.validatedPageAddress(spec.sourcePage) : 0;
 			CompactCsfPageEncoder.PageImage image = spec.image;
 			int pageCapacity = image != null ? image.capacity()
-					: UnsafeAccess.getIntLE(source + CompactCsfPageFormat.CAPACITY_AT);
+					: spec.source.summaryInt(spec.sourcePage, PAGE_CAPACITY);
 			int pageUsed = image != null ? image.usedBytes()
-					: UnsafeAccess.getIntLE(source + CompactCsfPageFormat.USED_AT);
+					: spec.source.summaryInt(spec.sourcePage, PAGE_USED);
 			long pageFirst = image != null ? image.firstRow() : spec.source.pageFirstRow(spec.sourcePage);
 			long pageLast = image != null ? image.lastRow()
-					: UnsafeAccess.getLongLE(source + CompactCsfPageFormat.LAST_ROW_AT);
+					: spec.source.pageLastRow(spec.sourcePage);
 			int uniqueRows = image != null ? (image.continuation() ? 0 : image.rowCount())
 					: spec.source.pageUniqueRows(spec.sourcePage);
 			int pageQuads = image != null ? image.quadCount()
-					: UnsafeAccess.getIntLE(source + CompactCsfPageFormat.QUAD_COUNT_AT);
+					: spec.source.summaryInt(spec.sourcePage, CompactCsfPageFormat.QUAD_COUNT_AT);
 			if (i == from) {
 				firstRow = pageFirst;
 			}
@@ -765,6 +823,7 @@ final class CsfShard {
 		private final ImmutablePagedQuadCsfIndex.MemoryReservation reservation;
 		private final long address;
 		private final long pageArea;
+		private final Columns columns;
 		private int emittedPages;
 		private long emittedCapacity;
 		private long emittedUsed;
@@ -790,6 +849,7 @@ final class CsfShard {
 			}
 			this.address = allocated;
 			this.pageArea = pageAreaOffset(plan.pageCount);
+			this.columns = new Columns(address, plan.pageCount);
 		}
 
 		void emit(CompactCsfPageEncoder.PageImage image, long firstRowOrdinal, int uniqueRows) {
@@ -797,19 +857,21 @@ final class CsfShard {
 			byte[] bytes = image.bytes();
 			UnsafeAccess.copyFromArray(bytes, 0, pageAddress, bytes.length);
 			commitPage(image.firstRow(), image.capacity(), image.usedBytes(), image.quadCount(), firstRowOrdinal,
-					uniqueRows, image.continuation());
+					uniqueRows, image.continuation(), image.summary(), 0);
 		}
 
 		/** Copies an already encoded staging page without re-reading its source rows or planning its vectors again. */
-		void copyEncodedPage(long source, long fingerprint, long firstRowOrdinal, int uniqueRows) {
+		void copyEncodedPage(long source, long fingerprint, long firstRowOrdinal, int uniqueRows,
+				byte[] stats, int offset) {
 			int capacity = UnsafeAccess.getIntLE(source + CompactCsfPageFormat.CAPACITY_AT);
 			int used = UnsafeAccess.getIntLE(source + CompactCsfPageFormat.USED_AT);
 			long target = reservePage(capacity, fingerprint);
 			UnsafeAccess.copyMemory(source, target, used);
-			commitPage(UnsafeAccess.getLongLE(source + CompactCsfPageFormat.FIRST_ROW_AT), capacity, used,
+			commitPage(LeBytes.getLong(stats, offset + CompactCsfPageStatistics.FIRST_ROW_AT), capacity, used,
 					UnsafeAccess.getIntLE(source + CompactCsfPageFormat.QUAD_COUNT_AT), firstRowOrdinal, uniqueRows,
 					(UnsafeAccess.getUnsignedShortLE(source + CompactCsfPageFormat.FLAGS_AT)
-							& CompactCsfPageFormat.FLAG_CONTINUATION) != 0);
+							& CompactCsfPageFormat.FLAG_CONTINUATION) != 0,
+					stats, offset);
 		}
 
 		long reserve(CompactCsfPageEncoder.Layout layout) {
@@ -818,7 +880,7 @@ final class CsfShard {
 
 		void commit(CompactCsfPageEncoder.Layout layout, long firstRowOrdinal, int uniqueRows) {
 			commitPage(layout.firstRow, layout.capacity, layout.usedBytes, layout.quadCount, firstRowOrdinal,
-					uniqueRows, (layout.flags & CompactCsfPageFormat.FLAG_CONTINUATION) != 0);
+					uniqueRows, (layout.flags & CompactCsfPageFormat.FLAG_CONTINUATION) != 0, layout.summary, 0);
 		}
 
 		private long reservePage(int capacity, long fingerprint) {
@@ -840,7 +902,7 @@ final class CsfShard {
 		}
 
 		private void commitPage(long firstRow, int capacity, int usedBytes, int quadCount, long firstRowOrdinal,
-				int uniqueRows, boolean continuation) {
+				int uniqueRows, boolean continuation, byte[] stats, int offset) {
 			if (!pageReserved) {
 				throw mismatch("page was not reserved before commit");
 			}
@@ -848,6 +910,7 @@ final class CsfShard {
 				throw mismatch("continuation start changed after sizing");
 			}
 			long pageAddress = address + Math.addExact(pageArea, emittedCapacity);
+			columns.publish(emittedPages, pageAddress, firstRow, stats, offset);
 			long entry = address + HEADER_BYTES + (long) emittedPages * ENTRY_BYTES;
 			UnsafeAccess.putLongLE(entry + PAGE_ADDRESS_AT, pageAddress);
 			UnsafeAccess.putLongLE(entry + FIRST_ROW_AT, firstRow);

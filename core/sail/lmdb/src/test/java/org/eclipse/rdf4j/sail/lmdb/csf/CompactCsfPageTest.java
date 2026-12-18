@@ -50,10 +50,10 @@ class CompactCsfPageTest {
 	}
 
 	@Test
-	void compactHeaderFitsTwoCacheLines() {
-		assertThat(CompactCsfPageFormat.HEADER_BYTES).isEqualTo(128);
+	void decoderHeaderFitsOneCacheLine() {
+		assertThat(CompactCsfPageFormat.HEADER_BYTES).isEqualTo(64);
 		byte[] page = encodeRows(1).bytes();
-		assertThat(LeBytes.getUnsignedShort(page, CompactCsfPageFormat.ROW_IDS_OFFSET_AT) & ~7).isEqualTo(128);
+		assertThat(LeBytes.getUnsignedShort(page, CompactCsfPageFormat.ROW_IDS_OFFSET_AT) & ~7).isEqualTo(64);
 		assertThat(page.length).isLessThanOrEqualTo(256);
 	}
 
@@ -66,18 +66,28 @@ class CompactCsfPageTest {
 				new long[] { 0, 1 }, 1, 2);
 		data.appendRow(id(ValueIds.T_BNODE, 2), new long[] { low }, new int[] { 0 }, new int[] { 1 },
 				new long[] { 0 }, 1, 1);
-		byte[] page = new CompactCsfPageEncoder().tryEncode(data, false, 1).bytes();
-		assertThat(LeBytes.getLong(page, 128)).isEqualTo(low);
-		assertThat(LeBytes.getLong(page, 136)).isEqualTo(high);
-		assertThat(LeBytes.getInt(page, 144)).isEqualTo(2);
-		assertThat(LeBytes.getInt(page, 152)).isOne();
-		assertThat(LeBytes.getUnsignedShort(page, CompactCsfPageFormat.ROW_IDS_OFFSET_AT) & ~7).isEqualTo(160);
-		LeBytes.putInt(page, 152, 2);
-		assertMalformed(page);
+		var image = new CompactCsfPageEncoder().tryEncode(data, false, 1);
+		byte[] summary = image.summary();
+		assertThat(summary).hasSize(88);
+		assertThat(LeBytes.getLong(summary, 40)).isEqualTo(low);
+		assertThat(LeBytes.getLong(summary, 48)).isEqualTo(high);
+		assertThat(LeBytes.getInt(summary, 64)).isEqualTo(2);
+		assertThat(LeBytes.getInt(summary, 72)).isOne();
+		assertThat(LeBytes.getInt(summary, 80)).as("uniform literal neighbor quads").isEqualTo(3);
+		assertThat(LeBytes.getUnsignedShort(image.bytes(), 48) & ~7).isEqualTo(64);
+		int flags = LeBytes.getUnsignedShort(image.bytes(), CompactCsfPageFormat.FLAGS_AT);
+		CompactCsfPageStatistics.validate(summary, 0, flags, 2, 3);
+		LeBytes.putInt(summary, 72, 2);
+		assertThatThrownBy(() -> CompactCsfPageStatistics.validate(summary, 0, flags, 2, 3))
+				.isInstanceOf(IllegalStateException.class);
+		LeBytes.putInt(summary, 72, 1);
+		LeBytes.putLong(summary, 48, 0);
+		assertThatThrownBy(() -> CompactCsfPageStatistics.validate(summary, 0, flags, 2, 3))
+				.isInstanceOf(IllegalStateException.class);
 	}
 
 	@Test
-	void extendedHeaderTracksInteriorNeighborExtremaAndWeightedKinds() {
+	void summaryTracksInteriorNeighborExtremaAndWeightedKinds() {
 		CsfPageData data = new CsfPageData();
 		long minimum = id(ValueIds.T_URI, 1);
 		long maximum = id(ValueIds.T_BNODE, 99);
@@ -88,13 +98,45 @@ class CompactCsfPageTest {
 		data.appendRow(id(ValueIds.T_URI, 3), new long[] { id(ValueIds.T_URI, 6) }, new int[] { 0 },
 				new int[] { 1 }, new long[] { 0 }, 1, 1);
 
-		byte[] image = new CompactCsfPageEncoder().tryEncode(data, false, 23).bytes();
-		assertThat(LeBytes.getLong(image, 40)).as("minimum neighbor ID").isEqualTo(minimum);
-		assertThat(LeBytes.getLong(image, 48)).as("maximum neighbor ID").isEqualTo(maximum);
-		assertThat(LeBytes.getInt(image, 16)).as("minimum degree").isEqualTo(1);
-		assertThat(LeBytes.getInt(image, 20)).as("maximum degree").isEqualTo(3);
-		assertThat(LeBytes.getInt(image, 136)).as("blank node root quads").isEqualTo(3);
-		assertThat(LeBytes.getInt(image, 148)).as("blank node neighbor quads").isEqualTo(2);
+		byte[] summary = new CompactCsfPageEncoder().tryEncode(data, false, 23).summary();
+		assertThat(LeBytes.getLong(summary, 16)).as("minimum neighbor ID").isEqualTo(minimum);
+		assertThat(LeBytes.getLong(summary, 24)).as("maximum neighbor ID").isEqualTo(maximum);
+		assertThat(LeBytes.getLong(summary, 32)).as("first neighbor ID").isEqualTo(id(ValueIds.T_LITERAL, 5));
+		assertThat(LeBytes.getInt(summary, 56)).as("minimum degree").isEqualTo(1);
+		assertThat(LeBytes.getInt(summary, 60)).as("maximum degree").isEqualTo(3);
+		assertThat(LeBytes.getInt(summary, 72)).as("blank node root quads").isEqualTo(3);
+		assertThat(LeBytes.getInt(summary, 84)).as("blank node neighbor quads").isEqualTo(2);
+	}
+
+	@Test
+	void divisibleQuadCountDoesNotCertifyUniformDegree() {
+		CsfPageData data = new CsfPageData();
+		data.appendRow(id(1, 1), new long[] { id(1, 11) }, new int[] { 0 }, new int[] { 1 },
+				new long[] { 0 }, 1, 1);
+		data.appendRow(id(1, 2), new long[] { id(1, 12) }, new int[] { 0 }, new int[] { 3 },
+				new long[] { 0, 1, 2 }, 1, 3);
+		var image = new CompactCsfPageEncoder().tryEncode(data, false, 0);
+		int flags = LeBytes.getUnsignedShort(image.bytes(), CompactCsfPageFormat.FLAGS_AT);
+		assertThat(flags & CompactCsfPageFormat.FLAG_UNIFORM_DEGREE).isZero();
+		assertThat(LeBytes.getInt(image.summary(), 64)).isEqualTo(4);
+		assertThat(LeBytes.getInt(image.summary(), 76)).isEqualTo(4);
+		CompactCsfPageStatistics.validate(image.summary(), 0, flags, 2, 4);
+		assertThatThrownBy(() -> CompactCsfPageStatistics.validate(image.summary(), 0,
+				flags | CompactCsfPageFormat.FLAG_UNIFORM_DEGREE, 2, 4)).isInstanceOf(IllegalStateException.class);
+	}
+
+	@Test
+	void continuationSummaryRequiresMatchingRowEndpointsAtItsStagingOffset() {
+		var image = encodeRows(1);
+		byte[] summaries = new byte[2 * CompactCsfPageStatistics.BYTES];
+		int offset = CompactCsfPageStatistics.BYTES;
+		System.arraycopy(image.summary(), 0, summaries, offset, offset);
+		int flags = LeBytes.getUnsignedShort(image.bytes(), CompactCsfPageFormat.FLAGS_AT)
+				| CompactCsfPageFormat.FLAG_CONTINUATION;
+		CompactCsfPageStatistics.validate(summaries, offset, flags, 1, 1);
+		LeBytes.putLong(summaries, offset + CompactCsfPageStatistics.LAST_ROW_AT, image.firstRow() + 1);
+		assertThatThrownBy(() -> CompactCsfPageStatistics.validate(summaries, offset, flags, 1, 1))
+				.isInstanceOf(IllegalStateException.class);
 	}
 
 	@Test
@@ -175,10 +217,11 @@ class CompactCsfPageTest {
 	void fixedHeaderOmitsRedundantColumnsAndUsesCapacityClasses() {
 		CompactCsfPageEncoder.PageImage image = encodeRows(1);
 
-		assertThat(CompactCsfPageFormat.HEADER_BYTES).isEqualTo(128);
+		assertThat(CompactCsfPageFormat.HEADER_BYTES).isEqualTo(64);
 		assertThat(image.capacity()).isBetween(256, 64 * 1024);
 		assertThat(image.capacity() % 256).isZero();
 		int flags = LeBytes.getUnsignedShort(image.bytes(), CompactCsfPageFormat.FLAGS_AT);
+		assertThat(flags & CompactCsfPageFormat.FLAG_UNIFORM_DEGREE).isNotZero();
 		assertThat(flags & CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE).isNotZero();
 		assertThat(flags & CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR).isNotZero();
 		assertThat(flags & CompactCsfPageFormat.FLAG_CONTEXT_COUNT_ONE).isNotZero();
@@ -286,7 +329,7 @@ class CompactCsfPageTest {
 	}
 
 	@Test
-	void directNativeEncodingMatchesTheHeapOracle() throws Exception {
+	void directNativeEncodingMatchesTheHeapOracle() {
 		CsfPageData data = new CsfPageData();
 		data.appendRow(id(1, 1), new long[] { id(36, 10), id(1, 20) }, new int[] { 0, 1 },
 				new int[] { 1, 3 }, new long[] { id(2, 100), id(2, 200), id(2, 201), id(2, 202) }, 2, 4);
@@ -294,21 +337,19 @@ class CompactCsfPageTest {
 				new long[] { id(2, 300), id(2, 301) }, 1, 2);
 
 		CompactCsfPageEncoder encoder = new CompactCsfPageEncoder();
-		CompactCsfPageEncoder.PageImage oracle = encoder.tryEncode(data, true, 17);
-		Class<?> layoutType = Class.forName(CompactCsfPageEncoder.class.getName() + "$Layout");
-		Object layout = layoutType.getDeclaredConstructor().newInstance();
-		assertThat(CompactCsfPageEncoder.class
-				.getDeclaredMethod("tryMeasure", CsfPageData.class, boolean.class, int.class, layoutType)
-				.invoke(encoder, data, true, 17, layout)).isEqualTo(true);
-
+		CompactCsfPageEncoder.PageImage oracle = encoder.tryEncode(data, false, 17);
+		var layout = new CompactCsfPageEncoder.Layout();
+		assertThat(encoder.tryMeasure(data, false, 17, layout)).isTrue();
 		long address = UnsafeAccess.allocateZeroed(oracle.capacity() + PackedLongVector.READ_TAIL_PADDING);
 		try {
-			CompactCsfPageEncoder.class
-					.getDeclaredMethod("writeNative", CsfPageData.class, layoutType, long.class)
-					.invoke(encoder, data, layout, address);
+			encoder.writeNative(data, layout, address);
 			byte[] actual = new byte[oracle.usedBytes()];
 			UnsafeAccess.copyToArray(address, actual, 0, actual.length);
 			assertThat(actual).containsExactly(oracle.bytes());
+			assertThat(layout.summary).isNotSameAs(oracle.summary()).containsExactly(oracle.summary());
+			CompactCsfPageStatistics.validate(layout.summary, 0,
+					LeBytes.getUnsignedShort(actual, CompactCsfPageFormat.FLAGS_AT), oracle.rowCount(),
+					oracle.quadCount());
 		} finally {
 			UnsafeAccess.free(address);
 		}
@@ -506,6 +547,14 @@ class CompactCsfPageTest {
 	void malformedCapacityFlagsSectionOverlapAndVectorDirectoryFailClosed() {
 		CompactCsfPageEncoder.PageImage image = encodeRows(2);
 
+		byte[] oldVersion = image.bytes().clone();
+		LeBytes.putShort(oldVersion, CompactCsfPageFormat.VERSION_AT, 7);
+		assertMalformed(oldVersion);
+
+		byte[] oldHash = image.bytes().clone();
+		LeBytes.putInt(oldHash, CompactCsfPageFormat.FORMAT_HASH_AT, 0x74d29f86);
+		assertMalformed(oldHash);
+
 		byte[] badCapacity = image.bytes().clone();
 		LeBytes.putInt(badCapacity, CompactCsfPageFormat.CAPACITY_AT, 300);
 		assertMalformed(badCapacity);
@@ -519,10 +568,10 @@ class CompactCsfPageTest {
 		badPadding[CompactCsfPageFormat.ROW_IDS_OFFSET_AT] ^= 1;
 		assertMalformed(badPadding);
 
-		byte[] badExtension = image.bytes().clone();
-		LeBytes.putShort(badExtension, CompactCsfPageFormat.FLAGS_AT,
-				flags & ~CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND);
-		assertMalformed(badExtension);
+		byte[] badSummary = image.summary().clone();
+		LeBytes.putInt(badSummary, CompactCsfPageStatistics.KIND_COUNTS_AT, 1);
+		assertThatThrownBy(() -> CompactCsfPageStatistics.validate(badSummary, 0, flags, 2, 2))
+				.isInstanceOf(IllegalStateException.class);
 
 		byte[] overlappingSections = image.bytes().clone();
 		int rowIdsOffset = LeBytes.getUnsignedShort(overlappingSections, CompactCsfPageFormat.ROW_IDS_OFFSET_AT) & ~7;
@@ -533,6 +582,28 @@ class CompactCsfPageTest {
 		int rowIdsLength = vectorLength(badVectorDirectory, CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
 		LeBytes.putInt(badVectorDirectory, rowIdsOffset + 8 + Integer.BYTES, rowIdsLength + 1);
 		assertMalformed(badVectorDirectory);
+	}
+
+	@Test
+	void recycledAddressLoadsTheNewOwnersVectorDirectory() {
+		var first = encodeRows(1);
+		var next = encodeRows(17);
+		long address = UnsafeAccess.allocateZeroed(Math.max(first.capacity(), next.capacity())
+				+ PackedLongVector.READ_TAIL_PADDING);
+		try {
+			CompactCsfPageReader reader = new CompactCsfPageReader();
+			UnsafeAccess.copyFromArray(first.bytes(), 0, address, first.usedBytes());
+			reader.bindTrusted(address);
+			assertThat(reader.rowCount()).isOne();
+			reader.invalidatePage();
+			UnsafeAccess.copyFromArray(next.bytes(), 0, address, next.usedBytes());
+			reader.bindTrusted(address);
+			assertThat(reader.rowCount()).isEqualTo(17);
+			assertThat(reader.lastRow()).isEqualTo(next.lastRow());
+			assertThat(reader.lastNeighbor()).isEqualTo(next.lastNeighbor());
+		} finally {
+			UnsafeAccess.free(address);
+		}
 	}
 
 	@Test
@@ -641,6 +712,10 @@ class CompactCsfPageTest {
 			byte[] actual = new byte[oracle.usedBytes()];
 			UnsafeAccess.copyToArray(address, actual, 0, actual.length);
 			assertThat(actual).containsExactly(oracle.bytes());
+			assertThat(layout.summary).isNotSameAs(oracle.summary()).containsExactly(oracle.summary());
+			CompactCsfPageStatistics.validate(layout.summary, 0,
+					LeBytes.getUnsignedShort(actual, CompactCsfPageFormat.FLAGS_AT), oracle.rowCount(),
+					oracle.quadCount());
 		} finally {
 			UnsafeAccess.free(address);
 		}

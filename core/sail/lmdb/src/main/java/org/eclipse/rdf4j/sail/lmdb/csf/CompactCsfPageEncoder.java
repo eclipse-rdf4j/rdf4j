@@ -108,8 +108,7 @@ final class CompactCsfPageEncoder {
 		layout.firstNeighbor = data.neighbor(0);
 		layout.lastNeighbor = data.neighbor(data.fiberCount - 1);
 
-		layout.flags |= layout.statistics.measureExtrema(data, layout.flags);
-		int cursor = CompactCsfPageFormat.headerBytes(layout.flags);
+		int cursor = CompactCsfPageFormat.HEADER_BYTES;
 		cursor = measureSection(data, layout, ROW_IDS, PackedLongVector.Hint.SORTED_RANDOM_ACCESS_IDS, cursor);
 		if (!rowNeighborOne) {
 			cursor = measureSection(data, layout, ROW_FIBER_STARTS,
@@ -168,11 +167,9 @@ final class CompactCsfPageEncoder {
 		}
 
 		UnsafeAccess.clear(address, layout.usedBytes);
-		layout.statistics.measureBounds(data, layout.flags);
-		layout.statistics.write(address, layout.flags);
+		int flags = layout.flags | layout.statistics.writeSummary(data, layout.summary, layout.flags);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.MAGIC_AT, CompactCsfPageFormat.MAGIC);
 		UnsafeAccess.putShortLE(address + CompactCsfPageFormat.VERSION_AT, (short) CompactCsfPageFormat.VERSION);
-		int flags = layout.flags;
 		if (layout.legacyRows) {
 			flags |= columnTraitFlags(data, true, null);
 		}
@@ -182,15 +179,9 @@ final class CompactCsfPageEncoder {
 		UnsafeAccess.putShortLE(address + CompactCsfPageFormat.FLAGS_AT, (short) flags);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.CAPACITY_AT, layout.capacity);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.USED_AT, layout.usedBytes);
-		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.PAGE_ID_AT, layout.pageId);
-		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.NEXT_EXTENT_AT, CompactCsfPageFormat.NO_PAGE);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.ROW_COUNT_AT, layout.rowCount);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.FIBER_COUNT_AT, layout.fiberCount);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.QUAD_COUNT_AT, layout.quadCount);
-		UnsafeAccess.putLongLE(address + CompactCsfPageFormat.FIRST_ROW_AT, layout.firstRow);
-		UnsafeAccess.putLongLE(address + CompactCsfPageFormat.LAST_ROW_AT, layout.lastRow);
-		UnsafeAccess.putLongLE(address + CompactCsfPageFormat.FIRST_NEIGHBOR_AT, layout.firstNeighbor);
-		UnsafeAccess.putLongLE(address + CompactCsfPageFormat.LAST_NEIGHBOR_AT, layout.lastNeighbor);
 		UnsafeAccess.putLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT, layout.commonContext);
 		writeSection(address, CompactCsfPageFormat.ROW_IDS_OFFSET_AT, layout, ROW_IDS);
 		writeSection(address, CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT, layout, ROW_FIBER_STARTS);
@@ -350,7 +341,6 @@ final class CompactCsfPageEncoder {
 				| rowTraitFlags | neighborTraitFlags;
 
 		wholeView.whole(data);
-		flags |= statistics.measureExtrema(wholeView, flags);
 		if (degreePlanes) {
 			for (int section = ROW_FIBER_STARTS; section <= ROW_QUAD_COUNTS; section++) {
 				if (vectors[section] != null) {
@@ -362,7 +352,7 @@ final class CompactCsfPageEncoder {
 				}
 			}
 		}
-		int cursor = CompactCsfPageFormat.headerBytes(flags);
+		int cursor = CompactCsfPageFormat.HEADER_BYTES;
 		for (int i = 0; i < vectors.length; i++) {
 			if (vectors[i] != null) {
 				cursor = LeBytes.align8(cursor);
@@ -402,22 +392,15 @@ final class CompactCsfPageEncoder {
 			throw new IllegalStateException("heap-oracle accelerator crossed the original page capacity class");
 		}
 		byte[] page = new byte[used];
-		statistics.measureBounds(wholeView, flags);
-		statistics.write(page, flags);
+		flags |= statistics.writeSummary(wholeView, oracleLayout.summary, flags);
 		LeBytes.putInt(page, CompactCsfPageFormat.MAGIC_AT, CompactCsfPageFormat.MAGIC);
 		LeBytes.putShort(page, CompactCsfPageFormat.VERSION_AT, CompactCsfPageFormat.VERSION);
 		LeBytes.putShort(page, CompactCsfPageFormat.FLAGS_AT, flags);
 		LeBytes.putInt(page, CompactCsfPageFormat.CAPACITY_AT, capacity);
 		LeBytes.putInt(page, CompactCsfPageFormat.USED_AT, used);
-		LeBytes.putInt(page, CompactCsfPageFormat.PAGE_ID_AT, pageId);
-		LeBytes.putInt(page, CompactCsfPageFormat.NEXT_EXTENT_AT, CompactCsfPageFormat.NO_PAGE);
 		LeBytes.putInt(page, CompactCsfPageFormat.ROW_COUNT_AT, data.rowCount);
 		LeBytes.putInt(page, CompactCsfPageFormat.FIBER_COUNT_AT, data.fiberCount);
 		LeBytes.putInt(page, CompactCsfPageFormat.QUAD_COUNT_AT, data.quadCount);
-		LeBytes.putLong(page, CompactCsfPageFormat.FIRST_ROW_AT, data.rows[0]);
-		LeBytes.putLong(page, CompactCsfPageFormat.LAST_ROW_AT, data.rows[data.rowCount - 1]);
-		LeBytes.putLong(page, CompactCsfPageFormat.FIRST_NEIGHBOR_AT, data.neighbors[0]);
-		LeBytes.putLong(page, CompactCsfPageFormat.LAST_NEIGHBOR_AT, data.neighbors[data.fiberCount - 1]);
 		LeBytes.putLong(page, CompactCsfPageFormat.COMMON_CONTEXT_AT, oneCommonContext ? commonContext : 0);
 		writeSection(page, CompactCsfPageFormat.ROW_IDS_OFFSET_AT, offsets[0], lengths[0]);
 		writeSection(page, CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT, offsets[1], lengths[1]);
@@ -445,9 +428,9 @@ final class CompactCsfPageEncoder {
 		}
 		writeArrayAccelerators(oracleLayout, page);
 
-		return new PageImage(page, classIndex, capacity, used, data.rows[0], data.rows[data.rowCount - 1],
-				data.neighbors[0], data.neighbors[data.fiberCount - 1], data.rowCount, data.fiberCount,
-				data.quadCount, continuation);
+		return new PageImage(page, oracleLayout.summary, classIndex, capacity, used, data.rows[0],
+				data.rows[data.rowCount - 1], data.neighbors[0], data.neighbors[data.fiberCount - 1],
+				data.rowCount, data.fiberCount, data.quadCount, continuation);
 	}
 
 	private static void selectFreeAccelerators(Layout layout, int slackBytes) {
@@ -771,6 +754,7 @@ final class CompactCsfPageEncoder {
 	static final class Layout {
 		private final CompactCsfPageStatistics statistics = new CompactCsfPageStatistics();
 		final int[] offsets = new int[8];
+		final byte[] summary = new byte[CompactCsfPageStatistics.BYTES];
 		final int[] lengths = new int[8];
 		int flags;
 		boolean legacyRows;
@@ -974,8 +958,8 @@ final class CompactCsfPageEncoder {
 		}
 	}
 
-	record PageImage(byte[] bytes, int classIndex, int capacity, int usedBytes, long firstRow, long lastRow,
-			long firstNeighbor, long lastNeighbor, int rowCount, int fiberCount, int quadCount,
+	record PageImage(byte[] bytes, byte[] summary, int classIndex, int capacity, int usedBytes, long firstRow,
+			long lastRow, long firstNeighbor, long lastNeighbor, int rowCount, int fiberCount, int quadCount,
 			boolean continuation) {
 	}
 }

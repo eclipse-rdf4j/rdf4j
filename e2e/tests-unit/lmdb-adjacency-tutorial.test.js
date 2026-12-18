@@ -104,7 +104,8 @@ test('compact columns factor first values and omit page-wide invariants', () => 
     const singleton = core.compactColumns(core.PARTITIONS.get('0:2'));
     assert.equal(singleton.flags,
         core.FLAGS.ROW_NEIGHBOR_ONE | core.FLAGS.ROW_QUAD_EQUALS_NEIGHBOR | core.FLAGS.CONTEXT_COUNT_ONE
-        | core.FLAGS.COMMON_CONTEXT | core.FLAGS.UNIFORM_ROW_TERM_KIND | core.FLAGS.UNIFORM_NEIGHBOR_TERM_KIND);
+        | core.FLAGS.COMMON_CONTEXT | core.FLAGS.UNIFORM_ROW_TERM_KIND | core.FLAGS.UNIFORM_NEIGHBOR_TERM_KIND
+        | core.FLAGS.UNIFORM_DEGREE);
     assert.equal(singleton.rowFiberStarts, null);
     assert.equal(singleton.rowQuadCounts, null);
     assert.equal(singleton.neighborTails, null);
@@ -133,35 +134,43 @@ test('typed blocks preserve the top datatype bit in both packing modes', () => {
     }
 });
 
-test('embedded v7 pages decode through vector directories and packed lanes', () => {
+test('embedded v8 pages decode through vector directories and packed lanes', () => {
     const pageFixtures = fixtures(core);
     assert.deepEqual(Array.from(pageFixtures.keys()), ['0:0', '0:1', '0:2', '0:3', '1:0', '1:1', 'scale']);
     const expectedSizes = new Map([
-        ['0:0', [416, 512]],
-        ['0:1', [408, 512]],
-        ['0:2', [192, 256]],
-        ['0:3', [192, 256]],
-        ['1:0', [192, 256]],
-        ['1:1', [192, 256]],
-        ['scale', [1488, 1536]]
+        ['0:0', [336, 512]],
+        ['0:1', [328, 512]],
+        ['0:2', [128, 256]],
+        ['0:3', [128, 256]],
+        ['1:0', [128, 256]],
+        ['1:1', [128, 256]],
+        // Shrinking the header leaves enough space for six radix bits per block instead of five.
+        ['scale', [1520, 1536]]
     ]);
 
     // Deliberate tripwires: when the fixtures are regenerated for a new format revision, update both
-    // literals below AND the "v7" strings rendered in the tutorial masthead and physical-page lesson.
+    // literals below AND the "v8" strings rendered in the tutorial masthead and physical-page lesson.
     for (const [key, bytes] of pageFixtures) {
         const page = core.decodePage(bytes);
-        assert.equal(page.header.version, 7);
-        assert.equal(page.header.formatHash, 0x74d29f86);
+        assert.equal(page.header.version, 8);
+        assert.equal(page.header.formatHash, 0x81f4c392);
         assert.deepEqual([page.header.usedBytes, page.header.capacity], expectedSizes.get(key));
 
-        const mixed = key === '0:0' || key === '0:1';
-        assert.equal(page.header.headerBytes, mixed ? 144 : 128);
-        assert.equal(page.sections[0].offset, page.header.headerBytes);
+        assert.equal(page.header.headerBytes, 64);
+        assert.equal(page.sections[0].offset, 64);
+        assert.deepEqual(Array.from(page.sections, section => section.descriptorAt), [48, 50, 52, 54, 56, 58, 60, 62]);
+        assert.equal(Boolean(page.header.flags & core.FLAGS.UNIFORM_DEGREE), key !== '0:0' && key !== '0:1');
         if (key === '0:0') {
-            assert.deepEqual([page.header.minNeighbor, page.header.maxNeighbor], [130n, 642n]);
-            assert.deepEqual([page.header.minRowDegree, page.header.maxRowDegree], [1, 3]);
-            assert.deepEqual([page.header.rootIriQuads, page.header.rootBlankQuads], [4, 1]);
-            assert.equal(page.header.neighborIriQuads, 6);
+            // Shard summaries are outside the embedded page. Recover their values from physical quads.
+            const rows = Array.from({ length: page.header.rowCount }, (_, i) => core.readRow(page, i));
+            const quads = rows.flatMap(row => row.quads);
+            const neighbors = quads.map(quad => quad.neighborId).sort(core.compareUnsigned);
+            const degrees = rows.map(row => row.quads.length);
+            assert.deepEqual([neighbors[0], neighbors.at(-1)], [130n, 642n]);
+            assert.deepEqual([Math.min(...degrees), Math.max(...degrees)], [1, 3]);
+            assert.equal(quads.filter(q => core.rawType(q.rowId) === core.TYPE.URI).length, 4);
+            assert.equal(quads.filter(q => core.rawType(q.rowId) === core.TYPE.BNODE).length, 1);
+            assert.equal(quads.filter(q => core.rawType(q.neighborId) === core.TYPE.URI).length, 6);
         }
 
         // Whatever the real encoder recorded in the header must agree with the columns the tutorial
@@ -171,7 +180,8 @@ test('embedded v7 pages decode through vector directories and packed lanes', () 
         if (partition) {
             const derivable = core.FLAGS.ROW_NEIGHBOR_ONE | core.FLAGS.ROW_QUAD_EQUALS_NEIGHBOR
                 | core.FLAGS.CONTEXT_COUNT_ONE | core.FLAGS.COMMON_CONTEXT
-                | core.FLAGS.UNIFORM_ROW_TERM_KIND | core.FLAGS.UNIFORM_NEIGHBOR_TERM_KIND;
+                | core.FLAGS.UNIFORM_ROW_TERM_KIND | core.FLAGS.UNIFORM_NEIGHBOR_TERM_KIND
+                | core.FLAGS.UNIFORM_DEGREE;
             assert.equal(page.header.flags & derivable,
                 core.compactColumns(partition).flags & derivable,
                 `page ${key} header flags must match the JS-derived compact columns`);

@@ -544,7 +544,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		int pages = streamingStagingPageCapacity(stagingBytes);
 		// Fingerprints, local and collected sort keys, the shard plan's fingerprint copy, and sort workspace.
 		// Also include physical offsets, unique-row counts, and chunk/list overhead.
-		return Math.addExact(4L << 10,
+		return Math.addExact((4L << 10) + arrayBytes(pages, CompactCsfPageStatistics.BYTES),
 				Math.addExact(5 * arrayBytes(pages, Long.BYTES), 2 * arrayBytes(pages, Integer.BYTES)));
 	}
 
@@ -910,7 +910,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			long address = shard.validatedPageAddress(localPage);
 			if (cursor.owner != this || cursor.globalPage != globalPage) {
 				// Retain the page header even on a graph miss so the next probe can reuse its row bounds.
-				cursor.pageChanged(this, partition, globalPage, address);
+				cursor.pageChanged(this, partition, globalPage, address, shard, localPage);
 			}
 		}
 		if (rawContext >= 0 && cursor.commonContext >= 0 && cursor.commonContext != rawContext) {
@@ -1079,6 +1079,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				return 0;
 			}
 			if (cursor.owner != this || cursor.shard != floor || cursor.localPage != localPage) {
+				if (cursor.owner != this) {
+					cursor.invalidatePage();
+				}
 				shard.page(localPage, cursor);
 				cursor.pageChanged(this, partition, floor, localPage);
 			}
@@ -2256,11 +2259,11 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		if (CompactCsfPageReader.mayContainContext(address, rawContext)) {
 			return true;
 		}
-		long last = UnsafeAccess.getLongLE(address + CompactCsfPageFormat.LAST_ROW_AT);
+		long last = pageLastRow(pageId);
 		int next = pageId + 1;
 		if (last != row || next >= pageCount || !isExtentContinuation(next, row)) {
 			if (cursor != null && cursor.trackSinglePageContextMiss) {
-				cursor.singlePageContextMiss = provesSinglePageRow(address, row, last);
+				cursor.singlePageContextMiss = provesSinglePageRow(pageId, row, last);
 			}
 			return false;
 		}
@@ -2275,11 +2278,12 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		return false;
 	}
 
-	/** The page header proves membership for its boundary keys without searching the row directory. */
-	private static boolean provesSinglePageRow(long address, long row, long last) {
-		return (row == last || row == UnsafeAccess.getLongLE(address + CompactCsfPageFormat.FIRST_ROW_AT))
-				&& (UnsafeAccess.getUnsignedShortLE(address + CompactCsfPageFormat.FLAGS_AT)
-						& CompactCsfPageFormat.FLAG_CONTINUATION) == 0;
+	/** The directory proves membership for its boundary keys without searching the row vector. */
+	private boolean provesSinglePageRow(int pageId, long row, long last) {
+		int index = shardForPage(pageId);
+		CsfShard shard = shardAt(index);
+		int page = pageId - firstPage(index);
+		return (row == last || row == shard.pageFirstRow(page)) && !shard.pageIsContinuation(page);
 	}
 
 	/** Check the immutable directory without opening a continuation page. */
@@ -4266,7 +4270,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (cursor == null) {
 				cursor = new LookupCursor();
 				if (singlePage) {
-					cursor.pageChanged(owner, partition, singlePageId, singlePageAddress);
+					cursor.pageChanged(owner, partition, singlePageId, singlePageAddress,
+							owner.shardAt(owner.partitionStart(partition)), 0);
 				}
 				packedCursor = cursor;
 			}
@@ -4620,10 +4625,11 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return singlePageContextMiss;
 		}
 
-		void pageChanged(ImmutablePagedQuadCsfIndex owner, int partition, int globalPage, long pageAddress) {
+		void pageChanged(ImmutablePagedQuadCsfIndex owner, int partition, int globalPage, long pageAddress,
+				CsfShard shard, int localPage) {
 			this.owner = owner;
-			this.pageFirstRow = UnsafeAccess.getLongLE(pageAddress + CompactCsfPageFormat.FIRST_ROW_AT);
-			this.pageLastRow = UnsafeAccess.getLongLE(pageAddress + CompactCsfPageFormat.LAST_ROW_AT);
+			this.pageFirstRow = shard.pageFirstRow(localPage);
+			this.pageLastRow = shard.pageLastRow(localPage);
 			this.partition = partition;
 			this.globalPage = globalPage;
 			this.rowCount = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ROW_COUNT_AT);
@@ -5156,7 +5162,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					int shard = owner.shardForPage(page);
 					long first = owner.shardAt(shard)
 							.summaryLong(page - owner.firstPage(shard),
-									CompactCsfPageFormat.FIRST_NEIGHBOR_AT);
+									CsfShard.FIRST_NEIGHBOR);
 					if (Long.compareUnsigned(first, neighbor) < 0) {
 						start = mid;
 					} else {
@@ -5200,7 +5206,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				throw new IllegalArgumentException("CSF handle does not identify a first-row coordinate");
 			}
 			boolean lastRow = localRow == rows - 1;
-			long row = lastRow ? UnsafeAccess.getLongLE(address + CompactCsfPageFormat.LAST_ROW_AT) : 0L;
+			long row = lastRow ? owner.pageLastRow(pageId) : 0L;
 			long count = 0L;
 			boolean ordered = true;
 			int first = CompactCsfPageFormat.NO_PAGE;
@@ -5250,6 +5256,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		private void bindOwner(ImmutablePagedQuadCsfIndex owner) {
 			if (this.owner != owner) {
+				invalidatePage();
 				this.owner = owner;
 				loadedPageId = CompactCsfPageFormat.NO_PAGE;
 				degreePage = CompactCsfPageFormat.NO_PAGE;
@@ -5266,8 +5273,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				throw new IllegalArgumentException("CSF handle does not identify a first-row coordinate");
 			}
 			// Page extrema count quads, including repeated neighbors in different contexts.
-			int min = shard.summaryInt(local, CompactCsfPageFormat.MIN_ROW_DEGREE_AT);
-			int max = shard.summaryInt(local, CompactCsfPageFormat.MAX_ROW_DEGREE_AT);
+			int min = shard.summaryInt(local, CsfShard.MIN_ROW_DEGREE);
+			int max = shard.summaryInt(local, CsfShard.MAX_ROW_DEGREE);
 			degreeAddress = min == max ? 0 : shard.validatedPageAddress(local);
 			uniformDegree = min;
 			degreeRows = shard.summaryInt(local, CompactCsfPageFormat.ROW_COUNT_AT);
@@ -5838,38 +5845,38 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				return current.firstRow();
 			}
 			ensurePageReady();
-			return current.summaryLong(page, CompactCsfPageFormat.FIRST_ROW_AT);
+			return current.pageFirstRow(page);
 		}
 
 		@InternalUseOnly
 		public long lastRoot() {
 			ensurePageReady();
-			return current.summaryLong(page, CompactCsfPageFormat.LAST_ROW_AT);
+			return current.pageLastRow(page);
 		}
 
 		@InternalUseOnly
 		public long minNeighbor() {
 			ensurePageReady();
-			return current.summaryLong(page, CompactCsfPageFormat.MIN_NEIGHBOR_AT);
+			return current.summaryLong(page, CsfShard.MIN_NEIGHBOR);
 		}
 
 		@InternalUseOnly
 		public long maxNeighbor() {
 			ensurePageReady();
-			return current.summaryLong(page, CompactCsfPageFormat.MAX_NEIGHBOR_AT);
+			return current.summaryLong(page, CsfShard.MAX_NEIGHBOR);
 		}
 
 		/** Physical degrees include only the quads on this page, even for a continued row. */
 		@InternalUseOnly
 		public int minRowDegree() {
 			ensurePageReady();
-			return current.summaryInt(page, CompactCsfPageFormat.MIN_ROW_DEGREE_AT);
+			return current.summaryInt(page, CsfShard.MIN_ROW_DEGREE);
 		}
 
 		@InternalUseOnly
 		public int maxRowDegree() {
 			ensurePageReady();
-			return current.summaryInt(page, CompactCsfPageFormat.MAX_ROW_DEGREE_AT);
+			return current.summaryInt(page, CsfShard.MAX_ROW_DEGREE);
 		}
 
 		/** Number of quads with the given root or neighbor term kind, or -1 for an untracked kind. */
@@ -5907,7 +5914,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		@Override
 		public long firstNeighbor() {
 			ensurePageReady();
-			return current.summaryLong(page, CompactCsfPageFormat.FIRST_NEIGHBOR_AT);
+			return current.summaryLong(page, CsfShard.FIRST_NEIGHBOR);
 		}
 
 		/** Exposes the validated page weight proof without binding the neighbor payload. */
@@ -6198,7 +6205,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 						}
 						if (!CompactCsfPageReader.mayContainContext(address, boundContext)) {
 							int rows = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ROW_COUNT_AT);
-							long last = UnsafeAccess.getLongLE(address + CompactCsfPageFormat.LAST_ROW_AT);
+							long last = shard.pageLastRow(localPage);
 							int pageId = shardFirstPage + localPage;
 							int candidate = owner.rowMayContainContext(pageId, address, last, boundContext,
 									cancellationPoll)
@@ -7037,6 +7044,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			int page = currentChunk.pages;
 			int handle = (chunks.size() - 1) * CsfShard.MAX_PAGES + page;
 			encoder.writeNative(data, layout, currentChunk.address + currentChunk.used);
+			System.arraycopy(layout.summary, 0, currentChunk.summaries, page * CompactCsfPageStatistics.BYTES,
+					CompactCsfPageStatistics.BYTES);
 			currentChunk.offsets[page] = currentChunk.used;
 			currentChunk.uniqueRows[page] = uniqueRowCount;
 			currentChunk.fingerprints[page] = layout.fingerprint;
@@ -7066,8 +7075,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				boolean isolateLastRow = partition != nextPartition || nextContinuation;
 				if (endOfRange && range.knownTail) {
 					isolateLastRow = partition == range.continuationPartition
-							&& UnsafeAccess.getLongLE(stagedAddress((int) pageOrder[to - 1])
-									+ CompactCsfPageFormat.LAST_ROW_AT) == range.continuationRow;
+							&& stagedRoot((int) pageOrder[to - 1],
+									CompactCsfPageStatistics.LAST_ROW_AT) == range.continuationRow;
 				}
 				sealPartition(partition, pageOrder, from, to, isolateLastRow);
 				from = to;
@@ -7138,32 +7147,35 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return chunk.address + chunk.offsets[handle % CsfShard.MAX_PAGES];
 		}
 
+		private long stagedRoot(int handle, int field) {
+			return LeBytes.getLong(stagedChunk(handle).summaries,
+					(handle % CsfShard.MAX_PAGES) * CompactCsfPageStatistics.BYTES + field);
+		}
+
 		private boolean stagedContinuation(int handle) {
 			return (UnsafeAccess.getUnsignedShortLE(stagedAddress(handle) + CompactCsfPageFormat.FLAGS_AT)
 					& CompactCsfPageFormat.FLAG_CONTINUATION) != 0;
 		}
 
 		private CsfShard.Plan stagedPlan(long[] order, int fromPage, int toPage) {
-			long source = stagedAddress((int) order[fromPage]);
-			long firstRow = UnsafeAccess.getLongLE(source + CompactCsfPageFormat.FIRST_ROW_AT);
+			long firstRow = stagedRoot((int) order[fromPage], CompactCsfPageStatistics.FIRST_ROW_AT);
 			boolean continuation = stagedContinuation((int) order[fromPage]);
 			long[] pageFingerprints = new long[toPage - fromPage];
 			long capacity = 0;
 			long used = 0;
 			long rows = 0;
 			long quads = 0;
-			long lastRow = firstRow;
+			long lastRow = stagedRoot((int) order[toPage - 1], CompactCsfPageStatistics.LAST_ROW_AT);
 			for (int page = fromPage; page < toPage; page++) {
 				int handle = (int) order[page];
 				StagingChunk chunk = stagedChunk(handle);
 				int physicalPage = handle % CsfShard.MAX_PAGES;
-				source = chunk.address + chunk.offsets[physicalPage];
+				long source = chunk.address + chunk.offsets[physicalPage];
 				int pageCapacity = UnsafeAccess.getIntLE(source + CompactCsfPageFormat.CAPACITY_AT);
 				capacity = Math.addExact(capacity, pageCapacity);
 				used = Math.addExact(used, UnsafeAccess.getIntLE(source + CompactCsfPageFormat.USED_AT));
 				rows = Math.addExact(rows, chunk.uniqueRows[physicalPage]);
 				quads = Math.addExact(quads, UnsafeAccess.getIntLE(source + CompactCsfPageFormat.QUAD_COUNT_AT));
-				lastRow = UnsafeAccess.getLongLE(source + CompactCsfPageFormat.LAST_ROW_AT);
 				pageFingerprints[page - fromPage] = chunk.fingerprints[physicalPage];
 			}
 			return new CsfShard.Plan(toPage - fromPage, capacity, used, rows, quads, firstRow, lastRow, continuation,
@@ -7186,7 +7198,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					long source = chunk.address + chunk.offsets[physicalPage];
 					// A leading continuation contributes no row: the next new row still starts at local ordinal zero.
 					writer.copyEncodedPage(source, chunk.fingerprints[physicalPage], rowOrdinal,
-							chunk.uniqueRows[physicalPage]);
+							chunk.uniqueRows[physicalPage], chunk.summaries,
+							physicalPage * CompactCsfPageStatistics.BYTES);
 					rowOrdinal = Math.addExact(rowOrdinal, chunk.uniqueRows[physicalPage]);
 				}
 				CsfShard shard = writer.finish();
@@ -7299,6 +7312,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private final long address;
 		private final int[] offsets;
 		private final int[] uniqueRows;
+		private final byte[] summaries;
 		private final long[] fingerprints;
 		private final long[] order;
 		private final MemoryReservation reservation;
@@ -7311,6 +7325,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			int pageCapacity = streamingStagingPageCapacity(capacity);
 			offsets = new int[pageCapacity];
 			uniqueRows = new int[pageCapacity];
+			summaries = new byte[pageCapacity * CompactCsfPageStatistics.BYTES];
 			fingerprints = new long[pageCapacity];
 			order = new long[pageCapacity];
 			address = UnsafeAccess.allocate(capacity + (long) PackedLongVector.READ_TAIL_PADDING);

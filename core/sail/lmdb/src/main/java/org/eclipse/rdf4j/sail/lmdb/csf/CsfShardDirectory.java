@@ -233,7 +233,7 @@ final class CsfShardDirectory {
 					return false;
 				}
 				cursor.pageChanged(owner, partition, firstPage + node.left.pages + local,
-						shard.validatedPageAddress(local));
+						shard.validatedPageAddress(local), shard, local);
 				return true;
 			}
 		}

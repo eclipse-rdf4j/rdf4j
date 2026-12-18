@@ -15,9 +15,9 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 final class CompactCsfPageFormat {
 
 	static final int MAGIC = 0x50435346; // PCSF
-	static final int VERSION = 7;
-	static final int FORMAT_HASH = 0x74d29f86;
-	static final int HEADER_BYTES = 128;
+	static final int VERSION = 8;
+	static final int FORMAT_HASH = 0x81f4c392;
+	static final int HEADER_BYTES = 64;
 
 	static final int FLAG_CONTINUATION = 1;
 	static final int FLAG_ROW_NEIGHBOR_ONE = 1 << 1;
@@ -33,64 +33,40 @@ final class CompactCsfPageFormat {
 	static final int FLAG_NEIGHBOR_EXTREMA = 1 << 11;
 	static final int FLAG_FIBER_PLANES = 1 << 12;
 	static final int FLAG_QUAD_PLANES = 1 << 13;
-	static final int KNOWN_FLAGS = FLAG_FIBER_PLANES | FLAG_QUAD_PLANES | FLAG_CONTINUATION | FLAG_ROW_NEIGHBOR_ONE
+	static final int FLAG_UNIFORM_DEGREE = 1 << 14;
+	static final int KNOWN_FLAGS = FLAG_UNIFORM_DEGREE | FLAG_FIBER_PLANES | FLAG_QUAD_PLANES
+			| FLAG_CONTINUATION | FLAG_ROW_NEIGHBOR_ONE
 			| FLAG_ROW_QUAD_EQUALS_NEIGHBOR
 			| FLAG_CONTEXT_COUNT_ONE | FLAG_COMMON_CONTEXT | FLAG_ALL_ORDERED_INTEGER_NEIGHBORS
 			| FLAG_UNIFORM_ROW_TERM_KIND | FLAG_UNIFORM_ROW_LITERAL_DATATYPE
 			| FLAG_UNIFORM_NEIGHBOR_TERM_KIND | FLAG_UNIFORM_NEIGHBOR_LITERAL_DATATYPE
 			| FLAG_ROW_EXTREMA | FLAG_NEIGHBOR_EXTREMA;
 
-	// First 64 bytes cover common pruning and count operations.
+	// Only decoding metadata resides on the page. The shard owns routing and statistics.
 	static final int VERSION_AT = 0;
 	static final int FLAGS_AT = 2;
 	static final int ROW_COUNT_AT = 4;
 	static final int FIBER_COUNT_AT = 8;
 	static final int QUAD_COUNT_AT = 12;
-	static final int MIN_ROW_DEGREE_AT = 16;
-	static final int MAX_ROW_DEGREE_AT = 20;
-	static final int FIRST_ROW_AT = 24;
-	static final int LAST_ROW_AT = 32;
-	static final int MIN_NEIGHBOR_AT = 40;
-	static final int MAX_NEIGHBOR_AT = 48;
-	static final int COMMON_CONTEXT_AT = 56;
-
-	// Endpoint neighbors delimit rows and may differ from page extrema.
-	static final int FIRST_NEIGHBOR_AT = 64;
-	static final int LAST_NEIGHBOR_AT = 72;
-	static final int MAGIC_AT = 80;
-	static final int FORMAT_HASH_AT = 84;
-	static final int CAPACITY_AT = 88;
-	static final int USED_AT = 92;
-	static final int PAGE_ID_AT = 96;
-	static final int NEXT_EXTENT_AT = 100;
-	static final int ACCELERATOR_OFFSET_AT = 104;
-	static final int ACCELERATOR_DESCRIPTOR_AT = 108;
+	static final int COMMON_CONTEXT_AT = 16;
+	static final int MAGIC_AT = 24;
+	static final int FORMAT_HASH_AT = 28;
+	static final int CAPACITY_AT = 32;
+	static final int USED_AT = 36;
+	static final int ACCELERATOR_OFFSET_AT = 40;
+	static final int ACCELERATOR_DESCRIPTOR_AT = 44;
 
 	// Eight unsigned shorts. Zero denotes an omitted vector.
-	static final int ROW_IDS_OFFSET_AT = 112;
-	static final int ROW_FIBER_STARTS_OFFSET_AT = 114;
-	static final int ROW_QUAD_COUNTS_OFFSET_AT = 116;
-	static final int FIRST_NEIGHBORS_OFFSET_AT = 118;
-	static final int NEIGHBOR_TAILS_OFFSET_AT = 120;
-	static final int CONTEXT_COUNTS_OFFSET_AT = 122;
-	static final int FIRST_CONTEXTS_OFFSET_AT = 124;
-	static final int CONTEXT_TAILS_OFFSET_AT = 126;
+	static final int ROW_IDS_OFFSET_AT = 48;
+	static final int ROW_FIBER_STARTS_OFFSET_AT = 50;
+	static final int ROW_QUAD_COUNTS_OFFSET_AT = 52;
+	static final int FIRST_NEIGHBORS_OFFSET_AT = 54;
+	static final int NEIGHBOR_TAILS_OFFSET_AT = 56;
+	static final int CONTEXT_COUNTS_OFFSET_AT = 58;
+	static final int FIRST_CONTEXTS_OFFSET_AT = 60;
+	static final int CONTEXT_TAILS_OFFSET_AT = 62;
 
-	// Optional sections follow the fixed prefix, owned by the same immutable page.
-	static final int MIN_VALUE_ID_AT = HEADER_BYTES;
-	static final int MAX_VALUE_ID_AT = HEADER_BYTES + Long.BYTES;
 	static final int EXTREMA = FLAG_ROW_EXTREMA | FLAG_NEIGHBOR_EXTREMA;
-	private static final int KIND_BYTES = 3 * Integer.BYTES;
-
-	static int kindStart(int flags, boolean rows) {
-		int start = HEADER_BYTES + ((flags & EXTREMA) == 0 ? 0 : 2 * Long.BYTES);
-		return rows || (flags & FLAG_UNIFORM_ROW_TERM_KIND) != 0 ? start : start + KIND_BYTES;
-	}
-
-	static int headerBytes(int flags) {
-		return LeBytes
-				.align8(kindStart(flags, false) + ((flags & FLAG_UNIFORM_NEIGHBOR_TERM_KIND) == 0 ? KIND_BYTES : 0));
-	}
 
 	// A nonempty aligned vector starts below 64 KiB. Store trailing padding in the three free bits
 	// so validation can recover the exact byte length from the next section boundary.
