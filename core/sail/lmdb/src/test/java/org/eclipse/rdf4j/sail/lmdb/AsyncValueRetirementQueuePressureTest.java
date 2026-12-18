@@ -20,6 +20,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.instruction.InvokeInstruction;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -46,6 +48,28 @@ import org.junit.jupiter.params.provider.ValueSource;
 class AsyncValueRetirementQueuePressureTest {
 	@TempDir
 	Path directory;
+
+	@Test
+	void admissionReadsQueueDepthWithoutWalkingPendingStreams() throws IOException {
+		// A pinned snapshot may keep a stream per edit pending for the entire writer session.
+		try (var bytes = AsyncValueRetirementCoordinator.class
+				.getResourceAsStream("AsyncValueRetirementCoordinator.class")) {
+			var depth = ClassFile.of()
+					.parse(bytes.readAllBytes())
+					.methods()
+					.stream()
+					.filter(method -> method.methodName().equalsString("queuedCandidates"))
+					.findFirst()
+					.orElseThrow();
+			assertFalse(depth.code()
+					.orElseThrow()
+					.elementStream()
+					.filter(InvokeInstruction.class::isInstance)
+					.map(InvokeInstruction.class::cast)
+					.anyMatch(call -> call.name().equalsString("iterator")),
+					"writer admission must not scan pending cleanup streams");
+		}
+	}
 
 	@Test
 	void nonwaitingProducerAdmissionSurvivesConcurrentDictionaryPublication() throws Exception {
@@ -309,6 +333,7 @@ class AsyncValueRetirementQueuePressureTest {
 			}
 			f.cleanup.start();
 			assertTrue(f.cleanup.awaitEmpty(10, TimeUnit.SECONDS), "invalid optional hints must release capacity");
+			assertEquals(0, f.cleanup.metrics().queuedCandidates());
 			assertEquals(0, processed.get(), "corrupt data must not reach processor");
 		}
 	}
@@ -584,11 +609,13 @@ class AsyncValueRetirementQueuePressureTest {
 						"successful prefix processing must return segment memory credits");
 				assertTrue(f.cleanup.metrics().queuedCandidates() > 0, "the stream is still pending");
 				assertTrue(f.cleanup.metrics().acknowledgedCandidates() >= 8192);
+				assertEquals(65536 - processed.get(), f.cleanup.metrics().queuedCandidates());
 			} finally {
 				resume.countDown();
 			}
 			assertTrue(f.cleanup.awaitEmpty(10, TimeUnit.SECONDS));
 			assertEquals(65536, processed.get());
+			assertEquals(0, f.cleanup.metrics().queuedCandidates());
 		}
 	}
 
@@ -602,6 +629,7 @@ class AsyncValueRetirementQueuePressureTest {
 				enqueue(f, 1);
 			}
 			assertEquals(128, f.cleanup.metrics().queuedBatches());
+			assertEquals(128, f.cleanup.metrics().queuedCandidates());
 			assertTrue(f.cleanup.metrics().retainedBytes() < config.getAsyncValueCleanupMaxBytes());
 		}
 	}

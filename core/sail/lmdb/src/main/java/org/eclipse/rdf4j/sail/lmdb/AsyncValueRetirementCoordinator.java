@@ -758,7 +758,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 						boolean completed = false;
 						lock.lock();
 						try {
-							candidates.readCount += count;
+							queue.acknowledge(count);
 							candidates.releaseAcknowledgedSegments();
 							acknowledgedCandidates += count;
 							if (candidates.readCount == candidates.committedCount) {
@@ -1230,6 +1230,8 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		private Candidates first;
 		private Candidates last;
 		private int size;
+		// Sum of committedCount - readCount under the queue lock. Spilling changes storage, not this balance.
+		private long pending;
 
 		void addLast(Candidates candidates) {
 			candidates.queuePrevious = last;
@@ -1241,6 +1243,24 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 			}
 			last = candidates;
 			size++;
+			pending = LmdbUtil.saturatedAdd(pending, candidates.committedCount - candidates.readCount);
+		}
+
+		void acknowledge(int count) {
+			first.readCount += count;
+			subtractPending(count);
+		}
+
+		private void subtractPending(long count) {
+			if (pending < Long.MAX_VALUE) {
+				pending -= count;
+				return;
+			}
+			// Saturation loses the excess. Reconstruct the remaining total only in that case.
+			pending = 0;
+			for (Candidates stream = first; stream != null; stream = stream.queueNext) {
+				pending = LmdbUtil.saturatedAdd(pending, stream.committedCount - stream.readCount);
+			}
 		}
 
 		Candidates peekFirst() {
@@ -1260,6 +1280,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 			}
 			removed.queueNext = removed.queuePrevious = null;
 			size--;
+			subtractPending(removed.committedCount - removed.readCount);
 			return removed;
 		}
 
@@ -1790,11 +1811,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 	}
 
 	private long queuedCandidates() {
-		long queued = 0;
-		for (Candidates candidates : queue) {
-			queued = LmdbUtil.saturatedAdd(queued, candidates.committedCount - candidates.readCount);
-		}
-		return queued;
+		return queue.pending;
 	}
 
 	/** Waiters/spill owners share the conservative per-stream bookkeeping allowance, never an uncharged slot. */
