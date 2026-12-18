@@ -34,7 +34,6 @@ final class NativeBatch {
 	static final String ENABLED_PROPERTY = "rdf4j.lmdb.nativeBatch.enabled";
 	static final String ROWS_PROPERTY = "rdf4j.lmdb.nativeBatch.rows";
 	static final int DEFAULT_ROWS = 1024 * 16;
-	static final int MAX_ROWS = 1 << 16;
 	private static final int FILTER_CANDIDATE_ROWS = 8;
 
 	static final AtomicLong ROOT_ITERATIONS = new AtomicLong();
@@ -68,12 +67,14 @@ final class NativeBatch {
 	}
 
 	static int configuredRows() {
-		int configured = LmdbRuntimeProperties.active().nativeBatchRows();
-		return Math.max(1, Math.min(MAX_ROWS, configured));
+		return LmdbRuntimeProperties.active().nativeBatchRows();
 	}
 
-	static int rowsForDemand(NativeRowDemand demand) {
-		int capacity = configuredRows();
+	static int rowsForDemand(RowState row) {
+		return rowsForDemand(row.remainingDemand(), row.properties().nativeBatchRows());
+	}
+
+	private static int rowsForDemand(NativeRowDemand demand, int capacity) {
 		return demand.bounded() ? (int) Math.max(1L, Math.min(capacity, demand.rows())) : capacity;
 	}
 
@@ -82,7 +83,8 @@ final class NativeBatch {
 	 */
 	static int scanCapacity(SlotPlan plan, RowState row) {
 		NativeRowDemand demand = row.remainingDemand();
-		int rows = rowsForDemand(demand);
+		int capacity = row.properties().nativeBatchRows();
+		int rows = rowsForDemand(demand, capacity);
 		if (!demand.bounded() || demand.empty() || rows >= FILTER_CANDIDATE_ROWS || row.encounterOrderRequired
 				|| (plan.producedMask() & row.boundMask()) != 0L) {
 			return rows;
@@ -110,7 +112,7 @@ final class NativeBatch {
 				|| !pattern.p.isConstant() && (pattern.s.isConstant() || pattern.o.isConstant())) {
 			return rows;
 		}
-		return Math.min(configuredRows(), FILTER_CANDIDATE_ROWS);
+		return Math.min(capacity, FILTER_CANDIDATE_ROWS);
 	}
 
 	private static boolean canReadAhead(NativeBooleanFilter filter, long reads) {

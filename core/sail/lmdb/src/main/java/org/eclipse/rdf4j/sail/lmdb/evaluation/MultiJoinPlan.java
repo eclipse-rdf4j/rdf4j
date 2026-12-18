@@ -93,11 +93,11 @@ final class MultiJoinPlan implements SlotPlan {
 	@Override
 	public LmdbNativeFactorCursor openFactors(RowState row, long scalarDemand) throws IOException {
 		LmdbNativeFactorCursor grouped = LmdbNativePackedFtree.openFactors(this, row);
-		if (grouped != null || !LmdbNativeFactorRows.enabled() || row.encounterOrderRequired)
+		if (grouped != null || !row.properties().factorTransportEnabled() || row.encounterOrderRequired)
 			return grouped;
 		// Preserve the existing wildcard, then merge, then hash batch preference. Unsupported grouped
 		// outputs remain valid scalar factor producers; borrowing must not disable an applicable shortcut.
-		int capacity = NativeBatch.configuredRows();
+		int capacity = row.properties().nativeBatchRows();
 		BatchCursor merge = LmdbWildcardPredicateBatch.tryOpenPayload(this, row, capacity);
 		if (merge == null)
 			merge = LmdbNativeMergeJoin.tryOpen(this, row, capacity);

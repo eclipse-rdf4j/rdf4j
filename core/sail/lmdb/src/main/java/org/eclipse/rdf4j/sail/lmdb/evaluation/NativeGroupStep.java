@@ -2772,7 +2772,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		try (table) {
 			try {
 				RowCursor weighted = LmdbWildcardPredicateBatch.openWeightedAggregate(arg, row, groupSlots, aggregates,
-						NativeBatch.configuredRows());
+						row.properties().nativeBatchRows());
 				if (weighted == null) {
 					return null;
 				}

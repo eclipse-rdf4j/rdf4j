@@ -396,7 +396,7 @@ final class LmdbWildcardPredicateBatch {
 				: cost.vector();
 		double rows = cost == null ? row.source.predicateDomainCardinality().orElse(Long.MAX_VALUE)
 				: cost.outputRows();
-		return new PredicateSet(shape, NativeBatch.configuredRows(), rows, estimated);
+		return new PredicateSet(shape, row.properties().nativeBatchRows(), rows, estimated);
 	}
 
 	record PredicateSet(Shape shape, int capacity, double rows, LmdbNativeCostVector work) {
@@ -1681,7 +1681,7 @@ final class LmdbWildcardPredicateBatch {
 		if (!subjectAvailable && !objectAvailable) {
 			return null;
 		}
-		int capacity = NativeBatch.configuredRows();
+		int capacity = row.properties().nativeBatchRows();
 		ExistenceBatch existence = ExistenceBatch.tryCreate(right.s, right.p, right.o, right.c, right.contexts,
 				right.namedContextScope, row, capacity);
 		if (existence == null) {

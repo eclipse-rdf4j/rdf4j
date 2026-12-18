@@ -134,18 +134,19 @@ final class GenericEvalPlan implements SlotPlan {
 			}
 		}
 		boolean correlated = correlated(row);
-		String forced = LmdbRuntimeProperties.active().islandsForceReuseMode();
+		LmdbRuntimeProperties settings = row.properties();
+		boolean reevaluate = settings.forceIslandReevaluation();
 		if (!correlated) {
 			// Evaluation-constant input: buffer once per evaluation, replay per open. A forced re-evaluation is
 			// honored only for repeatable subtrees — re-evaluating an uncorrelated volatile per open is illegal
 			// (it would mint a fresh UUID per outer row where the generic evaluator replays one).
-			if ("REEVALUATE_PER_INPUT".equals(forced) && descriptor.repeatable()) {
+			if (reevaluate && descriptor.repeatable()) {
 				return new IslandCursor(this, row, prepared.evaluate(input, row.source), null);
 			}
 			IslandMaterializationState materialized = materializationState(execution, row);
 			return new IslandCursor(this, row, null, materialized.entryRows(prepared, input, row.source).iterator());
 		}
-		if (memoEligible(forced)) {
+		if (!reevaluate && memoEligible(settings)) {
 			// Production MEMOIZE_BY_KEY (M-A1c): facts prove repeatable, non-mapping-parameterized, non-fatal
 			// evaluation, so the solution list is a pure function of the relevant input projection.
 			IslandMaterializationState materialized = materializationState(execution, row);
@@ -188,17 +189,14 @@ final class GenericEvalPlan implements SlotPlan {
 	 * evaluation, not mapping-parameterized, no query-fatal effects whose raise-count could be observable); the forced
 	 * mode flag overrides the default only within that legality.
 	 */
-	private boolean memoEligible(String forced) {
-		if ("REEVALUATE_PER_INPUT".equals(forced)) {
-			return false;
-		}
+	private boolean memoEligible(LmdbRuntimeProperties settings) {
 		NativeTupleFacts facts = descriptor.facts();
 		boolean legal = facts != null && facts.repeatable() && !facts.mappingParameterized()
 				&& !facts.mayRaiseQueryFatalError();
 		if (!legal) {
 			return false;
 		}
-		return "MEMOIZE_BY_KEY".equals(forced) || LmdbRuntimeProperties.active().islandsMemoEnabled();
+		return settings.forceIslandMemoization() || settings.islandsMemoEnabled();
 	}
 
 	/**

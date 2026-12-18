@@ -132,7 +132,7 @@ final class LmdbNativeFilteredScanQuote {
 				prefix == null ? 0L : prefix.matches);
 		if (direction == null
 				&& !(LmdbNativeKernelExecution.filteredWildcardScan(plan, row) && row.source.mayHaveWildcardViews())
-				&& NativeBatch.scanCapacity(plan, row) <= NativeBatch.rowsForDemand(row.remainingDemand())) {
+				&& NativeBatch.scanCapacity(plan, row) <= NativeBatch.rowsForDemand(row)) {
 			return null;
 		}
 		SlotPlan input = plan;
@@ -230,7 +230,7 @@ final class LmdbNativeFilteredScanQuote {
 			boolean batch = LmdbNativeAttemptMetrics.PATH_BATCH.equals(proposal.tag)
 					|| LmdbWildcardPredicateBatch.STRATEGY.equals(proposal.tag);
 			int width = batch ? NativeBatch.scanCapacity(plan, row) : 1;
-			int first = batch ? NativeBatch.rowsForDemand(row.remainingDemand()) : 1;
+			int first = batch ? NativeBatch.rowsForDemand(row) : 1;
 			// Cursor alternatives without traversal evidence use the observed prefix as an advisory prior for
 			// this limited request only. They never adopt its local match rate as a whole-dataset statistic.
 			boolean oriented = batch && direction != null

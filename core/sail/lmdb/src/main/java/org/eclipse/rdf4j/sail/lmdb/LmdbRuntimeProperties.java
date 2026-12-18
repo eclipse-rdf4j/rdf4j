@@ -351,11 +351,27 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 		}
 	}
 
+	private enum Membership {
+		OFF,
+		HASH,
+		OTHER
+	}
+
+	private enum IslandReuse {
+		REEVALUATE,
+		MEMOIZE,
+		DEFAULT
+	}
+
 	// A missing override is cached independently of the consumer's potentially dynamic fallback.
 	private enum Value {
 		ADAPTIVE_PROBE_BUFFER_ROWS("rdf4j.lmdb.adaptiveProbe.bufferRows", Integer::decode),
 		EXISTS_INTERSECTION_PARALLEL_MIN_ESTIMATE("rdf4j.lmdb.existsIntersection.parallelMinEstimate", Long::decode),
-		ISLANDS_FORCE_REUSE_MODE("rdf4j.lmdb.islands.forceReuseMode", s -> s),
+		ISLANDS_FORCE_REUSE_MODE("rdf4j.lmdb.islands.forceReuseMode", s -> switch (s) {
+		case "REEVALUATE_PER_INPUT" -> IslandReuse.REEVALUATE;
+		case "MEMOIZE_BY_KEY" -> IslandReuse.MEMOIZE;
+		default -> IslandReuse.DEFAULT;
+		}),
 		JANINO_THRESHOLD_ROWS("rdf4j.lmdb.janinoCodegen.thresholdRows", Long::decode),
 		LEFT_JOIN_HASH_MAX_ROWS("rdf4j.lmdb.leftjoin.hash.maxRows", Long::decode),
 		LEFT_JOIN_HASH_MIN_PROBES("rdf4j.lmdb.leftjoin.hash.minProbes", Integer::decode),
@@ -363,13 +379,17 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 		MARK_JOIN_MAX_KEYS("rdf4j.lmdb.markJoin.maxKeys", Long::decode),
 		MARK_JOIN_MAX_SWEEP_ROWS("rdf4j.lmdb.markJoin.maxSweepRows", Long::decode),
 		MARK_JOIN_MISS_THRESHOLD("rdf4j.lmdb.markJoin.missThreshold", Long::decode),
-		MEMBERSHIP_IMPL("rdf4j.lmdb.membership.impl", s -> s),
+		MEMBERSHIP_IMPL("rdf4j.lmdb.membership.impl", s -> switch (s) {
+		case "off" -> Membership.OFF;
+		case "hash" -> Membership.HASH;
+		default -> Membership.OTHER;
+		}),
 		MEMBERSHIP_MAX_SIZE("rdf4j.lmdb.membership.maxSize", Long::decode),
 		MEMBERSHIP_MISS_THRESHOLD("rdf4j.lmdb.membership.missThreshold", Integer::decode),
 		MERGE_JOIN_MAX_RUN_ROWS("rdf4j.lmdb.mergeJoin.maxRunRows", Integer::decode),
 		MERGE_JOIN_MIN_ROWS("rdf4j.lmdb.mergeJoin.minRows", Long::decode),
 		NATIVE_FUSED_MAX_BYTES("rdf4j.lmdb.native.fused.maxBytes", Long::decode),
-		NATIVE_BATCH_ROWS("rdf4j.lmdb.nativeBatch.rows", Integer::decode),
+		NATIVE_BATCH_ROWS("rdf4j.lmdb.nativeBatch.rows", s -> Math.clamp(Integer.decode(s), 1, 1 << 16)),
 		NATIVE_GROUP_MAX_BYTES("rdf4j.lmdb.nativeGroup.maxBytes", Long::valueOf),
 		HASH_JOIN_MAX_BUILD_ROWS("rdf4j.lmdb.nativeHashJoin.maxBuildRows", Integer::decode),
 		HASH_JOIN_MIN_ROWS("rdf4j.lmdb.nativeHashJoin.minRows", Long::decode),
@@ -999,8 +1019,12 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 		return configured == null ? 500_000L : configured;
 	}
 
-	public String islandsForceReuseMode() {
-		return (String) value(Value.ISLANDS_FORCE_REUSE_MODE);
+	public boolean forceIslandReevaluation() {
+		return value(Value.ISLANDS_FORCE_REUSE_MODE) == IslandReuse.REEVALUATE;
+	}
+
+	public boolean forceIslandMemoization() {
+		return value(Value.ISLANDS_FORCE_REUSE_MODE) == IslandReuse.MEMOIZE;
 	}
 
 	public long janinoThresholdRows() {
@@ -1038,9 +1062,13 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 		return configured == null ? 64L : configured;
 	}
 
-	public String membershipImpl() {
-		String configured = (String) value(Value.MEMBERSHIP_IMPL);
-		return configured == null ? "hash" : configured;
+	public boolean membershipEnabled() {
+		return value(Value.MEMBERSHIP_IMPL) != Membership.OFF;
+	}
+
+	public boolean hashMembershipEnabled() {
+		Object mode = value(Value.MEMBERSHIP_IMPL);
+		return mode == null || mode == Membership.HASH;
 	}
 
 	public long membershipMaxSize() {

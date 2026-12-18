@@ -2261,7 +2261,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		// Effectful expressions must follow pull demand, including early close and short-circuit consumers.
 		boolean fused = scan != null && scan.rootFilters() == scan.filters().size();
 		int capacity = !replaySafe ? 1
-				: fused ? NativeBatch.rowsForDemand(row.remainingDemand())
+				: fused ? NativeBatch.rowsForDemand(row)
 						: NativeBatch.scanCapacity(arg, row);
 		MultiJoinPlan batchJoin = scan != null && !distinct ? null : multiJoin;
 		if (batchJoin == null && distinct && arg instanceof PatternPlan pattern) {

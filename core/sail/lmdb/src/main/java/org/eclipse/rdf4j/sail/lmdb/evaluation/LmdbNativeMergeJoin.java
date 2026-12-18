@@ -84,7 +84,7 @@ final class LmdbNativeMergeJoin {
 		}
 		Candidate candidate = tryPlanOrdered(plan.join, row, plan.keySeqSlots, false);
 		return candidate == null ? null
-				: costQuote(plan.join, candidate, row, NativeBatch.rowsForDemand(row.remainingDemand()));
+				: costQuote(plan.join, candidate, row, NativeBatch.rowsForDemand(row));
 	}
 
 	private static LmdbNativeCostQuote costQuote(MultiJoinPlan plan, Candidate candidate, RowState row, int capacity) {
@@ -1088,7 +1088,7 @@ final class MergeOrderedRowCursor implements RowCursor {
 	MergeOrderedRowCursor(BatchCursor delegate, RowState row) {
 		this.delegate = delegate;
 		this.row = row;
-		this.batch = new NativeBatch(row.slots.length, NativeBatch.rowsForDemand(row.remainingDemand()));
+		this.batch = new NativeBatch(row.slots.length, NativeBatch.rowsForDemand(row));
 	}
 
 	@Override

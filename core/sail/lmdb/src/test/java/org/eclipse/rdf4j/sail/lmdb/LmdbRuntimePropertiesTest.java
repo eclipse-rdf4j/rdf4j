@@ -31,6 +31,23 @@ class LmdbRuntimePropertiesTest {
 	private static final String NODE_PREDICATE_KERNELS = "rdf4j.lmdb.janinoCodegen.nodePredicates";
 
 	@Test
+	void batchCapacityIsResolvedOnceWithinOperatorBounds() {
+		String key = "rdf4j.lmdb.nativeBatch.rows";
+		String previous = System.setProperty(key, "-1");
+		try {
+			var settings = new LmdbRuntimeProperties();
+			assertThat(settings.nativeBatchRows()).isOne();
+			System.setProperty(key, "0x20000");
+			assertThat(settings.nativeBatchRows()).isOne();
+			assertThat(new LmdbRuntimeProperties().nativeBatchRows()).isEqualTo(1 << 16);
+			System.setProperty(key, "bad");
+			assertThat(new LmdbRuntimeProperties().nativeBatchRows()).isEqualTo(16_384);
+		} finally {
+			restore(key, previous);
+		}
+	}
+
+	@Test
 	void simultaneousFirstReadersPublishOneDecodedValue() throws Exception {
 		String key = "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition";
 		String previous = System.setProperty(key, "0x100000000");

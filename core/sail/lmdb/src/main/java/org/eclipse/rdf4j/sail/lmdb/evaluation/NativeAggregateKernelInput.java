@@ -390,7 +390,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		if (row.encounterOrderRequired || (join.producedMask() & row.boundMask()) != 0L) {
 			return null;
 		}
-		if (!LmdbNativePackedFtree.enabled() || !LmdbNativePackedFtree.borrowedFactorsEnabled()) {
+		if (!row.properties().packedFtreeEnabled() || !row.properties().borrowedFactorsEnabled()) {
 			return alternativePlanCount(row, join);
 		}
 		var packedPlan = LmdbNativePackedFtree.Planner.plan(join, row, new int[0]);
@@ -409,7 +409,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		// Those attempts do not change the expected packed grain, but all belong to its upper envelope.
 		LmdbNativeCostVector fallback = LmdbNativePlanExecutionProfile.profile(join, row, row.boundMask(),
 				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
-		if (LmdbNativeFactorRows.enabled()) {
+		if (row.properties().factorTransportEnabled()) {
 			var factorPlan = LmdbNativePackedFtree.Planner.plan(join, row,
 					LmdbNativeAggregateCompiler.slotsOf(join.producedMask()));
 			if (factorPlan != null) {
@@ -420,7 +420,8 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				}
 				fallback = fallback.plus(factors.total());
 			}
-			try (LmdbNativeStrategyProposal<BatchCursor> batch = join.proposeBatch(row, NativeBatch.configuredRows())) {
+			try (LmdbNativeStrategyProposal<BatchCursor> batch = join.proposeBatch(row,
+					row.properties().nativeBatchRows())) {
 				if (batch != null) {
 					fallback = fallback.plus(batch.costQuote().total());
 					if (batch.costQuote().total().high(HASH_BUILD_ROW) > 0D) {
@@ -451,8 +452,8 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		// transport. When packed projection is unavailable, MultiJoin.openFactors still offers merge first.
 		LmdbNativeCostQuote selected = null;
 		boolean groupedHash = false;
-		if (LmdbNativeFactorRows.enabled()) {
-			int capacity = NativeBatch.configuredRows();
+		if (row.properties().factorTransportEnabled()) {
+			int capacity = row.properties().nativeBatchRows();
 			selected = LmdbNativeMergeJoin.batchQuote(join, row, capacity);
 			if (selected == null) {
 				selected = LmdbNativeHashJoin.factorQuote(join, row, capacity, 0L);

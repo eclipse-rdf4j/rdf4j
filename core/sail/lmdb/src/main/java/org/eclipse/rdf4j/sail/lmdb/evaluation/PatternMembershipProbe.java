@@ -65,7 +65,7 @@ final class PatternMembershipProbe {
 
 	static PatternMembershipProbe tryCreate(Term s, Term p, Term o, Term c, ContextConstraint contexts,
 			boolean namedContextScope) {
-		if ("off".equals(LmdbRuntimeProperties.active().membershipImpl())) {
+		if (!LmdbRuntimeProperties.active().membershipEnabled()) {
 			return null;
 		}
 		Term[] terms = new Term[] { s, p, o, c };
@@ -158,7 +158,7 @@ final class PatternMembershipProbe {
 	}
 
 	boolean build(RowState row) {
-		if (!"hash".equals(row.properties().membershipImpl())) {
+		if (!row.properties().hashMembershipEnabled()) {
 			admission.refuse(RuntimeBuildAdmission.RefusalReason.FAILED);
 			return false;
 		}
