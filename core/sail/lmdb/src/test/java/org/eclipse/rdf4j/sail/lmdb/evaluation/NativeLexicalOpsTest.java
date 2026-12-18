@@ -166,6 +166,11 @@ final class NativeLexicalOpsTest {
 				labels.add(pad + "c\nmcccmé");
 				labels.add(pad + "c\rmc");
 				labels.add(pad + "cccm");
+				labels.add(pad + "com" + pad);
+				labels.add(pad + "c😀m" + pad);
+				labels.add(pad + "c\u2029mcom");
+				labels.add(pad + "c\u0085m");
+				labels.add(pad + "c\u2028m");
 			}
 			long[] ids = store.insert(labels.stream().map(label -> Values.literal(label, "en")).toList());
 			if (overlay) {
@@ -190,7 +195,7 @@ final class NativeLexicalOpsTest {
 				assertEquals(length, codec.lexical(row, 0, id, false, NativeLexicalOps.LENGTH));
 				assertEquals(length,
 						LmdbNativeValueCodec.lexical(row.evaluationScope(), id, true, NativeLexicalOps.LENGTH));
-				for (String needle : List.of("", "c", "m", "a", "aba", "😀", "c😀", "é", "absent", "a\u0301")) {
+				for (String needle : List.of("", "c", "m", "a", "aba", "com", "😀", "c😀", "é", "absent", "a\u0301")) {
 					int index = label.indexOf(needle);
 					int before = index < 0 ? 0 : label.codePointCount(0, index);
 					int after = index < 0 ? 0 : label.codePointCount(index + needle.length(), label.length());

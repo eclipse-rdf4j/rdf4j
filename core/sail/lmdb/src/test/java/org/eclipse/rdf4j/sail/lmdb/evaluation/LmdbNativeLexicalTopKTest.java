@@ -57,9 +57,16 @@ class LmdbNativeLexicalTopKTest {
 			var subject = vf.createIRI("urn:common");
 			connection.begin();
 			connection.add(vf.createBNode("blank"), mixed, subject);
-			for (int i = 0; i < 68000; i++) {
+			// Give the first 64-page group a strictly lower prefix than the winning page.
+			// Publish those IDs first so transaction-local allocation cannot interleave the two ranges.
+			int lowerLabels = 66 * 1024;
+			for (int i = 0; i < lowerLabels + 2048; i++) {
+				if (i == lowerLabels) {
+					connection.commit();
+					connection.begin();
+				}
 				var s = vf.createIRI("urn:s:" + i);
-				String prefix = i < 2048 ? "A" : i < 4096 ? "Middle" : i < 65536 ? "Z-longest-🌲" : "ZZZZ";
+				String prefix = i < 2048 ? "A" : i < 4096 ? "Middle" : i < lowerLabels ? "Z-longest-🌲" : "ZZZZ";
 				var value = vf.createLiteral(prefix + (100000 + i));
 				connection.add(subject, bulk, value);
 				if (i < 8192) {
