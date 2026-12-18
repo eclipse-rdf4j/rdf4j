@@ -64,6 +64,64 @@ class ValueAllocationStateTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void exhaustedFamilySurvivesRollbackAndRecovery(boolean missing, @TempDir File directory) throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(false);
+		var store = new LmdbStore(directory, config);
+		store.init();
+		store.shutDown();
+		var properties = new StoreProperties(directory);
+		assertThat(properties.load()).isTrue();
+		var root = directory.toPath();
+		long transaction = LmdbCompatibilityFixtures.nativeTransactionId(root);
+		byte[] generation = LmdbCompatibilityFixtures.nativeGet(root, "gc_meta", ReferenceCountProof.GENERATION_KEY);
+		byte[] proof = LmdbCompatibilityFixtures.nativeGet(root, "gc_meta", ValueAllocationState.KEY);
+		var allocations = new ValueAllocationState();
+		assertThat(allocations.restore(ByteBuffer.wrap(proof), generation, transaction)).isTrue();
+		allocations.observe(ValueIds.T_BNODE, ReferenceCountProof.MAX_NEXT_ID - 2);
+		LmdbCompatibilityFixtures.nativePut(root, "gc_meta", ValueAllocationState.KEY,
+				allocations.encode(generation, transaction + 1));
+
+		var factory = SimpleValueFactory.getInstance();
+		var last = factory.createBNode("last");
+		var extra = factory.createBNode("overflow");
+		var independent = factory.createLiteral("independent");
+		var values = new File(directory, "values");
+		var writer = new ValueStore(values, properties, config);
+		long id;
+		try {
+			writer.startTransaction(true);
+			id = writer.storeValue(last);
+			writer.commit();
+			assertThat(ValueIds.referenceOrdinal(id)).isEqualTo(ReferenceCountProof.MAX_NEXT_ID - 1);
+		} finally {
+			writer.close();
+		}
+		if (missing) {
+			LmdbCompatibilityFixtures.nativePut(root, "gc_meta", ValueAllocationState.KEY, null);
+		}
+		for (int pass = 0; pass < 2; pass++) {
+			var reopened = new ValueStore(values, properties, config);
+			try {
+				assertThat(reopened.getValue(id)).isEqualTo(last);
+				reopened.startTransaction(true);
+				assertThatThrownBy(() -> reopened.storeValue(extra)).isInstanceOf(IOException.class)
+						.hasMessageContaining("family exhausted");
+				reopened.rollback();
+				if (pass == 0) {
+					reopened.startTransaction(true);
+					assertThat(ValueIds.referenceOrdinal(reopened.storeValue(independent))).isEqualTo(1);
+					reopened.commit();
+				} else {
+					assertThat(reopened.getValue(reopened.getId(independent))).isEqualTo(independent);
+				}
+			} finally {
+				reopened.close();
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void missingOrStaleProofReconstructsIndependentFamilyBounds(boolean missing, @TempDir File directory)
 			throws Exception {
 		var config = new LmdbStoreConfig().setInlineLiterals(false);
