@@ -329,6 +329,17 @@ class LmdbOverlayRootCursorBoundTest {
 						var adjacency = new LmdbDirectNativeAdjacency(view, PREDICATE, ordinal, PLANE,
 								new LmdbAdjacencyArenaCatalog[] { base.arenaCatalog(), catalog }, base.contextCatalog(),
 								Runnable::run)) {
+					long replacement = adjacency.find(uri(1));
+					long first = adjacency.find(roots[0]);
+					long last = adjacency.find(roots[roots.length - 1]);
+					assertThat(adjacency.neighborAt(replacement, 999)).isEqualTo(uri(1000));
+					assertThat(adjacency.size(first)).isOne();
+					assertThat(adjacency.size(last)).isOne();
+					assertThat(adjacency.size(replacement)).isEqualTo(1000);
+					assertThat(adjacency.neighborAt(replacement, 0)).isEqualTo(uri(1));
+					assertThat(adjacency.neighborAt(first, 0)).isEqualTo(NEIGHBOR);
+					assertThat(adjacency.size(last)).isOne();
+					assertThat(adjacency.contextAt(first, 0)).isZero();
 					long beforePlan = account.totalChargedBytes();
 					long shift = adjacency.pageCount() - physical;
 					long afterPlan = account.totalChargedBytes();

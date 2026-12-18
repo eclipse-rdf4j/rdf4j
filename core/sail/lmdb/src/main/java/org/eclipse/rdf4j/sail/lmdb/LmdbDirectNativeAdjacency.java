@@ -109,8 +109,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	private final LmdbAdjacencyLookupContext searchContext = new LmdbAdjacencyLookupContext();
 	private final LmdbAdjacencyRunCodec.RunCursor runCursor = new LmdbAdjacencyRunCodec.RunCursor();
 	private final LmdbAdjacencyOverlaySet.LatestRowLookup latestRowLookup = new LmdbAdjacencyOverlaySet.LatestRowLookup();
-	/** Allocated only when the range planner asks for an ordered-integer proof. */
-	private ImmutablePagedQuadCsfIndex.RowCursor orderedDomainRowCursor;
+	/** Independent of the payload cursor so a degree probe cannot evict a materialized run. */
+	private ImmutablePagedQuadCsfIndex.RowCursor baseMetadataCursor;
+	private long singletonHandle;
 
 	/** Single-threaded probe scope (probe contract): one materialized run cached per adapter. */
 	private long cachedHandle = Long.MIN_VALUE;
@@ -445,7 +446,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		enumeratedOrdinal = -1L;
 		enumerationBaseOrdinal = 0L;
 		enumerationChangeIndex = 0;
-		orderedDomainRowCursor = null;
+		baseMetadataCursor = null;
+		singletonHandle = 0;
 		// Disarm the resolve cache before another predicate is bound or close releases the buffers.
 		cachedHandle = Long.MIN_VALUE;
 		cachedSize = -1L;
@@ -647,6 +649,13 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 				existenceOnly);
 	}
 
+	private ImmutablePagedQuadCsfIndex.RowCursor baseMetadata() {
+		if (baseMetadataCursor == null) {
+			baseMetadataCursor = new ImmutablePagedQuadCsfIndex.RowCursor();
+		}
+		return baseMetadataCursor;
+	}
+
 	@Override
 	public long size(long runHandle) {
 		if (runHandle == decodedHandle && decodedBase != null && decodedToken > 0) {
@@ -654,6 +663,19 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		}
 		if (runHandle == cachedHandle) {
 			return cachedSize;
+		}
+		// Primary CSF handles already contain a page and row. A degree needs neither a
+		// composite source binding nor decoder state for neighbors and contexts.
+		if (baseCsf != null && sourceIndexOf(runHandle) == 0 && sources[0].isCsfHandle(localOf(runHandle))) {
+			ensureOpen();
+			var row = baseMetadata();
+			singletonHandle = 0;
+			baseCsf.resolveContextSlice(runHandle & LmdbAdjacencyArena.MAX_U40_VALUE, row, -1L);
+			long count = row.edgeCount();
+			if (count == 1) {
+				singletonHandle = runHandle;
+			}
+			return count;
 		}
 		resolve(runHandle);
 		return cachedSize;
@@ -663,6 +685,11 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	public long neighborAt(long runHandle, long runOffset) {
 		if (runHandle == decodedHandle && decodedBase != null && decodedToken > 0) {
 			return decodedBase.decodedNeighborAt(decodedToken, runOffset);
+		}
+		// A singleton reached through size already has its row coordinates. No buffer is needed.
+		if (runOffset == 0 && runHandle != 0 && runHandle == singletonHandle) {
+			recordBaseProbes(1L);
+			return baseMetadataCursor.neighborAt(0);
 		}
 		resolve(runHandle);
 		checkElementOffset(runOffset);
@@ -1559,11 +1586,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			long first;
 			long last;
 			if (cursor.directBaseRun) {
-				ImmutablePagedQuadCsfIndex.RowCursor row = orderedDomainRowCursor;
-				if (row == null) {
-					row = new ImmutablePagedQuadCsfIndex.RowCursor();
-					orderedDomainRowCursor = row;
-				}
+				var row = baseMetadata();
+				singletonHandle = 0;
 				baseCsf.resolve(cursor.baseCursor.localReference(), row);
 				if (!row.orderedIntegerDomain()) {
 					return null;
