@@ -388,6 +388,10 @@ class CsfRootDomainTest {
 						.isNotSameAs(index.rootDomain(2, 0));
 				long built = CsfAdaptiveMemory.claimedBytes();
 				assertThat(built).as("construction-time domain reservation").isGreaterThan(before);
+				// Three regular page layouts over two distinct membership vectors. Even with holes
+				// in the keys, rank directly determines the page and row in each partition.
+				assertThat(built - before).as("two memberships plus constant-sized regular locators")
+						.isLessThanOrEqualTo(2 * CsfRootDomain.membershipBytes(129) + 512);
 				for (int predicate = 0; predicate < 3; predicate++) {
 					var cursor = index.keyDomain(predicate, 0).cursor();
 					for (int i = 1; i <= 8193; i++) {

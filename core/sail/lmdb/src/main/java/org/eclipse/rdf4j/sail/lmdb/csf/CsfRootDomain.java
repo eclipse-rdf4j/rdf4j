@@ -106,11 +106,14 @@ final class CsfRootDomain {
 	/** Physical page heads can differ even for identical root sets. Rank the page starts within a 64-row group. */
 	static final class Route {
 		final CsfRootDomain domain;
+		private final int firstPage;
 		private final long[] starts;
 		private final int[] priorPages;
 		private final int[] pages;
 		private final int[] firstRanks;
 		private int owners = 1;
+
+		static final long REGULAR_BYTES = 64L;
 
 		static long locatorBytes(int groups, int pages) {
 			return 128L + 12L * groups + 4L * (groups & 1) + 8L * pages + 8L * (pages & 1);
@@ -122,13 +125,30 @@ final class CsfRootDomain {
 
 		synchronized void release() {
 			if (--owners == 0) {
-				CsfAdaptiveMemory.releaseClaim(locatorBytes(starts.length, pages.length));
+				CsfAdaptiveMemory.releaseClaim(regular() ? REGULAR_BYTES : locatorBytes(starts.length, pages.length));
 				domain.release();
 			}
 		}
 
+		// When every nonterminal page is full and no row continues, rank alone
+		// locates the row. Holes in the RDF IDs do not affect this property.
+		Route(CsfRootDomain domain, int firstPage) {
+			this.domain = domain;
+			this.firstPage = firstPage;
+			starts = null;
+			priorPages = null;
+			pages = null;
+			firstRanks = null;
+			domain.acquire();
+		}
+
+		boolean regular() {
+			return starts == null;
+		}
+
 		Route(CsfRootDomain domain, long[] starts, int[] pages, int[] firstRanks) {
 			this.domain = domain;
+			firstPage = pages[0];
 			this.starts = starts;
 			this.pages = pages;
 			this.firstRanks = firstRanks;
@@ -142,10 +162,15 @@ final class CsfRootDomain {
 		}
 
 		int firstPage() {
-			return pages[0];
+			return firstPage;
 		}
 
 		long reference(int rank) {
+			if (regular()) {
+				return ImmutablePagedQuadCsfIndex.packLocalReference(
+						firstPage + rank / CompactCsfPageFormat.MAX_ROWS_PER_PAGE,
+						rank % CompactCsfPageFormat.MAX_ROWS_PER_PAGE);
+			}
 			int group = rank >>> 6;
 			long through = -1L >>> (63 - (rank & 63));
 			int page = priorPages[group] + Long.bitCount(starts[group] & through);

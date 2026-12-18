@@ -390,14 +390,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return null;
 		}
 		int words = Math.toIntExact((lastOffset >>> 6) + 1);
-		long claim = CsfAdaptiveMemory.tryClaim(CsfRootDomain.membershipBytes(words)
-				+ CsfRootDomain.Route.locatorBytes(groups, pages));
+		var layout = SharedPartitionLookup.directOrdinalLayout(this, partition, partitionRows(partition));
+		long locatorBytes = layout.direct ? CsfRootDomain.Route.REGULAR_BYTES
+				: CsfRootDomain.Route.locatorBytes(groups, pages);
+		long claim = CsfAdaptiveMemory.tryClaim(CsfRootDomain.membershipBytes(words) + locatorBytes);
 		if (claim == 0) {
 			return null;
 		}
 		CsfRootDomain.Route route = null;
 		try {
-			route = buildRoute(interner, partition, base, words, groups, pages);
+			route = buildRoute(interner, partition, base, words, groups, pages, layout.firstPage);
 			return route;
 		} finally {
 			if (route == null) {
@@ -407,11 +409,12 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	}
 
 	private CsfRootDomain.Route buildRoute(CsfDomainInterner interner, int partition, long base, int words,
-			int groups, int pages) {
+			int groups, int pages, int regularFirstPage) {
 		long[] bits = new long[words];
-		long[] starts = new long[groups];
-		int[] heads = new int[pages];
-		int[] ranks = new int[pages];
+		boolean regular = regularFirstPage >= 0;
+		long[] starts = regular ? null : new long[groups];
+		int[] heads = regular ? null : new int[pages];
+		int[] ranks = regular ? null : new int[pages];
 		int head = -1;
 		int rank = 0;
 		var cursor = new KeyCursor(this, partition, false, 0, partitionRows(partition));
@@ -422,16 +425,19 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				return null;
 			}
 			bits[(int) (offset >>> 6)] |= 1L << (offset & 63);
-			int page = unpackPageId(cursor.localReference());
-			if (head < 0 || heads[head] != page) {
-				heads[++head] = page;
-				ranks[head] = rank;
-				starts[rank >>> 6] |= 1L << (rank & 63);
+			if (!regular) {
+				int page = unpackPageId(cursor.localReference());
+				if (head < 0 || heads[head] != page) {
+					heads[++head] = page;
+					ranks[head] = rank;
+					starts[rank >>> 6] |= 1L << (rank & 63);
+				}
 			}
 			rank++;
 		}
 		var domain = interner.intern(new CsfRootDomain(base, bits));
-		return new CsfRootDomain.Route(domain, starts, heads, ranks);
+		return regular ? new CsfRootDomain.Route(domain, regularFirstPage)
+				: new CsfRootDomain.Route(domain, starts, heads, ranks);
 	}
 
 	private CsfRootDomain.Route routeFor(int partition) {
@@ -2841,9 +2847,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			this.exactAt = exactThreshold(rowCount);
 			this.decodeAt = decodeThreshold(rowCount);
 			this.decodedRetryAt = decodeAt;
-			DirectOrdinalLayout layout = directOrdinalLayout(owner, partition, rowCount);
-			this.directOrdinalLayout = layout.direct;
-			this.firstDirectoryPage = layout.firstPage;
+			var route = owner.routeFor(partition);
+			if (route != null) {
+				directOrdinalLayout = route.regular();
+				// A retained route can move when a preceding partition changes size.
+				firstDirectoryPage = owner.firstPage(owner.partitionStart(partition));
+			} else {
+				DirectOrdinalLayout layout = directOrdinalLayout(owner, partition, rowCount);
+				directOrdinalLayout = layout.direct;
+				firstDirectoryPage = layout.firstPage;
+			}
 		}
 
 		/** Returns a positive local u40 page/row coordinate, or zero for a miss. */
