@@ -36,6 +36,8 @@ final class LmdbAdjacencyOptimizationTelemetry {
 	private Long rootsVisited;
 	private Long fibersVisited;
 	private Long pagesVisited;
+	private Long shardsReduced;
+	private Long shardsRejected;
 	private Long rootKindHeaderChecks;
 	private Long rootKindHeaderHits;
 	private Long kindCountHeaders;
@@ -101,6 +103,14 @@ final class LmdbAdjacencyOptimizationTelemetry {
 
 	void fibersVisited(long count) {
 		fibersVisited = add(fibersVisited, count);
+	}
+
+	void uniformShard(boolean accepted) {
+		if (accepted) {
+			shardsReduced = add(shardsReduced, 1L);
+		} else {
+			shardsRejected = add(shardsRejected, 1L);
+		}
 	}
 
 	void pageVisited() {
@@ -290,6 +300,8 @@ final class LmdbAdjacencyOptimizationTelemetry {
 		rootsVisited = mergeAdd(rootsVisited, other.rootsVisited);
 		fibersVisited = mergeAdd(fibersVisited, other.fibersVisited);
 		pagesVisited = mergeAdd(pagesVisited, other.pagesVisited);
+		shardsReduced = mergeAdd(shardsReduced, other.shardsReduced);
+		shardsRejected = mergeAdd(shardsRejected, other.shardsRejected);
 		rootKindHeaderChecks = mergeAdd(rootKindHeaderChecks, other.rootKindHeaderChecks);
 		rootKindHeaderHits = mergeAdd(rootKindHeaderHits, other.rootKindHeaderHits);
 		kindCountHeaders = mergeAdd(kindCountHeaders, other.kindCountHeaders);
@@ -326,6 +338,8 @@ final class LmdbAdjacencyOptimizationTelemetry {
 		publishMetric(expression, "nativeAdjacencyRootsVisitedActual", rootsVisited);
 		publishMetric(expression, "nativeAdjacencyFibersVisitedActual", fibersVisited);
 		publishMetric(expression, "nativeAdjacencyPagesVisitedActual", pagesVisited);
+		publishMetric(expression, "nativeAdjacencyShardsReducedActual", shardsReduced);
+		publishMetric(expression, "nativeAdjacencyShardsRejectedActual", shardsRejected);
 		publishMetric(expression, "nativeAdjacencyRootKindHeaderChecksActual", rootKindHeaderChecks);
 		publishMetric(expression, "nativeAdjacencyRootKindHeaderHitsActual", rootKindHeaderHits);
 		publishMetric(expression, "nativeAdjacencyKindCountHeadersActual", kindCountHeaders);

@@ -262,10 +262,15 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				if (pages == null) {
 					return RecipeCount.unavailable("page cursor unavailable");
 				}
-				while (pages.advance()) {
+				boolean reduceShards = canReduceGraphShard(requiredIds);
+				while (true) {
+					boolean shard = reduceShards && pages.tryAdvanceCommonContextShard();
+					if (!shard && !pages.advance()) {
+						break;
+					}
 					cancellation.check();
 					LmdbNativeProbeDeadline.poll(0);
-					headers += 2D; // the exact opener performs coverage and reduction passes
+					headers += shard ? 1D : 2D;
 					boolean common = pages.hasCommonContext();
 					long quads = pages.quadCount();
 					totalQuads += quads;
@@ -275,6 +280,13 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 						continue;
 					}
 					allRowsSelected &= common;
+					if (shard) {
+						updatesPayload++;
+						updatesDomain++;
+						reducedIfPayload = true;
+						reducedIfDomain = true;
+						continue;
+					}
 					long rows = pages.rowCount();
 					boolean rootKind = (kindMask & 1 << S) != 0 && !pages.uniformRowTermKind();
 					boolean neighborKind = (kindMask & 1 << O) != 0 && !pages.uniformNeighborTermKind();
@@ -330,6 +342,10 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		}
 		return new RecipeCount(planes, headers, decodedPayload, updatesPayload, 0D, payloadIfPayload,
 				reducedIfPayload, null);
+	}
+
+	private boolean canReduceGraphShard(int requiredIds) {
+		return ((requiredIds | kindMask) & ((1 << S) | (1 << O))) == 0;
 	}
 
 	private RecipeQuote inspectRecipe() throws IOException {
@@ -933,7 +949,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 					if (pages == null) {
 						return unavailable(exact, "page cursor unavailable");
 					}
-					while (pages.advance()) {
+					while (pages.tryAdvanceCommonContextShard() || pages.advance()) {
 						checkCancelled(cancellation);
 						boolean selected = pages.hasCommonContext() && acceptsContext(pages.commonContext());
 						allRowsSelected &= selected;
@@ -988,7 +1004,24 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 					if (pages == null) {
 						return unavailable(exact, "page cursor unavailable");
 					}
-					while (pages.advance()) {
+					boolean reduceShards = excluded == null && canReduceGraphShard(requiredIds);
+					while (true) {
+						if (reduceShards && pages.tryAdvanceCommonContextShard()) {
+							checkCancelled(cancellation);
+							ids[C] = pages.commonContext();
+							boolean selected = acceptsContext(ids[C]);
+							if (telemetry != null) {
+								telemetry.uniformShard(selected);
+							}
+							if (selected) {
+								ids[S] = ids[O] = UNKNOWN;
+								collector.accept(ids, pages.quadCount());
+							}
+							continue;
+						}
+						if (!pages.advance()) {
+							break;
+						}
 						checkCancelled(cancellation);
 						if (telemetry != null) {
 							telemetry.pageVisited();

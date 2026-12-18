@@ -1356,11 +1356,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	}
 
 	private long pageFirstRow(int page) {
-		return UnsafeAccess.getLongLE(pageAddress(page) + CompactCsfPageFormat.FIRST_ROW_AT);
+		int shard = shardForPage(page);
+		return shardAt(shard).pageFirstRow(page - firstPage(shard));
 	}
 
 	private long pageLastRow(int page) {
-		return UnsafeAccess.getLongLE(pageAddress(page) + CompactCsfPageFormat.LAST_ROW_AT);
+		int shard = shardForPage(page);
+		return shardAt(shard).pageLastRow(page - firstPage(shard));
 	}
 
 	private PageWindow pageWindow(int first, int end, long row, int update) {
@@ -2063,13 +2065,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 						& CompactCsfPageFormat.FLAG_CONTINUATION) == 0;
 	}
 
-	/**
-	 * Header-only test of whether {@code globalPageId} is an extent continuation of {@code expectedRow}, without fully
-	 * resolving the page into a reader. Used to peek along an extent chain so the caller's working reader keeps its
-	 * currently-loaded page instead of being re-pointed (and later re-resolved) just to probe the next page.
-	 */
+	/** Check the immutable directory without opening a continuation page. */
 	private boolean isExtentContinuation(int globalPageId, long expectedRow) {
-		return CsfShard.isContinuation(pageAddress(globalPageId), expectedRow);
+		int shard = shardForPage(globalPageId);
+		return shardAt(shard).pageIsContinuation(globalPageId - firstPage(shard), expectedRow);
 	}
 
 	int shardForPage(int pageId) {
@@ -5369,6 +5368,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private int page;
 		private boolean payloadBound;
 		private int payloadOpens;
+		private boolean shardReady;
 
 		private PageCursor(ImmutablePagedQuadCsfIndex owner, int partition, long fromPage, long toPage) {
 			this.owner = owner;
@@ -5382,9 +5382,39 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			pagesRemaining = toPage - fromPage;
 		}
 
+		/** Consume only a complete uniform shard. A clipped or mixed range stays available to advance(). */
+		@InternalUseOnly
+		public boolean tryAdvanceCommonContextShard() {
+			ensureOwnerOpen();
+			if (pagesRemaining == 0 || shardIndex >= shardEnd) {
+				return false;
+			}
+			if (localPage != 0) {
+				if (current == null || localPage != current.pageCount()) {
+					return false;
+				}
+				shardIndex++;
+				localPage = 0;
+				if (shardIndex >= shardEnd) {
+					return false;
+				}
+			}
+			CsfShard shard = owner.shardAt(shardIndex);
+			if (shard.pageCount() > pagesRemaining || !shard.hasCommonContext()) {
+				return false;
+			}
+			current = shard;
+			shardIndex++;
+			pagesRemaining -= shard.pageCount();
+			ready = false;
+			shardReady = true;
+			return true;
+		}
+
 		public boolean advance() {
 			ensureOwnerOpen();
 			ready = false;
+			shardReady = false;
 			while (pagesRemaining > 0L && shardIndex < shardEnd) {
 				CsfShard shard = owner.shardAt(shardIndex);
 				if (localPage < shard.pageCount()) {
@@ -5412,6 +5442,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		public long quads() {
+			if (shardReady) {
+				ensureOwnerOpen();
+				return current.quadCount();
+			}
 			ensurePageReady();
 			return Integer.toUnsignedLong(current.summaryInt(page, CompactCsfPageFormat.QUAD_COUNT_AT));
 		}
@@ -5499,12 +5533,20 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		@Override
 		public boolean hasCommonContext() {
+			if (shardReady) {
+				ensureOwnerOpen();
+				return true;
+			}
 			ensurePageReady();
 			return headerFlag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT);
 		}
 
 		@Override
 		public long commonContext() {
+			if (shardReady) {
+				ensureOwnerOpen();
+				return current.commonContext();
+			}
 			ensurePageReady();
 			if (!hasCommonContext()) {
 				throw new IllegalStateException("page does not have a common context");
@@ -5514,7 +5556,6 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		/** Exact graph count for this physical page; common pages read only their header. */
 		public long countContext(long rawContext, boolean existenceOnly) {
-			ensurePageReady();
 			if (hasCommonContext()) {
 				long count = commonContext() == rawContext ? quads() : 0L;
 				return existenceOnly ? Math.min(1L, count) : count;

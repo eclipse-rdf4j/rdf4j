@@ -721,6 +721,37 @@ class LmdbNativeCensusAggregateTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	void uniformGraphGroupsReduceShardsWithoutVisitingPages() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			connection.begin();
+			connection.clear();
+			IRI p = vf.createIRI(EX + "p");
+			IRI q = vf.createIRI(EX + "q");
+			IRI g = vf.createIRI(EX + "g");
+			IRI h = vf.createIRI(EX + "h");
+			for (int i = 0; i < 4096; i++) {
+				IRI subject = vf.createIRI(EX + i);
+				IRI object = vf.createIRI(EX + (i + 1));
+				connection.add(subject, p, object, g);
+				connection.add(subject, q, object, h);
+			}
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		String query = "SELECT ?g ?p (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g ?p";
+		assertParity(query, LmdbNativeCensusAggregate.PATH);
+		assertParity(query);
+		for (String strategy : new String[] { LmdbNativeCensusAggregate.PATH, null }) {
+			assertThat(telemetry(query, strategy))
+					.contains("nativeExecutionPath=adjacencyCensus", "nativeAdjacencyShardsReducedActual=2")
+					.doesNotContain("nativeAdjacencyPagesVisitedActual=")
+					.contains("decoded=root:0,neighbor:0,context:0");
+		}
+	}
+
+	@Test
 	void globalCensusIsSelectedUnforcedWhenHeadersAndMetadataAnswerIt() {
 		// 24000 quads on homogeneous pages: the census answers COUNT(DISTINCT ?s/?o) from node metadata and the rest
 		// from page headers, so it must out-price the sequential path instead of quoting a payload decode per quad

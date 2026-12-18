@@ -4527,7 +4527,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		try (LmdbDirectNativeAdjacency.DirectPageCursor pages = adjacency.openPageCursor()) {
 			if (pages != null) {
 				long count = 0L;
-				while (pages.advance()) {
+				while (pages.tryAdvanceCommonContextShard() || pages.advance()) {
 					if (cancellationPoll != null) {
 						cancellationPoll.run();
 					}

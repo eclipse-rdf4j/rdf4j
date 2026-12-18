@@ -1720,6 +1720,15 @@ public interface NativeLmdbQuerySource {
 
 			boolean advance();
 
+			/**
+			 * Advance over a complete, visible shard with one context. Only commonContext(), hasCommonContext() and
+			 * quadCount() are available on success. A refusal consumes nothing.
+			 */
+			@InternalUseOnly
+			default boolean tryAdvanceCommonContextShard() {
+				return false;
+			}
+
 			int rowCount();
 
 			int fiberCount();

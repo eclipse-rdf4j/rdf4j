@@ -23,6 +23,39 @@ import org.junit.jupiter.api.Test;
 
 class CsfRangeCursorTest {
 	@Test
+	void uniformContinuationConsumesOnlyCompleteShardWindows() {
+		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+			builder.beginRow(0, 0, 130);
+			for (int i = 0; i < 40_000; i++) {
+				builder.pair(258 + 128L * i, 0);
+			}
+			builder.endRow();
+		}), (nativeBytes, javaBytes) -> () -> {
+		})) {
+			var domain = index.keyDomain(0, 0);
+			assertThat(domain.pageCount()).isGreaterThan(1);
+			assertThat(index.shardCount()).isOne();
+			var whole = domain.pageCursor();
+			assertThat(whole.tryAdvanceCommonContextShard()).isTrue();
+			assertThat(whole.countContext(0, false)).isEqualTo(40_000);
+			assertThat(whole.countContext(0, true)).isOne();
+			assertThat(whole.countContext(42, false)).isZero();
+			assertThat(whole.payloadOpens()).isZero();
+			assertThatThrownBy(whole::roots).isInstanceOf(IllegalStateException.class);
+			assertThat(whole.advance()).isFalse();
+			long total = 0;
+			for (var clipped : List.of(domain.pageCursor(0, 1), domain.pageCursor(1, domain.pageCount()))) {
+				assertThat(clipped.tryAdvanceCommonContextShard()).isFalse();
+				while (clipped.advance()) {
+					total += clipped.countContext(0, false);
+				}
+				assertThat(clipped.payloadOpens()).isZero();
+			}
+			assertThat(total).isEqualTo(40_000);
+		}
+	}
+
+	@Test
 	void mixedContinuationOpensOnlyTheResidualShard() {
 		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(CsfRangeCursorTest::feed, builder -> {
 			builder.beginContinuationRow(0, 0, 130);
@@ -36,9 +69,10 @@ class CsfRangeCursorTest {
 		}), (nativeBytes, javaBytes) -> () -> {
 		})) {
 			var cursor = index.keyDomain(0, 0).pageCursor();
-			assertThat(cursor.advance()).isTrue();
+			assertThat(cursor.tryAdvanceCommonContextShard()).isTrue();
 			assertThat(cursor.countContext(42, false)).isZero();
 			assertThat(cursor.payloadOpens()).isZero();
+			assertThat(cursor.tryAdvanceCommonContextShard()).isFalse();
 			assertThat(cursor.advance()).isTrue();
 			assertThat(cursor.firstRoot()).isEqualTo(130);
 			assertThat(cursor.minNeighbor()).isEqualTo(514);
@@ -80,6 +114,29 @@ class CsfRangeCursorTest {
 			assertThat(cursor.nativeAddress()).isNotZero();
 			assertThat(cursor.advance()).isFalse();
 			assertThatThrownBy(cursor::quads).isInstanceOf(IllegalStateException.class);
+		}
+	}
+
+	@Test
+	void shardBoundsAndContinuationChecksAvoidPageHeaders() throws IOException {
+		try (var bytes = getClass().getResourceAsStream("CsfShard.class")) {
+			var methods = ClassFile.of()
+					.parse(bytes.readAllBytes())
+					.methods()
+					.stream()
+					.filter(method -> List.of("pageIsContinuation", "pageLastRow", "pageFirstQuadOrdinal")
+							.contains(method.methodName().stringValue()))
+					.toList();
+			assertThat(methods).hasSize(4);
+			for (var method : methods) {
+				assertThat(method.code()
+						.orElseThrow()
+						.elementStream()
+						.filter(InvokeInstruction.class::isInstance)
+						.map(instruction -> ((InvokeInstruction) instruction).name().stringValue()))
+								.as(method.methodName().stringValue())
+								.doesNotContain("validatedPageAddress", "pageAddress", "isContinuation");
+			}
 		}
 	}
 

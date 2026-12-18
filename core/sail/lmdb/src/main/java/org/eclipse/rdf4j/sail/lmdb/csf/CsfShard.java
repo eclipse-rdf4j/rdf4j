@@ -41,6 +41,9 @@ final class CsfShard {
 	private static final int KIND_COUNTS = MAX_VALUE + Long.BYTES;
 	private static final int SUMMARY_BYTES = KIND_COUNTS + 6 * Integer.BYTES;
 	private static final int HEADER_BYTES = 64;
+	// Unused header words. The flag is independent of the context so every raw ID remains representable.
+	private static final int UNIFORM_GRAPH_AT = 12;
+	private static final int GRAPH_AT = 48;
 	private static final int ENTRY_BYTES = 32;
 	private static final int PAGE_ADDRESS_AT = 0;
 	private static final int FIRST_ROW_AT = 8;
@@ -103,6 +106,23 @@ final class CsfShard {
 			CompactCsfPageReader.validatePage(source);
 			writeSummary(i, source);
 		}
+		long graph = summaryLong(0, CompactCsfPageFormat.COMMON_CONTEXT_AT);
+		for (int i = 0; i < pageCount; i++) {
+			if ((summaryInt(i, 0) & CompactCsfPageFormat.FLAG_COMMON_CONTEXT) == 0
+					|| summaryLong(i, CompactCsfPageFormat.COMMON_CONTEXT_AT) != graph) {
+				return;
+			}
+		}
+		UnsafeAccess.putLongLE(address + GRAPH_AT, graph);
+		UnsafeAccess.putIntLE(address + UNIFORM_GRAPH_AT, 1);
+	}
+
+	boolean hasCommonContext() {
+		return UnsafeAccess.getIntLE(address + UNIFORM_GRAPH_AT) != 0;
+	}
+
+	long commonContext() {
+		return UnsafeAccess.getLongLE(address + GRAPH_AT);
 	}
 
 	static long nativeBytesFor(int pageCount, long pageCapacityBytes) {
@@ -294,10 +314,14 @@ final class CsfShard {
 		return pageAddress(localPage);
 	}
 
-	private long pageAddress(int localPage) {
+	private void checkPage(int localPage) {
 		if (localPage < 0 || localPage >= pageCount) {
 			throw new IllegalArgumentException("local page out of range: " + localPage + " of " + pageCount);
 		}
+	}
+
+	private long pageAddress(int localPage) {
+		checkPage(localPage);
 		long pageAddress = UnsafeAccess.getLongLE(entry(localPage) + PAGE_ADDRESS_AT);
 		if (pageAddress == 0) {
 			throw new IllegalStateException("CSF shard page address is null");
@@ -311,23 +335,17 @@ final class CsfShard {
 	}
 
 	boolean pageIsContinuation(int localPage) {
-		long pageAddress = validatedPageAddress(localPage);
-		return (UnsafeAccess.getUnsignedShortLE(pageAddress + CompactCsfPageFormat.FLAGS_AT)
-				& CompactCsfPageFormat.FLAG_CONTINUATION) != 0;
+		checkPage(localPage);
+		return (summaryInt(localPage, 0) & CompactCsfPageFormat.FLAG_CONTINUATION) != 0;
 	}
 
 	boolean pageIsContinuation(int localPage, long expectedRow) {
-		return isContinuation(validatedPageAddress(localPage), expectedRow);
-	}
-
-	static boolean isContinuation(long pageAddress, long expectedRow) {
-		return (UnsafeAccess.getUnsignedShortLE(pageAddress + CompactCsfPageFormat.FLAGS_AT)
-				& CompactCsfPageFormat.FLAG_CONTINUATION) != 0
-				&& UnsafeAccess.getLongLE(pageAddress + CompactCsfPageFormat.FIRST_ROW_AT) == expectedRow;
+		return pageIsContinuation(localPage) && pageFirstRow(localPage) == expectedRow;
 	}
 
 	long pageLastRow(int localPage) {
-		return UnsafeAccess.getLongLE(validatedPageAddress(localPage) + CompactCsfPageFormat.LAST_ROW_AT);
+		checkPage(localPage);
+		return summaryLong(localPage, CompactCsfPageFormat.LAST_ROW_AT);
 	}
 
 	int findRow(int localPage, long row) {
@@ -354,13 +372,14 @@ final class CsfShard {
 	}
 
 	long pageFirstQuadOrdinal(int localPage) {
+		checkPage(localPage);
 		if (quadCount <= 0xffff_ffffL) {
 			return Integer.toUnsignedLong(UnsafeAccess.getIntLE(entry(localPage) + FIRST_QUAD_ORDINAL_AT));
 		}
 		// Never truncate ranks if a future encoding packs more than 2^32 quads in a shard.
 		long total = 0;
 		for (int i = 0; i < localPage; i++) {
-			total += UnsafeAccess.getIntLE(validatedPageAddress(i) + CompactCsfPageFormat.QUAD_COUNT_AT);
+			total += Integer.toUnsignedLong(summaryInt(i, CompactCsfPageFormat.QUAD_COUNT_AT));
 		}
 		return total;
 	}

@@ -1147,6 +1147,11 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		}
 
 		@Override
+		public boolean tryAdvanceCommonContextShard() {
+			return overlay == null && delegate.tryAdvanceCommonContextShard();
+		}
+
+		@Override
 		public boolean advance() {
 			if (overlay == null) {
 				return delegate.advance();
