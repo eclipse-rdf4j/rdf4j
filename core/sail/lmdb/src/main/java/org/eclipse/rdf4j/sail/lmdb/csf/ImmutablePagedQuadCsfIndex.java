@@ -4898,6 +4898,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private int locatedLocalRow;
 		private int locatedLocalOrdinal;
 		private int loadedPageId = CompactCsfPageFormat.NO_PAGE;
+		// A sequence of neighboring roots can use the same validated degree column. Payload
+		// traversal may visit continuations, so this page is independent of loadedPageId.
+		private int degreePage = CompactCsfPageFormat.NO_PAGE;
+		private int degreeRows;
+		private int uniformDegree;
+		private boolean degreeOrdered;
+		private long degreeAddress;
 		// Full rows are contiguous. Their page ranks already live in the immutable shard directory.
 		// Only a graph-pruned row needs a private index of the surviving (possibly disjoint) spans.
 		private boolean contiguous;
@@ -5183,10 +5190,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			this.localReference = Long.MIN_VALUE;
 			borrowedNextQuad = -1L;
-			if (this.owner != owner) {
-				this.owner = owner;
-				loadedPageId = CompactCsfPageFormat.NO_PAGE;
-			}
+			bindOwner(owner);
 			int pageId = unpackPageId(localReference);
 			int localRow = unpackLocalRow(localReference);
 			long address = owner.pageAddress(pageId);
@@ -5244,6 +5248,33 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			resolvePhysicalRow(owner, localReference, rawContext, true);
 		}
 
+		private void bindOwner(ImmutablePagedQuadCsfIndex owner) {
+			if (this.owner != owner) {
+				this.owner = owner;
+				loadedPageId = CompactCsfPageFormat.NO_PAGE;
+				degreePage = CompactCsfPageFormat.NO_PAGE;
+				degreeAddress = 0;
+			}
+		}
+
+		private void bindDegreePage(int page) {
+			int shardId = owner.shardForPage(page);
+			CsfShard shard = owner.shardAt(shardId);
+			int local = page - owner.firstPage(shardId);
+			int flags = shard.summaryInt(local, 0);
+			if ((flags & CompactCsfPageFormat.FLAG_CONTINUATION) != 0) {
+				throw new IllegalArgumentException("CSF handle does not identify a first-row coordinate");
+			}
+			// Page extrema count quads, including repeated neighbors in different contexts.
+			int min = shard.summaryInt(local, CompactCsfPageFormat.MIN_ROW_DEGREE_AT);
+			int max = shard.summaryInt(local, CompactCsfPageFormat.MAX_ROW_DEGREE_AT);
+			degreeAddress = min == max ? 0 : shard.validatedPageAddress(local);
+			uniformDegree = min;
+			degreeRows = shard.summaryInt(local, CompactCsfPageFormat.ROW_COUNT_AT);
+			degreeOrdered = (flags & CompactCsfPageFormat.FLAG_ALL_ORDERED_INTEGER_NEIGHBORS) != 0;
+			degreePage = page;
+		}
+
 		private void resolvePhysicalRow(ImmutablePagedQuadCsfIndex owner, long localReference, long rawContext,
 				boolean slice) {
 			if (this.owner == owner && this.localReference == localReference && boundContext == rawContext
@@ -5252,29 +5283,20 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			this.localReference = Long.MIN_VALUE;
 			borrowedNextQuad = -1L;
-			if (this.owner != owner) {
-				this.owner = owner;
-				loadedPageId = CompactCsfPageFormat.NO_PAGE;
-			}
+			bindOwner(owner);
 			int page = unpackPageId(localReference);
 			int localRow = unpackLocalRow(localReference);
-			int shardId = owner.shardForPage(page);
-			CsfShard shard = owner.shardAt(shardId);
-			int localPage = page - owner.firstPage(shardId);
-			int rows = shard.summaryInt(localPage, CompactCsfPageFormat.ROW_COUNT_AT);
-			int flags = shard.summaryInt(localPage, 0);
-			if (localRow >= rows || (flags & CompactCsfPageFormat.FLAG_CONTINUATION) != 0) {
+			if (degreePage != page) {
+				bindDegreePage(page);
+			}
+			if (localRow >= degreeRows) {
 				throw new IllegalArgumentException("CSF handle does not identify a first-row coordinate");
 			}
-			boolean last = localRow == rows - 1;
-			long row = last ? shard.pageLastRow(localPage) : 0L;
-			// Page extrema count quads, including repeated neighbors in different contexts.
-			// Only a nonuniform page needs the count vector. Payload binding waits for the first read.
-			int minimum = shard.summaryInt(localPage, CompactCsfPageFormat.MIN_ROW_DEGREE_AT);
-			long count = minimum == shard.summaryInt(localPage, CompactCsfPageFormat.MAX_ROW_DEGREE_AT)
-					? minimum
-					: CompactCsfPageReader.trustedRowQuadCount(shard.validatedPageAddress(localPage), localRow);
-			boolean ordered = (flags & CompactCsfPageFormat.FLAG_ALL_ORDERED_INTEGER_NEIGHBORS) != 0;
+			boolean last = localRow == degreeRows - 1;
+			long row = last ? owner.pageLastRow(page) : 0L;
+			long count = degreeAddress == 0 ? uniformDegree
+					: CompactCsfPageReader.trustedRowQuadCount(degreeAddress, localRow);
+			boolean ordered = degreeOrdered;
 			boolean singlePage = !last || page + 1 == owner.pageCount
 					|| !owner.isExtentContinuation(page + 1, row);
 			count = resolveContiguous(page, row, count, singlePage, ordered);
@@ -5396,7 +5418,11 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		private void loadPage(int pageId) {
 			if (loadedPageId != pageId) {
-				owner.page(pageId, this);
+				if (pageId == degreePage && degreeAddress != 0) {
+					bindTrusted(degreeAddress);
+				} else {
+					owner.page(pageId, this);
+				}
 				loadedPageId = pageId;
 			}
 		}

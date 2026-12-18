@@ -606,6 +606,31 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void reusedDegreeCursorRebindsAfterContextAndOwnerChanges() {
+		var row = new ImmutablePagedQuadCsfIndex.RowCursor();
+		try (var mixed = build(1, 0, 0, List.of(
+				new Row(10L, new long[] { 17, 18 }, new long[] { 0, 0 }),
+				new Row(42L, new long[] { 23, 25, 27 }, new long[] { 0, 0, 0 })))) {
+			mixed.resolve(mixed.findLocalReference(0, 0, 10L), row);
+			assertThat(row.edgeCount()).isEqualTo(2);
+			mixed.resolveContextSlice(mixed.findLocalReference(0, 0, 42L), row, 0);
+			assertThat(row.edgeCount()).isEqualTo(3);
+			assertThat(row.neighborAt(2)).isEqualTo(27);
+		}
+		// Same page number and row coordinates, but the previous native count vector has retired.
+		try (var uniform = build(1, 0, 0, List.of(
+				new Row(10L, new long[] { 51 }, new long[] { 500 }),
+				new Row(42L, new long[] { 52 }, new long[] { 500 })))) {
+			uniform.resolve(uniform.findLocalReference(0, 0, 10L), row, 500);
+			assertThat(row.edgeCount()).isOne();
+			uniform.resolveContextSlice(uniform.findLocalReference(0, 0, 42L), row, -1);
+			assertThat(row.edgeCount()).isOne();
+			assertThat(row.neighborAt(0)).isEqualTo(52);
+			assertThat(row.contextAt(0)).isEqualTo(500);
+		}
+	}
+
+	@Test
 	void contextMetadataAndPageCountsKeepContinuationCoordinatesAndMixedPagesExact() {
 		try (ImmutablePagedQuadCsfIndex index = buildFragments(0, 0, List.of(
 				List.of(new Row(10L, new long[] { 5L }, new long[] { 0L }),
@@ -1860,6 +1885,47 @@ class ImmutablePagedQuadCsfIndexTest {
 			}
 		}
 		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
+	void retainedSummaryColumnsSurviveRelocationAndSourceRetirement() {
+		List<Row> rows = new ArrayList<>();
+		for (int i = 1; i <= 5_000; i++) {
+			long neighbor = id(i % 2 == 0 ? ValueIds.T_URI : ValueIds.T_BNODE, i);
+			rows.add(new Row(id(ValueIds.T_URI, i), new long[] { neighbor, neighbor }, new long[] { 0, 17 }));
+		}
+		var budget = new TrackingBudget();
+		var change = new Updates(new int[] { 0 }, new long[] { rows.get(0).row }, new boolean[] { false },
+				new long[][] { { id(1, 11) } }, new long[][] { { 0 } });
+		List<List<Long>> expected;
+		ImmutablePagedQuadCsfIndex edited;
+		try (var original = build(1, 0, 0, rows)) {
+			expected = tailSummaries(original);
+			assertThat(expected).hasSizeGreaterThan(2);
+			var rewrite = original.rewrite(1, change, budget);
+			edited = rewrite.index();
+			assertThat(rewrite.sharedNativeBytes()).isPositive();
+		}
+		try (edited) {
+			long decodes = CompactCsfPageReader.DECODES.sum();
+			assertThat(tailSummaries(edited)).isEqualTo(expected);
+			assertThat(CompactCsfPageReader.DECODES.sum()).isEqualTo(decodes);
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	private static List<List<Long>> tailSummaries(ImmutablePagedQuadCsfIndex index) {
+		var page = index.keyDomain(0, 0).pageCursor();
+		assertThat(page.advance()).isTrue();
+		var summaries = new ArrayList<List<Long>>();
+		while (page.advance()) {
+			summaries.add(List.of(page.firstRoot(), page.lastRoot(), page.firstNeighbor(),
+					page.minNeighbor(), page.maxNeighbor(), page.quads(), (long) page.roots(), (long) page.fibers(),
+					(long) page.minRowDegree(), (long) page.maxRowDegree(), page.minValueId(), page.maxValueId(),
+					page.kindQuads(true, ValueIds.TERM_KIND_IRI), page.kindQuads(false, ValueIds.TERM_KIND_IRI),
+					page.kindQuads(false, ValueIds.TERM_KIND_BNODE)));
+		}
+		return summaries;
 	}
 
 	@Test
