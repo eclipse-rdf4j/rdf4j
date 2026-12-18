@@ -499,9 +499,19 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		return probeNext;
 	}
 
-	void captureBaseSlices(LmdbAdjacencyRunCodec.BaseSlices slices, long run, long key) {
-		resolve(run);
-		slices.capture(runCursor, baseCsf, baseCsf.findLocalReference(basePredicateOrdinal, plane, key));
+	void captureBaseSlices(LmdbAdjacencyRunCodec.BaseSlices slices, long run, long key,
+			LmdbAdjacencyRunCodec.RunCursor cancellationCursor) {
+		slices.capture(resolve(run, cancellationCursor), baseCsf,
+				baseCsf.findLocalReference(basePredicateOrdinal, plane, key));
+	}
+
+	private LmdbAdjacencyRunCodec.RunCursor resolve(long run, LmdbAdjacencyRunCodec.RunCursor cancellationCursor) {
+		if (cancellationCursor == null) {
+			resolve(run);
+			return runCursor;
+		}
+		LmdbAdjacencyRunCodec.resolveContextMetadata(catalogOf(run), localOf(run), cancellationCursor);
+		return cancellationCursor;
 	}
 
 	private void resolve(long runHandle) {
@@ -633,12 +643,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 	long countContext(long runHandle, long rawContext, boolean existenceOnly,
 			LmdbAdjacencyRunCodec.RunCursor cancellationCursor) {
-		if (cancellationCursor == null) {
-			resolve(runHandle);
-			return LmdbAdjacencyRunCodec.countContext(contexts, runCursor, rawContext, existenceOnly);
-		}
-		LmdbAdjacencyRunCodec.resolveContextMetadata(catalogOf(runHandle), localOf(runHandle), cancellationCursor);
-		return LmdbAdjacencyRunCodec.countContext(contexts, cancellationCursor, rawContext, existenceOnly);
+		return LmdbAdjacencyRunCodec.countContext(contexts, resolve(runHandle, cancellationCursor), rawContext,
+				existenceOnly);
 	}
 
 	@Override
@@ -901,17 +907,24 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 				&& base.lexicalBounds(basePredicateOrdinal, plane, baseKeys.pageCount(), page, bounds, publish);
 	}
 
-	/** Reserve the plan and its construction scratch before building the merged key domain. */
 	private LmdbOverlayPages overlayPages() {
+		return overlayPages(null);
+	}
+
+	/** Reserve the plan and its construction scratch before building the merged key domain. */
+	private LmdbOverlayPages overlayPages(Runnable cancellationPoll) {
 		if (!pagesPlanned) {
+			// Counts supply their caller's signal. Other native readers use the active query and probe deadline.
+			var cancellation = cancellationPoll == null ? NativeLmdbQuerySource.captureCursorCancellation() : null;
+			Runnable poll = cancellation == null ? cancellationPoll : cancellation::poll;
 			overlayPages = overlays.pages(base, predicate, plane, applicableGenerationCount,
-					() -> domainChangeKeys == null ? candidateCount(null) : domainChangeKeys.length,
+					() -> domainChangeKeys == null ? candidateCount(poll) : domainChangeKeys.length,
 					(count, charge) -> {
 						if (domainChangeKeys == null) {
-							prepareKeyDomain(null, count);
+							prepareKeyDomain(poll, count);
 						}
 						return LmdbOverlayPages.plan(this, baseKeys, domainChangeKeys, domainChangeRuns,
-								domainCountDeltaPrefix, domainKeyCount, charge);
+								domainCountDeltaPrefix, domainKeyCount, charge, poll);
 					});
 			if (overlayPages != null) {
 				domainChangeKeys = overlayPages.keys;
@@ -942,11 +955,15 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 	@Override
 	public DirectPageCursor openPageCursor() {
+		return openPageCursor(null);
+	}
+
+	DirectPageCursor openPageCursor(Runnable cancellationPoll) {
 		ensureOpen();
 		if (baseOnly) {
 			return baseKeys == null ? null : new DirectPageCursor(baseKeys.pageCursor(), format);
 		}
-		return overlayPages() == null ? null
+		return overlayPages(cancellationPoll) == null ? null
 				: new DirectPageCursor(overlayPages.new Cursor(this, baseKeys, 0, overlayPages.pageCount()), format);
 	}
 
@@ -2067,7 +2084,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		boolean latestSnapshot = applicableGenerationCount == overlays.generationCount();
 		int candidateCount;
 		if (latestSnapshot) {
-			candidateCount = overlays.latestRowCount(plane, predicate);
+			candidateCount = overlays.latestRowCount(plane, predicate, cancellationPoll);
 		} else {
 			candidateCount = 0;
 			for (int generationIndex = 0; generationIndex < applicableGenerationCount; generationIndex++) {

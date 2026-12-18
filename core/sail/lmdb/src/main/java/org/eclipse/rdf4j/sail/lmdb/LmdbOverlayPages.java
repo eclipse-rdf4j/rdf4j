@@ -15,9 +15,9 @@ import java.util.Arrays;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyRunCodec.BaseSlices;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyRunCodec.RunCursor;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.PageCursor;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 
 /**
  * Sparse, snapshot-local directory over the visible page order. Each change contributes at most a trailing slice, a
@@ -65,20 +65,25 @@ final class LmdbOverlayPages {
 	}
 
 	static LmdbOverlayPages plan(LmdbDirectNativeAdjacency adjacency, KeyDomain base, long[] keys, long[] runs,
-			int[] deltas, long keyCount, Charge charge) {
+			int[] deltas, long keyCount, Charge charge, Runnable cancellationPoll) {
 		var result = new LmdbOverlayPages(keys, runs, deltas, keyCount);
 		try (var scratch = charge.trySibling(charge.kind(), 0)) {
 			BaseSlices slices = scratch == null ? null : new BaseSlices(scratch);
-			return result.build(adjacency, base, charge, slices) ? result : null;
+			return result.build(adjacency, base, charge, slices, cancellationPoll) ? result : null;
 		}
 	}
 
-	private boolean build(LmdbDirectNativeAdjacency adjacency, KeyDomain base, Charge charge, BaseSlices slices) {
+	private boolean build(LmdbDirectNativeAdjacency adjacency, KeyDomain base, Charge charge, BaseSlices slices,
+			Runnable cancellationPoll) {
 		long count = base == null ? 0 : base.pageCount();
 		long page = 0;
 		int row = 0;
 		PageCursor current = null;
+		RunCursor sliceCursor = null;
 		for (int i = 0; i < keys.length; i++) {
+			if (cancellationPoll != null) {
+				cancellationPoll.run();
+			}
 			long key = keys[i];
 			long next = base == null ? 0 : base.firstPageEndingAtOrAfter(key);
 			if (page < next) {
@@ -131,9 +136,12 @@ final class LmdbOverlayPages {
 				long size = adjacency.size(runs[i]);
 				long gap = 0;
 				if (slices != null && oldFirst >= 0 && (page > oldFirst || current.roots() == 1)) {
-					adjacency.captureBaseSlices(slices, runs[i], key);
+					if (cancellationPoll != null && sliceCursor == null) {
+						sliceCursor = new RunCursor(cancellationPoll);
+					}
+					adjacency.captureBaseSlices(slices, runs[i], key, sliceCursor);
 					if (slices.rangeCount() > 0 && reserveRanges(charge, i, slices.rangeCount())) {
-						gap = appendShared(base, i, oldFirst, page, size, slices);
+						gap = appendShared(base, i, oldFirst, page, size, slices, cancellationPoll);
 					}
 				}
 				replacement(i, gap, size);
@@ -173,14 +181,14 @@ final class LmdbOverlayPages {
 	}
 
 	/** Match header counts in the old row's ordinal space. Only complete single-root pages carry proofs. */
-	private long appendShared(KeyDomain base, int change, long start, long last, long size, BaseSlices slices) {
+	private long appendShared(KeyDomain base, int change, long start, long last, long size, BaseSlices slices,
+			Runnable cancellationPoll) {
 		var cursor = base.pageCursor(start, last + 1);
 		long from = 0;
 		long gap = 0;
-		var cancellation = NativeLmdbQuerySource.captureCursorCancellation();
 		for (long page = start; page <= last; page++) {
-			if (cancellation != null) {
-				cancellation.poll();
+			if (cancellationPoll != null) {
+				cancellationPoll.run();
 			}
 			if (!cursor.advance()) {
 				throw new IllegalStateException("incomplete replacement source");

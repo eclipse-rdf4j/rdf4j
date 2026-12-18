@@ -4524,7 +4524,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	/** Common pages count from headers, mixed pages in place, and overlays from exact raw-coordinate row spans. */
 	private static long countContextPlane(LmdbDirectNativeAdjacency adjacency, long context, boolean existenceOnly,
 			Runnable cancellationPoll) {
-		try (LmdbDirectNativeAdjacency.DirectPageCursor pages = adjacency.openPageCursor()) {
+		try (LmdbDirectNativeAdjacency.DirectPageCursor pages = adjacency.openPageCursor(cancellationPoll)) {
 			if (pages != null) {
 				long count = 0L;
 				while (pages.tryAdvanceCommonContextShard() || pages.advance()) {

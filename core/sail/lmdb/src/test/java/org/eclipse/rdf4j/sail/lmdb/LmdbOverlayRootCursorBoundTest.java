@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -20,6 +21,7 @@ import java.util.Map;
 import java.util.NavigableMap;
 import java.util.TreeMap;
 
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -130,6 +132,15 @@ class LmdbOverlayRootCursorBoundTest {
 					assertThat(adjacency.keyCount()).isEqualTo(expected.size());
 					List<Long> model = new ArrayList<>(expected.keySet());
 					if (verifyPages) {
+						// keyCount() already prepared the keys. Stop inside the directory build, then retry.
+						long before = account.totalChargedBytes();
+						var cancelled = new QueryInterruptedException();
+						assertThatThrownBy(() -> adjacency.openPageCursor(() -> {
+							assertThat(account.totalChargedBytes()).isGreaterThan(before);
+							throw cancelled;
+						})).isSameAs(cancelled);
+						assertThat(account.totalChargedBytes()).isEqualTo(before);
+						assertThat(adjacency.hasPageDirectory()).isFalse();
 						assertVisiblePages(adjacency, model);
 					}
 					long work = 0;
@@ -431,11 +442,13 @@ class LmdbOverlayRootCursorBoundTest {
 			try {
 				var state = new LmdbAdjacencyPublishedState(1L, base, overlays, null, 2L, Long.MAX_VALUE,
 						AdjacencyServingState.ROW_EXACT, 1L, LmdbAdjacencyPlaneStatistics.empty());
+				long[] polls = { 0 };
 				try (var view = LmdbAdjacencyReadView.exact(2L, state, null);
 						var adjacency = new LmdbDirectNativeAdjacency(view, PREDICATE, ordinal, plane,
 								new LmdbAdjacencyArenaCatalog[] { base.arenaCatalog(), catalog }, base.contextCatalog(),
 								Runnable::run);
-						var cursor = adjacency.openPageCursor()) {
+						var cursor = adjacency.openPageCursor(() -> polls[0]++)) {
+					assertThat(polls[0]).as("shared continuation pages must also poll").isGreaterThanOrEqualTo(pages);
 					assertThat(adjacency.iriPrefixDecision(0, "urn:first")).isOne();
 					assertThat(adjacency.iriPrefixDecision(1, "urn:dirty")).isZero();
 					assertThat(adjacency.iriPrefixDecision(adjacency.pageCount() - 1, "urn:last")).isOne();
@@ -461,7 +474,7 @@ class LmdbOverlayRootCursorBoundTest {
 					var constrained = new LmdbAdjacencyMemoryAccount(reserved + 128);
 					try (var charge = constrained.tryCharge(MemoryKind.JAVA_METADATA, reserved)) {
 						var fallback = LmdbOverlayPages.plan(adjacency, domain, new long[] { NEIGHBOR },
-								new long[] { adjacency.find(NEIGHBOR) }, new int[2], 1, charge);
+								new long[] { adjacency.find(NEIGHBOR) }, new int[2], 1, charge, null);
 						assertThat(fallback.physical(0, 1)).isNegative();
 						assertThat(constrained.totalChargedBytes()).isEqualTo(reserved);
 						var decoded = fallback.new Cursor(adjacency, domain, 0, fallback.pageCount());

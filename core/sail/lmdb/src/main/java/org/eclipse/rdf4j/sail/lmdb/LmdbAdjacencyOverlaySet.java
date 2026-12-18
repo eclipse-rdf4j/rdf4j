@@ -444,28 +444,17 @@ final class LmdbAdjacencyOverlaySet {
 		}
 	}
 
-	int latestRowCount(int plane, long rawPredicateId) {
-		if (blocks != null) {
-			int[] count = { 0 };
-			blocks.forEach(node -> {
-				if (node.generation.rowPlaneAt(node.rowIndex) == plane
-						&& node.generation.rowPredicateAt(node.rowIndex) == rawPredicateId) {
-					count[0]++;
-				}
-			});
-			return count[0];
-		}
-		return latestRowCount(latestRows, plane, rawPredicateId);
-	}
-
-	private static int latestRowCount(LatestRowNode node, int plane, long rawPredicateId) {
-		if (node == null) {
-			return 0;
-		}
-		int count = node.generation.rowPlaneAt(node.rowIndex) == plane
-				&& node.generation.rowPredicateAt(node.rowIndex) == rawPredicateId ? 1 : 0;
-		return Math.addExact(count, Math.addExact(latestRowCount(node.left, plane, rawPredicateId),
-				latestRowCount(node.right, plane, rawPredicateId)));
+	int latestRowCount(int plane, long rawPredicateId, Runnable cancellationPoll) {
+		int[] count = { 0 };
+		forEachLatestRow((generation, generationIndex, row) -> {
+			if (cancellationPoll != null) {
+				cancellationPoll.run();
+			}
+			if (generation.rowPlaneAt(row) == plane && generation.rowPredicateAt(row) == rawPredicateId) {
+				count[0] = Math.incrementExact(count[0]);
+			}
+		});
+		return count[0];
 	}
 
 	private static void forEachLatestRow(LatestRowNode node, LatestRowConsumer consumer) {

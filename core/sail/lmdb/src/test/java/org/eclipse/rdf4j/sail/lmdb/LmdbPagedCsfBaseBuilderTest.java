@@ -89,7 +89,7 @@ class LmdbPagedCsfBaseBuilderTest {
 				for (int i = 0; i < 64; i++) {
 					var pages = overlays.pages(base, id(1, i + 1), 0, 0, () -> 0,
 							(count, charge) -> LmdbOverlayPages.plan(null, null, new long[0], new long[0], new int[1],
-									0, charge));
+									0, charge, null));
 					assertThat(pages).isNotNull();
 					assertThat(overlays.pages(base, id(1, i + 1), 0, 0, () -> 0, (count, charge) -> null))
 							.isSameAs(pages);
