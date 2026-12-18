@@ -42,7 +42,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 	private record Bridge(long predicate, boolean outgoing) {
 	}
 
-	static List<BindingSet> tryWeightedTopK(NativeGroupIteration owner, RowState row) throws IOException {
+	static LmdbNativeWeightedTopK.Result tryWeightedTopK(NativeGroupIteration owner, RowState row) throws IOException {
 		var order = owner.rankedOutput.order();
 		if (owner.groupSlots.length != 1 || order.variables() == null || order.variables().length != 1
 				|| order.ascending()[0] || !order.filters().isEmpty() || row.encounterOrderRequired

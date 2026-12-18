@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -32,6 +33,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -75,6 +77,117 @@ class LmdbNativeAdjacencyTopKTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
 	void weightedSerialShortcutYieldsToCompetitiveParallelPlans() throws IOException {
 		verifyRankedCounts(true, null);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@SetSystemProperty(key = LmdbNativeWork.PARALLEL_STARTUP_COST_PROPERTY, value = "0")
+	@SetSystemProperty(key = LmdbNativeParallelPipelines.MIN_WORK_ESTIMATE_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	void parallelWeightedExtremaMergePageFragmentsAndWitnessMultiplicities(boolean compiled) throws IOException {
+		System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(compiled));
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true));
+		var repository = new SailRepository(store);
+		var memory = LmdbQueryMemoryManager.createForTesting(64L << 20, 64L << 20);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = memory;
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:p");
+			var q = vf.createIRI("urn:q");
+			var x = vf.createIRI("urn:x");
+			var y = vf.createIRI("urn:y");
+			var graph = vf.createIRI("urn:g");
+			var witness = vf.createLiteral(1);
+			connection.begin();
+			for (int i = 0; i < 8192; i++) {
+				// The outermost terms have no witness. The winning Y terms are inside a page
+				// whose lexical endpoints belong only to X, away from the first and last Y.
+				var subject = vf.createIRI("urn:s:" + switch (i) {
+				case 0 -> "00000";
+				case 1233 -> "00001";
+				case 1234 -> "00002";
+				case 1235 -> "99998";
+				case 1236 -> "99997";
+				case 8191 -> "99999";
+				default -> Integer.toString(10000 + i);
+				});
+				connection.add(subject, p, x);
+				if (i == 0 || i == 8191) {
+					continue;
+				}
+				connection.add(subject, q, witness);
+				if (i % 2 == 0) {
+					connection.add(subject, p, x, graph);
+					connection.add(subject, p, y);
+					connection.add(subject, q, witness, graph);
+				}
+			}
+			// The split falls inside this subject's X edge. Both fragments need its full witness degree.
+			var continued = vf.createIRI("urn:s:14096");
+			int extraContexts = 32768;
+			for (int i = 0; i < extraContexts; i++) {
+				connection.add(continued, p, x, vf.createIRI("urn:graph:" + i));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				try (var probe = source.newProbe(); var edges = probe.adjacency(source.idOf(p), true)) {
+					long split = Math.ceilDiv(edges.pageCount(), 2L);
+					try (var pages = edges.openPageCursor(split - 1, split + 1)) {
+						assertThat(pages.advance()).isTrue();
+						assertThat(pages.lastRow()).isEqualTo(source.idOf(continued));
+						assertThat(pages.advance()).isTrue();
+						assertThat(pages.firstRow()).isEqualTo(source.idOf(continued));
+					}
+				}
+			}
+			String query = """
+					SELECT ?g (COUNT(?s) AS ?n) (MIN(?s) AS ?min) (MAX(?s) AS ?max) (SAMPLE(?s) AS ?sample)
+					{ ?s <urn:p> ?g ; <urn:q> ?v } GROUP BY ?g ORDER BY DESC(?n) LIMIT 2
+					""";
+			var rows = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+			assertThat(rows).extracting(row -> row.getValue("g")).containsExactly(x, y);
+			assertThat(rows).extracting(row -> ((Literal) row.getValue("n")).longValue())
+					.containsExactly(4095L * 5 + extraContexts * 2L, 4095L * 2);
+			assertThat(rows).extracting(row -> row.getValue("min").stringValue())
+					.containsExactly("urn:s:00001", "urn:s:00002");
+			assertThat(rows).extracting(row -> row.getValue("max").stringValue())
+					.containsExactly("urn:s:99998", "urn:s:99997");
+			for (var row : rows) {
+				var sample = (Resource) row.getValue("sample");
+				assertThat(connection.hasStatement(sample, p, row.getValue("g"), true)).isTrue();
+				assertThat(connection.hasStatement(sample, q, witness, true)).isTrue();
+			}
+			var plan = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(metric(plan, "adjacencyExtremaWorkersActual")).isEqualTo(2L);
+			assertThat(metric(plan, "adjacencyExtremaSkippedActual")).isPositive();
+			assertThat(memory.usedBytes()).isZero();
+			// The coordinator fits, but both workers' private reducers and cursors cannot be admitted.
+			try (var competing = memory.openQuery();
+					var pressure = competing.reserveIfAvailable(memory.maxBytes() - (256L << 10))) {
+				assertThat(pressure).isNotNull();
+				var fallback = connection.prepareTupleQuery(query);
+				assertThat(QueryResults.asList(fallback.evaluate()))
+						.extracting(row -> ((Literal) row.getValue("n")).longValue())
+						.containsExactly(4095L * 5 + extraContexts * 2L, 4095L * 2);
+				assertThat(metric(fallback.explain(Explanation.Level.Telemetry).toGenericPlanNode(),
+						"adjacencyExtremaWorkersActual")).isNull();
+			}
+			assertThat(memory.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+		}
 	}
 
 	@Test

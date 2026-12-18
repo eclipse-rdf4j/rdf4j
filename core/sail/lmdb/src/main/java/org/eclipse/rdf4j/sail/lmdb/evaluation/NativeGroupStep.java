@@ -2183,11 +2183,11 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					&& LmdbAdjacencyAggregatePlan.enabled()) {
 				var ranked = LmdbNativeStructuralGroups.tryWeightedTopK(this, row);
 				if (ranked != null) {
-					String route = LmdbNativeStructuralCount.SERIAL;
+					String route = ranked.route();
 					metrics.deferStrategy(explainTarget, route);
 					LmdbNativeDispatchLoop.logDirect(explainTarget, decisionPoint(), route,
 							"Rank weighted groups by count using subject-page extrema");
-					return ranked;
+					return ranked.rows();
 				}
 			}
 			offerCandidates(row, metrics, originalArg, offers);

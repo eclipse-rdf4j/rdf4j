@@ -12,7 +12,9 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Future;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.query.BindingSet;
@@ -28,9 +30,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountCursor;
  */
 final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 	private static final int BATCH = 512;
+	private static final int ROW_WORDS = 1024 / Long.SIZE;
+	private static final int CACHED_CHARS = 256;
 	private final long[] neighbors = new long[BATCH];
 	private final long[] weights = new long[BATCH];
 	private final NativeGroupIteration owner;
+	private final AggContext values;
 	private final KernelRuntime.LongIntMap groups;
 	private final long[] counts;
 	private final long[] minima;
@@ -41,8 +46,10 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 	private long pruned;
 	private int output;
 
-	private LmdbNativeWeightedTopK(NativeGroupIteration owner, KernelRuntime.LongIntMap groups, int capacity) {
+	private LmdbNativeWeightedTopK(NativeGroupIteration owner, KernelRuntime.LongIntMap groups, int capacity,
+			AggContext values) {
 		this.owner = owner;
+		this.values = values;
 		this.groups = groups;
 		counts = new long[capacity];
 		minima = new long[capacity];
@@ -51,25 +58,37 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 		compare = new boolean[capacity];
 	}
 
-	static List<BindingSet> execute(NativeGroupIteration owner, RowState row, long predicate, long witness)
+	record Result(List<BindingSet> rows, String route) {
+	}
+
+	static Result execute(NativeGroupIteration owner, RowState row, long predicate, long witness)
 			throws IOException {
-		// The serial shortcut must visit every subject even when most extrema comparisons can be
-		// elided. Let the normal planner compare parallel offers once that scan can amortize startup.
-		if (LmdbNativeKernelExecution.aggregateParallelProposalEnabled()) {
-			long subjects = row.source.adjacencyKeyDomainCardinality(predicate, true).orElse(-1L);
-			int workers = LmdbNativeKernelExecution.parallelProposalWorkers();
-			if (subjects < 0 || LmdbNativeParallelKernelAggregate.meetsWorkThreshold(subjects)
-					&& LmdbNativeWork.parallelCost(subjects, workers) < subjects) {
-				return null;
-			}
-		}
 		long capacity = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(-1L);
 		// LongIntMap uses a power-of-two table with at least twice the expected domain.
 		if (capacity < 1 || capacity > 1L << 29) {
 			return null;
 		}
-		// Reserve for both cursors, the map (at most four hash slots and one ordinal per key),
-		// and the primitive reducers before opening the input. Refusal leaves ordinary dispatch intact.
+		int requested = 1;
+		long subjects = 0;
+		if (LmdbNativeKernelExecution.aggregateParallelProposalEnabled()) {
+			subjects = row.source.adjacencyKeyDomainCardinality(predicate, true).orElse(-1L);
+			if (subjects < 0) {
+				return null;
+			}
+			int workers = LmdbNativeKernelExecution.parallelProposalWorkers();
+			if (LmdbNativeParallelKernelAggregate.meetsWorkThreshold(subjects)
+					&& LmdbNativeWork.parallelCost(subjects, workers) < subjects) {
+				// A wide group domain may cost more to replicate and merge than the scan saves.
+				// Leave those cases and nested parallelism to the ordinary aggregate planner.
+				if (row.parallelOwnership != RowState.ParallelOwnership.QUERY
+						|| !LmdbNativeParallelPipelines.rangePartitionEnabled()
+						|| capacity > Long.SIZE) {
+					return null;
+				}
+				requested = workers;
+			}
+		}
+		// Reserve the coordinator and each worker's two cursors, map and primitive group state.
 		long bytes = 81920L + StructuralCountCursor.WORKSPACE_BYTES + 2L * BATCH * Long.BYTES + 96L * capacity;
 		try (var memory = owner.resultLedger().reserveIfAvailable(bytes)) {
 			if (memory == null) {
@@ -78,42 +97,186 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var edges = probe.adjacency(predicate, true);
 					var witnesses = probe.adjacency(witness, true)) {
-				if (edges == null || witnesses == null || edges.pageCount() < 0 || witnesses.pageCount() < 0
+				if (edges == null || witnesses == null || edges.pageCount() < 1 || witnesses.pageCount() < 0
 						|| edges.quadCount() <= 0 || witnesses.quadCount() <= 0
-						|| edges.quadCount() > Long.MAX_VALUE / witnesses.quadCount()) {
+						|| edges.quadCount() > Long.MAX_VALUE / witnesses.quadCount()
+						|| !covered(edges, row.cancellation)) {
 					return null;
 				}
-				var signal = LmdbNativeProbeDeadline.currentKernelCancellation(row.cancellation);
-				try (var pages = edges.openPageCursor();
-						var degrees = StructuralCountCursor.open(witnesses, 0L, -1L, false, signal)) {
-					// Without page proofs a serial comparison per edge can be much more expensive
-					// than the parallel group plans. Check coverage before starting either reduction.
-					if (pages == null || degrees == null || !covered(edges, row.cancellation)) {
-						return null;
-					}
-					try (var groups = new KernelRuntime.LongIntMap((int) capacity);
-							var phase = NativeExecutionPhaseEvent.start("adjacency-weighted-top-k", row.cancellation)) {
-						var reduction = new LmdbNativeWeightedTopK(owner, groups, (int) capacity);
+				boolean parallel = requested > 1;
+				try (var groups = new KernelRuntime.LongIntMap((int) capacity);
+						var phase = NativeExecutionPhaseEvent.start(parallel ? "adjacency-weighted-top-k-parallel"
+								: "adjacency-weighted-top-k", row.cancellation)) {
+					var reduction = new LmdbNativeWeightedTopK(owner, groups, (int) capacity, owner.aggContext);
+					int workers = 1;
+					if (parallel) {
+						workers = reduction.tryParallel(row, predicate, witness, edges.pageCount(),
+								witnesses.pageCount(),
+								requested, subjects, bytes);
+						if (workers == 0) {
+							return null;
+						}
+					} else {
 						try (var reader = row.source.openWorkerDictionaryReader()) {
-							if (!reduction.scan(edges, pages, degrees)) {
+							if (!reduction.scan(edges, witnesses, 0, edges.pageCount(), row.cancellation, false)) {
 								return null;
 							}
 						} finally {
 							owner.aggContext.releaseValueCache();
 						}
-						if (row.runtimePlan != null) {
-							String route = LmdbNativeStructuralCount.SERIAL;
-							row.runtimePlan.structuralAccess(route, predicate, true);
-							row.runtimePlan.structuralAccess(route, witness, true);
-							row.runtimePlan.activate(route, new SlotPlan[0]);
-						}
-						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyExtremaSkippedActual",
-								reduction.pruned);
-						var result = reduction.rank();
-						phase.complete();
-						return result;
+					}
+					String route = parallel ? LmdbNativeStructuralCount.PARALLEL : LmdbNativeStructuralCount.SERIAL;
+					if (row.runtimePlan != null) {
+						row.runtimePlan.structuralAccess(route, predicate, true);
+						row.runtimePlan.structuralAccess(route, witness, true);
+						row.runtimePlan.activate(route, new SlotPlan[0]);
+					}
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyExtremaWorkersActual", workers);
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyExtremaSkippedActual",
+							reduction.pruned);
+					var result = new Result(reduction.rank(), route);
+					phase.complete();
+					return result;
+				}
+			}
+		}
+	}
+
+	private static boolean competitive(long subjects, int workers, long capacity, long pages) {
+		// Charge each page for the first and last subject of every group, two possible witnessed
+		// page winners and both lexical bounds. Merging can compare two extrema per worker and group.
+		double seedsAndBounds = pages * (2D * capacity + 4D);
+		double merge = 2D * workers * capacity;
+		return LmdbNativeWork.parallelCost(subjects, workers) + seedsAndBounds + merge < subjects;
+	}
+
+	private int tryParallel(RowState row, long predicate, long witness, long edgePages, long witnessPages,
+			int requested, long subjects, long bytes) throws IOException {
+		try (var tasks = LmdbNativeParallelPipelines.tryReserveTasks(true, (int) Math.min(requested, edgePages))) {
+			if (tasks == null || !competitive(subjects, tasks.grantedWorkers(), counts.length, edgePages)) {
+				return 0;
+			}
+			int workers = tasks.grantedWorkers();
+			// Each worker owns a disjoint slice of the page masks and at most two cached IRI labels per group.
+			if (edgePages > Integer.MAX_VALUE / ROW_WORDS) {
+				return 0;
+			}
+			long scratch = edgePages * (ROW_WORDS + 1) * Long.BYTES
+					+ workers * (4096L + counts.length * (256L + 4L * CACHED_CHARS));
+			try (var locals = owner.resultLedger().reserveIfAvailable(bytes * workers + scratch)) {
+				return locals != null && parallel(row, predicate, witness, edgePages, witnessPages, workers)
+						? workers
+						: 0;
+			}
+		}
+	}
+
+	private boolean parallel(RowState row, long predicate, long witness, long edgePages, long witnessPages,
+			int workers) throws IOException {
+		var stop = new NativeCancellationToken(row.cancellation);
+		var cancellation = NativeLmdbQuerySource.captureCursorCancellation(stop);
+		var deadline = LmdbNativeProbeDeadline.currentOrNull();
+		var futures = new ArrayList<Future<Boolean>>(workers);
+		var parts = new LmdbNativeWeightedTopK[workers];
+		var sources = row.source.openParallelSources(workers);
+		if (sources == null) {
+			return false;
+		}
+		try {
+			Throwable primary = null;
+			try {
+				if (sources.length != workers || row.source.idSpace() == null) {
+					return false;
+				}
+				for (var source : sources) {
+					if (source == null || source.idSpace() != row.source.idSpace()
+							|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(source)) {
+						return false;
 					}
 				}
+				long from = 0;
+				for (int i = 0; i < workers; i++) {
+					stop.check();
+					var source = sources[i];
+					var context = NativeExecutionContext.captureWorkerContext();
+					int index = i;
+					long start = from;
+					long end = start + edgePages / workers + (i < edgePages % workers ? 1 : 0);
+					from = end;
+					futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
+						try (var scope = context.activate();
+								var token = NativeCancellationToken.inherit(stop);
+								var inherited = LmdbNativeProbeDeadline.inherit(deadline);
+								var reader = source.openWorkerDictionaryReader();
+								var probe = source.newProbe(cancellation.forWorker());
+								var edges = probe.adjacency(predicate, true);
+								var witnesses = probe.adjacency(witness, true)) {
+							if (edges == null || witnesses == null || edges.pageCount() != edgePages
+									|| witnesses.pageCount() != witnessPages) {
+								return false;
+							}
+							var local = new AggContext(source, owner.strictCompare);
+							try {
+								var map = new KernelRuntime.LongIntMap(counts.length);
+								try {
+									parts[index] = new LmdbNativeWeightedTopK(owner, map, counts.length, local);
+								} finally {
+									if (parts[index] == null) {
+										map.close();
+									}
+								}
+								return parts[index].scan(edges, witnesses, start, end, stop, true);
+							} finally {
+								local.close();
+							}
+						} catch (Throwable failure) {
+							stop.requestCancellation();
+							throw failure;
+						}
+					}));
+				}
+			} catch (RuntimeException | Error failure) {
+				primary = failure;
+				throw failure;
+			} finally {
+				// Never release sibling transactions or their maps while a task can still read them.
+				NativeStructuralWorkers.rethrow(NativeStructuralWorkers.drain(futures, sources, stop, primary));
+			}
+			row.cancellation.check();
+			for (var future : futures) {
+				if (!future.resultNow()) {
+					return false;
+				}
+			}
+			// Range order retains the serial group's first-encounter order for tied counts.
+			try (var reader = row.source.openWorkerDictionaryReader()) {
+				for (var part : parts) {
+					merge(part);
+				}
+				return true;
+			} finally {
+				owner.aggContext.releaseValueCache();
+			}
+		} finally {
+			for (var part : parts) {
+				if (part != null) {
+					part.groups.close();
+				}
+			}
+		}
+	}
+
+	private void merge(LmdbNativeWeightedTopK part) {
+		pruned += part.pruned;
+		for (int i = 0; i < part.groups.size(); i++) {
+			owner.cancellation.poll(i);
+			int group = groups.getOrInsert(part.groups.keyAt(i));
+			counts[group] += part.counts[i];
+			if (minima[group] == 0 || less(part.minima[i], minima[group])) {
+				minima[group] = part.minima[i];
+			}
+			if (maxima[group] == 0 || less(maxima[group], part.maxima[i])) {
+				maxima[group] = part.maxima[i];
 			}
 		}
 	}
@@ -129,49 +292,84 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 		return true;
 	}
 
-	private boolean scan(NativeAdjacency edges, AdjacencyPageCursor pages, StructuralCountCursor degrees) {
-		long page = 0;
+	private boolean scan(NativeAdjacency edges, NativeAdjacency witnesses, long from, long to,
+			NativeCancellationToken cancellation, boolean bounded) {
+		try (var pages = bounded ? edges.openPageCursor(from, to) : edges.openPageCursor()) {
+			if (pages == null || !pages.advance()) {
+				return false;
+			}
+			// Even when the range starts in a continuation, seek to the first matching witness fragment.
+			var signal = LmdbNativeProbeDeadline.currentKernelCancellation(cancellation);
+			try (var degrees = StructuralCountCursor.open(witnesses, from == 0 ? 0 : pages.firstRow(), -1L, false,
+					signal)) {
+				if (degrees == null) {
+					return false;
+				}
+				var refinement = bounded ? new Refinement((int) (to - from)) : null;
+				return scan(edges, pages, degrees, from, to, cancellation, refinement)
+						&& (refinement == null || refinement.finish(edges, from, to, cancellation));
+			}
+		}
+	}
+
+	private boolean scan(NativeAdjacency edges, AdjacencyPageCursor pages, StructuralCountCursor degrees,
+			long page, long end, NativeCancellationToken cancellation, Refinement refinement) {
 		int tick = 0;
-		while (pages.advance()) {
-			owner.cancellation.check();
+		int localPage = 0;
+		do {
+			cancellation.check();
 			if (!LmdbNativeValueRunExtrema.iriBounds(edges, pages, page++, bounds)) {
 				// A mixed page may have IRI bounds for just a subset of the subjects.
 				return false;
 			}
+			if (refinement != null && pages.rowCount() > ROW_WORDS * Long.SIZE) {
+				return false;
+			}
 			boolean unit = pages.hasUnitFiberWeights();
 			for (int i = 0, rows = pages.rowCount(); i < rows; i++) {
-				owner.cancellation.poll(tick++);
+				cancellation.poll(tick++);
 				long subject = pages.rowAt(i);
 				long degree = degrees.degree(subject);
 				if (degree == 0) {
 					continue;
 				}
+				if (refinement != null) {
+					refinement.witnessed[localPage * ROW_WORDS + (i >>> 6)] |= 1L << i;
+				}
 				// The witness degree is logical. Each edge fragment contributes only its own contexts,
 				// including when a subject/group pair continues onto another physical page.
 				int fibers = pages.rowFiberCount(i);
 				if (fibers == 1) {
-					add(subject, pages.neighborAt(i, 0), unit ? degree : degree * pages.rowQuadCount(i), page);
+					add(subject, pages.neighborAt(i, 0), unit ? degree : degree * pages.rowQuadCount(i),
+							page, refinement);
 					continue;
 				}
 				for (int from = 0; from < fibers;) {
-					owner.cancellation.check();
+					cancellation.check();
 					int n = pages.copyRowFibers(i, from, Math.min(fibers - from, BATCH), neighbors, 0, weights, 0);
 					if (n <= 0) {
 						throw new IllegalStateException("Incomplete adjacency group row");
 					}
 					for (int j = 0; j < n; j++) {
-						add(subject, neighbors[j], degree * weights[j], page);
+						add(subject, neighbors[j], degree * weights[j], page, refinement);
 					}
 					from += n;
 				}
 			}
-		}
-		return true;
+			if (refinement != null) {
+				refinement.endPage(localPage++);
+			}
+		} while (pages.advance());
+		return page == end;
 	}
 
-	private void add(long subject, long key, long weight, long page) {
+	private void add(long subject, long key, long weight, long page, Refinement refinement) {
 		int group = groups.getOrInsert(key);
 		counts[group] += weight;
+		if (refinement != null) {
+			refinement.observe(group, subject);
+			return;
+		}
 		if (examined[group] != page) {
 			examined[group] = page;
 			compare[group] = minima[group] == 0 || less(bounds[0], minima[group])
@@ -188,8 +386,132 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 		}
 	}
 
+	/**
+	 * Count once, recording which physical rows have a witness. Seed both extrema with real members of each group,
+	 * including any witnessed page winners. Once the whole range has supplied seeds, only revisit pages where the
+	 * lexical bounds can still displace a winner in a present group.
+	 */
+	private final class Refinement {
+		private final long[] witnessed;
+		private final long[] present;
+		private final long[] last = new long[counts.length];
+		private final String[] low = new String[counts.length];
+		private final String[] high = new String[counts.length];
+		private final LmdbNativeValueCodec codec;
+		private long touched;
+		private long comparisons;
+		private long matched;
+
+		Refinement(int pages) {
+			witnessed = new long[pages * ROW_WORDS];
+			present = new long[pages];
+			var dictionary = values.source.nativeValueCodec();
+			var store = dictionary == null ? null : dictionary.storeForSource(values.source);
+			codec = store == null ? null : new LmdbNativeValueCodec(store, 0);
+		}
+
+		void observe(int group, long subject) {
+			matched++;
+			long bit = 1L << group;
+			if ((touched & bit) == 0 || subject == bounds[0] || subject == bounds[1]) {
+				consider(group, subject);
+			}
+			touched |= bit;
+			last[group] = subject;
+		}
+
+		void endPage(int page) {
+			present[page] = touched;
+			while (touched != 0) {
+				int group = Long.numberOfTrailingZeros(touched);
+				consider(group, last[group]);
+				touched &= touched - 1;
+			}
+		}
+
+		private String label(long id) {
+			if (codec != null) {
+				String text = codec.decode(id, ValuePosition.SUBJECT).label();
+				if (text != null) {
+					return text;
+				}
+			}
+			return values.value(id, ValuePosition.SUBJECT).stringValue();
+		}
+
+		private String minimum(int group) {
+			return low[group] == null ? label(minima[group]) : low[group];
+		}
+
+		private String maximum(int group) {
+			return high[group] == null ? label(maxima[group]) : high[group];
+		}
+
+		private void consider(int group, long id) {
+			if (id == minima[group] || id == maxima[group]) {
+				return;
+			}
+			comparisons++;
+			// The page proof excludes all non-IRI terms. ValueComparator orders IRIs by their full strings.
+			String text = label(id);
+			if (minima[group] == 0 || text.compareTo(minimum(group)) < 0) {
+				minima[group] = id;
+				low[group] = text.length() <= CACHED_CHARS ? text : null;
+			}
+			if (maxima[group] == 0 || text.compareTo(maximum(group)) > 0) {
+				maxima[group] = id;
+				high[group] = text.length() <= CACHED_CHARS ? text : null;
+			}
+		}
+
+		boolean finish(NativeAdjacency edges, long from, long to, NativeCancellationToken cancellation) {
+			try (var pages = edges.openPageCursor(from, to)) {
+				if (pages == null) {
+					return false;
+				}
+				for (int page = 0; page < present.length; page++) {
+					cancellation.check();
+					if (!pages.advance() || !edges.readIriBounds(from + page, bounds)) {
+						return false;
+					}
+					long candidates = present[page];
+					if (candidates == 0) {
+						continue;
+					}
+					String lower = label(bounds[0]);
+					String upper = label(bounds[1]);
+					for (long bits = candidates; bits != 0; bits &= bits - 1) {
+						int group = Long.numberOfTrailingZeros(bits);
+						if (lower.compareTo(minimum(group)) >= 0 && upper.compareTo(maximum(group)) <= 0) {
+							candidates &= ~(1L << group);
+						}
+					}
+					if (candidates == 0) {
+						continue;
+					}
+					for (int i = 0; i < pages.rowCount(); i++) {
+						if ((witnessed[page * ROW_WORDS + (i >>> 6)] & (1L << i)) == 0) {
+							continue;
+						}
+						int fibers = pages.rowFiberCount(i);
+						for (int j = 0; j < fibers; j++) {
+							if (j != 0) {
+								cancellation.poll(j);
+							}
+							int group = groups.get(pages.neighborAt(i, j));
+							if ((candidates & (1L << group)) != 0) {
+								consider(group, pages.rowAt(i));
+							}
+						}
+					}
+				}
+			}
+			pruned = Math.max(0, matched - comparisons);
+			return true;
+		}
+	}
+
 	private boolean less(long left, long right) {
-		var values = owner.aggContext;
 		return left != right && values.comparator.compare(values.value(left, ValuePosition.SUBJECT),
 				values.value(right, ValuePosition.SUBJECT)) < 0;
 	}
