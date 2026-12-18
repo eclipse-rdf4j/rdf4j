@@ -6615,7 +6615,7 @@ final class LmdbNativeKernelLowering {
 								: -1;
 				pipeline = orientReusableProducers(pipeline, columnCount, unionKey,
 						LmdbNativeWeightedPipeline.plainCounts(terminal));
-				pipeline = orientObjectExtrema(pipeline, terminal);
+				pipeline = orientObjectAggregates(pipeline, terminal);
 				// The orientation heuristic needs to see which operand has reusable scalar work. Only after that
 				// decision can we move a terminal-only expression into its SUM and remove the intermediate columns.
 				if (!bindHooks.isEmpty()) {
@@ -6795,11 +6795,10 @@ final class LmdbNativeKernelLowering {
 		}
 
 		/** A simple global extrema can compare each object key once when the incoming plane is covered. */
-		private List<Node> orientObjectExtrema(List<Node> pipeline, LmdbNativeKernelIr.Aggregate aggregate) {
+		private List<Node> orientObjectAggregates(List<Node> pipeline, LmdbNativeKernelIr.Aggregate aggregate) {
 			if (aggregate.groupCols.length != 0 || pipeline.size() != 1 || row.source == null
 					|| !(pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys)
-					|| keys.wildcard || keys.sipDriven || keys.valueCol < 0 || keys.ctxActive()
-					|| !LmdbNativeParallelKernelAggregate.enabled() || !LmdbNativeParallelPipelines.enabled()) {
+					|| keys.wildcard || keys.sipDriven || keys.valueCol < 0 || keys.ctxActive()) {
 				return pipeline;
 			}
 			var request = adjacencies.get(keys.adjacency);
@@ -6807,22 +6806,40 @@ final class LmdbNativeKernelLowering {
 				return pipeline;
 			}
 			boolean objectExtrema = false;
+			boolean numeric = false;
 			for (var output : aggregate.outputs) {
 				if ((output.kind == LmdbNativeKernelIr.AGG_MIN_ID || output.kind == LmdbNativeKernelIr.AGG_MAX_ID)
 						&& output.col == keys.valueCol) {
 					objectExtrema = true;
+				} else if ((output.kind == LmdbNativeKernelIr.AGG_SUM || output.kind == LmdbNativeKernelIr.AGG_AVG)
+						&& output.col == keys.valueCol) {
+					numeric = true;
 				} else if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR) {
 					return pipeline;
 				}
 			}
-			if (!objectExtrema) {
+			if (!objectExtrema && !numeric || objectExtrema && (!LmdbNativeParallelKernelAggregate.enabled()
+					|| !LmdbNativeParallelPipelines.enabled())) {
 				return pipeline;
 			}
 			long incoming = row.source.adjacencyKeyDomainCardinality(request.predicate, false).orElse(-1L);
-			if (!LmdbNativeParallelKernelAggregate.dictionaryRangeSplitWorthwhile(incoming,
-					LmdbNativeParallelPipelines.configuredThreads())
-					|| incoming > row.source.adjacencyKeyDomainCardinality(request.predicate, true).orElse(-1L)) {
+			if (incoming <= 0 || objectExtrema && !LmdbNativeParallelKernelAggregate.dictionaryRangeSplitWorthwhile(
+					incoming, LmdbNativeParallelPipelines.configuredThreads())) {
 				return pipeline;
+			}
+			long outgoing = row.source.adjacencyKeyDomainCardinality(request.predicate, true).orElse(-1L);
+			if (incoming > outgoing) {
+				return pipeline;
+			}
+			if (numeric) {
+				// A degree is the exact multiplicity of this object across subjects and graphs.
+				// Require exact integer arithmetic before regrouping, since floating sums depend on order.
+				long unbound = NativeLmdbQuerySource.UNKNOWN_ID;
+				if (incoming == outgoing || accesses.standaloneBySubject() != null || request.requirement != null
+						|| row.source.orderedIntegerDomain(unbound, request.predicate, unbound, unbound,
+								TripleIndex.OBJ_IDX) == null) {
+					return pipeline;
+				}
 			}
 			adjacencies.set(keys.adjacency, new LmdbNativeKernelBindings.AdjacencyRequest(request.predicate, false,
 					request.needsKeyEnum, request.needsNonEmptyKeys));

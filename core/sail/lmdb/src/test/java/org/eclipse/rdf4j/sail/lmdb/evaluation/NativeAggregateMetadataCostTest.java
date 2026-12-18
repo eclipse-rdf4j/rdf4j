@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -44,6 +45,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
@@ -668,6 +670,56 @@ class NativeAggregateMetadataCostTest {
 			assertEquals(OBJECT_COUNT, expected(quote, SCANNED_ROW));
 			assertEquals(OBJECT_COUNT, expected(quote, DECODED_ROW));
 		}
+	}
+
+	@Test
+	void repeatedIntegerSumAndAverageUseObjectWeights() throws Exception {
+		var values = SimpleValueFactory.getInstance();
+		var predicate = values.createIRI(EX + "creators");
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 8192; i++) {
+				var subject = values.createIRI(EX + "work" + i);
+				var value = values.createLiteral(BigInteger.valueOf(i % 16 - 4));
+				connection.add(subject, predicate, value);
+				if (i % 5 == 0) {
+					connection.add(subject, predicate, value, values.createIRI(GRAPH));
+				}
+			}
+			connection.commit();
+		}
+		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+		property("rdf4j.lmdb.parallel.threads", "2");
+		property("rdf4j.lmdb.parallel.maxTasks", "2");
+		for (String function : List.of("SUM", "AVG")) {
+			String query = "SELECT (" + function + "(?o) AS ?v) WHERE { ?s <" + predicate + "> ?o }";
+			var expectedRows = genericRows(query);
+			assertEquals(expectedRows, rows(query, null));
+			for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)) {
+				assertEquals(expectedRows, rows(query, route));
+				var plan = explain(query, route);
+				var quote = candidate(quotes(plan), route);
+				assertNotNull(quote, plan::toString);
+				assertTrue(quote.path("physicalPlan").asString().contains("direction=O"), quote::toString);
+				assertEquals(16D, expected(quote, SCANNED_ROW), quote::toString);
+			}
+		}
+		// A later revision introducing a floating term invalidates the integer-only proof.
+		try (var connection = repository.getConnection()) {
+			connection.add(values.createIRI(EX + "floating"), predicate, values.createLiteral(0.5d));
+		}
+		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+		String mixed = "SELECT (SUM(?o) AS ?v) WHERE { ?s <" + predicate + "> ?o }";
+		String route = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE;
+		assertEquals(genericRows(mixed), rows(mixed, null));
+		var refusal = assertThrows(QueryEvaluationException.class, () -> rows(mixed, route));
+		assertTrue(refusal.getMessage().contains("offered and declined"), refusal::getMessage);
+		var quote = candidate(quotes(explain(mixed, null)), route);
+		assertNotNull(quote);
+		assertTrue(quote.path("physicalPlan").asString().contains("direction=S"), quote::toString);
 	}
 
 	@Test
