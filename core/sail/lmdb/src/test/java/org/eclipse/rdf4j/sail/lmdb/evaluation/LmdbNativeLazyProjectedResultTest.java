@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -22,6 +23,7 @@ import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.OutputStreamWriter;
+import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.ConcurrentModificationException;
@@ -58,6 +60,7 @@ import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.query.resultio.sparqljson.CompactJsonBatch;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriter;
+import org.eclipse.rdf4j.query.resultio.text.tsv.SPARQLResultsTSVWriter;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -87,6 +90,8 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
+
+import com.sun.management.ThreadMXBean;
 
 /** Native row projection captures lazy handles at Sail and initializes values at the repository boundary. */
 public class LmdbNativeLazyProjectedResultTest {
@@ -122,6 +127,49 @@ public class LmdbNativeLazyProjectedResultTest {
 	@AfterEach
 	public void tearDown() {
 		repository.shutDown();
+	}
+
+	@Test
+	void streamingTsvDoesNotDuplicateUniqueIrisOrTheirAlternatingNamespaces() {
+		assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean);
+		var bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		// Read the IDs from the statement index. Other tests spy on the adjacency key cursor, and its
+		// instrumentation would otherwise charge per-root allocations to the dictionary and writer.
+		repository.shutDown();
+		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false));
+		repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			assertThat(AdjacencyEngagementTestAccess.adjacencyPresent(store)).isFalse();
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(EX, "unique");
+			String subjects = EX + "s".repeat(84) + "/";
+			String objects = EX + "o".repeat(84) + "/";
+			int count = 16_384;
+			connection.begin();
+			for (int i = 0; i < count; i++) {
+				String local = Integer.toString(i);
+				connection.add(vf.createIRI(subjects, local), predicate, vf.createIRI(objects, local));
+			}
+			connection.commit();
+			var query = (SailTupleQuery) connection
+					.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <" + predicate + "> ?o }");
+			query.setForcedLmdbExecutionStrategy("batch");
+			var reference = new ByteArrayOutputStream();
+			query.evaluate(new SPARQLResultsTSVWriter(new OutputStreamWriter(reference, StandardCharsets.UTF_8)));
+			var actual = new ByteArrayOutputStream(reference.size());
+			var writer = new SPARQLResultsTSVWriter(actual);
+			long before = NativeProjectedBindingSet.WRITER_UTF8_ROWS.get();
+			long start = bean.getCurrentThreadAllocatedBytes();
+			query.evaluate(writer);
+			long allocated = bean.getCurrentThreadAllocatedBytes() - start;
+			assertThat(actual.toByteArray()).isEqualTo(reference.toByteArray());
+			assertThat(NativeProjectedBindingSet.WRITER_UTF8_ROWS.get() - before).isEqualTo(count);
+			// Allow two detached terms with 109-byte IRIs and the amortized cost of the query and batch buffers.
+			assertThat(allocated / count).as("allocated bytes per two-IRI row").isLessThan(512L);
+		}
 	}
 
 	@Test

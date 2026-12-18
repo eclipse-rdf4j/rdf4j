@@ -6792,14 +6792,18 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	/** Result-local, direct-mapped cache. Never retain a transaction, a native buffer or a borrowed record. */
 	static final class Utf8Projection implements PackedResults.Dictionary {
 		private static final int SLOTS = 1024;
+		private static final int NAMESPACES = 8;
+		private static final int COLD_SAMPLE_MASK = 63;
 		private static final int BYTE_BUDGET = 1 << 20;
 		private static final int MAX_CACHED_BYTES = BYTE_BUDGET / SLOTS;
 		private final long[] ids = new long[SLOTS];
 		private final Term[] terms = new Term[SLOTS];
 		private ReadSnapshot owner;
 		private Utf8Entry[] shared;
-		private long namespaceId;
-		private byte[] namespace;
+		private int sharedCredits;
+		private final long[] namespaceIds = new long[NAMESPACES];
+		private final byte[][] namespaces = new byte[NAMESPACES][];
+		private int nextNamespace;
 		private int remaining;
 
 		/** One pull and all rows it takes ahead share the budget, independently of the bounded ID cache. */
@@ -6832,7 +6836,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private int read(ReadSnapshot snapshot, ToIntFunction<Reader> capture) {
 			if (owner != snapshot) {
 				Arrays.fill(terms, null);
-				namespace = null;
+				Arrays.fill(namespaces, null);
+				nextNamespace = 0;
+				sharedCredits = SLOTS;
 				owner = snapshot;
 				ValueStore store = snapshot.valueStore();
 				ValueCacheEpoch cache = store.valueCaches;
@@ -6882,7 +6888,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				if (ids[slot] == id && terms[slot] != null) {
 					return terms[slot];
 				}
-				Term term = lookup(id);
+				Term term = lookup(id, slot);
 				if (term == null) {
 					return null;
 				}
@@ -6894,9 +6900,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				return term;
 			}
 
-			private Term lookup(long id) {
+			private Term lookup(long id, int localSlot) {
 				int slot = -1;
-				if (shared != null) {
+				// Avoid cloning an entire one-pass export into the shared cache. Keep sampling by hashed ID
+				// so a recurring working set can earn back full admission even after a long cold scan.
+				if (shared != null && (sharedCredits > 0 || (localSlot & COLD_SAMPLE_MASK) == 0)) {
 					int hash = spreadValueId(id);
 					int base = (hash << VALUE_CACHE_WAY_SHIFT) & (shared.length - 1);
 					slot = base + ((hash >>> 8) & VALUE_CACHE_WAY_MASK);
@@ -6907,8 +6915,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 							break;
 						}
 						if (entry.id == id) {
+							sharedCredits = Math.min(SLOTS, sharedCredits + 8);
 							return entry.bytes.length <= remaining ? new Term(entry.type, entry.bytes.clone()) : null;
 						}
+					}
+					if (sharedCredits > 0) {
+						sharedCredits--;
 					}
 				}
 				int length = record(id);
@@ -6958,26 +6970,38 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			private Term iri(long data, int length) {
 				int width = checkedVarintLength(data, length);
 				long ns = Varint.readUnsigned(data);
-				// Reading the namespace replaces the MDBVal, but the transaction still owns the local name.
-				if (namespace == null || namespaceId != ns) {
-					int prefixLength = record(ns);
-					if (prefixLength < 0 || prefixLength - 1 > MAX_CACHED_BYTES) {
-						return null;
-					}
-					long prefix = LmdbUtil.mdbValDataAddress(value);
-					if (LmdbUtil.getByte(prefix) != NAMESPACE_VALUE) {
-						return null;
-					}
-					namespace = copy(prefix + 1, prefixLength - 1);
-					namespaceId = ns;
-				}
+				byte[] namespace = namespace(ns);
 				int localLength = length - width;
-				if (localLength > remaining - namespace.length) {
+				if (namespace == null || localLength > remaining - namespace.length) {
 					return null;
 				}
 				byte[] bytes = Arrays.copyOf(namespace, namespace.length + localLength);
 				LmdbUtil.copyMemoryToByteArray(data + width, bytes, namespace.length, localLength);
 				return new Term(Value.Type.IRI, bytes);
+			}
+
+			private byte[] namespace(long id) {
+				// Interleaved subject and object columns often alternate between a few different namespaces.
+				for (int i = 0; i < NAMESPACES; i++) {
+					if (namespaceIds[i] == id && namespaces[i] != null) {
+						return namespaces[i];
+					}
+				}
+				// Reading the namespace replaces the MDBVal, but the transaction still owns the local name.
+				int length = record(id);
+				if (length < 0 || length - 1 > MAX_CACHED_BYTES) {
+					return null;
+				}
+				long prefix = LmdbUtil.mdbValDataAddress(value);
+				if (LmdbUtil.getByte(prefix) != NAMESPACE_VALUE) {
+					return null;
+				}
+				byte[] bytes = copy(prefix + 1, length - 1);
+				int slot = nextNamespace;
+				nextNamespace = (slot + 1) % NAMESPACES;
+				namespaceIds[slot] = id;
+				namespaces[slot] = bytes;
+				return bytes;
 			}
 
 			private Term string(long id, long data, int length) {
