@@ -74,6 +74,12 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		return starLeaves(expression) == inputs;
 	}
 
+	// A missing key removes the result for these two operators. OPTIONAL must keep unmatched left keys.
+	private boolean intersectPair() {
+		return inputs == 2 && expression instanceof Binary b && (b.op() == Op.JOIN || b.op() == Op.EXISTS)
+				&& b.left() instanceof Input left && b.right() instanceof Input right && left.index() != right.index();
+	}
+
 	// On a shared positive prefix every OPTIONAL matches and every EXISTS witness contributes one.
 	// Repeated factors still need their full multiplicity; defer those to the ordinary expression.
 	private static int alignedWeights(Expr expression) {
@@ -171,6 +177,7 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		long[] stack = new long[LmdbNativeStructuralPlan.MAX_LEAF_OCCURRENCES];
 		long[] degrees = new long[inputs];
 		boolean simpleStar = star();
+		boolean pair = intersectPair();
 		int aligned = alignedWeights(expression);
 		boolean alternatives = expression instanceof Binary b && b.op() == Op.UNION && length == 3;
 		boolean constrained = expression instanceof Binary b && b.op() == Op.JOIN && length == 5
@@ -196,7 +203,7 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 						break;
 					}
 					if (aligned >= 0) {
-						long batch = simpleStar && inputs == 2
+						long batch = pair
 								? StructuralCountKernel.innerPair(cursors, driving, distinct ? 0 : aligned, groups)
 								: StructuralCountKernel.alignedStar(cursors, driving, distinct ? 0 : aligned, groups);
 						if (batch >= 0) {
@@ -288,7 +295,7 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 			int aligned = alignedWeights(expression);
 			if (aligned >= 0) {
 				out.append("long batch = StructuralCountKernel.")
-						.append(star() && inputs == 2 ? "innerPair" : "alignedStar")
+						.append(intersectPair() ? "innerPair" : "alignedStar")
 						.append("(inputs, root, ")
 						.append(distinct ? 0 : aligned)
 						.append(", groups);\n")

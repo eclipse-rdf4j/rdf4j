@@ -89,6 +89,11 @@ public interface StructuralCountKernel extends JaninoKernel {
 			return alignedStar(inputs, driver, weights, groups);
 		}
 
+		// Weight bits refer to input positions, even when the second input drives the intersection.
+		// EXISTS witnesses establish membership but must never multiply the left bag.
+		int driverBit = inputs[0] == driver ? 1 : 2;
+		boolean weightDriver = (weights & driverBit) != 0 && !driver.unit;
+		boolean weightOther = (weights & (3 ^ driverBit)) != 0 && !other.unit;
 		// Consume only through the smaller inclusive batch end. The next batch may still contribute to this word.
 		long end = driver.keys[driver.limit - 1];
 		long last = other.keys[other.limit - 1];
@@ -124,8 +129,16 @@ public interface StructuralCountKernel extends JaninoKernel {
 			}
 			long selected = m & n;
 			try {
-				if (weights == 0 || driver.unit && other.unit) {
+				if (!weightDriver && !weightOther) {
 					total = Math.addExact(total, Long.bitCount(selected));
+				} else if (weightDriver != weightOther) {
+					long lanes = Long.compress(selected, weightDriver ? m : n);
+					long[] counts = weightDriver ? driver.counts : other.counts;
+					int start = weightDriver ? a : b;
+					while (lanes != 0) {
+						total = Math.addExact(total, counts[start + Long.numberOfTrailingZeros(lanes)]);
+						lanes &= lanes - 1;
+					}
 				} else if (selected != 0) {
 					long left = Long.compress(selected, m);
 					long right = Long.compress(selected, n);

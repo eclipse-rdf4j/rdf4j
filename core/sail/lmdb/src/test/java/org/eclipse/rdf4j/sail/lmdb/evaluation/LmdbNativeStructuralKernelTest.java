@@ -40,6 +40,42 @@ class LmdbNativeStructuralKernelTest {
 	private static final Input C = new Input(2);
 
 	@Test
+	void overlappingExistsUsesAlignedWordsWithoutMultiplyingWitnesses() {
+		String setting = "rdf4j.lmdb.directAdjacency.weightedWords";
+		String prior = System.setProperty(setting, "true");
+		try {
+			long[] left = new long[160];
+			long[] witness = new long[160];
+			Arrays.fill(left, 2L);
+			Arrays.fill(witness, 3L);
+			// No common prefix. The witness spans three words and one false product would overflow.
+			witness[0] = 0;
+			witness[63] = 1L << 62;
+			witness[128] = 0;
+			checkAlignedExists(new Binary(Op.EXISTS, A, B), 0, left, witness);
+			checkAlignedExists(new Binary(Op.EXISTS, B, A), 1, witness, left);
+		} finally {
+			if (prior == null) {
+				System.clearProperty(setting);
+			} else {
+				System.setProperty(setting, prior);
+			}
+		}
+	}
+
+	private static void checkAlignedExists(Expr expr, int driver, long[] first, long[] second) {
+		var expected = BigInteger.valueOf(158 * 2);
+		parity(expr, driver, false, expected, first, second);
+		parity(expr, driver, true, BigInteger.valueOf(158), first, second);
+		var program = new LmdbNativeStructuralKernel(expr, 2, driver, false);
+		try (var a = cursor(first); var b = cursor(second)) {
+			var inputs = new StructuralCountCursor[] { a, b };
+			assertThat(program.count(inputs, program::wide)).isEqualTo(expected);
+			assertThat(inputs[driver].alignedBatches).as("overlapping EXISTS driver %s", driver).isPositive();
+		}
+	}
+
+	@Test
 	void overlappingJoinReplaysOverflowWithoutConsumingEarlierWords() {
 		String setting = "rdf4j.lmdb.directAdjacency.weightedWords";
 		String prior = System.setProperty(setting, "true");
