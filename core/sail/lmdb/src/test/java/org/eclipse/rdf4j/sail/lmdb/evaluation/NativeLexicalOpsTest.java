@@ -15,14 +15,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.model.util.Values;
@@ -51,13 +52,16 @@ final class NativeLexicalOpsTest {
 	@Test
 	void iriPrefixDecidedByNamespaceNeverBorrowsLocalBytes() {
 		String namespace = "https://example.org/🐾/東京/";
-		var local = mock(ValueStoreRecordVisitor.Record.class);
+		// Every accessor on an expired record throws. Mocking Record instruments all later reads in this JVM.
+		var expired = new AtomicReference<ValueStoreRecordVisitor.Record>();
+		assertTrue(ValueStoreRecordVisitor.visitOwnedBytes(new byte[] { 0, 1 }, expired::set));
+		var local = expired.get();
+		assertThrows(IllegalStateException.class, local::lexicalByteLength);
 		byte[] scratch = new byte[LmdbNativeStringMatcher.CHUNK_BYTES];
 		for (String needle : List.of("", "https://", namespace, "https://example.org/🐾/大阪/", "urn:")) {
 			assertEquals(namespace.startsWith(needle) ? 1 : 0,
 					NativeLexicalOps.starts(needle).scanIri(namespace, 0, 8192, local, scratch));
 		}
-		verifyNoInteractions(local);
 	}
 
 	@ParameterizedTest

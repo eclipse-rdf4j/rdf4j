@@ -102,7 +102,8 @@ record NativeLexicalInteger(int slot, boolean strAccess, NativeLexicalOps operat
 			LmdbNativeValueCodec codec,
 			NativeLexicalOps op) {
 		var input = NativeLexicalPipeline.compile(operand, slots, op);
-		if (input == null || source == null || codec == null || codec.storeForSource(source) == null) {
+		if (input == null || source == null || codec == null
+				|| LmdbNativeValueCodec.storeForSource(source, codec) == null) {
 			return null;
 		}
 		return new NativeLexicalInteger(input.slot(), input.str(), input.operation(), codec);

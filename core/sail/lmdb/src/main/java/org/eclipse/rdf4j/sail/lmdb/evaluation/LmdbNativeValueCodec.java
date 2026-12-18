@@ -150,10 +150,15 @@ final class LmdbNativeValueCodec {
 	}
 
 	ValueStore storeForSource(NativeLmdbQuerySource source) {
+		return storeForSource(source, this);
+	}
+
+	/** A source without a physical dictionary can supply summaries without consulting a codec. */
+	static ValueStore storeForSource(NativeLmdbQuerySource source, LmdbNativeValueCodec codec) {
 		while (source instanceof SyntheticValueSource synthetic) {
 			source = synthetic.delegate;
 		}
-		return decodesIdSpace(source.idSpace()) ? valueStore : null;
+		return source.idSpace() instanceof ValueStore store && codec.decodesIdSpace(store) ? store : null;
 	}
 
 	DecodedValue decode(long id) {

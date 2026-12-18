@@ -80,6 +80,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** Exact census channels must reduce existing adjacency at its physical grain in every native execution mode. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -165,13 +166,15 @@ class LmdbNativeCensusAggregateTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
 	void mixedRootKindsUseBulkMultiplicities() {
 		try (var connection = repository.getConnection()) {
 			var vf = connection.getValueFactory();
 			connection.begin();
 			connection.clear();
 			var p = vf.createIRI(EX + "mixed");
-			// Unequal populations keep the change of ID tag inside a page, away from even shard boundaries.
+			// Keep the IRI/blank boundary inside a page. With host-dependent build parallelism a range
+			// boundary can fall exactly on this transition, leaving only uniform pages to count.
 			for (int i = 0; i < 513; i++) {
 				var subject = i % 7 == 0 ? vf.createBNode("b" + i) : vf.createIRI(EX + i);
 				connection.add(subject, p, vf.createLiteral(i));

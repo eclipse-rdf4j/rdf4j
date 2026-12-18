@@ -158,7 +158,13 @@ public final class AdjacencyEngagementTestAccess {
 		}
 	}
 
-	/** Keeps published overlays available to tests that exercise their query fallback. */
+	/** Number of committed generations still applied over the built adjacency base. */
+	public static long overlayGenerationCount(LmdbStore store) {
+		LmdbDirectAdjacencyStore adjacency = adjacency(store);
+		return adjacency == null ? 0L : adjacency.snapshotMetrics().overlayGenerationCount;
+	}
+
+	/** Keeps published overlays available to tests that exercise their query paths. */
 	public static void eagerFolding(LmdbStore store, boolean enabled) {
 		LmdbDirectAdjacencyStore adjacency = adjacency(store);
 		if (adjacency != null) {

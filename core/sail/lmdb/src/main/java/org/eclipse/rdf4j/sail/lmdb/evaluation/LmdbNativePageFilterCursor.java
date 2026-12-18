@@ -44,6 +44,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	private long root;
 	private long remaining;
 	private int mark = -1;
+	private long[] batchEntrySlots;
 	private boolean all;
 	private boolean closed;
 	private int tick;
@@ -202,16 +203,24 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 				batch.copyFromRow(row.slots, count++);
 			}
 			batch.finishRows(count);
-			return count;
 		} finally {
 			restore();
 		}
+		if (count > 0 && batchEntrySlots == null) {
+			// Save the rolled-back input before a consumer can materialize any selected row over it.
+			batchEntrySlots = row.slots.clone();
+		}
+		return count;
 	}
 
 	private void restore() {
 		if (mark >= 0) {
 			row.rollback(mark);
 			mark = -1;
+		} else if (batchEntrySlots != null) {
+			// Batch materialization bypasses the trail. Restore the input on refill or early close.
+			System.arraycopy(batchEntrySlots, 0, row.slots, 0, batchEntrySlots.length);
+			row.recomputeBoundMask();
 		}
 	}
 
@@ -228,6 +237,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		if (!closed) {
 			closed = true;
 			restore();
+			batchEntrySlots = null;
 			Throwable failure = release(null);
 			KernelRuntime.rethrowCloseFailure(KernelRuntime.closeResource(filter::close, failure));
 		}

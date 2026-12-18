@@ -38,7 +38,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 final class LmdbNativePageFilterCursorTest {
 	@ParameterizedTest
-	@ValueSource(strings = { "projection", "join", "batch", "limit" })
+	@ValueSource(strings = { "projection", "join", "batch", "batchRoot", "batchClose", "limit" })
 	void prunesBeforeExpandingSubjectsAndPreservesWeights(String path) throws Exception {
 		var source = mock(NativeLmdbQuerySource.class);
 		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
@@ -95,13 +95,20 @@ final class LmdbNativePageFilterCursorTest {
 		var filter = lease.borrow(new RecordingNativeBooleanFilter(compiled, algebra, stats));
 		var plan = new FilterPlan(pattern, filter, 2L);
 		var subjects = new ArrayList<Long>();
-		if (path.equals("batch")) {
+		if (path.startsWith("batch")) {
 			var scan = new LmdbNativeFilteredScan(pattern, List.of(new MaskedFilter(filter, 2L)), false, 1, 2D);
-			try (var cursor = LmdbWildcardPredicateBatch.tryOpenFiltered(scan, row, 3)) {
-				var batch = new NativeBatch(2, 3);
+			int capacity = path.equals("batch") ? 3 : 2;
+			try (var cursor = LmdbWildcardPredicateBatch.tryOpenFiltered(scan, row, capacity)) {
+				var batch = new NativeBatch(2, capacity);
 				for (int n; (n = cursor.fill(batch)) > 0;) {
 					for (int i = 0; i < n; i++) {
 						subjects.add(batch.get(0, i));
+					}
+					// A DISTINCT consumer may materialize only the first selected row before refill or close.
+					batch.copyToRow(batch.selection[0], row.slots);
+					row.recomputeBoundMask();
+					if (path.equals("batchClose")) {
+						break;
 					}
 				}
 			}
@@ -122,13 +129,14 @@ final class LmdbNativePageFilterCursorTest {
 		}
 		lease.commit();
 		assertThat(row.boundMask()).isZero();
-		assertThat(calls.get()).isEqualTo(path.equals("limit") ? 0 : 1);
+		boolean stoppedEarly = path.equals("limit") || path.equals("batchClose");
+		assertThat(calls.get()).isEqualTo(stoppedEarly ? 0 : 1);
 		assertThat(subjects).isEqualTo(switch (path) {
 		case "limit" -> List.of(101L);
-		case "join" -> List.of(101L, 101L);
+		case "join", "batchClose" -> List.of(101L, 101L);
 		default -> List.of(101L, 101L, 102L, 102L);
 		});
-		verify(stats).recordFilterOutcome(algebra, path.equals("limit") ? 2L : 4L, 2L);
+		verify(stats).recordFilterOutcome(algebra, stoppedEarly ? 2L : 4L, 2L);
 		verify(pages).close();
 		verify(view).close();
 		verify(probe).close();
