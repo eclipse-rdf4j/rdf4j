@@ -5222,6 +5222,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			int low = head + 1;
 			int high = limit;
 			while (low + 1 < high) {
+				pollCancellation();
 				int middle = (low + high) >>> 1;
 				if (owner.isExtentContinuation(middle, row)) {
 					low = middle;

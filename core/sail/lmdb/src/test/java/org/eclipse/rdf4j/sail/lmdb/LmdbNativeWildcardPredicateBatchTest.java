@@ -1958,8 +1958,9 @@ class LmdbNativeWildcardPredicateBatchTest {
 			var language = vf.createLiteral("bonjour", "fr");
 			var custom = vf.createLiteral("opaque", vf.createIRI("urn:datatype"));
 			connection.begin();
-			// This single logical run exceeds the physical row chunk, leaving a resource-only first page.
-			for (int i = 0; i < 13_000; i++) {
+			// Dictionary literals and inline numbers can sort on opposite sides of the IRIs.
+			// Span three row chunks so the middle page contains only resources.
+			for (int i = 0; i < 24_000; i++) {
 				connection.add(subject, predicate, vf.createIRI(NS, "o" + i), graph);
 			}
 			connection.add(subject, predicate, number, graph);

@@ -653,6 +653,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	void commitFreshValueTransaction(FreshValueSession session) {
 		if (session != null) {
+			// TripleStore capacity recovery can roll back again before the next writer starts. Keep the rollback
+			// point aligned with the committed dictionary so replay cannot reuse its IDs.
+			session.startWriter();
 			clearFreshValueTransaction(session);
 			LmdbDeferredValueLookups lookups = deferredLookups;
 			if (lookups != null) {

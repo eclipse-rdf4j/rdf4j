@@ -92,6 +92,8 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeProducerScheduleTest {
+	private static final long PAGE_ROOT = ValueIds.createId(ValueIds.T_URI, 10L);
+
 	@Test
 	void generatedWildcardMatchesStoredStringsWithoutExpressionDispatch() throws Exception {
 		var expression = LmdbNativeStringMatcherTest.predicate(FN.STARTS_WITH, Var.of("o"), "雪");
@@ -368,7 +370,7 @@ class LmdbNativeProducerScheduleTest {
 	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
 	void commonContextCountsAndRootRejectionKeepPayloadWorkAtZero(boolean compiled, boolean rejected)
 			throws Exception {
-		Adjacency whole = new Adjacency(new long[] { 10 }, new long[][] { { 100, 100, 100, 100, 100,
+		Adjacency whole = new Adjacency(new long[] { PAGE_ROOT }, new long[][] { { 100, 100, 100, 100, 100,
 				100, 100, 100, 100, 100 } }, new long[][] { { 10, 10, 10, 10, 10, 10, 10, 10, 10, 10 } });
 		Wildcard source = new Wildcard(new long[] { 7 }, new Adjacency[] { whole },
 				new long[][] { { 10, 10, 10 }, { 10, 10, 10, 10, 10, 10, 10 } }, new CyclicBarrier(1),
@@ -393,15 +395,12 @@ class LmdbNativeProducerScheduleTest {
 	@ValueSource(booleans = { false, true })
 	void aRejectedPageKindProofKeepsWitnessAndTraversalPayloadWorkAtZero(boolean compiled) throws Exception {
 		Wildcard source = splitRootFixture(new CyclicBarrier(1), new AtomicInteger());
-		int rejectedKind = ValueIds.termKind(10L) == ValueIds.TERM_KIND_IRI
-				? ValueIds.TERM_KIND_LITERAL
-				: ValueIds.TERM_KIND_IRI;
 		PredicateHooks hooks = new PredicateHooks(ignored -> false);
 		Kernel ir = new Kernel(3, List.of(
 				new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 1, 0, 2, -1,
 						Operand.constant(0), false),
 				new FilterValue(0, new Operand[] { Operand.col(1) }, true,
-						KernelTermKindProof.forKind(0, 1 << rejectedKind))),
+						KernelTermKindProof.forKind(0, 1 << ValueIds.TERM_KIND_LITERAL))),
 				new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
 						OutputMods.none()));
 		KernelWorkCounters work = executeWithWork(ir, source, hooks, compiled, List.of("[0]"));
@@ -417,11 +416,9 @@ class LmdbNativeProducerScheduleTest {
 	void pageRejectionCannotHideAnEarlierUnresolvedCallback(boolean compiled) throws Exception {
 		AtomicInteger pages = new AtomicInteger();
 		Wildcard source = splitRootFixture(new CyclicBarrier(1), pages);
-		int rowKind = ValueIds.termKind(10L);
-		int otherKind = rowKind == ValueIds.TERM_KIND_IRI ? ValueIds.TERM_KIND_LITERAL : ValueIds.TERM_KIND_IRI;
 		var unresolved = KernelTermKindProof.and(KernelTermKindProof.unknown(),
-				KernelTermKindProof.forKind(0, 1 << rowKind));
-		var rejected = KernelTermKindProof.forKind(0, 1 << otherKind);
+				KernelTermKindProof.forKind(0, 1 << ValueIds.TERM_KIND_IRI));
+		var rejected = KernelTermKindProof.forKind(0, 1 << ValueIds.TERM_KIND_LITERAL);
 		PredicateHooks hooks = new PredicateHooks(ignored -> true, ignored -> false);
 		Kernel ir = new Kernel(3, List.of(
 				new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 1, 0, 2, -1,
@@ -1163,7 +1160,7 @@ class LmdbNativeProducerScheduleTest {
 	}
 
 	private static Wildcard splitRootFixture(CyclicBarrier pagesReady, AtomicInteger pageOpens) {
-		Adjacency wholeRoot = new Adjacency(new long[] { 10L },
+		Adjacency wholeRoot = new Adjacency(new long[] { PAGE_ROOT },
 				new long[][] { { 100, 100, 100, 100, 100, 100, 100, 100, 100, 100 } },
 				new long[][] { { 10, 0, 10, 0, 10, 10, 10, 0, 0, 10 } });
 		return new Wildcard(new long[] { 7L }, new Adjacency[] { wholeRoot },
@@ -1469,7 +1466,7 @@ class LmdbNativeProducerScheduleTest {
 
 				@Override
 				public long firstRow() {
-					return 10L;
+					return PAGE_ROOT;
 				}
 
 				@Override
@@ -1480,7 +1477,7 @@ class LmdbNativeProducerScheduleTest {
 				@Override
 				public long rowAt(int row) {
 					assertEquals(0, row);
-					return 10L;
+					return PAGE_ROOT;
 				}
 
 				@Override
@@ -1516,7 +1513,7 @@ class LmdbNativeProducerScheduleTest {
 
 				@Override
 				public int headerTermKindMask(TermKindColumn column) {
-					return KernelTermKindProof.maskForId(column == TermKindColumn.ROW ? 10L : 100L);
+					return KernelTermKindProof.maskForId(column == TermKindColumn.ROW ? PAGE_ROOT : 100L);
 				}
 
 				@Override
