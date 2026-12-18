@@ -78,6 +78,10 @@ public final class WeightedTreeCursor implements AutoCloseable {
 
 	public long bind(long key) {
 		offset = 0L;
+		if (batch != null) {
+			// Overflow replay may rebind the same key after a partial batch.
+			batch.index = batch.limit = 0;
+		}
 		if (roots != null) {
 			while (Long.compareUnsigned(current, key) < 0) {
 				advance();
@@ -95,30 +99,56 @@ public final class WeightedTreeCursor implements AutoCloseable {
 		return roots == null ? view.neighborAt(handle, i) : roots.neighborAt(i);
 	}
 
-	// Keep duplicate contexts as one fiber. A single neighbor can span many physical pages.
-	private long take(long value) {
+	private long peek(boolean paired) {
+		if (!paired || roots == null || size < 8) {
+			return at(offset);
+		}
+		if (batch == null) {
+			batch = new Batch();
+		}
+		if (batch.index == batch.limit) {
+			batch.limit = copyRootFibers();
+			batch.index = 0;
+		}
+		return batch.keys[batch.index];
+	}
+
+	private int copyRootFibers() {
+		int n = roots.copyFibers(offset, batch.keys.length, batch.keys, 0, batch.weights, 0);
+		if (n <= 0) {
+			throw new IllegalStateException("Missing weighted root fibers");
+		}
+		return n;
+	}
+
+	// One neighbor can span multiple physical fills. Accumulate every fragment before joining it.
+	private long take(long value, boolean paired) {
 		long from = offset;
 		do {
 			poll();
-			offset++;
-		} while (offset < size && at(offset) == value);
+			if (paired && roots != null && size >= 8) {
+				offset += batch.weights[batch.index++];
+			} else {
+				offset++;
+			}
+		} while (offset < size && peek(paired) == value);
 		return offset - from;
 	}
 
 	public boolean next(WeightedTreeCursor other) {
 		while (offset < size) {
-			neighbor = at(offset);
-			weight = take(neighbor);
+			neighbor = peek(other != null);
+			weight = take(neighbor, other != null);
 			if (other == null) {
 				return true;
 			}
 			while (other.offset < other.size) {
-				long right = other.at(other.offset);
+				long right = other.peek(true);
 				int order = Long.compareUnsigned(right, neighbor);
 				if (order > 0) {
 					break;
 				}
-				other.weight = other.take(right);
+				other.weight = other.take(right, true);
 				if (order == 0) {
 					return true;
 				}
@@ -151,10 +181,7 @@ public final class WeightedTreeCursor implements AutoCloseable {
 			int n = 0;
 			poll();
 			if (roots != null) {
-				n = roots.copyFibers(offset, batch.keys.length, batch.keys, 0, batch.weights, 0);
-				if (n <= 0) {
-					throw new IllegalStateException("Missing weighted root fibers");
-				}
+				n = copyRootFibers();
 				for (int i = 0; i < n; i++) {
 					offset += batch.weights[i];
 				}
@@ -179,6 +206,8 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	}
 
 	private static final class Batch {
+		private int index;
+		private int limit;
 		private final long[] keys = new long[128];
 		private final long[] weights = new long[128];
 		private final long[] handles = new long[128];

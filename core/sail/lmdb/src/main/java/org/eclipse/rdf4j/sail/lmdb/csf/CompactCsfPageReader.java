@@ -465,15 +465,16 @@ class CompactCsfPageReader {
 
 	long neighborAtFiber(int rowIndex, int localFiber) {
 		checkRow(rowIndex);
+		// Every physical row is nonempty. Its head is indexed by row, independently of the fiber offsets.
+		if (localFiber == 0) {
+			return PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);
+		}
 		int rowFiberStart = rowFiberOffset(rowIndex);
 		int count = rowFiberOffset(rowIndex + 1) - rowFiberStart;
 		if (localFiber < 0 || localFiber >= count) {
 			throw new IllegalArgumentException("local fiber out of range: " + localFiber + " of " + count);
 		}
 		long neighbor = PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);
-		if (localFiber == 0) {
-			return neighbor;
-		}
 		int tail = rowFiberStart - rowIndex;
 		return neighbor + neighborRangeSum(tail, localFiber);
 	}
@@ -663,7 +664,7 @@ class CompactCsfPageReader {
 	}
 
 	long neighborAtOrdinal(int rowIndex, int ordinal) {
-		return pairAtOrdinal(rowIndex, ordinal, false);
+		return ordinal == 0 ? neighborAtFiber(rowIndex, 0) : pairAtOrdinal(rowIndex, ordinal, false);
 	}
 
 	long contextAtOrdinal(int rowIndex, int ordinal) {

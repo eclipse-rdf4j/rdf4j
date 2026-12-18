@@ -6377,7 +6377,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		public boolean singlePageRow() {
 			ensureRunReady();
-			return nextExtentPageId(firstPageId, this) == CompactCsfPageFormat.NO_PAGE;
+			return nextExtentPageId(firstPageId) == CompactCsfPageFormat.NO_PAGE;
 		}
 
 		public long edgeCount() {
@@ -6442,7 +6442,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					extentStart = global;
 					extentId = pageId;
 				}
-				int pageEdges = reader.rowQuadCount(row);
+				int pageEdges = pageQuadCount(reader, row);
 				long pageEnd = global + pageEdges;
 				if (fromOrdinal < pageEnd) {
 					int localFrom = (int) Math.max(0, fromOrdinal - global);
@@ -6456,7 +6456,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					output += copied;
 				}
 				global = pageEnd;
-				pageId = nextExtentPageId(pageId, reader);
+				pageId = nextExtentPageId(pageId);
 				row = 0;
 			}
 			return output;
@@ -6497,7 +6497,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					extentStart = global;
 					extentId = pageId;
 				}
-				int pageQuads = reader.rowQuadCount(row);
+				int pageQuads = pageQuadCount(reader, row);
 				long pageEnd = global + pageQuads;
 				if (fromOrdinal < pageEnd) {
 					int localFrom = (int) Math.max(0L, fromOrdinal - global);
@@ -6519,7 +6519,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					copied += pageCopied;
 				}
 				global = pageEnd;
-				pageId = nextExtentPageId(pageId, reader);
+				pageId = nextExtentPageId(pageId);
 				row = 0;
 			}
 			return copied;
@@ -6548,7 +6548,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					extentStart = global;
 					extentId = pageId;
 				}
-				int pageEdges = reader.rowQuadCount(row);
+				int pageEdges = pageQuadCount(reader, row);
 				long pageEnd = global + pageEdges;
 				if (ordinal < pageEnd) {
 					int local = (int) (ordinal - global);
@@ -6560,7 +6560,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					return;
 				}
 				global = pageEnd;
-				pageId = nextExtentPageId(pageId, reader);
+				pageId = nextExtentPageId(pageId);
 				row = 0;
 			}
 			throw new IllegalStateException("CSF extent chain ended before ordinal " + ordinal);
@@ -6568,7 +6568,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		private long countEdges() {
 			long count = this.rowQuadCount(firstLocalRow);
-			int next = nextExtentPageId(firstPageId, this);
+			int next = nextExtentPageId(firstPageId);
 			while (next != CompactCsfPageFormat.NO_PAGE) {
 				pollCancellation();
 				CompactCsfPageReader extent = extentPage();
@@ -6577,7 +6577,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					throw new IllegalStateException("CSF extent chain changes row coordinate");
 				}
 				count = Math.addExact(count, extent.rowQuadCount(0));
-				next = nextExtentPageId(next, extent);
+				next = nextExtentPageId(next);
 			}
 			return count;
 		}
@@ -6599,7 +6599,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			long count = this.rowNeighborCount(firstLocalRow);
 			long previousLast = this.neighborAtFiber(firstLocalRow,
 					Math.subtractExact(this.rowNeighborCount(firstLocalRow), 1));
-			int next = nextExtentPageId(firstPageId, this);
+			int next = nextExtentPageId(firstPageId);
 			while (next != CompactCsfPageFormat.NO_PAGE) {
 				pollCancellation();
 				CompactCsfPageReader extent = extentPage();
@@ -6611,20 +6611,27 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				long first = extent.neighborAtFiber(0, 0);
 				count = Math.addExact(count, pageNeighbors - (first == previousLast ? 1L : 0L));
 				previousLast = extent.neighborAtFiber(0, pageNeighbors - 1);
-				next = nextExtentPageId(next, extent);
+				next = nextExtentPageId(next);
 			}
 			return count;
 		}
 
-		private int nextExtentPageId(int pageId, CompactCsfPageReader current) {
-			if (current.lastRow() != key) {
+		private int pageQuadCount(CompactCsfPageReader reader, int row) {
+			// A nonterminal head owns the complete run. Its degree already fits the page's int count.
+			return reader == this && row + 1 < rowCount() ? (int) edgeCount : reader.rowQuadCount(row);
+		}
+
+		private int nextExtentPageId(int pageId) {
+			// Only the final head can continue. Subsequent fragments contain just this root.
+			if (pageId == firstPageId && firstLocalRow + 1 < rowCount()) {
 				return CompactCsfPageFormat.NO_PAGE;
 			}
 			int next = pageId + 1;
 			if (next >= owner.pageCount) {
 				return CompactCsfPageFormat.NO_PAGE;
 			}
-			// Header-only peek: leave extentPage untouched so a following countEdges/copyPairs does not re-resolve it.
+			// Directory-only peek: leave extentPage untouched so a following countEdges/copyPairs does not re-resolve
+			// it.
 			return owner.isExtentContinuation(next, key) ? next : CompactCsfPageFormat.NO_PAGE;
 		}
 

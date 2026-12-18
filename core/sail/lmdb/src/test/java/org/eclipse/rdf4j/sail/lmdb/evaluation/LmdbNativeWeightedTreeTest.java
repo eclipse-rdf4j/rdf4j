@@ -180,4 +180,80 @@ class LmdbNativeWeightedTreeTest {
 			verify(runs, never()).neighborAt(anyLong());
 		}
 	}
+
+	@Test
+	void pairedRootRunsMergeSplitFibersAndReplayWithoutScalarReads() {
+		long[] left = new long[260];
+		long[] right = new long[134];
+		for (int i = 0; i < 256; i++) {
+			left[i] = 2L * (i + 1);
+		}
+		for (int i = 0; i < 128; i++) {
+			right[i] = 2L * i + 1;
+		}
+		left[256] = 512;
+		left[257] = Long.MIN_VALUE;
+		left[258] = left[259] = Long.MIN_VALUE + 2;
+		right[128] = right[129] = right[130] = 512;
+		right[131] = Long.MAX_VALUE;
+		right[132] = right[133] = Long.MIN_VALUE + 2;
+
+		var a = mock(NativeAdjacency.KeyRunCursor.class);
+		var b = mock(NativeAdjacency.KeyRunCursor.class);
+		try (var edge = pairedRoot(a, left, 256); var pair = pairedRoot(b, right, 130)) {
+			assertThat(edge.range(0L, -1L)).isTrue();
+			assertThat(pair.range(0L, -1L)).isTrue();
+			assertThat(edge.advance()).isEqualTo(7L);
+			// Overflow replay rebinds the same root, even after consuming only a prefix.
+			for (int pass = 0; pass < 3; pass++) {
+				assertThat(edge.bind(7L)).isEqualTo(left.length);
+				assertThat(pair.bind(7L)).isEqualTo(right.length);
+				assertThat(edge.next(pair)).isTrue();
+				assertThat(edge.neighbor()).isEqualTo(512L);
+				assertThat(edge.weight()).isEqualTo(2L);
+				assertThat(pair.weight()).isEqualTo(3L);
+				if (pass == 0) {
+					continue;
+				}
+				assertThat(edge.next(pair)).isTrue();
+				assertThat(edge.neighbor()).isEqualTo(Long.MIN_VALUE + 2);
+				assertThat(edge.weight()).isEqualTo(2L);
+				assertThat(pair.weight()).isEqualTo(2L);
+				assertThat(edge.next(pair)).isFalse();
+			}
+			verify(a, never()).neighborAt(anyLong());
+			verify(b, never()).neighborAt(anyLong());
+		}
+	}
+
+	private static WeightedTreeCursor pairedRoot(NativeAdjacency.KeyRunCursor runs, long[] quads, int split) {
+		var view = mock(NativeAdjacency.class);
+		when(view.keyCount()).thenReturn(1L);
+		when(view.openKeyRunCursor(0L, 1L)).thenReturn(runs);
+		when(runs.nextKey()).thenReturn(7L, -1L);
+		when(runs.runSize()).thenReturn((long) quads.length);
+		when(runs.neighborAt(anyLong())).thenAnswer(call -> quads[Math.toIntExact((long) call.getArgument(0))]);
+		when(runs.copyFibers(anyLong(), anyInt(), any(), anyInt(), any(), anyInt())).thenAnswer(call -> {
+			int at = Math.toIntExact((long) call.getArgument(0));
+			int maximum = call.getArgument(1);
+			long[] ids = call.getArgument(2);
+			int idOffset = call.getArgument(3);
+			long[] weights = call.getArgument(4);
+			int weightOffset = call.getArgument(5);
+			// The last fiber of a physical page continues into the next fill.
+			int end = at < split ? split : quads.length;
+			int copied = 0;
+			while (at < end && copied < maximum) {
+				int first = at++;
+				while (at < end && quads[at] == quads[first]) {
+					at++;
+				}
+				ids[idOffset + copied] = quads[first];
+				weights[weightOffset + copied] = at - first;
+				copied++;
+			}
+			return copied;
+		});
+		return new WeightedTreeCursor(view, null);
+	}
 }
