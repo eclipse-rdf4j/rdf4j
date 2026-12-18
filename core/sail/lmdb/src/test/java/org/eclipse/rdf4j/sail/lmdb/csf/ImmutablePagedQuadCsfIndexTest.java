@@ -1192,6 +1192,61 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void sparseRewriteSharesUntouchedDirectoryBlocksAcrossPageShifts() {
+		int[] pages = new int[256];
+		Arrays.fill(pages, 1);
+		TrackingBudget budget = new TrackingBudget();
+		long row = id(1, 1);
+		try (ImmutablePagedQuadCsfIndex original = buildPageShardLayout(budget, pages)) {
+			Updates delete = new Updates(new int[] { 0 }, new long[] { row }, new boolean[] { true },
+					new long[][] { {} }, new long[][] { {} });
+			try (ImmutablePagedQuadCsfIndex shifted = original.rewrite(pages.length, delete, budget).index()) {
+				assertThat(shifted.pageCount()).isEqualTo(pages.length - 1);
+				assertThat(shifted.shardForPage(254)).isEqualTo(254);
+				assertSinglePageRow(shifted, shifted.findLocalReference(255, 0, row), id(1, 256));
+				assertSinglePageRow(original, original.findLocalReference(0, 0, row), id(1, 1));
+				// The unchanged directory block owns its shards once, even while both roots are pinned.
+				assertThat(original.shardReferenceCountForTest(255)).isOne();
+			}
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
+	void repeatedSparseRewritesKeepRelativeRanksAfterReleasingTheirSource() {
+		List<List<Row>> fragments = new ArrayList<>();
+		for (int i = 1; i <= 160; i++) {
+			fragments.add(List.of(new Row(id(1, i), new long[] { id(1, 400 + i) }, new long[] { 0 })));
+		}
+		TrackingBudget budget = new TrackingBudget();
+		ImmutablePagedQuadCsfIndex current = buildFragments(0, 0, fragments, new boolean[fragments.size()]);
+		try {
+			for (int i = 1; i <= 12; i++) {
+				Updates change = new Updates(new int[] { 0, 0, 4 }, new long[] { id(1, i), id(1, 80), id(1, i) },
+						new boolean[] { true, false, false },
+						new long[][] { {}, { id(1, 500), id(1, 501) }, { id(1, 600) } },
+						new long[][] { {}, { 0, 0 }, { 0 } });
+				ImmutablePagedQuadCsfIndex next = current.rewrite(2, change, budget).index();
+				current.close();
+				current = next;
+				ImmutablePagedQuadCsfIndex.KeyDomain keys = current.keyDomain(0, 0);
+				assertThat(keys.keyCount()).isEqualTo(160 - i);
+				for (int j = i + 1; j <= 160; j++) {
+					int ordinal = j - i - 1;
+					assertThat(keys.keyAt(ordinal)).isEqualTo(id(1, j));
+					assertThat(keys.quadsBeforeKey(ordinal)).isEqualTo(ordinal + (j > 80 ? 1 : 0));
+					assertThat(current.findLocalReference(0, 0, id(1, j))).isPositive();
+				}
+				assertThat(current.keyDomain(1, 0).quadsBeforeKey(i)).isEqualTo(i);
+				assertThat(current.totalQuadCount(0)).isEqualTo(161);
+			}
+		} finally {
+			current.close();
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
 	void pageShardRoutingReservesTheRewrittenLayout() {
 		TrackingBudget originalBudget = new TrackingBudget();
 		TrackingBudget rewriteBudget = new TrackingBudget();
@@ -1474,6 +1529,36 @@ class ImmutablePagedQuadCsfIndexTest {
 				long[] actual = new long[inserted.length];
 				assertThat(cursor.copy(0, actual.length, actual, 0, null, 0)).isEqualTo(actual.length);
 				assertThat(actual).containsExactly(inserted);
+			}
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
+	void replacingTheSameTailReleasesTheIntermediateShard() {
+		long root = id(1, 77);
+		long[] neighbors = new long[35_000];
+		for (int i = 0; i < neighbors.length; i++) {
+			neighbors[i] = id(1, i + 1);
+		}
+		long[] contexts = new long[neighbors.length];
+		TrackingBudget budget = new TrackingBudget();
+		try (ImmutablePagedQuadCsfIndex original = build(1, 0, 0, List.of(new Row(root, neighbors, contexts)))) {
+			assertThat(original.pageCount()).isGreaterThan(1);
+			long[] first = neighbors.clone();
+			first[first.length - 1] = id(1, 35_001);
+			Updates change = new Updates(new int[] { 0 }, new long[] { root }, new boolean[] { false },
+					new long[][] { first }, new long[][] { contexts });
+			Updates restore = new Updates(new int[] { 0 }, new long[] { root }, new boolean[] { false },
+					new long[][] { neighbors }, new long[][] { contexts });
+			try (ImmutablePagedQuadCsfIndex middle = original.rewrite(1, change, budget).index();
+					ImmutablePagedQuadCsfIndex latest = middle.rewrite(1, restore, budget).index()) {
+				assertThat(middle.shardReferenceCountForTest(0)).isOne();
+				ImmutablePagedQuadCsfIndex.RowCursor cursor = new ImmutablePagedQuadCsfIndex.RowCursor();
+				middle.resolve(middle.findLocalReference(0, 0, root), cursor);
+				assertThat(cursor.neighborAt(34_999)).isEqualTo(first[34_999]);
+				latest.resolve(latest.findLocalReference(0, 0, root), cursor);
+				assertThat(cursor.neighborAt(34_999)).isEqualTo(neighbors[34_999]);
 			}
 		}
 		assertThat(budget.liveBytes).hasValue(0);

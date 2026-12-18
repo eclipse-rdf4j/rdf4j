@@ -183,17 +183,14 @@ final class CsfShard {
 			long outputPageBytes = 0;
 			long rowOrdinal = 0;
 			long quadOrdinal = 0;
-			CompactCsfPageReader sourceReader = new CompactCsfPageReader();
 			for (int i = from; i < to; i++) {
 				PageSpec spec = pages[i];
-				CompactCsfPageReader source = null;
-				if (spec.shared()) {
-					spec.source.page(spec.sourcePage, sourceReader);
-					source = sourceReader;
-				}
+				long source = spec.shared() ? spec.source.validatedPageAddress(spec.sourcePage) : 0;
 				CompactCsfPageEncoder.PageImage image = spec.image;
-				int capacity = image != null ? image.capacity() : source.capacity();
-				int used = image != null ? image.usedBytes() : source.usedBytes();
+				int capacity = image != null ? image.capacity()
+						: UnsafeAccess.getIntLE(source + CompactCsfPageFormat.CAPACITY_AT);
+				int used = image != null ? image.usedBytes()
+						: UnsafeAccess.getIntLE(source + CompactCsfPageFormat.USED_AT);
 				int uniqueRows = image != null ? (image.continuation() ? 0 : image.rowCount())
 						: spec.source.pageUniqueRows(spec.sourcePage);
 				long pageAddress;
@@ -202,11 +199,11 @@ final class CsfShard {
 					if (image != null) {
 						UnsafeAccess.copyFromArray(image.bytes(), 0, pageAddress, image.bytes().length);
 					} else {
-						UnsafeAccess.copyMemory(source.address(), pageAddress, used);
+						UnsafeAccess.copyMemory(source, pageAddress, used);
 					}
 					outputPageBytes = Math.addExact(outputPageBytes, capacity);
 				} else {
-					pageAddress = source.address();
+					pageAddress = source;
 				}
 				long entry = address + HEADER_BYTES + (long) (i - from) * ENTRY_BYTES;
 				UnsafeAccess.putLongLE(entry + PAGE_ADDRESS_AT, pageAddress);
@@ -215,7 +212,8 @@ final class CsfShard {
 				UnsafeAccess.putLongLE(entry + FIRST_ROW_ORDINAL_AT, rowOrdinal);
 				UnsafeAccess.putIntLE(entry + UNIQUE_ROWS_AT, uniqueRows);
 				UnsafeAccess.putIntLE(entry + FIRST_QUAD_ORDINAL_AT, (int) quadOrdinal);
-				quadOrdinal = Math.addExact(quadOrdinal, image != null ? image.quadCount() : source.quadCount());
+				quadOrdinal = Math.addExact(quadOrdinal, image != null ? image.quadCount()
+						: UnsafeAccess.getIntLE(source + CompactCsfPageFormat.QUAD_COUNT_AT));
 				rowOrdinal = Math.addExact(rowOrdinal, uniqueRows);
 			}
 			if (outputPageBytes != metrics.ownedPageCapacityBytes || rowOrdinal != metrics.rowCount
@@ -328,7 +326,10 @@ final class CsfShard {
 	}
 
 	boolean pageIsContinuation(int localPage, long expectedRow) {
-		long pageAddress = validatedPageAddress(localPage);
+		return isContinuation(validatedPageAddress(localPage), expectedRow);
+	}
+
+	static boolean isContinuation(long pageAddress, long expectedRow) {
 		return (UnsafeAccess.getUnsignedShortLE(pageAddress + CompactCsfPageFormat.FLAGS_AT)
 				& CompactCsfPageFormat.FLAG_CONTINUATION) != 0
 				&& UnsafeAccess.getLongLE(pageAddress + CompactCsfPageFormat.FIRST_ROW_AT) == expectedRow;
@@ -441,22 +442,23 @@ final class CsfShard {
 		long firstRow = 0;
 		long lastRow = 0;
 		int maxDepth = 0;
-		CompactCsfPageReader sourceReader = new CompactCsfPageReader();
+		CsfShard current = null;
+		CsfShard owner = null;
 		for (int i = from; i < to; i++) {
 			PageSpec spec = pages[i];
-			CompactCsfPageReader source = null;
-			if (spec.shared()) {
-				spec.source.page(spec.sourcePage, sourceReader);
-				source = sourceReader;
-			}
+			long source = spec.shared() ? spec.source.validatedPageAddress(spec.sourcePage) : 0;
 			CompactCsfPageEncoder.PageImage image = spec.image;
-			int pageCapacity = image != null ? image.capacity() : source.capacity();
-			int pageUsed = image != null ? image.usedBytes() : source.usedBytes();
+			int pageCapacity = image != null ? image.capacity()
+					: UnsafeAccess.getIntLE(source + CompactCsfPageFormat.CAPACITY_AT);
+			int pageUsed = image != null ? image.usedBytes()
+					: UnsafeAccess.getIntLE(source + CompactCsfPageFormat.USED_AT);
 			long pageFirst = image != null ? image.firstRow() : spec.source.pageFirstRow(spec.sourcePage);
-			long pageLast = image != null ? image.lastRow() : source.lastRow();
+			long pageLast = image != null ? image.lastRow()
+					: UnsafeAccess.getLongLE(source + CompactCsfPageFormat.LAST_ROW_AT);
 			int uniqueRows = image != null ? (image.continuation() ? 0 : image.rowCount())
 					: spec.source.pageUniqueRows(spec.sourcePage);
-			int pageQuads = image != null ? image.quadCount() : source.quadCount();
+			int pageQuads = image != null ? image.quadCount()
+					: UnsafeAccess.getIntLE(source + CompactCsfPageFormat.QUAD_COUNT_AT);
 			if (i == from) {
 				firstRow = pageFirst;
 			}
@@ -468,10 +470,25 @@ final class CsfShard {
 			used = Math.addExact(used, pageUsed);
 			rows = Math.addExact(rows, uniqueRows);
 			quads = Math.addExact(quads, pageQuads);
-			if (spec.shared() && !flatten && !containsIdentity(dependencies, spec.source)) {
-				dependencies.add(spec.source);
-				maxDepth = Math.max(maxDepth, spec.source.chainDepth);
+			if (spec.shared() && !flatten) {
+				if (spec.source != current) {
+					if (owner != null && !containsIdentity(dependencies, owner)) {
+						dependencies.add(owner);
+						maxDepth = Math.max(maxDepth, owner.chainDepth);
+					}
+					current = spec.source;
+					owner = current.dependencies.length == 1 ? current.dependencies[0] : current;
+				}
+				// Bypass versions whose own pages were all replaced. Once a later page requires a
+				// newer version, that version also keeps every previously selected ancestor alive.
+				if (owner != current && current.owns(source)) {
+					owner = current;
+				}
 			}
+		}
+		if (owner != null && !containsIdentity(dependencies, owner)) {
+			dependencies.add(owner);
+			maxDepth = Math.max(maxDepth, owner.chainDepth);
 		}
 		int pageCount = to - from;
 		long directoryBytes = pageAreaOffset(pageCount);
@@ -479,6 +496,10 @@ final class CsfShard {
 		long logical = Math.addExact(directoryBytes, capacity);
 		return new Metrics(pageCount, capacity, ownedCapacity, used, rows, quads, firstRow, lastRow, exclusive,
 				logical, dependencies, maxDepth);
+	}
+
+	private boolean owns(long pageAddress) {
+		return Long.compareUnsigned(pageAddress - address, exclusiveNativeBytes) < 0;
 	}
 
 	private static boolean shouldFlatten(Metrics metrics) {

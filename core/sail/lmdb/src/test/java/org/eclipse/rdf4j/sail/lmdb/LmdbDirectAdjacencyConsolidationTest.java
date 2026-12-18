@@ -755,22 +755,26 @@ class LmdbDirectAdjacencyConsolidationTest {
 			long handle = generation.find(S1, plane, P1);
 			var cursor = new LmdbAdjacencyRunCodec.RunCursor();
 			LmdbAdjacencyRunCodec.resolve(generation.catalog(), handle, cursor);
-			var slices = new LmdbAdjacencyRunCodec.BaseSlices();
-			slices.capture(cursor, original, reference);
-			assertThat(slices.sharedOrdinal(0, 1)).isNegative();
-			// This range crosses several directory leaves and follows the removal of the first pair.
-			assertThat(slices.sharedOrdinal(12_000, 11_000)).isEqualTo(11_999);
-			assertThat(slices.sharedOrdinal(45_000, 5_000)).isNegative();
-			slices.capture(cursor, original, reference + 1);
-			assertThat(slices.sharedOrdinal(12_000, 11_000)).isNegative();
+			var workspace = new LmdbAdjacencyMemoryAccount(1L << 20);
+			try (var charge = workspace.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.BUILD_COUNTERS, 0)) {
+				var slices = new LmdbAdjacencyRunCodec.BaseSlices(charge);
+				slices.capture(cursor, original, reference);
+				assertThat(slices.sharedOrdinal(0, 1)).isNegative();
+				// This range crosses several directory leaves and follows the removal of the first pair.
+				assertThat(slices.sharedOrdinal(12_000, 11_000)).isEqualTo(11_999);
+				assertThat(slices.sharedOrdinal(45_000, 5_000)).isNegative();
+				slices.capture(cursor, original, reference + 1);
+				assertThat(slices.sharedOrdinal(12_000, 11_000)).isNegative();
 
-			store.consolidateNowForTest();
-			var after = store.publishedStateForTest();
-			assertThat(after.overlays()).isNull();
-			var replacement = after.base().csfBase();
-			assertThat(replacement).isNotSameAs(original);
-			slices.capture(cursor, replacement, reference);
-			assertThat(slices.sharedOrdinal(12_000, 11_000)).isNegative();
+				store.consolidateNowForTest();
+				var after = store.publishedStateForTest();
+				assertThat(after.overlays()).isNull();
+				var replacement = after.base().csfBase();
+				assertThat(replacement).isNotSameAs(original);
+				slices.capture(cursor, replacement, reference);
+				assertThat(slices.sharedOrdinal(12_000, 11_000)).isNegative();
+			}
+			assertThat(workspace.totalChargedBytes()).isZero();
 			try (LmdbAdjacencyReadView current = store.acquire(tripleStore.getDataRevision())) {
 				assertThat(store.tryCount(current, S1, P1, -1, -1, true)).isEqualTo(degree);
 				assertThat(store.tryHas(current, S1, P1, uri(10_000), -1, true)).isZero();

@@ -23,6 +23,44 @@ import org.junit.jupiter.api.Test;
 class LmdbPagedCsfBaseBuilderTest {
 
 	@Test
+	void overlayPlanAdmissionTracksAvailableMemoryAcrossPredicates() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			long initial = account.totalChargedBytes();
+			base.contextCatalog().retain();
+			var overlays = new LmdbAdjacencyOverlaySet(null, base.contextCatalog(), new long[0]);
+			try {
+				for (int i = 0; i < 64; i++) {
+					var pages = overlays.pages(base, id(1, i + 1), 0, 0, () -> 0,
+							(count, charge) -> LmdbOverlayPages.plan(null, null, new long[0], new long[0], new int[1],
+									0, charge));
+					assertThat(pages).isNotNull();
+					assertThat(overlays.pages(base, id(1, i + 1), 0, 0, () -> 0, (count, charge) -> null))
+							.isSameAs(pages);
+				}
+				account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+				assertThat(overlays.pages(base, id(1, 100), 0, 0, () -> 1, (count, charge) -> {
+					throw new AssertionError("allocated before reserving");
+				})).isNull();
+			} finally {
+				overlays.release();
+			}
+			assertThat(account.totalChargedBytes()).isEqualTo(initial);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void largeSummaryDirectoryUsesTheStoreBudgetBeforeAllocating() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+		assertThat(LmdbPageSummaries.create(3_200_000, account)).isNull();
+		assertThat(account.refusedBytes()).isGreaterThan(96L << 20);
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void iriPrefixDecisionsArePlaneLocalBoundedAndChargedToTheBase() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
 		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
@@ -37,7 +75,7 @@ class LmdbPagedCsfBaseBuilderTest {
 			assertThat(base.hasIriPrefix(ordinal, outgoing, prefix)).isFalse();
 			base.publishIriPrefixDecision(ordinal, outgoing, pages, 0, prefix, 0);
 			base.publishIriPrefixDecision(ordinal, outgoing, pages, pages, prefix, 1);
-			base.publishIriPrefixDecision(ordinal, outgoing, pages, 0, "a".repeat(257), 1);
+			base.publishIriPrefixDecision(ordinal, outgoing, pages, 0, "", 1);
 			base.publishIriPrefixDecision(ordinal, outgoing, Long.MAX_VALUE, 0, prefix, 1);
 			assertThat(base.lexicalBytes()).isZero();
 			account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
@@ -71,7 +109,7 @@ class LmdbPagedCsfBaseBuilderTest {
 			assertThat(base.hasIriPrefix(ordinal, incoming, "https://")).isFalse();
 			int inferred = LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED;
 			assertThat(base.hasIriPrefix(ordinal, inferred, prefix)).isFalse();
-			String longest = "🌐".repeat(128);
+			String longest = "🌐".repeat(160);
 			base.publishIriPrefixDecision(ordinal, inferred, 1, 0, longest, 1);
 			assertThat(base.iriPrefixDecision(ordinal, inferred, 0, longest)).isEqualTo(1);
 			int other = LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED;
@@ -79,9 +117,13 @@ class LmdbPagedCsfBaseBuilderTest {
 				base.publishIriPrefixDecision(ordinal, other, 1, 0, "urn:absent" + i, -1);
 			}
 			long charged = base.lexicalBytes();
+			account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
 			base.publishIriPrefixDecision(ordinal, other, 1, 0, "urn:absent4", -1);
 			assertThat(base.lexicalBytes()).isEqualTo(charged);
 			assertThat(base.iriPrefixDecision(ordinal, other, 0, "urn:absent4")).isZero();
+			account.clearRefusalForTest();
+			base.publishIriPrefixDecision(ordinal, other, 1, 0, "urn:absent4", -1);
+			assertThat(base.iriPrefixDecision(ordinal, other, 0, "urn:absent4")).isEqualTo(-1);
 			for (int i = 0; i < 4; i++) {
 				assertThat(base.iriPrefixDecision(ordinal, other, 0, "urn:absent" + i)).isEqualTo(-1);
 			}

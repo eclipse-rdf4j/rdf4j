@@ -39,6 +39,27 @@ import org.junit.jupiter.api.Test;
 
 class StructuralCountCursorTest {
 	@Test
+	void degreeOnlyScanAvoidsExpandingContinuationPages() {
+		var view = mock(NativeAdjacency.class);
+		when(view.supportsKeyEnumeration()).thenReturn(true);
+		when(view.keyCount()).thenReturn(1L);
+		when(view.pageCount()).thenReturn(2L);
+		when(view.openPageCursor()).thenAnswer(call -> pages(new long[][] { { 7 }, { 7 } },
+				new long[][] { { 100 }, { 50 } }, 0, 2));
+		var runs = mock(NativeAdjacency.KeyRunCursor.class);
+		when(view.openKeyRunCursor(0, 1)).thenReturn(runs);
+		when(runs.fillRootCounts(any(), eq(0), any(), eq(0), anyInt())).thenAnswer(call -> {
+			call.<long[]>getArgument(0)[0] = 7;
+			call.<long[]>getArgument(2)[0] = 150;
+			return 1;
+		}).thenReturn(0);
+		try (var cursor = StructuralCountCursor.open(view, 0, -1, false, null)) {
+			assertRows(cursor, 7, 150);
+		}
+		verify(view, never()).openPageCursor();
+	}
+
+	@Test
 	void alignedPrefixMultipliesWeightsAndLeavesSparseTail() {
 		var left = mock(NativeAdjacency.class);
 		var right = mock(NativeAdjacency.class);

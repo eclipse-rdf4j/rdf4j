@@ -100,6 +100,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private volatile boolean droppedBaseForRebuild;
 	private volatile boolean retryScheduled;
 	private volatile boolean foldRetryScheduled;
+	/** Identity only. No base or generation is pinned while a burst accumulates. */
+	private volatile Object foldWindow;
 	private volatile long prepareInFlight = -1;
 	private volatile boolean compactionInFlight;
 	/** A completed fold retains its premise until the current preparation can publish against it. */
@@ -548,7 +550,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			return false;
 		}
 		if (rebuildRequested || closeRequested || compactionRequested || foldRequested || buildInFlight
-				|| prepareInFlight >= 0 || compactionInFlight) {
+				|| prepareInFlight >= 0 || foldWindow != null || compactionInFlight) {
 			return false;
 		}
 		return inbox.isEmpty() && !runningUnit;
@@ -876,6 +878,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	}
 
 	private void startRebuild() {
+		foldWindow = null;
 		AdjacencyState<B, O> current = published.get();
 		if (current.base() != null && !ops.secondBaseFits(current.base())) {
 			droppedBaseForRebuild = true;
@@ -992,6 +995,36 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	// compaction
 	// ------------------------------------------------------------------
 
+	private void awaitFoldWindow(long delayMillis) {
+		if (foldWindow != null) {
+			return;
+		}
+		Object window = new Object();
+		foldWindow = window;
+		long budget = Math.min(delayMillis, MAX_FOLD_RETRY_MILLIS);
+		scheduleFoldCheck(window, budget, scheduler.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budget));
+	}
+
+	private void scheduleFoldCheck(Object window, long remainingMillis, long deadline) {
+		// Capture a scalar revision only. A timer must never extend the lifetime of a snapshot.
+		long revision = published.get().appliedRevision();
+		long checkMillis = Math.min(remainingMillis, Math.max(1, policy.foldCheckMillis()));
+		scheduler.schedule(() -> enqueue(() -> {
+			if (foldWindow != window) {
+				return;
+			}
+			long remaining = Math.min(remainingMillis - checkMillis,
+					TimeUnit.NANOSECONDS.toMillis(deadline - scheduler.nanoTime()));
+			if (remaining > 0 && published.get().appliedRevision() > revision) {
+				scheduleFoldCheck(window, remaining, deadline);
+				return;
+			}
+			foldWindow = null;
+			compactionRequested = true;
+			considerCompaction();
+		}), checkMillis);
+	}
+
 	private void considerCompaction() {
 		if (compactionInFlight || buildInFlight || closed || suspended) {
 			return;
@@ -1013,7 +1046,15 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 					.fold(foldRequestedPrefix <= 0 ? count : Math.min(foldRequestedPrefix, count));
 		} else {
 			plan = policy.select(state.base(), state.overlays(), ops);
+			if (!compactionRequested && plan.type() == AdjacencyCompactionPlan.Type.FOLD) {
+				long delayMillis = policy.foldDelayMillis(state.base(), state.overlays());
+				if (delayMillis > 0) {
+					awaitFoldWindow(delayMillis);
+					return;
+				}
+			}
 		}
+		foldWindow = null;
 		compactionRequested = false;
 		if (plan.type() == AdjacencyCompactionPlan.Type.NONE
 				|| (foldRetryScheduled && plan.type() != AdjacencyCompactionPlan.Type.RANGE)) {
@@ -1158,6 +1199,9 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private void publish(AdjacencyState<B, O> next, Transition transition) {
 		AdjacencyState<B, O> previous = published.get();
 		ops.beforePublish(previous.overlays(), next.overlays(), transition);
+		if (previous.base() != next.base() || next.status() != Status.SERVING) {
+			foldWindow = null;
+		}
 		liveStates.add(next);
 		published.set(next);
 		ops.afterPublish(previous.overlays(), next.overlays(), transition);

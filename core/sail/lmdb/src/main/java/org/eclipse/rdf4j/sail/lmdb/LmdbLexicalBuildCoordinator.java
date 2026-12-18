@@ -33,7 +33,6 @@ import org.slf4j.LoggerFactory;
 final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private static final Logger logger = LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
 	private static final ThreadMXBean CPU = ManagementFactory.getThreadMXBean();
-	private static final long MAX_SCRATCH = 96L << 20;
 	private static final int WORDS = LmdbInMemoryAdjacencyIndex.IRI_WORDS;
 	private static final int CHUNK = 64;
 	private final ValueStore.LexicalBuildSnapshot snapshot;
@@ -95,7 +94,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		this.start = start;
 		limit = Math.min(workerLimit(), Math.max(1, workers - 1));
 		scratch = 1024L + ranges * 128L + predicates * 32L + limit * LmdbLexicalAccumulator.WORKER_BYTES;
-		overhead = snapshot == null || limit == 0 || scratch > MAX_SCRATCH ? null
+		overhead = snapshot == null || limit == 0 || !LmdbAdjacencyMemoryAccount.fitsHeap(scratch) ? null
 				: account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, scratch, scratch);
 		discarded = overhead == null;
 		fragments = new Fragment[discarded ? 0 : ranges];
@@ -154,8 +153,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return;
 		}
 		long bytes = 64L + (long) index.pageCount() * WORDS * Long.BYTES;
-		Charge charge = bytes > MAX_SCRATCH - scratch ? null
-				: account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, 0);
+		Charge charge = !LmdbAdjacencyMemoryAccount.fitsHeap(bytes) ? null
+				: account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, scratch + bytes);
 		if (charge == null) {
 			// Never compact away a gap in the physical ordinal map.
 			mapIncomplete = true;

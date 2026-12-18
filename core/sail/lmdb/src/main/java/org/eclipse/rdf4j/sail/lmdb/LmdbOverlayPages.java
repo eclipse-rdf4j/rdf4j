@@ -13,33 +13,42 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyRunCodec.BaseSlices;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.PageCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 
 /**
  * Sparse, snapshot-local directory over the visible page order. Each change contributes at most a trailing slice, a
- * range of complete physical pages, a leading slice and one replacement run. Even a supernode contributes just one
- * range, regardless of the number of continuation pages it replaces or emits.
+ * range of complete physical pages, a leading slice and one replacement run. A composite replacement may be split into
+ * additional proven physical ranges and intervening decoded gaps, proportional to disjoint edits, not page count.
  */
 final class LmdbOverlayPages {
-	// Match the adapter's maximum work-delta prefix. Four ranges per edit, three longs per range,
+	// Four ranges per edit, four longs per range,
 	// plus membership deltas, key and run arrays, temporary merge scratch, object headers and cache entry.
-	static final int MAX_CHANGES = 4095;
+	static boolean representable(int changes) {
+		// Four ranges per edit, two boundary runs and the sentinel in first[].
+		return changes >= 0 && changes <= (Integer.MAX_VALUE - 8 - 3) / 4;
+	}
+
 	private static final int WINDOW = 256;
 
 	static long reservationBytes(int changes) {
-		return 1024L + 160L * changes;
+		return 1024L + 192L * changes;
 	}
 
 	final long[] keys;
 	final long[] runs;
 	final int[] deltas;
 	final long keyCount;
-	private final long[] first;
+	private long[] first;
 	/** Physical page number, or the bitwise complement of the replacement index. */
-	private final long[] source;
-	/** Zero for whole pages, packed row bounds for slices, or the quad count for a replacement. */
-	private final long[] extent;
+	private long[] source;
+	/** Zero for whole pages, packed row bounds for slices, or the exclusive end ordinal for a replacement. */
+	private long[] extent;
+	/** First quad ordinal of a decoded gap in a replacement run. */
+	private long[] runStart;
 	private int ranges;
 	private long pages;
 
@@ -52,15 +61,19 @@ final class LmdbOverlayPages {
 		first = new long[capacity + 1];
 		source = new long[capacity];
 		extent = new long[capacity];
+		runStart = new long[capacity];
 	}
 
 	static LmdbOverlayPages plan(LmdbDirectNativeAdjacency adjacency, KeyDomain base, long[] keys, long[] runs,
-			int[] deltas, long keyCount) {
+			int[] deltas, long keyCount, Charge charge) {
 		var result = new LmdbOverlayPages(keys, runs, deltas, keyCount);
-		return result.build(adjacency, base) ? result : null;
+		try (var scratch = charge.trySibling(charge.kind(), 0)) {
+			BaseSlices slices = scratch == null ? null : new BaseSlices(scratch);
+			return result.build(adjacency, base, charge, slices) ? result : null;
+		}
 	}
 
-	private boolean build(LmdbDirectNativeAdjacency adjacency, KeyDomain base) {
+	private boolean build(LmdbDirectNativeAdjacency adjacency, KeyDomain base, Charge charge, BaseSlices slices) {
 		long count = base == null ? 0 : base.pageCount();
 		long page = 0;
 		int row = 0;
@@ -77,6 +90,7 @@ final class LmdbOverlayPages {
 				page = next;
 				current = null;
 			}
+			long oldFirst = -1;
 			if (page < count) {
 				if (current == null) {
 					current = base.pageCursor(page, page + 1);
@@ -97,6 +111,7 @@ final class LmdbOverlayPages {
 				slice(page, row, low);
 				row = low;
 				if (row < current.roots() && current.rootAt(row) == key) {
+					oldFirst = page;
 					// The old row can span many pages. Keep the following rows of its last page, if any.
 					row++;
 					if (row == current.roots()) {
@@ -114,9 +129,14 @@ final class LmdbOverlayPages {
 			}
 			if (runs[i] > 0) {
 				long size = adjacency.size(runs[i]);
-				if (size > 0) {
-					append(~i, size, 1 + (size - 1) / WINDOW);
+				long gap = 0;
+				if (slices != null && oldFirst >= 0 && (page > oldFirst || current.roots() == 1)) {
+					adjacency.captureBaseSlices(slices, runs[i], key);
+					if (slices.rangeCount() > 0 && reserveRanges(charge, i, slices.rangeCount())) {
+						gap = appendShared(base, i, oldFirst, page, size, slices);
+					}
 				}
+				replacement(i, gap, size);
 			}
 		}
 		if (row > 0) {
@@ -124,6 +144,74 @@ final class LmdbOverlayPages {
 		}
 		append(page, 0, count - page);
 		return true;
+	}
+
+	/** Each contiguous source slice can add at most one physical range and one preceding gap. */
+	private boolean reserveRanges(Charge charge, int change, int slices) {
+		long required = ranges + 2L * slices + 1 + 4L * (keys.length - change - 1) + 2;
+		if (required <= source.length) {
+			return true;
+		}
+		int capacity = (int) Math.min(Integer.MAX_VALUE - 9L, Math.max(required, 2L * source.length));
+		if (capacity < required) {
+			return false;
+		}
+		// Charge both copies until the old directory arrays can be released.
+		long bytes = 3 * LmdbPredicateLabelSynopsis.arrayBytes(capacity, Long.BYTES)
+				+ LmdbPredicateLabelSynopsis.arrayBytes(capacity + 1, Long.BYTES);
+		long before = charge.bytes();
+		if (!LmdbAdjacencyMemoryAccount.fitsHeap(bytes) || !charge.adjustTo(before + bytes)) {
+			return false;
+		}
+		long retained = before + 4L * Long.BYTES * (capacity - source.length);
+		first = Arrays.copyOf(first, capacity + 1);
+		source = Arrays.copyOf(source, capacity);
+		extent = Arrays.copyOf(extent, capacity);
+		runStart = Arrays.copyOf(runStart, capacity);
+		charge.adjustTo(retained);
+		return true;
+	}
+
+	/** Match header counts in the old row's ordinal space. Only complete single-root pages carry proofs. */
+	private long appendShared(KeyDomain base, int change, long start, long last, long size, BaseSlices slices) {
+		var cursor = base.pageCursor(start, last + 1);
+		long from = 0;
+		long gap = 0;
+		var cancellation = NativeLmdbQuerySource.captureCursorCancellation();
+		for (long page = start; page <= last; page++) {
+			if (cancellation != null) {
+				cancellation.poll();
+			}
+			if (!cursor.advance()) {
+				throw new IllegalStateException("incomplete replacement source");
+			}
+			if (cursor.roots() != 1) {
+				if (page == start) {
+					from = cursor.rootQuadCount(cursor.roots() - 1);
+				}
+				continue;
+			}
+			int count = Math.toIntExact(cursor.quads());
+			long at = slices.sharedOrdinal(from, count);
+			from = Math.addExact(from, count);
+			if (at < 0) {
+				continue;
+			}
+			if (at < gap || at > size - count || cursor.firstRoot() != keys[change]) {
+				throw new IllegalStateException("inconsistent CSF replacement slice");
+			}
+			replacement(change, gap, at);
+			append(page, 0, 1);
+			gap = at + count;
+		}
+		return gap;
+	}
+
+	private void replacement(int change, long from, long to) {
+		if (from < to) {
+			runStart[ranges] = from;
+			append(~change, to, 1 + (to - from - 1) / WINDOW);
+		}
 	}
 
 	private void slice(long page, int from, int to) {
@@ -134,6 +222,12 @@ final class LmdbOverlayPages {
 
 	private void append(long physical, long bounds, long length) {
 		if (length > 0) {
+			if (bounds == 0 && ranges > 0 && extent[ranges - 1] == 0
+					&& source[ranges - 1] + (pages - first[ranges - 1]) == physical) {
+				pages = Math.addExact(pages, length);
+				first[ranges] = pages;
+				return;
+			}
 			source[ranges] = physical;
 			extent[ranges] = bounds;
 			pages = Math.addExact(pages, length);
@@ -204,7 +298,7 @@ final class LmdbOverlayPages {
 					buffer = new Fragment();
 				}
 				int change = (int) ~page;
-				long from = local * WINDOW;
+				long from = runStart[range] + local * WINDOW;
 				replacement = buffer;
 				replacement.decode(adjacency, keys[change], runs[change], from, (int) Math.min(WINDOW, bounds - from));
 				rows = 1;

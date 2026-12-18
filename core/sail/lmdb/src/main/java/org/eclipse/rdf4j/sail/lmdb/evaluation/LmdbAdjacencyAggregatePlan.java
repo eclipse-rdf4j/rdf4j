@@ -491,12 +491,50 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		return List.of(binding(owner, groupId, counts));
 	}
 
+	/** A fixed endpoint with an unrestricted opposite variable needs only one logical run. */
+	private Counts fixedRootMetadata(NativeLmdbQuerySource source, long fixedPredicate, long root,
+			int rootField, int neighborField) throws IOException {
+		var plan = source.prefixRunPlan(new int[] { rootField }, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN);
+		if (plan == null || !plan.usesAdjacency() || plan.prefixLength() != 1 || plan.prefixFields()[0] != rootField) {
+			return null;
+		}
+		try (var cursor = source.prefixRuns(plan, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN, true)) {
+			if (cursor == null) {
+				return null;
+			}
+			if (!cursor.seekTo(root) || !cursor.next() || cursor.prefixValue(rootField) != root) {
+				return new Counts(0, 0, 0, 0);
+			}
+			long distinct = needsDistinct(neighborField) ? cursor.distinctNeighborCount() : 0;
+			if (distinct < 0) {
+				return null;
+			}
+			boolean outgoing = rootField == TripleIndex.SUBJ_IDX;
+			LmdbPrefixRunPlan.recordDirectionalMetadataCount(outgoing);
+			long rows = cursor.runRowCount();
+			return outgoing ? new Counts(rows, 1L, 1L, distinct) : new Counts(rows, distinct, 1L, 1L);
+		}
+	}
+
 	private List<BindingSet> fixedEndpointCounts(NativeGroupIteration owner, long fixedPredicate) throws IOException {
 		boolean outgoing = subject != UNKNOWN;
 		long fixedRoot = outgoing ? subject : object;
 		long fixedNeighbor = outgoing ? object : subject;
 		int rootField = outgoing ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
 		int neighborField = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
+		if (fixedNeighbor == UNKNOWN && groupField != neighborField
+				&& LmdbAdjacencyRootCounter.metadataGate(acceptedContexts, namedContextsOnly, pattern.range)) {
+			Counts metadata = fixedRootMetadata(owner.source, fixedPredicate, fixedRoot, rootField, neighborField);
+			if (metadata != null) {
+				if (groupSlot >= 0 && !metadata.hasInput()) {
+					return List.of();
+				}
+				long groupId = groupSlot < 0 ? UNKNOWN
+						: groupField == rootField ? fixedRoot
+								: groupConstant != UNKNOWN ? groupConstant : fixedPredicate;
+				return List.of(binding(owner, groupId, metadata));
+			}
+		}
 		LmdbPrefixRunPlan runPlan = contextual(owner.source.prefixRunPlan(new int[] { rootField, neighborField },
 				UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN));
 		if (runPlan == null || !runPlan.usesAdjacency()) {

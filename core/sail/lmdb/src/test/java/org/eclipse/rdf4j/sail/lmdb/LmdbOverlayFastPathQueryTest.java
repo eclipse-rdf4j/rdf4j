@@ -213,6 +213,51 @@ class LmdbOverlayFastPathQueryTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void structuralDomainsRepairCompletedOverlays(boolean synopsisEnabled) throws Exception {
+		System.setProperty("rdf4j.lmdb.directAdjacency.synopsis.enabled", Boolean.toString(synopsisEnabled));
+		if (!synopsisEnabled) {
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			originalBase = direct.publishedStateForTest().base();
+		}
+		commit(connection -> {
+			connection.remove(B, P, A);
+			connection.add(E, P, E);
+		});
+		try (RepositoryConnection connection = repository.getConnection();
+				LmdbAdjacencyReadView view = direct.acquire(backing.getTripleStore().getDataRevision())) {
+			for (boolean left : new boolean[] { true, false }) {
+				Set<Long> roots = domainRows(connection, left).keySet();
+				assertThat(direct.bindNodePredicates(view, left, true, null).nodeCount()).isEqualTo(roots.size());
+				for (boolean right : new boolean[] { true, false }) {
+					Set<Long> expected = new HashSet<>(roots);
+					expected.retainAll(domainRows(connection, right).keySet());
+					NativeLmdbQuerySource.NodeDomainIntersection both = direct.nodeDomainIntersection(view, left, right,
+							true);
+					assertThat(both).isNotNull();
+					Set<Long> actual = new HashSet<>();
+					for (int partition = 0; partition < both.partitionCount(); partition++) {
+						long count = 0;
+						var cursor = both.cursor(partition);
+						while (cursor.next()) {
+							assertThat(both.contains(cursor.nodeId())).isTrue();
+							assertThat(actual.add(cursor.nodeId())).isTrue();
+							count++;
+						}
+						assertThat(both.countPartition(partition)).isEqualTo(count);
+					}
+					assertThat(actual).isEqualTo(expected);
+				}
+			}
+			setProperty("rdf4j.lmdb.kernelInterpreter.enabled", "true");
+			for (Shape shape : List.of(SHAPES.get(0), SHAPES.get(1), SHAPES.get(3), SHAPES.get(4))) {
+				assertThat(evaluate(connection, shape, true, false)).as(shape.name)
+						.containsExactlyInAnyOrderElementsOf(evaluate(connection, shape, false, false));
+			}
+		}
+	}
+
 	@Test
 	void sparseCompletedOverlaysRepairOnlyChangedMembership() throws Exception {
 		commit(connection -> connection.add(A, iri("unrelated-predicate"), C));
@@ -519,6 +564,39 @@ class LmdbOverlayFastPathQueryTest {
 		}
 		try (RepositoryConnection connection = repository.getConnection()) {
 			assertQueries(connection, false);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void fixedRootCountsUseMetadataAcrossReplacements(boolean generated) {
+		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", Boolean.toString(generated));
+		System.setProperty("rdf4j.lmdb.kernelInterpreter.enabled", Boolean.toString(!generated));
+		commit(connection -> {
+			connection.add(E, RDF.TYPE, COMMON);
+			connection.add(E, RDF.TYPE, COMMON, G1);
+			connection.add(E, P, A);
+			connection.add(E, P, A, G2);
+			connection.add(E, P, B);
+		});
+		try (var connection = repository.getConnection()) {
+			for (String pattern : List.of("?n a <" + COMMON + ">", "<" + E + "> <" + P + "> ?n")) {
+				var shape = new Shape(pattern, "SELECT (COUNT(*) AS ?rows) (COUNT(DISTINCT ?n) AS ?unique) "
+						+ "WHERE { " + pattern + " }", "adjacencyAggregate");
+				var expected = evaluate(connection, shape, false, false);
+				LmdbPrefixRunPlan.resetMetrics();
+				assertThat(evaluate(connection, shape, true, true)).containsExactlyElementsOf(expected);
+				assertThat(LmdbPrefixRunPlan.NEIGHBOR_VALUES_DECODED.get()).as(pattern).isZero();
+			}
+			// A missing ID or a known-empty pattern may be eliminated before aggregate dispatch.
+			for (IRI unused : List.of(P, iri("absent"))) {
+				var absent = new Shape("empty", "SELECT (COUNT(*) AS ?rows) (COUNT(DISTINCT ?n) AS ?unique) "
+						+ "WHERE { ?n a <" + unused + "> }", null);
+				LmdbPrefixRunPlan.resetMetrics();
+				var actual = evaluate(connection, absent, true, false);
+				assertThat(LmdbPrefixRunPlan.NEIGHBOR_VALUES_DECODED.get()).isZero();
+				assertThat(actual).containsExactlyElementsOf(evaluate(connection, absent, false, false));
+			}
 		}
 	}
 

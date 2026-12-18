@@ -94,6 +94,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -10286,7 +10287,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private void findIds(byte[][] data, CoreDatatype[] coreDatatypes, int[] indexes, long[] ids, int count)
 			throws IOException {
-		int[] order = count > 1 ? sortedStoreOrder(data, count) : null;
+		StoreOrder order = count > 1 ? sortedStoreOrder(data, count) : null;
 		if (writeTxn == 0) {
 			// Complete preflight before opening the standalone utility writer. The reservation may resize the map, so
 			// the
@@ -10347,21 +10348,27 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private void findIds(byte[][] data, CoreDatatype[] coreDatatypes, int[] indexes, long[] ids, int count,
-			int[] order, MemoryStack stack, long txn) throws IOException {
+			StoreOrder order, MemoryStack stack, long txn) throws IOException {
+		if (order != null) {
+			warmBatchHashes(order, data, stack, txn);
+		}
 		BatchIdStorer storer = new BatchIdStorer(stack, txn);
 		for (int i = 0; i < count; i++) {
-			int dataIndex = order == null ? i : order[i];
-			ids[indexes[dataIndex]] = storer.findId(data[dataIndex], coreDatatypes[dataIndex]);
+			int dataIndex = order == null ? i : order.indexes[i];
+			ids[indexes[dataIndex]] = storer.findId(data[dataIndex], coreDatatypes[dataIndex],
+					order == null ? 0 : order.keys[i]);
 		}
 	}
 
-	private int[] sortedStoreOrder(byte[][] data, int count) {
+	private record StoreOrder(int[] indexes, long[] keys, int hashed) {
+	}
+
+	private StoreOrder sortedStoreOrder(byte[][] data, int count) {
 		int[] order = new int[count];
 		long[] primaryStoreKeys = new long[count];
 		long[] secondaryStoreKeys = new long[count];
 		for (int i = 0; i < count; i++) {
 			order[i] = i;
-			primaryStoreKeys[i] = primaryStoreSortKey(data[i]);
 			secondaryStoreKeys[i] = secondaryStoreSortKey(data[i]);
 		}
 		// Small batches, such as one statement's values, sort by insertion and never touch the radix scratch.
@@ -10372,11 +10379,108 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		int[] offsets = radix ? new int[256] : null;
 		LeadingFieldSorters.lsdRadixSort(order, secondaryStoreKeys, count, scratchOrder, scratchKeys, counts,
 				offsets);
+		int hashed = 0;
 		for (int i = 0; i < count; i++) {
-			primaryStoreKeys[i] = primaryStoreSortKey(data[order[i]]);
+			byte[] term = data[order[i]];
+			primaryStoreKeys[i] = primaryStoreSortKey(term);
+			if (term.length > MAX_KEY_SIZE) {
+				hashed++;
+			}
 		}
 		LeadingFieldSorters.lsdRadixSort(order, primaryStoreKeys, count, scratchOrder, scratchKeys, counts, offsets);
-		return order;
+		return new StoreOrder(order, primaryStoreKeys, hashed);
+	}
+
+	/**
+	 * The sorted CRC32 keys point to scattered dictionary leaves. Overlap page faults on independent read-only
+	 * transactions before entering the mutation loop. A reader may see an older committed root. Its result is
+	 * deliberately discarded, including on a hit. Only the writer can resolve duplicates, collisions and uncommitted
+	 * IDs.
+	 */
+	private void warmBatchHashes(StoreOrder order, byte[][] data, MemoryStack stack, long txn) throws IOException {
+		if (order.hashed < 2 || txnManager.hasQueuedOrdinaryReaders()) {
+			return;
+		}
+		MDBStat stat = MDBStat.malloc(stack);
+		E(mdb_stat(txn, dbi, stat));
+		long leaves = stat.ms_leaf_pages();
+		if (leaves < 2) {
+			return;
+		}
+		// Amortize a task over at least one leaf's worth of hash probes. The dictionary already
+		// reports its actual packing density, including the effects of term sizes and page splits.
+		long entriesPerLeaf = Math.max(1, Math.ceilDiv(stat.ms_entries(), leaves));
+		int parallelism = Math.min(Runtime.getRuntime().availableProcessors(),
+				txnManager.availableReadTxnSlots(TxnManager.POOL_SIZE, 1));
+		int workers = (int) Math.min(parallelism, Math.min(leaves, order.hashed / entriesPerLeaf));
+		if (workers < 2) {
+			return;
+		}
+		List<Callable<Void>> probes = new ArrayList<>(workers);
+		for (int i = 0; i < workers; i++) {
+			int from = (int) ((long) order.keys.length * i / workers);
+			int to = (int) ((long) order.keys.length * (i + 1) / workers);
+			probes.add(() -> {
+				warmHashRange(order, data, from, to);
+				return null;
+			});
+		}
+		// Even interrupted or partially submitted work must retire before the writer can resize the map.
+		try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+			for (var probe : executor.invokeAll(probes)) {
+				probe.get();
+			}
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new IOException("Interrupted warming dictionary keys", interrupted);
+		} catch (ExecutionException failure) {
+			switch (failure.getCause()) {
+			case IOException io -> throw io;
+			case RuntimeException runtime -> throw runtime;
+			case Error error -> throw error;
+			default -> throw new IOException(failure.getCause());
+			}
+		}
+	}
+
+	private void warmHashRange(StoreOrder order, byte[][] data, int from, int to) throws IOException {
+		if (txnManager.hasQueuedOrdinaryReaders()) {
+			return;
+		}
+		long stamp = txnManager.lockManager().tryReadLock();
+		if (stamp == 0) {
+			return;
+		}
+		// No association or ID epoch is needed. No dictionary bytes or lookup results escape this scope.
+		try (Txn reader = txnManager.tryCreateRetainedReadTxnUnderReadLock(() -> null)) {
+			if (reader == null) {
+				return;
+			}
+			try (MemoryStack stack = stackPush()) {
+				MDBVal key = MDBVal.malloc(stack);
+				MDBVal value = MDBVal.malloc(stack);
+				ByteBuffer buffer = stack.malloc(MAX_ID_KEY_BYTES);
+				long readTxn = reader.get();
+				for (int i = from; i < to && !Thread.currentThread().isInterrupted(); i++) {
+					if (data[order.indexes[i]].length <= MAX_KEY_SIZE) {
+						continue;
+					}
+					buffer.clear().put(HASH_KEY);
+					Varint.writeUnsigned(buffer, order.keys[i] & 0xffff_ffffL);
+					key.mv_data(buffer.flip());
+					int result = probeBatchHash(readTxn, dbi, key, value);
+					if (result != MDB_NOTFOUND) {
+						E(result);
+					}
+				}
+			}
+		} finally {
+			txnManager.lockManager().unlockRead(stamp);
+		}
+	}
+
+	int probeBatchHash(long txn, int database, MDBVal key, MDBVal value) {
+		return mdb_get(txn, database, key, value);
 	}
 
 	private long primaryStoreSortKey(byte[] data) {
@@ -10431,13 +10535,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			hashBuffer = stack.malloc(2 + 2 * Long.BYTES + 2);
 		}
 
-		private long findId(byte[] data, CoreDatatype coreDatatype) throws IOException {
+		private long findId(byte[] data, CoreDatatype coreDatatype, long sortKey) throws IOException {
 			stack.push();
 			try {
 				if (data.length <= MAX_KEY_SIZE) {
 					return findSmallId(data, coreDatatype);
 				}
-				return findLargeId(data, coreDatatype);
+				return findLargeId(data, coreDatatype, sortKey == 0 ? hash(data) : sortKey & 0xffff_ffffL);
 			} finally {
 				stack.pop();
 			}
@@ -10465,8 +10569,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			return newId;
 		}
 
-		private long findLargeId(byte[] data, CoreDatatype coreDatatype) throws IOException {
-			long dataHash = hash(data);
+		private long findLargeId(byte[] data, CoreDatatype coreDatatype, long dataHash) throws IOException {
 			hashBuffer.clear();
 			hashBuffer.put(HASH_KEY);
 			Varint.writeUnsigned(hashBuffer, dataHash);

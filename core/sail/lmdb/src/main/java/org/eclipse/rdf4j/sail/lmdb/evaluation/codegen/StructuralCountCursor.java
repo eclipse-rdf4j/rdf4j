@@ -130,11 +130,22 @@ public final class StructuralCountCursor implements AutoCloseable {
 		index = limit = row = rows = 0;
 		carry = 0L;
 		exhausted = false;
-		pages = graph == null ? openPages(adjacency) : null;
+		// A degree-only scan can skip continuation pages altogether. Keep filters on the page path
+		// where they can still use header proofs, and retain support for page-only providers.
+		boolean preferRuns = false;
+		if (graph == null && !diagonal && filter == null && adjacency.supportsKeyEnumeration()) {
+			long physical = adjacency.pageCount();
+			long logical = physical > 0 ? adjacency.keyCount() : -1;
+			preferRuns = logical >= 0 && logical < physical;
+		}
+		pages = graph == null && !preferRuns ? openPages(adjacency) : null;
 		if (pages == null && adjacency.supportsKeyEnumeration() && (!diagonal || adjacency.runsNeighborOrdered())) {
 			long from = lower == 0L ? 0L : adjacency.lowerBoundKeyOrdinal(lower);
 			long to = upper == -1L ? adjacency.keyCount() : adjacency.lowerBoundKeyOrdinal(upper);
 			runs = adjacency.openKeyRunCursor(from, to);
+		}
+		if (preferRuns && runs == null) {
+			pages = openPages(adjacency);
 		}
 		return pages != null || runs != null;
 	}

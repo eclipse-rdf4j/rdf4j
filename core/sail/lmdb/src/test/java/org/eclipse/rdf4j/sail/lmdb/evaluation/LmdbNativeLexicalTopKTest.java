@@ -219,6 +219,29 @@ class LmdbNativeLexicalTopKTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void largeOverlayKeepsCleanPagesRankable(boolean generated) throws Exception {
+		AdjacencyEngagementTestAccess.eagerFolding(store, false);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI("urn:delta");
+			connection.begin();
+			for (int i = 0; i < 5000; i++) {
+				connection.add(vf.createIRI("urn:delta:" + generated + i), predicate,
+						vf.createLiteral("!" + generated + i));
+			}
+			connection.remove(vf.createIRI("urn:s:" + (generated ? 0 : 1)), predicate, null);
+			connection.commit();
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			check(generated, "?s ?o", "?s <urn:delta> ?o", "?o ?s", "Pages");
+			check(generated, "?s ?o", "?s <urn:delta> ?o", "STRLEN(?o) ?o", "Pages");
+			check(generated, "?s ?o", "?s <urn:delta> ?o", "STR(?s) ?o", "Pages");
+		} finally {
+			AdjacencyEngagementTestAccess.eagerFolding(store, true);
+		}
+	}
+
 	private void check(boolean generated, String selection, String body, String order, String metric) {
 		String key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY;
 		String previous = System.setProperty(key, Boolean.toString(generated));

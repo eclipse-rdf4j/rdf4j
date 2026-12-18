@@ -191,7 +191,7 @@ class LmdbNativeSnapshotAccessTest {
 						assertThat(retained.scope()).isSameAs(next.scope());
 						assertThat(retained.sample())
 								.containsExactly(new NativeLmdbQuerySource.KeyDegree(owner.idOf(a), 1L));
-						next.degreeSynopsis(outgoing).ifPresent(updated -> {
+						assertThat(next.degreeSynopsis(outgoing)).hasValueSatisfying(updated -> {
 							assertThat(updated.scope()).isSameAs(next.scope()).isNotSameAs(synopsis.scope());
 							assertThat(updated.sample()).containsExactlyInAnyOrder(
 									new NativeLmdbQuerySource.KeyDegree(owner.idOf(a), 1L),

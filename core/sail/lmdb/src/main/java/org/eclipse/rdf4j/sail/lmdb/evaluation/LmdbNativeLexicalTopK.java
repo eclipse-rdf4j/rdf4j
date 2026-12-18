@@ -174,7 +174,9 @@ final class LmdbNativeLexicalTopK {
 			throws IOException {
 		long count = view.pageCount();
 		boolean overlay = view.lexicalPageCount() < 0;
-		int remaining = 4096;
+		// Validation streams one key at a time. Charge each uncertain key against the
+		// maximum number of roots a bounded sort could avoid visiting on this input.
+		long remaining = overlay && sort == null ? Math.max(0L, view.keyCount() - capacity) : 0;
 		for (long start = 0; start < count; start += LEXICAL_GROUP_PAGES) {
 			row.cancellation.check();
 			long end = Math.min(count, start + LEXICAL_GROUP_PAGES);

@@ -238,6 +238,86 @@ public class ValueStoreTest {
 	}
 
 	@Test
+	public void readAheadReachesDefaultStatementBatch() throws Exception {
+		CountingValueStore store = new CountingValueStore(new File(dataDir, "default-batch-probes"),
+				new LmdbStoreConfig());
+		try {
+			Value[] terms = new Value[LmdbStoreConfig.BULK_OPERATION_SIZE];
+			long[] ids = new long[terms.length];
+			for (int batch = 0; batch < 2; batch++) {
+				for (int i = 0; i < terms.length; i++) {
+					terms[i] = store
+							.createLiteral("a distinct dictionary-backed title for publication " + batch + "-" + i);
+				}
+				store.startTransaction(true);
+				store.storeValues(terms, ids, terms.length);
+				store.commit();
+			}
+			if (Runtime.getRuntime().availableProcessors() > 1) {
+				assertTrue("expected probes for a default batch", store.backgroundProbes.get() > 0);
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	public void batchHashReadAheadPreservesDuplicatesAndCollisions() throws Exception {
+		CountingValueStore store = new CountingValueStore(new File(dataDir, "batch-hash-read-ahead"),
+				new LmdbStoreConfig());
+		try {
+			Value[] values = new Value[8192];
+			long[] ids = new long[values.length];
+			for (int i = 0; i < values.length; i++) {
+				values[i] = store.createLiteral("dictionary hash probe for batch " + i);
+			}
+			store.startTransaction(true);
+			store.storeValues(values, ids, values.length);
+			store.commit();
+			store.clearCaches();
+			for (int i = 0; i < values.length; i++) {
+				values[i] = store.createLiteral("another long dictionary term for batch " + i);
+			}
+			values[0] = store.createLiteral("plumless--fresh-collision-value");
+			values[1] = store.createLiteral("buckeroo--fresh-collision-value");
+			values[2] = store.createLiteral("plumless--fresh-collision-value");
+			long existing = ids[3];
+			values[3] = store.createLiteral("dictionary hash probe for batch 3");
+			store.backgroundProbes.set(0);
+			store.startTransaction(true);
+			store.storeValues(values, ids, values.length);
+			store.commit();
+			assertEquals(existing, ids[3]);
+			assertEquals(ids[0], ids[2]);
+			assertNotEquals(ids[0], ids[1]);
+			store.clearCaches();
+			for (int i = 0; i < values.length; i++) {
+				assertEquals(ids[i],
+						store.getId(SimpleValueFactory.getInstance().createLiteral(values[i].stringValue())));
+				assertEquals(values[i], store.getValue(ids[i]));
+			}
+			if (Runtime.getRuntime().availableProcessors() > 1) {
+				assertTrue("expected independent hash probes", store.backgroundProbes.get() > 0);
+				for (int i = 0; i < values.length; i++) {
+					values[i] = store.createLiteral("rollback after dictionary probe failure " + i);
+				}
+				store.failProbe = true;
+				store.startTransaction(true);
+				assertThrows(IllegalStateException.class, () -> store.storeValues(values, ids, values.length));
+				store.rollback();
+				store.failProbe = false;
+				assertEquals(LmdbValue.UNKNOWN_ID, store.getId(values[0]));
+				store.startTransaction(true);
+				store.storeValues(values, ids, values.length);
+				store.commit();
+				assertEquals(values[0], store.getValue(ids[0]));
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	public void storeValuesStoresMultipleValuesWithSingleReadTransaction() throws Exception {
 		CountingValueStore countingValueStore = new CountingValueStore(new File(dataDir, "store-values"),
 				new LmdbStoreConfig());
@@ -5279,6 +5359,20 @@ public class ValueStoreTest {
 
 		private int readTransactionCount;
 		private int encodedKeys;
+		private final Thread caller = Thread.currentThread();
+		private final AtomicInteger backgroundProbes = new AtomicInteger();
+		private volatile boolean failProbe;
+
+		@Override
+		int probeBatchHash(long txn, int database, MDBVal key, MDBVal value) {
+			if (Thread.currentThread() != caller) {
+				backgroundProbes.incrementAndGet();
+				if (failProbe) {
+					throw new IllegalStateException("injected dictionary probe failure");
+				}
+			}
+			return mdb_get(txn, database, key, value);
+		}
 
 		@Override
 		protected ByteBuffer id2data(ByteBuffer buffer, long id) {

@@ -296,6 +296,50 @@ class LmdbAdjacencyDeltaApplierTest {
 	}
 
 	@Test
+	void distinctCountsTrackPartialAndCompleteContextRemovalsAcrossPersistentUpdates() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		long predicate = uri(10);
+		long object = uri(20_000);
+		long graph = uri(30_000);
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var add = new LmdbDirectAdjacencyCommitDelta(account, BASE_REGION_BYTES);
+		add.begin(7);
+		add.recordAdd(uri(2), predicate, object, graph, true);
+		add.recordAdd(uri(4), predicate, object, graph, true);
+		var remove = new LmdbDirectAdjacencyCommitDelta(account, BASE_REGION_BYTES);
+		remove.begin(8);
+		remove.recordRemove(uri(2), predicate, object, 0, true);
+		remove.recordRemove(uri(2), predicate, object, graph, true);
+		remove.recordRemove(uri(4), predicate, object, 0, true);
+		try (var base = baseWithIncomingRow(account, predicate, object, 4096);
+				var additions = add.seal(8);
+				var removals = remove.seal(9)) {
+			var first = LmdbAdjacencyDeltaApplier.apply(additions, base, base.contextCatalog(),
+					(key, plane, p) -> oldRun(base, key, plane, p), ignored -> true, new long[0], account,
+					BASE_REGION_BYTES);
+			var previous = first.generation;
+			try {
+				assertThat(previous.distinctNeighborCount(object, incoming, predicate)).isEqualTo(4096);
+				var second = LmdbAdjacencyDeltaApplier.apply(removals, base, first.contextCatalog,
+						(key, plane, p) -> new OldRun(previous.catalog(), first.contextCatalog,
+								previous.find(key, plane, p), previous.distinctNeighborCount(key, plane, p)),
+						ignored -> true, new long[0], account, BASE_REGION_BYTES);
+				try {
+					assertThat(second.generation.distinctNeighborCount(object, incoming, predicate)).isEqualTo(4095);
+					assertThat(second.generation.distinctNeighborCount(uri(4),
+							LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, predicate)).isOne();
+				} finally {
+					second.generation.release();
+				}
+			} finally {
+				previous.release();
+				first.contextCatalog.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void secondMediumRowMutationDoesLogarithmicDirectoryWork() throws IOException {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(8L << 30);
 		long predicate = uri(10);

@@ -134,6 +134,24 @@ class LmdbAdjacencyRunCodecTest {
 	}
 
 	@Test
+	void disjointProvenanceRangesGrowOnlyWithinFoldWorkspace() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var charge = account.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.BUILD_COUNTERS, 64)) {
+			var slices = new LmdbAdjacencyRunCodec.BaseSlices(charge);
+			for (int i = 0; i < 512; i++) {
+				assertThat(slices.append(2 * i, 3 * i, 1)).isTrue();
+			}
+			assertThat(slices.sharedOrdinal(1022, 1)).isEqualTo(1533);
+			assertThat(charge.bytes()).isGreaterThan(512L * 3 * Long.BYTES);
+			long before = charge.bytes();
+			account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.BUILD_COUNTERS);
+			assertThat(slices.append(1024, 1536, 1)).isFalse();
+			assertThat(charge.bytes()).isEqualTo(before);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void preparedRunReplaysExactAllocationWithoutReencodingPairs() {
 		LmdbAdjacencyArena contextArena = newArena(1 << 20);
 		long[][] pairs = new long[4_096][2];
@@ -679,6 +697,17 @@ class LmdbAdjacencyRunCodecTest {
 		try {
 			long ref = LmdbAdjacencyRunCodec.writeComposite(targetArena, compositeCatalog, leaves, true, false);
 			long handle = compositeCatalog.packHandle(1, ref);
+			// Both historical bases assign the same local reference. The pinned owner decides which slice is safe.
+			assertThat(firstHandle).isEqualTo(secondHandle);
+			try (var workspace = account.tryCharge(MemoryKind.JAVA_METADATA, 0)) {
+				var slices = new LmdbAdjacencyRunCodec.BaseSlices(workspace);
+				var cursor = new LmdbAdjacencyRunCodec.RunCursor();
+				LmdbAdjacencyRunCodec.resolveContextMetadata(compositeCatalog, handle, cursor);
+				slices.capture(cursor, first, firstCatalog.unpackLocalRef(firstHandle));
+				assertThat(slices.sharedOrdinal(0, 2)).isZero();
+				slices.capture(cursor, second, secondCatalog.unpackLocalRef(secondHandle));
+				assertThat(slices.sharedOrdinal(0, 2)).isEqualTo(2);
+			}
 			long[] neighbors = new long[4];
 			long[] rawContexts = new long[4];
 			assertThat(LmdbAdjacencyRunCodec.copy(compositeCatalog, contexts, handle, 0, 4, neighbors, 0,

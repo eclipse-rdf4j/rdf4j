@@ -15,11 +15,11 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.lang.ref.WeakReference;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
-import java.util.function.IntFunction;
 import java.util.function.IntSupplier;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -37,7 +37,6 @@ final class LmdbAdjacencyOverlaySet {
 	private static final int GENERATION_CHUNK_SHIFT = 6;
 	private static final int GENERATION_CHUNK_SIZE = 1 << GENERATION_CHUNK_SHIFT;
 	private static final int GENERATION_LEVELS = Integer.SIZE;
-	private static final int MAX_PAGE_PLANS = 32;
 
 	private final GenerationSequence generations;
 	private final LmdbAdjacencyContextCatalog contextCatalog;
@@ -105,28 +104,39 @@ final class LmdbAdjacencyOverlaySet {
 
 	// Readers pin this exact generation sequence. Only the primitive directory is retained. A base reference is
 	// used for identity alone, so this cache cannot keep an older base or any of its off-heap owners alive.
-	private record PagePlan(WeakReference<LmdbInMemoryAdjacencyIndex> base, long predicate, int plane, int generations,
-			LmdbOverlayPages pages, Charge charge, PagePlan next) {
+	private record PageKey(long predicate, int plane, int generations) {
 	}
 
-	private volatile PagePlan pagePlans;
+	private record PagePlan(WeakReference<LmdbInMemoryAdjacencyIndex> base, LmdbOverlayPages pages, Charge charge,
+			PagePlan next) {
+	}
+
+	private HashMap<PageKey, PagePlan> pagePlans;
+	private long pagePlanBytes;
+
+	private synchronized LmdbOverlayPages cached(PageKey key, LmdbInMemoryAdjacencyIndex base) {
+		for (PagePlan p = pagePlans == null ? null : pagePlans.get(key); p != null; p = p.next) {
+			if (p.base.refersTo(base)) {
+				return p.pages;
+			}
+		}
+		return null;
+	}
+
+	@FunctionalInterface
+	interface PageBuilder {
+		LmdbOverlayPages build(int changes, Charge charge);
+	}
 
 	LmdbOverlayPages pages(LmdbInMemoryAdjacencyIndex base, long predicate, int plane, int visibleGenerations,
-			IntSupplier changes, IntFunction<LmdbOverlayPages> builder) {
-		PagePlan head = pagePlans;
-		int entries = 0;
-		for (PagePlan plan = head; plan != null; plan = plan.next) {
-			if (plan.predicate == predicate && plan.plane == plane && plan.generations == visibleGenerations
-					&& plan.base.refersTo(base)) {
-				return plan.pages;
-			}
-			entries++;
-		}
-		if (entries >= MAX_PAGE_PLANS) {
-			return null;
+			IntSupplier changes, PageBuilder builder) {
+		PageKey key = new PageKey(predicate, plane, visibleGenerations);
+		LmdbOverlayPages existing = cached(key, base);
+		if (existing != null) {
+			return existing;
 		}
 		int count = changes.getAsInt();
-		if (count > LmdbOverlayPages.MAX_CHANGES) {
+		if (!LmdbOverlayPages.representable(count)) {
 			return null;
 		}
 		Charge charge = base.reserveOverlayPages(LmdbOverlayPages.reservationBytes(count));
@@ -135,23 +145,20 @@ final class LmdbAdjacencyOverlaySet {
 		}
 		boolean installed = false;
 		try {
-			LmdbOverlayPages built = builder.apply(count);
+			LmdbOverlayPages built = builder.build(count, charge);
 			if (built == null) {
 				return null;
 			}
 			synchronized (this) {
-				for (PagePlan plan = pagePlans; plan != head; plan = plan.next) {
-					if (plan.predicate == predicate && plan.plane == plane && plan.generations == visibleGenerations
-							&& plan.base.refersTo(base)) {
-						return plan.pages;
-					}
-					entries++;
+				existing = cached(key, base);
+				if (existing != null) {
+					return existing;
 				}
-				if (entries >= MAX_PAGE_PLANS) {
-					return null;
+				if (pagePlans == null) {
+					pagePlans = new HashMap<>();
 				}
-				pagePlans = new PagePlan(new WeakReference<>(base), predicate, plane, visibleGenerations, built,
-						charge, pagePlans);
+				pagePlans.put(key, new PagePlan(new WeakReference<>(base), built, charge, pagePlans.get(key)));
+				pagePlanBytes += charge.bytes();
 				installed = true;
 				return built;
 			}
@@ -307,12 +314,8 @@ final class LmdbAdjacencyOverlaySet {
 		return bytes;
 	}
 
-	long metadataBytes() {
-		long total = metadataBytes;
-		for (PagePlan plan = pagePlans; plan != null; plan = plan.next) {
-			total = saturatingAdd(total, plan.charge.bytes());
-		}
-		return total;
+	synchronized long metadataBytes() {
+		return saturatingAdd(metadataBytes, pagePlanBytes);
 	}
 
 	long retainedBytes() {
@@ -454,10 +457,14 @@ final class LmdbAdjacencyOverlaySet {
 			throw new IllegalStateException("overlay set released more times than retained");
 		}
 		if (remaining == 0) {
-			for (PagePlan plan = pagePlans; plan != null; plan = plan.next) {
-				plan.charge.close();
+			if (pagePlans != null) {
+				for (PagePlan head : pagePlans.values()) {
+					for (PagePlan p = head; p != null; p = p.next) {
+						p.charge.close();
+					}
+				}
+				pagePlans = null;
 			}
-			pagePlans = null;
 			generations.release();
 			contextCatalog.release();
 		}

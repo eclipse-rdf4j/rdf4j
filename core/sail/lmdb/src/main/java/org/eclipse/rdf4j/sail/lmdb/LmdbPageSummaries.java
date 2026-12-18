@@ -48,7 +48,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	static LmdbPageSummaries create(long predicates, LmdbAdjacencyMemoryAccount account) {
-		if (predicates <= 0 || predicates > LmdbInMemoryAdjacencyIndex.MAX_LEXICAL_BYTES / 32) {
+		if (predicates <= 0 || predicates > (Integer.MAX_VALUE - 8) / 4
+				|| !LmdbAdjacencyMemoryAccount.fitsHeap(128 + predicates * 32)) {
 			return null;
 		}
 		var charge = account.tryCharge(MemoryKind.JAVA_METADATA, 128 + predicates * 32);
@@ -139,7 +140,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	private Charge reserve(long size) {
-		if (size > LmdbInMemoryAdjacencyIndex.MAX_LEXICAL_BYTES - bytes) {
+		if (!LmdbAdjacencyMemoryAccount.fitsHeap(size)) {
 			return null;
 		}
 		return account.tryCharge(MemoryKind.JAVA_METADATA, size);
@@ -224,7 +225,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			Plane source = old.plane(slot);
 			long predicate = next.predicateCatalog().rawForOrdinal(ordinal);
 			if (!prefix.hasApplicableRows(next.baseRevision(), direction, predicate)) {
-				if (source != null && source.bytes <= LmdbInMemoryAdjacencyIndex.MAX_LEXICAL_BYTES - bytes) {
+				if (source != null) {
 					source.refs.incrementAndGet();
 					planes[slot] = source;
 					bytes += source.bytes;
@@ -271,7 +272,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				int size = Math.min(GROUP, source.pages - from);
 				if (from % GROUP == 0 && position % GROUP == 0 && count >= size
 						&& size == Math.min(GROUP, target.pages - position)) {
-					if (b != null && b.charge.bytes() <= LmdbInMemoryAdjacencyIndex.MAX_LEXICAL_BYTES - bytes) {
+					if (b != null) {
 						b.charge.retain();
 						target.attach(position / GROUP, b);
 						bytes += b.charge.bytes();

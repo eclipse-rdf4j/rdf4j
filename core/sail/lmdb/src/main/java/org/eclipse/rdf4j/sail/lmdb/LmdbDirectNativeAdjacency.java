@@ -18,6 +18,7 @@ import java.util.Objects;
 import java.util.concurrent.Executor;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
@@ -129,8 +130,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	private long[] domainChangeRuns;
 	/** Prefix sum of logical-domain cardinality changes for {@link #domainChangeKeys}. */
 	private int[] domainCountDeltaPrefix;
-	/** Lazily populated for partition planning only. Bound scratch to one long window per view. */
+	/** Lazily populated for partition planning only. The charge lives until rebind or close. */
 	private long[] domainWorkDeltaPrefix;
+	private Charge workCharge;
 	private long domainKeyCount;
 	private LmdbOverlayPages overlayPages;
 	private boolean pagesPlanned;
@@ -140,6 +142,10 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	private long enumeratedKey;
 	/** Base probes sampled by this one query-owned view and reported once from {@link #close()}. */
 	private long observedBaseProbes;
+	// One decoded base hit. Handles remain normal CSF handles for contexts, batch reads and interleaved probes.
+	private ImmutablePagedQuadCsfIndex.SharedPartitionLookup decodedBase;
+	private long decodedHandle;
+	private long decodedToken;
 
 	LmdbDirectNativeAdjacency(LmdbAdjacencyReadView view, long predicate,
 			long basePredicateOrdinal, int plane, LmdbAdjacencyArenaCatalog[] sources, ContextCatalog contexts,
@@ -181,6 +187,11 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		baseKeys = base.keyDomain(newBasePredicateOrdinal, plane);
 		baseCsf = baseAbsent ? null : base.csfBase();
 		baseOnly = overlays == null || !overlays.hasApplicableRows(snapshotRevision, plane, predicate);
+		decodedBase = baseOnly || baseCsf == null ? null
+				: baseCsf.sharedPartitionLookupIfPresent(basePredicateOrdinal, plane);
+		if (decodedBase != null && !decodedBase.neighborsDecoded()) {
+			decodedBase = null;
+		}
 	}
 
 	private static int applicableGenerationCount(LmdbAdjacencyOverlaySet overlays, long snapshotRevision) {
@@ -255,6 +266,18 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		}
 		if (baseAbsent) {
 			return NOT_FOUND;
+		}
+		// A decoded partition is authoritative only after checking every applicable replacement and tombstone.
+		if (decodedBase != null && key > 0) {
+			long token = decodedBase.findDecodedOrdinal(key);
+			if (token == 0) {
+				return NOT_FOUND;
+			}
+			if (token > 0) {
+				decodedHandle = packHandle(0, sources[0].packCsfHandle(decodedBase.decodedLocalReference(token)));
+				decodedToken = token;
+				return decodedHandle;
+			}
 		}
 		// Scalar probes deliberately retain the proven parent path. It owns one reusable page-local LookupCursor
 		// and promotes only the pages that this query actually revisits. Constructing/observing a partition-wide
@@ -390,6 +413,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	private void releasePredicateState() {
 		long probes = observedBaseProbes;
 		observedBaseProbes = 0L;
+		decodedHandle = decodedToken = 0;
+		decodedBase = null;
 		if (probes >= MIN_SHARED_OBSERVATION && baseOnly && baseCsf != null) {
 			baseCsf.sharedPartitionLookup(basePredicateOrdinal, plane)
 					.observeQuery(probes, lifetimeId, adaptiveExecutor);
@@ -405,6 +430,10 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		domainChangeRuns = null;
 		domainCountDeltaPrefix = null;
 		domainWorkDeltaPrefix = null;
+		if (workCharge != null) {
+			workCharge.close();
+			workCharge = null;
+		}
 		domainKeyCount = 0L;
 		overlayPages = null;
 		pagesPlanned = false;
@@ -436,6 +465,11 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 	LmdbDirectNativeAdjacency probeNext() {
 		return probeNext;
+	}
+
+	void captureBaseSlices(LmdbAdjacencyRunCodec.BaseSlices slices, long run, long key) {
+		resolve(run);
+		slices.capture(runCursor, baseCsf, baseCsf.findLocalReference(basePredicateOrdinal, plane, key));
 	}
 
 	private void resolve(long runHandle) {
@@ -577,6 +611,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 	@Override
 	public long size(long runHandle) {
+		if (runHandle == decodedHandle && decodedBase != null && decodedToken > 0) {
+			return decodedBase.decodedEdgeCount(decodedToken);
+		}
 		if (runHandle == cachedHandle) {
 			return cachedSize;
 		}
@@ -586,6 +623,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 	@Override
 	public long neighborAt(long runHandle, long runOffset) {
+		if (runHandle == decodedHandle && decodedBase != null && decodedToken > 0) {
+			return decodedBase.decodedNeighborAt(decodedToken, runOffset);
+		}
 		resolve(runHandle);
 		checkElementOffset(runOffset);
 		if (materializeNeighbors(runHandle)) {
@@ -650,6 +690,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 	@Override
 	public int copyNeighbors(long runHandle, long runOffset, int length, long[] target, int targetOffset) {
+		if (runHandle == decodedHandle && decodedBase != null && decodedToken > 0) {
+			return decodedBase.copyDecodedNeighbors(decodedToken, runOffset, length, target, targetOffset);
+		}
 		resolve(runHandle);
 		int copied = checkedCopyCount(runOffset, length, target, targetOffset);
 		if (materializeNeighbors(runHandle)) {
@@ -817,17 +860,17 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 				&& base.lexicalBounds(basePredicateOrdinal, plane, baseKeys.pageCount(), page, bounds, publish);
 	}
 
-	/** Reject a dense set before allocating any key-domain arrays solely to expose pages. */
+	/** Reserve the plan and its construction scratch before building the merged key domain. */
 	private LmdbOverlayPages overlayPages() {
 		if (!pagesPlanned) {
 			overlayPages = overlays.pages(base, predicate, plane, applicableGenerationCount,
 					() -> domainChangeKeys == null ? candidateCount(null) : domainChangeKeys.length,
-					count -> {
+					(count, charge) -> {
 						if (domainChangeKeys == null) {
 							prepareKeyDomain(null, count);
 						}
 						return LmdbOverlayPages.plan(this, baseKeys, domainChangeKeys, domainChangeRuns,
-								domainCountDeltaPrefix, domainKeyCount);
+								domainCountDeltaPrefix, domainKeyCount, charge);
 					});
 			if (overlayPages != null) {
 				domainChangeKeys = overlayPages.keys;
@@ -970,31 +1013,40 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		if (domainChangeKeys.length == 0) {
 			return baseKeys == null ? 0L : baseKeys.quadsBeforeKey(ordinal);
 		}
-		if (domainChangeKeys.length >= MATERIALIZE_WINDOW_EDGES) {
-			return -1L;
-		}
 		if (domainWorkDeltaPrefix == null) {
-			long[] deltas = new long[domainChangeKeys.length + 1];
-			LmdbAdjacencyRunCodec.RunCursor cursor = new LmdbAdjacencyRunCodec.RunCursor();
-			for (int i = 0; i < domainChangeKeys.length; i++) {
-				long run = domainChangeRuns[i];
-				long added = 0;
-				if (run > 0) {
-					LmdbAdjacencyRunCodec.resolve(catalogOf(run), localOf(run), cursor);
-					added = cursor.edgeCount();
-				}
-				long removed = 0;
-				if (baseKeys != null) {
-					long previous = base.findRunByOrdinal(domainChangeKeys[i], plane, basePredicateOrdinal,
-							searchContext);
-					if (previous > 0) {
-						LmdbAdjacencyRunCodec.resolve(base.arenaCatalog(), previous, cursor);
-						removed = cursor.edgeCount();
-					}
-				}
-				deltas[i + 1] = Math.addExact(deltas[i], added - removed);
+			long bytes = LmdbPredicateLabelSynopsis.arrayBytes(domainChangeKeys.length + 1L, Long.BYTES);
+			Charge reservation = base.reserveOverlayPages(bytes);
+			if (reservation == null) {
+				return -1L;
 			}
-			domainWorkDeltaPrefix = deltas;
+			try {
+				long[] deltas = new long[domainChangeKeys.length + 1];
+				LmdbAdjacencyRunCodec.RunCursor cursor = new LmdbAdjacencyRunCodec.RunCursor();
+				for (int i = 0; i < domainChangeKeys.length; i++) {
+					long run = domainChangeRuns[i];
+					long added = 0;
+					if (run > 0) {
+						LmdbAdjacencyRunCodec.resolve(catalogOf(run), localOf(run), cursor);
+						added = cursor.edgeCount();
+					}
+					long removed = 0;
+					if (baseKeys != null) {
+						long previous = base.findRunByOrdinal(domainChangeKeys[i], plane, basePredicateOrdinal,
+								searchContext);
+						if (previous > 0) {
+							LmdbAdjacencyRunCodec.resolve(base.arenaCatalog(), previous, cursor);
+							removed = cursor.edgeCount();
+						}
+					}
+					deltas[i + 1] = Math.addExact(deltas[i], added - removed);
+				}
+				domainWorkDeltaPrefix = deltas;
+				workCharge = reservation;
+			} finally {
+				if (workCharge == null) {
+					reservation.close();
+				}
+			}
 		}
 		int changeIndex = changesBeforeOrdinal(ordinal);
 		long baseOrdinal = ordinal - domainCountDeltaPrefix[changeIndex];
@@ -1019,6 +1071,10 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		private ImmutablePagedQuadCsfIndex.PageCursor delegate;
 		private final LmdbOverlayPages.Cursor overlay;
 		private LmdbOverlayPages.Fragment replacement;
+		private boolean checkedIntegerBounds;
+		private long minimumInteger;
+		private long maximumInteger;
+		private TermKindColumn integerColumn;
 		private long[] countContexts;
 		private final LmdbStoreFormat format;
 
@@ -1090,6 +1146,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			}
 			delegate = overlay.delegate;
 			replacement = overlay.replacement;
+			checkedIntegerBounds = false;
 			return true;
 		}
 
@@ -1123,8 +1180,16 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 				NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn column) {
 			Objects.requireNonNull(column, "column");
 			if (replacement != null) {
-				if (column != TermKindColumn.ROW) {
-					return ALL_TERM_KINDS;
+				if (column == TermKindColumn.NEIGHBOR) {
+					int kind = ValueIds.termKind(replacement.neighbor(0));
+					for (int i = 1; i < replacement.fibers; i++) {
+						if (ValueIds.termKind(replacement.neighbor(i)) != kind) {
+							return ALL_TERM_KINDS;
+						}
+					}
+					return kind <= ValueIds.TERM_KIND_UNKNOWN || kind > ValueIds.TERM_KIND_TRIPLE
+							? ALL_TERM_KINDS
+							: 1 << kind;
 				}
 				int kind = ValueIds.termKind(replacement.key);
 				return kind <= ValueIds.TERM_KIND_UNKNOWN || kind > ValueIds.TERM_KIND_TRIPLE
@@ -1155,21 +1220,87 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		@Override
 		public long headerTermKindCount(TermKindColumn column, int kind) {
 			if (partial()) {
-				int mask = headerTermKindMask(column);
-				return mask == ALL_TERM_KINDS ? -1 : mask == (1 << kind) ? quadCount() : 0;
+				if (kind < ValueIds.TERM_KIND_IRI || kind > ValueIds.TERM_KIND_TRIPLE) {
+					return -1;
+				}
+				long count = 0;
+				for (int row = 0; row < rowCount(); row++) {
+					if (column == TermKindColumn.ROW) {
+						if (ValueIds.termKind(rowAt(row)) == kind) {
+							count += rowQuadCount(row);
+						}
+					} else {
+						int fibers = rowFiberCount(row);
+						for (int i = 0; i < fibers; i++) {
+							if (ValueIds.termKind(neighborAt(row, i)) == kind) {
+								count += fiberContextCount(row, i);
+							}
+						}
+					}
+				}
+				return count;
 			}
 			return delegate.kindQuads(column == TermKindColumn.ROW, kind);
 		}
 
 		@Override
 		public boolean headerDisjointIds() {
-			return replacement == null && (Long.compareUnsigned(delegate.maxNeighbor(), delegate.firstRoot()) < 0
+			if (replacement != null) {
+				// Each replacement fragment is a single unsigned-sorted row.
+				return Long.compareUnsigned(replacement.neighbor(replacement.fibers - 1), replacement.key) < 0
+						|| Long.compareUnsigned(replacement.neighbor(0), replacement.key) > 0;
+			}
+			return (Long.compareUnsigned(delegate.maxNeighbor(), delegate.firstRoot()) < 0
 					|| Long.compareUnsigned(delegate.minNeighbor(), delegate.lastRoot()) > 0);
+		}
+
+		/** Never reuse a removed winner. Recompute only on demand and only for the visible slice. */
+		private TermKindColumn integerBounds() {
+			if (checkedIntegerBounds) {
+				return integerColumn;
+			}
+			checkedIntegerBounds = true;
+			integerColumn = null;
+			minimumInteger = maximumInteger = 0;
+			if (format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION
+					|| !format.inlinesLiterals() || !format.usesOrderedNumericIds()) {
+				return null;
+			}
+			boolean rows = ValueIds.isOrderedInteger(firstRow());
+			long first = rows ? firstRow() : firstNeighbor();
+			if (!ValueIds.isOrderedInteger(first)) {
+				return null;
+			}
+			int type = ValueIds.getIdType(first);
+			long min = first;
+			long max = first;
+			for (int row = 0; row < rowCount(); row++) {
+				int n = rows ? 1 : rowFiberCount(row);
+				for (int i = 0; i < n; i++) {
+					long id = rows ? rowAt(row) : neighborAt(row, i);
+					if (ValueIds.getIdType(id) != type || !ValueIds.isOrderedInteger(id)) {
+						return null;
+					}
+					if (ValueIds.compareOrderedIntegers(id, min) < 0) {
+						min = id;
+					}
+					if (ValueIds.compareOrderedIntegers(id, max) > 0) {
+						max = id;
+					}
+				}
+			}
+			minimumInteger = min;
+			maximumInteger = max;
+			integerColumn = rows ? TermKindColumn.ROW : TermKindColumn.NEIGHBOR;
+			return integerColumn;
 		}
 
 		@Override
 		public int headerValueType(TermKindColumn column) {
-			if (partial() || format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION
+			if (partial()) {
+				return integerBounds() == column ? ValueIds.T_ORD_INTEGER : 0;
+			}
+			if (format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION
 					|| !format.inlinesLiterals()) {
 				return 0;
 			}
@@ -1179,17 +1310,20 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 		@Override
 		public long headerMinimumValueId() {
-			return partial() ? 0 : delegate.minValueId();
+			return partial() ? integerBounds() == null ? 0 : minimumInteger : delegate.minValueId();
 		}
 
 		@Override
 		public long headerMaximumValueId() {
-			return partial() ? 0 : delegate.maxValueId();
+			return partial() ? integerBounds() == null ? 0 : maximumInteger : delegate.maxValueId();
 		}
 
 		@Override
 		public boolean headerOrderedIntegerNeighbors() {
-			return replacement == null && format != null && format.getVersion() == LmdbStoreFormat.CURRENT_VERSION
+			if (replacement != null) {
+				return integerBounds() == TermKindColumn.NEIGHBOR;
+			}
+			return format != null && format.getVersion() == LmdbStoreFormat.CURRENT_VERSION
 					&& format.inlinesLiterals() && format.usesOrderedNumericIds()
 					&& delegate.neighborsAreOrderedIntegers();
 		}
@@ -1383,6 +1517,11 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		private final boolean merged;
 		private final long[] changeKeys;
 		private final long[] changeRuns;
+		private final long scanPredicate = predicate;
+		private final ImmutablePagedQuadCsfIndex.KeyDomain scanKeys = baseKeys;
+		private final int[] scanDeltas = domainCountDeltaPrefix;
+		private int boundaryIndex = -1;
+		private long boundary;
 		private final long boundContext;
 		private final LmdbAdjacencyRunCodec.RunCursor contextRun;
 		private long emittedOrdinal;
@@ -1466,7 +1605,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 							continue;
 						}
 					}
-					rememberFind(key, run);
+					if (scanPredicate == predicate) {
+						rememberFind(key, run);
+					}
 					return true;
 				}
 			}
@@ -1553,15 +1694,59 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		@Override
 		public int fillRootCounts(long[] rootTarget, int rootOffset, long[] countTarget, int countOffset,
 				int maximum) {
-			if (merged || contextRun != null) {
+			if (contextRun != null || emittedOrdinal < fromOrdinal) {
 				return NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor.super.fillRootCounts(rootTarget, rootOffset,
 						countTarget, countOffset, maximum);
+			}
+			if (merged) {
+				return fillMergedCounts(rootTarget, rootOffset, countTarget, countOffset, maximum);
 			}
 			if (baseCursor == null) {
 				return 0;
 			}
 			int copied = baseCursor.fillRootCounts(rootTarget, rootOffset, countTarget, countOffset, maximum);
 			emittedOrdinal += copied;
+			return copied;
+		}
+
+		/** Bulk copy clean stretches. Only the next edit and any prefetched base row need scalar merging. */
+		private int fillMergedCounts(long[] roots, int rootOffset, long[] counts, int countOffset, int maximum) {
+			Objects.requireNonNull(roots, "rootTarget");
+			Objects.requireNonNull(counts, "countTarget");
+			if (rootOffset < 0 || countOffset < 0 || maximum < 0 || rootOffset > roots.length - maximum
+					|| countOffset > counts.length - maximum) {
+				throw new IllegalArgumentException("invalid root-count batch target range");
+			}
+			int copied = 0;
+			while (copied < maximum && emittedOrdinal < toOrdinal) {
+				if (!baseReady && baseCursor != null) {
+					if (cancellationPoll != null) {
+						cancellationPoll.run();
+					}
+					if (boundaryIndex != changeIndex) {
+						boundary = changeIndex == changeKeys.length ? toOrdinal
+								: Math.min(toOrdinal, scanKeys.lowerBoundOrdinal(changeKeys[changeIndex])
+										+ scanDeltas[changeIndex]);
+						boundaryIndex = changeIndex;
+					}
+					if (emittedOrdinal < boundary) {
+						int length = (int) Math.min(maximum - copied, boundary - emittedOrdinal);
+						int n = baseCursor.fillRootCounts(roots, rootOffset + copied, counts, countOffset + copied,
+								length);
+						if (n <= 0) {
+							throw new IllegalStateException("missing unchanged base keys");
+						}
+						emittedOrdinal += n;
+						copied += n;
+						continue;
+					}
+				}
+				if (!advance()) {
+					break;
+				}
+				roots[rootOffset + copied] = key;
+				counts[countOffset + copied++] = runSize();
+			}
 			return copied;
 		}
 
@@ -1586,7 +1771,13 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 		@Override
 		public long distinctNeighborCount() {
-			return directBaseRun ? baseCursor.distinctNeighborCount() : DISTINCT_NEIGHBOR_COUNT_UNKNOWN;
+			if (directBaseRun) {
+				return baseCursor.distinctNeighborCount();
+			}
+			if (contextRun != null || run <= 0 || sourceIndexOf(run) <= 0) {
+				return DISTINCT_NEIGHBOR_COUNT_UNKNOWN;
+			}
+			return overlays.generation(sourceIndexOf(run) - 1).distinctNeighborCount(key, plane, scanPredicate);
 		}
 
 		@Override

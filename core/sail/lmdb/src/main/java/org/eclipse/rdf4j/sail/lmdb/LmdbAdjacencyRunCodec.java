@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
 import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
@@ -325,13 +326,43 @@ final class LmdbAdjacencyRunCodec {
 	}
 
 	/**
-	 * Fold-local proof of unchanged CSF ranges in one persistent overlay run. Directory leaves are usually much shorter
-	 * than a CSF page. Merge consecutive leaves in both ordinal spaces before probing page coverage. If a row has more
-	 * disjoint slices than fit, fall back to the ordinary exact comparison.
+	 * Temporary proof of unchanged CSF ranges in one overlay run. Directory leaves are usually much shorter than a CSF
+	 * page. Merge consecutive leaves in both ordinal spaces before probing page coverage. If a row has more disjoint
+	 * slices than fit, fall back to the ordinary exact comparison.
 	 */
 	static final class BaseSlices {
 		private static final int STRIDE = 3;
-		private final long[] ranges = new long[256 * STRIDE];
+		private final Charge workspace;
+		private long[] ranges = new long[0];
+		private long reserved;
+
+		BaseSlices(Charge workspace) {
+			this.workspace = workspace;
+		}
+
+		private boolean grow() {
+			int capacity = (int) Math.min((Integer.MAX_VALUE - 8) / STRIDE, Math.max(1L, 2L * ranges.length / STRIDE));
+			if (capacity <= ranges.length / STRIDE) {
+				return false;
+			}
+			int words = capacity * STRIDE;
+			long bytes = LmdbPredicateLabelSynopsis.arrayBytes(words, Long.BYTES);
+			long before = workspace.bytes();
+			// The old and new arrays coexist during the copy. Reuse this peak capacity across rows.
+			if (!LmdbAdjacencyMemoryAccount.fitsHeap(bytes) || !workspace.adjustTo(Math.addExact(before, bytes))) {
+				return false;
+			}
+			try {
+				ranges = Arrays.copyOf(ranges, words);
+			} catch (RuntimeException | Error failure) {
+				workspace.adjustTo(before);
+				throw failure;
+			}
+			workspace.adjustTo(before - reserved + bytes);
+			reserved = bytes;
+			return true;
+		}
+
 		private int size;
 		private int position;
 		private long sourceCount;
@@ -340,10 +371,43 @@ final class LmdbAdjacencyRunCodec {
 			size = 0;
 			position = 0;
 			sourceCount = -1;
-			if (cursor.codec == CODEC_COMPOSITE && cursor.compositeVersion == PERSISTENT_COMPOSITE_VERSION
-					&& cursor.boundContext < 0 && !collect(cursor, source, sourceRef, 0)) {
+			if (cursor.codec != CODEC_COMPOSITE || cursor.boundContext >= 0) {
+				return;
+			}
+			boolean complete = cursor.compositeVersion == PERSISTENT_COMPOSITE_VERSION
+					? collect(cursor, source, sourceRef, 0)
+					: collectFlat(cursor, source, sourceRef);
+			if (!complete) {
 				size = 0;
 			}
+		}
+
+		int rangeCount() {
+			return size / STRIDE;
+		}
+
+		private boolean collectFlat(RunCursor cursor, ImmutablePagedQuadCsfIndex source, long sourceRef) {
+			long leaves = Integer.toUnsignedLong(cursor.segment.get(LmdbAdjacencyArena.U32_LE, cursor.baseOffset + 4));
+			long start = 0;
+			for (long i = 0; i < leaves; i++) {
+				cursor.pollCancellation();
+				long at = cursor.baseOffset + COMPOSITE_HEADER_BYTES + COMPOSITE_ENTRY_BYTES * i;
+				if (cursor.segment.get(LmdbAdjacencyArena.U64_LE, at + 16) != start) {
+					throw new IllegalStateException("inconsistent composite leaf ordinal");
+				}
+				long count = cursor.segment.get(LmdbAdjacencyArena.U64_LE, at + 24);
+				RunCursor child = resolveCompositeChild(cursor, at);
+				if (child.codec == CODEC_PAGED_CSF && child.catalog.csfSource(child.arenaSlot) == source
+						&& child.catalog.unpackLocalRef(child.runHandle) == sourceRef
+						&& !append(cursor.segment.get(LmdbAdjacencyArena.U64_LE, at + 32), start, count)) {
+					return false;
+				}
+				start = Math.addExact(start, count);
+			}
+			if (start != cursor.edgeCount) {
+				throw new IllegalStateException("inconsistent composite edge count");
+			}
+			return true;
 		}
 
 		private boolean collect(RunCursor node, ImmutablePagedQuadCsfIndex source, long sourceRef, long start) {
@@ -378,7 +442,7 @@ final class LmdbAdjacencyRunCodec {
 			return true;
 		}
 
-		private boolean append(long oldStart, long newStart, long count) {
+		boolean append(long oldStart, long newStart, long count) {
 			if (size > 0) {
 				long previousEnd = ranges[size - STRIDE + 1];
 				if (oldStart < previousEnd) {
@@ -389,7 +453,7 @@ final class LmdbAdjacencyRunCodec {
 					return true;
 				}
 			}
-			if (size == ranges.length) {
+			if (size == ranges.length && !grow()) {
 				return false;
 			}
 			ranges[size++] = oldStart;
@@ -736,6 +800,7 @@ final class LmdbAdjacencyRunCodec {
 		private int count;
 
 		private long lastNeighbor;
+		private long distinctCount;
 		private long lastRawContext;
 		private boolean any;
 		private boolean anyContext;
@@ -799,6 +864,10 @@ final class LmdbAdjacencyRunCodec {
 			return result;
 		}
 
+		long distinctNeighborCount() {
+			return distinctCount;
+		}
+
 		void accept(long neighbor, long rawContext) {
 			if (any) {
 				int cmp = comparePairsUnsigned(lastNeighbor, lastRawContext, neighbor, rawContext);
@@ -820,6 +889,9 @@ final class LmdbAdjacencyRunCodec {
 			}
 			if (!ValueIds.isOrderedInteger(neighbor)) {
 				allOrderedInteger = false;
+			}
+			if (!any || lastNeighbor != neighbor) {
+				distinctCount++;
 			}
 			lastNeighbor = neighbor;
 			lastRawContext = rawContext;

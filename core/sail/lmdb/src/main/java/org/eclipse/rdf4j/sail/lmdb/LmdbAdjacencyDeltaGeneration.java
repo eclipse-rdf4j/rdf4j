@@ -30,8 +30,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 final class LmdbAdjacencyDeltaGeneration {
 
 	private static final int LOCAL_SCAN_ROWS = 8;
-	// Conservative aligned shell: 16-byte header, 11 references, four longs, one int and one boolean.
-	private static final long GENERATION_OBJECT_BYTES = 144;
+	// Conservative aligned shell: 16-byte header, 12 references, four longs, one int and one boolean.
+	private static final long GENERATION_OBJECT_BYTES = 152;
 
 	static final long NO_VERSION = -3L;
 	static final long ROW_TOMBSTONE = -4L;
@@ -50,6 +50,7 @@ final class LmdbAdjacencyDeltaGeneration {
 	private final byte[] rowPlanes;
 	private final long[] rowPredicates;
 	private final long[] runRefs;
+	private final long[] distinctCounts;
 	/** Compact predicate-plane directory; includes replacements and tombstones, irrespective of their row size. */
 	private final long[] touchedPredicates;
 	private final byte[] touchedPredicatePlanes;
@@ -108,9 +109,10 @@ final class LmdbAdjacencyDeltaGeneration {
 
 	LmdbAdjacencyDeltaGeneration(long revision, LmdbAdjacencyDeltaArenaOwner arenaOwner,
 			LmdbAdjacencyArenaCatalog catalog, Charge metadataCharge, long[] rowKeys, byte[] rowPlanes,
-			long[] rowPredicates, long[] runRefs) {
+			long[] rowPredicates, long[] runRefs, long[] distinctCounts) {
 		this(revision, arenaOwner, catalog, metadataCharge,
-				saturatingAdd(arenaOwner.bytes(), metadataCharge.bytes()), rowKeys, rowPlanes, rowPredicates, runRefs);
+				saturatingAdd(arenaOwner.bytes(), metadataCharge.bytes()), rowKeys, rowPlanes, rowPredicates, runRefs,
+				distinctCounts);
 	}
 
 	LmdbAdjacencyDeltaGeneration(long revision, LmdbAdjacencyArena arena, LmdbAdjacencyArenaCatalog catalog,
@@ -123,6 +125,13 @@ final class LmdbAdjacencyDeltaGeneration {
 	LmdbAdjacencyDeltaGeneration(long revision, LmdbAdjacencyDeltaArenaOwner arenaOwner,
 			LmdbAdjacencyArenaCatalog catalog, Charge metadataCharge, long compactionWeightBytes, long[] rowKeys,
 			byte[] rowPlanes, long[] rowPredicates, long[] runRefs) {
+		this(revision, arenaOwner, catalog, metadataCharge, compactionWeightBytes, rowKeys, rowPlanes, rowPredicates,
+				runRefs, null);
+	}
+
+	LmdbAdjacencyDeltaGeneration(long revision, LmdbAdjacencyDeltaArenaOwner arenaOwner,
+			LmdbAdjacencyArenaCatalog catalog, Charge metadataCharge, long compactionWeightBytes, long[] rowKeys,
+			byte[] rowPlanes, long[] rowPredicates, long[] runRefs, long[] distinctCounts) {
 		this.revision = revision;
 		this.firstRevision = revision;
 		this.arenaOwner = arenaOwner;
@@ -137,7 +146,8 @@ final class LmdbAdjacencyDeltaGeneration {
 		long computedLogicalBytes = 0;
 		try {
 			if (rowKeys.length != rowPlanes.length || rowKeys.length != rowPredicates.length
-					|| rowKeys.length != runRefs.length) {
+					|| rowKeys.length != runRefs.length
+					|| distinctCounts != null && distinctCounts.length != rowKeys.length) {
 				throw new IllegalArgumentException("generation row-directory columns have different lengths");
 			}
 			for (int i = 1; i < rowKeys.length; i++) {
@@ -148,6 +158,7 @@ final class LmdbAdjacencyDeltaGeneration {
 			if (!metadataCharge.adjustTo(modeledJavaBytes(rowKeys.length))) {
 				throw new LmdbAdjacencyMemoryRefusedException("generation predicate directory reservation refused");
 			}
+			this.distinctCounts = distinctCounts == null ? new long[rowKeys.length] : distinctCounts;
 			touchedPredicates = distinctPredicates(rowPredicates);
 			touchedPredicatePlanes = new byte[touchedPredicates.length];
 			int planes = 0;
@@ -157,6 +168,9 @@ final class LmdbAdjacencyDeltaGeneration {
 				int predicate = Arrays.binarySearch(touchedPredicates, rowPredicates[i]);
 				touchedPredicatePlanes[predicate] |= (byte) planeMask;
 				if (runRefs[i] != 0) {
+					if (distinctCounts == null) {
+						this.distinctCounts[i] = countNeighbors(catalog, handleAt(i));
+					}
 					computedLogicalBytes = saturatingAdd(computedLogicalBytes,
 							logicalPairBytes(catalog, catalog.packHandle(1, runRefs[i])));
 				}
@@ -315,6 +329,7 @@ final class LmdbAdjacencyDeltaGeneration {
 		bytes = Math.addExact(bytes, arrayBytes(rowCount, Byte.BYTES));
 		bytes = Math.addExact(bytes, arrayBytes(rowCount, Long.BYTES));
 		bytes = Math.addExact(bytes, arrayBytes(rowCount, Long.BYTES));
+		bytes = Math.addExact(bytes, arrayBytes(rowCount, Long.BYTES));
 		bytes = Math.addExact(bytes, arrayBytes(predicateCount, Long.BYTES));
 		return Math.addExact(bytes, arrayBytes(predicateCount, Byte.BYTES));
 	}
@@ -342,6 +357,36 @@ final class LmdbAdjacencyDeltaGeneration {
 	 * has no version of the row.
 	 */
 	long find(long rawKey, int plane, long rawPredicateId) {
+		int index = rowIndex(rawKey, plane, rawPredicateId);
+		return index < 0 ? NO_VERSION : resultAt(index);
+	}
+
+	long distinctNeighborCount(long rawKey, int plane, long rawPredicateId) {
+		int index = rowIndex(rawKey, plane, rawPredicateId);
+		return index < 0 ? -1 : distinctCounts[index];
+	}
+
+	long distinctNeighborCountAt(int index) {
+		return distinctCounts[index];
+	}
+
+	// Standalone runs supplied without the counts maintained by the applier and compactor.
+	static long countNeighbors(LmdbAdjacencyArenaCatalog catalog, long handle) {
+		var cursor = new LmdbAdjacencyRunCodec.RunCursor();
+		LmdbAdjacencyRunCodec.resolve(catalog, handle, cursor);
+		long count = 0;
+		long previous = 0;
+		for (long i = 0; i < cursor.edgeCount(); i++) {
+			long neighbor = LmdbAdjacencyRunCodec.neighborAt(cursor, i);
+			if (i == 0 || previous != neighbor) {
+				count++;
+			}
+			previous = neighbor;
+		}
+		return count;
+	}
+
+	private int rowIndex(long rawKey, int plane, long rawPredicateId) {
 		int low = 0;
 		int high = rowKeys.length - 1;
 		while (low <= high) {
@@ -352,10 +397,10 @@ final class LmdbAdjacencyDeltaGeneration {
 			} else if (cmp > 0) {
 				high = mid - 1;
 			} else {
-				return resultAt(mid);
+				return mid;
 			}
 		}
-		return NO_VERSION;
+		return -1;
 	}
 
 	/**
@@ -507,7 +552,7 @@ final class LmdbAdjacencyDeltaGeneration {
 			LmdbAdjacencyArenaCatalog catalog, GenerationCharges charges, long[] rowKeys, byte[] rowPlanes,
 			long[] rowPredicates, long[] runRefs) {
 		this(revision, new LmdbAdjacencyDeltaArenaOwner(arena, charges.nativeCharge), catalog, charges.metadataCharge,
-				rowKeys, rowPlanes, rowPredicates, runRefs);
+				rowKeys, rowPlanes, rowPredicates, runRefs, null);
 	}
 
 	private static GenerationCharges adoptCharges(LmdbAdjacencyMemoryAccount account, long nativeBytes,

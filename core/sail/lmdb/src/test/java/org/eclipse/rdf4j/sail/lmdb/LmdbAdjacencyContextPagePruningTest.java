@@ -409,13 +409,15 @@ class LmdbAdjacencyContextPagePruningTest {
 									KernelProjectionCursor.fixed(adjacency), program,
 									1 << KernelProjectionCursor.QUAD, 1 << KernelProjectionCursor.QUAD,
 									true, true, G2, false, null, null, 0)) {
+						assertThat(adjacency.pageCount()).as("shared G1 page followed by the two residual pairs")
+								.isEqualTo(2L);
 						long before = CsfPageTestAccess.decodes();
 						while (projection.advance()) {
 						}
 						assertThat(rows).containsExactly(List.of(S, P, uri(202), G2));
 						assertThat(CsfPageTestAccess.decodes() - before)
-								.as("overlay projection may bind base key metadata, not rejected base pairs")
-								.isEqualTo(1L);
+								.as("projection rejects the shared G1 page without decoding it")
+								.isZero();
 					}
 				}
 				// the view borrows the state's owners; this test assembled them, so it releases them
