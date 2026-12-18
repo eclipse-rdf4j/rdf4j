@@ -47,7 +47,7 @@ final class GeneralPathPlan implements SlotPlan {
 	static final String ENABLED_PROPERTY = "rdf4j.lmdb.generalPath.enabled";
 
 	static boolean enabled() {
-		return !"false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY));
+		return LmdbRuntimeProperties.active().generalPathEnabled();
 	}
 
 	/** Test observability: opens served by this plan. */

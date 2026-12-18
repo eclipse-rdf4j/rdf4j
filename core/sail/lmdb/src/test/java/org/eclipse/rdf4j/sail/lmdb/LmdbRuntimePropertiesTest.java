@@ -15,7 +15,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIrTestAccess;
 import org.junit.jupiter.api.Test;
@@ -25,6 +29,100 @@ import org.junit.jupiter.api.parallel.Resources;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbRuntimePropertiesTest {
 	private static final String NODE_PREDICATE_KERNELS = "rdf4j.lmdb.janinoCodegen.nodePredicates";
+
+	@Test
+	void simultaneousFirstReadersPublishOneDecodedValue() throws Exception {
+		String key = "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition";
+		String previous = System.setProperty(key, "0x100000000");
+		try (var executor = Executors.newFixedThreadPool(8)) {
+			var owner = new LmdbRuntimeProperties();
+			var ready = new CyclicBarrier(8);
+			List<Future<Long>> reads = new ArrayList<>();
+			for (int i = 0; i < 8; i++) {
+				reads.add(executor.submit(() -> {
+					try (var scope = owner.activate()) {
+						ready.await();
+						return LmdbRuntimeProperties.active().packedFtreeParallelMinRootsPerPartition();
+					}
+				}));
+			}
+			Long first = reads.getFirst().get();
+			assertThat(first).isEqualTo(1L << 32);
+			for (var read : reads) {
+				assertThat(read.get()).isSameAs(first);
+			}
+		} finally {
+			restore(key, previous);
+		}
+	}
+
+	@Test
+	void booleanConventionsAndLiveIntrospectionStayIndependent() {
+		String exact = "rdf4j.lmdb.factor.transport.enabled";
+		String insensitive = "rdf4j.lmdb.nativeTripleTerms.enabled";
+		String parsed = "rdf4j.lmdb.nativeQueryEngine.enabled";
+		String oldExact = System.getProperty(exact);
+		String oldInsensitive = System.getProperty(insensitive);
+		String oldParsed = System.getProperty(parsed);
+		try {
+			for (String raw : new String[] { "false", "FALSE", "TrUe", "", "other" }) {
+				var settings = new LmdbRuntimeProperties();
+				try (var scope = settings.activate()) {
+					System.setProperty(exact, raw);
+					assertThat(settings.factorTransportEnabled()).isEqualTo(!"false".equals(raw));
+					System.setProperty(insensitive, raw);
+					assertThat(LmdbRuntimeProperties.nativeTripleTermsEnabled())
+							.isEqualTo(!"false".equalsIgnoreCase(raw));
+					System.setProperty(parsed, raw);
+					assertThat(settings.nativeQueryEngineEnabled()).isEqualTo(Boolean.parseBoolean(raw));
+					System.setProperty(parsed, Boolean.toString(!Boolean.parseBoolean(raw)));
+					assertThat(LmdbRuntimeProperties.liveNativeQueryEngineEnabled())
+							.isNotEqualTo(settings.nativeQueryEngineEnabled());
+				}
+			}
+		} finally {
+			restore(exact, oldExact);
+			restore(insensitive, oldInsensitive);
+			restore(parsed, oldParsed);
+		}
+	}
+
+	@Test
+	void absentOverrideDoesNotFreezeTheDefault() {
+		String key = "rdf4j.lmdb.packedFtree.parallel.morselRows";
+		String previous = System.clearProperty(key);
+		try (var scope = new LmdbRuntimeProperties().activate()) {
+			assertThat(LmdbRuntimeProperties.active().packedFtreeParallelMorselRows(11)).isEqualTo(11);
+			System.setProperty(key, "37");
+			assertThat(LmdbRuntimeProperties.active().packedFtreeParallelMorselRows(13)).isEqualTo(13);
+		} finally {
+			restore(key, previous);
+		}
+	}
+
+	@Test
+	void workersShareDecodedLimit() throws Exception {
+		String key = "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition";
+		String previous = System.getProperty(key);
+		try (var executor = Executors.newSingleThreadExecutor()) {
+			var owner = new LmdbRuntimeProperties();
+			System.setProperty(key, "0x100000000");
+			Long limit;
+			try (var scope = owner.activate()) {
+				limit = LmdbRuntimeProperties.active().packedFtreeParallelMinRootsPerPartition();
+				assertThat(limit).isEqualTo(1L << 32);
+			}
+			System.clearProperty(key);
+			assertThat(executor.submit(() -> {
+				try (var worker = owner.activateNative()) {
+					return LmdbRuntimeProperties.active().packedFtreeParallelMinRootsPerPartition();
+				}
+			}).get()).isSameAs(limit);
+			assertThat(LmdbRuntimeProperties.active().packedFtreeParallelMinRootsPerPartition()).isNull();
+		} finally {
+			restore(key, previous);
+		}
+	}
 
 	@Test
 	void nativePullBorrowsOnlyItsOwnActiveSailScope() throws Exception {
@@ -102,7 +200,7 @@ class LmdbRuntimePropertiesTest {
 			var outer = new LmdbRuntimeProperties();
 			System.clearProperty(property);
 			try (var scope = outer.activate()) {
-				assertThat(LmdbRuntimeProperties.getProperty(property, "first")).isEqualTo("first");
+				assertThat(LmdbRuntimeProperties.active().janinoNodePredicates()).isTrue();
 				System.setProperty(property, "false");
 				assertThat(LmdbNativeKernelIrTestAccess.nodePredicatesEnabled()).isTrue();
 				try (var nested = new LmdbRuntimeProperties().activate()) {
@@ -110,14 +208,14 @@ class LmdbRuntimePropertiesTest {
 					System.setProperty(property, "true");
 					assertThat(LmdbNativeKernelIrTestAccess.nodePredicatesEnabled()).isFalse();
 				}
-				assertThat(LmdbRuntimeProperties.getProperty(property, "second")).isEqualTo("second");
+				assertThat(LmdbRuntimeProperties.active().janinoNodePredicates()).isTrue();
 			}
 			assertThat(executor.submit(() -> {
 				try (var scope = outer.activate()) {
-					return LmdbRuntimeProperties.getProperty(property);
+					return LmdbRuntimeProperties.active().janinoNodePredicates();
 				}
-			}).get()).isNull();
-			assertThat(executor.submit(() -> LmdbRuntimeProperties.getBoolean(property)).get()).isTrue();
+			}).get()).isTrue();
+			assertThat(executor.submit(() -> LmdbRuntimeProperties.active().janinoNodePredicates()).get()).isTrue();
 			assertThat(LmdbRuntimeProperties.current()).isNull();
 		} finally {
 			restore(property, previous);
@@ -126,27 +224,40 @@ class LmdbRuntimePropertiesTest {
 
 	@Test
 	void queryReadsEachKeyOnFirstUseAndPreservesTypedDefaults() {
-		String key = NODE_PREDICATE_KERNELS;
-		String previous = System.getProperty(key);
+		String integerKey = "rdf4j.lmdb.parallel.threads";
+		String longKey = "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition";
+		String flagKey = "rdf4j.lmdb.janinoCodegen.debug";
+		String previousInteger = System.getProperty(integerKey);
+		String previousLong = System.getProperty(longKey);
+		String previousFlag = System.getProperty(flagKey);
 		try {
 			for (String configured : new String[] { "", "invalid", "0x20", "-010", "#CAFE", "2147483648", "TrUE" }) {
-				System.clearProperty(key);
-				try (var scope = new LmdbRuntimeProperties().activate()) {
-					System.setProperty(key, configured);
-					Integer integer = Integer.getInteger(key);
-					Long number = Long.getLong(key);
-					boolean flag = Boolean.getBoolean(key);
-					assertThat(LmdbRuntimeProperties.getProperty(key, "absent")).isEqualTo(configured);
-					System.clearProperty(key);
-					assertThat(LmdbRuntimeProperties.getBoolean(key)).isEqualTo(flag);
-					assertThat(LmdbRuntimeProperties.getInteger(key)).isEqualTo(integer);
-					assertThat(LmdbRuntimeProperties.getInteger(key, 11)).isEqualTo(integer == null ? 11 : integer);
-					assertThat(LmdbRuntimeProperties.getLong(key)).isEqualTo(number);
-					assertThat(LmdbRuntimeProperties.getLong(key, 13L)).isEqualTo(number == null ? 13L : number);
+				System.clearProperty(integerKey);
+				System.clearProperty(longKey);
+				System.clearProperty(flagKey);
+				var settings = new LmdbRuntimeProperties();
+				try (var scope = settings.activate()) {
+					System.setProperty(integerKey, configured);
+					Integer integer = Integer.getInteger(integerKey);
+					assertThat(settings.parallelThreads()).isEqualTo(integer);
+					System.setProperty(longKey, configured);
+					Long number = Long.getLong(longKey);
+					assertThat(settings.packedFtreeParallelMinRootsPerPartition()).isEqualTo(number);
+					System.setProperty(flagKey, configured);
+					boolean flag = Boolean.getBoolean(flagKey);
+					assertThat(settings.janinoDebug()).isEqualTo(flag);
+					System.clearProperty(integerKey);
+					System.clearProperty(longKey);
+					System.clearProperty(flagKey);
+					assertThat(settings.janinoDebug()).isEqualTo(flag);
+					assertThat(settings.parallelThreads()).isEqualTo(integer);
+					assertThat(settings.packedFtreeParallelMinRootsPerPartition()).isEqualTo(number);
 				}
 			}
 		} finally {
-			restore(key, previous);
+			restore(integerKey, previousInteger);
+			restore(longKey, previousLong);
+			restore(flagKey, previousFlag);
 		}
 	}
 

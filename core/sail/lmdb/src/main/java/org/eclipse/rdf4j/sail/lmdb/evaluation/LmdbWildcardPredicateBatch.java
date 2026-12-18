@@ -88,7 +88,7 @@ final class LmdbWildcardPredicateBatch {
 	}
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().wildcardAdjacencyBatchEnabled();
 	}
 
 	static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan join, RowState row,

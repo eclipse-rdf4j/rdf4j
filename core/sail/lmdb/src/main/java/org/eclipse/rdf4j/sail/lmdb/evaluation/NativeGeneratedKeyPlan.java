@@ -119,7 +119,7 @@ final class NativeGeneratedKeyPlan {
 	}
 
 	boolean enabled(NativeSlotLayout layout, BindingSet entry) {
-		if (isEmpty() || "false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(PROPERTY))) {
+		if (isEmpty() || !LmdbRuntimeProperties.active().generatedKeysEnabled()) {
 			return false;
 		}
 		for (long pending = targetMask; pending != 0L; pending &= pending - 1L) {

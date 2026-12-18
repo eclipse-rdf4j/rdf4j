@@ -26,7 +26,6 @@ import java.util.function.LongBinaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
-import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -254,17 +253,17 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 	// The packed route remains authoritative whenever a build cannot afford a complete membership proof.
 	private CsfRootDomain.Route[] buildRootRoutes(ImmutablePagedQuadCsfIndex previous) {
-		if (!Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ROOT_DOMAINS, "true"))
+		if (!Boolean.parseBoolean(System.getProperty(ROOT_DOMAINS, "true"))
 				|| partitionRowCounts.length == 0 || previous != null && pageCount > 256) {
 			return null;
 		}
-		int minDensity = LmdbRuntimeProperties.getInteger(
+		int minDensity = Integer.getInteger(
 				ROOT_DOMAINS + ".minDensityPercent", DEFAULT_MIN_DENSITY_PERCENT);
 		if (minDensity < 1 || minDensity > 100) {
 			minDensity = DEFAULT_MIN_DENSITY_PERCENT;
 		}
 		boolean mixedResources = Boolean.parseBoolean(
-				LmdbRuntimeProperties.getProperty(ROOT_DOMAINS + ".mixedResources", "true"));
+				System.getProperty(ROOT_DOMAINS + ".mixedResources", "true"));
 		routeClaim = CsfAdaptiveMemory.tryClaim(16L + 8L * partitionRowCounts.length);
 		if (routeClaim == 0) {
 			return null;

@@ -315,7 +315,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	/** ORDER BY over factorized plans: sort flat prefix rows, expand branches lazily in sorted order (Phase 5). */
 	static boolean orderedFactorizedEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.orderedFactorizedRows.enabled"));
+		return LmdbRuntimeProperties.active().orderedFactorizedRowsEnabled();
 	}
 
 	final NativeLmdbQuerySource source;

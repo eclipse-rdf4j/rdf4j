@@ -78,17 +78,17 @@ final class LmdbNativeFactorizedRows {
 	static final AtomicLong CACHE_BACKED_MEMO_SKIPS = new AtomicLong();
 
 	static boolean enabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factorizedRows.enabled"));
+		return LmdbRuntimeProperties.active().factorizedRowsEnabled();
 	}
 
 	/** Separately benchmarkable migration step: batched fills + per-key quad memo for the flat prefix depths. */
 	static boolean chunkedPrefixEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factorizedRows.chunkedPrefix.enabled"));
+		return LmdbRuntimeProperties.active().factorizedRowsChunkedPrefixEnabled();
 	}
 
 	/** Kill switch for the keys-only fan-out root (the depth-0 twin of {@code ROLE_EXISTS}). */
 	static boolean keysOnlyRootEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factorizedRows.keysOnlyRoot.enabled"));
+		return LmdbRuntimeProperties.active().factorizedRowsKeysOnlyRootEnabled();
 	}
 
 	static final int BATCH_ROWS = 1024;
@@ -398,7 +398,7 @@ final class LmdbNativeFactorizedRows {
 			}
 		}
 		PrefixDepth[] prefixDepths = null;
-		if (chunkedPrefixEnabled() && allPrefixDepthsArePatterns) {
+		if (row.properties().factorizedRowsChunkedPrefixEnabled() && allPrefixDepthsArePatterns) {
 			prefixDepths = new PrefixDepth[flatCount];
 			for (int d = 0; d < flatCount; d++) {
 				ArrayList<NativeBooleanFilter> depthFilters = new ArrayList<>();
@@ -422,7 +422,7 @@ final class LmdbNativeFactorizedRows {
 		for (TailBranch branch : branches) {
 			branch.memoBudget = result.memoBudget;
 		}
-		if (distinct && keysOnlyRootEnabled()) {
+		if (distinct && row.properties().factorizedRowsKeysOnlyRootEnabled()) {
 			result.keysOnlyRoot = detectKeysOnlyRoot(order, split, flatCount, outputMask, requiredPrefixMask, filters,
 					filterDepth);
 		}

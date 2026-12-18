@@ -66,8 +66,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	private boolean accessProfileCaptured;
 
 	static boolean exactEmptyPruningEnabled() {
-		String configured = LmdbRuntimeProperties.getProperty(EXACT_EMPTY_PRUNING_PROPERTY);
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().adjacencyExactEmptyPruningEnabled();
 	}
 
 	LmdbNativeAggregatePatternCompiler(QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy,
@@ -141,7 +140,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	}
 
 	PatternPlan compileRangeFilterIntoStatementPattern(StatementPattern pattern, ValueExpr condition) {
-		if (!Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(RANGE_PUSHDOWN_ENABLED, "true"))) {
+		if (!LmdbRuntimeProperties.active().nativeRangePushdown()) {
 			return null;
 		}
 		OrderedRangeFilter filter = extractOrderedRangeFilter(condition);

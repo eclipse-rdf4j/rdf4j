@@ -201,7 +201,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	}
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().nativeLazyResultsEnabled();
 	}
 
 	@Override
@@ -1433,9 +1433,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	public static final class CaptureScratch {
 		private static final CaptureState CLOSED = new CaptureState();
 		private final AtomicReference<CaptureState> available = new AtomicReference<>(new CaptureState());
-		private final boolean batchCapture = Boolean
-				.parseBoolean(LmdbRuntimeProperties.getProperty(BATCH_CAPTURE_ENABLED_PROPERTY,
-						"true"));
+		private final boolean batchCapture = LmdbRuntimeProperties.active().nativeLazyResultsBatchCaptureEnabled();
 
 		/** Whether any capture has borrowed the state; until one has, there is nothing to discard. */
 		private volatile boolean used;

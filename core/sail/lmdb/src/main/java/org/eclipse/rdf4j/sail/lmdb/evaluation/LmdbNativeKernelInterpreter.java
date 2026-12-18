@@ -106,7 +106,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private static final int KEY_CHUNK = 256;
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().kernelInterpreterEnabled();
 	}
 
 	/**

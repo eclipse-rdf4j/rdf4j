@@ -78,7 +78,7 @@ final class LmdbAdjacencyOverlaySet {
 		this.metadataBytes = computeMetadataBytes(owned);
 		this.sourceRegistries = sourceRegistries(owned);
 		this.appendLineage = new Object();
-		if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.directAdjacency.blockOverlay")) {
+		if (Boolean.getBoolean("rdf4j.lmdb.directAdjacency.blockOverlay")) {
 			var index = LmdbAdjacencyBlockOverlay.EMPTY;
 			for (int i = 0; i < owned.length; i++) {
 				index = index.with(owned[i], i);

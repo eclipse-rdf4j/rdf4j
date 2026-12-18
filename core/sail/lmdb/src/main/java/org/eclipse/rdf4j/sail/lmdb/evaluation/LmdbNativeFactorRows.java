@@ -32,7 +32,7 @@ final class LmdbNativeFactorRows {
 	}
 
 	static boolean enabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factor.transport.enabled"));
+		return LmdbRuntimeProperties.active().factorTransportEnabled();
 	}
 
 	static LmdbNativeFactorCursor filter(FilterPlan plan, RowState row) throws IOException {
@@ -48,10 +48,9 @@ final class LmdbNativeFactorRows {
 
 	private static LmdbNativeFactorCursor filter(FilterPlan plan, RowState row, long scalarDemand) throws IOException {
 		long reads = plan.groupedReadMask();
-		if (!enabled() || row.encounterOrderRequired || reads < 0L)
+		if (!row.properties().factorTransportEnabled() || row.encounterOrderRequired || reads < 0L)
 			return null;
-		boolean retainSelection = !"false"
-				.equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factor.selection.enabled"))
+		boolean retainSelection = row.properties().factorSelectionEnabled()
 				&& (reads & ~scalarDemand) != 0L;
 		LmdbNativeFactorCursor input = openDemanded(plan.arg, row, scalarDemand);
 		if (input == null)
@@ -75,7 +74,7 @@ final class LmdbNativeFactorRows {
 	}
 
 	static LmdbNativeFactorCursor join(JoinPlan plan, RowState row) throws IOException {
-		if (!enabled() || row.encounterOrderRequired)
+		if (!row.properties().factorTransportEnabled() || row.encounterOrderRequired)
 			return null;
 		long reads = memoReadMask(plan.right);
 		// A known dependency set alone does not grant replay permission to unknown future plan kinds.
@@ -93,7 +92,7 @@ final class LmdbNativeFactorRows {
 	}
 
 	static FactorizedRowCursor openProjected(SlotPlan plan, RowState row, int[] slots) throws IOException {
-		if (!enabled() || row.encounterOrderRequired)
+		if (!row.properties().factorTransportEnabled() || row.encounterOrderRequired)
 			return null;
 		long demanded = 0L;
 		for (int slot : slots) {

@@ -77,11 +77,11 @@ final class SubplanMarkProbe {
 		}
 		this.candidateMask = mask;
 		this.minusSemantics = minusSemantics;
-		this.minThresholdMisses = Math.max(1L, LmdbRuntimeProperties.getLong(MISS_THRESHOLD_PROPERTY, 64L));
+		this.minThresholdMisses = Math.max(1L, LmdbRuntimeProperties.active().markJoinMissThreshold());
 	}
 
 	static boolean enabled() {
-		return LmdbRuntimeProperties.getBoolean(ENABLED_PROPERTY);
+		return LmdbRuntimeProperties.active().markJoinEnabled();
 	}
 
 	static void resetMetrics() {
@@ -163,8 +163,8 @@ final class SubplanMarkProbe {
 				: keyMask;
 		boolean baseCompatible = minusSemantics
 				&& (row.baseBindingMask != 0L || row.base.size() > Long.bitCount(row.baseBindingMask));
-		long maxKeys = LmdbRuntimeProperties.getLong(MAX_KEYS_PROPERTY, 4_000_000L);
-		long maxSweepRows = LmdbRuntimeProperties.getLong(MAX_SWEEP_ROWS_PROPERTY, 16_000_000L);
+		long maxKeys = row.properties().markJoinMaxKeys();
+		long maxSweepRows = row.properties().markJoinMaxSweepRows();
 		int[] clearedSlots = new int[Long.bitCount(clearMask)];
 		long[] clearedValues = new long[clearedSlots.length];
 		int cleared = 0;

@@ -15,7 +15,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
 
-import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 
 /** Encodes one immutable columnar CSF page image. */
@@ -30,7 +29,7 @@ final class CompactCsfPageEncoder {
 	private static final int CONTEXT_TAILS = 7;
 
 	private final PackedLongVector.WriteScratch vectorScratch = new PackedLongVector.WriteScratch();
-	private final boolean degreePlanes = LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.directAdjacency.degreePlanes");
+	private final boolean degreePlanes = Boolean.getBoolean("rdf4j.lmdb.directAdjacency.degreePlanes");
 	private final VectorValues vectorValues = new VectorValues();
 	private final CompactCsfPageStatistics statistics = new CompactCsfPageStatistics();
 	private final CsfPageData.View wholeView = new CsfPageData.View();

@@ -840,7 +840,7 @@ final class LmdbNativeKernelExecution {
 			}
 			AGG_PLANNED.incrementAndGet();
 			String shapeKey = lowered.kernel.shapeKey();
-			if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+			if (LmdbRuntimeProperties.active().janinoDebug()) {
 				System.err.println("[ir-aggregate] shape " + shapeKey);
 			}
 			long observedRows = 0L;
@@ -954,7 +954,7 @@ final class LmdbNativeKernelExecution {
 							havingCondition, true, scanVariablePredicates, parallelExecution, requestedTier,
 							allowFixedContexts, quotedReservation, accesses);
 				}
-				if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+				if (LmdbRuntimeProperties.active().janinoDebug()) {
 					System.err.println("[ir-aggregate] decline: adjacency-unavailable");
 				}
 				LmdbNativeAttemptMetrics.recordDecline(explainTarget, pathTag, "adjacency-unavailable");
@@ -1125,7 +1125,7 @@ final class LmdbNativeKernelExecution {
 				primaryFailure = propagated;
 				throw propagated;
 			}
-			if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+			if (LmdbRuntimeProperties.active().janinoDebug()) {
 				System.err.println("[ir-aggregate] decline: exception " + problem);
 			}
 			AGG_DECLINED.incrementAndGet();
@@ -1396,7 +1396,7 @@ final class LmdbNativeKernelExecution {
 	static final String DISTINCT_ENABLED_PROPERTY = "rdf4j.lmdb.kernelDistinct.enabled";
 
 	static boolean distinctKernelEnabled() {
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(DISTINCT_ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().kernelDistinctEnabled();
 	}
 
 	/**
@@ -1986,7 +1986,7 @@ final class LmdbNativeKernelExecution {
 			// Ask for the compiled kernel BEFORE touching the store: while the shape is below threshold or its compile
 			// is pending, this open must not disturb probe accounting or CSR admission at all.
 			String shapeKey = lowered.kernel.shapeKey();
-			if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+			if (LmdbRuntimeProperties.active().janinoDebug()) {
 				// Mirrors the aggregate rung's shape census print; the interpreter parity tests rely on it.
 				System.err.println("[ir-kernel] shape " + shapeKey);
 			}

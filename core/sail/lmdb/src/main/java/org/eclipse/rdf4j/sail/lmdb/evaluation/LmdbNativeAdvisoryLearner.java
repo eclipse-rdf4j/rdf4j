@@ -117,7 +117,7 @@ final class LmdbNativeAdvisoryLearner {
 	}
 
 	static boolean enabled() {
-		return LmdbRuntimeProperties.getBoolean(ENABLED_PROPERTY);
+		return LmdbRuntimeProperties.active().advisoryLearnerEnabled();
 	}
 
 	/**

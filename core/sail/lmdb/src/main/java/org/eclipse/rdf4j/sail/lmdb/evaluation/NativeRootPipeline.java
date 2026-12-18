@@ -81,7 +81,7 @@ final class NativeRootPipeline {
 	}
 
 	static boolean enabled() {
-		return !"false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(ENABLED_FLAG));
+		return LmdbRuntimeProperties.active().rootPipelineEnabled();
 	}
 
 	record Compiled(QueryEvaluationStep step, Set<ExtensionElem> semanticAssignments) {

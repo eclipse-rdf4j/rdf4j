@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 @Experimental
 final class RowState implements LmdbNativeSlotReader {
@@ -40,6 +41,7 @@ final class RowState implements LmdbNativeSlotReader {
 	}
 
 	private static final AtomicLong FALLBACK_SOLUTION_IDENTITIES = new AtomicLong(1L);
+	private final LmdbRuntimeProperties properties;
 	final NativeLmdbQuerySource source;
 	private NativeLmdbQuerySource.CursorCancellation cursorCancellation;
 	final NativeSlotLayout layout;
@@ -111,6 +113,11 @@ final class RowState implements LmdbNativeSlotReader {
 	/** Installed only by the separately arbitrated internal hash alternative. */
 	boolean hashedExpressionDomains;
 
+	// Standalone rows can be prepared before activation and subsequently used in different evaluations.
+	LmdbRuntimeProperties properties() {
+		return properties != null ? properties : LmdbRuntimeProperties.active();
+	}
+
 	RowState(NativeLmdbQuerySource source, NativeSlotLayout layout, BindingSet base) {
 		this(source, layout, base, null, null, NativeCancellationToken.forSource(source));
 	}
@@ -140,8 +147,10 @@ final class RowState implements LmdbNativeSlotReader {
 			NativeCancellationToken cancellation) {
 		this.source = source;
 		if (source instanceof SyntheticValueSource synthetic && synthetic.executionContext() != null) {
+			this.properties = synthetic.executionContext().properties;
 			this.memoryScope = synthetic.executionContext().memoryScope();
 		} else {
+			this.properties = null;
 			this.memoryScope = new LmdbNativeQueryMemoryScope();
 		}
 		this.layout = layout;
@@ -171,6 +180,7 @@ final class RowState implements LmdbNativeSlotReader {
 	 */
 	private RowState(RowState original, long inputMask, int lexicalDepth, boolean encounterOrder) {
 		this.source = original.source;
+		this.properties = original.properties;
 		this.cursorCancellation = original.cursorCancellation;
 		this.layout = original.layout;
 		this.base = original.base;

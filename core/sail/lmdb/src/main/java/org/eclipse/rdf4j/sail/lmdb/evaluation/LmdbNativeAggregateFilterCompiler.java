@@ -559,10 +559,10 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 					return direct;
 				}
 				SlotPlan subPlan = compileTuple(exists.getSubQuery(), false);
-				if (subPlan == null && LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+				if (subPlan == null && LmdbRuntimeProperties.active().janinoDebug()) {
 					System.err.println("[exists-compile] decline: sub-plan " + exists.getSubQuery().getSignature());
 				}
-				if (subPlan != null && LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+				if (subPlan != null && LmdbRuntimeProperties.active().janinoDebug()) {
 					System.err.println("[exists-compile] replay=" + SlotPlan.encounterOrderReplaySafe(subPlan)
 							+ " worker=" + NativeWorkerPlanBinder.canBind(subPlan) + " plan="
 							+ LmdbNativeExplain.describe(subPlan, slotNames.toArray(String[]::new), 0L));

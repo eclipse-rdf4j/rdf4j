@@ -69,7 +69,7 @@ final class LmdbNativeAccumulateJoin implements BatchCorrelatedJoinProvider {
 	}
 
 	static boolean enabled() {
-		return LmdbRuntimeProperties.getBoolean(ENABLED_PROPERTY);
+		return LmdbRuntimeProperties.active().nativeAccumulateJoinEnabled();
 	}
 
 	static void resetMetrics() {

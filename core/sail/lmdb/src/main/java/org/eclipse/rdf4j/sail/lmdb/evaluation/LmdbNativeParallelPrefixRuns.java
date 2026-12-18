@@ -86,7 +86,7 @@ final class LmdbNativeParallelPrefixRuns {
 				return null;
 			}
 		}
-		long threshold = LmdbRuntimeProperties.getLong(PARALLEL_MIN_ESTIMATE_PROPERTY, DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 		if (threshold > 0 && !(Double.isFinite(it.prefixPattern.staticEstimate)
 				&& it.prefixPattern.staticEstimate >= threshold)) {
 			return null;

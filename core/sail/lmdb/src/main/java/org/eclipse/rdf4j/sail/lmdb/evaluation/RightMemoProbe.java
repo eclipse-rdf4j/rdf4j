@@ -71,7 +71,7 @@ final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 
 	static RightMemoProbe tryCreate(SlotPlan right, long leftProducedMask, long readMask, RowState row,
 			long entryBoundMask, double expectedProbes, double perProbeRows, double sweepEstimate) {
-		if (!Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(LEFTJOIN_MEMO_ENABLED, "true"))) {
+		if (!row.properties().leftJoinMemoEnabled()) {
 			return null;
 		}
 		if (readMask < 0L || (readMask & leftProducedMask) == 0L) {
@@ -118,7 +118,7 @@ final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 	}
 
 	static boolean sweepEnabled() {
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(LEFTJOIN_SWEEP_ENABLED, "false"));
+		return LmdbRuntimeProperties.active().leftJoinSweepEnabled();
 	}
 
 	/**
@@ -137,7 +137,7 @@ final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 	}
 
 	static long sweepMaxRows() {
-		return LmdbRuntimeProperties.getLong(LEFTJOIN_SWEEP_MAX_ROWS, 1_000_000L);
+		return LmdbRuntimeProperties.active().leftJoinSweepMaxRows();
 	}
 
 	/**

@@ -427,8 +427,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			if (!bindings.isEmpty() || owner.evaluationId() != evaluationId) {
 				return decline("lexical evaluation scope changed");
 			}
-			if (!Boolean.parseBoolean(
-					LmdbRuntimeProperties.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true"))) {
+			if (!LmdbRuntimeProperties.active().adjacencyScanAggregatesEnabled()) {
 				return decline("adjacency scan aggregation disabled");
 			}
 			if (quote.unavailable != null) {
@@ -523,9 +522,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		String forced = strategy.forcedExecutionStrategyName();
 		boolean forcedElsewhere = forced != null && !LmdbNativeForceableStrategies.forces(forced, PATH);
 		if (group.getGroupElements().isEmpty() || forcedElsewhere
-				|| !Boolean.parseBoolean(
-						LmdbRuntimeProperties.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled",
-								"true"))) {
+				|| !LmdbRuntimeProperties.active().adjacencyScanAggregatesEnabled()) {
 			return null;
 		}
 		Map<String, ValueExpr> aliases = new HashMap<>();
@@ -714,9 +711,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			owner.check();
 		}
 		if (!bindings.isEmpty()
-				|| !Boolean.parseBoolean(
-						LmdbRuntimeProperties.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled",
-								"true"))) {
+				|| !LmdbRuntimeProperties.active().adjacencyScanAggregatesEnabled()) {
 			return NativeExecutionContextCarrier.forEvaluation(fallback().evaluate(bindings), source);
 		}
 		SyntheticValueSource evaluation = SyntheticValueSource.forInvocation(source, bindings);

@@ -889,10 +889,10 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 		}
 
 		static Budget configured(LmdbQueryMemoryManager.QueryLedger ledger) {
-			String property = LmdbRuntimeProperties.getProperty(MAX_BYTES_PROPERTY);
+			Long property = LmdbRuntimeProperties.active().runtimeValuesMaxBytes();
 			long defaultLimit = ledger == null ? LmdbQueryMemoryManager.process().perQueryMaxBytes()
 					: ledger.maxBytes();
-			return new Budget(property == null ? defaultLimit : Long.parseLong(property), ledger);
+			return new Budget(property == null ? defaultLimit : property, ledger);
 		}
 
 		synchronized void reserve(long amount) {

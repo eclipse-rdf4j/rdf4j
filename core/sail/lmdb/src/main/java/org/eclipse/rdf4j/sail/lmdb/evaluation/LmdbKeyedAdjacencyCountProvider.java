@@ -78,8 +78,7 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 	}
 
 	static boolean enabled() {
-		String configured = LmdbRuntimeProperties.getProperty(ADJACENCY_ENABLED_PROPERTY);
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().keyedSubqueryJoinAdjacencyEnabled();
 	}
 
 	/**

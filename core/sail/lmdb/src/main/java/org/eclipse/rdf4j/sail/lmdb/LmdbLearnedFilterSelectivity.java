@@ -72,7 +72,7 @@ final class LmdbLearnedFilterSelectivity {
 	private final Map<PatternKey, Outcome> byPattern = new ConcurrentHashMap<>();
 
 	static boolean enabled() {
-		return !"false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY));
+		return LmdbRuntimeProperties.active().learnedFilterSelectivityEnabled();
 	}
 
 	/** Rows a filter saw, split by whether they survived it. */

@@ -132,7 +132,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	/** Sampled at hook construction, matching the runtime-properties allowlist discipline. */
 	static boolean fragmentsEnabled() {
-		return !"false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.fragments.enabled"));
+		return LmdbRuntimeProperties.active().fragmentsEnabled();
 	}
 
 	LmdbNativeKernelHooks(RowState liveRow, LmdbNativeKernelBindings bindings) {

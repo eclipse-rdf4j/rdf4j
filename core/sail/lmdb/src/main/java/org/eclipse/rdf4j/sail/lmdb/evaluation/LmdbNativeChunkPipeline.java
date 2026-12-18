@@ -43,14 +43,14 @@ import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 final class LmdbNativeChunkPipeline {
 
 	static boolean enabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.chunkPipeline.enabled"));
+		return LmdbRuntimeProperties.active().chunkPipelineEnabled();
 	}
 
 	static final String EXTERNAL_ROOT_CANDIDATE_PROPERTY = "rdf4j.lmdb.chunkPipeline.externalRoot.experimental";
 
 	/** Default-on external-root worker batching; literal {@code false} retains the rollout kill switch. */
 	static boolean externalRootCandidateEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty(EXTERNAL_ROOT_CANDIDATE_PROPERTY));
+		return LmdbRuntimeProperties.active().chunkPipelineExternalRootExperimental();
 	}
 
 	/** Test observability: incremented when a factorized evaluation runs its prefix on the chunk pipeline. */
@@ -67,7 +67,7 @@ final class LmdbNativeChunkPipeline {
 
 	/** Merge/zig-zag probing of order-aligned stages: one forward range walk instead of a cursor per probe key. */
 	static boolean mergeEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.chunkPipeline.merge.enabled"));
+		return LmdbRuntimeProperties.active().chunkPipelineMergeEnabled();
 	}
 
 	/** Test observability: probe stages that opened an order-aligned merge walk. */
@@ -79,7 +79,7 @@ final class LmdbNativeChunkPipeline {
 
 	/** Sideways information passing: a probe stage's hash-build key set prunes the root scan as a semi-join mask. */
 	static boolean sipEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty(SIP_PROPERTY));
+		return LmdbRuntimeProperties.active().chunkPipelineSipEnabled();
 	}
 
 	static final String SIP_PROPERTY = "rdf4j.lmdb.chunkPipeline.sip.enabled";
@@ -87,7 +87,7 @@ final class LmdbNativeChunkPipeline {
 	static final String ADJACENCY_SIP_MASK_PROPERTY = "rdf4j.lmdb.sip.adjacencyMasks.enabled";
 
 	static boolean adjacencySipMasksEnabled() {
-		return !"false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(ADJACENCY_SIP_MASK_PROPERTY));
+		return LmdbRuntimeProperties.active().sipAdjacencyMasksEnabled();
 	}
 
 	/** Test observability: semi-join masks published to the root scan by completed hash builds. */

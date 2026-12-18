@@ -163,7 +163,7 @@ final class LmdbPagedCsfConsolidator {
 				// to retire old sources without periodically re-encoding the entire suffix.
 				var previous = oldBase.arenaCatalog();
 				boolean preserveSources = Boolean.parseBoolean(
-						LmdbRuntimeProperties.getProperty("rdf4j.lmdb.directAdjacency.retainFoldSources", "true"))
+						System.getProperty("rdf4j.lmdb.directAdjacency.retainFoldSources", "true"))
 						&& previous.hasSourceCapacityFor(4);
 				if (!preserveSources) {
 					catalog = previous.freshBaseWithCsf(newCsf);

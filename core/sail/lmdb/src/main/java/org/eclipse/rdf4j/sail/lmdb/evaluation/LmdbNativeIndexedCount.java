@@ -46,7 +46,7 @@ final class LmdbNativeIndexedCount {
 	static final String ENABLED_PROPERTY = "rdf4j.lmdb.indexedCount.enabled";
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().indexedCountEnabled();
 	}
 
 	static LmdbNativeIndexedCount tryCreate(SlotPlan arg, int[] groups, AggregateSpec[] aggregates) {

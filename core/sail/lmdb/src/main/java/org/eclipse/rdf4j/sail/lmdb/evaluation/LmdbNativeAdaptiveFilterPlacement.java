@@ -161,7 +161,7 @@ final class LmdbNativeAdaptiveFilterPlacement {
 
 	private static int selectTargetIndex(TupleExpr telemetryExpr, boolean orderedExecution, long offset, long limit,
 			MultiJoinPlan plan, RowState row, boolean factorizedOrder, boolean reportDecline) {
-		if (!Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"))) {
+		if (!LmdbRuntimeProperties.active().adaptiveFilterPlacementEnabled()) {
 			return -1;
 		}
 		if (plan.children.length < 2) {
@@ -221,7 +221,7 @@ final class LmdbNativeAdaptiveFilterPlacement {
 	/** Creates one non-owning adaptive controller reused by every ordinary suffix opened by a factorized cursor. */
 	static AdaptiveFilterSession tryCreateSuffixSession(TupleExpr telemetryExpr, MultiJoinPlan plan,
 			MultiJoinPlan.OrderedPlan ordered, int fromInclusive, RowState row) {
-		if (!Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"))
+		if (!LmdbRuntimeProperties.active().adaptiveFilterPlacementEnabled()
 				|| ordered.order.length - fromInclusive < 2 || containsOrderedScan(plan)) {
 			return null;
 		}

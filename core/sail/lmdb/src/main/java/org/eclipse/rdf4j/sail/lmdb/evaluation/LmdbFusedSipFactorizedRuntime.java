@@ -36,7 +36,7 @@ final class LmdbFusedSipFactorizedRuntime {
 	private static final int MAX_DOMAIN_ID = 1 << 20;
 
 	private static long configuredMaxBytes() {
-		return LmdbRuntimeProperties.getLong("rdf4j.lmdb.native.fused.maxBytes", Long.MAX_VALUE);
+		return LmdbRuntimeProperties.active().nativeFusedMaxBytes();
 	}
 
 	private static final ThreadLocal<Session> CURRENT = new ThreadLocal<>();

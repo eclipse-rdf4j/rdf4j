@@ -682,8 +682,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 	private List<BindingSet> tryParallelSidewaysTypeMorselAdjacencyScan(LongHashSet acceptedPredicates,
 			long[] predicateCatalog, long acceptedRoots, boolean reverse,
 			LmdbAdjacencyOptimizationTelemetry optimization) throws IOException {
-		long threshold = LmdbRuntimeProperties.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-				LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 		if (threshold > 0L && acceptedRoots < threshold) {
 			return null;
 		}
@@ -1219,8 +1218,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 	private List<BindingSet> tryParallelPageMorselAdjacencyScan(NativeLmdbQuerySource.NativeProbe probe,
 			LongHashSet acceptedPredicates, long[] predicateCatalog, long acceptedRoots,
 			LmdbAdjacencyOptimizationTelemetry optimization) throws IOException {
-		long threshold = LmdbRuntimeProperties.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-				LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 		if (threshold > 0L && acceptedRoots < threshold) {
 			return null;
 		}
@@ -1530,8 +1528,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 	private List<BindingSet> tryParallelPlaneMorselAdjacencyScan(LongHashSet acceptedPredicates,
 			long[] predicateCatalog, long[] planeRootCounts, long acceptedRoots,
 			LmdbAdjacencyOptimizationTelemetry optimization) throws IOException {
-		long threshold = LmdbRuntimeProperties.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-				LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 		if (threshold > 0L && acceptedRoots < threshold) {
 			return null;
 		}
@@ -4336,8 +4333,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 
 	/** Parallel co-scan with subject-aligned boundaries, or null to fall back to the sequential scan. */
 	private Map<GroupKey, long[]> tryParallelScan(LongHashSet acceptedPredicates) throws IOException {
-		long threshold = LmdbRuntimeProperties.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-				LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 		if (threshold > 0) {
 			double estimate = source.estimate(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN);
 			if (!(Double.isFinite(estimate) && estimate >= threshold)) {

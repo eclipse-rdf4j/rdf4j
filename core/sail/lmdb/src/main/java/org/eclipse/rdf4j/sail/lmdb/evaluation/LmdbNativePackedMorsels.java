@@ -66,11 +66,12 @@ final class LmdbNativePackedMorsels {
 
 	static long morselRows() {
 		return Math.max(1L,
-				LmdbRuntimeProperties.getLong(ROWS_PROPERTY, LmdbNativePackedFtree.parallelMinRootsPerPartition()));
+				LmdbRuntimeProperties.active()
+						.packedFtreeParallelMorselRows(LmdbNativePackedFtree.parallelMinRootsPerPartition()));
 	}
 
 	static int outputPageRows() {
-		return Math.max(1, Math.min(4096, LmdbRuntimeProperties.getInteger(OUTPUT_ROWS_PROPERTY, 256)));
+		return Math.max(1, Math.min(4096, LmdbRuntimeProperties.active().packedFtreeParallelOutputRows()));
 	}
 
 	static boolean eligible(SlotPlan plan, RowState row) {
@@ -105,7 +106,7 @@ final class LmdbNativePackedMorsels {
 	}
 
 	private static int queuePagesPerWorker() {
-		return Math.max(1, Math.min(16, LmdbRuntimeProperties.getInteger(QUEUE_PAGES_PROPERTY, 2)));
+		return Math.max(1, Math.min(16, LmdbRuntimeProperties.active().packedFtreeParallelQueuePagesPerWorker()));
 	}
 
 	private static long countPageBytes(int groups, int aggregates, int rows) {
@@ -821,7 +822,7 @@ final class LmdbNativePackedMorsels {
 							&& !spec.distinct);
 			exchange = bounded ? new NativeReducerExchange(groups, specs) : null;
 			membership = AggregateDistinctChannels.allHash(specs);
-			marginal = !"false".equals(LmdbRuntimeProperties.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY))
+			marginal = LmdbRuntimeProperties.active().janinoFactorMarginals()
 					&& Arrays.stream(specs).allMatch(spec -> spec.reducer.supportsMarginal());
 			needsWeight = new boolean[specs.length];
 			if (marginal) {

@@ -495,10 +495,7 @@ final class NativeExecutionContext implements AutoCloseable {
 		this.termOwner = this;
 		this.queryExecutionPolicy = policy;
 		this.properties = LmdbRuntimeProperties.forEvaluation();
-		try (var ignored = properties.activateNative()) {
-			this.valueResolutionCacheEnabled = !"false".equalsIgnoreCase(
-					LmdbRuntimeProperties.getProperty(NativeValueResolver.PROPERTY));
-		}
+		this.valueResolutionCacheEnabled = properties.computedValueResolutionCacheEnabled();
 		this.memoryOnlyRuntimeValues = memoryOnlyRuntimeValues;
 		this.runtimeValueLedger = runtimeValueLedger;
 	}

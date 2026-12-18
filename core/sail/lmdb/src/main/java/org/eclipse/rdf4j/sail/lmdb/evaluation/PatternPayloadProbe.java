@@ -37,7 +37,7 @@ final class PatternPayloadProbe {
 	final NativeBooleanFilter filter;
 	final Term[] terms;
 	final int[] varyingIdx;
-	private final int minProbes = LmdbRuntimeProperties.getInteger(LEFTJOIN_HASH_MIN_PROBES, 1024);
+	private final int minProbes = LmdbRuntimeProperties.active().leftJoinHashMinProbes();
 	final boolean rejectNullContext;
 	final long[] batch = new long[FILL_ROWS * 4];
 
@@ -75,7 +75,7 @@ final class PatternPayloadProbe {
 	}
 
 	static PatternPayloadProbe tryCreate(SlotPlan right) {
-		if (!Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(LEFTJOIN_HASH_ENABLED, "true"))) {
+		if (!LmdbRuntimeProperties.active().leftJoinHashEnabled()) {
 			return null;
 		}
 		PatternPlan pattern;
@@ -173,8 +173,8 @@ final class PatternPayloadProbe {
 		KeyedMatches store = new KeyedMatches(1,
 				(int) Math.min(Math.max(16L, normalizedEstimate(pattern.staticEstimate)), 1L << 20));
 		store.initRows(payloadCount);
-		long maxRows = LmdbRuntimeProperties.getLong(LEFTJOIN_HASH_MAX_ROWS, 1_000_000L);
-		long maxKeys = LmdbRuntimeProperties.getLong(MEMBERSHIP_MAX_SIZE, 4_000_000L);
+		long maxRows = row.properties().leftJoinHashMaxRows();
+		long maxKeys = row.properties().membershipMaxSize();
 		try (PatternCursor cursor = pattern.openRawUnbinding(row, 1L << terms[keyIdx].slot, probe(row))) {
 			int rows;
 			while ((rows = cursor.fill(batch, FILL_ROWS)) > 0) {

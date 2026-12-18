@@ -103,7 +103,7 @@ final class LmdbNativePackedAlgebraAggregate {
 		AggregateSpec[] effective = ordered ? aggregates
 				: LmdbNativeFactorAlgebra.normalizeWeightedCounts(plan, aggregates);
 		if (!ordered && row.exactValuesMetrics == null
-				&& !"false".equals(LmdbRuntimeProperties.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY))
+				&& LmdbRuntimeProperties.active().janinoFactorMarginals()
 				&& Arrays.stream(effective).allMatch(spec -> spec.reducer.supportsMarginal()))
 			return collectMarginals(plan, row, groupSlots, effective, owner);
 		long demanded = 0L;

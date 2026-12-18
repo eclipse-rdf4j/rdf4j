@@ -64,11 +64,11 @@ final class NativeBatch {
 	}
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().nativeBatchEnabled();
 	}
 
 	static int configuredRows() {
-		int configured = LmdbRuntimeProperties.getInteger(ROWS_PROPERTY, DEFAULT_ROWS);
+		int configured = LmdbRuntimeProperties.active().nativeBatchRows();
 		return Math.max(1, Math.min(MAX_ROWS, configured));
 	}
 

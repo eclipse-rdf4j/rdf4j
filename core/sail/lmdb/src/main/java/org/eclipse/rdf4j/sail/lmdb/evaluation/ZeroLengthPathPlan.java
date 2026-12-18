@@ -130,7 +130,7 @@ final class ZeroLengthPathPlan implements SlotPlan {
 		if (ctxIds != null && ctxIds.length == 0) {
 			return EmptyCursor.INSTANCE;
 		}
-		boolean canonicalNodes = Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(NODE_IDS_ENABLED, "true"))
+		boolean canonicalNodes = LmdbRuntimeProperties.active().nativeZeroLengthNodeIdsEnabled()
 				&& canonicalStoredNodes(row.source);
 		if (canonicalNodes && ctxIds == null && !row.encounterOrderRequired) {
 			RowCursor domains = ZeroLengthNodeDomainCursor.tryOpen(row, this);

@@ -1161,7 +1161,7 @@ final class LmdbNativePlanExecutionProfile {
 			}
 			return !(generic.descriptor.repeatable()
 					&& "REEVALUATE_PER_INPUT"
-							.equals(LmdbRuntimeProperties.getProperty(GenericEvalPlan.FORCE_REUSE_MODE)));
+							.equals(LmdbRuntimeProperties.active().islandsForceReuseMode()));
 		}
 		if (plan instanceof NativeGraphPlan graph) {
 			return graph.publishesReplay() && (graph.frameInputMask() & mask & ~row.boundMask()) == 0L;

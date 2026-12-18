@@ -1299,15 +1299,8 @@ final class NativeSpillSort implements AutoCloseable {
 	}
 
 	static long configuredMaxBytes() {
-		String configured = LmdbRuntimeProperties.getProperty(MAX_BYTES_PROPERTY);
-		if (configured == null) {
-			return Long.MAX_VALUE;
-		}
-		try {
-			return Math.max(16L, Long.parseLong(configured));
-		} catch (NumberFormatException e) {
-			return Long.MAX_VALUE;
-		}
+		Long bytes = LmdbRuntimeProperties.active().nativeSortMaxBytes();
+		return bytes == null ? Long.MAX_VALUE : Math.max(16L, bytes);
 	}
 }
 

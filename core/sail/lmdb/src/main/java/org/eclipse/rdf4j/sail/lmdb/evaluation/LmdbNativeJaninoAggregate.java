@@ -66,7 +66,7 @@ final class LmdbNativeJaninoAggregate {
 			return null;
 		}
 		lastDeclineReason = reason;
-		if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[janino-aggregate] decline: " + reason);
 		}
 		return null;
@@ -75,7 +75,7 @@ final class LmdbNativeJaninoAggregate {
 	/** Builds a recognized, costed proposal without touching the store or scheduling compilation. */
 	static LmdbNativeStrategyProposal<List<BindingSet>> propose(MultiJoinPlan multiJoin, RowState row,
 			int[] groupSlots, AggregateSpec[] aggregates, NativeGroupIteration emitter, TupleExpr explainTarget) {
-		if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[janino-aggregate] propose: children=" + multiJoin.children.length
 					+ " groupSlots=" + groupSlots.length + " aggregates=" + aggregates.length);
 		}

@@ -20,6 +20,7 @@ import java.time.LocalDate;
 import java.time.temporal.IsoFields;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Value;
@@ -277,17 +278,17 @@ final class LmdbNativeFunctionLibrary {
 	static final String NOW_URI = new Now().getURI();
 
 	static final String MASTER_PROPERTY = "rdf4j.lmdb.nativeFunctions.enabled";
-	private static final String EXTENSIONS_PROPERTY = "rdf4j.lmdb.nativeFunctions.extensions.enabled";
-	private static final String STRINGS_PROPERTY = "rdf4j.lmdb.nativeFunctions.strings.enabled";
-	private static final String DATE_PARTS_PROPERTY = "rdf4j.lmdb.nativeFunctions.dateParts.enabled";
-	private static final String CASTS_PROPERTY = "rdf4j.lmdb.nativeFunctions.casts.enabled";
-	private static final String HASHES_PROPERTY = "rdf4j.lmdb.nativeFunctions.hashes.enabled";
-	private static final String RDF_TERM_PROPERTY = "rdf4j.lmdb.nativeFunctions.rdfTerm.enabled";
+	private static final Predicate<LmdbRuntimeProperties> EXTENSIONS_PROPERTY = LmdbRuntimeProperties::nativeFunctionsExtensionsEnabled;
+	private static final Predicate<LmdbRuntimeProperties> STRINGS_PROPERTY = LmdbRuntimeProperties::nativeFunctionsStringsEnabled;
+	private static final Predicate<LmdbRuntimeProperties> DATE_PARTS_PROPERTY = LmdbRuntimeProperties::nativeFunctionsDatePartsEnabled;
+	private static final Predicate<LmdbRuntimeProperties> CASTS_PROPERTY = LmdbRuntimeProperties::nativeFunctionsCastsEnabled;
+	private static final Predicate<LmdbRuntimeProperties> HASHES_PROPERTY = LmdbRuntimeProperties::nativeFunctionsHashesEnabled;
+	private static final Predicate<LmdbRuntimeProperties> RDF_TERM_PROPERTY = LmdbRuntimeProperties::nativeFunctionsRdfTermEnabled;
 	static final String DATE_INLINE_FAST_PATH_PROPERTY = "rdf4j.lmdb.datePart.inlineFastPath.enabled";
-	private static final String TRIPLE_TERMS_PROPERTY = LmdbRuntimeProperties.TRIPLE_TERMS;
+	private static final Predicate<LmdbRuntimeProperties> TRIPLE_TERMS_PROPERTY = LmdbRuntimeProperties::tripleTermsEnabled;
 
 	/** Family kill switch each entry belongs to; {@code null} = always-on core entries (the pre-plan ten). */
-	private static final Map<String, String> FAMILY = new HashMap<>();
+	private static final Map<String, Predicate<LmdbRuntimeProperties>> FAMILY = new HashMap<>();
 
 	static {
 		// numeric-channel functions: semantics live in LmdbNativeScalarExpressionCompiler's numeric channel
@@ -647,14 +648,14 @@ final class LmdbNativeFunctionLibrary {
 	}
 
 	private static void registerDelegating(Function function, int minArity, int maxArity, EffectClass effect,
-			boolean guaranteedInlineResult, boolean comparableResult, String familyProperty,
+			boolean guaranteedInlineResult, boolean comparableResult, Predicate<LmdbRuntimeProperties> familyProperty,
 			InlineFastPath inlineFastPath) {
 		register(function, minArity, maxArity, effect, guaranteedInlineResult, comparableResult, false,
 				delegating(function), inlineFastPath, familyProperty);
 	}
 
 	private static void registerCalendar(Function function, boolean guaranteedInlineResult, boolean comparableResult,
-			String familyProperty, PackedCalendarFunction packed) {
+			Predicate<LmdbRuntimeProperties> familyProperty, PackedCalendarFunction packed) {
 		FunctionEvaluator lexical = delegating(function);
 		FunctionEvaluator evaluator = args -> {
 			LmdbNativeValueCodec.DecodedValue original = args[0];
@@ -675,7 +676,8 @@ final class LmdbNativeFunctionLibrary {
 
 	private static void register(Function function, int minArity, int maxArity, EffectClass effect,
 			boolean guaranteedInlineResult, boolean comparableResult, boolean needsEvaluationScope,
-			FunctionEvaluator evaluator, InlineFastPath inlineFastPath, String familyProperty) {
+			FunctionEvaluator evaluator, InlineFastPath inlineFastPath,
+			Predicate<LmdbRuntimeProperties> familyProperty) {
 		String uri = function.getURI();
 		ENTRIES.put(uri,
 				new Entry(uri, function.getClass(), minArity, maxArity, effect, guaranteedInlineResult,
@@ -699,10 +701,10 @@ final class LmdbNativeFunctionLibrary {
 		if (entry == null) {
 			return null;
 		}
-		String family = FAMILY.get(uri);
+		Predicate<LmdbRuntimeProperties> family = FAMILY.get(uri);
 		if (family != null) {
-			if ("false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(MASTER_PROPERTY))
-					|| "false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(family))) {
+			var settings = LmdbRuntimeProperties.active();
+			if (!settings.nativeFunctionsEnabled() || !family.test(settings)) {
 				return null;
 			}
 		}
@@ -723,7 +725,7 @@ final class LmdbNativeFunctionLibrary {
 
 	/** Whether calendar functions can evaluate packed fields directly (default on). */
 	static boolean inlineFastPathEnabled() {
-		return !"false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(DATE_INLINE_FAST_PATH_PROPERTY));
+		return LmdbRuntimeProperties.active().datePartInlineFastPathEnabled();
 	}
 
 	/** True when the literal-typed decoded value is a "simple literal" (xsd:string, no language tag). */

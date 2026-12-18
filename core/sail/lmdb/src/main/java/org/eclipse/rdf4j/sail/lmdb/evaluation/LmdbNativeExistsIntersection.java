@@ -335,7 +335,7 @@ final class LmdbNativeExistsIntersection {
 		if (rootDomainsEligible(outerSubj, outerPred, outerObj, outerContext)) {
 			adjacency = adjacencyAvailable(source);
 		}
-		long threshold = LmdbRuntimeProperties.getLong(PARALLEL_MIN_ESTIMATE_PROPERTY, DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().existsIntersectionParallelMinEstimate();
 		if (threshold > 0
 				&& !(Double.isFinite(outerPattern.staticEstimate) && outerPattern.staticEstimate >= threshold)) {
 			return null;

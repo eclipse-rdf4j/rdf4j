@@ -921,7 +921,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	private static void debugRowRootDecline(String reason, TupleExpr node) {
-		if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[native-row-root] decline: " + reason + " node="
 					+ (node == null ? "null" : node.getClass().getSimpleName()));
 		}
@@ -1920,14 +1920,13 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		boolean usesGraphFrame = GraphFrameMapping.forSubqueries(right, left).length > 0
 				|| GraphFrameMapping.forSubqueries(left, right).length > 0;
 		return keyedSubqueryJoinShape(join, left, right, usesGraphFrame,
-				LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.nativeQueryEngine.forceInteriorIslands")) != null;
+				LmdbRuntimeProperties.active().nativeQueryEngineForceInteriorIslands()) != null;
 	}
 
 	private static KeyedSubqueryJoinShape keyedSubqueryJoinShape(Join join, TupleExpr left, TupleExpr right,
 			boolean usesGraphFrame, boolean forceIslands) {
 		if (usesGraphFrame || forceIslands || join.isMergeJoin()
-				|| "false"
-						.equalsIgnoreCase(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.keyedSubqueryJoin.enabled"))) {
+				|| !LmdbRuntimeProperties.active().keyedSubqueryJoinEnabled()) {
 			return null;
 		}
 		String leftKey = LmdbSubqueryKeyShapes.oneRowPerKeyVariable(left);

@@ -936,7 +936,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 	static final String TRACE_PROPERTY = "rdf4j.lmdb.nativeDecisions.trace";
 
 	private static void observe(LmdbNativeDecisionRecord record, String label) {
-		if (LmdbRuntimeProperties.getBoolean(TRACE_PROPERTY)) {
+		if (LmdbRuntimeProperties.active().nativeDecisionsTrace()) {
 			System.err.println(record.describe(label));
 		}
 		java.util.function.BiConsumer<LmdbNativeDecisionRecord, String> listener = observer;

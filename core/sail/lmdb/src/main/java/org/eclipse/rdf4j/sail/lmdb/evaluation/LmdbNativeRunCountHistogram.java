@@ -330,8 +330,7 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 					throw new QueryEvaluationException(e);
 				}
 			}
-			long threshold = LmdbRuntimeProperties.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-					LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
+			long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 			if (threshold > 0) {
 				double estimate = source.estimate(subj, pred, obj, LmdbNativeAggregateCompiler.UNKNOWN);
 				if (!(Double.isFinite(estimate) && estimate >= threshold)) {

@@ -36,7 +36,7 @@ final class FactorizedTail {
 	static final AtomicLong MEMO_BYPASSES = new AtomicLong();
 
 	static boolean enabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factorizedTail.enabled"));
+		return LmdbRuntimeProperties.active().factorizedTailEnabled();
 	}
 
 	static final int FILL_ROWS = 64;

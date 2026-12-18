@@ -100,7 +100,7 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 	 */
 	public static Budget budgetFor(KernelContext context, KernelRuntime.MemoryAccount memory) {
 		if (memory == null || context.groupMemoryLedger() == null
-				|| !Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"))) {
+				|| !LmdbRuntimeProperties.active().irKernelOptionalReplayEnabled()) {
 			return null;
 		}
 		return new Budget(memory);

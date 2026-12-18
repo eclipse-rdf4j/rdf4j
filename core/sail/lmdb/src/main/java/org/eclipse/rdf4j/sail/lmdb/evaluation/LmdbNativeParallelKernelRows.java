@@ -90,7 +90,7 @@ final class LmdbNativeParallelKernelRows {
 	}
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().irKernelParallelEnabled();
 	}
 
 	/** Number of independent kernel instances for an adjacency root, shared with cost-only DISTINCT merge pricing. */
@@ -574,7 +574,7 @@ final class LmdbNativeParallelKernelRows {
 
 	private static KeyWindows rowDonation(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency,
 			Queue<long[]> windows, RowState row, Emit emit, int workers, NativeParallelRank ranking) {
-		int keys = LmdbRuntimeProperties.getInteger(DONATION_WINDOW_KEYS, 0);
+		int keys = LmdbRuntimeProperties.active().nativeParallelDonationWindowKeys();
 		if (keys <= 0 || rootAdjacency < 0 || windows == null || ranking != null
 				|| emit.distinct || emit.mods.orderKeys != null || emit.mods.offset != 0L || emit.mods.limit >= 0L
 				|| row.encounterOrderRequired || row.remainingDemand().bounded() || lowered.bindings.needsHooks()
@@ -1467,7 +1467,7 @@ final class LmdbNativeParallelKernelRows {
 	private static RowCursor debugDecline(TupleExpr explainTarget, String reason) {
 		LmdbNativeAttemptMetrics.recordDecline(explainTarget,
 				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL, reason);
-		if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[ir-kernel-parallel] decline: " + reason);
 		}
 		return null;

@@ -300,8 +300,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	public synchronized boolean isNativeQueryEngineEnabled() {
 		boolean nativeFactory = explicitEvalStratFactory == null ? nativeEvaluationEnabled
 				: explicitEvalStratFactory instanceof LmdbNativeEvaluationStrategyFactory;
-		return nativeFactory && Boolean.parseBoolean(
-				System.getProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true"));
+		return nativeFactory && LmdbRuntimeProperties.liveNativeQueryEngineEnabled();
 	}
 
 	/** Returns the configured asyncValueCleanup setting. */

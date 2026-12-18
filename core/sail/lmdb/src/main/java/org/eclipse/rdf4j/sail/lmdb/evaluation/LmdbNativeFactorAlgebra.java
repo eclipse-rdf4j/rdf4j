@@ -44,7 +44,7 @@ final class LmdbNativeFactorAlgebra {
 
 	static boolean enabled() {
 		return LmdbNativePackedFtree.enabled() && LmdbNativeFactorRows.enabled()
-				&& !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.packedFtree.algebra.enabled"));
+				&& LmdbRuntimeProperties.active().packedFtreeAlgebraEnabled();
 	}
 
 	/** Structural admission only: never opens storage, evaluates an expression or changes the entry row. */

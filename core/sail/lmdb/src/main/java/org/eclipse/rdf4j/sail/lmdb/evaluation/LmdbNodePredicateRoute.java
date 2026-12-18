@@ -90,16 +90,16 @@ final class LmdbNodePredicateRoute implements AutoCloseable {
 
 	static LmdbNodePredicateRoute tryBuild(NativeLmdbQuerySource.NodePredicates predicates, long[] sortedRoots,
 			int rootCount, int globalPredicateCount) {
-		long maximumBytes = LmdbRuntimeProperties.getLong(MAX_BYTES_PROPERTY, DEFAULT_MAXIMUM_BYTES);
-		double minimumSavings = doubleProperty(MINIMUM_SAVINGS_PROPERTY, DEFAULT_MINIMUM_SAVINGS);
+		long maximumBytes = LmdbRuntimeProperties.active().nodePredicateRouteMaxBytes();
+		double minimumSavings = LmdbRuntimeProperties.active().nodePredicateRouteMinimumSavings();
 		return tryBuild(predicates, sortedRoots, rootCount, globalPredicateCount, maximumBytes, minimumSavings,
 				new NativeCancellationToken());
 	}
 
 	static LmdbNodePredicateRoute tryBuild(NativeLmdbQuerySource.NodePredicates predicates, long[] sortedRoots,
 			int rootCount, int globalPredicateCount, NativeCancellationToken cancellation) {
-		long maximumBytes = LmdbRuntimeProperties.getLong(MAX_BYTES_PROPERTY, DEFAULT_MAXIMUM_BYTES);
-		double minimumSavings = doubleProperty(MINIMUM_SAVINGS_PROPERTY, DEFAULT_MINIMUM_SAVINGS);
+		long maximumBytes = LmdbRuntimeProperties.active().nodePredicateRouteMaxBytes();
+		double minimumSavings = LmdbRuntimeProperties.active().nodePredicateRouteMinimumSavings();
 		return tryBuild(predicates, sortedRoots, rootCount, globalPredicateCount, maximumBytes, minimumSavings,
 				cancellation);
 	}
@@ -437,18 +437,6 @@ final class LmdbNodePredicateRoute implements AutoCloseable {
 
 	private static long arrayBytes(long length, long width) {
 		return Math.addExact(16L, Math.multiplyExact(length, width)) + 7L & -8L;
-	}
-
-	private static double doubleProperty(String property, double fallback) {
-		String value = LmdbRuntimeProperties.getProperty(property);
-		if (value == null) {
-			return fallback;
-		}
-		try {
-			return Double.parseDouble(value);
-		} catch (NumberFormatException ignored) {
-			return fallback;
-		}
 	}
 
 	int incidenceCount() {

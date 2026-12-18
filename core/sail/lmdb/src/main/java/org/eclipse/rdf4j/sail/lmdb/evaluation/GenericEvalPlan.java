@@ -134,7 +134,7 @@ final class GenericEvalPlan implements SlotPlan {
 			}
 		}
 		boolean correlated = correlated(row);
-		String forced = LmdbRuntimeProperties.getProperty(FORCE_REUSE_MODE);
+		String forced = LmdbRuntimeProperties.active().islandsForceReuseMode();
 		if (!correlated) {
 			// Evaluation-constant input: buffer once per evaluation, replay per open. A forced re-evaluation is
 			// honored only for repeatable subtrees — re-evaluating an uncorrelated volatile per open is illegal
@@ -198,7 +198,7 @@ final class GenericEvalPlan implements SlotPlan {
 		if (!legal) {
 			return false;
 		}
-		return "MEMOIZE_BY_KEY".equals(forced) || !"false".equals(LmdbRuntimeProperties.getProperty(MEMO_FLAG));
+		return "MEMOIZE_BY_KEY".equals(forced) || LmdbRuntimeProperties.active().islandsMemoEnabled();
 	}
 
 	/**

@@ -52,7 +52,7 @@ final class LmdbNativeFactorizedReorder {
 	static final AtomicLong TAIL_REORDERS = new AtomicLong();
 
 	static boolean enabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factorizedReorder.enabled"));
+		return LmdbRuntimeProperties.active().factorizedReorderEnabled();
 	}
 
 	private LmdbNativeFactorizedReorder() {

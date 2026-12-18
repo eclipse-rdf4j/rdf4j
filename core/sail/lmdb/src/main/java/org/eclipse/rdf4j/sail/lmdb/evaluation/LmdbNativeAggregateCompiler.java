@@ -571,7 +571,7 @@ final class LmdbNativeAggregateCompiler {
 
 	/** Native claim for projection-less BGP fragments (the deleted legacy compiler's shapes). */
 	static boolean bareFragmentsEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.bareFragments.enabled"));
+		return LmdbRuntimeProperties.active().bareFragmentsEnabled();
 	}
 
 	private static String physicalPlan(QueryEvaluationStep step) {
@@ -742,7 +742,7 @@ final class LmdbNativeAggregateCompiler {
 			return left < 0L || right < 0L ? -1L : left | right;
 		}
 		if (plan instanceof LeftJoinPlan) {
-			if (!Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(LEFTJOIN_REPLAY_ENABLED, "true"))) {
+			if (!LmdbRuntimeProperties.active().leftJoinReplayEnabled()) {
 				return -1L;
 			}
 			LeftJoinPlan leftJoin = (LeftJoinPlan) plan;

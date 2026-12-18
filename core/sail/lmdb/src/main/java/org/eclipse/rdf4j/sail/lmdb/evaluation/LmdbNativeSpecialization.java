@@ -102,12 +102,12 @@ final class LmdbNativeSpecialization {
 	}
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().nativeSpecializationEnabled();
 	}
 
 	/** Sample at cursor construction. A disabled filter must stay interpreted even at Long.MAX_VALUE rows. */
 	static Long specializationThreshold() {
-		return enabled() ? LmdbRuntimeProperties.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS) : null;
+		return enabled() ? LmdbRuntimeProperties.active().nativeSpecializationThresholdRows() : null;
 	}
 
 	static int applyFilter(NativeBatch batch, RowState row, NativeBooleanFilter filter, long observedRows) {

@@ -92,7 +92,7 @@ final class LmdbNativePackedFtree {
 	static final int RUN_COPY_WINDOW = 4096;
 
 	static boolean borrowedFactorsEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factor.borrowed.enabled"));
+		return LmdbRuntimeProperties.active().borrowedFactorsEnabled();
 	}
 
 	private LmdbNativePackedFtree() {
@@ -125,23 +125,23 @@ final class LmdbNativePackedFtree {
 	}
 
 	static boolean enabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.packedFtree.enabled"));
+		return LmdbRuntimeProperties.active().packedFtreeEnabled();
 	}
 
 	static boolean structuredGroupsEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.packedFtree.structuredGroups.enabled"));
+		return LmdbRuntimeProperties.active().packedFtreeStructuredGroupsEnabled();
 	}
 
 	static boolean bulkRunsEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.packedFtree.bulkRuns.enabled"));
+		return LmdbRuntimeProperties.active().packedFtreeBulkRunsEnabled();
 	}
 
 	static boolean parallelGroupsEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.packedFtree.parallel.enabled"));
+		return LmdbRuntimeProperties.active().packedFtreeParallelEnabled();
 	}
 
 	static long parallelMinRootsPerPartition() {
-		Long configured = LmdbRuntimeProperties.getLong("rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition");
+		Long configured = LmdbRuntimeProperties.active().packedFtreeParallelMinRootsPerPartition();
 		return configured != null && configured > 0L ? configured : 1024L;
 	}
 
@@ -195,7 +195,7 @@ final class LmdbNativePackedFtree {
 
 	static LmdbNativeWork estimateAggregateWork(MultiJoinPlan multiJoin, RowState row, int[] groupSlots,
 			AggregateSpec[] aggregates) {
-		if (!enabled() || multiJoin == null) {
+		if (!row.properties().packedFtreeEnabled() || multiJoin == null) {
 			return LmdbNativeWork.UNKNOWN;
 		}
 		int[] demandedSlots = aggregateDemandedSlots(groupSlots, aggregates);
@@ -215,7 +215,7 @@ final class LmdbNativePackedFtree {
 	 */
 	static LmdbNativeStrategyProposal<NativeUnorderedInput> proposeRows(MultiJoinPlan multiJoin, RowState row,
 			int[] retainedSlots, boolean distinct, TupleExpr explainTarget) {
-		if (!enabled()) {
+		if (!row.properties().packedFtreeEnabled()) {
 			LmdbNativeAttemptMetrics.recordDecline(explainTarget, ROWS_SERIAL, "disabled");
 			return null;
 		}
@@ -482,7 +482,8 @@ final class LmdbNativePackedFtree {
 		double outputRows = LmdbNativeWork.rowsOut(multiJoin, row, row.boundMask());
 		double groups = groupSlots.length == 0 ? 1D : Double.NaN;
 		int[] demanded = aggregateDemandedSlots(groupSlots, aggregates);
-		Plan plan = workerPlan != null ? workerPlan : enabled() ? Planner.plan(multiJoin, row, demanded) : null;
+		Plan plan = workerPlan != null ? workerPlan
+				: row.properties().packedFtreeEnabled() ? Planner.plan(multiJoin, row, demanded) : null;
 		if (plan != null && (plan.variableMask & row.boundMask()) == 0L) {
 			LmdbNativeCostQuote quote = LmdbNativePackedFtreeQuote.quote(plan, row,
 					LmdbNativePackedFtreeQuote.Site.AGGREGATE,
@@ -503,7 +504,8 @@ final class LmdbNativePackedFtree {
 
 	/** Export the existing f-tree's borrowed leaves without collapsing them to scalar weights. */
 	static LmdbNativeFactorCursor openFactors(MultiJoinPlan join, RowState row) throws IOException {
-		if (!enabled() || !borrowedFactorsEnabled() || !LmdbNativeFactorRows.enabled()
+		if (!row.properties().packedFtreeEnabled() || !row.properties().borrowedFactorsEnabled()
+				|| !row.properties().factorTransportEnabled()
 				|| row.encounterOrderRequired || join == null)
 			return null;
 		Plan plan = Planner.plan(join, row, LmdbNativeAggregateCompiler.slotsOf(join.producedMask()));
@@ -549,7 +551,7 @@ final class LmdbNativePackedFtree {
 	 * speculatively a second time. Correlation is specialized to fixed endpoint restrictions before f-tree planning.
 	 */
 	static LmdbNativeFactorCursor openLeaf(MultiJoinPlan input, RowState row) throws IOException {
-		if (!enabled() || row.encounterOrderRequired)
+		if (!row.properties().packedFtreeEnabled() || row.encounterOrderRequired)
 			return null;
 		if (row.source instanceof SyntheticValueSource values) {
 			for (SlotPlan child : input.children) {
@@ -605,8 +607,9 @@ final class LmdbNativePackedFtree {
 	/** Structural admission shared with IR lowering; does not open storage or inspect user values. */
 	static boolean projectionAggregateCandidate(MultiJoinPlan join, RowState row, int[] groups,
 			AggregateSpec[] aggregates) {
-		if (!enabled() || row.encounterOrderRequired || !SlotPlan.encounterOrderReplaySafe(join)
-				|| "false".equals(LmdbRuntimeProperties.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY)))
+		if (!row.properties().packedFtreeEnabled() || row.encounterOrderRequired
+				|| !SlotPlan.encounterOrderReplaySafe(join)
+				|| !row.properties().janinoFactorMarginals())
 			return false;
 		if (groups.length == 0 && aggregates.length == 1
 				&& aggregates[0].kind == AggKind.COUNT && aggregates[0].distinct)
@@ -637,7 +640,7 @@ final class LmdbNativePackedFtree {
 	/** A physical f-tree chunk is shared by every aggregate marginal, in every execution tier. */
 	static NativeFactorProjections openProjections(MultiJoinPlan join, RowState row, int[][] outputs,
 			boolean[] exactWeights) throws IOException {
-		if (!enabled() || row.encounterOrderRequired || join == null
+		if (!row.properties().packedFtreeEnabled() || row.encounterOrderRequired || join == null
 				|| !SlotPlan.encounterOrderReplaySafe(join))
 			return null;
 		if (outputs.length != exactWeights.length || outputs.length == 0)
@@ -680,7 +683,7 @@ final class LmdbNativePackedFtree {
 
 	/** Shared slot/IR projection entry: reuse the production f-tree, not a second join executor. */
 	static FactorizedRowCursor openProjected(MultiJoinPlan join, RowState row, int[] outputSlots) throws IOException {
-		if (!enabled() || !borrowedFactorsEnabled() || join == null)
+		if (!row.properties().packedFtreeEnabled() || !row.properties().borrowedFactorsEnabled() || join == null)
 			return null;
 		long observed = 0L;
 		for (int slot : outputSlots)
@@ -714,7 +717,7 @@ final class LmdbNativePackedFtree {
 	private static List<BindingSet> tryEvaluateAggregate(MultiJoinPlan multiJoin, RowState row, int[] groupSlots,
 			AggregateSpec[] aggregates, NativeGroupIteration owner, TupleExpr explainTarget, boolean allowParallel)
 			throws IOException {
-		if (!enabled() || multiJoin == null) {
+		if (!row.properties().packedFtreeEnabled() || multiJoin == null) {
 			return null;
 		}
 		Plan plan = Planner.plan(multiJoin, row, aggregateDemandedSlots(groupSlots, aggregates));
@@ -852,7 +855,7 @@ final class LmdbNativePackedFtree {
 	static <T> T collectGroupsParallel(MultiJoinPlan multiJoin, Plan plan, Runtime runtime, RowState row,
 			int[] groupSlots, AggregateSpec[] aggregates, boolean strictCompare,
 			Function<HashMap<GroupKey, AggState>, T> finisher) throws IOException {
-		if (!parallelGroupsEnabled() || !LmdbNativeParallelPipelines.enabled()) {
+		if (!row.properties().packedFtreeParallelEnabled() || !row.properties().parallelEnabled()) {
 			return null;
 		}
 		int desired = LmdbNativeParallelPipelines.configuredThreads();
@@ -1076,13 +1079,13 @@ final class LmdbNativePackedFtree {
 	/** Builds the per-group aggregate states; the structured sink serves eligible layouts, enumeration the rest. */
 	static HashMap<GroupKey, AggState> collectGroups(Runtime runtime, Plan plan, RowState row, int[] groupSlots,
 			AggregateSpec[] aggregates, AggContext context) throws IOException {
-		if (structuredGroupsEnabled()) {
+		if (row.properties().packedFtreeStructuredGroupsEnabled()) {
 			StructuredGroupLayout layout = StructuredGroupLayout.analyze(plan, groupSlots, aggregates);
 			if (layout != null) {
 				return collectGroupsStructured(runtime, plan, row, layout, groupSlots, aggregates, context);
 			}
 		}
-		if (!"false".equals(LmdbRuntimeProperties.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY)))
+		if (row.properties().janinoFactorMarginals())
 			return collectMarginalGroups(runtime, plan, row, groupSlots, aggregates, context);
 		HashMap<GroupKey, AggState> groups = new HashMap<>();
 		long demandedMask = localDemandedMask(plan, aggregateDemandedSlots(groupSlots, aggregates));
@@ -2844,7 +2847,7 @@ final class LmdbNativePackedFtree {
 		boolean borrowedInput;
 
 		static ProjectionChunkBuilder open(Runtime runtime) {
-			if (!runtime.borrowEnabled || !Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED, "true")))
+			if (!runtime.borrowEnabled || !runtime.row.properties().packedProjectionBuildEnabled())
 				return null;
 			// Admit a single nonterminal spine. Independent nonterminal siblings require
 			// a nested-product continuation; do not silently enumerate their cross-product here.
@@ -2866,9 +2869,9 @@ final class LmdbNativePackedFtree {
 			}
 			if (chain.size() < 2)
 				return null;
-			if (chain.size() > 2 && !Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(NESTED, "true")))
+			if (chain.size() > 2 && !runtime.row.properties().packedProjectionBuildNestedEnabled())
 				return null;
-			int maximum = LmdbRuntimeProperties.getInteger(MAX_LANES, 2048);
+			int maximum = runtime.row.properties().packedProjectionBuildMaxLanes();
 			if (maximum < 1 || maximum > 65536)
 				throw new IllegalArgumentException("invalid projection lane bound");
 			return new ProjectionChunkBuilder(runtime, chain.toArray(NodePlan[]::new), maximum);
@@ -3669,7 +3672,7 @@ final class LmdbNativePackedFtree {
 				PatternRuntime[] constantPatterns) {
 			this.plan = plan;
 			this.row = row;
-			this.borrowEnabled = borrowedFactorsEnabled();
+			this.borrowEnabled = row.properties().borrowedFactorsEnabled();
 			this.probe = probe;
 			this.entryMark = row.mark();
 			this.roots = roots;
@@ -5536,7 +5539,7 @@ final class LmdbNativePackedFtree {
 			long bytes = 16L + (neighborCapacity + contextCapacity) * Long.BYTES + (contextCapacity > 0L ? 16L : 0L);
 			// Optional buffers must fit without reclaiming other operators' state. On refusal, use scalar reads
 			// for this runtime, with no further admission attempts in parent or morsel processing.
-			memory = bulkRunsEnabled() && neighborCapacity <= Integer.MAX_VALUE
+			memory = row.properties().packedFtreeBulkRunsEnabled() && neighborCapacity <= Integer.MAX_VALUE
 					? row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)
 					: null;
 			try {
@@ -6913,8 +6916,7 @@ final class LmdbNativePackedFtree {
 		final long[] demands;
 		final long unionDemand;
 		static final int PROJECTION_WINDOW = 256;
-		final boolean windowsEnabled = Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(
-				"rdf4j.lmdb.packedProjectionWindows.enabled", "true"));
+		final boolean windowsEnabled = LmdbRuntimeProperties.active().packedProjectionWindowsEnabled();
 		final NodePlan[] windowNodes;
 		final long[] windowPrefixes;
 		NodePlan windowNode;

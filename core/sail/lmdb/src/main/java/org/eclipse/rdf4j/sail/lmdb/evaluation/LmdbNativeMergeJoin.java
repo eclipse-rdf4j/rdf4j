@@ -21,7 +21,6 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
-import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostQuote.ChunkedWork;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
@@ -256,7 +255,7 @@ final class LmdbNativeMergeJoin {
 	 * probed under several order signatures.
 	 */
 	private static Admission admit(MultiJoinPlan plan, RowState row, boolean record) {
-		if (!Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"))) {
+		if (!row.properties().mergeJoinEnabled()) {
 			return rejectAdmission(row, "disabled", record);
 		}
 		if (plan.children.length != 2) {
@@ -294,7 +293,7 @@ final class LmdbNativeMergeJoin {
 			// fixed multi-context scans concatenate or merge per-context ranges: context-major, not key-major
 			return rejectAdmission(row, "multi-context", record);
 		}
-		long minimumRows = LmdbRuntimeProperties.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
+		long minimumRows = row.properties().mergeJoinMinRows();
 		if (left.staticEstimate < minimumRows || right.staticEstimate < minimumRows) {
 			return rejectAdmission(row, "below-min-rows", record);
 		}
@@ -318,7 +317,7 @@ final class LmdbNativeMergeJoin {
 				admission.left.estimateForBoundMask(row.boundMask(), row.source),
 				admission.right.estimateForBoundMask(row.boundMask(), row.source));
 		return new Candidate(admission.keyMask, leftSide.keySeqSlots, leftSide, rightSide,
-				LmdbRuntimeProperties.getInteger(MAX_RUN_ROWS_PROPERTY, DEFAULT_MAX_RUN_ROWS), estCost);
+				row.properties().mergeJoinMaxRunRows(), estCost);
 	}
 
 	/**

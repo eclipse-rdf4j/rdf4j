@@ -32,7 +32,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 	private static final int CAPACITY = 1024;
 	public static final long WORKSPACE_BYTES = 512L + 2L * CAPACITY * Long.BYTES;
 
-	final boolean weightedWords = LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.directAdjacency.weightedWords");
+	final boolean weightedWords = LmdbRuntimeProperties.active().adjacencyWeightedWords();
 	public final long[] keys = new long[CAPACITY];
 	public final long[] counts = new long[CAPACITY];
 	public int index;

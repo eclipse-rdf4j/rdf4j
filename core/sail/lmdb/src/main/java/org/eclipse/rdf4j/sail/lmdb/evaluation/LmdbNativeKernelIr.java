@@ -328,7 +328,7 @@ final class LmdbNativeKernelIr {
 		}
 
 		static AggregateProjections create(List<Node> pipeline, Terminal terminal, Kernel.AggregateStateMode mode) {
-			if ("false".equals(LmdbRuntimeProperties.getProperty(FACTOR_MARGINALS_PROPERTY)) || pipeline.size() != 1
+			if (!LmdbRuntimeProperties.active().janinoFactorMarginals() || pipeline.size() != 1
 					|| !(pipeline.get(0) instanceof PlanRows input) || input instanceof PlanFactors
 					|| !(terminal instanceof Aggregate aggregate) || mode != Kernel.AggregateStateMode.HASHED
 					|| aggregate.outputs.length == 0)
@@ -1040,7 +1040,7 @@ final class LmdbNativeKernelIr {
 	private static FactorCountGuards factorCountGuards(Kernel kernel) {
 		if (factorPlan(kernel) == null || !(kernel.terminal instanceof Aggregate aggregate)
 				|| aggregate.outputs.length == 0 || kernel.telemetryMode != Kernel.TelemetryMode.NONE
-				|| "false".equals(LmdbRuntimeProperties.getProperty(FACTOR_WINDOWS_PROPERTY)))
+				|| !LmdbRuntimeProperties.active().janinoFactorWindows())
 			return null;
 		for (AggregateOutput output : aggregate.outputs)
 			if (output.hookDistinct || (output.kind != AGG_COUNT_STAR && output.kind != AGG_COUNT))
@@ -1221,7 +1221,7 @@ final class LmdbNativeKernelIr {
 				throw new IllegalArgumentException("grouped producer must be the first instruction");
 		// Do not replace a sufficient existing compact projection/count shortcut.
 		if (demanded == null || pipeline.size() == 1
-				|| "false".equals(LmdbRuntimeProperties.getProperty(FACTOR_PLAN_PROPERTY)))
+				|| !LmdbRuntimeProperties.active().janinoFactorPlans())
 			return pipeline;
 		PlanRows plan = (PlanRows) pipeline.get(0);
 		List<Node> result = new ArrayList<>(pipeline);
@@ -3652,7 +3652,7 @@ final class LmdbNativeKernelIr {
 	static final String VECTOR_TAIL_PROPERTY = "rdf4j.lmdb.janinoCodegen.vectorTail";
 
 	static boolean vectorTailEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty(VECTOR_TAIL_PROPERTY));
+		return LmdbRuntimeProperties.active().janinoVectorTail();
 	}
 
 	/**
@@ -3662,7 +3662,7 @@ final class LmdbNativeKernelIr {
 	static final String RESUMABLE_PROPERTY = "rdf4j.lmdb.janinoCodegen.resumable";
 
 	static boolean resumableEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty(RESUMABLE_PROPERTY));
+		return LmdbRuntimeProperties.active().janinoResumable();
 	}
 
 	/**
@@ -3674,7 +3674,7 @@ final class LmdbNativeKernelIr {
 	static final String PROBE_CLOSE_SEEK_PROPERTY = "rdf4j.lmdb.janinoCodegen.probeCloseSeek";
 
 	static boolean probeCloseSeekEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty(PROBE_CLOSE_SEEK_PROPERTY));
+		return LmdbRuntimeProperties.active().janinoProbeCloseSeek();
 	}
 
 	/**
@@ -3690,7 +3690,7 @@ final class LmdbNativeKernelIr {
 	static final String DISTINCT_ROOT_EXISTS_PROPERTY = "rdf4j.lmdb.janinoCodegen.distinctRootExists";
 
 	static boolean distinctRootExistsEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty(DISTINCT_ROOT_EXISTS_PROPERTY));
+		return LmdbRuntimeProperties.active().janinoDistinctRootExists();
 	}
 
 	/**
@@ -3702,7 +3702,7 @@ final class LmdbNativeKernelIr {
 	static final String NODE_PREDICATES_PROPERTY = "rdf4j.lmdb.janinoCodegen.nodePredicates";
 
 	static boolean nodePredicatesEnabled() {
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(NODE_PREDICATES_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoNodePredicates();
 	}
 
 	/**
@@ -3713,7 +3713,7 @@ final class LmdbNativeKernelIr {
 	static final String WILDCARD_PREDICATES_PROPERTY = "rdf4j.lmdb.janinoCodegen.wildcardPredicates";
 
 	static boolean wildcardPredicatesEnabled() {
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(WILDCARD_PREDICATES_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoWildcardPredicates();
 	}
 
 	private static int wildcardView(Node node) {
@@ -4090,7 +4090,7 @@ final class LmdbNativeKernelIr {
 			this.terminal = optimized.terminal;
 			this.boundedOrder = this.terminal.mods.orderKeys != null
 					&& !(this.terminal instanceof TypeMatrixAggregate)
-					&& !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.janinoCodegen.boundedOrder"));
+					&& LmdbRuntimeProperties.active().janinoBoundedOrder();
 			this.requirements = new Requirements();
 			for (Node node : this.pipeline) {
 				node.requirements(requirements);
@@ -4100,13 +4100,12 @@ final class LmdbNativeKernelIr {
 			this.factorCountGuards = factorCountGuards(this);
 			this.countSpecialization = factorCountGuards != null && factorCountGuards.guards.length > 0
 					&& factorCountGuards.guards.length <= 4
-					&& !"false".equals(LmdbRuntimeProperties.getProperty(COUNT_SPECIALIZATION_PROPERTY));
+					&& LmdbRuntimeProperties.active().janinoCountSpecialization();
 			AggregateProperties aggregateProperties = aggregateProperties(this.pipeline, this.terminal);
 			this.aggregateStateMode = aggregateProperties.stateMode;
 			this.aggregateProjections = AggregateProjections.create(this.pipeline, this.terminal,
 					this.aggregateStateMode);
-			this.boundedGroups = !"false"
-					.equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.janinoCodegen.boundedGroups"))
+			this.boundedGroups = LmdbRuntimeProperties.active().janinoBoundedGroups()
 					&& boundedGroupShape(this.terminal, this.aggregateStateMode, this.boundedOrder);
 
 			this.aggregateDistinctModes = aggregateProperties.distinctModes;

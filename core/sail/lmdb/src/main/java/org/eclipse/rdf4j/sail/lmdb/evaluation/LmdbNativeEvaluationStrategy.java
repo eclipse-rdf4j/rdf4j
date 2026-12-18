@@ -313,8 +313,7 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 			FederatedServiceResolver serviceResolver, long iterationCacheSyncTreshold,
 			EvaluationStatistics evaluationStatistics, boolean trackResultSize) {
 		this(tripleSource, dataset, serviceResolver, iterationCacheSyncTreshold, evaluationStatistics, trackResultSize,
-				Boolean.parseBoolean(
-						LmdbRuntimeProperties.getProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true")));
+				LmdbRuntimeProperties.active().nativeQueryEngineEnabled());
 	}
 
 	private LmdbNativeEvaluationStrategy(TripleSource tripleSource, Dataset dataset,
@@ -330,7 +329,7 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 				? hostingSource
 				: null;
 		this.nativeEnabled = nativeEnabled;
-		this.forceRootGeneric = LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.nativeQueryEngine.forceRootGeneric");
+		this.forceRootGeneric = LmdbRuntimeProperties.active().nativeQueryEngineForceRootGeneric();
 		this.forcedExecutionStrategy = resolveForcedExecutionStrategy();
 		this.evaluationStatistics = evaluationStatistics;
 		this.tripleSourceArg = tripleSource;

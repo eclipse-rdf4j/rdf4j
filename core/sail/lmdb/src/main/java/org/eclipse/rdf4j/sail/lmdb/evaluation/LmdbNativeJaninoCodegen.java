@@ -102,15 +102,15 @@ final class LmdbNativeJaninoCodegen {
 
 	static boolean enabled() {
 //		return true;
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoEnabled();
 	}
 
 	static boolean synchronous() {
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(SYNCHRONOUS_PROPERTY, "false"));
+		return LmdbRuntimeProperties.active().janinoSynchronous();
 	}
 
 	static boolean failOnError() {
-		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(FAIL_ON_ERROR_PROPERTY, "false"));
+		return LmdbRuntimeProperties.active().janinoFailOnError();
 	}
 
 	/**
@@ -157,7 +157,7 @@ final class LmdbNativeJaninoCodegen {
 	/** A pending or failed entry also suppresses compilation. Do not promote this losing offer in the LRU. */
 	static boolean wouldCompile(String shapeKey, long observedRows) {
 		if (!enabled()
-				|| observedRows < LmdbRuntimeProperties.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS)) {
+				|| observedRows < LmdbRuntimeProperties.active().janinoThresholdRows()) {
 			return false;
 		}
 		synchronized (CACHE) {
@@ -176,7 +176,7 @@ final class LmdbNativeJaninoCodegen {
 
 	private static KernelAttempt compiledAttempt(String shapeKey, String className, Supplier<String> sourceSupplier,
 			long observedRows, String route, boolean strict) {
-		long threshold = LmdbRuntimeProperties.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS);
+		long threshold = LmdbRuntimeProperties.active().janinoThresholdRows();
 		if (!enabled()) {
 			return new KernelAttempt(null, "FEATURE_DISABLED[" + ENABLED_PROPERTY + "=false,route=" + route + "]");
 		}
@@ -241,7 +241,7 @@ final class LmdbNativeJaninoCodegen {
 
 	/** Returns the exact gate/cache state that explains a null result from {@link #kernel}. */
 	static String declineReason(String shapeKey, long observedRows, String route) {
-		long threshold = LmdbRuntimeProperties.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS);
+		long threshold = LmdbRuntimeProperties.active().janinoThresholdRows();
 		if (!enabled()) {
 			return "FEATURE_DISABLED[" + ENABLED_PROPERTY + "=false,route=" + route + "]";
 		}

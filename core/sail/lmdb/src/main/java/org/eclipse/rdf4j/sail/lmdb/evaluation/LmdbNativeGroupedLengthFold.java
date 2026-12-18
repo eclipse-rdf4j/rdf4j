@@ -224,8 +224,7 @@ final class LmdbNativeGroupedLengthFold {
 		}
 
 		private Summary tryParallel(NativeCancellationToken cancellation) throws IOException {
-			long threshold = LmdbRuntimeProperties.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-					LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
+			long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 			if (scan.highRuns < threshold || !LmdbNativeParallelPipelines.rangePartitionEnabled()) {
 				return null;
 			}

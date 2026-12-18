@@ -381,7 +381,7 @@ public final class LmdbNativeExpressionCompiler {
 	}
 
 	private static boolean enabled() {
-		return !"false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY));
+		return LmdbRuntimeProperties.active().nativeExpressionsEnabled();
 	}
 
 	static void recordCompiledFilter() {

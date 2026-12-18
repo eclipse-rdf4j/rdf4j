@@ -29,7 +29,7 @@ final class MultiJoinPlan implements SlotPlan {
 
 	/** Kill switch for the factorization-aware sinking reorder used by the factorized strategies. */
 	static boolean sinkEnabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factorizedSink.enabled"));
+		return LmdbRuntimeProperties.active().factorizedSinkEnabled();
 	}
 
 	final SlotPlan[] children;

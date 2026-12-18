@@ -277,7 +277,7 @@ final class LmdbNativePathCosts {
 			return LmdbNativeCostVector.zero();
 		}
 		boolean canonicalEnumeration = canonical
-				&& Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ZeroLengthPathPlan.NODE_IDS_ENABLED, "true"));
+				&& LmdbRuntimeProperties.active().nativeZeroLengthNodeIdsEnabled();
 		LmdbNativeCostVector enumeration = scan(scans, scopes)
 				.plus(uncertain(Feature.MEMBERSHIP_TEST, multiply(canonicalEnumeration ? 2D : 4D, scans)));
 		return canonicalEnumeration ? enumeration

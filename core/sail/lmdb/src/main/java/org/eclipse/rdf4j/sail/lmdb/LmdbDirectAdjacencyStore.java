@@ -3260,18 +3260,15 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	private static boolean rootScanEnabled() {
-		String configured = LmdbRuntimeProperties.getProperty(ROOT_SCAN_PROPERTY, "true");
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().adjacencyRootScanEnabled();
 	}
 
 	private static boolean boundProbeEnabled() {
-		String configured = LmdbRuntimeProperties.getProperty(BOUND_PROBE_PROPERTY, "true");
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().adjacencyBoundProbeEnabled();
 	}
 
 	private static boolean scanAggregatesEnabled() {
-		String configured = LmdbRuntimeProperties.getProperty(SCAN_AGGREGATES_PROPERTY, "true");
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().adjacencyScanAggregatesEnabled();
 	}
 
 	private int nodePredicateDirection(LmdbAdjacencyReadView view, long subject, long object, boolean explicit) {
@@ -3367,7 +3364,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	 */
 	boolean nodePredicateServingEnabled() {
 		return !nodePredicateInconsistent.get()
-				&& Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(NODE_PREDICATE_SERVE_PROPERTY, "true"));
+				&& LmdbRuntimeProperties.active().adjacencyNodePredicateProjectionServeEnabled();
 	}
 
 	/** The plane set a base built by this store may hold, resolved once at construction. */
@@ -3377,16 +3374,14 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	static boolean plannerStatsEnabled() {
-		String configured = LmdbRuntimeProperties.getProperty(PLANNER_STATS_PROPERTY, "true");
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().adjacencyPlannerStatsEnabled();
 	}
 
 	boolean writeTransactionBlocksAdjacency() {
 		if (!storeTxnStarted.get()) {
 			return false;
 		}
-		String configured = LmdbRuntimeProperties.getProperty(CLEAN_TXN_READS_PROPERTY);
-		boolean cleanTransactionReadsEnabled = configured == null || Boolean.parseBoolean(configured);
+		boolean cleanTransactionReadsEnabled = LmdbRuntimeProperties.active().adjacencyCleanTxnReadsEnabled();
 		return !cleanTransactionReadsEnabled || storeTxnDirty.get();
 	}
 

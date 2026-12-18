@@ -52,8 +52,8 @@ final class LmdbNativeWideQueryDemotion {
 	}
 
 	static boolean islandsOn() {
-		return !"false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.islands.enabled"))
-				|| LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.nativeQueryEngine.forceInteriorIslands");
+		return LmdbRuntimeProperties.active().islandsEnabled()
+				|| LmdbRuntimeProperties.active().nativeQueryEngineForceInteriorIslands();
 	}
 
 	static QueryEvaluationStep tryCompile(TupleExpr expr, QueryEvaluationContext context,

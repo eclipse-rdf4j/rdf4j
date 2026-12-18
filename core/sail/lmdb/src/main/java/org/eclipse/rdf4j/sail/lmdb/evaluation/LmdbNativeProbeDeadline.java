@@ -249,7 +249,7 @@ final class LmdbNativeProbeDeadline {
 
 	/** The rows a cancellable kernel may buffer before it trips its capacity. */
 	private static int bufferRows() {
-		int configured = LmdbRuntimeProperties.getInteger(BUFFER_ROWS_PROPERTY, DEFAULT_BUFFER_ROWS);
+		int configured = LmdbRuntimeProperties.active().adaptiveProbeBufferRows();
 		return configured > 0 ? configured : DEFAULT_BUFFER_ROWS;
 	}
 

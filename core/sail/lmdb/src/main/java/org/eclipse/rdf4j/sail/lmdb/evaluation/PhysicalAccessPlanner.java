@@ -81,7 +81,7 @@ final class PhysicalAccessPlanner {
 		long pinnedDegree = -1;
 		if (key != UNKNOWN_ID && !driver.isConstant() && !enumeration && !row.directLmdbSweep
 				&& capabilities.knownKey() && capabilities.allKeys()
-				&& LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.directAdjacency.priceBoundDegree")) {
+				&& LmdbRuntimeProperties.active().adjacencyPriceBoundDegree()) {
 			// Only a concrete assured input can be priced this way. The planning budget rejects
 			// stale scopes, unknown degrees and estimates, including when a probe misses.
 			var budget = row.cancellation.planningBudget(row.memoryScope);

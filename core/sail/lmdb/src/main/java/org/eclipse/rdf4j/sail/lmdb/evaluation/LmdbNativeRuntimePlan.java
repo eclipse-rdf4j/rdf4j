@@ -347,8 +347,7 @@ final class LmdbNativeRuntimePlan {
 		}
 
 		private static String initialAdaptiveReason(SlotPlan plan) {
-			if (!Boolean.parseBoolean(
-					LmdbRuntimeProperties.getProperty(LmdbNativeAdaptiveFilterPlacement.ENABLED_PROPERTY, "true"))) {
+			if (!LmdbRuntimeProperties.active().adaptiveFilterPlacementEnabled()) {
 				return "FEATURE_DISABLED[" + LmdbNativeAdaptiveFilterPlacement.ENABLED_PROPERTY + "=false]";
 			}
 			SlotPlan candidate = plan;

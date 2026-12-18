@@ -142,21 +142,11 @@ public final class NativeCountGroupStore implements AutoCloseable {
 	}
 
 	public static boolean enabled() {
-		return !"false".equals(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY));
+		return LmdbRuntimeProperties.active().janinoBoundedGroups();
 	}
 
 	public static long configuredMaxBytes() {
-		String setting = LmdbRuntimeProperties.getProperty(MAX_BYTES_PROPERTY);
-		if (setting == null)
-			return Long.MAX_VALUE;
-		try {
-			long bytes = Long.parseLong(setting);
-			if (bytes < 4096L)
-				throw new IllegalArgumentException(MAX_BYTES_PROPERTY + " must be at least 4096");
-			return bytes;
-		} catch (NumberFormatException failure) {
-			throw new IllegalArgumentException("Invalid " + MAX_BYTES_PROPERTY, failure);
-		}
+		return LmdbRuntimeProperties.active().nativeGroupMaxBytes();
 	}
 
 	/** The original grouping IDs and count-argument IDs are copied only when a new arena record is needed. */

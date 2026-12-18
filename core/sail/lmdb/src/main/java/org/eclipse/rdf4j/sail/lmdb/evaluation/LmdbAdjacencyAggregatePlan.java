@@ -150,7 +150,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	}
 
 	private static void debug(String reason) {
-		if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[adjacency-aggregate] decline: " + reason);
 		}
 	}
@@ -166,8 +166,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	}
 
 	static boolean enabled() {
-		String configured = LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY);
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().adjacencyScanAggregatesEnabled();
 	}
 
 	LmdbNativeWork estimateWork(RowState row) {
