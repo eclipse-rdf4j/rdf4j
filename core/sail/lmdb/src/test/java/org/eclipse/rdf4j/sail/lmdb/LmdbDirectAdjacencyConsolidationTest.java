@@ -743,15 +743,22 @@ class LmdbDirectAdjacencyConsolidationTest {
 		int plane = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
 		int degree = 50_000;
 		commitAdds(S1, P1, 10_000, degree);
+		// The replaced row must stay below the automatic quarter-base fold threshold until the explicit fold.
+		for (int i = 2; i <= 4; i++) {
+			commitAdds(uri(i), P1, 10_000, degree);
+		}
 		assertThat(store.buildNowForTest()).isTrue();
+		var original = store.publishedStateForTest().base().csfBase();
 		commitRemove(S1, P1, uri(10_000), 0, true);
 		store.pauseApplierForTest(false);
+		store.awaitCompactionForTest();
 		commitAdd(S1, P1, uri(60_001), G1, true);
 		store.pauseApplierForTest(false);
+		store.awaitCompactionForTest();
 		try (LmdbAdjacencyReadView pinned = store.acquire(tripleStore.getDataRevision())) {
 			assertThat(pinned.isExact()).isTrue();
 			var before = store.publishedStateForTest();
-			var original = before.base().csfBase();
+			assertThat(before.base().csfBase()).isSameAs(original);
 			long reference = original.findLocalReference(before.base().predicateCatalog().ordinalForRaw(P1), plane, S1);
 			var generation = before.overlays().generation(before.overlays().generationCount() - 1);
 			long handle = generation.find(S1, plane, P1);
