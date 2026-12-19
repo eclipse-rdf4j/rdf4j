@@ -126,6 +126,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 	private long upper;
 	private int row;
 	private int rows;
+	private int copyEnd;
 	private long pageQuads;
 	private long carry;
 	private boolean exhausted;
@@ -428,7 +429,8 @@ public final class StructuralCountCursor implements AutoCloseable {
 			if (rows == 0) {
 				continue;
 			}
-			if (Long.compareUnsigned(pages.firstRow(), upper) >= 0) {
+			long first = pages.firstRow();
+			if (Long.compareUnsigned(first, upper) >= 0) {
 				break;
 			}
 			disjoint = diagonal
@@ -465,10 +467,39 @@ public final class StructuralCountCursor implements AutoCloseable {
 				continue;
 			}
 			row = 0;
+			copyEnd = rows;
+			if (filter == null && !diagonal) {
+				// Keep rows as the physical size for whole-page totals and continuation lookahead.
+				if (Long.compareUnsigned(first, lower) < 0) {
+					row = pageLowerBound(lower, 1);
+					if (row == rows) {
+						continue;
+					}
+				}
+				if (upper != -1L && Long.compareUnsigned(pages.lastRow(), upper) >= 0) {
+					copyEnd = pageLowerBound(upper, row);
+					if (row == copyEnd) {
+						break;
+					}
+				}
+			}
 			pageQuads = pages.quadCount();
 			return;
 		}
 		exhausted = true;
+	}
+
+	private int pageLowerBound(long key, int low) {
+		int high = rows;
+		while (low < high) {
+			int mid = (low + high) >>> 1;
+			if (Long.compareUnsigned(pages.rowAt(mid), key) < 0) {
+				low = mid + 1;
+			} else {
+				high = mid;
+			}
+		}
+		return low;
 	}
 
 	private void fillPage(long seek) {
@@ -485,7 +516,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 			pagesSkipped++;
 			return;
 		}
-		int requested = Math.min(rows - row, CAPACITY);
+		int requested = Math.min(copyEnd - row, CAPACITY);
 		int n = pages.copyRootCounts(row, requested, keys, 0, counts, 0);
 		if (n <= 0 || n > requested) {
 			throw new IllegalStateException("Invalid structural root-count batch size " + n);
@@ -533,6 +564,9 @@ public final class StructuralCountCursor implements AutoCloseable {
 		}
 		carry = 0L;
 		row += n;
+		if (row == copyEnd && copyEnd < rows) {
+			exhausted = true;
+		}
 		if (row == rows && !exhausted) {
 			// Workers may start or finish inside a page. Only a full physical page proves a reusable result.
 			if (observed == rows) {

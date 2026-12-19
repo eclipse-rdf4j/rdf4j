@@ -1145,6 +1145,19 @@ class LmdbNativeKernelLoweringTest {
 
 	@Test
 	void edgeFanoutChangesTheThirdProbeWithoutChangingTheBag() throws IOException {
+		var expected = new ArrayList<String>();
+		for (int key = 1; key <= 4; key++) {
+			int degree = key == 1 ? 9 : 1;
+			for (int x = 0; x < degree; x++) {
+				for (int y = 0; y < degree; y++) {
+					for (int z = 0; z < 4; z++) {
+						expected.add(Arrays.toString(new long[] { key * 128L + 2, (20 + x) * 128L + 2,
+								(20 + y) * 128L + 2, (20 + z) * 128L + 2, LmdbNativeAggregateCompiler.UNKNOWN }));
+					}
+				}
+			}
+		}
+		expected.sort(null);
 		for (long entry : new long[] { 0, 1L << 4 }) {
 			var original = new ArrayList<String>();
 			var priced = new ArrayList<String>();
@@ -1153,6 +1166,7 @@ class LmdbNativeKernelLoweringTest {
 			assertEquals(336, original.size());
 			original.sort(null);
 			priced.sort(null);
+			assertEquals(expected, original);
 			assertEquals(original, priced);
 		}
 	}

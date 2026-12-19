@@ -45,7 +45,7 @@ final class LmdbNativeAdjacencyOverlap {
 				|| a.p.constant != b.p.constant || !eligible(a) || !eligible(b)
 				|| (a.s.slot == b.s.slot) == (a.o.slot == b.o.slot)
 				|| ((a.producedMask() | b.producedMask()) & mask) != 0L
-				|| row == null || row.source == null || !row.source.hasCanonicalIds()) {
+				|| row == null || row.source == null || !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 			return Double.NaN;
 		}
 		var metadata = row.source.accessMetadata();

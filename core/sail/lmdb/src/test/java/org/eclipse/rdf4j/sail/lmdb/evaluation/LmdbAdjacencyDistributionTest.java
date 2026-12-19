@@ -17,9 +17,12 @@ import static org.mockito.Mockito.when;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.OptionalLong;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessEvidence;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessStatistics;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeSynopsis;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.KeyDegree;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
@@ -27,6 +30,42 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageReque
 import org.junit.jupiter.api.Test;
 
 class LmdbAdjacencyDistributionTest {
+	@Test
+	void weightedPairUsesOnlyTheSharedSideOfTheCurrentSnapshot() {
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var scope = new SnapshotScope();
+		when(source.accessMetadata()).thenReturn(new AccessMetadata() {
+			@Override
+			public SnapshotScope scope() {
+				return scope;
+			}
+
+			@Override
+			public AccessStatistics statistics(StorageRequest request) {
+				return new AccessStatistics(OptionalLong.of(6), OptionalLong.of(3), OptionalDouble.of(2),
+						OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT,
+						OptionalDouble.of(request.bySubject() ? 14D / 6 : 2D));
+			}
+		});
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			var first = LmdbNativeFactorizedQuoteTest.edge(0, 1, 1, 6);
+			var outgoing = LmdbNativeFactorizedQuoteTest.edge(0, 1, 2, 6);
+			var incoming = LmdbNativeFactorizedQuoteTest.edge(2, 1, 1, 6);
+			assertThat(LmdbNativeAdjacencyOverlap.edgeProduct(first, outgoing, row, 0)).isEqualTo(14D);
+			assertThat(LmdbNativeAdjacencyOverlap.edgeProduct(first, incoming, row, 0)).isEqualTo(12D);
+			assertThat(LmdbNativeAdjacencyOverlap.edgeProduct(first, incoming, row, 2)).isNaN();
+			when(source.hasCanonicalIds()).thenReturn(false);
+			assertThat(LmdbNativeAdjacencyOverlap.edgeProduct(first, outgoing, row, 0)).isNaN();
+			when(source.hasCanonicalIds()).thenReturn(true);
+			when(source.accessMetadata()).thenReturn(AccessMetadata.UNAVAILABLE);
+			assertThat(LmdbNativeAdjacencyOverlap.edgeProduct(first, outgoing, row, 0)).isNaN();
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
 	@Test
 	void sameMarginalsAndOverlapCanHideOppositeCorrelations() {
 		long[] left = { 1000L, 1L };
