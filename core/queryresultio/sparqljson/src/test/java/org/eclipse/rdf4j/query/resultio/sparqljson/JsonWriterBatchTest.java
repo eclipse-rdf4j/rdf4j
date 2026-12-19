@@ -309,6 +309,48 @@ class JsonWriterBatchTest {
 	}
 
 	@Test
+	void reusedEncodersRespectTheCurrentPlainStringSettingAcrossPartialDrains() {
+		var literal = Rows.term(Value.Type.Literal, "a\"\\\n雪");
+		var id = Rows.term(Value.Type.IRI, "urn:shared");
+		var batch = new WriterBindingSet.Batch();
+		var scalar = new MapBindingSet();
+		scalar.addBinding(COLUMNS[0], id.toValue());
+		scalar.addBinding(COLUMNS[1], literal.toValue());
+		for (int i = 0; i < 15; i++) {
+			batch.add(COLUMNS, new Term[] { id, literal, null }, 2);
+		}
+
+		var actual = new ByteArrayOutputStream();
+		var expected = new ByteArrayOutputStream();
+		var fragments = new ByteArrayOutputStream();
+		var serial = compact(actual);
+		var reference = compact(expected);
+		serial.startQueryResult(HEADER);
+		reference.startQueryResult(HEADER);
+		var worker = new CompactJsonBatch(HEADER, 5, 1 << 16);
+		for (int start = 0; start < batch.size(); start += 5) {
+			boolean plain = start != 5;
+			serial.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, plain);
+			reference.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, plain);
+			serial.handleBatch(batch, start, start + 5);
+			for (int i = 0; i < 5; i++) {
+				reference.handleSolution(scalar);
+			}
+			assertThat(worker.add(batch, start)).isEqualTo(start + 5);
+			worker.writeTo(fragments, plain);
+			worker.reset();
+		}
+		serial.endQueryResult();
+		reference.endQueryResult();
+		assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+		String document = expected.toString(StandardCharsets.UTF_8);
+		assertThat(document.split("\"datatype\"", -1)).hasSize(6);
+		String rows = document.substring(document.indexOf("\"bindings\":[") + "\"bindings\":[".length(),
+				document.lastIndexOf(']'));
+		assertThat(fragments.toString(StandardCharsets.UTF_8)).isEqualTo("," + rows);
+	}
+
+	@Test
 	void drainsDetachedRowsInEncounterOrderWithExactSerialBytes() {
 		assertDetachedBytes(true);
 		assertDetachedBytes(false);
