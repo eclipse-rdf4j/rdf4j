@@ -487,7 +487,9 @@ class LmdbNativeStructuralCountTest {
 		}
 	}
 
+	// Processor-dependent build cuts can split the 257 roots into fragments too small for degree planes.
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.degreePlanes", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
