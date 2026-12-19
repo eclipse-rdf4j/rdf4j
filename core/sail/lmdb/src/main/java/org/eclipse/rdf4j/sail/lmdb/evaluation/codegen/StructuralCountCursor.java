@@ -197,13 +197,17 @@ public final class StructuralCountCursor implements AutoCloseable {
 	}
 
 	public boolean refill() {
+		return refill(0L);
+	}
+
+	private boolean refill(long seek) {
 		index = 0;
 		limit = 0;
 		batchTotal = -1L;
 		while (!exhausted) {
 			KernelRuntime.checkCancelled(cancellation);
 			if (pages != null) {
-				fillPage();
+				fillPage(seek);
 			} else {
 				fillRuns();
 			}
@@ -217,16 +221,14 @@ public final class StructuralCountCursor implements AutoCloseable {
 	/** Seek monotonically, leaving the first matching or greater root positioned for the next probe. */
 	public long degree(long key) {
 		while (index == limit || Long.compareUnsigned(keys[limit - 1], key) < 0) {
-			if (!refill()) {
+			if (!refill(key)) {
 				return 0L;
 			}
 		}
+		// The last lane is known to be >= key. Small gaps need no per-lane end check.
 		int lane = index;
-		int end = Math.min(limit, lane + 4);
-		while (lane < end && Long.compareUnsigned(keys[lane], key) < 0) {
-			lane++;
-		}
-		if (lane == end) {
+		if (lane + 3 < limit && Long.compareUnsigned(keys[lane + 3], key) < 0) {
+			lane += 4;
 			int high = limit - 1;
 			while (lane < high) {
 				int mid = (lane + high) >>> 1;
@@ -235,6 +237,10 @@ public final class StructuralCountCursor implements AutoCloseable {
 				} else {
 					high = mid;
 				}
+			}
+		} else {
+			while (Long.compareUnsigned(keys[lane], key) < 0) {
+				lane++;
 			}
 		}
 		index = lane;
@@ -293,12 +299,19 @@ public final class StructuralCountCursor implements AutoCloseable {
 		exhausted = true;
 	}
 
-	private void fillPage() {
+	private void fillPage(long seek) {
 		if (row == rows) {
 			advancePage();
 			if (exhausted) {
 				return;
 			}
+		}
+		if (seek != 0L && Long.compareUnsigned(pages.lastRow(), seek) < 0) {
+			// The carried prefix belongs to this page's first root, also below the probe.
+			carry = 0L;
+			row = rows;
+			pagesSkipped++;
+			return;
 		}
 		int requested = Math.min(rows - row, CAPACITY);
 		int n = pages.copyRootCounts(row, requested, keys, 0, counts, 0);

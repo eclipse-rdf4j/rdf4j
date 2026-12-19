@@ -161,6 +161,26 @@ class StructuralCountCursorTest {
 	}
 
 	@Test
+	void degreeSkipsDisjointPayloadButRetainsSplitBoundary() {
+		long boundary = Long.MIN_VALUE;
+		long[][] keys = { { 1, 2 }, { 2, 3 }, { 4, boundary }, { boundary }, { boundary, boundary + 1 } };
+		long[][] counts = { { 1, 2 }, { 3, 4 }, { 5, 6 }, { 7 }, { 8, 9 } };
+		var pages = pages(keys, counts, 0, keys.length);
+		NativeAdjacency adjacency = mock(NativeAdjacency.class);
+		when(adjacency.openPageCursor()).thenReturn(pages);
+		try (var cursor = StructuralCountCursor.open(adjacency, 0, -1, false, null)) {
+			assertEquals(1, cursor.degree(1));
+			// The pending continuation of 2 is below the probe. The last row of the next page equals it.
+			assertEquals(21, cursor.degree(boundary));
+			assertEquals(21, cursor.degree(boundary));
+			assertEquals(9, cursor.degree(boundary + 1));
+			assertEquals(0, cursor.degree(boundary + 2));
+			assertEquals(1, cursor.pagesSkipped);
+			verify(pages, times(4)).copyRootCounts(anyInt(), anyInt(), any(), anyInt(), any(), anyInt());
+		}
+	}
+
+	@Test
 	void degreeSeeksForwardAcrossShortCopiesAndRetainsMatches() {
 		long[] keys = new long[200];
 		long[] counts = new long[keys.length];
