@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.IOException;
 import java.lang.classfile.ClassFile;
@@ -23,6 +24,36 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.junit.jupiter.api.Test;
 
 class CsfRangeCursorTest {
+	@Test
+	void quadRanksUseOnlyProvenUniformDegrees() {
+		try (var index = CsfFragmentTestSupport.buildFragments(2, List.of(builder -> {
+			for (int predicate = 0; predicate < 2; predicate++) {
+				for (int row = 0; row < 4; row++) {
+					builder.beginRow(predicate, 0, 130 + 128L * row);
+					// Both pages average two quads per row. Only the first has uniform degree.
+					int degree = predicate == 0 ? 2 : (row % 2 == 0 ? 1 : 3);
+					for (int context = 0; context < degree; context++) {
+						builder.pair(258, 130 + 128L * context);
+					}
+					builder.endRow();
+				}
+			}
+		}), (nativeBytes, javaBytes) -> () -> {
+		})) {
+			var mixed = index.keyDomain(1, 0);
+			assertThat(mixed.pageCount()).isOne();
+			assertThat(mixed.quadsBeforeKey(1)).isOne();
+			assertThat(mixed.quadsBeforeKey(3)).isEqualTo(5);
+			var uniform = index.keyDomain(0, 0);
+			assertThat(uniform.pageCount()).isOne();
+			long before = CompactCsfPageReader.DECODES.sum();
+			for (int row = 0; row <= 4; row++) {
+				assertThat(uniform.quadsBeforeKey(row)).isEqualTo(2L * row);
+			}
+			assertThat(CompactCsfPageReader.DECODES.sum() - before).as("uniform rank payload reads").isZero();
+		}
+	}
+
 	@Test
 	void integerProofDoesNotGrantACommonGraph() {
 		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
@@ -227,9 +258,10 @@ class CsfRangeCursorTest {
 	void summaryCannotOutliveItsOwnerEvenWhenAnotherIndexRetainsThePage() {
 		var plan = plan();
 		var index = build(plan);
-		var cursor = index.keyDomain(0, 0).pageCursor();
-		var keys = index.keyDomain(0, 0).cursor();
-		var candidates = index.keyDomain(0, 0).contextCandidateCursor(0);
+		var domain = index.keyDomain(0, 0);
+		var cursor = domain.pageCursor();
+		var keys = domain.cursor();
+		var candidates = domain.contextCandidateCursor(0);
 		assertThat(keys.advance()).isTrue();
 		var row = new ImmutablePagedQuadCsfIndex.RowCursor();
 		long reference = index.findLocalReference(0, 0, 130);
@@ -256,7 +288,29 @@ class CsfRangeCursorTest {
 			assertThatThrownBy(() -> row.nextContextCandidate(0, 0)).isInstanceOf(IllegalStateException.class);
 			assertThatThrownBy(cursor::quads).isInstanceOf(IllegalStateException.class);
 			assertThatThrownBy(() -> cursor.rootAt(0)).isInstanceOf(IllegalStateException.class);
-			assertThat(retained.keyDomain(0, 0).pageCursor().advance()).isTrue();
+			var live = retained.keyDomain(0, 0);
+			assertThat(live.pageCursor().advance()).isTrue();
+			assertThat(live.keyAt(0)).isEqualTo(130);
+			assertThat(live.quadsBeforeKey(1)).isEqualTo(2);
+			assertAll(
+					() -> assertThatThrownBy(() -> index.keyDomain(0, 0)).isInstanceOf(IllegalStateException.class),
+					() -> assertThatThrownBy(() -> domain.cursor(0, 1)).isInstanceOf(IllegalStateException.class),
+					() -> assertThatThrownBy(domain::pageCursor).isInstanceOf(IllegalStateException.class),
+					() -> assertThatThrownBy(() -> domain.shardStartPage(0)).isInstanceOf(IllegalStateException.class),
+					() -> assertThatThrownBy(() -> domain.keyAt(0)).isInstanceOf(IllegalStateException.class),
+					() -> assertThatThrownBy(() -> domain.contains(130)).isInstanceOf(IllegalStateException.class),
+					() -> assertThatThrownBy(() -> domain.lowerBoundOrdinal(130))
+							.isInstanceOf(IllegalStateException.class),
+					() -> assertThatThrownBy(() -> domain.quadsBeforeKey(0)).isInstanceOf(IllegalStateException.class),
+					() -> assertThatThrownBy(() -> domain.quadsBeforeKey(1)).isInstanceOf(IllegalStateException.class),
+					() -> assertThatThrownBy(() -> domain.firstPageEndingAtOrAfter(130))
+							.isInstanceOf(IllegalStateException.class),
+					() -> assertThatThrownBy(() -> domain.firstPageStartingAfter(130))
+							.isInstanceOf(IllegalStateException.class),
+					() -> assertThatThrownBy(() -> domain.forEachSharedPageRange(live, (a, b, count) -> {
+					})).isInstanceOf(IllegalStateException.class),
+					() -> assertThatThrownBy(() -> live.forEachSharedPageRange(domain, (a, b, count) -> {
+					})).isInstanceOf(IllegalStateException.class));
 		}
 	}
 

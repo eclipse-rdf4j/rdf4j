@@ -1134,6 +1134,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	}
 
 	public KeyDomain keyDomain(long predicateOrdinal, int plane) {
+		ensureOpen();
 		return new KeyDomain(this, partitionIndex(predicateOrdinal, plane));
 	}
 
@@ -5486,6 +5487,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		 * keeps its shard and page position, so a full domain walk does not repeat two binary searches per key.
 		 */
 		public KeyCursor cursor() {
+			owner.ensureOpen();
 			return new KeyCursor(owner, partition, true, 0, keyCount());
 		}
 
@@ -5501,6 +5503,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		/** Opens a cursor already positioned at the ordinal window, without replaying preceding pages. */
 		public KeyCursor cursor(long fromOrdinal, long toOrdinal) {
+			owner.ensureOpen();
 			long count = keyCount();
 			if (fromOrdinal < 0 || toOrdinal < fromOrdinal || toOrdinal > count) {
 				throw new IllegalArgumentException(
@@ -5519,6 +5522,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		public long pageCount() {
+			owner.ensureOpen();
 			int start = owner.partitionStart(partition);
 			return pageStart(start + owner.partitionSize(partition)) - pageStart(start);
 		}
@@ -5546,9 +5550,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		private int pageBound(long key, boolean after) {
+			long count = pageCount();
 			int start = pageStart(owner.partitionStart(partition));
 			int low = start;
-			int high = start + (int) pageCount();
+			int high = start + (int) count;
 			while (low < high) {
 				int mid = low + high >>> 1;
 				int shard = owner.shardForPage(mid);
@@ -5569,10 +5574,12 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		 */
 		@InternalUseOnly
 		public void forEachSharedPageRange(KeyDomain previous, SharedPageRangeConsumer consumer) {
+			int oldCount = (int) previous.pageCount();
+			int newCount = (int) pageCount();
 			int oldStart = previous.pageStart(previous.owner.partitionStart(previous.partition));
 			int newStart = pageStart(owner.partitionStart(partition));
-			int oldEnd = oldStart + (int) previous.pageCount();
-			int newEnd = newStart + (int) pageCount();
+			int oldEnd = oldStart + oldCount;
+			int newEnd = newStart + newCount;
 			int oldPage = oldStart;
 			int newPage = newStart;
 			int shared = 0;
@@ -5599,6 +5606,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				}
 				if (shared != 0) {
 					consumer.accept(oldPage - oldStart - shared, newPage - newStart - shared, shared);
+					// A callback may release either snapshot before we resume reading its native fences.
+					previous.owner.ensureOpen();
+					owner.ensureOpen();
 					shared = 0;
 				}
 				int order = Long.compareUnsigned(oldShard.pageFirstRow(oldLocal), newShard.pageFirstRow(newLocal));
@@ -5633,10 +5643,15 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		public long keyAt(long ordinal) {
+			owner.ensureOpen();
 			long count = keyCount();
 			if (ordinal < 0 || ordinal >= count) {
 				throw new IllegalArgumentException("key ordinal out of range: " + ordinal + " of " + count);
 			}
+			return keyAtUnchecked(ordinal);
+		}
+
+		private long keyAtUnchecked(long ordinal) {
 			if (owner.shards == null) {
 				return owner.selectRow(firstRow + ordinal, ordinal, null, true);
 			}
@@ -5668,6 +5683,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		/** Exact physical quad rank, including all continuation pages of preceding keys. */
 		@InternalUseOnly
 		public long quadsBeforeKey(long ordinal) {
+			owner.ensureOpen();
 			if (ordinal == keyCount()) {
 				return owner.partitionQuads(partition);
 			}
@@ -5681,12 +5697,17 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (row == 0) {
 				return rank;
 			}
+			// The flag certifies equal quad counts across rows, including multi-context fibers.
+			if ((shard.summaryInt(localPage, 0) & CompactCsfPageFormat.FLAG_UNIFORM_DEGREE) != 0) {
+				return rank + (long) row * shard.summaryInt(localPage, CsfShard.MIN_ROW_DEGREE);
+			}
 			CompactCsfPageReader page = new CompactCsfPageReader();
 			shard.page(localPage, page);
 			return rank + page.quadsBeforeRow(row);
 		}
 
 		public long lowerBoundOrdinal(long key) {
+			owner.ensureOpen();
 			if (route != null) {
 				return route.domain.lowerBound(key, rows);
 			}
@@ -5694,7 +5715,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			long high = keyCount();
 			while (low < high) {
 				long mid = (low + high) >>> 1;
-				if (Long.compareUnsigned(keyAt(mid), key) < 0) {
+				if (Long.compareUnsigned(keyAtUnchecked(mid), key) < 0) {
 					low = mid + 1;
 				} else {
 					high = mid;
@@ -5704,6 +5725,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		public boolean contains(long key) {
+			owner.ensureOpen();
 			if (route != null) {
 				return route.domain.rank(key) >= 0;
 			}
@@ -5711,7 +5733,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			long high = keyCount() - 1;
 			while (low <= high) {
 				long mid = (low + high) >>> 1;
-				int comparison = Long.compareUnsigned(keyAt(mid), key);
+				int comparison = Long.compareUnsigned(keyAtUnchecked(mid), key);
 				if (comparison < 0) {
 					low = mid + 1;
 				} else if (comparison > 0) {
