@@ -117,6 +117,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		this.statementCount = statementCount;
 		this.incidenceCount = incidenceCount;
 		this.planeStatistics = planeStatistics;
+		planeStatistics.attachBase(metadataCharge);
 	}
 
 	private record DegreeDirection(long predicateOrdinal, int plane) {
@@ -848,6 +849,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		}
 		bytes = saturatingAdd(bytes, contextCatalog.ownedBytes());
 		bytes = saturatingAdd(bytes, metadataCharge.bytes());
+		bytes = saturatingAdd(bytes, planeStatistics.squareBytes());
 		if (summaries != null) {
 			bytes = saturatingAdd(bytes, summaries.bytes);
 		}
@@ -1290,6 +1292,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			if (summaries != null) {
 				summaries.close();
 			}
+			planeStatistics.releaseColumns();
 			metadataCharge.close();
 		}
 	}

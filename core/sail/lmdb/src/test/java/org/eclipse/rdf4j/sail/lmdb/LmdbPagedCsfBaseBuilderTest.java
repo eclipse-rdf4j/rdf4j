@@ -451,6 +451,18 @@ class LmdbPagedCsfBaseBuilderTest {
 			assertThat(base.supportsPredicateEnumeration(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT)).isFalse();
 			assertThat(base.statementCount()).isEqualTo(4);
 			assertThat(base.incidenceCount()).isEqualTo(8);
+			var stats = base.planeStatistics();
+			assertThat(stats.estimatedEdgeFanout(id(1, 5), 0, 3)).hasValue(5D / 3);
+			assertThat(stats.estimatedEdgeFanout(id(1, 5), 1, 3)).hasValue(5D / 3);
+			assertThat(stats.estimatedEdgeFanout(id(1, 5), 0, 0)).isEmpty();
+			for (long degree : new long[] { 3_037_000_499L, 3_037_000_500L }) {
+				var update = new LmdbAdjacencyPlaneStatistics.UpdateBuilder(true);
+				update.transition(id(1, 5), 0, 2, degree);
+				update.transition(id(1, 5), 0, 1, 1_000_000);
+				var changed = stats.with(update.build()).flattened();
+				assertThat(changed.estimatedEdgeFanout(id(1, 5), 0, degree + 1_000_000)).isEmpty();
+				assertThat(changed.estimatedEdgeFanout(id(1, 5), 1, 3)).hasValue(5D / 3);
+			}
 
 			long predicate = base.bindPredicate(id(1, 5));
 			assertThat(predicate).isZero();

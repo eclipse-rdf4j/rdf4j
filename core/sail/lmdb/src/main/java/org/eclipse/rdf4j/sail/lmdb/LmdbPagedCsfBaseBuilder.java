@@ -48,8 +48,9 @@ final class LmdbPagedCsfBaseBuilder {
 	private static final long REFERENCE_BYTES = 8;
 	private static final int RANGES_PER_WORKER = 4;
 	private static final long MODELED_WORKER_SCRATCH_BYTES = 1L << 20;
-	private static final long MODELED_RANGE_METADATA_BYTES = 128;
+	private static final long MODELED_RANGE_METADATA_BYTES = 160;
 	private static final int MIN_STAGING_BYTES = 1 << 16;
+	static final String EDGE_FANOUT_PROPERTY = "rdf4j.lmdb.adjacency.edgeFanout";
 	static final String DEGREE_SYNOPSIS_DIRECTIONS_PROPERTY = "rdf4j.lmdb.adjacency.degreeSynopsis.directions";
 	private static final Logger log = LoggerFactory.getLogger(LmdbPagedCsfBaseBuilder.class);
 	private static final ImmutablePagedQuadCsfIndex.MemoryReservation UNCHARGED_RESERVATION = () -> {
@@ -156,6 +157,10 @@ final class LmdbPagedCsfBaseBuilder {
 		long wrapperMetadataBytes = Math.addExact(arrayBytes(sortedPredicates.length, Long.BYTES),
 				Math.addExact(arrayBytes(partitionCountLong, REFERENCE_BYTES),
 						Math.addExact(Math.multiplyExact(partitionCountLong, 64L), 2_048L)));
+		boolean trackFanout = Boolean.parseBoolean(System.getProperty(EDGE_FANOUT_PROPERTY, "true"));
+		if (trackFanout) {
+			wrapperMetadataBytes = Math.addExact(wrapperMetadataBytes, arrayBytes(partitionCountLong, Long.BYTES));
+		}
 		long fixedOutputBytes = Math.addExact(dictionaryPlan.capacityBytes(), wrapperMetadataBytes);
 		StreamingWorkspace workspace = planWorkspace(account, sortedPredicates.length, sortedContexts.length,
 				scanPlan, effectiveBuildThreads(sourceFamily, requestedBuildThreads, scanPlan), fixedOutputBytes);
@@ -195,6 +200,7 @@ final class LmdbPagedCsfBaseBuilder {
 				LmdbAdjacencyContextCatalog contextCatalog = LmdbAdjacencyContextCatalog.base(dictionaryArena,
 						sortedContexts);
 
+				long[] squares = trackFanout ? new long[Math.toIntExact(partitionCountLong)] : null;
 				ScanTotals emittedTotals;
 				long passStarted = System.nanoTime();
 				ImmutablePagedQuadCsfIndex[] fragments = null;
@@ -202,7 +208,7 @@ final class LmdbPagedCsfBaseBuilder {
 				try {
 					StagingPool stages = new StagingPool(account, workspace, metrics);
 					streaming = streamRanges(sourceFamily, scanPlan, predicateOrdinals, sortedPredicates.length,
-							effectiveBuildThreads, csfBudget, stages, literalDatatypeLookup, lexical);
+							effectiveBuildThreads, csfBudget, stages, literalDatatypeLookup, lexical, squares);
 					emittedTotals = streaming.totals;
 					fragments = streaming.fragments;
 					buildScratchCharge.adjustTo(workspace.sharedScratchBytes);
@@ -256,7 +262,7 @@ final class LmdbPagedCsfBaseBuilder {
 						predicateCatalog, contextCatalog, coverage, csf, nodePredicateIndex, sharedDictionaryCharge,
 						new Charge[0],
 						persistentWrapperMetadata, statements, incidences,
-						LmdbAdjacencyPlaneStatistics.fromCsf(sortedPredicates, csf));
+						LmdbAdjacencyPlaneStatistics.fromCsf(sortedPredicates, csf, squares));
 				catalog = null;
 				nodePredicateIndex = null;
 				sharedDictionaryCharge = null;
@@ -312,8 +318,8 @@ final class LmdbPagedCsfBaseBuilder {
 	private static StreamingPass streamRanges(AdjacencySourceFamily sourceFamily, ScanPlan scanPlan,
 			PredicateOrdinalMap predicateOrdinals, int predicateCount, int workerCount,
 			ImmutablePagedQuadCsfIndex.MemoryBudget budget, StagingPool stages,
-			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup, LmdbLexicalBuildCoordinator lexical)
-			throws IOException {
+			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup, LmdbLexicalBuildCoordinator lexical,
+			long[] squares) throws IOException {
 		ScanRange[] ranges = scanPlan.ranges;
 		ImmutablePagedQuadCsfIndex[] fragments = new ImmutablePagedQuadCsfIndex[ranges.length];
 		ScanTotals[] rangeTotals = new ScanTotals[ranges.length];
@@ -328,7 +334,7 @@ final class LmdbPagedCsfBaseBuilder {
 										MIN_STAGING_BYTES, literalDatatypeLookup, stages,
 										streamingRange(ranges, range, predicateOrdinals))) {
 							rangeTotals[range.ordinal] = scanPlane(scanner, range.plane, range.coverage,
-									range.sourceRange, predicateOrdinals, builder, cancelled);
+									range.sourceRange, predicateOrdinals, builder, cancelled, squares);
 							fragments[range.ordinal] = builder.finishIndex();
 							ScanTotals totals = rangeTotals[range.ordinal];
 							lexical.completed(range.ordinal, range.plane, fragments[range.ordinal], worker,
@@ -336,7 +342,7 @@ final class LmdbPagedCsfBaseBuilder {
 									totals.firstPredicate, totals.lastPredicate);
 						}
 					});
-			return new StreamingPass(fragments, ScanTotals.merge(rangeTotals), execution);
+			return new StreamingPass(fragments, ScanTotals.merge(rangeTotals, squares), execution);
 		} catch (IOException | RuntimeException | Error failure) {
 			closeFragments(fragments);
 			throw failure;
@@ -373,7 +379,7 @@ final class LmdbPagedCsfBaseBuilder {
 	private static ScanTotals scanPlane(AdjacencySourceScanner scanner, int expectedPlane,
 			LmdbAdjacencyCoverage coverage, AdjacencySourceScanner.ScanRange sourceRange,
 			PredicateOrdinalMap predicateOrdinals,
-			ImmutablePagedQuadCsfIndex.Builder target, AtomicBoolean cancelled) throws IOException {
+			ImmutablePagedQuadCsfIndex.Builder target, AtomicBoolean cancelled, long[] squares) throws IOException {
 		ScanTotals totals = new ScanTotals();
 		int constrainedOrdinal = sourceRange != null && sourceRange.predicateConstrained()
 				? predicateOrdinals.get(sourceRange.constrainedPredicate())
@@ -386,6 +392,9 @@ final class LmdbPagedCsfBaseBuilder {
 		AdjacencySourceScanner.GroupConsumer consumer = new AdjacencySourceScanner.GroupConsumer() {
 			private boolean accepted;
 			private boolean firstGroup = true;
+			private int partition;
+			private long start;
+			private boolean continued;
 
 			@Override
 			public void begin(long key, long predicate, int sourcePlane) {
@@ -408,6 +417,11 @@ final class LmdbPagedCsfBaseBuilder {
 					totals.lastPredicate = predicate;
 					boolean continuation = firstGroup && sourceRange != null
 							&& sourceRange.startsWithContinuation();
+					if (squares != null) {
+						partition = ordinal * ImmutablePagedQuadCsfIndex.PLANE_COUNT + expectedPlane;
+						start = totals.pairs[expectedPlane];
+						continued = continuation;
+					}
 					if (continuation) {
 						if (predicate != sourceRange.continuationPredicate()
 								|| key != sourceRange.continuationRow()) {
@@ -439,6 +453,9 @@ final class LmdbPagedCsfBaseBuilder {
 			public void end() {
 				if (accepted) {
 					target.endRow();
+					if (squares != null) {
+						totals.row(squares, partition, totals.pairs[expectedPlane] - start, continued);
+					}
 				}
 				accepted = false;
 			}
@@ -447,6 +464,7 @@ final class LmdbPagedCsfBaseBuilder {
 		checkCancelled(cancelled);
 		scanner.ensureSnapshotValid();
 		target.finishPlane(expectedPlane);
+		totals.flush(squares);
 		return totals;
 	}
 
@@ -977,16 +995,62 @@ final class LmdbPagedCsfBaseBuilder {
 		private long sourceVisits;
 		private final long[] pairs = new long[ImmutablePagedQuadCsfIndex.PLANE_COUNT];
 
-		static ScanTotals merge(ScanTotals[] parts) {
+		// Defer the last row and any leading continuation to the ordered merge. Interior rows are
+		// complete, so each worker can accumulate locally and publish once per predicate.
+		private long continuation;
+		private int lastPartition = -1;
+		private long lastDegree;
+		private long subtotal;
+
+		void row(long[] squares, int partition, long degree, boolean continued) {
+			if (continued) {
+				continuation = degree;
+				return;
+			}
+			if (lastPartition >= 0) {
+				subtotal = LmdbAdjacencyPlaneStatistics.combine(subtotal,
+						LmdbAdjacencyPlaneStatistics.square(lastDegree));
+				if (lastPartition != partition) {
+					flush(squares);
+				}
+			}
+			lastPartition = partition;
+			lastDegree = degree;
+		}
+
+		void flush(long[] squares) {
+			if (subtotal != 0) {
+				synchronized (squares) {
+					squares[lastPartition] = LmdbAdjacencyPlaneStatistics.combine(squares[lastPartition], subtotal);
+				}
+				subtotal = 0;
+			}
+		}
+
+		static ScanTotals merge(ScanTotals[] parts, long[] squares) {
 			ScanTotals merged = new ScanTotals();
 			for (ScanTotals part : parts) {
 				if (part == null) {
 					throw new IllegalStateException("parallel CSF pass did not produce every plane total");
 				}
 				merged.sourceVisits = Math.addExact(merged.sourceVisits, part.sourceVisits);
+				if (part.continuation > 0) {
+					if (merged.lastPartition < 0) {
+						throw new IllegalStateException("missing first segment of a continued CSF row");
+					}
+					merged.lastDegree = Math.addExact(merged.lastDegree, part.continuation);
+				}
+				if (part.lastPartition >= 0) {
+					merged.row(squares, part.lastPartition, part.lastDegree, false);
+				}
 				for (int plane = 0; plane < merged.pairs.length; plane++) {
 					merged.pairs[plane] = Math.addExact(merged.pairs[plane], part.pairs[plane]);
 				}
+			}
+			if (merged.lastPartition >= 0) {
+				merged.subtotal = LmdbAdjacencyPlaneStatistics.combine(merged.subtotal,
+						LmdbAdjacencyPlaneStatistics.square(merged.lastDegree));
+				merged.flush(squares);
 			}
 			return merged;
 		}

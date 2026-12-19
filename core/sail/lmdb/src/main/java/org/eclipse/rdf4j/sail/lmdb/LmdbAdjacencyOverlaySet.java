@@ -88,7 +88,7 @@ final class LmdbAdjacencyOverlaySet {
 			this.latestRows = latestRows(owned);
 		}
 		this.liveLogicalBytes = liveLogicalBytes >= 0 ? liveLogicalBytes : computeLiveLogicalBytes();
-		this.planeStatistics = planeStatistics;
+		this.planeStatistics = planeStatistics == null ? null : planeStatistics.retainOverlay();
 	}
 
 	private LmdbAdjacencyOverlaySet(GenerationSequence generations, LmdbAdjacencyContextCatalog contextCatalog,
@@ -106,7 +106,7 @@ final class LmdbAdjacencyOverlaySet {
 		this.appendLineage = appendLineage;
 		this.latestRows = latestRows;
 		this.blocks = blocks;
-		this.planeStatistics = planeStatistics;
+		this.planeStatistics = planeStatistics == null ? null : planeStatistics.retainOverlay();
 	}
 
 	/** Plane statistics for base plus these generations, or null when this set does not carry them. */
@@ -233,9 +233,14 @@ final class LmdbAdjacencyOverlaySet {
 		long metadata = saturatingAdd(metadataBytes, generation.metadataBytes());
 		LatestRowNode rows = blocks == null ? with(latestRows, generation, generationCount()) : null;
 		var updated = blocks == null ? null : blocks.with(generation, generationCount());
-		return new LmdbAdjacencyOverlaySet(generations.appendRetained(generation), contextCatalog,
-				extraSelectedRawPredicateIds, liveLogicalBytes, metadata, registries, appendLineage, rows, updated,
-				planeStatistics);
+		GenerationSequence sequence = generations.appendRetained(generation);
+		try {
+			return new LmdbAdjacencyOverlaySet(sequence, contextCatalog, extraSelectedRawPredicateIds,
+					liveLogicalBytes, metadata, registries, appendLineage, rows, updated, planeStatistics);
+		} catch (RuntimeException | Error failure) {
+			sequence.release();
+			throw failure;
+		}
 	}
 
 	static LmdbAdjacencyOverlaySet firstRetained(LmdbAdjacencyDeltaGeneration generation,
@@ -530,6 +535,9 @@ final class LmdbAdjacencyOverlaySet {
 					}
 				}
 				pagePlans = null;
+			}
+			if (planeStatistics != null) {
+				planeStatistics.releaseColumns();
 			}
 			generations.release();
 			contextCatalog.release();
