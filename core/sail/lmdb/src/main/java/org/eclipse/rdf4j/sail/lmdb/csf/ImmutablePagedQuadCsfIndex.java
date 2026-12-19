@@ -55,6 +55,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	private static final int LOCAL_ROW_MASK = (1 << LOCAL_ROW_BITS) - 1;
 	private static final long MAX_LOCAL_REFERENCE = 0xFF_FFFF_FFFFL;
 	private static final int MAX_PAGE_ID = (1 << (40 - LOCAL_ROW_BITS)) - 2;
+	private static final int MAX_FLAT_REWRITE_PAGES = 256;
 	private static final String ROOT_DOMAINS = "rdf4j.lmdb.directAdjacency.rootDomains";
 	private static final int DEFAULT_MIN_DENSITY_PERCENT = 12;
 	private static final int PAGE_HINT_SHIFT = 10;
@@ -291,7 +292,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	// A borrowed compact page always has its original membership, even after the partition goes sparse.
 	private CsfRootDomain.Route[] buildRootRoutes(ImmutablePagedQuadCsfIndex previous, CsfShardDirectory candidate) {
 		if (!Boolean.parseBoolean(System.getProperty(ROOT_DOMAINS, "true"))
-				|| partitionRowCounts.length == 0 || previous != null && pageCount > 256) {
+				|| partitionRowCounts.length == 0) {
 			return null;
 		}
 		int minDensity = rootDensity();
@@ -367,7 +368,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				? null
 				: previous.routeFor(partition);
 		// On large directory splices only the changed logical blocks may be visited.
-		if (shards == null && pages > 256) {
+		if (shards == null && pages > MAX_FLAT_REWRITE_PAGES) {
 			if (prior == null || updates == null
 					|| prior.domain.mixedResources() && (!mixedResources || span * 2 > maxSlots)) {
 				return null;
@@ -1427,7 +1428,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		// Reject large layouts from their dimensions alone, before visiting any unchanged subtree.
 		long directBytes = modeledIndexBytes(predicates, 0L, candidate.size, candidate.pages)
 				- MODELED_INDEX_FIXED_BYTES - (long) candidate.size * CsfShardDirectory.MODELED_NODE_BYTES;
-		if (directBytes > MODELED_INDEX_FIXED_BYTES) {
+		// A few large shards fit the metadata cap even when rebuilding their flat routes would
+		// scan hundreds of pages. Keep their persistent routes and edit only the affected blocks.
+		if (candidate.pages > MAX_FLAT_REWRITE_PAGES || directBytes > MODELED_INDEX_FIXED_BYTES) {
 			// Charge each root conservatively for all reachable nodes, including shared ones. Either root can
 			// retire first without transferring a memory reservation to another snapshot.
 			long bytes = MODELED_INDEX_FIXED_BYTES + (long) candidate.size * CsfShardDirectory.MODELED_NODE_BYTES

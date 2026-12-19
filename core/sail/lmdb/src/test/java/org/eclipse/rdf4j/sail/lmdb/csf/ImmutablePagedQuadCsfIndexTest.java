@@ -1677,6 +1677,71 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = SHARD_TARGET_PAGES_PROPERTY, value = "32")
+	void largeSplitWithFewPredicatesPreservesLocalRanks() {
+		long initial = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		long key = id(1, 140_001);
+		var add = new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { false },
+				new long[][] { { id(1, 900) } }, new long[][] { { 0 } });
+		var remove = new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { true },
+				new long[][] { {} }, new long[][] { {} });
+		try (var source = CsfFragmentTestSupport.buildFragments(2, List.of(builder -> {
+			for (int p = 0; p < 2; p++) {
+				for (int row = 1; row <= 270_000; row++) {
+					builder.beginRow(p, 0, id(1, row * 2L));
+					builder.pair(id(1, 500 + p), 0);
+					builder.endRow();
+				}
+			}
+		}), budget)) {
+			var shared = source.rootDomain(0, 0);
+			assertThat(shared).isNotNull().isSameAs(source.rootDomain(1, 0));
+			long pinned = CsfAdaptiveMemory.claimedBytes();
+			long live = budget.liveBytes.get();
+			long reads = CompactCsfPageReader.DECODES.sum();
+			var rewrite = source.rewrite(2, add, budget);
+			try (var split = rewrite.index()) {
+				assertThat(split.pageCount()).isGreaterThan(source.pageCount());
+				var edited = split.rootDomain(0, 0);
+				assertThat(edited).isNotNull().isNotSameAs(shared);
+				assertThat(split.rootDomain(1, 0)).isSameAs(shared);
+				assertThat(CompactCsfPageReader.DECODES.sum() - reads).isLessThan(16);
+				assertThat(CsfAdaptiveMemory.claimedBytes() - pinned).isBetween(1L, 2048L);
+				assertThat(rewrite.replacedShardCount()).isOne();
+				assertThat(rewrite.sharedShardCount()).isEqualTo(source.shardCount() - 1);
+				assertThat(source.shardReferenceCountForTest(source.shardCount() - 1)).isOne();
+				assertThat(budget.releasedNativeBytes.get()).isPositive();
+				for (int block = 0; block < 132; block++) {
+					if (block == 34) {
+						assertThat(edited.blockAt(block)).isNotSameAs(shared.blockAt(block));
+					} else {
+						assertThat(edited.blockAt(block)).isSameAs(shared.blockAt(block));
+					}
+				}
+				assertThat(edited.rank(key)).isEqualTo(70_000);
+				assertThat(edited.select(70_001)).isEqualTo(key + 128);
+				assertThat(edited.rank(id(1, 540_000))).isEqualTo(270_000);
+				assertThat(split.keyDomain(0, 0).quadsBeforeKey(270_000)).isEqualTo(270_000);
+				assertThat(source.findLocalReference(0, 0, key)).isZero();
+				assertSinglePageRow(split, split.findLocalReference(0, 0, key), id(1, 900));
+				reads = CompactCsfPageReader.DECODES.sum();
+				try (var restored = split.rewrite(2, remove, budget).index()) {
+					assertThat(CompactCsfPageReader.DECODES.sum() - reads).isLessThan(16);
+					assertThat(restored.rootDomain(0, 0)).isSameAs(shared);
+					assertThat(restored.findLocalReference(0, 0, key)).isZero();
+					assertThat(restored.keyDomain(0, 0).quadsBeforeKey(269_999)).isEqualTo(269_999);
+					assertThat(split.rootDomain(0, 0).rank(key)).isEqualTo(70_000);
+				}
+			}
+			assertThat(budget.liveBytes).hasValue(live);
+			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(pinned);
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(initial);
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
 	void largeFoldTranslatesRanksAcrossReleasedGenerations() {
 		long before = CsfAdaptiveMemory.claimedBytes();
 		var budget = new TrackingBudget();
