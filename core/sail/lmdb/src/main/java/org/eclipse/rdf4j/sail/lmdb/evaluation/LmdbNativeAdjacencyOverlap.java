@@ -19,6 +19,7 @@ import java.util.OptionalLong;
 import java.util.TreeSet;
 import java.util.function.BiFunction;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessEvidence;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeSynopsis;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.KeyDegree;
@@ -33,6 +34,31 @@ final class LmdbNativeAdjacencyOverlap {
 	}
 
 	private LmdbNativeAdjacencyOverlap() {
+	}
+
+	/**
+	 * The first unconstrained edge samples its root in proportion to its degree. Only a second independent edge on that
+	 * same plane sees this distribution. A prior binding or a shared endpoint changes the population.
+	 */
+	static double edgeProduct(SlotPlan left, SlotPlan right, RowState row, long mask) {
+		if (!(left instanceof PatternPlan a) || !(right instanceof PatternPlan b)
+				|| a.p.constant != b.p.constant || !eligible(a) || !eligible(b)
+				|| (a.s.slot == b.s.slot) == (a.o.slot == b.o.slot)
+				|| ((a.producedMask() | b.producedMask()) & mask) != 0L
+				|| row == null || row.source == null || !row.source.hasCanonicalIds()) {
+			return Double.NaN;
+		}
+		var metadata = row.source.accessMetadata();
+		if (metadata == null || metadata.scope() == null) {
+			return Double.NaN;
+		}
+		var stats = metadata.statistics(request(a, a.s.slot == b.s.slot ? a.s.slot : a.o.slot));
+		if (stats == null || stats.evidence() != AccessEvidence.SNAPSHOT_EXACT) {
+			return Double.NaN;
+		}
+		double fanout = stats.estimatedEdgeFanout().orElse(Double.NaN);
+		long rows = stats.rows().orElse(0);
+		return fanout >= 1 && fanout <= rows ? rows * fanout : Double.NaN;
 	}
 
 	static double exactPair(SlotPlan left, SlotPlan right, RowState row, long mask) {
