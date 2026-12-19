@@ -567,6 +567,8 @@ class LmdbNativeStructuralCountTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.rangePartition.factor", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.degreePlanes", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "false")
 	void starCountsBeforeRootExpansion() {
 		starCounts(true);
 	}
@@ -676,7 +678,14 @@ class LmdbNativeStructuralCountTest {
 			assertThat(plan).containsPattern("structuralCount" + backend + "WorkersActual=2");
 		}
 		if (wordRows > 0) {
-			assertThat(plan).doesNotContainPattern("structuralCountPagesActual=[1-9]");
+			boolean parallel = LmdbNativeStructuralCount.PARALLEL.equals(route);
+			assertThat(plan).doesNotContainPattern("structuralCountPagesActual=[1-9]")
+					.containsPattern("structuralCountRangesActual=" + (parallel ? "8" : "1") + "\\b")
+					.containsPattern("structuralCountSeekHeadersActual=" + (parallel ? "[1-9]" : "0"))
+					.containsPattern("structuralCountScanHeadersActual=0\\b")
+					.containsPattern("structuralCountCopiedRowsActual=0\\b")
+					.containsPattern("structuralCountBatchRowsActual=0\\b")
+					.containsPattern("structuralCountPageNeighborsActual=0\\b");
 		}
 	}
 
