@@ -41,6 +41,31 @@ class LmdbNativeRunCountTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void rebindingTheSameViewInvalidatesTerminalDegrees(boolean compiled) throws Exception {
+		var shape = count(List.of(ROOT, FIRST, new LeftGroup(List.of(SECOND, new Probe(2, Operand.col(2), 3)))));
+		var kernel = compiled ? KernelCompilationTestSupport.compile(shape)
+				: LmdbNativeKernelInterpreter.forAggregate(shape);
+		var roots = new Runs(new long[] { 1 }, new long[] { 2 }, new long[] { 3 });
+		var types = new Runs(new long[] { 1, 2 }, new long[] { 1, 2 }, new long[0]);
+		long[][] values = { { 4, 5, 6 }, {} };
+		var classes = new Runs(values);
+		try {
+			for (int degree : new int[] { 0, 2 }) {
+				values[1] = new long[degree];
+				kernel.bind(context(roots, types, classes));
+				long[] result = new long[1];
+				assertThat(kernel.fill(result, 1)).isOne();
+				assertThat(result).containsExactly(7 + 2L * degree);
+				assertThat(kernel.fill(result, 1)).isZero();
+			}
+			assertThat(classes.finds).isEqualTo(4);
+		} finally {
+			kernel.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void optionalDegreeReusePreservesThePositionOfTheNullExtension(boolean compiled) throws Exception {
 		var publications = new Runs(new long[] { 1, 1 }, new long[] { 2 }, new long[] { 3 });
 		var types = new Runs(new long[] { 1, 1, 2 }, new long[0], new long[] { 2, 2 });
