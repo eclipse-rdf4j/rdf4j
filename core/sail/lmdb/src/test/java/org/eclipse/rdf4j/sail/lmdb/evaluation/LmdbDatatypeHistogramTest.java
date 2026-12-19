@@ -20,6 +20,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -51,6 +52,9 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbLiteral;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -118,6 +122,85 @@ public class LmdbDatatypeHistogramTest {
 			}
 		});
 		previousProperties.clear();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void mixedPageUsesVisibleLiteralWeightWhenAvailable(boolean covered) throws Exception {
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.uniformRowLiteralDatatype()).thenReturn(true);
+		when(page.rowCount()).thenReturn(1024);
+		when(page.rowAt(anyInt())).thenAnswer(call -> {
+			int index = call.getArgument(0);
+			return index == 0 ? ValueIds.createId(ValueIds.T_URI, 1)
+					: ValueIds.createCoreLiteralReferenceId(index, CoreDatatype.XSD.INT);
+		});
+		when(page.rowQuadCount(anyInt())).thenReturn(3L);
+		when(page.quadCount()).thenReturn(3072L);
+		when(page.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_LITERAL))
+				.thenReturn(covered ? 3069L : -1L);
+		assertThat(pageHistogram(page)).isEqualTo(Map.of(CoreDatatype.XSD.INT.getIri(), 3069L));
+		verify(page, times(covered ? 2 : 1024)).rowAt(anyInt());
+		verify(page, times(covered ? 0 : 1023)).rowQuadCount(anyInt());
+	}
+
+	@Test
+	void taggedLanguagePageUsesQuadCountWithoutRepresentative() throws Exception {
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.uniformRowTermKind()).thenReturn(true);
+		when(page.uniformRowLiteralDatatype()).thenReturn(true);
+		when(page.headerLiteralDatatypeTag(TermKindColumn.ROW))
+				.thenReturn(ValueIds.coreDatatypeTag(CoreDatatype.RDF.LANGSTRING));
+		when(page.rowCount()).thenReturn(5);
+		when(page.quadCount()).thenReturn(13L);
+		assertThat(pageHistogram(page)).isEqualTo(Map.of(CoreDatatype.RDF.LANGSTRING.getIri(), 13L));
+		verify(page, never()).firstRow();
+		verify(page, never()).rowAt(anyInt());
+	}
+
+	@Test
+	void mixedNonLiteralsNeedNoRepresentative() throws Exception {
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowCount()).thenReturn(7);
+		when(page.quadCount()).thenReturn(9L);
+		when(page.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_LITERAL)).thenReturn(0L);
+		assertThat(pageHistogram(page)).isEmpty();
+		verify(page, never()).rowAt(anyInt());
+	}
+
+	private static Map<Value, Long> pageHistogram(AdjacencyPageCursor page) throws Exception {
+		var source = mockScanSource(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		when(source.newProbe()).thenReturn(probe);
+		var catalog = mock(NativeLmdbQuerySource.WildcardAdjacency.class);
+		when(probe.wildcardAdjacency(true)).thenReturn(catalog);
+		when(catalog.predicateCount()).thenReturn(1);
+		var plan = mock(LmdbPrefixRunPlan.class);
+		when(plan.usesAdjacency()).thenReturn(true);
+		when(source.prefixRunPlan(any(), anyLong(), anyLong(), anyLong(), anyLong())).thenReturn(plan);
+		var predicates = mock(LmdbPrefixRunCursor.class);
+		when(source.prefixRuns(eq(plan), anyLong(), anyLong(), anyLong(), anyLong(), eq(false), any(), any()))
+				.thenReturn(predicates);
+		when(predicates.next()).thenReturn(true, false);
+		when(predicates.prefixValue(TripleIndex.PRED_IDX)).thenReturn(7L);
+		var plane = mock(NativeAdjacency.class);
+		when(probe.adjacency(7L, false)).thenReturn(plane);
+		when(plane.supportsKeyEnumeration()).thenReturn(true);
+		when(plane.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(plane.openPageCursor()).thenReturn(page);
+		when(page.advance()).thenReturn(true, false);
+		long unknown = LmdbNativeAggregateCompiler.UNKNOWN;
+		int field = TripleIndex.OBJ_IDX;
+		var step = new LmdbNativeDatatypeHistogram(source, plan, unknown, unknown, unknown, field, 1 << field,
+				"key", "count", mock(LmdbNativeEvaluationStrategy.class), null, null);
+		Map<Value, Long> actual = new HashMap<>();
+		try (var rows = step.evaluate(EmptyBindingSet.getInstance())) {
+			while (rows.hasNext()) {
+				var row = rows.next();
+				actual.put(row.getValue("key"), ((Literal) row.getValue("count")).longValue());
+			}
+		}
+		return actual;
 	}
 
 	@ParameterizedTest
@@ -334,6 +417,24 @@ public class LmdbDatatypeHistogramTest {
 			expected.merge(overlayLiteral.getDatatype().stringValue(), 1L, Long::sum);
 		}
 
+		assertThat(histogram(DATATYPE_HISTOGRAM)).isEqualTo(expected);
+	}
+
+	@Test
+	void histogramAfterDeleteCountsOnlyVisibleLanguageAndNumericTerms() {
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+		System.setProperty(SYNOPSIS_PROPERTY, "false");
+		Map<String, Long> expected = openMixedRepository(0);
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			var predicate = vf.createIRI(EX, "p");
+			conn.begin();
+			conn.remove(vf.createIRI(EX, "dup0"), predicate, vf.createLiteral(42));
+			conn.remove(vf.createIRI(EX, "s6"), predicate, vf.createLiteral("hello", "en"));
+			conn.commit();
+		}
+		expected.merge(CoreDatatype.XSD.INT.getIri().stringValue(), -1L, Long::sum);
+		expected.remove(CoreDatatype.RDF.LANGSTRING.getIri().stringValue());
 		assertThat(histogram(DATATYPE_HISTOGRAM)).isEqualTo(expected);
 	}
 
