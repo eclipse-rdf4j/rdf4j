@@ -79,6 +79,25 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 	private record Domains(int required, int weights, boolean exclude) {
 	}
 
+	private record WordStar(int common, boolean union) {
+	}
+
+	private WordStar wordStar() {
+		if (inputs != 3 || distinct || !(expression instanceof Binary join) || join.op() != Op.JOIN) {
+			return null;
+		}
+		Expr outer = join.left() instanceof Input ? join.left() : join.right();
+		Expr inner = join.left() instanceof Input ? join.right() : join.left();
+		if (!(outer instanceof Input c) || !(inner instanceof Binary pair)
+				|| pair.op() != Op.JOIN && pair.op() != Op.UNION
+				|| !(pair.left() instanceof Input a) || !(pair.right() instanceof Input b)
+				|| a.equals(b) || a.equals(c) || b.equals(c)) {
+			return null;
+		}
+		boolean union = pair.op() == Op.UNION;
+		return new WordStar(union || driver < 0 ? c.index() : driver, union);
+	}
+
 	private boolean planePair() {
 		return driver >= 0 && inputs == 2 && !distinct && expression instanceof Binary join && join.op() == Op.JOIN
 				&& join.left() instanceof Input a && join.right() instanceof Input b && a.index() != b.index();
@@ -200,6 +219,13 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 			GroupConsumer groups) {
 		if (cursors[0].countEntries != null) {
 			cursors[0].countEntries.interpreted++;
+		}
+		WordStar words = groups == null ? wordStar() : null;
+		if (words != null) {
+			var result = StructuralCountCursor.countRootWords(cursors, words.common(), words.union());
+			if (result != null) {
+				return result;
+			}
 		}
 		int[] code = new int[2 * LmdbNativeStructuralPlan.MAX_LEAF_OCCURRENCES - 1];
 		int length = emit(expression, code, 0);
@@ -324,6 +350,14 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 				""".replace("CLASS", name));
 		for (int i = 0; i < inputs; i++) {
 			out.append("StructuralCountCursor c").append(i).append(" = inputs[").append(i).append("];\n");
+		}
+		WordStar words = wordStar();
+		if (words != null) {
+			out.append("if (groups == null) { BigInteger result = StructuralCountCursor.countRootWords(inputs, ")
+					.append(words.common())
+					.append(", ")
+					.append(words.union())
+					.append("); if (result != null) return result; }\n");
 		}
 		if (planePair()) {
 			out.append("if (groups == null) { total = StructuralCountCursor.degreePlaneProduct(c0, c1); }\n");
