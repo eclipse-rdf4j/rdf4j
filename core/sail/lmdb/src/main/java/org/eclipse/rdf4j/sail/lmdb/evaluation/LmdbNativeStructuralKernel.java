@@ -79,6 +79,11 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 	private record Domains(int required, int weights, boolean exclude) {
 	}
 
+	private boolean planePair() {
+		return driver >= 0 && inputs == 2 && !distinct && expression instanceof Binary join && join.op() == Op.JOIN
+				&& join.left() instanceof Input a && join.right() instanceof Input b && a.index() != b.index();
+	}
+
 	private Domains domains() {
 		if (driver < 0 || !(expression instanceof Binary binary) || binary.op() == Op.UNION) {
 			return null;
@@ -208,7 +213,8 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 				&& (code[2] == ~Op.UNION.ordinal() || code[3] == ~Op.UNION.ordinal());
 		StructuralCountCursor driving = driver < 0 ? null : cursors[driver];
 		BigInteger high = BigInteger.ZERO;
-		long total = 0;
+		long total = groups == null && planePair() ? StructuralCountCursor.degreePlaneProduct(cursors[0], cursors[1])
+				: 0;
 		int required = inputs > 3 ? mandatory(expression) : 0;
 		int merged = 0;
 		keys: for (;;) {
@@ -318,6 +324,9 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 				""".replace("CLASS", name));
 		for (int i = 0; i < inputs; i++) {
 			out.append("StructuralCountCursor c").append(i).append(" = inputs[").append(i).append("];\n");
+		}
+		if (planePair()) {
+			out.append("if (groups == null) { total = StructuralCountCursor.degreePlaneProduct(c0, c1); }\n");
 		}
 		if (driver >= 0) {
 			out.append("StructuralCountCursor root = c").append(driver).append(";\nwhile (root.refill()) {\n");

@@ -33,6 +33,19 @@ final class CsfDegreeBlock {
 		return LeBytes.align8(4 + 2 * ((rows + 63) >>> 6));
 	}
 
+	static int copyLowPlanes(long address, int rows, long[] target) {
+		int width = UnsafeAccess.getIntLE(address);
+		if (width < 1 || width > 2) {
+			return 0;
+		}
+		long block = address + base(rows);
+		int words = ((rows + 63) >>> 6) * width;
+		for (int i = 0; i < words; i++) {
+			target[i] = UnsafeAccess.getLongLE(block + i * 8L);
+		}
+		return width;
+	}
+
 	private static int bytes(int rows, int width) {
 		return base(rows) + ((rows + 63) >>> 6) * width * Long.BYTES;
 	}
