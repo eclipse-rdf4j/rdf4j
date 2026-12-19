@@ -12,14 +12,17 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Binary;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Expr;
@@ -42,6 +45,117 @@ class LmdbNativeStructuralKernelTest {
 	private static final Input C = new Input(2);
 
 	private static final String WORDS = "rdf4j.lmdb.directAdjacency.weightedWords";
+
+	@Test
+	@SetSystemProperty(key = WORDS, value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void planeProductsMaskTailAndReplayDeclinesFromTheFirstRoot() {
+		var program = new LmdbNativeStructuralKernel(new Binary(Op.JOIN, A, B), 2, 0, false);
+		var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.SERIAL);
+		assertThat(compiled).isNotSameAs(program);
+		for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+			try {
+				for (int rows : new int[] { 63, 64, 65, 127, 128, 1024 }) {
+					checkPlanePair(program, kernel, rows, false, false, 0);
+				}
+				checkPlanePair(program, kernel, 65, true, false, 0);
+				checkPlanePair(program, kernel, 65, false, true, 0);
+				checkPlanePair(program, kernel, 65, false, false, 3);
+				try (var a = planeThenWideCursor(); var b = planeThenWideCursor()) {
+					var entries = new StructuralCountCursor.CountEntries();
+					a.countEntries = entries;
+					assertThat(kernel.count(new StructuralCountCursor[] { a, b }, program::wide))
+							.isEqualTo(BigInteger.valueOf(Long.MAX_VALUE).pow(2).add(BigInteger.valueOf(64 * 4)));
+					assertThat(entries.degreePlaneRows).isEqualTo(64);
+				}
+			} finally {
+				kernel.close();
+			}
+		}
+	}
+
+	private static StructuralCountCursor planeThenWideCursor() {
+		var adjacency = mock(NativeAdjacency.class);
+		var pages = mock(AdjacencyPageCursor.class, CALLS_REAL_METHODS);
+		when(adjacency.pageCount()).thenReturn(2L);
+		when(adjacency.openPageCursor()).thenReturn(pages);
+		when(pages.advance()).thenReturn(true, true, false);
+		when(pages.rowCount()).thenReturn(64, 1);
+		when(pages.firstRow()).thenReturn(1L, 65L);
+		when(pages.quadCount()).thenReturn(128L, Long.MAX_VALUE);
+		when(pages.rowAt(0)).thenReturn(65L);
+		when(pages.rowQuadCount(0)).thenReturn(Long.MAX_VALUE);
+		doAnswer(call -> {
+			long[] keys = call.getArgument(0);
+			long[] planes = call.getArgument(1);
+			for (int i = 0; i < 64; i++) {
+				keys[i] = i + 1;
+			}
+			planes[0] = -1L;
+			return 1;
+		}).when(pages).copyRootDegreePlanes(any(), any());
+		return StructuralCountCursor.open(adjacency, 0, -1, false, null);
+	}
+
+	private static void checkPlanePair(LmdbNativeStructuralKernel program, StructuralCountKernel kernel, int rows,
+			boolean mismatch, boolean decline, long lower) {
+		var decoded = new AtomicInteger();
+		boolean eligible = rows >= 64 && !mismatch && !decline && lower == 0;
+		try (var a = planeCursor(rows, false, false, lower, decoded);
+				var b = planeCursor(rows, mismatch, decline, lower, decoded)) {
+			var entries = new StructuralCountCursor.CountEntries();
+			a.countEntries = entries;
+			long expected = 0;
+			for (int i = 0; i < rows; i++) {
+				if (2L * i + 1 >= lower && !(mismatch && i == 32)) {
+					long degree = 1L + i % 4;
+					expected += degree * degree;
+				}
+			}
+			assertThat(kernel.count(new StructuralCountCursor[] { a, b }, program::wide)).isEqualTo(expected);
+			assertThat(entries.degreePlaneRows).isEqualTo(eligible ? rows : 0);
+			assertThat(decoded).hasValue(eligible ? 0 : 2 * rows);
+		}
+	}
+
+	private static StructuralCountCursor planeCursor(int rows, boolean mismatch, boolean decline, long lower,
+			AtomicInteger decoded) {
+		var adjacency = mock(NativeAdjacency.class);
+		var pages = mock(AdjacencyPageCursor.class, CALLS_REAL_METHODS);
+		when(adjacency.pageCount()).thenReturn(1L);
+		when(adjacency.openPageCursor()).thenReturn(pages);
+		when(pages.advance()).thenReturn(true, false);
+		when(pages.rowCount()).thenReturn(rows);
+		when(pages.firstRow()).thenReturn(1L);
+		when(pages.lastRow()).thenReturn(2L * rows - 1);
+		when(pages.quadCount()).thenReturn(rows / 4 * 10L + (rows % 4) * (rows % 4 + 1) / 2);
+		when(pages.rowAt(anyInt())).thenAnswer(call -> {
+			int i = call.getArgument(0);
+			return 2L * i + (mismatch && i == 32 ? 2 : 1);
+		});
+		when(pages.rowQuadCount(anyInt())).thenAnswer(call -> {
+			decoded.incrementAndGet();
+			return 1L + call.<Integer>getArgument(0) % 4;
+		});
+		doAnswer(call -> {
+			if (decline) {
+				return 0;
+			}
+			long[] keys = call.getArgument(0);
+			long[] planes = call.getArgument(1);
+			for (int i = 0; i < rows; i++) {
+				keys[i] = pages.rowAt(i);
+			}
+			// The final word deliberately has nonzero padding beyond the page's last rank.
+			for (int i = 0; i < rows; i += 64) {
+				planes[i / 32] = 0xaaaaaaaaaaaaaaaaL;
+				planes[i / 32 + 1] = 0xccccccccccccccccL;
+			}
+			return 2;
+		}).when(pages).copyRootDegreePlanes(any(), any());
+		return StructuralCountCursor.open(adjacency, lower, -1, false, null);
+	}
 
 	@Test
 	@SetSystemProperty(key = WORDS, value = "true")

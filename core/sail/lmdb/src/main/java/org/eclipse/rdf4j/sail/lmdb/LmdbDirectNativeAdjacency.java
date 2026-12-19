@@ -1526,6 +1526,11 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		}
 
 		@Override
+		public int copyRootDegreePlanes(long[] roots, long[] planes) {
+			return overlay == null ? delegate.copyRootDegreePlanes(roots, planes) : 0;
+		}
+
+		@Override
 		public int copyRootCounts(int fromRow, int length, long[] rootTarget, int rootOffset, long[] countTarget,
 				int countOffset) {
 			if (partial()) {

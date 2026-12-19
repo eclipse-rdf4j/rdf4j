@@ -488,6 +488,72 @@ class LmdbNativeStructuralCountTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.degreePlanes", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void alignedJoinConsumesStoredDegreePlanesInBothBackends() {
+		String body = "?s :planesA ?a ; :planesB ?b";
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var a = vf.createIRI("urn:ex:planesA");
+			var b = vf.createIRI("urn:ex:planesB");
+			var graph = vf.createIRI("urn:ex:g1");
+			var extra = vf.createIRI("urn:ex:g2");
+			var x = vf.createIRI("urn:ex:one");
+			var y = vf.createIRI("urn:ex:two");
+			int expected = 0;
+			int restricted = 0;
+			connection.begin();
+			for (int i = 0; i < 257; i++) {
+				var subject = vf.createIRI("urn:ex:planeRoot" + i);
+				connection.add(subject, a, x, graph);
+				connection.add(subject, b, x, graph);
+				if (i % 3 == 0) {
+					connection.add(subject, a, y, graph);
+				}
+				if (i % 5 == 0) {
+					connection.add(subject, b, y, graph);
+				}
+				if (i % 7 == 0) {
+					connection.add(subject, b, x, extra);
+				}
+				int left = i % 3 == 0 ? 2 : 1;
+				int right = i % 5 == 0 ? 2 : 1;
+				restricted += left * right;
+				expected += left * (right + (i % 7 == 0 ? 1 : 0));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+			assertThat(count(body, "nestedLoop")).isEqualTo(expected);
+			for (boolean compiled : new boolean[] { false, true }) {
+				System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(compiled));
+				String backend = compiled ? "Generated" : "Interpreted";
+				checkPlaneCount(connection, body, backend, expected, 257);
+				checkPlaneCount(connection, "GRAPH :g1 { " + body + " }", backend, restricted, 0);
+			}
+			System.setProperty("rdf4j.lmdb.directAdjacency.weightedWords", "false");
+			checkPlaneCount(connection, body, "Generated", expected, 0);
+		}
+	}
+
+	private static void checkPlaneCount(SailRepositoryConnection connection, String body, String backend,
+			int expected, int planeRows) {
+		var query = (SailTupleQuery) connection.prepareTupleQuery(
+				"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + body + "}");
+		query.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+		try (var rows = query.evaluate()) {
+			assertThat(((Literal) rows.next().getValue("c")).longValue()).isEqualTo(expected);
+			assertThat(rows.hasNext()).isFalse();
+		}
+		String plan = query.explain(Explanation.Level.Telemetry).toString();
+		assertThat(plan).contains("strategy: " + LmdbNativeStructuralCount.SERIAL)
+				.containsPattern("structuralCount" + backend + "EntriesActual=[1-9]")
+				.containsPattern("structuralCountDegreePlaneRowsActual=" + planeRows + "\\b");
+	}
+
+	@Test
 	void transactionLocalWritesCannotReuseBaseCounts() {
 		try (var connection = repository.getConnection()) {
 			connection.begin();
