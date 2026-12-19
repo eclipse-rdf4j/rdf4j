@@ -162,7 +162,8 @@ class StructuralCountCursorTest {
 		long[][] keys = { { 1, 2 }, { 2, 3 }, { 4, 5 } };
 		long[][] counts = { { 1, 1 }, { 2, 1 }, { 1, 1 } };
 		NativeAdjacency adjacency = mock(NativeAdjacency.class);
-		when(adjacency.openPageCursor()).thenReturn(pages(keys, counts, 0, 3));
+		var cursorPages = pages(keys, counts, 0, 3);
+		when(adjacency.openPageCursor()).thenReturn(cursorPages);
 		try (var cursor = StructuralCountCursor.open(adjacency, 0, 4, false, null)) {
 			var copies = cursor.observePageCopies();
 			assertRows(cursor, 1, 1, 2, 3, 3, 1);
