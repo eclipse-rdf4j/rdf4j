@@ -17,9 +17,11 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.atMostOnce;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
@@ -91,36 +93,54 @@ class LmdbAdjacencyBlockOverlayTest {
 	void sortedBatchUsesLatestRowsButHonorsEarlierReadCutoffs() {
 		long key = ValueIds.createId(ValueIds.T_URI, 17);
 		var first = generation(1, key);
-		var removed = generation(2, key);
-		var restored = generation(3, key);
+		long otherKey = ValueIds.createId(ValueIds.T_URI, 18);
+		var afterHit = generation(2, otherKey);
+		var removed = generation(3, key);
+		var afterRemoval = generation(4, otherKey);
+		var restored = generation(5, key);
+		when(afterHit.find(key, 0, 130)).thenReturn(LmdbAdjacencyDeltaGeneration.NO_VERSION);
+		when(afterRemoval.find(key, 0, 130)).thenReturn(LmdbAdjacencyDeltaGeneration.NO_VERSION);
 		when(first.handleAt(0)).thenReturn(11L);
 		when(removed.handleAt(0)).thenReturn(LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE);
 		when(restored.handleAt(0)).thenReturn(17L);
 		when(first.find(key, 0, 130)).thenReturn(11L);
 		when(removed.find(key, 0, 130)).thenReturn(LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE);
 		when(restored.find(key, 0, 130)).thenReturn(17L);
-		var overlays = indexed(first, removed, restored);
+		var overlays = indexed(first, afterHit, removed, afterRemoval, restored);
 		try {
 			var state = mock(LmdbAdjacencyPublishedState.class);
 			when(state.base()).thenReturn(mock(LmdbInMemoryAdjacencyIndex.class));
 			when(state.overlays()).thenReturn(overlays);
-			for (long revision = 1; revision <= 3; revision++) {
+			for (long revision = 1; revision <= 5; revision++) {
 				var view = mock(LmdbAdjacencyReadView.class);
 				when(view.state()).thenReturn(state);
 				when(view.snapshotRevision()).thenReturn(revision);
 				try (var adjacency = new LmdbDirectNativeAdjacency(view, 130, -1, 0,
-						new LmdbAdjacencyArenaCatalog[4], mock(LmdbAdjacencyContextCatalog.class), Runnable::run)) {
-					long expected = revision == 2 ? LmdbDirectNativeAdjacency.NOT_FOUND
-							: LmdbDirectNativeAdjacency.packHandle((int) revision, revision == 1 ? 11 : 17);
+						new LmdbAdjacencyArenaCatalog[6], mock(LmdbAdjacencyContextCatalog.class), Runnable::run)) {
+					long expected = switch ((int) revision) {
+					case 1, 2 -> LmdbDirectNativeAdjacency.packHandle(1, 11);
+					case 3, 4 -> LmdbDirectNativeAdjacency.NOT_FOUND;
+					default -> LmdbDirectNativeAdjacency.packHandle(5, 17);
+					};
 					assertThat(adjacency.find(key)).isEqualTo(expected);
-					clearInvocations(first, removed, restored);
+					clearInvocations(first, afterHit, removed, afterRemoval, restored);
 					long[] handles = new long[4];
 					assertThat(adjacency.findBatch(new long[] { key, key, key }, 0, 3, handles, 1))
-							.isEqualTo(revision == 2 ? 0 : 3);
+							.isEqualTo(expected == LmdbDirectNativeAdjacency.NOT_FOUND ? 0 : 3);
 					assertThat(handles).containsExactly(0, expected, expected, expected);
-					if (revision == 3) {
-						verify(restored, never()).find(anyLong(), anyInt(), anyLong());
+					if (revision == 5) {
+						for (var generation : List.of(first, afterHit, removed, afterRemoval, restored)) {
+							verify(generation, never()).find(anyLong(), anyInt(), anyLong());
+						}
 						verify(restored).handleAt(0);
+					} else {
+						// One backward search for all three lanes, stopping at the first visible hit or tombstone.
+						var search = inOrder(first, afterHit, removed, afterRemoval, restored);
+						if (revision == 2 || revision == 4) {
+							search.verify(revision == 2 ? afterHit : afterRemoval).find(key, 0, 130);
+						}
+						search.verify(revision <= 2 ? first : removed).find(key, 0, 130);
+						verifyNoMoreInteractions(first, afterHit, removed, afterRemoval, restored);
 					}
 				}
 			}
