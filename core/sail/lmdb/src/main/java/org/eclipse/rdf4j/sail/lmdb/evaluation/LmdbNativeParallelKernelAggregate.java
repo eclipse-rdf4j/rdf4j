@@ -2283,21 +2283,6 @@ final class LmdbNativeParallelKernelAggregate {
 
 	static final AtomicLong DONATION_GROUPS = new AtomicLong();
 
-	private static boolean integerShardReduction(LmdbNativeKernelLowering.Lowered lowered) {
-		var root = LmdbNativeKernelPartitions.partitionableRootProducer(lowered.kernel.pipeline);
-		var schedule = root == null ? null : lowered.kernel.producerSchedules.forNode(root);
-		var site = schedule == null ? null : schedule.pageSite(lowered.kernel);
-		if (site == null || !site.reduce() || site.filter() < 0) {
-			return false;
-		}
-		var hook = lowered.bindings.filterHooks[site.filter()];
-		if (hook.argSlots.length != 1) {
-			return false;
-		}
-		var predicate = LmdbNativePagePredicate.compile(hook.source.filter, hook.argSlots[0]);
-		return predicate != null && predicate.test() instanceof LmdbNativePagePredicate.IntegerTest;
-	}
-
 	private static KeyWindows aggregateDonation(LmdbNativeKernelLowering.Lowered lowered, RowState row,
 			OrdinalWindows ranges, int workers) {
 		int keys = LmdbRuntimeProperties.active().nativeParallelDonationWindowKeys();
@@ -2346,7 +2331,7 @@ final class LmdbNativeParallelKernelAggregate {
 				: aggregateWindows(units, threads, splitDictionary ? rootKeys : 0L,
 						weightRoots ? directory : null);
 		OrdinalWindows ranges = !rootTasks && rootAdjacency >= 0 && partitionPlan != null
-				&& partitionPlan.usesPages() && integerShardReduction(lowered)
+				&& partitionPlan.usesPages() && LmdbNativeKernelPartitions.integerShardFilter(lowered, true)
 						? initial.alignToShards(directory, threads)
 						: initial;
 		ConcurrentLinkedQueue<RootTask> taskQueue = rootTasks ? new ConcurrentLinkedQueue<>() : null;

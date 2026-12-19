@@ -517,12 +517,26 @@ final class LmdbNativeParallelKernelRows {
 			}
 			NativeLmdbQuerySource.ParallelSource[] sources;
 			ConcurrentLinkedQueue<long[]> ranges;
+			boolean pageWindows;
 			try {
 				// Position immutable work before opening worker readers or reserving build memory. A
 				// failed or cancelled directory lookup owns only the task reservation at this point.
-				ranges = rootScan >= 0 || composedWork != null ? null
-						: LmdbNativeKernelPartitions.ranges(rootKeys, threads, rangesPerWorker(rank != null),
-								rootAdjacency < 0 || rank != null ? null : queryViews[rootAdjacency]);
+				// Page windows expose complete shard bounds. Ranked or bounded streams retain key order.
+				pageWindows = false;
+				ranges = null;
+				if (rootScan < 0 && composedWork == null) {
+					var view = rootAdjacency < 0 || rank != null ? null : queryViews[rootAdjacency];
+					if (view != null && unrestrictedRows(row, emit) && !bindings.adjacencies[rootAdjacency].bySubject
+							&& LmdbNativeKernelPartitions.integerShardFilter(lowered, false)) {
+						ranges = LmdbNativeKernelPartitions.pageRanges(rootAdjacency, view, threads,
+								rangesPerWorker(false));
+						pageWindows = ranges != null;
+					}
+					if (!pageWindows) {
+						ranges = LmdbNativeKernelPartitions.ranges(rootKeys, threads, rangesPerWorker(rank != null),
+								view);
+					}
+				}
 				sources = row.source.openParallelSources(threads);
 			} catch (IOException e) {
 				reservation.close();
@@ -555,6 +569,7 @@ final class LmdbNativeParallelKernelRows {
 			Supplier<JaninoKernel> workerFactory = () -> kernelFactory.apply(workerKernelFinal);
 			int fillRows = LmdbNativeKernelExecution.boundedScanFill(arg, row, FILL_ROWS);
 			RowCursor cursor = start(lowered, rootAdjacency, rootDomain, rootWildcard, rootScan, domains, ranges,
+					pageWindows,
 					scanPartitions,
 					sources, threads, row, workerFactory, composedWork, kernelFactory, reservation, emit,
 					distinctAuthority,
@@ -571,6 +586,11 @@ final class LmdbNativeParallelKernelRows {
 	// Experimental until paired timing demonstrates that the saved tail covers each extra kernel bind.
 	static final String DONATION_WINDOW_KEYS = "rdf4j.lmdb.nativeParallel.donationWindowKeys";
 	static final AtomicLong DONATION_GROUPS = new AtomicLong();
+
+	private static boolean unrestrictedRows(RowState row, Emit emit) {
+		return !row.encounterOrderRequired && !row.remainingDemand().bounded() && !emit.distinct
+				&& emit.mods.orderKeys == null && emit.mods.offset == 0L && emit.mods.limit < 0L;
+	}
 
 	private static KeyWindows rowDonation(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency,
 			Queue<long[]> windows, RowState row, Emit emit, int workers, NativeParallelRank ranking) {
@@ -598,16 +618,17 @@ final class LmdbNativeParallelKernelRows {
 	 */
 	private static RowCursor start(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency, int rootDomain,
 			int rootWildcard, int rootScan, LmdbNativeKernelBindings.BoundDomains domains,
-			ConcurrentLinkedQueue<long[]> ranges, LmdbRootScanPartition[] scanPartitions,
+			ConcurrentLinkedQueue<long[]> ranges, boolean pageWindows, LmdbRootScanPartition[] scanPartitions,
 			NativeLmdbQuerySource.ParallelSource[] sources, int threads, RowState row,
 			Supplier<JaninoKernel> kernelFactory, List<Morsel> composedWork,
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
 			LmdbNativeParallelPipelines.TaskReservation reservation, Emit emit,
 			NativeTermAuthority distinctAuthority,
 			Reservation workerMemory, NativeParallelRank rank, int fillRows) {
-		// One work queue either way: key-ordinal windows over an adjacency or domain root, or planned scan ranges.
+		// One work queue either way: page or key windows over an adjacency or domain root, or planned scan ranges.
 		Queue<Morsel> composedQueue = composedWork == null ? null : new ConcurrentLinkedQueue<>(composedWork);
-		var donation = composedQueue == null ? rowDonation(lowered, rootAdjacency, ranges, row, emit, threads, rank)
+		var donation = !pageWindows && composedQueue == null
+				? rowDonation(lowered, rootAdjacency, ranges, row, emit, threads, rank)
 				: null;
 		if (donation != null) {
 			DONATION_GROUPS.incrementAndGet();
@@ -618,8 +639,7 @@ final class LmdbNativeParallelKernelRows {
 		// Only independent, finite ordinal windows of a full terminal stream can prefer locality. In particular
 		// a short demand must retain the shared queue's ability to accept a burst from any one worker.
 		boolean preferRanges = ranges != null && donation == null && rank == null && row.terminalKernelOutput
-				&& !row.encounterOrderRequired && !row.remainingDemand().bounded() && !emit.distinct
-				&& emit.mods.orderKeys == null && emit.mods.offset == 0L && emit.mods.limit < 0L;
+				&& unrestrictedRows(row, emit);
 		PageOutput output = new PageOutput(threads, preferRanges);
 		AtomicReference<Throwable> failure = new AtomicReference<>();
 		AtomicReference<RuntimeException> ownerCancellation = new AtomicReference<>();
@@ -686,7 +706,8 @@ final class LmdbNativeParallelKernelRows {
 										row.cancellation);
 								runWorker(lowered, rootAdjacency, rootDomain, rootWildcard, rootScan, domains, source,
 										row, workerCancellation,
-										workerRanges, scanQueue, output, kernelFactory, failure, ownerCancellation,
+										workerRanges, pageWindows, scanQueue, output, kernelFactory, failure,
+										ownerCancellation,
 										cancelled,
 										composedQueue, firstArm, morselFactory,
 										startup,
@@ -975,7 +996,7 @@ final class LmdbNativeParallelKernelRows {
 	private static void runWorker(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency, int rootDomain,
 			int rootWildcard, int rootScan, LmdbNativeKernelBindings.BoundDomains domains,
 			NativeLmdbQuerySource source, RowState consumerRow, NativeCancellationToken workerCancellation,
-			Queue<long[]> ranges,
+			Queue<long[]> ranges, boolean pageWindows,
 			Queue<LmdbRootScanPartition> scanQueue,
 			PageOutput output, Supplier<JaninoKernel> kernelFactory, AtomicReference<Throwable> failure,
 			AtomicReference<RuntimeException> ownerCancellation, AtomicBoolean cancelled,
@@ -1127,8 +1148,11 @@ final class LmdbNativeParallelKernelRows {
 						scanner.restrictRootScan(rootScan, scanPartition);
 					} else if (rootAdjacency >= 0) {
 						windowViews = views.clone();
-						windowViews[rootAdjacency] = new LmdbNativeKernelPartitions.KeyWindowView(views[rootAdjacency],
-								range[0], range[1]);
+						windowViews[rootAdjacency] = pageWindows
+								? new LmdbNativeKernelPartitions.PageWindowView(views[rootAdjacency], range[0],
+										range[1])
+								: new LmdbNativeKernelPartitions.KeyWindowView(views[rootAdjacency],
+										range[0], range[1]);
 					} else if (rootDomain >= 0) {
 						windowDomains = domains.window(rootDomain, range[0], range[1]);
 					} else {

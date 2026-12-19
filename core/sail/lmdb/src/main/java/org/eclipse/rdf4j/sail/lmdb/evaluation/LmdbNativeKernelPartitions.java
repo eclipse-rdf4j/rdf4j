@@ -1020,6 +1020,47 @@ final class LmdbNativeKernelPartitions {
 		}
 	}
 
+	static boolean integerShardFilter(LmdbNativeKernelLowering.Lowered lowered, boolean requireReduction) {
+		var root = LmdbNativeKernelPartitions.partitionableRootProducer(lowered.kernel.pipeline);
+		var schedule = root == null ? null : lowered.kernel.producerSchedules.forNode(root);
+		var site = schedule == null ? null : schedule.pageSite(lowered.kernel);
+		if (site == null || requireReduction && !site.reduce() || site.filter() < 0) {
+			return false;
+		}
+		if (!requireReduction
+				&& (schedule.aggregate || schedule.contextObserved || schedule.layout.contextMatch() != null
+						|| schedule.layout.excludeDefault() || schedule.nextIndex != lowered.kernel.pipeline.size())) {
+			return false;
+		}
+		var hook = lowered.bindings.filterHooks[site.filter()];
+		if (hook.argSlots.length != 1) {
+			return false;
+		}
+		var predicate = LmdbNativePagePredicate.compile(hook.source.filter, hook.argSlots[0]);
+		return predicate != null && predicate.test() instanceof LmdbNativePagePredicate.IntegerTest;
+	}
+
+	static ConcurrentLinkedQueue<long[]> pageRanges(int index, NativeLmdbQuerySource.NativeAdjacency view,
+			int threads, int rangesPerWorker) {
+		var plan = planAdjacency(index, view, true, false, 2L * threads);
+		if (plan == null || !plan.usesPages()) {
+			return null;
+		}
+		long pages = plan.unitCount();
+		var windows = new OrdinalWindows(pages, Math.toIntExact(rangeCount(pages, threads, rangesPerWorker)));
+		return ranges(windows.alignToShards(view, threads));
+	}
+
+	private static ConcurrentLinkedQueue<long[]> ranges(OrdinalWindows windows) {
+		ConcurrentLinkedQueue<long[]> ranges = new ConcurrentLinkedQueue<>();
+		for (int i = 0; i < windows.count(); i++) {
+			long[] pair = new long[2];
+			windows.claim(pair);
+			ranges.add(pair);
+		}
+		return ranges;
+	}
+
 	/** Contiguous ordinal windows {@code [from, to)} covering {@code [0, total)}, over-partitioned for stealing. */
 	static ConcurrentLinkedQueue<long[]> ranges(long total, int threads, int rangesPerWorker) {
 		return ranges(total, threads, rangesPerWorker, null);
@@ -1027,17 +1068,12 @@ final class LmdbNativeKernelPartitions {
 
 	static ConcurrentLinkedQueue<long[]> ranges(long total, int threads, int rangesPerWorker,
 			NativeLmdbQuerySource.NativeAdjacency directory) {
-		ConcurrentLinkedQueue<long[]> ranges = new ConcurrentLinkedQueue<>();
 		long chunkCount = rangeCount(total, threads, rangesPerWorker);
 		if (directory != null && chunkCount < Integer.MAX_VALUE) {
 			var windows = new OrdinalWindows(total, (int) chunkCount, directory);
-			for (int i = 0; i < windows.count(); i++) {
-				long[] pair = new long[2];
-				windows.claim(pair);
-				ranges.add(pair);
-			}
-			return ranges;
+			return ranges(windows);
 		}
+		ConcurrentLinkedQueue<long[]> ranges = new ConcurrentLinkedQueue<>();
 		if (chunkCount == 0L) {
 			return ranges;
 		}

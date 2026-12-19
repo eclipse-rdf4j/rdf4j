@@ -149,6 +149,12 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 			while (nextRow == rows) {
 				row.cursorCancellation().checkpointNow();
 				program.finishPage();
+				int consumed = program.tryAdvanceShard(pages, false);
+				if (consumed < 0) {
+					ordinal -= consumed;
+					filter.recordPageOutcome(false, pages.quadCount());
+					continue;
+				}
 				if (!pages.advance()) {
 					return false;
 				}

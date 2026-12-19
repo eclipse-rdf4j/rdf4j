@@ -548,12 +548,11 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 			pageRootBatchFrom = -1;
 			pageRootBatchSize = 0;
 			while (true) {
-				if (pageProgram != null && pageOrdinal != 0L) {
-					pageProgram.finishPage();
-				}
-				// The schedule only enables reduction for a single filter and an unrestricted weighted count.
-				if (reducePage && pageProgram != null) {
-					int consumed = pageProgram.tryAdvanceShard(pages);
+				if (pageProgram != null) {
+					if (pageOrdinal != 0L) {
+						pageProgram.finishPage();
+					}
+					int consumed = pageProgram.tryAdvanceShard(pages, reducePage);
 					if (consumed != 0) {
 						checkCancelled();
 						pageOrdinal += Math.abs(consumed);

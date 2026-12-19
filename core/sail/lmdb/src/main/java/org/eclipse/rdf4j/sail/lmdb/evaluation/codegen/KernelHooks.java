@@ -35,8 +35,11 @@ public interface KernelHooks {
 		/** Negative rejects the page, zero retains ordinary execution, positive proves every key matches. */
 		int decision(long pageOrdinal, AdjacencyPageCursor page);
 
-		/** Signed number of pages consumed by a complete aggregate proof. Zero requests ordinary evaluation. */
-		default int tryAdvanceShard(AdjacencyPageCursor pages) {
+		/**
+		 * Negative skips a rejected shard. Only a reducing consumer can accept a positive weighted witness. Zero leaves
+		 * the cursor in place for ordinary evaluation.
+		 */
+		default int tryAdvanceShard(AdjacencyPageCursor pages, boolean reduce) {
 			return 0;
 		}
 
