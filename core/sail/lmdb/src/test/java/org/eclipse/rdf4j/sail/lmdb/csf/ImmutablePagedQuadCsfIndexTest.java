@@ -807,6 +807,64 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void clippedHubSkipsLongContinuationChain() {
+		long hub = id(1, 10);
+		List<List<Row>> fragments = new ArrayList<>();
+		boolean[] continuations = new boolean[66];
+		fragments.add(List.of(new Row(hub - 128, new long[] { id(1, 1) }, new long[1]),
+				new Row(hub, new long[] { id(1, 2) }, new long[1])));
+		for (int i = 1; i <= 64; i++) {
+			fragments.add(List.of(new Row(hub, new long[] { id(1, i + 2) }, new long[1])));
+			continuations[i] = true;
+		}
+		fragments.add(List.of(new Row(hub + 128, new long[] { id(1, 80) }, new long[1]),
+				new Row(hub + 256, new long[] { id(1, 90) }, new long[1])));
+		try (var index = buildFragments(0, 0, fragments, continuations)) {
+			var domain = index.keyDomain(0, 0);
+			long[] roots = new long[2];
+			long[] counts = new long[2];
+			for (int batch : new int[] { 1, 2 }) {
+				var cursor = domain.cursor(1, 3);
+				long before = CompactCsfPageReader.DECODES.sum();
+				assertThat(cursor.fillRootCounts(roots, 0, counts, 0, batch)).isEqualTo(batch);
+				if (batch == 1) {
+					assertThat(cursor.key()).isEqualTo(hub);
+					assertThat(cursor.edgeCount()).isEqualTo(65);
+					assertThat(cursor.fillRootCounts(roots, 1, counts, 1, 1)).isOne();
+				}
+				assertThat(roots).containsExactly(hub, hub + 128);
+				assertThat(counts).containsExactly(65, 1);
+				assertThat(cursor.key()).isEqualTo(hub + 128);
+				assertThat(cursor.advance()).isFalse();
+				assertThat(CompactCsfPageReader.DECODES.sum() - before).isLessThanOrEqualTo(2);
+			}
+			var interrupted = domain.cursor(1, 3);
+			var cancelled = new IllegalStateException("cancelled during extent search");
+			int[] polls = { 0 };
+			interrupted.setCancellationPoll(() -> {
+				if (++polls[0] == 3) {
+					throw cancelled;
+				}
+			});
+			assertThatThrownBy(() -> interrupted.fillRootCounts(roots, 0, counts, 0, 1)).isSameAs(cancelled);
+
+			var mixed = domain.cursor(1, 3);
+			assertThat(mixed.fillRootCounts(roots, 0, counts, 0, 1)).isOne();
+			assertThat(mixed.neighborAt(0)).isEqualTo(id(1, 2));
+			assertThat(mixed.neighborAt(64)).isEqualTo(id(1, 66));
+			assertThat(mixed.advance()).isTrue();
+			assertThat(mixed.key()).isEqualTo(hub + 128);
+			assertThat(mixed.neighborAt(0)).isEqualTo(id(1, 80));
+			assertThat(mixed.advance()).isFalse();
+
+			var last = domain.cursor(1, 2);
+			assertThat(last.fillRootCounts(roots, 0, counts, 0, 1)).isOne();
+			assertThat(last.neighborAt(64)).isEqualTo(id(1, 66));
+			assertThat(last.advance()).isFalse();
+		}
+	}
+
+	@Test
 	void findsFragmentContinuationWhoseRowIsNotFirstInPrecedingShard() {
 		long row = 2_932_299_266L;
 		try (ImmutablePagedQuadCsfIndex index = buildFragments(0, 0, List.of(
