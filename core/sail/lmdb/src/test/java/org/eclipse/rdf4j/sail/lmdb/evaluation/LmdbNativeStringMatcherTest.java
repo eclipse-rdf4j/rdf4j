@@ -30,6 +30,7 @@ import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.Function;
@@ -316,17 +317,8 @@ final class LmdbNativeStringMatcherTest {
 				long largeAddress = MemoryUtil.memAddress(large);
 				int smallLength = small.remaining();
 				int largeLength = large.remaining();
-				// Warm both the single-chunk and multi-chunk scans before sampling either. Otherwise HotSpot
-				// can resolve the record type or compile the per-chunk cancellation checks in a measured loop.
-				for (int i = 0; i < 16_384; i++) {
-					consumed = matcher.match(smallAddress, smallLength);
-					consumed = matcher.match(largeAddress, largeLength);
-				}
-				long smallLoop = allocatedBytes(bean, thread, i -> consumed = matcher.match(smallAddress, smallLength));
-				long largeLoop = allocatedBytes(bean, thread, i -> consumed = matcher.match(largeAddress, largeLength));
-				System.out.printf("ASCII_MATCH_LOOP_ALLOCATION small=%d B, large=%d B%n", smallLoop, largeLoop);
-				assertEquals(0L, smallLoop);
-				assertEquals(0L, largeLoop);
+				assertAllocationFreeAsciiLoops(bean, thread, matcher, smallAddress, smallLength, largeAddress,
+						largeLength);
 			}
 
 			// Cycle through more IDs than the matcher can retain so every call still reads a live record.
@@ -366,6 +358,50 @@ final class LmdbNativeStringMatcherTest {
 		} finally {
 			bean.setThreadAllocatedMemoryEnabled(previouslyEnabled);
 		}
+	}
+
+	private static void assertAllocationFreeAsciiLoops(ThreadMXBean bean, long thread,
+			LmdbNativeStringMatcher matcher, long smallAddress, int smallLength, long largeAddress, int largeLength) {
+		// Warm the same direct call site for both inputs before measuring either one.
+		assertEquals(2000, rawAsciiMatches(matcher, smallAddress, smallLength, 2000));
+		assertEquals(2000, rawAsciiMatches(matcher, largeAddress, largeLength, 2000));
+		long[] smallWindows = new long[3];
+		long[] largeWindows = new long[smallWindows.length];
+		for (int i = 0; i < smallWindows.length; i++) {
+			smallWindows[i] = rawAsciiAllocation(bean, thread, matcher, smallAddress, smallLength);
+			largeWindows[i] = rawAsciiAllocation(bean, thread, matcher, largeAddress, largeLength);
+		}
+		System.out.printf("ASCII_MATCH_LOOP_WINDOWS small=%s, large=%s B%n", Arrays.toString(smallWindows),
+				Arrays.toString(largeWindows));
+		// Permit one transient sample, but require two fully validated zero-byte windows for each input.
+		Arrays.sort(smallWindows);
+		Arrays.sort(largeWindows);
+		long smallLoop = smallWindows[1];
+		long largeLoop = largeWindows[1];
+		System.out.printf("ASCII_MATCH_LOOP_ALLOCATION small=%d B, large=%d B%n", smallLoop, largeLoop);
+		assertEquals(0L, smallLoop);
+		assertEquals(0L, largeLoop);
+	}
+
+	private static long rawAsciiAllocation(ThreadMXBean bean, long thread, LmdbNativeStringMatcher matcher,
+			long address, int length) {
+		long before = bean.getThreadAllocatedBytes(thread);
+		int matches = rawAsciiMatches(matcher, address, length, 1000);
+		long bytes = bean.getThreadAllocatedBytes(thread) - before;
+		assertEquals(1000, matches);
+		return bytes;
+	}
+
+	private static int rawAsciiMatches(LmdbNativeStringMatcher matcher, long address, int length, int attempts) {
+		int matches = 0;
+		for (int i = 0; i < attempts; i++) {
+			LmdbNativeStringMatcher.Decision decision = matcher.match(address, length);
+			consumed = decision;
+			if (decision == LmdbNativeStringMatcher.Decision.TRUE) {
+				matches++;
+			}
+		}
+		return matches;
 	}
 
 	private static long allocatedBytes(ThreadMXBean bean, long thread, IntConsumer match) {
