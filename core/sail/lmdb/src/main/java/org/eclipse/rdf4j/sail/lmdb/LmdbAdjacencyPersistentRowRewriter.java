@@ -341,42 +341,46 @@ final class LmdbAdjacencyPersistentRowRewriter {
 			return rewriteRange(registry, old, mutations, from, to, contexts, maxLeafEdges, maxLeafBytes, counters);
 		}
 		int oldCount = Math.toIntExact(old.count);
-		long[] oldNeighbors = new long[oldCount];
-		long[] oldContexts = new long[oldCount];
+		// Reserve one leading slot per mutation. Each insertion uses at most one slot, so the
+		// forward merge cannot overwrite an unread pair, even when all inserts precede the leaf.
+		int oldAt = to - from;
+		int capacity = Math.addExact(oldCount, oldAt);
+		long[] neighbors = new long[capacity];
+		long[] rawContexts = new long[capacity];
 		LmdbAdjacencyRunCodec.SourceSlice oldSlice = new LmdbAdjacencyRunCodec.SourceSlice(registry, old.sourceId,
 				old.sourceRef, old.sourceOrdinal, old.count, old.firstNeighbor, old.firstContext, old.kind);
-		int copied = LmdbAdjacencyRunCodec.copy(oldSlice, contexts, old.sourceOrdinal, oldCount, oldNeighbors, 0,
-				oldContexts, 0);
+		int copied = LmdbAdjacencyRunCodec.copy(oldSlice, contexts, old.sourceOrdinal, oldCount, neighbors, oldAt,
+				rawContexts, oldAt);
 		if (copied != oldCount) {
 			throw new IllegalStateException("persistent leaf copy returned " + copied + " of " + oldCount);
 		}
 		counters.decodedPairs = Math.addExact(counters.decodedPairs, oldCount);
 
-		int capacity = Math.addExact(oldCount, to - from);
-		long[] neighbors = new long[capacity];
-		long[] rawContexts = new long[capacity];
-		int oldAt = 0;
 		int mutation = from;
 		int output = 0;
 		boolean changed = false;
-		while (oldAt < oldCount || mutation < to) {
+		while (oldAt < capacity || mutation < to) {
 			if (mutation >= to) {
-				neighbors[output] = oldNeighbors[oldAt];
-				rawContexts[output++] = oldContexts[oldAt++];
-				continue;
+				int remaining = capacity - oldAt;
+				if (output != oldAt) {
+					System.arraycopy(neighbors, oldAt, neighbors, output, remaining);
+					System.arraycopy(rawContexts, oldAt, rawContexts, output, remaining);
+				}
+				output += remaining;
+				break;
 			}
 			long mutationNeighbor = mutations.neighborAt(mutation);
 			long mutationContext = mutations.contextAt(mutation);
-			int cmp = oldAt >= oldCount ? 1
-					: LmdbAdjacencyRunCodec.comparePairsUnsigned(oldNeighbors[oldAt], oldContexts[oldAt],
+			int cmp = oldAt >= capacity ? 1
+					: LmdbAdjacencyRunCodec.comparePairsUnsigned(neighbors[oldAt], rawContexts[oldAt],
 							mutationNeighbor, mutationContext);
 			if (cmp < 0) {
-				neighbors[output] = oldNeighbors[oldAt];
-				rawContexts[output++] = oldContexts[oldAt++];
+				neighbors[output] = neighbors[oldAt];
+				rawContexts[output++] = rawContexts[oldAt++];
 			} else if (cmp == 0) {
 				if (mutations.addAt(mutation)) {
-					neighbors[output] = oldNeighbors[oldAt];
-					rawContexts[output++] = oldContexts[oldAt];
+					neighbors[output] = neighbors[oldAt];
+					rawContexts[output++] = rawContexts[oldAt];
 				} else {
 					changed = true;
 				}
@@ -406,7 +410,7 @@ final class LmdbAdjacencyPersistentRowRewriter {
 
 	private static void appendPreparedLeaves(long[] neighbors, long[] contexts, int from, int to,
 			ContextCatalog contextCatalog, long maxLeafBytes, List<TreeChild> output, Counters counters) {
-		LmdbAdjacencyRunCodec.Encoder encoder = LmdbAdjacencyRunCodec.preparingEncoder(contextCatalog);
+		LmdbAdjacencyRunCodec.Encoder encoder = LmdbAdjacencyRunCodec.preparingEncoder(contextCatalog, to - from);
 		boolean ordered = true;
 		for (int i = from; i < to; i++) {
 			encoder.accept(neighbors[i], contexts[i]);

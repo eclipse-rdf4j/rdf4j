@@ -12,13 +12,17 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.List;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
+
+import com.sun.management.ThreadMXBean;
 
 class LmdbAdjacencySupernodeRewriterTest {
 
@@ -157,6 +161,66 @@ class LmdbAdjacencySupernodeRewriterTest {
 			sourceArena.close();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void leadingInsertionsFillAllReservedSlotsAndPreserveTheTail() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 24);
+		try (var arena = new LmdbAdjacencyArena(1 << 20);
+				var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+				var base = LmdbAdjacencyArenaCatalog.of(arena)) {
+			long original = base.packHandle(0, encodeEvenNeighbors(arena, contexts, 64));
+			var old = new LmdbAdjacencyDeltaApplier.OldRun(base, contexts, original);
+			var edits = mutations(new long[] { 901, 902, 903 }, new boolean[] { true, true, true });
+			var rewrite = LmdbAdjacencySupernodeRewriter.plan(old, edits, contexts, 8, 1L << 20,
+					base.sourceRegistry());
+			var sizing = new LmdbAdjacencyArenaSizingPlan(1L << 20);
+			rewrite.plan(sizing);
+			sizing.seal();
+			var charge = account.tryCharge(MemoryKind.DELTA, sizing.capacityBytes());
+			assertThat(charge).isNotNull();
+			var target = new LmdbAdjacencyArena(sizing);
+			try (var owner = new LmdbAdjacencyDeltaArenaOwner(target, charge);
+					var next = LmdbAdjacencyArenaCatalog.composed(base, owner, rewrite.reusedSlices())) {
+				long handle = next.packHandle(1, rewrite.write(target, next));
+				assertThat(LmdbAdjacencyRunCodec.edgeCount(next, handle)).isEqualTo(67);
+				for (int i = 0; i < 67; i++) {
+					assertThat(LmdbAdjacencyRunCodec.neighborAt(next, handle, i))
+							.isEqualTo(i < 3 ? 901 + i : 1000 + 2 * (i - 3));
+				}
+				assertThat(LmdbAdjacencyRunCodec.neighborAt(base, original, 0)).isEqualTo(1000);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void singlePersistentEditBoundsPlanningAllocation() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		try (var arena = new LmdbAdjacencyArena(1 << 20);
+				var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+				var base = LmdbAdjacencyArenaCatalog.of(arena)) {
+			long handle = base.packHandle(0, encodeEvenNeighbors(arena, contexts, 8192));
+			var old = new LmdbAdjacencyDeltaApplier.OldRun(base, contexts, handle);
+			var edit = mutations(new long[] { 9193 }, new boolean[] { true });
+			for (int pass = 0; pass < 2; pass++) {
+				long before = bean.getCurrentThreadAllocatedBytes();
+				long edges = 0;
+				for (int i = 0; i < 64; i++) {
+					var plan = LmdbAdjacencySupernodeRewriter.plan(old, edit, contexts, 4096, 1L << 20,
+							base.sourceRegistry());
+					edges += plan.edgeCount();
+				}
+				long bytes = (bean.getCurrentThreadAllocatedBytes() - before) / 64;
+				assertThat(edges).isEqualTo(64L * 8193);
+				if (pass == 1) {
+					assertThat(bytes).as("allocated bytes per 256-pair repair").isLessThan(18 * 1024);
+				}
+			}
+		}
 	}
 
 	@Test

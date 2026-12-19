@@ -117,7 +117,11 @@ final class LmdbAdjacencyRunCodec {
 	 * bytes into the final arena without decoding and re-encoding the input row.
 	 */
 	static Encoder preparingEncoder(ContextCatalog contexts) {
-		return new Encoder(contexts, null, null, null, new PreparedRunBuilder());
+		return preparingEncoder(contexts, 16);
+	}
+
+	static Encoder preparingEncoder(ContextCatalog contexts, int expectedPairs) {
+		return new Encoder(contexts, null, null, null, new PreparedRunBuilder(), expectedPairs);
 	}
 
 	/**
@@ -796,8 +800,8 @@ final class LmdbAdjacencyRunCodec {
 		private final LmdbAdjacencyArenaSizingPlan sizingTarget;
 		private final PreparedRunBuilder preparedTarget;
 
-		private long[] neighbors = new long[16];
-		private long[] ordinals = new long[16];
+		private long[] neighbors;
+		private long[] ordinals;
 		private int count;
 
 		private long lastNeighbor;
@@ -826,6 +830,15 @@ final class LmdbAdjacencyRunCodec {
 		private Encoder(ContextCatalog contexts, LmdbAdjacencyArena target,
 				LmdbAdjacencyArena.Partition partitionTarget, LmdbAdjacencyArenaSizingPlan sizingTarget,
 				PreparedRunBuilder preparedTarget) {
+			this(contexts, target, partitionTarget, sizingTarget, preparedTarget, 16);
+		}
+
+		private Encoder(ContextCatalog contexts, LmdbAdjacencyArena target,
+				LmdbAdjacencyArena.Partition partitionTarget, LmdbAdjacencyArenaSizingPlan sizingTarget,
+				PreparedRunBuilder preparedTarget, int expectedPairs) {
+			int capacity = Math.clamp(expectedPairs, 1, (int) BLOCK_FOR_MAX_EDGES);
+			neighbors = new long[capacity];
+			ordinals = new long[capacity];
 			this.contexts = contexts;
 			this.target = target;
 			this.partitionTarget = partitionTarget;
