@@ -734,6 +734,93 @@ public class LmdbNativePropertyPathTest {
 	}
 
 	@Test
+	void bidirectionalMissReusesTheFirstForwardFrontier() throws Exception {
+		checkFirstFrontier(false, false);
+	}
+
+	@Test
+	void bidirectionalUncoveredKeyFallsBackToVisibleStatements() throws Exception {
+		checkFirstFrontier(true, false);
+		checkFirstFrontier(false, true);
+	}
+
+	private void checkFirstFrontier(boolean declineForward, boolean declineBackward) throws Exception {
+		long[][] edges = { { 10, 10 }, { 10, 20 }, { 10, 20 }, { 10, 30 }, { 20, 40 }, { 30, 40 } };
+		var forwardKeys = new ArrayList<Long>();
+		var backwardKeys = new ArrayList<Long>();
+		var reads = new AtomicInteger();
+		var source = new PathGraphSource(edges, new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				forwardKeys.add(key);
+				return declineForward ? NOT_COVERED : key == 10 ? 1 : NOT_FOUND;
+			}
+
+			@Override
+			public long size(long run) {
+				return 4;
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				reads.incrementAndGet();
+				return edges[(int) offset][1];
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				return offset;
+			}
+		});
+		source.reverse = new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				backwardKeys.add(key);
+				return declineBackward ? NOT_COVERED : key == 40 ? 1 : NOT_FOUND;
+			}
+
+			@Override
+			public long size(long run) {
+				return 2;
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				return edges[4 + (int) offset][0];
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				return 0;
+			}
+		};
+		String prior = System.setProperty(PATH_BIDIRECTIONAL_ENABLED, "true");
+		try {
+			var layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
+			layout.freeze(List.of("start", "target"));
+			var row = new RowState(source, layout, new QueryBindingSet());
+			row.slots[0] = 10;
+			row.slots[1] = 40;
+			row.recomputeBoundMask();
+			try (var cursor = pathPlan(source).open(row)) {
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.next()).isFalse();
+			} finally {
+				row.memoryScope.close();
+			}
+			if (declineForward || declineBackward) {
+				assertThat(source.pathStepCalls.get()).isPositive();
+				return;
+			}
+			assertThat(backwardKeys).containsExactly(40L);
+			assertThat(forwardKeys).containsExactly(10L);
+			assertThat(reads).hasValue(4);
+		} finally {
+			restoreProperty(PATH_BIDIRECTIONAL_ENABLED, prior);
+		}
+	}
+
+	@Test
 	public void boundDirectExistenceAvoidsBackwardSearchSetup() throws Exception {
 		assertThat(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
 		String query = q("SELECT * WHERE { ex:a ex:p+ ex:b . }");
@@ -2139,6 +2226,7 @@ public class LmdbNativePropertyPathTest {
 
 		private final long[][] edges;
 		private final NativeLmdbQuerySource.NativeAdjacency adjacency;
+		private NativeLmdbQuerySource.NativeAdjacency reverse;
 		private final AtomicInteger pathStepCalls = new AtomicInteger();
 		private final AtomicInteger targetPatternSweepOpens = new AtomicInteger();
 		private final AtomicInteger unboundRowsRead = new AtomicInteger();
@@ -2291,7 +2379,7 @@ public class LmdbNativePropertyPathTest {
 				@Override
 				public NativeAdjacency adjacency(long predicate, boolean bySubject) {
 					adjacencyRequests.incrementAndGet();
-					return predicate == PREDICATE && bySubject ? adjacency : null;
+					return predicate == PREDICATE ? (bySubject ? adjacency : reverse) : null;
 				}
 
 				@Override

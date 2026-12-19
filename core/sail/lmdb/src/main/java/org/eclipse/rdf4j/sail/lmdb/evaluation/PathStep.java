@@ -1868,7 +1868,7 @@ final class PathCursor implements RowCursor {
 	long bidirectionalSearches;
 	long bidirectionalForwardExpansions;
 	long bidirectionalBackwardExpansions;
-	boolean bidirectionalMeet;
+	private int bidirectionalMeetStep = -1;
 	boolean closed;
 
 	PathCursor(PathPlan plan, RowState row, long start, long target) {
@@ -2013,7 +2013,16 @@ final class PathCursor implements RowCursor {
 				return BIDIRECTIONAL_UNAVAILABLE;
 			}
 
-			int directHitStep = directForwardHitStep(forward);
+			// The direct check is also the first forward expansion. On a miss keep the visible
+			// destinations, so neither the root lookup nor its payload is read again.
+			LongHashSet forwardSeen = new LongHashSet(64);
+			forwardSeen.add(startId);
+			long[] forwardFrontier = expandBidirectionalLevel(new long[] { startId }, forwardSeen, null, forward,
+					false);
+			if (forwardFrontier == null) {
+				return BIDIRECTIONAL_UNAVAILABLE;
+			}
+			int directHitStep = bidirectionalMeetStep;
 			if (directHitStep >= 0) {
 				bidirectionalDirectHits++;
 				for (int i = 0; i < plan.steps.length; i++) {
@@ -2065,11 +2074,8 @@ final class PathCursor implements RowCursor {
 			}
 
 			bidirectionalSearches++;
-			LongHashSet forwardSeen = new LongHashSet(64);
 			LongHashSet backwardSeen = new LongHashSet(64);
-			forwardSeen.add(startId);
 			backwardSeen.add(targetId);
-			long[] forwardFrontier = { startId };
 			long[] backwardFrontier = { targetId };
 			while (forwardFrontier.length > 0 && backwardFrontier.length > 0) {
 				boolean expandForward = forwardFrontier.length <= backwardFrontier.length;
@@ -2080,7 +2086,10 @@ final class PathCursor implements RowCursor {
 					backwardFrontier = expandBidirectionalLevel(backwardFrontier, backwardSeen, forwardSeen,
 							backwardViews, true);
 				}
-				if (bidirectionalMeet) {
+				if (forwardFrontier == null || backwardFrontier == null) {
+					return BIDIRECTIONAL_UNAVAILABLE;
+				}
+				if (bidirectionalMeetStep >= 0) {
 					return BIDIRECTIONAL_FOUND;
 				}
 			}
@@ -2094,40 +2103,7 @@ final class PathCursor implements RowCursor {
 		}
 	}
 
-	private int directForwardHitStep(NativeLmdbQuerySource.NativeAdjacency[] forward) {
-		frontierLevels++;
-		csrFrontierLevels++;
-		expansions++;
-		maximumFrontierWidth = Math.max(maximumFrontierWidth, 1L);
-		for (int stepIndex = 0; stepIndex < plan.steps.length; stepIndex++) {
-			PathPlan.ADJACENCY_EXPANSIONS.incrementAndGet();
-			NativeLmdbQuerySource.NativeAdjacency view = forward[stepIndex];
-			long run = view.find(startId);
-			if (run <= 0L) {
-				continue;
-			}
-			long runSize = view.size(run);
-			boolean withContexts = !plan.acceptsAllContexts();
-			ContextSpan span = new ContextSpan();
-			for (long offset = 0L; offset < runSize;) {
-				int batch = (int) Math.min(PathPlan.BATCH_ROWS, runSize - offset);
-				int copied = PathPlan.copyRunBatch(view, run, offset, batch, buffer, plan, span);
-				if (copied <= 0) {
-					break;
-				}
-				for (int i = 0; i < copied; i++) {
-					if (buffer[i] == targetId
-							&& (!withContexts || span.hasCommonContext()
-									|| plan.acceptsContext(buffer[PathPlan.BATCH_ROWS + i]))) {
-						return stepIndex;
-					}
-				}
-				offset = span.end();
-			}
-		}
-		return -1;
-	}
-
+	/** The first hop tests the target directly, before opening reverse views. Null means incomplete coverage. */
 	private long[] expandBidirectionalLevel(long[] current, LongHashSet ownSeen, LongHashSet oppositeSeen,
 			NativeLmdbQuerySource.NativeAdjacency[] views, boolean searchBackward) {
 		frontierLevels++;
@@ -2152,6 +2128,13 @@ final class PathCursor implements RowCursor {
 				view.findBatch(current, keyBase, keys, buffer, handleOffset);
 				for (int keyIndex = 0; keyIndex < keys; keyIndex++) {
 					long run = buffer[handleOffset + keyIndex];
+					if (run == NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED) {
+						// No result has been emitted. Restart from the seed on the store, without
+						// reopening the same incomplete view in the ordinary existence traversal.
+						Arrays.fill(adjacencyChecked, true);
+						Arrays.fill(adjacencyReasons, "BIDIRECTIONAL_KEY_NOT_COVERED");
+						return null;
+					}
 					if (run <= 0L) {
 						continue;
 					}
@@ -2171,8 +2154,8 @@ final class PathCursor implements RowCursor {
 							if (!ownSeen.add(far)) {
 								continue;
 							}
-							if (oppositeSeen.contains(far)) {
-								bidirectionalMeet = true;
+							if (oppositeSeen == null ? far == targetId : oppositeSeen.contains(far)) {
+								bidirectionalMeetStep = stepIndex;
 								return EMPTY_FRONTIER;
 							}
 							if (nextSize == next.length) {
