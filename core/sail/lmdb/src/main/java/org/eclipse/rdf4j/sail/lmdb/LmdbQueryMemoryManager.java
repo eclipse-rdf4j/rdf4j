@@ -374,6 +374,18 @@ public final class LmdbQueryMemoryManager {
 			}
 		}
 
+		/** Admit optional cache bytes and make them reclaimable in the same manager operation. */
+		@InternalUseOnly
+		public boolean tryGrowCacheIfAvailable(long additionalBytes, LongSupplier discard) {
+			synchronized (LmdbQueryMemoryManager.this) {
+				if (completedResult || !tryGrowIfAvailable(additionalBytes)) {
+					return false;
+				}
+				evictCacheOnPressure(discard);
+				return true;
+			}
+		}
+
 		public boolean tryGrow(long additionalBytes) {
 			return tryGrow(additionalBytes, false);
 		}

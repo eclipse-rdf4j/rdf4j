@@ -1288,6 +1288,9 @@ final class LmdbNativeKernelEmitter {
 							.append(";\n");
 				}
 			}
+			for (int i = 0; i < kernel.requirements.memberships.size(); i++) {
+				emitMembership(source, i, kernel.requirements.memberships.get(i).constantIndices);
+			}
 			for (int i = 0; i < kernel.requirements.constants; i++) {
 				source.append("    private long c").append(i).append(";\n");
 			}
@@ -1727,6 +1730,59 @@ final class LmdbNativeKernelEmitter {
 					.append("); return;\n        }\n");
 		}
 
+		// Keep <clinit> proportional to the number of lists. Bound even nonconsecutive index assignments
+		// well below the JVM method size limit and encode consecutive runs as loops.
+		private static void emitMembership(StringBuilder source, int site, int[] indices) {
+			String name = "memberIndices" + site;
+			source.append("    private java.util.function.LongPredicate members")
+					.append(site)
+					.append(";\n")
+					.append("    private static final int[] ")
+					.append(name)
+					.append(" = ")
+					.append(name)
+					.append("();\n")
+					.append("    private static int[] ")
+					.append(name)
+					.append("() {\n")
+					.append("        int[] a = new int[")
+					.append(indices.length)
+					.append("];\n");
+			int chunk = 1024;
+			for (int start = 0; start < indices.length; start += chunk) {
+				source.append("        ").append(name).append('_').append(start).append("(a);\n");
+			}
+			source.append("        return a;\n    }\n");
+			for (int start = 0; start < indices.length; start += chunk) {
+				source.append("    private static void ")
+						.append(name)
+						.append('_')
+						.append(start)
+						.append("(int[] a) {\n");
+				int end = Math.min(indices.length, start + chunk);
+				for (int i = start; i < end;) {
+					int next = i + 1;
+					while (next < end && indices[next] == indices[next - 1] + 1) {
+						next++;
+					}
+					if (next - i >= 4) {
+						source.append("        for (int k = ")
+								.append(i)
+								.append("; k < ")
+								.append(next)
+								.append("; k++) a[k] = k + (")
+								.append(indices[i] - i)
+								.append(");\n");
+						i = next;
+					} else {
+						source.append("        a[").append(i).append("] = ").append(indices[i]).append(";\n");
+						i++;
+					}
+				}
+				source.append("    }\n");
+			}
+		}
+
 		private void emitBind(StringBuilder source) {
 			source.append("    public void bind(KernelContext context) {\n")
 					.append("        if (this.context != null || aggregateMemory != null) close();\n")
@@ -2159,6 +2215,13 @@ final class LmdbNativeKernelEmitter {
 			if (kernel.boundedGroups) {
 				source.append("        }\n");
 			}
+			for (int i = 0; i < kernel.requirements.memberships.size(); i++) {
+				source.append("        KernelRuntime.checkCancelled(cancel);\n        members")
+						.append(i)
+						.append(" = KernelRuntime.bindMembership(context.constants, memberIndices")
+						.append(i)
+						.append(", aggregateMemory);\n");
+			}
 			source.append("        } catch (RuntimeException failure) {\n")
 					.append("            KernelRuntime.closeAfterFailure(this, failure);\n")
 					.append("            throw failure;\n")
@@ -2174,6 +2237,9 @@ final class LmdbNativeKernelEmitter {
 		private void emitClose(StringBuilder source) {
 			source.append("    public void close() {\n")
 					.append("        if (closed) return;\n        closed = true;\n");
+			for (int i = 0; i < kernel.requirements.memberships.size(); i++) {
+				source.append("        members").append(i).append(" = null;\n");
+			}
 			if (usesRunCounts) {
 				source.append("        runCounts = null;\n");
 			}
@@ -5496,6 +5562,10 @@ final class LmdbNativeKernelEmitter {
 			}
 			if (node instanceof FilterInConstants) {
 				FilterInConstants filter = (FilterInConstants) node;
+				int site = kernel.requirements.memberships.indexOf(filter);
+				if (site >= 0) {
+					return "members" + site + ".test(" + filter.value.token() + ")";
+				}
 				StringBuilder condition = new StringBuilder("(");
 				for (int i = 0; i < filter.constantIndices.length; i++) {
 					condition.append(i == 0 ? "" : " || ")

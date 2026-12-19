@@ -19,7 +19,9 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -397,6 +399,26 @@ public final class KernelRuntime {
 		@InternalUseOnly
 		public boolean tryReserveIfAvailable(long bytes) {
 			return tryReserve(bytes, true);
+		}
+
+		private boolean tryReserveCache(long bytes, LongSupplier discard) {
+			if (closed || completedResult) {
+				return false;
+			}
+			if (ledger == null) {
+				return true;
+			}
+			if (reservation == null) {
+				reservation = ledger.reserveIfAvailable(0L);
+			}
+			if (reservation == null || !reservation.tryGrowCacheIfAvailable(bytes, discard)) {
+				recordRefusal(bytes);
+				return false;
+			}
+			if (observeUsage) {
+				peakBytes = Math.max(peakBytes, reservation.bytes());
+			}
+			return true;
 		}
 
 		private boolean tryReserve(long bytes, boolean onlyAvailable) {
@@ -927,6 +949,47 @@ public final class KernelRuntime {
 			throw new AllocationDeniedException();
 		}
 		return (int) capacity;
+	}
+
+	private static final long[] BUILDING_MEMBERSHIP = new long[0];
+
+	/** Bind a private sorted copy for a residual ID guard. Only the index positions belong to the compiled shape. */
+	@InternalUseOnly
+	public static LongPredicate bindMembership(long[] constants, int[] indices, AggregateMemory memory) {
+		long bytes = aggregateArrayBytes(indices.length, Long.BYTES);
+		// Publish the eviction hook with the charge, before allocating or sorting outside the manager lock.
+		var index = new AtomicReference<>(BUILDING_MEMBERSHIP);
+		if (!memory.tryReserveCache(bytes, () -> {
+			index.set(null);
+			return bytes;
+		})) {
+			return value -> containsConstant(value, constants, indices);
+		}
+		long[] sorted = new long[indices.length];
+		for (int i = 0; i < indices.length; i++) {
+			sorted[i] = constants[indices[i]];
+		}
+		if (index.get() != null) {
+			Arrays.sort(sorted);
+			// Eviction during construction must never resurrect an uncharged index.
+			index.compareAndSet(BUILDING_MEMBERSHIP, sorted);
+		}
+		return value -> {
+			long[] current = index.get();
+			return current == null ? containsConstant(value, constants, indices)
+					: Arrays.binarySearch(current, value) >= 0;
+		};
+	}
+
+	/** Both execution engines keep the original comparison semantics when the optional index is refused or evicted. */
+	@InternalUseOnly
+	public static boolean containsConstant(long value, long[] constants, int[] indices) {
+		for (int index : indices) {
+			if (constants[index] == value) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** Returns the checked footprint used for one primitive aggregate array. */

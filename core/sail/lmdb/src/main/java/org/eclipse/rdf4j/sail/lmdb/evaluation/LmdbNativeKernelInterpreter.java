@@ -19,6 +19,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.LongPredicate;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -232,6 +233,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private final PullRestoreTestMode pullRestoreTestMode;
 
 	private KernelContext context;
+	private LongPredicate[] memberships;
 	private KernelHooks hooks;
 	private KernelHooks keyHooks;
 	private boolean directScalarEvaluation;
@@ -482,6 +484,15 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		} else {
 			allocateEmitState();
 		}
+		var guards = kernel.requirements.memberships;
+		if (!guards.isEmpty()) {
+			memberships = new LongPredicate[guards.size()];
+			for (int i = 0; i < guards.size(); i++) {
+				KernelRuntime.checkCancelled(cancel);
+				memberships[i] = KernelRuntime.bindMembership(context.constants, guards.get(i).constantIndices,
+						aggregateMemory);
+			}
+		}
 		fireBindTelemetry();
 	}
 
@@ -635,6 +646,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		optionalReplayBudget = null;
 		chargeAggregateOutput = false;
 		context = null;
+		memberships = null;
 		hooks = null;
 		keyHooks = null;
 		cancel = null;
@@ -5857,12 +5869,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		if (node instanceof FilterInConstants) {
 			FilterInConstants filter = (FilterInConstants) node;
 			long value = read(filter.value);
-			for (int index : filter.constantIndices) {
-				if (value == context.constants[index]) {
-					return true;
-				}
-			}
-			return false;
+			int site = memberships == null ? -1 : kernel.requirements.memberships.indexOf(filter);
+			return site >= 0 ? memberships[site].test(value)
+					: KernelRuntime.containsConstant(value, context.constants, filter.constantIndices);
 		}
 		if (node instanceof FilterRangeUnsigned) {
 			FilterRangeUnsigned filter = (FilterRangeUnsigned) node;
