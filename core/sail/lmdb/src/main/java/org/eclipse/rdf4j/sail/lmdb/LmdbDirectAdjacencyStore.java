@@ -1588,10 +1588,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				LmdbAdjacencyOverlaySet appended;
 				try {
 					if (overlays == null) {
-						prepared.generation.retain();
-						appended = new LmdbAdjacencyOverlaySet(
-								new LmdbAdjacencyDeltaGeneration[] { prepared.generation }, prepared.contextCatalog,
-								prepared.extraSelected, prepared.generation.logicalBytes(),
+						appended = LmdbAdjacencyOverlaySet.firstRetained(prepared.generation, prepared.contextCatalog,
+								prepared.extraSelected,
 								prepared.baseStatistics.with(prepared.planeStatisticsUpdate));
 					} else {
 						long liveLogicalBytes = overlays.liveLogicalBytesAfterAppend(prepared.generation);

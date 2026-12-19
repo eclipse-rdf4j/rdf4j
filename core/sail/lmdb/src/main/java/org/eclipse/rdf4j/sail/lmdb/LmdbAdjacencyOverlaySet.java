@@ -229,12 +229,21 @@ final class LmdbAdjacencyOverlaySet {
 		}
 		LmdbAdjacencySourceRegistry appendedRegistry = sourceRegistry(generation);
 		LmdbAdjacencySourceRegistry[] registries = appendSourceRegistry(sourceRegistries, appendedRegistry);
+		// The caller still owns both inputs. Finish all fallible row reads before acquiring another reference.
+		long metadata = saturatingAdd(metadataBytes, generation.metadataBytes());
+		LatestRowNode rows = blocks == null ? with(latestRows, generation, generationCount()) : null;
+		var updated = blocks == null ? null : blocks.with(generation, generationCount());
 		return new LmdbAdjacencyOverlaySet(generations.appendRetained(generation), contextCatalog,
-				extraSelectedRawPredicateIds, liveLogicalBytes,
-				saturatingAdd(metadataBytes, generation.metadataBytes()),
-				registries, appendLineage,
-				blocks == null ? with(latestRows, generation, generationCount()) : null,
-				blocks == null ? null : blocks.with(generation, generationCount()), planeStatistics);
+				extraSelectedRawPredicateIds, liveLogicalBytes, metadata, registries, appendLineage, rows, updated,
+				planeStatistics);
+	}
+
+	static LmdbAdjacencyOverlaySet firstRetained(LmdbAdjacencyDeltaGeneration generation,
+			LmdbAdjacencyContextCatalog contexts, long[] extraSelected, LmdbAdjacencyPlaneStatistics statistics) {
+		var result = new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { generation }, contexts,
+				extraSelected, generation.logicalBytes(), statistics);
+		generation.retain();
+		return result;
 	}
 
 	/**
@@ -840,35 +849,51 @@ final class LmdbAdjacencyOverlaySet {
 		}
 
 		GenerationSequence appendRetained(LmdbAdjacencyDeltaGeneration generation) {
-			GenerationNode[] copy = new GenerationNode[levels.length];
-			for (int i = 0; i < levels.length; i++) {
-				if (levels[i] != null) {
-					levels[i].retain();
-					copy[i] = levels[i];
+			// Allocate the new structure while the source is pinned. Retain only its borrowed inputs,
+			// including the individual generations of a tail converted into a full leaf.
+			GenerationNode[] copy = levels.clone();
+			GenerationLeaf leaf = tail != null && tail.size == GENERATION_CHUNK_SIZE ? tail.toLeaf() : null;
+			if (leaf != null) {
+				GenerationNode carry = leaf;
+				int level = 0;
+				while (copy[level] != null) {
+					carry = new GenerationBranch(copy[level], carry);
+					copy[level++] = null;
 				}
+				copy[level] = carry;
 			}
-			if (tail == null || tail.size < GENERATION_CHUNK_SIZE) {
-				if (tail != null) {
+			var result = new GenerationSequence(copy, new GenerationTail(leaf == null ? tail : null, generation),
+					Math.incrementExact(size));
+			generation.retain();
+			int level = 0;
+			int retained = 0;
+			try {
+				for (; level < levels.length; level++) {
+					if (levels[level] != null) {
+						levels[level].retain();
+					}
+				}
+				if (leaf != null) {
+					for (; retained < leaf.generations.length; retained++) {
+						leaf.generations[retained].retain();
+					}
+				} else if (tail != null) {
 					tail.retain();
 				}
-				generation.retain();
-				return new GenerationSequence(copy, new GenerationTail(tail, generation), Math.incrementExact(size));
-			}
-
-			GenerationNode carry = tail.toLeafRetained();
-			for (int level = 0; carry != null; level++) {
-				if (copy[level] == null) {
-					copy[level] = carry;
-					carry = null;
-				} else {
-					GenerationNode left = copy[level];
-					copy[level] = null;
-					carry = new GenerationBranch(left, carry);
+				return result;
+			} catch (RuntimeException | Error failure) {
+				while (retained > 0) {
+					leaf.generations[--retained].release();
 				}
+				while (level > 0) {
+					GenerationNode node = levels[--level];
+					if (node != null) {
+						node.release();
+					}
+				}
+				generation.release();
+				throw failure;
 			}
-			generation.retain();
-			return new GenerationSequence(copy, new GenerationTail(null, generation),
-					Math.incrementExact(size));
 		}
 
 		LmdbAdjacencyDeltaGeneration get(int index) {
@@ -1046,12 +1071,9 @@ final class LmdbAdjacencyOverlaySet {
 			target[offset + size - 1] = generation;
 		}
 
-		GenerationLeaf toLeafRetained() {
+		GenerationLeaf toLeaf() {
 			LmdbAdjacencyDeltaGeneration[] generations = new LmdbAdjacencyDeltaGeneration[size];
 			copyTo(generations, 0);
-			for (LmdbAdjacencyDeltaGeneration retained : generations) {
-				retained.retain();
-			}
 			return new GenerationLeaf(generations);
 		}
 
