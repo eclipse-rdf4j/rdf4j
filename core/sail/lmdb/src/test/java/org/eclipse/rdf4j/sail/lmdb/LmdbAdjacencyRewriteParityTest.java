@@ -23,6 +23,8 @@ import java.util.Set;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -147,6 +149,64 @@ class LmdbAdjacencyRewriteParityTest {
 			assertSnapshot(reader, true, false);
 		} finally {
 			reopened.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,true", "true,true", "true,false", "false,false" })
+	void inferredJoinBagsRespectGraphsAndPinnedSnapshots(boolean adjacency, boolean nativeEngine) {
+		var repository = open(adjacency, nativeEngine, G1 + G2 + " :a :p :v .");
+		try (var reader = repository.getConnection(); var writer = repository.getConnection()) {
+			var vf = writer.getValueFactory();
+			var subject = vf.createIRI(NS, "a");
+			var predicate = vf.createIRI(NS, "q");
+			var inferred = vf.createIRI(NS, "i");
+			var graph = vf.createIRI(NS, "g2");
+			var sail = (LmdbStoreConnection) writer.getSailConnection();
+			writer.begin();
+			assertThat(sail.addInferredStatement(subject, predicate, inferred, graph)).isTrue();
+			assertThat(sail.addInferredStatement(subject, predicate, inferred)).isTrue();
+			writer.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isEqualTo(adjacency);
+
+			reader.begin(IsolationLevels.SNAPSHOT);
+			assertJoinBags(reader, true);
+			writer.begin();
+			assertThat(sail.removeInferredStatement(subject, predicate, inferred, graph)).isTrue();
+			assertThat(sail.removeInferredStatement(subject, predicate, inferred, (Resource) null)).isTrue();
+			assertThat(sail.addInferredStatement(subject, predicate, inferred, vf.createIRI(NS, "g1"))).isTrue();
+			writer.commit();
+			assertJoinBags(reader, true);
+			assertJoinBags(writer, false);
+			reader.commit();
+			assertJoinBags(reader, false);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private void assertJoinBags(SailRepositoryConnection connection, boolean original) {
+		// Projecting away ?y must retain one copy of ?x for each matching q statement.
+		String named = "SELECT ?g ?x WHERE { GRAPH ?g { :a :p ?x . :a :q ?y } }";
+		String defaults = "SELECT ?x FROM <" + RDF4J.NIL + "> WHERE { :a :p ?x . :a :q ?y }";
+		var explicit = List.of("g1 u", "g1 u", "g1 u", "g1 v", "g1 v", "g1 v");
+		var combined = new ArrayList<>(explicit);
+		combined.addAll(original ? List.of("g2 u") : List.of("g1 u", "g1 v"));
+		for (boolean include : new boolean[] { false, true }) {
+			assertJoinBag(connection, named, include, include ? combined : explicit);
+			assertJoinBag(connection, defaults, include, include && original ? List.of("v") : List.of());
+		}
+	}
+
+	private void assertJoinBag(SailRepositoryConnection connection, String text, boolean include,
+			List<String> expected) {
+		var query = connection.prepareTupleQuery(QueryLanguage.SPARQL, PREFIX + text, null);
+		query.setIncludeInferred(include);
+		var paths = assertRows(query, text, expected, true);
+		if (nativeEnabled) {
+			assertThat(paths).as("%s inferred=%s", text, include).isNotEmpty().doesNotContain("genericFallback");
+		} else {
+			assertThat(paths).as("%s inferred=%s", text, include).isEmpty();
 		}
 	}
 
