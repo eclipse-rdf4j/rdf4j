@@ -157,6 +157,42 @@ class AdjacencyApplierModelTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void failedOverlayPublicationReleasesOnlyTheUnpublishedBase(boolean fold) {
+		try (Harness harness = new Harness(3, false)) {
+			harness.settle();
+			for (int i = 1; i <= 2; i++) {
+				harness.commitImmediately(Set.of(new Quad(i, 1, 1)));
+				harness.settle();
+			}
+			var previous = harness.applier.state();
+			assertEquals(2, previous.overlays().generations.size());
+			long revision = previous.appliedRevision();
+			try (var view = harness.applier.acquire(revision)) {
+				var captured = harness.capture(view, revision);
+				if (fold) {
+					harness.ops.failRemovePrefix = true;
+					harness.applier.requestFold(1);
+				} else {
+					harness.ops.failAppend = true;
+					harness.commitImmediately(Set.of(new Quad(3, 1, 1)));
+				}
+				harness.scheduler.drain();
+				harness.workers.runAll();
+				harness.scheduler.drain();
+				assertEquals(Status.UNAVAILABLE, harness.applier.state().status());
+				harness.checkView(captured);
+				assertEquals(1, previous.base().refs);
+				if (fold) {
+					assertTrue(harness.ops.foldedBase.closed);
+				}
+			}
+			harness.settleAndAssertLive();
+			assertTrue(previous.base().closed);
+		}
+	}
+
 	@Test
 	void heldExactViewDoesNotPinLaterCommits() {
 		try (Harness harness = new Harness(3, false)) {
@@ -871,6 +907,9 @@ class AdjacencyApplierModelTest {
 		ModelPending blockingKeys;
 		int failBuilds;
 		int failPrepares;
+		boolean failAppend;
+		boolean failRemovePrefix;
+		ModelBase foldedBase;
 		boolean commitDuringNextScan;
 		Consumer<Candidate<ModelBase, ModelOverlays>> beforeBuildCompletes;
 		final List<Counted> allocated = new ArrayList<>();
@@ -1003,6 +1042,11 @@ class AdjacencyApplierModelTest {
 
 		@Override
 		public ModelOverlays append(ModelOverlays overlays, ModelGeneration generation) {
+			if (failAppend) {
+				failAppend = false;
+				generation.release();
+				throw new IllegalStateException("append failed");
+			}
 			List<ModelGeneration> generations = new ArrayList<>(overlays.generations);
 			generations.add(generation);
 			ModelOverlays appended = track(new ModelOverlays(generations));
@@ -1058,11 +1102,17 @@ class AdjacencyApplierModelTest {
 				generation.applyTo(rows);
 				through = generation.revision;
 			}
-			return new Fold<>(track(new ModelBase(through, rows)), through);
+			foldedBase = track(new ModelBase(through, rows));
+			return new Fold<>(foldedBase, through);
 		}
 
 		@Override
 		public ModelOverlays removePrefix(ModelOverlays overlays, int count) {
+			if (failRemovePrefix) {
+				failRemovePrefix = false;
+				assertTrue(count < overlays.generations.size());
+				throw new IllegalStateException("suffix construction failed");
+			}
 			return track(new ModelOverlays(overlays.generations.subList(count, overlays.generations.size())));
 		}
 
