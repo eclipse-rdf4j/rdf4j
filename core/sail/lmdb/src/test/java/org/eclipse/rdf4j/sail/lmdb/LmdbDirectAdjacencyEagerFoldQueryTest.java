@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -33,6 +34,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -90,6 +92,26 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	void foldRetainsUntouchedBoundsAndReplacesDeletedWinner(boolean synchronous) throws Exception {
+		checkFoldedBounds(synchronous, FoldTiming.AUTOMATIC);
+	}
+
+	@Test
+	void asyncFoldRebuildsBoundsAfterLogConfirmationBeforeRevisionBump() throws Exception {
+		checkFoldedBounds(false, FoldTiming.BEFORE_REVISION_BUMP);
+	}
+
+	@Test
+	void laggingFoldRetainsOnlyUnchangedBounds() throws Exception {
+		checkFoldedBounds(true, FoldTiming.LAGGING_PREFIX);
+	}
+
+	private enum FoldTiming {
+		AUTOMATIC,
+		BEFORE_REVISION_BUMP,
+		LAGGING_PREFIX
+	}
+
+	private void checkFoldedBounds(boolean synchronous, FoldTiming timing) throws Exception {
 		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, Boolean.toString(synchronous));
 		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -124,20 +146,53 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 				assertThat(old.iriBounds(old.bindPredicate(typeId), out, 0, ids)).isTrue();
 				assertThat(ids).containsExactly(aId, aId);
 				assertThat(old.lexicalLengthSum(old.bindPredicate(labelId), in, 1, -1)).isEqualTo(25);
+				var triples = backing.getTripleStore();
+				var foldedBeforeBump = new AtomicLong(-1);
+				if (timing == FoldTiming.LAGGING_PREFIX) {
+					direct.eagerFoldingForTest(false);
+				} else if (timing == FoldTiming.BEFORE_REVISION_BUMP) {
+					// Hold the committer after log confirmation while the asynchronous applier folds the new head.
+					triples.setDirectAdjacencyCommitHooks((delta, revision) -> {
+						if (triples.getDataRevision() < revision && direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)
+								&& direct.awaitApplierIdleForTest(60, TimeUnit.SECONDS)) {
+							foldedBeforeBump.set(direct.publishedStateForTest().base().baseRevision());
+						}
+					}, direct.newCommitDelta());
+				}
 				writer.begin();
 				writer.remove(a, RDF.TYPE, PERSON);
 				writer.add(z, RDF.TYPE, MACHINE);
 				writer.commit();
-				long committedRevision = backing.getTripleStore().getDataRevision();
-				var next = awaitAutomaticFold(direct, committedRevision);
+				long committedRevision = triples.getDataRevision();
+				if (timing == FoldTiming.BEFORE_REVISION_BUMP) {
+					assertThat(foldedBeforeBump.get()).isEqualTo(committedRevision);
+				}
+				LmdbInMemoryAdjacencyIndex next;
+				if (timing == FoldTiming.LAGGING_PREFIX) {
+					writer.add(a, RDF.TYPE, FRESH);
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
+					direct.consolidatePrefixNowForTest(1);
+					var current = direct.publishedStateForTest();
+					next = current.base();
+					assertThat(next.baseRevision()).isEqualTo(committedRevision);
+					assertThat(current.overlays().generationCount()).isOne();
+				} else {
+					next = awaitAutomaticFold(direct, committedRevision);
+				}
 				assertThat(next).isNotSameAs(old);
 				var work = direct.snapshotMetrics().foldWork;
 				assertThat(work.sharedPages()).isPositive();
-				assertThat(work.rebuiltPages()).isPositive();
 				assertThat(work.newNativeBytes()).isPositive();
 				assertThat(next.lexicalLengthSum(next.bindPredicate(labelId), in, 1, -1)).isEqualTo(25);
-				assertThat(next.iriBounds(next.bindPredicate(typeId), out, 0, ids)).isTrue();
-				assertThat(ids).containsExactly(zId, zId);
+				if (timing == FoldTiming.LAGGING_PREFIX) {
+					assertThat(work.missingPages()).isPositive();
+					assertThat(next.iriBounds(next.bindPredicate(typeId), out, 0, ids)).isFalse();
+				} else {
+					assertThat(work.rebuiltPages()).isPositive();
+					assertThat(next.iriBounds(next.bindPredicate(typeId), out, 0, ids)).isTrue();
+					assertThat(ids).containsExactly(zId, zId);
+				}
 				assertThat(old.iriBounds(old.bindPredicate(typeId), out, 0, ids)).isTrue();
 				assertThat(ids).containsExactly(aId, aId);
 			}

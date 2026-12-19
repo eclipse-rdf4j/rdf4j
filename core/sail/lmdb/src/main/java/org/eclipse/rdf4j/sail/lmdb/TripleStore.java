@@ -6825,7 +6825,7 @@ class TripleStore implements Closeable {
 		}
 	}
 
-	/** The commit log mirroring {@link #getDataRevision()}; its head equals the data revision at every point. */
+	/** The confirmed log head advances after the physical commit, just before {@link #getDataRevision()}. */
 	AdjacencyCommitLog adjacencyCommitLog() {
 		return adjacencyCommitLog;
 	}
