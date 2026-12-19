@@ -2213,6 +2213,48 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void repeatedHubPrependsBalanceOnlyTheOverflowingLeaf() {
+		long root = id(1, 77);
+		long[] neighbors = new long[35_000];
+		for (int i = 0; i < neighbors.length; i++) {
+			neighbors[i] = id(1, 100 + i);
+		}
+		var budget = new TrackingBudget();
+		long initial = CsfAdaptiveMemory.claimedBytes();
+		try (var original = build(1, 0, 0, List.of(new Row(root, neighbors, new long[neighbors.length])))) {
+			var current = original;
+			current.retain();
+			try {
+				var cursor = new ImmutablePagedQuadCsfIndex.RowCursor();
+				for (int i = 1; i <= 12; i++) {
+					long[] replacement = new long[neighbors.length + 1];
+					System.arraycopy(neighbors, 0, replacement, 1, neighbors.length);
+					replacement[0] = id(1, 100 - i);
+					neighbors = replacement;
+					var updates = new Updates(new int[] { 0 }, new long[] { root }, new boolean[] { false },
+							new long[][] { neighbors }, new long[][] { new long[neighbors.length] });
+					var next = current.rewrite(1, updates, budget).index();
+					current.close();
+					current = next;
+					assertThat(current.pageCount()).as("prepend %s", i).isLessThanOrEqualTo(original.pageCount() + 1);
+					current.resolve(current.findLocalReference(0, 0, root), cursor);
+					assertThat(cursor.edgeCount()).isEqualTo(neighbors.length);
+					for (int j = 0; j < neighbors.length; j++) {
+						assertThat(cursor.neighborAt(j)).isEqualTo(neighbors[j]);
+					}
+				}
+				original.resolve(original.findLocalReference(0, 0, root), cursor);
+				assertThat(cursor.edgeCount()).isEqualTo(35_000);
+				assertThat(cursor.neighborAt(0)).isEqualTo(id(1, 100));
+			} finally {
+				current.close();
+			}
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(initial);
+	}
+
+	@Test
 	void repeatedExtentAppendsPackTheTailAndPreserveTheOriginalSnapshot() {
 		long root = id(1, 77);
 		long[] neighbors = new long[35_000];
