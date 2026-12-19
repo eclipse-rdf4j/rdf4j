@@ -37,6 +37,7 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -72,8 +73,11 @@ import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessCapabilities;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessEvidence;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessStatistics;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyRepresentation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.IndexDescriptor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
@@ -1137,6 +1141,141 @@ class LmdbNativeKernelLoweringTest {
 
 		assertSame(selectiveConstant, ordered.order[0],
 				"a selective constant must beat a high-fanout bound variable by measured chain work");
+	}
+
+	@Test
+	void edgeFanoutChangesTheThirdProbeWithoutChangingTheBag() throws IOException {
+		for (long entry : new long[] { 0, 1L << 4 }) {
+			var original = new ArrayList<String>();
+			var priced = new ArrayList<String>();
+			assertEquals(97, executeFanoutOrder(false, original, entry));
+			assertEquals(61, executeFanoutOrder(true, priced, entry));
+			assertEquals(336, original.size());
+			original.sort(null);
+			priced.sort(null);
+			assertEquals(original, priced);
+		}
+	}
+
+	private static int executeFanoutOrder(boolean enabled, List<String> bag, long entry) throws IOException {
+		var opens = new AtomicInteger();
+		var scope = new SnapshotScope();
+		var metadata = new AccessMetadata() {
+			@Override
+			public SnapshotScope scope() {
+				return scope;
+			}
+
+			@Override
+			public AccessStatistics statistics(StorageRequest request) {
+				if (request.predicate() != PRED || !request.bySubject()) {
+					return AccessStatistics.UNKNOWN;
+				}
+				return new AccessStatistics(OptionalLong.of(12), OptionalLong.of(4), OptionalDouble.of(3),
+						OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT,
+						enabled ? OptionalDouble.of(7) : OptionalDouble.empty());
+			}
+		};
+		var source = new StubSource() {
+			@Override
+			public AccessMetadata accessMetadata() {
+				return metadata;
+			}
+
+			@Override
+			public OptionalDouble meanFanOut(long predicate, boolean bySubject) {
+				return OptionalDouble.of(predicate == PRED ? 3 : 4);
+			}
+
+			@Override
+			public RecordIterator statements(long subj, long pred, long obj, long context) {
+				opens.incrementAndGet();
+				return new RecordIterator() {
+					int key = 1;
+					int offset;
+
+					@Override
+					public long[] next() {
+						while (key <= 4) {
+							long id = (key << 7) | 2;
+							int degree = pred == PRED ? (key == 1 ? 9 : 1) : 4;
+							if ((subj == UNKNOWN_ID || subj == id) && offset < degree) {
+								return new long[] { id, pred, ((20L + offset++) << 7) | 2, 0 };
+							}
+							key++;
+							offset = 0;
+						}
+						return null;
+					}
+
+					@Override
+					public void close() {
+					}
+				};
+			}
+		};
+		var row = freshFiveSlotRow(source);
+		try {
+			var patterns = new SlotPlan[3];
+			for (int i = 0; i < 3; i++) {
+				patterns[i] = new PatternPlan(Term.slot(0), Term.constant(i == 2 ? PRED2 : PRED), Term.slot(i + 1),
+						Term.unbound(), ContextConstraint.UNRESTRICTED, false, i == 2 ? 16D : 12D);
+			}
+			var join = new MultiJoinPlan(patterns, new MaskedFilter[0]);
+			var order = join.derivedPlanForLowering(row, entry).order;
+			try (var first = order[0].open(row)) {
+				while (first.next()) {
+					try (var second = order[1].open(row)) {
+						while (second.next()) {
+							try (var third = order[2].open(row)) {
+								while (third.next()) {
+									bag.add(Arrays.toString(row.slots));
+								}
+							}
+						}
+					}
+				}
+			}
+			assertSame(patterns[2], order[enabled ? 1 : 2]);
+			assertEquals(enabled ? 84D : 36D, LmdbNativeWork.chain(patterns, 2, row, entry).rows());
+			assertEquals(enabled ? 84D : 36D,
+					LmdbNativeWork.rowsOut(new JoinPlan(patterns[0], patterns[1]), row, entry));
+			assertEquals(enabled ? 84D : 36D,
+					LmdbNativeFanOutFacts.forOrder(patterns, 2, row, entry, -1D).prefixRowsAfterPrefix());
+			assertEquals(12D, LmdbNativeFanOutFacts.forOrder(patterns, 2, row, entry, 4D).prefixRowsAfterPrefix());
+			assertTrue(Double.isNaN(LmdbNativeAdjacencyOverlap.edgeProduct(patterns[0], patterns[0], row, entry)));
+			assertTrue(Double.isNaN(LmdbNativeAdjacencyOverlap.edgeProduct(patterns[0], patterns[2], row, entry)));
+			assertTrue(Double.isNaN(LmdbNativeAdjacencyOverlap.edgeProduct(patterns[0], patterns[1], row, 1L)));
+			var reverse = new PatternPlan(Term.slot(2), Term.constant(PRED), Term.slot(0), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, 12D);
+			assertTrue(Double.isNaN(LmdbNativeAdjacencyOverlap.edgeProduct(patterns[0], reverse, row, entry)));
+			var restricted = new PatternPlan(Term.slot(0), Term.constant(PRED), Term.slot(2), Term.unbound(),
+					new ContextConstraint(new long[] { 123L }), false, 12D);
+			assertTrue(Double.isNaN(LmdbNativeAdjacencyOverlap.edgeProduct(patterns[0], restricted, row, entry)));
+			var filter = new MaskedFilter(bindings -> bindings.slots[0] == ((2L << 7) | 2), 1L);
+			var filtered = new MultiJoinPlan(patterns, new MaskedFilter[] { filter });
+			assertEquals(0, filtered.derivedPlan(entry).filterDepth[0]);
+			// Preserve the ordinary, uncorrected estimate when a filter can discard the hub before the join.
+			assertEquals(144D, LmdbNativeWork.rowsOut(filtered, row, entry));
+			double ordinaryWork = LmdbNativeWork.SEEK + 12D + 12D
+					+ 12D * (LmdbNativeWork.SEEK + 3D) + 36D * (LmdbNativeWork.SEEK + 4D);
+			assertEquals(ordinaryWork, LmdbNativeWork.expectedWork(filtered, row, entry));
+			assertEquals(ordinaryWork, LmdbNativeWork.expectedOrderedJoinWork(filtered.derivedPlan(entry), row, entry));
+			var tail = new PatternPlan(Term.slot(2), Term.constant(PRED2), Term.slot(3), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, 16D);
+			var branches = new MultiJoinPlan(new SlotPlan[] { patterns[0], patterns[1], tail },
+					new MaskedFilter[] { filter });
+			var factorized = LmdbNativeFactorizedRows.tryCreate(branches, branches.derivedPlan(entry), row, entry,
+					new int[] { 0, 1, 2 }, false);
+			assertNotNull(factorized);
+			assertEquals(2, factorized.flatCount);
+			assertEquals(36D, factorized.physicalProfile(row).emittedRows());
+			assertEquals(36D * (Math.log(36D) / Math.log(2D)),
+					factorized.orderedCostVector(row, Long.MAX_VALUE, 36D).expected(Feature.SORT_N_LOG2_N));
+			return opens.get();
+		} finally {
+			row.memoryScope.close();
+		}
 	}
 
 	@Test

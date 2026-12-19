@@ -67,6 +67,11 @@ final class LmdbNativeFanOutFacts {
 	 */
 	static LmdbNativeFanOutFacts forFactorized(SlotPlan[] order, int length, int prefixLength, RowState row,
 			long boundMask, double depth0RowsOverride) {
+		return forFactorized(order, length, prefixLength, row, boundMask, depth0RowsOverride, true);
+	}
+
+	static LmdbNativeFanOutFacts forFactorized(SlotPlan[] order, int length, int prefixLength, RowState row,
+			long boundMask, double depth0RowsOverride, boolean unfiltered) {
 		Depth[] depths = new Depth[length];
 		double prefixRows = 1D;
 		long mask = boundMask;
@@ -98,6 +103,13 @@ final class LmdbNativeFanOutFacts {
 							.orElse(1D);
 					hitProbability = Math.max(0D, Math.min(1D, hitProbability));
 					expectedRowsPerKey *= chainHitProbability(order, prefix, child, row, boundMask, mask);
+				}
+			}
+			// A distinct-key driver or filtered prefix does not sample edges in proportion to degree.
+			if (unfiltered && i == 1 && i < prefixLength && !(depth0RowsOverride >= 0D) && prefixRows > 0D) {
+				double product = LmdbNativeWork.prefixProduct(order, i, row, boundMask);
+				if (Double.isFinite(product)) {
+					expectedRowsPerKey = product / prefixRows;
 				}
 			}
 			depths[i] = new Depth(child, mask, prefixRows, keySlots, distinctKeys, hitProbability, rowsPerKey,

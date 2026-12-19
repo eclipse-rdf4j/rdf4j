@@ -1293,7 +1293,9 @@ final class LmdbNativePlanExecutionProfile {
 			}
 			prefixBounds = LmdbNativeCostVectors.productBounds(prefixBounds,
 					LmdbNativeCostVectors.rowBounds(child, row, mask));
-			prefixRows = multiply(prefixRows, childRows);
+			double product = externalRoot || i != 1 || !ordered.firstEdgeUnfiltered() ? Double.NaN
+					: LmdbNativeWork.prefixProduct(ordered.order, i, row, boundMask);
+			prefixRows = Double.isFinite(product) ? product : multiply(prefixRows, childRows);
 			assuredMask = assuredAfter(child, mask, assuredMask);
 			mask |= child.producedMask();
 			prefixProducedMask |= child.producedMask();

@@ -846,7 +846,12 @@ final class LmdbNativeCostVectors {
 
 	static FactorizedRowsProfile factorizedRowsProfile(SlotPlan[] order, int prefixLength, BranchRole[] roles,
 			double depth0Keys, RowState row, long boundMask) {
-		return factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, true);
+		return factorizedRowsProfile(order, prefixLength, roles, depth0Keys, row, boundMask, true);
+	}
+
+	static FactorizedRowsProfile factorizedRowsProfile(SlotPlan[] order, int prefixLength, BranchRole[] roles,
+			double depth0Keys, RowState row, long boundMask, boolean unfiltered) {
+		return factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, true, unfiltered);
 	}
 
 	/**
@@ -856,10 +861,16 @@ final class LmdbNativeCostVectors {
 	 */
 	static LmdbNativeCostVector orderedFactorized(SlotPlan[] order, int prefixLength, BranchRole[] roles,
 			double depth0Keys, RowState row, long boundMask, long emitCap, double outputRows) {
-		LmdbNativeCostVector access = factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, false)
-				.vector();
+		return orderedFactorized(order, prefixLength, roles, depth0Keys, row, boundMask, emitCap, outputRows, true);
+	}
+
+	static LmdbNativeCostVector orderedFactorized(SlotPlan[] order, int prefixLength, BranchRole[] roles,
+			double depth0Keys, RowState row, long boundMask, long emitCap, double outputRows, boolean unfiltered) {
+		LmdbNativeCostVector access = factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, false,
+				unfiltered)
+						.vector();
 		LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, order.length, prefixLength, row,
-				boundMask, depth0Keys);
+				boundMask, depth0Keys, unfiltered);
 		double prefixRows = facts.priceable() ? facts.prefixRowsAfterPrefix() : Double.NaN;
 		double emitted = emitCap == Long.MAX_VALUE ? outputRows
 				: Double.isNaN(outputRows) ? emitCap : Math.min(emitCap, outputRows);
@@ -872,12 +883,12 @@ final class LmdbNativeCostVectors {
 	}
 
 	private static FactorizedRowsProfile factorizedRows(SlotPlan[] order, int prefixLength, BranchRole[] roles,
-			double depth0Keys, RowState row, long boundMask, boolean emitRows) {
+			double depth0Keys, RowState row, long boundMask, boolean emitRows, boolean unfiltered) {
 		if (prefixLength < 0 || prefixLength > order.length || roles.length != order.length - prefixLength) {
 			return new FactorizedRowsProfile(unbounded(), Double.NaN);
 		}
 		LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, order.length, prefixLength, row,
-				boundMask, depth0Keys);
+				boundMask, depth0Keys, unfiltered);
 		if (!facts.priceable()) {
 			// an unpriceable child keeps the sweep estimate of the chain form
 			return new FactorizedRowsProfile(factorized(order, prefixLength, row, boundMask, Feature.BATCH_ROW),
@@ -1153,7 +1164,7 @@ final class LmdbNativeCostVectors {
 		}
 		long boundMask = row.boundMask();
 		LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, order.length, prefixLength, row,
-				boundMask, Double.NaN);
+				boundMask, Double.NaN, !externalRoot && ordered.firstEdgeUnfiltered());
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
 		LmdbNativeCostVector filterWork = LmdbNativeCostVector.zero();
 		for (int i = 0; i < prefixLength; i++) {
