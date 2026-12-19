@@ -346,13 +346,10 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 		long total = 0L;
 		BigInteger high = BigInteger.ZERO;
 		var roots = cursors[driver];
-		boolean degreeOnly = false;
-		for (var factor : factors) {
-			if (factor.edge == driver) {
-				degreeOnly = factor.degreeOnly();
-				break;
-			}
-		}
+		// Only the first unfiltered factor always needs its degree. A filter or an earlier zero can
+		// skip a key whose cursor supports enumeration but cannot supply its multiplicity.
+		var first = factors.getFirst();
+		boolean degreeOnly = filter == null && first.edge == driver && first.degreeOnly();
 		for (long key; (key = degreeOnly ? roots.advanceDegree() : roots.advance()) != -1L;) {
 			if (filter != null && !filter.test(key)) {
 				continue;
