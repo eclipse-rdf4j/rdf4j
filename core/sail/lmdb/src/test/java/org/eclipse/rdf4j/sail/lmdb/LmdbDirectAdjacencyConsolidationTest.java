@@ -577,6 +577,54 @@ class LmdbDirectAdjacencyConsolidationTest {
 		}
 		store.consolidateNowForTest();
 		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isZero();
+		try (var folded = store.acquire(tripleStore.getDataRevision())) {
+			assertThat(store.planningStatistics(folded, P1, true, true).estimatedEdgeFanout()).isEmpty();
+			assertThat(store.rebuildNowForTest()).isTrue();
+			try (var rebuilt = store.acquire(tripleStore.getDataRevision())) {
+				assertThat(store.planningStatistics(rebuilt, P1, true, true).estimatedEdgeFanout()).hasValue(3003D);
+				assertThat(store.planningStatistics(folded, P1, true, true).estimatedEdgeFanout()).isEmpty();
+			}
+		}
+	}
+
+	@Test
+	void mergedColumnRefusalAfterLeafReservationPreservesCounts() throws Exception {
+		store.eagerFoldingForTest(false);
+		commitAdds(S1, P1, 10_000, 3000);
+		assertThat(store.buildNowForTest()).isTrue();
+		commitAdds(S1, P1, 20_000, 1);
+		store.pauseApplierForTest(false);
+		var account = store.memoryAccount();
+		int plane = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+		try (var pinned = store.acquire(tripleStore.getDataRevision())) {
+			var previous = store.publishedStateForTest().overlays().planeStatistics();
+			var builder = new LmdbAdjacencyPlaneStatistics.UpdateBuilder(true);
+			builder.transition(P2, plane, 0, 2);
+			var leaf = previous.retainPrepared(builder.build());
+			try {
+				assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(3 * 48);
+				long refused = account.refusedBytes();
+				account.refuseKindForTest(MemoryKind.EDGE_FANOUT);
+				var merged = previous.with(leaf).retainOverlay();
+				try {
+					assertThat(account.refusedBytes() - refused).isEqualTo(16 + 2 * 4 * Long.BYTES);
+					assertThat(merged.quadCount(P1, plane)).isEqualTo(3001);
+					assertThat(merged.quadCount(P2, plane)).isEqualTo(2);
+					assertThat(merged.keyCount(P2, plane)).isOne();
+					assertThat(merged.estimatedEdgeFanout(P2, plane, 2)).isEmpty();
+					assertThat(store.planningStatistics(pinned, P1, true, true).estimatedEdgeFanout()).hasValue(3001D);
+				} finally {
+					merged.releaseColumns();
+				}
+			} finally {
+				account.clearRefusalForTest();
+				leaf.releaseSquares();
+			}
+			assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(2 * 48);
+		}
+		store.close();
+		store = null;
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test
