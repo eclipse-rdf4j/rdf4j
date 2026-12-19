@@ -12,8 +12,12 @@
 package org.eclipse.rdf4j.sail.lmdb.csf;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.atMostOnce;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
 import java.lang.classfile.ClassFile;
@@ -45,6 +49,29 @@ class CsfRootDomainTest {
 					var original = packed.keyDomain(p, 0).pageCursor();
 					while (pages.advance()) {
 						assertThat(original.advance()).isTrue();
+						assertThat(pages.roots()).isEqualTo(original.roots());
+						for (int start : new int[] { 0, 1, 63, 64, 65, 1023, 1024 }) {
+							if (start <= pages.roots()) {
+								int count = Math.min(1024, pages.roots() - start);
+								long[] roots = new long[count + 3];
+								long[] degrees = new long[count + 5];
+								Arrays.fill(roots, -1);
+								Arrays.fill(degrees, -1);
+								assertThat(pages.copyRootCounts(start, count, roots, 1, degrees, 3)).isEqualTo(count);
+								long[] expectedRoots = new long[count + 3];
+								long[] expectedDegrees = new long[count + 5];
+								Arrays.fill(expectedRoots, -1);
+								Arrays.fill(expectedDegrees, -1);
+								assertThat(original.copyRootCounts(start, count, expectedRoots, 1, expectedDegrees, 3))
+										.isEqualTo(count);
+								assertThat(roots).containsExactly(expectedRoots);
+								assertThat(degrees).containsExactly(expectedDegrees);
+								assertThat(roots[0]).isEqualTo(-1);
+								assertThat(roots[count + 1]).isEqualTo(-1);
+								assertThat(degrees[2]).isEqualTo(-1);
+								assertThat(degrees[count + 3]).isEqualTo(-1);
+							}
+						}
 						assertThat(pages.neighborAt(0, 0)).isEqualTo(original.neighborAt(0, 0));
 						int bytes = CsfPayloadLocator.packedRootBytes(original.nativeAddress());
 						assertThat(CsfPayloadLocator.removedBytes(pages.nativeAddress())).isEqualTo(bytes);
@@ -94,6 +121,67 @@ class CsfRootDomainTest {
 			}
 		}
 		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	@Test
+	void sharedPageBatchSeeksOnlyOnce() {
+		try (var index = build()) {
+			var pages = index.keyDomain(0, 0).pageCursor();
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.neighborAt(0, 0)).isEqualTo(130);
+			assertThat(pages.boundRoots()).isSameAs(index.rootDomain(1, 0)).isNotNull();
+			var domain = spy(pages.boundRoots());
+			int length = Math.min(1024, pages.roots() - 17);
+			assertThat(length).isGreaterThan(64);
+			long[] target = new long[length + 2];
+			CsfPayloadLocator.copyKeys(domain, pages.nativeAddress(), 17, length, target, 1);
+			for (int i = 0; i < length; i++) {
+				int rank = 17 + i;
+				assertThat(target[i + 1]).isEqualTo(key(rank + 1 + rank / 12));
+			}
+			assertThat(target[0]).isZero();
+			assertThat(target[length + 1]).isZero();
+			verify(domain, atMostOnce()).select(anyInt());
+		}
+	}
+
+	@Test
+	void batchSlicesMatchScalarRanksAcrossResourceTagsAndSparseGaps() {
+		var random = new Random(6662);
+		for (long base : new long[] { 2, 6, 8192L << 7, Long.MIN_VALUE | 2 }) {
+			for (int words : new int[] { 1, 63, 64, 65, 1025 }) {
+				long[] bits = new long[words];
+				Arrays.fill(bits, -1L);
+				checkSlices(base, bits);
+				Arrays.fill(bits, 0x5555555555555555L);
+				checkSlices(base, bits);
+				Arrays.fill(bits, 0);
+				bits[0] = 1;
+				bits[words / 2] |= Long.MIN_VALUE;
+				bits[words - 1] |= -1L;
+				checkSlices(base, bits);
+				checkSlices(base, random.longs(words).toArray());
+			}
+		}
+	}
+
+	private static void checkSlices(long base, long[] bits) {
+		var domain = new CsfRootDomain(base, bits);
+		int rows = Arrays.stream(bits).mapToInt(Long::bitCount).sum();
+		long[] actual = new long[1026];
+		for (int from : new int[] { 0, 1, 63, 64, 1023, 4093, rows - 2, rows }) {
+			if (from < 0 || from > rows) {
+				continue;
+			}
+			int length = Math.min(1024, rows - from);
+			Arrays.fill(actual, -1);
+			domain.copyKeys(from, length, actual, 1);
+			assertThat(actual[0]).isEqualTo(-1);
+			for (int i = 0; i < length; i++) {
+				assertThat(actual[i + 1]).isEqualTo(domain.select(from + i));
+			}
+			assertThat(actual[length + 1]).isEqualTo(-1);
+		}
 	}
 
 	@Test
@@ -161,6 +249,14 @@ class CsfRootDomainTest {
 			bits[slot >>> 6] |= 1L << (slot & 63);
 		}
 		var domain = new CsfRootDomain(2, bits);
+		long[] clipped = new long[1026];
+		domain.copyKeys(3999, 1024, clipped, 1);
+		assertThat(clipped[0]).isZero();
+		assertThat(clipped[1]).isEqualTo(key(4018));
+		for (int i = 0; i < 1023; i++) {
+			assertThat(clipped[i + 2]).isEqualTo(key(12000 + 9 * i));
+		}
+		assertThat(clipped[1025]).isZero();
 		for (int row = 0; row < 8195; row++) {
 			assertThat(domain.rank(domain.select(row))).isEqualTo(row);
 		}
@@ -409,6 +505,19 @@ class CsfRootDomainTest {
 					assertThat(index.rootDomain(0, 0)).isNotNull();
 					assertThat(index.rootDomain(1, 0)).isNull();
 					for (int p = 0; p < 2; p++) {
+						var pages = index.keyDomain(p, 0).pageCursor();
+						while (pages.advance()) {
+							int count = pages.roots() - 1;
+							long[] roots = new long[count + 2];
+							long[] degrees = new long[count + 3];
+							assertThat(pages.copyRootCounts(1, count, roots, 1, degrees, 2)).isEqualTo(count);
+							for (int row = 1; row <= count; row++) {
+								assertThat(roots[row]).isEqualTo(pages.rootAt(row));
+								assertThat(degrees[row + 1]).isOne();
+							}
+							assertThat(roots[count + 1]).isZero();
+							assertThat(degrees[count + 2]).isZero();
+						}
 						var keys = index.keyDomain(p, 0).cursor();
 						long next = keys.advance() ? keys.key() : -1;
 						for (int i = 0; i <= 4098; i++) {

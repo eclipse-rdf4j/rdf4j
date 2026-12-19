@@ -708,6 +708,54 @@ final class CsfRootDomain {
 		return selectFromBitmap(rank);
 	}
 
+	private long bitmapWord(int word) {
+		if (blocks == null) {
+			return words[word];
+		}
+		return words != null ? words[ranks[word] & 15] : blocks[word / BLOCK_WORDS].word(word % BLOCK_WORDS);
+	}
+
+	/** Copies a checked rank interval without materializing a second key directory. */
+	void copyKeys(int rank, int length, long[] target, int offset) {
+		if (changes != null) {
+			for (int i = 0; i < length; i++) {
+				target[offset + i] = editedSelect(rank + i);
+			}
+			return;
+		}
+		if (selectRanges == CONTIGUOUS) {
+			long start = (long) ranks[0] + rank;
+			for (int i = 0; i < length; i++) {
+				target[offset + i] = keyAtSlot(start + i);
+			}
+			return;
+		}
+		int end = offset + length;
+		int first = offset;
+		while (offset < end) {
+			long start = offset(base, select(rank + (offset - first)));
+			int word = (int) (start >>> 6);
+			long bits = bitmapWord(word) & (-1L << (start & 63));
+			int empty = 0;
+			for (;;) {
+				while (bits != 0) {
+					target[offset++] = keyAtSlot(word * 64L + Long.numberOfTrailingZeros(bits));
+					if (offset == end) {
+						return;
+					}
+					bits &= bits - 1;
+				}
+				// Seek again across large gaps instead of scanning an unbounded run of empty words.
+				bits = bitmapWord(++word);
+				if (bits != 0) {
+					empty = 0;
+				} else if (++empty == 8) {
+					break;
+				}
+			}
+		}
+	}
+
 	private long selectFromBitmap(int rank) {
 		// Predict a word for regularly spaced roots, then use exact prefixes even across empty blocks.
 		int group = (rank >>> RANGE_SHIFT) * 2;
@@ -727,8 +775,7 @@ final class CsfRootDomain {
 			if (local < 0) {
 				high = word;
 			} else {
-				long bits = blocks == null ? words[word]
-						: words != null ? words[ranks[word] & 15] : blocks[word / BLOCK_WORDS].word(word % BLOCK_WORDS);
+				long bits = bitmapWord(word);
 				if (local < Long.bitCount(bits)) {
 					int bit = bits == -1L ? local : selectBit(bits, local);
 					return keyAtSlot((long) word * 64 + bit);
