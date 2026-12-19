@@ -1275,6 +1275,50 @@ public class LmdbNativeLazyProjectedResultTest {
 	}
 
 	@Test
+	void ordinaryTailPullLeavesBorrowedWriterHeadIntact() {
+		var result = new PackedWriterResult(
+				packedProducer(new DetachedStubSource(), new long[] { 130, 258, 386, 514 }));
+		var writer = new SPARQLResultsJSONWriter(new ByteArrayOutputStream());
+		writer.startQueryResult(result.getBindingNames());
+		result.dictionary = (owner, page, start, length) -> page.captureTerms(start, length,
+				id -> new Utf8BindingSet.Term(Value.Type.IRI, ("urn:" + id).getBytes(StandardCharsets.UTF_8)));
+		try (var cursor = WriterBindingSet.forWriter(result, writer, result)) {
+			assertThat(cursor.hasNext()).isTrue();
+			var head = ((Utf8BindingSet) cursor.next()).utf8Terms();
+			var tail = result.packed.take(null);
+			assertThat(tail.getValue("s").stringValue()).isEqualTo("urn:514");
+			assertThat(head[0].toValue().stringValue()).isEqualTo("urn:258");
+			assertThat(head[1].toValue().stringValue()).isEqualTo("urn:130");
+		}
+		writer.endQueryResult();
+	}
+
+	@Test
+	void packedUtf8ReusesInterleavedIdsAcrossProjectedColumns() {
+		var source = new DetachedStubSource();
+		long[] rows = { 130, 258, 386, 514, 514, 386, 514, 386, 386, 514 };
+		var result = new PackedWriterResult(packedProducer(source, rows));
+		var writer = new SPARQLResultsJSONWriter(new ByteArrayOutputStream());
+		writer.startQueryResult(result.getBindingNames());
+		List<Long> reads = new ArrayList<>();
+		result.dictionary = (owner, page, start, length) -> page.captureTerms(start, length, id -> {
+			reads.add(id);
+			return new Utf8BindingSet.Term(Value.Type.IRI, new byte[] { (byte) (id >>> 7) });
+		});
+		try (var cursor = WriterBindingSet.forWriter(result, writer, result)) {
+			for (int i = 0; i < rows.length; i += 2) {
+				assertThat(cursor.hasNext()).isTrue();
+				var terms = ((Utf8BindingSet) cursor.next()).utf8Terms();
+				assertThat(terms[0].lexical()).containsExactly((byte) (rows[i + 1] >>> 7));
+				assertThat(terms[1].lexical()).containsExactly((byte) (rows[i] >>> 7));
+			}
+			assertThat(cursor.hasNext()).isFalse();
+			assertThat(reads).containsExactly(258L, 130L, 514L, 386L);
+		}
+		writer.endQueryResult();
+	}
+
+	@Test
 	void packedUtf8ReusesEqualColumnIdsWithinEachCapture() throws Exception {
 		var source = new DetachedStubSource();
 		long[] rows = { 130, 258, 130, 386, 130, 386, 130, 514, 130, 514 };

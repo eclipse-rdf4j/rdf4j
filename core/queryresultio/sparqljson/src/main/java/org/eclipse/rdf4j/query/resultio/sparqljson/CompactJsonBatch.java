@@ -120,10 +120,10 @@ public final class CompactJsonBatch {
 			if (!beginRow(count)) {
 				break;
 			}
-			var terms = batch.terms(first);
-			for (int field = 0; field < terms.length && !rejected; field++) {
-				if (terms[field] != null) {
-					capture(projection[field], terms[field]);
+			for (int field = 0; field < projection.length && !rejected; field++) {
+				var term = batch.term(first, field);
+				if (term != null) {
+					capture(projection[field], term);
 				}
 			}
 			if (!finishRow(start, budget, count)) {

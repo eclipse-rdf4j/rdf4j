@@ -42,6 +42,42 @@ class JsonWriterBatchTest {
 	private static final List<String> HEADER = List.of(COLUMNS[2], COLUMNS[0], COLUMNS[1]);
 
 	@Test
+	void partialRunsSurviveProducerReuseAndPreserveTermIdentity() {
+		var source = new WriterBindingSet.Batch();
+		var target = new WriterBindingSet.Batch();
+		var iri = Rows.term(Value.Type.IRI, "urn:shared");
+		var literal = Rows.term(Value.Type.Literal, "urn:shared");
+		var escaped = Rows.term(Value.Type.Literal, "\"\n雪");
+		for (int i = 0; i < 40; i++) {
+			source.add(COLUMNS, new Term[] { i < 20 ? iri : literal, escaped, null }, 2);
+		}
+		target.copyFrom(source, 1, 17);
+		target.copyFrom(source, 18, 21);
+		source.clear();
+		source.add(COLUMNS, new Term[] { null, null, iri }, 1);
+		assertThat(target.size()).isEqualTo(38);
+		var actual = new ByteArrayOutputStream();
+		var expected = new ByteArrayOutputStream();
+		var writer = compact(actual);
+		var reference = compact(expected);
+		writer.startQueryResult(HEADER);
+		reference.startQueryResult(HEADER);
+		writer.handleBatch(target);
+		for (int i = 0; i < target.size(); i++) {
+			Term id = i < 19 ? iri : literal;
+			assertThat(target.term(i, 0)).isSameAs(id);
+			assertThat(target.bindingCount(i)).isEqualTo(2);
+			var row = new MapBindingSet();
+			row.addBinding(COLUMNS[0], id.toValue());
+			row.addBinding(COLUMNS[1], escaped.toValue());
+			reference.handleSolution(row);
+		}
+		writer.endQueryResult();
+		reference.endQueryResult();
+		assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+	}
+
+	@Test
 	void drainsDetachedRowsInEncounterOrderWithExactSerialBytes() {
 		assertDetachedBytes(true);
 		assertDetachedBytes(false);

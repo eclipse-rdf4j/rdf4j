@@ -709,11 +709,12 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		/** Slot zero remains live until the head is written, even while the following rows are captured. */
 		private static final class WriterBuffers {
 			private Value[][] values = new Value[1][];
-			private Term[][] terms = new Term[1][];
+			private final WriterBindingSet.Batch batch = new WriterBindingSet.Batch();
+			private Term[] head;
+			private Term[] scratch;
 			private long[] termIds;
 			private Value[] spare;
 			private int base;
-			private int touchedTerms;
 			private boolean encoded;
 			// The writer's view may still hold the head while this batch is being filled.
 			private WriterBindingSet.Run run;
@@ -730,20 +731,15 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			}
 
 			void begin(int length, boolean ahead) {
-				if (!ahead) {
-					// Release the previous pull's byte budget, including any partially decoded rejected row.
-					for (int slot = 0; slot < touchedTerms; slot++) {
-						if (terms[slot] != null) {
-							Arrays.fill(terms[slot], null);
-						}
-					}
-					touchedTerms = 0;
+				batch.clear();
+				if (!ahead && head != null) {
+					Arrays.fill(head, null);
+					Arrays.fill(scratch, null);
 				}
 				base = ahead ? 1 : 0;
 				encoded = false;
 				if (values.length < base + length) {
 					values = Arrays.copyOf(values, base + length);
-					terms = Arrays.copyOf(terms, base + length);
 				}
 			}
 
@@ -758,13 +754,15 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				return values[slot] = result == null ? new Value[width] : result;
 			}
 
-			Term[] terms(int offset, int width) {
-				int slot = base + offset;
-				touchedTerms = slot + 1;
-				if (terms[slot] == null) {
-					terms[slot] = new Term[width];
+			Term[] row(int index) {
+				if (base == 0) {
+					return head;
 				}
-				return terms[slot];
+				// Scalar fallback or a partial drain. The writer borrows this array for one pull only.
+				for (int i = 0; i < head.length; i++) {
+					head[i] = batch.term(index, i);
+				}
+				return head;
 			}
 		}
 
@@ -1040,14 +1038,22 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		public int captureTerms(int start, int length, LongFunction<Term> resolve) {
 			assert Thread.holdsLock(producer);
 			// Terms belong to this capture. Never carry a hit across pulls or dictionary readers.
-			Term[] previous = null;
 			if (buffers.termIds == null) {
 				buffers.termIds = new long[columns.length];
+				buffers.head = new Term[columns.length];
+				buffers.scratch = new Term[columns.length];
 			}
 			long[] ids = buffers.termIds;
+			boolean ahead = buffers.base != 0;
+			Term[] terms = ahead ? buffers.scratch : buffers.head;
+			// Keep the last two misses across columns, in addition to each column's preceding ID.
+			// Resolve in encounter order so an unsupported term or a failure stops at the exact row.
+			long recentId = 0;
+			long priorId = 0;
+			Term recent = null;
+			Term prior = null;
 			for (int offset = 0; offset < length; offset++) {
 				int physicalRow = physicalRow(start + offset);
-				Term[] terms = buffers.terms(offset, columns.length);
 				int bound = 0;
 				try {
 					for (int i = 0; i < columns.length; i++) {
@@ -1055,9 +1061,21 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 						if (!isBound(id)) {
 							terms[i] = null;
 						} else {
-							terms[i] = previous != null && ids[i] == id ? previous[i] : resolve.apply(id);
-							if (terms[i] == null) {
-								return offset;
+							if (offset == 0 || ids[i] != id) {
+								if (recent != null && recentId == id) {
+									terms[i] = recent;
+								} else if (prior != null && priorId == id) {
+									terms[i] = prior;
+								} else {
+									Term term = resolve.apply(id);
+									if (term == null) {
+										return offset;
+									}
+									priorId = recentId;
+									prior = recent;
+									recentId = id;
+									terms[i] = recent = term;
+								}
 							}
 							bound++;
 						}
@@ -1071,7 +1089,9 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					return offset;
 				}
 				sizes[offset] = bound;
-				previous = terms;
+				if (ahead) {
+					buffers.batch.add(layout.names, terms, bound);
+				}
 			}
 			return length;
 		}
@@ -1244,9 +1264,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				return 0;
 			}
 			int drained = Math.min(maximumRows, count - index);
-			for (int i = index; i < index + drained; i++) {
-				destination.add(layout.names, buffers.terms[i + buffers.base], sizes[i]);
-			}
+			destination.copyFrom(buffers.batch, index, drained);
 			index += drained;
 			preparation = null;
 			WRITER_ROWS.add(drained);
@@ -1257,12 +1275,13 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		/** A pull from outside the reporting loop always gets independent storage, even within a writer batch. */
 		public BindingSet take(WriterBindingSet view) {
 			int current = index++;
-			Term[] terms = writer != null && buffers.encoded ? buffers.terms[current + buffers.base] : null;
-			Value[] values = terms == null ? rows[current] : null;
+			boolean encoded = writer != null && buffers.encoded;
+			Value[] values = encoded ? null : rows[current];
 			rows[current] = null;
-			preparation = terms == null && needsPreparation[current] ? values : null;
+			preparation = !encoded && needsPreparation[current] ? values : null;
 			if (writer != null) {
 				if (writer == view) {
+					Term[] terms = encoded ? buffers.row(current) : null;
 					view.bind(layout.names, values, terms, sizes[current], buffers.run);
 					WRITER_ROWS.increment();
 					if (terms != null) {
@@ -1271,10 +1290,12 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					return view;
 				}
 				buffers.endRun();
-				if (terms != null) {
-					values = new Value[terms.length];
-					for (int i = 0; i < terms.length; i++) {
-						values[i] = terms[i] == null ? null : terms[i].toValue();
+				if (encoded) {
+					// An ordinary pull can occur while the writer is still reading its borrowed head.
+					values = new Value[columns.length];
+					for (int i = 0; i < values.length; i++) {
+						Term term = buffers.batch.term(current, i);
+						values[i] = term == null ? null : term.toValue();
 					}
 				} else {
 					values = values.clone();

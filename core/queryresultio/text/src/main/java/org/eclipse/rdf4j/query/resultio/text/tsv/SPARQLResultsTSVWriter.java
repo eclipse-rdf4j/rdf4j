@@ -159,13 +159,13 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 				if (Thread.currentThread().isInterrupted()) {
 					throw new QueryInterruptedException();
 				}
-				Term[] terms = batch.terms(r);
 				for (int i = 0; i < columns.length; i++) {
 					if (i > 0) {
 						bytes.put('\t');
 					}
-					if (columns[i] >= 0 && terms[columns[i]] != null) {
-						bytes.term(terms[columns[i]], plain);
+					Term term = columns[i] < 0 ? null : batch.term(r, columns[i]);
+					if (term != null) {
+						bytes.term(term, plain);
 					}
 				}
 				bytes.put('\n');

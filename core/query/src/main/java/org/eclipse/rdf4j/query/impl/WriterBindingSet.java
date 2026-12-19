@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.impl;
 
 import java.util.Arrays;
 import java.util.Iterator;
+import java.util.Objects;
 import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -71,26 +72,70 @@ public final class WriterBindingSet extends AbstractBindingSet implements Utf8Bi
 	public static final class Batch {
 		private static final int LIMIT = 1024;
 		private String[] names;
-		private Term[][] rows = new Term[16][];
+		private Term[][] columns = new Term[0][];
+		private int[] lanes = new int[16];
 		private int[] counts = new int[16];
 		private int size;
+		private int distinctRuns;
 
-		public void add(String[] names, Term[] terms, int bindingCount) {
-			if (size == LIMIT || (size != 0 && this.names != names && !Arrays.equals(this.names, names))
-					|| terms.length != names.length) {
+		private void reserve(String[] names, int required) {
+			if (required > LIMIT || (size != 0 && this.names != names && !Arrays.equals(this.names, names))) {
 				throw new IllegalArgumentException("Inconsistent or oversized writer batch");
 			}
 			this.names = names;
-			if (size == rows.length) {
-				rows = Arrays.copyOf(rows, size * 2);
-				counts = Arrays.copyOf(counts, size * 2);
+			if (columns.length != names.length) {
+				columns = new Term[names.length][Math.max(required, counts.length)];
 			}
-			Term[] copy = rows[size];
-			if (copy == null || copy.length != terms.length) {
-				rows[size] = copy = new Term[terms.length];
+			if (required > counts.length) {
+				int capacity = Math.max(required, counts.length * 2);
+				lanes = Arrays.copyOf(lanes, capacity);
+				counts = Arrays.copyOf(counts, capacity);
+				for (int i = 0; i < columns.length; i++) {
+					columns[i] = Arrays.copyOf(columns[i], capacity);
+				}
 			}
-			System.arraycopy(terms, 0, copy, 0, terms.length);
+		}
+
+		public void add(String[] names, Term[] terms, int bindingCount) {
+			if (terms.length != names.length) {
+				throw new IllegalArgumentException("Inconsistent writer row");
+			}
+			reserve(names, size + 1);
+			// Only collapse identical detached references. Equal lexical bytes alone do not prove RDF identity.
+			int first = 0;
+			if (distinctRuns != 0) {
+				while (first < terms.length && columns[first][distinctRuns - 1] == terms[first]) {
+					first++;
+				}
+			}
+			if (distinctRuns == 0 || first < terms.length) {
+				for (int i = 0; i < terms.length; i++) {
+					columns[i][distinctRuns] = terms[i];
+				}
+				distinctRuns++;
+			}
+			lanes[size] = distinctRuns - 1;
 			counts[size++] = bindingCount;
+		}
+
+		/** Copy a logical range, including partial runs, before the producer can recycle its columns. */
+		public void copyFrom(Batch source, int from, int length) {
+			Objects.checkFromIndexSize(from, length, source.size);
+			if (length == 0) {
+				return;
+			}
+			reserve(source.names, size + length);
+			int start = source.lanes[from];
+			int runs = source.lanes[from + length - 1] - start + 1;
+			for (int i = 0; i < columns.length; i++) {
+				System.arraycopy(source.columns[i], start, columns[i], distinctRuns, runs);
+			}
+			System.arraycopy(source.counts, from, counts, size, length);
+			for (int i = 0; i < length; i++) {
+				lanes[size + i] = distinctRuns + source.lanes[from + i] - start;
+			}
+			distinctRuns += runs;
+			size += length;
 		}
 
 		public int size() {
@@ -101,8 +146,17 @@ public final class WriterBindingSet extends AbstractBindingSet implements Utf8Bi
 			return names;
 		}
 
+		/** Read one cell without materializing a row. */
+		public Term term(int row, int column) {
+			return columns[column][lanes[row]];
+		}
+
 		public Term[] terms(int row) {
-			return rows[row];
+			Term[] result = new Term[columns.length];
+			for (int i = 0; i < result.length; i++) {
+				result[i] = term(row, i);
+			}
+			return result;
 		}
 
 		public int bindingCount(int row) {
@@ -110,9 +164,10 @@ public final class WriterBindingSet extends AbstractBindingSet implements Utf8Bi
 		}
 
 		public void clear() {
-			for (int i = 0; i < size; i++) {
-				Arrays.fill(rows[i], null);
+			for (Term[] column : columns) {
+				Arrays.fill(column, 0, distinctRuns, null);
 			}
+			distinctRuns = 0;
 			size = 0;
 			names = null;
 		}
