@@ -149,9 +149,19 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 		}
 		buffer = null;
 		List<String> names = Arrays.asList(batch.names());
-		int[] columns = new int[bindingNames.size()];
-		for (int i = 0; i < columns.length; i++) {
-			columns[i] = names.indexOf(bindingNames.get(i));
+		int width = bindingNames.size();
+		int[] columns = null;
+		for (int i = 0; i < width; i++) {
+			int column = names.indexOf(bindingNames.get(i));
+			if (columns == null && column != i) {
+				columns = new int[width];
+				for (int j = 0; j < i; j++) {
+					columns[j] = j;
+				}
+			}
+			if (columns != null) {
+				columns[i] = column;
+			}
 		}
 		try {
 			Bytes bytes = ((Utf8Writer) writer).raw();
@@ -163,27 +173,22 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 				if (Thread.currentThread().isInterrupted()) {
 					throw new QueryInterruptedException();
 				}
-				for (int i = 0; i < columns.length; i++) {
+				for (int i = 0; i < width; i++) {
 					if (i > 0) {
 						bytes.put('\t');
 					}
-					Term term = columns[i] < 0 ? null : batch.term(r, columns[i]);
-					if (term != null) {
-						// Identifiers already consist of raw UTF-8 with fixed framing. Only literals need
-						// an escape scan that can be saved by caching the serialized bytes.
-						if (term.type() != Value.Type.Literal) {
-							bytes.term(term, plain);
-							continue;
-						}
+					int column = columns == null ? i : columns[i];
+					Term term = column < 0 ? null : batch.term(r, column);
+					if (term != null && !bytes.writeIdentifier(term)) {
 						if (!checkedLiterals) {
-							repeated = repeatedLiterals(batch, columns, r);
+							repeated = repeatedLiterals(batch, columns, r, i, term);
 							checkedLiterals = true;
 						}
 						byte[] encoded = repeated == null ? null : repeated.get(term);
 						if (encoded == null) {
-							bytes.term(term, plain);
+							bytes.literal(term.lexical(), plain);
 						} else if (encoded == REPEATED) {
-							byte[] saved = bytes.saveTerm(term, plain, remaining);
+							byte[] saved = bytes.saveLiteral(term.lexical(), plain, remaining);
 							repeated.put(term, saved);
 							if (saved != null) {
 								remaining -= saved.length;
@@ -202,20 +207,22 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 
 	private static final byte[] REPEATED = new byte[0];
 
-	// The first literal can occur in any column. Start with its row so later columns and rows
-	// can reuse it without scanning an identifier-only prefix of the batch again.
-	private static IdentityHashMap<Term, byte[]> repeatedLiterals(WriterBindingSet.Batch batch, int[] columns,
-			int firstRow) {
-		if (firstRow == batch.size() - 1 && columns.length < 2) {
+	// Start after the first literal. Even a mixed batch needs only one visit to its identifier prefix.
+	private IdentityHashMap<Term, byte[]> repeatedLiterals(WriterBindingSet.Batch batch, int[] columns,
+			int firstRow, int firstColumn, Term first) {
+		int width = bindingNames.size();
+		if (firstRow == batch.size() - 1 && firstColumn == width - 1) {
 			return null;
 		}
 		var terms = new IdentityHashMap<Term, byte[]>();
+		terms.put(first, null);
 		boolean repeated = false;
 		for (int r = firstRow; r < batch.size(); r++) {
 			if (Thread.currentThread().isInterrupted()) {
 				throw new QueryInterruptedException();
 			}
-			for (int column : columns) {
+			for (int i = r == firstRow ? firstColumn + 1 : 0; i < width; i++) {
+				int column = columns == null ? i : columns[i];
 				Term term = column < 0 ? null : batch.term(r, column);
 				if (term == null || term.type() != Value.Type.Literal) {
 					continue;
@@ -285,10 +292,9 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 			}
 		}
 
-		byte[] saveTerm(Term term, boolean plain, int remaining) throws IOException {
-			byte[] text = term.lexical();
+		byte[] saveLiteral(byte[] text, boolean plain, int remaining) throws IOException {
 			int start = count;
-			term(term, text, plain);
+			literal(text, plain);
 			// Each byte may require an escape. Only copy when even that worst case cannot
 			// have crossed a buffer flush and the actual serialized bytes fit the batch budget.
 			long maximum = 2L * text.length + 2 + (plain ? 0 : STRING_TYPE.length);
@@ -298,47 +304,55 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 		}
 
 		void term(Term term, boolean plain) throws IOException {
-			term(term, term.lexical(), plain);
+			if (!writeIdentifier(term)) {
+				literal(term.lexical(), plain);
+			}
 		}
 
-		private void term(Term term, byte[] text, boolean plain) throws IOException {
+		// Defer even the lexical read for a literal until the batch has checked its escape cache.
+		boolean writeIdentifier(Term term) throws IOException {
 			switch (term.type()) {
 			case IRI:
 				put('<');
-				append(text, 0, text.length);
+				byte[] iri = term.lexical();
+				append(iri, 0, iri.length);
 				put('>');
-				break;
+				return true;
 			case BNode:
 				put('_');
 				put(':');
-				append(text, 0, text.length);
-				break;
+				byte[] id = term.lexical();
+				append(id, 0, id.length);
+				return true;
 			case Literal:
-				put('"');
-				int start = 0;
-				for (int i = 0; i < text.length; i++) {
-					int escape = switch (text[i]) {
-					case '\t' -> 't';
-					case '\n' -> 'n';
-					case '\r' -> 'r';
-					case '"', '\\' -> text[i];
-					default -> 0;
-					};
-					if (escape != 0) {
-						append(text, start, i - start);
-						put('\\');
-						put(escape);
-						start = i + 1;
-					}
-				}
-				append(text, start, text.length - start);
-				put('"');
-				if (!plain) {
-					append(STRING_TYPE, 0, STRING_TYPE.length);
-				}
-				break;
+				return false;
 			default:
 				throw new IllegalStateException("Unexpected UTF-8 projection");
+			}
+		}
+
+		void literal(byte[] text, boolean plain) throws IOException {
+			put('"');
+			int start = 0;
+			for (int i = 0; i < text.length; i++) {
+				int escape = switch (text[i]) {
+				case '\t' -> 't';
+				case '\n' -> 'n';
+				case '\r' -> 'r';
+				case '"', '\\' -> text[i];
+				default -> 0;
+				};
+				if (escape != 0) {
+					append(text, start, i - start);
+					put('\\');
+					put(escape);
+					start = i + 1;
+				}
+			}
+			append(text, start, text.length - start);
+			put('"');
+			if (!plain) {
+				append(STRING_TYPE, 0, STRING_TYPE.length);
 			}
 		}
 	}
