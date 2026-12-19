@@ -495,11 +495,16 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return frameInputSlots.length == 0 && privateGraphParameters.length == 0 && lateralStepFactory == null;
 	}
 
-	/** Only a plain pattern slice can discard every column without dropping expression evaluation. */
+	/** Keep the selected reader and its joins intact. Only the terminal projection is unobserved. */
 	boolean isUnorderedPatternSlice() {
-		return independentOfOuterRow() && step instanceof NativeRowsStep rows && rows.arg instanceof PatternPlan
-				&& !rows.distinct && !rows.snapshotRows && rows.orderSlots.length == 0 && rows.limit >= 0
-				&& rows.optionalOnlyNames.length == 0;
+		if (!independentOfOuterRow() || !(step instanceof NativeRowsStep rows) || rows.distinct || rows.snapshotRows
+				|| rows.orderSlots.length != 0 || rows.limit < 0 || rows.optionalOnlyNames.length != 0) {
+			return false;
+		}
+		return rows.arg instanceof PatternPlan
+				|| rows.arg instanceof MultiJoinPlan join && join.filters.length == 0 && join.children.length == 2
+						&& join.children[0] instanceof PatternPlan left && join.children[1] instanceof PatternPlan right
+						&& (left.producedMask() & right.producedMask()) != 0;
 	}
 
 	/** Visible output variable names, parallel to {@link #outSlots()}. */
