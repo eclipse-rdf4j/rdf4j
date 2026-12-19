@@ -186,6 +186,42 @@ class CsfRangeCursorTest {
 	}
 
 	@Test
+	void directoryRanksRoundTripIndependentHeadCountsAndWidePrefixes() {
+		long maximum = (CsfShard.MAX_PAGES - 1L) * Integer.MAX_VALUE;
+		for (long first : new long[] { 0, Integer.MAX_VALUE, 0xffff_ffffL, 1L << 32, maximum, (1L << 53) - 1 }) {
+			for (int heads : new int[] { 0, 1, CompactCsfPageFormat.MAX_ROWS_PER_PAGE }) {
+				long ranks = CsfShard.packPageRanks(first, heads);
+				assertThat(CsfShard.firstQuad(ranks)).isEqualTo(first);
+				assertThat(CsfShard.heads(ranks)).isEqualTo(heads);
+			}
+		}
+		assertThatThrownBy(() -> CsfShard.packPageRanks(-1, 0)).isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> CsfShard.packPageRanks(1L << 53, 0)).isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> CsfShard.packPageRanks(0, -1)).isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> CsfShard.packPageRanks(0, CompactCsfPageFormat.MAX_ROWS_PER_PAGE + 1))
+				.isInstanceOf(IllegalArgumentException.class);
+	}
+
+	@Test
+	void wideQuadRanksNeverSumPrecedingPages() throws IOException {
+		try (var bytes = getClass().getResourceAsStream("CsfShard.class")) {
+			var method = ClassFile.of()
+					.parse(bytes.readAllBytes())
+					.methods()
+					.stream()
+					.filter(candidate -> candidate.methodName().equalsString("pageFirstQuadOrdinal"))
+					.findFirst()
+					.orElseThrow();
+			assertThat(method.code()
+					.orElseThrow()
+					.elementStream()
+					.filter(InvokeInstruction.class::isInstance)
+					.map(instruction -> ((InvokeInstruction) instruction).name().stringValue()))
+							.doesNotContain("summaryInt", "pageAddress", "validatedPageAddress");
+		}
+	}
+
+	@Test
 	void shardBoundsAndContinuationChecksAvoidPageHeaders() throws IOException {
 		try (var bytes = getClass().getResourceAsStream("CsfShard.class")) {
 			var methods = ClassFile.of()

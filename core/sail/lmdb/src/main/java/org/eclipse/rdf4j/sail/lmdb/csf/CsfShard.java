@@ -34,7 +34,7 @@ final class CsfShard {
 	static final long MODELED_JAVA_BYTES = 192;
 
 	private static final int MAGIC = 0x53435346; // SCSF
-	private static final int VERSION = 5;
+	private static final int VERSION = 6;
 	// Cumulative column widths. Flags, counts and common context share the decoder offsets.
 	// The first root is already in the routing entry. Keep physical sizes here for sizing folds.
 	private static final int PAGE_CAPACITY = 24;
@@ -59,9 +59,10 @@ final class CsfShard {
 	private static final int PAGE_ADDRESS_AT = 0;
 	private static final int FIRST_ROW_AT = 8;
 	private static final int FIRST_ROW_ORDINAL_AT = 16;
-	private static final int UNIQUE_ROWS_AT = 24;
-	// The last word of the in-memory directory entry is free. No page or on-disk format changes.
-	private static final int FIRST_QUAD_ORDINAL_AT = 28;
+	// A page contributes 0..1024 heads. The other 53 bits exceed the 43 needed for 4096 int-sized pages.
+	private static final int PAGE_RANKS_AT = 24;
+	private static final int HEAD_BITS = 11;
+	private static final int HEAD_MASK = (1 << HEAD_BITS) - 1;
 
 	private static final int MAX_CHAIN_DEPTH = boundedProperty(
 			"org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardMaxChainDepth", 32, 1, 1024);
@@ -312,8 +313,7 @@ final class CsfShard {
 				UnsafeAccess.putLongLE(entry + FIRST_ROW_AT,
 						image != null ? image.firstRow() : spec.source.pageFirstRow(spec.sourcePage));
 				UnsafeAccess.putLongLE(entry + FIRST_ROW_ORDINAL_AT, rowOrdinal);
-				UnsafeAccess.putIntLE(entry + UNIQUE_ROWS_AT, uniqueRows);
-				UnsafeAccess.putIntLE(entry + FIRST_QUAD_ORDINAL_AT, (int) quadOrdinal);
+				UnsafeAccess.putLongLE(entry + PAGE_RANKS_AT, packPageRanks(quadOrdinal, uniqueRows));
 				quadOrdinal = Math.addExact(quadOrdinal, image != null ? image.quadCount()
 						: spec.source.summaryInt(spec.sourcePage, CompactCsfPageFormat.QUAD_COUNT_AT));
 				rowOrdinal = Math.addExact(rowOrdinal, uniqueRows);
@@ -447,17 +447,25 @@ final class CsfShard {
 		return UnsafeAccess.getLongLE(entry(localPage) + FIRST_ROW_ORDINAL_AT);
 	}
 
+	static long packPageRanks(long firstQuad, int heads) {
+		if (heads < 0 || heads > CompactCsfPageFormat.MAX_ROWS_PER_PAGE || heads > HEAD_MASK
+				|| (firstQuad >>> (Long.SIZE - HEAD_BITS)) != 0) {
+			throw new IllegalArgumentException("invalid CSF page ranks");
+		}
+		return (firstQuad << HEAD_BITS) | heads;
+	}
+
+	static long firstQuad(long ranks) {
+		return ranks >>> HEAD_BITS;
+	}
+
+	static int heads(long ranks) {
+		return (int) ranks & HEAD_MASK;
+	}
+
 	long pageFirstQuadOrdinal(int localPage) {
 		checkPage(localPage);
-		if (quadCount <= 0xffff_ffffL) {
-			return Integer.toUnsignedLong(UnsafeAccess.getIntLE(entry(localPage) + FIRST_QUAD_ORDINAL_AT));
-		}
-		// Never truncate ranks if a future encoding packs more than 2^32 quads in a shard.
-		long total = 0;
-		for (int i = 0; i < localPage; i++) {
-			total += Integer.toUnsignedLong(summaryInt(i, CompactCsfPageFormat.QUAD_COUNT_AT));
-		}
-		return total;
+		return firstQuad(UnsafeAccess.getLongLE(entry(localPage) + PAGE_RANKS_AT));
 	}
 
 	/** Transpose temporary build statistics once, directly into the final shard allocation. */
@@ -556,7 +564,7 @@ final class CsfShard {
 	}
 
 	int pageUniqueRows(int localPage) {
-		return UnsafeAccess.getIntLE(entry(localPage) + UNIQUE_ROWS_AT);
+		return heads(UnsafeAccess.getLongLE(entry(localPage) + PAGE_RANKS_AT));
 	}
 
 	int floorPage(long row) {
@@ -949,8 +957,7 @@ final class CsfShard {
 			UnsafeAccess.putLongLE(entry + PAGE_ADDRESS_AT, pageAddress);
 			UnsafeAccess.putLongLE(entry + FIRST_ROW_AT, firstRow);
 			UnsafeAccess.putLongLE(entry + FIRST_ROW_ORDINAL_AT, firstRowOrdinal);
-			UnsafeAccess.putIntLE(entry + UNIQUE_ROWS_AT, uniqueRows);
-			UnsafeAccess.putIntLE(entry + FIRST_QUAD_ORDINAL_AT, (int) emittedQuads);
+			UnsafeAccess.putLongLE(entry + PAGE_RANKS_AT, packPageRanks(emittedQuads, uniqueRows));
 			emittedPages++;
 			emittedCapacity = Math.addExact(emittedCapacity, capacity);
 			emittedUsed = Math.addExact(emittedUsed, usedBytes);
