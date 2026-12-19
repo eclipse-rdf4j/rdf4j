@@ -185,6 +185,75 @@ class AsyncValueRetirementQueuePressureTest {
 	}
 
 	@Test
+	void shortStreamsReleaseUnusedWriterCapacity() throws Exception {
+		AtomicInteger processed = new AtomicInteger();
+		try (Fixture f = new Fixture(directory, config().setAsyncValueCleanupBatchSize(256), processed)) {
+			var initial = f.cleanup.metrics();
+			Object owner = new Object();
+			f.cleanup.admit(owner, false);
+			var reserved = f.cleanup.metrics();
+			assertEquals(initial.pendingCandidates() + 256, reserved.pendingCandidates());
+			Set<Long> ids = f.cleanup.candidates(owner);
+			for (int i = 1; i <= 3; i++) {
+				ids.add(candidate(i));
+			}
+			f.cleanup.recordBeforePublication(ids, 0);
+			f.cleanup.published(owner);
+			f.cleanup.complete(owner);
+			var queued = f.cleanup.metrics();
+			assertEquals(3, queued.queuedCandidates());
+			assertTrue(queued.pendingCandidates() <= initial.pendingCandidates() + 4,
+					"one deletion should retain at most four candidate slots");
+			assertTrue(queued.retainedBytes() <= reserved.retainedBytes() - 252 * Long.BYTES);
+			enqueue(f, 4);
+			enqueue(f, 5);
+			enqueue(f, 257);
+			assertEquals(0, f.cleanup.metrics().spilledCandidates());
+			f.cleanup.start();
+			assertTrue(f.cleanup.awaitEmpty(10, TimeUnit.SECONDS));
+			assertEquals(269, processed.get());
+			assertEquals(initial.pendingCandidates(), f.cleanup.metrics().pendingCandidates());
+		}
+	}
+
+	@Test
+	void expandingShortStreamPreservesPublishedPrefixAcrossRollback() throws Exception {
+		List<Long> processed = new ArrayList<>();
+		try (Fixture f = new Fixture(directory, config(), new AsyncValueRetirementCoordinator.Processor() {
+			@Override
+			public boolean process(long[] ids, int size, ValueStore.CleanupReservation guard) {
+				for (int i = 0; i < size; i++) {
+					processed.add(ids[i]);
+				}
+				return true;
+			}
+
+			@Override
+			public boolean idle() {
+				return false;
+			}
+		})) {
+			Object owner = new Object();
+			f.cleanup.admit(owner, false);
+			Set<Long> ids = f.cleanup.candidates(owner);
+			for (int i = 1; i <= 4; i++) {
+				ids.add(candidate(i));
+			}
+			f.cleanup.recordBeforePublication(ids, 0);
+			f.cleanup.published(owner);
+			ids.add(candidate(5));
+			f.cleanup.rollback(owner);
+			ids.add(candidate(6));
+			f.cleanup.recordBeforePublication(ids, 0);
+			f.cleanup.published(owner);
+			f.cleanup.complete(owner);
+			f.cleanup.start();
+			assertTrue(f.cleanup.awaitEmpty(10, TimeUnit.SECONDS));
+			assertEquals(List.of(candidate(1), candidate(2), candidate(3), candidate(4), candidate(6)), processed);
+		}
+	}
+
+	@Test
 	void defaultAdmissionUsesChargedCapacityRatherThanEightActiveProducers() throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig().setValueDBSize(16L * 1024 * 1024)
 				.setValueOverlayEnabled(false)
