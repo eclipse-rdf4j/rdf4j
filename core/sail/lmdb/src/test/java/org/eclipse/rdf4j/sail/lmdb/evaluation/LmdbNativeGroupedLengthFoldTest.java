@@ -58,6 +58,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 import jdk.jfr.Recording;
@@ -377,6 +379,79 @@ class LmdbNativeGroupedLengthFoldTest {
 			}
 			verify(row.source, never()).prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(),
 					any());
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void partialLengthPagesDecodeOnlyResidualLabelsOrRestartOnIncompleteCoverage(boolean complete) throws IOException {
+		var row = exactCountedRuns(true);
+		var source = row.source;
+		when(source.adjacencyKeyDomainCardinality(7L, true)).thenReturn(OptionalLong.of(2L));
+		when(source.adjacencyKeyDomainCardinality(7L, false)).thenReturn(OptionalLong.of(2L));
+		var incoming = source.newProbe(row.cursorCancellation()).adjacency(7L, false);
+		when(incoming.supportsKeyEnumeration()).thenReturn(true);
+		when(incoming.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(incoming.keyCount()).thenReturn(2L);
+		when(incoming.quadCount()).thenReturn(4L);
+		when(incoming.pageCount()).thenReturn(2L);
+		when(incoming.lexicalPageCount()).thenReturn(1L);
+		when(incoming.lexicalLengthSum(0L)).thenReturn(4L);
+		when(incoming.lexicalLengthSum(1L)).thenReturn(-1L);
+		var pages = mock(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.class);
+		when(incoming.openPageCursor()).thenReturn(pages);
+		when(pages.advance()).thenReturn(true, complete, false);
+		when(pages.quadCount()).thenReturn(2L);
+		when(pages.rowCount()).thenReturn(1);
+		when(pages.rowAt(0)).thenReturn(16L);
+		when(pages.rowQuadCount(0)).thenReturn(2L);
+		var full = mock(LmdbPrefixRunCursor.class);
+		when(source.prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(), any()))
+				.thenReturn(full);
+		when(full.next()).thenReturn(true, true, false);
+		when(full.runRowCount()).thenReturn(2L);
+		when(full.prefixValue(anyInt())).thenReturn(8L, 16L);
+		var vf = SimpleValueFactory.getInstance();
+		when(source.lazyValue(eq(8L), anyInt())).thenReturn(vf.createLiteral("a😀"));
+		when(source.lazyValue(eq(16L), anyInt())).thenReturn(vf.createLiteral("é", "fr"));
+		try (var result = lengthFold().prepare(row).evaluate(row.base, row.cancellation)) {
+			assertThat(((Literal) result.next().getValue("total")).longValue()).isEqualTo(8L);
+		}
+		if (complete) {
+			verify(source, never()).lazyValue(eq(8L), anyInt());
+			verify(full, never()).next();
+			verify(pages).rowAt(0);
+		} else {
+			verify(source).lazyValue(eq(8L), anyInt());
+		}
+		verify(source).lazyValue(eq(16L), anyInt());
+		verify(pages).close();
+		verify(full).close();
+	}
+
+	@Test
+	void partialPagesPreserveUnicodeGraphWeightsAndCommittedChanges() throws IOException {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(PREDICATE);
+			var graph = vf.createIRI("urn:extra");
+			connection.begin();
+			for (int i = 0; i < 4096; i++) {
+				var key = vf.createIRI("urn:key:" + (i % 23));
+				var value = vf.createLiteral("🌲é-label-" + i, "fr");
+				connection.add(key, predicate, value);
+				if (i % 7 == 0) {
+					connection.add(key, predicate, value, graph);
+				}
+			}
+			connection.add(vf.createIRI("urn:key:0"), predicate, vf.createLiteral(17));
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			assertThat(phases(connection, QUERY)).contains(WEIGHTED + "-pages");
+			String restricted = QUERY.replace("AS ?total) {", "AS ?total) FROM <urn:extra> {");
+			assertThat(phases(connection, restricted)).doesNotContain(WEIGHTED + "-pages");
+			connection.remove(vf.createIRI("urn:key:0"), predicate, vf.createLiteral("🌲é-label-0", "fr"));
+			assertThat(evaluate(connection, QUERY, true)).isEqualTo(evaluate(connection, QUERY, false));
 		}
 	}
 
