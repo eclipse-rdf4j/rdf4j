@@ -239,7 +239,10 @@ public class LmdbNativeKernelScanPartitionTest {
 		assertTrue(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get() > parallelBefore,
 				"a scan-rooted aggregate must range-partition its root rather than decline to a single thread");
 		assertEquals(expected, rows("SELECT (COUNT(?o) AS ?c) WHERE { ?s ?p ?o }", "irAggregateParallel"));
-		String telemetry = explanation("SELECT (COUNT(?o) AS ?c) WHERE { ?s ?p ?o }");
+		String query = "SELECT (COUNT(?o) AS ?c) WHERE { ?s ?p ?o }";
+		String automatic = explanation(query);
+		assertTrue(automatic.contains("strategy: indexedCount"), automatic);
+		String telemetry = explanation(query, "irAggregateParallel");
 		assertTrue(telemetry.contains("irAggregateParallelInterpreted="), telemetry);
 		assertTrue(telemetry.contains("irAggregateWildcardInterpreted="), telemetry);
 	}
@@ -485,8 +488,16 @@ public class LmdbNativeKernelScanPartitionTest {
 	}
 
 	private String explanation(String query) {
+		return explanation(query, null);
+	}
+
+	private String explanation(String query, String forcedStrategy) {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
-			return connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+			if (forcedStrategy != null) {
+				prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
+			}
+			return prepared.explain(Explanation.Level.Telemetry).toString();
 		}
 	}
 
