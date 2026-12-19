@@ -23,7 +23,6 @@ import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
-import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueStoreRecordCodec;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
@@ -129,18 +128,17 @@ final class ValueStoreBulkRecords {
 					.stream()
 					.max(Long::compare)
 					.orElse(0L);
-			values.forEach((sequence, id, roles, canonicalKey, dependencyIds) -> {
+			values.forEach((sequence, id, roles, canonicalKey, value, dependencyIds) -> {
 				checkCancelled(cancellationSignal);
 				for (long dependencyId : dependencyIds) {
 					referenceCandidates.add1(dependencyId);
 				}
-				if (CanonicalTermCodec.isNamespace(canonicalKey)) {
+				if (value == null) {
 					addDataRecords(main, sequence, id,
 							ValueStoreRecordCodec.namespaceData(CanonicalTermCodec.decodeNamespace(canonicalKey)),
 							hashCandidates);
 					return;
 				}
-				Value value = CanonicalTermCodec.decode(canonicalKey);
 				if (value instanceof TripleTerm) {
 					tripleTerms.add4(dependencyIds[0], dependencyIds[1], dependencyIds[2], id);
 					return;

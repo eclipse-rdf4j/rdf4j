@@ -206,7 +206,7 @@ class VersionedIriBulkEncodingTest {
 			assertThat(new HashSet<>(namespacesById.values()))
 					.isEqualTo(new HashSet<>(expectedNamespaces.values()));
 			assertThat(irisById.values()).containsExactlyInAnyOrderElementsOf(expectedNamespaces.keySet());
-			resolved.forEach((sequence, id, roles, key, dependencyIds) -> {
+			resolved.forEach((sequence, id, roles, key, value, dependencyIds) -> {
 				String lexical = irisById.get(id);
 				if (lexical != null) {
 					assertThat(dependencyIds).hasSize(1);

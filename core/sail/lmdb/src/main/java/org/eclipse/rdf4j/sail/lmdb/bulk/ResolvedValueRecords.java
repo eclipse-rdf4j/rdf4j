@@ -1052,7 +1052,8 @@ final class ResolvedValueRecords {
 					}
 					byte[] key = new byte[keyLength];
 					descriptorInput.readFully(key);
-					int dependencyCount = dependencyCount(key);
+					Value value = CanonicalTermCodec.isNamespace(key) ? null : CanonicalTermCodec.decode(key);
+					int dependencyCount = dependencyCount(value);
 					long[] dependencyIds = new long[dependencyCount];
 					for (int component = 0; component < dependencyCount; component++) {
 						long dependencyOwner = dependencyInput.readLong();
@@ -1066,7 +1067,7 @@ final class ResolvedValueRecords {
 						dependencyIds[component] = dependencyId;
 						seenDependencies++;
 					}
-					consumer.accept(sequence, id, roles, key, dependencyIds);
+					consumer.accept(sequence, id, roles, key, value, dependencyIds);
 					seen++;
 				} catch (EOFException e) {
 					throw new IOException("Truncated assigned-value record at sequence " + sequence, e);
@@ -1117,15 +1118,12 @@ final class ResolvedValueRecords {
 		return maximumKeyBytes;
 	}
 
-	private static int dependencyCount(byte[] key) {
-		if (CanonicalTermCodec.isNamespace(key)) {
-			return 0;
-		}
-		return switch (CanonicalTermCodec.decode(key)) {
+	private static int dependencyCount(Value value) {
+		return switch (value) {
 		case IRI ignoredIri -> 1;
 		case Literal ignoredLiteral -> 1;
 		case TripleTerm ignored -> 3;
-		default -> 0;
+		case null, default -> 0;
 		};
 	}
 
@@ -1270,7 +1268,9 @@ final class ResolvedValueRecords {
 
 	@FunctionalInterface
 	interface ResolvedValueConsumer {
-		void accept(long sequence, long id, int roles, byte[] canonicalKey, long[] dependencyIds) throws IOException;
+		/** The decoded value is null only for namespace keys, which are not RDF terms. */
+		void accept(long sequence, long id, int roles, byte[] canonicalKey, Value value, long[] dependencyIds)
+				throws IOException;
 	}
 
 	@FunctionalInterface

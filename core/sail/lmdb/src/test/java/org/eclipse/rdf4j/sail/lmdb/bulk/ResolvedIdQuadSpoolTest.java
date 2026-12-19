@@ -207,16 +207,21 @@ class ResolvedIdQuadSpoolTest {
 		}
 		String oldCache = System.setProperty(cache, Long.toString(2 * footprint));
 		try (var scheduler = new BulkTaskScheduler(2, budget, 8)) {
+			int[] runs = { -1 };
 			var spool = ResolvedIdQuadSpool.build(staged, dictionary, staging, 8, budget, BulkCompression.NONE,
-					probe, scheduler, new PartitionConcurrencyController(System::nanoTime));
+					probe, scheduler, new PartitionConcurrencyController(System::nanoTime), count -> runs[0] = count);
 			assertThat(probe.observedDistinctWorkerOverlap()).isTrue();
 			assertThat(Files.readAllBytes(spool.path())).isEqualTo(expected);
+			assertThat(spool.contentDigest()).isEqualTo(reference.contentDigest());
+			assertThat(runs[0]).as("intermediate runs for a resident single partition").isZero();
 			assertThat(scheduler.reservedMemoryBytes()).isZero();
 
 			System.setProperty(cache, Long.toString(2 * footprint - 1));
 			try (var limited = new BulkTaskScheduler(2, budget, 8)) {
 				var fallback = ResolvedIdQuadSpool.build(staged, dictionary, staging, 8, budget, BulkCompression.NONE,
-						() -> false, limited, new PartitionConcurrencyController(System::nanoTime));
+						() -> false, limited, new PartitionConcurrencyController(System::nanoTime),
+						count -> runs[0] = count);
+				assertThat(runs[0]).as("intermediate runs for an oversized partition").isEqualTo(1);
 				assertThat(limited.peakActiveTasks()).isEqualTo(1);
 				assertThat(Files.readAllBytes(fallback.path())).isEqualTo(expected);
 			}
@@ -231,6 +236,53 @@ class ResolvedIdQuadSpoolTest {
 			} else {
 				System.setProperty(property, previous);
 			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void preservesCompressedCheckpointForSingleResidentPartition(boolean empty) throws Exception {
+		long budget = 8L << 20;
+		var config = new LmdbStoreConfig("spoc");
+		var vf = SimpleValueFactory.getInstance();
+		var compression = BulkCompression.FASTEST;
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(temporaryDirectory, config, 1, 8, budget, compression)) {
+			if (!empty) {
+				stager.writeStatement(vf.createStatement(vf.createIRI("urn:s"), vf.createIRI("urn:p"),
+						vf.createLiteral("label")));
+			}
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, temporaryDirectory, 1, 8, config,
+				compression, () -> false);
+		var dictionary = PartitionValueDictionaryBuilder.build(staged, dependencies, temporaryDirectory, 1,
+				budget, 8, config, compression, () -> false);
+		var reference = ResolvedIdQuadSpool.build(staged, dictionary, temporaryDirectory, 8, budget, compression,
+				() -> false);
+		byte[] expected = Files.readAllBytes(reference.path());
+		String workers = "rdf4j.lmdb.bulk.singlePartitionWorkers";
+		String cache = "rdf4j.lmdb.bulk.dictionaryCacheBytes";
+		String oldWorkers = System.setProperty(workers, "2");
+		String oldCache = System.setProperty(cache, Long.toString(budget));
+		try (var scheduler = new BulkTaskScheduler(2, budget, 8)) {
+			// A raw component run reserves less memory than the compressed checkpoint needs.
+			for (var runCodec : new BulkCodec[] { BulkCodec.FAST, BulkCodec.NONE }) {
+				int[] runs = { -1 };
+				var spool = ResolvedIdQuadSpool.build(staged, dictionary, temporaryDirectory, 8, budget,
+						compression.with(BulkArtifact.RESOLVED_COMPONENTS, runCodec), () -> false, scheduler,
+						new PartitionConcurrencyController(System::nanoTime), count -> runs[0] = count);
+				assertThat(runs[0]).isEqualTo(empty || runCodec == BulkCodec.FAST ? 0 : 1);
+				assertThat(Files.readAllBytes(spool.path())).isEqualTo(expected);
+				assertThat(spool.contentDigest()).isEqualTo(reference.contentDigest());
+				assertThat(scheduler.peakReservedMemoryBytes()).isLessThanOrEqualTo(budget);
+				assertThat(scheduler.openFileHandles()).isZero();
+				assertThat(scheduler.reservedFileDescriptors()).isZero();
+				assertThat(scheduler.reservedMemoryBytes()).isZero();
+			}
+		} finally {
+			restoreSetting(workers, oldWorkers);
+			restoreSetting(cache, oldCache);
 		}
 	}
 

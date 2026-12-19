@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb.bulk;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -44,6 +46,37 @@ class ValueStoreBulkRecordsTest {
 
 	@TempDir
 	Path temporaryDirectory;
+
+	@Test
+	void decodesEachPersistedTermOnceDuringNativeConversion() throws Exception {
+		long budget = 8L * 1024 * 1024;
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc");
+		var factory = SimpleValueFactory.getInstance();
+		var subject = factory.createBNode("subject");
+		var predicate = factory.createIRI("urn:predicate");
+		var label = factory.createLiteral("Málaga ".repeat(256), "es");
+		CanonicalStagedInput staged;
+		try (CanonicalStatementStager stager = new CanonicalStatementStager(temporaryDirectory, config, 1, 8,
+				budget, BulkCompression.NONE)) {
+			stager.writeStatement(factory.createStatement(subject, predicate, label));
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, temporaryDirectory, 1, 8, config,
+				BulkCompression.NONE, () -> false);
+		var dictionary = PartitionValueDictionaryBuilder.build(staged, dependencies, temporaryDirectory, 1, budget,
+				8, config, BulkCompression.NONE, () -> false);
+		var values = ResolvedValueRecords.build(dictionary, temporaryDirectory, 8, budget, config,
+				BulkCompression.NONE, () -> false);
+
+		// Observe only the serial conversion, excluding dictionary assignment and dependency resolution.
+		try (var codec = mockStatic(CanonicalTermCodec.class, CALLS_REAL_METHODS)) {
+			ValueStoreBulkRecords.build(values, temporaryDirectory, budget, 8, BulkCompression.NONE, () -> false);
+			for (var term : List.of(subject, predicate, label, label.getDatatype())) {
+				byte[] key = CanonicalTermCodec.encode(term);
+				codec.verify(() -> CanonicalTermCodec.decode(key));
+			}
+		}
+	}
 
 	@Test
 	void usesTheLoadSchedulerForAllIndependentRecordSorters() throws Exception {
@@ -151,7 +184,7 @@ class ValueStoreBulkRecordsTest {
 
 		AtomicBoolean bothReadersReserved = new AtomicBoolean();
 		try (BulkTaskScheduler scheduler = new BulkTaskScheduler(2, memoryBudgetBytes, 8)) {
-			values.forEach((sequence, id, roles, canonicalKey, dependencyIds) -> bothReadersReserved.set(
+			values.forEach((sequence, id, roles, canonicalKey, value, dependencyIds) -> bothReadersReserved.set(
 					scheduler.openFileHandles() == 2 && scheduler.reservedFileDescriptors() >= 2), () -> false,
 					scheduler);
 			assertThat(bothReadersReserved)
@@ -470,7 +503,7 @@ class ValueStoreBulkRecordsTest {
 
 	private static List<String> readResolvedValues(ResolvedValueRecords values) throws Exception {
 		List<String> records = new ArrayList<>();
-		values.forEach((sequence, id, roles, key, dependencyIds) -> records.add(sequence + ":" + id + ":" + roles
+		values.forEach((sequence, id, roles, key, value, dependencyIds) -> records.add(sequence + ":" + id + ":" + roles
 				+ ":" + Arrays.toString(key) + ":" + Arrays.toString(dependencyIds)), () -> false);
 		return records;
 	}
