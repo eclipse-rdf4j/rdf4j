@@ -88,6 +88,9 @@ class LmdbSparseDiagonalCountTest {
 		try (var connection = repository.getConnection()) {
 			check(connection, "=", 2, true);
 			check(connection, "!=", 999, true);
+			String scoped = "SELECT (COUNT(?s) AS ?n) FROM <urn:graph> WHERE { ?s a ?o FILTER (?s = ?o) }";
+			ordinary(connection, scoped, 1);
+			ordinary(connection, scoped.replace(" = ", " != "), 0);
 		}
 	}
 
@@ -151,7 +154,7 @@ class LmdbSparseDiagonalCountTest {
 		var actual = (SailTupleQuery) connection.prepareTupleQuery(query);
 		assertThat(count(actual)).as(query).isEqualTo(expected);
 		assertThat(actual.explain(Explanation.Level.Telemetry).toString()).as(query)
-				.doesNotContain("structuralCountDiagonalProbesActual=");
+				.doesNotContain("structuralCountDiagonalProbesActual=", "structuralCountDiagonalHeadersActual=");
 	}
 
 	@Test
