@@ -198,7 +198,8 @@ public final class StructuralCountCursor implements AutoCloseable {
 		if (pages == null && adjacency.supportsKeyEnumeration() && (!diagonal || adjacency.runsNeighborOrdered())) {
 			long from = lower == 0L ? 0L : adjacency.lowerBoundKeyOrdinal(lower);
 			long to = upper == -1L ? adjacency.keyCount() : adjacency.lowerBoundKeyOrdinal(upper);
-			runs = adjacency.openKeyRunCursor(from, to);
+			runs = cancellation == null ? adjacency.openKeyRunCursor(from, to)
+					: adjacency.openKeyRunCursor(from, to, KernelRuntime.cancellationPoll(cancellation));
 		}
 		if (preferRuns && runs == null) {
 			pages = openPages(adjacency);
@@ -657,6 +658,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 		unit = true;
 		if (graph == null && !diagonal && (filter == null || filterRoot)) {
 			int n = runs.fillRootCounts(keys, 0, counts, 0, KernelRuntime.SCAN_BATCH_ROWS);
+			checkCancelled();
 			exhausted = n == 0;
 			for (int i = 0; i < n; i++) {
 				if (counts[i] != 0L && (filter == null || filter.test(keys[i]))) {

@@ -259,9 +259,9 @@ public final class CompactJsonBatch {
 		if (identifiers == null) {
 			identifiers = new CompactJsonIdentifiers();
 		}
-		var terms = utf8 == null ? null : new CompactJsonTerms(identifiers, plainStrings);
 		int field = 0;
-		try (var generator = AbstractSPARQLJSONWriter.createFragmentGenerator(output)) {
+		try (var terms = utf8 == null ? null : identifiers.acquireTerms(plainStrings);
+				var generator = AbstractSPARQLJSONWriter.createFragmentGenerator(output)) {
 			generator.writeRaw(',');
 			for (int row = 0; row < size; row++) {
 				if (Thread.currentThread().isInterrupted()) {

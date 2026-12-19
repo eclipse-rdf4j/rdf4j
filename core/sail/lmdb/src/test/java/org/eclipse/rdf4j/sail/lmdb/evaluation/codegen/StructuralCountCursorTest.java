@@ -68,6 +68,40 @@ class StructuralCountCursorTest {
 	}
 
 	@Test
+	void clippedHubPollsDuringRunFill() {
+		var signal = KernelCancellation.forOrdinaryExecution(null, null, null);
+		var view = mock(NativeAdjacency.class);
+		when(view.supportsKeyEnumeration()).thenReturn(true);
+		when(view.keyCount()).thenReturn(4L);
+		when(view.pageCount()).thenReturn(70L);
+		when(view.lowerBoundKeyOrdinal(10)).thenReturn(1L);
+		when(view.lowerBoundKeyOrdinal(30)).thenReturn(3L);
+		var runs = mock(NativeAdjacency.KeyRunCursor.class);
+		Runnable[] poll = { () -> {
+		} };
+		when(view.openKeyRunCursor(1, 3)).thenReturn(runs);
+		when(view.openKeyRunCursor(eq(1L), eq(3L), any(Runnable.class))).thenAnswer(call -> {
+			poll[0] = call.getArgument(2);
+			return runs;
+		});
+		var reads = new AtomicInteger();
+		when(runs.fillRootCounts(any(), eq(0), any(), eq(0), anyInt())).thenAnswer(call -> {
+			for (int i = 0; i < 64; i++) {
+				if (reads.incrementAndGet() == 2) {
+					signal.cancel();
+				}
+				poll[0].run();
+			}
+			return 0;
+		});
+		try (var cursor = StructuralCountCursor.open(view, 10, 30, false, signal)) {
+			assertThrows(KernelCancelledException.class, cursor::refill);
+			assertEquals(2, reads.get());
+		}
+		verify(runs).close();
+	}
+
+	@Test
 	void degreeOnlyScanAvoidsExpandingContinuationPages() {
 		var view = mock(NativeAdjacency.class);
 		when(view.supportsKeyEnumeration()).thenReturn(true);
