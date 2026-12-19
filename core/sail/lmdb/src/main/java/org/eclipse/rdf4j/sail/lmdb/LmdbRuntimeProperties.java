@@ -58,6 +58,10 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 	};
 
 	LmdbRuntimeProperties() {
+		// Publish the override with the query so any native workers inherit it as well.
+		if (Thread.currentThread() instanceof LmdbQueryWarmup) {
+			flags[Flag.ADVISORY_LEARNER_ENABLED.ordinal()] = 2;
+		}
 	}
 
 	public static LmdbRuntimeProperties current() {

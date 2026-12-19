@@ -142,6 +142,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	private SailStore store;
 
 	private LmdbSailStore backingStore;
+	private volatile LmdbQueryWarmup queryWarmup;
 	private boolean offlineMaintenance;
 	private PreparedBulkStore.Snapshot preparedBulkSnapshot;
 	private LmdbBackupServiceImpl backupService;
@@ -472,6 +473,10 @@ public class LmdbStore extends AbstractNotifyingSail
 		LmdbSailStore current = backingStore;
 		if (!offlineMaintenance && isInitialized() && current != null) {
 			current.startBackgroundMaintenanceAfterInitialization();
+			LmdbQueryWarmup warmup = queryWarmup;
+			if (warmup != null) {
+				warmup.startOnce();
+			}
 		}
 	}
 
@@ -584,6 +589,10 @@ public class LmdbStore extends AbstractNotifyingSail
 				// current functions, including registrations made after this store was opened.
 				FunctionRegistry.getInstance();
 				TupleFunctionRegistry.getInstance();
+				if (backingStore.directAdjacencyStore() != null && config.getDirectAdjacencyBuildOnStart()
+						&& explicitEvalStratFactory == null) {
+					queryWarmup = new LmdbQueryWarmup(this::openWarmupConnection);
+				}
 			}
 		} catch (Throwable e) {
 			// LmdbStore initialization failed, release any allocated files
@@ -688,12 +697,30 @@ public class LmdbStore extends AbstractNotifyingSail
 		}
 	}
 
+	// getConnection() normally auto-initializes a closed store. Admit this worker only in the
+	// generation that created it, without waiting behind a shutdown holding the write lock.
+	private NotifyingSailConnection openWarmupConnection() {
+		if (!initializationLock.readLock().tryLock()) {
+			return null;
+		}
+		try {
+			return isInitialized() && queryWarmup == Thread.currentThread() ? getConnection() : null;
+		} finally {
+			initializationLock.readLock().unlock();
+		}
+	}
+
 	@Override
 	protected void prepareForShutdown() throws SailException {
 		// Failure must precede the AbstractSail lifecycle transition: the worker retains both native
 		// environments and the directory lock until a later shutdown can safely finish.
 		if (backingStore != null) {
 			backingStore.stopAsyncValueCleanupForShutdown();
+		}
+		LmdbQueryWarmup warmup = queryWarmup;
+		queryWarmup = null;
+		if (warmup != null) {
+			warmup.cancel();
 		}
 	}
 
