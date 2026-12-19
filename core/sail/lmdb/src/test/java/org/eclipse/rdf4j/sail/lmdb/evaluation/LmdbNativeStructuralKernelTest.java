@@ -44,6 +44,70 @@ class LmdbNativeStructuralKernelTest {
 	private static final String WORDS = "rdf4j.lmdb.directAdjacency.weightedWords";
 
 	@Test
+	@SetSystemProperty(key = WORDS, value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void mixedTagReplayPreservesClippedBags() {
+		var program = new LmdbNativeStructuralKernel(new Binary(Op.JOIN, A, B), 2, 0, false);
+		var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.SERIAL);
+		assertThat(compiled).isNotSameAs(program);
+		for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+			try {
+				for (int mixed : new int[] { 63, 64, 65 }) {
+					for (int cut : new int[] { 63, 64, 65, 130 }) {
+						checkClippedBag(program, kernel, mixed, 0, cut);
+						if (cut < 130) {
+							checkClippedBag(program, kernel, mixed, cut, 130);
+						}
+					}
+				}
+			} finally {
+				kernel.close();
+			}
+		}
+	}
+
+	private static void checkClippedBag(LmdbNativeStructuralKernel program, StructuralCountKernel kernel,
+			int mixed, int from, int to) {
+		long lower = (long) from << 7;
+		long upper = (long) to << 7;
+		long expected = 0;
+		for (int i = from; i < to; i++) {
+			if (i != 0 && i != mixed) {
+				expected += 3L * (2 + i % 3);
+			}
+		}
+		try (var a = taggedCursor(-1, lower, upper); var b = taggedCursor(mixed, lower, upper)) {
+			var inputs = new StructuralCountCursor[] { a, b };
+			var entries = new StructuralCountCursor.CountEntries();
+			a.countEntries = entries;
+			assertThat(kernel.count(inputs, program::wide)).as("tag %s [%s,%s)", mixed, from, to).isEqualTo(expected);
+			assertThat(entries.interpreted).isEqualTo(kernel == program ? 1 : 0);
+			assertThat(entries.generated).isEqualTo(kernel == program ? 0 : 1);
+			if (from == 0 && to == 130 && mixed >= 64) {
+				assertThat(a.alignedBatches).isPositive();
+			}
+		}
+	}
+
+	private static StructuralCountCursor taggedCursor(int mixed, long lower, long upper) {
+		int start = mixed < 0 ? 0 : 1;
+		var adjacency = mock(NativeAdjacency.class);
+		var pages = mock(AdjacencyPageCursor.class, CALLS_REAL_METHODS);
+		when(adjacency.openPageCursor()).thenReturn(pages);
+		when(pages.advance()).thenReturn(true, false);
+		when(pages.rowCount()).thenReturn(130 - start);
+		when(pages.firstRow()).thenReturn(((long) start << 7) | 2L);
+		when(pages.quadCount()).thenReturn(mixed < 0 ? 389L : 387L);
+		when(pages.rowAt(anyInt())).thenAnswer(call -> {
+			int ordinal = start + call.<Integer>getArgument(0);
+			return ((long) ordinal << 7) | (ordinal == mixed ? 3L : 2L);
+		});
+		when(pages.rowQuadCount(anyInt())).thenAnswer(call -> mixed < 0 ? 2L + call.<Integer>getArgument(0) % 3 : 3L);
+		return StructuralCountCursor.open(adjacency, lower, upper, false, null);
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = WORDS, value = "false")

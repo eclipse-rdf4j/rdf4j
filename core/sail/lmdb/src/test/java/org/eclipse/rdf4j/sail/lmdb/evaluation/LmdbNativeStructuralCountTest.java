@@ -12,15 +12,20 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.math.BigInteger;
 import java.util.HashMap;
 import java.util.Random;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
@@ -360,6 +365,99 @@ class LmdbNativeStructuralCountTest {
 					""").execute();
 		}
 		check(body, count(body, "nestedLoop"));
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	void interpretedBoundaryBagsFollowTheReader() {
+		checkBoundaryReaders("Interpreted");
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	void generatedBoundaryBagsFollowTheReader() {
+		checkBoundaryReaders("Generated");
+	}
+
+	private void checkBoundaryReaders(String backend) {
+		try (var writer = repository.getConnection(); var reader = repository.getConnection()) {
+			var vf = writer.getValueFactory();
+			var left = vf.createIRI("urn:ex:left");
+			var right = vf.createIRI("urn:ex:right");
+			var graph = vf.createIRI("urn:ex:g1");
+			var edited = vf.createBNode();
+			writer.begin();
+			for (int i = 0; i < 130; i++) {
+				Resource root = i == 64 ? edited : vf.createIRI("urn:ex:boundary" + i);
+				writer.add(root, left, vf.createLiteral(1), graph);
+				writer.add(root, left, vf.createLiteral(2), graph);
+				if (i != 0) {
+					for (int j = 0; j < 3; j++) {
+						writer.add(root, right, vf.createLiteral(j), graph);
+					}
+				}
+				if (i == 63) {
+					writer.add(root, left, vf.createLiteral(3), vf.createIRI("urn:ex:g2"));
+				}
+			}
+			writer.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+			reader.begin(IsolationLevels.SNAPSHOT);
+			checkBoundaryCounts(reader, backend, 129 * 6, false);
+			writer.begin();
+			writer.add(edited, left, vf.createLiteral(3), graph);
+			writer.remove(edited, right, vf.createLiteral(1), graph);
+			writer.remove(edited, right, vf.createLiteral(2), graph);
+			writer.commit();
+			checkBoundaryCounts(reader, backend, 129 * 6, true);
+			checkBoundaryCounts(writer, backend, 128 * 6 + 3, false);
+			reader.commit();
+		}
+	}
+
+	private static void checkBoundaryCounts(SailRepositoryConnection connection, String backend, int scoped,
+			boolean olderSnapshot) {
+		String body = "?s :left ?a ; :right ?b";
+		for (boolean restricted : new boolean[] { false, true }) {
+			String pattern = restricted ? "GRAPH :g1 { " + body + " }" : body;
+			String text = "PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE { " + pattern + " }";
+			for (String route : new String[] { null, LmdbNativeStructuralCount.SERIAL,
+					LmdbNativeStructuralCount.PARALLEL }) {
+				var query = (SailTupleQuery) connection.prepareTupleQuery(text);
+				if (route != null) {
+					query.setForcedLmdbExecutionStrategy(route);
+				}
+				if (olderSnapshot && LmdbNativeStructuralCount.PARALLEL.equals(route)) {
+					// Fresh sibling transactions cannot join an older pinned reader.
+					assertThatThrownBy(() -> {
+						try (var results = query.evaluate()) {
+							results.hasNext();
+						}
+					}).isInstanceOf(QueryEvaluationException.class)
+							.hasMessageContaining("structuralCount(parallel)")
+							.hasMessageContaining("offered and declined");
+					continue;
+				}
+				try (var results = query.evaluate()) {
+					assertThat(((Literal) results.next().getValue("c")).longValue()).as("%s %s", route, pattern)
+							.isEqualTo(restricted ? scoped : scoped + 3);
+					assertThat(results.hasNext()).isFalse();
+				}
+				String plan = query.explain(Explanation.Level.Telemetry).toString();
+				assertThat(plan).contains("strategy: " + (route == null ? "structuralCount(" : route))
+						.containsPattern("structuralCount" + backend + "EntriesActual=[1-9]")
+						.containsPattern("structuralCount" + backend + "WorkersActual="
+								+ (LmdbNativeStructuralCount.PARALLEL.equals(route) ? "2" : "[1-9]"));
+			}
+		}
 	}
 
 	@Test
