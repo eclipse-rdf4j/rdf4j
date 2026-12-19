@@ -98,6 +98,18 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		return new WordStar(union || driver < 0 ? c.index() : driver, union);
 	}
 
+	private Op leftWords() {
+		if (inputs == 2 && !distinct && expression instanceof Binary pair
+				&& pair.left() instanceof Input a && pair.right() instanceof Input b
+				&& a.index() == driver && a.index() != b.index()) {
+			return switch (pair.op()) {
+			case OPTIONAL, EXISTS, NOT_EXISTS -> pair.op();
+			default -> null;
+			};
+		}
+		return null;
+	}
+
 	private boolean planePair() {
 		return driver >= 0 && inputs == 2 && !distinct && expression instanceof Binary join && join.op() == Op.JOIN
 				&& join.left() instanceof Input a && join.right() instanceof Input b && a.index() != b.index();
@@ -219,6 +231,14 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 			GroupConsumer groups) {
 		if (cursors[0].countEntries != null) {
 			cursors[0].countEntries.interpreted++;
+		}
+		Op left = groups == null ? leftWords() : null;
+		if (left != null) {
+			var result = StructuralCountCursor.countLeftWords(cursors, driver, left == Op.OPTIONAL,
+					left == Op.NOT_EXISTS);
+			if (result != null) {
+				return result;
+			}
 		}
 		WordStar words = groups == null ? wordStar() : null;
 		if (words != null) {
@@ -350,6 +370,16 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 				""".replace("CLASS", name));
 		for (int i = 0; i < inputs; i++) {
 			out.append("StructuralCountCursor c").append(i).append(" = inputs[").append(i).append("];\n");
+		}
+		Op left = leftWords();
+		if (left != null) {
+			out.append("if (groups == null) { BigInteger result = StructuralCountCursor.countLeftWords(inputs, ")
+					.append(driver)
+					.append(", ")
+					.append(left == Op.OPTIONAL)
+					.append(", ")
+					.append(left == Op.NOT_EXISTS)
+					.append("); if (result != null) return result; }\n");
 		}
 		WordStar words = wordStar();
 		if (words != null) {

@@ -622,6 +622,72 @@ class LmdbNativeStructuralCountTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.rangePartition.factor", value = "4")
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.degreePlanes", value = "false")
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "false")
+	void outerCountsBeforeRootExpansion() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var a = vf.createIRI("urn:ex:left");
+			var b = vf.createIRI("urn:ex:right");
+			var g1 = vf.createIRI("urn:ex:g1");
+			var g2 = vf.createIRI("urn:ex:g2");
+			var x = vf.createIRI("urn:ex:x");
+			connection.begin();
+			for (int i = 0; i < 257; i++) {
+				var root = vf.createIRI("urn:ex:outer" + i);
+				connection.add(root, a, x, g1);
+				connection.add(root, a, x, g2);
+				if (i < 192) {
+					connection.add(root, b, x, g1);
+					connection.add(root, b, x, g2);
+					connection.add(root, b, vf.createIRI("urn:ex:y"), g2);
+				}
+			}
+			connection.commit();
+			var store = (LmdbStore) repository.getSail();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String optional = "?s :left ?a OPTIONAL { ?s :right ?b }";
+			String exists = "?s :left ?a FILTER EXISTS { ?s :right ?b }";
+			String minus = "?s :left ?a MINUS { ?s :right ?b }";
+			int total = 192 * 6 + 65 * 2;
+			checkFallback(connection, "?s :left ?a MINUS { ?other :right ?b }", 514);
+			checkFallback(connection, "GRAPH :g1 { " + optional + " }", 257);
+			for (boolean compiled : new boolean[] { false, true }) {
+				System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(compiled));
+				String backend = compiled ? "Generated" : "Interpreted";
+				for (String route : new String[] { LmdbNativeStructuralCount.SERIAL,
+						LmdbNativeStructuralCount.PARALLEL }) {
+					checkStarRoute(connection, optional, backend, total, 257, route);
+					checkStarRoute(connection, exists, backend, 384, 192, route);
+					checkStarRoute(connection, minus, backend, 130, 65, route);
+				}
+			}
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			try {
+				connection.add(vf.createIRI("urn:ex:outer256"), b, x, g2);
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
+				for (boolean compiled : new boolean[] { false, true }) {
+					System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(compiled));
+					String backend = compiled ? "Generated" : "Interpreted";
+					checkStar(connection, minus, backend, 128, 0);
+					checkStar(connection, exists, backend, 386, 0);
+				}
+			} finally {
+				AdjacencyEngagementTestAccess.eagerFolding(store, true);
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.rootDomains", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.rangePartition.factor", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.degreePlanes", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "false")
 	void starCountsBeforeRootExpansion() {
 		starCounts(true);
 	}
