@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -57,6 +58,60 @@ class SPARQLTSVWriterRunTest {
 		sink.handleBatch(batch);
 		writer.endQueryResult();
 		assertEquals("?o\t?s\t?missing\n<urn:雪>\t_:b\t\n\"a\\tb\"\t\t\n", bytes.toString(StandardCharsets.UTF_8));
+	}
+
+	@Test
+	void identifierOnlyBatchesReadEachProjectedCellOnce() {
+		var actual = new ByteArrayOutputStream();
+		var writer = new SPARQLResultsTSVWriter(actual);
+		writer.startQueryResult(List.of("o", "s", "missing"));
+		String[] names = { "s", "o" };
+		var batch = new WriterBindingSet.Batch();
+		var type = new Term(Value.Type.IRI, "urn:class".getBytes(StandardCharsets.UTF_8));
+		var expected = new StringBuilder("?o\t?s\t?missing\n");
+		for (int i = 0; i < 127; i++) {
+			var subject = new Term(Value.Type.BNode, ("b" + i / 2).getBytes(StandardCharsets.UTF_8));
+			batch.add(names, new Term[] { subject, type }, 2);
+			expected.append("<urn:class>\t_:b").append(i / 2).append("\t\n");
+		}
+		var observed = spy(batch);
+		writer.handleBatch(observed);
+		writer.endQueryResult();
+		assertEquals(expected.toString(), actual.toString(StandardCharsets.UTF_8));
+		verify(observed, times(2 * batch.size())).term(anyInt(), anyInt());
+	}
+
+	@Test
+	void lateFirstLiteralCrossesTheBufferBoundaryAndChangesColumns() {
+		String[] names = { "s", "o" };
+		var iri = new Term(Value.Type.IRI, "urn:id".getBytes(StandardCharsets.UTF_8));
+		var large = new Term(Value.Type.IRI, ("urn:" + "a".repeat(65492)).getBytes(StandardCharsets.UTF_8));
+		var text = new Term(Value.Type.Literal, "雪\t\n\r\"\\".getBytes(StandardCharsets.UTF_8));
+		var batch = new WriterBindingSet.Batch();
+		batch.add(names, new Term[] { iri, iri }, 2);
+		batch.add(names, new Term[] { large, text }, 2);
+		batch.add(names, new Term[] { text, iri }, 2);
+		batch.add(names, new Term[] { iri, text }, 2);
+		for (boolean plain : List.of(true, false)) {
+			var expected = new ByteArrayOutputStream();
+			var actual = new ByteArrayOutputStream();
+			var ordinary = new SPARQLResultsTSVWriter(expected);
+			var direct = new SPARQLResultsTSVWriter(actual);
+			for (var writer : List.of(ordinary, direct)) {
+				writer.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, plain);
+				writer.startQueryResult(List.of(names));
+			}
+			for (int i = 0; i < batch.size(); i++) {
+				var row = new MapBindingSet();
+				row.addBinding("s", batch.term(i, 0).toValue());
+				row.addBinding("o", batch.term(i, 1).toValue());
+				ordinary.handleSolution(row);
+			}
+			direct.handleBatch(batch);
+			ordinary.endQueryResult();
+			direct.endQueryResult();
+			assertArrayEquals(expected.toByteArray(), actual.toByteArray());
+		}
 	}
 
 	@Test

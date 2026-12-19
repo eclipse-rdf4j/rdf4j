@@ -197,7 +197,7 @@ final class NativeLexicalOps {
 	final class PageReducer implements ToLongFunction<byte[]> {
 		private final byte[] bytes;
 		private final int dot;
-		private final byte[] label = new byte[4096];
+		private final byte[] label = new byte[kind == Kind.ENDS ? 255 : 4096];
 		private long[] output;
 
 		private PageReducer(byte[] bytes, int dot) {
@@ -226,6 +226,7 @@ final class NativeLexicalOps {
 		int untilCheck = 0;
 		int previous = 0;
 		int matchedPrefix = 0;
+		int previousPrefix = 0;
 		for (int at = 0; at < data.length;) {
 			if (untilCheck <= 0) {
 				NativeCancellationToken.checkpoint();
@@ -264,6 +265,27 @@ final class NativeLexicalOps {
 				untilCheck -= size + prefix + 1;
 				continue;
 			}
+			if (kind == Kind.ENDS) {
+				// Only a one-byte prefix length can refer back to the preceding label. When it grows,
+				// extend the retained bytes from that label's suffix. A split inside a UTF-8 scalar is safe
+				// because both the page and the constant were validated before comparing their bytes.
+				if (prefix > previousPrefix && bytes.length != 0) {
+					System.arraycopy(data, previous, label, previousPrefix, prefix - previousPrefix);
+				}
+				previous = start;
+				previousPrefix = prefix;
+				int shared = Math.max(0, bytes.length - size);
+				boolean match = shared <= prefix
+						&& Arrays.equals(data, at - (bytes.length - shared), at, bytes, shared, bytes.length)
+						&& (shared == 0 || Arrays.equals(label, prefix - shared, prefix, bytes, 0, shared));
+				int contribution = match ? weight : 0;
+				if (output != null) {
+					output[row++] = contribution;
+				}
+				sum += contribution;
+				untilCheck -= size + prefix + 1;
+				continue;
+			}
 			if (prefix == 0) {
 				previous = start;
 			} else {
@@ -279,18 +301,12 @@ final class NativeLexicalOps {
 			// Bound cancellation by expanded work even for repeated labels and empty strings.
 			untilCheck -= size + 1;
 			int end = start + size;
-			int contribution;
-			if (kind == Kind.ENDS) {
-				contribution = size >= bytes.length && Arrays.equals(text, end - bytes.length, end,
-						bytes, 0, bytes.length) ? 1 : 0;
-			} else {
-				int match = first(text, start, end, bytes, dot);
-				contribution = match < 0 ? 0 : switch (kind) {
-				case BEFORE -> points(text, start, match);
-				case AFTER -> points(text, match + bytes.length, end);
-				default -> 1;
-				};
-			}
+			int match = first(text, start, end, bytes, dot);
+			int contribution = match < 0 ? 0 : switch (kind) {
+			case BEFORE -> points(text, start, match);
+			case AFTER -> points(text, match + bytes.length, end);
+			default -> 1;
+			};
 			// Each page has an int-sized quad count and each contribution is at most the int-sized label length.
 			long weighted = (long) contribution * weight;
 			if (output != null) {

@@ -16,13 +16,16 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -47,6 +50,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+
+import com.sun.management.ThreadMXBean;
 
 final class NativeLexicalOpsTest {
 
@@ -229,6 +234,71 @@ final class NativeLexicalOpsTest {
 			value >>>= 7;
 		}
 		encoded.write(value);
+	}
+
+	@Test
+	void compressedSuffixNeedsOnlyTheSharedPrefix() {
+		var bean = ManagementFactory.getThreadMXBean();
+		assumeTrue(bean instanceof ThreadMXBean);
+		var allocations = (ThreadMXBean) bean;
+		assumeTrue(allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled());
+		var op = NativeLexicalOps.ends("#");
+		var page = new ByteArrayOutputStream();
+		byte[] first = "abc".getBytes(StandardCharsets.UTF_8);
+		writeUnsigned(page, first.length << 2);
+		page.writeBytes(first);
+		var tail = ("x".repeat(4092) + "#").getBytes(StandardCharsets.UTF_8);
+		for (int i = 0; i < 32; i++) {
+			writeUnsigned(page, tail.length << 2 | 2);
+			page.write(3);
+			page.writeBytes(tail);
+		}
+		byte[] data = page.toByteArray();
+		for (int i = 0; i < 32; i++) {
+			assertEquals(32, op.pageReducer().applyAsLong(data));
+		}
+		long before = allocations.getCurrentThreadAllocatedBytes();
+		long matches = 0;
+		for (int i = 0; i < 32; i++) {
+			matches += op.pageReducer().applyAsLong(data);
+		}
+		long allocated = (allocations.getCurrentThreadAllocatedBytes() - before) / 32;
+		assertEquals(1024, matches);
+		assertTrue(allocated < 1024, "Bytes allocated per suffix reducer: " + allocated);
+	}
+
+	@Test
+	void compressedSuffixSpansChangingPrefixesWithoutLeakingBetweenPages() {
+		var page = new ByteArrayOutputStream();
+		var labels = List.of("abc🌲z", "abc🌳z", "abc🌳", "abc🌳\\\"", "abc🌳\\\"#",
+				"abc🌳\\", "abc🌲", "abc", "abababa", "ababa", "", "x".repeat(255) + "a", "x".repeat(255) + "b");
+		byte[] previous = new byte[0];
+		for (int i = 0; i < labels.size(); i++) {
+			byte[] current = labels.get(i).getBytes(StandardCharsets.UTF_8);
+			int prefix = Math.min(255, Arrays.mismatch(previous, current));
+			if (prefix < 3) {
+				prefix = 0;
+			}
+			writeUnsigned(page, (current.length - prefix) << 2 | (prefix == 0 ? 1 : 3));
+			if (prefix != 0) {
+				page.write(prefix);
+			}
+			writeUnsigned(page, 257 + i);
+			page.write(current, prefix, current.length - prefix);
+			previous = current;
+		}
+		for (String needle : List.of("", "🌳z", "c🌲", "bc🌳", "🌳\\\"", "\\\"#", "aba", "abababa", "xb", "absent")) {
+			long expected = 0;
+			for (int i = 0; i < labels.size(); i++) {
+				if (labels.get(i).endsWith(needle)) {
+					expected += 257 + i;
+				}
+			}
+			var reducer = NativeLexicalOps.ends(needle).pageReducer();
+			assertEquals(expected, reducer.applyAsLong(page.toByteArray()), needle);
+			assertEquals(needle.isEmpty() ? 1 : 0, reducer.applyAsLong(new byte[] { 0 }), needle);
+			assertEquals(expected, reducer.applyAsLong(page.toByteArray()), needle);
+		}
 	}
 
 	@Test
