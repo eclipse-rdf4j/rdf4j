@@ -116,25 +116,30 @@ Buffered write intent can start a managed growth episode when projected allocate
 threshold or a buffered operation has no exact estimate. The episode closes admission to new connection transactions and
 standalone queries, including new writers, and schedules phased growth rather than resizing synchronously at branch
 preflight. Already active logical writers finish first; this writer drain has no growth timeout. Existing readers may
-upgrade to writers during that phase. Upgrades after the transition to reader draining fail with a retryable transaction
-conflict. During ordinary growth, the coordinator starts the configured reader grace after the last logical writer
-finishes publication and cleanup.
+upgrade to writers during that phase. After the transition to reader draining, the first write of a transaction that has
+not read anything waits until growth finishes. If the transaction has already read, its upgrade fails with a retryable
+transaction conflict. During ordinary growth, the coordinator starts the configured reader grace after the last logical
+writer finishes publication and cleanup.
 
 Projected estimates cannot guarantee capacity: native write costs can exceed them or include work that cannot be sized
 exactly. Unexpected exhaustion therefore still uses complete TripleStore replay or proactive dictionary growth when
 tracked; an unexpected native ValueStore map-full error can still fail a tracked transaction. When tracking was omitted,
 the whole-transaction retry above applies. If an already admitted writer exhausts capacity before it finishes, emergency
 growth is attempted only when its internal continuation, journal and dictionary checkpoint can preserve all writer
-observations and borrowers. It suspends that writer and starts a separate reader grace. An open reader can delay the writer
-and all new admissions for that grace when the affected map supplies its membership snapshot. At its end, affected
-observed or otherwise nonreplayable readonly work is cancelled; eligible unobserved work is parked for replay. Ordinary
-statement readers do not need cancellation or replay for ValueStore-only growth. Native calls must quiesce safely
-before the mappings change, so the grace bounds the
-cancellation request rather than forced termination. The store grows the environments whose projected write needs more
-capacity and reserves fresh paired epochs for eligible replays before reopening admission. Replay execution continues
-lazily. Emergency recovery resumes internal mutations without rerunning application, SPARQL, SERVICE or custom-function
-code. An unsafe continuation or incomplete journal requires rollback and retry of the entire exhausted transaction;
-other writers remain protected.
+observations and borrowers. Other unfinished writing transactions must not hold a read snapshot at that point. At
+`READ_COMMITTED` and `SNAPSHOT_READ`, growth releases the snapshots that a transaction keeps between its writes, for
+example for removals, for additions with a connection listener, or for inferred statements; the next write that needs
+one opens a new one. Any other snapshot of a writing transaction, such as a query result or the `WHERE` clause of an
+update that is still being read, makes the exhausted transaction fail, and it must be retried as a whole. Emergency
+growth suspends the exhausted writer and starts a separate reader grace. An open reader can delay the writer and all new
+admissions for that grace when the affected map supplies its membership snapshot. At its end, affected observed or
+otherwise nonreplayable readonly work is cancelled; eligible unobserved work is parked for replay. Ordinary statement
+readers do not need cancellation or replay for ValueStore-only growth. Native calls must quiesce safely before the
+mappings change, so the grace bounds the cancellation request rather than forced termination. The store grows the
+environments whose projected write needs more capacity and reserves fresh paired epochs for eligible replays before
+reopening admission. Replay execution continues lazily. Emergency recovery resumes internal mutations without rerunning
+application, SPARQL, SERVICE or custom-function code. An unsafe continuation or incomplete journal requires rollback and
+retry of the entire exhausted transaction; other writers remain protected.
 
 Configure the per-store soft allocated-page fullness trigger with `LmdbStoreConfig.setMapGrowthThreshold(...)` (default
 `0.75`). It also guides sizing below the trigger and measures allocated high-water pages, not live statement count.
