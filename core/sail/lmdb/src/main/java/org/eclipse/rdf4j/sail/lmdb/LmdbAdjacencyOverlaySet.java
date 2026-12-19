@@ -276,36 +276,33 @@ final class LmdbAdjacencyOverlaySet {
 		LmdbAdjacencyDeltaGeneration merged = replacement[from];
 		LatestRowNode root = latestRows;
 		var updated = blocks;
-		for (int row = 0; row < merged.rowCount(); row++) {
-			if (updated == null) {
+		if (updated == null) {
+			for (int row = 0; row < merged.rowCount(); row++) {
 				root = remapMergedRow(root, merged, from, toInclusive, row);
-			} else {
-				LatestRowNode current = findLatest(merged.rowKeyAt(row), merged.rowPlaneAt(row),
-						merged.rowPredicateAt(row));
+			}
+		} else {
+			updated = updated.with(merged, from, current -> {
 				if (current == null || current.generationIndex < from) {
 					throw new IllegalStateException("No current row for merged generation " + from);
 				}
-				if (current.generationIndex <= toInclusive) {
-					updated = updated.put(merged, from, row);
-				}
-			}
+				return current.generationIndex <= toInclusive;
+			});
 		}
 		int shift = removed - 1;
 		for (int index = toInclusive + 1; index < count; index++) {
 			LmdbAdjacencyDeltaGeneration later = generation(index);
-			for (int row = 0; row < later.rowCount(); row++) {
-				if (updated == null) {
+			if (updated == null) {
+				for (int row = 0; row < later.rowCount(); row++) {
 					root = renumberRow(root, later, index, index - shift, row);
-				} else {
-					LatestRowNode current = findLatest(later.rowKeyAt(row), later.rowPlaneAt(row),
-							later.rowPredicateAt(row));
-					if (current == null) {
-						throw new IllegalStateException("Missing row for generation " + index);
-					}
-					if (current.generation == later) {
-						updated = updated.put(later, index - shift, row);
-					}
 				}
+			} else {
+				int oldIndex = index;
+				updated = updated.with(later, index - shift, current -> {
+					if (current == null) {
+						throw new IllegalStateException("Missing row for generation " + oldIndex);
+					}
+					return current.generation == later;
+				});
 			}
 		}
 		return new LmdbAdjacencyOverlaySet(GenerationSequence.fromOwned(replacement), contextCatalog,

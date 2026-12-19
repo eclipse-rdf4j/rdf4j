@@ -20,6 +20,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -33,6 +34,7 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
@@ -61,6 +63,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -427,13 +430,7 @@ class LmdbNativeGroupedLengthFoldTest {
 	void partialLengthPagesDecodeOnlyResidualLabelsOrRestartOnIncompleteCoverage(boolean complete) throws IOException {
 		var row = exactCountedRuns(true);
 		var source = row.source;
-		when(source.adjacencyKeyDomainCardinality(7L, true)).thenReturn(OptionalLong.of(2L));
-		when(source.adjacencyKeyDomainCardinality(7L, false)).thenReturn(OptionalLong.of(2L));
-		var incoming = source.newProbe(row.cursorCancellation()).adjacency(7L, false);
-		when(incoming.supportsKeyEnumeration()).thenReturn(true);
-		when(incoming.keysImplyNonEmptyRuns()).thenReturn(true);
-		when(incoming.keyCount()).thenReturn(2L);
-		when(incoming.quadCount()).thenReturn(4L);
+		var incoming = partialIncoming(row);
 		when(incoming.pageCount()).thenReturn(2L);
 		when(incoming.lexicalPageCount()).thenReturn(1L);
 		when(incoming.lexicalLengthSum(0L)).thenReturn(4L);
@@ -445,12 +442,7 @@ class LmdbNativeGroupedLengthFoldTest {
 		when(pages.rowCount()).thenReturn(1);
 		when(pages.rowAt(0)).thenReturn(16L);
 		when(pages.rowQuadCount(0)).thenReturn(2L);
-		var full = mock(LmdbPrefixRunCursor.class);
-		when(source.prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(), any()))
-				.thenReturn(full);
-		when(full.next()).thenReturn(true, true, false);
-		when(full.runRowCount()).thenReturn(2L);
-		when(full.prefixValue(anyInt())).thenReturn(8L, 16L);
+		var full = fullValueRuns(source);
 		var vf = SimpleValueFactory.getInstance();
 		when(source.lazyValue(eq(8L), anyInt())).thenReturn(vf.createLiteral("a😀"));
 		when(source.lazyValue(eq(16L), anyInt())).thenReturn(vf.createLiteral("é", "fr"));
@@ -465,6 +457,80 @@ class LmdbNativeGroupedLengthFoldTest {
 			verify(source).lazyValue(eq(8L), anyInt());
 		}
 		verify(source).lazyValue(eq(16L), anyInt());
+		verify(pages).close();
+		verify(full).close();
+	}
+
+	private static NativeLmdbQuerySource.NativeAdjacency partialIncoming(RowState row) throws IOException {
+		var source = row.source;
+		when(source.adjacencyKeyDomainCardinality(7L, true)).thenReturn(OptionalLong.of(2L));
+		when(source.adjacencyKeyDomainCardinality(7L, false)).thenReturn(OptionalLong.of(2L));
+		var incoming = source.newProbe(row.cursorCancellation()).adjacency(7L, false);
+		when(incoming.supportsKeyEnumeration()).thenReturn(true);
+		when(incoming.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(incoming.keyCount()).thenReturn(2L);
+		when(incoming.quadCount()).thenReturn(4L);
+		return incoming;
+	}
+
+	private static LmdbPrefixRunCursor fullValueRuns(NativeLmdbQuerySource source) throws IOException {
+		var full = mock(LmdbPrefixRunCursor.class);
+		when(source.prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(), any()))
+				.thenReturn(full);
+		when(full.next()).thenReturn(true, true, false);
+		when(full.runRowCount()).thenReturn(2L);
+		when(full.prefixValue(anyInt())).thenReturn(8L, 16L);
+		return full;
+	}
+
+	private enum PageEnd {
+		COMPLETE,
+		EARLY_EOF,
+		TRAILING_PAGE,
+		RESIDUAL_FAILURE
+	}
+
+	@ParameterizedTest
+	@EnumSource(PageEnd.class)
+	void splitValueRestartsOnlyFromAnUntouchedPrefixCursor(PageEnd end) throws IOException {
+		var row = exactCountedRuns(true);
+		var source = row.source;
+		var incoming = partialIncoming(row);
+		// The first value spans a summarized page and a residual page. Only the last page holds the second.
+		when(incoming.pageCount()).thenReturn(3L);
+		when(incoming.lexicalPageCount()).thenReturn(2L);
+		when(incoming.lexicalLengthSum(0L)).thenReturn(2L);
+		when(incoming.lexicalLengthSum(1L)).thenReturn(-1L);
+		when(incoming.lexicalLengthSum(2L)).thenReturn(2L);
+		var pages = mock(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.class);
+		when(incoming.openPageCursor()).thenReturn(pages);
+		when(pages.advance()).thenReturn(true, true, end != PageEnd.EARLY_EOF, end == PageEnd.TRAILING_PAGE, false);
+		when(pages.quadCount()).thenReturn(1L, 1L, 2L);
+		when(pages.rowCount()).thenReturn(1);
+		when(pages.rowAt(0)).thenReturn(8L);
+		when(pages.rowQuadCount(0)).thenReturn(1L);
+		var full = fullValueRuns(source);
+		var vf = SimpleValueFactory.getInstance();
+		var failure = new IllegalStateException("residual label");
+		if (end == PageEnd.RESIDUAL_FAILURE) {
+			when(source.lazyValue(eq(8L), anyInt())).thenThrow(failure);
+		} else {
+			when(source.lazyValue(eq(8L), anyInt())).thenReturn(vf.createLiteral("a😀"));
+		}
+		when(source.lazyValue(eq(16L), anyInt())).thenReturn(vf.createLiteral("é", "fr"));
+		try (var result = lengthFold().prepare(row).evaluate(row.base, row.cancellation)) {
+			if (end == PageEnd.RESIDUAL_FAILURE) {
+				assertThatThrownBy(result::next).isSameAs(failure);
+			} else {
+				assertThat(((Literal) result.next().getValue("total")).longValue()).isEqualTo(8L);
+			}
+			assertThat(result.hasNext()).isFalse();
+		}
+		boolean restart = end == PageEnd.EARLY_EOF || end == PageEnd.TRAILING_PAGE;
+		verify(pages).rowAt(0);
+		verify(source, times(restart ? 2 : 1)).lazyValue(eq(8L), anyInt());
+		verify(source, times(restart ? 1 : 0)).lazyValue(eq(16L), anyInt());
+		verify(full, times(restart ? 3 : 0)).next();
 		verify(pages).close();
 		verify(full).close();
 	}
@@ -490,6 +556,25 @@ class LmdbNativeGroupedLengthFoldTest {
 			assertThat(phases(connection, QUERY)).contains(WEIGHTED + "-pages");
 			String restricted = QUERY.replace("AS ?total) {", "AS ?total) FROM <urn:extra> {");
 			assertThat(phases(connection, restricted)).doesNotContain(WEIGHTED + "-pages");
+			try (var reader = repository.getConnection()) {
+				reader.begin(IsolationLevels.SNAPSHOT);
+				var old = evaluate(reader, QUERY, false);
+				assertThat(evaluate(reader, QUERY, true)).isEqualTo(old);
+				connection.begin();
+				connection.remove(vf.createIRI("urn:key:1"), predicate, vf.createLiteral("🌲é-label-1", "fr"));
+				connection.add(vf.createIRI("urn:key:1"), predicate, vf.createLiteral("🌲é-label-1-extra", "fr"));
+				connection.commit();
+				var fresh = evaluate(connection, QUERY, false);
+				assertThat(total(fresh)).isEqualTo(total(old) + 6L);
+				assertThat(evaluate(connection, QUERY, true)).isEqualTo(fresh);
+				assertThat(phases(reader, QUERY, old)).contains(WEIGHTED + "-pages");
+				assertThat(evaluate(reader, QUERY, true)).isEqualTo(old);
+				assertThat(evaluate(reader, QUERY, false)).isEqualTo(old);
+				reader.commit();
+				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+				assertThat(phases(reader, QUERY)).contains(WEIGHTED + "-pages");
+				assertThat(evaluate(reader, QUERY, true)).isEqualTo(fresh);
+			}
 			connection.remove(vf.createIRI("urn:key:0"), predicate, vf.createLiteral("🌲é-label-0", "fr"));
 			assertThat(evaluate(connection, QUERY, true)).isEqualTo(evaluate(connection, QUERY, false));
 		}

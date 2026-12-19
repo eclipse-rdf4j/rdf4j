@@ -253,17 +253,14 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		return result;
 	}
 
-	private long findUnmemoized(long key) {
-		if (!baseOnly && applicableGenerationCount == overlays.generationCount()) {
+	private long overlayHandle(long key) {
+		if (applicableGenerationCount == overlays.generationCount()) {
 			if (overlays.findLatest(key, plane, predicate, latestRowLookup)) {
 				long handle = latestRowLookup.generation().handleAt(latestRowLookup.rowIndex());
 				return handle == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE ? NOT_FOUND
 						: packHandle(latestRowLookup.generationIndex() + 1, handle);
 			}
-			if (baseAbsent) {
-				return NOT_FOUND;
-			}
-		} else if (!baseOnly) {
+		} else {
 			for (int i = applicableGenerationCount - 1; i >= 0; i--) {
 				long found = overlays.generation(i).find(key, plane, predicate);
 				if (found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE) {
@@ -272,6 +269,16 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 				if (found != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
 					return packHandle(i + 1, found);
 				}
+			}
+		}
+		return LmdbAdjacencyDeltaGeneration.NO_VERSION;
+	}
+
+	private long findUnmemoized(long key) {
+		if (!baseOnly) {
+			long overlay = overlayHandle(key);
+			if (overlay != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
+				return overlay;
 			}
 		}
 		if (baseAbsent) {
@@ -358,16 +365,13 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 					runHandles[runOffset + i] = NOT_FOUND;
 					continue;
 				}
-				for (int generationIndex = applicableGenerationCount - 1; generationIndex >= 0; generationIndex--) {
-					long found = overlays.generation(generationIndex).find(key, plane, predicate);
-					if (found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE) {
-						runHandles[runOffset + i] = NOT_FOUND;
-						break;
-					}
-					if (found != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
-						runHandles[runOffset + i] = packHandle(generationIndex + 1, found);
-						break;
-					}
+				if (i > 0 && key == keys[keyOffset + i - 1]) {
+					runHandles[runOffset + i] = runHandles[runOffset + i - 1];
+					continue;
+				}
+				long overlay = overlayHandle(key);
+				if (overlay != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
+					runHandles[runOffset + i] = overlay;
 				}
 			}
 		}

@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowNode;
 
@@ -58,8 +59,11 @@ final class LmdbAdjacencyBlockOverlay {
 	}
 
 	private static int differingLevel(long key, int plane, long predicate, LatestRowNode other) {
-		var generation = other.generation();
-		int row = other.rowIndex();
+		return differingLevel(key, plane, predicate, other.generation(), other.rowIndex());
+	}
+
+	private static int differingLevel(long key, int plane, long predicate, LmdbAdjacencyDeltaGeneration generation,
+			int row) {
 		long delta = key ^ generation.rowKeyAt(row);
 		if (delta != 0) {
 			int bit = 63 - Long.numberOfLeadingZeros(delta);
@@ -77,15 +81,6 @@ final class LmdbAdjacencyBlockOverlay {
 		int rank(long bit) {
 			return Long.bitCount(mask & (bit - 1));
 		}
-
-		Branch insert(long bit, LatestRowNode row) {
-			int at = rank(bit);
-			Object[] copy = new Object[children.length + 1];
-			System.arraycopy(children, 0, copy, 0, at);
-			copy[at] = row;
-			System.arraycopy(children, at, copy, at + 1, children.length - at);
-			return new Branch(level, mask | bit, copy);
-		}
 	}
 
 	LatestRowNode find(long key, int plane, long predicate) {
@@ -102,57 +97,112 @@ final class LmdbAdjacencyBlockOverlay {
 	}
 
 	LmdbAdjacencyBlockOverlay with(LmdbAdjacencyDeltaGeneration generation, int index) {
-		var result = this;
-		for (int row = 0; row < generation.rowCount(); row++) {
-			result = result.put(generation, index, row);
-		}
-		return result;
+		return with(generation, index, null);
 	}
 
-	LmdbAdjacencyBlockOverlay put(LmdbAdjacencyDeltaGeneration generation, int index, int row) {
-		var leaf = new LatestRowNode(generation, index, row, null, null);
-		if (root == null) {
-			return new LmdbAdjacencyBlockOverlay(leaf, 1, 0);
+	// A remap may replace only matching existing rows. A new generation inserts all its rows.
+	LmdbAdjacencyBlockOverlay with(LmdbAdjacencyDeltaGeneration generation, int index,
+			Predicate<LatestRowNode> remap) {
+		int count = Math.toIntExact(generation.rowCount());
+		if (count == 0) {
+			return this;
 		}
-		long key = generation.rowKeyAt(row);
-		int plane = generation.rowPlaneAt(row);
-		long predicate = generation.rowPredicateAt(row);
-		// Descend to a representative of the longest matching prefix. An absent digit can use any sibling.
-		Object node = root;
-		int levels = 0;
-		while (node instanceof Branch branch) {
-			levels |= 1 << branch.level;
-			long bit = 1L << digit(branch.level, key, plane, predicate);
-			node = branch.children[(branch.mask & bit) == 0 ? 0 : branch.rank(bit)];
-		}
-		var other = (LatestRowNode) node;
-		int level = differingLevel(key, plane, predicate, other);
-		Object updated = replace(root, level, key, plane, predicate, other, leaf);
-		int nextBranches = level >= 0 && (levels & (1 << level)) == 0 ? branches + 1 : branches;
-		return new LmdbAdjacencyBlockOverlay(updated, level < 0 ? size : Math.incrementExact(size), nextBranches);
+		var batch = new Batch(generation, index, remap);
+		Object updated = batch.merge(root, 0, count);
+		return new LmdbAdjacencyBlockOverlay(updated, Math.addExact(size, batch.addedRows),
+				Math.addExact(branches, batch.addedBranches));
 	}
 
-	private static Object replace(Object node, int level, long key, int plane, long predicate, LatestRowNode other,
-			LatestRowNode leaf) {
-		if (node instanceof Branch branch && branch.level >= level) {
-			long bit = 1L << digit(branch.level, key, plane, predicate);
-			if (branch.level == level) {
-				return branch.insert(bit, leaf);
+	// Generation rows are strictly sorted in digit order. The endpoints identify the highest
+	// differing digit. Include the old subtree's prefix and branch level, then merge contiguous
+	// ranges into one exact-size child array per touched branch. Recursion is bounded by 29 digits.
+	private static final class Batch {
+		private final LmdbAdjacencyDeltaGeneration generation;
+		private final int index;
+		private final Predicate<LatestRowNode> remap;
+		private int addedRows;
+		private int addedBranches;
+
+		Batch(LmdbAdjacencyDeltaGeneration generation, int index, Predicate<LatestRowNode> remap) {
+			this.generation = generation;
+			this.index = index;
+			this.remap = remap;
+		}
+
+		private static long bit(int level, LmdbAdjacencyDeltaGeneration source, int row) {
+			return 1L << digit(level, level >= 17 ? source.rowKeyAt(row) : 0,
+					level >= 11 && level < 17 ? source.rowPlaneAt(row) : 0,
+					level < 11 ? source.rowPredicateAt(row) : 0);
+		}
+
+		private Object merge(Object old, int from, int to) {
+			if (old == null && to == from + 1) {
+				return leaf(null, from);
 			}
-			int slot = branch.rank(bit);
-			Object[] copy = branch.children.clone();
-			copy[slot] = replace(copy[slot], level, key, plane, predicate, other, leaf);
-			return new Branch(branch.level, branch.mask, copy);
+			long key = generation.rowKeyAt(from);
+			int plane = generation.rowPlaneAt(from);
+			long predicate = generation.rowPredicateAt(from);
+			int level = to == from + 1 ? -1 : differingLevel(key, plane, predicate, generation, to - 1);
+			Branch branch = old instanceof Branch b ? b : null;
+			if (branch != null) {
+				level = Math.max(level, branch.level);
+			}
+			Object first = old;
+			while (first instanceof Branch b) {
+				first = b.children[0];
+			}
+			var representative = (LatestRowNode) first;
+			if (representative != null) {
+				level = Math.max(level, differingLevel(key, plane, predicate, representative));
+			}
+			if (level < 0) {
+				return leaf(representative, from);
+			}
+			// A split above a compressed prefix keeps the entire old subtree in one slot.
+			long oldMask;
+			if (branch != null && branch.level == level) {
+				oldMask = branch.mask;
+			} else {
+				branch = null;
+				addedBranches++;
+				oldMask = representative == null ? 0
+						: bit(level, representative.generation(), representative.rowIndex());
+			}
+			long mask = oldMask;
+			for (int row = from; row < to && mask != -1L; row++) {
+				mask |= bit(level, generation, row);
+			}
+			Object[] children = branch != null && mask == oldMask ? branch.children : new Object[Long.bitCount(mask)];
+			int slot = 0;
+			for (long remaining = mask; remaining != 0; remaining &= remaining - 1) {
+				long digit = Long.lowestOneBit(remaining);
+				Object child = (oldMask & digit) == 0 ? null
+						: branch == null ? old : branch.children[branch.rank(digit)];
+				int start = from;
+				while (from < to && bit(level, generation, from) == digit) {
+					from++;
+				}
+				Object updated = from == start ? child : merge(child, start, from);
+				if (branch != null && children == branch.children && child != updated) {
+					children = children.clone();
+				}
+				if (branch == null || children != branch.children) {
+					children[slot] = updated;
+				}
+				slot++;
+			}
+			return branch != null && children == branch.children ? branch : new Branch(level, mask, children);
 		}
-		if (level < 0) {
-			return leaf;
+
+		private LatestRowNode leaf(LatestRowNode old, int row) {
+			if (remap != null && !remap.test(old)) {
+				return old;
+			}
+			if (old == null) {
+				addedRows++;
+			}
+			return new LatestRowNode(generation, index, row, null, null);
 		}
-		var generation = other.generation();
-		int row = other.rowIndex();
-		int before = digit(level, generation.rowKeyAt(row), generation.rowPlaneAt(row), generation.rowPredicateAt(row));
-		int after = digit(level, key, plane, predicate);
-		return new Branch(level, (1L << before) | (1L << after),
-				before < after ? new Object[] { node, leaf } : new Object[] { leaf, node });
 	}
 
 	void forEach(Consumer<LatestRowNode> consumer) {
