@@ -1319,7 +1319,10 @@ final class PathParallelExpansion implements AutoCloseable {
 	}
 
 	// Keys are portable between same-snapshot readers. Run handles and cursors are not.
-	record Slice(int step, int from, int to, long firstOffset, long lastLimit) {
+	record Slice(int step, int from, int to, long firstOffset, long lastLimit, Object handleSpace, long[] handles) {
+		Slice(int step, int from, int to, long firstOffset, long lastLimit) {
+			this(step, from, to, firstOffset, lastLimit, null, null);
+		}
 	}
 
 	ParallelLevel expand(long[] frontier, PathDiscoveredRuns discovered, List<Slice> slices) throws IOException {
@@ -1666,12 +1669,17 @@ final class PathParallelExpansion implements AutoCloseable {
 					boolean withContexts = !plan.acceptsAllContexts();
 					ContextSpan span = new ContextSpan();
 					int handleOffset = 3 * PathPlan.BATCH_ROWS;
+					long[] planned = slice.handleSpace != null && slice.handleSpace == cached.runHandleSpace()
+							? slice.handles
+							: null;
 					for (int keyBase = from; keyBase < to;) {
 						cursorCancellation.checkpointNow();
 						int keys = Math.min(PathPlan.BATCH_ROWS, to - keyBase);
-						cached.findBatch(task.frontier, keyBase, keys, buffer, handleOffset);
+						if (planned == null) {
+							cached.findBatch(task.frontier, keyBase, keys, buffer, handleOffset);
+						}
 						for (int keyIndex = 0; keyIndex < keys; keyIndex++) {
-							long run = buffer[handleOffset + keyIndex];
+							long run = planned == null ? buffer[handleOffset + keyIndex] : planned[keyBase + keyIndex];
 							if (run <= 0L) {
 								continue;
 							}
@@ -2563,7 +2571,7 @@ final class PathCursor implements RowCursor {
 				}
 				next = level.ids;
 			} else {
-				if (expandSerialLevel(currentLevel, planned)) {
+				if (expandSerialLevel(planned)) {
 					csrFrontierLevels++;
 				}
 				next = finishNextLevel();
@@ -2593,16 +2601,16 @@ final class PathCursor implements RowCursor {
 		return true;
 	}
 
-	private boolean expandSerialLevel(long[] currentLevel, PlannedFrontier planned) throws IOException {
+	private boolean expandSerialLevel(PlannedFrontier planned) throws IOException {
 		boolean allCsr = true;
 		for (int stepIndex = 0; stepIndex < plan.steps.length; stepIndex++) {
 			PathStep step = plan.steps[stepIndex];
 			NativeLmdbQuerySource.NativeAdjacency cached = frontierAdjacency(stepIndex);
 			if (cached == null) {
 				allCsr = false;
-				expandProbeLevel(currentLevel, step);
+				expandProbeLevel(planned.keys, step);
 			} else {
-				expandCachedLevel(currentLevel, cached, planned.handlesFor(stepIndex));
+				expandCachedLevel(planned.keys, planned.count, cached, planned.handlesFor(stepIndex));
 			}
 		}
 		return allCsr;
@@ -2644,15 +2652,16 @@ final class PathCursor implements RowCursor {
 		}
 	}
 
-	private void expandCachedLevel(long[] currentLevel, NativeLmdbQuerySource.NativeAdjacency cached, long[] handles) {
-		PathPlan.ADJACENCY_EXPANSIONS.addAndGet(currentLevel.length);
+	private void expandCachedLevel(long[] currentLevel, int count, NativeLmdbQuerySource.NativeAdjacency cached,
+			long[] handles) {
+		PathPlan.ADJACENCY_EXPANSIONS.addAndGet(count);
 		boolean withContexts = !plan.acceptsAllContexts();
 		ContextSpan span = new ContextSpan();
 		// The fourth quarter of the existing quad scratch is otherwise unused by copyRunBatch. Reuse it for a bounded
 		// key-to-run batch so a whole frontier amortizes partition/page routing without another heap allocation.
 		int handleOffset = 3 * PathPlan.BATCH_ROWS;
-		for (int keyBase = 0; keyBase < currentLevel.length;) {
-			int keys = Math.min(PathPlan.BATCH_ROWS, currentLevel.length - keyBase);
+		for (int keyBase = 0; keyBase < count;) {
+			int keys = Math.min(PathPlan.BATCH_ROWS, count - keyBase);
 			if (handles == null) {
 				cached.findBatch(currentLevel, keyBase, keys, buffer, handleOffset);
 			}
@@ -2770,6 +2779,7 @@ final class PathCursor implements RowCursor {
 		private long[] handles;
 		private long[][] alternatives;
 		private long[] keys;
+		private int count;
 
 		private long[] handlesFor(int step) {
 			return alternatives == null ? handles : alternatives[step];
@@ -2793,6 +2803,7 @@ final class PathCursor implements RowCursor {
 
 		private PlannedFrontier(long[] keys) {
 			this.keys = keys;
+			this.count = keys.length;
 		}
 
 		@Override
@@ -2871,6 +2882,7 @@ final class PathCursor implements RowCursor {
 				return List.of();
 			}
 			largest = Math.max(largest, total);
+			Object handleSpace = retained == null ? null : view.runHandleSpace();
 			long grain = Math.ceilDiv(total, target);
 			int first = 0;
 			long offset = 0L;
@@ -2885,14 +2897,16 @@ final class PathCursor implements RowCursor {
 					long share = Math.max(grain, PathPlan.BATCH_ROWS);
 					while (prefix[i] - sliceStart > share) {
 						long end = sliceStart + share - start;
-						slices.add(new PathParallelExpansion.Slice(step, first, i + 1, offset, end));
+						slices.add(new PathParallelExpansion.Slice(step, first, i + 1, offset, end, handleSpace,
+								retained));
 						first = i;
 						offset = end;
 						sliceStart += share;
 					}
 				}
 				if (prefix[i] - sliceStart >= grain || i == selected - 1) {
-					slices.add(new PathParallelExpansion.Slice(step, first, i + 1, offset, Long.MAX_VALUE));
+					slices.add(new PathParallelExpansion.Slice(step, first, i + 1, offset, Long.MAX_VALUE, handleSpace,
+							retained));
 					first = i + 1;
 					offset = 0L;
 				}
@@ -2902,10 +2916,13 @@ final class PathCursor implements RowCursor {
 				int out = 0;
 				for (int i = 0; i < keys.length; i++) {
 					if (planned.handles[i] != NativeLmdbQuerySource.NativeAdjacency.NOT_FOUND) {
+						// Keep serial fallback aligned if opening the workers subsequently declines.
+						planned.handles[out] = planned.handles[i];
 						prefix[out++] = keys[i];
 					}
 				}
 				planned.keys = prefix;
+				planned.count = out;
 			}
 		}
 		return largest >= minimum ? slices : List.of();

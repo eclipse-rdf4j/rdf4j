@@ -1514,6 +1514,16 @@ public interface NativeLmdbQuerySource {
 	@Experimental
 	interface NativeAdjacency extends RunView, AutoCloseable {
 
+		/**
+		 * Opaque identity for sharing lookup results between independently pinned sibling views of the same predicate,
+		 * direction and inference plane at the same snapshot. Only identical non-null tokens permit reuse. Workers must
+		 * still use their own view for all reads.
+		 */
+		@InternalUseOnly
+		default Object runHandleSpace() {
+			return null;
+		}
+
 		/** The key has provably no run in this view. */
 		long NOT_FOUND = -1L;
 

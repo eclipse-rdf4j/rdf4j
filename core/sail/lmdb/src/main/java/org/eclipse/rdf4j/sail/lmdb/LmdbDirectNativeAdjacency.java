@@ -302,6 +302,13 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public Object runHandleSpace() {
+		ensureOpen();
+		// Source zero is the immutable base catalog. Other slots depend on the overlay generation list.
+		return baseOnly ? sources[0] : null;
+	}
+
+	@Override
 	public int findBatch(long[] keys, int keyOffset, int count, long[] runHandles, int runOffset) {
 		ensureOpen();
 		if (keys == null || runHandles == null) {

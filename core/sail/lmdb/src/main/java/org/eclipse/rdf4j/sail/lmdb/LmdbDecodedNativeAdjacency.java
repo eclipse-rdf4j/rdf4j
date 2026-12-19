@@ -70,6 +70,12 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 	}
 
 	@Override
+	public Object runHandleSpace() {
+		// The shared decoded lookup owns the ordinal mapping. Context cursors remain reader-local.
+		return lookup;
+	}
+
+	@Override
 	public long find(long key) {
 		if (key <= 0) {
 			return NOT_FOUND;

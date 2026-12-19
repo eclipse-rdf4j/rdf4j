@@ -952,10 +952,33 @@ public class LmdbNativePropertyPathTest {
 
 	@Test
 	void parallelSlicesSkipKnownMissingRoots() throws Exception {
+		checkParallelLookups(null, null, 2, false);
+	}
+
+	@Test
+	void parallelSlicesReuseRunsOnlyInMatchingHandleSpace() throws Exception {
+		Object space = new Object();
+		checkParallelLookups(space, new Object(), 2, false);
+		checkParallelLookups(space, space, 0, false);
+	}
+
+	@Test
+	void declinedWorkersExpandOnlyCompactedRoots() throws Exception {
+		checkParallelLookups(null, null, 0, true);
+	}
+
+	private void checkParallelLookups(Object plannerSpace, Object workerSpace, int expected, boolean decline)
+			throws Exception {
 		Thread caller = Thread.currentThread();
 		var workers = new AtomicInteger();
+		var lastRootReads = new AtomicInteger();
 		var source = new PathGraphSource(new long[][] { { 10, 20 }, { 10, 30 }, { 10, 40 }, { 20, 50 }, { 40, 60 } },
 				new NativeLmdbQuerySource.NativeAdjacency() {
+					@Override
+					public Object runHandleSpace() {
+						return Thread.currentThread() == caller ? plannerSpace : workerSpace;
+					}
+
 					@Override
 					public long find(long key) {
 						if (Thread.currentThread() != caller) {
@@ -971,6 +994,9 @@ public class LmdbNativePropertyPathTest {
 
 					@Override
 					public long neighborAt(long run, long offset) {
+						if (run == 40L) {
+							lastRootReads.incrementAndGet();
+						}
 						return run == 10L ? 20 + 10 * offset : run == 20L ? 50 : 60;
 					}
 
@@ -984,8 +1010,11 @@ public class LmdbNativePropertyPathTest {
 		String maxTasks = System.setProperty(PARALLEL_MAX_TASKS, "2");
 		String minimum = System.setProperty(PATH_FRONTIER_PARALLEL_MIN, "2");
 		try {
+			source.declineWorkers = decline;
 			assertThat(pathRows(source)).containsExactly(20L, 30L, 40L, 50L, 60L);
-			assertThat(workers).as("only roots 20 and 40 need worker-local handles").hasValue(2);
+			assertThat(lastRootReads).hasValue(1);
+			assertThat(source.parallelSourceOpens.get()).isPositive();
+			assertThat(workers).as("worker lookups for roots 20 and 40").hasValue(expected);
 		} finally {
 			restoreProperty(PARALLEL_ENABLED, enabled);
 			restoreProperty(PARALLEL_THREADS, threads);
@@ -2115,6 +2144,7 @@ public class LmdbNativePropertyPathTest {
 		private final AtomicInteger unboundRowsRead = new AtomicInteger();
 		private final AtomicInteger adjacencyRequests = new AtomicInteger();
 		private final AtomicInteger parallelSourceOpens = new AtomicInteger();
+		private boolean declineWorkers;
 		private final AtomicInteger parallelSourceCloses = new AtomicInteger();
 		private final AtomicInteger orderedSweepOpens = new AtomicInteger();
 		private final AtomicInteger seekForwardCalls = new AtomicInteger();
@@ -2277,6 +2307,9 @@ public class LmdbNativePropertyPathTest {
 		@Override
 		public ParallelSource[] openParallelSources(int count) {
 			parallelSourceOpens.addAndGet(count);
+			if (declineWorkers) {
+				return null;
+			}
 			ParallelSource[] sources = new ParallelSource[count];
 			Arrays.setAll(sources, ignored -> new PathGraphParallelSource(this));
 			return sources;

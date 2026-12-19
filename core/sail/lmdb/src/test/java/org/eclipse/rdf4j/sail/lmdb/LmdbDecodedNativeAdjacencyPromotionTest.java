@@ -73,6 +73,22 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 	}
 
 	@Test
+	void independentBaseReadersCanUseEachOthersRuns(@TempDir Path directory) throws Exception {
+		try (AutoCloseable owner = this::tearDown) {
+			setUp(directory.toFile(), 4);
+			try (var first = store.acquire(tripleStore.getDataRevision());
+					var second = store.acquire(tripleStore.getDataRevision());
+					var planner = store.adjacency(first, PREDICATE, true, true);
+					var worker = store.adjacency(second, PREDICATE, true, true)) {
+				assertThat(worker.runHandleSpace()).isNotNull().isSameAs(planner.runHandleSpace());
+				long[] handles = new long[1];
+				planner.findBatch(new long[] { FIRST_SUBJECT }, 0, 1, handles, 0);
+				assertThat(worker.neighborAt(handles[0], 0)).isEqualTo(FIRST_OBJECT);
+			}
+		}
+	}
+
+	@Test
 	void interleavedDirectionsKeepIndependentSharedRanks(@TempDir Path directory) throws Exception {
 		try (AutoCloseable owner = this::tearDown) {
 			setUp(directory.toFile(), 4);
@@ -123,6 +139,11 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 			}
 			int p = 3;
 			for (var direct = head; direct != null; direct = direct.probeNext(), p--) {
+				if (edited && p < 2) {
+					assertThat(direct.runHandleSpace()).isNull();
+				} else {
+					assertThat(direct.runHandleSpace()).isNotNull();
+				}
 				long run = direct.find(FIRST_SUBJECT);
 				if (edited && p == 0) {
 					assertThat(run).isEqualTo(NativeLmdbQuerySource.NativeAdjacency.NOT_FOUND);
@@ -285,6 +306,13 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 				return;
 			}
 			assertThat(adjacency).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+			try (var sibling = store.acquire(tripleStore.getDataRevision());
+					var worker = store.adjacency(sibling, PREDICATE, true, true)) {
+				assertThat(worker.runHandleSpace()).as("shared decoded row ordinals")
+						.isNotNull()
+						.isSameAs(adjacency.runHandleSpace());
+				assertThat(worker.neighborAt(adjacency.find(FIRST_SUBJECT), 0)).isEqualTo(FIRST_OBJECT);
+			}
 			NativeLmdbQuerySource.NativeAdjacency.NeighborSlice slice = new NativeLmdbQuerySource.NativeAdjacency.NeighborSlice();
 			assertThat(adjacency.borrowNeighbors(FIRST_SUBJECT, slice)).isTrue();
 			assertThat(slice.length()).isEqualTo(1);
