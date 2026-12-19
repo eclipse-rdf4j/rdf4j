@@ -68,6 +68,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -435,7 +436,7 @@ class LmdbSailStore implements SailStore {
 		private volatile MapResizeKind invalidatedKind;
 		private MapGrowthToken dictionaryTermReplayToken;
 		private volatile MapGrowthToken dictionaryMembershipConflictToken;
-		private boolean pending = true;
+		private volatile boolean pending = true;
 
 		private ReadViewLease(MapGrowthObserver observer, ReadAttemptLease attempt, Object nativeOwner) {
 			this.observer = observer;
@@ -1381,6 +1382,29 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
+		/** The views of other unfinished writing transactions that make {@link #certifyEmergency} refuse growth. */
+		private List<ReadViewLease> writerDependentViews() {
+			lock.lock();
+			try {
+				List<ReadViewLease> blocking = new ArrayList<>();
+				for (ReadViewLease view : views.keySet()) {
+					if (blocksEmergency(view)) {
+						blocking.add(view);
+					}
+				}
+				return blocking;
+			} finally {
+				lock.unlock();
+			}
+		}
+
+		private boolean blocksEmergency(ReadViewLease view) {
+			ReadAttemptLease dependency = view.writerDependency;
+			return dependency != null && dependency.writing && !dependency.completed && !dependency.failed
+					&& (view.pending || view.hasNativePin(MapResizeKind.TRIPLE_STORE)
+							|| view.hasNativePin(MapResizeKind.VALUE_STORE));
+		}
+
 		private void certifyEmergency(Object owner) throws LmdbTransactionRetryException {
 			lock.lock();
 			try {
@@ -1392,10 +1416,7 @@ class LmdbSailStore implements SailStore {
 					}
 				}
 				for (ReadViewLease view : views.keySet()) {
-					ReadAttemptLease dependency = view.writerDependency;
-					if (dependency != null && dependency.writing && !dependency.completed && !dependency.failed
-							&& (view.pending || view.hasNativePin(MapResizeKind.TRIPLE_STORE)
-									|| view.hasNativePin(MapResizeKind.VALUE_STORE))) {
+					if (blocksEmergency(view)) {
 						throw new LmdbTransactionRetryException(
 								"capacity recovery cannot retire a writer-dependent borrowed snapshot", null);
 					}
@@ -1444,58 +1465,7 @@ class LmdbSailStore implements SailStore {
 			return begin(requestedOwner, 0L);
 		}
 
-		/**
-		 * The aborted publisher still excludes new paired snapshots. A weak implicit update can release its cached
-		 * probe without publishing its sink. Never wait for a listener under the coordinator lock, or reenter a
-		 * listener on this thread. A blocked callback must still result in a bounded, safe retry.
-		 */
-		private void releaseIdleMutationDatasets(Object owner) throws IOException {
-			List<FutureTask<Void>> releases = new ArrayList<>();
-			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-			lock.lock();
-			try {
-				for (ReadViewLease view : views.keySet()) {
-					ReadAttemptLease attempt = view.writerDependency;
-					if (attempt != null && attempt == view.attempt && attempt.owner != owner && attempt.writing
-							&& !attempt.completed && !attempt.failed
-							&& attempt.owner instanceof LmdbStoreConnection connection
-							&& connection.canReleaseMutationDataset(attempt)
-							&& (view.hasNativePin(MapResizeKind.TRIPLE_STORE)
-									|| view.hasNativePin(MapResizeKind.VALUE_STORE))) {
-						releases.add(new FutureTask<>(() -> {
-							connection.releaseIdleMutationDataset(attempt, view, deadline);
-							return null;
-						}));
-					}
-				}
-			} finally {
-				lock.unlock();
-			}
-			// A listener may still be using its dataset. Give all peers the same opportunity to finish.
-			for (FutureTask<Void> release : releases) {
-				Thread.ofVirtual().name("LmdbMutationDatasetRelease").start(release);
-			}
-			try {
-				for (FutureTask<Void> release : releases) {
-					release.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
-				}
-			} catch (TimeoutException timeout) {
-				// The old view may already have closed while its replacement waits for publication. The
-				// locked certification below checks actual pins. Never interrupt a dataset close in progress.
-				return;
-			} catch (InterruptedException interrupted) {
-				Thread.currentThread().interrupt();
-				throw new IOException("Interrupted while retiring LMDB mutation datasets", interrupted);
-			} catch (ExecutionException failure) {
-				if (failure.getCause() instanceof Error error) {
-					throw error;
-				}
-				throw new IOException("Unable to retire LMDB mutation datasets", failure.getCause());
-			}
-		}
-
 		private MapGrowthAttempt beginStatementReplay(Object owner, long generation) throws IOException {
-			releaseIdleMutationDatasets(owner);
 			lock.lock();
 			try {
 				// A frozen batch can hit hard capacity without an earlier growth warning. Readers still
@@ -4585,6 +4555,8 @@ class LmdbSailStore implements SailStore {
 	// but before triple commit. Do not enable by default without a durable cleanup policy.
 	private static final int LEXICAL_CHECKPOINT_MIN_STATEMENTS = 8192;
 	private final boolean lexicalCheckpoints = Boolean.getBoolean("rdf4j.lmdb.experimental.lexicalCheckpoints");
+	/** How long growth waits for other writing transactions to release the views they keep for their mutations. */
+	private static final long IDLE_VIEW_RELEASE_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(1);
 	private volatile long pendingDictionaryCheckpointGeneration;
 	private volatile Thread pendingDictionaryCheckpointThread;
 	// Per-transaction thread locals are cleared with set(null), not remove(): remove() drops the thread's map entry,
@@ -5799,7 +5771,64 @@ class LmdbSailStore implements SailStore {
 			throw new LmdbTransactionRetryException("capacity recovery requires a certified internal continuation",
 					null);
 		}
-		mapGrowthCoordinator.certifyEmergency(owner);
+		afterReleasingIdleWriterViews(owner, () -> {
+			mapGrowthCoordinator.certifyEmergency(owner);
+			return null;
+		});
+	}
+
+	@FunctionalInterface
+	private interface GrowthStep<T> {
+		T run() throws IOException;
+	}
+
+	/**
+	 * Runs a growth step that refuses to proceed while another unfinished writing transaction holds a read view, after
+	 * asking those transactions to release the views they only keep for their next mutation. The wait is bounded and
+	 * only continues while every blocking view is being opened, in use by a mutation, or was just released. A view that
+	 * has to stay open fails the step at once.
+	 */
+	private <T> T afterReleasingIdleWriterViews(Object owner, GrowthStep<T> step) throws IOException {
+		long deadline = System.nanoTime() + IDLE_VIEW_RELEASE_TIMEOUT_NANOS;
+		long backoffNanos = TimeUnit.MICROSECONDS.toNanos(20);
+		boolean retriedWithoutBlocker = false;
+		while (true) {
+			try {
+				return step.run();
+			} catch (LmdbTransactionRetryException refused) {
+				List<ReadViewLease> blocking = mapGrowthCoordinator.writerDependentViews();
+				if (blocking.isEmpty()) {
+					// Either the last blocker has just gone, or the refusal has another reason.
+					if (retriedWithoutBlocker) {
+						throw refused;
+					}
+					retriedWithoutBlocker = true;
+					continue;
+				}
+				retriedWithoutBlocker = false;
+				for (ReadViewLease view : blocking) {
+					if (!requestIdleViewRelease(owner, view) && !view.closed) {
+						throw refused;
+					}
+				}
+				if (System.nanoTime() - deadline >= 0 || Thread.currentThread().isInterrupted()) {
+					throw refused;
+				}
+				LockSupport.parkNanos(backoffNanos);
+				backoffNanos = Math.min(backoffNanos * 2, TimeUnit.MILLISECONDS.toNanos(2));
+			}
+		}
+	}
+
+	/** Returns whether the view is or soon may be released. No coordinator lock is held while a connection is asked. */
+	private boolean requestIdleViewRelease(Object owner, ReadViewLease view) {
+		if (view.closed || view.pending) {
+			return true;
+		}
+		ReadAttemptLease attempt = view.writerDependency;
+		return attempt == view.attempt && attempt.owner != owner
+				&& attempt.owner instanceof LmdbStoreConnection connection
+				&& connection.releaseIdleMutationDataset(attempt, view);
 	}
 
 	private MapGrowthAttempt awaitNativeGrowthGrant(MapResizeKind kind, WriterTransaction transaction)
@@ -6446,7 +6475,8 @@ class LmdbSailStore implements SailStore {
 		retained.checkActive();
 		try {
 			if (retained.growth == null) {
-				retained.growth = mapGrowthCoordinator.beginStatementReplay(owner, certificate.generation());
+				retained.growth = afterReleasingIdleWriterViews(owner,
+						() -> mapGrowthCoordinator.beginStatementReplay(owner, certificate.generation()));
 			}
 			MapGrowthAttempt growth = retained.growth;
 			growth.startStatementReplay(certificate.generation());
