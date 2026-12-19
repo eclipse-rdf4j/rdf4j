@@ -77,6 +77,20 @@ class LmdbNativeTopKJoinRefusalTest {
 	}
 
 	@Test
+	void lexicalSortRefusalBeforeOpeningPagesReturnsTheProbeAllowance(@TempDir File directory) throws Exception {
+		Literal[] keys = { Values.literal("Zulu"), Values.literal("Alpha") };
+		var opens = new ArrayList<Long>();
+		int budget = 2 * (65536 + 4096);
+		assertThat(rank(directory, keys, true, 0, 1, -1, opens, false, budget, null)).isNull();
+		assertThat(opens).isEmpty();
+		var failure = new IllegalStateException("driver close");
+		assertThatThrownBy(() -> rank(directory, keys, true, 0, 1, -1, opens, false, budget, failure))
+				.isInstanceOf(KernelRuntime.AllocationDeniedException.class)
+				.satisfies(error -> assertThat(error.getSuppressed()).containsExactly(failure));
+		assertThat(opens).isEmpty();
+	}
+
+	@Test
 	void integerTiesAndLateRefusalsReleaseTheWholeAttempt(@TempDir File directory) throws Exception {
 		Literal[] keys = { Values.literal(-5), Values.literal(2), Values.literal(2), Values.literal(9) };
 		var opens = new ArrayList<Long>();

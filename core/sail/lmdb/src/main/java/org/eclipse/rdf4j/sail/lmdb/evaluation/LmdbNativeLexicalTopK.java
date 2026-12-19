@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /** Exact leading-key pruning shared by both ordered row backends. Never infer lexical order from IDs. */
 final class LmdbNativeLexicalTopK {
@@ -138,6 +139,12 @@ final class LmdbNativeLexicalTopK {
 						iri)
 								.rank(view, comparator, capacity);
 			}
+		} catch (KernelRuntime.AllocationDeniedException denied) {
+			// The bounded sort may still be refused after the probes were admitted. No row has escaped.
+			if (denied.getSuppressed().length != 0) {
+				throw denied;
+			}
+			return null;
 		}
 	}
 
