@@ -50,6 +50,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
@@ -57,6 +58,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  * operand cannot hide a query-fatal error such as a failed non-SILENT SERVICE call.
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
+@RestoreSystemProperties
 class LmdbNativeFatalErrorPreservationTest {
 
 	private static final String SVC = "SERVICE <http://localhost:1/unreachable> { ?s ?p ?o }";
