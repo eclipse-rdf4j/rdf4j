@@ -82,6 +82,42 @@ class SPARQLTSVWriterRunTest {
 	}
 
 	@Test
+	void classifiesIdentifiersOnceWhileWritingDetachedBatches() {
+		var bytes = new ByteArrayOutputStream();
+		var writer = new SPARQLResultsTSVWriter(bytes);
+		String[] names = { "s", "o" };
+		writer.startQueryResult(List.of(names));
+		var subject = spy(new Term(Value.Type.BNode, "id".getBytes(StandardCharsets.UTF_8)));
+		var type = spy(new Term(Value.Type.IRI, "urn:class".getBytes(StandardCharsets.UTF_8)));
+		var batch = new WriterBindingSet.Batch();
+		batch.add(names, new Term[] { subject, type }, 2);
+		batch.add(names, new Term[] { subject, type }, 2);
+		writer.handleBatch(batch);
+		writer.endQueryResult();
+		assertEquals("?s\t?o\n" + "_:id\t<urn:class>\n".repeat(2), bytes.toString(StandardCharsets.UTF_8));
+		verify(subject, times(2)).type();
+		verify(type, times(2)).type();
+	}
+
+	@Test
+	void repeatedLiteralDiscoverySkipsTheIdentifierPrefixAndKeepsTheFirstMatchingColumn() {
+		var bytes = new ByteArrayOutputStream();
+		var writer = new SPARQLResultsTSVWriter(bytes);
+		writer.startQueryResult(List.of("s", "o"));
+		String[] names = { "s", "o", "o" };
+		var id = spy(new Term(Value.Type.IRI, "urn:a".getBytes(StandardCharsets.UTF_8)));
+		var text = spy(new Term(Value.Type.Literal, "a\tb".getBytes(StandardCharsets.UTF_8)));
+		var batch = new WriterBindingSet.Batch();
+		batch.add(names, new Term[] { id, text, id }, 3);
+		batch.add(names, new Term[] { text, null, id }, 2);
+		writer.handleBatch(batch);
+		writer.endQueryResult();
+		assertEquals("?s\t?o\n<urn:a>\t\"a\\tb\"\n\"a\\tb\"\t\n", bytes.toString(StandardCharsets.UTF_8));
+		verify(id).type();
+		verify(text).lexical();
+	}
+
+	@Test
 	void lateFirstLiteralCrossesTheBufferBoundaryAndChangesColumns() {
 		String[] names = { "s", "o" };
 		var iri = new Term(Value.Type.IRI, "urn:id".getBytes(StandardCharsets.UTF_8));
@@ -149,6 +185,32 @@ class SPARQLTSVWriterRunTest {
 		assertArrayEquals(expected.toByteArray(), actual.toByteArray());
 		verify(unique, times(2)).lexical();
 		verify(repeated, times(2)).lexical();
+	}
+
+	@Test
+	void keepsTheFirst128LiteralIdentitiesAndStreamsTheNext() {
+		var output = new ByteArrayOutputStream();
+		var writer = new SPARQLResultsTSVWriter(output);
+		String[] names = { "x" };
+		writer.startQueryResult(List.of(names));
+		var batch = new WriterBindingSet.Batch();
+		var expected = new StringBuilder("?x\n");
+		for (int i = 1; i < 128; i++) {
+			batch.add(names, new Term[] { new Term(Value.Type.Literal, ("v" + i).getBytes(StandardCharsets.UTF_8)) },
+					1);
+			expected.append("\"v").append(i).append("\"\n");
+		}
+		var cached = spy(new Term(Value.Type.Literal, "last".getBytes(StandardCharsets.UTF_8)));
+		var streamed = spy(new Term(Value.Type.Literal, "next".getBytes(StandardCharsets.UTF_8)));
+		for (Term term : List.of(cached, cached, streamed, streamed)) {
+			batch.add(names, new Term[] { term }, 1);
+		}
+		writer.handleBatch(batch);
+		writer.endQueryResult();
+		expected.append("\"last\"\n".repeat(2)).append("\"next\"\n".repeat(2));
+		assertEquals(expected.toString(), output.toString(StandardCharsets.UTF_8));
+		verify(cached).lexical();
+		verify(streamed, times(2)).lexical();
 	}
 
 	@Test
