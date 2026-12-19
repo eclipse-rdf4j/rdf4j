@@ -1066,6 +1066,12 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public RootWordCursor openRootWordCursor(long lower, long upper, Runnable cancellationPoll) {
+		ensureOpen();
+		return baseOnly && baseKeys != null ? baseKeys.openRootWordCursor(lower, upper, cancellationPoll) : null;
+	}
+
+	@Override
 	public NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal) {
 		return openKeyRunCursor(fromOrdinal, toOrdinal, null);
 	}

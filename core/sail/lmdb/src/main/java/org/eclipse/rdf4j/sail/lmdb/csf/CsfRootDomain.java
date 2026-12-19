@@ -709,6 +709,35 @@ final class CsfRootDomain {
 		return selectFromBitmap(rank);
 	}
 
+	long firstWordIndex() {
+		return base >>> 12;
+	}
+
+	long wordLimit() {
+		return firstWordIndex() + (mixedResources() ? wordCount : 2L * wordCount);
+	}
+
+	// Normalize a checked absolute word to IRI/blank-node pairs without expanding individual root IDs.
+	long logicalWord(long index) {
+		long relative = index - firstWordIndex();
+		boolean mixed = mixedResources();
+		int word = (int) (mixed ? relative : relative >>> 1);
+		long bits;
+		if (selectRanges == CONTIGUOUS) {
+			long start = ranks[0] - word * 64L;
+			int from = Math.clamp(start, 0, 64);
+			int to = Math.clamp(start + ranks[1], 0, 64);
+			bits = from == to ? 0 : (-1L << from) & (-1L >>> (64 - to));
+		} else {
+			bits = bitmapWord(word);
+		}
+		if (mixed) {
+			return bits;
+		}
+		long half = bits >>> ((relative & 1) * 32);
+		return Long.expand(half, (base & 127) == 2 ? 0x5555555555555555L : 0xaaaaaaaaaaaaaaaaL);
+	}
+
 	private long bitmapWord(int word) {
 		if (blocks == null) {
 			return words[word];
@@ -935,6 +964,18 @@ final class CsfRootDomain {
 			} else {
 				domain.acquire();
 			}
+		}
+
+		// Each rank must address a complete row. A continuation occupies a physical page but has no head.
+		boolean supportsWords() {
+			if (usesDirectory() || domain.changes != null) {
+				return false;
+			}
+			if (regular()) {
+				return true;
+			}
+			int last = starts.length - 1;
+			return priorPages[last] + Long.bitCount(starts[last]) + 1 == pages.length;
 		}
 
 		boolean regular() {

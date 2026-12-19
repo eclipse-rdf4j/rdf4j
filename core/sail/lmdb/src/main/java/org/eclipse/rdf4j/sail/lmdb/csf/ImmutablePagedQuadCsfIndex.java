@@ -26,6 +26,7 @@ import java.util.function.LongBinaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.RootWordCursor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -5622,6 +5623,125 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		@InternalUseOnly
 		public Object directRankIdentity() {
 			return route == null ? null : route.domain;
+		}
+
+		/** Borrow complete root words and rank-addressed quad counts while the owning snapshot remains pinned. */
+		@InternalUseOnly
+		public RootWordCursor openRootWordCursor(long lower, long upper, Runnable poll) {
+			owner.ensureOpen();
+			if (route == null || !route.supportsWords() || Long.compareUnsigned(lower, upper) > 0) {
+				return null;
+			}
+			return new Words(lower, upper, poll);
+		}
+
+		private final class Words implements RootWordCursor {
+			private final Runnable poll;
+			private final long from;
+			private final long to;
+			private final long limit;
+			private long next;
+			private long bits;
+			private int rank;
+			private int endRank;
+			private int pageStartRank;
+			private int pageEndRank;
+			private long address;
+			private int uniform;
+			private boolean closed;
+
+			private Words(long lower, long upper, Runnable poll) {
+				this.poll = poll;
+				from = slot(lower);
+				to = slot(upper);
+				next = Math.max(from >>> 6, route.domain.firstWordIndex());
+				limit = Math.min((to + 63) >>> 6, route.domain.wordLimit());
+				endRank = (int) route.domain.lowerBound(lower, rows);
+			}
+
+			private static long slot(long key) {
+				int tag = (int) key & 127;
+				return ((key >>> 7) << 1) + (tag > 2 ? 1 : 0) + (tag > 6 ? 1 : 0);
+			}
+
+			@Override
+			public boolean advance() {
+				ensureOpen();
+				bits = 0;
+				while (next < limit) {
+					if (poll != null) {
+						poll.run();
+						ensureOpen();
+					}
+					long start = next << 6;
+					long mask = route.domain.logicalWord(next++);
+					if (start < from) {
+						mask &= -1L << (from - start);
+					}
+					if (start + 64 > to) {
+						mask &= -1L >>> (start + 64 - to);
+					}
+					if (mask != 0) {
+						bits = mask;
+						rank = endRank;
+						endRank += Long.bitCount(mask);
+						return true;
+					}
+				}
+				return false;
+			}
+
+			@Override
+			public long wordIndex() {
+				return next - 1;
+			}
+
+			@Override
+			public long membership() {
+				return bits;
+			}
+
+			@Override
+			public long firstRank() {
+				return rank;
+			}
+
+			@Override
+			public long degree(long ordinal) {
+				ensureOpen();
+				if (bits == 0 || ordinal < rank || ordinal >= endRank) {
+					throw new IllegalArgumentException("rank outside current root word");
+				}
+				if (ordinal < pageStartRank || ordinal >= pageEndRank) {
+					long reference = route.reference((int) ordinal) + routeShift;
+					int page = unpackPageId(reference);
+					int shard = owner.shardForPage(page);
+					var source = owner.shardAt(shard);
+					int local = page - owner.firstPage(shard);
+					int min = source.summaryInt(local, CsfShard.MIN_ROW_DEGREE);
+					address = min == source.summaryInt(local, CsfShard.MAX_ROW_DEGREE)
+							? 0
+							: source.validatedPageAddress(local);
+					uniform = min;
+					pageStartRank = (int) ordinal - unpackLocalRow(reference);
+					pageEndRank = pageStartRank + source.pageUniqueRows(local);
+				}
+				return address == 0 ? uniform
+						: CompactCsfPageReader.trustedRowQuadCount(address, (int) ordinal - pageStartRank);
+			}
+
+			private void ensureOpen() {
+				if (closed) {
+					throw new IllegalStateException("root word cursor is closed");
+				}
+				owner.ensureOpen();
+			}
+
+			@Override
+			public void close() {
+				closed = true;
+				address = 0;
+			}
 		}
 
 		public long keyCount() {

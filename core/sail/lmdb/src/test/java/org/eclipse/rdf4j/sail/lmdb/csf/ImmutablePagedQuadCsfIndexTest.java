@@ -754,6 +754,7 @@ class ImmutablePagedQuadCsfIndexTest {
 			assertThat(page.roots()).isEqualTo(head.size());
 			assertThat(page.lastRoot()).isEqualTo(last);
 			assertThat(page.copyRootDegreePlanes(roots, counts)).isZero();
+			assertThat(domain.openRootWordCursor(0, -1L, null)).isNull();
 			assertThat(page.copyRootCounts(0, head.size(), roots, 0, counts, 0)).isEqualTo(head.size());
 			assertThat(counts[counts.length - 1]).isOne();
 			assertThat(page.advance()).isFalse();
@@ -1796,6 +1797,13 @@ class ImmutablePagedQuadCsfIndexTest {
 					} else {
 						assertThat(edited.blockAt(block)).isSameAs(shared.blockAt(block));
 					}
+				}
+				assertThat(split.keyDomain(0, 0).openRootWordCursor(0, -1L, null)).isNull();
+				try (var pinnedWords = source.keyDomain(0, 0).openRootWordCursor(key, key + 129, null)) {
+					assertThat(pinnedWords.advance()).isTrue();
+					assertThat(pinnedWords.firstRank()).isEqualTo(70_000);
+					assertThat(pinnedWords.degree(70_000)).isOne();
+					assertThat(pinnedWords.advance()).isFalse();
 				}
 				assertThat(edited.rank(key)).isEqualTo(70_000);
 				assertThat(edited.select(70_001)).isEqualTo(key + 128);

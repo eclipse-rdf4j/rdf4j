@@ -2795,7 +2795,9 @@ public interface NativeLmdbQuerySource {
 
 		/**
 		 * Borrow nonempty resource membership words for the unsigned raw ID interval [lower, upper). Null declines
-		 * before consumption. Only for unrestricted quad multiplicities. Keep the owning snapshot open until close.
+		 * before consumption if any visible root cannot be represented (including literals and triples), or if exact
+		 * unrestricted quad counts across all fragments are unavailable. A non-null cursor covers every visible root in
+		 * the interval. Keep the owning snapshot open until close.
 		 */
 		@InternalUseOnly
 		default RootWordCursor openRootWordCursor(long lower, long upper, Runnable cancellationPoll) {
@@ -2805,6 +2807,7 @@ public interface NativeLmdbQuerySource {
 		/** Ordered, absolute membership coordinates with dense ranks local to this predicate and direction. */
 		@InternalUseOnly
 		interface RootWordCursor extends AutoCloseable {
+			/** Emit one complete nonzero mask per strictly increasing absolute index. False only at exhaustion. */
 			boolean advance();
 
 			/** Absolute word index, equal to raw ID shifted right by 12 bits without sign extension. */

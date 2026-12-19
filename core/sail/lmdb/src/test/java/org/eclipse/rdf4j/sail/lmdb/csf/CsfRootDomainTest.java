@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.csf;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.atMostOnce;
@@ -121,6 +122,113 @@ class CsfRootDomainTest {
 			}
 		}
 		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	@Test
+	void logicalWordsReadRankedDegreesWithoutRootCopiesOrPayloadBinding() {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		try (var index = build()) {
+			var keys = index.keyDomain(1, 0);
+			long pinned = CsfAdaptiveMemory.claimedBytes();
+			long decodes = CompactCsfPageReader.DECODES.sum();
+			try (var locator = mockStatic(CsfPayloadLocator.class, CALLS_REAL_METHODS);
+					var words = keys.openRootWordCursor(key(29), key(8193), null)) {
+				int rank = 26;
+				while (words.advance()) {
+					assertThat(words.firstRank()).isEqualTo(rank);
+					for (long bits = words.membership(); bits != 0; bits &= bits - 1) {
+						int id = rank + 1 + rank / 12;
+						assertThat(words.wordIndex()).isEqualTo(id / 32);
+						assertThat(Long.numberOfTrailingZeros(bits)).isEqualTo(2 * (id % 32));
+						assertThat(words.degree(rank++)).isEqualTo(id % 3 == 0 ? 2 : 1);
+					}
+				}
+				assertThat(rank).isEqualTo(8192 - 8192 / 13);
+				locator.verifyNoInteractions();
+			}
+			assertThat(CompactCsfPageReader.DECODES.sum()).isEqualTo(decodes);
+			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(pinned);
+			var cancelled = new IllegalStateException("cancel between words");
+			try (var cursor = keys.openRootWordCursor(0, -1L, () -> {
+				throw cancelled;
+			})) {
+				assertThatThrownBy(cursor::advance).isSameAs(cancelled);
+			}
+			var closed = keys.openRootWordCursor(0, -1L, null);
+			assertThat(closed.advance()).isTrue();
+			closed.close();
+			assertThatThrownBy(() -> closed.degree(0)).isInstanceOf(IllegalStateException.class);
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	@Test
+	void mixedWordsClipAcrossPairedTagsAndKeepEarlierRanks() {
+		ImmutablePagedQuadCsfIndex.BuildPlan plan;
+		try (var builder = ImmutablePagedQuadCsfIndex.sizingBuilder(3)) {
+			feedWordBoundary(builder);
+			plan = builder.finishPlan();
+		}
+		try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(plan)) {
+			feedWordBoundary(builder);
+			try (var index = builder.finishIndex()) {
+				for (int p = 0; p < 3; p++) {
+					var keys = index.keyDomain(p, 0);
+					var pages = keys.pageCursor();
+					assertThat(pages.advance()).isTrue();
+					assertThat(pages.roots()).isEqualTo(1024);
+					assertThat(pages.advance()).isTrue();
+					for (int skip : new int[] { 0, 1 }) {
+						try (var words = keys.openRootWordCursor(key(512) + 4L * skip, key(544), null)) {
+							assertThat(words.advance()).isTrue();
+							assertThat(words.wordIndex()).isEqualTo(16);
+							assertThat(words.membership()).isEqualTo(-1L << skip);
+							int start = p == 1 ? 1021 : 1022;
+							assertThat(words.firstRank()).isEqualTo(start + skip);
+							for (int bit = skip; bit < 64; bit++) {
+								assertThat(words.degree(start + bit)).isEqualTo(1 + (1024 + bit) % 3);
+							}
+							assertThat(words.advance()).isFalse();
+						}
+					}
+					for (int offset : new int[] { 2, 4 }) {
+						try (var words = keys.openRootWordCursor(key(31) + offset, key(32) + offset, null)) {
+							assertThat(words).isNotNull();
+							if (p != 1) {
+								assertThat(words.advance()).isTrue();
+								assertThat(words.wordIndex()).isZero();
+								assertThat(words.membership()).isEqualTo(Long.MIN_VALUE);
+								assertThat(words.firstRank()).isEqualTo(61);
+								assertThat(words.degree(61)).isEqualTo(p == 0 ? 2 : 3);
+							}
+							assertThat(words.advance()).isTrue();
+							assertThat(words.wordIndex()).isOne();
+							assertThat(words.membership()).isOne();
+							long rank = p == 1 ? 61 : 62;
+							assertThat(words.firstRank()).isEqualTo(rank);
+							assertThat(words.degree(rank)).isEqualTo(p == 0 ? 3 : p == 1 ? 2 : 4);
+							assertThat(words.advance()).isFalse();
+						}
+					}
+				}
+			}
+		}
+	}
+
+	private static void feedWordBoundary(ImmutablePagedQuadCsfIndex.Builder builder) {
+		int[][] degrees = { { 4, 2, 3, 1 }, { 1, 0, 2, 3 }, { 2, 3, 4, 3 } };
+		for (int p = 0; p < 3; p++) {
+			for (int slot = 2; slot < 1200; slot++) {
+				int count = slot >= 62 && slot < 66 ? degrees[p][slot - 62] : 1 + slot % 3;
+				if (count > 0) {
+					builder.beginRow(p, 0, key(slot >>> 1) + (slot & 1) * 4L);
+					for (int c = 0; c < count; c++) {
+						builder.pair(key(1), key(c + 10));
+					}
+					builder.endRow();
+				}
+			}
+		}
 	}
 
 	@Test
@@ -561,6 +669,7 @@ class CsfRootDomainTest {
 				try (var index = builder.finishIndex(); var lookup = new ImmutablePagedQuadCsfIndex.LookupCursor()) {
 					assertThat(index.rootDomain(0, 0)).isNotNull();
 					assertThat(index.rootDomain(1, 0)).isNull();
+					assertThat(index.keyDomain(1, 0).openRootWordCursor(key(2048), key(2049), null)).isNull();
 					for (int p = 0; p < 2; p++) {
 						var pages = index.keyDomain(p, 0).pageCursor();
 						while (pages.advance()) {

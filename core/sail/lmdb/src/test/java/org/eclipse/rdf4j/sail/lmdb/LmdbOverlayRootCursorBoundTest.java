@@ -133,6 +133,7 @@ class LmdbOverlayRootCursorBoundTest {
 								base.bindPredicate(PREDICATE), PLANE,
 								new LmdbAdjacencyArenaCatalog[] { base.arenaCatalog(), catalog },
 								base.contextCatalog(), Runnable::run)) {
+					assertThat(adjacency.openRootWordCursor(0, -1L, null)).isNull();
 					assertThat(adjacency.keyCount()).isEqualTo(expected.size());
 					List<Long> model = new ArrayList<>(expected.keySet());
 					if (verifyPages) {
@@ -294,6 +295,58 @@ class LmdbOverlayRootCursorBoundTest {
 			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void clippedRootWordsPreserveIndependentRanksAndResourceTags() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		for (int start : new int[] { 4000, 4103 }) {
+			var expected = new ArrayList<Long>();
+			for (int i = start; i < 6400; i++) {
+				if (i % 7 != 0) {
+					expected.add(uri(i));
+				}
+				if (start == 4103 && i % 3 == 0) {
+					expected.add(uri(i) + 4);
+				}
+			}
+			long[] roots = expected.stream().mapToLong(Long::longValue).toArray();
+			try (var base = LmdbPagedCsfBaseBuilder.build(new Scanner(roots), LmdbAdjacencyCoverage.full(), account,
+					1L << 20, 1L << 17)) {
+				var state = new LmdbAdjacencyPublishedState(1L, base, null, null, 1L, Long.MAX_VALUE,
+						AdjacencyServingState.ROW_EXACT, 1L, LmdbAdjacencyPlaneStatistics.empty());
+				long ordinal = base.bindPredicate(PREDICATE);
+				assertThat(base.keyDomain(ordinal, PLANE).directRankIdentity()).isNotNull();
+				long lower = uri(4110) + 1;
+				long upper = uri(6222) + 4;
+				try (var view = LmdbAdjacencyReadView.exact(1L, state, null);
+						var adjacency = new LmdbDirectNativeAdjacency(view, PREDICATE, ordinal, PLANE,
+								new LmdbAdjacencyArenaCatalog[] { base.arenaCatalog() }, base.contextCatalog(),
+								Runnable::run);
+						var words = adjacency.openRootWordCursor(lower, upper, null)) {
+					assertThat(words).isNotNull();
+					int rank = 0;
+					while (roots[rank] < lower) {
+						rank++;
+					}
+					long last = -1;
+					while (words.advance()) {
+						assertThat(words.wordIndex()).isGreaterThan(last);
+						last = words.wordIndex();
+						assertThat(words.firstRank()).isEqualTo(rank);
+						assertThat(words.membership()).isNotZero();
+						for (long bits = words.membership(); bits != 0; bits &= bits - 1) {
+							int bit = Long.numberOfTrailingZeros(bits);
+							long id = uri((last << 5) + (bit >>> 1)) + 4 * (bit & 1);
+							assertThat(id).isEqualTo(roots[rank]).isLessThan(upper);
+							assertThat(words.degree(rank++)).isOne();
+						}
+					}
+					assertThat(roots[rank]).isGreaterThanOrEqualTo(upper);
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
 	}
 
 	@Test

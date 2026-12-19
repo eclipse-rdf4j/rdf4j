@@ -307,6 +307,14 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 				return;
 			}
 			assertThat(adjacency).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+			try (var words = adjacency.openRootWordCursor(FIRST_SUBJECT + 128, FIRST_SUBJECT + 384, null)) {
+				assertThat(words).isNotNull();
+				assertThat(words.advance()).isTrue();
+				assertThat(words.firstRank()).isOne();
+				assertThat(words.membership()).isEqualTo(0x14L);
+				assertThat(words.degree(1)).isOne();
+				assertThat(words.advance()).isFalse();
+			}
 			var cancelled = new IllegalStateException("cancel decoded scan");
 			try (var cursor = adjacency.openKeyRunCursor(0, 1, () -> {
 				throw cancelled;
