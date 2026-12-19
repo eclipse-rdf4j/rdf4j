@@ -16967,6 +16967,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					int predicatePosition = specification.indexOf('p');
 					int objectPosition = specification.indexOf('o');
 					int contextPosition = specification.indexOf('c');
+					// A stack frame lasts for the whole transaction. Reuse one key for any indexes being
+					// built in the background, and skip the staging work entirely for ordinary bulk loads.
+					List<TripleIndex> staging = index == tripleTermSpocIndex && termWriteIndexes != tripleTermIndexes
+							? termWriteIndexes.stream().filter(stage -> !tripleTermIndexes.contains(stage)).toList()
+							: List.of();
+					MDBVal stageKey = staging.isEmpty() ? null : MDBVal.malloc(stack);
+					ByteBuffer stageBytes = staging.isEmpty() ? null : stack.malloc(TripleIndex.MAX_KEY_LENGTH);
 					for (int row = 0; row < count; row++) {
 						int offset = row * 4;
 						keyBuffer.clear();
@@ -16986,19 +16993,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						}
 						E(result);
 						observeAssignedId(batch[offset + contextPosition]);
-						if (index == tripleTermSpocIndex) {
-							MDBVal stageKey = MDBVal.calloc(stack);
-							ByteBuffer stageBytes = stack.malloc(TripleIndex.MAX_KEY_LENGTH);
-							for (TripleIndex stage : termWriteIndexes) {
-								if (!tripleTermIndexes.contains(stage)) {
-									stageBytes.clear();
-									stage.toKey(stageBytes, batch[offset + subjectPosition],
-											batch[offset + predicatePosition], batch[offset + objectPosition],
-											batch[offset + contextPosition]);
-									stageKey.mv_data(stageBytes.flip());
-									E(mdb_put(writeTxn, stage.getDB(true), stageKey, empty, 0));
-								}
-							}
+						for (int i = 0; i < staging.size(); i++) {
+							TripleIndex stage = staging.get(i);
+							stageBytes.clear();
+							stage.toKey(stageBytes, batch[offset + subjectPosition], batch[offset + predicatePosition],
+									batch[offset + objectPosition], batch[offset + contextPosition]);
+							stageKey.mv_data(stageBytes.flip());
+							E(mdb_put(writeTxn, stage.getDB(true), stageKey, empty, 0));
 						}
 						previousKeyLength = keyBuffer.remaining();
 						for (int i = 0; i < previousKeyLength; i++) {

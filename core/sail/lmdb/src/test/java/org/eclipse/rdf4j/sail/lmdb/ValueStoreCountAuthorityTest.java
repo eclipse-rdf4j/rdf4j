@@ -773,8 +773,10 @@ class ValueStoreCountAuthorityTest {
 		}
 	}
 
-	@Test
-	void reconstructionValidatesDeepSharedTermGraphsWithoutARecursiveJavaStack() throws Exception {
+	@ParameterizedTest
+	@ValueSource(ints = { 512, 2050 })
+	void reconstructionValidatesDeepSharedTermGraphsWithoutARecursiveJavaStack(int transactionRecords)
+			throws Exception {
 		var vf = SimpleValueFactory.getInstance();
 		try (ClosingValueStore store = new ClosingValueStore(directory.resolve("values").toFile(),
 				new LmdbStoreConfig())) {
@@ -804,7 +806,7 @@ class ValueStoreCountAuthorityTest {
 						tuple[position] = logical["spoc".indexOf(spec.charAt(position))];
 					}
 					return true;
-				}, 512);
+				}, transactionRecords);
 			}
 			assertFalse(store.hasTrustedReferenceCounts());
 			store.reconstructReferenceCountsOffline();
