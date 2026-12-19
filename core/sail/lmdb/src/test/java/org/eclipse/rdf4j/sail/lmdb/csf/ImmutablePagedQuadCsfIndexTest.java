@@ -1369,6 +1369,37 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void payloadOnlyFoldRetainsProvenFlatPageLocator() {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		long key = id(1, 8192);
+		long value = id(1, 901);
+		var change = new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { false },
+				new long[][] { { value } }, new long[][] { { 0 } });
+		ImmutablePagedQuadCsfIndex folded;
+		try (var original = slicedDomains(1, 5000, budget)) {
+			assertThat(original.rootDomain(0, 0)).isNotNull();
+			long pinned = CsfAdaptiveMemory.claimedBytes();
+			folded = original.rewrite(1, change, budget).index();
+			try {
+				assertThat(folded.rootDomain(0, 0)).isSameAs(original.rootDomain(0, 0));
+				assertThat(CsfAdaptiveMemory.claimedBytes() - pinned)
+						.as("only the flat array of route references")
+						.isEqualTo(16 + 8L * ImmutablePagedQuadCsfIndex.PLANE_COUNT);
+				assertSinglePageRow(original, original.findLocalReference(0, 0, key), id(1, 500));
+			} catch (RuntimeException | Error failure) {
+				folded.close();
+				throw failure;
+			}
+		}
+		try (folded) {
+			assertSinglePageRow(folded, folded.findLocalReference(0, 0, key), value);
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
 	void repetitiveLargeDomainsUseLessThanOneLongPerWord() {
 		long before = CsfAdaptiveMemory.claimedBytes();
 		var budget = new TrackingBudget();
