@@ -458,6 +458,75 @@ class LmdbNativePackedMorselsTest {
 	}
 
 	@Test
+	void multiValuedSamplePreservesEveryClassAndMultiplicity() throws Exception {
+		addClassKinds();
+		String query = "SELECT ?c (COUNT(?s) AS ?n) (SAMPLE(?l) AS ?label) WHERE { ?s ex:kind ?c "
+				+ "OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c";
+		for (String strategy : new String[] { LmdbNativePackedFtree.AGGREGATE_SERIAL,
+				LmdbNativePackedFtree.AGGREGATE_PARALLEL, null }) {
+			var rows = evaluate(query, strategy, null);
+			assertEquals(6, rows.size(), strategy);
+			var byClass = rows.stream().collect(Collectors.toMap(r -> r.getValue("c").stringValue(), r -> r));
+			for (int i = 0; i < 6; i++) {
+				var result = byClass.get(EX + "k" + i);
+				assertNotNull(result, strategy);
+				assertEquals(i == 1 ? 44 : i == 0 ? 22 : 21, ((Literal) result.getValue("n")).intValue(), strategy);
+				if (i >= 4) {
+					assertFalse(result.hasBinding("label"), strategy);
+				} else {
+					String label = result.getValue("label").stringValue();
+					assertTrue(label.equals("label" + i) || i == 1 && label.equals("other"), strategy);
+				}
+			}
+		}
+		try (var connection = repository.getConnection()) {
+			var automatic = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
+			String plan = automatic.explain(Explanation.Level.Telemetry).toString();
+			assertTrue(plan.contains("nativeDecision.GROUP.0=winner=nestedLoop; mode=normal")
+					|| plan.contains("nativeDecision.GROUP.0=winner=packedFtreeAggregate("), plan);
+			assertTrue(plan.contains("packedFtreeAggregate(serial)=OPEN:1|INDEX_SEEK:6|SCANNED_ROW:6|"), plan);
+			assertTrue(plan.contains("where: packedBoundRun"), plan);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "join", "optional" })
+	void outerFilterPricesBorrowedRightValues(String kind) {
+		var stats = new LmdbNativeFanOutFactsTest.StatsSource(1_000_000L)
+				.predicate(1L, 1D, 1_000_000L)
+				.predicateByObject(1L, 200_000D, 5L)
+				.predicate(2L, 20D, 5L)
+				.adjacencyServed(true);
+		var left = LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 1_000_000D);
+		var right = LmdbNativeFactorizedQuoteTest.edge(1, 2L, 2, 100D);
+		SlotPlan input = "join".equals(kind) ? new JoinPlan(left, right)
+				: new LeftJoinPlan(left, right, null, false, null);
+		var row = LmdbNativeFactorizedQuoteTest.row(stats);
+		var specs = new AggregateSpec[] { AggregateSpec.star("n", new int[] { 0, 1, 2 }) };
+		try {
+			for (int slot : new int[] { 1, 2 }) {
+				long reads = 1L << slot;
+				var filtered = new FilterPlan(input, new NativeBooleanFilter() {
+					@Override
+					public boolean accept(RowState value) {
+						return true;
+					}
+
+					@Override
+					public long batchReadMask() {
+						return reads;
+					}
+				}, reads);
+				var quote = LmdbNativeFactorAlgebra.aggregateQuote(filtered, row, new int[0], specs).streaming();
+				assertEquals(slot == 1 ? 5D : 100D, quote.expected(LmdbNativeCostVector.Feature.INTERPRETED_ROW),
+						"five class keys, each lending twenty labels, filter slot " + slot);
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
 	void nullableLabelHistogramMatchesSerialParallelAndAutomatic() throws Exception {
 		addClassKinds();
 		String query = "SELECT ?c (COUNT(?s) AS ?n) (SAMPLE(?l) AS ?label) WHERE { ?s ex:kind ?c "
