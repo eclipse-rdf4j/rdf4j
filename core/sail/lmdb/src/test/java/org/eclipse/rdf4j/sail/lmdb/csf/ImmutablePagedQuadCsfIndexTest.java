@@ -2808,6 +2808,40 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = SHARD_TARGET_PAGES_PROPERTY, value = "2")
+	void pairedOverflowRefundsRefusedSplitAndRetriesWithinShard() {
+		long initial = CsfAdaptiveMemory.claimedBytes();
+		var budget = new RefusingBudget(2);
+		try (var source = spacedRows(1280)) {
+			assertThat(source.shardCount()).isOne();
+			long pinned = CsfAdaptiveMemory.claimedBytes();
+			var change = new Updates(new int[2], new long[] { id(1, 799), id(1, 801) }, new boolean[2],
+					new long[][] { { id(1, 900) }, { id(1, 900) } }, new long[2][1]);
+			assertThatThrownBy(() -> source.rewrite(1, change, budget))
+					.isInstanceOf(IllegalStateException.class)
+					.hasMessageContaining("test reservation refused");
+			assertThat(budget.liveBytes).hasValue(0);
+			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(pinned);
+			try (var edited = source.rewrite(1, change, budget).index()) {
+				var pages = edited.keyDomain(0, 0).pageCursor();
+				List<Integer> sizes = new ArrayList<>();
+				while (pages.advance()) {
+					sizes.add(pages.roots());
+				}
+				assertThat(sizes).containsExactly(513, 513, 256);
+				assertThat(edited.keyDomain(0, 0).keyAt(399)).isEqualTo(id(1, 799));
+				assertThat(edited.keyDomain(0, 0).keyAt(401)).isEqualTo(id(1, 801));
+				assertThat(source.keyDomain(0, 0).keyAt(399)).isEqualTo(id(1, 800));
+				assertThat(budget.liveBytes.get()).isPositive();
+			}
+			assertThat(budget.liveBytes).hasValue(0);
+			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(pinned);
+			assertSinglePageRow(source, source.findLocalReference(0, 0, id(1, 800)), id(1, 500));
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(initial);
+	}
+
+	@Test
 	void pairedInsertsKeepSplitLastRowComplete() {
 		var head = new ArrayList<Row>();
 		for (int i = 1; i <= 1024; i++) {
