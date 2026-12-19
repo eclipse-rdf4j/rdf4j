@@ -61,7 +61,12 @@ final class LmdbNativeAdjacencyOverlap {
 		return fanout >= 1 && fanout <= rows ? rows * fanout : Double.NaN;
 	}
 
-	static double exactPair(SlotPlan left, SlotPlan right, RowState row, long mask) {
+	// Expected work only. A finite sample cannot certify absence or bound the number of results.
+	static double expectedProduct(SlotPlan left, SlotPlan right, RowState row, long mask) {
+		double product = edgeProduct(left, right, row, mask);
+		if (Double.isFinite(product)) {
+			return product;
+		}
 		if (!(left instanceof PatternPlan a) || !(right instanceof PatternPlan b) || row == null || row.source == null
 				|| !eligible(a) || !eligible(b) || ((a.producedMask() | b.producedMask()) & mask) != 0L) {
 			return Double.NaN;
@@ -76,7 +81,8 @@ final class LmdbNativeAdjacencyOverlap {
 		}
 		int key = Long.numberOfTrailingZeros(shared);
 		var first = metadata.degreeSynopsis(request(a, key));
-		if (first.isEmpty() || first.get().scope() != metadata.scope() || !row.source.hasCanonicalIds()) {
+		if (first.isEmpty() || first.get().scope() != metadata.scope()
+				|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 			return Double.NaN;
 		}
 		var second = metadata.degreeSynopsis(request(b, key));
@@ -84,7 +90,19 @@ final class LmdbNativeAdjacencyOverlap {
 			return Double.NaN;
 		}
 		var result = estimate(List.of(first.get(), second.get()), null);
-		return result != null && result.exact() ? result.expectedRows().orElseThrow() : Double.NaN;
+		if (result == null || result.expectedRows().isEmpty()) {
+			return Double.NaN;
+		}
+		double expected = result.expectedRows().getAsDouble();
+		if (result.exact()) {
+			return expected;
+		}
+		// Require independent sampled support beyond the heavy terms and relative standard error at most 1/8.
+		// Neither a handful of intersections nor a single dominant sampled weight should reorder a join.
+		return result.sampledMatches() >= 32 && expected > 0D
+				&& Math.sqrt(result.variance().orElse(Double.POSITIVE_INFINITY)) <= expected / 8D
+						? expected
+						: Double.NaN;
 	}
 
 	private static boolean eligible(PatternPlan pattern) {
@@ -126,21 +144,17 @@ final class LmdbNativeAdjacencyOverlap {
 			return new Estimate(0D, OptionalDouble.of(0D), 0D, OptionalDouble.of(0D), 0, true);
 		}
 		double exact = 0D;
-		boolean exactHeavy = probability < 1D;
-		if (exactHeavy) {
+		if (probability < 1D) {
 			for (long key : heavy) {
 				double weight = resolveHeavy(inputs, key, resolve);
 				if (Double.isNaN(weight)) {
-					exactHeavy = false;
-					break;
+					// An unresolved heavy counterpart invalidates the light-key variance estimate.
+					return new Estimate(0D, OptionalDouble.empty(), upper, OptionalDouble.empty(), 0, false);
 				}
 				exact = add(exact, weight);
 			}
-		}
-		if (!exactHeavy) {
-			// A pure probability sample still covers heavy entries we could not resolve independently.
+		} else {
 			heavy.clear();
-			exact = 0D;
 		}
 		double sum = 0D;
 		double variance = 0D;

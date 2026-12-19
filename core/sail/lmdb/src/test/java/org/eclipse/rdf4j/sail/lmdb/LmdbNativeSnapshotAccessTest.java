@@ -340,6 +340,20 @@ class LmdbNativeSnapshotAccessTest {
 				assertThat(c.sample()).containsExactlyInAnyOrderElementsOf(expectedOpposed);
 				assertThat(omitted).isNotNull();
 				var request = outgoing(owner, sparse);
+				String stats = "rdf4j.lmdb.directAdjacency.plannerStats.enabled";
+				String previousStats = System.setProperty(stats, "false");
+				try {
+					assertThat(metadata.degreeSynopsis(request)).isEmpty();
+					assertThat(metadata.statistics(request).rows()).hasValue(512);
+				} finally {
+					restoreProperty(stats, previousStats);
+				}
+				for (int field : new int[] { 0, 2, 3 }) {
+					long[] ids = { -1, request.predicate(), -1, -1 };
+					ids[field] = -2;
+					assertThat(metadata.degreeSynopsis(new StorageRequest(ids[0], ids[1], ids[2], ids[3], true,
+							GraphScope.QUADS, null, null))).isEmpty();
+				}
 				var original = metadata.degreeSynopsis(request).orElseThrow();
 				long bridge = owner.idOf(omitted);
 				try (var connection = repository.getConnection()) {

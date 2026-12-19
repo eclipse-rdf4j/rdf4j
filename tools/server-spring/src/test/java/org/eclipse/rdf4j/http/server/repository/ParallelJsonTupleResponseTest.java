@@ -405,8 +405,35 @@ class ParallelJsonTupleResponseTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "0", "2" })
+	void rendersRepeatedDetachedTermsAcrossHttpBatchBoundaries(String workers) throws Exception {
+		String previous = System.setProperty(WORKERS, workers);
+		try {
+			var rows = new DetachedRows(0);
+			var expected = new ByteArrayOutputStream();
+			var scalar = new SPARQLResultsJSONWriter(expected);
+			scalar.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			QueryResults.report(new IteratingTupleQueryResult(rows.getBindingNames(), new DetachedRows(0).iterator()),
+					scalar);
+			var response = new MockHttpServletResponse();
+			TupleQueryResultView.getInstance()
+					.render(Map.of(QueryResultView.FACTORY_KEY, new SPARQLResultsJSONWriterFactory(),
+							QueryResultView.QUERY_RESULT_KEY, rows), new MockHttpServletRequest(), response);
+			assertThat(response.getStatus()).isEqualTo(200);
+			assertThat(response.getContentAsByteArray()).isEqualTo(expected.toByteArray());
+			assertThat(rows.transferred).isGreaterThan(3_900);
+			assertThat(rows.oversizedTransferred).isTrue();
+			assertThat(rows.isClosed()).isTrue();
+		} finally {
+			restoreWorkers(previous);
+		}
+	}
+
 	private static final class DetachedRows extends IteratingTupleQueryResult implements WriterBindingSet.Source {
 		private static final String[] NAMES = { "label", "id" };
+		private final Term sharedLabel = new Term(Value.Type.Literal, "same\"\n雪".getBytes(StandardCharsets.UTF_8));
+		private final Term sharedId = new Term(Value.Type.IRI, "urn:shared".getBytes(StandardCharsets.UTF_8));
 		private final int prefix;
 		private int position;
 		private int transferred;
@@ -449,6 +476,9 @@ class ParallelJsonTupleResponseTest {
 		}
 
 		private Term[] terms(int ordinal) {
+			if (ordinal % 3 == 0 && ordinal != prefix + 1_141) {
+				return new Term[] { sharedLabel, sharedId };
+			}
 			String label = ordinal == prefix + 1_141 ? "x".repeat(190_000) : "naïve\"\n" + ordinal;
 			return new Term[] { new Term(Value.Type.Literal, label.getBytes(StandardCharsets.UTF_8)),
 					new Term(Value.Type.IRI, ("urn:id:" + ordinal).getBytes(StandardCharsets.UTF_8)) };

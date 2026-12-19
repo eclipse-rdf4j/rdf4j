@@ -13,17 +13,20 @@ package org.eclipse.rdf4j.query.resultio.sparqljson;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.StringWriter;
+import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
@@ -33,6 +36,8 @@ import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.query.resultio.BasicQueryWriterSettings;
 import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
 import org.junit.jupiter.api.Test;
+
+import com.sun.management.ThreadMXBean;
 
 import tools.jackson.core.JsonGenerator;
 import tools.jackson.core.SerializableString;
@@ -76,6 +81,171 @@ class JsonWriterBatchTest {
 		writer.endQueryResult();
 		reference.endQueryResult();
 		assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+	}
+
+	@Test
+	void asciiIdentifierBatchesAvoidPerTermAllocation() {
+		var bean = ManagementFactory.getThreadMXBean();
+		assumeTrue(bean instanceof ThreadMXBean);
+		var allocations = (ThreadMXBean) bean;
+		assumeTrue(allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled());
+		String[] names = { "s", "o" };
+		var unique = new WriterBindingSet.Batch();
+		var triples = new WriterBindingSet.Batch();
+		var one = Rows.term(Value.Type.IRI, "urn:class:one");
+		var two = Rows.term(Value.Type.IRI, "urn:class:two");
+		Term subject = null;
+		for (int i = 0; i < 127; i++) {
+			var id = Rows.term(Value.Type.IRI, "urn:subject:" + i);
+			if (i % 3 == 0) {
+				subject = id;
+			}
+			unique.add(names, new Term[] { id, one }, 2);
+			triples.add(names, new Term[] { subject, i % 2 == 0 ? one : two }, 2);
+		}
+		var writer = compact(OutputStream.nullOutputStream());
+		writer.startQueryResult(List.of(names));
+		for (var batch : List.of(unique, triples)) {
+			for (int i = 0; i < 32; i++) {
+				writer.handleBatch(batch);
+			}
+			long before = allocations.getCurrentThreadAllocatedBytes();
+			for (int i = 0; i < 32; i++) {
+				writer.handleBatch(batch);
+			}
+			long bytes = allocations.getCurrentThreadAllocatedBytes() - before;
+			// Allow fixed per-batch scratch and buffer boundaries, but no growing identity map or per-pair writers.
+			assertThat(bytes / 32).as(batch == unique ? "singleton subjects" : "tripled subjects").isLessThan(2048L);
+		}
+		writer.endQueryResult();
+	}
+
+	@Test
+	void promotesOnlyAdmittedAsciiReferencesAndClearsTheTableAfterEachBatch() {
+		var actual = new ByteArrayOutputStream();
+		var writer = compact(actual);
+		String[] names = { "s", "o" };
+		var header = List.of(names);
+		writer.startQueryResult(header);
+		var expected = new ByteArrayOutputStream();
+		var reference = compact(expected);
+		reference.startQueryResult(header);
+		var tokens = new ArrayList<SerializableString>();
+		var generator = writer.jg;
+		writer.jg = new JsonGeneratorDelegate(generator) {
+			@Override
+			public JsonGenerator writeRawValue(SerializableString token) {
+				tokens.add(token);
+				return generator.writeRawValue(token);
+			}
+		};
+		Term[] terms = new Term[129];
+		for (int i = 0; i < terms.length; i++) {
+			terms[i] = Rows.term(i % 2 == 0 ? Value.Type.IRI : Value.Type.BNode,
+					i % 2 == 0 ? "urn:Id-" + i : "node-" + i);
+		}
+		var batch = new WriterBindingSet.Batch();
+		for (int pass = 0; pass < 5; pass++) {
+			for (var term : terms) {
+				Term[] row = new Term[2];
+				row[pass % 2] = term;
+				batch.add(names, row, 1);
+				var scalar = new MapBindingSet();
+				scalar.addBinding(names[pass % 2], term.toValue());
+				reference.handleSolution(scalar);
+			}
+		}
+		writer.handleBatch(batch);
+		assertThat(tokens).hasSize(5 * 129);
+		var inline = tokens.get(0);
+		for (int i = 0; i < 129; i++) {
+			assertThat(tokens.get(i)).isSameAs(inline);
+			assertThat(tokens.get(129 + i)).isSameAs(inline);
+			assertThat(tokens.get(258 + i)).isSameAs(inline);
+			var promoted = tokens.get(387 + i);
+			if (i < 128) {
+				assertThat(promoted).isNotSameAs(inline);
+			} else {
+				assertThat(promoted).isSameAs(inline);
+			}
+			assertThat(tokens.get(516 + i)).isSameAs(promoted);
+		}
+		assertThat(tokens.subList(387, 515)).doesNotHaveDuplicates();
+		tokens.clear();
+		writer.handleBatch(batch, 0, 129);
+		assertThat(tokens).hasSize(129).allSatisfy(token -> assertThat(token).isSameAs(inline));
+		writer.endQueryResult();
+		for (var term : terms) {
+			var scalar = new MapBindingSet();
+			scalar.addBinding(names[0], term.toValue());
+			reference.handleSolution(scalar);
+		}
+		reference.endQueryResult();
+		assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+
+		var worker = new CompactJsonBatch(header, batch.size(), 1 << 20);
+		assertThat(worker.add(batch, 0)).isEqualTo(batch.size());
+		var fragments = new ByteArrayOutputStream();
+		worker.writeTo(fragments, true);
+		var document = actual.toString(StandardCharsets.UTF_8);
+		String bindings = "\"bindings\":[";
+		assertThat(document.substring(document.indexOf(bindings) + bindings.length()))
+				.startsWith(fragments.toString(StandardCharsets.UTF_8).substring(1));
+	}
+
+	@Test
+	void usesOnlyTheRemainingTokenBytesAndClearsOnFailure() {
+		var identifiers = new CompactJsonIdentifiers();
+		var tokens = new ArrayList<SerializableString>();
+		var failure = new QueryInterruptedException();
+		try (var output = AbstractSPARQLJSONWriter.createFragmentGenerator(OutputStream.nullOutputStream())) {
+			var generator = new JsonGeneratorDelegate(output) {
+				boolean interrupt;
+
+				@Override
+				public JsonGenerator writeRawValue(SerializableString token) {
+					tokens.add(token);
+					if (interrupt) {
+						throw failure;
+					}
+					return output.writeRawValue(token);
+				}
+			};
+			var last = Rows.term(Value.Type.IRI, "urn:" + "z".repeat(245));
+			try (var terms = identifiers.acquireTerms(true)) {
+				// The first thirty tokens use 30 * (512 + 25) bytes. One 249-byte IRI fits exactly.
+				for (int i = 0; i < 31; i++) {
+					var term = i == 30 ? last : Rows.term(Value.Type.IRI, "urn:" + i + "x".repeat(i < 10 ? 507 : 506));
+					tokens.clear();
+					for (int copy = 0; copy < 5; copy++) {
+						terms.write(generator, term);
+					}
+					// Long identifiers use Jackson on the first write, inline on the next two, then one token.
+					assertThat(tokens).hasSize(4);
+					assertThat(tokens.get(2)).isNotSameAs(tokens.get(0));
+					assertThat(tokens.get(3)).isSameAs(tokens.get(2));
+				}
+				tokens.clear();
+				var extra = Rows.term(Value.Type.BNode, "extra");
+				for (int copy = 0; copy < 5; copy++) {
+					terms.write(generator, extra);
+				}
+				assertThat(tokens).hasSize(5).allSatisfy(token -> assertThat(token).isSameAs(tokens.get(0)));
+			}
+			try (var terms = identifiers.acquireTerms(true)) {
+				for (int copy = 0; copy < 3; copy++) {
+					terms.write(generator, last);
+				}
+				generator.interrupt = true;
+				assertThatThrownBy(() -> terms.write(generator, last)).isSameAs(failure);
+			}
+			tokens.clear();
+			generator.interrupt = false;
+			try (var terms = identifiers.acquireTerms(true)) {
+				terms.write(generator, last);
+			}
+			assertThat(tokens).isEmpty();
+		}
 	}
 
 	@Test
@@ -136,6 +306,48 @@ class JsonWriterBatchTest {
 					.isEqualTo("," + document.substring(document.indexOf(bindings) + bindings.length(),
 							document.lastIndexOf(']')));
 		}
+	}
+
+	@Test
+	void reusedEncodersRespectTheCurrentPlainStringSettingAcrossPartialDrains() {
+		var literal = Rows.term(Value.Type.Literal, "a\"\\\n雪");
+		var id = Rows.term(Value.Type.IRI, "urn:shared");
+		var batch = new WriterBindingSet.Batch();
+		var scalar = new MapBindingSet();
+		scalar.addBinding(COLUMNS[0], id.toValue());
+		scalar.addBinding(COLUMNS[1], literal.toValue());
+		for (int i = 0; i < 15; i++) {
+			batch.add(COLUMNS, new Term[] { id, literal, null }, 2);
+		}
+
+		var actual = new ByteArrayOutputStream();
+		var expected = new ByteArrayOutputStream();
+		var fragments = new ByteArrayOutputStream();
+		var serial = compact(actual);
+		var reference = compact(expected);
+		serial.startQueryResult(HEADER);
+		reference.startQueryResult(HEADER);
+		var worker = new CompactJsonBatch(HEADER, 5, 1 << 16);
+		for (int start = 0; start < batch.size(); start += 5) {
+			boolean plain = start != 5;
+			serial.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, plain);
+			reference.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, plain);
+			serial.handleBatch(batch, start, start + 5);
+			for (int i = 0; i < 5; i++) {
+				reference.handleSolution(scalar);
+			}
+			assertThat(worker.add(batch, start)).isEqualTo(start + 5);
+			worker.writeTo(fragments, plain);
+			worker.reset();
+		}
+		serial.endQueryResult();
+		reference.endQueryResult();
+		assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+		String document = expected.toString(StandardCharsets.UTF_8);
+		assertThat(document.split("\"datatype\"", -1)).hasSize(6);
+		String rows = document.substring(document.indexOf("\"bindings\":[") + "\"bindings\":[".length(),
+				document.lastIndexOf(']'));
+		assertThat(fragments.toString(StandardCharsets.UTF_8)).isEqualTo("," + rows);
 	}
 
 	@Test

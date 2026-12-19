@@ -14,20 +14,24 @@ package org.eclipse.rdf4j.query.resultio.sparqljson;
 import java.io.ByteArrayOutputStream;
 import java.util.IdentityHashMap;
 
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet.Term;
 
 import tools.jackson.core.JsonGenerator;
 
 /** One detached batch and one set of writer settings. Column names stay with the live generator. */
-final class CompactJsonTerms {
+final class CompactJsonTerms implements AutoCloseable {
 	private static final int MAX_TERMS = 128;
 	private static final int MAX_LEXICAL_BYTES = 512;
+	private static final int MAX_ENCODED_BYTES = 16 * 1024;
 	private static final Encoded SEEN = new Encoded(new byte[0]);
+	private static final Encoded ASCII_TWICE = new Encoded(new byte[0]);
+	private static final Encoded ASCII_THREE = new Encoded(new byte[0]);
 
 	private final IdentityHashMap<Term, Encoded> terms = new IdentityHashMap<>();
 	private final CompactJsonIdentifiers identifiers;
-	private final boolean plainStrings;
-	private int remaining = 16 * 1024;
+	final boolean plainStrings;
+	private int remaining = MAX_ENCODED_BYTES;
 
 	CompactJsonTerms(CompactJsonIdentifiers identifiers, boolean plainStrings) {
 		this.identifiers = identifiers;
@@ -41,15 +45,35 @@ final class CompactJsonTerms {
 			if (terms.size() < MAX_TERMS && term.lexical().length <= MAX_LEXICAL_BYTES) {
 				terms.put(term, SEEN);
 			}
-		} else if (token == SEEN) {
-			// Allow for the complete object envelope and six bytes per escaped control character.
-			if (128 + 6 * term.lexical().length <= remaining) {
+		} else if (token == SEEN || token == ASCII_TWICE || token == ASCII_THREE) {
+			byte[] lexical = term.lexical();
+			boolean blank = term.type() == Value.Type.BNode;
+			if (token != SEEN || (blank || term.type() == Value.Type.IRI)
+					&& CompactJsonIdentifiers.isUnescapedAscii(lexical)) {
+				// Short runs of two or three identifiers are common in type exports. Reuse validation immediately,
+				// but only copy an immutable token when the run has enough uses to repay that allocation.
+				byte[] encoded = token == ASCII_THREE
+						? CompactJsonIdentifiers.encodeValidatedAscii(lexical, blank, remaining)
+						: null;
+				if (encoded != null) {
+					token = new Encoded(encoded);
+				} else {
+					if (token != ASCII_THREE) {
+						terms.put(term, token == SEEN ? ASCII_TWICE : ASCII_THREE);
+					}
+					identifiers.writeValidatedAscii(generator, lexical, blank);
+					return;
+				}
+			} else if (128 + 6 * lexical.length <= remaining) {
+				// Allow for the complete object envelope and six bytes per escaped control character.
 				var output = new ByteArrayOutputStream();
 				try (var fragment = AbstractSPARQLJSONWriter.createFragmentGenerator(output)) {
 					AbstractSPARQLJSONWriter.writeUtf8Value(fragment, identifiers, term, plainStrings);
 				}
 				token = new Encoded(output.toByteArray());
-				remaining -= output.size();
+			}
+			if (token != SEEN) {
+				remaining -= token.bytes.length;
 				terms.put(term, token);
 			}
 		}
@@ -58,6 +82,14 @@ final class CompactJsonTerms {
 		} else {
 			generator.writeRawValue(token);
 		}
+	}
+
+	@Override
+	public void close() {
+		// Only the table storage survives. Even a failed write must release every borrowed term and encoded value.
+		terms.clear();
+		remaining = MAX_ENCODED_BYTES;
+		identifiers.releaseTerms(this);
 	}
 
 	private static final class Encoded extends CompactJsonIdentifiers.RawValue {
