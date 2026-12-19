@@ -2192,7 +2192,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		});
 	}
 
-	// Limit the early proof to two-branch counts. Complex and wide plans go directly to normal costing.
+	// Limit the early proof to sparse diagonals and two-branch counts.
 	private BigInteger trySparseCount(RowState row) throws IOException {
 		if (forcedExecutionStrategy != null || havingCondition != null || groupSlots.length != 0
 				|| aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT || aggregates[0].distinct
@@ -2207,6 +2207,9 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			return null;
 		}
 		var plan = LmdbNativeStructuralPlan.tryCreate(arg, groupSlots, aggregates, row);
+		if (plan != null && plan.leaves().size() == 1) {
+			return LmdbSparseDiagonalCount.tryCount(plan, row);
+		}
 		if (plan == null || plan.leaves().size() != 2) {
 			return null;
 		}
@@ -2222,7 +2225,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			if (sparse != null) {
 				String route = LmdbNativeStructuralCount.SERIAL;
 				LmdbNativeDispatchLoop.logDirect(explainTarget, decisionPoint(), route,
-						"Count independent branches from sparse degrees");
+						"Count matches from sparse adjacency keys");
 				return structuralResult(sparse, row, metrics, route);
 			}
 			if (rankedOutput != null && forcedExecutionStrategy == null && havingCondition == null

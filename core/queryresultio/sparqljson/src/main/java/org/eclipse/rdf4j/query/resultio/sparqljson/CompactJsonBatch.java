@@ -259,6 +259,7 @@ public final class CompactJsonBatch {
 		if (identifiers == null) {
 			identifiers = new CompactJsonIdentifiers();
 		}
+		var terms = utf8 == null ? null : new CompactJsonTerms(identifiers, plainStrings);
 		int field = 0;
 		try (var generator = AbstractSPARQLJSONWriter.createFragmentGenerator(output)) {
 			generator.writeRaw(',');
@@ -272,8 +273,8 @@ public final class CompactJsonBatch {
 					String qualifier = qualifiers == null ? null : qualifiers[field];
 					int column = code >>> 3;
 					generator.writeName(columns.get(column).token());
-					if (utf8 != null && utf8[field] != null) {
-						AbstractSPARQLJSONWriter.writeUtf8Value(generator, identifiers, utf8[field], plainStrings);
+					if (terms != null && utf8[field] != null) {
+						terms.write(generator, utf8[field]);
 					} else {
 						AbstractSPARQLJSONWriter.writeBatchValue(generator, identifiers, column, code & 7,
 								lexicals[field], qualifier, plainStrings);

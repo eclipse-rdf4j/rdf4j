@@ -15,7 +15,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.io.IOException;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -26,6 +30,8 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -39,6 +45,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import jdk.jfr.Recording;
+import jdk.jfr.consumer.RecordingFile;
 
 /** Small committed updates must recover root-count metadata without an explicit maintenance request. */
 @Isolated("Measures process-wide adjacency prefix counters and configures maintenance mode")
@@ -147,39 +156,12 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 				assertThat(ids).containsExactly(aId, aId);
 				assertThat(old.lexicalLengthSum(old.bindPredicate(labelId), in, 1, -1)).isEqualTo(25);
 				var triples = backing.getTripleStore();
-				var foldedBeforeBump = new AtomicLong(-1);
-				if (timing == FoldTiming.LAGGING_PREFIX) {
-					direct.eagerFoldingForTest(false);
-				} else if (timing == FoldTiming.BEFORE_REVISION_BUMP) {
-					// Hold the committer after log confirmation while the asynchronous applier folds the new head.
-					triples.setDirectAdjacencyCommitHooks((delta, revision) -> {
-						if (triples.getDataRevision() < revision && direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)
-								&& direct.awaitApplierIdleForTest(60, TimeUnit.SECONDS)) {
-							foldedBeforeBump.set(direct.publishedStateForTest().base().baseRevision());
-						}
-					}, direct.newCommitDelta());
-				}
+				var foldedBeforeBump = prepareFold(timing, direct, triples);
 				writer.begin();
 				writer.remove(a, RDF.TYPE, PERSON);
 				writer.add(z, RDF.TYPE, MACHINE);
 				writer.commit();
-				long committedRevision = triples.getDataRevision();
-				if (timing == FoldTiming.BEFORE_REVISION_BUMP) {
-					assertThat(foldedBeforeBump.get()).isEqualTo(committedRevision);
-				}
-				LmdbInMemoryAdjacencyIndex next;
-				if (timing == FoldTiming.LAGGING_PREFIX) {
-					writer.add(a, RDF.TYPE, FRESH);
-					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
-					assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
-					direct.consolidatePrefixNowForTest(1);
-					var current = direct.publishedStateForTest();
-					next = current.base();
-					assertThat(next.baseRevision()).isEqualTo(committedRevision);
-					assertThat(current.overlays().generationCount()).isOne();
-				} else {
-					next = awaitAutomaticFold(direct, committedRevision);
-				}
+				var next = finishFold(timing, direct, triples, foldedBeforeBump, writer);
 				assertThat(next).isNotSameAs(old);
 				var work = direct.snapshotMetrics().foldWork;
 				assertThat(work.sharedPages()).isPositive();
@@ -197,6 +179,176 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 				assertThat(ids).containsExactly(aId, aId);
 			}
 		}
+	}
+
+	private static AtomicLong prepareFold(FoldTiming timing, LmdbDirectAdjacencyStore direct, TripleStore triples) {
+		var foldedBeforeBump = new AtomicLong(-1);
+		if (timing == FoldTiming.LAGGING_PREFIX) {
+			direct.eagerFoldingForTest(false);
+		} else if (timing == FoldTiming.BEFORE_REVISION_BUMP) {
+			// Hold the committer after log confirmation while the asynchronous applier folds the new head.
+			triples.setDirectAdjacencyCommitHooks((delta, revision) -> {
+				if (triples.getDataRevision() < revision && direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)
+						&& direct.awaitApplierIdleForTest(60, TimeUnit.SECONDS)) {
+					foldedBeforeBump.set(direct.publishedStateForTest().base().baseRevision());
+				}
+			}, direct.newCommitDelta());
+		}
+		return foldedBeforeBump;
+	}
+
+	private static LmdbInMemoryAdjacencyIndex finishFold(FoldTiming timing, LmdbDirectAdjacencyStore direct,
+			TripleStore triples, AtomicLong foldedBeforeBump, RepositoryConnection writer) {
+		long committedRevision = triples.getDataRevision();
+		if (timing == FoldTiming.BEFORE_REVISION_BUMP) {
+			assertThat(foldedBeforeBump.get()).isEqualTo(committedRevision);
+		}
+		LmdbInMemoryAdjacencyIndex next;
+		if (timing == FoldTiming.LAGGING_PREFIX) {
+			writer.add(iri("a"), RDF.TYPE, FRESH);
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
+			direct.consolidatePrefixNowForTest(1);
+			var current = direct.publishedStateForTest();
+			next = current.base();
+			assertThat(next.baseRevision()).isEqualTo(committedRevision);
+			assertThat(current.overlays().generationCount()).isOne();
+		} else {
+			next = awaitAutomaticFold(direct, committedRevision);
+		}
+		return next;
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void foldedLiteralReplacementPreservesSnapshotsAndUsesVisibleLengths(boolean lagging) throws Exception {
+		var timing = lagging ? FoldTiming.LAGGING_PREFIX : FoldTiming.BEFORE_REVISION_BUMP;
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, Boolean.toString(lagging));
+		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,psoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		repository = new SailRepository(store);
+		repository.init();
+		var backing = store.getBackingStore();
+		var direct = backing.directAdjacencyStore();
+		var triples = backing.getTripleStore();
+		var label = iri("label");
+		var winner = iri("winner");
+		var before = VF.createLiteral("a");
+		var after = VF.createLiteral("z🌲long");
+		try (var writer = repository.getConnection(); var reader = repository.getConnection()) {
+			writer.begin();
+			writer.add(iri("seed"), RDF.TYPE, PERSON);
+			for (int i = 0; i < 4096; i++) {
+				writer.add(iri("key-" + (i % 23)), label, VF.createLiteral("middle-" + i));
+			}
+			writer.add(iri("other"), label, VF.createLiteral("middle-0"));
+			writer.add(winner, label, before);
+			writer.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			reader.begin(IsolationLevels.SNAPSHOT);
+			var old = scanLabels(reader, label);
+			assertThat(old).hasSize(4098).contains(before);
+			try (var pinned = direct.acquire(triples.getDataRevision())) {
+				var folded = prepareFold(timing, direct, triples);
+				writer.begin();
+				writer.remove(winner, label, before);
+				writer.add(winner, label, after);
+				writer.commit();
+				var next = finishFold(timing, direct, triples, folded, writer);
+				writer.begin(IsolationLevels.SNAPSHOT);
+				var fresh = scanLabels(writer, label);
+				assertThat(fresh).hasSameSizeAs(old).contains(after).doesNotContain(before);
+				try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+					var source = (NativeLmdbQuerySource) dataset;
+					long predicate = source.idOf(label);
+					long ordinal = next.bindPredicate(predicate);
+					int in = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+					var domain = next.keyDomain(ordinal, in);
+					long pages = domain.pageCount();
+					long changed = domain.firstPageEndingAtOrAfter(source.idOf(after));
+					assertThat(changed).isBetween(0L, pages - 1);
+					assertThat(next.lexicalPageCount(ordinal, in, pages)).isPositive();
+					assertThat(next.lexicalLengthSum(ordinal, in, pages, changed) >= 0).isEqualTo(!lagging);
+					assertThat(next.lexicalLengthSum(ordinal, in, pages, -1)).isEqualTo(lagging ? -1 : length(fresh));
+					var original = pinned.state().base();
+					long oldOrdinal = original.bindPredicate(predicate);
+					long oldPages = original.keyDomain(oldOrdinal, in).pageCount();
+					assertThat(original.lexicalLengthSum(oldOrdinal, in, oldPages, -1)).isEqualTo(length(old));
+				}
+				assertLabels(writer, label, fresh, lagging ? "pages" : "metadata");
+				assertLabels(reader, label, old, "metadata");
+				if (lagging) {
+					writer.commit();
+					reader.commit();
+				} else {
+					reader.commit();
+					writer.commit();
+				}
+			}
+		}
+		repository.shutDown();
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	private static List<Literal> scanLabels(RepositoryConnection connection, IRI label) {
+		var labels = new ArrayList<Literal>();
+		try (var statements = connection.getStatements(null, null, null, false)) {
+			while (statements.hasNext()) {
+				var statement = statements.next();
+				if (statement.getPredicate().equals(label)) {
+					var value = (Literal) statement.getObject();
+					labels.add(VF.createLiteral(value.getLabel()));
+				}
+			}
+		}
+		return labels;
+	}
+
+	private static long length(List<Literal> labels) {
+		return labels.stream().map(Literal::getLabel).mapToLong(text -> text.codePointCount(0, text.length())).sum();
+	}
+
+	private void assertLabels(RepositoryConnection connection, IRI label, List<Literal> expected,
+			String route) throws IOException {
+		String pattern = "{ ?s <" + label + "> ?v }";
+		String query = "SELECT (SUM(STRLEN(?joined)) AS ?total) { { SELECT "
+				+ "(GROUP_CONCAT(?v; SEPARATOR=\"|\") AS ?joined) " + pattern + " GROUP BY ?s } }";
+		String event = "org.eclipse.rdf4j.lmdb.NativeExecutionPhase";
+		var trace = dataDir.toPath().resolve("folded-labels.jfr");
+		try (var recording = new Recording()) {
+			recording.enable(event).withThreshold(Duration.ZERO);
+			recording.start();
+			var totals = lexicalRows(connection, query);
+			assertThat(totals).hasSize(1);
+			// 23 regular keys, the duplicate label's other key and the changed winner each form one group.
+			long separators = expected.size() - 25L;
+			assertThat(((Literal) totals.getFirst().getValue("total")).longValue())
+					.isEqualTo(length(expected) + separators);
+			recording.stop();
+			recording.dump(trace);
+		}
+		assertThat(RecordingFile.readAllEvents(trace)
+				.stream()
+				.filter(e -> event.equals(e.getEventType().getName()) && "COMPLETED".equals(e.getString("outcome")))
+				.map(e -> e.getString("phase"))).contains("adjacency-group-length-weighted-" + route);
+		var extrema = lexicalRows(connection, "SELECT (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) " + pattern);
+		assertThat(extrema).hasSize(1);
+		var sorted = expected.stream().sorted(Comparator.comparing(Literal::getLabel)).toList();
+		assertThat(extrema.getFirst().getValue("lo")).isEqualTo(sorted.getFirst());
+		assertThat(extrema.getFirst().getValue("hi")).isEqualTo(sorted.getLast());
+		assertThat(lexicalRows(connection, "SELECT ?v " + pattern)).extracting(row -> row.getValue("v"))
+				.containsExactlyInAnyOrderElementsOf(expected);
+	}
+
+	private static List<BindingSet> lexicalRows(RepositoryConnection connection, String sparql) {
+		var query = (SailTupleQuery) connection.prepareTupleQuery(sparql);
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		return QueryResults.asList(query.evaluate());
 	}
 
 	@ParameterizedTest(name = "automatic fold restores type-count metadata with synchronousMaintenance={0}")

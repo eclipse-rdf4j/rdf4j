@@ -19,6 +19,7 @@ import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.List;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -155,6 +156,8 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 		try {
 			Bytes bytes = ((Utf8Writer) writer).raw();
 			boolean plain = xsdStringToPlainLiteral();
+			var repeated = repeatedTerms(batch, columns);
+			int remaining = 16 * 1024;
 			for (int r = 0; r < batch.size(); r++) {
 				if (Thread.currentThread().isInterrupted()) {
 					throw new QueryInterruptedException();
@@ -165,7 +168,18 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 					}
 					Term term = columns[i] < 0 ? null : batch.term(r, columns[i]);
 					if (term != null) {
-						bytes.term(term, plain);
+						byte[] encoded = repeated == null ? null : repeated.get(term);
+						if (encoded == null) {
+							bytes.term(term, plain);
+						} else if (encoded == REPEATED) {
+							byte[] saved = bytes.saveTerm(term, plain, remaining);
+							repeated.put(term, saved);
+							if (saved != null) {
+								remaining -= saved.length;
+							}
+						} else {
+							bytes.append(encoded, 0, encoded.length);
+						}
 					}
 				}
 				bytes.put('\n');
@@ -173,6 +187,38 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 		} catch (IOException e) {
 			throw new TupleQueryResultHandlerException(e);
 		}
+	}
+
+	private static final byte[] REPEATED = new byte[0];
+
+	// Inspect only detached references. Unique terms never allocate an encoding, and a wide projection
+	// cannot grow the table beyond the first 128 distinct terms.
+	private static IdentityHashMap<Term, byte[]> repeatedTerms(WriterBindingSet.Batch batch, int[] columns) {
+		if (batch.size() == 1 && columns.length < 2) {
+			return null;
+		}
+		var terms = new IdentityHashMap<Term, byte[]>();
+		boolean repeated = false;
+		for (int r = 0; r < batch.size(); r++) {
+			if (Thread.currentThread().isInterrupted()) {
+				throw new QueryInterruptedException();
+			}
+			for (int column : columns) {
+				Term term = column < 0 ? null : batch.term(r, column);
+				if (term == null) {
+					continue;
+				}
+				if (terms.containsKey(term)) {
+					terms.put(term, REPEATED);
+					repeated = true;
+				} else if (terms.size() == 128) {
+					return repeated ? terms : null;
+				} else {
+					terms.put(term, null);
+				}
+			}
+		}
+		return repeated ? terms : null;
 	}
 
 	// Drain the character encoder before switching to detached bytes, without flushing the HTTP response per batch.
@@ -227,8 +273,23 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 			}
 		}
 
-		void term(Term term, boolean plain) throws IOException {
+		byte[] saveTerm(Term term, boolean plain, int remaining) throws IOException {
 			byte[] text = term.lexical();
+			int start = count;
+			term(term, text, plain);
+			// Each byte may require an escape. Only copy when even that worst case cannot
+			// have crossed a buffer flush and the actual serialized bytes fit the batch budget.
+			long maximum = 2L * text.length + 2 + (plain ? 0 : STRING_TYPE.length);
+			return maximum <= buf.length - start && count - start <= remaining
+					? Arrays.copyOfRange(buf, start, count)
+					: null;
+		}
+
+		void term(Term term, boolean plain) throws IOException {
+			term(term, term.lexical(), plain);
+		}
+
+		private void term(Term term, byte[] text, boolean plain) throws IOException {
 			switch (term.type()) {
 			case IRI:
 				put('<');
