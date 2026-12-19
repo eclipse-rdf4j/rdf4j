@@ -730,7 +730,7 @@ final class LmdbNativeKernelEmitter {
 			emitFields(source);
 			emitBoundProjection(source);
 			if (usesRunCounts) {
-				source.append("    private final KernelRunCounts runCounts = new KernelRunCounts();\n");
+				source.append("    private KernelRunCounts runCounts;\n");
 			}
 			if (weightedPipeline != null) {
 				source.append(
@@ -1732,6 +1732,9 @@ final class LmdbNativeKernelEmitter {
 					.append("        if (this.context != null || aggregateMemory != null) close();\n")
 					.append("        closed = false;\n")
 					.append("        try {\n");
+			if (usesRunCounts) {
+				source.append("        runCounts = new KernelRunCounts();\n");
+			}
 			source.append("        this.context = context;\n");
 			source.append(
 					"        aggregateMemory = KernelRuntime.AggregateMemory.forLedger(context.groupMemoryLedger());\n")
@@ -2171,6 +2174,9 @@ final class LmdbNativeKernelEmitter {
 		private void emitClose(StringBuilder source) {
 			source.append("    public void close() {\n")
 					.append("        if (closed) return;\n        closed = true;\n");
+			if (usesRunCounts) {
+				source.append("        runCounts = null;\n");
+			}
 			for (int i = 0; i < pathSites.size(); i++) {
 				if (pathSites.get(i).weighted()) {
 					source.append("        pathCount").append(i).append(" = null;\n");
