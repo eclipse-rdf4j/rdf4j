@@ -296,6 +296,52 @@ class LmdbAdjacencyRunCodecTest {
 	}
 
 	@Test
+	void defaultGraphLeafAvoidsContextAndDirectoryScratch() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		var contexts = LmdbAdjacencyContextCatalog.base(newArena(1 << 20), new long[0]);
+		int edges = 256;
+		for (int pass = 0; pass < 2; pass++) {
+			long before = bean.getCurrentThreadAllocatedBytes();
+			long total = 0;
+			for (int i = 0; i < 128; i++) {
+				var encoder = LmdbAdjacencyRunCodec.preparingEncoder(contexts, edges);
+				for (int j = 0; j < edges; j++) {
+					encoder.accept(i + j + 1, 0);
+				}
+				total += encoder.finish().totalBytes;
+			}
+			long bytes = (bean.getCurrentThreadAllocatedBytes() - before) / 128;
+			assertThat(total).isPositive();
+			if (pass == 1) {
+				// Two full long arrays alone would take 4096 bytes, before encoding the payload.
+				assertThat(bytes).as("allocated bytes per default graph leaf").isLessThan(2L * edges * Long.BYTES);
+			}
+		}
+	}
+
+	@Test
+	void firstNamedGraphAfterDefaultOnlyChunksPreservesEarlierContexts() {
+		var arena = newArena(16 << 20);
+		var catalog = newCatalog(arena);
+		var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[] { 91 });
+		var encoder = new LmdbAdjacencyRunCodec.Encoder(contexts, arena);
+		int boundary = Math.toIntExact(LmdbAdjacencyRunCodec.BLOCK_FOR_MAX_EDGES + 1);
+		for (int i = 0; i < boundary; i++) {
+			encoder.accept(i + 1, 0);
+		}
+		encoder.accept(boundary, 91);
+		encoder.accept(boundary + 1, 0);
+		long handle = catalog.packHandle(0, encoder.finish().rootRef);
+		assertThat(LmdbAdjacencyRunCodec.edgeCount(catalog, handle)).isEqualTo(boundary + 2);
+		for (int i : new int[] { 0, boundary - 1, boundary, boundary + 1 }) {
+			assertThat(LmdbAdjacencyRunCodec.contextAt(catalog, contexts, handle, i)).isEqualTo(i == boundary ? 91 : 0);
+		}
+	}
+
+	@Test
 	void ordinaryPairCursorsAvoidBulkScratch() {
 		var platform = ManagementFactory.getThreadMXBean();
 		assumeTrue(platform instanceof ThreadMXBean);

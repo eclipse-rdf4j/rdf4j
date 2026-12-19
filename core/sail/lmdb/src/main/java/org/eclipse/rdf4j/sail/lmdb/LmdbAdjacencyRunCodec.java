@@ -816,11 +816,11 @@ final class LmdbAdjacencyRunCodec {
 		// chunked mode state
 		private boolean chunked;
 		private long chunkEdgeStart;
-		private long[] chunkFirstNeighbor = new long[16];
-		private long[] chunkFirstRawContext = new long[16];
-		private long[] chunkEdgeStarts = new long[16];
-		private long[] chunkEdgeCounts = new long[16];
-		private long[] chunkRefs = new long[16];
+		private long[] chunkFirstNeighbor;
+		private long[] chunkFirstRawContext;
+		private long[] chunkEdgeStarts;
+		private long[] chunkEdgeCounts;
+		private long[] chunkRefs;
 		private int chunkCount;
 
 		Encoder(ContextCatalog contexts, LmdbAdjacencyArena target) {
@@ -838,7 +838,6 @@ final class LmdbAdjacencyRunCodec {
 				PreparedRunBuilder preparedTarget, int expectedPairs) {
 			int capacity = Math.clamp(expectedPairs, 1, (int) BLOCK_FOR_MAX_EDGES);
 			neighbors = new long[capacity];
-			ordinals = new long[capacity];
 			this.contexts = contexts;
 			this.target = target;
 			this.partitionTarget = partitionTarget;
@@ -899,7 +898,11 @@ final class LmdbAdjacencyRunCodec {
 					throw new IllegalArgumentException(
 							"raw context has no catalog ordinal: " + Long.toUnsignedString(rawContext));
 				}
-				anyContext = true;
+				if (!anyContext) {
+					// Earlier pairs all have ordinal zero, including a pending full chunk.
+					ordinals = new long[neighbors.length];
+					anyContext = true;
+				}
 			}
 			if (!ValueIds.isOrderedInteger(neighbor)) {
 				allOrderedInteger = false;
@@ -925,27 +928,38 @@ final class LmdbAdjacencyRunCodec {
 			if (count == neighbors.length) {
 				int newLength = Math.multiplyExact(neighbors.length, 2);
 				neighbors = Arrays.copyOf(neighbors, newLength);
-				ordinals = Arrays.copyOf(ordinals, newLength);
+				if (anyContext) {
+					ordinals = Arrays.copyOf(ordinals, newLength);
+				}
 			}
 			neighbors[count] = neighbor;
-			ordinals[count] = ordinal;
+			if (anyContext) {
+				ordinals[count] = ordinal;
+			}
 			count++;
 		}
 
 		private void switchToChunked() {
 			chunked = true;
+			chunkFirstNeighbor = new long[16];
+			chunkFirstRawContext = new long[16];
+			chunkEdgeStarts = new long[16];
+			chunkEdgeCounts = new long[16];
+			chunkRefs = new long[16];
 			long[] bufferedNeighbors = neighbors;
 			long[] bufferedOrdinals = ordinals;
 			int buffered = count;
 			neighbors = new long[(int) CHUNK_TARGET_EDGES];
-			ordinals = new long[(int) CHUNK_TARGET_EDGES];
+			if (anyContext) {
+				ordinals = new long[(int) CHUNK_TARGET_EDGES];
+			}
 			count = 0;
 			chunkEdgeStart = 0;
 			for (int i = 0; i < buffered; i++) {
 				if (count >= CHUNK_TARGET_EDGES) {
 					closeChunk();
 				}
-				appendPair(bufferedNeighbors[i], bufferedOrdinals[i]);
+				appendPair(bufferedNeighbors[i], anyContext ? bufferedOrdinals[i] : 0);
 			}
 		}
 
@@ -957,7 +971,7 @@ final class LmdbAdjacencyRunCodec {
 				throw new IllegalStateException("chunk of " + count + " incidences encoded to " + chunkBytes
 						+ " bytes, above the " + CHUNK_TARGET_BYTES + "-byte target");
 			}
-			recordChunk(neighbors[0], ordinals[0], chunkEdgeStart, count, ref);
+			recordChunk(neighbors[0], anyContext ? ordinals[0] : 0, chunkEdgeStart, count, ref);
 			chunkEdgeStart += count;
 			count = 0;
 		}
