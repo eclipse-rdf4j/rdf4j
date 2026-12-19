@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.sail.lmdb.LmdbUtil.Transaction;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -31,9 +32,76 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class ValueAllocationStateTest {
+	@ParameterizedTest
+	@CsvSource({ "true,false", "true,true", "false,true" })
+	void staleLiteralEncodingCannotClaimALiveOrdinal(boolean taggedOwner, boolean taggedHint, @TempDir File directory)
+			throws Exception {
+		var factory = SimpleValueFactory.getInstance();
+		var config = new LmdbStoreConfig().setInlineLiterals(false);
+		var values = new File(directory, "values");
+		var store = new LmdbStore(directory, config);
+		store.init();
+		store.shutDown();
+		var properties = new StoreProperties(directory);
+		assertThat(properties.load()).isTrue();
+		assertThat(properties.usesCoreDatatypeLiteralReferences()).isTrue();
+		var custom = factory.createIRI("urn:custom");
+		var owner = taggedOwner ? factory.createLiteral(true) : factory.createLiteral("owner", custom);
+		var neighbor = factory.createLiteral("neighbor", custom);
+		var writer = new ValueStore(values, properties, config);
+		long live;
+		long interleaved;
+		long retired;
+		try {
+			writer.completeStoreInitialization(ids -> {
+				// No statement owners in this isolated dictionary.
+			});
+			writer.startTransaction(true);
+			live = writer.storeValue(owner);
+			interleaved = writer.storeValue(neighbor);
+			retired = writer.storeValue(factory.createLiteral("retired"));
+			writer.commit();
+			assertThat(ValueIds.referenceOrdinal(live)).isEqualTo(1L);
+			assertThat(ValueIds.isCoreLiteralReference(live)).isEqualTo(taggedOwner);
+			assertThat(interleaved >>> 8).isEqualTo(1L);
+			writer.startTransaction(true);
+			writer.gcIds(Set.of(retired), new HashSet<>());
+			writer.commit();
+			assertThat(writer.reclaimPersistedUnusedIdsBatch(64)).isPositive();
+		} finally {
+			writer.close();
+		}
+
+		// A closed-store edit also invalidates the transaction proof. Reconstruct counts before allowing reuse.
+		long stale = taggedHint ? ValueIds.createCoreLiteralReferenceId(1, CoreDatatype.XSD.STRING)
+				: ValueIds.createId(ValueIds.T_LITERAL, 1);
+		assertThat(stale).isNotEqualTo(live).isLessThan(retired);
+		byte[] key = ValueStoreRecordCodec.idKey(stale);
+		key[0] = (byte) (ValueIds.T_LITERAL + 1);
+		LmdbCompatibilityFixtures.nativePut(directory.toPath(), "free_ids", key, new byte[0]);
+
+		var reopened = new ValueStore(values, properties, config);
+		try {
+			reopened.reconstructReferenceCountsOffline();
+			assertThat(reopened.getLmdbStats().get("free_ids").entries()).isEqualTo(2);
+			reopened.startTransaction(true);
+			var replacement = taggedOwner ? factory.createLiteral("new", custom) : factory.createLiteral(42);
+			long id = reopened.storeValue(replacement);
+			reopened.commit();
+			assertThat(ValueIds.referenceOrdinal(id)).isEqualTo(ValueIds.referenceOrdinal(retired));
+			assertThat(reopened.getLmdbStats().get("free_ids").entries()).isZero();
+			assertThat(reopened.getValue(live)).isEqualTo(owner);
+			assertThat(reopened.getValue(interleaved)).isEqualTo(neighbor);
+			assertThat(reopened.getValue(id)).isEqualTo(replacement);
+		} finally {
+			reopened.close();
+		}
+	}
+
 	@Test
 	void emptyFreeFamilyIsProbedOncePerWriter(@TempDir File directory) throws Exception {
 		var factory = SimpleValueFactory.getInstance();
