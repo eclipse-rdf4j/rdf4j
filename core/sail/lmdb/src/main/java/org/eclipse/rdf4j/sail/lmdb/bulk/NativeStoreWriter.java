@@ -49,12 +49,16 @@ final class NativeStoreWriter {
 		long storedStatements;
 		long mapGrowthCount;
 		ValidatedBulkGeneration validation;
+		// A hard exit can strand randomly named merge passes. Only these rebuildable outputs belong here.
+		Path indexDirectory = statements.path().resolveSibling("write-indexes");
+		BulkLoadWorkspace.deleteOwnedTree(indexDirectory);
+		Files.createDirectory(indexDirectory);
 		try (StatementIndexBulkRecords statementIndexes = StatementIndexBulkRecords.build(statements,
-				statements.path().getParent(), config.getTripleIndexes(), memoryBudgetBytes, maxOpenFiles,
+				indexDirectory, config.getTripleIndexes(), memoryBudgetBytes, maxOpenFiles,
 				compression, cancellationSignal, scheduler, () -> {
 				}, progress);
 				TripleTermIndexBulkRecords tripleTermIndexes = TripleTermIndexBulkRecords.build(values.tripleTerms(),
-						statements.path().getParent(), config.getTripleTermIndexes(), memoryBudgetBytes, maxOpenFiles,
+						indexDirectory, config.getTripleTermIndexes(), memoryBudgetBytes, maxOpenFiles,
 						compression, cancellationSignal, scheduler, () -> {
 						}, () -> {
 						}, progress);
@@ -92,8 +96,8 @@ final class NativeStoreWriter {
 								+ termsInIndex);
 					}
 				}
-				// The run has been appended to LMDB and is rebuilt from id-quads on resume; free it now.
-				Files.deleteIfExists(indexRun.tuples().path());
+				// The SPOC run can be the native checkpoint needed to retry this generation.
+				indexRun.deleteIfOwned();
 				if (progress != null) {
 					progress.completeIndex(ProgressSnapshot.IndexFamily.TRIPLE_TERM, indexRun.specification());
 				}
@@ -125,8 +129,16 @@ final class NativeStoreWriter {
 					progress.startIndex(ProgressSnapshot.IndexFamily.STATEMENT, indexRun.specification(), index + 1,
 							statementIndexRuns.size(), ProgressSnapshot.IndexStage.APPEND);
 				}
+				checkCancelled(cancellationSignal);
 				long statementsInIndex;
-				if (indexRun.tuples() != null) {
+				if (indexRun.deferredMerge() != null) {
+					statementsInIndex = indexRun.deferredMerge()
+							.finishWith(() -> checkCancelled(cancellationSignal), cursor -> store.appendExplicitIndex(
+									indexRun.specification(), target -> {
+										checkCancelled(cancellationSignal);
+										return cursor.next(target);
+									}, maxTransactionRecords, maxTransactionBytes));
+				} else if (indexRun.tuples() != null) {
 					try (LongTupleCursor cursor = new LongTupleCursor(indexRun.tuples(), 4)) {
 						statementsInIndex = store.appendExplicitIndex(indexRun.specification(), target -> {
 							checkCancelled(cancellationSignal);
@@ -148,7 +160,7 @@ final class NativeStoreWriter {
 							+ " entries but " + indexRun.specification() + " contains " + statementsInIndex);
 				}
 				// The run has been appended to LMDB and is rebuilt from id-quads on resume; free it now.
-				Files.deleteIfExists(indexRun.path());
+				indexRun.discard();
 				if (progress != null) {
 					progress.completeIndex(ProgressSnapshot.IndexFamily.STATEMENT, indexRun.specification());
 				}

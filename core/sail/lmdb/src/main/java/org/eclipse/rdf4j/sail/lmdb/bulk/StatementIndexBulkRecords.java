@@ -159,13 +159,15 @@ final class StatementIndexBulkRecords implements AutoCloseable {
 				singleContext = scanOnce(spool, specifications, tupleSorters, encodedSorters, compression,
 						cancellationSignal, scheduler);
 			}
+			// Mixed contexts need a complete sorted stream to count distinct quads before append. Encoded keys
+			// also need the collision check in addEncodedContexts. Only plain single-context runs can defer.
+			boolean singleGraphTuples = singleContext.isPresent() && !tupleSorters.contains(null);
 			List<IndexRun> runs = scheduler == null
 					? finishSerially(specifications, sortedOutputs, tupleSorters, encodedSorters, cancellationSignal,
 							progress)
 					: finishConcurrently(specifications, sortedOutputs, tupleSorters, encodedSorters,
-							cancellationSignal, scheduler, progress);
-			// Encoded keys still need the collision check in addEncodedContexts.
-			if (singleContext.isPresent() && runs.stream().allMatch(run -> run.tuples() != null)) {
+							cancellationSignal, scheduler, progress, singleGraphTuples);
+			if (singleGraphTuples) {
 				return new StatementIndexBulkRecords(runs, singleContext, null);
 			}
 			ExternalLongTupleSorter.SortedTupleFile contexts = buildContexts(runs.getFirst(), workspace,
@@ -205,7 +207,8 @@ final class StatementIndexBulkRecords implements AutoCloseable {
 
 	private static List<IndexRun> finishConcurrently(List<String> specifications, List<Path> outputs,
 			List<ExternalLongTupleSorter> tupleSorters, List<ExternalByteKeySorter> encodedSorters,
-			BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler, BulkLoadProgress progress)
+			BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler, BulkLoadProgress progress,
+			boolean deferFinalMerge)
 			throws IOException {
 		for (ExternalLongTupleSorter sorter : tupleSorters) {
 			if (sorter != null) {
@@ -235,10 +238,14 @@ final class StatementIndexBulkRecords implements AutoCloseable {
 					progress.indexStage(ProgressSnapshot.IndexFamily.STATEMENT, specification,
 							ProgressSnapshot.IndexStage.MERGE);
 				}
-				IndexRun run = tupleSorter != null
-						? new IndexRun(specifications.get(index), tupleSorter.finish(outputs.get(index)), null)
-						: new IndexRun(specifications.get(index), null,
-								encodedSorter.finish(outputs.get(index)));
+				IndexRun run;
+				if (tupleSorter == null) {
+					run = new IndexRun(specification, null, encodedSorter.finish(outputs.get(index)));
+				} else if (deferFinalMerge && tupleSorter.deferFinalMerge()) {
+					run = new IndexRun(specification, null, null, tupleSorter);
+				} else {
+					run = new IndexRun(specification, tupleSorter.finish(outputs.get(index)), null);
+				}
 				if (progress != null) {
 					progress.completeIndex(ProgressSnapshot.IndexFamily.STATEMENT, specification);
 				}
@@ -280,7 +287,7 @@ final class StatementIndexBulkRecords implements AutoCloseable {
 		IOException failure = null;
 		for (IndexRun run : runs) {
 			try {
-				Files.deleteIfExists(run.path());
+				run.discard();
 			} catch (IOException e) {
 				if (failure == null) {
 					failure = e;
@@ -489,10 +496,19 @@ final class StatementIndexBulkRecords implements AutoCloseable {
 	}
 
 	record IndexRun(String specification, ExternalLongTupleSorter.SortedTupleFile tuples,
-			ExternalByteKeySorter.SortedRecordFile encodedRecords) {
+			ExternalByteKeySorter.SortedRecordFile encodedRecords, ExternalLongTupleSorter deferredMerge) {
 
-		Path path() {
-			return tuples != null ? tuples.path() : encodedRecords.path();
+		private IndexRun(String specification, ExternalLongTupleSorter.SortedTupleFile tuples,
+				ExternalByteKeySorter.SortedRecordFile encodedRecords) {
+			this(specification, tuples, encodedRecords, null);
+		}
+
+		void discard() throws IOException {
+			if (deferredMerge != null) {
+				deferredMerge.close();
+			} else {
+				Files.deleteIfExists(tuples != null ? tuples.path() : encodedRecords.path());
+			}
 		}
 	}
 }

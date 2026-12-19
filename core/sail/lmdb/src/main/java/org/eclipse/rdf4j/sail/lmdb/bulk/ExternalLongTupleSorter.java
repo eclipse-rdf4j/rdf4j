@@ -412,40 +412,57 @@ final class ExternalLongTupleSorter implements AutoCloseable {
 	 */
 	void finishInto(TupleConsumer consumer) throws IOException {
 		Objects.requireNonNull(consumer, "consumer");
-		if (finished) {
-			throw new IllegalStateException("Tuple sorter is already finished");
-		}
-		prepareFinish();
-		List<Path> mergeRuns = reduceRuns();
-		if (!mergeRuns.isEmpty()) {
+		finishWith(() -> {
+		}, cursor -> {
 			long[] tuple = new long[width];
-			mergeGroupInto(mergeRuns, packet -> {
-				decode(packet, tuple);
+			while (cursor.next(tuple)) {
 				consumer.accept(tuple);
-			});
-			deleteRuns(mergeRuns);
-		}
-		runs.clear();
-		finished = true;
+			}
+			return cursor.rows;
+		});
 	}
 
-	private void mergeGroupInto(List<Path> group, PacketConsumer consumer) throws IOException {
-		if (scheduler == null) {
-			mergeCursors(group, consumer);
-			return;
+	/** Complete intermediate passes on the worker, leaving no readers open until the final consumer is ready. */
+	boolean deferFinalMerge() throws IOException {
+		prepareFinish();
+		if (runs.size() < 2) {
+			return false;
+		}
+		reduceRuns();
+		return true;
+	}
+
+	/** Let one synchronous consumer pull the final merge while its input buffers and descriptors are reserved. */
+	long finishWith(Runnable beforeOpen, MergeReader reader) throws IOException {
+		prepareFinish();
+		List<Path> mergeRuns = reduceRuns();
+		long result = mergeGroupInto(mergeRuns, beforeOpen, cursor -> {
+			long count = reader.read(cursor);
+			if (cursor.rows != rowCount || cursor.winner() >= 0) {
+				throw new IOException("Incomplete final tuple merge for " + prefix);
+			}
+			return count;
+		});
+		deleteRuns(mergeRuns);
+		finished = true;
+		return result;
+	}
+
+	private long mergeGroupInto(List<Path> group, Runnable beforeOpen, MergeReader reader) throws IOException {
+		if (scheduler == null || group.isEmpty()) {
+			return mergeCursors(group, beforeOpen, reader);
 		}
 		if (scheduler.hasCurrentMemoryReservation()) {
 			try (BulkTaskScheduler.FileDescriptorScope descriptorScope = scheduler
 					.reserveFileDescriptors(group.size())) {
-				mergeCursors(group, consumer);
+				return mergeCursors(group, beforeOpen, reader);
 			}
-			return;
 		}
 		long memoryBytes = mergeMemoryForFanIn(group.size(), codec, width);
 		try (BulkTaskScheduler.ResourceLease lease = scheduler.reserveBlocking(memoryBytes, group.size(),
 				memoryBytes > mergeMemoryBudgetBytes);
 				BulkTaskScheduler.FileDescriptorScope descriptorScope = scheduler.bindResourceLease(lease)) {
-			mergeCursors(group, consumer);
+			return mergeCursors(group, beforeOpen, reader);
 		}
 	}
 
@@ -1009,30 +1026,22 @@ final class ExternalLongTupleSorter implements AutoCloseable {
 	private void mergeGroupWithReservedDescriptors(List<Path> group, Path outputPath) throws IOException {
 		MessageDigest digest = BulkArtifactIntegrity.newDigest();
 		try (DataOutputStream output = BulkLz4.output(outputPath, codec, scheduler, digest)) {
-			mergeCursors(group, output::write);
+			mergeCursors(group, () -> {
+			}, cursor -> cursor.writeTo(output));
 		}
 		runDigests.put(outputPath, BulkArtifactIntegrity.finish(digest));
 	}
 
-	private void mergeCursors(List<Path> group, PacketConsumer sink) throws IOException {
+	private long mergeCursors(List<Path> group, Runnable beforeOpen, MergeReader reader) throws IOException {
 		RunCursor[] cursors = new RunCursor[group.size()];
 		try {
 			for (int i = 0; i < group.size(); i++) {
+				beforeOpen.run();
 				RunCursor cursor = new RunCursor(group.get(i), width, codec, scheduler, runDigests.get(group.get(i)));
 				cursors[i] = cursor;
 				cursor.advance();
 			}
-			LoserTree tree = new LoserTree(cursors);
-			int winner;
-			while ((winner = tree.winner()) >= 0) {
-				RunCursor cursor = cursors[winner];
-				sink.accept(cursor.packet);
-				if (!cursor.advance()) {
-					// Close the reader; the sorter deletes this input only after the output is registered.
-					cursor.close();
-				}
-				tree.updated(winner);
-			}
+			return reader.read(new MergeCursor(cursors));
 		} finally {
 			IOException failure = null;
 			for (RunCursor cursor : cursors) {
@@ -1168,8 +1177,8 @@ final class ExternalLongTupleSorter implements AutoCloseable {
 	}
 
 	@FunctionalInterface
-	private interface PacketConsumer {
-		void accept(byte[] packet) throws IOException;
+	interface MergeReader {
+		long read(MergeCursor cursor) throws IOException;
 	}
 
 	@FunctionalInterface
@@ -1285,13 +1294,14 @@ final class ExternalLongTupleSorter implements AutoCloseable {
 	 * Fixed tournament storage with the same allocation behavior as a loser tree: one cursor object per run and no
 	 * per-row heap churn.
 	 */
-	private static final class LoserTree {
+	static final class MergeCursor {
 
 		private final RunCursor[] cursors;
 		private final int leafCount;
 		private final int[] winners;
+		private long rows;
 
-		private LoserTree(RunCursor[] cursors) {
+		private MergeCursor(RunCursor[] cursors) {
 			this.cursors = cursors;
 			int leaves = 1;
 			while (leaves < cursors.length) {
@@ -1312,7 +1322,34 @@ final class ExternalLongTupleSorter implements AutoCloseable {
 			return winners[1];
 		}
 
-		private void updated(int cursor) {
+		private long writeTo(DataOutputStream output) throws IOException {
+			int winner;
+			while ((winner = winner()) >= 0) {
+				output.write(cursors[winner].packet);
+				advance(winner);
+			}
+			return rows;
+		}
+
+		boolean next(long[] target) throws IOException {
+			int winner = winner();
+			if (winner < 0) {
+				return false;
+			}
+			byte[] packet = cursors[winner].packet;
+			if (target.length != packet.length / Long.BYTES) {
+				throw new IllegalArgumentException("Tuple target width does not match the merge");
+			}
+			decode(packet, target);
+			advance(winner);
+			return true;
+		}
+
+		private void advance(int cursor) throws IOException {
+			rows++;
+			if (!cursors[cursor].advance()) {
+				cursors[cursor].close();
+			}
 			int node = leafCount + cursor;
 			winners[node] = cursors[cursor].present ? cursor : -1;
 			while ((node >>= 1) > 0) {
