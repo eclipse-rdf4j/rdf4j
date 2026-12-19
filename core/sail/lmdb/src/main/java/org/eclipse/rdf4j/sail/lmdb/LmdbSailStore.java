@@ -14156,6 +14156,14 @@ class LmdbSailStore implements SailStore {
 				: new DegreeFact(degree, OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT);
 	}
 
+	private OptionalLong accessDegreeSquareSum(LmdbAdjacencyReadView view, boolean explicit, StorageRequest request) {
+		NativeLmdbQuerySource.checkpointCancellation();
+		if (view == null || !unrestrictedQuads(request) || request.subject() >= 0 || request.object() >= 0) {
+			return OptionalLong.empty();
+		}
+		return directAdjacency.exactDegreeSquareSum(view, request.predicate(), request.bySubject(), explicit);
+	}
+
 	private Optional<DegreeSynopsis> accessDegreeSynopsis(LmdbAdjacencyReadView view, boolean explicit,
 			StorageRequest request, SnapshotScope scope) {
 		if (view == null || !unrestrictedQuads(request) || request.subject() >= 0L || request.object() >= 0L) {
@@ -14663,6 +14671,12 @@ class LmdbSailStore implements SailStore {
 		public SnapshotScope scope() {
 			checkOpen();
 			return txn.version() == pinnedTxnVersion ? snapshotScope : null;
+		}
+
+		@Override
+		public OptionalLong exactDegreeSquareSum(StorageRequest request) {
+			return scope() == null ? OptionalLong.empty()
+					: accessDegreeSquareSum(exactAdjacencyView(false), explicit, request);
 		}
 
 		@Override
@@ -17688,6 +17702,12 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public SnapshotScope scope() {
 			return withNativeSourceRead(() -> snapshotScope);
+		}
+
+		@Override
+		public OptionalLong exactDegreeSquareSum(StorageRequest request) {
+			return withNativeSourceRead(
+					() -> accessDegreeSquareSum(directEligible() ? adjacencyView : null, explicit, request));
 		}
 
 		@Override

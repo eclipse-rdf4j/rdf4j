@@ -73,6 +73,10 @@ class LmdbNativeSnapshotAccessTest {
 						.statistics(new StorageRequest(-1, source.idOf(predicate), -1, -1,
 								forward, GraphScope.QUADS, null, null))
 						.estimatedEdgeFanout()).isEmpty();
+				assertThat(source.accessMetadata()
+						.exactDegreeSquareSum(
+								new StorageRequest(-1, source.idOf(predicate), -1, -1, forward, GraphScope.QUADS, null,
+										null))).isEmpty();
 				long k = source.idOf(key);
 				long p = source.idOf(predicate);
 				long s = forward ? k : -1L;
@@ -169,6 +173,7 @@ class LmdbNativeSnapshotAccessTest {
 									.isZero();
 					assertThat(metadata.statistics(out).conditionalMean()).hasValue(2D);
 					if ("false".equals(setting)) {
+						assertThat(metadata.exactDegreeSquareSum(out)).isEmpty();
 						assertThat(metadata.statistics(out).estimatedEdgeFanout()).isEmpty();
 						return;
 					}
@@ -179,9 +184,16 @@ class LmdbNativeSnapshotAccessTest {
 						assertThat(disabled.rows()).hasValue(6);
 						assertThat(disabled.conditionalMean()).hasValue(2D);
 						assertThat(disabled.estimatedEdgeFanout()).isEmpty();
+						assertThat(metadata.exactDegreeSquareSum(out)).hasValue(14L);
 					} finally {
 						restoreProperty(planner, priorPlanner);
 					}
+					var before = direct.snapshotMetrics();
+					assertThat(metadata.exactDegreeSquareSum(out)).hasValue(14L);
+					assertThat(metadata.exactDegreeSquareSum(in)).hasValue(12L);
+					var after = direct.snapshotMetrics();
+					assertThat(after.lookupHits).isEqualTo(before.lookupHits);
+					assertThat(after.exactMisses).isEqualTo(before.exactMisses);
 					assertThat(metadata.statistics(out).estimatedEdgeFanout()).hasValue(14D / 6);
 					assertThat(metadata.statistics(in).estimatedEdgeFanout()).hasValue(2D);
 					assertThat(metadata.statistics(new StorageRequest(-1, id, -1, -1, true, GraphScope.NAMED,
@@ -203,6 +215,9 @@ class LmdbNativeSnapshotAccessTest {
 							var next = ((NativeLmdbQuerySource) latest).accessMetadata();
 							assertThat(next.statistics(out).estimatedEdgeFanout()).hasValue(2D);
 							assertThat(next.statistics(in).estimatedEdgeFanout()).hasValue(2D);
+							assertThat(next.exactDegreeSquareSum(out)).hasValue(12L);
+							assertThat(next.exactDegreeSquareSum(in)).hasValue(12L);
+							assertThat(metadata.exactDegreeSquareSum(out)).hasValue(14L);
 							assertThat(metadata.statistics(out).estimatedEdgeFanout()).hasValue(14D / 6);
 						}
 					}
@@ -219,6 +234,8 @@ class LmdbNativeSnapshotAccessTest {
 						var next = ((NativeLmdbQuerySource) latest).accessMetadata();
 						assertThat(next.statistics(out).estimatedEdgeFanout()).hasValue(17D / 7);
 						assertThat(next.statistics(in).estimatedEdgeFanout()).hasValue(17D / 7);
+						assertThat(next.exactDegreeSquareSum(out)).hasValue(17L);
+						assertThat(next.exactDegreeSquareSum(in)).hasValue(17L);
 					}
 					try (var connection = repository.getConnection()) {
 						connection.begin();
@@ -424,6 +441,19 @@ class LmdbNativeSnapshotAccessTest {
 				var outgoing = new StorageRequest(-1, predicate, -1, -1, true, GraphScope.QUADS, null, null);
 				var incoming = new StorageRequest(-1, predicate, -1, -1, false, GraphScope.QUADS, null, null);
 				var ownerMetadata = owner.accessMetadata();
+				assertThat(ownerMetadata.exactDegreeSquareSum(outgoing)).hasValue(5L);
+				assertThat(ownerMetadata.exactDegreeSquareSum(incoming)).hasValue(5L);
+				assertThat(NativeLmdbQuerySource.AccessMetadata.UNAVAILABLE.exactDegreeSquareSum(outgoing)).isEmpty();
+				for (var unsupported : List.of(
+						new StorageRequest(-1, -1, -1, -1, true, GraphScope.QUADS, null, null),
+						new StorageRequest(owner.idOf(a), predicate, -1, -1, true, GraphScope.QUADS, null, null),
+						new StorageRequest(-1, predicate, owner.idOf(y), -1, false, GraphScope.QUADS, null, null),
+						new StorageRequest(-1, predicate, -1, owner.idOf(graph), true, GraphScope.QUADS, null, null),
+						new StorageRequest(-1, predicate, -1, -1, true, GraphScope.NAMED, null, null),
+						new StorageRequest(-1, predicate, -1, -1, true, GraphScope.QUADS, null,
+								new LmdbKeyRange(null, null, "posc")))) {
+					assertThat(ownerMetadata.exactDegreeSquareSum(unsupported)).isEmpty();
+				}
 				var scope = ownerMetadata.scope();
 				assertThat(scope).isNotNull();
 				var workers = owner.openParallelSources(1);
@@ -438,6 +468,8 @@ class LmdbNativeSnapshotAccessTest {
 					assertThat(worker.meanFanOut(predicate, false)).hasValue(1.5D);
 					var workerMetadata = worker.accessMetadata();
 					assertThat(workerMetadata.scope()).isSameAs(scope);
+					assertThat(workerMetadata.exactDegreeSquareSum(outgoing)).hasValue(5L);
+					assertThat(workerMetadata.exactDegreeSquareSum(incoming)).hasValue(5L);
 					assertThat(workerMetadata.statistics(outgoing)).isEqualTo(ownerMetadata.statistics(outgoing));
 					assertThat(workerMetadata.statistics(incoming)).isEqualTo(ownerMetadata.statistics(incoming));
 					assertThat(workerMetadata.degree(outgoing, owner.idOf(a)).exact()).hasValue(2L);
@@ -453,10 +485,13 @@ class LmdbNativeSnapshotAccessTest {
 				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
 				assertThat(ownerMetadata.scope()).isSameAs(scope);
 				assertThat(ownerMetadata.statistics(outgoing).rows()).hasValue(3L);
+				assertThat(ownerMetadata.exactDegreeSquareSum(outgoing)).hasValue(5L);
 				try (var newer = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
 					var metadata = ((NativeLmdbQuerySource) newer).accessMetadata();
 					assertThat(metadata.scope()).isNotNull().isNotSameAs(scope);
 					assertThat(metadata.statistics(outgoing).rows()).hasValue(4L);
+					assertThat(metadata.exactDegreeSquareSum(outgoing)).hasValue(10L);
+					assertThat(metadata.exactDegreeSquareSum(incoming)).hasValue(8L);
 				}
 			}
 		} finally {
