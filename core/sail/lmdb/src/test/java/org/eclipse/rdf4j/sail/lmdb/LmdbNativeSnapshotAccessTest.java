@@ -444,14 +444,23 @@ class LmdbNativeSnapshotAccessTest {
 				assertThat(ownerMetadata.exactDegreeSquareSum(outgoing)).hasValue(5L);
 				assertThat(ownerMetadata.exactDegreeSquareSum(incoming)).hasValue(5L);
 				assertThat(NativeLmdbQuerySource.AccessMetadata.UNAVAILABLE.exactDegreeSquareSum(outgoing)).isEmpty();
-				for (var unsupported : List.of(
+				// Query-local synthetic IDs are negative too. Only UNKNOWN_ID is a wildcard.
+				long synthetic = Long.MIN_VALUE + 1024;
+				var restricted = List.of(
+						new StorageRequest(-2, predicate, -1, -1, true, GraphScope.QUADS, null, null),
+						new StorageRequest(-1, predicate, -2, -1, false, GraphScope.QUADS, null, null),
+						new StorageRequest(-1, predicate, -1, -2, true, GraphScope.QUADS, null, null),
+						new StorageRequest(synthetic, predicate, -1, -1, true, GraphScope.QUADS, null, null),
+						new StorageRequest(-1, predicate, synthetic, -1, false, GraphScope.QUADS, null, null),
+						new StorageRequest(-1, predicate, -1, synthetic, true, GraphScope.QUADS, null, null),
 						new StorageRequest(-1, -1, -1, -1, true, GraphScope.QUADS, null, null),
 						new StorageRequest(owner.idOf(a), predicate, -1, -1, true, GraphScope.QUADS, null, null),
 						new StorageRequest(-1, predicate, owner.idOf(y), -1, false, GraphScope.QUADS, null, null),
 						new StorageRequest(-1, predicate, -1, owner.idOf(graph), true, GraphScope.QUADS, null, null),
 						new StorageRequest(-1, predicate, -1, -1, true, GraphScope.NAMED, null, null),
 						new StorageRequest(-1, predicate, -1, -1, true, GraphScope.QUADS, null,
-								new LmdbKeyRange(null, null, "posc")))) {
+								new LmdbKeyRange(null, null, "posc")));
+				for (var unsupported : restricted) {
 					assertThat(ownerMetadata.exactDegreeSquareSum(unsupported)).isEmpty();
 				}
 				var scope = ownerMetadata.scope();
@@ -470,6 +479,9 @@ class LmdbNativeSnapshotAccessTest {
 					assertThat(workerMetadata.scope()).isSameAs(scope);
 					assertThat(workerMetadata.exactDegreeSquareSum(outgoing)).hasValue(5L);
 					assertThat(workerMetadata.exactDegreeSquareSum(incoming)).hasValue(5L);
+					for (var unsupported : restricted) {
+						assertThat(workerMetadata.exactDegreeSquareSum(unsupported)).isEmpty();
+					}
 					assertThat(workerMetadata.statistics(outgoing)).isEqualTo(ownerMetadata.statistics(outgoing));
 					assertThat(workerMetadata.statistics(incoming)).isEqualTo(ownerMetadata.statistics(incoming));
 					assertThat(workerMetadata.degree(outgoing, owner.idOf(a)).exact()).hasValue(2L);
