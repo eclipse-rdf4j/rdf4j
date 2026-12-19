@@ -248,6 +248,19 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		return writeAttempt;
 	}
 
+	boolean canReleaseMutationDataset(LmdbSailStore.ReadAttemptLease expected) {
+		WriteAttempt attempt = writeAttempt;
+		return transactionAdmissionLease == expected && attempt != null
+				&& (attempt.isolation() == IsolationLevels.READ_COMMITTED
+						|| attempt.isolation() == IsolationLevels.SNAPSHOT_READ);
+	}
+
+	void releaseIdleMutationDataset(LmdbSailStore.ReadAttemptLease expected, LmdbSailStore.ReadViewLease view,
+			long deadline) {
+		releaseIdleMutationDataset(() -> !view.isClosed() && canReleaseMutationDataset(expected)
+				&& deadline - System.nanoTime() > 0);
+	}
+
 	boolean ownsWriteAttempt(WriteAttempt attempt) {
 		return attempt != null && writeAttempt == attempt && isActive();
 	}

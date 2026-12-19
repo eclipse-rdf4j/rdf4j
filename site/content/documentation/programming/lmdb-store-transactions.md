@@ -113,12 +113,21 @@ all statements and namespace changes in a fresh transaction. Further writes or c
 transaction retain that retry error until rollback; retrying only its last operation would discard earlier intent.
 
 Buffered write intent can start a managed growth episode when projected allocated-page use reaches the configured soft
-threshold or a buffered operation has no exact estimate. The episode closes admission to new connection transactions and
-standalone queries, including new writers, and schedules phased growth rather than resizing synchronously at branch
-preflight. Already active logical writers finish first; this writer drain has no growth timeout. Existing readers may
-upgrade to writers during that phase. Upgrades after the transition to reader draining fail with a retryable transaction
-conflict. During ordinary growth, the coordinator starts the configured reader grace after the last logical writer
-finishes publication and cleanup.
+threshold or a buffered operation has no exact estimate. The coordinator initially pauses new transactions and
+standalone queries to let existing writers finish. After two seconds, if only buffered writers remain, it allows
+new work to proceed while waiting for those writers. This prevents an idle transaction with pending changes from
+blocking the store indefinitely. A native writer, a queued publication or a pending replay can extend the pause.
+The coordinator closes admission again before resizing. During ordinary growth the configured reader grace begins
+after the last writer finishes publication and cleanup.
+
+Existing readers may upgrade to writers during the writer drain. Once upgrades are frozen, a transaction that has
+already read data gets a retryable conflict on its first write, even if it closed the result. An untouched transaction
+can instead wait for admission on its first write, just as it would at `begin()`.
+
+At `READ_COMMITTED` and `SNAPSHOT_READ`, an implicit update may cache a dataset to check for duplicates before
+notifying listeners or to find statements to remove. During commit recovery, LMDB can close this dataset between
+operations and reopen it on demand. Buffered changes stay private and callbacks are not repeated. This does not
+release a caller's open result or replace a `SNAPSHOT` or `SERIALIZABLE` transaction's snapshot.
 
 Projected estimates cannot guarantee capacity: native write costs can exceed them or include work that cannot be sized
 exactly. Unexpected exhaustion therefore still uses complete TripleStore replay or proactive dictionary growth when
@@ -142,7 +151,7 @@ Configure the reader grace with `LmdbStoreConfig.setMapGrowthReadDrainTimeoutMil
 milliseconds). Ordinary growth starts it after logical writers finish; emergency growth starts its own grace while the
 exhausted writer is suspended. Native work that remains after the grace still has to quiesce safely. Queries keep
 their original maximum execution time across admission, execution, lazy result consumption and replay. Waiting consumes
-that same budget without restarting it. Without a query timeout, admission waits interruptibly until growth finishes or
+that same budget without restarting it. Without a query timeout, admission waits interruptibly until admission reopens or
 the store shuts down. Starting a transaction has no independent transaction timeout. Setting
 the reader grace to `0` skips the grace period but does not disable the early admission warning or the writer drain.
 Configure eligible read retries with `LmdbStoreConfig.setReadOnlyReplayMaxRetries(...)` (default `3`); setting the retry

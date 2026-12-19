@@ -374,6 +374,41 @@ class LmdbPreflightGrowthTest {
 	}
 
 	@ParameterizedTest
+	@CsvSource({ "false, false", "true, false", "false, true", "true, true" })
+	void sharedPreparedValuesFitWithoutSpeculativeDictionaryGrowth(boolean named, boolean recreate,
+			@TempDir File dataDir) {
+		long initialMap = 64L << 20;
+		ProbeStore store = new ProbeStore(dataDir, new LmdbStoreConfig("spoc,posc")
+				.setSketchEstimatorEnabled(false)
+				.setValueDBSize(initialMap)
+				.setForceSync(false));
+		IRI predicate = VF.createIRI("urn:cross:p");
+		IRI graph = named ? VF.createIRI("urn:cross:g") : null;
+		IRI[] terms = IntStream.range(0, 64).mapToObj(i -> VF.createIRI("urn:cross:" + i)).toArray(IRI[]::new);
+		store.init();
+		try (var writer = store.getConnection()) {
+			writer.begin(IsolationLevels.READ_COMMITTED);
+			for (IRI subject : terms) {
+				for (IRI object : terms) {
+					if (recreate) {
+						writer.addStatement(VF.createIRI(subject.stringValue()), VF.createIRI(predicate.stringValue()),
+								VF.createIRI(object.stringValue()), named ? VF.createIRI(graph.stringValue()) : null);
+					} else {
+						writer.addStatement(subject, predicate, object, graph);
+					}
+				}
+			}
+			writer.commit();
+			assertTrue(store.preparedReservations.get() > 0);
+			assertEquals(4096, writer.size());
+			assertEquals(initialMap, store.getBackingStore().valueStore().mapSizeBytes(),
+					"the prepared import needs dictionary entries for only 65 or 66 distinct terms");
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void legacyAndStreamingUnionSharePreparedNativeForecast(boolean legacy, @TempDir File dataDir) {
 		long initialMap = 1024L * 1024L;

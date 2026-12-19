@@ -9107,6 +9107,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return saturatedEstimateAdd(structural, estimateAdvisoryWriteBytes(rows));
 	}
 
+	/** Prepared batches already intern nested terms, predicates and graph names alongside subjects and objects. */
+	long preparedValueHint(int distinctValues) {
+		// Two structural pages for each forward, reverse and reference-count put, plus the lexical payload.
+		return saturatedEstimateMultiply(distinctValues,
+				6L * pageSize + DictionaryByteEstimate.UNINSPECTED_VALUE_BYTES);
+	}
+
 	/** Ordinary writes resolve one native batch at a time, even when the frozen input is much larger. */
 	long ordinaryFrozenWriteHint(long rows, int batchSize, boolean namedContexts) {
 		long lexical = estimateAdvisoryWriteBytes(rows);

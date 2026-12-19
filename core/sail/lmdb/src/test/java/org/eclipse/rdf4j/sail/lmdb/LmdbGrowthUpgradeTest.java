@@ -42,6 +42,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class LmdbGrowthUpgradeTest {
 
@@ -158,10 +160,75 @@ class LmdbGrowthUpgradeTest {
 		}
 	}
 
-	@Test
+	@ParameterizedTest
+	@EnumSource(value = IsolationLevels.class, names = { "SNAPSHOT_READ", "SNAPSHOT", "SERIALIZABLE" })
 	@Timeout(value = 45, unit = TimeUnit.SECONDS)
-	void upgradeAfterWriterDrainTransitionFailsPromptlyWithRetryableConflict(@TempDir Path dataDirectory)
-			throws Exception {
+	void untouchedTransactionWaitsForReaderDrainBeforeFirstWrite(IsolationLevels isolation,
+			@TempDir Path dataDirectory) throws Exception {
+		InspectableLmdbStore store = newStore(dataDirectory);
+		store.init();
+		LmdbSailStore backingStore = store.getBackingStore();
+		CountDownLatch begun = new CountDownLatch(1);
+		CountDownLatch allowWrite = new CountDownLatch(1);
+		ExecutorService executor = Executors.newSingleThreadExecutor();
+		try (SailConnection graceReader = store.getConnection(); SailConnection trigger = store.getConnection()) {
+			seed(store);
+			MapGrowthMetrics.Snapshot before = backingStore.growthMetricsSnapshot();
+			Future<?> writer = executor.submit(() -> {
+				try (SailConnection owner = store.getConnection()) {
+					owner.begin(isolation);
+					try {
+						begun.countDown();
+						await(allowWrite, "the first write must start during reader drain");
+						owner.addStatement(FOLLOWUP_SUBJECT, FOLLOWUP_PREDICATE, SEED_OBJECT);
+						owner.commit();
+					} finally {
+						if (owner.isActive()) {
+							owner.rollback();
+						}
+					}
+				}
+				return null;
+			});
+			await(begun, "the untouched transaction must begin before growth closes admission");
+			try (CloseableIteration<? extends Statement> rows = beginReadSeed(graceReader)) {
+				trigger.begin(IsolationLevels.SNAPSHOT);
+				startGrowthWarning(trigger, backingStore);
+				trigger.setNamespace("growth-demand", namespaceGrowthValue());
+				trigger.commit();
+				awaitPhase(backingStore, LmdbSailStore.GrowthPhase.DRAIN_READERS,
+						"the independent snapshot must hold reader drain open");
+				allowWrite.countDown();
+				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+				while (backingStore.growthMetricsSnapshot().currentAdmissionWaiters() == 0) {
+					if (writer.isDone()) {
+						writer.get();
+						throw new AssertionError("the first write bypassed reader drain");
+					}
+					assertTrue(System.nanoTime() < deadline, "the first write must wait for growth admission");
+					Thread.yield();
+				}
+				assertTrue(rows.hasNext());
+			} finally {
+				graceReader.rollback();
+			}
+			writer.get(WAIT_SECONDS, TimeUnit.SECONDS);
+			awaitGrowthReopened(store, backingStore);
+			assertHasResizeSince(before, backingStore.growthMetricsSnapshot());
+			assertEquals(Set.of(VF.createStatement(SEED_SUBJECT, SEED_PREDICATE, SEED_OBJECT),
+					VF.createStatement(FOLLOWUP_SUBJECT, FOLLOWUP_PREDICATE, SEED_OBJECT)), readStatements(store));
+		} finally {
+			allowWrite.countDown();
+			executor.shutdownNow();
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = IsolationLevels.class, names = { "SNAPSHOT_READ", "SNAPSHOT" })
+	@Timeout(value = 45, unit = TimeUnit.SECONDS)
+	void upgradeAfterWriterDrainTransitionFailsPromptlyWithRetryableConflict(IsolationLevels isolation,
+			@TempDir Path dataDirectory) throws Exception {
 		InspectableLmdbStore store = newStore(dataDirectory);
 		store.init();
 		LmdbSailStore backingStore = store.getBackingStore();
@@ -178,7 +245,14 @@ class LmdbGrowthUpgradeTest {
 		Future<SailConflictException> rejectedUpgrade = ownerExecutor.submit(() -> {
 			try (SailConnection owner = store.getConnection()) {
 				try {
-					try (CloseableIteration<? extends Statement> rows = beginReadSeed(owner)) {
+					owner.begin(isolation);
+					try (CloseableIteration<? extends Statement> rows = owner.getStatements(
+							SEED_SUBJECT, SEED_PREDICATE, SEED_OBJECT, false)) {
+						assertTrue(rows.hasNext());
+						if (isolation == IsolationLevels.SNAPSHOT_READ) {
+							// An operation-scoped read still counts after it releases its native snapshot.
+							rows.close();
+						}
 						ownerReadReady.countDown();
 						await(allowUpgrade, "the test must release the admitted readonly owner");
 						SailConflictException conflict = assertThrows(SailConflictException.class,
@@ -186,8 +260,10 @@ class LmdbGrowthUpgradeTest {
 								"an upgrade after DRAIN_READERS begins must be retryable");
 						assertTrue(owner.isActive(),
 								"a rejected upgrade must leave the readonly transaction available");
-						assertTrue(rows.hasNext(),
-								"the rejected upgrade must preserve its pre-growth native snapshot");
+						if (isolation == IsolationLevels.SNAPSHOT) {
+							assertTrue(rows.hasNext(),
+									"the rejected upgrade must preserve its pre-growth native snapshot");
+						}
 						return conflict;
 					}
 				} finally {

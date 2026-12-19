@@ -1046,6 +1046,22 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	}
 
 	/**
+	 * Drop only the implicit update's cached existence check or removal scan. The caller must still own this
+	 * transaction when the monitor becomes available. Leave explicit updates, query results and sinks alone.
+	 */
+	@InternalUseOnly
+	protected final void releaseIdleMutationDataset(BooleanSupplier currentTransaction) {
+		synchronized (datasets) {
+			if (currentTransaction.getAsBoolean()) {
+				SailDataset dataset = datasets.remove(null);
+				if (dataset != null) {
+					dataset.close();
+				}
+			}
+		}
+	}
+
+	/**
 	 * Releases transaction-managed read datasets before preparing a write transaction. The write sinks and transaction
 	 * branches remain open so their buffered changes and validation state are preserved for the prepare phase.
 	 */

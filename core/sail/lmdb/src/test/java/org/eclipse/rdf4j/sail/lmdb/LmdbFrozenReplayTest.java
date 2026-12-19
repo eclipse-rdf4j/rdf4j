@@ -121,6 +121,77 @@ class LmdbFrozenReplayTest {
 		assertRetainedReplayPreservesBufferedPeer(directory, false, true);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@Timeout(value = 30, unit = TimeUnit.SECONDS)
+	void unanticipatedReplayReopensAdmissionWithReaderAndBufferedPeer(boolean park, @TempDir Path directory)
+			throws Exception {
+		assertReplayReopensAdmissionWithBufferedPeer(false, park, directory);
+	}
+
+	@Test
+	@Timeout(value = 30, unit = TimeUnit.SECONDS)
+	void scheduledGrowthReservesParkedSnapshotBeforeAdmittingWorkWithBufferedPeer(@TempDir Path directory)
+			throws Exception {
+		assertReplayReopensAdmissionWithBufferedPeer(true, true, directory);
+	}
+
+	private void assertReplayReopensAdmissionWithBufferedPeer(boolean managed, boolean park, Path directory)
+			throws Exception {
+		CountingLmdbStore store = new CountingLmdbStore(directory.toFile(),
+				smallMapConfig().setBulkOperationSize(2).setMapGrowthReadDrainTimeoutMillis(100));
+		SailRepository repository = new SailRepository(store);
+		try {
+			repository.init();
+			awaitStartupMaintenance(store);
+			LmdbSailStore backing = store.getBackingStore();
+			AtomicReference<LmdbSailStore.ReadView> view = new AtomicReference<>();
+			LmdbSailStore.MapGrowthObserver observer = (kind, token, deadline, attempts, views) -> {
+				view.getAndSet(null).close();
+				return park;
+			};
+			try (var reader = backing.registerReadAttempt(new Object(), observer);
+					var writer = repository.getConnection();
+					var peer = repository.getConnection()) {
+				try {
+					view.set(backing.createTransactionReadView(observer, reader));
+					writer.begin(IsolationLevels.SNAPSHOT_READ);
+					peer.begin(IsolationLevels.SNAPSHOT_READ);
+					writer.add(SUBJECT, PREDICATE, OBJECT);
+					peer.add(SUBJECT, PREDICATE, SUBJECT);
+					store.probe.nativeCommitCapacityFailureBudget.set(1);
+					try (var warning = managed ? backing.beginMapGrowthWarning(writer.getSailConnection()) : null) {
+						writer.commit();
+					}
+					assertNull(view.get(), "the emergency resize must classify the pinned reader");
+					// The same caller can start another transaction before deciding the buffered peer's outcome.
+					try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+						Future<Long> size = executor.submit(() -> {
+							try (var next = repository.getConnection()) {
+								next.begin(IsolationLevels.SNAPSHOT_READ);
+								return next.size();
+							}
+						});
+						try {
+							assertEquals(1L, size.get(5, TimeUnit.SECONDS));
+						} finally {
+							size.cancel(true);
+						}
+					}
+					assertEquals(park, backing.reservedEpochLease(reader) != null);
+					peer.rollback();
+				} finally {
+					if (view.get() != null) {
+						view.get().close();
+					}
+					reader.completeTransaction();
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	@Test
 	void managedRetainedReplayPreservesOtherBufferedRollback(@TempDir Path directory) throws Exception {
 		assertRetainedReplayPreservesBufferedPeer(directory, true, false);
