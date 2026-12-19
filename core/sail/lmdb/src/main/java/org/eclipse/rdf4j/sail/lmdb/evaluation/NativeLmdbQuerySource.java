@@ -3187,10 +3187,18 @@ public interface NativeLmdbQuerySource {
 		UNKNOWN
 	}
 
-	/** Row and distinct counts are exact when present. Sampled quantities retain their own provenance. */
+	/** Row and distinct counts are exact when present. Sampled quantities retain their own provenance.
+	 * Estimated edge fanout is a cost hint only for an edge sampled from this same predicate and direction.
+	 * It is neither the uniform key mean nor a cardinality bound. */
 	@InternalUseOnly
 	record AccessStatistics(OptionalLong rows, OptionalLong distinctKeys, OptionalDouble conditionalMean,
-			OptionalDouble sampledDistinctKeys, AccessEvidence evidence) {
+			OptionalDouble sampledDistinctKeys, AccessEvidence evidence, OptionalDouble estimatedEdgeFanout) {
+		/** No edge-weighted estimate without a complete directional second moment. */
+		public AccessStatistics(OptionalLong rows, OptionalLong distinctKeys, OptionalDouble conditionalMean,
+				OptionalDouble sampledDistinctKeys, AccessEvidence evidence) {
+			this(rows, distinctKeys, conditionalMean, sampledDistinctKeys, evidence, OptionalDouble.empty());
+		}
+
 		static final AccessStatistics UNKNOWN = new AccessStatistics(OptionalLong.empty(), OptionalLong.empty(),
 				OptionalDouble.empty(), OptionalDouble.empty(), AccessEvidence.UNKNOWN);
 	}
