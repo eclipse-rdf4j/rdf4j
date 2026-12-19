@@ -2424,6 +2424,101 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void nearbyInsertsLeaveRoomInBothSplitPages() {
+		var budget = new TrackingBudget();
+		long initial = CsfAdaptiveMemory.claimedBytes();
+		try (var source = spacedRows(3072)) {
+			assertThat(source.pageCount()).isEqualTo(3);
+			var current = source;
+			current.retain();
+			try {
+				for (int i = 0; i < 12; i++) {
+					long key = id(1, 2501 - 2 * i);
+					var change = singleInsert(key);
+					var next = current.rewrite(1, change, budget).index();
+					current.close();
+					current = next;
+					assertThat(current.pageCount()).as("insert %s", i).isEqualTo(4);
+					assertThat(current.keyDomain(0, 0).keyCount()).isEqualTo(3073 + i);
+					assertThat(source.findLocalReference(0, 0, key)).isZero();
+					assertSinglePageRow(current, current.findLocalReference(0, 0, key), id(1, 900));
+				}
+				var pages = current.keyDomain(0, 0).pageCursor();
+				List<Integer> sizes = new ArrayList<>();
+				while (pages.advance()) {
+					sizes.add(pages.roots());
+				}
+				assertThat(sizes).containsExactly(1024, 524, 512, 1024);
+				List<List<Integer>> shared = new ArrayList<>();
+				current.keyDomain(0, 0)
+						.forEachSharedPageRange(source.keyDomain(0, 0),
+								(oldPage, newPage, count) -> shared.add(List.of(oldPage, newPage, count)));
+				assertThat(shared).containsExactly(List.of(0, 0, 1), List.of(2, 3, 1));
+			} finally {
+				current.close();
+			}
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(initial);
+	}
+
+	@Test
+	void overflowUsesAnUnderfilledSiblingWithinTheShard() {
+		var budget = new TrackingBudget();
+		try (var source = spacedRows(1280);
+				var edited = source.rewrite(1, singleInsert(id(1, 801)), budget).index()) {
+			assertThat(edited.pageCount()).isEqualTo(2);
+			var pages = edited.keyDomain(0, 0).pageCursor();
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.roots()).isEqualTo(641);
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.roots()).isEqualTo(640);
+			for (int i = 1; i <= 1280; i++) {
+				long key = id(1, 2 * i);
+				assertThat(source.keyDomain(0, 0).keyAt(i - 1)).isEqualTo(key);
+				assertThat(edited.keyDomain(0, 0).keyAt(i <= 400 ? i - 1 : i)).isEqualTo(key);
+			}
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
+	@SetSystemProperty(key = SHARD_TARGET_PAGES_PROPERTY, value = "1")
+	void pointOverflowLeavesTheNextShardAndReplacementRowsAlone() {
+		var budget = new TrackingBudget();
+		try (var source = spacedRows(1280);
+				var replaced = source.rewrite(1, singleInsert(id(1, 800)), budget).index();
+				var edited = replaced.rewrite(1, singleInsert(id(1, 801)), budget).index()) {
+			assertThat(source.shardCount()).isEqualTo(2);
+			assertThat(replaced.pageCount()).isEqualTo(2);
+			assertThat(edited.pageCount()).isEqualTo(3);
+			assertThat(edited.shardCount()).isEqualTo(2);
+			assertSinglePageRow(source, source.findLocalReference(0, 0, id(1, 800)), id(1, 500));
+			assertSinglePageRow(edited, edited.findLocalReference(0, 0, id(1, 800)), id(1, 900));
+			assertThat(replaced.findLocalReference(0, 0, id(1, 801))).isZero();
+			List<List<Integer>> shared = new ArrayList<>();
+			edited.keyDomain(0, 0)
+					.forEachSharedPageRange(source.keyDomain(0, 0),
+							(oldPage, newPage, count) -> shared.add(List.of(oldPage, newPage, count)));
+			assertThat(shared).containsExactly(List.of(1, 2, 1));
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	private static ImmutablePagedQuadCsfIndex spacedRows(int count) {
+		List<Row> rows = new ArrayList<>();
+		for (int i = 1; i <= count; i++) {
+			rows.add(new Row(id(1, 2 * i), new long[] { id(1, 500) }, new long[] { 0 }));
+		}
+		return build(1, 0, 0, rows);
+	}
+
+	private static Updates singleInsert(long key) {
+		return new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { false },
+				new long[][] { { id(1, 900) } }, new long[][] { { 0 } });
+	}
+
+	@Test
 	void repeatedPageRewritesFlattenShardDependencyChains() {
 		List<Row> rows = new ArrayList<>();
 		for (int row = 0; row < 5_000; row++) {

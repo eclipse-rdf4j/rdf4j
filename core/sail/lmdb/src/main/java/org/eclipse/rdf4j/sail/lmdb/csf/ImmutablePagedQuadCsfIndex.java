@@ -1611,7 +1611,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 		List<CsfShard.PageSpec> output = new ArrayList<>(end - first);
 		int oldPage = first;
-		for (PageWindow window : windows) {
+		for (int w = 0; w < windows.size(); w++) {
+			PageWindow window = windows.get(w);
 			appendSharedPages(output, oldPage, window.fromPage);
 			int update = window.updateFrom;
 			if (window.toPage - window.fromPage > 1 && window.updateTo == update + 1
@@ -1623,6 +1624,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			} else {
 				CollectingSink sink = new CollectingSink();
 				try (Builder target = new Builder(1, sink)) {
+					int limit = w + 1 < windows.size() ? windows.get(w + 1).fromPage : end;
+					target.partition(0).targetRows = balanceOverflow(window, updates, limit);
 					streamMergedRows(window, updates, target, buffers);
 					target.finishPartitions();
 				}
@@ -1635,6 +1638,39 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		appendSharedPages(output, oldPage, end);
 		CsfShard.PageSpec[] pages = output.toArray(CsfShard.PageSpec[]::new);
 		return new PageRewritePlan(pages, shardSlices(pages));
+	}
+
+	// Keep bulk pages dense. On a point insertion, split only once the hard row limit is exceeded.
+	// A half-full or smaller right sibling bounds extra copy-on-write work and leaves both pages
+	// at most three quarters full (rounded up). Never cross a shard, another edit or a hub extent.
+	private int balanceOverflow(PageWindow window, RowUpdateSource updates, int limit) {
+		int capacity = CompactCsfPageFormat.MAX_ROWS_PER_PAGE;
+		int update = window.updateFrom;
+		if (window.toPage != window.fromPage + 1 || window.updateTo != update + 1
+				|| updates.tombstoneAt(update) || updates.pairCountAt(update) != 1) {
+			return capacity;
+		}
+		int index = shardForPage(window.fromPage);
+		CsfShard shard = shardAt(index);
+		int page = window.fromPage - firstPage(index);
+		if (shard.summaryInt(page, CompactCsfPageFormat.ROW_COUNT_AT) != capacity
+				|| shard.summaryInt(page, CompactCsfPageFormat.QUAD_COUNT_AT) != capacity
+				|| shard.pageIsContinuation(page) || shard.findRow(page, updates.rowAt(update)) >= 0) {
+			return capacity;
+		}
+		int rows = capacity + 1;
+		int next = page + 1;
+		if (window.toPage < limit && next < shard.pageCount() && !shard.pageIsContinuation(next)
+				&& (window.toPage + 1 == pageCount
+						|| !isExtentContinuation(window.toPage + 1, pageLastRow(window.toPage)))) {
+			int siblingRows = shard.summaryInt(next, CompactCsfPageFormat.ROW_COUNT_AT);
+			if (siblingRows <= capacity / 2
+					&& shard.summaryInt(next, CompactCsfPageFormat.QUAD_COUNT_AT) == siblingRows) {
+				window.toPage++;
+				rows += siblingRows;
+			}
+		}
+		return (rows + 1) / 2;
 	}
 
 	private void appendSharedPages(List<CsfShard.PageSpec> output, int from, int to) {
@@ -7689,6 +7725,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private final CsfPageData pending = new CsfPageData();
 		private final CsfPageData.View pageView = new CsfPageData.View();
 		private final CsfPageData.View candidateView = new CsfPageData.View();
+		private int targetRows = CompactCsfPageFormat.MAX_ROWS_PER_PAGE;
 		private long pendingFirstRowOrdinal;
 		private long acceptedRows;
 		private long acceptedQuads;
@@ -7769,7 +7806,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (pending.rowCount == 1) {
 				pendingFirstRowOrdinal = ordinal;
 			}
-			if (pending.rowCount >= CompactCsfPageFormat.MAX_ROWS_PER_PAGE
+			if (pending.rowCount >= targetRows
 					|| pending.roughBytes() >= PENDING_PAGE_ROUGH_BYTES) {
 				flushPending();
 			}
