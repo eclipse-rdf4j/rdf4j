@@ -20,6 +20,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.IRI;
@@ -174,10 +175,11 @@ final class NativeScalarPlan {
 	private final boolean allowVolatile;
 	private final boolean scopedEvaluation;
 	private final StructuralKey structuralKey;
+	private final Pattern preparedRegex;
 
 	private NativeScalarPlan(ValueExpr expression, Map<String, Integer> slotMapping, long dependencyMask,
 			EffectClass effect, ResultKind resultKind, boolean strictCompare, long assuredMask, boolean allowVolatile,
-			boolean scopedEvaluation, StructuralKey structuralKey) {
+			boolean scopedEvaluation, StructuralKey structuralKey, Pattern preparedRegex) {
 		this.expression = expression;
 		this.slotMapping = Map.copyOf(slotMapping);
 		this.dependencyMask = dependencyMask;
@@ -188,6 +190,7 @@ final class NativeScalarPlan {
 		this.allowVolatile = allowVolatile;
 		this.scopedEvaluation = scopedEvaluation;
 		this.structuralKey = structuralKey;
+		this.preparedRegex = preparedRegex;
 	}
 
 	/**
@@ -213,7 +216,22 @@ final class NativeScalarPlan {
 		}
 		return new NativeScalarPlan(ownedExpression, mapping, dependencyMask, effect(ownedExpression), resultKind,
 				strictCompare, assuredMask, allowVolatile, scopedEvaluation,
-				structuralKey(ownedExpression, name -> mapping.getOrDefault(name, -1)));
+				structuralKey(ownedExpression, name -> mapping.getOrDefault(name, -1)), null);
+	}
+
+	// Only the immutable pattern already owned by the parent evaluator travels with the plan.
+	// Matchers, input evaluators and codecs must always be bound separately.
+	NativeScalarPlan withPreparedRegex(Pattern pattern) {
+		if (pattern == null || !(expression instanceof Regex) || effect != EffectClass.PURE
+				|| resultKind != ResultKind.BOOLEAN) {
+			return this;
+		}
+		return new NativeScalarPlan(expression, slotMapping, dependencyMask, effect, resultKind, strictCompare,
+				assuredMask, allowVolatile, scopedEvaluation, structuralKey, pattern);
+	}
+
+	Pattern preparedRegex() {
+		return preparedRegex;
 	}
 
 	static NativeScalarPlan value(ValueExpr expression, LmdbNativeSlotResolver slots, boolean strictCompare,

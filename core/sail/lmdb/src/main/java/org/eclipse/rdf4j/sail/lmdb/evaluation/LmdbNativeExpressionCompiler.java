@@ -177,6 +177,9 @@ public final class LmdbNativeExpressionCompiler {
 			return null;
 		}
 		var compiler = new LmdbNativeExpressionCompiler(source, codec, slots, strictCompare, assuredMask);
+		if (ownedExpression instanceof Regex regex) {
+			return compiler.finishCompilation(compiler.compileRegex(regex, scalarPlan));
+		}
 		var compiled = compiler.finishCompilation(compiler.compileTruth(ownedExpression, expr, declined));
 		return compiled == null ? null
 				: new LmdbNativeCompiledTruth(compiled.requiredMask, compiled.evaluator, scalarPlan,
@@ -244,7 +247,10 @@ public final class LmdbNativeExpressionCompiler {
 		if (compiler == null) {
 			return null;
 		}
-		var compiled = compiler.finishCompilation(compiler.compileTruth(plan.expression()));
+		var expression = plan.expression();
+		var compiled = compiler.finishCompilation(expression instanceof Regex regex && plan.preparedRegex() != null
+				? compiler.bindRegex(regex, plan.preparedRegex(), null)
+				: compiler.compileTruth(expression));
 		return compiled == null ? null : new LmdbNativeCompiledBoolean(compiled.requiredMask, compiled.evaluator, plan);
 	}
 
@@ -524,7 +530,7 @@ public final class LmdbNativeExpressionCompiler {
 			return compileFunctionTruth((FunctionCall) expr);
 		}
 		if (expr instanceof Regex) {
-			return compileRegex((Regex) expr);
+			return compileRegex((Regex) expr, null);
 		}
 		if (expr instanceof IsURI || expr instanceof IsResource || expr instanceof IsLiteral || expr instanceof IsBNode
 				|| expr instanceof IsTriple || expr instanceof IsNumeric) {
@@ -1162,7 +1168,7 @@ public final class LmdbNativeExpressionCompiler {
 		return matches ? TRUE : FALSE;
 	}
 
-	private LmdbNativeCompiledTruth compileRegex(Regex regex) {
+	private LmdbNativeCompiledTruth compileRegex(Regex regex, NativeScalarPlan plan) {
 		String patternText = constantString(regex.getPatternArg());
 		String flagsText = regex.getFlagsArg() == null ? "" : constantString(regex.getFlagsArg());
 		if (patternText == null || flagsText == null) {
@@ -1170,21 +1176,25 @@ public final class LmdbNativeExpressionCompiler {
 		}
 		Integer flags = regexFlags(flagsText);
 		if (flags == null) {
-			return invalidRegex(regex);
+			return invalidRegex(regex, plan);
 		}
 		Pattern pattern;
 		try {
 			pattern = Pattern.compile(patternText, flags);
 		} catch (PatternSyntaxException e) {
-			return invalidRegex(regex);
+			return invalidRegex(regex, plan);
 		}
+		return bindRegex(regex, pattern, plan == null ? null : plan.withPreparedRegex(pattern));
+	}
+
+	private LmdbNativeCompiledTruth bindRegex(Regex regex, Pattern pattern, NativeScalarPlan plan) {
 		LmdbNativeCompiledString text = compileString(regex.getArg());
 		if (text == null) {
 			return null;
 		}
 		var lexical = NativeLexicalInteger.bind(regex.getArg(), slots, source, codec,
 				NativeLexicalInteger.regexOperation(regex));
-		return truth(text.requiredMask, row -> {
+		return new LmdbNativeCompiledTruth(text.requiredMask, row -> {
 			if (lexical != null && !text.invocationShared()) {
 				int match = lexical.evaluate(row, row.id(lexical.slot()));
 				if (match >= 0) {
@@ -1193,14 +1203,14 @@ public final class LmdbNativeExpressionCompiler {
 			}
 			String value = text.evaluator.eval(row);
 			return value == null ? ERROR : pattern.matcher(value).find() ? TRUE : FALSE;
-		});
+		}, plan);
 	}
 
-	private LmdbNativeCompiledTruth invalidRegex(Regex regex) {
+	private LmdbNativeCompiledTruth invalidRegex(Regex regex, NativeScalarPlan plan) {
 		// Keep the original eligibility and dependency mask. A static error never consumes its input text.
 		LmdbNativeCompiledString input = invocationCompiler == null ? compileString(regex.getArg())
 				: invocationCompiler.probe(() -> compileString(regex.getArg()));
-		return input == null ? null : truth(input.requiredMask, row -> ERROR);
+		return input == null ? null : new LmdbNativeCompiledTruth(input.requiredMask, row -> ERROR, plan);
 	}
 
 	/** Mirrors the generic flag parsing exactly; {@code null} marks an unknown flag (a SPARQL type error). */

@@ -186,6 +186,52 @@ class LmdbNativeScalarPlanTest {
 	}
 
 	@Test
+	void invalidOuterRegexNeverBorrowsNestedPattern() {
+		var source = mock(NativeLmdbQuerySource.class);
+		var codec = mock(LmdbNativeValueCodec.class);
+		when(source.nativeValueCodec()).thenReturn(codec);
+		when(codec.decode(42L, ValuePosition.NONE)).thenReturn(stringValue("true"));
+		for (String outer : new String[] { "[", "false" }) {
+			var inner = new Regex(new Str(Var.of("value")), new ValueConstant(literal("true")), null);
+			var expression = new Regex(new Str(inner), new ValueConstant(literal(outer)), null);
+			var filter = LmdbNativeExpressionCompiler.compileBoolean(expression, source, name -> 0, false);
+			assertThat(filter).isNotNull();
+			var worker = filter.bindForWorker(new NativeScalarPlan.WorkerContext(source, codec, null));
+			assertThat(filter.accept(reader(42L))).isFalse();
+			assertThat(worker.accept(reader(42L))).as("outer regex %s", outer).isFalse();
+		}
+	}
+
+	@Test
+	void constantRegexReusesOnlyThePreparedPattern() {
+		var source = mock(NativeLmdbQuerySource.class);
+		var first = mock(LmdbNativeValueCodec.class);
+		var second = mock(LmdbNativeValueCodec.class);
+		when(source.nativeValueCodec()).thenReturn(first);
+		when(first.decode(42L, ValuePosition.NONE)).thenReturn(stringValue("CAFÉ-one"));
+		when(second.decode(42L, ValuePosition.NONE)).thenReturn(stringValue("other"));
+		String regex = "café-([a-z]+)";
+		var expression = new Regex(new Str(Var.of("value")), new ValueConstant(literal(regex)),
+				new ValueConstant(literal("i")));
+		try (var compiler = mockStatic(Pattern.class, CALLS_REAL_METHODS)) {
+			var filter = LmdbNativeExpressionCompiler.compileBoolean(expression, source, name -> 0, false);
+			assertThat(filter).isNotNull();
+			var sibling = new NativeScalarPlan.WorkerContext(mock(NativeLmdbQuerySource.class), second, null);
+			var worker = filter.bindForWorker(sibling);
+			var original = filter.bindForWorker(new NativeScalarPlan.WorkerContext(source, first, null));
+			assertThat(filter.accept(reader(42L))).isTrue();
+			assertThat(worker.accept(reader(42L))).isFalse();
+			assertThat(original.accept(reader(42L))).isTrue();
+			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+			expression.setFlagsArg(new ValueConstant(literal("")));
+			var fresh = LmdbNativeExpressionCompiler.compileBoolean(expression, source, name -> 0, false);
+			assertThat(fresh.accept(reader(42L))).isFalse();
+			assertThat(original.accept(reader(42L))).isTrue();
+			compiler.verify(() -> Pattern.compile(regex, 0));
+		}
+	}
+
+	@Test
 	void nativeReplacePrecompilesTheBoundRegexAndFlags() {
 		var codec = mock(LmdbNativeValueCodec.class);
 		when(codec.decode(42L, ValuePosition.NONE)).thenReturn(stringValue("CAFÉ-one"));
