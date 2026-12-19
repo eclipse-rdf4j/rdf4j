@@ -146,13 +146,18 @@ final class LmdbNativeLexicalTopK {
 		try (var reader = row.source.openWorkerDictionaryReader();
 				var dependent = join == null ? null : row.source.newProbe(row.cursorCancellation())) {
 			// Only an unconditional driver can seed an order threshold without probing its join.
-			if ((join == null || iri || view.lexicalPageCount() < 0) && !visit(view, capacity, null, null)) {
+			if ((join == null || iri || view.lexicalPageCount() < 0) && !visit(view, capacity, null, null, null)) {
 				return null;
 			}
 			var metrics = step.explainSortMetrics();
 			try (var sort = step.querySort(row, packed.length, comparator, capacity, metrics)) {
-				if (!visit(view, capacity, sort, dependent)) {
-					return null;
+				boolean reorder = join != null && !iri && expression == null && filter == null
+						&& view.lexicalPageCount() == view.pageCount();
+				try (var memory = reorder ? row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserveIfAvailable(PageOrder.BYTES) : null) {
+					if (!visit(view, capacity, sort, dependent, memory == null ? null : new PageOrder())) {
+						return null;
+					}
 				}
 				try (var sorted = sort.sortedRows()) {
 					var result = step.projectSortedRows(sorted, step.sortLayout, capacity, values, step.distinct,
@@ -172,7 +177,8 @@ final class LmdbNativeLexicalTopK {
 
 	// The header pass (sort == null) only tightens the cutoff. In both passes a complete group
 	// can be rejected before opening any cursor into its pages. Never count skipped work twice.
-	private boolean visit(NativeAdjacency view, int capacity, NativeSpillSort sort, NativeProbe dependent)
+	private boolean visit(NativeAdjacency view, int capacity, NativeSpillSort sort, NativeProbe dependent,
+			PageOrder order)
 			throws IOException {
 		long count = view.pageCount();
 		boolean overlay = view.lexicalPageCount() < 0;
@@ -187,6 +193,12 @@ final class LmdbNativeLexicalTopK {
 				if (sort != null) {
 					skippedGroups++;
 					skipped += end - start;
+				}
+				continue;
+			}
+			if (order != null && order.prepare(view, start, (int) (end - start))) {
+				if (!order.collectRange(view, start, (int) (end - start), sort, dependent)) {
+					return false;
 				}
 				continue;
 			}
@@ -243,6 +255,67 @@ final class LmdbNativeLexicalTopK {
 			}
 		}
 		return true;
+	}
+
+	/**
+	 * Reuse one bounded permutation per query. Only move pages with strictly disjoint leading keys: equal prefixes can
+	 * hide tied rows whose original encounter ordinals matter at the slice boundary.
+	 */
+	private final class PageOrder {
+		private static final long BYTES = 256L + LEXICAL_GROUP_PAGES * (2L * Long.BYTES + Integer.BYTES);
+		private final long[] low = new long[LEXICAL_GROUP_PAGES];
+		private final long[] high = new long[LEXICAL_GROUP_PAGES];
+		private final int[] order = new int[LEXICAL_GROUP_PAGES];
+
+		boolean prepare(NativeAdjacency view, long start, int size) {
+			boolean changed = false;
+			for (int i = 0; i < size; i++) {
+				row.cancellation.check();
+				if (!view.readLexicalBounds(start + i, bounds) || bounds[0] == 0 && bounds[1] != -1) {
+					return false;
+				}
+				low[i] = bounds[2];
+				high[i] = bounds[3];
+				int at = i;
+				while (at > 0 && worse(Long.compareUnsigned(low[order[at - 1]], low[i]))) {
+					order[at] = order[at - 1];
+					at--;
+				}
+				if (at > 0 && !before(order[at - 1], i) || at < i && !before(i, order[at + 1])) {
+					return false;
+				}
+				order[at] = i;
+				changed |= at != i;
+			}
+			return changed;
+		}
+
+		private boolean before(int left, int right) {
+			return ascending ? Long.compareUnsigned(high[left], low[right]) < 0
+					: Long.compareUnsigned(low[left], high[right]) > 0;
+		}
+
+		boolean collectRange(NativeAdjacency view, long start, int size, NativeSpillSort sort, NativeProbe dependent)
+				throws IOException {
+			for (int i = 0; i < size; i++) {
+				row.cancellation.check();
+				int index = order[i];
+				long best = ascending ? low[index] : high[index];
+				// Only collect() can tighten a joined cutoff, after the dependent rows have filled the heap.
+				if (cutoff != null && worse(Long.compareUnsigned(best, cutoffPrefix))) {
+					skipped += size - i;
+					break;
+				}
+				long page = start + index;
+				try (var cursor = view.openPageCursor(page, page + 1)) {
+					if (cursor == null || !cursor.advance()) {
+						return false;
+					}
+					collect(cursor, sort, dependent, true);
+				}
+			}
+			return true;
+		}
 	}
 
 	private int iriDecision(NativeAdjacency view, long page) {
