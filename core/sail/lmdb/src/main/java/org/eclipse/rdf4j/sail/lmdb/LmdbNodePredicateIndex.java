@@ -205,13 +205,14 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 		public synchronized MemoryReservation reserve(long nativeBytes, long javaBytes) {
 			// Serialize admission with lexical reclaim, never the actual encoding or native copy.
 			beforeReservation.accept(Math.addExact(nativeBytes, javaBytes));
-			MemoryReservation reservation = incremental.reserve(nativeBytes, javaBytes);
 			if (nativeBytes == 0) {
-				return reservation;
+				return incremental.reserve(0, javaBytes);
 			}
+			// Allocate the wrapper before evaluating the reservation argument. Once admitted, only
+			// field assignments remain in the record constructor. Failed admission aborts the build.
 			this.nativeBytes.addAndGet(nativeBytes);
 			shardMetadataBytes = Math.addExact(shardMetadataBytes, javaBytes);
-			return new ShardReservation(reservation, this.nativeBytes);
+			return new ShardReservation(incremental.reserve(nativeBytes, javaBytes), this.nativeBytes);
 		}
 	}
 

@@ -25,11 +25,13 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.math.BigInteger;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -296,6 +298,41 @@ class LmdbNativeGroupedLengthFoldTest {
 	}
 
 	@Test
+	void firstPhaseRecordingCanOverlapNativeWarmup(@TempDir Path cold) throws Exception {
+		// A reused Surefire VM has already registered the event and cannot exercise cold registration.
+		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+		for (int i = 0; i < 6; i++) {
+			Path output = cold.resolve("child-" + i + ".txt");
+			var child = new ProcessBuilder(java, "-XX:ActiveProcessorCount=" + (i % 3 + 1), "-Xmx512m",
+					"--enable-native-access=ALL-UNNAMED", "-cp", System.getProperty("java.class.path"),
+					getClass().getName(), Files.createDirectory(cold.resolve("store-" + i)).toString())
+							.redirectErrorStream(true)
+							.redirectOutput(output.toFile())
+							.start();
+			try {
+				assertThat(child.waitFor(60, TimeUnit.SECONDS)).isTrue();
+				assertThat(child.exitValue()).as("cold recording: %s", Files.readString(output)).isZero();
+			} finally {
+				if (child.isAlive()) {
+					child.destroyForcibly();
+					child.waitFor();
+				}
+			}
+		}
+	}
+
+	static void main(String[] args) throws IOException {
+		var fixture = new LmdbNativeGroupedLengthFoldTest();
+		fixture.directory = Path.of(args[0]);
+		fixture.setUp();
+		try {
+			fixture.reversibleEndpointLoadsAndProjectionAliasesUseTheSameFold();
+		} finally {
+			fixture.tearDown();
+		}
+	}
+
+	@Test
 	void reversibleEndpointLoadsAndProjectionAliasesUseTheSameFold() throws IOException {
 		try (var connection = repository.getConnection()) {
 			var factory = connection.getValueFactory();
@@ -309,7 +346,7 @@ class LmdbNativeGroupedLengthFoldTest {
 			connection.add(shared, predicate, secondKey);
 			connection.add(second, predicate, firstKey);
 			connection.commit();
-			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			boolean built = AdjacencyEngagementTestAccess.buildNow(store);
 
 			String query = """
 					SELECT (SUM(?length) AS ?total) {
@@ -320,8 +357,11 @@ class LmdbNativeGroupedLengthFoldTest {
 					    } }
 					}
 					""".formatted(PREDICATE);
-			assertThat(total(evaluate(connection, query, false))).isEqualTo(24L);
-			assertThat(phases(connection, query)).contains(FOLD, WEIGHTED).doesNotContain("spill");
+			var expected = evaluate(connection, query, false);
+			var observed = phases(connection, query, expected);
+			assertThat(built).isTrue();
+			assertThat(total(expected)).isEqualTo(24L);
+			assertThat(observed).contains(FOLD, WEIGHTED).doesNotContain("spill");
 		}
 	}
 
@@ -630,7 +670,11 @@ class LmdbNativeGroupedLengthFoldTest {
 	}
 
 	private List<String> phases(SailRepositoryConnection connection, String query) throws IOException {
-		List<BindingSet> expected = evaluate(connection, query, false);
+		return phases(connection, query, evaluate(connection, query, false));
+	}
+
+	private List<String> phases(SailRepositoryConnection connection, String query, List<BindingSet> expected)
+			throws IOException {
 		Path trace = directory.resolve("grouped-length.jfr");
 		try (Recording recording = new Recording()) {
 			recording.enable(NativeExecutionPhaseEvent.class).withThreshold(Duration.ZERO);
