@@ -14168,7 +14168,10 @@ class LmdbSailStore implements SailStore {
 
 	private Optional<DegreeSynopsis> accessDegreeSynopsis(LmdbAdjacencyReadView view, boolean explicit,
 			StorageRequest request, SnapshotScope scope) {
-		if (view == null || !unrestrictedQuads(request) || request.subject() >= 0L || request.object() >= 0L) {
+		if (view == null || !LmdbDirectAdjacencyStore.plannerStatsEnabled()
+				|| request.graphScope() != GraphScope.QUADS || request.range() != null
+				|| request.subject() != LmdbValue.UNKNOWN_ID || request.object() != LmdbValue.UNKNOWN_ID
+				|| request.context() != LmdbValue.UNKNOWN_ID) {
 			return Optional.empty();
 		}
 		return directAdjacency.planningDegreeSynopsis(view, request.predicate(), request.bySubject(), explicit, scope);

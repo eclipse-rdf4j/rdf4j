@@ -181,16 +181,16 @@ final class MultiJoinPlan implements SlotPlan {
 		long initialBoundMask = row.boundMask() | guaranteedMask;
 		long loweringOnlyMask = guaranteedMask & ~row.boundMask();
 		OrderedPlan incumbent = derive(initialBoundMask, false);
-		if (children.length < 2 || loweringOnlyMask == 0L && !pricesRepeatedStar(row, initialBoundMask)
+		if (children.length < 2 || loweringOnlyMask == 0L && !pricesCorrelatedStar(row, initialBoundMask)
 				|| !canReorderForLowering(row, initialBoundMask)) {
 			return incumbent;
 		}
 		return costedLoweringOrder(row, initialBoundMask, incumbent);
 	}
 
-	// At top level only reconsider a repeated, unrestricted edge pair followed by an independent third arm.
+	// At top level only reconsider an unrestricted, correlated edge pair followed by an independent third arm.
 	// The result is snapshot-specific and must never enter the mask-only order cache.
-	private boolean pricesRepeatedStar(RowState row, long mask) {
+	private boolean pricesCorrelatedStar(RowState row, long mask) {
 		if (children.length != 3 || filters.length != 0 || !(children[2] instanceof PatternPlan third)
 				|| !third.plainPredicate() || !third.s.hasSlot() || !third.o.hasSlot()
 				|| (third.producedMask() & mask) != 0 || !(children[0] instanceof PatternPlan first)
@@ -199,7 +199,7 @@ final class MultiJoinPlan implements SlotPlan {
 		}
 		long shared = first.producedMask() & children[1].producedMask();
 		return shared != 0 && (third.producedMask() & (first.producedMask() | children[1].producedMask())) == shared
-				&& Double.isFinite(LmdbNativeAdjacencyOverlap.edgeProduct(first, children[1], row, mask));
+				&& Double.isFinite(LmdbNativeAdjacencyOverlap.expectedProduct(first, children[1], row, mask));
 	}
 
 	private boolean canReorderForLowering(RowState row, long initialBoundMask) {
@@ -1282,13 +1282,9 @@ final class JoinPlan implements SlotPlan {
 		if (exact != null) {
 			return exact.innerRows();
 		}
-		double product = LmdbNativeAdjacencyOverlap.edgeProduct(left, right, row, boundMask);
+		double product = LmdbNativeAdjacencyOverlap.expectedProduct(left, right, row, boundMask);
 		if (Double.isFinite(product)) {
 			return product;
-		}
-		double correlated = LmdbNativeAdjacencyOverlap.exactPair(left, right, row, boundMask);
-		if (Double.isFinite(correlated)) {
-			return correlated;
 		}
 		double leftRows = LmdbNativeWork.rowsOut(left, row, boundMask);
 		if (Double.isNaN(leftRows)) {

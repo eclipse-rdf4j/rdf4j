@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAttemptMetrics.PhysicalTrace;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAttemptMetrics.Terminal;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -42,8 +43,8 @@ class LmdbFanoutRouteVerificationTest {
 	void fanoutRoute(boolean skew, boolean force, @TempDir File directory) {
 		System.setProperty("rdf4j.lmdb.adjacency.degreeSynopsis.directions", "0");
 		System.clearProperty("rdf4j.lmdb.directAdjacency.plannerStats.enabled");
-		long old = run(skew, force, false, directory);
-		long next = run(skew, force, true, directory);
+		long old = run(skew, force, false, directory, false);
+		long next = run(skew, force, true, directory, false);
 		if (!force) {
 			assertThat(old).isEqualTo(skew ? 336 : 144);
 			assertThat(next).isEqualTo(old);
@@ -57,9 +58,19 @@ class LmdbFanoutRouteVerificationTest {
 		}
 	}
 
-	private long run(boolean skew, boolean force, boolean enabled, File directory) {
+	@Test
+	@RestoreSystemProperties
+	void sampledPrefixChangesThirdProbe(@TempDir File directory) {
+		System.clearProperty("rdf4j.lmdb.directAdjacency.plannerStats.enabled");
+		System.setProperty("rdf4j.lmdb.adjacency.degreeSynopsis.directions", "0");
+		assertThat(run(true, true, false, directory, true)).isEqualTo(1 + 544 + 1600);
+		System.setProperty("rdf4j.lmdb.adjacency.degreeSynopsis.directions", "8");
+		assertThat(run(true, true, true, directory, true)).isEqualTo(1 + 544 + 1088);
+	}
+
+	private long run(boolean skew, boolean force, boolean enabled, File directory, boolean sampledPair) {
 		String name = "rdf4j.lmdb.adjacency.edgeFanout";
-		if (enabled) {
+		if (enabled && !sampledPair) {
 			System.clearProperty(name);
 		} else {
 			System.setProperty(name, "false");
@@ -78,25 +89,32 @@ class LmdbFanoutRouteVerificationTest {
 			var expected = new ArrayList<String>();
 			var vf = repository.getValueFactory();
 			connection.begin();
-			for (int i = 0; i < 4; ++i) {
-				int count = skew ? (i == 0 ? 9 : 1) : 3;
+			int subjects = sampledPair ? 512 : 4;
+			int tail = sampledPair ? 2 : 4;
+			for (int i = 0; i < subjects; ++i) {
+				int count = skew ? (i == 0 ? (sampledPair ? 33 : 9) : 1) : 3;
 				var subject = vf.createIRI("urn:s:" + i);
 				for (int j = 0; j < count; ++j) {
 					connection.add(subject, vf.createIRI("urn:p"), vf.createIRI("urn:o:" + j));
+					if (sampledPair) {
+						connection.add(subject, vf.createIRI("urn:r"), vf.createIRI("urn:o:" + j));
+					}
 					for (int k = 0; k < count; ++k) {
-						for (int l = 0; l < 4; ++l) {
+						for (int l = 0; l < tail; ++l) {
 							expected.add(subject.stringValue() + "/urn:o:" + j + "/urn:o:" + k + "/urn:o:" + l);
 						}
 					}
 				}
-				for (int j = 0; j < 4; ++j) {
+				for (int j = 0; j < tail; ++j) {
 					connection.add(subject, vf.createIRI("urn:q"), vf.createIRI("urn:o:" + j));
 				}
 			}
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			var query = connection.prepareTupleQuery(QueryLanguage.SPARQL,
-					"SELECT ?s ?a ?b ?c WHERE { ?s <urn:p> ?a . ?s <urn:p> ?b . ?s <urn:q> ?c }", null);
+					"SELECT ?s ?a ?b ?c WHERE { ?s <urn:p> ?a . ?s <%s> ?b . ?s <urn:q> ?c }"
+							.formatted(sampledPair ? "urn:r" : "urn:p"),
+					null);
 			query.setIncludeInferred(false);
 			if (force) {
 				query.setForcedLmdbExecutionStrategy("irKernelInterpreted");
@@ -117,7 +135,7 @@ class LmdbFanoutRouteVerificationTest {
 						.sorted()
 						.toList();
 				expected.sort(null);
-				assertThat(actual).hasSize(skew ? 336 : 144).isEqualTo(expected);
+				assertThat(actual).hasSize(sampledPair ? 3200 : skew ? 336 : 144).isEqualTo(expected);
 			} finally {
 				LmdbNativeDispatchLoop.observeSelections(null);
 			}
@@ -142,8 +160,13 @@ class LmdbFanoutRouteVerificationTest {
 			}
 			assertThat(serving.serving()).isEqualTo("irKernelInterpreted");
 			assertThat(patterns).hasSize(3);
-			assertThat(patterns).extracting(op -> op.observed().acceptedRows())
-					.containsExactlyInAnyOrder(12L, skew ? (enabled ? 48L : 84L) : 36L, skew ? 336L : 144L);
+			if (sampledPair) {
+				assertThat(patterns).extracting(op -> op.observed().acceptedRows())
+						.containsExactlyInAnyOrder(544L, enabled ? 1088L : 1600L, 3200L);
+			} else {
+				assertThat(patterns).extracting(op -> op.observed().acceptedRows())
+						.containsExactlyInAnyOrder(12L, skew ? (enabled ? 48L : 84L) : 36L, skew ? 336L : 144L);
+			}
 			assertThat(patterns).filteredOn(op -> "ADJACENCY".equals(op.bound().access())).hasSize(2);
 			return patterns.stream().mapToLong(op -> op.observed().physicalLookups()).sum();
 		} finally {
