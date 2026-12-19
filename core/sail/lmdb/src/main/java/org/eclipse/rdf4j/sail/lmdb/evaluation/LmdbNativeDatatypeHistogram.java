@@ -25,7 +25,6 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
-import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -44,12 +43,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 /**
  * Physical plan for the literal datatype histogram shape — {@code GROUP BY DATATYPE(?o)} with {@code COUNT(*)} or
  * {@code COUNT(DISTINCT ?o)} under a {@code FILTER(isLiteral(?o))} over one statement pattern: the scan runs as prefix
- * runs on the value position, so the datatype is resolved once per DISTINCT value id (not once per row) and each run
- * contributes its row count, or one distinct object, to the histogram bucket. Value ids embed the value type:
- * non-literals are dismissed with one bit test, inlined literals map to their datatype through a tiny per-type-code
- * cache (one representative value resolved per code), and only non-inlined literal references pay a dictionary lookup —
- * once per distinct literal. Large scans run partitioned on the shared pool with run-aligned boundaries and per-worker
- * histograms merged at the end.
+ * runs on the value position. Each run contributes its row count or one distinct object. Inline and tagged literal IDs
+ * identify their own datatype. Only generic references need a literal header lookup. Large scans use run-aligned
+ * boundaries and merge per-worker histograms.
  */
 @Experimental
 final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
@@ -584,17 +580,15 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 		private final NativeLmdbQuerySource resolverSource;
 		private final NativeCancellationToken cancellation;
 		private final LmdbAdjacencyOptimizationTelemetry telemetry;
-		private final long[] inlinedRepresentatives;
-		private final AggContext dictionary;
+		private final NativeStructuralCounts histogram;
+		private AggContext dictionary;
 
 		DatatypeResolver(NativeLmdbQuerySource resolverSource, LmdbAdjacencyOptimizationTelemetry telemetry,
 				NativeCancellationToken cancellation, NativeStructuralCounts histogram) {
 			this.resolverSource = resolverSource;
 			this.telemetry = telemetry;
 			this.cancellation = cancellation;
-			histogram.reserveWorkspace(16L + 65L * Long.BYTES);
-			inlinedRepresentatives = new long[65];
-			dictionary = histogram.valueCache(resolverSource);
+			this.histogram = histogram;
 		}
 
 		/** The datatype IRI of the literal id, or null when the id is not a literal. */
@@ -603,11 +597,11 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 			if (id == 0L || id == NativeLmdbQuerySource.UNKNOWN_ID) {
 				return null;
 			}
-			int type = ValueIds.getIdType(id);
-			if (type == ValueIds.T_CORE_LITERAL) {
-				CoreDatatype coreDatatype = ValueIds.coreDatatypeOfCoreLiteral(id);
-				return coreDatatype == CoreDatatype.NONE ? null : coreDatatype.getIri();
+			int tag = ValueIds.encodedCoreDatatypeTag(id);
+			if (tag != 0) {
+				return ValueIds.coreDatatypeForTag(tag).getIri();
 			}
+			int type = ValueIds.getIdType(id);
 			if (type == ValueIds.T_URI || type == ValueIds.T_BNODE || type == ValueIds.T_TRIPLE
 					|| type == ValueIds.T_PTR) {
 				return null;
@@ -619,16 +613,7 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 				}
 				return referencedDatatype(id, resolverSource.literalDatatypeId(id));
 			}
-			// inlined literal: every id of one type code carries the same datatype — resolve one representative
-			if (type < ValueIds.T_DOUBLE || type > 63) {
-				throw new QueryEvaluationException("Unsupported literal storage type " + type);
-			}
-			int representativeIndex = type + 1;
-			if (inlinedRepresentatives[representativeIndex] == 0L) {
-				inlinedRepresentatives[representativeIndex] = id;
-			}
-			Value value = dictionary.value(inlinedRepresentatives[representativeIndex], positionMask);
-			return value instanceof Literal literal ? literal.getDatatype() : null;
+			throw new QueryEvaluationException("Unsupported literal storage type " + type);
 		}
 
 		private IRI referencedDatatype(long literalId, long datatypeId) {
@@ -640,6 +625,9 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 			}
 			if (datatypeId == 0L) {
 				return XSD.STRING;
+			}
+			if (dictionary == null) {
+				dictionary = histogram.valueCache(resolverSource);
 			}
 			Value value = dictionary.value(datatypeId);
 			return value instanceof IRI iri ? iri : null;
@@ -845,19 +833,22 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 	}
 
 	private final class LiteralHeaderBatch {
-		private final long[] ids;
-		private final long[] multiplicities;
-		private final long[] datatypeIds;
+		private long[] ids;
+		private long[] multiplicities;
+		private long[] datatypeIds;
 		private int size;
 
 		LiteralHeaderBatch(NativeStructuralCounts histogram) {
-			histogram.reserveWorkspace(64L + 3L * (16L + (long) LITERAL_HEADER_BATCH_SIZE * Long.BYTES));
-			ids = new long[LITERAL_HEADER_BATCH_SIZE];
-			multiplicities = new long[LITERAL_HEADER_BATCH_SIZE];
-			datatypeIds = new long[LITERAL_HEADER_BATCH_SIZE];
+			histogram.reserveWorkspace(64L);
 		}
 
 		void add(long id, long multiplicity, DatatypeResolver resolver, NativeStructuralCounts histogram) {
+			if (ids == null) {
+				histogram.reserveWorkspace(3L * (16L + (long) LITERAL_HEADER_BATCH_SIZE * Long.BYTES));
+				ids = new long[LITERAL_HEADER_BATCH_SIZE];
+				multiplicities = new long[LITERAL_HEADER_BATCH_SIZE];
+				datatypeIds = new long[LITERAL_HEADER_BATCH_SIZE];
+			}
 			ids[size] = id;
 			multiplicities[size] = multiplicity;
 			size++;
