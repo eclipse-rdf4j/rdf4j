@@ -39,6 +39,33 @@ import org.junit.jupiter.api.Test;
 
 class StructuralCountCursorTest {
 	@Test
+	void mixedTagsLeaveTheUnpublishedWordForScalarReplay() {
+		var left = mock(NativeAdjacency.class);
+		var right = mock(NativeAdjacency.class);
+		long[] keys = new long[96];
+		long[] weights = new long[keys.length];
+		Arrays.setAll(keys, i -> (long) i << 7 | 2L);
+		Arrays.fill(weights, 2L);
+		// Omit the first key and keep a strictly increasing sequence through the first word.
+		long[] other = Arrays.copyOfRange(keys, 1, keys.length);
+		other[70]++;
+		var aPages = pages(new long[][] { keys }, new long[][] { weights }, 0, 1);
+		var bPages = pages(new long[][] { other }, new long[][] { Arrays.copyOf(weights, other.length) }, 0, 1);
+		when(left.openPageCursor()).thenReturn(aPages);
+		when(right.openPageCursor()).thenReturn(bPages);
+		try (var a = StructuralCountCursor.open(left, 0, -1, false, null);
+				var b = StructuralCountCursor.open(right, 0, -1, false, null)) {
+			assertTrue(a.refill());
+			var inputs = new StructuralCountCursor[] { a, b };
+			assertEquals(63 * 4, StructuralCountKernel.innerPair(inputs, a, -1, null));
+			assertEquals(keys[64], a.keys[a.index]);
+			assertEquals(keys[64], b.keys[b.index]);
+			assertEquals(0, b.degree(keys[71]));
+			assertEquals(2, b.degree(keys[72]));
+		}
+	}
+
+	@Test
 	void degreeOnlyScanAvoidsExpandingContinuationPages() {
 		var view = mock(NativeAdjacency.class);
 		when(view.supportsKeyEnumeration()).thenReturn(true);

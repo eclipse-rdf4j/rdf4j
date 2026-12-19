@@ -40,6 +40,47 @@ class LmdbNativeStructuralKernelTest {
 	private static final Input C = new Input(2);
 
 	@Test
+	void overlappingDomainsReduceScalarAndGroupedBags() {
+		long[][] degrees = new long[3][195];
+		for (int i = 0; i < degrees[0].length; i++) {
+			degrees[0][i] = 2;
+			degrees[1][i] = i % 5 == 0 ? 0 : 3;
+			degrees[2][i] = i % 7 == 0 ? 0 : 4;
+		}
+		for (var op : new Op[] { Op.NOT_EXISTS, Op.OPTIONAL, Op.EXISTS, Op.JOIN }) {
+			for (var shape : new Expr[] { new Binary(op, A, new Binary(Op.JOIN, B, C)),
+					new Binary(op, new Binary(Op.JOIN, A, B), C) }) {
+				for (boolean distinct : new boolean[] { false, true }) {
+					var program = new LmdbNativeStructuralKernel(shape, 3, 0, distinct);
+					BigInteger expected = BigInteger.ZERO;
+					for (int i = 0; i < degrees[0].length; i++) {
+						expected = expected
+								.add(program.wide(new long[] { degrees[0][i], degrees[1][i], degrees[2][i] }));
+					}
+					parity(shape, 0, distinct, expected, true, degrees);
+				}
+			}
+		}
+	}
+
+	@Test
+	void overlappingGroupsResumeAtOverflowWithoutReplayingPriorKeys() {
+		long[] left = new long[1100];
+		long[] right = new long[1100];
+		Arrays.fill(left, 2L);
+		Arrays.fill(right, 3L);
+		right[0] = 0;
+		right[1020] = 0;
+		left[140] = 1L << 62;
+		left[1025] = 1L << 61;
+		var wide = BigInteger.valueOf(3).multiply(BigInteger.valueOf((1L << 62) + (1L << 61)));
+		parity(new Binary(Op.OPTIONAL, A, B), 0, false,
+				wide.add(BigInteger.valueOf(1096 * 6 + 4)), true, left, right);
+		parity(new Binary(Op.NOT_EXISTS, A, B), 0, false, BigInteger.valueOf(4), true, left, right);
+		parity(new Binary(Op.JOIN, A, B), 1, false, wide.add(BigInteger.valueOf(1096 * 6)), true, left, right);
+	}
+
+	@Test
 	void overlappingExistsUsesAlignedWordsWithoutMultiplyingWitnesses() {
 		String setting = "rdf4j.lmdb.directAdjacency.weightedWords";
 		String prior = System.setProperty(setting, "true");
@@ -202,6 +243,11 @@ class LmdbNativeStructuralKernelTest {
 	}
 
 	private static void parity(Expr expr, int driver, boolean distinct, BigInteger expected, long[]... inputs) {
+		parity(expr, driver, distinct, expected, false, inputs);
+	}
+
+	private static void parity(Expr expr, int driver, boolean distinct, BigInteger expected, boolean requireBatches,
+			long[]... inputs) {
 		var program = new LmdbNativeStructuralKernel(expr, inputs.length, driver, distinct);
 		String sync = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY;
 		String previous = System.setProperty(sync, "true");
@@ -224,7 +270,10 @@ class LmdbNativeStructuralKernelTest {
 					assertThat(kernel.count(cursors, program::wide)).isEqualTo(expected);
 					assertThat(entries.interpreted).isEqualTo(kernel == program ? 1L : 0L);
 					assertThat(entries.generated).isEqualTo(kernel == compiled ? 1L : 0L);
-					checkGroups(program, kernel, inputs);
+					if (requireBatches) {
+						assertThat(cursors[driver].alignedBatches).as("scalar %s", expr).isPositive();
+					}
+					checkGroups(program, kernel, inputs, requireBatches);
 				} finally {
 					for (var cursor : cursors) {
 						cursor.close();
@@ -246,7 +295,8 @@ class LmdbNativeStructuralKernelTest {
 		}
 	}
 
-	private static void checkGroups(LmdbNativeStructuralKernel program, StructuralCountKernel kernel, long[][] inputs) {
+	private static void checkGroups(LmdbNativeStructuralKernel program, StructuralCountKernel kernel, long[][] inputs,
+			boolean requireBatches) {
 		var cursors = Arrays.stream(inputs)
 				.map(LmdbNativeStructuralKernelTest::cursor)
 				.toArray(StructuralCountCursor[]::new);
@@ -264,6 +314,10 @@ class LmdbNativeStructuralKernelTest {
 				actual[lane] = wide == null ? BigInteger.valueOf(weight) : wide;
 			});
 			assertThat(actual).containsExactly(expected);
+			if (requireBatches) {
+				assertThat(cursors[program.driver()].alignedBatches).as("grouped %s", program.expression())
+						.isPositive();
+			}
 		} finally {
 			for (var cursor : cursors) {
 				cursor.close();

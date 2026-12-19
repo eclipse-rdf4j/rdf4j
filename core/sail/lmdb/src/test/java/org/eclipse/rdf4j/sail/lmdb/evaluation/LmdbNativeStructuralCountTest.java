@@ -293,6 +293,25 @@ class LmdbNativeStructuralCountTest {
 	}
 
 	@Test
+	void overlappingAntiJoinReducesVisibleBatches() {
+		String body = "?s :x ?a MINUS { ?s :y ?b . ?s :z ?c }";
+		check(body, count(body, "nestedLoop"));
+		try (var connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + body + "}");
+			query.setForcedLmdbExecutionStrategy("structuralCount(serial)");
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("structuralCountAlignedBatchesActual=[1-9]");
+			connection.prepareUpdate("""
+					PREFIX : <urn:ex:>
+					DELETE WHERE { :root12 :y ?b } ;
+					INSERT DATA { :root12 :x 8,9 . :new :x 1 ; :y 2,3 ; :z 4 . }
+					""").execute();
+		}
+		check(body, count(body, "nestedLoop"));
+	}
+
+	@Test
 	void sparseStarsAndNestedBagsAgreeWithReference() {
 		for (String body : new String[] {
 				"?s :x ?a ; :y ?b ; :z ?third",
