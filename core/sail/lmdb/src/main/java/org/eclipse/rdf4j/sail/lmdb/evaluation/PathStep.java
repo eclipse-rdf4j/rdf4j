@@ -2684,6 +2684,7 @@ final class PathCursor implements RowCursor {
 				long run = handles == null ? buffer[handleOffset + keyIndex] : handles[keyBase + keyIndex];
 				if (run == NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED) {
 					// Keep the remaining handles in the fourth quarter intact while reading visible quads.
+					row.cursorCancellation().checkpointNow();
 					allCsr = false;
 					PathPlan.CURSOR_EXPANSIONS.incrementAndGet();
 					expandProbeKey(currentLevel[keyBase + keyIndex], step, handleOffset / 4);
