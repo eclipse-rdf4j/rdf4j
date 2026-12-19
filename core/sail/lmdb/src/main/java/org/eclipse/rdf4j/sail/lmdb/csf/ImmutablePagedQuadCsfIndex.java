@@ -1924,6 +1924,19 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				} else {
 					target.beginContinuationRow(0, 0, updates.rowAt(update));
 				}
+				// At one context per neighbor the scratch chunk fills after this many pairs.
+				// Balance a two-chunk repair instead of repeatedly spilling a singleton at its right edge.
+				// Multi-context prefixes still use the regular byte-based packing.
+				long chunk = (ROW_CHUNK_ROUGH_BYTES - 1) / 24;
+				long length = to - from;
+				if (length > chunk && length <= 2 * chunk) {
+					long middle = from + (length + 1) / 2;
+					emitUpdatePairs(target, updates, update, oldNeighbors, oldContexts, from, middle);
+					if (target.currentFibers == middle - from) {
+						target.flushPartialRow();
+					}
+					from = middle;
+				}
 				emitUpdatePairs(target, updates, update, oldNeighbors, oldContexts, from, to);
 				target.endRow();
 				target.finishPartitions();
@@ -2769,11 +2782,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				}
 			}
 			if (currentQuads > 0 && currentRowRoughBytes() >= ROW_CHUNK_ROUGH_BYTES) {
-				partialRowOrdinal = currentAccumulator.emitPartialInputRow(partialRow, partialRowOrdinal);
-				partialRow = true;
-				currentAccumulator.beginInputRow(currentRow);
-				currentFibers = 0;
-				currentQuads = 0;
+				flushPartialRow();
 			}
 			boolean newFiber = currentQuads == 0 || lastNeighbor != rawNeighborId;
 			if (newFiber) {
@@ -2796,6 +2805,14 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			currentAccumulator.endInputRow(partialRow, partialRowOrdinal);
 			currentAccumulator = null;
 			rowOpen = false;
+		}
+
+		private void flushPartialRow() {
+			partialRowOrdinal = currentAccumulator.emitPartialInputRow(partialRow, partialRowOrdinal);
+			partialRow = true;
+			currentAccumulator.beginInputRow(currentRow);
+			currentFibers = 0;
+			currentQuads = 0;
 		}
 
 		private long currentRowRoughBytes() {
