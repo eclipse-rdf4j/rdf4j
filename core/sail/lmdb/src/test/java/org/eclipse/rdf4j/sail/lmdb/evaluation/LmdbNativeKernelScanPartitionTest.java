@@ -243,6 +243,9 @@ public class LmdbNativeKernelScanPartitionTest {
 		String automatic = explanation(query);
 		assertTrue(automatic.contains("strategy: indexedCount"), automatic);
 		String telemetry = explanation(query, "irAggregateParallel");
+		assertTrue(telemetry.contains("nativeIrSelectedOperatorActual=ScanQuad"), telemetry);
+		assertTrue(telemetry.matches("(?s).*nativeIrParallelPartitionCountActual=(?:[2-9]|[1-9][0-9]+).*"), telemetry);
+		assertTrue(telemetry.matches("(?s).*nativeIrParallelWorkersStartedActual=(?:[2-9]|[1-9][0-9]+).*"), telemetry);
 		assertTrue(telemetry.contains("irAggregateParallelInterpreted="), telemetry);
 		assertTrue(telemetry.contains("irAggregateWildcardInterpreted="), telemetry);
 	}

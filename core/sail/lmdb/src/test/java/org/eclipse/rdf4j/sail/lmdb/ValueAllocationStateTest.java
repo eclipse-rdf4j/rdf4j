@@ -245,6 +245,90 @@ class ValueAllocationStateTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void lostAllocationProofIncludesTheHighestFreeOrRetiredSlot(boolean retiredOnly, @TempDir File directory)
+			throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(false);
+		var store = new LmdbStore(directory, config);
+		store.init();
+		store.shutDown();
+		var properties = new StoreProperties(directory);
+		assertThat(properties.load()).isTrue();
+		var factory = SimpleValueFactory.getInstance();
+		var anchor = factory.createBNode("anchor");
+		var removed = factory.createBNode("removed");
+		var replacement = factory.createBNode("replacement");
+		var values = new File(directory, "values");
+		var writer = new ValueStore(values, properties, config);
+		long high;
+		try {
+			writer.completeStoreInitialization(ids -> {
+				// No statement owners in this isolated dictionary.
+			});
+			writer.startTransaction(true);
+			writer.storeValue(anchor);
+			high = writer.storeValue(removed);
+			writer.commit();
+			assertThat(ValueIds.referenceOrdinal(high)).isEqualTo(2);
+			writer.startTransaction(true);
+			writer.gcIds(Set.of(high), new HashSet<>());
+			writer.commit();
+			assertThat(writer.reclaimPersistedUnusedIdsBatch(64)).isPositive();
+			assertThat(writer.getValue(high)).isNull();
+			if (retiredOnly) {
+				writer.startTransaction(true);
+				writer.recordRetiredIds(Set.of(high), 7);
+				writer.commit();
+			}
+		} finally {
+			writer.close();
+		}
+		var root = directory.toPath();
+		if (retiredOnly) {
+			// Leave the durable retirement record as the only evidence of the high ordinal.
+			byte[] freeKey = ValueStoreRecordCodec.idKey(high);
+			freeKey[0] = (byte) (ValueIds.T_BNODE + 1);
+			assertThat(LmdbCompatibilityFixtures.nativeGet(root, "free_ids", freeKey)).isNotNull();
+			LmdbCompatibilityFixtures.nativePut(root, "free_ids", freeKey, null);
+		}
+		LmdbCompatibilityFixtures.nativePut(root, "gc_meta", ValueAllocationState.KEY, null);
+		long assigned;
+		var recovered = new ValueStore(values, properties, config);
+		try (var reservation = recovered.reserveReadSnapshot(); var reader = reservation.start()) {
+			assertThat(recovered.hasRetiredIds()).isEqualTo(retiredOnly);
+			assertThat(recovered.getLmdbStats().get("free_ids").entries()).isEqualTo(retiredOnly ? 0 : 1);
+			assertThat(recovered.getLmdbStats().get("unused_ids").entries()).isZero();
+			assertThat(recovered.getValue(reader, high)).isNull();
+			// Losing the transaction proof disables reclamation until count authority is restored.
+			assertThat(recovered.isValueReclamationEnabled()).isFalse();
+			recovered.startTransaction(true);
+			long aborted = recovered.storeValue(factory.createBNode("aborted"));
+			recovered.rollback();
+			assertThat(ValueIds.referenceOrdinal(aborted)).isEqualTo(3);
+			recovered.startTransaction(true);
+			assigned = recovered.storeValue(replacement);
+			recovered.commit();
+			assertThat(assigned).isEqualTo(aborted);
+			assertThat(recovered.getValue(reader, assigned)).isNull();
+			assertThat(recovered.getId(reader, replacement)).isEqualTo(LmdbValue.UNKNOWN_ID);
+			assertThat(recovered.getValue(assigned)).isEqualTo(replacement);
+		} finally {
+			recovered.close();
+		}
+		var reopened = new ValueStore(values, properties, config);
+		try {
+			assertThat(reopened.getValue(assigned)).isEqualTo(replacement);
+			assertThat(reopened.getValue(high)).isNull();
+			reopened.startTransaction(true);
+			long next = reopened.storeValue(factory.createBNode("next"));
+			reopened.commit();
+			assertThat(ValueIds.referenceOrdinal(next)).isEqualTo(4);
+		} finally {
+			reopened.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void missingOrStaleProofReconstructsIndependentFamilyBounds(boolean missing, @TempDir File directory)
 			throws Exception {
 		var config = new LmdbStoreConfig().setInlineLiterals(false);
