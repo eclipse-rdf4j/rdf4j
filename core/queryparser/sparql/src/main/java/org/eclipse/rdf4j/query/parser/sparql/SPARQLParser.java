@@ -256,13 +256,19 @@ public class SPARQLParser implements QueryParser {
 		options = Objects.requireNonNull(options).resolveGraphAlgebraMode(GraphAlgebraMode.LEGACY);
 		try {
 			ASTQueryContainer qc = SyntaxTreeBuilder.parseQuery(queryStr);
-			Set<String> reservedIDs = BNodeReferenceProcessor.process(qc, options);
-			DataBlockRestrictions.validate(qc, false, false);
-			StringEscapesProcessor.process(qc);
+			// DELETE clauses and DATA blocks are only admitted by the update grammar.
+			var syntax = BNodeReferenceProcessor.inspectQuery(qc, options);
+			if (syntax.stringEscapes) {
+				StringEscapesProcessor.process(qc);
+			}
 			BaseDeclProcessor.process(qc, baseURI);
 			Map<String, String> prefixes = PrefixDeclProcessor.process(qc, customPrefixes);
-			WildcardProjectionProcessor.process(qc);
-			BlankNodeVarProcessor.process(qc);
+			if (syntax.wildcardProjection) {
+				WildcardProjectionProcessor.process(qc);
+			}
+			if (syntax.anonymousVariables) {
+				BlankNodeVarProcessor.process(qc);
+			}
 
 			if (qc.containsQuery()) {
 
@@ -298,7 +304,7 @@ public class SPARQLParser implements QueryParser {
 				}
 
 				query.setParseOptions(options);
-				query.setReservedBNodeIDs(reservedIDs);
+				query.setReservedBNodeIDs(syntax.reservedIDs);
 				return query;
 			} else {
 				throw new IncompatibleOperationException("supplied string is not a query operation");
