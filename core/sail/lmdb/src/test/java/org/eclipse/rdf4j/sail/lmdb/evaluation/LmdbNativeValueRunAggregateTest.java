@@ -303,6 +303,13 @@ class LmdbNativeValueRunAggregateTest {
 						.contains("lexicalLengthPagesActual=", "lexicalPagesAmbiguousActual=");
 				assertThat(connection.prepareTupleQuery(partial).explain(Explanation.Level.Telemetry).toString())
 						.doesNotContain("nativeExecutionPath=adjacencyLexicalLength");
+				var graph = connection.prepareTupleQuery(
+						"SELECT (MAX(STR(?o)) AS ?c) WHERE { GRAPH <urn:ex:g> { ?s <urn:ex:label> ?o } }");
+				try (var result = graph.evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).isEqualTo("Zebra-995");
+				}
+				assertThat(graph.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("adjacencyLexicalExtremaHitsActual=");
 				var extrema = "SELECT (MIN(?o) AS ?min) (MAX(?o) AS ?max) WHERE { ?s <urn:ex:label> ?o }";
 				assertThat(connection.prepareTupleQuery(extrema).explain(Explanation.Level.Telemetry).toString())
 						.contains("adjacencyLexicalExtremaHitsActual=");
@@ -436,8 +443,29 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			try (var connection = repository.getConnection()) {
+				var strings = "SELECT (MIN(STR(?o)) AS ?lo) (MAX(STR(?o)) AS ?hi) WHERE { ?s <urn:ex:name> ?o }";
+				var plan = connection.prepareTupleQuery(strings).explain(Explanation.Level.Telemetry).toString();
+				assertThat(plan).contains("adjacencyLexicalExtremaHitsActual=1")
+						.doesNotContain("nativeIrAggregateInputRowsActual=");
+				var mixedStrings = connection.prepareTupleQuery(strings.replace("urn:ex:name", "urn:ex:mixed"));
+				try (var result = mixedStrings.evaluate()) {
+					assertThat(result.next().getValue("hi"))
+							.isEqualTo(connection.getValueFactory().createLiteral("other"));
+				}
+				assertThat(mixedStrings.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("adjacencyLexicalExtremaHitsActual=");
+				check(connection, "MIN(STR(?o))", ":name ?o", "label-10000", "adjacencyLexicalExtremaHitsActual");
+				check(connection, "MAX(STR(?o))", ":name ?o", "label-9999", "adjacencyLexicalExtremaHitsActual");
 				check(connection, "MIN(?o)", ":name ?o", "label-10000", "adjacencyLexicalExtremaHitsActual");
 				check(connection, "MAX(?o)", ":name ?o", "label-9999", "adjacencyLexicalExtremaHitsActual");
+				connection.begin();
+				connection.prepareUpdate("DELETE DATA { <urn:ex:0> <urn:ex:name> 'label-10000' }").execute();
+				try (var result = connection.prepareTupleQuery(strings).evaluate()) {
+					assertThat(result.next().getValue("lo").stringValue()).isEqualTo("label-5001");
+				}
+				assertThat(connection.prepareTupleQuery(strings).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("adjacencyLexicalExtremaHitsActual=");
+				connection.rollback();
 				connection.begin();
 				connection.prepareUpdate("INSERT DATA { <urn:ex:z> <urn:ex:name> 'AAA-uncached' }").execute();
 				try (var result = connection.prepareTupleQuery(
@@ -505,6 +533,12 @@ class LmdbNativeValueRunAggregateTest {
 				check(connection, "COUNT(*)", ":p ?o FILTER (?o < 9)", "3", "adjacencyRangeRunsActual");
 				check(connection, "COUNT(DISTINCT ?o)", ":p ?o FILTER (?o > -3)", "2", "adjacencyRangeRunsActual");
 				check(connection, "COUNT(?o)", ":p ?o FILTER (2 >= ?o)", "3", "adjacencyRangeRunsActual");
+				var numeric = connection.prepareTupleQuery("SELECT (MIN(STR(?o)) AS ?c) WHERE { ?s <urn:ex:p> ?o }");
+				try (var result = numeric.evaluate()) {
+					assertThat(result.next().getValue("c")).isEqualTo(connection.getValueFactory().createLiteral("-3"));
+				}
+				assertThat(numeric.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("adjacencyLexicalExtremaHitsActual=");
 				check(connection, "MIN(?o)", ":p ?o", "-3", "adjacencyExtremaActual");
 				check(connection, "MAX(?o)", ":p ?o", "9", "adjacencyExtremaActual");
 				check(connection, "MIN(?o)", ":p ?o", "-3", "adjacencyExtremaPagesActual");
