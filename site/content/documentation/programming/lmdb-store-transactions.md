@@ -113,12 +113,21 @@ all statements and namespace changes in a fresh transaction. Further writes or c
 transaction retain that retry error until rollback; retrying only its last operation would discard earlier intent.
 
 Buffered write intent can start a managed growth episode when projected allocated-page use reaches the configured soft
-threshold or a buffered operation has no exact estimate. The coordinator initially pauses new transactions and
-standalone queries to let existing writers finish. After two seconds, if only buffered writers remain, it allows
-new work to proceed while waiting for those writers. This prevents an idle transaction with pending changes from
-blocking the store indefinitely. A native writer, a queued publication or a pending replay can extend the pause.
-The coordinator closes admission again before resizing. During ordinary growth the configured reader grace begins
-after the last writer finishes publication and cleanup.
+threshold or a buffered operation has no exact estimate. The coordinator pauses new transactions and standalone
+queries while it checks capacity. An isolated transaction that has only buffered changes and has not started a read
+can remain open throughout growth. Its changes stay private and it can still commit or roll back afterwards.
+A warning alone does not force a resize. When readers hold views, a private buffer can defer its advisory warning
+until prepare supplies the full estimate. Publication checks the actual write requirements again.
+
+A writer already in preparation can finish its commit or rollback. The coordinator also waits for queued and active
+native writers, including writes that can reach LMDB before prepare at isolation level `NONE`. Active read views
+and transaction snapshots remain protected. At `READ_COMMITTED` and `SNAPSHOT_READ`, a writer whose operation
+has released its last read view can continue buffering across growth.
+
+During writer drain, an already admitted writer can still prepare if an unprepared writer with a snapshot or a
+lower-level write operation is holding the drain open. This lets dependent operations finish. Otherwise a buffered writer
+waits at prepare, including the implicit prepare performed by `commit()`. Once reader drain begins, it must also
+wait before acquiring a new snapshot.
 
 Existing readers may upgrade to writers during the writer drain. Once upgrades are frozen, a transaction that has
 already read data gets a retryable conflict on its first write, even if it closed the result. An untouched transaction

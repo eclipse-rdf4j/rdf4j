@@ -200,6 +200,89 @@ class LmdbIdleWriterGrowthTest {
 		assertInstanceOf(LmdbTransactionRetryException.class, failure);
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "SNAPSHOT_READ,true,false", "SNAPSHOT,false,false", "SERIALIZABLE,true,false",
+			"READ_COMMITTED,false,false", "SNAPSHOT_READ,false,true", "READ_COMMITTED,true,true" })
+	void growthFinishesBeforeBufferedWriterCompletes(IsolationLevels level, boolean commit, boolean readFirst,
+			@TempDir Path dir) throws Exception {
+		var repository = repository(dir);
+		try (var writer = repository.getConnection();
+				var other = repository.getConnection();
+				var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+			var backing = ((LmdbStore) repository.getSail()).getBackingStore();
+			writer.begin(level);
+			if (readFirst) {
+				assertEquals(0, writer.size(), "a completed operation must release its snapshot");
+			}
+			writer.add(RDF.TYPE, RDF.TYPE, RDF.PROPERTY);
+			try (var warning = backing.beginMapGrowthWarning(new Object())) {
+				var finished = executor.submit(() -> backing.awaitGrowthEnd(warning.token()));
+				try {
+					finished.get(5, TimeUnit.SECONDS);
+				} finally {
+					finished.cancel(true);
+				}
+				assertFalse(backing.isGrowthActive(warning.token()));
+			}
+			assertTrue(writer.isActive());
+			assertEquals(0, other.size());
+			writer.add(RDFS.LABEL, RDF.TYPE, RDF.PROPERTY);
+			if (commit) {
+				writer.commit();
+			} else {
+				writer.rollback();
+			}
+			assertEquals(commit ? 2 : 0, other.size());
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void alreadyPreparedWriterCanFinishWhileNewPrepareWaitsForGrowth(@TempDir Path dir) throws Exception {
+		var repository = repository(dir);
+		try (var prepared = repository.getConnection();
+				var buffered = repository.getConnection();
+				var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+			var backing = ((LmdbStore) repository.getSail()).getBackingStore();
+			prepared.begin(IsolationLevels.SNAPSHOT_READ);
+			buffered.begin(IsolationLevels.SNAPSHOT_READ);
+			prepared.add(RDF.TYPE, RDF.TYPE, RDF.PROPERTY);
+			buffered.add(RDFS.LABEL, RDF.TYPE, RDF.PROPERTY);
+			prepared.prepare();
+			try (var warning = backing.beginMapGrowthWarning(new Object())) {
+				var waiting = executor.submit(() -> {
+					buffered.prepare();
+					assertFalse(backing.isGrowthActive(warning.token()), "prepare must wait for the original growth");
+					buffered.commit();
+				});
+				try {
+					long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+					while (backing.growthMetricsSnapshot().currentAdmissionWaiters() == 0) {
+						if (waiting.isDone()) {
+							waiting.get();
+							throw new AssertionError("the second prepare bypassed admission");
+						}
+						assertTrue(System.nanoTime() < deadline, "prepare must wait at the growth gate");
+						Thread.yield();
+					}
+					assertEquals(LmdbSailStore.GrowthPhase.DRAIN_WRITERS,
+							backing.growthMetricsSnapshot().currentPhase());
+					prepared.commit();
+					waiting.get(5, TimeUnit.SECONDS);
+				} finally {
+					if (prepared.isActive()) {
+						prepared.rollback();
+					}
+					waiting.cancel(true);
+				}
+			}
+			assertEquals(2, prepared.size());
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	@Test
 	void idleBufferedWriterAllowsIndependentTransactions(@TempDir Path dir) throws Exception {
 		var repository = repository(dir);

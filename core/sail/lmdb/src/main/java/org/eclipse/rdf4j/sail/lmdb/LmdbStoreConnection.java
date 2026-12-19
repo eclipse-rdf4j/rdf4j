@@ -485,6 +485,10 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	@Override
 	protected void prepareInternal() throws SailException {
 		lmdbStore.getBackingStore().checkWriterTransaction(this);
+		LmdbSailStore.ReadAttemptLease admission = transactionAdmissionLease;
+		if (admission != null) {
+			admission.beginPrepare();
+		}
 		// Public transaction operations after prepare are restricted to commit, rollback, and close. Seal the retryable
 		// attempt after SHACL validation but before branch preparation can retain publication or cleanup locks. Closing
 		// the paired read snapshot releases its native handles. Shared lazy value identity, branch changes, and

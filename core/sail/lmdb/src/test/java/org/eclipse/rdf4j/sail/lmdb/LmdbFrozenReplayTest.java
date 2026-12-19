@@ -160,6 +160,9 @@ class LmdbFrozenReplayTest {
 					writer.add(SUBJECT, PREDICATE, OBJECT);
 					peer.add(SUBJECT, PREDICATE, SUBJECT);
 					store.probe.nativeCommitCapacityFailureBudget.set(1);
+					if (managed) {
+						writer.prepare();
+					}
 					try (var warning = managed ? backing.beginMapGrowthWarning(writer.getSailConnection()) : null) {
 						writer.commit();
 					}
@@ -246,33 +249,39 @@ class LmdbFrozenReplayTest {
 				});
 				(values ? store.probe.valueCommitCapacityFailureBudget
 						: store.probe.nativeCommitCapacityFailureBudget).set(1);
-				try (LmdbSailStore.MapGrowthAttempt warning = managed
-						? backing.beginMapGrowthWarning(writer.getSailConnection())
-						: null) {
-					Future<?> ownerCommit = executor.submit(writer::commit);
-					try {
-						assertTrue(capacityEntered.await(5, TimeUnit.SECONDS));
-						Future<?> peerCompletion = executor.submit(() -> {
-							peerThread.set(Thread.currentThread());
-							try (var publication = backing.getExplicitSailSource()
-									.beginPublication(peer.getSailConnection())) {
-								// Queue at native authority rather than the earlier metadata preflight barrier.
-							}
-							if (commitPeer) {
-								peer.commit();
-							} else {
-								peer.rollback();
-							}
-						});
-						awaitQueuedPublisher(peerThread);
-						assertFalse(ownerCommit.isDone(), "the owner retains its exclusive lease at the fault");
-						assertFalse(peerCompletion.isDone(), "the registered peer has no acquired lease yet");
-						releaseCapacity.countDown();
-						ownerCommit.get(10, TimeUnit.SECONDS);
-						peerCompletion.get(10, TimeUnit.SECONDS);
-					} finally {
-						releaseCapacity.countDown();
+				Future<?> ownerCommit = executor.submit(() -> {
+					if (managed) {
+						writer.prepare();
 					}
+					try (LmdbSailStore.MapGrowthAttempt warning = managed
+							? backing.beginMapGrowthWarning(writer.getSailConnection())
+							: null) {
+						writer.commit();
+					}
+					return null;
+				});
+				try {
+					assertTrue(capacityEntered.await(5, TimeUnit.SECONDS));
+					Future<?> peerCompletion = executor.submit(() -> {
+						peerThread.set(Thread.currentThread());
+						try (var publication = backing.getExplicitSailSource()
+								.beginPublication(peer.getSailConnection())) {
+							// Queue at native authority rather than the earlier metadata preflight barrier.
+						}
+						if (commitPeer) {
+							peer.commit();
+						} else {
+							peer.rollback();
+						}
+					});
+					awaitQueuedPublisher(peerThread);
+					assertFalse(ownerCommit.isDone(), "the owner retains its exclusive lease at the fault");
+					assertFalse(peerCompletion.isDone(), "the registered peer has no acquired lease yet");
+					releaseCapacity.countDown();
+					ownerCommit.get(10, TimeUnit.SECONDS);
+					peerCompletion.get(10, TimeUnit.SECONDS);
+				} finally {
+					releaseCapacity.countDown();
 				}
 				assertEquals(1, values ? store.probe.valueCommitCapacityFailures.get()
 						: store.probe.nativeCommitCapacityFailures.get());
@@ -436,6 +445,9 @@ class LmdbFrozenReplayTest {
 				peer.add(rows.getLast());
 				peer.setNamespace("peer", "urn:peer:");
 				store.probe.nativeCommitCapacityFailureBudget.set(1);
+				if (managed) {
+					writer.prepare();
+				}
 				try (LmdbSailStore.MapGrowthAttempt warning = managed
 						? store.getBackingStore().beginMapGrowthWarning(writer.getSailConnection())
 						: null) {
@@ -521,6 +533,9 @@ class LmdbFrozenReplayTest {
 				}
 				long before = store.probe.tripleStore.get().mapSizeBytes();
 				store.probe.nativeCommitCapacityFailureBudget.set(1);
+				if (managed) {
+					writer.prepare();
+				}
 				try (LmdbSailStore.MapGrowthAttempt warning = managed
 						? backing.beginMapGrowthWarning(writer.getSailConnection())
 						: null) {
@@ -684,6 +699,9 @@ class LmdbFrozenReplayTest {
 				writer.begin(IsolationLevels.SNAPSHOT_READ);
 				writer.add(SUBJECT, PREDICATE, OBJECT);
 				store.probe.nativeCommitCapacityFailureBudget.set(1);
+				if (managed) {
+					writer.prepare();
+				}
 				try (var warning = managed ? backing.beginMapGrowthWarning(writer.getSailConnection()) : null) {
 					writer.commit();
 				}

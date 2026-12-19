@@ -980,6 +980,70 @@ class LmdbNoneStreamingIngestionTest {
 	}
 
 	@Test
+	@Timeout(value = 30, unit = TimeUnit.SECONDS)
+	void parkedNoneWriterCannotResumeDuringNextReaderDrain(@TempDir Path dataDir) throws Exception {
+		AtomicReference<Object> owner = new AtomicReference<>();
+		AtomicReference<Runnable> duringDrain = new AtomicReference<>();
+		AtomicBoolean checked = new AtomicBoolean();
+		AtomicBoolean admitted = new AtomicBoolean();
+		Thread caller = Thread.currentThread();
+		LmdbStore sail = new LmdbStore(dataDir.toFile(), smallMaps()) {
+			@Override
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
+					boolean sketches) throws IOException {
+				LmdbSailStore.ValueStoreFactory values = (dir, props, settings) -> new ValueStore(dir, props,
+						settings) {
+					@Override
+					long occupiedBytes() throws IOException {
+						Runnable probe = duringDrain.getAndSet(null);
+						if (probe != null) {
+							probe.run();
+						}
+						return super.occupiedBytes();
+					}
+				};
+				return new LmdbSailStore(directory, properties, config, sketches, values, TripleStore::new) {
+					@Override
+					void awaitGrowthEnd(MapGrowthToken token) {
+						super.awaitGrowthEnd(token);
+						if (Thread.currentThread() != caller || owner.get() == null || checked.get()) {
+							return;
+						}
+						// The first token has ended, but the NONE continuation has not yet reclaimed its lease.
+						duringDrain.set(() -> {
+							assertEquals(GrowthPhase.DRAIN_READERS, growthMetricsSnapshot().currentPhase());
+							try (var publication = getExplicitSailSource().tryBeginPublication(owner.get())) {
+								admitted.set(publication != null);
+								checked.set(true);
+							}
+						});
+						try (var next = beginMapGrowthWarning(new Object())) {
+							super.awaitGrowthEnd(next.token());
+						} catch (IOException failure) {
+							throw new UncheckedIOException(failure);
+						}
+					}
+				};
+			}
+		};
+		SailRepository repository = new SailRepository(sail);
+		Set<Statement> expected = statements(STATEMENT_COUNT);
+		try (var writer = repository.getConnection()) {
+			writer.begin(IsolationLevels.NONE);
+			owner.set(writer.getSailConnection());
+			for (Statement row : expected) {
+				writer.add(row);
+			}
+			writer.commit();
+			assertTrue(checked.get(), "the second growth must run while the writer is parked");
+			assertFalse(admitted.get(), "the parked owner cannot acquire native authority during reader drain");
+			assertEquals(expected, readStatements(sail.getBackingStore()));
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	@Timeout(value = 90, unit = TimeUnit.SECONDS)
 	void noneGrowthReadsNativeDemandBeforeSuspendingWriterContinuation(@TempDir Path dataDir) throws Exception {
 		LmdbStoreConfig config = smallMaps();

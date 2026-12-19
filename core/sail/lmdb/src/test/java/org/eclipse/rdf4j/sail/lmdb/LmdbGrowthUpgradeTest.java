@@ -44,6 +44,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbGrowthUpgradeTest {
 
@@ -106,6 +107,7 @@ class LmdbGrowthUpgradeTest {
 			try (CloseableIteration<? extends Statement> graceRows = beginReadSeed(graceReader);
 					SailConnection trigger = store.getConnection()) {
 				trigger.begin(IsolationLevels.SNAPSHOT);
+				assertTrue(trigger.hasStatement(SEED_SUBJECT, SEED_PREDICATE, SEED_OBJECT, false));
 				try {
 					assertTrue(ownerReadReady.await(5, TimeUnit.SECONDS),
 							"the readonly attempt must register and open its snapshot before growth closes admission");
@@ -165,6 +167,19 @@ class LmdbGrowthUpgradeTest {
 	@Timeout(value = 45, unit = TimeUnit.SECONDS)
 	void untouchedTransactionWaitsForReaderDrainBeforeFirstWrite(IsolationLevels isolation,
 			@TempDir Path dataDirectory) throws Exception {
+		assertWaitsForDrain(isolation, false, false, dataDirectory);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@Timeout(value = 45, unit = TimeUnit.SECONDS)
+	void bufferedWriterWaitsForReaderDrainBeforePrepareOrFirstRead(boolean firstRead, @TempDir Path dataDirectory)
+			throws Exception {
+		assertWaitsForDrain(IsolationLevels.SNAPSHOT_READ, true, firstRead, dataDirectory);
+	}
+
+	private void assertWaitsForDrain(IsolationLevels isolation, boolean buffered, boolean firstRead,
+			Path dataDirectory) throws Exception {
 		InspectableLmdbStore store = newStore(dataDirectory);
 		store.init();
 		LmdbSailStore backingStore = store.getBackingStore();
@@ -178,9 +193,18 @@ class LmdbGrowthUpgradeTest {
 				try (SailConnection owner = store.getConnection()) {
 					owner.begin(isolation);
 					try {
+						if (buffered) {
+							owner.addStatement(FOLLOWUP_SUBJECT, FOLLOWUP_PREDICATE, SEED_OBJECT);
+						}
 						begun.countDown();
-						await(allowWrite, "the first write must start during reader drain");
-						owner.addStatement(FOLLOWUP_SUBJECT, FOLLOWUP_PREDICATE, SEED_OBJECT);
+						await(allowWrite, "the operation must start during reader drain");
+						if (!buffered) {
+							owner.addStatement(FOLLOWUP_SUBJECT, FOLLOWUP_PREDICATE, SEED_OBJECT);
+						} else if (firstRead) {
+							assertEquals(2, owner.size(), "the first read must include the private addition");
+						} else {
+							owner.prepare();
+						}
 						owner.commit();
 					} finally {
 						if (owner.isActive()) {
@@ -190,9 +214,10 @@ class LmdbGrowthUpgradeTest {
 				}
 				return null;
 			});
-			await(begun, "the untouched transaction must begin before growth closes admission");
+			await(begun, "the transaction must begin before growth closes admission");
 			try (CloseableIteration<? extends Statement> rows = beginReadSeed(graceReader)) {
 				trigger.begin(IsolationLevels.SNAPSHOT);
+				assertTrue(trigger.hasStatement(SEED_SUBJECT, SEED_PREDICATE, SEED_OBJECT, false));
 				startGrowthWarning(trigger, backingStore);
 				trigger.setNamespace("growth-demand", namespaceGrowthValue());
 				trigger.commit();
@@ -203,9 +228,9 @@ class LmdbGrowthUpgradeTest {
 				while (backingStore.growthMetricsSnapshot().currentAdmissionWaiters() == 0) {
 					if (writer.isDone()) {
 						writer.get();
-						throw new AssertionError("the first write bypassed reader drain");
+						throw new AssertionError("the operation bypassed reader drain");
 					}
-					assertTrue(System.nanoTime() < deadline, "the first write must wait for growth admission");
+					assertTrue(System.nanoTime() < deadline, "the operation must wait for growth admission");
 					Thread.yield();
 				}
 				assertTrue(rows.hasNext());
@@ -278,6 +303,7 @@ class LmdbGrowthUpgradeTest {
 			try (CloseableIteration<? extends Statement> graceRows = beginReadSeed(graceReader);
 					SailConnection trigger = store.getConnection()) {
 				trigger.begin(IsolationLevels.SNAPSHOT);
+				assertTrue(trigger.hasStatement(SEED_SUBJECT, SEED_PREDICATE, SEED_OBJECT, false));
 				try {
 					assertTrue(ownerReadReady.await(5, TimeUnit.SECONDS),
 							"the readonly attempt must register and open its snapshot before growth closes admission");
@@ -364,6 +390,7 @@ class LmdbGrowthUpgradeTest {
 		try {
 			try (SailConnection trigger = store.getConnection()) {
 				trigger.begin(IsolationLevels.SNAPSHOT);
+				assertTrue(trigger.hasStatement(SEED_SUBJECT, SEED_PREDICATE, SEED_OBJECT, false));
 				try {
 					assertTrue(ownerReadReady.await(5, TimeUnit.SECONDS),
 							"the admitted owner must establish its snapshot before mixed demand starts");
