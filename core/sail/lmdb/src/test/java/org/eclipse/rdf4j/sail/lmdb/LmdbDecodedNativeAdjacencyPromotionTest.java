@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -306,6 +307,13 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 				return;
 			}
 			assertThat(adjacency).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+			var cancelled = new IllegalStateException("cancel decoded scan");
+			try (var cursor = adjacency.openKeyRunCursor(0, 1, () -> {
+				throw cancelled;
+			})) {
+				assertThatThrownBy(() -> cursor.fillRootCounts(new long[1], 0, new long[1], 0, 1))
+						.isSameAs(cancelled);
+			}
 			try (var sibling = store.acquire(tripleStore.getDataRevision());
 					var worker = store.adjacency(sibling, PREDICATE, true, true)) {
 				assertThat(worker.runHandleSpace()).as("shared decoded row ordinals")

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
@@ -253,12 +254,21 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 
 	@Override
 	public NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal) {
+		return openKeyRunCursor(fromOrdinal, toOrdinal, null);
+	}
+
+	@Override
+	@InternalUseOnly
+	public NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal,
+			Runnable cancellationPoll) {
 		long count = keys.keyCount();
 		if (fromOrdinal < 0 || toOrdinal < fromOrdinal || toOrdinal > count) {
 			throw new IllegalArgumentException(
 					"invalid decoded key-run window: [" + fromOrdinal + ", " + toOrdinal + ") of " + count);
 		}
-		return new DecodedKeyRunCursor(keys.cursor(fromOrdinal, toOrdinal), fromOrdinal);
+		var cursor = keys.cursor(fromOrdinal, toOrdinal);
+		cursor.setCancellationPoll(cancellationPoll);
+		return new DecodedKeyRunCursor(cursor, fromOrdinal);
 	}
 
 	private ImmutablePagedQuadCsfIndex.RowCursor row(long runHandle) {
