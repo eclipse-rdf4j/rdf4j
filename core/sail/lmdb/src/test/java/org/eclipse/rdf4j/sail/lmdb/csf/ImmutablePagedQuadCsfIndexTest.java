@@ -1732,6 +1732,15 @@ class ImmutablePagedQuadCsfIndexTest {
 					assertThat(restored.findLocalReference(0, 0, key)).isZero();
 					assertThat(restored.keyDomain(0, 0).quadsBeforeKey(269_999)).isEqualTo(269_999);
 					assertThat(split.rootDomain(0, 0).rank(key)).isEqualTo(70_000);
+					long[] slice = new long[67];
+					for (var domain : List.of(shared, edited, restored.rootDomain(0, 0))) {
+						domain.copyKeys(69_968, 65, slice, 1);
+						for (int i = 0; i < 65; i++) {
+							assertThat(slice[i + 1]).isEqualTo(domain.select(69_968 + i));
+						}
+						assertThat(slice[0]).isZero();
+						assertThat(slice[66]).isZero();
+					}
 				}
 			}
 			assertThat(budget.liveBytes).hasValue(live);

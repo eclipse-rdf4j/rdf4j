@@ -79,10 +79,7 @@ final class CsfPayloadLocator {
 	}
 
 	static void copyKeys(CsfRootDomain domain, long header, int from, int length, long[] target, int offset) {
-		int rank = firstRank(header) + from;
-		for (int i = 0; i < length; i++) {
-			target[offset + i] = domain.select(rank + i);
-		}
+		domain.copyKeys(firstRank(header) + from, length, target, offset);
 	}
 
 	static int find(CsfRootDomain domain, long header, int rows, long key) {
