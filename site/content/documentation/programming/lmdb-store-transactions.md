@@ -129,17 +129,19 @@ growth is attempted only when its internal continuation, journal and dictionary 
 observations and borrowers. Other unfinished writing transactions must not hold a read snapshot at that point. At
 `READ_COMMITTED` and `SNAPSHOT_READ`, growth releases the snapshots that a transaction keeps between its writes, for
 example for removals, for additions with a connection listener, or for inferred statements; the next write that needs
-one opens a new one. Any other snapshot of a writing transaction, such as a query result or the `WHERE` clause of an
-update that is still being read, makes the exhausted transaction fail, and it must be retried as a whole. Emergency
-growth suspends the exhausted writer and starts a separate reader grace. An open reader can delay the writer and all new
-admissions for that grace when the affected map supplies its membership snapshot. At its end, affected observed or
-otherwise nonreplayable readonly work is cancelled; eligible unobserved work is parked for replay. Ordinary statement
-readers do not need cancellation or replay for ValueStore-only growth. Native calls must quiesce safely before the
-mappings change, so the grace bounds the cancellation request rather than forced termination. The store grows the
-environments whose projected write needs more capacity and reserves fresh paired epochs for eligible replays before
-reopening admission. Replay execution continues lazily. Emergency recovery resumes internal mutations without rerunning
-application, SPARQL, SERVICE or custom-function code. An unsafe continuation or incomplete journal requires rollback and
-retry of the entire exhausted transaction; other writers remain protected.
+one opens a new one. If such a transaction is still running a SPARQL update, growth waits for the update to finish
+reading, at most for the reader grace described below; the exhausted writer keeps its place during that time, so other
+commits wait as well. Any other snapshot of a writing transaction, such as an open query result, makes the exhausted
+transaction fail at once. In that case, and when the wait for an update ends without success, the transaction must be
+retried as a whole. Emergency growth suspends the exhausted writer and starts a separate reader grace. An open reader
+can delay the writer and all new admissions for that grace when the affected map supplies its membership snapshot. At
+its end, affected observed or otherwise nonreplayable readonly work is cancelled; eligible unobserved work is parked for
+replay. Ordinary statement readers do not need cancellation or replay for ValueStore-only growth. Native calls must
+quiesce safely before the mappings change, so the grace bounds the cancellation request rather than forced termination.
+The store grows the environments whose projected write needs more capacity and reserves fresh paired epochs for eligible
+replays before reopening admission. Replay execution continues lazily. Emergency recovery resumes internal mutations
+without rerunning application, SPARQL, SERVICE or custom-function code. An unsafe continuation or incomplete journal
+requires rollback and retry of the entire exhausted transaction; other writers remain protected.
 
 Configure the per-store soft allocated-page fullness trigger with `LmdbStoreConfig.setMapGrowthThreshold(...)` (default
 `0.75`). It also guides sizing below the trigger and measures allocated high-water pages, not live statement count.

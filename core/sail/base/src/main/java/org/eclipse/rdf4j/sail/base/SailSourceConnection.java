@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
@@ -107,9 +108,9 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 
 	/**
 	 * The sources of active update operations at an isolated level, whose datasets are opened by the first mutation
-	 * that reads.
+	 * that reads. Other threads may check without the lock whether an update is active.
 	 */
-	private final Map<UpdateContext, SailSource> updateSources = new HashMap<>();
+	private final Map<UpdateContext, SailSource> updateSources = new ConcurrentHashMap<>();
 
 	/**
 	 * Guards {@link #datasets}, {@link #updateSources}, {@link #explicitSinks} and the inferred mutation state. It is
@@ -1129,9 +1130,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			return true;
 		}
 		try {
-			IsolationLevel level = getTransactionIsolation();
-			if (level == null || IsolationLevels.NONE.isCompatibleWith(level)
-					|| level.isCompatibleWith(IsolationLevels.SNAPSHOT)) {
+			if (!mayReplaceReadDatasets()) {
 				return false;
 			}
 			List<SailDataset> idle = new ArrayList<>(datasets.values());
@@ -1155,6 +1154,22 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		} finally {
 			datasetsLock.unlock();
 		}
+	}
+
+	/**
+	 * Returns whether the current transaction runs an update operation that does not keep its read resources after it
+	 * ends, so that another thread may wait for them. This method never waits, and may be called from any thread.
+	 */
+	@InternalUseOnly
+	protected final boolean isUpdateReleasingReadsAtEnd() {
+		return !updateSources.isEmpty() && mayReplaceReadDatasets();
+	}
+
+	/** Below {@link IsolationLevels#SNAPSHOT}, an isolated transaction may read from a newer state each time. */
+	private boolean mayReplaceReadDatasets() {
+		IsolationLevel level = getTransactionIsolation();
+		return level != null && !IsolationLevels.NONE.isCompatibleWith(level)
+				&& !level.isCompatibleWith(IsolationLevels.SNAPSHOT);
 	}
 
 	private void closeTransactionBranchesForReadReplay() throws SailException {
@@ -1450,7 +1465,9 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	protected void endUpdateInternal(UpdateContext op) throws SailException {
 		datasetsLock.lock();
 		try {
-			updateSources.remove(op);
+			if (op != null) {
+				updateSources.remove(op);
+			}
 			if (inferredOnlySink == null && explicitOnlyDataset == null && inferredOnlyDataset == null
 					&& datasets.isEmpty() && explicitSinks.isEmpty()) {
 				return;

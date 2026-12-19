@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
@@ -22,7 +23,10 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
@@ -38,6 +42,7 @@ import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -210,6 +215,83 @@ class LmdbIdleWriterGrowthTest {
 		assertStored(FIRST, true);
 		assertStored(SECOND, true);
 		assertStored(SEEDED, false);
+	}
+
+	/** The calls of a running INSERT ... WHERE, which writes while it still reads its WHERE result. */
+	@ParameterizedTest
+	@EnumSource(value = IsolationLevels.class, names = { "READ_COMMITTED", "SNAPSHOT_READ" })
+	void growthWaitsForTheWhereResultOfARunningUpdate(IsolationLevels level) throws Exception {
+		try (ExecutorService pool = Executors.newSingleThreadExecutor();
+				NotifyingSailConnection updating = store.getConnection()) {
+			updating.begin(level);
+			UpdateContext update = new UpdateContext(new InsertData(""), null, EmptyBindingSet.getInstance(), false);
+			updating.startUpdate(update);
+			Future<?> growth;
+			try (CloseableIteration<? extends Statement> where = updating.getStatements(null, PREDICATE, null,
+					false)) {
+				assertTrue(where.hasNext());
+				updating.addStatement(update, FIRST, PREDICATE, FIRST);
+
+				growth = pool.submit(() -> commitWithGrowth(level));
+				// Longer than growth waits for a view that does not belong to a running update.
+				assertThrows(TimeoutException.class, () -> growth.get(1500, TimeUnit.MILLISECONDS),
+						"growth must wait for the running update");
+				assertEquals(SEEDED, where.next().getSubject());
+			}
+			updating.endUpdate(update);
+			growth.get(30, TimeUnit.SECONDS);
+			updating.commit();
+		}
+		assertStored(LAST_GROWTH, true);
+		assertStored(FIRST, true);
+	}
+
+	@Test
+	void growthStopsWaitingForAnUpdateThatDoesNotFinish(@TempDir Path directory) {
+		store.shutDown();
+		store = new LmdbStore(directory.resolve("no-grace").toFile(),
+				new LmdbStoreConfig("spoc").setTripleDBSize(INITIAL_MAP_SIZE)
+						.setValueDBSize(INITIAL_MAP_SIZE)
+						.setMapGrowthReadDrainTimeoutMillis(0));
+		store.init();
+		try (NotifyingSailConnection seed = store.getConnection()) {
+			seed.begin();
+			seed.addStatement(SEEDED, PREDICATE, SEEDED);
+			seed.commit();
+		}
+		IsolationLevels level = IsolationLevels.SNAPSHOT_READ;
+		try (NotifyingSailConnection updating = store.getConnection()) {
+			updating.begin(level);
+			UpdateContext update = new UpdateContext(new InsertData(""), null, EmptyBindingSet.getInstance(), false);
+			updating.startUpdate(update);
+			try (CloseableIteration<? extends Statement> where = updating.getStatements(null, PREDICATE, null,
+					false)) {
+				assertTrue(where.hasNext());
+				updating.addStatement(update, FIRST, PREDICATE, FIRST);
+				assertThrows(AssertionError.class, () -> commitWithGrowth(level));
+			}
+			updating.endUpdate(update);
+			updating.commit();
+		}
+		assertStored(LAST_GROWTH, false);
+		assertStored(FIRST, true);
+	}
+
+	/** Control: nothing indicates that the application will soon close a result it reads outside an update. */
+	@ParameterizedTest
+	@EnumSource(value = IsolationLevels.class, names = { "READ_COMMITTED", "SNAPSHOT_READ" })
+	void growthDoesNotWaitForAnOpenResultOfAWritingTransaction(IsolationLevels level) {
+		try (NotifyingSailConnection reading = store.getConnection()) {
+			reading.begin(level);
+			reading.addStatement(FIRST, PREDICATE, FIRST);
+			try (CloseableIteration<? extends Statement> result = reading.getStatements(null, PREDICATE, null,
+					false)) {
+				assertTrue(result.hasNext());
+				assertThrows(AssertionError.class, () -> commitWithGrowth(level));
+			}
+			reading.rollback();
+		}
+		assertStored(LAST_GROWTH, false);
 	}
 
 	/**

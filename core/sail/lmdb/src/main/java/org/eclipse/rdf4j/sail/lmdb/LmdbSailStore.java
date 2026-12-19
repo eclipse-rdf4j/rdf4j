@@ -4408,7 +4408,7 @@ class LmdbSailStore implements SailStore {
 	private volatile long publicationSequence;
 	/** Pairs a reader may lose to publications before it excludes them with the publication gate. */
 	private static final int OPTIMISTIC_PAIRING_ATTEMPTS = 3;
-	/** How long growth waits for other writing transactions to release the views they keep for their mutations. */
+	/** How long growth waits for a view that another writing transaction is opening, using or just releasing. */
 	private static final long IDLE_VIEW_RELEASE_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(1);
 	private volatile long pendingDictionaryCheckpointGeneration;
 	private volatile Thread pendingDictionaryCheckpointThread;
@@ -5638,12 +5638,15 @@ class LmdbSailStore implements SailStore {
 
 	/**
 	 * Runs a growth step that refuses to proceed while another unfinished writing transaction holds a read view, after
-	 * asking those transactions to release the views they only keep for their next mutation. The wait is bounded and
-	 * only continues while every blocking view is being opened, in use by a mutation, or was just released. A view that
-	 * has to stay open fails the step at once.
+	 * asking those transactions to release the views they only keep for their next mutation. The step fails at once if
+	 * a view has to stay open. It waits briefly for a view that is being opened, used or released, and up to the reader
+	 * grace for running update operations.
 	 */
 	private <T> T afterReleasingIdleWriterViews(Object owner, GrowthStep<T> step) throws IOException {
-		long deadline = System.nanoTime() + IDLE_VIEW_RELEASE_TIMEOUT_NANOS;
+		long start = System.nanoTime();
+		long totalLimit = Math.max(IDLE_VIEW_RELEASE_TIMEOUT_NANOS, mapGrowthCoordinator.readDrainTimeoutNanos);
+		// Since when each view blocks growth without belonging to a running update operation.
+		Map<ReadViewLease, Long> blockingSince = new IdentityHashMap<>();
 		long backoffNanos = TimeUnit.MICROSECONDS.toNanos(20);
 		boolean retriedWithoutBlocker = false;
 		while (true) {
@@ -5660,12 +5663,18 @@ class LmdbSailStore implements SailStore {
 					continue;
 				}
 				retriedWithoutBlocker = false;
+				long now = System.nanoTime();
 				for (ReadViewLease view : blocking) {
-					if (!requestIdleViewRelease(owner, view)) {
+					boolean releasable = requestIdleViewRelease(owner, view);
+					if (belongsToRunningUpdate(owner, view)) {
+						blockingSince.put(view, now);
+					} else if (!releasable && !view.closed
+							|| now - blockingSince.computeIfAbsent(view,
+									ignored -> now) >= IDLE_VIEW_RELEASE_TIMEOUT_NANOS) {
 						throw refused;
 					}
 				}
-				if (System.nanoTime() - deadline >= 0 || Thread.currentThread().isInterrupted()) {
+				if (now - start >= totalLimit || Thread.currentThread().isInterrupted()) {
 					throw refused;
 				}
 				LockSupport.parkNanos(backoffNanos);
@@ -5682,6 +5691,12 @@ class LmdbSailStore implements SailStore {
 		return view.writerDependency.owner != owner
 				&& view.writerDependency.owner instanceof LmdbStoreConnection connection
 				&& connection.releaseIdleMutationDatasetsForGrowth();
+	}
+
+	private boolean belongsToRunningUpdate(Object owner, ReadViewLease view) {
+		return !view.pending && view.writerDependency.owner != owner
+				&& view.writerDependency.owner instanceof LmdbStoreConnection connection
+				&& connection.runsUpdateThatGrowthMayAwait();
 	}
 
 	private MapGrowthAttempt awaitNativeGrowthGrant(MapResizeKind kind, WriterTransaction transaction)

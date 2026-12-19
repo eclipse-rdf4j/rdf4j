@@ -1040,6 +1040,13 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		return tryReleaseIdleMutationDatasets();
 	}
 
+	/**
+	 * Whether a running update operation closes the results it reads, such as those of its WHERE clause, at its end.
+	 */
+	boolean runsUpdateThatGrowthMayAwait() {
+		return isUpdateReleasingReadsAtEnd();
+	}
+
 	private void releaseTransactionReadView() {
 		synchronized (readViewLock) {
 			if (transactionReadView != null) {
