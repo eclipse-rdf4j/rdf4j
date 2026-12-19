@@ -31,6 +31,8 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	private long handle;
 	private long size;
 	private long offset;
+	private long peekOffset = -1L;
+	private long peekValue;
 	private long neighbor;
 	private long weight;
 	private int polls;
@@ -111,6 +113,7 @@ public final class WeightedTreeCursor implements AutoCloseable {
 
 	public long bind(long key) {
 		offset = 0L;
+		peekOffset = -1L;
 		if (batch != null) {
 			// Overflow replay may rebind the same key after a partial batch.
 			batch.index = batch.limit = 0;
@@ -133,8 +136,16 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	}
 
 	private long peek(boolean paired) {
-		if (!paired || roots == null || size < 8) {
+		if (!paired) {
 			return at(offset);
+		}
+		if (roots == null || size < 8) {
+			// take() looks past equal neighbors. The opposite run may also lag behind this value.
+			if (peekOffset != offset) {
+				peekValue = at(offset);
+				peekOffset = offset;
+			}
+			return peekValue;
 		}
 		if (batch == null) {
 			batch = new Batch();
