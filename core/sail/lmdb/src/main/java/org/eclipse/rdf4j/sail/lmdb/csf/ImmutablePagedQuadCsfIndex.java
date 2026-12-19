@@ -6408,6 +6408,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		public boolean advance() {
 			owner.ensureOpen();
+			boolean positioned = ready;
 			ready = false;
 			if (ordinal >= endOrdinal) {
 				return false;
@@ -6452,7 +6453,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 						continue;
 					}
 					if (localRow < this.rowCount()) {
-						position(this.rowAt(localRow), shardFirstPage + localPage, localRow);
+						int pageId = shardFirstPage + localPage;
+						CsfRootDomain roots = boundRoots();
+						long next = roots != null && positioned && firstPageId == pageId
+								&& firstLocalRow + 1 == localRow
+										? roots.nextKey(key)
+										: 0;
+						position(next != 0 ? next : rowAt(localRow), pageId, localRow);
 						// Counting a continuation chain can touch several pages. Defer it until a consumer actually
 						// asks
 						// for the run; key-only enumeration then remains a pure sequential row-id walk.
