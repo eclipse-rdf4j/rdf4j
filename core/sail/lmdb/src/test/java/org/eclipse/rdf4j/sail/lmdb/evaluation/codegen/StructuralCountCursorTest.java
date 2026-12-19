@@ -158,6 +158,71 @@ class StructuralCountCursorTest {
 	}
 
 	@Test
+	void clippedCopiesKeepAllFragmentsAndStopAtTheExclusiveUpperBound() {
+		long[][] ids = { { 1, 2 }, { 2 }, { 2, 4, 5 } };
+		long[][] counts = { { 1, 2 }, { 3 }, { 4, 5, 6 } };
+		var adjacency = mock(NativeAdjacency.class);
+		when(adjacency.pageCount()).thenReturn(3L);
+		when(adjacency.openPageCursor(anyLong(), anyLong())).thenAnswer(call -> pages(ids, counts,
+				Math.toIntExact(call.<Long>getArgument(0)), Math.toIntExact(call.<Long>getArgument(1))));
+		var prefix = pages(ids, counts, 0, 3);
+		when(adjacency.openPageCursor()).thenReturn(prefix);
+		try (var cursor = StructuralCountCursor.open(adjacency, 0, 2, false, null)) {
+			var copies = cursor.observePageCopies();
+			assertRows(cursor, 1, 1);
+			assertEquals(1, copies.copiedRows);
+			verify(prefix).copyRootCounts(eq(0), eq(1), any(), eq(0), any(), eq(0));
+
+			var middle = pages(ids, counts, 0, 3);
+			when(adjacency.openPageCursor(0L, 3L)).thenReturn(middle);
+			assertTrue(cursor.moveToRange(2, 5));
+			copies = cursor.observePageCopies();
+			assertRows(cursor, 2, 9, 4, 5);
+			assertEquals(4, copies.copiedRows);
+			assertEquals(2, copies.batchRows);
+			verify(middle).copyRootCounts(eq(1), eq(1), any(), eq(0), any(), eq(0));
+			verify(middle).copyRootCounts(eq(0), eq(1), any(), eq(0), any(), eq(0));
+			verify(middle).copyRootCounts(eq(0), eq(2), any(), eq(0), any(), eq(0));
+
+			// Header search may visit [2,3) before opening the same range for scanning.
+			var suffix = pages(ids, counts, 2, 3);
+			var header = pages(ids, counts, 2, 3);
+			when(adjacency.openPageCursor(2L, 3L)).thenReturn(header, suffix);
+			assertTrue(cursor.moveToRange(5, -1));
+			copies = cursor.observePageCopies();
+			assertRows(cursor, 5, 6);
+			assertEquals(1, copies.copiedRows);
+			verify(suffix).copyRootCounts(eq(2), eq(1), any(), eq(0), any(), eq(0));
+		}
+	}
+
+	@Test
+	void shortCopiesRespectBothEndsOfAnUnsignedRange() {
+		long start = Long.MIN_VALUE;
+		long[] ids = { 1, Long.MAX_VALUE, start, start + 1, start + 2, start + 3 };
+		long[] counts = { 2, 3, 4, 5, 6, 7 };
+		var pages = pages(new long[][] { ids }, new long[][] { counts }, 0, 1);
+		doAnswer(call -> {
+			int from = call.getArgument(0);
+			int length = call.getArgument(1);
+			assertTrue(from >= 1 && length > 0 && from + length <= 5);
+			int filled = Math.min(2, length);
+			System.arraycopy(ids, from, call.getArgument(2), 0, filled);
+			System.arraycopy(counts, from, call.getArgument(4), 0, filled);
+			return filled;
+		}).when(pages).copyRootCounts(anyInt(), anyInt(), any(), eq(0), any(), eq(0));
+		var adjacency = mock(NativeAdjacency.class);
+		when(adjacency.openPageCursor()).thenReturn(pages);
+		try (var cursor = StructuralCountCursor.open(adjacency, Long.MAX_VALUE, start + 3, false, null)) {
+			var copies = cursor.observePageCopies();
+			assertRows(cursor, Long.MAX_VALUE, 3, start, 4, start + 1, 5, start + 2, 6);
+			assertEquals(4, copies.copiedRows);
+			verify(pages).copyRootCounts(eq(1), eq(4), any(), eq(0), any(), eq(0));
+			verify(pages).copyRootCounts(eq(3), eq(2), any(), eq(0), any(), eq(0));
+		}
+	}
+
+	@Test
 	void copiedRowsExcludeFenceHeadersAndBatchRowsCombineContinuations() {
 		long[][] keys = { { 1, 2 }, { 2, 3 }, { 4, 5 } };
 		long[][] counts = { { 1, 1 }, { 2, 1 }, { 1, 1 } };
