@@ -762,6 +762,14 @@ class ImmutablePagedQuadCsfIndexTest {
 			assertThat(roots[roots.length - 1]).isEqualTo(last);
 			assertThat(counts[counts.length - 1]).isEqualTo(3);
 			assertThat(cursor.advance()).isFalse();
+
+			var shared = domain.cursor(head.size() - 1, head.size());
+			long[] buffer = new long[1];
+			assertThat(shared.fillRootCounts(buffer, 0, buffer, 0, 1)).isOne();
+			assertThat(buffer[0]).isEqualTo(3);
+			assertThat(shared.key()).isEqualTo(last);
+			assertThat(shared.edgeCount()).isEqualTo(3);
+			assertThat(shared.advance()).isFalse();
 		}
 	}
 

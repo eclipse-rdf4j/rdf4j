@@ -6573,22 +6573,22 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					int pageId = shardFirstPage + localPage;
 					int firstRow = localRow;
 					copyRows(firstRow, batch, rootTarget, rootOffset + output);
+					// Count output may overlap the roots. Preserve the cursor key before writing counts.
+					int lastOutput = output + batch - 1;
+					long lastRoot = rootTarget[rootOffset + lastOutput];
 					copyRowQuadCounts(firstRow, batch, countTarget, countOffset + output);
 
 					// Only the page's last row may continue into the next fragment, even when earlier rows share
 					// its head page. Count that row once its complete physical-page prefix has entered this batch.
 					if (firstRow + batch == rowCount()) {
-						int last = output + batch - 1;
-						long root = rootTarget[rootOffset + last];
-						countTarget[countOffset + last] = countExtentEdges(pageId, root,
-								countTarget[countOffset + last]);
+						countTarget[countOffset + lastOutput] = countExtentEdges(pageId, lastRoot,
+								countTarget[countOffset + lastOutput]);
 					}
 
 					copied += batch;
 					localRow += batch;
 					ordinal += batch;
-					int lastOutput = copied - 1;
-					key = rootTarget[rootOffset + lastOutput];
+					key = lastRoot;
 					firstPageId = pageId;
 					firstLocalRow = firstRow + batch - 1;
 					localReference = packLocalReference(firstPageId, firstLocalRow);

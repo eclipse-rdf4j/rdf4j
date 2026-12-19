@@ -191,6 +191,30 @@ class CsfRootDomainTest {
 	}
 
 	@Test
+	void rootCountBuffersDoNotChangeCursorPosition() {
+		try (var index = build()) {
+			var keys = index.keyDomain(0, 0);
+			for (int length : new int[] { 1, 3 }) {
+				for (int offset : new int[] { -1, length, 0, 1 }) {
+					long[] roots = new long[length + Math.max(0, offset)];
+					long[] counts = offset < 0 ? new long[length] : roots;
+					var cursor = keys.cursor();
+					assertThat(cursor.fillRootCounts(roots, 0, counts, Math.max(0, offset), length)).isEqualTo(length);
+					long last = cursor.key();
+					assertThat(cursor.edgeCount()).isOne();
+					assertThat(cursor.advance()).isTrue();
+					assertThat(cursor.key()).isEqualTo(key(length + 1));
+					assertThat(last).isEqualTo(key(length));
+					if (offset < 0 || offset >= length) {
+						assertThat(roots[length - 1]).isEqualTo(last);
+					}
+					assertThat(counts[Math.max(0, offset) + length - 1]).isOne();
+				}
+			}
+		}
+	}
+
+	@Test
 	void sequentialCursorDoesNotReselectEverySharedKey() {
 		try (var index = build()) {
 			var keys = index.keyDomain(1, 0);
