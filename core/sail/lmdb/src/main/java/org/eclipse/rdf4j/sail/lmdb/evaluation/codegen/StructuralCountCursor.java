@@ -50,6 +50,8 @@ public final class StructuralCountCursor implements AutoCloseable {
 	public static final class CountEntries {
 		public long interpreted;
 		public long generated;
+		/** Nonempty candidate words handed back to scalar execution because their tags differ. */
+		public long mixedTagReplays;
 	}
 
 	public CountEntries countEntries;
