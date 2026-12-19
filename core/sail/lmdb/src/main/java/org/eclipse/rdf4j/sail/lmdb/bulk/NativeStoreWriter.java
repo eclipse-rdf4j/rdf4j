@@ -39,45 +39,12 @@ final class NativeStoreWriter {
 	private NativeStoreWriter() {
 	}
 
-	static WriteResult write(Path generation, LmdbStoreConfig config, ValueStoreBulkRecords.Output values,
-			ResolvedIdQuadSpool statements, CanonicalStagedInput staged, long memoryBudgetBytes, int maxOpenFiles,
-			int maxTransactionRecords, long maxTransactionBytes, BulkCompression compression,
-			BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler) throws IOException {
-		return write(generation, config, LmdbStoreFormat.forNewStore(config), values, statements, staged,
-				memoryBudgetBytes, maxOpenFiles, maxTransactionRecords, maxTransactionBytes, compression,
-				cancellationSignal, scheduler, () -> {
-				});
-	}
-
-	static WriteResult write(Path generation, LmdbStoreConfig config, LmdbStoreFormat format,
-			ValueStoreBulkRecords.Output values,
-			ResolvedIdQuadSpool statements, CanonicalStagedInput staged, long memoryBudgetBytes, int maxOpenFiles,
-			int maxTransactionRecords, long maxTransactionBytes, BulkCompression compression,
-			BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler, PreparationHook preparationHook)
-			throws IOException {
-		return write(generation, config, format, values, statements, staged, memoryBudgetBytes, maxOpenFiles,
-				maxTransactionRecords, maxTransactionBytes, compression, cancellationSignal, scheduler, preparationHook,
-				BulkCapacityPolicy.defaultHeadroom(), BulkCapacityPolicy.defaultHeadroom(), 0L);
-	}
-
 	static WriteResult write(Path generation, LmdbStoreConfig config, LmdbStoreFormat format,
 			ValueStoreBulkRecords.Output values, ResolvedIdQuadSpool statements, CanonicalStagedInput staged,
 			long memoryBudgetBytes, int maxOpenFiles, int maxTransactionRecords, long maxTransactionBytes,
 			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
 			PreparationHook preparationHook, BulkCapacityPolicy valueCapacity, BulkCapacityPolicy tripleCapacity,
-			long maximumCanonicalValueBytes)
-			throws IOException {
-		return write(generation, config, format, values, statements, staged, memoryBudgetBytes, maxOpenFiles,
-				maxTransactionRecords, maxTransactionBytes, compression, cancellationSignal, scheduler, preparationHook,
-				valueCapacity, tripleCapacity, maximumCanonicalValueBytes, null);
-	}
-
-	static WriteResult write(Path generation, LmdbStoreConfig config, LmdbStoreFormat format,
-			ValueStoreBulkRecords.Output values, ResolvedIdQuadSpool statements, CanonicalStagedInput staged,
-			long memoryBudgetBytes, int maxOpenFiles, int maxTransactionRecords, long maxTransactionBytes,
-			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
-			PreparationHook preparationHook, BulkCapacityPolicy valueCapacity, BulkCapacityPolicy tripleCapacity,
-			long maximumCanonicalValueBytes, BulkLoadProgress progress)
+			long maximumCanonicalValueBytes, BulkLoadProgress progress, long[] allocationEnds)
 			throws IOException {
 		long storedStatements;
 		long mapGrowthCount;
@@ -197,7 +164,7 @@ final class NativeStoreWriter {
 			preparationHook.beforePreparation();
 			checkCancelled(cancellationSignal);
 			storedStatements = Math.max(0L, expectedStatements);
-			validation = new ValidatedBulkGeneration(generation, storedStatements);
+			validation = new ValidatedBulkGeneration(generation, storedStatements, allocationEnds);
 			store.completeGeneration(validation, valueCapacity, tripleCapacity, maximumCanonicalValueBytes,
 					CanonicalTermCodec.MAX_TRIPLE_TERM_DEPTH);
 			mapGrowthCount = store.mapGrowthCount();

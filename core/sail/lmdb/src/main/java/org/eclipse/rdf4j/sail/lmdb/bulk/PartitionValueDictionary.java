@@ -39,12 +39,19 @@ final class PartitionValueDictionary {
 	private final int partitionCount;
 	private final long persistedValues;
 	private final long inlineValues;
+	private final long[] allocationEnds;
 
-	PartitionValueDictionary(Path directory, int partitionCount, long persistedValues, long inlineValues) {
+	PartitionValueDictionary(Path directory, int partitionCount, long persistedValues, long inlineValues,
+			long[] allocationEnds) {
 		this.directory = directory;
 		this.partitionCount = partitionCount;
 		this.persistedValues = persistedValues;
 		this.inlineValues = inlineValues;
+		this.allocationEnds = allocationEnds.clone();
+	}
+
+	long[] allocationEnds() {
+		return allocationEnds.clone();
 	}
 
 	long persistedValues() {

@@ -100,6 +100,31 @@ class VersionedBulkWorkspaceFormatTest {
 	}
 
 	@ParameterizedTest
+	@CsvSource({ "67,2", "66,2", "67,missing" })
+	void rejectsChangedFamilyEndsBeforePublishingResumedNativeRuns(String iriEnd, String literalEnd) throws Exception {
+		Path target = temporaryDirectory.resolve("family-ends");
+		interruptAfter(target, BulkLoadPhase.BUILD_NATIVE_RUNS);
+		Path control = BulkLoadWorkspace.controlDirectory(target);
+		Properties state = BulkLoadWorkspace.inspect(control);
+		state.setProperty("dictionary.end.iri", iriEnd);
+		if (literalEnd.equals("missing")) {
+			state.remove("dictionary.end.literal");
+		} else {
+			state.setProperty("dictionary.end.literal", literalEnd);
+		}
+		writeState(control.resolve("state.properties"), state);
+		Map<Path, byte[]> before = snapshot(control);
+		assertThatThrownBy(() -> builder(target).build()
+				.load(new UnreadableInput(), "urn:ignored:", RDFFormat.NTRIPLES))
+						.isInstanceOf(IOException.class)
+						.hasMessageContaining("allocation");
+		assertThat(target.resolve("store.properties")).doesNotExist();
+		if (iriEnd.equals("67")) {
+			assertSnapshotEquals(before, snapshot(control));
+		}
+	}
+
+	@ParameterizedTest
 	@EnumSource(value = BulkLoadPhase.class, names = { "STAGE_INPUTS", "BUILD_NATIVE_RUNS" })
 	void interruptedCanonicalBulkLoadKeepsItsStoreFormat(BulkLoadPhase cut)
 			throws Exception {
@@ -354,6 +379,10 @@ class VersionedBulkWorkspaceFormatTest {
 		} else {
 			properties.setProperty(FORMAT_PROPERTY, version);
 		}
+		writeState(path, properties);
+	}
+
+	private static void writeState(Path path, Properties properties) throws Exception {
 		MessageDigest checksum = MessageDigest.getInstance("SHA-256");
 		properties.stringPropertyNames().stream().filter(key -> !key.equals("checksum")).sorted().forEach(key -> {
 			checksum.update(key.getBytes(StandardCharsets.UTF_8));

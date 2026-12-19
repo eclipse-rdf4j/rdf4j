@@ -112,6 +112,7 @@ final class PartitionValueDictionaryBuilder {
 	private final int literalBucketCount;
 	private final long literalBucketBytes;
 	private long[] literalBuckets;
+	private final long[] allocationEnds = new long[ValueIds.T_TRIPLE + 1];
 	private final int maxOpenFiles;
 	private final LmdbStoreFormat config;
 	private final BooleanSupplier cancellationSignal;
@@ -261,10 +262,13 @@ final class PartitionValueDictionaryBuilder {
 	}
 
 	static long[][] planRanges(long[][] countsByPartition) throws IOException {
+		return planRanges(countsByPartition, new long[ValueIds.T_TRIPLE + 1]);
+	}
+
+	private static long[][] planRanges(long[][] countsByPartition, long[] nextByType) throws IOException {
 		if (countsByPartition == null) {
 			throw new IOException("Partition dictionary ID counts are missing");
 		}
-		long[] nextByType = new long[ValueIds.T_TRIPLE + 1];
 		Arrays.fill(nextByType, 1L);
 		nextByType[ValueIds.T_URI] = PredicateIdPlan.RESERVED_IDS + 1L;
 		long[][] startsByPartition = new long[countsByPartition.length][];
@@ -296,13 +300,16 @@ final class PartitionValueDictionaryBuilder {
 	// Both final merges and ID assignment visit hash partitions serially, in partition order.
 	// Reuse the histogram as global cursors, avoiding a bucket table per partition or a second sort.
 	private long[][] planDictionaryRanges(long[][] countsByPartition) throws IOException {
-		long[][] starts = planRanges(countsByPartition);
+		long[][] starts = planRanges(countsByPartition, allocationEnds);
 		if (literalBuckets != null) {
 			long next = 1L;
 			for (int i = 0; i < literalBuckets.length; i++) {
 				long count = literalBuckets[i];
 				literalBuckets[i] = next;
 				next = Math.addExact(next, count);
+			}
+			if (next != allocationEnds[ValueIds.T_LITERAL]) {
+				throw new IOException("Literal bucket sizes disagree with partition allocation");
 			}
 		}
 		return starts;
@@ -329,7 +336,8 @@ final class PartitionValueDictionaryBuilder {
 				checkCancelled();
 				writePartition(partition, startsByPartition[partition.partition()]);
 			}
-			return new PartitionValueDictionary(dictionaryDirectory, partitionCount, persistedValues, inlineValues);
+			return new PartitionValueDictionary(dictionaryDirectory, partitionCount, persistedValues, inlineValues,
+					allocationEnds);
 		} catch (IOException | RuntimeException | Error e) {
 			failure = e;
 			throw e;
@@ -383,7 +391,8 @@ final class PartitionValueDictionaryBuilder {
 					checkCancelled();
 					writePartition(partition, startsByPartition[partition.partition()], scheduler);
 				}
-				return new PartitionValueDictionary(dictionaryDirectory, partitionCount, persistedValues, inlineValues);
+				return new PartitionValueDictionary(dictionaryDirectory, partitionCount, persistedValues, inlineValues,
+						allocationEnds);
 			} catch (IOException | RuntimeException | Error e) {
 				preparationFailure = e;
 				throw e;

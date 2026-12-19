@@ -59,6 +59,7 @@ import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.RDFParseException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbNativeBulkStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -133,9 +134,11 @@ class LmdbBulkLoaderContractTest {
 	@Test
 	void nativeWriterRequiresExplicitTransactionLimits() throws Exception {
 		assertThat(NativeStoreWriter.class.getDeclaredMethod("write", Path.class, LmdbStoreConfig.class,
+				LmdbStoreFormat.class,
 				ValueStoreBulkRecords.Output.class, ResolvedIdQuadSpool.class, CanonicalStagedInput.class, long.class,
 				int.class, int.class, long.class, BulkCompression.class, BooleanSupplier.class,
-				BulkTaskScheduler.class)).isNotNull();
+				BulkTaskScheduler.class, NativeStoreWriter.PreparationHook.class, BulkCapacityPolicy.class,
+				BulkCapacityPolicy.class, long.class, BulkLoadProgress.class, long[].class)).isNotNull();
 	}
 
 	@Test

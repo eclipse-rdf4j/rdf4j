@@ -36,6 +36,7 @@ import java.util.Properties;
 import java.util.UUID;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 
 /**
@@ -227,6 +228,9 @@ final class BulkLoadWorkspace implements AutoCloseable {
 		int version = recorded == null ? LmdbStoreFormat.CURRENT_VERSION : storeFormatVersion(recorded);
 		if (recorded != null) {
 			requireSameConfiguration(recorded, requested, target, controlDirectory(target));
+			if ("COMPLETE".equals(recorded.getProperty(phaseKey(BulkLoadPhase.BUILD_MAPPED_DICTIONARY)))) {
+				allocationEnds(recorded);
+			}
 		}
 		LmdbBulkLoadGeneration.requireStoreFormat(target, version);
 		if (Files.exists(target.resolve(LmdbBulkLoadGeneration.MANIFEST_FILE_NAME))) {
@@ -414,7 +418,52 @@ final class BulkLoadWorkspace implements AutoCloseable {
 		return staged;
 	}
 
+	private static String endKey(int type) {
+		return switch (type) {
+		case ValueIds.T_PTR -> "dictionary.end.pointer";
+		case ValueIds.T_URI -> "dictionary.end.iri";
+		case ValueIds.T_LITERAL -> "dictionary.end.literal";
+		case ValueIds.T_BNODE -> "dictionary.end.bnode";
+		case ValueIds.T_TRIPLE -> "dictionary.end.triple";
+		default -> throw new IllegalArgumentException("Unknown dictionary family " + type);
+		};
+	}
+
+	long[] allocationEnds() throws IOException {
+		return allocationEnds(state);
+	}
+
+	private static long[] allocationEnds(Properties properties) throws IOException {
+		long[] ends = new long[ValueIds.T_TRIPLE + 1];
+		try {
+			long planned = Long.parseLong(properties.getProperty("predicate-plan.count"));
+			if (planned < 0 || planned > PredicateIdPlan.RESERVED_IDS) {
+				throw new IOException("Invalid predicate allocation count");
+			}
+			long assigned = planned;
+			for (int type = ValueIds.T_PTR; type <= ValueIds.T_TRIPLE; type++) {
+				long first = type == ValueIds.T_URI ? PredicateIdPlan.RESERVED_IDS + 1L : 1L;
+				long end = Long.parseLong(properties.getProperty(endKey(type)));
+				if (end < first || end > (1L << 56)) {
+					throw new IOException("Invalid dictionary allocation end for " + endKey(type));
+				}
+				assigned += end - first;
+				ends[type] = end;
+			}
+			if (assigned != Long.parseLong(properties.getProperty("dictionary.persisted-values"))) {
+				throw new IOException("Dictionary allocation ranges disagree with persisted value count");
+			}
+			return ends;
+		} catch (NumberFormatException e) {
+			throw new IOException("Missing or invalid dictionary allocation metadata. Rebuild the bulk workspace.", e);
+		}
+	}
+
 	void recordDictionary(PartitionValueDictionary dictionary) {
+		long[] ends = dictionary.allocationEnds();
+		for (int type = ValueIds.T_PTR; type <= ValueIds.T_TRIPLE; type++) {
+			state.setProperty(endKey(type), Long.toString(ends[type]));
+		}
 		state.setProperty("dictionary.partition-count", Integer.toString(dictionary.partitionCount()));
 		state.setProperty("dictionary.persisted-values", Long.toString(dictionary.persistedValues()));
 		state.setProperty("dictionary.inline-values", Long.toString(dictionary.inlineValues()));
@@ -443,7 +492,7 @@ final class BulkLoadWorkspace implements AutoCloseable {
 		}
 		return new PartitionValueDictionary(dictionaryDirectory, partitionCount,
 				parseNonNegativeLong("dictionary.persisted-values"),
-				parseNonNegativeLong("dictionary.inline-values"));
+				parseNonNegativeLong("dictionary.inline-values"), allocationEnds());
 	}
 
 	ValueDependencyBuckets dependencyBuckets(int partitionCount) throws IOException {

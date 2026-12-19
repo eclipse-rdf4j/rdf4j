@@ -1850,6 +1850,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/** Called only by the native owner after the canonical loader has verified all generated streams. */
+	long[] bulkAllocationEnds() {
+		return allocations.ends();
+	}
+
 	long bulkStoredValueCount() throws IOException {
 		return add(bulkDataRecordCount, bulkStoredTripleTermCount());
 	}

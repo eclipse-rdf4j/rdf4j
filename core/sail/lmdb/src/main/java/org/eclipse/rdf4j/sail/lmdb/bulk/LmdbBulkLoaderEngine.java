@@ -214,7 +214,7 @@ final class LmdbBulkLoaderEngine {
 							workspace.completePhase(BulkLoadPhase.WRITE_GENERATION);
 							workspace.startPhase(BulkLoadPhase.VALIDATE_GENERATION);
 						}, valueCapacity, tripleCapacity, workspace.maximumCanonicalValueBytes(),
-						workspace.progressReporter());
+						workspace.progressReporter(), workspace.allocationEnds());
 				checkCancelled(loader);
 				loader.preparedGenerationWriter().write(generation.directory(), writeResult.preparedConfig());
 				checkCancelled(loader);

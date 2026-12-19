@@ -60,6 +60,10 @@ final class ValueAllocationState {
 		next[family] = Math.max(next[family], ordinal + 1);
 	}
 
+	long[] ends() {
+		return next.clone();
+	}
+
 	long maximum() {
 		long maximum = 1;
 		for (long end : next) {
