@@ -801,6 +801,84 @@ public class LmdbNativePropertyPathTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = PATH_BIDIRECTIONAL_ENABLED, value = "true")
+	void partialViewWithoutReverseFindsSecondHop() throws Exception {
+		var source = partialSource(new long[][] { { 10, 20 }, { 20, 40 } }, 1);
+		assertBoundPath(source, 40, false);
+		assertThat(source.pathStepKeys).containsExactly(20L);
+	}
+
+	@Test
+	void partialViewFindsSelfLoopAndPreservesIdentity() throws Exception {
+		var source = partialSource(new long[][] { { 10, 10 } }, 0);
+		assertBoundPath(source, 10, true);
+		assertThat(source.pathStepCalls).hasValue(0);
+		assertBoundPath(source, 10, false);
+		assertThat(source.pathStepKeys).containsExactly(10L);
+		var step = new PatternPlan(Term.slot(0), Term.constant(PathGraphSource.PREDICATE), Term.slot(1),
+				Term.constant(99), ContextConstraint.UNRESTRICTED, false, 1);
+		var restricted = new PathPlan(step, 0, NativeLmdbQuerySource.UNKNOWN_ID, 1,
+				NativeLmdbQuerySource.UNKNOWN_ID, TripleIndex.SUBJ_IDX, TripleIndex.OBJ_IDX, false);
+		assertThat(pathRows(source, restricted)).isEmpty();
+	}
+
+	@Test
+	@SetSystemProperty(key = PARALLEL_ENABLED, value = "true")
+	@SetSystemProperty(key = PARALLEL_THREADS, value = "2")
+	@SetSystemProperty(key = PARALLEL_MAX_TASKS, value = "2")
+	@SetSystemProperty(key = PATH_FRONTIER_PARALLEL_MIN, value = "2")
+	void partialWorkerViewEmitsEachDestinationOnce() throws Exception {
+		var source = partialSource(new long[][] { { 10, 20 }, { 10, 30 }, { 20, 40 }, { 20, 40 },
+				{ 30, 40 }, { 30, 50 } }, 2);
+		assertThat(pathRows(source)).containsExactly(20L, 30L, 40L, 50L);
+		assertThat(source.parallelSourceOpens.get()).isPositive();
+		assertThat(source.parallelSourceCloses.get()).isEqualTo(source.parallelSourceOpens.get());
+	}
+
+	private static PathGraphSource partialSource(long[][] edges, int coveredRows) {
+		return new PathGraphSource(edges, new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				return key == 10 && coveredRows > 0 ? 1 : NOT_COVERED;
+			}
+
+			@Override
+			public long size(long run) {
+				return coveredRows;
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				return edges[(int) offset][1];
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				return 0;
+			}
+		});
+	}
+
+	private static void assertBoundPath(PathGraphSource source, long target, boolean zeroLength) throws Exception {
+		var layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
+		layout.freeze(List.of("start", "target"));
+		var row = new RowState(source, layout, new QueryBindingSet());
+		row.slots[0] = 10;
+		row.slots[1] = target;
+		row.recomputeBoundMask();
+		var step = new PatternPlan(Term.slot(0), Term.constant(PathGraphSource.PREDICATE), Term.slot(1),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, source.edges.length);
+		var path = new PathPlan(step, 0, NativeLmdbQuerySource.UNKNOWN_ID, 1,
+				NativeLmdbQuerySource.UNKNOWN_ID, TripleIndex.SUBJ_IDX, TripleIndex.OBJ_IDX, zeroLength);
+		try (var cursor = path.open(row)) {
+			assertThat(cursor.next()).isTrue();
+			assertThat(cursor.next()).isFalse();
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
 	void bidirectionalUncoveredKeyFallsBackToVisibleStatements() throws Exception {
 		checkFirstFrontier(true, false);
 		checkFirstFrontier(false, true);

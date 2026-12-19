@@ -1680,6 +1680,10 @@ final class PathParallelExpansion implements AutoCloseable {
 						}
 						for (int keyIndex = 0; keyIndex < keys; keyIndex++) {
 							long run = planned == null ? buffer[handleOffset + keyIndex] : planned[keyBase + keyIndex];
+							if (run == NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED) {
+								// No slice is published yet. Replay this level once on the owning reader.
+								return null;
+							}
 							if (run <= 0L) {
 								continue;
 							}
@@ -2616,15 +2620,14 @@ final class PathCursor implements RowCursor {
 				allCsr = false;
 				expandProbeLevel(planned.keys, step);
 			} else {
-				expandCachedLevel(planned.keys, planned.count, cached, planned.handlesFor(stepIndex));
+				allCsr &= expandCachedLevel(planned.keys, planned.count, cached, planned.handlesFor(stepIndex),
+						step);
 			}
 		}
 		return allCsr;
 	}
 
 	void expandProbeLevel(long[] currentLevel, PathStep step) throws IOException {
-		int nearPos = step.nearPos(backward);
-		int farPos = step.farPos(backward);
 		try (PathFrontierSweep sweep = PathFrontierSweep.tryOpen(plan, row.source, step, backward,
 				row.cursorCancellation())) {
 			if (sweep != null) {
@@ -2640,26 +2643,32 @@ final class PathCursor implements RowCursor {
 		}
 		PathPlan.CURSOR_EXPANSIONS.addAndGet(currentLevel.length);
 		for (long near : currentLevel) {
-			try (PatternCursor cursor = plan.openStep(row.source, probe(), near, nearPos, step.predicate)) {
-				int rows;
-				while ((rows = cursor.fill(buffer, PathPlan.BATCH_ROWS)) > 0) {
-					for (int i = 0; i < rows; i++) {
-						int base = i * 4;
-						if (!plan.acceptsContext(buffer[base + TripleIndex.CONTEXT_IDX])) {
-							continue;
-						}
-						long far = buffer[base + farPos];
-						if (!discovered.contains(far)) {
-							pushNextLevel(far);
-						}
+			expandProbeKey(near, step, PathPlan.BATCH_ROWS);
+		}
+	}
+
+	private void expandProbeKey(long near, PathStep step, int batchRows) throws IOException {
+		int farPos = step.farPos(backward);
+		try (PatternCursor cursor = plan.openStep(row.source, probe(), near, step.nearPos(backward), step.predicate)) {
+			int rows;
+			while ((rows = cursor.fill(buffer, batchRows)) > 0) {
+				for (int i = 0; i < rows; i++) {
+					int base = i * 4;
+					if (!plan.acceptsContext(buffer[base + TripleIndex.CONTEXT_IDX])) {
+						continue;
+					}
+					long far = buffer[base + farPos];
+					if (!discovered.contains(far)) {
+						pushNextLevel(far);
 					}
 				}
 			}
 		}
 	}
 
-	private void expandCachedLevel(long[] currentLevel, int count, NativeLmdbQuerySource.NativeAdjacency cached,
-			long[] handles) {
+	private boolean expandCachedLevel(long[] currentLevel, int count, NativeLmdbQuerySource.NativeAdjacency cached,
+			long[] handles, PathStep step) throws IOException {
+		boolean allCsr = true;
 		PathPlan.ADJACENCY_EXPANSIONS.addAndGet(count);
 		boolean withContexts = !plan.acceptsAllContexts();
 		ContextSpan span = new ContextSpan();
@@ -2673,6 +2682,13 @@ final class PathCursor implements RowCursor {
 			}
 			for (int keyIndex = 0; keyIndex < keys; keyIndex++) {
 				long run = handles == null ? buffer[handleOffset + keyIndex] : handles[keyBase + keyIndex];
+				if (run == NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED) {
+					// Keep the remaining handles in the fourth quarter intact while reading visible quads.
+					allCsr = false;
+					PathPlan.CURSOR_EXPANSIONS.incrementAndGet();
+					expandProbeKey(currentLevel[keyBase + keyIndex], step, handleOffset / 4);
+					continue;
+				}
 				if (run <= 0L) {
 					continue;
 				}
@@ -2698,6 +2714,7 @@ final class PathCursor implements RowCursor {
 			}
 			keyBase += keys;
 		}
+		return allCsr;
 	}
 
 	long[] finishNextLevel() {
