@@ -21,6 +21,10 @@ import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVectors.BranchRole;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVectors.TailBranch;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVectors.TailMemo;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessEvidence;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessStatistics;
@@ -29,8 +33,96 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.KeyDegree;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class LmdbAdjacencyDistributionTest {
+	@ParameterizedTest
+	@CsvSource({ "false,1,33,64,64", "true,1,33,64,64", "false,32,2,200,280", "true,32,2,200,280" })
+	void sampledPrefixesAreNotPhysicalBounds(boolean ordered, int hubs, int degree, int singles, int omitted) {
+		var scope = new SnapshotScope();
+		var source = mock(NativeLmdbQuerySource.class);
+		int keys = hubs + singles + omitted;
+		int rows = hubs * degree + singles + omitted;
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.meanFanOut(2L, true)).thenReturn(OptionalDouble.of((double) rows / keys));
+		when(source.meanFanOut(3L, true)).thenReturn(OptionalDouble.of(1));
+		var common = new ArrayList<KeyDegree>();
+		var heavy = new ArrayList<KeyDegree>();
+		for (int i = 1; i <= hubs; i++) {
+			var hub = new KeyDegree(i, degree);
+			heavy.add(hub);
+			if (DegreeSynopsis.inclusion(0, i) < 0.5D) {
+				common.add(hub);
+			}
+		}
+		int target = common.size() + singles;
+		for (long key = hubs + 1; common.size() < target; key++) {
+			if (DegreeSynopsis.inclusion(0, key) < 0.5D) {
+				common.add(new KeyDegree(key, 1));
+			}
+		}
+		var sample = new DegreeSynopsis(scope, 0, DegreeSynopsis.HASH_VERSION, 0.5, keys, rows, degree,
+				common, heavy);
+		when(source.accessMetadata()).thenReturn(new AccessMetadata() {
+			@Override
+			public SnapshotScope scope() {
+				return scope;
+			}
+
+			@Override
+			public Optional<DegreeSynopsis> degreeSynopsis(StorageRequest request) {
+				return request.predicate() <= 2 ? Optional.of(sample) : Optional.empty();
+			}
+		});
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			SlotPlan[] order = { LmdbNativeFactorizedQuoteTest.edge(0, 1, 1, rows),
+					LmdbNativeFactorizedQuoteTest.edge(0, 2, 2, rows),
+					LmdbNativeFactorizedQuoteTest.edge(0, 3, 3, keys + omitted) };
+			BranchRole[] roles = { hubs == 1 ? BranchRole.COUNT : BranchRole.ENUM };
+			// The third arm matches every key. Omitted IDs can all be shared or all disjoint.
+			double disjoint = hubs * degree * degree + singles;
+			double shared = disjoint + omitted;
+			double expected = disjoint + singles;
+			var quote = ordered
+					? LmdbNativeCostVectors.orderedFactorized(order, 2, roles, -1, row, 0, Long.MAX_VALUE, expected)
+					: LmdbNativeCostVectors.factorizedRows(order, 2, roles, -1, row, 0);
+			assertThat(quote.expected(Feature.HASH_PROBE)).isEqualTo(expected);
+			assertThat(quote.low(Feature.HASH_PROBE)).isLessThanOrEqualTo(disjoint);
+			assertThat(quote.high(Feature.HASH_PROBE)).isGreaterThan(shared);
+			assertThat(quote.low(Feature.BATCH_ROW)).isLessThanOrEqualTo(rows + 2 * disjoint);
+			assertThat(quote.high(Feature.BATCH_ROW)).isGreaterThanOrEqualTo(rows + 2 * shared);
+			var branch = new TailBranch(BranchRole.COUNT, -1, 0, 0, new NativeBooleanFilter[0], new int[0],
+					TailMemo.BRANCH_RESULT);
+			var tail = LmdbNativeCostVectors.factorizedTail(new MultiJoinPlan.OrderedPlan(order, new int[0]),
+					new MaskedFilter[0], new NativeBooleanFilter[0], new TailBranch[] { branch }, 1, false, expected,
+					row, 1);
+			for (var feature : List.of(Feature.HASH_PROBE, Feature.GROUP_UPDATE)) {
+				assertThat(tail.expected(feature)).isEqualTo(expected);
+				assertThat(tail.low(feature)).isLessThanOrEqualTo(disjoint);
+				assertThat(tail.high(feature)).isGreaterThanOrEqualTo(shared);
+			}
+			if (ordered) {
+				assertThat(quote.expected(Feature.SORT_N_LOG2_N))
+						.isEqualTo(expected * (Math.log(expected) / Math.log(2D)));
+				assertThat(quote.low(Feature.SORT_N_LOG2_N))
+						.isLessThanOrEqualTo(disjoint * Math.log(disjoint) / Math.log(2D));
+				assertThat(quote.high(Feature.SORT_N_LOG2_N))
+						.isGreaterThanOrEqualTo(shared * (Math.log(shared) / Math.log(2D)));
+				long cap = NativeSliceMath.limitPlusOffset(11, 7);
+				var limited = LmdbNativeCostVectors.orderedFactorized(order, 2, roles, -1, row, 0, cap, expected);
+				assertThat(limited.expected(Feature.GENERATED_ROW)).isEqualTo(18D);
+				assertThat(limited.high(Feature.GENERATED_ROW)).isEqualTo(18D);
+				assertThat(limited.low(Feature.GENERATED_ROW)).isZero();
+				assertThat(limited.high(Feature.HASH_PROBE)).isGreaterThanOrEqualTo(shared);
+				assertThat(quote.low(Feature.GENERATED_ROW)).isLessThanOrEqualTo(disjoint);
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
 	@Test
 	void onlySupportedPairsReachTheThirdProbe() {
 		var scope = new SnapshotScope();
@@ -46,7 +138,13 @@ class LmdbAdjacencyDistributionTest {
 		var left = new DegreeSynopsis(scope, 0, DegreeSynopsis.HASH_VERSION, 0.5, 129, 161, 33, common, heavy);
 		var noisy = new ArrayList<>(common);
 		noisy.set(0, new KeyDegree(common.getFirst().key(), 1000));
+		long missing = 10001;
+		while (DegreeSynopsis.inclusion(0, missing) < 0.5D) {
+			missing++;
+		}
 		var alternatives = List.of(left,
+				new DegreeSynopsis(scope, 0, DegreeSynopsis.HASH_VERSION, 0.5, 129, 161, 33, common,
+						List.of(new KeyDegree(missing, 33))),
 				new DegreeSynopsis(scope, 0, DegreeSynopsis.HASH_VERSION, 0.5, 129, 161, 33, List.of(), heavy),
 				new DegreeSynopsis(new SnapshotScope(), 0, DegreeSynopsis.HASH_VERSION, 0.5, 129, 161, 33, common,
 						heavy),

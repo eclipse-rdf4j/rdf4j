@@ -144,21 +144,17 @@ final class LmdbNativeAdjacencyOverlap {
 			return new Estimate(0D, OptionalDouble.of(0D), 0D, OptionalDouble.of(0D), 0, true);
 		}
 		double exact = 0D;
-		boolean exactHeavy = probability < 1D;
-		if (exactHeavy) {
+		if (probability < 1D) {
 			for (long key : heavy) {
 				double weight = resolveHeavy(inputs, key, resolve);
 				if (Double.isNaN(weight)) {
-					exactHeavy = false;
-					break;
+					// An unresolved heavy counterpart invalidates the light-key variance estimate.
+					return new Estimate(0D, OptionalDouble.empty(), upper, OptionalDouble.empty(), 0, false);
 				}
 				exact = add(exact, weight);
 			}
-		}
-		if (!exactHeavy) {
-			// A pure probability sample still covers heavy entries we could not resolve independently.
+		} else {
 			heavy.clear();
-			exact = 0D;
 		}
 		double sum = 0D;
 		double variance = 0D;
