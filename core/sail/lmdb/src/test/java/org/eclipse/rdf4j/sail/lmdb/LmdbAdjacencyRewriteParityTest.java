@@ -204,7 +204,9 @@ class LmdbAdjacencyRewriteParityTest {
 		query.setIncludeInferred(include);
 		var paths = assertRows(query, text, expected, true);
 		if (nativeEnabled) {
-			assertThat(paths).as("%s inferred=%s", text, include).isNotEmpty().doesNotContain("genericFallback");
+			assertThat(paths).as("%s inferred=%s", text, include)
+					.isNotEmpty()
+					.allSatisfy(path -> assertThat(path).doesNotContain("genericFallback"));
 		} else {
 			assertThat(paths).as("%s inferred=%s", text, include).isEmpty();
 		}
