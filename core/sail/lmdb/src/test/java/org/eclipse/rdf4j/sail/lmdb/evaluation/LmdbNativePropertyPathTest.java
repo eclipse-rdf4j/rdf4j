@@ -896,6 +896,7 @@ public class LmdbNativePropertyPathTest {
 
 			@Override
 			public long size(long run) {
+				assertThat(run).as("inverse run handle").isIn(10L, 30L);
 				return run == 10 ? 2 : 1;
 			}
 
