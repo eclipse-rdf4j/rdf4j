@@ -124,7 +124,7 @@ class TripleTermIndexBulkRecordsTest {
 	}
 
 	@Test
-	void cancellationAfterSpocScanLeavesCheckpointAvailableForResume() throws Exception {
+	void cancellationAfterSpocAdoptionLeavesCheckpointAvailableForResume() throws Exception {
 		Path workspace = Files.createDirectory(temporaryDirectory.resolve("cancelled-terms"));
 		ExternalLongTupleSorter.SortedTupleFile source;
 		try (ExternalLongTupleSorter sorter = new ExternalLongTupleSorter(workspace, "term-source", 4,
@@ -137,7 +137,7 @@ class TripleTermIndexBulkRecordsTest {
 		try (BulkLoadProgress progress = new BulkLoadProgress(temporaryDirectory, snapshot -> {
 			var event = snapshot.indexEvent();
 			if (event != null && event.name().equals("SPOC") && event.complete()
-					&& event.stage() == ProgressSnapshot.IndexStage.SCAN) {
+					&& event.stage() == ProgressSnapshot.IndexStage.MERGE) {
 				cancelled.set(true);
 			}
 		}, 1, 1, false)) {

@@ -21,6 +21,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -298,9 +299,11 @@ class LmdbDirectAdjacencyQueryTest {
 			assertThat(sail.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS))
 					.as(sail.getDirectAdjacencyReadinessDescription())
 					.isTrue();
+			// Global view counts include the startup queries until their connection closes.
+			assertThat(sail.awaitQueryWarmup(Duration.ofSeconds(20))).as("startup query completion").isTrue();
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
-			throw new AssertionError("interrupted while waiting for direct adjacency", e);
+			throw new AssertionError("interrupted while waiting for direct adjacency and startup queries", e);
 		}
 	}
 

@@ -64,6 +64,7 @@ class LmdbQueryWarmupTest {
 		try {
 			store.init();
 			assertThat(queries.poll(5, TimeUnit.SECONDS)).contains("Count", "StatementPattern");
+			assertThat(store.awaitQueryWarmup(Duration.ZERO)).isFalse();
 			store.init();
 			try (var connection = store.getConnection()) {
 				assertThat(connection.size()).isZero();
@@ -75,6 +76,7 @@ class LmdbQueryWarmupTest {
 			assertThat(workers.remove()).isSameAs(worker);
 			assertThat(workers.remove()).isSameAs(worker);
 			assertThat(worker.join(Duration.ofSeconds(5))).isTrue();
+			assertThat(store.awaitQueryWarmup(Duration.ZERO)).isTrue();
 			assertThat(store.getQueryResultCacheHits()).isZero();
 		} finally {
 			release.countDown();

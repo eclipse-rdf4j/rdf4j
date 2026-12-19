@@ -21,6 +21,7 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -695,6 +696,13 @@ public class LmdbStore extends AbstractNotifyingSail
 		if (isTmpDatadir) {
 			setDataDir(null);
 		}
+	}
+
+	// Store-wide view counters include the warm-up's explicit and inferred datasets. Callers that
+	// need a quiescent baseline can wait separately from adjacency readiness.
+	boolean awaitQueryWarmup(Duration timeout) throws InterruptedException {
+		LmdbQueryWarmup warmup = queryWarmup;
+		return warmup == null || warmup.join(timeout);
 	}
 
 	// getConnection() normally auto-initializes a closed store. Admit this worker only in the

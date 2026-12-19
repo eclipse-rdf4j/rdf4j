@@ -130,6 +130,11 @@ final class TripleTermIndexBulkRecords implements AutoCloseable {
 			List<IndexRun> runs = new ArrayList<>(specifications.size());
 			if (borrowSpoc) {
 				checkCancelled(cancellationSignal);
+				// Adopting the sorted checkpoint completes the same logical merge as finishing a sorter.
+				if (progress != null) {
+					progress.indexStage(ProgressSnapshot.IndexFamily.TRIPLE_TERM, "spoc",
+							ProgressSnapshot.IndexStage.MERGE);
+				}
 				runs.add(new IndexRun("spoc", source, true));
 				if (progress != null) {
 					progress.completeIndex(ProgressSnapshot.IndexFamily.TRIPLE_TERM, "spoc");

@@ -31,8 +31,11 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
+// Restore method-specific shard targets and kernel settings between parameterized invocations.
+@RestoreSystemProperties
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.native.rangePushdown", value = "false")
 @SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
