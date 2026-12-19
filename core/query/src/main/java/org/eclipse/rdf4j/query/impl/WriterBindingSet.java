@@ -119,8 +119,8 @@ public final class WriterBindingSet extends AbstractBindingSet implements Utf8Bi
 		}
 
 		/**
-		 * Move a complete detached tail between exclusive owners, leaving the producer empty and ready for reuse.
-		 * The caller must own both batches and have no outstanding reader of the source. A refusal changes neither.
+		 * Move a complete detached tail between exclusive owners, leaving the producer empty and ready for reuse. The
+		 * caller must own both batches and have no outstanding reader of the source. A refusal changes neither.
 		 */
 		@InternalUseOnly
 		public boolean tryTakeAll(Batch source) {
