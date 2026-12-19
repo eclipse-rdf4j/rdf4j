@@ -137,7 +137,9 @@ class LmdbCreateTemplateTest {
 			assertThat(lmdb.getValueDBSize()).isEqualTo(33554432L);
 			assertThat(lmdb.getGraphJoinOptimization()).isEqualTo(GraphJoinOptimization.OFF);
 			assertThat(lmdb.getDefaultQueryEvaluationMode()).contains(QueryEvaluationMode.STRICT);
-			assertThat(template.render(values)).doesNotContain("lmdb:sketchEstimatorEnabled");
+			assertThat(template.bind(values)
+					.contains(null,
+							iri("http://rdf4j.org/config/sail/lmdb#sketchEstimatorEnabled"), null)).isFalse();
 		} finally {
 			manager.shutDown();
 		}
@@ -332,7 +334,7 @@ class LmdbCreateTemplateTest {
 			Map<String, String> values) throws IOException {
 		CreateServlet servlet = new CreateServlet();
 		servlet.setRepositoryManager(manager);
-		return servlet.updateRepositoryConfig(template.render(values));
+		return servlet.updateRepositoryConfig(template.bind(values));
 	}
 
 	private static LmdbStoreConfig innermostLmdbConfig(RepositoryConfig config) {
