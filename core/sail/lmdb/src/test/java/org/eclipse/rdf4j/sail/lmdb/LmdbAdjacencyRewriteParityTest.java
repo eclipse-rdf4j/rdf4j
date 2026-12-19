@@ -12,11 +12,13 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -38,8 +40,11 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
+@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
 class LmdbAdjacencyRewriteParityTest {
 	private static final String NS = "urn:example:";
 	private static final String PREFIX = "PREFIX : <urn:example:> ";
@@ -59,7 +64,54 @@ class LmdbAdjacencyRewriteParityTest {
 			WHERE {}
 			""";
 
-	private int openedStrategies;
+	private boolean adjacencyEnabled;
+	private boolean nativeEnabled;
+
+	// These are obligations of the hand-written fixtures, independent of the optimizer's candidate list.
+	private enum Shape {
+		STAR,
+		SHARED_LEAF,
+		LOOKUP,
+		UNION,
+		VALUES_UNION,
+		BOUND_UNION;
+
+		private Set<String> required(boolean count) {
+			return switch (this) {
+			case STAR, SHARED_LEAF -> !count
+					? Set.of("nestedLoop", "factorizedRows", "irKernel", "irKernelInterpreted")
+					: this == STAR
+							? Set.of("nestedLoop", "factorizedTail", "irAggregate", "irAggregateInterpreted",
+									"structuralCount(serial)", "structuralCount(parallel)")
+							: Set.of("nestedLoop", "factorizedTail", "irAggregate", "irAggregateInterpreted");
+			case LOOKUP -> count
+					? Set.of("nestedLoop", "adjacencyAggregate", "indexedCount", "irAggregate",
+							"irAggregateInterpreted")
+					: Set.of("nestedLoop", "batch");
+			case UNION -> count ? Set.of("nestedLoop", "irAggregate", "irAggregateInterpreted")
+					: Set.of("nestedLoop", "irKernel", "irKernelInterpreted");
+			case VALUES_UNION -> count ? Set.of() : Set.of("nestedLoop", "batch", "irKernel", "irKernelInterpreted");
+			case BOUND_UNION -> Set.of();
+			};
+		}
+
+		private String decline(String candidate, boolean count) {
+			// The packed aggregate cannot open these graph-variable stars. The UNION plan-row producer
+			// has neither a batch cursor nor a partitionable root, even when its rows are duplicated.
+			if (count && (this == STAR || this == SHARED_LEAF) && candidate.equals("packedFtreeAggregate(serial)")) {
+				return "its opener returned null";
+			}
+			if (!count && this == UNION) {
+				return switch (candidate) {
+				case "batch" -> "'cursor-unavailable'";
+				case "irKernelParallel" -> "'root-not-partitionable'";
+				case "irKernelParallelInterpreted" -> "its opener returned null";
+				default -> null;
+				};
+			}
+			return null;
+		}
+	}
 
 	@TempDir
 	File directory;
@@ -70,7 +122,7 @@ class LmdbAdjacencyRewriteParityTest {
 		SailRepository repository = open(adjacency, nativeEngine, G1 + G2);
 		try (var reader = repository.getConnection(); var writer = repository.getConnection()) {
 			reader.begin(IsolationLevels.SNAPSHOT);
-			assertSnapshot(reader, false, adjacency && nativeEngine);
+			assertSnapshot(reader, false, true);
 			writer.begin();
 			writer.prepareUpdate(EDIT).execute();
 			assertSnapshot(writer, true, false);
@@ -81,14 +133,11 @@ class LmdbAdjacencyRewriteParityTest {
 			writer.prepareUpdate(EDIT).execute();
 			writer.commit();
 			assertSnapshot(reader, false, false);
-			assertSnapshot(writer, true, adjacency && nativeEngine);
+			assertSnapshot(writer, true, true);
 			writer.prepareUpdate(EDIT).execute();
 			assertSnapshot(writer, true, false);
 			assertSnapshot(reader, false, false);
 			reader.rollback();
-			if (adjacency && nativeEngine) {
-				assertThat(openedStrategies).isPositive();
-			}
 		} finally {
 			repository.shutDown();
 		}
@@ -102,6 +151,8 @@ class LmdbAdjacencyRewriteParityTest {
 	}
 
 	private SailRepository open(boolean adjacency, boolean nativeEngine, String data) {
+		adjacencyEnabled = adjacency;
+		nativeEnabled = nativeEngine;
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc")
 				.setNativeEvaluationEnabled(nativeEngine)
 				.setDirectAdjacencyEnabled(adjacency)
@@ -123,83 +174,122 @@ class LmdbAdjacencyRewriteParityTest {
 		}
 	}
 
-	private void assertSnapshot(SailRepositoryConnection connection, boolean edited, boolean force) {
-		check(connection, "?g ?s ?x ?y", "GRAPH ?g { ?s :p ?x . ?s :q ?y }", null, force,
+	private void assertSnapshot(SailRepositoryConnection connection, boolean edited, boolean trace) {
+		check(connection, "?g ?s ?x ?y", "GRAPH ?g { ?s :p ?x . ?s :q ?y }", null, trace ? Shape.STAR : null,
 				edited ? List.of("g1 a v u", "g1 a v w", "g1 a v z", "g1 b u j")
 						: List.of("g1 a u u", "g1 a u w", "g1 a u z", "g1 a v u", "g1 a v w", "g1 a v z"));
-		check(connection, "?g ?s ?x", "GRAPH ?g { ?s :p ?x . ?s :q ?x }", null, force,
+		check(connection, "?g ?s ?x", "GRAPH ?g { ?s :p ?x . ?s :q ?x }", null, trace ? Shape.SHARED_LEAF : null,
 				edited ? List.of() : List.of("g1 a u"));
-		check(connection, "?g ?h ?s ?x ?y", "GRAPH ?g { ?s :p ?x } GRAPH ?h { ?s :q ?y }", null, force,
+		check(connection, "?g ?h ?s ?x ?y", "GRAPH ?g { ?s :p ?x } GRAPH ?h { ?s :q ?y }", null,
+				trace ? Shape.STAR : null,
 				edited ? List.of("g1 g1 a v u", "g1 g1 a v w", "g1 g1 a v z", "g2 g1 a u u", "g2 g1 a u w",
 						"g2 g1 a u z", "g1 g2 b u t", "g1 g1 b u j")
 						: List.of("g1 g1 a u u", "g1 g1 a u w", "g1 g1 a u z", "g1 g1 a v u", "g1 g1 a v w",
 								"g1 g1 a v z", "g2 g1 a u u", "g2 g1 a u w", "g2 g1 a u z", "g1 g2 b u t"));
-		check(connection, "?g ?x", "GRAPH ?g { :a :p ?x }", null, force,
+		check(connection, "?g ?x", "GRAPH ?g { :a :p ?x }", null, trace ? Shape.LOOKUP : null,
 				edited ? List.of("g1 v", "g2 u") : List.of("g1 u", "g1 v", "g2 u"));
 		verify(connection, "SELECT DISTINCT ?x FROM :g1 FROM :g2 WHERE { :a :p ?x } ORDER BY ?x", null,
-				force, List.of("u", "v"));
+				trace ? Shape.LOOKUP : null, List.of("u", "v"));
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "false,true", "true,true", "true,false" })
+	@CsvSource({ "false,true", "true,true", "true,false", "false,false" })
 	void singleGraphUnionRetainsDuplicateLeaves(boolean adjacency, boolean nativeEngine) {
 		SailRepository repository = open(adjacency, nativeEngine, G1);
 		try (var connection = repository.getConnection()) {
-			boolean force = adjacency && nativeEngine;
 			String union = "GRAPH :g1 { { ?s :p ?x } UNION { ?s :q ?x } ?s :r ?y }";
 			var leaves = List.of("a u k", "a u k", "a v k", "a w k", "a z k", "b u k");
-			check(connection, "?s ?x ?y", union, null, force, leaves);
+			check(connection, "?s ?x ?y", union, null, Shape.UNION, leaves);
 			var twice = new ArrayList<>(leaves);
 			twice.addAll(leaves);
 			Collections.sort(twice);
-			check(connection, "?s ?x ?y", "VALUES ?y { :k :k } " + union, null, force, twice);
-			check(connection, "?s ?x ?y", union, "conflict", force, List.of());
-			check(connection, "?s ?x ?y", union.replace(":q", ":p"), null, force,
+			check(connection, "?s ?x ?y", "VALUES ?y { :k :k } " + union, null, Shape.VALUES_UNION, twice);
+			check(connection, "?s ?x ?y", union, "conflict", Shape.BOUND_UNION, List.of());
+			check(connection, "?s ?x ?y", union.replace(":q", ":p"), null, Shape.UNION,
 					List.of("a u k", "a u k", "a v k", "a v k", "b u k", "b u k"));
-			if (force) {
-				assertThat(openedStrategies).isPositive();
-			}
 		} finally {
 			repository.shutDown();
 		}
 	}
 
 	private void check(SailRepositoryConnection connection, String variables, String body, String y,
-			boolean force, List<String> rows) {
-		verify(connection, "SELECT (COUNT(*) AS ?n) WHERE { " + body + " }", y, force,
+			Shape shape, List<String> rows) {
+		verify(connection, "SELECT (COUNT(*) AS ?n) WHERE { " + body + " }", y, shape,
 				List.of(Integer.toString(rows.size())));
 		String projection = "SELECT " + variables + " WHERE { " + body + " }";
-		verify(connection, projection, y, force, rows);
-		verify(connection, projection + " ORDER BY " + variables, y, false, rows.stream().sorted().toList());
+		verify(connection, projection, y, shape, rows);
+		verify(connection, projection + " ORDER BY " + variables, y, null, rows.stream().sorted().toList());
 	}
 
-	private void verify(SailRepositoryConnection connection, String text, String y, boolean force,
+	private void verify(SailRepositoryConnection connection, String text, String y, Shape shape,
 			List<String> expected) {
 		var query = connection.prepareTupleQuery(QueryLanguage.SPARQL, PREFIX + text, null);
 		query.setIncludeInferred(false);
 		if (y != null) {
 			query.setBinding("y", connection.getValueFactory().createIRI(NS, y));
 		}
-		assertRows(query, text, expected, force);
-		if (force) {
-			var plan = query.explain(Explanation.Level.Optimized).toGenericPlanNode();
-			for (String candidate : KernelExecutionTestAccess.eligibleStrategies(plan)) {
-				if (!LmdbNativeForceableStrategies.isForceable(candidate)) {
-					continue;
-				}
-				query.setForcedLmdbExecutionStrategy(candidate);
-				try {
-					assertRows(query, text, expected, true);
-					openedStrategies++;
-				} catch (QueryEvaluationException decline) {
-					assertThat(decline).hasMessageContaining("could not be forced").hasMessageContaining(candidate);
-					System.out.println("Declined " + text + " " + decline.getMessage());
-				}
+		var paths = assertRows(query, text, expected, shape != null);
+		if (shape == null) {
+			return;
+		}
+		boolean count = text.startsWith("SELECT (COUNT");
+		if (!nativeEnabled) {
+			assertThat(paths).as("generic execution of %s", text).isEmpty();
+			return;
+		}
+		boolean genericCount = shape == Shape.VALUES_UNION && count;
+		if (genericCount) {
+			assertThat(paths).as("VALUES count uses generic evaluation").isEmpty();
+		} else {
+			assertThat(paths).as("native execution of %s", text).isNotEmpty();
+		}
+		if (!adjacencyEnabled) {
+			assertThat(paths).as("adjacency disabled for %s", text)
+					.noneMatch(path -> path.startsWith("structuralCount") || path.startsWith("adjacencyAggregate"));
+			return;
+		}
+		var plan = query.explain(Explanation.Level.Optimized).toGenericPlanNode();
+		var candidates = KernelExecutionTestAccess.eligibleStrategies(plan)
+				.stream()
+				.filter(LmdbNativeForceableStrategies::isForceable)
+				.toList();
+		if (shape == Shape.BOUND_UNION || genericCount) {
+			// Neither a conflicting initial binding nor the generic VALUES count advertises a forceable plan.
+			assertThat(candidates).as("%s bindings=%s", text, query.getBindings()).isEmpty();
+			return;
+		}
+		assertThat(candidates).as("eligible routes for %s", text).containsAll(shape.required(count));
+		for (String candidate : candidates) {
+			query.setForcedLmdbExecutionStrategy(candidate);
+			String reason = shape.decline(candidate, count);
+			if (reason != null) {
+				assertThatThrownBy(() -> {
+					try (var result = query.evaluate()) {
+						result.hasNext();
+					}
+				}).as("%s forced=%s", text, candidate)
+						.isInstanceOf(QueryEvaluationException.class)
+						.hasMessageContaining("'" + candidate + "' could not be forced")
+						.hasMessageEndingWith("it was offered and declined (" + reason + ").");
+				continue;
 			}
+			var actual = assertRows(query, text, expected, true);
+			// The top-level aggregate fallback reports its state representation. A factorized
+			// row plan reports its chunk pipeline. Ordering can append another stage to the path.
+			String route = switch (candidate) {
+			case "nestedLoop" -> count ? "aggState" : "nestedLoop";
+			case "factorizedRows" -> "chunkPipeline";
+			default -> candidate;
+			};
+			assertThat(actual).as("forced %s for %s", candidate, text).isNotEmpty();
+			String first = actual.getFirst().split(" [|] ", 2)[0];
+			assertThat(first.equals(route) || first.startsWith(route + "("))
+					.as("forced %s for %s, observed %s", candidate, text, actual)
+					.isTrue();
 		}
 	}
 
-	private void assertRows(SailTupleQuery query, String text, List<String> expected, boolean trace) {
+	private List<String> assertRows(SailTupleQuery query, String text, List<String> expected, boolean trace) {
 		var rows = new ArrayList<String>();
 		try (var result = query.evaluate()) {
 			while (result.hasNext()) {
@@ -229,6 +319,7 @@ class LmdbAdjacencyRewriteParityTest {
 		} else {
 			assertion.containsExactlyInAnyOrderElementsOf(expected);
 		}
+		return paths;
 	}
 
 	private static void collectPaths(GenericPlanNode node, List<String> paths) {
