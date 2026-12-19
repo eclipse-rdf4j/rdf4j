@@ -570,6 +570,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 					assertThat(stats.rows()).hasValue(3001 + i);
 					assertThat(stats.conditionalMean()).hasValue(3001D + i);
 					assertThat(stats.estimatedEdgeFanout()).isEmpty();
+					assertThat(store.exactDegreeSquareSum(current, P1, true, true)).isEmpty();
 				}
 				assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(48);
 			}
@@ -612,6 +613,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 					assertThat(merged.quadCount(P2, plane)).isEqualTo(2);
 					assertThat(merged.keyCount(P2, plane)).isOne();
 					assertThat(merged.estimatedEdgeFanout(P2, plane, 2)).isEmpty();
+					assertThat(merged.exactDegreeSquareSum(P2, plane)).isEmpty();
 					assertThat(store.planningStatistics(pinned, P1, true, true).estimatedEdgeFanout()).hasValue(3001D);
 				} finally {
 					merged.releaseColumns();
