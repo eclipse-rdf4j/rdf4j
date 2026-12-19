@@ -118,6 +118,36 @@ public final class WriterBindingSet extends AbstractBindingSet implements Utf8Bi
 			counts[size++] = bindingCount;
 		}
 
+		/**
+		 * Move a complete detached tail between exclusive owners, leaving the producer empty and ready for reuse. The
+		 * caller must own both batches and have no outstanding reader of the source. A refusal changes neither.
+		 */
+		@InternalUseOnly
+		public boolean tryTakeAll(Batch source) {
+			if (source == this || size != 0 || source.size == 0
+					|| columns.length != 0 && columns.length != source.columns.length) {
+				return false;
+			}
+			// Give the producer the same space a copy would have reserved for this tail. Exchange the
+			// arrays together so equal-reference runs and logical binding counts keep their original indices.
+			reserve(source.names, source.size);
+			Term[][] spareColumns = columns;
+			int[] spareLanes = lanes;
+			int[] spareCounts = counts;
+			columns = source.columns;
+			lanes = source.lanes;
+			counts = source.counts;
+			distinctRuns = source.distinctRuns;
+			size = source.size;
+			source.columns = spareColumns;
+			source.lanes = spareLanes;
+			source.counts = spareCounts;
+			source.names = null;
+			source.distinctRuns = 0;
+			source.size = 0;
+			return true;
+		}
+
 		/** Copy a logical range, including partial runs, before the producer can recycle its columns. */
 		public void copyFrom(Batch source, int from, int length) {
 			Objects.checkFromIndexSize(from, length, source.size);
