@@ -4667,7 +4667,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			int descriptor = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
 			this.rowRadixBits = CompactCsfPageAccelerators.rowRadixBits(descriptor);
 			this.rowRadixAddress = rowRadixBits == 0 ? 0
-					: pageAddress + UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
+					: CsfPayloadLocator.payloadBase(pageAddress)
+							+ UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
 			int flags = UnsafeAccess.getUnsignedShortLE(pageAddress + CompactCsfPageFormat.FLAGS_AT);
 			this.commonContext = (flags & CompactCsfPageFormat.FLAG_COMMON_CONTEXT) == 0 ? -1L
 					: UnsafeAccess.getLongLE(pageAddress + CompactCsfPageFormat.COMMON_CONTEXT_AT);
@@ -6068,33 +6069,52 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		/** Copies page-local root IDs and exact physical quad counts in one bounded metadata batch. */
 		public int copyRootCounts(int fromRow, int length, long[] rootTarget, int rootOffset, long[] countTarget,
 				int countOffset) {
-			ensurePayloadBound();
+			ensurePageReady();
 			Objects.requireNonNull(rootTarget, "rootTarget");
 			Objects.requireNonNull(countTarget, "countTarget");
-			int rows = rowCount();
+			int rows = current.summaryInt(page, CompactCsfPageFormat.ROW_COUNT_AT);
 			if (rows < 0 || fromRow < 0 || length < 0 || fromRow > rows || length > rows - fromRow
 					|| rootOffset < 0 || countOffset < 0 || rootOffset > rootTarget.length - length
 					|| countOffset > countTarget.length - length) {
 				throw new IllegalArgumentException("invalid root-count batch range");
 			}
-			copyRows(fromRow, length, rootTarget, rootOffset);
-			copyRowQuadCounts(fromRow, length, countTarget, countOffset);
+			long header = current.validatedPageAddress(page);
+			long ids = header + CompactCsfPageFormat.vectorOffset(header, CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
+			PackedLongVector.nativeCopy(ids, rows, fromRow, length, rootTarget, rootOffset);
+			copyDegrees(header, current.summaryInt(page, 0), rows,
+					current.summaryInt(page, CompactCsfPageFormat.FIBER_COUNT_AT),
+					current.summaryInt(page, CompactCsfPageFormat.QUAD_COUNT_AT),
+					fromRow, length, countTarget, countOffset);
 			return length;
 		}
 
 		public long rootAt(int rowIndex) {
-			ensurePayloadBound();
-			return rowAt(rowIndex);
+			ensurePageReady();
+			return current.rowAt(page, rowIndex);
+		}
+
+		private int checkedRows(int rowIndex) {
+			int rows = roots();
+			if (rowIndex < 0 || rowIndex >= rows) {
+				throw new IllegalArgumentException("row index out of range: " + rowIndex + " of " + rows);
+			}
+			return rows;
 		}
 
 		public long rootQuadCount(int rowIndex) {
-			ensurePayloadBound();
-			return Integer.toUnsignedLong(rowQuadCount(rowIndex));
+			checkedRows(rowIndex);
+			int min = current.summaryInt(page, CsfShard.MIN_ROW_DEGREE);
+			return min == current.summaryInt(page, CsfShard.MAX_ROW_DEGREE) ? min
+					: trustedRowQuadCount(current.validatedPageAddress(page), rowIndex);
 		}
 
 		public int rootFiberCount(int rowIndex) {
-			ensurePayloadBound();
-			return rowNeighborCount(rowIndex);
+			int rows = checkedRows(rowIndex);
+			int flags = current.summaryInt(page, 0);
+			if ((flags & CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE) != 0) {
+				return 1;
+			}
+			return trustedFiberCount(current.validatedPageAddress(page), rowIndex, rows, flags);
 		}
 
 		public long neighborAt(int rowIndex, int localFiber) {

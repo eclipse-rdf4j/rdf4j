@@ -275,6 +275,8 @@ final class CsfShard {
 					metrics.lastRow);
 
 			Columns columns = new Columns(address, metrics.pageCount);
+			var locator = new CsfPayloadLocator(address + pageAreaOffset(metrics.pageCount),
+					address + metrics.exclusiveNativeBytes);
 			long outputPageBytes = 0;
 			long rowOrdinal = 0;
 			long quadOrdinal = 0;
@@ -290,11 +292,11 @@ final class CsfShard {
 						: spec.source.pageUniqueRows(spec.sourcePage);
 				long pageAddress;
 				if (image != null || flatten) {
-					pageAddress = address + pageAreaOffset(metrics.pageCount) + outputPageBytes;
+					pageAddress = locator.reserve(capacity);
 					if (image != null) {
 						UnsafeAccess.copyFromArray(image.bytes(), 0, pageAddress, image.bytes().length);
 					} else {
-						UnsafeAccess.copyMemory(source, pageAddress, used);
+						CsfPayloadLocator.stageCopy(source, pageAddress, used);
 					}
 					outputPageBytes = Math.addExact(outputPageBytes, capacity);
 				} else {
@@ -307,6 +309,9 @@ final class CsfShard {
 						CompactCsfPageReader.validatePage(pageAddress);
 					}
 					columns.copy(i - from, spec.source, spec.sourcePage);
+				}
+				if (image != null || flatten) {
+					pageAddress = locator.publish(pageAddress, capacity);
 				}
 				long entry = address + HEADER_BYTES + (long) (i - from) * ENTRY_BYTES;
 				UnsafeAccess.putLongLE(entry + PAGE_ADDRESS_AT, pageAddress);
@@ -434,7 +439,7 @@ final class CsfShard {
 		if (bits == 0) {
 			return PackedLongVector.nativeBinarySearchUnsigned(rowIds, rows, row);
 		}
-		long radix = pageAddress
+		long radix = CsfPayloadLocator.payloadBase(pageAddress)
 				+ UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
 		return PackedLongVector.nativeBinarySearchUnsigned(rowIds, rows, row, radix, bits);
 	}
@@ -864,14 +869,14 @@ final class CsfShard {
 		private final Plan plan;
 		private final ImmutablePagedQuadCsfIndex.MemoryReservation reservation;
 		private final long address;
-		private final long pageArea;
+		private final CsfPayloadLocator locator;
 		private final Columns columns;
 		private int emittedPages;
 		private long emittedCapacity;
 		private long emittedUsed;
 		private long emittedRows;
 		private long emittedQuads;
-		private boolean pageReserved;
+		private long stagedPage;
 		private boolean transferred;
 
 		private Writer(Plan plan, ImmutablePagedQuadCsfIndex.MemoryReservation reservation) {
@@ -890,7 +895,8 @@ final class CsfShard {
 				throw failure;
 			}
 			this.address = allocated;
-			this.pageArea = pageAreaOffset(plan.pageCount);
+			this.locator = new CsfPayloadLocator(address + pageAreaOffset(plan.pageCount),
+					address + plan.nativeBytes());
 			this.columns = new Columns(address, plan.pageCount);
 		}
 
@@ -926,7 +932,7 @@ final class CsfShard {
 		}
 
 		private long reservePage(int capacity, long fingerprint) {
-			if (pageReserved) {
+			if (stagedPage != 0) {
 				throw mismatch("already has a reserved page");
 			}
 			if (emittedPages >= plan.pageCount) {
@@ -935,24 +941,20 @@ final class CsfShard {
 			if (plan.pageFingerprints[emittedPages] != fingerprint) {
 				throw mismatch("page " + emittedPages + " layout/content fingerprint changed");
 			}
-			long offset = Math.addExact(pageArea, emittedCapacity);
-			if (offset + capacity > plan.nativeBytes()) {
-				throw mismatch("page capacities exceed the exact plan");
-			}
-			pageReserved = true;
-			return address + offset;
+			stagedPage = locator.reserve(capacity);
+			return stagedPage;
 		}
 
 		private void commitPage(long firstRow, int capacity, int usedBytes, int quadCount, long firstRowOrdinal,
 				int uniqueRows, boolean continuation, byte[] stats, int offset) {
-			if (!pageReserved) {
+			if (stagedPage == 0) {
 				throw mismatch("page was not reserved before commit");
 			}
 			if (emittedPages == 0 && continuation != plan.startsWithContinuation) {
 				throw mismatch("continuation start changed after sizing");
 			}
-			long pageAddress = address + Math.addExact(pageArea, emittedCapacity);
-			columns.publish(emittedPages, pageAddress, firstRow, stats, offset);
+			columns.publish(emittedPages, stagedPage, firstRow, stats, offset);
+			long pageAddress = locator.publish(stagedPage, capacity);
 			long entry = address + HEADER_BYTES + (long) emittedPages * ENTRY_BYTES;
 			UnsafeAccess.putLongLE(entry + PAGE_ADDRESS_AT, pageAddress);
 			UnsafeAccess.putLongLE(entry + FIRST_ROW_AT, firstRow);
@@ -963,7 +965,7 @@ final class CsfShard {
 			emittedUsed = Math.addExact(emittedUsed, usedBytes);
 			emittedRows = Math.addExact(emittedRows, uniqueRows);
 			emittedQuads = Math.addExact(emittedQuads, quadCount);
-			pageReserved = false;
+			stagedPage = 0;
 		}
 
 		CsfShard finish() {

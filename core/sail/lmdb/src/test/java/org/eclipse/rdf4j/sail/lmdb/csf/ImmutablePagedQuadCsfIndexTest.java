@@ -35,6 +35,48 @@ class ImmutablePagedQuadCsfIndexTest {
 	private static final String SHARD_TARGET_PAGES_PROPERTY = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages";
 
 	@Test
+	void shardKeepsSuccessiveRootAndDegreeVectorsTogetherAcrossPayloads() {
+		List<Row> rows = new ArrayList<>();
+		for (int i = 0; i < 4096; i++) {
+			rows.add(new Row(id(1, i + 1), i % 2 == 0 ? new long[] { 20, 20, 25 } : new long[] { 22 },
+					i % 2 == 0 ? new long[] { 0, 500, 0 } : new long[] { 0 }));
+		}
+		try (var index = build(1, 0, 0, rows)) {
+			assertThat(index.pageCount()).isGreaterThan(1);
+			var cursor = index.keyDomain(0, 0).pageCursor();
+			assertThat(index.shardForPage(0)).isEqualTo(index.shardForPage(1));
+			long previous = 0;
+			int offset = 0;
+			int opened = 0;
+			long[] roots = new long[1024];
+			long[] counts = new long[1024];
+			while (cursor.advance()) {
+				int size = cursor.roots();
+				cursor.copyRootCounts(0, size, roots, 0, counts, 0);
+				for (int i = 0; i < size; i++) {
+					var expected = rows.get(offset + i);
+					assertThat(roots[i]).isEqualTo(expected.row);
+					assertThat(cursor.rootAt(i)).isEqualTo(expected.row);
+					assertThat(counts[i]).isEqualTo(expected.neighbours.length);
+					assertThat(cursor.rootQuadCount(i)).isEqualTo(counts[i]);
+					assertThat(cursor.rootFiberCount(i)).isEqualTo((offset + i) % 2 == 0 ? 2 : 1);
+				}
+				assertThat(cursor.payloadOpens()).isEqualTo(opened);
+				assertThat(cursor.neighborAt(0, 0)).isEqualTo(rows.get(offset).neighbours[0]);
+				assertThat(cursor.payloadOpens()).isEqualTo(++opened);
+				long address = cursor.nativeAddress();
+				if (previous != 0 && index.shardForPage(opened - 1) == index.shardForPage(opened - 2)) {
+					assertThat(address - previous).isEqualTo(CompactCsfPageFormat.vectorOffset(previous,
+							CompactCsfPageFormat.FIRST_NEIGHBORS_OFFSET_AT));
+				}
+				previous = address;
+				offset += size;
+			}
+			assertThat(offset).isEqualTo(rows.size());
+		}
+	}
+
+	@Test
 	void physicalPageCursorExposesHeaderCountsAndBothColumnTraits() {
 		List<Row> rows = List.of(
 				new Row(id(ValueIds.T_SHORTSTRING, 1),
@@ -68,6 +110,16 @@ class ImmutablePagedQuadCsfIndexTest {
 			assertThat(pages.neighborsHaveUniformTermKind()).isTrue();
 			assertThat(pages.neighborsHaveUniformLiteralDatatype()).isFalse();
 			assertThat(pages.rootQuadCount(0)).isEqualTo(2);
+			assertThat(pages.rootFiberCount(0)).isOne();
+			assertThat(pages.rootQuadCount(1)).isOne();
+			assertThat(pages.rootAt(1)).isEqualTo(rows.get(1).row);
+			long[] roots = new long[2];
+			long[] counts = new long[2];
+			assertThat(pages.copyRootCounts(0, 2, roots, 0, counts, 0)).isEqualTo(2);
+			assertThat(roots).containsExactly(rows.get(0).row, rows.get(1).row);
+			assertThat(counts).containsExactly(2, 1);
+			assertThat(pages.payloadOpens()).isZero();
+			assertThat(pages.nativeAddress()).isZero();
 			assertThat(pages.neighborAt(0, 0)).isEqualTo(id(ValueIds.T_URI, 101));
 			assertThat(pages.neighborContextCount(0, 0)).isEqualTo(2);
 			assertThat(pages.advance()).isFalse();

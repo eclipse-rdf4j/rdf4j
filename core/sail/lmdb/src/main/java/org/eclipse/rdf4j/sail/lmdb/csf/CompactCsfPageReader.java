@@ -41,6 +41,7 @@ class CompactCsfPageReader {
 	private char rowIdsOffset;
 	private char rowFiberStartsOffset;
 	private char rowQuadCountsOffset;
+	private long payloadBase;
 	private char firstNeighborsOffset;
 	private char neighborTailsOffset;
 	private char contextCountsOffset;
@@ -129,6 +130,7 @@ class CompactCsfPageReader {
 		this.rowIdsOffset = vectorOffset(CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
 		this.rowFiberStartsOffset = vectorOffset(CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT);
 		this.rowQuadCountsOffset = vectorOffset(CompactCsfPageFormat.ROW_QUAD_COUNTS_OFFSET_AT);
+		this.payloadBase = CsfPayloadLocator.payloadBase(address);
 		this.firstNeighborsOffset = vectorOffset(CompactCsfPageFormat.FIRST_NEIGHBORS_OFFSET_AT);
 		this.neighborTailsOffset = vectorOffset(CompactCsfPageFormat.NEIGHBOR_TAILS_OFFSET_AT);
 		this.contextCountsOffset = vectorOffset(CompactCsfPageFormat.CONTEXT_COUNTS_OFFSET_AT);
@@ -156,23 +158,23 @@ class CompactCsfPageReader {
 	}
 
 	private long firstNeighborsAddress() {
-		return address + firstNeighborsOffset;
+		return payloadBase + firstNeighborsOffset;
 	}
 
 	private long neighborTailsAddress() {
-		return address + neighborTailsOffset;
+		return payloadBase + neighborTailsOffset;
 	}
 
 	private long contextCountsAddress() {
-		return address + contextCountsOffset;
+		return payloadBase + contextCountsOffset;
 	}
 
 	private long firstContextsAddress() {
-		return address + firstContextsOffset;
+		return payloadBase + firstContextsOffset;
 	}
 
 	private long contextTailsAddress() {
-		return address + contextTailsOffset;
+		return payloadBase + contextTailsOffset;
 	}
 
 	private int acceleratorDescriptor() {
@@ -180,7 +182,7 @@ class CompactCsfPageReader {
 	}
 
 	private long acceleratorAddress() {
-		return address + (acceleratorState & 0xffff);
+		return payloadBase + (acceleratorState & 0xffff);
 	}
 
 	private int rowRadixBits() {
@@ -337,6 +339,10 @@ class CompactCsfPageReader {
 			return hasFlag(flags, CompactCsfPageFormat.FLAG_QUAD_PLANES) ? CsfDegreeBlock.count(counts, rows, rowIndex)
 					: Math.toIntExact(PackedLongVector.nativeGet(counts, rowIndex));
 		}
+		return trustedFiberCount(pageAddress, rowIndex, rows, flags);
+	}
+
+	static int trustedFiberCount(long pageAddress, int rowIndex, int rows, int flags) {
 		if ((flags & CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE) != 0) {
 			return 1;
 		}
@@ -373,27 +379,37 @@ class CompactCsfPageReader {
 	/** Bulk-decodes exact page-local row multiplicities without exporting a native vector address. */
 	void copyRowQuadCounts(int fromRow, int length, long[] target, int targetOffset) {
 		checkRowRange(fromRow, length, target, targetOffset);
+		copyDegrees(address, flags, rowCount, fiberCount, quadCount, fromRow, length, target, targetOffset);
+	}
+
+	static void copyDegrees(long header, int flags, int rowCount, int fiberCount, int quadCount, int fromRow,
+			int length, long[] target, int targetOffset) {
 		if (length == 0) {
 			return;
 		}
-		if (flag(CompactCsfPageFormat.FLAG_UNIFORM_DEGREE)) {
+		if (hasFlag(flags, CompactCsfPageFormat.FLAG_UNIFORM_DEGREE)) {
 			Arrays.fill(target, targetOffset, targetOffset + length, quadCount / rowCount);
 			return;
 		}
-		if (flag(CompactCsfPageFormat.FLAG_QUAD_PLANES) || (flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)
-				&& flag(CompactCsfPageFormat.FLAG_FIBER_PLANES))) {
+		if (hasFlag(flags, CompactCsfPageFormat.FLAG_QUAD_PLANES)
+				|| (hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)
+						&& hasFlag(flags, CompactCsfPageFormat.FLAG_FIBER_PLANES))) {
 			for (int i = 0; i < length; i++) {
-				target[targetOffset + i] = rowQuadCount(fromRow + i);
+				target[targetOffset + i] = trustedRowQuadCount(header, fromRow + i);
 			}
 			return;
 		}
-		if (!flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)) {
-			PackedLongVector.nativeCopy(rowQuadCountsAddress(), rowCount, fromRow, length, target, targetOffset);
+		if (!hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)) {
+			PackedLongVector.nativeCopy(
+					header + CompactCsfPageFormat.vectorOffset(header, CompactCsfPageFormat.ROW_QUAD_COUNTS_OFFSET_AT),
+					rowCount, fromRow, length, target, targetOffset);
 			return;
 		}
-		PackedLongVector.nativeCopy(rowFiberStartsAddress(), rowCount, fromRow, length, target, targetOffset);
+		long starts = header
+				+ CompactCsfPageFormat.vectorOffset(header, CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT);
+		PackedLongVector.nativeCopy(starts, rowCount, fromRow, length, target, targetOffset);
 		long next = fromRow + length == rowCount ? fiberCount
-				: PackedLongVector.nativeGet(rowFiberStartsAddress(), fromRow + length);
+				: PackedLongVector.nativeGet(starts, fromRow + length);
 		for (int lane = length - 1; lane >= 0; lane--) {
 			int output = targetOffset + lane;
 			long current = target[output];
