@@ -14,6 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -28,6 +31,7 @@ import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -55,6 +59,36 @@ class LmdbNativeAccessFactsTest {
 
 	@TempDir
 	Path directory;
+
+	@Test
+	void uncoveredExcludedSubjectReranksAndCountsThroughPinnedSource() throws IOException {
+		try (Fixture fixture = Fixture.open(directory.resolve("subject-decline"), "spoc,posc", true)) {
+			var source = mock(NativeLmdbQuerySource.class, delegatesTo(fixture.source));
+			long subject = fixture.source.idOf(fixture.repository.getValueFactory().createIRI(NS + "s0"));
+			var view = mock(NativeLmdbQuerySource.NativeAdjacency.class);
+			doReturn(NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED).when(view).find(subject);
+			doAnswer(call -> {
+				var delegate = fixture.source.newProbe(call.getArgument(0));
+				var probe = mock(NativeLmdbQuerySource.NativeProbe.class, delegatesTo(delegate));
+				doReturn(view).when(probe).adjacency(eq(fixture.predicateId), eq(true), any());
+				return probe;
+			}).when(source).newProbe(any());
+			var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+			layout.freeze(List.of("s", "o"));
+			var comparison = new CachedCompareFilter(source, 0, subject, false, Compare.CompareOp.NE, false, null);
+			var input = new FilterPlan(fixture.pattern(null), comparison, 1L);
+			try (var owner = new NativeGroupIteration(source, input, layout, new int[0],
+					new AggregateSpec[] { AggregateSpec.star("count") }, false, EmptyBindingSet.getInstance(),
+					null, null, false, null)) {
+				assertThat(owner.hasNext()).isTrue();
+				assertThat(owner.next().getValue("count").stringValue()).isEqualTo(Integer.toString(SUBJECTS - 1));
+				assertThat(owner.hasNext()).isFalse();
+				verify(source).prepareExactPredicateCount(fixture.predicateId);
+				verify(view).find(subject);
+				verify(view).close();
+			}
+		}
+	}
 
 	@Test
 	void automaticPredicateCountUsesPinnedSourceIfMetadataDeclines() throws IOException {

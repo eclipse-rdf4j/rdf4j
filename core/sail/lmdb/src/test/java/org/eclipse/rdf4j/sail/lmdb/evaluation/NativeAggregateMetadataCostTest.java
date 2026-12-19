@@ -101,6 +101,72 @@ class NativeAggregateMetadataCostTest {
 	private final Map<String, String> savedProperties = new TreeMap<>();
 	private SailRepository repository;
 
+	@Test
+	void countsOneExcludedSubjectWithoutEnumeratingRoots() throws Exception {
+		try (var writer = repository.getConnection()) {
+			writer.prepareUpdate("INSERT DATA { GRAPH <urn:extra> { <" + EX + "s0> <" + EX + "p0> <"
+					+ EX + "o0> . <" + EX + "s1> <" + EX + "p0> <" + EX + "o1> } }").execute();
+		}
+		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+		String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <" + EX + "p0> ?o FILTER (?s != <" + EX + "s0>) }";
+		assertEquals(genericRows(query), rows(query, null));
+		var plan = explain(query, null);
+		assertEquals(LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT, metric(plan, LmdbNativeExplain.EXECUTION_PATH),
+				plan::toString);
+		try (var connection = repository.getConnection()) {
+			assertSubjectCount(connection, query, "64");
+		}
+		assertEquals(1L, longMetric(plan, "excludedSubjectTotalsActual"), plan::toString);
+		assertEquals(1L, longMetric(plan, "excludedSubjectProbesActual"), plan::toString);
+		assertEquals(2L, longMetric(plan, "excludedSubjectQuadsActual"), plan::toString);
+	}
+
+	@Test
+	void subjectExclusionUsesOnlyTheVisibleUnrestrictedQuads() throws Exception {
+		String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:p> ?o FILTER (<urn:a> != ?s) }";
+		try (var writer = repository.getConnection(); var pinned = repository.getConnection()) {
+			writer.prepareUpdate("INSERT DATA { GRAPH <urn:g1> { <urn:a> <urn:p> <urn:x> . <urn:b> <urn:p> <urn:x> ."
+					+ " <urn:c> <urn:p> <urn:y> } GRAPH <urn:g2> { <urn:a> <urn:p> <urn:x> } }").execute();
+			assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+			assertEquals(2L, longMetric(explain(query, null), "excludedSubjectQuadsActual"));
+			for (String other : List.of(query.replace("?o", "<urn:x>"), query.replace("?o", "?s"),
+					query.replace("?s <urn:p> ?o", "GRAPH <urn:g2> { ?s <urn:p> ?o }"),
+					query.replace("COUNT(*)", "COUNT(DISTINCT ?s)"),
+					query.replace("<urn:a>", "<urn:missing>"), query.replace("<urn:a>", "'urn:a'"),
+					query.replace("FILTER", "FILTER (?o = <urn:x>) FILTER"))) {
+				assertEquals(genericRows(other), rows(other, null), other);
+				assertNull(longMetric(explain(other, null), "excludedSubjectProbesActual"), other);
+			}
+			var bound = (SailTupleQuery) writer.prepareTupleQuery(query);
+			bound.setBinding("o", SimpleValueFactory.getInstance().createIRI("urn:x"));
+			assertNull(longMetric(bound.explain(Explanation.Level.Telemetry).toGenericPlanNode(),
+					"excludedSubjectProbesActual"));
+			try (var rows = bound.evaluate()) {
+				assertEquals("1", rows.next().getValue("n").stringValue());
+			}
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			assertSubjectCount(pinned, query, "2");
+			String move = "DELETE DATA { GRAPH <urn:g2> { <urn:a> <urn:p> <urn:x> } };"
+					+ " INSERT DATA { GRAPH <urn:g2> { <urn:b> <urn:p> <urn:x> } }";
+			writer.begin();
+			writer.prepareUpdate(move).execute();
+			assertSubjectCount(writer, query, "3");
+			writer.rollback();
+			assertSubjectCount(writer, query, "2");
+			writer.prepareUpdate(move).execute();
+			assertSubjectCount(writer, query, "3");
+			assertSubjectCount(pinned, query, "2");
+			pinned.rollback();
+		}
+	}
+
+	private static void assertSubjectCount(SailRepositoryConnection connection, String query, String expected) {
+		try (var rows = connection.prepareTupleQuery(query).evaluate()) {
+			assertEquals(expected, rows.next().getValue("n").stringValue());
+			assertFalse(rows.hasNext());
+		}
+	}
+
 	@BeforeEach
 	void prepareAdmittedMetadata(@TempDir Path directory) throws Exception {
 		property(ENGINE_PROPERTY, "true");
