@@ -12,6 +12,11 @@
 package org.eclipse.rdf4j.sail.lmdb.bulk;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import java.io.DataOutputStream;
 import java.nio.file.Files;
@@ -26,9 +31,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class ValueStoreBulkRecordsTest {
 
@@ -60,9 +68,13 @@ class ValueStoreBulkRecordsTest {
 			PartitionConcurrencyController controller = new PartitionConcurrencyController(System::nanoTime);
 			controller.beginStage("resolved assigned-value components", 2, 2, 8);
 			controller.setPhase(PartitionConcurrencyController.Phase.PRODUCING);
-			ResolvedValueRecords scheduledValues = ResolvedValueRecords.build(dictionary, resolvedWorkspace, 8,
+			PartitionValueDictionary scheduledDictionary = spy(dictionary);
+			ResolvedValueRecords scheduledValues = ResolvedValueRecords.build(scheduledDictionary, resolvedWorkspace, 8,
 					memoryBudgetBytes, config, BulkCompression.NONE, () -> false, scheduler, controller);
 			controller.finishStage();
+			verify(scheduledDictionary).forEachEntry(any(), same(scheduler), any());
+			assertThat(scheduledValues.descriptorDigest()).isEqualTo(values.descriptorDigest());
+			assertThat(scheduledValues.maximumCanonicalKeyBytes()).isEqualTo(values.maximumCanonicalKeyBytes());
 			assertThat(scheduledValues.records()).isEqualTo(values.records());
 			assertThat(scheduledValues.dependencyRecords()).isEqualTo(values.dependencyRecords());
 			assertThat(readResolvedValues(scheduledValues)).isEqualTo(readResolvedValues(values));
@@ -75,6 +87,36 @@ class ValueStoreBulkRecordsTest {
 			assertThat(scheduler.peakReservedMemoryBytes()).isPositive();
 			assertThat(scheduler.peakReservedMemoryBytes()).isLessThanOrEqualTo(memoryBudgetBytes);
 			assertThat(scheduler.peakReservedFileDescriptors()).isLessThanOrEqualTo(8);
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "3, 8192, 1", "2, 8192, 2", "3, 1024, 2" })
+	void admitsCompressedDescriptorAlongsideBucketsOnlyWhenBothFit(int files, int budgetKiB, int passes)
+			throws Exception {
+		byte[] key = CanonicalTermCodec.encode(SimpleValueFactory.getInstance().createBNode("owner"));
+		// A blank node has no dependencies, so even the two-handle case needs no subsequent lookup index.
+		try (DataOutputStream data = new DataOutputStream(
+				Files.newOutputStream(PartitionValueDictionary.dataPath(temporaryDirectory, 0)))) {
+			data.writeLong(CanonicalTermCodec.routeHash64(key));
+			data.writeLong(ValueIds.createId(ValueIds.T_BNODE, 1));
+			data.writeInt(0);
+			data.writeInt(key.length);
+			data.write(key);
+		}
+		var dictionary = spy(new PartitionValueDictionary(temporaryDirectory, 1, 1, 0, new long[0]));
+		long budget = budgetKiB * 1024L;
+		try (BulkTaskScheduler scheduler = new BulkTaskScheduler(1, budget, files)) {
+			var values = ResolvedValueRecords.build(dictionary, temporaryDirectory, files, budget,
+					new LmdbStoreConfig("spoc"), BulkCompression.FASTEST, () -> false, scheduler,
+					new PartitionConcurrencyController(System::nanoTime));
+			verify(dictionary, times(passes)).forEachEntry(any(), same(scheduler), any());
+			assertThat(values.maximumCanonicalKeyBytes()).isEqualTo(key.length);
+			assertThat(readResolvedValues(values)).hasSize(1);
+			assertThat(scheduler.peakReservedFileDescriptors()).isLessThanOrEqualTo(files);
+			assertThat(scheduler.peakReservedMemoryBytes()).isLessThanOrEqualTo(budget);
+			assertThat(scheduler.openFileHandles()).isZero();
+			assertThat(scheduler.reservedMemoryBytes()).isZero();
 		}
 	}
 
