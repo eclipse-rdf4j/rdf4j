@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 public final class WeightedTreeCursor implements AutoCloseable {
 	private final NativeAdjacency view;
 	private final KernelCancellation signal;
+	private final Runnable cancellationPoll;
 	private KeyRunCursor roots;
 	private long current;
 	private long handle;
@@ -45,13 +46,15 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	WeightedTreeCursor(NativeAdjacency view, KernelCancellation signal) {
 		this.view = view;
 		this.signal = signal;
+		this.cancellationPoll = KernelRuntime.cancellationPoll(signal);
 	}
 
 	boolean range(long lower, long upper) {
 		close();
 		long from = lower == 0L ? 0L : view.lowerBoundKeyOrdinal(lower);
 		long to = upper == -1L ? view.keyCount() : view.lowerBoundKeyOrdinal(upper);
-		roots = view.openKeyRunCursor(from, to);
+		roots = cancellationPoll == null ? view.openKeyRunCursor(from, to)
+				: view.openKeyRunCursor(from, to, cancellationPoll);
 		current = 0;
 		return roots != null;
 	}
