@@ -901,6 +901,10 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 						? "structuralCountInterpretedWorkersActual"
 						: "structuralCountGeneratedWorkersActual", 1);
 				for (var filter : filters) {
+					if (filter != null && filter.endpointReads() > 0) {
+						LmdbNativeExplain.addRuntimeMetric(target, "structuralCountIriEndpointReadsActual",
+								filter.endpointReads());
+					}
 					if (filter != null && filter.scannedPages() > 0) {
 						LmdbNativeExplain.addRuntimeMetric(target, "lexicalScanPagesActual", filter.scannedPages());
 					}

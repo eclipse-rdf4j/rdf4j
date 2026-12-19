@@ -41,6 +41,7 @@ import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -232,6 +233,104 @@ class NativeAggregateMetadataCostTest {
 		var joined = candidate(quotes(explain(star, serial)), serial);
 		assertEquals(SUBJECTS, expected(joined, INDEX_SEEK));
 		assertEquals(2 * SUBJECTS, expected(joined, SCANNED_ROW));
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void coldLongIriPrefixSkipsStructuralPages(boolean interpreted) throws Exception {
+		property(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, Boolean.toString(interpreted));
+		System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(!interpreted));
+		property("rdf4j.lmdb.parallel.threads", "2");
+		property("rdf4j.lmdb.parallel.maxTasks", "2");
+		var vf = SimpleValueFactory.getInstance();
+		String common = "https://example.org/resources/long-prefix/🐾";
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			var predicate = vf.createIRI("urn:long");
+			var mixed = vf.createIRI("urn:long-mixed");
+			var unicode = vf.createIRI("urn:long-unicode");
+			var object = vf.createIRI("urn:object");
+			// UTF-16 sorts the surrogate pair before the private-use BMP character, unlike UTF-8.
+			for (String suffix : List.of("🐾", "\uE000", "🐾more")) {
+				connection.add(vf.createIRI(common + suffix), unicode, object);
+			}
+			for (int i = 0; i < 3000; i++) {
+				var iri = vf.createIRI(common + "middle" + i);
+				connection.add(iri, predicate, object);
+				connection.add(iri, mixed, object);
+				connection.add(vf.createBNode(), mixed, object);
+				if (i % 3 == 0) {
+					connection.add(iri, predicate, object, vf.createIRI(GRAPH));
+				}
+			}
+			connection.commit();
+		}
+		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+		String template = "SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:long> ?o FILTER STRSTARTS(STR(?s), '"
+				+ common + "%s') }";
+		for (String route : List.of(LmdbNativeStructuralCount.SERIAL, LmdbNativeStructuralCount.PARALLEL)) {
+			String miss = template.formatted(route.equals(LmdbNativeStructuralCount.SERIAL) ? "after" : "zulu");
+			var plan = explain(miss, route);
+			var pages = longMetric(plan, "structuralCountPagesActual");
+			assertTrue(pages != null && pages > 0, plan::toString);
+			var skipped = longMetric(plan, "structuralCountPagesSkippedActual");
+			assertNotNull(skipped, plan::toString);
+			if (route.equals(LmdbNativeStructuralCount.SERIAL)) {
+				assertEquals(pages, skipped, plan::toString);
+			} else {
+				// Each clipped range may also inspect one terminal header beyond its upper bound.
+				long ranges = longMetric(plan, "structuralCountRangesActual");
+				assertTrue(skipped >= ranges && skipped <= pages && pages - skipped <= ranges, plan::toString);
+			}
+			assertEquals(0L, longMetric(plan, "structuralCountCopiedRowsActual"), plan::toString);
+			assertEquals(skipped, longMetric(plan, "iriPrefixPagesResolvedActual"), plan::toString);
+			assertEquals(2L * skipped, longMetric(plan, "structuralCountIriEndpointReadsActual"), plan::toString);
+			assertEquals(genericRows(miss), rows(miss, route));
+			for (String suffix : List.of("middle", "middle1", "middle1999")) {
+				String query = template.formatted(suffix);
+				assertEquals(genericRows(query), rows(query, route));
+				String mixed = query.replace("<urn:long>", "<urn:long-mixed>");
+				assertEquals(genericRows(mixed), rows(mixed, route));
+			}
+		}
+		for (String suffix : List.of("🐾", "\uE000", "🐾more")) {
+			String query = template.replace("<urn:long>", "<urn:long-unicode>").formatted(suffix);
+			assertEquals(genericRows(query), rows(query, LmdbNativeStructuralCount.SERIAL));
+		}
+		String star = template.replace("?s <urn:long> ?o", "?s <urn:long> ?o ; <urn:long-mixed> ?x");
+		for (String suffix : List.of("middle", "middle2", "absent")) {
+			String query = star.formatted(suffix);
+			assertEquals(genericRows(query), rows(query, LmdbNativeStructuralCount.SERIAL));
+		}
+		String changed = template.formatted("new");
+		try (var pinned = repository.getConnection(); var writer = repository.getConnection()) {
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var before = (SailTupleQuery) pinned.prepareTupleQuery(changed);
+			before.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			try (var old = before.evaluate()) {
+				assertEquals("0", old.next().getValue("c").stringValue());
+			}
+			writer.add(vf.createIRI(common + "new"), vf.createIRI("urn:long"), vf.createIRI("urn:object"));
+			var after = (SailTupleQuery) writer.prepareTupleQuery(changed);
+			after.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			try (var fresh = after.evaluate()) {
+				assertEquals("1", fresh.next().getValue("c").stringValue());
+			}
+			assertEquals(genericRows(changed), rows(changed, LmdbNativeStructuralCount.SERIAL));
+			try (var old = before.evaluate()) {
+				assertEquals("0", old.next().getValue("c").stringValue());
+			}
+			pinned.rollback();
+		}
+
+		// Rebuild without eager bounds. The same long prefix must fall back to copying and testing the roots.
+		property("rdf4j.lmdb.adjacency.lexicalWorkers", "0");
+		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+		String fallback = template.formatted("missing");
+		var scan = explain(fallback, LmdbNativeStructuralCount.SERIAL);
+		assertNull(longMetric(scan, "structuralCountIriEndpointReadsActual"), scan::toString);
+		assertEquals(3001L, longMetric(scan, "structuralCountCopiedRowsActual"), scan::toString);
+		assertEquals(genericRows(fallback), rows(fallback, LmdbNativeStructuralCount.SERIAL));
 	}
 
 	@ParameterizedTest
