@@ -13,9 +13,12 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.atMostOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -32,10 +35,10 @@ import org.junit.jupiter.api.parallel.Resources;
 class LmdbAdjacencyBlockOverlayTest {
 	private static final String BLOCKS = "rdf4j.lmdb.directAdjacency.blockOverlay";
 
-	private static LmdbAdjacencyOverlaySet indexed(LmdbAdjacencyDeltaGeneration generation) {
+	private static LmdbAdjacencyOverlaySet indexed(LmdbAdjacencyDeltaGeneration... generations) {
 		String previous = System.setProperty(BLOCKS, "true");
 		try {
-			return new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { generation },
+			return new LmdbAdjacencyOverlaySet(generations,
 					mock(LmdbAdjacencyContextCatalog.class), new long[0], 0L);
 		} finally {
 			if (previous == null) {
@@ -43,6 +46,86 @@ class LmdbAdjacencyBlockOverlayTest {
 			} else {
 				System.setProperty(BLOCKS, previous);
 			}
+		}
+	}
+
+	private static LmdbAdjacencyDeltaGeneration generation(long revision, long... keys) {
+		var generation = mock(LmdbAdjacencyDeltaGeneration.class);
+		when(generation.revision()).thenReturn(revision);
+		when(generation.rowCount()).thenReturn((long) keys.length);
+		when(generation.hasRows(0, 130)).thenReturn(true);
+		for (int i = 0; i < keys.length; i++) {
+			when(generation.rowKeyAt(i)).thenReturn(keys[i]);
+			when(generation.rowPredicateAt(i)).thenReturn(130L);
+		}
+		return generation;
+	}
+
+	@Test
+	void interleavedEditsVisitTheOldBlockOnceAndKeepItsSnapshot() {
+		long[] even = new long[32];
+		long[] odd = new long[33];
+		for (int i = 0; i < even.length; i++) {
+			even[i] = ValueIds.createId(ValueIds.T_URI, 4096L + 2 * i);
+			odd[i] = ValueIds.createId(ValueIds.T_URI, 4097L + 2 * i);
+		}
+		odd[32] = ValueIds.createId(ValueIds.T_URI, 50_000_000L);
+		var original = generation(1, even);
+		var additions = generation(2, odd);
+		var pinned = LmdbAdjacencyBlockOverlay.EMPTY.with(original, 0);
+		clearInvocations(original);
+		var updated = pinned.with(additions, 1);
+		verify(original, atMost(4)).rowKeyAt(anyInt());
+		assertThat(updated.size).isEqualTo(65);
+		for (int i = 0; i < even.length; i++) {
+			assertThat(updated.find(even[i], 0, 130)).isSameAs(pinned.find(even[i], 0, 130));
+		}
+		for (int i = 0; i < odd.length; i++) {
+			assertThat(pinned.find(odd[i], 0, 130)).isNull();
+			assertThat(updated.find(odd[i], 0, 130).rowIndex()).isEqualTo(i);
+		}
+		assertThat(updated.metadataBytes()).isLessThan(5000);
+	}
+
+	@Test
+	void sortedBatchUsesLatestRowsButHonorsEarlierReadCutoffs() {
+		long key = ValueIds.createId(ValueIds.T_URI, 17);
+		var first = generation(1, key);
+		var removed = generation(2, key);
+		var restored = generation(3, key);
+		when(first.handleAt(0)).thenReturn(11L);
+		when(removed.handleAt(0)).thenReturn(LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE);
+		when(restored.handleAt(0)).thenReturn(17L);
+		when(first.find(key, 0, 130)).thenReturn(11L);
+		when(removed.find(key, 0, 130)).thenReturn(LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE);
+		when(restored.find(key, 0, 130)).thenReturn(17L);
+		var overlays = indexed(first, removed, restored);
+		try {
+			var state = mock(LmdbAdjacencyPublishedState.class);
+			when(state.base()).thenReturn(mock(LmdbInMemoryAdjacencyIndex.class));
+			when(state.overlays()).thenReturn(overlays);
+			for (long revision = 1; revision <= 3; revision++) {
+				var view = mock(LmdbAdjacencyReadView.class);
+				when(view.state()).thenReturn(state);
+				when(view.snapshotRevision()).thenReturn(revision);
+				try (var adjacency = new LmdbDirectNativeAdjacency(view, 130, -1, 0,
+						new LmdbAdjacencyArenaCatalog[4], mock(LmdbAdjacencyContextCatalog.class), Runnable::run)) {
+					long expected = revision == 2 ? LmdbDirectNativeAdjacency.NOT_FOUND
+							: LmdbDirectNativeAdjacency.packHandle((int) revision, revision == 1 ? 11 : 17);
+					assertThat(adjacency.find(key)).isEqualTo(expected);
+					clearInvocations(first, removed, restored);
+					long[] handles = new long[4];
+					assertThat(adjacency.findBatch(new long[] { key, key, key }, 0, 3, handles, 1))
+							.isEqualTo(revision == 2 ? 0 : 3);
+					assertThat(handles).containsExactly(0, expected, expected, expected);
+					if (revision == 3) {
+						verify(restored, never()).find(anyLong(), anyInt(), anyLong());
+						verify(restored).handleAt(0);
+					}
+				}
+			}
+		} finally {
+			overlays.release();
 		}
 	}
 

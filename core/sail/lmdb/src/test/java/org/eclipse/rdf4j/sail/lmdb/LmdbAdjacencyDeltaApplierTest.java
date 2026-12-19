@@ -64,6 +64,48 @@ class LmdbAdjacencyDeltaApplierTest {
 	}
 
 	@Test
+	void repeatedPairEditsPublishOneFinalRowPerDirection() throws IOException {
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		long subject = uri(1);
+		long predicate = uri(10);
+		long object = uri(2);
+
+		LmdbDirectAdjacencyCommitDelta delta = new LmdbDirectAdjacencyCommitDelta(account, 1L << 20);
+		delta.begin(7);
+		delta.recordAdd(subject, predicate, object, 0, true);
+		delta.recordRemove(subject, predicate, object, 0, true);
+		delta.recordAdd(subject, predicate, object, 0, true);
+		SealedDirectDelta sealed = delta.seal(8);
+
+		try (LmdbInMemoryAdjacencyIndex base = emptyBase(account)) {
+			Result result = null;
+			try {
+				result = LmdbAdjacencyDeltaApplier.apply(sealed, base, base.contextCatalog(),
+						(key, plane, rawPredicateId) -> null, ignored -> true, new long[0], account,
+						WORKSPACE_REGION_BYTES);
+
+				assertThat(result.generation).isNotNull();
+				var generation = result.generation;
+				assertThat(generation.rowCount()).isEqualTo(2);
+				var blocks = LmdbAdjacencyBlockOverlay.EMPTY.with(generation, 0);
+				assertThat(blocks.size).isEqualTo(2);
+				for (int row = 0; row < 2; row++) {
+					assertThat(generation.tombstoneAt(row)).isFalse();
+					assertThat(blocks.find(generation.rowKeyAt(row), generation.rowPlaneAt(row), predicate).rowIndex())
+							.isEqualTo(row);
+				}
+			} finally {
+				if (result != null && result.generation != null) {
+					result.generation.release();
+				}
+				sealed.close();
+			}
+		}
+
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void multiRegionDeltaUsesFullRegionsAndAnExactTail() throws IOException {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
 		long predicate = uri(10);
