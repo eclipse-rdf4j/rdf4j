@@ -327,10 +327,9 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 				if (Thread.currentThread().isInterrupted()) {
 					throw new QueryInterruptedException();
 				}
-				var terms = batch.terms(row);
 				jg.writeStartObject();
-				for (int field = 0; field < terms.length; field++) {
-					var term = terms[field];
+				for (int field = 0; field < names.length; field++) {
+					var term = batch.term(row, field);
 					if (term != null) {
 						var column = projection[field];
 						if (column == null) {
