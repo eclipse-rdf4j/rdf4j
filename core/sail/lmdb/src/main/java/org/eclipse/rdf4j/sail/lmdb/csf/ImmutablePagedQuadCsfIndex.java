@@ -5805,7 +5805,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		@InternalUseOnly
 		public int tryAdvanceIntegerShard(LongBinaryOperator classify) {
 			CsfShard shard = completeShard();
-			if (shard == null || !shard.hasIntegerRowBounds() || !shard.hasCommonContext()) {
+			// Rejection depends only on the root interval. A positive decision requires the caller's
+			// unrestricted count proof, so it also covers every graph in a mixed shard.
+			if (shard == null || !shard.hasIntegerRowBounds()) {
 				return 0;
 			}
 			long decision = classify.applyAsLong(shard.firstRow(), shard.lastRow());
@@ -5948,7 +5950,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		public boolean hasCommonContext() {
 			if (shardReady) {
 				ensureOwnerOpen();
-				return true;
+				return current.hasCommonContext();
 			}
 			ensurePageReady();
 			return headerFlag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT);
@@ -5958,6 +5960,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		public long commonContext() {
 			if (shardReady) {
 				ensureOwnerOpen();
+				if (!current.hasCommonContext()) {
+					throw new IllegalStateException("shard does not have a common context");
+				}
 				return current.commonContext();
 			}
 			ensurePageReady();

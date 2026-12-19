@@ -431,14 +431,27 @@ class NativeAggregateMetadataCostTest {
 		checkIntegerShards("?year < 7777 || ?year >= 15000", 9161, 1, 2);
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
+	void integerShardProofsDoNotRequireUniformGraphsForUnrestrictedCounts() throws Exception {
+		checkIntegerShards("?year >= 7777", 8607, 2, 1, true);
+	}
+
 	private void checkIntegerShards(String condition, int matches, int accepted, int mixed) throws Exception {
+		checkIntegerShards(condition, matches, accepted, mixed, false);
+	}
+
+	private void checkIntegerShards(String condition, int matches, int accepted, int mixed, boolean named)
+			throws Exception {
 		var values = SimpleValueFactory.getInstance();
 		var year = values.createIRI(EX + "year");
+		var graph = values.createIRI(GRAPH);
 		try (var connection = repository.getConnection()) {
 			connection.begin();
 			for (int i = 0; i < 16_384; i++) {
 				connection.add(values.createIRI(EX + "record" + i), year,
-						values.createLiteral(BigInteger.valueOf(i)));
+						values.createLiteral(BigInteger.valueOf(i)), named && (i & 1) != 0 ? graph : null);
 			}
 			connection.commit();
 		}
@@ -456,6 +469,11 @@ class NativeAggregateMetadataCostTest {
 		for (boolean interpreted : List.of(true, false)) {
 			System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, Boolean.toString(interpreted));
 			System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(!interpreted));
+			if (named) {
+				String restricted = "SELECT (COUNT(*) AS ?count) WHERE { GRAPH <" + GRAPH + "> { ?s <"
+						+ year + "> ?year FILTER (" + condition + ") } }";
+				assertEquals(genericRows(restricted), rows(restricted, null));
+			}
 			String serial = interpreted ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED
 					: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE;
 			String parallel = interpreted ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED

@@ -19,9 +19,38 @@ import java.lang.classfile.ClassFile;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.junit.jupiter.api.Test;
 
 class CsfRangeCursorTest {
+	@Test
+	void integerProofDoesNotGrantACommonGraph() {
+		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+			for (int i = 0; i < 2048; i++) {
+				builder.beginRow(0, 0, ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + i));
+				builder.pair(258, (i & 1) == 0 ? 0 : 42);
+				builder.endRow();
+			}
+		}), (nativeBytes, javaBytes) -> () -> {
+		})) {
+			var domain = index.keyDomain(0, 0);
+			assertThat(domain.pageCount()).isGreaterThan(1);
+			var clipped = domain.pageCursor(0, 1);
+			assertThat(clipped.tryAdvanceIntegerShard((min, max) -> -1)).isZero();
+			assertThat(clipped.advance()).isTrue();
+			var cursor = domain.pageCursor();
+			assertThat(cursor.tryAdvanceCommonContextShard()).isFalse();
+			assertThat(cursor.tryAdvanceIntegerShard((min, max) -> 0)).isZero();
+			assertThat(cursor.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo((int) domain.pageCount());
+			assertThat(cursor.quads()).isEqualTo(2048);
+			assertThat(cursor.hasCommonContext()).isFalse();
+			assertThatThrownBy(cursor::commonContext).isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(() -> cursor.countContext(42, false)).isInstanceOf(IllegalStateException.class);
+			assertThat(cursor.payloadOpens()).isZero();
+			assertThat(cursor.advance()).isFalse();
+		}
+	}
+
 	@Test
 	void uniformContinuationConsumesOnlyCompleteShardWindows() {
 		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
