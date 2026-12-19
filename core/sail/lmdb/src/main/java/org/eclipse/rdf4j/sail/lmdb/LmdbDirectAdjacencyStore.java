@@ -1800,15 +1800,15 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			if (summaries == null) {
 				return;
 			}
-			// Skip dictionary admission for a lagging prefix. For a current fold, use the same bounded
-			// admission as startup to tolerate brief publication contention, then recheck under the guard.
-			// Only identity-proven pages may be retained if dictionary IDs could already have been recycled.
+			// Confirmation follows the physical commit and wakes the applier before dataRevision advances.
+			// Check the confirmed head on both sides of dictionary admission. A lagging prefix can only
+			// retain identity-proven pages because its dictionary IDs could already have been recycled.
 			try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS, LmdbLexicalAccumulator.WORKER_BYTES + 1024);
 					var snapshot = scratch == null || valueStore == null
-							|| tripleStore.getDataRevision() != updated.baseRevision()
+							|| log.headRevision() != updated.baseRevision()
 									? null
 									: valueStore.tryLexicalBuildSnapshot();
-					var worker = snapshot == null || tripleStore.getDataRevision() != updated.baseRevision()
+					var worker = snapshot == null || log.headRevision() != updated.baseRevision()
 							? null
 							: snapshot.openWorker(Thread.currentThread()::isInterrupted)) {
 				summaries.fold(updated, previous, previous.summaries(), prefix, worker);

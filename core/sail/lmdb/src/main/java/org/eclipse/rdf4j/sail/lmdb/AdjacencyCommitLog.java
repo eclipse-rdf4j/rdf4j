@@ -293,7 +293,7 @@ final class AdjacencyCommitLog {
 		}
 	}
 
-	/** The newest confirmed revision; equals the triple store's data revision once wired in. */
+	/** The newest confirmed revision, which may briefly lead the triple store's published data revision. */
 	long headRevision() {
 		return head;
 	}
