@@ -35,10 +35,14 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeWeightedTreeTest {
@@ -213,6 +217,38 @@ class LmdbNativeWeightedTreeTest {
 			assertThatThrownBy(() -> parent.sumDegrees(7, tail, false))
 					.isInstanceOf(WeightedTreeCursor.Uncovered.class);
 			assertThatThrownBy(() -> tail.degree(130)).isInstanceOf(WeightedTreeCursor.Uncovered.class);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { -1, 0, 1 })
+	void degreeDriverObservesCancellationWithinAndAfterTheLastFill(int returned) {
+		var signal = KernelCancellation.forOrdinaryExecution(null, null, null);
+		var view = mock(NativeAdjacency.class);
+		var runs = mock(NativeAdjacency.KeyRunCursor.class);
+		when(view.keyCount()).thenReturn(1L);
+		when(view.openKeyRunCursor(anyLong(), anyLong(), any(Runnable.class))).thenAnswer(open -> {
+			Runnable poll = open.getArgument(2);
+			when(runs.fillRootCounts(any(), anyInt(), any(), anyInt(), anyInt())).thenAnswer(fill -> {
+				signal.cancel();
+				if (returned < 0) {
+					poll.run();
+					throw new AssertionError("physical poll missed cancellation");
+				}
+				if (returned == 1) {
+					fill.<long[]>getArgument(0)[0] = 130;
+					fill.<long[]>getArgument(2)[0] = 1;
+				}
+				return returned;
+			});
+			return runs;
+		});
+		try (var cursor = new WeightedTreeCursor(view, signal)) {
+			assertThat(cursor.range(0L, -1L)).isTrue();
+			assertThatThrownBy(cursor::advanceDegree).isInstanceOf(KernelCancelledException.class);
+			// A cancelled fill must not publish a buffered row even if the caller retries.
+			assertThatThrownBy(cursor::advanceDegree).isInstanceOf(KernelCancelledException.class);
+			verify(runs).fillRootCounts(any(), anyInt(), any(), anyInt(), anyInt());
 		}
 	}
 
