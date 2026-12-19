@@ -322,25 +322,29 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 			startSolution();
 			var names = batch.names();
 			var projection = columns.project(names);
-			var terms = new CompactJsonTerms(compactIdentifiers, xsdStringToPlainLiteral());
-			for (int row = from; row < to; row++) {
-				if (Thread.currentThread().isInterrupted()) {
-					throw new QueryInterruptedException();
-				}
-				jg.writeStartObject();
-				for (int field = 0; field < names.length; field++) {
-					var term = batch.term(row, field);
-					if (term != null) {
-						var column = projection[field];
-						if (column == null) {
-							jg.writeName(outputString(names[field]));
-						} else {
-							jg.writeName(column.token());
-						}
-						terms.write(jg, term);
+			if (compactIdentifiers == null) {
+				compactIdentifiers = new CompactJsonIdentifiers();
+			}
+			try (var terms = compactIdentifiers.acquireTerms(xsdStringToPlainLiteral())) {
+				for (int row = from; row < to; row++) {
+					if (Thread.currentThread().isInterrupted()) {
+						throw new QueryInterruptedException();
 					}
+					jg.writeStartObject();
+					for (int field = 0; field < names.length; field++) {
+						var term = batch.term(row, field);
+						if (term != null) {
+							var column = projection[field];
+							if (column == null) {
+								jg.writeName(outputString(names[field]));
+							} else {
+								jg.writeName(column.token());
+							}
+							terms.write(jg, term);
+						}
+					}
+					jg.writeEndObject();
 				}
-				jg.writeEndObject();
 			}
 		} catch (JacksonException | QueryResultHandlerException e) {
 			throw new TupleQueryResultHandlerException(e);
