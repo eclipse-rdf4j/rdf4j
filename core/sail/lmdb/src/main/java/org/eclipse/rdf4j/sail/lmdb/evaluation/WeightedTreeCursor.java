@@ -136,10 +136,7 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	}
 
 	private long peek(boolean paired) {
-		if (!paired) {
-			return at(offset);
-		}
-		if (roots == null || size < 8) {
+		if (!paired || roots == null || size < 8) {
 			// take() looks past equal neighbors. The opposite run may also lag behind this value.
 			if (peekOffset != offset) {
 				peekValue = at(offset);

@@ -49,6 +49,26 @@ class LmdbWeightedChainDriverTest {
 	private static final int TO = 1082;
 
 	@Test
+	void chainReadsEachPayloadPositionOnce() {
+		try (var index = index()) {
+			var payload = cursor(index);
+			try (var chain = new Chain(cursor(index), payload, null)) {
+				assertThat(chain.count(chain.degreeEdge)).isEqualTo(expected());
+				verify(payload, times(TO - FROM)).nextKey();
+				for (int offset = 0; offset < 3; offset++) {
+					int rows = 0;
+					for (int i = FROM; i < TO; i++) {
+						if (i % 3 >= offset) {
+							rows++;
+						}
+					}
+					verify(payload, times(rows)).neighborAt(offset);
+				}
+			}
+		}
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
