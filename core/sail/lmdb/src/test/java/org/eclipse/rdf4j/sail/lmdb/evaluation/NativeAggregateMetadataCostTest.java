@@ -1169,12 +1169,12 @@ class NativeAggregateMetadataCostTest {
 		assertEquals(generic, rows(query, null), "the indexed-count result must preserve exact SPARQL semantics");
 
 		GenericPlanNode telemetry = explain(query, null);
-		// With the adjacency index serving, the exact count is answered from the index catalog, which is priced
-		// below the LMDB cardinality lookup; the indexed count stays admitted and quoted.
-		assertEquals(LmdbNativeAttemptMetrics.PATH_ADJACENCY_AGGREGATE,
-				metric(telemetry, LmdbNativeExplain.EXECUTION_PATH),
-				"the natural scalar route must execute an exact metadata count");
-		JsonNode quote = candidate(quotes(telemetry), LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT);
+		// An exact predicate total short-circuits automatic dispatch. Forcing still admits the catalog alternative.
+		assertEquals(LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT, metric(telemetry, LmdbNativeExplain.EXECUTION_PATH));
+		assertEquals(generic, rows(query, LmdbNativeAttemptMetrics.PATH_ADJACENCY_AGGREGATE));
+		JsonNode automatic = quotes(telemetry);
+		assertEquals(1, automatic.size(), "exact metadata should avoid planning competing scans");
+		JsonNode quote = candidate(automatic, LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT);
 		assertNotNull(quote, "the admitted indexed-count proposal must remain in the quote inventory");
 		boolean physicalFeaturesKnown = quote.path("physicalFeaturesKnown").asBoolean();
 		assertTrue(physicalFeaturesKnown || !quote.path("workEvidenceComplete").asBoolean(),
