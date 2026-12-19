@@ -495,6 +495,13 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return frameInputSlots.length == 0 && privateGraphParameters.length == 0 && lateralStepFactory == null;
 	}
 
+	/** Only a plain pattern slice can discard every column without dropping expression evaluation. */
+	boolean isUnorderedPatternSlice() {
+		return independentOfOuterRow() && step instanceof NativeRowsStep rows && rows.arg instanceof PatternPlan
+				&& !rows.distinct && !rows.snapshotRows && rows.orderSlots.length == 0 && rows.limit >= 0
+				&& rows.optionalOnlyNames.length == 0;
+	}
+
 	/** Visible output variable names, parallel to {@link #outSlots()}. */
 	String[] outNames() {
 		return outNames;

@@ -31,6 +31,7 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -2793,23 +2794,62 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				}
 			}
 			row.encounterOrderRequired |= opaque;
-			try {
-				RowCursor opened = input.open(row);
-				try (RowCursor cursor = row.aggregateInput(
-						opaque ? LmdbNativeFactorAlgebra.logical(opened, row) : opened)) {
-					int probePollTick1 = 0;
-					while (advance(cursor)) {
-						LmdbNativeProbeDeadline.poll(++probePollTick1);
-						table.add(row,
-								cursor instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L);
+			// Without outer bindings there is no post-slice compatibility check. Keep the selected
+			// lexical reader in charge of offset, limit, multiplicity and its execution lease.
+			if (!row.encounterOrderRequired && row.boundMask() == 0 && row.base.isEmpty()
+					&& groupSlots.length == 0 && aggregates.length == 1 && aggregates[0].isWildcardCount()
+					&& !aggregates[0].distinct && LmdbNativeProbeDeadline.currentOrNull() == null
+					&& input instanceof NativeLogicalResultTransferPlan.ExclusiveInput exclusive
+					&& arg instanceof NativeSubqueryPlan original && original.isUnorderedPatternSlice()) {
+				long batches = drainCounts(exclusive.openCountRows(row), cancellation, count -> {
+					row.recordExactValuesMatched(count);
+					table.add(row, count);
+				});
+				LmdbNativeExplain.addObservedMetric(explainTarget, "terminalCountBatchesActual", batches);
+			} else {
+				try {
+					RowCursor opened = input.open(row);
+					try (RowCursor cursor = row.aggregateInput(
+							opaque ? LmdbNativeFactorAlgebra.logical(opened, row) : opened)) {
+						int probePollTick1 = 0;
+						while (advance(cursor)) {
+							LmdbNativeProbeDeadline.poll(++probePollTick1);
+							table.add(row,
+									cursor instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L);
+						}
 					}
+				} catch (IOException e) {
+					throw new QueryEvaluationException(e);
 				}
-			} catch (IOException e) {
-				throw new QueryEvaluationException(e);
 			}
 			List<BindingSet> results = table.results(this, metrics);
 			metrics.deferStrategy(explainTarget, table.strategyName());
 			return results;
+		}
+	}
+
+	static long drainCounts(NativeResultCursor input, NativeCancellationToken cancellation, IntConsumer consume) {
+		try (input) {
+			long batches = 0;
+			final int capacity = 256;
+			int count;
+			do {
+				count = 0;
+				while (count < capacity) {
+					cancellation.check();
+					NativeResultRow next = input.next();
+					cancellation.check();
+					if (next == null) {
+						break;
+					}
+					count++;
+				}
+				if (count > 0) {
+					consume.accept(count);
+					batches++;
+				}
+			} while (count == capacity);
+			return batches;
 		}
 	}
 
