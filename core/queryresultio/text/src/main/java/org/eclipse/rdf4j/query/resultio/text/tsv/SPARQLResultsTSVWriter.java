@@ -156,7 +156,8 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 		try {
 			Bytes bytes = ((Utf8Writer) writer).raw();
 			boolean plain = xsdStringToPlainLiteral();
-			var repeated = repeatedTerms(batch, columns);
+			IdentityHashMap<Term, byte[]> repeated = null;
+			boolean checkedLiterals = false;
 			int remaining = 16 * 1024;
 			for (int r = 0; r < batch.size(); r++) {
 				if (Thread.currentThread().isInterrupted()) {
@@ -168,6 +169,16 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 					}
 					Term term = columns[i] < 0 ? null : batch.term(r, columns[i]);
 					if (term != null) {
+						// Identifiers already consist of raw UTF-8 with fixed framing. Only literals need
+						// an escape scan that can be saved by caching the serialized bytes.
+						if (term.type() != Value.Type.Literal) {
+							bytes.term(term, plain);
+							continue;
+						}
+						if (!checkedLiterals) {
+							repeated = repeatedLiterals(batch, columns, r);
+							checkedLiterals = true;
+						}
 						byte[] encoded = repeated == null ? null : repeated.get(term);
 						if (encoded == null) {
 							bytes.term(term, plain);
@@ -191,21 +202,22 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 
 	private static final byte[] REPEATED = new byte[0];
 
-	// Inspect only detached references. Unique terms never allocate an encoding, and a wide projection
-	// cannot grow the table beyond the first 128 distinct terms.
-	private static IdentityHashMap<Term, byte[]> repeatedTerms(WriterBindingSet.Batch batch, int[] columns) {
-		if (batch.size() == 1 && columns.length < 2) {
+	// The first literal can occur in any column. Start with its row so later columns and rows
+	// can reuse it without scanning an identifier-only prefix of the batch again.
+	private static IdentityHashMap<Term, byte[]> repeatedLiterals(WriterBindingSet.Batch batch, int[] columns,
+			int firstRow) {
+		if (firstRow == batch.size() - 1 && columns.length < 2) {
 			return null;
 		}
 		var terms = new IdentityHashMap<Term, byte[]>();
 		boolean repeated = false;
-		for (int r = 0; r < batch.size(); r++) {
+		for (int r = firstRow; r < batch.size(); r++) {
 			if (Thread.currentThread().isInterrupted()) {
 				throw new QueryInterruptedException();
 			}
 			for (int column : columns) {
 				Term term = column < 0 ? null : batch.term(r, column);
-				if (term == null) {
+				if (term == null || term.type() != Value.Type.Literal) {
 					continue;
 				}
 				if (terms.containsKey(term)) {

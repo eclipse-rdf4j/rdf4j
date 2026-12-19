@@ -95,6 +95,7 @@ class LmdbNativeValueRunAggregateTest {
 					{ "SUM(STRLEN(STRAFTER(?o, '#')))", "", "2000" },
 					{ "SUM(<http://www.w3.org/2001/XMLSchema#integer>(STRENDS(?o, '#')))", "", "1000" },
 					{ "SUM(<http://www.w3.org/2001/XMLSchema#integer>(STRSTARTS(?o, '100')))", "", "15" },
+					{ "COUNT(*)", "FILTER STRENDS(?o, '🌲z#a#')", "1000" },
 					{ "COUNT(*)", "FILTER CONTAINS(?o, 'xyz')", "500" },
 					{ "COUNT(*)", "FILTER REGEX(?o, 'xyz')", "500" },
 					{ "COUNT(*)", "FILTER REGEX(?o, '^100')", "15" },
@@ -123,6 +124,7 @@ class LmdbNativeValueRunAggregateTest {
 			connection.commit();
 			for (String execution : new String[] { path, LmdbNativeStructuralCount.SERIAL }) {
 				for (String[] operation : new String[][] {
+						{ "STRENDS(?o, '🌲z#a#')", "999" },
 						{ "CONTAINS(?o, '🌲z')", "999" },
 						{ "REGEX(?o, '^100')", "14" }
 				}) {
