@@ -19,6 +19,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.LongPredicate;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -232,7 +233,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private final PullRestoreTestMode pullRestoreTestMode;
 
 	private KernelContext context;
-	private long[][] memberships;
+	private LongPredicate[] memberships;
 	private KernelHooks hooks;
 	private KernelHooks keyHooks;
 	private boolean directScalarEvaluation;
@@ -394,14 +395,6 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private void bindOpen(KernelContext context) {
 		this.context = context;
 		this.aggregateMemory = KernelRuntime.AggregateMemory.forLedger(context.groupMemoryLedger());
-		var guards = kernel.requirements.memberships;
-		if (!guards.isEmpty()) {
-			memberships = new long[guards.size()][];
-			for (int i = 0; i < guards.size(); i++) {
-				memberships[i] = KernelRuntime.bindMembership(context.constants, guards.get(i).constantIndices,
-						aggregateMemory);
-			}
-		}
 		this.ran = false;
 		this.outCount = 0;
 		this.outPos = 0;
@@ -490,6 +483,14 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			allocateAggregateState();
 		} else {
 			allocateEmitState();
+		}
+		var guards = kernel.requirements.memberships;
+		if (!guards.isEmpty()) {
+			memberships = new LongPredicate[guards.size()];
+			for (int i = 0; i < guards.size(); i++) {
+				memberships[i] = KernelRuntime.bindMembership(context.constants, guards.get(i).constantIndices,
+						aggregateMemory);
+			}
 		}
 		fireBindTelemetry();
 	}
@@ -5868,8 +5869,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			FilterInConstants filter = (FilterInConstants) node;
 			long value = read(filter.value);
 			int site = memberships == null ? -1 : kernel.requirements.memberships.indexOf(filter);
-			return KernelRuntime.containsConstant(value, site < 0 ? null : memberships[site], context.constants,
-					filter.constantIndices);
+			return site >= 0 ? memberships[site].test(value)
+					: KernelRuntime.containsConstant(value, context.constants, filter.constantIndices);
 		}
 		if (node instanceof FilterRangeUnsigned) {
 			FilterRangeUnsigned filter = (FilterRangeUnsigned) node;

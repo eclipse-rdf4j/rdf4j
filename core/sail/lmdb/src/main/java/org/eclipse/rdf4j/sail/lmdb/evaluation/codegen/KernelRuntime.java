@@ -19,7 +19,9 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -931,24 +933,32 @@ public final class KernelRuntime {
 
 	/** Bind a private sorted copy for a residual ID guard. Only the index positions belong to the compiled shape. */
 	@InternalUseOnly
-	public static long[] bindMembership(long[] constants, int[] indices, AggregateMemory memory) {
-		if (!memory.tryReserveIfAvailable(aggregateArrayBytes(indices.length, Long.BYTES))) {
-			return null;
+	public static LongPredicate bindMembership(long[] constants, int[] indices, AggregateMemory memory) {
+		long bytes = aggregateArrayBytes(indices.length, Long.BYTES);
+		if (!memory.tryReserveIfAvailable(bytes)) {
+			return value -> containsConstant(value, constants, indices);
 		}
 		long[] sorted = new long[indices.length];
 		for (int i = 0; i < indices.length; i++) {
 			sorted[i] = constants[indices[i]];
 		}
 		Arrays.sort(sorted);
-		return sorted;
+		// Another worker may reclaim the index. A probe already in progress can finish on its immutable copy.
+		var index = new AtomicReference<>(sorted);
+		memory.evictCacheOnPressure(() -> {
+			index.set(null);
+			return bytes;
+		});
+		return value -> {
+			long[] current = index.get();
+			return current == null ? containsConstant(value, constants, indices)
+					: Arrays.binarySearch(current, value) >= 0;
+		};
 	}
 
-	/** Both execution engines keep the original comparison semantics when the optional index is refused. */
+	/** Both execution engines keep the original comparison semantics when the optional index is refused or evicted. */
 	@InternalUseOnly
-	public static boolean containsConstant(long value, long[] sorted, long[] constants, int[] indices) {
-		if (sorted != null) {
-			return Arrays.binarySearch(sorted, value) >= 0;
-		}
+	public static boolean containsConstant(long value, long[] constants, int[] indices) {
 		for (int index : indices) {
 			if (constants[index] == value) {
 				return true;

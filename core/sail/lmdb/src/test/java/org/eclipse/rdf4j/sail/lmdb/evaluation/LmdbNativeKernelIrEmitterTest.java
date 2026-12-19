@@ -413,6 +413,48 @@ class LmdbNativeKernelIrEmitterTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void residualIndexYieldsToMandatoryMemory(boolean compiled) throws Exception {
+		int[] indices = new int[1000];
+		long[] constants = new long[indices.length];
+		for (int i = 0; i < indices.length; i++) {
+			indices[i] = i;
+			constants[i] = ((long) (i + 1) << 7) | 2;
+		}
+		var filter = new FilterInConstants(Operand.col(0), indices);
+		var pipeline = List.<LmdbNativeKernelIr.Node>of(new EnumerateDomain(0, 0), filter);
+		var count = new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
+				OutputMods.none());
+		var ir = new Kernel(1, pipeline, count);
+		var input = context().domains(new long[] { 130, 130, 386, 131074 }).constants(constants).build();
+		for (long budget : new long[] { 8000, 8192, 16384 }) {
+			var manager = LmdbQueryMemoryManager.createForTesting(budget, budget);
+			try (var ledger = manager.openQuery()) {
+				var execution = compiled ? KernelCompilationTestSupport.compile(ir)
+						: LmdbNativeKernelInterpreter.forAggregate(ir);
+				assertNotNull(execution);
+				try {
+					execution.bind(input.withMemoryLedger(ledger));
+					if (budget == 16384) {
+						assertTrue(ledger.usedBytes() >= 8016);
+					}
+					try (var downstream = ledger.reserve(budget - 4096, null)) {
+						assertNotNull(downstream);
+						long[] output = new long[1];
+						assertEquals(1, execution.fill(output, 1));
+						assertEquals(3, output[0]);
+						assertEquals(0, execution.fill(output, 1));
+					}
+				} finally {
+					execution.close();
+				}
+				assertEquals(0, ledger.usedBytes());
+				assertEquals(0, manager.usedBytes());
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void residualInUsesOnlyCurrentBindingsAndPreservesInputBags(boolean compiled) throws Exception {
 		int[] indices = new int[1000];
 		for (int i = 0; i < indices.length; i++) {
