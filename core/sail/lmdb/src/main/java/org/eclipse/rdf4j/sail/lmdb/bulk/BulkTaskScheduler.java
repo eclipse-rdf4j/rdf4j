@@ -489,7 +489,7 @@ final class BulkTaskScheduler implements AutoCloseable {
 			throw new IllegalArgumentException("scheduler limits must be positive");
 		}
 		workerLimit = workers;
-		queuedTaskLimit = workers;
+		queuedTaskLimit = maximumOutstandingTaskCount(workers) - workers;
 		memoryLimitBytes = memoryBudgetBytes;
 		fileDescriptorLimit = maxOpenFiles;
 		int schedulerId = SCHEDULER_IDS.incrementAndGet();
@@ -633,6 +633,11 @@ final class BulkTaskScheduler implements AutoCloseable {
 
 	int maximumOutstandingTaskCount() {
 		return workerLimit + queuedTaskLimit;
+	}
+
+	static int maximumOutstandingTaskCount(int workers) {
+		// One running task and one queued task per worker.
+		return Math.multiplyExact(workers, 2);
 	}
 
 	boolean isWorkerThread() {
