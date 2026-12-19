@@ -1572,10 +1572,12 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				return;
 			}
 			sawRow = true;
-			for (int key : keys) {
-				row.slots[key] = ids[key] == NULL_CONTEXT_ID ? UNKNOWN : ids[key];
+			if (keys.length != 0) {
+				for (int key : keys) {
+					row.slots[key] = ids[key] == NULL_CONTEXT_ID ? UNKNOWN : ids[key];
+				}
+				row.recomputeBoundMask();
 			}
-			row.recomputeBoundMask();
 			if (table != null) {
 				table.addProjected(row, 1L, NONE, NONE);
 			}
@@ -1613,8 +1615,11 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 					}
 					argument = constantIds[index];
 				}
-				row.slots[ARGUMENT] = argument;
-				row.recomputeBoundMask();
+				// A weighted COUNT(*) contribution leaves the initialized argument slot untouched.
+				if (row.slots[ARGUMENT] != argument) {
+					row.slots[ARGUMENT] = argument;
+					row.recomputeBoundMask();
+				}
 				if (global != null) {
 					global.addProjected(row, multiplicity, selected[index], NONE);
 				} else {
