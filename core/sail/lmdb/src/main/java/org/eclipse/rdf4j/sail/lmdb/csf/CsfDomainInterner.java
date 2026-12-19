@@ -15,10 +15,45 @@ import java.util.HashMap;
 
 /** Build-local candidate table. Hash collisions require exact membership equality. */
 final class CsfDomainInterner {
+	private static final int MAX_CANDIDATES = 4096;
+	private static final int MAX_DIRECTORY_VISITS = 64;
 	private final HashMap<CsfRootDomain, CsfRootDomain> candidates = new HashMap<>();
+	private int remaining;
 
 	CsfRootDomain intern(CsfRootDomain domain) {
-		var existing = candidates.size() >= 4096 ? candidates.get(domain) : candidates.putIfAbsent(domain, domain);
+		var existing = candidates.size() >= MAX_CANDIDATES ? candidates.get(domain)
+				: candidates.putIfAbsent(domain, domain);
 		return existing == null ? domain : existing;
+	}
+
+	/** A persistent fold can reuse surviving membership without enumerating every unchanged partition. */
+	CsfRootDomain intern(CsfRootDomain domain, CsfShardDirectory directory, int partition) {
+		var existing = candidates.get(domain);
+		if (existing != null) {
+			return existing;
+		}
+		remaining = MAX_DIRECTORY_VISITS;
+		var match = find(directory, partition, domain, hint(domain));
+		return intern(match == null ? domain : match);
+	}
+
+	static int hint(CsfRootDomain domain) {
+		int hash = domain.hashCode();
+		return 1 << ((hash ^ (hash >>> 16)) & 15);
+	}
+
+	private CsfRootDomain find(CsfShardDirectory node, int partition, CsfRootDomain domain, int hint) {
+		if (remaining == 0 || (node.domainHints & hint) == 0) {
+			return null;
+		}
+		remaining--;
+		if (node.route != null && node.route.domain.hashCode() == domain.hashCode()
+				&& node.route.domain.equals(domain)) {
+			return node.route.domain;
+		}
+		// Favor neighboring predicates when many subtrees share the same hint. A miss only costs sharing.
+		boolean leftFirst = partition < node.partition;
+		var match = find(leftFirst ? node.left : node.right, partition, domain, hint);
+		return match != null ? match : find(leftFirst ? node.right : node.left, partition, domain, hint);
 	}
 }

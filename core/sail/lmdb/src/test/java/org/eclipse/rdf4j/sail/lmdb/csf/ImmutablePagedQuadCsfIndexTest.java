@@ -27,6 +27,7 @@ import java.util.function.Consumer;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -1302,8 +1303,8 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(ints = { 2, 260 })
-	void foldedMembershipSurvivesSourceRetirementAndRejoinsExactly(int predicates) {
+	@CsvSource({ "2, 1", "260, 1", "260, 259" })
+	void foldedMembershipSurvivesSourceRetirementAndRejoinsExactly(int predicates, int peer) {
 		long before = CsfAdaptiveMemory.claimedBytes();
 		var budget = new TrackingBudget();
 		long key = id(1, 127);
@@ -1314,30 +1315,66 @@ class ImmutablePagedQuadCsfIndexTest {
 		ImmutablePagedQuadCsfIndex changed;
 		CsfRootDomain shared;
 		try (var original = CsfFragmentTestSupport.buildFragments(predicates, List.of(builder -> {
-			for (int p = 0; p < 2; p++) {
-				for (int i = 1; i <= 256; i++) {
+			for (int p = 0; p < predicates; p++) {
+				int roots = p == 0 || p == peer ? 256 : 1;
+				for (int i = 1; i <= roots; i++) {
 					builder.beginRow(p, 0, id(1, i));
 					builder.pair(id(1, 500 + p), 0);
 					builder.endRow();
 				}
 			}
-			appendUnrelatedPartitions(builder, predicates);
 		}), budget)) {
 			shared = original.rootDomain(0, 0);
-			assertThat(shared).isNotNull().isSameAs(original.rootDomain(1, 0));
+			assertThat(shared).isNotNull().isSameAs(original.rootDomain(peer, 0));
 			changed = original.rewrite(predicates, delete, budget).index();
 		}
 		try (changed) {
-			assertThat(changed.rootDomain(1, 0)).isSameAs(shared);
+			assertThat(changed.rootDomain(peer, 0)).isSameAs(shared);
 			assertThat(changed.rootDomain(0, 0)).isNotNull().isNotSameAs(shared);
 			assertThat(changed.findLocalReference(0, 0, key)).isZero();
-			assertSinglePageRow(changed, changed.findLocalReference(1, 0, key), id(1, 501));
+			assertSinglePageRow(changed, changed.findLocalReference(peer, 0, key), id(1, 500 + peer));
 			try (var restored = changed.rewrite(predicates, restore, budget).index()) {
 				assertThat(restored.rootDomain(0, 0)).isSameAs(shared);
-				assertThat(restored.rootDomain(1, 0)).isSameAs(shared);
+				assertThat(restored.rootDomain(peer, 0)).isSameAs(shared);
 				assertSinglePageRow(restored, restored.findLocalReference(0, 0, key), id(1, 900));
 				assertThat(changed.findLocalReference(0, 0, key)).isZero();
 			}
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
+	void distantFoldRejectsMembershipHashCollision() {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		long key = id(1, 129);
+		long other = id(1, 161);
+		// Moving bit 1 into the upper half of the same word preserves Long.hashCode.
+		var insert = new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { false },
+				new long[][] { { id(1, 900) } }, new long[][] { { 0 } });
+		try (var original = CsfFragmentTestSupport.buildFragments(260, List.of(builder -> {
+			for (int p = 0; p < 260; p++) {
+				int roots = p == 0 || p == 259 ? 200 : 1;
+				for (int i = 1; i <= roots; i++) {
+					if (i == 129 || i == 161 && p == 0) {
+						continue;
+					}
+					builder.beginRow(p, 0, id(1, i));
+					builder.pair(id(1, 500 + p), 0);
+					builder.endRow();
+				}
+			}
+		}), budget); var folded = original.rewrite(260, insert, budget).index()) {
+			var first = folded.rootDomain(0, 0);
+			var last = folded.rootDomain(259, 0);
+			assertThat(first).isNotNull().isNotEqualTo(last);
+			assertThat(first.hashCode()).isEqualTo(last.hashCode());
+			assertSinglePageRow(folded, folded.findLocalReference(0, 0, key), id(1, 900));
+			assertSinglePageRow(folded, folded.findLocalReference(259, 0, other), id(1, 759));
+			assertThat(folded.findLocalReference(0, 0, other)).isZero();
+			assertThat(folded.findLocalReference(259, 0, key)).isZero();
+			assertThat(original.findLocalReference(0, 0, key)).isZero();
 		}
 		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
 		assertThat(budget.liveBytes).hasValue(0);

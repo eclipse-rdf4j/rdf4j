@@ -26,7 +26,10 @@ final class CsfShardDirectory {
 	private final AtomicInteger owners = new AtomicInteger();
 	final CsfShardDirectory left;
 	final CsfShardDirectory right;
-	private final int height;
+	// An AVL tree with an int-sized node count has height below 46. Keep the subtree filter
+	// in the same four bytes as the old height field, including on nodes without routes.
+	private final short height;
+	final short domainHints;
 	final int partition;
 	final CsfShard shard;
 	// Only the first shard of a partition carries its full membership and locator.
@@ -42,7 +45,8 @@ final class CsfShardDirectory {
 		left = right = null;
 		shard = null;
 		route = null;
-		height = size = partition = pages = 0;
+		height = domainHints = 0;
+		size = partition = pages = 0;
 		rows = quads = nativeBytes = usedBytes = 0;
 	}
 
@@ -53,7 +57,9 @@ final class CsfShardDirectory {
 		this.right = right;
 		this.shard = shard;
 		this.partition = partition;
-		height = 1 + Math.max(left.height, right.height);
+		height = (short) (1 + Math.max(left.height, right.height));
+		domainHints = (short) (left.domainHints | right.domainHints
+				| (route == null ? 0 : CsfDomainInterner.hint(route.domain)));
 		size = Math.addExact(left.size + 1, right.size);
 		pages = Math.addExact(Math.addExact(left.pages, shard.pageCount()), right.pages);
 		rows = Math.addExact(Math.addExact(left.rows, shard.rowCount()), right.rows);

@@ -435,7 +435,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			rank++;
 		}
-		var domain = interner.intern(new CsfRootDomain(base, bits));
+		var membership = new CsfRootDomain(base, bits);
+		var domain = shards == null ? interner.intern(membership, directory, partition) : interner.intern(membership);
 		return regular ? new CsfRootDomain.Route(domain, regularFirstPage)
 				: new CsfRootDomain.Route(domain, starts, heads, ranks);
 	}
@@ -1327,14 +1328,6 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				} while (first < updates.size() && updates.partitionAt(first) == partition);
 				if (reader.routeFor(partition) != null || reader.partitionRows(partition) < 128) {
 					continue;
-				}
-				// Seed a bounded neighborhood of surviving predicates. Interning always verifies all words.
-				for (int other = Math.max(0, partition - 2 * PLANE_COUNT); other < Math
-						.min((long) predicates * PLANE_COUNT, (long) partition + 2 * PLANE_COUNT + 1); other++) {
-					var prior = reader.routeFor(other);
-					if (prior != null) {
-						interner.intern(prior.domain);
-					}
 				}
 				var route = reader.partitionRoute(interner, partition, null, minDensity, mixed);
 				if (route != null) {
