@@ -17,6 +17,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -37,6 +38,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.Test;
 
 class LmdbWeightedChainDriverTest {
@@ -143,6 +145,60 @@ class LmdbWeightedChainDriverTest {
 	}
 
 	@Test
+	void cancelsInsideClippedFinalHubRefill() {
+		checkClippedHub(false);
+	}
+
+	@Test
+	void rejectedFinalHubNeverOpensContinuations() {
+		checkClippedHub(true);
+	}
+
+	private static void checkClippedHub(boolean reject) {
+		var polls = new AtomicInteger();
+		var signal = KernelCancellation.forOrdinaryExecution(null, () -> polls.get() >= 2, null);
+		var payload = mock(KeyRunCursor.class);
+		when(payload.nextKey()).thenReturn(-1L);
+		var runs = mock(KeyRunCursor.class);
+		try (var index = index(true); var chain = new Chain(mock(KeyRunCursor.class), payload, signal)) {
+			// Reopen the worker on the last root only, with another key beyond the upper cut.
+			long hub = TO - 1L;
+			var physical = index.keyDomain(0, 0).cursor(hub, TO);
+			when(runs.nextKey()).thenAnswer(call -> physical.advance() ? physical.key() : -1L);
+			when(runs.fillRootCounts(any(), anyInt(), any(), anyInt(), anyInt())).thenAnswer(
+					call -> physical.fillRootCounts(call.getArgument(0), call.getArgument(1), call.getArgument(2),
+							call.getArgument(3), call.getArgument(4)));
+			when(chain.driverView.lowerBoundKeyOrdinal(key(TO - 1))).thenReturn(hub);
+			when(chain.driverView.openKeyRunCursor(hub, TO)).thenReturn(runs);
+			when(chain.driverView.openKeyRunCursor(eq(hub), eq((long) TO), any())).thenAnswer(call -> {
+				Runnable check = call.getArgument(2);
+				physical.setCancellationPoll(() -> {
+					polls.incrementAndGet();
+					check.run();
+				});
+				return runs;
+			});
+			assertThat(chain.inputs[chain.degreeEdge].range(key(TO - 1), key(TO))).isTrue();
+			if (reject) {
+				var filter = mock(LmdbNativeStructuralFilter.Bound.class);
+				assertThat(chain.tree.count(chain.inputs, chain.degreeEdge, chain.tree, filter, null)).isZero();
+				verify(filter).test(key(TO - 1));
+				verify(runs, never()).fillRootCounts(any(), anyInt(), any(), anyInt(), anyInt());
+				verify(runs, never()).runSize();
+				assertThat(polls.get()).isOne();
+			} else {
+				// The head page is allowed. The first continuation must stop the fill before the join.
+				assertThatThrownBy(() -> chain.count(chain.degreeEdge))
+						.isInstanceOf(KernelQueryCancelledException.class);
+				assertThat(polls.get()).isEqualTo(2);
+				verify(runs).fillRootCounts(any(), anyInt(), any(), anyInt(), anyInt());
+			}
+			verify(payload, never()).nextKey();
+		}
+		verify(runs).close();
+	}
+
+	@Test
 	void cancellationStopsBeforeRefillingShortBatch() {
 		var signal = KernelCancellation.forOrdinaryExecution(null, null, null);
 		try (var index = index()) {
@@ -180,21 +236,26 @@ class LmdbWeightedChainDriverTest {
 	}
 
 	private static ImmutablePagedQuadCsfIndex index() {
+		return index(false);
+	}
+
+	private static ImmutablePagedQuadCsfIndex index(boolean hub) {
 		ImmutablePagedQuadCsfIndex.BuildPlan plan;
 		try (var builder = ImmutablePagedQuadCsfIndex.sizingBuilder(1)) {
-			fill(builder);
+			fill(builder, hub);
 			plan = builder.finishPlan();
 		}
 		try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(plan)) {
-			fill(builder);
+			fill(builder, hub);
 			return builder.finishIndex();
 		}
 	}
 
-	private static void fill(ImmutablePagedQuadCsfIndex.Builder builder) {
+	private static void fill(ImmutablePagedQuadCsfIndex.Builder builder, boolean hub) {
 		for (int i = 0; i < ROOTS; i++) {
 			builder.beginRow(0, 0, key(i));
-			for (int j = 0; j <= i % 3; j++) {
+			int degree = hub && i == TO - 1 ? 80_000 : 1 + i % 3;
+			for (int j = 0; j < degree; j++) {
 				builder.pair(key(j), 0);
 			}
 			builder.endRow();
@@ -217,6 +278,7 @@ class LmdbWeightedChainDriverTest {
 	private static final class Chain implements AutoCloseable {
 		final WeightedTreeCursor[] inputs = new WeightedTreeCursor[3];
 		final LmdbNativeWeightedTree tree;
+		final NativeAdjacency driverView = mock(NativeAdjacency.class);
 		final int degreeEdge;
 		final int payloadEdge;
 
@@ -237,12 +299,13 @@ class LmdbWeightedChainDriverTest {
 			assertThat(plan.leaves().get(degreeEdge).predicate()).isEqualTo(1);
 			payloadEdge = Integer.numberOfTrailingZeros(tree.ordered() & ~(1 << degreeEdge));
 			for (int i = 0; i < inputs.length; i++) {
-				var view = mock(NativeAdjacency.class);
+				var view = i == degreeEdge ? driverView : mock(NativeAdjacency.class);
 				inputs[i] = new WeightedTreeCursor(view, signal);
 				if (i == degreeEdge || i == payloadEdge) {
 					when(view.lowerBoundKeyOrdinal(key(FROM))).thenReturn((long) FROM);
 					when(view.lowerBoundKeyOrdinal(key(TO))).thenReturn((long) TO);
 					when(view.openKeyRunCursor(FROM, TO)).thenReturn(i == degreeEdge ? degree : payload);
+					when(view.openKeyRunCursor(eq((long) FROM), eq((long) TO), any())).thenCallRealMethod();
 					assertThat(inputs[i].range(key(FROM), key(TO))).isTrue();
 				} else {
 					when(view.find(anyLong())).thenReturn(1L);
