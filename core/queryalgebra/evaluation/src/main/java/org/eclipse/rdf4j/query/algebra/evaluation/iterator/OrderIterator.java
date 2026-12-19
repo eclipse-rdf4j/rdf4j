@@ -449,7 +449,9 @@ public class OrderIterator extends DelayedIteration<BindingSet> {
 		}
 
 		public SerializedQueue(String prefix, File directory) throws IOException {
-			file = File.createTempFile(prefix, "", directory);
+			// Files.createTempFile restricts a new file to its owner; File.createTempFile leaves it to the umask.
+			file = (directory == null ? Files.createTempFile(prefix, "")
+					: Files.createTempFile(directory.toPath(), prefix, "")).toFile();
 			output = new ObjectOutputStream(new FileOutputStream(file)) {
 				{
 					enableReplaceObject(true);
