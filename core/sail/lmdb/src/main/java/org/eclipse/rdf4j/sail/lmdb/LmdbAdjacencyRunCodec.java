@@ -1350,8 +1350,8 @@ final class LmdbAdjacencyRunCodec {
 		private static final int BULK_BUFFER_PAIRS = 1024;
 
 		private final RunCursor run = new RunCursor();
-		private final long[] bufferedNeighbors = new long[BULK_BUFFER_PAIRS];
-		private final long[] bufferedContexts = new long[BULK_BUFFER_PAIRS];
+		private long[] bufferedNeighbors;
+		private long[] bufferedContexts;
 		private ContextCatalog contexts;
 		private long ordinal;
 		private int bufferedIndex;
@@ -1388,9 +1388,14 @@ final class LmdbAdjacencyRunCodec {
 				readBlockPair();
 			} else if (run.codec == CODEC_COMPOSITE || run.codec == CODEC_PAGED_CSF) {
 				if (bufferedIndex == bufferedCount) {
-					bufferedCount = copy(contexts, run, ordinal,
-							(int) Math.min(BULK_BUFFER_PAIRS, run.edgeCount - ordinal), bufferedNeighbors, 0,
-							bufferedContexts, 0);
+					int requested = (int) Math.min(BULK_BUFFER_PAIRS, run.edgeCount - ordinal);
+					// Ordinary and block runs decode directly. Grow only for a bulk read and reuse across resets.
+					if (bufferedNeighbors == null || bufferedNeighbors.length < requested) {
+						int capacity = Math.max(16, Integer.highestOneBit(requested - 1) << 1);
+						bufferedNeighbors = new long[capacity];
+						bufferedContexts = new long[capacity];
+					}
+					bufferedCount = copy(contexts, run, ordinal, requested, bufferedNeighbors, 0, bufferedContexts, 0);
 					bufferedIndex = 0;
 					if (bufferedCount == 0) {
 						throw new IllegalStateException("bulk pair cursor made no progress");

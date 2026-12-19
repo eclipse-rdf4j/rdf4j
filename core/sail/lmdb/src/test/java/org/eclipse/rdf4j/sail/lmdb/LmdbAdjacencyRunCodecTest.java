@@ -14,8 +14,10 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.lang.foreign.MemorySegment;
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -29,6 +31,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import com.sun.management.ThreadMXBean;
 
 class LmdbAdjacencyRunCodecTest {
 
@@ -289,6 +293,35 @@ class LmdbAdjacencyRunCodecTest {
 			targetOwner.close();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void ordinaryPairCursorsAvoidBulkScratch() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		var arena = newArena(1 << 20);
+		var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+		var catalog = newCatalog(arena);
+		long ref = LmdbAdjacencyRunCodec.encode(source(new long[][] { { 42, 0 } }), contexts, arena);
+		long handle = catalog.packHandle(0, ref);
+		for (int pass = 0; pass < 2; pass++) {
+			long before = bean.getCurrentThreadAllocatedBytes();
+			long total = 0;
+			for (int i = 0; i < 128; i++) {
+				var cursor = new LmdbAdjacencyRunCodec.PairCursor();
+				cursor.reset(catalog, contexts, handle);
+				while (cursor.next()) {
+					total += cursor.neighbor();
+				}
+			}
+			long bytes = (bean.getCurrentThreadAllocatedBytes() - before) / 128;
+			assertThat(total).isEqualTo(128 * 42);
+			if (pass == 1) {
+				assertThat(bytes).as("allocated bytes per ordinary cursor").isLessThan(4096);
+			}
+		}
 	}
 
 	@Test
@@ -638,6 +671,40 @@ class LmdbAdjacencyRunCodecTest {
 		assertThat(LmdbAdjacencyRunCodec.edgeCount(extended, handle)).isEqualTo(40);
 		assertThat(LmdbAdjacencyRunCodec.neighborAt(extended, handle, 5)).isEqualTo(1005);
 		assertThat(LmdbAdjacencyRunCodec.neighborAt(extended, handle, 25)).isEqualTo(5005);
+	}
+
+	@Test
+	void bulkCursorGrowsAcrossRowsAndDiscardsUnreadPairsOnReset() {
+		var arena = newArena(1 << 20);
+		var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+		long[] values = new long[2051];
+		for (int i = 0; i < values.length; i++) {
+			values[i] = 100L + i;
+		}
+		try (var small = csfRow(42, 43);
+				var large = csfRow(values);
+				var first = LmdbAdjacencyArenaCatalog.of(arena, small);
+				var second = LmdbAdjacencyArenaCatalog.of(arena, large)) {
+			long smallHandle = first.packCsfHandle(small.findLocalReference(0, 0, 1));
+			long largeHandle = second.packCsfHandle(large.findLocalReference(0, 0, 1));
+			var cursor = new LmdbAdjacencyRunCodec.PairCursor();
+			cursor.reset(first, contexts, smallHandle);
+			assertThat(cursor.next()).isTrue();
+			assertThat(cursor.neighbor()).isEqualTo(42);
+			cursor.reset(second, contexts, largeHandle);
+			for (long value : values) {
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.neighbor()).isEqualTo(value);
+				assertThat(cursor.context()).isZero();
+			}
+			assertThat(cursor.next()).isFalse();
+			cursor.reset(first, contexts, smallHandle);
+			assertThat(cursor.next()).isTrue();
+			assertThat(cursor.neighbor()).isEqualTo(42);
+			assertThat(cursor.next()).isTrue();
+			assertThat(cursor.neighbor()).isEqualTo(43);
+			assertThat(cursor.next()).isFalse();
+		}
 	}
 
 	@Test
