@@ -18,6 +18,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongConsumer;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -25,6 +26,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.MemoryBudget;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.MemoryReservation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -160,7 +162,8 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 						output);
 				boolean transferred = false;
 				try {
-					LmdbNodePredicateIndex result = new LmdbNodePredicateIndex(index, planeMask, output.nativeBytes,
+					LmdbNodePredicateIndex result = new LmdbNodePredicateIndex(index, planeMask,
+							output.nativeBytes.get(),
 							Math.addExact(index.modeledJavaBytes(), output.shardMetadataBytes));
 					long rows = 0;
 					long emitted = 0;
@@ -189,7 +192,7 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 	private static final class ProjectionBudget implements MemoryBudget {
 		private final MemoryBudget incremental;
 		private final LongConsumer beforeReservation;
-		private long nativeBytes;
+		private final AtomicLong nativeBytes = new AtomicLong();
 		private long shardMetadataBytes;
 
 		ProjectionBudget(LmdbAdjacencyMemoryAccount account, LongConsumer beforeReservation) {
@@ -199,14 +202,31 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 		}
 
 		@Override
-		public synchronized ImmutablePagedQuadCsfIndex.MemoryReservation reserve(long nativeBytes, long javaBytes) {
+		public synchronized MemoryReservation reserve(long nativeBytes, long javaBytes) {
 			// Serialize admission with lexical reclaim, never the actual encoding or native copy.
 			beforeReservation.accept(Math.addExact(nativeBytes, javaBytes));
-			if (nativeBytes > 0) {
-				this.nativeBytes = Math.addExact(this.nativeBytes, nativeBytes);
-				shardMetadataBytes = Math.addExact(shardMetadataBytes, javaBytes);
+			MemoryReservation reservation = incremental.reserve(nativeBytes, javaBytes);
+			if (nativeBytes == 0) {
+				return reservation;
 			}
-			return incremental.reserve(nativeBytes, javaBytes);
+			this.nativeBytes.addAndGet(nativeBytes);
+			shardMetadataBytes = Math.addExact(shardMetadataBytes, javaBytes);
+			return new ShardReservation(reservation, this.nativeBytes);
+		}
+	}
+
+	// Workers compact their private pages after admission. Keep the padding in the reported footprint
+	// and deduct exactly the refunds, without retaining the build callback through the published shards.
+	private record ShardReservation(MemoryReservation delegate, AtomicLong nativeBytes) implements MemoryReservation {
+		@Override
+		public void releaseUnusedNativeBytes(long bytes) {
+			delegate.releaseUnusedNativeBytes(bytes);
+			nativeBytes.addAndGet(-bytes);
+		}
+
+		@Override
+		public void close() {
+			delegate.close();
 		}
 	}
 
