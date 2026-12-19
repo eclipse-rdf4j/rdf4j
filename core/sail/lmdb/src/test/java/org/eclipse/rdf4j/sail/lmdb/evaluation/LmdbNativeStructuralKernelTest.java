@@ -50,6 +50,63 @@ class LmdbNativeStructuralKernelTest {
 	@SetSystemProperty(key = WORDS, value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void secondDriverReplaysUnequalKeysAfterAcceptedPlanePrefix() {
+		var program = new LmdbNativeStructuralKernel(new Binary(Op.JOIN, A, B), 2, 1, false);
+		var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.SERIAL);
+		assertThat(compiled).isNotSameAs(program);
+		for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+			var copied = new AtomicInteger();
+			var decoded = new AtomicInteger();
+			try (var a = twoPlanePages(false, copied, decoded); var b = twoPlanePages(true, copied, decoded)) {
+				var entries = new StructuralCountCursor.CountEntries();
+				a.countEntries = entries;
+				// Both pages contain 32 roots of each degree. Only rank 33 on page two loses its 2 x 2 product.
+				assertThat(kernel.count(new StructuralCountCursor[] { a, b }, program::wide))
+						.isEqualTo(2 * 32 * (1 + 4) - 4);
+				assertThat(entries.degreePlaneRows).isEqualTo(64);
+				assertThat(copied).hasValue(4);
+				assertThat(decoded).hasValue(128);
+			} finally {
+				kernel.close();
+			}
+		}
+	}
+
+	private static StructuralCountCursor twoPlanePages(boolean mismatch, AtomicInteger copied, AtomicInteger decoded) {
+		var adjacency = mock(NativeAdjacency.class);
+		var pages = mock(AdjacencyPageCursor.class, CALLS_REAL_METHODS);
+		var page = new AtomicInteger(-1);
+		when(adjacency.pageCount()).thenReturn(2L);
+		when(adjacency.openPageCursor()).thenReturn(pages);
+		when(pages.advance()).thenAnswer(call -> page.incrementAndGet() < 2);
+		when(pages.rowCount()).thenReturn(64);
+		when(pages.firstRow()).thenAnswer(call -> 128L * page.get() + 1);
+		when(pages.quadCount()).thenReturn(96L);
+		when(pages.rowAt(anyInt())).thenAnswer(call -> {
+			int rank = call.getArgument(0);
+			return pages.firstRow() + 2L * rank + (mismatch && page.get() == 1 && rank == 33 ? 1 : 0);
+		});
+		when(pages.rowQuadCount(anyInt())).thenAnswer(call -> {
+			decoded.incrementAndGet();
+			return 1L + call.<Integer>getArgument(0) % 2;
+		});
+		doAnswer(call -> {
+			copied.incrementAndGet();
+			long[] keys = call.getArgument(0);
+			long[] planes = call.getArgument(1);
+			for (int i = 0; i < 64; i++) {
+				keys[i] = pages.rowAt(i);
+			}
+			planes[0] = 0xaaaaaaaaaaaaaaaaL;
+			return 1;
+		}).when(pages).copyRootDegreePlanes(any(), any());
+		return StructuralCountCursor.open(adjacency, 0, -1, false, null);
+	}
+
+	@Test
+	@SetSystemProperty(key = WORDS, value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void planeProductsMaskTailAndReplayDeclinesFromTheFirstRoot() {
 		var program = new LmdbNativeStructuralKernel(new Binary(Op.JOIN, A, B), 2, 0, false);
 		var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.SERIAL);
