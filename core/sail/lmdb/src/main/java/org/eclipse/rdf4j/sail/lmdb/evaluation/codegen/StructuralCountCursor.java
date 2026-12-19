@@ -50,6 +50,11 @@ public final class StructuralCountCursor implements AutoCloseable {
 	public static final class CountEntries {
 		public long interpreted;
 		public long generated;
+		/**
+		 * Counts rejected mixed-tag word attempts. Retrying the same word counts again, even when subsequent execution
+		 * consumes a common prefix before falling back to individual keys.
+		 */
+		public long mixedTagReplays;
 	}
 
 	public CountEntries countEntries;

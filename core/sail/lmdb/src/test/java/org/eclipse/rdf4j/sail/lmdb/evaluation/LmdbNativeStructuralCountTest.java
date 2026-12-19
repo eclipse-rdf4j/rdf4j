@@ -372,6 +372,7 @@ class LmdbNativeStructuralCountTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.rangePartition.factor", value = "4")
 	void interpretedBoundaryBagsFollowTheReader() {
 		checkBoundaryReaders("Interpreted");
 	}
@@ -383,6 +384,7 @@ class LmdbNativeStructuralCountTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.rangePartition.factor", value = "4")
 	void generatedBoundaryBagsFollowTheReader() {
 		checkBoundaryReaders("Generated");
 	}
@@ -393,21 +395,43 @@ class LmdbNativeStructuralCountTest {
 			var left = vf.createIRI("urn:ex:left");
 			var right = vf.createIRI("urn:ex:right");
 			var graph = vf.createIRI("urn:ex:g1");
-			var edited = vf.createBNode();
+			var edited = vf.createIRI("urn:ex:boundary64");
 			writer.begin();
-			for (int i = 0; i < 130; i++) {
-				Resource root = i == 64 ? edited : vf.createIRI("urn:ex:boundary" + i);
+			// IRI and blank node ordinals advance independently. Bring the latter into the
+			// same dictionary word as the first IRIs after the 113-root fixture.
+			var unrelated = vf.createIRI("urn:ex:padding");
+			for (int i = 0; i < 132; i++) {
+				writer.add(vf.createBNode(), unrelated, vf.createLiteral(1), graph);
+			}
+			writer.commit();
+			// Separate commits keep the dictionary allocation order independent of buffered write order.
+			writer.begin();
+			var first = vf.createIRI("urn:ex:boundary0");
+			writer.add(first, left, vf.createLiteral(1), graph);
+			writer.add(first, left, vf.createLiteral(2), graph);
+			writer.commit();
+			writer.begin();
+			for (int i = 1; i < 130; i++) {
+				if (i == 64) {
+					// Keep the edited IRI beyond the first word. Its overlay fragments the base page
+					// and must not truncate the mixed-tag batch before the eight-key admission check.
+					writer.commit();
+					writer.begin();
+				}
+				Resource root = i == 7 ? vf.createBNode() : vf.createIRI("urn:ex:boundary" + i);
 				writer.add(root, left, vf.createLiteral(1), graph);
 				writer.add(root, left, vf.createLiteral(2), graph);
-				if (i != 0) {
-					for (int j = 0; j < 3; j++) {
-						writer.add(root, right, vf.createLiteral(j), graph);
-					}
+				for (int j = 0; j < 3; j++) {
+					writer.add(root, right, vf.createLiteral(j), graph);
 				}
 				if (i == 63) {
 					writer.add(root, left, vf.createLiteral(3), vf.createIRI("urn:ex:g2"));
 				}
 			}
+			// Left has 130 roots versus 131 on the right. Its unmatched first root prevents an
+			// aligned prefix, then the blank node at 7 forces exact replay within the first range.
+			writer.add(vf.createIRI("urn:ex:tail1"), right, vf.createLiteral(1), graph);
+			writer.add(vf.createIRI("urn:ex:tail2"), right, vf.createLiteral(1), graph);
 			writer.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
 			reader.begin(IsolationLevels.SNAPSHOT);
@@ -452,6 +476,9 @@ class LmdbNativeStructuralCountTest {
 					assertThat(results.hasNext()).isFalse();
 				}
 				String plan = query.explain(Explanation.Level.Telemetry).toString();
+				boolean parallel = plan.contains("strategy: " + LmdbNativeStructuralCount.PARALLEL);
+				assertThat(plan).containsPattern(parallel ? "structuralCountClippedMixedTagReplaysActual=[1-9]"
+						: "structuralCountMixedTagReplaysActual=[1-9]");
 				assertThat(plan).contains("strategy: " + (route == null ? "structuralCount(" : route))
 						.containsPattern("structuralCount" + backend + "EntriesActual=[1-9]")
 						.containsPattern("structuralCount" + backend + "WorkersActual="
