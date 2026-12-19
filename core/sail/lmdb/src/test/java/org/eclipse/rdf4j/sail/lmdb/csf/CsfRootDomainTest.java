@@ -12,11 +12,14 @@
 package org.eclipse.rdf4j.sail.lmdb.csf;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 
 import java.io.IOException;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
@@ -25,6 +28,76 @@ import org.junit.jupiter.api.parallel.Resources;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class CsfRootDomainTest {
+	@Test
+	void inverseRanksDoNotReadStoredPageRoots() {
+		try (var index = build()) {
+			var keys = index.keyDomain(0, 0);
+			assertThat(keys.directRankIdentity()).isNotNull();
+			try (var reader = mockStatic(CompactCsfPageReader.class, CALLS_REAL_METHODS)) {
+				for (int rank : new int[] { 0, 63, 64, 1023, 1024, 4095, 4096, (int) keys.keyCount() - 1 }) {
+					assertThat(keys.keyAt(rank)).isEqualTo(key(rank + 1 + rank / 12));
+				}
+				reader.verifyNoInteractions();
+			}
+		}
+	}
+
+	@Test
+	void inverseRanksSkipEmptyWordsAndBlocksAcrossBothResourceKinds() {
+		for (int length : new int[] { 1, 64, 65, 256, 1024 }) {
+			for (long base : new long[] { 2, 6, 8192L << 7, (8192L << 7) | 6 }) {
+				long[] bits = new long[length];
+				bits[0] = 1;
+				bits[length / 2] = 0x8000000000000001L;
+				bits[length - 1] = -1L;
+				var domain = new CsfRootDomain(base, bits);
+				long rows = 0;
+				for (long word : bits) {
+					rows += Long.bitCount(word);
+				}
+				int rank = 0;
+				for (int i = 0; i < length * 64; i++) {
+					if ((bits[i >>> 6] & (1L << (i & 63))) != 0) {
+						long expected = (base & 127) == 0 ? base + key(i / 2) + (i % 2) * 4L : base + 128L * i;
+						assertThat(domain.select(rank++)).isEqualTo(expected);
+					}
+				}
+				assertThat((long) rank).isEqualTo(rows);
+			}
+		}
+	}
+
+	@Test
+	void inverseRanksMatchEveryBytePatternAndIrregularWords() {
+		var random = new Random(8147);
+		for (int length : new int[] { 64, 65, 1025 }) {
+			long[] bits = random.longs(length).toArray();
+			for (int i = 0; i < Math.min(256, length); i++) {
+				bits[i] = i * 0x0101010101010101L;
+			}
+			var domain = new CsfRootDomain(2, bits);
+			int rank = 0;
+			for (int i = 0; i < length * 64; i++) {
+				if ((bits[i >>> 6] & (1L << (i & 63))) != 0) {
+					assertThat(domain.select(rank++)).isEqualTo(key(i));
+				}
+			}
+		}
+	}
+
+	@Test
+	void unevenDensityPreservesRanksAcrossGapsAndPartialGroups() {
+		long[] bits = new long[1024];
+		for (int row = 0; row < 8195; row++) {
+			int slot = row < 4000 ? row + 19 : 12000 + 9 * (row - 4000);
+			bits[slot >>> 6] |= 1L << (slot & 63);
+		}
+		var domain = new CsfRootDomain(2, bits);
+		for (int row = 0; row < 8195; row++) {
+			assertThat(domain.rank(domain.select(row))).isEqualTo(row);
+		}
+	}
+
 	@Test
 	void directBatchesStayAtConstantProbeCostWithoutBuildingAnotherDictionary() {
 		try (var index = build(); var lookup = index.partitionLookup(0, 0)) {
@@ -65,6 +138,7 @@ class CsfRootDomainTest {
 				boolean present = cursor.advance();
 				for (long id = 0; id <= key(4098); id += (id & 127) < 8 ? 1 : 120) {
 					while (present && cursor.key() < id) {
+						assertThat(keys.keyAt(ordinal)).isEqualTo(cursor.key());
 						ordinal++;
 						present = cursor.advance();
 					}
@@ -463,6 +537,9 @@ class CsfRootDomainTest {
 				int word = i >>> 6;
 				long mask = domain == irregular && word == 15 ? 1L << 15 : bits[word];
 				assertThat(domain.lowerBound(key(i), bits.length * 64L)).isEqualTo(rank);
+				if ((mask & (1L << i)) != 0) {
+					assertThat(domain.select(rank)).isEqualTo(key(i));
+				}
 				assertThat(domain.rank(key(i))).isEqualTo((mask & (1L << i)) == 0 ? -1 : rank++);
 			}
 		}

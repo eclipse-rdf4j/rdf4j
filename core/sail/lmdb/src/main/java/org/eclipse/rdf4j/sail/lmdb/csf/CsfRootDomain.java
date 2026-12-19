@@ -20,6 +20,10 @@ final class CsfRootDomain {
 	private static final int BLOCK_WORDS = 64;
 	private final long base;
 	private final int wordCount;
+	private final double wordsPerRow;
+	private static final int RANGE_SHIFT = 10;
+	private static final int RANGE_MASK = (1 << RANGE_SHIFT) - 1;
+	private final int[] selectRanges;
 	// For repetitive domains the low four bits of each rank select a bitmap word.
 	private static final int DICTIONARY_SIZE = 16;
 	private static final int MIN_PACKED_WORDS = 512;
@@ -34,7 +38,7 @@ final class CsfRootDomain {
 	}
 
 	private static long directoryBytes(int count) {
-		return (96L + 12L * count + 7L) & ~7L;
+		return (112L + 12L * count + 7L) & ~7L;
 	}
 
 	static long membershipBytes(int words) {
@@ -62,11 +66,13 @@ final class CsfRootDomain {
 	}
 
 	private long retainedDirectoryBytes() {
-		return blocks != null && words != null ? packedBytes(wordCount, blocks.length) : directoryBytes(ranks.length);
+		long bytes = blocks != null && words != null ? packedBytes(wordCount, blocks.length)
+				: directoryBytes(ranks.length);
+		return selectRanges == null ? bytes : bytes + 16L + 4L * selectRanges.length;
 	}
 
 	private static long packedBytes(int words, int blocks) {
-		return (112L + 8L * DICTIONARY_SIZE + 4L * words + 8L * blocks + 7L) & ~7L;
+		return (128L + 8L * DICTIONARY_SIZE + 4L * words + 8L * blocks + 7L) & ~7L;
 	}
 
 	private synchronized void release() {
@@ -89,6 +95,7 @@ final class CsfRootDomain {
 		wordCount = bits.length;
 		hash = 31 * Long.hashCode(base) + Arrays.hashCode(bits);
 		int rank = 0;
+		long spare = 0;
 		if (wordCount <= BLOCK_WORDS) {
 			words = bits;
 			blocks = null;
@@ -126,7 +133,41 @@ final class CsfRootDomain {
 							: null;
 			words = dictionary;
 			ranks = dictionary == null ? starts : packedRanks(bits, dictionary);
+			spare = membershipBytes(wordCount) - retained
+					- (dictionary == null ? directoryBytes(starts.length) : packedBytes(wordCount, blocks.length));
 		}
+		// Exclude the final word's padding from the estimate. Only exact prefixes decide membership.
+		wordsPerRow = rank == 0 ? 0 : (wordCount - Long.numberOfLeadingZeros(bits[wordCount - 1]) / 64.0) / rank;
+		// Spend only savings from compression. A pair of slot bounds covers 1024 consecutive rows.
+		int groups = rank >>> RANGE_SHIFT;
+		selectRanges = groups >= 2 && wordCount * 64L <= Integer.MAX_VALUE + 1L && 16L + 8L * groups <= spare
+				&& needsLocalEstimates()
+						? ranges(bits, groups)
+						: null;
+	}
+
+	private boolean needsLocalEstimates() {
+		// Keep the single slope when it predicts block boundaries to within one bitmap word.
+		for (int word = BLOCK_WORDS; word < wordCount; word += BLOCK_WORDS) {
+			if (Math.abs(beforeWord(word) * wordsPerRow - word) >= 1) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static int[] ranges(long[] bits, int groups) {
+		int[] bounds = new int[groups * 2];
+		int word = 0;
+		int before = 0;
+		for (int i = 0; i < bounds.length; i++) {
+			int rank = ((i >>> 1) << RANGE_SHIFT) + (i & 1) * RANGE_MASK;
+			while (rank - before >= Long.bitCount(bits[word])) {
+				before += Long.bitCount(bits[word++]);
+			}
+			bounds[i] = word * 64 + selectBit(bits[word], rank - before);
+		}
+		return bounds;
 	}
 
 	private static long[] dictionary(long[] bits) {
@@ -289,6 +330,77 @@ final class CsfRootDomain {
 		var block = blocks[index];
 		int local = word % BLOCK_WORDS;
 		return ranks[index] + (block.prefix[local] & 4095) + Long.bitCount(block.word(local) & below);
+	}
+
+	private int beforeWord(int word) {
+		if (blocks == null) {
+			return ranks[word];
+		}
+		if (words != null) {
+			return ranks[word] >>> 4;
+		}
+		int block = word / BLOCK_WORDS;
+		return ranks[block] + (blocks[block].prefix[word % BLOCK_WORDS] & 4095);
+	}
+
+	/** Inverse of rank for an ordinal checked against this partition's row count by the caller. */
+	long select(int rank) {
+		// Predict a word for regularly spaced roots, then use exact prefixes even across empty blocks.
+		int group = (rank >>> RANGE_SHIFT) * 2;
+		int word;
+		if (selectRanges != null && group < selectRanges.length) {
+			int start = selectRanges[group];
+			long span = selectRanges[group + 1] - start + 1L;
+			long slot = start + ((span * (rank & RANGE_MASK)) >>> RANGE_SHIFT);
+			word = (int) (slot >>> 6);
+		} else {
+			word = (int) (rank * wordsPerRow);
+		}
+		int low = rank >>> 6;
+		int high = wordCount;
+		while (low < high) {
+			int local = rank - beforeWord(word);
+			if (local < 0) {
+				high = word;
+			} else {
+				long bits = blocks == null ? words[word]
+						: words != null ? words[ranks[word] & 15] : blocks[word / BLOCK_WORDS].word(word % BLOCK_WORDS);
+				if (local < Long.bitCount(bits)) {
+					int bit = bits == -1L ? local : selectBit(bits, local);
+					long position = (long) word * 64 + bit;
+					return mixedResources() ? base + ((position >>> 1) << 7) + 2 + ((position & 1) << 2)
+							: base + (position << 7);
+				}
+				low = word + 1;
+			}
+			word = (low + high) >>> 1;
+		}
+		throw new IllegalStateException("row rank outside root domain");
+	}
+
+	private static final byte[] BYTE_SELECT = new byte[256 * 8];
+	static {
+		for (int bits = 1; bits < 256; bits++) {
+			int index = bits << 3;
+			for (int rest = bits; rest != 0; rest &= rest - 1) {
+				BYTE_SELECT[index++] = (byte) Integer.numberOfTrailingZeros(rest);
+			}
+		}
+	}
+
+	private static int selectBit(long bits, int rank) {
+		// Parallel byte popcounts followed by inclusive byte prefixes, each at most 64.
+		long pairs = bits - ((bits >>> 1) & 0x5555555555555555L);
+		long nibbles = (pairs & 0x3333333333333333L) + ((pairs >>> 2) & 0x3333333333333333L);
+		long counts = (nibbles + (nibbles >>> 4)) & 0x0f0f0f0f0f0f0f0fL;
+		long ones = 0x0101010101010101L;
+		long high = 0x8080808080808080L;
+		long prefixes = counts * ones;
+		// High bits prevent borrows across lanes. The first surviving high bit identifies the target byte.
+		long matches = ((prefixes | high) - (rank + 1) * ones) & high;
+		int shift = Long.numberOfTrailingZeros(matches) - 7;
+		int within = rank - ((int) ((prefixes << 8) >>> shift) & 255);
+		return shift + BYTE_SELECT[(((int) (bits >>> shift) & 255) << 3) + within];
 	}
 
 	int rank(long key) {

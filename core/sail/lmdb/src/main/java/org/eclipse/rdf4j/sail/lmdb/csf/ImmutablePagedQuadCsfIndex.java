@@ -5652,6 +5652,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		private long keyAtUnchecked(long ordinal) {
+			if (route != null) {
+				return route.domain.select((int) ordinal);
+			}
 			if (owner.shards == null) {
 				return owner.selectRow(firstRow + ordinal, ordinal, null, true);
 			}
@@ -6202,7 +6205,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (fromOrdinal == toOrdinal) {
 				this.shardIndex = shardEnd;
 			} else if (fromOrdinal != 0) {
-				long reference = owner.localReferenceAtOrdinal(partition, fromOrdinal, new OrdinalCursor());
+				// This is a single positioning lookup. A scratch cursor would bypass the direct page locator.
+				long reference = owner.localReferenceAtOrdinal(partition, fromOrdinal, null);
 				int pageId = unpackPageId(reference);
 				this.shardIndex = owner.shardForPage(pageId);
 				this.localPage = pageId - owner.firstPage(shardIndex);
