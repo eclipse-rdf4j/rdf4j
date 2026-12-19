@@ -97,6 +97,11 @@ public final class StructuralCountCursor implements AutoCloseable {
 	public interface PageFilter extends LongPredicate {
 		String iriPrefix();
 
+		/** Classify the IRI subset only. Zero leaves the original filter in control. */
+		default int iriEndpointProof(NativeAdjacency view, long ordinal, String prefix) {
+			return 0;
+		}
+
 		boolean filterPage(NativeAdjacency view, long ordinal, long[] weights);
 	}
 
@@ -441,6 +446,17 @@ public final class StructuralCountCursor implements AutoCloseable {
 			observed = -1;
 			if (iriPrefix != null && LmdbNativePageProof.iriPrefixRoots(pages)) {
 				int proof = adjacency.iriPrefixDecision(pageOrdinal, iriPrefix);
+				// The 36-unit compressed bounds retain at least 18 units of each unfinished endpoint.
+				if (proof == 0 && iriPrefix.length() > 18) {
+					int endpoints = pageFilter.iriEndpointProof(adjacency, pageOrdinal, iriPrefix);
+					// Blank nodes fail STR. A negative proof covers them, a positive one does not.
+					if (endpoints < 0 || endpoints > 0
+							&& (pages.headerTermKindMask(TermKindColumn.ROW) == 1 << ValueIds.TERM_KIND_IRI
+									|| pages.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_IRI) == pages
+											.quadCount())) {
+						proof = endpoints;
+					}
+				}
 				if (proof != 0) {
 					iriPrefixPagesResolved++;
 					if (proof < 0) {
