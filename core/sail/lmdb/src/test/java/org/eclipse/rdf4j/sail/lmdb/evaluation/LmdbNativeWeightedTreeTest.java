@@ -19,6 +19,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -323,6 +324,34 @@ class LmdbNativeWeightedTreeTest {
 			}
 			verify(a, never()).neighborAt(anyLong());
 			verify(b, never()).neighborAt(anyLong());
+		}
+	}
+
+	@Test
+	void pairedShortRunsReadEachPositionOncePerBind() {
+		var a = mock(NativeAdjacency.KeyRunCursor.class);
+		var b = mock(NativeAdjacency.KeyRunCursor.class);
+		long[] left = { 2, 4, 6, 8, 8, 10 };
+		long[] right = { 8, 8, 8, 12 };
+		try (var edge = pairedRoot(a, left, left.length); var pair = pairedRoot(b, right, right.length)) {
+			assertThat(edge.range(0L, -1L)).isTrue();
+			assertThat(pair.range(0L, -1L)).isTrue();
+			// Rebinding for overflow replay must forget the unconsumed right value 12.
+			for (int pass = 1; pass <= 2; pass++) {
+				assertThat(edge.bind(7L)).isEqualTo(left.length);
+				assertThat(pair.bind(7L)).isEqualTo(right.length);
+				assertThat(edge.next(pair)).isTrue();
+				assertThat(edge.neighbor()).isEqualTo(8L);
+				assertThat(edge.weight()).isEqualTo(2L);
+				assertThat(pair.weight()).isEqualTo(3L);
+				assertThat(edge.next(pair)).isFalse();
+				for (int i = 0; i < left.length; i++) {
+					verify(a, times(pass)).neighborAt(i);
+				}
+				for (int i = 0; i < right.length; i++) {
+					verify(b, times(pass)).neighborAt(i);
+				}
+			}
 		}
 	}
 
