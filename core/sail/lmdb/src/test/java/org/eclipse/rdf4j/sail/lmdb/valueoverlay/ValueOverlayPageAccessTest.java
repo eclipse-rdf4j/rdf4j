@@ -23,9 +23,11 @@ import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.Random;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
@@ -141,10 +143,32 @@ class ValueOverlayPageAccessTest {
 	}
 
 	@Test
-	void tokenLexicalEndDoesNotAllocateExceptions() {
+	void tokenLexicalEndDoesNotAllocateExceptions() throws Exception {
 		assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean);
 		ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
 		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		// LmdbNativeStringExtremaTest spies on Record. Mockito's inline instrumentation remains in a
+		// reused Surefire JVM and allocates on every lexicalByteAt call, even for ordinary records.
+		Process probe = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+				"-ea", "-cp", System.getProperty("java.class.path"), TokenAllocationProbe.class.getName())
+				.inheritIO().start();
+		try {
+			assertTrue(probe.waitFor(30, TimeUnit.SECONDS), "token allocation probe timed out");
+			assertEquals(0, probe.exitValue(), "token allocation probe failed");
+		} finally {
+			probe.destroyForcibly();
+		}
+	}
+
+	static final class TokenAllocationProbe {
+		static void main() {
+			ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+			assertTrue(bean.isThreadAllocatedMemoryEnabled());
+			measureTokenEnd(bean);
+		}
+	}
+
+	private static void measureTokenEnd(ThreadMXBean bean) {
 		PhysicalRecord[] records = records(PageCodec.Mode.TOKEN);
 		int end = records[0].bytes().length - 3;
 		try (NativeSlabAllocator allocator = new NativeSlabAllocator(1 << 20)) {
