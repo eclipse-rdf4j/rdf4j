@@ -753,7 +753,6 @@ class LmdbNativePackedFtreeTest {
 				new AggregateSpec[] { AggregateSpec.star("count") });
 		assertEquals(2D, quote.startup().expected(Feature.OPEN));
 		assertEquals(0D, quote.streaming().expected(Feature.BRANCH_OPEN));
-		assertEquals(LmdbNativeCostVectors.rows(left, row, 0L), quote.streaming().expected(Feature.GROUP_UPDATE));
 		Map<Long, Long> counts = new HashMap<>();
 		try (RowCursor cursor = LmdbNativeFactorRows.asRows(LmdbNativeFactorAlgebra.open(optional, row), row)) {
 			while (cursor.next()) {
@@ -765,6 +764,8 @@ class LmdbNativePackedFtreeTest {
 			}
 		}
 		assertEquals(Map.of(1L, 8L, 2L, 1L, 3L, 1L), counts);
+		// One group update per left factor, as observed above, not per left x right match.
+		assertEquals((double) counts.size(), quote.streaming().expected(Feature.GROUP_UPDATE));
 		assertEquals(1, graph.adjacencyOpens.get(new AdjacencyKey(P2, true)));
 		assertEquals(1, graph.adjacencyOpens.get(new AdjacencyKey(P3, !incoming)));
 	}
