@@ -34,6 +34,11 @@ public final class AdjacencyEngagementTestAccess {
 	private AdjacencyEngagementTestAccess() {
 	}
 
+	/** Startup work can overlap a foreground query under observation in another package. */
+	public static boolean isQueryWarmupThread() {
+		return Thread.currentThread() instanceof LmdbQueryWarmup;
+	}
+
 	/** Store counters and publication watermarks only. This never opens a reader or acquires an adjacency view. */
 	public record ColdWork(long revision, long applied, long base, long hits, long fallbacks, long builds,
 			long decodedPairs, long rewrittenLeaves, long compactionBytes, long kernelViews, long decodedViews) {

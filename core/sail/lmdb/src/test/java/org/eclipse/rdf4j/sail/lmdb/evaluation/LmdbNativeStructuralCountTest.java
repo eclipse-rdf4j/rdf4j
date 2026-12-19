@@ -83,6 +83,14 @@ class LmdbNativeStructuralCountTest {
 
 	@Test
 	void asymmetricCountsProbeOnlyRightKeysAndPreserveLeftWeights() {
+		loadAsymmetricPair();
+		checkSparsePair("OPTIONAL", 517);
+		checkSparsePair("MINUS", 511);
+		checkSparsePair("FILTER NOT EXISTS", 511);
+		checkSparsePair("FILTER EXISTS", 3);
+	}
+
+	private void loadAsymmetricPair() {
 		try (var connection = repository.getConnection()) {
 			var vf = connection.getValueFactory();
 			var large = vf.createIRI("urn:ex:large");
@@ -100,10 +108,31 @@ class LmdbNativeStructuralCountTest {
 			connection.commit();
 		}
 		assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
-		checkSparsePair("OPTIONAL", 517);
-		checkSparsePair("MINUS", 511);
-		checkSparsePair("FILTER NOT EXISTS", 511);
-		checkSparsePair("FILTER EXISTS", 3);
+	}
+
+	@Test
+	void smallDriverAvoidsGeneralAggregatePlanning() {
+		loadAsymmetricPair();
+		checkAutomaticPair("?s :small ?b . ?s :large ?a", 6);
+		checkAutomaticPair("?s :large ?a . ?s :small ?b", 6);
+		checkAutomaticPair("?s :small ?b FILTER EXISTS { ?s :large ?a }", 2);
+		checkAutomaticPair("?s :small ?b FILTER NOT EXISTS { ?s :large ?a }", 3);
+		checkAutomaticPair("?s :small ?b MINUS { ?s :large ?a }", 3);
+		checkAutomaticPair("?s :small ?b OPTIONAL { ?s :large ?a }", 9);
+	}
+
+	private void checkAutomaticPair(String body, long expected) {
+		assertThat(count(body, "nestedLoop")).as(body).isEqualTo(expected);
+		try (var connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + body + "}");
+			try (var results = query.evaluate()) {
+				assertThat(((Literal) results.next().getValue("c")).longValue()).as(body).isEqualTo(expected);
+				assertThat(results.hasNext()).isFalse();
+			}
+			assertThat(query.explain(Explanation.Level.Telemetry).toString()).as(body)
+					.contains("structuralCountSparseKeysActual=2");
+		}
 	}
 
 	private void checkSparsePair(String operator, long expected) {

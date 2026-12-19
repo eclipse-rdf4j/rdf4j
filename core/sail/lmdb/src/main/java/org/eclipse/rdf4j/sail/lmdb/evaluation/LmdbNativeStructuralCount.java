@@ -103,14 +103,13 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		}
 	}
 
-	// For independent branches the left bag is unchanged outside the right domain, except for EXISTS
-	// which contributes zero there. Only a scalar result can avoid enumerating the unmatched left roots.
+	// JOIN and EXISTS contribute zero outside the intersection. OPTIONAL and NOT EXISTS
+	// start with the left total and adjust only matching keys, whichever side drives the probes.
 	SparsePair sparsePair(NativeLmdbQuerySource source) {
 		if (leaves.size() != 2 || !(program instanceof LmdbNativeStructuralKernel scalar)
 				|| scalar.distinct() || !(scalar.expression() instanceof Binary pair)
 				|| !(pair.left() instanceof Input left) || !(pair.right() instanceof Input right)
-				|| left.index() != partition || left.index() == right.index()
-				|| pair.op() != Op.OPTIONAL && pair.op() != Op.EXISTS && pair.op() != Op.NOT_EXISTS) {
+				|| left.index() == right.index() || pair.op() == Op.UNION) {
 			return null;
 		}
 		for (var leaf : leaves) {
@@ -118,19 +117,24 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				return null;
 			}
 		}
-		var small = leaves.get(right.index());
-		long keys = source.adjacencyKeyDomainCardinality(small.predicate(), small.bySubject()).orElse(-1L);
+		var other = leaves.get(1 - partition);
+		long keys = source.adjacencyKeyDomainCardinality(other.predicate(), other.bySubject()).orElse(-1L);
 		// Prefer sequential degree streams unless the saving covers random probes and their page opens.
-		return keys >= 0 && keys <= Math.min(4096L, partitionKeys / 64)
-				? new SparsePair(leaves.get(left.index()), small, pair.op(), keys)
-				: null;
+		if (keys < 0 || Math.min(keys, partitionKeys) > Math.min(4096L, Math.max(keys, partitionKeys) / 64)) {
+			return null;
+		}
+		int driver = keys < partitionKeys ? 1 - partition : partition;
+		return new SparsePair(leaves.get(left.index()), leaves.get(right.index()), pair.op(),
+				Math.min(keys, partitionKeys), driver == left.index());
 	}
 
-	record SparsePair(Leaf left, Leaf right, Op op, long keys) {
+	record SparsePair(Leaf left, Leaf right, Op op, long keys, boolean driveLeft) {
+
 		LmdbNativeCostQuote quote() {
+			long probes = driveLeft || op == Op.OPTIONAL || op == Op.JOIN ? 2 * keys : keys;
 			var cost = LmdbNativeCostVector.point(Feature.OPEN, 2)
 					.plus(LmdbNativeCostVector.point(Feature.SCANNED_ROW, keys))
-					.plus(LmdbNativeCostVector.point(Feature.ADJACENCY_PROBE, op == Op.OPTIONAL ? 2 * keys : keys));
+					.plus(LmdbNativeCostVector.point(Feature.ADJACENCY_PROBE, probes));
 			return new LmdbNativeCostQuote(cost, LmdbNativeCostVector.zero(), 1D, true, true);
 		}
 
@@ -143,10 +147,12 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				try (var probe = row.source.newProbe(row.cursorCancellation());
 						var a = probe.adjacency(left.predicate(), left.bySubject());
 						var b = probe.adjacency(right.predicate(), right.bySubject())) {
-					if (a == null || !LmdbNativeDistinctRootCount.eligible(b) || b.keyCount() != keys) {
+					var driver = driveLeft ? a : b;
+					if (a == null || b == null || !LmdbNativeDistinctRootCount.eligible(driver)
+							|| driver.keyCount() != keys) {
 						return null;
 					}
-					long total = op == Op.EXISTS ? 0 : a.quadCount();
+					long total = op == Op.EXISTS || op == Op.JOIN ? 0 : a.quadCount();
 					if (total < 0) {
 						return null;
 					}
@@ -155,31 +161,38 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 						if ((i & 63) == 0) {
 							row.cancellation.check();
 						}
-						long key = b.keyAt(i);
+						long key = driver.keyAt(i);
 						long run = a.find(key);
-						if (run == NativeAdjacency.NOT_FOUND) {
+						if (!driveLeft && run == NativeAdjacency.NOT_FOUND) {
 							continue;
 						}
 						if (run <= 0) {
 							return null;
 						}
 						long weight = a.size(run);
-						if (op == Op.OPTIONAL) {
-							long match = b.find(key);
+						boolean witness = op == Op.EXISTS || op == Op.NOT_EXISTS;
+						// Enumerating the right side already proves the witness for this key.
+						long match = 0;
+						if (driveLeft || !witness) {
+							match = b.find(key);
+							if (driveLeft && match == NativeAdjacency.NOT_FOUND) {
+								continue;
+							}
 							if (match <= 0) {
 								return null;
 							}
-							long extra = b.size(match) - 1;
-							if (extra > 0) {
-								try {
-									total = Math.addExact(total, Math.multiplyExact(weight, extra));
-								} catch (ArithmeticException overflow) {
-									wide = wide.add(BigInteger.valueOf(weight).multiply(BigInteger.valueOf(extra)));
-								}
-							}
-						} else {
-							// A right key is visited once. These left runs are disjoint.
+						}
+						if (witness) {
 							total += op == Op.EXISTS ? weight : -weight;
+							continue;
+						}
+						long extra = b.size(match) - (op == Op.OPTIONAL ? 1 : 0);
+						if (extra > 0) {
+							try {
+								total = Math.addExact(total, Math.multiplyExact(weight, extra));
+							} catch (ArithmeticException overflow) {
+								wide = wide.add(BigInteger.valueOf(weight).multiply(BigInteger.valueOf(extra)));
+							}
 						}
 					}
 					if (row.runtimePlan != null) {

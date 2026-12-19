@@ -2192,12 +2192,39 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		});
 	}
 
+	// Limit the early proof to two-branch counts. Complex and wide plans go directly to normal costing.
+	private BigInteger trySparseCount(RowState row) throws IOException {
+		if (forcedExecutionStrategy != null || havingCondition != null || groupSlots.length != 0
+				|| aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT || aggregates[0].distinct
+				|| LmdbNativeStrategyPreview.active() || !LmdbNativePackedFtree.enabled()) {
+			return null;
+		}
+		if (!(arg instanceof JoinPlan || arg instanceof LeftJoinPlan || arg instanceof MinusPlan
+				|| arg instanceof MergeOrderedJoinPlan
+				|| arg instanceof FilterPlan filter && filter.arg instanceof PatternPlan
+				|| arg instanceof MultiJoinPlan multi && multi.children.length <= 2)
+				|| requiresSerialDispatch() || requiresOpaqueEncounterOrder()) {
+			return null;
+		}
+		var plan = LmdbNativeStructuralPlan.tryCreate(arg, groupSlots, aggregates, row);
+		if (plan == null || plan.leaves().size() != 2) {
+			return null;
+		}
+		var count = LmdbNativeStructuralCount.prepare(plan, row.source);
+		var sparse = count == null ? null : count.sparsePair(row.source);
+		return sparse == null ? null : sparse.execute(row);
+	}
+
 	List<BindingSet> evaluateArbitrated(RowState row, LmdbNativeAttemptMetrics metrics, SlotPlan originalArg) {
-		NativeAggregateCostQuotes costQuotes = new NativeAggregateCostQuotes(this, row);
-		LmdbNativeOffers<List<BindingSet>> offers = new LmdbNativeOffers<List<BindingSet>>(
-				LmdbNativeDecisionPoint.GROUP, costQuotes::attach)
-						.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 		try {
+			// Missing capabilities or reservation failures decline before publishing a strategy or a result.
+			var sparse = trySparseCount(row);
+			if (sparse != null) {
+				String route = LmdbNativeStructuralCount.SERIAL;
+				LmdbNativeDispatchLoop.logDirect(explainTarget, decisionPoint(), route,
+						"Count independent branches from sparse degrees");
+				return structuralResult(sparse, row, metrics, route);
+			}
 			if (rankedOutput != null && forcedExecutionStrategy == null && havingCondition == null
 					&& !LmdbNativeStrategyPreview.active() && LmdbNativePackedFtree.enabled()
 					&& LmdbAdjacencyAggregatePlan.enabled()) {
@@ -2210,6 +2237,10 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					return ranked.rows();
 				}
 			}
+			NativeAggregateCostQuotes costQuotes = new NativeAggregateCostQuotes(this, row);
+			LmdbNativeOffers<List<BindingSet>> offers = new LmdbNativeOffers<List<BindingSet>>(
+					LmdbNativeDecisionPoint.GROUP, costQuotes::attach)
+							.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 			offerCandidates(row, metrics, originalArg, offers);
 			boolean retryParallelGroupMemory = canRetryParallelGroupMemory();
 			LmdbNativeDispatchLoop<Void, List<BindingSet>> loop = new LmdbNativeDispatchLoop<>(

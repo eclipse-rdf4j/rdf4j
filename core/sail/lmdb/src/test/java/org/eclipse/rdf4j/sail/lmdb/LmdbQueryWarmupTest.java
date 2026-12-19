@@ -70,7 +70,9 @@ class LmdbQueryWarmupTest {
 			}
 			release.countDown();
 			assertThat(queries.poll(5, TimeUnit.SECONDS)).contains("Count", "Join", "BindingSetAssignment");
+			assertThat(queries.poll(5, TimeUnit.SECONDS)).contains("Filter", "Exists", "BindingSetAssignment");
 			var worker = workers.remove();
+			assertThat(workers.remove()).isSameAs(worker);
 			assertThat(workers.remove()).isSameAs(worker);
 			assertThat(worker.join(Duration.ofSeconds(5))).isTrue();
 			assertThat(store.getQueryResultCacheHits()).isZero();
