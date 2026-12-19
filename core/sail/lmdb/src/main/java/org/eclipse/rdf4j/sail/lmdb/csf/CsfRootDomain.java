@@ -129,12 +129,17 @@ final class CsfRootDomain {
 				starts[i] = rank;
 				rank += block.count;
 			}
-			int firstSlot = Long.numberOfTrailingZeros(bits[0]);
+			// The base is block-aligned. Padding can span whole words before the first occupied slot.
+			int firstWord = 0;
+			while (firstWord < wordCount - 1 && bits[firstWord] == 0) {
+				firstWord++;
+			}
+			long firstSlot = firstWord * 64L + Long.numberOfTrailingZeros(bits[firstWord]);
 			long endSlot = wordCount * 64L - Long.numberOfLeadingZeros(bits[wordCount - 1]);
-			if (rank > 0 && endSlot - firstSlot == rank) {
+			if (rank > 0 && firstSlot <= Integer.MAX_VALUE && endSlot - firstSlot == rank) {
 				words = null;
 				ranks = starts.length >= 2 ? starts : new int[2];
-				ranks[0] = firstSlot;
+				ranks[0] = (int) firstSlot;
 				ranks[1] = rank;
 				wordsPerRow = 0;
 				selectRanges = CONTIGUOUS;

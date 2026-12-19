@@ -541,6 +541,50 @@ class CsfRootDomainTest {
 	}
 
 	@Test
+	void alignedPaddingDoesNotRequirePackedRanks() {
+		for (long base : new long[] { 0, 2, 6 }) {
+			int first = base == 0 ? 8191 : 4095;
+			long[] bits = new long[1024];
+			Arrays.fill(bits, first >>> 6, bits.length, -1L);
+			bits[first >>> 6] = Long.MIN_VALUE;
+			int rows = bits.length * Long.SIZE - first;
+			var domain = new CsfRootDomain(base, bits);
+			long before = CsfAdaptiveMemory.claimedBytes();
+			long bytes = CsfRootDomain.membershipBytes(bits.length) + CsfRootDomain.Route.REGULAR_BYTES;
+			assertThat(CsfAdaptiveMemory.tryClaim(bytes)).isPositive();
+			var route = new CsfRootDomain.Route(domain, 0);
+			try {
+				// Sixteen block descriptors and at most two partial blocks. No per-word rank table.
+				assertThat(CsfAdaptiveMemory.claimedBytes() - before).isLessThanOrEqualTo(2048L);
+				long[] withHole = bits.clone();
+				withHole[512] &= ~1L;
+				var edited = new CsfRootDomain(base, withHole, null, domain);
+				int hole = 512 * Long.SIZE;
+				for (int i = first - 1; i <= first + rows; i++) {
+					long id = base == 0 ? key(i / 2) + (i % 2) * 4L : base + 128L * i;
+					int rank = i - first;
+					assertThat(domain.lowerBound(id, rows)).isEqualTo(Math.max(0, rank));
+					if (rank >= 0 && rank < rows) {
+						assertThat(domain.rank(id)).isEqualTo(rank);
+						assertThat(domain.select(rank)).isEqualTo(id);
+						int shifted = i > hole ? rank - 1 : rank;
+						assertThat(edited.rank(id)).isEqualTo(i == hole ? -1 : shifted);
+						assertThat(edited.lowerBound(id, rows - 1)).isEqualTo(shifted);
+						if (i != hole) {
+							assertThat(edited.select(shifted)).isEqualTo(id);
+						}
+					} else {
+						assertThat(domain.rank(id)).isNegative();
+					}
+				}
+			} finally {
+				route.release();
+			}
+			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		}
+	}
+
+	@Test
 	void contiguousMixedRootsExcludePaddingAndRespectTagOrder() {
 		long[] bits = new long[129];
 		Arrays.fill(bits, -1L);
