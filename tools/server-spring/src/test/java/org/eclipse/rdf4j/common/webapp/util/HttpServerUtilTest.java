@@ -13,6 +13,10 @@ package org.eclipse.rdf4j.common.webapp.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.BufferedReader;
 import java.security.Principal;
@@ -21,14 +25,20 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
 import org.eclipse.rdf4j.common.lang.FileFormat;
 import org.eclipse.rdf4j.common.lang.service.FileFormatServiceRegistry;
+import org.eclipse.rdf4j.http.server.ProtocolUtil;
+import org.eclipse.rdf4j.query.resultio.TupleQueryResultFormat;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 
 import jakarta.servlet.AsyncContext;
 import jakarta.servlet.DispatcherType;
@@ -51,6 +61,37 @@ import jakarta.servlet.http.Part;
 public class HttpServerUtilTest {
 
 	private ArrayList<String> tupleQueryMimeTypes;
+
+	@Test
+	void exactDefaultDoesNotVisitLaterFormatsOrTheirAliases() throws Exception {
+		var registry = spy(new TupleQueryResultWriterRegistry());
+		var later = spy(TupleQueryResultFormat.SPARQL);
+		when(registry.getKeys()).thenReturn(new LinkedHashSet<>(List.of(TupleQueryResultFormat.JSON, later)));
+		var request = new MockHttpServletRequest();
+		request.addHeader("Accept", "application/sparql-results+json");
+		var response = new MockHttpServletResponse();
+
+		var factory = ProtocolUtil.getAcceptableService(request, response, registry);
+
+		assertEquals(TupleQueryResultFormat.JSON, factory.getTupleQueryResultFormat());
+		assertEquals("Accept", response.getHeader("Vary"));
+		verify(later, never()).getMIMETypes();
+		verify(later, never()).getDefaultMIMEType();
+	}
+
+	@Test
+	void negotiateAliasesAfterDefaultsIncludingWeightedChoices() throws Exception {
+		var registry = spy(new TupleQueryResultWriterRegistry());
+		when(registry.getKeys()).thenReturn(new LinkedHashSet<>(List.of(TupleQueryResultFormat.SPARQL,
+				TupleQueryResultFormat.JSON)));
+		for (String accept : List.of("application/json", "application/xml;q=0.3, application/json;q=0.9",
+				"application/xml, application/sparql-results+json")) {
+			var request = new MockHttpServletRequest();
+			request.addHeader("Accept", accept);
+			var factory = ProtocolUtil.getAcceptableService(request, new MockHttpServletResponse(), registry);
+			assertEquals(TupleQueryResultFormat.JSON, factory.getTupleQueryResultFormat());
+		}
+	}
 
 	@Test
 	void singleAcceptTypeStopsAtFirstMatchingRepresentation() {
