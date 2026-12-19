@@ -328,6 +328,32 @@ class LmdbNativeWeightedTreeTest {
 	}
 
 	@Test
+	void pairedLookaheadResetsAtOffsetZeroOnBothNewRoots() {
+		var a = mock(NativeAdjacency.KeyRunCursor.class);
+		var b = mock(NativeAdjacency.KeyRunCursor.class);
+		try (var edge = pairedRoot(a, new long[] { 2 }, 1); var pair = pairedRoot(b, new long[] { 8 }, 1)) {
+			when(a.nextKey()).thenReturn(7L, 9L, -1L);
+			when(b.nextKey()).thenReturn(7L, 9L, -1L);
+			when(a.neighborAt(0L)).thenReturn(2L, 4L);
+			when(b.neighborAt(0L)).thenReturn(8L, 4L);
+			assertThat(edge.range(0L, -1L)).isTrue();
+			assertThat(pair.range(0L, -1L)).isTrue();
+			assertThat(edge.bind(7L)).isOne();
+			assertThat(pair.bind(7L)).isOne();
+			assertThat(edge.next(pair)).isFalse();
+			assertThat(edge.bind(9L)).isOne();
+			assertThat(pair.bind(9L)).isOne();
+			assertThat(edge.next(pair)).isTrue();
+			assertThat(edge.neighbor()).isEqualTo(4L);
+			assertThat(edge.weight()).isOne();
+			assertThat(pair.weight()).isOne();
+			assertThat(edge.next(pair)).isFalse();
+			verify(a, times(2)).neighborAt(0L);
+			verify(b, times(2)).neighborAt(0L);
+		}
+	}
+
+	@Test
 	void pairedShortRunsReadEachPositionOncePerBind() {
 		var a = mock(NativeAdjacency.KeyRunCursor.class);
 		var b = mock(NativeAdjacency.KeyRunCursor.class);
