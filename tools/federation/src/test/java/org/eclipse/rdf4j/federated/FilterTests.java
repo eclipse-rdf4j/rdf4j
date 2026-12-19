@@ -10,6 +10,8 @@
  *******************************************************************************/
 package org.eclipse.rdf4j.federated;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 import java.util.Arrays;
 import java.util.List;
 
@@ -22,6 +24,25 @@ import org.junit.jupiter.api.Test;
 import com.google.common.collect.Sets;
 
 public class FilterTests extends SPARQLBaseTest {
+
+	@Test
+	public void testFilterOnFullyBoundExclusiveStatement() throws Exception {
+		prepareTest(List.of("/tests/data/data3.ttl", "/tests/data/data2.ttl"));
+		String query = """
+				SELECT ?person WHERE {
+					<http://namespace3.org/Project_1> <http://namespace3.org/responsible> ?person .
+					{ ?person <http://xmlns.com/foaf/0.1/name> "Person7" FILTER(%s(?person)) }
+				}
+				""";
+		QueryManager manager = federationContext().getQueryManager();
+		try (var result = manager.prepareTupleQuery(query.formatted("isIRI")).evaluate()) {
+			assertThat(Iterations.asList(result)).extracting(row -> row.getValue("person"))
+					.containsExactly(iri("http://namespace2.org/", "Person_7"));
+		}
+		try (var result = manager.prepareTupleQuery(query.formatted("isBlank")).evaluate()) {
+			assertThat(result.hasNext()).isFalse();
+		}
+	}
 
 	@Test
 	public void testSimpleFilter() throws Exception {
