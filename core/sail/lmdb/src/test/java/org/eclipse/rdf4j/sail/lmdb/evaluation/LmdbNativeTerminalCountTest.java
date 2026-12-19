@@ -21,6 +21,7 @@ import static org.mockito.Mockito.when;
 import java.io.File;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -37,26 +38,8 @@ import org.junit.jupiter.api.io.TempDir;
 class LmdbNativeTerminalCountTest {
 	@Test
 	void exclusiveSliceCountsWithoutProjectedRows(@TempDir File dir) {
-		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,psoc,posc,ospc")
-				.setNativeEvaluationEnabled(true)
-				.setDirectAdjacencyEnabled(true)
-				.setValueOverlayEnabled(false));
-		var repo = new SailRepository(store);
-		try (var connection = repo.getConnection()) {
+		withPatterns(dir, false, connection -> {
 			var vf = connection.getValueFactory();
-			var p = vf.createIRI("urn:p");
-			var graph = vf.createIRI("urn:graph");
-			connection.begin();
-			for (int i = 0; i < 8192; i++) {
-				var s = vf.createIRI("urn:s" + i);
-				var group = vf.createIRI("urn:g" + i % 8);
-				connection.add(s, p, group);
-				if (i % 5 == 0) {
-					connection.add(s, p, group, graph);
-				}
-			}
-			connection.commit();
-			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String plan = count(connection, "COUNT(*)", "LIMIT 8000 OFFSET 10", 8000);
 			assertThat(plan).contains("winner=nestedLoop(fullValue)", "mode=normal", "nativePhysicalCells")
 					.containsPattern("terminalCountBatchesActual=32(?![0-9])");
@@ -87,6 +70,78 @@ class LmdbNativeTerminalCountTest {
 			assertThat(check(connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { "
 					+ "VALUES ?s { <urn:s0> <urn:s1> } LATERAL { SELECT ?g WHERE { ?s <urn:p> ?g } LIMIT 1 } }"), 2))
 							.doesNotContain("terminalCountBatchesActual");
+		});
+	}
+
+	@Test
+	void twoPatternsKeepTheSelectedJoinAndCountOnlyItsSlice(@TempDir File dir) {
+		withPatterns(dir, true, connection -> {
+			String plan = check(joined(connection, "LIMIT 8000 OFFSET 10"), 8000);
+			assertThat(plan).contains("winner=nestedLoop(fullValue)", "mode=normal", "nativePhysicalCells")
+					.containsPattern("terminalCountBatchesActual=32(?![0-9])");
+			// A subject contributes 1..8 matches, twice for every fifth subject across contexts.
+			// Slicing starts within a duplicate run and spans the next subject and a batch boundary.
+			assertThat(check(joined(connection, "LIMIT 257 OFFSET 1"), 257))
+					.containsPattern("terminalCountBatchesActual=2(?![0-9])");
+			int total = 0;
+			for (int i = 0; i < 8192; i++) {
+				total += (1 + i % 8) * (i % 5 == 0 ? 2 : 1);
+			}
+			for (int remaining : new int[] { 4, 1, 0 }) {
+				assertThat(check(joined(connection, "LIMIT 7 OFFSET " + (total - remaining)), remaining))
+						.containsPattern("terminalCountBatchesActual=" + (remaining == 0 ? 0 : 1) + "(?![0-9])");
+			}
+			// The unsliced aggregate already has a count kernel. Keep it ahead of the terminal reader.
+			assertThat(check(connection.prepareTupleQuery(
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:p> ?g ; <urn:q> ?v }"), total))
+							.contains("winner=structuralCount(")
+							.doesNotContain("terminalCountBatchesActual");
+			assertThat(check(connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { "
+					+ "{ SELECT ?s ?g WHERE { ?s <urn:p> ?g ; <urn:q> ?v FILTER(?s != ?g) } LIMIT 8000 OFFSET 10 } }"),
+					8000)).doesNotContain("terminalCountBatchesActual");
+			assertThat(check(connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { "
+					+ "VALUES ?s { <urn:s5> <urn:absent> } "
+					+ "{ SELECT ?s ?g WHERE { ?s <urn:p> ?g ; <urn:q> ?v } LIMIT 50000 } }"), 12))
+							.doesNotContain("terminalCountBatchesActual");
+			var bound = joined(connection, "LIMIT 8000 OFFSET 10");
+			bound.setBinding("s", connection.getValueFactory().createIRI("urn:absent"));
+			assertThat(check(bound, 0)).doesNotContain("terminalCountBatchesActual");
+		});
+	}
+
+	private static TupleQuery joined(SailRepositoryConnection connection, String slice) {
+		return connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { "
+				+ "{ SELECT ?s ?g WHERE { ?s <urn:p> ?g ; <urn:q> ?v } " + slice + " } }");
+	}
+
+	private static void withPatterns(File dir, boolean joined, Consumer<SailRepositoryConnection> checks) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,psoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setValueOverlayEnabled(false));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:p");
+			var q = vf.createIRI("urn:q");
+			var graph = vf.createIRI("urn:graph");
+			connection.begin();
+			for (int i = 0; i < 8192; i++) {
+				var s = vf.createIRI("urn:s" + i);
+				var group = vf.createIRI("urn:g" + i % 8);
+				connection.add(s, p, group);
+				if (joined) {
+					for (int j = 0; j <= i % 8; j++) {
+						connection.add(s, q, vf.createIRI("urn:v" + i + "-" + j));
+					}
+				}
+				if (i % 5 == 0) {
+					connection.add(s, p, group, graph);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			checks.accept(connection);
 		} finally {
 			repo.shutDown();
 		}
