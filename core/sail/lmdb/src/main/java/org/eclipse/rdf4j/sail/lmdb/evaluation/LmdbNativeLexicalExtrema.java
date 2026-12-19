@@ -30,7 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
  * type. For incoming strings, reuse winners learned by a completed reduction on the same key domain.
  */
 record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, AggregateSpec[] aggregates,
-		boolean bySubject, int iriSlot) {
+		boolean bySubject, int rootSlot) {
 
 	static final String PATH = "adjacencyLexicalExtrema";
 	private static final long WHOLE_DOMAIN = -1;
@@ -43,7 +43,7 @@ record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, 
 			return null;
 		}
 		if (extension != null || pattern.s.hasSlot() && aggregates[0].slot == pattern.s.slot) {
-			return prepareIri(pattern, extension, aggregates, row);
+			return prepareRoot(pattern, extension, aggregates, row);
 		}
 		var domain = LmdbNativeValueRunExtrema.fullDomain(arg, aggregates, row);
 		if (domain == null || domain.keys() <= LmdbNativeValueRunExtrema.SERIAL_LIMIT) {
@@ -57,7 +57,7 @@ record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, 
 		return new LmdbNativeLexicalExtrema(domain, row, aggregates, false, -1);
 	}
 
-	private static LmdbNativeLexicalExtrema prepareIri(PatternPlan pattern, ExtensionPlan extension,
+	private static LmdbNativeLexicalExtrema prepareRoot(PatternPlan pattern, ExtensionPlan extension,
 			AggregateSpec[] aggregates, RowState row) {
 		if (!LmdbNativeValueRunExtrema.unrestricted(pattern) || !pattern.s.hasSlot()
 				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
@@ -119,11 +119,14 @@ record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, 
 				if (!eligible(view)) {
 					return null;
 				}
-				if (iriSlot >= 0) {
-					return LmdbNativeValueRunExtrema.iriHeaders(view, row, bySubject);
+				if (bySubject) {
+					return LmdbNativeValueRunExtrema.iriHeaders(view, row, true);
 				}
+				// Whole-domain lexical winners certify plain strings. STR preserves their order.
+				// Without this proof only IRI order is safe for STR, never numeric or temporal order.
 				if (!view.readLexicalBounds(WHOLE_DOMAIN, ids)) {
-					return LmdbNativeValueRunExtrema.headers(view, row);
+					return rootSlot >= 0 ? LmdbNativeValueRunExtrema.iriHeaders(view, row, false)
+							: LmdbNativeValueRunExtrema.headers(view, row);
 				}
 				for (var aggregate : aggregates) {
 					if (ids[index(aggregate)] == 0) {
@@ -141,7 +144,7 @@ record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, 
 		for (var aggregate : aggregates) {
 			var value = row.source.lazyValue(ids[index(aggregate)],
 					bySubject ? ValuePosition.SUBJECT : ValuePosition.OBJECT);
-			result.addBinding(aggregate.name, iriSlot >= 0 && aggregate.slot != iriSlot
+			result.addBinding(aggregate.name, rootSlot >= 0 && aggregate.slot != rootSlot
 					? SimpleValueFactory.getInstance().createLiteral(value.stringValue())
 					: value);
 		}
@@ -149,7 +152,7 @@ record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, 
 	}
 
 	void learn(List<BindingSet> results) throws IOException {
-		if (iriSlot >= 0 || results.size() != 1) {
+		if (rootSlot >= 0 || results.size() != 1) {
 			return;
 		}
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(PROBE_BYTES)) {
