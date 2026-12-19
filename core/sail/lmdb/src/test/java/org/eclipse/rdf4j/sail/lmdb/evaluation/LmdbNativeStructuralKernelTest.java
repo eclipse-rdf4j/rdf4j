@@ -143,23 +143,42 @@ class LmdbNativeStructuralKernelTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void wordStarSkipsOnlyProvenUnitDegrees() {
-		// Clipped lanes 1..3 include a left-only root, a shared root and a right-only root.
 		for (boolean union : new boolean[] { false, true }) {
-			checkStarDegrees(union, true, 8, 11);
-			checkStarDegrees(union, false, 8, 8);
-			checkStarDegrees(union, true, -1, -1);
+			var expr = new Binary(Op.JOIN, new Binary(union ? Op.UNION : Op.JOIN, A, B), C);
+			for (int driver = union ? 2 : 0; driver < 3; driver++) {
+				var program = new LmdbNativeStructuralKernel(expr, 3, driver, false);
+				var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+				assertThat(compiled).isNotSameAs(program);
+				for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+					try {
+						checkStarDegrees(kernel, program, union, true, 8, 11);
+						checkStarDegrees(kernel, program, union, false, 8, 8);
+						checkStarDegrees(kernel, program, union, true, -1, -1);
+					} finally {
+						kernel.close();
+					}
+				}
+			}
 		}
 	}
 
-	private static void checkStarDegrees(boolean union, boolean nonempty, long keys, long quads) {
+	private static void checkStarDegrees(StructuralCountKernel kernel, LmdbNativeStructuralKernel program,
+			boolean union, boolean nonempty, long keys, long quads) {
+		// Clipped lanes 1..3 include a left-only root, a shared root and a right-only root.
 		for (boolean swap : new boolean[] { false, true }) {
 			try (var a = starWord(0b0110, true, 8, 8);
 					var b = starWord(0b1100, nonempty, keys, quads);
 					var c = starWord(0b1110, true, 8, 8)) {
 				var inputs = new StructuralCountCursor[] { swap ? b : a, swap ? a : b, c };
-				assertThat(StructuralCountCursor.countRootWords(inputs, 2, union))
-						.isEqualTo(BigInteger.valueOf(union ? 7 : 2));
+				var entries = new StructuralCountCursor.CountEntries();
+				inputs[0].countEntries = entries;
+				assertThat(kernel.count(inputs, program::wide)).isEqualTo(BigInteger.valueOf(union ? 7 : 2));
+				assertThat(entries.rootWordRows).isEqualTo(union ? 3 : 1);
+				assertThat(entries.generated).isEqualTo(kernel == program ? 0 : 1);
+				assertThat(entries.interpreted).isEqualTo(kernel == program ? 1 : 0);
 			}
 		}
 	}
