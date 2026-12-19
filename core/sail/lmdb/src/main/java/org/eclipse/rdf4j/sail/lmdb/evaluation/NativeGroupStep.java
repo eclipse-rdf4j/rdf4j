@@ -1756,6 +1756,18 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		}
 		if (indexedCount != null) {
 			offerIndexedCount(row, metrics, arbiter, preparedCount, false);
+		} else if (replaySafe && !opaque && base.isEmpty() && groupSlots.length == 0 && havingCondition == null) {
+			var excluded = LmdbNativeExcludedSubjectCount.prepare(arg, aggregates, row);
+			if (excluded != null) {
+				String tag = LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT;
+				// Both serial producers must enumerate the predicate to apply the filter.
+				var quote = excluded.quote();
+				arbiter.offer(tag,
+						() -> estimatedProposal(() -> structuralResult(excluded.execute(), row, metrics, tag),
+								tag, LmdbNativeWork.exact(2)).withProducerWork(quote, quote)
+										.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
+												LmdbNativeAttemptMetrics.PATH_NESTED_LOOP)));
+			}
 		}
 		for (NativeGroupStep.Alternative alternative : alternatives) {
 			if (base.isEmpty()) {
