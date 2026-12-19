@@ -27,6 +27,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
@@ -59,6 +60,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleBinding;
@@ -1577,6 +1579,7 @@ public class LmdbNativeLazyProjectedResultTest {
 		private WriterBindingSet view;
 		private int pending;
 		private int expectedAhead = -1;
+		private WriterBindingSet.BatchSource batches;
 		private NativeProjectedBindingSet.PackedResults.Dictionary dictionary;
 
 		PackedWriterResult(NativeRowsIteration producer) {
@@ -1587,6 +1590,9 @@ public class LmdbNativeLazyProjectedResultTest {
 		@Override
 		public void enableWriterRows(WriterBindingSet view) {
 			this.view = view;
+			if (batches != null) {
+				view.enableBatch(batches);
+			}
 		}
 
 		@Override
@@ -1596,6 +1602,9 @@ public class LmdbNativeLazyProjectedResultTest {
 
 		@Override
 		public boolean hasNext() {
+			if (pending == 0 && packed.deferredFailure() != null) {
+				throw packed.deferredFailure();
+			}
 			return pending > 0 || producer.hasNext();
 		}
 
@@ -1690,6 +1699,38 @@ public class LmdbNativeLazyProjectedResultTest {
 	}
 
 	@Test
+	void disconnectedWriterClosesBeforePullingAnotherDetachedHead() {
+		long[] rows = new long[2 * 64];
+		for (int i = 0; i < rows.length; i++) {
+			rows[i] = 130L + 128L * i;
+		}
+		var result = spy(new PackedWriterResult(packedProducer(new DetachedStubSource(), rows)));
+		// The head fits in the TSV buffer. The first 31-row tail must reach the stream before another pull.
+		String prefix = "urn:" + "x".repeat(2048);
+		result.dictionary = (owner, page, start, length) -> page.captureTerms(start, length,
+				id -> new Utf8BindingSet.Term(Value.Type.IRI, (prefix + id).getBytes(StandardCharsets.UTF_8)));
+		var drained = new AtomicInteger();
+		result.batches = (batch, maximum) -> {
+			int count = result.packed.drain(result.view, batch, maximum);
+			result.pending -= count;
+			drained.addAndGet(count);
+		};
+		var failure = new IOException("client disconnected during detached batch");
+		var output = new OutputStream() {
+			@Override
+			public void write(int value) throws IOException {
+				assertThat(drained.get()).isEqualTo(31);
+				throw failure;
+			}
+		};
+		assertThatThrownBy(() -> QueryResults.report(result, new SPARQLResultsTSVWriter(output)))
+				.isInstanceOf(TupleQueryResultHandlerException.class)
+				.hasRootCause(failure);
+		verify(result).next();
+		verify(result).close();
+	}
+
+	@Test
 	void wholeDetachedTailsTransferWithoutCopyingOrBorrowingTheHead() {
 		long[] rows = new long[2 * 96];
 		for (int i = 0; i < 96; i++) {
@@ -1733,6 +1774,16 @@ public class LmdbNativeLazyProjectedResultTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void detachedTailStopsBeforeAPartiallyResolvedRow(boolean fail) {
+		checkDetachedPrefix(fail, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void wholeTailMovesBeforeAPartiallyResolvedRow(boolean fail) {
+		checkDetachedPrefix(fail, true);
+	}
+
+	private void checkDetachedPrefix(boolean fail, boolean whole) {
 		var source = new DetachedStubSource();
 		// The packed page stores leaf before s. The fifth tail row resolves s before leaf declines or fails.
 		long[] rows = { 130, 258, 130, 258, 130, 258, 130, 258, -1, 258, 514, 386, 642, 770 };
@@ -1758,22 +1809,36 @@ public class LmdbNativeLazyProjectedResultTest {
 			result.view.enableBatch((batch, maximum) -> result.pending -= packed.drain(result.view, batch, maximum));
 			assertThat(cursor.next()).isSameAs(result.view);
 			assertThat(reads).containsExactly(258L, 130L, 258L, 130L, 386L, 514L);
-			var tail = new WriterBindingSet.Batch();
-			assertThat(WriterBindingSet.pullBatch(cursor, tail, 2)).isEqualTo(2);
+			var tail = spy(new WriterBindingSet.Batch());
+			int requested = whole ? 4 : 2;
+			assertThat(WriterBindingSet.pullBatch(cursor, tail, requested)).isEqualTo(requested);
 			assertThat(tail.term(0, 0).toValue().stringValue()).isEqualTo("term 258");
 			assertThat(tail.term(0, 1).toValue().stringValue()).isEqualTo("term 130");
 			assertThat(tail.term(1, 0)).isSameAs(tail.term(0, 0));
 			assertThat(tail.term(1, 1)).isSameAs(tail.term(0, 1));
-			var repeated = ((Utf8BindingSet) cursor.next()).utf8Terms();
-			assertThat(repeated[0]).isSameAs(tail.term(0, 0));
-			assertThat(repeated[1]).isSameAs(tail.term(0, 1));
-			assertThat(WriterBindingSet.pullBatch(cursor, tail, 4)).isOne();
-			assertThat(tail.bindingCount(0)).isOne();
-			assertThat(tail.term(0, 0)).isSameAs(repeated[0]);
-			assertThat(tail.term(0, 1)).isNull();
+			var subject = tail.term(0, 0);
+			if (whole) {
+				verify(tail).tryTakeAll(any());
+				verify(tail, never()).copyFrom(any(), anyInt(), anyInt());
+				assertThat(tail.term(2, 0)).isSameAs(subject);
+				assertThat(tail.term(2, 1)).isSameAs(tail.term(0, 1));
+			} else {
+				verify(tail, never()).tryTakeAll(any());
+				verify(tail).copyFrom(any(), anyInt(), anyInt());
+				var repeated = ((Utf8BindingSet) cursor.next()).utf8Terms();
+				assertThat(repeated[0]).isSameAs(subject);
+				assertThat(repeated[1]).isSameAs(tail.term(0, 1));
+				assertThat(WriterBindingSet.pullBatch(cursor, tail, 4)).isOne();
+			}
+			int last = tail.size() - 1;
+			assertThat(tail.bindingCount(last)).isOne();
+			assertThat(tail.term(last, 0)).isSameAs(subject);
+			assertThat(tail.term(last, 1)).isNull();
 			assertThat(packed.getAsInt()).isEqualTo(2);
 			assertThat(packed.deferredFailure()).isSameAs(fail ? failure : null);
-			if (!fail) {
+			if (fail) {
+				assertThatThrownBy(cursor::hasNext).isSameAs(failure);
+			} else {
 				assertThat(cursor.hasNext()).isTrue();
 				var resumed = packed.prepareCurrent(null, result.scratch);
 				assertThat(result.producer.next()).isSameAs(resumed);
