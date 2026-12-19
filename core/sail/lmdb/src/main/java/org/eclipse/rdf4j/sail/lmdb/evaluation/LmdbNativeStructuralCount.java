@@ -314,8 +314,13 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 	private BigInteger execute(RowState row, int workers, String route, StructuralCountKernel.GroupConsumer groups)
 			throws IOException {
 		row.cancellation.check();
+		boolean observe = LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget);
 		// Include sibling transactions, probes, retained views, range boundaries and primitive batches.
 		long bytes = 65536L + leaves.size() * (4096L + StructuralCountCursor.WORKSPACE_BYTES);
+		if (observe) {
+			// At most sixteen ranges per worker. Include per-input copy summaries and rendered worker vectors.
+			bytes += 4096L + 16L * (96L + 96L * leaves.size());
+		}
 		for (var leaf : leaves) {
 			if (leaf.filter() != null) {
 				bytes += LmdbNativeStructuralFilter.WORKSPACE_BYTES;
@@ -334,19 +339,29 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					: ((LmdbNativeStructuralKernel) program).select((long) work, route);
 			try {
 				BigInteger result;
+				RangeWork[] ranges;
+				int granted = 1;
 				if (workers == 1) {
+					ranges = observe ? new RangeWork[1] : null;
 					result = scan(row, row.source, row.source.newProbe(row.cursorCancellation()), kernel,
 							row.cancellation,
-							new long[] { 0L, -1L }, new AtomicInteger(), row.telemetryTarget, groups);
+							new long[] { 0L, -1L }, new AtomicInteger(), row.telemetryTarget, groups, ranges, 0);
 				} else {
 					try (var tasks = LmdbNativeParallelPipelines.tryReserveTasks(true, workers)) {
 						if (tasks == null) {
 							return null;
 						}
-						int granted = tasks.grantedWorkers();
+						granted = tasks.grantedWorkers();
 						long[] cuts = cuts(row, granted);
-						result = cuts == null ? null : parallel(row, kernel, cuts, granted, groups);
+						if (cuts == null) {
+							return null;
+						}
+						ranges = observe ? new RangeWork[cuts.length - 1] : null;
+						result = parallel(row, kernel, cuts, granted, groups, ranges);
 					}
+				}
+				if (result != null && ranges != null) {
+					RangeWork.publish(row.telemetryTarget, ranges, workers, granted, leaves.size());
 				}
 				if (result != null && row.runtimePlan != null) {
 					if (kernel != program) {
@@ -452,8 +467,74 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		}
 	}
 
+	// Each claim has exactly one writer. Read in cut order only after all workers have completed successfully.
+	private record RangeWork(int worker, StructuralCountCursor.PageCopies[] inputs) {
+		private static void publish(TupleExpr target, RangeWork[] ranges, int requested, int completed, int inputs) {
+			long[] claims = new long[completed];
+			long[] seeks = new long[completed];
+			long[] scans = new long[completed];
+			long[] neighbors = new long[completed];
+			long[] copied = new long[completed];
+			long[] batches = new long[completed];
+			long[] previous = new long[inputs];
+			long repeated = 0;
+			for (var range : ranges) {
+				claims[range.worker]++;
+				for (int input = 0; input < inputs; input++) {
+					var pages = range.inputs[input];
+					if (pages == null) {
+						continue;
+					}
+					seeks[range.worker] += pages.seekHeaders;
+					scans[range.worker] += pages.scanHeaders;
+					neighbors[range.worker] += pages.pageNeighbors;
+					if (pages.firstPage < 0) {
+						continue;
+					}
+					copied[range.worker] += pages.copiedRows;
+					batches[range.worker] += pages.batchRows;
+					// Ordinals are local to a leaf and snapshot. Compare only actual count copies across cuts.
+					if (previous[input] == pages.firstPage + 1) {
+						repeated++;
+					}
+					previous[input] = pages.lastPage + 1;
+				}
+			}
+			int idle = 0;
+			for (long count : claims) {
+				if (count == 0) {
+					idle++;
+				}
+			}
+			LmdbNativeExplain.setRuntimeMetric(target, "structuralCountRequestedWorkersActual", requested);
+			LmdbNativeExplain.setRuntimeMetric(target, "structuralCountCompletedWorkersActual", completed);
+			LmdbNativeExplain.setRuntimeMetric(target, "structuralCountIdleWorkersActual", idle);
+			LmdbNativeExplain.setRuntimeMetric(target, "structuralCountRepeatedBoundaryPagesActual", repeated);
+			publishWorkers(target, "structuralCountRanges", claims);
+			publishWorkers(target, "structuralCountSeekHeaders", seeks);
+			publishWorkers(target, "structuralCountScanHeaders", scans);
+			publishWorkers(target, "structuralCountPageNeighbors", neighbors);
+			publishWorkers(target, "structuralCountCopiedRows", copied);
+			publishWorkers(target, "structuralCountBatchRows", batches);
+		}
+
+		private static void publishWorkers(TupleExpr target, String name, long[] values) {
+			long total = 0;
+			StringBuilder rendered = new StringBuilder();
+			for (int worker = 0; worker < values.length; worker++) {
+				if (worker != 0) {
+					rendered.append(',');
+				}
+				rendered.append(worker).append(':').append(values[worker]);
+				total += values[worker];
+			}
+			LmdbNativeExplain.setRuntimeMetric(target, name + "Actual", total);
+			LmdbNativeExplain.setRuntimeMetric(target, name + "PerWorkerActual", rendered.toString());
+		}
+	}
+
 	private BigInteger parallel(RowState row, JaninoKernel kernel, long[] cuts, int workers,
-			StructuralCountKernel.GroupConsumer groups)
+			StructuralCountKernel.GroupConsumer groups, RangeWork[] ranges)
 			throws IOException {
 		var stop = new NativeCancellationToken(row.cancellation);
 		var owner = NativeLmdbQuerySource.captureCursorCancellation(stop);
@@ -477,13 +558,14 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				}
 			}
 			for (var source : sources) {
+				int worker = futures.size();
 				var context = NativeExecutionContext.captureWorkerContext();
 				var page = ready == null ? null : new GroupPage(ready, stop);
 				futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
 					try (var scope = context.activate();
 							var inherited = LmdbNativeProbeDeadline.inherit(deadline)) {
 						var result = scan(row, source, source.newProbe(owner.forWorker()), kernel, stop, cuts, next,
-								row.telemetryTarget, page);
+								row.telemetryTarget, page, ranges, worker);
 						if (page != null) {
 							page.flush();
 							ready.add(page);
@@ -666,7 +748,8 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 
 	private BigInteger scan(RowState owner, NativeLmdbQuerySource source, NativeProbe probe, JaninoKernel kernel,
 			NativeCancellationToken cancellation,
-			long[] cuts, AtomicInteger next, TupleExpr target, StructuralCountKernel.GroupConsumer groups)
+			long[] cuts, AtomicInteger next, TupleExpr target, StructuralCountKernel.GroupConsumer groups,
+			RangeWork[] ranges, int worker)
 			throws IOException {
 		var views = new NativeAdjacency[leaves.size()];
 		var cursors = new StructuralCountCursor[views.length];
@@ -729,6 +812,15 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 							filter == null ? -1 : filter.acceptedKinds(), signal);
 					if (cursors[i] == null) {
 						return null;
+					}
+				}
+				if (ranges != null) {
+					var inputs = new StructuralCountCursor.PageCopies[cursors.length];
+					ranges[range] = new RangeWork(worker, inputs);
+					for (int i = 0; i < cursors.length; i++) {
+						if (cursors[i] != null) {
+							inputs[i] = cursors[i].observePageCopies();
+						}
 					}
 				}
 				if (leaves.get(partition).graph() != null) {
