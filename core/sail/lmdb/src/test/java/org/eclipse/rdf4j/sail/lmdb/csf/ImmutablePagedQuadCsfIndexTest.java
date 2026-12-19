@@ -1582,6 +1582,92 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void mixedFoldSharesBlocksAndAccountsOnlyForEditedAddresses() {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		try (var original = CsfFragmentTestSupport.buildFragments(260, List.of(builder -> {
+			for (int i = 0; i < 135_000; i++) {
+				for (int type = 1; type <= 3; type += 2) {
+					builder.beginRow(0, 0, id(type, i));
+					builder.pair(id(1, 500), 0);
+					builder.endRow();
+				}
+			}
+		}), budget)) {
+			var prior = original.rootDomain(0, 0);
+			assertThat(prior.mixedResources()).isTrue();
+			long pinned = CsfAdaptiveMemory.claimedBytes();
+			var change = new Updates(new int[] { 0, 0, 0 },
+					new long[] { id(3, 2047), id(1, 2048), id(3, 140_000) }, new boolean[] { true, true, false },
+					new long[][] { {}, {}, { id(1, 900) } }, new long[][] { {}, {}, { 0 } });
+			try (var edited = original.rewrite(260, change, budget).index()) {
+				var domain = edited.rootDomain(0, 0);
+				assertThat(domain).isNotNull();
+				assertThat(CsfAdaptiveMemory.claimedBytes() - pinned).isLessThan(3072L);
+				assertThat(domain.blockAt(2)).isSameAs(prior.blockAt(2));
+				assertThat(domain.lowerBound(id(3, 2047) + 1, 269_999)).isEqualTo(4095);
+				assertThat(domain.lowerBound(id(1, 2048) + 1, 269_999)).isEqualTo(4095);
+				assertThat(domain.select(4095)).isEqualTo(id(3, 2048));
+				assertThat(domain.select(269_998)).isEqualTo(id(3, 140_000));
+				assertThat(domain.rank(id(1, 140_000))).isNegative();
+				assertThat(domain.rank(id(3, 140_000))).isEqualTo(269_998);
+				assertSinglePageRow(edited, edited.findLocalReference(0, 0, id(3, 140_000)), id(1, 900));
+				assertThat(prior.select(4095)).isEqualTo(id(3, 2047));
+			}
+			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(pinned);
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
+	void largeFoldTranslatesRanksAcrossReleasedGenerations() {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		ImmutablePagedQuadCsfIndex current = CsfFragmentTestSupport.buildFragments(260, List.of(builder -> {
+			for (int i = 1; i <= 270_000; i++) {
+				builder.beginRow(0, 0, id(1, 8192 + 2 * i));
+				builder.pair(id(1, 500), 0);
+				builder.endRow();
+			}
+		}), budget);
+		try {
+			long[] edits = { 1, 600_000, 8194, 106_497, 548_192, 360_001, 600_000, 1 };
+			int rows = 270_000;
+			for (long ordinal : edits) {
+				long key = id(1, ordinal);
+				var prior = current.rootDomain(0, 0);
+				boolean remove = prior.rank(key) >= 0;
+				var change = new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { remove },
+						new long[][] { remove ? new long[0] : new long[] { id(1, 500) } },
+						new long[][] { remove ? new long[0] : new long[] { 0 } });
+				var next = current.rewrite(260, change, budget).index();
+				current.close();
+				current = next;
+				rows += remove ? -1 : 1;
+				var domain = current.rootDomain(0, 0);
+				assertThat(domain).as("edit %s", ordinal).isNotNull();
+				assertThat(domain.rank(key) >= 0).isEqualTo(!remove);
+				long previous = 0;
+				for (int rank = 0; rank < rows; rank++) {
+					long selected = domain.select(rank);
+					if (selected <= previous || domain.rank(selected) != rank
+							|| domain.lowerBound(selected, rows) != rank
+							|| domain.lowerBound(selected + 1, rows) != rank + 1) {
+						throw new AssertionError("inconsistent rank " + rank + " after edit " + ordinal);
+					}
+					previous = selected;
+				}
+				assertSinglePageRow(current, current.findLocalReference(0, 0, previous), id(1, 500));
+			}
+		} finally {
+			current.close();
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
 	void largeFoldKeepsRankProofOnlyWhenEveryReplacedKeySurvives() {
 		long before = CsfAdaptiveMemory.claimedBytes();
 		var budget = new TrackingBudget();
@@ -1604,7 +1690,22 @@ class ImmutablePagedQuadCsfIndexTest {
 			assertThat(edited.rootDomain(0, 0)).isSameAs(original.rootDomain(0, 0));
 			assertSinglePageRow(edited, edited.findLocalReference(0, 0, key), value);
 			try (var swapped = edited.rewrite(260, swap, budget).index()) {
-				assertThat(swapped.rootDomain(0, 0)).isNotSameAs(original.rootDomain(0, 0));
+				var domain = swapped.rootDomain(0, 0);
+				var prior = original.rootDomain(0, 0);
+				assertThat(domain).isNotNull().isNotSameAs(prior);
+				assertThat(domain.blockAt(0)).isSameAs(prior.blockAt(0));
+				assertThat(domain.blockAt(34)).isNotSameAs(prior.blockAt(34));
+				assertThat(domain.blockAt(120)).isSameAs(prior.blockAt(120));
+				assertThat(domain.select(69_999)).isEqualTo(replacement);
+				assertThat(domain.lowerBound(key, 270_000)).isEqualTo(69_999);
+				assertThat(domain.rank(key)).isNegative();
+				assertThat(prior.rank(key)).isEqualTo(69_999);
+				var undo = new Updates(new int[] { 0, 0 }, new long[] { key, replacement },
+						new boolean[] { false, true }, new long[][] { { value }, {} }, new long[][] { { 0 }, {} });
+				try (var restored = swapped.rewrite(260, undo, budget).index()) {
+					assertThat(restored.rootDomain(0, 0)).isSameAs(prior);
+					assertSinglePageRow(restored, restored.findLocalReference(0, 0, key), value);
+				}
 				assertThat(swapped.findLocalReference(0, 0, key)).isZero();
 				assertSinglePageRow(swapped, swapped.findLocalReference(0, 0, replacement), value);
 				assertThat(edited.findLocalReference(0, 0, replacement)).isZero();

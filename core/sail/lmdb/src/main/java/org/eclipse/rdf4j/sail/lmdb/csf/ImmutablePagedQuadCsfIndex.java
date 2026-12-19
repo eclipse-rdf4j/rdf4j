@@ -295,7 +295,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			boolean admitted = false;
 			for (int partition = 0; partition < routes.length; partition++) {
-				var route = partitionRoute(interner, partition, previous, candidate, minDensity, mixedResources);
+				var route = partitionRoute(interner, partition, previous, candidate, minDensity, mixedResources, null,
+						0, 0);
 				routes[partition] = route;
 				admitted |= route != null;
 			}
@@ -313,7 +314,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	}
 
 	private CsfRootDomain.Route partitionRoute(CsfDomainInterner interner, int partition,
-			ImmutablePagedQuadCsfIndex previous, CsfShardDirectory candidate, int minDensity, boolean mixedResources) {
+			ImmutablePagedQuadCsfIndex previous, CsfShardDirectory candidate, int minDensity, boolean mixedResources,
+			RowUpdateSource updates, int from, int to) {
 		long rows = partitionRows(partition);
 		if (rows < 128 || rows > Integer.MAX_VALUE - 64) {
 			return null;
@@ -342,14 +344,18 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return retained;
 		}
 		int pages = (end == shardCount() ? pageCount : firstPage(end)) - firstPage(start);
-		// Never rescan a large changed partition on a directory splice.
-		if (shards == null && pages > 256) {
-			return null;
-		}
-		int groups = ((int) rows + 63) >>> 6;
 		var prior = previous == null || partition >= previous.predicateCount * PLANE_COUNT
 				? null
 				: previous.routeFor(partition);
+		// On large directory splices only the changed logical blocks may be visited.
+		if (shards == null && pages > 256) {
+			if (prior == null || updates == null
+					|| prior.domain.mixedResources() && (!mixedResources || span * 2 > maxSlots)) {
+				return null;
+			}
+			return prior.domain.edit(updates, from, to, (int) previous.partitionRows(partition), (int) rows);
+		}
+		int groups = ((int) rows + 63) >>> 6;
 		long base = first & ~0x7ff80L;
 		var route = (last & 127) == tag
 				? tryRoute(interner, prior, partition, base, last, groups, pages)
@@ -1342,7 +1348,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				var route = prior != null && (!prior.domain.mixedResources() || mixed)
 						&& preservesMembership(prior.domain, updates, from, first)
 								? CsfRootDomain.Route.tryDirectory(prior.domain)
-								: reader.partitionRoute(interner, partition, this, null, minDensity, mixed);
+								: reader.partitionRoute(interner, partition, this, null, minDensity, mixed, updates,
+										from, first);
 				if (route != null) {
 					created.add(route);
 					candidate = candidate.withRoute(candidate.start(partition), route);

@@ -35,6 +35,275 @@ final class CsfRootDomain {
 	private final int hash;
 	private int owners;
 
+	// The immutable base owns the original blocks. A compressed binary trie stores only changed
+	// absolute block addresses, with one branch per distinguishing bit. A new fold path-copies
+	// those branches and never references a previous fold's locator or edit directory.
+	private final CsfRootDomain original;
+	private final Change changes;
+
+	private CsfRootDomain(CsfRootDomain original, Change changes) {
+		this.original = original;
+		this.changes = changes;
+		base = original.base;
+		wordCount = original.wordCount;
+		wordsPerRow = 0;
+		selectRanges = null;
+		words = null;
+		blocks = null;
+		ranks = null;
+		hash = 31 * original.hash + System.identityHashCode(changes);
+	}
+
+	private static final class Change {
+		private static final long BYTES = 64;
+		final long first;
+		final int before;
+		final int delta;
+		final Change left;
+		final Change right;
+		final Block block;
+		private int owners;
+
+		Change(long first, int before, int delta, Block block) {
+			this.first = first;
+			this.before = before;
+			this.delta = delta;
+			this.block = block;
+			left = right = null;
+		}
+
+		Change(Change left, Change right) {
+			this.left = left;
+			this.right = right;
+			first = left.first;
+			before = left.before;
+			delta = left.delta + right.delta;
+			block = null;
+		}
+
+		private long split() {
+			return block == null ? Long.highestOneBit(first ^ right.first) : 0;
+		}
+
+		static Change replace(Change node, long key, Change value) {
+			if (node == null) {
+				return value;
+			}
+			long split = node.split();
+			if (Long.highestOneBit(node.first ^ key) > split) {
+				if (value == null) {
+					return node;
+				}
+				return key < node.first ? new Change(value, node) : new Change(node, value);
+			}
+			if (split == 0) {
+				return value;
+			}
+			if ((key & split) == 0) {
+				var child = replace(node.left, key, value);
+				return child == null ? node.right : new Change(child, node.right);
+			}
+			var child = replace(node.right, key, value);
+			return child == null ? node.left : new Change(node.left, child);
+		}
+
+		// Existing nodes are pinned by the source route throughout construction.
+		synchronized long newBytes() {
+			if (owners != 0) {
+				return 0;
+			}
+			return BYTES + (block == null ? left.newBytes() + right.newBytes() : block.retainedBytes());
+		}
+
+		synchronized void retain() {
+			if (owners++ == 0 && block == null) {
+				left.retain();
+				right.retain();
+			}
+		}
+
+		synchronized void release() {
+			if (--owners == 0) {
+				if (block == null) {
+					left.release();
+					right.release();
+				}
+				CsfAdaptiveMemory.releaseClaim(BYTES + (block == null ? 0 : block.retainedBytes()));
+			}
+		}
+	}
+
+	private int blockShift() {
+		return mixedResources() ? 18 : 19;
+	}
+
+	private Block atAddress(long address) {
+		var node = changes;
+		if (node != null) {
+			while (node.block == null) {
+				node = address < node.right.first ? node.left : node.right;
+			}
+			if (node.first == address) {
+				return node.block;
+			}
+			return original.atAddress(address);
+		}
+		long index = (address - (base & ~127L)) >>> blockShift();
+		return index < blocks.length ? blocks[(int) index] : null;
+	}
+
+	private static final long EDIT_BYTES = 96L;
+
+	Route edit(ImmutablePagedQuadCsfIndex.RowUpdateSource updates, int from, int to, int priorRows, int rows) {
+		var source = original == null ? this : original;
+		if (source.blocks == null) {
+			return null;
+		}
+		// At most 45 address bits distinguish blocks. Reserve a replacement and a full
+		// path per touched block before allocating, then charge only newly retained nodes.
+		long mask = (1L << blockShift()) - 1;
+		long touched = 1;
+		long previous = updates.rowAt(from) & ~mask;
+		for (int i = from; i < to; i++) {
+			long key = updates.rowAt(i);
+			if (key < 0 || offset(base, key) < 0) {
+				return null;
+			}
+			long address = key & ~mask;
+			if (address != previous) {
+				touched++;
+				previous = address;
+			}
+		}
+		long claim = CsfAdaptiveMemory.tryClaim(EDIT_BYTES + Route.REGULAR_BYTES + 528L
+				+ touched * (Block.bytes(BLOCK_WORDS) + 46 * Change.BYTES));
+		if (claim == 0) {
+			return null;
+		}
+		try {
+			int sourceRows = priorRows - (changes == null ? 0 : changes.delta);
+			var root = editBlocks(source, updates, from, to, sourceRows, mask);
+			if (sourceRows + (root == null ? 0 : root.delta) != rows) {
+				return null;
+			}
+			if (root == null) {
+				var route = new Route(source, -1, true);
+				claim -= Route.REGULAR_BYTES;
+				return route;
+			}
+			long retained = EDIT_BYTES + root.newBytes() + Route.REGULAR_BYTES;
+			var route = new Route(new CsfRootDomain(source, root), -1);
+			claim -= retained;
+			return route;
+		} finally {
+			CsfAdaptiveMemory.releaseClaim(claim);
+		}
+	}
+
+	private Change editBlocks(CsfRootDomain source, ImmutablePagedQuadCsfIndex.RowUpdateSource updates,
+			int from, int to, int sourceRows, long mask) {
+		var root = changes;
+		long[] bits = new long[BLOCK_WORDS];
+		while (from < to) {
+			long address = updates.rowAt(from) & ~mask;
+			var current = atAddress(address);
+			for (int i = 0; i < BLOCK_WORDS; i++) {
+				bits[i] = current != null && i < current.prefix.length ? current.word(i) : 0;
+			}
+			long first = address | (base & 127);
+			do {
+				long slot = offset(first, updates.rowAt(from));
+				int word = (int) (slot >>> 6);
+				long bit = 1L << (slot & 63);
+				if (updates.tombstoneAt(from)) {
+					bits[word] &= ~bit;
+				} else {
+					bits[word] |= bit;
+				}
+				from++;
+			} while (from < to && (updates.rowAt(from) & ~mask) == address);
+
+			var initial = source.atAddress(address);
+			Change replacement = null;
+			for (int i = 0; i < BLOCK_WORDS; i++) {
+				if (bits[i] != (initial != null && i < initial.prefix.length ? initial.word(i) : 0)) {
+					var block = Block.full(bits, 0, BLOCK_WORDS) ? new Block(first)
+							: new Block(first, bits, 0, BLOCK_WORDS);
+					replacement = new Change(address, (int) source.lowerBound(address, sourceRows),
+							block.count - (initial == null ? 0 : initial.count), block);
+					break;
+				}
+			}
+			root = Change.replace(root, address, replacement);
+		}
+		return root;
+	}
+
+	private long editedRank(long key, long rows, boolean exact) {
+		if (key < 0) {
+			return exact ? -1 : rows;
+		}
+		long address = key & (-1L << blockShift());
+		var node = changes;
+		int delta = 0;
+		while (node.block == null) {
+			if (address < node.right.first) {
+				node = node.left;
+			} else {
+				delta += node.left.delta;
+				node = node.right;
+			}
+		}
+		if (address != node.first) {
+			if (address > node.first) {
+				delta += node.delta;
+			}
+			long rank = exact ? original.rank(key) : original.lowerBound(key, rows - changes.delta);
+			return rank < 0 ? -1 : rank + delta;
+		}
+		long slot = exact ? offset(node.block.first, key) : lowerSlot(node.block.first, key);
+		if (slot < 0) {
+			return -1;
+		}
+		int start = node.before + delta;
+		int word = (int) (slot >>> 6);
+		if (word == BLOCK_WORDS) {
+			return start + node.block.count;
+		}
+		long bits = node.block.word(word);
+		long bit = 1L << (slot & 63);
+		return exact && (bits & bit) == 0 ? -1
+				: start + (node.block.prefix[word] & 4095) + Long.bitCount(bits & (bit - 1));
+	}
+
+	private long editedSelect(int rank) {
+		var node = changes;
+		while (node.block == null) {
+			if (rank < node.right.before + node.left.delta) {
+				node = node.left;
+			} else {
+				rank -= node.left.delta;
+				node = node.right;
+			}
+		}
+		int local = rank - node.before;
+		if (local < 0 || local >= node.block.count) {
+			return original.select(local < 0 ? rank : rank - node.delta);
+		}
+		int low = 0;
+		int high = BLOCK_WORDS;
+		while (low + 1 < high) {
+			int mid = (low + high) >>> 1;
+			if ((node.block.prefix[mid] & 4095) <= local) {
+				low = mid;
+			} else {
+				high = mid;
+			}
+		}
+		int bit = selectBit(node.block.word(low), local - (node.block.prefix[low] & 4095));
+		return keyAtSlot(node.block.first, low * 64L + bit);
+	}
+
 	boolean mixedResources() {
 		return (base & 127) == 0;
 	}
@@ -55,7 +324,11 @@ final class CsfRootDomain {
 
 	// Construction reserves the unshared cost. Return duplicate charges at the level that shares them.
 	private synchronized void acquire() {
-		if (owners++ != 0) {
+		if (changes != null) {
+			owners++;
+			original.retain();
+			changes.retain();
+		} else if (owners++ != 0) {
 			CsfAdaptiveMemory.releaseClaim(membershipBytes(wordCount));
 		} else if (blocks != null) {
 			long retained = retainedDirectoryBytes();
@@ -79,6 +352,12 @@ final class CsfRootDomain {
 
 	private synchronized void release() {
 		if (--owners == 0) {
+			if (changes != null) {
+				changes.release();
+				original.release();
+				CsfAdaptiveMemory.releaseClaim(EDIT_BYTES);
+				return;
+			}
 			CsfAdaptiveMemory.releaseClaim(retainedDirectoryBytes());
 			if (blocks != null) {
 				for (var block : blocks) {
@@ -101,6 +380,8 @@ final class CsfRootDomain {
 
 	CsfRootDomain(long base, long[] bits, CsfDomainInterner interner, CsfRootDomain previous) {
 		this.base = base;
+		original = null;
+		changes = null;
 		wordCount = bits.length;
 		hash = 31 * Long.hashCode(base) + Arrays.hashCode(bits);
 		int rank = 0;
@@ -250,7 +531,7 @@ final class CsfRootDomain {
 	}
 
 	Block blockAt(int index) {
-		return blocks[index];
+		return changes == null ? blocks[index] : atAddress((base & ~127L) + ((long) index << blockShift()));
 	}
 
 	static final class Block {
@@ -369,14 +650,10 @@ final class CsfRootDomain {
 
 	/** Counts stored keys strictly below an arbitrary unsigned probe, including gaps between resource tags. */
 	long lowerBound(long key, long rows) {
-		long ordinal = (key >>> 7) - (base >>> 7);
-		if (ordinal < 0) {
-			return 0;
+		if (changes != null) {
+			return editedRank(key, rows, false);
 		}
-		int tag = (int) key & 127;
-		long position = mixedResources()
-				? (ordinal << 1) + (tag > 2 ? 1 : 0) + (tag > 6 ? 1 : 0)
-				: ordinal + (tag > (base & 127) ? 1 : 0);
+		long position = lowerSlot(base, key);
 		if (position >= wordCount * 64L) {
 			return rows;
 		}
@@ -398,6 +675,17 @@ final class CsfRootDomain {
 		return ranks[index] + (block.prefix[local] & 4095) + Long.bitCount(block.word(local) & below);
 	}
 
+	private static long lowerSlot(long base, long key) {
+		long ordinal = (key >>> 7) - (base >>> 7);
+		if (ordinal < 0) {
+			return 0;
+		}
+		int tag = (int) key & 127;
+		return (base & 127) == 0
+				? (ordinal << 1) + (tag > 2 ? 1 : 0) + (tag > 6 ? 1 : 0)
+				: ordinal + (tag > (base & 127) ? 1 : 0);
+	}
+
 	private int beforeWord(int word) {
 		if (blocks == null) {
 			return ranks[word];
@@ -411,6 +699,9 @@ final class CsfRootDomain {
 
 	/** Inverse of rank for an ordinal checked against this partition's row count by the caller. */
 	long select(int rank) {
+		if (changes != null) {
+			return editedSelect(rank);
+		}
 		if (selectRanges == CONTIGUOUS) {
 			return keyAtSlot((long) ranks[0] + rank);
 		}
@@ -450,7 +741,11 @@ final class CsfRootDomain {
 	}
 
 	private long keyAtSlot(long position) {
-		return mixedResources() ? base + ((position >>> 1) << 7) + 2 + ((position & 1) << 2)
+		return keyAtSlot(base, position);
+	}
+
+	private static long keyAtSlot(long base, long position) {
+		return (base & 127) == 0 ? base + ((position >>> 1) << 7) + 2 + ((position & 1) << 2)
 				: base + (position << 7);
 	}
 
@@ -480,6 +775,9 @@ final class CsfRootDomain {
 	}
 
 	int rank(long key) {
+		if (changes != null) {
+			return (int) editedRank(key, 0, true);
+		}
 		long offset = offset(base, key);
 		if (offset < 0 || offset >= wordCount * 64L) {
 			return -1;
@@ -512,7 +810,8 @@ final class CsfRootDomain {
 
 	@Override
 	public boolean equals(Object other) {
-		return other instanceof CsfRootDomain domain && base == domain.base && Arrays.equals(words, domain.words)
+		return this == other || changes == null && other instanceof CsfRootDomain domain && domain.changes == null
+				&& base == domain.base && Arrays.equals(words, domain.words)
 				&& Arrays.equals(blocks, domain.blocks);
 	}
 
