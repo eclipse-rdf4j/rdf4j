@@ -406,6 +406,17 @@ class CompactCsfPageReader {
 		copyDegrees(address, flags, rowCount, fiberCount, quadCount, fromRow, length, target, targetOffset);
 	}
 
+	static int copyDegreePlanes(long header, int flags, int rows, long[] target) {
+		boolean fibers = hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR);
+		int flag = fibers ? CompactCsfPageFormat.FLAG_FIBER_PLANES : CompactCsfPageFormat.FLAG_QUAD_PLANES;
+		if (!hasFlag(flags, flag) || hasFlag(flags, CompactCsfPageFormat.FLAG_CONTINUATION)) {
+			return 0;
+		}
+		int section = fibers ? CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT
+				: CompactCsfPageFormat.ROW_QUAD_COUNTS_OFFSET_AT;
+		return CsfDegreeBlock.copyLowPlanes(header + CompactCsfPageFormat.vectorOffset(header, section), rows, target);
+	}
+
 	static void copyDegrees(long header, int flags, int rowCount, int fiberCount, int quadCount, int fromRow,
 			int length, long[] target, int targetOffset) {
 		if (length == 0) {

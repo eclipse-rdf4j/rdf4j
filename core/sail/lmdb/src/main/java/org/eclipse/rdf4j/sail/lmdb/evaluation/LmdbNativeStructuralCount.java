@@ -757,6 +757,8 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 							entries.interpreted);
 					LmdbNativeExplain.addObservedMetric(target, "structuralCountGeneratedEntriesActual",
 							entries.generated);
+					LmdbNativeExplain.addObservedMetric(target, "structuralCountDegreePlaneRowsActual",
+							entries.degreePlaneRows);
 					LmdbNativeExplain.addObservedMetric(target, cuts.length > 2
 							? "structuralCountClippedMixedTagReplaysActual"
 							: "structuralCountMixedTagReplaysActual", entries.mixedTagReplays);

@@ -1867,6 +1867,17 @@ public interface NativeLmdbQuerySource {
 			}
 
 			/**
+			 * Copies all ordered root IDs and complete physical quad degrees minus one in groups of 64 ranks. Each
+			 * group stores the low plane first, with rank zero in the least significant bit. Ignore tail padding.
+			 * Returns one or two planes per group, or zero to decline without advancing. A fragmented root must
+			 * decline. Both distinct arrays have room for at least rowCount() entries.
+			 */
+			@InternalUseOnly
+			default int copyRootDegreePlanes(long[] roots, long[] planes) {
+				return 0;
+			}
+
+			/**
 			 * Copies page-local root IDs and their exact physical quad counts. The row range and both target ranges are
 			 * validated before any payload is read. Implementations that can read root metadata in batches should
 			 * override this method; the default preserves compatibility for existing page providers.

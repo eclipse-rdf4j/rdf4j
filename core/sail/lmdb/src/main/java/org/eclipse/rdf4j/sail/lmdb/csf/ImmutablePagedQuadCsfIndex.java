@@ -6182,6 +6182,36 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return copyRow(rowIndex, fromQuad, length, neighbors, 0, contexts, 0);
 		}
 
+		/** Copy the complete low-width degree planes without binding or exposing the page payload. */
+		@InternalUseOnly
+		public int copyRootDegreePlanes(long[] roots, long[] planes) {
+			int rows = roots();
+			if (rows < Long.SIZE || roots == planes || roots.length < rows || planes.length < rows) {
+				return 0;
+			}
+			// A page can end with the first fragment of a root continued on the next page or shard.
+			if (localPage < current.pageCount() ? current.pageIsContinuation(localPage)
+					: shardIndex + 1 < shardEnd && owner.shardAt(shardIndex + 1).pageIsContinuation(0)) {
+				return 0;
+			}
+			long header = current.validatedPageAddress(page);
+			int width = copyDegreePlanes(header, current.summaryInt(page, 0), rows, planes);
+			if (width != 0) {
+				copyRootIds(header, rows, 0, rows, roots, 0);
+			}
+			return width;
+		}
+
+		private void copyRootIds(long header, int rows, int fromRow, int length, long[] rootTarget, int rootOffset) {
+			var domain = current.domainFor(header);
+			if (domain == null) {
+				long ids = header + CompactCsfPageFormat.vectorOffset(header, CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
+				PackedLongVector.nativeCopy(ids, rows, fromRow, length, rootTarget, rootOffset);
+			} else {
+				CsfPayloadLocator.copyKeys(domain, header, fromRow, length, rootTarget, rootOffset);
+			}
+		}
+
 		/** Copies page-local root IDs and exact physical quad counts in one bounded metadata batch. */
 		public int copyRootCounts(int fromRow, int length, long[] rootTarget, int rootOffset, long[] countTarget,
 				int countOffset) {
@@ -6195,13 +6225,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				throw new IllegalArgumentException("invalid root-count batch range");
 			}
 			long header = current.validatedPageAddress(page);
-			var domain = current.domainFor(header);
-			if (domain == null) {
-				long ids = header + CompactCsfPageFormat.vectorOffset(header, CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
-				PackedLongVector.nativeCopy(ids, rows, fromRow, length, rootTarget, rootOffset);
-			} else {
-				CsfPayloadLocator.copyKeys(domain, header, fromRow, length, rootTarget, rootOffset);
-			}
+			copyRootIds(header, rows, fromRow, length, rootTarget, rootOffset);
 			copyDegrees(header, current.summaryInt(page, 0), rows,
 					current.summaryInt(page, CompactCsfPageFormat.FIBER_COUNT_AT),
 					current.summaryInt(page, CompactCsfPageFormat.QUAD_COUNT_AT),
