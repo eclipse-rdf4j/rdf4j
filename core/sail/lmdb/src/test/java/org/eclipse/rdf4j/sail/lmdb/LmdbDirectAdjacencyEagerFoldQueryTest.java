@@ -128,8 +128,8 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 				writer.remove(a, RDF.TYPE, PERSON);
 				writer.add(z, RDF.TYPE, MACHINE);
 				writer.commit();
-				direct.awaitCompactionForTest();
-				var next = direct.publishedStateForTest().base();
+				long committedRevision = backing.getTripleStore().getDataRevision();
+				var next = awaitAutomaticFold(direct, committedRevision);
 				assertThat(next).isNotSameAs(old);
 				var work = direct.snapshotMetrics().foldWork;
 				assertThat(work.sharedPages()).isPositive();
@@ -199,18 +199,7 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 			writer.commit();
 			long committedRevision = backing.getTripleStore().getDataRevision();
 
-			// A barrier only: no requestFold, requestCompaction or rebuild is allowed after the tested commit.
-			// An asynchronous commit can return before the applier starts work, when compaction is still idle.
-			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS))
-					.as("revision %s must be applied before its automatic fold can settle", committedRevision)
-					.isTrue();
-			direct.awaitCompactionForTest();
-			LmdbAdjacencyPublishedState current = direct.publishedStateForTest();
-			assertThat(current.appliedRevision()).isEqualTo(committedRevision);
-			assertThat(current.base().baseRevision())
-					.as("a small committed delta must be folded automatically after publication")
-					.isEqualTo(committedRevision);
-			assertThat(current.overlays()).isNull();
+			awaitAutomaticFold(direct, committedRevision);
 			assertThat(direct.snapshotMetrics().baseFolds).isGreaterThan(foldsBefore);
 
 			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT);
@@ -234,6 +223,23 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 			assertThat(typeCounts(reader, false)).containsExactlyInAnyOrderEntriesOf(originalCounts);
 			reader.commit();
 		}
+	}
+
+	private static LmdbInMemoryAdjacencyIndex awaitAutomaticFold(LmdbDirectAdjacencyStore direct,
+			long committedRevision) {
+		// Observe automatic folding without requesting maintenance.
+		// An asynchronous commit can return before the applier starts work, when compaction is still idle.
+		assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS))
+				.as("revision %s must be applied before its automatic fold can settle", committedRevision)
+				.isTrue();
+		assertThat(direct.awaitApplierIdleForTest(60, TimeUnit.SECONDS)).isTrue();
+		LmdbAdjacencyPublishedState current = direct.publishedStateForTest();
+		assertThat(current.appliedRevision()).isEqualTo(committedRevision);
+		assertThat(current.base().baseRevision())
+				.as("a small committed delta must be folded automatically after publication")
+				.isEqualTo(committedRevision);
+		assertThat(current.overlays()).isNull();
+		return current.base();
 	}
 
 	private static Map<String, Long> typeCounts(RepositoryConnection connection, boolean forceAdjacency) {
