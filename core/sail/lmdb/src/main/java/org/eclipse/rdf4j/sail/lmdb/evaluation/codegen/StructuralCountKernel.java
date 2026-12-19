@@ -156,6 +156,9 @@ public interface StructuralCountKernel extends JaninoKernel {
 				if (mask == 0 && input.index < input.limit
 						&& Long.compareUnsigned(input.keys[input.index], through) <= 0) {
 					// Mixed tags. Leave this word for the exact scalar path.
+					if (inputs[0].countEntries != null) {
+						inputs[0].countEntries.mixedTagReplays++;
+					}
 					break words;
 				}
 				input.domainWord = mask;
