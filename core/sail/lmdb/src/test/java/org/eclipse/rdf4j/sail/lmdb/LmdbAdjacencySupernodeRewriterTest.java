@@ -13,11 +13,12 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.atMost;
-import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
@@ -257,12 +258,14 @@ class LmdbAdjacencySupernodeRewriterTest {
 			try (var owner = new LmdbAdjacencyDeltaArenaOwner(target, charge);
 					var next = LmdbAdjacencyArenaCatalog.composed(base, owner, rewrite.reusedSlices())) {
 				long updated = next.packHandle(1, rewrite.write(target, next));
-				long rank;
-				try (var codec = mockStatic(LmdbAdjacencyRunCodec.class, CALLS_REAL_METHODS)) {
-					rank = LmdbAdjacencyRunCodec.lowerBound(next, contexts, updated, 0, key, 0);
-					codec.verify(() -> LmdbAdjacencyRunCodec.neighborAt(any(LmdbAdjacencyRunCodec.RunCursor.class),
-							anyLong()), atMost(32));
-				}
+				// Each persistent probe resolves a source arena, including the context check on equality.
+				// Count those reads without instrumenting static codec methods used by allocation tests.
+				var registry = spy(next.sourceRegistry());
+				var catalog = spy(next);
+				doReturn(registry).when(catalog).sourceRegistry();
+				long rank = LmdbAdjacencyRunCodec.lowerBound(catalog, contexts, updated, 0, key, 0);
+				verify(registry, atLeastOnce()).arena(anyInt());
+				verify(registry, atMost(32)).arena(anyInt());
 				assertThat(rank).isEqualTo((key - 999) / 2);
 				assertThat(LmdbAdjacencyRunCodec.neighborAt(next, updated, rank)).isEqualTo(key);
 				assertThat(LmdbAdjacencyRunCodec.neighborAt(base, handle, rank)).isEqualTo(key + 1);
