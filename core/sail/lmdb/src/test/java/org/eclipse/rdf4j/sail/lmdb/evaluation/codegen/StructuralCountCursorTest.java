@@ -158,6 +158,26 @@ class StructuralCountCursorTest {
 	}
 
 	@Test
+	void copiedRowsExcludeFenceHeadersAndBatchRowsCombineContinuations() {
+		long[][] keys = { { 1, 2 }, { 2, 3 }, { 4, 5 } };
+		long[][] counts = { { 1, 1 }, { 2, 1 }, { 1, 1 } };
+		NativeAdjacency adjacency = mock(NativeAdjacency.class);
+		var cursorPages = pages(keys, counts, 0, 3);
+		when(adjacency.openPageCursor()).thenReturn(cursorPages);
+		try (var cursor = StructuralCountCursor.open(adjacency, 0, 4, false, null)) {
+			var copies = cursor.observePageCopies();
+			assertRows(cursor, 1, 1, 2, 3, 3, 1);
+			assertEquals(3, cursor.pagesVisited);
+			assertEquals(3, copies.scanHeaders);
+			assertEquals(0, copies.seekHeaders);
+			assertEquals(0, copies.firstPage);
+			assertEquals(1, copies.lastPage);
+			assertEquals(4, copies.copiedRows);
+			assertEquals(3, copies.batchRows);
+		}
+	}
+
+	@Test
 	void continuationsInvalidateBothPageTotals() {
 		long[][] keys = { { 1, 2 }, { 2, 3 } };
 		long[][] counts = { { 1, 1 }, { 1, 1 } };
@@ -256,7 +276,10 @@ class StructuralCountCursorTest {
 		NativeAdjacency adjacency = mock(NativeAdjacency.class);
 		when(adjacency.openPageCursor()).thenReturn(pages);
 		try (var cursor = StructuralCountCursor.open(adjacency, 0, -1, true, null)) {
+			var copies = cursor.observePageCopies();
 			assertRows(cursor, 5, 6);
+			assertEquals(3, copies.pageNeighbors);
+			verify(pages, times(3)).neighborAt(anyInt(), anyInt());
 		}
 		verify(pages, times(2)).rowAt(0);
 	}
