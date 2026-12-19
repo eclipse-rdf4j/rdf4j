@@ -410,12 +410,17 @@ public final class StructuralCountCursor implements AutoCloseable {
 	/** Shared entry for the interpreter and Janino. Only independent, unrestricted three-leaf stars qualify. */
 	public static BigInteger countRootWords(StructuralCountCursor[] inputs, int common, boolean union) {
 		var driver = inputs[common];
+		var inputA = inputs[(common + 1) % 3];
+		var inputB = inputs[(common + 2) % 3];
 		try (var root = driver.rootWords();
-				var a = root == null ? null : inputs[(common + 1) % 3].rootWords();
-				var b = a == null ? null : inputs[(common + 2) % 3].rootWords()) {
+				var a = root == null ? null : inputA.rootWords();
+				var b = a == null ? null : inputB.rootWords()) {
 			if (b == null) {
 				return null;
 			}
+			boolean unitRoot = driver.hasUnitDegrees();
+			boolean unitA = inputA.hasUnitDegrees();
+			boolean unitB = inputB.hasUnitDegrees();
 			long total = 0;
 			BigInteger high = BigInteger.ZERO;
 			boolean left = a.advance();
@@ -440,9 +445,9 @@ public final class StructuralCountCursor implements AutoCloseable {
 				while (mask != 0) {
 					long bit = Long.lowestOneBit(mask);
 					mask ^= bit;
-					long u = degree(a, x, bit);
-					long v = degree(b, y, bit);
-					long w = degree(root, z, bit);
+					long u = unitA ? Long.bitCount(x & bit) : degree(a, x, bit);
+					long v = unitB ? Long.bitCount(y & bit) : degree(b, y, bit);
+					long w = unitRoot ? 1L : degree(root, z, bit);
 					try {
 						long factor = union ? Math.addExact(u, v) : Math.multiplyExact(u, v);
 						total = Math.addExact(total, Math.multiplyExact(factor, w));
@@ -460,6 +465,15 @@ public final class StructuralCountCursor implements AutoCloseable {
 			}
 			return high.add(BigInteger.valueOf(total));
 		}
+	}
+
+	// Only after word admission. Equal complete plane totals prove unit degrees even for a clipped range.
+	private boolean hasUnitDegrees() {
+		if (!adjacency.keysImplyNonEmptyRuns()) {
+			return false;
+		}
+		long keys = adjacency.keyCount();
+		return keys > 0 && keys == adjacency.quadCount();
 	}
 
 	private static long degree(RootWordCursor cursor, long membership, long bit) {

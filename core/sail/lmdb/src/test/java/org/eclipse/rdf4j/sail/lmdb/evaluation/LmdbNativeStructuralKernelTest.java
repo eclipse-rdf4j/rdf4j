@@ -142,6 +142,66 @@ class LmdbNativeStructuralKernelTest {
 		}
 	}
 
+	@Test
+	void wordStarSkipsOnlyProvenUnitDegrees() {
+		// Clipped lanes 1..3 include a left-only root, a shared root and a right-only root.
+		for (boolean union : new boolean[] { false, true }) {
+			checkStarDegrees(union, true, 8, 11);
+			checkStarDegrees(union, false, 8, 8);
+			checkStarDegrees(union, true, -1, -1);
+		}
+	}
+
+	private static void checkStarDegrees(boolean union, boolean nonempty, long keys, long quads) {
+		for (boolean swap : new boolean[] { false, true }) {
+			try (var a = starWord(0b0110, true, 8, 8);
+					var b = starWord(0b1100, nonempty, keys, quads);
+					var c = starWord(0b1110, true, 8, 8)) {
+				var inputs = new StructuralCountCursor[] { swap ? b : a, swap ? a : b, c };
+				assertThat(StructuralCountCursor.countRootWords(inputs, 2, union))
+						.isEqualTo(BigInteger.valueOf(union ? 7 : 2));
+			}
+		}
+	}
+
+	@Test
+	void declinedStarDoesNotReadPlaneTotals() {
+		var adjacency = mock(NativeAdjacency.class);
+		var pages = mock(AdjacencyPageCursor.class);
+		when(adjacency.openPageCursor()).thenReturn(pages);
+		when(adjacency.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(adjacency.keyCount()).thenThrow(new AssertionError("declined star requested key count"));
+		when(adjacency.quadCount()).thenThrow(new AssertionError("declined star requested quad count"));
+		try (var a = starWord(0b0110, true, 8, 8);
+				var b = StructuralCountCursor.open(adjacency, raw(65), raw(68), false, null);
+				var c = starWord(0b1110, true, 8, 8)) {
+			assertThat(StructuralCountCursor.countRootWords(new StructuralCountCursor[] { a, b, c }, 2, true))
+					.isNull();
+		}
+	}
+
+	private static StructuralCountCursor starWord(long mask, boolean nonempty, long keys, long quads) {
+		var adjacency = mock(NativeAdjacency.class);
+		var pages = mock(AdjacencyPageCursor.class);
+		var word = mock(NativeAdjacency.RootWordCursor.class);
+		when(adjacency.openPageCursor()).thenReturn(pages);
+		when(adjacency.openRootWordCursor(raw(65), raw(68), null)).thenReturn(word);
+		when(adjacency.keysImplyNonEmptyRuns()).thenReturn(nonempty);
+		when(adjacency.keyCount()).thenReturn(keys);
+		when(adjacency.quadCount()).thenReturn(quads);
+		when(word.advance()).thenReturn(true, false);
+		when(word.wordIndex()).thenReturn(1L);
+		when(word.membership()).thenReturn(mask);
+		if (nonempty && keys > 0 && keys == quads) {
+			when(word.firstRank()).thenThrow(new AssertionError("unit input accessed rank"));
+		} else {
+			when(word.firstRank()).thenReturn(3L);
+			when(word.degree(3L)).thenReturn(2L);
+			when(word.degree(4L)).thenReturn(3L);
+		}
+		return StructuralCountCursor.open(adjacency, raw(65), raw(68), false, null);
+	}
+
 	private static long raw(int lane) {
 		return ((long) (lane / 2) << 7) | (lane % 2 == 0 ? 2 : 6);
 	}
