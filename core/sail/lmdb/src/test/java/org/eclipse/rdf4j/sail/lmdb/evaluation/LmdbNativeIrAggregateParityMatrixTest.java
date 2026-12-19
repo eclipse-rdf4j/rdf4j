@@ -255,7 +255,8 @@ class LmdbNativeIrAggregateParityMatrixTest {
 		String body = " WHERE { ?s ex:dictionaryCategory ?o }";
 		String prefix = "xsd:integer(STRSTARTS(STR(?o), 'renewable'))";
 		String suffix = "xsd:integer(STRENDS(STR(?o), '1'))";
-		List<String> queries = List.of("SELECT (SUM(" + prefix + ") AS ?saw)" + body,
+		String prefixSum = "SELECT (SUM(" + prefix + ") AS ?saw)" + body;
+		List<String> queries = List.of(prefixSum,
 				"SELECT (AVG(" + suffix + ") AS ?rate)" + body,
 				"SELECT (MIN(?o) AS ?lo) (MAX(?o) AS ?hi) (COUNT(*) AS ?total)" + body);
 		List<Executable> comparisons = new ArrayList<>();
@@ -279,7 +280,19 @@ class LmdbNativeIrAggregateParityMatrixTest {
 								.contains("nativeIrParallelWorkersStartedActual=2")
 								.contains("nativeExecutionPath=" + route + ",")
 								.contains("nativeIrParallelPartitionCountActual=9,");
-						assertThat(longMetric(plan, "nativeIrParallelRootsVisitedActual")).isEqualTo((long) roots);
+						long expectedVisits = roots;
+						if (query.equals(prefixSum)) {
+							// Two quads per root fit in full 1,024-root pages. The SUM consumes one weighted
+							// witness per mixed page, whereas AVG and extrema inspect each dictionary key.
+							long pages = roots / 1024L;
+							assertThat(longMetric(plan, "nativeIrParallelPagesVisitedActual")).isEqualTo(pages);
+							assertThat(longMetric(plan, "nativeIrParallelPagesSkippedActual")).isZero();
+							assertThat(longMetric(plan, "lexicalScanPagesActual")).isEqualTo(pages);
+							expectedVisits = pages;
+						}
+						assertThat(longMetric(plan, "nativeIrParallelRootsVisitedActual"))
+								.as("%s via %s", query, route)
+								.isEqualTo(expectedVisits);
 						assertThat(longMetric(plan, "nativeIrParallelNeighborValuesCopiedActual")).isZero();
 					}
 				});
