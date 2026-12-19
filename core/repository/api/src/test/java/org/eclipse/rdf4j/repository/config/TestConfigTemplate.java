@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
@@ -146,6 +147,25 @@ public class TestConfigTemplate {
 				Values.iri("http://rdf4j.org/config/sail/lmdb#directAdjacencyEnabled"), Values.literal(true)));
 		assertTrue(optInModel.contains(optInSailNode,
 				Values.iri("http://rdf4j.org/config/sail/lmdb#valueOverlayEnabled"), Values.literal(true)));
+	}
+
+	@Test
+	public final void templateValuesStayInsideTheirQuotedLiteral() throws Exception {
+		for (String quote : new String[] { "\"", "'", "\"\"\"", "'''" }) {
+			assertValueStaysInsideItsLiteral(quote,
+					quote + " ; <urn:ex:injected> \"yes\" ; <urn:ex:other> " + quote + "tail");
+			assertValueStaysInsideItsLiteral(quote, "ends with a backslash \\");
+			assertValueStaysInsideItsLiteral(quote, "'''mixed''' \"\"\"quotes\"\"\" and \\ backslash");
+		}
+	}
+
+	private static void assertValueStaysInsideItsLiteral(String quote, String value) throws IOException {
+		String template = "<urn:ex:config> <urn:ex:field> " + quote + "{%field%}" + quote + " .";
+		String rendered = new ConfigTemplate(template).render(Map.of("field", value));
+		Model model = Rio.parse(new StringReader(rendered), "", RDFFormat.TURTLE);
+
+		assertEquals(1, model.size(), "rendered configuration: " + rendered);
+		assertEquals(value, model.iterator().next().getObject().stringValue());
 	}
 
 }
