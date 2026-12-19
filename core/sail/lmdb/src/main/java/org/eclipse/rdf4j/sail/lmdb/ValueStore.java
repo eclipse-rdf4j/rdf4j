@@ -1272,6 +1272,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	/** Raw loads cannot certify owner counts until the stream is complete. */
 	private boolean deferCountProof;
 	private boolean freeIdsAvailable;
+	// Only an explicit native writer can reuse a failed family seek across allocations.
+	private int writerEmptyFreeFamilies;
 
 	private ValueStoreHashFile hashFile;
 	private final Map<Long, Integer> pendingHashUpdates = new HashMap<>();
@@ -4903,7 +4905,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			freshValueSessionSpoiled = true;
 		}
 		int idType = valueIdType(valueType);
-		if (freeIdsAvailable && isValueReclamationEnabled()) {
+		if (freeIdsAvailable && (writerEmptyFreeFamilies & (1 << idType)) == 0 && isValueReclamationEnabled()) {
 			// next id from store
 			Long reusedId = withAllocationWriter(activeWriter, (stack, txn) -> {
 				long cursor = 0;
@@ -4955,6 +4957,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				long reused = referenceId(idType, reusedId, coreDatatype);
 				writerReusedIds.add(reused);
 				return reused;
+			}
+			if (writeTxn != 0L && !format.isLegacy()) {
+				writerEmptyFreeFamilies |= 1 << idType;
 			}
 		}
 		if (!format.isLegacy()) {
@@ -16093,7 +16098,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				mdb_cursor_close(termsCursor);
 			}
 		}
-		this.freeIdsAvailable |= freeIds;
+		if (freeIds) {
+			freeIdsAvailable = true;
+			writerEmptyFreeFamilies = 0;
+		}
 		if (retiringCohorts && txn == writeTxn) {
 			// Only the native writer that completed reclamation may retire the cohort at commit. A capacity
 			// checkpoint before this method must leave candidates eligible for its replacement writer.
@@ -16508,6 +16516,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			nativeMutation = false;
 			reclaimedRevisionIds.clear();
 			writerReusedIds.clear();
+			writerEmptyFreeFamilies = 0;
 		}
 		clearTransactionValueCaches();
 		lazyRevisions.schedulePendingEviction();

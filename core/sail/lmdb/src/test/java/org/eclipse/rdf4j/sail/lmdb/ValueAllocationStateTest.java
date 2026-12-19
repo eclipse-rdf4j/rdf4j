@@ -19,6 +19,8 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_txn_abort;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.model.Value;
@@ -32,6 +34,59 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class ValueAllocationStateTest {
+	@Test
+	void emptyFreeFamilyIsProbedOncePerWriter(@TempDir File directory) throws Exception {
+		var factory = SimpleValueFactory.getInstance();
+		var config = new LmdbStoreConfig().setInlineLiterals(false);
+		var properties = new StoreProperties(directory).setVersion(Integer.toString(LmdbStoreFormat.CURRENT_VERSION));
+		var values = new ValueStore(directory, properties, config) {
+			int writes;
+
+			@Override
+			<T> T writeTransaction(Transaction<T> transaction) throws IOException {
+				writes++;
+				return super.writeTransaction(transaction);
+			}
+		};
+		try {
+			values.completeStoreInitialization(ids -> {
+				// Standalone dictionary without statement owners.
+			});
+			values.startTransaction(true);
+			long retired = values.storeValue(factory.createBNode("retired"));
+			values.storeValue(factory.createLiteral("anchor"));
+			values.writes = 0;
+			for (int i = 0; i < 32; i++) {
+				values.storeValue(factory.createLiteral("before " + i));
+			}
+			int inserts = values.writes;
+			values.commit();
+
+			values.startTransaction(true);
+			values.gcIds(Set.of(retired), new HashSet<>());
+			values.commit();
+			assertThat(values.reclaimPersistedUnusedIdsBatch(64)).isPositive();
+			assertThat(values.getLmdbStats().get("free_ids").entries()).isEqualTo(1);
+
+			values.startTransaction(true);
+			values.writes = 0;
+			for (int i = 0; i < 32; i++) {
+				values.storeValue(factory.createLiteral("after " + i));
+			}
+			assertThat(values.writes).as("only one additional writer callback for the empty literal family")
+					.isLessThanOrEqualTo(inserts + 1);
+			assertThat(values.storeValue(factory.createBNode("aborted"))).isEqualTo(retired);
+			assertThat(values.storeValue(factory.createBNode("beyond"))).isNotEqualTo(retired);
+			values.rollback();
+
+			values.startTransaction(true);
+			assertThat(values.storeValue(factory.createBNode("replacement"))).isEqualTo(retired);
+			values.commit();
+		} finally {
+			values.close();
+		}
+	}
+
 	@Test
 	void freshRollbackRestoresSequencesAndPredicateWindow(@TempDir File directory) throws Exception {
 		var config = new LmdbStoreConfig().setInlineLiterals(false);
