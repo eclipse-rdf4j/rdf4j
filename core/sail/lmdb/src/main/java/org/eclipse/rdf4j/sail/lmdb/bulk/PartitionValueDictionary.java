@@ -243,6 +243,10 @@ final class PartitionValueDictionary {
 			}
 		}
 
+		long mappedBytes() {
+			return Math.addExact(data.byteSize(), index.byteSize());
+		}
+
 		long lookup(byte[] canonicalKey) throws IOException {
 			long routeHash = CanonicalTermCodec.routeHash64(canonicalKey);
 			long slotIndex = slotIndex(routeHash, capacity);

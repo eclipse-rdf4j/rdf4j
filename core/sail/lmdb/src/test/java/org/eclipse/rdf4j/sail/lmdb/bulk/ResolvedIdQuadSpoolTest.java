@@ -87,6 +87,72 @@ class ResolvedIdQuadSpoolTest {
 	}
 
 	@Test
+	void singlePartitionResolvesConcurrentlyInOrdinalOrder() throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var s = vf.createIRI("urn:s");
+		var p = vf.createIRI("urn:p");
+		var g = vf.createIRI("urn:g");
+		var rows = new Statement[] { vf.createStatement(s, p, vf.createIRI("urn:x"), g),
+				vf.createStatement(s, p, vf.createIRI("urn:y")), vf.createStatement(g, p, s, s),
+				vf.createStatement(g, p, vf.createIRI("urn:x")) };
+		var config = new LmdbStoreConfig("spoc");
+		long budget = 64L * 1024 * 1024;
+		Path staging = Files.createDirectory(temporaryDirectory.resolve("repeated"));
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(staging, config, 1, 8, budget, BulkCompression.NONE)) {
+			for (int i = 0; i < 20000; i++) {
+				if (i == 15000) {
+					stager.writeStatement(vf.createStatement(s, p, vf.createLiteral("a".repeat(600000))));
+				}
+				stager.writeStatement(rows[i % rows.length]);
+			}
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, staging, 1, 8, config, BulkCompression.NONE,
+				() -> false);
+		var dictionary = PartitionValueDictionaryBuilder.build(staged, dependencies, staging, 1, budget, 8, config,
+				BulkCompression.NONE, () -> false);
+		var reference = ResolvedIdQuadSpool.build(staged, dictionary, staging, 8, budget, BulkCompression.NONE,
+				() -> false);
+		byte[] expected = Files.readAllBytes(reference.path());
+		var probe = new ConcurrentWorkerOverlapProbe();
+		String property = "rdf4j.lmdb.bulk.singlePartitionWorkers";
+		String previous = System.setProperty(property, "2");
+		String cache = "rdf4j.lmdb.bulk.dictionaryCacheBytes";
+		long footprint;
+		try (var reader = dictionary.openPartition(0)) {
+			footprint = reader.mappedBytes();
+		}
+		String oldCache = System.setProperty(cache, Long.toString(2 * footprint));
+		try (var scheduler = new BulkTaskScheduler(2, budget, 8)) {
+			var spool = ResolvedIdQuadSpool.build(staged, dictionary, staging, 8, budget, BulkCompression.NONE,
+					probe, scheduler, new PartitionConcurrencyController(System::nanoTime));
+			assertThat(probe.observedDistinctWorkerOverlap()).isTrue();
+			assertThat(Files.readAllBytes(spool.path())).isEqualTo(expected);
+			assertThat(scheduler.reservedMemoryBytes()).isZero();
+
+			System.setProperty(cache, Long.toString(2 * footprint - 1));
+			try (var limited = new BulkTaskScheduler(2, budget, 8)) {
+				var fallback = ResolvedIdQuadSpool.build(staged, dictionary, staging, 8, budget, BulkCompression.NONE,
+						() -> false, limited, new PartitionConcurrencyController(System::nanoTime));
+				assertThat(limited.peakActiveTasks()).isEqualTo(1);
+				assertThat(Files.readAllBytes(fallback.path())).isEqualTo(expected);
+			}
+		} finally {
+			if (oldCache == null) {
+				System.clearProperty(cache);
+			} else {
+				System.setProperty(cache, oldCache);
+			}
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
+	}
+
+	@Test
 	void repeatedSameLengthKeysAndAlternatingContextsRetainExactIds() throws Exception {
 		var vf = SimpleValueFactory.getInstance();
 		var s = vf.createIRI("urn:s");
