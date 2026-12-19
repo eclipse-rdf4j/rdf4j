@@ -68,12 +68,19 @@ public final class WeightedTreeCursor implements AutoCloseable {
 		if (roots != null) {
 			return bind(key);
 		}
-		int index = (int) (key ^ (key >>> 32)) & (keys.length - 1);
+		int index = slot(key);
 		if (keys[index] != key) {
 			counts[index] = bind(key);
 			keys[index] = key;
 		}
 		return counts[index];
+	}
+
+	private int slot(long key) {
+		// Tagged IDs can share all seven low bits. Mix the coordinate into the index,
+		// but always compare the complete key in this worker's snapshot.
+		long folded = key ^ (key >>> 32);
+		return (int) (folded ^ (folded >>> 7)) & (keys.length - 1);
 	}
 
 	public long bind(long key) {
@@ -191,16 +198,39 @@ public final class WeightedTreeCursor implements AutoCloseable {
 					batch.weights[n++] = weight;
 				}
 			}
-			child.view.findBatch(batch.keys, 0, n, batch.handles, 0);
-			for (int i = 0; i < n; i++) {
-				long run = batch.handles[i];
-				if (run == NativeAdjacency.NOT_COVERED) {
-					throw new Uncovered();
-				}
-				if (run != NativeAdjacency.NOT_FOUND) {
-					total = Math.addExact(total, Math.multiplyExact(batch.weights[i], child.view.size(run)));
-				}
+			total = child.addDegrees(batch, n, total);
+		}
+		return total;
+	}
+
+	private long addDegrees(Batch input, int n, long total) {
+		// Compact misses in place. Preserve their unsigned order for page-batched lookup.
+		int misses = 0;
+		for (int i = 0; i < n; i++) {
+			long key = input.keys[i];
+			int index = slot(key);
+			if (keys[index] == key) {
+				total = Math.addExact(total, Math.multiplyExact(input.weights[i], counts[index]));
+			} else {
+				input.keys[misses] = key;
+				input.weights[misses++] = input.weights[i];
 			}
+		}
+		if (misses == 0) {
+			return total;
+		}
+		view.findBatch(input.keys, 0, misses, input.handles, 0);
+		for (int i = 0; i < misses; i++) {
+			long run = input.handles[i];
+			if (run == NativeAdjacency.NOT_COVERED) {
+				throw new Uncovered();
+			}
+			long degree = run == NativeAdjacency.NOT_FOUND ? 0L : view.size(run);
+			long key = input.keys[i];
+			int index = slot(key);
+			keys[index] = key;
+			counts[index] = degree;
+			total = Math.addExact(total, Math.multiplyExact(input.weights[i], degree));
 		}
 		return total;
 	}
