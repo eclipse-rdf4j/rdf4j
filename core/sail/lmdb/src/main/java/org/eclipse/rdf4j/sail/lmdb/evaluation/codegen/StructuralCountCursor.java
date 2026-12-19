@@ -43,8 +43,8 @@ public final class StructuralCountCursor implements AutoCloseable {
 	public long batchTotal = -1L;
 
 	/**
-	 * Optional page cursor observations for one input in one claimed key range. Row totals cover copyRootCounts
-	 * only. A zero here says nothing about work performed by runs, membership words or degree planes.
+	 * Optional page cursor observations for one input in one claimed key range. Row totals cover copyRootCounts only. A
+	 * zero here says nothing about work performed by runs, membership words or degree planes.
 	 */
 	@InternalUseOnly
 	public static final class PageCopies {
