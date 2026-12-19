@@ -322,7 +322,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 			startSolution();
 			var names = batch.names();
 			var projection = columns.project(names);
-			boolean plain = xsdStringToPlainLiteral();
+			var terms = new CompactJsonTerms(compactIdentifiers, xsdStringToPlainLiteral());
 			for (int row = from; row < to; row++) {
 				if (Thread.currentThread().isInterrupted()) {
 					throw new QueryInterruptedException();
@@ -337,7 +337,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 						} else {
 							jg.writeName(column.token());
 						}
-						writeUtf8Value(jg, compactIdentifiers, term, plain);
+						terms.write(jg, term);
 					}
 				}
 				jg.writeEndObject();

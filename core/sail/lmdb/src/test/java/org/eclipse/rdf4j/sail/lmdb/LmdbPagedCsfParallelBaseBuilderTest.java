@@ -72,6 +72,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 							assertThat(predicates.predicate()).isEqualTo(PREDICATE);
 							assertThat(predicates.advance()).isFalse();
 						}
+						assertThat(index.planeStatistics().estimatedEdgeFanout(PREDICATE, plane, 5)).hasValue(11D / 5);
 						long run = index.findRun(FragmentedScanner.ROW, plane, PREDICATE);
 						assertThat(run).isPositive();
 						assertThat(LmdbAdjacencyRunCodec.edgeCount(index.arenaCatalog(), run)).isEqualTo(3);
@@ -486,14 +487,19 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			String fields = (plane & 1) == 0 ? "spoc" : "posc";
 			byte[] boundary = { 1 };
 			return new ScanRange[] { ScanRange.ordinary(new LmdbKeyRange(null, boundary, fields)),
-					new ScanRange(new LmdbKeyRange(boundary, null, fields), true, PREDICATE, rows[1]) };
+					new ScanRange(new LmdbKeyRange(boundary, new byte[] { 2 }, fields), true, PREDICATE, rows[1]),
+					new ScanRange(new LmdbKeyRange(new byte[] { 2 }, null, fields), true, PREDICATE, rows[1]) };
 		}
 
 		@Override
 		public void scanRange(int plane, LmdbAdjacencyCoverage coverage, ScanRange range, GroupConsumer consumer) {
 			if (range.startsWithContinuation()) {
 				consumer.begin(rows[1], PREDICATE, plane);
-				consumer.pair(OBJECT, CONTEXT);
+				if (range.keyRange().highKeyExclusive() != null) {
+					consumer.pair(OBJECT, CONTEXT);
+					consumer.end();
+					return;
+				}
 				consumer.pair(OBJECT + 128, 0);
 				consumer.end();
 				emit(rows[2], plane, consumer);

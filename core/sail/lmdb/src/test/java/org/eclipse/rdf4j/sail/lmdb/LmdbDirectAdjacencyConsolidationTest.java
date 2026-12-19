@@ -552,6 +552,140 @@ class LmdbDirectAdjacencyConsolidationTest {
 	}
 
 	@Test
+	void refusedMomentsKeepExactCountsAcrossLaterUpdates() throws Exception {
+		store.eagerFoldingForTest(false);
+		commitAdds(S1, P1, 10_000, 3000);
+		assertThat(store.buildNowForTest()).isTrue();
+		var account = store.memoryAccount();
+		long refused = account.refusedCount();
+		try (var pinned = store.acquire(tripleStore.getDataRevision())) {
+			account.refuseKindForTest(MemoryKind.EDGE_FANOUT);
+			for (int i = 0; i < 3; i++) {
+				commitAdds(S1, P1, 20_000 + i, 1);
+				store.pauseApplierForTest(false);
+				account.clearRefusalForTest();
+				assertThat(account.refusedCount()).isGreaterThan(refused);
+				try (var current = store.acquire(tripleStore.getDataRevision())) {
+					var stats = store.planningStatistics(current, P1, true, true);
+					assertThat(stats.rows()).hasValue(3001 + i);
+					assertThat(stats.conditionalMean()).hasValue(3001D + i);
+					assertThat(stats.estimatedEdgeFanout()).isEmpty();
+				}
+				assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(48);
+			}
+			assertThat(store.planningStatistics(pinned, P1, true, true).estimatedEdgeFanout()).hasValue(3000D);
+		}
+		store.consolidateNowForTest();
+		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isZero();
+	}
+
+	@Test
+	void repeatedUpdatesChargeOnlyTheLiveMomentLevels() throws Exception {
+		store.eagerFoldingForTest(false);
+		commitAdds(S1, P1, 10_000, 3000);
+		assertThat(store.buildNowForTest()).isTrue();
+		var account = store.memoryAccount();
+		for (int i = 1; i <= 4; i++) {
+			commitAdds(S1, P1, 20_000 + i, 1);
+			store.pauseApplierForTest(false);
+			assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(48L * (1 + Integer.bitCount(i)));
+		}
+		try (var merge = store.mergeForTest(0, 3)) {
+			assertThat(merge.replacedOverlays.generationCount()).isOne();
+			assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(96);
+		}
+		store.consolidateNowForTest();
+		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(48);
+	}
+
+	@Test
+	void mergedMomentLevelsRefundOnlyAfterTheirLastReader() throws Exception {
+		store.eagerFoldingForTest(false);
+		commitAdds(S1, P1, 10_000, 3000);
+		assertThat(store.buildNowForTest()).isTrue();
+		var account = store.memoryAccount();
+		long baseBytes = account.chargedBytes(MemoryKind.EDGE_FANOUT);
+		assertThat(baseBytes).isEqualTo(48);
+		addPredicates(1000);
+		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(baseBytes + 528);
+		long pinnedBytes;
+		try (var pinned = store.acquire(tripleStore.getDataRevision())) {
+			addPredicates(1100);
+			assertThat(store.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
+			assertThat(store.planningStatistics(pinned, uri(1000), true, true).estimatedEdgeFanout()).hasValue(1D);
+			pinnedBytes = account.totalChargedBytes();
+			assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(baseBytes + 528 + 1040);
+		}
+		assertThat(pinnedBytes - account.totalChargedBytes()).isEqualTo(16 + 16 * 4 * Long.BYTES);
+		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(baseBytes + 1040);
+		try (var merge = store.mergeForTest(0, 1)) {
+			assertThat(merge.replacedOverlays.generationCount()).isOne();
+			assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(baseBytes + 1040);
+		}
+		store.consolidatePrefixNowForTest(1);
+		var state = store.publishedStateForTest();
+		assertThat(state.overlays().generationCount()).isOne();
+		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT))
+				.isEqualTo(baseBytes + 1040 + state.base().planeStatistics().squareBytes());
+		store.consolidateNowForTest();
+		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(16 + 33 * 4 * Long.BYTES);
+		store.close();
+		store = null;
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private void addPredicates(int start) throws IOException {
+		tripleStore.startTransaction();
+		for (int i = 0; i < 16; i++) {
+			tripleStore.storeTriple(S1, uri(start + i), O_BASE, 0, true);
+		}
+		tripleStore.commit();
+		store.applyCommitted(tripleStore.drainDirectAdjacencyCommitDelta());
+		store.pauseApplierForTest(false);
+	}
+
+	@Test
+	void foldedMomentsAccountForPredicatesRemovedBeforePublication() throws Exception {
+		store.eagerFoldingForTest(false);
+		commitAdds(S1, P1, 10_000, 3000);
+		assertThat(store.buildNowForTest()).isTrue();
+		long previous = 0;
+		for (int batch = 0; batch < 2; batch++) {
+			for (boolean add : new boolean[] { true, false }) {
+				tripleStore.startTransaction();
+				for (int i = 0; i < 16; i++) {
+					long predicate = uri(1000 + 16 * batch + i);
+					if (add) {
+						tripleStore.storeTriple(S1, predicate, O_BASE, 0, true);
+					} else {
+						tripleStore.removeTriplesByContext(S1, predicate, O_BASE, 0, true, ignored -> {
+						});
+					}
+				}
+				tripleStore.commit();
+				store.applyCommitted(tripleStore.drainDirectAdjacencyCommitDelta());
+				store.pauseApplierForTest(false);
+			}
+			var state = store.publishedStateForTest();
+			assertThat(state.overlays().generationCount()).isEqualTo(2);
+			assertThat(store.memoryAccount().chargedBytes(MemoryKind.EDGE_FANOUT))
+					.isEqualTo(state.base().planeStatistics().squareBytes() + 16 + 16 * 4 * Long.BYTES);
+			store.consolidateNowForTest();
+			var base = store.publishedStateForTest().base();
+			assertThat(base.predicateCatalog().size()).isOne();
+			assertThat(base.planeStatistics().predicateDomain().size()).isEqualTo(1 + 16 * (batch + 1));
+			if (batch > 0) {
+				assertThat(base.retainedBytes() - previous).isGreaterThanOrEqualTo(16 * 4 * Long.BYTES);
+			}
+			previous = base.retainedBytes();
+		}
+		var account = store.memoryAccount();
+		store.close();
+		store = null;
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void partialMergePreservesTombstonesInferredRowsPredicatesAndContexts() throws Exception {
 		store.eagerFoldingForTest(false);
 		long inferredObject = uri(4_000);

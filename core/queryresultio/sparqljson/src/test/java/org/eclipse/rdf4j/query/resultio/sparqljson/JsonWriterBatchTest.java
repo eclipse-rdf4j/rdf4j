@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.Value;
@@ -75,6 +76,66 @@ class JsonWriterBatchTest {
 		writer.endQueryResult();
 		reference.endQueryResult();
 		assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+	}
+
+	@Test
+	void reusesEscapedTermsAcrossProjectedColumnsWithinOneBatch() {
+		var repeated = Rows.term(Value.Type.Literal, "a\"\t\\\n\u0001🍎/");
+		var large = Rows.term(Value.Type.Literal, "x".repeat(32_769));
+		for (boolean plain : List.of(true, false)) {
+			var actual = new ByteArrayOutputStream();
+			var expected = new ByteArrayOutputStream();
+			var writer = compact(actual);
+			var reference = compact(expected);
+			for (var output : List.of(writer, reference)) {
+				output.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, plain);
+				output.startQueryResult(HEADER);
+			}
+			var tokens = new ArrayList<SerializableString>();
+			var generator = writer.jg;
+			writer.jg = new JsonGeneratorDelegate(generator) {
+				@Override
+				public JsonGenerator writeRawValue(SerializableString token) {
+					tokens.add(token);
+					return generator.writeRawValue(token);
+				}
+			};
+			var batch = new WriterBindingSet.Batch();
+			for (int i = 0; i < 6; i++) {
+				var value = i % 2 == 0 ? repeated : Rows.term(Value.Type.Literal, "unique" + i);
+				int field = i % 3;
+				var terms = new Term[3];
+				terms[field] = value;
+				batch.add(COLUMNS, terms, 1);
+				var row = new MapBindingSet();
+				row.addBinding(COLUMNS[field], value.toValue());
+				reference.handleSolution(row);
+			}
+			for (int i = 0; i < 3; i++) {
+				batch.add(COLUMNS, new Term[] { large, null, null }, 1);
+				var row = new MapBindingSet();
+				row.addBinding(COLUMNS[0], large.toValue());
+				reference.handleSolution(row);
+			}
+			writer.handleBatch(batch);
+			writer.endQueryResult();
+			reference.endQueryResult();
+			assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+			assertThat(tokens).hasSize(2);
+			assertThat(tokens.get(1)).isSameAs(tokens.get(0));
+
+			var worker = new CompactJsonBatch(HEADER, batch.size(), 1 << 20);
+			assertThat(worker.add(batch, 0)).isEqualTo(batch.size());
+			batch.clear();
+			var fragments = new ByteArrayOutputStream();
+			worker.writeTo(fragments, plain);
+			String document = expected.toString(StandardCharsets.UTF_8);
+			String bindings = "\"bindings\":[";
+			assertThat(document).contains(bindings);
+			assertThat(fragments.toString(StandardCharsets.UTF_8))
+					.isEqualTo("," + document.substring(document.indexOf(bindings) + bindings.length(),
+							document.lastIndexOf(']')));
+		}
 	}
 
 	@Test

@@ -1037,7 +1037,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			this.contextCatalog = contextCatalog;
 			this.ownsContextCatalog = ownsContextCatalog;
 			this.extraSelected = extraSelected;
-			this.planeStatisticsUpdate = planeStatisticsUpdate;
+			this.planeStatisticsUpdate = planeStatisticsUpdate == null ? null
+					: baseStatistics.retainPrepared(planeStatisticsUpdate);
 			this.structuralStats = structuralStats;
 			this.baseStatistics = baseStatistics;
 		}
@@ -1046,6 +1047,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		public void close() {
 			if (transferred) {
 				return;
+			}
+			if (planeStatisticsUpdate != null) {
+				planeStatisticsUpdate.releaseSquares();
 			}
 			if (replacedOverlays != null) {
 				replacedOverlays.release();
@@ -4251,7 +4255,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return new NativeLmdbQuerySource.AccessStatistics(OptionalLong.of(rows),
 				validDomain ? OptionalLong.of(keys) : OptionalLong.empty(),
 				validDomain && keys > 0L ? OptionalDouble.of((double) rows / keys) : OptionalDouble.empty(),
-				OptionalDouble.empty(), NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT);
+				OptionalDouble.empty(), NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT,
+				validDomain && plannerStatsEnabled() ? statistics.estimatedEdgeFanout(predicate, plane, rows)
+						: OptionalDouble.empty());
 	}
 
 	Optional<NativeLmdbQuerySource.DegreeSynopsis> planningDegreeSynopsis(LmdbAdjacencyReadView view,

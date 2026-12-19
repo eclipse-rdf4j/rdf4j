@@ -97,7 +97,7 @@ final class LmdbAdjacencyDeltaApplier {
 	private final long supernodeTargetBytes;
 	private final MemoryKind nativeOutputKind;
 	private final MemoryKind metadataOutputKind;
-	private final LmdbAdjacencyPlaneStatistics.UpdateBuilder planeStatistics = new LmdbAdjacencyPlaneStatistics.UpdateBuilder();
+	private final LmdbAdjacencyPlaneStatistics.UpdateBuilder planeStatistics;
 
 	private LmdbAdjacencyDeltaApplier(SealedDirectDelta sealed, LmdbInMemoryAdjacencyIndex base,
 			LmdbAdjacencyContextCatalog previousContexts, PreviousRows previousRows, LongPredicate covered,
@@ -105,6 +105,7 @@ final class LmdbAdjacencyDeltaApplier {
 			long supernodeTargetBytes, MemoryKind nativeOutputKind, MemoryKind metadataOutputKind) {
 		this.sealed = sealed;
 		this.base = base;
+		planeStatistics = new LmdbAdjacencyPlaneStatistics.UpdateBuilder(base.planeStatistics().tracksFanout());
 		this.previousContexts = previousContexts;
 		this.previousRows = previousRows;
 		this.covered = covered;
@@ -189,13 +190,14 @@ final class LmdbAdjacencyDeltaApplier {
 		}
 		plan.rewind();
 		sizingPlan.seal();
+		var statisticsUpdate = planeStatistics.build();
 		long reservedBytes = sizingPlan.capacityBytes();
+		long metadataBytes = LmdbAdjacencyDeltaGeneration.modeledJavaBytes(plan.changedRows);
 		Charge reservation = account.tryCharge(nativeOutputKind, reservedBytes);
 		if (reservation == null) {
 			throw new LmdbAdjacencyMemoryRefusedException(
 					"delta generation reservation of " + reservedBytes + " bytes refused");
 		}
-		long metadataBytes = LmdbAdjacencyDeltaGeneration.modeledJavaBytes(plan.changedRows);
 		Charge metadataReservation = account.tryCharge(metadataOutputKind, metadataBytes);
 		if (metadataReservation == null) {
 			reservation.close();
@@ -255,7 +257,7 @@ final class LmdbAdjacencyDeltaApplier {
 				throw failure;
 			}
 			success = true;
-			return new Result(generation, extendedContexts, extraSelectedAfter, planeStatistics.build(),
+			return new Result(generation, extendedContexts, extraSelectedAfter, statisticsUpdate,
 					plan.structuralStats());
 		} finally {
 			if (!success && catalog != null) {
@@ -786,8 +788,7 @@ final class LmdbAdjacencyDeltaApplier {
 			return;
 		}
 		if (emitState == null && !planningReplay) {
-			long keyDelta = oldCount == 0 ? 1 : emitted == 0 ? -1 : 0;
-			planeStatistics.add(predicate, plane, Math.subtractExact(emitted, oldCount), keyDelta);
+			planeStatistics.transition(predicate, plane, oldCount, emitted);
 		}
 		if (emitted == 0) {
 			if (planningReplay) {
@@ -822,7 +823,7 @@ final class LmdbAdjacencyDeltaApplier {
 			return;
 		}
 		long oldCount = LmdbAdjacencyRunCodec.edgeCount(old.catalog, old.handle);
-		planeStatistics.add(predicate, plane, rewrite.edgeCount() - oldCount, rewrite.edgeCount() == 0 ? -1 : 0);
+		planeStatistics.transition(predicate, plane, oldCount, rewrite.edgeCount());
 		plan.changedRows++;
 		if (rewrite.tombstone()) {
 			plan.record(RowPlan.TOMBSTONE);
