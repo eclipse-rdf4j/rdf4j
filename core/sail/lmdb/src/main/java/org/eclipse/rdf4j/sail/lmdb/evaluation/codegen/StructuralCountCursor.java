@@ -363,6 +363,50 @@ public final class StructuralCountCursor implements AutoCloseable {
 				: null;
 	}
 
+	/** Independent OPTIONAL, EXISTS or anti-join pair. Only the mandatory left input determines the scan range. */
+	public static BigInteger countLeftWords(StructuralCountCursor[] inputs, int left, boolean optional,
+			boolean exclude) {
+		var driver = inputs[left];
+		try (var root = driver.rootWords(); var witness = root == null ? null : inputs[1 - left].rootWords()) {
+			if (witness == null) {
+				return null;
+			}
+			long total = 0;
+			long matched = 0;
+			BigInteger high = BigInteger.ZERO;
+			boolean present = witness.advance();
+			while ((optional || exclude || present) && root.advance()) {
+				driver.checkCancelled();
+				long index = root.wordIndex();
+				while (present && witness.wordIndex() < index) {
+					driver.checkCancelled();
+					present = witness.advance();
+				}
+				long right = present && witness.wordIndex() == index ? witness.membership() : 0;
+				long original = root.membership();
+				long mask = optional ? original : original & (exclude ? ~right : right);
+				matched += Long.bitCount(mask);
+				while (mask != 0) {
+					long bit = Long.lowestOneBit(mask);
+					mask ^= bit;
+					long weight = degree(root, original, bit);
+					long factor = optional && (right & bit) != 0 ? degree(witness, right, bit) : 1L;
+					try {
+						total = Math.addExact(total, Math.multiplyExact(weight, factor));
+					} catch (ArithmeticException overflow) {
+						high = high.add(BigInteger.valueOf(total))
+								.add(BigInteger.valueOf(weight).multiply(BigInteger.valueOf(factor)));
+						total = 0;
+					}
+				}
+			}
+			if (inputs[0].countEntries != null) {
+				inputs[0].countEntries.rootWordRows += matched;
+			}
+			return high.add(BigInteger.valueOf(total));
+		}
+	}
+
 	/** Shared entry for the interpreter and Janino. Only independent, unrestricted three-leaf stars qualify. */
 	public static BigInteger countRootWords(StructuralCountCursor[] inputs, int common, boolean union) {
 		var driver = inputs[common];
