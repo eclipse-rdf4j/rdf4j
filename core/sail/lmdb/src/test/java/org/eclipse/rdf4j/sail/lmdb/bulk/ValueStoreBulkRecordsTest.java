@@ -19,6 +19,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import java.io.DataOutputStream;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -32,6 +33,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -83,7 +85,14 @@ class ValueStoreBulkRecordsTest {
 					BulkCompression.NONE, () -> false, scheduler);
 
 			assertThat(output.mainRecords().records()).isPositive();
-			assertThat(output.referenceCounts().records()).isPositive();
+			assertThat(values.dependencyRecords()).isEqualTo(3L);
+			assertThat(Files.size(workspace.resolve("value-reference-candidates.bin")))
+					.isEqualTo(values.dependencyRecords() * Long.BYTES);
+			// Each IRI contributes one reference to the same namespace.
+			assertThat(output.referenceCounts().records()).isEqualTo(1L);
+			output.referenceCounts()
+					.forEach((key, value) -> assertThat(Varint.readUnsigned(ByteBuffer.wrap(value)))
+							.isEqualTo(3L));
 			assertThat(scheduler.peakReservedMemoryBytes()).isPositive();
 			assertThat(scheduler.peakReservedMemoryBytes()).isLessThanOrEqualTo(memoryBudgetBytes);
 			assertThat(scheduler.peakReservedFileDescriptors()).isLessThanOrEqualTo(8);

@@ -54,9 +54,16 @@ final class ValueStoreBulkRecords {
 			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
 			LmdbStoreFormat format) throws IOException {
 		return build(values, workspace, memoryBudgetBytes, maxOpenFiles, compression, cancellationSignal, scheduler,
+				format, true);
+	}
+
+	static Output build(ResolvedValueRecords values, Path workspace, long memoryBudgetBytes, int maxOpenFiles,
+			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
+			LmdbStoreFormat format, boolean valueHashCache) throws IOException {
+		return build(values, workspace, memoryBudgetBytes, maxOpenFiles, compression, cancellationSignal, scheduler,
 				() -> {
 				}, () -> {
-				}, format);
+				}, format, valueHashCache);
 	}
 
 	static Output build(ResolvedValueRecords values, Path workspace, long memoryBudgetBytes, int maxOpenFiles,
@@ -71,12 +78,13 @@ final class ValueStoreBulkRecords {
 			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
 			Runnable spillOutputObserver, Runnable beforeReaderClose) throws IOException {
 		return build(values, workspace, memoryBudgetBytes, maxOpenFiles, compression, cancellationSignal, scheduler,
-				spillOutputObserver, beforeReaderClose, LmdbStoreFormat.forNewStore(new LmdbStoreConfig()));
+				spillOutputObserver, beforeReaderClose, LmdbStoreFormat.forNewStore(new LmdbStoreConfig()), true);
 	}
 
 	private static Output build(ResolvedValueRecords values, Path workspace, long memoryBudgetBytes, int maxOpenFiles,
 			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
-			Runnable spillOutputObserver, Runnable beforeReaderClose, LmdbStoreFormat format) throws IOException {
+			Runnable spillOutputObserver, Runnable beforeReaderClose, LmdbStoreFormat format, boolean valueHashCache)
+			throws IOException {
 		long largestSpillOutputBytes = List.of(BulkArtifact.VALUE_RECORDS, BulkArtifact.VALUE_HASHES,
 				BulkArtifact.VALUE_REFERENCE_COUNTS, BulkArtifact.TRIPLE_TERMS)
 				.stream()
@@ -98,19 +106,21 @@ final class ValueStoreBulkRecords {
 		Path referenceCandidatesPath = workspace.resolve("value-reference-candidates.bin");
 		Path tripleTermsPath = workspace.resolve("value-triple-terms.bin");
 		Path hashesPath = workspace.resolve("value-hashes.bin");
+		// Keep the empty checkpoint and its digest on resume, but allocate only one tuple when caching is disabled.
+		long hashBudget = valueHashCache ? sorterBudget : 3L * Long.BYTES;
 		try (ExternalByteKeySorter main = new ExternalByteKeySorter(workspace, "value-main", sorterBudget,
 				maxOpenFiles, compression.codecFor(BulkArtifact.VALUE_RECORDS), scheduler, spillOutputObserver);
 				ExternalLongTupleSorter hashCandidates = new ExternalLongTupleSorter(workspace,
 						"value-hash-candidates", 3, sorterBudget, maxOpenFiles,
 						compression.codecFor(BulkArtifact.VALUE_HASHES), scheduler, spillOutputObserver);
 				ExternalLongTupleSorter referenceCandidates = new ExternalLongTupleSorter(workspace,
-						"value-reference-candidates", 3, sorterBudget, maxOpenFiles,
+						"value-reference-candidates", 1, sorterBudget, maxOpenFiles,
 						compression.codecFor(BulkArtifact.VALUE_REFERENCE_COUNTS), scheduler, spillOutputObserver);
 				ExternalLongTupleSorter tripleTerms = new ExternalLongTupleSorter(workspace, "value-triple-terms", 4,
 						sorterBudget, maxOpenFiles, compression.codecFor(BulkArtifact.TRIPLE_TERMS), scheduler,
 						spillOutputObserver);
 				ExternalLongTupleSorter hashes = new ExternalLongTupleSorter(workspace, "value-hashes", 3,
-						sorterBudget, maxOpenFiles, compression.codecFor(BulkArtifact.VALUE_HASHES), scheduler,
+						hashBudget, maxOpenFiles, compression.codecFor(BulkArtifact.VALUE_HASHES), scheduler,
 						spillOutputObserver)) {
 			long synchronousSpillBytes = List.of(main.synchronousSpillMemoryEstimateBytes(),
 					hashCandidates.synchronousSpillMemoryEstimateBytes(),
@@ -122,7 +132,7 @@ final class ValueStoreBulkRecords {
 			values.forEach((sequence, id, roles, canonicalKey, dependencyIds) -> {
 				checkCancelled(cancellationSignal);
 				for (long dependencyId : dependencyIds) {
-					referenceCandidates.add3(dependencyId, sequence, 0L);
+					referenceCandidates.add1(dependencyId);
 				}
 				if (CanonicalTermCodec.isNamespace(canonicalKey)) {
 					addDataRecords(main, sequence, id,
@@ -143,7 +153,9 @@ final class ValueStoreBulkRecords {
 				default -> throw new IOException("Unsupported persisted value type " + value.getClass().getName());
 				};
 				addDataRecords(main, sequence, id, data, hashCandidates);
-				hashes.add3(id, Integer.toUnsignedLong(value.hashCode()), 0L);
+				if (valueHashCache) {
+					hashes.add3(id, Integer.toUnsignedLong(value.hashCode()), 0L);
+				}
 			}, cancellationSignal, scheduler, synchronousSpillBytes, values.records() == 0L ? 0 : 1,
 					beforeReaderClose);
 

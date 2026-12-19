@@ -18,6 +18,8 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -25,8 +27,10 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
@@ -44,6 +48,80 @@ class PartitionValueDictionaryBuilderTest {
 
 	@TempDir
 	Path temporaryDirectory;
+
+	@Test
+	void dictionaryPositionsCrossTwoGiBWithoutTruncation() {
+		long first = PartitionValueDictionary.nextDataOffset(0L, 1 << 30);
+		long second = PartitionValueDictionary.nextDataOffset(first, 1 << 30);
+		assertThat(second).isEqualTo((1L << 31) + 48L);
+		assertThatThrownBy(() -> PartitionValueDictionary.nextDataOffset(Long.MAX_VALUE - 24L, 1))
+				.isInstanceOf(ArithmeticException.class);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void indexesCollidingKeysWhileAssigningIds(boolean adaptive) throws Exception {
+		long budget = 1024L * 1024L;
+		var config = new LmdbStoreConfig("spoc");
+		var vf = SimpleValueFactory.getInstance();
+		// Three IRIs and their shared namespace occupy four of eight slots. Force probing across slot zero.
+		var terms = new ArrayList<IRI>();
+		for (int i = 0; i < 1024 && terms.size() < 4; i++) {
+			IRI iri = vf.createIRI("urn:collision:" + i);
+			long hash = CanonicalTermCodec.routeHash64(CanonicalTermCodec.encode(iri));
+			if (PartitionValueDictionary.slotIndex(hash, 8L) == 7L) {
+				terms.add(iri);
+			}
+		}
+		assertThat(terms).hasSize(4);
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(temporaryDirectory, config, 1, 8, budget,
+				BulkCompression.NONE)) {
+			stager.writeStatement(vf.createStatement(terms.get(0), terms.get(1), terms.get(2)));
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, temporaryDirectory, 1, 8, config,
+				BulkCompression.NONE, () -> false);
+		Path directory = temporaryDirectory.resolve("partition-dictionary");
+		Path data = PartitionValueDictionary.dataPath(directory, 0);
+		Path index = PartitionValueDictionary.indexPath(directory, 0);
+		var observed = new AtomicBoolean();
+		try (var scheduler = new BulkTaskScheduler(1, budget, 8)) {
+			// The entire fixture fits in the output buffer. A second pass over the closed file is too late.
+			BooleanSupplier probe = () -> {
+				try {
+					if (!observed.get() && Files.exists(index) && Files.exists(data) && Files.size(data) == 0L) {
+						int last = PartitionValueDictionary.INDEX_HEADER_BYTES
+								+ 7 * PartitionValueDictionary.INDEX_SLOT_BYTES;
+						if (ByteBuffer.wrap(Files.readAllBytes(index)).getLong(last + Long.BYTES) == 1L) {
+							if (adaptive) {
+								assertThat(scheduler.openFileHandles()).isEqualTo(2);
+							}
+							observed.set(true);
+						}
+					}
+				} catch (IOException e) {
+					throw new UncheckedIOException(e);
+				}
+				return false;
+			};
+			var dictionary = adaptive
+					? PartitionValueDictionaryBuilder.build(staged, dependencies, temporaryDirectory, 1, budget, 8,
+							config, BulkCompression.NONE, probe, scheduler,
+							new PartitionConcurrencyController(System::nanoTime))
+					: PartitionValueDictionaryBuilder.build(staged, dependencies, temporaryDirectory, 1, budget, 8,
+							config, BulkCompression.NONE, probe);
+			assertThat(observed.get()).as("first lookup slot populated during ID assignment").isTrue();
+			assertThat(dictionary.persistedValues()).isEqualTo(4L);
+			try (var reader = dictionary.openPartition(0)) {
+				dictionary.forEachEntry(entry -> assertThat(reader.lookup(entry.key())).isEqualTo(entry.id()));
+				assertThat(reader.lookup(CanonicalTermCodec.encode(terms.get(3)))).isZero();
+			}
+			assertThat(scheduler.openFileHandles()).isZero();
+			assertThat(scheduler.reservedFileDescriptors()).isZero();
+			assertThat(scheduler.reservedMemoryBytes()).isZero();
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(ints = { 1, 16 })

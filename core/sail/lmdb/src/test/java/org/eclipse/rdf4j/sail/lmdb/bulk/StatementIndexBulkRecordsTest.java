@@ -82,6 +82,31 @@ class StatementIndexBulkRecordsTest {
 	}
 
 	@Test
+	void skipsContextSortForOneGraphAcrossDuplicateSpills() throws Exception {
+		Path workspace = Files.createDirectory(temporaryDirectory.resolve("single-graph"));
+		Path path = workspace.resolve("id-quads.bin");
+		BulkCompression compression = BulkCompression.FASTEST;
+		MessageDigest digest = BulkArtifactIntegrity.newDigest();
+		try (DataOutputStream output = BulkLz4.output(path, compression.codecFor(BulkArtifact.ID_QUADS), null,
+				digest)) {
+			for (long ordinal = 0; ordinal < 8; ordinal++) {
+				output.writeLong(ordinal);
+				output.writeLong(ordinal % 2 + 1);
+				output.writeLong(3L);
+				output.writeLong(4L);
+				output.writeLong(5L);
+			}
+		}
+		ResolvedIdQuadSpool spool = ResolvedIdQuadSpool.restore(workspace, 8L, Files.size(path), compression,
+				BulkArtifactIntegrity.finish(digest));
+		try (StatementIndexBulkRecords records = StatementIndexBulkRecords.build(spool, workspace, "cspo,spoc",
+				128L, 8, compression, () -> false)) {
+			assertThat(records.runs()).hasSize(2);
+			assertThat(workspace.resolve("contexts-sorted.bin")).doesNotExist();
+		}
+	}
+
+	@Test
 	void finishesIndependentConfiguredIndexesConcurrently() throws Exception {
 		Path workspace = Files.createDirectory(temporaryDirectory.resolve("parallel-index-staging"));
 		BulkCompression compression = BulkCompression.FASTEST;
@@ -110,6 +135,7 @@ class StatementIndexBulkRecordsTest {
 						memoryBudgetBytes, maxOpenFiles, compression, overlapProbe, scheduler)) {
 					assertThat(records.runs()).extracting(StatementIndexBulkRecords.IndexRun::specification)
 							.containsExactly("spoc", "posc");
+					assertThat(workspace.resolve("contexts-sorted.bin")).doesNotExist();
 					assertThat(scheduler.peakActiveTasks()).isEqualTo(2);
 					assertThat(scheduler.reservedMemoryBytes()).isZero();
 					assertThat(scheduler.reservedFileDescriptors()).isZero();

@@ -153,13 +153,29 @@ final class NativeStoreWriter {
 					progress.completeIndex(ProgressSnapshot.IndexFamily.STATEMENT, indexRun.specification());
 				}
 			}
-			try (ContextCountCursor cursor = new ContextCountCursor(statementIndexes.contexts())) {
+			if (statementIndexes.singleContext().isPresent()) {
+				// All indexes agree on the number of distinct quads, all in this one context.
+				long count = expectedStatements;
+				boolean[] emitted = { false };
 				store.appendContexts(target -> {
 					checkCancelled(cancellationSignal);
-					return cursor.next(target);
+					if (emitted[0]) {
+						return false;
+					}
+					target[0] = statementIndexes.singleContext().getAsLong();
+					target[1] = count;
+					emitted[0] = true;
+					return true;
 				}, maxTransactionRecords, maxTransactionBytes);
+			} else {
+				try (ContextCountCursor cursor = new ContextCountCursor(statementIndexes.contexts())) {
+					store.appendContexts(target -> {
+						checkCancelled(cancellationSignal);
+						return cursor.next(target);
+					}, maxTransactionRecords, maxTransactionBytes);
+				}
+				Files.deleteIfExists(statementIndexes.contexts().path());
 			}
-			Files.deleteIfExists(statementIndexes.contexts().path());
 			checkCancelled(cancellationSignal);
 			preparationHook.beforePreparation();
 			checkCancelled(cancellationSignal);

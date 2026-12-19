@@ -31,6 +31,7 @@ final class PartitionValueDictionary {
 	static final int INDEX_MAGIC = 0x4c4d4449;
 	static final int INDEX_VERSION = 1;
 	static final int INDEX_HEADER_BYTES = 16;
+	private static final int DATA_HEADER_BYTES = Long.BYTES * 2 + Integer.BYTES * 2;
 	static final int INDEX_SLOT_BYTES = 16;
 	static final ValueLayout.OfInt INT_BIG_ENDIAN = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
 	static final ValueLayout.OfLong LONG_BIG_ENDIAN = ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
@@ -231,6 +232,11 @@ final class PartitionValueDictionary {
 		}
 	}
 
+	// DataOutputStream.size() saturates at Integer.MAX_VALUE even for a valid multi-gigabyte partition.
+	static long nextDataOffset(long offset, int keyLength) {
+		return Math.addExact(offset, DATA_HEADER_BYTES + (long) keyLength);
+	}
+
 	static Path dataPath(Path directory, int partition) {
 		return directory.resolve(String.format(java.util.Locale.ROOT, "dictionary-%05d.bin", partition));
 	}
@@ -241,7 +247,6 @@ final class PartitionValueDictionary {
 
 	static final class PartitionReader implements AutoCloseable {
 
-		private static final int DATA_HEADER_BYTES = Long.BYTES * 2 + Integer.BYTES * 2;
 		private static final int MAX_KEY_BYTES = 1024 * 1024 * 1024;
 
 		private final Arena arena;
