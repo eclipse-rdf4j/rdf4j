@@ -1554,12 +1554,18 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	}
 
 	private void offerIndexedCount(RowState row, LmdbNativeAttemptMetrics metrics,
-			LmdbNativeCandidateOffers<List<BindingSet>> arbiter, LmdbNativeIndexedCount.PreparedCount preparedCount)
+			LmdbNativeCandidateOffers<List<BindingSet>> arbiter, LmdbNativeIndexedCount.PreparedCount preparedCount,
+			boolean soleCandidate)
 			throws IOException {
 		LmdbNativeWork indexedCountWork = indexedCount.estimateWork(row, preparedCount);
 		arbiter.offer(() -> {
 			LmdbNativeStrategyProposal<List<BindingSet>> proposal = estimatedProposal(() -> {
 				Long count = indexedCount.count(row, preparedCount);
+				if (count == null && soleCandidate) {
+					// A predicate plane can lose its exact proof between admission and execution.
+					// Count through the same pinned source when there is no competing plan to retry.
+					count = indexedCount.count(row);
+				}
 				if (count == null) {
 					return null;
 				}
@@ -1603,13 +1609,12 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		boolean replaySafe = !singleAuthority && SlotPlan.encounterOrderReplaySafe(arg);
 		boolean opaque = requiresOpaqueEncounterOrder();
 		var preparedCount = indexedCount == null ? null : indexedCount.prepare(row);
-		// Every admitted channel counts every row. One index statistic per visible source answers the
-		// entire pattern. Keep the full inventory for forced strategies, previews and restricted counts.
-		if (preparedCount != null && preparedCount.predicate() == UNKNOWN
-				&& preparedCount.sourceCount().metadataLookups().isPresent()
+		// Every admitted channel counts every row. A snapshot total or complete predicate-plane
+		// total needs only metadata. Index page walks, previews and forcing keep the full inventory.
+		if (preparedCount != null && preparedCount.sourceCount().metadataLookups().orElse(-1L) >= 0
 				&& replaySafe && !opaque && forcedExecutionStrategy == null && !LmdbNativeStrategyPreview.active()
 				&& havingCondition == null) {
-			offerIndexedCount(row, metrics, arbiter, preparedCount);
+			offerIndexedCount(row, metrics, arbiter, preparedCount, true);
 			return;
 		}
 		if (replaySafe && forcedExecutionStrategy == null && !LmdbNativeStrategyPreview.active()
@@ -1750,7 +1755,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			}
 		}
 		if (indexedCount != null) {
-			offerIndexedCount(row, metrics, arbiter, preparedCount);
+			offerIndexedCount(row, metrics, arbiter, preparedCount, false);
 		}
 		for (NativeGroupStep.Alternative alternative : alternatives) {
 			if (base.isEmpty()) {

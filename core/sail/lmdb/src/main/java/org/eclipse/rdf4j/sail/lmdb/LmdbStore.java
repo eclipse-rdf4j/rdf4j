@@ -48,6 +48,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolverClient;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategyFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.sketch.SketchBasedJoinEstimator;
@@ -576,6 +578,13 @@ public class LmdbStore extends AbstractNotifyingSail
 					}
 				}
 			};
+
+			if (!offlineMaintenance && isNativeQueryEngineEnabled()) {
+				// Discover providers once during repository startup. Query preparation still pins the
+				// current functions, including registrations made after this store was opened.
+				FunctionRegistry.getInstance();
+				TupleFunctionRegistry.getInstance();
+			}
 		} catch (Throwable e) {
 			// LmdbStore initialization failed, release any allocated files
 			try {
