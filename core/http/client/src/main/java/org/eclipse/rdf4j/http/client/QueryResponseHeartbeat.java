@@ -17,6 +17,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Collection;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -139,7 +140,11 @@ public final class QueryResponseHeartbeat implements AutoCloseable {
 	 */
 	public boolean start(QueryResultWriter writer, Runnable progressCallback) {
 		Objects.requireNonNull(writer, "Query result writer was null");
-		return start(writer.getQueryResultFormat(), writer.getWriterConfig(), writer.getSupportedSettings(),
+		var format = writer.getQueryResultFormat();
+		// Only XML whitespace probes need to know whether the writer can suppress its declaration.
+		// Writers may build a new collection on each call to getSupportedSettings().
+		return start(format, writer.getWriterConfig(),
+				progressCallback == null && usesXmlDeclaration(format) ? writer.getSupportedSettings() : List.of(),
 				progressCallback);
 	}
 
@@ -150,7 +155,9 @@ public final class QueryResponseHeartbeat implements AutoCloseable {
 	 */
 	public boolean start(RDFWriter writer) {
 		Objects.requireNonNull(writer, "RDF writer was null");
-		return start(writer.getRDFFormat(), writer.getWriterConfig(), writer.getSupportedSettings());
+		var format = writer.getRDFFormat();
+		return start(format, writer.getWriterConfig(),
+				usesXmlDeclaration(format) ? writer.getSupportedSettings() : List.of());
 	}
 
 	/**
