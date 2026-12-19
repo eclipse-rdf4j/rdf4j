@@ -133,10 +133,8 @@ class LmdbDirectAdjacencyRecoveryTest {
 	}
 
 	/**
-	 * A commit can bump the revision right after a build pins its snapshot. Its record lands in the commit log above
-	 * the pin, and the build replays it before publishing; when the record overflows instead, the build sees the gap
-	 * and a rebuild from a later pin recovers. One byte cannot admit the initial event buffer. The original 4096-byte
-	 * budget fits a single add.
+	 * The worker has finished before the commit lands. With a 4096-byte budget the applier catches up on the initial
+	 * base. With one byte the event buffer cannot be allocated and recovery requires a later build.
 	 */
 	@ParameterizedTest
 	@ValueSource(ints = { 1, 4096 })
@@ -184,7 +182,8 @@ class LmdbDirectAdjacencyRecoveryTest {
 		if (commitBudget == 1) {
 			assertThat(direct.snapshotMetrics().buildsStarted).as("gap needs a later build").isGreaterThan(1);
 		} else {
-			assertThat(direct.snapshotMetrics().buildsStarted).as("replay uses the initial build").isOne();
+			assertThat(direct.snapshotMetrics().buildsStarted).as("the applier catches up on the initial build")
+					.isOne();
 		}
 		assertBeforeAndAfterReopen(sail, 1, 1);
 	}
