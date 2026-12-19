@@ -35,7 +35,10 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	private int polls;
 	private Batch batch;
 
-	// The range is partitioned on roots, never on descendant keys. Cache repeated terminal probes locally.
+	// Each worker edge has a fixed role. Descendants cache terminal probes. An ordered degree-only
+	// driver instead uses these columns for successive roots, including any overflow replay.
+	private int degreeIndex;
+	private int degreeLimit;
 	private final long[] keys = new long[256];
 	private final long[] counts = new long[256];
 
@@ -64,8 +67,25 @@ public final class WeightedTreeCursor implements AutoCloseable {
 		return current = roots.nextKey();
 	}
 
+	// A bulk fill can invalidate the physical row, so expanding and paired edges must use advance().
+	long advanceDegree() {
+		if (degreeIndex == degreeLimit) {
+			KernelRuntime.checkCancelled(signal);
+			degreeLimit = roots.fillRootCounts(keys, 0, counts, 0, keys.length);
+			degreeIndex = 0;
+			if (degreeLimit == 0) {
+				return current = -1L;
+			}
+		}
+		return current = keys[degreeIndex++];
+	}
+
 	public long degree(long key) {
 		if (roots != null) {
+			if (degreeLimit != 0) {
+				assert current == key;
+				return counts[degreeIndex - 1];
+			}
 			return bind(key);
 		}
 		int index = slot(key);
@@ -256,6 +276,7 @@ public final class WeightedTreeCursor implements AutoCloseable {
 		if (roots != null) {
 			var previous = roots;
 			roots = null;
+			degreeIndex = degreeLimit = 0;
 			previous.close();
 		}
 	}

@@ -49,10 +49,14 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 
 	// Input ordinals only. Neither predicate IDs nor source objects enter a compiled shape.
 	record Factor(Mode mode, int edge, int pair, List<Factor> children) {
+		private boolean degreeOnly() {
+			return mode == Mode.EDGE && pair < 0 && children.isEmpty();
+		}
+
 		private int terminalChild() {
 			if (pair < 0 && children.size() == 1) {
 				var child = children.getFirst();
-				if (child.mode == Mode.EDGE && child.pair < 0 && child.children.isEmpty()) {
+				if (child.degreeOnly()) {
 					return child.edge;
 				}
 			}
@@ -341,7 +345,15 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 			LmdbNativeStructuralFilter.Bound filter, GroupConsumer groups) {
 		long total = 0L;
 		BigInteger high = BigInteger.ZERO;
-		for (long key; (key = cursors[driver].advance()) != -1L;) {
+		var roots = cursors[driver];
+		boolean degreeOnly = false;
+		for (var factor : factors) {
+			if (factor.edge == driver) {
+				degreeOnly = factor.degreeOnly();
+				break;
+			}
+		}
+		for (long key; (key = degreeOnly ? roots.advanceDegree() : roots.advance()) != -1L;) {
 			if (filter != null && !filter.test(key)) {
 				continue;
 			}
@@ -381,7 +393,7 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 			case NOT_EXISTS -> 1L - reduce(f.children, inputs, key, true);
 			case EDGE -> {
 				var edge = inputs[f.edge];
-				if (f.children.isEmpty() && f.pair < 0) {
+				if (f.degreeOnly()) {
 					yield edge.degree(key);
 				}
 				int terminal = f.terminalChild();
@@ -424,7 +436,7 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 			case NOT_EXISTS -> BigInteger.valueOf(1 - wide(f.children, inputs, key).signum());
 			case EDGE -> {
 				var edge = inputs[f.edge];
-				if (f.children.isEmpty() && f.pair < 0) {
+				if (f.degreeOnly()) {
 					yield BigInteger.valueOf(edge.degree(key));
 				}
 				var pair = f.pair < 0 ? null : inputs[f.pair];
@@ -469,7 +481,7 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 			String value;
 			if (f.mode == Mode.EDGE) {
 				String edge = "e[" + f.edge + "]";
-				if (f.children.isEmpty() && f.pair < 0) {
+				if (f.degreeOnly()) {
 					value = edge + ".degree(" + key + ")";
 				} else if (f.terminalChild() >= 0) {
 					value = edge + ".sumDegrees(" + key + ",e[" + f.terminalChild() + "]," + presence + ")";
