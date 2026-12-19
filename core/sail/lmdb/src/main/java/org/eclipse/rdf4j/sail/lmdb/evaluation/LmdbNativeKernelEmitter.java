@@ -1288,6 +1288,16 @@ final class LmdbNativeKernelEmitter {
 							.append(";\n");
 				}
 			}
+			for (int i = 0; i < kernel.requirements.memberships.size(); i++) {
+				int[] indices = kernel.requirements.memberships.get(i).constantIndices;
+				source.append("    private static final int[] memberIndices")
+						.append(i)
+						.append(" = new int[] {");
+				for (int index : indices) {
+					source.append(index).append(',');
+				}
+				source.append("};\n    private long[] members").append(i).append(";\n");
+			}
 			for (int i = 0; i < kernel.requirements.constants; i++) {
 				source.append("    private long c").append(i).append(";\n");
 			}
@@ -1740,6 +1750,13 @@ final class LmdbNativeKernelEmitter {
 					"        aggregateMemory = KernelRuntime.AggregateMemory.forLedger(context.groupMemoryLedger());\n")
 					.append("        aggregateArrayBytes = 0L;\n")
 					.append("        ran = false;\n");
+			for (int i = 0; i < kernel.requirements.memberships.size(); i++) {
+				source.append("        members")
+						.append(i)
+						.append(" = KernelRuntime.bindMembership(context.constants, memberIndices")
+						.append(i)
+						.append(", aggregateMemory);\n");
+			}
 			for (int i = 0; i < presenceSites; i++) {
 				source.append("        presence").append(i).append(" = new KernelRuntime.RunPresence();\n");
 			}
@@ -2174,6 +2191,9 @@ final class LmdbNativeKernelEmitter {
 		private void emitClose(StringBuilder source) {
 			source.append("    public void close() {\n")
 					.append("        if (closed) return;\n        closed = true;\n");
+			for (int i = 0; i < kernel.requirements.memberships.size(); i++) {
+				source.append("        members").append(i).append(" = null;\n");
+			}
 			if (usesRunCounts) {
 				source.append("        runCounts = null;\n");
 			}
@@ -5496,6 +5516,11 @@ final class LmdbNativeKernelEmitter {
 			}
 			if (node instanceof FilterInConstants) {
 				FilterInConstants filter = (FilterInConstants) node;
+				int site = kernel.requirements.memberships.indexOf(filter);
+				if (site >= 0) {
+					return "KernelRuntime.containsConstant(" + filter.value.token() + ", members" + site
+							+ ", context.constants, memberIndices" + site + ")";
+				}
 				StringBuilder condition = new StringBuilder("(");
 				for (int i = 0; i < filter.constantIndices.length; i++) {
 					condition.append(i == 0 ? "" : " || ")

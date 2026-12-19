@@ -498,6 +498,8 @@ final class LmdbNativeKernelIr {
 
 	/** Aggregated resource-index maxima used by the emitter to declare fields. */
 	static class Requirements {
+		List<FilterInConstants> memberships = List.of();
+
 		int adjacencies;
 		int constants;
 		int entries;
@@ -2277,6 +2279,12 @@ final class LmdbNativeKernelIr {
 
 		@Override
 		void requirements(Requirements requirements) {
+			if (constantIndices.length >= 16 && !requirements.memberships.contains(this)) {
+				if (requirements.memberships.isEmpty()) {
+					requirements.memberships = new ArrayList<>();
+				}
+				requirements.memberships.add(this);
+			}
 			requirements.operand(value);
 			for (int index : constantIndices) {
 				requirements.constantIndex(index);

@@ -929,6 +929,34 @@ public final class KernelRuntime {
 		return (int) capacity;
 	}
 
+	/** Bind a private sorted copy for a residual ID guard. Only the index positions belong to the compiled shape. */
+	@InternalUseOnly
+	public static long[] bindMembership(long[] constants, int[] indices, AggregateMemory memory) {
+		if (!memory.tryReserveIfAvailable(aggregateArrayBytes(indices.length, Long.BYTES))) {
+			return null;
+		}
+		long[] sorted = new long[indices.length];
+		for (int i = 0; i < indices.length; i++) {
+			sorted[i] = constants[indices[i]];
+		}
+		Arrays.sort(sorted);
+		return sorted;
+	}
+
+	/** Both execution engines keep the original comparison semantics when the optional index is refused. */
+	@InternalUseOnly
+	public static boolean containsConstant(long value, long[] sorted, long[] constants, int[] indices) {
+		if (sorted != null) {
+			return Arrays.binarySearch(sorted, value) >= 0;
+		}
+		for (int index : indices) {
+			if (constants[index] == value) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/** Returns the checked footprint used for one primitive aggregate array. */
 	public static long aggregateArrayBytes(long elements, long elementBytes) {
 		if (elements < 0L || elementBytes < 0L) {

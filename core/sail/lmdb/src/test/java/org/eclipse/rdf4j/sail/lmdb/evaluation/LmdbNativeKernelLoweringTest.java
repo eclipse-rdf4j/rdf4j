@@ -1471,6 +1471,40 @@ class LmdbNativeKernelLoweringTest {
 	}
 
 	@Test
+	void largeResourceInRemainsAResidualGuardAfterJoinLowering() {
+		var source = new StubSource();
+		long[] ids = new long[1000];
+		for (int i = 0; i < ids.length; i++) {
+			ids[i] = ((long) (1001 - i) << 7) | 2;
+		}
+		var membership = new MaskedFilter(new ValueSetFilter(source, 2, ids), 1L << 2);
+		var join = new MultiJoinPlan(
+				new SlotPlan[] { pattern(Term.slot(0), Term.slot(1)), pattern(Term.slot(1), Term.slot(2)) },
+				new MaskedFilter[] { membership });
+		var row = freshRow(source);
+		try {
+			var lowered = LmdbNativeKernelLowering.lowerRows(join, row, null);
+			assertNotNull(lowered);
+			var guards = lowered.kernel.pipeline.stream()
+					.filter(LmdbNativeKernelIr.FilterInConstants.class::isInstance)
+					.map(LmdbNativeKernelIr.FilterInConstants.class::cast)
+					.toList();
+			assertEquals(1, guards.size());
+			var guard = guards.getFirst();
+			assertTrue(guard.domain >= 0);
+			assertEquals(ids.length, guard.constantIndices.length);
+			for (int i = 0; i < ids.length; i++) {
+				assertEquals(ids[i], lowered.bindings.constants[guard.constantIndices[i]]);
+			}
+			assertTrue(lowered.bindings.residualFilters.isEmpty());
+			String code = LmdbNativeKernelEmitter.emit(lowered.kernel);
+			assertFalse(code.contains(" == c999"), "large residual must avoid an emitted comparison per ID");
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
 	void filterTiersAssignIdAndHookForReplaySafePlan() {
 		StubSource source = new StubSource();
 		// id tier: slot-vs-slot NE with a subject-assured operand

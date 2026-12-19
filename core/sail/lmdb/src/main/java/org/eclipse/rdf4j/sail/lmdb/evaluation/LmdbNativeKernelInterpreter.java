@@ -232,6 +232,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private final PullRestoreTestMode pullRestoreTestMode;
 
 	private KernelContext context;
+	private long[][] memberships;
 	private KernelHooks hooks;
 	private KernelHooks keyHooks;
 	private boolean directScalarEvaluation;
@@ -393,6 +394,14 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private void bindOpen(KernelContext context) {
 		this.context = context;
 		this.aggregateMemory = KernelRuntime.AggregateMemory.forLedger(context.groupMemoryLedger());
+		var guards = kernel.requirements.memberships;
+		if (!guards.isEmpty()) {
+			memberships = new long[guards.size()][];
+			for (int i = 0; i < guards.size(); i++) {
+				memberships[i] = KernelRuntime.bindMembership(context.constants, guards.get(i).constantIndices,
+						aggregateMemory);
+			}
+		}
 		this.ran = false;
 		this.outCount = 0;
 		this.outPos = 0;
@@ -635,6 +644,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		optionalReplayBudget = null;
 		chargeAggregateOutput = false;
 		context = null;
+		memberships = null;
 		hooks = null;
 		keyHooks = null;
 		cancel = null;
@@ -5857,12 +5867,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		if (node instanceof FilterInConstants) {
 			FilterInConstants filter = (FilterInConstants) node;
 			long value = read(filter.value);
-			for (int index : filter.constantIndices) {
-				if (value == context.constants[index]) {
-					return true;
-				}
-			}
-			return false;
+			int site = memberships == null ? -1 : kernel.requirements.memberships.indexOf(filter);
+			return KernelRuntime.containsConstant(value, site < 0 ? null : memberships[site], context.constants,
+					filter.constantIndices);
 		}
 		if (node instanceof FilterRangeUnsigned) {
 			FilterRangeUnsigned filter = (FilterRangeUnsigned) node;

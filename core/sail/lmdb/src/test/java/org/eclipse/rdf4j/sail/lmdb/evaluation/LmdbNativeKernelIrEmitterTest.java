@@ -46,6 +46,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbDecodedNativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
@@ -409,6 +410,54 @@ class LmdbNativeKernelIrEmitterTest {
 	// ------------------------------------------------------------------
 	// Filters
 	// ------------------------------------------------------------------
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void residualInUsesOnlyCurrentBindingsAndPreservesInputBags(boolean compiled) throws Exception {
+		int[] indices = new int[1000];
+		for (int i = 0; i < indices.length; i++) {
+			indices[i] = indices.length - i;
+		}
+		indices[999] = indices[0];
+		var filter = new FilterInConstants(Operand.col(0), indices, 1, "membership");
+		var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+		var execution = compiled ? KernelCompilationTestSupport.compile(ir) : LmdbNativeKernelInterpreter.forRows(ir);
+		assertNotNull(execution);
+		for (long budget : new long[] { 65536, 64 }) {
+			var manager = LmdbQueryMemoryManager.createForTesting(budget, budget);
+			try (var ledger = manager.openQuery()) {
+				try {
+					for (long base : new long[] { 0, 2000 }) {
+						long[] constants = new long[1001];
+						for (int i = 0; i < constants.length; i++) {
+							constants[i] = ((base + i + 1) << 7) | 2;
+						}
+						long[] copy = constants.clone();
+						long[] input = { 386, 386, 130, 258, -1, 256386, 256386 };
+						long[] sip = new long[indices.length];
+						for (int i = 0; i < indices.length; i++) {
+							sip[i] = constants[indices[i]];
+						}
+						long[] original = sip.clone();
+						execution.bind(
+								context().domains(input, sip).constants(constants).build().withMemoryLedger(ledger));
+						long[] out = new long[1];
+						for (int i = 0; i < 2; i++) {
+							assertEquals(1, execution.fill(out, 1));
+							assertEquals(base == 0 ? 386L : 256386L, out[0]);
+						}
+						assertEquals(0, execution.fill(out, 1));
+						assertArrayEquals(copy, constants);
+						assertArrayEquals(original, sip);
+						assertEquals(budget == 64 ? 0 : 8016, ledger.usedBytes());
+					}
+				} finally {
+					execution.close();
+				}
+				assertEquals(0, ledger.usedBytes());
+			}
+		}
+	}
 
 	@Test
 	void filterIdPrimitivesGuardRows() throws Exception {
