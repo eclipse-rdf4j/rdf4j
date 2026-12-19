@@ -1035,6 +1035,18 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 						: scope.operationAttempt.transactionAdmission != transactionAdmissionLease);
 	}
 
+	/** Map growth of another connection's commit asks for the snapshots an idle transaction keeps for its mutations. */
+	boolean releaseIdleMutationDatasetsForGrowth() throws SailException {
+		return tryReleaseIdleMutationDatasets();
+	}
+
+	/**
+	 * Whether a running update operation closes the results it reads, such as those of its WHERE clause, at its end.
+	 */
+	boolean runsUpdateThatGrowthMayAwait() {
+		return isUpdateReleasingReadsAtEnd();
+	}
+
 	private void releaseTransactionReadView() {
 		synchronized (readViewLock) {
 			if (transactionReadView != null) {
@@ -3440,7 +3452,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			admitValueCleanupProducer(admission);
 		}
 		if (admission != null) {
-			admission.markWriteIntent();
+			// Only the first write can meet a frozen upgrade, so later ones skip the checks.
+			admission.markWriteIntent(!transactionWriteAttempted && isTransactionUnobserved());
 		}
 		synchronized (readAttemptLock) {
 			transactionWriteAttempted = true;
@@ -3453,19 +3466,25 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			if (admission != null && admission.cleanupProducerAdmitted()) {
 				return;
 			}
-			boolean mayWait;
-			synchronized (readAttemptLock) {
-				mayWait = !transactionObserved && activeReadOperations == 0 && activeReadCreations == 0
-						&& operationReadAttempts.isEmpty() && replayableIterations.isEmpty();
-			}
-			synchronized (readViewLock) {
-				mayWait &= transactionReadView == null;
-			}
+			boolean mayWait = isTransactionUnobserved();
 			// Keep concurrent reads on this same connection from opening a new native view during the wait.
 			// Existing views require nonblocking admission; no writer/publication ownership is acquired here.
 			lmdbStore.getBackingStore().admitValueCleanupProducer(this, mayWait);
 		} finally {
 			valueCleanupAdmissionGate.unlock();
+		}
+	}
+
+	/** Whether the transaction has exposed no result, has no read in progress and holds no transaction read view. */
+	private boolean isTransactionUnobserved() {
+		synchronized (readAttemptLock) {
+			if (transactionObserved || activeReadOperations != 0 || activeReadCreations != 0
+					|| !operationReadAttempts.isEmpty() || !replayableIterations.isEmpty()) {
+				return false;
+			}
+		}
+		synchronized (readViewLock) {
+			return transactionReadView == null;
 		}
 	}
 

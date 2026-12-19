@@ -23,9 +23,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
 import java.util.function.Supplier;
@@ -103,6 +105,19 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * The state of store for outstanding operations.
 	 */
 	private final Map<UpdateContext, SailDataset> datasets = new HashMap<>();
+
+	/**
+	 * The sources of active update operations at an isolated level, whose datasets are opened by the first mutation
+	 * that reads. Other threads may check without the lock whether an update is active.
+	 */
+	private final Map<UpdateContext, SailSource> updateSources = new ConcurrentHashMap<>();
+
+	/**
+	 * Guards {@link #datasets}, {@link #updateSources}, {@link #explicitSinks} and the inferred mutation state. It is
+	 * held for as long as a mutation reads from one of these datasets, so a thread that obtains it knows that they are
+	 * idle.
+	 */
+	private final ReentrantLock datasetsLock = new ReentrantLock();
 
 	/**
 	 * Outstanding changes that are underway, but not yet realized, by an active operation.
@@ -753,6 +768,17 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		}
 	}
 
+	/**
+	 * Opens the sink and both datasets that inferred mutations use, or only the datasets if they were released while
+	 * the sink buffers changes.
+	 */
+	private void ensureInferredMutationState(IsolationLevel level) throws SailException {
+		if (inferredOnlySink == null || explicitOnlyDataset == null || inferredOnlyDataset == null) {
+			assert explicitOnlyDataset == null && inferredOnlyDataset == null : "both datasets share one read view";
+			acquireInferredAndExplicitDatasets(level);
+		}
+	}
+
 	private void acquireInferredAndExplicitDatasets(IsolationLevel level) throws SailException {
 		SailSource inferredBranch = branch(IncludeInferred.inferredOnly);
 		SailSource explicitBranch = branch(IncludeInferred.explicitOnly);
@@ -766,7 +792,9 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			try {
 				inferredDataset = inferredBranch.dataset(level);
 				explicitDataset = explicitBranch.dataset(level);
-				inferredSink = openSink(inferredBranch, level);
+				if (inferredOnlySink == null) {
+					inferredSink = openSink(inferredBranch, level);
+				}
 			} catch (Throwable acquisitionFailure) {
 				failure = acquisitionFailure;
 			}
@@ -778,7 +806,9 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			}
 			inferredOnlyDataset = inferredDataset;
 			explicitOnlyDataset = explicitDataset;
-			inferredOnlySink = inferredSink;
+			if (inferredSink != null) {
+				inferredOnlySink = inferredSink;
+			}
 			return null;
 		}, true);
 	}
@@ -1042,9 +1072,11 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	@InternalUseOnly
 	protected final void releaseReadDatasetsBeforePrepare() throws SailException {
 		List<SailDataset> toCloseDatasets = new ArrayList<>();
-		synchronized (datasets) {
+		datasetsLock.lock();
+		try {
 			toCloseDatasets.addAll(datasets.values());
 			datasets.clear();
+			updateSources.clear();
 			if (explicitOnlyDataset != null) {
 				toCloseDatasets.add(explicitOnlyDataset);
 				explicitOnlyDataset = null;
@@ -1053,6 +1085,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 				toCloseDatasets.add(inferredOnlyDataset);
 				inferredOnlyDataset = null;
 			}
+		} finally {
+			datasetsLock.unlock();
 		}
 
 		Throwable failure = null;
@@ -1079,6 +1113,65 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		}
 	}
 
+	/**
+	 * Closes the read datasets that mutations of the current transaction keep between statements, if no mutation is
+	 * using them. This covers direct, inferred and update-operation writes, but not results that are still being read.
+	 * The next mutation that needs a dataset opens a new one; buffered changes are not affected. Transactions at
+	 * {@link IsolationLevels#SNAPSHOT} or higher keep their datasets, because their reads must not move to a newer
+	 * state. This method never waits, and may be called from any thread.
+	 *
+	 * @return {@code true} if a dataset was closed or a mutation is currently using this connection, so that it is
+	 *         worth checking again whether the dataset still holds resources; {@code false} if there is nothing to
+	 *         release
+	 */
+	@InternalUseOnly
+	protected final boolean tryReleaseIdleMutationDatasets() throws SailException {
+		if (!datasetsLock.tryLock()) {
+			return true;
+		}
+		try {
+			if (!mayReplaceReadDatasets()) {
+				return false;
+			}
+			List<SailDataset> idle = new ArrayList<>(datasets.values());
+			datasets.clear();
+			if (explicitOnlyDataset != null) {
+				idle.add(explicitOnlyDataset);
+				explicitOnlyDataset = null;
+			}
+			if (inferredOnlyDataset != null) {
+				idle.add(inferredOnlyDataset);
+				inferredOnlyDataset = null;
+			}
+			Throwable failure = null;
+			for (SailDataset dataset : idle) {
+				failure = closeResource(failure, dataset);
+			}
+			if (failure != null) {
+				rethrow(failure);
+			}
+			return !idle.isEmpty();
+		} finally {
+			datasetsLock.unlock();
+		}
+	}
+
+	/**
+	 * Returns whether the current transaction runs an update operation that does not keep its read resources after it
+	 * ends, so that another thread may wait for them. This method never waits, and may be called from any thread.
+	 */
+	@InternalUseOnly
+	protected final boolean isUpdateReleasingReadsAtEnd() {
+		return !updateSources.isEmpty() && mayReplaceReadDatasets();
+	}
+
+	/** Below {@link IsolationLevels#SNAPSHOT}, an isolated transaction may read from a newer state each time. */
+	private boolean mayReplaceReadDatasets() {
+		IsolationLevel level = getTransactionIsolation();
+		return level != null && !IsolationLevels.NONE.isCompatibleWith(level)
+				&& !level.isCompatibleWith(IsolationLevels.SNAPSHOT);
+	}
+
 	private void closeTransactionBranchesForReadReplay() throws SailException {
 		closeTransactionBranches(false, true);
 	}
@@ -1089,9 +1182,11 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 
 	private void closeTransactionBranches(boolean resetQueryEvaluationMode, boolean abandonUnobserved)
 			throws SailException {
-		synchronized (datasets) {
+		datasetsLock.lock();
+		try {
 			List<SailDataset> toCloseDatasets = new ArrayList<>();
 			List<SailSink> toCloseExplicitSinks = new ArrayList<>();
+			updateSources.clear();
 			if (abandonUnobserved) {
 				toCloseDatasets.addAll(datasets.values());
 				datasets.clear();
@@ -1144,6 +1239,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			if (failure != null) {
 				rethrow(failure);
 			}
+		} finally {
+			datasetsLock.unlock();
 		}
 
 	}
@@ -1177,8 +1274,9 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		if (op != null) {
 			IsolationLevel level = getIsolationLevel();
 			flush();
-			synchronized (datasets) {
-				assert !datasets.containsKey(op);
+			datasetsLock.lock();
+			try {
+				assert !explicitSinks.containsKey(op);
 				SailSource source;
 				if (op.isIncludeInferred() && inferredOnlyBranch == null) {
 					// IsolationLevels.NONE
@@ -1190,10 +1288,32 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 				} else {
 					source = branch(IncludeInferred.explicitOnly);
 				}
-				datasets.put(op, acquireMutationDataset(source, level));
+				if (IsolationLevels.NONE.isCompatibleWith(level)) {
+					// Writes may reach the store at once, so a dataset opened later would include this update's own.
+					datasets.put(op, acquireMutationDataset(source, level));
+				} else {
+					updateSources.put(op, source);
+				}
 				explicitSinks.put(op, openSink(source, level));
+			} finally {
+				datasetsLock.unlock();
 			}
 		}
+	}
+
+	/**
+	 * Returns the dataset that mutations of the given operation read from, opening it if necessary. The caller holds
+	 * {@link #datasetsLock} for as long as it uses the dataset.
+	 */
+	private SailDataset mutationDataset(UpdateContext op) throws SailException {
+		SailDataset dataset = datasets.get(op);
+		if (dataset == null) {
+			SailSource source = op == null ? branch(IncludeInferred.explicitOnly) : updateSources.get(op);
+			assert source != null : "the update operation has not been started";
+			dataset = acquireMutationDataset(source, getIsolationLevel());
+			datasets.put(op, dataset);
+		}
+		return dataset;
 	}
 
 	@Override
@@ -1201,23 +1321,18 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			throws SailException {
 		verifyIsOpen();
 		verifyIsActive();
-		synchronized (datasets) {
+		datasetsLock.lock();
+		try {
 			// Sample the listener state once: a pure insertion consumes no read view, but a listener needs the
 			// dataset to preserve duplicate notifications. The notification path below must follow the same
 			// decision even when a listener registers concurrently.
 			boolean notifyListeners = hasConnectionListeners();
-			if (op == null && (!explicitSinks.containsKey(null)
-					|| notifyListeners && !datasets.containsKey(null))) {
-				SailSource source = branch(IncludeInferred.explicitOnly);
-				if (notifyListeners && !datasets.containsKey(null)) {
-					datasets.put(null, acquireMutationDataset(source, getIsolationLevel()));
-				}
-				if (!explicitSinks.containsKey(null)) {
-					explicitSinks.put(null, openSink(source, getIsolationLevel()));
-				}
-			}
-			assert explicitSinks.containsKey(op);
-			add(subj, pred, obj, datasets.get(op), explicitSinks.get(op), notifyListeners, contexts);
+			SailDataset dataset = notifyListeners ? mutationDataset(op) : null;
+			SailSink sink = op == null ? explicitInsertionSink() : explicitSinks.get(op);
+			assert sink != null;
+			add(subj, pred, obj, dataset, sink, notifyListeners, contexts);
+		} finally {
+			datasetsLock.unlock();
 		}
 		if (op != null) {
 			recordDataImportMetricsStatementsAdded(contexts);
@@ -1235,7 +1350,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		if (hasConnectionListeners()) {
 			return super.addStatementsInternal(statements, contexts);
 		}
-		synchronized (datasets) {
+		datasetsLock.lock();
+		try {
 			if (bulkApprovalOwner() != getClass()) {
 				long count = 0;
 				for (Statement statement : statements) {
@@ -1289,6 +1405,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 				trackedStatements = trackedIterator::get;
 			}
 			return sink.approveAll(trackedStatements, contexts);
+		} finally {
+			datasetsLock.unlock();
 		}
 	}
 
@@ -1331,23 +1449,25 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			throws SailException {
 		verifyIsOpen();
 		verifyIsActive();
-		synchronized (datasets) {
-			if (op == null && !datasets.containsKey(null)) {
-				SailSource source = branch(IncludeInferred.explicitOnly);
-				datasets.put(null, acquireMutationDataset(source, getIsolationLevel()));
-				if (!explicitSinks.containsKey(null)) {
-					explicitSinks.put(null, openSink(source, getIsolationLevel()));
-				}
-			}
-			assert explicitSinks.containsKey(op);
-			remove(subj, pred, obj, false, datasets.get(op), explicitSinks.get(op), contexts);
+		datasetsLock.lock();
+		try {
+			SailDataset dataset = mutationDataset(op);
+			SailSink sink = op == null ? explicitInsertionSink() : explicitSinks.get(op);
+			assert sink != null;
+			remove(subj, pred, obj, false, dataset, sink, contexts);
+		} finally {
+			datasetsLock.unlock();
 		}
 		removeStatementsInternal(subj, pred, obj, contexts);
 	}
 
 	@Override
 	protected void endUpdateInternal(UpdateContext op) throws SailException {
-		synchronized (datasets) {
+		datasetsLock.lock();
+		try {
+			if (op != null) {
+				updateSources.remove(op);
+			}
 			if (inferredOnlySink == null && explicitOnlyDataset == null && inferredOnlyDataset == null
 					&& datasets.isEmpty() && explicitSinks.isEmpty()) {
 				return;
@@ -1406,6 +1526,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 					}
 				}
 			}
+		} finally {
+			datasetsLock.unlock();
 		}
 	}
 
@@ -1414,10 +1536,9 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		verifyIsOpen();
 		verifyIsActive();
 		IsolationLevel level = getIsolationLevel();
-		synchronized (datasets) {
-			if (inferredOnlySink == null) {
-				acquireInferredAndExplicitDatasets(level);
-			}
+		datasetsLock.lock();
+		try {
+			ensureInferredMutationState(level);
 			boolean modified = false;
 			if (contexts.length == 0 || contexts.length == 1 && contexts[0] == null) {
 				if (!hasStatement(explicitOnlyDataset, subj, pred, obj, NULL_CTX)) {
@@ -1459,6 +1580,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 				}
 			}
 			return modified;
+		} finally {
+			datasetsLock.unlock();
 		}
 	}
 
@@ -1512,17 +1635,18 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			throws SailException {
 		verifyIsOpen();
 		verifyIsActive();
-		synchronized (datasets) {
+		datasetsLock.lock();
+		try {
 			IsolationLevel level = getIsolationLevel();
-			if (inferredOnlySink == null) {
-				acquireInferredAndExplicitDatasets(level);
-			}
+			ensureInferredMutationState(level);
 			removeStatementsInternal(subj, pred, obj, contexts);
 			boolean removed = remove(subj, pred, obj, true, inferredOnlyDataset, inferredOnlySink, contexts);
 			if (removed) {
 				setStatementsRemoved();
 			}
 			return removed;
+		} finally {
+			datasetsLock.unlock();
 		}
 	}
 
@@ -1553,19 +1677,16 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	protected void clearInternal(Resource... contexts) throws SailException {
 		verifyIsOpen();
 		verifyIsActive();
-		synchronized (datasets) {
-			if (!datasets.containsKey(null)) {
-				SailSource source = branch(IncludeInferred.explicitOnly);
-				datasets.put(null, acquireMutationDataset(source, getIsolationLevel()));
-				if (!explicitSinks.containsKey(null)) {
-					explicitSinks.put(null, openSink(source, getIsolationLevel()));
-				}
-			}
-			assert explicitSinks.containsKey(null);
+		datasetsLock.lock();
+		try {
+			SailDataset dataset = mutationDataset(null);
+			SailSink sink = explicitInsertionSink();
 			if (this.hasConnectionListeners()) {
-				remove(null, null, null, false, datasets.get(null), explicitSinks.get(null), contexts);
+				remove(null, null, null, false, dataset, sink, contexts);
 			}
-			explicitSinks.get(null).clear(contexts);
+			sink.clear(contexts);
+		} finally {
+			datasetsLock.unlock();
 		}
 	}
 
@@ -1573,16 +1694,16 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	public void clearInferred(Resource... contexts) throws SailException {
 		verifyIsOpen();
 		verifyIsActive();
-		synchronized (datasets) {
-			if (inferredOnlySink == null) {
-				IsolationLevel level = getIsolationLevel();
-				acquireInferredAndExplicitDatasets(level);
-			}
+		datasetsLock.lock();
+		try {
+			ensureInferredMutationState(getIsolationLevel());
 			if (this.hasConnectionListeners()) {
 				remove(null, null, null, true, inferredOnlyDataset, inferredOnlySink, contexts);
 			}
 			inferredOnlySink.clear(contexts);
 			setStatementsRemoved();
+		} finally {
+			datasetsLock.unlock();
 		}
 	}
 
