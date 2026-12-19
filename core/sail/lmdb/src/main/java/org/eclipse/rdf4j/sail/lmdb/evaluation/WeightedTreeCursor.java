@@ -74,7 +74,10 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	long advanceDegree() {
 		if (degreeIndex == degreeLimit) {
 			KernelRuntime.checkCancelled(signal);
-			degreeLimit = roots.fillRootCounts(keys, 0, counts, 0, keys.length);
+			int filled = roots.fillRootCounts(keys, 0, counts, 0, keys.length);
+			// Cancellation can arrive after the last physical poll, even on an empty final fill.
+			KernelRuntime.checkCancelled(signal);
+			degreeLimit = filled;
 			degreeIndex = 0;
 			if (degreeLimit == 0) {
 				return current = -1L;
