@@ -23,6 +23,10 @@ import org.junit.jupiter.api.Test;
 
 class LmdbNativeAdjacencyBatchContractTest {
 
+	private static final long IRI_ROOT = ValueIds.createId(ValueIds.T_URI, 1);
+	private static final long INTEGER_NEIGHBOR = ValueIds.createCoreLiteralReferenceId(1, CoreDatatype.XSD.INTEGER);
+	private static final long DOUBLE_NEIGHBOR = 513L;
+
 	@Test
 	void exposesPhysicalGrainsAndPrimitiveAdjacencyBatches() throws Exception {
 		Class<?> grain = Class.forName(LmdbNativeKernelIr.class.getName() + "$Grain");
@@ -61,7 +65,7 @@ class LmdbNativeAdjacencyBatchContractTest {
 			assertThat(roots.flags()).startsWith(0);
 
 			assertThat(cursor.fillRoots(7, roots)).isEqualTo(1);
-			assertThat(roots.rootIds()).startsWith(22L);
+			assertThat(roots.rootIds()).startsWith(IRI_ROOT);
 			assertThat(roots.runHandles()).startsWith(2L);
 			assertThat(roots.quadMultiplicities()).startsWith(1L);
 			assertThat(cursor.fillRoots(7, roots)).isZero();
@@ -71,10 +75,10 @@ class LmdbNativeAdjacencyBatchContractTest {
 			assertThat(cursor.advance()).isTrue();
 			NativeAdjacency.FiberBatch fibers = new NativeAdjacency.FiberBatch(1);
 			assertThat(cursor.fillFibers(fibers)).isEqualTo(1);
-			assertThat(fibers.neighborIds()).startsWith(100L);
+			assertThat(fibers.neighborIds()).startsWith(INTEGER_NEIGHBOR);
 			assertThat(fibers.contextMultiplicities()).startsWith(2L);
 			assertThat(cursor.fillFibers(fibers)).isEqualTo(1);
-			assertThat(fibers.neighborIds()).startsWith(101L);
+			assertThat(fibers.neighborIds()).startsWith(DOUBLE_NEIGHBOR);
 			assertThat(fibers.contextMultiplicities()).startsWith(1L);
 			assertThat(cursor.fillFibers(fibers)).isZero();
 		}
@@ -152,11 +156,11 @@ class LmdbNativeAdjacencyBatchContractTest {
 	}
 
 	private static final class BatchFixtureAdjacency implements NativeAdjacency {
-		private final long[][] rows = { { 100L, 100L, 101L }, { 200L } };
+		private final long[][] rows = { { INTEGER_NEIGHBOR, INTEGER_NEIGHBOR, DOUBLE_NEIGHBOR }, { 200L } };
 
 		@Override
 		public long find(long key) {
-			return key == 11L ? 1L : key == 22L ? 2L : NOT_FOUND;
+			return key == 11L ? 1L : key == IRI_ROOT ? 2L : NOT_FOUND;
 		}
 
 		@Override
@@ -191,7 +195,7 @@ class LmdbNativeAdjacencyBatchContractTest {
 
 		@Override
 		public long keyAt(long keyOrdinal) {
-			return keyOrdinal == 0L ? 11L : 22L;
+			return keyOrdinal == 0L ? 11L : IRI_ROOT;
 		}
 	}
 

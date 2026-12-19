@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 /**
  * A closed interval of estimated work, used to compare execution strategies without pretending to a precision the
@@ -909,16 +910,7 @@ record LmdbNativeWork(double low, double high) {
 	 * Scheduling intercept used by parallel proposals, configurable for machine calibration and deterministic tests.
 	 */
 	static double parallelStartupCost() {
-		String configured = System.getProperty(PARALLEL_STARTUP_COST_PROPERTY);
-		if (configured == null) {
-			return PARALLEL_STARTUP_COST;
-		}
-		try {
-			double parsed = Double.parseDouble(configured);
-			return Double.isFinite(parsed) && parsed >= 0D ? parsed : PARALLEL_STARTUP_COST;
-		} catch (NumberFormatException ignored) {
-			return PARALLEL_STARTUP_COST;
-		}
+		return LmdbRuntimeProperties.active().parallelStartupWork();
 	}
 
 	/** Serial factorization scans each physical leg once across its prefix keys instead of enumerating the product. */

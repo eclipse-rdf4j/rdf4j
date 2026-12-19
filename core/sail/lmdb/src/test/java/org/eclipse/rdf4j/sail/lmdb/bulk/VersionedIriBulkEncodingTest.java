@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.base.AbstractIRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbNativeBulkStore;
@@ -44,6 +45,58 @@ class VersionedIriBulkEncodingTest {
 
 	@TempDir
 	Path temporaryDirectory;
+
+	@Test
+	void repeatedIriRolesReuseTheCanonicalNamespaceDuringStaging() throws Exception {
+		var factory = SimpleValueFactory.getInstance();
+		int[] reads = { 0 };
+		IRI iri = new AbstractIRI() {
+			private static final long serialVersionUID = 1L;
+
+			@Override
+			public String getNamespace() {
+				return "urn:canonical:";
+			}
+
+			@Override
+			public String getLocalName() {
+				return "nested:term";
+			}
+
+			@Override
+			public String stringValue() {
+				reads[0]++;
+				return super.stringValue();
+			}
+		};
+		var statement = factory.createStatement(iri, iri, iri, iri);
+		reads[0] = 0;
+		var config = new LmdbStoreConfig("spoc").setInlineLiterals(false);
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(temporaryDirectory, config, PARTITIONS,
+				OPEN_FILES, MEMORY_BUDGET, BulkCompression.NONE)) {
+			for (int i = 0; i < 32; i++) {
+				stager.writeStatement(statement);
+			}
+			staged = stager.stagedInput();
+		}
+		// One lexical read per occurrence, plus at most one namespace lookup per role.
+		assertThat(reads[0]).isLessThanOrEqualTo(32 * 4 + 4);
+		assertThat(staged.statements()).isEqualTo(32);
+		Map<String, Integer> stagedRoles = new HashMap<>();
+		for (int partition = 0; partition < PARTITIONS; partition++) {
+			staged.forEachPartitionValue(partition, (ignored, hash, roles, key) -> {
+				assertThat(hash).isEqualTo(CanonicalTermCodec.routeHash64(key));
+				String lexical = CanonicalTermCodec.isNamespace(key) ? CanonicalTermCodec.decodeNamespace(key)
+						: CanonicalTermCodec.decode(key).stringValue();
+				stagedRoles.merge(lexical, roles, (a, b) -> a | b);
+			});
+		}
+		assertThat(stagedRoles).isEqualTo(Map.of("urn:canonical:nested:", CanonicalStatementStager.ROLE_NAMESPACE,
+				"urn:canonical:nested:term",
+				CanonicalStatementStager.ROLE_SUBJECT | CanonicalStatementStager.ROLE_PREDICATE
+						| CanonicalStatementStager.ROLE_OBJECT | CanonicalStatementStager.ROLE_CONTEXT));
+	}
 
 	@Test
 	void newGenerationStagesOnlyTheCanonicalNamespaceOfArbitrarilySplitIris() throws Exception {
@@ -153,7 +206,7 @@ class VersionedIriBulkEncodingTest {
 			assertThat(new HashSet<>(namespacesById.values()))
 					.isEqualTo(new HashSet<>(expectedNamespaces.values()));
 			assertThat(irisById.values()).containsExactlyInAnyOrderElementsOf(expectedNamespaces.keySet());
-			resolved.forEach((sequence, id, roles, key, dependencyIds) -> {
+			resolved.forEach((sequence, id, roles, key, value, dependencyIds) -> {
 				String lexical = irisById.get(id);
 				if (lexical != null) {
 					assertThat(dependencyIds).hasSize(1);

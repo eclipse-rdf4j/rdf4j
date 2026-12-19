@@ -36,6 +36,50 @@ public interface JaninoKernel {
 	 */
 	int fill(long[] rowBuffer, int maxRows);
 
+	/**
+	 * An owning slice may accept a negative result for an exact prefix skipped without producing any rows. The skipped
+	 * count cannot exceed either budget. A producer without this proof delivers a normal terminal page.
+	 */
+	default int fillOrSkip(long[] rowBuffer, int maxRows, int skipBudget) {
+		return fill(rowBuffer, maxRows);
+	}
+
+	/**
+	 * Bit i certifies that output column i is constant throughout the last nonempty fill. Applies only to layouts of at
+	 * most 64 columns. Unannotated producers leave all columns for the consumer to compare.
+	 */
+	default long constantOutputColumns() {
+		return 0L;
+	}
+
+	/**
+	 * A stateless projection factory may accompany a packed page across worker boundaries. It retains neither the
+	 * kernel nor any store, query or dictionary state. An unproven layout keeps the ordinary projection.
+	 */
+	default ProjectionFactory projectionFactory() {
+		return null;
+	}
+
+	/** Bind output column offsets and position masks once, in the consuming result's target order. */
+	@InternalUseOnly
+	interface ProjectionFactory {
+		Projection bind(int[] columns, int[] positionMasks);
+	}
+
+	/** Generated for a fully bound emit. A false result declines the entire capture attempt. */
+	@InternalUseOnly
+	interface Projection {
+		boolean projectBound(Capture capture, long[] ids, int offset, long constants);
+	}
+
+	/** The consumer owns its current dictionary access and the storage for each independent result. */
+	@InternalUseOnly
+	interface Capture {
+		boolean captureBound(int target, long id, int positionMask);
+
+		void repeatBound(int target);
+	}
+
 	/** Executes the currently bound structural morsel without draining its accumulated output. */
 	default void runBound() {
 		throw new UnsupportedOperationException("kernel does not support morsel accumulation");

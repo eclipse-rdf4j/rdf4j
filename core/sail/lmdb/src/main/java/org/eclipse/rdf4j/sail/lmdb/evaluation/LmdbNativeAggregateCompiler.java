@@ -43,6 +43,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 
 /**
@@ -570,7 +571,7 @@ final class LmdbNativeAggregateCompiler {
 
 	/** Native claim for projection-less BGP fragments (the deleted legacy compiler's shapes). */
 	static boolean bareFragmentsEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.bareFragments.enabled"));
+		return LmdbRuntimeProperties.active().bareFragmentsEnabled();
 	}
 
 	private static String physicalPlan(QueryEvaluationStep step) {
@@ -741,7 +742,7 @@ final class LmdbNativeAggregateCompiler {
 			return left < 0L || right < 0L ? -1L : left | right;
 		}
 		if (plan instanceof LeftJoinPlan) {
-			if (!Boolean.parseBoolean(System.getProperty(LEFTJOIN_REPLAY_ENABLED, "true"))) {
+			if (!LmdbRuntimeProperties.active().leftJoinReplayEnabled()) {
 				return -1L;
 			}
 			LeftJoinPlan leftJoin = (LeftJoinPlan) plan;

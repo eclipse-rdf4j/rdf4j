@@ -21,6 +21,7 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -48,6 +49,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolverClient;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategyFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.sketch.SketchBasedJoinEstimator;
@@ -89,7 +92,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	 */
 	static final int VERSION = LmdbStoreFormat.CURRENT_VERSION;
 	static final String CORE_LITERAL_REFERENCE_MARKER_FILE = "lmdbrdf.ver";
-	static final String CORE_LITERAL_REFERENCE_MARKER = "rdf4j-lmdb-core-literal-reference-v1\n";
+	static final String CORE_LITERAL_REFERENCE_MARKER = "rdf4j-lmdb-core-literal-reference-byte-v1\n";
 
 	/**
 	 * A detached snapshot of the native LMDB statistics for the databases in the value and triple environments.
@@ -140,6 +143,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	private SailStore store;
 
 	private LmdbSailStore backingStore;
+	private volatile LmdbQueryWarmup queryWarmup;
 	private boolean offlineMaintenance;
 	private PreparedBulkStore.Snapshot preparedBulkSnapshot;
 	private LmdbBackupServiceImpl backupService;
@@ -300,8 +304,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	public synchronized boolean isNativeQueryEngineEnabled() {
 		boolean nativeFactory = explicitEvalStratFactory == null ? nativeEvaluationEnabled
 				: explicitEvalStratFactory instanceof LmdbNativeEvaluationStrategyFactory;
-		return nativeFactory && Boolean.parseBoolean(
-				System.getProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true"));
+		return nativeFactory && LmdbRuntimeProperties.liveNativeQueryEngineEnabled();
 	}
 
 	/** Returns the configured asyncValueCleanup setting. */
@@ -471,6 +474,10 @@ public class LmdbStore extends AbstractNotifyingSail
 		LmdbSailStore current = backingStore;
 		if (!offlineMaintenance && isInitialized() && current != null) {
 			current.startBackgroundMaintenanceAfterInitialization();
+			LmdbQueryWarmup warmup = queryWarmup;
+			if (warmup != null) {
+				warmup.startOnce();
+			}
 		}
 	}
 
@@ -577,6 +584,17 @@ public class LmdbStore extends AbstractNotifyingSail
 					}
 				}
 			};
+
+			if (!offlineMaintenance && isNativeQueryEngineEnabled()) {
+				// Discover providers once during repository startup. Query preparation still pins the
+				// current functions, including registrations made after this store was opened.
+				FunctionRegistry.getInstance();
+				TupleFunctionRegistry.getInstance();
+				if (backingStore.directAdjacencyStore() != null && config.getDirectAdjacencyBuildOnStart()
+						&& explicitEvalStratFactory == null) {
+					queryWarmup = new LmdbQueryWarmup(this::openWarmupConnection);
+				}
+			}
 		} catch (Throwable e) {
 			// LmdbStore initialization failed, release any allocated files
 			try {
@@ -680,12 +698,37 @@ public class LmdbStore extends AbstractNotifyingSail
 		}
 	}
 
+	// Store-wide view counters include the warm-up's explicit and inferred datasets. Callers that
+	// need a quiescent baseline can wait separately from adjacency readiness.
+	boolean awaitQueryWarmup(Duration timeout) throws InterruptedException {
+		LmdbQueryWarmup warmup = queryWarmup;
+		return warmup == null || warmup.join(timeout);
+	}
+
+	// getConnection() normally auto-initializes a closed store. Admit this worker only in the
+	// generation that created it, without waiting behind a shutdown holding the write lock.
+	private NotifyingSailConnection openWarmupConnection() {
+		if (!initializationLock.readLock().tryLock()) {
+			return null;
+		}
+		try {
+			return isInitialized() && queryWarmup == Thread.currentThread() ? getConnection() : null;
+		} finally {
+			initializationLock.readLock().unlock();
+		}
+	}
+
 	@Override
 	protected void prepareForShutdown() throws SailException {
 		// Failure must precede the AbstractSail lifecycle transition: the worker retains both native
 		// environments and the directory lock until a later shutdown can safely finish.
 		if (backingStore != null) {
 			backingStore.stopAsyncValueCleanupForShutdown();
+		}
+		LmdbQueryWarmup warmup = queryWarmup;
+		queryWarmup = null;
+		if (warmup != null) {
+			warmup.cancel();
 		}
 	}
 

@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -44,6 +45,10 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 	}
 
 	private void setUp(File dataDir) throws Exception {
+		setUp(dataDir, 1);
+	}
+
+	private void setUp(File dataDir, int predicates) throws Exception {
 		tripleStore = new TripleStore(dataDir, new LmdbStoreConfig("spoc,posc"), null);
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
 				.setDirectAdjacencyEnabled(true)
@@ -55,8 +60,9 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 
 		tripleStore.startTransaction();
 		for (int i = 0; i < ROWS; i++) {
-			tripleStore.storeTriple(FIRST_SUBJECT + ((long) i << 7), PREDICATE,
-					FIRST_OBJECT + ((long) i << 7), 0, true);
+			for (int p = 0; p < predicates; p++) {
+				tripleStore.storeTriple(uri(100_000 + i), uri(10_000 + p), uri(200_000 + i + p), 0, true);
+			}
 		}
 		tripleStore.commit();
 		store.applyCommitted(tripleStore.drainDirectAdjacencyCommitDelta());
@@ -65,6 +71,97 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 
 	private void tearDown() throws Exception {
 		LmdbTestUtil.cleanup(null, store == null ? null : store::close, tripleStore);
+	}
+
+	@Test
+	void independentBaseReadersCanUseEachOthersRuns(@TempDir Path directory) throws Exception {
+		try (AutoCloseable owner = this::tearDown) {
+			setUp(directory.toFile(), 4);
+			try (var first = store.acquire(tripleStore.getDataRevision());
+					var second = store.acquire(tripleStore.getDataRevision());
+					var planner = store.adjacency(first, PREDICATE, true, true);
+					var worker = store.adjacency(second, PREDICATE, true, true)) {
+				assertThat(worker.runHandleSpace()).isNotNull().isSameAs(planner.runHandleSpace());
+				long[] handles = new long[1];
+				planner.findBatch(new long[] { FIRST_SUBJECT }, 0, 1, handles, 0);
+				assertThat(worker.neighborAt(handles[0], 0)).isEqualTo(FIRST_OBJECT);
+			}
+		}
+	}
+
+	@Test
+	void interleavedDirectionsKeepIndependentSharedRanks(@TempDir Path directory) throws Exception {
+		try (AutoCloseable owner = this::tearDown) {
+			setUp(directory.toFile(), 4);
+			try (var view = store.acquire(tripleStore.getDataRevision());
+					var first = (LmdbDirectNativeAdjacency) store.adjacency(view, PREDICATE, true, true);
+					var other = (LmdbDirectNativeAdjacency) store.adjacency(view, PREDICATE, false, true);
+					var second = (LmdbDirectNativeAdjacency) store.adjacency(view, uri(10_001), true, true)) {
+				second.attachToProbe(other.attachToProbe(first.attachToProbe(null)));
+				assertThat(first.find(FIRST_SUBJECT)).isPositive();
+				assertThat(other.find(FIRST_OBJECT)).isPositive();
+				assertThat(second.find(FIRST_SUBJECT)).isPositive();
+				assertThat(CsfAdaptiveMemoryTestAccess.rankCalculations(first.rankCursor())).isOne();
+				assertThat(CsfAdaptiveMemoryTestAccess.rankReuses(first.rankCursor())).isOne();
+				assertThat(CsfAdaptiveMemoryTestAccess.rankCalculations(other.rankCursor())).isZero();
+			}
+		}
+	}
+
+	@Test
+	void pinnedProbesShareOnlyBaseRanksAcrossPrivateReplacements(@TempDir Path directory) throws Exception {
+		try (AutoCloseable owner = this::tearDown) {
+			setUp(directory.toFile(), 4);
+			try (var pinned = store.acquire(tripleStore.getDataRevision())) {
+				tripleStore.startTransaction();
+				for (int p = 0; p < 2; p++) {
+					tripleStore.removeTriplesByContext(FIRST_SUBJECT, uri(10_000 + p), -1, 0, true, ignored -> {
+					});
+				}
+				tripleStore.storeTriple(FIRST_SUBJECT, uri(10_001), uri(300_000), 0, true);
+				tripleStore.commit();
+				store.applyCommitted(tripleStore.drainDirectAdjacencyCommitDelta());
+				try (var current = store.acquire(tripleStore.getDataRevision())) {
+					checkSharedProbes(pinned, false);
+					checkSharedProbes(current, true);
+					checkSharedProbes(pinned, false);
+				}
+			}
+		}
+	}
+
+	private void checkSharedProbes(LmdbAdjacencyReadView view, boolean edited) {
+		LmdbDirectNativeAdjacency head = null;
+		try {
+			for (int p = 0; p < 4; p++) {
+				var direct = (LmdbDirectNativeAdjacency) store.adjacencyForPinnedSnapshot(view, uri(10_000 + p),
+						true, true, null);
+				head = direct.attachToProbe(head);
+			}
+			int p = 3;
+			for (var direct = head; direct != null; direct = direct.probeNext(), p--) {
+				if (edited && p < 2) {
+					assertThat(direct.runHandleSpace()).isNull();
+				} else {
+					assertThat(direct.runHandleSpace()).isNotNull();
+				}
+				long run = direct.find(FIRST_SUBJECT);
+				if (edited && p == 0) {
+					assertThat(run).isEqualTo(NativeLmdbQuerySource.NativeAdjacency.NOT_FOUND);
+				} else {
+					assertThat(run).isPositive();
+					assertThat(direct.neighborAt(run, 0))
+							.isEqualTo(edited && p == 1 ? uri(300_000) : uri(200_000 + p));
+				}
+			}
+			assertThat(CsfAdaptiveMemoryTestAccess.rankCalculations(head.rankCursor())).isOne();
+			assertThat(CsfAdaptiveMemoryTestAccess.rankReuses(head.rankCursor())).isEqualTo(edited ? 1 : 3);
+		} finally {
+			while (head != null) {
+				head.close();
+				head = head.probeNext();
+			}
+		}
 	}
 
 	@Test
@@ -210,6 +307,28 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 				return;
 			}
 			assertThat(adjacency).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+			try (var words = adjacency.openRootWordCursor(FIRST_SUBJECT + 128, FIRST_SUBJECT + 384, null)) {
+				assertThat(words).isNotNull();
+				assertThat(words.advance()).isTrue();
+				assertThat(words.firstRank()).isOne();
+				assertThat(words.membership()).isEqualTo(0x14L);
+				assertThat(words.degree(1)).isOne();
+				assertThat(words.advance()).isFalse();
+			}
+			var cancelled = new IllegalStateException("cancel decoded scan");
+			try (var cursor = adjacency.openKeyRunCursor(0, 1, () -> {
+				throw cancelled;
+			})) {
+				assertThatThrownBy(() -> cursor.fillRootCounts(new long[1], 0, new long[1], 0, 1))
+						.isSameAs(cancelled);
+			}
+			try (var sibling = store.acquire(tripleStore.getDataRevision());
+					var worker = store.adjacency(sibling, PREDICATE, true, true)) {
+				assertThat(worker.runHandleSpace()).as("shared decoded row ordinals")
+						.isNotNull()
+						.isSameAs(adjacency.runHandleSpace());
+				assertThat(worker.neighborAt(adjacency.find(FIRST_SUBJECT), 0)).isEqualTo(FIRST_OBJECT);
+			}
 			NativeLmdbQuerySource.NativeAdjacency.NeighborSlice slice = new NativeLmdbQuerySource.NativeAdjacency.NeighborSlice();
 			assertThat(adjacency.borrowNeighbors(FIRST_SUBJECT, slice)).isTrue();
 			assertThat(slice.length()).isEqualTo(1);

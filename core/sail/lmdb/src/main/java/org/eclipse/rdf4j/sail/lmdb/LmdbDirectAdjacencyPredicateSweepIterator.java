@@ -15,6 +15,8 @@ import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 
 /**
  * Complete FULL-coverage fallback for an unbound predicate. Predicates are visited in unsigned order and exactly one
@@ -37,6 +39,14 @@ final class LmdbDirectAdjacencyPredicateSweepIterator implements RecordIterator 
 	private volatile RecordIterator current;
 	private CursorCancellation cancellation;
 	private final RecordCursorCancellation request = RecordCursorCancellation.active();
+	private KernelTermKindProof.PageReader[] proofs;
+	private KernelWorkCounters work;
+
+	@Override
+	public void filterOutgoingPages(KernelTermKindProof.PageReader[] proofs, KernelWorkCounters counters) {
+		this.proofs = proofs;
+		this.work = counters;
+	}
 
 	LmdbDirectAdjacencyPredicateSweepIterator(LmdbDirectAdjacencyStore store, LmdbAdjacencyReadView view,
 			long subject, long object, long context, boolean explicit, StatementOrder order,
@@ -81,22 +91,62 @@ final class LmdbDirectAdjacencyPredicateSweepIterator implements RecordIterator 
 					if (quad != null) {
 						return quad;
 					}
-					RecordIterator exhausted = current;
-					current = null;
-					exhausted.close();
 				}
-				if (predicateOrdinal >= predicates.size()) {
-					request.sealExhaustion();
-					checkpointCancellation();
-					close();
+				if (!nextSlice()) {
 					return null;
 				}
-				checkpointCancellation();
-				long predicate = predicates.predicateAt(predicateOrdinal++);
-				current = store.openCompletePredicateSlice(view, subject, predicate, object, context, explicit, order,
-						cancellation);
-				checkpointCancellation();
 			}
+		} catch (RuntimeException | Error failure) {
+			KernelRuntime.closeCursor(this, failure);
+			throw failure;
+		}
+	}
+
+	private boolean nextSlice() {
+		if (current != null) {
+			RecordIterator exhausted = current;
+			current = null;
+			exhausted.close();
+		}
+		if (predicateOrdinal >= predicates.size()) {
+			request.sealExhaustion();
+			checkpointCancellation();
+			close();
+			return false;
+		}
+		checkpointCancellation();
+		long predicate = predicates.predicateAt(predicateOrdinal++);
+		current = store.openCompletePredicateSlice(view, subject, predicate, object, context, explicit, order,
+				cancellation);
+		if (proofs != null) {
+			current.filterOutgoingPages(proofs, work);
+		}
+		checkpointCancellation();
+		return true;
+	}
+
+	@Override
+	public int fill(long[] buffer, int maxRows) {
+		if (proofs == null || subject > 0 || object > 0) {
+			return RecordIterator.super.fill(buffer, maxRows);
+		}
+		if (view == null || maxRows <= 0) {
+			return 0;
+		}
+		try {
+			enterCancellation();
+			int rows = 0;
+			// Each free-endpoint slice is a complete root scan. Decode a bounded block directly into the
+			// caller's buffer, including across plane boundaries, without restarting a page copy for each quad.
+			while (current != null || nextSlice()) {
+				var root = (LmdbDirectAdjacencyRootIterator) current;
+				rows += root.fill(buffer, rows, maxRows - rows);
+				checkpointCancellation();
+				if (rows == maxRows || !nextSlice()) {
+					break;
+				}
+			}
+			return rows;
 		} catch (RuntimeException | Error failure) {
 			KernelRuntime.closeCursor(this, failure);
 			throw failure;

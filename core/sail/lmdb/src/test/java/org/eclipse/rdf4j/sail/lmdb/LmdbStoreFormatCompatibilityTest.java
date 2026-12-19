@@ -54,12 +54,12 @@ class LmdbStoreFormatCompatibilityTest {
 	}
 
 	@Test
-	void newStoreAuthorsFormatEight() throws Exception {
+	void newStoreAuthorsFormatNine() throws Exception {
 		openAndClose(true);
 		Properties properties = readProperties();
-		assertThat(properties.getProperty("version")).isEqualTo("8");
-		assertThat(RetiredValueIdStore.readNativeFormatVersion(directory.resolve("values").toFile())).isEqualTo(8);
-		assertThat(properties.getProperty("literal-reference-encoding")).isEqualTo("core-v1");
+		assertThat(properties.getProperty("version")).isEqualTo("9");
+		assertThat(RetiredValueIdStore.readNativeFormatVersion(directory.resolve("values").toFile())).isEqualTo(9);
+		assertThat(properties.getProperty("literal-reference-encoding")).isEqualTo("core-byte-v1");
 		assertThat(Files.readString(directory.resolve("lmdbrdf.ver")))
 				.isEqualTo(LmdbStore.CORE_LITERAL_REFERENCE_MARKER);
 	}
@@ -116,7 +116,7 @@ class LmdbStoreFormatCompatibilityTest {
 		Path config = directory.resolve("config.ttl");
 		Files.writeString(config, "repository manager configuration");
 		openAndClose(true);
-		assertThat(readProperties().getProperty("version")).isEqualTo("8");
+		assertThat(readProperties().getProperty("version")).isEqualTo("9");
 		assertThat(Files.readString(config)).isEqualTo("repository manager configuration");
 	}
 
@@ -283,7 +283,7 @@ class LmdbStoreFormatCompatibilityTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "1", "3", "4", "5", "6", "7", "9", "-1", "garbage" })
+	@ValueSource(strings = { "1", "3", "4", "5", "6", "7", "8", "10", "-1", "garbage" })
 	void unsupportedVersionRejectsBeforeCreatingEnvironments(String version) throws Exception {
 		Properties properties = legacyProperties();
 		properties.setProperty("version", version);

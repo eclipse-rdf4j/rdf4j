@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 /**
  * A proof about one terminal's producer, not a guess from the first batch. Terminal keys require exclusively generated
@@ -118,7 +119,7 @@ final class NativeGeneratedKeyPlan {
 	}
 
 	boolean enabled(NativeSlotLayout layout, BindingSet entry) {
-		if (isEmpty() || "false".equalsIgnoreCase(System.getProperty(PROPERTY))) {
+		if (isEmpty() || !LmdbRuntimeProperties.active().generatedKeysEnabled()) {
 			return false;
 		}
 		for (long pending = targetMask; pending != 0L; pending &= pending - 1L) {

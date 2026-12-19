@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -149,7 +150,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	}
 
 	private static void debug(String reason) {
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[adjacency-aggregate] decline: " + reason);
 		}
 	}
@@ -164,9 +165,8 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				&& (predicate != UNKNOWN || pattern.p.lookup(row.slots) == UNKNOWN);
 	}
 
-	private static boolean enabled() {
-		String configured = System.getProperty(ENABLED_PROPERTY);
-		return configured == null || Boolean.parseBoolean(configured);
+	static boolean enabled() {
+		return LmdbRuntimeProperties.active().adjacencyScanAggregatesEnabled();
 	}
 
 	LmdbNativeWork estimateWork(RowState row) {
@@ -466,7 +466,20 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		if (groupField == TripleIndex.SUBJ_IDX || groupField == TripleIndex.OBJ_IDX) {
 			return groupedDirectional(owner, fixedPredicate, groupField == TripleIndex.SUBJ_IDX);
 		}
-		Counts counts = planeCounts(owner.source, fixedPredicate);
+		Counts counts;
+		if (pattern.range != null && pattern.range.firstVaryingField() == TripleIndex.OBJ_IDX
+				&& !needsDistinct(TripleIndex.SUBJ_IDX)) {
+			// One incoming run supplies both its bag multiplicity and a DISTINCT object. The cursor applies
+			// the exact directional bounds, residual range and any context restrictions.
+			RootCounts selected = rootCounts(owner.source, fixedPredicate, false, true);
+			if (selected == null) {
+				return null;
+			}
+			LmdbNativeExplain.addRuntimeMetric(owner.explainTarget, "adjacencyRangeRunsActual", selected.roots);
+			counts = new Counts(selected.rows, 0L, selected.rows == 0L ? 0L : 1L, selected.roots);
+		} else {
+			counts = planeCounts(owner.source, fixedPredicate);
+		}
 		if (counts == null) {
 			return null;
 		}
@@ -477,12 +490,50 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		return List.of(binding(owner, groupId, counts));
 	}
 
+	/** A fixed endpoint with an unrestricted opposite variable needs only one logical run. */
+	private Counts fixedRootMetadata(NativeLmdbQuerySource source, long fixedPredicate, long root,
+			int rootField, int neighborField) throws IOException {
+		var plan = source.prefixRunPlan(new int[] { rootField }, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN);
+		if (plan == null || !plan.usesAdjacency() || plan.prefixLength() != 1 || plan.prefixFields()[0] != rootField) {
+			return null;
+		}
+		try (var cursor = source.prefixRuns(plan, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN, true)) {
+			if (cursor == null) {
+				return null;
+			}
+			if (!cursor.seekTo(root) || !cursor.next() || cursor.prefixValue(rootField) != root) {
+				return new Counts(0, 0, 0, 0);
+			}
+			long distinct = needsDistinct(neighborField) ? cursor.distinctNeighborCount() : 0;
+			if (distinct < 0) {
+				return null;
+			}
+			boolean outgoing = rootField == TripleIndex.SUBJ_IDX;
+			LmdbPrefixRunPlan.recordDirectionalMetadataCount(outgoing);
+			long rows = cursor.runRowCount();
+			return outgoing ? new Counts(rows, 1L, 1L, distinct) : new Counts(rows, distinct, 1L, 1L);
+		}
+	}
+
 	private List<BindingSet> fixedEndpointCounts(NativeGroupIteration owner, long fixedPredicate) throws IOException {
 		boolean outgoing = subject != UNKNOWN;
 		long fixedRoot = outgoing ? subject : object;
 		long fixedNeighbor = outgoing ? object : subject;
 		int rootField = outgoing ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
 		int neighborField = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
+		if (fixedNeighbor == UNKNOWN && groupField != neighborField
+				&& LmdbAdjacencyRootCounter.metadataGate(acceptedContexts, namedContextsOnly, pattern.range)) {
+			Counts metadata = fixedRootMetadata(owner.source, fixedPredicate, fixedRoot, rootField, neighborField);
+			if (metadata != null) {
+				if (groupSlot >= 0 && !metadata.hasInput()) {
+					return List.of();
+				}
+				long groupId = groupSlot < 0 ? UNKNOWN
+						: groupField == rootField ? fixedRoot
+								: groupConstant != UNKNOWN ? groupConstant : fixedPredicate;
+				return List.of(binding(owner, groupId, metadata));
+			}
+		}
 		LmdbPrefixRunPlan runPlan = contextual(owner.source.prefixRunPlan(new int[] { rootField, neighborField },
 				UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN));
 		if (runPlan == null || !runPlan.usesAdjacency()) {
@@ -612,8 +663,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		int position = row.positionMask(groupSlot);
 		var best = new NativeTopKSelection<DirectionalGroup>(retained, ascending, comparator,
 				id -> owner.source.lazyValue(id, position), row.cancellation::check);
-		// A visible overlay can combine base and delta inside one root. Read exact (root, neighbor) runs when needed.
-		boolean scanned = scanDirectional(owner, predicate, outgoing, false, (root, rows, distinct) -> {
+		DirectionalGroupConsumer rank = (root, rows, distinct) -> {
 			var candidate = best.candidate();
 			for (int index = 0; index < columns.length; index++) {
 				int column = columns[index];
@@ -630,8 +680,101 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				best.releaseEvictedPayload();
 				accepted.payload = new DirectionalGroup(root, rows, distinct);
 			}
-		});
-		return scanned ? best.results(offset, group -> group) : null;
+		};
+		// A complete immutable plane has one logical degree per key. Unsupported views and DISTINCT neighbours
+		// still use exact (root, neighbour) runs. The structural scan declines before publishing any key.
+		if (owner.arg == pattern && !needsDistinct(neighbor) && LmdbNativePackedFtree.enabled()) {
+			var roots = LmdbNativeStructuralPlan.tryCreateRoot(pattern, groupSlot, row);
+			if (roots != null && columns[0] >= 0 && !ascending[0] && !channels[columns[0]].distinct
+					&& rankDegrees(row, outgoing, columns.length == 1, retained, best, rank)) {
+				return best.results(offset, group -> group);
+			}
+			var producer = roots == null ? null : LmdbNativeStructuralCount.prepare(roots, row.source);
+			if (producer != null && producer.executeGroups(row, (root, rows, wide) -> rank.accept(root, rows, 0L))) {
+				return best.results(offset, group -> group);
+			}
+		}
+		return scanDirectional(owner, predicate, outgoing, false, rank) ? best.results(offset, group -> group) : null;
+	}
+
+	private boolean rankDegrees(RowState row, boolean outgoing, boolean countOnly, int retained,
+			NativeTopKSelection<DirectionalGroup> best, DirectionalGroupConsumer rank) throws IOException {
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(81920L)) {
+			if (memory == null) {
+				return false;
+			}
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var view = probe.adjacency(predicate, outgoing)) {
+				if (!LmdbNativeDistinctRootCount.eligible(view)) {
+					return false;
+				}
+				// Every visible key has positive degree. If the totals coincide every score is one, so the
+				// stable heap would keep exactly the first retained keys, even with an OFFSET.
+				if (countOnly && view.keyCount() == view.quadCount()) {
+					long end = Math.min(view.keyCount(), retained);
+					try (var keys = view.openKeyRunCursor(0, end)) {
+						if (keys == null) {
+							return false;
+						}
+						for (int i = 0; i < end; i++) {
+							row.cancellation.poll(i);
+							if (!keys.advance()) {
+								throw new IllegalStateException("Incomplete unit-degree key domain");
+							}
+							rank.accept(keys.key(), 1L, 0L);
+						}
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyDegreeKeysSkippedActual",
+								view.keyCount() - end);
+						return true;
+					}
+				}
+				try (var pages = view.openPageCursor();
+						var phase = NativeExecutionPhaseEvent.start("adjacency-degree-pruning", row.cancellation)) {
+					if (pages == null) {
+						return false;
+					}
+					long pending = UNKNOWN, degree = 0, skipped = 0;
+					while (pages.advance()) {
+						row.cancellation.check();
+						int rows = pages.rowCount();
+						if (rows == 0) {
+							continue;
+						}
+						int start = 0;
+						if (pending != UNKNOWN) {
+							if (pending == pages.firstRow()) {
+								degree = Math.addExact(degree, pages.rowQuadCount(0));
+								if (rows == 1) {
+									continue;
+								}
+								start++;
+							}
+							rank.accept(pending, degree, 0L);
+						}
+						// Never discard a boundary fragment. A later fragment can push an otherwise losing
+						// row over the cutoff. Unit-degree pages need only the first and last header IDs.
+						long maximum = pages.headerMaxRowDegree();
+						if (best.rejectsLaterIntegerUpperBound(maximum)) {
+							skipped++;
+						} else {
+							for (int i = start; i < rows - 1; i++) {
+								row.cancellation.poll(i);
+								rank.accept(pages.rowAt(i), pages.rowQuadCount(i), 0L);
+							}
+						}
+						pending = pages.lastRow();
+						degree = maximum == 1 ? 1L : pages.rowQuadCount(rows - 1);
+					}
+					if (pending != UNKNOWN) {
+						rank.accept(pending, degree, 0L);
+					}
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyDegreePagesSkippedActual",
+							skipped);
+					phase.complete();
+					return true;
+				}
+			}
+		}
 	}
 
 	private final class DirectionalTopKResult implements CloseableIteration<BindingSet> {

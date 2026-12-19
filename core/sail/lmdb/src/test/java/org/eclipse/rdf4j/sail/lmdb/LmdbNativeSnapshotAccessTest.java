@@ -69,6 +69,10 @@ class LmdbNativeSnapshotAccessTest {
 			}
 			try (var dataset = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
 				var source = (NativeLmdbQuerySource) dataset;
+				assertThat(source.accessMetadata()
+						.statistics(new StorageRequest(-1, source.idOf(predicate), -1, -1,
+								forward, GraphScope.QUADS, null, null))
+						.estimatedEdgeFanout()).isEmpty();
 				long k = source.idOf(key);
 				long p = source.idOf(predicate);
 				long s = forward ? k : -1L;
@@ -109,6 +113,142 @@ class LmdbNativeSnapshotAccessTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "unset", "true", "false" })
+	void edgeFanoutIsIndependentOfSampling(String setting) throws Exception {
+		String property = "rdf4j.lmdb.adjacency.edgeFanout";
+		String prior = "unset".equals(setting) ? System.clearProperty(property) : System.setProperty(property, setting);
+		String directions = LmdbPagedCsfBaseBuilder.DEGREE_SYNOPSIS_DIRECTIONS_PROPERTY;
+		String previous = "unset".equals(setting) ? System.clearProperty(directions)
+				: System.setProperty(directions, "0");
+		try {
+			var values = SimpleValueFactory.getInstance();
+			var a = values.createIRI("urn:degree:a");
+			var b = values.createIRI("urn:degree:b");
+			var c = values.createIRI("urn:degree:c");
+			var p = values.createIRI("urn:degree:p");
+			var x = values.createIRI("urn:degree:x");
+			var y = values.createIRI("urn:degree:y");
+			var z = values.createIRI("urn:degree:z");
+			var original = new SailRepository(new LmdbStore(dataDir,
+					new LmdbStoreConfig("spoc,posc").setDirectAdjacencyEnabled(false)));
+			original.init();
+			try (var connection = original.getConnection()) {
+				connection.begin();
+				connection.add(a, p, x);
+				connection.add(a, p, y);
+				connection.add(a, p, z);
+				connection.add(b, p, x);
+				connection.add(b, p, y);
+				connection.add(c, p, z);
+				connection.commit();
+			} finally {
+				original.shutDown();
+			}
+			var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")
+					.setNativeEvaluationEnabled(true)
+					.setDirectAdjacencyEnabled(true)
+					.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+					.setDirectAdjacencyMaxBytes(1L << 30));
+			var repository = new SailRepository(store);
+			repository.init();
+			try {
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				var direct = store.getBackingStore().directAdjacencyStore();
+				direct.eagerFoldingForTest(false);
+				var source = store.getBackingStore().getExplicitSailSource();
+				try (var pinned = source.dataset(IsolationLevels.SNAPSHOT)) {
+					var owner = (NativeLmdbQuerySource) pinned;
+					long id = owner.idOf(p);
+					var out = new StorageRequest(-1, id, -1, -1, true, GraphScope.QUADS, null, null);
+					var in = new StorageRequest(-1, id, -1, -1, false, GraphScope.QUADS, null, null);
+					var metadata = owner.accessMetadata();
+					assertThat(metadata.degreeSynopsis(out)).isEmpty();
+					assertThat(
+							direct.memoryAccount().chargedBytes(LmdbAdjacencyMemoryAccount.MemoryKind.DEGREE_SYNOPSIS))
+									.isZero();
+					assertThat(metadata.statistics(out).conditionalMean()).hasValue(2D);
+					if ("false".equals(setting)) {
+						assertThat(metadata.statistics(out).estimatedEdgeFanout()).isEmpty();
+						return;
+					}
+					String planner = LmdbDirectAdjacencyStore.PLANNER_STATS_PROPERTY;
+					String priorPlanner = System.setProperty(planner, "false");
+					try {
+						var disabled = metadata.statistics(out);
+						assertThat(disabled.rows()).hasValue(6);
+						assertThat(disabled.conditionalMean()).hasValue(2D);
+						assertThat(disabled.estimatedEdgeFanout()).isEmpty();
+					} finally {
+						restoreProperty(planner, priorPlanner);
+					}
+					assertThat(metadata.statistics(out).estimatedEdgeFanout()).hasValue(14D / 6);
+					assertThat(metadata.statistics(in).estimatedEdgeFanout()).hasValue(2D);
+					assertThat(metadata.statistics(new StorageRequest(-1, id, -1, -1, true, GraphScope.NAMED,
+							null, null)).estimatedEdgeFanout()).isEmpty();
+					try (var connection = repository.getConnection()) {
+						connection.begin();
+						connection.remove(a, p, x);
+						connection.add(c, p, x);
+						connection.commit();
+					}
+					assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+					assertThat(direct.publishedStateForTest().overlays()).isNotNull();
+					for (boolean fold : new boolean[] { false, true }) {
+						if (fold) {
+							direct.consolidateNowForTest();
+							assertThat(direct.publishedStateForTest().overlays()).isNull();
+						}
+						try (var latest = source.dataset(IsolationLevels.SNAPSHOT)) {
+							var next = ((NativeLmdbQuerySource) latest).accessMetadata();
+							assertThat(next.statistics(out).estimatedEdgeFanout()).hasValue(2D);
+							assertThat(next.statistics(in).estimatedEdgeFanout()).hasValue(2D);
+							assertThat(metadata.statistics(out).estimatedEdgeFanout()).hasValue(14D / 6);
+						}
+					}
+					try (var connection = repository.getConnection()) {
+						connection.begin();
+						connection.remove(a, p, y);
+						connection.rollback();
+						connection.begin();
+						connection.add(a, p, y, z);
+						connection.commit();
+					}
+					assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+					try (var latest = source.dataset(IsolationLevels.SNAPSHOT)) {
+						var next = ((NativeLmdbQuerySource) latest).accessMetadata();
+						assertThat(next.statistics(out).estimatedEdgeFanout()).hasValue(17D / 7);
+						assertThat(next.statistics(in).estimatedEdgeFanout()).hasValue(17D / 7);
+					}
+					try (var connection = repository.getConnection()) {
+						connection.begin();
+						connection.remove(a, p, y, z);
+						connection.commit();
+					}
+					assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+					try (var latest = source.dataset(IsolationLevels.SNAPSHOT)) {
+						var next = ((NativeLmdbQuerySource) latest).accessMetadata();
+						assertThat(next.statistics(out).estimatedEdgeFanout()).hasValue(2D);
+						assertThat(metadata.statistics(out).estimatedEdgeFanout()).hasValue(14D / 6);
+					}
+				}
+			} finally {
+				repository.shutDown();
+			}
+		} finally {
+			restoreProperty(property, prior);
+			restoreProperty(directions, previous);
+		}
+	}
+
+	private static void restoreProperty(String property, String previous) {
+		if (previous == null) {
+			System.clearProperty(property);
+		} else {
+			System.setProperty(property, previous);
+		}
+	}
+
 	@Test
 	void directionalSynopsisStaysWithItsPublishedReadView() throws Exception {
 		String property = LmdbPagedCsfBaseBuilder.DEGREE_SYNOPSIS_DIRECTIONS_PROPERTY;
@@ -118,6 +258,9 @@ class LmdbNativeSnapshotAccessTest {
 		IRI b = values.createIRI("urn:degree:b");
 		IRI p = values.createIRI("urn:degree:predicate");
 		IRI other = values.createIRI("urn:degree:unaffected");
+		IRI weighted = values.createIRI("urn:degree:weighted");
+		IRI c = values.createIRI("urn:degree:c");
+		IRI z = values.createIRI("urn:degree:z");
 		IRI x = values.createIRI("urn:degree:x");
 		IRI y = values.createIRI("urn:degree:y");
 		try {
@@ -130,6 +273,13 @@ class LmdbNativeSnapshotAccessTest {
 				connection.add(a, p, y);
 				connection.add(b, p, y);
 				connection.add(a, other, x);
+				// Six edges on three keys in each direction. Outgoing degrees 3,2,1 and incoming 2,2,2.
+				connection.add(a, weighted, x);
+				connection.add(a, weighted, y);
+				connection.add(a, weighted, z);
+				connection.add(b, weighted, x);
+				connection.add(b, weighted, y);
+				connection.add(c, weighted, z);
 				connection.commit();
 			} finally {
 				original.shutDown();
@@ -152,6 +302,16 @@ class LmdbNativeSnapshotAccessTest {
 					long predicate = owner.idOf(p);
 					var outgoing = new StorageRequest(-1L, predicate, -1L, -1L, true, GraphScope.QUADS, null, null);
 					var synopsis = metadata.degreeSynopsis(outgoing).orElseThrow();
+					long weightedId = owner.idOf(weighted);
+					var subjects = new StorageRequest(-1, weightedId, -1, -1, true, GraphScope.QUADS, null, null);
+					var objects = new StorageRequest(-1, weightedId, -1, -1, false, GraphScope.QUADS, null, null);
+					var skewed = metadata.statistics(subjects);
+					var uniform = metadata.statistics(objects);
+					assertThat(skewed.estimatedEdgeFanout()).hasValue(14D / 6);
+					assertThat(uniform.estimatedEdgeFanout()).hasValue(2D);
+					assertThat(skewed.conditionalMean()).hasValue(2D);
+					assertThat(uniform.conditionalMean()).hasValue(2D);
+					assertThat(skewed).as("edge-weighted fanout differs across directions").isNotEqualTo(uniform);
 					var unaffected = new StorageRequest(-1L, owner.idOf(other), -1L, -1L, true,
 							GraphScope.QUADS, null, null);
 					assertThat(metadata.degreeSynopsis(unaffected))
@@ -191,7 +351,7 @@ class LmdbNativeSnapshotAccessTest {
 						assertThat(retained.scope()).isSameAs(next.scope());
 						assertThat(retained.sample())
 								.containsExactly(new NativeLmdbQuerySource.KeyDegree(owner.idOf(a), 1L));
-						next.degreeSynopsis(outgoing).ifPresent(updated -> {
+						assertThat(next.degreeSynopsis(outgoing)).hasValueSatisfying(updated -> {
 							assertThat(updated.scope()).isSameAs(next.scope()).isNotSameAs(synopsis.scope());
 							assertThat(updated.sample()).containsExactlyInAnyOrder(
 									new NativeLmdbQuerySource.KeyDegree(owner.idOf(a), 1L),

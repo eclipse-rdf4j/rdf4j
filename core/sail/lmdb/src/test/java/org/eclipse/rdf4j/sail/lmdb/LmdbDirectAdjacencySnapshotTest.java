@@ -40,6 +40,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 
 /**
  * Plan 27 Milestone 6 through the complete {@link LmdbSailStore} stack: commits keep SNAPSHOT datasets exact across
@@ -189,6 +190,7 @@ class LmdbDirectAdjacencySnapshotTest {
 	}
 
 	@Test
+	@ClearSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY)
 	void completedPagedBuildExposesScaleProjectionAndExactMemoryKinds() {
 		openStore(null, null);
 

@@ -74,8 +74,22 @@ final class LmdbDirectNodePredicates
 
 	@Override
 	public long nodeCount() {
-		return applicableGenerationCount == 0 && base.coverage().isFull() && projection != null
-				&& projection.supportsPlane(plane) ? projection.rowCount(plane) : -1L;
+		if (!base.coverage().isFull() || projection == null || !projection.supportsPlane(plane)) {
+			return -1L;
+		}
+		if (applicableGenerationCount == 0) {
+			return projection.rowCount(plane);
+		}
+		try {
+			var roots = LmdbOverlayNodeDomain.basePresence(base, plane, true);
+			var repaired = LmdbOverlayNodeDomain.presence(view, plane, roots, true);
+			return repaired == null ? -1L : repaired.cardinality();
+		} catch (LmdbNodePredicateInconsistencyException failure) {
+			if (inconsistencyListener != null) {
+				inconsistencyListener.onNodePredicateInconsistency(failure.getMessage());
+			}
+			throw failure;
+		}
 	}
 
 	@Override

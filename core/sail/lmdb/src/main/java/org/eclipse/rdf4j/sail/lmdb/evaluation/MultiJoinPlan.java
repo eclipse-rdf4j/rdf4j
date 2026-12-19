@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 @Experimental
@@ -28,7 +29,7 @@ final class MultiJoinPlan implements SlotPlan {
 
 	/** Kill switch for the factorization-aware sinking reorder used by the factorized strategies. */
 	static boolean sinkEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedSink.enabled"));
+		return LmdbRuntimeProperties.active().factorizedSinkEnabled();
 	}
 
 	final SlotPlan[] children;
@@ -92,11 +93,11 @@ final class MultiJoinPlan implements SlotPlan {
 	@Override
 	public LmdbNativeFactorCursor openFactors(RowState row, long scalarDemand) throws IOException {
 		LmdbNativeFactorCursor grouped = LmdbNativePackedFtree.openFactors(this, row);
-		if (grouped != null || !LmdbNativeFactorRows.enabled() || row.encounterOrderRequired)
+		if (grouped != null || !row.properties().factorTransportEnabled() || row.encounterOrderRequired)
 			return grouped;
 		// Preserve the existing wildcard, then merge, then hash batch preference. Unsupported grouped
 		// outputs remain valid scalar factor producers; borrowing must not disable an applicable shortcut.
-		int capacity = NativeBatch.configuredRows();
+		int capacity = row.properties().nativeBatchRows();
 		BatchCursor merge = LmdbWildcardPredicateBatch.tryOpenPayload(this, row, capacity);
 		if (merge == null)
 			merge = LmdbNativeMergeJoin.tryOpen(this, row, capacity);
@@ -322,8 +323,7 @@ final class MultiJoinPlan implements SlotPlan {
 			row.runtimePlan.actualOrder(plan.order);
 		}
 		SlotPlan[] ordered = plan.order;
-		RowCursor cursor = ordered[0].open(row);
-		cursor = applyFilters(cursor, plan.filterDepth, 0, row);
+		RowCursor cursor = openFirst(ordered[0], plan.filterDepth, row);
 		long leftProduced = ordered[0].producedMask();
 		for (int i = 1; i < upToExclusive; i++) {
 			cursor = new JoinCursor(cursor, ordered[i], row, leftProduced);
@@ -331,6 +331,27 @@ final class MultiJoinPlan implements SlotPlan {
 			leftProduced |= ordered[i].producedMask();
 		}
 		return cursor;
+	}
+
+	/** Only the first scheduled predicate can move into the producer without crossing another filter. */
+	private RowCursor openFirst(SlotPlan first, int[] depths, RowState row) throws IOException {
+		RowCursor cursor = null;
+		for (int i = 0; i < depths.length; i++) {
+			if (depths[i] != 0) {
+				continue;
+			}
+			if (cursor == null) {
+				if (first instanceof PatternPlan && row.boundMask() == 0L && SlotPlan.encounterOrderReplaySafe(this)) {
+					cursor = LmdbNativePageFilterCursor.tryOpen(first, filters[i].filter, filters[i].mask, row);
+				}
+				if (cursor != null) {
+					continue;
+				}
+				cursor = first.open(row);
+			}
+			cursor = new FilterCursor(cursor, filters[i].filter, row);
+		}
+		return cursor == null ? first.open(row) : cursor;
 	}
 
 	/**

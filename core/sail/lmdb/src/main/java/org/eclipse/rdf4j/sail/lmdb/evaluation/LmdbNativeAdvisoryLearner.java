@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -116,7 +117,7 @@ final class LmdbNativeAdvisoryLearner {
 	}
 
 	static boolean enabled() {
-		return Boolean.getBoolean(ENABLED_PROPERTY);
+		return LmdbRuntimeProperties.active().advisoryLearnerEnabled();
 	}
 
 	/**

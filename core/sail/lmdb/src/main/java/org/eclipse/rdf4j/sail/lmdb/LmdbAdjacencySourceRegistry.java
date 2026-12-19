@@ -12,15 +12,18 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
-import java.util.BitSet;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 
 /**
  * Store-local stable IDs for immutable adjacency sources. Entries live in fixed chunks, so registering a source never
- * copies the registry. A source owns one retained physical reference plus retained IDs for every older source used by
- * nodes in that source. IDs are monotonic and are never reused.
+ * copies the registry. Each entry owns one physical reference. Composed catalogs retain their reachable sources
+ * separately, so borrowing a leaf never pins obsolete siblings. IDs are monotonic and are never reused.
  */
 final class LmdbAdjacencySourceRegistry {
 
@@ -28,11 +31,50 @@ final class LmdbAdjacencySourceRegistry {
 	private static final int CHUNK_SIZE = 1 << CHUNK_SHIFT;
 	private static final int CHUNK_MASK = CHUNK_SIZE - 1;
 
+	// Only pressure rotations inherit the same family. Keep an identity token, never a chain of registries.
+	private final Object family;
+
+	LmdbAdjacencySourceRegistry() {
+		this(new Object());
+	}
+
+	private LmdbAdjacencySourceRegistry(Object family) {
+		this.family = family;
+	}
+
+	LmdbAdjacencySourceRegistry rotated() {
+		return new LmdbAdjacencySourceRegistry(family);
+	}
+
+	boolean sameFamily(LmdbAdjacencySourceRegistry other) {
+		return family == other.family;
+	}
+
 	private Entry[][] chunks = new Entry[4][];
 	private final IdentityHashMap<Object, Integer> activeIds = new IdentityHashMap<>();
 	private int nextId = 1;
 	private int sourceIdLimit = Integer.MAX_VALUE - 1;
 	private long currentDeltaPhysicalBytes;
+	private long currentDependencyBytes;
+
+	synchronized long currentDependencyBytes() {
+		return currentDependencyBytes;
+	}
+
+	synchronized void activateMetadata(Charge charge) {
+		if (charge != null) {
+			long updated = Math.addExact(currentDependencyBytes, charge.bytes());
+			charge.reclassify(MemoryKind.JAVA_METADATA);
+			currentDependencyBytes = updated;
+		}
+	}
+
+	synchronized void deactivateMetadata(Charge charge) {
+		if (charge != null) {
+			charge.reclassify(MemoryKind.RETAINED_SNAPSHOT);
+			currentDependencyBytes = Math.subtractExact(currentDependencyBytes, charge.bytes());
+		}
+	}
 
 	synchronized int registerArena(LmdbAdjacencyArena arena, LmdbAdjacencyDeltaArenaOwner owner,
 			int[] dependencies) {
@@ -80,6 +122,7 @@ final class LmdbAdjacencySourceRegistry {
 			for (; activatedDependencies < entry.dependencies.length; activatedDependencies++) {
 				activateCurrent(entry.dependencies[activatedDependencies]);
 			}
+			activateMetadata(entry.summaryCharge);
 		} catch (RuntimeException | Error failure) {
 			while (activatedDependencies > 0) {
 				deactivateCurrent(entry.dependencies[--activatedDependencies]);
@@ -103,6 +146,7 @@ final class LmdbAdjacencySourceRegistry {
 		if (--entry.currentReferences != 0) {
 			return;
 		}
+		deactivateMetadata(entry.summaryCharge);
 		for (int i = entry.dependencies.length - 1; i >= 0; i--) {
 			deactivateCurrent(entry.dependencies[i]);
 		}
@@ -116,6 +160,19 @@ final class LmdbAdjacencySourceRegistry {
 		return currentDeltaPhysicalBytes;
 	}
 
+	// During a prefix rotation two namespaces can name the same delta arena. Their IDs
+	// are unrelated, so reconcile physical ownership only for mixed-registry sets.
+	synchronized long uniqueCurrentBytes(IdentityHashMap<LmdbAdjacencyDeltaArenaOwner, Boolean> seen) {
+		long bytes = 0;
+		for (int sourceId : activeIds.values()) {
+			Entry source = entry(sourceId);
+			if (source.owner != null && source.currentReferences > 0 && seen.put(source.owner, Boolean.TRUE) == null) {
+				bytes = Math.addExact(bytes, source.physicalBytes);
+			}
+		}
+		return bytes;
+	}
+
 	void release(int sourceId) {
 		Entry released;
 		synchronized (this) {
@@ -124,8 +181,16 @@ final class LmdbAdjacencySourceRegistry {
 				return;
 			}
 			activeIds.remove(entry.identity);
-			chunks[sourceId >>> CHUNK_SHIFT][sourceId & CHUNK_MASK] = null;
+			int index = sourceId >>> CHUNK_SHIFT;
+			Entry[] chunk = chunks[index];
+			chunk[sourceId & CHUNK_MASK] = null;
+			if (index < (nextId >>> CHUNK_SHIFT) && isEmpty(chunk)) {
+				chunks[index] = null;
+			}
 			released = entry;
+		}
+		if (released.summaryCharge != null) {
+			released.summaryCharge.close();
 		}
 		RuntimeException failure = null;
 		for (int dependency : released.dependencies) {
@@ -167,6 +232,12 @@ final class LmdbAdjacencySourceRegistry {
 		return entry.arena;
 	}
 
+	// The source catalog remains pinned throughout planning and acquisition. A rotation
+	// borrows the same owner, including its existing physical memory charge.
+	synchronized LmdbAdjacencyDeltaArenaOwner deltaOwner(int sourceId) {
+		return entry(sourceId).owner;
+	}
+
 	synchronized ImmutablePagedQuadCsfIndex csf(int sourceId) {
 		Entry entry = entry(sourceId);
 		if (entry.csf == null) {
@@ -177,6 +248,53 @@ final class LmdbAdjacencySourceRegistry {
 
 	synchronized boolean isCsf(int sourceId) {
 		return entry(sourceId).csf != null;
+	}
+
+	// Compute bottom-up while writing a path. A later borrowed node needs only its own physical
+	// source and this list, even when its arena also contains obsolete roots and unrelated rows.
+	synchronized void recordNodeSources(LmdbAdjacencyArena arena, long ref,
+			List<LmdbAdjacencyRunCodec.PersistentChild> children) {
+		int ownId = sourceIdFor(arena);
+		if (entry(ownId).owner == null) {
+			return;
+		}
+		var sources = new HashSet<Integer>();
+		for (var child : children) {
+			if (child.sourceId != ownId) {
+				sources.add(child.sourceId);
+			}
+			if (child.kind == LmdbAdjacencyRunCodec.PERSISTENT_CHILD_NODE) {
+				addNodeSources(child.sourceId, child.sourceRef, sources);
+			}
+		}
+		if (!sources.isEmpty()) {
+			entry(ownId).appendSummary(ref, sources);
+		}
+	}
+
+	synchronized void addNodeSources(int sourceId, long ref, HashSet<Integer> sources) {
+		Entry source = entry(sourceId);
+		if (source.owner == null) {
+			// Legacy appendRetained catalogs have no store account at write time. They retain
+			// their original slots, so collect dependencies on demand without caching a summary.
+			var node = LmdbAdjacencyRunCodec.persistentNode(this, sourceId, ref);
+			for (int i = 0; i < node.childCount(); i++) {
+				var child = node.child(i);
+				if (child.sourceId != sourceId) {
+					sources.add(child.sourceId);
+				}
+				if (child.kind == LmdbAdjacencyRunCodec.PERSISTENT_CHILD_NODE) {
+					addNodeSources(child.sourceId, child.sourceRef, sources);
+				}
+			}
+		} else if (source.nodeCount > 0) {
+			int index = Arrays.binarySearch(source.nodeRefs, 0, source.nodeCount, ref);
+			if (index >= 0) {
+				for (int id : source.nodeSources[index]) {
+					sources.add(id);
+				}
+			}
+		}
 	}
 
 	synchronized int activeSourceCount() {
@@ -242,7 +360,8 @@ final class LmdbAdjacencySourceRegistry {
 			long physicalBytes = csf == null ? owner == null ? arena.capacityBytes() : owner.bytes()
 					: csf.nativeBytes();
 			long logicalBytes = csf == null ? arena.capacityBytes() : csf.usedPageBytes();
-			Entry entry = new Entry(identity, arena, owner, csf, retainedDependencies, physicalBytes, logicalBytes);
+			Entry entry = new Entry(identity, arena, owner, csf, retainedDependencies, physicalBytes,
+					logicalBytes);
 			chunks[sourceId >>> CHUNK_SHIFT][sourceId & CHUNK_MASK] = entry;
 			activeIds.put(identity, sourceId);
 			return sourceId;
@@ -285,6 +404,15 @@ final class LmdbAdjacencySourceRegistry {
 		return entry;
 	}
 
+	private static boolean isEmpty(Entry[] chunk) {
+		for (Entry entry : chunk) {
+			if (entry != null) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private void ensureChunk(int chunkIndex) {
 		if (chunkIndex >= chunks.length) {
 			int length = chunks.length;
@@ -306,13 +434,13 @@ final class LmdbAdjacencySourceRegistry {
 		int count = 0;
 		// a merged band depends on thousands of retained sources; this runs under the registry monitor, which the
 		// applier thread needs for every preparation, so it must stay linear
-		BitSet seen = new BitSet();
+		// Historical IDs may be arbitrarily far apart even for two live dependencies.
+		var seen = new HashSet<Integer>();
 		for (int value : values) {
 			if (value <= 0) {
 				throw new IllegalArgumentException("invalid adjacency dependency source ID: " + value);
 			}
-			if (!seen.get(value)) {
-				seen.set(value);
+			if (seen.add(value)) {
 				result[count++] = value;
 			}
 		}
@@ -325,10 +453,62 @@ final class LmdbAdjacencySourceRegistry {
 		final LmdbAdjacencyDeltaArenaOwner owner;
 		final ImmutablePagedQuadCsfIndex csf;
 		final int[] dependencies;
+		private long[] nodeRefs;
+		private int[][] nodeSources;
+		private int nodeCount;
+		private Charge summaryCharge;
 		final long physicalBytes;
 		final long logicalBytes;
 		long references = 1;
 		long currentReferences;
+
+		// Arena references increase as nodes are allocated. Use sorted primitive references
+		// and exact ID lists, avoiding VM-specific HashMap table and boxed-key estimates.
+		private void appendSummary(long ref, HashSet<Integer> sources) {
+			if (currentReferences != 0 || nodeCount != 0 && nodeRefs[nodeCount - 1] >= ref) {
+				throw new IllegalStateException("adjacency summaries require an unpublished append-only arena");
+			}
+			int capacity = nodeRefs == null ? 0 : nodeRefs.length;
+			boolean grow = nodeCount == capacity;
+			int next = grow ? Math.max(1, Math.multiplyExact(capacity, 2)) : capacity;
+			long added = LmdbPredicateLabelSynopsis.arrayBytes(sources.size(), Integer.BYTES);
+			if (grow) {
+				added = Math.addExact(added, columnBytes(next));
+			}
+			long previous = summaryCharge == null ? 0 : summaryCharge.bytes();
+			long peak = Math.addExact(previous, added);
+			if (summaryCharge == null) {
+				summaryCharge = owner.chargeMetadata(added);
+			} else if (!LmdbAdjacencyMemoryAccount.fitsHeap(added) || !summaryCharge.adjustTo(peak)) {
+				throw new LmdbAdjacencyMemoryRefusedException("adjacency dependency metadata growth refused");
+			}
+			try {
+				long[] refs = !grow ? nodeRefs : capacity == 0 ? new long[next] : Arrays.copyOf(nodeRefs, next);
+				int[][] lists = !grow ? nodeSources
+						: capacity == 0 ? new int[next][] : Arrays.copyOf(nodeSources, next);
+				int[] ids = new int[sources.size()];
+				int index = 0;
+				for (int id : sources) {
+					ids[index++] = id;
+				}
+				refs[nodeCount] = ref;
+				lists[nodeCount] = ids;
+				nodeRefs = refs;
+				nodeSources = lists;
+				nodeCount++;
+			} catch (RuntimeException | Error failure) {
+				summaryCharge.adjustTo(previous);
+				throw failure;
+			}
+			// Both pairs of columns were live during growth. The ID lists themselves are shared.
+			if (grow && capacity != 0) {
+				summaryCharge.adjustTo(peak - columnBytes(capacity));
+			}
+		}
+
+		private static long columnBytes(int capacity) {
+			return 2L * LmdbPredicateLabelSynopsis.arrayBytes(capacity, Long.BYTES);
+		}
 
 		Entry(Object identity, LmdbAdjacencyArena arena, LmdbAdjacencyDeltaArenaOwner owner,
 				ImmutablePagedQuadCsfIndex csf, int[] dependencies, long physicalBytes, long logicalBytes) {

@@ -171,6 +171,7 @@ public final class LmdbNativeBulkStore implements AutoCloseable {
 	public void completeGeneration(ValidatedBulkGeneration validation, BulkCapacityPolicy valueCapacity,
 			BulkCapacityPolicy tripleCapacity, long maximumCanonicalBytes, int maximumTermDepth) throws IOException {
 		validation.requireDirectory(directory);
+		validation.requireAllocationEnds(valueStore.bulkAllocationEnds());
 		try {
 			long additionalStatements = tripleCapacity.additionalItems(validation.statements());
 			valueStore.reserveBulkCompletionCapacity(valueCapacity.additionalItems(valueStore.bulkStoredValueCount()),

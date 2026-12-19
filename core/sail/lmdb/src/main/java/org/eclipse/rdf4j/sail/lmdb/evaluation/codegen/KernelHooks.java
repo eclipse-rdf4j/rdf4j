@@ -14,6 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 
 /**
  * Engine-side callbacks for the value tier of generated kernels. A kernel keeps loop control (which rows are visited,
@@ -25,6 +28,36 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 @Experimental
 @InternalUseOnly
 public interface KernelHooks {
+
+	/** Bound to one fixed incoming plane. A partial traversal must close without publishing its unfinished page. */
+	@InternalUseOnly
+	interface PageProgram extends AutoCloseable {
+		/** Negative rejects the page, zero retains ordinary execution, positive proves every key matches. */
+		int decision(long pageOrdinal, AdjacencyPageCursor page);
+
+		/**
+		 * Negative skips a rejected shard. Only a reducing consumer can accept a positive weighted witness. Zero leaves
+		 * the cursor in place for ordinary evaluation.
+		 */
+		default int tryAdvanceShard(AdjacencyPageCursor pages, boolean reduce) {
+			return 0;
+		}
+
+		/** A single-channel aggregate may also collapse a mixed page into one weighted witness. */
+		default long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
+			return -1;
+		}
+
+		void finishPage();
+
+		@Override
+		void close();
+	}
+
+	/** A generated class retains only structural hook indexes. The worker supplies its own values and snapshot. */
+	default PageProgram pageProgram(NativeAdjacency view, int adjacency, int filter, int bind) {
+		return null;
+	}
 
 	/**
 	 * Equality/hashing at the terminal DISTINCT/GROUP BY boundary. Upstream filters and probes continue to use this
@@ -89,10 +122,22 @@ public interface KernelHooks {
 	 */
 	boolean testFilter(int filterId, long a0, long a1, long a2);
 
+	/** Encoding authority for physical adjacency IDs, or null if this kernel cannot establish ownership. */
+	@InternalUseOnly
+	default LmdbStoreFormat storedIdFormat() {
+		return null;
+	}
+
 	/** Whether closed scalar fragments may replace this binding's filter callback. */
 	@InternalUseOnly
 	default boolean supportsDirectScalarEvaluation() {
 		return false;
+	}
+
+	/** Exact outcome of an eligible stored-literal test. Unknown requests the original scalar evaluator. */
+	@InternalUseOnly
+	default int matchStoredString(int filterId, int site, long id) {
+		return KernelTermKindProof.ALL_OUTCOMES;
 	}
 
 	/** Publishes an already evaluated fragment result when its wrapper tracks usage or selectivity. */
@@ -210,6 +255,22 @@ public interface KernelHooks {
 		if (weight != 1L)
 			throw new UnsupportedOperationException("weighted numeric aggregate");
 		accumulateNumeric(aggregateId, groupId, valueId);
+	}
+
+	/** A computed length is only a candidate until the worker has proved the ID belongs to its dictionary. */
+	@InternalUseOnly
+	default void accumulatePackedLength(int aggregateId, int groupId, int bindId, long inputId, long weight,
+			int length) {
+		accumulateLexicalInteger(aggregateId, groupId, bindId, inputId, weight);
+	}
+
+	/** SUM over a unary string expression. Other hook implementations retain their ordinary BIND and numeric path. */
+	@InternalUseOnly
+	default void accumulateLexicalInteger(int aggregateId, int groupId, int bindId, long inputId, long weight) {
+		long value = computeBind(bindId, inputId, -1L);
+		if (isBoundValue(value)) {
+			accumulateNumericWeighted(aggregateId, groupId, value, weight);
+		}
 	}
 
 	/** Installs one kernel column for an exact row-valued aggregate. */

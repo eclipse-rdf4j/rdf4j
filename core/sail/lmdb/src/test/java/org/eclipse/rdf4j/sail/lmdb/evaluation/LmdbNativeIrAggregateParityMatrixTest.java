@@ -255,7 +255,8 @@ class LmdbNativeIrAggregateParityMatrixTest {
 		String body = " WHERE { ?s ex:dictionaryCategory ?o }";
 		String prefix = "xsd:integer(STRSTARTS(STR(?o), 'renewable'))";
 		String suffix = "xsd:integer(STRENDS(STR(?o), '1'))";
-		List<String> queries = List.of("SELECT (SUM(" + prefix + ") AS ?saw)" + body,
+		String prefixSum = "SELECT (SUM(" + prefix + ") AS ?saw)" + body;
+		List<String> queries = List.of(prefixSum,
 				"SELECT (AVG(" + suffix + ") AS ?rate)" + body,
 				"SELECT (MIN(?o) AS ?lo) (MAX(?o) AS ?hi) (COUNT(*) AS ?total)" + body);
 		List<Executable> comparisons = new ArrayList<>();
@@ -279,7 +280,19 @@ class LmdbNativeIrAggregateParityMatrixTest {
 								.contains("nativeIrParallelWorkersStartedActual=2")
 								.contains("nativeExecutionPath=" + route + ",")
 								.contains("nativeIrParallelPartitionCountActual=9,");
-						assertThat(longMetric(plan, "nativeIrParallelRootsVisitedActual")).isEqualTo((long) roots);
+						long expectedVisits = roots;
+						if (query.equals(prefixSum)) {
+							// Two quads per root fit in full 1,024-root pages. The SUM consumes one weighted
+							// witness per mixed page, whereas AVG and extrema inspect each dictionary key.
+							long pages = roots / 1024L;
+							assertThat(longMetric(plan, "nativeIrParallelPagesVisitedActual")).isEqualTo(pages);
+							assertThat(longMetric(plan, "nativeIrParallelPagesSkippedActual")).isZero();
+							assertThat(longMetric(plan, "lexicalScanPagesActual")).isEqualTo(pages);
+							expectedVisits = pages;
+						}
+						assertThat(longMetric(plan, "nativeIrParallelRootsVisitedActual"))
+								.as("%s via %s", query, route)
+								.isEqualTo(expectedVisits);
 						assertThat(longMetric(plan, "nativeIrParallelNeighborValuesCopiedActual")).isZero();
 					}
 				});
@@ -1016,6 +1029,35 @@ class LmdbNativeIrAggregateParityMatrixTest {
 				assertThat((mode.janino ? LmdbNativeKernelExecution.AGG_COMPILED_BINDS
 						: LmdbNativeKernelExecution.AGG_INTERPRETED_BINDS).get()).as(route).isPositive();
 			}
+		}
+	}
+
+	@Test
+	void lexicalIntegerSumsMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			assertAggregatesMatchGeneric(connection, "mixed string terms and typed errors", """
+					SELECT (SUM(STRLEN(?v)) AS ?length)
+					       (SUM(STRLEN(STRBEFORE(?v, "-"))) AS ?before)
+					       (SUM(STRLEN(STRAFTER(?v, "-"))) AS ?after)
+					       (SUM(STRLEN(STRAFTER(?v, "a"))) AS ?another)
+					       (COUNT(STRSTARTS(?v, "🌲")) AS ?validPredicates)
+					       (SUM(xsd:integer(STRSTARTS(?v, "🌲"))) AS ?trees)
+					       (SUM(xsd:integer(STRENDS(?v, "1"))) AS ?ones)
+					       (SUM(xsd:integer(CONTAINS(?v, "a"))) AS ?matches)
+					       (COUNT(*) AS ?inputs)
+					WHERE { ?s ex:lexical ?v }
+					""");
+			assertAggregatesMatchGeneric(connection, "optional argument and repeated matches", """
+					SELECT (SUM(STRLEN(STR(?object))) AS ?length)
+					       (SUM(STRLEN(STRBEFORE(?label, "λ"))) AS ?before)
+					       (SUM(xsd:integer(CONTAINS(?label, "a"))) AS ?matches)
+					WHERE { ?s ex:label ?label OPTIONAL { ?s ex:blocked ?object } }
+					""");
+			assertAggregatesMatchGeneric(connection, "distinct and non-distinct consumers share one binding", """
+					SELECT (SUM(?length) AS ?sum) (SUM(DISTINCT ?length) AS ?unique)
+					       (COUNT(?length) AS ?bound) (AVG(?length) AS ?average)
+					WHERE { ?s ex:lexical ?v BIND(STRLEN(?v) AS ?length) }
+					""");
 		}
 	}
 

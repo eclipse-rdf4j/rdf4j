@@ -235,6 +235,14 @@ class LmdbNativeFilterFusionTest {
 			ValueExpr anyLanguage = new LangMatches(new Lang(Var.of("label")), text("*"));
 			ValueExpr hasLang = new HasLang(Var.of("label"));
 			long before = LmdbNativeValueCodec.ZERO_COPY_READS.get();
+			var projected = value(new Datatype(Var.of("label")), worker).evaluator;
+			assertThat(projected.eval(slot -> plain).stringValue()).isEqualTo(XSD.STRING.stringValue());
+			assertThat(projected.eval(slot -> integer).stringValue()).isEqualTo(XSD.INTEGER.stringValue());
+			assertThat(projected.eval(slot -> english).stringValue()).isEqualTo(RDF.LANGSTRING.stringValue());
+			assertThat(projected.eval(slot -> left).stringValue()).isEqualTo(RDF.DIRLANGSTRING.stringValue());
+			ValueExpr customType = new Compare(new ValueConstant(VF.createIRI("urn:custom")),
+					new Datatype(Var.of("label")), CompareOp.NE);
+			assertThat(evaluate(customType, worker, plain)).isEqualTo(LmdbNativeTruth.TRUE);
 			assertThat(evaluate(stringType, worker, plain)).isEqualTo(LmdbNativeTruth.TRUE);
 			assertThat(evaluate(integerType, worker, integer)).isEqualTo(LmdbNativeTruth.TRUE);
 			assertThat(evaluate(stringType, worker, left)).isEqualTo(LmdbNativeTruth.FALSE);
@@ -248,6 +256,8 @@ class LmdbNativeFilterFusionTest {
 						CompareOp.EQ), worker, tagged)).isEqualTo(LmdbNativeTruth.TRUE);
 			}
 			for (long error : new long[] { NativeLmdbQuerySource.UNKNOWN_ID, 0L, iri }) {
+				assertThat(projected.eval(slot -> error)).isSameAs(LmdbNativeValueCodec.DecodedValue.ERROR);
+				assertThat(evaluate(customType, worker, error)).isEqualTo(LmdbNativeTruth.ERROR);
 				assertThat(evaluate(new Not(stringType.clone()), worker, error)).isEqualTo(LmdbNativeTruth.ERROR);
 				assertThat(evaluate(new Not(anyLanguage.clone()), worker, error)).isEqualTo(LmdbNativeTruth.ERROR);
 			}
@@ -266,6 +276,8 @@ class LmdbNativeFilterFusionTest {
 			assertThat(evaluate(stringType, worker, unknown)).isEqualTo(LmdbNativeTruth.FALSE);
 			assertThat(LmdbNativeValueCodec.ZERO_COPY_READS.get()).as("custom datatype must decode")
 					.isGreaterThan(before);
+			assertThat(projected.eval(slot -> unknown).stringValue()).isEqualTo("urn:custom");
+			assertThat(evaluate(customType, worker, unknown)).isEqualTo(LmdbNativeTruth.FALSE);
 
 			for (long tagless : new long[] { iri, unknown }) {
 				assertThat(evaluate(hasLang, worker, tagless)).isEqualTo(LmdbNativeTruth.FALSE);
@@ -308,6 +320,7 @@ class LmdbNativeFilterFusionTest {
 				}
 			};
 			assertThat(truth(anyLanguage, worker).evaluator.eval(row)).isEqualTo(LmdbNativeTruth.TRUE);
+			assertThat(projected.eval(row).stringValue()).isEqualTo(RDF.LANGSTRING.stringValue());
 			assertThat(truth(hasLang, worker).evaluator.eval(row)).isEqualTo(LmdbNativeTruth.TRUE);
 			assertThat(truth(englishEquality, worker).evaluator.eval(row)).isEqualTo(LmdbNativeTruth.FALSE);
 			assertThat(
@@ -359,6 +372,9 @@ class LmdbNativeFilterFusionTest {
 					VF.createLiteral(true), VF.createLiteral(false))) {
 				long id = store.storeValue(input);
 				assertThat(ValueIds.isInlined(id)).as("inline input %s", input).isTrue();
+				var datatype = value(new Datatype(Var.of("label")), worker).evaluator.eval(slot -> id);
+				assertThat(datatype.iri()).isTrue();
+				assertThat(datatype.stringValue()).isEqualTo(input.getDatatype().stringValue());
 				for (CompareOp op : CompareOp.values()) {
 					var expected = switch (op) {
 					case EQ, LE, GE -> LmdbNativeTruth.TRUE;

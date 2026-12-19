@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -29,8 +30,10 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.RowWork;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
@@ -43,6 +46,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Exists;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterCompareId;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterValue;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftGroup;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
@@ -50,6 +54,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ProbeClose;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ProbeVariable;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipDomainWildcard;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipKeyWildcard;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
@@ -60,11 +65,13 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** Direct generated/interpreted contracts for projection-free wildcard-predicate IR nodes. */
@@ -114,6 +121,318 @@ class LmdbNativeWildcardPredicateKernelTest {
 	static void restoreProperties() {
 		restore(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, previousCodegen);
 		restore("rdf4j.lmdb.janinoCodegen.resumableRows", previousResumable);
+	}
+
+	@Test
+	void wildcardProgramBelongsToAnUnambiguousPipelineSite() {
+		var wildcard = new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD,
+				0, 1, 2, -1, null, false);
+		List<Node> arm = List.of(wildcard);
+		Kernel shared = new Kernel(3, List.of(new Union(List.of(arm, arm))), emit(0, 1, 2));
+		Kernel distinct = new Kernel(3, List.of(new Union(List.of(arm, List.of(wildcard)))), emit(0, 1, 2));
+		assertNotEquals(shared.shapeKey(), distinct.shapeKey(),
+				"shared arms are ineligible and must not reuse code compiled for independent sites");
+		assertTrue(distinct.producerSchedules.isEmpty(),
+				"code generation must not introduce an interpreted projection for a bare wildcard");
+		assertNull(distinct.producerSchedules.get(arm, wildcard));
+		assertNull(shared.producerSchedules.wildcard(arm, 0));
+		var program = distinct.producerSchedules.wildcard(arm, 0);
+		assertNotNull(program);
+		assertEquals(1, program.nextIndex());
+		assertEquals(wildcard, program.producer());
+		assertNull(distinct.producerSchedules.wildcard(List.of(wildcard), 0),
+				"the ordinary fallback must not recursively select the generated path");
+	}
+
+	@Test
+	void wildcardWorkMergesAcrossMorselsAndWorkersWithoutLosingFallbacks() {
+		var fused = new KernelWorkCounters();
+		fused.recordFusedWildcardScan();
+		fused.recordFusedWildcardRow();
+		fused.recordFusedWildcardRow();
+		var generic = new KernelWorkCounters();
+		generic.recordGenericWildcardScan();
+		RowWork first = new RowWork();
+		first.completed(fused);
+		first.completed(generic);
+		RowWork second = new RowWork();
+		second.completed(fused);
+		var target = new SingletonSet();
+		target.setRuntimeTelemetryEnabled(true);
+		new RowWork().publish(target, new RowWork[] { first, second });
+		assertEquals("mixed", target.getStringMetricActual("nativeIrWildcardRouteActual"));
+		assertEquals(2L, target.getLongMetricActual("nativeIrFusedWildcardScansActual"));
+		assertEquals(4L, target.getLongMetricActual("nativeIrFusedWildcardRowsActual"));
+		assertEquals(1L, target.getLongMetricActual("nativeIrGenericWildcardScansActual"));
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+	void nonPagedWildcardCountsOneActivationAcrossSmallFills(boolean compiled, boolean scheduled) throws Exception {
+		var wildcard = new EnumerateWildcard(0, false, LmdbWildcardPhysicalDemand.Demand.PAYLOAD,
+				0, 1, 2, -1, null, false);
+		Kernel ir = new Kernel(3, scheduled
+				? List.of(wildcard, new FilterValue(0, new Operand[] { Operand.col(0) }, true))
+				: List.of(wildcard), emit(0, 1, 2), Kernel.TelemetryMode.FULL);
+		JaninoKernel execution = compiled ? compiledKernel(ir) : LmdbNativeKernelInterpreter.forRows(ir);
+		assertNotNull(execution);
+		assertEquals(4, run(execution, ir, new long[0], new FixtureWildcard[] { fixture() }, null, 1).size());
+		var target = new SingletonSet();
+		target.setRuntimeTelemetryEnabled(true);
+		LmdbNativeKernelExecution.publishKernelWork(target, execution.workCounters());
+		assertEquals(compiled ? "generic" : "interpreted", target.getStringMetricActual("nativeIrWildcardRouteActual"));
+		assertEquals(1L, target.getLongMetricActual(compiled
+				? "nativeIrGenericWildcardScansActual"
+				: "nativeIrInterpretedWildcardScansActual"));
+		assertTrue(target.getLongMetricActual("nativeIrFusedWildcardScansActual") <= 0L);
+		assertTrue(target.getLongMetricActual("nativeIrFusedWildcardRowsActual") <= 0L);
+	}
+
+	@Test
+	void terminalDenseSkipStopsAtRootAndNeverOvertakesPackedRows() throws Exception {
+		var ir = denseWildcardKernel(emit(2, 1, 0));
+		var source = widePagedFixture();
+		source.unitWeights = true;
+		var kernel = compiledKernel(ir);
+		var output = new long[3 * 256];
+		try {
+			kernel.bind(wildcardContext(source));
+			assertEquals(-256, kernel.fillOrSkip(output, 256, Integer.MAX_VALUE));
+			assertEquals(-256, kernel.fillOrSkip(output, 256, 256));
+			assertEquals(-1, kernel.fillOrSkip(output, 256, 17));
+			assertEquals(0, source.pageNeighborReads[0]);
+			assertEquals(-7, kernel.fillOrSkip(output, 256, 7));
+			assertEquals(1, kernel.fill(output, 256));
+			assertEquals(107L, output[0]);
+			assertEquals(2L, output[2]);
+			assertEquals(1, source.pageNeighborReads[0]);
+			assertEquals(0, kernel.fillOrSkip(output, 256, 1));
+			assertEquals(521L, kernel.workCounters().fusedWildcardRows());
+		} finally {
+			kernel.close();
+		}
+	}
+
+	@Test
+	void uncertifiedPageCannotSkipMalformedWeights() throws Exception {
+		var source = widePagedFixture();
+		source.malformedWeight = true;
+		var kernel = compiledKernel(denseWildcardKernel(emit(1, 0, 2)));
+		try {
+			kernel.bind(wildcardContext(source));
+			assertThrows(IllegalStateException.class, () -> kernel.fillOrSkip(new long[3 * 256], 256, 255));
+		} finally {
+			kernel.close();
+		}
+	}
+
+	@Test
+	void uncertifiedPageStillDecodesAndValidatesOffsetRows() throws Exception {
+		var ir = denseWildcardKernel(emit(0, 1, 2));
+		var source = widePagedFixture();
+		var kernel = compiledKernel(ir);
+		try {
+			kernel.bind(wildcardContext(source));
+			var output = new long[3 * 256];
+			assertEquals(256, kernel.fillOrSkip(output, 256, 254));
+			assertEquals(5, kernel.fill(output, 5));
+			assertEquals(261, source.pageNeighborReads[0]);
+		} finally {
+			kernel.close();
+		}
+	}
+
+	private static Kernel denseWildcardKernel(Emit output) {
+		return new Kernel(3, List.of(new EnumerateWildcard(0, true,
+				LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 0, 1, 2, -1, null, false)), output,
+				Kernel.TelemetryMode.FULL);
+	}
+
+	private static FixtureWildcard widePagedFixture() {
+		long[] roots = { 1, 2 };
+		long[][] neighbors = { new long[513], new long[8] };
+		long[][] contexts = { new long[513], new long[8] };
+		for (long[] row : neighbors) {
+			Arrays.setAll(row, i -> 100L + i);
+		}
+		return new FixtureWildcard(new Plane(10, roots, neighbors, contexts))
+				.withFirstPlanePages(new PageSpec(roots, neighbors, contexts, false, false, false, false));
+	}
+
+	@Test
+	void wildcardTransitionsToRunOnlyPlaneWithoutReplayingAnEarlierPage() throws Exception {
+		Kernel ir = wildcardPayloadKernel();
+		long[][] expected = { { 1, 10, 2, 7 }, { 1, 10, 3, 7 }, { 4, 10, 5, 7 }, { 1, 20, 6, 9 } };
+		assertRows(runInterpreted(ir, mixedPlanes(), 1), expected);
+		for (int capacity : new int[] { 1, 2, 3, 8 }) {
+			JaninoKernel execution = compiledKernel(ir);
+			assertRows(run(execution, ir, new long[0], new FixtureWildcard[] { mixedPlanes() }, null, capacity),
+					expected);
+			KernelWorkCounters work = execution.workCounters();
+			assertEquals(1L, work.fusedWildcardScans());
+			assertEquals(3L, work.fusedWildcardRows());
+			assertEquals(1L, work.genericWildcardScans());
+		}
+	}
+
+	@Test
+	void deniedWildcardReservationUsesOneOrdinaryActivationEvenAfterMemoryIsReleased() throws Exception {
+		var ir = wildcardPayloadKernel();
+		var manager = LmdbQueryMemoryManager.createForTesting(1_000_000L, 1_000_000L);
+		try (var ledger = manager.openQuery()) {
+			JaninoKernel kernel = compiledKernel(ir);
+			try {
+				kernel.bind(wildcardContext(mixedPlanes()).withMemoryLedger(ledger));
+				long[] row = new long[ir.stride()];
+				try (var blocker = ledger.reserve(ledger.regularRemainingBytes() - 1L, null)) {
+					assertNotNull(blocker);
+					assertEquals(1, kernel.fill(row, 1));
+					assertEquals("[1, 10, 2, 7]", Arrays.toString(row));
+				}
+				for (String expected : List.of("[1, 10, 3, 7]", "[4, 10, 5, 7]", "[1, 20, 6, 9]")) {
+					assertEquals(1, kernel.fill(row, 1));
+					assertEquals(expected, Arrays.toString(row));
+				}
+				assertEquals(0, kernel.fill(row, 1));
+			} finally {
+				kernel.close();
+			}
+			assertEquals(0L, ledger.usedBytes());
+			assertEquals(0L, kernel.workCounters().fusedWildcardScans());
+			assertEquals(1L, kernel.workCounters().genericWildcardScans());
+		}
+	}
+
+	private enum WildcardStop {
+		PARTIAL_CLOSE,
+		CANCEL,
+		DECODER_FAILURE
+	}
+
+	@ParameterizedTest
+	@EnumSource(WildcardStop.class)
+	void fusedWildcardReleasesPageAndLedgerAfterPartialOutput(WildcardStop stop) throws Exception {
+		var source = mixedPlanes();
+		var ir = wildcardPayloadKernel();
+		var cancel = new KernelCancellation(Long.MAX_VALUE);
+		var manager = LmdbQueryMemoryManager.createForTesting(1_000_000L, 1_000_000L);
+		try (var ledger = manager.openQuery()) {
+			JaninoKernel kernel = compiledKernel(ir);
+			try {
+				kernel.bind(wildcardContext(source).withMemoryLedger(ledger).withCancellation(cancel));
+				long[] rows = new long[ir.stride() * 4];
+				assertEquals(1, kernel.fill(rows, 1));
+				assertEquals(1L, kernel.workCounters().fusedWildcardScans());
+				assertTrue(ledger.usedBytes() > 0L, "a suspended page retains its reservation");
+				if (stop == WildcardStop.CANCEL) {
+					cancel.cancel();
+					assertThrows(KernelCancelledException.class, () -> kernel.fill(rows, 4));
+				} else if (stop == WildcardStop.DECODER_FAILURE) {
+					source.decoderFailure = new IllegalStateException("simulated page decoder failure");
+					assertSame(source.decoderFailure,
+							assertThrows(IllegalStateException.class, () -> kernel.fill(rows, 4)));
+				}
+			} finally {
+				kernel.close();
+			}
+			assertEquals(1, source.closedPages);
+			assertEquals(0L, ledger.usedBytes());
+			assertEquals(0L, kernel.workCounters().genericWildcardScans());
+		}
+	}
+
+	@Test
+	void denseSkipCannotPassAnUncertifiedPrefixOfASplitRoot() throws Exception {
+		var source = widePagedFixture();
+		var plane = source.planes[0];
+		long[] root = plane.neighbors[0];
+		source.withFirstPlanePages(
+				new PageSpec(new long[] { 1 }, new long[][] { Arrays.copyOf(root, 3) }, new long[][] { new long[3] },
+						false, false, false, false),
+				new PageSpec(plane.keys, new long[][] { Arrays.copyOfRange(root, 3, root.length), plane.neighbors[1] },
+						new long[][] { new long[root.length - 3], plane.contexts[1] }, false, false, false, false));
+		source.unitWeights = true;
+		source.firstUnitPage = 1;
+		var kernel = compiledKernel(denseWildcardKernel(emit(2, 1, 0)));
+		try {
+			kernel.bind(wildcardContext(source));
+			var output = new long[3 * 256];
+			// The second page is certified, but the first three neighbors are already pending in this fill.
+			assertEquals(256, kernel.fillOrSkip(output, 256, 256));
+			for (int i = 0; i < 256; i++) {
+				assertEquals(100L + i, output[3 * i]);
+			}
+			assertEquals(-256, kernel.fillOrSkip(output, 256, 256));
+			assertEquals(-1, kernel.fillOrSkip(output, 256, 2));
+			assertEquals(3, source.pageNeighborReads[0]);
+			assertEquals(253, source.pageNeighborReads[1]);
+			assertEquals(8, kernel.fill(output, 256));
+			assertEquals(2L, output[2]);
+			assertEquals(0, kernel.fill(output, 256));
+		} finally {
+			kernel.close();
+		}
+	}
+
+	@Test
+	void wildcardUnionAppliesOffsetOnceAndStopsInsideTheSecondArm() throws Exception {
+		var first = new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD,
+				0, 1, 2, 3, null, false);
+		var second = new EnumerateWildcard(1, false, LmdbWildcardPhysicalDemand.Demand.PAYLOAD,
+				2, 1, 0, 3, null, false);
+		var union = new Union(List.of(List.of(first), List.of(second)));
+		var ir = new Kernel(4, List.of(union),
+				new Emit(new int[] { 0, 1, 2, 3 }, false, new OutputMods(null, null, false, 4, 2)),
+				Kernel.TelemetryMode.FULL);
+		long[][] expected = { { 4, 10, 5, 7 }, { 1, 20, 6, 9 }, { 2, 10, 1, 7 }, { 3, 10, 1, 7 } };
+		for (int capacity : new int[] { 1, 3, 8 }) {
+			var lastArm = mixedPlanes();
+			lastArm.corruptPlane = 1;
+			JaninoKernel execution = compiledKernel(ir);
+			assertRows(run(execution, ir, new long[0], new FixtureWildcard[] { mixedPlanes(), lastArm }, null,
+					capacity), expected);
+			assertEquals(2L, execution.workCounters().fusedWildcardScans());
+			assertEquals(1L, execution.workCounters().genericWildcardScans());
+		}
+	}
+
+	@Test
+	void wildcardOptionalResumesItsOuterContinuationAndNullArmAcrossPlaneChanges() throws Exception {
+		var optional = new LeftGroup(List.of(
+				new EnumerateWildcard(0, false, LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 0, 1, 2, 3, null, false),
+				new FilterCompareId(false, Operand.col(0), Operand.col(5)),
+				new BindAlias(Operand.col(2), 4)));
+		var ir = new Kernel(7, List.of(new EnumerateDomain(0, 5), optional, new EnumerateDomain(1, 6)),
+				emit(5, 1, 4, 3, 6), Kernel.TelemetryMode.FULL);
+		assertTrue(ir.resumable);
+		long[][] domains = { { 1, 99 }, { 8, 9 } };
+		long[][] expected = {
+				{ 1, 10, 2, 7, 8 }, { 1, 10, 2, 7, 9 }, { 1, 10, 3, 7, 8 }, { 1, 10, 3, 7, 9 },
+				{ 1, 20, 6, 9, 8 }, { 1, 20, 6, 9, 9 }, { 99, -1, -1, -1, 8 }, { 99, -1, -1, -1, 9 } };
+		assertRows(runInterpretedWithDomains(ir, domains, mixedPlanes(), 1), expected);
+		JaninoKernel execution = compiledKernel(ir);
+		assertRows(run(execution, ir, new long[0], domains, new FixtureWildcard[] { mixedPlanes() }, null, 1),
+				expected);
+		assertEquals(2L, execution.workCounters().fusedWildcardScans());
+		assertEquals(2L, execution.workCounters().fusedWildcardRows(),
+				"resuming the downstream domain must not re-count the physical mapping");
+		assertEquals(2L, execution.workCounters().genericWildcardScans());
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void wildcardWitnessStopsBeforeLaterPlaneEvenUnderNegation(boolean negated) throws Exception {
+		var witness = new Exists(negated, List.of(new EnumerateWildcard(0, true,
+				LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 0, 1, 2, 3, null, false),
+				new FilterCompareId(false, Operand.col(2), Operand.col(4))));
+		var ir = new Kernel(5, List.of(new EnumerateDomain(0, 4), witness), emit(4), Kernel.TelemetryMode.FULL);
+		var source = mixedPlanes();
+		source.corruptPlane = 1;
+		JaninoKernel execution = compiledKernel(ir);
+		assertRows(run(execution, ir, new long[0], new long[][] { { 2, 3 } }, new FixtureWildcard[] { source },
+				null, 1), negated ? new long[0][] : new long[][] { { 2 }, { 3 } });
+		assertEquals(2L, execution.workCounters().fusedWildcardScans());
+		assertEquals(0L, execution.workCounters().genericWildcardScans());
 	}
 
 	@Test
@@ -1042,9 +1361,29 @@ class LmdbNativeWildcardPredicateKernelTest {
 	private static FixtureWildcard fixtureWithPages(long root, long uri, long literal) {
 		return new FixtureWildcard(new Plane(ValueIds.createId(ValueIds.T_URI, 4L), new long[] { root },
 				new long[][] { { uri, literal } }, new long[][] { { 0L, 0L } }))
-						.withPages(
+						.withFirstPlanePages(
 								PageSpec.single(root, uri, 0L, ValueIds.TERM_KIND_IRI),
 								PageSpec.single(root, literal, 0L, ValueIds.TERM_KIND_LITERAL));
+	}
+
+	private static Kernel wildcardPayloadKernel() {
+		return new Kernel(4, List.of(new EnumerateWildcard(0, true,
+				LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 0, 1, 2, 3, null, false)),
+				emit(0, 1, 2, 3), Kernel.TelemetryMode.FULL);
+	}
+
+	private static KernelContext wildcardContext(FixtureWildcard source) {
+		return new KernelContext(new NativeLmdbQuerySource.NativeAdjacency[0], new long[0], new long[0],
+				new long[0][], ID_HOOKS, null, new KernelPlan[0], 16, null, null, new FixtureWildcard[] { source });
+	}
+
+	private static FixtureWildcard mixedPlanes() {
+		long[] roots = { 1, 4 };
+		long[][] neighbors = { { 2, 3 }, { 5 } };
+		long[][] graphs = { { 7, 7 }, { 7 } };
+		return new FixtureWildcard(new Plane(10, roots, neighbors, graphs),
+				new Plane(20, new long[] { 1 }, new long[][] { { 6 } }, new long[][] { { 9 } }))
+						.withFirstPlanePages(new PageSpec(roots, neighbors, graphs, false, false, false, false));
 	}
 
 	private static FixtureWildcard wideFixture(int width) {
@@ -1302,17 +1641,22 @@ class LmdbNativeWildcardPredicateKernelTest {
 		private int spanReads;
 		private int findBatchCalls;
 		private PageSpec[] pages;
+		private int closedPages;
+		private IllegalStateException decoderFailure;
+		private boolean unitWeights;
+		private boolean malformedWeight;
 		private int pageHeaderReads;
 		private int[] pageNeighborReads;
 		private int[] pageContextReads;
 		private int[] pageLegacyNeighborReads;
 		private int[] pageLegacyContextReads;
+		private int firstUnitPage;
 
 		private FixtureWildcard(Plane... planes) {
 			this.planes = planes;
 		}
 
-		private FixtureWildcard withPages(PageSpec... pages) {
+		private FixtureWildcard withFirstPlanePages(PageSpec... pages) {
 			this.pages = pages.clone();
 			this.pageNeighborReads = new int[pages.length];
 			this.pageContextReads = new int[pages.length];
@@ -1360,17 +1704,17 @@ class LmdbNativeWildcardPredicateKernelTest {
 
 		@Override
 		public AdjacencyPageCursor openPageCursor() {
-			return pages == null ? null : new FixturePageCursor(this, pages, 0, pages.length);
+			return pageCount() < 0L ? null : new FixturePageCursor(this, pages, 0, pages.length);
 		}
 
 		@Override
 		public long pageCount() {
-			return pages == null ? -1L : pages.length;
+			return bound != 0 || pages == null ? -1L : pages.length;
 		}
 
 		@Override
 		public AdjacencyPageCursor openPageCursor(long fromPage, long toPage) {
-			if (pages == null) {
+			if (pageCount() < 0L) {
 				return null;
 			}
 			if (fromPage < 0L || toPage < fromPage || toPage > pages.length) {
@@ -1708,6 +2052,11 @@ class LmdbNativeWildcardPredicateKernelTest {
 		}
 
 		@Override
+		public void close() {
+			owner.closedPages++;
+		}
+
+		@Override
 		public boolean advance() {
 			if (current + 1 >= to - from) {
 				return false;
@@ -1811,13 +2160,21 @@ class LmdbNativeWildcardPredicateKernelTest {
 		}
 
 		@Override
+		public boolean hasUnitFiberWeights() {
+			return owner.unitWeights && pageIndex() >= owner.firstUnitPage;
+		}
+
+		@Override
 		public int copyRowFibers(int rowIndex, int fromFiber, int length, long[] neighborTarget, int neighborOffset,
 				long[] multiplicityTarget, int multiplicityOffset) {
+			if (owner.decoderFailure != null) {
+				throw owner.decoderFailure;
+			}
 			long[] pageNeighbors = page().neighbors[rowIndex];
 			int copied = Math.max(0, Math.min(length, pageNeighbors.length - fromFiber));
 			for (int i = 0; i < copied; i++) {
 				neighborTarget[neighborOffset + i] = pageNeighbors[fromFiber + i];
-				multiplicityTarget[multiplicityOffset + i] = 1L;
+				multiplicityTarget[multiplicityOffset + i] = owner.malformedWeight && i == 3 ? 2L : 1L;
 			}
 			owner.pageNeighborReads[pageIndex()] += copied;
 			owner.pageContextReads[pageIndex()] += copied;

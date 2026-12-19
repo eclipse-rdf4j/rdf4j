@@ -39,55 +39,26 @@ final class NativeStoreWriter {
 	private NativeStoreWriter() {
 	}
 
-	static WriteResult write(Path generation, LmdbStoreConfig config, ValueStoreBulkRecords.Output values,
-			ResolvedIdQuadSpool statements, CanonicalStagedInput staged, long memoryBudgetBytes, int maxOpenFiles,
-			int maxTransactionRecords, long maxTransactionBytes, BulkCompression compression,
-			BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler) throws IOException {
-		return write(generation, config, LmdbStoreFormat.forNewStore(config), values, statements, staged,
-				memoryBudgetBytes, maxOpenFiles, maxTransactionRecords, maxTransactionBytes, compression,
-				cancellationSignal, scheduler, () -> {
-				});
-	}
-
-	static WriteResult write(Path generation, LmdbStoreConfig config, LmdbStoreFormat format,
-			ValueStoreBulkRecords.Output values,
-			ResolvedIdQuadSpool statements, CanonicalStagedInput staged, long memoryBudgetBytes, int maxOpenFiles,
-			int maxTransactionRecords, long maxTransactionBytes, BulkCompression compression,
-			BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler, PreparationHook preparationHook)
-			throws IOException {
-		return write(generation, config, format, values, statements, staged, memoryBudgetBytes, maxOpenFiles,
-				maxTransactionRecords, maxTransactionBytes, compression, cancellationSignal, scheduler, preparationHook,
-				BulkCapacityPolicy.defaultHeadroom(), BulkCapacityPolicy.defaultHeadroom(), 0L);
-	}
-
 	static WriteResult write(Path generation, LmdbStoreConfig config, LmdbStoreFormat format,
 			ValueStoreBulkRecords.Output values, ResolvedIdQuadSpool statements, CanonicalStagedInput staged,
 			long memoryBudgetBytes, int maxOpenFiles, int maxTransactionRecords, long maxTransactionBytes,
 			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
 			PreparationHook preparationHook, BulkCapacityPolicy valueCapacity, BulkCapacityPolicy tripleCapacity,
-			long maximumCanonicalValueBytes)
-			throws IOException {
-		return write(generation, config, format, values, statements, staged, memoryBudgetBytes, maxOpenFiles,
-				maxTransactionRecords, maxTransactionBytes, compression, cancellationSignal, scheduler, preparationHook,
-				valueCapacity, tripleCapacity, maximumCanonicalValueBytes, null);
-	}
-
-	static WriteResult write(Path generation, LmdbStoreConfig config, LmdbStoreFormat format,
-			ValueStoreBulkRecords.Output values, ResolvedIdQuadSpool statements, CanonicalStagedInput staged,
-			long memoryBudgetBytes, int maxOpenFiles, int maxTransactionRecords, long maxTransactionBytes,
-			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
-			PreparationHook preparationHook, BulkCapacityPolicy valueCapacity, BulkCapacityPolicy tripleCapacity,
-			long maximumCanonicalValueBytes, BulkLoadProgress progress)
+			long maximumCanonicalValueBytes, BulkLoadProgress progress, long[] allocationEnds)
 			throws IOException {
 		long storedStatements;
 		long mapGrowthCount;
 		ValidatedBulkGeneration validation;
+		// A hard exit can strand randomly named merge passes. Only these rebuildable outputs belong here.
+		Path indexDirectory = statements.path().resolveSibling("write-indexes");
+		BulkLoadWorkspace.deleteOwnedTree(indexDirectory);
+		Files.createDirectory(indexDirectory);
 		try (StatementIndexBulkRecords statementIndexes = StatementIndexBulkRecords.build(statements,
-				statements.path().getParent(), config.getTripleIndexes(), memoryBudgetBytes, maxOpenFiles,
+				indexDirectory, config.getTripleIndexes(), memoryBudgetBytes, maxOpenFiles,
 				compression, cancellationSignal, scheduler, () -> {
 				}, progress);
 				TripleTermIndexBulkRecords tripleTermIndexes = TripleTermIndexBulkRecords.build(values.tripleTerms(),
-						statements.path().getParent(), config.getTripleTermIndexes(), memoryBudgetBytes, maxOpenFiles,
+						indexDirectory, config.getTripleTermIndexes(), memoryBudgetBytes, maxOpenFiles,
 						compression, cancellationSignal, scheduler, () -> {
 						}, () -> {
 						}, progress);
@@ -125,8 +96,8 @@ final class NativeStoreWriter {
 								+ termsInIndex);
 					}
 				}
-				// The run has been appended to LMDB and is rebuilt from id-quads on resume; free it now.
-				Files.deleteIfExists(indexRun.tuples().path());
+				// The SPOC run can be the native checkpoint needed to retry this generation.
+				indexRun.deleteIfOwned();
 				if (progress != null) {
 					progress.completeIndex(ProgressSnapshot.IndexFamily.TRIPLE_TERM, indexRun.specification());
 				}
@@ -158,8 +129,16 @@ final class NativeStoreWriter {
 					progress.startIndex(ProgressSnapshot.IndexFamily.STATEMENT, indexRun.specification(), index + 1,
 							statementIndexRuns.size(), ProgressSnapshot.IndexStage.APPEND);
 				}
+				checkCancelled(cancellationSignal);
 				long statementsInIndex;
-				if (indexRun.tuples() != null) {
+				if (indexRun.deferredMerge() != null) {
+					statementsInIndex = indexRun.deferredMerge()
+							.finishWith(() -> checkCancelled(cancellationSignal), cursor -> store.appendExplicitIndex(
+									indexRun.specification(), target -> {
+										checkCancelled(cancellationSignal);
+										return cursor.next(target);
+									}, maxTransactionRecords, maxTransactionBytes));
+				} else if (indexRun.tuples() != null) {
 					try (LongTupleCursor cursor = new LongTupleCursor(indexRun.tuples(), 4)) {
 						statementsInIndex = store.appendExplicitIndex(indexRun.specification(), target -> {
 							checkCancelled(cancellationSignal);
@@ -181,23 +160,39 @@ final class NativeStoreWriter {
 							+ " entries but " + indexRun.specification() + " contains " + statementsInIndex);
 				}
 				// The run has been appended to LMDB and is rebuilt from id-quads on resume; free it now.
-				Files.deleteIfExists(indexRun.path());
+				indexRun.discard();
 				if (progress != null) {
 					progress.completeIndex(ProgressSnapshot.IndexFamily.STATEMENT, indexRun.specification());
 				}
 			}
-			try (ContextCountCursor cursor = new ContextCountCursor(statementIndexes.contexts())) {
+			if (statementIndexes.singleContext().isPresent()) {
+				// All indexes agree on the number of distinct quads, all in this one context.
+				long count = expectedStatements;
+				boolean[] emitted = { false };
 				store.appendContexts(target -> {
 					checkCancelled(cancellationSignal);
-					return cursor.next(target);
+					if (emitted[0]) {
+						return false;
+					}
+					target[0] = statementIndexes.singleContext().getAsLong();
+					target[1] = count;
+					emitted[0] = true;
+					return true;
 				}, maxTransactionRecords, maxTransactionBytes);
+			} else {
+				try (ContextCountCursor cursor = new ContextCountCursor(statementIndexes.contexts())) {
+					store.appendContexts(target -> {
+						checkCancelled(cancellationSignal);
+						return cursor.next(target);
+					}, maxTransactionRecords, maxTransactionBytes);
+				}
+				Files.deleteIfExists(statementIndexes.contexts().path());
 			}
-			Files.deleteIfExists(statementIndexes.contexts().path());
 			checkCancelled(cancellationSignal);
 			preparationHook.beforePreparation();
 			checkCancelled(cancellationSignal);
 			storedStatements = Math.max(0L, expectedStatements);
-			validation = new ValidatedBulkGeneration(generation, storedStatements);
+			validation = new ValidatedBulkGeneration(generation, storedStatements, allocationEnds);
 			store.completeGeneration(validation, valueCapacity, tripleCapacity, maximumCanonicalValueBytes,
 					CanonicalTermCodec.MAX_TRIPLE_TERM_DEPTH);
 			mapGrowthCount = store.mapGrowthCount();

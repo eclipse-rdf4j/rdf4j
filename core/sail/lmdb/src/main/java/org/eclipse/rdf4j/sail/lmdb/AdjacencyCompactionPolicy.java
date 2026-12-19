@@ -20,6 +20,16 @@ interface AdjacencyCompactionPolicy<B, O, G> {
 
 	AdjacencyCompactionPlan select(B base, O overlays, AdjacencyIndexOps<B, O, G> ops);
 
+	/** One bounded window to collect more generations before an automatic fold. Zero starts immediately. */
+	default long foldDelayMillis(B base, O overlays) {
+		return 0;
+	}
+
+	/** Recheck progress after this interval. A policy without arrival measurements uses the whole window. */
+	default long foldCheckMillis() {
+		return Long.MAX_VALUE;
+	}
+
 	/**
 	 * Selects an optional range merge while a refused fold waits to retry. Implementations must return a range or
 	 * {@link AdjacencyCompactionPlan#none()}, so reclaiming obsolete generations cannot bypass the fold backoff.

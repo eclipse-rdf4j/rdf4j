@@ -15,7 +15,19 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -26,15 +38,31 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.IntSupplier;
 
+import org.eclipse.rdf4j.common.iteration.BufferedIteration;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.Query;
+import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailDataset;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
+import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
@@ -51,6 +79,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 /**
  * The partitioning contract for scan-rooted kernels (plan:
@@ -208,7 +239,13 @@ public class LmdbNativeKernelScanPartitionTest {
 		assertTrue(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get() > parallelBefore,
 				"a scan-rooted aggregate must range-partition its root rather than decline to a single thread");
 		assertEquals(expected, rows("SELECT (COUNT(?o) AS ?c) WHERE { ?s ?p ?o }", "irAggregateParallel"));
-		String telemetry = explanation("SELECT (COUNT(?o) AS ?c) WHERE { ?s ?p ?o }");
+		String query = "SELECT (COUNT(?o) AS ?c) WHERE { ?s ?p ?o }";
+		String automatic = explanation(query);
+		assertTrue(automatic.contains("strategy: indexedCount"), automatic);
+		String telemetry = explanation(query, "irAggregateParallel");
+		assertTrue(telemetry.contains("nativeIrSelectedOperatorActual=ScanQuad"), telemetry);
+		assertTrue(telemetry.matches("(?s).*nativeIrParallelPartitionCountActual=(?:[2-9]|[1-9][0-9]+).*"), telemetry);
+		assertTrue(telemetry.matches("(?s).*nativeIrParallelWorkersStartedActual=(?:[2-9]|[1-9][0-9]+).*"), telemetry);
 		assertTrue(telemetry.contains("irAggregateParallelInterpreted="), telemetry);
 		assertTrue(telemetry.contains("irAggregateWildcardInterpreted="), telemetry);
 	}
@@ -246,6 +283,181 @@ public class LmdbNativeKernelScanPartitionTest {
 		assertFalse(telemetry.contains("irKernelWildcardInterpreted="), telemetry);
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelParallel" })
+	void terminalKernelReportsOnlyRowsInItsCurrentBuffer(String route) throws Exception {
+		long before = LmdbNativeKernelExecution.KERNEL_ROWS.get();
+		withKernelRows(ROWS_SCAN_JOIN, route, (rows, ready) -> {
+			assertTrue(rows.hasNext());
+			int buffered = ready.getAsInt();
+			assertTrue(buffered > 1, route + " reported " + buffered + " rows after filling its first page");
+			assertTrue(buffered <= (route.equals("irKernelParallel") ? LmdbNativeParallelKernelRows.FILL_ROWS
+					: LmdbNativeKernelExecution.rowFillSize(true)));
+			assertEquals(LmdbNativeKernelExecution.KERNEL_ROWS.get() - before, buffered);
+			for (int left = buffered; left > 0; left--) {
+				assertEquals(left, ready.getAsInt());
+				assertNotNull(rows.next().getValue("s"));
+			}
+			assertEquals(0, ready.getAsInt());
+			assertEquals(buffered, LmdbNativeKernelExecution.KERNEL_ROWS.get() - before);
+			assertTrue(rows.hasNext());
+			assertTrue(ready.getAsInt() > 0);
+			assertTrue(CooperativeCancellation.forward(rows));
+			assertEquals(0, ready.getAsInt());
+		});
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelParallel" })
+	void earlyCloseCountsOnlyTheConsumedPrefixOfABorrowedPage(String route) throws Exception {
+		var root = withKernelRows(ROWS_SCAN_JOIN, route, true, (rows, ready) -> {
+			assertNotNull(rows.next().getValue("s"));
+			assertTrue(ready.getAsInt() > 0);
+		});
+		assertTrue(root.getLongMetricActual("nativeIrRowsPackedActual") > 1L);
+		assertEquals(1L, root.getLongMetricActual("nativeIrRowsFromPagesActual"));
+		assertEquals(1L, root.getLongMetricActual("nativeIrRowsConsumedActual"));
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelParallel" })
+	void bufferedTerminalTransferChecksCancellationAtEntryAndBeforeEmission(String route) throws Exception {
+		List<NativeCancellationToken> owners = new ArrayList<>();
+		AtomicReference<NativeCancellationToken> cancelOnNextCheck = new AtomicReference<>();
+		Thread consumer = Thread.currentThread();
+		try (var tokens = mockStatic(NativeCancellationToken.class, CALLS_REAL_METHODS)) {
+			tokens.when(() -> NativeCancellationToken.forSource(any())).thenAnswer(call -> {
+				NativeCancellationToken owner = spy((NativeCancellationToken) call.callRealMethod());
+				doAnswer(check -> {
+					boolean stopped = (boolean) check.callRealMethod();
+					if (Thread.currentThread() == consumer && cancelOnNextCheck.compareAndSet(owner, null)) {
+						owner.requestCancellation();
+					}
+					return stopped;
+				}).when(owner).isCancellationRequested();
+				owners.add(owner);
+				return owner;
+			});
+			withKernelRows(ROWS_SCAN_JOIN, route, (rows, ready) -> {
+				NativeCancellationToken owner = owners.getLast();
+				rows.next();
+				assertTrue(ready.getAsInt() > 0);
+				clearInvocations(owner);
+				assertTrue(rows.hasNext());
+				verify(owner, times(2)).isCancellationRequested();
+				rows.next();
+				assertTrue(ready.getAsInt() > 0);
+				// Publish a stop immediately after the entry poll. The post-transfer check must suppress this row.
+				cancelOnNextCheck.set(owner);
+				assertFalse(rows.hasNext());
+				assertEquals(0, ready.getAsInt());
+			});
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelParallel" })
+	void bufferedTerminalPullsOnlyAttachTheFusedRuntimeOnRefillAndClose(String route) throws Exception {
+		withKernelRows(ROWS_SCAN_JOIN, route, (rows, ready) -> {
+			rows.next();
+			int buffered = ready.getAsInt();
+			assertTrue(buffered > 0);
+			try (var runtime = mockStatic(LmdbFusedSipFactorizedRuntime.class, CALLS_REAL_METHODS)) {
+				for (int i = 0; i < buffered; i++) {
+					rows.next();
+				}
+				runtime.verify(() -> LmdbFusedSipFactorizedRuntime.attach(any()), never());
+				assertEquals(0, ready.getAsInt());
+				rows.next();
+				runtime.verify(() -> LmdbFusedSipFactorizedRuntime.attach(any()));
+				rows.close();
+				runtime.verify(() -> LmdbFusedSipFactorizedRuntime.attach(any()), times(2));
+			}
+		});
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelParallel" })
+	void bufferedKernelCountsRespectSliceAndPendingDistinct(String route) throws Exception {
+		withKernelRows(ROWS_SCAN_JOIN + " OFFSET 3 LIMIT 2", route, (rows, ready) -> {
+			assertTrue(rows.hasNext());
+			assertEquals(2, ready.getAsInt());
+			rows.next();
+			assertEquals(1, ready.getAsInt());
+			rows.next();
+			assertEquals(0, ready.getAsInt());
+			assertFalse(rows.hasNext());
+		});
+		withKernelRows("SELECT DISTINCT ?s WHERE { ?s ?p ?o . ?s <" + EX + "q> ?t }", route, (rows, ready) -> {
+			assertTrue(rows.hasNext());
+			rows.next();
+			assertEquals(0, ready.getAsInt(), "the consumer must still reject duplicate subjects");
+			assertTrue(rows.hasNext());
+		});
+	}
+
+	@Test
+	void cancelledParallelTransferClosesInItsOwnFusedSessionAndRestoresTheCaller() throws Exception {
+		withKernelRows(ROWS_SCAN_JOIN, "irKernelParallel", (rows, ready) -> {
+			rows.next();
+			assertTrue(ready.getAsInt() > 0);
+			var deadline = LmdbNativeProbeDeadline.trippableOnly();
+			try (var caller = LmdbFusedSipFactorizedRuntime.enter(1L, 1024L);
+					var ignored = LmdbNativeProbeDeadline.enter(deadline);
+					var runtime = mockStatic(LmdbFusedSipFactorizedRuntime.class, CALLS_REAL_METHODS)) {
+				deadline.trip();
+				assertSame(LmdbNativeProbeDeadlineExceeded.INSTANCE,
+						assertThrows(LmdbNativeProbeDeadlineExceeded.class, rows::next));
+				// The coordinator drains its workers before the wrapper closes the session.
+				var session = ArgumentCaptor.forClass(LmdbFusedSipFactorizedRuntime.Session.class);
+				runtime.verify(() -> LmdbFusedSipFactorizedRuntime.attach(session.capture()), times(2));
+				assertNotNull(session.getValue());
+				assertSame(session.getAllValues().getFirst(), session.getAllValues().getLast());
+				assertNotSame(caller.session(), session.getValue());
+				assertSame(caller.session(), LmdbFusedSipFactorizedRuntime.currentOrNull());
+			}
+		});
+	}
+
+	private void withKernelRows(String query, String route,
+			BiConsumer<CloseableIteration<BindingSet>, IntSupplier> check) throws Exception {
+		withKernelRows(query, route, false, check);
+	}
+
+	private TupleExpr withKernelRows(String query, String route, boolean telemetry,
+			BiConsumer<CloseableIteration<BindingSet>, IntSupplier> check) throws Exception {
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty("rdf4j.lmdb.janinoCodegen.thresholdRows", "0");
+		System.setProperty("rdf4j.lmdb.janinoCodegen.wildcardPredicates", "false");
+		System.setProperty("rdf4j.lmdb.parallel.threads", "4");
+		System.setProperty("rdf4j.lmdb.parallel.minWorkEstimate", "1");
+		System.setProperty("rdf4j.lmdb.parallel.startupWork", "0");
+		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		var previous = SlowQueryContextHolder.set(query, Query.QueryType.TUPLE, route);
+		try (SailDataset dataset = openDataset()) {
+			var strategy = new LmdbNativeEvaluationStrategy(
+					new SailDatasetTripleTermSource(repository.getValueFactory(), dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			var root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+			root.setRuntimeTelemetryEnabled(telemetry);
+			var compiled = LmdbNativeAggregateCompiler.compileRoot(root, new QueryEvaluationContext.Minimal(null),
+					strategy, (NativeLmdbQuerySource) dataset);
+			assertTrue(compiled.isSupported(), compiled.reason());
+			long parallelBefore = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
+			try (var rows = compiled.step().evaluate(EmptyBindingSet.getInstance())) {
+				var ready = BufferedIteration.bufferedRowsSource(rows);
+				assertNotNull(ready);
+				assertEquals(0, ready.getAsInt());
+				check.accept(rows, ready);
+				assertEquals(route.equals("irKernelParallel"),
+						LmdbNativeParallelKernelRows.PARALLEL_RUNS.get() > parallelBefore);
+			}
+			return root;
+		} finally {
+			SlowQueryContextHolder.restore(previous);
+		}
+	}
+
 	private static List<String> sorted(List<String> rows) {
 		List<String> copy = new ArrayList<>(rows);
 		copy.sort(String::compareTo);
@@ -279,8 +491,16 @@ public class LmdbNativeKernelScanPartitionTest {
 	}
 
 	private String explanation(String query) {
+		return explanation(query, null);
+	}
+
+	private String explanation(String query, String forcedStrategy) {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
-			return connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+			if (forcedStrategy != null) {
+				prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
+			}
+			return prepared.explain(Explanation.Level.Telemetry).toString();
 		}
 	}
 

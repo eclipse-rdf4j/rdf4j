@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.UNKNO
 import java.util.List;
 import java.util.Set;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyRepresentation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
@@ -77,10 +78,20 @@ final class PhysicalAccessPlanner {
 		// In that case use the pinned mask table, not the index of an unbound predicate sweep.
 		var facts = LmdbNativeAccessFacts.forRow(pattern, row);
 		var index = capabilities.index();
-		var scan = key == UNKNOWN_ID || index == null ? facts.quote(mask)
-				: facts.quoteWithPrefix(mask, index.prefixMask());
+		long pinnedDegree = -1;
+		if (key != UNKNOWN_ID && !driver.isConstant() && !enumeration && !row.directLmdbSweep
+				&& capabilities.knownKey() && capabilities.allKeys()
+				&& LmdbRuntimeProperties.active().adjacencyPriceBoundDegree()) {
+			// Only a concrete assured input can be priced this way. The planning budget rejects
+			// stale scopes, unknown degrees and estimates, including when a probe misses.
+			var budget = row.cancellation.planningBudget(row.memoryScope);
+			pinnedDegree = budget.population(metadata, scope, storage, key).orElse(-1L);
+		}
+		Integer prefix = key == UNKNOWN_ID || index == null ? null : index.prefixMask();
+		var scan = facts.quoteWithPrefix(mask, prefix, pinnedDegree);
+		// Denying the probe changes scan work, but the output population belongs to the pinned snapshot.
 		var fallback = new PhysicalAccessPlan(request.occurrence(), pattern, forward, scope, Kind.LMDB_AUTO,
-				scan.withoutAdjacency());
+				scan.withoutAdjacency(), pinnedDegree >= 0);
 		boolean allowScan = index != null && LmdbNativeKernelLowering.scanSourcesEnabled();
 		if (row.directLmdbSweep || !capabilities.allKeys()
 				|| enumeration && !capabilities.enumerateKeys()
@@ -89,7 +100,7 @@ final class PhysicalAccessPlanner {
 		}
 		var probe = new PhysicalAccessPlan(request.occurrence(), pattern, forward, scope,
 				enumeration ? Kind.ADJACENCY_ENUMERATION : domain ? Kind.ADJACENCY_DOMAIN : Kind.ADJACENCY_PROBE,
-				fallback.scan());
+				fallback.scan(), pinnedDegree >= 0);
 		return allowScan ? List.of(probe, fallback) : List.of(probe);
 	}
 

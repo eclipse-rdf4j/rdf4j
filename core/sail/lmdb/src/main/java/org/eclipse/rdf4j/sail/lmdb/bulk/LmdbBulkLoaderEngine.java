@@ -194,7 +194,8 @@ final class LmdbBulkLoaderEngine {
 					}
 					nativeValueRecords = ValueStoreBulkRecords.build(resolvedValues, workspace.directory(),
 							loader.memoryBudgetBytes(), loader.maxOpenFiles(), workspace.compression(),
-							loader.cancellationSignal(), scheduler, workspace.format(loader.config()));
+							loader.cancellationSignal(), scheduler, workspace.format(loader.config()),
+							loader.config().getValueHashCacheEnabled());
 					workspace.recordNativeRecords(nativeValueRecords);
 					workspace.progress(nativeRecordCount(nativeValueRecords), 0L);
 					workspace.completePhase(BulkLoadPhase.BUILD_NATIVE_RUNS);
@@ -214,7 +215,7 @@ final class LmdbBulkLoaderEngine {
 							workspace.completePhase(BulkLoadPhase.WRITE_GENERATION);
 							workspace.startPhase(BulkLoadPhase.VALIDATE_GENERATION);
 						}, valueCapacity, tripleCapacity, workspace.maximumCanonicalValueBytes(),
-						workspace.progressReporter());
+						workspace.progressReporter(), workspace.allocationEnds());
 				checkCancelled(loader);
 				loader.preparedGenerationWriter().write(generation.directory(), writeResult.preparedConfig());
 				checkCancelled(loader);

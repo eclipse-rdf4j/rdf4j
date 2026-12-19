@@ -21,6 +21,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -298,9 +299,11 @@ class LmdbDirectAdjacencyQueryTest {
 			assertThat(sail.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS))
 					.as(sail.getDirectAdjacencyReadinessDescription())
 					.isTrue();
+			// Global view counts include the startup queries until their connection closes.
+			assertThat(sail.awaitQueryWarmup(Duration.ofSeconds(20))).as("startup query completion").isTrue();
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
-			throw new AssertionError("interrupted while waiting for direct adjacency", e);
+			throw new AssertionError("interrupted while waiting for direct adjacency and startup queries", e);
 		}
 	}
 
@@ -2300,6 +2303,26 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	@Test
+	void automaticPredicateCountSkipsUnneededScanPlans() throws IOException {
+		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		openPreferStore();
+		String text = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + P1 + "> ?o }";
+		try (RepositoryConnection connection = repo.getConnection()) {
+			var query = connection.prepareTupleQuery(text);
+			assertThat(eligibleAggregateStrategies(query.explain(Explanation.Level.Optimized).toGenericPlanNode()))
+					.as("preview still lists alternatives")
+					.contains("indexedCount", "adjacencyAggregate");
+			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(findMetric(plan, "nativeStrategyProposalCosts"))
+					.as("automatic execution has exact predicate-plane metadata")
+					.contains("indexedCount=")
+					.doesNotContain("irAggregate", "prefixRunGroups", "adjacencyAggregate");
+		}
+		assertThat(queryRows(text, "count")).containsExactly("3");
+	}
+
+	@Test
 	void flaggedCountAggregateUsesExactPlaneTotal() throws IOException {
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
@@ -2314,8 +2337,7 @@ class LmdbDirectAdjacencyQueryTest {
 
 		assertThat(queryRows(queryText, "count")).as("AUTO parity for the exact plane total").containsExactly("3");
 
-		// The indexed count route is the operator under test; the measured selector prices the adjacency aggregate
-		// below it on this five-statement fixture, so force it for the physical-counter assertions.
+		// Forced execution retains the full candidate inventory and must use the same physical counters.
 		LmdbPrefixRunPlan.resetMetrics();
 		long hitsBefore = direct.snapshotMetrics().lookupHits;
 		Explanation telemetry;

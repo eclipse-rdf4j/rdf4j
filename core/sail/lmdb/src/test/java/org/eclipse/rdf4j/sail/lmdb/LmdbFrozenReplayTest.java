@@ -321,16 +321,19 @@ class LmdbFrozenReplayTest {
 	}
 
 	private static void awaitQueuedPublisher(AtomicReference<Thread> peerThread) {
+		awaitStoreWait(peerThread, "acquireWriterLease", Set.of(Thread.State.WAITING, Thread.State.TIMED_WAITING));
+	}
+
+	private static void awaitStoreWait(AtomicReference<Thread> peerThread, String method, Set<Thread.State> states) {
 		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
 		while (System.nanoTime() < deadline) {
 			Thread thread = peerThread.get();
 			ThreadInfo info = thread == null ? null
 					: ManagementFactory.getThreadMXBean().getThreadInfo(thread.threadId(), 40);
-			if (info != null && (info.getThreadState() == Thread.State.WAITING
-					|| info.getThreadState() == Thread.State.TIMED_WAITING)) {
+			if (info != null && states.contains(info.getThreadState())) {
 				for (StackTraceElement frame : info.getStackTrace()) {
 					if (frame.getClassName().equals(LmdbSailStore.class.getName())
-							&& frame.getMethodName().equals("acquireWriterLease")) {
+							&& frame.getMethodName().equals(method)) {
 						return;
 					}
 				}
@@ -340,8 +343,7 @@ class LmdbFrozenReplayTest {
 		Thread thread = peerThread.get();
 		ThreadInfo info = thread == null ? null
 				: ManagementFactory.getThreadMXBean().getThreadInfo(thread.threadId(), 80);
-		throw new AssertionError(
-				"the peer must register and wait for the current owner's exclusive writer lease: " + info);
+		throw new AssertionError("the peer must wait in LmdbSailStore." + method + ": " + info);
 	}
 
 	private void assertRetainedReplayPreservesBufferedPeer(Path directory, boolean managed, boolean commitPeer)
@@ -511,7 +513,7 @@ class LmdbFrozenReplayTest {
 						{
 							AtomicReference<Thread> admissionThread = new AtomicReference<>();
 							CountDownLatch admissionEntered = watchTargetNativeAdmission(store, admissionThread,
-									nativeWriter ? "registerWriter" : "registerView",
+									nativeWriter ? "registerWriter" : "registerAttempt",
 									nativeWriter ? "awaitNativeWriterAdmission" : "awaitViewAdmission");
 							Future<?> admission = executor.submit(() -> {
 								admissionThread.set(Thread.currentThread());
@@ -523,9 +525,10 @@ class LmdbFrozenReplayTest {
 													"foreign native authority entered the frozen resize");
 										}
 									} else {
-										try (var snapshot = backing.createTransactionReadView(observer, foreign)) {
+										// A descendant checks the writing ancestor at the growth coordinator.
+										try (var child = backing.registerReadAttempt(new Object(), observer, foreign)) {
 											throw new AssertionError(
-													"foreign writing snapshot entered the frozen resize");
+													"foreign writing descendant entered the frozen resize");
 										}
 									}
 								}
@@ -536,6 +539,25 @@ class LmdbFrozenReplayTest {
 							assertNotNull(causeOfType(failure, InterruptedSailException.class));
 						}
 					}
+					// A fresh snapshot must wait before registering a pending view. Otherwise the resizing
+					// writer could wait for that view while the reader waits for the writer's publication.
+					AtomicReference<Thread> snapshotThread = new AtomicReference<>();
+					Future<?> opening = executor.submit(() -> {
+						snapshotThread.set(Thread.currentThread());
+						try (var snapshot = backing.createTransactionReadView(observer, foreign)) {
+							throw new AssertionError("foreign writing snapshot entered the frozen resize");
+						}
+					});
+					try {
+						awaitStoreWait(snapshotThread, "awaitStablePublication", Set.of(Thread.State.WAITING));
+						assertNoPendingViews(backing);
+						snapshotThread.get().interrupt();
+						var failure = assertThrows(ExecutionException.class, () -> opening.get(3, TimeUnit.SECONDS));
+						assertNotNull(causeOfType(failure, InterruptedSailException.class));
+					} finally {
+						opening.cancel(true);
+					}
+
 					AtomicReference<Thread> cancelledThread = new AtomicReference<>();
 					CountDownLatch cancelledAtAdmission = watchTargetNativeAdmission(store, cancelledThread,
 							"registerWriter", "awaitNativeWriterAdmission");
@@ -561,6 +583,17 @@ class LmdbFrozenReplayTest {
 			releaseResize.countDown();
 			repository.shutDown();
 		}
+	}
+
+	private static void assertNoPendingViews(LmdbSailStore backing) {
+		// Retry only an unavailable diagnostic. A pending view in any observed state is a failure.
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+		String state = backing.growthDiagnosticForTest();
+		while (state.equals("Growth coordinator lock is held") && System.nanoTime() < deadline) {
+			Thread.onSpinWait();
+			state = backing.growthDiagnosticForTest();
+		}
+		assertTrue(state.contains(" pendingViews=0 "), state);
 	}
 
 	private static void awaitTestGate(CountDownLatch release, String name) {

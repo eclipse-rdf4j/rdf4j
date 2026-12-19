@@ -12,11 +12,13 @@
 package org.eclipse.rdf4j.sail.lmdb.bulk;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -90,6 +92,66 @@ class TripleTermIndexBulkRecordsTest {
 	}
 
 	@Test
+	void borrowsSortedSpocCheckpointWithoutDeletingIt() throws Exception {
+		Path workspace = Files.createDirectory(temporaryDirectory.resolve("borrowed-terms"));
+		ExternalLongTupleSorter.SortedTupleFile source;
+		try (ExternalLongTupleSorter sorter = new ExternalLongTupleSorter(workspace, "term-source", 4,
+				1024L * 1024L, 8, BulkCodec.NONE)) {
+			sorter.add4(-1L, 2L, 3L, 4L);
+			sorter.add4(1L, 2L, 3L, 5L);
+			source = sorter.finish(workspace.resolve("value-triple-terms.bin"));
+		}
+
+		Path owned;
+		try (TripleTermIndexBulkRecords records = TripleTermIndexBulkRecords.build(source, workspace, null,
+				1024L * 1024L, 8, BulkCompression.NONE, () -> false)) {
+			assertThat(records.runs().getFirst().tuples()).isSameAs(source);
+			records.runs().getFirst().deleteIfOwned();
+			assertThat(source.path()).isRegularFile();
+			assertThat(workspace.resolve("term-index-spoc-sorted.bin")).doesNotExist();
+			owned = records.runs().getLast().tuples().path();
+			assertThat(owned).isRegularFile();
+		}
+		assertThat(owned).doesNotExist();
+		assertThat(source.path()).isRegularFile();
+
+		try (TripleTermIndexBulkRecords records = TripleTermIndexBulkRecords.build(source, workspace, null,
+				1024L * 1024L, 8, BulkCompression.FASTEST, () -> false)) {
+			assertThat(records.runs().getFirst().tuples().codec()).isEqualTo(BulkCodec.FAST);
+			assertThat(records.runs().getFirst().tuples().path()).isNotEqualTo(source.path());
+		}
+		assertThat(source.path()).isRegularFile();
+	}
+
+	@Test
+	void cancellationAfterSpocAdoptionLeavesCheckpointAvailableForResume() throws Exception {
+		Path workspace = Files.createDirectory(temporaryDirectory.resolve("cancelled-terms"));
+		ExternalLongTupleSorter.SortedTupleFile source;
+		try (ExternalLongTupleSorter sorter = new ExternalLongTupleSorter(workspace, "term-source", 4,
+				1024L * 1024L, 8, BulkCodec.NONE)) {
+			sorter.add4(1L, 2L, 3L, 4L);
+			source = sorter.finish(workspace.resolve("value-triple-terms.bin"));
+		}
+
+		AtomicBoolean cancelled = new AtomicBoolean();
+		try (BulkLoadProgress progress = new BulkLoadProgress(temporaryDirectory, snapshot -> {
+			var event = snapshot.indexEvent();
+			if (event != null && event.name().equals("SPOC") && event.complete()
+					&& event.stage() == ProgressSnapshot.IndexStage.MERGE) {
+				cancelled.set(true);
+			}
+		}, 1, 1, false)) {
+			progress.startPhase(BulkLoadPhase.WRITE_GENERATION);
+			assertThatThrownBy(() -> TripleTermIndexBulkRecords.build(source, workspace, null, 1024L * 1024L,
+					8, BulkCompression.NONE, cancelled::get, null, () -> {
+					}, () -> {
+					}, progress)).isInstanceOf(CancellationException.class);
+		}
+		assertThat(source.path()).isRegularFile();
+		assertThat(workspace.resolve("term-index-cspo-sorted.bin")).doesNotExist();
+	}
+
+	@Test
 	void finishesIndependentTermIndexesConcurrentlyAndKeepsTheirRowsSorted() throws Exception {
 		Path workspace = Files.createDirectory(temporaryDirectory.resolve("parallel-terms"));
 		int rows = 120_000;
@@ -107,10 +169,11 @@ class TripleTermIndexBulkRecordsTest {
 		ConcurrentWorkerOverlapProbe overlapProbe = new ConcurrentWorkerOverlapProbe();
 		try (BulkTaskScheduler scheduler = new BulkTaskScheduler(2, memoryBudgetBytes, maxOpenFiles)) {
 			try {
-				try (TripleTermIndexBulkRecords records = TripleTermIndexBulkRecords.build(source, workspace, null,
+				try (TripleTermIndexBulkRecords records = TripleTermIndexBulkRecords.build(source, workspace, "posc",
 						memoryBudgetBytes, maxOpenFiles, BulkCompression.FASTEST, overlapProbe, scheduler)) {
 					assertThat(records.runs()).extracting(TripleTermIndexBulkRecords.IndexRun::specification)
-							.containsExactly("spoc", "cspo");
+							.containsExactly("spoc", "cspo", "posc");
+					assertThat(records.runs().getFirst().tuples()).isSameAs(source);
 					assertThat(scheduler.peakActiveTasks()).isEqualTo(2);
 					assertThat(scheduler.reservedMemoryBytes()).isZero();
 					assertThat(scheduler.reservedFileDescriptors()).isZero();

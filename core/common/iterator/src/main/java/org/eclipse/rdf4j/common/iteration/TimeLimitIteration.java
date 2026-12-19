@@ -16,6 +16,7 @@ import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -145,13 +146,23 @@ public abstract class TimeLimitIteration<E> extends IterationWrapper<E> {
 
 	@Override
 	public E next() {
+		return pull(null);
+	}
+
+	/** Drain an optional batch unless explicitly closed. An expired time limit still takes precedence. */
+	@InternalUseOnly
+	public final void pullBatch(Runnable pull) {
+		pull(Objects.requireNonNull(pull));
+	}
+
+	private E pull(Runnable batch) {
 		checkInterrupted();
-		if (isClosed()) {
-			throw new NoSuchElementException("The iteration has been closed.");
-		}
-		checkInterrupted();
-		if (!beginDelegateCall()) {
+		if (isClosed() || !beginDelegateCall()) {
 			checkInterrupted();
+			if (batch != null) {
+				// A writer callback can close the result after the preceding solution.
+				return null;
+			}
 			throw new NoSuchElementException("The iteration has been closed.");
 		}
 		E result;
@@ -159,7 +170,12 @@ public abstract class TimeLimitIteration<E> extends IterationWrapper<E> {
 		try {
 			throwIfThreadInterrupted();
 			// Let this wrapper observe the source failure before any automatic close can replace it.
-			result = wrappedIter.next();
+			if (batch == null) {
+				result = wrappedIter.next();
+			} else {
+				batch.run();
+				result = null;
+			}
 		} catch (NoSuchElementException e) {
 			failure = e;
 			checkInterrupted(e);

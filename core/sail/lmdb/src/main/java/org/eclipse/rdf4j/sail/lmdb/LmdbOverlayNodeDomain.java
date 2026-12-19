@@ -348,6 +348,131 @@ final class LmdbOverlayNodeDomain {
 		return count;
 	}
 
+	/** Repair membership only. Both domains borrow the same immutable base used to construct the partitions. */
+	static NodeDomainIntersection intersection(LmdbAdjacencyReadView view, int leftPlane, int rightPlane,
+			NodeDomainPresence leftBase, NodeDomainPresence rightBase, boolean allowProjection) {
+		if (leftBase == null || rightBase == null) {
+			return null;
+		}
+		NodeDomainPresence left = presence(view, leftPlane, leftBase, allowProjection);
+		if (left == null) {
+			return null;
+		}
+		NodeDomainPresence right = leftPlane == rightPlane ? left
+				: presence(view, rightPlane, rightBase, allowProjection);
+		if (right == null) {
+			return null;
+		}
+		LmdbNodeDomainIntersection base;
+		if (leftBase instanceof LmdbNodeDomainSynopsis synopsis) {
+			base = (LmdbNodeDomainIntersection) synopsis.intersection(rightBase);
+		} else if (rightBase instanceof LmdbNodeDomainSynopsis synopsis) {
+			base = (LmdbNodeDomainIntersection) synopsis.intersection(leftBase);
+		} else {
+			base = LmdbNodeDomainIntersection.create((LmdbNodeDomainPresence) leftBase,
+					(LmdbNodeDomainPresence) rightBase);
+		}
+		return new Intersection(base, left, right);
+	}
+
+	private static final class Intersection implements NodeDomainIntersection {
+
+		private final LmdbNodeDomainIntersection base;
+		private final NodeDomainPresence left;
+		private final NodeDomainPresence right;
+		private final int[] removals;
+		private final long[] additions;
+		private int added;
+
+		Intersection(LmdbNodeDomainIntersection base, NodeDomainPresence left, NodeDomainPresence right) {
+			this.base = base;
+			this.left = left;
+			this.right = right;
+			removals = new int[base.partitionCount()];
+			long[] first = left instanceof Presence repaired ? repaired.correction.keys : NO_KEYS;
+			long[] second = right != left && right instanceof Presence repaired ? repaired.correction.keys : NO_KEYS;
+			additions = new long[first.length + second.length];
+			for (long key : first) {
+				adjust(key);
+			}
+			for (long key : second) {
+				if (Arrays.binarySearch(first, key) < 0) {
+					adjust(key);
+				}
+			}
+		}
+
+		private void adjust(long key) {
+			NativeLmdbQuerySource.checkpointCancellation();
+			if (base.contains(key)) {
+				if (!contains(key)) {
+					removals[base.partitionOfMember(key)]++;
+				}
+			} else if (contains(key)) {
+				additions[added++] = key;
+			}
+		}
+
+		@Override
+		public long estimatedWork() {
+			return base.estimatedWork() + left.estimatedWork() + (left == right ? 0L : right.estimatedWork());
+		}
+
+		@Override
+		public boolean contains(long nodeId) {
+			return left.contains(nodeId) && right.contains(nodeId);
+		}
+
+		@Override
+		public int partitionCount() {
+			return removals.length + (added == 0 ? 0 : 1);
+		}
+
+		@Override
+		public long countPartition(int partition) {
+			return partition == removals.length ? added : base.countPartition(partition) - removals[partition];
+		}
+
+		@Override
+		public Cursor cursor(int partition) {
+			if (partition == removals.length) {
+				return new Cursor() {
+					private int index = -1;
+
+					@Override
+					public boolean next() {
+						return ++index < added;
+					}
+
+					@Override
+					public long nodeId() {
+						return additions[index];
+					}
+				};
+			}
+			Cursor cursor = base.cursor(partition);
+			if (removals[partition] == 0) {
+				return cursor;
+			}
+			return new Cursor() {
+				@Override
+				public boolean next() {
+					while (cursor.next()) {
+						if (contains(cursor.nodeId())) {
+							return true;
+						}
+					}
+					return false;
+				}
+
+				@Override
+				public long nodeId() {
+					return cursor.nodeId();
+				}
+			};
+		}
+	}
+
 	private static final class Lookup implements AutoCloseable {
 
 		private final LmdbAdjacencyReadView view;

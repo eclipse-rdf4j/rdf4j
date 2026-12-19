@@ -6846,12 +6846,14 @@ class LmdbSailStore implements SailStore {
 			// Check this self-deadlock boundary before growth admission can wait for the same writer to finish.
 			throw retryDictionaryCheckpointAdmission();
 		}
-		ReadViewLease growthLease = mapGrowthCoordinator.registerView(observer, readAttempt, currentWriterOwner());
-		boolean handedOff = false;
-		try {
-			int straddled = 0;
-			while (true) {
-				long expectedPublicationVersion = awaitStablePublication();
+		int straddled = 0;
+		while (true) {
+			// A publishing writer may need to grow the map and drain pending views. Wait without a lease,
+			// including when a publication straddled the previous pair of native starts.
+			long expectedPublicationVersion = awaitStablePublication();
+			ReadViewLease growthLease = mapGrowthCoordinator.registerView(observer, readAttempt, currentWriterOwner());
+			boolean handedOff = false;
+			try {
 				// Both native snapshots must belong to one publication. Normally the reader proves that afterwards:
 				// it starts them without the gate and keeps them only if the publication sequence did not move
 				// meanwhile. A reader that keeps losing to publications falls back to excluding them with the gate.
@@ -6925,10 +6927,10 @@ class LmdbSailStore implements SailStore {
 				} catch (IOException e) {
 					throw new SailException("Unable to admit an LMDB read snapshot", e);
 				}
-			}
-		} finally {
-			if (!handedOff) {
-				growthLease.release();
+			} finally {
+				if (!handedOff) {
+					growthLease.release();
+				}
 			}
 		}
 	}
@@ -14642,8 +14644,7 @@ class LmdbSailStore implements SailStore {
 		}
 
 		private static boolean parallelRowPathEnabled() {
-			String configured = System.getProperty(LmdbDirectAdjacencyStore.PARALLEL_ROW_PATH_PROPERTY, "true");
-			return configured == null || Boolean.parseBoolean(configured);
+			return LmdbRuntimeProperties.active().adjacencyParallelRowPathEnabled();
 		}
 
 		private void checkOpen() {
@@ -15704,6 +15705,9 @@ class LmdbSailStore implements SailStore {
 			if (!hasStatementsInSource()) {
 				return null;
 			}
+			if (predicate == LmdbValue.UNKNOWN_ID) {
+				return prepareSnapshotTotal(this);
+			}
 			LmdbAdjacencyReadView view = directAdjacency == null ? null : exactAdjacencyView(true);
 			if (view != null && directAdjacency.canExactPredicateCount(view, predicate)) {
 				return new NativeLmdbQuerySource.PreparedPredicateCount() {
@@ -15771,6 +15775,27 @@ class LmdbSailStore implements SailStore {
 		public boolean hasStatementsInSource() {
 			return explicit || mayHaveInferred;
 		}
+	}
+
+	// An unrestricted count on either native source reads the pinned main index's MDB_stat.ms_entries.
+	// Call through the source at execution so closure, locking and snapshot checks remain authoritative.
+	private static NativeLmdbQuerySource.PreparedPredicateCount prepareSnapshotTotal(NativeLmdbQuerySource source) {
+		return new NativeLmdbQuerySource.PreparedPredicateCount() {
+			@Override
+			public double workUnits() {
+				return 1D;
+			}
+
+			@Override
+			public OptionalLong metadataLookups() {
+				return OptionalLong.of(1L);
+			}
+
+			@Override
+			public OptionalLong execute() throws IOException {
+				return OptionalLong.of(source.count(-1L, -1L, -1L, -1L));
+			}
+		};
 	}
 
 	private static RecordIterator emptyNativeStatements(CursorCancellation cancellation) {
@@ -15852,7 +15877,9 @@ class LmdbSailStore implements SailStore {
 			this.txn = readView.tripleTxn();
 			this.snapshotRevision = txn.snapshotRevision();
 			this.pinnedTxnVersion = txn.version();
-			this.snapshotScope = txn.isReadOnly() && snapshotRevision >= 0L ? new SnapshotScope() : null;
+			this.snapshotScope = txn.isReadOnly() && snapshotRevision >= 0L
+					? new SnapshotScope(snapshotRevision, explicit)
+					: null;
 			this.adjacencyEligible = level == null || !level.isCompatibleWith(IsolationLevels.SERIALIZABLE);
 			LmdbAdjacencyReadView acquiredView = null;
 			try {
@@ -17786,6 +17813,9 @@ class LmdbSailStore implements SailStore {
 			return withNativeSourceRead(() -> {
 				if (!hasStatementsInSource()) {
 					return null;
+				}
+				if (predicate == LmdbValue.UNKNOWN_ID) {
+					return prepareSnapshotTotal(this);
 				}
 				if (directEligible() && directAdjacency.canExactPredicateCount(adjacencyView, predicate)) {
 					return new NativeLmdbQuerySource.PreparedPredicateCount() {

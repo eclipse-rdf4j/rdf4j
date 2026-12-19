@@ -38,6 +38,7 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 /** Generated hidden-class kernel for one stable native batch fragment. */
 @Experimental
@@ -101,19 +102,24 @@ final class LmdbNativeSpecialization {
 	}
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().nativeSpecializationEnabled();
+	}
+
+	/** Sample at cursor construction. A disabled filter must stay interpreted even at Long.MAX_VALUE rows. */
+	static Long specializationThreshold() {
+		return enabled() ? LmdbRuntimeProperties.active().nativeSpecializationThresholdRows() : null;
 	}
 
 	static int applyFilter(NativeBatch batch, RowState row, NativeBooleanFilter filter, long observedRows) {
-		return applyFilter(batch, row, filter, observedRows, filter.batchReadMask());
+		return applyFilter(batch, row, filter, observedRows, filter.batchReadMask(), specializationThreshold());
 	}
 
 	static int applyFilter(NativeBatch batch, RowState row, NativeBooleanFilter filter, long observedRows,
-			long readMask) {
+			long readMask, Long threshold) {
 		int candidates = batch.selectedCount;
 		long normalizedMask = normalizeReadMask(batch.slotCount, readMask);
 		NativeBatchFilterKernel kernel = normalizedMask < 0L ? null
-				: filterKernel(batch.slotCount, normalizedMask, observedRows);
+				: filterKernel(batch.slotCount, normalizedMask, observedRows, threshold);
 		if (kernel != null) {
 			int accepted = kernel.apply(batch, row, filter);
 			SPECIALIZED_ROWS.addAndGet(candidates);
@@ -135,8 +141,12 @@ final class LmdbNativeSpecialization {
 	}
 
 	static NativeBatchFilterKernel filterKernel(int slotCount, long readMask, long observedRows) {
-		if (!enabled() || slotCount < 0 || slotCount > 60
-				|| observedRows < Long.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS)) {
+		return filterKernel(slotCount, readMask, observedRows, specializationThreshold());
+	}
+
+	private static NativeBatchFilterKernel filterKernel(int slotCount, long readMask, long observedRows,
+			Long threshold) {
+		if (threshold == null || slotCount < 0 || slotCount > 60 || observedRows < threshold) {
 			return null;
 		}
 		long normalizedMask = normalizeReadMask(slotCount, readMask);

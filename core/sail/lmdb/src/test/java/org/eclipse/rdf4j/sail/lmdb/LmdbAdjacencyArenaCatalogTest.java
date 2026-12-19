@@ -17,8 +17,11 @@ import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
 
 class LmdbAdjacencyArenaCatalogTest {
@@ -165,6 +168,41 @@ class LmdbAdjacencyArenaCatalogTest {
 	}
 
 	@Test
+	void overlappingRegistryLifetimesChargeSharedLeavesOnce() {
+		var account = new LmdbAdjacencyMemoryAccount(1 << 20);
+		var original = new LmdbAdjacencySourceRegistry();
+		var rotated = original.rotated();
+		try (var shared = owner(account, 4096); var fresh = owner(account, 8192)) {
+			int oldId = original.registerArena(shared.arena(), shared, null);
+			int freshId = rotated.registerArena(fresh.arena(), fresh, null);
+			int newId = rotated.registerArena(shared.arena(), shared, null);
+			assertThat(newId).isNotEqualTo(oldId);
+			original.activateCurrent(oldId);
+			rotated.activateCurrent(freshId);
+			rotated.activateCurrent(newId);
+			try {
+				var seen = new IdentityHashMap<LmdbAdjacencyDeltaArenaOwner, Boolean>();
+				assertThat(original.uniqueCurrentBytes(seen) + rotated.uniqueCurrentBytes(seen)).isEqualTo(12288);
+				assertThat(account.chargedBytes(MemoryKind.DELTA)).isEqualTo(12288);
+			} finally {
+				original.deactivateCurrent(oldId);
+				original.release(oldId);
+				try {
+					assertThat(account.chargedBytes(MemoryKind.DELTA)).isEqualTo(12288);
+					assertThat(rotated.currentDeltaPhysicalBytes()).isEqualTo(12288);
+				} finally {
+					rotated.deactivateCurrent(newId);
+					rotated.deactivateCurrent(freshId);
+					rotated.release(newId);
+					rotated.release(freshId);
+				}
+			}
+			assertThat(account.chargedBytes(MemoryKind.RETAINED_SNAPSHOT)).isEqualTo(12288);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void sourceRegistryTracksCurrentDeltaBytesAcrossSharedDependencies() {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1 << 20);
 		LmdbAdjacencySourceRegistry registry = new LmdbAdjacencySourceRegistry();
@@ -196,6 +234,153 @@ class LmdbAdjacencyArenaCatalogTest {
 			first.close();
 			dependency.close();
 		}
+	}
+
+	@Test
+	void composedCatalogChargesDistinctDependencyIdsUntilReleased() {
+		var account = new LmdbAdjacencyMemoryAccount(1 << 20);
+		try (var arena = new LmdbAdjacencyArena(TEST_REGION_BYTES);
+				var base = LmdbAdjacencyArenaCatalog.of(arena);
+				var target = owner(account, 4096)) {
+			var registry = base.sourceRegistry();
+			int sourceId = registry.sourceIdForArena(arena);
+			long ref = singleLeaf(arena, sourceId).getFirst().sourceRef;
+			var leaf = new LmdbAdjacencyRunCodec.SourceSlice(registry, sourceId, ref, 0, 1, 1000, 0,
+					LmdbAdjacencyRunCodec.LEAF_RUN_SLICE);
+			try (var composed = LmdbAdjacencyArenaCatalog.composed(base, target, List.of(leaf, leaf))) {
+				// Two IDs, one for the repeated dependency and one for the catalog's own source.
+				assertThat(account.totalChargedBytes()).isEqualTo(4096 + 24);
+				composed.activateCurrentSources();
+				assertThat(registry.currentDependencyBytes()).isEqualTo(24);
+				assertThat(account.chargedBytes(MemoryKind.JAVA_METADATA)).isEqualTo(24);
+				composed.deactivateCurrentSources();
+				assertThat(registry.currentDependencyBytes()).isZero();
+				assertThat(account.chargedBytes(MemoryKind.RETAINED_SNAPSHOT)).isEqualTo(4096 + 24);
+			}
+			account.refuseKindForTest(MemoryKind.RETAINED_SNAPSHOT);
+			assertThatThrownBy(() -> LmdbAdjacencyArenaCatalog.composed(base, target, List.of(leaf, leaf)))
+					.isInstanceOf(LmdbAdjacencyMemoryRefusedException.class);
+			assertThat(registry.activeSourceCount()).isOne();
+			assertThat(account.totalChargedBytes()).isEqualTo(4096);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void sharedDirectoryChargeOutlivesCurrentCatalogWhileReaderIsPinned() {
+		var account = new LmdbAdjacencyMemoryAccount(1 << 20);
+		try (var arena = new LmdbAdjacencyArena(TEST_REGION_BYTES);
+				var base = LmdbAdjacencyArenaCatalog.of(arena);
+				var prepared = new LmdbAdjacencyDeltaArenaOwner(new LmdbAdjacencyArena(4096),
+						account.tryCharge(MemoryKind.PREPARATION_OUTPUT, 4096));
+				var merged = new LmdbAdjacencyDeltaArenaOwner(new LmdbAdjacencyArena(4096),
+						account.tryCharge(MemoryKind.CONSOLIDATION_OUTPUT, 4096))) {
+			var registry = base.sourceRegistry();
+			int baseId = registry.sourceIdForArena(arena);
+			var children = singleLeaf(arena, baseId);
+			var leaf = new LmdbAdjacencyRunCodec.SourceSlice(registry, baseId, children.getFirst().sourceRef,
+					0, 1, 1000, 0, LmdbAdjacencyRunCodec.LEAF_RUN_SLICE);
+			try (var pinned = LmdbAdjacencyArenaCatalog.composed(base, prepared, List.of(leaf))) {
+				int preparedId = registry.sourceIdForArena(prepared.arena());
+				long ref = LmdbAdjacencyRunCodec.writePersistentNode(prepared.arena(), registry, 0, children,
+						false, false);
+				var directory = new LmdbAdjacencyRunCodec.SourceSlice(registry, preparedId, ref, 0, 1, 1000, 0,
+						LmdbAdjacencyRunCodec.PERSISTENT_CHILD_NODE);
+				assertThat(account.chargedBytes(MemoryKind.PREPARATION_OUTPUT)).isEqualTo(4096 + 24 + 72);
+				pinned.activateCurrentSources();
+				try (var current = LmdbAdjacencyArenaCatalog.composed(base, merged, List.of(directory))) {
+					// The new catalog owns three IDs. Both catalogs share the same 72-byte summary.
+					assertThat(account.chargedBytes(MemoryKind.CONSOLIDATION_OUTPUT)).isEqualTo(4096 + 32);
+					current.activateCurrentSources();
+					assertThat(registry.currentDependencyBytes()).isEqualTo(24 + 32 + 72);
+					pinned.deactivateCurrentSources();
+					assertThat(registry.currentDependencyBytes()).isEqualTo(32 + 72);
+					assertThat(account.chargedBytes(MemoryKind.RETAINED_SNAPSHOT)).isEqualTo(24);
+					current.deactivateCurrentSources();
+				}
+				assertThat(registry.currentDependencyBytes()).isZero();
+				assertThat(account.chargedBytes(MemoryKind.RETAINED_SNAPSHOT)).isEqualTo(8192 + 24 + 72);
+				assertThat(LmdbAdjacencyRunCodec.persistentNode(registry, preparedId, ref).child(0).sourceId)
+						.isEqualTo(baseId);
+			}
+			assertThat(account.totalChargedBytes()).isEqualTo(8192);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static List<LmdbAdjacencyRunCodec.PersistentChild> singleLeaf(LmdbAdjacencyArena source, int sourceId) {
+		try (var contexts = LmdbAdjacencyContextCatalog.base(source, new long[0])) {
+			var encoder = LmdbAdjacencyRunCodec.writingEncoder(contexts, source);
+			encoder.accept(1000, 0);
+			return List.of(new LmdbAdjacencyRunCodec.PersistentChild(1000, 0, 1, 0, sourceId, encoder.finish().rootRef,
+					LmdbAdjacencyRunCodec.LEAF_RUN_SLICE));
+		}
+	}
+
+	@Test
+	void nodeSummaryChargesFollowPinnedAndCurrentSources() {
+		var account = new LmdbAdjacencyMemoryAccount(1 << 20);
+		var registry = new LmdbAdjacencySourceRegistry();
+		try (var source = owner(account, 4096); var target = owner(account, 4096)) {
+			int sourceId = registry.registerArena(source.arena(), source, null);
+			int targetId = registry.registerArena(target.arena(), target, new int[] { sourceId });
+			try {
+				var children = singleLeaf(source.arena(), sourceId);
+				LmdbAdjacencyRunCodec.writePersistentNode(target.arena(), registry, 0, children, false, false);
+				// One reference column, one list column and a single ID list, all aligned.
+				assertThat(account.totalChargedBytes()).isEqualTo(8192 + 3 * 24);
+				LmdbAdjacencyRunCodec.writePersistentNode(target.arena(), registry, 0, children, false, false);
+				long summaries = 2 * 32 + 2 * 24;
+				assertThat(account.totalChargedBytes()).isEqualTo(8192 + summaries);
+				assertThat(account.highWaterBytes()).isEqualTo(8192 + summaries + 2 * 24);
+				registry.retain(targetId);
+				try {
+					registry.activateCurrent(targetId);
+					registry.activateCurrent(targetId);
+					registry.deactivateCurrent(targetId);
+					assertThat(registry.currentDependencyBytes()).isEqualTo(summaries);
+					assertThat(account.chargedBytes(MemoryKind.JAVA_METADATA)).isEqualTo(summaries);
+					assertThat(registry.currentDeltaPhysicalBytes()).isEqualTo(8192);
+					registry.deactivateCurrent(targetId);
+					assertThat(registry.currentDependencyBytes()).isZero();
+					assertThat(account.chargedBytes(MemoryKind.RETAINED_SNAPSHOT)).isEqualTo(8192 + summaries);
+				} finally {
+					registry.release(targetId);
+				}
+				assertThat(account.totalChargedBytes()).isEqualTo(8192 + summaries);
+			} finally {
+				registry.release(targetId);
+				registry.release(sourceId);
+			}
+			assertThat(account.totalChargedBytes()).isEqualTo(8192);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void nodeSummaryGrowthRefusalPreservesExistingCharge() {
+		// The final columns would fit, but the old and new columns coexist while growing.
+		var account = new LmdbAdjacencyMemoryAccount(8192 + 160 - 1);
+		var registry = new LmdbAdjacencySourceRegistry();
+		try (var source = owner(account, 4096); var target = owner(account, 4096)) {
+			int sourceId = registry.registerArena(source.arena(), source, null);
+			int targetId = registry.registerArena(target.arena(), target, new int[] { sourceId });
+			try {
+				var children = singleLeaf(source.arena(), sourceId);
+				long first = LmdbAdjacencyRunCodec.writePersistentNode(target.arena(), registry, 0, children, false,
+						false);
+				assertThatThrownBy(() -> LmdbAdjacencyRunCodec.writePersistentNode(target.arena(), registry, 0,
+						children, false, false)).isInstanceOf(LmdbAdjacencyMemoryRefusedException.class);
+				var ids = new HashSet<Integer>();
+				registry.addNodeSources(targetId, first, ids);
+				assertThat(ids).containsExactly(sourceId);
+				assertThat(account.totalChargedBytes()).isEqualTo(8192 + 72);
+			} finally {
+				registry.release(targetId);
+				registry.release(sourceId);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test

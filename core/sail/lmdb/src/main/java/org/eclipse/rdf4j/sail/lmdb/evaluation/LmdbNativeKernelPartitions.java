@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -926,6 +927,41 @@ final class LmdbNativeKernelPartitions {
 			cuts = weightedCuts(directory, units, count);
 		}
 
+		private OrdinalWindows(long[] cuts, int count) {
+			this.cuts = cuts;
+			this.count = count;
+			width = remainder = 0;
+		}
+
+		/**
+		 * Snap interior page cuts down to shard starts before any claims. Keep ordinary page splitting if one aligned
+		 * window would exceed a worker's fair share or there are too few independent shards.
+		 */
+		OrdinalWindows alignToShards(NativeLmdbQuerySource.NativeAdjacency directory, int workers) {
+			if (cuts != null || count < workers || count == Integer.MAX_VALUE) {
+				return this;
+			}
+			long pages = width * count + remainder;
+			long limit = 1 + (pages - 1) / workers;
+			long[] aligned = new long[count + 1];
+			int last = 0;
+			for (int i = 1; i < count; i++) {
+				long page = width * i + Math.min(remainder, i);
+				long start = directory.shardStartPage(page);
+				if (start < aligned[last] || start > page || start - aligned[last] > limit) {
+					return this;
+				}
+				if (start > aligned[last]) {
+					aligned[++last] = start;
+				}
+			}
+			if (last + 1 < workers || pages - aligned[last] > limit) {
+				return this;
+			}
+			aligned[++last] = pages;
+			return new OrdinalWindows(aligned, last);
+		}
+
 		private static long[] weightedCuts(NativeLmdbQuerySource.NativeAdjacency directory, long units, int count) {
 			if (directory == null || count < 2 || units == count || count == Integer.MAX_VALUE) {
 				return null;
@@ -984,6 +1020,47 @@ final class LmdbNativeKernelPartitions {
 		}
 	}
 
+	static boolean integerShardFilter(LmdbNativeKernelLowering.Lowered lowered, boolean requireReduction) {
+		var root = LmdbNativeKernelPartitions.partitionableRootProducer(lowered.kernel.pipeline);
+		var schedule = root == null ? null : lowered.kernel.producerSchedules.forNode(root);
+		var site = schedule == null ? null : schedule.pageSite(lowered.kernel);
+		if (site == null || requireReduction && !site.reduce() || site.filter() < 0) {
+			return false;
+		}
+		if (!requireReduction
+				&& (schedule.aggregate || schedule.contextObserved || schedule.layout.contextMatch() != null
+						|| schedule.layout.excludeDefault() || schedule.nextIndex != lowered.kernel.pipeline.size())) {
+			return false;
+		}
+		var hook = lowered.bindings.filterHooks[site.filter()];
+		if (hook.argSlots.length != 1) {
+			return false;
+		}
+		var predicate = LmdbNativePagePredicate.compile(hook.source.filter, hook.argSlots[0]);
+		return predicate != null && predicate.test() instanceof LmdbNativePagePredicate.IntegerTest;
+	}
+
+	static ConcurrentLinkedQueue<long[]> pageRanges(int index, NativeLmdbQuerySource.NativeAdjacency view,
+			int threads, int rangesPerWorker) {
+		var plan = planAdjacency(index, view, true, false, 2L * threads);
+		if (plan == null || !plan.usesPages()) {
+			return null;
+		}
+		long pages = plan.unitCount();
+		var windows = new OrdinalWindows(pages, Math.toIntExact(rangeCount(pages, threads, rangesPerWorker)));
+		return ranges(windows.alignToShards(view, threads));
+	}
+
+	private static ConcurrentLinkedQueue<long[]> ranges(OrdinalWindows windows) {
+		ConcurrentLinkedQueue<long[]> ranges = new ConcurrentLinkedQueue<>();
+		for (int i = 0; i < windows.count(); i++) {
+			long[] pair = new long[2];
+			windows.claim(pair);
+			ranges.add(pair);
+		}
+		return ranges;
+	}
+
 	/** Contiguous ordinal windows {@code [from, to)} covering {@code [0, total)}, over-partitioned for stealing. */
 	static ConcurrentLinkedQueue<long[]> ranges(long total, int threads, int rangesPerWorker) {
 		return ranges(total, threads, rangesPerWorker, null);
@@ -991,17 +1068,12 @@ final class LmdbNativeKernelPartitions {
 
 	static ConcurrentLinkedQueue<long[]> ranges(long total, int threads, int rangesPerWorker,
 			NativeLmdbQuerySource.NativeAdjacency directory) {
-		ConcurrentLinkedQueue<long[]> ranges = new ConcurrentLinkedQueue<>();
 		long chunkCount = rangeCount(total, threads, rangesPerWorker);
 		if (directory != null && chunkCount < Integer.MAX_VALUE) {
 			var windows = new OrdinalWindows(total, (int) chunkCount, directory);
-			for (int i = 0; i < windows.count(); i++) {
-				long[] pair = new long[2];
-				windows.claim(pair);
-				ranges.add(pair);
-			}
-			return ranges;
+			return ranges(windows);
 		}
+		ConcurrentLinkedQueue<long[]> ranges = new ConcurrentLinkedQueue<>();
 		if (chunkCount == 0L) {
 			return ranges;
 		}
@@ -1156,12 +1228,18 @@ final class LmdbNativeKernelPartitions {
 
 		@Override
 		public KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal) {
+			return openKeyRunCursor(fromOrdinal, toOrdinal, null);
+		}
+
+		@Override
+		public KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal, Runnable cancellationPoll) {
 			long count = keyCount();
 			if (fromOrdinal < 0 || toOrdinal < fromOrdinal || toOrdinal > count) {
 				throw new IllegalArgumentException(
 						"invalid key window: [" + fromOrdinal + ", " + toOrdinal + ") of " + count);
 			}
-			return delegate.openKeyRunCursor(from + fromOrdinal, from + toOrdinal);
+			return cancellationPoll == null ? delegate.openKeyRunCursor(from + fromOrdinal, from + toOrdinal)
+					: delegate.openKeyRunCursor(from + fromOrdinal, from + toOrdinal, cancellationPoll);
 		}
 
 		@Override
@@ -1281,6 +1359,78 @@ final class LmdbNativeKernelPartitions {
 		@Override
 		public KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal) {
 			throw new ParallelKernelDecline("page-window-does-not-support-root-enumeration");
+		}
+
+		@Override
+		public boolean readLexicalBounds(long page, long[] target) {
+			return page >= 0 && page < pageCount() && delegate.readLexicalBounds(fromPage + page, target);
+		}
+
+		@Override
+		public boolean readIriBounds(long page, long[] target) {
+			return page >= 0 && page < pageCount() && delegate.readIriBounds(fromPage + page, target);
+		}
+
+		@Override
+		public boolean iriPrefixGroup(long page, String prefix, long[] counts) {
+			return page >= 0 && page <= pageCount() - LEXICAL_GROUP_PAGES
+					&& delegate.iriPrefixGroup(fromPage + page, prefix, counts);
+		}
+
+		@Override
+		public boolean hasIriPrefix(String prefix) {
+			return pageCount() > 0 && delegate.hasIriPrefix(prefix);
+		}
+
+		@Override
+		public int iriPrefixDecision(long page, String prefix) {
+			return page >= 0 && page < pageCount() ? delegate.iriPrefixDecision(fromPage + page, prefix) : 0;
+		}
+
+		@Override
+		public void publishIriPrefixDecision(long page, String prefix, int decision) {
+			if (page >= 0 && page < pageCount()) {
+				delegate.publishIriPrefixDecision(fromPage + page, prefix, decision);
+			}
+		}
+
+		@Override
+		public long iriPrefixWeight(long page, String prefix) {
+			return page >= 0 && page < pageCount() ? delegate.iriPrefixWeight(fromPage + page, prefix) : -1;
+		}
+
+		@Override
+		public void publishIriPrefixWeight(long page, String prefix, long matched) {
+			if (page >= 0 && page < pageCount()) {
+				delegate.publishIriPrefixWeight(fromPage + page, prefix, matched);
+			}
+		}
+
+		@Override
+		public long reduceLexicalRuns(long page, ToLongFunction<byte[]> reducer) {
+			return page >= 0 && page < pageCount() ? delegate.reduceLexicalRuns(fromPage + page, reducer) : -1;
+		}
+
+		@Override
+		public long lexicalLengthSum(long page) {
+			return page >= 0 && page < pageCount() ? delegate.lexicalLengthSum(fromPage + page) : -1;
+		}
+
+		@Override
+		public boolean incompatibleLexicalPage(long page) {
+			return page >= 0 && page < pageCount() && delegate.incompatibleLexicalPage(fromPage + page);
+		}
+
+		@Override
+		public boolean publishLexicalBounds(long page, long[] bounds) {
+			return page >= 0 && page < pageCount() && delegate.publishLexicalBounds(fromPage + page, bounds);
+		}
+
+		@Override
+		public boolean readLexicalGroup(long page, long[] target) {
+			return page >= 0 && page <= pageCount() - LEXICAL_GROUP_PAGES
+					&& (fromPage + page) % LEXICAL_GROUP_PAGES == 0
+					&& delegate.readLexicalGroup(fromPage + page, target);
 		}
 
 		@Override
@@ -1652,6 +1802,7 @@ final class LmdbNativeKernelPartitions {
 		private final NativeLmdbQuerySource.WildcardAdjacency delegate;
 		private final int from;
 		private final int to;
+		private final LmdbNativePredicateDomain.Selection selection;
 		private final boolean rootBounded;
 		private final long rootFrom;
 		private final long rootTo;
@@ -1663,6 +1814,17 @@ final class LmdbNativeKernelPartitions {
 		/** Creates a one-predicate view with an exact root-ordinal window inside that predicate. */
 		WildcardPredicateWindow(NativeLmdbQuerySource.WildcardAdjacency delegate, long from, long to,
 				long rootFrom, long rootTo) {
+			this(delegate, from, to, rootFrom, rootTo, null);
+		}
+
+		WildcardPredicateWindow(NativeLmdbQuerySource.WildcardAdjacency delegate,
+				LmdbNativePredicateDomain.Selection selection) {
+			this(delegate, 0L, selection.size(delegate.predicateCount()), -1L, -1L, selection);
+		}
+
+		private WildcardPredicateWindow(NativeLmdbQuerySource.WildcardAdjacency delegate, long from, long to,
+				long rootFrom, long rootTo, LmdbNativePredicateDomain.Selection selection) {
+			this.selection = selection;
 			this.delegate = Objects.requireNonNull(delegate, "delegate");
 			if (from < 0L || to < from || to > delegate.predicateCount() || to > Integer.MAX_VALUE) {
 				throw new IllegalArgumentException(
@@ -1705,7 +1867,7 @@ final class LmdbNativeKernelPartitions {
 			if (predicateOrdinal < 0 || predicateOrdinal >= predicateCount()) {
 				throw new IndexOutOfBoundsException("wildcard predicate ordinal " + predicateOrdinal);
 			}
-			return delegate.predicateAt(from + predicateOrdinal);
+			return delegate.predicateAt(physicalOrdinal(predicateOrdinal));
 		}
 
 		@Override
@@ -1713,12 +1875,19 @@ final class LmdbNativeKernelPartitions {
 			if (predicateOrdinal < 0 || predicateOrdinal >= predicateCount()) {
 				throw new IndexOutOfBoundsException("wildcard predicate ordinal " + predicateOrdinal);
 			}
-			delegate.bind(from + predicateOrdinal);
+			delegate.bind(physicalOrdinal(predicateOrdinal));
+		}
+
+		private int physicalOrdinal(int ordinal) {
+			return selection == null ? from + ordinal : selection.physical(ordinal);
 		}
 
 		@Override
 		public int boundPredicateOrdinal() {
 			int ordinal = delegate.boundPredicateOrdinal();
+			if (selection != null) {
+				return ordinal < 0 ? -1 : selection.local(ordinal);
+			}
 			return ordinal >= from && ordinal < to ? ordinal - from : -1;
 		}
 

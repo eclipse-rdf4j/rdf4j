@@ -17,6 +17,8 @@ import java.io.Closeable;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 
 /**
  * An iterator that iterates over records, for example those in a key-value database.
@@ -24,6 +26,14 @@ import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 @Experimental
 @InternalUseOnly
 public interface RecordIterator extends Closeable, CooperativeCancellation {
+
+	/**
+	 * Offers a pure leading filter to a newly opened outgoing adjacency scan. Ordinary indexes and other
+	 * representations ignore it. Every yielded quad still runs the original exact filter in its kernel.
+	 */
+	@InternalUseOnly
+	default void filterOutgoingPages(KernelTermKindProof.PageReader[] proofs, KernelWorkCounters counters) {
+	}
 
 	/** Unsupported iterators do not accept a cooperative cancellation request. */
 	@Override

@@ -118,6 +118,11 @@ class LmdbNativeHeavyRowWindowCancellationTest {
 			});
 			long startedAt = System.nanoTime();
 			while (entered.get() < 2 && System.nanoTime() - startedAt < TimeUnit.SECONDS.toNanos(20)) {
+				if (query.isDone()) {
+					// Surface a failure in subquery preparation before workers could be dispatched.
+					query.get();
+					break;
+				}
 				Thread.onSpinWait();
 			}
 			assertThat(entered.get()).as("workers must be dispatched for the windowed heavy row").isGreaterThan(1);

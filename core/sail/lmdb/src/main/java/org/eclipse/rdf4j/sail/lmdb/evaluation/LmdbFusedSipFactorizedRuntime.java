@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 /**
  * Query-owned runtime shared by generated SIP guards, factorized batches and bind-time filter placement.
@@ -35,7 +36,7 @@ final class LmdbFusedSipFactorizedRuntime {
 	private static final int MAX_DOMAIN_ID = 1 << 20;
 
 	private static long configuredMaxBytes() {
-		return Long.getLong("rdf4j.lmdb.native.fused.maxBytes", Long.MAX_VALUE);
+		return LmdbRuntimeProperties.active().nativeFusedMaxBytes();
 	}
 
 	private static final ThreadLocal<Session> CURRENT = new ThreadLocal<>();

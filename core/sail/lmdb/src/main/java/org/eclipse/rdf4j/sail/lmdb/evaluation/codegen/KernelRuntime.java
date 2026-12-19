@@ -52,6 +52,79 @@ public final class KernelRuntime {
 	private KernelRuntime() {
 	}
 
+	private static final long BYTE_HIGH = 0x8080808080808080L;
+	private static final long BYTE_ONES = 0x0101010101010101L;
+
+	/**
+	 * Count code points in a short string payload, or decline a malformed encoding. Generated kernels and interpreted
+	 * expressions use the same validation. The caller must still establish ID ownership and format.
+	 */
+	@InternalUseOnly
+	public static int packedStringLength(long value) {
+		int size = (int) value & 0xff;
+		long bytes = value >>> 8;
+		if (size > 6 || (bytes >>> (size * 8)) != 0) {
+			return -1;
+		}
+		long high = bytes & BYTE_HIGH;
+		if (high == 0) {
+			return size;
+		}
+		long continuation = high & ~(bytes << 1);
+		long leads = high ^ continuation;
+		long triples = leads & (bytes << 2);
+		long quads = triples & (bytes << 3);
+		// Each lead needs a following continuation, plus one for 111xxxxx and another for 1111xxxx.
+		// Compare one lane to the left so a missing final byte is observable even at the low end.
+		if ((continuation << 8) != (leads | (triples >>> 8) | (quads >>> 16))
+				|| (leads & ~atLeast(bytes, 0xc2)) != 0 || atLeast(bytes, 0xf5) != 0) {
+			return -1;
+		}
+		if (triples != 0) {
+			// E0 A0..BF and F0 90..BF exclude overlong forms. ED and F4 cap surrogates and U+10FFFF.
+			long e0 = triples & ~atLeast(bytes, 0xe1);
+			long ed = atLeast(bytes, 0xed) & ~atLeast(bytes, 0xee);
+			long f0 = quads & ~atLeast(bytes, 0xf1);
+			long f4 = atLeast(bytes, 0xf4);
+			long nextA0 = atLeast(bytes, 0xa0) << 8;
+			long next90 = atLeast(bytes, 0x90) << 8;
+			if (((e0 & ~nextA0) | (ed & nextA0) | (f0 & ~next90) | (f4 & next90)) != 0) {
+				return -1;
+			}
+		}
+		return size - Long.bitCount(continuation);
+	}
+
+	/**
+	 * Returns a nonnegative sort key in Java string order for a short string payload, or -1 for invalid UTF-8. The
+	 * encoder and page reducers compare these keys without materializing labels.
+	 */
+	@InternalUseOnly
+	public static long packedStringOrderKey(long bits) {
+		if (packedStringLength(bits) < 0) {
+			return -1L;
+		}
+		// Left-align big-endian UTF-8. Length breaks ties between a prefix and that prefix followed by NUL.
+		int length = (int) bits & 255;
+		long bytes = bits >>> 8;
+		long key = bytes << (7 - length) * 8 | length;
+		if ((bytes & 0x808080808080L) != 0) {
+			// Match String.compareTo: UTF-16 surrogate pairs precede U+E000..U+FFFF.
+			for (int lane = 48; lane >= 8; lane -= 8) {
+				long lead = key >>> lane & 255;
+				if (lead >= 0xee) {
+					key += (lead >= 0xf0 ? -2L : 5L) << lane;
+				}
+			}
+		}
+		return key;
+	}
+
+	// Thresholds are in 0x81..0xff. Adding at most 127 to each low seven bits cannot carry across lanes.
+	private static long atLeast(long bytes, int threshold) {
+		return bytes & BYTE_HIGH & ((bytes & ~BYTE_HIGH) + (256 - threshold) * BYTE_ONES);
+	}
+
 	/** Reads a context from its physical proof before requesting any mixed-span payload. */
 	public static long contextInSpan(RunView view, long handle, long offset, ContextSpan span) {
 		view.contextSpan(handle, offset, span);

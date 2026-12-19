@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 @FunctionalInterface
@@ -962,6 +963,17 @@ final class NativeSpillSort implements AutoCloseable {
 		claimedBytes = 0L;
 	}
 
+	/** A full retained run proves at least K rows at or before its worst key, even if earlier runs spilled. */
+	long fullTopKLeadingKey() {
+		if (retainRows <= 0 || buffer.size != retainRows) {
+			return 0;
+		}
+		if (top == null) {
+			top = new NativeTopKBuffer(buffer, comparator);
+		}
+		return buffer.rows[top.heap[0] * slotCount];
+	}
+
 	void add(long[] row, long ordinal) throws IOException {
 		if (closed || finished)
 			throw new IllegalStateException("Native sort is not accepting rows");
@@ -1287,15 +1299,8 @@ final class NativeSpillSort implements AutoCloseable {
 	}
 
 	static long configuredMaxBytes() {
-		String configured = System.getProperty(MAX_BYTES_PROPERTY);
-		if (configured == null) {
-			return Long.MAX_VALUE;
-		}
-		try {
-			return Math.max(16L, Long.parseLong(configured));
-		} catch (NumberFormatException e) {
-			return Long.MAX_VALUE;
-		}
+		Long bytes = LmdbRuntimeProperties.active().nativeSortMaxBytes();
+		return bytes == null ? Long.MAX_VALUE : Math.max(16L, bytes);
 	}
 }
 

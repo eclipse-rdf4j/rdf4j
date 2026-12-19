@@ -60,7 +60,7 @@ class StoreProperties {
 	/** Writer/read capability for non-inline literal references carrying a stable core-datatype tag in their ID. */
 	static final String LITERAL_REFERENCE_ENCODING_KEY = "literal-reference-encoding";
 
-	static final String LITERAL_REFERENCE_ENCODING_CORE_V1 = "core-v1";
+	static final String LITERAL_REFERENCE_ENCODING_CORE_V1 = "core-byte-v1";
 
 	/**
 	 * The key recording whether inlined literal ids were in use when the store was created. Unlike

@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedRow;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.TypeMatrixAggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
@@ -589,11 +590,123 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
-	void acceptedRowPagesKeepQueryAndProbeCancellationTerminal(boolean parallel, boolean query) throws Exception {
+	@ValueSource(booleans = { false, true })
+	void bufferedKernelRequiresTheCheckedOwnerAndStopsAtEachPage(boolean parallel) throws Exception {
+		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		Scenario scenario = scenario(new ProbeSource(null, false));
+		RowState row = scenario.row;
+		row.terminalKernelOutput = true;
+		SlotPlan plan = SlotPlan.join(scenario.plan, scenario.plan);
+		var proposal = parallel ? LmdbNativeKernelExecution.proposeParallelRows(plan, row, null, true)
+				: LmdbNativeKernelExecution.proposeRows(plan, row, null, true);
+		try (RowCursor cursor = proposal.open()) {
+			// Parallel workers hand off a first page on open, which can contain just one root in this fixture.
+			int count = 0;
+			if (cursor.bufferedRows() == 0) {
+				assertThat(cursor.next()).isTrue();
+				count++;
+			}
+			int pending = cursor.bufferedRows();
+			assertThat(pending).isPositive();
+			NativeCancellationToken nested = new NativeCancellationToken(row.cancellation);
+			nested.check();
+			assertThat(cursor.packedPage(nested)).isNull();
+			assertThat(cursor.bufferedRows()).isEqualTo(pending);
+			var page = cursor.packedPage(row.cancellation);
+			assertThat(page).isNotNull();
+			assertThat(page.refill()).isTrue();
+			assertThat(page.count).isEqualTo(pending);
+			do {
+				assertThat(cursor.bufferedRows()).as("the page has one reader").isZero();
+				for (int i = 0; i < page.count; i++) {
+					row.cancellation.check();
+					page.copyToRow(i);
+					row.cancellation.check();
+					assertThat(row.boundMask()).isEqualTo(3L);
+					count++;
+				}
+			} while (page.refill());
+			assertThat(page.count).isZero();
+			assertThat(row.boundMask()).isZero();
+			assertThat(count).isEqualTo(ROOTS);
+		} finally {
+			scenario.emitter.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void parallelKernelTrailsBindingsOnlyForMutableOutput(boolean terminal) throws Exception {
+		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		Scenario scenario = scenario(new ProbeSource(null, false));
+		RowState row = scenario.row;
+		row.terminalKernelOutput = terminal;
+		SlotPlan plan = SlotPlan.join(scenario.plan, scenario.plan);
+		int entry = row.mark();
+		long before = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
+		try (RowCursor cursor = LmdbNativeKernelExecution.proposeParallelRows(plan, row, null, true).open()) {
+			assertThat(cursor).isNotNull();
+			assertThat(LmdbNativeParallelKernelRows.PARALLEL_RUNS.get()).isGreaterThan(before);
+			int rows = 0;
+			while (cursor.next()) {
+				assertThat(row.boundMask()).isEqualTo(3L);
+				assertThat(row.view.size()).isEqualTo(2);
+				assertThat(row.mark()).as("trail after a parallel output row").isEqualTo(terminal ? entry : entry + 2);
+				rows++;
+			}
+			assertThat(rows).isEqualTo(ROOTS);
+			assertThat(row.mark()).isEqualTo(entry);
+			assertThat(row.boundMask()).isZero();
+			assertThat(row.view.size()).isZero();
+			assertThat(row.slots).containsOnly(LmdbNativeAggregateCompiler.UNKNOWN);
+		} finally {
+			scenario.emitter.close();
+		}
+	}
+
+	@Test
+	void terminalTransferPreservesEntryBindingsAcrossNullableOutputs() {
+		Scenario scenario = scenario(new ProbeSource(null, false));
+		RowState row = scenario.row;
+		try {
+			row.terminalKernelOutput = true;
+			assertThat(row.bind(0, 7L)).isTrue();
+			int entry = row.mark();
+			assertThat(TerminalPackedRow.prove(row, new int[] { 0, 1 })).isNull();
+			assertThat(TerminalPackedRow.prove(row, new int[] { 1, 1 })).isNull();
+			assertThat(row.bindSummary(1, NativeResultCell.unbound(NativeResultCell.Kind.LEXICAL_SUMMARY))).isTrue();
+			assertThat(TerminalPackedRow.prove(row, new int[] { 1 })).isNull();
+			row.rollback(entry);
+			TerminalPackedRow transfer = TerminalPackedRow.prove(row, new int[] { 1 });
+			assertThat(transfer).isNotNull();
+			long[] page = { 11L, LmdbNativeAggregateCompiler.UNKNOWN, 13L };
+			transfer.replace(page, 0);
+			assertThat(row.view.getBindingNames()).containsExactlyInAnyOrder("subject", "object");
+			transfer.replace(page, 1);
+			assertThat(row.boundMask()).isEqualTo(1L);
+			assertThat(row.view.getBindingNames()).containsExactly("subject");
+			transfer.replace(page, 2);
+			assertThat(row.slots).containsExactly(7L, 13L);
+			assertThat(row.view.size()).isEqualTo(2);
+			transfer.clear();
+			assertThat(row.mark()).isEqualTo(entry);
+			assertThat(row.boundMask()).isEqualTo(1L);
+			assertThat(row.slots).containsExactly(7L, LmdbNativeAggregateCompiler.UNKNOWN);
+			assertThat(row.view.getBindingNames()).containsExactly("subject");
+		} finally {
+			scenario.emitter.close();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,false,false", "false,true,false", "true,false,false", "true,true,false",
+			"true,false,true", "true,true,true" })
+	void acceptedRowPagesKeepQueryAndProbeCancellationTerminal(boolean parallel, boolean query, boolean terminal)
+			throws Exception {
 		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
 		ProbeSource source = new ProbeSource(null, false);
 		Scenario scenario = scenario(source);
+		scenario.row.terminalKernelOutput = terminal;
 		SlotPlan plan = SlotPlan.join(scenario.plan, scenario.plan);
 		LmdbNativeProbeDeadline deadline = LmdbNativeProbeDeadline.trippableOnly();
 		long before = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
@@ -620,6 +733,11 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 				} else {
 					assertThat(problem).isInstanceOfAny(LmdbNativeProbeDeadlineExceeded.class,
 							KernelCancelledException.class);
+				}
+				if (parallel) {
+					assertThat(scenario.row.boundMask()).isZero();
+					assertThat(scenario.row.slots).containsOnly(LmdbNativeAggregateCompiler.UNKNOWN);
+					assertThat(scenario.row.view.size()).isZero();
 				}
 			}
 		} finally {
@@ -655,12 +773,14 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 		}
 	}
 
-	@Test
-	void realRowWorkerFailureWinsOverLocalQueryCancellationDuringStartup() {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void realRowWorkerFailureWinsOverLocalQueryCancellationDuringStartup(boolean terminal) {
 		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
 		IllegalStateException injected = new IllegalStateException("row worker failed during query cancellation");
 		ProbeSource source = new ProbeSource(null, false);
 		Scenario scenario = scenario(source);
+		scenario.row.terminalKernelOutput = terminal;
 		AtomicInteger activations = new AtomicInteger();
 
 		Throwable problem;
@@ -838,13 +958,95 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 	}
 
 	@Test
-	void outerCancellationReleasesWorkersBlockedOnRowOutput() throws Exception {
+	void fullScanDrainsReadyRangeContinuationsBeforeSwitchingWorkers() throws Exception {
+		assertThat(interleavedWorkerPages(NativeRowDemand.ALL, false, false))
+				.isIn(List.of(1L, 3L, 2L, 4L), List.of(2L, 4L, 1L, 3L));
+		assertThat(interleavedWorkerPages(NativeRowDemand.FIRST, false, false)).containsExactly(1L, 2L, 3L, 4L);
+		assertThat(interleavedWorkerPages(NativeRowDemand.ALL, true, false)).containsExactly(1L, 2L, 3L, 4L);
+	}
+
+	@Test
+	void aReadyPeerNeverWaitsForAStalledRangeContinuation() throws Exception {
+		assertThat(interleavedWorkerPages(NativeRowDemand.ALL, false, true)).containsExactly(1L, 2L, 4L, 3L);
+	}
+
+	/** Force alternating physical arrivals into two real worker streams. Subsequent windows have no matches. */
+	private List<Long> interleavedWorkerPages(NativeRowDemand demand, boolean ordered, boolean stall) throws Exception {
+		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		ProbeSource source = new ProbeSource(null, false);
+		Scenario scenario = scenario(source);
+		scenario.row.terminalKernelOutput = true;
+		scenario.row.demand = demand;
+		scenario.row.encounterOrderRequired = ordered;
+		SlotPlan plan = SlotPlan.join(scenario.plan, scenario.plan);
+		var lowered = LmdbNativeKernelLowering.lowerRows(plan, scenario.row, null);
+		AtomicInteger kernels = new AtomicInteger();
+		CountDownLatch[] offered = { new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1),
+				new CountDownLatch(1) };
+		CountDownLatch firstRead = new CountDownLatch(stall ? 1 : 0);
+		CountDownLatch peerRead = new CountDownLatch(stall ? 1 : 0);
+		List<Long> result = new ArrayList<>();
+		try (RowCursor cursor = openParallelRowsWithKernel(lowered, plan, scenario, kernel -> new JaninoKernel() {
+			private final int range = kernels.getAndIncrement();
+			private int fills;
+
+			@Override
+			public void bind(KernelContext context) {
+			}
+
+			@Override
+			public int fill(long[] rowBuffer, int maxRows) {
+				if (range >= 2) {
+					return 0;
+				}
+				int page = 2 * fills++ + range;
+				if (page >= 2) {
+					offered[page - 2].countDown();
+				}
+				if (page >= offered.length) {
+					return 0;
+				}
+				if (page > 0) {
+					awaitLatch(offered[page - 1], "the other worker did not publish its preceding page");
+				}
+				if (page == 1) {
+					awaitLatch(firstRead, "the consumer did not accept the first page");
+				} else if (page == 2) {
+					awaitLatch(peerRead, "the consumer waited for a missing continuation instead of taking its peer");
+				}
+				Arrays.fill(rowBuffer, 0, kernel.stride(), page + 1L);
+				return 1;
+			}
+		})) {
+			if (stall) {
+				assertThat(cursor.next()).isTrue();
+				result.add(scenario.row.slots[0]);
+				firstRead.countDown();
+				assertThat(cursor.next()).isTrue();
+				result.add(scenario.row.slots[0]);
+				peerRead.countDown();
+			}
+			awaitLatch(offered[3], "both workers must have offered their continuations");
+			while (cursor.next()) {
+				result.add(scenario.row.slots[0]);
+			}
+		} finally {
+			scenario.emitter.close();
+		}
+		assertThat(source.children).hasSize(2).allSatisfy(child -> assertThat(child.closeCalls).hasValue(1));
+		return result;
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void outerCancellationReleasesWorkersBlockedOnRowOutput(boolean terminal) throws Exception {
 		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
 		CountDownLatch snapshotsClosed = new CountDownLatch(2);
 		// The coordinator takes one page at startup and the two workers can queue four more pages.
 		CountDownLatch outputBackedUp = new CountDownLatch(6);
 		ProbeSource source = new ProbeSource(null, false, false, null, snapshotsClosed);
 		Scenario scenario = scenario(source);
+		scenario.row.terminalKernelOutput = terminal;
 		SlotPlan plan = SlotPlan.join(scenario.plan, scenario.plan);
 		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(plan, scenario.row, null);
 		assertThat(lowered).isNotNull();
@@ -1087,8 +1289,9 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 		assertThat(((KernelQueryCancelledException) observed.get()).origin()).isSameAs(scopeOwner);
 	}
 
-	@Test
-	void realRowWorkerFailureAfterHandedOffPageWinsOverQueryCancellation() throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void realRowWorkerFailureAfterHandedOffPageWinsOverQueryCancellation(boolean terminal) throws Exception {
 		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
 		IllegalStateException injected = new IllegalStateException("row worker failed after page handoff");
 		CountDownLatch secondFillEntered = new CountDownLatch(1);
@@ -1096,6 +1299,7 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 		CountDownLatch workerSnapshotsClosed = new CountDownLatch(2);
 		ProbeSource source = new ProbeSource(null, false, false, null, workerSnapshotsClosed);
 		Scenario scenario = scenario(source);
+		scenario.row.terminalKernelOutput = terminal;
 		SlotPlan plan = SlotPlan.join(scenario.plan, scenario.plan);
 		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(plan, scenario.row, null);
 		assertThat(lowered).isNotNull();
@@ -1468,7 +1672,10 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 	}
 
 	private void setProperty(String name, String value) {
-		previousProperties.putIfAbsent(name, System.getProperty(name));
+		// A saved null means the property was absent before the first assignment.
+		if (!previousProperties.containsKey(name)) {
+			previousProperties.put(name, System.getProperty(name));
+		}
 		System.setProperty(name, value);
 	}
 

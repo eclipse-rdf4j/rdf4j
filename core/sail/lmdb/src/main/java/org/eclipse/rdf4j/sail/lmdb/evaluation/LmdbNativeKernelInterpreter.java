@@ -19,11 +19,11 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDecodedNativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
@@ -66,7 +66,6 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipKeyProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipKeyWildcard;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelAdjacencyCursor;
@@ -107,7 +106,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private static final int KEY_CHUNK = 256;
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().kernelInterpreterEnabled();
 	}
 
 	/**
@@ -509,6 +508,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 	@Override
 	public int fill(long[] rowBuffer, int maxRows) {
+		if (telemetry) {
+			workCounters.recordFillEntry(false);
+		}
 		if (maxRows <= 0)
 			return 0;
 		try {
@@ -1323,13 +1325,13 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private final class ProjectionProgram implements KernelProjectionCursor.Program {
 		final LmdbNativeProducerSchedule schedule;
 		final boolean directAggregate;
+		final boolean canBypassRootTest;
 		final int[] physicalColumns;
 		final Op[] entry = new Op[LmdbNativeProducerSchedule.GRAINS];
 		final long[][] saved = new long[LmdbNativeProducerSchedule.GRAINS][];
-		final Map<FilterValue, IntUnaryOperator> pageReaders = new IdentityHashMap<>();
-		final Map<FilterValue, IntUnaryOperator> idReaders = new IdentityHashMap<>();
+		final Map<FilterValue, KernelTermKindProof.PageReader> pageReaders = new IdentityHashMap<>();
+		final Map<FilterValue, KernelTermKindProof.IdReader> idReaders = new IdentityHashMap<>();
 		final Map<FilterValue, Integer> pageFacts = new IdentityHashMap<>();
-		AdjacencyPageCursor proofPage;
 		KernelProjectionCursor cursor;
 		KernelProjectionCursor.Owner owner;
 		NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor boundProbe;
@@ -1337,6 +1339,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		ProjectionProgram(LmdbNativeProducerSchedule schedule) {
 			this.schedule = schedule;
 			this.directAggregate = directAggregate(schedule);
+			this.canBypassRootTest = schedule.canBypassRootTest(kernel);
 			var layout = schedule.layout;
 			physicalColumns = new int[] { -1, layout.predicateCol(), layout.rootCol(), layout.neighborCol(),
 					layout.contextCol() };
@@ -1349,12 +1352,14 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				}
 				for (Node node : schedule.programs.get(level)) {
 					if (node instanceof FilterValue filter && filter.pageProof != null) {
-						idReaders.put(filter, argument -> idArgumentMask(filter.args[argument]));
+						idReaders.put(filter, filter.pageProof.idReader(layout.pageGrains(filter),
+								argument -> read(filter.args[argument]),
+								hooks == null ? null : hooks.storedIdFormat()));
 					}
 				}
 			}
 			for (FilterValue filter : schedule.earlyPageProofs) {
-				pageReaders.put(filter, argument -> pageArgumentMask(filter.args[argument]));
+				pageReaders.put(filter, filter.pageProof.pageReader(layout.pageGrains(filter)));
 			}
 			projectionPrograms.add(this);
 		}
@@ -1380,7 +1385,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			return true;
 		}
 
-		private void clearPageFacts() {
+		@Override
+		public void clearPageFacts() {
 			if (!pageFacts.isEmpty()) {
 				pageFacts.clear();
 			}
@@ -1413,6 +1419,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						schedule.contextObserved, layout.contextMatch() != null,
 						layout.contextMatch() == null ? -1L : read(layout.contextMatch()), layout.excludeDefault(),
 						cancel, context.groupMemoryLedger(), schedule.retainedColumns());
+			}
+			if (telemetry && cursor != null && schedule.producer instanceof EnumerateWildcard) {
+				workCounters.recordInterpretedWildcardScan();
 			}
 			return cursor;
 		}
@@ -1454,6 +1463,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		private KernelProjectionCursor.Source source(KernelProjectionCursor.Owner reusableOwner) {
 			Node producer = schedule.producer;
 			if (producer instanceof EnumerateAdjKeys keys) {
+				var pageSite = schedule.pageSite(kernel);
+				if (pageSite != null) {
+					return KernelProjectionCursor.fixed(context.adjacencies[keys.adjacency], hooks, keys.adjacency,
+							pageSite.filter(), pageSite.bind(), pageSite.reduce());
+				}
 				return keys.wildcard
 						? KernelProjectionCursor.wildcardKeys(context.wildcardAdjacencies[keys.adjacency],
 								read(keys.runtimePredicate))
@@ -1494,9 +1508,6 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 		@Override
 		public boolean enter(int level, long predicate, KernelAdjacencyCursor physical) {
-			if (level == LmdbNativeProducerSchedule.PLANE) {
-				clearPageFacts();
-			}
 			// A bound root and an unobserved coordinate need no physical read. Check the bound layout once,
 			// before dispatching to the accessor for the current grain.
 			int column = physicalColumns[level];
@@ -1512,7 +1523,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			if (directAggregate) {
 				return true;
 			}
-			if (entry[level] != null) {
+			if (entry[level] != null && !(canBypassRootTest && level == LmdbNativeProducerSchedule.ROOT
+					&& physical.wholePageMatches())) {
 				ProjectionProgram previous = activeProjection;
 				activeProjection = this;
 				try {
@@ -1551,61 +1563,22 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				v[schedule.layout.predicateCol()] = predicate;
 			}
 			clearPageFacts();
-			proofPage = page;
-			try {
-				for (FilterValue filter : schedule.earlyPageProofs) {
-					int outcomes = filter.pageProof.evaluate(pageReaders.get(filter));
-					pageFacts.put(filter, outcomes);
-					if ((outcomes & KernelTermKindProof.TRUE_BIT) == 0) {
-						return false;
-					}
-					if (outcomes != KernelTermKindProof.TRUE_BIT) {
-						break;
-					}
+			for (FilterValue filter : schedule.earlyPageProofs) {
+				int outcomes = pageReaders.get(filter).evaluate(predicate, page);
+				pageFacts.put(filter, outcomes);
+				if ((outcomes & KernelTermKindProof.TRUE_BIT) == 0) {
+					return false;
 				}
-				return true;
-			} finally {
-				proofPage = null;
-			}
-		}
-
-		private int pageArgumentMask(Operand argument) {
-			if (argument.kind != Operand.COL) {
-				return KernelTermKindProof.ALL_TERM_KINDS;
-			}
-			var layout = schedule.layout;
-			if (argument.index == layout.rootCol()) {
-				return proofPage.headerTermKindMask(TermKindColumn.ROW);
-			}
-			if (argument.index == layout.neighborCol()) {
-				return proofPage.headerTermKindMask(TermKindColumn.NEIGHBOR);
-			}
-			if (argument.index == layout.contextCol()) {
-				return proofPage.hasCommonContext() ? KernelTermKindProof.maskForId(proofPage.commonContext())
-						: KernelTermKindProof.ALL_TERM_KINDS;
-			}
-			if (argument.index == layout.predicateCol()) {
-				return KernelTermKindProof.maskForId(read(argument));
-			}
-			return KernelTermKindProof.ALL_TERM_KINDS;
-		}
-
-		private int idArgumentMask(Operand argument) {
-			// Only physical output columns have a proven store namespace. Bound constants, incoming mappings and
-			// computed values can carry synthetic ids whose bits happen to resemble a stored term kind.
-			if (argument.kind == Operand.COL) {
-				var layout = schedule.layout;
-				if (argument.index == layout.rootCol() || argument.index == layout.neighborCol()
-						|| argument.index == layout.predicateCol() || argument.index == layout.contextCol()) {
-					return KernelTermKindProof.maskForId(read(argument));
+				if (outcomes != KernelTermKindProof.TRUE_BIT) {
+					break;
 				}
 			}
-			return KernelTermKindProof.ALL_TERM_KINDS;
+			return true;
 		}
 
 		boolean rejectsPhysicalPrefix() {
 			for (FilterValue filter : schedule.earlyPhysicalProofs) {
-				int outcomes = filter.pageProof.evaluate(idReaders.get(filter));
+				int outcomes = idReaders.get(filter).evaluate();
 				if ((outcomes & KernelTermKindProof.TRUE_BIT) == 0) {
 					return true;
 				}
@@ -2478,6 +2451,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 			@Override
 			void reset() {
+				if (telemetry) {
+					workCounters.recordInterpretedWildcardScan();
+				}
 				predicateOrdinal = 0;
 				position = end = 0L;
 				cursor = null;
@@ -4141,6 +4117,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		boolean ctxActive = enumerate.ctxActive();
 		boolean foldMultiplicity = kernel.wildcardMultiplicityTail == enumerate;
 		return () -> {
+			if (telemetry) {
+				workCounters.recordInterpretedWildcardScan();
+			}
 			int predicateCount = wildcard.predicateCount();
 			for (int predicateOrdinal = 0; predicateOrdinal < predicateCount; predicateOrdinal++) {
 				poll();
@@ -5225,8 +5204,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				break;
 			case LmdbNativeKernelIr.AGG_SUM:
 			case LmdbNativeKernelIr.AGG_AVG:
-				if (KernelHooks.isBoundValue(hooks, value))
+				if (output.lexicalInput != null) {
+					hooks.accumulateLexicalInteger(i, group, output.lexicalInput.bindId(), value, weight);
+				} else if (KernelHooks.isBoundValue(hooks, value)) {
 					hooks.accumulateNumericWeighted(i, group, value, weight);
+				}
 				break;
 			case LmdbNativeKernelIr.AGG_SUM_DISTINCT:
 			case LmdbNativeKernelIr.AGG_AVG_DISTINCT:
@@ -5904,9 +5886,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			Integer pageFact = fallback == null ? projection.pageFacts.get(filter) : null;
 			int outcomes = pageFact == null ? KernelTermKindProof.ALL_OUTCOMES : pageFact;
 			if (outcomes != KernelTermKindProof.TRUE_BIT) {
-				IntUnaryOperator reader = projection.idReaders.get(filter);
+				KernelTermKindProof.IdReader reader = projection.idReaders.get(filter);
 				if (reader != null) {
-					outcomes = filter.pageProof.evaluate(reader);
+					outcomes = reader.evaluate();
 				}
 			}
 			if ((outcomes & KernelTermKindProof.TRUE_BIT) == 0) {
@@ -6236,7 +6218,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 			case LmdbNativeKernelIr.AGG_SUM:
 			case LmdbNativeKernelIr.AGG_AVG:
-				if (KernelHooks.isBoundValue(hooks, value)) {
+				if (output.lexicalInput != null) {
+					hooks.accumulateLexicalInteger(i, g, output.lexicalInput.bindId(), value, multiplicity);
+				} else if (KernelHooks.isBoundValue(hooks, value)) {
 					hooks.accumulateNumeric(i, g, value);
 				}
 				break;

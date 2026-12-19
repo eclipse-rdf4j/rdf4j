@@ -115,6 +115,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.LmdbSubqueryKeyShapes;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -683,7 +684,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			orderElems = ((Order) node).getElements();
 			orderAboveProjection = true;
 			node = ((Order) node).getArg();
-			if (!supportedOrder(orderElems)) {
+			if (!supportedOrder(orderElems)
+					&& !(limit > 0 && LmdbNativeTopKExpression.aboveProjection(orderElems, node))) {
 				return null;
 			}
 		}
@@ -769,9 +771,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				required.add(name);
 			} else {
 				// M-F5 ORDER BY expressions: hidden computed sort-key slot, evaluated once per row after the inner
-				// tree (error ⇒ unbound key, which the ValueComparator orders first). Only reachable below the
-				// projection — supportedOrder still declines expression keys at the above-projection peel sites,
-				// where names would need alias remapping inside the expression.
+				// tree (error ⇒ unbound key, which the ValueComparator orders first). Admitted below the projection
+				// or for a lexical Top-K key proven safe to evaluate before projection.
 				String hidden = "#orderKey" + i;
 				pendingAggregateExpressions.add(new PendingAggregateExpression(slot(hidden), orderExpr));
 				orderSourceNames[i] = hidden;
@@ -920,7 +921,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	private static void debugRowRootDecline(String reason, TupleExpr node) {
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[native-row-root] decline: " + reason + " node="
 					+ (node == null ? "null" : node.getClass().getSimpleName()));
 		}
@@ -1919,13 +1920,13 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		boolean usesGraphFrame = GraphFrameMapping.forSubqueries(right, left).length > 0
 				|| GraphFrameMapping.forSubqueries(left, right).length > 0;
 		return keyedSubqueryJoinShape(join, left, right, usesGraphFrame,
-				Boolean.getBoolean("rdf4j.lmdb.nativeQueryEngine.forceInteriorIslands")) != null;
+				LmdbRuntimeProperties.active().nativeQueryEngineForceInteriorIslands()) != null;
 	}
 
 	private static KeyedSubqueryJoinShape keyedSubqueryJoinShape(Join join, TupleExpr left, TupleExpr right,
 			boolean usesGraphFrame, boolean forceIslands) {
 		if (usesGraphFrame || forceIslands || join.isMergeJoin()
-				|| "false".equalsIgnoreCase(System.getProperty("rdf4j.lmdb.keyedSubqueryJoin.enabled"))) {
+				|| !LmdbRuntimeProperties.active().keyedSubqueryJoinEnabled()) {
 			return null;
 		}
 		String leftKey = LmdbSubqueryKeyShapes.oneRowPerKeyVariable(left);

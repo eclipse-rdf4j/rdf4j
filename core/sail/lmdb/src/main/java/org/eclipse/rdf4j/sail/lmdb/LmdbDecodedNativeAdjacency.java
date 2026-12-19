@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
@@ -42,6 +43,7 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 	private final ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup;
 	private final ImmutablePagedQuadCsfIndex.KeyDomain keys;
 	private final long quadCount;
+	private final LmdbStoreFormat format;
 
 	/** Lazily allocated only for context/lower-bound consumers; neighbor-only generated kernels never pay for it. */
 	private ImmutablePagedQuadCsfIndex.RowCursor rowCursor;
@@ -52,6 +54,13 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 	LmdbDecodedNativeAdjacency(ImmutablePagedQuadCsfIndex csf,
 			ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup, ImmutablePagedQuadCsfIndex.KeyDomain keys,
 			long quadCount) {
+		this(csf, lookup, keys, quadCount, null);
+	}
+
+	LmdbDecodedNativeAdjacency(ImmutablePagedQuadCsfIndex csf,
+			ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup, ImmutablePagedQuadCsfIndex.KeyDomain keys,
+			long quadCount, LmdbStoreFormat format) {
+		this.format = format;
 		this.csf = Objects.requireNonNull(csf, "csf");
 		this.lookup = Objects.requireNonNull(lookup, "lookup");
 		this.keys = Objects.requireNonNull(keys, "keys");
@@ -59,6 +68,12 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 		if (!lookup.neighborsDecoded()) {
 			throw new IllegalArgumentException("decoded adjacency requires an installed decoded neighbor CSR");
 		}
+	}
+
+	@Override
+	public Object runHandleSpace() {
+		// The shared decoded lookup owns the ordinal mapping. Context cursors remain reader-local.
+		return lookup;
 	}
 
 	@Override
@@ -72,12 +87,17 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 
 	@Override
 	public NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor openPageCursor() {
-		return new LmdbDirectNativeAdjacency.DirectPageCursor(keys.pageCursor());
+		return new LmdbDirectNativeAdjacency.DirectPageCursor(keys.pageCursor(), format);
 	}
 
 	@Override
 	public long pageCount() {
 		return keys.pageCount();
+	}
+
+	@Override
+	public long shardStartPage(long page) {
+		return keys.shardStartPage(page);
 	}
 
 	@Override
@@ -87,7 +107,7 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 
 	@Override
 	public NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor openPageCursor(long fromPage, long toPage) {
-		return new LmdbDirectNativeAdjacency.DirectPageCursor(keys.pageCursor(fromPage, toPage));
+		return new LmdbDirectNativeAdjacency.DirectPageCursor(keys.pageCursor(fromPage, toPage), format);
 	}
 
 	@Override
@@ -233,13 +253,28 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 	}
 
 	@Override
+	@InternalUseOnly
+	public RootWordCursor openRootWordCursor(long lower, long upper, Runnable cancellationPoll) {
+		return keys.openRootWordCursor(lower, upper, cancellationPoll);
+	}
+
+	@Override
 	public NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal) {
+		return openKeyRunCursor(fromOrdinal, toOrdinal, null);
+	}
+
+	@Override
+	@InternalUseOnly
+	public NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal,
+			Runnable cancellationPoll) {
 		long count = keys.keyCount();
 		if (fromOrdinal < 0 || toOrdinal < fromOrdinal || toOrdinal > count) {
 			throw new IllegalArgumentException(
 					"invalid decoded key-run window: [" + fromOrdinal + ", " + toOrdinal + ") of " + count);
 		}
-		return new DecodedKeyRunCursor(keys.cursor(fromOrdinal, toOrdinal), fromOrdinal);
+		var cursor = keys.cursor(fromOrdinal, toOrdinal);
+		cursor.setCancellationPoll(cancellationPoll);
+		return new DecodedKeyRunCursor(cursor, fromOrdinal);
 	}
 
 	private ImmutablePagedQuadCsfIndex.RowCursor row(long runHandle) {

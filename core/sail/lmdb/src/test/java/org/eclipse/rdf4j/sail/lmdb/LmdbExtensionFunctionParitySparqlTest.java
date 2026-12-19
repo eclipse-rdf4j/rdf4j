@@ -41,8 +41,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 /**
  * Store parity for the GH-6193 scalar extension functions: the placement queries of the MemoryStore test
  * ({@code ExtensionFunctionPlacementSparqlTest}) must return identical rows on an {@link LmdbStore} with native
- * evaluation enabled, whose expression compilers decline the extension functions (census {@code GENERIC}) and fall back
- * to generic evaluation. The NativeStore is not on this module's test classpath, so parity is MemoryStore vs LMDB.
+ * evaluation enabled, including both compiled scalar functions and generic fallback. The NativeStore is not on this
+ * module's test classpath, so parity is MemoryStore vs LMDB.
  */
 public class LmdbExtensionFunctionParitySparqlTest {
 
@@ -141,6 +141,18 @@ public class LmdbExtensionFunctionParitySparqlTest {
 			assertThat(onLmdb).as(family + "\n" + query).containsExactlyElementsOf(onMemory);
 		}
 		assertThat(query(lmdb, queries.get(0))).as(family + " SELECT expression rows").hasSize(4);
+	}
+
+	@Test
+	void boundedEditDistanceAndPreparedPatternsMatchMemoryStore() {
+		for (String filter : List.of("textf:levenshtein(?s, 'gamm') <= 1",
+				"1 >= textf:levenshtein(?s, 'gamm')", "textf:levenshtein(strf:left(?s, 5), 'alpa') = 1",
+				"textf:ilike(?s, 'ALP_a%')", "jsonf:jsonExists(?doc, '$.k') && !jsonf:jsonExists(?doc, '$.absent')")) {
+			String sparql = "SELECT ?x WHERE { " + PATTERN + " FILTER(" + filter + ") } ORDER BY ?x";
+			List<String> expected = normalise(query(memory, sparql), false);
+			assertThat(expected).as(filter).isNotEmpty();
+			assertThat(normalise(query(lmdb, sparql), false)).as(filter).containsExactlyElementsOf(expected);
+		}
 	}
 
 	@Test

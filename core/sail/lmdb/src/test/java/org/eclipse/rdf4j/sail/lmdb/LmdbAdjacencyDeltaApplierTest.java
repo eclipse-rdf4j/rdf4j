@@ -64,6 +64,48 @@ class LmdbAdjacencyDeltaApplierTest {
 	}
 
 	@Test
+	void repeatedPairEditsPublishOneFinalRowPerDirection() throws IOException {
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		long subject = uri(1);
+		long predicate = uri(10);
+		long object = uri(2);
+
+		LmdbDirectAdjacencyCommitDelta delta = new LmdbDirectAdjacencyCommitDelta(account, 1L << 20);
+		delta.begin(7);
+		delta.recordAdd(subject, predicate, object, 0, true);
+		delta.recordRemove(subject, predicate, object, 0, true);
+		delta.recordAdd(subject, predicate, object, 0, true);
+		SealedDirectDelta sealed = delta.seal(8);
+
+		try (LmdbInMemoryAdjacencyIndex base = emptyBase(account)) {
+			Result result = null;
+			try {
+				result = LmdbAdjacencyDeltaApplier.apply(sealed, base, base.contextCatalog(),
+						(key, plane, rawPredicateId) -> null, ignored -> true, new long[0], account,
+						WORKSPACE_REGION_BYTES);
+
+				assertThat(result.generation).isNotNull();
+				var generation = result.generation;
+				assertThat(generation.rowCount()).isEqualTo(2);
+				var blocks = LmdbAdjacencyBlockOverlay.EMPTY.with(generation, 0);
+				assertThat(blocks.size).isEqualTo(2);
+				for (int row = 0; row < 2; row++) {
+					assertThat(generation.tombstoneAt(row)).isFalse();
+					assertThat(blocks.find(generation.rowKeyAt(row), generation.rowPlaneAt(row), predicate).rowIndex())
+							.isEqualTo(row);
+				}
+			} finally {
+				if (result != null && result.generation != null) {
+					result.generation.release();
+				}
+				sealed.close();
+			}
+		}
+
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void multiRegionDeltaUsesFullRegionsAndAnExactTail() throws IOException {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
 		long predicate = uri(10);
@@ -296,12 +338,128 @@ class LmdbAdjacencyDeltaApplierTest {
 	}
 
 	@Test
+	void distinctCountsTrackPartialAndCompleteContextRemovalsAcrossPersistentUpdates() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		long predicate = uri(10);
+		long object = uri(20_000);
+		long graph = uri(30_000);
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var add = new LmdbDirectAdjacencyCommitDelta(account, BASE_REGION_BYTES);
+		add.begin(7);
+		add.recordAdd(uri(2), predicate, object, graph, true);
+		add.recordAdd(uri(4), predicate, object, graph, true);
+		var remove = new LmdbDirectAdjacencyCommitDelta(account, BASE_REGION_BYTES);
+		remove.begin(8);
+		remove.recordRemove(uri(2), predicate, object, 0, true);
+		remove.recordRemove(uri(2), predicate, object, graph, true);
+		remove.recordRemove(uri(4), predicate, object, 0, true);
+		try (var base = baseWithIncomingRow(account, predicate, object, 4096);
+				var additions = add.seal(8);
+				var removals = remove.seal(9)) {
+			var first = LmdbAdjacencyDeltaApplier.apply(additions, base, base.contextCatalog(),
+					(key, plane, p) -> oldRun(base, key, plane, p), ignored -> true, new long[0], account,
+					BASE_REGION_BYTES);
+			var previous = first.generation;
+			try {
+				assertThat(previous.distinctNeighborCount(object, incoming, predicate)).isEqualTo(4096);
+				var second = LmdbAdjacencyDeltaApplier.apply(removals, base, first.contextCatalog,
+						(key, plane, p) -> new OldRun(previous.catalog(), first.contextCatalog,
+								previous.find(key, plane, p), previous.distinctNeighborCount(key, plane, p)),
+						ignored -> true, new long[0], account, BASE_REGION_BYTES);
+				try {
+					assertThat(second.generation.distinctNeighborCount(object, incoming, predicate)).isEqualTo(4095);
+					assertThat(second.generation.distinctNeighborCount(uri(4),
+							LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, predicate)).isOne();
+				} finally {
+					second.generation.release();
+				}
+			} finally {
+				previous.release();
+				first.contextCatalog.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void removeAndRestoreCsfPairUsesOnlySlices() throws IOException {
+		for (int ordinal : new int[] { 0, 21_234, 49_999 }) {
+			checkRestoredPair(ordinal, 0);
+		}
+		checkRestoredPair(21_234, uri(300_000));
+	}
+
+	private static void checkRestoredPair(int ordinal, long graph) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		long predicate = uri(10);
+		long object = uri(200_000);
+		long subject = uri(2L * ordinal + 2);
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var remove = new LmdbDirectAdjacencyCommitDelta(account, BASE_REGION_BYTES);
+		remove.begin(7);
+		remove.recordRemove(subject, predicate, object, 0, true);
+		var add = new LmdbDirectAdjacencyCommitDelta(account, BASE_REGION_BYTES);
+		add.begin(8);
+		add.recordAdd(subject, predicate, object, graph, true);
+		try (var base = baseWithIncomingRow(account, predicate, object, 50_000);
+				var removals = remove.seal(8);
+				var additions = add.seal(9)) {
+			var first = LmdbAdjacencyDeltaApplier.apply(removals, base, base.contextCatalog(),
+					(key, plane, p) -> oldRun(base, key, plane, p), ignored -> true, new long[0], account,
+					BASE_REGION_BYTES);
+			var previous = first.generation;
+			try {
+				long before = previous.find(object, incoming, predicate);
+				assertThat(first.structuralStats.rows()).isOne();
+				assertThat(first.structuralStats.encodedPairs()).isZero();
+				assertThat(first.structuralStats.decodedPairs()).isZero();
+				var second = LmdbAdjacencyDeltaApplier.apply(additions, base, first.contextCatalog,
+						(key, plane, p) -> key == object && plane == incoming
+								? new OldRun(previous.catalog(), first.contextCatalog, before)
+								: null,
+						ignored -> true, new long[0], account, BASE_REGION_BYTES);
+				try {
+					var catalog = second.generation.catalog();
+					long after = second.generation.find(object, incoming, predicate);
+					assertThat(LmdbAdjacencyRunCodec.edgeCount(catalog, after)).isEqualTo(50_000);
+					assertThat(LmdbAdjacencyRunCodec.neighborAt(catalog, after, ordinal)).isEqualTo(subject);
+					assertThat(LmdbAdjacencyRunCodec.contextAt(catalog, second.contextCatalog, after, ordinal))
+							.isEqualTo(graph);
+					assertThat(LmdbAdjacencyRunCodec.edgeCount(previous.catalog(), before)).isEqualTo(49_999);
+					if (graph == 0) {
+						assertThat(second.structuralStats.encodedPairs()).isZero();
+						assertThat(second.structuralStats.decodedPairs()).isZero();
+						assertThat(LmdbAdjacencyRunCodec.persistentNode(catalog, after).childCount()).isOne();
+					}
+				} finally {
+					second.generation.release();
+					if (second.contextCatalog != first.contextCatalog) {
+						second.contextCatalog.release();
+					}
+				}
+			} finally {
+				previous.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void secondMediumRowMutationDoesLogarithmicDirectoryWork() throws IOException {
+		checkSecondMutation(uri(50_001), uri(50_003), 4);
+	}
+
+	@Test
+	void secondMutationInsideBorrowedPrefixSkipsUntouchedPairs() throws IOException {
+		// The first change leaves a 3584-pair prefix, smaller than the normal leaf capacity.
+		checkSecondMutation(uri(7_501), uri(101), 16);
+	}
+
+	private static void checkSecondMutation(long firstAddedSubject, long secondAddedSubject, int maxProbes)
+			throws IOException {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(8L << 30);
 		long predicate = uri(10);
 		long commonObject = uri(200_000);
-		long firstAddedSubject = uri(50_001);
-		long secondAddedSubject = uri(50_003);
 
 		try (LmdbInMemoryAdjacencyIndex base = baseWithIncomingRow(account, predicate, commonObject, 50_000)) {
 			Result first = null;
@@ -322,9 +480,14 @@ class LmdbAdjacencyDeltaApplierTest {
 									: oldRun(base, key, plane, rawPredicateId);
 						}, ignored -> true, new long[0], account, BASE_REGION_BYTES);
 
+				assertThat(first.structuralStats.decodedPairs()).isLessThanOrEqualTo(256);
+				assertThat(first.structuralStats.encodedPairs()).isLessThanOrEqualTo(257);
+				assertThat(first.structuralStats.rewrittenLeaves()).isOne();
+				assertThat(second.structuralStats.decodedPairs()).isLessThanOrEqualTo(257);
+				assertThat(second.structuralStats.encodedPairs()).isLessThanOrEqualTo(258);
 				assertThat(second.structuralStats.rows()).isEqualTo(1);
-				assertThat(second.structuralStats.fenceProbes()).isLessThanOrEqualTo(4);
-				assertThat(second.structuralStats.rewrittenLeaves()).isBetween(1L, 2L);
+				assertThat(second.structuralStats.fenceProbes()).isLessThanOrEqualTo(maxProbes);
+				assertThat(second.structuralStats.rewrittenLeaves()).isOne();
 				long incoming = second.generation.find(commonObject,
 						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate);
 				assertThat(LmdbAdjacencyRunCodec.edgeCount(second.generation.catalog(), incoming)).isEqualTo(50_002);

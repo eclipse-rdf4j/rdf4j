@@ -23,6 +23,7 @@ import java.io.IOException;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 @Experimental
@@ -684,7 +685,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 		this.row = row;
 		this.patternRight = right instanceof PatternPlan pattern ? pattern : null;
 		long readMask = memoReadMask(right);
-		this.replaySlots = Boolean.parseBoolean(System.getProperty(LEFTJOIN_REPLAY_ENABLED, "true"))
+		this.replaySlots = LmdbRuntimeProperties.active().leftJoinReplayEnabled()
 				&& readMask >= 0L && (readMask & leftProducedMask) == 0L
 						? slotsOf(right.producedMask())
 						: null;

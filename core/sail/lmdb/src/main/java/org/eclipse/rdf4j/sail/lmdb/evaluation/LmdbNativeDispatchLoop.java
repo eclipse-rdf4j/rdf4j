@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAttemptMetrics.Terminal;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCandidate.Declined;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCandidate.OpenOutcome;
@@ -935,7 +936,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 	static final String TRACE_PROPERTY = "rdf4j.lmdb.nativeDecisions.trace";
 
 	private static void observe(LmdbNativeDecisionRecord record, String label) {
-		if (Boolean.getBoolean(TRACE_PROPERTY)) {
+		if (LmdbRuntimeProperties.active().nativeDecisionsTrace()) {
 			System.err.println(record.describe(label));
 		}
 		java.util.function.BiConsumer<LmdbNativeDecisionRecord, String> listener = observer;
@@ -946,7 +947,11 @@ final class LmdbNativeDispatchLoop<C, T> {
 
 	/** The explain metric listing every admitted candidate with its expected price, as telemetry consumers read it. */
 	private void recordProposalCosts(Admitted admitted) {
-		if (admitted.candidates.size() < 2 || !LmdbNativeExplain.recordsExecutionPaths(explainTarget)) {
+		// A proof may leave one aggregate recipe. Its price still belongs in the aggregate inventory.
+		if (admitted.candidates.isEmpty()
+				|| (admitted.candidates.size() == 1 && point != LmdbNativeDecisionPoint.GROUP
+						&& point != LmdbNativeDecisionPoint.GROUP_PHYSICAL)
+				|| !LmdbNativeExplain.recordsExecutionPaths(explainTarget)) {
 			return;
 		}
 		StringBuilder rendered = new StringBuilder();

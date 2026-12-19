@@ -94,6 +94,37 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 				right.intersectionSparseIds(), right.intersectionDoubleIds());
 	}
 
+	static LmdbNodeDomainIntersection create(LmdbNodeDomainPresence left, LmdbNodeDomainPresence right) {
+		return new LmdbNodeDomainIntersection(left.intersectionFirstOrdinals(), left.intersectionSpans(),
+				left.intersectionDensePresence(), left.intersectionSparseIds(), left.intersectionDoubleIds(),
+				right.intersectionFirstOrdinals(), right.intersectionSpans(), right.intersectionDensePresence(),
+				right.intersectionSparseIds(), right.intersectionDoubleIds());
+	}
+
+	/** Locate a known base member so a removal adjusts only the count of its owning partition. */
+	int partitionOfMember(long id) {
+		int type = ValueIds.isDouble(id) ? TYPE_SLOTS : ValueIds.physicalType(id);
+		long position = -1L;
+		for (int i = 0; i < partitions.length; i++) {
+			Partition partition = partitions[i];
+			if (partition.type != type) {
+				continue;
+			}
+			if (position < 0L) {
+				position = switch (partition.mode) {
+				case DENSE_DENSE -> valueOrdinal(id);
+				case DENSE_SPARSE -> unsignedBinarySearch(rightSparse[type], id);
+				case DOUBLE_SPARSE -> unsignedBinarySearch(leftDoubles, id);
+				default -> unsignedBinarySearch(leftSparse[type], id);
+				};
+			}
+			if (position >= partition.from && position < partition.to) {
+				return i;
+			}
+		}
+		throw new IllegalStateException("No intersection partition owns base member " + id);
+	}
+
 	private static long addDensePartitions(List<Partition> target, int type, long start, long end, long words) {
 		int count = Math.toIntExact(Math.min(MAX_PARTITIONS_PER_TYPE, words));
 		long ordinalsPerPartition = Math.max(Long.SIZE,
@@ -127,7 +158,7 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 			return unsignedBinarySearch(leftDoubles, nodeId) >= 0
 					&& unsignedBinarySearch(rightDoubles, nodeId) >= 0;
 		}
-		int type = ValueIds.getIdType(nodeId);
+		int type = ValueIds.physicalType(nodeId);
 		return type >= 0 && type < TYPE_SLOTS
 				&& contains(nodeId, type, leftFirst, leftSpans, leftDense, leftSparse)
 				&& contains(nodeId, type, rightFirst, rightSpans, rightDense, rightSparse);

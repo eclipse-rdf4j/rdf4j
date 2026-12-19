@@ -18,10 +18,14 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Featur
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.SCANNED_ROW;
 
 import java.io.IOException;
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.concurrent.Future;
 
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeGroupedFold.Demand;
@@ -36,6 +40,8 @@ final class LmdbNativeGroupedLengthFold {
 	static final String PATH = "groupedLengthFold";
 	private static final String PHASE = "adjacency-group-length-fold";
 	private static final String WEIGHTED_PHASE = "adjacency-group-length-weighted";
+	// Sibling snapshot, prefix cursor, task and fixed scalar state. No group or label buffers.
+	private static final long WORKER_BYTES = 64L << 10;
 
 	private LmdbNativeGroupedLengthFold() {
 	}
@@ -52,6 +58,22 @@ final class LmdbNativeGroupedLengthFold {
 		if (quads <= 0L || groups <= 0L || values <= 0L || groups > quads || values > quads) {
 			return null;
 		}
+		boolean pageLengths = false;
+		// An incoming page covers all copies of its value, including graph multiplicities.
+		// Filtered datasets need per-group counts after applying the context restriction.
+		if (contexts == null && plane.groupBySubject() && demand.length()) {
+			row.cancellation.check();
+			try (var probe = source.newProbe(row.cursorCancellation());
+					var incoming = probe.adjacency(predicate, false)) {
+				if (incoming != null && incoming.pageCount() > 0 && incoming.quadCount() == quads) {
+					long sum = incoming.lexicalLengthSum(-1L);
+					if (sum >= 0) {
+						return new Metadata(new Summary(groups, quads, BigInteger.valueOf(sum)));
+					}
+					pageLengths = incoming.pageCount() > 1 && incoming.lexicalPageCount() > 0;
+				}
+			}
+		}
 		int groupField = plane.groupBySubject() ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
 		int valueField = plane.groupBySubject() ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
 		LmdbPrefixRunPlan ordered = source.prefixRunPlan(new int[] { groupField, valueField }, UNKNOWN, predicate,
@@ -64,7 +86,7 @@ final class LmdbNativeGroupedLengthFold {
 			// Context filtering can skip neighbors or inspect one extra context per quad.
 			double visits = (double) groups + quads + (contexts == null ? 0D : quads);
 			double visitFloor = contexts == null ? visits : groups;
-			double pairFloor = contexts == null ? Math.max(groups, values) : 0D;
+			long pairFloor = contexts == null ? Math.max(groups, values) : 0L;
 			orderedScan = new Scan(ordered, false, visitFloor, visits, pairFloor, quads, 0L, 0L, demand.length());
 		}
 		if (contexts == null) {
@@ -74,11 +96,12 @@ final class LmdbNativeGroupedLengthFold {
 				Scan weightedScan = new Scan(weighted, true, values, values, values, values, groups, quads, true);
 				if ((orderedScan == null || weightedScan.work().beats(orderedScan.work()))
 						&& immutablePageView(row, predicate, !plane.groupBySubject())) {
-					return new Recipe(row, predicate, groupField, valueField, plane, weightedScan);
+					return new Recipe(row, predicate, groupField, valueField, plane, weightedScan, pageLengths);
 				}
 			}
 		}
-		return orderedScan == null ? null : new Recipe(row, predicate, groupField, valueField, plane, orderedScan);
+		return orderedScan == null ? null
+				: new Recipe(row, predicate, groupField, valueField, plane, orderedScan, false);
 	}
 
 	private static boolean immutablePageView(RowState row, long predicate, boolean bySubject) throws IOException {
@@ -89,8 +112,42 @@ final class LmdbNativeGroupedLengthFold {
 		}
 	}
 
+	private record Metadata(Summary summary) implements PreparedScope {
+		@Override
+		public LmdbNativeWork estimateWork() {
+			return LmdbNativeWork.between(4D, 4D);
+		}
+
+		@Override
+		public LmdbNativeCostVector costs() {
+			return LmdbNativeCostVector.bounds(INDEX_SEEK, 4D, 4D, 4D);
+		}
+
+		@Override
+		public String properties() {
+			return "GROUPED_LENGTH_FOLD[grain=WEIGHTED_LENGTH_SUM, output=SCALAR]";
+		}
+
+		@Override
+		public ScopeReader open(NativeCancellationToken cancellation) {
+			return token -> {
+				try (var phase = NativeExecutionPhaseEvent.startNested(PHASE, token);
+						var weighted = NativeExecutionPhaseEvent.startNested(WEIGHTED_PHASE, token);
+						var metadata = NativeExecutionPhaseEvent.startNested(WEIGHTED_PHASE + "-metadata", token)) {
+					token.check();
+					LmdbNativeProbeDeadline.poll(0);
+					LmdbPrefixRunPlan.recordDirectionalMetadataCount(true);
+					metadata.complete();
+					weighted.complete();
+					phase.complete();
+					return summary;
+				}
+			};
+		}
+	}
+
 	private record Scan(LmdbPrefixRunPlan plan, boolean weighted, double lowVisits, double highVisits,
-			double lowRuns, double highRuns, long groups, long rows, boolean lengths) {
+			long lowRuns, long highRuns, long groups, long rows, boolean lengths) {
 		LmdbNativeWork work() {
 			double startup = weighted ? 1D : 0D;
 			double perRun = lengths ? 2D : 1D;
@@ -99,8 +156,8 @@ final class LmdbNativeGroupedLengthFold {
 		}
 	}
 
-	private record Recipe(RowState row, long predicate, int groupField, int valueField, Plane plane, Scan scan)
-			implements PreparedScope {
+	private record Recipe(RowState row, long predicate, int groupField, int valueField, Plane plane, Scan scan,
+			boolean pageLengths) implements PreparedScope {
 		@Override
 		public LmdbNativeWork estimateWork() {
 			return scan.work();
@@ -146,12 +203,24 @@ final class LmdbNativeGroupedLengthFold {
 				Summary result;
 				if (scan.weighted) {
 					try (var weighted = NativeExecutionPhaseEvent.startNested(WEIGHTED_PHASE, cancellation)) {
-						result = foldRuns(cursor, cancellation);
+						result = pageLengths ? tryPages(cancellation) : null;
+						if (result == null) {
+							result = tryParallel(cancellation);
+						}
+						if (result == null) {
+							result = foldRuns(row.source, cursor, scan.highRuns, cancellation);
+						}
+						if (result.rows() != scan.rows) {
+							throw new QueryEvaluationException(
+									"Adjacency grouped-length fold did not cover its counted predicate");
+						}
+						// One group can contribute to every partition. Use its exact domain count just once.
+						result = new Summary(scan.groups, result.rows(), result.codePoints());
 						LmdbPrefixRunPlan.recordDirectionalMetadataCount(plane.groupBySubject());
 						weighted.complete();
 					}
 				} else {
-					result = foldRuns(cursor, cancellation);
+					result = foldRuns(row.source, cursor, 0L, cancellation);
 				}
 				cancellation.check();
 				LmdbNativeProbeDeadline.poll(0);
@@ -160,21 +229,230 @@ final class LmdbNativeGroupedLengthFold {
 			}
 		}
 
-		private Summary foldRuns(LmdbPrefixRunCursor cursor, NativeCancellationToken cancellation) throws IOException {
+		// The prefix cursor stays at its initial position until the complete visible sweep is certified.
+		// A value may span several pages, so count page-local quads, never distinct roots or separators.
+		private Summary tryPages(NativeCancellationToken cancellation) throws IOException {
+			var source = row.source;
+			var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+			try (var memory = ledger.reserveIfAvailable(WORKER_BYTES)) {
+				if (memory == null) {
+					return null;
+				}
+				try (var probe = source.newProbe(NativeLmdbQuerySource.captureCursorCancellation(cancellation));
+						var incoming = probe.adjacency(predicate, false)) {
+					if (!LmdbNativeDistinctRootCount.eligible(incoming) || incoming.keyCount() != scan.highRuns
+							|| incoming.quadCount() != scan.rows) {
+						return null;
+					}
+					long count = incoming.pageCount();
+					long rows = 0L;
+					var sum = new NativeExactIntegerSum();
+					try (var pages = incoming.openPageCursor();
+							var reader = source.openWorkerDictionaryReader();
+							var phase = NativeExecutionPhaseEvent.startNested(WEIGHTED_PHASE + "-pages",
+									cancellation)) {
+						if (pages == null) {
+							return null;
+						}
+						for (long page = 0; page < count; page++) {
+							cancellation.check();
+							LmdbNativeProbeDeadline.poll((int) page);
+							if (!pages.advance()) {
+								return null;
+							}
+							long quads = pages.quadCount();
+							rows = Math.addExact(rows, quads);
+							long contribution = incoming.lexicalLengthSum(page);
+							if (contribution >= 0L) {
+								sum.add(contribution);
+								continue;
+							}
+							long remaining = quads;
+							for (int i = 0; i < pages.rowCount(); i++) {
+								cancellation.poll(i);
+								LmdbNativeProbeDeadline.poll(i);
+								long copies = pages.rowQuadCount(i);
+								remaining -= copies;
+								sum.addProduct(length(source, pages.rowAt(i), ValuePosition.OBJECT), copies);
+							}
+							if (remaining != 0L) {
+								return null;
+							}
+						}
+						if (rows != scan.rows || pages.advance()) {
+							return null;
+						}
+						phase.complete();
+						return new Summary(0L, rows, sum.integer());
+					}
+				}
+			}
+		}
+
+		private Summary tryParallel(NativeCancellationToken cancellation) throws IOException {
+			long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
+			if (scan.highRuns < threshold || !LmdbNativeParallelPipelines.rangePartitionEnabled()) {
+				return null;
+			}
+			int requested = (int) Math.min(scan.highRuns, LmdbNativeParallelPipelines.configuredThreads());
+			if (requested < 2) {
+				return null;
+			}
+			try (var tasks = LmdbNativeParallelPipelines.tryReserveTasks(false, requested)) {
+				if (tasks == null || tasks.grantedWorkers() < 2) {
+					return null;
+				}
+				int workers = tasks.grantedWorkers();
+				var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+				try (var memory = ledger.reserveIfAvailable(workers * WORKER_BYTES)) {
+					if (memory == null) {
+						return null;
+					}
+					long[] splits = splitValues(workers, cancellation);
+					if (splits == null) {
+						return null;
+					}
+					try (var phase = NativeExecutionPhaseEvent.startNested(WEIGHTED_PHASE + "-parallel",
+							cancellation)) {
+						Summary result = parallel(splits, cancellation);
+						if (result != null) {
+							phase.complete();
+						}
+						return result;
+					}
+				}
+			}
+		}
+
+		// Adjacency plans have no raw index split keys. Each ordinal is a complete value root, so no
+		// worker has to inspect neighbors or reconcile partial counts at an index boundary.
+		private long[] splitValues(int workers, NativeCancellationToken cancellation) throws IOException {
+			try (var probe = row.source.newProbe(NativeLmdbQuerySource.captureCursorCancellation(cancellation));
+					var adjacency = probe.adjacency(predicate, !plane.groupBySubject())) {
+				if (!LmdbNativeDistinctRootCount.eligible(adjacency) || adjacency.keyCount() != scan.highRuns) {
+					return null;
+				}
+				long[] splits = new long[workers - 1];
+				for (int i = 1; i < workers; i++) {
+					cancellation.check();
+					splits[i - 1] = adjacency.keyAt(boundary(i, workers));
+				}
+				return splits;
+			}
+		}
+
+		private long boundary(int index, int workers) {
+			return scan.highRuns / workers * index + Math.min(index, scan.highRuns % workers);
+		}
+
+		private Summary parallel(long[] splits, NativeCancellationToken cancellation) throws IOException {
+			int workers = splits.length + 1;
+			var cursors = new LmdbPrefixRunCursor[workers];
+			var futures = new ArrayList<Future<Summary>>(workers);
+			var stop = new NativeCancellationToken(cancellation);
+			var owner = NativeLmdbQuerySource.captureCursorCancellation(stop);
+			var deadline = LmdbNativeProbeDeadline.currentOrNull();
+			var sources = row.source.openParallelSources(workers);
+			if (sources == null) {
+				return null;
+			}
+			Throwable primary = null;
+			try {
+				// Preflight every range before any task consumes a run. The original cursor stays untouched.
+				if (sources.length != workers) {
+					return null;
+				}
+				for (int i = 0; i < workers; i++) {
+					stop.check();
+					if (sources[i] == null) {
+						return null;
+					}
+					var cursor = sources[i].prefixRuns(scan.plan, UNKNOWN, predicate, UNKNOWN, UNKNOWN, true, null,
+							owner);
+					cursors[i] = cursor;
+					if (cursor == null || i > 0 && !cursor.seekTo(splits[i - 1])) {
+						return null;
+					}
+					if (i < splits.length) {
+						cursor.stopBefore(new long[] { splits[i] });
+					}
+				}
+				for (int i = 0; i < workers; i++) {
+					var source = sources[i];
+					var cursor = cursors[i];
+					long expected = boundary(i + 1, workers) - boundary(i, workers);
+					var context = NativeExecutionContext.captureWorkerContext();
+					futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
+						try (var replay = context.activate();
+								var token = NativeCancellationToken.inherit(stop);
+								var probe = LmdbNativeProbeDeadline.inherit(deadline)) {
+							return foldRuns(source, cursor, expected, stop);
+						} catch (IOException | RuntimeException | Error failure) {
+							stop.requestCancellation();
+							throw failure;
+						}
+					}));
+				}
+			} catch (IOException | RuntimeException | Error failure) {
+				primary = failure;
+				throw failure;
+			} finally {
+				// A cancelled task can still be reading native pages. Join before closing any cursor or lease.
+				Throwable retained = NativeStructuralWorkers.drain(futures, null, stop, primary);
+				for (var cursor : cursors) {
+					retained = KernelRuntime.closeResource(cursor, retained);
+				}
+				for (var source : sources) {
+					retained = KernelRuntime.closeResource(source, retained);
+				}
+				if (retained != primary) {
+					NativeStructuralWorkers.rethrow(retained);
+				}
+			}
+			cancellation.check();
+			var codePoints = new NativeExactIntegerSum();
+			long rows = 0L;
+			for (var future : futures) {
+				Summary part = future.resultNow();
+				rows = Math.addExact(rows, part.rows());
+				codePoints.add(part.codePoints());
+			}
+			return new Summary(0L, rows, codePoints.integer());
+		}
+
+		private Summary foldRuns(NativeLmdbQuerySource source, LmdbPrefixRunCursor cursor, long expectedValues,
+				NativeCancellationToken cancellation) throws IOException {
+			try (var reader = scan.lengths ? source.openWorkerDictionaryReader() : null) {
+				return accumulate(source, cursor, expectedValues, cancellation);
+			}
+		}
+
+		private static int length(NativeLmdbQuerySource source, long id, int position) {
+			int length = LmdbNativeValueCodec.lexical(source, id, true, NativeLexicalOps.LENGTH);
+			if (length >= 0) {
+				return length;
+			}
+			String label = source.lazyValue(id, position).stringValue();
+			return label.codePointCount(0, label.length());
+		}
+
+		private Summary accumulate(NativeLmdbQuerySource source, LmdbPrefixRunCursor cursor, long expectedValues,
+				NativeCancellationToken cancellation) throws IOException {
 			int position = plane.groupBySubject() ? ValuePosition.OBJECT : ValuePosition.SUBJECT;
 			long previousGroup = UNKNOWN;
-			long groups = scan.groups;
+			long groups = 0L;
 			long rows = 0L;
+			long runs = 0L;
 			var codePoints = new NativeExactIntegerSum();
-			int tick = 0;
 			while (cursor.next()) {
-				cancellation.poll(tick);
-				LmdbNativeProbeDeadline.poll(tick++);
+				cancellation.poll((int) runs);
+				LmdbNativeProbeDeadline.poll((int) runs);
+				runs++;
 				long copies = cursor.runRowCount();
 				rows = Math.addExact(rows, copies);
 				if (scan.lengths) {
-					String label = row.source.lazyValue(cursor.prefixValue(valueField), position).stringValue();
-					codePoints.addProduct(label.codePointCount(0, label.length()), copies);
+					long id = cursor.prefixValue(valueField);
+					codePoints.addProduct(length(source, id, position), copies);
 				}
 				if (!scan.weighted) {
 					long group = cursor.prefixValue(groupField);
@@ -184,8 +462,8 @@ final class LmdbNativeGroupedLengthFold {
 					}
 				}
 			}
-			if (scan.weighted && rows != scan.rows) {
-				throw new QueryEvaluationException("Adjacency grouped-length fold did not cover its counted predicate");
+			if (scan.weighted && runs != expectedValues) {
+				throw new QueryEvaluationException("Adjacency grouped-length fold did not cover its value roots");
 			}
 			return new Summary(groups, rows, codePoints.integer());
 		}

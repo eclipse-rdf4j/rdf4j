@@ -19,12 +19,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
@@ -54,6 +51,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueStoreRecordCodec;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
+import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CountingLiteralRecord;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -107,9 +105,28 @@ class LmdbNativeStringExtremaTest {
 						() -> assertEquals(2, polls.get(), "one candidate chunk per decisive comparison"),
 						() -> assertEquals(2, store.reads(ids[2])),
 						() -> assertEquals(2, overlay ? store.overlayWorkReads : store.rawWorkReads),
-						() -> assertEquals(overlay ? 2 : 0, store.overlayLexicalBytes),
-						() -> assertEquals(0, store.overlayLengthReads, "token length can require walking the tail"),
-						() -> assertEquals(0, store.overlayCopiedBytes, "no losing label bytes are copied"));
+						() -> assertEquals(overlay ? 2 : 0, store.measured.lexicalBytes()),
+						() -> assertEquals(0, store.measured.lengthReads(),
+								"token length can require walking the tail"),
+						() -> assertEquals(0, store.measured.copiedBytes(), "no losing label bytes are copied"));
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void decisiveUnicodeLosersDoNotDecodeTheirTails(boolean overlay) throws Exception {
+		try (ObservedStore store = openStore("unicode-prefix-" + overlay)) {
+			long[] ids = store.insert(List.of(VF.createLiteral("a minimum"), VF.createLiteral("龍 maximum"),
+					VF.createLiteral("Å" + "long tail ".repeat(2048))));
+			store.useOverlay(overlay);
+			store.measureWorkFor(ids[2]);
+			try (Extrema evaluation = new Extrema(store)) {
+				assertFalse(evaluation.hooks.replacesWinner(ids[2], ids[0], true, POSITION));
+				assertFalse(evaluation.hooks.replacesWinner(ids[2], ids[1], false, POSITION));
+				assertEquals(2, store.reads(ids[2]), "losers stay undecoded and uncached");
+				assertEquals(0, store.measured.lengthReads());
+				assertEquals(0, store.measured.copiedBytes());
 			}
 		}
 	}
@@ -426,9 +443,7 @@ class LmdbNativeStringExtremaTest {
 		private long measuredId;
 		private int rawWorkReads;
 		private int overlayWorkReads;
-		private int overlayLexicalBytes;
-		private int overlayLengthReads;
-		private int overlayCopiedBytes;
+		private final CountingLiteralRecord measured = new CountingLiteralRecord();
 
 		ObservedStore(File directory, LmdbStoreConfig config) throws IOException {
 			super(directory, config);
@@ -465,24 +480,6 @@ class LmdbNativeStringExtremaTest {
 			measuredId = id;
 		}
 
-		ValueStoreRecordVisitor.Record measuredOverlayRecord(ValueStoreRecordVisitor.Record record) {
-			overlayWorkReads++;
-			ValueStoreRecordVisitor.Record measured = spy(record);
-			doAnswer(invocation -> {
-				overlayLexicalBytes++;
-				return invocation.callRealMethod();
-			}).when(measured).lexicalByteAt(anyInt());
-			doAnswer(invocation -> {
-				overlayLengthReads++;
-				return invocation.callRealMethod();
-			}).when(measured).lexicalByteLength();
-			doAnswer(invocation -> {
-				overlayCopiedBytes += invocation.<Integer>getArgument(3);
-				return invocation.callRealMethod();
-			}).when(measured).copyLexical(anyInt(), any(byte[].class), anyInt(), anyInt());
-			return measured;
-		}
-
 		void injectRecord(long id, byte[] record, boolean overlay) {
 			injectedId = id;
 			injectedRecord = record;
@@ -515,7 +512,11 @@ class LmdbNativeStringExtremaTest {
 				return reader.read(address, length);
 			}, overlayReader == null ? null : record -> {
 				overlayReads++;
-				return overlayReader.apply(id == measuredId ? measuredOverlayRecord(record) : record);
+				if (id == measuredId) {
+					overlayWorkReads++;
+					return measured.read(record, rawLiteral(record.datatypeId(), new byte[0]), overlayReader);
+				}
+				return overlayReader.apply(record);
 			});
 		}
 	}

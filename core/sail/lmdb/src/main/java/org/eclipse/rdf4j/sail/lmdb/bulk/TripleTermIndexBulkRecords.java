@@ -24,7 +24,7 @@ import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
 
 /**
- * Independently sorted RDF-star term runs for every effective ValueStore term index.
+ * Sorted RDF-star term runs for every effective ValueStore term index.
  */
 final class TripleTermIndexBulkRecords implements AutoCloseable {
 
@@ -77,17 +77,21 @@ final class TripleTermIndexBulkRecords implements AutoCloseable {
 			// Triple-term indexing disabled ("none"): skip reading the source and build no runs.
 			return new TripleTermIndexBulkRecords(List.of());
 		}
+		// ValueStoreBulkRecords already sorted (subject, predicate, object, term ID) in unsigned SPOC order.
+		// Keep the checkpoint for resume. Only materialize SPOC when its configured index codec differs.
+		boolean borrowSpoc = source.codec().equals(compression.codecFor(BulkArtifact.TRIPLE_TERM_INDEXES));
+		List<String> toSort = borrowSpoc ? specifications.subList(1, specifications.size()) : specifications;
 		long sourceReaderBytes = source.scanReaderMemoryEstimateBytes();
 		long spillOutputBytes = BulkLz4.mergeOutputMemoryBytes(compression.codecFor(BulkArtifact.TRIPLE_TERM_INDEXES));
 		long sorterMemory = Math.max(0L, memoryBudgetBytes - sourceReaderBytes - 2L * spillOutputBytes - 1024L
 				- 4L * 256L * Integer.BYTES
 				- ExternalLongTupleSorter.asynchronousSpillMetadataBytes(4));
-		long perSorterBudget = Math.max(8L * Long.BYTES, sorterMemory / specifications.size());
-		int perSorterOpenFiles = Math.max(3, maxOpenFiles / specifications.size());
-		List<ExternalLongTupleSorter> sorters = new ArrayList<>(specifications.size());
-		List<Path> sortedOutputs = new ArrayList<>(specifications.size());
+		long perSorterBudget = Math.max(8L * Long.BYTES, sorterMemory / toSort.size());
+		int perSorterOpenFiles = Math.max(3, maxOpenFiles / toSort.size());
+		List<ExternalLongTupleSorter> sorters = new ArrayList<>(toSort.size());
+		List<Path> sortedOutputs = new ArrayList<>(toSort.size());
 		try {
-			for (String specification : specifications) {
+			for (String specification : toSort) {
 				sortedOutputs.add(workspace.resolve("term-index-" + specification + "-sorted.bin"));
 				sorters.add(new ExternalLongTupleSorter(workspace, "term-index-" + specification, 4,
 						perSorterBudget, perSorterOpenFiles,
@@ -112,8 +116,8 @@ final class TripleTermIndexBulkRecords implements AutoCloseable {
 				}
 				source.forEach(tuple -> {
 					checkCancelled(cancellationSignal);
-					for (int i = 0; i < specifications.size(); i++) {
-						String specification = specifications.get(i);
+					for (int i = 0; i < toSort.size(); i++) {
+						String specification = toSort.get(i);
 						sorters.get(i)
 								.add4(
 										tuple[component(specification.charAt(0))],
@@ -123,10 +127,23 @@ final class TripleTermIndexBulkRecords implements AutoCloseable {
 					}
 				}, scheduler);
 			}
-			List<IndexRun> runs = scheduler == null
-					? finishSerially(specifications, sortedOutputs, sorters, cancellationSignal, progress)
-					: finishConcurrently(specifications, sortedOutputs, sorters, cancellationSignal, scheduler,
-							progress);
+			List<IndexRun> runs = new ArrayList<>(specifications.size());
+			if (borrowSpoc) {
+				checkCancelled(cancellationSignal);
+				// Adopting the sorted checkpoint completes the same logical merge as finishing a sorter.
+				if (progress != null) {
+					progress.indexStage(ProgressSnapshot.IndexFamily.TRIPLE_TERM, "spoc",
+							ProgressSnapshot.IndexStage.MERGE);
+				}
+				runs.add(new IndexRun("spoc", source, true));
+				if (progress != null) {
+					progress.completeIndex(ProgressSnapshot.IndexFamily.TRIPLE_TERM, "spoc");
+				}
+			}
+			runs.addAll(scheduler == null
+					? finishSerially(toSort, sortedOutputs, sorters, cancellationSignal, progress)
+					: finishConcurrently(toSort, sortedOutputs, sorters, cancellationSignal, scheduler,
+							progress));
 			return new TripleTermIndexBulkRecords(runs);
 		} catch (IOException | RuntimeException | Error failure) {
 			for (ExternalLongTupleSorter sorter : sorters) {
@@ -158,7 +175,7 @@ final class TripleTermIndexBulkRecords implements AutoCloseable {
 				progress.indexStage(ProgressSnapshot.IndexFamily.TRIPLE_TERM, specification,
 						ProgressSnapshot.IndexStage.MERGE);
 			}
-			runs.add(new IndexRun(specification, sorters.get(i).finish(outputs.get(i))));
+			runs.add(new IndexRun(specification, sorters.get(i).finish(outputs.get(i)), false));
 			if (progress != null) {
 				progress.completeIndex(ProgressSnapshot.IndexFamily.TRIPLE_TERM, specification);
 			}
@@ -184,7 +201,7 @@ final class TripleTermIndexBulkRecords implements AutoCloseable {
 					progress.indexStage(ProgressSnapshot.IndexFamily.TRIPLE_TERM, specification,
 							ProgressSnapshot.IndexStage.MERGE);
 				}
-				IndexRun run = new IndexRun(specification, sorter.finish(outputs.get(index)));
+				IndexRun run = new IndexRun(specification, sorter.finish(outputs.get(index)), false);
 				if (progress != null) {
 					progress.completeIndex(ProgressSnapshot.IndexFamily.TRIPLE_TERM, specification);
 				}
@@ -203,7 +220,7 @@ final class TripleTermIndexBulkRecords implements AutoCloseable {
 		IOException failure = null;
 		for (IndexRun run : runs) {
 			try {
-				Files.deleteIfExists(run.tuples().path());
+				run.deleteIfOwned();
 			} catch (IOException e) {
 				if (failure == null) {
 					failure = e;
@@ -275,6 +292,11 @@ final class TripleTermIndexBulkRecords implements AutoCloseable {
 		}
 	}
 
-	record IndexRun(String specification, ExternalLongTupleSorter.SortedTupleFile tuples) {
+	record IndexRun(String specification, ExternalLongTupleSorter.SortedTupleFile tuples, boolean borrowed) {
+		void deleteIfOwned() throws IOException {
+			if (!borrowed) {
+				Files.deleteIfExists(tuples.path());
+			}
+		}
 	}
 }

@@ -145,6 +145,13 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 					perChunkSetup, setupBatchSize, independent, new BufferedConsumer(population, pageSize));
 		}
 
+		ChunkedWork withFilteredConsumer(int pageSize, double run, double seenInputs, double seenMatches,
+				int firstFillRows) {
+			return new ChunkedWork(rawRootWork, descendantWork, rootCount, acceptedRootCount, batchSize,
+					perChunkSetup, setupBatchSize, independent,
+					new BufferedConsumer(rootCount, pageSize, run, seenInputs, seenMatches, firstFillRows));
+		}
+
 		ChunkedWork withChunkSetup(LmdbNativeCostVector setup, int physicalBatchSize) {
 			return new ChunkedWork(rawRootWork, descendantWork, rootCount, acceptedRootCount, batchSize,
 					setup, physicalBatchSize, independent, bufferedConsumer);
@@ -152,7 +159,25 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 
 		private double setupCount() {
 			// The first nextChunk call sets up its reusable state even when the root producer proves empty.
-			return Math.max(1D, Math.ceil(rootCount / setupBatchSize));
+			return setups(rootCount);
+		}
+
+		private int firstFill(int width) {
+			return bufferedConsumer != null && bufferedConsumer.firstFillRows > 0
+					? Math.min(width, bufferedConsumer.firstFillRows)
+					: width;
+		}
+
+		private double setups(double rows) {
+			return 1D + Math.ceil(Math.max(0D, rows - firstFill(setupBatchSize)) / setupBatchSize);
+		}
+
+		double builtRoots(double rows) {
+			if (rows == 0D) {
+				return 0D;
+			}
+			int first = firstFill(batchSize);
+			return Math.min(rootCount, first + Math.ceil(Math.max(0D, rows - first) / batchSize) * batchSize);
 		}
 
 		/**
@@ -176,6 +201,11 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 				double fraction = entries / bufferedConsumer.population;
 				double demandedRoots = rootCount == bufferedConsumer.population ? entries : fraction * rootCount;
 				LmdbNativeCostVector expected = ownForDemand(fraction, demandedRoots);
+				if (bufferedConsumer.run > 0D) {
+					// An observed prefix can be cheaper as well as dearer than uniform placement. Keep the
+					// complete producer ceiling in either case, independently of any subsequent phase.
+					return independent == null ? expected : expected.plus(independent.forSlice(sliceRows, outputRows));
+				}
 				LmdbNativeCostVector.Builder adjusted = LmdbNativeCostVector.builder();
 				for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
 					// Uniform page occupancy is an expectation, not a new bound on worker tails or scheduling.
@@ -200,13 +230,12 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 			if (fraction == 0D) {
 				return LmdbNativeCostVector.zero();
 			}
-			if (rootCount <= batchSize || fraction >= 1D || acceptedRootCount == 0D) {
+			if (rootCount <= firstFill(batchSize) || fraction >= 1D || acceptedRootCount == 0D) {
 				return ownVector();
 			}
-			double chunks = Math.max(1D, Math.ceil(demandedRoots / batchSize));
-			double builtRoots = Math.min(rootCount, chunks * batchSize);
+			double builtRoots = builtRoots(demandedRoots);
 			double builtFraction = builtRoots / rootCount;
-			double setups = Math.min(setupCount(), Math.ceil(builtRoots / setupBatchSize));
+			double setups = Math.min(setupCount(), setups(builtRoots));
 			if (acceptedRootCount < rootCount) {
 				// Raw chunks may contain no accepted root at all. Producing a row nevertheless needs one accepted
 				// root's descendants, and without accepted-key positions even that first row may visit every raw key.
@@ -229,7 +258,16 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 	}
 
 	/** Physical downstream entries and their page size, independent of copied benefit-side output cardinality. */
-	record BufferedConsumer(double population, int pageSize) {
+	record BufferedConsumer(double population, int pageSize, double run, double seenInputs, double seenMatches,
+			int firstFillRows) {
+		BufferedConsumer(double population, int pageSize, double run, double seenInputs, double seenMatches) {
+			this(population, pageSize, run, seenInputs, seenMatches, 0);
+		}
+
+		BufferedConsumer(double population, int pageSize) {
+			this(population, pageSize, 0D, 0D, 0D);
+		}
+
 		BufferedConsumer {
 			if (!(population > 0D) || !Double.isFinite(population) || pageSize <= 0) {
 				throw new IllegalArgumentException("positive finite population and page size required");
@@ -237,6 +275,19 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 		}
 
 		double roundedEntries(double sliceRows, double outputRows) {
+			if (run > 0D) {
+				double matches = Math.min(outputRows, Math.ceil(sliceRows / pageSize) * pageSize);
+				if (seenMatches > 0D && matches <= seenMatches) {
+					return Math.min(population, matches * seenInputs / seenMatches);
+				}
+				// Charge the measured prefix once, then interpolate in the remaining population. When the
+				// filter runs once per root, even a partial final run needs one complete productive root.
+				double tail = outputRows - seenMatches;
+				double needed = Math.ceil((matches - seenMatches) / run);
+				return tail <= 0D ? population
+						: Math.min(population,
+								seenInputs + needed / (tail / run) * (population - seenInputs));
+			}
 			double demandedEntries = population == outputRows ? sliceRows : sliceRows / outputRows * population;
 			return Math.min(population, Math.ceil(demandedEntries / pageSize) * pageSize);
 		}

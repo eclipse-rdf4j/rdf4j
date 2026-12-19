@@ -13,11 +13,12 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
-import java.util.BitSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 
 /**
@@ -40,6 +41,7 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 	private final ImmutablePagedQuadCsfIndex csfBase;
 	private final LmdbAdjacencySourceRegistry sourceRegistry;
 	private final int[] ownedSourceIds;
+	private final Charge dependencyCharge;
 	/** Stable source IDs resolved once while constructing this immutable catalog, never in query hot loops. */
 	private final int[] arenaSourceIds;
 	private final int[] csfDependencySourceIds;
@@ -49,18 +51,20 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 	private LmdbAdjacencyArenaCatalog(LmdbAdjacencyArena[] arenas, ImmutablePagedQuadCsfIndex csfBase,
 			LmdbAdjacencySourceRegistry sourceRegistry, int[] ownedSourceIds) {
 		this(arenas, new LmdbAdjacencyDeltaArenaOwner[arenas.length],
-				new ImmutablePagedQuadCsfIndex[arenas.length], csfBase, sourceRegistry, ownedSourceIds);
+				new ImmutablePagedQuadCsfIndex[arenas.length], csfBase, sourceRegistry, ownedSourceIds, null);
 	}
 
 	private LmdbAdjacencyArenaCatalog(LmdbAdjacencyArena[] arenas,
 			LmdbAdjacencyDeltaArenaOwner[] deltaOwners, ImmutablePagedQuadCsfIndex[] csfDependencies,
-			ImmutablePagedQuadCsfIndex csfBase, LmdbAdjacencySourceRegistry sourceRegistry, int[] ownedSourceIds) {
+			ImmutablePagedQuadCsfIndex csfBase, LmdbAdjacencySourceRegistry sourceRegistry, int[] ownedSourceIds,
+			Charge dependencyCharge) {
 		this.arenas = arenas;
 		this.deltaOwners = deltaOwners;
 		this.csfDependencies = csfDependencies;
 		this.csfBase = csfBase;
 		this.sourceRegistry = sourceRegistry;
 		this.ownedSourceIds = ownedSourceIds;
+		this.dependencyCharge = dependencyCharge;
 		arenaSourceIds = new int[arenas.length];
 		for (int slot = 0; slot < arenas.length; slot++) {
 			if (arenas[slot] != null) {
@@ -83,8 +87,12 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 
 	/** Creates a catalog with a tiny dictionary/overlay arena and an optional immutable CSF base. */
 	static LmdbAdjacencyArenaCatalog of(LmdbAdjacencyArena baseArena, ImmutablePagedQuadCsfIndex csfBase) {
+		return of(baseArena, csfBase, new LmdbAdjacencySourceRegistry());
+	}
+
+	private static LmdbAdjacencyArenaCatalog of(LmdbAdjacencyArena baseArena, ImmutablePagedQuadCsfIndex csfBase,
+			LmdbAdjacencySourceRegistry registry) {
 		Objects.requireNonNull(baseArena, "baseArena");
-		LmdbAdjacencySourceRegistry registry = new LmdbAdjacencySourceRegistry();
 		baseArena.retainOwner();
 		boolean csfRetained = false;
 		int baseSourceId = 0;
@@ -252,6 +260,11 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 		return of(arenas[0], replacementCsf);
 	}
 
+	LmdbAdjacencyArenaCatalog rotatedBaseWithCsf(ImmutablePagedQuadCsfIndex replacementCsf) {
+		checkOpen();
+		return of(arenas[0], replacementCsf, sourceRegistry.rotated());
+	}
+
 	boolean hasSourceCapacityFor(int additionalSources) {
 		checkOpen();
 		return sourceRegistry.hasCapacityFor(additionalSources);
@@ -294,7 +307,7 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 				sourceIds[sourceCount++] = sourceId;
 			}
 			return new LmdbAdjacencyArenaCatalog(copy, ownerCopy, csfCopy, csfBase, sourceRegistry,
-					Arrays.copyOf(sourceIds, sourceCount));
+					Arrays.copyOf(sourceIds, sourceCount), null);
 		} catch (RuntimeException | Error e) {
 			for (int i = sourceCount - 1; i >= 0; i--) {
 				sourceRegistry.release(sourceIds[i]);
@@ -329,7 +342,11 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 		ImmutablePagedQuadCsfIndex primaryCsf = baseCatalog.csfBase;
 		for (LmdbAdjacencyRunCodec.SourceSlice slice : slices) {
 			if (slice.persistentSource()) {
-				if (slice.registry != baseCatalog.sourceRegistry) {
+				if (slice.registry != baseCatalog.sourceRegistry
+						&& (!slice.registry.sameFamily(baseCatalog.sourceRegistry)
+								|| slice.kind != LmdbAdjacencyRunCodec.LEAF_CSF_SLICE
+										&& (slice.kind != LmdbAdjacencyRunCodec.LEAF_RUN_SLICE
+												|| slice.registry.deltaOwner(slice.sourceId) == null))) {
 					throw new IllegalArgumentException("persistent adjacency source belongs to another registry");
 				}
 				continue;
@@ -373,6 +390,7 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 		boolean csfRetained = false;
 		int ownSourceId = 0;
 		int[] acquiredDependencyIds = null;
+		Charge dependencyCharge = null;
 		try {
 			for (int i = 0; i < arenas.length; i++) {
 				if (owners[i] != null) {
@@ -389,12 +407,19 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 				csfRetained = true;
 			}
 			acquiredDependencyIds = acquireSourceIdsForSlices(baseCatalog.sourceRegistry, slices);
-			ownSourceId = baseCatalog.sourceRegistry.registerArena(ownOwner.arena(), ownOwner, acquiredDependencyIds);
-			releaseSourceIds(baseCatalog.sourceRegistry, acquiredDependencyIds);
-			acquiredDependencyIds = null;
+			ownSourceId = baseCatalog.sourceRegistry.registerArena(ownOwner.arena(), ownOwner, null);
+			if (acquiredDependencyIds.length > 0) {
+				dependencyCharge = ownOwner.chargeMetadata(
+						LmdbPredicateLabelSynopsis.arrayBytes(acquiredDependencyIds.length + 1L, Integer.BYTES));
+			}
+			int[] owned = Arrays.copyOf(acquiredDependencyIds, acquiredDependencyIds.length + 1);
+			owned[acquiredDependencyIds.length] = ownSourceId;
 			return new LmdbAdjacencyArenaCatalog(arenas, owners, csfDependencies, primaryCsf,
-					baseCatalog.sourceRegistry, new int[] { ownSourceId });
+					baseCatalog.sourceRegistry, owned, dependencyCharge);
 		} catch (RuntimeException | Error failure) {
+			if (dependencyCharge != null) {
+				dependencyCharge.close();
+			}
 			if (acquiredDependencyIds != null) {
 				releaseSourceIds(baseCatalog.sourceRegistry, acquiredDependencyIds);
 			}
@@ -473,6 +498,9 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 		if (!closed.compareAndSet(false, true)) {
 			return;
 		}
+		if (dependencyCharge != null) {
+			dependencyCharge.close();
+		}
 		for (int i = 0; i < arenas.length; i++) {
 			if (deltaOwners[i] != null) {
 				deltaOwners[i].close();
@@ -492,31 +520,56 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 
 	private static int[] acquireSourceIdsForSlices(LmdbAdjacencySourceRegistry registry,
 			List<LmdbAdjacencyRunCodec.SourceSlice> slices) {
-		int[] ids = new int[slices.size()];
-		int count = 0;
-		BitSet seenIds = new BitSet(); // a merged band retains thousands of slices; a linear scan per slice was O(n²)
-		for (LmdbAdjacencyRunCodec.SourceSlice slice : slices) {
-			int id;
-			if (slice.persistentSource()) {
-				if (slice.registry != registry) {
-					throw new IllegalArgumentException("persistent adjacency source belongs to another registry");
+		// Flat ownership is exact for each catalog. A leaf has no dependencies. A directory
+		// contributes only its subtree. Merge singleton wrappers are unwrapped by wholePersistentSource.
+		var persistent = new HashSet<Integer>();
+		for (var slice : slices) {
+			if (slice.persistentSource() && slice.registry == registry) {
+				persistent.add(slice.sourceId);
+				if (slice.kind == LmdbAdjacencyRunCodec.PERSISTENT_CHILD_NODE) {
+					registry.addNodeSources(slice.sourceId, slice.sourceRef, persistent);
 				}
-				id = slice.sourceId;
-				registry.retain(id);
-			} else {
-				int slot = slice.catalog.unpackSlot(slice.handle);
-				id = slice.kind == LmdbAdjacencyRunCodec.LEAF_CSF_SLICE
-						? acquireCsfSource(registry, slice.catalog.csfSource(slot))
-						: acquireArenaSource(registry, slice.catalog.arena(slot), slice.catalog.deltaOwners[slot]);
-			}
-			if (!seenIds.get(id)) {
-				seenIds.set(id);
-				ids[count++] = id;
-			} else {
-				registry.release(id);
 			}
 		}
-		return Arrays.copyOf(ids, count);
+		int[] ids = new int[Math.addExact(slices.size(), persistent.size())];
+		int count = 0;
+		try {
+			for (int id : persistent) {
+				registry.retain(id);
+				ids[count++] = id;
+			}
+			for (var slice : slices) {
+				int id;
+				if (slice.persistentSource()) {
+					if (slice.registry == registry) {
+						continue;
+					}
+					// Import by physical identity, never by a source ID from the previous namespace.
+					if (slice.kind == LmdbAdjacencyRunCodec.LEAF_CSF_SLICE) {
+						id = acquireCsfSource(registry, slice.registry.csf(slice.sourceId));
+					} else {
+						var owner = slice.registry.deltaOwner(slice.sourceId);
+						id = registry.registerArena(owner.arena(), owner, null);
+					}
+				} else {
+					int slot = slice.catalog.unpackSlot(slice.handle);
+					id = slice.kind == LmdbAdjacencyRunCodec.LEAF_CSF_SLICE
+							? acquireCsfSource(registry, slice.catalog.csfSource(slot))
+							: acquireArenaSource(registry, slice.catalog.arena(slot), slice.catalog.deltaOwners[slot]);
+				}
+				if (persistent.add(id)) {
+					ids[count++] = id;
+				} else {
+					registry.release(id);
+				}
+			}
+			return Arrays.copyOf(ids, count);
+		} catch (RuntimeException | Error failure) {
+			while (count > 0) {
+				registry.release(ids[--count]);
+			}
+			throw failure;
+		}
 	}
 
 	private static int acquireArenaSource(LmdbAdjacencySourceRegistry registry, LmdbAdjacencyArena arena,
@@ -581,6 +634,7 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 			for (; activated < ownedSourceIds.length; activated++) {
 				sourceRegistry.activateCurrent(ownedSourceIds[activated]);
 			}
+			sourceRegistry.activateMetadata(dependencyCharge);
 		} catch (RuntimeException | Error failure) {
 			while (activated > 0) {
 				sourceRegistry.deactivateCurrent(ownedSourceIds[--activated]);
@@ -591,6 +645,7 @@ final class LmdbAdjacencyArenaCatalog implements AutoCloseable {
 
 	void deactivateCurrentSources() {
 		checkOpen();
+		sourceRegistry.deactivateMetadata(dependencyCharge);
 		for (int i = ownedSourceIds.length - 1; i >= 0; i--) {
 			sourceRegistry.deactivateCurrent(ownedSourceIds[i]);
 		}

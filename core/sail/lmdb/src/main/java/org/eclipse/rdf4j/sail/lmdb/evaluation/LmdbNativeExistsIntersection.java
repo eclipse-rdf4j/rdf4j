@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 
@@ -334,7 +335,7 @@ final class LmdbNativeExistsIntersection {
 		if (rootDomainsEligible(outerSubj, outerPred, outerObj, outerContext)) {
 			adjacency = adjacencyAvailable(source);
 		}
-		long threshold = Long.getLong(PARALLEL_MIN_ESTIMATE_PROPERTY, DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().existsIntersectionParallelMinEstimate();
 		if (threshold > 0
 				&& !(Double.isFinite(outerPattern.staticEstimate) && outerPattern.staticEstimate >= threshold)) {
 			return null;

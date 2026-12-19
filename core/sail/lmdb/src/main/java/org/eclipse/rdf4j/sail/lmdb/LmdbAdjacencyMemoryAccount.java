@@ -56,7 +56,9 @@ final class LmdbAdjacencyMemoryAccount {
 		/** Bit-packed all-predicate root-domain synopses and their exact quad multiplicities. */
 		DOMAIN_SYNOPSIS,
 		/** Optional directional degree histograms and coordinated key samples. */
-		DEGREE_SYNOPSIS
+		DEGREE_SYNOPSIS,
+		/** Live immutable columns of squared directional degrees, independent of sampling. */
+		EDGE_FANOUT
 	}
 
 	private final long maxBytes;
@@ -95,6 +97,13 @@ final class LmdbAdjacencyMemoryAccount {
 		this.refusedKindForTest = null;
 	}
 
+	// A store may permit more native memory than the VM has Java heap. Optional arrays must
+	// also fit in currently available heap, including space for the next copy while growing.
+	static boolean fitsHeap(long bytes) {
+		Runtime runtime = Runtime.getRuntime();
+		return bytes >= 0 && bytes <= (runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory()) / 2;
+	}
+
 	/**
 	 * One exclusive owner of a live memory charge. The owner follows the allocation through reservation adjustment,
 	 * kind reclassification, and publication; closing it releases exactly its current charge.
@@ -110,6 +119,12 @@ final class LmdbAdjacencyMemoryAccount {
 			this.account = account;
 			this.kind = kind;
 			this.bytes = bytes;
+		}
+
+		/** Independently owned allocation from the same store budget. */
+		synchronized Charge trySibling(MemoryKind kind, long bytes) {
+			ensureOpen();
+			return account.tryCharge(kind, bytes);
 		}
 
 		synchronized long bytes() {

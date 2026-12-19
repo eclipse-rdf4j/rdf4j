@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 
 @Experimental
@@ -160,7 +161,7 @@ final class LmdbNativeAdaptiveFilterPlacement {
 
 	private static int selectTargetIndex(TupleExpr telemetryExpr, boolean orderedExecution, long offset, long limit,
 			MultiJoinPlan plan, RowState row, boolean factorizedOrder, boolean reportDecline) {
-		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
+		if (!LmdbRuntimeProperties.active().adaptiveFilterPlacementEnabled()) {
 			return -1;
 		}
 		if (plan.children.length < 2) {
@@ -220,7 +221,7 @@ final class LmdbNativeAdaptiveFilterPlacement {
 	/** Creates one non-owning adaptive controller reused by every ordinary suffix opened by a factorized cursor. */
 	static AdaptiveFilterSession tryCreateSuffixSession(TupleExpr telemetryExpr, MultiJoinPlan plan,
 			MultiJoinPlan.OrderedPlan ordered, int fromInclusive, RowState row) {
-		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))
+		if (!LmdbRuntimeProperties.active().adaptiveFilterPlacementEnabled()
 				|| ordered.order.length - fromInclusive < 2 || containsOrderedScan(plan)) {
 			return null;
 		}

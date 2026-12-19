@@ -14,6 +14,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -50,6 +51,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyDeltaGeneration.SearchContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowNode;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlaneStatistics.NodeProfile;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.PendingTable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.SealedDirectDelta;
@@ -60,6 +62,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
@@ -157,6 +160,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	private volatile boolean coalescePrepares = true;
 	/** Test seam: false retains the tiered policy for fixtures that deliberately keep published overlays. */
 	private volatile boolean eagerFolding = true;
+	/** Successful worker time and the spacing of appends published on the applier thread. */
+	private volatile long lastFoldNanos;
+	private long lastAppendNanos;
+	private long appendIntervalNanos;
 	private static final long COALESCE_MAX_BYTES = 1024 * 1024;
 	/** Whether a rebuild has been requested; before the startup build starts it tells committers one is coming. */
 	private volatile boolean startupBuildRequested;
@@ -1030,7 +1037,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			this.contextCatalog = contextCatalog;
 			this.ownsContextCatalog = ownsContextCatalog;
 			this.extraSelected = extraSelected;
-			this.planeStatisticsUpdate = planeStatisticsUpdate;
+			this.planeStatisticsUpdate = planeStatisticsUpdate == null ? null
+					: baseStatistics.retainPrepared(planeStatisticsUpdate);
 			this.structuralStats = structuralStats;
 			this.baseStatistics = baseStatistics;
 		}
@@ -1039,6 +1047,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		public void close() {
 			if (transferred) {
 				return;
+			}
+			if (planeStatisticsUpdate != null) {
+				planeStatisticsUpdate.releaseSquares();
 			}
 			if (replacedOverlays != null) {
 				replacedOverlays.release();
@@ -1055,11 +1066,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	/**
-	 * Fold every available generation after publication. The applier owns one compaction slot, so commits that arrive
-	 * during a fold accumulate into the next fold instead of enqueueing work each. A completed fold immediately
-	 * reconsiders the remaining suffix; an isolated small commit therefore recovers base metadata without another
-	 * write. While a refused fold waits to retry, tiered range merges can reclaim superseded generations with a much
-	 * smaller output reservation.
+	 * Fold all available generations, allowing small bursts to share one fold. Publication and exact reads continue
+	 * throughout the window. Pressure starts a fold immediately and a refused fold permits tiered range merges.
 	 */
 	private final class CompactionPolicy
 			implements AdjacencyCompactionPolicy<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet, PreparedApply> {
@@ -1079,6 +1087,27 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					catalog.hasSourceCapacityFor(1), !catalog.hasSourceCapacityFor(2), workspaceRegionBytes,
 					base.retainedBytes(), LmdbAdjacencyTieredCompactionPolicy.shouldFoldForShape(
 							overlays.liveLogicalBytes(), base.incidenceCount()));
+		}
+
+		@Override
+		public long foldCheckMillis() {
+			return Math.ceilDiv(appendIntervalNanos, TimeUnit.MILLISECONDS.toNanos(1));
+		}
+
+		@Override
+		public long foldDelayMillis(LmdbInMemoryAdjacencyIndex base, LmdbAdjacencyOverlaySet overlays) {
+			if (!eagerFolding) {
+				return 0;
+			}
+			long delay = LmdbAdjacencyTieredCompactionPolicy.burstDelayMillis(lastFoldNanos, appendIntervalNanos,
+					options.maxDeltaGenerations() - overlays.generationCount());
+			if (delay == 0 || overlays.liveLogicalBytes() >= workspaceRegionBytes
+					|| !base.arenaCatalog().hasSourceCapacityFor(2) || account.availableBytes() < workspaceRegionBytes
+					|| LmdbAdjacencyTieredCompactionPolicy.shouldFoldForShape(overlays.liveLogicalBytes(),
+							base.incidenceCount())) {
+				return 0;
+			}
+			return delay;
 		}
 
 		@Override
@@ -1150,6 +1179,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			byte[] planes = new byte[rowCount[0]];
 			long[] predicates = new long[rowCount[0]];
 			long[] runRefs = new long[rowCount[0]];
+			long[] distinctCounts = new long[rowCount[0]];
 			int[] output = { 0 };
 			int[] retained = { 0 };
 			LmdbAdjacencyArena outputArena = arena;
@@ -1159,6 +1189,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				keys[target] = source.rowKeyAt(rowIndex);
 				planes[target] = (byte) source.rowPlaneAt(rowIndex);
 				predicates[target] = source.rowPredicateAt(rowIndex);
+				distinctCounts[target] = source.distinctNeighborCountAt(rowIndex);
 				if (!source.tombstoneAt(rowIndex)) {
 					if (source.catalog().sourceRegistry() != targetRegistry) {
 						runRefs[target] = LmdbAdjacencyRunCodec.writeEncodedCopy(source.catalog(), contexts,
@@ -1190,7 +1221,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			constructorOwnsResources = true;
 			LmdbAdjacencyDeltaGeneration merged = new LmdbAdjacencyDeltaGeneration(
 					overlays.generation(to - 1).revision(), arenaOwner, catalog, generationMetadataCharge, weight, keys,
-					planes, predicates, runRefs);
+					planes, predicates, runRefs, distinctCounts);
 			merged.coversFrom(overlays.generation(from).firstRevision());
 			return merged;
 		} finally {
@@ -1357,8 +1388,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			LmdbInMemoryAdjacencyIndex index;
 			long baseRevision;
 			try {
-				try (LmdbAdjacencyBuildTxnFamily sourceFamily = new LmdbAdjacencyBuildTxnFamily(tripleStore,
-						options.buildThreads())) {
+				// Prevent retirement and reuse before pinning the triple snapshot.
+				try (ValueStore.LexicalBuildSnapshot lexical = valueStore == null
+						|| LmdbLexicalBuildCoordinator.workerLimit() == 0
+								? null
+								: valueStore.tryLexicalBuildSnapshot();
+						LmdbAdjacencyBuildTxnFamily sourceFamily = new LmdbAdjacencyBuildTxnFamily(tripleStore,
+								options.buildThreads())) {
 					baseRevision = sourceFamily.snapshotRevision();
 					hold.narrowTo(baseRevision);
 					// Resolve selected predicates only after pinning: a dictionary ID always commits before the
@@ -1371,7 +1407,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					index = LmdbPagedCsfBaseBuilder.build(sourceFamily, coverage, account, baseArenaRegionBytes,
 							workspaceRegionBytes, options.buildThreads(), metrics, nodePredicateOptions(),
 							valueStore == null ? ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE
-									: valueStore::literalDatatypeIds);
+									: valueStore::literalDatatypeIds,
+							lexical);
 				}
 			} catch (Exception | Error failure) {
 				awaitStartupBuild = false;
@@ -1555,10 +1592,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				LmdbAdjacencyOverlaySet appended;
 				try {
 					if (overlays == null) {
-						prepared.generation.retain();
-						appended = new LmdbAdjacencyOverlaySet(
-								new LmdbAdjacencyDeltaGeneration[] { prepared.generation }, prepared.contextCatalog,
-								prepared.extraSelected, prepared.generation.logicalBytes(),
+						appended = LmdbAdjacencyOverlaySet.firstRetained(prepared.generation, prepared.contextCatalog,
+								prepared.extraSelected,
 								prepared.baseStatistics.with(prepared.planeStatisticsUpdate));
 					} else {
 						long liveLogicalBytes = overlays.liveLogicalBytesAfterAppend(prepared.generation);
@@ -1729,7 +1764,18 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 						prefix.planeStatistics());
 				LmdbPagedCsfConsolidator.Result result = LmdbPagedCsfConsolidator.consolidate(projection, account,
 						workspaceRegionBytes);
-				metrics.recordBaseFold(prefix.retainedBytes(), result.base().retainedBytes());
+				try {
+					rebuildSummaries(base, result.base(), prefix);
+					metrics.recordBaseFold(prefix.retainedBytes(), result);
+					lastFoldNanos = System.nanoTime() - started;
+				} catch (RuntimeException | Error failure) {
+					try {
+						result.base().close();
+					} catch (RuntimeException | Error closeFailure) {
+						failure.addSuppressed(closeFailure);
+					}
+					throw failure;
+				}
 				logger.debug("Folded {} overlay generations / {} rows into paged CSF: {} shared shards, {} replaced, "
 						+ "{} newly allocated native bytes", result.foldedGenerationCount(), result.foldedRowCount(),
 						result.rewrite().sharedShardCount(), result.rewrite().replacedShardCount(),
@@ -1748,13 +1794,43 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			}
 		}
 
+		private void rebuildSummaries(LmdbInMemoryAdjacencyIndex previous, LmdbInMemoryAdjacencyIndex updated,
+				LmdbAdjacencyOverlaySet prefix) {
+			if (previous.summaries() == null) {
+				return;
+			}
+			updated.beginSummaries(account);
+			var summaries = updated.summaries();
+			if (summaries == null) {
+				return;
+			}
+			// Confirmation follows the physical commit and wakes the applier before dataRevision advances.
+			// Check the confirmed head on both sides of dictionary admission. A lagging prefix can only
+			// retain identity-proven pages because its dictionary IDs could already have been recycled.
+			try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS, LmdbLexicalAccumulator.WORKER_BYTES + 1024);
+					var snapshot = scratch == null || valueStore == null
+							|| log.headRevision() != updated.baseRevision()
+									? null
+									: valueStore.tryLexicalBuildSnapshot();
+					var worker = snapshot == null || log.headRevision() != updated.baseRevision()
+							? null
+							: snapshot.openWorker(Thread.currentThread()::isInterrupted)) {
+				summaries.fold(updated, previous, previous.summaries(), prefix, worker);
+			} catch (IOException failure) {
+				throw new UncheckedIOException(failure);
+			}
+			logger.debug("Folded adjacency summaries shared={} copied={} rebuilt={} missing={} retainedBytes={}",
+					summaries.sharedPages, summaries.copiedPages, summaries.rebuiltPages, summaries.missingPages,
+					summaries.bytes);
+		}
+
 		/** The overlay set without its first {@code count} generations, or null when nothing remains. */
 		@Override
 		public LmdbAdjacencyOverlaySet removePrefix(LmdbAdjacencyOverlaySet overlays, int count) {
-			LmdbAdjacencyDeltaGeneration[] current = overlays.generationsSnapshot();
-			if (count >= current.length) {
+			if (count >= overlays.generationCount()) {
 				return null;
 			}
+			LmdbAdjacencyDeltaGeneration[] current = overlays.generationsSnapshot();
 			LmdbAdjacencyDeltaGeneration[] suffix = Arrays.copyOfRange(current, count, current.length);
 			for (LmdbAdjacencyDeltaGeneration generation : suffix) {
 				generation.retain();
@@ -1867,6 +1943,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		public void afterPublish(LmdbAdjacencyOverlaySet previous, LmdbAdjacencyOverlaySet next,
 				Transition transition) {
 			toGenerationTransition(transition).deactivateRemovals(previous);
+			if (transition.addedCount() == 1 && transition.removedCount() == 0) {
+				long now = System.nanoTime();
+				appendIntervalNanos = lastAppendNanos == 0 ? 0 : now - lastAppendNanos;
+				lastAppendNanos = now;
+			}
 		}
 
 		@Override
@@ -2036,7 +2117,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					return null;
 				}
 				return new OldRun(generation.catalog(), overlayContexts,
-						generation.handleAt(overlaySearch.rowIndex()));
+						generation.handleAt(overlaySearch.rowIndex()),
+						generation.distinctNeighborCountAt(overlaySearch.rowIndex()));
 			}
 			long handle = base.findRun(rawKey, plane, rawPredicateId, baseSearch);
 			if (handle == LmdbInMemoryAdjacencyIndex.NOT_FOUND
@@ -3180,18 +3262,15 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	private static boolean rootScanEnabled() {
-		String configured = System.getProperty(ROOT_SCAN_PROPERTY, "true");
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().adjacencyRootScanEnabled();
 	}
 
 	private static boolean boundProbeEnabled() {
-		String configured = System.getProperty(BOUND_PROBE_PROPERTY, "true");
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().adjacencyBoundProbeEnabled();
 	}
 
 	private static boolean scanAggregatesEnabled() {
-		String configured = System.getProperty(SCAN_AGGREGATES_PROPERTY, "true");
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().adjacencyScanAggregatesEnabled();
 	}
 
 	private int nodePredicateDirection(LmdbAdjacencyReadView view, long subject, long object, boolean explicit) {
@@ -3287,7 +3366,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	 */
 	boolean nodePredicateServingEnabled() {
 		return !nodePredicateInconsistent.get()
-				&& Boolean.parseBoolean(System.getProperty(NODE_PREDICATE_SERVE_PROPERTY, "true"));
+				&& LmdbRuntimeProperties.active().adjacencyNodePredicateProjectionServeEnabled();
 	}
 
 	/** The plane set a base built by this store may hold, resolved once at construction. */
@@ -3297,16 +3376,14 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	static boolean plannerStatsEnabled() {
-		String configured = System.getProperty(PLANNER_STATS_PROPERTY, "true");
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().adjacencyPlannerStatsEnabled();
 	}
 
 	boolean writeTransactionBlocksAdjacency() {
 		if (!storeTxnStarted.get()) {
 			return false;
 		}
-		String configured = System.getProperty(CLEAN_TXN_READS_PROPERTY);
-		boolean cleanTransactionReadsEnabled = configured == null || Boolean.parseBoolean(configured);
+		boolean cleanTransactionReadsEnabled = LmdbRuntimeProperties.active().adjacencyCleanTxnReadsEnabled();
 		return !cleanTransactionReadsEnabled || storeTxnDirty.get();
 	}
 
@@ -3475,7 +3552,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					.sharedPartitionLookupIfPresent(basePredicateOrdinal, plane);
 			if (shared != null && shared.neighborsDecoded()) {
 				return new LmdbDecodedNativeAdjacency(csf, shared, base.keyDomain(basePredicateOrdinal, plane),
-						csf.quadCount(basePredicateOrdinal, plane));
+						csf.quadCount(basePredicateOrdinal, plane), valueStore == null ? null : valueStore.getFormat());
 			}
 		}
 		return bindRetainedAdjacency(view, predicate, basePredicateOrdinal, bySubject, explicit);
@@ -3529,18 +3606,32 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	/**
 	 * Binds the exact set intersection required by structural IR independently of the optional general-purpose synopsis
-	 * feature. The view still obeys the synopsis memory budget and declines for changed or incomplete domains; unlike
+	 * feature. The view still obeys the synopsis memory budget and declines for costly or incomplete repairs. Unlike
 	 * {@link #nodeDomainSynopsis(LmdbAdjacencyReadView, boolean, boolean)}, merely disabling unrelated synopsis
 	 * consumers must not disable a first-class IR operator whose alternative is statement enumeration.
 	 */
 	NativeLmdbQuerySource.NodeDomainIntersection nodeDomainIntersection(LmdbAdjacencyReadView view,
 			boolean leftBySubject, boolean rightBySubject, boolean explicit) {
-		if (!completeDomainServes(view) || hasApplicableRows(view, plane(leftBySubject, explicit))
-				|| hasApplicableRows(view, plane(rightBySubject, explicit))) {
+		if (!completeDomainServes(view)) {
 			return null;
 		}
-		// Keep partitioned IR enumeration on its existing representations. Overlay scalar EXISTS counts repair the
-		// base intersection through NodeDomainSynopsis.intersectionCardinality without materializing an intersection.
+		int leftPlane = plane(leftBySubject, explicit);
+		int rightPlane = plane(rightBySubject, explicit);
+		if (hasApplicableRows(view, leftPlane) || hasApplicableRows(view, rightPlane)) {
+			// Membership is sufficient. A cold structural query need not build root multiplicities.
+			var leftBase = view.base().nodeDomainPresence(leftPlane, account);
+			if (leftBase == null) {
+				return null;
+			}
+			var rightBase = leftPlane == rightPlane ? leftBase : view.base().nodeDomainPresence(rightPlane, account);
+			try {
+				return LmdbOverlayNodeDomain.intersection(view, leftPlane, rightPlane, leftBase, rightBase,
+						nodePredicateServingEnabled());
+			} catch (LmdbNodePredicateInconsistencyException failure) {
+				onNodePredicateInconsistency(failure.getMessage());
+				throw failure;
+			}
+		}
 		LmdbInMemoryAdjacencyIndex base = view.base();
 		LmdbNodeDomainSynopsis left = base.nodeDomainSynopsis(plane(leftBySubject, explicit), account);
 		if (leftBySubject == rightBySubject) {
@@ -3718,7 +3809,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			KERNEL_VIEWS_SERVED.incrementAndGet();
 		}
 		observeWildcardPredicate(observer, true, "WILDCARD_ADJACENCY_VIEW", bySubject);
-		return new LmdbDirectWildcardAdjacency(view, plane(bySubject, explicit), this::scheduleAdaptiveAcceleration);
+		return new LmdbDirectWildcardAdjacency(view, plane(bySubject, explicit), this::scheduleAdaptiveAcceleration,
+				valueStore == null ? null : valueStore.getFormat());
 	}
 
 	private void observeWildcardPredicate(AdjacencyAccessObserver observer, boolean used, String reason,
@@ -3917,7 +4009,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			sources[i + 1] = overlays.generation(i).catalog();
 		}
 		return new LmdbDirectNativeAdjacency(view, predicate, basePredicateOrdinal, plane(bySubject, explicit),
-				sources, state.contextCatalog(), this::scheduleAdaptiveAcceleration);
+				sources, state.contextCatalog(), this::scheduleAdaptiveAcceleration,
+				valueStore == null ? null : valueStore.getFormat());
 	}
 
 	private long completeBasePredicateOrdinal(LmdbAdjacencyReadView view, long predicate) {
@@ -4050,14 +4143,64 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (varyingField != TripleIndex.OBJ_IDX || predicate <= 0 || object > 0 || !offersUniversalCandidate(view)) {
 			return null;
 		}
+		// The complete incoming plane enumerates every distinct object, including the objects of subjects
+		// outside a fixed subject/context restriction. Proving the superset is sufficient. Bound this
+		// planning-time walk and never materialize an overlay key domain to obtain the proof.
+		String indexName = tripleStore.getIndexName(subject, predicate, object, context);
+		try (var incoming = bindCompleteAdjacency(view, predicate, false, explicit)) {
+			if (incoming != null && incoming.hasPageDirectory() && incoming.keysImplyNonEmptyRuns()) {
+				OrderedIntegerDomain domain = orderedIntegerPageDomain(indexName, incoming);
+				if (domain != null) {
+					return domain;
+				}
+				long count = incoming.keyCount();
+				if (count > 0 && count <= 4096) {
+					long minimum = Long.MAX_VALUE;
+					long maximum = Long.MIN_VALUE;
+					for (long ordinal = 0; ordinal < count; ordinal++) {
+						long id = incoming.keyAt(ordinal);
+						if (!ValueIds.isOrderedInteger(id)) {
+							return null;
+						}
+						long value = ValueIds.orderedIntegerValue(id);
+						minimum = Math.min(minimum, value);
+						maximum = Math.max(maximum, value);
+					}
+					return new OrderedIntegerDomain(indexName, minimum, maximum);
+				}
+			}
+		}
 		LmdbDirectNativeAdjacency adjacency = bindCompleteAdjacency(view, predicate, true, explicit);
 		if (adjacency == null) {
 			return null;
 		}
 		try {
-			return adjacency.orderedIntegerDomain(tripleStore.getIndexName(subject, predicate, object, context));
+			return adjacency.orderedIntegerDomain(indexName);
 		} finally {
 			adjacency.close();
+		}
+	}
+
+	private static OrderedIntegerDomain orderedIntegerPageDomain(String indexName, LmdbDirectNativeAdjacency incoming) {
+		long pageCount = incoming.pageCount();
+		if (pageCount <= 0 || pageCount > 4096) {
+			return null;
+		}
+		try (var pages = incoming.openPageCursor()) {
+			if (pages == null) {
+				return null;
+			}
+			long minimum = Long.MAX_VALUE;
+			long maximum = Long.MIN_VALUE;
+			long seen = 0;
+			while (pages.advance()) {
+				if (++seen > pageCount || pages.headerValueType(TermKindColumn.ROW) != ValueIds.T_ORD_INTEGER) {
+					return null;
+				}
+				minimum = Math.min(minimum, ValueIds.orderedIntegerValue(pages.headerMinimumValueId()));
+				maximum = Math.max(maximum, ValueIds.orderedIntegerValue(pages.headerMaximumValueId()));
+			}
+			return seen == pageCount ? new OrderedIntegerDomain(indexName, minimum, maximum) : null;
 		}
 	}
 
@@ -4112,18 +4255,24 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return new NativeLmdbQuerySource.AccessStatistics(OptionalLong.of(rows),
 				validDomain ? OptionalLong.of(keys) : OptionalLong.empty(),
 				validDomain && keys > 0L ? OptionalDouble.of((double) rows / keys) : OptionalDouble.empty(),
-				OptionalDouble.empty(), NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT);
+				OptionalDouble.empty(), NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT,
+				validDomain && plannerStatsEnabled() ? statistics.estimatedEdgeFanout(predicate, plane, rows)
+						: OptionalDouble.empty());
 	}
 
 	Optional<NativeLmdbQuerySource.DegreeSynopsis> planningDegreeSynopsis(LmdbAdjacencyReadView view,
 			long predicate, boolean bySubject, boolean explicit, NativeLmdbQuerySource.SnapshotScope scope) {
-		if (scope == null || predicateStatistics(view, predicate) == null) {
+		var statistics = predicateStatistics(view, predicate);
+		if (scope == null || statistics == null) {
 			return Optional.empty();
 		}
 		int plane = plane(bySubject, explicit);
-		// An overlay can move degree between keys without changing either marginal.
-		return hasApplicableRows(view, plane, predicate) ? Optional.empty()
-				: view.state().base().degreeSynopsis(predicate, plane, scope);
+		var base = view.state().base().degreeSynopsis(predicate, plane, scope);
+		if (base.isEmpty() || !hasApplicableRows(view, plane, predicate)) {
+			return base;
+		}
+		return LmdbAdjacencyDegreeSynopsis.repair(base.get(), view.state().overlays(), predicate, plane,
+				statistics.keyCount(predicate, plane), statistics.quadCount(predicate, plane), account);
 	}
 
 	boolean offersCompleteProbe(LmdbAdjacencyReadView view, long predicate, boolean pinnedSnapshot) {
@@ -4136,52 +4285,32 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	 * {@code view} is an exact, fully covering snapshot and the planner statistics are on; else empty.
 	 */
 	OptionalDouble meanNodeDegree(LmdbAdjacencyReadView view, boolean bySubject, boolean explicit) {
-		double[] profile = nodeProfile(view, bySubject, explicit);
-		return profile == null ? OptionalDouble.empty() : OptionalDouble.of(profile[0] / profile[2]);
+		NodeProfile profile = nodeProfile(view, bySubject, explicit);
+		return profile == null ? OptionalDouble.empty() : OptionalDouble.of(profile.meanDegree());
 	}
 
 	/** The mean distinct predicates one node carries on one side of the planes, under the same conditions. */
 	OptionalDouble meanNodePredicates(LmdbAdjacencyReadView view, boolean bySubject, boolean explicit) {
-		double[] profile = nodeProfile(view, bySubject, explicit);
-		return profile == null ? OptionalDouble.empty() : OptionalDouble.of(profile[1] / profile[2]);
+		NodeProfile profile = nodeProfile(view, bySubject, explicit);
+		return profile == null ? OptionalDouble.empty() : OptionalDouble.of(profile.meanPredicates());
 	}
 
 	/**
-	 * The quads, the (node, predicate) pairs and the estimated nodes of one plane side, or null when unavailable. The
-	 * plane statistics count keys per predicate, so a node under several predicates is one key in each plane and the
-	 * node count is only bounded: by the largest plane's key count from below and by the key counts' sum from above.
-	 * Their geometric mean stands in for it (measured 2026-11-03 on the three-tier FOAF fixtures at 600 and 5000
-	 * people: subjects 5028 and 40828 in truth, estimated 4578 and 36814; objects 10280 and 77480, estimated 4661 and
-	 * 36066). An empty side reports one node and no statements.
+	 * The average degree and predicate count of one plane side, or null when unavailable. The plane statistics count
+	 * keys per predicate, so a node under several predicates is one key in each plane and the node count is only
+	 * bounded: by the largest plane's key count from below and by the key counts' sum from above. Their geometric mean
+	 * stands in for it (measured 2026-11-03 on the three-tier FOAF fixtures at 600 and 5000 people: subjects 5028 and
+	 * 40828 in truth, estimated 4578 and 36814; objects 10280 and 77480, estimated 4661 and 36066). An empty side
+	 * reports one node and no statements.
 	 */
-	private double[] nodeProfile(LmdbAdjacencyReadView view, boolean bySubject, boolean explicit) {
+	private NodeProfile nodeProfile(LmdbAdjacencyReadView view, boolean bySubject, boolean explicit) {
 		if (!plannerStatsEnabled() || view == null || !view.servesSnapshot() || closed
 				|| options.mode() != DirectAdjacencyMode.PREFER || writeTransactionBlocksAdjacency()
 				|| view.snapshotRevision() != view.state().appliedRevision()
 				|| !view.state().base().coverage().isFull()) {
 			return null;
 		}
-		LmdbAdjacencyPlaneStatistics statistics = view.state().planeStatistics();
-		LmdbAdjacencyPlaneStatistics.PredicateDomain domain = statistics.predicateDomain();
-		int plane = plane(bySubject, explicit);
-		double quads = 0D;
-		double pairs = 0D;
-		double largest = 0D;
-		for (int ordinal = 0; ordinal < domain.size(); ordinal++) {
-			long predicate = domain.predicateAt(ordinal);
-			long keys = statistics.keyCount(predicate, plane);
-			quads += statistics.quadCount(predicate, plane);
-			pairs += keys;
-			largest = Math.max(largest, keys);
-		}
-		if (quads <= 0D) {
-			return new double[] { 0D, 0D, 1D };
-		}
-		if (pairs <= 0D) {
-			// counter drift (quads with no keys) declines like every other stats seam
-			return null;
-		}
-		return new double[] { quads, pairs, Math.sqrt(pairs * largest) };
+		return view.state().planeStatistics().predicateDomain().nodeProfile(plane(bySubject, explicit));
 	}
 
 	/** The predicate plane catalog's size when {@code view} is an exact, fully covering snapshot; else empty. */
@@ -4394,10 +4523,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	/** Common pages count from headers, mixed pages in place, and overlays from exact raw-coordinate row spans. */
 	private static long countContextPlane(LmdbDirectNativeAdjacency adjacency, long context, boolean existenceOnly,
 			Runnable cancellationPoll) {
-		try (LmdbDirectNativeAdjacency.DirectPageCursor pages = adjacency.openPageCursor()) {
+		try (LmdbDirectNativeAdjacency.DirectPageCursor pages = adjacency.openPageCursor(cancellationPoll)) {
 			if (pages != null) {
 				long count = 0L;
-				while (pages.advance()) {
+				while (pages.tryAdvanceCommonContextShard() || pages.advance()) {
 					if (cancellationPoll != null) {
 						cancellationPoll.run();
 					}

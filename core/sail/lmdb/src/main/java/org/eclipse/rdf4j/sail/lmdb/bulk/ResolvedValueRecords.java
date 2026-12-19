@@ -122,11 +122,7 @@ final class ResolvedValueRecords {
 				}
 				long owner = sequence[0]++;
 				maximumKeyBytes[0] = Math.max(maximumKeyBytes[0], entry.key().length);
-				descriptors.writeLong(owner);
-				descriptors.writeLong(entry.id());
-				descriptors.writeInt(entry.roles());
-				descriptors.writeInt(entry.key().length);
-				descriptors.write(entry.key());
+				writeDescriptor(descriptors, owner, entry);
 				if (CanonicalTermCodec.isNamespace(entry.key())) {
 					return;
 				}
@@ -197,18 +193,39 @@ final class ResolvedValueRecords {
 		BulkCodec descriptorCodec = compression.codecFor(BulkArtifact.RESOLVED_VALUES);
 
 		long[] records = { 0L };
-		// A dictionary cursor remains open while bucket frames are flushed. Keep one output open at a time so both
-		// handles and their codec state fit the same admitted scan envelope, even at low configured file limits.
-		int outputLimit = 1;
-		try (DependencyBucketWriter buckets = new DependencyBucketWriter(compression, bucketDirectory,
-				dictionary.partitionCount(), outputLimit, memoryBudgetBytes, scheduler,
-				PartitionValueDictionary.ENTRY_READER_BUFFER_BYTES)) {
+		int[] maximumKeyBytes = { 0 };
+		MessageDigest descriptorDigest = BulkArtifactIntegrity.newDigest();
+		long readerBytes = PartitionValueDictionary.ENTRY_READER_BUFFER_BYTES;
+		long bucketBytes = readerBytes + BulkLz4.mergeOutputMemoryBytes(bucketCodec);
+		long descriptorBytes = BulkLz4.mergeOutputMemoryBytes(descriptorCodec);
+		long bufferBytes = BoundedBucketOutputLimiter.maxBufferedBytes(memoryBudgetBytes);
+		long bufferBudget = bucketBytes + bufferBytes <= memoryBudgetBytes ? memoryBudgetBytes : 0L;
+		if (bufferBudget > 0L) {
+			bucketBytes += bufferBytes;
+		}
+		// Admit the reader and both outputs atomically. Never wait for a third handle while holding the first two.
+		long combinedBytes = bucketBytes + descriptorBytes;
+		BulkTaskScheduler.ResourceLease combined = maxOpenFiles >= 3
+				&& dictionary.largestEntryFits(memoryBudgetBytes - combinedBytes)
+						? scheduler.tryReserve(combinedBytes, 3)
+						: null;
+		try (BulkTaskScheduler.ResourceLease lease = combined != null ? combined
+				: scheduler.reserveBlocking(bucketBytes, 2, true);
+				BulkTaskScheduler.FileDescriptorScope scope = scheduler.bindResourceLease(lease);
+				DataOutputStream descriptors = combined == null ? null
+						: BulkLz4.output(descriptorPath, descriptorCodec, scheduler, descriptorDigest);
+				DependencyBucketWriter buckets = new DependencyBucketWriter(compression, bucketDirectory,
+						dictionary.partitionCount(), 1, bufferBudget, scheduler)) {
 			dictionary.forEachEntry(entry -> {
 				checkCancelled(cancellationSignal);
 				if (ValueIds.isInlined(entry.id())) {
 					return;
 				}
 				long owner = records[0]++;
+				if (descriptors != null) {
+					maximumKeyBytes[0] = Math.max(maximumKeyBytes[0], entry.key().length);
+					writeDescriptor(descriptors, owner, entry);
+				}
 				if (CanonicalTermCodec.isNamespace(entry.key())) {
 					return;
 				}
@@ -228,36 +245,30 @@ final class ResolvedValueRecords {
 					// Blank nodes carry no dependent IDs.
 				}
 				}
-			}, scheduler, buckets.resourceLease());
-			buckets.closeOutputs();
+			}, scheduler, lease);
 		}
-
-		long[] describedRecords = { 0L };
-		int[] maximumKeyBytes = { 0 };
-		long descriptorScanMemory = Math.addExact(PartitionValueDictionary.ENTRY_READER_BUFFER_BYTES,
-				BulkLz4.mergeOutputMemoryBytes(descriptorCodec));
-		MessageDigest descriptorDigest = BulkArtifactIntegrity.newDigest();
-		try (BulkTaskScheduler.ResourceScope descriptorEnvelope = scheduler.reserveStreamEnvelope(
-				descriptorScanMemory, 2);
-				DataOutputStream descriptors = BulkLz4.output(descriptorPath, descriptorCodec, scheduler,
-						descriptorDigest)) {
-			dictionary.forEachEntry(entry -> {
-				checkCancelled(cancellationSignal);
-				if (ValueIds.isInlined(entry.id())) {
-					return;
-				}
-				long owner = describedRecords[0]++;
-				maximumKeyBytes[0] = Math.max(maximumKeyBytes[0], entry.key().length);
-				descriptors.writeLong(owner);
-				descriptors.writeLong(entry.id());
-				descriptors.writeInt(entry.roles());
-				descriptors.writeInt(entry.key().length);
-				descriptors.write(entry.key());
-			}, scheduler, descriptorEnvelope.ownedLease());
+		if (records[0] != dictionary.persistedValues()) {
+			throw new IOException("Assigned-value count mismatch: expected " + dictionary.persistedValues()
+					+ " but found " + records[0]);
 		}
-		if (describedRecords[0] != records[0]) {
-			throw new IOException("Assigned-value descriptor count changed between dictionary passes: expected "
-					+ records[0] + " but wrote " + describedRecords[0]);
+		if (combined == null) {
+			long[] describedRecords = { 0L };
+			try (BulkTaskScheduler.ResourceScope descriptorEnvelope = scheduler.reserveStreamEnvelope(
+					readerBytes + descriptorBytes, 2);
+					DataOutputStream descriptors = BulkLz4.output(descriptorPath, descriptorCodec, scheduler,
+							descriptorDigest)) {
+				dictionary.forEachEntry(entry -> {
+					checkCancelled(cancellationSignal);
+					if (!ValueIds.isInlined(entry.id())) {
+						maximumKeyBytes[0] = Math.max(maximumKeyBytes[0], entry.key().length);
+						writeDescriptor(descriptors, describedRecords[0]++, entry);
+					}
+				}, scheduler, descriptorEnvelope.ownedLease());
+			}
+			if (describedRecords[0] != records[0]) {
+				throw new IOException("Assigned-value descriptor count changed between dictionary passes: expected "
+						+ records[0] + " but wrote " + describedRecords[0]);
+			}
 		}
 
 		long[] dependencyCount = { 0L };
@@ -293,12 +304,13 @@ final class ResolvedValueRecords {
 		}
 	}
 
-	private static int bucketOutputLimit(int maxOpenFiles, long memoryBudgetBytes, BulkCodec codec) {
-		long outputMemory = BulkLz4.mergeOutputMemoryBytes(codec);
-		long bufferMemory = Math.min(8L * 1024 * 1024, memoryBudgetBytes / 16L);
-		long outputBudget = Math.max(outputMemory, memoryBudgetBytes - bufferMemory);
-		long byMemory = Math.max(1L, outputBudget / outputMemory);
-		return (int) Math.max(1L, Math.min(Math.max(1, maxOpenFiles), byMemory));
+	private static void writeDescriptor(DataOutputStream descriptors, long owner, PartitionValueDictionary.Entry entry)
+			throws IOException {
+		descriptors.writeLong(owner);
+		descriptors.writeLong(entry.id());
+		descriptors.writeInt(entry.roles());
+		descriptors.writeInt(entry.key().length);
+		descriptors.write(entry.key());
 	}
 
 	private record DependencyRecord(long owner, int component, long routeHash, byte[] key) {
@@ -469,6 +481,7 @@ final class ResolvedValueRecords {
 		private static final int PARTITION_FILE_DESCRIPTORS = 2;
 
 		private final PartitionValueDictionary dictionary;
+		private final PartitionValueDictionary.Admission admission;
 		private final Path bucketDirectory;
 		private final Path runDirectory;
 		private final BulkCodec inputCodec;
@@ -494,6 +507,7 @@ final class ResolvedValueRecords {
 				LmdbStoreFormat config, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
 				PartitionConcurrencyController controller) {
 			this.dictionary = dictionary;
+			this.admission = dictionary.new Admission();
 			this.bucketDirectory = bucketDirectory;
 			this.runDirectory = runDirectory;
 			this.inputCodec = inputCodec;
@@ -540,6 +554,10 @@ final class ResolvedValueRecords {
 						nextPartition++;
 						continue;
 					}
+					if (!admission.canOpen(partition)) {
+						updateActivePartitionCount();
+						return BulkTaskScheduler.AdaptiveWorkPoll.waitForWork();
+					}
 					DependencyPartition opened = openPartition(partition);
 					if (opened == null) {
 						updateActivePartitionCount();
@@ -551,6 +569,7 @@ final class ResolvedValueRecords {
 						nextPartition++;
 					}
 					partitions.put(partition, opened);
+					admission.opened(opened.reader);
 					continue;
 				}
 
@@ -719,6 +738,7 @@ final class ResolvedValueRecords {
 
 		private void finishPartition(DependencyPartition partition) throws IOException {
 			partitions.remove(partition.partition);
+			admission.released(partition.reader);
 			try {
 				long bytes = partition.finishOutput();
 				if (partition.rows > 0L) {
@@ -735,6 +755,7 @@ final class ResolvedValueRecords {
 
 		private void deferPartition(DependencyPartition partition) throws IOException {
 			partitions.remove(partition.partition);
+			admission.released(partition.reader);
 			try {
 				partition.close();
 			} finally {
@@ -1031,7 +1052,8 @@ final class ResolvedValueRecords {
 					}
 					byte[] key = new byte[keyLength];
 					descriptorInput.readFully(key);
-					int dependencyCount = dependencyCount(key);
+					Value value = CanonicalTermCodec.isNamespace(key) ? null : CanonicalTermCodec.decode(key);
+					int dependencyCount = dependencyCount(value);
 					long[] dependencyIds = new long[dependencyCount];
 					for (int component = 0; component < dependencyCount; component++) {
 						long dependencyOwner = dependencyInput.readLong();
@@ -1045,7 +1067,7 @@ final class ResolvedValueRecords {
 						dependencyIds[component] = dependencyId;
 						seenDependencies++;
 					}
-					consumer.accept(sequence, id, roles, key, dependencyIds);
+					consumer.accept(sequence, id, roles, key, value, dependencyIds);
 					seen++;
 				} catch (EOFException e) {
 					throw new IOException("Truncated assigned-value record at sequence " + sequence, e);
@@ -1096,15 +1118,12 @@ final class ResolvedValueRecords {
 		return maximumKeyBytes;
 	}
 
-	private static int dependencyCount(byte[] key) {
-		if (CanonicalTermCodec.isNamespace(key)) {
-			return 0;
-		}
-		return switch (CanonicalTermCodec.decode(key)) {
+	private static int dependencyCount(Value value) {
+		return switch (value) {
 		case IRI ignoredIri -> 1;
 		case Literal ignoredLiteral -> 1;
 		case TripleTerm ignored -> 3;
-		default -> 0;
+		case null, default -> 0;
 		};
 	}
 
@@ -1158,70 +1177,19 @@ final class ResolvedValueRecords {
 
 		private final BulkCompression compression;
 		private final BulkTaskScheduler scheduler;
-		private final BulkTaskScheduler.ResourceLease bufferLease;
-		private final BulkTaskScheduler.FileDescriptorScope bufferScope;
 
 		private DependencyBucketWriter(BulkCompression compression, Path directory, int partitionCount,
-				int maxOpenFiles) throws IOException {
+				int maxOpenFiles) {
 			this(compression, directory, partitionCount, maxOpenFiles, 0L, null);
 		}
 
 		private DependencyBucketWriter(BulkCompression compression, Path directory, int partitionCount,
-				int maxOpenOutputs, long memoryBudgetBytes, BulkTaskScheduler scheduler) throws IOException {
-			this(compression, directory, partitionCount, maxOpenOutputs, memoryBudgetBytes, scheduler, 0L);
-		}
-
-		private DependencyBucketWriter(BulkCompression compression, Path directory, int partitionCount,
-				int maxOpenOutputs, long memoryBudgetBytes, BulkTaskScheduler scheduler, long readerMemoryBytes)
-				throws IOException {
+				int maxOpenOutputs, long memoryBudgetBytes, BulkTaskScheduler scheduler) {
 			this.compression = compression;
 			this.directory = directory;
 			this.partitionCount = partitionCount;
 			this.scheduler = scheduler;
-			BulkTaskScheduler.ResourceLease lease = null;
-			BulkTaskScheduler.FileDescriptorScope scope = null;
-			long bufferBytes = scheduler == null ? 0L : BoundedBucketOutputLimiter.maxBufferedBytes(memoryBudgetBytes);
-			long outputMemoryBytes = BulkLz4.mergeOutputMemoryBytes(
-					compression.codecFor(BulkArtifact.VALUE_COMPONENT_BUCKETS));
-			long stagedBufferBytes = bufferBytes > 0L && readerMemoryBytes <= memoryBudgetBytes - bufferBytes
-					&& outputMemoryBytes <= memoryBudgetBytes - bufferBytes - readerMemoryBytes
-							? bufferBytes
-							: 0L;
-			long limiterBudget = scheduler == null || stagedBufferBytes > 0L ? memoryBudgetBytes : 0L;
-			try {
-				if (readerMemoryBytes > 0L) {
-					long envelope = Math.addExact(Math.addExact(readerMemoryBytes, stagedBufferBytes),
-							outputMemoryBytes);
-					lease = scheduler.reserveBlocking(envelope, 2, true);
-					scope = scheduler.bindResourceLease(lease);
-				} else if (stagedBufferBytes > 0L) {
-					long envelope = Math.addExact(stagedBufferBytes, outputMemoryBytes);
-					lease = scheduler.reserveBlocking(envelope, 1);
-					scope = scheduler.bindResourceLease(lease);
-				}
-				outputs = new BoundedBucketOutputLimiter(maxOpenOutputs, limiterBudget);
-			} catch (IOException | RuntimeException | Error failure) {
-				if (scope != null) {
-					try {
-						scope.close();
-					} catch (RuntimeException closeFailure) {
-						failure.addSuppressed(closeFailure);
-					}
-				}
-				if (lease != null) {
-					lease.close();
-				}
-				throw failure;
-			}
-			bufferLease = lease;
-			bufferScope = scope;
-		}
-
-		private BulkTaskScheduler.ResourceLease resourceLease() {
-			if (bufferLease == null) {
-				throw new IllegalStateException("dictionary scan has no admitted resource lease");
-			}
-			return bufferLease;
+			outputs = new BoundedBucketOutputLimiter(maxOpenOutputs, memoryBudgetBytes);
 		}
 
 		private void write(long owner, int component, byte[] key, ExternalLongTupleSorter sorter,
@@ -1249,41 +1217,7 @@ final class ResolvedValueRecords {
 		private void closeOutputs() throws IOException {
 			if (!closed) {
 				closed = true;
-				IOException failure = null;
-				try {
-					outputs.close();
-				} catch (IOException closeFailure) {
-					failure = closeFailure;
-				}
-				try {
-					if (bufferScope != null) {
-						bufferScope.close();
-					}
-				} catch (RuntimeException closeFailure) {
-					IOException wrapped = new IOException("Could not release dependency bucket buffer scope",
-							closeFailure);
-					if (failure == null) {
-						failure = wrapped;
-					} else {
-						failure.addSuppressed(wrapped);
-					}
-				}
-				try {
-					if (bufferLease != null) {
-						bufferLease.close();
-					}
-				} catch (RuntimeException closeFailure) {
-					IOException wrapped = new IOException("Could not release dependency bucket buffer lease",
-							closeFailure);
-					if (failure == null) {
-						failure = wrapped;
-					} else {
-						failure.addSuppressed(wrapped);
-					}
-				}
-				if (failure != null) {
-					throw failure;
-				}
+				outputs.close();
 			}
 		}
 
@@ -1334,7 +1268,9 @@ final class ResolvedValueRecords {
 
 	@FunctionalInterface
 	interface ResolvedValueConsumer {
-		void accept(long sequence, long id, int roles, byte[] canonicalKey, long[] dependencyIds) throws IOException;
+		/** The decoded value is null only for namespace keys, which are not RDF terms. */
+		void accept(long sequence, long id, int roles, byte[] canonicalKey, Value value, long[] dependencyIds)
+				throws IOException;
 	}
 
 	@FunctionalInterface

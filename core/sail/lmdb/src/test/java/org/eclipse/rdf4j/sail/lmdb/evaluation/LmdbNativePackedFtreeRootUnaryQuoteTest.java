@@ -83,10 +83,21 @@ class LmdbNativePackedFtreeRootUnaryQuoteTest {
 			var serial = LmdbNativePackedFtree.Planner.plan(join, row, outputs);
 			assertThat(serial).isNotNull();
 			assertThat(LmdbNativePackedFtreeQuote.rootCount(serial, row)).isEqualTo(1D);
-			var parallel = LmdbNativePackedFtree.Planner.planForMorsels(join, row, outputs, 4_000L);
+			var parallel = LmdbNativePackedFtree.Planner.planForMorsels(join, row, outputs, 4_000L, 0L);
 			assertThat(parallel).isNotNull();
 			assertThat(parallel.root.slot).isZero();
 			assertThat(LmdbNativePackedFtreeQuote.rootCount(parallel, row)).isEqualTo(30_000D);
+
+			long preferred = 1L << serial.root.slot;
+			long splittable = 1L << parallel.root.slot;
+			var pinned = LmdbNativePackedFtree.Planner.plan(join, row, outputs, 4_000L, preferred | splittable,
+					preferred);
+			assertThat(pinned.root.slot).isEqualTo(serial.root.slot);
+			var attached = LmdbNativePackedFtree.Planner.plan(join, row, outputs, 4_000L, preferred, splittable);
+			assertThat(attached.root.slot).isEqualTo(serial.root.slot);
+			var allowed = LmdbNativePackedFtree.Planner.plan(join, row, outputs, 4_000L, preferred | splittable, 0L);
+			assertThat(allowed.root.slot).isEqualTo(parallel.root.slot);
+			assertThat(LmdbNativePackedFtree.Planner.plan(join, row, outputs, 4_000L, 0L, preferred)).isNull();
 		} finally {
 			row.memoryScope.close();
 		}

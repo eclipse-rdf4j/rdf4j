@@ -13,11 +13,16 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
@@ -50,6 +55,30 @@ class LmdbNativeAccessFactsTest {
 
 	@TempDir
 	Path directory;
+
+	@Test
+	void automaticPredicateCountUsesPinnedSourceIfMetadataDeclines() throws IOException {
+		try (Fixture fixture = Fixture.open(directory.resolve("count-decline"), "spoc,posc", true)) {
+			var source = mock(NativeLmdbQuerySource.class, delegatesTo(fixture.source));
+			var count = mock(NativeLmdbQuerySource.PreparedPredicateCount.class);
+			doReturn(1D).when(count).workUnits();
+			doReturn(1D).when(count).workUnitsLow();
+			doReturn(1D).when(count).workUnitsHigh();
+			doReturn(OptionalLong.of(1L)).when(count).metadataLookups();
+			doReturn(OptionalLong.empty()).when(count).execute();
+			doReturn(count).when(source).prepareExactPredicateCount(fixture.predicateId);
+			var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+			layout.freeze(List.of("s", "o"));
+			try (var owner = new NativeGroupIteration(source, fixture.pattern(null), layout, new int[0],
+					new AggregateSpec[] { AggregateSpec.star("count") }, false, EmptyBindingSet.getInstance(),
+					null, null, false, null)) {
+				assertThat(owner.hasNext()).isTrue();
+				assertThat(owner.next().getValue("count").stringValue()).isEqualTo(Integer.toString(SUBJECTS));
+				assertThat(owner.hasNext()).isFalse();
+				verify(count).execute();
+			}
+		}
+	}
 
 	@Test
 	void wildcardCountWithResidualFilteringKeepsRowAlternatives() throws IOException {

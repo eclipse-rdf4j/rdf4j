@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
@@ -46,7 +47,7 @@ final class GeneralPathPlan implements SlotPlan {
 	static final String ENABLED_PROPERTY = "rdf4j.lmdb.generalPath.enabled";
 
 	static boolean enabled() {
-		return !"false".equalsIgnoreCase(System.getProperty(ENABLED_PROPERTY));
+		return LmdbRuntimeProperties.active().generalPathEnabled();
 	}
 
 	/** Test observability: opens served by this plan. */

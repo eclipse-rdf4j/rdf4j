@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.valueoverlay;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 
 /**
  * Compression hints for current ValueStoreRecordCodec bytes. Never normalizes labels, datatypes, language or direction.
@@ -41,9 +42,7 @@ public final class ValueStoreRecordLayout {
 		int lengthByte = 1 + varintLength(record[1]);
 		if ((record[lengthByte] & 0x3f) != 0 || (record[lengthByte] & 0xc0) != 0)
 			return RecordFamily.LANGUAGE;
-		if ((id & 1) != 0 || ((id >>> 1) & 63) != 5)
-			return RecordFamily.TEXT;
-		int tag = (int) (id >>> 7) & 63;
+		int tag = ValueIds.coreDatatypeTagOfCoreLiteral(id);
 		return switch (tag) {
 		case 14 -> RecordFamily.BOOLEAN;
 		case 15, 30, 31, 33, 34, 35, 36, 38, 39, 43, 44, 45, 46 -> RecordFamily.INTEGER;

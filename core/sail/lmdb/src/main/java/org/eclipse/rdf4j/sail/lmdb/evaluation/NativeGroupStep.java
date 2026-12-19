@@ -980,6 +980,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	 * been restored and the thread-local that carried the request is gone.
 	 */
 	final String forcedExecutionStrategy;
+	private LmdbNativeLexicalExtrema lexicalExtrema;
 	/** Runtime-only query scope supplied to worker-bound scalar compilers; never retained in the lowered plan. */
 	final QueryEvaluationContext evaluationContext;
 	Iterator<BindingSet> resultIterator;
@@ -1552,11 +1553,117 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		}
 	}
 
+	private void offerIndexedCount(RowState row, LmdbNativeAttemptMetrics metrics,
+			LmdbNativeCandidateOffers<List<BindingSet>> arbiter, LmdbNativeIndexedCount.PreparedCount preparedCount,
+			boolean soleCandidate)
+			throws IOException {
+		LmdbNativeWork indexedCountWork = indexedCount.estimateWork(row, preparedCount);
+		arbiter.offer(() -> {
+			LmdbNativeStrategyProposal<List<BindingSet>> proposal = estimatedProposal(() -> {
+				Long count = indexedCount.count(row, preparedCount);
+				if (count == null && soleCandidate) {
+					// A predicate plane can lose its exact proof between admission and execution.
+					// Count through the same pinned source when there is no competing plan to retry.
+					count = indexedCount.count(row);
+				}
+				if (count == null) {
+					return null;
+				}
+				AggState state = new AggState(aggregates, 16, aggContext, sequentialDistinctChannels);
+				Arrays.fill(state.counts, count);
+				if (row.runtimePlan != null) {
+					row.runtimePlan.activate(LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT, new SlotPlan[0]);
+				}
+				metrics.deferStrategy(explainTarget, LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT);
+				return List.of(toBindingSet(null, state, count > 0L));
+			}, LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT, indexedCountWork);
+			// A residual count can still beat row-at-a-time reduction by construction when both
+			// walk the same index. Other sources, wildcard kernels and parallel scans can do different work.
+			if (preparedCount == null && !indexedCount.hasCoveringPrefix(row)) {
+				proposal.withOptionalCostQuote(indexedCount.scanQuote(row));
+				if (indexedCount.sharesSerialScan()) {
+					proposal.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
+							LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+							LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED));
+				}
+				return proposal;
+			}
+			proposal = proposal.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
+					LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD_INTERPRETED,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED,
+					LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION));
+			proposal = proposal.withOptionalAggregatePhysicalPlan(indexedCount.physicalPlan(preparedCount));
+			NativeAggregatePhysicalPlan.ColdAnchor coldAnchor = indexedCount.coldAnchor(preparedCount);
+			return coldAnchor == null ? proposal : proposal.withColdAnchor(coldAnchor);
+		});
+	}
+
 	void offerCandidates(RowState row, LmdbNativeAttemptMetrics metrics, SlotPlan originalArg,
 			LmdbNativeCandidateOffers<List<BindingSet>> arbiter) throws IOException {
 		boolean singleAuthority = requiresSerialDispatch();
 		boolean replaySafe = !singleAuthority && SlotPlan.encounterOrderReplaySafe(arg);
 		boolean opaque = requiresOpaqueEncounterOrder();
+		var preparedCount = indexedCount == null ? null : indexedCount.prepare(row);
+		// Every admitted channel counts every row. A snapshot total or complete predicate-plane
+		// total needs only metadata. Index page walks, previews and forcing keep the full inventory.
+		if (preparedCount != null && preparedCount.sourceCount().metadataLookups().orElse(-1L) >= 0
+				&& replaySafe && !opaque && forcedExecutionStrategy == null && !LmdbNativeStrategyPreview.active()
+				&& havingCondition == null) {
+			offerIndexedCount(row, metrics, arbiter, preparedCount, true);
+			return;
+		}
+		if (replaySafe && forcedExecutionStrategy == null && !LmdbNativeStrategyPreview.active()
+				&& groupSlots.length == 0 && havingCondition == null && arg instanceof MultiJoinPlan multi
+				&& multi.children.length >= 8 && LmdbNativePackedFtree.enabled()) {
+			var plan = LmdbNativeStructuralPlan.tryCreate(arg, groupSlots, aggregates, row);
+			var count = plan == null ? LmdbNativeWeightedTree.tryCreate(arg, groupSlots, aggregates, row)
+					: LmdbNativeStructuralCount.prepare(plan, row.source);
+			if (count != null && count.provesEmpty(row)) {
+				String tag = LmdbNativeStructuralCount.SERIAL;
+				arbiter.offer(tag, () -> estimatedProposal(() -> structuralResult(BigInteger.ZERO, row, metrics, tag),
+						tag, LmdbNativeWork.ZERO));
+				return;
+			}
+		}
+		lexicalExtrema = null;
+		if (replaySafe && !opaque && forcedExecutionStrategy == null && !LmdbNativeStrategyPreview.active()
+				&& groupSlots.length == 0 && havingCondition == null) {
+			var total = arg instanceof FilterPlan filter ? LmdbNativeLexicalPageBounds.count(filter, aggregates, row)
+					: arg instanceof ExtensionPlan extension
+							? LmdbNativeLexicalPageBounds.lengthSum(extension, aggregates, row)
+							: null;
+			if (total != null) {
+				String tag = arg instanceof FilterPlan ? LmdbNativeStructuralCount.SERIAL : "adjacencyLexicalLength";
+				arbiter.offer(tag, () -> estimatedProposal(() -> structuralResult(total, row, metrics, tag), tag,
+						LmdbNativeWork.ZERO));
+				return;
+			}
+		}
+		if (replaySafe && !opaque && forcedExecutionStrategy == null && !LmdbNativeStrategyPreview.active()
+				&& groupSlots.length == 0 && havingCondition == null
+				&& (arg instanceof PatternPlan || arg instanceof ExtensionPlan)) {
+			var extrema = LmdbNativeLexicalExtrema.prepare(arg, aggregates, row);
+			if (extrema != null) {
+				long[] winners = extrema.lookup();
+				if (winners != null) {
+					String tag = LmdbNativeLexicalExtrema.PATH;
+					arbiter.offer(tag, () -> estimatedProposal(() -> {
+						if (row.runtimePlan != null) {
+							row.runtimePlan.activate(tag, new SlotPlan[0]);
+						}
+						metrics.deferStrategy(explainTarget, tag);
+						return extrema.result(winners);
+					}, tag, LmdbNativeWork.ZERO));
+					return;
+				}
+				lexicalExtrema = extrema;
+			}
+		}
 		NativeAggregateDistinctPlan orderedDistinct = replaySafe && !opaque
 				? LmdbNativeOrderPlanner.aggregate(arg, groupSlots, aggregates, row)
 				: null;
@@ -1597,47 +1704,58 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		if (existsIntersection != null && !LmdbNativeStrategyPreview.active()) {
 			existsIntersection.prepare(source, row);
 		}
-		if (indexedCount != null) {
-			LmdbNativeIndexedCount.PreparedCount preparedCount = indexedCount.prepare(row);
-			LmdbNativeWork indexedCountWork = indexedCount.estimateWork(row, preparedCount);
-			arbiter.offer(() -> {
-				LmdbNativeStrategyProposal<List<BindingSet>> proposal = estimatedProposal(() -> {
-					Long count = indexedCount.count(row, preparedCount);
-					if (count == null) {
-						return null;
+		// The enclosing HAVING step remains authoritative. Only a proved COUNT guard can also
+		// prune completed groups before rendering, replay or ranking.
+		var guard = LmdbNativeKernelLowering.recognizeHaving(havingCondition, aggregates);
+		if (replaySafe && !typeMatrixOwned && (havingCondition == null || groupSlots.length == 1
+				&& guard != null && aggregates[guard.outputIndex].kind == AggKind.COUNT)
+				&& LmdbNativePackedFtree.enabled()) {
+			var plan = LmdbNativeStructuralPlan.tryCreate(arg, groupSlots, aggregates, row);
+			var structural = plan == null ? LmdbNativeWeightedTree.tryCreate(arg, groupSlots, aggregates, row)
+					: LmdbNativeStructuralCount.prepare(plan, row.source);
+			if (groupSlots.length == 1 || groupSlots.length == 2) {
+				var groups = LmdbNativeStructuralGroups.prepare(arg, groupSlots, aggregates, row);
+				if (groups != null) {
+					String tag = LmdbNativeStructuralCount.SERIAL;
+					arbiter.offer(tag, () -> estimatedProposal(() -> groups.execute(this, row, metrics, 1),
+							tag, LmdbNativeWork.exact(groups.work())).withProducerWork(groups.quote(), groups.quote()));
+					int workers = groups.workers(row);
+					if (workers > 1) {
+						String parallel = LmdbNativeStructuralCount.PARALLEL;
+						arbiter.offer(parallel,
+								() -> estimatedProposal(() -> groups.execute(this, row, metrics, workers),
+										parallel, LmdbNativeWork.exact(groups.work()))
+												.withProducerWork(groups.parallelQuote(workers, 1),
+														groups.parallelQuote(workers, workers)));
 					}
-					AggState state = new AggState(aggregates, 16, aggContext, sequentialDistinctChannels);
-					Arrays.fill(state.counts, count);
-					if (row.runtimePlan != null) {
-						row.runtimePlan.activate(LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT, new SlotPlan[0]);
-					}
-					metrics.deferStrategy(explainTarget, LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT);
-					return List.of(toBindingSet(null, state, count > 0L));
-				}, LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT, indexedCountWork);
-				// A residual count can still beat row-at-a-time reduction by construction when both
-				// walk the same index. Other sources, wildcard kernels and parallel scans can do different work.
-				if (preparedCount == null && !indexedCount.hasCoveringPrefix(row)) {
-					proposal.withOptionalCostQuote(indexedCount.scanQuote(row));
-					if (indexedCount.sharesSerialScan()) {
-						proposal.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
-								LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
-								LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED));
-					}
-					return proposal;
 				}
-				proposal = proposal.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
-						LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
-						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
-						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
-						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD,
-						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD_INTERPRETED,
-						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
-						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED,
-						LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION));
-				proposal = proposal.withOptionalAggregatePhysicalPlan(indexedCount.physicalPlan(preparedCount));
-				NativeAggregatePhysicalPlan.ColdAnchor coldAnchor = indexedCount.coldAnchor(preparedCount);
-				return coldAnchor == null ? proposal : proposal.withColdAnchor(coldAnchor);
-			});
+			}
+			if (structural != null) {
+				offerStructuralCount(arbiter, row, metrics, structural, 1);
+				int workers = structural.workers(row);
+				if (workers > 1 && LmdbNativePackedFtree.parallelGroupsEnabled()) {
+					offerStructuralCount(arbiter, row, metrics, structural, workers);
+				}
+			} else if (groupSlots.length == 0) {
+				var path = LmdbNativeStructuralPathCount.prepare(arg, aggregates, row);
+				if (path != null) {
+					String tag = LmdbNativeStructuralCount.SERIAL;
+					var quote = path.quote();
+					arbiter.offer(tag, () -> {
+						var proposal = estimatedProposal(() -> structuralResult(path.execute(row), row, metrics, tag),
+								tag, LmdbNativeWork.exact(path.edges())).withProducerWork(quote, quote);
+						// With one fixed endpoint the same traversal can stop at the visited set. Serial row
+						// producers must additionally enumerate the distinct endpoints and feed the aggregate.
+						return path.fixed() == UNKNOWN ? proposal
+								: proposal.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
+										LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+										LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED));
+					});
+				}
+			}
+		}
+		if (indexedCount != null) {
+			offerIndexedCount(row, metrics, arbiter, preparedCount, false);
 		}
 		for (NativeGroupStep.Alternative alternative : alternatives) {
 			if (base.isEmpty()) {
@@ -1662,6 +1780,25 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		if (termDomain != null) {
 			arbiter.offer(() -> estimatedProposal(() -> evaluateTermDomain(row, metrics), NativeTermDomainPlan.PATH,
 					termDomain.estimateWork(row, row.boundMask())));
+		}
+		if (replaySafe && !typeMatrixOwned && groupSlots.length == 0 && havingCondition == null) {
+			var extrema = LmdbNativeValueRunExtrema.prepare(arg, aggregates, row);
+			if (extrema != null) {
+				String tag = LmdbNativeValueRunExtrema.PATH;
+				arbiter.offer(tag, () -> {
+					var quote = extrema.quote();
+					return estimatedProposal(() -> {
+						var result = extrema.execute(row, aggregates);
+						if (result != null) {
+							if (row.runtimePlan != null) {
+								row.runtimePlan.activate(tag, new SlotPlan[0]);
+							}
+							metrics.deferStrategy(explainTarget, tag);
+						}
+						return result;
+					}, tag, LmdbNativeWork.exact(extrema.keys())).withProducerWork(quote, quote);
+				});
+			}
 		}
 		// Measured (regret harness, 2026-11-02): with the adjacency index serving, the metadata path answers counts
 		// in 0.1 to 0.3 ms and is the fastest strategy; without it the same strategy falls back to scans and is 2 to
@@ -2055,12 +2192,58 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		});
 	}
 
+	// Limit the early proof to sparse diagonals and two-branch counts.
+	private BigInteger trySparseCount(RowState row) throws IOException {
+		if (forcedExecutionStrategy != null || havingCondition != null || groupSlots.length != 0
+				|| aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT || aggregates[0].distinct
+				|| LmdbNativeStrategyPreview.active() || !LmdbNativePackedFtree.enabled()) {
+			return null;
+		}
+		if (!(arg instanceof JoinPlan || arg instanceof LeftJoinPlan || arg instanceof MinusPlan
+				|| arg instanceof MergeOrderedJoinPlan
+				|| arg instanceof FilterPlan filter && filter.arg instanceof PatternPlan
+				|| arg instanceof MultiJoinPlan multi && multi.children.length <= 2)
+				|| requiresSerialDispatch() || requiresOpaqueEncounterOrder()) {
+			return null;
+		}
+		var plan = LmdbNativeStructuralPlan.tryCreate(arg, groupSlots, aggregates, row);
+		if (plan != null && plan.leaves().size() == 1) {
+			return LmdbSparseDiagonalCount.tryCount(plan, row);
+		}
+		if (plan == null || plan.leaves().size() != 2) {
+			return null;
+		}
+		var count = LmdbNativeStructuralCount.prepare(plan, row.source);
+		var sparse = count == null ? null : count.sparsePair(row.source);
+		return sparse == null ? null : sparse.execute(row);
+	}
+
 	List<BindingSet> evaluateArbitrated(RowState row, LmdbNativeAttemptMetrics metrics, SlotPlan originalArg) {
-		NativeAggregateCostQuotes costQuotes = new NativeAggregateCostQuotes(this, row);
-		LmdbNativeOffers<List<BindingSet>> offers = new LmdbNativeOffers<List<BindingSet>>(
-				LmdbNativeDecisionPoint.GROUP, costQuotes::attach)
-						.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 		try {
+			// Missing capabilities or reservation failures decline before publishing a strategy or a result.
+			var sparse = trySparseCount(row);
+			if (sparse != null) {
+				String route = LmdbNativeStructuralCount.SERIAL;
+				LmdbNativeDispatchLoop.logDirect(explainTarget, decisionPoint(), route,
+						"Count matches from sparse adjacency keys");
+				return structuralResult(sparse, row, metrics, route);
+			}
+			if (rankedOutput != null && forcedExecutionStrategy == null && havingCondition == null
+					&& !LmdbNativeStrategyPreview.active() && LmdbNativePackedFtree.enabled()
+					&& LmdbAdjacencyAggregatePlan.enabled()) {
+				var ranked = LmdbNativeStructuralGroups.tryWeightedTopK(this, row);
+				if (ranked != null) {
+					String route = ranked.route();
+					metrics.deferStrategy(explainTarget, route);
+					LmdbNativeDispatchLoop.logDirect(explainTarget, decisionPoint(), route,
+							"Rank weighted groups by count using subject-page extrema");
+					return ranked.rows();
+				}
+			}
+			NativeAggregateCostQuotes costQuotes = new NativeAggregateCostQuotes(this, row);
+			LmdbNativeOffers<List<BindingSet>> offers = new LmdbNativeOffers<List<BindingSet>>(
+					LmdbNativeDecisionPoint.GROUP, costQuotes::attach)
+							.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 			offerCandidates(row, metrics, originalArg, offers);
 			boolean retryParallelGroupMemory = canRetryParallelGroupMemory();
 			LmdbNativeDispatchLoop<Void, List<BindingSet>> loop = new LmdbNativeDispatchLoop<>(
@@ -2277,6 +2460,43 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		return withKernelQuote(proposal, arg, row, tag, workers, admission);
 	}
 
+	private void offerStructuralCount(LmdbNativeCandidateOffers<List<BindingSet>> arbiter, RowState row,
+			LmdbNativeAttemptMetrics metrics, LmdbNativeStructuralCount structural, int workers) throws IOException {
+		String tag = workers == 1 ? LmdbNativeStructuralCount.SERIAL : LmdbNativeStructuralCount.PARALLEL;
+		arbiter.offer(tag, () -> {
+			var totals = workers == 1 ? structural.unionTotals(row.source) : null;
+			if (totals != null) {
+				var quote = totals.quote();
+				return estimatedProposal(() -> structuralResult(totals.execute(row), row, metrics, tag),
+						tag, LmdbNativeWork.exact(totals.lookups())).withProducerWork(quote, quote);
+			}
+			var sparse = workers == 1 ? structural.sparsePair(row.source) : null;
+			if (sparse != null) {
+				var quote = sparse.quote();
+				return estimatedProposal(() -> structuralResult(sparse.execute(row), row, metrics, tag),
+						tag, LmdbNativeWork.exact(sparse.keys())).withProducerWork(quote, quote);
+			}
+			var elapsed = structural.quote(workers);
+			var total = workers == 1 ? elapsed : structural.quote(workers, 1);
+			return estimatedProposal(() -> structuralResult(structural.execute(row, workers, tag), row, metrics, tag),
+					tag, LmdbNativeWork.exact(structural.work())).withProducerWork(total, elapsed);
+		});
+	}
+
+	private List<BindingSet> structuralResult(BigInteger count, RowState row, LmdbNativeAttemptMetrics metrics,
+			String tag) {
+		if (count == null) {
+			return null;
+		}
+		if (row.runtimePlan != null) {
+			row.runtimePlan.activate(tag, new SlotPlan[0]);
+		}
+		metrics.deferStrategy(explainTarget, tag);
+		QueryBindingSet result = new QueryBindingSet(1);
+		result.addBinding(aggregates[0].name, SimpleValueFactory.getInstance().createLiteral(count));
+		return List.of(result);
+	}
+
 	private LmdbNativeStrategyProposal<List<BindingSet>> estimatedProposal(
 			LmdbNativeStrategyProposal.Opener<List<BindingSet>> opener, String tag, LmdbNativeWork estimatedWork) {
 		return estimatedProposal(opener, tag, estimatedWork, LmdbNativeWork.ZERO);
@@ -2300,6 +2520,9 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			cancellation.check();
 			List<BindingSet> result = opener.open();
 			cancellation.check();
+			if (result != null && lexicalExtrema != null) {
+				lexicalExtrema.learn(result);
+			}
 			return result;
 		};
 	}
@@ -2615,7 +2838,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		try (table) {
 			try {
 				RowCursor weighted = LmdbWildcardPredicateBatch.openWeightedAggregate(arg, row, groupSlots, aggregates,
-						NativeBatch.configuredRows());
+						row.properties().nativeBatchRows());
 				if (weighted == null) {
 					return null;
 				}
@@ -3221,6 +3444,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	}
 
 	boolean initialize(RowState row) {
+		row.preserveScanDirection |= !NativeGroupResultCursor.allowsReorderedGrouping(this);
 		if (resultMemoryScope == null) {
 			resultMemoryScope = row.memoryScope;
 		}

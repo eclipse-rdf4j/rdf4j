@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 /**
  * Worst-case-optimal join (leapfrog triejoin) over a cyclic sub-bag of a {@code MultiJoinPlan}. Instead of joining
@@ -114,18 +115,18 @@ final class LmdbNativeLeapfrogJoin {
 	}
 
 	static boolean enabled() {
-		return !"false".equalsIgnoreCase(System.getProperty(ENABLED_PROPERTY));
+		return LmdbRuntimeProperties.active().wcojEnabled();
 	}
 
 	static boolean directFrontiersEnabled() {
 		// Default ON since 2026-07-31: ExecPlan Milestone 1 acceptance met (cycle3 1.88x/1.63x/1.64x disjoint
 		// pairs; cycle4 +14%; cycle5 and the only wcoj-serving theme cell HIGHLY_CONNECTED:8 regression-free at
 		// the 5x10s protocol). The property remains the kill switch.
-		return !"false".equalsIgnoreCase(System.getProperty(DIRECT_FRONTIERS_PROPERTY));
+		return LmdbRuntimeProperties.active().wcojDirectFrontiersEnabled();
 	}
 
 	static boolean streamingFrontiersEnabled() {
-		return Boolean.getBoolean(STREAMING_FRONTIERS_PROPERTY);
+		return LmdbRuntimeProperties.active().wcojStreamingFrontiersEnabled();
 	}
 
 	static void resetMetrics() {
@@ -1866,8 +1867,7 @@ final class LmdbNativeLeapfrogJoin {
 	}
 
 	static int minimumParallelCandidates() {
-		return Math.max(1, Integer.getInteger(PARALLEL_MIN_CANDIDATES_PROPERTY,
-				ParallelLeapfrog.DEFAULT_PARALLEL_MIN_CANDIDATES));
+		return Math.max(1, LmdbRuntimeProperties.active().wcojParallelMinCandidates());
 	}
 
 	static int parallelWorkers(RowState row, double candidates, int depth) {

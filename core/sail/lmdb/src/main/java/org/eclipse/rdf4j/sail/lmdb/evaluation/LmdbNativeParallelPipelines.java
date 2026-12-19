@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.ReadOperationClosedException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -102,13 +103,13 @@ final class LmdbNativeParallelPipelines {
 
 	static int configuredThreads() {
 		int defaultThreads = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
-		Integer configured = Integer.getInteger("rdf4j.lmdb.parallel.threads");
+		Integer configured = LmdbRuntimeProperties.active().parallelThreads();
 		int threads = configured != null ? configured : defaultThreads;
 		return Math.max(0, Math.min(threads, 64));
 	}
 
 	static int configuredMaxTasks() {
-		Integer configured = Integer.getInteger("rdf4j.lmdb.parallel.maxTasks");
+		Integer configured = LmdbRuntimeProperties.active().parallelMaxTasks();
 		int maxTasks = configured != null ? configured : (Runtime.getRuntime().availableProcessors() + 1);
 		return Math.max(1, Math.min(maxTasks, MAX_POOL_TASKS));
 	}
@@ -152,15 +153,15 @@ final class LmdbNativeParallelPipelines {
 	}
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(System.getProperty("rdf4j.lmdb.parallel.enabled", "true"));
+		return LmdbRuntimeProperties.active().parallelEnabled();
 	}
 
 	static boolean rangePartitionEnabled() {
-		return Boolean.parseBoolean(System.getProperty("rdf4j.lmdb.parallel.rangePartition.enabled", "true"));
+		return LmdbRuntimeProperties.active().parallelRangePartitionEnabled();
 	}
 
 	static int rangePartitionFactor() {
-		Integer configured = Integer.getInteger("rdf4j.lmdb.parallel.rangePartition.factor");
+		Integer configured = LmdbRuntimeProperties.active().parallelRangePartitionFactor();
 		return Math.max(1, Math.min(configured != null ? configured : 4, 16));
 	}
 
@@ -368,18 +369,7 @@ final class LmdbNativeParallelPipelines {
 	 * moderately sized plans get a chance to compete instead of being structurally hidden from the arbiter.
 	 */
 	static double minimumWorkEstimate() {
-		String configured = System.getProperty(MIN_WORK_ESTIMATE_PROPERTY);
-		if (configured == null) {
-			return DEFAULT_MIN_WORK_ESTIMATE;
-		}
-		try {
-			double parsed = Double.parseDouble(configured);
-			return Double.isFinite(parsed) && parsed >= 0D
-					? parsed
-					: DEFAULT_MIN_WORK_ESTIMATE;
-		} catch (NumberFormatException ignored) {
-			return DEFAULT_MIN_WORK_ESTIMATE;
-		}
+		return LmdbRuntimeProperties.active().parallelMinWorkEstimate();
 	}
 
 	private static boolean parallelChildSupported(SlotPlan child) {

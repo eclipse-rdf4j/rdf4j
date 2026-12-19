@@ -18,6 +18,7 @@ import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -99,7 +100,7 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 	 */
 	public static Budget budgetFor(KernelContext context, KernelRuntime.MemoryAccount memory) {
 		if (memory == null || context.groupMemoryLedger() == null
-				|| !Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
+				|| !LmdbRuntimeProperties.active().irKernelOptionalReplayEnabled()) {
 			return null;
 		}
 		return new Budget(memory);

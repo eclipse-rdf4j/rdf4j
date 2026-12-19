@@ -81,10 +81,16 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		LmdbNativeProducerSchedule schedule = lowered.kernel.producerSchedules.forNode(producer);
 		if (schedule == null || schedule.firstIndex != 0 || schedule.nextIndex != lowered.kernel.pipeline.size()
 				|| !schedule.aggregate || schedule.contextObserved || schedule.outputMask != (1 << ROOT)
-				|| schedule.programMask() != (1 << ROOT)) {
+				|| (schedule.programMask() & ~(1 << ROOT)) != 0) {
 			return false;
 		}
 		boolean binding = false;
+		for (var output : ((LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal).outputs) {
+			binding |= output.lexicalInput != null;
+		}
+		if (!binding && schedule.programMask() == 0) {
+			return false;
+		}
 		for (Node node : schedule.programs.get(ROOT)) {
 			if (node instanceof BindHook bind && !bind.effectful
 					&& lowered.bindings.bindHooks[bind.bindId].scalarPlan() != null || node instanceof BindAlias) {
@@ -384,7 +390,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		if (row.encounterOrderRequired || (join.producedMask() & row.boundMask()) != 0L) {
 			return null;
 		}
-		if (!LmdbNativePackedFtree.enabled() || !LmdbNativePackedFtree.borrowedFactorsEnabled()) {
+		if (!row.properties().packedFtreeEnabled() || !row.properties().borrowedFactorsEnabled()) {
 			return alternativePlanCount(row, join);
 		}
 		var packedPlan = LmdbNativePackedFtree.Planner.plan(join, row, new int[0]);
@@ -403,7 +409,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		// Those attempts do not change the expected packed grain, but all belong to its upper envelope.
 		LmdbNativeCostVector fallback = LmdbNativePlanExecutionProfile.profile(join, row, row.boundMask(),
 				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
-		if (LmdbNativeFactorRows.enabled()) {
+		if (row.properties().factorTransportEnabled()) {
 			var factorPlan = LmdbNativePackedFtree.Planner.plan(join, row,
 					LmdbNativeAggregateCompiler.slotsOf(join.producedMask()));
 			if (factorPlan != null) {
@@ -414,7 +420,8 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				}
 				fallback = fallback.plus(factors.total());
 			}
-			try (LmdbNativeStrategyProposal<BatchCursor> batch = join.proposeBatch(row, NativeBatch.configuredRows())) {
+			try (LmdbNativeStrategyProposal<BatchCursor> batch = join.proposeBatch(row,
+					row.properties().nativeBatchRows())) {
 				if (batch != null) {
 					fallback = fallback.plus(batch.costQuote().total());
 					if (batch.costQuote().total().high(HASH_BUILD_ROW) > 0D) {
@@ -445,8 +452,8 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		// transport. When packed projection is unavailable, MultiJoin.openFactors still offers merge first.
 		LmdbNativeCostQuote selected = null;
 		boolean groupedHash = false;
-		if (LmdbNativeFactorRows.enabled()) {
-			int capacity = NativeBatch.configuredRows();
+		if (row.properties().factorTransportEnabled()) {
+			int capacity = row.properties().nativeBatchRows();
 			selected = LmdbNativeMergeJoin.batchQuote(join, row, capacity);
 			if (selected == null) {
 				selected = LmdbNativeHashJoin.factorQuote(join, row, capacity, 0L);
@@ -534,7 +541,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			// loop if the projection cannot open. Both are bounded by the visible plane's quad count.
 			long ceiling = keys.valueCol < 0 || roots == 0L ? roots : view.quadCount();
 			return roots < 0L || ceiling < roots ? null
-					: scheduledRoots(row, roots, ceiling, schedule.programs.get(ROOT));
+					: scheduledRoots(row, roots, ceiling, schedule, view);
 		}
 		boolean rootsOnly = keys.valueCol < 0 || schedule != null
 				&& (schedule.outputMask & ~((1 << LmdbNativeProducerSchedule.INPUT)
@@ -654,8 +661,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			}
 		}
 		LmdbNativeCostVector extra = windows.completedGroups() ? completedRangeHashWork(row, work) : work.extra();
-		return new NativeAggregatePhysicalPlan.Work(work.input(), extra.plus(local), work.retainedRows(),
-				work.outputProof(), coordinator);
+		return work.withCosts(extra.plus(local), coordinator);
 	}
 
 	private NativeAggregatePhysicalPlan.Work partitionedWork(RowState row, NativeAggregatePhysicalPlan.Work work,
@@ -669,11 +675,9 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		if (quotesPartitionedEventWork()) {
 			// Emitted row events enter one synchronized store. The aggregate quote adds that complete serial
 			// phase, so there are no resident worker/group partials to merge here.
-			return new NativeAggregatePhysicalPlan.Work(work.input(), extra, work.retainedRows(), work.outputProof(),
-					LmdbNativeCostVector.zero());
+			return work.withCosts(extra, LmdbNativeCostVector.zero());
 		}
-		return partialReductions(row, new NativeAggregatePhysicalPlan.Work(work.input(), extra, work.retainedRows(),
-				work.outputProof(), work.coordinator()), windows);
+		return partialReductions(row, work.withCosts(extra, work.coordinator()), windows);
 	}
 
 	private double expectedMembers(RowState row, LmdbNativeKernelIr.Aggregate aggregate,
@@ -868,7 +872,27 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 	}
 
 	private NativeAggregatePhysicalPlan.Work scheduledRoots(RowState row, long roots, long ceiling,
-			List<Node> program) {
+			LmdbNativeProducerSchedule schedule, NativeLmdbQuerySource.NativeAdjacency view) {
+		List<Node> program = schedule.programs.get(ROOT);
+		var site = schedule.pageSite(lowered.kernel);
+		long pages = view.pageCount();
+		if (site != null && site.reduce() && site.bind() >= 0 && pages > 0 && pages <= roots
+				&& (!parallel || LmdbNativeParallelKernelAggregate.usesPagePartitions(lowered.kernel, schedule.producer)
+						&& pages >= workers * 2L)) {
+			var binding = lowered.bindings.bindHooks[site.bind()];
+			var recipe = binding.lexicalInteger();
+			if (recipe != null && recipe.operation() == NativeLexicalOps.LENGTH && view.lexicalLengthSum(-1) >= 0) {
+				// A complete weighted summary replaces every page with a single witness. Retain the original
+				// scalar ceiling because a cursor, page program or worker reservation can still decline.
+				var operations = LmdbNativeCostVector.bounds(SCANNED_ROW, pages, pages, ceiling)
+						.plus(LmdbNativeCostVectors.repeated(NativeScalarCosts.expression(binding.scalarPlan()), 0D,
+								new LmdbNativeWork.RowBounds(0D, ceiling)));
+				var input = new NativeAggregateCostQuotes.Input(pages, 0D, 1D, 0D, 0D, 0D, ceiling, operations);
+				var work = work(row, input, 1, pages, pages, ceiling);
+				return new NativeAggregatePhysicalPlan.Work(input, work.extra(), work.retainedRows(),
+						work.outputProof(), work.coordinator(), true);
+			}
+		}
 		LmdbNativeCostVector.Feature execution = interpreted ? INTERPRETED_ROW : GENERATED_ROW;
 		// A page proof can reject roots before enumeration. Otherwise each root is visited and reaches the
 		// first predicate. A later predicate or reducer only sees roots accepted by every earlier predicate.
@@ -889,6 +913,14 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 					new LmdbNativeWork.RowBounds(programFloor, ceiling)));
 			if (LmdbNativeKernelIr.isFilter(node)) {
 				programFloor = 0D;
+			}
+		}
+		// Fused SUM still performs the worker's string operation once per surviving root.
+		for (var output : ((LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal).outputs) {
+			if (output.lexicalInput != null) {
+				var binding = lowered.bindings.bindHooks[output.lexicalInput.bindId()];
+				operations.add(LmdbNativeCostVectors.repeated(NativeScalarCosts.expression(binding.scalarPlan()), roots,
+						new LmdbNativeWork.RowBounds(programFloor, ceiling)));
 			}
 		}
 		// A surviving root contributes its adjacency multiplicity in one event per fragment. Selectivity

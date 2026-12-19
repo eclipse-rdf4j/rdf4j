@@ -175,6 +175,15 @@ final class LmdbNativeKernelBindings {
 			return inline == null ? null : inline.booleanIntegerIds();
 		}
 
+		NativeLexicalInteger lexicalInteger() {
+			var inline = copy == null ? computed : copy.computed;
+			if (inline != null) {
+				return inline.lexicalInteger();
+			}
+			var value = copy == null ? computedValue : copy.computedValue;
+			return value == null ? null : value.lexicalInteger();
+		}
+
 		NativeScalarPlan scalarPlan() {
 			if (copy != null) {
 				if (copy.computed != null) {
@@ -434,7 +443,10 @@ final class LmdbNativeKernelBindings {
 	}
 
 	/** One mutable projection-free predicate-plane view, owned by exactly one IR operator. */
-	record WildcardRequest(boolean bySubject) {
+	record WildcardRequest(boolean bySubject, LmdbNativePredicateDomain domain) {
+		WildcardRequest(boolean bySubject) {
+			this(bySubject, LmdbNativePredicateDomain.ALL);
+		}
 	}
 
 	/** One exact all-predicate node-domain intersection, indexed by the IR producer's view id. */
@@ -933,6 +945,7 @@ final class LmdbNativeKernelBindings {
 			if (wildcards[i] == null) {
 				return null;
 			}
+			wildcards[i] = bindings.wildcardRequests[i].domain().restrict(wildcards[i]);
 		}
 		return new VariablePredicateViews(nodePredicates, dynamics, wildcards);
 	}

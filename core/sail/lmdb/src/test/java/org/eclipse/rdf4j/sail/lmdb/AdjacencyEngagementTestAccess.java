@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 
@@ -31,6 +32,93 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 public final class AdjacencyEngagementTestAccess {
 
 	private AdjacencyEngagementTestAccess() {
+	}
+
+	/** Startup work can overlap a foreground query under observation in another package. */
+	public static boolean isQueryWarmupThread() {
+		return Thread.currentThread() instanceof LmdbQueryWarmup;
+	}
+
+	/** Store counters and publication watermarks only. This never opens a reader or acquires an adjacency view. */
+	public record ColdWork(long revision, long applied, long base, long hits, long fallbacks, long builds,
+			long decodedPairs, long rewrittenLeaves, long compactionBytes, long kernelViews, long decodedViews) {
+	}
+
+	public static ColdWork coldWork(LmdbStore store) {
+		var metrics = adjacency(store).snapshotMetrics();
+		long fallbacks = 0;
+		for (FallbackReason reason : FallbackReason.values()) {
+			fallbacks += metrics.fallbacks(reason);
+		}
+		return new ColdWork(metrics.currentDataRevision, metrics.appliedRevision, metrics.baseRevision,
+				metrics.lookupHits, fallbacks, metrics.buildsStarted, metrics.decodedRepairPairs,
+				metrics.rewrittenLeaves, metrics.compactionBytesWritten, kernelViewsServed(),
+				decodedKernelViewsServed());
+	}
+
+	/** Wait on publication alone, without probing readiness through a query. */
+	public static void awaitAppliedHead(LmdbStore store) {
+		if (!adjacency(store).awaitHeadAppliedForTest(120, TimeUnit.SECONDS)) {
+			throw new IllegalStateException("Commit did not reach the adjacency applier");
+		}
+	}
+
+	public static void foldHead(LmdbStore store) {
+		adjacency(store).consolidateNowForTest();
+	}
+
+	/** Hold publication after fold submission. The worker may finish before the read starts. */
+	public static void submitFoldWithPublicationPaused(LmdbStore store) {
+		var direct = adjacency(store);
+		direct.pauseApplierForTest(true);
+		direct.requestFoldForTest();
+		ApplierStepping.stepUntil(direct, direct::compactionInFlightForTest, "fold submitted");
+	}
+
+	public static void resumeAndAwaitIdle(LmdbStore store) {
+		var direct = adjacency(store);
+		direct.pauseApplierForTest(false);
+		if (!direct.awaitApplierIdleForTest(120, TimeUnit.SECONDS)) {
+			throw new IllegalStateException("Pending fold did not finish");
+		}
+	}
+
+	/** Measurements for a pinned, fully applied hub benchmark revision. Worker timers are cumulative. */
+	public record HubWork(long revision, int liveSources, int sourceHighWater, long generations, long structuralRows,
+			long decodedPairs, long encodedPairs, long fenceProbes, long directoryBytes, long retainedBytes,
+			long baseFolds, long copiedPages, long rebuiltPages, long newNativeBytes, long prepareNanos,
+			long publicationNanos, long compactionNanos) {
+	}
+
+	public static HubWork hubWork(LmdbStore store) {
+		var direct = adjacency(store);
+		if (direct == null) {
+			return new HubWork(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+		}
+		var metrics = direct.snapshotMetrics();
+		var timing = direct.phaseTimings();
+		try (var view = direct.acquire(metrics.appliedRevision)) {
+			if (!view.fullyApplied()) {
+				throw new IllegalStateException("Missing applied hub revision " + metrics.appliedRevision);
+			}
+			var registry = view.base().arenaCatalog().sourceRegistry();
+			var work = metrics.foldWork;
+			return new HubWork(metrics.appliedRevision, registry.activeSourceCount(),
+					registry.highestAssignedSourceId(),
+					metrics.overlayGenerationCount, metrics.structurallySharedRows, metrics.decodedRepairPairs,
+					metrics.encodedRepairPairs, metrics.fenceProbes, metrics.compositeDirectoryBytes,
+					metrics.retainedOldGenerationBytes, metrics.baseFolds, work.copiedPages(), work.rebuiltPages(),
+					work.newNativeBytes(), timing.preparationNanos(), timing.publicationNanos(),
+					timing.compactionNanos());
+		}
+	}
+
+	/** Drain previously scheduled acceleration work before obtaining the measured view. */
+	public static void awaitAdaptiveAcceleration(LmdbStore store) {
+		LmdbDirectAdjacencyStore direct = adjacency(store);
+		if (direct != null) {
+			direct.awaitAdaptiveAccelerationForTest();
+		}
 	}
 
 	/** True when the store built (or is building) an in-memory adjacency index at all. */
@@ -158,7 +246,13 @@ public final class AdjacencyEngagementTestAccess {
 		}
 	}
 
-	/** Keeps published overlays available to tests that exercise their query fallback. */
+	/** Number of committed generations still applied over the built adjacency base. */
+	public static long overlayGenerationCount(LmdbStore store) {
+		LmdbDirectAdjacencyStore adjacency = adjacency(store);
+		return adjacency == null ? 0L : adjacency.snapshotMetrics().overlayGenerationCount;
+	}
+
+	/** Keeps published overlays available to tests that exercise their query paths. */
 	public static void eagerFolding(LmdbStore store, boolean enabled) {
 		LmdbDirectAdjacencyStore adjacency = adjacency(store);
 		if (adjacency != null) {

@@ -54,6 +54,12 @@ final class LmdbNativeShapeCounter {
 		return counts.getUnchecked(shapeKey).incrementAndGet();
 	}
 
+	/** A proposal must neither register a new shape nor advance its compilation threshold. */
+	long nextOpen(String shapeKey) {
+		AtomicLong count = counts.getIfPresent(shapeKey);
+		return count == null ? 1L : count.get() + 1L;
+	}
+
 	void clear() {
 		counts.invalidateAll();
 		counts.cleanUp();

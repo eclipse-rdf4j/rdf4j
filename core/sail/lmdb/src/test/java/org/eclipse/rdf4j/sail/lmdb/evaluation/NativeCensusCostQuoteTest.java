@@ -73,7 +73,7 @@ class NativeCensusCostQuoteTest {
 	}
 
 	enum Recipe {
-		PAGE(""),
+		UNIFORM_SHARDS(""),
 		PAGE_MULTIPLE_CHANNELS(" (SUM(IF(isIRI(?o), 1, 0)) AS ?iris)"),
 		MIXED_SUBJECTS(" (SUM(IF(isIRI(?s), 1, 0)) AS ?iris)"),
 		NEIGHBOR(" (SUM(IF(isIRI(?o), 1, 0)) AS ?iris)"),
@@ -107,7 +107,7 @@ class NativeCensusCostQuoteTest {
 						: values.createIRI("urn:census:b");
 				connection.begin();
 				// Three predicate planes, each with two roots and three quads. Mixed values belong
-				// to the same root so its page must decode neighbors or contexts.
+				// to the same root, so the mixed neighbor case requires a histogram even if roots split.
 				for (int predicate = 0; predicate < 3; predicate++) {
 					IRI p = values.createIRI("urn:census:p" + predicate);
 					connection.add(firstSubject, p, values.createIRI("urn:census:a"), firstGraph);
@@ -142,23 +142,42 @@ class NativeCensusCostQuoteTest {
 				assertThat(census).as("the admitted census alternative").isNotNull();
 				assertThat(census.path("physicalFeaturesKnown").asBoolean()).isTrue();
 				JsonNode total = census.path("total");
-				long pages = countMetric(plan, "nativeAdjacencyPagesVisitedActual");
+				long visitedPages = countMetric(plan, "nativeAdjacencyPagesVisitedActual");
+				long reducedShards = countMetric(plan, "nativeAdjacencyShardsReducedActual");
+				if (recipe == Recipe.UNIFORM_SHARDS) {
+					assertThat(reducedShards).as("uniform graphs reduce whole shards").isPositive();
+					assertThat(visitedPages).as("shard reduction skips page visits").isEqualTo(-1L);
+				} else {
+					assertThat(visitedPages).as("mixed contexts or term kinds require pages").isPositive();
+					if (recipe != Recipe.MIXED_CONTEXT) {
+						assertThat(reducedShards).as("term kinds require page headers").isEqualTo(-1L);
+					}
+				}
+				// Only visited grains publish counters. A mixed graph may also have uniform shards.
+				long pages = Math.max(0L, visitedPages);
+				long shards = Math.max(0L, reducedShards);
 				long headers = countMetric(plan, "nativeAdjacencyHeaderBulkCountPagesActual");
 				long roots = countMetric(plan, "nativeAdjacencyRootIdsDecodedActual");
 				long neighbors = countMetric(plan, "nativeAdjacencyNeighborIdsDecodedActual");
 				long contexts = countMetric(plan, "nativeAdjacencyContextIdsDecodedActual");
-				for (long count : new long[] { pages, headers, roots, neighbors, contexts }) {
+				for (long count : new long[] { headers, roots, neighbors, contexts }) {
 					assertThat(count).as("the census execution counter is present").isNotNegative();
 				}
-				// These fixtures have either header/root reduction or neighbor expansion, with no
-				// mixture of root-only and expanded pages. Derive counts from execution, not an assumed
-				// number of rows per storage page.
-				double contributions = headers + (neighbors == 0L ? roots : neighbors);
+				// A mixed page contributes one update per populated term kind. A mixed graph still
+				// needs individual quads. Derive counts from execution, independent of page boundaries.
+				long kinds = countMetric(plan, "nativeAdjacencyKindCountContributionsActual");
+				assertThat(kinds).isNotNegative();
+				double contributions = shards + headers + kinds + (neighbors == 0L ? roots : neighbors);
 				double decoded = roots + neighbors + contexts
 						+ (recipe.extraChannel.isEmpty() ? 0D : contributions);
 				assertThat(contributions).isPositive();
-				if (recipe == Recipe.NEIGHBOR || recipe == Recipe.MIXED_CONTEXT) {
-					assertThat(neighbors).as("the fixture actually opens the payload").isPositive();
+				if (recipe == Recipe.MIXED_CONTEXT) {
+					assertThat(neighbors).as("mixed contexts require payload access").isPositive();
+				} else {
+					assertThat(roots + neighbors + contexts).as("header reductions skip payload").isZero();
+					if (recipe == Recipe.NEIGHBOR) {
+						assertThat(kinds).as("mixed neighbor kinds share a root").isPositive();
+					}
 				}
 				assertAll("physical operations are counted before the legacy scalar work weighting",
 						() -> assertThat(total.path("GROUP_UPDATE").path("expected").asDouble())
@@ -168,7 +187,7 @@ class NativeCensusCostQuoteTest {
 						() -> assertThat(total.path("INTERPRETED_ROW").path("expected").asDouble())
 								.isEqualTo(contributions),
 						() -> assertThat(total.path("SCANNED_ROW").path("expected").asDouble())
-								.isEqualTo(3D + 2D * pages + contributions),
+								.isEqualTo(3D + shards + 2D * pages + contributions),
 						() -> assertThat(total.path("INDEX_SEEK").path("expected").asDouble()).isEqualTo(3D),
 						() -> assertThat(total.path("DECODED_ROW").path("expected").asDouble())
 								.isEqualTo(decoded));

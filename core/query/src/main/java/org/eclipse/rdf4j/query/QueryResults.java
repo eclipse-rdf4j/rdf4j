@@ -51,7 +51,7 @@ import org.eclipse.rdf4j.query.impl.BackgroundGraphResult;
 import org.eclipse.rdf4j.query.impl.IteratingGraphQueryResult;
 import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.query.impl.QueueCursor;
-import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.RDFHandler;
 import org.eclipse.rdf4j.rio.RDFHandlerException;
@@ -295,12 +295,20 @@ public class QueryResults extends Iterations {
 	public static void report(TupleQueryResult tqr, QueryResultHandler handler)
 			throws TupleQueryResultHandlerException, QueryEvaluationException {
 
-		try (var rows = reportingIterator(tqr)) {
+		try (var cursor = reportingIterator(tqr)) {
 			handler.startQueryResult(tqr.getBindingNames());
-			Utf8BindingSet.enable(tqr, handler);
+			var rows = WriterBindingSet.forWriter(tqr, handler, cursor);
 
+			var sink = handler instanceof WriterBindingSet.BatchSink candidate && candidate.acceptsWriterBatches()
+					? candidate
+					: null;
+			var batch = sink == null ? null : new WriterBindingSet.Batch();
 			while (rows.hasNext()) {
 				handler.handleSolution(rows.next());
+				if (sink != null && WriterBindingSet.pullBatch(rows, batch, 1024) > 0) {
+					checkTupleReportInterrupted();
+					sink.handleBatch(batch);
+				}
 			}
 		}
 		checkTupleReportInterrupted();

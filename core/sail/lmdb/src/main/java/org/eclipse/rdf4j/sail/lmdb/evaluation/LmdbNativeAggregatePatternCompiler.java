@@ -48,6 +48,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
@@ -65,8 +66,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	private boolean accessProfileCaptured;
 
 	static boolean exactEmptyPruningEnabled() {
-		String configured = System.getProperty(EXACT_EMPTY_PRUNING_PROPERTY);
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().adjacencyExactEmptyPruningEnabled();
 	}
 
 	LmdbNativeAggregatePatternCompiler(QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy,
@@ -140,7 +140,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	}
 
 	PatternPlan compileRangeFilterIntoStatementPattern(StatementPattern pattern, ValueExpr condition) {
-		if (!Boolean.parseBoolean(System.getProperty(RANGE_PUSHDOWN_ENABLED, "true"))) {
+		if (!LmdbRuntimeProperties.active().nativeRangePushdown()) {
 			return null;
 		}
 		OrderedRangeFilter filter = extractOrderedRangeFilter(condition);

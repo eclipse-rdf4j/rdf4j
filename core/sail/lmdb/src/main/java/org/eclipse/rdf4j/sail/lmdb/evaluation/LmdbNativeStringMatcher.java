@@ -96,7 +96,15 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		return bytes <= Integer.MAX_VALUE ? new Recipe(needle, (int) bytes, kind, mode) : null;
 	}
 
-	record Recipe(String needle, int utf8Length, Kind kind, CaseMode mode) {
+	record Recipe(String needle, int utf8Length, Kind kind, CaseMode mode, NativePackedLexical packed) {
+		Recipe(String needle, int utf8Length, Kind kind, CaseMode mode) {
+			this(needle, utf8Length, kind, mode, mode == CaseMode.NONE ? NativePackedLexical.compile(switch (kind) {
+			case STARTS_WITH -> NativeLexicalOps.Kind.STARTS;
+			case ENDS_WITH -> NativeLexicalOps.Kind.ENDS;
+			case CONTAINS -> NativeLexicalOps.Kind.CONTAINS;
+			}, needle) : null);
+		}
+
 		boolean supportsDefaultLocale() {
 			if (mode == CaseMode.NONE) {
 				return true;
@@ -176,8 +184,19 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		return match(buffer, offset, 0, length, null, null);
 	}
 
+	byte[] directPrefix() {
+		return kind == Kind.STARTS_WITH && mode == CaseMode.NONE ? needle : null;
+	}
+
 	/** The caller holds the native record lease for the duration of the lexical scan. */
 	Decision match(long address, int length) {
+		if (kind == Kind.STARTS_WITH && mode == CaseMode.NONE) {
+			return switch (NativeLexicalOps.matchPrefix(address, length, needle)) {
+			case 1 -> Decision.TRUE;
+			case 0 -> Decision.FALSE;
+			default -> Decision.DECLINE;
+			};
+		}
 		return match(null, 0, address, length, null, null);
 	}
 
@@ -325,6 +344,16 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 				from = 0;
 			}
 			for (int i = from; i < count; i++) {
+				// Once the answer is fixed only validation remains, including the ASCII-only casing guard.
+				if ((found || !possible) && continuations == 0) {
+					while (i <= count - Long.BYTES
+							&& (readWord(buffer, offset, address, scratch, base, i) & HIGH_BITS) == 0) {
+						i += Long.BYTES;
+					}
+					if (i == count) {
+						break;
+					}
+				}
 				byte next = readByte(buffer, offset, address, scratch, base, i);
 				int unsigned = next & 0xff;
 				// The ASCII answer is definitive only when the entire label can use ASCII casing. In the

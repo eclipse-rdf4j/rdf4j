@@ -18,6 +18,7 @@ import java.util.OptionalDouble;
 import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePlanExecutionProfile.Mode;
@@ -276,7 +277,7 @@ final class LmdbNativePathCosts {
 			return LmdbNativeCostVector.zero();
 		}
 		boolean canonicalEnumeration = canonical
-				&& Boolean.parseBoolean(System.getProperty(ZeroLengthPathPlan.NODE_IDS_ENABLED, "true"));
+				&& LmdbRuntimeProperties.active().nativeZeroLengthNodeIdsEnabled();
 		LmdbNativeCostVector enumeration = scan(scans, scopes)
 				.plus(uncertain(Feature.MEMBERSHIP_TEST, multiply(canonicalEnumeration ? 2D : 4D, scans)));
 		return canonicalEnumeration ? enumeration
