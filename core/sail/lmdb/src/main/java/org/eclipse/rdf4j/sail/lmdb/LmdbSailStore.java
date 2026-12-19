@@ -6846,12 +6846,14 @@ class LmdbSailStore implements SailStore {
 			// Check this self-deadlock boundary before growth admission can wait for the same writer to finish.
 			throw retryDictionaryCheckpointAdmission();
 		}
-		ReadViewLease growthLease = mapGrowthCoordinator.registerView(observer, readAttempt, currentWriterOwner());
-		boolean handedOff = false;
-		try {
-			int straddled = 0;
-			while (true) {
-				long expectedPublicationVersion = awaitStablePublication();
+		int straddled = 0;
+		while (true) {
+			// A publishing writer may need to grow the map and drain pending views. Wait without a lease,
+			// including when a publication straddled the previous pair of native starts.
+			long expectedPublicationVersion = awaitStablePublication();
+			ReadViewLease growthLease = mapGrowthCoordinator.registerView(observer, readAttempt, currentWriterOwner());
+			boolean handedOff = false;
+			try {
 				// Both native snapshots must belong to one publication. Normally the reader proves that afterwards:
 				// it starts them without the gate and keeps them only if the publication sequence did not move
 				// meanwhile. A reader that keeps losing to publications falls back to excluding them with the gate.
@@ -6925,10 +6927,10 @@ class LmdbSailStore implements SailStore {
 				} catch (IOException e) {
 					throw new SailException("Unable to admit an LMDB read snapshot", e);
 				}
-			}
-		} finally {
-			if (!handedOff) {
-				growthLease.release();
+			} finally {
+				if (!handedOff) {
+					growthLease.release();
+				}
 			}
 		}
 	}
