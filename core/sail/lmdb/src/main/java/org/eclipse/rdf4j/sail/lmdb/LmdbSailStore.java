@@ -14158,7 +14158,9 @@ class LmdbSailStore implements SailStore {
 
 	private OptionalLong accessDegreeSquareSum(LmdbAdjacencyReadView view, boolean explicit, StorageRequest request) {
 		NativeLmdbQuerySource.checkpointCancellation();
-		if (view == null || !unrestrictedQuads(request) || request.subject() >= 0 || request.object() >= 0) {
+		if (view == null || request.graphScope() != GraphScope.QUADS || request.range() != null
+				|| request.subject() != LmdbValue.UNKNOWN_ID || request.object() != LmdbValue.UNKNOWN_ID
+				|| request.context() != LmdbValue.UNKNOWN_ID) {
 			return OptionalLong.empty();
 		}
 		return directAdjacency.exactDegreeSquareSum(view, request.predicate(), request.bySubject(), explicit);
