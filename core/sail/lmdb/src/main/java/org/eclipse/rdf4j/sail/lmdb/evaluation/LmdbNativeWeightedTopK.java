@@ -44,6 +44,7 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 	private final boolean[] compare;
 	private final long[] bounds = new long[2];
 	private long pruned;
+	private long workerLabels;
 	private int output;
 
 	private LmdbNativeWeightedTopK(NativeGroupIteration owner, KernelRuntime.LongIntMap groups, int capacity,
@@ -134,6 +135,10 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyExtremaWorkersActual", workers);
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyExtremaSkippedActual",
 							reduction.pruned);
+					if (parallel) {
+						LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "adjacencyExtremaWorkerLabelsActual",
+								reduction.workerLabels);
+					}
 					var result = new Result(reduction.rank(), route);
 					phase.complete();
 					return result;
@@ -268,6 +273,7 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 
 	private void merge(LmdbNativeWeightedTopK part) {
 		pruned += part.pruned;
+		workerLabels += part.workerLabels;
 		for (int i = 0; i < part.groups.size(); i++) {
 			owner.cancellation.poll(i);
 			int group = groups.getOrInsert(part.groups.keyAt(i));
@@ -430,6 +436,7 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 		}
 
 		private String label(long id) {
+			workerLabels++;
 			if (codec != null) {
 				String text = codec.decode(id, ValuePosition.SUBJECT).label();
 				if (text != null) {
@@ -437,6 +444,21 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 				}
 			}
 			return values.value(id, ValuePosition.SUBJECT).stringValue();
+		}
+
+		// A witnessed page endpoint may already be a worker extremum. Borrow its bounded label
+		// from any group on this page without retaining another per-page or per-group cache.
+		private String boundLabel(long id, long candidates) {
+			for (long bits = candidates; bits != 0; bits &= bits - 1) {
+				int group = Long.numberOfTrailingZeros(bits);
+				if (minima[group] == id && low[group] != null) {
+					return low[group];
+				}
+				if (maxima[group] == id && high[group] != null) {
+					return high[group];
+				}
+			}
+			return label(id);
 		}
 
 		private String minimum(int group) {
@@ -478,8 +500,8 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 					if (candidates == 0) {
 						continue;
 					}
-					String lower = label(bounds[0]);
-					String upper = label(bounds[1]);
+					String lower = boundLabel(bounds[0], candidates);
+					String upper = bounds[0] == bounds[1] ? lower : boundLabel(bounds[1], candidates);
 					for (long bits = candidates; bits != 0; bits &= bits - 1) {
 						int group = Long.numberOfTrailingZeros(bits);
 						if (lower.compareTo(minimum(group)) >= 0 && upper.compareTo(maximum(group)) <= 0) {
