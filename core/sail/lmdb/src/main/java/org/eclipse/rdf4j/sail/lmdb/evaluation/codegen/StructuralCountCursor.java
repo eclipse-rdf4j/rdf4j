@@ -42,6 +42,32 @@ public final class StructuralCountCursor implements AutoCloseable {
 	/** Exact total for all lanes of a complete page, or -1 if the consumer must sum the requested lanes. */
 	public long batchTotal = -1L;
 
+	/**
+	 * Optional page cursor observations for one input in one claimed key range. Row totals cover copyRootCounts
+	 * only. A zero here says nothing about work performed by runs, membership words or degree planes.
+	 */
+	@InternalUseOnly
+	public static final class PageCopies {
+		public int seekHeaders;
+		public long scanHeaders;
+		public long pageNeighbors;
+		public long firstPage = -1;
+		public long lastPage = -1;
+		public long copiedRows;
+		public long batchRows;
+	}
+
+	private int seekHeaders;
+	private PageCopies pageCopies;
+
+	/** Attach after opening or moving the range and before consuming its first batch. */
+	@InternalUseOnly
+	public PageCopies observePageCopies() {
+		pageCopies = new PageCopies();
+		pageCopies.seekHeaders = seekHeaders;
+		return pageCopies;
+	}
+
 	public long pagesVisited;
 	public long pagesSkipped;
 	public long iriPrefixPagesResolved;
@@ -148,6 +174,8 @@ public final class StructuralCountCursor implements AutoCloseable {
 			throw new IllegalStateException("Closed structural cursor");
 		}
 		closeRange();
+		seekHeaders = 0;
+		pageCopies = null;
 		this.lower = lower;
 		this.upper = upper;
 		index = limit = row = rows = 0;
@@ -194,6 +222,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 				if (header == null || !header.advance()) {
 					return adjacency.openPageCursor();
 				}
+				seekHeaders++;
 				if (Long.compareUnsigned(header.firstRow(), lower) < 0) {
 					low = mid + 1L;
 				} else {
@@ -319,6 +348,9 @@ public final class StructuralCountCursor implements AutoCloseable {
 	private void advancePage() {
 		while (pages.advance()) {
 			pagesVisited++;
+			if (pageCopies != null) {
+				pageCopies.scanHeaders++;
+			}
 			pageOrdinal++;
 			KernelRuntime.checkCancelled(cancellation);
 			rows = pages.rowCount();
@@ -387,6 +419,13 @@ public final class StructuralCountCursor implements AutoCloseable {
 		if (n <= 0 || n > requested) {
 			throw new IllegalStateException("Invalid structural root-count batch size " + n);
 		}
+		if (pageCopies != null) {
+			if (pageCopies.firstPage < 0) {
+				pageCopies.firstPage = pageOrdinal;
+			}
+			pageCopies.lastPage = pageOrdinal;
+			pageCopies.copiedRows += n;
+		}
 		unit = rows == pageQuads && carry == 0L;
 		if (unfilteredPage && (!diagonal || disjoint) && Long.compareUnsigned(keys[0], lower) >= 0
 				&& Long.compareUnsigned(keys[n - 1], upper) < 0) {
@@ -439,6 +478,10 @@ public final class StructuralCountCursor implements AutoCloseable {
 				batchTotal = -1L;
 			}
 		}
+		if (pageCopies != null) {
+			// Count published lanes after filtering, clipping and holding back a continuing root.
+			pageCopies.batchRows += limit;
+		}
 	}
 
 	private boolean acceptsNeighbor(long key, long neighbor) {
@@ -451,6 +494,9 @@ public final class StructuralCountCursor implements AutoCloseable {
 	private long pageWeight(int pageRow, long key, long total) {
 		if (!unfilteredPage && !filterRoot) {
 			int fibers = pages.rowFiberCount(pageRow);
+			if (pageCopies != null) {
+				pageCopies.pageNeighbors += fibers;
+			}
 			boolean unitWeights = pages.hasUnitFiberWeights();
 			long weight = 0L;
 			for (int i = 0; i < fibers; i++) {
@@ -486,6 +532,9 @@ public final class StructuralCountCursor implements AutoCloseable {
 		int high = pages.rowFiberCount(pageRow) - 1;
 		while (low <= high) {
 			int mid = (low + high) >>> 1;
+			if (pageCopies != null) {
+				pageCopies.pageNeighbors++;
+			}
 			int cmp = Long.compareUnsigned(pages.neighborAt(pageRow, mid), key);
 			if (cmp == 0) {
 				return pages.hasUnitFiberWeights() ? 1L : pages.fiberContextCount(pageRow, mid);

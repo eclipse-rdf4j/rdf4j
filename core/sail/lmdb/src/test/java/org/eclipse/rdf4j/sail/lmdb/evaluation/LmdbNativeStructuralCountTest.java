@@ -88,6 +88,77 @@ class LmdbNativeStructuralCountTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.rootDomains", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.rangePartition.factor", value = "1")
+	void accountsForRepeatedCopiesAtParallelRangeBoundaries() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var a = vf.createIRI("urn:ex:workA");
+			var b = vf.createIRI("urn:ex:workB");
+			connection.begin();
+			for (int i = 0; i < 128; i++) {
+				var subject = vf.createIRI("urn:ex:worker" + i);
+				connection.add(subject, a, vf.createLiteral(1));
+				connection.add(subject, b, vf.createLiteral(2));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+			for (String route : new String[] { LmdbNativeStructuralCount.SERIAL, LmdbNativeStructuralCount.PARALLEL }) {
+				var query = (SailTupleQuery) connection.prepareTupleQuery(
+						"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE { ?s :workA ?a ; :workB ?b }");
+				query.setForcedLmdbExecutionStrategy(route);
+				try (var rows = query.evaluate()) {
+					assertThat(((Literal) rows.next().getValue("c")).longValue()).isEqualTo(128);
+					assertThat(rows.hasNext()).isFalse();
+				}
+				String plan = query.explain(Explanation.Level.Telemetry).toString();
+				int workers = route.equals(LmdbNativeStructuralCount.SERIAL) ? 1 : 2;
+				// Each range copies a full page per input before clipping. One worker may claim both ranges.
+				assertThat(plan).contains("strategy: " + route)
+						.contains("structuralCountRequestedWorkersActual=" + workers)
+						.contains("structuralCountCompletedWorkersActual=" + workers)
+						.contains("structuralCountPageNeighborsActual=0")
+						.contains("structuralCountSeekHeadersActual=" + 2 * (workers - 1))
+						.contains("structuralCountScanHeadersActual=" + 2 * workers)
+						.contains("structuralCountCopiedRowsActual=" + 256 * workers)
+						.contains("structuralCountBatchRowsActual=256")
+						.contains("structuralCountRepeatedBoundaryPagesActual=" + 2 * (workers - 1));
+				if (workers == 1) {
+					assertThat(plan).contains("structuralCountRangesPerWorkerActual=0:1");
+				} else {
+					assertThat(plan).containsPattern("structuralCountRangesPerWorkerActual=(0:1,1:1|0:2,1:0|0:0,1:2)");
+					for (int first = 0; first <= 2; first++) {
+						if (plan.contains("structuralCountRangesPerWorkerActual=0:" + first)) {
+							assertThat(plan).contains("structuralCountIdleWorkersActual=" + (first == 1 ? 0 : 1))
+									.contains("structuralCountCopiedRowsPerWorkerActual=0:" + 256 * first
+											+ ",1:" + 256 * (2 - first));
+						}
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void diagonalRecordsPageNeighborProbes() {
+		try (var connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE { ?s :q ?x FILTER (?s = ?x) }");
+			query.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			try (var rows = query.evaluate()) {
+				assertThat(((Literal) rows.next().getValue("c")).longValue()).isEqualTo(3);
+				assertThat(rows.hasNext()).isFalse();
+			}
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("structuralCountPageNeighborsActual=[1-9]");
+		}
+	}
+
+	@Test
 	void asymmetricCountsProbeOnlyRightKeysAndPreserveLeftWeights() {
 		loadAsymmetricPair();
 		checkSparsePair("OPTIONAL", 517);
