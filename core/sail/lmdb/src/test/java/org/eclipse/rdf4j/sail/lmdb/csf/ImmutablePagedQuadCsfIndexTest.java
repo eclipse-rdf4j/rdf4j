@@ -66,8 +66,12 @@ class ImmutablePagedQuadCsfIndexTest {
 				assertThat(cursor.payloadOpens()).isEqualTo(++opened);
 				long address = cursor.nativeAddress();
 				if (previous != 0 && index.shardForPage(opened - 1) == index.shardForPage(opened - 2)) {
+					assertThat(CompactCsfPageFormat.vectorOffset(previous, CompactCsfPageFormat.ROW_IDS_OFFSET_AT))
+							.isZero();
+					int removed = CsfPayloadLocator.removedBytes(previous);
+					assertThat(removed).isPositive();
 					assertThat(address - previous).isEqualTo(CompactCsfPageFormat.vectorOffset(previous,
-							CompactCsfPageFormat.FIRST_NEIGHBORS_OFFSET_AT));
+							CompactCsfPageFormat.FIRST_NEIGHBORS_OFFSET_AT) - removed);
 				}
 				previous = address;
 				offset += size;
@@ -1903,11 +1907,14 @@ class ImmutablePagedQuadCsfIndexTest {
 					.materializingBuilder(plan, budget)) {
 				feed(materializing, 0, 0, rows);
 				try (ImmutablePagedQuadCsfIndex index = materializing.finishIndex()) {
-					assertThat(index.nativeBytes()).isEqualTo(plan.nativeBytes());
+					long released = budget.releasedNativeBytes.get();
+					assertThat(released).isPositive();
+					assertThat(index.nativeBytes() + released).isEqualTo(plan.nativeBytes());
+					assertThat(index.usedPageBytes() + released).isEqualTo(plan.usedPageBytes());
 					assertThat(index.modeledJavaBytes())
 							.isEqualTo(
 									plan.modeledJavaBytes() - (long) plan.shardCount() * CsfShard.MODELED_JAVA_BYTES);
-					assertThat(budget.liveBytes).hasValue(plan.totalModeledBytes());
+					assertThat(budget.liveBytes).hasValue(plan.totalModeledBytes() - released);
 					assertThat(index.routingDirectoryBytesForTest()).isPositive();
 				}
 			}
@@ -2315,6 +2322,43 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void borrowedRanksSurviveSparseFallbackAndSourceClose() {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		List<Row> rows = new ArrayList<>();
+		for (int i = 1; i <= 5000; i++) {
+			rows.add(new Row(id(1, i * 2L), new long[] { id(1, i) }, new long[] { 0 }));
+		}
+		long extra = id(1, 100_000_000);
+		var insert = new Updates(new int[] { 0 }, new long[] { extra }, new boolean[] { false },
+				new long[][] { { id(1, 7000) } }, new long[][] { { 0 } });
+		ImmutablePagedQuadCsfIndex sparse;
+		try (var source = build(1, 0, 0, rows)) {
+			assertThat(source.rootDomain(0, 0)).isNotNull();
+			assertThat(source.findLocalReference(0, 0, extra)).isZero();
+			sparse = source.rewrite(1, insert, budget).index();
+		}
+		try (sparse; var cursor = new ImmutablePagedQuadCsfIndex.LookupCursor()) {
+			assertThat(sparse.rootDomain(0, 0)).isNull();
+			var keys = sparse.keyDomain(0, 0);
+			var pages = keys.pageCursor();
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.neighborAt(0, 0)).isEqualTo(id(1, 1));
+			assertThat(CsfPayloadLocator.removedBytes(pages.nativeAddress())).isPositive();
+			for (int i = 1; i <= rows.size(); i++) {
+				long key = id(1, i * 2L);
+				assertThat(keys.keyAt(i - 1)).isEqualTo(key);
+				assertThat(keys.lowerBoundOrdinal(key - 128)).isEqualTo(i - 1);
+				assertThat(sparse.findLocalReference(0, 0, key - 128, cursor)).isZero();
+				assertSinglePageRow(sparse, sparse.findLocalReference(0, 0, key, cursor), id(1, i));
+			}
+			assertSinglePageRow(sparse, sparse.findLocalReference(0, 0, extra, cursor), id(1, 7000));
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	@Test
 	void repeatedPageRewritesFlattenShardDependencyChains() {
 		List<Row> rows = new ArrayList<>();
 		for (int row = 0; row < 5_000; row++) {
@@ -2615,15 +2659,27 @@ class ImmutablePagedQuadCsfIndexTest {
 
 	private static final class TrackingBudget implements ImmutablePagedQuadCsfIndex.MemoryBudget {
 		private final AtomicLong liveBytes = new AtomicLong();
+		private final AtomicLong releasedNativeBytes = new AtomicLong();
 
 		@Override
 		public ImmutablePagedQuadCsfIndex.MemoryReservation reserve(long nativeBytes, long modeledJavaBytes) {
 			long total = Math.addExact(nativeBytes, modeledJavaBytes);
 			liveBytes.addAndGet(total);
-			AtomicBoolean closed = new AtomicBoolean();
-			return () -> {
-				if (closed.compareAndSet(false, true)) {
-					liveBytes.addAndGet(-total);
+			return new ImmutablePagedQuadCsfIndex.MemoryReservation() {
+				private long remaining = total;
+
+				@Override
+				public synchronized void releaseUnusedNativeBytes(long bytes) {
+					assertThat(bytes).isBetween(1L, remaining - modeledJavaBytes);
+					remaining -= bytes;
+					liveBytes.addAndGet(-bytes);
+					releasedNativeBytes.addAndGet(bytes);
+				}
+
+				@Override
+				public synchronized void close() {
+					liveBytes.addAndGet(-remaining);
+					remaining = 0;
 				}
 			};
 		}

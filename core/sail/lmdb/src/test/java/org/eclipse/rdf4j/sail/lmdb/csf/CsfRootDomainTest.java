@@ -30,6 +30,73 @@ import org.junit.jupiter.api.parallel.Resources;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class CsfRootDomainTest {
 	@Test
+	void sharedRanksReplacePackedRoots() {
+		String property = "rdf4j.lmdb.directAdjacency.rootDomains";
+		String prior = System.setProperty(property, "false");
+		try (var packed = build()) {
+			System.setProperty(property, "true");
+			try (var index = build()) {
+				assertThat(index.rootDomain(0, 0)).isNotNull().isSameAs(index.rootDomain(1, 0));
+				assertThat(index.nativeBytes()).isLessThan(packed.nativeBytes());
+				long removed = 0;
+				for (int p = 0; p < 3; p++) {
+					var keys = index.keyDomain(p, 0);
+					var pages = keys.pageCursor();
+					var original = packed.keyDomain(p, 0).pageCursor();
+					while (pages.advance()) {
+						assertThat(original.advance()).isTrue();
+						assertThat(pages.neighborAt(0, 0)).isEqualTo(original.neighborAt(0, 0));
+						int bytes = CsfPayloadLocator.packedRootBytes(original.nativeAddress());
+						assertThat(CsfPayloadLocator.removedBytes(pages.nativeAddress())).isEqualTo(bytes);
+						removed += bytes;
+					}
+					assertThat(original.advance()).isFalse();
+					var cursor = keys.cursor();
+					long degreePrefix = 0;
+					int rank = 0;
+					for (int i = 1; i <= 8193; i++) {
+						if (present(p, i)) {
+							assertThat(cursor.advance()).isTrue();
+							assertThat(cursor.key()).isEqualTo(key(i));
+							int degree = p == 1 && i % 3 == 0 ? 2 : 1;
+							assertThat(cursor.edgeCount()).isEqualTo(degree);
+							if (rank % 257 == 0) {
+								assertThat(keys.quadsBeforeKey(rank)).isEqualTo(degreePrefix);
+							}
+							rank++;
+							degreePrefix += degree;
+						}
+					}
+					assertThat(cursor.advance()).isFalse();
+				}
+				assertThat(packed.nativeBytes() - index.nativeBytes()).isEqualTo(removed);
+				assertThat(packed.usedPageBytes() - index.usedPageBytes()).isEqualTo(removed);
+			}
+		} finally {
+			restore(property, prior);
+		}
+	}
+
+	@Test
+	void separatelyMaterializedPredicatesUseOnePhysicalMembershipAfterMerge() {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		try (var index = CsfFragmentTestSupport.buildFragments(2, List.of(
+				builder -> feedPartition(builder, 0), builder -> feedPartition(builder, 1)), (n, j) -> () -> {
+				})) {
+			var shared = index.rootDomain(0, 0);
+			assertThat(shared).isNotNull().isSameAs(index.rootDomain(1, 0));
+			for (int p = 0; p < 2; p++) {
+				var pages = index.keyDomain(p, 0).pageCursor();
+				while (pages.advance()) {
+					assertThat(pages.neighborAt(0, 0)).isEqualTo(130);
+					assertThat(pages.boundRoots()).isSameAs(shared);
+				}
+			}
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	@Test
 	void inverseRanksDoNotReadStoredPageRoots() {
 		try (var index = build()) {
 			var keys = index.keyDomain(0, 0);
@@ -688,15 +755,19 @@ class CsfRootDomainTest {
 
 	private static void feed(ImmutablePagedQuadCsfIndex.Builder builder) {
 		for (int p = 0; p < 3; p++) {
-			for (int i = 1; i <= 8193; i++) {
-				if (present(p, i)) {
-					builder.beginRow(p, 0, key(i));
-					builder.pair(130, 0);
-					if (p == 1 && i % 3 == 0) {
-						builder.pair(258, 0);
-					}
-					builder.endRow();
+			feedPartition(builder, p);
+		}
+	}
+
+	private static void feedPartition(ImmutablePagedQuadCsfIndex.Builder builder, int p) {
+		for (int i = 1; i <= 8193; i++) {
+			if (present(p, i)) {
+				builder.beginRow(p, 0, key(i));
+				builder.pair(130, 0);
+				if (p == 1 && i % 3 == 0) {
+					builder.pair(258, 0);
 				}
+				builder.endRow();
 			}
 		}
 	}

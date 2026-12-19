@@ -24,8 +24,8 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
  * <p>
  * A shard owns a small native page directory and either owns or references each immutable compressed page. A
  * copy-on-write replacement copies the directory, materializes only changed pages, and retains the old shard for every
- * unchanged page address. Lookups never traverse the ownership chain: directory entries contain direct native page
- * addresses. Periodic shard-local flattening copies the current pages into one self-contained allocation when retained
+ * unchanged page address. Directory entries directly address degrees and payloads. Only a borrowed root
+ * read may need to resolve its original membership through the bounded ownership chain. Periodic shard-local flattening copies the current pages into one self-contained allocation when retained
  * obsolete page versions or chain depth become material.
  */
 final class CsfShard {
@@ -72,22 +72,25 @@ final class CsfShard {
 			"org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardMinRetainedWasteBytes", 4L << 20, 0,
 			Long.MAX_VALUE);
 
-	private final long address;
+	// Relocated only while privately owned, before publication. Borrowed pages keep their own rank space.
+	private volatile CsfRootDomain roots;
+	private long omitted;
+	private long address;
 	/** Native bytes allocated exclusively for this shard version: its directory and newly materialized pages. */
-	private final long exclusiveNativeBytes;
+	private long exclusiveNativeBytes;
 	/** Logical current-page footprint: directory plus every referenced page capacity, shared or owned. */
-	private final long nativeBytes;
-	private final long usedPageBytes;
+	private long nativeBytes;
+	private long usedPageBytes;
 	private final int pageCount;
 	private final long rowCount;
 	private final long quadCount;
 	private final long firstRow;
 	private final long lastRow;
 	private final long pageRadixDescriptor;
-	private final long summaries;
+	private long summaries;
 	private final CsfShard[] dependencies;
 	private final int chainDepth;
-	private final long retainedPhysicalBytes;
+	private long retainedPhysicalBytes;
 	private final ImmutablePagedQuadCsfIndex.MemoryReservation reservation;
 	private final AtomicLong references = new AtomicLong(1);
 
@@ -296,7 +299,7 @@ final class CsfShard {
 					if (image != null) {
 						UnsafeAccess.copyFromArray(image.bytes(), 0, pageAddress, image.bytes().length);
 					} else {
-						CsfPayloadLocator.stageCopy(source, pageAddress, used);
+						CsfPayloadLocator.stageCopy(source, pageAddress, used, spec.source.domainFor(source));
 					}
 					outputPageBytes = Math.addExact(outputPageBytes, capacity);
 				} else {
@@ -346,6 +349,100 @@ final class CsfShard {
 		}
 	}
 
+	long omittedBytes() {
+		return omitted;
+	}
+
+	// Fragment readers may still own the original route. Replace only an equal immutable domain,
+	// never the published native pages, and pin the new domain before dropping this shard's old pin.
+	synchronized void shareRoots(CsfRootDomain canonical) {
+		var existing = roots;
+		if (existing != null && existing != canonical && existing.equals(canonical)) {
+			canonical.retain();
+			roots = canonical;
+			existing.release();
+		}
+	}
+
+	/** Seal newly written pages in place. The suffix remains contiguous in reverse publication order. */
+	void compactRoots(CsfRootDomain domain) {
+		if (roots != null || omitted != 0) {
+			throw new IllegalStateException("CSF shard already compacted");
+		}
+		// An independently streamed fragment can begin inside an extent owned by a previous fragment.
+		if (pageIsContinuation(0) && domain.rank(pageFirstRow(0)) < 0) {
+			return;
+		}
+		long saved = 0;
+		for (int page = 0; page < pageCount; page++) {
+			long header = pageAddress(page);
+			if (owns(header)) {
+				saved += CsfPayloadLocator.packedRootBytes(header);
+			}
+		}
+		if (saved == 0) {
+			return;
+		}
+		long next = address + pageAreaOffset(pageCount);
+		for (int page = 0; page < pageCount; page++) {
+			long source = pageAddress(page);
+			if (owns(source)) {
+				int rank = domain.rank(pageFirstRow(page));
+				if (rank < 0) {
+					throw new IllegalStateException("CSF page outside admitted membership");
+				}
+				int length = CsfPayloadLocator.prefixBytes(source) - CsfPayloadLocator.packedRootBytes(source);
+				CsfPayloadLocator.compact(source, next, saved, rank);
+				UnsafeAccess.putLongLE(entry(page) + PAGE_ADDRESS_AT, next);
+				next += length;
+			}
+		}
+		UnsafeAccess.copyMemory(next + saved, next, address + exclusiveNativeBytes - next - saved);
+		long old = address;
+		address = UnsafeAccess.shrink(old, exclusiveNativeBytes - saved + PackedLongVector.READ_TAIL_PADDING);
+		summaries = address + summaryOffset(pageCount);
+		if (old != address) {
+			for (int page = 0; page < pageCount; page++) {
+				long header = pageAddress(page);
+				if (Long.compareUnsigned(header - old, exclusiveNativeBytes) < 0) {
+					UnsafeAccess.putLongLE(entry(page) + PAGE_ADDRESS_AT, address + (header - old));
+				}
+			}
+		}
+		domain.retain();
+		roots = domain;
+		omitted = saved;
+		nativeBytes -= saved;
+		usedPageBytes -= saved;
+		exclusiveNativeBytes -= saved;
+		retainedPhysicalBytes -= saved;
+		reservation.releaseUnusedNativeBytes(saved);
+	}
+
+	CsfRootDomain domainFor(long header) {
+		if (CsfPayloadLocator.removedBytes(header) == 0) {
+			return null;
+		}
+		var domain = owningDomain(header);
+		if (domain == null) {
+			throw new IllegalStateException("unowned compact CSF page");
+		}
+		return domain;
+	}
+
+	private CsfRootDomain owningDomain(long header) {
+		if (owns(header)) {
+			return roots;
+		}
+		for (var dependency : dependencies) {
+			var domain = dependency.owningDomain(header);
+			if (domain != null) {
+				return domain;
+			}
+		}
+		return null;
+	}
+
 	long nativeBytes() {
 		return nativeBytes;
 	}
@@ -387,7 +484,8 @@ final class CsfShard {
 	}
 
 	void page(int localPage, CompactCsfPageReader target) {
-		target.bindTrusted(validatedPageAddress(localPage));
+		long header = validatedPageAddress(localPage);
+		target.bindTrusted(header, domainFor(header));
 	}
 
 	/** Every page passed full structural validation before the immutable shard was published. */
@@ -412,7 +510,15 @@ final class CsfShard {
 
 	/** Random row-id access without allocating a transient page reader after one-time validation. */
 	long rowAt(int localPage, int localRow) {
-		return CompactCsfPageReader.trustedRowAt(validatedPageAddress(localPage), localRow);
+		long header = validatedPageAddress(localPage);
+		var domain = domainFor(header);
+		if (domain == null) {
+			return CompactCsfPageReader.trustedRowAt(header, localRow);
+		}
+		if (localRow < 0 || localRow >= summaryInt(localPage, CompactCsfPageFormat.ROW_COUNT_AT)) {
+			throw new IllegalArgumentException("row out of range");
+		}
+		return domain.select(CsfPayloadLocator.firstRank(header) + localRow);
 	}
 
 	boolean pageIsContinuation(int localPage) {
@@ -432,6 +538,10 @@ final class CsfShard {
 	int findRow(int localPage, long row) {
 		long pageAddress = validatedPageAddress(localPage);
 		int rows = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ROW_COUNT_AT);
+		var domain = domainFor(pageAddress);
+		if (domain != null) {
+			return CsfPayloadLocator.find(domain, pageAddress, rows, row);
+		}
 		long rowIds = pageAddress
 				+ CompactCsfPageFormat.vectorOffset(pageAddress, CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
 		int descriptor = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
@@ -610,6 +720,9 @@ final class CsfShard {
 			throw new IllegalStateException("CSF shard released more times than retained");
 		}
 		if (remaining == 0) {
+			if (roots != null) {
+				roots.release();
+			}
 			UnsafeAccess.free(address);
 			for (CsfShard dependency : dependencies) {
 				dependency.release();
@@ -657,6 +770,11 @@ final class CsfShard {
 				firstRow = pageFirst;
 			}
 			lastRow = pageLast;
+			if (spec.shared() && !flatten) {
+				int omittedBytes = CsfPayloadLocator.removedBytes(source);
+				pageCapacity -= omittedBytes;
+				pageUsed -= omittedBytes;
+			}
 			capacity = Math.addExact(capacity, pageCapacity);
 			if (image != null || flatten) {
 				ownedCapacity = Math.addExact(ownedCapacity, pageCapacity);

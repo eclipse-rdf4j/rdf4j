@@ -350,7 +350,7 @@ final class CsfRootDomain {
 		return (128L + 8L * DICTIONARY_SIZE + 4L * words + 8L * blocks + 7L) & ~7L;
 	}
 
-	private synchronized void release() {
+	synchronized void release() {
 		if (--owners == 0) {
 			if (changes != null) {
 				changes.release();
@@ -367,7 +367,7 @@ final class CsfRootDomain {
 		}
 	}
 
-	private synchronized void retain() {
+	synchronized void retain() {
 		if (owners == 0) {
 			throw new IllegalStateException("cannot retain an unowned root domain");
 		}
