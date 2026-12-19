@@ -49,6 +49,54 @@ class LmdbNativeStructuralKernelTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void outerWordsPreserveClippedLeftBags() {
+		for (var op : new Op[] { Op.OPTIONAL, Op.EXISTS, Op.NOT_EXISTS }) {
+			for (int left : new int[] { 0, 1 }) {
+				var expr = new Binary(op, left == 0 ? A : B, left == 0 ? B : A);
+				var program = new LmdbNativeStructuralKernel(expr, 2, left, false);
+				var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+				assertThat(compiled).isNotSameAs(program);
+				for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+					try {
+						for (int cut : new int[] { 0, 63, 64, 65, 128, 192 }) {
+							checkOuter(kernel, program, op, left, 0, cut);
+							checkOuter(kernel, program, op, left, cut, 192);
+						}
+					} finally {
+						kernel.close();
+					}
+				}
+			}
+		}
+	}
+
+	private static void checkOuter(StructuralCountKernel kernel, LmdbNativeStructuralKernel program, Op op,
+			int left, int from, int to) {
+		BigInteger expected = BigInteger.ZERO;
+		int matches = 0;
+		for (int lane = from; lane < to; lane++) {
+			long right = weight(lane, 1 - left);
+			long factor = switch (op) {
+			case OPTIONAL -> Math.max(1L, right);
+			case EXISTS -> right == 0 ? 0 : 1;
+			case NOT_EXISTS -> right == 0 ? 1 : 0;
+			default -> throw new AssertionError(op);
+			};
+			var product = BigInteger.valueOf(weight(lane, left)).multiply(BigInteger.valueOf(factor));
+			expected = expected.add(product);
+			matches += product.signum();
+		}
+		try (var a = words(0, from, to, left == 0 || op == Op.OPTIONAL);
+				var b = words(1, from, to, left == 1 || op == Op.OPTIONAL)) {
+			a.countEntries = new StructuralCountCursor.CountEntries();
+			assertThat(kernel.count(new StructuralCountCursor[] { a, b }, program::wide)).isEqualTo(expected);
+			assertThat(a.countEntries.rootWordRows).isEqualTo(matches);
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void clippedRootWordsUseOnlySurvivingRanks() {
 		for (boolean union : new boolean[] { false, true }) {
 			var expr = new Binary(Op.JOIN, new Binary(union ? Op.UNION : Op.JOIN, A, B), C);
@@ -99,6 +147,10 @@ class LmdbNativeStructuralKernelTest {
 	}
 
 	private static StructuralCountCursor words(int input, int from, int to) {
+		return words(input, from, to, true);
+	}
+
+	private static StructuralCountCursor words(int input, int from, int to, boolean weighted) {
 		var adjacency = mock(NativeAdjacency.class);
 		var pages = mock(AdjacencyPageCursor.class);
 		when(adjacency.openPageCursor()).thenReturn(pages);
@@ -159,6 +211,7 @@ class LmdbNativeStructuralKernelTest {
 
 			@Override
 			public long degree(long ordinal) {
+				assertThat(weighted).as("presence-only witness degree").isTrue();
 				assertThat(ordinal).isBetween((long) rank, rank + Long.bitCount(bits) - 1L);
 				return degrees[(int) ordinal];
 			}
