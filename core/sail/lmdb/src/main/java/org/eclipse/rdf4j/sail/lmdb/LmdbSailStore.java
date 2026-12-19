@@ -389,7 +389,15 @@ class LmdbSailStore implements SailStore {
 		}
 
 		void markWriteIntent() {
-			mapGrowthCoordinator.markWriteIntent(this);
+			markWriteIntent(false);
+		}
+
+		/**
+		 * @param mayWait whether the transaction has observed nothing and holds no read view, so that its first write
+		 *                can wait for a started growth instead of failing with a retryable conflict
+		 */
+		void markWriteIntent(boolean mayWait) {
+			mapGrowthCoordinator.markWriteIntent(this, mayWait);
 		}
 
 		boolean cleanupProducerAdmitted() {
@@ -966,7 +974,7 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
-		private void markWriteIntent(ReadAttemptLease attempt) {
+		private void markWriteIntent(ReadAttemptLease attempt, boolean mayWait) {
 			if (attempt.writing) {
 				// Every statement of a writing transaction re-enters here. The upgrade check and the growth signal
 				// already happened on the first intent, so only the admission checks remain. Taking the lock and
@@ -980,12 +988,13 @@ class LmdbSailStore implements SailStore {
 			lock.lock();
 			try {
 				checkAdmission();
+				if (mayWait && upgradesFrozen(attempt)) {
+					awaitUpgradeAdmission(attempt);
+				}
 				if (attempt.completed || transactions.get(attempt.owner) != attempt) {
 					throw new SailException("The LMDB transaction attempt has already finished");
 				}
-				if (!attempt.writing && episode != null && (episode.phase == GrowthPhase.EMERGENCY
-						|| episode.managed && (episode.phase != GrowthPhase.DRAIN_WRITERS
-								|| episode.parkedAttempts.containsKey(attempt)))) {
+				if (!attempt.writing && upgradesFrozen(attempt)) {
 					throw new SailConflictException(
 							"LMDB map growth has frozen transaction upgrades; retry the transaction");
 				}
@@ -993,6 +1002,39 @@ class LmdbSailStore implements SailStore {
 				changed.signalAll();
 			} finally {
 				lock.unlock();
+			}
+		}
+
+		private boolean upgradesFrozen(ReadAttemptLease attempt) {
+			return episode != null && (episode.phase == GrowthPhase.EMERGENCY
+					|| episode.managed && (episode.phase != GrowthPhase.DRAIN_WRITERS
+							|| episode.parkedAttempts.containsKey(attempt)));
+		}
+
+		/** Waits like a new transaction would. Returns early if this thread itself does work the growth depends on. */
+		private void awaitUpgradeAdmission(ReadAttemptLease attempt) {
+			Object writerOwner = currentWriterOwner();
+			if (activeReadView.get() != null || writerOwner != null && writerOwner != attempt.owner) {
+				return;
+			}
+			long waitStartNanos = System.nanoTime();
+			mapGrowthMetrics.admissionWaitStarted();
+			try {
+				while (!attempt.completed && upgradesFrozen(attempt)) {
+					GrowthEpisode waitingOn = episode;
+					awaitChange(Long.MAX_VALUE);
+					throwIfGrowthFailed(waitingOn);
+					checkAdmission();
+				}
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				throw new InterruptedSailException("Interrupted while waiting for LMDB map growth", e);
+			} finally {
+				try {
+					mapGrowthMetrics.recordAdmissionWait(System.nanoTime() - waitStartNanos);
+				} finally {
+					mapGrowthMetrics.admissionWaitFinished();
+				}
 			}
 		}
 
@@ -1103,7 +1145,7 @@ class LmdbSailStore implements SailStore {
 			try {
 				ReadAttemptLease attempt = transactions.get(owner);
 				if (attempt != null) {
-					markWriteIntent(attempt);
+					markWriteIntent(attempt, false);
 				} else if (!directWriters.containsKey(owner) && !queuedWriters.containsKey(owner)
 						&& !bufferedWriters.containsKey(owner)) {
 					awaitAttemptAdmission(owner);
