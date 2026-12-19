@@ -58,6 +58,7 @@ final class LmdbNativeGroupedLengthFold {
 		if (quads <= 0L || groups <= 0L || values <= 0L || groups > quads || values > quads) {
 			return null;
 		}
+		boolean pageLengths = false;
 		// An incoming page covers all copies of its value, including graph multiplicities.
 		// Filtered datasets need per-group counts after applying the context restriction.
 		if (contexts == null && plane.groupBySubject() && demand.length()) {
@@ -69,6 +70,7 @@ final class LmdbNativeGroupedLengthFold {
 					if (sum >= 0) {
 						return new Metadata(new Summary(groups, quads, BigInteger.valueOf(sum)));
 					}
+					pageLengths = incoming.pageCount() > 1 && incoming.lexicalPageCount() > 0;
 				}
 			}
 		}
@@ -94,11 +96,12 @@ final class LmdbNativeGroupedLengthFold {
 				Scan weightedScan = new Scan(weighted, true, values, values, values, values, groups, quads, true);
 				if ((orderedScan == null || weightedScan.work().beats(orderedScan.work()))
 						&& immutablePageView(row, predicate, !plane.groupBySubject())) {
-					return new Recipe(row, predicate, groupField, valueField, plane, weightedScan);
+					return new Recipe(row, predicate, groupField, valueField, plane, weightedScan, pageLengths);
 				}
 			}
 		}
-		return orderedScan == null ? null : new Recipe(row, predicate, groupField, valueField, plane, orderedScan);
+		return orderedScan == null ? null
+				: new Recipe(row, predicate, groupField, valueField, plane, orderedScan, false);
 	}
 
 	private static boolean immutablePageView(RowState row, long predicate, boolean bySubject) throws IOException {
@@ -153,8 +156,8 @@ final class LmdbNativeGroupedLengthFold {
 		}
 	}
 
-	private record Recipe(RowState row, long predicate, int groupField, int valueField, Plane plane, Scan scan)
-			implements PreparedScope {
+	private record Recipe(RowState row, long predicate, int groupField, int valueField, Plane plane, Scan scan,
+			boolean pageLengths) implements PreparedScope {
 		@Override
 		public LmdbNativeWork estimateWork() {
 			return scan.work();
@@ -200,7 +203,10 @@ final class LmdbNativeGroupedLengthFold {
 				Summary result;
 				if (scan.weighted) {
 					try (var weighted = NativeExecutionPhaseEvent.startNested(WEIGHTED_PHASE, cancellation)) {
-						result = tryParallel(cancellation);
+						result = pageLengths ? tryPages(cancellation) : null;
+						if (result == null) {
+							result = tryParallel(cancellation);
+						}
 						if (result == null) {
 							result = foldRuns(row.source, cursor, scan.highRuns, cancellation);
 						}
@@ -220,6 +226,66 @@ final class LmdbNativeGroupedLengthFold {
 				LmdbNativeProbeDeadline.poll(0);
 				phase.complete();
 				return result;
+			}
+		}
+
+		// The prefix cursor stays at its initial position until the complete visible sweep is certified.
+		// A value may span several pages, so count page-local quads, never distinct roots or separators.
+		private Summary tryPages(NativeCancellationToken cancellation) throws IOException {
+			var source = row.source;
+			var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+			try (var memory = ledger.reserveIfAvailable(WORKER_BYTES)) {
+				if (memory == null) {
+					return null;
+				}
+				try (var probe = source.newProbe(NativeLmdbQuerySource.captureCursorCancellation(cancellation));
+						var incoming = probe.adjacency(predicate, false)) {
+					if (!LmdbNativeDistinctRootCount.eligible(incoming) || incoming.keyCount() != scan.highRuns
+							|| incoming.quadCount() != scan.rows) {
+						return null;
+					}
+					long count = incoming.pageCount();
+					long rows = 0L;
+					var sum = new NativeExactIntegerSum();
+					try (var pages = incoming.openPageCursor();
+							var reader = source.openWorkerDictionaryReader();
+							var phase = NativeExecutionPhaseEvent.startNested(WEIGHTED_PHASE + "-pages",
+									cancellation)) {
+						if (pages == null) {
+							return null;
+						}
+						for (long page = 0; page < count; page++) {
+							cancellation.check();
+							LmdbNativeProbeDeadline.poll((int) page);
+							if (!pages.advance()) {
+								return null;
+							}
+							long quads = pages.quadCount();
+							rows = Math.addExact(rows, quads);
+							long contribution = incoming.lexicalLengthSum(page);
+							if (contribution >= 0L) {
+								sum.add(contribution);
+								continue;
+							}
+							long remaining = quads;
+							for (int i = 0; i < pages.rowCount(); i++) {
+								cancellation.poll(i);
+								LmdbNativeProbeDeadline.poll(i);
+								long copies = pages.rowQuadCount(i);
+								remaining -= copies;
+								sum.addProduct(length(source, pages.rowAt(i), ValuePosition.OBJECT), copies);
+							}
+							if (remaining != 0L) {
+								return null;
+							}
+						}
+						if (rows != scan.rows || pages.advance()) {
+							return null;
+						}
+						phase.complete();
+						return new Summary(0L, rows, sum.integer());
+					}
+				}
 			}
 		}
 
@@ -361,6 +427,15 @@ final class LmdbNativeGroupedLengthFold {
 			}
 		}
 
+		private static int length(NativeLmdbQuerySource source, long id, int position) {
+			int length = LmdbNativeValueCodec.lexical(source, id, true, NativeLexicalOps.LENGTH);
+			if (length >= 0) {
+				return length;
+			}
+			String label = source.lazyValue(id, position).stringValue();
+			return label.codePointCount(0, label.length());
+		}
+
 		private Summary accumulate(NativeLmdbQuerySource source, LmdbPrefixRunCursor cursor, long expectedValues,
 				NativeCancellationToken cancellation) throws IOException {
 			int position = plane.groupBySubject() ? ValuePosition.OBJECT : ValuePosition.SUBJECT;
@@ -377,12 +452,7 @@ final class LmdbNativeGroupedLengthFold {
 				rows = Math.addExact(rows, copies);
 				if (scan.lengths) {
 					long id = cursor.prefixValue(valueField);
-					int length = LmdbNativeValueCodec.lexical(source, id, true, NativeLexicalOps.LENGTH);
-					if (length < 0) {
-						String label = source.lazyValue(id, position).stringValue();
-						length = label.codePointCount(0, label.length());
-					}
-					codePoints.addProduct(length, copies);
+					codePoints.addProduct(length(source, id, position), copies);
 				}
 				if (!scan.weighted) {
 					long group = cursor.prefixValue(groupField);
