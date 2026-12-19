@@ -179,8 +179,41 @@ class CsfRootDomainTest {
 			assertThat(actual[0]).isEqualTo(-1);
 			for (int i = 0; i < length; i++) {
 				assertThat(actual[i + 1]).isEqualTo(domain.select(from + i));
+				if (i > 0) {
+					long start = CsfRootDomain.offset(base, actual[i]) + 1;
+					long slot = CsfRootDomain.offset(base, actual[i + 1]);
+					boolean nearby = (slot >>> 6) - (start >>> 6) <= 8;
+					assertThat(domain.nextKey(actual[i])).isEqualTo(nearby ? actual[i + 1] : 0);
+				}
 			}
 			assertThat(actual[length + 1]).isEqualTo(-1);
+		}
+	}
+
+	@Test
+	void sequentialCursorDoesNotReselectEverySharedKey() {
+		try (var index = build()) {
+			var keys = index.keyDomain(1, 0);
+			var cursor = keys.cursor(1, 1030);
+			assertThat(cursor.advance()).isTrue();
+			assertThat(cursor.key()).isEqualTo(key(2));
+			assertThat(cursor.boundRoots()).isSameAs(index.rootDomain(0, 0)).isNotNull();
+			try (var locator = mockStatic(CsfPayloadLocator.class, CALLS_REAL_METHODS)) {
+				for (int rank = 2; rank < 1024; rank++) {
+					assertThat(cursor.advance()).isTrue();
+					int id = rank + 1 + rank / 12;
+					assertThat(cursor.key()).isEqualTo(key(id));
+					assertThat(cursor.edgeCount()).isEqualTo(id % 3 == 0 ? 2 : 1);
+				}
+				long header = cursor.nativeAddress();
+				locator.verify(() -> CsfPayloadLocator.firstRank(header), atMostOnce());
+			}
+			assertThat(cursor.fillRootCounts(new long[3], 0, new long[3], 0, 3)).isEqualTo(3);
+			for (int rank = 1027; rank < 1030; rank++) {
+				assertThat(cursor.advance()).isTrue();
+				assertThat(cursor.key()).isEqualTo(key(rank + 1 + rank / 12));
+			}
+			assertThat(cursor.advance()).isFalse();
 		}
 	}
 

@@ -27,6 +27,7 @@ final class CsfRootDomain {
 	// For repetitive domains the low four bits of each rank select a bitmap word.
 	private static final int DICTIONARY_SIZE = 16;
 	private static final int MIN_PACKED_WORDS = 512;
+	private static final int MAX_EMPTY_WORDS = 8;
 	// A contiguous domain needs only the first occupied slot and the number of rows.
 	private static final int[] CONTIGUOUS = new int[0];
 	private final long[] words;
@@ -715,6 +716,26 @@ final class CsfRootDomain {
 		return words != null ? words[ranks[word] & 15] : blocks[word / BLOCK_WORDS].word(word % BLOCK_WORDS);
 	}
 
+	/** Given consecutive ranks on one page, return the successor or zero to request an exact rank lookup. */
+	long nextKey(long previous) {
+		if (changes != null) {
+			return 0;
+		}
+		long start = offset(base, previous) + 1;
+		if (selectRanges == CONTIGUOUS) {
+			return keyAtSlot(start);
+		}
+		int word = (int) (start >>> 6);
+		long bits = bitmapWord(word) & (-1L << (start & 63));
+		for (int empty = 0; bits == 0; empty++) {
+			if (empty == MAX_EMPTY_WORDS) {
+				return 0;
+			}
+			bits = bitmapWord(++word);
+		}
+		return keyAtSlot(word * 64L + Long.numberOfTrailingZeros(bits));
+	}
+
 	/** Copies a checked rank interval without materializing a second key directory. */
 	void copyKeys(int rank, int length, long[] target, int offset) {
 		if (changes != null) {
@@ -749,7 +770,7 @@ final class CsfRootDomain {
 				bits = bitmapWord(++word);
 				if (bits != 0) {
 					empty = 0;
-				} else if (++empty == 8) {
+				} else if (++empty == MAX_EMPTY_WORDS) {
 					break;
 				}
 			}
