@@ -275,7 +275,7 @@ class LmdbNativePackedMorselsTest {
 					null, false, null);
 			try (owner) {
 				assertTrue(LmdbNativePackedMorsels.eligible(input, row));
-				var plan = LmdbNativePackedFtree.Planner.planForMorsels(input, row, groups, 2);
+				var plan = LmdbNativePackedFtree.Planner.planForMorsels(input, row, groups, 2, 0L);
 				assertNotNull(plan);
 				try (var runtime = LmdbNativePackedFtree.Runtime.open(plan, row)) {
 					assertNotNull(runtime);
@@ -393,6 +393,86 @@ class LmdbNativePackedMorselsTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(strings = { "optional", "join" })
+	void optionalAndJoinRightSidesKeepTheWeightedLeftRoot(String kind) {
+		long leftPredicate = 1L;
+		long rightPredicate = 2L;
+		var stats = new LmdbNativeFanOutFactsTest.StatsSource(1_000_000L)
+				.predicate(leftPredicate, 1D, 1_000_000L)
+				.predicateByObject(leftPredicate, 200_000D, 5L)
+				.predicate(rightPredicate, 1D, 5L)
+				.adjacencyServed(true);
+		var left = LmdbNativeFactorizedQuoteTest.edge(0, leftPredicate, 1, 1_000_000D);
+		SlotPlan input = "optional".equals(kind)
+				? new LeftJoinPlan(left, LmdbNativeFactorizedQuoteTest.edge(1, rightPredicate, 2, 10D), null, false,
+						null)
+				: new JoinPlan(left, new UnionPlan(LmdbNativeFactorizedQuoteTest.edge(1, rightPredicate, 2, 10D),
+						LmdbNativeFactorizedQuoteTest.edge(1, rightPredicate, 2, 10D)));
+		var row = LmdbNativeFactorizedQuoteTest.row(stats);
+		var specs = new AggregateSpec[] { AggregateSpec.slot("n", 0, false, AggKind.COUNT),
+				AggregateSpec.slot("label", 2, false, AggKind.SAMPLE) };
+		try (var capacity = LmdbNativePackedMorsels.quoteCapacity(input, row, new int[] { 1 }, specs)) {
+			assertNotNull(capacity);
+			assertEquals(5D, capacity.roots(), "the right side only reads the class key, so ?s can stay weighted");
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	/** Six class keys over the 128 subjects; classes k0..k3 are labelled and k1 has two labels. */
+	private void addClassKinds() throws Exception {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			connection.begin();
+			for (int i = 0; i < 128; i++) {
+				connection.add(vf.createIRI(EX, "s" + i), vf.createIRI(EX, "kind"), vf.createIRI(EX, "k" + i % 6));
+			}
+			for (int k = 0; k < 4; k++) {
+				connection.add(vf.createIRI(EX, "k" + k), vf.createIRI(EX, "classLabel"),
+						vf.createLiteral("label" + k));
+			}
+			connection.add(vf.createIRI(EX, "k1"), vf.createIRI(EX, "classLabel"), vf.createLiteral("other"));
+			connection.commit();
+		}
+		assertTrue(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS));
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"SELECT ?c (COUNT(?s) AS ?n) (COUNT(?l) AS ?labels) WHERE { ?s ex:kind ?c "
+					+ "FILTER(!STRSTARTS(STR(?c), \"urn:\")) OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c",
+			"SELECT ?c (COUNT(?s) AS ?n) WHERE { ?s ex:kind ?c OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c",
+			"SELECT ?c (SAMPLE(?l) AS ?label) (COUNT(?s) AS ?n) WHERE { ?s ex:kind ?c FILTER(?c != ex:k1) "
+					+ "OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c",
+			"SELECT ?c (COUNT(?s) AS ?n) WHERE { ?s ex:kind ?c { ?c ex:classLabel ?l } UNION { ?c ex:classLabel ?l } } "
+					+ "GROUP BY ?c" })
+	void optionalClassHistogramPartitionsTheClassKeys(String query) throws Exception {
+		addClassKinds();
+		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long morsels = LmdbNativePackedMorsels.MORSELS.get();
+		assertSameBag(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
+		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > before, "forced aggregate must use packed workers");
+		long partitions = LmdbNativePackedMorsels.MORSELS.get() - morsels;
+		assertTrue(partitions >= 2 && partitions <= 6,
+				"partition the six class keys, not the 128 subjects, got " + partitions + " morsels");
+	}
+
+	@Test
+	void nullableLabelHistogramMatchesSerialParallelAndAutomatic() throws Exception {
+		addClassKinds();
+		String query = "SELECT ?c (COUNT(?s) AS ?n) (SAMPLE(?l) AS ?label) WHERE { ?s ex:kind ?c "
+				+ "FILTER(?c != ex:k1) OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c";
+		// Exclude the one class with two valid SAMPLE choices for exact bag comparisons.
+		var expected = generic(query, null);
+		assertEquals(5, expected.size());
+		assertEquals(2, expected.stream().filter(row -> !row.hasBinding("label")).count());
+		for (String strategy : new String[] { LmdbNativePackedFtree.AGGREGATE_SERIAL,
+				LmdbNativePackedFtree.AGGREGATE_PARALLEL, null }) {
+			assertEquals(canonical(expected), canonical(evaluate(query, strategy, null)), strategy);
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "?s", "?value", "*" })
 	void assuredCountsPartitionTheCompactRoots(String count) {
 		long runs = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
@@ -435,6 +515,148 @@ class LmdbNativePackedMorselsTest {
 			assertTrue(distinct.expected(feature) > weightedWork, "DISTINCT COUNT still needs its argument");
 			assertEquals(weightedWork, assured.expected(feature), "assured COUNT must match COUNT(*) for " + feature);
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "optional", "filteredOptional" })
+	void optionalOverCompactRootQuotesPerGroupKey(String kind) {
+		long leftPredicate = 1L;
+		long rightPredicate = 2L;
+		var stats = new LmdbNativeFanOutFactsTest.StatsSource(1_000_000L)
+				.predicate(leftPredicate, 1D, 1_000_000L)
+				.predicateByObject(leftPredicate, 200_000D, 5L)
+				.predicate(rightPredicate, 1D, 5L)
+				.adjacencyServed(true);
+		SlotPlan left = LmdbNativeFactorizedQuoteTest.edge(0, leftPredicate, 1, 1_000_000D);
+		if ("filteredOptional".equals(kind)) {
+			left = new FilterPlan(left, new NativeBooleanFilter() {
+				@Override
+				public boolean accept(RowState input) {
+					return true;
+				}
+
+				@Override
+				public long batchReadMask() {
+					return 1L << 1;
+				}
+			}, 1L << 1);
+		}
+		var optional = new LeftJoinPlan(left, LmdbNativeFactorizedQuoteTest.edge(1, rightPredicate, 2, 5D), null,
+				false, null);
+		var specs = new AggregateSpec[] { AggregateSpec.slot("n", 0, false, AggKind.COUNT),
+				AggregateSpec.slot("label", 2, false, AggKind.SAMPLE) };
+		var row = LmdbNativeFactorizedQuoteTest.row(stats);
+		try {
+			var quote = LmdbNativeFactorAlgebra.aggregateQuote(optional, row, new int[] { 1 }, specs).streaming();
+			assertTrue(quote.expected(LmdbNativeCostVector.Feature.GROUP_UPDATE) <= 50D,
+					"one group update per class key, got " + quote.expected(LmdbNativeCostVector.Feature.GROUP_UPDATE));
+			assertTrue(quote.expected(LmdbNativeCostVector.Feature.INDEX_SEEK) <= 50D,
+					"one right probe per class key, got " + quote.expected(LmdbNativeCostVector.Feature.INDEX_SEEK));
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void rerootedCompositeParallelQuoteChargesTheRerootedFactors() {
+		String floorProperty = "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition";
+		String priorFloor = System.getProperty(floorProperty);
+		System.setProperty(floorProperty, "1000");
+		long predicate = 1L;
+		var stats = new LmdbNativeFanOutFactsTest.StatsSource(1_000_000L)
+				.predicate(predicate, 1D, 1_000_000L)
+				.predicateByObject(predicate, 200_000D, 5L)
+				.predicate(2L, 1D, 5L)
+				.adjacencyServed(true);
+		// The filter reads both endpoints, so the weighted class-key root cannot be borrowed.
+		SlotPlan left = new FilterPlan(LmdbNativeFactorizedQuoteTest.edge(0, predicate, 1, 1_000_000D),
+				new NativeBooleanFilter() {
+					@Override
+					public boolean accept(RowState input) {
+						return true;
+					}
+
+					@Override
+					public long batchReadMask() {
+						return 0b11L;
+					}
+
+					@Override
+					public boolean parallelWorkerForkable() {
+						return true;
+					}
+				}, 0b11L);
+		SlotPlan input = new LeftJoinPlan(left, LmdbNativeFactorizedQuoteTest.edge(1, 2L, 2, 5D), null, false, null);
+		var specs = new AggregateSpec[] { AggregateSpec.slot("n", 0, false, AggKind.COUNT),
+				AggregateSpec.slot("key", 1, false, AggKind.SAMPLE) };
+		var row = LmdbNativeFactorizedQuoteTest.row(stats);
+		// Grouping by the label keeps the class key (the serial root) unpinned, so the planner may re-root it.
+		int[] groups = { 2 };
+		try {
+			LmdbNativePackedFtree.Plan leafPlan;
+			int workers;
+			// The capacity holds the worker budget, so release it before the proposal quotes its own.
+			try (var capacity = LmdbNativePackedMorsels.quoteCapacity(input, row, groups, specs)) {
+				assertNotNull(capacity);
+				leafPlan = capacity.leafPlan();
+				workers = capacity.workers();
+			}
+			assertNotNull(leafPlan, "a composite input exposes the leaf plan the workers run");
+			assertEquals(0, leafPlan.root.slot, "an ungrouped class key is re-rooted onto ?s");
+			try (var proposal = LmdbNativePackedFtree.proposeParallelAggregate(input, row, groups, specs, null, null)) {
+				assertNotNull(proposal);
+				var quote = proposal.costQuote().streaming();
+				var rerooted = LmdbNativeFactorAlgebra.aggregateQuote(input, row, groups, specs, leafPlan).streaming();
+				for (var feature : LmdbNativeCostVector.Feature.values()) {
+					assertTrue(quote.expected(feature) >= rerooted.expected(feature) / workers,
+							"parallel " + feature + " must charge the re-rooted plan's " + rerooted.expected(feature)
+									+ " over " + workers + " workers, got " + quote.expected(feature));
+				}
+			}
+		} finally {
+			if (priorFloor == null) {
+				System.clearProperty(floorProperty);
+			} else {
+				System.setProperty(floorProperty, priorFloor);
+			}
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void groupedBasicGraphPatternKeepsTheGroupKeyRoot() {
+		String floorProperty = "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition";
+		System.setProperty(floorProperty, "1000");
+		var stats = new LmdbNativeFanOutFactsTest.StatsSource(1_000_000L)
+				.predicate(1L, 1D, 1_000_000L)
+				.predicateByObject(1L, 200_000D, 5L)
+				.predicate(2L, 1D, 1_000_000L)
+				.adjacencyServed(true);
+		var input = new MultiJoinPlan(new PatternPlan[] { LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 1_000_000D),
+				LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, 1_000_000D) }, new MaskedFilter[0]);
+		var specs = new AggregateSpec[] { AggregateSpec.slot("t", 2, false, AggKind.SUM) };
+		var row = LmdbNativeFactorizedQuoteTest.row(stats);
+		try (var capacity = LmdbNativePackedMorsels.quoteCapacity(input, row, new int[] { 1 }, specs)) {
+			assertNotNull(capacity, "the five class keys are split into morsels even below the floor");
+			assertEquals(5D, capacity.roots(), "the GROUP BY key stays the root instead of the million subjects");
+			assertEquals(1, capacity.rootPlan().root.slot);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void groupedBasicGraphPatternPartitionsTheGroupKeys() throws Exception {
+		addClassKinds();
+		System.setProperty("rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", "16");
+		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long morsels = LmdbNativePackedMorsels.MORSELS.get();
+		assertSameBag("SELECT ?c (SUM(?x) AS ?t) WHERE { ?s ex:kind ?c . ?s ex:p ?x } GROUP BY ?c",
+				LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
+		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > before, "forced aggregate must use packed workers");
+		long partitions = LmdbNativePackedMorsels.MORSELS.get() - morsels;
+		assertTrue(partitions >= 2 && partitions <= 6,
+				"partition the six class keys, not the 128 subjects, got " + partitions + " morsels");
 	}
 
 	@Test

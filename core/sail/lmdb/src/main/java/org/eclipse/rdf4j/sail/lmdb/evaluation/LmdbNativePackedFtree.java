@@ -312,7 +312,8 @@ final class LmdbNativePackedFtree {
 			return null;
 		LmdbNativeCostQuote serial = input instanceof MultiJoinPlan multi && !LmdbNativeFactorAlgebra.candidate(input)
 				? aggregateQuote(multi, row, groups, aggregates, capacity.rootPlan())
-				: LmdbNativeFactorAlgebra.aggregateQuote(input, row, groups, aggregates);
+				// Price the plan the workers run, which may be re-rooted away from the serial plan.
+				: LmdbNativeFactorAlgebra.aggregateQuote(input, row, groups, aggregates, capacity.leafPlan());
 		LmdbNativeCostQuote quote = parallelQuote(serial, input, row, capacity, groups,
 				LmdbNativePackedMorsels.usesSharedAggregateStore(row, groups, aggregates));
 		return new LmdbNativeStrategyProposal<>(
@@ -1959,20 +1960,25 @@ final class LmdbNativePackedFtree {
 		}
 
 		static Plan plan(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots) {
-			return plan(multiJoin, row, demandedSlots, 0L, -1L);
-		}
-
-		static Plan planForMorsels(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots, long minimumRoots) {
-			return plan(multiJoin, row, demandedSlots, minimumRoots, -1L);
+			return plan(multiJoin, row, demandedSlots, 0L, -1L, 0L);
 		}
 
 		/** A weighted branch is keyed on its one assured attachment to the containing tree. */
 		static Plan planRooted(MultiJoinPlan multiJoin, RowState row, long rootSlots) {
-			return plan(multiJoin, row, EMPTY_INT_ARRAY, 0L, rootSlots);
+			return plan(multiJoin, row, EMPTY_INT_ARRAY, 0L, rootSlots, 0L);
 		}
 
-		private static Plan plan(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots, long minimumRoots,
-				long rootSlots) {
+		static Plan planForMorsels(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots, long minimumRoots,
+				long pinnedRootMask) {
+			return plan(multiJoin, row, demandedSlots, minimumRoots, -1L, pinnedRootMask);
+		}
+
+		/**
+		 * Attachment slots constrain every tree. Grouping pins the preferred root only after it has been chosen from
+		 * those slots, so extra parallelism cannot discard either constraint.
+		 */
+		static Plan plan(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots, long minimumRoots,
+				long rootSlots, long pinnedRootMask) {
 			if (multiJoin.children.length == 0 || row.layout.slotNames().length > Long.SIZE) {
 				return null;
 			}
@@ -2052,12 +2058,14 @@ final class LmdbNativePackedFtree {
 			}
 
 			TreeChoice choice = chooseFtree(graph, unary, edgesByPair, row.source, rootSlots);
-			if (choice != null && minimumRoots > 0L) {
+			if (choice != null && minimumRoots > 0L && (pinnedRootMask & (1L << choice.order[0])) == 0L) {
 				OptionalLong roots = morselRootCount(choice.order[0], graph, edgesByPair, unary, row.source);
 				if (roots.isPresent() && roots.getAsLong() > 0L && roots.getAsLong() < minimumRoots) {
 					long splittable = 0L;
 					for (int slot : graph.keySet()) {
-						if (morselRootCount(slot, graph, edgesByPair, unary, row.source).orElse(0L) >= minimumRoots) {
+						if ((rootSlots & (1L << slot)) != 0L
+								&& morselRootCount(slot, graph, edgesByPair, unary, row.source)
+										.orElse(0L) >= minimumRoots) {
 							splittable |= 1L << slot;
 						}
 					}
