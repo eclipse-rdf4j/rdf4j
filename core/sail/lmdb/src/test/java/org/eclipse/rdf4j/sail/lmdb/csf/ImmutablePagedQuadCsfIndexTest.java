@@ -1527,6 +1527,61 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void degreeChangeRepagesWithoutLosingSharedRootCoordinates() {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		long key = id(1, 140_000);
+		long[] neighbors = new long[35_000];
+		for (int i = 0; i < neighbors.length; i++) {
+			neighbors[i] = id(1, i + 1);
+		}
+		var change = new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { false },
+				new long[][] { neighbors }, new long[][] { new long[neighbors.length] });
+		ImmutablePagedQuadCsfIndex edited;
+		try (var original = CsfFragmentTestSupport.buildFragments(260, List.of(builder -> {
+			for (int p = 0; p < 2; p++) {
+				for (int i = 1; i <= 270_000; i++) {
+					builder.beginRow(p, 0, id(1, 2 * i));
+					builder.pair(id(1, 500 + p), 0);
+					builder.endRow();
+				}
+			}
+		}), budget)) {
+			assertThat(original.rootDomain(0, 0)).isNotNull().isSameAs(original.rootDomain(1, 0));
+			long pinned = CsfAdaptiveMemory.claimedBytes();
+			edited = original.rewrite(260, change, budget).index();
+			try {
+				assertThat(edited.pageCount()).isGreaterThan(original.pageCount());
+				assertThat(edited.rootDomain(0, 0)).isSameAs(original.rootDomain(0, 0));
+				assertThat(CsfAdaptiveMemory.claimedBytes() - pinned).isLessThanOrEqualTo(128L);
+				assertSinglePageRow(original, original.findLocalReference(0, 0, key), id(1, 500));
+			} catch (RuntimeException | Error failure) {
+				edited.close();
+				throw failure;
+			}
+		}
+		try (edited; var lookup = edited.partitionLookup(0, 0)) {
+			var keys = edited.keyDomain(0, 0);
+			assertThat(keys.directRankIdentity()).isSameAs(edited.keyDomain(1, 0).directRankIdentity());
+			assertThat(edited.findLocalReference(0, 0, key + 128)).isZero();
+			var row = new ImmutablePagedQuadCsfIndex.RowCursor();
+			edited.resolve(edited.findLocalReference(0, 0, key), row);
+			assertThat(row.edgeCount()).isEqualTo(neighbors.length);
+			assertThat(row.neighborAt(neighbors.length - 1)).isEqualTo(neighbors[neighbors.length - 1]);
+			for (int i : new int[] { 1, 69_999, 70_001, 131_072, 270_000 }) {
+				long root = id(1, 2 * i);
+				long ref = edited.findLocalReference(0, 0, root);
+				assertThat(keys.keyAt(i - 1)).isEqualTo(root);
+				assertThat(lookup.find(root)).isEqualTo(ref);
+				assertSinglePageRow(edited, ref, id(1, 500));
+				assertSinglePageRow(edited, edited.findLocalReference(1, 0, root), id(1, 501));
+			}
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
 	void largeFoldKeepsRankProofOnlyWhenEveryReplacedKeySurvives() {
 		long before = CsfAdaptiveMemory.claimedBytes();
 		var budget = new TrackingBudget();

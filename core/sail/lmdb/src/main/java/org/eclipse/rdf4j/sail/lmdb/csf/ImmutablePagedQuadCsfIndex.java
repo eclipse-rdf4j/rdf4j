@@ -445,7 +445,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 	// The locator is immutable. Rebase all its handles by the same signed page displacement.
 	private long routeShift(int partition, CsfRootDomain.Route route) {
-		return shards == null && route != null
+		return shards == null && route != null && !route.usesDirectory()
 				? (long) (firstPage(partitionStart(partition)) - route.firstPage()) << LOCAL_ROW_BITS
 				: 0;
 	}
@@ -872,10 +872,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				: rootRoutes == null ? null : rootRoutes[partition];
 		if (route != null) {
 			cursor.singlePageContextMiss = false;
-			long reference = cursor.directReference(route, rawRowId);
-			if (shards == null && reference != 0) {
-				reference += cursor.routeShift;
-			}
+			int rank = cursor.directRank(route.domain, rawRowId);
+			long reference = routedReference(partition, route, rank, shards == null ? cursor.routeShift : 0);
 			if (reference == 0 || rawContext < 0) {
 				return reference;
 			}
@@ -948,6 +946,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 	}
 
+	private long routedReference(int partition, CsfRootDomain.Route route, int rank, long shift) {
+		if (rank < 0) {
+			return 0;
+		}
+		if (route.usesDirectory()) {
+			return selectRow(directory.beforePartition(partition, false) + rank, rank, null, false);
+		}
+		return route.reference(rank) + shift;
+	}
+
 	private long localReferenceAtOrdinal(int partition, long ordinal, OrdinalCursor cursor) {
 		long rows = partitionRows(partition);
 		if (ordinal < 0 || ordinal >= rows) {
@@ -956,7 +964,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		if (cursor == null) {
 			var route = routeFor(partition);
 			if (route != null) {
-				return route.reference((int) ordinal) + routeShift(partition, route);
+				return routedReference(partition, route, (int) ordinal, routeShift(partition, route));
 			}
 		}
 		if (cursor != null && cursor.globalPage >= 0 && ordinal >= cursor.firstOrdinal && ordinal < cursor.endOrdinal) {
@@ -1269,10 +1277,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		if (replacements.length != group.oldShardCount()) {
 			return false;
 		}
-		for (int i = group.updateFrom; i < group.updateTo; i++) {
-			if (updates.tombstoneAt(i) || route.domain.rank(updates.rowAt(i)) < 0) {
-				return false;
-			}
+		if (!preservesMembership(route.domain, updates, group.updateFrom, group.updateTo)) {
+			return false;
 		}
 		for (int i = 0; i < replacements.length; i++) {
 			var old = shardAt(group.oldShardFrom + i);
@@ -1286,6 +1292,15 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 								CompactCsfPageFormat.ROW_COUNT_AT)) {
 					return false;
 				}
+			}
+		}
+		return true;
+	}
+
+	private static boolean preservesMembership(CsfRootDomain domain, RowUpdateSource updates, int from, int to) {
+		for (int i = from; i < to; i++) {
+			if (updates.tombstoneAt(i) || domain.rank(updates.rowAt(i)) < 0) {
+				return false;
 			}
 		}
 		return true;
@@ -1313,6 +1328,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			int minDensity = rootDensity();
 			boolean mixed = Boolean.parseBoolean(System.getProperty(ROOT_DOMAINS + ".mixedResources", "true"));
 			for (int first = 0; first < updates.size();) {
+				int from = first;
 				int partition = updates.partitionAt(first);
 				do {
 					first++;
@@ -1320,7 +1336,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				if (reader.routeFor(partition) != null || reader.partitionRows(partition) < 128) {
 					continue;
 				}
-				var route = reader.partitionRoute(interner, partition, this, null, minDensity, mixed);
+				var prior = partition < predicateCount * PLANE_COUNT ? routeFor(partition) : null;
+				// Physical splits invalidate the page locator independently of logical membership.
+				// Prove identity from the edits, without reading any surviving root stream.
+				var route = prior != null && (!prior.domain.mixedResources() || mixed)
+						&& preservesMembership(prior.domain, updates, from, first)
+								? CsfRootDomain.Route.tryDirectory(prior.domain)
+								: reader.partitionRoute(interner, partition, this, null, minDensity, mixed);
 				if (route != null) {
 					created.add(route);
 					candidate = candidate.withRoute(candidate.start(partition), route);
@@ -4233,8 +4255,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		private long findCold(long key) {
 			if (keyDomain.route != null) {
-				long reference = keyDomain.route.find(key);
-				return reference == 0 ? 0 : reference + keyDomain.routeShift;
+				return owner.routedReference(partition, keyDomain.route, keyDomain.route.domain.rank(key),
+						keyDomain.routeShift);
 			}
 			if (rowCount == 0) {
 				return 0;
@@ -4595,20 +4617,20 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return ranks == null ? 0 : ranks.reuses;
 		}
 
-		private long directReference(CsfRootDomain.Route route, long key) {
+		private int directRank(CsfRootDomain domain, long key) {
 			RankMemo memo = ranks;
 			if (memo == null) {
-				return route.find(key);
+				return domain.rank(key);
 			}
-			if (memo.domain == route.domain && memo.key == key) {
+			if (memo.domain == domain && memo.key == key) {
 				memo.reuses++;
 			} else {
-				memo.domain = route.domain;
+				memo.domain = domain;
 				memo.key = key;
-				memo.rank = route.domain.rank(key);
+				memo.rank = domain.rank(key);
 				memo.calculations++;
 			}
-			return memo.rank < 0 ? 0 : route.reference(memo.rank);
+			return memo.rank;
 		}
 
 		public LookupCursor() {

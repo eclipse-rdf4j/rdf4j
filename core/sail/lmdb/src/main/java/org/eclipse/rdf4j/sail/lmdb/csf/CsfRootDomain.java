@@ -88,6 +88,13 @@ final class CsfRootDomain {
 		}
 	}
 
+	private synchronized void retain() {
+		if (owners == 0) {
+			throw new IllegalStateException("cannot retain an unowned root domain");
+		}
+		owners++;
+	}
+
 	CsfRootDomain(long base, long[] words) {
 		this(base, words, null, null);
 	}
@@ -531,7 +538,8 @@ final class CsfRootDomain {
 
 		synchronized void release() {
 			if (--owners == 0) {
-				CsfAdaptiveMemory.releaseClaim(regular() ? REGULAR_BYTES : locatorBytes(starts.length, pages.length));
+				CsfAdaptiveMemory
+						.releaseClaim(starts == null ? REGULAR_BYTES : locatorBytes(starts.length, pages.length));
 				domain.release();
 			}
 		}
@@ -539,17 +547,35 @@ final class CsfRootDomain {
 		// When every nonterminal page is full and no row continues, rank alone
 		// locates the row. Holes in the RDF IDs do not affect this property.
 		Route(CsfRootDomain domain, int firstPage) {
+			this(domain, firstPage, false);
+		}
+
+		// After repaging, resolve rank using the pinned directory's subtree and page head counts.
+		// Keep no reference to the prior directory, its locator arrays, or its payload.
+		static Route tryDirectory(CsfRootDomain domain) {
+			return CsfAdaptiveMemory.tryClaim(REGULAR_BYTES) == 0 ? null : new Route(domain, -1, true);
+		}
+
+		private Route(CsfRootDomain domain, int firstPage, boolean reuse) {
 			this.domain = domain;
 			this.firstPage = firstPage;
 			starts = null;
 			priorPages = null;
 			pages = null;
 			firstRanks = null;
-			domain.acquire();
+			if (reuse) {
+				domain.retain();
+			} else {
+				domain.acquire();
+			}
 		}
 
 		boolean regular() {
-			return starts == null;
+			return starts == null && !usesDirectory();
+		}
+
+		boolean usesDirectory() {
+			return firstPage < 0;
 		}
 
 		Route(CsfRootDomain domain, long[] starts, int[] pages, int[] firstRanks) {
@@ -581,11 +607,6 @@ final class CsfRootDomain {
 			long through = -1L >>> (63 - (rank & 63));
 			int page = priorPages[group] + Long.bitCount(starts[group] & through);
 			return ImmutablePagedQuadCsfIndex.packLocalReference(pages[page], rank - firstRanks[page]);
-		}
-
-		long find(long key) {
-			int rank = domain.rank(key);
-			return rank < 0 ? 0 : reference(rank);
 		}
 	}
 }
