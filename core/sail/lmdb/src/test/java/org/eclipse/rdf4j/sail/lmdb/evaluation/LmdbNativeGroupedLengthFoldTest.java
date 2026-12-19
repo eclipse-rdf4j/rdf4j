@@ -567,6 +567,7 @@ class LmdbNativeGroupedLengthFoldTest {
 				var fresh = evaluate(connection, QUERY, false);
 				assertThat(total(fresh)).isEqualTo(total(old) + 6L);
 				assertThat(evaluate(connection, QUERY, true)).isEqualTo(fresh);
+				assertThat(phases(reader, QUERY, old)).contains(WEIGHTED + "-pages");
 				assertThat(evaluate(reader, QUERY, true)).isEqualTo(old);
 				assertThat(evaluate(reader, QUERY, false)).isEqualTo(old);
 				reader.commit();

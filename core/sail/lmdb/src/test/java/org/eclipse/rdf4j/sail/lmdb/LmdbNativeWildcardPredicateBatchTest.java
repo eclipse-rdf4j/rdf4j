@@ -1374,6 +1374,50 @@ class LmdbNativeWildcardPredicateBatchTest {
 		assertThat(reference).isEmpty();
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void detachedPartialBatchSurvivesEarlyClose(boolean json, @TempDir File dataDir) {
+		openStringPlanes(dataDir);
+		var expected = new ByteArrayOutputStream();
+		var actual = new ByteArrayOutputStream();
+		Function<OutputStream, TupleQueryResultWriter> factory = json ? SPARQLResultsJSONWriter::new
+				: SPARQLResultsTSVWriter::new;
+		var ordinary = factory.apply(expected);
+		var direct = factory.apply(actual);
+		var batch = new WriterBindingSet.Batch();
+		try (var connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?o ?s ?p WHERE { ?s ?p ?o . FILTER(xsd:string = datatype(?o)) } LIMIT 189 OFFSET 3");
+			query.setForcedLmdbExecutionStrategy("irKernelWildcard");
+			var reference = QueryResults.asList(query.evaluate());
+			try (var result = query.evaluate()) {
+				for (var writer : List.of(ordinary, direct)) {
+					writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+					writer.startQueryResult(result.getBindingNames());
+				}
+				int heads = 0;
+				try (var cursor = WriterBindingSet.forWriter(result, direct, QueryResults.reportingIterator(result))) {
+					while (batch.size() == 0 && cursor.hasNext()) {
+						direct.handleSolution(cursor.next());
+						heads++;
+						WriterBindingSet.pullBatch(cursor, batch, 1);
+					}
+					assertThat(batch.size()).isOne();
+					assertThat(cursor.hasNext()).isTrue();
+				}
+				assertThat(result.hasNext()).isFalse();
+				reference.subList(0, heads + batch.size()).forEach(ordinary::handleSolution);
+				ordinary.endQueryResult();
+			}
+			connection.clear();
+		}
+		repository.shutDown();
+		repository = null;
+		((WriterBindingSet.BatchSink) direct).handleBatch(batch);
+		direct.endQueryResult();
+		assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+	}
+
 	@Test
 	void partialWriterBatchesRespectPreparedRowsAndInterrupts(@TempDir File dataDir) {
 		openStringPlanes(dataDir);
