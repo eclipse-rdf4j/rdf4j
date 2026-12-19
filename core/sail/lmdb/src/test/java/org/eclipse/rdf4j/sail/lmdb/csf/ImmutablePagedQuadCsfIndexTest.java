@@ -2212,6 +2212,71 @@ class ImmutablePagedQuadCsfIndexTest {
 		assertThat(budget.liveBytes).hasValue(0);
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "10922,5461", "10923,5462", "21844,10922", "21845,10922" })
+	void pointSplitAndHubRepairPreserveContextsAtTheChunkBoundary(int count, int secondContext) {
+		var budget = new TrackingBudget();
+		long initial = CsfAdaptiveMemory.claimedBytes();
+		long root = id(1, 3000);
+		long[] neighbors = new long[count];
+		long[] contexts = new long[count];
+		Arrays.setAll(neighbors, j -> id(1, j + 1));
+		neighbors[secondContext] = neighbors[secondContext - 1];
+		contexts[secondContext] = id(1, 3);
+		var edits = new Updates(new int[] { 0, 0 }, new long[] { id(1, 801), root }, new boolean[2],
+				new long[][] { { id(1, 900) }, neighbors }, new long[][] { { 0 }, contexts });
+		List<Row> rows = new ArrayList<>();
+		for (int j = 1; j <= 1024; j++) {
+			rows.add(new Row(id(1, 2 * j), new long[] { id(1, 500) }, new long[] { 0 }));
+		}
+		long[] old = new long[35_000];
+		Arrays.setAll(old, j -> id(1, 50_000 + j));
+		rows.add(new Row(root, old, new long[old.length]));
+		ImmutablePagedQuadCsfIndex survivor;
+		try (var original = build(1, 0, 0, rows)) {
+			assertThatThrownBy(() -> original.rewrite(1, edits,
+					(bytes, javaBytes) -> bytes == 0 ? null : budget.reserve(bytes, javaBytes)))
+							.isInstanceOf(IllegalStateException.class)
+							.hasMessageContaining("refused an exact reservation");
+			assertThat(budget.liveBytes).hasValue(0);
+			assertThat(original.findLocalReference(0, 0, id(1, 801))).isZero();
+			survivor = original.rewrite(1, edits, budget).index();
+		}
+		try (survivor) {
+			assertSinglePageRow(survivor, survivor.findLocalReference(0, 0, id(1, 801)), id(1, 900));
+			var pages = survivor.keyDomain(0, 0).pageCursor();
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.roots()).isEqualTo(513);
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.roots()).isEqualTo(512);
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.firstRoot()).isEqualTo(root);
+			assertThat(pages.quads()).isEqualTo(count == 10923 ? 5462 : 10922);
+			var run = new ImmutablePagedQuadCsfIndex.RowCursor();
+			survivor.resolve(survivor.findLocalReference(0, 0, root), run);
+			long neighbor = neighbors[secondContext];
+			assertThat(run.lowerBound(0, neighbor, 0)).isEqualTo(secondContext - 1);
+			assertThat(run.lowerBound(0, neighbor, id(1, 2))).isEqualTo(secondContext);
+			assertThat(run.lowerBound(0, neighbor, id(1, 3))).isEqualTo(secondContext);
+			assertThat(run.lowerBound(secondContext, neighbor, id(1, 4))).isEqualTo(secondContext + 1);
+			var keys = survivor.keyDomain(0, 0).cursor();
+			while (keys.advance() && keys.key() != root) {
+				// Scan past both halves of the point split.
+			}
+			assertThat(keys.key()).isEqualTo(root);
+			assertThat(keys.edgeCount()).isEqualTo(count);
+			assertThat(keys.distinctNeighborCount()).isEqualTo(count - 1);
+			long[] values = new long[count];
+			long[] graphs = new long[count];
+			assertThat(keys.copyPairs(0, count, values, 0, graphs, 0)).isEqualTo(count);
+			assertThat(values).containsExactly(neighbors);
+			assertThat(graphs).containsExactly(contexts);
+			assertThat(keys.advance()).isFalse();
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(initial);
+	}
+
 	@Test
 	void repeatedHubPrependsBalanceOnlyTheOverflowingLeaf() {
 		long root = id(1, 77);
@@ -2558,6 +2623,96 @@ class ImmutablePagedQuadCsfIndexTest {
 	private static Updates singleInsert(long key) {
 		return new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { false },
 				new long[][] { { id(1, 900) } }, new long[][] { { 0 } });
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void flattenedCompactShardSurvivesRefusalAndEitherCloseOrder(boolean closeOlderFirst) {
+		long initial = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		try (var original = spacedRows(8192)) {
+			assertThat(original.rootDomain(0, 0)).isNotNull();
+			var current = original;
+			current.retain();
+			try {
+				// Shift ranks, then alternate pages so that no version can bypass its immediate owner.
+				for (int edit = 0; edit < 31; edit++) {
+					long key = id(1, edit == 0 ? 801 : edit % 2 == 0 ? 6000 : 12000);
+					var next = current.rewrite(1, singleInsert(key), budget).index();
+					current.close();
+					current = next;
+				}
+				assertThat(current.maxShardChainDepthForTest()).isEqualTo(32);
+				var older = current;
+				var change = singleInsert(id(1, 14001));
+				long live = budget.liveBytes.get();
+				long pinned = CsfAdaptiveMemory.claimedBytes();
+				for (boolean refuseNative : new boolean[] { true, false }) {
+					assertThatThrownBy(() -> older.rewrite(1, change,
+							(bytes, javaBytes) -> (bytes > 0) == refuseNative ? null
+									: budget.reserve(bytes, javaBytes)))
+											.isInstanceOf(IllegalStateException.class)
+											.hasMessageContaining("refused an exact reservation");
+					assertThat(budget.liveBytes).hasValue(live);
+					assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(pinned);
+					checkFlattenedRows(older, false);
+				}
+				long refunded = budget.releasedNativeBytes.get();
+				var rewrite = older.rewrite(1, change, budget);
+				try (var flat = rewrite.index()) {
+					assertThat(flat.maxShardChainDepthForTest()).isOne();
+					assertThat(rewrite.allocatedNativeBytes()).isEqualTo(flat.nativeBytes());
+					assertThat(rewrite.sharedNativeBytes()).isZero();
+					assertThat(budget.releasedNativeBytes.get()).isGreaterThan(refunded);
+					checkFlattenedRows(flat, true);
+					if (closeOlderFirst) {
+						older.close();
+						current = null;
+						checkFlattenedRows(flat, true);
+					}
+				}
+				if (!closeOlderFirst) {
+					assertThat(budget.liveBytes).hasValue(live);
+					assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(pinned);
+					checkFlattenedRows(older, false);
+				}
+				assertThat(original.findLocalReference(0, 0, id(1, 801))).isZero();
+				assertSinglePageRow(original, original.findLocalReference(0, 0, id(1, 6000)), id(1, 500));
+			} finally {
+				if (current != null) {
+					current.close();
+				}
+			}
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(initial);
+	}
+
+	private static void checkFlattenedRows(ImmutablePagedQuadCsfIndex index, boolean added) {
+		var pages = index.keyDomain(0, 0).pageCursor();
+		int rank = 0;
+		int even = 2;
+		while (pages.advance()) {
+			for (int row = 0; row < pages.roots(); row++) {
+				int key;
+				if (rank == 400) {
+					key = 801;
+				} else if (added && rank == 7001) {
+					key = 14001;
+				} else {
+					key = even;
+					even += 2;
+				}
+				assertThat(pages.rootAt(row)).isEqualTo(id(1, key));
+				assertThat(pages.rootQuadCount(row)).isOne();
+				assertThat(pages.neighborAt(row, 0)).isEqualTo(id(1,
+						key == 801 || key == 6000 || key == 12000 || key == 14001 ? 900 : 500));
+				rank++;
+			}
+			assertThat(CsfPayloadLocator.removedBytes(pages.nativeAddress())).isPositive();
+		}
+		assertThat(rank).isEqualTo(added ? 8194 : 8193);
+		assertThat(index.findLocalReference(0, 0, id(1, 14001)) != 0).isEqualTo(added);
 	}
 
 	@Test
