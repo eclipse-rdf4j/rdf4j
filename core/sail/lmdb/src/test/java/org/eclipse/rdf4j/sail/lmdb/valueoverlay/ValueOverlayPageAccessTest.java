@@ -151,7 +151,8 @@ class ValueOverlayPageAccessTest {
 		// reused Surefire JVM and allocates on every lexicalByteAt call, even for ordinary records.
 		Process probe = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
 				"-ea", "-cp", System.getProperty("java.class.path"), TokenAllocationProbe.class.getName())
-				.inheritIO().start();
+						.inheritIO()
+						.start();
 		try {
 			assertTrue(probe.waitFor(30, TimeUnit.SECONDS), "token allocation probe timed out");
 			assertEquals(0, probe.exitValue(), "token allocation probe failed");
