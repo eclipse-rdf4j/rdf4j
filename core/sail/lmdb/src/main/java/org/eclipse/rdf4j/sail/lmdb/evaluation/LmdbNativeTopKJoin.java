@@ -81,6 +81,11 @@ final class LmdbNativeTopKJoin {
 		return pattern.s.hasSlot() && pattern.statementOrder == null && LmdbNativeValueRunExtrema.unrestricted(pattern);
 	}
 
+	// A much smaller dependent relation is a better starting point than searching for witnesses in rank order.
+	boolean selectiveDependent(int capacity) {
+		return dependent.staticEstimate <= capacity || dependent.staticEstimate * 4 < driver.staticEstimate;
+	}
+
 	long emit(RowState row, NativeSpillSort sort, long[] packed, long ordinal, long subject, long object, long copies,
 			NativeProbe probe) throws IOException {
 		int mark = row.mark();

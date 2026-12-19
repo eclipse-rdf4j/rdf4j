@@ -1029,6 +1029,17 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 							"Bounded order using incoming lexical page extrema");
 					return ranked;
 				}
+				if (!orderAscending[0] && !distinct) {
+					ranked = LmdbNativeIntegerTopK.tryRank(this, row, values, comparator, (int) emitCap);
+					if (ranked != null) {
+						row.acceptScalarFilterAttempt();
+						recordSortLayoutMetrics(row.slots.length, sortLayout);
+						LmdbNativeExplain.recordExecutionPath(originalExpr, "integerPageTopK");
+						LmdbNativeDispatchLoop.logDirect(originalExpr, "ORDER BY dispatch", "integerPageTopK",
+								"Descending join using ordered integer page bounds");
+						return ranked;
+					}
+				}
 			} catch (IOException e) {
 				throw new QueryEvaluationException(e);
 			}
