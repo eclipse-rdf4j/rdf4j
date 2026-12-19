@@ -38,6 +38,12 @@ class CompactCsfPageReader {
 	 * mutable search state. Stateless native helpers make one page cursor one object rather than a nine-object graph;
 	 * 16-bit page-local offsets quarter the vector metadata footprint versus native addresses.
 	 */
+	private CsfRootDomain roots;
+
+	final CsfRootDomain boundRoots() {
+		return roots;
+	}
+
 	private char rowIdsOffset;
 	private char rowFiberStartsOffset;
 	private char rowQuadCountsOffset;
@@ -99,6 +105,7 @@ class CompactCsfPageReader {
 	 * recycled. The next bind reloads all descriptors and resets any adaptive neighbor state.
 	 */
 	final void invalidatePage() {
+		roots = null;
 		address = 0;
 	}
 
@@ -109,7 +116,13 @@ class CompactCsfPageReader {
 		}
 	}
 
+	void bindTrusted(long address, CsfRootDomain domain) {
+		bindTrusted(address);
+		roots = domain;
+	}
+
 	private void bind(long address) {
+		roots = null;
 		if (LmdbRuntimeProperties.hotCountersEnabled()) {
 			DECODES.increment();
 		}
@@ -146,6 +159,9 @@ class CompactCsfPageReader {
 	}
 
 	private long rowIdsAddress() {
+		if (rowIdsOffset == 0) {
+			throw new IllegalStateException("compact CSF roots require a shard binding");
+		}
 		return address + rowIdsOffset;
 	}
 
@@ -310,7 +326,8 @@ class CompactCsfPageReader {
 
 	long rowAt(int rowIndex) {
 		checkRow(rowIndex);
-		return PackedLongVector.nativeGet(rowIdsAddress(), rowIndex);
+		return roots == null ? PackedLongVector.nativeGet(rowIdsAddress(), rowIndex)
+				: roots.select(CsfPayloadLocator.firstRank(address) + rowIndex);
 	}
 
 	/**
@@ -358,6 +375,9 @@ class CompactCsfPageReader {
 	}
 
 	int findRow(long row) {
+		if (roots != null) {
+			return CsfPayloadLocator.find(roots, address, rowCount, row);
+		}
 		int bits = rowRadixBits();
 		return bits == 0 ? PackedLongVector.nativeBinarySearchUnsigned(rowIdsAddress(), rowCount, row)
 				: PackedLongVector.nativeBinarySearchUnsigned(rowIdsAddress(), rowCount, row, rowRadixAddress(), bits);
@@ -373,7 +393,11 @@ class CompactCsfPageReader {
 	/** Bulk-decodes a contiguous root-vector range while this reader owns the page address. */
 	void copyRows(int fromRow, int length, long[] target, int targetOffset) {
 		checkRowRange(fromRow, length, target, targetOffset);
-		PackedLongVector.nativeCopy(rowIdsAddress(), rowCount, fromRow, length, target, targetOffset);
+		if (roots != null) {
+			CsfPayloadLocator.copyKeys(roots, address, fromRow, length, target, targetOffset);
+		} else {
+			PackedLongVector.nativeCopy(rowIdsAddress(), rowCount, fromRow, length, target, targetOffset);
+		}
 	}
 
 	/** Bulk-decodes exact page-local row multiplicities without exporting a native vector address. */

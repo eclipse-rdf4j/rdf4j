@@ -112,6 +112,14 @@ final class CsfShardDirectory {
 		}
 	}
 
+	CsfShardDirectory refreshBytes(int index) {
+		if (index == left.size) {
+			return new CsfShardDirectory(left, partition, shard, right, route);
+		}
+		return index < left.size ? with(left.refreshBytes(index), right)
+				: with(left, right.refreshBytes(index - left.size - 1));
+	}
+
 	CsfShardDirectory withRoute(int index, CsfRootDomain.Route replacement) {
 		if (index == left.size) {
 			return replacement == route ? this : new CsfShardDirectory(left, partition, shard, right, replacement);
@@ -206,13 +214,21 @@ final class CsfShardDirectory {
 	}
 
 	long pageAddress(int page) {
+		return pageAddress(page, null);
+	}
+
+	long pageAddress(int page, CompactCsfPageReader reader) {
 		for (CsfShardDirectory node = this;;) {
 			if (page < node.left.pages) {
 				node = node.left;
 			} else {
 				page -= node.left.pages;
 				if (page < node.shard.pageCount()) {
-					return node.shard.validatedPageAddress(page);
+					long address = node.shard.validatedPageAddress(page);
+					if (reader != null) {
+						reader.bindTrusted(address, node.shard.domainFor(address));
+					}
+					return address;
 				}
 				page -= node.shard.pageCount();
 				node = node.right;

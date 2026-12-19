@@ -33,13 +33,14 @@ final class CsfPayloadLocator {
 	}
 
 	// The format hash is checked before publication. In a trusted in-memory header this word
-	// instead holds a nonnegative displacement (at most 4096 pages of 64 KiB). Never serialize it.
+	// instead holds a signed displacement. Compaction can move the logical payload base before
+	// the header by the omitted vector length. Only actual suffix offsets may be dereferenced.
 	static long payloadBase(long header) {
 		int displacement = UnsafeAccess.getIntLE(header + CompactCsfPageFormat.FORMAT_HASH_AT);
 		return displacement == CompactCsfPageFormat.FORMAT_HASH ? header : header + displacement;
 	}
 
-	private static int prefixBytes(long header) {
+	static int prefixBytes(long header) {
 		return CompactCsfPageFormat.vectorOffset(header, CompactCsfPageFormat.FIRST_NEIGHBORS_OFFSET_AT);
 	}
 
@@ -65,10 +66,106 @@ final class CsfPayloadLocator {
 		return header;
 	}
 
+	// In a validated header a zero root descriptor means that the owning shard pins membership.
+	// Version and magic then hold the aligned omitted size and the first rank in that immutable domain.
+	static int removedBytes(long header) {
+		return CompactCsfPageFormat.vectorOffset(header, CompactCsfPageFormat.ROW_IDS_OFFSET_AT) == 0
+				? UnsafeAccess.getUnsignedShortLE(header + CompactCsfPageFormat.VERSION_AT)
+				: 0;
+	}
+
+	static int firstRank(long header) {
+		return UnsafeAccess.getIntLE(header + CompactCsfPageFormat.MAGIC_AT);
+	}
+
+	static void copyKeys(CsfRootDomain domain, long header, int from, int length, long[] target, int offset) {
+		int rank = firstRank(header) + from;
+		for (int i = 0; i < length; i++) {
+			target[offset + i] = domain.select(rank + i);
+		}
+	}
+
+	static int find(CsfRootDomain domain, long header, int rows, long key) {
+		int first = firstRank(header);
+		int rank = domain.rank(key);
+		if (rank >= first && rank - first < rows) {
+			return rank - first;
+		}
+		if (rank >= 0) {
+			return rank < first ? -1 : ~rows;
+		}
+		// A borrowed slice does not know its source partition's total cardinality, which an edited
+		// domain needs for lowerBound beyond its base. Preserve the exact local insertion point.
+		int low = 0;
+		int high = rows;
+		while (low < high) {
+			int mid = (low + high) >>> 1;
+			if (Long.compareUnsigned(domain.select(first + mid), key) < 0) {
+				low = mid + 1;
+			} else {
+				high = mid;
+			}
+		}
+		return ~low;
+	}
+
+	private static void shiftDegrees(long header, int delta) {
+		for (int at = CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT; at <= CompactCsfPageFormat.ROW_QUAD_COUNTS_OFFSET_AT; at += Short.BYTES) {
+			int descriptor = UnsafeAccess.getUnsignedShortLE(header + at);
+			if (descriptor != 0) {
+				UnsafeAccess.putShortLE(header + at, (short) (descriptor + delta));
+			}
+		}
+	}
+
+	static int packedRootBytes(long header) {
+		for (int at = CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT; at <= CompactCsfPageFormat.FIRST_NEIGHBORS_OFFSET_AT; at += Short.BYTES) {
+			int end = CompactCsfPageFormat.vectorOffset(header, at);
+			if (end != 0) {
+				return end - CompactCsfPageFormat.HEADER_BYTES;
+			}
+		}
+		throw new IllegalStateException("missing CSF neighbor vector");
+	}
+
+	static void compact(long source, long target, long saved, int rank) {
+		int start = CompactCsfPageFormat.HEADER_BYTES;
+		int removed = packedRootBytes(source);
+		int prefix = prefixBytes(source);
+		long payload = payloadBase(source) - saved;
+		UnsafeAccess.copyMemory(source, target, start);
+		UnsafeAccess.copyMemory(source + start + removed, target + start, prefix - start - removed);
+		UnsafeAccess.putShortLE(target + CompactCsfPageFormat.VERSION_AT, (short) removed);
+		UnsafeAccess.putIntLE(target + CompactCsfPageFormat.MAGIC_AT, rank);
+		UnsafeAccess.putShortLE(target + CompactCsfPageFormat.ROW_IDS_OFFSET_AT, (short) 0);
+		UnsafeAccess.putIntLE(target + CompactCsfPageFormat.FORMAT_HASH_AT, Math.toIntExact(payload - target));
+		shiftDegrees(target, -removed);
+	}
+
 	/** Reconstruct the canonical image for validation when flattening a retained shard. */
-	static void stageCopy(long header, long staged, int used) {
+	static void stageCopy(long header, long staged, int used, CsfRootDomain domain) {
 		int prefix = prefixBytes(header);
-		UnsafeAccess.copyMemory(header, staged, prefix);
+		if (domain == null) {
+			UnsafeAccess.copyMemory(header, staged, prefix);
+		} else {
+			int rows = UnsafeAccess.getIntLE(header + CompactCsfPageFormat.ROW_COUNT_AT);
+			long[] keys = new long[rows];
+			copyKeys(domain, header, 0, rows, keys, 0);
+			byte[] ids = PackedLongVector.encode(keys, 0, rows, PackedLongVector.Hint.SORTED_RANDOM_ACCESS_IDS);
+			int removed = removedBytes(header);
+			int start = CompactCsfPageFormat.HEADER_BYTES;
+			if (((ids.length + 7) & ~7) != removed) {
+				throw new IllegalStateException("reconstructed CSF roots changed size");
+			}
+			UnsafeAccess.copyMemory(header, staged, start);
+			UnsafeAccess.copyFromArray(ids, 0, staged + start, ids.length);
+			UnsafeAccess.copyMemory(header + start, staged + start + removed, prefix - start - removed);
+			UnsafeAccess.putShortLE(staged + CompactCsfPageFormat.VERSION_AT, (short) CompactCsfPageFormat.VERSION);
+			UnsafeAccess.putIntLE(staged + CompactCsfPageFormat.MAGIC_AT, CompactCsfPageFormat.MAGIC);
+			UnsafeAccess.putShortLE(staged + CompactCsfPageFormat.ROW_IDS_OFFSET_AT,
+					(short) CompactCsfPageFormat.vectorDescriptor(start, ids.length));
+			shiftDegrees(staged, removed);
+		}
 		UnsafeAccess.putIntLE(staged + CompactCsfPageFormat.FORMAT_HASH_AT, CompactCsfPageFormat.FORMAT_HASH);
 		UnsafeAccess.copyMemory(payloadBase(header) + prefix, staged + prefix, used - prefix);
 	}

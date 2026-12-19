@@ -120,6 +120,11 @@ final class LmdbAdjacencyCsfMemoryBudget implements ImmutablePagedQuadCsfIndex.M
 		}
 
 		@Override
+		public void releaseUnusedNativeBytes(long bytes) {
+			nativeCharge.adjustTo(nativeCharge.bytes() - bytes);
+		}
+
+		@Override
 		public void close() {
 			nativeCharge.close();
 			metadataCharge.close();
