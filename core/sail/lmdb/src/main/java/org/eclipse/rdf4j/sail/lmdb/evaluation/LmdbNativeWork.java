@@ -499,7 +499,7 @@ record LmdbNativeWork(double low, double high) {
 			if (exact != null) {
 				rows = leftJoin ? exact.leftRows() : exact.innerRows();
 			} else if (!leftJoin) {
-				double product = LmdbNativeAdjacencyOverlap.edgeProduct(left, right, row, boundMask);
+				double product = LmdbNativeAdjacencyOverlap.expectedProduct(left, right, row, boundMask);
 				if (Double.isFinite(product)) {
 					rows = product;
 				}
@@ -606,7 +606,7 @@ record LmdbNativeWork(double low, double high) {
 
 	// Only the first two edges have an unrestricted producer. A third probe must be charged for every prefix row.
 	static double prefixProduct(SlotPlan[] children, int depth, RowState row, long boundMask) {
-		return depth == 1 ? LmdbNativeAdjacencyOverlap.edgeProduct(children[0], children[1], row, boundMask)
+		return depth == 1 ? LmdbNativeAdjacencyOverlap.expectedProduct(children[0], children[1], row, boundMask)
 				: Double.NaN;
 	}
 

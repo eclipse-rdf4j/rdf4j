@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalDouble;
@@ -30,6 +31,55 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageReque
 import org.junit.jupiter.api.Test;
 
 class LmdbAdjacencyDistributionTest {
+	@Test
+	void onlySupportedPairsReachTheThirdProbe() {
+		var scope = new SnapshotScope();
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var common = new ArrayList<KeyDegree>();
+		for (long key = 1; common.size() < 64; key++) {
+			if (DegreeSynopsis.inclusion(0, key) < 0.5D) {
+				common.add(new KeyDegree(key, 1));
+			}
+		}
+		var heavy = List.of(new KeyDegree(10000, 33));
+		var left = new DegreeSynopsis(scope, 0, DegreeSynopsis.HASH_VERSION, 0.5, 129, 161, 33, common, heavy);
+		var noisy = new ArrayList<>(common);
+		noisy.set(0, new KeyDegree(common.getFirst().key(), 1000));
+		var alternatives = List.of(left,
+				new DegreeSynopsis(scope, 0, DegreeSynopsis.HASH_VERSION, 0.5, 129, 161, 33, List.of(), heavy),
+				new DegreeSynopsis(new SnapshotScope(), 0, DegreeSynopsis.HASH_VERSION, 0.5, 129, 161, 33, common,
+						heavy),
+				new DegreeSynopsis(scope, 0, DegreeSynopsis.HASH_VERSION, 0.5, 129, 1128, 1000, noisy, List.of()));
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			SlotPlan[] pair = { LmdbNativeFactorizedQuoteTest.edge(0, 1, 1, 161),
+					LmdbNativeFactorizedQuoteTest.edge(0, 2, 2, 161) };
+			for (var right : alternatives) {
+				when(source.accessMetadata()).thenReturn(new AccessMetadata() {
+					@Override
+					public SnapshotScope scope() {
+						return scope;
+					}
+
+					@Override
+					public Optional<DegreeSynopsis> degreeSynopsis(StorageRequest request) {
+						return Optional.of(request.predicate() == 1 ? left : right);
+					}
+				});
+				double product = LmdbNativeWork.prefixProduct(pair, 1, row, 0);
+				if (right == left) {
+					assertThat(product).isEqualTo(33D * 33 + 128);
+				} else {
+					assertThat(product).isNaN();
+				}
+				assertThat(LmdbNativeWork.prefixProduct(pair, 1, row, 1)).isNaN();
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
 	@Test
 	void weightedPairUsesOnlyTheSharedSideOfTheCurrentSnapshot() {
 		var source = mock(NativeLmdbQuerySource.class);
