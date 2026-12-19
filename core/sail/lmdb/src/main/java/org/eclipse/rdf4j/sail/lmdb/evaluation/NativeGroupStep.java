@@ -1553,11 +1553,65 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		}
 	}
 
+	private void offerIndexedCount(RowState row, LmdbNativeAttemptMetrics metrics,
+			LmdbNativeCandidateOffers<List<BindingSet>> arbiter, LmdbNativeIndexedCount.PreparedCount preparedCount)
+			throws IOException {
+		LmdbNativeWork indexedCountWork = indexedCount.estimateWork(row, preparedCount);
+		arbiter.offer(() -> {
+			LmdbNativeStrategyProposal<List<BindingSet>> proposal = estimatedProposal(() -> {
+				Long count = indexedCount.count(row, preparedCount);
+				if (count == null) {
+					return null;
+				}
+				AggState state = new AggState(aggregates, 16, aggContext, sequentialDistinctChannels);
+				Arrays.fill(state.counts, count);
+				if (row.runtimePlan != null) {
+					row.runtimePlan.activate(LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT, new SlotPlan[0]);
+				}
+				metrics.deferStrategy(explainTarget, LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT);
+				return List.of(toBindingSet(null, state, count > 0L));
+			}, LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT, indexedCountWork);
+			// A residual count can still beat row-at-a-time reduction by construction when both
+			// walk the same index. Other sources, wildcard kernels and parallel scans can do different work.
+			if (preparedCount == null && !indexedCount.hasCoveringPrefix(row)) {
+				proposal.withOptionalCostQuote(indexedCount.scanQuote(row));
+				if (indexedCount.sharesSerialScan()) {
+					proposal.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
+							LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+							LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED));
+				}
+				return proposal;
+			}
+			proposal = proposal.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
+					LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD_INTERPRETED,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED,
+					LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION));
+			proposal = proposal.withOptionalAggregatePhysicalPlan(indexedCount.physicalPlan(preparedCount));
+			NativeAggregatePhysicalPlan.ColdAnchor coldAnchor = indexedCount.coldAnchor(preparedCount);
+			return coldAnchor == null ? proposal : proposal.withColdAnchor(coldAnchor);
+		});
+	}
+
 	void offerCandidates(RowState row, LmdbNativeAttemptMetrics metrics, SlotPlan originalArg,
 			LmdbNativeCandidateOffers<List<BindingSet>> arbiter) throws IOException {
 		boolean singleAuthority = requiresSerialDispatch();
 		boolean replaySafe = !singleAuthority && SlotPlan.encounterOrderReplaySafe(arg);
 		boolean opaque = requiresOpaqueEncounterOrder();
+		var preparedCount = indexedCount == null ? null : indexedCount.prepare(row);
+		// Every admitted channel counts every row. One index statistic per visible source answers the
+		// entire pattern. Keep the full inventory for forced strategies, previews and restricted counts.
+		if (preparedCount != null && preparedCount.predicate() == UNKNOWN
+				&& preparedCount.sourceCount().metadataLookups().isPresent()
+				&& replaySafe && !opaque && forcedExecutionStrategy == null && !LmdbNativeStrategyPreview.active()
+				&& havingCondition == null) {
+			offerIndexedCount(row, metrics, arbiter, preparedCount);
+			return;
+		}
 		if (replaySafe && forcedExecutionStrategy == null && !LmdbNativeStrategyPreview.active()
 				&& groupSlots.length == 0 && havingCondition == null && arg instanceof MultiJoinPlan multi
 				&& multi.children.length >= 8 && LmdbNativePackedFtree.enabled()) {
@@ -1696,46 +1750,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			}
 		}
 		if (indexedCount != null) {
-			LmdbNativeIndexedCount.PreparedCount preparedCount = indexedCount.prepare(row);
-			LmdbNativeWork indexedCountWork = indexedCount.estimateWork(row, preparedCount);
-			arbiter.offer(() -> {
-				LmdbNativeStrategyProposal<List<BindingSet>> proposal = estimatedProposal(() -> {
-					Long count = indexedCount.count(row, preparedCount);
-					if (count == null) {
-						return null;
-					}
-					AggState state = new AggState(aggregates, 16, aggContext, sequentialDistinctChannels);
-					Arrays.fill(state.counts, count);
-					if (row.runtimePlan != null) {
-						row.runtimePlan.activate(LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT, new SlotPlan[0]);
-					}
-					metrics.deferStrategy(explainTarget, LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT);
-					return List.of(toBindingSet(null, state, count > 0L));
-				}, LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT, indexedCountWork);
-				// A residual count can still beat row-at-a-time reduction by construction when both
-				// walk the same index. Other sources, wildcard kernels and parallel scans can do different work.
-				if (preparedCount == null && !indexedCount.hasCoveringPrefix(row)) {
-					proposal.withOptionalCostQuote(indexedCount.scanQuote(row));
-					if (indexedCount.sharesSerialScan()) {
-						proposal.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
-								LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
-								LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED));
-					}
-					return proposal;
-				}
-				proposal = proposal.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
-						LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
-						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
-						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
-						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD,
-						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD_INTERPRETED,
-						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
-						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED,
-						LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION));
-				proposal = proposal.withOptionalAggregatePhysicalPlan(indexedCount.physicalPlan(preparedCount));
-				NativeAggregatePhysicalPlan.ColdAnchor coldAnchor = indexedCount.coldAnchor(preparedCount);
-				return coldAnchor == null ? proposal : proposal.withColdAnchor(coldAnchor);
-			});
+			offerIndexedCount(row, metrics, arbiter, preparedCount);
 		}
 		for (NativeGroupStep.Alternative alternative : alternatives) {
 			if (base.isEmpty()) {

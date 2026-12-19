@@ -1138,6 +1138,29 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
+	void unrestrictedCountsPriceOnlySnapshotTotalsInAuto() {
+		for (String projection : List.of("(COUNT(?s) AS ?count)", "(COUNT(*) AS ?count)",
+				"(COUNT(?p) AS ?count) (COUNT(?o) AS ?other)")) {
+			String query = "SELECT " + projection + " WHERE { ?s ?p ?o }";
+			List<String> expectedRows = genericRows(query);
+			assertEquals(expectedRows, rows(query, null));
+			GenericPlanNode telemetry = explain(query, null);
+			JsonNode inventory = quotes(telemetry);
+			assertEquals(1, inventory.size(), "an exact snapshot total needs no competing scan quotes");
+			JsonNode indexed = candidate(inventory, LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT);
+			assertTrue(price(telemetry, LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT) >= 0L);
+			assertNotNull(indexed);
+			assertEquals(1D, expected(indexed, INDEX_SEEK));
+			assertEquals(0D, expected(indexed, LmdbNativeCostVector.Feature.SCANNED_ROW));
+			assertEquals(LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT,
+					metric(telemetry, LmdbNativeExplain.EXECUTION_PATH));
+			String forced = LmdbNativeAttemptMetrics.PATH_ADJACENCY_AGGREGATE;
+			assertEquals(expectedRows, rows(query, forced));
+			assertEquals(forced, metric(explain(query, forced), LmdbNativeExplain.EXECUTION_PATH));
+		}
+	}
+
+	@Test
 	void indexedCountQuoteNamesMetadataOperationsInsteadOfInputRows() {
 		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?o }";
 		List<String> generic = genericRows(query);

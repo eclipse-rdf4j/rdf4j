@@ -947,7 +947,11 @@ final class LmdbNativeDispatchLoop<C, T> {
 
 	/** The explain metric listing every admitted candidate with its expected price, as telemetry consumers read it. */
 	private void recordProposalCosts(Admitted admitted) {
-		if (admitted.candidates.size() < 2 || !LmdbNativeExplain.recordsExecutionPaths(explainTarget)) {
+		// A proof may leave one aggregate recipe. Its price still belongs in the aggregate inventory.
+		if (admitted.candidates.isEmpty()
+				|| (admitted.candidates.size() == 1 && point != LmdbNativeDecisionPoint.GROUP
+						&& point != LmdbNativeDecisionPoint.GROUP_PHYSICAL)
+				|| !LmdbNativeExplain.recordsExecutionPaths(explainTarget)) {
 			return;
 		}
 		StringBuilder rendered = new StringBuilder();

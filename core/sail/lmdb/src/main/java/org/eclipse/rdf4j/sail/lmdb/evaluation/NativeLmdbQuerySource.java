@@ -3205,7 +3205,8 @@ public interface NativeLmdbQuerySource {
 	 * A deferred exact predicate-count read from the same bounded snapshot metadata that its work quote describes.
 	 * Consumers must execute this plan instead of making a separate {@link #count(long, long, long, long)} call: that
 	 * call may select a different source path with different physical work. Preparation must not perform the count or
-	 * publish execution metrics. Generic sources decline by default.
+	 * publish execution metrics. For {@link #UNKNOWN_ID}, only a snapshot-wide total over all predicates and contexts
+	 * is admissible. Generic sources decline by default.
 	 */
 	default PreparedPredicateCount prepareExactPredicateCount(long predicate) {
 		return null;

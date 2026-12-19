@@ -15703,6 +15703,9 @@ class LmdbSailStore implements SailStore {
 			if (!hasStatementsInSource()) {
 				return null;
 			}
+			if (predicate == LmdbValue.UNKNOWN_ID) {
+				return prepareSnapshotTotal(this);
+			}
 			LmdbAdjacencyReadView view = directAdjacency == null ? null : exactAdjacencyView(true);
 			if (view != null && directAdjacency.canExactPredicateCount(view, predicate)) {
 				return new NativeLmdbQuerySource.PreparedPredicateCount() {
@@ -15770,6 +15773,27 @@ class LmdbSailStore implements SailStore {
 		public boolean hasStatementsInSource() {
 			return explicit || mayHaveInferred;
 		}
+	}
+
+	// An unrestricted count on either native source reads the pinned main index's MDB_stat.ms_entries.
+	// Call through the source at execution so closure, locking and snapshot checks remain authoritative.
+	private static NativeLmdbQuerySource.PreparedPredicateCount prepareSnapshotTotal(NativeLmdbQuerySource source) {
+		return new NativeLmdbQuerySource.PreparedPredicateCount() {
+			@Override
+			public double workUnits() {
+				return 1D;
+			}
+
+			@Override
+			public OptionalLong metadataLookups() {
+				return OptionalLong.of(1L);
+			}
+
+			@Override
+			public OptionalLong execute() throws IOException {
+				return OptionalLong.of(source.count(-1L, -1L, -1L, -1L));
+			}
+		};
 	}
 
 	private static RecordIterator emptyNativeStatements(CursorCancellation cancellation) {
@@ -17787,6 +17811,9 @@ class LmdbSailStore implements SailStore {
 			return withNativeSourceRead(() -> {
 				if (!hasStatementsInSource()) {
 					return null;
+				}
+				if (predicate == LmdbValue.UNKNOWN_ID) {
+					return prepareSnapshotTotal(this);
 				}
 				if (directEligible() && directAdjacency.canExactPredicateCount(adjacencyView, predicate)) {
 					return new NativeLmdbQuerySource.PreparedPredicateCount() {
