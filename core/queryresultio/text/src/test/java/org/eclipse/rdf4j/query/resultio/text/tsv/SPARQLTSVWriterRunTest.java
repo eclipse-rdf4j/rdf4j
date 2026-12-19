@@ -16,6 +16,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -54,6 +57,65 @@ class SPARQLTSVWriterRunTest {
 		sink.handleBatch(batch);
 		writer.endQueryResult();
 		assertEquals("?o\t?s\t?missing\n<urn:雪>\t_:b\t\n\"a\\tb\"\t\t\n", bytes.toString(StandardCharsets.UTF_8));
+	}
+
+	@Test
+	void serializesRepeatedDetachedTermsOnceAcrossMappedColumnsPerBatch() {
+		var expected = new ByteArrayOutputStream();
+		var actual = new ByteArrayOutputStream();
+		var ordinary = new SPARQLResultsTSVWriter(expected);
+		var direct = new SPARQLResultsTSVWriter(actual);
+		var header = List.of("right", "missing", "left");
+		ordinary.startQueryResult(header);
+		direct.startQueryResult(header);
+		var batch = new WriterBindingSet.Batch();
+		String[] names = { "left", "right" };
+		String label = "雪\t\n\r\"\\";
+		var repeated = spy(new Term(Value.Type.Literal, label.getBytes(StandardCharsets.UTF_8)));
+		var unique = spy(new Term(Value.Type.IRI, "urn:other".getBytes(StandardCharsets.UTF_8)));
+		batch.add(names, new Term[] { null, repeated }, 1);
+		batch.add(names, new Term[] { unique, repeated }, 2);
+		batch.add(names, new Term[] { repeated, null }, 1);
+		for (boolean plain : List.of(true, false)) {
+			ordinary.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, plain);
+			direct.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, plain);
+			var row = new MapBindingSet();
+			row.addBinding("right", VF.createLiteral(label));
+			ordinary.handleSolution(row);
+			row.addBinding("left", VF.createIRI("urn:other"));
+			ordinary.handleSolution(row);
+			row.clear();
+			row.addBinding("left", VF.createLiteral(label));
+			ordinary.handleSolution(row);
+			direct.handleBatch(batch);
+		}
+		ordinary.endQueryResult();
+		direct.endQueryResult();
+		assertArrayEquals(expected.toByteArray(), actual.toByteArray());
+		verify(unique, times(2)).lexical();
+		verify(repeated, times(2)).lexical();
+	}
+
+	@Test
+	void fallsBackToStreamingWhenRepeatedTermsExceedTheCombinedByteBudget() {
+		var output = new ByteArrayOutputStream();
+		var writer = new SPARQLResultsTSVWriter(output);
+		writer.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, true);
+		writer.startQueryResult(List.of("a", "b"));
+		String first = "a".repeat(9000);
+		String second = "b".repeat(9000);
+		var cached = spy(new Term(Value.Type.Literal, first.getBytes(StandardCharsets.UTF_8)));
+		var streamed = spy(new Term(Value.Type.Literal, second.getBytes(StandardCharsets.UTF_8)));
+		var batch = new WriterBindingSet.Batch();
+		for (int i = 0; i < 5; i++) {
+			batch.add(new String[] { "a", "b" }, new Term[] { cached, streamed }, 2);
+		}
+		writer.handleBatch(batch);
+		writer.endQueryResult();
+		assertEquals("?a\t?b\n" + ("\"" + first + "\"\t\"" + second + "\"\n").repeat(5),
+				output.toString(StandardCharsets.UTF_8));
+		verify(cached).lexical();
+		verify(streamed, times(5)).lexical();
 	}
 
 	@Test
