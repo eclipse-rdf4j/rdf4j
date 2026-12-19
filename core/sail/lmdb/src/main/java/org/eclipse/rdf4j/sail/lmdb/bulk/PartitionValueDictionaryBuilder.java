@@ -110,7 +110,6 @@ final class PartitionValueDictionaryBuilder {
 	private final long configuredMemoryBudgetBytes;
 	private final int literalBucketCount;
 	private final long literalBucketBytes;
-	private long[] literalBuckets;
 	private final long[] allocationEnds = new long[ValueIds.T_TRIPLE + 1];
 	private final int maxOpenFiles;
 	private final LmdbStoreFormat config;
@@ -121,9 +120,20 @@ final class PartitionValueDictionaryBuilder {
 	private LongConsumer leafRunObserver = leafRuns -> {
 	};
 
-	private long persistedValues;
-	private long largestDictionaryKeyBytes;
-	private long inlineValues;
+	// One worker owns a contiguous range at a time. Its histogram survives the barrier between the two passes.
+	private static final class PartitionGroup {
+		private final int first;
+		private final int end;
+		private long[] literalBuckets;
+		private long persistedValues;
+		private long inlineValues;
+		private long largestKeyBytes;
+
+		private PartitionGroup(int first, int end) {
+			this.first = first;
+			this.end = end;
+		}
+	}
 
 	static MergeFanInPlan planMergeFanIn(int runCount, long retainedPathCount, int maxOpenFiles,
 			long memoryBudgetBytes, BulkCodec codec, long maximumKeyBytes) {
@@ -297,16 +307,20 @@ final class PartitionValueDictionaryBuilder {
 		return startsByPartition;
 	}
 
-	// Both final merges and ID assignment visit hash partitions serially, in partition order.
-	// Reuse the histogram as global cursors, avoiding a bucket table per partition or a second sort.
-	private long[][] planDictionaryRanges(long[][] countsByPartition) throws IOException {
+	// Within each prefix, allocate consecutive ranges in partition order. Each group then advances its own
+	// cursors in that same order, regardless of when the other groups run.
+	private long[][] planDictionaryRanges(long[][] countsByPartition, PartitionGroup... groups) throws IOException {
 		long[][] starts = planRanges(countsByPartition, allocationEnds);
-		if (literalBuckets != null) {
+		if (literalBucketCount != 0) {
 			long next = 1L;
-			for (int i = 0; i < literalBuckets.length; i++) {
-				long count = literalBuckets[i];
-				literalBuckets[i] = next;
-				next = Math.addExact(next, count);
+			for (int i = 0; i < literalBucketCount; i++) {
+				for (PartitionGroup group : groups) {
+					if (group.literalBuckets != null) {
+						long count = group.literalBuckets[i];
+						group.literalBuckets[i] = next;
+						next = Math.addExact(next, count);
+					}
+				}
 			}
 			if (next != allocationEnds[ValueIds.T_LITERAL]) {
 				throw new IOException("Literal bucket sizes disagree with partition allocation");
@@ -319,25 +333,38 @@ final class PartitionValueDictionaryBuilder {
 		return CanonicalTermCodec.literalPrefix(key) >>> (literalBucketCount == 65536 ? 16 : 24);
 	}
 
+	private PartitionValueDictionary dictionary(PartitionGroup... groups) {
+		long persisted = 0L;
+		long inline = 0L;
+		long largestKey = 0L;
+		for (PartitionGroup group : groups) {
+			persisted = Math.addExact(persisted, group.persistedValues);
+			inline = Math.addExact(inline, group.inlineValues);
+			largestKey = Math.max(largestKey, group.largestKeyBytes);
+		}
+		return new PartitionValueDictionary(dictionaryDirectory, partitionCount, persisted, inline, allocationEnds,
+				largestKey);
+	}
+
 	private PartitionValueDictionary build() throws IOException {
 		Throwable failure = null;
 		try {
+			PartitionGroup group = new PartitionGroup(0, partitionCount);
 			List<PreparedPartition> prepared = new ArrayList<>(partitionCount);
 			for (int partition = 0; partition < partitionCount; partition++) {
 				checkCancelled();
-				prepared.add(preparePartition(partition));
+				prepared.add(preparePartition(partition, group));
 			}
 			long[][] countsByPartition = new long[partitionCount][];
 			for (PreparedPartition partition : prepared) {
 				countsByPartition[partition.partition()] = partition.countsByType();
 			}
-			long[][] startsByPartition = planDictionaryRanges(countsByPartition);
+			long[][] startsByPartition = planDictionaryRanges(countsByPartition, group);
 			for (PreparedPartition partition : prepared) {
 				checkCancelled();
-				writePartition(partition, startsByPartition[partition.partition()]);
+				assignPartition(partition, startsByPartition[partition.partition()], null, group);
 			}
-			return new PartitionValueDictionary(dictionaryDirectory, partitionCount, persistedValues, inlineValues,
-					allocationEnds, largestDictionaryKeyBytes);
+			return dictionary(group);
 		} catch (IOException | RuntimeException | Error e) {
 			failure = e;
 			throw e;
@@ -372,27 +399,10 @@ final class PartitionValueDictionaryBuilder {
 			source.close();
 			controller.setPhase(PartitionConcurrencyController.Phase.DRAINING);
 
-			long[][] countsByPartition = new long[partitionCount][];
-			for (int partition = 0; partition < partitionCount; partition++) {
-				countsByPartition[partition] = new long[ValueIds.T_TRIPLE + 1];
-			}
-			long[][] startsByPartition;
-			List<PreparedPartition> prepared = new ArrayList<>(partitionCount);
 			Throwable preparationFailure = null;
 			try {
 				leafRunObserver.accept(Arrays.stream(source.runCounts).sum());
-				for (int partition = 0; partition < partitionCount; partition++) {
-					checkCancelled();
-					prepared.add(prepareAdaptivePartition(partition, source.runCounts[partition],
-							source.maximumKeyBytes[partition], scheduler, countsByPartition[partition]));
-				}
-				startsByPartition = planDictionaryRanges(countsByPartition);
-				for (PreparedPartition partition : prepared) {
-					checkCancelled();
-					writePartition(partition, startsByPartition[partition.partition()], scheduler);
-				}
-				return new PartitionValueDictionary(dictionaryDirectory, partitionCount, persistedValues, inlineValues,
-						allocationEnds, largestDictionaryKeyBytes);
+				return finishAdaptiveDictionary(source, scheduler);
 			} catch (IOException | RuntimeException | Error e) {
 				preparationFailure = e;
 				throw e;
@@ -442,8 +452,152 @@ final class PartitionValueDictionaryBuilder {
 		}
 	}
 
+	private PartitionValueDictionary finishAdaptiveDictionary(AdaptiveDictionarySource source,
+			BulkTaskScheduler scheduler) throws IOException {
+		long cacheBytes = Long.getLong("rdf4j.lmdb.bulk.dictionaryCacheBytes", 0L);
+		PartitionConcurrencyController controller = source.controller;
+		final int count;
+		if (cacheBytes > 0 && partitionCount > 1 && scheduler.workerLimit() > 1) {
+			controller.finishStage();
+			controller.beginPartitionParallelStage("dictionary merge and assignment", scheduler.workerLimit(),
+					partitionCount, Math.max(1, maxOpenFiles / 3));
+			count = groupCount(source, controller.targetConcurrency());
+		} else {
+			count = 1;
+		}
+		PreparedPartition[] prepared = new PreparedPartition[partitionCount];
+		long[][] counts = new long[partitionCount][ValueIds.T_TRIPLE + 1];
+		if (count == 1) {
+			// Keep individual operation leases so an oversized key can use the serial memory floor.
+			PartitionGroup group = new PartitionGroup(0, partitionCount);
+			for (int p = 0; p < partitionCount; p++) {
+				checkCancelled();
+				prepared[p] = prepareAdaptivePartition(p, source.runCounts[p], source.maximumKeyBytes[p],
+						scheduler, counts[p], group, 1);
+			}
+			long[][] starts = planDictionaryRanges(counts, group);
+			for (int p = 0; p < partitionCount; p++) {
+				checkCancelled();
+				writePartition(prepared[p], starts[p], scheduler, group);
+			}
+			return dictionary(group);
+		}
+
+		PartitionGroup[] groups = new PartitionGroup[count];
+		long taskBytes = configuredMemoryBudgetBytes / count - literalBucketBytes;
+		try (BulkTaskScheduler.ResourceLease histograms = scheduler.reserveBlocking(literalBucketBytes * count, 0)) {
+			List<BulkTaskScheduler.Work<Void>> work = new ArrayList<>(count);
+			for (int i = 0; i < count; i++) {
+				PartitionGroup group = new PartitionGroup((int) ((long) i * partitionCount / count),
+						(int) ((long) (i + 1) * partitionCount / count));
+				groups[i] = group;
+				work.add(new BulkTaskScheduler.Work<>(taskBytes, maxOpenFiles / count, () -> {
+					for (int p = group.first; p < group.end; p++) {
+						checkCancelled();
+						prepared[p] = prepareAdaptivePartition(p, source.runCounts[p], source.maximumKeyBytes[p],
+								scheduler, counts[p], group, count);
+					}
+					return null;
+				}));
+			}
+			runGroups(scheduler, controller, work);
+			long[][] starts = planDictionaryRanges(counts, groups);
+			work.clear();
+			long mapped = 0L;
+			for (PartitionGroup group : groups) {
+				// Within a group only one index is mapped at a time. Oversized indexes run alone.
+				long largest = 0L;
+				for (int p = group.first; p < group.end; p++) {
+					largest = Math.max(largest, indexBytes(indexCapacity(prepared[p].entryCount())));
+				}
+				if (!work.isEmpty() && largest > cacheBytes / 2 - mapped) {
+					runGroups(scheduler, controller, work);
+					work.clear();
+					mapped = 0L;
+				}
+				mapped += largest;
+				work.add(new BulkTaskScheduler.Work<>(taskBytes, 2, () -> {
+					for (int p = group.first; p < group.end; p++) {
+						checkCancelled();
+						assignPartition(prepared[p], starts[p], scheduler, group);
+					}
+					return null;
+				}));
+			}
+			runGroups(scheduler, controller, work);
+			return dictionary(groups);
+		}
+	}
+
+	private static void runGroups(BulkTaskScheduler scheduler, PartitionConcurrencyController controller,
+			List<BulkTaskScheduler.Work<Void>> work) throws IOException {
+		controller.setActualActivePartitions(work.size());
+		try {
+			scheduler.runOrdered(work);
+		} catch (IOException e) {
+			if (e.getCause() instanceof CancellationException cancelled) {
+				throw cancelled;
+			}
+			throw e;
+		} finally {
+			controller.setActualActivePartitions(0);
+		}
+	}
+
+	// Check the actual leaf run counts before consuming a run. Sharing the budget must never turn a final
+	// merge into an intermediate disk pass, or require an exclusive memory floor inside a worker.
+	private int groupCount(AdaptiveDictionarySource source, int workers) {
+		int limit = Math.min(Math.min(workers, partitionCount), maxOpenFiles / 3);
+		BulkCodec codec = compression.codecFor(BulkArtifact.DICTIONARY);
+		for (int count = limit; count > 1; count--) {
+			long share = configuredMemoryBudgetBytes / count;
+			if (literalBucketBytes > share / 16) {
+				continue;
+			}
+			boolean fits = true;
+			for (int p = 0; p < partitionCount; p++) {
+				checkCancelled();
+				long runs = source.runCounts[p];
+				long keyBytes = source.maximumKeyBytes[p];
+				int passes = mergePasses(runs, keyBytes, count);
+				if (passes == Integer.MAX_VALUE || passes > 1 && passes > mergePasses(runs, keyBytes, 1)
+						|| dictionaryAssignmentMemoryBytes(runs == 0, keyBytes, codec) > share - literalBucketBytes) {
+					fits = false;
+					break;
+				}
+			}
+			if (fits) {
+				return count;
+			}
+		}
+		return 1;
+	}
+
+	private int mergePasses(long runs, long keyBytes, int groups) {
+		int passes = 0;
+		while (runs > 0) {
+			MergeFanInPlan plan = adaptiveMergePlan(runs, keyBytes, groups);
+			if (plan.requiresSerialMemoryFloor()) {
+				return Integer.MAX_VALUE;
+			}
+			passes++;
+			if (runs <= plan.inputFanIn()) {
+				break;
+			}
+			runs = 1L + (runs - 1L) / plan.inputFanIn();
+		}
+		return passes;
+	}
+
+	private MergeFanInPlan adaptiveMergePlan(long runs, long keyBytes, int groups) {
+		int files = maxOpenFiles / groups;
+		return planMergeFanIn((int) Math.min(Integer.MAX_VALUE, runs), Math.min((long) files + 1L, runs + 1L),
+				files, configuredMemoryBudgetBytes / groups - literalBucketBytes,
+				compression.codecFor(BulkArtifact.DICTIONARY), keyBytes);
+	}
+
 	private PreparedPartition prepareAdaptivePartition(int partition, long runCount, long maximumKeyBytes,
-			BulkTaskScheduler scheduler, long[] countsByType) throws IOException {
+			BulkTaskScheduler scheduler, long[] countsByType, PartitionGroup group, int groups) throws IOException {
 		Path preparedPath = preparedPath(partition);
 		Files.deleteIfExists(preparedPath);
 		if (runCount == 0L) {
@@ -456,10 +610,7 @@ final class PartitionValueDictionaryBuilder {
 		long passRunCount = runCount;
 		MergeFanInPlan finalPlan;
 		while (true) {
-			int estimatedRunCount = (int) Math.min(Integer.MAX_VALUE, passRunCount);
-			long retainedPathCount = Math.min((long) maxOpenFiles + 1L, passRunCount + 1L);
-			finalPlan = planMergeFanIn(estimatedRunCount, retainedPathCount, maxOpenFiles,
-					configuredMemoryBudgetBytes - literalBucketBytes, codec, maximumKeyBytes);
+			finalPlan = adaptiveMergePlan(passRunCount, maximumKeyBytes, groups);
 			int fanIn = finalPlan.inputFanIn();
 			if (passRunCount <= fanIn) {
 				break;
@@ -485,14 +636,12 @@ final class PartitionValueDictionaryBuilder {
 			finalRuns.add(adaptiveRunPath(partition, pass, run));
 		}
 		long[] entryCount = { 0L };
-		try (BulkTaskScheduler.ResourceLease lease = scheduler.reserveBlocking(
-				saturatedAdd(finalPlan.estimatedMemoryBytes(), literalBucketBytes),
-				finalPlan.fileDescriptorCount(), finalPlan.requiresSerialMemoryFloor());
-				BulkTaskScheduler.FileDescriptorScope scope = scheduler.bindResourceLease(lease);
+		try (BulkTaskScheduler.ResourceLease lease = reserveMerge(scheduler, finalPlan);
+				BulkTaskScheduler.FileDescriptorScope scope = lease == null ? null : scheduler.bindResourceLease(lease);
 				DataOutputStream output = BulkLz4.output(preparedPath, codec, scheduler)) {
 			merge(finalRuns, entry -> {
 				writeRunEntry(output, entry);
-				countRanges(entry, countsByType);
+				countRanges(entry, countsByType, group);
 				entryCount[0] = Math.addExact(entryCount[0], 1L);
 			}, scheduler);
 		} finally {
@@ -501,16 +650,21 @@ final class PartitionValueDictionaryBuilder {
 		return new PreparedPartition(partition, preparedPath, countsByType, entryCount[0], maximumKeyBytes);
 	}
 
+	private BulkTaskScheduler.ResourceLease reserveMerge(BulkTaskScheduler scheduler, MergeFanInPlan plan)
+			throws IOException {
+		return scheduler.isWorkerThread() ? null
+				: scheduler.reserveBlocking(saturatedAdd(plan.estimatedMemoryBytes(), literalBucketBytes),
+						plan.fileDescriptorCount(), plan.requiresSerialMemoryFloor());
+	}
+
 	private void mergeAdaptiveRuns(int partition, int pass, long firstInput, int inputCount, Path destination,
 			MergeFanInPlan plan, BulkTaskScheduler scheduler) throws IOException {
 		List<Path> inputs = new ArrayList<>(inputCount);
 		for (int index = 0; index < inputCount; index++) {
 			inputs.add(adaptiveRunPath(partition, pass, firstInput + index));
 		}
-		try (BulkTaskScheduler.ResourceLease lease = scheduler.reserveBlocking(
-				saturatedAdd(plan.estimatedMemoryBytes(), literalBucketBytes),
-				plan.fileDescriptorCount(), plan.requiresSerialMemoryFloor());
-				BulkTaskScheduler.FileDescriptorScope scope = scheduler.bindResourceLease(lease);
+		try (BulkTaskScheduler.ResourceLease lease = reserveMerge(scheduler, plan);
+				BulkTaskScheduler.FileDescriptorScope scope = lease == null ? null : scheduler.bindResourceLease(lease);
 				DataOutputStream output = BulkLz4.output(destination, compression.codecFor(BulkArtifact.DICTIONARY),
 						scheduler)) {
 			merge(inputs, entry -> writeRunEntry(output, entry), scheduler);
@@ -997,7 +1151,7 @@ final class PartitionValueDictionaryBuilder {
 		return maximumKeyBytes;
 	}
 
-	private PreparedPartition preparePartition(int partition) throws IOException {
+	private PreparedPartition preparePartition(int partition, PartitionGroup group) throws IOException {
 		Map<ByteKey, MutableEntry> distinct = new HashMap<>();
 		List<Path> initialRuns = new ArrayList<>();
 		long[] retainedBytes = { 0L };
@@ -1036,7 +1190,7 @@ final class PartitionValueDictionaryBuilder {
 				compression.codecFor(BulkArtifact.DICTIONARY))) {
 			merge(runs, entry -> {
 				writeRunEntry(output, entry);
-				countRanges(entry, countsByType);
+				countRanges(entry, countsByType, group);
 				entryCount[0] = Math.addExact(entryCount[0], 1L);
 			});
 		} finally {
@@ -1045,29 +1199,24 @@ final class PartitionValueDictionaryBuilder {
 		return new PreparedPartition(partition, preparedPath, countsByType, entryCount[0], maximumKeyBytes[0]);
 	}
 
-	private void writePartition(PreparedPartition prepared, long[] startsByType) throws IOException {
-		writePartition(prepared, startsByType, null);
-	}
-
-	private void writePartition(PreparedPartition prepared, long[] startsByType, BulkTaskScheduler scheduler)
-			throws IOException {
-		long operationMemory = scheduler == null ? 0L
-				: saturatedAdd(literalBucketBytes,
-						dictionaryAssignmentMemoryBytes(prepared, compression.codecFor(BulkArtifact.DICTIONARY)));
-		try (BulkTaskScheduler.ResourceLease lease = scheduler == null ? null
-				: scheduler.reserveBlocking(operationMemory, 2, operationMemory > configuredMemoryBudgetBytes);
-				BulkTaskScheduler.FileDescriptorScope scope = lease == null ? null
-						: scheduler.bindResourceLease(lease)) {
-			assignPartition(prepared, startsByType, scheduler);
+	private void writePartition(PreparedPartition prepared, long[] startsByType, BulkTaskScheduler scheduler,
+			PartitionGroup group) throws IOException {
+		long operationMemory = saturatedAdd(literalBucketBytes,
+				dictionaryAssignmentMemoryBytes(Files.size(prepared.path()) == 0L, prepared.maximumKeyBytes(),
+						compression.codecFor(BulkArtifact.DICTIONARY)));
+		try (BulkTaskScheduler.ResourceLease lease = scheduler.reserveBlocking(operationMemory, 2,
+				operationMemory > configuredMemoryBudgetBytes);
+				BulkTaskScheduler.FileDescriptorScope scope = scheduler.bindResourceLease(lease)) {
+			assignPartition(prepared, startsByType, scheduler, group);
 		}
 	}
 
-	private void assignPartition(PreparedPartition prepared, long[] startsByType, BulkTaskScheduler scheduler)
-			throws IOException {
-		largestDictionaryKeyBytes = Math.max(largestDictionaryKeyBytes, prepared.maximumKeyBytes());
+	private void assignPartition(PreparedPartition prepared, long[] startsByType, BulkTaskScheduler scheduler,
+			PartitionGroup group) throws IOException {
+		group.largestKeyBytes = Math.max(group.largestKeyBytes, prepared.maximumKeyBytes());
 		Path artifact = PartitionValueDictionary.dataPath(dictionaryDirectory, prepared.partition());
 		Files.deleteIfExists(artifact);
-		IdRangeCursor ranges = new IdRangeCursor(startsByType);
+		IdRangeCursor ranges = new IdRangeCursor(startsByType, group);
 		try (Arena arena = Arena.ofConfined()) {
 			// Map before opening the two assignment streams. Only the mapping survives the channel close.
 			LookupIndex index = createLookupIndex(prepared, scheduler, arena);
@@ -1094,13 +1243,12 @@ final class PartitionValueDictionaryBuilder {
 		}
 	}
 
-	private static long dictionaryAssignmentMemoryBytes(PreparedPartition prepared, BulkCodec preparedCodec)
-			throws IOException {
-		long inputBytes = Files.size(prepared.path()) == 0L ? 0L : BulkLz4.mergeInputMemoryBytes(preparedCodec);
+	private static long dictionaryAssignmentMemoryBytes(boolean empty, long maximumKeyBytes, BulkCodec preparedCodec) {
+		long inputBytes = empty ? 0L : BulkLz4.mergeInputMemoryBytes(preparedCodec);
 		long outputBytes = BulkLz4.mergeOutputMemoryBytes(BulkCodec.NONE);
 		// The current canonical key stays live while RDF values are decoded for ID selection. Account for the key,
 		// decoded strings/value objects, and fixed per-record state without claiming to bound the complete JVM heap.
-		long decodedRecordBytes = saturatedAdd(saturatedMultiply(prepared.maximumKeyBytes(), 8L), 1024L);
+		long decodedRecordBytes = saturatedAdd(saturatedMultiply(maximumKeyBytes, 8L), 1024L);
 		return saturatedAdd(saturatedAdd(inputBytes, outputBytes), decodedRecordBytes);
 	}
 
@@ -1340,7 +1488,7 @@ final class PartitionValueDictionaryBuilder {
 			}
 			id = InlineValueCodec.tryEncode(value, config);
 			if (id != 0L) {
-				inlineValues++;
+				idRanges.group.inlineValues++;
 				persisted = false;
 			} else {
 				id = assignedId(value, entry.key, idRanges);
@@ -1348,7 +1496,7 @@ final class PartitionValueDictionaryBuilder {
 			}
 		}
 		if (persisted) {
-			persistedValues++;
+			idRanges.group.persistedValues++;
 		}
 		output.writeLong(entry.routeHash);
 		output.writeLong(id);
@@ -1357,17 +1505,17 @@ final class PartitionValueDictionaryBuilder {
 		output.write(entry.key);
 	}
 
-	private void countRanges(MutableEntry entry, long[] countsByType) throws IOException {
+	private void countRanges(MutableEntry entry, long[] countsByType, PartitionGroup group) throws IOException {
 		int type = rangeType(entry);
 		if (type >= 0) {
 			countsByType[type] = Math.incrementExact(countsByType[type]);
 		}
 		if (type == ValueIds.T_LITERAL && literalBucketCount != 0) {
-			if (literalBuckets == null) {
-				literalBuckets = new long[literalBucketCount];
+			if (group.literalBuckets == null) {
+				group.literalBuckets = new long[literalBucketCount];
 			}
 			int bucket = literalBucket(entry.key);
-			literalBuckets[bucket] = Math.incrementExact(literalBuckets[bucket]);
+			group.literalBuckets[bucket] = Math.incrementExact(group.literalBuckets[bucket]);
 		}
 	}
 
@@ -1533,10 +1681,12 @@ final class PartitionValueDictionaryBuilder {
 
 	private final class IdRangeCursor {
 
+		private final PartitionGroup group;
 		private final long[] startsByType;
 		private final long[] nextByType = new long[ValueIds.T_TRIPLE + 1];
 
-		private IdRangeCursor(long[] startsByType) {
+		private IdRangeCursor(long[] startsByType, PartitionGroup group) {
+			this.group = group;
 			this.startsByType = Arrays.copyOf(startsByType, startsByType.length);
 			System.arraycopy(startsByType, 0, nextByType, 0, nextByType.length);
 		}
@@ -1562,7 +1712,7 @@ final class PartitionValueDictionaryBuilder {
 		private long nextLiteral(Literal literal, byte[] key) throws IOException {
 			// Retain the per-partition counter for verifyCounts even when allocating globally.
 			long local = nextByType[ValueIds.T_LITERAL]++;
-			long ordinal = literalBuckets == null ? local : literalBuckets[literalBucket(key)]++;
+			long ordinal = group.literalBuckets == null ? local : group.literalBuckets[literalBucket(key)]++;
 			if (ordinal <= 0L || ordinal > MAX_ID_ORDINAL) {
 				throw new IOException("Partition dictionary ID range exhausted for T_LITERAL");
 			}

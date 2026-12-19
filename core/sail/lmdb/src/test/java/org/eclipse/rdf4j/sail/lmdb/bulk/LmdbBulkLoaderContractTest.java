@@ -888,6 +888,52 @@ class LmdbBulkLoaderContractTest {
 	}
 
 	@Test
+	void resumesAfterCancellingParallelDictionaryAssignment() throws Exception {
+		StringBuilder input = new StringBuilder();
+		for (int i = 0; i < 200; i++) {
+			input.append("<urn:s:").append(i).append("> <urn:p> \"common prefix ").append(i).append("\" .\n");
+		}
+		Path target = temporaryDirectory.resolve("interrupted-dictionary");
+		Path workspace = BulkLoadWorkspace.controlDirectory(target);
+		Path state = workspace.resolve("state.properties");
+		Path first = PartitionValueDictionary.dataPath(workspace.resolve("partition-dictionary"), 0);
+		Thread coordinator = Thread.currentThread();
+		var config = new LmdbStoreConfig("spoc,psoc");
+		String property = "rdf4j.lmdb.bulk.dictionaryCacheBytes";
+		String previous = System.setProperty(property, Long.toString(64L << 20));
+		try {
+			assertThatThrownBy(() -> LmdbBulkLoader.builder(target, config)
+					.partitionCount(8)
+					.workers(2)
+					.maxOpenFiles(64)
+					.memoryBudgetBytes(64L << 20)
+					.cancellationSignal(() -> Thread.currentThread() != coordinator && Files.exists(first))
+					.build()
+					.load(new ByteArrayInputStream(input.toString().getBytes(StandardCharsets.UTF_8)), "urn:resume:",
+							RDFFormat.NTRIPLES))
+									.isInstanceOf(CancellationException.class);
+			assertThat(stateHasPhase(state, "PLAN_VALUE_IDS", "COMPLETE")).isTrue();
+			assertThat(stateHasPhase(state, "BUILD_MAPPED_DICTIONARY", "IN_PROGRESS")).isTrue();
+			assertThat(workspace.resolve("dictionary-runs")).isEmptyDirectory();
+		} finally {
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
+		var result = LmdbBulkLoader.builder(target, config)
+				.partitionCount(8)
+				.workers(1)
+				.maxOpenFiles(64)
+				.memoryBudgetBytes(64L << 20)
+				.build()
+				.load(new ReadFailingInputStream(), "urn:resume:", RDFFormat.NTRIPLES);
+		assertThat(result.storedStatements()).isEqualTo(200);
+		assertThat(workspace).doesNotExist();
+	}
+
+	@Test
 	void resumesFromDictionaryAndReclaimsSupersededBuckets() throws Exception {
 		StringBuilder input = new StringBuilder();
 		for (int i = 0; i < 200; i++) {
@@ -1013,6 +1059,14 @@ class LmdbBulkLoaderContractTest {
 		assertThat(workspace.resolve("assigned-values.bin")).doesNotExist();
 		assertThat(workspace.resolve("resolved-value-components.bin")).doesNotExist();
 
+		var incompatible = new LmdbStoreConfig("spoc,psoc").setValueHashCacheEnabled(!valueHashCache);
+		assertThatThrownBy(() -> LmdbBulkLoader.builder(target, incompatible)
+				.partitionCount(8)
+				.maxOpenFiles(3)
+				.build()
+				.load(new ReadFailingInputStream(), "urn:native:", RDFFormat.NQUADS))
+						.isInstanceOf(IOException.class)
+						.hasMessageContaining("value-hash-cache");
 		List<ProgressSnapshot> resumedProgress = new ArrayList<>();
 		LmdbBulkLoader.Result result = LmdbBulkLoader.builder(target, config)
 				.partitionCount(8)
@@ -1031,8 +1085,9 @@ class LmdbBulkLoaderContractTest {
 		assertThat(workspace).doesNotExist();
 	}
 
-	@Test
-	void reopensCollisionAndRdfStarValuesForIncrementalWrites() throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void reopensCollisionAndRdfStarValuesForIncrementalWrites(boolean valueHashCache) throws Exception {
 		String input = """
 				<urn:s1> <urn:p> "plumless--fresh-collision-value" .
 				<urn:s2> <urn:p> "buckeroo--fresh-collision-value" .
@@ -1040,7 +1095,7 @@ class LmdbBulkLoaderContractTest {
 				""";
 		Path target = temporaryDirectory.resolve("incremental-after-bulk-store");
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,psoc");
-		config.setValueHashCacheEnabled(true);
+		config.setValueHashCacheEnabled(valueHashCache);
 		config.setTripleTermIndexes("spoc,cspo,posc");
 		LmdbBulkLoader.builder(target, config)
 				.partitionCount(4)
