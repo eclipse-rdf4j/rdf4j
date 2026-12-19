@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -38,6 +39,7 @@ import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
@@ -446,6 +448,13 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 			boolean uniformRootDatatype, LmdbAdjacencyOptimizationTelemetry telemetry) {
 		resolver.cancellation.check();
 		if (uniformRootKind) {
+			if (uniformRootDatatype) {
+				CoreDatatype datatype = ValueIds.coreDatatypeForTag(page.headerLiteralDatatypeTag(TermKindColumn.ROW));
+				if (datatype != CoreDatatype.NONE) {
+					contributePage(histogram, datatype.getIri(), page.quadCount(), telemetry);
+					return;
+				}
+			}
 			long representative = page.firstRow();
 			if (telemetry != null) {
 				telemetry.rootIdDecoded();
@@ -457,17 +466,21 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 				return;
 			}
 			if (uniformRootDatatype) {
-				IRI datatype = resolver.datatypeOf(representative);
-				if (datatype != null) {
-					addMultiplicity(histogram, datatype, page.quadCount());
-				}
 				if (telemetry != null) {
 					telemetry.rootMetadataRead();
-					telemetry.headerBulkCountPage();
 				}
-				PAGE_LITERAL_DATATYPE_FAST_PATHS.incrementAndGet();
+				contributePage(histogram, resolver.datatypeOf(representative), page.quadCount(), telemetry);
 				return;
 			}
+		}
+		// Mixed RDF kinds can still have a single literal datatype. Only the visible incoming row
+		// weight counts here, never the neighbor distribution or the physical number of roots.
+		long weight = uniformRootKind ? -1L : page.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_LITERAL);
+		if (weight == 0L) {
+			if (telemetry != null) {
+				telemetry.headerRejectedPage();
+			}
+			return;
 		}
 		if (uniformRootDatatype) {
 			long representative = 0L;
@@ -483,6 +496,10 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 					if (representative == 0L) {
 						representative = valueId;
 					}
+					if (weight > 0L) {
+						literalMultiplicity = weight;
+						break;
+					}
 					literalMultiplicity = Math.addExact(literalMultiplicity, page.rowQuadCount(row));
 					if (telemetry != null) {
 						telemetry.rootMetadataRead();
@@ -490,14 +507,7 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 				}
 			}
 			if (representative != 0L) {
-				IRI datatype = resolver.datatypeOf(representative);
-				if (datatype != null) {
-					addMultiplicity(histogram, datatype, literalMultiplicity);
-				}
-				if (telemetry != null) {
-					telemetry.headerBulkCountPage();
-				}
-				PAGE_LITERAL_DATATYPE_FAST_PATHS.incrementAndGet();
+				contributePage(histogram, resolver.datatypeOf(representative), literalMultiplicity, telemetry);
 			}
 			return;
 		}
@@ -511,6 +521,17 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 			}
 			collectRoot(resolver, literalHeaders, histogram, valueId, page.rowQuadCount(row));
 		}
+	}
+
+	private static void contributePage(NativeStructuralCounts histogram, IRI datatype, long multiplicity,
+			LmdbAdjacencyOptimizationTelemetry telemetry) {
+		if (datatype != null) {
+			addMultiplicity(histogram, datatype, multiplicity);
+		}
+		if (telemetry != null) {
+			telemetry.headerBulkCountPage();
+		}
+		PAGE_LITERAL_DATATYPE_FAST_PATHS.incrementAndGet();
 	}
 
 	private void collectRoot(DatatypeResolver resolver, LiteralHeaderBatch literalHeaders,
