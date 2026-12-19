@@ -54,6 +54,8 @@ class LmdbNativeLexicalTopKTest {
 			var mixed = vf.createIRI("urn:mixed");
 			var link = vf.createIRI("urn:link");
 			var bulk = vf.createIRI("urn:bulk");
+			var weighted = vf.createIRI("urn:weighted");
+			var winner = vf.createLiteral("!winner");
 			var subject = vf.createIRI("urn:common");
 			connection.begin();
 			connection.add(vf.createBNode("blank"), mixed, subject);
@@ -71,6 +73,11 @@ class LmdbNativeLexicalTopKTest {
 				connection.add(subject, bulk, value);
 				if (i < 8192) {
 					connection.add(s, label, value);
+					connection.add(s, weighted, value);
+					if (i < 64) {
+						connection.add(s, weighted, winner);
+						connection.add(s, weighted, winner, vf.createIRI("urn:g"));
+					}
 					connection.add(s, delta, value);
 					connection.add(s, mixed, subject);
 					connection.add(s, iri, vf.createIRI("urn:shared:🌲" + (200000 - i)));
@@ -93,6 +100,18 @@ class LmdbNativeLexicalTopKTest {
 	void close() {
 		restore("rdf4j.lmdb.adjacency.lexicalWorkers", workers);
 		repository.shutDown();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void rootOnlyRetainsJustTheRequestedPrefixOfDuplicateWeights(boolean generated) {
+		String body = "?s <urn:weighted> ?o FILTER STRSTARTS(?o, '!')";
+		String root = check(generated, "?o", body, "?o", "Pages");
+		assertThat(root).containsPattern("nativeTopKCandidatesActual=13\\b");
+		assertThat(root).contains("lexicalTopKFiberReadsActual=0");
+		check(generated, "?o", "GRAPH <urn:g> { " + body + " }", "?o", null);
+		String tied = check(generated, "?o", body, "?o ?s", "Pages");
+		assertThat(tied).containsPattern("lexicalTopKFiberReadsActual=64\\b");
 	}
 
 	@ParameterizedTest
@@ -218,6 +237,8 @@ class LmdbNativeLexicalTopKTest {
 			connection.remove(vf.createIRI("urn:s:" + (generated ? 0 : 1)), predicate, null);
 			connection.commit();
 			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(check(generated, "?o", "?s <urn:delta> ?o", "?o", "Pages"))
+					.contains("lexicalTopKFiberReadsActual=0");
 			check(generated, "?s ?o", "?s <urn:delta> ?o", "?o ?s", "Pages");
 			check(generated, "?s ?o", "?s <urn:delta> ?o", "STRLEN(?o) ?o", "Pages");
 			check(generated, "?s ?o", "?s <urn:delta> ?o", "STR(?s) ?o", "Pages");
@@ -249,7 +270,7 @@ class LmdbNativeLexicalTopKTest {
 		}
 	}
 
-	private void check(boolean generated, String selection, String body, String order, String metric) {
+	private String check(boolean generated, String selection, String body, String order, String metric) {
 		String key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY;
 		String previous = System.setProperty(key, Boolean.toString(generated));
 		String interpreter = System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY,
@@ -273,6 +294,7 @@ class LmdbNativeLexicalTopKTest {
 			} else {
 				assertThat(explanation).containsPattern("lexicalTopK" + metric + "SkippedActual=[1-9]");
 			}
+			return explanation;
 		} finally {
 			restore(key, previous);
 			restore(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, interpreter);
