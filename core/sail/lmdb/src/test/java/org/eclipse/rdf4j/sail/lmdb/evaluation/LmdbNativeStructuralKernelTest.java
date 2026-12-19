@@ -57,7 +57,7 @@ class LmdbNativeStructuralKernelTest {
 			assertThat(compiled).isNotSameAs(program);
 			for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
 				try {
-					for (int cut : new int[] { 63, 64, 65, 192 }) {
+					for (int cut : new int[] { 62, 63, 64, 65, 66, 126, 128, 130, 192 }) {
 						checkWords(kernel, program, union, 0, cut);
 						checkWords(kernel, program, union, cut, 192);
 					}
