@@ -22,11 +22,9 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 /**
  * One independently owned immutable key-range shard of a paged CSF partition.
  * <p>
- * A shard owns a small native page directory and either owns or references each immutable compressed page. A
- * copy-on-write replacement copies the directory, materializes only changed pages, and retains the old shard for every
- * unchanged page address. Directory entries directly address degrees and payloads. Only a borrowed root
- * read may need to resolve its original membership through the bounded ownership chain. Periodic shard-local flattening copies the current pages into one self-contained allocation when retained
- * obsolete page versions or chain depth become material.
+ * A shard owns a native page directory. Copy-on-write replacements retain the owners of unchanged pages and materialize
+ * only changed pages. Directory entries address degrees and payloads directly. Borrowed roots use the original owner's
+ * membership. Periodic flattening bounds the ownership chain and releases obsolete pages.
  */
 final class CsfShard {
 
