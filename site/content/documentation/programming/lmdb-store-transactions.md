@@ -133,10 +133,11 @@ Existing readers may upgrade to writers during the writer drain. Once upgrades a
 already read data gets a retryable conflict on its first write, even if it closed the result. An untouched transaction
 can instead wait for admission on its first write, just as it would at `begin()`.
 
-At `READ_COMMITTED` and `SNAPSHOT_READ`, an implicit update may cache a dataset to check for duplicates before
-notifying listeners or to find statements to remove. During commit recovery, LMDB can close this dataset between
-operations and reopen it on demand. Buffered changes stay private and callbacks are not repeated. This does not
-release a caller's open result or replace a `SNAPSHOT` or `SERIALIZABLE` transaction's snapshot.
+At `READ_COMMITTED` and `SNAPSHOT_READ`, direct writes, inferred writes and SPARQL updates can keep read datasets
+between mutations. An explicit update acquires its dataset when the update starts. During commit recovery, LMDB
+can release idle mutation datasets and reopen them when a later mutation needs to read. Buffered changes stay
+private and callbacks are not repeated. A running query or update's `WHERE` result can still prevent growth, as
+can a `SNAPSHOT` or `SERIALIZABLE` writer's transaction snapshot.
 
 Projected estimates cannot guarantee capacity: native write costs can exceed them or include work that cannot be sized
 exactly. Unexpected exhaustion therefore still uses complete TripleStore replay or proactive dictionary growth when

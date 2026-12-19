@@ -256,7 +256,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	}
 
 	boolean releaseIdleMutationDataset(LmdbSailStore.ReadAttemptLease expected, LmdbSailStore.ReadViewLease view) {
-		return tryReleaseIdleMutationDataset(() -> !view.isClosed() && canReleaseMutationDataset(expected));
+		return tryReleaseIdleMutationDatasets(() -> !view.isClosed() && canReleaseMutationDataset(expected));
 	}
 
 	boolean ownsWriteAttempt(WriteAttempt attempt) {
