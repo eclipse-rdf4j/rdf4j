@@ -24,10 +24,23 @@ import java.util.OptionalLong;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeAggregateWindowAccessCostTest {
+
+	@Test
+	void clippedKeyWindowForwardsThePhysicalCancellationPoll() {
+		var delegate = mock(NativeAdjacency.class);
+		var cursor = mock(NativeAdjacency.KeyRunCursor.class);
+		Runnable poll = mock(Runnable.class);
+		when(delegate.openKeyRunCursor(12, 15, poll)).thenReturn(cursor);
+		var window = new LmdbNativeKernelPartitions.KeyWindowView(delegate, 10, 18);
+		try (var opened = window.openKeyRunCursor(2, 5, poll)) {
+			assertThat(opened).isSameAs(cursor);
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })

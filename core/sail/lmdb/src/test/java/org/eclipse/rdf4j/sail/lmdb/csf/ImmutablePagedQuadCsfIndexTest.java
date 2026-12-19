@@ -773,6 +773,38 @@ class ImmutablePagedQuadCsfIndexTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void rootCountCancellationBoundsContinuationReads(boolean skipCountedHub) {
+		long hub = id(1, 10);
+		List<List<Row>> fragments = new ArrayList<>();
+		boolean[] continuations = new boolean[10];
+		for (int i = 0; i < 9; i++) {
+			fragments.add(List.of(new Row(hub, new long[] { id(1, i + 1) }, new long[1])));
+			continuations[i] = i != 0;
+		}
+		fragments.add(List.of(new Row(hub + 128, new long[] { id(1, 20) }, new long[1])));
+		try (var index = buildFragments(0, 0, fragments, continuations)) {
+			var domain = index.keyDomain(0, 0);
+			var cursor = domain.cursor(0, skipCountedHub ? 2 : 1);
+			long[] roots = new long[1];
+			long[] counts = new long[1];
+			if (skipCountedHub) {
+				assertThat(cursor.fillRootCounts(roots, 0, counts, 0, 1)).isOne();
+				assertThat(counts[0]).isEqualTo(9);
+			}
+			long before = CompactCsfPageReader.DECODES.sum();
+			var cancelled = new IllegalStateException("cancelled after two page reads");
+			cursor.setCancellationPoll(() -> {
+				if (CompactCsfPageReader.DECODES.sum() - before >= 2) {
+					throw cancelled;
+				}
+			});
+			assertThatThrownBy(() -> cursor.fillRootCounts(roots, 0, counts, 0, 1)).isSameAs(cancelled);
+			assertThat(CompactCsfPageReader.DECODES.sum() - before).isEqualTo(2);
+		}
+	}
+
 	@Test
 	void findsFragmentContinuationWhoseRowIsNotFirstInPrecedingShard() {
 		long row = 2_932_299_266L;

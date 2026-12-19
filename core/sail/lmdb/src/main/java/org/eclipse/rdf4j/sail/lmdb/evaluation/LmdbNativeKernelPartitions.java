@@ -1228,12 +1228,18 @@ final class LmdbNativeKernelPartitions {
 
 		@Override
 		public KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal) {
+			return openKeyRunCursor(fromOrdinal, toOrdinal, null);
+		}
+
+		@Override
+		public KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal, Runnable cancellationPoll) {
 			long count = keyCount();
 			if (fromOrdinal < 0 || toOrdinal < fromOrdinal || toOrdinal > count) {
 				throw new IllegalArgumentException(
 						"invalid key window: [" + fromOrdinal + ", " + toOrdinal + ") of " + count);
 			}
-			return delegate.openKeyRunCursor(from + fromOrdinal, from + toOrdinal);
+			return cancellationPoll == null ? delegate.openKeyRunCursor(from + fromOrdinal, from + toOrdinal)
+					: delegate.openKeyRunCursor(from + fromOrdinal, from + toOrdinal, cancellationPoll);
 		}
 
 		@Override
