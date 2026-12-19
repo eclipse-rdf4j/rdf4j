@@ -40,9 +40,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -57,6 +59,7 @@ import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
@@ -1579,6 +1582,7 @@ public class LmdbNativeLazyProjectedResultTest {
 		private WriterBindingSet view;
 		private int pending;
 		private int expectedAhead = -1;
+		private int transferred;
 		private WriterBindingSet.BatchSource batches;
 		private NativeProjectedBindingSet.PackedResults.Dictionary dictionary;
 
@@ -1700,26 +1704,13 @@ public class LmdbNativeLazyProjectedResultTest {
 
 	@Test
 	void disconnectedWriterClosesBeforePullingAnotherDetachedHead() {
-		long[] rows = new long[2 * 64];
-		for (int i = 0; i < rows.length; i++) {
-			rows[i] = 130L + 128L * i;
-		}
-		var result = spy(new PackedWriterResult(packedProducer(new DetachedStubSource(), rows)));
-		// The head fits in the TSV buffer. The first 31-row tail must reach the stream before another pull.
-		String prefix = "urn:" + "x".repeat(2048);
-		result.dictionary = (owner, page, start, length) -> page.captureTerms(start, length,
-				id -> new Utf8BindingSet.Term(Value.Type.IRI, (prefix + id).getBytes(StandardCharsets.UTF_8)));
-		var drained = new AtomicInteger();
-		result.batches = (batch, maximum) -> {
-			int count = result.packed.drain(result.view, batch, maximum);
-			result.pending -= count;
-			drained.addAndGet(count);
-		};
+		var source = new DetachedStubSource();
+		var result = largeWriterResult(source);
 		var failure = new IOException("client disconnected during detached batch");
 		var output = new OutputStream() {
 			@Override
 			public void write(int value) throws IOException {
-				assertThat(drained.get()).isEqualTo(31);
+				assertThat(result.transferred).isEqualTo(31);
 				throw failure;
 			}
 		};
@@ -1728,6 +1719,66 @@ public class LmdbNativeLazyProjectedResultTest {
 				.hasRootCause(failure);
 		verify(result).next();
 		verify(result).close();
+		source.assertSinglePageReleased();
+	}
+
+	@Test
+	void interruptedStalledWriterReleasesTheBorrowWithoutAnotherPull() throws Exception {
+		var source = new DetachedStubSource();
+		var result = largeWriterResult(source);
+		var stalled = new CountDownLatch(1);
+		var resume = new CountDownLatch(1);
+		var output = new OutputStream() {
+			@Override
+			public void write(int value) {
+				if (stalled.getCount() != 0) {
+					stalled.countDown();
+					try {
+						resume.await();
+					} catch (InterruptedException cancelled) {
+						Thread.currentThread().interrupt();
+					}
+				}
+			}
+		};
+		var task = new FutureTask<Void>(() -> {
+			assertThatThrownBy(() -> QueryResults.report(result, new SPARQLResultsTSVWriter(output)))
+					.isInstanceOf(QueryInterruptedException.class);
+			assertThat(Thread.currentThread().isInterrupted()).isTrue();
+			return null;
+		});
+		Thread reporter = Thread.startVirtualThread(task);
+		try {
+			assertThat(stalled.await(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(result.transferred).isEqualTo(31);
+			assertThat(source.pageBorrows).isOne();
+			assertThat(source.cursorCloses).isZero();
+			reporter.interrupt();
+			task.get(10, TimeUnit.SECONDS);
+		} finally {
+			resume.countDown();
+		}
+		verify(result).next();
+		verify(result).close();
+		source.assertSinglePageReleased();
+	}
+
+	private static PackedWriterResult largeWriterResult(DetachedStubSource source) {
+		long[] rows = new long[2 * 64];
+		for (int i = 0; i < rows.length; i++) {
+			rows[i] = 130L + 128L * i;
+		}
+		var result = spy(new PackedWriterResult(packedProducer(source, rows)));
+		// The head fits in the TSV buffer. The first 31-row tail must reach the stream before another pull.
+		String prefix = "urn:" + "x".repeat(2048);
+		result.dictionary = (owner, page, start, length) -> page.captureTerms(start, length,
+				id -> new Utf8BindingSet.Term(Value.Type.IRI, (prefix + id).getBytes(StandardCharsets.UTF_8)));
+		result.batches = (batch, maximum) -> {
+			int count = result.packed.drain(result.view, batch, maximum);
+			result.pending -= count;
+			result.transferred += count;
+		};
+		return result;
 	}
 
 	@Test
@@ -1737,7 +1788,8 @@ public class LmdbNativeLazyProjectedResultTest {
 			rows[2 * i] = 130L + 128L * (i / 3);
 			rows[2 * i + 1] = 258L;
 		}
-		var result = new PackedWriterResult(packedProducer(new DetachedStubSource(), rows));
+		var source = new DetachedStubSource();
+		var result = new PackedWriterResult(packedProducer(source, rows));
 		result.dictionary = (owner, page, start, length) -> page.captureTerms(start, length,
 				id -> new Utf8BindingSet.Term(Value.Type.Literal, ("term " + id).getBytes(StandardCharsets.UTF_8)));
 		var writer = new SPARQLResultsJSONWriter(new ByteArrayOutputStream());
@@ -1764,6 +1816,7 @@ public class LmdbNativeLazyProjectedResultTest {
 		}
 		writer.endQueryResult();
 		next.clear();
+		source.assertSinglePageReleased();
 		assertThat(first.names()).containsExactly("s", "leaf");
 		assertThat(first.term(0, 1)).isSameAs(first.term(1, 1));
 		assertThat(first.term(30, 1).toValue().stringValue()).isEqualTo("term 1410");
@@ -1847,6 +1900,7 @@ public class LmdbNativeLazyProjectedResultTest {
 				assertThat(packed.getAsInt()).isOne();
 			}
 		}
+		source.assertSinglePageReleased();
 		writer.endQueryResult();
 	}
 
@@ -1893,6 +1947,7 @@ public class LmdbNativeLazyProjectedResultTest {
 			assertThat(packed.captureAhead(1, null, scratch)).isZero();
 			assertThat(producer.hasNext()).isFalse();
 		}
+		source.assertSinglePageReleased();
 	}
 
 	private static NativeRowsIteration packedProducer(DetachedStubSource source, long[] rows) {
@@ -1912,6 +1967,7 @@ public class LmdbNativeLazyProjectedResultTest {
 		SlotPlan plan = new SlotPlan() {
 			@Override
 			public RowCursor open(RowState row) {
+				source.cursorOpens++;
 				return new RowCursor() {
 					@Override
 					public boolean next() {
@@ -1926,6 +1982,7 @@ public class LmdbNativeLazyProjectedResultTest {
 							@Override
 							void load() {
 								if (!loaded) {
+									source.pageBorrows++;
 									borrow(rows, 0, rows.length / 2, constantMask, factory);
 									assertThat(constantColumns).isEqualTo(constantMask);
 									loaded = true;
@@ -1936,6 +1993,7 @@ public class LmdbNativeLazyProjectedResultTest {
 
 					@Override
 					public void close() {
+						source.cursorCloses++;
 					}
 				};
 			}
@@ -1954,6 +2012,17 @@ public class LmdbNativeLazyProjectedResultTest {
 
 	/** A source whose terms a repository pull can capture as detached values. */
 	private static final class DetachedStubSource implements NativeLmdbQuerySource {
+		private int cursorOpens;
+		private int pageBorrows;
+		private int cursorCloses;
+
+		private void assertSinglePageReleased() {
+			// TerminalPackedPage is borrowed until the next refill or its owning cursor closes.
+			assertThat(cursorOpens).isOne();
+			assertThat(pageBorrows).isOne();
+			assertThat(cursorCloses).isOne();
+		}
+
 		private final Object snapshot = new Object();
 		private LongFunction<Value> lookup = id -> SimpleValueFactory.getInstance().createLiteral("term " + id);
 		private int detachedLookups;
