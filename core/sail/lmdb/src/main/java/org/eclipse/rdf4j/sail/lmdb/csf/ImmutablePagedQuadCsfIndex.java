@@ -2421,6 +2421,35 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		return shardAt(shard).pageIsContinuation(globalPageId - firstPage(shard), expectedRow);
 	}
 
+	// The caller supplies a known continuation and the exclusive end of this predicate plane.
+	private int extentEnd(int low, int high, long row, Runnable cancellationPoll) {
+		while (low + 1 < high) {
+			if (cancellationPoll != null) {
+				cancellationPoll.run();
+			}
+			int middle = (low + high) >>> 1;
+			if (isExtentContinuation(middle, row)) {
+				low = middle;
+			} else {
+				high = middle;
+			}
+		}
+		return high;
+	}
+
+	private long pageRank(int page) {
+		int shard = shardForPage(page);
+		return firstQuadOrdinal(shard) + shardAt(shard).pageFirstQuadOrdinal(page - firstPage(shard));
+	}
+
+	private long pageEndRank(int page) {
+		int shard = shardForPage(page);
+		int local = page - firstPage(shard);
+		CsfShard last = shardAt(shard);
+		return firstQuadOrdinal(shard) + last.pageFirstQuadOrdinal(local)
+				+ Integer.toUnsignedLong(last.summaryInt(local, CompactCsfPageFormat.QUAD_COUNT_AT));
+	}
+
 	int shardForPage(int pageId) {
 		if (pageId < 0 || pageId >= pageCount) {
 			throw new IllegalArgumentException("page ID out of range: " + pageId);
@@ -5541,31 +5570,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			int partition = owner.directory.at(owner.shardForPage(head)).partition;
 			int endShard = owner.partitionStart(partition) + owner.partitionSize(partition);
 			int limit = endShard == owner.shardCount() ? owner.pageCount : owner.firstPage(endShard);
-			int low = head + 1;
-			int high = limit;
-			while (low + 1 < high) {
-				pollCancellation();
-				int middle = (low + high) >>> 1;
-				if (owner.isExtentContinuation(middle, row)) {
-					low = middle;
-				} else {
-					high = middle;
-				}
-			}
-			extentCount = high - head;
-			firstQuad = pageRank(head + 1) - headCount;
-			int shard = owner.shardForPage(low);
-			int local = low - owner.firstPage(shard);
-			CsfShard last = owner.shardAt(shard);
-			long lastStart = owner.firstQuadOrdinal(shard) + last.pageFirstQuadOrdinal(local);
-			return lastStart - firstQuad
-					+ Integer.toUnsignedLong(last.summaryInt(local, CompactCsfPageFormat.QUAD_COUNT_AT));
-		}
-
-		private long pageRank(int page) {
-			int shard = owner.shardForPage(page);
-			return owner.firstQuadOrdinal(shard)
-					+ owner.shardAt(shard).pageFirstQuadOrdinal(page - owner.firstPage(shard));
+			int end = owner.extentEnd(head + 1, limit, row, cancellationPoll);
+			extentCount = end - head;
+			firstQuad = owner.pageRank(head + 1) - headCount;
+			return owner.pageEndRank(end - 1) - firstQuad;
 		}
 
 		private int extentPage(int index) {
@@ -5576,7 +5584,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (index == 0) {
 				return 0L;
 			}
-			return contiguous ? pageRank(firstPageId + index) - firstQuad : extentStarts[index];
+			return contiguous ? owner.pageRank(firstPageId + index) - firstQuad : extentStarts[index];
 		}
 
 		private void loadPage(int pageId) {
@@ -6672,7 +6680,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			ready = false;
 			int copied = 0;
-			while (copied < maximum && ordinal < endOrdinal && shardIndex < shardEnd) {
+			shards: while (copied < maximum && ordinal < endOrdinal && shardIndex < shardEnd) {
 				CsfShard shard = currentShard;
 				while (copied < maximum && ordinal < endOrdinal && localPage < shard.pageCount()) {
 					pollCancellation();
@@ -6701,9 +6709,17 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 					// Only the page's last row may continue into the next fragment, even when earlier rows share
 					// its head page. Count that row once its complete physical-page prefix has entered this batch.
-					if (firstRow + batch == rowCount()) {
-						countTarget[countOffset + lastOutput] = countExtentEdges(pageId, lastRoot,
-								countTarget[countOffset + lastOutput]);
+					int resume = -1;
+					if (firstRow + batch == rowCount() && pageId + 1 < owner.pageCount
+							&& owner.isExtentContinuation(pageId + 1, lastRoot)) {
+						resume = longExtentEnd(pageId, lastRoot);
+						int slot = countOffset + lastOutput;
+						if (resume < 0) {
+							countTarget[slot] = countExtentEdges(pageId, lastRoot, countTarget[slot]);
+						} else {
+							// The head may also contain earlier keys. Only add the continuation interval.
+							countTarget[slot] += owner.pageEndRank(resume - 1) - owner.pageRank(pageId + 1);
+						}
 					}
 
 					copied += batch;
@@ -6719,6 +6735,15 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					extentStart = 0;
 					cachedContextOrdinal = -1;
 					ready = true;
+					if (resume >= 0 && ordinal < endOrdinal) {
+						// Move only the traversal position. Keep the reader bound to the returned run.
+						shardIndex = owner.shardForPage(resume);
+						shardFirstPage = owner.firstPage(shardIndex);
+						currentShard = owner.shardAt(shardIndex);
+						localPage = resume - shardFirstPage;
+						localRow = 0;
+						continue shards;
+					}
 				}
 				if (localPage >= shard.pageCount()) {
 					nextShard();
@@ -6954,16 +6979,28 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return count;
 		}
 
+		// Amortize directory seeks over long chains. Short splits retain sequential traversal.
+		private static final int EXTENT_LOOKAHEAD = 16;
+
+		private int longExtentEnd(int head, long root) {
+			int limit = shardEnd == owner.shardCount() ? owner.pageCount : owner.firstPage(shardEnd);
+			if (limit - head <= EXTENT_LOOKAHEAD || !owner.isExtentContinuation(head + EXTENT_LOOKAHEAD, root)) {
+				return -1;
+			}
+			pollCancellation();
+			return owner.extentEnd(head + EXTENT_LOOKAHEAD, limit, root, cancellationPoll);
+		}
+
 		private long countExtentEdges(int pageId, long root, long firstPageCount) {
 			long count = firstPageCount;
 			int next = pageId + 1;
-			while (next < owner.pageCount && owner.isExtentContinuation(next, root)) {
+			do {
 				pollCancellation();
 				CompactCsfPageReader extent = extentPage();
 				owner.page(next, extent);
 				count = Math.addExact(count, extent.rowQuadCount(0));
 				next++;
-			}
+			} while (next < owner.pageCount && owner.isExtentContinuation(next, root));
 			return count;
 		}
 

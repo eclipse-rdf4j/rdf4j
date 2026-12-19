@@ -47,6 +47,17 @@ final class CompactJsonIdentifiers {
 	private final SerializedString[] encoded = new SerializedString[CAPACITY];
 
 	private CompactJsonIdentifiers[] otherColumns;
+	private CompactJsonTerms spare;
+
+	CompactJsonTerms acquireTerms(boolean plainStrings) {
+		var terms = spare;
+		spare = null;
+		return terms != null && terms.plainStrings == plainStrings ? terms : new CompactJsonTerms(this, plainStrings);
+	}
+
+	void releaseTerms(CompactJsonTerms terms) {
+		spare = terms;
+	}
 
 	CompactJsonIdentifiers forColumn(int index) {
 		int table = index % MAX_TABLES;
@@ -96,17 +107,26 @@ final class CompactJsonIdentifiers {
 		if (lexical.length > MAX_LEXICAL_LENGTH || !isUnescapedAscii(lexical)) {
 			return false;
 		}
+		writeValidatedAscii(generator, lexical, blankNode);
+		return true;
+	}
+
+	void writeValidatedAscii(JsonGenerator generator, byte[] lexical, boolean blankNode) {
 		inline.ascii = lexical;
 		inline.prefix = blankNode ? BNODE_PREFIX : IRI_PREFIX;
 		try {
 			generator.writeRawValue(inline);
-			return true;
 		} finally {
 			inline.ascii = null;
 		}
 	}
 
-	private static boolean isUnescapedAscii(byte[] bytes) {
+	static byte[] encodeValidatedAscii(byte[] lexical, boolean blankNode, int available) {
+		byte[] prefix = blankNode ? BNODE_PREFIX : IRI_PREFIX;
+		return prefix.length + lexical.length + 2 <= available ? InlineIdentifier.encode(prefix, lexical) : null;
+	}
+
+	static boolean isUnescapedAscii(byte[] bytes) {
 		int i = 0;
 		for (; i <= bytes.length - Long.BYTES; i += Long.BYTES) {
 			// Test eight lanes at once. A set high bit rejects non-ASCII. Subtracting 32 also sets it
@@ -169,6 +189,10 @@ final class CompactJsonIdentifiers {
 		public byte[] asUnquotedUTF8() {
 			byte[] quoted = ascii != null ? ascii
 					: STRINGS.quoteAsUTF8(AbstractSPARQLJSONWriter.replaceUnpairedSurrogates(lexical));
+			return encode(prefix, quoted);
+		}
+
+		private static byte[] encode(byte[] prefix, byte[] quoted) {
 			byte[] bytes = new byte[prefix.length + quoted.length + 2];
 			System.arraycopy(prefix, 0, bytes, 0, prefix.length);
 			System.arraycopy(quoted, 0, bytes, prefix.length, quoted.length);
