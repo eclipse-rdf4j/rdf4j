@@ -300,6 +300,59 @@ class LmdbNativeStructuralCountTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.edgeFanout", value = "false")
+	void repeatedPredicateStillCountsWhenSquareCollectionIsDisabled() {
+		checkSquare("?s :q ?x ; :q ?y", 14, false);
+	}
+
+	@Test
+	void repeatedPredicateUsesExactPinnedSquareSum() {
+		String outgoing = "?s :q ?x ; :q ?y";
+		checkSquare(outgoing, 14, true);
+		checkSquare("?x :q ?s . ?y :q ?s", 12, true);
+		checkSquare("?s :self ?x ; :self ?y", 6, true);
+		checkSquare("GRAPH :g1 { ?s :self ?x ; :self ?y }", 2, false);
+		checkSquare("{ ?s :q ?x } UNION { ?s :q ?y }", 12, false);
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			connection.prepareUpdate("PREFIX : <urn:ex:> INSERT DATA { :a :q :c }").execute();
+			var query = connection.prepareTupleQuery(
+					"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + outgoing + "}");
+			try (var results = query.evaluate()) {
+				assertThat(results.next().getValue("c").stringValue()).isEqualTo("19");
+			}
+			connection.rollback();
+			connection.prepareUpdate("PREFIX : <urn:ex:> INSERT DATA { :a :q :c }").execute();
+		}
+		checkSquare(outgoing, 19, true);
+	}
+
+	private void checkSquare(String body, long expected, boolean eligible) {
+		assertThat(count(body, "nestedLoop")).isEqualTo(expected);
+		try (var connection = repository.getConnection()) {
+			for (boolean forced : new boolean[] { false, true }) {
+				var query = (SailTupleQuery) connection.prepareTupleQuery(
+						"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + body + "}");
+				if (forced) {
+					query.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+				}
+				try (var results = query.evaluate()) {
+					assertThat(((Literal) results.next().getValue("c")).longValue()).isEqualTo(expected);
+					assertThat(results.hasNext()).isFalse();
+				}
+				var plan = query.explain(Explanation.Level.Telemetry).toString();
+				if (eligible) {
+					assertThat(plan).as(body)
+							.contains("structuralCountDegreeSquaresActual=1")
+							.doesNotContain("structuralCountCopiedRowsActual=", "structuralCountScanHeadersActual=");
+				} else {
+					assertThat(plan).doesNotContain("structuralCountDegreeSquaresActual");
+				}
+			}
+		}
+	}
+
+	@Test
 	void unionCountsUseEachExactPredicateTotalOnce() {
 		String pair = "{ ?s :p ?x } UNION { ?s :q ?x }";
 		String repeated = pair + " UNION { ?s :p ?x }";

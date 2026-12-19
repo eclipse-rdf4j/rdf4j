@@ -2208,7 +2208,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		}
 		var plan = LmdbNativeStructuralPlan.tryCreate(arg, groupSlots, aggregates, row);
 		if (plan != null && plan.leaves().size() == 1) {
-			return LmdbSparseDiagonalCount.tryCount(plan, row);
+			var total = LmdbNativeStructuralCount.degreeSquare(row, plan.leaves(), plan.expression());
+			return total != null ? total : LmdbSparseDiagonalCount.tryCount(plan, row);
 		}
 		if (plan == null || plan.leaves().size() != 2) {
 			return null;
@@ -2225,7 +2226,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			if (sparse != null) {
 				String route = LmdbNativeStructuralCount.SERIAL;
 				LmdbNativeDispatchLoop.logDirect(explainTarget, decisionPoint(), route,
-						"Count matches from sparse adjacency keys");
+						"Count matches from adjacency metadata or sparse keys");
 				return structuralResult(sparse, row, metrics, route);
 			}
 			if (rankedOutput != null && forcedExecutionStrategy == null && havingCondition == null
