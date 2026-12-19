@@ -36,9 +36,11 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.junit.jupiter.api.Test;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class StructuralCountCursorTest {
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "true")
 	void mixedTagsLeaveTheUnpublishedWordForScalarReplay() {
 		var left = mock(NativeAdjacency.class);
 		var right = mock(NativeAdjacency.class);

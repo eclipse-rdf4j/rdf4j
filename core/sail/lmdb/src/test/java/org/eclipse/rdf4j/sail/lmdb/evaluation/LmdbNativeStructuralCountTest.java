@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbNativeStructuralCountTest {
 	@TempDir
@@ -293,6 +294,7 @@ class LmdbNativeStructuralCountTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "true")
 	void overlappingAntiJoinReducesVisibleBatches() {
 		String body = "?s :x ?a MINUS { ?s :y ?b . ?s :z ?c }";
 		check(body, count(body, "nestedLoop"));

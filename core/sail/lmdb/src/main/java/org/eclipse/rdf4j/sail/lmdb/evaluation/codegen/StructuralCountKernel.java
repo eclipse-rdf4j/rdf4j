@@ -83,6 +83,9 @@ public interface StructuralCountKernel extends JaninoKernel {
 	 */
 	static long reduceDomains(StructuralCountCursor[] inputs, StructuralCountCursor driver, int required,
 			int weights, boolean exclude, GroupConsumer groups) {
+		if (!driver.weightedWords) {
+			return exclude ? -1 : alignedStar(inputs, driver, weights, groups);
+		}
 		int start = driver.index;
 		long first = driver.keys[start];
 		long end = driver.keys[driver.limit - 1];
@@ -119,7 +122,7 @@ public interface StructuralCountKernel extends JaninoKernel {
 		}
 
 		// Sparse ranges retain the monotone seek path. Tagged references share seven low bits.
-		int sample = driver.weightedWords ? 8 : 16;
+		int sample = 8;
 		if (driver.limit - start < sample) {
 			return -1;
 		}
