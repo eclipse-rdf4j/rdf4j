@@ -160,18 +160,18 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	private final Object readViewLock = new Object();
 	private LmdbSailStore.ReadView transactionReadView;
 	private final Object readAttemptLock = new Object();
-	private final Set<ReplayableIteration<?>> replayableIterations = Collections
-			.newSetFromMap(new IdentityHashMap<>());
-	private final Set<ReplayPlanIteration<?>> openReplayPlans = Collections
-			.newSetFromMap(new IdentityHashMap<>());
-	private final Set<ReadExposureScope> activeReadExposureScopes = Collections
-			.newSetFromMap(new IdentityHashMap<>());
-	private final Set<OperationReadAttempt> operationReadAttempts = Collections
-			.newSetFromMap(new IdentityHashMap<>());
-	private final Set<ReplayableIteration<?>> pendingResultReplays = Collections
-			.newSetFromMap(new IdentityHashMap<>());
-	private final Set<ReplayPlanIteration<?>> pendingPlanReplays = Collections
-			.newSetFromMap(new IdentityHashMap<>());
+
+	// Most short-lived connections have at most one outstanding result. Grow only for overlapping registrations.
+	private static <T> Set<T> newRegistrationSet() {
+		return Collections.newSetFromMap(new IdentityHashMap<>(2));
+	}
+
+	private final Set<ReplayableIteration<?>> replayableIterations = newRegistrationSet();
+	private final Set<ReplayPlanIteration<?>> openReplayPlans = newRegistrationSet();
+	private final Set<ReadExposureScope> activeReadExposureScopes = newRegistrationSet();
+	private final Set<OperationReadAttempt> operationReadAttempts = newRegistrationSet();
+	private final Set<ReplayableIteration<?>> pendingResultReplays = newRegistrationSet();
+	private final Set<ReplayPlanIteration<?>> pendingPlanReplays = newRegistrationSet();
 	// Without auto-grow no native map is resized, so a pinned snapshot cannot be invalidated under a running read
 	// and the per-row checks for that are skipped.
 	private final boolean mapsCanGrow;
@@ -254,11 +254,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		return attempt != null && isActive() && (current == attempt || current == null);
 	}
 
-	private final Set<RepositoryValueIteration<?>> repositoryValueIterations = Collections
-			.newSetFromMap(new IdentityHashMap<>());
+	private final Set<RepositoryValueIteration<?>> repositoryValueIterations = newRegistrationSet();
 	private boolean repositoryExposureClosed;
-	private final Set<LmdbSailStore.ReadViewLease> pendingGrowthViews = Collections
-			.newSetFromMap(new IdentityHashMap<>());
+	private final Set<LmdbSailStore.ReadViewLease> pendingGrowthViews = newRegistrationSet();
 	private final List<CloseableIteration<?>> pendingDelegateCloses = new ArrayList<>();
 	private LmdbSailStore.MapResizeKind pendingGrowthKind = LmdbSailStore.MapResizeKind.TRIPLE_STORE;
 	private LmdbSailStore.MapGrowthToken pendingGrowthToken;
@@ -1438,7 +1436,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		return plan;
 	}
 
-	private final Set<RawValueRegistration> rawValueRegistrations = Collections.newSetFromMap(new IdentityHashMap<>());
+	private final Set<RawValueRegistration> rawValueRegistrations = newRegistrationSet();
 
 	private final class RawValueRegistration {
 		private final WeakReference<CloseableIteration<?>> outward;
