@@ -765,14 +765,15 @@ final class LmdbNativeFactorizedRows {
 	/** COUNT changes logical multiplicity, not the number of RDF BindingSets the row consumer constructs. */
 	LmdbNativeCostVectors.FactorizedRowsProfile physicalProfile(RowState row) {
 		return LmdbNativeCostVectors.factorizedRowsProfile(derived.order, flatCount, branchRoles(),
-				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask());
+				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
+				derived.firstEdgeUnfiltered());
 	}
 
 	/** The ordered consumer's quote: the access, a packed and sorted prefix row each, the emitted rows expanded. */
 	LmdbNativeCostVector orderedCostVector(RowState row, long emitCap, double outputRows) {
 		return LmdbNativeCostVectors.orderedFactorized(derived.order, flatCount, branchRoles(),
 				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
-				emitCap, outputRows);
+				emitCap, outputRows, derived.firstEdgeUnfiltered());
 	}
 
 	private LmdbNativeCostVectors.BranchRole[] branchRoles() {
