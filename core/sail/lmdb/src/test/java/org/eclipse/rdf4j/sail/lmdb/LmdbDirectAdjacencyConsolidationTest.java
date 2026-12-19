@@ -571,10 +571,13 @@ class LmdbDirectAdjacencyConsolidationTest {
 					assertThat(stats.conditionalMean()).hasValue(3001D + i);
 					assertThat(stats.estimatedEdgeFanout()).isEmpty();
 					assertThat(store.exactDegreeSquareSum(current, P1, true, true)).isEmpty();
+					assertThat(store.exactDegreeSquareSum(current, P1, false, true)).isEmpty();
 				}
 				assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(48);
 			}
 			assertThat(store.planningStatistics(pinned, P1, true, true).estimatedEdgeFanout()).hasValue(3000D);
+			assertThat(store.exactDegreeSquareSum(pinned, P1, true, true)).hasValue(3000L * 3000);
+			assertThat(store.exactDegreeSquareSum(pinned, P1, false, true)).hasValue(3000L);
 		}
 		store.consolidateNowForTest();
 		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isZero();
@@ -583,6 +586,10 @@ class LmdbDirectAdjacencyConsolidationTest {
 			assertThat(store.rebuildNowForTest()).isTrue();
 			try (var rebuilt = store.acquire(tripleStore.getDataRevision())) {
 				assertThat(store.planningStatistics(rebuilt, P1, true, true).estimatedEdgeFanout()).hasValue(3003D);
+				assertThat(store.exactDegreeSquareSum(rebuilt, P1, true, true)).hasValue(3003L * 3003);
+				assertThat(store.exactDegreeSquareSum(rebuilt, P1, false, true)).hasValue(3003L);
+				assertThat(store.exactDegreeSquareSum(folded, P1, true, true)).isEmpty();
+				assertThat(store.exactDegreeSquareSum(folded, P1, false, true)).isEmpty();
 				assertThat(store.planningStatistics(folded, P1, true, true).estimatedEdgeFanout()).isEmpty();
 			}
 		}
@@ -646,6 +653,43 @@ class LmdbDirectAdjacencyConsolidationTest {
 		}
 		store.consolidateNowForTest();
 		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(48);
+	}
+
+	@Test
+	void lastQuadRemovalRetainsPinnedSquaresUntilReaderCloses() throws Exception {
+		store.eagerFoldingForTest(false);
+		commitAdds(S1, P1, 10_000, 3000);
+		commitAdd(S1, P2, O_BASE);
+		assertThat(store.buildNowForTest()).isTrue();
+		var account = store.memoryAccount();
+		long oldBytes = account.chargedBytes(MemoryKind.EDGE_FANOUT);
+		assertThat(oldBytes).isPositive();
+		long foldedBytes;
+		try (var pinned = store.acquire(tripleStore.getDataRevision())) {
+			commitRemove(S1, P2, O_BASE, 0, true);
+			store.pauseApplierForTest(false);
+			assertThat(store.publishedStateForTest().overlays()).isNotNull();
+			for (boolean fold : new boolean[] { false, true }) {
+				if (fold) {
+					store.consolidateNowForTest();
+					assertThat(store.publishedStateForTest().overlays()).isNull();
+				}
+				try (var current = store.acquire(tripleStore.getDataRevision())) {
+					for (boolean outgoing : new boolean[] { true, false }) {
+						assertThat(store.exactDegreeSquareSum(pinned, P2, outgoing, true)).hasValue(1L);
+						assertThat(store.exactDegreeSquareSum(current, P2, outgoing, true)).hasValue(0L);
+						assertThat(store.planningStatistics(current, P2, outgoing, true).estimatedEdgeFanout())
+								.isEmpty();
+					}
+				}
+			}
+			foldedBytes = store.publishedStateForTest().base().planeStatistics().squareBytes();
+			assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(oldBytes + foldedBytes);
+		}
+		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(foldedBytes);
+		store.close();
+		store = null;
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test
