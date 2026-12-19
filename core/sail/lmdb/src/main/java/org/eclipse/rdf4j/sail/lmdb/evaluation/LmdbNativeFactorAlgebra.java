@@ -708,13 +708,16 @@ final class LmdbNativeFactorAlgebra {
 		if (demand < 0L) {
 			return null;
 		}
-		List<SlotPlan> spine = new ArrayList<>();
+		record Step(SlotPlan operator, long outputDemand) {
+		}
+		List<Step> spine = new ArrayList<>();
 		boolean composite = false;
 		SlotPlan leaf = input;
 		while (true) {
+			long outputDemand = demand;
 			if (leaf instanceof ExtensionPlan extension) {
 				demand = weightedExtensionReads(extension, demand);
-				spine.add(leaf);
+				spine.add(new Step(leaf, outputDemand));
 				leaf = extension.arg;
 			} else if (leaf instanceof FilterPlan filter) {
 				long filterReads = filter.groupedReadMask();
@@ -722,18 +725,18 @@ final class LmdbNativeFactorAlgebra {
 					return null;
 				}
 				demand |= filterReads;
-				spine.add(leaf);
+				spine.add(new Step(leaf, outputDemand));
 				composite = true;
 				leaf = filter.arg;
 			} else if (leaf instanceof LeftJoinPlan optional && optional.lexicalSharedSlots == null
 					&& optional.lexicalProblemSlots == null) {
 				demand = leftDemand(optional.right, demand);
-				spine.add(leaf);
+				spine.add(new Step(leaf, outputDemand));
 				composite = true;
 				leaf = optional.left;
 			} else if (leaf instanceof JoinPlan join) {
 				demand = leftDemand(join.right, demand);
-				spine.add(leaf);
+				spine.add(new Step(leaf, outputDemand));
 				composite = true;
 				leaf = join.left;
 			} else {
@@ -788,7 +791,8 @@ final class LmdbNativeFactorAlgebra {
 		// least the leaf's projected factors; a right side multiplies them from there on.
 		double running = factors;
 		for (int i = spine.size() - 1; i >= 0; i--) {
-			SlotPlan operator = spine.get(i);
+			Step step = spine.get(i);
+			SlotPlan operator = step.operator();
 			if (operator instanceof FilterPlan filter) {
 				total = total.plus(LmdbNativeCostVector.point(Feature.INTERPRETED_ROW, 1D)
 						.plus(NativeScalarCosts.additionalFilter(filter.filter))
@@ -818,8 +822,10 @@ final class LmdbNativeFactorAlgebra {
 					startup = startup.plus(LmdbNativeCostVector.point(Feature.OPEN, patterns.size()));
 					probe = LmdbNativeCostVector.point(Feature.INDEX_SEEK, patterns.size())
 							.plus(LmdbNativeCostVector.point(Feature.BATCH_ROW, patterns.size()));
-					// COUNT(*) alone reads nothing from the right side: its matches only add weight to the left factor
-					weightOnly = groups.length == 0 && allWildcardCounts(effective);
+					// An outer filter, extension or later join can still expand a borrowed column
+					// before COUNT(*). Reading its already-bound key does not require expansion.
+					weightOnly = groups.length == 0 && allWildcardCounts(effective)
+							&& patterns.stream().noneMatch(p -> (step.outputDemand() & (1L << p.output)) != 0);
 				} else {
 					probe = LmdbNativeCostVectors.plan(right, row, rightMask, Feature.BATCH_ROW)
 							.plus(LmdbNativeCostVector.point(Feature.BRANCH_OPEN, 1D));
