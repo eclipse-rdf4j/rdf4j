@@ -18,6 +18,7 @@ import static org.mockito.Mockito.mockStatic;
 import java.io.IOException;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -491,6 +492,71 @@ class CsfRootDomainTest {
 				System.setProperty(property, old);
 			}
 		}
+	}
+
+	@Test
+	void fullBlocksNeedOnlyDescriptors() {
+		for (int blocks : new int[] { 1, 2, 16 }) {
+			for (long base : new long[] { 0, 2 }) {
+				long[] bits = new long[64 * blocks];
+				Arrays.fill(bits, -1L);
+				var interner = new CsfDomainInterner();
+				var full = new CsfRootDomain(base, bits, interner, null);
+				long before = CsfAdaptiveMemory.claimedBytes();
+				long routeBytes = CsfRootDomain.Route.REGULAR_BYTES;
+				assertThat(CsfAdaptiveMemory.tryClaim(CsfRootDomain.membershipBytes(bits.length) + routeBytes))
+						.isPositive();
+				var route = new CsfRootDomain.Route(full, 0);
+				try {
+					assertThat(CsfAdaptiveMemory.claimedBytes() - before).as("blocks %s base %s", blocks, base)
+							.isLessThanOrEqualTo(128L + 64L * blocks + routeBytes);
+				} finally {
+					route.release();
+				}
+				assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+				int hole = blocks * 2048;
+				long[] edited = bits.clone();
+				edited[hole >>> 6] &= ~1L;
+				var changed = new CsfRootDomain(base, edited, interner, full);
+				var restored = new CsfRootDomain(base, bits, interner, changed);
+				for (int b = 0; b < blocks; b++) {
+					assertThat(restored.blockAt(b)).isSameAs(full.blockAt(b));
+					if (b != hole / 4096) {
+						assertThat(changed.blockAt(b)).isSameAs(full.blockAt(b));
+					}
+				}
+				for (int i = 0; i < blocks * 4096; i++) {
+					long id = base == 0 ? key(i / 2) + (i % 2) * 4L : key(i);
+					assertThat(full.rank(id)).isEqualTo(i);
+					assertThat(restored.select(i)).isEqualTo(id);
+					int rank = i > hole ? i - 1 : i;
+					assertThat(changed.lowerBound(id, blocks * 4096 - 1)).isEqualTo(rank);
+					assertThat(changed.rank(id)).isEqualTo(i == hole ? -1 : rank);
+					if (i != hole) {
+						assertThat(changed.select(rank)).isEqualTo(id);
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void contiguousMixedRootsExcludePaddingAndRespectTagOrder() {
+		long[] bits = new long[129];
+		Arrays.fill(bits, -1L);
+		bits[0] = -2L;
+		bits[128] = 1L;
+		var domain = new CsfRootDomain(0, bits);
+		assertThat(domain.rank(key(0))).isNegative();
+		assertThat(domain.rank(key(0) | 4)).isZero();
+		assertThat(domain.rank(key(4096))).isEqualTo(8191);
+		assertThat(domain.rank(key(4096) | 4)).isNegative();
+		assertThat(domain.rank(key(2048) + 1)).isNegative();
+		assertThat(domain.select(0)).isEqualTo(key(0) | 4);
+		assertThat(domain.select(8191)).isEqualTo(key(4096));
+		assertThat(domain.lowerBound(key(0), 8192)).isZero();
+		assertThat(domain.lowerBound(key(2048) + 1, 8192)).isEqualTo(4096);
+		assertThat(domain.lowerBound(key(4097), 8192)).isEqualTo(8192);
 	}
 
 	@Test

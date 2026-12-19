@@ -27,6 +27,8 @@ final class CsfRootDomain {
 	// For repetitive domains the low four bits of each rank select a bitmap word.
 	private static final int DICTIONARY_SIZE = 16;
 	private static final int MIN_PACKED_WORDS = 512;
+	// A contiguous domain needs only the first occupied slot and the number of rows.
+	private static final int[] CONTIGUOUS = new int[0];
 	private final long[] words;
 	private final Block[] blocks;
 	private final int[] ranks;
@@ -67,8 +69,8 @@ final class CsfRootDomain {
 
 	private long retainedDirectoryBytes() {
 		long bytes = blocks != null && words != null ? packedBytes(wordCount, blocks.length)
-				: directoryBytes(ranks.length);
-		return selectRanges == null ? bytes : bytes + 16L + 4L * selectRanges.length;
+				: directoryBytes(blocks == null ? ranks.length : blocks.length);
+		return selectRanges == null || selectRanges == CONTIGUOUS ? bytes : bytes + 16L + 4L * selectRanges.length;
 	}
 
 	private static long packedBytes(int words, int blocks) {
@@ -96,7 +98,7 @@ final class CsfRootDomain {
 		hash = 31 * Long.hashCode(base) + Arrays.hashCode(bits);
 		int rank = 0;
 		long spare = 0;
-		if (wordCount <= BLOCK_WORDS) {
+		if (wordCount < BLOCK_WORDS || wordCount == BLOCK_WORDS && !Block.full(bits, 0, wordCount)) {
 			words = bits;
 			blocks = null;
 			ranks = new int[wordCount];
@@ -116,7 +118,8 @@ final class CsfRootDomain {
 				int end = Math.min(wordCount, from + BLOCK_WORDS);
 				Block block = previous == null ? null : previous.match(first, wordShift, bits, from, end);
 				if (block == null) {
-					block = new Block(first, Arrays.copyOfRange(bits, from, end));
+					block = Block.full(bits, from, end) ? new Block(first)
+							: new Block(first, bits, from, end);
 					if (interner != null) {
 						block = interner.internBlock(block);
 					}
@@ -126,10 +129,21 @@ final class CsfRootDomain {
 				starts[i] = rank;
 				rank += block.count;
 			}
+			int firstSlot = Long.numberOfTrailingZeros(bits[0]);
+			long endSlot = wordCount * 64L - Long.numberOfLeadingZeros(bits[wordCount - 1]);
+			if (rank > 0 && endSlot - firstSlot == rank) {
+				words = null;
+				ranks = starts.length >= 2 ? starts : new int[2];
+				ranks[0] = firstSlot;
+				ranks[1] = rank;
+				wordsPerRow = 0;
+				selectRanges = CONTIGUOUS;
+				return;
+			}
 			// Materialize a direct per-word rank only when compression pays for the directory.
 			long[] dictionary = wordCount >= MIN_PACKED_WORDS && rank <= (0xffff_ffff >>> 4)
 					&& retained + packedBytes(wordCount, blocks.length) <= membershipBytes(wordCount)
-							? dictionary(bits)
+							? dictionary(bits, 0, wordCount)
 							: null;
 			words = dictionary;
 			ranks = dictionary == null ? starts : packedRanks(bits, dictionary);
@@ -170,10 +184,11 @@ final class CsfRootDomain {
 		return bounds;
 	}
 
-	private static long[] dictionary(long[] bits) {
+	private static long[] dictionary(long[] bits, int from, int end) {
 		long[] values = new long[DICTIONARY_SIZE];
 		int size = 0;
-		for (long word : bits) {
+		for (int i = from; i < end; i++) {
+			long word = bits[i];
 			int slot = 0;
 			while (slot < size && values[slot] != word) {
 				slot++;
@@ -227,6 +242,15 @@ final class CsfRootDomain {
 	}
 
 	static final class Block {
+		// Complete blocks share one word and the same local ranks regardless of resource kind or base.
+		private static final long[] FULL_WORD = { -1L };
+		private static final short[] FULL_PREFIX = new short[BLOCK_WORDS];
+		static {
+			for (int i = 0; i < BLOCK_WORDS; i++) {
+				FULL_PREFIX[i] = (short) (i * Long.SIZE);
+			}
+		}
+
 		private final long first;
 		private final long[] bits;
 		private final short[] prefix;
@@ -234,27 +258,51 @@ final class CsfRootDomain {
 		private final int hash;
 		private int owners;
 
-		private Block(long first, long[] bits) {
+		private static boolean full(long[] source, int from, int end) {
+			if (end - from != BLOCK_WORDS) {
+				return false;
+			}
+			for (int i = from; i < end; i++) {
+				if (source[i] != -1L) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		private Block(long first) {
 			this.first = first;
+			bits = FULL_WORD;
+			prefix = FULL_PREFIX;
+			count = BLOCK_WORDS * Long.SIZE;
+			hash = 31 * Long.hashCode(first) + count;
+		}
+
+		private Block(long first, long[] source, int from, int end) {
+			this.first = first;
+			int length = end - from;
 			// At most 4032 keys precede the last word. The top four bits can encode its selector.
-			prefix = new short[bits.length];
-			long[] values = bits.length > DICTIONARY_SIZE ? dictionary(bits) : null;
+			prefix = new short[length];
+			long[] values = length > DICTIONARY_SIZE ? dictionary(source, from, end) : null;
 			int size = 0;
 			int rank = 0;
-			for (int i = 0; i < bits.length; i++) {
+			int wordHash = 1;
+			for (int i = 0; i < length; i++) {
+				long word = source[from + i];
+				wordHash = 31 * wordHash + Long.hashCode(word);
 				int slot = 0;
 				if (values != null) {
-					while (values[slot] != bits[i]) {
+					while (values[slot] != word) {
 						slot++;
 					}
 					size = Math.max(size, slot + 1);
 				}
 				prefix[i] = (short) ((slot << 12) | rank);
-				rank += Long.bitCount(bits[i]);
+				rank += Long.bitCount(word);
 			}
-			this.bits = values == null ? bits : Arrays.copyOf(values, size);
+			bits = values == null ? Arrays.copyOfRange(source, from, end) : Arrays.copyOf(values, size);
 			count = rank;
-			hash = 31 * Long.hashCode(first) + Arrays.hashCode(bits);
+			hash = 31 * Long.hashCode(first) + wordHash;
 		}
 
 		private long word(int local) {
@@ -262,6 +310,9 @@ final class CsfRootDomain {
 		}
 
 		private long retainedBytes() {
+			if (bits == FULL_WORD) {
+				return 48L;
+			}
 			return (80L + 8L * bits.length + 2L * prefix.length + 7L) & ~7L;
 		}
 
@@ -317,6 +368,9 @@ final class CsfRootDomain {
 		if (position >= wordCount * 64L) {
 			return rows;
 		}
+		if (selectRanges == CONTIGUOUS) {
+			return Math.clamp(position - ranks[0], 0, ranks[1]);
+		}
 		int word = (int) (position >>> 6);
 		long below = (1L << (position & 63)) - 1;
 		if (blocks == null) {
@@ -345,6 +399,13 @@ final class CsfRootDomain {
 
 	/** Inverse of rank for an ordinal checked against this partition's row count by the caller. */
 	long select(int rank) {
+		if (selectRanges == CONTIGUOUS) {
+			return keyAtSlot((long) ranks[0] + rank);
+		}
+		return selectFromBitmap(rank);
+	}
+
+	private long selectFromBitmap(int rank) {
 		// Predict a word for regularly spaced roots, then use exact prefixes even across empty blocks.
 		int group = (rank >>> RANGE_SHIFT) * 2;
 		int word;
@@ -367,15 +428,18 @@ final class CsfRootDomain {
 						: words != null ? words[ranks[word] & 15] : blocks[word / BLOCK_WORDS].word(word % BLOCK_WORDS);
 				if (local < Long.bitCount(bits)) {
 					int bit = bits == -1L ? local : selectBit(bits, local);
-					long position = (long) word * 64 + bit;
-					return mixedResources() ? base + ((position >>> 1) << 7) + 2 + ((position & 1) << 2)
-							: base + (position << 7);
+					return keyAtSlot((long) word * 64 + bit);
 				}
 				low = word + 1;
 			}
 			word = (low + high) >>> 1;
 		}
 		throw new IllegalStateException("row rank outside root domain");
+	}
+
+	private long keyAtSlot(long position) {
+		return mixedResources() ? base + ((position >>> 1) << 7) + 2 + ((position & 1) << 2)
+				: base + (position << 7);
 	}
 
 	private static final byte[] BYTE_SELECT = new byte[256 * 8];
@@ -417,6 +481,10 @@ final class CsfRootDomain {
 			int entry = ranks[word];
 			long bits = words[entry & 15];
 			return (bits & bit) == 0 ? -1 : (entry >>> 4) + Long.bitCount(bits & (bit - 1));
+		}
+		if (selectRanges == CONTIGUOUS) {
+			long rank = offset - ranks[0];
+			return rank < 0 || rank >= ranks[1] ? -1 : (int) rank;
 		}
 		int index = word / BLOCK_WORDS;
 		var block = blocks[index];
