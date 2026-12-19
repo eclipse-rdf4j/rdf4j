@@ -39,12 +39,113 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountCursor;
 import org.junit.jupiter.api.Test;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbWeightedChainDriverTest {
 	private static final int ROOTS = 1100;
 	private static final int FROM = 781;
 	private static final int TO = 1082;
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void clippedChainBoundsPayloadPolls() {
+		try (var index = index()) {
+			for (boolean generated : new boolean[] { false, true }) {
+				var signal = KernelCancellation.forOrdinaryExecution(null, () -> false, null);
+				var degree = cursor(index);
+				var physical = index.keyDomain(0, 0).cursor(FROM, TO);
+				var payload = cursor(physical);
+				var polls = new AtomicInteger();
+				try (var chain = new Chain(degree, mock(KeyRunCursor.class), signal)) {
+					var kernel = generated ? chain.tree.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL)
+							: chain.tree;
+					try {
+						assertThat(kernel != chain.tree).isEqualTo(generated);
+						when(chain.payloadView.openKeyRunCursor(eq((long) FROM), eq((long) TO), any(Runnable.class)))
+								.thenAnswer(call -> {
+									Runnable check = call.getArgument(2);
+									physical.setOrdinalWindowPoll(() -> {
+										polls.incrementAndGet();
+										check.run();
+									});
+									return payload;
+								});
+						assertThat(chain.inputs[chain.payloadEdge].range(key(FROM), key(TO))).isTrue();
+						assertThat(chain.tree.count(chain.inputs, chain.degreeEdge, kernel, null, null))
+								.isEqualTo(expected());
+						verify(degree, times(19)).fillRootCounts(any(), anyInt(), any(), anyInt(), anyInt());
+						verify(payload, times(TO - FROM)).nextKey();
+						// Count only physical checks. The kernel independently checks its progress.
+						assertThat(polls.get()).as("physical polls for 301 payload roots").isBetween(2, 5);
+					} finally {
+						kernel.close();
+					}
+				}
+				verify(payload).close();
+			}
+		}
+	}
+
+	@Test
+	void weightedBindChecksCancellationDuringLongSeek() {
+		var signal = KernelCancellation.forOrdinaryExecution(null, null, null);
+		var view = mock(NativeAdjacency.class);
+		var runs = mock(KeyRunCursor.class);
+		var reads = new AtomicInteger();
+		when(view.openKeyRunCursor(eq(5L), eq(769L), any(Runnable.class))).thenReturn(runs);
+		when(view.lowerBoundKeyOrdinal(key(5))).thenReturn(5L);
+		when(view.lowerBoundKeyOrdinal(key(769))).thenReturn(769L);
+		// Even a provider doing no physical polling must not let bind scan the entire suffix.
+		when(runs.nextKey()).thenAnswer(call -> {
+			int ordinal = reads.incrementAndGet();
+			if (ordinal == 1) {
+				signal.cancel();
+			}
+			return key(ordinal + 4);
+		});
+		try (var cursor = new WeightedTreeCursor(view, signal)) {
+			assertThat(cursor.range(key(5), key(769))).isTrue();
+			assertThatThrownBy(() -> cursor.bind(key(768))).isInstanceOf(KernelCancelledException.class);
+			assertThat(reads.get()).isBetween(1, 256);
+		}
+		verify(runs).close();
+	}
+
+	@Test
+	void diagonalRunScanChecksCancellationBeforeNextBatch() {
+		var signal = KernelCancellation.forOrdinaryExecution(null, null, null);
+		var view = mock(NativeAdjacency.class);
+		when(view.supportsKeyEnumeration()).thenReturn(true);
+		when(view.runsNeighborOrdered()).thenReturn(true);
+		when(view.lowerBoundKeyOrdinal(key(5))).thenReturn(5L);
+		when(view.lowerBoundKeyOrdinal(key(769))).thenReturn(769L);
+		try (var index = index()) {
+			var physical = index.keyDomain(0, 0).cursor(5, 769);
+			var runs = cursor(physical);
+			var reads = new AtomicInteger();
+			when(view.openKeyRunCursor(eq(5L), eq(769L), any(Runnable.class))).thenAnswer(call -> {
+				physical.setOrdinalWindowPoll(call.getArgument(2));
+				return runs;
+			});
+			when(runs.advance()).thenAnswer(call -> {
+				boolean advanced = physical.advance();
+				if (reads.incrementAndGet() == 1) {
+					signal.cancel();
+				}
+				return advanced;
+			});
+			when(runs.key()).thenAnswer(call -> physical.key());
+			try (var cursor = StructuralCountCursor.open(view, key(5), key(769), true, signal)) {
+				assertThatThrownBy(cursor::refill).isInstanceOf(KernelCancelledException.class);
+				assertThat(reads.get()).isBetween(1, 256);
+			}
+			verify(runs).close();
+		}
+	}
 
 	@Test
 	void batchesOnlyDegreeDriverAcrossClippedPages() {
@@ -172,7 +273,7 @@ class LmdbWeightedChainDriverTest {
 			when(chain.driverView.openKeyRunCursor(hub, TO)).thenReturn(runs);
 			when(chain.driverView.openKeyRunCursor(eq(hub), eq((long) TO), any())).thenAnswer(call -> {
 				Runnable check = call.getArgument(2);
-				physical.setCancellationPoll(() -> {
+				physical.setOrdinalWindowPoll(() -> {
 					polls.incrementAndGet();
 					check.run();
 				});
@@ -263,7 +364,10 @@ class LmdbWeightedChainDriverTest {
 	}
 
 	private static KeyRunCursor cursor(ImmutablePagedQuadCsfIndex index) {
-		var physical = index.keyDomain(0, 0).cursor(FROM, TO);
+		return cursor(index.keyDomain(0, 0).cursor(FROM, TO));
+	}
+
+	private static KeyRunCursor cursor(ImmutablePagedQuadCsfIndex.KeyCursor physical) {
 		var cursor = mock(KeyRunCursor.class);
 		when(cursor.nextKey()).thenAnswer(call -> physical.advance() ? physical.key() : -1L);
 		when(cursor.runSize()).thenAnswer(call -> physical.edgeCount());
@@ -279,6 +383,7 @@ class LmdbWeightedChainDriverTest {
 		final WeightedTreeCursor[] inputs = new WeightedTreeCursor[3];
 		final LmdbNativeWeightedTree tree;
 		final NativeAdjacency driverView = mock(NativeAdjacency.class);
+		final NativeAdjacency payloadView = mock(NativeAdjacency.class);
 		final int degreeEdge;
 		final int payloadEdge;
 
@@ -299,7 +404,7 @@ class LmdbWeightedChainDriverTest {
 			assertThat(plan.leaves().get(degreeEdge).predicate()).isEqualTo(1);
 			payloadEdge = Integer.numberOfTrailingZeros(tree.ordered() & ~(1 << degreeEdge));
 			for (int i = 0; i < inputs.length; i++) {
-				var view = i == degreeEdge ? driverView : mock(NativeAdjacency.class);
+				var view = i == degreeEdge ? driverView : i == payloadEdge ? payloadView : mock(NativeAdjacency.class);
 				inputs[i] = new WeightedTreeCursor(view, signal);
 				if (i == degreeEdge || i == payloadEdge) {
 					when(view.lowerBoundKeyOrdinal(key(FROM))).thenReturn((long) FROM);
