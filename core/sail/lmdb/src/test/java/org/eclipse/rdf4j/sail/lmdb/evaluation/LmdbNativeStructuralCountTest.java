@@ -82,6 +82,44 @@ class LmdbNativeStructuralCountTest {
 	}
 
 	@Test
+	void asymmetricCountsProbeOnlyRightKeysAndPreserveLeftWeights() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var large = vf.createIRI("urn:ex:large");
+			connection.begin();
+			for (int i = 0; i < 512; i++) {
+				connection.add(vf.createIRI("urn:ex:key" + i), large, vf.createLiteral(i));
+			}
+			connection.prepareUpdate("""
+					PREFIX : <urn:ex:>
+					INSERT DATA {
+						:key1 :large 1001, 1002 ; :small 4, 5 .
+						:absent :small 6, 7, 8 .
+					}
+					""").execute();
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+		checkSparsePair("OPTIONAL", 517);
+		checkSparsePair("MINUS", 511);
+		checkSparsePair("FILTER NOT EXISTS", 511);
+		checkSparsePair("FILTER EXISTS", 3);
+	}
+
+	private void checkSparsePair(String operator, long expected) {
+		String body = "?s :large ?a " + operator + " { ?s :small ?b }";
+		assertThat(count(body, "nestedLoop")).as(operator).isEqualTo(expected);
+		assertThat(count(body, "structuralCount(serial)")).as(operator).isEqualTo(expected);
+		try (var connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + body + "}");
+			query.setForcedLmdbExecutionStrategy("structuralCount(serial)");
+			assertThat(query.explain(Explanation.Level.Telemetry).toString()).as(operator)
+					.contains("structuralCountSparseKeysActual=2");
+		}
+	}
+
+	@Test
 	void disjointWideJoinsAvoidAlternativePlanning() {
 		var star = new StringBuilder("PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE { ?s :x ?end . ");
 		for (int i = 0; i < 23; i++) {

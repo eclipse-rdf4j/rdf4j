@@ -21,13 +21,16 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.List;
 import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralCount.SparsePair;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Input;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Leaf;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Op;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ParallelSource;
@@ -61,6 +64,41 @@ class LmdbNativeStructuralLifecycleTest {
 	void release() {
 		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
 		row.memoryScope.close();
+	}
+
+	@Test
+	void sparseOptionalPromotesBothProductAndSumWithoutLosingTheLeftBag() throws IOException {
+		var left = mock(NativeAdjacency.class);
+		when(probe.adjacency(2, true)).thenReturn(left);
+		when(left.quadCount()).thenReturn(Long.MAX_VALUE);
+		when(view.keyAt(0)).thenReturn(8L);
+		when(left.find(8)).thenReturn(1L);
+		when(left.size(1)).thenReturn(2L);
+		when(view.find(8)).thenReturn(3L);
+		when(view.size(3)).thenReturn(2L);
+		when(left.find(10)).thenReturn(2L);
+		when(left.size(2)).thenReturn(1L << 40);
+		when(view.find(10)).thenReturn(4L);
+		when(view.size(4)).thenReturn((1L << 40) + 1L);
+		var pair = new SparsePair(new Leaf(2, true, false), new Leaf(1, true, false), Op.OPTIONAL, 2);
+		assertThat(pair.execute(row)).isEqualTo(BigInteger.valueOf(Long.MAX_VALUE)
+				.add(BigInteger.TWO)
+				.add(BigInteger.ONE.shiftLeft(80)));
+		verify(left, never()).keyCount();
+		verify(left).close();
+		verify(view).close();
+	}
+
+	@Test
+	void sparseMinusDeclinesWhenTheExactLeftTotalIsUnavailable() throws IOException {
+		var left = mock(NativeAdjacency.class);
+		when(probe.adjacency(2, true)).thenReturn(left);
+		when(left.quadCount()).thenReturn(-1L);
+		var pair = new SparsePair(new Leaf(2, true, false), new Leaf(1, true, false), Op.NOT_EXISTS, 2);
+		assertThat(pair.execute(row)).isNull();
+		verify(view, never()).keyAt(0L);
+		verify(view).close();
+		verify(left).close();
 	}
 
 	@Test
