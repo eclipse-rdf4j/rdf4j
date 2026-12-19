@@ -1731,6 +1731,15 @@ public interface NativeLmdbQuerySource {
 			}
 
 			/**
+			 * Also require one term kind per requested column. On success firstRow() and firstNeighbor() supply kind
+			 * witnesses for the requested columns only. Refusal leaves the pages available.
+			 */
+			@InternalUseOnly
+			default boolean tryAdvanceCommonContextShard(boolean rows, boolean neighbors) {
+				return !rows && !neighbors && tryAdvanceCommonContextShard();
+			}
+
+			/**
 			 * Classify the minimum and maximum ordered integer root IDs. Return the number of consumed pages, negative
 			 * for rejection and positive for an exact count with firstRow() as witness. Zero declines without
 			 * advancing. Only an unrestricted reduction may consume the count.

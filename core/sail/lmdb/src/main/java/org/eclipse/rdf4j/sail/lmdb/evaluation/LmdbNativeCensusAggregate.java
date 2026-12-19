@@ -264,7 +264,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				}
 				boolean reduceShards = canReduceGraphShard(requiredIds);
 				while (true) {
-					boolean shard = reduceShards && pages.tryAdvanceCommonContextShard();
+					boolean shard = reduceShards && advanceShard(pages);
 					if (!shard && !pages.advance()) {
 						break;
 					}
@@ -345,7 +345,11 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 	}
 
 	private boolean canReduceGraphShard(int requiredIds) {
-		return ((requiredIds | kindMask) & ((1 << S) | (1 << O))) == 0;
+		return (requiredIds & ((1 << S) | (1 << O))) == 0;
+	}
+
+	private boolean advanceShard(AdjacencyPageCursor pages) {
+		return pages.tryAdvanceCommonContextShard((kindMask & (1 << S)) != 0, (kindMask & (1 << O)) != 0);
 	}
 
 	private RecipeQuote inspectRecipe() throws IOException {
@@ -1001,7 +1005,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 					}
 					boolean reduceShards = excluded == null && canReduceGraphShard(requiredIds);
 					while (true) {
-						if (reduceShards && pages.tryAdvanceCommonContextShard()) {
+						if (reduceShards && advanceShard(pages)) {
 							checkCancelled(cancellation);
 							ids[C] = pages.commonContext();
 							boolean selected = acceptsContext(ids[C]);
@@ -1009,7 +1013,8 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 								telemetry.uniformShard(selected);
 							}
 							if (selected) {
-								ids[S] = ids[O] = UNKNOWN;
+								ids[S] = (kindMask & (1 << S)) != 0 ? pages.firstRow() : UNKNOWN;
+								ids[O] = (kindMask & (1 << O)) != 0 ? pages.firstNeighbor() : UNKNOWN;
 								collector.accept(ids, pages.quadCount());
 							}
 							continue;

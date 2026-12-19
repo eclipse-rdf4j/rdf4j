@@ -752,6 +752,47 @@ class LmdbNativeCensusAggregateTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	void termKindCountsReduceOnlyProvenShards() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			connection.clear();
+			var p = vf.createIRI(EX + "literal");
+			var q = vf.createIRI(EX + "blank");
+			var r = vf.createIRI(EX + "mixed");
+			for (int i = 0; i < 4096; i++) {
+				var subject = vf.createIRI(EX + i);
+				var literal = vf.createLiteral(i);
+				connection.add(subject, p, literal);
+				connection.add(vf.createBNode("b" + i), q, subject);
+				// The first and last pages agree. Only the interior disagrees.
+				connection.add(subject, r, i >= 1024 && i < 2048 ? subject : literal);
+			}
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		String objects = "SELECT (COUNT(?o) AS ?n) WHERE { ?s ?p ?o FILTER(isLiteral(?o)) }";
+		String subjects = "SELECT (COUNT(?s) AS ?n) WHERE { ?s ?p ?o FILTER(isBlank(?s)) }";
+		String both = "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o FILTER(isLiteral(?o) || isBlank(?s)) }";
+		for (String query : List.of(objects, subjects, both)) {
+			assertParity(query, LmdbNativeCensusAggregate.PATH);
+			assertParity(query);
+			for (String strategy : new String[] { LmdbNativeCensusAggregate.PATH, null }) {
+				var plan = telemetry(query, strategy);
+				assertThat(plan).contains("nativeExecutionPath=adjacencyCensus", "decoded=root:0,neighbor:0,context:0");
+				if (query.equals(subjects)) {
+					assertThat(plan).contains("nativeAdjacencyShardsReducedActual=3")
+							.doesNotContain("nativeAdjacencyPagesVisitedActual=");
+				} else {
+					assertThat(plan).contains("nativeAdjacencyShardsReducedActual=2",
+							"nativeAdjacencyPagesVisitedActual=4");
+				}
+			}
+		}
+	}
+
+	@Test
 	void globalCensusIsSelectedUnforcedWhenHeadersAndMetadataAnswerIt() {
 		// 24000 quads on homogeneous pages: the census answers COUNT(DISTINCT ?s/?o) from node metadata and the rest
 		// from page headers, so it must out-price the sequential path instead of quoting a payload decode per quad

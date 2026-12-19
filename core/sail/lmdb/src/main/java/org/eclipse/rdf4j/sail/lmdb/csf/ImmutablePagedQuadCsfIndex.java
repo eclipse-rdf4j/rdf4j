@@ -5795,8 +5795,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		/** Consume only a complete uniform shard. A clipped or mixed range stays available to advance(). */
 		@InternalUseOnly
 		public boolean tryAdvanceCommonContextShard() {
+			return tryAdvanceCommonContextShard(false, false);
+		}
+
+		/** Require the requested term-kind witnesses to hold across every page in the shard. */
+		@InternalUseOnly
+		public boolean tryAdvanceCommonContextShard(boolean rows, boolean neighbors) {
 			CsfShard shard = completeShard();
-			if (shard == null || !shard.hasCommonContext()) {
+			// A single page already has an equally cheap kind proof.
+			if (shard == null || !shard.hasCommonContext()
+					|| (rows || neighbors) && (shard.pageCount() == 1 || !shard.uniformKinds(rows, neighbors))) {
 				return false;
 			}
 			consumeShard(shard);
@@ -5931,6 +5939,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		@Override
 		public long firstNeighbor() {
+			if (shardReady) {
+				ensureOwnerOpen();
+				return current.summaryLong(0, CsfShard.FIRST_NEIGHBOR);
+			}
 			ensurePageReady();
 			return current.summaryLong(page, CsfShard.FIRST_NEIGHBOR);
 		}

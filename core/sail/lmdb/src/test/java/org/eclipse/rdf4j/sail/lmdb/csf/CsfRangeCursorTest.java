@@ -35,6 +35,13 @@ class CsfRangeCursorTest {
 			var domain = index.keyDomain(0, 0);
 			assertThat(domain.pageCount()).isGreaterThan(1);
 			assertThat(index.shardCount()).isOne();
+			var kinds = domain.pageCursor();
+			assertThat(kinds.tryAdvanceCommonContextShard(true, true)).isTrue();
+			assertThat(kinds.firstRoot()).isEqualTo(130);
+			assertThat(kinds.firstNeighbor()).isEqualTo(258);
+			assertThat(kinds.quads()).isEqualTo(40_000);
+			assertThat(kinds.payloadOpens()).isZero();
+			assertThat(kinds.advance()).isFalse();
 			var whole = domain.pageCursor();
 			assertThat(whole.tryAdvanceCommonContextShard()).isTrue();
 			assertThat(whole.countContext(0, false)).isEqualTo(40_000);
@@ -45,6 +52,7 @@ class CsfRangeCursorTest {
 			assertThat(whole.advance()).isFalse();
 			long total = 0;
 			for (var clipped : List.of(domain.pageCursor(0, 1), domain.pageCursor(1, domain.pageCount()))) {
+				assertThat(clipped.tryAdvanceCommonContextShard(true, true)).isFalse();
 				assertThat(clipped.tryAdvanceCommonContextShard()).isFalse();
 				while (clipped.advance()) {
 					total += clipped.countContext(0, false);

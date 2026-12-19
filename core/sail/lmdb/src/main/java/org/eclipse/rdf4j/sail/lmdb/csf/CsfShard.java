@@ -54,6 +54,7 @@ final class CsfShard {
 	private static final int UNIFORM_GRAPH_AT = 12;
 	private static final int GRAPH_AT = 48;
 	private static final int INTEGER_ROWS_AT = 56;
+	private static final int UNIFORM_KINDS_AT = 60;
 	private static final int ENTRY_BYTES = 32;
 	private static final int PAGE_ADDRESS_AT = 0;
 	private static final int FIRST_ROW_AT = 8;
@@ -115,12 +116,28 @@ final class CsfShard {
 			UnsafeAccess.putIntLE(address + INTEGER_ROWS_AT, 1);
 		}
 		long graph = summaryLong(0, CompactCsfPageFormat.COMMON_CONTEXT_AT);
+		int rowKind = ValueIds.termKind(firstRow);
+		int neighborKind = ValueIds.termKind(summaryLong(0, FIRST_NEIGHBOR));
+		int uniform = CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND
+				| CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND;
 		for (int i = 0; i < pageCount; i++) {
-			if ((summaryInt(i, 0) & CompactCsfPageFormat.FLAG_COMMON_CONTEXT) == 0
+			int flags = summaryInt(i, 0);
+			if ((flags & CompactCsfPageFormat.FLAG_COMMON_CONTEXT) == 0
 					|| summaryLong(i, CompactCsfPageFormat.COMMON_CONTEXT_AT) != graph) {
 				return;
 			}
+			// Page uniformity alone does not prove that two pages agree.
+			uniform &= flags;
+			if ((uniform & CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND) != 0
+					&& ValueIds.termKind(pageFirstRow(i)) != rowKind) {
+				uniform &= ~CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND;
+			}
+			if ((uniform & CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND) != 0
+					&& ValueIds.termKind(summaryLong(i, FIRST_NEIGHBOR)) != neighborKind) {
+				uniform &= ~CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND;
+			}
 		}
+		UnsafeAccess.putIntLE(address + UNIFORM_KINDS_AT, uniform);
 		UnsafeAccess.putLongLE(address + GRAPH_AT, graph);
 		UnsafeAccess.putIntLE(address + UNIFORM_GRAPH_AT, 1);
 	}
@@ -159,6 +176,12 @@ final class CsfShard {
 	long pageCommonContext(int page) {
 		return (summaryInt(page, 0) & CompactCsfPageFormat.FLAG_COMMON_CONTEXT) == 0 ? -1L
 				: summaryLong(page, CompactCsfPageFormat.COMMON_CONTEXT_AT);
+	}
+
+	boolean uniformKinds(boolean rows, boolean neighbors) {
+		int needed = (rows ? CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND : 0)
+				| (neighbors ? CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND : 0);
+		return (UnsafeAccess.getIntLE(address + UNIFORM_KINDS_AT) & needed) == needed;
 	}
 
 	boolean hasCommonContext() {
