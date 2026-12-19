@@ -2710,6 +2710,158 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void nearbyBatchesLeaveRoomInBothSplitPages() {
+		var budget = new TrackingBudget();
+		long initial = CsfAdaptiveMemory.claimedBytes();
+		try (var source = spacedRows(3072)) {
+			var current = source;
+			current.retain();
+			try {
+				for (int i = 0; i < 6; i++) {
+					long[] added = { id(1, 2499 - 4 * i), id(1, 2501 - 4 * i) };
+					var change = new Updates(new int[2], added, new boolean[2],
+							new long[][] { { id(1, 900) }, { id(1, 900) } }, new long[2][1]);
+					var result = current.rewrite(1, change, budget);
+					current.close();
+					current = result.index();
+					assertThat(current.keyDomain(0, 0).keyCount()).isEqualTo(3074 + 2 * i);
+					for (long key : added) {
+						assertThat(source.findLocalReference(0, 0, key)).isZero();
+						assertSinglePageRow(current, current.findLocalReference(0, 0, key), id(1, 900));
+					}
+				}
+				List<Integer> sizes = new ArrayList<>();
+				var pages = current.keyDomain(0, 0).pageCursor();
+				while (pages.advance()) {
+					sizes.add(pages.roots());
+				}
+				List<List<Integer>> shared = new ArrayList<>();
+				current.keyDomain(0, 0)
+						.forEachSharedPageRange(source.keyDomain(0, 0),
+								(oldPage, newPage, count) -> shared.add(List.of(oldPage, newPage, count)));
+				assertThat(shared).containsExactly(List.of(0, 0, 1), List.of(2, 3, 1));
+				assertThat(sizes).containsExactly(1024, 523, 513, 1024);
+				for (int j = 1; j <= 3072; j++) {
+					long original = id(1, 2 * j);
+					assertThat(source.keyDomain(0, 0).keyAt(j - 1)).isEqualTo(original);
+					int shift = Math.min(12, Math.max(0, j - 1239));
+					assertThat(current.keyDomain(0, 0).keyAt(j - 1 + shift)).isEqualTo(original);
+				}
+			} finally {
+				current.close();
+			}
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(initial);
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "799,800,1024,1", "800,801,1024,1", "1019,1021,513,513", "1021,1023,513,513", "1023,1025,1024,2" })
+	void pairedOverflowNeedsTwoProvenInsertsBeforeMidpoint(int first, int second, int left, int right) {
+		var budget = new TrackingBudget();
+		long[] keys = { id(1, first), id(1, second) };
+		var change = new Updates(new int[2], keys, new boolean[2],
+				new long[][] { { id(1, 900) }, { id(1, 900) } }, new long[2][1]);
+		try (var source = spacedRows(2048); var edited = source.rewrite(1, change, budget).index()) {
+			var pages = edited.keyDomain(0, 0).pageCursor();
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.roots()).isEqualTo(left);
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.roots()).isEqualTo(right);
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.roots()).isEqualTo(1024);
+			assertThat(pages.advance()).isFalse();
+			for (long key : keys) {
+				assertSinglePageRow(edited, edited.findLocalReference(0, 0, key), id(1, 900));
+			}
+			assertSinglePageRow(source, source.findLocalReference(0, 0, id(1, 800)), id(1, 500));
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
+	@SetSystemProperty(key = SHARD_TARGET_PAGES_PROPERTY, value = "1")
+	void pairedOverflowRefusalPreservesPinnedPagesAndAdjacentShard() {
+		var failed = new RefusingBudget(2);
+		var budget = new TrackingBudget();
+		try (var source = spacedRows(1280)) {
+			var change = new Updates(new int[2], new long[] { id(1, 799), id(1, 801) }, new boolean[2],
+					new long[][] { { id(1, 900) }, { id(1, 900) } }, new long[2][1]);
+			assertThatThrownBy(() -> source.rewrite(1, change, failed))
+					.isInstanceOf(IllegalStateException.class)
+					.hasMessageContaining("refused");
+			assertThat(failed.liveBytes).hasValue(0);
+			try (var edited = source.rewrite(1, change, budget).index()) {
+				assertThat(source.pageCount()).isEqualTo(2);
+				assertThat(edited.pageCount()).isEqualTo(3);
+				assertThat(source.findLocalReference(0, 0, id(1, 799))).isZero();
+				assertThat(edited.keyDomain(0, 0).keyAt(399)).isEqualTo(id(1, 799));
+				List<List<Integer>> shared = new ArrayList<>();
+				edited.keyDomain(0, 0)
+						.forEachSharedPageRange(source.keyDomain(0, 0),
+								(oldPage, newPage, count) -> shared.add(List.of(oldPage, newPage, count)));
+				assertThat(shared).containsExactly(List.of(1, 2, 1));
+			}
+			assertSinglePageRow(source, source.findLocalReference(0, 0, id(1, 800)), id(1, 500));
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
+	void pairedInsertsKeepSplitLastRowComplete() {
+		var head = new ArrayList<Row>();
+		for (int i = 1; i <= 1024; i++) {
+			head.add(new Row(id(1, 2 * i), new long[] { id(1, 500) }, new long[1]));
+		}
+		long last = id(1, 2048);
+		var tail = List.of(new Row(last, new long[] { id(1, 600) }, new long[1]));
+		var budget = new TrackingBudget();
+		var change = new Updates(new int[2], new long[] { id(1, 799), id(1, 801) }, new boolean[2],
+				new long[][] { { id(1, 900) }, { id(1, 900) } }, new long[2][1]);
+		try (var source = buildFragments(0, 0, List.of(head, tail), new boolean[] { false, true });
+				var edited = source.rewrite(1, change, budget).index()) {
+			for (var index : List.of(source, edited)) {
+				var domain = index.keyDomain(0, 0);
+				assertThat(domain.keyCount()).isEqualTo(index == source ? 1024 : 1026);
+				var cursor = domain.cursor(domain.keyCount() - 1, domain.keyCount());
+				assertThat(cursor.advance()).isTrue();
+				assertThat(cursor.key()).isEqualTo(last);
+				assertThat(cursor.edgeCount()).isEqualTo(2);
+				assertThat(cursor.neighborAt(0)).isEqualTo(id(1, 500));
+				assertThat(cursor.neighborAt(1)).isEqualTo(id(1, 600));
+				assertThat(cursor.advance()).isFalse();
+			}
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
+	void pairedTerminalOverflowPreservesDirectOrdinalLayout() {
+		long initial = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		try (var source = spacedRows(1024)) {
+			long pinned = CsfAdaptiveMemory.claimedBytes();
+			var change = new Updates(new int[2], new long[] { id(1, 1021), id(1, 1023) }, new boolean[2],
+					new long[][] { { id(1, 900) }, { id(1, 900) } }, new long[2][1]);
+			try (var edited = source.rewrite(1, change, budget).index()) {
+				var pages = edited.keyDomain(0, 0).pageCursor();
+				assertThat(pages.advance()).isTrue();
+				assertThat(pages.roots()).isEqualTo(1024);
+				assertThat(pages.advance()).isTrue();
+				assertThat(pages.roots()).isEqualTo(2);
+				assertThat(pages.advance()).isFalse();
+				assertThat(source.keyDomain(0, 0).keyAt(510)).isEqualTo(id(1, 1022));
+				assertThat(edited.keyDomain(0, 0).keyAt(510)).isEqualTo(id(1, 1021));
+				// The final two keys fit the existing bitmap word. No irregular ordinal tables are needed.
+				assertThat(CsfAdaptiveMemory.claimedBytes() - pinned).isEqualTo(pinned - initial);
+			}
+			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(pinned);
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(initial);
+	}
+
+	@Test
 	void nearbyInsertsLeaveRoomInBothSplitPages() {
 		var budget = new TrackingBudget();
 		long initial = CsfAdaptiveMemory.claimedBytes();

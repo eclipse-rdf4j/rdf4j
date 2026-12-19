@@ -1548,7 +1548,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return;
 		}
 		try (Builder builder = sizingBuilder(1)) {
-			streamMergedRows(new PageWindow(0, 0, group.updateFrom, group.updateTo), updates, builder, buffers);
+			streamMergedRows(new PageWindow(0, 0, group.updateFrom, group.updateTo), updates, builder, buffers, 0);
 			group.fullPlan = builder.finishPlan();
 		}
 	}
@@ -1564,7 +1564,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		CsfShard[] retained = null;
 		int retainedCount = 0;
 		try (Builder builder = materializingBuilder(group.fullPlan, shardOnlyBudget)) {
-			streamMergedRows(new PageWindow(0, 0, group.updateFrom, group.updateTo), updates, builder, buffers);
+			streamMergedRows(new PageWindow(0, 0, group.updateFrom, group.updateTo), updates, builder, buffers, 0);
 			temporary = builder.finishIndex();
 			retained = temporary.shards.clone();
 			for (CsfShard shard : retained) {
@@ -1627,7 +1627,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				try (Builder target = new Builder(1, sink)) {
 					int limit = w + 1 < windows.size() ? windows.get(w + 1).fromPage : end;
 					target.partition(0).targetRows = balanceOverflow(window, updates, limit);
-					streamMergedRows(window, updates, target, buffers);
+					streamMergedRows(window, updates, target, buffers, limit);
 					target.finishPartitions();
 				}
 				for (CompactCsfPageEncoder.PageImage image : sink.images) {
@@ -2034,9 +2034,14 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 	}
 
-	private void streamMergedRows(PageWindow group, RowUpdateSource updates, Builder target, RewriteBuffers buffers) {
+	private void streamMergedRows(PageWindow group, RowUpdateSource updates, Builder target, RewriteBuffers buffers,
+			int limit) {
 		BaseGroupRows baseRows = new BaseGroupRows(group.fromPage, group.toPage);
 		int update = group.updateFrom;
+		// A packed terminal split preserves arithmetic rank addressing. Balance only when an untouched
+		// page follows in this rewrite group, so overflow already requires an irregular page layout.
+		boolean pairedInserts = group.toPage < limit && group.toPage == group.fromPage + 1
+				&& group.updateTo == update + 2;
 		while (baseRows.hasRow() || update < group.updateTo) {
 			boolean takeUpdate;
 			boolean replaceBase = false;
@@ -2051,8 +2056,20 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			if (takeUpdate) {
 				if (!updates.tombstoneAt(update)) {
-					buffers.prepare(updates.pairCountAt(update));
+					long pairs = updates.pairCountAt(update);
+					pairedInserts = pairedInserts && !replaceBase && pairs == 1;
+					// The merge itself proves that both single-pair keys are new. Only balance if the
+					// midpoint is still ahead, without looking up either key or revisiting emitted rows.
+					int capacity = CompactCsfPageFormat.MAX_ROWS_PER_PAGE;
+					if (pairedInserts && update + 1 == group.updateTo && baseRows.hasRow()
+							&& baseRows.localRow <= capacity / 2 && baseRows.reader.rowCount() == capacity
+							&& baseRows.reader.quadCount() == capacity) {
+						target.partition(0).targetRows = capacity / 2 + 1;
+					}
+					buffers.prepare(pairs);
 					emitUpdateRow(target, updates, update, buffers.neighbors, buffers.contexts);
+				} else {
+					pairedInserts = false;
 				}
 				update++;
 				if (replaceBase) {
