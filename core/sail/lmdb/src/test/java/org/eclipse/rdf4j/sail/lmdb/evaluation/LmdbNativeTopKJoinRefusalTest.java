@@ -12,31 +12,40 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -67,9 +76,44 @@ class LmdbNativeTopKJoinRefusalTest {
 		assertThat(opens).containsExactly(63L, 62L, 61L, 65L, 64L);
 	}
 
+	@Test
+	void integerTiesAndLateRefusalsReleaseTheWholeAttempt(@TempDir File directory) throws Exception {
+		Literal[] keys = { Values.literal(-5), Values.literal(2), Values.literal(2), Values.literal(9) };
+		var opens = new ArrayList<Long>();
+		assertThat(rank(directory, keys, false, 1, 1, -1, opens, true, 1 << 20, null)).containsExactly("urn:s:1");
+		assertThat(opens).containsExactly(3L, 1L);
+		opens.clear();
+		assertThat(rank(directory, keys, false, 1, 1, 1, opens, true, 1 << 20, null)).isNull();
+		assertThat(opens).containsExactly(3L, 1L);
+		opens.clear();
+		// Enough for the directory and probe reservations, but no bytes left for the first sort row.
+		assertThat(rank(directory, keys, false, 1, 1, -1, opens, true, 139312, null)).isNull();
+		assertThat(opens).isEmpty();
+		assertThat(rank(directory, keys, false, 1, 1, -1, opens, true, 1, null)).isNull();
+		assertThat(opens).isEmpty();
+	}
+
+	@Test
+	void sortRefusalKeepsDriverCloseFailure(@TempDir File directory) {
+		Literal[] keys = { Values.literal(-5), Values.literal(2), Values.literal(2), Values.literal(9) };
+		var failure = new IllegalStateException("driver close");
+		var opens = new ArrayList<Long>();
+		assertThatThrownBy(() -> rank(directory, keys, false, 1, 1, -1, opens, true, 139312, failure))
+				.isInstanceOf(KernelRuntime.AllocationDeniedException.class)
+				.satisfies(error -> assertThat(error.getSuppressed()).containsExactly(failure));
+		assertThat(opens).isEmpty();
+	}
+
 	// One driver fiber per page. Keep dictionary, dependent probe, comparison, sort and projection real.
 	private static List<String> rank(File directory, String[] labels, boolean ascending, int offset, int limit,
 			int refusePage, List<Long> opens) throws Exception {
+		return rank(directory, Arrays.stream(labels).map(Values::literal).toArray(Literal[]::new), ascending,
+				offset, limit, refusePage, opens, false, 1 << 20, null);
+	}
+
+	private static List<String> rank(File directory, Literal[] labels, boolean ascending, int offset, int limit,
+			int refusePage, List<Long> opens, boolean integer, int budget, RuntimeException closeFailure)
+			throws Exception {
 		var store = new LmdbStore(directory,
 				new LmdbStoreConfig("spoc,psoc,posc,ospc").setNativeEvaluationEnabled(true));
 		var repository = new SailRepository(store);
@@ -82,7 +126,7 @@ class LmdbNativeTopKJoinRefusalTest {
 			connection.begin();
 			for (int i = 0; i < labels.length; i++) {
 				var subject = vf.createIRI("urn:s:" + i);
-				connection.add(subject, label, vf.createLiteral(labels[i]));
+				connection.add(subject, label, labels[i]);
 				connection.add(subject, link, target);
 			}
 			connection.commit();
@@ -91,6 +135,9 @@ class LmdbNativeTopKJoinRefusalTest {
 				var source = mock(NativeLmdbQuerySource.class, delegatesTo(actual));
 				var view = mock(NativeAdjacency.class);
 				var driver = mock(NativeProbe.class);
+				if (closeFailure != null) {
+					doThrow(closeFailure).when(driver).close();
+				}
 				doReturn(view).when(driver).adjacency(actual.idOf(label), false);
 				doReturn(driver).doAnswer(call -> actual.newProbe()).when(source).newProbe(any());
 				when(view.pageCount()).thenReturn((long) labels.length);
@@ -102,31 +149,41 @@ class LmdbNativeTopKJoinRefusalTest {
 				long[] objects = new long[labels.length];
 				for (int i = 0; i < labels.length; i++) {
 					subjects[i] = actual.idOf(vf.createIRI("urn:s:" + i));
-					objects[i] = actual.idOf(vf.createLiteral(labels[i]));
+					objects[i] = actual.idOf(labels[i]);
 				}
 				doAnswer(call -> {
 					int page = Math.toIntExact((long) call.getArgument(0));
 					long[] bounds = call.getArgument(1);
 					bounds[0] = bounds[1] = objects[page];
-					bounds[2] = bounds[3] = LmdbNativeLexicalPageBounds.prefix(labels[page]);
+					bounds[2] = bounds[3] = LmdbNativeLexicalPageBounds.prefix(labels[page].getLabel());
 					return true;
 				}).when(view).readLexicalBounds(anyLong(), any());
-				var cursors = new ArrayList<AdjacencyPageCursor>();
+				var headers = mock(AdjacencyPageCursor.class);
+				var index = new AtomicInteger(-1);
+				when(headers.advance()).thenAnswer(call -> index.incrementAndGet() < objects.length);
+				when(headers.headerValueType(AdjacencyPageCursor.TermKindColumn.ROW))
+						.thenReturn(ValueIds.T_ORD_INTEGER);
+				when(headers.headerMinimumValueId()).thenAnswer(call -> objects[index.get()]);
+				when(headers.headerMaximumValueId()).thenAnswer(call -> objects[index.get()]);
+				when(view.openPageCursor()).thenReturn(headers);
+				var cursors = new LinkedHashMap<AdjacencyPageCursor, Integer>();
 				doAnswer(call -> {
 					long page = call.getArgument(0);
-					assertThat((long) call.getArgument(1)).isEqualTo(page + 1);
+					long end = call.getArgument(1);
+					assertThat(end).isEqualTo(page + (integer && page == 1 ? 2 : 1));
 					opens.add(page);
 					if (page == refusePage) {
 						return null;
 					}
 					var cursor = mock(AdjacencyPageCursor.class);
-					when(cursor.advance()).thenReturn(true, false);
+					var current = new AtomicInteger((int) page - 1);
+					when(cursor.advance()).thenAnswer(invocation -> current.incrementAndGet() < end);
 					when(cursor.rowCount()).thenReturn(1);
-					when(cursor.rowAt(0)).thenReturn(objects[(int) page]);
+					when(cursor.rowAt(0)).thenAnswer(invocation -> objects[current.get()]);
 					when(cursor.rowFiberCount(0)).thenReturn(1);
 					when(cursor.fiberContextCount(0, 0)).thenReturn(1L);
-					when(cursor.neighborAt(0, 0)).thenReturn(subjects[(int) page]);
-					cursors.add(cursor);
+					when(cursor.neighborAt(0, 0)).thenAnswer(invocation -> subjects[current.get()]);
+					cursors.put(cursor, (int) (end - page));
 					return cursor;
 				}).when(view).openPageCursor(anyLong(), anyLong());
 
@@ -139,20 +196,30 @@ class LmdbNativeTopKJoinRefusalTest {
 				var step = new NativeRowsStep(source, new JoinPlan(left, right), layout, new int[] { 0, 1, 2 },
 						new String[] { "s", "o", "v" }, false, new int[] { 1 }, new boolean[] { ascending },
 						offset, limit, false, null, null, null, Set.of(), null, null);
-				var memory = LmdbQueryMemoryManager.createForTesting(1 << 20, 1 << 20);
+				var memory = LmdbQueryMemoryManager.createForTesting(budget, budget);
 				LmdbNativeHashJoin.queryMemoryOverride = memory;
 				var row = new RowState(source, layout, EmptyBindingSet.getInstance());
 				assertThat(NativeRowSeeder.seed(row.slots, layout, row.base, source)).isTrue();
 				var values = AggContext.forOrdering(source, false);
 				try {
-					var result = LmdbNativeLexicalTopK.tryRank(step, row, values, step.orderComparator(values),
-							offset + limit);
-					assertThat(memory.peakUsedBytes()).isPositive();
+					var result = integer
+							? LmdbNativeIntegerTopK.tryRank(step, row, values, step.orderComparator(values),
+									offset + limit)
+							: LmdbNativeLexicalTopK.tryRank(step, row, values, step.orderComparator(values),
+									offset + limit);
+					if (budget == 1) {
+						assertThat(memory.peakUsedBytes()).isZero();
+					} else {
+						assertThat(memory.peakUsedBytes()).isPositive();
+						if (integer) {
+							verify(headers).close();
+						}
+					}
 					assertThat(memory.usedBytes()).isZero();
 					verify(view).close();
 					verify(driver).close();
-					for (var cursor : cursors) {
-						verify(cursor).neighborAt(0, 0);
+					for (var cursor : cursors.keySet()) {
+						verify(cursor, times(cursors.get(cursor))).neighborAt(0, 0);
 						verify(cursor).close();
 					}
 					if (result == null) {
