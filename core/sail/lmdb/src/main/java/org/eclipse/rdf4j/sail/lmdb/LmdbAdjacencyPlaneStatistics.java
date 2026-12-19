@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
 import java.util.OptionalDouble;
+import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -310,6 +311,19 @@ final class LmdbAdjacencyPlaneStatistics {
 			}
 		}
 		return sum;
+	}
+
+	OptionalLong exactDegreeSquareSum(long predicate, int plane) {
+		if (!tracksFanout()) {
+			return OptionalLong.empty();
+		}
+		long sum = squares(predicate, plane);
+		long rows = quadCount(predicate, plane);
+		long keys = keyCount(predicate, plane);
+		if (sum < rows || (rows == 0 ? keys != 0 || sum != 0 : keys <= 0 || keys > rows)) {
+			return OptionalLong.empty();
+		}
+		return OptionalLong.of(sum);
 	}
 
 	OptionalDouble estimatedEdgeFanout(long predicate, int plane, long rows) {

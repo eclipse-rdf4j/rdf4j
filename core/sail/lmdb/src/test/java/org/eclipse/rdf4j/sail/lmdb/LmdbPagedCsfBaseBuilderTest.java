@@ -455,6 +455,10 @@ class LmdbPagedCsfBaseBuilderTest {
 			assertThat(stats.estimatedEdgeFanout(id(1, 5), 0, 3)).hasValue(5D / 3);
 			assertThat(stats.estimatedEdgeFanout(id(1, 5), 1, 3)).hasValue(5D / 3);
 			assertThat(stats.estimatedEdgeFanout(id(1, 5), 0, 0)).isEmpty();
+			assertThat(stats.exactDegreeSquareSum(id(1, 999), 0)).hasValue(0L);
+			var large = new LmdbAdjacencyPlaneStatistics.UpdateBuilder(true);
+			large.transition(id(1, 5), 0, 2, 100_000_000L);
+			assertThat(stats.with(large.build()).exactDegreeSquareSum(id(1, 5), 0)).hasValue(10_000_000_000_000_001L);
 			for (long degree : new long[] { 3_037_000_499L, 3_037_000_500L }) {
 				var update = new LmdbAdjacencyPlaneStatistics.UpdateBuilder(true);
 				update.transition(id(1, 5), 0, 2, degree);
@@ -462,6 +466,8 @@ class LmdbPagedCsfBaseBuilderTest {
 				var changed = stats.with(update.build()).flattened();
 				assertThat(changed.estimatedEdgeFanout(id(1, 5), 0, degree + 1_000_000)).isEmpty();
 				assertThat(changed.estimatedEdgeFanout(id(1, 5), 1, 3)).hasValue(5D / 3);
+				assertThat(changed.exactDegreeSquareSum(id(1, 5), 0)).isEmpty();
+				assertThat(changed.exactDegreeSquareSum(id(1, 5), 1)).hasValue(5L);
 			}
 
 			long predicate = base.bindPredicate(id(1, 5));

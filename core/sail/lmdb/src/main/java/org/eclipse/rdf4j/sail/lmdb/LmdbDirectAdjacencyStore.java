@@ -4242,6 +4242,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 						: null;
 	}
 
+	OptionalLong exactDegreeSquareSum(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
+			boolean explicit) {
+		var statistics = view != null && view.fullyApplied() ? predicateStatistics(view, predicate) : null;
+		return statistics == null ? OptionalLong.empty()
+				: statistics.exactDegreeSquareSum(predicate, plane(bySubject, explicit));
+	}
+
 	NativeLmdbQuerySource.AccessStatistics planningStatistics(LmdbAdjacencyReadView view, long predicate,
 			boolean bySubject, boolean explicit) {
 		LmdbAdjacencyPlaneStatistics statistics = predicateStatistics(view, predicate);

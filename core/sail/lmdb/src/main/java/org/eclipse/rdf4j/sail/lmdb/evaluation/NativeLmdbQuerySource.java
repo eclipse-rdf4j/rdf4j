@@ -3132,6 +3132,15 @@ public interface NativeLmdbQuerySource {
 			return AccessStatistics.UNKNOWN;
 		}
 
+		/**
+		 * Exact sum of squared quad degrees for one unrestricted predicate and direction on this pinned snapshot.
+		 * Includes context multiplicity. Empty for incomplete coverage, unsupported requests or overflow. Call on the
+		 * executing reader, never substitute a planning estimate.
+		 */
+		default OptionalLong exactDegreeSquareSum(StorageRequest request) {
+			return OptionalLong.empty();
+		}
+
 		default AccessCapabilities capabilities(StorageRequest request) {
 			return AccessCapabilities.UNKNOWN;
 		}
