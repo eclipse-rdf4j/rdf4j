@@ -728,6 +728,44 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.degreePlanes", value = "true")
+	void degreePlanesDeclineWhenLastRootContinuesInNextShard() {
+		List<Row> head = new ArrayList<>();
+		for (int i = 0; i < 257; i++) {
+			long[] neighbors = i % 3 == 0 ? new long[] { id(1, 10), id(1, 20) } : new long[] { id(1, 10) };
+			head.add(new Row(id(1, i + 1), neighbors, new long[neighbors.length]));
+		}
+		long last = head.getLast().row;
+		long[] roots = new long[head.size()];
+		long[] counts = new long[head.size()];
+		try (var whole = build(1, 0, 0, head)) {
+			var page = whole.keyDomain(0, 0).pageCursor();
+			assertThat(page.advance()).isTrue();
+			assertThat(page.roots()).isEqualTo(head.size());
+			assertThat(page.copyRootDegreePlanes(roots, counts)).isOne();
+		}
+		var tail = List.of(new Row(last, new long[] { id(1, 30), id(1, 40) }, new long[] { 0, 0 }));
+		try (var split = buildFragments(0, 0, List.of(head, tail), new boolean[] { false, true })) {
+			assertThat(split.shardForPage(0)).isNotEqualTo(split.shardForPage(1));
+			var domain = split.keyDomain(0, 0);
+			// Even a cursor clipped to the first shard must see the continuation beyond its own upper bound.
+			var page = domain.pageCursor(0, 1);
+			assertThat(page.advance()).isTrue();
+			assertThat(page.roots()).isEqualTo(head.size());
+			assertThat(page.lastRoot()).isEqualTo(last);
+			assertThat(page.copyRootDegreePlanes(roots, counts)).isZero();
+			assertThat(page.copyRootCounts(0, head.size(), roots, 0, counts, 0)).isEqualTo(head.size());
+			assertThat(counts[counts.length - 1]).isOne();
+			assertThat(page.advance()).isFalse();
+			var cursor = domain.cursor();
+			assertThat(cursor.fillRootCounts(roots, 0, counts, 0, head.size())).isEqualTo(head.size());
+			assertThat(roots[roots.length - 1]).isEqualTo(last);
+			assertThat(counts[counts.length - 1]).isEqualTo(3);
+			assertThat(cursor.advance()).isFalse();
+		}
+	}
+
+	@Test
 	void findsFragmentContinuationWhoseRowIsNotFirstInPrecedingShard() {
 		long row = 2_932_299_266L;
 		try (ImmutablePagedQuadCsfIndex index = buildFragments(0, 0, List.of(
