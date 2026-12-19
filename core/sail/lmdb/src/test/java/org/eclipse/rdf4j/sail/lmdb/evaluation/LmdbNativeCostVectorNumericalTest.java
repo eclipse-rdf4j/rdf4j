@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -19,6 +20,33 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.junit.jupiter.api.Test;
 
 class LmdbNativeCostVectorNumericalTest {
+
+	@Test
+	void repeatedBuildsReuseImmutableEstimatesUntilTheNextWrite() {
+		var builder = LmdbNativeCostVector.builder();
+		assertThat(builder.build()).isSameAs(LmdbNativeCostVector.zero());
+		var first = builder.add(Feature.OPEN, 1, 2, 3).build();
+		int hash = first.hashCode();
+		assertThatIllegalArgumentException().isThrownBy(() -> builder.add(Feature.OPEN, 2, 1, 3));
+		assertThat(builder.build()).isSameAs(first);
+
+		var doubled = builder.add(first).build();
+		var consumed = LmdbNativeCostVector.consumed(first, doubled, 0.5);
+		var uncertain = builder.add(Feature.OPEN, 1, Double.NaN, Double.POSITIVE_INFINITY).build();
+		assertThat(builder.build()).isSameAs(uncertain);
+		assertThat(uncertain.hasExpectedWork()).isFalse();
+		assertThat(uncertain.low(Feature.OPEN)).isEqualTo(3);
+		assertThat(uncertain.high(Feature.OPEN)).isEqualTo(Double.POSITIVE_INFINITY);
+
+		first.lowArray()[Feature.OPEN.ordinal()] = 100;
+		first.expectedArray()[Feature.OPEN.ordinal()] = 100;
+		doubled.highArray()[Feature.OPEN.ordinal()] = 100;
+		assertThat(first).isEqualTo(LmdbNativeCostVector.bounds(Feature.OPEN, 1, 2, 3));
+		assertThat(first.hashCode()).isEqualTo(hash);
+		assertThat(doubled).isEqualTo(LmdbNativeCostVector.bounds(Feature.OPEN, 2, 4, 6));
+		assertThat(consumed).isEqualTo(LmdbNativeCostVector.bounds(Feature.OPEN, 1, 3, 6));
+		assertThat(LmdbNativeCostVector.zero().isZero()).isTrue();
+	}
 
 	@Test
 	void genericPlanFallbackDoesNotOverflowItsFiniteWorkMidpoint() {
