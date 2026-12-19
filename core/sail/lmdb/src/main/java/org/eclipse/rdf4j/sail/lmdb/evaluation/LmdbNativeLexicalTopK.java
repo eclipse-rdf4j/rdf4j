@@ -49,6 +49,7 @@ final class LmdbNativeLexicalTopK {
 	private long lastHeapKey;
 	private long skipped;
 	private long skippedGroups;
+	private long fiberReads;
 	private long previous;
 	private long ordinal;
 
@@ -162,6 +163,7 @@ final class LmdbNativeLexicalTopK {
 					LmdbNativeExplain.addRuntimeMetric(step.originalExpr, "lexicalTopKPagesSkippedActual", skipped);
 					LmdbNativeExplain.addRuntimeMetric(step.originalExpr, "lexicalTopKGroupsSkippedActual",
 							skippedGroups);
+					LmdbNativeExplain.addObservedMetric(step.originalExpr, "lexicalTopKFiberReadsActual", fiberReads);
 					return result;
 				}
 			}
@@ -325,10 +327,12 @@ final class LmdbNativeLexicalTopK {
 
 	private void collect(AdjacencyPageCursor pages, NativeSpillSort sort, NativeProbe dependent, boolean all)
 			throws IOException {
+		boolean rootOnly = join == null && neighborIndex < 0 && !step.distinct;
 		for (int i = 0; i < pages.rowCount(); i++) {
 			row.cancellation.check();
 			long root = pages.rowAt(i);
-			if (!all && !accepts(root, pages.rowQuadCount(i))) {
+			long weight = rootOnly || !all ? pages.rowQuadCount(i) : 0L;
+			if (!all && !accepts(root, weight)) {
 				continue;
 			}
 			packed[0] = expression == null ? root : expression.key(row, root);
@@ -342,7 +346,17 @@ final class LmdbNativeLexicalTopK {
 				}
 				continue;
 			}
+			if (rootOnly) {
+				// Unrestricted pages already count every visible graph copy. With no live neighbor
+				// all sort keys and projected slots are identical, including secondary expressions.
+				// Later copies cannot displace the first K, but they still occupy encounter ordinals.
+				long retained = Math.min(weight, sort.retainRows);
+				emitCopies(sort, retained);
+				ordinal += weight - retained;
+				continue;
+			}
 			for (int fiber = 0; fiber < pages.rowFiberCount(i); fiber++) {
+				fiberReads++;
 				long copies = pages.fiberContextCount(i, fiber);
 				if (join != null) {
 					ordinal = join.emit(row, sort, packed, ordinal, pages.neighborAt(i, fiber), root, copies,
@@ -352,12 +366,7 @@ final class LmdbNativeLexicalTopK {
 				if (neighborIndex >= 0) {
 					packed[neighborIndex] = pages.neighborAt(i, fiber);
 				}
-				for (long n = 0; n < copies; n++) {
-					if ((ordinal & 255) == 0) {
-						row.cancellation.check();
-					}
-					sort.add(packed, ordinal++);
-				}
+				emitCopies(sort, copies);
 			}
 		}
 		long key = sort.fullTopKLeadingKey();
@@ -368,6 +377,15 @@ final class LmdbNativeLexicalTopK {
 				tightenLabel(expression == null ? label(key) : expression.label(key, values));
 			}
 			lastHeapKey = key;
+		}
+	}
+
+	private void emitCopies(NativeSpillSort sort, long copies) throws IOException {
+		for (long n = 0; n < copies; n++) {
+			if ((ordinal & 255) == 0) {
+				row.cancellation.check();
+			}
+			sort.add(packed, ordinal++);
 		}
 	}
 }
