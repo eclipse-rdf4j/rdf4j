@@ -80,7 +80,7 @@ class LmdbNativeStructuralLifecycleTest {
 		when(left.size(2)).thenReturn(1L << 40);
 		when(view.find(10)).thenReturn(4L);
 		when(view.size(4)).thenReturn((1L << 40) + 1L);
-		var pair = new SparsePair(new Leaf(2, true, false), new Leaf(1, true, false), Op.OPTIONAL, 2);
+		var pair = new SparsePair(new Leaf(2, true, false), new Leaf(1, true, false), Op.OPTIONAL, 2, false);
 		assertThat(pair.execute(row)).isEqualTo(BigInteger.valueOf(Long.MAX_VALUE)
 				.add(BigInteger.TWO)
 				.add(BigInteger.ONE.shiftLeft(80)));
@@ -90,11 +90,30 @@ class LmdbNativeStructuralLifecycleTest {
 	}
 
 	@Test
+	void sparseJoinPromotesTheProductAndIgnoresUnmatchedLeftKeys() throws IOException {
+		var right = mock(NativeAdjacency.class);
+		when(probe.adjacency(2, true)).thenReturn(right);
+		when(view.keyAt(0)).thenReturn(8L);
+		when(view.find(8)).thenReturn(1L);
+		when(view.size(1)).thenReturn(1L << 40);
+		when(view.find(10)).thenReturn(2L);
+		when(view.size(2)).thenReturn(3L);
+		when(right.find(8)).thenReturn(3L);
+		when(right.size(3)).thenReturn(1L << 40);
+		when(right.find(10)).thenReturn(NativeAdjacency.NOT_FOUND);
+		var pair = new SparsePair(new Leaf(1, true, false), new Leaf(2, true, false), Op.JOIN, 2, true);
+		assertThat(pair.execute(row)).isEqualTo(BigInteger.ONE.shiftLeft(80));
+		verify(view, never()).quadCount();
+		verify(right).close();
+		verify(view).close();
+	}
+
+	@Test
 	void sparseMinusDeclinesWhenTheExactLeftTotalIsUnavailable() throws IOException {
 		var left = mock(NativeAdjacency.class);
 		when(probe.adjacency(2, true)).thenReturn(left);
 		when(left.quadCount()).thenReturn(-1L);
-		var pair = new SparsePair(new Leaf(2, true, false), new Leaf(1, true, false), Op.NOT_EXISTS, 2);
+		var pair = new SparsePair(new Leaf(2, true, false), new Leaf(1, true, false), Op.NOT_EXISTS, 2, false);
 		assertThat(pair.execute(row)).isNull();
 		verify(view, never()).keyAt(0L);
 		verify(view).close();

@@ -29,6 +29,9 @@ final class LmdbQueryWarmup extends Thread {
 	private static final String COUNT = "SELECT (COUNT(*) AS ?count) WHERE { ?s ?p ?o }";
 	private static final String JOIN = "SELECT (COUNT(*) AS ?count) WHERE { "
 			+ "VALUES (?s ?x) { (1 10) (2 20) } VALUES (?s ?y) { (1 30) (2 40) } }";
+	// Exercise filter scope and correlated evaluation without probing the application's statements.
+	private static final String FILTER = "SELECT (COUNT(*) AS ?count) WHERE { "
+			+ "VALUES ?s { 1 2 } FILTER EXISTS { VALUES ?s { 2 3 } } }";
 	private final Supplier<NotifyingSailConnection> open;
 	private final CancellationSignal cancellation = new CancellationSignal();
 
@@ -64,7 +67,10 @@ final class LmdbQueryWarmup extends Thread {
 			evaluate(connection, COUNT);
 			if (!cancellation.isCancelled()) {
 				evaluate(connection, JOIN);
-				logger.debug("LMDB startup COUNT and VALUES join completed");
+			}
+			if (!cancellation.isCancelled()) {
+				evaluate(connection, FILTER);
+				logger.debug("LMDB startup COUNT, VALUES join and EXISTS completed");
 			}
 		} catch (RuntimeException failure) {
 			if (!cancellation.isCancelled()) {
