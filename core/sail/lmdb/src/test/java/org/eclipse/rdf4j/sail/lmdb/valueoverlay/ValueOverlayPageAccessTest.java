@@ -23,14 +23,17 @@ import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -143,28 +146,39 @@ class ValueOverlayPageAccessTest {
 	}
 
 	@Test
-	void tokenLexicalEndDoesNotAllocateExceptions() throws Exception {
+	void tokenLexicalEndDoesNotAllocateExceptions(@TempDir Path directory) throws Exception {
 		assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean);
 		ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		assumeTrue(bean.isThreadAllocatedMemorySupported());
 		// LmdbNativeStringExtremaTest spies on Record. Mockito's inline instrumentation remains in a
 		// reused Surefire JVM and allocates on every lexicalByteAt call, even for ordinary records.
-		Process probe = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-				"-ea", "-cp", System.getProperty("java.class.path"), TokenAllocationProbe.class.getName())
-						.inheritIO()
-						.start();
+		String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+		Path output = directory.resolve("token-allocation.log");
+		ProcessBuilder builder = new ProcessBuilder(java, "-ea", "-cp", classpath,
+				TokenAllocationProbe.class.getName()).redirectErrorStream(true).redirectOutput(output.toFile());
+		List.of("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS").forEach(builder.environment()::remove);
+		Process probe = builder.start();
 		try {
-			assertTrue(probe.waitFor(30, TimeUnit.SECONDS), "token allocation probe timed out");
-			assertEquals(0, probe.exitValue(), "token allocation probe failed");
+			boolean completed = probe.waitFor(30, TimeUnit.SECONDS);
+			String diagnostics = Files.readString(output);
+			assertTrue(completed, () -> "Token allocation probe timed out\n" + diagnostics);
+			assertEquals(0, probe.exitValue(), diagnostics);
 		} finally {
-			probe.destroyForcibly();
+			if (probe.isAlive()) {
+				probe.destroyForcibly();
+				probe.waitFor(5, TimeUnit.SECONDS);
+			}
 		}
 	}
 
 	static final class TokenAllocationProbe {
 		static void main() {
 			ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-			assertTrue(bean.isThreadAllocatedMemoryEnabled());
+			assertTrue(bean.isThreadAllocatedMemorySupported());
+			if (!bean.isThreadAllocatedMemoryEnabled()) {
+				bean.setThreadAllocatedMemoryEnabled(true);
+			}
 			measureTokenEnd(bean);
 		}
 	}
