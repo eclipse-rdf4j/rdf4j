@@ -61,18 +61,19 @@ const gl = base.getContext('webgl'), ctx = overlay.getContext('2d');
 document.querySelector('#focus').onclick = () => {props.focused=nodes[0].id;view.update()};
 document.querySelector('#clear').onclick = () => {props.focused=null;view.update()};
 const groups = data => Array.from({length:data.length/4}, (_,i) => [...data.slice(i*4,i*4+4)]);
-window.captureGraphFrame = zoom => {
+window.captureGraphFrame = async zoom => {
+  if (!gl) throw new Error('WebGL context unavailable for graph compositing');
   props.transform={x:640*(1-zoom),y:60*(1-zoom),k:zoom};view.update();
   // Read after the scheduled draw and before the browser discards its non-preserved drawing buffer.
-  return new Promise(resolve=>requestAnimationFrame(()=>{
-    const scale=base.width/base.getBoundingClientRect().width;
-    const x=Math.round(638*scale),y=Math.round(58*scale),side=Math.round(4*scale);
-    const pixels=new Uint8Array(side*side*4);
-    gl.readPixels(x,base.height-y-side,side,side,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
-    resolve({renderer:overlay.dataset.renderer,nodes:nodes.length,edges:edges.length,pixels:groups(pixels),
-      overlay:groups(ctx.getImageData(x,y,side,side).data),error:gl.getError(),
-      color:colorToRgba(ctx,readCanvasPalette(overlay).edge,[0,0,0,1])});
-  }));
+  // Await only the frame so a readback error rejects captureGraphFrame instead of stranding its promise.
+  await new Promise(resolve => requestAnimationFrame(resolve));
+  const scale=base.width/base.getBoundingClientRect().width;
+  const x=Math.round(638*scale),y=Math.round(58*scale),side=Math.round(4*scale);
+  const pixels=new Uint8Array(side*side*4);
+  gl.readPixels(x,base.height-y-side,side,side,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+  return {renderer:overlay.dataset.renderer,nodes:nodes.length,edges:edges.length,pixels:groups(pixels),
+    overlay:groups(ctx.getImageData(x,y,side,side).data),error:gl.getError(),
+    color:colorToRgba(ctx,readCanvasPalette(overlay).edge,[0,0,0,1])};
 };
 </script></body></html>`;
 

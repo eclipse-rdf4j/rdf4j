@@ -17,6 +17,12 @@ const { spawn } = require('node:child_process');
 // files' repository teardown, just as timing gates need exclusive use of the runner's CPU.
 const isolatedSpecs = ['workbench-round3-server', 'workbench-destructive-actions',
     'workbench-live-route-parity', 'workbench-visual-refinement-operation-states'];
+// Concurrent Firefox shards can fail to acquire WebGL contexts even with separate Xvfb displays.
+// Keep the specs that require WebGL alongside the graph performance checks on the idle runner.
+if (process.env.E2E_BROWSER === 'firefox') {
+    isolatedSpecs.push('workbench-graph-canvas-compositing', 'workbench-graph-explorer-consistency',
+        'workbench-graph-zoom-renderer');
+}
 const isolatedTests = `@performance|(?:${isolatedSpecs.join('|')})\\.spec\\.js`;
 
 const children = new Set();
