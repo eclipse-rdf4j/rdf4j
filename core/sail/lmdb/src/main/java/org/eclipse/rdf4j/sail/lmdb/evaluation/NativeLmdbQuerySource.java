@@ -2956,6 +2956,12 @@ public interface NativeLmdbQuerySource {
 			return boundedKeyRunCursor(delegate, fromOrdinal, toOrdinal);
 		}
 
+		/** Allows a physical cursor to poll cancellation inside a single long run or bulk read. */
+		@InternalUseOnly
+		default KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal, Runnable cancellationPoll) {
+			return openKeyRunCursor(fromOrdinal, toOrdinal);
+		}
+
 		@Override
 		default void close() {
 		}

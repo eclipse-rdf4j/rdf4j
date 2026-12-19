@@ -296,6 +296,44 @@ class LmdbOverlayRootCursorBoundTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@Test
+	void clippedHubCountPollsTheOpeningCursorOnly() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		long[] roots = new long[40_000];
+		for (int i = 0; i < roots.length; i++) {
+			roots[i] = uri(1000 + i);
+		}
+		int plane = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+		try (var base = LmdbPagedCsfBaseBuilder.build(new Scanner(roots), LmdbAdjacencyCoverage.full(), account,
+				1L << 20, 1L << 17)) {
+			var state = new LmdbAdjacencyPublishedState(1L, base, null, null, 1L, Long.MAX_VALUE,
+					AdjacencyServingState.ROW_EXACT, 1L, LmdbAdjacencyPlaneStatistics.empty());
+			long ordinal = base.bindPredicate(PREDICATE);
+			assertThat(base.keyDomain(ordinal, plane).pageCount()).isGreaterThan(1);
+			int[] polls = { 0 };
+			var cancelled = new QueryInterruptedException("stop at continuation");
+			try (var view = LmdbAdjacencyReadView.exact(1L, state, null);
+					var adjacency = new LmdbDirectNativeAdjacency(view, PREDICATE, ordinal, plane,
+							new LmdbAdjacencyArenaCatalog[] { base.arenaCatalog() }, base.contextCatalog(),
+							Runnable::run);
+					var sibling = adjacency.openKeyRunCursor(0, 1);
+					var cursor = adjacency.openKeyRunCursor(0, 1, () -> {
+						if (++polls[0] == 2) {
+							throw cancelled;
+						}
+					})) {
+				long[] ids = new long[1];
+				long[] counts = new long[1];
+				assertThatThrownBy(() -> cursor.fillRootCounts(ids, 0, counts, 0, 1)).isSameAs(cancelled);
+				assertThat(sibling.fillRootCounts(ids, 0, counts, 0, 1)).isOne();
+				assertThat(ids[0]).isEqualTo(NEIGHBOR);
+				assertThat(counts[0]).isEqualTo(roots.length);
+				assertThat(polls[0]).isEqualTo(2);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	@ParameterizedTest
 	@ValueSource(ints = { 1, 2, 4, 8 })
 	void readingShortBaseRunsAfterSizeDoesNotResolveTheHandleAgain(int degree) throws Exception {

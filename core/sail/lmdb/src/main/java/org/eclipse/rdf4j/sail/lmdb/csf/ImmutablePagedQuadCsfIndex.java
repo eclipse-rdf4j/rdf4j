@@ -6555,6 +6555,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			while (copied < maximum && ordinal < endOrdinal && shardIndex < shardEnd) {
 				CsfShard shard = currentShard;
 				while (copied < maximum && ordinal < endOrdinal && localPage < shard.pageCount()) {
+					pollCancellation();
 					load(shard);
 					if (continuation()) {
 						localPage++;

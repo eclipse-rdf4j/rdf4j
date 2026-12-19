@@ -1067,12 +1067,18 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 	@Override
 	public NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal) {
-		long count = keyCount();
+		return openKeyRunCursor(fromOrdinal, toOrdinal, null);
+	}
+
+	@Override
+	public NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal,
+			Runnable cancellationPoll) {
+		long count = keyCount(cancellationPoll);
 		if (fromOrdinal < 0 || toOrdinal < fromOrdinal || toOrdinal > count) {
 			throw new IllegalArgumentException(
 					"invalid key-run window: [" + fromOrdinal + ", " + toOrdinal + ") of " + count);
 		}
-		return rootScanCursor(fromOrdinal, toOrdinal);
+		return rootScanCursor(fromOrdinal, toOrdinal, cancellationPoll);
 	}
 
 	RootScanCursor rootScanCursor() {
