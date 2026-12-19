@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -23,6 +24,7 @@ import static org.mockito.Mockito.when;
 import java.io.File;
 import java.math.BigInteger;
 import java.util.HashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -150,6 +152,67 @@ class LmdbNativeWeightedTreeTest {
 				assertThat(((Literal) rows.next().getValue("c")).integerValue()).as(sparql).isEqualTo(expected);
 				assertThat(rows.hasNext()).as(sparql).isFalse();
 			}
+		}
+	}
+
+	@Test
+	void overlappingTailsProbeOnlyUnseenTaggedKeys() {
+		long[] first = new long[16];
+		long[] second = new long[16];
+		for (int i = 0; i < first.length; i++) {
+			first[i] = (long) (i + 1) << 7 | 2L;
+			second[i] = (long) (i + 9) << 7 | 2L;
+		}
+		// The same logical coordinate with a different tag is a distinct RDF term.
+		second[0]++;
+		var child = mock(NativeAdjacency.class);
+		var probes = new AtomicInteger();
+		when(child.findBatch(any(), anyInt(), anyInt(), any(), anyInt())).thenAnswer(call -> {
+			long[] ids = call.getArgument(0);
+			int count = call.getArgument(2);
+			long[] handles = call.getArgument(3);
+			probes.addAndGet(count);
+			int found = 0;
+			for (int i = 0; i < count; i++) {
+				handles[i] = ids[i] == first[12] ? NativeAdjacency.NOT_FOUND : ids[i];
+				if (handles[i] > 0) {
+					found++;
+				}
+			}
+			return found;
+		});
+		when(child.size(anyLong())).thenAnswer(call -> call.<Long>getArgument(0) == second[0] ? 7L : 3L);
+		try (var a = pairedRoot(mock(NativeAdjacency.KeyRunCursor.class), first, first.length);
+				var b = pairedRoot(mock(NativeAdjacency.KeyRunCursor.class), second, second.length);
+				var tail = new WeightedTreeCursor(child, null)) {
+			assertThat(a.range(0, -1)).isTrue();
+			assertThat(b.range(0, -1)).isTrue();
+			assertThat(a.sumDegrees(7, tail, false)).isEqualTo(45);
+			assertThat(b.sumDegrees(7, tail, false)).isEqualTo(49);
+			assertThat(b.sumDegrees(7, tail, false)).isEqualTo(49);
+			assertThat(probes.get()).isEqualTo(25);
+			assertThat(tail.degree(first[12])).isZero();
+			assertThat(tail.degree(second[0])).isEqualTo(7);
+			verify(child, never()).find(anyLong());
+		}
+	}
+
+	@Test
+	void uncoveredTerminalDegreeIsNeverCachedAsAbsent() {
+		var child = mock(NativeAdjacency.class);
+		when(child.findBatch(any(), anyInt(), anyInt(), any(), anyInt())).thenAnswer(call -> {
+			long[] handles = call.getArgument(3);
+			handles[0] = NativeAdjacency.NOT_COVERED;
+			return 0;
+		});
+		when(child.find(130L)).thenReturn(NativeAdjacency.NOT_COVERED);
+		long[] ids = { 130, 258, 386, 514, 642, 770, 898, 1026 };
+		try (var parent = pairedRoot(mock(NativeAdjacency.KeyRunCursor.class), ids, ids.length);
+				var tail = new WeightedTreeCursor(child, null)) {
+			assertThat(parent.range(0L, -1L)).isTrue();
+			assertThatThrownBy(() -> parent.sumDegrees(7, tail, false))
+					.isInstanceOf(WeightedTreeCursor.Uncovered.class);
+			assertThatThrownBy(() -> tail.degree(130)).isInstanceOf(WeightedTreeCursor.Uncovered.class);
 		}
 	}
 
