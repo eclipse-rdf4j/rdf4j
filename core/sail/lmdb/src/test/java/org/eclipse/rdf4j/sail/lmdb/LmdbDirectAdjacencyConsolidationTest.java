@@ -687,6 +687,90 @@ class LmdbDirectAdjacencyConsolidationTest {
 	}
 
 	@Test
+	void foldKeepsConcurrentReplacementAndTombstoneAcrossRefusalAndRetry() throws Exception {
+		store.eagerFoldingForTest(false);
+		commitAdd(S1, P1, O_BASE);
+		commitAdd(S1, P2, O_BASE);
+		assertThat(store.buildNowForTest()).isTrue();
+		commitAdd(uri(2), P1, O_KEEP);
+		store.pauseApplierForTest(false);
+		commitAdd(uri(2), P2, O_KEEP);
+		store.pauseApplierForTest(false);
+		long prefix = tripleStore.getDataRevision();
+		try (var old = store.acquire(prefix)) {
+			holdFoldCandidate();
+			tripleStore.startTransaction();
+			for (long predicate : new long[] { P1, P2 }) {
+				tripleStore.removeTriplesByContext(S1, predicate, O_BASE, 0, true, removed -> {
+				});
+			}
+			tripleStore.storeTriple(S1, P1, O_KEEP, 0, true);
+			tripleStore.commit();
+			store.applyCommitted(tripleStore.drainDirectAdjacencyCommitDelta());
+			store.pauseApplierForTest(false);
+			store.awaitCompactionForTest();
+
+			var folded = store.publishedStateForTest();
+			assertThat(folded.base().baseRevision()).isEqualTo(prefix);
+			assertThat(folded.appliedRevision()).isEqualTo(tripleStore.getDataRevision());
+			assertThat(folded.overlays().generationCount()).isOne();
+			try (var historical = store.acquire(prefix);
+					var changed = store.acquire(tripleStore.getDataRevision())) {
+				assertFoldRows(historical, O_BASE, O_BASE);
+				assertFoldRows(changed, O_KEEP, 0);
+				commitAdd(S1, P2, O_KEEP);
+				store.pauseApplierForTest(false);
+				var beforeRetry = store.publishedStateForTest();
+				var account = store.memoryAccount();
+				long baseline = account.totalChargedBytes();
+				try (var pressure = account.tryCharge(MemoryKind.BUILD_COUNTERS, account.maxBytes() - baseline)) {
+					assertThat(pressure).isNotNull();
+					store.consolidateNowForTest();
+					assertThat(store.publishedStateForTest().base()).isSameAs(beforeRetry.base());
+					assertThat(store.publishedStateForTest().overlays()).isSameAs(beforeRetry.overlays());
+				}
+				assertThat(account.totalChargedBytes()).isEqualTo(baseline);
+				try (var current = store.acquire(tripleStore.getDataRevision())) {
+					assertFoldRows(current, O_KEEP, O_KEEP);
+					store.consolidateNowForTest();
+					assertThat(store.publishedStateForTest().overlays()).isNull();
+					assertFoldRows(old, O_BASE, O_BASE);
+					assertFoldRows(historical, O_BASE, O_BASE);
+					assertFoldRows(changed, O_KEEP, 0);
+					assertFoldRows(current, O_KEEP, O_KEEP);
+					try (var latest = store.acquire(tripleStore.getDataRevision())) {
+						assertFoldRows(latest, O_KEEP, O_KEEP);
+					}
+				}
+			}
+		}
+		assertThat(store.memoryAccount().chargedBytes(MemoryKind.RETAINED_SNAPSHOT)).isZero();
+	}
+
+	private void assertFoldRows(LmdbAdjacencyReadView view, long first, long second) throws IOException {
+		assertThat(view.isExact()).isTrue();
+		for (long predicate : new long[] { P1, P2 }) {
+			long expected = predicate == P1 ? first : second;
+			assertThat(objectIds(probe(view, S1, predicate)))
+					.containsExactlyElementsOf(expected == 0 ? List.of() : List.of(expected));
+			try (var adjacency = store.adjacency(view, predicate, true, true)) {
+				assertThat(adjacency).isNotNull();
+				long[] handles = new long[3];
+				assertThat(adjacency.findBatch(new long[] { S1, S1, uri(2) }, 0, 3, handles, 0))
+						.isEqualTo(expected == 0 ? 1 : 3);
+				assertThat(handles[0]).isEqualTo(handles[1]);
+				assertThat(handles[0]).isEqualTo(adjacency.find(S1));
+				if (expected == 0) {
+					assertThat(handles[0]).isEqualTo(LmdbDirectNativeAdjacency.NOT_FOUND);
+				} else {
+					assertThat(adjacency.neighborAt(handles[0], 0)).isEqualTo(expected);
+				}
+				assertThat(adjacency.neighborAt(handles[2], 0)).isEqualTo(O_KEEP);
+			}
+		}
+	}
+
+	@Test
 	void pagedFoldRebasesAConcurrentSupernodeSuffixBeforeTheNextCommit() throws Exception {
 		store.eagerFoldingForTest(false);
 		int supernodeEdges = Math.toIntExact(store.options().supernodeEdges());
