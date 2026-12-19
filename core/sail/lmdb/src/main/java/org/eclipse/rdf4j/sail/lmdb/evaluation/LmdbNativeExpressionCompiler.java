@@ -80,6 +80,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeScalarExpressionCompiler.CompiledLength;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeScalarExpressionCompiler.StoredMetadata;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
@@ -101,7 +102,6 @@ public final class LmdbNativeExpressionCompiler {
 	private static final LmdbNativeTruth FALSE = LmdbNativeTruth.FALSE;
 	private static final LmdbNativeTruth ERROR = LmdbNativeTruth.ERROR;
 	private static final int NO_SLOT = -1;
-	private static final int NOT_LITERAL = -1;
 	private static final int LANGUAGE_TAG = ValueIds.coreDatatypeTag(CoreDatatype.RDF.LANGSTRING);
 	private static final int DIRECTIONAL_LANGUAGE_TAG = ValueIds.coreDatatypeTag(CoreDatatype.RDF.DIRLANGSTRING);
 
@@ -668,7 +668,8 @@ public final class LmdbNativeExpressionCompiler {
 		Value constant = LmdbNativeScalarExpressionCompiler.constantOperand(
 				constantOnLeft ? compare.getLeftArg() : compare.getRightArg());
 		if (constant instanceof Literal literal && codec != null && source != null) {
-			StoredMetadata metadataSlot = storedMetadata(constantOnLeft ? compare.getRightArg() : compare.getLeftArg());
+			StoredMetadata metadataSlot = scalar
+					.storedMetadata(constantOnLeft ? compare.getRightArg() : compare.getLeftArg());
 			if (metadataSlot != null) {
 				var operand = LmdbNativeValueCodec.fromValue(literal);
 				var packed = metadataSlot.inlineLiterals() ? LmdbNativeInlineComparison.prepare(operand, op,
@@ -730,7 +731,7 @@ public final class LmdbNativeExpressionCompiler {
 
 	private LmdbNativeCompiledTruth compileDatatypeTest(Datatype datatype, IRI iri, boolean equal) {
 		int expectedTag = ValueIds.coreDatatypeTag(CoreDatatype.from(iri));
-		StoredMetadata metadata = expectedTag == 0 ? null : storedMetadata(datatype.getArg());
+		StoredMetadata metadata = scalar.storedMetadata(datatype.getArg());
 		if (metadata == null) {
 			return null;
 		}
@@ -738,7 +739,7 @@ public final class LmdbNativeExpressionCompiler {
 		String expectedIri = iri.stringValue();
 		return truth(input.requiredMask, row -> {
 			int tag = metadata.tag(row);
-			if (tag == NOT_LITERAL) {
+			if (tag == StoredMetadata.NOT_LITERAL) {
 				return ERROR;
 			}
 			if (tag != 0) {
@@ -765,14 +766,14 @@ public final class LmdbNativeExpressionCompiler {
 	/** {@code whenPresent} is null when language presence alone cannot decide the test. */
 	private LmdbNativeCompiledTruth compileStoredLanguageTest(ValueExpr input, long requiredMask,
 			LmdbNativeTruth whenPresent, boolean requireLiteral, LmdbNativeTruthEvaluator fallback) {
-		StoredMetadata metadata = whenPresent == null ? null : storedMetadata(input);
+		StoredMetadata metadata = whenPresent == null ? null : scalar.storedMetadata(input);
 		if (metadata == null) {
 			return truth(requiredMask, fallback);
 		}
 		LmdbNativeTruth whenAbsent = whenPresent == TRUE ? FALSE : TRUE;
 		return truth(requiredMask, row -> {
 			int tag = metadata.tag(row);
-			if (tag == NOT_LITERAL) {
+			if (tag == StoredMetadata.NOT_LITERAL) {
 				// For hasLANG, decoding preserves errors from unbound inputs and disabled triple terms.
 				return requireLiteral ? ERROR : fallback.eval(row);
 			}
@@ -792,43 +793,6 @@ public final class LmdbNativeExpressionCompiler {
 
 	private static LmdbNativeTruth testLanguage(String tag, Predicate<String> test) {
 		return tag == null ? ERROR : test.test(tag) ? TRUE : FALSE;
-	}
-
-	private StoredMetadata storedMetadata(ValueExpr input) {
-		if (!(input instanceof Var variable) || variable.hasValue()) {
-			return null;
-		}
-		int slot = slots.slot(variable.getName());
-		ValueStore store = slot == NO_SLOT ? null : codec.storeForSource(source);
-		if (store == null) {
-			return null;
-		}
-		LmdbStoreFormat format = store.getFormat();
-		return new StoredMetadata(slot, store, format.usesCoreDatatypeLiteralReferences(), format.inlinesLiterals());
-	}
-
-	private record StoredMetadata(int slot, ValueStore store, boolean taggedReferences, boolean inlineLiterals) {
-		int tag(LmdbNativeSlotReader row) {
-			long id = row.id(slot);
-			if (!IdCapability.BOUND.test(id)) {
-				return NOT_LITERAL;
-			}
-			NativeTermAuthority authority = row.termAuthority();
-			if (authority != null && (!(authority instanceof LmdbNativeTermAuthority lmdb) || !lmdb.ownsStoreIds(store)
-					|| authority.kind(id) != NativeIdKind.STORE)) {
-				return 0;
-			}
-			return switch (ValueIds.termKind(id)) {
-			case ValueIds.TERM_KIND_IRI, ValueIds.TERM_KIND_BNODE, ValueIds.TERM_KIND_TRIPLE -> NOT_LITERAL;
-			case ValueIds.TERM_KIND_LITERAL -> {
-				boolean encoded = ValueIds.isCoreLiteralReference(id)
-						? taggedReferences && ValueIds.coreDatatypeOfCoreLiteral(id) != CoreDatatype.NONE
-						: inlineLiterals && ValueIds.isInlined(id);
-				yield encoded ? ValueIds.encodedCoreDatatypeTag(id) : 0;
-			}
-			default -> 0;
-			};
-		}
 	}
 
 	private LmdbNativeCompiledTruth compileStringComparison(Compare comparison) {
@@ -1286,7 +1250,7 @@ public final class LmdbNativeExpressionCompiler {
 		if (expr instanceof IsNumeric && decodedForNumeric == null) {
 			return null;
 		}
-		StoredMetadata metadata = expr instanceof IsNumeric ? storedMetadata(arg) : null;
+		StoredMetadata metadata = expr instanceof IsNumeric ? scalar.storedMetadata(arg) : null;
 		boolean validatedInline = metadata != null && metadata.inlineLiterals()
 				&& metadata.store().getFormat().getVersion() == LmdbStoreFormat.CURRENT_VERSION;
 		return truth(1L << slot, row -> {
@@ -1337,7 +1301,7 @@ public final class LmdbNativeExpressionCompiler {
 				// A reference tag identifies the datatype only. Its lexical form and derived range still
 				// need validation. Only store-owned modern inline IDs certify both at insertion.
 				int tag = metadata == null ? 0 : metadata.tag(row);
-				if (tag == NOT_LITERAL) {
+				if (tag == StoredMetadata.NOT_LITERAL) {
 					return FALSE;
 				}
 				if (tag != 0 && ValueIds.isInlined(id)) {

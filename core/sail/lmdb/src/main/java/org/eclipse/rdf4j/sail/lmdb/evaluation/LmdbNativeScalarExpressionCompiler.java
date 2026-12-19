@@ -48,9 +48,11 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.text.ILike;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
 
 @Experimental
 final class LmdbNativeScalarExpressionCompiler {
@@ -150,6 +152,60 @@ final class LmdbNativeScalarExpressionCompiler {
 		return childStringCompiler == null ? compileString(expression) : childStringCompiler.apply(expression);
 	}
 
+	StoredMetadata storedMetadata(ValueExpr input) {
+		if (!(input instanceof Var variable) || variable.hasValue()) {
+			return null;
+		}
+		int slot = slots.slot(variable.getName());
+		ValueStore store = slot == NO_SLOT || codec == null || source == null ? null : codec.storeForSource(source);
+		if (store == null) {
+			return null;
+		}
+		LmdbStoreFormat format = store.getFormat();
+		return new StoredMetadata(slot, store, format.usesCoreDatatypeLiteralReferences(), format.inlinesLiterals());
+	}
+
+	record StoredMetadata(int slot, ValueStore store, boolean taggedReferences, boolean inlineLiterals) {
+		static final int NOT_LITERAL = -1;
+
+		int tag(LmdbNativeSlotReader row) {
+			long id = row.id(slot);
+			if (!IdCapability.BOUND.test(id)) {
+				return NOT_LITERAL;
+			}
+			NativeTermAuthority authority = row.termAuthority();
+			if (authority != null && (!(authority instanceof LmdbNativeTermAuthority lmdb) || !lmdb.ownsStoreIds(store)
+					|| authority.kind(id) != NativeIdKind.STORE)) {
+				return 0;
+			}
+			return switch (ValueIds.termKind(id)) {
+			case ValueIds.TERM_KIND_IRI, ValueIds.TERM_KIND_BNODE, ValueIds.TERM_KIND_TRIPLE -> NOT_LITERAL;
+			case ValueIds.TERM_KIND_LITERAL -> {
+				boolean encoded = ValueIds.isCoreLiteralReference(id)
+						? taggedReferences && ValueIds.coreDatatypeOfCoreLiteral(id) != CoreDatatype.NONE
+						: inlineLiterals && ValueIds.isInlined(id);
+				yield encoded ? ValueIds.encodedCoreDatatypeTag(id) : 0;
+			}
+			default -> 0;
+			};
+		}
+	}
+
+	// One immutable IRI per assigned tag, initialized only when a stored datatype is projected.
+	private static final class DatatypeIris {
+		private static final LmdbNativeValueCodec.DecodedValue[] BY_TAG;
+
+		static {
+			BY_TAG = new LmdbNativeValueCodec.DecodedValue[1 << ValueIds.CORE_LITERAL_DATATYPE_BITS];
+			for (int tag = 1; tag < BY_TAG.length; tag++) {
+				CoreDatatype datatype = ValueIds.coreDatatypeForTag(tag);
+				if (datatype != CoreDatatype.NONE) {
+					BY_TAG[tag] = LmdbNativeValueCodec.DecodedValue.iri(datatype.getIri().stringValue());
+				}
+			}
+		}
+	}
+
 	LmdbNativeCompiledValue compileValue(ValueExpr expr) {
 		if (expr instanceof Var) {
 			Var var = (Var) expr;
@@ -181,9 +237,22 @@ final class LmdbNativeScalarExpressionCompiler {
 				return stringLiteral(result);
 			});
 		}
-		if (expr instanceof Datatype) {
-			LmdbNativeCompiledValue arg = compileChildValue(((Datatype) expr).getArg());
-			return arg == null ? null : value(arg.requiredMask, row -> {
+		if (expr instanceof Datatype datatype) {
+			LmdbNativeCompiledValue arg = compileChildValue(datatype.getArg());
+			if (arg == null) {
+				return null;
+			}
+			StoredMetadata metadata = storedMetadata(datatype.getArg());
+			return value(arg.requiredMask, row -> {
+				if (metadata != null) {
+					int tag = metadata.tag(row);
+					if (tag == StoredMetadata.NOT_LITERAL) {
+						return LmdbNativeValueCodec.DecodedValue.ERROR;
+					}
+					if (tag != 0) {
+						return DatatypeIris.BY_TAG[tag];
+					}
+				}
 				LmdbNativeValueCodec.DecodedValue value = arg.evaluator.eval(row);
 				if (!value.literal() || value.datatypeIri() == null) {
 					return LmdbNativeValueCodec.DecodedValue.ERROR;
