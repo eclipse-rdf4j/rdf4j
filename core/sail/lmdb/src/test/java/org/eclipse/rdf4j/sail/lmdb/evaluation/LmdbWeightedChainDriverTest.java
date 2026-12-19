@@ -64,6 +64,52 @@ class LmdbWeightedChainDriverTest {
 	}
 
 	@Test
+	void rejectsUncoveredKeyBeforeRequestingItsDegree() {
+		var filter = mock(LmdbNativeStructuralFilter.Bound.class);
+		when(filter.test(key(FROM))).thenReturn(true);
+		try (var index = index(); var chain = new Chain(partiallyCoveredDriver(), cursor(index), null)) {
+			// Only the first root contributes: three incoming edges, two neighbors and two terminal edges.
+			assertThat(chain.tree.count(chain.inputs, chain.degreeEdge, chain.tree, filter, null))
+					.isEqualTo(BigInteger.valueOf(12));
+			verify(filter).test(key(TO - 1));
+		}
+	}
+
+	@Test
+	void earlierZeroFactorSkipsUncoveredDegree() {
+		var payload = mock(KeyRunCursor.class);
+		when(payload.nextKey()).thenReturn(key(FROM), -1L);
+		when(payload.runSize()).thenReturn(1L);
+		when(payload.neighborAt(0)).thenReturn(key(0));
+		try (var chain = new Chain(partiallyCoveredDriver(), payload, null)) {
+			var tree = new LmdbNativeWeightedTree(chain.tree.factors().reversed(), chain.tree.ordered(), false);
+			assertThat(tree.count(chain.inputs, chain.degreeEdge, tree, null, null)).isEqualTo(BigInteger.valueOf(6));
+			verify(payload, times(2)).nextKey();
+		}
+	}
+
+	@Test
+	void requiredUncoveredDegreeStillFails() {
+		try (var index = index(); var chain = new Chain(partiallyCoveredDriver(), cursor(index), null)) {
+			assertThatThrownBy(() -> chain.count(chain.degreeEdge)).isInstanceOf(IllegalStateException.class)
+					.hasMessage("Incomplete adjacency coverage in native kernel");
+		}
+	}
+
+	private static KeyRunCursor partiallyCoveredDriver() {
+		var view = mock(NativeAdjacency.class);
+		when(view.supportsKeyEnumeration()).thenReturn(true);
+		when(view.keyCount()).thenReturn(2L);
+		when(view.keyAt(0)).thenReturn(key(FROM));
+		when(view.keyAt(1)).thenReturn(key(TO - 1));
+		when(view.find(key(FROM))).thenReturn(1L);
+		when(view.size(1L)).thenReturn(3L);
+		when(view.find(key(TO - 1))).thenReturn(NativeAdjacency.NOT_COVERED);
+		when(view.openKeyRunCursor()).thenCallRealMethod();
+		return view.openKeyRunCursor();
+	}
+
+	@Test
 	void expandingDriverKeepsItsPhysicalPosition() {
 		try (var index = index()) {
 			var degree = cursor(index);
