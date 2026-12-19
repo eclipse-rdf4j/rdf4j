@@ -40,14 +40,30 @@ final class PartitionValueDictionary {
 	private final long persistedValues;
 	private final long inlineValues;
 	private final long[] allocationEnds;
+	private final long maximumKeyBytes;
 
 	PartitionValueDictionary(Path directory, int partitionCount, long persistedValues, long inlineValues,
 			long[] allocationEnds) {
+		// Restored workspaces have no recorded maximum. Keep the separate scans in that case.
+		this(directory, partitionCount, persistedValues, inlineValues, allocationEnds, -1L);
+	}
+
+	PartitionValueDictionary(Path directory, int partitionCount, long persistedValues, long inlineValues,
+			long[] allocationEnds, long maximumKeyBytes) {
+		this.maximumKeyBytes = maximumKeyBytes;
 		this.directory = directory;
 		this.partitionCount = partitionCount;
 		this.persistedValues = persistedValues;
 		this.inlineValues = inlineValues;
 		this.allocationEnds = allocationEnds.clone();
+	}
+
+	boolean largestEntryFits(long availableBytes) {
+		return maximumKeyBytes >= 0L && retainedEntryBytes(maximumKeyBytes) <= availableBytes;
+	}
+
+	private static long retainedEntryBytes(long keyLength) {
+		return Math.addExact(Math.multiplyExact(keyLength, 4L), ENTRY_RETAINED_OVERHEAD_BYTES);
 	}
 
 	long[] allocationEnds() {
@@ -194,8 +210,7 @@ final class PartitionValueDictionary {
 							if (keyLength < 0 || keyLength > PartitionReader.MAX_KEY_BYTES) {
 								throw new IOException("Invalid partition dictionary key length: " + keyLength);
 							}
-							long retainedBytes = Math.addExact(Math.multiplyExact((long) keyLength, 4L),
-									ENTRY_RETAINED_OVERHEAD_BYTES);
+							long retainedBytes = retainedEntryBytes(keyLength);
 							BulkTaskScheduler.ResourceLease entryLease = scheduler.reserveAdditionalBlocking(lease,
 									Math.addExact(lease.memoryBytes(), retainedBytes), lease.fileDescriptors(), true);
 							try (BulkTaskScheduler.ResourceScope entryMemory = scheduler.claimResourceLeaseMemory(

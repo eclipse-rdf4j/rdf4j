@@ -91,10 +91,10 @@ class ValueStoreBulkRecordsTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "3, 8192, 1", "2, 8192, 2", "3, 1024, 2" })
-	void admitsCompressedDescriptorAlongsideBucketsOnlyWhenBothFit(int files, int budgetKiB, int passes)
+	@CsvSource({ "3, 8192, 5, 1", "2, 8192, 5, 2", "3, 2048, 131067, 2", "3, 1024, 5, 2" })
+	void admitsCompressedDescriptorAlongsideBucketsOnlyWhenBothFit(int files, int budgetKiB, int labelBytes, int passes)
 			throws Exception {
-		byte[] key = CanonicalTermCodec.encode(SimpleValueFactory.getInstance().createBNode("owner"));
+		byte[] key = CanonicalTermCodec.encode(SimpleValueFactory.getInstance().createBNode("x".repeat(labelBytes)));
 		// A blank node has no dependencies, so even the two-handle case needs no subsequent lookup index.
 		try (DataOutputStream data = new DataOutputStream(
 				Files.newOutputStream(PartitionValueDictionary.dataPath(temporaryDirectory, 0)))) {
@@ -104,17 +104,17 @@ class ValueStoreBulkRecordsTest {
 			data.writeInt(key.length);
 			data.write(key);
 		}
-		var dictionary = spy(new PartitionValueDictionary(temporaryDirectory, 1, 1, 0, new long[0]));
+		var dictionary = spy(new PartitionValueDictionary(temporaryDirectory, 1, 1, 0, new long[0], key.length));
 		long budget = budgetKiB * 1024L;
 		try (BulkTaskScheduler scheduler = new BulkTaskScheduler(1, budget, files)) {
 			var values = ResolvedValueRecords.build(dictionary, temporaryDirectory, files, budget,
 					new LmdbStoreConfig("spoc"), BulkCompression.FASTEST, () -> false, scheduler,
 					new PartitionConcurrencyController(System::nanoTime));
-			verify(dictionary, times(passes)).forEachEntry(any(), same(scheduler), any());
 			assertThat(values.maximumCanonicalKeyBytes()).isEqualTo(key.length);
 			assertThat(readResolvedValues(values)).hasSize(1);
 			assertThat(scheduler.peakReservedFileDescriptors()).isLessThanOrEqualTo(files);
 			assertThat(scheduler.peakReservedMemoryBytes()).isLessThanOrEqualTo(budget);
+			verify(dictionary, times(passes)).forEachEntry(any(), same(scheduler), any());
 			assertThat(scheduler.openFileHandles()).isZero();
 			assertThat(scheduler.reservedMemoryBytes()).isZero();
 		}

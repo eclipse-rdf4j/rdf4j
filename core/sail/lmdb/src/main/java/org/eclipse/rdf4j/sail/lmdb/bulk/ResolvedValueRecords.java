@@ -205,9 +205,10 @@ final class ResolvedValueRecords {
 		}
 		// Admit the reader and both outputs atomically. Never wait for a third handle while holding the first two.
 		long combinedBytes = bucketBytes + descriptorBytes;
-		BulkTaskScheduler.ResourceLease combined = maxOpenFiles >= 3 && combinedBytes <= memoryBudgetBytes
-				? scheduler.tryReserve(combinedBytes, 3)
-				: null;
+		BulkTaskScheduler.ResourceLease combined = maxOpenFiles >= 3
+				&& dictionary.largestEntryFits(memoryBudgetBytes - combinedBytes)
+						? scheduler.tryReserve(combinedBytes, 3)
+						: null;
 		try (BulkTaskScheduler.ResourceLease lease = combined != null ? combined
 				: scheduler.reserveBlocking(bucketBytes, 2, true);
 				BulkTaskScheduler.FileDescriptorScope scope = scheduler.bindResourceLease(lease);

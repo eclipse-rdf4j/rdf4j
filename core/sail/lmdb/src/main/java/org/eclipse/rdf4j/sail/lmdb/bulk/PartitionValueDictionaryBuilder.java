@@ -123,6 +123,7 @@ final class PartitionValueDictionaryBuilder {
 	};
 
 	private long persistedValues;
+	private long largestDictionaryKeyBytes;
 	private long inlineValues;
 
 	static MergeFanInPlan planMergeFanIn(int runCount, long retainedPathCount, int maxOpenFiles,
@@ -337,7 +338,7 @@ final class PartitionValueDictionaryBuilder {
 				writePartition(partition, startsByPartition[partition.partition()]);
 			}
 			return new PartitionValueDictionary(dictionaryDirectory, partitionCount, persistedValues, inlineValues,
-					allocationEnds);
+					allocationEnds, largestDictionaryKeyBytes);
 		} catch (IOException | RuntimeException | Error e) {
 			failure = e;
 			throw e;
@@ -392,7 +393,7 @@ final class PartitionValueDictionaryBuilder {
 					writePartition(partition, startsByPartition[partition.partition()], scheduler);
 				}
 				return new PartitionValueDictionary(dictionaryDirectory, partitionCount, persistedValues, inlineValues,
-						allocationEnds);
+						allocationEnds, largestDictionaryKeyBytes);
 			} catch (IOException | RuntimeException | Error e) {
 				preparationFailure = e;
 				throw e;
@@ -1051,6 +1052,7 @@ final class PartitionValueDictionaryBuilder {
 
 	private void writePartition(PreparedPartition prepared, long[] startsByType, BulkTaskScheduler scheduler)
 			throws IOException {
+		largestDictionaryKeyBytes = Math.max(largestDictionaryKeyBytes, prepared.maximumKeyBytes());
 		Path artifact = PartitionValueDictionary.dataPath(dictionaryDirectory, prepared.partition());
 		Files.deleteIfExists(artifact);
 		IdRangeCursor ranges = new IdRangeCursor(startsByType);
