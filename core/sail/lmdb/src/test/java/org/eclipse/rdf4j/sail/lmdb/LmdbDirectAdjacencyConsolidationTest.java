@@ -31,6 +31,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Plan 27 Milestone 7: overlay consolidation and the no-overlap quiescent rebuild. Retained old states keep pinned
@@ -686,8 +688,9 @@ class LmdbDirectAdjacencyConsolidationTest {
 		}
 	}
 
-	@Test
-	void foldKeepsConcurrentReplacementAndTombstoneAcrossRefusalAndRetry() throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void foldKeepsReplacementAndTombstoneAcrossRefusalAndRetry(boolean alreadyApplied) throws Exception {
 		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
 		commitAdd(S1, P2, O_BASE);
@@ -698,7 +701,9 @@ class LmdbDirectAdjacencyConsolidationTest {
 		store.pauseApplierForTest(false);
 		long prefix = tripleStore.getDataRevision();
 		try (var old = store.acquire(prefix)) {
-			holdFoldCandidate();
+			if (!alreadyApplied) {
+				holdFoldCandidate();
+			}
 			tripleStore.startTransaction();
 			for (long predicate : new long[] { P1, P2 }) {
 				tripleStore.removeTriplesByContext(S1, predicate, O_BASE, 0, true, removed -> {
@@ -708,7 +713,18 @@ class LmdbDirectAdjacencyConsolidationTest {
 			tripleStore.commit();
 			store.applyCommitted(tripleStore.drainDirectAdjacencyCommitDelta());
 			store.pauseApplierForTest(false);
-			store.awaitCompactionForTest();
+			if (alreadyApplied) {
+				var applied = store.publishedStateForTest();
+				assertThat(applied.appliedRevision()).isEqualTo(tripleStore.getDataRevision());
+				assertThat(applied.overlays().generationCount()).isEqualTo(3);
+				try (var suffix = store.acquire(applied.appliedRevision())) {
+					assertFoldRows(suffix, O_KEEP, 0);
+					store.consolidatePrefixNowForTest(2);
+					assertFoldRows(suffix, O_KEEP, 0);
+				}
+			} else {
+				store.awaitCompactionForTest();
+			}
 
 			var folded = store.publishedStateForTest();
 			assertThat(folded.base().baseRevision()).isEqualTo(prefix);
@@ -725,7 +741,9 @@ class LmdbDirectAdjacencyConsolidationTest {
 				long baseline = account.totalChargedBytes();
 				try (var pressure = account.tryCharge(MemoryKind.BUILD_COUNTERS, account.maxBytes() - baseline)) {
 					assertThat(pressure).isNotNull();
+					long refusals = account.refusedCount();
 					store.consolidateNowForTest();
+					assertThat(account.refusedCount()).isGreaterThan(refusals);
 					assertThat(store.publishedStateForTest().base()).isSameAs(beforeRetry.base());
 					assertThat(store.publishedStateForTest().overlays()).isSameAs(beforeRetry.overlays());
 				}
