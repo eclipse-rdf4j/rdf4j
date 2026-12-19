@@ -66,6 +66,48 @@ final class PartitionValueDictionary {
 		return partitionCount;
 	}
 
+	/**
+	 * Coordinator-local admission for one resolution pass. Count each mapping pair once, independently of worker
+	 * scratch space. Keep half the explicit cache allowance for sequential reads and dirty output. A partition larger
+	 * than the allowance must still make progress, but runs alone without extra lookup workers.
+	 */
+	final class Admission {
+		private final long cacheBytes = Long.getLong("rdf4j.lmdb.bulk.dictionaryCacheBytes", 0L);
+		private final long limit = cacheBytes / 2;
+		private long activeBytes;
+		private int candidate = -1;
+		private long candidateBytes;
+
+		boolean canOpen(int partition) throws IOException {
+			if (cacheBytes <= 0 || activeBytes == 0) {
+				return true;
+			}
+			// The same pending partition can be polled after every chunk completion. Files are immutable here.
+			if (candidate != partition) {
+				candidateBytes = Math.addExact(Files.size(dataPath(directory, partition)),
+						Files.size(indexPath(directory, partition)));
+				candidate = partition;
+			}
+			return candidateBytes <= limit - activeBytes;
+		}
+
+		void opened(PartitionReader reader) {
+			if (cacheBytes > 0) {
+				activeBytes = Math.addExact(activeBytes, reader.mappedBytes());
+			}
+		}
+
+		void released(PartitionReader reader) {
+			if (cacheBytes > 0) {
+				activeBytes -= reader.mappedBytes();
+			}
+		}
+
+		boolean fits() {
+			return cacheBytes > 0 && activeBytes <= limit;
+		}
+	}
+
 	PartitionReader openPartition(int partition) throws IOException {
 		if (partition < 0 || partition >= partitionCount) {
 			throw new IllegalArgumentException("Value partition out of range: " + partition);

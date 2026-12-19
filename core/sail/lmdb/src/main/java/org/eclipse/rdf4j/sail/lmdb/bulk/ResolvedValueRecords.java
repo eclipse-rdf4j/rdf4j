@@ -469,6 +469,7 @@ final class ResolvedValueRecords {
 		private static final int PARTITION_FILE_DESCRIPTORS = 2;
 
 		private final PartitionValueDictionary dictionary;
+		private final PartitionValueDictionary.Admission admission;
 		private final Path bucketDirectory;
 		private final Path runDirectory;
 		private final BulkCodec inputCodec;
@@ -494,6 +495,7 @@ final class ResolvedValueRecords {
 				LmdbStoreFormat config, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
 				PartitionConcurrencyController controller) {
 			this.dictionary = dictionary;
+			this.admission = dictionary.new Admission();
 			this.bucketDirectory = bucketDirectory;
 			this.runDirectory = runDirectory;
 			this.inputCodec = inputCodec;
@@ -540,6 +542,10 @@ final class ResolvedValueRecords {
 						nextPartition++;
 						continue;
 					}
+					if (!admission.canOpen(partition)) {
+						updateActivePartitionCount();
+						return BulkTaskScheduler.AdaptiveWorkPoll.waitForWork();
+					}
 					DependencyPartition opened = openPartition(partition);
 					if (opened == null) {
 						updateActivePartitionCount();
@@ -551,6 +557,7 @@ final class ResolvedValueRecords {
 						nextPartition++;
 					}
 					partitions.put(partition, opened);
+					admission.opened(opened.reader);
 					continue;
 				}
 
@@ -719,6 +726,7 @@ final class ResolvedValueRecords {
 
 		private void finishPartition(DependencyPartition partition) throws IOException {
 			partitions.remove(partition.partition);
+			admission.released(partition.reader);
 			try {
 				long bytes = partition.finishOutput();
 				if (partition.rows > 0L) {
@@ -735,6 +743,7 @@ final class ResolvedValueRecords {
 
 		private void deferPartition(DependencyPartition partition) throws IOException {
 			partitions.remove(partition.partition);
+			admission.released(partition.reader);
 			try {
 				partition.close();
 			} finally {

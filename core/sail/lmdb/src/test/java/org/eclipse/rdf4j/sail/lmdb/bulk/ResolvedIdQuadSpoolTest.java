@@ -34,6 +34,7 @@ import java.util.function.BooleanSupplier;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -83,6 +84,87 @@ class ResolvedIdQuadSpoolTest {
 			}
 			assertThat(adaptive ? failure.getCause() : failure)
 					.hasMessage("Out-of-order staged component in partition 0 at statement 0 component 0");
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2 })
+	void limitsMappedDictionariesWithoutChangingIds(int capacity) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var config = new LmdbStoreConfig("spoc");
+		long budget = 32L * 1024 * 1024;
+		int partitions = 4;
+		Path staging = Files.createDirectory(temporaryDirectory.resolve("mapped"));
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(staging, config, partitions, 32, budget, BulkCompression.NONE)) {
+			for (int i = 0; i < 16000; i++) {
+				stager.writeStatement(vf.createStatement(vf.createIRI("urn:subject:" + i % 101 + ":" + i),
+						vf.createIRI("urn:predicate:" + i % 7),
+						vf.createLiteral((i % 2 == 0 ? "Ca" : "Co") + " dictionary-backed label " + i)));
+			}
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, staging, partitions, 32, config,
+				BulkCompression.NONE, () -> false);
+		var dictionary = PartitionValueDictionaryBuilder.build(staged, dependencies, staging, partitions, budget,
+				32, config, BulkCompression.NONE, () -> false);
+		long largest = 0;
+		for (int i = 0; i < partitions; i++) {
+			try (var reader = dictionary.openPartition(i)) {
+				largest = Math.max(largest, reader.mappedBytes());
+			}
+		}
+		Path reference = Files.createDirectory(temporaryDirectory.resolve("reference"));
+		var expected = ResolvedIdQuadSpool.build(staged, dictionary, reference, 32, budget, BulkCompression.NONE,
+				() -> false);
+		var values = ResolvedValueRecords.build(dictionary, reference, 32, budget, config, BulkCompression.NONE,
+				() -> false);
+		String workers = "rdf4j.lmdb.bulk.singlePartitionWorkers";
+		String cache = "rdf4j.lmdb.bulk.dictionaryCacheBytes";
+		String oldWorkers = System.setProperty(workers, "4");
+		String oldCache = System.setProperty(cache, Long.toString(2 * capacity * largest));
+		try (var scheduler = new BulkTaskScheduler(4, budget, 32)) {
+			var probe = new ConcurrentWorkerOverlapProbe();
+			var components = new PartitionConcurrencyController(System::nanoTime);
+			var actual = ResolvedIdQuadSpool.build(staged, dictionary, staging, 32, budget, BulkCompression.NONE,
+					probe, scheduler, components);
+			assertThat(components.peakActualActivePartitions()).isEqualTo(capacity);
+			assertThat(probe.observedDistinctWorkerOverlap()).isTrue();
+			assertThat(Files.mismatch(actual.path(), expected.path())).isEqualTo(-1);
+			// Alternating Ca and Co labels must occupy disjoint, ordered ordinal ranges across partitions.
+			long maxCa = 0;
+			long minCo = Long.MAX_VALUE;
+			try (var input = new DataInputStream(Files.newInputStream(actual.path()))) {
+				for (int i = 0; i < 16000; i++) {
+					input.skipNBytes(3 * Long.BYTES);
+					long ordinal = ValueIds.referenceOrdinal(input.readLong());
+					if (i % 2 == 0) {
+						maxCa = Math.max(maxCa, ordinal);
+					} else {
+						minCo = Math.min(minCo, ordinal);
+					}
+					input.skipNBytes(Long.BYTES);
+				}
+			}
+			assertThat(maxCa).isLessThan(minCo);
+			var assigned = new PartitionConcurrencyController(System::nanoTime);
+			var resolved = ResolvedValueRecords.build(dictionary, staging, 32, budget, config, BulkCompression.NONE,
+					() -> false, scheduler, assigned);
+			assertThat(assigned.peakActualActivePartitions()).isLessThanOrEqualTo(capacity);
+			assertThat(resolved.descriptorDigest()).isEqualTo(values.descriptorDigest());
+			assertThat(resolved.dependencyDigest()).isEqualTo(values.dependencyDigest());
+			assertThat(scheduler.reservedMemoryBytes()).isZero();
+		} finally {
+			restoreSetting(workers, oldWorkers);
+			restoreSetting(cache, oldCache);
+		}
+	}
+
+	private static void restoreSetting(String name, String value) {
+		if (value == null) {
+			System.clearProperty(name);
+		} else {
+			System.setProperty(name, value);
 		}
 	}
 

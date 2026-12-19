@@ -146,7 +146,6 @@ final class ResolvedIdQuadSpool {
 		List<PartitionRun> partitionRuns;
 		try (AdaptiveComponentSource source = new AdaptiveComponentSource(staged, dictionary, runDirectory, runCodec,
 				memoryBudgetBytes, maxOpenFiles, cancellationSignal, scheduler, controller)) {
-			componentCount[0] = source.resolveSinglePartitionPrefix();
 			scheduler.runAdaptive(source, completion -> {
 				ComponentRunResult result = completion.value();
 				controller.recordCommittedWork(completion.committedWorkBytes(), result.startedAt());
@@ -211,7 +210,7 @@ final class ResolvedIdQuadSpool {
 	}
 
 	private record ComponentRunResult(PartitionWork partition, long rows, boolean exhausted,
-			PartitionConcurrencyController.ChunkStart startedAt) {
+			PartitionConcurrencyController.ChunkStart startedAt, LookupBatch batch) {
 	}
 
 	/** One partition's finished resolved-component run, sorted by (ordinal, component). */
@@ -335,59 +334,44 @@ final class ResolvedIdQuadSpool {
 	}
 
 	/**
-	 * Experimental single-partition pipeline. Only the coordinator touches the sequential input and output. A slot
-	 * remains occupied until all earlier slots are written, even if its worker finishes first.
+	 * Experimental pipeline for a single resident partition. Only the coordinator touches the sequential input and
+	 * output. A slot remains occupied until all earlier slots are written, even if its worker finishes first.
 	 */
-	private static final class LookupWindow implements BulkTaskScheduler.AdaptiveWorkSource<LookupBatch> {
+	private static final class LookupWindow {
 		private final PartitionWork partition;
 		private final BooleanSupplier cancelled;
 		private final PartitionConcurrencyController controller;
 		private final ArrayDeque<LookupBatch> pending = new ArrayDeque<>();
 		private final int limit;
-		private long sequence;
+		private final BulkTaskScheduler.ResourceLease reservation;
 
 		private LookupWindow(PartitionWork partition, BooleanSupplier cancelled,
-				PartitionConcurrencyController controller, int limit) {
+				PartitionConcurrencyController controller, int limit, BulkTaskScheduler.ResourceLease reservation) {
 			this.partition = partition;
 			this.cancelled = cancelled;
 			this.controller = controller;
 			this.limit = limit;
+			this.reservation = reservation;
 		}
 
-		@Override
-		public BulkTaskScheduler.AdaptiveWorkPoll<LookupBatch> poll() throws IOException {
-			checkCancelled(cancelled);
-			if (pending.size() == limit) {
-				return BulkTaskScheduler.AdaptiveWorkPoll.waitForWork();
-			}
-			long first = partition.cursor.peekNextRecordRetainedBytes();
-			if (first < 0 || first > LookupBatch.KEY_BYTES) {
-				// Drain before handing oversized records back to the existing memory-floor path.
-				return BulkTaskScheduler.AdaptiveWorkPoll.exhausted();
-			}
+		private BulkTaskScheduler.AdaptiveWorkPoll<ComponentRunResult> request(long workId) {
 			// The entire window, including completed results, is covered by one coordinator lease.
 			return BulkTaskScheduler.AdaptiveWorkPoll.request(new BulkTaskScheduler.AdaptiveWorkRequest<>(
 					0L, 0, false, controller.chunkStarted().epochGeneration(), 1, lease -> {
 						LookupBatch batch = new LookupBatch();
 						batch.read(partition.cursor, cancelled);
 						pending.addLast(batch);
-						return new BulkTaskScheduler.AdaptivePreparedWork<>(sequence++, ignored -> {
-							batch.started = controller.chunkStarted();
-							batch.resolve(partition.reader, cancelled);
-							return new BulkTaskScheduler.AdaptiveTaskResult<>(batch, batch.bytes);
+						return new BulkTaskScheduler.AdaptivePreparedWork<>(workId, ignored -> {
+							var started = controller.chunkStarted();
+							batch.resolve(partition, cancelled);
+							return new BulkTaskScheduler.AdaptiveTaskResult<>(
+									new ComponentRunResult(partition, batch.size, false, started, batch), batch.bytes);
 						}, () -> {
 						});
 					}));
 		}
 
-		@Override
-		public void awaitReady() throws IOException {
-			throw new IOException("Lookup window full without outstanding work");
-		}
-
-		private void completed(BulkTaskScheduler.AdaptiveCompletion<LookupBatch> completion) throws IOException {
-			LookupBatch batch = completion.value();
-			controller.recordCommittedWork(batch.bytes, batch.started);
+		private void completed(LookupBatch batch) throws IOException {
 			batch.done = true;
 			while (!pending.isEmpty() && pending.getFirst().done) {
 				LookupBatch head = pending.removeFirst();
@@ -408,7 +392,6 @@ final class ResolvedIdQuadSpool {
 		private int size;
 		private long bytes;
 		private boolean done;
-		private PartitionConcurrencyController.ChunkStart started;
 
 		private void read(ComponentBucketCursor cursor, BooleanSupplier cancelled) throws IOException {
 			while (size < COUNT) {
@@ -426,16 +409,17 @@ final class ResolvedIdQuadSpool {
 			}
 		}
 
-		private void resolve(PartitionValueDictionary.PartitionReader reader, BooleanSupplier cancelled)
+		private void resolve(PartitionWork partition, BooleanSupplier cancelled)
 				throws IOException {
 			LookupCache cache = new LookupCache(AdaptiveComponentSource.LOOKUP_CACHE_ENTRIES);
 			for (int i = 0; i < size; i++) {
 				checkCancelled(cancelled);
 				byte[] key = keys[i];
 				long hash = CanonicalTermCodec.routeHash64(key);
+				partition.cursor.checkRoute(hash);
 				long id = cache.lookup(hash, key);
 				if (id == 0L) {
-					id = reader.lookup(key);
+					id = partition.reader.lookup(key);
 					if (id == 0L) {
 						throw new IOException("Missing value-ID mapping for statement "
 								+ (long) LONG_BE.get(rows, i * ROW_BYTES) + " component "
@@ -449,9 +433,10 @@ final class ResolvedIdQuadSpool {
 	}
 
 	/**
-	 * Resolves component partitions with one in-flight chunk per partition and as many partitions open as the resource
-	 * caps allow. A worker reads its partition's records itself and appends resolved tuples to that partition's single
-	 * run, so the phase writes one file per partition regardless of input size. A partition whose next record needs the
+	 * Normally resolves one chunk per partition. The opt-in lookup window can share a single reader when the next
+	 * partition cannot be admitted. Otherwise the scheduler opens as many independent partitions as the resource caps
+	 * allow. A worker reads its partition's records itself and appends resolved tuples to that partition's single run,
+	 * so the phase writes one file per partition regardless of input size. A partition whose next record needs the
 	 * exclusive memory floor while other partitions are open is deferred: its partial run is discarded and the whole
 	 * partition is resolved again on its own after every other partition finished.
 	 */
@@ -469,6 +454,9 @@ final class ResolvedIdQuadSpool {
 
 		private final CanonicalStagedInput staged;
 		private final PartitionValueDictionary dictionary;
+		private final PartitionValueDictionary.Admission admission;
+		private final int lookupWorkers;
+		private LookupWindow window;
 		private final Path runDirectory;
 		private final BulkCodec inputCodec;
 		private final BulkCodec runCodec;
@@ -493,6 +481,9 @@ final class ResolvedIdQuadSpool {
 				PartitionConcurrencyController controller) {
 			this.staged = staged;
 			this.dictionary = dictionary;
+			this.admission = dictionary.new Admission();
+			this.lookupWorkers = Math.max(0, Math.min(scheduler.workerLimit(),
+					Integer.getInteger("rdf4j.lmdb.bulk.singlePartitionWorkers", 0)));
 			this.runDirectory = runDirectory;
 			this.inputCodec = staged.componentCodec();
 			this.runCodec = runCodec;
@@ -511,39 +502,23 @@ final class ResolvedIdQuadSpool {
 					descriptorCap);
 		}
 
-		private long resolveSinglePartitionPrefix() throws IOException {
-			if (dictionary.partitionCount() != 1) {
-				return 0L;
+		// Prefer independent sequential streams while they fit. Otherwise share the sole resident reader.
+		private void startLookupWindow(PartitionWork partition) throws IOException {
+			if (lookupWorkers == 0 || (lookupWorkers == 1 && dictionary.partitionCount() > 1)
+					|| partitions.size() != 1 || deferredMode || !admission.fits()
+					|| (nextPartition < dictionary.partitionCount() && admission.canOpen(nextPartition))) {
+				return;
 			}
-			int workers = Math.min(scheduler.workerLimit(),
-					Integer.getInteger("rdf4j.lmdb.bulk.singlePartitionWorkers", 0));
-			if (workers <= 0) {
-				return 0L;
+			int slots = (int) Math.min(lookupWorkers,
+					(memoryBudgetBytes - partitionBaseBytes) / LookupBatch.SLOT_BYTES);
+			if (slots <= 0) {
+				return;
 			}
-			long cacheBytes = Long.getLong("rdf4j.lmdb.bulk.dictionaryCacheBytes", 0L);
-			if (cacheBytes <= 0 || memoryBudgetBytes - partitionBaseBytes < LookupBatch.SLOT_BYTES) {
-				return 0L;
+			var reservation = scheduler.tryReserve(slots * LookupBatch.SLOT_BYTES, 0);
+			if (reservation != null) {
+				window = new LookupWindow(partition, cancellationSignal, controller, slots, reservation);
+				controller.setPhase(PartitionConcurrencyController.Phase.PRODUCING);
 			}
-			PartitionWork partition = openPartition(0);
-			if (partition == null) {
-				return 0L;
-			}
-			partitions.put(0, partition);
-			nextPartition = 1;
-			updateActivePartitionCount();
-			// Count both mappings once. Leave at least half the supplied page cache for stream traffic.
-			if (partition.reader.mappedBytes() > cacheBytes / 2) {
-				return 0L;
-			}
-			int slots = (int) Math.min(workers, (memoryBudgetBytes - partitionBaseBytes) / LookupBatch.SLOT_BYTES);
-			try (var windowLease = scheduler.tryReserve(slots * LookupBatch.SLOT_BYTES, 0)) {
-				if (windowLease != null) {
-					controller.setPhase(PartitionConcurrencyController.Phase.PRODUCING);
-					LookupWindow window = new LookupWindow(partition, cancellationSignal, controller, slots);
-					scheduler.runAdaptive(window, window::completed);
-				}
-			}
-			return partition.rows;
 		}
 
 		@Override
@@ -551,6 +526,21 @@ final class ResolvedIdQuadSpool {
 			checkCancelled(cancellationSignal);
 			controller.sample();
 			while (true) {
+				if (window != null) {
+					if (window.pending.size() == window.limit) {
+						return BulkTaskScheduler.AdaptiveWorkPoll.waitForWork();
+					}
+					long next = window.partition.cursor.peekNextRecordRetainedBytes();
+					if (next >= 0 && next <= LookupBatch.KEY_BYTES) {
+						return window.request(nextWorkId++);
+					}
+					// Drain ordered output before closing the cursor or handing a large key to the memory floor.
+					if (!window.pending.isEmpty()) {
+						return BulkTaskScheduler.AdaptiveWorkPoll.waitForWork();
+					}
+					window.reservation.close();
+					window = null;
+				}
 				PartitionWork candidate = nextIdlePartition();
 				if (candidate != null) {
 					long firstRecordBytes = candidate.cursor.peekNextRecordRetainedBytes();
@@ -568,6 +558,10 @@ final class ResolvedIdQuadSpool {
 				int target = deferredMode ? 1 : controller.targetConcurrency();
 				if (partitions.size() < target && hasUnopenedPartition()) {
 					int partition = deferredMode ? deferred.peekFirst() : nextPartition;
+					if (!admission.canOpen(partition)) {
+						updateActivePartitionCount();
+						return BulkTaskScheduler.AdaptiveWorkPoll.waitForWork();
+					}
 					PartitionWork opened = openPartition(partition);
 					if (opened == null) {
 						updateActivePartitionCount();
@@ -579,6 +573,8 @@ final class ResolvedIdQuadSpool {
 						nextPartition++;
 					}
 					partitions.put(partition, opened);
+					admission.opened(opened.reader);
+					startLookupWindow(opened);
 					continue;
 				}
 
@@ -600,6 +596,10 @@ final class ResolvedIdQuadSpool {
 
 		/** Called by the coordinator for every completed chunk. */
 		private void chunkCompleted(ComponentRunResult result) throws IOException {
+			if (result.batch() != null) {
+				window.completed(result.batch());
+				return;
+			}
 			PartitionWork partition = result.partition();
 			partition.inFlight = false;
 			inFlightTasks--;
@@ -677,7 +677,7 @@ final class ResolvedIdQuadSpool {
 												maxRecords, cancellationSignal);
 										return new BulkTaskScheduler.AdaptiveTaskResult<>(
 												new ComponentRunResult(partition, outcome.rows(), outcome.exhausted(),
-														started),
+														started, null),
 												outcome.retainedBytes(), () -> {
 												});
 									}, () -> {
@@ -750,6 +750,7 @@ final class ResolvedIdQuadSpool {
 
 		private void finishPartition(PartitionWork partition) throws IOException {
 			partitions.remove(partition.partition);
+			admission.released(partition.reader);
 			try {
 				long bytes = partition.finishOutput();
 				if (partition.rows > 0L) {
@@ -766,6 +767,7 @@ final class ResolvedIdQuadSpool {
 
 		private void deferPartition(PartitionWork partition) throws IOException {
 			partitions.remove(partition.partition);
+			admission.released(partition.reader);
 			try {
 				partition.close();
 			} finally {
@@ -790,6 +792,10 @@ final class ResolvedIdQuadSpool {
 				return;
 			}
 			closed = true;
+			if (window != null) {
+				window.reservation.close();
+				window = null;
+			}
 			IOException failure = null;
 			for (PartitionWork partition : new ArrayList<>(partitions.values())) {
 				try {
@@ -880,9 +886,7 @@ final class ResolvedIdQuadSpool {
 			}
 			readKey(key);
 			long routeHash = CanonicalTermCodec.routeHash64(key);
-			if (((int) routeHash & (partitionCount - 1)) != partition) {
-				throw new IOException("Staged component route hash mismatch in partition " + partition);
-			}
+			checkRoute(routeHash);
 			long id = cache.lookup(routeHash, key);
 			if (id == 0L) {
 				id = reader.lookup(key);
@@ -900,6 +904,12 @@ final class ResolvedIdQuadSpool {
 				scratch[key.length] = key;
 			}
 			return id;
+		}
+
+		private void checkRoute(long routeHash) throws IOException {
+			if (((int) routeHash & (partitionCount - 1)) != partition) {
+				throw new IOException("Staged component route hash mismatch in partition " + partition);
+			}
 		}
 
 		private void readKey(byte[] key) throws IOException {
