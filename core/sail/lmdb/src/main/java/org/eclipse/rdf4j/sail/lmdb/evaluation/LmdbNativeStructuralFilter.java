@@ -66,7 +66,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		return switch (recipe.kind()) {
 		case CONTAINS -> NativeLexicalOps.contains(recipe.needle());
 		case ENDS_WITH -> NativeLexicalOps.ends(recipe.needle());
-		case STARTS_WITH -> null;
+		case STARTS_WITH -> NativeLexicalOps.starts(recipe.needle());
 		};
 	}
 

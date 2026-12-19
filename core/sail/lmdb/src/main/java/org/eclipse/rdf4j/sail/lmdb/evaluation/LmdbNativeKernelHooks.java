@@ -403,7 +403,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			if (adjacencyRequests[adjacency].bySubject && (predicate == null || predicate.iriPrefix() == null)) {
 				return null;
 			}
-			if (predicate == null) {
+			// Prefix bounds can settle complete pages. A mixed page may still have exact weighted labels.
+			if (predicate == null || predicate.requiresLexicalBounds()) {
 				var single = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(hook.source.filter),
 						hook.argSlots[0]);
 				scan = single == null ? null : single.pageOperation();

@@ -183,8 +183,11 @@ final class NativeLexicalOps {
 
 	/** Only direct constant operands apply to the validated page bytes. */
 	PageReducer pageReducer() {
-		if (pipeline != null || kind == Kind.LENGTH || kind == Kind.STARTS) {
+		if (pipeline != null || kind == Kind.LENGTH) {
 			return null;
+		}
+		if (kind == Kind.STARTS) {
+			return new PageReducer(startsBytes, -1);
 		}
 		byte[] bytes = new String(needle, 0, needle.length).getBytes(StandardCharsets.UTF_8);
 		int dot = kind == Kind.DOT ? new String(needle, 0, 1).getBytes(StandardCharsets.UTF_8).length : -1;
@@ -222,6 +225,7 @@ final class NativeLexicalOps {
 		long sum = 0;
 		int untilCheck = 0;
 		int previous = 0;
+		int matchedPrefix = 0;
 		for (int at = 0; at < data.length;) {
 			if (untilCheck <= 0) {
 				NativeCancellationToken.checkpoint();
@@ -244,6 +248,22 @@ final class NativeLexicalOps {
 			byte[] text = data;
 			int start = at;
 			at += size;
+			if (kind == Kind.STARTS) {
+				// The prefix is copied from the preceding label and can end inside a UTF-8 scalar.
+				// A mismatch inside that prefix survives. Otherwise compare only the new suffix bytes.
+				if (matchedPrefix >= prefix) {
+					int n = Math.min(bytes.length - prefix, size);
+					int mismatch = Arrays.mismatch(data, start, start + n, bytes, prefix, prefix + n);
+					matchedPrefix = prefix + (mismatch < 0 ? n : mismatch);
+				}
+				int contribution = matchedPrefix == bytes.length ? weight : 0;
+				if (output != null) {
+					output[row++] = contribution;
+				}
+				sum += contribution;
+				untilCheck -= size + prefix + 1;
+				continue;
+			}
 			if (prefix == 0) {
 				previous = start;
 			} else {

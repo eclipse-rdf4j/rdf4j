@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -31,6 +32,19 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValueRunAggregateTest {
+	@Test
+	void prefixScanKeepsOnlyMatchingBytesAcrossCompressedLabels() {
+		// "abcπ", "abcρ" (weight 3), "abcρx", "abcπ", "a". The first shared prefix
+		// ends after the first byte of a two-byte UTF-8 scalar. The next exceeds the needle length.
+		byte[] labels = { 20, 'a', 'b', 'c', (byte) 0xcf, (byte) 0x80,
+				7, 4, 3, (byte) 0x81, 6, 5, 'x', 6, 4, (byte) 0x80, 4, 'a' };
+		assertThat(NativeLexicalOps.starts("abcπ").pageReducer().applyAsLong(labels)).isEqualTo(2);
+		assertThat(NativeLexicalOps.starts("abcρ").pageReducer().applyAsLong(labels)).isEqualTo(4);
+		assertThat(NativeLexicalOps.starts("abc").pageReducer().applyAsLong(labels)).isEqualTo(6);
+		assertThat(NativeLexicalOps.starts("abcρx").pageReducer().applyAsLong(labels)).isOne();
+		assertThat(NativeLexicalOps.starts("").pageReducer().applyAsLong(labels)).isEqualTo(7);
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	void eagerStringScansUseWeightedPageLabels(boolean generated, @TempDir File dir) {
@@ -50,26 +64,42 @@ class LmdbNativeValueRunAggregateTest {
 		try (var connection = repository.getConnection()) {
 			var vf = connection.getValueFactory();
 			var predicate = vf.createIRI("urn:label");
+			var plain = vf.createIRI("urn:plain");
 			var graph = vf.createIRI("urn:graph");
 			connection.begin();
 			for (int i = 1000; i < 2000; i++) {
 				var subject = vf.createIRI("urn:s:" + i);
 				var label = vf.createLiteral(i + (i % 2 == 0 ? "x🌲z#a#" : "xyz-long"), "en");
+				var text = vf.createLiteral(label.getLabel());
+				connection.add(subject, plain, text);
 				connection.add(subject, predicate, label);
 				if (i % 2 == 0) {
+					connection.add(subject, plain, text, graph);
 					connection.add(subject, predicate, label, graph);
 				}
 			}
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var automatic = connection.prepareTupleQuery(
+					"SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:plain> ?o FILTER REGEX(?o, '^100') }");
+			try (var result = automatic.evaluate()) {
+				assertThat(result.next().getValue("c").stringValue()).isEqualTo("15");
+			}
+			assertThat(automatic.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCountPagesActual=[1-9]")
+					.containsPattern("lexicalScanPagesActual=[1-9]");
 			String path = generated ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE
 					: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED;
 			for (String[] operation : new String[][] {
 					{ "SUM(STRLEN(STRBEFORE(?o, '#')))", "", "7000" },
 					{ "SUM(STRLEN(STRAFTER(?o, '#')))", "", "2000" },
 					{ "SUM(<http://www.w3.org/2001/XMLSchema#integer>(STRENDS(?o, '#')))", "", "1000" },
+					{ "SUM(<http://www.w3.org/2001/XMLSchema#integer>(STRSTARTS(?o, '100')))", "", "15" },
 					{ "COUNT(*)", "FILTER CONTAINS(?o, 'xyz')", "500" },
 					{ "COUNT(*)", "FILTER REGEX(?o, 'xyz')", "500" },
+					{ "COUNT(*)", "FILTER REGEX(?o, '^100')", "15" },
+					{ "COUNT(*)", "FILTER STRSTARTS(?o, '1000x🌲')", "2" },
+					{ "COUNT(*)", "FILTER STRSTARTS(?o, '1000x🌳')", "0" },
 					{ "COUNT(*)", "FILTER CONTAINS(?o, '🌲z')", "1000" },
 					{ "COUNT(?s)", "FILTER REGEX(?o, 'x.z')", "1500" }
 			}) {
@@ -92,11 +122,16 @@ class LmdbNativeValueRunAggregateTest {
 			connection.remove(vf.createIRI("urn:s:1000"), predicate, vf.createLiteral("1000x🌲z#a#", "en"), graph);
 			connection.commit();
 			for (String execution : new String[] { path, LmdbNativeStructuralCount.SERIAL }) {
-				var query = (SailTupleQuery) connection.prepareTupleQuery(
-						"SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:label> ?o FILTER CONTAINS(?o, '🌲z') }");
-				query.setForcedLmdbExecutionStrategy(execution);
-				try (var result = query.evaluate()) {
-					assertThat(result.next().getValue("c").stringValue()).isEqualTo("999");
+				for (String[] operation : new String[][] {
+						{ "CONTAINS(?o, '🌲z')", "999" },
+						{ "REGEX(?o, '^100')", "14" }
+				}) {
+					var query = (SailTupleQuery) connection.prepareTupleQuery(
+							"SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:label> ?o FILTER " + operation[0] + " }");
+					query.setForcedLmdbExecutionStrategy(execution);
+					try (var result = query.evaluate()) {
+						assertThat(result.next().getValue("c").stringValue()).isEqualTo(operation[1]);
+					}
 				}
 			}
 		} finally {

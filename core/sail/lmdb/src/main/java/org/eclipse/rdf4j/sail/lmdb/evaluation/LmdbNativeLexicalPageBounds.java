@@ -169,6 +169,14 @@ final class LmdbNativeLexicalPageBounds {
 					if (pages == null || program == null) {
 						return null;
 					}
+					if (!bySubject && compound == null) {
+						var filter = LmdbNativeStructuralFilter.tryCreate(
+								LmdbNativeStructuralPlan.inspect(input.filter), slot);
+						var operation = filter == null ? null : filter.pageOperation();
+						if (operation != null) {
+							program.scan(operation, input.filter);
+						}
+					}
 					long ordinal = 0, total = 0;
 					long[] group = new long[2];
 					while (pages.advance()) {
@@ -225,6 +233,12 @@ final class LmdbNativeLexicalPageBounds {
 							if (decision > 0) {
 								total = Math.addExact(total, pages.quadCount());
 							}
+							continue;
+						}
+						long weightFromLabels = program.reducedWeight(ordinal - 1, pages);
+						if (weightFromLabels >= 0) {
+							total = Math.addExact(total, weightFromLabels);
+							program.finishPage();
 							continue;
 						}
 						for (int i = 0; i < pages.rowCount(); i++) {
