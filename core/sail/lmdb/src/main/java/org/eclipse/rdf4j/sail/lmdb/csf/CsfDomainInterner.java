@@ -18,7 +18,16 @@ final class CsfDomainInterner {
 	private static final int MAX_CANDIDATES = 4096;
 	private static final int MAX_DIRECTORY_VISITS = 64;
 	private final HashMap<CsfRootDomain, CsfRootDomain> candidates = new HashMap<>();
+	private HashMap<CsfRootDomain.Block, CsfRootDomain.Block> blocks;
 	private int remaining;
+
+	CsfRootDomain.Block internBlock(CsfRootDomain.Block block) {
+		if (blocks == null) {
+			blocks = new HashMap<>();
+		}
+		var existing = blocks.size() >= MAX_CANDIDATES ? blocks.get(block) : blocks.putIfAbsent(block, block);
+		return existing == null ? block : existing;
+	}
 
 	CsfRootDomain intern(CsfRootDomain domain) {
 		var existing = candidates.size() >= MAX_CANDIDATES ? candidates.get(domain)

@@ -1303,6 +1303,113 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(ints = { 2, 260 })
+	void divergenceChargesOnlyOneMembershipSlice(int predicates) {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		long sharedBytes;
+		try (var shared = slicedDomains(predicates, 5000, budget)) {
+			assertThat(shared.rootDomain(0, 0)).isNotNull().isSameAs(shared.rootDomain(predicates - 1, 0));
+			sharedBytes = CsfAdaptiveMemory.claimedBytes() - before;
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		try (var split = slicedDomains(predicates, 5001, budget)) {
+			var first = split.rootDomain(0, 0);
+			var peer = split.rootDomain(predicates - 1, 0);
+			assertThat(first).isNotNull().isNotSameAs(peer);
+			assertThat(first.rank(id(1, 5000))).isEqualTo(4999);
+			assertThat(peer.rank(id(1, 5000))).isNegative();
+			long extra = CsfAdaptiveMemory.claimedBytes() - before - sharedBytes;
+			assertThat(extra).as("one changed block plus its rank directory").isPositive().isLessThan(1536);
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 2, 260 })
+	void foldedRootChangeKeepsIndependentBlocksAndRebasesFollowingRanks(int predicates) {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		long key = id(1, 5000);
+		var insert = new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { false },
+				new long[][] { { id(1, 900) } }, new long[][] { { 0 } });
+		var remove = new Updates(new int[] { 0 }, new long[] { key }, new boolean[] { true },
+				new long[][] { {} }, new long[][] { {} });
+		ImmutablePagedQuadCsfIndex folded;
+		CsfRootDomain shared;
+		try (var source = slicedDomains(predicates, 5000, budget)) {
+			shared = source.rootDomain(0, 0);
+			folded = source.rewrite(predicates, insert, budget).index();
+			assertThat(source.findLocalReference(0, 0, key)).isZero();
+		}
+		try (folded) {
+			var changed = folded.rootDomain(0, 0);
+			assertThat(changed).isNotNull().isNotSameAs(shared);
+			assertThat(folded.rootDomain(predicates - 1, 0)).isSameAs(shared);
+			for (int i : new int[] { 0, 2, 3 }) {
+				assertThat(changed.blockAt(i)).isSameAs(shared.blockAt(i));
+			}
+			assertThat(changed.blockAt(1)).isNotSameAs(shared.blockAt(1));
+			assertSinglePageRow(folded, folded.findLocalReference(0, 0, key), id(1, 900));
+			for (int i : new int[] { 8192, 12288, 16383 }) {
+				assertThat(changed.rank(id(1, i))).isEqualTo(i - 1);
+				assertThat(shared.rank(id(1, i))).isEqualTo(i - 2);
+				assertThat(changed.lowerBound(id(1, i), 16383)).isEqualTo(i - 1);
+				assertSinglePageRow(folded, folded.findLocalReference(0, 0, id(1, i)), id(1, 500));
+			}
+			try (var restored = folded.rewrite(predicates, remove, budget).index()) {
+				assertThat(restored.rootDomain(0, 0)).isSameAs(shared);
+				assertThat(restored.findLocalReference(0, 0, key)).isZero();
+				assertThat(changed.rank(key)).isEqualTo(4999);
+			}
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
+	void repetitiveLargeDomainsUseLessThanOneLongPerWord() {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		var budget = new TrackingBudget();
+		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+			for (int i = 1; i < 131072; i += 3) {
+				builder.beginRow(0, 0, id(1, i));
+				builder.pair(id(1, 500), 0);
+				builder.endRow();
+			}
+		}), budget)) {
+			var domain = index.rootDomain(0, 0);
+			assertThat(domain).isNotNull();
+			long rows = 43691;
+			for (int i = 0; i <= 131072; i++) {
+				long key = id(1, i);
+				int rank = (i + 1) / 3;
+				assertThat(domain.rank(key)).isEqualTo(i % 3 == 1 ? rank : -1);
+				assertThat(domain.lowerBound(key, rows)).isEqualTo(rank);
+			}
+			assertThat(CsfAdaptiveMemory.claimedBytes() - before).isLessThan(2048L * Long.BYTES);
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	private static ImmutablePagedQuadCsfIndex slicedDomains(int predicates, int gap, TrackingBudget budget) {
+		return CsfFragmentTestSupport.buildFragments(predicates, List.of(builder -> {
+			for (int p = 0; p < predicates; p++) {
+				int last = p == 0 || p == predicates - 1 ? 16383 : 1;
+				for (int i = 1; i <= last; i++) {
+					if (i != (p == 0 ? gap : 5000)) {
+						builder.beginRow(p, 0, id(1, i));
+						builder.pair(id(1, 500 + p), 0);
+						builder.endRow();
+					}
+				}
+			}
+		}), budget);
+	}
+
+	@ParameterizedTest
 	@CsvSource({ "2, 1", "260, 1", "260, 259" })
 	void foldedMembershipSurvivesSourceRetirementAndRejoinsExactly(int predicates, int peer) {
 		long before = CsfAdaptiveMemory.claimedBytes();

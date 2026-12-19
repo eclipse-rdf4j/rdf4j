@@ -332,7 +332,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		if (span > maxSlots) {
 			return null;
 		}
-		var retained = unchangedRoute(previous, partition, start, end);
+		var retained = shards == null ? null : unchangedRoute(previous, partition, start, end);
 		if (retained != null && (!retained.domain.mixedResources()
 				|| mixedResources && span * 2 <= maxSlots)) {
 			retained.retain();
@@ -344,13 +344,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return null;
 		}
 		int groups = ((int) rows + 63) >>> 6;
+		var prior = previous == null || partition >= previous.predicateCount * PLANE_COUNT
+				? null
+				: previous.routeFor(partition);
 		long base = first & ~0x7ff80L;
 		var route = (last & 127) == tag
-				? tryRoute(interner, partition, base, last, groups, pages)
+				? tryRoute(interner, prior, partition, base, last, groups, pages)
 				: null;
 		// Matching endpoints do not guarantee homogeneous keys between them.
 		if (route == null && mixedResources && span * 2 <= maxSlots) {
-			route = tryRoute(interner, partition, base & ~127L, last, groups, pages);
+			route = tryRoute(interner, prior, partition, base & ~127L, last, groups, pages);
 		}
 		return route;
 	}
@@ -383,7 +386,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 	}
 
-	private CsfRootDomain.Route tryRoute(CsfDomainInterner interner, int partition, long base, long last,
+	private CsfRootDomain.Route tryRoute(CsfDomainInterner interner, CsfRootDomain.Route prior, int partition,
+			long base, long last,
 			int groups, int pages) {
 		long lastOffset = CsfRootDomain.offset(base, last);
 		if (lastOffset < 0) {
@@ -399,7 +403,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 		CsfRootDomain.Route route = null;
 		try {
-			route = buildRoute(interner, partition, base, words, groups, pages, layout.firstPage);
+			route = buildRoute(interner, prior, partition, base, words, groups, pages, layout.firstPage);
 			return route;
 		} finally {
 			if (route == null) {
@@ -408,7 +412,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 	}
 
-	private CsfRootDomain.Route buildRoute(CsfDomainInterner interner, int partition, long base, int words,
+	private CsfRootDomain.Route buildRoute(CsfDomainInterner interner, CsfRootDomain.Route prior, int partition,
+			long base, int words,
 			int groups, int pages, int regularFirstPage) {
 		long[] bits = new long[words];
 		boolean regular = regularFirstPage >= 0;
@@ -435,7 +440,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			rank++;
 		}
-		var membership = new CsfRootDomain(base, bits);
+		var membership = new CsfRootDomain(base, bits, interner, prior == null ? null : prior.domain);
 		var domain = shards == null ? interner.intern(membership, directory, partition) : interner.intern(membership);
 		return regular ? new CsfRootDomain.Route(domain, regularFirstPage)
 				: new CsfRootDomain.Route(domain, starts, heads, ranks);
@@ -1309,7 +1314,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		return minDensity;
 	}
 
-	private static ImmutablePagedQuadCsfIndex publishDirectory(int predicates, CsfShardDirectory candidate,
+	private ImmutablePagedQuadCsfIndex publishDirectory(int predicates, CsfShardDirectory candidate,
 			long[] totals, long bytes, MemoryReservation reservation, RowUpdateSource updates) {
 		if (updates.size() == 0 || !Boolean.parseBoolean(System.getProperty(ROOT_DOMAINS, "true"))) {
 			return new ImmutablePagedQuadCsfIndex(predicates, candidate, totals, bytes, reservation);
@@ -1329,7 +1334,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				if (reader.routeFor(partition) != null || reader.partitionRows(partition) < 128) {
 					continue;
 				}
-				var route = reader.partitionRoute(interner, partition, null, minDensity, mixed);
+				var route = reader.partitionRoute(interner, partition, this, minDensity, mixed);
 				if (route != null) {
 					created.add(route);
 					candidate = candidate.withRoute(candidate.start(partition), route);

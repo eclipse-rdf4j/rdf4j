@@ -420,6 +420,55 @@ class CsfRootDomainTest {
 	}
 
 	@Test
+	void mixedBlocksMatchAbsoluteCoordinatesAndRejectCollidingWords() {
+		var interner = new CsfDomainInterner();
+		long[] bits = new long[256];
+		bits[128] = 1;
+		bits[129] = 32;
+		bits[192] = 3;
+		var original = new CsfRootDomain(0, bits, interner, null);
+		long[] shifted = new long[128];
+		shifted[0] = 2;
+		shifted[1] = 1;
+		shifted[64] = 3;
+		var changed = new CsfRootDomain(4096L << 7, shifted, interner, original);
+		assertThat(changed.blockAt(0).hashCode()).isEqualTo(original.blockAt(2).hashCode());
+		assertThat(changed.blockAt(0)).isNotSameAs(original.blockAt(2));
+		assertThat(changed.blockAt(1)).isSameAs(original.blockAt(3));
+		assertThat(changed.rank(key(4096))).isNegative();
+		assertThat(changed.rank(key(4096) | 4)).isZero();
+		assertThat(changed.rank(key(6144))).isEqualTo(2);
+		assertThat(changed.lowerBound(key(6144) | 4, 4)).isEqualTo(3);
+	}
+
+	@Test
+	void directRankSurvivesDictionaryOverflowAndRejoin() {
+		var interner = new CsfDomainInterner();
+		long[] bits = new long[2048];
+		for (int i = 0; i < bits.length; i++) {
+			bits[i] = i < 16 ? 1L << i : -1L;
+		}
+		bits[15] = -1L;
+		var compact = new CsfRootDomain(2, bits, interner, null);
+		bits[15] = 1L << 15;
+		var irregular = new CsfRootDomain(2, bits, interner, compact);
+		bits[15] = -1L;
+		var restored = new CsfRootDomain(2, bits, interner, irregular);
+		assertThat(restored).isEqualTo(compact);
+		assertThat(irregular.blockAt(0)).isNotSameAs(compact.blockAt(0));
+		assertThat(irregular.blockAt(1)).isSameAs(compact.blockAt(1));
+		for (var domain : List.of(compact, irregular, restored)) {
+			int rank = 0;
+			for (int i = 0; i < bits.length * 64; i++) {
+				int word = i >>> 6;
+				long mask = domain == irregular && word == 15 ? 1L << 15 : bits[word];
+				assertThat(domain.lowerBound(key(i), bits.length * 64L)).isEqualTo(rank);
+				assertThat(domain.rank(key(i))).isEqualTo((mask & (1L << i)) == 0 ? -1 : rank++);
+			}
+		}
+	}
+
+	@Test
 	void equalHashesDoNotProveMembership() {
 		var interner = new CsfDomainInterner();
 		var a = new CsfRootDomain(2, new long[] { 1L, 32L });

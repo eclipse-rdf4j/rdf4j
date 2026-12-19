@@ -15,8 +15,16 @@ import java.util.Arrays;
 
 /** Immutable membership shared across partitions and retained snapshots. A rank has meaning only in this domain. */
 final class CsfRootDomain {
+	// A block starts at an absolute resource coordinate. An insertion changes the prefix at later
+	// blocks, but never their local ranks. Keep small domains flat to avoid another indirection.
+	private static final int BLOCK_WORDS = 64;
 	private final long base;
+	private final int wordCount;
+	// For repetitive domains the low four bits of each rank select a bitmap word.
+	private static final int DICTIONARY_SIZE = 16;
+	private static final int MIN_PACKED_WORDS = 512;
 	private final long[] words;
+	private final Block[] blocks;
 	private final int[] ranks;
 	private final int hash;
 	private int owners;
@@ -25,32 +33,222 @@ final class CsfRootDomain {
 		return (base & 127) == 0;
 	}
 
-	// One charge for the immutable words and rank prefixes, independent of page locators and index lifetimes.
-	static long membershipBytes(int words) {
-		return (96L + 12L * words + 7L) & ~7L;
+	private static long directoryBytes(int count) {
+		return (96L + 12L * count + 7L) & ~7L;
 	}
 
+	static long membershipBytes(int words) {
+		if (words <= BLOCK_WORDS) {
+			return directoryBytes(words);
+		}
+		int full = words / BLOCK_WORDS;
+		int tail = words % BLOCK_WORDS;
+		return directoryBytes(full + (tail == 0 ? 0 : 1)) + full * Block.bytes(BLOCK_WORDS)
+				+ (tail == 0 ? 0 : Block.bytes(tail));
+	}
+
+	// Construction reserves the unshared cost. Return duplicate charges at the level that shares them.
 	private synchronized void acquire() {
 		if (owners++ != 0) {
-			CsfAdaptiveMemory.releaseClaim(membershipBytes(words.length));
+			CsfAdaptiveMemory.releaseClaim(membershipBytes(wordCount));
+		} else if (blocks != null) {
+			long retained = retainedDirectoryBytes();
+			for (var block : blocks) {
+				retained += block.retainedBytes();
+				block.acquire();
+			}
+			CsfAdaptiveMemory.releaseClaim(membershipBytes(wordCount) - retained);
 		}
+	}
+
+	private long retainedDirectoryBytes() {
+		return blocks != null && words != null ? packedBytes(wordCount, blocks.length) : directoryBytes(ranks.length);
+	}
+
+	private static long packedBytes(int words, int blocks) {
+		return (112L + 8L * DICTIONARY_SIZE + 4L * words + 8L * blocks + 7L) & ~7L;
 	}
 
 	private synchronized void release() {
 		if (--owners == 0) {
-			CsfAdaptiveMemory.releaseClaim(membershipBytes(words.length));
+			CsfAdaptiveMemory.releaseClaim(retainedDirectoryBytes());
+			if (blocks != null) {
+				for (var block : blocks) {
+					block.release();
+				}
+			}
 		}
 	}
 
 	CsfRootDomain(long base, long[] words) {
+		this(base, words, null, null);
+	}
+
+	CsfRootDomain(long base, long[] bits, CsfDomainInterner interner, CsfRootDomain previous) {
 		this.base = base;
-		this.words = words;
-		this.hash = 31 * Long.hashCode(base) + Arrays.hashCode(words);
-		ranks = new int[words.length];
+		wordCount = bits.length;
+		hash = 31 * Long.hashCode(base) + Arrays.hashCode(bits);
 		int rank = 0;
-		for (int i = 0; i < words.length; i++) {
-			ranks[i] = rank;
-			rank += Long.bitCount(words[i]);
+		if (wordCount <= BLOCK_WORDS) {
+			words = bits;
+			blocks = null;
+			ranks = new int[wordCount];
+			for (int i = 0; i < wordCount; i++) {
+				ranks[i] = rank;
+				rank += Long.bitCount(words[i]);
+			}
+		} else {
+			blocks = new Block[(wordCount + BLOCK_WORDS - 1) / BLOCK_WORDS];
+			int[] starts = new int[blocks.length];
+			long retained = 0;
+			for (int i = 0; i < blocks.length; i++) {
+				int from = i * BLOCK_WORDS;
+				// Each resource ordinal advances 128 raw IDs. Mixed domains use two bits per ordinal.
+				int wordShift = mixedResources() ? 12 : 13;
+				long first = base + ((long) from << wordShift);
+				int end = Math.min(wordCount, from + BLOCK_WORDS);
+				Block block = previous == null ? null : previous.match(first, wordShift, bits, from, end);
+				if (block == null) {
+					block = new Block(first, Arrays.copyOfRange(bits, from, end));
+					if (interner != null) {
+						block = interner.internBlock(block);
+					}
+				}
+				blocks[i] = block;
+				retained += block.retainedBytes();
+				starts[i] = rank;
+				rank += block.count;
+			}
+			// Materialize a direct per-word rank only when compression pays for the directory.
+			long[] dictionary = wordCount >= MIN_PACKED_WORDS && rank <= (0xffff_ffff >>> 4)
+					&& retained + packedBytes(wordCount, blocks.length) <= membershipBytes(wordCount)
+							? dictionary(bits)
+							: null;
+			words = dictionary;
+			ranks = dictionary == null ? starts : packedRanks(bits, dictionary);
+		}
+	}
+
+	private static long[] dictionary(long[] bits) {
+		long[] values = new long[DICTIONARY_SIZE];
+		int size = 0;
+		for (long word : bits) {
+			int slot = 0;
+			while (slot < size && values[slot] != word) {
+				slot++;
+			}
+			if (slot == size) {
+				if (size == values.length) {
+					return null;
+				}
+				values[size++] = word;
+			}
+		}
+		return values;
+	}
+
+	private static int[] packedRanks(long[] bits, long[] dictionary) {
+		int[] entries = new int[bits.length];
+		int rank = 0;
+		for (int i = 0; i < bits.length; i++) {
+			int slot = 0;
+			while (dictionary[slot] != bits[i]) {
+				slot++;
+			}
+			entries[i] = (rank << 4) | slot;
+			rank += Long.bitCount(bits[i]);
+		}
+		return entries;
+	}
+
+	private Block match(long first, int wordShift, long[] bits, int from, int end) {
+		if (blocks == null) {
+			return null;
+		}
+		long index = ((first - base) >>> wordShift) / BLOCK_WORDS;
+		if (index >= blocks.length) {
+			return null;
+		}
+		Block prior = blocks[(int) index];
+		if (prior.first != first || prior.prefix.length != end - from) {
+			return null;
+		}
+		for (int i = from; i < end; i++) {
+			if (prior.word(i - from) != bits[i]) {
+				return null;
+			}
+		}
+		return prior;
+	}
+
+	Block blockAt(int index) {
+		return blocks[index];
+	}
+
+	static final class Block {
+		private final long first;
+		private final long[] bits;
+		private final short[] prefix;
+		private final int count;
+		private final int hash;
+		private int owners;
+
+		private Block(long first, long[] bits) {
+			this.first = first;
+			// At most 4032 keys precede the last word. The top four bits can encode its selector.
+			prefix = new short[bits.length];
+			long[] values = bits.length > DICTIONARY_SIZE ? dictionary(bits) : null;
+			int size = 0;
+			int rank = 0;
+			for (int i = 0; i < bits.length; i++) {
+				int slot = 0;
+				if (values != null) {
+					while (values[slot] != bits[i]) {
+						slot++;
+					}
+					size = Math.max(size, slot + 1);
+				}
+				prefix[i] = (short) ((slot << 12) | rank);
+				rank += Long.bitCount(bits[i]);
+			}
+			this.bits = values == null ? bits : Arrays.copyOf(values, size);
+			count = rank;
+			hash = 31 * Long.hashCode(first) + Arrays.hashCode(bits);
+		}
+
+		private long word(int local) {
+			return bits[bits.length == prefix.length ? local : (prefix[local] & 0xffff) >>> 12];
+		}
+
+		private long retainedBytes() {
+			return (80L + 8L * bits.length + 2L * prefix.length + 7L) & ~7L;
+		}
+
+		private static long bytes(int words) {
+			return (80L + 10L * words + 7L) & ~7L;
+		}
+
+		private synchronized void acquire() {
+			if (owners++ != 0) {
+				CsfAdaptiveMemory.releaseClaim(retainedBytes());
+			}
+		}
+
+		private synchronized void release() {
+			if (--owners == 0) {
+				CsfAdaptiveMemory.releaseClaim(retainedBytes());
+			}
+		}
+
+		@Override
+		public int hashCode() {
+			return hash;
+		}
+
+		@Override
+		public boolean equals(Object other) {
+			return other instanceof Block block && first == block.first && Arrays.equals(bits, block.bits)
+					&& Arrays.equals(prefix, block.prefix);
 		}
 	}
 
@@ -75,22 +273,44 @@ final class CsfRootDomain {
 		long position = mixedResources()
 				? (ordinal << 1) + (tag > 2 ? 1 : 0) + (tag > 6 ? 1 : 0)
 				: ordinal + (tag > (base & 127) ? 1 : 0);
-		if (position >= words.length * 64L) {
+		if (position >= wordCount * 64L) {
 			return rows;
 		}
 		int word = (int) (position >>> 6);
 		long below = (1L << (position & 63)) - 1;
-		return ranks[word] + Long.bitCount(words[word] & below);
+		if (blocks == null) {
+			return ranks[word] + Long.bitCount(words[word] & below);
+		}
+		if (words != null) {
+			int entry = ranks[word];
+			return (entry >>> 4) + Long.bitCount(words[entry & 15] & below);
+		}
+		int index = word / BLOCK_WORDS;
+		var block = blocks[index];
+		int local = word % BLOCK_WORDS;
+		return ranks[index] + (block.prefix[local] & 4095) + Long.bitCount(block.word(local) & below);
 	}
 
 	int rank(long key) {
 		long offset = offset(base, key);
-		if (offset < 0 || offset >= words.length * 64L) {
+		if (offset < 0 || offset >= wordCount * 64L) {
 			return -1;
 		}
 		int word = (int) (offset >>> 6);
 		long bit = 1L << (offset & 63);
-		return (words[word] & bit) == 0 ? -1 : ranks[word] + Long.bitCount(words[word] & (bit - 1));
+		if (blocks == null) {
+			return (words[word] & bit) == 0 ? -1 : ranks[word] + Long.bitCount(words[word] & (bit - 1));
+		}
+		if (words != null) {
+			int entry = ranks[word];
+			long bits = words[entry & 15];
+			return (bits & bit) == 0 ? -1 : (entry >>> 4) + Long.bitCount(bits & (bit - 1));
+		}
+		int index = word / BLOCK_WORDS;
+		var block = blocks[index];
+		int local = word % BLOCK_WORDS;
+		long bits = block.word(local);
+		return (bits & bit) == 0 ? -1 : ranks[index] + (block.prefix[local] & 4095) + Long.bitCount(bits & (bit - 1));
 	}
 
 	@Override
@@ -100,7 +320,8 @@ final class CsfRootDomain {
 
 	@Override
 	public boolean equals(Object other) {
-		return other instanceof CsfRootDomain domain && base == domain.base && Arrays.equals(words, domain.words);
+		return other instanceof CsfRootDomain domain && base == domain.base && Arrays.equals(words, domain.words)
+				&& Arrays.equals(blocks, domain.blocks);
 	}
 
 	/** Physical page heads can differ even for identical root sets. Rank the page starts within a 64-row group. */
