@@ -1035,9 +1035,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 						: scope.operationAttempt.transactionAdmission != transactionAdmissionLease);
 	}
 
-	/** Map growth of another connection's commit asks for the snapshot an idle transaction keeps for its mutations. */
-	boolean releaseIdleMutationDatasetForGrowth() throws SailException {
-		return tryReleaseIdleMutationDataset();
+	/** Map growth of another connection's commit asks for the snapshots an idle transaction keeps for its mutations. */
+	boolean releaseIdleMutationDatasetsForGrowth() throws SailException {
+		return tryReleaseIdleMutationDatasets();
 	}
 
 	private void releaseTransactionReadView() {

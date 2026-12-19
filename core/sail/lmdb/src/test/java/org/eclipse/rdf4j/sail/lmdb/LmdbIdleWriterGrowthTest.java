@@ -28,15 +28,20 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.InsertData;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailConnectionListener;
+import org.eclipse.rdf4j.sail.UpdateContext;
+import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 /**
@@ -138,6 +143,72 @@ class LmdbIdleWriterGrowthTest {
 			idle.commit();
 		}
 		assertStored(LAST_GROWTH, true);
+		assertStored(SEEDED, false);
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = IsolationLevels.class, names = { "READ_COMMITTED", "SNAPSHOT_READ" })
+	void idleInferredWritesDoNotBlockGrowth(IsolationLevels level) {
+		try (NotifyingSailConnection idle = store.getConnection()) {
+			InferencerConnection inferencer = (InferencerConnection) idle;
+			idle.begin(level);
+			assertTrue(inferencer.addInferredStatement(FIRST, PREDICATE, FIRST));
+
+			commitWithGrowth(level);
+
+			// The buffered inferred statement survives, and the checks against both datasets still work.
+			assertFalse(inferencer.addInferredStatement(SEEDED, PREDICATE, SEEDED),
+					"an explicit statement must not be inferred");
+			assertTrue(inferencer.addInferredStatement(SECOND, PREDICATE, SECOND));
+			idle.commit();
+		}
+		try (NotifyingSailConnection reader = store.getConnection()) {
+			assertTrue(reader.hasStatement(FIRST, PREDICATE, FIRST, true));
+			assertTrue(reader.hasStatement(SECOND, PREDICATE, SECOND, true));
+			assertFalse(reader.hasStatement(FIRST, PREDICATE, FIRST, false), "the statement must stay inferred");
+		}
+	}
+
+	/** The calls of a running INSERT DATA and DELETE DATA, which read no WHERE result while they write. */
+	@ParameterizedTest
+	@CsvSource({ "READ_COMMITTED,false", "READ_COMMITTED,true", "SNAPSHOT_READ,false", "SNAPSHOT_READ,true" })
+	void runningUpdateDoesNotBlockGrowth(IsolationLevels level, boolean listener) {
+		List<Statement> added = new ArrayList<>();
+		List<Statement> removed = new ArrayList<>();
+		try (NotifyingSailConnection updating = store.getConnection()) {
+			if (listener) {
+				updating.addConnectionListener(new SailConnectionListener() {
+					@Override
+					public void statementAdded(Statement statement) {
+						added.add(statement);
+					}
+
+					@Override
+					public void statementRemoved(Statement statement) {
+						removed.add(statement);
+					}
+				});
+			}
+			updating.begin(level);
+			UpdateContext update = new UpdateContext(new InsertData(""), null, EmptyBindingSet.getInstance(), false);
+			updating.startUpdate(update);
+			updating.addStatement(update, FIRST, PREDICATE, FIRST);
+
+			commitWithGrowth(level);
+
+			updating.addStatement(update, SECOND, PREDICATE, SECOND);
+			updating.removeStatement(update, SEEDED, PREDICATE, SEEDED);
+			updating.endUpdate(update);
+			updating.commit();
+		}
+		if (listener) {
+			assertEquals(List.of(VF.createStatement(FIRST, PREDICATE, FIRST),
+					VF.createStatement(SECOND, PREDICATE, SECOND)), added);
+			assertEquals(List.of(VF.createStatement(SEEDED, PREDICATE, SEEDED)), removed);
+		}
+		assertStored(LAST_GROWTH, true);
+		assertStored(FIRST, true);
+		assertStored(SECOND, true);
 		assertStored(SEEDED, false);
 	}
 

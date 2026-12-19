@@ -5681,7 +5681,7 @@ class LmdbSailStore implements SailStore {
 		}
 		return view.writerDependency.owner != owner
 				&& view.writerDependency.owner instanceof LmdbStoreConnection connection
-				&& connection.releaseIdleMutationDatasetForGrowth();
+				&& connection.releaseIdleMutationDatasetsForGrowth();
 	}
 
 	private MapGrowthAttempt awaitNativeGrowthGrant(MapResizeKind kind, WriterTransaction transaction)
