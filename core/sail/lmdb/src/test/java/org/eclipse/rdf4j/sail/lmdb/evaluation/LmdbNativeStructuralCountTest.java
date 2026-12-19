@@ -194,6 +194,45 @@ class LmdbNativeStructuralCountTest {
 	}
 
 	@Test
+	void unionCountsUseEachExactPredicateTotalOnce() {
+		String pair = "{ ?s :p ?x } UNION { ?s :q ?x }";
+		String repeated = pair + " UNION { ?s :p ?x }";
+		check(pair, 10);
+		check(repeated, 14);
+		try (var connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + repeated + "}");
+			query.setForcedLmdbExecutionStrategy("structuralCount(serial)");
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("structuralCountPredicateTotalsActual=2");
+			connection.prepareUpdate("PREFIX : <urn:ex:> INSERT DATA { :new :p 2 }").execute();
+		}
+		check(repeated, 16);
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void unionWithoutPredicateMetadataFallsBackToDegrees() {
+		String key = "rdf4j.lmdb.directAdjacency.scanAggregates.enabled";
+		String prior = System.setProperty(key, "false");
+		try (var connection = repository.getConnection()) {
+			String body = "{ ?s :p ?x } UNION { ?s :q ?x }";
+			check(body, 10);
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + body + "}");
+			query.setForcedLmdbExecutionStrategy("structuralCount(serial)");
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("structuralCountPredicateTotalsActual");
+		} finally {
+			if (prior == null) {
+				System.clearProperty(key);
+			} else {
+				System.setProperty(key, prior);
+			}
+		}
+	}
+
+	@Test
 	void unionJoin() {
 		check("{ ?s :p ?x } UNION { ?s :q ?x } ?s :r ?y", 14);
 	}

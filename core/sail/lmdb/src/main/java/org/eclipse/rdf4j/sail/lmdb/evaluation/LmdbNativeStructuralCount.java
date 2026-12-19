@@ -26,11 +26,13 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Binary;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Expr;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Input;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Leaf;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Op;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.PreparedPredicateCount;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -43,6 +45,63 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		long partitionKeys, double work, LmdbNativeCostVector lexicalWork) {
 	static final String SERIAL = "structuralCount(serial)";
 	static final String PARALLEL = "structuralCount(parallel)";
+
+	// Sum over roots commutes with bag addition. The kernel retains each occurrence even though
+	// the plan interns equal leaves, so a repeated arm only needs one snapshot metadata read.
+	UnionTotals unionTotals(NativeLmdbQuerySource source) {
+		if (!(program instanceof LmdbNativeStructuralKernel scalar) || scalar.distinct()
+				|| !(scalar.expression() instanceof Binary binary) || !additive(binary)) {
+			return null;
+		}
+		var counts = new PreparedPredicateCount[leaves.size()];
+		double lookups = 0;
+		for (int i = 0; i < counts.length; i++) {
+			var leaf = leaves.get(i);
+			if (leaf.diagonal() || leaf.complement() || leaf.graph() != null || leaf.filter() != null) {
+				return null;
+			}
+			var count = source.prepareExactPredicateCount(leaf.predicate());
+			long reads = count == null ? -1 : count.metadataLookups().orElse(-1L);
+			if (reads < 0) {
+				return null;
+			}
+			counts[i] = count;
+			lookups += reads;
+		}
+		return new UnionTotals(scalar, leaves, counts, lookups);
+	}
+
+	private static boolean additive(Expr expression) {
+		return expression instanceof Input || expression instanceof Binary pair && pair.op() == Op.UNION
+				&& additive(pair.left()) && additive(pair.right());
+	}
+
+	record UnionTotals(LmdbNativeStructuralKernel scalar, List<Leaf> leaves, PreparedPredicateCount[] counts,
+			double lookups) {
+		LmdbNativeCostQuote quote() {
+			return new LmdbNativeCostQuote(LmdbNativeCostVector.point(Feature.INDEX_SEEK, lookups),
+					LmdbNativeCostVector.zero(), 1D, true, true);
+		}
+
+		BigInteger execute(RowState row) throws IOException {
+			long[] totals = new long[counts.length];
+			for (int i = 0; i < counts.length; i++) {
+				row.cancellation.check();
+				totals[i] = counts[i].execute().orElse(-1L);
+				if (totals[i] < 0) {
+					return null;
+				}
+			}
+			if (row.runtimePlan != null) {
+				for (var leaf : leaves) {
+					row.runtimePlan.structuralAccess(SERIAL, leaf.predicate(), leaf.bySubject());
+				}
+			}
+			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "structuralCountPredicateTotalsActual",
+					totals.length);
+			return scalar.wide(totals);
+		}
+	}
 
 	// For independent branches the left bag is unchanged outside the right domain, except for EXISTS
 	// which contributes zero there. Only a scalar result can avoid enumerating the unmatched left roots.

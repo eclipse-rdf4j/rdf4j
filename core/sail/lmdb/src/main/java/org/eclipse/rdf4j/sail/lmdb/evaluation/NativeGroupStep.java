@@ -2410,6 +2410,12 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			LmdbNativeAttemptMetrics metrics, LmdbNativeStructuralCount structural, int workers) throws IOException {
 		String tag = workers == 1 ? LmdbNativeStructuralCount.SERIAL : LmdbNativeStructuralCount.PARALLEL;
 		arbiter.offer(tag, () -> {
+			var totals = workers == 1 ? structural.unionTotals(row.source) : null;
+			if (totals != null) {
+				var quote = totals.quote();
+				return estimatedProposal(() -> structuralResult(totals.execute(row), row, metrics, tag),
+						tag, LmdbNativeWork.exact(totals.lookups())).withProducerWork(quote, quote);
+			}
 			var sparse = workers == 1 ? structural.sparsePair(row.source) : null;
 			if (sparse != null) {
 				var quote = sparse.quote();
