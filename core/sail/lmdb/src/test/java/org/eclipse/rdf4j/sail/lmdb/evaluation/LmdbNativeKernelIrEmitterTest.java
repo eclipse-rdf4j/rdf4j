@@ -36,7 +36,9 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongPredicate;
@@ -410,6 +412,64 @@ class LmdbNativeKernelIrEmitterTest {
 	// ------------------------------------------------------------------
 	// Filters
 	// ------------------------------------------------------------------
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void membershipCanBeReclaimedDuringConstruction(boolean separate) throws Exception {
+		int size = 100_000;
+		long[] constants = new Random(101).longs(size).toArray();
+		int[] positions = new int[size];
+		Arrays.setAll(positions, i -> i);
+		long budget = 8L * size + 192;
+		var manager = LmdbQueryMemoryManager.createForTesting(budget, budget);
+		try (var ledger = manager.openQuery();
+				var other = manager.openQuery();
+				var memory = KernelRuntime.AggregateMemory.forLedger(ledger)) {
+			var target = separate ? other : ledger;
+			var task = new FutureTask<LongPredicate>(() -> KernelRuntime.bindMembership(constants, positions, memory));
+			Thread.ofPlatform().start(task);
+			while (manager.usedBytes() == 0 && !task.isDone()) {
+				Thread.onSpinWait();
+			}
+			try (var claim = target.reserve(528, null)) {
+				var predicate = task.get();
+				assertNotNull(claim, "mandatory allocation must win even during index construction");
+				assertEquals(528, manager.usedBytes());
+				assertTrue(predicate.test(constants[0]));
+				assertFalse(predicate.test(0));
+			}
+		}
+		assertEquals(0, manager.usedBytes());
+	}
+
+	@Test
+	void manyResidualListsBindIndependently() throws Exception {
+		var pipeline = new ArrayList<LmdbNativeKernelIr.Node>();
+		pipeline.add(new EnumerateDomain(0, 0));
+		for (int i = 0; i < 12; i++) {
+			int[] indices = new int[1000];
+			for (int j = 0; j < indices.length; j++) {
+				indices[j] = (j + i) % 1000;
+			}
+			pipeline.add(new FilterInConstants(Operand.col(0), indices));
+		}
+		var ir = new Kernel(1, pipeline, emit(0));
+		var execution = KernelCompilationTestSupport.compile(ir);
+		assertNotNull(execution);
+		try {
+			for (int base : new int[] { 0, 2000 }) {
+				long[] constants = new long[1000];
+				Arrays.setAll(constants, i -> base + i);
+				execution.bind(context().constants(constants).domains(new long[] { 999, 2001, 1000 }).build());
+				long[] output = new long[1];
+				assertEquals(1, execution.fill(output, 1));
+				assertEquals(base == 0 ? 999 : 2001, output[0]);
+				assertEquals(0, execution.fill(output, 1));
+			}
+		} finally {
+			execution.close();
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })

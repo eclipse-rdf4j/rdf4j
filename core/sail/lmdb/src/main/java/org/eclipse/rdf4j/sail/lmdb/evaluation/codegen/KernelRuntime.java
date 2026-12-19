@@ -401,6 +401,26 @@ public final class KernelRuntime {
 			return tryReserve(bytes, true);
 		}
 
+		private boolean tryReserveCache(long bytes, LongSupplier discard) {
+			if (closed || completedResult) {
+				return false;
+			}
+			if (ledger == null) {
+				return true;
+			}
+			if (reservation == null) {
+				reservation = ledger.reserveIfAvailable(0L);
+			}
+			if (reservation == null || !reservation.tryGrowCacheIfAvailable(bytes, discard)) {
+				recordRefusal(bytes);
+				return false;
+			}
+			if (observeUsage) {
+				peakBytes = Math.max(peakBytes, reservation.bytes());
+			}
+			return true;
+		}
+
 		private boolean tryReserve(long bytes, boolean onlyAvailable) {
 			if (bytes < 0L) {
 				throw new IllegalArgumentException("allocation size must not be negative");
@@ -931,24 +951,29 @@ public final class KernelRuntime {
 		return (int) capacity;
 	}
 
+	private static final long[] BUILDING_MEMBERSHIP = new long[0];
+
 	/** Bind a private sorted copy for a residual ID guard. Only the index positions belong to the compiled shape. */
 	@InternalUseOnly
 	public static LongPredicate bindMembership(long[] constants, int[] indices, AggregateMemory memory) {
 		long bytes = aggregateArrayBytes(indices.length, Long.BYTES);
-		if (!memory.tryReserveIfAvailable(bytes)) {
+		// Publish the eviction hook with the charge, before allocating or sorting outside the manager lock.
+		var index = new AtomicReference<>(BUILDING_MEMBERSHIP);
+		if (!memory.tryReserveCache(bytes, () -> {
+			index.set(null);
+			return bytes;
+		})) {
 			return value -> containsConstant(value, constants, indices);
 		}
 		long[] sorted = new long[indices.length];
 		for (int i = 0; i < indices.length; i++) {
 			sorted[i] = constants[indices[i]];
 		}
-		Arrays.sort(sorted);
-		// Another worker may reclaim the index. A probe already in progress can finish on its immutable copy.
-		var index = new AtomicReference<>(sorted);
-		memory.evictCacheOnPressure(() -> {
-			index.set(null);
-			return bytes;
-		});
+		if (index.get() != null) {
+			Arrays.sort(sorted);
+			// Eviction during construction must never resurrect an uncharged index.
+			index.compareAndSet(BUILDING_MEMBERSHIP, sorted);
+		}
 		return value -> {
 			long[] current = index.get();
 			return current == null ? containsConstant(value, constants, indices)

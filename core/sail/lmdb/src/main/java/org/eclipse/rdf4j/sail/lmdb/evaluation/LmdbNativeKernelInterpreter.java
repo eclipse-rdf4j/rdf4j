@@ -488,6 +488,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		if (!guards.isEmpty()) {
 			memberships = new LongPredicate[guards.size()];
 			for (int i = 0; i < guards.size(); i++) {
+				KernelRuntime.checkCancelled(cancel);
 				memberships[i] = KernelRuntime.bindMembership(context.constants, guards.get(i).constantIndices,
 						aggregateMemory);
 			}
