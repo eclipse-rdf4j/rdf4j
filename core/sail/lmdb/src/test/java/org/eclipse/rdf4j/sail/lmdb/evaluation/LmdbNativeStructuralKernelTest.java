@@ -32,6 +32,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junitpioneer.jupiter.ClearSystemProperty;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeStructuralKernelTest {
@@ -39,7 +41,54 @@ class LmdbNativeStructuralKernelTest {
 	private static final Input B = new Input(1);
 	private static final Input C = new Input(2);
 
+	private static final String WORDS = "rdf4j.lmdb.directAdjacency.weightedWords";
+
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = WORDS, value = "false")
+	void disabledWordsKeepOverlappingPairsScalar() {
+		checkOverlappingPair(false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@ClearSystemProperty(key = WORDS)
+	void unsetWordsKeepOverlappingPairsScalar() {
+		checkOverlappingPair(false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = WORDS, value = "true")
+	void enabledWordsReduceOverlappingPairs() {
+		checkOverlappingPair(true);
+	}
+
+	private void checkOverlappingPair(boolean enabled) {
+		var program = new LmdbNativeStructuralKernel(new Binary(Op.JOIN, A, B), 2, 0, false);
+		var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.SERIAL);
+		assertThat(compiled).isNotSameAs(program);
+		long[] left = new long[32];
+		long[] right = new long[32];
+		Arrays.fill(left, 2L);
+		Arrays.fill(right, 1, 32, 3L);
+		for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+			try (var a = cursor(left); var b = cursor(right)) {
+				var inputs = new StructuralCountCursor[] { a, b };
+				assertThat(kernel.count(inputs, program::wide)).isEqualTo(BigInteger.valueOf(186));
+				assertThat(a.alignedBatches).isEqualTo(enabled ? 1L : 0L);
+				checkGroups(program, kernel, new long[][] { left, right }, enabled);
+			} finally {
+				kernel.close();
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = WORDS, value = "true")
 	void overlappingDomainsReduceScalarAndGroupedBags() {
 		long[][] degrees = new long[3][195];
 		for (int i = 0; i < degrees[0].length; i++) {
@@ -64,6 +113,7 @@ class LmdbNativeStructuralKernelTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = WORDS, value = "true")
 	void overlappingGroupsResumeAtOverflowWithoutReplayingPriorKeys() {
 		long[] left = new long[1100];
 		long[] right = new long[1100];
