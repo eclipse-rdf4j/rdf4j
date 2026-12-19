@@ -113,13 +113,14 @@ final class LmdbPagedCsfConsolidator {
 			int partitionCount = Math.multiplyExact(Math.toIntExact(predicates.size()),
 					ImmutablePagedQuadCsfIndex.PLANE_COUNT);
 			long metadataBytes = modeledBaseMetadataBytes(predicates, oldContexts, coverage, partitionCount);
-			Charge metadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, metadataBytes);
+			long reservedMetadata = Math.addExact(metadataBytes, state.planeStatistics().squareBytes());
+			Charge metadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, reservedMetadata);
 			if (metadataCharge == null) {
 				if (contextCharge != null) {
 					contextCharge.close();
 				}
 				throw new LmdbAdjacencyMemoryRefusedException(
-						"paged-CSF replacement-base metadata of " + metadataBytes + " bytes refused");
+						"paged-CSF replacement-base metadata of " + reservedMetadata + " bytes refused");
 			}
 
 			ImmutablePagedQuadCsfIndex.RewriteResult rewrite = null;
@@ -179,6 +180,8 @@ final class LmdbPagedCsfConsolidator {
 				}
 
 				sharedDictionaryCharge = oldBase.retainSharedBaseCharge();
+				var statistics = state.planeStatistics().flattened();
+				metadataCharge.adjustTo(Math.addExact(metadataBytes, statistics.squareBytes()));
 				persistentMetadata = metadataCharge.transfer();
 				long statements = Math.addExact(newCsf.totalQuadCount(0), newCsf.totalQuadCount(2));
 				long incidences = 0;
@@ -190,7 +193,7 @@ final class LmdbPagedCsfConsolidator {
 						predicates, contexts, coverage, newCsf, newNodePredicates, sharedDictionaryCharge,
 						new Charge[0],
 						persistentMetadata,
-						statements, incidences, state.planeStatistics().flattened());
+						statements, incidences, statistics);
 				catalog = null;
 				contexts = null;
 				persistentMetadata = null;

@@ -56,7 +56,9 @@ final class LmdbAdjacencyMemoryAccount {
 		/** Bit-packed all-predicate root-domain synopses and their exact quad multiplicities. */
 		DOMAIN_SYNOPSIS,
 		/** Optional directional degree histograms and coordinated key samples. */
-		DEGREE_SYNOPSIS
+		DEGREE_SYNOPSIS,
+		/** Live immutable columns of squared directional degrees, independent of sampling. */
+		EDGE_FANOUT
 	}
 
 	private final long maxBytes;

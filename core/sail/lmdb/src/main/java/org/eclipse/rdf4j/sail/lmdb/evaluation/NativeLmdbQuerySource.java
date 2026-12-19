@@ -3187,9 +3187,11 @@ public interface NativeLmdbQuerySource {
 		UNKNOWN
 	}
 
-	/** Row and distinct counts are exact when present. Sampled quantities retain their own provenance.
-	 * Estimated edge fanout is a cost hint only for an edge sampled from this same predicate and direction.
-	 * It is neither the uniform key mean nor a cardinality bound. */
+	/**
+	 * Row and distinct counts are exact when present. Sampled quantities retain their own provenance. Estimated edge
+	 * fanout is a cost hint only for an edge sampled from this same predicate and direction. It is neither the uniform
+	 * key mean nor a cardinality bound.
+	 */
 	@InternalUseOnly
 	record AccessStatistics(OptionalLong rows, OptionalLong distinctKeys, OptionalDouble conditionalMean,
 			OptionalDouble sampledDistinctKeys, AccessEvidence evidence, OptionalDouble estimatedEdgeFanout) {
