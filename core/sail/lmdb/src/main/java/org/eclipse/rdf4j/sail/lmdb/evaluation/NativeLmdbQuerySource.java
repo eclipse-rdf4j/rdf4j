@@ -2793,6 +2793,36 @@ public interface NativeLmdbQuerySource {
 			return target.size();
 		}
 
+		/**
+		 * Borrow nonempty resource membership words for the unsigned raw ID interval [lower, upper). Null declines
+		 * before consumption. Only for unrestricted quad multiplicities. Keep the owning snapshot open until close.
+		 */
+		@InternalUseOnly
+		default RootWordCursor openRootWordCursor(long lower, long upper, Runnable cancellationPoll) {
+			return null;
+		}
+
+		/** Ordered, absolute membership coordinates with dense ranks local to this predicate and direction. */
+		@InternalUseOnly
+		interface RootWordCursor extends AutoCloseable {
+			boolean advance();
+
+			/** Absolute word index, equal to raw ID shifted right by 12 bits without sign extension. */
+			long wordIndex();
+
+			/** Two bits per resource ordinal, IRI then blank node, starting at ordinal wordIndex() * 32. */
+			long membership();
+
+			/** Partition rank of the lowest set bit in this clipped word. */
+			long firstRank();
+
+			/** Exact quad count at a partition rank belonging to the current word. */
+			long degree(long rank);
+
+			@Override
+			void close();
+		}
+
 		/** True when this view can enumerate its distinct keys through {@link #keyCount()} and {@link #keyAt(long)}. */
 		default boolean supportsKeyEnumeration() {
 			return false;
