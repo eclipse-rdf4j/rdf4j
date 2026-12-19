@@ -331,6 +331,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	final NativeSortLayout sortLayout;
 	final NativeProjectedBindingSet.ProjectionLayout projectionLayout;
 	final NativeProjectedBindingSet.ProjectionLayout sortProjectionLayout;
+	final boolean smallProjection;
 	final long offset;
 	final long limit;
 	final boolean strictCompare;
@@ -405,6 +406,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				layout.positionMasks(sourceSlots));
 		this.sortProjectionLayout = NativeProjectedBindingSet.ProjectionLayout.create(targetNames,
 				this.sortLayout.sourceSlots, layout.positionMasks(sourceSlots));
+		this.smallProjection = NativeProjectedBindingSet.smallProjection(limit, targetNames.length);
 		this.offset = offset;
 		this.limit = limit;
 		this.strictCompare = strictCompare;
@@ -2947,7 +2949,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			NativeProjectedBindingSet.ProjectionLayout activeProjection) {
 		if (values.lazyProjection && values.source != null
 				&& !containsEvaluationScopedId(values.source, slots, activeProjection.sourceSlots)) {
-			return new NativeProjectedBindingSet(values.source, activeProjection, slots);
+			return new NativeProjectedBindingSet(values.source, activeProjection, slots, smallProjection);
 		}
 		long[] projectedIds = new long[activeProjection.names.length];
 		activeProjection.copyIds(slots, projectedIds);

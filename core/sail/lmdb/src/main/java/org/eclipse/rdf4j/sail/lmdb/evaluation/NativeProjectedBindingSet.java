@@ -90,6 +90,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	private Term[] utf8;
 	private transient boolean hasCapturedValue;
 	private transient boolean detachedProjection;
+	private transient boolean smallProjection;
 	/**
 	 * The source a repository pull captured this row from ahead of handing it out, or null; see
 	 * {@link #captureRepositoryBatch}. Such a row is never handed out itself, only its snapshot is.
@@ -105,6 +106,12 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	}
 
 	NativeProjectedBindingSet(NativeLmdbQuerySource source, ProjectionLayout layout, long[] row) {
+		this(source, layout, row, false);
+	}
+
+	NativeProjectedBindingSet(NativeLmdbQuerySource source, ProjectionLayout layout, long[] row,
+			boolean smallProjection) {
+		this.smallProjection = smallProjection;
 		this.source = source;
 		this.names = layout.names;
 		this.positionMasks = layout.positionMasks;
@@ -487,7 +494,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		}
 		DetachedProjection cache = state.detached;
 		if (cache == null || !cache.matches(current, snapshot, scope)) {
-			state.detached = cache = new DetachedProjection(current, snapshot, scope, epoch);
+			state.detached = cache = new DetachedProjection(current, snapshot, scope, epoch, smallProjection);
 		} else if (cache.epoch != epoch) {
 			cache.clear(epoch);
 		}
@@ -558,22 +565,28 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		return true;
 	}
 
+	// Size for at most half occupancy even if every projected term is distinct. Avoid multiplying a long LIMIT.
+	static boolean smallProjection(long limit, int columns) {
+		return limit >= 0 && limit <= DetachedProjection.SMALL_CAPACITY / 2 / Math.max(1, columns);
+	}
+
 	/**
 	 * Result-local, paired dictionary cache. Probe collisions only drop a retained term. The table starts small and
 	 * grows with the number of distinct terms a result turns out to have, so that a term which recurs across a large
 	 * result is looked up once instead of once for every row another term displaced it.
 	 */
 	private static final class DetachedProjection {
+		private static final int SMALL_CAPACITY = 256;
 		private static final int INITIAL_CAPACITY = 1024;
 		private static final int MAX_CAPACITY = 1 << 16;
 		private final NativeLmdbQuerySource source;
 		private final Object snapshot;
 		private final ValueResolutionScope scope;
 		private long epoch;
-		private long[] ids = new long[INITIAL_CAPACITY];
-		private int[] masks = new int[INITIAL_CAPACITY];
-		private Value[] values = new Value[INITIAL_CAPACITY];
-		private int shift = Long.SIZE - Integer.numberOfTrailingZeros(INITIAL_CAPACITY);
+		private long[] ids;
+		private int[] masks;
+		private Value[] values;
+		private int shift;
 		/** Terms stored since the table was created, cleared or last grown. */
 		private int stored;
 		private NativeProjectedBindingSet previous;
@@ -581,11 +594,20 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		private PackedResults packedOwner;
 		private Value[] packedValues;
 
-		DetachedProjection(NativeLmdbQuerySource source, Object snapshot, ValueResolutionScope scope, long epoch) {
+		DetachedProjection(NativeLmdbQuerySource source, Object snapshot, ValueResolutionScope scope, long epoch,
+				boolean small) {
 			this.source = source;
 			this.snapshot = snapshot;
 			this.scope = scope;
 			this.epoch = epoch;
+			allocate(small ? SMALL_CAPACITY : INITIAL_CAPACITY);
+		}
+
+		private void allocate(int capacity) {
+			ids = new long[capacity];
+			masks = new int[capacity];
+			values = new Value[capacity];
+			shift = Long.SIZE - Integer.numberOfTrailingZeros(capacity);
 		}
 
 		boolean matches(NativeLmdbQuerySource source, Object snapshot, ValueResolutionScope scope) {
@@ -638,11 +660,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			long[] oldIds = ids;
 			int[] oldMasks = masks;
 			Value[] oldValues = values;
-			int capacity = oldValues.length << 2;
-			ids = new long[capacity];
-			masks = new int[capacity];
-			values = new Value[capacity];
-			shift = Long.SIZE - Integer.numberOfTrailingZeros(capacity);
+			allocate(oldValues.length << 2);
 			stored = 1;
 			// Reinsert the older lane first so a conflict after growth keeps the same replacement order.
 			for (int i = oldValues.length - 1; i >= 0; i--) {
@@ -664,6 +682,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	public static final class PackedResults implements IntSupplier {
 		private final NativeRowsIteration producer;
 		private final ProjectionLayout layout;
+		private final boolean smallProjection;
 		private int[] columns;
 		/** One ID per target for the whole result, never a copy per emitted row. */
 		private long[] previousIds;
@@ -752,6 +771,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		PackedResults(NativeRowsIteration producer) {
 			this.producer = producer;
 			layout = producer.step.projectionLayout;
+			smallProjection = producer.step.smallProjection;
 		}
 
 		@Override
@@ -877,7 +897,8 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					}
 					DetachedProjection cache = state.detached;
 					if (cache == null || !cache.matches(source, snapshot, scope)) {
-						state.detached = cache = new DetachedProjection(source, snapshot, scope, epoch);
+						state.detached = cache = new DetachedProjection(source, snapshot, scope, epoch,
+								smallProjection);
 					} else if (cache.epoch != epoch) {
 						cache.clear(epoch);
 					}
@@ -1277,7 +1298,8 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				endWriterRun();
 				producer.materialize(first + index);
 				rows[index++] = null;
-				return new NativeProjectedBindingSet(producer.source, layout, producer.row.slots);
+				return new NativeProjectedBindingSet(producer.source, layout, producer.row.slots,
+						smallProjection);
 			}
 		}
 	}
