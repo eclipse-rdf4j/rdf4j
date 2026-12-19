@@ -1023,6 +1023,12 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public OptionalLong exactDegreeSquareSum(StorageRequest request) {
+		return requestUsesBackingIds(request) ? backingAccessMetadata().exactDegreeSquareSum(request)
+				: OptionalLong.empty();
+	}
+
+	@Override
 	public AccessCapabilities capabilities(StorageRequest request) {
 		return requestUsesBackingIds(request) ? backingAccessMetadata().capabilities(request)
 				: AccessCapabilities.UNKNOWN;
