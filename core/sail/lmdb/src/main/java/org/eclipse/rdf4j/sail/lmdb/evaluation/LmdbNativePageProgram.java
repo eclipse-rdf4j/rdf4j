@@ -236,11 +236,13 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (endpointCodec == null) {
 			endpointCodec = row.source.nativeValueCodec();
 		}
-		if (endpointCodec == null) {
-			return 0;
-		}
-		String low = endpointCodec.decode(bounds[0]).label();
-		String high = endpointCodec.decode(bounds[1]).label();
+		return endpointCodec == null ? 0 : endpointProof(endpointCodec, bounds, prefix);
+	}
+
+	// The synopsis extrema use the same UTF-16 ordering as String.compareTo, including surrogate pairs.
+	static int endpointProof(LmdbNativeValueCodec codec, long[] bounds, String prefix) {
+		String low = codec.decode(bounds[0]).label();
+		String high = codec.decode(bounds[1]).label();
 		if (low == null || high == null) {
 			return 0;
 		}

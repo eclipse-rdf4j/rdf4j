@@ -160,6 +160,32 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 		private final NativeLexicalOps.PageReducer reducer;
 		private long scannedPages;
+		private long[] endpoints;
+		private long endpointReads;
+
+		long endpointReads() {
+			return endpointReads;
+		}
+
+		@Override
+		public int iriEndpointProof(NativeLmdbQuerySource.NativeAdjacency view, long ordinal, String prefix) {
+			if (codec == null || codec.storeForSource(scratch.source) == null) {
+				return 0;
+			}
+			if (endpoints == null) {
+				endpoints = new long[2];
+			}
+			if (!view.readIriBounds(ordinal, endpoints)
+					|| ValueIds.termKind(endpoints[0]) != ValueIds.TERM_KIND_IRI
+					|| ValueIds.termKind(endpoints[1]) != ValueIds.TERM_KIND_IRI) {
+				return 0;
+			}
+			NativeExpressionDomain.checkReader(scratch);
+			endpointReads += 2;
+			int proof = LmdbNativePageProgram.endpointProof(codec, endpoints, prefix);
+			NativeExpressionDomain.checkReader(scratch);
+			return proof;
+		}
 
 		long scannedPages() {
 			return scannedPages;
