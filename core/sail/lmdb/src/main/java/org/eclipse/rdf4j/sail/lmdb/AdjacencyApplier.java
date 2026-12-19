@@ -769,11 +769,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 							+ " failed: " + describe(outcome.failure()));
 			return;
 		}
-		ops.retainBase(current.base());
 		int previousCount = generationCount(current);
 		O appended = ops.append(current.overlays(), generation);
 		// a prepared delta with no covered rows yields no generation: the overlays are unchanged
 		int appendedCount = appended == null ? 0 : ops.generationCount(appended);
+		ops.retainBase(current.base());
 		publish(new AdjacencyState<>(nextEpoch(), current.base(), appended, revision, current.gapFromRevision(),
 				current.minSnapshotRevision(), Status.SERVING, current.phase(), current.reason(),
 				this::onStateReleased),
@@ -1159,7 +1159,14 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			afterPublish();
 			return;
 		}
-		O remaining = ops.removePrefix(current.overlays(), plan.prefixCount());
+		O remaining;
+		try {
+			remaining = ops.removePrefix(current.overlays(), plan.prefixCount());
+		} catch (RuntimeException | Error failure) {
+			// The candidate still owns its base until the suffix is ready for publication.
+			ops.releaseBase(fold.base());
+			throw failure;
+		}
 		publish(new AdjacencyState<>(nextEpoch(), fold.base(), remaining, current.appliedRevision(),
 				current.gapFromRevision(), Math.max(current.minSnapshotRevision(), fold.foldedThroughRevision()),
 				Status.SERVING, current.phase(), current.reason(), this::onStateReleased),
