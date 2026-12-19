@@ -6503,6 +6503,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private final boolean includeEdgeCount;
 		private long boundContext = -1L;
 		private Runnable cancellationPoll;
+		// Zero retains the per-work-unit contract of statement and context cursors.
+		private int scalarPollCountdown;
 		private long ordinal;
 		private boolean ready;
 
@@ -6550,6 +6552,14 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		public void setCancellationPoll(Runnable cancellationPoll) {
 			this.cancellationPoll = cancellationPoll;
+			scalarPollCountdown = 0;
+		}
+
+		/** Only for unfiltered ordinal windows with a direct cancellation check, never a work-unit counter. */
+		@InternalUseOnly
+		public void setOrdinalWindowPoll(Runnable cancellationPoll) {
+			this.cancellationPoll = cancellationPoll;
+			scalarPollCountdown = cancellationPoll != null && boundContext < 0 ? 1 : 0;
 		}
 
 		private void pollCancellation() {
@@ -6568,7 +6578,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			while (shardIndex < shardEnd) {
 				CsfShard shard = currentShard;
 				while (localPage < shard.pageCount()) {
-					pollCancellation();
+					if (scalarPollCountdown == 0 || boundContext >= 0) {
+						pollCancellation();
+					} else if (!positioned || localRow == 0 || --scalarPollCountdown == 0) {
+						// Check clipped starts and every page transition, including skipped continuations.
+						scalarPollCountdown = 256;
+						pollCancellation();
+					}
 					if (boundContext >= 0) {
 						if (shard.pageIsContinuation(localPage)) {
 							localPage++;
@@ -6679,6 +6695,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				return copied;
 			}
 			ready = false;
+			if (scalarPollCountdown != 0) {
+				// A bulk read can finish partway through the same page.
+				scalarPollCountdown = 1;
+			}
 			int copied = 0;
 			shards: while (copied < maximum && ordinal < endOrdinal && shardIndex < shardEnd) {
 				CsfShard shard = currentShard;

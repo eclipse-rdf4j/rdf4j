@@ -807,6 +807,32 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void ordinalScalarSkipPollsEveryContinuation() {
+		long hub = id(1, 10);
+		List<List<Row>> fragments = new ArrayList<>();
+		boolean[] continuations = new boolean[10];
+		for (int i = 0; i < 9; i++) {
+			fragments.add(List.of(new Row(hub, new long[] { id(1, i + 1) }, new long[1])));
+			continuations[i] = i != 0;
+		}
+		fragments.add(List.of(new Row(hub + 128, new long[] { id(1, 20) }, new long[1])));
+		try (var index = buildFragments(0, 0, fragments, continuations)) {
+			var cursor = index.keyDomain(0, 0).cursor(0, 2);
+			long before = CompactCsfPageReader.DECODES.sum();
+			var stop = new IllegalStateException("stop on third page");
+			cursor.setOrdinalWindowPoll(() -> {
+				if (CompactCsfPageReader.DECODES.sum() - before >= 2) {
+					throw stop;
+				}
+			});
+			assertThat(cursor.advance()).isTrue();
+			assertThat(cursor.key()).isEqualTo(hub);
+			assertThatThrownBy(cursor::advance).isSameAs(stop);
+			assertThat(CompactCsfPageReader.DECODES.sum() - before).isEqualTo(2);
+		}
+	}
+
+	@Test
 	void clippedHubSkipsLongContinuationChain() {
 		long hub = id(1, 10);
 		List<List<Row>> fragments = new ArrayList<>();

@@ -1084,7 +1084,11 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			throw new IllegalArgumentException(
 					"invalid key-run window: [" + fromOrdinal + ", " + toOrdinal + ") of " + count);
 		}
-		return rootScanCursor(fromOrdinal, toOrdinal, cancellationPoll);
+		RootScanCursor cursor = rootScanCursor(fromOrdinal, toOrdinal, cancellationPoll);
+		if (cancellationPoll != null && baseOnly && !cursor.merged && cursor.baseCursor != null) {
+			cursor.baseCursor.setOrdinalWindowPoll(cancellationPoll);
+		}
+		return cursor;
 	}
 
 	RootScanCursor rootScanCursor() {

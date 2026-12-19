@@ -350,6 +350,83 @@ class LmdbOverlayRootCursorBoundTest {
 	}
 
 	@Test
+	void ordinalPollsAreBoundedOnlyForCleanKeyRuns() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		long[] roots = new long[4096];
+		for (int i = 0; i < roots.length; i++) {
+			roots[i] = uri(1000 + 2 * i);
+		}
+		try (var base = LmdbPagedCsfBaseBuilder.build(new Scanner(roots), LmdbAdjacencyCoverage.full(), account,
+				1L << 20, 1L << 17)) {
+			var state = new LmdbAdjacencyPublishedState(1L, base, null, null, 1L, Long.MAX_VALUE,
+					AdjacencyServingState.ROW_EXACT, 1L, LmdbAdjacencyPlaneStatistics.empty());
+			long ordinal = base.bindPredicate(PREDICATE);
+			int[] polls = { 0 };
+			int[] raw = { 0 };
+			try (var view = LmdbAdjacencyReadView.exact(1L, state, null);
+					var adjacency = new LmdbDirectNativeAdjacency(view, PREDICATE, ordinal, PLANE,
+							new LmdbAdjacencyArenaCatalog[] { base.arenaCatalog() }, base.contextCatalog(),
+							Runnable::run);
+					var cursor = adjacency.openKeyRunCursor(13, 4081, () -> polls[0]++);
+					var statement = adjacency.rootScanCursor(13, 4081, () -> raw[0]++)) {
+				int last = -1;
+				for (int i = 13; i < 4081; i++) {
+					int before = polls[0];
+					assertThat(cursor.nextKey()).isEqualTo(roots[i]);
+					assertThat(cursor.runSize()).isOne();
+					assertThat(statement.nextKey()).isEqualTo(roots[i]);
+					if (polls[0] != before) {
+						last = i;
+					}
+					if (i == 13 || i % 1024 == 0) {
+						assertThat(last).isEqualTo(i);
+					}
+					assertThat(i - last).isLessThan(256);
+				}
+				assertThat(cursor.nextKey()).isEqualTo(-1L);
+				assertThat(raw[0]).isEqualTo(4081 - 13 + 3);
+				assertThat(polls[0]).isBetween(16, 20);
+				var stop = new QueryInterruptedException("ordinal cancellation");
+				int[] attempts = { 0 };
+				try (var bounded = adjacency.openKeyRunCursor(1, 769, () -> {
+					if (++attempts[0] == 2) {
+						throw stop;
+					}
+				})) {
+					assertThat(bounded.nextKey()).isEqualTo(roots[1]);
+					assertThat(attempts[0]).isOne();
+					assertThatThrownBy(() -> {
+						for (int i = 0; i < 256; i++) {
+							bounded.nextKey();
+						}
+					}).isSameAs(stop);
+				}
+				attempts[0] = 0;
+				try (var mixed = adjacency.openKeyRunCursor(1, 769, () -> {
+					if (++attempts[0] == 2) {
+						throw stop;
+					}
+				})) {
+					assertThat(mixed.fillRootCounts(new long[256], 0, new long[256], 0, 256)).isEqualTo(256);
+					assertThatThrownBy(mixed::nextKey).isSameAs(stop);
+				}
+				attempts[0] = 0;
+				try (var counted = adjacency.rootScanCursor(1, 769, () -> {
+					if (++attempts[0] == 64) {
+						throw stop;
+					}
+				})) {
+					for (int i = 1; i < 64; i++) {
+						assertThat(counted.nextKey()).isEqualTo(roots[i]);
+					}
+					assertThatThrownBy(counted::nextKey).isSameAs(stop);
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void clippedHubCountPollsTheOpeningCursorOnly() throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
 		long[] roots = new long[40_000];
