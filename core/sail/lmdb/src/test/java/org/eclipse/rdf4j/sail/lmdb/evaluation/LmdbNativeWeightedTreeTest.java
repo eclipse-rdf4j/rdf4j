@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -322,6 +323,34 @@ class LmdbNativeWeightedTreeTest {
 			}
 			verify(a, never()).neighborAt(anyLong());
 			verify(b, never()).neighborAt(anyLong());
+		}
+	}
+
+	@Test
+	void exhaustedPairSkipsRemainingLeftPayload() {
+		for (boolean missing : new boolean[] { true, false }) {
+			var a = mock(NativeAdjacency.KeyRunCursor.class);
+			var b = mock(NativeAdjacency.KeyRunCursor.class);
+			long[] left = { 11, 11, 13, 13, 13, 13, 13, 13, 13 };
+			try (var edge = pairedRoot(a, left, 3); var pair = pairedRoot(b, new long[] { 11, 11 }, 2)) {
+				if (missing) {
+					when(b.nextKey()).thenReturn(-1L);
+				}
+				assertThat(edge.range(0L, -1L)).isTrue();
+				assertThat(pair.range(0L, -1L)).isTrue();
+				assertThat(edge.advance()).isEqualTo(7L);
+				assertThat(edge.bind(7L)).isEqualTo(left.length);
+				assertThat(pair.bind(7L)).isEqualTo(missing ? 0 : 2);
+				if (!missing) {
+					assertThat(edge.next(pair)).isTrue();
+					assertThat(edge.neighbor()).isEqualTo(11L);
+					assertThat(edge.weight()).isEqualTo(2L);
+					assertThat(pair.weight()).isEqualTo(2L);
+				}
+				assertThat(edge.next(pair)).isFalse();
+				verify(a, never()).neighborAt(anyLong());
+				verify(a, never()).copyFibers(eq(missing ? 0L : 3L), anyInt(), any(), anyInt(), any(), anyInt());
+			}
 		}
 	}
 

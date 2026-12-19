@@ -169,7 +169,7 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	}
 
 	public boolean next(WeightedTreeCursor other) {
-		while (offset < size) {
+		while (offset < size && (other == null || other.offset < other.size)) {
 			neighbor = peek(other != null);
 			weight = take(neighbor, other != null);
 			if (other == null) {
@@ -185,9 +185,6 @@ public final class WeightedTreeCursor implements AutoCloseable {
 				if (order == 0) {
 					return true;
 				}
-			}
-			if (other.offset == other.size) {
-				break;
 			}
 		}
 		return false;
