@@ -68,6 +68,8 @@ public final class StructuralCountCursor implements AutoCloseable {
 	private int observed;
 	private long matched;
 	public long alignedBatches;
+	// Worker-private scratch for a complete logical window. Bit rank selects the compact count lane.
+	long domainWord;
 
 	private final NativeAdjacency adjacency;
 	private AdjacencyPageCursor pages;

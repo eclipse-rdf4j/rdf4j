@@ -74,10 +74,34 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		return starLeaves(expression) == inputs;
 	}
 
-	// A missing key removes the result for these two operators. OPTIONAL must keep unmatched left keys.
-	private boolean intersectPair() {
-		return inputs == 2 && expression instanceof Binary b && (b.op() == Op.JOIN || b.op() == Op.EXISTS)
-				&& b.left() instanceof Input left && b.right() instanceof Input right && left.index() != right.index();
+	// Each side must be a product of independent leaves. Repeated factors and nested alternatives
+	// need the full expression, even if the planner interned them into the same cursor.
+	private record Domains(int required, int weights, boolean exclude) {
+	}
+
+	private Domains domains() {
+		if (driver < 0 || !(expression instanceof Binary binary) || binary.op() == Op.UNION) {
+			return null;
+		}
+		int a = starLeaves(binary.left());
+		int b = starLeaves(binary.right());
+		int left = mandatory(binary.left());
+		int right = mandatory(binary.right());
+		if (a == 0 || b == 0 || a + b != inputs || Integer.bitCount(left | right) != inputs) {
+			return null;
+		}
+		int required = switch (binary.op()) {
+		case JOIN, EXISTS -> left | right;
+		default -> left;
+		};
+		if ((required & (1 << driver)) == 0) {
+			return null;
+		}
+		int weights = switch (binary.op()) {
+		case JOIN, OPTIONAL -> left | right;
+		default -> left;
+		};
+		return new Domains(required, distinct ? 0 : weights, binary.op() == Op.NOT_EXISTS);
 	}
 
 	// On a shared positive prefix every OPTIONAL matches and every EXISTS witness contributes one.
@@ -177,7 +201,7 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		long[] stack = new long[LmdbNativeStructuralPlan.MAX_LEAF_OCCURRENCES];
 		long[] degrees = new long[inputs];
 		boolean simpleStar = star();
-		boolean pair = intersectPair();
+		Domains domains = domains();
 		int aligned = alignedWeights(expression);
 		boolean alternatives = expression instanceof Binary b && b.op() == Op.UNION && length == 3;
 		boolean constrained = expression instanceof Binary b && b.op() == Op.JOIN && length == 5
@@ -202,17 +226,22 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 					if (!driving.refill()) {
 						break;
 					}
-					if (aligned >= 0) {
-						long batch = pair
-								? StructuralCountKernel.innerPair(cursors, driving, distinct ? 0 : aligned, groups)
+					while (domains != null || aligned >= 0) {
+						long batch = domains != null
+								? StructuralCountKernel.reduceDomains(cursors, driving, domains.required,
+										domains.weights,
+										domains.exclude, groups)
 								: StructuralCountKernel.alignedStar(cursors, driving, distinct ? 0 : aligned, groups);
-						if (batch >= 0) {
-							if (total > Long.MAX_VALUE - batch) {
-								high = high.add(BigInteger.valueOf(total));
-								total = 0;
-							}
-							total += batch;
-							continue;
+						if (batch < 0) {
+							break;
+						}
+						if (total > Long.MAX_VALUE - batch) {
+							high = high.add(BigInteger.valueOf(total));
+							total = 0;
+						}
+						total += batch;
+						if (driving.index == driving.limit) {
+							continue keys;
 						}
 					}
 				}
@@ -293,20 +322,27 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		if (driver >= 0) {
 			out.append("StructuralCountCursor root = c").append(driver).append(";\nwhile (root.refill()) {\n");
 			int aligned = alignedWeights(expression);
-			if (aligned >= 0) {
-				out.append("long batch = StructuralCountKernel.")
-						.append(intersectPair() ? "innerPair" : "alignedStar")
-						.append("(inputs, root, ")
-						.append(distinct ? 0 : aligned)
-						.append(", groups);\n")
+			Domains domains = domains();
+			if (domains != null || aligned >= 0) {
+				out.append("while (root.index < root.limit) {\nlong batch = StructuralCountKernel.");
+				if (domains != null) {
+					out.append("reduceDomains(inputs, root, ")
+							.append(domains.required)
+							.append(", ")
+							.append(domains.weights)
+							.append(", ")
+							.append(domains.exclude);
+				} else {
+					out.append("alignedStar(inputs, root, ").append(distinct ? 0 : aligned);
+				}
+				out.append(", groups);\n")
 						.append("""
-								if (batch >= 0L) {
-								  if (total > Long.MAX_VALUE - batch) {
-								    high = high.add(BigInteger.valueOf(total));
-								    total = 0L;
-								  }
-								  total += batch;
-								  if (root.index == root.limit) { continue; }
+								if (batch < 0L) { break; }
+								if (total > Long.MAX_VALUE - batch) {
+								  high = high.add(BigInteger.valueOf(total));
+								  total = 0L;
+								}
+								total += batch;
 								}
 								""");
 			}

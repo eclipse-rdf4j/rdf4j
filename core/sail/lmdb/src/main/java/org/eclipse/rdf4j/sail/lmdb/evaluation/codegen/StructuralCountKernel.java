@@ -70,99 +70,141 @@ public interface StructuralCountKernel extends JaninoKernel {
 		return key;
 	}
 
-	/**
-	 * Both inputs must be mandatory and independent. The interpreter and generated terminal share this entry point.
-	 * Cursor lanes already reflect context, filter and overlay visibility. Only equal prefixes are safe for OPTIONAL.
-	 */
+	/** Entry point retained for generated pair kernels. */
 	static long innerPair(StructuralCountCursor[] inputs, StructuralCountCursor driver, int weights,
 			GroupConsumer groups) {
-		var other = inputs[0] == driver ? inputs[1] : inputs[0];
-		if (!driver.weightedWords || groups != null || driver.limit - driver.index < 8) {
-			return alignedStar(inputs, driver, weights, groups);
+		return reduceDomains(inputs, driver, 3, weights & 3, false, groups);
+	}
+
+	/**
+	 * Intersect the required domains. The remaining domains jointly supply an optional product or an exclusion witness.
+	 * Only weighted inputs contribute degrees, so EXISTS and DISTINCT need no witness payload. All keys and counts are
+	 * already filtered for the visible snapshot.
+	 */
+	static long reduceDomains(StructuralCountCursor[] inputs, StructuralCountCursor driver, int required,
+			int weights, boolean exclude, GroupConsumer groups) {
+		int start = driver.index;
+		long first = driver.keys[start];
+		long end = driver.keys[driver.limit - 1];
+		boolean common = true;
+		int factors = weights;
+		for (int i = 0; i < inputs.length; i++) {
+			var input = inputs[i];
+			if (input != driver) {
+				// Discard only keys strictly below the first possible result, including stale page tails.
+				if (input.index == input.limit || Long.compareUnsigned(input.keys[input.index], first) < 0) {
+					input.degree(first);
+				}
+				if (input.index == input.limit) {
+					if (inputs.length > 3 && (required & (1 << i)) != 0) {
+						// Let the scalar loop terminate the entire range on an exhausted mandatory input.
+						return -1;
+					}
+					common = false;
+					continue;
+				}
+				common &= input.keys[input.index] == first;
+				long last = input.keys[input.limit - 1];
+				if (Long.compareUnsigned(last, end) < 0) {
+					end = last;
+				}
+			}
+			if (input.unit) {
+				factors &= ~(1 << i);
+			}
 		}
-		if (other.index == other.limit && !other.refill()) {
-			return -1;
-		}
-		int size = Math.min(driver.limit - driver.index, other.limit - other.index);
-		if (size < 8 || Arrays.equals(driver.keys, driver.index, driver.index + size,
-				other.keys, other.index, other.index + size)) {
-			return alignedStar(inputs, driver, weights, groups);
+		if (common) {
+			long prefix = alignedStar(inputs, driver, exclude ? 0 : weights, exclude ? null : groups);
+			return exclude && prefix >= 0 ? 0 : prefix;
 		}
 
-		// Weight bits refer to input positions, even when the second input drives the intersection.
-		// EXISTS witnesses establish membership but must never multiply the left bag.
-		int driverBit = inputs[0] == driver ? 1 : 2;
-		boolean weightDriver = (weights & driverBit) != 0 && !driver.unit;
-		boolean weightOther = (weights & (3 ^ driverBit)) != 0 && !other.unit;
-		// Consume only through the smaller inclusive batch end. The next batch may still contribute to this word.
-		long end = driver.keys[driver.limit - 1];
-		long last = other.keys[other.limit - 1];
-		if (Long.compareUnsigned(last, end) < 0) {
-			end = last;
-		}
-		int a = driver.index;
-		int b = other.index;
-		// References use seven low tag bits. For tightly packed raw IDs use every bit of the key instead.
-		int shift = Long.compareUnsigned(driver.keys[a + 7] - driver.keys[a], 64) < 0 ? 0 : 7;
-		if (Long.compareUnsigned(driver.keys[a + 7] - driver.keys[a], 64L << shift) >= 0
-				|| Long.compareUnsigned(other.keys[b + 7] - other.keys[b], 64L << shift) >= 0) {
+		// Sparse ranges retain the monotone seek path. Tagged references share seven low bits.
+		int sample = driver.weightedWords ? 8 : 16;
+		if (driver.limit - start < sample) {
 			return -1;
 		}
+		long span = driver.keys[start + sample - 1] - first;
+		int shift = Long.compareUnsigned(span, 64) < 0 ? 0 : 7;
+		if (Long.compareUnsigned(span, 64L << shift) >= 0) {
+			return -1;
+		}
+
 		long tagMask = (1L << shift) - 1;
 		long total = 0;
-		while (a < driver.limit && b < other.limit) {
-			long first = Long.compareUnsigned(driver.keys[a], other.keys[b]) <= 0 ? driver.keys[a] : other.keys[b];
+		// Never pass the smallest inclusive batch end. Another page may still contribute to this word.
+		words: while (driver.index < driver.limit) {
+			first = driver.keys[driver.index];
 			if (Long.compareUnsigned(first, end) > 0) {
 				break;
 			}
-			long base = first & (-64L << shift);
-			long through = base | ((64L << shift) - 1);
+			long through = first | ((64L << shift) - 1);
 			if (Long.compareUnsigned(through, end) > 0) {
 				through = end;
 			}
-			long m = membership(driver, a, through, shift, tagMask, first);
-			long n = membership(other, b, through, shift, tagMask, first);
-			// An occupied word returning zero signals mixed tags. Replay the untouched batch instead.
-			if (m == 0 && Long.compareUnsigned(driver.keys[a], through) <= 0
-					|| n == 0 && Long.compareUnsigned(other.keys[b], through) <= 0) {
-				return -1;
-			}
-			long selected = m & n;
-			try {
-				if (!weightDriver && !weightOther) {
-					total = Math.addExact(total, Long.bitCount(selected));
-				} else if (weightDriver != weightOther) {
-					long lanes = Long.compress(selected, weightDriver ? m : n);
-					long[] counts = weightDriver ? driver.counts : other.counts;
-					int start = weightDriver ? a : b;
-					while (lanes != 0) {
-						total = Math.addExact(total, counts[start + Long.numberOfTrailingZeros(lanes)]);
-						lanes &= lanes - 1;
-					}
-				} else if (selected != 0) {
-					long left = Long.compress(selected, m);
-					long right = Long.compress(selected, n);
-					while (left != 0) {
-						long x = driver.counts[a + Long.numberOfTrailingZeros(left)];
-						long y = other.counts[b + Long.numberOfTrailingZeros(right)];
-						total = Math.addExact(total, Math.multiplyExact(x, y));
-						left &= left - 1;
-						right &= right - 1;
-					}
+			long matched = -1L;
+			long witnesses = -1L;
+			for (int i = 0; i < inputs.length; i++) {
+				var input = inputs[i];
+				// A gap in the driver can skip complete words of another domain.
+				while (input.index < input.limit && Long.compareUnsigned(input.keys[input.index], first) < 0) {
+					input.index++;
 				}
-			} catch (ArithmeticException overflow) {
-				return -1;
+				long mask = membership(input, input.index, through, shift, tagMask, first);
+				if (mask == 0 && input.index < input.limit
+						&& Long.compareUnsigned(input.keys[input.index], through) <= 0) {
+					// Mixed tags. Leave this word for the exact scalar path.
+					break words;
+				}
+				input.domainWord = mask;
+				if ((required & (1 << i)) != 0) {
+					matched &= mask;
+				} else {
+					witnesses &= mask;
+				}
 			}
-			a += Long.bitCount(m);
-			b += Long.bitCount(n);
+			long selected = exclude ? matched & ~witnesses : matched;
+			if (groups == null && factors == 0 && total <= Long.MAX_VALUE - 64) {
+				total += Long.bitCount(selected);
+			} else {
+				while (selected != 0) {
+					long bit = Long.lowestOneBit(selected);
+					int lanes = (witnesses & bit) == 0 ? factors & required : factors;
+					long value = 1;
+					try {
+						while (lanes != 0) {
+							var input = inputs[Integer.numberOfTrailingZeros(lanes)];
+							int rank = Long.bitCount(input.domainWord & (bit - 1));
+							value = Math.multiplyExact(value, input.counts[input.index + rank]);
+							lanes &= lanes - 1;
+						}
+						if (groups == null) {
+							total = Math.addExact(total, value);
+						}
+					} catch (ArithmeticException overflow) {
+						// Replay from the overflowing key only. Earlier groups may already be visible.
+						advance(inputs, bit - 1);
+						break words;
+					}
+					if (groups != null) {
+						int rank = Long.bitCount(driver.domainWord & (bit - 1));
+						groups.accept(driver.keys[driver.index + rank], value, null);
+					}
+					selected &= selected - 1;
+				}
+			}
+			advance(inputs, -1L);
 		}
-		if (a == driver.index) {
+		if (driver.index == start) {
 			return -1;
 		}
-		driver.index = a;
-		other.index = b;
 		driver.alignedBatches++;
 		return total;
+	}
+
+	private static void advance(StructuralCountCursor[] inputs, long consumed) {
+		for (var input : inputs) {
+			input.index += Long.bitCount(input.domainWord & consumed);
+		}
 	}
 
 	private static long membership(StructuralCountCursor cursor, int index, long end, int shift,
