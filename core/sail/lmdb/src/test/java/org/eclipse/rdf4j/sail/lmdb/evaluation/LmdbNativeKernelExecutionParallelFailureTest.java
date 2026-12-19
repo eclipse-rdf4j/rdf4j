@@ -1672,7 +1672,10 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 	}
 
 	private void setProperty(String name, String value) {
-		previousProperties.putIfAbsent(name, System.getProperty(name));
+		// A saved null means the property was absent before the first assignment.
+		if (!previousProperties.containsKey(name)) {
+			previousProperties.put(name, System.getProperty(name));
+		}
 		System.setProperty(name, value);
 	}
 

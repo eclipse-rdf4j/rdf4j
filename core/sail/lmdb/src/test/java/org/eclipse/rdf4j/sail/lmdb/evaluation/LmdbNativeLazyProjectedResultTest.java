@@ -1571,6 +1571,7 @@ public class LmdbNativeLazyProjectedResultTest {
 		private final NativeProjectedBindingSet.CaptureScratch scratch = new NativeProjectedBindingSet.CaptureScratch();
 		private WriterBindingSet view;
 		private int pending;
+		private int expectedAhead = -1;
 		private NativeProjectedBindingSet.PackedResults.Dictionary dictionary;
 
 		PackedWriterResult(NativeRowsIteration producer) {
@@ -1605,7 +1606,7 @@ public class LmdbNativeLazyProjectedResultTest {
 			int ahead = Math.min(31, packed.getAsInt());
 			if (ahead > 0) {
 				pending = packed.captureAhead(ahead, null, scratch);
-				assertThat(pending).isEqualTo(ahead);
+				assertThat(pending).isEqualTo(expectedAhead < 0 ? ahead : expectedAhead);
 			}
 			return head;
 		}
@@ -1654,6 +1655,61 @@ public class LmdbNativeLazyProjectedResultTest {
 						.isEqualTo(distinct ? 3L : 0L);
 			}
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void detachedTailStopsBeforeAPartiallyResolvedRow(boolean fail) {
+		var source = new DetachedStubSource();
+		// The packed page stores leaf before s. The fifth tail row resolves s before leaf declines or fails.
+		long[] rows = { 130, 258, 130, 258, 130, 258, 130, 258, -1, 258, 514, 386, 642, 770 };
+		var result = new PackedWriterResult(packedProducer(source, rows));
+		var writer = new SPARQLResultsJSONWriter(new ByteArrayOutputStream());
+		writer.startQueryResult(result.getBindingNames());
+		var failure = new IllegalStateException("failed detached lookup");
+		var reads = new ArrayList<Long>();
+		result.dictionary = (owner, page, start, length) -> page.captureTerms(start, length, id -> {
+			reads.add(id);
+			if (id == 514L) {
+				if (fail) {
+					throw failure;
+				}
+				return null;
+			}
+			return new Utf8BindingSet.Term(Value.Type.Literal, ("term " + id).getBytes(StandardCharsets.UTF_8));
+		});
+		try (var cursor = WriterBindingSet.forWriter(result, writer, result)) {
+			assertThat(cursor.hasNext()).isTrue();
+			var packed = result.packed;
+			result.expectedAhead = 4;
+			result.view.enableBatch((batch, maximum) -> result.pending -= packed.drain(result.view, batch, maximum));
+			assertThat(cursor.next()).isSameAs(result.view);
+			assertThat(reads).containsExactly(258L, 130L, 258L, 130L, 386L, 514L);
+			var tail = new WriterBindingSet.Batch();
+			assertThat(WriterBindingSet.pullBatch(cursor, tail, 2)).isEqualTo(2);
+			assertThat(tail.term(0, 0).toValue().stringValue()).isEqualTo("term 258");
+			assertThat(tail.term(0, 1).toValue().stringValue()).isEqualTo("term 130");
+			assertThat(tail.term(1, 0)).isSameAs(tail.term(0, 0));
+			assertThat(tail.term(1, 1)).isSameAs(tail.term(0, 1));
+			var repeated = ((Utf8BindingSet) cursor.next()).utf8Terms();
+			assertThat(repeated[0]).isSameAs(tail.term(0, 0));
+			assertThat(repeated[1]).isSameAs(tail.term(0, 1));
+			assertThat(WriterBindingSet.pullBatch(cursor, tail, 4)).isOne();
+			assertThat(tail.bindingCount(0)).isOne();
+			assertThat(tail.term(0, 0)).isSameAs(repeated[0]);
+			assertThat(tail.term(0, 1)).isNull();
+			assertThat(packed.getAsInt()).isEqualTo(2);
+			assertThat(packed.deferredFailure()).isSameAs(fail ? failure : null);
+			if (!fail) {
+				assertThat(cursor.hasNext()).isTrue();
+				var resumed = packed.prepareCurrent(null, result.scratch);
+				assertThat(result.producer.next()).isSameAs(resumed);
+				assertThat(resumed.getValue("s").stringValue()).isEqualTo("term 386");
+				assertThat(resumed.getValue("leaf").stringValue()).isEqualTo("term 514");
+				assertThat(packed.getAsInt()).isOne();
+			}
+		}
+		writer.endQueryResult();
 	}
 
 	@Test

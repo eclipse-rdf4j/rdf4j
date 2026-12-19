@@ -41,12 +41,14 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordedEvent;
 import jdk.jfr.consumer.RecordingFile;
 
+@RestoreSystemProperties
 class LmdbNativeAdjacencyTopKTest {
 	private static final String MEMORY_USAGE = "org.eclipse.rdf4j.lmdb.NativeAggregateMemoryUsage";
 	private static final String Q49_PREFIX = "PREFIX dblp: <https://dblp.org/rdf/schema#> ";
