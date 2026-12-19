@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateDomain
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterCompareId;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftGroup;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
@@ -37,6 +38,68 @@ class LmdbNativeRunCountTest {
 	private static final EnumerateDomain ROOT = new EnumerateDomain(0, 0);
 	private static final Probe FIRST = new Probe(0, Operand.col(0), 1);
 	private static final Probe SECOND = new Probe(1, Operand.col(1), 2);
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void rebindingTheSameViewInvalidatesTerminalDegrees(boolean compiled) throws Exception {
+		var shape = count(List.of(ROOT, FIRST, new LeftGroup(List.of(SECOND, new Probe(2, Operand.col(2), 3)))));
+		var kernel = compiled ? KernelCompilationTestSupport.compile(shape)
+				: LmdbNativeKernelInterpreter.forAggregate(shape);
+		var roots = new Runs(new long[] { 1 }, new long[] { 2 }, new long[] { 3 });
+		var types = new Runs(new long[] { 1, 2 }, new long[] { 1, 2 }, new long[0]);
+		long[][] values = { { 4, 5, 6 }, {} };
+		var classes = new Runs(values);
+		try {
+			for (int degree : new int[] { 0, 2 }) {
+				values[1] = new long[degree];
+				kernel.bind(context(roots, types, classes));
+				long[] result = new long[1];
+				assertThat(kernel.fill(result, 1)).isOne();
+				assertThat(result).containsExactly(7 + 2L * degree);
+				assertThat(kernel.fill(result, 1)).isZero();
+			}
+			assertThat(classes.finds).isEqualTo(4);
+		} finally {
+			kernel.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void optionalDegreeReusePreservesThePositionOfTheNullExtension(boolean compiled) throws Exception {
+		var publications = new Runs(new long[] { 1, 1 }, new long[] { 2 }, new long[] { 3 });
+		var types = new Runs(new long[] { 1, 1, 2 }, new long[0], new long[] { 2, 2 });
+		var classes = new Runs(new long[] { 4, 5, 6 }, new long[0]);
+		var terminal = new Probe(2, Operand.col(2), 3);
+		check(compiled, List.of(ROOT, FIRST, SECOND, new LeftProbe(2, Operand.col(2), 3)), 16,
+				publications, types, classes);
+		var group = new LeftGroup(List.of(SECOND, terminal));
+		var pipeline = List.<Node>of(ROOT, FIRST, group);
+		var program = count(pipeline);
+		assertThat(program.joinedCount).isNotNull();
+		var degrees = new Runs(new long[] { 4, 5, 6 }, new long[0]);
+		assertThat(KernelExpansionContractTest.execute(program, context(publications, types, degrees), compiled, 1))
+				.containsExactly("[14]");
+		assertThat(degrees.reads).isZero();
+		assertThat(degrees.finds).isEqualTo(2);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void alternatingTerminalProbesReuseCoveredZeroOnlyWithinOneExecution(boolean compiled) throws Exception {
+		var roots = new Runs(new long[] { 1 }, new long[] { 2 }, new long[] { 3 });
+		var types = new Runs(new long[] { 1, 2 }, new long[] { 1, 2 }, new long[0]);
+		var pipeline = List.<Node>of(ROOT, FIRST, new LeftGroup(List.of(SECOND, new Probe(2, Operand.col(2), 3))));
+		var program = count(pipeline);
+		assertThat(program.joinedCount).isNotNull();
+		for (int degree : new int[] { 0, 2 }) {
+			var classes = new Runs(new long[] { 4, 5, 6 }, new long[degree]);
+			assertThat(KernelExpansionContractTest.execute(program, context(roots, types, classes), compiled, 1))
+					.containsExactly("[" + (7 + 2 * degree) + "]");
+			assertThat(classes.reads).isZero();
+			assertThat(classes.finds).isEqualTo(2);
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })

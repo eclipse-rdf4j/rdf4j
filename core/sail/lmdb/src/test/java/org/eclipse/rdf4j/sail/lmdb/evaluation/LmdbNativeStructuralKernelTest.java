@@ -288,7 +288,15 @@ class LmdbNativeStructuralKernelTest {
 			var entries = new StructuralCountCursor.CountEntries();
 			a.countEntries = entries;
 			long expected = 0;
+			int inRange = 0;
 			for (int i = 0; i < rows; i++) {
+				// A clipped fallback reads the degrees of both inputs, including unmatched keys.
+				if (2L * i + 1 >= lower) {
+					inRange++;
+				}
+				if (2L * i + (mismatch && i == 32 ? 2 : 1) >= lower) {
+					inRange++;
+				}
 				if (2L * i + 1 >= lower && !(mismatch && i == 32)) {
 					long degree = 1L + i % 4;
 					expected += degree * degree;
@@ -296,7 +304,7 @@ class LmdbNativeStructuralKernelTest {
 			}
 			assertThat(kernel.count(new StructuralCountCursor[] { a, b }, program::wide)).isEqualTo(expected);
 			assertThat(entries.degreePlaneRows).isEqualTo(eligible ? rows : 0);
-			assertThat(decoded).hasValue(eligible ? 0 : 2 * rows);
+			assertThat(decoded).hasValue(eligible ? 0 : inRange);
 		}
 	}
 
