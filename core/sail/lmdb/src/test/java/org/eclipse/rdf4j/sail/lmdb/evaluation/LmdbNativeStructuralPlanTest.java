@@ -18,6 +18,7 @@ import static org.mockito.Mockito.when;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -29,6 +30,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Binary;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Input;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Leaf;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Op;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -82,6 +86,29 @@ class LmdbNativeStructuralPlanTest {
 				.isNull();
 		assertThat(plan(SlotPlan.join(left, edge(2, 10, 3)), STAR)).isNull();
 		assertThat(plan(SlotPlan.join(left, edge(0, 10, 1)), STAR)).isNull();
+	}
+
+	@Test
+	void squareMetadataOnlyDelegatesBackingIdsWithoutRounding() {
+		var catalog = new PlanValueCatalog.Builder();
+		long synthetic = catalog.internConstant(SimpleValueFactory.getInstance().createIRI("urn:missing"));
+		var stored = new StorageRequest(-1, 9, -1, -1, true, GraphScope.QUADS, null, null);
+		long exact = 10_000_000_000_000_001L;
+		when(source.accessMetadata()).thenReturn(new AccessMetadata() {
+			@Override
+			public OptionalLong exactDegreeSquareSum(StorageRequest request) {
+				assertThat(request).isEqualTo(stored);
+				return OptionalLong.of(exact);
+			}
+		});
+		var metadata = new SyntheticValueSource(source, catalog.build()).accessMetadata();
+		assertThat(metadata.exactDegreeSquareSum(stored)).hasValue(exact);
+		for (int field = 0; field < 4; field++) {
+			long[] ids = { -1, 9, -1, -1 };
+			ids[field] = synthetic;
+			var request = new StorageRequest(ids[0], ids[1], ids[2], ids[3], true, GraphScope.QUADS, null, null);
+			assertThat(metadata.exactDegreeSquareSum(request)).isEmpty();
+		}
 	}
 
 	@Test
