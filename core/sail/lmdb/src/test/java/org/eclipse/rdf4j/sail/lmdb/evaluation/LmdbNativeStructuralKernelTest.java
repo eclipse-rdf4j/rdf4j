@@ -47,6 +47,130 @@ class LmdbNativeStructuralKernelTest {
 	private static final String WORDS = "rdf4j.lmdb.directAdjacency.weightedWords";
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void clippedRootWordsUseOnlySurvivingRanks() {
+		for (boolean union : new boolean[] { false, true }) {
+			var expr = new Binary(Op.JOIN, new Binary(union ? Op.UNION : Op.JOIN, A, B), C);
+			var program = new LmdbNativeStructuralKernel(expr, 3, 2, false);
+			var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+			assertThat(compiled).isNotSameAs(program);
+			for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+				try {
+					for (int cut : new int[] { 63, 64, 65, 192 }) {
+						checkWords(kernel, program, union, 0, cut);
+						checkWords(kernel, program, union, cut, 192);
+					}
+				} finally {
+					kernel.close();
+				}
+			}
+		}
+	}
+
+	private static long weight(int lane, int input) {
+		if (input == 0 && lane >= 128 || input == 1 && lane < 64 || lane % (7 + input) == 0) {
+			return 0;
+		}
+		return lane == 66 ? Long.MAX_VALUE : 1 + (lane + input) % 5;
+	}
+
+	private static void checkWords(StructuralCountKernel kernel, LmdbNativeStructuralKernel program, boolean union,
+			int from, int to) {
+		BigInteger expected = BigInteger.ZERO;
+		int matches = 0;
+		for (int lane = from; lane < to; lane++) {
+			var a = BigInteger.valueOf(weight(lane, 0));
+			var b = BigInteger.valueOf(weight(lane, 1));
+			var product = (union ? a.add(b) : a.multiply(b)).multiply(BigInteger.valueOf(weight(lane, 2)));
+			expected = expected.add(product);
+			matches += product.signum();
+		}
+		try (var a = words(0, from, to); var b = words(1, from, to); var c = words(2, from, to)) {
+			a.countEntries = new StructuralCountCursor.CountEntries();
+			assertThat(kernel.count(new StructuralCountCursor[] { a, b, c }, program::wide)).isEqualTo(expected);
+			assertThat(a.countEntries.interpreted + a.countEntries.generated).isOne();
+			assertThat(a.countEntries.rootWordRows).isEqualTo(matches);
+		}
+	}
+
+	private static long raw(int lane) {
+		return ((long) (lane / 2) << 7) | (lane % 2 == 0 ? 2 : 6);
+	}
+
+	private static StructuralCountCursor words(int input, int from, int to) {
+		var adjacency = mock(NativeAdjacency.class);
+		var pages = mock(AdjacencyPageCursor.class);
+		when(adjacency.openPageCursor()).thenReturn(pages);
+		when(pages.advance()).thenThrow(new AssertionError("unexpected root ID expansion"));
+		when(adjacency.openRootWordCursor(raw(from), raw(to), null)).thenReturn(new NativeAdjacency.RootWordCursor() {
+			final long[] degrees = new long[192];
+			int next;
+			int rank;
+			long bits;
+			int word;
+			{
+				for (int lane = 0; lane < 192; lane++) {
+					if (weight(lane, input) != 0) {
+						degrees[rank++] = weight(lane, input);
+					}
+				}
+				rank = 0;
+				while (next < from) {
+					if (weight(next++, input) != 0) {
+						rank++;
+					}
+				}
+			}
+
+			@Override
+			public boolean advance() {
+				rank += Long.bitCount(bits);
+				while (next < to) {
+					word = next / 64;
+					bits = 0;
+					while (next < to && next / 64 == word) {
+						if (weight(next, input) != 0) {
+							bits |= 1L << next;
+						}
+						next++;
+					}
+					if (bits != 0) {
+						return true;
+					}
+				}
+				return false;
+			}
+
+			@Override
+			public long wordIndex() {
+				return word;
+			}
+
+			@Override
+			public long membership() {
+				return bits;
+			}
+
+			@Override
+			public long firstRank() {
+				return rank;
+			}
+
+			@Override
+			public long degree(long ordinal) {
+				assertThat(ordinal).isBetween((long) rank, rank + Long.bitCount(bits) - 1L);
+				return degrees[(int) ordinal];
+			}
+
+			@Override
+			public void close() {
+			}
+		});
+		return StructuralCountCursor.open(adjacency, raw(from), raw(to), false, null);
+	}
+
+	@Test
 	@SetSystemProperty(key = WORDS, value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")

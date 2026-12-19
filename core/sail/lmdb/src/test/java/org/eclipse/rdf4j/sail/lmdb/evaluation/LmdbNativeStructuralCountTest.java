@@ -558,6 +558,128 @@ class LmdbNativeStructuralCountTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.rootDomains", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.rangePartition.factor", value = "4")
+	void starCountsBeforeRootExpansion() {
+		starCounts(true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.rootDomains", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
+	void disabledRootDomainsKeepPageCounts() {
+		starCounts(false);
+	}
+
+	private void starCounts(boolean domains) {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var a = vf.createIRI("urn:ex:ordinal");
+			var b = vf.createIRI("urn:ex:kind");
+			var c = vf.createIRI("urn:ex:name");
+			var g1 = vf.createIRI("urn:ex:g1");
+			var g2 = vf.createIRI("urn:ex:g2");
+			var x = vf.createIRI("urn:ex:x");
+			var n = vf.createIRI("urn:ex:n");
+			connection.begin();
+			for (int i = 0; i < 257; i++) {
+				var root = vf.createIRI("urn:ex:star" + i);
+				connection.add(root, a, x, g1);
+				connection.add(root, a, vf.createIRI("urn:ex:y"), g1);
+				connection.add(root, b, x, g1);
+				connection.add(root, b, x, g2);
+				connection.add(root, b, vf.createIRI("urn:ex:z"), g2);
+				connection.add(root, c, n, g1);
+				connection.add(root, c, n, g2);
+				connection.add(root, c, vf.createIRI("urn:ex:m"), g2);
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+			String star = "?s :ordinal ?x ; :kind ?y ; :name ?z";
+			assertThat(count(star, "nestedLoop")).isEqualTo(257 * 18);
+			if (!domains) {
+				checkStar(connection, star, "Interpreted", 257 * 18, 0);
+				return;
+			}
+			for (boolean compiled : new boolean[] { false, true }) {
+				System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(compiled));
+				String backend = compiled ? "Generated" : "Interpreted";
+				checkStar(connection, star, backend, 257 * 18, 257);
+				String union = "{ ?s :ordinal ?x } UNION { ?s :kind ?x } ?s :name ?z";
+				checkStar(connection, union, backend, 257 * 15, 257);
+				checkStarRoute(connection, star, backend, 257 * 18, 257, LmdbNativeStructuralCount.PARALLEL);
+				checkStarRoute(connection, union, backend, 257 * 15, 257, LmdbNativeStructuralCount.PARALLEL);
+				checkStar(connection, "GRAPH :g2 { " + star + " }", backend, 0, 0);
+				checkFallback(connection, "GRAPH :g2 { " + union + " }", 257 * 4);
+				assertThat(count("GRAPH ?g { " + star + " }", LmdbNativeStructuralCount.SERIAL)).isEqualTo(257 * 2);
+				checkFallback(connection, "GRAPH ?g { " + union + " }", 257 * 7);
+				assertThat(count(union.replace(":kind", ":ordinal"), LmdbNativeStructuralCount.SERIAL))
+						.isEqualTo(257 * 12);
+				checkFallback(connection, union.replace("?z", "?x"), 0);
+			}
+			var store = (LmdbStore) repository.getSail();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			try {
+				connection.remove(vf.createIRI("urn:ex:star64"), b, x, g2);
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
+				for (boolean compiled : new boolean[] { false, true }) {
+					System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(compiled));
+					String backend = compiled ? "Generated" : "Interpreted";
+					checkStar(connection, star, backend, 257 * 18 - 6, 0);
+					checkStar(connection, "{ ?s :ordinal ?x } UNION { ?s :kind ?x } ?s :name ?z",
+							backend, 257 * 15 - 3, 0);
+				}
+			} finally {
+				AdjacencyEngagementTestAccess.eagerFolding(store, true);
+			}
+		}
+	}
+
+	private static void checkFallback(SailRepositoryConnection connection, String body, int expected) {
+		var query = connection.prepareTupleQuery("PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + body + "}");
+		try (var rows = query.evaluate()) {
+			assertThat(((Literal) rows.next().getValue("c")).longValue()).isEqualTo(expected);
+			assertThat(rows.hasNext()).isFalse();
+		}
+		assertThat(query.explain(Explanation.Level.Telemetry).toString())
+				.doesNotContainPattern("structuralCountRootWordRowsActual=[1-9]");
+	}
+
+	private static void checkStar(SailRepositoryConnection connection, String body, String backend,
+			int expected, int wordRows) {
+		checkStarRoute(connection, body, backend, expected, wordRows, LmdbNativeStructuralCount.SERIAL);
+	}
+
+	private static void checkStarRoute(SailRepositoryConnection connection, String body, String backend,
+			int expected, int wordRows, String route) {
+		var query = (SailTupleQuery) connection.prepareTupleQuery(
+				"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + body + "}");
+		query.setForcedLmdbExecutionStrategy(route);
+		try (var rows = query.evaluate()) {
+			assertThat(((Literal) rows.next().getValue("c")).longValue()).isEqualTo(expected);
+			assertThat(rows.hasNext()).isFalse();
+		}
+		String plan = query.explain(Explanation.Level.Telemetry).toString();
+		assertThat(plan).contains("strategy: " + route)
+				.containsPattern("structuralCount" + backend + "EntriesActual=[1-9]")
+				.containsPattern("structuralCountRootWordRowsActual=" + wordRows + "\\b");
+		if (LmdbNativeStructuralCount.PARALLEL.equals(route)) {
+			assertThat(plan).containsPattern("structuralCount" + backend + "WorkersActual=2");
+		}
+		if (wordRows > 0) {
+			assertThat(plan).doesNotContainPattern("structuralCountPagesActual=[1-9]");
+		}
+	}
+
 	// Processor-dependent build cuts can split the 257 roots into fragments too small for degree planes.
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
