@@ -395,7 +395,7 @@ class LmdbNativeStructuralCountTest {
 			var left = vf.createIRI("urn:ex:left");
 			var right = vf.createIRI("urn:ex:right");
 			var graph = vf.createIRI("urn:ex:g1");
-			var edited = vf.createBNode();
+			var edited = vf.createIRI("urn:ex:boundary64");
 			writer.begin();
 			// IRI and blank node ordinals advance independently. Bring the latter into the
 			// same dictionary word as the first IRIs after the 113-root fixture.
@@ -412,7 +412,13 @@ class LmdbNativeStructuralCountTest {
 			writer.commit();
 			writer.begin();
 			for (int i = 1; i < 130; i++) {
-				Resource root = i == 64 ? edited : i == 7 ? vf.createBNode() : vf.createIRI("urn:ex:boundary" + i);
+				if (i == 64) {
+					// Keep the edited IRI beyond the first word. Its overlay fragments the base page
+					// and must not truncate the mixed-tag batch before the eight-key admission check.
+					writer.commit();
+					writer.begin();
+				}
+				Resource root = i == 7 ? vf.createBNode() : vf.createIRI("urn:ex:boundary" + i);
 				writer.add(root, left, vf.createLiteral(1), graph);
 				writer.add(root, left, vf.createLiteral(2), graph);
 				for (int j = 0; j < 3; j++) {
