@@ -66,6 +66,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Differential tests for native property-path evaluation (BFS over value ids): every query runs once natively and once
@@ -736,6 +737,67 @@ public class LmdbNativePropertyPathTest {
 	@Test
 	void bidirectionalMissReusesTheFirstForwardFrontier() throws Exception {
 		checkFirstFrontier(false, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = PATH_BIDIRECTIONAL_ENABLED, value = "true")
+	void boundedFirstFrontier() throws Exception {
+		for (boolean inverse : new boolean[] { false, true }) {
+			checkBoundedProbe(inverse, true, 2, 1);
+			checkBoundedProbe(inverse, false, 4, 1);
+			checkBoundedProbe(inverse, false, 2, 2);
+		}
+	}
+
+	private void checkBoundedProbe(boolean inverse, boolean hit, int repetitions, int expectedReads) throws Exception {
+		var reads = new AtomicInteger();
+		var view = new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				if (key == 10) {
+					reads.incrementAndGet();
+					return 1;
+				}
+				return NOT_FOUND;
+			}
+
+			@Override
+			public long size(long run) {
+				return 3L * PathPlan.BATCH_ROWS;
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				return hit && offset == size(run) - 1 ? 9000 : 100 + offset / repetitions;
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				return 0;
+			}
+		};
+		var source = new PathGraphSource(new long[0][], view);
+		source.reverse = view;
+		var layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
+		layout.freeze(List.of("start", "target"));
+		var row = new RowState(source, layout, new QueryBindingSet());
+		row.slots[0] = 10;
+		row.slots[1] = 9000;
+		row.recomputeBoundMask();
+		var step = new PatternPlan(Term.slot(0), Term.constant(PathGraphSource.PREDICATE), Term.slot(1),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, 1);
+		var path = new PathPlan(step, 0, NativeLmdbQuerySource.UNKNOWN_ID, 1, NativeLmdbQuerySource.UNKNOWN_ID,
+				inverse ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX,
+				inverse ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX, false);
+		try (var cursor = path.open(row)) {
+			assertThat(cursor.next()).isEqualTo(hit);
+			assertThat(((PathCursor) cursor).directProbeRetained)
+					.isEqualTo(Math.min(PathPlan.BATCH_ROWS, 3 * PathPlan.BATCH_ROWS / repetitions));
+			assertThat(cursor.next()).isFalse();
+		} finally {
+			row.memoryScope.close();
+		}
+		assertThat(reads).hasValue(expectedReads);
 	}
 
 	@Test

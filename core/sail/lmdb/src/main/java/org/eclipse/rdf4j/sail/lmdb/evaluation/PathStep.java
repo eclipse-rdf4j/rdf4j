@@ -1817,6 +1817,8 @@ final class PathCursor implements RowCursor {
 	final boolean[] frontierAdjacencyReported;
 	PathParallelExpansion parallelExpansion;
 	static final long[] EMPTY_FRONTIER = new long[0];
+	private static final long[] REPLAY_FIRST_FRONTIER = new long[0];
+	int directProbeRetained;
 
 	PathDiscoveredRuns discovered;
 	private long expandedStart;
@@ -2013,12 +2015,13 @@ final class PathCursor implements RowCursor {
 				return BIDIRECTIONAL_UNAVAILABLE;
 			}
 
-			// The direct check is also the first forward expansion. On a miss keep the visible
-			// destinations, so neither the root lookup nor its payload is read again.
+			// The direct check is also the first forward expansion. Keep only a bounded number
+			// of distinct destinations until we know that a full search is necessary.
 			LongHashSet forwardSeen = new LongHashSet(64);
 			forwardSeen.add(startId);
 			long[] forwardFrontier = expandBidirectionalLevel(new long[] { startId }, forwardSeen, null, forward,
 					false);
+			directProbeRetained = forwardSeen.size - 1;
 			if (forwardFrontier == null) {
 				return BIDIRECTIONAL_UNAVAILABLE;
 			}
@@ -2074,6 +2077,11 @@ final class PathCursor implements RowCursor {
 			}
 
 			bidirectionalSearches++;
+			if (forwardFrontier == REPLAY_FIRST_FRONTIER) {
+				forwardSeen = new LongHashSet(64);
+				forwardSeen.add(startId);
+				forwardFrontier = new long[] { startId };
+			}
 			LongHashSet backwardSeen = new LongHashSet(64);
 			backwardSeen.add(targetId);
 			long[] backwardFrontier = { targetId };
@@ -2117,6 +2125,7 @@ final class PathCursor implements RowCursor {
 		}
 		long[] next = new long[Math.max(16, current.length)];
 		int nextSize = 0;
+		boolean replay = false;
 		int handleOffset = 3 * PathPlan.BATCH_ROWS;
 		for (int stepIndex = 0; stepIndex < plan.steps.length; stepIndex++) {
 			PathPlan.ADJACENCY_EXPANSIONS.addAndGet(current.length);
@@ -2151,10 +2160,21 @@ final class PathCursor implements RowCursor {
 								continue;
 							}
 							long far = buffer[i];
+							if (oppositeSeen == null) {
+								if (far == targetId) {
+									bidirectionalMeetStep = stepIndex;
+									return EMPTY_FRONTIER;
+								}
+								if (nextSize == PathPlan.BATCH_ROWS) {
+									// Once a distinct destination spills, only check for a direct hit.
+									replay = replay || !ownSeen.contains(far);
+									continue;
+								}
+							}
 							if (!ownSeen.add(far)) {
 								continue;
 							}
-							if (oppositeSeen == null ? far == targetId : oppositeSeen.contains(far)) {
+							if (oppositeSeen != null && oppositeSeen.contains(far)) {
 								bidirectionalMeetStep = stepIndex;
 								return EMPTY_FRONTIER;
 							}
@@ -2168,6 +2188,9 @@ final class PathCursor implements RowCursor {
 				}
 				keyBase += keys;
 			}
+		}
+		if (replay) {
+			return REPLAY_FIRST_FRONTIER;
 		}
 		return nextSize == 0 ? EMPTY_FRONTIER : Arrays.copyOf(next, nextSize);
 	}
