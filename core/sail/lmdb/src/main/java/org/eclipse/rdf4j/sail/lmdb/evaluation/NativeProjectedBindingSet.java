@@ -1264,7 +1264,13 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				return 0;
 			}
 			int drained = Math.min(maximumRows, count - index);
-			destination.copyFrom(buffers.batch, index, drained);
+			if (drained == 0) {
+				return 0;
+			}
+			// Only the private, untouched tail can move. The borrowed head has independent storage.
+			if (index != 0 || drained != buffers.batch.size() || !destination.tryTakeAll(buffers.batch)) {
+				destination.copyFrom(buffers.batch, index, drained);
+			}
 			index += drained;
 			preparation = null;
 			WRITER_ROWS.add(drained);

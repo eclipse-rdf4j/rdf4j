@@ -15,6 +15,11 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -1655,6 +1660,74 @@ public class LmdbNativeLazyProjectedResultTest {
 						.isEqualTo(distinct ? 3L : 0L);
 			}
 		}
+	}
+
+	@Test
+	void batchMoveRefusesAliasingAppendAndIncompatibleStorage() {
+		var source = new WriterBindingSet.Batch();
+		var destination = new WriterBindingSet.Batch();
+		var term = new Utf8BindingSet.Term(Value.Type.IRI, "urn:id".getBytes(StandardCharsets.UTF_8));
+		source.add(new String[] { "id" }, new Utf8BindingSet.Term[] { term }, 1);
+		assertThat(source.tryTakeAll(source)).isFalse();
+		destination.add(new String[] { "other", "id" }, new Utf8BindingSet.Term[] { null, term }, 1);
+		assertThat(destination.tryTakeAll(source)).isFalse();
+		assertThat(destination.term(0, 1)).isSameAs(term);
+		destination.clear();
+		assertThat(destination.tryTakeAll(source)).isFalse();
+		assertThat(source.term(0, 0)).isSameAs(term);
+		destination.copyFrom(source, 0, 1);
+		assertThat(destination.tryTakeAll(source)).isFalse();
+		assertThat(source.size()).isOne();
+		assertThat(destination.size()).isOne();
+		destination.clear();
+		assertThat(destination.tryTakeAll(source)).isTrue();
+		assertThat(source.size()).isZero();
+		assertThat(source.names()).isNull();
+		source.add(new String[] { "replacement" }, new Utf8BindingSet.Term[] { null }, 0);
+		assertThat(destination.names()).containsExactly("id");
+		assertThat(destination.term(0, 0)).isSameAs(term);
+		assertThat(destination.bindingCount(0)).isOne();
+	}
+
+	@Test
+	void wholeDetachedTailsTransferWithoutCopyingOrBorrowingTheHead() {
+		long[] rows = new long[2 * 96];
+		for (int i = 0; i < 96; i++) {
+			rows[2 * i] = 130L + 128L * (i / 3);
+			rows[2 * i + 1] = 258L;
+		}
+		var result = new PackedWriterResult(packedProducer(new DetachedStubSource(), rows));
+		result.dictionary = (owner, page, start, length) -> page.captureTerms(start, length,
+				id -> new Utf8BindingSet.Term(Value.Type.Literal, ("term " + id).getBytes(StandardCharsets.UTF_8)));
+		var writer = new SPARQLResultsJSONWriter(new ByteArrayOutputStream());
+		writer.startQueryResult(result.getBindingNames());
+		var first = spy(new WriterBindingSet.Batch());
+		var next = spy(new WriterBindingSet.Batch());
+		try (var cursor = WriterBindingSet.forWriter(result, writer, result)) {
+			result.view.enableBatch(
+					(batch, maximum) -> result.pending -= result.packed.drain(result.view, batch, maximum));
+			for (int i = 0; i < 96; i += 32) {
+				assertThat(cursor.hasNext()).isTrue();
+				var head = ((Utf8BindingSet) cursor.next()).utf8Terms();
+				var tail = i == 0 ? first : next;
+				assertThat(WriterBindingSet.pullBatch(cursor, tail, 31)).isEqualTo(31);
+				assertThat(head[1].toValue().stringValue()).isEqualTo("term " + (130 + 128 * (i / 3)));
+				for (int j = 0; j < tail.size(); j++) {
+					assertThat(tail.bindingCount(j)).isEqualTo(2);
+					assertThat(tail.term(j, 0).toValue().stringValue()).isEqualTo("term 258");
+					assertThat(tail.term(j, 1).toValue().stringValue())
+							.isEqualTo("term " + (130 + 128 * ((i + 1 + j) / 3)));
+				}
+			}
+			assertThat(cursor.hasNext()).isFalse();
+		}
+		writer.endQueryResult();
+		next.clear();
+		assertThat(first.names()).containsExactly("s", "leaf");
+		assertThat(first.term(0, 1)).isSameAs(first.term(1, 1));
+		assertThat(first.term(30, 1).toValue().stringValue()).isEqualTo("term 1410");
+		verify(first, never()).copyFrom(any(), anyInt(), anyInt());
+		verify(next, never()).copyFrom(any(), anyInt(), anyInt());
 	}
 
 	@ParameterizedTest
