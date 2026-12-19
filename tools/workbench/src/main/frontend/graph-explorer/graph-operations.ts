@@ -165,6 +165,11 @@ export function mergeTriples(
   triples: ReturnType<typeof bindingsToTriples>,
   replace = false,
   batchId?: string,
+  /**
+   * The batches whose statements are not in the repository (local-statements.ts). A statement of one of them that
+   * this load brings again is in the repository after all: it moves to this load's batch.
+   */
+  adopt?: ReadonlySet<string>,
 ): Graph {
   // The renderer and spatial index retain geometry for unchanged objects. Copy a card or arrow only
   // when its metadata changes, so undo still owns the original object and the next render can reuse it.
@@ -240,7 +245,10 @@ export function mergeTriples(
       edgeIndex.set(id, edges.length);
       edges.push(next);
     } else {
-      const edge = edges[slot];
+      let edge = edges[slot];
+      if (batchId !== undefined && edge.batchId !== undefined && edge.batchId !== batchId && adopt?.has(edge.batchId)) {
+        edge = edges[slot] = { ...edge, batchId };
+      }
       if ((edge.label !== triple.predicateLabel || edge.labelInput !== triple.predicateLabelInput) &&
         edge.label === predicateLabel(edge.predicate)) {
         edges[slot] = {...edge, label: triple.predicateLabel, labelInput: triple.predicateLabelInput};

@@ -666,29 +666,241 @@ export function predicateValuesQuery(id: string, predicates: string[], scope: Gr
     .join(" UNION ")} }`;
 }
 
+/** At most this many language tags are asked for beside the plain label (searchLabelLanguages). */
+const SEARCH_LANGUAGE_LIMIT = 32;
+
+/**
+ * The language tags a label search asks for: each label language and the ranges it falls back to ("en-us", then
+ * "en"), in lower case and as BCP 47 writes them ("en-US"), since a repository holds a tag as its data wrote it.
+ */
+function searchLabelLanguages(languages: readonly string[]) {
+  const tags = new Set<string>();
+  for (const language of languages) {
+    if (typeof language !== "string" || !isLanguageTag(language)) continue;
+    const subtags = language.toLowerCase().split("-");
+    for (let length = subtags.length; length > 0; length--) {
+      const range = subtags.slice(0, length);
+      if (!isLanguageTag(range.join("-"))) continue;
+      tags.add(range.join("-"));
+      // Region subtags in upper case and script subtags in title case, up to the first extension.
+      const extension = range.findIndex((subtag) => subtag.length === 1);
+      tags.add(range.map((subtag, index) =>
+        index === 0 || (extension >= 0 && index >= extension) ? subtag
+          : subtag.length === 2 ? subtag.toUpperCase()
+            : /^[a-z]{4}$/.test(subtag) ? subtag[0].toUpperCase() + subtag.slice(1) : subtag).join("-"));
+    }
+  }
+  return [...tags].slice(0, SEARCH_LANGUAGE_LIMIT);
+}
+
+/**
+ * The resources whose label is exactly `search`, with their statements. The label is asked for as a term (the text
+ * as typed: plain, and in each of `languages`), so the repository answers from its index and the search costs what
+ * it finds. Labels are never read to be compared: a search that filters them (another case, a part of a label) reads
+ * every label of the repository. GraphExplorerQueryTest checks the plan.
+ */
 export function entitySearchQuery(
   search: string,
   properties: string[],
+  languages: readonly string[],
   scope: GraphScope,
-  fence = false,
 ) {
+  // One basic pattern, all of it inside the scoped pattern: RDF4J evaluates a GRAPH pattern on its own, so resources
+  // found outside it would not restrict it and their statements would be read from all of the graph (anchoredScoped).
+  // No subquery and no BIND between the two patterns either: the LMDB store's native engine runs this shape itself,
+  // in a named graph as well (GraphExplorerNativeQueryTest).
+  const found = `${labelLookup(search, properties, languages)}
+ ?source ?predicate ?target .`;
+  return `SELECT DISTINCT ?source ?predicate ?target WHERE {
+ ${scoped(found, scope)}
+} LIMIT 100`;
+}
+
+/** The pattern that binds ?source to the resources whose label is exactly `search`: the label as terms, never a filter. */
+function labelLookup(search: string, properties: readonly string[], languages: readonly string[]) {
   const literal = JSON.stringify(search).replace(
     /[\u007f-\u009f]/g,
     (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
   );
-  // Labels that contain the term, case-insensitively: an exact label first, then one that starts with it.
-  return `SELECT DISTINCT ?source ?predicate ?target WHERE {
- { SELECT ?source (MIN(?rank) AS ?best) WHERE {
+  const labels = [literal, ...searchLabelLanguages(languages).map((language) => `${literal}@${language}`)];
+  return `VALUES ?label { ${labels.join(" ")} }
  VALUES ?labelProperty { ${[...new Set([...LABEL_PROPERTIES, ...properties])].slice(0, 96).map(iriToken).join(" ")} }
- ${scoped("?source ?labelProperty ?label .", scope)}
- FILTER((isIRI(?source) || isBlank(?source)) && isLiteral(?label))
- BIND(LCASE(STR(?label)) AS ?text)
- FILTER(CONTAINS(?text, LCASE(${literal})))
- BIND(IF(?text = LCASE(${literal}), 0, IF(STRSTARTS(?text, LCASE(${literal})), 1, 2)) AS ?rank)
- } GROUP BY ?source ORDER BY ?best LIMIT 20 }
- ${fence ? "BIND(?source AS ?__matchedSource)" : ""}
- ${scoped("?source ?predicate ?target .", scope)}
-} LIMIT 100`;
+ ?source ?labelProperty ?label .`;
+}
+
+/**
+ * Which resources have exactly `search` as a label, `cap` at most: what "Add to graph" shows while a label is typed.
+ * The same lookup as entitySearchQuery without the statements of what it finds, so it costs a few index rows.
+ */
+export function labelMatchQuery(
+  search: string,
+  properties: readonly string[],
+  languages: readonly string[],
+  scope: GraphScope,
+  cap = 6,
+) {
+  return `SELECT DISTINCT ?source WHERE {
+ ${scoped(labelLookup(search, properties, languages), scope)}
+} LIMIT ${checkedCap(cap, 100)}`;
+}
+
+/** The most predicates one labelPartsQuery names and the most rows it answers: for more, the caller asks in several. */
+export const LABEL_PARTS_PREDICATES = 96;
+export const LABEL_PARTS_ROWS = 4096;
+
+/**
+ * The values of `predicates` for each of the resources: the parts a label format is made of (label-rules.ts). Subject
+ * and predicate are given, so it reads only those statements.
+ */
+export function labelPartsQuery(ids: string[], predicates: readonly string[], scope: GraphScope, cap = LABEL_PARTS_ROWS) {
+  const resources = [...new Set(ids)].map(resourceToken).join(" ");
+  const properties = [...new Set(predicates)].slice(0, LABEL_PARTS_PREDICATES).map(iriToken).join(" ");
+  return `SELECT ?resource ?p ?o WHERE {
+ ${scoped(`VALUES ?resource { ${resources} } VALUES ?p { ${properties} } ?resource ?p ?o .`, scope)}
+} LIMIT ${checkedCap(cap, 10_000)}`;
+}
+
+/**
+ * A label rule's query for resources that a binding cannot carry (blank nodes, by their references; IRIs are asked
+ * with boundLabelRuleQuery): the rule's pattern (it binds ?label for ?resource) placed right after the resources it
+ * is asked about, so that it starts from them. `prefixes` are declared for the pattern. The pattern is
+ * the rule author's: checkLabelPattern (label-rules.ts) has seen that its braces pair up.
+ */
+export function labelRuleQuery(
+  ids: string[],
+  pattern: string,
+  prefixes: Readonly<Record<string, string>>,
+  scope: GraphScope,
+  cap = 4096,
+) {
+  const resources = [...new Set(ids)].map(resourceToken).join(" ");
+  // The line break keeps a comment at the end of the pattern from reaching the closing brace.
+  return `${prefixDeclarations(prefixes)}SELECT ?resource ?label WHERE {
+ ${scoped(`VALUES ?resource { ${resources} } ${pattern}\n`, scope)}
+} LIMIT ${checkedCap(cap, 10_000)}`;
+}
+
+function prefixDeclarations(prefixes: Readonly<Record<string, string>>) {
+  return Object.entries(prefixes)
+    .map(([prefix, namespace]) => {
+      if (!/^(?:[A-Za-z][A-Za-z0-9_.-]*)?$/.test(prefix)) throw new Error("Invalid prefix.");
+      return `PREFIX ${prefix}: ${iriToken(namespace)}\n`;
+    })
+    .join("");
+}
+
+/**
+ * A label rule's query for resources that are IRIs: the rule's pattern and nothing else. No resource is written into
+ * it: the Workbench evaluates it once for each resource with ?resource bound to it (GraphServlet, `$resource`). Every
+ * part of the pattern then starts from that resource, a subquery that aggregates too, which a VALUES block beside it
+ * would leave to read the statements of every resource.
+ */
+export function boundLabelRuleQuery(pattern: string, prefixes: Readonly<Record<string, string>>, scope: GraphScope, cap = 4096) {
+  // The line break keeps a comment at the end of the pattern from reaching the closing brace.
+  return `${prefixDeclarations(prefixes)}SELECT ?resource ?label WHERE {
+ ${scoped(`${pattern}\n`, scope)}
+} LIMIT ${checkedCap(cap, 10_000)}`;
+}
+
+/**
+ * The classes among a bounded number of rdf:type statements in the scope: what the class of a label rule is suggested
+ * from (rule-suggestions.ts). It reads at most `rows` statements, so it is as quick in a repository of any size, and
+ * answers the classes it comes to first; nothing is compared or filtered. A repository with more rdf:type statements
+ * than that may have classes this does not answer: the form takes any class that is typed.
+ */
+export function classesQuery(scope: GraphScope, cap = 5001, rows = 100_000) {
+  return `SELECT DISTINCT ?type WHERE {
+ { SELECT ?type WHERE { ${scoped(`?resource <${RDF_TYPE_IRI}> ?type .`, scope)} } LIMIT ${checkedCap(rows, 100_000)} }
+} LIMIT ${checkedCap(cap, 100_000)}`;
+}
+
+/**
+ * The predicates the instances of a class have, each with whether a value of it is a literal: what the {predicates} of
+ * a label format are suggested from. It reads at most `rows` statements, of the class's instances (of any resource
+ * without a class), so it is as quick on a class of any size; nothing is compared or filtered.
+ */
+export function classPredicatesQuery(type: string | undefined, scope: GraphScope, rows = 5000, cap = 1001) {
+  const statements = `${type === undefined ? "" : `?resource <${RDF_TYPE_IRI}> ${iriToken(type)} . `}?resource ?p ?o .`;
+  return `SELECT DISTINCT ?p (isLiteral(?o) AS ?literal) WHERE {
+ { SELECT ?p ?o WHERE { ${scoped(statements, scope)} } LIMIT ${checkedCap(rows, 100_000)} }
+} LIMIT ${checkedCap(cap, 10_000)}`;
+}
+
+/**
+ * Which of the statements the repository has: "Add to graph" asks before it draws RDF that was pasted
+ * (add-document.ts). Each row gives a statement's three terms, so each is one lookup of that statement; nothing is
+ * compared or filtered, and a statement that is in several graphs is answered once.
+ */
+export function statementCheckQuery(statements: readonly (readonly [string, string, string])[], scope: GraphScope) {
+  if (!statements.length) throw new Error("No statements to look up.");
+  const rows = statements.map((terms) => `(${terms.join(" ")})`).join(" ");
+  return `SELECT DISTINCT ?source ?predicate ?target WHERE {
+ ${scoped(`VALUES (?source ?predicate ?target) { ${rows} } ?source ?predicate ?target .`, scope)}
+}`;
+}
+
+/**
+ * The first `cap` statements about a resource: what "Add to graph" shows while its name is typed (its label, its
+ * types, how much there is). One lookup with the subject bound; nothing is filtered, sorted or counted.
+ */
+export function resourcePreviewQuery(id: string, scope: GraphScope, cap = 51) {
+  return `SELECT ?p ?o WHERE {
+ ${scoped(`VALUES ?s { ${resourceToken(id)} } ?s ?p ?o .`, scope)}
+} LIMIT ${checkedCap(cap, 1000)}`;
+}
+
+/**
+ * Which of the nodes the scope has anything about, as a subject or as a value: `?at` is where each of them is in
+ * `ids`. "Add to graph" asks it for the blank nodes of pasted RDF, by the IDs the text gives them (blank-matches.ts).
+ * Each node is looked up by itself and the lookup stops at its first statement: the filter is asked about rows that
+ * name their node, so nothing is scanned, and a node with a million statements costs what a node with one does.
+ */
+export function presenceQuery(ids: readonly string[], scope: GraphScope) {
+  if (!ids.length) throw new Error("No nodes to look up.");
+  const rows = ids.map((id, at) => `(${resourceToken(id)} ${at})`).join(" ");
+  return `SELECT ?at WHERE {
+ VALUES (?node ?at) { ${rows} }
+ FILTER(EXISTS { ${scoped("?node ?p ?o .", scope)} } || EXISTS { ${scoped("?s ?p ?node .", scope)} })
+}`;
+}
+
+/**
+ * The first `cap` statements about each of the nodes, `?at` saying which of `ids` a statement is about: enough to say
+ * what a node is, however much there is about it. One lookup for each node, with its subject bound.
+ */
+export function glimpseQuery(ids: readonly string[], scope: GraphScope, cap: number) {
+  if (!ids.length) throw new Error("No nodes to look up.");
+  const limit = checkedCap(cap, 1000);
+  return `SELECT ?at ?p ?o WHERE { ${ids
+    .map((id, at) => `{
+ SELECT (${at} AS ?at) ?p ?o WHERE {
+ ${scoped(`VALUES ?s { ${resourceToken(id)} } ?s ?p ?o .`, scope)}
+ } LIMIT ${limit}
+ }`)
+    .join(" UNION ")} }`;
+}
+
+/** The first `cap` statements that have the node as their value: what points at it. One lookup, the value bound. */
+export function mentionsQuery(id: string, scope: GraphScope, cap: number) {
+  return `SELECT ?s ?p WHERE {
+ ${scoped(`VALUES ?o { ${resourceToken(id)} } ?s ?p ?o .`, scope)}
+} LIMIT ${checkedCap(cap, 1000)}`;
+}
+
+/**
+ * The first `cap` statements that have each of the nodes as their value, `?at` saying which of `ids` a statement points
+ * at: what a node that says nothing of itself is known by. One lookup for each node, with its value bound.
+ */
+export function pointersQuery(ids: readonly string[], scope: GraphScope, cap: number) {
+  if (!ids.length) throw new Error("No nodes to look up.");
+  const limit = checkedCap(cap, 1000);
+  return `SELECT ?at ?s ?p WHERE { ${ids
+    .map((id, at) => `{
+ SELECT (${at} AS ?at) ?s ?p WHERE {
+ ${scoped(`VALUES ?o { ${resourceToken(id)} } ?s ?p ?o .`, scope)}
+ } LIMIT ${limit}
+ }`)
+    .join(" UNION ")} }`;
 }
 
 export function seedQuery(ids: string[], scope: GraphScope, fence = false) {

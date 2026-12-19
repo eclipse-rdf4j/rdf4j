@@ -368,6 +368,11 @@ test('a click beside a link opens its statement, with the predicate and what is 
     await reference.getByRole('button', { name: 'Add Carol to the graph' }).click();
     await expect(node('Carol')).toBeAttached({ timeout: 30000 });
 
+    // The property is a resource too: it is added as a node, with what the repository says about it.
+    await expect(node('knows')).toHaveCount(0);
+    await card.getByRole('button', { name: 'Add property to graph as a node', exact: true }).click();
+    await expect(node('knows')).toBeAttached({ timeout: 30000 });
+
     await page.keyboard.press('Escape');
     await expect(card).toHaveCount(0);
 });

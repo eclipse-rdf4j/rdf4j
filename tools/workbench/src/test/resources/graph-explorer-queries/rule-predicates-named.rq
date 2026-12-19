@@ -1,0 +1,3 @@
+SELECT DISTINCT ?p (isLiteral(?o) AS ?literal) WHERE {
+ { SELECT ?p ?o WHERE { GRAPH <urn:ex:graph> { ?resource ?p ?o . } } LIMIT 5000 }
+} LIMIT 1001

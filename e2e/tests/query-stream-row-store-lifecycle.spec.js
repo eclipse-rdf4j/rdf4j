@@ -295,37 +295,36 @@ test('data-route history return retains or rehydrates worker rows and scroll', a
 	expect((await readRowStoreSnapshot(page)).storeRecords, 'a page of 320 rows keeps them in memory').toEqual([]);
 	await expect.poll(async () => {
 		await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-		return Number(await table.locator('tbody tr[data-workbench-row-index]').first()
-			.getAttribute('data-workbench-row-index'));
+		return (await firstShownRow(page)).index;
 	}).toBeGreaterThan(200);
-	const beforeNavigation = await page.evaluate(() => ({
+	const shownBefore = await firstShownRow(page);
+	const beforeNavigation = await page.evaluate(shown => ({
 		url: location.href,
 		scrollY: window.scrollY,
-		firstRowIndex: Number(document.querySelector('#contexts-results tr[data-workbench-row-index]')
-			.getAttribute('data-workbench-row-index')),
+		firstRowIndex: shown.index,
 		rowCountInDom: document.querySelectorAll('#contexts-results tr[data-workbench-row-index]').length,
-		firstRowText: document.querySelector('#contexts-results tr[data-workbench-row-index]')?.textContent.trim() || ''
-	}));
+		firstRowText: shown.text
+	}), shownBefore);
 	await page.goto(SCROLL_SUMMARY_URL, { waitUntil: 'domcontentloaded' });
 	await page.locator('#workbench-app').waitFor({ state: 'visible' });
 	await page.goBack({ waitUntil: 'domcontentloaded' });
 	await table.waitFor({ state: 'visible' });
 	await waitForGraphCounts(page);
-	const returned = await page.evaluate(() => {
+	const shownAfter = await firstShownRow(page);
+	const returned = await page.evaluate(shown => {
 		const lifecycle = JSON.parse(sessionStorage.getItem('__rdf4j_query_store_lifecycle_20260928')
 			|| '{"pagehide":[],"pageshow":[]}');
 		return {
 			url: location.href,
 			scrollY: window.scrollY,
-			firstRowIndex: Number(document.querySelector('#contexts-results tr[data-workbench-row-index]')
-				.getAttribute('data-workbench-row-index')),
+			firstRowIndex: shown.index,
 			rowCountInDom: document.querySelectorAll('#contexts-results tr[data-workbench-row-index]').length,
-			firstRowText: document.querySelector('#contexts-results tr[data-workbench-row-index]')?.textContent.trim() || '',
+			firstRowText: shown.text,
 			documentHeight: document.documentElement.scrollHeight,
 			scrollRestoration: window.history.scrollRestoration,
 			lifecycle
 		};
-	});
+	}, shownAfter);
 	const leaving = returned.lifecycle.pagehide.filter(event => event.path.endsWith('/contexts')).slice(-1)[0];
 	const showing = returned.lifecycle.pageshow.filter(event => event.path.endsWith('/contexts')).slice(-1)[0];
 	expect(leaving).toBeTruthy();
@@ -341,8 +340,7 @@ test('data-route history return retains or rehydrates worker rows and scroll', a
 		expect(returned.rowCountInDom).toBe(beforeNavigation.rowCountInDom);
 		expect(returned.firstRowText).toBe(beforeNavigation.firstRowText);
 		await page.evaluate(() => window.scrollBy(0, -160));
-		await expect.poll(() => page.locator('#contexts-results tr[data-workbench-row-index]').first()
-			.getAttribute('data-workbench-row-index').then(Number)).toBeLessThan(beforeNavigation.firstRowIndex);
+		await expect.poll(async () => (await firstShownRow(page)).index).toBeLessThan(beforeNavigation.firstRowIndex);
 	} else {
 		expect(leaving.persisted).toBe(false);
 		expect(showing.persisted).toBe(false);
@@ -379,16 +377,11 @@ test('leaving a data route in the page releases its rows, and Back rebuilds them
 	const table = page.locator('#contexts-results table[data-workbench-row-table="true"]');
 	await table.waitFor({ state: 'visible' });
 	await waitForGraphCounts(page);
+	const firstVisibleRow = async () => (await firstShownRow(page)).index;
 	await expect.poll(async () => {
 		await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight / 2));
-		return Number(await table.locator('tbody tr[data-workbench-row-index]').first()
-			.getAttribute('data-workbench-row-index'));
+		return firstVisibleRow();
 	}).toBeGreaterThan(100);
-	const firstVisibleRow = () => page.evaluate(() => {
-		const rows = Array.from(document.querySelectorAll('#contexts-results tr[data-workbench-row-index]'));
-		const shown = rows.find(row => row.getBoundingClientRect().top >= 80);
-		return shown ? Number(shown.getAttribute('data-workbench-row-index')) : null;
-	});
 	const left = await firstVisibleRow();
 	const documents = [];
 	page.on('request', request => {
@@ -554,6 +547,18 @@ async function readRowStoreSnapshot(page) {
 }
 
 /** Waits until the Graphs page shows every per-graph statement count. */
+// The first row of the Named Graphs list under the page's header. A list of up to 10,000 rows is drawn whole, so the
+// first row in the document says nothing about where the page is scrolled to.
+async function firstShownRow(page) {
+	return page.evaluate(() => {
+		const rows = Array.from(document.querySelectorAll('#contexts-results tr[data-workbench-row-index]'));
+		const shown = rows.find(row => row.getBoundingClientRect().top >= 80);
+		return shown
+			? { index: Number(shown.getAttribute('data-workbench-row-index')), text: shown.textContent.trim() }
+			: { index: -1, text: '' };
+	});
+}
+
 async function waitForGraphCounts(page) {
 	await expect(page.locator('#contexts-results .workbench-count-cell[aria-busy="true"]')).toHaveCount(0);
 }

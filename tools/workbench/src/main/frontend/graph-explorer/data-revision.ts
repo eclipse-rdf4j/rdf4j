@@ -34,6 +34,21 @@ export function readDataRevision(key: string, storage?: ReadableStorage | null) 
   }
 }
 
+type WritableStorage = { setItem(key: string, value: string): void };
+
+/**
+ * The Graph page wrote to the repository itself (an upload from "Add to graph"): gives it a new revision, as the
+ * Workbench pages do (classic/graphAdditions.ts, dataChanged), so that other tabs load what they cached again.
+ */
+export function writeDataRevision(key: string, storage?: WritableStorage | null) {
+  try {
+    const target = storage ?? (typeof localStorage === "undefined" ? null : localStorage);
+    target?.setItem(key, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
+  } catch {
+    // Storage may be full or blocked: the caches then expire on their own within the hour.
+  }
+}
+
 type EventTarget = {
   addEventListener(type: "storage", listener: (event: { key: string | null; newValue: string | null }) => void): void;
   removeEventListener(type: "storage", listener: (event: { key: string | null; newValue: string | null }) => void): void;

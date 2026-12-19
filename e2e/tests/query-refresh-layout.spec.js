@@ -741,3 +741,57 @@ test('uses one embedded result header and anchors the active query disclosure', 
     expect(saveGeometry.panel.right).toBeLessThanOrEqual(saveGeometry.toolbar.right + 1);
     expect(saveGeometry.panel.top).toBeGreaterThanOrEqual(saveGeometry.toggleBottom - 1);
 });
+
+test('compare mode uses the full width of a wide window', async ({ page }) => {
+    await page.setViewportSize({ width: 1920, height: 1000 });
+    await page.goto(QUERY_URL);
+    await page.locator('.CodeMirror').first().waitFor({ state: 'visible' });
+    await page.locator('.CodeMirror').first().evaluate(element => {
+        element.CodeMirror.setValue('SELECT * WHERE { ?s ?p ?o } LIMIT 10');
+    });
+    await page.locator('#explain-trigger').click();
+    await expect(page.locator('#compare-toggle')).toBeVisible({ timeout: 10000 });
+    await page.locator('#compare-toggle').click();
+    await expect(page.locator('body')).toHaveClass(/query-compare-mode/);
+
+    // Two queries side by side have the window: the page ends a gutter from each edge, the panes share it equally,
+    // and nothing scrolls sideways. One query alone keeps the Workbench's content width.
+    const geometry = () => page.evaluate(() => {
+        const box = selector => document.querySelector(selector).getBoundingClientRect();
+        const main = box('#content');
+        const surface = box('#workbench-page-surface');
+        const primary = box('.query-compare-pane--primary');
+        const secondary = box('.query-compare-pane--secondary');
+        return {
+            // The width left for the page once a classic scrollbar's stable gutter is reserved.
+            layoutWidth: document.body.clientWidth,
+            scroll: document.documentElement.scrollWidth,
+            mainLeft: Math.round(main.left),
+            mainRight: Math.round(main.right),
+            surfaceLeft: Math.round(surface.left),
+            surfaceRight: Math.round(surface.right),
+            primaryWidth: Math.round(primary.width),
+            secondaryWidth: Math.round(secondary.width),
+            secondaryRight: Math.round(secondary.right)
+        };
+    });
+    await expect.poll(async () => (await geometry()).surfaceRight).toBeGreaterThan(1800);
+    // The second pane slides in beside the first: the two are measured once they have settled at the same width.
+    await expect.poll(async () => {
+        const settling = await geometry();
+        return Math.abs(settling.primaryWidth - settling.secondaryWidth);
+    }).toBeLessThanOrEqual(1);
+    const compared = await geometry();
+    expect(compared.scroll).toBe(compared.layoutWidth);
+    expect(compared.surfaceLeft).toBe(compared.mainLeft);
+    expect(compared.surfaceRight).toBe(compared.mainRight);
+    expect(compared.layoutWidth - compared.mainRight).toBeLessThanOrEqual(32);
+    expect(Math.abs(compared.primaryWidth - compared.secondaryWidth)).toBeLessThanOrEqual(1);
+    expect(compared.primaryWidth).toBeGreaterThan(850);
+    expect(compared.mainRight - compared.secondaryRight).toBeLessThanOrEqual(32);
+
+    await page.locator('.query-compare-pane__close').click();
+    await expect(page.locator('body')).not.toHaveClass(/query-compare-mode/);
+    await expect.poll(async () => page.locator('#workbench-page-surface').evaluate(
+        element => Math.round(element.getBoundingClientRect().width))).toBe(1200);
+});

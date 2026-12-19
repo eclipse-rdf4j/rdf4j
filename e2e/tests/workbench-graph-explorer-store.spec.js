@@ -154,6 +154,72 @@ test('the Graph page starts empty; a resource added on Explore comes with its ne
         await expect(explorer.locator('.empty-state h3')).toHaveText('The graph is empty', { timeout: 30000 });
     });
 
+// Wherever a page adds to the graph, a notice says what was added and offers the way to the Graph page.
+test('every Add to graph on the other pages confirms the addition and offers the way to the graph', async ({ page }) => {
+    const notice = page.locator('#workbench-toast-region .workbench-toast');
+    const toGraph = notice.getByRole('link', { name: 'Go to graph' });
+
+    // Explore: the resource's card, then a resource in its table.
+    await addAliceFromExplore(page);
+    await expect(notice).toContainText('Added this resource and its neighbours to the graph.');
+    await expect(toGraph).toHaveAttribute('href', new RegExp(`/repositories/${REPOSITORY_ID}/graph$`));
+    await page.getByRole('button', { name: /^Add .*bob.* to graph$/i }).first().click();
+    await expect(notice).toContainText(/Added .*bob.* to the graph\. 2 additions are waiting there\./i);
+    await expect(toGraph).toBeVisible();
+
+    // Types: a class on its own.
+    await page.goto(repositoryPageUrl(REPOSITORY_ID, 'types'));
+    await waitForRoute(page, 'types');
+    // The list is drawn again when its counts arrive: wait for it to rest, so that the row clicked is the row named.
+    await page.waitForLoadState('networkidle');
+    await page.getByRole('button', { name: /^Add .*Organization to the graph$/ }).click();
+    await expect(notice).toContainText(/Added .*Organization to the graph\. 3 additions are waiting there\./);
+
+    // Query: the statements of the results.
+    await openQueryPage(page, REPOSITORY_ID, { viewport: false });
+    await runQuery(page, 'PREFIX ex: <http://example.org/store/> CONSTRUCT { ?s ex:worksFor ?o } WHERE { ?s ex:worksFor ?o }');
+    await page.getByRole('button', { name: 'Add the results to the graph' }).click();
+    await expect(notice).toContainText('Added the results of this query to the graph. 4 additions are waiting there.');
+
+    // The notice's link opens the Graph page, where everything that was added is.
+    await toGraph.click();
+    await waitForRoute(page, 'graph');
+    const explorer = page.locator('.graph-explorer');
+    await expect(node(explorer, 'Alice')).toBeAttached({ timeout: 30000 });
+    await expect(node(explorer, 'Acme')).toBeAttached();
+    await expect(node(explorer, 'Organization')).toBeAttached();
+    await expect(page.locator('#workbench-toast-region .workbench-toast')).toHaveCount(0);
+});
+
+// The additions are drawn one after the other, each on top of the graph as it is. A page that is slow to draw (WebKit on
+// a busy machine) hears the repository's answer for the next addition before it has drawn the one before it, and that
+// one has to be in the graph all the same.
+test('additions that wait together are all drawn by a page that is slow to draw', async ({ page }) => {
+    await addAliceFromExplore(page);
+    await page.getByRole('button', { name: /^Add .*bob.* to graph$/i }).first().click();
+    await page.goto(repositoryPageUrl(REPOSITORY_ID, 'types'));
+    await waitForRoute(page, 'types');
+    await page.waitForLoadState('networkidle');
+    await page.getByRole('button', { name: /^Add .*Organization to the graph$/ }).click();
+    await openQueryPage(page, REPOSITORY_ID, { viewport: false });
+    await runQuery(page, 'PREFIX ex: <http://example.org/store/> CONSTRUCT { ?s ex:worksFor ?o } WHERE { ?s ex:worksFor ?o }');
+    await page.getByRole('button', { name: 'Add the results to the graph' }).click();
+    await expect(page.locator('#workbench-toast-region .workbench-toast')).toContainText('4 additions are waiting there.');
+
+    // The Graph page draws when a message it posted to itself arrives: each one is held back, as a busy page's is.
+    await page.addInitScript(() => {
+        const post = MessagePort.prototype.postMessage;
+        MessagePort.prototype.postMessage = function (...args) {
+            if (args[0] === null) setTimeout(() => post.apply(this, args), 150);
+            else post.apply(this, args);
+        };
+    });
+    const explorer = await openGraphPage(page);
+    await expect(node(explorer, 'Acme')).toBeAttached({ timeout: 30000 });
+    await expect(node(explorer, 'Alice')).toBeAttached();
+    await expect(node(explorer, 'Organization')).toBeAttached();
+});
+
 test('Add to graph on the Query page adds the statements of a CONSTRUCT query', async ({ page }) => {
     await openQueryPage(page, REPOSITORY_ID, { viewport: false });
     await runQuery(page, 'PREFIX ex: <http://example.org/store/> CONSTRUCT { ?s ex:worksFor ?o } WHERE { ?s ex:worksFor ?o }');
@@ -180,14 +246,34 @@ test('a Graph page open in another tab takes the additions as they are made', as
 });
 
 test('Find shows loaded nodes and a separate action searches the repository', async ({ page }) => {
+    // The search is an index lookup, so Find never asks how large the repository is before it runs one.
+    const sizeProbes = [];
+    page.on('request', (request) => {
+        if (request.url().includes('search-size')) {
+            sizeProbes.push(request.url());
+        }
+    });
     const explorer = await openGraphPage(page);
     const find = explorer.getByRole('combobox', { name: /Find a node/ });
     await find.fill('Acme');
     await expect(explorer.getByText('No matches in the loaded graph')).toBeVisible();
-    await explorer.getByRole('button', { name: 'Search entire repository', exact: true }).click();
+    await expect(explorer.locator('.graph-find-results')).not.toContainText(/may take time/i);
+    await find.press('Enter');
     await expect(node(explorer, 'Acme')).toBeAttached({ timeout: 30000 });
 
-    await find.fill('bo');
+    // The repository is asked for the label as a term, so only the exact label matches: a part of it, or the label in
+    // another case, finds nothing (and costs nothing).
+    for (const other of ['bo', 'bob']) {
+        await find.fill(other);
+        await expect(explorer.getByText('No matches in the loaded graph')).toBeVisible();
+        const answered = page.waitForResponse((response) => response.request().method() === 'POST'
+            && (response.request().postData() ?? '').includes(`VALUES ?label { "${other}"`));
+        await explorer.getByRole('button', { name: 'Search entire repository', exact: true }).click();
+        expect((await (await answered).json()).results.bindings, `“${other}” is no label`).toHaveLength(0);
+        await expect(explorer.locator('.status-text')).toContainText('The query returned no statements');
+        await expect(node(explorer, 'Bob')).toHaveCount(0);
+    }
+    await find.fill('Bob');
     await expect(explorer.getByText('No matches in the loaded graph')).toBeVisible();
     await explorer.getByRole('button', { name: 'Search entire repository', exact: true }).click();
     await expect(node(explorer, 'Bob')).toBeAttached({ timeout: 30000 });
@@ -197,6 +283,7 @@ test('Find shows loaded nodes and a separate action searches the repository', as
     await expect(explorer.getByRole('option').first()).toContainText('Acme');
     await find.press('Enter');
     await expect(explorer.locator('.node-details h3')).toHaveText('Acme');
+    expect(sizeProbes, 'Find asks for no statement count').toEqual([]);
 });
 
 // A repository search chosen while a query runs is not dropped: the choice stays offered, unavailable, until the query
@@ -215,7 +302,7 @@ test('the repository search waits for a running query instead of dropping the ch
     const find = explorer.getByRole('combobox', { name: /Find a node/ });
     await find.fill('Acme');
     await explorer.getByRole('button', { name: 'Search entire repository', exact: true }).click();
-    await find.fill('bo');
+    await find.fill('Bob');
     const search = explorer.getByRole('button', { name: 'Search entire repository', exact: true });
     await expect(search, 'unavailable while the Acme search runs').toBeDisabled();
     await find.press('Enter');

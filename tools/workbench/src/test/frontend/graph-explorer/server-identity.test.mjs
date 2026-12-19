@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { additionsKey, takeAdditions, returnAdditions } from "../../../main/frontend/graph-explorer/graph-additions.ts";
 import { queryRepository, resolveServerIdentity } from "../../../main/frontend/graph-explorer/transport.ts";
-import { repositoryScope } from "../../../main/frontend/graph-explorer/repository-identity.ts";
+import { repositoryScope, scopeIsOf } from "../../../main/frontend/graph-explorer/repository-identity.ts";
 import { saveWorkspaceText, loadWorkspaceText } from "../../../main/frontend/graph-explorer/workspace-storage.ts";
 import { RdfExplorer } from "../../../main/frontend/graph-explorer/rdf-explorer.ts";
 
@@ -67,6 +67,36 @@ test("Graph Explorer sends the Workbench request token on its same-origin POST",
     globalThis.fetch = originalFetch;
     globalThis.document = originalDocument;
   }
+});
+
+test("a query's bindings travel in the address as the RDF4J protocol writes them, and the token still goes along", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalDocument = globalThis.document;
+  const token = "a".repeat(64);
+  globalThis.document = {
+    cookie: `rdf4j-workbench-csrf=${token}`,
+    location: { href: "https://example.test/wb/repositories/repo/graph", origin: "https://example.test" }
+  };
+  const asked = [];
+  globalThis.fetch = async (url, options) => {
+    asked.push({ url: String(url), body: options.body, token: options.headers["X-RDF4J-CSRF-Token"] });
+    return new Response(JSON.stringify({head:{vars:[]},results:{bindings:[]}}), {status:200});
+  };
+  try {
+    const endpoint = "https://example.test/wb/repositories/repo/graph";
+    await queryRepository(endpoint, "SELECT ?resource ?label {}", undefined, undefined,
+      { resource: ["<http://example.org/a b?c=d&e>", "<http://example.org/ø>"] });
+    await queryRepository(endpoint, "SELECT * {}", undefined, undefined, {});
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.document = originalDocument;
+  }
+  const url = new URL(asked[0].url);
+  assert.equal(url.origin + url.pathname, "https://example.test/wb/repositories/repo/graph");
+  assert.deepEqual(url.searchParams.getAll("$resource"), ["<http://example.org/a b?c=d&e>", "<http://example.org/ø>"]);
+  assert.equal(asked[0].body, "SELECT ?resource ?label {}", "the query is the body, as it was");
+  assert.equal(asked[0].token, token);
+  assert.equal(asked[1].url, "https://example.test/wb/repositories/repo/graph", "no bindings, no parameters");
 });
 
 test("Graph Explorer does not send the Workbench token to an external endpoint", async () => {
@@ -148,4 +178,15 @@ test("standalone entry resolves the authoritative identity with a no-store page 
     globalThis.fetch=async()=>new Response('');
     await assert.rejects(resolveServerIdentity('/wb/repositories/repo/graph'),/could not be identified/);
   } finally {globalThis.fetch=original;}
+});
+
+test("a scope is of the repository, server and user the Workbench names when it replaces their state", () => {
+  const server = "sha256:" + "a".repeat(64);
+  const scope = repositoryScope("/wb", "people", server + ":session", "ada");
+  assert.equal(scopeIsOf(scope, { digest: server, user: "ada", repositoryId: "people" }), true);
+  assert.equal(scopeIsOf(scope, { digest: server, user: "", repositoryId: "people" }), false, "another user's state");
+  assert.equal(scopeIsOf(scope, { digest: server, user: "ada", repositoryId: "other" }), false);
+  assert.equal(scopeIsOf(scope, { digest: "sha256:" + "b".repeat(64), user: "ada", repositoryId: "people" }), false);
+  assert.equal(scopeIsOf(scope, null), false);
+  assert.equal(scopeIsOf("not a scope", { digest: server, user: "ada", repositoryId: "people" }), false);
 });

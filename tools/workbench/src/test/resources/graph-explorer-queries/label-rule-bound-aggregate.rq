@@ -1,0 +1,5 @@
+PREFIX ex: <urn:ex:>
+SELECT ?resource ?label WHERE {
+ { SELECT ?resource (MAX(?tag) AS ?label) WHERE { ?resource ex:tag ?tag } GROUP BY ?resource }
+
+} LIMIT 4096

@@ -20,6 +20,7 @@ import { mergeTriples } from "./graph-operations.ts";
 import { bindingsToTriples } from "./graph-terms.ts";
 import type { Graph } from "./graph-types.ts";
 import { isDocumentBlank, linkCountCap, loadedLinksOf } from "./link-counts.ts";
+import { adoptedEdges } from "./local-statements.ts";
 import type { LoadedLinks } from "./rdf-vocabulary.ts";
 import { mergeStatementLinks, statementLinksOf } from "./statement-links.ts";
 
@@ -178,16 +179,19 @@ export function valuesRevealedBy(before: Graph, after: Graph): Set<string> | nul
 export function mergeRelationExpansion(
   current: Graph, bindings: Parameters<typeof bindingsToTriples>[0], listBindings: Parameters<typeof bindingsToTriples>[0],
   batchId: string, valuesShown: boolean,
+  /** The batches whose statements are not in the repository: one this expansion finds again is (see mergeTriples). */
+  adopt?: ReadonlySet<string>,
 ) {
   const merge = (graph: Graph, rows: Parameters<typeof bindingsToTriples>[0]) =>
-    mergeStatementLinks(mergeTriples(graph, bindingsToTriples(rows), false, batchId), statementLinksOf(rows), batchId);
+    mergeStatementLinks(mergeTriples(graph, bindingsToTriples(rows), false, batchId, adopt), statementLinksOf(rows), batchId);
   const size = (graph: Graph) => graph.edges.length + (graph.statementLinks?.length ?? 0);
   const own = merge(current, bindings);
   const merged = listBindings.length ? merge(own, listBindings) : own;
   return {
     merged,
     added: size(own) - size(current),
-    changed: size(merged) > size(current),
+    // Statements that were shown without being in the repository and came back are in it: that is a change too.
+    changed: size(merged) > size(current) || adoptedEdges(current, merged) > 0,
     revealed: valuesShown ? null : valuesRevealedBy(current, own),
   };
 }

@@ -12,10 +12,12 @@
 package org.eclipse.rdf4j.workbench.proxy.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.InputStream;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 
@@ -321,6 +323,75 @@ class WorkbenchPolicyTest {
 		properties.setProperty("query.feature.result-download-limit.enabled", "sometimes");
 
 		assertThatThrownBy(() -> WorkbenchPolicy.fromProperties(properties, Set.of()))
+				.isInstanceOf(IllegalArgumentException.class);
+	}
+
+	/**
+	 * What the Graph page may do with pasted statements the repository does not have: show them, and upload them.
+	 */
+	private static final List<String> GRAPH_FEATURE_IDS = List.of("show-missing-statements",
+			"upload-missing-statements");
+
+	/** What each is where the policy does not say: showing is on; uploading writes to the repository and is off. */
+	private static final Map<String, Boolean> GRAPH_FEATURE_DEFAULTS = Map.of("show-missing-statements", true,
+			"upload-missing-statements", false);
+
+	@Test
+	void showingIsOnAndUploadingIsOffUntilThePolicySaysOtherwise() {
+		WorkbenchPolicy defaults = WorkbenchPolicy.fromProperties(new Properties(), Set.of());
+		assertThat(defaults.isGraphFeatureEnabled("show-missing-statements")).as("showing, unconfigured").isTrue();
+		assertThat(defaults.isGraphFeatureEnabled("upload-missing-statements")).as("uploading, unconfigured")
+				.isFalse();
+
+		for (String id : GRAPH_FEATURE_IDS) {
+			for (boolean value : List.of(true, false)) {
+				Properties properties = new Properties();
+				properties.setProperty("graph.feature." + id + ".enabled", Boolean.toString(value));
+				WorkbenchPolicy policy = WorkbenchPolicy.fromProperties(properties, Set.of());
+				for (String other : GRAPH_FEATURE_IDS) {
+					assertThat(policy.isGraphFeatureEnabled(other)).as(other + " with " + id + "=" + value)
+							.isEqualTo(other.equals(id) ? value : GRAPH_FEATURE_DEFAULTS.get(other));
+				}
+			}
+		}
+	}
+
+	@Test
+	void packagedDefaultsNameEveryGraphFeature() throws Exception {
+		Properties packagedDefaults = new Properties();
+		try (InputStream input = getClass().getResourceAsStream(
+				"/org/eclipse/rdf4j/common/app/config/defaults/workbench.properties")) {
+			assertThat(input).as("packaged Workbench defaults").isNotNull();
+			packagedDefaults.load(input);
+		}
+
+		for (String id : GRAPH_FEATURE_IDS) {
+			assertThat(packagedDefaults.getProperty("graph.feature." + id + ".enabled")).as(id)
+					.isEqualTo(GRAPH_FEATURE_DEFAULTS.get(id).toString());
+		}
+	}
+
+	@Test
+	void unknownOrMalformedGraphFeaturesFailStartupValidation() {
+		for (String key : List.of("graph.feature.nothing-like-it.enabled",
+				"graph.feature.show-missing-statements.visible", "graph.feature.show-missing-statements",
+				"graph.feature.")) {
+			Properties properties = new Properties();
+			properties.setProperty(key, "true");
+			assertThatThrownBy(() -> WorkbenchPolicy.fromProperties(properties, Set.of()))
+					.as(key)
+					.isInstanceOf(IllegalArgumentException.class)
+					.hasMessageContaining("Unknown or undeclared Workbench property");
+		}
+
+		Properties malformed = new Properties();
+		malformed.setProperty("graph.feature.upload-missing-statements.enabled", "sometimes");
+		assertThatThrownBy(() -> WorkbenchPolicy.fromProperties(malformed, Set.of()))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("graph.feature.upload-missing-statements.enabled must be true or false");
+
+		WorkbenchPolicy defaults = WorkbenchPolicy.fromProperties(new Properties(), Set.of());
+		assertThatThrownBy(() -> defaults.isGraphFeatureEnabled("nothing-like-it"))
 				.isInstanceOf(IllegalArgumentException.class);
 	}
 

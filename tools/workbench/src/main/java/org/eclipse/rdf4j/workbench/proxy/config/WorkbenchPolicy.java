@@ -31,6 +31,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.workbench.commands.AddServlet;
 import org.eclipse.rdf4j.workbench.commands.ClearServlet;
 import org.eclipse.rdf4j.workbench.commands.ConfigServlet;
@@ -49,9 +50,10 @@ import org.eclipse.rdf4j.workbench.commands.SavedQueriesServlet;
 import org.eclipse.rdf4j.workbench.commands.SummaryServlet;
 import org.eclipse.rdf4j.workbench.commands.TypesServlet;
 import org.eclipse.rdf4j.workbench.commands.UpdateServlet;
+import org.eclipse.rdf4j.workbench.util.WorkbenchDefaultNamespaces;
 
 /**
- * Immutable, validated Workbench menu, route, query-feature, and deployment-theme policy.
+ * Immutable, validated Workbench menu, route, query-feature, graph-feature, and deployment-theme policy.
  *
  * <p>
  * The policy is built once from packaged defaults, the classpath override, and the external workbench.properties file.
@@ -102,6 +104,16 @@ public final class WorkbenchPolicy {
 			"editor-namespaces", "editor-sidebar", "editor-fullscreen", "query-tabs");
 	private static final Set<String> BUILT_IN_FEATURE_IDS = Collections.unmodifiableSet(
 			new LinkedHashSet<>(BUILT_IN_FEATURE_ID_LIST));
+	private static final String GRAPH_FEATURE_PREFIX = "graph.feature.";
+	/**
+	 * What the Graph page may do with statements of pasted or dropped RDF that the repository does not have: show them
+	 * on the graph, and upload them to the repository. IDs are configuration contracts, like the query features'. Each
+	 * comes with what it is where the policy does not say: showing only draws and is on; uploading writes to the
+	 * repository and is off until a deployment switches it on.
+	 */
+	private static final Map<String, Boolean> GRAPH_FEATURE_DEFAULTS = Map.of("show-missing-statements", true,
+			"upload-missing-statements", false);
+	private static final Set<String> GRAPH_FEATURE_IDS = GRAPH_FEATURE_DEFAULTS.keySet();
 	private static final Set<String> BUILT_IN_GROUP_IDS = Set.copyOf(DEFAULT_GROUP_IDS);
 	private static final Map<String, PageDefinition> BUILT_IN_PAGES = builtInPages();
 	private static final Map<String, String> BUILT_IN_ROUTE_IDS = builtInRouteIds();
@@ -120,12 +132,13 @@ public final class WorkbenchPolicy {
 	private final Optional<List<String>> createTemplateAllowlist;
 	private final Map<String, String> configuredNamespaces;
 	private final Map<String, String> fallbackNamespaces;
+	private final List<WorkbenchLabelProfiles.Profile> labelProfiles;
 
 	private WorkbenchPolicy(List<MenuItem> visibleMenuItems, List<MenuGroup> visibleMenuGroups,
 			Map<String, List<String>> customRoutesByPath, Properties properties, Set<String> queryFeatureIds,
 			int queryDownloadDefaultLimit, String deploymentThemeDefault, OptionalInt queryDefaultTimeout,
 			Optional<List<String>> createTemplateAllowlist, Map<String, String> configuredNamespaces,
-			Map<String, String> fallbackNamespaces) {
+			Map<String, String> fallbackNamespaces, List<WorkbenchLabelProfiles.Profile> labelProfiles) {
 		this.visibleMenuItems = List.copyOf(visibleMenuItems);
 		this.visibleMenuGroups = List.copyOf(visibleMenuGroups);
 		Map<String, MenuItem> byId = new LinkedHashMap<>();
@@ -144,6 +157,7 @@ public final class WorkbenchPolicy {
 		this.createTemplateAllowlist = createTemplateAllowlist.map(List::copyOf);
 		this.configuredNamespaces = configuredNamespaces;
 		this.fallbackNamespaces = fallbackNamespaces;
+		this.labelProfiles = labelProfiles;
 	}
 
 	/**
@@ -261,11 +275,16 @@ public final class WorkbenchPolicy {
 			throw new IllegalArgumentException(DEPLOYMENT_THEME_DEFAULT_KEY + " must be system, light, or dark");
 		}
 		String fallback = values.getProperty(FALLBACK_NAMESPACES_KEY);
+		Map<String, String> configuredNamespaces = WorkbenchNamespaces.parse(values.getProperty(NAMESPACES_KEY, ""),
+				NAMESPACES_KEY);
+		Map<String, String> fallbackNamespaces = fallback == null ? WorkbenchNamespaces.bundledFallback()
+				: WorkbenchNamespaces.parse(fallback, FALLBACK_NAMESPACES_KEY);
+		// A label profile's class may use its own prefixes, then the ones a name typed on the Graph page may use.
+		Map<String, String> profileNamespaces = WorkbenchDefaultNamespaces.forGraphPage(fallbackNamespaces,
+				configuredNamespaces);
 		return new WorkbenchPolicy(visibleItems, visibleGroups, customRoutes, values, featureIds,
 				downloadDefaultLimit, themeDefault, defaultTimeout, parseCreateTemplateAllowlist(values),
-				WorkbenchNamespaces.parse(values.getProperty(NAMESPACES_KEY, ""), NAMESPACES_KEY),
-				fallback == null ? WorkbenchNamespaces.bundledFallback()
-						: WorkbenchNamespaces.parse(fallback, FALLBACK_NAMESPACES_KEY));
+				configuredNamespaces, fallbackNamespaces, WorkbenchLabelProfiles.parse(values, profileNamespaces));
 	}
 
 	/**
@@ -374,6 +393,24 @@ public final class WorkbenchPolicy {
 		return parseBoolean(properties, "query.feature." + featureId + ".enabled", true);
 	}
 
+	/**
+	 * Returns whether a capability of the Graph page is enabled ({@code graph.feature.<id>.enabled}): showing
+	 * statements of pasted RDF that the repository does not have ({@code show-missing-statements}), and uploading them
+	 * from the page ({@code upload-missing-statements}). Showing is enabled unless the policy switches it off;
+	 * uploading writes to the repository and is enabled only where the policy switches it on.
+	 *
+	 * @param featureId stable Graph feature ID
+	 * @return whether the capability is enabled
+	 */
+	@InternalUseOnly
+	public boolean isGraphFeatureEnabled(String featureId) {
+		if (!GRAPH_FEATURE_IDS.contains(featureId)) {
+			throw new IllegalArgumentException("Workbench graph feature is not built in: " + featureId);
+		}
+		return parseBoolean(properties, GRAPH_FEATURE_PREFIX + featureId + ".enabled",
+				GRAPH_FEATURE_DEFAULTS.get(featureId));
+	}
+
 	/** Returns the fixed result-download default, with zero meaning all results. */
 	public int getQueryDownloadDefaultLimit() {
 		return queryDownloadDefaultLimit;
@@ -406,6 +443,14 @@ public final class WorkbenchPolicy {
 	 */
 	public Map<String, String> getFallbackNamespaces() {
 		return fallbackNamespaces;
+	}
+
+	/**
+	 * Returns the label profiles of {@code graph.label-profiles}, in their order: the rules by which the Graph page
+	 * names resources, for {@link WorkbenchLabelProfilesServlet} to serve.
+	 */
+	List<WorkbenchLabelProfiles.Profile> getLabelProfiles() {
+		return labelProfiles;
 	}
 
 	/** Returns the validated deployment theme used before a user preference is available. */
@@ -442,6 +487,10 @@ public final class WorkbenchPolicy {
 			}
 			if (NAMESPACES_KEY.equals(key) || FALLBACK_NAMESPACES_KEY.equals(key)) {
 				WorkbenchNamespaces.parse(value, key);
+				continue;
+			}
+			if (WorkbenchLabelProfiles.isKey(key)) {
+				// Checked together, once the namespaces they may use are read (fromProperties).
 				continue;
 			}
 			if (DEPLOYMENT_THEME_DEFAULT_KEY.equals(key)) {
@@ -526,6 +575,14 @@ public final class WorkbenchPolicy {
 			if (key.startsWith("query.feature.")) {
 				String[] parts = key.substring("query.feature.".length()).split("\\.", 2);
 				if (parts.length != 2 || !"enabled".equals(parts[1]) || !featureIds.contains(parts[0])) {
+					throw new IllegalArgumentException("Unknown or undeclared Workbench property: " + key);
+				}
+				parseBoolean(values, key, true);
+				continue;
+			}
+			if (key.startsWith(GRAPH_FEATURE_PREFIX)) {
+				String[] parts = key.substring(GRAPH_FEATURE_PREFIX.length()).split("\\.", 2);
+				if (parts.length != 2 || !"enabled".equals(parts[1]) || !GRAPH_FEATURE_IDS.contains(parts[0])) {
 					throw new IllegalArgumentException("Unknown or undeclared Workbench property: " + key);
 				}
 				parseBoolean(values, key, true);

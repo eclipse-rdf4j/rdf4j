@@ -45,28 +45,47 @@ const compactTerms = new Map<string, string>();
 
 /** The repository's namespaces, longest namespace IRI first; they are tried before KNOWN_PREFIXES. Display only. */
 let repositoryNamespaces: ReadonlyArray<readonly [string, string]> = [];
+/** Every prefix the repository defines with its namespace IRI: what a typed prefixed name means (namespaceOfPrefix). */
+let repositoryPrefixes: ReadonlyMap<string, string> = new Map();
 let availableKnownPrefixes: ReadonlyArray<readonly [string, string]> = KNOWN_PREFIXES;
 /** Bumped whenever the namespaces change, so a view can tell its compact terms are stale. */
 let namespacesVersion = 0;
 
 /**
  * Use these prefix/namespace pairs to shorten IRIs (the longest matching namespace wins; an empty prefix renders as
- * ":local"). Entries without a namespace IRI are ignored. Only displayed strings depend on this, never a query.
+ * ":local"). Entries without a namespace IRI are ignored. Displayed strings depend on this and what a prefixed name the
+ * user types means (namespaceOfPrefix), never a query the explorer writes itself.
  */
 export function setNamespaces(list: ReadonlyArray<{ prefix?: string; name?: string }>) {
   const byName = new Map<string, string>();
+  const byPrefix = new Map<string, string>();
   const declaredPrefixes = new Set<string>();
   for (const entry of list) {
     if (typeof entry?.name !== "string" || !entry.name || typeof entry.prefix !== "string") continue;
     declaredPrefixes.add(entry.prefix);
     if (!byName.has(entry.name)) byName.set(entry.name, entry.prefix);
+    if (!byPrefix.has(entry.prefix)) byPrefix.set(entry.prefix, entry.name);
   }
+  repositoryPrefixes = byPrefix;
   availableKnownPrefixes = KNOWN_PREFIXES.filter(([, prefix]) => !declaredPrefixes.has(prefix.slice(0, -1)));
   repositoryNamespaces = [...byName]
     .sort((a, b) => b[0].length - a[0].length)
     .map(([name, prefix]) => [name, `${prefix}:`] as const);
   compactTerms.clear();
   namespacesVersion++;
+}
+
+/**
+ * The namespace IRI a prefix stands for ("" is the default namespace): the repository's, else the built-in one the
+ * graph shortens IRIs with, so a name can be typed as the graph shows it. Undefined when neither defines the prefix.
+ */
+export function namespaceOfPrefix(prefix: string): string | undefined {
+  return repositoryPrefixes.get(prefix) ?? availableKnownPrefixes.find(([, known]) => known === `${prefix}:`)?.[0];
+}
+
+/** The prefixes namespaceOfPrefix knows: the repository's, and the built-in ones it does not redefine. */
+export function knownPrefixes(): string[] {
+  return [...new Set([...repositoryPrefixes.keys(), ...availableKnownPrefixes.map(([, prefix]) => prefix.slice(0, -1))])];
 }
 
 export function compactTerm(value: string, limit = 26) {

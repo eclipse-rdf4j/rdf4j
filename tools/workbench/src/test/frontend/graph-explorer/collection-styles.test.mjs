@@ -98,6 +98,15 @@ test("direct: the owner points at the items in order and no list node is drawn",
   assert.deepEqual(raw, before);
 });
 
+test("direct: a link drawn as the owner's statement is of the load that statement is of", () => {
+  const raw = graphOf(list(["urn:a", "urn:b"]).map((statement) => ({ ...statement, batchId: "pasted" })));
+  const direct = projectCollections(raw, analyzeCollections(raw), { style: "direct" });
+  assert.deepEqual(direct.graph.edges.map((e) => e.batchId), ["pasted", "pasted"]);
+  // A numbered connection of a list that keeps its node is no statement, and of no load.
+  const fan = projectCollections(raw, analyzeCollections(raw), { style: "fan" });
+  assert.deepEqual(fan.graph.edges.filter((e) => e.collection).map((e) => e.batchId), [undefined, undefined]);
+});
+
 test("direct: a list with no single owner, a named list and a long list keep a node of their own", () => {
   const shared = graphOf([...list(["urn:a", "urn:b"]), edge("urn:other", "urn:unionOf", "cell0", "union of")]);
   assert.ok(drawn(projectCollections(shared, analyzeCollections(shared), { style: "direct" })).includes("cell0"));

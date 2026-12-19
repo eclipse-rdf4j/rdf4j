@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.workbench.proxy.CookieCacheControlFilter;
 import org.eclipse.rdf4j.workbench.proxy.RedirectFilter;
 import org.eclipse.rdf4j.workbench.proxy.WorkbenchGateway;
 import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchFallbackNamespacesServlet;
+import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchLabelProfilesServlet;
 import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicy;
 import org.eclipse.rdf4j.workbench.security.WorkbenchCsrfFilter;
 import org.eclipse.rdf4j.workbench.security.WorkbenchSessionCookieInitializer;
@@ -233,6 +234,15 @@ public class Rdf4jServerWorkbenchApplication {
 		ServletRegistrationBean<WorkbenchFallbackNamespacesServlet> registration = new ServletRegistrationBean<>(
 				new WorkbenchFallbackNamespacesServlet(), "/rdf4j-workbench/fallback-namespaces");
 		registration.setName("rdf4jWorkbenchFallbackNamespaces");
+		return registration;
+	}
+
+	/** Mirrors web.xml: the label profiles by which the Workbench Graph page names resources. */
+	@Bean
+	ServletRegistrationBean<WorkbenchLabelProfilesServlet> rdf4jWorkbenchLabelProfilesServlet() {
+		ServletRegistrationBean<WorkbenchLabelProfilesServlet> registration = new ServletRegistrationBean<>(
+				new WorkbenchLabelProfilesServlet(), "/rdf4j-workbench/label-profiles");
+		registration.setName("rdf4jWorkbenchLabelProfiles");
 		return registration;
 	}
 

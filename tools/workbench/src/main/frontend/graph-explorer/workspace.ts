@@ -73,6 +73,8 @@ export type WorkspaceLoadBatch = {
   complete: boolean;
   /** How many loads this entry holds when it is the merge of the oldest ones (see trimLoadHistory). */
   mergedLoads?: number;
+  /** Its statements are not in the repository (local-statements.ts): the graph draws them dashed. */
+  local?: true;
 };
 
 export type WorkspaceNamedGroup = {
@@ -348,7 +350,8 @@ function parseBatch(value: unknown): WorkspaceLoadBatch | null {
   const mergedLoads = item?.mergedLoads === undefined ? undefined : finiteNumber(item.mergedLoads);
   if (
     mergedLoads === null ||
-    (mergedLoads !== undefined && (!Number.isInteger(mergedLoads) || mergedLoads < 1))
+    (mergedLoads !== undefined && (!Number.isInteger(mergedLoads) || mergedLoads < 1)) ||
+    (item?.local !== undefined && item.local !== true)
   ) {
     return null;
   }
@@ -378,6 +381,7 @@ function parseBatch(value: unknown): WorkspaceLoadBatch | null {
     limit,
     complete: item.complete,
     ...(mergedLoads === undefined ? {} : { mergedLoads }),
+    ...(item.local === true ? { local: true as const } : {}),
   };
 }
 
@@ -640,6 +644,8 @@ export const WORKSPACE_LIMITS = {
 
 /** The Load history entry that holds the oldest loads of a graph with more than a saved graph keeps. */
 const EARLIER_LOADS_ID = "earlier-loads";
+/** The one that holds the oldest loads whose statements are not in the repository, where there are that many of them. */
+const EARLIER_LOCAL_LOADS_ID = "earlier-local-loads";
 
 const count = (value: number, one: string, many = `${one}s`) => `${value.toLocaleString()} ${value === 1 ? one : many}`;
 
@@ -650,27 +656,80 @@ function listText(items: readonly string[]) {
 
 /**
  * The Load history as a saved graph keeps it. Every query, Expand and relation expansion adds an entry, so a long
- * session passes MAX_BATCHES: the oldest entries are then merged into one, and the newest are kept as they are.
+ * session passes MAX_BATCHES: the oldest entries are then merged into one, and the newest are kept as they are. So are
+ * the loads whose statements are not in the repository, as long as there is room: the graph draws them by that mark.
  */
 export function trimLoadHistory(batches: WorkspaceLoadBatch[]): WorkspaceLoadBatch[] {
-  if (batches.length <= MAX_BATCHES) return batches;
-  const merged = batches.slice(0, batches.length - MAX_BATCHES + 1);
+  return compactLoadHistory(batches).batches;
+}
+
+/** The entry that several loads are merged into; one of local loads keeps their mark. */
+function mergedLoads(merged: WorkspaceLoadBatch[], local: boolean): WorkspaceLoadBatch {
   const loads = merged.reduce((sum, batch) => sum + (batch.mergedLoads ?? 1), 0);
   const endpoints = new Set(merged.map((batch) => batch.endpoint));
-  return [
-    {
-      id: EARLIER_LOADS_ID,
-      label: `${loads.toLocaleString()} earlier loads`,
-      endpoint: endpoints.size === 1 ? merged[0].endpoint : "Several sources",
-      query: `# The ${loads.toLocaleString()} oldest loads of this graph, merged into one entry: a saved graph keeps ${MAX_BATCHES.toLocaleString()}.`,
-      tripleCount: merged.reduce((sum, batch) => sum + batch.tripleCount, 0),
-      loadedAt: merged[0].loadedAt,
-      limit: null,
-      complete: merged.every((batch) => batch.complete),
-      mergedLoads: loads,
-    },
-    ...batches.slice(merged.length),
-  ];
+  const what = local ? " that are not in the repository" : "";
+  return {
+    id: local ? EARLIER_LOCAL_LOADS_ID : EARLIER_LOADS_ID,
+    label: `${loads.toLocaleString()} earlier loads${local ? ", not in the repository" : ""}`,
+    endpoint: endpoints.size === 1 ? merged[0].endpoint : "Several sources",
+    query: `# The ${loads.toLocaleString()} oldest loads of this graph${what}, merged into one entry: a saved graph keeps ${MAX_BATCHES.toLocaleString()}.`,
+    tripleCount: merged.reduce((sum, batch) => sum + batch.tripleCount, 0),
+    loadedAt: merged[0].loadedAt,
+    limit: null,
+    complete: merged.every((batch) => batch.complete),
+    mergedLoads: loads,
+    ...(local ? { local: true as const } : {}),
+  };
+}
+
+const NONE_MOVED: ReadonlyMap<string, string> = new Map();
+
+/**
+ * trimLoadHistory, and where there is no room for the local loads: all the other loads are then one entry, and the
+ * oldest local loads another, which keeps their mark. `moved` says which entry the statements of each of those are of
+ * from then on (withLoadsMoved), so that they are still drawn as not in the repository and can be taken out.
+ */
+function compactLoadHistory(batches: WorkspaceLoadBatch[]): { batches: WorkspaceLoadBatch[]; moved: ReadonlyMap<string, string> } {
+  if (batches.length <= MAX_BATCHES) return { batches, moved: NONE_MOVED };
+  const surplus = batches.length - MAX_BATCHES + 1;
+  const mergeable = batches.filter((batch) => !batch.local);
+  if (mergeable.length >= surplus) {
+    const taken = new Set(mergeable.slice(0, surplus));
+    return { batches: [mergedLoads([...taken], false), ...batches.filter((batch) => !taken.has(batch))], moved: NONE_MOVED };
+  }
+  const earlier = mergeable.length > 1 ? mergeable : [];
+  const locals = batches.filter((batch) => batch.local);
+  const oldest = locals.slice(0, locals.length - (MAX_BATCHES - Math.min(mergeable.length, 1) - 1));
+  const taken = new Set([...earlier, ...oldest]);
+  return {
+    batches: [
+      ...(earlier.length ? [mergedLoads(earlier, false)] : []),
+      mergedLoads(oldest, true),
+      ...batches.filter((batch) => !taken.has(batch)),
+    ],
+    moved: new Map(oldest.map((batch) => [batch.id, EARLIER_LOCAL_LOADS_ID])),
+  };
+}
+
+/** The last graph whose statements were moved to a merged load: saved again unchanged, it is the same object again. */
+let lastMoved: { graph: WorkspaceGraph; loads: string; moved: WorkspaceGraph } | null = null;
+
+/** The graph with the statements of merged loads being of the entry those were merged into (compactLoadHistory). */
+function withLoadsMoved(graph: WorkspaceGraph, moved: ReadonlyMap<string, string>): WorkspaceGraph {
+  if (!moved.size) return graph;
+  const loads = JSON.stringify([...moved.keys()]);
+  if (lastMoved?.graph === graph && lastMoved.loads === loads) return lastMoved.moved;
+  const of = <T extends { batchId?: string }>(part: T): T => {
+    const entry = part.batchId === undefined ? undefined : moved.get(part.batchId);
+    return entry === undefined ? part : { ...part, batchId: entry };
+  };
+  const result = {
+    ...graph,
+    edges: graph.edges.map(of),
+    ...(graph.statementLinks ? { statementLinks: graph.statementLinks.map(of) } : {}),
+  };
+  lastMoved = { graph, loads, moved: result };
+  return result;
 }
 
 type Fit<T> = { value: T; leftOut: string[] } | { value: null; reason: string };
@@ -796,13 +855,14 @@ function fitRest(payload: WorkspacePayload, graphFit: Fit<WorkspaceGraph>): Fit<
     groups = groups.filter((group) => group.nodeIds.some((id) => nodeIds.has(id))).slice(-MAX_GROUPS);
   }
   if (groups.length < allGroups.length) leftOut.push(count(allGroups.length - groups.length, "named group"));
+  const history = compactLoadHistory(batches);
   return {
     value: {
       ...payload,
-      graph,
+      graph: withLoadsMoved(graph, history.moved),
       transform: parseTransform(payload.transform) ? payload.transform : { x: 0, y: 0, k: 1 },
       query: query.length > MAX_STRING_LENGTH ? "" : query,
-      provenanceBatches: trimLoadHistory(batches),
+      provenanceBatches: history.batches,
       namedGroups: groups.length === allGroups.length ? allGroups : groups,
     },
     leftOut,
