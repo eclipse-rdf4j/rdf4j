@@ -117,14 +117,14 @@ class LmdbNativeStructuralCountTest {
 				}
 				String plan = query.explain(Explanation.Level.Telemetry).toString();
 				int workers = route.equals(LmdbNativeStructuralCount.SERIAL) ? 1 : 2;
-				// Each range copies a full page per input before clipping. One worker may claim both ranges.
+				// Ranges visit the same page but copy disjoint halves. One worker may claim both ranges.
 				assertThat(plan).contains("strategy: " + route)
 						.contains("structuralCountRequestedWorkersActual=" + workers)
 						.contains("structuralCountCompletedWorkersActual=" + workers)
 						.contains("structuralCountPageNeighborsActual=0")
 						.contains("structuralCountSeekHeadersActual=" + 2 * (workers - 1))
 						.contains("structuralCountScanHeadersActual=" + 2 * workers)
-						.contains("structuralCountCopiedRowsActual=" + 256 * workers)
+						.containsPattern("structuralCountCopiedRowsActual=256\\b")
 						.contains("structuralCountBatchRowsActual=256")
 						.contains("structuralCountRepeatedBoundaryPagesActual=" + 2 * (workers - 1));
 				if (workers == 1) {
@@ -134,8 +134,8 @@ class LmdbNativeStructuralCountTest {
 					for (int first = 0; first <= 2; first++) {
 						if (plan.contains("structuralCountRangesPerWorkerActual=0:" + first)) {
 							assertThat(plan).contains("structuralCountIdleWorkersActual=" + (first == 1 ? 0 : 1))
-									.contains("structuralCountCopiedRowsPerWorkerActual=0:" + 256 * first
-											+ ",1:" + 256 * (2 - first));
+									.contains("structuralCountCopiedRowsPerWorkerActual=0:" + 128 * first
+											+ ",1:" + 128 * (2 - first));
 						}
 					}
 				}
