@@ -365,7 +365,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 	// Sparse pages from different predicates can span the same large dictionary interval.
 	// Interleave the roots while preserving each page's order and independent decoder state.
-	// At most 32 MiB of charged accumulator state per worker, halved on refusal. Keep dense
+	// At most 32 MiB of charged accumulator state per worker, grown on demand. Keep dense
 	// streams separate so a dense page cannot split a group of overlapping sparse intervals.
 	private static final int MAX_LANES = 256;
 
@@ -446,39 +446,59 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private final class Window implements AutoCloseable {
 		private final Lane[] lanes = new Lane[MAX_LANES];
 		private final Chunk[] chunks = new Chunk[MAX_LANES];
-		private final PriorityQueue<Lane> queue = new PriorityQueue<>(MAX_LANES,
-				Comparator.comparingLong(lane -> lane.key));
-		private Charge charge;
+		private final Lane[] heap = new Lane[MAX_LANES];
+		private final Charge[] reservations = new Charge[MAX_LANES];
 		private int capacity;
+		private boolean full;
 		private int size;
 
-		// Called under the claim lock. Declining extra scratch always leaves the scalar path available.
+		// Charge only pages whose intervals actually overlap. A refused expansion leaves the
+		// next page in the heap and the worker can still use its previously admitted lanes.
+		private boolean grow() {
+			if (full || capacity == MAX_LANES) {
+				return false;
+			}
+			int added = capacity == 0 ? 2 : 1;
+			long bytes = added * LmdbLexicalAccumulator.WORKER_BYTES;
+			long total = (capacity + added) * LmdbLexicalAccumulator.WORKER_BYTES;
+			var charge = LmdbAdjacencyMemoryAccount.fitsHeap(total)
+					? account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, total)
+					: null;
+			if (charge == null) {
+				refusals++;
+				full = true;
+				return false;
+			}
+			reservations[capacity] = charge;
+			scratch += bytes;
+			capacity += added;
+			return true;
+		}
+
 		void collect(Chunk first, long end) {
-			size = 0;
-			if (sparseHeads.isEmpty() || sparseHeads.peek().key > end) {
-				return;
+			chunks[0] = first;
+			size = 1;
+			while (!sparseHeads.isEmpty() && sparseHeads.peek().key <= end && (size < capacity || grow())) {
+				chunks[size++] = nextChunk(true);
 			}
-			if (capacity == 0) {
-				capacity = Math.min(MAX_LANES, sparseHeads.size() + 1);
-				while (capacity > 1) {
-					long bytes = capacity * LmdbLexicalAccumulator.WORKER_BYTES;
-					charge = LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
-							? account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, bytes)
-							: null;
-					if (charge != null) {
-						scratch += bytes;
-						break;
-					}
-					refusals++;
-					capacity /= 2;
+		}
+
+		// The claim queue supplies pages in first-key order, so the initial array is already
+		// a min-heap. Only its root changes. Sift once instead of removing and re-inserting it.
+		private void replaceRoot(Lane lane, int count) {
+			int index = 0;
+			while (index < count / 2) {
+				int child = index * 2 + 1;
+				if (child + 1 < count && heap[child + 1].key < heap[child].key) {
+					child++;
 				}
-			}
-			if (charge != null) {
-				chunks[size++] = first;
-				while (size < capacity && !sparseHeads.isEmpty() && sparseHeads.peek().key <= end) {
-					chunks[size++] = nextChunk(true);
+				if (lane.key <= heap[child].key) {
+					break;
 				}
+				heap[index] = heap[child];
+				index = child;
 			}
+			heap[index] = lane;
 		}
 
 		boolean reducePages(LmdbLexicalAccumulator owner) throws IOException {
@@ -487,17 +507,20 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					lanes[i] = new Lane(owner);
 				}
 				lanes[i].open(chunks[i]);
-				queue.add(lanes[i]);
+				heap[i] = lanes[i];
 			}
+			int count = size;
 			owner.beginWindow();
 			try {
-				while (!queue.isEmpty() && !stop) {
-					var lane = queue.remove();
-					if (lane.advance()) {
-						queue.add(lane);
-					} else if (lane.accumulator.unavailable()) {
-						return false;
+				while (count > 0 && !stop) {
+					var lane = heap[0];
+					if (!lane.advance()) {
+						if (lane.accumulator.unavailable()) {
+							return false;
+						}
+						lane = heap[--count];
 					}
+					replaceRoot(lane, count);
 				}
 				return true;
 			} finally {
@@ -517,8 +540,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					}
 				}
 			}
-			if (charge != null) {
-				charge.close();
+			for (Charge reservation : reservations) {
+				if (reservation != null) {
+					reservation.close();
+				}
 			}
 		}
 	}

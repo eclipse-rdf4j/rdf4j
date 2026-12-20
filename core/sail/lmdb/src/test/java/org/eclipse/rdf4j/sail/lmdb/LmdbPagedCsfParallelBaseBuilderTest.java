@@ -42,7 +42,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 
@@ -59,9 +59,9 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	private static final long UNCOVERED_PREDICATE = ValueIds.createId(ValueIds.T_URI, 4);
 
 	@ParameterizedTest
-	@ValueSource(ints = { 1, 2 })
-	void mergesDistantPredicateRunsByDictionaryKey(int roots) throws Exception {
-		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+	@CsvSource({ "1,true", "2,true", "2,false" })
+	void mergesDistantPredicateRunsByDictionaryKey(int roots, boolean roomForLanes) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(roomForLanes ? 8L << 20 : 400L << 10);
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
 		var worker = mock(LmdbLexicalAccumulator.class, RETURNS_SELF);
 		when(snapshot.openWorker(any())).thenReturn(worker);
@@ -100,9 +100,15 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			coordinator.finish();
 			List<Long> expected = new ArrayList<>();
 			for (long page = 0; page < 3; page++) {
-				for (int root = 0; root < roots; root++) {
-					expected.add(1 + 20000 * page + 10000 * root);
-					expected.add(2 + 20000 * page + 10000 * root);
+				long start = 20000 * page;
+				if (roomForLanes) {
+					for (int root = 0; root < roots; root++) {
+						expected.add(1 + start + 10000 * root);
+						expected.add(2 + start + 10000 * root);
+					}
+				} else {
+					// One page at a time, without losing or retrying a root on refusal.
+					expected.addAll(List.of(start + 1, start + 10001, start + 2, start + 10002));
 				}
 			}
 			assertThat(order).containsExactlyElementsOf(expected);
