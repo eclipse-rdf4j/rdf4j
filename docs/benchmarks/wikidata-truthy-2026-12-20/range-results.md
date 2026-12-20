@@ -62,3 +62,34 @@ declined the incoming page walk above 4,096 pages and scanned the outgoing
 rows to prove ordering before executing the count. The query log showed
 adjacencyIntegerSummary in every case. This explains why even an empty range
 cost about as much as a range matching millions of statements.
+
+## Isolated planner check after the profile
+
+The planner can take the first and last incoming keys when the whole-view
+integer sum certifies the ordered encoding. Without that proof, the same
+endpoints could conceal other types in the interior.
+
+A separate disposable store crossed the 4,096-page limit. For each integer
+`i` from zero through 4,195,327, load one triple with subject `urn:i:{i}`,
+predicate `http://schema.org/version` and object `2042999475 + 50 * i` as an
+xsd:integer. Use the original trusted loader with SPOC and POSC, four workers,
+1 GiB working memory, 32 partitions and fastest compression.
+
+Open the store in four fresh Temurin 25.0.1 JVMs in the order below, using the
+deployment dependencies and changing only the LMDB JAR. Use eight active
+processors, 3 GiB heap, full adjacency with a 1 GiB allowance, seven query
+workers, two lexical workers, synchronous Janino and no kernel interpreter.
+After readiness, prepare each original numeric filter in the order shown,
+request telemetry, warm three times, then time seven calls from evaluate
+through draining and closing the result. Each cell is a process median in ms.
+
+| Numeric filter | Expected count | Deployed | Fixed | Fixed | Deployed |
+|---|---:|---:|---:|---:|---:|
+| 50/50 | 2,097,664 | 71.373 | 1.664 | 1.646 | 71.478 |
+| 95/5 | 0 | 71.175 | 1.376 | 1.318 | 71.379 |
+| 70/30 | 225,310 | 71.470 | 1.225 | 1.193 | 71.471 |
+
+All 120 results, including warmups, matched the integer oracle. All 12 plans
+reported one object range count. The percentages are benchmark query names.
+The synthetic selectivities differ from Truthy. These in-process observations
+do not measure HTTP latency or establish the fixed server's full-dataset times.

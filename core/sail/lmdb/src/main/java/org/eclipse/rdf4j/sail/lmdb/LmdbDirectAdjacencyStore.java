@@ -4195,6 +4195,18 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	private static OrderedIntegerDomain orderedIntegerPageDomain(String indexName, LmdbDirectNativeAdjacency incoming) {
+		// LmdbIntegerSums accepts only ordered integer IDs. A present sum (including zero) certifies
+		// every key of this snapshot, so unsigned key order also gives the numeric endpoints.
+		// Endpoints alone cannot rule out non-integer keys in the interior.
+		if (incoming.integerSum() != null) {
+			long keys = incoming.keyCount();
+			if (keys > 0) {
+				long first = incoming.keyAt(0);
+				long last = keys == 1 ? first : incoming.keyAt(keys - 1);
+				return new OrderedIntegerDomain(indexName, ValueIds.orderedIntegerValue(first),
+						ValueIds.orderedIntegerValue(last));
+			}
+		}
 		long pageCount = incoming.pageCount();
 		if (pageCount <= 0 || pageCount > 4096) {
 			return null;

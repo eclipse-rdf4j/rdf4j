@@ -12,9 +12,14 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -598,6 +603,52 @@ class LmdbOverlayFastPathQueryTest {
 				assertThat(actual).containsExactlyElementsOf(evaluate(connection, absent, false, false));
 			}
 		}
+	}
+
+	@Test
+	void certifiedIntegerProofUsesOnlyIncomingEndpointsAbovePageBudget() throws IOException {
+		long predicate = backing.valueStore().getId(P);
+		long keys = 4097L * 1024;
+		try (var view = direct.acquire(backing.getTripleStore().getDataRevision());
+				var bindings = mockConstruction(LmdbDirectNativeAdjacency.class, (binding, context) -> {
+					stubLargeDomain(binding, keys, BigInteger.ZERO);
+				})) {
+			var domain = direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true);
+			assertThat(bindings.constructed()).as("no outgoing scan for a certified incoming domain").hasSize(1);
+			var incoming = bindings.constructed().get(0);
+			verify(incoming, never()).openPageCursor();
+			verify(incoming).keyAt(0);
+			verify(incoming).keyAt(keys - 1);
+			assertThat(domain).isNotNull();
+			assertThat(domain.minValue()).isEqualTo(-5_000_000);
+			assertThat(domain.maxValue()).isEqualTo(5_000_000);
+		}
+	}
+
+	@Test
+	void uncertifiedLargeDomainCannotRelyOnOrderedEndpoints() throws IOException {
+		long predicate = backing.valueStore().getId(P);
+		long keys = 4097L * 1024;
+		try (var view = direct.acquire(backing.getTripleStore().getDataRevision());
+				var bindings = mockConstruction(LmdbDirectNativeAdjacency.class, (binding, context) -> {
+					stubLargeDomain(binding, keys, null);
+				})) {
+			assertThat(direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true)).isNull();
+			assertThat(bindings.constructed()).hasSize(2);
+			verify(bindings.constructed().get(0), never()).keyAt(0);
+		}
+	}
+
+	private static void stubLargeDomain(LmdbDirectNativeAdjacency binding, long keys, BigInteger total) {
+		when(binding.hasPageDirectory()).thenReturn(true);
+		when(binding.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(binding.pageCount()).thenReturn(4097L);
+		when(binding.keyCount()).thenReturn(keys);
+		when(binding.integerSum()).thenReturn(total);
+		when(binding.keyAt(0))
+				.thenReturn(ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS - 5_000_000));
+		when(binding.keyAt(keys - 1))
+				.thenReturn(ValueIds.createId(ValueIds.T_ORD_LONG, ValueIds.ORDERED_BIAS + 5_000_000));
 	}
 
 	@Test
