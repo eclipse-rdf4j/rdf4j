@@ -58,7 +58,15 @@ final class LmdbNativeAdjacencyOverlap {
 		}
 		double fanout = stats.estimatedEdgeFanout().orElse(Double.NaN);
 		long rows = stats.rows().orElse(0);
-		return fanout >= 1 && fanout <= rows ? rows * fanout : Double.NaN;
+		return fanout >= 1 && fanout <= rows && matchesPopulation(a, rows) && matchesPopulation(b, rows)
+				? rows * fanout
+				: Double.NaN;
+	}
+
+	// Both products describe the complete quad planes. Do not replace a different input estimate with
+	// the full join, even if a second source of evidence (the optional synopsis) is available.
+	private static boolean matchesPopulation(PatternPlan pattern, long rows) {
+		return !Double.isFinite(pattern.staticEstimate) || pattern.staticEstimate == rows;
 	}
 
 	// Expected work only. A finite sample cannot certify absence or bound the number of results.
@@ -86,7 +94,8 @@ final class LmdbNativeAdjacencyOverlap {
 			return Double.NaN;
 		}
 		var second = metadata.degreeSynopsis(request(b, key));
-		if (second.isEmpty()) {
+		if (second.isEmpty() || !matchesPopulation(a, first.get().rows())
+				|| !matchesPopulation(b, second.get().rows())) {
 			return Double.NaN;
 		}
 		var result = estimate(List.of(first.get(), second.get()), null);

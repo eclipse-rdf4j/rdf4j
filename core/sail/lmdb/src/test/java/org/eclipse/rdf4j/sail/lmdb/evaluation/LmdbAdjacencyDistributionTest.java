@@ -178,6 +178,45 @@ class LmdbAdjacencyDistributionTest {
 		}
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "true,false", "false,true", "true,true" })
+	void fullPlaneProductsRequireBothInputPopulations(boolean moment, boolean synopsis) {
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var scope = new SnapshotScope();
+		when(source.accessMetadata()).thenReturn(new AccessMetadata() {
+			@Override
+			public SnapshotScope scope() {
+				return scope;
+			}
+
+			@Override
+			public AccessStatistics statistics(StorageRequest request) {
+				return new AccessStatistics(OptionalLong.of(6), OptionalLong.of(2), OptionalDouble.of(3),
+						OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT,
+						moment ? OptionalDouble.of(20D / 6) : OptionalDouble.empty());
+			}
+
+			@Override
+			public Optional<DegreeSynopsis> degreeSynopsis(StorageRequest request) {
+				return synopsis ? Optional.of(full(scope, new long[] { 4, 2 })) : Optional.empty();
+			}
+		});
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			var first = LmdbNativeFactorizedQuoteTest.edge(0, 1, 1, 6);
+			var second = LmdbNativeFactorizedQuoteTest.edge(0, 1, 2, 6);
+			assertThat(LmdbNativeAdjacencyOverlap.expectedProduct(first, second, row, 0)).isEqualTo(20D);
+			for (long estimate : new long[] { 2, 7 }) {
+				var changed = LmdbNativeFactorizedQuoteTest.edge(0, 1, 2, estimate);
+				assertThat(LmdbNativeAdjacencyOverlap.expectedProduct(first, changed, row, 0)).isNaN();
+				assertThat(LmdbNativeAdjacencyOverlap.expectedProduct(changed, first, row, 0)).isNaN();
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
 	@Test
 	void weightedPairUsesOnlyTheSharedSideOfTheCurrentSnapshot() {
 		var source = mock(NativeLmdbQuerySource.class);
