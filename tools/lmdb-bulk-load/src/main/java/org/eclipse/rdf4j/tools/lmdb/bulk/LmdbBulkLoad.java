@@ -351,7 +351,9 @@ public final class LmdbBulkLoad {
 				                                   resume or discard any unfinished load found nearby
 				  --input PATH|-                   RDF file, directory, or stdin; paths may repeat
 				  --format FORMAT                  RDF format name, extension, or MIME type
-				  --parser auto|fast|rio           Parser selection (default: auto)
+				  --parser auto|fast|trusted|rio   Parser selection (default: auto)
+				                                   trusted skips UTF-8, IRI and language-tag checks
+				                                   for prevalidated N-Triples or N-Quads only
 				  --base-uri URI                   Base URI; defaults to the input URI
 				  --statement-indexes SPEC         Comma-separated statement indexes
 				  --triple-term-indexes SPEC       Comma-separated RDF-star term indexes
@@ -547,7 +549,7 @@ public final class LmdbBulkLoad {
 			promptOptionalValue(values, recorded, "format", "RDF format", "infer from file name", input, output);
 			promptOptionalValue(values, recorded, "base-uri", "Base URI", "input URI", input, output);
 		}
-		promptOptionalValue(values, recorded, "parser", "Parser (auto, fast, or rio)", "auto", input, output);
+		promptOptionalValue(values, recorded, "parser", "Parser (auto, fast, trusted, or rio)", "auto", input, output);
 		if (!recorded.contains("statement-indexes")) {
 			output.println("Index fields: s=subject, p=predicate, o=object, c=context.");
 		}
@@ -1091,7 +1093,7 @@ public final class LmdbBulkLoad {
 		try {
 			return LmdbBulkLoader.ParserMode.valueOf(value.toUpperCase(Locale.ROOT));
 		} catch (IllegalArgumentException e) {
-			throw new UsageException("--parser must be auto, fast, or rio");
+			throw new UsageException("--parser must be auto, fast, trusted, or rio");
 		}
 	}
 

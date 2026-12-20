@@ -52,7 +52,14 @@ members or applies the general dispatcher's other compression codecs. This
 boundary applies only to input parsing; intermediate bulk-load artifacts have
 their own compression options below.
 
-Options select parser mode (`auto`, `fast`, or `rio`), statement and triple-term
+Use `--parser trusted` only for prevalidated UTF-8 N-Triples or N-Quads.
+This uses the fast parser and retains parallel staging when resources permit.
+It skips UTF-8 rescans of IRIs and literal labels and relaxes IRI character
+and language-tag checks. Invalid bytes or terms may reach the store.
+Escape decoding, term boundaries, nesting limits and native storage checks
+still apply. Resume a trusted load with the same mode.
+
+Options select parser mode (`auto`, `fast`, `trusted`, or `rio`), statement and triple-term
 index specifications, inline literal IDs, value-hash generation, a byte-sized
 memory budget (with KiB/MiB/GiB suffixes), power-of-two partition count,
 maximum staging/merge files, `workers`, `queue-batches`, a temporary-directory

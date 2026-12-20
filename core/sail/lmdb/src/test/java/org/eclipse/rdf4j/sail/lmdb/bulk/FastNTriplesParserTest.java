@@ -29,6 +29,40 @@ import org.junit.jupiter.api.Test;
 class FastNTriplesParserTest {
 
 	@Test
+	void trustedInputSkipsLexicalChecksButStillFramesAndDecodesTerms() throws IOException {
+		FastNTriplesParser trusted = new FastNTriplesParser(RDFFormat.NTRIPLES, () -> false, true);
+		for (String term : new String[] { "<urn:s|x>", "\"hello\"@123" }) {
+			String line = "<urn:s> <urn:p> " + term + " .\n";
+			assertInvalid(line);
+			byte[] bytes = line.getBytes(UTF_8);
+			assertEquals(1L, trusted.parseBlock(bytes, 0, bytes.length, 1L, (s, p, o, g) -> {
+			}));
+		}
+		for (String object : new String[] { "<urn:x", "<urn:x <urn:y>", "<urn:\\u0>", "<urn:\\uZZZZ>",
+				"<urn:\\U00110000>", "<urn:\\uD800>", "\"abc", "\"\\q\"", "\"\\U00110000\"", "\"x\"@",
+				"\"x\" <urn:g>", "\"x\" . junk" }) {
+			byte[] bytes = ("<urn:s> <urn:p> " + object + " .\n").getBytes(UTF_8);
+			assertThrows(RDFParseException.class, () -> trusted.parseBlock(bytes, 0, bytes.length, 1L,
+					(s, p, o, g) -> {
+						throw new AssertionError("Unexpected statement for " + object);
+					}), object);
+		}
+	}
+
+	@Test
+	void trustedInputPreservesFastParserEscapeSemantics() throws IOException {
+		String input = "<urn:\\u0073> <urn:p> \"\\uD800\\n\\uD83D\\uDE00\\\"\"@EN--ltr .\n";
+		byte[][] expected = parse(input);
+		FastNTriplesParser trusted = new FastNTriplesParser(RDFFormat.NTRIPLES, () -> false, true);
+		byte[] bytes = input.getBytes(UTF_8);
+		assertEquals(1L, trusted.parseBlock(bytes, 0, bytes.length, 1L, (s, p, o, g) -> {
+			assertArrayEquals(expected[0], s);
+			assertArrayEquals(expected[1], p);
+			assertArrayEquals(expected[2], o);
+		}));
+	}
+
+	@Test
 	void rejectsEightDigitUnicodeEscapesOutsideTheCodePointRange() {
 		assertInvalid("<http://example.org/\\UFFFFFF41> <urn:p> <urn:o> .\n");
 		assertInvalid("<http://example.org/\\UFFFFFF20> <urn:p> <urn:o> .\n");

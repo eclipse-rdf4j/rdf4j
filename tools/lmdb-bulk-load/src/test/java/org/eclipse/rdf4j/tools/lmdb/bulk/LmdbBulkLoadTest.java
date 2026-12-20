@@ -1262,6 +1262,23 @@ class LmdbBulkLoadTest {
 				.contains("compression=none");
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 4 })
+	void trustedParserUsesFastStaging(int workers) throws Exception {
+		Path input = temporaryDirectory.resolve("trusted.nt");
+		Files.writeString(input, "<urn:subject> <urn:predicate> <urn:trusted|iri> .\n");
+		ByteArrayOutputStream output = new ByteArrayOutputStream();
+		ByteArrayOutputStream errors = new ByteArrayOutputStream();
+		int exitCode = LmdbBulkLoad.run(new String[] {
+				"--store", temporaryDirectory.resolve("store").toString(),
+				"--input", input.toString(), "--parser", "trusted",
+				"--workers", Integer.toString(workers), "--partitions", "4", "--progress", "none"
+		}, new ByteArrayInputStream(new byte[0]), new PrintStream(output), new PrintStream(errors));
+
+		assertThat(exitCode).as(errors.toString(StandardCharsets.UTF_8)).isZero();
+		assertThat(output.toString(StandardCharsets.UTF_8)).contains("compression=staged=none");
+	}
+
 	@Test
 	void fastParserLoadsDefaultToUncompressedStaging() throws Exception {
 		Path input = temporaryDirectory.resolve("input.nt");

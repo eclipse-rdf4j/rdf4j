@@ -302,7 +302,7 @@ final class LmdbBulkLoaderEngine {
 	private static void parse(LmdbBulkLoader loader, BulkLoadWorkspace workspace, CanonicalStatementStager stager,
 			InputStream input, String baseUri, RDFFormat format, byte[] blankNodeScope) throws IOException {
 		if (useFastParser(loader, format)) {
-			FastNTriplesParser fastParser = new FastNTriplesParser(format, loader.cancellationSignal());
+			FastNTriplesParser fastParser = loader.fastParser(format);
 			fastParser.blankNodeScope(blankNodeScope);
 			fastParser.parse(input, (subject, predicate, object, context) -> {
 				stager.writeCanonicalStatement(subject, predicate, object, context);
@@ -371,7 +371,7 @@ final class LmdbBulkLoaderEngine {
 		if (FastNTriplesParser.supports(format)) {
 			return true;
 		}
-		if (loader.parserMode() == LmdbBulkLoader.ParserMode.FAST) {
+		if (loader.parserMode() != LmdbBulkLoader.ParserMode.AUTO) {
 			throw new IOException("Fast parser only supports N-Triples and N-Quads");
 		}
 		return false;

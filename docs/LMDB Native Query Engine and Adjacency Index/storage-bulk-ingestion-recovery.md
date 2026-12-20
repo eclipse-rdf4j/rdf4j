@@ -46,7 +46,7 @@ The builder defaults are captured when the loader is built. `memoryBudgetBytes` 
 
 | Builder option | Default | Units / effect |
 | --- | --- | --- |
-| `parserMode` | `AUTO` | Enum: `AUTO`, `FAST`, `RIO`. |
+| `parserMode` | `AUTO` | `AUTO`, `FAST`, `RIO`, or `TRUSTED`. Use [trusted mode](integration-bulk-loading.md) only for prevalidated UTF-8 N-Triples and N-Quads. A resume cannot switch into or out of trusted mode because it may reuse previously staged bytes. |
 | `memoryBudgetBytes` | `max(32 MiB, min(1,024 MiB, maxHeap / 4))` | Bytes used as the staged-work working budget. |
 | `partitionCount` | 256 | Positive power-of-two partitions. |
 | `maxOpenFiles` | 1,024 | Maximum bounded bucket/sort output handles. |

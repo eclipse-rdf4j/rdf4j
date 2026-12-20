@@ -48,6 +48,7 @@ final class FastNTriplesParser {
 	private static final byte[] RDF_DIRLANGSTRING = RDF.DIRLANGSTRING.stringValue().getBytes(StandardCharsets.UTF_8);
 
 	private final boolean parseQuads;
+	private final boolean trusted;
 	private final BooleanSupplier cancellationSignal;
 
 	private byte[] overflowLine = new byte[INITIAL_LINE_BYTES];
@@ -63,6 +64,11 @@ final class FastNTriplesParser {
 	private byte[] blankNodeScope;
 
 	FastNTriplesParser(RDFFormat format, BooleanSupplier cancellationSignal) {
+		this(format, cancellationSignal, false);
+	}
+
+	FastNTriplesParser(RDFFormat format, BooleanSupplier cancellationSignal, boolean trusted) {
+		this.trusted = trusted;
 		if (!supports(format)) {
 			throw new IllegalArgumentException("Fast parser only supports N-Triples and N-Quads");
 		}
@@ -318,8 +324,8 @@ final class FastNTriplesParser {
 			if (value == '\\') {
 				escaped = true;
 				i = validateUnicodeEscape(i);
-			} else if (value <= 0x20 || value == '<' || value == '"' || value == '{' || value == '}'
-					|| value == '|' || value == '^' || value == '`') {
+			} else if (value == '<' || !trusted && (value <= 0x20 || value == '"' || value == '{' || value == '}'
+					|| value == '|' || value == '^' || value == '`')) {
 				throw error("Invalid character in IRI", i);
 			}
 		}
@@ -466,7 +472,9 @@ final class FastNTriplesParser {
 			if (languageEnd == languageStart) {
 				throw error("Expected language tag before base direction", lexicalStart);
 			}
-			validateLanguageTag(languageStart, languageEnd);
+			if (!trusted) {
+				validateLanguageTag(languageStart, languageEnd);
+			}
 			language = lowercaseAscii(activeLine, languageStart, languageEnd - languageStart);
 		} else if (cursor + 1 < lineEnd && activeLine[cursor] == '^' && activeLine[cursor + 1] == '^') {
 			byte[] datatypeIri = parseIri(cursor + 2);
@@ -522,7 +530,14 @@ final class FastNTriplesParser {
 			throw error("Expected Unicode escape sequence", cursor);
 		}
 		int digits = activeLine[cursor + 1] == 'u' ? 4 : 8;
-		unicodeCodePoint(cursor, digits);
+		// decodeIri checks each scalar while decoding. Always bound the escape before skipping its digits.
+		if (trusted) {
+			if (cursor + digits + 1 >= lineEnd) {
+				throw error("Incomplete Unicode escape sequence", cursor);
+			}
+		} else {
+			unicodeCodePoint(cursor, digits);
+		}
 		return cursor + digits + 1;
 	}
 
@@ -721,6 +736,9 @@ final class FastNTriplesParser {
 	}
 
 	private void validateUtf8(byte[] bytes, int offset, int length, int errorColumn) {
+		if (trusted) {
+			return;
+		}
 		int end = offset + length;
 		while (offset < end) {
 			if (bytes[offset] >= 0) {

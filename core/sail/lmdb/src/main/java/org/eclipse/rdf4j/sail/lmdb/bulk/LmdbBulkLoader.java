@@ -203,6 +203,10 @@ public final class LmdbBulkLoader {
 		return parserMode;
 	}
 
+	FastNTriplesParser fastParser(RDFFormat format) {
+		return new FastNTriplesParser(format, cancellationSignal, parserMode == ParserMode.TRUSTED);
+	}
+
 	long memoryBudgetBytes() {
 		return memoryBudgetBytes;
 	}
@@ -293,7 +297,12 @@ public final class LmdbBulkLoader {
 	public enum ParserMode {
 		AUTO,
 		FAST,
-		RIO
+		RIO,
+		/**
+		 * Use the fast parser only for previously validated UTF-8 N-Triples or N-Quads. Skips UTF-8 rescans and lexical
+		 * IRI and language-tag checks. Malformed input can produce invalid stored terms.
+		 */
+		TRUSTED
 	}
 
 	/**

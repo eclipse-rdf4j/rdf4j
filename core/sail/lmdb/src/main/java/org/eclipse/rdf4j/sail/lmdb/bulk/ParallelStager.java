@@ -131,7 +131,7 @@ final class ParallelStager {
 		long commitMemoryBytes = commitMemoryBytes(loader, blockBytes);
 		ConcurrentLinkedQueue<Shard> shards = new ConcurrentLinkedQueue<>();
 		ThreadLocal<Shard> shard = ThreadLocal.withInitial(() -> {
-			Shard created = new Shard(partitionCount, frontCacheCapacity, loader.cancellationSignal());
+			Shard created = new Shard(loader, frontCacheCapacity);
 			shards.add(created);
 			return created;
 		});
@@ -331,7 +331,7 @@ final class ParallelStager {
 	/** Per-worker staging state, reused for every block the worker stages. */
 	private static final class Shard {
 		private final int partitionCount;
-		private final BooleanSupplier cancellationSignal;
+		private final LmdbBulkLoader loader;
 		private final CanonicalStatementStager.FrontCache frontCache;
 		private final Map<CanonicalStatementStager.ByteKey, long[]> predicateCounts = new HashMap<>();
 		private final Map<RDFFormat, FastNTriplesParser> parsers = new HashMap<>();
@@ -343,9 +343,9 @@ final class ParallelStager {
 		private final int[] lastKeyOffsets = new int[StagedComponentBuckets.COMPONENTS];
 		private final int[] lastKeyLengths = new int[StagedComponentBuckets.COMPONENTS];
 
-		private Shard(int partitionCount, int frontCacheCapacity, BooleanSupplier cancellationSignal) {
-			this.partitionCount = partitionCount;
-			this.cancellationSignal = cancellationSignal;
+		private Shard(LmdbBulkLoader loader, int frontCacheCapacity) {
+			this.partitionCount = loader.partitionCount();
+			this.loader = loader;
 			this.frontCache = new CanonicalStatementStager.FrontCache(frontCacheCapacity);
 			this.components = new RecordBuffer[partitionCount];
 			this.values = new RecordBuffer[partitionCount];
@@ -363,8 +363,7 @@ final class ParallelStager {
 				components[partition].reset();
 				values[partition].reset();
 			}
-			FastNTriplesParser parser = parsers.computeIfAbsent(block.input().format(),
-					format -> new FastNTriplesParser(format, cancellationSignal));
+			FastNTriplesParser parser = parsers.computeIfAbsent(block.input().format(), loader::fastParser);
 			parser.blankNodeScope(block.input().blankNodeScope());
 			long ordinalBase = block.sequence() << 32;
 			long[] index = { 0L };
