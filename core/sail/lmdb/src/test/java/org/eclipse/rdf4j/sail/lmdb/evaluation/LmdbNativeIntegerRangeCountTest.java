@@ -29,6 +29,36 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbNativeIntegerRangeCountTest {
 	@Test
+	void pricesSkewedObjectRangesUsingVisibleQuadCounts(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		try (var con = repo.getConnection()) {
+			var vf = con.getValueFactory();
+			var p = vf.createIRI("urn:score");
+			var graph = vf.createIRI("urn:graph");
+			con.begin();
+			for (int i = 0; i < 4096; i++) {
+				con.add(vf.createIRI("urn:s:" + i), p, vf.createLiteral(0));
+			}
+			var subject = vf.createIRI("urn:tail");
+			con.add(subject, p, vf.createLiteral(999));
+			con.add(subject, p, vf.createLiteral(1000));
+			con.add(subject, p, vf.createLiteral(1000), graph);
+			con.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:score> ?v FILTER (?v >= 500) }";
+			check(con, query, 3, true);
+			String plan = con.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+			assertThat(plan).contains("adjacencyRangeRunsActual=2", "estimate=3.0)");
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
 	void pushedRangeUsesPhysicalQuadRanks(@TempDir File dir) {
 		check(dir);
 	}

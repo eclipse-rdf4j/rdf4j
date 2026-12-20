@@ -14094,6 +14094,15 @@ class LmdbSailStore implements SailStore {
 					OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT);
 		}
 		long predicate = request.predicate();
+		if (request.range() != null && explicit && adjacencyView != null && predicate > 0 && !request.bySubject()
+				&& request.subject() == LmdbValue.UNKNOWN_ID && request.object() == LmdbValue.UNKNOWN_ID
+				&& request.context() == LmdbValue.UNKNOWN_ID && request.graphScope() == GraphScope.QUADS
+				&& request.order() == null) {
+			var exact = directAdjacency.planningObjectRangeStatistics(adjacencyView, predicate, request.range());
+			if (exact != null) {
+				return exact;
+			}
+		}
 		if (!unrestrictedQuads(request) || predicate <= 0 || request.subject() >= 0 || request.object() >= 0) {
 			return AccessMetadata.UNAVAILABLE.statistics(request);
 		}

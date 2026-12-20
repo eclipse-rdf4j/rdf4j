@@ -173,8 +173,10 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (range == null) {
 			return null;
 		}
-		double estimate = rangedEstimate(base.staticEstimate, domain.minValue(), domain.maxValue(),
-				filter.operator, filter.constant);
+		long rows = exactObjectRangeRows(base, range);
+		double estimate = rows >= 0 ? rows
+				: rangedEstimate(base.staticEstimate, domain.minValue(), domain.maxValue(),
+						filter.operator, filter.constant);
 		return new PatternPlan(base.s, base.p, base.o, base.c, base.contexts, base.namedContextScope,
 				base.statementOrder, domain.indexFieldSeq(), range, estimate, base.accessProfile, base.population);
 	}
@@ -394,6 +396,19 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 			}
 		}
 		return null;
+	}
+
+	private long exactObjectRangeRows(PatternPlan base, LmdbKeyRange range) {
+		if (range.firstVaryingField() != TripleIndex.OBJ_IDX || !LmdbNativeValueRunExtrema.unrestricted(base)) {
+			return -1L;
+		}
+		var metadata = source.accessMetadata();
+		if (metadata == null || metadata == AccessMetadata.UNAVAILABLE) {
+			return -1L;
+		}
+		var stats = metadata.statistics(new StorageRequest(UNKNOWN, base.p.constant, UNKNOWN, UNKNOWN, false,
+				GraphScope.QUADS, null, range));
+		return stats.evidence() == NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT ? stats.rows().orElse(-1L) : -1L;
 	}
 
 	private double rangedEstimate(double base, long min, long max, Compare.CompareOp operator, long constant) {
