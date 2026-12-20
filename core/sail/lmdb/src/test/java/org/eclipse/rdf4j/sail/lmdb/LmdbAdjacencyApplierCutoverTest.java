@@ -148,6 +148,16 @@ class LmdbAdjacencyApplierCutoverTest {
 
 	@Test
 	void sealedCommitDuringPinnedScanIsInTheFirstPublication() throws Exception {
+		assertFirstPublication(0, 1, 2);
+	}
+
+	@Test
+	void replayOntoNonemptyBaseRetainsEveryRevisionAcrossFold() throws Exception {
+		// Cross a full CSF page while changing the same row in every generation.
+		assertFirstPublication(1, 8, 128);
+	}
+
+	private void assertFirstPublication(int seedRows, int revisions, int batchSize) throws Exception {
 		var armed = new AtomicBoolean();
 		var pinned = new CountDownLatch(1);
 		var sealed = new CountDownLatch(1);
@@ -179,29 +189,29 @@ class LmdbAdjacencyApplierCutoverTest {
 			tripleStore = triples;
 			store = direct;
 			triples.setDirectAdjacencyCommitHooks(store.commitListener(), store.newCommitDelta());
-			long base = triples.getDataRevision();
 			long subject = ValueIds.createId(ValueIds.T_URI, 1);
 			long predicate = ValueIds.createId(ValueIds.T_URI, 2);
 			store.pauseApplierForTest(true);
 			store.committersWaitWhilePausedForTest(false);
+			if (seedRows > 0) {
+				appendObjects(subject, predicate, 0, seedRows);
+			}
+			long base = triples.getDataRevision();
 			try {
 				armed.set(true);
 				store.requestRebuild();
 				stepUntilBuildSubmitted();
-				assertThat(pinned.await(30, TimeUnit.SECONDS)).as("build pinned the empty database").isTrue();
-				triples.startTransaction();
-				triples.storeTriple(subject, predicate, ValueIds.createId(ValueIds.T_URI, 3), 0, true);
-				triples.storeTriple(subject, predicate, ValueIds.createId(ValueIds.T_URI, 4), 0, true);
-				triples.commit();
-				store.applyCommitted(triples.drainDirectAdjacencyCommitDelta(), false);
-				assertThat(store.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
-				assertThat(triples.adjacencyCommitLog().record(base + 1).sealedKind())
-						.isEqualTo(AdjacencyCommitLog.Kind.DELTA);
+				assertThat(pinned.await(30, TimeUnit.SECONDS)).as("build pinned the database").isTrue();
+				for (int i = 0; i < revisions; i++) {
+					appendObjects(subject, predicate, seedRows + i * batchSize, batchSize);
+					assertThat(triples.adjacencyCommitLog().record(base + i + 1).sealedKind())
+							.isEqualTo(AdjacencyCommitLog.Kind.DELTA);
+				}
 			} finally {
 				sealed.countDown();
 			}
 			long head = triples.getDataRevision();
-			assertThat(head).isEqualTo(base + 1);
+			assertThat(head).isEqualTo(base + revisions);
 			assertThat(store.awaitWorkersIdleForTest(30, TimeUnit.SECONDS)).isTrue();
 			assertThat(store.applierStateForTest().base()).isNull();
 			// Stop at onBuilt. A later applyNext must not be able to satisfy the assertions.
@@ -211,17 +221,53 @@ class LmdbAdjacencyApplierCutoverTest {
 			assertThat(published.minSnapshotRevision()).isEqualTo(base);
 			assertThat(published.base().baseRevision()).isEqualTo(base);
 			assertThat(published.appliedRevision()).isEqualTo(head);
-			assertThat(published.overlays().generationCount()).isOne();
+			assertThat(published.overlays().generationCount()).isEqualTo(revisions);
+			int rows = seedRows + revisions * batchSize;
+			List<long[]> expected;
 			try (var view = store.acquire(head);
 					var txn = triples.getTxnManager().createReadTxnPinned(triples::getDataRevision)) {
 				assertThat(txn.snapshotRevision()).isEqualTo(head);
-				assertThat(store.exactDegreeSquareSum(view, predicate, true, true)).hasValue(4L);
-				assertThat(store.exactDegreeSquareSum(view, predicate, false, true)).hasValue(2L);
-				assertThat(probe(view, txn, subject, predicate)).hasSize(2)
+				assertThat(store.exactDegreeSquareSum(view, predicate, true, true)).hasValue((long) rows * rows);
+				assertThat(store.exactDegreeSquareSum(view, predicate, false, true)).hasValue(rows);
+				expected = lmdbRows(txn, subject, predicate);
+				assertThat(probe(view, txn, subject, predicate)).hasSize(rows)
 						.usingRecursiveComparison()
-						.isEqualTo(lmdbRows(txn, subject, predicate));
+						.isEqualTo(expected);
+			}
+			if (seedRows > 0) {
+				for (int i = 0; i < revisions; i++) {
+					try (var historical = store.acquire(base + i)) {
+						assertThat(historical.isExact()).isTrue();
+						// Objects were appended in ascending ID order, so each revision is an exact prefix.
+						assertThat(probe(historical, null, subject, predicate)).usingRecursiveComparison()
+								.isEqualTo(expected.subList(0, seedRows + i * batchSize));
+					}
+				}
+				try (var retained = store.acquire(head - 1)) {
+					assertThat(retained.isExact()).isTrue();
+					store.pauseApplierForTest(false);
+					store.consolidateNowForTest();
+					assertThat(store.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+					assertThat(store.applierStateForTest().base().baseRevision()).isEqualTo(head);
+					assertThat(probe(retained, null, subject, predicate)).usingRecursiveComparison()
+							.isEqualTo(expected.subList(0, rows - batchSize));
+					assertThat(store.snapshotMetrics().retainedOldGenerationBytes).isPositive();
+				}
+				assertThat(store.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(store.snapshotMetrics().retainedOldGenerationBytes).isZero();
 			}
 		}
+		assertThat(store.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	private void appendObjects(long subject, long predicate, int first, int count) throws IOException {
+		tripleStore.startTransaction();
+		for (int i = first; i < first + count; i++) {
+			tripleStore.storeTriple(subject, predicate, ValueIds.createId(ValueIds.T_URI, 3 + i), 0, true);
+		}
+		tripleStore.commit();
+		store.applyCommitted(tripleStore.drainDirectAdjacencyCommitDelta(), false);
+		assertThat(store.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
 	}
 
 	@Test
