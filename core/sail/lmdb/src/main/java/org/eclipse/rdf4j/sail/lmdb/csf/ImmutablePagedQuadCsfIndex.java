@@ -5661,6 +5661,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		private final class Words implements RootWordCursor {
+			private final int startRank;
+			private final long upper;
 			private final Runnable poll;
 			private final long from;
 			private final long to;
@@ -5681,7 +5683,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				to = slot(upper);
 				next = Math.max(from >>> 6, route.domain.firstWordIndex());
 				limit = Math.min((to + 63) >>> 6, route.domain.wordLimit());
-				endRank = (int) route.domain.lowerBound(lower, rows);
+				startRank = (int) route.domain.lowerBound(lower, rows);
+				endRank = startRank;
+				this.upper = upper;
+			}
+
+			@Override
+			public long exactQuadCount() {
+				ensureOpen();
+				long limitRank = route.domain.lowerBound(upper, rows);
+				return quadsBeforeKey(limitRank) - quadsBeforeKey(startRank);
 			}
 
 			private static long slot(long key) {

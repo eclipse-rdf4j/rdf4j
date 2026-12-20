@@ -199,10 +199,78 @@ class LmdbNativeStructuralKernelTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void sparseWitnessSkipsUnmatchedRanks() {
+		for (var op : new Op[] { Op.OPTIONAL, Op.NOT_EXISTS }) {
+			var program = new LmdbNativeStructuralKernel(new Binary(op, A, B), 2, 0, false);
+			var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+			assertThat(compiled).isNotSameAs(program);
+			for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+				try (var a = starWord(0b1110, true, 8, 8); var b = starWord(0b0100, true, 2, 4)) {
+					a.countEntries = new StructuralCountCursor.CountEntries();
+					assertThat(kernel.count(new StructuralCountCursor[] { a, b }, program::wide))
+							.isEqualTo(BigInteger.valueOf(op == Op.OPTIONAL ? 4 : 2));
+					assertThat(a.countEntries.rootWordRows).isEqualTo(op == Op.OPTIONAL ? 3 : 2);
+				} finally {
+					kernel.close();
+				}
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void sparseWitnessReadsOnlyOverlappingWeights() {
+		for (var op : new Op[] { Op.OPTIONAL, Op.NOT_EXISTS }) {
+			var program = new LmdbNativeStructuralKernel(new Binary(op, A, B), 2, 0, false);
+			var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+			assertThat(compiled).isNotSameAs(program);
+			for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+				var left = mock(NativeAdjacency.RootWordCursor.class);
+				when(left.exactQuadCount()).thenReturn(9L);
+				when(left.degree(3L)).thenThrow(new AssertionError("read before overlap"));
+				when(left.degree(4L)).thenReturn(3L);
+				when(left.degree(5L)).thenThrow(new AssertionError("read after overlap"));
+				var right = mock(NativeAdjacency.RootWordCursor.class);
+				if (op == Op.OPTIONAL) {
+					when(right.degree(3L)).thenReturn(Long.MAX_VALUE);
+				} else {
+					when(right.degree(3L)).thenThrow(new AssertionError("read witness weight"));
+				}
+				try (var a = starWord(left, 0b1110, true, 8, 16); var b = starWord(right, 0b0100, true, 4, -1)) {
+					a.countEntries = new StructuralCountCursor.CountEntries();
+					var expected = op == Op.OPTIONAL
+							? BigInteger.valueOf(Long.MAX_VALUE)
+									.multiply(BigInteger.valueOf(3))
+									.add(BigInteger.valueOf(6))
+							: BigInteger.valueOf(6);
+					assertThat(kernel.count(new StructuralCountCursor[] { a, b }, program::wide)).isEqualTo(expected);
+					assertThat(a.countEntries.rootWordRows).isEqualTo(op == Op.OPTIONAL ? 3 : 2);
+				} finally {
+					kernel.close();
+				}
+			}
+		}
+	}
+
 	private static StructuralCountCursor starWord(long mask, boolean nonempty, long keys, long quads) {
+		var word = mock(NativeAdjacency.RootWordCursor.class);
+		if (nonempty && keys > 0 && keys == quads) {
+			when(word.firstRank()).thenThrow(new AssertionError("unit input accessed rank"));
+		} else {
+			when(word.degree(3L)).thenReturn(2L);
+			when(word.degree(4L)).thenReturn(3L);
+		}
+		return starWord(word, mask, nonempty, keys, quads);
+	}
+
+	private static StructuralCountCursor starWord(NativeAdjacency.RootWordCursor word, long mask, boolean nonempty,
+			long keys, long quads) {
 		var adjacency = mock(NativeAdjacency.class);
 		var pages = mock(AdjacencyPageCursor.class);
-		var word = mock(NativeAdjacency.RootWordCursor.class);
 		when(adjacency.openPageCursor()).thenReturn(pages);
 		when(adjacency.openRootWordCursor(raw(65), raw(68), null)).thenReturn(word);
 		when(adjacency.keysImplyNonEmptyRuns()).thenReturn(nonempty);
@@ -211,12 +279,8 @@ class LmdbNativeStructuralKernelTest {
 		when(word.advance()).thenReturn(true, false);
 		when(word.wordIndex()).thenReturn(1L);
 		when(word.membership()).thenReturn(mask);
-		if (nonempty && keys > 0 && keys == quads) {
-			when(word.firstRank()).thenThrow(new AssertionError("unit input accessed rank"));
-		} else {
+		if (!nonempty || keys <= 0 || keys != quads) {
 			when(word.firstRank()).thenReturn(3L);
-			when(word.degree(3L)).thenReturn(2L);
-			when(word.degree(4L)).thenReturn(3L);
 		}
 		return StructuralCountCursor.open(adjacency, raw(65), raw(68), false, null);
 	}

@@ -2816,6 +2816,11 @@ public interface NativeLmdbQuerySource {
 			/** Two bits per resource ordinal, IRI then blank node, starting at ordinal wordIndex() * 32. */
 			long membership();
 
+			/** Exact sum of degrees over this cursor's entire clipped range, or -1 when unavailable. */
+			default long exactQuadCount() {
+				return -1L;
+			}
+
 			/** Partition rank of the lowest set bit in this clipped word. */
 			long firstRank();
 

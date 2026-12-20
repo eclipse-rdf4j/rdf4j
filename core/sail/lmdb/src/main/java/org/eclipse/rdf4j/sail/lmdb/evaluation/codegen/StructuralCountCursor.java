@@ -371,6 +371,14 @@ public final class StructuralCountCursor implements AutoCloseable {
 			if (witness == null) {
 				return null;
 			}
+			// For sparse witnesses, count one copy of the left bag first. Only overlapping
+			// lanes can add OPTIONAL copies or remove anti-join copies.
+			long leftKeys = optional || exclude ? driver.adjacency.keyCount() : -1;
+			long rightKeys = leftKeys > 0 ? inputs[1 - left].adjacency.keyCount() : -1;
+			boolean sparse = rightKeys >= 0 && rightKeys <= leftKeys / 2;
+			boolean unit = sparse && driver.hasUnitDegrees();
+			long base = sparse && !unit ? root.exactQuadCount() : -1;
+			boolean adjust = unit || base > 0;
 			long total = 0;
 			long matched = 0;
 			BigInteger high = BigInteger.ZERO;
@@ -386,11 +394,17 @@ public final class StructuralCountCursor implements AutoCloseable {
 				long original = root.membership();
 				long mask = optional ? original : original & (exclude ? ~right : right);
 				matched += Long.bitCount(mask);
+				if (adjust) {
+					mask = unit && exclude ? 0 : original & right;
+				}
 				while (mask != 0) {
 					long bit = Long.lowestOneBit(mask);
 					mask ^= bit;
-					long weight = degree(root, original, bit);
+					long weight = unit ? 1L : degree(root, original, bit);
 					long factor = optional && (right & bit) != 0 ? degree(witness, right, bit) : 1L;
+					if (adjust && optional) {
+						factor--;
+					}
 					try {
 						total = Math.addExact(total, Math.multiplyExact(weight, factor));
 					} catch (ArithmeticException overflow) {
@@ -403,7 +417,12 @@ public final class StructuralCountCursor implements AutoCloseable {
 			if (inputs[0].countEntries != null) {
 				inputs[0].countEntries.rootWordRows += matched;
 			}
-			return high.add(BigInteger.valueOf(total));
+			BigInteger sum = high.add(BigInteger.valueOf(total));
+			if (!adjust) {
+				return sum;
+			}
+			BigInteger initial = BigInteger.valueOf(unit ? matched : base);
+			return optional ? initial.add(sum) : initial.subtract(sum);
 		}
 	}
 

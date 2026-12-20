@@ -125,6 +125,49 @@ class CsfRootDomainTest {
 	}
 
 	@Test
+	void clippedWordTotalsArePartitionRelativeAcrossPagesAndContexts() {
+		try (var index = ImmutablePagedQuadCsfIndex.sizingBuilder(2)) {
+			feedContexts(index);
+			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(index.finishPlan())) {
+				feedContexts(builder);
+				try (var built = builder.finishIndex()) {
+					var keys = built.keyDomain(1, 0);
+					for (int start : new int[] { 0, 1, 63, 64, 1023, 1025, 2048 }) {
+						for (int end : new int[] { start, Math.min(2048, start + 65), 2048 }) {
+							long expected = 0;
+							for (int row = start; row < end; row++) {
+								expected += 1 + row % 3;
+							}
+							try (var words = keys.openRootWordCursor(key(start), key(end), null)) {
+								assertThat(words.exactQuadCount()).isEqualTo(expected);
+								long observed = 0;
+								while (words.advance()) {
+									for (int i = 0; i < Long.bitCount(words.membership()); i++) {
+										observed += words.degree(words.firstRank() + i);
+									}
+								}
+								assertThat(observed).isEqualTo(expected);
+								assertThat(words.exactQuadCount()).isEqualTo(expected);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	private static void feedContexts(ImmutablePagedQuadCsfIndex.Builder builder) {
+		feedPartition(builder, 0);
+		for (int row = 0; row < 2048; row++) {
+			builder.beginRow(1, 0, key(row));
+			for (int context = 0; context <= row % 3; context++) {
+				builder.pair(130, key(context + 1));
+			}
+			builder.endRow();
+		}
+	}
+
+	@Test
 	void logicalWordsReadRankedDegreesWithoutRootCopiesOrPayloadBinding() {
 		long before = CsfAdaptiveMemory.claimedBytes();
 		try (var index = build()) {

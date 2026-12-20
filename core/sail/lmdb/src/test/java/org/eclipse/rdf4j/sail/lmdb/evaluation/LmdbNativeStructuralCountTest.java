@@ -491,7 +491,9 @@ class LmdbNativeStructuralCountTest {
 		check(body, count(body, "nestedLoop"));
 	}
 
+	// Keep the mixed-tag word in one eligible batch regardless of the host CPU count.
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "4")
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
@@ -501,7 +503,9 @@ class LmdbNativeStructuralCountTest {
 		checkBoundaryReaders("Interpreted");
 	}
 
+	// Keep the mixed-tag word in one eligible batch regardless of the host CPU count.
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "4")
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
@@ -627,6 +631,7 @@ class LmdbNativeStructuralCountTest {
 			var vf = connection.getValueFactory();
 			var a = vf.createIRI("urn:ex:left");
 			var b = vf.createIRI("urn:ex:right");
+			var sparse = vf.createIRI("urn:ex:sparse");
 			var g1 = vf.createIRI("urn:ex:g1");
 			var g2 = vf.createIRI("urn:ex:g2");
 			var x = vf.createIRI("urn:ex:x");
@@ -635,6 +640,10 @@ class LmdbNativeStructuralCountTest {
 				var root = vf.createIRI("urn:ex:outer" + i);
 				connection.add(root, a, x, g1);
 				connection.add(root, a, x, g2);
+				if (i % 2 == 1) {
+					connection.add(root, sparse, x, g1);
+					connection.add(root, sparse, x, g2);
+				}
 				if (i < 192) {
 					connection.add(root, b, x, g1);
 					connection.add(root, b, x, g2);
@@ -658,6 +667,10 @@ class LmdbNativeStructuralCountTest {
 					checkStarRoute(connection, optional, backend, total, 257, route);
 					checkStarRoute(connection, exists, backend, 384, 192, route);
 					checkStarRoute(connection, minus, backend, 130, 65, route);
+					checkStarRoute(connection, "?s :left ?a OPTIONAL { ?s :sparse ?b }", backend,
+							128 * 4 + 129 * 2, 257, route);
+					checkStarRoute(connection, "?s :left ?a MINUS { ?s :sparse ?b }", backend,
+							129 * 2, 129, route);
 				}
 			}
 			AdjacencyEngagementTestAccess.eagerFolding(store, false);
