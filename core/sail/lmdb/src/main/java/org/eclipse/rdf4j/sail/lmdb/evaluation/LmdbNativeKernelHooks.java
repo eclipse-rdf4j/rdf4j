@@ -433,6 +433,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				predicate = LmdbNativePagePredicate.prefix(recipe.operation().startsNeedle());
 				if (predicate != null) {
 					sumOfTrue = bind;
+				} else {
+					// Suffix membership can only prove a zero contribution, never a match.
+					predicate = LmdbNativePagePredicate.suffix(scan.suffixUnit());
 				}
 			}
 		}

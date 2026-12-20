@@ -104,6 +104,15 @@ final class NativeLexicalOps {
 		return startsText;
 	}
 
+	/** A transformed operand does not necessarily end in the original label's last UTF-16 unit. */
+	int suffixUnit() {
+		if (kind != Kind.ENDS || needle.length == 0) {
+			return -1;
+		}
+		int point = needle[needle.length - 1];
+		return Character.isSupplementaryCodePoint(point) ? Character.lowSurrogate(point) : point;
+	}
+
 	/** Composed stages may consult the current locale and prefix checks feed page learning on every row. */
 	boolean canReuseIriResult() {
 		return pipeline == null && kind != Kind.STARTS;

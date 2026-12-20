@@ -96,6 +96,14 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 		}
 	}
 
+	static LmdbNativePagePredicate suffix(int unit) {
+		if (unit < 0) {
+			return null;
+		}
+		long last = 1L << unit;
+		return new LmdbNativePagePredicate(true, (b, page) -> b != null && excludes(b, 7, last) ? -1 : 0);
+	}
+
 	static LmdbNativePagePredicate prefix(String needle) {
 		if (needle == null || needle.isEmpty()) {
 			return null;
@@ -313,8 +321,7 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			if (needle == null || needle.isEmpty()) {
 				return null;
 			}
-			long last = 1L << needle.charAt(needle.length() - 1);
-			return new LmdbNativePagePredicate(true, (b, page) -> b != null && excludes(b, 7, last) ? -1 : 0);
+			return suffix(needle.charAt(needle.length() - 1));
 		}
 		var predicate = prefix(needle);
 		// An IRI is a valid string operand only under STR. Keep this proof out of combinations
