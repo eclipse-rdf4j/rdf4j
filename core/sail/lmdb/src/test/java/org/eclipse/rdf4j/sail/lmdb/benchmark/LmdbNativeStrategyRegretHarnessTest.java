@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 
 /**
@@ -66,6 +67,9 @@ import org.junit.jupiter.api.parallel.Isolated;
 @Isolated
 @EnabledIfSystemProperty(named = "rdf4j.lmdb.regret.enabled", matches = "true")
 class LmdbNativeStrategyRegretHarnessTest {
+
+	@TempDir
+	Path temporaryRoot;
 
 	private static final String PREFIX = "rdf4j.lmdb.regret.";
 	private static final int PEOPLE = Integer.getInteger("rdf4j.lmdb.regret.people", 3000);
@@ -153,7 +157,7 @@ class LmdbNativeStrategyRegretHarnessTest {
 	private void measureConfiguration(String indexes, boolean adjacency, Map<String, String> queries,
 			Protocol protocol, List<Timing> timings, Map<String, WinnerControl> controls, Path output)
 			throws Exception {
-		Path dataDir = Files.createTempDirectory("rdf4j-lmdb-regret");
+		Path dataDir = Files.createTempDirectory(temporaryRoot, "rdf4j-lmdb-regret");
 		LmdbStoreConfig config = new LmdbStoreConfig(indexes)
 				.setForceSync(false)
 				.setNativeEvaluationEnabled(true)
@@ -164,8 +168,8 @@ class LmdbNativeStrategyRegretHarnessTest {
 		}
 		LmdbStore store = new LmdbStore(dataDir.toFile(), config);
 		SailRepository repository = new SailRepository(store);
-		repository.init();
 		try {
+			repository.init();
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				new FoafCliqueDataGenerator(PEOPLE, 30, 3, 5, PEOPLE * 3, SEED).populate(connection);
 			}

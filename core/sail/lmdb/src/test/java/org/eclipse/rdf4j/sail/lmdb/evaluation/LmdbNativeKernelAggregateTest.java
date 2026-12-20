@@ -19,7 +19,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.math.BigInteger;
-import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -27,7 +26,6 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
-import org.apache.commons.io.FileUtils;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -54,6 +52,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
@@ -250,11 +249,10 @@ public class LmdbNativeKernelAggregateTest {
 			+ "  FILTER NOT EXISTS { ?a ex:knows ?c . ?c ex:label ?l . FILTER(?l = ?bad) } }";
 
 	private final Map<String, String> savedProperties = new TreeMap<>();
-	private File dataDir;
 	private SailRepository repository;
 
 	@BeforeAll
-	public void setUp() throws Exception {
+	public void setUp(@TempDir File dataDir) {
 		save(NATIVE_FLAG, "true");
 		save(WCOJ_FLAG, "false");
 		save("rdf4j.lmdb.prefixRun.enabled", "false");
@@ -272,7 +270,6 @@ public class LmdbNativeKernelAggregateTest {
 		save("rdf4j.lmdb.janinoCodegen.debug", "true");
 		save(LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, "target/kernel-dump");
 
-		dataDir = Files.createTempDirectory("rdf4j-ir-aggregate").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true);
@@ -429,12 +426,9 @@ public class LmdbNativeKernelAggregateTest {
 	}
 
 	@AfterAll
-	public void tearDown() throws Exception {
+	public void tearDown() {
 		if (repository != null) {
 			repository.shutDown();
-		}
-		if (dataDir != null) {
-			FileUtils.deleteDirectory(dataDir);
 		}
 		for (Map.Entry<String, String> entry : savedProperties.entrySet()) {
 			if (entry.getValue() == null) {

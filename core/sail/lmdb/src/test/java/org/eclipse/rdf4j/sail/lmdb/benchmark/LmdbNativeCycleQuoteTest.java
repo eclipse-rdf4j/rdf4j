@@ -14,12 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb.benchmark;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Comparator;
 import java.util.Map;
-import java.util.stream.Stream;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -30,6 +27,7 @@ import org.eclipse.rdf4j.sail.lmdb.NativeProposalFeatures;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * On a FOAF clique store with the direct-adjacency index, the packed f-tree aggregate's quote for a grouped 3-cycle
@@ -47,8 +45,11 @@ class LmdbNativeCycleQuoteTest {
 	private static final String PACKED_ROWS = "packedFtree(serial)";
 	private static final String PACKED_AGGREGATE = "packedFtreeAggregate(serial)";
 
+	@TempDir
+	Path dataDir;
+
 	@Test
-	void theLeapfrogJoinIsPricedWithinTwiceThePackedFtreeOnACycle() throws IOException {
+	void theLeapfrogJoinIsPricedWithinTwiceThePackedFtreeOnACycle() {
 		// measured on 3000 people with adjacency (2026-11-03): wcoj 14.4 ms, packedFtree 10.6 ms; the old
 		// set-at-a-time quote priced wcoj at 1.7 ms (measured over quoted 7.2x in the harness median)
 		Map<String, Double> costs = withCliqueStore(connection -> NativeProposalFeatures.costs(connection
@@ -63,7 +64,7 @@ class LmdbNativeCycleQuoteTest {
 	}
 
 	@Test
-	void thePackedAggregateIsQuotedPerLaneOnAGroupedCycle() throws IOException {
+	void thePackedAggregateIsQuotedPerLaneOnAGroupedCycle() {
 		Map<String, Map<String, Double>> features = withCliqueStore(connection -> NativeProposalFeatures.offering(
 				connection.prepareTupleQuery(GROUPED_CYCLE).explain(Explanation.Level.Telemetry).toGenericPlanNode(),
 				PACKED_AGGREGATE));
@@ -82,9 +83,7 @@ class LmdbNativeCycleQuoteTest {
 	}
 
 	/** Runs {@code probe} against a 300-person FOAF clique store with the direct-adjacency index built. */
-	private static <T> T withCliqueStore(java.util.function.Function<SailRepositoryConnection, T> probe)
-			throws IOException {
-		Path dataDir = Files.createTempDirectory("rdf4j-lmdb-cycle-quote");
+	private <T> T withCliqueStore(Function<SailRepositoryConnection, T> probe) {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
 				.setForceSync(false)
 				.setNativeEvaluationEnabled(true)
@@ -93,8 +92,8 @@ class LmdbNativeCycleQuoteTest {
 				.setDirectAdjacencyMaxBytes(1L << 30);
 		LmdbStore store = new LmdbStore(dataDir.toFile(), config);
 		SailRepository repository = new SailRepository(store);
-		repository.init();
 		try {
+			repository.init();
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				new FoafCliqueDataGenerator(300, 30, 3, 5, 900, 12345L).populate(connection);
 			}
@@ -104,9 +103,6 @@ class LmdbNativeCycleQuoteTest {
 			}
 		} finally {
 			repository.shutDown();
-			try (Stream<Path> paths = Files.walk(dataDir)) {
-				paths.sorted(Comparator.reverseOrder()).forEach(path -> path.toFile().delete());
-			}
 		}
 	}
 }

@@ -18,7 +18,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
-import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -26,7 +25,6 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
-import org.apache.commons.io.FileUtils;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -45,6 +43,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Engagement tests for the general IR kernel rung ({@code LmdbNativeKernelExecution}, plan:
@@ -85,11 +84,10 @@ public class LmdbNativeKernelExecutionTest {
 			+ "  FILTER(!BOUND(?c) || ?c != ?a) }";
 
 	private final Map<String, String> savedProperties = new TreeMap<>();
-	private File dataDir;
 	private SailRepository repository;
 
 	@BeforeAll
-	public void setUp() throws Exception {
+	public void setUp(@TempDir File dataDir) throws InterruptedException {
 		save(NATIVE_FLAG, "true");
 		save(WCOJ_FLAG, "false");
 		save(FACTORIZED_ROWS_FLAG, "false");
@@ -103,7 +101,6 @@ public class LmdbNativeKernelExecutionTest {
 		// The test asserts kernel engagement, independently of when an async compiler worker gets scheduled.
 		save(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true");
 
-		dataDir = Files.createTempDirectory("rdf4j-ir-kernel").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true);
@@ -134,12 +131,9 @@ public class LmdbNativeKernelExecutionTest {
 	}
 
 	@AfterAll
-	public void tearDown() throws Exception {
+	public void tearDown() {
 		if (repository != null) {
 			repository.shutDown();
-		}
-		if (dataDir != null) {
-			FileUtils.deleteDirectory(dataDir);
 		}
 		for (Map.Entry<String, String> entry : savedProperties.entrySet()) {
 			if (entry.getValue() == null) {

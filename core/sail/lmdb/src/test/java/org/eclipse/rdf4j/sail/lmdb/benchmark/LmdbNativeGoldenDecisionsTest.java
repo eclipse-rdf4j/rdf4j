@@ -44,6 +44,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.select.DecisionRecorder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.select.ExplainPath;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 
 /**
@@ -58,6 +59,9 @@ import org.junit.jupiter.api.parallel.Isolated;
  */
 @Isolated
 class LmdbNativeGoldenDecisionsTest {
+
+	@TempDir
+	Path temporaryRoot;
 
 	static final String UPDATE_PROPERTY = "rdf4j.lmdb.goldenDecisions.update";
 	static final String FIXTURE_RESOURCE = "lmdb-native/golden-decisions.tsv";
@@ -228,7 +232,7 @@ class LmdbNativeGoldenDecisionsTest {
 	}
 
 	private List<String> captureConfiguration(String indexes, boolean adjacency) throws IOException {
-		Path dataDir = Files.createTempDirectory("rdf4j-lmdb-golden-decisions");
+		Path dataDir = Files.createTempDirectory(temporaryRoot, "rdf4j-lmdb-golden-decisions");
 		LmdbStoreConfig config = new LmdbStoreConfig(indexes)
 				.setForceSync(false)
 				.setNativeEvaluationEnabled(true)
@@ -239,9 +243,9 @@ class LmdbNativeGoldenDecisionsTest {
 		}
 		LmdbStore store = new LmdbStore(dataDir.toFile(), config);
 		SailRepository repository = new SailRepository(store);
-		repository.init();
 		List<String> lines = new ArrayList<>();
 		try {
+			repository.init();
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				new FoafCliqueDataGenerator(PEOPLE_COUNT, CLIQUE_PERCENTAGE, MIN_CLIQUE_SIZE, MAX_CLIQUE_SIZE,
 						RANDOM_KNOWS_EDGES, SEED).populate(connection);
