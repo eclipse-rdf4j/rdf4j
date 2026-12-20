@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -569,18 +570,34 @@ public class LmdbStore extends AbstractNotifyingSail
 		logger.debug("Initializing LmdbStore...");
 		config.validate();
 
-		// Check initialization parameters
 		File dataDir = getDataDir();
-
-		if (dataDir == null) {
+		if (dataDir != null) {
+			initializeStore(dataDir);
+			return;
+		}
+		try {
+			dataDir = Files.createTempDirectory("rdf4j-lmdb-tmp").toFile();
+		} catch (IOException failure) {
+			throw new SailException("Temp data dir could not be created", failure);
+		}
+		try {
+			setDataDir(dataDir);
+			isTmpDatadir = true;
+			initializeStore(dataDir);
+		} catch (RuntimeException | Error failure) {
+			// AbstractSail skips shutDownInternal when initialization did not complete.
 			try {
-				setDataDir(Files.createTempDirectory("rdf4j-lmdb-tmp").toFile());
-				isTmpDatadir = true;
-			} catch (IOException ioe) {
-				throw new SailException("Temp data dir could not be created");
+				deleteTemporaryDirectory(dataDir);
+			} catch (IOException | RuntimeException cleanupFailure) {
+				failure.addSuppressed(cleanupFailure);
 			}
-			dataDir = getDataDir();
-		} else if (!dataDir.exists()) {
+			setDataDir(null);
+			throw failure;
+		}
+	}
+
+	private void initializeStore(File dataDir) throws SailException {
+		if (!dataDir.exists()) {
 			boolean success = dataDir.mkdirs();
 			if (!success) {
 				throw new SailException("Unable to create data directory: " + dataDir);
@@ -753,23 +770,23 @@ public class LmdbStore extends AbstractNotifyingSail
 			}
 		}
 
-		if (isTmpDatadir) {
-			File dataDir = getDataDir();
-			if (dataDir != null) {
-				try {
-					try (Stream<Path> walk = Files.walk(dataDir.toPath())) {
-						walk
-								.map(Path::toFile)
-								.sorted(Comparator.reverseOrder()) // delete files before directory
-								.forEach(File::delete);
-					}
-
-				} catch (IOException ioe) {
-					logger.error("Could not delete temp file " + dataDir);
-				}
+		File dataDir = getDataDir();
+		if (isTmpDatadir && dataDir != null) {
+			try {
+				deleteTemporaryDirectory(dataDir);
+			} catch (IOException | UncheckedIOException failure) {
+				logger.error("Could not delete temporary data directory " + dataDir, failure);
 			}
 		}
 		logger.debug("LmdbStore shut down");
+	}
+
+	private static void deleteTemporaryDirectory(File directory) throws IOException {
+		try (Stream<Path> paths = Files.walk(directory.toPath())) {
+			for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+				Files.deleteIfExists(path);
+			}
+		}
 	}
 
 	@Override
