@@ -237,7 +237,12 @@ final class NativeLexicalOpsTest {
 	}
 
 	@Test
-	void compressedSuffixNeedsOnlyTheSharedPrefix() {
+	void compressedSuffixNeedsOnlyTheSharedPrefix(@TempDir File directory) throws Exception {
+		// Static mocks of NativeCancellationToken instrument each checkpoint even after the mock is closed.
+		LmdbAllocationTestFork.verify(LmdbAllocationTestFork.Probe.COMPRESSED_SUFFIX, directory);
+	}
+
+	static void assertCompressedSuffixAllocation() {
 		var bean = ManagementFactory.getThreadMXBean();
 		assumeTrue(bean instanceof ThreadMXBean);
 		var allocations = (ThreadMXBean) bean;
@@ -263,6 +268,7 @@ final class NativeLexicalOpsTest {
 			matches += op.pageReducer().applyAsLong(data);
 		}
 		long allocated = (allocations.getCurrentThreadAllocatedBytes() - before) / 32;
+		System.out.println("Bytes allocated per suffix reducer: " + allocated);
 		assertEquals(1024, matches);
 		assertTrue(allocated < 1024, "Bytes allocated per suffix reducer: " + allocated);
 	}
