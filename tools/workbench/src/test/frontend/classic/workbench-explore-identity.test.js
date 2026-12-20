@@ -13,11 +13,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
-const { classicCompilerOptions } = require('./workbench-scripts.js');
+const { temporaryScriptDirectory, classicCompilerOptions } = require('./workbench-scripts.js');
 const { loadApi, response: streamResponse } = require('./query-load-more-harness.js');
 
 class IdentityWorker {
@@ -189,7 +188,7 @@ test('query batch scoping leaves repository-certified compact blank nodes intact
 });
 
 function pageApp(realProtocol = false) {
-    const output = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rdf4j-page-scope-')), 'app.js');
+    const output = path.join(temporaryScriptDirectory('rdf4j-page-scope-'), 'app.js');
     const source = path.resolve(__dirname, '../../../main/frontend/classic/workbenchApp.ts');
     const compilation = spawnSync('tsc', [...classicCompilerOptions(), '--target', 'ES2017',
         '--lib', 'ES2017,DOM', '--skipLibCheck', '--outFile', output, source], { encoding: 'utf8' });

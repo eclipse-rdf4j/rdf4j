@@ -73,3 +73,18 @@ test('a missing compiled script names the npm build that produces it', () => {
         fs.rmSync(empty, { recursive: true, force: true });
     }
 });
+
+test('compiler output is removed even if the test process fails before teardown', () => {
+    const { spawnSync } = require('node:child_process');
+    const result = spawnSync(process.execPath, ['-e', `
+        const { temporaryScriptDirectory } = require('./workbench-scripts.js');
+        const directory = temporaryScriptDirectory('rdf4j-output-');
+        require('node:fs').writeFileSync(require('node:path').join(directory, 'compiled.js'), 'test');
+        console.log(directory);
+        throw new Error('fixture failed after compilation');
+    `], { cwd: __dirname, encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /fixture failed after compilation/);
+    assert.ok(result.stdout.trim());
+    assert.equal(fs.existsSync(result.stdout.trim()), false);
+});

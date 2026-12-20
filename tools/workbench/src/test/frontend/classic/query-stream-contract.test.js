@@ -1,11 +1,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
-const { classicCompilerOptions } = require('./workbench-scripts.js');
+const { temporaryScriptDirectory, classicCompilerOptions } = require('./workbench-scripts.js');
 const { FakeDocument } = require('./browser-fakes.js');
 
 const disclosureSource = path.resolve(__dirname,
@@ -70,7 +69,7 @@ function inMemoryRowStore() {
 }
 
 function loadQueryStreamApi() {
-    const outputDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'rdf4j-query-stream-contract-'));
+    const outputDirectory = temporaryScriptDirectory('rdf4j-query-stream-contract-');
     const outputPath = path.join(outputDirectory, 'queryStream.js');
     const loadCallbacks = [];
     const document = new FakeDocument();
