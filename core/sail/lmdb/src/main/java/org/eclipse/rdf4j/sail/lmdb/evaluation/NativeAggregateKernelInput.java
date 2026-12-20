@@ -49,6 +49,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftGroup;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.PathExpand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 
 /** Pricing facts from the same lowered producer and projection schedule that a candidate opens. */
@@ -120,7 +121,21 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				return false;
 			}
 		}
-		return aggregate.having == null && canQuoteAdjacencyInput(lowered, producer, parallel);
+		return aggregate.having == null && (canQuoteAdjacencyInput(lowered, producer, parallel)
+				|| weightedPath(lowered, producer, parallel));
+	}
+
+	private static boolean weightedPath(LmdbNativeKernelLowering.Lowered lowered, Node producer, boolean parallel) {
+		var kernel = lowered.kernel;
+		if (!(producer instanceof EnumerateAdjKeys root) || root.wildcard || root.ctxActive()
+				|| kernel.pipeline.size() != 2 || !(kernel.pipeline.getLast() instanceof PathExpand path)
+				|| path.source.kind != Operand.COL || path.source.index != root.keyCol || path.contexts.length != 0
+				|| path.minHops != 1 || !unmodifiedGlobalAggregate(lowered)) {
+			return false;
+		}
+		var weights = kernel.countPlan.weights();
+		return weights != null && weights.run(root) && weights.run(path)
+				&& (!parallel || LmdbNativeKernelPartitions.partitionableRootAdjacency(kernel.pipeline) >= 0);
 	}
 
 	static boolean canQuoteAdjacencyEvents(LmdbNativeKernelLowering.Lowered lowered, Node producer, boolean parallel) {
@@ -529,6 +544,18 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			LmdbNativeProducerSchedule schedule, boolean rootProgram, boolean adjacencyCount,
 			NativeLmdbQuerySource.NativeProbe probe, NativeLmdbQuerySource.NativeAdjacency view, long roots)
 			throws IOException {
+		if (adjacencyCount && lowered.kernel.pipeline.getLast() instanceof PathExpand path) {
+			var request = lowered.bindings.adjacencies[path.adjacency];
+			long pathKeys = row.source.adjacencyKeyDomainCardinality(request.predicate, request.bySubject).orElse(-1L);
+			long edges = row.source.exactPredicateCount(request.predicate).orElse(-1L);
+			if (roots < 0L || !view.keysImplyNonEmptyRuns() || pathKeys <= 0L || edges < pathKeys) {
+				return null;
+			}
+			var operations = LmdbNativePathCosts.weightedCount(roots, pathKeys, edges);
+			// A root with no reachable endpoint never updates the aggregate.
+			return work(row, new NativeAggregateCostQuotes.Input(roots, 0D, 1D, 0D, 0D, 0D, roots, operations),
+					1, roots, roots);
+		}
 		if (adjacencyCount) {
 			long quads = keys.valueCol < 0 ? roots : view.quadCount();
 			return roots < 0L || quads < roots ? null : adjacencyCount(row, probe, keys, roots, quads);

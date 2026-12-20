@@ -30,6 +30,29 @@ final class LmdbNativePathCosts {
 	private LmdbNativePathCosts() {
 	}
 
+	/** The weighted kernel scans prefix keys once and uses an unsorted stack and one visited set per start. */
+	static LmdbNativeCostVector weightedCount(long starts, long keys, long edges) {
+		double fanOut = (double) edges / keys;
+		double frontier = 1D;
+		double reachable = 0D;
+		for (int level = 0; level < PathPlan.ESTIMATE_DEPTH_CAP; level++) {
+			frontier = Math.min(edges, frontier * fanOut);
+			reachable = Math.min(edges, reachable + frontier);
+		}
+		// Even a cyclic traversal expands each discovered node once. Only nodes that are keys have runs,
+		// so the number of edges visited cannot exceed the complete plane, regardless of the depth prior.
+		double expansions = 1D + reachable;
+		double scanned = Math.min(edges, expansions * fanOut);
+		double maxScanned = (double) starts * edges;
+		return LmdbNativeCostVector.builder()
+				.add(Feature.SCANNED_ROW, starts, starts * (1D + scanned), starts + maxScanned)
+				.add(Feature.DECODED_ROW, 0D, starts * scanned, maxScanned)
+				.add(Feature.ADJACENCY_PROBE, starts, starts * expansions, starts + maxScanned)
+				.add(Feature.MEMBERSHIP_TEST, starts, starts * (1D + scanned), starts + maxScanned)
+				.add(Feature.HASH_PROBE, 0D, starts, starts)
+				.build();
+	}
+
 	/** The optimized BFS scans adjacency runs or index ranges for every frontier node, including existence tests. */
 	static LmdbNativeCostVector optimizedBody(PathPlan path, RowState row, long mask) {
 		if (path.contexts.isEmpty()) {
@@ -83,7 +106,10 @@ final class LmdbNativePathCosts {
 			PathAccess access = pathAccess(path, step, row, backward, true);
 			LmdbNativeCostVector expansion = access.raw;
 			if (access.cachedKeys >= 0L) {
-				LmdbNativeCostVector cached = uncertain(Feature.HASH_PROBE, 1D)
+				// PathCursor dispatches each cached step once per frontier level, then finds the run
+				// and reads its size for each key. The weighted stack traversal has no level dispatch.
+				body = body.plus(uncertain(Feature.BRANCH_OPEN, Math.min(levels, expansions)));
+				LmdbNativeCostVector cached = uncertain(Feature.ADJACENCY_PROBE, 1D)
 						.plus(uncertain(Feature.SCANNED_ROW, access.rows))
 						.plus(uncertain(Feature.DECODED_ROW, access.rows));
 				expansion = fallback(cached, expansion);

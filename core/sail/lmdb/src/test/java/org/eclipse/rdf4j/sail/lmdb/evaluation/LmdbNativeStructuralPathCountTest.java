@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -31,6 +32,67 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeStructuralPathCountTest {
+	@Test
+	void countsWeightedPathWithoutEmittingEachEndpoint(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try {
+			try (var connection = repository.getConnection()) {
+				var vf = connection.getValueFactory();
+				var prefix = vf.createIRI("urn:start");
+				var edge = vf.createIRI("urn:edge");
+				var cycle = vf.createIRI("urn:cycle");
+				connection.begin();
+				for (int i = 0; i < 8192; i++) {
+					var node = vf.createIRI("urn:n" + i);
+					if (i < 1024) {
+						connection.add(node, cycle, vf.createIRI("urn:n" + ((i + 1) % 1024)));
+						connection.add(node, cycle, vf.createIRI("urn:n" + ((i + 2) % 1024)));
+					}
+					if (i < 128) {
+						connection.add(vf.createIRI("urn:s" + i), vf.createIRI("urn:miss"), vf.createIRI("urn:x" + i));
+						connection.add(vf.createIRI("urn:s" + i), prefix, vf.createIRI("urn:n" + (i % 64)));
+					}
+					connection.add(node, edge, vf.createIRI("urn:n" + (i / 32 * 32 + (i + 1) % 32)));
+					if (i % 4 == 0) {
+						connection.add(node, edge, vf.createIRI("urn:n" + (i + 2)));
+					}
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var connection = repository.getConnection()) {
+				var query = connection.prepareTupleQuery(
+						"SELECT (COUNT(*) AS ?count) WHERE { ?s <urn:start>/<urn:edge>+ ?o }");
+				try (var rows = query.evaluate()) {
+					assertThat(((Literal) rows.next().getValue("count")).longValue()).isEqualTo(128L * 32);
+				}
+				// Prefix multiplicity survives, but each start drives just one traversal and one update.
+				assertThat(query.explain(Explanation.Level.Telemetry).toString())
+						.contains("nativeExecutionPath=irAggregate", "domainDrivenRows: 64")
+						.doesNotContain("nativeExecutionPath=irAggregateParallel");
+
+				var larger = connection.prepareTupleQuery(
+						"SELECT (COUNT(*) AS ?count) WHERE { ?s <urn:start>/<urn:cycle>+ ?o }");
+				try (var rows = larger.evaluate()) {
+					assertThat(((Literal) rows.next().getValue("count")).longValue()).isEqualTo(128L * 1024);
+				}
+				assertThat(larger.explain(Explanation.Level.Telemetry).toString())
+						.contains("nativeExecutionPath=structuralCount(serial)");
+
+				check(repository, "?s <urn:miss>/<urn:edge>+ ?o", 0);
+				var plain = connection.prepareTupleQuery("SELECT (COUNT(*) AS ?count) WHERE { ?s <urn:start> ?o }");
+				assertThat(plain.explain(Explanation.Level.Telemetry).toString())
+						.contains("nativeExecutionPath=indexedCount");
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void reachabilityCountsEndpointsOnceAndRetainsIncomingBags(boolean generated, @TempDir File directory) {
