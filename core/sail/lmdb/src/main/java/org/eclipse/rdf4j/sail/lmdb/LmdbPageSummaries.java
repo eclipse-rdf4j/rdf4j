@@ -30,7 +30,8 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
  */
 final class LmdbPageSummaries implements AutoCloseable {
 	private static final int GROUP = LEXICAL_GROUP_PAGES;
-	private static final int LITERAL_WORDS = 6;
+	private static final int BASIC_WORDS = 6;
+	static final int LITERAL_WORDS = 12;
 	private final Plane[] planes;
 	private final LmdbAdjacencyMemoryAccount account;
 	private final Charge directory;
@@ -93,7 +94,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 
 		boolean literal(int at) {
-			return width != 0 && data[at + 1] != 0 && (width == LITERAL_WORDS || data[at + IRI_WORDS - 1] == 0);
+			return width != 0 && data[at + 1] != 0 && (width < IRI_WORDS || data[at + IRI_WORDS - 1] == 0);
 		}
 
 		private int pageWidth(int page) {
@@ -104,7 +105,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (width == IRI_WORDS && data[at + IRI_WORDS - 1] != 0) {
 				return IRI_WORDS;
 			}
-			return literal(at) ? LITERAL_WORDS : -1;
+			return literal(at) ? literalWidth() : -1;
+		}
+
+		int literalWidth() {
+			return Math.min(width, LITERAL_WORDS);
 		}
 
 		private void copyFrom(Block previous, int size) {
@@ -112,9 +117,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 			known = previous.known;
 			literals = previous.literals;
 			sum = previous.sum;
-			if (previous.width == LITERAL_WORDS) {
+			if (previous.width > 0) {
 				for (int i = 0; i < size; i++) {
-					System.arraycopy(previous.data, i * LITERAL_WORDS, data, i * width, LITERAL_WORDS);
+					System.arraycopy(previous.data, i * previous.width, data, i * width, previous.width);
 				}
 			}
 		}
@@ -292,10 +297,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 	private boolean write(Plane p, int page, long[] words, int source, int width) {
 		int index = page / GROUP;
 		Block b = p.blocks[index];
+		// Keep compact blocks compact once the optional facts have been refused.
+		if (width == LITERAL_WORDS && (words[source + 6] >= 0 || b != null && b.width == BASIC_WORDS)) {
+			width = BASIC_WORDS;
+		}
 		if (b == null || b.width < width) {
 			int size = Math.min(GROUP, p.pages - index * GROUP);
 			int length = (size + size / GROUP) * width;
 			var charge = reserve(224L + length * Long.BYTES);
+			if (charge == null && width == LITERAL_WORDS) {
+				return write(p, page, words, source, BASIC_WORDS);
+			}
 			if (charge == null) {
 				return false;
 			}
@@ -339,7 +351,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			b.literals++;
 			b.sum = add(b.sum, data[at + 5]);
 			p.sum = add(p.sum, data[at + 5]);
-			if (b.width == LITERAL_WORDS && data.length > b.summary()) {
+			if (b.width < IRI_WORDS && data.length > b.summary()) {
 				LmdbInMemoryAdjacencyIndex.mergeLexicalGroup(data, b.summary(), at);
 			}
 		}

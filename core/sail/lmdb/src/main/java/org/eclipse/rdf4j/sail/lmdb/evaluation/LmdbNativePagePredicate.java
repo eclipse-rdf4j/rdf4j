@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.IsBNode;
 import org.eclipse.rdf4j.query.algebra.IsURI;
+import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Regex;
@@ -64,10 +65,42 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 		return test.evaluate(requiresLexicalBounds && view.readLexicalBounds(ordinal, scratch) ? scratch : null, page);
 	}
 
+	// The sign bit certifies that both character masks and the weighted tag summary were built.
+	// Mask collisions can only send a page to the original expression.
+	private static boolean excludes(long[] bounds, int word, long bit) {
+		return bounds.length >= 12 && bounds[6] < 0 && (bounds[word] & bit) == 0;
+	}
+
+	record Language(int code) implements Test {
+		long weight(long[] bounds) {
+			if (bounds == null || bounds.length < 12 || bounds[6] >= 0) {
+				return -1;
+			}
+			for (int i = 0; i < 4; i++) {
+				int entry = (int) (bounds[10 + i / 2] >>> ((1 - i % 2) * 32));
+				if (entry == 0) {
+					return 0;
+				}
+				if ((entry & 1023) == code) {
+					int count = entry >>> 10;
+					return count == (1 << 22) - 1 ? -1 : count;
+				}
+			}
+			return -1;
+		}
+
+		@Override
+		public int evaluate(long[] bounds, AdjacencyPageCursor page) {
+			long value = weight(bounds);
+			return value == 0 ? -1 : value > 0 && page != null && value == page.quadCount() ? 1 : 0;
+		}
+	}
+
 	static LmdbNativePagePredicate prefix(String needle) {
 		if (needle == null || needle.isEmpty()) {
 			return null;
 		}
+		long first = 1L << needle.charAt(0);
 		long mask = -1L << (64 - 16 * Math.min(4, needle.length()));
 		long target = LmdbNativeLexicalPageBounds.prefix(needle);
 		int length = needle.codePointCount(0, needle.length());
@@ -77,7 +110,7 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			}
 			long low = b[2] & mask;
 			long high = b[3] & mask;
-			if ((int) b[4] < length || Long.compareUnsigned(target, low) < 0
+			if (excludes(b, 6, first) || (int) b[4] < length || Long.compareUnsigned(target, low) < 0
 					|| Long.compareUnsigned(target, high) > 0) {
 				return -1;
 			}
@@ -226,6 +259,14 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			if (!(constant instanceof ValueConstant c) || !(c.getValue() instanceof Literal literal)) {
 				return null;
 			}
+			if (cmp.getOperator() == CompareOp.EQ && operand instanceof Lang lang && input(lang.getArg(), slots, slot)
+					&& literal.getCoreDatatype() == CoreDatatype.XSD.STRING && literal.getLabel().length() == 2) {
+				int a = literal.getLabel().charAt(0) - 'a';
+				int b = literal.getLabel().charAt(1) - 'a';
+				if (a >= 0 && a < 26 && b >= 0 && b < 26) {
+					return new LmdbNativePagePredicate(true, new Language(a * 26 + b));
+				}
+			}
 			if (literal.getCoreDatatype() == CoreDatatype.XSD.STRING && input(operand, slots, slot)) {
 				return string(cmp.getOperator(), left, literal.getLabel());
 			}
@@ -257,7 +298,8 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			String text = LmdbNativeScalarExpressionCompiler.simpleStringConstant(regex.getPatternArg());
 			needle = text.startsWith("^") && !text.contains(".") ? text.substring(1) : null;
 		} else if (expr instanceof FunctionCall call && call.getArgs().size() == 2
-				&& FN.STARTS_WITH.stringValue().equals(call.getURI())
+				&& (FN.STARTS_WITH.stringValue().equals(call.getURI())
+						|| FN.ENDS_WITH.stringValue().equals(call.getURI()))
 				&& LmdbNativeFunctionLibrary.entry(call) != null) {
 			arg = call.getArgs().getFirst();
 			needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
@@ -266,6 +308,13 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 		}
 		if (!input(arg instanceof Str str ? str.getArg() : arg, slots, slot)) {
 			return null;
+		}
+		if (expr instanceof FunctionCall call && FN.ENDS_WITH.stringValue().equals(call.getURI())) {
+			if (needle == null || needle.isEmpty()) {
+				return null;
+			}
+			long last = 1L << needle.charAt(needle.length() - 1);
+			return new LmdbNativePagePredicate(true, (b, page) -> b != null && excludes(b, 7, last) ? -1 : 0);
 		}
 		var predicate = prefix(needle);
 		// An IRI is a valid string operand only under STR. Keep this proof out of combinations

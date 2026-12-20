@@ -178,6 +178,8 @@ final class LmdbNativeLexicalPageBounds {
 						}
 					}
 					long ordinal = 0, total = 0;
+					long languagePages = 0;
+					long[] tags = predicate.test() instanceof LmdbNativePagePredicate.Language ? new long[12] : null;
 					long[] group = new long[2];
 					while (pages.advance()) {
 						row.cancellation.check();
@@ -197,6 +199,18 @@ final class LmdbNativeLexicalPageBounds {
 							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "iriPrefixPagesResolvedActual",
 									NativeAdjacency.LEXICAL_GROUP_PAGES);
 							continue;
+						}
+						if (predicate.test() instanceof LmdbNativePagePredicate.Language language) {
+							tags[6] = 0;
+							long countForTag = view.readLexicalBounds(ordinal, tags) ? language.weight(tags) : -1;
+							if (countForTag >= 0) {
+								input.filter.recordPageOutcome(true, countForTag);
+								input.filter.recordPageOutcome(false, pages.quadCount() - countForTag);
+								total = Math.addExact(total, countForTag);
+								ordinal++;
+								languagePages++;
+								continue;
+							}
 						}
 						long matched = program.mixedIriWeight(ordinal);
 						if (compound != null) {
@@ -261,6 +275,10 @@ final class LmdbNativeLexicalPageBounds {
 					if (ordinal != view.pageCount()) {
 						return null;
 					}
+					if (languagePages > 0) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLanguagePagesActual",
+								languagePages);
+					}
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCountPagesActual", ordinal);
 					return BigInteger.valueOf(total);
 				}
@@ -300,9 +318,13 @@ final class LmdbNativeLexicalPageBounds {
 		}
 		int samples = (int) Math.min(16, n);
 		int resolved = 0;
-		long[] bounds = new long[5];
+		long[] bounds = new long[12];
 		for (int i = 0; i < samples; i++) {
-			if (predicate.decide(view, n / samples * i + n % samples * i / samples, null, bounds) != 0) {
+			long page = n / samples * i + n % samples * i / samples;
+			bounds[6] = 0;
+			if (predicate.test() instanceof LmdbNativePagePredicate.Language language
+					? view.readLexicalBounds(page, bounds) && language.weight(bounds) >= 0
+					: predicate.decide(view, page, null, bounds) != 0) {
 				resolved++;
 			}
 		}

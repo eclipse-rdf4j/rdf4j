@@ -29,7 +29,7 @@ import org.lwjgl.system.MemoryUtil;
  */
 final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDataReader<Boolean>,
 		Function<ValueStoreRecordVisitor.Record, Boolean> {
-	// Three 32 KiB UTF-16 buffers, one overlay chunk and headroom for the reader and cursor.
+	// 96 KiB labels, 12 KiB tags, 4 KiB histogram, 4 KiB overlay chunk and headroom for the reader and cursor.
 	static final long WORKER_BYTES = 128L << 10;
 	private static final int MAX_UNITS = 16 << 10;
 	private final char[] current = new char[MAX_UNITS];
@@ -51,6 +51,16 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private int namespaceUnits;
 	private CoreDatatype datatype;
 	private boolean language;
+	private final byte[] tag = new byte[4096];
+	private final byte[] lowTag = new byte[tag.length];
+	private final byte[] highTag = new byte[tag.length];
+	private int tagSize, lowSize, highSize;
+	private boolean directional;
+	private long languageMin, languageMax;
+	private long firstUnits, lastUnits;
+	private final int[] tagWeights = new int[26 * 26];
+	private final short[] seenTags = new short[tagWeights.length];
+	private int tagCount;
 	private int units, points;
 	private long prefix;
 
@@ -74,6 +84,12 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		if (runs != null) {
 			runs.reset();
 		}
+		while (tagCount > 0) {
+			tagWeights[seenTags[--tagCount]] = 0;
+		}
+		firstUnits = Long.MIN_VALUE;
+		lastUnits = 0;
+		languageMin = languageMax = 0;
 		shortest = Integer.MAX_VALUE;
 		longest = 0;
 		sum = 0;
@@ -141,6 +157,44 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			return false;
 		}
 		boolean first = shortest == Integer.MAX_VALUE;
+		if (units != 0) {
+			firstUnits |= 1L << current[0];
+			lastUnits |= units > MAX_UNITS ? -1L : 1L << current[units - 1];
+		}
+		if (language && tagSize > 0 && !directional && units <= MAX_UNITS && (first || languageMin != 0)) {
+			int low = Arrays.compare(tag, 0, tagSize, lowTag, 0, lowSize);
+			int high = Arrays.compare(tag, 0, tagSize, highTag, 0, highSize);
+			if (first || low < 0 || low == 0
+					&& Arrays.compare(current, 0, units, minimum, 0, minUnits) < 0) {
+				languageMin = id;
+				lowSize = tagSize;
+				System.arraycopy(tag, 0, lowTag, 0, tagSize);
+				minUnits = units;
+				System.arraycopy(current, 0, minimum, 0, units);
+			}
+			if (first || high > 0 || high == 0
+					&& Arrays.compare(current, 0, units, maximum, 0, maxUnits) > 0) {
+				languageMax = id;
+				highSize = tagSize;
+				System.arraycopy(tag, 0, highTag, 0, tagSize);
+				maxUnits = units;
+				System.arraycopy(current, 0, maximum, 0, units);
+			}
+		} else {
+			languageMin = languageMax = 0;
+		}
+		if (language && tagSize == 2 && weight > 0) {
+			int a = tag[0] - 'a';
+			int b = tag[1] - 'a';
+			if (a >= 0 && a < 26 && b >= 0 && b < 26) {
+				int code = a * 26 + b;
+				if (tagWeights[code] == 0) {
+					seenTags[tagCount++] = (short) code;
+				}
+				int limit = (1 << 22) - 1;
+				tagWeights[code] += (int) Math.min(limit - tagWeights[code], weight);
+			}
+		}
 		shortest = Math.min(shortest, points);
 		longest = Math.max(longest, points);
 		if (sum >= 0 && points != 0) {
@@ -195,6 +249,36 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		target[offset + 3] = maxPrefix;
 		target[offset + 4] = (long) shortest << 32 | longest;
 		target[offset + 5] = sum;
+		if (target.length - offset >= 12) {
+			target[offset + 6] = firstUnits;
+			target[offset + 7] = lastUnits;
+			target[offset + 8] = languageMin;
+			target[offset + 9] = languageMax;
+			// Four most frequent two-letter tags, ranked by quad weight. A full table
+			// cannot prove absence. Saturated weights are never used as exact counts.
+			long a = 0, b = 0, c = 0, d = 0;
+			for (int i = 0; i < tagCount; i++) {
+				int code = seenTags[i];
+				long entry = (long) tagWeights[code] << 10 | code;
+				if (entry > a) {
+					d = c;
+					c = b;
+					b = a;
+					a = entry;
+				} else if (entry > b) {
+					d = c;
+					c = b;
+					b = entry;
+				} else if (entry > c) {
+					d = c;
+					c = entry;
+				} else if (entry > d) {
+					d = entry;
+				}
+			}
+			target[offset + 10] = a << 32 | b;
+			target[offset + 11] = c << 32 | d;
+		}
 	}
 
 	// Store both extrema with their common UTF-16 prefix only once. An end marker distinguishes a
@@ -306,6 +390,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		}
 		return record.kind() == ValueStoreRecordView.Kind.LITERAL
 				&& eligible(record.referenceId(), record.direction(), record.languageByteLength())
+				&& readTag(0, record.languageByteLength(), record)
 				&& scan(0, record.lexicalByteLength(), record, 0);
 	}
 
@@ -348,6 +433,9 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		if (tag > length - offset || !eligible(reference, direction, tag)) {
 			return false;
 		}
+		if (!readTag(address + offset, tag, null)) {
+			return false;
+		}
 		offset += tag;
 		return scan(address + offset, length - offset, null, 0);
 	}
@@ -373,11 +461,30 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 				&& scan(address + 1, size - 1, null, 0) && units <= MAX_UNITS;
 	}
 
+	private boolean readTag(long address, int size, ValueStoreRecordVisitor.Record record) {
+		tagSize = size > tag.length ? 0 : size;
+		if (tagSize > 0) {
+			if (record != null) {
+				record.copyLanguage(tag, 0);
+			} else {
+				LmdbUtil.copyMemoryToByteArray(address, tag, 0, tagSize);
+			}
+			// BCP 47 tags are ASCII. Only then is byte order also Java string order.
+			for (int i = 0; i < tagSize; i++) {
+				if (tag[i] <= 0) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
 	private boolean eligible(long reference, int direction, int tag) {
 		if (reference < 0 || reference != 0 && ValueIds.getIdType(reference) != ValueIds.T_URI || direction > 2) {
 			return false;
 		}
 		language = tag != 0;
+		directional = direction != 0;
 		if (language) {
 			return datatype == CoreDatatype.NONE
 					|| datatype == (direction == 0 ? CoreDatatype.RDF.LANGSTRING : CoreDatatype.RDF.DIRLANGSTRING);

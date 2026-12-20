@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.Nativ
 
 import java.io.IOException;
 import java.math.BigInteger;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -773,10 +774,15 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			int at = block == null ? 0 : block.offset(page);
 			if (block != null && block.literal(at) && bounds.length >= PAGE_BOUND_WORDS) {
 				if (!publish) {
-					System.arraycopy(block.data, at, bounds, 0, PAGE_BOUND_WORDS);
+					int copied = Math.min(bounds.length, block.literalWidth());
+					System.arraycopy(block.data, at, bounds, 0, copied);
+					Arrays.fill(bounds, copied, bounds.length, 0L);
 				}
 				return true;
 			}
+		}
+		if (!publish && bounds.length > PAGE_BOUND_WORDS) {
+			Arrays.fill(bounds, PAGE_BOUND_WORDS, bounds.length, 0L);
 		}
 		return learnedLexicalBounds(ordinal, plane, pages, page, bounds, publish);
 	}

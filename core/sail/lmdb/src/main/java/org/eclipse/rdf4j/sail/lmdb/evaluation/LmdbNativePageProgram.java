@@ -26,7 +26,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private final NativeAdjacency view;
 	private final RowState row;
 	private final LmdbNativePagePredicate predicate;
-	private final long[] bounds = new long[5];
+	private final long[] bounds = new long[12];
 	private AdjacencyPageCursor learning;
 	private AdjacencyPageCursor iriPage;
 	private long iriWeight;
@@ -222,6 +222,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (predicate != null && !predicate.requiresLexicalBounds()) {
 			return predicate.test().evaluate(null, page);
 		}
+		// Group and learned summaries may supply only the original five words.
+		bounds[6] = 0;
 		if (predicate != null && pageOrdinal % NativeAdjacency.LEXICAL_GROUP_PAGES == 0
 				&& view.readLexicalGroup(pageOrdinal, bounds)) {
 			groupDecision = predicate.test().evaluate(bounds, null);

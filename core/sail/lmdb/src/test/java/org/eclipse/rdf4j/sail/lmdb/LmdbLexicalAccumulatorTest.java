@@ -33,6 +33,71 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbLexicalAccumulatorTest {
 	@Test
+	void optionalFactsDeclineWithoutLosingWeightedLengths() {
+		var account = new LmdbAdjacencyMemoryAccount(4096);
+		try (var summaries = LmdbPageSummaries.create(1, account)) {
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[1] = -2;
+			words[5] = 9;
+			words[6] = Long.MIN_VALUE;
+			for (int i = 0; i < 64; i++) {
+				assertTrue(summaries.install(0, 64, i, words, 0));
+			}
+			assertEquals(6, summaries.plane(0).block(0).literalWidth());
+			assertEquals(576, summaries.plane(0).sum);
+			assertEquals(account.totalChargedBytes(), summaries.bytes);
+			assertTrue(account.refusedBytes() > 0);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void retainsLanguageOrderApartFromLexicalOrder(@TempDir File dir) throws Exception {
+		var store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long low = store.storeValue(store.createLiteral("z🌲", "en"));
+			long high = store.storeValue(store.createLiteral("alpha", "fr"));
+			long plain = store.storeValue(store.createLiteral("plain"));
+			long regional = store.storeValue(store.createLiteral("🐾", "zh-Hant-HK"));
+			long regionalLow = store.storeValue(store.createLiteral("A", "zh-Hant-HK"));
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var worker = snapshot.openWorker(() -> false)) {
+				long[] facts = new long[12];
+				assertTrue(worker.accept(high, 2));
+				assertTrue(worker.accept(low, 3));
+				worker.write(facts, 0);
+				assertEquals(prefix("alpha"), facts[2]);
+				assertEquals(prefix("z🌲"), facts[3]);
+				assertEquals(low, facts[8]);
+				assertEquals(high, facts[9]);
+				assertTrue(worker.accept(plain, 2));
+				worker.write(facts, 0);
+				assertEquals(0, facts[8]);
+				assertEquals(0, facts[9]);
+				worker.reset();
+				assertTrue(worker.accept(low, 7));
+				worker.write(facts, 0);
+				assertEquals(low, facts[8]);
+				assertEquals(low, facts[9]);
+				assertTrue(worker.accept(regional, 2));
+				assertTrue(worker.accept(regionalLow, 3));
+				worker.write(facts, 0);
+				assertEquals(low, facts[8]);
+				assertEquals(regional, facts[9]);
+				worker.reset();
+				assertTrue(worker.accept(regional, 1));
+				assertTrue(worker.accept(regionalLow, 1));
+				worker.write(facts, 0);
+				assertEquals(regionalLow, facts[8]);
+				assertEquals(regional, facts[9]);
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void boundedWindowReleasesMapForGrowthAndWriter(@TempDir File directory) throws Exception {
 		var config = new LmdbStoreConfig().setValueDBSize(4L << 20)
 				.setAutoGrow(true)

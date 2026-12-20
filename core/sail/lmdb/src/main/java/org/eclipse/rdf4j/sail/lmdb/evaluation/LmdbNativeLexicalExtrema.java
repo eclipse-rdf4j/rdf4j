@@ -125,6 +125,12 @@ record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, 
 				// Whole-domain lexical winners certify plain strings. STR preserves their order.
 				// Without this proof only IRI order is safe for STR, never numeric or temporal order.
 				if (!view.readLexicalBounds(WHOLE_DOMAIN, ids)) {
+					if (rootSlot < 0) {
+						long[] languages = languageWinners(view);
+						if (languages != null) {
+							return languages;
+						}
+					}
 					return rootSlot >= 0 ? LmdbNativeValueRunExtrema.iriHeaders(view, row, false)
 							: LmdbNativeValueRunExtrema.headers(view, row);
 				}
@@ -137,6 +143,57 @@ record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, 
 				return ids;
 			}
 		}
+	}
+
+	// The page winners certify only undirected language literals. STR drops the language,
+	// so it must never consume these IDs. A missing page invalidates the entire reduction.
+	private long[] languageWinners(NativeAdjacency view) throws IOException {
+		long pages = view.pageCount();
+		var codec = row.source.nativeValueCodec();
+		if (pages <= 0 || codec == null) {
+			return null;
+		}
+		int required = 0;
+		for (var aggregate : aggregates) {
+			required |= 1 << index(aggregate);
+		}
+		long[] bounds = new long[10];
+		long[] ids = new long[2];
+		var winners = new LmdbNativeValueCodec.DecodedValue[2];
+		try (var reader = row.source.openWorkerDictionaryReader()) {
+			for (long page = 0; page < pages; page++) {
+				row.cancellation.check();
+				bounds[8] = bounds[9] = 0;
+				if (!view.readLexicalBounds(page, bounds) || bounds[8] == 0 || bounds[9] == 0) {
+					return null;
+				}
+				for (int side = 0; side < 2; side++) {
+					if ((required & (1 << side)) == 0) {
+						continue;
+					}
+					long id = bounds[8 + side];
+					var candidate = codec.decode(id, ValuePosition.OBJECT);
+					if (candidate.language().isEmpty()) {
+						return null;
+					}
+					var incumbent = winners[side];
+					if (incumbent != null) {
+						int order = candidate.language().get().compareTo(incumbent.language().get());
+						if (order == 0) {
+							order = candidate.label().compareTo(incumbent.label());
+						}
+						if (side == 0 ? order >= 0 : order <= 0) {
+							continue;
+						}
+					}
+					winners[side] = candidate;
+					ids[side] = id;
+				}
+			}
+		}
+		row.cancellation.check();
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyLanguageExtremaPagesActual", pages);
+		return ids;
 	}
 
 	List<BindingSet> result(long[] ids) {

@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
@@ -46,6 +47,26 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 class LmdbNativePagePredicateTest {
+	@Test
+	void incompleteAndSaturatedTagCountsRequireExactFallback() {
+		var predicate = compile(
+				new Compare(new Lang(Var.of("v")), new ValueConstant(Values.literal("aa")), CompareOp.EQ));
+		var language = (LmdbNativePagePredicate.Language) predicate.test();
+		long[] bounds = new long[12];
+		assertThat(language.weight(bounds)).isNegative();
+		bounds[6] = Long.MIN_VALUE;
+		assertThat(language.weight(bounds)).isZero();
+		bounds[10] = (long) -1024 << 32;
+		assertThat(language.weight(bounds)).isNegative();
+		bounds[10] = 1025L << 32 | 1026;
+		bounds[11] = 1027L << 32 | 1028;
+		assertThat(language.weight(bounds)).isNegative();
+		bounds[11] = 1027L << 32 | 4096;
+		assertThat(language.weight(bounds)).isEqualTo(4);
+		assertThat(compile(new Compare(new Lang(Var.of("v")), new ValueConstant(Values.literal("en-US")),
+				CompareOp.EQ))).isNull();
+	}
+
 	@Test
 	void learnOnlyCompletePagesAcrossMixedInlineAndStoredUtf8() {
 		var layout = new NativeSlotLayout(Map.of("v", 0), null);

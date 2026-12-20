@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -32,6 +33,69 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValueRunAggregateTest {
+	@Test
+	void mixedPageSummaryAvoidsResidualScans(@TempDir File dir) {
+		String workers = "rdf4j.lmdb.adjacency.lexicalWorkers";
+		String old = System.setProperty(workers, "2");
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI("urn:mixed");
+			connection.begin();
+			for (int i = 0; i < 1000; i++) {
+				var subject = vf.createIRI("urn:s:" + i);
+				var label = i % 2 == 0 ? vf.createLiteral("A" + i + "🌲", "en") : vf.createLiteral("Z" + i + "ß", "fr");
+				connection.add(subject, predicate, label);
+				if (i % 2 == 0) {
+					connection.add(subject, predicate, label, predicate);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String[] test : new String[][] {
+					{ "STRSTARTS(?o, 'C')", "0", "lexicalPagesRejectedActual" },
+					{ "STRENDS(?o, 'π')", "0", "lexicalPagesRejectedActual" },
+					{ "LANG(?o) = 'en'", "1000", "lexicalLanguagePagesActual" },
+					{ "'fr' = LANG(?o)", "500", "lexicalLanguagePagesActual" },
+					{ "LANG(?o) = 'de'", "0", "lexicalLanguagePagesActual" }
+			}) {
+				var query = connection.prepareTupleQuery(
+						"SELECT (COUNT(?s) AS ?c) WHERE { ?s <urn:mixed> ?o FILTER (" + test[0] + ") }");
+				try (var result = query.evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).as(test[0]).isEqualTo(test[1]);
+				}
+				String plan = query.explain(Explanation.Level.Telemetry).toString();
+				assertThat(plan).as(test[0])
+						.containsPattern("lexicalCountPagesActual=[1-9]")
+						.doesNotContain("lexicalScanPagesActual=", "dictionaryBatchRootsActual=");
+				String pages = plan.split("lexicalCountPagesActual=")[1].split("[^0-9]")[0];
+				assertThat(plan).as(test[0]).containsPattern(test[2] + "=" + pages + "(?![0-9])");
+			}
+			String query = "SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:mixed> ?o FILTER (LANG(?o) = 'en') }";
+			try (var pinned = repository.getConnection()) {
+				pinned.begin(IsolationLevels.SNAPSHOT);
+				try (var result = pinned.prepareTupleQuery(query).evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).isEqualTo("1000");
+				}
+				connection.remove(vf.createIRI("urn:s:0"), predicate, vf.createLiteral("A0🌲", "en"), predicate);
+				try (var result = connection.prepareTupleQuery(query).evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).isEqualTo("999");
+				}
+				try (var result = pinned.prepareTupleQuery(query).evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).isEqualTo("1000");
+				}
+				pinned.rollback();
+			}
+		} finally {
+			repository.shutDown();
+			restore(workers, old);
+		}
+	}
+
 	@Test
 	void prefixScanKeepsOnlyMatchingBytesAcrossCompressedLabels() {
 		// "abcπ", "abcρ" (weight 3), "abcρx", "abcπ", "a". The first shared prefix
