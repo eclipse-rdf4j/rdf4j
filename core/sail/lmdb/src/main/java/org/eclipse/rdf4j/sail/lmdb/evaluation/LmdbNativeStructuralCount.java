@@ -800,7 +800,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				? new StructuralCountCursor.CountEntries()
 				: null;
 		Throwable failure = null;
-		try {
+		try (var reader = lexicalWork.isZero() ? null : source.openWorkerDictionaryReader()) {
 			var signal = LmdbNativeProbeDeadline.currentKernelCancellation(cancellation);
 			BigInteger partial = BigInteger.ZERO;
 			for (int range; (range = next.getAndIncrement()) < cuts.length - 1;) {
@@ -904,6 +904,9 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					if (filter != null && filter.endpointReads() > 0) {
 						LmdbNativeExplain.addRuntimeMetric(target, "structuralCountIriEndpointReadsActual",
 								filter.endpointReads());
+					}
+					if (filter != null && filter.batchRoots() > 0) {
+						LmdbNativeExplain.addRuntimeMetric(target, "dictionaryBatchRootsActual", filter.batchRoots());
 					}
 					if (filter != null && filter.scannedPages() > 0) {
 						LmdbNativeExplain.addRuntimeMetric(target, "lexicalScanPagesActual", filter.scannedPages());

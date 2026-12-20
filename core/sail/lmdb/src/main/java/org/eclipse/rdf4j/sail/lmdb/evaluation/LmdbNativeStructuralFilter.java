@@ -160,6 +160,22 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 		private final NativeLexicalOps.PageReducer reducer;
 		private long scannedPages;
+		private final LmdbNativeValueCodec.DictionaryBatch dictionary;
+		private long batchRoots;
+
+		long batchRoots() {
+			return batchRoots;
+		}
+
+		@Override
+		public boolean filterDictionary(long[] keys, long[] weights, int count) {
+			if (dictionary == null || !dictionary.filter(keys, weights, count, scratch)) {
+				return false;
+			}
+			batchRoots += count;
+			return true;
+		}
+
 		private long[] endpoints;
 		private long endpointReads;
 
@@ -212,6 +228,11 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		private Bound(RowState scratch, LmdbNativeCompiledBoolean exact, LmdbNativeValueCodec codec) {
 			var operation = pageOperation();
 			reducer = operation == null ? null : operation.pageReducer();
+			var store = reducer == null || codec == null ? null : codec.storeForSource(scratch.source);
+			dictionary = store != null && !store.getFormat().isLegacy()
+					&& scratch.termAuthority() instanceof LmdbNativeTermAuthority owned && owned.ownsStoreIds(store)
+							? new LmdbNativeValueCodec.DictionaryBatch(store, operation)
+							: null;
 			this.codec = codec;
 			this.scratch = scratch;
 			this.exact = exact;

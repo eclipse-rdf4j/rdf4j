@@ -50,6 +50,15 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private long scannedPages;
 	private ToLongFunction<byte[]> scan;
 	private NativeBooleanFilter scanFilter;
+	private LmdbNativeValueCodec.DictionaryBatch dictionary;
+	private LmdbNativeKernelHooks dictionaryOwner;
+	private NativeLexicalOps dictionaryOperation;
+	private long batchRoots;
+
+	void dictionary(LmdbNativeKernelHooks owner, NativeLexicalOps operation) {
+		dictionaryOwner = owner;
+		dictionaryOperation = operation;
+	}
 
 	void scan(NativeLexicalOps operation, NativeBooleanFilter filter) {
 		scan = operation.pageReducer();
@@ -62,10 +71,22 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			return -1;
 		}
 		long value = view.reduceLexicalRuns(pageOrdinal, scan);
-		if (value < 0) {
-			return -1;
+		if (value >= 0) {
+			scannedPages++;
+		} else {
+			// Leave first-pass learning, unsupported terms and incomplete pages on the scalar path.
+			if (learning != null) {
+				return -1;
+			}
+			if (dictionaryOwner != null) {
+				dictionary = dictionaryOwner.dictionaryBatch(dictionaryOperation);
+				dictionaryOwner = null;
+			}
+			if (dictionary == null || (value = dictionary.reduce(page, row)) < 0) {
+				return -1;
+			}
+			batchRoots += page.rowCount();
 		}
-		scannedPages++;
 		learning = null;
 		if (scanFilter != null) {
 			scanFilter.recordPageOutcome(true, value);
@@ -396,6 +417,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		}
 		if (scannedPages > 0) {
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalScanPagesActual", scannedPages);
+		}
+		if (batchRoots > 0) {
+			LmdbNativeExplain.addRuntimeMetric(target, "dictionaryBatchRootsActual", batchRoots);
 		}
 		if (lengthPages > 0) {
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalLengthPagesActual", lengthPages);

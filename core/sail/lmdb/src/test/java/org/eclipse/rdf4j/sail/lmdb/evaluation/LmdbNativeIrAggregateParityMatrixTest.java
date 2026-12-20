@@ -62,6 +62,7 @@ class LmdbNativeIrAggregateParityMatrixTest {
 	private static final String PREFIX = "PREFIX ex: <" + EX + ">\n"
 			+ "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n";
 	private static final String[] PROPERTIES = {
+			"rdf4j.lmdb.adjacency.lexicalWorkers",
 			"rdf4j.lmdb.nativeQueryEngine.enabled",
 			"rdf4j.lmdb.janinoCodegen.enabled",
 			"rdf4j.lmdb.janinoCodegen.synchronous",
@@ -299,6 +300,69 @@ class LmdbNativeIrAggregateParityMatrixTest {
 			}
 		}
 		assertAll(comparisons);
+	}
+
+	@Test
+	void dictionaryPagesReduceWithoutStoredRuns() {
+		set("rdf4j.lmdb.adjacency.lexicalWorkers", "0");
+		set("rdf4j.lmdb.packedFtree.enabled", "true");
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(EX, "uncached");
+			connection.begin();
+			for (int i = 0; i < 16387; i++) {
+				var subject = vf.createIRI(EX, "item" + i);
+				var label = vf.createLiteral((i % 2 == 0 ? "🌲com" : "Zürich") + i, "de");
+				connection.add(subject, predicate, label);
+				if (i % 3 == 0) {
+					connection.add(subject, predicate, label, predicate);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+			for (String expression : List.of("SUM(STRLEN(STRBEFORE(?o, 'com')))",
+					"SUM(STRLEN(STRAFTER(?o, 'com')))", "SUM(xsd:integer(STRENDS(?o, '1')))",
+					"CONTAINS(?o, 'com')", "REGEX(?o, 'com')", "REGEX(?o, 'c.m')")) {
+				String filter = expression.startsWith("SUM") ? "" : " FILTER(" + expression + ")";
+				String aggregate = filter.isEmpty() ? expression : "COUNT(*)";
+				String query = "SELECT (" + aggregate + " AS ?n) WHERE { ?s ex:uncached ?o " + filter + " }";
+				var expected = rows(query, Mode.GENERIC, null);
+				for (Mode mode : List.of(Mode.GENERATED_PARALLEL, Mode.INTERPRETED_PARALLEL)) {
+					configure(mode);
+					set("rdf4j.lmdb.parallel.threads", "2");
+					var prepared = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
+					prepared.setForcedLmdbExecutionStrategy(mode.janino ? "irAggregateParallel"
+							: "irAggregateParallelInterpreted");
+					try (var result = prepared.evaluate()) {
+						assertThat(canonical(QueryResults.asList(result))).isEqualTo(expected);
+					}
+					var plan = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					assertThat(longMetric(plan, "dictionaryBatchRootsActual")).as(expression).isEqualTo(16387L);
+					assertThat(longMetric(plan, "nativeIrParallelRootsVisitedActual")).isLessThan(100L);
+					if (!filter.isEmpty()) {
+						var structural = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
+						structural.setForcedLmdbExecutionStrategy("structuralCount(parallel)");
+						try (var result = structural.evaluate()) {
+							assertThat(canonical(QueryResults.asList(result))).isEqualTo(expected);
+						}
+						var counted = structural.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+						assertThat(longMetric(counted, "dictionaryBatchRootsActual")).as(expression).isPositive();
+					}
+				}
+			}
+			// A late oversized literal declines after earlier batches. Never add a partial page twice.
+			connection.add(vf.createIRI(EX, "late"), predicate, vf.createLiteral("com" + "x".repeat(5000), "de"));
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+			String partial = "SELECT (SUM(STRLEN(STRAFTER(?o, 'com'))) AS ?n) WHERE { ?s ex:uncached ?o }";
+			var expected = rows(partial, Mode.GENERIC, null);
+			assertThat(rows(partial, Mode.GENERATED_PARALLEL, "irAggregateParallel")).isEqualTo(expected);
+			assertThat(rows(partial, Mode.INTERPRETED_PARALLEL, "irAggregateParallelInterpreted")).isEqualTo(expected);
+			String filtered = "SELECT (COUNT(*) AS ?n) WHERE { ?s ex:uncached ?o FILTER CONTAINS(?o, 'com') }";
+			var filteredExpected = rows(filtered, Mode.GENERIC, null);
+			assertThat(rows(filtered, Mode.GENERATED_SERIAL, "structuralCount(serial)")).isEqualTo(filteredExpected);
+			assertThat(rows(filtered, Mode.INTERPRETED_PARALLEL, "structuralCount(parallel)"))
+					.isEqualTo(filteredExpected);
+		}
 	}
 
 	private static Long longMetric(GenericPlanNode plan, String name) {

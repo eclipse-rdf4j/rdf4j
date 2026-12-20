@@ -778,6 +778,102 @@ final class LmdbNativeValueCodec {
 		}
 	}
 
+	/** A query-local reduction over physical incoming roots. No value address survives a callback. */
+	static final class DictionaryBatch implements ValueStore.ValueDataReader<Boolean> {
+		private final long[] ids = new long[32];
+		private final long[] weights = new long[32];
+		private final LiteralReader literal = new LiteralReader();
+		private final ValueStore store;
+		private int next;
+		private long sum;
+
+		DictionaryBatch(ValueStore store, NativeLexicalOps operation) {
+			this.store = store;
+			literal.operation = operation;
+		}
+
+		private boolean[] accepted;
+		private int offset;
+
+		// Preserve the original weights until the whole filter succeeds. On refusal the normal loop
+		// still owns every lane, including continuations and any earlier matches.
+		boolean filter(long[] keys, long[] counts, int rows, RowState row) {
+			if (accepted == null) {
+				accepted = new boolean[keys.length];
+			}
+			for (offset = 0; offset < rows; offset += ids.length) {
+				NativeExpressionDomain.checkReader(row);
+				int count = Math.min(ids.length, rows - offset);
+				System.arraycopy(keys, offset, ids, 0, count);
+				if (!visit(count)) {
+					return false;
+				}
+			}
+			NativeExpressionDomain.checkReader(row);
+			for (int i = 0; i < rows; i++) {
+				if (!accepted[i]) {
+					counts[i] = 0L;
+				}
+			}
+			return true;
+		}
+
+		long reduce(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor page, RowState row) {
+			sum = 0;
+			int rows = page.rowCount();
+			for (int start = 0; start < rows;) {
+				NativeExpressionDomain.checkReader(row);
+				int count = page.copyRootCounts(start, Math.min(ids.length, rows - start), ids, 0, weights, 0);
+				if (count <= 0 || count > ids.length || count > rows - start) {
+					return -1;
+				}
+				if (!visit(count)) {
+					return -1;
+				}
+				start += count;
+			}
+			NativeExpressionDomain.checkReader(row);
+			return sum;
+		}
+
+		private boolean visit(int count) {
+			for (int i = 0; i < count; i++) {
+				if (!ValueIds.isLiteralReference(ids[i]) || accepted == null && weights[i] <= 0) {
+					return false;
+				}
+			}
+			next = 0;
+			try {
+				return store.tryReadDictionaryBatch(ids, count, this);
+			} catch (IOException e) {
+				throw new SailException(e);
+			}
+		}
+
+		@Override
+		public Boolean read(long address, int length) {
+			// Keep long records on the scalar path so they cannot monopolize a batched read barrier.
+			if (length > LmdbNativeStringMatcher.CHUNK_BYTES) {
+				return false;
+			}
+			literal.datatype = literalDatatype(store, ids[next], false);
+			if (literal.datatype == null || literal.read(address, length) != Decision.TRUE) {
+				return false;
+			}
+			if (accepted != null) {
+				accepted[offset + next++] = literal.result != 0;
+				return true;
+			}
+			long weight = weights[next++];
+			int value = literal.result;
+			if (value > 0 && weight > (Long.MAX_VALUE - sum) / value) {
+				return false;
+			}
+			sum += weight * value;
+			return true;
+		}
+	}
+
 	private static CoreDatatype literalDatatype(ValueStore store, long id, boolean strAccess) {
 		if (!ValueIds.isLiteralReference(id)) {
 			return null;

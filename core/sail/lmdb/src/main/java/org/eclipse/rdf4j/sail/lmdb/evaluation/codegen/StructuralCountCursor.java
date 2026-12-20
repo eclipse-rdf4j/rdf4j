@@ -103,6 +103,11 @@ public final class StructuralCountCursor implements AutoCloseable {
 		}
 
 		boolean filterPage(NativeAdjacency view, long ordinal, long[] weights);
+
+		/** Only whole, in-range pages. A decline must leave the caller's weights unchanged. */
+		default boolean filterDictionary(long[] keys, long[] weights, int count) {
+			return false;
+		}
 	}
 
 	private final PageFilter pageFilter;
@@ -634,7 +639,10 @@ public final class StructuralCountCursor implements AutoCloseable {
 		} else {
 			// Keep physical lane alignment until the normal range clipping and continuation merge.
 			boolean scanned = !unfilteredPage && pageFilter != null && n == rows
-					&& pageFilter.filterPage(adjacency, pageOrdinal, counts);
+					&& (pageFilter.filterPage(adjacency, pageOrdinal, counts)
+							|| Long.compareUnsigned(keys[0], lower) >= 0
+									&& Long.compareUnsigned(keys[n - 1], upper) < 0
+									&& pageFilter.filterDictionary(keys, counts, n));
 			for (int i = 0; i < n; i++) {
 				if (i != 0 && i % KernelRuntime.SCAN_BATCH_ROWS == 0) {
 					KernelRuntime.checkCancelled(cancellation);

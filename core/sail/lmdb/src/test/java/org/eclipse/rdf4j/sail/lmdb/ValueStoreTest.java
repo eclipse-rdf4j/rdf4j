@@ -216,12 +216,37 @@ public class ValueStoreTest {
 				expected[i] = store.withData(ids[i], copy);
 				assertNotNull(expected[i]);
 			}
+			assertFalse(store.tryReadDictionaryBatch(ids, 32, (address, length) -> true));
 			try (var pinned = triples.getTxnManager().reserveReadTxn(false);
 					var txn = pinned.startPinned(triples::getDataRevision);
 					var reservation = store.reserveReadSnapshot();
 					var snapshot = reservation.start(txn);
 					var reader = snapshot.openWorkerDictionaryReader()) {
 				assertNotNull(reader);
+				AtomicInteger visits = new AtomicInteger();
+				assertFalse(store.tryReadDictionaryBatch(ids, 33, (address, length) -> {
+					visits.incrementAndGet();
+					return true;
+				}));
+				assertEquals(0, visits.get());
+				IOException stopped = new IOException("stop dictionary batch");
+				assertSame(stopped, assertThrows(IOException.class,
+						() -> store.tryReadDictionaryBatch(ids, 32, (address, length) -> {
+							if (visits.incrementAndGet() == 17) {
+								throw stopped;
+							}
+							return true;
+						})));
+				assertEquals(17, visits.get());
+				visits.set(0);
+				assertFalse(store.tryReadDictionaryBatch(ids, 32, (address, length) -> visits.incrementAndGet() < 9));
+				assertEquals(9, visits.get());
+				visits.set(0);
+				assertTrue(store.tryReadDictionaryBatch(ids, 32, (address, length) -> {
+					assertArrayEquals(expected[visits.getAndIncrement()], copy.read(address, length));
+					return true;
+				}));
+				assertEquals(32, visits.get());
 				store.encodedKeys = 0;
 				for (int i = 0; i < ids.length; i++) {
 					assertArrayEquals(expected[i], store.withData(ids[i], copy));

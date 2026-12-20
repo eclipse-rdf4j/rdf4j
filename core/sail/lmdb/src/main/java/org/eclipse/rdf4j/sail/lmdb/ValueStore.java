@@ -7272,6 +7272,21 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return readTransaction(context, env, (stack, txn) -> readData(stack, txn, id, reader, overlayReader, null));
 	}
 
+	/**
+	 * Visit up to 32 native dictionary records in query-worker order under one read barrier. The callback must consume
+	 * borrowed bytes synchronously and discard all partial work on a false return.
+	 */
+	@InternalUseOnly
+	public boolean tryReadDictionaryBatch(long[] ids, int count, ValueDataReader<Boolean> visitor) throws IOException {
+		ReadContext context = readContext.get();
+		var worker = context.workerDictionaryReader;
+		if (worker == null || context.borrowedTxn != 0L || valueOverlayEnabled || isWriteTransactionOwner()
+				|| count <= 0 || count > 32 || count > ids.length) {
+			return false;
+		}
+		return worker.readBatch(ids, count, visitor);
+	}
+
 	private <T> T readData(MemoryStack stack, long txn, long id, ValueDataReader<T> reader,
 			Function<ValueStoreRecordVisitor.Record, T> overlayReader, WorkerDictionaryReader worker)
 			throws IOException {
@@ -12846,9 +12861,38 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			return reader != null;
 		}
 
+		private boolean readBatch(long[] ids, int count, ValueDataReader<Boolean> visitor) throws IOException {
+			long stamp = txnManager.acquireReadBarrier();
+			ownership.lock();
+			try {
+				if (reads + count > READS_PER_LEASE) {
+					releaseReader();
+				}
+				if (!retainReader()) {
+					return false;
+				}
+				try {
+					return withBorrowedReadContext(context, reader.get(), revision, true, (stack, txn) -> {
+						for (int i = 0; i < count; i++) {
+							reads++;
+							if (!readNative(ids[i], visitor)) {
+								return false;
+							}
+						}
+						return true;
+					});
+				} catch (MissingRetainedValueException missing) {
+					releaseReader();
+					return false;
+				}
+			} finally {
+				finishRead(stamp);
+			}
+		}
+
 		private void finishRead(long stamp) {
 			try {
-				if (reader != null && (++reads == READS_PER_LEASE || txnManager.hasQueuedOrdinaryReaders())) {
+				if (reader != null && (reads >= READS_PER_LEASE || txnManager.hasQueuedOrdinaryReaders())) {
 					releaseReader();
 				}
 			} finally {
@@ -12863,6 +12907,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			ownership.lock();
 			try {
 				if (retainReader()) {
+					reads++;
 					MemoryStack previousStack = context.stack;
 					try {
 						if (workerStack == null) {

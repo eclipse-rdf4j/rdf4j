@@ -77,6 +77,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final KernelHooks keyHooks;
 	private final LmdbNativeValueCodec codec;
 	private boolean pageMemoryReserved;
+	private boolean dictionaryBatchReserved;
 	private int pageSumBind = -1;
 	private final LmdbNativeKernelBindings.AdjacencyRequest[] adjacencyRequests;
 	private final LmdbNativeKernelBindings.FilterHook[] filters;
@@ -446,8 +447,22 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		var program = LmdbNativePageProgram.create(view, scratch, predicate, reduceLengths);
 		if (program != null && scan != null) {
 			program.scan(scan, filter < 0 ? null : filters[filter].source.filter);
+			if (!adjacencyRequests[adjacency].bySubject) {
+				program.dictionary(this, scan);
+			}
 		}
 		return program;
+	}
+
+	LmdbNativeValueCodec.DictionaryBatch dictionaryBatch(NativeLexicalOps operation) {
+		ValueStore store = LmdbNativeValueCodec.storeForSource(source, codec);
+		if (store == null || store.getFormat().isLegacy()
+				|| !(scratch.termAuthority() instanceof LmdbNativeTermAuthority owned) || !owned.ownsStoreIds(store)
+				|| !dictionaryBatchReserved && !memory.tryReserve(1024)) {
+			return null;
+		}
+		dictionaryBatchReserved = true;
+		return new LmdbNativeValueCodec.DictionaryBatch(store, operation);
 	}
 
 	@Override
