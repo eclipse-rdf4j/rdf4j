@@ -178,6 +178,48 @@ class LmdbAdjacencyDistributionTest {
 		}
 	}
 
+	@Test
+	void matchingPopulationsStillDeclineNoisySamples() {
+		var scope = new SnapshotScope();
+		var common = new ArrayList<KeyDegree>();
+		for (long key = 1; common.size() < 64; key++) {
+			if (DegreeSynopsis.inclusion(0, key) < 0.5D) {
+				common.add(new KeyDegree(key, 1));
+			}
+		}
+		var noisy = new ArrayList<>(common);
+		noisy.set(0, new KeyDegree(common.getFirst().key(), 1000));
+		var left = new DegreeSynopsis(scope, 0, DegreeSynopsis.HASH_VERSION, 0.5, 128, 128, 1, common, List.of());
+		var right = new DegreeSynopsis(scope, 0, DegreeSynopsis.HASH_VERSION, 0.5, 129, 1128, 1000, noisy, List.of());
+		var raw = LmdbNativeAdjacencyOverlap.estimate(List.of(left, right), null);
+		assertThat(raw.sampledMatches()).isEqualTo(64);
+		double expected = raw.expectedRows().orElseThrow();
+		assertThat(expected).isEqualTo(2126D);
+		assertThat(Math.sqrt(raw.variance().orElseThrow()) / expected).isGreaterThan(1D / 8D);
+
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.accessMetadata()).thenReturn(new AccessMetadata() {
+			@Override
+			public SnapshotScope scope() {
+				return scope;
+			}
+
+			@Override
+			public Optional<DegreeSynopsis> degreeSynopsis(StorageRequest request) {
+				return Optional.of(request.predicate() == 1 ? left : right);
+			}
+		});
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			var first = LmdbNativeFactorizedQuoteTest.edge(0, 1, 1, left.rows());
+			var second = LmdbNativeFactorizedQuoteTest.edge(0, 2, 2, right.rows());
+			assertThat(LmdbNativeAdjacencyOverlap.expectedProduct(first, second, row, 0)).isNaN();
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
 	@ParameterizedTest
 	@CsvSource({ "true,false", "false,true", "true,true" })
 	void fullPlaneProductsRequireBothInputPopulations(boolean moment, boolean synopsis) {
