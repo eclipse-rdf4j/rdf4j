@@ -1017,7 +1017,15 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		long emitCap = NativeSliceMath.limitPlusOffset(limit, Math.max(0L, offset));
 
 		PackedRowComparator comparator = orderComparator(values);
-		if (orderSlots.length > 0 && limit > 0 && safeTopKCapacity(emitCap, sortLayout.liveToPlan.length)
+		boolean bounded = safeTopKCapacity(emitCap, sortLayout.liveToPlan.length);
+		// A composed kernel masks the outer strategy for child planning. Give an explicit parallel slice
+		// one worker attempt before serial specialists. A decline still leaves every specialist available.
+		boolean forcedParallel = parallelInput
+				&& LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy() != null;
+		List<BindingSet> forcedRows = forcedParallel && bounded && canRankInParallel((int) emitCap)
+				? tryParallelRank(row, values, comparator, (int) emitCap)
+				: null;
+		if (forcedRows == null && orderSlots.length > 0 && limit > 0 && bounded
 				&& forcedExecutionStrategyName() == null && !snapshotRows) {
 			try {
 				var ranked = LmdbNativeLexicalTopK.tryRank(this, row, values, comparator, (int) emitCap);
@@ -1029,11 +1037,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 							"Bounded order using incoming lexical page extrema");
 					return ranked;
 				}
-				// A composed kernel masks its outer strategy for ordinary child planning. When it explicitly
-				// requests parallel input, leave the ranked worker stage to tryParallelRank below.
-				if (!orderAscending[0] && !distinct
-						&& !(parallelInput
-								&& LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy() != null)) {
+				if (!orderAscending[0] && !distinct) {
 					ranked = LmdbNativeIntegerTopK.tryRank(this, row, values, comparator, (int) emitCap);
 					if (ranked != null) {
 						row.acceptScalarFilterAttempt();
@@ -1048,7 +1052,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				throw new QueryEvaluationException(e);
 			}
 		}
-		SlotPlan orderedPrefix = orderedPrefix(row);
+		SlotPlan orderedPrefix = forcedRows == null ? orderedPrefix(row) : null;
 		if (orderedPrefix != null) {
 			return evaluateOrderedPrefix(row, orderedPrefix, values, comparator, emitCap);
 		}
@@ -1056,7 +1060,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		// intercept a factorized sort merely because its call happened to appear first: factorization removes Cartesian
 		// rows, while the kernel only makes those rows cheaper. DISTINCT stays out because the kernel LIMIT would trim
 		// rows that the consumer still needs for duplicate elimination.
-		if (orderSlots.length != 0 && !distinct && !NativeGroupIteration.containsComputedValueCopy(arg)) {
+		if (forcedRows == null && orderSlots.length != 0 && !distinct
+				&& !NativeGroupIteration.containsComputedValueCopy(arg)) {
 			// computed sort keys (M-F5) intern through the single serial value source, so the ordered kernel and
 			// factorized specialists — which produce rows on their own sources — must not intercept such plans
 			try {
@@ -1084,16 +1089,17 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		// DISTINCT with an unprojected sort key must take the full sort instead: its dedup runs before the sort in
 		// producer encounter order, which keeps an arbitrary representative per projected key where SPARQL requires
 		// the best-sorted one.
-		long topK = safeTopKCapacity(emitCap, sortLayout.liveToPlan.length) && topKDistinctSafe() ? emitCap : -1L;
+		long topK = bounded && topKDistinctSafe() ? emitCap : -1L;
 		if (topK >= 0) {
 			LmdbNativeDispatchLoop.logDirect(originalExpr, "ORDER BY dispatch",
 					LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
 					"Bounded top-K capacity and DISTINCT ordering are safe");
 			LmdbNativeExplain.recordExecutionPath(originalExpr, LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K);
 			LmdbNativeAttemptMetrics sortMetrics = explainSortMetrics();
-			if (parallelInput && !distinct && !snapshotRows && SlotPlan.encounterOrderReplaySafe(arg)
-					&& !NativeGroupIteration.containsComputedValueCopy(arg)
-					&& NativeTopKBuffer.fitsMemoBudget(sortLayout.liveToPlan.length, (int) topK)) {
+			if (forcedRows != null) {
+				return forcedRows;
+			}
+			if (parallelInput && !forcedParallel && canRankInParallel((int) topK)) {
 				List<BindingSet> ranked = tryParallelRank(row, values, comparator, (int) topK);
 				if (ranked != null) {
 					return ranked;
@@ -1297,6 +1303,12 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				topKDistinct.commitMetrics();
 			}
 		}
+	}
+
+	private boolean canRankInParallel(int topK) {
+		return !distinct && !snapshotRows && SlotPlan.encounterOrderReplaySafe(arg)
+				&& !NativeGroupIteration.containsComputedValueCopy(arg)
+				&& NativeTopKBuffer.fitsMemoBudget(sortLayout.liveToPlan.length, topK);
 	}
 
 	private List<BindingSet> tryParallelRank(RowState row, AggContext values, PackedRowComparator comparator,
