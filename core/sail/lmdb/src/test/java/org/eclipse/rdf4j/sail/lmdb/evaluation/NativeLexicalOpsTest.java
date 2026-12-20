@@ -27,12 +27,16 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.model.util.Values;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Regex;
+import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
@@ -46,6 +50,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledExcept
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.lwjgl.system.MemoryStack;
@@ -54,6 +60,64 @@ import org.lwjgl.system.MemoryUtil;
 import com.sun.management.ThreadMXBean;
 
 final class NativeLexicalOpsTest {
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void repeatedIriPredicateReusesOnlyTheMatchingOperationAndId(boolean overlay, @TempDir File directory)
+			throws Exception {
+		try (var store = new ObservedStore(directory, false); var probe = new Probe(store)) {
+			long[] ids = store.insert(List.of(Values.iri("urn:branch/0"), Values.iri("urn:branch/1")));
+			if (overlay) {
+				store.warmOverlay();
+			} else {
+				store.clearCompressedValueOverlay();
+			}
+			var codec = new LmdbNativeValueCodec(store);
+			var op = NativeLexicalOps.contains("branch/0");
+			var row = probe.reader(ids[0]);
+			assertEquals(1, codec.lexical(row, 0, ids[0], true, op));
+			store.onNextRead(() -> {
+				throw new AssertionError("Repeated IRI predicate read the dictionary again");
+			});
+			assertEquals(1, codec.lexical(row, 0, ids[0], true, op));
+			store.onNextRead(null);
+			var token = new NativeCancellationToken();
+			try (var scope = token.enter()) {
+				token.requestCancellation();
+				assertThrows(KernelQueryCancelledException.class, () -> codec.lexical(row, 0, ids[0], true, op));
+			}
+			var other = probe.reader(ids[1]);
+			assertEquals(0, codec.lexical(other, 0, ids[1], true, op));
+			store.onNextRead(() -> {
+				throw new AssertionError("Repeated negative match read the dictionary again");
+			});
+			assertEquals(0, codec.lexical(other, 0, ids[1], true, op));
+			store.onNextRead(null);
+			assertEquals(-1, codec.lexical(row, 0, ids[0], false, op));
+			assertEquals(0, codec.lexical(row, 0, ids[0], true, NativeLexicalOps.contains("branch/1")));
+			assertEquals(1, codec.lexical(row, 0, ids[0], true, op));
+		}
+	}
+
+	@Test
+	@ResourceLock(Resources.LOCALE)
+	void composedIriPredicateRechecksLocale(@TempDir File directory) throws Exception {
+		Locale previous = Locale.getDefault();
+		try (var store = new ObservedStore(directory, false); var probe = new Probe(store)) {
+			long id = store.insert(List.of(Values.iri("urn:ITEM")))[0];
+			var row = probe.reader(id);
+			var codec = new LmdbNativeValueCodec(store);
+			var lower = new FunctionCall(FN.LOWER_CASE.stringValue(), new Str(Var.of("o")));
+			var operation = NativeLexicalPipeline.compile(lower, name -> 0, NativeLexicalOps.contains("item"))
+					.operation();
+			Locale.setDefault(Locale.ENGLISH);
+			assertEquals(1, codec.lexical(row, 0, id, true, operation));
+			Locale.setDefault(Locale.forLanguageTag("tr"));
+			assertEquals(-1, codec.lexical(row, 0, id, true, operation));
+		} finally {
+			Locale.setDefault(previous);
+		}
+	}
 
 	@Test
 	void iriPrefixDecidedByNamespaceNeverBorrowsLocalBytes() {

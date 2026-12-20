@@ -96,13 +96,17 @@ final class LmdbNativeValueCodec {
 	 */
 	private final AtomicReferenceArray<CacheEntry>[] cache;
 
-	private sealed interface CacheEntry permits CachedDecode, CachedNumber {
+	private sealed interface CacheEntry permits CachedDecode, CachedNumber, CachedIriResult {
 	}
 
 	private record CachedDecode(long id, DecodedValue value) implements CacheEntry {
 	}
 
 	private record CachedNumber(long id, LmdbNativeNumericValue number) implements CacheEntry {
+	}
+
+	// Operation identity distinguishes different predicates and needles over the same store ID.
+	private record CachedIriResult(long id, NativeLexicalOps operation, int result) implements CacheEntry {
 	}
 
 	private static final class CachedText {
@@ -624,12 +628,29 @@ final class LmdbNativeValueCodec {
 		}
 		boolean decoded = row instanceof RowState scratch ? scratch.hasDecodedValue(slot, id, this)
 				: row.hasDecodedValue(slot, this);
-		if (decoded || cachedDecodeExists(id, row.positionMask(slot))) {
+		if (decoded) {
+			return -1;
+		}
+		var bank = cache[ValuePosition.cacheBank(row.positionMask(slot))];
+		int index = bank.length() == 0 ? -1 : cacheIndex(id, bank.length());
+		CacheEntry entry = index < 0 ? null : bank.get(index);
+		if (entry instanceof CachedDecode cached && cached.id == id) {
 			return -1;
 		}
 		if (strAccess && !ValueIds.isDouble(id) && ValueIds.getIdType(id) == ValueIds.T_URI
 				&& !valueStore.getFormat().isLegacy()) {
-			return iri(row, id, op, op.startsNeedle(), null);
+			if (index < 0 || !op.canReuseIriResult()) {
+				return iri(row, id, op, op.startsNeedle(), null);
+			}
+			if (entry instanceof CachedIriResult cached && cached.id == id && cached.operation == op) {
+				NativeCancellationToken.checkpoint();
+				return cached.result;
+			}
+			int result = iri(row, id, op, null, null);
+			if (result >= 0) {
+				bank.set(index, new CachedIriResult(id, op, result));
+			}
+			return result;
 		}
 		return lexical(valueStore, id, strAccess, op, pageProgram(row));
 	}

@@ -48,10 +48,13 @@ final class LmdbNativeFactorRows {
 
 	private static LmdbNativeFactorCursor filter(FilterPlan plan, RowState row, long scalarDemand) throws IOException {
 		long reads = plan.groupedReadMask();
-		if (!row.properties().factorTransportEnabled() || row.encounterOrderRequired || reads < 0L)
+		// A single pattern only opens scalar rows. Correlated filters can enter here once per outer row.
+		if (plan.arg instanceof PatternPlan || row.encounterOrderRequired || reads < 0L
+				|| !row.properties().factorTransportEnabled()) {
 			return null;
-		boolean retainSelection = row.properties().factorSelectionEnabled()
-				&& (reads & ~scalarDemand) != 0L;
+		}
+		boolean retainSelection = (reads & ~scalarDemand) != 0L
+				&& row.properties().factorSelectionEnabled();
 		LmdbNativeFactorCursor input = openDemanded(plan.arg, row, scalarDemand);
 		if (input == null)
 			return null;

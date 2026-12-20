@@ -104,6 +104,11 @@ final class NativeLexicalOps {
 		return startsText;
 	}
 
+	/** Composed stages may consult the current locale and prefix checks feed page learning on every row. */
+	boolean canReuseIriResult() {
+		return pipeline == null && kind != Kind.STARTS;
+	}
+
 	int width() {
 		return needle.length;
 	}
