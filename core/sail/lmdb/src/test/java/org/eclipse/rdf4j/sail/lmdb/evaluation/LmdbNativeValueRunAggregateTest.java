@@ -596,6 +596,11 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			try (var connection = repository.getConnection()) {
 				check(connection, "COUNT(?s)", ":p ?o FILTER (?o >= 2)", "4", "adjacencyRangeRunsActual");
+				assertThat(connection
+						.prepareTupleQuery("SELECT (COUNT(?s) AS ?c) WHERE { ?s <urn:ex:p> ?o FILTER (?o >= 2) }")
+						.explain(Explanation.Level.Telemetry)
+						.toString())
+								.contains("adjacencyRangeRunsActual=2", "objectRangeCountsActual=1");
 				check(connection, "COUNT(*)", ":p ?o FILTER (?o < 9)", "3", "adjacencyRangeRunsActual");
 				check(connection, "COUNT(DISTINCT ?o)", ":p ?o FILTER (?o > -3)", "2", "adjacencyRangeRunsActual");
 				check(connection, "COUNT(?o)", ":p ?o FILTER (2 >= ?o)", "3", "adjacencyRangeRunsActual");

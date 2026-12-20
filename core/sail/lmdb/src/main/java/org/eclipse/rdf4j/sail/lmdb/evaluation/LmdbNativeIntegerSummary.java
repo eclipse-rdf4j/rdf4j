@@ -70,13 +70,14 @@ final class LmdbNativeIntegerSummary {
 				if (view == null || filter != null && view.integerSum() == null) {
 					return null;
 				}
-				long matches = view.objectRangeCount(range);
-				if (matches < 0) {
+				var matches = view.objectRangeCounts(range);
+				if (matches == null) {
 					return null;
 				}
 				var result = new QueryBindingSet(1);
-				result.addBinding(count.name, AggContext.integerLiteral(matches));
+				result.addBinding(count.name, AggContext.integerLiteral(matches.quads()));
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "objectRangeCountsActual", 1);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyRangeRunsActual", matches.roots());
 				return List.of(result);
 			}
 		}

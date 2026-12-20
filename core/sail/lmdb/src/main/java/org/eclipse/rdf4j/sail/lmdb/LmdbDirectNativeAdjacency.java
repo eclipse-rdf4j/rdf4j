@@ -933,24 +933,26 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
-	public long objectRangeCount(LmdbKeyRange range) {
+	public ObjectRangeCounts objectRangeCounts(LmdbKeyRange range) {
 		ensureOpen();
 		if (!baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 				|| range.firstVaryingField() != TripleIndex.OBJ_IDX
 				|| !(range.indexFieldSeq().startsWith("po") || range.indexFieldSeq().startsWith("o"))) {
-			return -1;
+			return null;
 		}
 		// Ordinary cursors may apply a residual check after widening either boundary. A count may not.
 		var bounds = range.directionalBounds(predicate, false);
 		if (range.lowKey() != null && bounds.lowInclusive == null
 				|| range.highKeyExclusive() != null && bounds.highExclusive == null) {
-			return -1;
+			return null;
 		}
-		long low = bounds.lowInclusive == null ? 0
-				: baseKeys.quadsBeforeKey(baseKeys.lowerBoundOrdinal(bounds.lowInclusive[0]));
-		long high = bounds.highExclusive == null ? quadCount()
-				: baseKeys.quadsBeforeKey(baseKeys.lowerBoundOrdinal(bounds.highExclusive[0]));
-		return Math.max(0, high - low);
+		long from = bounds.lowInclusive == null ? 0 : baseKeys.lowerBoundOrdinal(bounds.lowInclusive[0]);
+		long to = bounds.highExclusive == null ? baseKeys.keyCount()
+				: baseKeys.lowerBoundOrdinal(bounds.highExclusive[0]);
+		if (to <= from) {
+			return new ObjectRangeCounts(0, 0);
+		}
+		return new ObjectRangeCounts(to - from, baseKeys.quadsBeforeKey(to) - baseKeys.quadsBeforeKey(from));
 	}
 
 	@Override
