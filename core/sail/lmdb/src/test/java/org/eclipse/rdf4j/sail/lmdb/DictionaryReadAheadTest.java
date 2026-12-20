@@ -15,14 +15,165 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
 import org.junit.jupiter.api.Test;
 
 class DictionaryReadAheadTest {
 	@Test
+	void sevenWorkersKeepDenseDisjointRunsAndAvoidReplayingSharedPages() {
+		long page = DictionaryReadAhead.PAGE_SIZE;
+		for (int stride : new int[] { 0, 2048 }) {
+			var visited = new BitSet();
+			var requests = new AtomicInteger();
+			var coordinator = new DictionaryReadAhead.Coordinator((start, end) -> {
+				int first = (int) (start / page);
+				int limit = (int) (end / page);
+				assertTrue(visited.get(first, limit).isEmpty());
+				visited.set(first, limit);
+				requests.incrementAndGet();
+				return true;
+			});
+			DictionaryReadAhead[] workers = new DictionaryReadAhead[7];
+			for (int i = 0; i < workers.length; i++) {
+				workers[i] = new DictionaryReadAhead();
+				workers[i].boundBy(16_384 * page, 1, 1);
+			}
+			int proposed = 0;
+			for (int i = 1; i <= 1024; i++) {
+				for (int worker = 0; worker < workers.length; worker++) {
+					DictionaryReadAhead window = workers[worker];
+					if (window.advancing((worker * stride + i) * page)) {
+						proposed++;
+						window.advise(coordinator);
+					}
+				}
+			}
+			System.out.printf("dense stride=%d proposed=%d requested=%d pages=%d pageSize=%d%n",
+					stride, proposed, requests.get(), visited.cardinality(), page);
+			assertTrue(proposed > 0);
+			assertEquals(stride == 0 ? proposed / workers.length : proposed, requests.get());
+			assertTrue(visited.cardinality() >= (stride == 0 ? 1 : workers.length) * 1022);
+			for (DictionaryReadAhead window : workers) {
+				for (int i = 1; i <= 1024; i++) {
+					assertFalse(window.advancing(i * 8 * page));
+				}
+			}
+		}
+	}
+
+	@Test
+	void slowAdviceCannotBlockReadersOrOtherMappings() throws Exception {
+		var entered = new CountDownLatch(1);
+		var release = new CountDownLatch(1);
+		var calls = new AtomicInteger();
+		var busy = new DictionaryReadAhead.Coordinator((start, end) -> {
+			if (calls.incrementAndGet() == 1) {
+				entered.countDown();
+				try {
+					assertTrue(release.await(10, TimeUnit.SECONDS));
+				} catch (InterruptedException interrupted) {
+					throw new AssertionError(interrupted);
+				}
+			}
+			return true;
+		});
+		try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+			var owner = pool.submit(() -> hint(busy, 1, 1));
+			try {
+				assertTrue(entered.await(5, TimeUnit.SECONDS));
+				for (int i = 0; i < 6; i++) {
+					pool.submit(() -> hint(busy, 1, 1)).get(5, TimeUnit.SECONDS);
+				}
+				assertEquals(1, calls.get());
+				var other = new DictionaryReadAhead.Coordinator((start, end) -> {
+					calls.incrementAndGet();
+					return true;
+				});
+				hint(other, 1, 1);
+				assertEquals(2, calls.get());
+			} finally {
+				release.countDown();
+			}
+			owner.get(5, TimeUnit.SECONDS);
+		}
+		hint(busy, 1, 1);
+		assertEquals(2, calls.get());
+		hint(busy, 1, 2);
+		hint(busy, 2, 2);
+		assertEquals(4, calls.get());
+	}
+
+	private static void hint(DictionaryReadAhead.Coordinator coordinator, long generation, long transaction) {
+		long page = DictionaryReadAhead.PAGE_SIZE;
+		var window = new DictionaryReadAhead();
+		window.boundBy(100 * page, generation, transaction);
+		assertFalse(window.advancing(page));
+		assertTrue(window.advancing(2 * page));
+		window.advise(coordinator);
+	}
+
+	@Test
+	void failedHintStopsOnlyItsOwnLeaseAndDoesNotClaimCoverage() {
+		var attempts = new AtomicInteger();
+		var coordinator = new DictionaryReadAhead.Coordinator((start, end) -> attempts.incrementAndGet() > 1);
+		long page = DictionaryReadAhead.PAGE_SIZE;
+		var window = new DictionaryReadAhead();
+		window.boundBy(100 * page, 1, 1);
+		for (int i = 1; i < 50; i++) {
+			if (window.advancing(i * page)) {
+				window.advise(coordinator);
+			}
+		}
+		assertEquals(1, attempts.get());
+		hint(coordinator, 1, 1);
+		assertEquals(2, attempts.get());
+	}
+
+	@Test
+	void overlappingHintsUseOnlyTheUncoveredTail() {
+		long page = DictionaryReadAhead.PAGE_SIZE;
+		var requests = new ArrayList<String>();
+		var coordinator = new DictionaryReadAhead.Coordinator((start, end) -> {
+			requests.add(start / page + "-" + end / page);
+			return true;
+		});
+		for (int first : new int[] { 10, 10, 12 }) {
+			var window = new DictionaryReadAhead();
+			window.boundBy(100 * page, 1, 1);
+			assertFalse(window.advancing(first * page));
+			assertTrue(window.advancing((first + 1) * page));
+			window.advise(coordinator);
+		}
+		assertEquals(List.of("12-16", "16-18"), requests);
+	}
+
+	@Test
+	void interruptedWorkerDoesNotStartAnotherHint() {
+		long page = DictionaryReadAhead.PAGE_SIZE;
+		var window = new DictionaryReadAhead();
+		assertFalse(window.advancing(page));
+		Thread.currentThread().interrupt();
+		try {
+			assertFalse(window.advancing(2 * page), "interrupted reader requested a bound and native hint");
+			assertTrue(Thread.currentThread().isInterrupted());
+		} finally {
+			Thread.interrupted();
+		}
+		assertTrue(window.advancing(3 * page));
+	}
+
+	@Test
 	void shortRunsDoNotSpeculateAFullWindow() {
 		long page = DictionaryReadAhead.PAGE_SIZE;
 		var window = new DictionaryReadAhead();
-		window.boundBy(200 * page + DictionaryReadAhead.WINDOW_BYTES);
+		window.boundBy(200 * page + DictionaryReadAhead.WINDOW_BYTES, 1, 1);
 		for (int start : new int[] { 4, 100, 2 }) {
 			assertFalse(window.advancing(start * page));
 			assertTrue(window.advancing((start + 1) * page));
@@ -41,13 +192,13 @@ class DictionaryReadAheadTest {
 		assertFalse(window.advancing(first));
 		assertTrue(window.advancing(first + page));
 		assertTrue(window.needsBound());
-		window.boundBy(first + 5 * page + 3);
+		window.boundBy(first + 5 * page + 3, 1, 1);
 		assertFalse(window.needsBound());
 		assertEquals(first + 2 * page, window.start());
 		assertEquals(first + 5 * page, window.end());
 
 		var longRun = new DictionaryReadAhead();
-		longRun.boundBy(first + DictionaryReadAhead.WINDOW_BYTES * 3L);
+		longRun.boundBy(first + DictionaryReadAhead.WINDOW_BYTES * 3L, 1, 1);
 		assertFalse(longRun.advancing(first));
 		assertTrue(longRun.advancing(first + page));
 		for (int i = 2; i <= DictionaryReadAhead.WINDOW_BYTES / page; i++) {
@@ -57,7 +208,7 @@ class DictionaryReadAheadTest {
 
 		// Key order need not be physical page order. A last key on an earlier page gives no usable forward span.
 		var fragmented = new DictionaryReadAhead();
-		fragmented.boundBy(first - page);
+		fragmented.boundBy(first - page, 1, 1);
 		assertFalse(fragmented.advancing(first));
 		assertTrue(fragmented.advancing(first + page));
 		assertTrue(fragmented.end() <= fragmented.start());

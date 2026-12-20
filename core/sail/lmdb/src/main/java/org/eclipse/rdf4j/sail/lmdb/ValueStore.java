@@ -1191,6 +1191,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private Thread writerStartOwner;
 	private final boolean forceSync;
 	private final boolean noReadahead;
+	private final DictionaryReadAhead.Coordinator dictionaryHints = new DictionaryReadAhead.Coordinator();
 	private final boolean autoGrow;
 	private final MapGrowthPolicy growthPolicy;
 	private volatile LmdbSailStore.MapGrowthAttemptSupplier mapGrowthAttemptSupplier;
@@ -12955,17 +12956,17 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 			long address = LmdbUtil.mdbValDataAddress(data);
 			int length = LmdbUtil.mdbValSize(data);
-			if (ahead != null && ahead.advancing(address)) {
+			if (ahead != null && ahead.advancing(address) && !txnManager.hasQueuedOrdinaryReaders()) {
 				if (ahead.needsBound()) {
 					// The last key is only a second point known to lie inside this same mapping. It need not be
 					// physically last. Hint nothing beyond it, even on a fragmented database. Moving a read-only
 					// cursor does not invalidate the payload, which remains borrowed until the transaction ends.
 					scan.reset();
 					if (E(mdb_cursor_get(cursor.handle, key, data, MDB_LAST)) == MDB_SUCCESS) {
-						ahead.boundBy(LmdbUtil.mdbValDataAddress(key));
+						ahead.boundBy(LmdbUtil.mdbValDataAddress(key), nativeMapGeneration, mdb_txn_id(reader.get()));
 					}
 				}
-				ahead.advise();
+				ahead.advise(dictionaryHints);
 			}
 			return consumer.read(address, length);
 		}
