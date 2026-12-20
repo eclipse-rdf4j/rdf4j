@@ -1622,6 +1622,12 @@ public interface NativeLmdbQuerySource {
 			return distinct ? null : integerSum();
 		}
 
+		/** Denominator from the same complete population as the requested integer sum. */
+		@InternalUseOnly
+		default long integerSummaryCount(boolean distinct) {
+			return distinct ? keyCount() : quadCount();
+		}
+
 		/** Exact sum of code point lengths weighted by quads. Page -1 addresses the entire incoming domain. */
 		@InternalUseOnly
 		default long lexicalLengthSum(long page) {

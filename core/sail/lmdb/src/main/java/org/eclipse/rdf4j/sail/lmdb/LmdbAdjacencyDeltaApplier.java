@@ -105,7 +105,8 @@ final class LmdbAdjacencyDeltaApplier {
 			long supernodeTargetBytes, MemoryKind nativeOutputKind, MemoryKind metadataOutputKind) {
 		this.sealed = sealed;
 		this.base = base;
-		planeStatistics = new LmdbAdjacencyPlaneStatistics.UpdateBuilder(base.planeStatistics().tracksFanout());
+		planeStatistics = new LmdbAdjacencyPlaneStatistics.UpdateBuilder(base.planeStatistics().tracksFanout(),
+				base.planeStatistics().tracksIntegers());
 		this.previousContexts = previousContexts;
 		this.previousRows = previousRows;
 		this.covered = covered;
@@ -788,7 +789,7 @@ final class LmdbAdjacencyDeltaApplier {
 			return;
 		}
 		if (emitState == null && !planningReplay) {
-			planeStatistics.transition(predicate, plane, oldCount, emitted);
+			planeStatistics.transition(predicate, plane, key, oldCount, emitted);
 		}
 		if (emitted == 0) {
 			if (planningReplay) {
@@ -823,7 +824,7 @@ final class LmdbAdjacencyDeltaApplier {
 			return;
 		}
 		long oldCount = LmdbAdjacencyRunCodec.edgeCount(old.catalog, old.handle);
-		planeStatistics.transition(predicate, plane, oldCount, rewrite.edgeCount());
+		planeStatistics.transition(predicate, plane, key, oldCount, rewrite.edgeCount());
 		plan.changedRows++;
 		if (rewrite.tombstone()) {
 			plan.record(RowPlan.TOMBSTONE);

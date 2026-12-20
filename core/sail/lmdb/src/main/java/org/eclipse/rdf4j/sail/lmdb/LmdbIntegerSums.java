@@ -32,18 +32,23 @@ final class LmdbIntegerSums {
 			flush();
 			offset = ordinal * WORDS;
 		}
+		accumulate(partial, 0, id, weight, presence);
+	}
+
+	static void accumulate(long[] target, int ordinal, long id, long weight, long presence) {
+		int start = ordinal * WORDS;
 		long value = ValueIds.orderedIntegerValue(id);
 		int type = ValueIds.getIdType(id);
 		if (ValueIds.isDouble(id) || type != ValueIds.T_ORD_INTEGER && type != ValueIds.T_ORD_LONG
 				&& !(type == ValueIds.T_ORD_INT && value == (int) value)) {
-			partial[4] += weight;
-			partial[5] += presence;
+			target[start + 4] += weight;
+			target[start + 5] += presence;
 			return;
 		}
-		add128(partial, 0, value * weight, Math.multiplyHigh(value, weight));
+		add128(target, start, value * weight, Math.multiplyHigh(value, weight));
 		// Presence is -1, 0 or 1. A continuation contributes only to the weighted total.
 		long term = value * presence;
-		add128(partial, 2, term, term >> 63);
+		add128(target, start + 2, term, term >> 63);
 	}
 
 	private static void add128(long[] target, int index, long low, long high) {
@@ -52,15 +57,21 @@ final class LmdbIntegerSums {
 		target[index + 1] += high + (Long.compareUnsigned(target[index], before) < 0 ? 1 : 0);
 	}
 
+	static void merge(long[] target, int ordinal, long[] source, int from) {
+		int start = ordinal * WORDS;
+		int index = from * WORDS;
+		add128(target, start, source[index], source[index + 1]);
+		add128(target, start + 2, source[index + 2], source[index + 3]);
+		target[start + 4] = Math.addExact(target[start + 4], source[index + 4]);
+		target[start + 5] = Math.addExact(target[start + 5], source[index + 5]);
+	}
+
 	void flush() {
 		if (offset < 0) {
 			return;
 		}
 		synchronized (sums) {
-			add128(sums, offset, partial[0], partial[1]);
-			add128(sums, offset + 2, partial[2], partial[3]);
-			sums[offset + 4] = Math.addExact(sums[offset + 4], partial[4]);
-			sums[offset + 5] = Math.addExact(sums[offset + 5], partial[5]);
+			merge(sums, offset / WORDS, partial, 0);
 		}
 		Arrays.fill(partial, 0L);
 		offset = -1;

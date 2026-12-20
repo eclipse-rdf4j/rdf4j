@@ -116,13 +116,13 @@ final class LmdbNativeIntegerSummary {
 				if (view == null) {
 					return null;
 				}
-				var total = weighted ? view.integerSum() : null;
+				var total = weighted ? view.integerSum(false) : null;
 				var unique = distinct ? view.integerSum(true) : null;
 				if (weighted && total == null || distinct && unique == null) {
 					return null;
 				}
-				long quads = weighted ? view.quadCount() : 0;
-				long keys = distinct ? view.keyCount() : 0;
+				long quads = weighted ? view.integerSummaryCount(false) : 0;
+				long keys = distinct ? view.integerSummaryCount(true) : 0;
 				if (weighted && quads <= 0 || distinct && keys <= 0) {
 					return null;
 				}

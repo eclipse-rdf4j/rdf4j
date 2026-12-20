@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -552,6 +553,80 @@ class LmdbDirectAdjacencyConsolidationTest {
 	}
 
 	@Test
+	void foldedPrefixCannotExposeSuffixIntegerTotalsToHistoricalReads() throws Exception {
+		store.eagerFoldingForTest(false);
+		long seven = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 7);
+		long three = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 3);
+		commitAdd(S1, P1, seven);
+		assertThat(store.buildNowForTest()).isTrue();
+		commitAdd(uri(2), P1, seven);
+		store.pauseApplierForTest(false);
+		long prefix = tripleStore.getDataRevision();
+		try (var pinned = store.acquire(prefix)) {
+			commitAdd(S1, P1, three);
+			store.pauseApplierForTest(false);
+			store.consolidatePrefixNowForTest(1);
+			assertThat(store.publishedStateForTest().baseRevision()).isEqualTo(prefix);
+			try (var old = store.bindRetainedAdjacency(pinned, P1, false, true);
+					var historical = store.acquire(prefix);
+					var past = store.bindRetainedAdjacency(historical, P1, false, true);
+					var latest = store.acquire(tripleStore.getDataRevision());
+					var current = store.bindRetainedAdjacency(latest, P1, false, true)) {
+				assertThat(old.integerSum(false)).isEqualTo(BigInteger.valueOf(14));
+				assertThat(old.integerSum(true)).isEqualTo(BigInteger.valueOf(7));
+				assertThat(historical.isExact()).isTrue();
+				assertThat(past.integerSum(false)).isNull();
+				assertThat(past.integerSum()).isNull();
+				assertThat(past.integerSummaryCount(true)).isNegative();
+				assertThat(probe(historical, S1, P1)).hasSize(1);
+				assertThat(current.integerSum(false)).isEqualTo(BigInteger.valueOf(17));
+				assertThat(current.integerSum(true)).isEqualTo(BigInteger.TEN);
+				assertThat(current.integerSummaryCount(false)).isEqualTo(3);
+				assertThat(current.integerSummaryCount(true)).isEqualTo(2);
+			}
+		}
+		commitRemove(S1, P1, seven, 0, true);
+		store.pauseApplierForTest(false);
+		store.consolidateNowForTest();
+		var stats = store.publishedStateForTest().planeStatistics();
+		assertThat(stats.integerSum(P1, false)).isEqualTo(BigInteger.TEN);
+		assertThat(stats.integerSum(P1, true)).isEqualTo(BigInteger.TEN);
+	}
+
+	@Test
+	void refusingIntegerDeltasKeepsDegreesAndPinnedSubtotals() throws Exception {
+		store.eagerFoldingForTest(false);
+		long value = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 7);
+		commitAdd(S1, P1, value);
+		assertThat(store.buildNowForTest()).isTrue();
+		var account = store.memoryAccount();
+		try (var pinned = store.acquire(tripleStore.getDataRevision())) {
+			assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(64);
+			account.refuseKindForTest(MemoryKind.INTEGER_SUMS);
+			try {
+				commitAdd(uri(2), P1, value);
+				store.pauseApplierForTest(false);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			commitAdd(uri(3), P1, value);
+			store.pauseApplierForTest(false);
+			try (var current = store.acquire(tripleStore.getDataRevision())) {
+				assertThat(current.state().planeStatistics().integerSum(P1, false)).isNull();
+				assertThat(store.exactDegreeSquareSum(current, P1, false, true)).hasValue(9);
+			}
+			store.consolidateNowForTest();
+			assertThat(pinned.state().planeStatistics().integerSum(P1, false)).isEqualTo(BigInteger.valueOf(7));
+			assertThat(store.publishedStateForTest().planeStatistics().integerSum(P1, false)).isNull();
+		}
+		assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isZero();
+		assertThat(store.rebuildNowForTest()).isTrue();
+		var rebuilt = store.publishedStateForTest().planeStatistics();
+		assertThat(rebuilt.integerSum(P1, false)).isEqualTo(BigInteger.valueOf(21));
+		assertThat(rebuilt.integerSum(P1, true)).isEqualTo(BigInteger.valueOf(7));
+	}
+
+	@Test
 	void refusedMomentsKeepExactCountsAcrossLaterUpdates() throws Exception {
 		store.eagerFoldingForTest(false);
 		commitAdds(S1, P1, 10_000, 3000);
@@ -627,7 +702,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 				}
 			} finally {
 				account.clearRefusalForTest();
-				leaf.releaseSquares();
+				leaf.releaseColumns();
 			}
 			assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(2 * 48);
 		}
@@ -723,8 +798,10 @@ class LmdbDirectAdjacencyConsolidationTest {
 			assertThat(store.planningStatistics(pinned, uri(1000), true, true).estimatedEdgeFanout()).hasValue(1D);
 			pinnedBytes = account.totalChargedBytes();
 			assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(baseBytes + 528 + 1040);
+			assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(64 + 784 + 1552);
 		}
-		assertThat(pinnedBytes - account.totalChargedBytes()).isEqualTo(16 + 16 * 4 * Long.BYTES);
+		assertThat(pinnedBytes - account.totalChargedBytes()).isEqualTo(528 + 784);
+		assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(64 + 1552);
 		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(baseBytes + 1040);
 		try (var merge = store.mergeForTest(0, 1)) {
 			assertThat(merge.replacedOverlays.generationCount()).isOne();

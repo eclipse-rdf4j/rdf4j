@@ -957,15 +957,32 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 	@Override
 	public BigInteger integerSum() {
-		return integerSum(false);
+		ensureOpen();
+		// Physical range proofs also require clean base keys. A logical sum alone cannot prove base ordering.
+		return baseOnly && baseKeys != null ? integerSum(false) : null;
+	}
+
+	private LmdbAdjacencyPlaneStatistics integerStatistics() {
+		ensureOpen();
+		// A folded prefix and its retained suffix can share statistics for the complete published head.
+		// Neither those counters nor a future generation may be used to answer a historical read.
+		return plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && readView.fullyApplied()
+				&& snapshotRevision == readView.state().appliedRevision() ? readView.state().planeStatistics() : null;
 	}
 
 	@Override
 	public BigInteger integerSum(boolean distinct) {
-		ensureOpen();
-		return baseOnly && baseKeys != null && plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-				? base.integerSum(basePredicateOrdinal, distinct)
-				: null;
+		var statistics = integerStatistics();
+		return statistics == null ? null : statistics.integerSum(predicate, distinct);
+	}
+
+	@Override
+	public long integerSummaryCount(boolean distinct) {
+		var statistics = integerStatistics();
+		if (statistics == null) {
+			return -1L;
+		}
+		return distinct ? statistics.keyCount(predicate, plane) : statistics.quadCount(predicate, plane);
 	}
 
 	@Override

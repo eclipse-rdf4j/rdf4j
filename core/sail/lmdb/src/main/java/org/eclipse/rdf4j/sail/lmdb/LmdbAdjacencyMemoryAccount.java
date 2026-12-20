@@ -58,7 +58,9 @@ final class LmdbAdjacencyMemoryAccount {
 		/** Optional directional degree histograms and coordinated key samples. */
 		DEGREE_SYNOPSIS,
 		/** Live immutable columns of squared directional degrees, independent of sampling. */
-		EDGE_FANOUT
+		EDGE_FANOUT,
+		/** Snapshot-owned integer subtotals and coverage counters. */
+		INTEGER_SUMS
 	}
 
 	private final long maxBytes;

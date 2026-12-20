@@ -163,8 +163,8 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			try (var family = new FragmentedFamily(rows);
 					var index = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
 							1L << 20, 1L << 16, workers, null)) {
-				assertThat(index.integerSum(0, false)).isEqualTo(BigInteger.valueOf(19));
-				assertThat(index.integerSum(0, true)).isEqualTo(BigInteger.valueOf(9));
+				assertThat(index.planeStatistics().integerSum(PREDICATE, false)).isEqualTo(BigInteger.valueOf(19));
+				assertThat(index.planeStatistics().integerSum(PREDICATE, true)).isEqualTo(BigInteger.valueOf(9));
 			}
 			assertThat(account.totalChargedBytes()).isZero();
 		}

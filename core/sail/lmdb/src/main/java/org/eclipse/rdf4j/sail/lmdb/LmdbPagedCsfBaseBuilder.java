@@ -278,8 +278,7 @@ final class LmdbPagedCsfBaseBuilder {
 						predicateCatalog, contextCatalog, coverage, csf, nodePredicateIndex, sharedDictionaryCharge,
 						new Charge[0],
 						persistentWrapperMetadata, statements, incidences,
-						LmdbAdjacencyPlaneStatistics.fromCsf(sortedPredicates, csf, squares));
-				index.installIntegerSums(integers);
+						LmdbAdjacencyPlaneStatistics.fromCsf(sortedPredicates, csf, squares, integers));
 				catalog = null;
 				nodePredicateIndex = null;
 				sharedDictionaryCharge = null;

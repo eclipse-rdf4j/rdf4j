@@ -113,7 +113,7 @@ final class LmdbPagedCsfConsolidator {
 			int partitionCount = Math.multiplyExact(Math.toIntExact(predicates.size()),
 					ImmutablePagedQuadCsfIndex.PLANE_COUNT);
 			long metadataBytes = modeledBaseMetadataBytes(predicates, oldContexts, coverage, partitionCount);
-			long reservedMetadata = Math.addExact(metadataBytes, state.planeStatistics().squareBytes());
+			long reservedMetadata = Math.addExact(metadataBytes, state.planeStatistics().summaryBytes());
 			Charge metadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, reservedMetadata);
 			if (metadataCharge == null) {
 				if (contextCharge != null) {
@@ -181,7 +181,7 @@ final class LmdbPagedCsfConsolidator {
 
 				sharedDictionaryCharge = oldBase.retainSharedBaseCharge();
 				var statistics = state.planeStatistics().flattened();
-				metadataCharge.adjustTo(Math.addExact(metadataBytes, statistics.squareBytes()));
+				metadataCharge.adjustTo(Math.addExact(metadataBytes, statistics.summaryBytes()));
 				persistentMetadata = metadataCharge.transfer();
 				long statements = Math.addExact(newCsf.totalQuadCount(0), newCsf.totalQuadCount(2));
 				long incidences = 0;

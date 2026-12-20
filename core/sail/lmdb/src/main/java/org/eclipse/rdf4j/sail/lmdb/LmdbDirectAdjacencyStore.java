@@ -1055,7 +1055,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				return;
 			}
 			if (planeStatisticsUpdate != null) {
-				planeStatisticsUpdate.releaseSquares();
+				planeStatisticsUpdate.releaseColumns();
 			}
 			if (replacedOverlays != null) {
 				replacedOverlays.release();

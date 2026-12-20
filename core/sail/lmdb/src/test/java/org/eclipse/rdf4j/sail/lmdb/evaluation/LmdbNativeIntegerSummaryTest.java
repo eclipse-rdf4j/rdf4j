@@ -32,6 +32,86 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeIntegerSummaryTest {
 	@Test
+	void replacementsAndLastExceptionSurvivePublicationAndFold(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		String query = "SELECT (SUM(?o) AS ?n) (AVG(?o) AS ?a) (SUM(DISTINCT ?o) AS ?d)"
+				+ " (AVG(DISTINCT ?o) AS ?b) WHERE { ?s <urn:score> ?o }";
+		try (var actual = repo.getConnection();
+				var expected = generic.getConnection();
+				var pinned = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:score");
+			var g = vf.createIRI("urn:g");
+			var old = vf.createLiteral(7);
+			var next = vf.createLiteral(-3);
+			var decimal = vf.createLiteral(new BigDecimal("2.50"));
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, old);
+				con.add(g, p, vf.createLiteral(12));
+				for (int i = 0; i < 2048; i++) {
+					con.add(g, p, vf.createLiteral(100 + i));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			summarized(actual, expected, query);
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var original = one(pinned, query);
+			for (var con : connections) {
+				con.begin();
+				con.remove(s, p, old);
+				con.add(s, p, next);
+				con.commit();
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			summarized(actual, expected, query);
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, next, g);
+				con.add(s, p, decimal);
+				con.add(s, p, decimal, g);
+				con.commit();
+				con.remove(s, p, decimal, g);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			fallback(actual, expected, query);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			fallback(actual, expected, query);
+			for (var con : connections) {
+				con.remove(s, p, decimal);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			summarized(actual, expected, query);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			summarized(actual, expected, query);
+			assertThat(one(pinned, query)).isEqualTo(original);
+			pinned.commit();
+			actual.begin();
+			actual.add(s, p, decimal);
+			actual.rollback();
+			summarized(actual, expected, query);
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	private static void summarized(SailRepositoryConnection con, SailRepositoryConnection oracle, String query) {
+		assertThat(one(con, query)).isEqualTo(one(oracle, query));
+		assertThat(con.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+				.contains("integerSummariesActual=1", "nativeExecutionPath=adjacencyIntegerSummary");
+	}
+
+	@Test
 	void sumsAndAveragesUseOneWholePlaneSummary(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -92,7 +172,8 @@ class LmdbNativeIntegerSummaryTest {
 				var next = vf.createLiteral(13);
 				writer.add(g, p, next);
 				expected.add(g, p, next);
-				fallback(writer, expected, sum);
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				summarized(writer, expected, sum);
 				assertThat(one(actual, sum)).isEqualTo(old);
 			}
 			actual.commit();
