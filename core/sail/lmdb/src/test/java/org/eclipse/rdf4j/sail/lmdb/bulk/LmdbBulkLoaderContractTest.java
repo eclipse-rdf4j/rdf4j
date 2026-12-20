@@ -79,6 +79,24 @@ class LmdbBulkLoaderContractTest {
 	Path temporaryDirectory;
 
 	@Test
+	void usesEveryAvailableProcessorUnlessWorkersAreExplicit() throws Exception {
+		var builder = LmdbBulkLoader.builder(temporaryDirectory.resolve("workers"), new LmdbStoreConfig("spoc,posc"));
+		var loader = builder.build();
+		int processors = Runtime.getRuntime().availableProcessors();
+		assertThat(loader.workers()).isEqualTo(processors);
+		assertThat(loader.queueBatches()).isEqualTo(2 * processors);
+		try (var scheduler = new BulkTaskScheduler(loader.workers(), loader.memoryBudgetBytes(),
+				loader.maxOpenFiles())) {
+			assertThat(scheduler.workerLimit()).isEqualTo(processors);
+			assertThat(scheduler.maximumOutstandingTaskCount()).isEqualTo(2 * processors);
+		}
+		assertThat(builder.workers(1).build().workers()).isOne();
+		var explicit = builder.workers(48).queueBatches(7).build();
+		assertThat(explicit.workers()).isEqualTo(48);
+		assertThat(explicit.queueBatches()).isEqualTo(7);
+	}
+
+	@Test
 	void exposesThePublicBuilderAndLoadContract() throws Exception {
 		Class<?> loader = Class.forName("org.eclipse.rdf4j.sail.lmdb.bulk.LmdbBulkLoader");
 		Class<?> builder = Class.forName("org.eclipse.rdf4j.sail.lmdb.bulk.LmdbBulkLoader$Builder");
@@ -1782,10 +1800,11 @@ class LmdbBulkLoaderContractTest {
 				.build()
 				.load(new ByteArrayInputStream(turtle), "urn:cmp:", RDFFormat.TURTLE);
 
-		assertThat(completedCompression(fastDefault)).isEqualTo("staged=none");
+		String throughput = "resolved-components=none,statement-indexes=none";
+		assertThat(completedCompression(fastDefault)).isEqualTo(throughput + ",staged=none");
 		assertThat(completedCompression(fastExplicit)).isEqualTo("fastest");
-		assertThat(completedCompression(rioDefault)).isEqualTo("fastest");
-		assertThat(completedCompression(turtleDefault)).isEqualTo("fastest");
+		assertThat(completedCompression(rioDefault)).isEqualTo(throughput);
+		assertThat(completedCompression(turtleDefault)).isEqualTo(throughput);
 		assertThat(readStatements(fastDefault)).isEqualTo(readStatements(fastExplicit));
 	}
 

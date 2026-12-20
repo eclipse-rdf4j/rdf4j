@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.bulk;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -28,13 +29,16 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.ValueStoreRecordCodec;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -46,6 +50,141 @@ class ValueStoreBulkRecordsTest {
 
 	@TempDir
 	Path temporaryDirectory;
+
+	@Test
+	void numericIdOrderMatchesUnsignedKeyOrderAtEveryLengthTransition() {
+		for (long start : new long[] { 241, 2288, 67824, 1L << 24, 1L << 32, 1L << 40, 1L << 48, 1L << 56,
+				Long.MAX_VALUE }) {
+			byte[] previous = ValueStoreRecordCodec.idKey(start - 1);
+			byte[] next = ValueStoreRecordCodec.idKey(start);
+			assertThat(previous[0]).isEqualTo(next[0]);
+			assertThat(Arrays.compareUnsigned(previous, next)).isNegative();
+		}
+	}
+
+	@Test
+	void combinesRepeatedReferencesBeforeWritingCandidates() throws Exception {
+		long budget = 32L * 1024 * 1024;
+		var config = new LmdbStoreConfig("spoc");
+		var factory = SimpleValueFactory.getInstance();
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(temporaryDirectory, config, 4, 16, budget,
+				BulkCompression.NONE)) {
+			for (int i = 0; i < 1024; i++) {
+				stager.writeStatement(factory.createStatement(factory.createIRI("urn:subject-" + i),
+						factory.createIRI("urn:predicate"), factory.createLiteral("label-" + i,
+								factory.createIRI("urn:datatype-" + (i % 2)))));
+			}
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, temporaryDirectory, 4, 16, config,
+				BulkCompression.NONE, () -> false);
+		var dictionary = PartitionValueDictionaryBuilder.build(staged, dependencies, temporaryDirectory, 4, budget,
+				16, config, BulkCompression.NONE, () -> false);
+		var values = ResolvedValueRecords.build(dictionary, temporaryDirectory, 16, budget, config,
+				BulkCompression.NONE, () -> false);
+		Path legacy = Files.createDirectory(temporaryDirectory.resolve("legacy"));
+		var expected = ValueStoreBulkRecords.build(values, legacy, 2L * 1024 * 1024, 16, BulkCompression.NONE,
+				() -> false);
+		try (var scheduler = new BulkTaskScheduler(2, budget, 16)) {
+			var actual = ValueStoreBulkRecords.build(values, temporaryDirectory, budget, 16, BulkCompression.NONE,
+					() -> false, scheduler);
+			assertThat(readRecords(actual.referenceCounts())).isEqualTo(readRecords(expected.referenceCounts()));
+			List<Long> counts = new ArrayList<>();
+			actual.referenceCounts().forEach((key, value) -> counts.add(Varint.readUnsigned(ByteBuffer.wrap(value))));
+			assertThat(counts).containsExactlyInAnyOrder(1027L, 512L, 512L);
+			assertThat(temporaryDirectory.resolve("value-reference-candidates.bin")).doesNotExist();
+			assertThat(scheduler.peakReservedMemoryBytes()).isLessThanOrEqualTo(budget);
+			assertThat(scheduler.reservedMemoryBytes()).isZero();
+			assertThat(scheduler.openFileHandles()).isZero();
+		}
+	}
+
+	@Test
+	void mergesSpilledReferenceCountsAndReleasesCancelledOutput() throws Exception {
+		long budget = 32L * 1024 * 1024;
+		var config = new LmdbStoreConfig("spoc");
+		var factory = SimpleValueFactory.getInstance();
+		var codec = BulkCompression.FASTEST;
+		var predicate = factory.createIRI("urn:predicate");
+		var nested = factory.createTripleTerm(predicate, predicate,
+				factory.createTripleTerm(predicate, predicate, predicate));
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(temporaryDirectory, config, 4, 16, budget, codec)) {
+			// More distinct namespaces than the counter can hold. Duplicate component IDs must still count
+			// once for every occurrence in each of the two distinct nested terms.
+			for (int i = 0; i < 5000; i++) {
+				stager.writeStatement(factory.createStatement(factory.createIRI("urn:ns-" + i + ":s"), predicate,
+						nested));
+			}
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, temporaryDirectory, 4, 16, config, codec,
+				() -> false);
+		var dictionary = PartitionValueDictionaryBuilder.build(staged, dependencies, temporaryDirectory, 4, budget,
+				16, config, codec, () -> false);
+		var values = ResolvedValueRecords.build(dictionary, temporaryDirectory, 16, budget, config, codec, () -> false);
+		Path legacy = Files.createDirectory(temporaryDirectory.resolve("legacy"));
+		// Stay below the counter threshold while leaving space for the compressed readers and output.
+		// A two-MiB oracle collapses to one external run per record.
+		var expected = ValueStoreBulkRecords.build(values, legacy, 12L << 20, 16, codec, () -> false);
+		assertThat(legacy.resolve("value-reference-candidates.bin")).isRegularFile();
+		try (var scheduler = new BulkTaskScheduler(2, budget, 16)) {
+			Path output = temporaryDirectory.resolve("value-ref-count-records.bin");
+			assertThatThrownBy(() -> ValueStoreBulkRecords.build(values, temporaryDirectory, budget, 16, codec,
+					() -> Files.exists(output), scheduler)).isInstanceOf(CancellationException.class);
+			assertThat(output).doesNotExist();
+			assertThat(scheduler.reservedMemoryBytes()).isZero();
+			assertThat(scheduler.openFileHandles()).isZero();
+			var actual = ValueStoreBulkRecords.build(values, temporaryDirectory, budget, 16, codec, () -> false,
+					scheduler);
+			assertThat(actual.referenceCounts().records()).isEqualTo(5003);
+			assertThat(readRecords(actual.referenceCounts())).isEqualTo(readRecords(expected.referenceCounts()));
+			assertThat(temporaryDirectory.resolve("value-reference-candidates.bin")).doesNotExist();
+			assertThat(scheduler.peakReservedMemoryBytes()).isLessThanOrEqualTo(budget);
+			assertThat(scheduler.peakReservedFileDescriptors()).isLessThanOrEqualTo(16);
+			assertThat(scheduler.reservedMemoryBytes()).isZero();
+			assertThat(scheduler.openFileHandles()).isZero();
+		}
+	}
+
+	@Test
+	void sharedDescriptorDependenciesReplayExactValuesAcrossCollisions() throws Exception {
+		long budget = 32L << 20;
+		var config = new LmdbStoreConfig("spoc,posc");
+		var factory = SimpleValueFactory.getInstance();
+		var codec = BulkCompression.FASTEST;
+		var predicate = factory.createIRI("urn:predicate");
+		var nested = factory.createTripleTerm(predicate, predicate, factory.createLiteral("nested"));
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(temporaryDirectory, config, 4, 16, budget, codec)) {
+			for (String namespace : List.of("urn:Aa:", "urn:BB:", "urn:" + "x".repeat(300) + ":")) {
+				for (int i = 0; i < 30; i++) {
+					var subject = factory.createIRI(namespace + i);
+					stager.writeStatement(factory.createStatement(subject, predicate, nested));
+					stager.writeStatement(factory.createStatement(subject, predicate,
+							factory.createLiteral("label" + i, factory.createIRI(namespace + "type"))));
+				}
+			}
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, temporaryDirectory, 4, 16, config, codec,
+				() -> false);
+		var dictionary = PartitionValueDictionaryBuilder.build(staged, dependencies, temporaryDirectory, 4, budget,
+				16, config, codec, () -> false);
+		var expected = ResolvedValueRecords.build(dictionary, temporaryDirectory, 16, budget, config, codec,
+				() -> false);
+		try (var scheduler = new BulkTaskScheduler(4, budget, 16)) {
+			var actual = ResolvedValueRecords.buildAdaptive(dictionary,
+					Files.createDirectory(temporaryDirectory.resolve("shared")),
+					16, budget, LmdbStoreFormat.forNewStore(config), codec, () -> false, scheduler,
+					new PartitionConcurrencyController(System::nanoTime), true);
+			assertThat(readResolvedValues(actual)).isEqualTo(readResolvedValues(expected));
+			assertThat(actual.dependencyRecords()).isLessThan(expected.dependencyRecords());
+			assertThat(scheduler.reservedMemoryBytes()).isZero();
+			assertThat(scheduler.openFileHandles()).isZero();
+		}
+	}
 
 	@Test
 	void decodesEachPersistedTermOnceDuringNativeConversion() throws Exception {

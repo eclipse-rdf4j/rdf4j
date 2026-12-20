@@ -40,7 +40,7 @@ final class NativeStoreWriter {
 	}
 
 	static WriteResult write(Path generation, LmdbStoreConfig config, LmdbStoreFormat format,
-			ValueStoreBulkRecords.Output values, ResolvedIdQuadSpool statements, CanonicalStagedInput staged,
+			ValueStoreBulkRecords.Output values, StatementCheckpoint statements, CanonicalStagedInput staged,
 			long memoryBudgetBytes, int maxOpenFiles, int maxTransactionRecords, long maxTransactionBytes,
 			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
 			PreparationHook preparationHook, BulkCapacityPolicy valueCapacity, BulkCapacityPolicy tripleCapacity,
@@ -50,13 +50,14 @@ final class NativeStoreWriter {
 		long mapGrowthCount;
 		ValidatedBulkGeneration validation;
 		// A hard exit can strand randomly named merge passes. Only these rebuildable outputs belong here.
-		Path indexDirectory = statements.path().resolveSibling("write-indexes");
+		Path indexDirectory = statements.directory().resolve("write-indexes");
 		BulkLoadWorkspace.deleteOwnedTree(indexDirectory);
 		Files.createDirectory(indexDirectory);
-		try (StatementIndexBulkRecords statementIndexes = StatementIndexBulkRecords.build(statements,
-				indexDirectory, config.getTripleIndexes(), memoryBudgetBytes, maxOpenFiles,
-				compression, cancellationSignal, scheduler, () -> {
-				}, progress);
+		try (StatementIndexBulkRecords statementIndexes = statements.spool() == null ? null
+				: StatementIndexBulkRecords.build(statements.spool(),
+						indexDirectory, config.getTripleIndexes(), memoryBudgetBytes, maxOpenFiles,
+						compression, cancellationSignal, scheduler, () -> {
+						}, progress);
 				TripleTermIndexBulkRecords tripleTermIndexes = TripleTermIndexBulkRecords.build(values.tripleTerms(),
 						indexDirectory, config.getTripleTermIndexes(), memoryBudgetBytes, maxOpenFiles,
 						compression, cancellationSignal, scheduler, () -> {
@@ -121,72 +122,83 @@ final class NativeStoreWriter {
 				store.setNamespace(prefix, namespace);
 			});
 			store.syncNamespaces();
-			long expectedStatements = -1L;
-			List<StatementIndexBulkRecords.IndexRun> statementIndexRuns = statementIndexes.runs();
-			for (int index = 0; index < statementIndexRuns.size(); index++) {
-				StatementIndexBulkRecords.IndexRun indexRun = statementIndexRuns.get(index);
-				if (progress != null) {
-					progress.startIndex(ProgressSnapshot.IndexFamily.STATEMENT, indexRun.specification(), index + 1,
-							statementIndexRuns.size(), ProgressSnapshot.IndexStage.APPEND);
+			long expectedStatements;
+			if (statementIndexes == null) {
+				expectedStatements = statements.ranges()
+						.append(store, indexDirectory, memoryBudgetBytes,
+								compression, cancellationSignal, scheduler, maxTransactionRecords, maxTransactionBytes,
+								progress,
+								StatementIndexBulkRecords.parseSpecifications(config.getTripleIndexes()).indexOf("posc")
+										+ 1);
+			} else {
+				expectedStatements = -1L;
+				List<StatementIndexBulkRecords.IndexRun> statementIndexRuns = statementIndexes.runs();
+				for (int index = 0; index < statementIndexRuns.size(); index++) {
+					StatementIndexBulkRecords.IndexRun indexRun = statementIndexRuns.get(index);
+					if (progress != null) {
+						progress.startIndex(ProgressSnapshot.IndexFamily.STATEMENT, indexRun.specification(), index + 1,
+								statementIndexRuns.size(), ProgressSnapshot.IndexStage.APPEND);
+					}
+					checkCancelled(cancellationSignal);
+					long statementsInIndex;
+					if (indexRun.deferredMerge() != null) {
+						statementsInIndex = indexRun.deferredMerge()
+								.finishWith(() -> checkCancelled(cancellationSignal),
+										cursor -> store.appendExplicitIndex(
+												indexRun.specification(), target -> {
+													checkCancelled(cancellationSignal);
+													return cursor.next(target);
+												}, maxTransactionRecords, maxTransactionBytes));
+					} else if (indexRun.tuples() != null) {
+						try (LongTupleCursor cursor = new LongTupleCursor(indexRun.tuples(), 4)) {
+							statementsInIndex = store.appendExplicitIndex(indexRun.specification(), target -> {
+								checkCancelled(cancellationSignal);
+								return cursor.next(target);
+							}, maxTransactionRecords, maxTransactionBytes);
+						}
+					} else {
+						try (ByteRecordCursor cursor = new ByteRecordCursor(indexRun.encodedRecords())) {
+							statementsInIndex = store.appendExplicitEncodedIndex(indexRun.specification(), () -> {
+								checkCancelled(cancellationSignal);
+								return cursor.next();
+							}, maxTransactionRecords, maxTransactionBytes);
+						}
+					}
+					if (expectedStatements < 0L) {
+						expectedStatements = statementsInIndex;
+					} else if (expectedStatements != statementsInIndex) {
+						throw new IOException("Statement index cardinality mismatch: expected " + expectedStatements
+								+ " entries but " + indexRun.specification() + " contains " + statementsInIndex);
+					}
+					// The run has been appended to LMDB and is rebuilt from id-quads on resume; free it now.
+					indexRun.discard();
+					if (progress != null) {
+						progress.completeIndex(ProgressSnapshot.IndexFamily.STATEMENT, indexRun.specification());
+					}
 				}
-				checkCancelled(cancellationSignal);
-				long statementsInIndex;
-				if (indexRun.deferredMerge() != null) {
-					statementsInIndex = indexRun.deferredMerge()
-							.finishWith(() -> checkCancelled(cancellationSignal), cursor -> store.appendExplicitIndex(
-									indexRun.specification(), target -> {
-										checkCancelled(cancellationSignal);
-										return cursor.next(target);
-									}, maxTransactionRecords, maxTransactionBytes));
-				} else if (indexRun.tuples() != null) {
-					try (LongTupleCursor cursor = new LongTupleCursor(indexRun.tuples(), 4)) {
-						statementsInIndex = store.appendExplicitIndex(indexRun.specification(), target -> {
+				if (statementIndexes.singleContext().isPresent()) {
+					// All indexes agree on the number of distinct quads, all in this one context.
+					long count = expectedStatements;
+					boolean[] emitted = { false };
+					store.appendContexts(target -> {
+						checkCancelled(cancellationSignal);
+						if (emitted[0]) {
+							return false;
+						}
+						target[0] = statementIndexes.singleContext().getAsLong();
+						target[1] = count;
+						emitted[0] = true;
+						return true;
+					}, maxTransactionRecords, maxTransactionBytes);
+				} else {
+					try (ContextCountCursor cursor = new ContextCountCursor(statementIndexes.contexts())) {
+						store.appendContexts(target -> {
 							checkCancelled(cancellationSignal);
 							return cursor.next(target);
 						}, maxTransactionRecords, maxTransactionBytes);
 					}
-				} else {
-					try (ByteRecordCursor cursor = new ByteRecordCursor(indexRun.encodedRecords())) {
-						statementsInIndex = store.appendExplicitEncodedIndex(indexRun.specification(), () -> {
-							checkCancelled(cancellationSignal);
-							return cursor.next();
-						}, maxTransactionRecords, maxTransactionBytes);
-					}
+					Files.deleteIfExists(statementIndexes.contexts().path());
 				}
-				if (expectedStatements < 0L) {
-					expectedStatements = statementsInIndex;
-				} else if (expectedStatements != statementsInIndex) {
-					throw new IOException("Statement index cardinality mismatch: expected " + expectedStatements
-							+ " entries but " + indexRun.specification() + " contains " + statementsInIndex);
-				}
-				// The run has been appended to LMDB and is rebuilt from id-quads on resume; free it now.
-				indexRun.discard();
-				if (progress != null) {
-					progress.completeIndex(ProgressSnapshot.IndexFamily.STATEMENT, indexRun.specification());
-				}
-			}
-			if (statementIndexes.singleContext().isPresent()) {
-				// All indexes agree on the number of distinct quads, all in this one context.
-				long count = expectedStatements;
-				boolean[] emitted = { false };
-				store.appendContexts(target -> {
-					checkCancelled(cancellationSignal);
-					if (emitted[0]) {
-						return false;
-					}
-					target[0] = statementIndexes.singleContext().getAsLong();
-					target[1] = count;
-					emitted[0] = true;
-					return true;
-				}, maxTransactionRecords, maxTransactionBytes);
-			} else {
-				try (ContextCountCursor cursor = new ContextCountCursor(statementIndexes.contexts())) {
-					store.appendContexts(target -> {
-						checkCancelled(cancellationSignal);
-						return cursor.next(target);
-					}, maxTransactionRecords, maxTransactionBytes);
-				}
-				Files.deleteIfExists(statementIndexes.contexts().path());
 			}
 			checkCancelled(cancellationSignal);
 			preparationHook.beforePreparation();

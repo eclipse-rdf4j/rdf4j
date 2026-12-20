@@ -87,7 +87,7 @@ final class BulkLoadWorkspace implements AutoCloseable {
 	}
 
 	static BulkLoadWorkspace open(Path target, Path spillDirectory) throws IOException {
-		return open(target, spillDirectory, ProgressListener.NONE, 1, 1, BulkCompression.FASTEST);
+		return open(target, spillDirectory, ProgressListener.NONE, 1, 1, BulkCompression.THROUGHPUT);
 	}
 
 	static BulkLoadWorkspace open(Path target, Path spillDirectory, ProgressListener listener, int workers,
@@ -526,11 +526,8 @@ final class BulkLoadWorkspace implements AutoCloseable {
 		return PredicateIdPlan.restore(directory, count, compression.codecFor(BulkArtifact.PREDICATE_ID_PLAN));
 	}
 
-	void recordResolved(ResolvedIdQuadSpool statements, ResolvedValueRecords values) throws IOException {
-		state.setProperty("resolved.statements", Long.toString(statements.statements()));
-		state.setProperty("resolved.statements.bytes", Long.toString(Files.size(statements.path())));
-		state.setProperty("resolved.statements.sha256",
-				BulkArtifactIntegrity.requireDigest(statements.contentDigest(), statements.path()));
+	void recordResolved(StatementCheckpoint statements, ResolvedValueRecords values) throws IOException {
+		statements.record(state);
 		state.setProperty("resolved.values", Long.toString(values.records()));
 		state.setProperty("resolved.values.bytes", Long.toString(Files.size(values.descriptorsPath())));
 		state.setProperty("resolved.values.sha256",
@@ -542,11 +539,18 @@ final class BulkLoadWorkspace implements AutoCloseable {
 				BulkArtifactIntegrity.requireDigest(values.dependencyDigest(), values.dependenciesPath()));
 	}
 
-	ResolvedIdQuadSpool resolvedStatements() throws IOException {
+	StatementCheckpoint resolvedStatements() throws IOException {
 		requireComplete(BulkLoadPhase.RESOLVE_IDS);
-		return ResolvedIdQuadSpool.restore(directory, parseNonNegativeLong("resolved.statements"),
+		long statements = parseNonNegativeLong("resolved.statements");
+		if (statements != parseNonNegativeLong("stage.statements")) {
+			throw new IOException("Resolved statement count differs from staging");
+		}
+		if (state.containsKey("resolved.statements.layout")) {
+			return StatementCheckpoint.restore(directory, statements, state);
+		}
+		return new StatementCheckpoint(ResolvedIdQuadSpool.restore(directory, statements,
 				parseNonNegativeLong("resolved.statements.bytes"), compression,
-				recordedDigest("resolved.statements", "id-quads.bin"));
+				recordedDigest("resolved.statements", "id-quads.bin")), null);
 	}
 
 	ResolvedValueRecords resolvedValues(BulkTaskScheduler scheduler) throws IOException {
@@ -820,7 +824,8 @@ final class BulkLoadWorkspace implements AutoCloseable {
 		case DISTINCT_AND_ANALYZE_VALUES -> deleteRelative("dependency-buckets");
 		case PLAN_VALUE_IDS -> deleteRelative("predicate-id-plan.bin", "predicate-occurrences.bin");
 		case BUILD_MAPPED_DICTIONARY -> deleteRelative("partition-dictionary", "dictionary-runs");
-		case RESOLVE_IDS -> deleteRelative("component-buckets", "id-quads.bin", "value-component-buckets",
+		case RESOLVE_IDS -> deleteRelative(StatementCheckpoint.DIRECTORY, "component-buckets", "id-quads.bin",
+				"value-component-buckets",
 				"assigned-values.bin", "resolved-value-components.bin");
 		case BUILD_NATIVE_RUNS -> deleteRelative("value-hash-candidates.bin", "value-reference-candidates.bin",
 				"value-triple-terms.bin", "value-hashes.bin", "value-main-records.bin",

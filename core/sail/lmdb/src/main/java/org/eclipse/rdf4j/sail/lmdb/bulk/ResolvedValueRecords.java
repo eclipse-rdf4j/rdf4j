@@ -174,13 +174,13 @@ final class ResolvedValueRecords {
 			BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
 			PartitionConcurrencyController controller) throws IOException {
 		return buildAdaptive(dictionary, workspace, maxOpenFiles, memoryBudgetBytes, config, compression,
-				cancellationSignal, scheduler, controller);
+				cancellationSignal, scheduler, controller, false);
 	}
 
-	private static ResolvedValueRecords buildAdaptive(PartitionValueDictionary dictionary, Path workspace,
+	static ResolvedValueRecords buildAdaptive(PartitionValueDictionary dictionary, Path workspace,
 			int maxOpenFiles, long memoryBudgetBytes, LmdbStoreFormat config, BulkCompression compression,
 			BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
-			PartitionConcurrencyController controller) throws IOException {
+			PartitionConcurrencyController controller, boolean shareDependencies) throws IOException {
 		Path bucketDirectory = workspace.resolve("value-component-buckets");
 		Path runDirectory = bucketDirectory.resolve("resolved-runs");
 		Path descriptorPath = workspace.resolve("assigned-values.bin");
@@ -204,7 +204,7 @@ final class ResolvedValueRecords {
 			bucketBytes += bufferBytes;
 		}
 		// Admit the reader and both outputs atomically. Never wait for a third handle while holding the first two.
-		long combinedBytes = bucketBytes + descriptorBytes;
+		long combinedBytes = bucketBytes + descriptorBytes + (shareDependencies ? DependencySlots.BYTES : 0);
 		BulkTaskScheduler.ResourceLease combined = maxOpenFiles >= 3
 				&& dictionary.largestEntryFits(memoryBudgetBytes - combinedBytes)
 						? scheduler.tryReserve(combinedBytes, 3)
@@ -216,34 +216,31 @@ final class ResolvedValueRecords {
 						: BulkLz4.output(descriptorPath, descriptorCodec, scheduler, descriptorDigest);
 				DependencyBucketWriter buckets = new DependencyBucketWriter(compression, bucketDirectory,
 						dictionary.partitionCount(), 1, bufferBudget, scheduler)) {
+			DependencySlots slots = descriptors != null && shareDependencies ? new DependencySlots() : null;
 			dictionary.forEachEntry(entry -> {
 				checkCancelled(cancellationSignal);
 				if (ValueIds.isInlined(entry.id())) {
 					return;
 				}
 				long owner = records[0]++;
+				Value value = CanonicalTermCodec.isNamespace(entry.key()) ? null
+						: CanonicalTermCodec.decode(entry.key());
+				byte[] dependency = switch (value) {
+				case IRI iri -> CanonicalTermCodec.encodeNamespace(IriStorageEncoding.namespace(iri, config));
+				case Literal literal -> CanonicalTermCodec.encode(literal.getDatatype());
+				case null, default -> null;
+				};
+				int token = slots == null || dependency == null ? 0 : slots.remember(dependency);
 				if (descriptors != null) {
 					maximumKeyBytes[0] = Math.max(maximumKeyBytes[0], entry.key().length);
-					writeDescriptor(descriptors, owner, entry);
+					writeDescriptor(descriptors, owner, entry, token);
 				}
-				if (CanonicalTermCodec.isNamespace(entry.key())) {
-					return;
-				}
-				Value value = CanonicalTermCodec.decode(entry.key());
-				switch (value) {
-				case IRI iri -> buckets.write(owner, 0,
-						CanonicalTermCodec.encodeNamespace(IriStorageEncoding.namespace(iri, config)), null,
-						config);
-				case Literal literal -> buckets.write(owner, 0, CanonicalTermCodec.encode(literal.getDatatype()), null,
-						config);
-				case TripleTerm triple -> {
+				if (dependency != null && token >= 0) {
+					buckets.write(owner, 0, dependency, null, config);
+				} else if (value instanceof TripleTerm triple) {
 					buckets.write(owner, 0, CanonicalTermCodec.encode(triple.getSubject()), null, config);
 					buckets.write(owner, 1, CanonicalTermCodec.encode(triple.getPredicate()), null, config);
 					buckets.write(owner, 2, CanonicalTermCodec.encode(triple.getObject()), null, config);
-				}
-				default -> {
-					// Blank nodes carry no dependent IDs.
-				}
 				}
 			}, scheduler, lease);
 		}
@@ -304,11 +301,40 @@ final class ResolvedValueRecords {
 		}
 	}
 
+	/**
+	 * Each miss installs the resolved ID in the same slot during ordered replay. The descriptor digest covers both the
+	 * slot and the reuse bit. Key equality is checked before eliding the dependency, including on collisions. The low
+	 * 16 bits are the ordinary staging roles. Legacy and uncached descriptors have a zero token.
+	 */
+	private static final class DependencySlots {
+		private static final int SIZE = 1024;
+		private static final int KEY_LIMIT = 256;
+		private static final long BYTES = SIZE * (KEY_LIMIT + 40L);
+		private final byte[][] keys = new byte[SIZE][];
+
+		int remember(byte[] key) {
+			if (key.length > KEY_LIMIT) {
+				return 0;
+			}
+			int slot = Arrays.hashCode(key) & (SIZE - 1);
+			if (Arrays.equals(key, keys[slot])) {
+				return -(slot + 1);
+			}
+			keys[slot] = key;
+			return slot + 1;
+		}
+	}
+
 	private static void writeDescriptor(DataOutputStream descriptors, long owner, PartitionValueDictionary.Entry entry)
 			throws IOException {
+		writeDescriptor(descriptors, owner, entry, 0);
+	}
+
+	private static void writeDescriptor(DataOutputStream descriptors, long owner, PartitionValueDictionary.Entry entry,
+			int token) throws IOException {
 		descriptors.writeLong(owner);
 		descriptors.writeLong(entry.id());
-		descriptors.writeInt(entry.roles());
+		descriptors.writeInt(entry.roles() | (token << 16));
 		descriptors.writeInt(entry.key().length);
 		descriptors.write(entry.key());
 	}
@@ -1034,6 +1060,7 @@ final class ResolvedValueRecords {
 						dependencies.contentDigest())) {
 			long seen = 0L;
 			long seenDependencies = 0L;
+			long[] slots = null;
 			while (true) {
 				long sequence;
 				try {
@@ -1055,7 +1082,23 @@ final class ResolvedValueRecords {
 					Value value = CanonicalTermCodec.isNamespace(key) ? null : CanonicalTermCodec.decode(key);
 					int dependencyCount = dependencyCount(value);
 					long[] dependencyIds = new long[dependencyCount];
-					for (int component = 0; component < dependencyCount; component++) {
+					int token = roles >> 16;
+					roles &= 0xffff;
+					if (token != 0) {
+						if (dependencyCount != 1 || Math.abs(token) > DependencySlots.SIZE) {
+							throw new IOException("Invalid dependency slot at sequence " + sequence);
+						}
+						if (slots == null) {
+							slots = new long[DependencySlots.SIZE];
+						}
+						if (token < 0) {
+							dependencyIds[0] = slots[-token - 1];
+							if (dependencyIds[0] == 0) {
+								throw new IOException("Uninitialized dependency slot at sequence " + sequence);
+							}
+						}
+					}
+					for (int component = 0; token >= 0 && component < dependencyCount; component++) {
 						long dependencyOwner = dependencyInput.readLong();
 						long dependencyComponent = dependencyInput.readLong();
 						long dependencyId = dependencyInput.readLong();
@@ -1066,6 +1109,9 @@ final class ResolvedValueRecords {
 						}
 						dependencyIds[component] = dependencyId;
 						seenDependencies++;
+					}
+					if (token > 0) {
+						slots[token - 1] = dependencyIds[0];
 					}
 					consumer.accept(sequence, id, roles, key, value, dependencyIds);
 					seen++;
@@ -1108,7 +1154,8 @@ final class ResolvedValueRecords {
 		// The canonical UTF-8 key, decoded UTF-16 lexical value, namespace/local-name substrings, temporary
 		// local-name UTF-8 bytes and final value-store record may overlap. Eight times the encoded key plus
 		// fixed arrays/objects conservatively covers those payloads, including non-Latin-1 text.
-		return Math.addExact(Math.multiplyExact((long) maximumCanonicalKeyBytes, 8L), 16L * 1024L);
+		return Math.addExact(Math.multiplyExact((long) maximumCanonicalKeyBytes, 8L),
+				16L * 1024L + DependencySlots.SIZE * Long.BYTES);
 	}
 
 	private static int validateMaximumCanonicalKeyBytes(int maximumKeyBytes) throws IOException {

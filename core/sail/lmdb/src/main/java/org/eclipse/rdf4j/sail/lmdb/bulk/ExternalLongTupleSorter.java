@@ -236,6 +236,18 @@ final class ExternalLongTupleSorter implements AutoCloseable {
 		rowCount++;
 	}
 
+	void add2(long first, long second) throws IOException {
+		if (width != 2) {
+			throw new IllegalStateException("Tuple sorter width is not 2");
+		}
+		ensureWritable();
+		int offset = bufferedRows * width;
+		put(offset, first);
+		put(offset + 1, second);
+		bufferedRows++;
+		rowCount++;
+	}
+
 	void add3(long first, long second, long third) throws IOException {
 		if (width != 3) {
 			throw new IllegalStateException("Tuple sorter width is not 3");

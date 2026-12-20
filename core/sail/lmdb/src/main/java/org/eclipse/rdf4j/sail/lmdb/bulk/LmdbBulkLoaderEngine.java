@@ -115,7 +115,7 @@ final class LmdbBulkLoaderEngine {
 					workspace.completePhase(BulkLoadPhase.STAGE_INPUTS);
 				}
 
-				ResolvedIdQuadSpool statements;
+				StatementCheckpoint statements;
 				ResolvedValueRecords resolvedValues = null;
 				if (workspace.phaseComplete(BulkLoadPhase.RESOLVE_IDS)) {
 					statements = workspace.resolvedStatements();
@@ -169,13 +169,11 @@ final class LmdbBulkLoaderEngine {
 					workspace.reclaimAfterDictionary();
 
 					workspace.startPhase(BulkLoadPhase.RESOLVE_IDS);
-					statements = ResolvedIdQuadSpool.build(staged, dictionary, workspace.directory(),
-							loader.maxOpenFiles(), loader.memoryBudgetBytes(), workspace.compression(),
-							loader.cancellationSignal(), scheduler, loader.newPartitionConcurrencyController());
-					resolvedValues = ResolvedValueRecords.build(dictionary, workspace.directory(),
+					statements = StatementCheckpoint.build(loader, staged, dictionary, workspace, scheduler);
+					resolvedValues = ResolvedValueRecords.buildAdaptive(dictionary, workspace.directory(),
 							loader.maxOpenFiles(), loader.memoryBudgetBytes(), workspace.format(loader.config()),
 							workspace.compression(), loader.cancellationSignal(), scheduler,
-							loader.newPartitionConcurrencyController());
+							loader.newPartitionConcurrencyController(), statements.ranges() != null);
 					workspace.recordResolved(statements, resolvedValues);
 					workspace.progress(Math.addExact(statements.statements(), resolvedValues.records()), 0L);
 					workspace.completePhase(BulkLoadPhase.RESOLVE_IDS);
