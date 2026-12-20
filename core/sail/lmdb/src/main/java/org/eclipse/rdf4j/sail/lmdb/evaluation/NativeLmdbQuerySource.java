@@ -1600,6 +1600,12 @@ public interface NativeLmdbQuerySource {
 			return -1;
 		}
 
+		/** Exact quad count inside a complete object-key range, or -1 if any residual test would remain. */
+		@InternalUseOnly
+		default long objectRangeCount(LmdbKeyRange range) {
+			return -1;
+		}
+
 		/** Exact quad-weighted integer sum for this entire view, or null without complete integer coverage. */
 		@InternalUseOnly
 		default BigInteger integerSum() {

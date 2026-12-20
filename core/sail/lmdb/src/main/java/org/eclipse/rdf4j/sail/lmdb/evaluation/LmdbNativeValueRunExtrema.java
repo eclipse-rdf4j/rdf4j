@@ -57,8 +57,11 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 	}
 
 	static boolean unrestricted(PatternPlan pattern) {
-		if (pattern.range != null
-				|| pattern.namedContextScope || pattern.contexts.isFixed() || pattern.c.isConstant()
+		return pattern.range == null && unrestrictedExceptRange(pattern);
+	}
+
+	static boolean unrestrictedExceptRange(PatternPlan pattern) {
+		if (pattern.namedContextScope || pattern.contexts.isFixed() || pattern.c.isConstant()
 				|| pattern.c.hasSlot() || !pattern.p.isConstant() || pattern.p.constant <= 0 || pattern.p.hasSlot()
 				|| pattern.s.isConstant() || pattern.o.isConstant() || !pattern.o.hasSlot()
 				|| pattern.hasRepeatedSlot()) {

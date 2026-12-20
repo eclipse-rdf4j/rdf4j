@@ -16,12 +16,76 @@ import java.util.List;
 
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
+import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 
 final class LmdbNativeIntegerSummary {
 	private LmdbNativeIntegerSummary() {
 	}
 
+	private static List<BindingSet> countRange(SlotPlan input, AggregateSpec count, RowState row) throws IOException {
+		var filter = input instanceof FilterPlan f ? f : null;
+		if (!((filter == null ? input : filter.arg) instanceof PatternPlan pattern)
+				|| count.distinct || count.resultDemand != NativeAggregateResultDemand.FULL_VALUE
+				|| !count.isWildcardCount()
+						&& (count.slot < 0 || count.slot != pattern.s.slot && count.slot != pattern.o.slot)
+				|| !LmdbNativeValueRunExtrema.unrestrictedExceptRange(pattern)
+				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		LmdbKeyRange range = pattern.range;
+		if (filter != null) {
+			if (range != null || filter.filterMask != (1L << pattern.o.slot)) {
+				return null;
+			}
+			var condition = LmdbNativeStructuralPlan.inspect(filter.filter);
+			if (condition instanceof FragmentTruthFilter fragment) {
+				condition = fragment.exactFilter();
+			}
+			if (!(condition instanceof CachedCompareFilter comparison) || comparison.slot != pattern.o.slot
+					|| comparison.constantIntegerValue == null
+					|| comparison.constantIntegerValue < -ValueIds.ORDERED_BIAS
+					|| comparison.constantIntegerValue >= ValueIds.ORDERED_BIAS) {
+				return null;
+			}
+			var op = comparison.constantOnLeft ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(comparison.op)
+					: comparison.op;
+			// This is the logical order of the incoming view. No physical LMDB index is opened.
+			range = LmdbNativeAggregatePatternCompiler.orderedIntegerRange("posc", pattern, TripleIndex.OBJ_IDX,
+					op, comparison.constantIntegerValue);
+		}
+		if (range == null) {
+			return null;
+		}
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
+			if (memory == null) {
+				return null;
+			}
+			row.cancellation.check();
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var view = probe.adjacency(pattern.p.constant, false)) {
+				// A residual comparison needs proof that every object is an ordered integer. Pushed ranges
+				// already have a physical key interval with no outstanding predicate.
+				if (view == null || filter != null && view.integerSum() == null) {
+					return null;
+				}
+				long matches = view.objectRangeCount(range);
+				if (matches < 0) {
+					return null;
+				}
+				var result = new QueryBindingSet(1);
+				result.addBinding(count.name, AggContext.integerLiteral(matches));
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "objectRangeCountsActual", 1);
+				return List.of(result);
+			}
+		}
+	}
+
 	static List<BindingSet> reduce(SlotPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+		if (aggregates.length == 1 && aggregates[0].kind == AggKind.COUNT) {
+			return countRange(input, aggregates[0], row);
+		}
 		if (!(input instanceof PatternPlan pattern) || aggregates.length == 0
 				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)) {
 			return null;

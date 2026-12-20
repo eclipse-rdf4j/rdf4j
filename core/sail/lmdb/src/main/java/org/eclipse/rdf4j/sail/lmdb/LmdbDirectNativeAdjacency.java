@@ -933,6 +933,27 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public long objectRangeCount(LmdbKeyRange range) {
+		ensureOpen();
+		if (!baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+				|| range.firstVaryingField() != TripleIndex.OBJ_IDX
+				|| !(range.indexFieldSeq().startsWith("po") || range.indexFieldSeq().startsWith("o"))) {
+			return -1;
+		}
+		// Ordinary cursors may apply a residual check after widening either boundary. A count may not.
+		var bounds = range.directionalBounds(predicate, false);
+		if (range.lowKey() != null && bounds.lowInclusive == null
+				|| range.highKeyExclusive() != null && bounds.highExclusive == null) {
+			return -1;
+		}
+		long low = bounds.lowInclusive == null ? 0
+				: baseKeys.quadsBeforeKey(baseKeys.lowerBoundOrdinal(bounds.lowInclusive[0]));
+		long high = bounds.highExclusive == null ? quadCount()
+				: baseKeys.quadsBeforeKey(baseKeys.lowerBoundOrdinal(bounds.highExclusive[0]));
+		return Math.max(0, high - low);
+	}
+
+	@Override
 	public BigInteger integerSum() {
 		ensureOpen();
 		return baseOnly && baseKeys != null && plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
