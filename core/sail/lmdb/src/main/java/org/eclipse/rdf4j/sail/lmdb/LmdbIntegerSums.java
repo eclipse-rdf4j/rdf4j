@@ -18,7 +18,9 @@ import java.util.Arrays;
 final class LmdbIntegerSums {
 	// Two signed 128-bit totals followed by unsupported quad and root counts.
 	// A signed 56-bit value times at most Long.MAX_VALUE quads fits in 119 bits.
-	static final int WORDS = 6;
+	// Keep paired statement and root contributions in the same snapshot-owned column.
+	private static final int KINDS = 6;
+	static final int WORDS = KINDS + 2 * ValueIds.TERM_KIND_TRIPLE;
 	private final long[] sums;
 	private final long[] partial = new long[WORDS];
 	private int offset = -1;
@@ -37,6 +39,12 @@ final class LmdbIntegerSums {
 
 	static void accumulate(long[] target, int ordinal, long id, long weight, long presence) {
 		int start = ordinal * WORDS;
+		int kind = ValueIds.termKind(id);
+		if (kind >= ValueIds.TERM_KIND_IRI && kind <= ValueIds.TERM_KIND_TRIPLE) {
+			int index = start + KINDS + 2 * (kind - 1);
+			target[index] += weight;
+			target[index + 1] += presence;
+		}
 		long value = ValueIds.orderedIntegerValue(id);
 		int type = ValueIds.getIdType(id);
 		if (ValueIds.isDouble(id) || type != ValueIds.T_ORD_INTEGER && type != ValueIds.T_ORD_LONG
@@ -62,8 +70,27 @@ final class LmdbIntegerSums {
 		int index = from * WORDS;
 		add128(target, start, source[index], source[index + 1]);
 		add128(target, start + 2, source[index + 2], source[index + 3]);
-		target[start + 4] = Math.addExact(target[start + 4], source[index + 4]);
-		target[start + 5] = Math.addExact(target[start + 5], source[index + 5]);
+		for (int word = 4; word < WORDS; word++) {
+			target[start + word] = Math.addExact(target[start + word], source[index + word]);
+		}
+	}
+
+	static long kindCount(long[] values, int ordinal, int mask, boolean distinct, long population) {
+		int start = ordinal * WORDS + KINDS + (distinct ? 1 : 0);
+		long remaining = population;
+		long matches = 0;
+		for (int kind = ValueIds.TERM_KIND_IRI; kind <= ValueIds.TERM_KIND_TRIPLE; kind++) {
+			long count = values[start + 2 * (kind - 1)];
+			if (count < 0 || count > remaining) {
+				return -1;
+			}
+			remaining -= count;
+			if ((mask & (1 << kind)) != 0) {
+				matches += count;
+			}
+		}
+		// An unknown or pointer ID prevents any absence proof.
+		return remaining == 0 ? matches : -1;
 	}
 
 	void flush() {

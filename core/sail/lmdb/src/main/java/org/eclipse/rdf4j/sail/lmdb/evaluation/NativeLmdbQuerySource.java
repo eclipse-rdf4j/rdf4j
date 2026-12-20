@@ -1622,6 +1622,12 @@ public interface NativeLmdbQuerySource {
 			return distinct ? null : integerSum();
 		}
 
+		/** Exact matching quads or physical object keys by term-kind mask, or -1 without complete coverage. */
+		@InternalUseOnly
+		default long objectKindCount(int acceptedKinds, boolean distinct) {
+			return -1L;
+		}
+
 		/** Denominator from the same complete population as the requested integer sum. */
 		@InternalUseOnly
 		default long integerSummaryCount(boolean distinct) {

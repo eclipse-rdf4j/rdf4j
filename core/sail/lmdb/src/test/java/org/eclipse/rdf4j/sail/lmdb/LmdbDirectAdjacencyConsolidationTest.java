@@ -572,6 +572,13 @@ class LmdbDirectAdjacencyConsolidationTest {
 					var past = store.bindRetainedAdjacency(historical, P1, false, true);
 					var latest = store.acquire(tripleStore.getDataRevision());
 					var current = store.bindRetainedAdjacency(latest, P1, false, true)) {
+				int literals = 1 << ValueIds.TERM_KIND_LITERAL;
+				assertThat(old.objectKindCount(literals, false)).isEqualTo(2);
+				assertThat(old.objectKindCount(literals, true)).isOne();
+				assertThat(past.objectKindCount(literals, false)).isNegative();
+				assertThat(past.objectKindCount(literals, true)).isNegative();
+				assertThat(current.objectKindCount(literals, false)).isEqualTo(3);
+				assertThat(current.objectKindCount(literals, true)).isEqualTo(2);
 				assertThat(old.integerSum(false)).isEqualTo(BigInteger.valueOf(14));
 				assertThat(old.integerSum(true)).isEqualTo(BigInteger.valueOf(7));
 				assertThat(historical.isExact()).isTrue();
@@ -601,7 +608,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 		assertThat(store.buildNowForTest()).isTrue();
 		var account = store.memoryAccount();
 		try (var pinned = store.acquire(tripleStore.getDataRevision())) {
-			assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(64);
+			assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(128);
 			account.refuseKindForTest(MemoryKind.INTEGER_SUMS);
 			try {
 				commitAdd(uri(2), P1, value);
@@ -612,6 +619,9 @@ class LmdbDirectAdjacencyConsolidationTest {
 			commitAdd(uri(3), P1, value);
 			store.pauseApplierForTest(false);
 			try (var current = store.acquire(tripleStore.getDataRevision())) {
+				assertThat(
+						current.state().planeStatistics().objectKindCount(P1, 1 << ValueIds.TERM_KIND_LITERAL, false))
+								.isNegative();
 				assertThat(current.state().planeStatistics().integerSum(P1, false)).isNull();
 				assertThat(store.exactDegreeSquareSum(current, P1, false, true)).hasValue(9);
 			}
@@ -622,6 +632,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 		assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isZero();
 		assertThat(store.rebuildNowForTest()).isTrue();
 		var rebuilt = store.publishedStateForTest().planeStatistics();
+		assertThat(rebuilt.objectKindCount(P1, 1 << ValueIds.TERM_KIND_LITERAL, false)).isEqualTo(3);
 		assertThat(rebuilt.integerSum(P1, false)).isEqualTo(BigInteger.valueOf(21));
 		assertThat(rebuilt.integerSum(P1, true)).isEqualTo(BigInteger.valueOf(7));
 	}
@@ -798,10 +809,10 @@ class LmdbDirectAdjacencyConsolidationTest {
 			assertThat(store.planningStatistics(pinned, uri(1000), true, true).estimatedEdgeFanout()).hasValue(1D);
 			pinnedBytes = account.totalChargedBytes();
 			assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(baseBytes + 528 + 1040);
-			assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(64 + 784 + 1552);
+			assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(128 + 1808 + 3600);
 		}
-		assertThat(pinnedBytes - account.totalChargedBytes()).isEqualTo(528 + 784);
-		assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(64 + 1552);
+		assertThat(pinnedBytes - account.totalChargedBytes()).isEqualTo(528 + 1808);
+		assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(128 + 3600);
 		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(baseBytes + 1040);
 		try (var merge = store.mergeForTest(0, 1)) {
 			assertThat(merge.replacedOverlays.generationCount()).isOne();

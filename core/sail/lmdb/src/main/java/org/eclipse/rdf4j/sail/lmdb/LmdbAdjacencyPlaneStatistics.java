@@ -207,6 +207,22 @@ final class LmdbAdjacencyPlaneStatistics {
 		return baseIntegers != null;
 	}
 
+	long objectKindCount(long predicate, int mask, boolean distinct) {
+		if (baseIntegers == null) {
+			return -1;
+		}
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		long population = distinct ? keyCount(predicate, plane) : quadCount(predicate, plane);
+		if (summaryLevels.length == 0) {
+			int ordinal = unsignedIndexOf(basePredicates, predicate);
+			return ordinal < 0 ? -1
+					: LmdbIntegerSums.kindCount(baseIntegers.values, ordinal, mask, distinct, population);
+		}
+		long[] total = new long[LmdbIntegerSums.WORDS];
+		return collectIntegers(predicate, total, 0) ? LmdbIntegerSums.kindCount(total, 0, mask, distinct, population)
+				: -1;
+	}
+
 	BigInteger integerSum(long predicate, boolean distinct) {
 		if (baseIntegers == null) {
 			return null;

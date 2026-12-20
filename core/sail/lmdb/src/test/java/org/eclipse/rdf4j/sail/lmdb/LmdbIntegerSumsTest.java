@@ -19,6 +19,22 @@ import org.junit.jupiter.api.Test;
 
 class LmdbIntegerSumsTest {
 	@Test
+	void unclassifiedObjectsBlockAbsenceProofUntilRemoved() {
+		var words = new long[LmdbIntegerSums.WORDS];
+		int mask = (1 << ValueIds.TERM_KIND_IRI) | (1 << ValueIds.TERM_KIND_BNODE);
+		LmdbIntegerSums.accumulate(words, 0, ValueIds.createId(ValueIds.T_URI, 17), 3, 1);
+		LmdbIntegerSums.accumulate(words, 0, ValueIds.createId(ValueIds.T_BNODE, 4), 2, 1);
+		LmdbIntegerSums.accumulate(words, 0, ValueIds.createId(ValueIds.T_TRIPLE, 3), 7, 1);
+		LmdbIntegerSums.accumulate(words, 0, -1L, 2, 1);
+		assertThat(LmdbIntegerSums.kindCount(words, 0, 1 << ValueIds.TERM_KIND_LITERAL, false, 14)).isNegative();
+		assertThat(LmdbIntegerSums.kindCount(words, 0, mask, true, 4)).isNegative();
+		LmdbIntegerSums.accumulate(words, 0, -1L, -2, -1);
+		assertThat(LmdbIntegerSums.kindCount(words, 0, mask, false, 12)).isEqualTo(5);
+		assertThat(LmdbIntegerSums.kindCount(words, 0, mask, true, 3)).isEqualTo(2);
+		assertThat(LmdbIntegerSums.kindCount(words, 0, 1 << ValueIds.TERM_KIND_TRIPLE, false, 12)).isEqualTo(7);
+	}
+
+	@Test
 	void removingLastUnsupportedOccurrenceRestoresSignedSubtotal() {
 		var words = new long[LmdbIntegerSums.WORDS];
 		var sums = new LmdbIntegerSums(words);
@@ -59,6 +75,9 @@ class LmdbIntegerSumsTest {
 		second.add(3, positive, 1, 1);
 		second.flush();
 		first.flush();
+		int literals = 1 << ValueIds.TERM_KIND_LITERAL;
+		assertThat(LmdbIntegerSums.kindCount(words, 0, literals, false, Long.MAX_VALUE)).isEqualTo(Long.MAX_VALUE);
+		assertThat(LmdbIntegerSums.kindCount(words, 0, literals, true, 1)).isOne();
 		assertThat(LmdbIntegerSums.read(words, 0, false))
 				.isEqualTo(BigInteger.valueOf(n).multiply(BigInteger.valueOf(Long.MAX_VALUE)));
 		assertThat(LmdbIntegerSums.read(words, 1, false))

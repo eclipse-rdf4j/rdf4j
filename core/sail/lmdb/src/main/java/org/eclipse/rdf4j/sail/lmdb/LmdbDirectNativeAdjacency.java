@@ -962,7 +962,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		return baseOnly && baseKeys != null ? integerSum(false) : null;
 	}
 
-	private LmdbAdjacencyPlaneStatistics integerStatistics() {
+	private LmdbAdjacencyPlaneStatistics objectStatistics() {
 		ensureOpen();
 		// A folded prefix and its retained suffix can share statistics for the complete published head.
 		// Neither those counters nor a future generation may be used to answer a historical read.
@@ -971,14 +971,20 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public long objectKindCount(int acceptedKinds, boolean distinct) {
+		var statistics = objectStatistics();
+		return statistics == null ? -1L : statistics.objectKindCount(predicate, acceptedKinds, distinct);
+	}
+
+	@Override
 	public BigInteger integerSum(boolean distinct) {
-		var statistics = integerStatistics();
+		var statistics = objectStatistics();
 		return statistics == null ? null : statistics.integerSum(predicate, distinct);
 	}
 
 	@Override
 	public long integerSummaryCount(boolean distinct) {
-		var statistics = integerStatistics();
+		var statistics = objectStatistics();
 		if (statistics == null) {
 			return -1L;
 		}
