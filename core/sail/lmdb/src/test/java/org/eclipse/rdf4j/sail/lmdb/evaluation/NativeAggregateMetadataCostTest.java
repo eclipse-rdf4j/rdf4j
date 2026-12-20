@@ -856,6 +856,35 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
+	void plainNumericReductionsPriceTheScalarCursor() throws Exception {
+		property("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "false");
+		property("rdf4j.lmdb.parallel.threads", "7");
+		property("rdf4j.lmdb.parallel.maxTasks", "7");
+		var values = SimpleValueFactory.getInstance();
+		var predicate = values.createIRI(EX + "revision");
+		int entries = 131_072;
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < entries; i++) {
+				connection.add(values.createIRI(EX + "item" + i), predicate,
+						values.createLiteral(BigInteger.valueOf(i - 100)));
+			}
+			connection.commit();
+		}
+		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+		for (String function : List.of("SUM", "AVG")) {
+			String query = "SELECT (" + function + "(?o) AS ?v) WHERE { ?s <" + predicate + "> ?o }";
+			assertEquals(genericRows(query), rows(query, null));
+			var plan = explain(query, null);
+			var scalar = candidate(quotes(plan), LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
+			assertNotNull(scalar, plan::toString);
+			assertEquals(entries, expected(scalar, INTERPRETED_ROW), scalar::toString);
+			assertEquals(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+					metric(plan, LmdbNativeExplain.EXECUTION_PATH), plan::toString);
+		}
+	}
+
+	@Test
 	void repeatedIntegerSumAndAverageUseObjectWeights() throws Exception {
 		var values = SimpleValueFactory.getInstance();
 		var predicate = values.createIRI(EX + "creators");

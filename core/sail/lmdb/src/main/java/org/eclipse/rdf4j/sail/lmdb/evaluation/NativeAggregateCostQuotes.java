@@ -285,6 +285,20 @@ final class NativeAggregateCostQuotes {
 		}
 	}
 
+	private boolean scalarNumericInput(PatternPlan pattern) {
+		if (owner.groupSlots.length != 0 || owner.aggregates.length == 0 || row.boundMask() != 0
+				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)) {
+			return false;
+		}
+		for (var aggregate : owner.aggregates) {
+			if (aggregate.distinct || aggregate.slot != pattern.o.slot
+					|| aggregate.kind != AggKind.SUM && aggregate.kind != AggKind.AVG) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private PhysicalQuote physicalQuote(String strategy, NativePhysicalWorkQuote legacy,
 			NativeAggregatePhysicalPlan actual, boolean legacyIsDirectTimingPlaceholder) {
 		if (legacy == null) {
@@ -430,6 +444,14 @@ final class NativeAggregateCostQuotes {
 					LmdbNativeCostVector.upperMultiply(1D + passes, maximumComparisons));
 		}
 		reducer.add(GROUP_UPDATE, minimum, rows, description.highRows);
+		if (LmdbNativeAttemptMetrics.PATH_NESTED_LOOP.equals(strategy) && actual != null
+				&& actual.producer() == null && actual.input() instanceof PatternPlan pattern
+				&& scalarNumericInput(pattern)) {
+			// The pattern quote pays for scanning IDs. evaluateSequential also advances a cursor
+			// and binds each input before updating the table, even for inline numbers. Charge
+			// this once per row, just as a kernel charges its producer loop once per entry.
+			reducer.add(INTERPRETED_ROW, description.lowRows, rows, description.highRows);
+		}
 		if (distinctChannels != 0) {
 			reducer.add(DISTINCT_UPDATE, 0D, multiply(rows, distinctChannels),
 					LmdbNativeCostVector.upperMultiply(description.highRows, distinctChannels));
