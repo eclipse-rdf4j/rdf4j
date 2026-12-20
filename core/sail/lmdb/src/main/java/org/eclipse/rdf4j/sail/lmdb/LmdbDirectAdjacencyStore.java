@@ -4161,6 +4161,12 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		// planning-time walk and never materialize an overlay key domain to obtain the proof.
 		String indexName = tripleStore.getIndexName(subject, predicate, object, context);
 		try (var incoming = bindCompleteAdjacency(view, predicate, false, explicit)) {
+			if (incoming != null) {
+				var domain = incoming.singleGenerationIntegerDomain(indexName);
+				if (domain != null) {
+					return domain;
+				}
+			}
 			if (incoming != null && incoming.hasPageDirectory() && incoming.keysImplyNonEmptyRuns()) {
 				OrderedIntegerDomain domain = orderedIntegerPageDomain(indexName, incoming);
 				if (domain != null) {

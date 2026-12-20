@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
 
 /**
  * One committed revision's immutable row versions (plan 27): complete replacement runs (or tombstones) for every
@@ -30,8 +31,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 final class LmdbAdjacencyDeltaGeneration {
 
 	private static final int LOCAL_SCAN_ROWS = 8;
-	// Conservative aligned shell: 16-byte header, 12 references, four longs, one int and one boolean.
-	private static final long GENERATION_OBJECT_BYTES = 152;
+	// Conservative aligned shell: 16-byte header, 13 references, four longs, one int and one boolean.
+	private static final long GENERATION_OBJECT_BYTES = 160;
 
 	static final long NO_VERSION = -3L;
 	static final long ROW_TOMBSTONE = -4L;
@@ -54,6 +55,8 @@ final class LmdbAdjacencyDeltaGeneration {
 	/** Compact predicate-plane directory; includes replacements and tombstones, irrespective of their row size. */
 	private final long[] touchedPredicates;
 	private final byte[] touchedPredicatePlanes;
+	// One-based first and last live incoming explicit row offsets. Zero means empty, -1 mixed.
+	private final int[] integerBounds;
 	private final int touchedPlanes;
 
 	private final AtomicLong refs = new AtomicLong(1);
@@ -161,6 +164,7 @@ final class LmdbAdjacencyDeltaGeneration {
 			this.distinctCounts = distinctCounts == null ? new long[rowKeys.length] : distinctCounts;
 			touchedPredicates = distinctPredicates(rowPredicates);
 			touchedPredicatePlanes = new byte[touchedPredicates.length];
+			integerBounds = new int[Math.multiplyExact(2, touchedPredicates.length)];
 			int planes = 0;
 			for (int i = 0; i < runRefs.length; i++) {
 				int planeMask = 1 << rowPlanes[i];
@@ -168,6 +172,18 @@ final class LmdbAdjacencyDeltaGeneration {
 				int predicate = Arrays.binarySearch(touchedPredicates, rowPredicates[i]);
 				touchedPredicatePlanes[predicate] |= (byte) planeMask;
 				if (runRefs[i] != 0) {
+					if (rowPlanes[i] == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+						int offset = 2 * predicate;
+						if (!ValueIds.isOrderedInteger(rowKeys[i])) {
+							integerBounds[offset] = -1;
+						} else if (integerBounds[offset] >= 0) {
+							// The directory is sorted by unsigned key even across interleaved predicates.
+							if (integerBounds[offset] == 0) {
+								integerBounds[offset] = i + 1;
+							}
+							integerBounds[offset + 1] = i + 1;
+						}
+					}
 					if (distinctCounts == null) {
 						this.distinctCounts[i] = countNeighbors(catalog, handleAt(i));
 					}
@@ -319,8 +335,9 @@ final class LmdbAdjacencyDeltaGeneration {
 	}
 
 	static long modeledJavaBytes(long rowCount) {
-		// Construction may retain the row-sized sort buffer while copying its distinct prefix.
-		return Math.addExact(retainedJavaBytes(rowCount, rowCount), arrayBytes(rowCount, Long.BYTES));
+		// The row-sized long sort buffer dies before integerBounds is allocated. Its peak while
+		// copying the distinct prefix fits in the same reservation as two ints per possible predicate.
+		return retainedJavaBytes(rowCount, rowCount);
 	}
 
 	private static long retainedJavaBytes(long rowCount, long predicateCount) {
@@ -331,7 +348,20 @@ final class LmdbAdjacencyDeltaGeneration {
 		bytes = Math.addExact(bytes, arrayBytes(rowCount, Long.BYTES));
 		bytes = Math.addExact(bytes, arrayBytes(rowCount, Long.BYTES));
 		bytes = Math.addExact(bytes, arrayBytes(predicateCount, Long.BYTES));
-		return Math.addExact(bytes, arrayBytes(predicateCount, Byte.BYTES));
+		bytes = Math.addExact(bytes, arrayBytes(predicateCount, Byte.BYTES));
+		return Math.addExact(bytes, arrayBytes(predicateCount, 2 * Integer.BYTES));
+	}
+
+	/** Covers live explicit object rows in this generation only. */
+	OrderedIntegerDomain explicitIntegerDomain(long predicate, String indexName) {
+		int ordinal = Arrays.binarySearch(touchedPredicates, predicate);
+		if (ordinal < 0 || integerBounds[2 * ordinal] <= 0) {
+			return null;
+		}
+		long first = rowKeys[integerBounds[2 * ordinal] - 1];
+		long last = rowKeys[integerBounds[2 * ordinal + 1] - 1];
+		return new OrderedIntegerDomain(indexName, ValueIds.orderedIntegerValue(first),
+				ValueIds.orderedIntegerValue(last));
 	}
 
 	private static long[] distinctPredicates(long[] rowPredicates) {

@@ -70,7 +70,11 @@ class LmdbNativeIntegerRangeCountTest {
 			check(con, query.replace("2147882675", "-12"), 6144, true);
 			check(con, query.replace("COUNT(?s)", "COUNT(DISTINCT ?s)"), 2048, false);
 			check(con, query.replace("{ ?s", "{ GRAPH <urn:g> { ?s") + " }", 1024, false);
+			// Keep the edited plane overlaid across both evaluation and the independent explain request.
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			con.add(g, p, vf.createLiteral(BigInteger.valueOf(2147882675L)));
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
 			check(con, query, 3073, false);
 		} finally {
 			repo.shutDown();

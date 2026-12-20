@@ -652,6 +652,38 @@ class LmdbOverlayFastPathQueryTest {
 	}
 
 	@Test
+	void speculativeIntegerProofDeclinesLargeOutgoingOverlay() throws IOException {
+		var numbers = iri("many-subjects");
+		commit(connection -> {
+			for (int i = 0; i < 4097; i++) {
+				connection.add(iri("subject/" + i), numbers, VF.createLiteral(i));
+			}
+		});
+		long predicate = backing.valueStore().getId(numbers);
+		try (var view = direct.acquire(backing.getTripleStore().getDataRevision());
+				var outgoing = direct.bindRetainedAdjacency(view, predicate, true, true)) {
+			assertThat(outgoing.orderedIntegerDomain("posc")).isNull();
+			var domain = direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true);
+			assertThat(domain).isNotNull();
+			assertThat(domain.minValue()).isZero();
+			assertThat(domain.maxValue()).isEqualTo(4096);
+		}
+		// The previous generation's proof alone cannot cover a replacement.
+		commit(connection -> connection.add(A, numbers, VF.createLiteral("outside")));
+		try (var view = direct.acquire(backing.getTripleStore().getDataRevision())) {
+			assertThat(direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true))
+					.as("optional planning must decline before traversing 4097 outgoing roots")
+					.isNull();
+		}
+		try (var connection = repository.getConnection();
+				var rows = connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { ?s <" + numbers
+						+ "> ?v FILTER (?v >= 4095) }").evaluate()) {
+			assertThat(rows.next().getValue("n").stringValue()).isEqualTo("2");
+			assertThat(rows.hasNext()).isFalse();
+		}
+	}
+
+	@Test
 	void orderedIntegerProofLeavesColdIncomingOverlayUnmaterialized() throws IOException {
 		var numbers = iri("numbers");
 		commit(connection -> {

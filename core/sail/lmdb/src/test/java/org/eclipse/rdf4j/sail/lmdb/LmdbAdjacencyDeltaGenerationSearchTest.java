@@ -26,6 +26,29 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 	private static final long REGION_BYTES = 1L << 12;
 
 	@Test
+	void integerBoundsIgnoreTombstonesAndRejectInteriorExceptions() {
+		long low = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS - 11);
+		long other = ValueIds.createId(ValueIds.T_URI, ValueIds.ORDERED_BIAS);
+		long high = ValueIds.createId(ValueIds.T_ORD_LONG, ValueIds.ORDERED_BIAS + 7);
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		List<Row> changes = List.of(new Row(low, incoming, 1, 1L),
+				new Row(low, incoming, 2, 2L),
+				new Row(other, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, 1, 3L),
+				new Row(other, incoming, 1, 0), new Row(other, incoming, 2, 4L),
+				new Row(other, incoming, 3, 0),
+				new Row(other, LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED, 1, 5L),
+				new Row(high, incoming, 1, 6L), new Row(high, incoming, 2, 7L));
+		try (var fixture = new GenerationFixture(changes)) {
+			var domain = fixture.generation.explicitIntegerDomain(1, "posc");
+			assertThat(domain.minValue()).isEqualTo(-11);
+			assertThat(domain.maxValue()).isEqualTo(7);
+			assertThat(fixture.generation.explicitIntegerDomain(2, "posc")).isNull();
+			assertThat(fixture.generation.explicitIntegerDomain(3, "posc")).isNull();
+			assertThat(fixture.generation.explicitIntegerDomain(4, "posc")).isNull();
+		}
+	}
+
+	@Test
 	void predicateSummaryIncludesTombstonesAndSeparatesPlanesAcrossUnsignedIds() {
 		List<Row> rows = List.of(new Row(1L, 0, Long.MIN_VALUE, 0L),
 				new Row(2L, 1, Long.MAX_VALUE, runRef(0)), new Row(3L, 3, Long.MIN_VALUE, runRef(1)),

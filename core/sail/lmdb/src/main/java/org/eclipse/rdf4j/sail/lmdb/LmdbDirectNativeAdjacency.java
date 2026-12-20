@@ -1659,6 +1659,49 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		}
 	}
 
+	OrderedIntegerDomain singleGenerationIntegerDomain(String indexName) {
+		ensureOpen();
+		if (plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || !baseAbsent || applicableGenerationCount != 1) {
+			return null;
+		}
+		return overlays.generation(0).explicitIntegerDomain(predicate, indexName);
+	}
+
+	// The fallback scans subjects and can also inspect continuation pages. Bound both before
+	// constructing a merged domain, whose preparation itself can visit every visible overlay row.
+	private static final int INTEGER_PROOF_LIMIT = 4096;
+
+	private boolean boundedIntegerProof() {
+		long roots = baseKeys == null ? 0 : baseKeys.keyCount();
+		if (roots > INTEGER_PROOF_LIMIT || baseKeys != null && baseKeys.pageCount() > INTEGER_PROOF_LIMIT) {
+			return false;
+		}
+		if (baseOnly) {
+			return true;
+		}
+		// The directory covers both directions. Historical snapshots visit each retained version
+		// up to the read revision, whereas the latest snapshot visits one entry per changed key.
+		long remaining = 2L * INTEGER_PROOF_LIMIT;
+		if (applicableGenerationCount == overlays.generationCount()) {
+			if (overlays.latestRowCount() > remaining) {
+				return false;
+			}
+		} else {
+			for (int i = 0; i < applicableGenerationCount; i++) {
+				remaining -= overlays.generation(i).rowCount();
+				if (remaining < 0) {
+					return false;
+				}
+			}
+		}
+		int candidates = candidateCount(null);
+		if (roots + candidates > INTEGER_PROOF_LIMIT) {
+			return false;
+		}
+		prepareKeyDomain(null, candidates);
+		return true;
+	}
+
 	/**
 	 * Proves and bounds the ordered-integer value domain of this exact predicate plane. The proof walks one compact row
 	 * header per authoritative key, including retained-generation replacements, and reads only the two endpoint values
@@ -1666,6 +1709,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	 */
 	OrderedIntegerDomain orderedIntegerDomain(String indexName) {
 		ensureOpen();
+		if (!boundedIntegerProof()) {
+			return null;
+		}
 		long minimum = Long.MAX_VALUE;
 		long maximum = Long.MIN_VALUE;
 		boolean found = false;
