@@ -1,0 +1,24 @@
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix config: <tag:rdf4j.org,2023:config/> .
+@prefix ns: <http://rdf4j.org/config/sail/lmdb#> .
+
+_:27f031ab6d37f42c5a502ccc88c1ba8e601 a config:Repository;
+  config:rep.id "truthy";
+  config:rep.impl _:37f031ab6d37f42c5a502ccc88c1ba8e6012 .
+
+_:37f031ab6d37f42c5a502ccc88c1ba8e6012 config:rep.type "openrdf:SailRepository";
+  config:sail.impl _:47f031ab6d37f42c5a502ccc88c1ba8e60123 .
+
+_:47f031ab6d37f42c5a502ccc88c1ba8e60123 config:sail.type "rdf4j:LmdbStore";
+  ns:nativeEvaluationEnabled true;
+  ns:directAdjacencyEnabled true;
+  ns:directAdjacencyMode "PREFER";
+  ns:directAdjacencyCoverage "FULL";
+  ns:directAdjacencyBuildOnStart true;
+  ns:directAdjacencyMaxBytes "85899345920"^^xsd:long;
+  ns:valueOverlayEnabled false;
+  ns:tripleIndexes "spoc,posc";
+  ns:tripleTermIndexes "spoc,cspo";
+  ns:tripleDBSize "1608629387264"^^xsd:long;
+  ns:valueDBSize "2803413909504"^^xsd:long .
