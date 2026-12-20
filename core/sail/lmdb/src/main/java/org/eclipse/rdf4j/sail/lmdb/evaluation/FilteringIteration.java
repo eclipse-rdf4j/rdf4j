@@ -1029,7 +1029,11 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 							"Bounded order using incoming lexical page extrema");
 					return ranked;
 				}
-				if (!orderAscending[0] && !distinct) {
+				// A composed kernel masks its outer strategy for ordinary child planning. When it explicitly
+				// requests parallel input, leave the ranked worker stage to tryParallelRank below.
+				if (!orderAscending[0] && !distinct
+						&& !(parallelInput
+								&& LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy() != null)) {
 					ranked = LmdbNativeIntegerTopK.tryRank(this, row, values, comparator, (int) emitCap);
 					if (ranked != null) {
 						row.acceptScalarFilterAttempt();

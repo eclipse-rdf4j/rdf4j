@@ -1022,14 +1022,17 @@ class LmdbNativeIrAggregateParallelTest {
 
 	@Test
 	void slicedSubqueryPartitionsItsInputBeforeTheOuterKernelStarts() {
+		prepareAdmissionIndex();
 		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "4");
 		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
 		String query = "PREFIX e: <" + EX + "> SELECT (COUNT(?v) AS ?count) (MIN(?v) AS ?lowest) "
 				+ "(MAX(?v) AS ?highest) WHERE { { "
 				+ "SELECT ?v WHERE { ?s e:p ?m . ?m e:q ?v } ORDER BY DESC(?v) OFFSET 200 LIMIT 80 "
 				+ "} }";
+		List<String> automatic = rows(query);
 		long before = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
-		assertAllExecutionRungs(query);
+		Map<String, Integer> expected = assertAllExecutionRungs(query);
+		assertThat(rowBag(automatic)).containsExactlyInAnyOrderEntriesOf(expected);
 		assertThat(LmdbNativeParallelKernelRows.PARALLEL_RUNS.get() - before)
 				.as("each forced parallel aggregate should partition the rows inside its subquery")
 				.isGreaterThanOrEqualTo(2L);
@@ -1302,7 +1305,7 @@ class LmdbNativeIrAggregateParallelTest {
 	 * Exercise every aggregate execution rung explicitly. The parallel assertions must observe a worker run, so this
 	 * helper catches a scheduler that silently falls back to a sequential result with the same bindings.
 	 */
-	private void assertAllExecutionRungs(String query) {
+	private Map<String, Integer> assertAllExecutionRungs(String query) {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(query);
 		Map<String, Integer> expectedBag = rowBag(expected);
@@ -1342,6 +1345,7 @@ class LmdbNativeIrAggregateParallelTest {
 		assertThat(interpretedParallelRuns)
 				.as("the interpreted route must execute through the parallel aggregate scheduler: %s", query)
 				.isGreaterThan(generatedParallelRuns);
+		return expectedBag;
 	}
 
 	private long count(String query, String forcedStrategy) {
