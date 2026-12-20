@@ -1229,11 +1229,19 @@ final class LmdbNativeOrderPlanner {
 		if (indexName.startsWith("direct-")) {
 			return indexName.substring("direct-".length());
 		}
-		if (indexName.startsWith("arbitrated-")) {
-			return indexName.substring("arbitrated-".length());
-		}
 		if (indexName.startsWith("merged-")) {
 			return indexName.substring("merged-".length());
+		}
+		return rangeOrderComponents(indexName);
+	}
+
+	/** Only a physical index or its common prefix with adjacency constrains the unordered LMDB range scan. */
+	static String rangeOrderComponents(String indexName) {
+		if (indexName == null) {
+			return "";
+		}
+		if (indexName.startsWith("arbitrated-")) {
+			return indexName.substring("arbitrated-".length());
 		}
 		return indexName.length() == 4 ? indexName : "";
 	}

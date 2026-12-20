@@ -155,6 +155,12 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (base == null || !base.p.isConstant()) {
 			return null;
 		}
+		// Acquiring the domain can visit thousands of pages. An empty common prefix leaves the
+		// physical LMDB order unknown, so still check the index returned with the proof below.
+		String order = LmdbNativeOrderPlanner.rangeOrderComponents(base.indexName);
+		if (!order.isEmpty() && firstVaryingField(order, base) != varyingField) {
+			return null;
+		}
 		long subj = constant(base.s);
 		long pred = constant(base.p);
 		long obj = constant(base.o);

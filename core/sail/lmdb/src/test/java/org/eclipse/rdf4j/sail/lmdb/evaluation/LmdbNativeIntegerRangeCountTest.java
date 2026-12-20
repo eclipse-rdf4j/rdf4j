@@ -12,10 +12,23 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.math.BigInteger;
 
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -28,6 +41,32 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbNativeIntegerRangeCountTest {
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.native.rangePushdown", value = "true")
+	void requestsIntegerProofOnlyForUsableIndexOrder() {
+		var source = mock(NativeLmdbQuerySource.class);
+		var vf = SimpleValueFactory.getInstance();
+		var predicate = vf.createIRI("urn:score");
+		when(source.idOf(eq(predicate), anyInt())).thenReturn(9L);
+		when(source.indexName(anyLong(), anyLong(), anyLong(), anyLong())).thenReturn("psoc", "arbitrated-soc", "posc",
+				"");
+		when(source.orderedIntegerDomain(anyLong(), anyLong(), anyLong(), anyLong(), anyInt()))
+				.thenReturn(new NativeLmdbQuerySource.OrderedIntegerDomain("psoc", 1, 100));
+		var compiler = new LmdbNativeAggregatePlanner(mock(QueryEvaluationContext.class),
+				mock(LmdbNativeEvaluationStrategy.class), source);
+		var pattern = new StatementPattern(new Var("s"), new Var("_p", predicate, true, true), new Var("v"));
+		var condition = new Compare(new Var("v"), new ValueConstant(vf.createLiteral(50)), Compare.CompareOp.GE);
+		assertThat(compiler.compileRangeFilterIntoStatementPattern(pattern, condition)).isNull();
+		verify(source, never()).orderedIntegerDomain(anyLong(), anyLong(), anyLong(), anyLong(), anyInt());
+		when(source.orderedIntegerDomain(anyLong(), anyLong(), anyLong(), anyLong(), anyInt()))
+				.thenReturn(new NativeLmdbQuerySource.OrderedIntegerDomain("posc", 1, 100));
+		assertThat(compiler.compileRangeFilterIntoStatementPattern(pattern, condition)).isNull();
+		verify(source, never()).orderedIntegerDomain(anyLong(), anyLong(), anyLong(), anyLong(), anyInt());
+		assertThat(compiler.compileRangeFilterIntoStatementPattern(pattern, condition)).isNotNull();
+		verify(source).orderedIntegerDomain(anyLong(), anyLong(), anyLong(), anyLong(), anyInt());
+		assertThat(compiler.compileRangeFilterIntoStatementPattern(pattern, condition)).isNotNull();
+	}
+
 	@Test
 	void pricesSkewedObjectRangesUsingVisibleQuadCounts(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
