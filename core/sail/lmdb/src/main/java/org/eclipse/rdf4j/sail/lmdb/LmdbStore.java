@@ -25,9 +25,11 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
@@ -66,8 +68,11 @@ import org.eclipse.rdf4j.sail.base.SailStore;
 import org.eclipse.rdf4j.sail.base.SnapshotSailStore;
 import org.eclipse.rdf4j.sail.helpers.AbstractNotifyingSail;
 import org.eclipse.rdf4j.sail.helpers.DirectoryLockManager;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategyFactory;
+import org.lwjgl.util.lmdb.MDBEnvInfo;
 import org.lwjgl.util.lmdb.MDBStat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -93,6 +98,84 @@ public class LmdbStore extends AbstractNotifyingSail
 	static final int VERSION = LmdbStoreFormat.CURRENT_VERSION;
 	static final String CORE_LITERAL_REFERENCE_MARKER_FILE = "lmdbrdf.ver";
 	static final String CORE_LITERAL_REFERENCE_MARKER = "rdf4j-lmdb-core-literal-reference-byte-v1\n";
+
+	/**
+	 * Active index orders and sizes for one environment. File bytes are the logical length of data.mdb, allocated bytes
+	 * include reusable pages through LMDB's last page, and map bytes are address-space capacity.
+	 */
+	@Experimental
+	public record EnvironmentStatus(List<String> indexes, long dataFileBytes, long allocatedBytes, long mapBytes) {
+		public EnvironmentStatus {
+			indexes = List.copyOf(indexes);
+		}
+
+		static EnvironmentStatus from(List<TripleIndex> indexes, File directory, MDBEnvInfo info, int pageSize)
+				throws IOException {
+			return new EnvironmentStatus(indexes.stream().map(index -> new String(index.getFieldSeq())).toList(),
+					Files.size(directory.toPath().resolve("data.mdb")),
+					Math.multiplyExact(info.me_last_pgno() + 1, pageSize), info.me_mapsize());
+		}
+	}
+
+	/**
+	 * Direct index diagnostics. Memory figures are accounting charges, including reservations, not process RSS. A
+	 * current index may still decline a query because of coverage, mode or transaction visibility.
+	 */
+	@Experimental
+	public record DirectAdjacencyStatus(DirectAdjacencyMode mode, DirectAdjacencyCoverage coverage, String state,
+			boolean current, long baseRevision, long appliedRevision, long currentDataRevision, long overlayGenerations,
+			long totalChargedBytes, long highWaterBytes, long effectiveMaxBytes, long lookupHits, String reason) {
+	}
+
+	/**
+	 * Detached observations sampled independently during the call. The value count is empty unless requested. An empty
+	 * directAdjacency means the index is disabled.
+	 */
+	@Experimental
+	public record Status(EnvironmentStatus triples, EnvironmentStatus values, long explicitStatements,
+			long inferredStatements, OptionalLong storedValueCount, Optional<DirectAdjacencyStatus> directAdjacency) {
+		/** Combined logical lengths of the two data files, excluding locks, auxiliary files and temporary files. */
+		public long dataFileBytes() {
+			return triples.dataFileBytes() + values.dataFileBytes();
+		}
+
+		/** Explicit and inferred records counted once each, independent of secondary indexes. */
+		public long statementCount() {
+			return explicitStatements + inferredStatements;
+		}
+	}
+
+	/** Returns storage and adjacency diagnostics without scanning statements or dictionary records. */
+	@Experimental
+	public Status getStatus() {
+		return getStatus(false);
+	}
+
+	/**
+	 * Returns diagnostics for an initialized store. Requesting a stored value count scans the dictionary in a read
+	 * transaction and may delay writes or shutdown. Counts stored RDF value IDs including retained records and triple
+	 * terms, excluding namespace pointers and inline values. This is not a count of distinct terms in the current
+	 * graph.
+	 */
+	@Experimental
+	public Status getStatus(boolean countStoredValues) {
+		initializationLock.readLock().lock();
+		try {
+			if (!isInitialized()) {
+				throw new IllegalStateException("LMDB store is not initialized");
+			}
+			LmdbSailStore store = initializedBackingStore();
+			var values = store.valueStore().status(countStoredValues);
+			var triples = store.getTripleStore().status();
+			return new Status(triples.environment(), values.environment(), triples.explicit(), triples.inferred(),
+					values.count(),
+					Optional.ofNullable(store.directAdjacencyStore()).map(LmdbDirectAdjacencyStore::status));
+		} catch (IOException failure) {
+			throw new SailException("Unable to read LMDB status", failure);
+		} finally {
+			initializationLock.readLock().unlock();
+		}
+	}
 
 	/**
 	 * A detached snapshot of the native LMDB statistics for the databases in the value and triple environments.
@@ -1079,6 +1162,8 @@ public class LmdbStore extends AbstractNotifyingSail
 		LmdbAdjacencyMetrics.Snapshot snapshot = adjacency.snapshotMetrics();
 		return "state=" + snapshot.state + ", baseRevision=" + snapshot.baseRevision + ", appliedRevision="
 				+ snapshot.appliedRevision + ", currentDataRevision=" + snapshot.currentDataRevision
+				+ ", totalChargedBytes=" + snapshot.totalChargedBytes + ", highWaterBytes=" + snapshot.highWaterBytes
+				+ ", effectiveMaxBytes=" + snapshot.effectiveMaxBytes
 				+ ", synchronousUpdatesActivated=" + adjacency.synchronousUpdatesActivated()
 				+ ", queuedCommits=" + adjacency.queuedCommitCount()
 				+ ", lastCutoverRevisions=" + adjacency.lastCutoverRevisions()

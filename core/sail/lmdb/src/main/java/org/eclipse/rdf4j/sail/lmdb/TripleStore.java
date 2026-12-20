@@ -302,11 +302,15 @@ class TripleStore implements Closeable {
 	}
 
 	private IndexGeneration generation(Txn txn) {
+		return generation(txn.nativeTransactionId());
+	}
+
+	private IndexGeneration generation(long transactionId) {
 		// Cutover publishes the old generation before the new one. Read in reverse order so a reader cannot
 		// miss the old generation and then observe the new one during the same selection.
 		IndexGeneration current = queryGeneration;
 		IndexGeneration previous = previousQueryGeneration;
-		return previous != null && txn.nativeTransactionId() < indexCutoverTransactionId ? previous : current;
+		return previous != null && transactionId < indexCutoverTransactionId ? previous : current;
 	}
 
 	boolean sharesIndexGeneration(Txn first, Txn second) {
@@ -2603,6 +2607,24 @@ class TripleStore implements Closeable {
 		} finally {
 			txnManager.lockManager().unlockRead(stamp);
 		}
+	}
+
+	record Status(LmdbStore.EnvironmentStatus environment, long explicit, long inferred) {
+	}
+
+	Status status() throws IOException {
+		return txnManager.doWith((stack, txn) -> {
+			var active = generation(mdb_txn_id(txn)).indexes;
+			TripleIndex primary = active.getFirst();
+			MDBStat stat = MDBStat.malloc(stack);
+			E(mdb_stat(txn, primary.getDB(true), stat));
+			long explicit = stat.ms_entries();
+			E(mdb_stat(txn, primary.getDB(false), stat));
+			MDBEnvInfo info = MDBEnvInfo.malloc(stack);
+			E(mdb_env_info(env, info));
+			return new Status(LmdbStore.EnvironmentStatus.from(active, dir, info, pageSize), explicit,
+					stat.ms_entries());
+		});
 	}
 
 	Map<String, LmdbStore.LmdbDatabaseStats> getLmdbStats() throws IOException {

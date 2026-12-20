@@ -48,6 +48,7 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
@@ -292,6 +293,109 @@ class LmdbDirectAdjacencyQueryTest {
 				throw new AssertionError("interrupted while waiting for the exact view to serve statements", e);
 			}
 		}
+	}
+
+	@Test
+	void readinessReportsAdjacencyMemory() throws IOException {
+		openStore(DirectAdjacencyMode.PREFER, null, null);
+		var metrics = direct.snapshotMetrics();
+		assertThat(sail.getDirectAdjacencyReadinessDescription())
+				.contains("totalChargedBytes=" + metrics.totalChargedBytes,
+						"highWaterBytes=" + metrics.highWaterBytes,
+						"effectiveMaxBytes=" + metrics.effectiveMaxBytes);
+	}
+
+	@Test
+	void statusCountsStoredValuesAndStatements() throws IOException {
+		openPreferStore();
+		var status = sail.getStatus();
+		assertThat(status.explicitStatements()).isEqualTo(5);
+		assertThat(status.inferredStatements()).isZero();
+		assertThat(status.storedValueCount()).isEmpty();
+		assertThat(status.triples().indexes()).containsExactlyInAnyOrder("spoc", "posc");
+		assertThat(status.values().indexes()).contains("spoc", "cspo");
+		assertThat(status.triples().dataFileBytes())
+				.isEqualTo(Files.size(dataDir.toPath().resolve("triples/data.mdb")));
+		assertThat(status.values().dataFileBytes()).isEqualTo(Files.size(dataDir.toPath().resolve("values/data.mdb")));
+		assertThat(status.dataFileBytes())
+				.isEqualTo(status.triples().dataFileBytes() + status.values().dataFileBytes());
+		for (var environment : List.of(status.triples(), status.values())) {
+			assertThat(environment.allocatedBytes()).isPositive().isLessThanOrEqualTo(environment.mapBytes());
+			assertThatThrownBy(() -> environment.indexes().clear()).isInstanceOf(UnsupportedOperationException.class);
+		}
+		var adjacency = status.directAdjacency().orElseThrow();
+		assertThat(adjacency.mode()).isEqualTo(DirectAdjacencyMode.PREFER);
+		assertThat(adjacency.current()).isTrue();
+		assertThat(adjacency.appliedRevision()).isEqualTo(adjacency.currentDataRevision());
+		assertThat(adjacency.totalChargedBytes()).isPositive().isLessThanOrEqualTo(adjacency.highWaterBytes());
+		assertThat(adjacency.effectiveMaxBytes()).isEqualTo(1L << 30);
+		// Two subjects, three predicates, two objects and one context. The integer is inline.
+		assertThat(sail.getStatus(true).storedValueCount()).hasValue(8);
+		try (LmdbStoreConnection connection = (LmdbStoreConnection) sail.getConnection()) {
+			connection.begin();
+			connection.addInferredStatement(S1, P1, O2);
+			connection.commit();
+		}
+		var updated = sail.getStatus(true);
+		assertThat(updated.inferredStatements()).isOne();
+		assertThat(updated.statementCount()).isEqualTo(6);
+		assertThat(updated.storedValueCount()).hasValue(8);
+		assertThat(status.statementCount()).isEqualTo(5);
+	}
+
+	@Test
+	void statusAndTelemetryForLimitedTypeQuery() throws IOException {
+		openPreferStore();
+		try (var connection = repo.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 12; i++) {
+				connection.add(F.createIRI("urn:subject:" + i), RDF.TYPE, O1);
+			}
+			connection.commit();
+			awaitDirectAdjacencyReady();
+			var before = sail.getStatus();
+			assertThat(before.statementCount()).isEqualTo(17);
+			assertThat(before.directAdjacency().orElseThrow().current()).isTrue();
+			var query = connection.prepareTupleQuery("SELECT * WHERE { ?a a ?type } LIMIT 10");
+			try (var rows = query.evaluate()) {
+				int count = 0;
+				while (rows.hasNext()) {
+					assertThat(rows.next().getValue("type")).isEqualTo(O1);
+					count++;
+				}
+				assertThat(count).isEqualTo(10);
+			}
+			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(plan.getLongMetricActual("outputRowsActual")).isEqualTo(10);
+			assertThat(findMetric(plan, "nativeExecutionPath")).isEqualTo("batch");
+			assertThat(sail.getStatus().directAdjacency().orElseThrow().lookupHits())
+					.isGreaterThan(before.directAdjacency().orElseThrow().lookupHits());
+			assertThat(sail.getStatus().statementCount()).isEqualTo(before.statementCount());
+		}
+	}
+
+	@Test
+	void statusWithDisabledAdjacency() throws IOException {
+		sail = new LmdbStore(dataDir, new LmdbStoreConfig("posc").setDirectAdjacencyEnabled(false)
+				.setTripleTermIndexes("posc")
+				.setInlineLiterals(false));
+		assertThatThrownBy(sail::getStatus).isInstanceOf(IllegalStateException.class);
+		repo = new SailRepository(sail);
+		repo.init();
+		assertThat(sail.getStatus().directAdjacency()).isEmpty();
+		assertThat(sail.getStatus(true).storedValueCount()).hasValue(0);
+		try (var connection = repo.getConnection()) {
+			connection.add(S1, P1, F.createTripleTerm(S1, P1, F.createLiteral(42)));
+		}
+		var status = sail.getStatus(true);
+		assertThat(status.triples().indexes()).containsExactly("posc");
+		assertThat(status.values().indexes()).contains("posc", "spoc", "cspo");
+		assertThat(status.statementCount()).isOne();
+		// The non-inline literal also stores its datatype IRI. The triple term adds one further ID.
+		assertThat(sail.getBackingStore().valueStore().getId(F.createLiteral(42).getDatatype())).isPositive();
+		assertThat(status.storedValueCount()).hasValue(5);
+		repo.shutDown();
+		assertThatThrownBy(sail::getStatus).isInstanceOf(IllegalStateException.class);
 	}
 
 	private void awaitDirectAdjacencyReady() {
