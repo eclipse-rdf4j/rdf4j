@@ -1634,6 +1634,18 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		lexicalExtrema = null;
 		if (replaySafe && !opaque && forcedExecutionStrategy == null && !LmdbNativeStrategyPreview.active()
 				&& groupSlots.length == 0 && havingCondition == null) {
+			var integers = LmdbNativeIntegerSummary.reduce(arg, aggregates, row);
+			if (integers != null) {
+				String tag = "adjacencyIntegerSummary";
+				arbiter.offer(tag, () -> estimatedProposal(() -> {
+					if (row.runtimePlan != null) {
+						row.runtimePlan.activate(tag, new SlotPlan[0]);
+					}
+					metrics.deferStrategy(explainTarget, tag);
+					return integers;
+				}, tag, LmdbNativeWork.ZERO));
+				return;
+			}
 			var total = arg instanceof FilterPlan filter ? LmdbNativeLexicalPageBounds.count(filter, aggregates, row)
 					: arg instanceof ExtensionPlan extension
 							? LmdbNativeLexicalPageBounds.lengthSum(extension, aggregates, row)

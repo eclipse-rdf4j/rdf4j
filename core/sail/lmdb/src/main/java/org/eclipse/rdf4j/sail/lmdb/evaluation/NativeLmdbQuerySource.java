@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
@@ -1597,6 +1598,12 @@ public interface NativeLmdbQuerySource {
 		@InternalUseOnly
 		default long reduceLexicalRuns(long page, ToLongFunction<byte[]> reducer) {
 			return -1;
+		}
+
+		/** Exact quad-weighted integer sum for this entire view, or null without complete integer coverage. */
+		@InternalUseOnly
+		default BigInteger integerSum() {
+			return null;
 		}
 
 		/** Exact sum of code point lengths weighted by quads. Page -1 addresses the entire incoming domain. */

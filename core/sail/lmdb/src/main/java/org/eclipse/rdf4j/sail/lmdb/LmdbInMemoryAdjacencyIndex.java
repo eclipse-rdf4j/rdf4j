@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LEXICAL_GROUP_PAGES;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -67,6 +68,16 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private final long statementCount;
 	private final long incidenceCount;
 	private final LmdbAdjacencyPlaneStatistics planeStatistics;
+	private long[] integerSums;
+
+	void installIntegerSums(long[] sums) {
+		integerSums = sums;
+	}
+
+	BigInteger integerSum(long ordinal) {
+		return integerSums == null ? null : LmdbIntegerSums.read(integerSums, ordinal);
+	}
+
 	private Map<DegreeDirection, LmdbAdjacencyDegreeSynopsis> degreeSynopses = Map.of();
 	private Charge retainedDegreeDirectory;
 	private Object[] labelSynopsisStates;
