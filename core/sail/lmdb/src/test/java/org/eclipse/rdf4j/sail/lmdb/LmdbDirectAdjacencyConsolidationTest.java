@@ -642,15 +642,29 @@ class LmdbDirectAdjacencyConsolidationTest {
 		commitAdds(S1, P1, 10_000, 3000);
 		assertThat(store.buildNowForTest()).isTrue();
 		var account = store.memoryAccount();
-		for (int i = 1; i <= 4; i++) {
-			commitAdds(S1, P1, 20_000 + i, 1);
+		// The fourth update also schedules a range merge. Stop at each publication so the worker's
+		// candidate cannot replace the four generations before we check their live charges.
+		store.pauseApplierForTest(true);
+		try {
+			for (int i = 1; i <= 4; i++) {
+				commitAdds(S1, P1, 20_000 + i, 1);
+				assertThat(store.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+				long revision = tripleStore.getDataRevision();
+				ApplierStepping.stepUntil(store, () -> store.applierStateForTest().appliedRevision() == revision,
+						"published update " + i);
+				assertThat(store.applierStateForTest().overlays().generationCount()).isEqualTo(i);
+				assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(48L * (1 + Integer.bitCount(i)));
+			}
+			try (var merge = store.mergeForTest(0, 3)) {
+				assertThat(merge.replacedOverlays.generationCount()).isOne();
+				assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(96);
+			}
+		} finally {
 			store.pauseApplierForTest(false);
-			assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(48L * (1 + Integer.bitCount(i)));
 		}
-		try (var merge = store.mergeForTest(0, 3)) {
-			assertThat(merge.replacedOverlays.generationCount()).isOne();
-			assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(96);
-		}
+		assertThat(store.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		assertThat(store.applierStateForTest().overlays().generationCount()).isOne();
+		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(96);
 		store.consolidateNowForTest();
 		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(48);
 	}
