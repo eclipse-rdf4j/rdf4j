@@ -113,6 +113,8 @@ final class LmdbNativeParallelKernelAggregate {
 	/** Bounds how many detached group states may be waiting for the coordinator from one worker. */
 	static final int PARTIAL_BATCH_GROUPS = 32;
 	private static final int RANGES_PER_WORKER = 4;
+	private static final int DICTIONARY_KEYS_PER_RANGE = 32 * 1024;
+	static final int MAX_LOCALITY_RANGES = 65_536;
 	private static final String SELECTED_OPERATOR_METRIC = "nativeIrSelectedOperatorActual";
 	private static final String PARTITION_COUNT_METRIC = "nativeIrParallelPartitionCountActual";
 	private static final String WORKERS_STARTED_METRIC = "nativeIrParallelWorkersStartedActual";
@@ -2276,6 +2278,13 @@ final class LmdbNativeParallelKernelAggregate {
 		if (byWork > count) {
 			// Clamp before multiplying. The ordinal and the telemetry count both use an int.
 			long split = Math.min(count, Integer.MAX_VALUE) * workers;
+			// Incoming roots are already in ID order. Keep consecutive claims close even when the
+			// dictionary dwarfs the worker count. Bound kernel reopens and retain the original
+			// skew split for small inputs and unknown populations.
+			if (workers > 1 && dictionaryKeys != Long.MAX_VALUE) {
+				long nearby = 1 + (dictionaryKeys - 1) / DICTIONARY_KEYS_PER_RANGE;
+				split = Math.max(split, Math.min(nearby, MAX_LOCALITY_RANGES));
+			}
 			count = Math.min(units, Math.min(byWork, split));
 		}
 		return new OrdinalWindows(units, (int) Math.min(Integer.MAX_VALUE, count), directory);

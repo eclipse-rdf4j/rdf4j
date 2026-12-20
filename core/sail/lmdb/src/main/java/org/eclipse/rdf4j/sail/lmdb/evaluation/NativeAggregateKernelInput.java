@@ -595,6 +595,10 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				.count();
 		int maximum = LmdbNativeParallelKernelAggregate.aggregateWindows(maximumUnits, workers, dictionaryKeys)
 				.count();
+		if (dictionaryKeys == Long.MAX_VALUE && workers > 1) {
+			// Execution may discover a finite key count and split more finely for locality.
+			maximum = Math.max(maximum, LmdbNativeParallelKernelAggregate.MAX_LOCALITY_RANGES);
+		}
 		// A flattened window can cross a predicate-plane boundary and open another kernel there. Each
 		// nonempty plane after the first can add at most one such segment; aligned boundaries add none.
 		double crossings = Math.max(0, planes - 1);

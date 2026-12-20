@@ -128,6 +128,33 @@ class LmdbNativeKernelPartitionsPageTest {
 	}
 
 	@Test
+	void largeDictionaryClaimsStayNearOneAnother() {
+		int workers = 8;
+		long keys = 1_000_000_003L;
+		for (int keysPerUnit : new int[] { 1, 1024 }) {
+			long units = (keys + keysPerUnit - 1) / keysPerUnit;
+			var windows = LmdbNativeParallelKernelAggregate.aggregateWindows(units, workers, keys);
+			long[] range = new long[2];
+			long end = 0;
+			long start = 0;
+			int claims = 0;
+			while (windows.claim(range)) {
+				assertEquals(end, range[0]);
+				assertTrue(range[1] > range[0]);
+				end = range[1];
+				if (++claims % workers == 0) {
+					long span = (end - start) * keysPerUnit;
+					assertTrue(span <= 1_048_576, "Concurrent dictionary claims span " + span + " keys");
+					start = end;
+				}
+			}
+			assertEquals(units, end);
+			assertEquals(windows.count(), claims);
+			assertEquals(32, LmdbNativeParallelKernelAggregate.aggregateWindows(units, workers, 0).count());
+		}
+	}
+
+	@Test
 	void dictionaryWindowsCoverSkewedRangesExactlyOnce() {
 		int workers = 4;
 		long roots = 64 * LmdbNativeParallelPipelines.MIN_PARTITION_ROWS;
