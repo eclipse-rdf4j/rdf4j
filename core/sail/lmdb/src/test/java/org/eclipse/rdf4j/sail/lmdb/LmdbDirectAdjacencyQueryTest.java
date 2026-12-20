@@ -1537,7 +1537,7 @@ class LmdbDirectAdjacencyQueryTest {
 		}
 	}
 
-	private static String findMetric(GenericPlanNode node, String metric) {
+	static String findMetric(GenericPlanNode node, String metric) {
 		String value = node.getStringMetricActual(metric);
 		if (value != null) {
 			return value;

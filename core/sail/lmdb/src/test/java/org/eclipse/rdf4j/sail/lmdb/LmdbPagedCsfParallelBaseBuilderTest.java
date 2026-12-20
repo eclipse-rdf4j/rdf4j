@@ -14,7 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -39,6 +41,9 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 
 import ch.qos.logback.classic.Level;
@@ -52,6 +57,58 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	private static final long PREDICATE = ValueIds.createId(ValueIds.T_URI, 2);
 	private static final long OBJECT = ValueIds.createId(ValueIds.T_URI, 3);
 	private static final long UNCOVERED_PREDICATE = ValueIds.createId(ValueIds.T_URI, 4);
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2 })
+	void mergesDistantPredicateRunsByDictionaryKey(int roots) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		var worker = mock(LmdbLexicalAccumulator.class, RETURNS_SELF);
+		when(snapshot.openWorker(any())).thenReturn(worker);
+		List<Long> order = new ArrayList<>();
+		when(worker.acceptIri(anyLong())).thenAnswer(call -> {
+			order.add(ValueIds.getValue(call.getArgument(0)));
+			return true;
+		});
+		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 2, 1, System.nanoTime())) {
+			for (int run = 0; run < 2; run++) {
+				long first = 1 + run;
+				var fragment = mock(ImmutablePagedQuadCsfIndex.class);
+				var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+				when(fragment.predicateCount()).thenReturn(1);
+				when(fragment.pageCount()).thenReturn(3);
+				when(fragment.keyDomain(0, run * 2)).thenReturn(domain);
+				when(domain.pageCount()).thenReturn(3L);
+				when(domain.pageCursor(anyLong(), anyLong())).thenAnswer(call -> {
+					long[] page = { (long) call.getArgument(0) - 1 };
+					long limit = call.getArgument(1);
+					var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
+					when(cursor.advance()).thenAnswer(next -> ++page[0] < limit);
+					when(cursor.kindQuads(true, ValueIds.TERM_KIND_IRI)).thenReturn((long) roots);
+					when(cursor.quads()).thenReturn((long) roots);
+					when(cursor.roots()).thenReturn(roots);
+					when(cursor.firstRoot())
+							.thenAnswer(row -> ValueIds.createId(ValueIds.T_URI, first + 20000 * page[0]));
+					when(cursor.rootAt(0)).thenAnswer(row -> cursor.firstRoot());
+					when(cursor.rootAt(1)).thenAnswer(row -> ValueIds.createId(ValueIds.T_URI,
+							first + 10000 + 20000 * page[0]));
+					when(cursor.lastRoot()).thenAnswer(row -> cursor.rootAt(roots - 1));
+					return cursor;
+				});
+				coordinator.completed(run, run * 2, fragment, 0, System.nanoTime(), 0, 3, 3, 3, PREDICATE, PREDICATE);
+			}
+			coordinator.finish();
+			List<Long> expected = new ArrayList<>();
+			for (long page = 0; page < 3; page++) {
+				for (int root = 0; root < roots; root++) {
+					expected.add(1 + 20000 * page + 10000 * root);
+					expected.add(2 + 20000 * page + 10000 * root);
+				}
+			}
+			assertThat(order).containsExactlyElementsOf(expected);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void rawRangesInsideRowsKeepNodeProjectionAndAdjacencyConsistent() throws IOException {
@@ -223,10 +280,20 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			}
 			coordinator.finish();
 			verify(worker).close();
-			coordinator.install(base, new long[] { PREDICATE });
-			verify(base).installLexicalPage(eq(PREDICATE), eq(plane), eq(0L), any(), eq(0));
-			verify(base, never()).installLexicalPage(eq(PREDICATE), eq(plane), eq(1L), any(),
-					eq(LmdbInMemoryAdjacencyIndex.IRI_WORDS));
+			var empty = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+			for (int i = 0; i < 4; i++) {
+				when(base.keyDomain(0, i)).thenReturn(i == plane ? domain : empty);
+			}
+			coordinator.install(base, 1);
+			var attached = ArgumentCaptor.forClass(LmdbPageSummaries.class);
+			verify(base).attachSummaries(attached.capture());
+			try (var table = attached.getValue()) {
+				var incoming = table.plane(plane);
+				assertThat(incoming.known).isOne();
+				assertThat(incoming.block(0).literal(0)).isTrue();
+				assertThat(incoming.block(0).data[0]).isEqualTo(100);
+				assertThat(incoming.block(1).literal(incoming.block(1).offset(1))).isFalse();
+			}
 		}
 		verify(fragment).retain();
 		verify(fragment).close();
@@ -298,7 +365,15 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 1, 1, System.nanoTime())) {
 			coordinator.completed(0, 0, fragment, 0, System.nanoTime(), 0, 2, 2, 2, PREDICATE, PREDICATE);
 			coordinator.finish();
-			coordinator.install(mock(LmdbInMemoryAdjacencyIndex.class), new long[] { PREDICATE });
+			var base = mock(LmdbInMemoryAdjacencyIndex.class);
+			var empty = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+			for (int i = 0; i < 4; i++) {
+				when(base.keyDomain(0, i)).thenReturn(i == 0 ? domain : empty);
+			}
+			coordinator.install(base, 1);
+			var attached = ArgumentCaptor.forClass(LmdbPageSummaries.class);
+			verify(base).attachSummaries(attached.capture());
+			attached.getValue().close();
 			assertThat(events.list.stream().map(ILoggingEvent::getFormattedMessage))
 					.anyMatch(message -> message.contains("keys=2 dictionaryReads=0"));
 		} finally {
@@ -393,7 +468,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var coordinator = new LmdbLexicalBuildCoordinator(mock(ValueStore.LexicalBuildSnapshot.class),
 				account, 1, 0, 0, System.nanoTime())) {
-			coordinator.install(mock(LmdbInMemoryAdjacencyIndex.class), new long[0]);
+			coordinator.install(mock(LmdbInMemoryAdjacencyIndex.class), 0);
 			assertThat(events.list.stream()
 					.map(ILoggingEvent::getFormattedMessage)
 					.filter(message -> message.startsWith("Adjacency plane:")))

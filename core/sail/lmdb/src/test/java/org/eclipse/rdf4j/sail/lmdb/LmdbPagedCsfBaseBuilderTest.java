@@ -23,6 +23,27 @@ import org.junit.jupiter.api.Test;
 class LmdbPagedCsfBaseBuilderTest {
 
 	@Test
+	void delayedPartialSummaryCountsLearnedPagesOnce() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[0] = 12;
+			words[1] = 13;
+			assertThat(base.lexicalBounds(0, plane, 3, 0, words, true)).isTrue();
+			var table = LmdbPageSummaries.create(1, account);
+			assertThat(table.install(plane, 3, 0, words, 0)).isTrue();
+			assertThat(table.install(plane, 3, 1, words, 0)).isTrue();
+			base.attachSummaries(table);
+			assertThat(base.lexicalPageCount(0, plane, 3)).isEqualTo(2);
+			assertThat(base.lexicalBounds(0, plane, 3, 2, words, true)).isTrue();
+			assertThat(base.lexicalPageCount(0, plane, 3)).isEqualTo(3);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void literalSummaryBlockFitsSixWordsPerPageAndMetadata() {
 		var account = new LmdbAdjacencyMemoryAccount(4096);
 		try (var summaries = LmdbPageSummaries.create(1, account)) {

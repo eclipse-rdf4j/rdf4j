@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
+import java.util.Comparator;
+import java.util.PriorityQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -26,9 +28,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * One optional work queue per build. Range workers donate capacity only once the mandatory queue is empty. Each
- * fragment has one adjacency plane and retains its own physical pages through merge. The merge concatenates shards in
- * logical range order within each partition, including continuation pages.
+ * One optional work queue per build. The applier starts workers after structural publication. Each fragment has one
+ * adjacency plane and retains its own physical pages through merge. The merge concatenates shards in logical range
+ * order within each partition, including continuation pages.
  */
 final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private static final Logger logger = LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
@@ -239,7 +241,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long nanos;
 		int predicate;
 		int offset;
-		boolean secondPass;
+
 		long page;
 
 		Fragment(ImmutablePagedQuadCsfIndex index, int plane, Charge charge) {
@@ -250,20 +252,12 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			runs = LmdbAdjacencyPlane.isOutgoing(plane) ? null : new LmdbLexicalRuns[index.pageCount()];
 		}
 
-		Chunk next(boolean incomingIris) {
-			if (incomingIris && !secondPass) {
-				secondPass = true;
-				predicate = offset = 0;
-				page = 0;
-			}
-			if (secondPass != incomingIris) {
-				return null;
-			}
+		Chunk next() {
 			while (predicate < index.predicateCount()) {
 				var domain = index.keyDomain(predicate, plane);
 				long end = Math.min(page + CHUNK, domain.pageCount());
 				if (page < end) {
-					Chunk chunk = new Chunk(domain.pageCursor(page, end), this, offset, incomingIris);
+					Chunk chunk = new Chunk(domain.pageCursor(page, end), this, offset);
 					offset += (int) (end - page) * WORDS;
 					page = end;
 					return chunk;
@@ -275,30 +269,280 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 	}
 
-	private record Chunk(ImmutablePagedQuadCsfIndex.PageCursor cursor, Fragment fragment, int offset,
-			boolean incomingIris) {
+	private record Chunk(ImmutablePagedQuadCsfIndex.PageCursor cursor, Fragment fragment, int offset) {
 	}
 
-	private synchronized Chunk claim() throws InterruptedException {
+	// ID_KEY is followed by an order-preserving unsigned Varint. Merge by the raw encoded ID,
+	// never by its untagged value. Keep only one head per nonempty predicate/plane range.
+	private final class Head {
+		final Fragment fragment;
+		final ImmutablePagedQuadCsfIndex.KeyDomain domain;
+		final ImmutablePagedQuadCsfIndex.PageCursor cursor;
+		int offset;
+		long page;
+		long key;
+
+		Head(Fragment fragment, ImmutablePagedQuadCsfIndex.KeyDomain domain, int offset) {
+			this.fragment = fragment;
+			this.domain = domain;
+			this.offset = offset;
+			cursor = domain.pageCursor(0, domain.pageCount());
+		}
+
+		void advance() {
+			if (cursor.advance()) {
+				key = cursor.firstRoot();
+				(sparse(this) ? sparseHeads : heads).add(this);
+			}
+		}
+	}
+
+	private PriorityQueue<Head> heads;
+	private PriorityQueue<Head> sparseHeads;
+	private Charge headCharge;
+
+	private void prepareMerge() {
+		int count = 0;
+		for (Fragment f : fragments) {
+			if (f != null) {
+				for (int p = 0; p < f.index.predicateCount() && !stop; p++) {
+					if (f.index.keyDomain(p, f.plane).pageCount() > 0) {
+						count++;
+					}
+				}
+			}
+		}
+		if (count < 2 || stop) {
+			return;
+		}
+		long bytes = 256L + count * 512L;
+		headCharge = LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
+				? account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, bytes)
+				: null;
+		if (headCharge == null) {
+			refusals++;
+			return;
+		}
+		scratch += bytes;
+		heads = new PriorityQueue<>(count, Comparator.comparingLong(head -> head.key));
+		sparseHeads = new PriorityQueue<>(count, heads.comparator());
+		for (Fragment f : fragments) {
+			if (f != null) {
+				int offset = 0;
+				for (int p = 0; p < f.index.predicateCount() && !stop; p++) {
+					var domain = f.index.keyDomain(p, f.plane);
+					if (domain.pageCount() != 0) {
+						new Head(f, domain, offset).advance();
+						offset += Math.toIntExact(domain.pageCount() * WORDS);
+					}
+				}
+			}
+		}
+	}
+
+	private Chunk nextChunk(boolean merge) {
+		if (heads != null) {
+			Head head = (merge ? sparseHeads : heads).poll();
+			if (head == null) {
+				return null;
+			}
+			Chunk chunk = new Chunk(head.domain.pageCursor(head.page, head.page + 1), head.fragment, head.offset);
+			head.page++;
+			head.offset += WORDS;
+			head.advance();
+			return chunk;
+		}
+		for (Fragment fragment : fragments) {
+			if (fragment != null) {
+				Chunk next = fragment.next();
+				if (next != null) {
+					return next;
+				}
+			}
+		}
+		return null;
+	}
+
+	// Sparse pages from different predicates can span the same large dictionary interval.
+	// Interleave the roots while preserving each page's order and independent decoder state.
+	// At most 32 MiB of charged accumulator state per worker, halved on refusal. Keep dense
+	// streams separate so a dense page cannot split a group of overlapping sparse intervals.
+	private static final int MAX_LANES = 256;
+
+	private static boolean sparse(Head head) {
+		var cursor = head.cursor;
+		// A heuristic only: the low seven bits normally encode the term type. Above the
+		// dictionary cursor's 16-step probe range, prefer merging to repeated exact seeks.
+		long span = cursor.lastRoot() - head.key;
+		return span > 16L * 128 * cursor.roots()
+				&& (cursor.kindQuads(true, ValueIds.TERM_KIND_IRI) == cursor.quads()
+						|| cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL) == cursor.quads());
+	}
+
+	private final class Lane {
+		final LmdbLexicalAccumulator accumulator;
+		final LmdbLexicalRuns.Builder runs = new LmdbLexicalRuns.Builder(runsBudget);
+		Chunk chunk;
+		int row;
+		long key;
+		long beforeDictionary;
+		long beforeInline;
+		boolean iri;
+
+		Lane(LmdbLexicalAccumulator owner) {
+			accumulator = owner.pageAccumulator();
+			accumulator.collectRuns(runs);
+		}
+
+		void open(Chunk input) {
+			chunk = input;
+			if (!input.cursor.advance()) {
+				throw new IllegalStateException("Missing lexical page");
+			}
+			row = 0;
+			key = input.cursor.rootAt(0);
+			iri = input.cursor.kindQuads(true, ValueIds.TERM_KIND_IRI) != 0;
+			accumulator.reset();
+			beforeDictionary = accumulator.dictionaryReads();
+			beforeInline = accumulator.inlineReads();
+		}
+
+		boolean advance() throws IOException {
+			var cursor = chunk.cursor;
+			boolean accepted = iri ? accumulator.acceptIri(key) : accumulator.accept(key, cursor.rootQuadCount(row));
+			row++;
+			if (accepted && row < cursor.roots()) {
+				key = cursor.rootAt(row);
+				return true;
+			}
+			// The next lane can renew the shared reader after this page has completed.
+			accumulator.releaseWindow();
+			if (accumulator.unavailable()) {
+				return false;
+			}
+			var fragment = chunk.fragment;
+			if (accepted && !iri && fragment.runs != null) {
+				runs.finish(fragment.runs, chunk.offset / WORDS);
+			}
+			writePage(cursor, accumulator, fragment.data, chunk.offset, iri ? cursor.quads() : 0,
+					iri, accepted, !accepted && accumulator.missingRecord());
+			synchronized (LmdbLexicalBuildCoordinator.this) {
+				processed++;
+				keys += row;
+				fragment.completed++;
+				fragment.roots += cursor.roots();
+				fragment.dictionary += accumulator.dictionaryReads() - beforeDictionary;
+				fragment.inline += accumulator.inlineReads() - beforeInline;
+				if (accepted) {
+					eligible++;
+					fragment.eligible++;
+					planes[fragment.plane].eligible++;
+				}
+			}
+			return false;
+		}
+	}
+
+	private final class Window implements AutoCloseable {
+		private final Lane[] lanes = new Lane[MAX_LANES];
+		private final Chunk[] chunks = new Chunk[MAX_LANES];
+		private final PriorityQueue<Lane> queue = new PriorityQueue<>(MAX_LANES,
+				Comparator.comparingLong(lane -> lane.key));
+		private Charge charge;
+		private int capacity;
+		private int size;
+
+		// Called under the claim lock. Declining extra scratch always leaves the scalar path available.
+		void collect(Chunk first, long end) {
+			size = 0;
+			if (sparseHeads.isEmpty() || sparseHeads.peek().key > end) {
+				return;
+			}
+			if (capacity == 0) {
+				capacity = Math.min(MAX_LANES, sparseHeads.size() + 1);
+				while (capacity > 1) {
+					long bytes = capacity * LmdbLexicalAccumulator.WORKER_BYTES;
+					charge = LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
+							? account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, bytes)
+							: null;
+					if (charge != null) {
+						scratch += bytes;
+						break;
+					}
+					refusals++;
+					capacity /= 2;
+				}
+			}
+			if (charge != null) {
+				chunks[size++] = first;
+				while (size < capacity && !sparseHeads.isEmpty() && sparseHeads.peek().key <= end) {
+					chunks[size++] = nextChunk(true);
+				}
+			}
+		}
+
+		boolean reducePages(LmdbLexicalAccumulator owner) throws IOException {
+			for (int i = 0; i < size; i++) {
+				if (lanes[i] == null) {
+					lanes[i] = new Lane(owner);
+				}
+				lanes[i].open(chunks[i]);
+				queue.add(lanes[i]);
+			}
+			owner.beginWindow();
+			try {
+				while (!queue.isEmpty() && !stop) {
+					var lane = queue.remove();
+					if (lane.advance()) {
+						queue.add(lane);
+					} else if (lane.accumulator.unavailable()) {
+						return false;
+					}
+				}
+				return true;
+			} finally {
+				owner.endWindow();
+			}
+		}
+
+		@Override
+		public void close() {
+			for (Lane lane : lanes) {
+				if (lane != null) {
+					lane.runs.close();
+					synchronized (LmdbLexicalBuildCoordinator.this) {
+						dictionary += lane.accumulator.dictionaryReads();
+						inline += lane.accumulator.inlineReads();
+						repeated += lane.accumulator.repeats();
+					}
+				}
+			}
+			if (charge != null) {
+				charge.close();
+			}
+		}
+	}
+
+	private synchronized Chunk claim(Window window) throws InterruptedException {
 		while (!stop) {
 			int capacity = Math.min(limit, idle);
-			if (active < controller.target(System.nanoTime(), keys, capacity, account.availableBytes())) {
-				// Finish the existing incoming work first, so a large outgoing domain cannot
-				// consume the entire optional construction window.
-				for (int pass = 0; pass < 3; pass++) {
-					for (Fragment fragment : fragments) {
-						if (fragment != null && LmdbAdjacencyPlane.isOutgoing(fragment.plane) == (pass == 1)) {
-							Chunk next = fragment.next(pass == 2);
-							if (next != null) {
-								active++;
-								peakActive = Math.max(peakActive, active);
-								if (firstWork == 0) {
-									firstWork = System.nanoTime();
-								}
-								return next;
-							}
-						}
+			if (active < (transferred ? capacity
+					: controller.target(System.nanoTime(), keys, capacity, account.availableBytes()))) {
+				boolean merge = sparseHeads != null && !sparseHeads.isEmpty()
+						&& (heads.isEmpty() || sparseHeads.peek().key <= heads.peek().key);
+				long end = merge ? sparseHeads.peek().cursor.lastRoot() : -1;
+				Chunk next = nextChunk(merge);
+				window.size = 0;
+				if (end >= 0) {
+					window.collect(next, end);
+				}
+				if (next != null) {
+					active++;
+					peakActive = Math.max(peakActive, active);
+					if (firstWork == 0) {
+						firstWork = System.nanoTime();
 					}
+					return next;
 				}
 				if (idle == workers) {
 					return null;
@@ -315,7 +559,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private void run() {
 		long cpu = cpuTime();
 		try (LmdbLexicalAccumulator acc = snapshot.openWorker(() -> stop);
-				var runs = new LmdbLexicalRuns.Builder(runsBudget)) {
+				var runs = new LmdbLexicalRuns.Builder(runsBudget);
+				var window = new Window()) {
 			if (acc == null) {
 				synchronized (this) {
 					refusals++;
@@ -324,8 +569,21 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			}
 			acc.collectRuns(runs);
 			Chunk chunk;
-			while ((chunk = claim()) != null) {
+			while ((chunk = claim(window)) != null) {
 				long begin = System.nanoTime();
+				if (window.size > 1) {
+					boolean available = window.reducePages(acc);
+					synchronized (this) {
+						active--;
+						lastWork = System.nanoTime();
+						workerNanos += lastWork - begin;
+						notifyAll();
+					}
+					if (!available) {
+						break;
+					}
+					continue;
+				}
 				int offset = chunk.offset;
 				Fragment fragment = chunk.fragment;
 				long beforeDictionary = acc.dictionaryReads();
@@ -339,13 +597,14 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					long iris = cursor.kindQuads(true, ValueIds.TERM_KIND_IRI);
 					boolean resources = iris + cursor.kindQuads(true, ValueIds.TERM_KIND_BNODE) == cursor.quads();
 					boolean iri = iris > 0 || resources;
-					// The passes write disjoint pages even when two workers share a fragment.
-					if ((iri && !LmdbAdjacencyPlane.isOutgoing(fragment.plane)) != chunk.incomingIris) {
-						offset += WORDS;
-						continue;
-					}
 					physicalRoots += cursor.roots();
-					int result = reducePage(cursor, acc, fragment.data, offset, iris, resources);
+					int result;
+					acc.beginWindow();
+					try {
+						result = reducePage(cursor, acc, fragment.data, offset, iris, resources);
+					} finally {
+						acc.endWindow();
+					}
 					roots += result < 0 ? ~result : result;
 					if (stop || acc.unavailable()) {
 						break;
@@ -446,8 +705,14 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (acc.unavailable()) {
 			return ~visited;
 		}
+		writePage(cursor, acc, target, offset, iris, resources, compatible, missing);
+		return compatible ? visited : ~visited;
+	}
+
+	private static void writePage(ImmutablePagedQuadCsfIndex.PageCursor cursor, LmdbLexicalAccumulator acc,
+			long[] target, int offset, long iris, boolean resources, boolean compatible, boolean missing) {
 		if (compatible) {
-			if (iri) {
+			if (iris > 0 || resources) {
 				if (iris > 0) {
 					acc.writeIri(target, offset);
 				}
@@ -458,11 +723,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			} else {
 				acc.write(target, offset);
 			}
-			return visited;
 		} else if (!missing) {
 			target[offset + 5] = -1;
 		}
-		return ~visited;
 	}
 
 	private void reduce(LmdbLexicalAccumulator acc) throws IOException {
@@ -499,11 +762,106 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 	}
 
+	// The builder owns the coordinator until handoff. The base then owns it until retirement or
+	// completion, including the interval when replay can still reject an unpublished candidate.
+	private Thread publisher;
+	private long generationStart;
+	private boolean transferred;
+	private String result = "refused";
+
+	void transferTo(LmdbInMemoryAdjacencyIndex base) {
+		if (discarded || mapIncomplete || pages == 0) {
+			if (snapshot != null && (discarded || mapIncomplete)) {
+				base.lexicalFinished("refused");
+			}
+			return;
+		}
+		snapshot.retain();
+		transferred = true;
+		base.deferLexical(this);
+	}
+
+	synchronized void start(LmdbInMemoryAdjacencyIndex base) {
+		try {
+			publisher = Thread.ofPlatform().daemon().name("lmdb-lexical-publisher").start(() -> {
+				try {
+					finish();
+					install(base, winners.length / 4);
+				} catch (IOException | RuntimeException | Error e) {
+					if (!Thread.currentThread().isInterrupted()) {
+						result = "failed";
+						logger.warn("Optional lexical build failed for revision {}", base.baseRevision(), e);
+					} else {
+						result = "cancelled";
+					}
+				} finally {
+					release(base);
+				}
+			});
+		} catch (RuntimeException | Error e) {
+			result = "rejected";
+			release(base);
+			logger.warn("Cannot schedule optional lexical build", e);
+		}
+	}
+
+	private void release(LmdbInMemoryAdjacencyIndex base) {
+		try {
+			discard();
+		} finally {
+			snapshot.close();
+			base.lexicalFinished(result);
+		}
+	}
+
+	void awaitForTest() throws InterruptedException {
+		Thread thread;
+		synchronized (this) {
+			thread = publisher;
+		}
+		if (thread != null) {
+			thread.join();
+		}
+	}
+
+	void cancel(LmdbInMemoryAdjacencyIndex base) {
+		Thread thread;
+		synchronized (this) {
+			thread = publisher;
+			if (thread == null) {
+				result = "cancelled";
+				release(base);
+				return;
+			}
+			stop = true;
+			notifyAll();
+			thread.interrupt();
+			if (pool != null) {
+				pool.shutdownNow();
+			}
+		}
+		boolean interrupted = false;
+		while (thread.isAlive()) {
+			try {
+				thread.join();
+			} catch (InterruptedException e) {
+				interrupted = true;
+			}
+		}
+		if (interrupted) {
+			Thread.currentThread().interrupt();
+		}
+	}
+
 	void finish() throws IOException {
 		if (!enabled()) {
 			return;
 		}
-		if (workers == 1) {
+		generationStart = System.nanoTime();
+		if (idle == 0 && !discarded && !mapIncomplete) {
+			prepareMerge();
+		}
+		while (idle < workers) {
 			workerFinished();
 		}
 		synchronized (draining) {
@@ -522,13 +880,30 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 	}
 
-	void install(LmdbInMemoryAdjacencyIndex base, long[] predicates) {
+	void install(LmdbInMemoryAdjacencyIndex base, int predicateCount) {
 		if (!enabled()) {
 			return;
 		}
-		if (!discarded && !mapIncomplete && processed > 0) {
-			base.beginSummaries(account);
+		LmdbPageSummaries table = !discarded && !mapIncomplete && processed > 0
+				? LmdbPageSummaries.create(predicateCount, account)
+				: null;
+		boolean attached = false;
+		try {
+			install(base, predicateCount, table);
+			synchronized (this) {
+				if (table != null && !stop && !Thread.currentThread().isInterrupted()) {
+					base.attachSummaries(table);
+					attached = true;
+				}
+			}
+		} finally {
+			if (!attached && table != null) {
+				table.close();
+			}
 		}
+	}
+
+	private void install(LmdbInMemoryAdjacencyIndex base, int predicateCount, LmdbPageSummaries table) {
 		long installed = 0;
 		long installedEligible = 0;
 		long domains = 0;
@@ -537,8 +912,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				f.offset = 0;
 			}
 		}
-		for (int p = 0; !discarded && !mapIncomplete && p < predicates.length; p++) {
+		for (int p = 0; table != null && p < predicateCount; p++) {
 			for (int plane = 0; plane < 4; plane++) {
+				int slot = p * 4 + plane;
+				long expected = base.keyDomain(p, plane).pageCount();
 				long page = 0;
 				boolean complete = true;
 				for (Fragment f : fragments) {
@@ -551,30 +928,29 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 							throw new CancellationException("lexical publication interrupted");
 						}
 						int i = f.offset;
-						if (f.data[i + WORDS - 1] != 0) {
+						boolean iri = f.data[i + WORDS - 1] != 0;
+						if (!table.install(slot, expected, page, f.data, i)) {
 							complete = false;
-							if (base.installIriPage(predicates[p], plane, page, f.data, i)) {
-								installed++;
-								installedEligible++;
-							}
-						} else if ((f.data[i] | f.data[i + 1] | f.data[i + 5]) == 0
-								|| !base.installLexicalPage(predicates[p], plane, page, f.data, i)) {
-							complete = false;
-						} else {
-							installed++;
-							if (f.data[i + 1] != 0) {
-								if (f.runs != null && f.runs[i / WORDS] != null && base.summaries() != null) {
-									base.summaries().installRuns(p * 4 + plane, (int) page, f.runs[i / WORDS]);
-								}
-								installedEligible++;
-							}
+							continue;
+						}
+						installed++;
+						if (iri || f.data[i + 1] != 0) {
+							installedEligible++;
+						}
+						if (!iri && f.runs != null && f.runs[i / WORDS] != null) {
+							table.installRuns(slot, (int) page, f.runs[i / WORDS]);
 						}
 					}
 				}
-				int at = p * 4 + plane - 1;
-				if (!LmdbAdjacencyPlane.isOutgoing(plane) && complete && winners[at] != 0
-						&& base.installLexicalWinners(predicates[p], plane,
-								winners[at], winners[at + 1])) {
+				if (page != expected) {
+					throw new IllegalStateException("Lexical fragment page count differs from sealed domain");
+				}
+				int at = slot - 1;
+				var domain = table.plane(slot);
+				if (!LmdbAdjacencyPlane.isOutgoing(plane) && complete && domain != null
+						&& domain.literals == expected && winners[at] != 0 && winners[at + 1] != 0) {
+					domain.min = winners[at];
+					domain.max = winners[at + 1];
 					domains++;
 				}
 			}
@@ -596,7 +972,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				continue;
 			}
 			long continuations = f.roots;
-			for (int p = 0; p < predicates.length; p++) {
+			for (int p = 0; p < predicateCount; p++) {
 				continuations -= f.index.keyDomain(p, f.plane).keyCount();
 			}
 			logger.info(
@@ -605,14 +981,19 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					i, f.plane, f.completed, f.eligible, f.dictionary, f.inline,
 					continuations, millis(f.nanos));
 		}
-		var summaries = base.summaries();
+		var summaries = table;
+		result = (installed == pages ? "ready" : installed == 0 ? "refused" : "partial")
+				+ ", lexicalPages=" + installed + "/" + pages + ", lexicalEligible=" + installedEligible
+				+ "/" + eligible + ", lexicalMillis="
+				+ (generationStart == 0 ? 0 : millis(System.nanoTime() - generationStart))
+				+ ", lexicalRefusals=" + refusals;
 		logger.info("Adjacency lexical: workers={} pages={} processed={} eligible={} installed={} domains={} keys={} "
 				+ "dictionaryReads={} inlineReads={} repeats={} seeks={} advances={} firstMillis={} lastMillis={} "
 				+ "workerMillis={} cpuMillis={} scratchBytes={} retainedBytes={} refusals={} discarded={} peakActive={} installedEligible={} "
 				+ "scanPages={} scanBytes={}",
 				launched, pages, processed, eligible, installed, domains, keys, dictionary, inline, repeated, seeks,
 				advances, firstWork == 0 ? 0 : millis(firstWork - start), lastWork == 0 ? 0 : millis(lastWork - start),
-				millis(workerNanos), millis(workerCpu), scratch, base.lexicalBytes(), refusals,
+				millis(workerNanos), millis(workerCpu), scratch, table == null ? 0 : table.bytes, refusals,
 				discarded || mapIncomplete, peakActive, installedEligible,
 				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes);
 	}
@@ -674,12 +1055,19 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					f.charge.close();
 				}
 			}
+			if (headCharge != null) {
+				heads = null;
+				sparseHeads = null;
+				headCharge.close();
+			}
 			overhead.close();
 		}
 	}
 
 	@Override
 	public void close() {
-		discard();
+		if (!transferred) {
+			discard();
+		}
 	}
 }

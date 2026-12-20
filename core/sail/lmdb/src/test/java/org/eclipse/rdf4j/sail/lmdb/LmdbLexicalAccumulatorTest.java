@@ -33,6 +33,50 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbLexicalAccumulatorTest {
 	@Test
+	void boundedWindowReleasesMapForGrowthAndWriter(@TempDir File directory) throws Exception {
+		var config = new LmdbStoreConfig().setValueDBSize(4L << 20)
+				.setAutoGrow(true)
+				.setValueOverlayEnabled(false)
+				.setInlineLiterals(false);
+		var store = new ValueStore(directory, StoreProperties.forDictionary(directory), config, false, null,
+				LmdbStoreFormat.forNewStore(config), false);
+		try {
+			store.startTransaction(true);
+			long[] ids = new long[33];
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(store.createLiteral("value-" + i));
+			}
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var worker = snapshot.openWorker(() -> false)) {
+				worker.beginWindow();
+				try {
+					for (int i = 0; i < 32; i++) {
+						assertTrue(worker.accept(ids[i], 1));
+					}
+					var barrier = store.getTxnManager().lockManager();
+					long stamp = barrier.tryWriteLock();
+					assertTrue(stamp != 0);
+					barrier.unlockWrite(stamp);
+					long before = store.mapSizeBytes();
+					store.reserveWriteCapacity(before * 2);
+					assertTrue(store.mapSizeBytes() > before);
+					store.startTransaction(true);
+					store.storeValue(store.createLiteral("committed during build"));
+					store.commit();
+					assertTrue(worker.accept(ids[32], 1));
+				} finally {
+					worker.endWindow();
+				}
+				long[] words = new long[6];
+				worker.write(words, 0);
+				assertEquals(10 * 7 + 23 * 8, words[5]);
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void reducesIrisInJavaStringOrder(@TempDir File dir) throws Exception {
 		ValueStore store = newDictionary(dir);
 		try {

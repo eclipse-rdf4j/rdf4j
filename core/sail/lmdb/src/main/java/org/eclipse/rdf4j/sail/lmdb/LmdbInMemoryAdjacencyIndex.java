@@ -57,7 +57,9 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private final Charge metadataCharge;
 	private static final int MAX_ARRAY_LENGTH = Integer.MAX_VALUE - 8;
 	private static final int PAGE_BOUND_WORDS = 5;
-	private LmdbPageSummaries summaries;
+	private volatile LmdbPageSummaries summaries;
+	private volatile LmdbLexicalBuildCoordinator pendingLexical;
+	private volatile String lexicalStatus = "unavailable";
 	private long[][] lexicalBounds;
 
 	private IriPrefixPages[] iriPrefixes;
@@ -83,6 +85,47 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 				: null;
 	}
 
+	void deferLexical(LmdbLexicalBuildCoordinator job) {
+		pendingLexical = job;
+		lexicalStatus = "pending";
+	}
+
+	void startLexical() {
+		var job = pendingLexical;
+		if (job != null) {
+			lexicalStatus = "building";
+			job.start(this);
+		}
+	}
+
+	void awaitLexicalForTest() throws InterruptedException {
+		var job = pendingLexical;
+		if (job != null) {
+			job.awaitForTest();
+		}
+	}
+
+	void cancelLexical() {
+		var job = pendingLexical;
+		if (job != null) {
+			job.cancel(this);
+		}
+	}
+
+	void lexicalFinished(String status) {
+		lexicalStatus = status;
+		pendingLexical = null;
+	}
+
+	String lexicalDiagnostics() {
+		var current = summaries;
+		return ", lexical=" + lexicalStatus + ", lexicalBytes=" + (current == null ? 0 : current.bytes);
+	}
+
+	void attachSummaries(LmdbPageSummaries completed) {
+		summaries = completed;
+	}
+
 	void beginSummaries(LmdbAdjacencyMemoryAccount account) {
 		summaries = LmdbPageSummaries.create(predicateCatalog.size(), account);
 	}
@@ -92,7 +135,8 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	private LmdbPageSummaries.Plane eager(long ordinal, int plane) {
-		return summaries == null ? null : summaries.plane(iriPrefixSlot(ordinal, plane));
+		var current = summaries;
+		return current == null ? null : current.plane(iriPrefixSlot(ordinal, plane));
 	}
 
 	LmdbInMemoryAdjacencyIndex(long baseRevision, LmdbAdjacencyArenaCatalog arenaCatalog,
@@ -567,9 +611,28 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	long lexicalPageCount(long ordinal, int plane, long pages) {
 		var p = eager(ordinal, plane);
 		if (p != null && pages == p.pages) {
-			return p.literals == pages ? pages : p.literals + learnedLexicalPageCount(ordinal, plane, pages);
+			// A query may have learned some of these same pages before the eager table arrived.
+			return p.literals == pages ? pages : combinedPageCount(ordinal, plane, pages, p);
 		}
 		return learnedLexicalPageCount(ordinal, plane, pages);
+	}
+
+	private synchronized long combinedPageCount(long ordinal, int plane, long pages, LmdbPageSummaries.Plane p) {
+		long[] data = pageBounds(ordinal, plane, pages, false);
+		if (data == null || p.literals == 0) {
+			return data == null ? p.literals : data[data.length - 2];
+		}
+		long count = p.literals;
+		for (int page = 0; page < pages; page++) {
+			int at = page * PAGE_BOUND_WORDS;
+			if ((data[at] | data[at + 1]) != 0) {
+				var block = p.block(page);
+				if (block == null || !block.literal(block.offset(page))) {
+					count++;
+				}
+			}
+		}
+		return count;
 	}
 
 	private synchronized long learnedLexicalPageCount(long ordinal, int plane, long pages) {
@@ -1238,6 +1301,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			}
 		} while (!refs.compareAndSet(current, current - 1));
 		if (current == 1) {
+			cancelLexical();
 			degreeSynopses.values().forEach(LmdbAdjacencyDegreeSynopsis::close);
 			if (retainedDegreeDirectory != null) {
 				retainedDegreeDirectory.close();

@@ -12574,14 +12574,27 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return null;
 	}
 
+	Runnable beforeLexicalWorkerForTest;
+
 	final class LexicalBuildSnapshot implements SailClosable {
 		private final CleanupReservation guard;
+		private int owners = 1;
+
+		synchronized void retain() {
+			if (owners == 0) {
+				throw new IllegalStateException("closed lexical snapshot");
+			}
+			owners++;
+		}
 
 		private LexicalBuildSnapshot(CleanupReservation guard) {
 			this.guard = guard;
 		}
 
 		LmdbLexicalAccumulator openWorker(BooleanSupplier cancelled) {
+			if (beforeLexicalWorkerForTest != null) {
+				beforeLexicalWorkerForTest.run();
+			}
 			if (cancelled.getAsBoolean() || !guard.isCurrent() || readContext.get().borrowedTxn != 0L
 					|| isWriteTransactionOwner()) {
 				return null;
@@ -12619,8 +12632,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 
 		@Override
-		public void close() {
-			guard.close();
+		public synchronized void close() {
+			if (owners > 0 && --owners == 0) {
+				guard.close();
+			}
 		}
 	}
 
@@ -12711,49 +12726,92 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 		}
 
+		// Only the page reducer can group reads. Never carry the barrier across a page boundary,
+		// a retry, a failed lookup or a worker handoff. The lease remains independently reclaimable.
+		private static final int WINDOW_READS = 32;
+		private long windowStamp;
+		private boolean window;
+
+		void beginWindow() {
+			window = true;
+		}
+
+		void endWindow() {
+			window = false;
+			releaseWindow();
+		}
+
+		void releaseWindow() {
+			if (windowStamp != 0) {
+				long stamp = windowStamp;
+				windowStamp = 0;
+				try {
+					if (reader != null && (reads >= READS_PER_LEASE || txnManager.hasQueuedOrdinaryReaders())) {
+						releaseReader();
+					}
+				} finally {
+					ownership.unlock();
+					txnManager.lockManager().unlockRead(stamp);
+				}
+			}
+		}
+
 		private Boolean tryReadLexical(long id, LmdbLexicalAccumulator accumulator) throws IOException {
-			long stamp = txnManager.lockManager().tryReadLock();
-			if (stamp == 0L) {
-				logger.info("Stopping eager lexical worker because the dictionary map is exclusively locked");
+			boolean acquire = windowStamp == 0;
+			if (acquire) {
+				windowStamp = txnManager.lockManager().tryReadLock();
+				if (windowStamp == 0) {
+					return null;
+				}
+				ownership.lock();
+			}
+			boolean keep = false;
+			try {
+				if (acquire && !retainReader()) {
+					return null;
+				}
+				Boolean result = readLexicalRecord(id, accumulator);
+				reads++;
+				keep = window && result == Boolean.TRUE && reads % WINDOW_READS != 0
+						&& !txnManager.hasQueuedOrdinaryReaders();
+				return result;
+			} finally {
+				if (!keep) {
+					releaseWindow();
+				}
+			}
+		}
+
+		private Boolean readLexicalRecord(long id, LmdbLexicalAccumulator accumulator) throws IOException {
+			if (valueOverlayEnabled) {
+				// One lease per retained native snapshot. A renewed transaction must recheck its exact view.
+				if (lexicalOverlay != null && lexicalOverlayVersion != reader.version()) {
+					lexicalOverlay.close();
+					lexicalOverlay = null;
+				}
+				if (lexicalOverlay == null) {
+					lexicalOverlay = borrowValueOverlay(reader.get());
+					lexicalOverlayVersion = reader.version();
+				}
+				if (lexicalOverlay != null) {
+					OverlayRecordVisitor<Boolean> visitor = overlayVisitor();
+					visitor.reader = accumulator;
+					try {
+						if (lexicalOverlay.visitRecord(id, visitor)) {
+							return visitor.result;
+						}
+					} catch (UncheckedIOException failure) {
+						throw failure.getCause();
+					} finally {
+						visitor.reader = null;
+						visitor.result = null;
+					}
+				}
+			}
+			if ((cursor == null || cursorVersion != reader.version()) && accumulator.stopped()) {
 				return null;
 			}
-			ownership.lock();
-			try {
-				if (!retainReader()) {
-					return null;
-				}
-				if (valueOverlayEnabled) {
-					// One lease per retained native snapshot. A renewed transaction must recheck its exact view.
-					if (lexicalOverlay != null && lexicalOverlayVersion != reader.version()) {
-						lexicalOverlay.close();
-						lexicalOverlay = null;
-					}
-					if (lexicalOverlay == null) {
-						lexicalOverlay = borrowValueOverlay(reader.get());
-						lexicalOverlayVersion = reader.version();
-					}
-					if (lexicalOverlay != null) {
-						OverlayRecordVisitor<Boolean> visitor = overlayVisitor();
-						visitor.reader = accumulator;
-						try {
-							if (lexicalOverlay.visitRecord(id, visitor)) {
-								return visitor.result;
-							}
-						} catch (UncheckedIOException failure) {
-							throw failure.getCause();
-						} finally {
-							visitor.reader = null;
-							visitor.result = null;
-						}
-					}
-				}
-				if ((cursor == null || cursorVersion != reader.version()) && accumulator.stopped()) {
-					return null;
-				}
-				return readNative(id, accumulator);
-			} finally {
-				finishRead(stamp);
-			}
+			return readNative(id, accumulator);
 		}
 
 		// Called synchronously from the IRI callback. Use the same transaction and leave the ordered

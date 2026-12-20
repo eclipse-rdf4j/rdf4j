@@ -82,6 +82,23 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		maxPrefix = 0;
 	}
 
+	// Shares only the worker's cursor and cancellation signal. The owning accumulator closes the reader.
+	LmdbLexicalAccumulator pageAccumulator() {
+		return new LmdbLexicalAccumulator(reader, format, cancelled);
+	}
+
+	void beginWindow() {
+		reader.beginWindow();
+	}
+
+	void releaseWindow() {
+		reader.releaseWindow();
+	}
+
+	void endWindow() {
+		reader.endWindow();
+	}
+
 	boolean acceptIri(long id) throws IOException {
 		if (id <= 0 || ValueIds.getIdType(id) != ValueIds.T_URI || !prepare(id, true) || units > MAX_UNITS) {
 			return false;

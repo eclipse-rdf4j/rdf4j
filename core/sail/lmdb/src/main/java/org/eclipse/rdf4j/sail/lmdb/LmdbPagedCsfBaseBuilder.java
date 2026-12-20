@@ -102,6 +102,15 @@ final class LmdbPagedCsfBaseBuilder {
 			int requestedBuildThreads, LmdbAdjacencyMetrics metrics, LmdbNodePredicateOptions nodePredicateOptions,
 			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup,
 			ValueStore.LexicalBuildSnapshot snapshot) throws IOException {
+		return build(sourceFamily, coverage, account, baseArenaRegionBytes, ignoredWorkspaceRegionBytes,
+				requestedBuildThreads, metrics, nodePredicateOptions, literalDatatypeLookup, snapshot, false);
+	}
+
+	static LmdbInMemoryAdjacencyIndex build(AdjacencySourceFamily sourceFamily, LmdbAdjacencyCoverage coverage,
+			LmdbAdjacencyMemoryAccount account, long baseArenaRegionBytes, long ignoredWorkspaceRegionBytes,
+			int requestedBuildThreads, LmdbAdjacencyMetrics metrics, LmdbNodePredicateOptions nodePredicateOptions,
+			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup,
+			ValueStore.LexicalBuildSnapshot snapshot, boolean deferLexical) throws IOException {
 		Objects.requireNonNull(sourceFamily, "sourceFamily");
 		Objects.requireNonNull(nodePredicateOptions, "nodePredicateOptions");
 		Objects.requireNonNull(literalDatatypeLookup, "literalDatatypeLookup");
@@ -114,7 +123,8 @@ final class LmdbPagedCsfBaseBuilder {
 		boolean telemetryFinished = false;
 		try {
 			LmdbInMemoryAdjacencyIndex result = buildInternal(sourceFamily, coverage, account, baseArenaRegionBytes,
-					metrics, started, requestedBuildThreads, nodePredicateOptions, literalDatatypeLookup, snapshot);
+					metrics, started, requestedBuildThreads, nodePredicateOptions, literalDatatypeLookup, snapshot,
+					deferLexical);
 			telemetryFinished = true;
 			return result;
 		} finally {
@@ -129,7 +139,7 @@ final class LmdbPagedCsfBaseBuilder {
 			LmdbAdjacencyMetrics metrics, long started, int requestedBuildThreads,
 			LmdbNodePredicateOptions nodePredicateOptions,
 			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup,
-			ValueStore.LexicalBuildSnapshot snapshot) throws IOException {
+			ValueStore.LexicalBuildSnapshot snapshot, boolean deferLexical) throws IOException {
 		long baseRevision = validateSourceFamily(sourceFamily);
 		AdjacencySourceScanner primary = Objects.requireNonNull(sourceFamily.primary(), "sourceFamily.primary()");
 
@@ -251,7 +261,9 @@ final class LmdbPagedCsfBaseBuilder {
 					}
 				}
 
-				lexical.finish();
+				if (!deferLexical) {
+					lexical.finish();
+				}
 				validateSourceFamily(sourceFamily);
 				catalog = LmdbAdjacencyArenaCatalog.of(dictionaryArena, csf);
 				sharedDictionaryCharge = new LmdbAdjacencySharedCharge(dictionaryCharge.transfer());
@@ -273,7 +285,11 @@ final class LmdbPagedCsfBaseBuilder {
 				csf.close();
 				csf = null;
 				try {
-					lexical.install(index, sortedPredicates);
+					if (deferLexical) {
+						lexical.transferTo(index);
+					} else {
+						lexical.install(index, sortedPredicates.length);
+					}
 					index.buildDegreeSynopses(account, Integer.getInteger(DEGREE_SYNOPSIS_DIRECTIONS_PROPERTY, 0),
 							() -> {
 								if (Thread.currentThread().isInterrupted()) {
@@ -842,7 +858,6 @@ final class LmdbPagedCsfBaseBuilder {
 						runRangeTask(task, executionOrder[ordinal], scanner, cancelled, activeWorkers,
 								maximumConcurrency, completedRanges, workerOrdinal);
 					}
-					lexical.workerFinished();
 					return null;
 				}));
 			}

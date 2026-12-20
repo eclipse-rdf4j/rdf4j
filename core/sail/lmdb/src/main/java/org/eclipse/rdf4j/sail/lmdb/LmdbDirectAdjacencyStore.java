@@ -707,7 +707,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			records.append(" ...");
 		}
 		long hold = applier.lowestRetentionHold();
-		return " applier=" + applierState() + ", logHead=" + head + ", logFloor=" + floor
+		var state = applierState();
+		return (state.base() == null ? "" : state.base().lexicalDiagnostics()) + " applier=" + state + ", logHead="
+				+ head + ", logFloor=" + floor
 				+ ", oldestBuildHold=" + (hold == Long.MAX_VALUE ? "none" : hold) + ", activeViews=" + activeViews.get()
 				+ ", pendingBytes=" + account.chargedBytes(MemoryKind.PENDING)
 				+ ", retainedPendingKeyBytes=" + account.chargedBytes(MemoryKind.RETAINED_PENDING_KEYS)
@@ -733,7 +735,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			boolean serving = awaitServingOrSettled(120, TimeUnit.SECONDS);
 			// leave the applier quiescent so a test can pause and step it deterministically afterwards
 			awaitApplierIdleForTest(120, TimeUnit.SECONDS);
-			return serving && applierState().status() == AdjacencyState.Status.SERVING;
+			var current = applierState();
+			if (serving && current.base() != null) {
+				current.base().awaitLexicalForTest();
+			}
+			return serving && current.status() == AdjacencyState.Status.SERVING;
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 			throw new IllegalStateException("interrupted while building direct adjacency", e);
@@ -1408,7 +1414,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 							workspaceRegionBytes, options.buildThreads(), metrics, nodePredicateOptions(),
 							valueStore == null ? ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE
 									: valueStore::literalDatatypeIds,
-							lexical);
+							lexical, true);
 				}
 			} catch (Exception | Error failure) {
 				awaitStartupBuild = false;
@@ -1954,7 +1960,14 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		public void published(AdjacencyState<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> previous,
 				AdjacencyState<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> next) {
 			LmdbInMemoryAdjacencyIndex base = next.base();
+			if (previous.base() != null
+					&& (previous.base() != base || next.status() != AdjacencyState.Status.SERVING)) {
+				previous.base().cancelLexical();
+			}
 			if (base != null && base != previous.base()) {
+				if (next.status() == AdjacencyState.Status.SERVING) {
+					base.startLexical();
+				}
 				// a freshly built base supersedes any corrupt projection, so this capability comes back
 				nodePredicateInconsistent.set(false);
 				awaitStartupBuild = false;
