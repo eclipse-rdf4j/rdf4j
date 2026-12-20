@@ -12,40 +12,44 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.math.BigInteger;
+import java.util.Arrays;
 
 /** One accumulator per input range. Even a split object contributes exactly its own fragment's quad count. */
 final class LmdbIntegerSums {
-	// A signed 56-bit value times at most Long.MAX_VALUE quads fits in 119 bits. This high limb is unreachable.
-	private static final long UNKNOWN = Long.MIN_VALUE;
-
+	// Two signed 128-bit totals followed by unsupported quad and root counts.
+	// A signed 56-bit value times at most Long.MAX_VALUE quads fits in 119 bits.
+	static final int WORDS = 6;
 	private final long[] sums;
+	private final long[] partial = new long[WORDS];
 	private int offset = -1;
-	private long low;
-	private long high;
 
 	LmdbIntegerSums(long[] sums) {
 		this.sums = sums;
 	}
 
-	void add(int ordinal, long id, long weight) {
-		if (offset != ordinal * 2) {
+	void add(int ordinal, long id, long weight, long presence) {
+		if (offset != ordinal * WORDS) {
 			flush();
-			offset = ordinal * 2;
-			low = high = 0;
-		}
-		if (high == UNKNOWN) {
-			return;
+			offset = ordinal * WORDS;
 		}
 		long value = ValueIds.orderedIntegerValue(id);
 		int type = ValueIds.getIdType(id);
 		if (ValueIds.isDouble(id) || type != ValueIds.T_ORD_INTEGER && type != ValueIds.T_ORD_LONG
 				&& !(type == ValueIds.T_ORD_INT && value == (int) value)) {
-			high = UNKNOWN;
+			partial[4] += weight;
+			partial[5] += presence;
 			return;
 		}
-		long before = low;
-		low += value * weight;
-		high += Math.multiplyHigh(value, weight) + (Long.compareUnsigned(low, before) < 0 ? 1 : 0);
+		add128(partial, 0, value * weight, Math.multiplyHigh(value, weight));
+		// Presence is -1, 0 or 1. A continuation contributes only to the weighted total.
+		long term = value * presence;
+		add128(partial, 2, term, term >> 63);
+	}
+
+	private static void add128(long[] target, int index, long low, long high) {
+		long before = target[index];
+		target[index] += low;
+		target[index + 1] += high + (Long.compareUnsigned(target[index], before) < 0 ? 1 : 0);
 	}
 
 	void flush() {
@@ -53,25 +57,25 @@ final class LmdbIntegerSums {
 			return;
 		}
 		synchronized (sums) {
-			if (high == UNKNOWN || sums[offset + 1] == UNKNOWN) {
-				sums[offset + 1] = UNKNOWN;
-			} else {
-				long before = sums[offset];
-				sums[offset] += low;
-				sums[offset + 1] += high + (Long.compareUnsigned(sums[offset], before) < 0 ? 1 : 0);
-			}
+			add128(sums, offset, partial[0], partial[1]);
+			add128(sums, offset + 2, partial[2], partial[3]);
+			sums[offset + 4] = Math.addExact(sums[offset + 4], partial[4]);
+			sums[offset + 5] = Math.addExact(sums[offset + 5], partial[5]);
 		}
+		Arrays.fill(partial, 0L);
 		offset = -1;
 	}
 
-	static BigInteger read(long[] sums, long ordinal) {
-		int offset = Math.toIntExact(ordinal * 2);
-		long high = sums[offset + 1];
-		long low = sums[offset];
-		return high == UNKNOWN ? null
-				: BigInteger.valueOf(high)
-						.shiftLeft(64)
-						.add(BigInteger.valueOf(low >>> 1).shiftLeft(1))
-						.add(BigInteger.valueOf(low & 1));
+	static BigInteger read(long[] sums, long ordinal, boolean distinct) {
+		int offset = Math.toIntExact(ordinal * WORDS);
+		if (sums[offset + 4] != 0 || sums[offset + 5] != 0) {
+			return null;
+		}
+		int index = distinct ? offset + 2 : offset;
+		long low = sums[index];
+		return BigInteger.valueOf(sums[index + 1])
+				.shiftLeft(64)
+				.add(BigInteger.valueOf(low >>> 1).shiftLeft(1))
+				.add(BigInteger.valueOf(low & 1));
 	}
 }

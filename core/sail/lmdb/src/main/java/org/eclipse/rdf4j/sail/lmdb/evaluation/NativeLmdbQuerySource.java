@@ -1616,6 +1616,12 @@ public interface NativeLmdbQuerySource {
 			return null;
 		}
 
+		/** Distinct sums count each physical key once. The caller must separately prove canonical term IDs. */
+		@InternalUseOnly
+		default BigInteger integerSum(boolean distinct) {
+			return distinct ? null : integerSum();
+		}
+
 		/** Exact sum of code point lengths weighted by quads. Page -1 addresses the entire incoming domain. */
 		@InternalUseOnly
 		default long lexicalLengthSum(long page) {

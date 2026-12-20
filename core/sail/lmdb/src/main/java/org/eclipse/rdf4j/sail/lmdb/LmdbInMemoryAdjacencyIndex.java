@@ -75,8 +75,8 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		integerSums = sums;
 	}
 
-	BigInteger integerSum(long ordinal) {
-		return integerSums == null ? null : LmdbIntegerSums.read(integerSums, ordinal);
+	BigInteger integerSum(long ordinal, boolean distinct) {
+		return integerSums == null ? null : LmdbIntegerSums.read(integerSums, ordinal, distinct);
 	}
 
 	private Map<DegreeDirection, LmdbAdjacencyDegreeSynopsis> degreeSynopses = Map.of();

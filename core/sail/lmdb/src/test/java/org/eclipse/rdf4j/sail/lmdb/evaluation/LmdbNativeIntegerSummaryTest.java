@@ -54,6 +54,8 @@ class LmdbNativeIntegerSummaryTest {
 					}
 				}
 				con.add(g, p, vf.createLiteral(-8));
+				// Numerically equal to the xsd:int above but a different term for DISTINCT.
+				con.add(g, p, vf.createLiteral(BigInteger.valueOf(-8)));
 				var mixed = vf.createIRI("urn:mixed");
 				con.add(g, mixed, vf.createLiteral(3));
 				con.add(g, mixed, vf.createLiteral(new BigDecimal("2.5")));
@@ -64,20 +66,26 @@ class LmdbNativeIntegerSummaryTest {
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String body = " WHERE { ?s <http://schema.org/version> ?o }";
-			for (String operation : new String[] { "SUM(?o)", "AVG(?o)" }) {
+			for (String operation : new String[] { "SUM(?o)", "AVG(?o)", "SUM(DISTINCT ?o)", "AVG(DISTINCT ?o)" }) {
 				String query = "SELECT (" + operation + " AS ?n)" + body;
 				assertThat(one(actual, query)).isEqualTo(one(expected, query));
 				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
 						.contains("integerSummariesActual=1", "nativeExecutionPath=adjacencyIntegerSummary")
-						.doesNotContain("rowsScannedActual: 3076");
+						.doesNotContain("rowsScannedActual: 3077");
 			}
 			String sum = "SELECT (SUM(?o) AS ?n)" + body;
 			for (String excluded : new String[] { "urn:mixed", "urn:invalid", "urn:missing" }) {
 				fallback(actual, expected, sum.replace(p.stringValue(), excluded));
 			}
-			fallback(actual, expected, sum.replace("SUM(?o)", "SUM(DISTINCT ?o)"));
+			String combined = "SELECT (SUM(?o) AS ?weighted) (SUM(DISTINCT ?o) AS ?unique)"
+					+ " (AVG(?o) AS ?mean) (AVG(DISTINCT ?o) AS ?uniqueMean)" + body;
+			assertThat(one(actual, combined)).isEqualTo(one(expected, combined));
+			assertThat(actual.prepareTupleQuery(combined).explain(Explanation.Level.Telemetry).toString())
+					.contains("integerSummariesActual=1");
+			fallback(actual, expected, combined.replace(p.stringValue(), "urn:mixed"));
 			fallback(actual, expected, sum.replace("?o }", "?o FILTER (?o > 0) }"));
 			fallback(actual, expected, sum.replace("{ ?s", "{ GRAPH <urn:g> { ?s") + " }");
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			actual.begin(IsolationLevels.SNAPSHOT);
 			var old = one(actual, sum);
 			try (var writer = repo.getConnection()) {

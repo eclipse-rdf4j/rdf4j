@@ -171,8 +171,8 @@ final class LmdbPagedCsfBaseBuilder {
 		if (trackFanout) {
 			wrapperMetadataBytes = Math.addExact(wrapperMetadataBytes, arrayBytes(partitionCountLong, Long.BYTES));
 		}
-		// Two signed-128 accumulator limbs per explicit incoming predicate, retained with the base.
-		wrapperMetadataBytes = Math.addExact(wrapperMetadataBytes, arrayBytes(sortedPredicates.length, 2 * Long.BYTES));
+		wrapperMetadataBytes = Math.addExact(wrapperMetadataBytes,
+				arrayBytes(sortedPredicates.length, LmdbIntegerSums.WORDS * Long.BYTES));
 		long fixedOutputBytes = Math.addExact(dictionaryPlan.capacityBytes(), wrapperMetadataBytes);
 		StreamingWorkspace workspace = planWorkspace(account, sortedPredicates.length, sortedContexts.length,
 				scanPlan, effectiveBuildThreads(sourceFamily, requestedBuildThreads, scanPlan), fixedOutputBytes);
@@ -213,7 +213,7 @@ final class LmdbPagedCsfBaseBuilder {
 						sortedContexts);
 
 				long[] squares = trackFanout ? new long[Math.toIntExact(partitionCountLong)] : null;
-				long[] integers = new long[Math.multiplyExact(sortedPredicates.length, 2)];
+				long[] integers = new long[Math.multiplyExact(sortedPredicates.length, LmdbIntegerSums.WORDS)];
 				ScanTotals emittedTotals;
 				long passStarted = System.nanoTime();
 				ImmutablePagedQuadCsfIndex[] fragments = null;
@@ -484,7 +484,7 @@ final class LmdbPagedCsfBaseBuilder {
 					target.endRow();
 					if (numbers != null) {
 						numbers.add(partition / ImmutablePagedQuadCsfIndex.PLANE_COUNT, object,
-								totals.pairs[expectedPlane] - start);
+								totals.pairs[expectedPlane] - start, continued ? 0 : 1);
 					}
 					if (squares != null) {
 						totals.row(squares, partition, totals.pairs[expectedPlane] - start, continued);

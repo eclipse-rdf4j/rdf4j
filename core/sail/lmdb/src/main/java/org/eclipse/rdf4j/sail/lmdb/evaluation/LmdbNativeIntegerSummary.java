@@ -91,13 +91,18 @@ final class LmdbNativeIntegerSummary {
 				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)) {
 			return null;
 		}
+		boolean distinct = false;
+		boolean weighted = false;
 		for (var aggregate : aggregates) {
-			if (aggregate.distinct || aggregate.slot != pattern.o.slot
+			if (aggregate.slot != pattern.o.slot
 					|| aggregate.resultDemand != NativeAggregateResultDemand.FULL_VALUE
 					|| aggregate.kind != AggKind.SUM && aggregate.kind != AggKind.AVG) {
 				return null;
 			}
+			distinct |= aggregate.distinct;
+			weighted |= !aggregate.distinct;
 		}
+		// cleanInput verifies canonical backing IDs. Only stored object keys enter these DISTINCT aggregates.
 		if (!LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
@@ -108,18 +113,24 @@ final class LmdbNativeIntegerSummary {
 			row.cancellation.check();
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, false)) {
-				var total = view == null ? null : view.integerSum();
-				if (total == null) {
+				if (view == null) {
 					return null;
 				}
-				long count = view.quadCount();
-				if (count <= 0) {
+				var total = weighted ? view.integerSum() : null;
+				var unique = distinct ? view.integerSum(true) : null;
+				if (weighted && total == null || distinct && unique == null) {
 					return null;
 				}
-				var sum = new NativeExactIntegerSum();
-				sum.add(total);
+				long quads = weighted ? view.quadCount() : 0;
+				long keys = distinct ? view.keyCount() : 0;
+				if (weighted && quads <= 0 || distinct && keys <= 0) {
+					return null;
+				}
 				var result = new QueryBindingSet(aggregates.length);
 				for (var aggregate : aggregates) {
+					var sum = new NativeExactIntegerSum();
+					sum.add(aggregate.distinct ? unique : total);
+					long count = aggregate.distinct ? keys : quads;
 					result.addBinding(aggregate.name,
 							aggregate.kind == AggKind.SUM ? sum.literal() : sum.average(count));
 				}

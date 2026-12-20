@@ -19,29 +19,53 @@ import org.junit.jupiter.api.Test;
 
 class LmdbIntegerSumsTest {
 	@Test
+	void removingLastUnsupportedOccurrenceRestoresSignedSubtotal() {
+		var words = new long[LmdbIntegerSums.WORDS];
+		var sums = new LmdbIntegerSums(words);
+		long unsupported = ValueIds.createId(ValueIds.T_LITERAL, 1);
+		long positive = ValueIds.createId(ValueIds.T_ORD_LONG, ValueIds.ORDERED_BIAS + 7);
+		long negative = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS - 3);
+		sums.add(0, positive, 5, 1);
+		sums.add(0, unsupported, 3, 1);
+		sums.add(0, negative, 4, 1);
+		sums.flush();
+		assertThat(LmdbIntegerSums.read(words, 0, false)).isNull();
+		sums.add(0, unsupported, -2, 0);
+		sums.add(0, positive, -1, 0);
+		sums.flush();
+		assertThat(LmdbIntegerSums.read(words, 0, false)).isNull();
+		sums.add(0, unsupported, -1, -1);
+		sums.flush();
+		assertThat(LmdbIntegerSums.read(words, 0, false)).isEqualTo(BigInteger.valueOf(16));
+		assertThat(LmdbIntegerSums.read(words, 0, true)).isEqualTo(BigInteger.valueOf(4));
+	}
+
+	@Test
 	void splitObjectContributesByFragmentWeightAndMissingCoveragePoisonsOnlyItsPredicate() {
-		var words = new long[8];
+		var words = new long[4 * LmdbIntegerSums.WORDS];
 		var first = new LmdbIntegerSums(words);
 		var second = new LmdbIntegerSums(words);
 		long n = ValueIds.ORDERED_BIAS - 1;
 		long positive = ValueIds.createId(ValueIds.T_ORD_INTEGER, n + ValueIds.ORDERED_BIAS);
 		long negative = ValueIds.createId(ValueIds.T_ORD_INTEGER, 0L);
 		long half = Long.MAX_VALUE / 2;
-		first.add(0, positive, half);
-		first.add(1, negative, half);
-		first.add(2, positive, half);
-		first.add(3, ValueIds.createId(ValueIds.T_LITERAL, 1), 1);
-		second.add(0, positive, half + 1);
-		second.add(1, negative, half + 1);
-		second.add(2, negative, half);
-		second.add(3, positive, 1);
+		first.add(0, positive, half, 1);
+		first.add(1, negative, half, 1);
+		first.add(2, positive, half, 1);
+		first.add(3, ValueIds.createId(ValueIds.T_LITERAL, 1), 1, 1);
+		second.add(0, positive, half + 1, 0);
+		second.add(1, negative, half + 1, 0);
+		second.add(2, negative, half, 1);
+		second.add(3, positive, 1, 1);
 		second.flush();
 		first.flush();
-		assertThat(LmdbIntegerSums.read(words, 0))
+		assertThat(LmdbIntegerSums.read(words, 0, false))
 				.isEqualTo(BigInteger.valueOf(n).multiply(BigInteger.valueOf(Long.MAX_VALUE)));
-		assertThat(LmdbIntegerSums.read(words, 1))
+		assertThat(LmdbIntegerSums.read(words, 1, false))
 				.isEqualTo(BigInteger.valueOf(-n - 1).multiply(BigInteger.valueOf(Long.MAX_VALUE)));
-		assertThat(LmdbIntegerSums.read(words, 2)).isEqualTo(BigInteger.valueOf(-half));
-		assertThat(LmdbIntegerSums.read(words, 3)).isNull();
+		assertThat(LmdbIntegerSums.read(words, 2, false)).isEqualTo(BigInteger.valueOf(-half));
+		assertThat(LmdbIntegerSums.read(words, 0, true)).isEqualTo(BigInteger.valueOf(n));
+		assertThat(LmdbIntegerSums.read(words, 2, true)).isEqualTo(BigInteger.valueOf(-1));
+		assertThat(LmdbIntegerSums.read(words, 3, false)).isNull();
 	}
 }

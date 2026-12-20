@@ -25,6 +25,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -147,6 +148,23 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 					assertThat(index.statementCount()).isEqualTo(10);
 					assertThat(index.incidenceCount()).isEqualTo(20);
 				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void integerRootsCrossingThreeFragmentsContributeOnce() throws IOException {
+		long[] rows = { ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS - 7),
+				ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 5),
+				ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 11) };
+		for (int workers : new int[] { 1, 4 }) {
+			var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+			try (var family = new FragmentedFamily(rows);
+					var index = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+							1L << 20, 1L << 16, workers, null)) {
+				assertThat(index.integerSum(0, false)).isEqualTo(BigInteger.valueOf(19));
+				assertThat(index.integerSum(0, true)).isEqualTo(BigInteger.valueOf(9));
 			}
 			assertThat(account.totalChargedBytes()).isZero();
 		}

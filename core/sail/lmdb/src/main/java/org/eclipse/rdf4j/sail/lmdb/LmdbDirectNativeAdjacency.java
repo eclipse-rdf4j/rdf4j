@@ -957,9 +957,14 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 	@Override
 	public BigInteger integerSum() {
+		return integerSum(false);
+	}
+
+	@Override
+	public BigInteger integerSum(boolean distinct) {
 		ensureOpen();
 		return baseOnly && baseKeys != null && plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-				? base.integerSum(basePredicateOrdinal)
+				? base.integerSum(basePredicateOrdinal, distinct)
 				: null;
 	}
 
