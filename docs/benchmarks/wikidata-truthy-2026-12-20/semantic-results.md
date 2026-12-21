@@ -421,3 +421,44 @@ These warm synthetic results isolate reuse of learned positions for
 compound join filters. The single-condition control already used positions.
 First-use acquisition, cold dictionary reads and full Truthy performance
 remain outside this comparison.
+
+### Short lexical filters in generated projection
+
+Compared 3479b56d4f with ac5eccc377 using four fresh JVMs in ABBA order.
+The control overlaid the four changed production sources compiled against
+the same dependencies. Used Temurin 25.0.1, five active processors, 1–3 GiB
+heap, synchronous Janino at threshold zero, SPOC/POSC, 1 GiB adjacency and
+two lexical workers. Each store contained 131,072 English labels with one
+subject per label. For each zero-based i, start with decimal i, prepend
+`x` when divisible by 16, append `🐾x!` when divisible by 32 and finally
+append `x` when divisible by 13. Repeat the statement in a named graph
+when divisible by four.
+
+Run `SELECT ?s WHERE { ?s <urn:label> ?o FILTER(expression) }` forced to
+`irKernel`. Rotate query order by one each pass. Include preparation and
+full drain, six warmup passes followed by 18 measured passes. No counts
+or telemetry ran before or during measurement. All 384 calls matched
+expected cardinalities. After measurement, all 16 subject multiplicity
+checks passed. All 12 automatic ASCII counts used weighted predicate
+character summaries and returned the expected totals.
+
+| Expression | Rows | AB median ms, control → change | BA median ms, control → change |
+| --- | ---: | ---: | ---: |
+| STRSTARTS(?o,'x') | 16,384 | 20.481 → 4.925 | 19.841 → 5.059 |
+| STRENDS(?o,'x') | 12,604 | 20.989 → 5.108 | 20.451 → 5.212 |
+| CONTAINS(?o,'x') | 27,726 | 23.472 → 8.268 | 22.742 → 8.293 |
+| CONTAINS(?o,'🐾x') | 8,192 | 19.384 → 3.265 | 19.138 → 3.352 |
+
+| Pair, control → change | Total ms | Arithmetic mean ms | Geometric mean ms | Median ms | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AB | 1523.906 → 390.276 | 21.165 → 5.421 | 21.100 → 5.121 | 20.770 → 5.055 | 24.707 → 8.666 |
+| BA | 1490.315 → 393.891 | 20.699 → 5.471 | 20.646 → 5.176 | 20.282 → 5.091 | 23.393 → 8.744 |
+
+Each final control plan reported 131.0K value filter evaluations. Each
+candidate used learned positions on 128 pages. Lexical search charges rose
+from zero to 109,696 bytes and all adjacency charges were refunded on
+shutdown. The first four queries together were slower, 444.738 → 487.891 ms
+and 472.462 → 475.388 ms. Those first passes include JVM startup effects
+such as class loading and compilation during execution. The comparison
+does not isolate the cost of learning or predict cold Truthy performance.
+These four conditions fill the current four-entry budget per block.
