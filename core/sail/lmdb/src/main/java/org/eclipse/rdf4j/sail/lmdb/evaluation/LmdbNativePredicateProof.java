@@ -25,6 +25,29 @@ final class LmdbNativePredicateProof {
 	}
 
 	record InputProof(KernelTermKindProof kinds, LmdbNativePackedCalendar.ComparisonKey constant, CompareOp op) {
+		NativeAdjacency.CalendarBounds compatibleBounds(NativeAdjacency view) {
+			var bounds = view.calendarBounds();
+			return bounds != null && bounds.type() == constant.type() && bounds.zone() == constant.zone() ? bounds
+					: null;
+		}
+
+		Selection classifyCalendar(NativeAdjacency.CalendarBounds bounds, RowState row) {
+			long key = constant.key();
+			long low = bounds.lower();
+			long high = bounds.upper();
+			// Equal endpoint outcomes are conclusive for monotone tests. For equality and
+			// inequality the interior can still contain the constant even when neither end does.
+			if ((op == CompareOp.EQ || op == CompareOp.NE) && low < key && key < high) {
+				return null;
+			}
+			boolean lower = LmdbNativeExpressionOps.compareOrdering(Long.compare(low, key), op);
+			boolean upper = LmdbNativeExpressionOps.compareOrdering(Long.compare(high, key), op);
+			if (lower != upper) {
+				return null;
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "calendarRangeProofsActual", 1);
+			return new Selection(lower ? 1 << ValueIds.TERM_KIND_LITERAL : 0, null, 0);
+		}
 	}
 
 	static InputProof singleInput(NativeBooleanFilter filter, int slot) {
@@ -164,26 +187,8 @@ final class LmdbNativePredicateProof {
 	static Selection classify(InputProof input, NativeAdjacency view, RowState row,
 			NativeBooleanFilter filter, int slot) {
 		if (input.constant() != null) {
-			var bounds = view.calendarBounds();
-			var constant = input.constant();
-			if (bounds == null || bounds.type() != constant.type() || bounds.zone() != constant.zone()) {
-				return null;
-			}
-			long key = constant.key();
-			long low = bounds.lower();
-			long high = bounds.upper();
-			// Equal endpoint outcomes are conclusive for monotone tests. For equality and
-			// inequality the interior can still contain the constant even when neither end does.
-			if ((input.op() == CompareOp.EQ || input.op() == CompareOp.NE) && low < key && key < high) {
-				return null;
-			}
-			boolean lower = LmdbNativeExpressionOps.compareOrdering(Long.compare(low, key), input.op());
-			boolean upper = LmdbNativeExpressionOps.compareOrdering(Long.compare(high, key), input.op());
-			if (lower != upper) {
-				return null;
-			}
-			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "calendarRangeProofsActual", 1);
-			return new Selection(lower ? 1 << ValueIds.TERM_KIND_LITERAL : 0, null, 0);
+			var bounds = input.compatibleBounds(view);
+			return bounds == null ? null : input.classifyCalendar(bounds, row);
 		}
 		var proof = input.kinds();
 		var direct = classify(proof, view.literalHistogram(), false);

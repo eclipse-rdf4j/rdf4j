@@ -16,13 +16,66 @@ import java.util.List;
 
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 
 /** Match an exact object type test against a complete snapshot, before scanning any rows. */
 final class LmdbNativeObjectKindSummary {
 	private LmdbNativeObjectKindSummary() {
 	}
 
-	static List<BindingSet> reduce(SlotPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+	record Reduction(List<BindingSet> rows, long predicate, long keys, LmdbNativePredicateProof.InputProof input) {
+		List<BindingSet> execute(RowState row, AggregateSpec[] aggregates) throws IOException {
+			if (input == null) {
+				return rows;
+			}
+			try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+					.reserveIfAvailable(65536L + 4096L)) {
+				if (memory == null) {
+					return null;
+				}
+				row.cancellation.check();
+				try (var probe = row.source.newProbe(row.cursorCancellation());
+						var view = probe.adjacency(predicate, false)) {
+					var constant = input.constant();
+					if (view == null || input.compatibleBounds(view) == null
+							|| !view.supportsKeyEnumeration() || !view.keysImplyNonEmptyRuns()) {
+						return null;
+					}
+					long statements = 0;
+					long objects = 0;
+					long visited = 0;
+					long[] ids = new long[256];
+					long[] weights = new long[ids.length];
+					try (var cursor = view.openKeyRunCursor(0, keys, row.cancellation::check)) {
+						if (cursor == null) {
+							return null;
+						}
+						while (visited < keys) {
+							row.cancellation.check();
+							int n = cursor.fillRootCounts(ids, 0, weights, 0, ids.length);
+							if (n <= 0) {
+								return null;
+							}
+							for (int i = 0; i < n; i++) {
+								long key = LmdbNativePackedCalendar.orderKey(constant.type(),
+										ValueIds.getValue(ids[i]));
+								if (LmdbNativeExpressionOps.compareOrdering(Long.compare(key, constant.key()),
+										input.op())) {
+									statements += weights[i];
+									objects++;
+								}
+							}
+							visited += n;
+						}
+					}
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "calendarFusedRootsActual", visited);
+					return result(aggregates, statements, objects);
+				}
+			}
+		}
+	}
+
+	static Reduction reduce(SlotPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
 		if (!(input instanceof FilterPlan filter)
 				|| !(filter.arg instanceof PatternPlan pattern) || !LmdbNativeValueRunExtrema.unrestricted(pattern)
 				|| filter.termKindFilter != null && filter.termKindFilter.slot != pattern.o.slot
@@ -63,21 +116,32 @@ final class LmdbNativeObjectKindSummary {
 				if (view == null) {
 					return null;
 				}
-				var selection = proof == null
-						? new LmdbNativePredicateProof.Selection(filter.termKindFilter.acceptedKinds, null, 0)
-						: LmdbNativePredicateProof.classify(proof, view, row, filter.filter, pattern.o.slot);
-				if (selection == null) {
-					return null;
+				LmdbNativePredicateProof.Selection selection;
+				if (proof == null) {
+					selection = new LmdbNativePredicateProof.Selection(filter.termKindFilter.acceptedKinds, null, 0);
+				} else if (proof.constant() != null) {
+					var bounds = proof.compatibleBounds(view);
+					if (bounds == null) {
+						return null;
+					}
+					selection = proof.classifyCalendar(bounds, row);
+					if (selection == null) {
+						// Price from the logical snapshot. Opening the overlay cursor belongs to execution.
+						long keys = view.objectKindCount(1 << ValueIds.TERM_KIND_LITERAL, true);
+						return keys > 0 && view.supportsKeyEnumeration() && view.keysImplyNonEmptyRuns()
+								? new Reduction(null, pattern.p.constant, keys, proof)
+								: null;
+					}
+				} else {
+					selection = LmdbNativePredicateProof.classify(proof, view, row, filter.filter, pattern.o.slot);
+					if (selection == null) {
+						return null;
+					}
 				}
 				long statements = weighted ? selection.count(view, false, false) : 0;
 				long objects = distinct ? selection.count(view, true, false) : 0;
 				if (statements < 0 || objects < 0) {
 					return null;
-				}
-				var result = new QueryBindingSet(aggregates.length);
-				for (var aggregate : aggregates) {
-					result.addBinding(aggregate.name,
-							AggContext.integerLiteral(aggregate.distinct ? objects : statements));
 				}
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
 						selection.hasExceptions() ? "objectExceptionSummariesActual"
@@ -85,8 +149,16 @@ final class LmdbNativeObjectKindSummary {
 										? "objectKindSummariesActual"
 										: "objectDatatypeSummariesActual",
 						1);
-				return List.of(result);
+				return new Reduction(result(aggregates, statements, objects), 0, 0, null);
 			}
 		}
+	}
+
+	private static List<BindingSet> result(AggregateSpec[] aggregates, long statements, long objects) {
+		var result = new QueryBindingSet(aggregates.length);
+		for (var aggregate : aggregates) {
+			result.addBinding(aggregate.name, AggContext.integerLiteral(aggregate.distinct ? objects : statements));
+		}
+		return List.of(result);
 	}
 }

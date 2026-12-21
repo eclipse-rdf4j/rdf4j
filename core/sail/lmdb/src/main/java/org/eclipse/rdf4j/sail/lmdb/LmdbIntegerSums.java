@@ -606,15 +606,29 @@ final class LmdbIntegerSums {
 		} else {
 			return null;
 		}
-		// Zero variance proves one offset. Even the two 128-bit moments together need
-		// a wider product at query time, so never multiply them in a primitive long.
-		var sum = signed128(row, base + ZONES);
-		var squares = signed128(row, base + ZONES + 2);
-		var n = BigInteger.valueOf(population);
-		if (!sum.multiply(sum).equals(squares.multiply(n))) {
-			return null;
+		// Uniformity requires both moments to match one integral packed offset. Search the
+		// bounded domain instead of multiplying two 128-bit moments or rounding a mean.
+		int low = 8;
+		int high = 120;
+		while (low <= high) {
+			int zone = (low + high) >>> 1;
+			int order = compareMoment(row, base + ZONES, population, zone);
+			if (order < 0) {
+				high = zone - 1;
+			} else if (order > 0) {
+				low = zone + 1;
+			} else {
+				return compareMoment(row, base + ZONES + 2, population, zone * zone) == 0
+						? new CalendarBounds(type, zone, row[base + BOUNDS], row[base + BOUNDS + 1])
+						: null;
+			}
 		}
-		return new CalendarBounds(type, sum.divide(n).intValueExact(), row[base + BOUNDS], row[base + BOUNDS + 1]);
+		return null;
+	}
+
+	private static int compareMoment(long[] row, int index, long population, long factor) {
+		int high = Long.compare(row[index + 1], Math.multiplyHigh(population, factor));
+		return high != 0 ? high : Long.compareUnsigned(row[index], population * factor);
 	}
 
 	static CalendarTotals calendarTotals(long[] row, long population) {

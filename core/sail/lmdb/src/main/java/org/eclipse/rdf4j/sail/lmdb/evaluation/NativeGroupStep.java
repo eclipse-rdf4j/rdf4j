@@ -1640,8 +1640,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			var summary = grouped
 					? LmdbNativeLexicalPageBounds.languageGroups(arg, groupSlots[0], slotNames[groupSlots[0]],
 							aggregates, row)
-					: numeric != null ? numeric.rows() : kinds;
-			if (summary != null) {
+					: numeric != null ? numeric.rows() : null;
+			if (summary != null || kinds != null) {
 				String tag = grouped ? "adjacencyLanguageGroups"
 						: kinds != null ? "adjacencyObjectKindSummary"
 								: numeric.decimal() ? "adjacencyDecimalSummary" : "adjacencyIntegerSummary";
@@ -1650,8 +1650,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 						row.runtimePlan.activate(tag, new SlotPlan[0]);
 					}
 					metrics.deferStrategy(explainTarget, tag);
-					return summary;
-				}, tag, LmdbNativeWork.ZERO));
+					return kinds == null ? summary : kinds.execute(row, aggregates);
+				}, tag, kinds == null ? LmdbNativeWork.ZERO : LmdbNativeWork.exact(kinds.keys())));
 				return;
 			}
 			var extensionTotal = !grouped && arg instanceof ExtensionPlan extension

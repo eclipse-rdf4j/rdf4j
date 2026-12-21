@@ -114,11 +114,18 @@ class LmdbNativeCalendarParityTest {
 				}
 				boolean uniform = stage != 1 && stage != 3;
 				for (String filter : List.of("?o <= " + upper, upper + " < ?o", "?o < " + lower, "?o >= " + lower,
-						"?o = " + upper,
+						"?o = " + upper, "?o != " + upper, lower + " < ?o",
 						"?o < '2023-12-31T23:59:59.9995+05:30'" + type, "?o > '2024-01-01T00:00:00Z'" + type)) {
 					String query = count.formatted(filter);
 					assertThat(result(actual, query)).as("%s at %d", filter, stage).isEqualTo(result(generic, query));
 					String plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+					if (uniform && (filter.startsWith("?o =") || filter.startsWith("?o !=") || filter.startsWith(lower)
+							|| filter.contains(".9995"))) {
+						assertThat(plan).as("%s at %d", filter, stage)
+								.contains("calendarFusedRootsActual=" + (stage == 5 ? 3 : 2));
+					} else if (!uniform || filter.contains("00Z")) {
+						assertThat(plan).as("%s at %d", filter, stage).doesNotContain("calendarFusedRootsActual=");
+					}
 					if (uniform && (filter.startsWith(upper) || filter.startsWith("?o <=")
 							|| stage < 5 && filter.endsWith(lower))) {
 						assertThat(plan).as("%s at %d", filter, stage).contains("calendarRangeProofsActual=1");
