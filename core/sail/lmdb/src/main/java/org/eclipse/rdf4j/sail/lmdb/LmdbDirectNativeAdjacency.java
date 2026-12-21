@@ -1461,6 +1461,11 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		}
 
 		@Override
+		public int consumedShardCount() {
+			return delegate.consumedShardCount();
+		}
+
+		@Override
 		public int tryAdvanceIntegerShard(LongBinaryOperator classify) {
 			if (overlay != null || format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION
 					|| !format.inlinesLiterals() || !format.usesOrderedNumericIds()) {

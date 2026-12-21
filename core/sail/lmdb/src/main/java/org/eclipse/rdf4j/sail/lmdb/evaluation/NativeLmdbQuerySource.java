@@ -1876,6 +1876,12 @@ public interface NativeLmdbQuerySource {
 				return 0;
 			}
 
+			/** Physical shards covered by a successful integer classification, including a partial shard. */
+			@InternalUseOnly
+			default int consumedShardCount() {
+				return 1;
+			}
+
 			int rowCount();
 
 			int fiberCount();

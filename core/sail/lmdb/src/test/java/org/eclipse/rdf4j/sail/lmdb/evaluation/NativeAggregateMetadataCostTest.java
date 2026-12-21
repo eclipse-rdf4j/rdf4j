@@ -661,6 +661,9 @@ class NativeAggregateMetadataCostTest {
 				var result = explain(query, route);
 				assertEquals(route, metric(result, LmdbNativeExplain.EXECUTION_PATH), result::toString);
 				assertEquals(1L, longMetric(result, "nativeAdjacencyShardsRejectedActual"), result::toString);
+				if (route.equals(serial) && accepted == 2) {
+					assertEquals(2L, longMetric(result, "nativeIntegerRangeDecisionsActual"), result::toString);
+				}
 				assertEquals((long) accepted, longMetric(result, "nativeAdjacencyShardsReducedActual"),
 						result::toString);
 				assertEquals(4L * mixed + (exception ? 1 : 0),

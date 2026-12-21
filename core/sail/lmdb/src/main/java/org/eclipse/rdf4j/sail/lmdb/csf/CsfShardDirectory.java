@@ -28,7 +28,8 @@ final class CsfShardDirectory {
 	final CsfShardDirectory right;
 	// An AVL tree with an int-sized node count has height below 46. Keep the subtree filter
 	// in the same four bytes as the old height field, including on nodes without routes.
-	private final short height;
+	private final byte height;
+	private final boolean integerRows;
 	final short domainHints;
 	final int partition;
 	final CsfShard shard;
@@ -45,7 +46,9 @@ final class CsfShardDirectory {
 		left = right = null;
 		shard = null;
 		route = null;
-		height = domainHints = 0;
+		height = 0;
+		domainHints = 0;
+		integerRows = true;
 		size = partition = pages = 0;
 		rows = quads = nativeBytes = usedBytes = 0;
 	}
@@ -57,7 +60,8 @@ final class CsfShardDirectory {
 		this.right = right;
 		this.shard = shard;
 		this.partition = partition;
-		height = (short) (1 + Math.max(left.height, right.height));
+		height = (byte) (1 + Math.max(left.height, right.height));
+		integerRows = left.integerRows && right.integerRows && shard.integerRunEnd(0) == shard.pageCount();
 		domainHints = (short) (left.domainHints | right.domainHints
 				| (route == null ? 0 : CsfDomainInterner.hint(route.domain)));
 		size = Math.addExact(left.size + 1, right.size);
@@ -126,6 +130,26 @@ final class CsfShardDirectory {
 		}
 		return index < left.size ? with(left.withRoute(index, replacement), right)
 				: with(left, right.withRoute(index - left.size - 1, replacement));
+	}
+
+	// Only subtrees beginning at the next shard and wholly inside the cursor's partition and
+	// page window may contribute their totals. A mixed or clipped parent can still have an eligible left child.
+	CsfShardDirectory integerPrefix(int index, int availableShards, long availablePages) {
+		CsfShardDirectory node = this;
+		while (node.size > 1) {
+			if (index == 0 && node.size <= availableShards && node.pages <= availablePages && node.integerRows) {
+				return node;
+			}
+			if (index < node.left.size) {
+				node = node.left;
+			} else if (index > node.left.size) {
+				index -= node.left.size + 1;
+				node = node.right;
+			} else {
+				break;
+			}
+		}
+		return EMPTY;
 	}
 
 	CsfShardDirectory at(int index) {

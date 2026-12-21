@@ -6067,6 +6067,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private int payloadOpens;
 		private boolean shardReady;
 		private long consumedQuads;
+		private int consumedShards;
+		private CsfShard declinedIntegerShard;
 
 		private PageCursor(ImmutablePagedQuadCsfIndex owner, int partition, long fromPage, long toPage) {
 			this.owner = owner;
@@ -6106,6 +6108,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			current = shard;
 			page = 0;
 			consumedQuads = shard.quadCount();
+			consumedShards = 1;
 			shardIndex++;
 			pagesRemaining -= shard.pageCount();
 			ready = false;
@@ -6131,6 +6134,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return true;
 		}
 
+		/** Number of physical shards covered by the last successful range classification. */
+		@InternalUseOnly
+		public int consumedShardCount() {
+			ensureOwnerOpen();
+			if (!shardReady) {
+				throw new IllegalStateException("no shard reduction");
+			}
+			return consumedShards;
+		}
+
 		/** Classify a complete run of certified integer groups. A zero decision consumes nothing. */
 		@InternalUseOnly
 		public int tryAdvanceIntegerShard(LongBinaryOperator classify) {
@@ -6138,6 +6151,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (pagesRemaining == 0 || shardIndex >= shardEnd) {
 				return 0;
 			}
+			// Once inside a fully certified shard, a declined run has no more group starts.
+			// Retrying the first page with a different classifier remains valid.
+			if (localPage > 0 && current != null && current == declinedIntegerShard
+					&& localPage < current.pageCount()) {
+				return 0;
+			}
+			return classifyIntegerRun(classify);
+		}
+
+		private int classifyIntegerRun(LongBinaryOperator classify) {
 			CsfShard shard = localPage == 0 || current != null && localPage == current.pageCount()
 					? completeShard()
 					: current != null ? current : owner.shardAt(shardIndex);
@@ -6149,8 +6172,30 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (count == 0 || count > pagesRemaining) {
 				return 0;
 			}
+			if (count == shard.pageCount() && shardEnd - shardIndex > 1) {
+				var node = owner.directory.integerPrefix(shardIndex, shardEnd - shardIndex, pagesRemaining);
+				while (node.size > 1) {
+					long high = owner.shardAt(shardIndex + node.size - 1).lastRow();
+					long verdict = classify.applyAsLong(shard.firstRow(), high);
+					if (verdict != 0) {
+						current = shard;
+						page = 0;
+						consumedQuads = node.quads;
+						consumedShards = node.size;
+						shardIndex += node.size;
+						pagesRemaining -= node.pages;
+						ready = false;
+						shardReady = true;
+						return verdict < 0 ? -node.pages : node.pages;
+					}
+					node = node.left;
+				}
+			}
 			long decision = classify.applyAsLong(shard.pageFirstRow(localPage), shard.pageLastRow(end - 1));
 			if (decision == 0) {
+				if (count == shard.pageCount()) {
+					declinedIntegerShard = shard;
+				}
 				return 0;
 			}
 			if (count == shard.pageCount()) {
@@ -6160,6 +6205,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				page = localPage;
 				long limit = end == shard.pageCount() ? shard.quadCount() : shard.pageFirstQuadOrdinal(end);
 				consumedQuads = limit - shard.pageFirstQuadOrdinal(page);
+				consumedShards = 1;
 				localPage = end;
 				pagesRemaining -= count;
 				ready = false;
@@ -6300,7 +6346,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		public boolean hasCommonContext() {
 			if (shardReady) {
 				ensureOwnerOpen();
-				return current.hasCommonContext();
+				return consumedShards == 1 && current.hasCommonContext();
 			}
 			ensurePageReady();
 			return headerFlag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT);
@@ -6310,7 +6356,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		public long commonContext() {
 			if (shardReady) {
 				ensureOwnerOpen();
-				if (!current.hasCommonContext()) {
+				if (consumedShards != 1 || !current.hasCommonContext()) {
 					throw new IllegalStateException("shard does not have a common context");
 				}
 				return current.commonContext();

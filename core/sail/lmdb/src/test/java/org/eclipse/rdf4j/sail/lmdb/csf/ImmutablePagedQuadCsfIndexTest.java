@@ -35,6 +35,45 @@ class ImmutablePagedQuadCsfIndexTest {
 	private static final String SHARD_TARGET_PAGES_PROPERTY = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages";
 
 	@Test
+	@SetSystemProperty(key = SHARD_TARGET_PAGES_PROPERTY, value = "1")
+	void directoryProofTracksSubtypeReplacementAndPinnedReaders() {
+		var budget = new TrackingBudget();
+		long value = ValueIds.ORDERED_BIAS + 3073;
+		long original = ValueIds.createId(ValueIds.T_ORD_INTEGER, value);
+		long alternate = ValueIds.createId(ValueIds.T_ORD_LONG, value);
+		var swap = new Updates(new int[2], new long[] { original, alternate }, new boolean[] { true, false },
+				new long[][] { {}, { 258, 386 } }, new long[][] { {}, { 0, 0 } });
+		var restore = new Updates(new int[2], new long[] { original, alternate }, new boolean[] { false, true },
+				new long[][] { { 258 }, {} }, new long[][] { { 0 }, {} });
+		try (var source = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+			for (int i = 0; i < 7168; i++) {
+				builder.beginRow(0, 0, ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + i));
+				builder.pair(258, 0);
+				builder.endRow();
+			}
+		}), budget);
+				var mixed = source.rewrite(1, swap, budget).index();
+				var repaired = mixed.rewrite(1, restore, budget).index()) {
+			for (var index : List.of(source, repaired)) {
+				var pages = index.keyDomain(0, 0).pageCursor();
+				assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(7);
+				assertThat(pages.quads()).isEqualTo(7168);
+				assertThat(pages.advance()).isFalse();
+			}
+			var pages = mixed.keyDomain(0, 0).pageCursor();
+			assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(3);
+			assertThat(pages.quads()).isEqualTo(3072);
+			assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isZero();
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.quads()).isEqualTo(1025);
+			assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(3);
+			assertThat(pages.quads()).isEqualTo(3072);
+			assertThat(pages.advance()).isFalse();
+		}
+		assertThat(budget.liveBytes.get()).isZero();
+	}
+
+	@Test
 	void shardKeepsSuccessiveRootAndDegreeVectorsTogetherAcrossPayloads() {
 		List<Row> rows = new ArrayList<>();
 		for (int i = 0; i < 4096; i++) {

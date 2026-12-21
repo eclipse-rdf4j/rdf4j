@@ -18,7 +18,9 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import java.io.IOException;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.junit.jupiter.api.Test;
@@ -51,6 +53,78 @@ class CsfRangeCursorTest {
 				assertThat(uniform.quadsBeforeKey(row)).isEqualTo(2L * row);
 			}
 			assertThat(CompactCsfPageReader.DECODES.sum() - before).as("uniform rank payload reads").isZero();
+		}
+	}
+
+	@Test
+	void integerReductionConsumesCompleteDirectorySubtrees() {
+		var fragments = new ArrayList<Consumer<ImmutablePagedQuadCsfIndex.Builder>>();
+		for (int i = 0; i < 7; i++) {
+			int row = i;
+			fragments.add(builder -> {
+				builder.beginRow(0, 0, ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + row));
+				for (int j = 0; j <= row; j++) {
+					builder.pair(258 + j, row);
+				}
+				builder.endRow();
+			});
+		}
+		try (var index = CsfFragmentTestSupport.buildFragments(1, fragments, (nativeBytes, javaBytes) -> () -> {
+		})) {
+			assertThat(index.shardCount()).isEqualTo(7);
+			var domain = index.keyDomain(0, 0);
+			var cursor = domain.pageCursor();
+			assertThat(cursor.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(7);
+			assertThat(cursor.quads()).isEqualTo(28);
+			assertThat(ValueIds.orderedIntegerValue(cursor.firstRoot())).isZero();
+			assertThat(cursor.hasCommonContext()).isFalse();
+			assertThatThrownBy(cursor::commonContext).isInstanceOf(IllegalStateException.class);
+			assertThat(cursor.advance()).isFalse();
+			var split = domain.pageCursor();
+			assertThat(split.tryAdvanceIntegerShard((min, max) -> ValueIds.orderedIntegerValue(max) < 3 ? -1 : 0))
+					.isEqualTo(-3);
+			assertThat(split.quads()).isEqualTo(6);
+			assertThat(split.advance()).isTrue();
+			assertThat(split.quads()).isEqualTo(4);
+			assertThat(split.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(3);
+			assertThat(split.quads()).isEqualTo(18);
+			assertThat(ValueIds.orderedIntegerValue(split.firstRoot())).isEqualTo(4);
+			assertThat(split.payloadOpens()).isZero();
+			assertThat(split.advance()).isFalse();
+			var clipped = domain.pageCursor(0, 3);
+			assertThat(clipped.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(3);
+			assertThat(clipped.quads()).isEqualTo(6);
+			assertThat(clipped.advance()).isFalse();
+		}
+	}
+
+	@Test
+	void integerDirectoryStopsAtPartitionEvenWhenBothAreCertified() {
+		var fragments = new ArrayList<Consumer<ImmutablePagedQuadCsfIndex.Builder>>();
+		for (int i = 0; i < 7; i++) {
+			int row = i;
+			fragments.add(builder -> {
+				builder.beginRow(row < 5 ? 0 : 1, 0,
+						ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + row));
+				builder.pair(258, 0);
+				builder.endRow();
+			});
+		}
+		try (var index = CsfFragmentTestSupport.buildFragments(2, fragments, (nativeBytes, javaBytes) -> () -> {
+		})) {
+			for (int predicate = 0; predicate < 2; predicate++) {
+				var cursor = index.keyDomain(predicate, 0).pageCursor();
+				long expected = predicate == 0 ? 5 : 2;
+				long total = 0;
+				while (total < expected) {
+					int consumed = cursor.tryAdvanceIntegerShard((min, max) -> 1);
+					assertThat(consumed).isPositive();
+					assertThat(cursor.consumedShardCount()).isEqualTo(consumed);
+					total += cursor.quads();
+				}
+				assertThat(total).isEqualTo(expected);
+				assertThat(cursor.advance()).isFalse();
+			}
 		}
 	}
 
