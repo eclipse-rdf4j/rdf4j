@@ -374,7 +374,7 @@ final class LmdbNativeIntegerSummary {
 						}
 					}
 				}
-				return probePlan(input, row, pattern, view, keys, count);
+				return probePlan(input, row, pattern, view, keys, count, incumbent);
 			}
 		}
 	}
@@ -399,7 +399,11 @@ final class LmdbNativeIntegerSummary {
 				rows = Math.addExact(rows, part.quads());
 				if (rows >= incumbent) {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerJoinDriverRejectedActual", 1);
-					return -1;
+					// A single matching RDF term can constrain the existing lookup without
+					// displacing the smaller driver. Never infer identity from numeric equality.
+					if (ranges.size() != 1 || part.roots() != 1) {
+						return -1;
+					}
 				}
 			}
 			long start = 0;
@@ -421,7 +425,7 @@ final class LmdbNativeIntegerSummary {
 	}
 
 	private static SlotPlan probePlan(SlotPlan input, RowState row, PatternPlan pattern, NativeAdjacency view,
-			long[] keys, int count) {
+			long[] keys, int count, long incumbent) {
 		if (count == 0) {
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateInputsRejectedActual", 1);
 			return EmptyPlan.INSTANCE;
@@ -440,6 +444,12 @@ final class LmdbNativeIntegerSummary {
 			alternatives[i] = new PatternPlan(pattern.s, pattern.p, Term.constantSlot(pattern.o.slot, keys[i]),
 					pattern.c, pattern.contexts, false, null, index, null, degree, pattern.accessProfile,
 					new PatternPlan.Population(pattern.population.predicateRows(), -1, degree));
+		}
+		if (input instanceof MultiJoinPlan join && incumbent >= 0 && count == 1 && rows >= incumbent) {
+			var children = join.children.clone();
+			children[Arrays.asList(children).indexOf(pattern)] = alternatives[0];
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerJoinBoundObjectActual", 1);
+			return new MultiJoinPlan(children, new MaskedFilter[0]);
 		}
 		var probes = new MultiValuePatternPlan(row.source, pattern.o.slot, Arrays.copyOf(keys, count),
 				alternatives, pattern);

@@ -188,7 +188,8 @@ class LmdbNativePredicateProofTest {
 			String hot = query.replace("1, 1.0, 2", "0, 0.0");
 			check(actual.prepareTupleQuery(hot), expected, hot, 1021, null);
 			assertThat(actual.prepareTupleQuery(hot).explain(Explanation.Level.Telemetry).toString())
-					.contains("integerJoinDriverRejectedActual=1")
+					.contains("integerJoinDriverRejectedActual=1", "integerJoinBoundObjectActual=1")
+					.doesNotContain("nativeIrValueFilterEvaluationsActual=")
 					.doesNotContain("integerJoinProbeRowsActual=", "integerProbeKeysActual=");
 			String distinct = query.replace("SELECT", "SELECT DISTINCT");
 			check(actual.prepareTupleQuery(distinct), expected, distinct, 3, "integerJoinProbeRowsActual=3");
@@ -209,6 +210,44 @@ class LmdbNativePredicateProofTest {
 				AdjacencyEngagementTestAccess.foldHead(store);
 				check(prepared, expected, query, 7, "integerJoinProbeRowsActual=4");
 				assertThat(rows(old)).containsExactlyInAnyOrderElementsOf(before);
+				pinned.rollback();
+			}
+			// A fixed endpoint still emits every context and agrees with a previously bound slot.
+			var zero = vf.createIRI("urn:s:0");
+			for (var con : new SailRepositoryConnection[] { actual, expected }) {
+				con.begin();
+				con.remove(one, score, vf.createLiteral("01", XSD.INT));
+				con.add(zero, score, vf.createLiteral(0), g);
+				con.add(zero, tag, vf.createLiteral(0));
+				con.add(one, tag, vf.createLiteral(0));
+				con.commit();
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			check(actual.prepareTupleQuery(hot), expected, hot, 1024, "integerJoinBoundObjectActual=1");
+			String shared = hot.replace(" ?t", " ?o").replace("SELECT ?s ?o ?o", "SELECT ?s ?o");
+			check(actual.prepareTupleQuery(shared), expected, shared, 2, null);
+			String multiple = hot.replace("0, 0.0", "0, 1");
+			check(actual.prepareTupleQuery(multiple), expected, multiple, 1030, null);
+			assertThat(actual.prepareTupleQuery(multiple).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("integerJoinBoundObjectActual=");
+			try (var pinned = repo.getConnection()) {
+				pinned.begin(IsolationLevels.SNAPSHOT);
+				var old = pinned.prepareTupleQuery(hot);
+				var before = rows(old);
+				for (var con : new SailRepositoryConnection[] { actual, expected }) {
+					con.add(one, score, vf.createLiteral("00", XSD.INT));
+				}
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				for (int stage = 0; stage < 2; stage++) {
+					if (stage == 1) {
+						AdjacencyEngagementTestAccess.foldHead(store);
+					}
+					check(actual.prepareTupleQuery(hot), expected, hot, 1027, null);
+					assertThat(actual.prepareTupleQuery(hot).explain(Explanation.Level.Telemetry).toString())
+							.doesNotContain("integerJoinBoundObjectActual=");
+					assertThat(rows(old)).containsExactlyInAnyOrderElementsOf(before);
+				}
 				pinned.rollback();
 			}
 		} finally {
