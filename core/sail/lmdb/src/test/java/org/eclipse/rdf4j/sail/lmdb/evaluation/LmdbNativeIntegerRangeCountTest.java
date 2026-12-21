@@ -21,6 +21,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -175,6 +176,86 @@ class LmdbNativeIntegerRangeCountTest {
 			actual.remove(s, p, vf.createLiteral(16777217), g);
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 			check(actual, template.formatted("?o IN (16777216, " + rounded + ")"), 2, true);
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
+	void correctsRanksForMixedInlineAndDictionaryNumbers(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:price");
+			var s = vf.createIRI("urn:s");
+			var g = vf.createIRI("urn:g");
+			var price = vf.createLiteral(new BigDecimal("7.00"));
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				for (int i = -1024; i < 1024; i++) {
+					con.add(s, p, vf.createLiteral(i));
+				}
+				con.add(s, p, price);
+				con.add(s, p, price, g);
+				con.add(s, p, vf.createLiteral(-1.5f));
+				con.add(s, p, vf.createLiteral(7.0d));
+				con.add(s, p, vf.createLiteral("007", XSD.INT));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			for (int step = 0; step < 4; step++) {
+				if (step == 1) {
+					for (var con : connections) {
+						con.begin();
+						con.remove(s, p, price, g);
+						con.remove(s, p, vf.createLiteral(-1.5f));
+						con.add(s, p, vf.createLiteral(9.5f));
+						con.commit();
+					}
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				} else if (step == 2) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				} else if (step == 3) {
+					for (var con : connections) {
+						con.begin();
+						for (int i = 0; i < 6; i++) {
+							con.add(s, p, vf.createLiteral(i + 0.25f));
+						}
+						con.commit();
+					}
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				}
+				String select = "SELECT ?s ?o WHERE { ?s <urn:price> ?o FILTER (?o IN (7,7.0,-1.5,9.5)) }";
+				try (var got = actual.prepareTupleQuery(select).evaluate();
+						var oracle = expected.prepareTupleQuery(select).evaluate()) {
+					assertThat(got.stream().toList()).containsExactlyInAnyOrderElementsOf(oracle.stream().toList());
+				}
+				for (String condition : new String[] { "?o >= 7", "?o < -1", "?o = 7", "?o != 7",
+						"?o IN (7,7.0,-1.5,9.5)" }) {
+					String query = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <urn:price> ?o FILTER ("
+							+ condition + ") }";
+					try (var got = actual.prepareTupleQuery(query).evaluate();
+							var oracle = expected.prepareTupleQuery(query).evaluate()) {
+						assertThat(got.next()).as("%s at %d", condition, step).isEqualTo(oracle.next());
+						assertThat(got.hasNext()).isFalse();
+					}
+					String plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+					if (step == 3) {
+						assertThat(plan).doesNotContain("objectRangeCountsActual=");
+					} else {
+						assertThat(plan).as("%s at %d", condition, step)
+								.contains("objectRangeCountsActual=", "rangeResidualObjectsActual=4");
+					}
+				}
+			}
 		} finally {
 			repo.shutDown();
 			generic.shutDown();

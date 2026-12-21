@@ -1675,6 +1675,13 @@ public interface NativeLmdbQuerySource {
 		record LiteralExceptions(long[] pairs, LiteralHistogram remaining, boolean orderedIntegerRemainder) {
 		}
 
+		/** Alternating IDs and visible weights outside the ordered integer domain, or null if incomplete. */
+		@InternalUseOnly
+		default long[] integerExceptions() {
+			var sparse = literalExceptions();
+			return sparse != null && sparse.orderedIntegerRemainder() ? sparse.pairs() : null;
+		}
+
 		/** Null unless every dictionary-backed literal and its weight are known for this snapshot. */
 		@InternalUseOnly
 		default LiteralExceptions literalExceptions() {

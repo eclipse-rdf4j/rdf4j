@@ -84,6 +84,29 @@ class LmdbIntegerSumsTest {
 	}
 
 	@Test
+	void numericOverflowPreservesIndependentDictionaryProof() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		var row = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.accumulate(row, 0, ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 5), 10, 1);
+		for (int i = 1; i <= 8; i++) {
+			LmdbIntegerSums.accumulate(row, 0, ValueIds.createId(ValueIds.T_LITERAL, i), i, 1);
+			LmdbIntegerSums.accumulate(row, 0, Values.packCompactExact(i, 2, true), i, 1);
+		}
+		var merged = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.mergeRow(merged, 0, LmdbIntegerSums.compact(row), 0);
+		assertThat(merged).containsExactly(row);
+		assertThat(LmdbIntegerSums.integerExceptions(merged.clone(), format)).hasSize(32);
+		var unordered = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setOrderedNumericIds(false));
+		assertThat(LmdbIntegerSums.integerExceptions(merged.clone(), unordered)).isNull();
+		LmdbIntegerSums.accumulate(row, 0, Values.packCompactExact(9, 2, true), 9, 1);
+		Arrays.fill(merged, 0);
+		LmdbIntegerSums.mergeRow(merged, 0, LmdbIntegerSums.compact(row), 0);
+		assertThat(merged).containsExactly(row);
+		assertThat(LmdbIntegerSums.integerExceptions(merged.clone(), format)).isNull();
+		assertThat(LmdbIntegerSums.isolateReferences(merged, format).pairs()).hasSize(16);
+	}
+
+	@Test
 	void referenceSetOverflowDiscardsPairsButNotSingletonRecovery() {
 		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
 		var row = new long[LmdbIntegerSums.WORDS];

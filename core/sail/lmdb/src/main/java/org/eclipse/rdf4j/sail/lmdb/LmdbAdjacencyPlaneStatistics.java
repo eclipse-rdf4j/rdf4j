@@ -219,6 +219,14 @@ final class LmdbAdjacencyPlaneStatistics {
 		return baseIntegers != null;
 	}
 
+	long[] integerExceptions(long predicate, LmdbStoreFormat format) {
+		if (baseIntegers == null) {
+			return null;
+		}
+		long[] total = new long[LmdbIntegerSums.WORDS];
+		return collectIntegers(predicate, total) ? LmdbIntegerSums.integerExceptions(total, format) : null;
+	}
+
 	LiteralExceptions literalExceptions(long predicate, LmdbStoreFormat format) {
 		if (baseIntegers == null) {
 			return null;

@@ -157,8 +157,7 @@ final class LmdbNativeIntegerSummary {
 		if (view.integerSum(false) != null) {
 			return NO_EXCEPTIONS;
 		}
-		var sparse = view.literalExceptions();
-		return sparse != null && sparse.orderedIntegerRemainder() ? sparse.pairs() : null;
+		return view.integerExceptions();
 	}
 
 	/** Expand only the visible RDF terms. A numeric match may span several integer subtypes and lexical forms. */

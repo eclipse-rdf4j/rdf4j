@@ -44,7 +44,8 @@ final class LmdbIntegerSums {
 	private static final long DATE_MASK = 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATE);
 	private static final long CALENDAR_MASK = DATE_MASK | 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATETIME)
 			| 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATETIMESTAMP);
-	static final int WORDS = CALENDARS + CALENDAR_WORDS;
+	private static final int NUMERICS = CALENDARS + CALENDAR_WORDS;
+	static final int WORDS = NUMERICS + 1 + 2 * MAX_REFERENCES;
 	private final Base base;
 	private final long[] partial = new long[WORDS];
 	private int current = -1;
@@ -98,6 +99,10 @@ final class LmdbIntegerSums {
 		int type = ValueIds.getIdType(id);
 		if (ValueIds.isDouble(id) || type != ValueIds.T_ORD_INTEGER && type != ValueIds.T_ORD_LONG
 				&& !(type == ValueIds.T_ORD_INT && value == (int) value)) {
+			// Keep the two limits independent so dense numeric data cannot evict dictionary proofs.
+			if (type == ValueIds.T_DECIMAL || type == ValueIds.T_FLOAT || type == ValueIds.T_DOUBLE) {
+				addReference(target, start + NUMERICS, id, weight);
+			}
 			if (type == ValueIds.T_DECIMAL && !ValueIds.isDouble(id)) {
 				long payload = ValueIds.getValue(id);
 				int scale = (int) payload & 255;
@@ -244,7 +249,7 @@ final class LmdbIntegerSums {
 	private static long tagMask(long[] row) {
 		long mask = 0;
 		if (row != null) {
-			if (row[REFERENCES] != 0) {
+			if (row[REFERENCES] != 0 || row[NUMERICS] != 0) {
 				mask = 1L;
 			}
 			// A replacement can change only the decimal subtotal while both datatype counts cancel.
@@ -262,7 +267,7 @@ final class LmdbIntegerSums {
 			// A same-type replacement can leave only field deltas. In that case carry a zero
 			// date pair through the delta stream. Repacking the visible row removes empty pairs.
 			if ((mask & CALENDAR_MASK) == 0) {
-				for (int i = CALENDARS; i < WORDS; i++) {
+				for (int i = CALENDARS; i < NUMERICS; i++) {
 					if (row[i] != 0) {
 						mask |= DATE_MASK;
 						break;
@@ -276,11 +281,16 @@ final class LmdbIntegerSums {
 	private static int rowLength(long[] row, long mask) {
 		return TAGS + 1 + 2 * Long.bitCount(mask) + ((mask & DECIMAL_MASK) == 0 ? 0 : DECIMAL_WORDS)
 				+ ((mask & CALENDAR_MASK) == 0 ? 0 : CALENDAR_WORDS)
-				+ ((mask & 1L) == 0 ? 0 : referenceWords(row[REFERENCES]));
+				+ ((mask & 1L) == 0 ? 0 : exceptionWords(sizes(row)));
 	}
 
-	private static int referenceWords(long size) {
-		return 1 + 2 * Math.max(0, (int) size);
+	// Each half is a signed size. Negative means that the respective list overflowed.
+	private static long sizes(long[] row) {
+		return Integer.toUnsignedLong((int) row[REFERENCES]) | row[NUMERICS] << 32;
+	}
+
+	private static int exceptionWords(long sizes) {
+		return 1 + 2 * Math.max(0, (int) sizes) + 2 * Math.max(0, (int) (sizes >> 32));
 	}
 
 	private static void writeRow(long[] data, int index, long[] row, long mask) {
@@ -290,9 +300,13 @@ final class LmdbIntegerSums {
 		index += TAGS;
 		data[index++] = mask;
 		if ((mask & 1L) != 0) {
-			int length = referenceWords(row[REFERENCES]);
-			System.arraycopy(row, REFERENCES, data, index, length);
-			index += length;
+			data[index++] = sizes(row);
+			int references = 2 * Math.max(0, (int) row[REFERENCES]);
+			System.arraycopy(row, REFERENCES + 1, data, index, references);
+			index += references;
+			int numbers = 2 * Math.max(0, (int) row[NUMERICS]);
+			System.arraycopy(row, NUMERICS + 1, data, index, numbers);
+			index += numbers;
 		}
 		for (long bits = mask; bits != 0; bits &= bits - 1) {
 			int source = TAGS + 2 * Long.numberOfTrailingZeros(bits);
@@ -308,19 +322,25 @@ final class LmdbIntegerSums {
 		}
 	}
 
+	private static int mergeExceptions(long[] target, int offset, long[] data, int index, int count) {
+		if (count < 0) {
+			discardReferences(target, offset);
+		}
+		for (int i = 0; i < count; i++) {
+			addReference(target, offset, data[index], data[index + 1]);
+			index += 2;
+		}
+		return index;
+	}
+
 	static void mergeRow(long[] target, int start, long[] data, int index) {
 		mergeWords(target, start, data, index, 4, TAGS);
 		index += TAGS;
 		long mask = data[index++];
 		if ((mask & 1L) != 0) {
-			int count = (int) data[index++];
-			if (count < 0) {
-				discardReferences(target, start + REFERENCES);
-			}
-			for (int i = 0; i < count; i++) {
-				addReference(target, start + REFERENCES, data[index], data[index + 1]);
-				index += 2;
-			}
+			long sizes = data[index++];
+			index = mergeExceptions(target, start + REFERENCES, data, index, (int) sizes);
+			index = mergeExceptions(target, start + NUMERICS, data, index, (int) (sizes >> 32));
 		}
 		for (long bits = mask; bits != 0; bits &= bits - 1) {
 			int dst = start + TAGS + 2 * Long.numberOfTrailingZeros(bits);
@@ -395,7 +415,39 @@ final class LmdbIntegerSums {
 	}
 
 	private static int firstTag(long[] values) {
-		return TAGS + 1 + ((values[TAGS] & 1L) == 0 ? 0 : 2 + referenceWords(values[TAGS + 1]));
+		return TAGS + 1 + ((values[TAGS] & 1L) == 0 ? 0 : 2 + exceptionWords(values[TAGS + 1]));
+	}
+
+	/** Remove inline numeric exceptions from a private copy before proving the remainder. */
+	static long[] integerExceptions(long[] row, LmdbStoreFormat format) {
+		int count = (int) row[NUMERICS];
+		if (count <= 0) {
+			var references = isolateReferences(row, format);
+			return references != null && references.orderedIntegerRemainder() ? references.pairs() : null;
+		}
+		if (format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION
+				|| !format.inlinesLiterals() || !format.usesOrderedNumericIds() || row[ORDERED] <= 0) {
+			return null;
+		}
+		long[] numbers = Arrays.copyOfRange(row, NUMERICS + 1, NUMERICS + 1 + 2 * count);
+		for (int i = 0; i < numbers.length; i += 2) {
+			long weight = numbers[i + 1];
+			if (weight <= 0 || weight > row[4]) {
+				return null;
+			}
+			accumulate(row, 0, numbers[i], -weight, -1);
+		}
+		if (row[4] == 0 && row[5] == 0) {
+			return numbers;
+		}
+		var references = isolateReferences(row, format);
+		if (references == null || !references.orderedIntegerRemainder()) {
+			return null;
+		}
+		long[] pairs = references.pairs();
+		long[] all = Arrays.copyOf(numbers, numbers.length + pairs.length);
+		System.arraycopy(pairs, 0, all, numbers.length, pairs.length);
+		return all;
 	}
 
 	/** Consumes an invocation-local dense row. Never resolves a reference during a lagging fold. */
