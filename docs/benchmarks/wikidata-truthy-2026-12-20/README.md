@@ -1,6 +1,7 @@
 # SPARQLoscope on Wikidata Truthy with RDF4J LMDB
 
-See also the [later deployment and numeric range profile](range-results.md).
+See also the [numeric range profile](range-results.md) and the
+[21 December semantic summary results](semantic-results.md).
 
 On 20 December 2026 a 6.2.0-SNAPSHOT development build completed **105 of 105 queries**
 over 7,919,157,949 explicit statements. The geometric mean of the per-query times was

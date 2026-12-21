@@ -1,0 +1,90 @@
+# Truthy semantic summaries on 21 December 2026
+
+RDF4J 6.2.0-SNAPSHOT at `f3d3797f93210b9b6c06e2e02bc5270e160f8e39` completed
+**105 of 105 queries**. The sum of representative HTTP times fell 46.5% from
+[the previous deployment](range-results.md). All 418 responses matched the previous
+deployment's row counts and full TSV SHA-256 digests for the corresponding queries.
+
+| Statistic | RDF4J 3a1e34f7d5 | RDF4J f3d3797f93 | Fluree 5.0.1 |
+| --- | ---: | ---: | ---: |
+| Sum of representative times | 709.009 s | 379.123 s | 444.024 s |
+| Arithmetic mean | 6,752.469 ms | 3,610.698 ms | 4,228.800 ms |
+| Geometric mean, P2 and P10 | 121.434 ms | 43.961 ms | 148.128 ms |
+| Median | 105.171 ms | 35.332 ms | 373.857 ms |
+| P90 | 5,278.810 ms | 1,180.108 ms | 18,084.830 ms |
+| P95 | 93,806.821 ms | 6,717.273 ms | 23,975.667 ms |
+| P99 | 97,762.180 ms | 106,792.587 ms | 29,833.510 ms |
+| Maximum | 145,639.018 ms | 112,386.520 ms | 32,101.167 ms |
+
+This deployment had lower times on 79 queries than the previous RDF4J run and 69
+than [Fluree's published run](https://github.com/fluree/benchmark-db/blob/19fba6b57086ff7d1e33a320b0b29cd5eae78605/benchmarks/sparqloscope/reports/wikidata-truthy/REPORT.md).
+Fluree's host had 64 AMD cores and 512 GB RAM and its dataset contained 8,180,602,084
+triples. RDF4J used eight active processors on an M3 Max with 128 GiB unified memory
+and 7,919,157,949 statements. The 14.6% lower observed total than Fluree does not
+establish a controlled engine comparison or identical answer sets. Each deployment
+ran once, with different cache histories. Many commits separate the RDF4J builds.
+
+## Where the time went
+
+* STRBEFORE, STRAFTER and STRENDS used `adjacencyLexicalCharacter`. Their combined
+  representative time fell from 340.677 s to 7.396 ms. Even the first requests
+  took only 2.069, 4.813 and 21.121 ms respectively.
+* The three numeric range counts used `adjacencyIntegerSummary` and took 5.621 to
+  9.140 ms, down from 2.478 to 2.706 s. None of their nine timed requests incurred
+  a process page-in or disk read. The 95/5 threshold exceeds this dataset's maximum.
+  The English language count took 3.267 ms, down from 7,140.854 ms.
+* CONTAINS with `com`, fixed REGEX with `com` and REGEX with `c.m` consumed
+  310.174 s, or 81.8% of the new total. Timed requests selected `irAggregateParallel`
+  and still read about 112 GiB each. Their first requests took 97.953, 102.672 and
+  93.966 s. The two slowest queries had only two measured samples each. This
+  concentration explains why the 99th percentile remains high.
+* Numeric ABS rose from 21.570 s to 27.046 s. Its measured requests had zero
+  page-ins. The numeric greater-than expression took 12.800 s. Both merit
+  separate CPU investigation.
+
+## Evidence and reproduction
+
+Use the [original environment, input digest, loader, configuration and pinned queries](README.md).
+Use the [separate server build instructions](range-results.md) with
+`f3d3797f93210b9b6c06e2e02bc5270e160f8e39` in place of the earlier server revision.
+The tested Boot archive SHA-256 was
+`d3cfc7299eb31564574f403748b03b727ddf07b4639f013045bd3e8af5ce00fa`.
+All 3,466 embedded LMDB classes matched the verified workspace. The server ran
+Temurin 25.0.1+8 on macOS 26.7.2 with 16 GiB heap, 84 GiB direct limit, eight active
+processors, Janino enabled, kernel interpreter property false, SPOC and POSC,
+FULL coverage, PREFER mode and an 80 GiB adjacency cap. The machine had just
+completed an instrumented scan on a different APFS clone. No cache flush occurred.
+
+Use a fresh clone of the closed store and a free loopback port (63726 here).
+Check size and issue `SELECT * WHERE { ?a a ?type } LIMIT 10` and its telemetry
+explanation at startup, publication and lexical completion. From the first creation
+log at 13:02:50.538 CET, structural publication took 11m50.491s at revision zero.
+The ten-row probe used adjacency at publication. The adjacency account held
+82,071,446,168 bytes then. Two lexical workers completed by 24m39.787s with
+6,706,960 of 6,706,960 eligible pages installed and zero refusals. Wait for both
+milestones before using the [replay client](measure.py). Stop the private server
+and remove its disposable clone after recording results.
+
+* [Per-request timings and I/O](semantic-runs.tsv) cover 13:27:31 to 13:49:11 CET.
+  Run zero is the warmup. The elapsed 21m40s includes repeats and client work.
+  The process counters use the same units and sampling as the previous deployment.
+* [Per-query comparison](semantic-comparison.tsv) uses the upper middle timed
+  request, with three measured requests except two each for `regex-3-contains`
+  and `regex-3` under the existing 300 s budget. Percentiles use nearest rank.
+  Arithmetic and geometric means weight each query once. The previous and deployed
+  columns refer to 3a1e34f7d5 and f3d3797f93 respectively. Ratios above one favor
+  f3d3797f93. I/O columns use ordinary medians over timed requests.
+* [Dispatch records](semantic-dispatch.tsv) link the normalized SPARQL Java string
+  hash to each sequential POST through tuple completion. All 105 request hashes were
+  distinct. Decisions and roles appear in log order including compiler fallbacks.
+  The final column lists served, exact-empty and declined counts per explicit
+  dataset close. A dash means no explicit usage record. Dispatch decisions alone
+  do not prove that a specific inner instruction ran.
+
+A separate instrumented construction on the same data found 12,124 predicates and
+34,166 incoming shard entries. Of these, 9,445 predicates and 28,113 shards had
+a single known core datatype tag. Label rows occupied 678,932 pages. At least one
+matching value occurred on 481,540 pages for `com` and 528,680 for `c.m`.
+Even perfect page absence tests could therefore skip at most 29.1% and 22.1% of
+those pages respectively. These are CSF pages. The number of dictionary pages
+saved depends on the physical placement of surviving IDs.
