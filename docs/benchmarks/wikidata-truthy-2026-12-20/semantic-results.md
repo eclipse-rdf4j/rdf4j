@@ -246,3 +246,35 @@ each where controls scanned 128 lexical pages each. All six candidate
 automatic plans used membership. After the count checks, membership charges
 were 28,292 bytes on controls and 41,988 on candidates, which also retained
 the warmup feature. All four stores refunded their charges at shutdown.
+
+### Learned filters in ASK and joins on synthetic data
+
+Compared `11414f980c` with `2522fb7346` on JDK 25.0.1, five active processors,
+1–3 GiB heap, SPOC and POSC, native execution on, direct adjacency preferred
+with a 1 GiB allowance, two lexical workers and synchronous Janino threshold
+zero. Each of four JVMs in ABBA order built a fresh store. For i from 0 to
+131071, add a label to subject i modulo 32. Use English literals with the
+prefix "other" for the first 130944 labels and "com" for the final 128,
+followed by i. Give subjects 0 through 3 one gate triple each.
+
+Seed both needles with forced serial structural COUNT. Rotate the four
+automatic queries by one per pass. Include preparation and complete result
+consumption. Discard six warmups, then take the median of 18 passes per JVM.
+For each needle, run ASK over the label pattern with CONTAINS and SELECT
+?s over the same body joined to `?s <urn:gate> ?g`. All 384 executions agreed
+on ASK truth and SELECT cardinality (16 or zero). Both revisions charged
+27,520 bytes to lexical search and fully refunded store charges on shutdown.
+
+| Query and needle | AB, control → candidate (ms) | BA, control → candidate (ms) |
+| --- | ---: | ---: |
+| ASK com | 2.263 → 1.256 | 2.257 → 1.155 |
+| ASK zzz | 34.010 → 1.201 | 34.560 → 1.198 |
+| Join com | 9.405 → 3.247 | 9.214 → 3.054 |
+| Join zzz | 9.147 → 3.010 | 8.867 → 2.852 |
+
+Separate telemetry showed 128 mask pages for ASK and about 16.3K individual
+position checks per join, with zero ordinary row term-domain evaluations.
+Insertion order does not establish physical match order. The control ASK
+for "com" evaluated only about 4K roots. These are warm, fully covered
+synthetic queries. First-use cost, sparse coverage, disk pressure and the
+full Truthy HTTP workload remain separate questions.
