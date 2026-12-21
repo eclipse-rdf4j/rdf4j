@@ -109,3 +109,18 @@ lists, growth and old versions held by readers consume the balance. There
 is no separate lexical byte limit or fixed reservation. A larger repository
 limit can allow more lists to be built, while complete coverage and the
 per-list bound still govern whether an individual search can use them.
+
+### Monitoring lexical builds
+
+The lexical build coordinator logs INFO progress every 10 million
+successfully summarized literal rows by default. Set the JVM option
+`-Drdf4j.lmdb.adjacency.lexicalProgressValues=1000000` for one million,
+or set it to zero to keep just the final total. Workers report completed
+pages or batches, so crossing several thresholds can produce one message.
+
+`literalRows` counts physical literal roots on accepted pages. Multiple
+statements in one row count once. A literal in different predicates or
+continuation rows can count more than once. This measures work completed
+during the build. Check `installedEligible`, `refusals` and `discarded`
+in the final log to confirm publication and coverage. The older `keys`
+counter includes visits to other kinds of terms as well.

@@ -58,6 +58,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private long pages;
 	private long processed;
 	private long keys;
+	private final long progressInterval = Long.getLong("rdf4j.lmdb.adjacency.lexicalProgressValues", 10_000_000L);
+	private long literalRows;
 	private long eligible;
 	private long dictionary;
 	private long inline;
@@ -449,6 +451,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			synchronized (LmdbLexicalBuildCoordinator.this) {
 				processed++;
 				keys += row;
+				if (accepted && !iri) {
+					recordLiteralRows(row);
+				}
 				fragment.completed++;
 				fragment.roots += cursor.roots();
 				fragment.dictionary += accumulator.dictionaryReads() - beforeDictionary;
@@ -651,6 +656,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				long visited = 0;
 				long roots = 0;
 				long valid = 0;
+				long literals = 0;
 				var cursor = chunk.cursor;
 				while (!stop && cursor.advance()) {
 					long iris = cursor.kindQuads(true, ValueIds.TERM_KIND_IRI);
@@ -670,6 +676,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						break;
 					}
 					if (result > 0) {
+						if (!iri) {
+							literals += result;
+						}
 						if (!iri && fragment.runs != null) {
 							runs.finish(fragment.runs, offset / WORDS);
 						}
@@ -682,6 +691,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					active--;
 					processed += visited;
 					keys += roots;
+					recordLiteralRows(literals);
 					eligible += valid;
 					lastWork = System.nanoTime();
 					workerNanos += lastWork - begin;
@@ -738,6 +748,17 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		int result = reducePage(cursor, acc, target, 0, iris,
 				iris + cursor.kindQuads(true, ValueIds.TERM_KIND_BNODE) == cursor.quads());
 		return result > 0 || target[5] == -1;
+	}
+
+	// Called under the coordinator lock at page or chunk completion. Count physical literal roots
+	// only on successful pages, regardless of their statement weights or eventual publication.
+	private void recordLiteralRows(long rows) {
+		long previous = literalRows;
+		literalRows += rows;
+		if (progressInterval > 0 && previous / progressInterval != literalRows / progressInterval) {
+			logger.info("Adjacency lexical progress: literalRows={} processed={} pages={} keys={} elapsedMillis={}",
+					literalRows, processed, pages, keys, millis(System.nanoTime() - start));
+		}
 	}
 
 	// Return the visited root count, complemented for an unproven page. An IRI pass also visits blank
@@ -1075,12 +1096,12 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		logger.info("Adjacency lexical: workers={} pages={} processed={} eligible={} installed={} domains={} keys={} "
 				+ "dictionaryReads={} inlineReads={} repeats={} seeks={} advances={} firstMillis={} lastMillis={} "
 				+ "workerMillis={} cpuMillis={} scratchBytes={} retainedBytes={} refusals={} discarded={} peakActive={} installedEligible={} "
-				+ "scanPages={} scanBytes={}",
+				+ "scanPages={} scanBytes={} literalRows={}",
 				launched, pages, processed, eligible, installed, domains, keys, dictionary, inline, repeated, seeks,
 				advances, firstWork == 0 ? 0 : millis(firstWork - start), lastWork == 0 ? 0 : millis(lastWork - start),
 				millis(workerNanos), millis(workerCpu), scratch, table == null ? 0 : table.bytes, refusals,
 				discarded || mapIncomplete, peakActive, installedEligible,
-				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes);
+				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes, literalRows);
 	}
 
 	private static long millis(long nanos) {

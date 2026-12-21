@@ -27,6 +27,13 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 class LmdbLexicalReadinessTest {
 	private final CountDownLatch started = new CountDownLatch(1);
@@ -81,6 +88,62 @@ class LmdbLexicalReadinessTest {
 			connection.commit();
 		} finally {
 			seed.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalProgressValues", value = "512")
+	void reportsLiteralRowsAtChunkBoundaries(@TempDir File directory) throws Exception {
+		checkProgress(directory, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalProgressValues", value = "0")
+	void disabledProgressStillReportsFinalLiteralRows(@TempDir File directory) throws Exception {
+		checkProgress(directory, false);
+	}
+
+	private void checkProgress(File directory, boolean enabled) throws Exception {
+		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
+		Level previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		var store = gatedStore(directory);
+		release.countDown();
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			for (int i = 0; i < 3000; i++) {
+				var subject = vf.createIRI("urn:s:" + i);
+				connection.add(subject, RDF.TYPE, RDF.BAG);
+				connection.add(subject, RDF.VALUE, vf.createLiteral("label-" + i, "en"));
+				connection.add(subject, RDF.VALUE, vf.createLiteral("label-" + i, "en"), RDF.BAG);
+			}
+			connection.commit();
+			events.start();
+			logger.setLevel(Level.INFO);
+			logger.addAppender(events);
+			assertThat(store.getBackingStore().directAdjacencyStore().rebuildNowForTest()).isTrue();
+			var messages = events.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+			var progress = messages.stream()
+					.filter(line -> line.startsWith("Adjacency lexical progress: "))
+					.map(line -> Long.parseLong(line.split("literalRows=")[1].split(" ")[0]))
+					.toList();
+			if (enabled) {
+				assertThat(progress).isNotEmpty()
+						.isSorted()
+						.doesNotHaveDuplicates()
+						.allMatch(rows -> rows >= 512 && rows <= 3000);
+			} else {
+				assertThat(progress).isEmpty();
+			}
+			assertThat(messages)
+					.anyMatch(line -> line.startsWith("Adjacency lexical: ") && line.endsWith(" literalRows=3000"));
+		} finally {
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+			repository.shutDown();
 		}
 	}
 
