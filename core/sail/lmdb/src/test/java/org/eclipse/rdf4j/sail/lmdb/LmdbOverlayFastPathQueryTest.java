@@ -19,7 +19,6 @@ import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
-import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -611,12 +610,14 @@ class LmdbOverlayFastPathQueryTest {
 		long keys = 4097L * 1024;
 		try (var view = direct.acquire(backing.getTripleStore().getDataRevision());
 				var bindings = mockConstruction(LmdbDirectNativeAdjacency.class, (binding, context) -> {
-					stubLargeDomain(binding, keys, BigInteger.ZERO);
+					stubLargeDomain(binding, keys, true);
 				})) {
 			var domain = direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true);
 			assertThat(bindings.constructed()).as("no outgoing scan for a certified incoming domain").hasSize(1);
 			var incoming = bindings.constructed().get(0);
 			verify(incoming, never()).openPageCursor();
+			verify(incoming, never()).integerSum();
+			verify(incoming, never()).integerSum(false);
 			verify(incoming).keyAt(0);
 			verify(incoming).keyAt(keys - 1);
 			assertThat(domain).isNotNull();
@@ -631,7 +632,7 @@ class LmdbOverlayFastPathQueryTest {
 		long keys = 4097L * 1024;
 		try (var view = direct.acquire(backing.getTripleStore().getDataRevision());
 				var bindings = mockConstruction(LmdbDirectNativeAdjacency.class, (binding, context) -> {
-					stubLargeDomain(binding, keys, null);
+					stubLargeDomain(binding, keys, false);
 				})) {
 			assertThat(direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true)).isNull();
 			assertThat(bindings.constructed()).hasSize(2);
@@ -639,12 +640,12 @@ class LmdbOverlayFastPathQueryTest {
 		}
 	}
 
-	private static void stubLargeDomain(LmdbDirectNativeAdjacency binding, long keys, BigInteger total) {
+	private static void stubLargeDomain(LmdbDirectNativeAdjacency binding, long keys, boolean certified) {
 		when(binding.hasPageDirectory()).thenReturn(true);
 		when(binding.keysImplyNonEmptyRuns()).thenReturn(true);
 		when(binding.pageCount()).thenReturn(4097L);
 		when(binding.keyCount()).thenReturn(keys);
-		when(binding.integerSum()).thenReturn(total);
+		when(binding.hasOrderedIntegerBase()).thenReturn(certified);
 		when(binding.keyAt(0))
 				.thenReturn(ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS - 5_000_000));
 		when(binding.keyAt(keys - 1))

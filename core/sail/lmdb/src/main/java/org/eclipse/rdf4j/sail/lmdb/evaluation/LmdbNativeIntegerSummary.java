@@ -112,7 +112,7 @@ final class LmdbNativeIntegerSummary {
 						return null;
 					}
 					exceptions = NO_EXCEPTIONS;
-				} else if (weighted && view.integerSum(false) == null) {
+				} else if (weighted && !view.hasOrderedIntegerDomain()) {
 					return null;
 				}
 				var sum = weighted ? new NativeExactIntegerSum() : null;
@@ -266,7 +266,7 @@ final class LmdbNativeIntegerSummary {
 
 	/** Null declines the optimization. An empty array proves an entirely ordered domain. */
 	private static long[] integerExceptions(NativeAdjacency view) {
-		if (view.integerSum(false) != null) {
+		if (view.hasOrderedIntegerDomain()) {
 			return NO_EXCEPTIONS;
 		}
 		return view.integerExceptions();

@@ -37,10 +37,15 @@ class ImmutablePagedQuadCsfIndexTest {
 	@Test
 	@SetSystemProperty(key = SHARD_TARGET_PAGES_PROPERTY, value = "1")
 	void directoryProofTracksSubtypeReplacementAndPinnedReaders() {
+		checkSubtypeReplacement(ValueIds.T_ORD_LONG);
+		checkSubtypeReplacement(ValueIds.T_ORD_BYTE);
+	}
+
+	private void checkSubtypeReplacement(int subtype) {
 		var budget = new TrackingBudget();
 		long value = ValueIds.ORDERED_BIAS + 3073;
 		long original = ValueIds.createId(ValueIds.T_ORD_INTEGER, value);
-		long alternate = ValueIds.createId(ValueIds.T_ORD_LONG, value);
+		long alternate = ValueIds.createId(subtype, value);
 		var swap = new Updates(new int[2], new long[] { original, alternate }, new boolean[] { true, false },
 				new long[][] { {}, { 258, 386 } }, new long[][] { {}, { 0, 0 } });
 		var restore = new Updates(new int[2], new long[] { original, alternate }, new boolean[] { false, true },
@@ -61,13 +66,19 @@ class ImmutablePagedQuadCsfIndexTest {
 				assertThat(pages.advance()).isFalse();
 			}
 			var pages = mixed.keyDomain(0, 0).pageCursor();
-			assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(3);
-			assertThat(pages.quads()).isEqualTo(3072);
-			assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isZero();
-			assertThat(pages.advance()).isTrue();
-			assertThat(pages.quads()).isEqualTo(1025);
-			assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(3);
-			assertThat(pages.quads()).isEqualTo(3072);
+			if (subtype == ValueIds.T_ORD_LONG) {
+				assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(7);
+				assertThat(pages.quads()).isEqualTo(7169);
+			} else {
+				// The replacement value 3073 cannot be represented by xsd:byte.
+				assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(3);
+				assertThat(pages.quads()).isEqualTo(3072);
+				assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isZero();
+				assertThat(pages.advance()).isTrue();
+				assertThat(pages.quads()).isEqualTo(1025);
+				assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(3);
+				assertThat(pages.quads()).isEqualTo(3072);
+			}
 			assertThat(pages.advance()).isFalse();
 		}
 		assertThat(budget.liveBytes.get()).isZero();

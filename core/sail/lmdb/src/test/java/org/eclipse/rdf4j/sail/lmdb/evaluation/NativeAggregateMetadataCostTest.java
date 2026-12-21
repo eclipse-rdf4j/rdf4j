@@ -607,7 +607,14 @@ class NativeAggregateMetadataCostTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
 	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
 	void mixedIntegerPageLeavesOtherGroupsEligible() throws Exception {
-		checkIntegerShards("?year >= 7777", 8607, 2, 1, false, true);
+		checkIntegerShards("?year >= 7777", 8607, 2, 1, false, true, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
+	void floatExceptionLeavesOtherIntegerGroupsEligible() throws Exception {
+		checkIntegerShards("?year >= 7777", 8607, 2, 1, false, false, true);
 	}
 
 	private void checkIntegerShards(String condition, int matches, int accepted, int mixed) throws Exception {
@@ -616,11 +623,11 @@ class NativeAggregateMetadataCostTest {
 
 	private void checkIntegerShards(String condition, int matches, int accepted, int mixed, boolean named)
 			throws Exception {
-		checkIntegerShards(condition, matches, accepted, mixed, named, false);
+		checkIntegerShards(condition, matches, accepted, mixed, named, false, false);
 	}
 
 	private void checkIntegerShards(String condition, int matches, int accepted, int mixed, boolean named,
-			boolean exception) throws Exception {
+			boolean mixedFacet, boolean exception) throws Exception {
 		var values = SimpleValueFactory.getInstance();
 		var year = values.createIRI(EX + "year");
 		var graph = values.createIRI(GRAPH);
@@ -628,7 +635,9 @@ class NativeAggregateMetadataCostTest {
 			connection.begin();
 			for (int i = 0; i < 16_384; i++) {
 				connection.add(values.createIRI(EX + "record" + i), year,
-						exception && i == 0 ? values.createLiteral(i) : values.createLiteral(BigInteger.valueOf(i)),
+						exception && i == 0 ? values.createLiteral(0.0f)
+								: mixedFacet && i == 0 ? values.createLiteral(i)
+										: values.createLiteral(BigInteger.valueOf(i)),
 						named && (i & 1) != 0 ? graph : null);
 			}
 			connection.commit();

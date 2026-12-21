@@ -28,6 +28,31 @@ import org.junit.jupiter.api.Test;
 
 class CsfRangeCursorTest {
 	@Test
+	void mixedIntegerFacetsProveSumsWithoutSelectingTiedTerms() {
+		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+			for (long id : new long[] { ValueIds.createId(ValueIds.T_ORD_SHORT, ValueIds.ORDERED_BIAS - 1),
+					ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 7),
+					ValueIds.createId(ValueIds.T_ORD_BYTE, ValueIds.ORDERED_BIAS + 7) }) {
+				builder.beginRow(0, 0, id);
+				builder.pair(258, 0);
+				builder.endRow();
+			}
+		}), (nativeBytes, javaBytes) -> () -> {
+		})) {
+			var domain = index.keyDomain(0, 0);
+			assertThat(domain.pageCount()).isOne();
+			assertThat(domain.integerRangeSum(0, 3, null)).isEqualTo(BigInteger.valueOf(13));
+			assertThat(domain.integerRangeSum(1, 3, null)).isEqualTo(BigInteger.valueOf(14));
+			var cursor = domain.pageCursor();
+			assertThat(cursor.advance()).isTrue();
+			assertThat(cursor.valueType(true)).isZero();
+			assertThat(cursor.minValueId()).isZero();
+			assertThat(cursor.maxValueId()).isZero();
+			assertThat(cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL)).isEqualTo(3);
+		}
+	}
+
+	@Test
 	void quadRanksUseOnlyProvenUniformDegrees() {
 		try (var index = CsfFragmentTestSupport.buildFragments(2, List.of(builder -> {
 			for (int predicate = 0; predicate < 2; predicate++) {
@@ -208,9 +233,14 @@ class CsfRangeCursorTest {
 
 	@Test
 	void groupedIntegerMaskPreservesInteriorExceptionAndLastBit() {
+		checkIntegerMask(ValueIds.T_ORD_LONG);
+		checkIntegerMask(ValueIds.T_ORD_BYTE);
+	}
+
+	private void checkIntegerMask(int subtype) {
 		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
 			for (int i = 0; i < 65536; i++) {
-				int type = i == 32769 ? ValueIds.T_ORD_LONG : ValueIds.T_ORD_INTEGER;
+				int type = i == 32769 ? subtype : ValueIds.T_ORD_INTEGER;
 				builder.beginRow(0, 0, ValueIds.createId(type, ValueIds.ORDERED_BIAS + i));
 				builder.pair(258, 0);
 				builder.endRow();
@@ -218,6 +248,14 @@ class CsfRangeCursorTest {
 		}), (nativeBytes, javaBytes) -> () -> {
 		})) {
 			var cursor = index.keyDomain(0, 0).pageCursor();
+			if (subtype == ValueIds.T_ORD_LONG) {
+				assertThat(cursor.tryAdvanceIntegerShard((min, max) -> -1)).isEqualTo(-64);
+				assertThat(cursor.quads()).isEqualTo(65536);
+				assertThat(cursor.advance()).isFalse();
+				assertThat(cursor.payloadOpens()).isZero();
+				return;
+			}
+			// 32769 is outside the byte domain. Its group must still be evaluated.
 			assertThat(cursor.tryAdvanceIntegerShard((min, max) -> -1)).isEqualTo(-32);
 			assertThat(cursor.quads()).isEqualTo(32768);
 			for (int i = 32; i < 34; i++) {

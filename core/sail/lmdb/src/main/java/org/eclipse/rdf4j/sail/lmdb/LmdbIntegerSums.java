@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.DecimalOrder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralExceptions;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralHistogram;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 
 /** One accumulator per input range. Even a split object contributes exactly its own fragment's quad count. */
 final class LmdbIntegerSums {
@@ -104,8 +105,7 @@ final class LmdbIntegerSums {
 		}
 		long value = ValueIds.orderedIntegerValue(id);
 		int type = ValueIds.getIdType(id);
-		if (ValueIds.isDouble(id) || type != ValueIds.T_ORD_INTEGER && type != ValueIds.T_ORD_LONG
-				&& !(type == ValueIds.T_ORD_INT && value == (int) value)) {
+		if (!ValueIds.isOrderedInteger(id) || !Values.hasValidInlineIntegerRange(id)) {
 			// Keep the two limits independent so dense numeric data cannot evict dictionary proofs.
 			if (type == ValueIds.T_DECIMAL || type == ValueIds.T_FLOAT || type == ValueIds.T_DOUBLE) {
 				addReference(target, start + NUMERICS, id, weight, false);
@@ -630,9 +630,18 @@ final class LmdbIntegerSums {
 		}
 	}
 
+	// These offsets are shared by dense rows, compact base rows and signed deltas.
+	static long unsupportedQuads(long[] row, int offset) {
+		return row[offset + 4];
+	}
+
+	static long unsupportedRoots(long[] row, int offset) {
+		return row[offset + 5];
+	}
+
 	static BigInteger read(long[] sums, long ordinal, boolean distinct) {
 		int offset = Math.toIntExact(ordinal * WORDS);
-		if (sums[offset + 4] != 0 || sums[offset + 5] != 0) {
+		if (unsupportedQuads(sums, offset) != 0 || unsupportedRoots(sums, offset) != 0) {
 			return null;
 		}
 		return signed128(sums, distinct ? offset + 2 : offset);

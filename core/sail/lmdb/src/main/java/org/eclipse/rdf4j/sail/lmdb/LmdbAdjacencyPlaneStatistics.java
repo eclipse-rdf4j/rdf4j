@@ -302,6 +302,36 @@ final class LmdbAdjacencyPlaneStatistics {
 		return collectIntegers(predicate, row) ? LmdbIntegerSums.decimalSum(row, distinct) : null;
 	}
 
+	/** Read only the signed violation counters. No histogram expansion or 128-bit conversion. */
+	boolean hasOrderedIntegerDomain(long predicate) {
+		if (baseIntegers == null) {
+			return false;
+		}
+		int index = unsignedIndexOf(basePredicates, predicate);
+		long[] base = index < 0 ? null : baseIntegers.values[index];
+		long quads = base == null ? 0 : LmdbIntegerSums.unsupportedQuads(base, 0);
+		long roots = base == null ? 0 : LmdbIntegerSums.unsupportedRoots(base, 0);
+		boolean covered = base != null;
+		for (int i = summaryLevels.length - 1; i >= 0; i--) {
+			Update update = summaryLevels[i];
+			if (update == null) {
+				continue;
+			}
+			if (update.integers == null) {
+				return false;
+			}
+			index = unsignedIndexOf(update.predicates, predicate);
+			if (index >= 0) {
+				long[] data = update.integers.values;
+				int offset = Math.toIntExact(data[index]);
+				quads = Math.addExact(quads, LmdbIntegerSums.unsupportedQuads(data, offset));
+				roots = Math.addExact(roots, LmdbIntegerSums.unsupportedRoots(data, offset));
+				covered = true;
+			}
+		}
+		return covered && quads == 0 && roots == 0;
+	}
+
 	BigInteger integerSum(long predicate, boolean distinct) {
 		if (baseIntegers == null) {
 			return null;

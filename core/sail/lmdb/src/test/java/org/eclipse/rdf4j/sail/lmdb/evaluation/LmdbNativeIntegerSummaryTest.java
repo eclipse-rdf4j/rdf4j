@@ -19,6 +19,7 @@ import java.math.BigInteger;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -32,6 +33,79 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeIntegerSummaryTest {
+	@Test
+	void derivedIntegerSummariesSurviveChangesAndFolds(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		String query = "SELECT (SUM(?o) AS ?n) (AVG(?o) AS ?a) (SUM(DISTINCT ?o) AS ?d)"
+				+ " (AVG(DISTINCT ?o) AS ?b) WHERE { ?s <urn:score> ?o }";
+		String range = "SELECT (SUM(?o) AS ?n) (AVG(?o) AS ?a) (COUNT(DISTINCT ?o) AS ?d)"
+				+ " WHERE { ?s <urn:score> ?o FILTER (?o >= -0.5) }";
+		try (var actual = repo.getConnection();
+				var expected = generic.getConnection();
+				var pin = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:score");
+			var g = vf.createIRI("urn:g");
+			var initial = vf.createLiteral("7", XSD.BYTE);
+			var other = vf.createLiteral("7", XSD.SHORT);
+			var exception = vf.createLiteral("1.25", XSD.DECIMAL);
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, initial);
+				con.add(s, p, initial, g);
+				con.add(s, p, other);
+				con.add(s, p, vf.createLiteral("-32768", XSD.SHORT));
+				con.add(s, p, vf.createLiteral("1", XSD.POSITIVE_INTEGER));
+				con.add(s, p, vf.createLiteral("-1", XSD.NEGATIVE_INTEGER));
+				con.add(s, p, vf.createLiteral("0", XSD.NON_NEGATIVE_INTEGER));
+				con.add(s, p, vf.createLiteral("0", XSD.NON_POSITIVE_INTEGER));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			summarized(actual, expected, query);
+			assertThat(one(actual, range)).isEqualTo(one(expected, range));
+			assertThat(actual.prepareTupleQuery(range).explain(Explanation.Level.Telemetry).toString())
+					.contains("integerRangeSumsActual=1");
+			pin.begin(IsolationLevels.SNAPSHOT);
+			var original = one(pin, query);
+			for (var con : connections) {
+				con.begin();
+				con.remove(s, p, initial, g);
+				con.add(s, p, vf.createLiteral("-128", XSD.BYTE), g);
+				con.commit();
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			summarized(actual, expected, query);
+			for (var con : connections) {
+				con.add(s, p, exception);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			fallback(actual, expected, query);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			fallback(actual, expected, query);
+			for (var con : connections) {
+				con.remove(s, p, exception);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			summarized(actual, expected, query);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			summarized(actual, expected, query);
+			assertThat(one(pin, query)).isEqualTo(original);
+			pin.commit();
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
 	@Test
 	void decimalRankCountsRequireMonotoneCoefficients(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)

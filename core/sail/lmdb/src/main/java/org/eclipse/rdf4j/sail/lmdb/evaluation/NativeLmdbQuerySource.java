@@ -1622,6 +1622,12 @@ public interface NativeLmdbQuerySource {
 			return null;
 		}
 
+		/** Every visible object has a validated ordered integer encoding. Does not certify physical base order. */
+		@InternalUseOnly
+		default boolean hasOrderedIntegerDomain() {
+			return false;
+		}
+
 		/** Exact quad-weighted integer sum for this entire view, or null without complete integer coverage. */
 		@InternalUseOnly
 		default BigInteger integerSum() {

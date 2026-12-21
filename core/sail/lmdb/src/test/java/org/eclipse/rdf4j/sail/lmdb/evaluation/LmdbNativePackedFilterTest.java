@@ -73,6 +73,17 @@ class LmdbNativePackedFilterTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void promotedIntegerCutsPreserveRanksAndFusedRows(@TempDir File directory) {
+		checkIntegerCuts(directory, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void derivedFacetsPreserveRanksAndFusedRows(@TempDir File directory) {
+		checkIntegerCuts(directory, true);
+	}
+
+	private void checkIntegerCuts(File directory, boolean derived) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -89,6 +100,14 @@ class LmdbNativePackedFilterTest {
 				for (int i = -80; i <= 80; i++) {
 					con.add(s, p, VF.createLiteral(i));
 				}
+				if (derived) {
+					con.add(s, p, VF.createLiteral((byte) 7));
+					con.add(s, p, VF.createLiteral((short) 7), g);
+					con.add(s, p, VF.createLiteral("7", CoreDatatype.XSD.POSITIVE_INTEGER));
+					con.add(s, p, VF.createLiteral("-7", CoreDatatype.XSD.NEGATIVE_INTEGER));
+					con.add(s, p, VF.createLiteral("0", CoreDatatype.XSD.NON_NEGATIVE_INTEGER));
+					con.add(s, p, VF.createLiteral("0", CoreDatatype.XSD.NON_POSITIVE_INTEGER));
+				}
 				for (long boundary : new long[] { 1L << 24, 1L << 53 }) {
 					for (int i = -2; i <= 2; i++) {
 						con.add(s, p, VF.createLiteral(boundary + i));
@@ -101,7 +120,8 @@ class LmdbNativePackedFilterTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String rounded = "'16777216'^^<http://www.w3.org/2001/XMLSchema#float>";
 			for (var filter : List.of("?o >= " + rounded, rounded + " < ?o", "?o = " + rounded,
-					"?o != 9007199254740992e0", "-9007199254740992e0 >= ?o", "?o < -1.25", "?o > 0.125")) {
+					"?o != 9007199254740992e0", "-9007199254740992e0 >= ?o", "?o < -1.25", "?o > 0.125", "?o = 7",
+					"0 != ?o")) {
 				String body = " WHERE { ?s <urn:integer> ?o FILTER (" + filter + ") }";
 				for (String strategy : List.of("irKernel", "irKernelInterpreted", "batch", "nestedLoop", "count",
 						"auto")) {

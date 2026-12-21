@@ -37,6 +37,31 @@ class LmdbIntegerSumsTest {
 	}
 
 	@Test
+	void derivedOrderedFacetsRestoreCoverageAfterInvalidRemoval() {
+		for (long[] sample : new long[][] {
+				{ ValueIds.T_ORD_BYTE, -128, -129 }, { ValueIds.T_ORD_BYTE, 127, 128 },
+				{ ValueIds.T_ORD_SHORT, -32768, -32769 }, { ValueIds.T_ORD_SHORT, 32767, 32768 },
+				{ ValueIds.T_ORD_POSITIVE_INTEGER, 1, 0 }, { ValueIds.T_ORD_NEGATIVE_INTEGER, -1, 0 },
+				{ ValueIds.T_ORD_NON_POSITIVE_INTEGER, 0, 1 }, { ValueIds.T_ORD_NON_NEGATIVE_INTEGER, 0, -1 },
+				{ ValueIds.T_ORD_INT, Integer.MAX_VALUE, 1L << 31 } }) {
+			long[] row = new long[LmdbIntegerSums.WORDS];
+			long valid = ValueIds.createId((int) sample[0], ValueIds.ORDERED_BIAS + sample[1]);
+			long invalid = ValueIds.createId((int) sample[0], ValueIds.ORDERED_BIAS + sample[2]);
+			LmdbIntegerSums.accumulate(row, 0, valid, 3, 1);
+			LmdbIntegerSums.accumulate(row, 0, invalid, 2, 1);
+			assertThat(LmdbIntegerSums.read(row, 0, false)).isNull();
+			LmdbIntegerSums.accumulate(row, 0, invalid, -1, 0);
+			assertThat(LmdbIntegerSums.read(row, 0, true)).isNull();
+			LmdbIntegerSums.accumulate(row, 0, invalid, -1, -1);
+			assertThat(LmdbIntegerSums.read(row, 0, false)).as("type %d", sample[0])
+					.isEqualTo(BigInteger.valueOf(3 * sample[1]));
+			assertThat(LmdbIntegerSums.read(row, 0, true)).isEqualTo(BigInteger.valueOf(sample[1]));
+			LmdbIntegerSums.accumulate(row, 0, ValueIds.createId(ValueIds.T_SHORT, 2), 1, 1);
+			assertThat(LmdbIntegerSums.read(row, 0, true)).isNull();
+		}
+	}
+
+	@Test
 	void timezoneVarianceDetectsBalancedOffsetsAtMaximumWeight() {
 		long utc = ValueIds.createId(ValueIds.T_DATE, (64L << 49) | (1023L << 39) | (1L << 17) | (2L << 13) | 2024);
 		long before = utc - (1L << 56);

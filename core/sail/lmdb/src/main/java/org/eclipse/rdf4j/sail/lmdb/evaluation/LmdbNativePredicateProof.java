@@ -54,7 +54,7 @@ final class LmdbNativePredicateProof {
 
 		// Only for residual rows. Counts retain the cheaper cumulative rank reduction.
 		PackedTest bindInteger(NativeAdjacency view) {
-			if (!scalar.numeric() || view.integerSum(false) == null) {
+			if (!scalar.numeric() || !view.hasOrderedIntegerDomain()) {
 				return null;
 			}
 			var range = LmdbNativeIntegerSummary.integerInterval(scalar, op);

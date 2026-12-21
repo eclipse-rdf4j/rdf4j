@@ -1030,6 +1030,17 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public boolean hasOrderedIntegerDomain() {
+		var statistics = objectStatistics();
+		return statistics != null && statistics.hasOrderedIntegerDomain(predicate);
+	}
+
+	boolean hasOrderedIntegerBase() {
+		ensureOpen();
+		return baseOnly && baseKeys != null && hasOrderedIntegerDomain();
+	}
+
+	@Override
 	public BigInteger integerSum() {
 		ensureOpen();
 		// Physical range proofs also require clean base keys. A logical sum alone cannot prove base ordering.

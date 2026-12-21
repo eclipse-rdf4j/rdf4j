@@ -27,6 +27,7 @@ import java.util.function.LongBinaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.RootWordCursor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -6333,17 +6334,25 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		@InternalUseOnly
 		public long minValueId() {
 			ensurePageReady();
-			return headerFlag(CompactCsfPageFormat.EXTREMA)
-					? current.summaryValue(page, true)
-					: 0;
+			return termExtremum(true);
 		}
 
 		@InternalUseOnly
 		public long maxValueId() {
 			ensurePageReady();
-			return headerFlag(CompactCsfPageFormat.EXTREMA)
-					? current.summaryValue(page, false)
-					: 0;
+			return termExtremum(false);
+		}
+
+		private long termExtremum(boolean minimum) {
+			int flags = current.summaryInt(page, 0);
+			if ((flags & CompactCsfPageFormat.EXTREMA) == 0) {
+				return 0;
+			}
+			// Mixed integer fences prove numeric order but cannot choose the RDF winner of a tie.
+			long id = current.summaryValue(page, minimum);
+			return (flags & CompactCsfPageFormat.FLAG_ROW_EXTREMA) != 0
+					&& (flags & CompactCsfPageFormat.FLAG_UNIFORM_ROW_LITERAL_DATATYPE) == 0
+					&& ValueIds.isOrderedInteger(id) ? 0 : id;
 		}
 
 		@Override

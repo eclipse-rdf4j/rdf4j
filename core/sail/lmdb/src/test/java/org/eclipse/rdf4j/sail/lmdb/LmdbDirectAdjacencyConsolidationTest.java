@@ -590,6 +590,37 @@ class LmdbDirectAdjacencyConsolidationTest {
 	}
 
 	@Test
+	void orderedOverlayCanHideANonIntegerBaseKey() throws Exception {
+		store.eagerFoldingForTest(false);
+		long negative = ValueIds.createId(ValueIds.T_ORD_BYTE, ValueIds.ORDERED_BIAS - 12);
+		long positive = ValueIds.createId(ValueIds.T_ORD_POSITIVE_INTEGER, ValueIds.ORDERED_BIAS + 12);
+		commitAdd(S1, P1, negative);
+		commitAdd(S1, P1, O_BASE);
+		assertThat(store.buildNowForTest()).isTrue();
+		try (var pin = store.acquire(tripleStore.getDataRevision());
+				var old = store.bindRetainedAdjacency(pin, P1, false, true)) {
+			assertThat(old.hasOrderedIntegerDomain()).isFalse();
+			commitRemove(S1, P1, O_BASE, 0, true);
+			store.pauseApplierForTest(false);
+			commitAdd(S1, P1, positive);
+			store.pauseApplierForTest(false);
+			try (var latest = store.acquire(tripleStore.getDataRevision());
+					var current = store.bindRetainedAdjacency(latest, P1, false, true)) {
+				assertThat(current.hasOrderedIntegerDomain()).isTrue();
+				assertThat(current.hasOrderedIntegerBase()).isFalse();
+				assertThat(current.integerSum(false)).isEqualTo(BigInteger.ZERO);
+			}
+			store.consolidateNowForTest();
+			try (var latest = store.acquire(tripleStore.getDataRevision());
+					var folded = store.bindRetainedAdjacency(latest, P1, false, true)) {
+				assertThat(folded.hasOrderedIntegerDomain()).isTrue();
+				assertThat(folded.hasOrderedIntegerBase()).isTrue();
+				assertThat(old.hasOrderedIntegerDomain()).isFalse();
+			}
+		}
+	}
+
+	@Test
 	void foldedPrefixCannotExposeSuffixIntegerTotalsToHistoricalReads() throws Exception {
 		store.eagerFoldingForTest(false);
 		long seven = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 7);
@@ -626,6 +657,9 @@ class LmdbDirectAdjacencyConsolidationTest {
 				assertThat(old.integerSum(false)).isEqualTo(BigInteger.valueOf(14));
 				assertThat(old.integerSum(true)).isEqualTo(BigInteger.valueOf(7));
 				assertThat(historical.isExact()).isTrue();
+				assertThat(old.hasOrderedIntegerDomain()).isTrue();
+				assertThat(current.hasOrderedIntegerDomain()).isTrue();
+				assertThat(past.hasOrderedIntegerDomain()).isFalse();
 				assertThat(past.integerSum(false)).isNull();
 				assertThat(past.integerSum()).isNull();
 				assertThat(past.integerSummaryCount(true)).isNegative();
@@ -666,6 +700,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 				assertThat(
 						current.state().planeStatistics().objectKindCount(P1, 1 << ValueIds.TERM_KIND_LITERAL, false))
 								.isNegative();
+				assertThat(current.state().planeStatistics().hasOrderedIntegerDomain(P1)).isFalse();
 				assertThat(current.state().planeStatistics().integerSum(P1, false)).isNull();
 				assertThat(store.exactDegreeSquareSum(current, P1, false, true)).hasValue(9);
 			}
