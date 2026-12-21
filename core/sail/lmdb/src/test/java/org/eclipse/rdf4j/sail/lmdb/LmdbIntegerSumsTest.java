@@ -111,6 +111,7 @@ class LmdbIntegerSumsTest {
 
 	@Test
 	void decimalProductsRetainWideSignedCarriesAndZeroScaleEvidence() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
 		long n = -(1L << 47);
 		long value = Values.packCompactExact(n, 0, true);
 		long zero = Values.packCompactExact(0, 4, true);
@@ -121,14 +122,20 @@ class LmdbIntegerSumsTest {
 		LmdbIntegerSums.accumulate(row, 0, zero, 1, 1);
 		var merged = new long[LmdbIntegerSums.WORDS];
 		LmdbIntegerSums.mergeRow(merged, 0, LmdbIntegerSums.compact(row), 0);
+		assertThat(LmdbIntegerSums.literalHistogram(LmdbIntegerSums.compact(merged), format).packedDecimalScales())
+				.isEqualTo(17);
 		var expected = BigDecimal.valueOf(n).multiply(BigDecimal.valueOf(Long.MAX_VALUE - 1));
 		assertThat(LmdbIntegerSums.decimalSum(merged, false).toPlainString()).isEqualTo(expected + ".0000");
 		assertThat(LmdbIntegerSums.decimalSum(merged, true).toPlainString()).isEqualTo(n + ".0000");
 		var delta = new long[LmdbIntegerSums.WORDS];
 		LmdbIntegerSums.accumulate(delta, 0, zero, -1, -1);
 		LmdbIntegerSums.mergeRow(merged, 0, LmdbIntegerSums.compact(delta), 0);
+		assertThat(LmdbIntegerSums.literalHistogram(LmdbIntegerSums.compact(merged), format).packedDecimalScales())
+				.isEqualTo(1);
 		assertThat(LmdbIntegerSums.decimalSum(merged, false).toPlainString()).isEqualTo(expected.toPlainString());
 		LmdbIntegerSums.accumulate(merged, 0, ValueIds.createId(ValueIds.T_DECIMAL, 5), 1, 1);
+		assertThat(LmdbIntegerSums.literalHistogram(LmdbIntegerSums.compact(merged), format).packedDecimalScales())
+				.isEqualTo(0);
 		assertThat(LmdbIntegerSums.decimalSum(merged, false)).isNull();
 	}
 

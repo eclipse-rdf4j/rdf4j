@@ -177,7 +177,8 @@ class LmdbNativeIntegerSummaryTest {
 						assertThat(one(actual, query)).as("%s at %d", query, step).isEqualTo(one(expected, query));
 						String plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
 						if (step == 1 || step == 3) {
-							assertThat(plan).doesNotContain("decimalRangeCountsActual=");
+							assertThat(plan).contains("packedFusedRootsActual=")
+									.doesNotContain("decimalRangeCountsActual=");
 						} else {
 							assertThat(plan).as("%s at %d", query, step)
 									.contains("decimalRangeCountsActual=1",

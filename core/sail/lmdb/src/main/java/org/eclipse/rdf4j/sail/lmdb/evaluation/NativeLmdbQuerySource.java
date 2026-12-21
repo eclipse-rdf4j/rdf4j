@@ -1693,6 +1693,12 @@ public interface NativeLmdbQuerySource {
 
 			boolean validatedInline();
 
+			/** Bit s denotes scale s. Zero unless checked 48-bit decimals at scales 0..4 cover all literals. */
+			@InternalUseOnly
+			default int packedDecimalScales() {
+				return 0;
+			}
+
 			long count(long selectedTags, boolean distinct);
 		}
 

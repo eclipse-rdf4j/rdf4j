@@ -12,6 +12,8 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.function.LongToIntFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -101,6 +103,51 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
+	private record DecimalTest(int scales, CompareOp op, long threshold) implements PackedCondition {
+		// Even the most negative coefficient times 10^4 has magnitude below 2^61.
+		private static final long OUTSIDE = 1L << 61;
+
+		static DecimalTest bind(int scales, CompareOp op, BigDecimal value) {
+			if (scales <= 0 || scales > 31 || value == null || value.scale() < -64 || value.scale() > 64
+					|| value.precision() > 64) {
+				return null;
+			}
+			int scale = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales);
+			var position = value.scaleByPowerOfTen(scale);
+			long threshold;
+			if (position.compareTo(BigDecimal.valueOf(OUTSIDE)) >= 0) {
+				threshold = OUTSIDE;
+			} else if (position.compareTo(BigDecimal.valueOf(-OUTSIDE)) <= 0) {
+				threshold = -OUTSIDE;
+			} else {
+				// Integral keys below a fractional cut are below its ceiling. A nonintegral
+				// equality cut cannot match any key, including when wrapped in NOT.
+				var rounded = position.setScale(0, op == CompareOp.LT || op == CompareOp.GE
+						? RoundingMode.CEILING
+						: RoundingMode.FLOOR);
+				threshold = (op == CompareOp.EQ || op == CompareOp.NE) && rounded.compareTo(position) != 0
+						? OUTSIDE
+						: rounded.longValueExact();
+			}
+			return new DecimalTest(scales, op, threshold);
+		}
+
+		@Override
+		public boolean matches(long id) {
+			return KernelScalar.PackedDecimal.matches(scales, op, id, threshold);
+		}
+
+		@Override
+		public boolean calendar() {
+			return false;
+		}
+
+		@Override
+		public KernelScalar.PackedExpression lower(LongToIntFunction constants) {
+			return new KernelScalar.PackedDecimal(scales, op, constants.applyAsInt(threshold));
+		}
+	}
+
 	private record TextTest(NativePackedLexical text) implements PackedCondition {
 		@Override
 		public boolean matches(long id) {
@@ -167,7 +214,13 @@ final class LmdbNativePredicateProof {
 		}
 
 		PackedCondition bind(NativeAdjacency view) {
-			return bind(view, false);
+			var test = bind(view, false);
+			// Leave a monotone decimal count to the logarithmic rank reduction.
+			if (test instanceof DecimalTest decimal && Integer.bitCount(decimal.scales()) == 1
+					&& view.decimalOrder() != null) {
+				return null;
+			}
+			return test;
 		}
 
 		private PackedCondition bind(NativeAdjacency view, boolean allowInteger) {
@@ -207,7 +260,8 @@ final class LmdbNativePredicateProof {
 			if (constant != null) {
 				return compatibleBounds(view) == null ? null : new PackedTest(constant.type(), op, constant.key());
 			}
-			var domain = view.literalDomain();
+			var histogram = view.literalHistogram();
+			var domain = NativeAdjacency.LiteralDomain.uniform(histogram);
 			if (domain == null || !domain.validatedInline()
 					|| view.objectKindCount(~(1 << ValueIds.TERM_KIND_LITERAL), true) != 0) {
 				return null;
@@ -229,6 +283,9 @@ final class LmdbNativePredicateProof {
 				return new PackedTest(ValueIds.T_SHORTSTRING, op, op == CompareOp.EQ || op == CompareOp.NE
 						? payload
 						: KernelRuntime.packedStringOrderKey(payload));
+			}
+			if (type == CoreDatatype.XSD.DECIMAL && scalar.numeric() && scalar.floatingValue() == null) {
+				return DecimalTest.bind(histogram.packedDecimalScales(), op, scalar.decimalValue());
 			}
 			if (type == CoreDatatype.XSD.BOOLEAN && scalar.coreDatatype() == CoreDatatype.XSD.BOOLEAN) {
 				Boolean value = scalar.booleanValue();

@@ -726,6 +726,44 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
+	void decimalScaleMasksSpecializeCodeAndRebindThresholds() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var operand = new Operand[] { Operand.col(0) };
+		var domain = new EnumerateDomain(0, 0);
+		String previous = null;
+		for (int scales : List.of(4, 31)) {
+			var decimal = new KernelScalar.PackedDecimal(scales, CompareOp.GE, 0);
+			var ir = new Kernel(1, List.of(domain, new FilterValue(0, operand, true, null, binding, decimal)), emit(0));
+			assertNotEquals(previous, ir.shapeKey());
+			previous = ir.shapeKey();
+			assertTrue(LmdbNativeKernelEmitter.emit(ir).contains(decimal.javaExpression()));
+			assertTrue(decimal.javaExpression().contains("a0 >>> 16"));
+			assertEquals(scales == 31, decimal.javaExpression().contains(" * "));
+			var execution = KernelCompilationTestSupport.compile(ir);
+			try {
+				long[] ids = { Values.packCompactExact(-12, 2, true), Values.packCompactExact(12, 2, true),
+						Values.packCompactExact(2, scales == 31 ? 0 : 2, true) };
+				long[] keys = scales == 31 ? new long[] { -1200, 1200, 20000 } : new long[] { -12, 12, 2 };
+				for (long threshold : new long[] { -12, 0, 12, 13, 1201 }) {
+					long[] constants = { threshold };
+					execution.bind(context().constants(constants).domains(ids).hooks(null).build());
+					long[] output = new long[1];
+					for (int i = 0; i < ids.length; i++) {
+						assertEquals(keys[i] >= threshold, decimal.test(ids[i], constants));
+						if (keys[i] >= threshold) {
+							assertEquals(1, execution.fill(output, 1));
+							assertEquals(ids[i], output[0]);
+						}
+					}
+					assertEquals(0, execution.fill(output, 1));
+				}
+			} finally {
+				execution.close();
+			}
+		}
+	}
+
+	@Test
 	void negationSeparatesKernelShapesAndRebindsTheOperand() throws Exception {
 		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
 		var below = new KernelScalar.PackedComparison(ValueIds.T_ORD_INTEGER, CompareOp.LT, 0);

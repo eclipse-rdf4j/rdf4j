@@ -594,6 +594,28 @@ final class LmdbIntegerSums {
 
 	private record Histogram(long[] values, long tags, boolean validatedInline) implements LiteralHistogram {
 		@Override
+		public int packedDecimalScales() {
+			if (!validatedInline || tags != DECIMAL_MASK) {
+				return 0;
+			}
+			// One tag pair followed by the compact decimal subtotal and scale weights.
+			int tag = firstTag(values);
+			long remaining = values[tag];
+			int mask = 0;
+			for (int scale = 0; scale < FACTORS.length; scale++) {
+				long weight = values[tag + 2 + 4 + scale];
+				if (weight < 0 || weight > remaining) {
+					return 0;
+				}
+				if (weight != 0) {
+					mask |= 1 << scale;
+					remaining -= weight;
+				}
+			}
+			return remaining == 0 ? mask : 0;
+		}
+
+		@Override
 		public long count(long selectedTags, boolean distinct) {
 			long result = 0;
 			for (long bits = selectedTags & tags; bits != 0; bits &= bits - 1) {

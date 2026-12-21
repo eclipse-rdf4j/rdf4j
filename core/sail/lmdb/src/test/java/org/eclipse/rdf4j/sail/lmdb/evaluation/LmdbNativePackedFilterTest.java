@@ -40,6 +40,88 @@ class LmdbNativePackedFilterTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void decimalFiltersPreserveScaleAndMultiplicity(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var graph = VF.createIRI("urn:g");
+		var s = VF.createIRI("urn:s");
+		var p = VF.createIRI("urn:price");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (var label : List.of("-140737488355328", "-1.2345", "-0.01", "0.0", "0.0001", "1.2",
+						"1.20", "1.200", "1.2000", "140737488355327", "2.31")) {
+					con.add(s, p, VF.createLiteral(new BigDecimal(label)));
+				}
+				con.add(s, p, VF.createLiteral(new BigDecimal("1.20")), graph);
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String filter : List.of("?o >= 1.20", "1.2 = ?o", "?o != 1.20000", "-0.01001 < ?o",
+					"?o <= -1.23451", "?o < -1.2345", "?o > 0", "?o = 1.20001", "?o != -0.00001",
+					"?o < 999999999999999999999.9", "?o >= -999999999999999999999.9",
+					"!(?o < -0.01 || ?o >= 2.31)")) {
+				for (String strategy : List.of("irKernel", "irKernelInterpreted", "batch", "nestedLoop", "count")) {
+					boolean count = strategy.equals("count");
+					String text = (count ? "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)" : "SELECT ?s ?o")
+							+ " WHERE { ?s <urn:price> ?o FILTER (" + filter + ") }";
+					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+					if (!count) {
+						query.setForcedLmdbExecutionStrategy(strategy);
+					}
+					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+						assertThat(QueryResults.asList(a)).as("%s %s", strategy, filter)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					String plan = query.explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan).as("%s %s", strategy, filter)
+							.contains(count ? "packedFusedRootsActual=11" : "packedFusedValuesActual=");
+					if (strategy.startsWith("irKernel")) {
+						assertThat(plan).contains("packedDirectComparisonsActual=", "nativeExecutionPath=" + strategy)
+								.doesNotContain("nativeExecutionPath=" + strategy + "Interpreted");
+					}
+				}
+			}
+			var exceptional = VF.createLiteral(new BigDecimal("1.20001"));
+			for (int step = 0; step < 3; step++) {
+				if (step < 2) {
+					for (var con : List.of(actual, generic)) {
+						if (step == 0) {
+							con.add(s, p, exceptional);
+						} else {
+							con.remove(s, p, exceptional);
+						}
+					}
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				} else {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				}
+				for (String operand : List.of("1.20001", "1.20001E0")) {
+					String text = "SELECT ?o WHERE { ?s <urn:price> ?o FILTER (?o >= " + operand + ") }";
+					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+					query.setForcedLmdbExecutionStrategy("irKernel");
+					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+						assertThat(QueryResults.asList(a)).containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					String plan = query.explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan.contains("packedDirectComparisonsActual=")).as("%s at %d", operand, step)
+							.isEqualTo(step > 0 && operand.equals("1.20001"));
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
 	void orderedCutsFollowPromotedValueComparison() {
 		long limit = ValueIds.ORDERED_BIAS;
 		for (long pivot : new long[] { -limit, -(1L << 53), -(1L << 24), 0, 1L << 24, 1L << 53, limit }) {

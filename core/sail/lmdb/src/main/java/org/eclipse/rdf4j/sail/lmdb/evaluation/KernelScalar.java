@@ -133,6 +133,49 @@ final class KernelScalar {
 		}
 	}
 
+	/** Compare at the largest proven scale without changing the ID or its observable lexical scale. */
+	record PackedDecimal(int scales, CompareOp op, int index) implements PackedExpression {
+		private static final int[] POWERS = { 1, 10, 100, 1000, 10000 };
+
+		static boolean matches(int scales, CompareOp op, long id, long threshold) {
+			int target = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales);
+			long key = LmdbNativeValueCodec.inlineDecimalCoefficient(id)
+					* POWERS[target - LmdbNativeValueCodec.inlineDecimalScale(id)];
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, threshold), op);
+		}
+
+		@Override
+		public boolean test(long id, long[] constants) {
+			return matches(scales, op, id, constants[index]);
+		}
+
+		@Override
+		public String javaExpression() {
+			String coefficient = "((a0 >>> 16) ^ -((a0 >>> 15) & 1L))";
+			int target = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales);
+			if (Integer.bitCount(scales) > 1) {
+				String factor = "1";
+				for (int s = target - 1; s >= 0; s--) {
+					if ((scales & (1 << s)) != 0) {
+						factor = "((a0 >>> 7 & 255L) == " + s + " ? " + POWERS[target - s] + " : " + factor + ")";
+					}
+				}
+				coefficient += " * " + factor;
+			}
+			return "(" + coefficient + " " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " c" + index + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append("decimal/").append(scales).append(',').append(op).append(",c").append(index);
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			requirements.constantIndex(index);
+		}
+	}
+
 	/** A complete inline string is at most six big-endian UTF-8 bytes above the length byte and ID tag. */
 	record PackedString(Kind kind, int width, int index) implements PackedExpression {
 		@Override
