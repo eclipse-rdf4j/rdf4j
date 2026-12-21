@@ -736,8 +736,11 @@ test('long lists bound the card and the optional overlay, and keep off-card RDF 
 
 test('paths use RDF endpoints for both a row relationship and a path through the hidden spine', async ({ page }) => {
     await openGraph(page);
+    // The details card a click opens lies over Project and takes clicks once it has arrived, so a Shift-click reaches
+    // Project only while the card arrives. Project joins the selection from the keyboard, whatever lies over it.
+    const addProject = () => node(page, EX + 'project').press('Shift+Enter');
     await row(card(page), 3).click();
-    await node(page, EX + 'project').click({ modifiers: ['Shift'] });
+    await addProject();
     await page.locator('summary[aria-label="Open workspace tools"]').click();
     await page.getByRole('button', { name: /Paths and groups/ }).click();
     await page.getByRole('button', { name: 'Find shortest path' }).click();
@@ -749,7 +752,7 @@ test('paths use RDF endpoints for both a row relationship and a path through the
     await expect(clear).toHaveText('Clear selection');
     await clear.click();
     await node(page, EX + 'owner').click();
-    await node(page, EX + 'project').click({ modifiers: ['Shift'] });
+    await addProject();
     await page.getByRole('button', { name: 'Find shortest path' }).click();
     await expect(card(page)).not.toHaveClass(/\bcollection\b/);
     await expect(relation(page, '<_:members-1>', RDF + 'first', EX + 'alice')).toHaveClass(/is-on-path/);
