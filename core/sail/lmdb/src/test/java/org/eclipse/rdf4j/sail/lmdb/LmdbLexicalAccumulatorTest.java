@@ -36,6 +36,103 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbLexicalAccumulatorTest {
 	@Test
+	void commonFoldedGramsRetainSmallIntersectionAcrossWorkers() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var first = LmdbTrigramIndex.create(account);
+				var second = LmdbTrigramIndex.create(account);
+				var merged = LmdbTrigramIndex.create(account)) {
+			String[] grams = { "hel", "elm", "lme", "met" };
+			for (int i = 0; i < 4095; i++) {
+				for (int g = 0; g < grams.length; g++) {
+					char[] label = (grams[g] + i).toCharArray();
+					first.add(1L + i * grams.length + g, label, label.length, 1);
+				}
+			}
+			assertArrayEquals(new long[0], first.candidates("helmet", true));
+			// Both IDs satisfy every gram, but only one passes the complete expression.
+			char[] separated = "hel elm lme met".toCharArray();
+			first.add(20000, separated, separated.length, 1);
+			assertArrayEquals(new long[] { 20000 }, first.candidates("helmet", true));
+			second.add(20001, "HelMet".toCharArray(), 6, 3);
+			merged.merge(first);
+			merged.merge(second);
+			// The 4,097th ID in every list must survive intersection even when the result
+			// of enumerating an individual gram would exceed the consumer's workspace.
+			assertArrayEquals(new long[] { 20000, 20001 }, merged.candidates("helmet", true));
+			assertArrayEquals(new long[] { 20000 }, first.candidates("helmet", true));
+			assertArrayEquals(new long[] { 20001 }, second.candidates("helmet", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void saturatedFoldedIntersectionSurvivesSegmentBoundariesAndRefusal() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var base = LmdbTrigramIndex.create(account);
+				var changed = LmdbTrigramIndex.create(account)) {
+			// None of the four anchors can be returned on its own. High-bit keys and
+			// sparse ranges prevent a bitmap addressed by the raw store ID.
+			String[] grams = { "hel", "elm", "lme", "met" };
+			for (int i = 0; i < 4097; i++) {
+				for (int g = 0; g < grams.length; g++) {
+					char[] label = (grams[g] + i).toCharArray();
+					base.add(Long.MIN_VALUE + ((long) i << 32) + g + 1, label, label.length, 1);
+				}
+			}
+			assertArrayEquals(new long[0], base.candidates("helmet", true));
+			base.add(65535, "HeLmEt".toCharArray(), 6, 2);
+			base.add(65536, "HELMET".toCharArray(), 6, 3);
+			assertArrayEquals(new long[] { 65535, 65536 }, base.candidates("helmet", true));
+			changed.merge(base);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				changed.add(65537, "helmet".toCharArray(), 6, 1);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			// No complete anchor remains in the new generation. The old snapshot still owns its lists.
+			assertNull(changed.candidates("helmet", true));
+			assertArrayEquals(new long[] { 65535, 65536 }, base.candidates("helmet", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void mergedIntersectionPreservesWideOffsetsAndReversedSegmentOrder() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long inside = 3_280_000_200L;
+		try (var merged = LmdbTrigramIndex.create(account)) {
+			try (var left = LmdbTrigramIndex.create(account);
+					var right = LmdbTrigramIndex.create(account)) {
+				left.add(7, "helm".toCharArray(), 4, 1);
+				for (int i = 0; i < 8192; i++) {
+					// The span of each reversed batch exceeds signed int range.
+					long id = 100L + (8191L - i) * 800000L;
+					char[] prefix = ("hel" + i).toCharArray();
+					char[] suffix = ("elm" + i).toCharArray();
+					right.add(id, prefix, prefix.length, 1);
+					right.add(id + 1, suffix, suffix.length, 1);
+					if (i == 4094) {
+						right.add(inside, "Helm".toCharArray(), 4, 2);
+					}
+				}
+				right.add(300, "HELM".toCharArray(), 4, 1);
+				merged.merge(left);
+				merged.merge(right);
+				assertArrayEquals(new long[] { 300, inside }, right.candidates("helm", true));
+			}
+			assertArrayEquals(new long[] { 7, 300, inside }, merged.candidates("helm", true));
+			try (var folded = LmdbTrigramIndex.create(account)) {
+				folded.merge(merged);
+				folded.add(400, "hELm".toCharArray(), 4, 1);
+				assertArrayEquals(new long[] { 7, 300, 400, inside }, folded.candidates("helm", true));
+				assertArrayEquals(new long[] { 7, 300, inside }, merged.candidates("helm", true));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void incompletePostingsCannotDriveScansAndReleaseUnusablePayloads() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var pinned = LmdbTrigramIndex.create(account);

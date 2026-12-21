@@ -537,6 +537,65 @@ class LmdbNativeValueRunAggregateTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@DefaultLocale("en")
+	void largeIndividualPostingsStillDriveSelectiveFoldedSearch(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var actual = repository.getConnection()) {
+			var vf = actual.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var other = vf.createIRI("urn:other");
+			var item = vf.createIRI("urn:item");
+			var type = vf.createIRI("urn:type");
+			var company = vf.createIRI("urn:company");
+			var match = vf.createLiteral("HeLMeT", "en");
+			String[] grams = { "hel", "elm", "lme", "met" };
+			actual.begin();
+			// Cross the large-domain admission threshold with unrelated values. The four
+			// separate grams each exceed the posting limit before the only true match.
+			for (int i = 0; i < 262144; i++) {
+				String prefix = i < 4 * 4097 ? grams[i % 4] : "other";
+				actual.add(other, label, vf.createLiteral(prefix + i, "en"));
+			}
+			actual.add(other, label, vf.createLiteral("hel elm lme met", "en"));
+			actual.add(item, label, match);
+			actual.add(item, label, match, company);
+			actual.add(other, vf.createIRI("urn:unrelated"), match);
+			actual.add(item, type, company);
+			actual.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = " WHERE { ?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
+			String select = "SELECT ?item ?label" + body;
+			String join = select.replace("WHERE {", "WHERE { ?item <urn:type> <urn:company> .");
+			for (String query : List.of(select, join, select + " LIMIT 1")) {
+				try (var result = actual.prepareTupleQuery(query).evaluate()) {
+					assertThat(result.stream().toList()).hasSize(query.endsWith("LIMIT 1") ? 1 : 2)
+							.allSatisfy(binding -> {
+								assertThat(binding.getValue("item")).isEqualTo(item);
+								assertThat(binding.getValue("label")).isEqualTo(match);
+							});
+				}
+			}
+			String count = "SELECT (COUNT(*) AS ?n)" + body;
+			assertThat(languageCount(actual, count)).isEqualTo(2);
+			for (String query : List.of(select, join, select + " LIMIT 1")) {
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(query)
+						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			}
+			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalCandidateScansActual=1", "lexicalCandidateIdsActual=2",
+							"predicatePostingCountsActual=1");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@DefaultLocale("en")
 	void countsUnseenTrigramsOnLargeIncomingDomains(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

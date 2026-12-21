@@ -26,6 +26,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private static final int ASCII_LETTERS = 52;
 	private static final int MAX_EXTRA = 76;
 	private static final int POSTING_LIMIT = 4096;
+	// Bound the number of batches revisited by a probe, independent of the shared memory account.
+	private static final int MAX_BATCHES = 16;
 	private final int[] extra;
 	private final int letters;
 	private final int literals;
@@ -61,7 +63,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		bytes = directory.bytes();
 	}
 
-	private static Charge reserve(LmdbAdjacencyMemoryAccount account, long bytes) {
+	static Charge reserve(LmdbAdjacencyMemoryAccount account, long bytes) {
 		return LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
 				? account.tryCharge(MemoryKind.LEXICAL_SEARCH, bytes)
 				: null;
@@ -262,7 +264,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		int slot = position & (WIDTH - 1);
 		var list = block.postings[slot];
 		int size = list == null || block.sizes[slot] < 0 ? block.sizes[slot] : list.size;
-		if (size < 0 || size > output.length) {
+		if (size < 0 || size > output.length || list != null && list.sealed != null) {
 			return -1;
 		}
 		System.arraycopy(list == null ? block.ids : list.ids, list == null ? slot * LIMIT : 0, output, 0, size);
@@ -290,12 +292,25 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		long[] result = new long[POSTING_LIMIT];
 		long[] next = new long[POSTING_LIMIT];
+		Posting[] large = null;
+		int anchors = 0;
 		int size = -1, a = BEFORE_START, b = BEFORE_START;
 		for (int i = 0; i < needle.length();) {
 			int c = needle.codePointAt(i);
 			i += Character.charCount(c);
 			int last = folded(c);
 			int n = copyFolded(a, b, last, size < 0 ? result : next);
+			if (n < 0 && size < 0 && compatible && (a | b | last) >= 0) {
+				int position = foldedBase + (a * foldedWidth + b) * foldedWidth + last;
+				var block = blocks[position >>> SHIFT];
+				var posting = block == null ? null : block.postings[position & (WIDTH - 1)];
+				if (posting != null && posting.sealed != null) {
+					if (large == null) {
+						large = new Posting[4];
+					}
+					anchors = selectAnchor(large, anchors, posting);
+				}
+			}
 			a = b;
 			b = last;
 			if (n < 0) {
@@ -319,7 +334,94 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				break;
 			}
 		}
+		if (size < 0 && anchors > 1) {
+			size = intersect(large, anchors, result, next);
+		}
 		return size < 0 ? null : Arrays.copyOf(result, size);
+	}
+
+	// Additional grams are optional constraints. Prefer the smallest complete input batches.
+	private static int selectAnchor(Posting[] postings, int count, Posting candidate) {
+		int at = 0;
+		while (at < count && postings[at].sealed.count <= candidate.sealed.count) {
+			if (postings[at] == candidate) {
+				return count;
+			}
+			at++;
+		}
+		if (at < postings.length) {
+			int end = Math.min(count + 1, postings.length);
+			System.arraycopy(postings, at, postings, at + 1, end - at - 1);
+			postings[at] = candidate;
+			return end;
+		}
+		return count;
+	}
+
+	// Each drive batch is independent. Probe *all* segments of the other postings before
+	// eliminating any ID. A single oversized batch result declines before exposing any rows.
+	private static int intersect(Posting[] lists, int count, long[] output, long[] batch) {
+		long[] hits = new long[POSTING_LIMIT / Long.SIZE];
+		int used = 0;
+		Posting driver = lists[0];
+		var sealed = driver.sealed;
+		int size = driver.size;
+		System.arraycopy(driver.ids, 0, batch, 0, size);
+		while (true) {
+			Arrays.sort(batch, 0, size);
+			for (int i = 1; i < count && size > 0; i++) {
+				Arrays.fill(hits, 0);
+				Posting probe = lists[i];
+				for (int j = 0; j < probe.size; j++) {
+					hit(batch, size, probe.ids[j], hits);
+				}
+				for (var part = probe.sealed; part != null; part = part.previous) {
+					if (Thread.currentThread().isInterrupted()) {
+						return -1;
+					}
+					for (int j = 0; j < POSTING_LIMIT; j++) {
+						hit(batch, size, part.id(j), hits);
+					}
+				}
+				int retained = 0;
+				for (int j = 0; j < size; j++) {
+					if ((hits[j >>> 6] & (1L << j)) != 0) {
+						batch[retained++] = batch[j];
+					}
+				}
+				size = retained;
+			}
+			if (size > output.length - used) {
+				return -1;
+			}
+			System.arraycopy(batch, 0, output, used, size);
+			used += size;
+			if (sealed == null) {
+				break;
+			}
+			for (int j = 0; j < POSTING_LIMIT; j++) {
+				batch[j] = sealed.id(j);
+			}
+			sealed = sealed.previous;
+			size = POSTING_LIMIT;
+		}
+		Arrays.sort(output, 0, used);
+		int distinct = 0;
+		for (int i = 0; i < used; i++) {
+			if (distinct == 0 || output[distinct - 1] != output[i]) {
+				output[distinct++] = output[i];
+			}
+		}
+		return distinct;
+	}
+
+	private static void hit(long[] batch, int size, long id, long[] hits) {
+		if (id >= batch[0] && id <= batch[size - 1]) {
+			int at = Arrays.binarySearch(batch, 0, size, id);
+			if (at >= 0) {
+				hits[at >>> 6] |= 1L << at;
+			}
+		}
 	}
 
 	private void mark(int index, long id, long delta) {
@@ -334,14 +436,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		block.seen[slot] = stamp;
 		if (index >= foldedBase) {
-			block.record(slot, id, true);
+			block.record(slot, id, true, index < wildcardBase);
 			return;
 		}
 		block.counts[slot] += delta;
 		if (block.counts[slot] == 0) {
 			block.sizes[slot] = 0;
 		} else if (delta > 0) {
-			block.record(slot, id, false);
+			block.record(slot, id, false, false);
 		}
 	}
 
@@ -401,7 +503,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				} else {
 					Block dest = writable(b);
 					if (dest != null) {
-						dest.merge(source, foldedBase - (b << SHIFT));
+						dest.merge(source, foldedBase - (b << SHIFT), wildcardBase - (b << SHIFT));
 					}
 				}
 			}
@@ -422,6 +524,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		private final LmdbAdjacencySharedCharge charge;
 		private final long[] ids;
 		private final Object owner;
+		private LmdbLexicalPostingBlock sealed;
 		private int size;
 
 		Posting(Charge reservation, int capacity, Object owner) {
@@ -431,7 +534,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 
 		long bytes() {
-			return 256L + ids.length * Long.BYTES;
+			return charge.bytes() + (sealed == null ? 0 : sealed.bytes);
+		}
+
+		void release() {
+			if (charge.releaseLast() && sealed != null) {
+				sealed.release();
+			}
 		}
 	}
 
@@ -467,7 +576,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (charge.releaseLast()) {
 				for (Posting list : postings) {
 					if (list != null) {
-						list.charge.close();
+						list.release();
 					}
 				}
 			}
@@ -481,11 +590,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (old != null) {
 				postings[slot] = null;
 				postingBytes -= old.bytes();
-				old.charge.close();
+				old.release();
 			}
 		}
 
-		private void append(int slot, long id) {
+		private void append(int slot, long id, boolean segment) {
 			Posting old = postings[slot];
 			int size = old == null ? LIMIT : old.size;
 			if (old != null && old.ids[size - 1] == id) {
@@ -493,15 +602,37 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			if (old == null || old.owner != owner || size == old.ids.length) {
 				int capacity = old == null || size == old.ids.length ? size * 2 : old.ids.length;
-				var reservation = capacity > POSTING_LIMIT ? null : reserve(account, 256L + capacity * Long.BYTES);
+				boolean seal = capacity > POSTING_LIMIT;
+				if (seal) {
+					if (!segment || old.sealed != null && old.sealed.count >= MAX_BATCHES - 1) {
+						invalidate(slot);
+						return;
+					}
+					capacity = LIMIT * 2;
+				}
+				var reservation = reserve(account, 256L + capacity * Long.BYTES);
 				if (reservation == null) {
 					invalidate(slot);
 					return;
 				}
 				try {
 					var copy = new Posting(reservation, capacity, owner);
-					System.arraycopy(old == null ? ids : old.ids, old == null ? slot * LIMIT : 0, copy.ids, 0, size);
-					copy.size = size;
+					if (seal) {
+						copy.sealed = LmdbLexicalPostingBlock.seal(account, old.ids, old.sealed);
+						if (copy.sealed == null) {
+							reservation.close();
+							invalidate(slot);
+							return;
+						}
+					} else {
+						System.arraycopy(old == null ? ids : old.ids, old == null ? slot * LIMIT : 0, copy.ids, 0,
+								size);
+						copy.size = size;
+						if (old != null && old.sealed != null) {
+							old.sealed.retain();
+							copy.sealed = old.sealed;
+						}
+					}
 					postings[slot] = copy;
 					postingBytes += copy.bytes();
 				} catch (RuntimeException | Error failure) {
@@ -510,7 +641,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 				if (old != null) {
 					postingBytes -= old.bytes();
-					old.charge.close();
+					old.release();
 				}
 			}
 			var list = postings[slot];
@@ -521,7 +652,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 		// Saturation forfeits the list, never the count. Deletions can leave stale candidates.
 		// Consumers must confirm visibility before reading a label and use its current run size.
-		void record(int slot, long id, boolean expand) {
+		void record(int slot, long id, boolean expand, boolean segment) {
 			int size = sizes[slot];
 			if (size < 0) {
 				return;
@@ -533,7 +664,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 			}
 			if (size == LIMIT && id != 0 && expand) {
-				append(slot, id);
+				append(slot, id, segment);
 			} else if (size == LIMIT || id == 0) {
 				invalidate(slot);
 			} else {
@@ -542,16 +673,27 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 
-		void merge(Block source, int firstFolded) {
+		void merge(Block source, int firstFolded, int firstWildcard) {
 			for (int i = 0; i < WIDTH; i++) {
 				counts[i] += source.counts[i];
 				if (source.sizes[i] < 0) {
 					invalidate(i);
 				} else {
 					var list = source.postings[i];
+					for (var batch = list == null ? null : list.sealed; batch != null
+							&& sizes[i] >= 0; batch = batch.previous) {
+						var current = postings[i];
+						if (current != null && current.size == POSTING_LIMIT && batch.sameIds(current.ids)) {
+							continue;
+						}
+						for (int j = 0; j < POSTING_LIMIT && sizes[i] >= 0; j++) {
+							record(i, batch.id(j), true, true);
+						}
+					}
 					int length = list == null ? source.sizes[i] : list.size;
 					for (int j = 0; j < length && sizes[i] >= 0; j++) {
-						record(i, list == null ? source.ids[i * LIMIT + j] : list.ids[j], i >= firstFolded);
+						record(i, list == null ? source.ids[i * LIMIT + j] : list.ids[j], i >= firstFolded,
+								i < firstWildcard);
 					}
 				}
 			}
