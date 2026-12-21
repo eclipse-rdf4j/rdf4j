@@ -30,7 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /** A pure, single-slot restriction. Only the immutable recipe can cross a worker boundary. */
 record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedKinds, StoredString stored,
-		MaskTree tree) {
+		MaskTree tree, boolean str) {
 	// Scratch row, bounded compiled expression and the direct-mapped ID cache. Decoded values are charged separately.
 	static final long WORKSPACE_BYTES = 32768L;
 
@@ -56,12 +56,12 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				var expression = plan.expression();
 				if (expression instanceof And || expression instanceof Or) {
 					var tree = MaskTree.compile(plan, slot, expression, MaskTree.MAX_LEAVES);
-					return tree == null ? null : new LmdbNativeStructuralFilter(slot, plan, -1, null, tree);
+					return tree == null ? null : new LmdbNativeStructuralFilter(slot, plan, -1, null, tree, false);
 				}
 				return lexical(plan, slot, expression);
 			}
 		}
-		return new LmdbNativeStructuralFilter(slot, plan, accepted, null, null);
+		return new LmdbNativeStructuralFilter(slot, plan, accepted, null, null, false);
 	}
 
 	/** Probe eligibility only. The reader still needs an exact membership decision at every position. */
@@ -92,7 +92,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 	long singleKey() {
 		var operation = pageOperation();
-		return operation == null ? 0 : operation.trigramKey();
+		return operation == null ? 0 : operation.membershipKey(str);
 	}
 
 	NativeLexicalOps pageOperation() {
@@ -205,7 +205,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		var op = leaf.stored == null && expression instanceof Regex regex
 				? NativeLexicalInteger.regexOperation(regex)
 				: leaf.pageOperation();
-		return op == null ? 0 : op.trigramKey();
+		return op == null ? 0 : op.membershipKey(leaf.str);
 	}
 
 	private static LmdbNativeStructuralFilter lexical(NativeScalarPlan plan, int slot, ValueExpr expression) {
@@ -248,7 +248,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				|| plan.frozenSlotResolver().slot(var.getName()) != slot) {
 			return null;
 		}
-		return new LmdbNativeStructuralFilter(slot, plan, -1, stored, null);
+		return new LmdbNativeStructuralFilter(slot, plan, -1, stored, null, str);
 	}
 
 	/** Only unflagged fixed-width patterns with optional start anchor and dot wildcards. */
@@ -389,7 +389,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		private Bound(RowState scratch, LmdbNativeCompiledBoolean exact, LmdbNativeValueCodec codec) {
 			var operation = pageOperation();
 			reducer = operation == null ? null : operation.pageReducer();
-			trigram = operation == null ? 0 : operation.trigramKey();
+			trigram = operation == null ? 0 : operation.membershipKey(str);
 			var store = reducer == null || codec == null ? null : codec.storeForSource(scratch.source);
 			dictionary = store != null && !store.getFormat().isLegacy()
 					&& scratch.termAuthority() instanceof LmdbNativeTermAuthority owned && owned.ownsStoreIds(store)

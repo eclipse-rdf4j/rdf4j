@@ -98,8 +98,7 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 				&& both.size() == 1 && reverse.rootFilters == 1) {
 			var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(both.getFirst().filter),
 					pattern.o.slot);
-			var operation = filter == null ? null : filter.pageOperation();
-			long key = operation == null ? 0 : operation.trigramKey();
+			long key = filter == null ? 0 : filter.singleKey();
 			if (key != 0) {
 				double skipped = row.source.estimatedTrigramRejection(pattern.p.constant, key);
 				if (skipped > 0 && skipped <= 1) {

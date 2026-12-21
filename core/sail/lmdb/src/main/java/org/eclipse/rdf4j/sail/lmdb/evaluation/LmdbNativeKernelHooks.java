@@ -397,6 +397,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		int sumOfTrue = -1;
 		boolean reduceLengths = false;
 		NativeLexicalOps scan = null;
+		long membershipKey = 0;
 		LmdbNativeStructuralFilter.MaskTree tree = null;
 		if (filter >= 0) {
 			var hook = filters[filter];
@@ -412,6 +413,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				var single = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(hook.source.filter),
 						hook.argSlots[0]);
 				scan = single == null ? null : single.pageOperation();
+				if (scan != null) {
+					membershipKey = scan.membershipKey(single.str());
+				}
 				tree = single == null ? null : single.tree();
 			}
 			// A suffix or CONTAINS scan can still learn bounds from the dictionary records it already reads.
@@ -460,11 +464,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				program.membership(tree, maskInputs, filters[filter].source.filter);
 			}
 		} else if (program != null && scan != null) {
-			if (filter >= 0 && scan.trigramKey() != 0) {
+			if (membershipKey != 0) {
 				if (matchingRows == null && memory.tryReserve(160L)) {
 					matchingRows = new long[16];
 				}
-				program.membership(scan.trigramKey(), matchingRows);
+				program.membership(membershipKey, matchingRows);
 			}
 			program.scan(scan, filter < 0 ? null : filters[filter].source.filter);
 			if (!adjacencyRequests[adjacency].bySubject) {

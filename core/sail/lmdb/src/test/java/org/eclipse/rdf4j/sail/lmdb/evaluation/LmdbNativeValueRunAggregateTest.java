@@ -18,6 +18,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.util.HashSet;
 import java.util.List;
 import java.util.function.IntPredicate;
 
@@ -367,6 +368,99 @@ class LmdbNativeValueRunAggregateTest {
 						assertThat(plan).as(test.text()).doesNotContain("lexicalMembershipPagesActual=");
 					}
 				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
+	void shortMembershipKeysPreserveOperationsCoercionsAndScalarBoundaries() {
+		var keys = new HashSet<Long>();
+		String max = Character.toString(Character.MAX_CODE_POINT);
+		for (boolean str : new boolean[] { false, true }) {
+			for (String text : List.of("x", "\0x", "x\0", "\0", "\0\0", "\0\0\0", "🐾x", "x.y", max.repeat(3))) {
+				for (var op : List.of(NativeLexicalOps.starts(text), NativeLexicalOps.ends(text),
+						NativeLexicalOps.contains(text))) {
+					long key = op.membershipKey(str);
+					assertThat(key).isNotZero();
+					assertThat(keys.add(key)).isTrue();
+				}
+			}
+			assertThat(keys.add(NativeLexicalOps.regex("x.y").membershipKey(str))).isTrue();
+			assertThat(NativeLexicalOps.before("x").membershipKey(str)).isZero();
+			assertThat(NativeLexicalOps.contains("").membershipKey(str)).isZero();
+			assertThat(NativeLexicalOps.contains("abcd").membershipKey(str)).isZero();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void sharesShortFilterPositionsWithoutReplacingCharacterCounts(String strategy, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:short");
+			connection.begin();
+			for (int i = 0; i < 4097; i++) {
+				var subject = vf.createIRI("urn:s" + i);
+				String text = (i % 2 == 0 ? "x" : "") + i + (i % 5 == 0 ? "🐾x!" : "") + (i % 3 == 0 ? "x" : "");
+				var label = vf.createLiteral(text, "en");
+				connection.add(subject, p, label);
+				if (i % 4 == 0) {
+					connection.add(subject, p, label, p);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			record Condition(String expression, IntPredicate matches) {
+			}
+			for (var test : List.of(new Condition("STRSTARTS(?o,'x')", i -> i % 2 == 0),
+					new Condition("STRENDS(?o,'x')", i -> i % 3 == 0),
+					new Condition("CONTAINS(?o,'x')", i -> i % 2 == 0 || i % 3 == 0 || i % 5 == 0),
+					new Condition("CONTAINS(?o,'🐾x')", i -> i % 5 == 0),
+					new Condition("STRSTARTS(?o,'x') && (STRENDS(?o,'x') || CONTAINS(?o,'🐾x'))",
+							i -> i % 2 == 0 && (i % 3 == 0 || i % 5 == 0)))) {
+				String body = " WHERE { ?s <urn:short> ?o FILTER(" + test.expression() + ") }";
+				var select = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s" + body);
+				select.setForcedLmdbExecutionStrategy(strategy);
+				int[] seen = new int[4097];
+				try (var rows = select.evaluate()) {
+					while (rows.hasNext()) {
+						seen[Integer.parseInt(rows.next().getValue("s").stringValue().substring(5))]++;
+					}
+				}
+				int expected = 0;
+				for (int i = 0; i < seen.length; i++) {
+					int weight = !test.matches().test(i) ? 0 : i % 4 == 0 ? 2 : 1;
+					assertThat(seen[i]).as("%s subject %s", test.expression(), i).isEqualTo(weight);
+					expected += weight;
+				}
+				String plan = select.explain(Explanation.Level.Telemetry).toString();
+				assertThat(plan).as(test.expression())
+						.contains("lexicalMembershipPagesActual=")
+						.doesNotContain("nativeIrValueFilterEvaluationsActual=");
+				if (test.expression().contains("&&") && strategy.equals("irKernel")) {
+					assertThat(plan).contains("lexicalGeneratedMaskWordsActual=");
+				}
+				var count = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + body);
+				if (!test.expression().contains("🐾")) {
+					assertPositionCount(count, expected);
+					assertThat(count.explain(Explanation.Level.Telemetry).toString())
+							.contains("predicateCharacterCountsActual=1");
+				}
+				count.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+				assertPositionCount(count, expected);
+				assertThat(count.explain(Explanation.Level.Telemetry).toString())
+						.contains("lexicalMembershipPagesActual=")
+						.doesNotContain("dictionaryBatchRootsActual=");
 			}
 		} finally {
 			repo.shutDown();
@@ -1062,7 +1156,8 @@ class LmdbNativeValueRunAggregateTest {
 						assertThat(result.next().getValue("c").stringValue()).as(query).isEqualTo(operation[2]);
 					}
 					boolean reuse = !refuse && execution.equals(LmdbNativeStructuralCount.SERIAL)
-							&& (operation[1].contains("'xyz'") || operation[1].contains("'x.z'"));
+							&& (operation[1].contains("'xyz'") || operation[1].contains("'x.z'")
+									|| operation[1].contains("'^100'") || operation[1].contains("'🌲z'"));
 					assertThat(forced.explain(Explanation.Level.Telemetry).toString()).as(query)
 							.contains("nativeExecutionPath=" + execution)
 							.containsPattern(

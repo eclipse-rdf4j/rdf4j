@@ -111,6 +111,30 @@ final class NativeLexicalOps {
 		return kind == Kind.DOT ? literal | Long.MIN_VALUE : literal + 1;
 	}
 
+	// Membership is independent of the predicate's weighted character and trigram counts.
+	// Nonzero digits distinguish lengths and leading NULs. Four tags times (0x110001)^3 fits
+	// below the sign bit, which distinguishes STR coercion from literal-only evaluation.
+	long membershipKey(boolean str) {
+		if (pipeline != null || needle.length == 0 || needle.length > 3) {
+			return 0;
+		}
+		int tag = switch (kind) {
+		case CONTAINS -> 0;
+		case STARTS -> 1;
+		case ENDS -> 2;
+		case DOT -> 3;
+		default -> -1;
+		};
+		if (tag < 0) {
+			return 0;
+		}
+		long digits = 0;
+		for (int point : needle) {
+			digits = digits * (Character.MAX_CODE_POINT + 2L) + point + 1;
+		}
+		return (digits << 2) | tag | (str ? Long.MIN_VALUE : 0L);
+	}
+
 	CharacterMeasure characterMeasure() {
 		if (pipeline != null || needle.length != 1 || needle[0] >= 128) {
 			return null;
