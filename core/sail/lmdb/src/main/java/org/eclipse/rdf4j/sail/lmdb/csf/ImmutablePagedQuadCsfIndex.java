@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.csf;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -5983,6 +5984,26 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			CsfShard shard = owner.shardAt(candidate);
 			long localOrdinal = ordinal - owner.firstRowOrdinal(candidate);
 			return locateRow(shard, localOrdinal, 0, ordinal, null, true);
+		}
+
+		/**
+		 * Weighted physical integer subtotal for a half-open partition quad range, or null for incomplete page
+		 * coverage.
+		 */
+		@InternalUseOnly
+		public BigInteger integerRangeSum(long fromQuad, long toQuad, Runnable poll) {
+			owner.ensureOpen();
+			if (fromQuad < 0 || toQuad < fromQuad || toQuad > owner.partitionQuads(partition)) {
+				throw new IllegalArgumentException("invalid integer key range");
+			}
+			if (fromQuad == toQuad) {
+				return BigInteger.ZERO;
+			}
+			long offset = owner.directory.beforePartition(partition, true);
+			var total = new CsfIntegerSum();
+			return owner.directory.sum(total, offset + fromQuad, offset + toQuad, poll)
+					? total.value()
+					: null;
 		}
 
 		/** Exact physical quad rank, including all continuation pages of preceding keys. */

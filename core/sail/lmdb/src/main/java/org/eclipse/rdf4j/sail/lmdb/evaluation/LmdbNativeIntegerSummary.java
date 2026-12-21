@@ -36,7 +36,7 @@ final class LmdbNativeIntegerSummary {
 	private LmdbNativeIntegerSummary() {
 	}
 
-	private static List<BindingSet> countRange(SlotPlan input, AggregateSpec[] counts, RowState row)
+	private static List<BindingSet> reduceRange(SlotPlan input, AggregateSpec[] counts, RowState row)
 			throws IOException {
 		var filter = input instanceof FilterPlan f ? f : null;
 		if (!((filter == null ? input : filter.arg) instanceof PatternPlan pattern)
@@ -46,8 +46,17 @@ final class LmdbNativeIntegerSummary {
 		}
 		// cleanInput checks canonical backing IDs. Each incoming root is one RDF object term,
 		// even when a row spans pages or several contexts contain the same subject and object.
+		boolean weighted = false;
 		for (var count : counts) {
-			if (count.kind != AggKind.COUNT || count.resultDemand != NativeAggregateResultDemand.FULL_VALUE) {
+			if (count.resultDemand != NativeAggregateResultDemand.FULL_VALUE) {
+				return null;
+			}
+			if (!count.distinct && count.slot == pattern.o.slot
+					&& (count.kind == AggKind.SUM || count.kind == AggKind.AVG)) {
+				weighted = true;
+				continue;
+			}
+			if (count.kind != AggKind.COUNT) {
 				return null;
 			}
 			if (count.distinct) {
@@ -68,7 +77,8 @@ final class LmdbNativeIntegerSummary {
 				return null;
 			}
 			row.cancellation.check();
-			var ranges = filter == null ? List.of(pattern.range) : intervals(pattern, filter.filter);
+			var ranges = filter == null ? List.of(pattern.range)
+					: weighted ? sumIntervals(pattern, filter.filter) : intervals(pattern, filter.filter);
 			if (ranges == null) {
 				return null;
 			}
@@ -79,17 +89,28 @@ final class LmdbNativeIntegerSummary {
 				}
 				// A pushed interval already has exact physical bounds. A residual comparison
 				// needs a proof for all objects left after the bounded dictionary correction.
-				var exceptions = filter == null ? NO_EXCEPTIONS : integerExceptions(view);
-				if (exceptions == null) {
+				var exceptions = filter == null || weighted ? NO_EXCEPTIONS : integerExceptions(view);
+				if (exceptions == null || weighted && view.integerSum(false) == null) {
 					return null;
 				}
+				var sum = weighted ? new NativeExactIntegerSum() : null;
 				long roots = 0;
 				long quads = 0;
 				for (var range : ranges) {
 					row.cancellation.check();
-					var part = view.objectRangeCounts(range);
-					if (part == null) {
-						return null;
+					ObjectRangeCounts part;
+					if (weighted) {
+						var totals = view.integerRangeTotals(range);
+						if (totals == null) {
+							return null;
+						}
+						sum.add(totals.sum());
+						part = totals.counts();
+					} else {
+						part = view.objectRangeCounts(range);
+						if (part == null) {
+							return null;
+						}
 					}
 					roots = Math.addExact(roots, part.roots());
 					quads = Math.addExact(quads, part.quads());
@@ -103,8 +124,14 @@ final class LmdbNativeIntegerSummary {
 				}
 				var result = new QueryBindingSet(counts.length);
 				for (var count : counts) {
-					result.addBinding(count.name,
-							AggContext.integerLiteral(count.distinct ? matches.roots() : matches.quads()));
+					result.addBinding(count.name, switch (count.kind) {
+					case SUM -> sum.literal();
+					case AVG -> sum.average(matches.quads());
+					default -> AggContext.integerLiteral(count.distinct ? matches.roots() : matches.quads());
+					});
+				}
+				if (weighted) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerRangeSumsActual", ranges.size());
 				}
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "objectRangeCountsActual", ranges.size());
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyRangeRunsActual", matches.roots());
@@ -315,6 +342,33 @@ final class LmdbNativeIntegerSummary {
 		return result;
 	}
 
+	private static List<LmdbKeyRange> sumIntervals(PatternPlan pattern, NativeBooleanFilter filter) {
+		var condition = LmdbNativeStructuralPlan.inspect(filter);
+		if (condition instanceof FragmentTruthFilter fragment) {
+			condition = fragment.exactFilter();
+		}
+		if (!(condition instanceof BooleanCombinationFilter both) || !both.conjunction) {
+			return intervals(pattern, filter);
+		}
+		var left = intervals(pattern, both.left);
+		var right = intervals(pattern, both.right);
+		if (left == null || right == null || left.size() != 1 || right.size() != 1) {
+			return null;
+		}
+		var a = left.get(0);
+		var b = right.get(0);
+		byte[] low = a.lowKey();
+		byte[] high = a.highKeyExclusive();
+		if (low == null || b.lowKey() != null && Arrays.compareUnsigned(low, b.lowKey()) < 0) {
+			low = b.lowKey();
+		}
+		if (high == null || b.highKeyExclusive() != null && Arrays.compareUnsigned(high, b.highKeyExclusive()) > 0) {
+			high = b.highKeyExclusive();
+		}
+		return low != null && high != null && Arrays.compareUnsigned(low, high) >= 0 ? List.of()
+				: List.of(new LmdbKeyRange(low, high, "posc", TripleIndex.OBJ_IDX));
+	}
+
 	private static List<LmdbKeyRange> intervals(PatternPlan pattern, NativeBooleanFilter filter) {
 		var condition = LmdbNativeStructuralPlan.inspect(filter);
 		if (condition instanceof FragmentTruthFilter fragment) {
@@ -451,8 +505,9 @@ final class LmdbNativeIntegerSummary {
 	}
 
 	static List<BindingSet> reduce(SlotPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
-		if (aggregates.length > 0 && aggregates[0].kind == AggKind.COUNT) {
-			return countRange(input, aggregates, row);
+		if (aggregates.length > 0 && (aggregates[0].kind == AggKind.COUNT || input instanceof FilterPlan
+				|| input instanceof PatternPlan ranged && ranged.range != null)) {
+			return reduceRange(input, aggregates, row);
 		}
 		if (!(input instanceof PatternPlan pattern) || aggregates.length == 0
 				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)) {

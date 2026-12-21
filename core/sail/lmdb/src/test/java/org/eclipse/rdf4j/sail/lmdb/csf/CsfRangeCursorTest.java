@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import java.io.IOException;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
@@ -53,6 +54,47 @@ class CsfRangeCursorTest {
 				assertThat(uniform.quadsBeforeKey(row)).isEqualTo(2L * row);
 			}
 			assertThat(CompactCsfPageReader.DECODES.sum() - before).as("uniform rank payload reads").isZero();
+		}
+	}
+
+	@Test
+	void weightedSumsPreserveNegativeContinuedRowsAndImplicitKinds() {
+		long value = -ValueIds.ORDERED_BIAS + 5;
+		try (var index = CsfFragmentTestSupport.buildFragments(2, List.of(builder -> {
+			builder.beginRow(0, 0, 258);
+			builder.pair(386, 0);
+			builder.endRow();
+			builder.beginRow(1, 0, ValueIds.createId(ValueIds.T_ORD_INTEGER, 5));
+			for (int i = 0; i < 80000; i++) {
+				builder.pair(258, i);
+			}
+			builder.endRow();
+			builder.beginRow(1, 0, ValueIds.createId(ValueIds.T_ORD_INTEGER, 6));
+			builder.pair(386, 0);
+			builder.endRow();
+		}), (nativeBytes, javaBytes) -> () -> {
+		})) {
+			assertThat(index.keyDomain(0, 0).integerRangeSum(0, 1, null)).isNull();
+			var domain = index.keyDomain(1, 0);
+			var cursor = domain.pageCursor();
+			assertThat(domain.pageCount()).isGreaterThan(1);
+			while (cursor.advance()) {
+				assertThat(cursor.kindQuads(true, ValueIds.TERM_KIND_IRI)).isZero();
+				assertThat(cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL)).isEqualTo(cursor.quads());
+				assertThat(cursor.kindQuads(true, ValueIds.TERM_KIND_BNODE)).isZero();
+			}
+			long before = CompactCsfPageReader.DECODES.sum();
+			assertThat(domain.integerRangeSum(0, 80001, null))
+					.isEqualTo(BigInteger.valueOf(value).multiply(BigInteger.valueOf(80001)).add(BigInteger.ONE));
+			assertThat(CompactCsfPageReader.DECODES.sum()).isEqualTo(before);
+			assertThat(domain.integerRangeSum(1, 79999, null))
+					.isEqualTo(BigInteger.valueOf(value).multiply(BigInteger.valueOf(79998)));
+			assertThat(domain.integerRangeSum(0, 0, null)).isEqualTo(BigInteger.ZERO);
+			assertThatThrownBy(() -> domain.integerRangeSum(1, 80002, null))
+					.isInstanceOf(IllegalArgumentException.class);
+			assertThatThrownBy(() -> domain.integerRangeSum(1, 79999, () -> {
+				throw new IllegalStateException("cancelled");
+			})).hasMessage("cancelled");
 		}
 	}
 

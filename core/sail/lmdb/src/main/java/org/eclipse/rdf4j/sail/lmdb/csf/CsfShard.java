@@ -29,7 +29,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 final class CsfShard {
 
 	static final int MAX_PAGES = 4096;
-	static final long MODELED_JAVA_BYTES = 192;
+	static final long MODELED_JAVA_BYTES = 208;
 
 	private static final int MAGIC = 0x53435346; // SCSF
 	private static final int VERSION = 6;
@@ -82,6 +82,8 @@ final class CsfShard {
 	private final int pageCount;
 	private final long rowCount;
 	private final long quadCount;
+	final long integerLow;
+	final long integerHigh;
 	private final long firstRow;
 	private final long lastRow;
 	private final long pageRadixDescriptor;
@@ -115,6 +117,16 @@ final class CsfShard {
 		this.reservation = Objects.requireNonNull(reservation, "reservation");
 		this.summaries = address + summaryOffset(pageCount);
 		UnsafeAccess.putIntLE(address + INTEGER_ROWS_AT, integerGroups());
+		if (integerRunEnd(0) == pageCount) {
+			var total = new CsfIntegerSum();
+			for (int page = 0; page < pageCount; page++) {
+				addPage(total, page);
+			}
+			integerLow = total.low;
+			integerHigh = total.high;
+		} else {
+			integerLow = integerHigh = 0;
+		}
 		long graph = summaryLong(0, CompactCsfPageFormat.COMMON_CONTEXT_AT);
 		int rowKind = ValueIds.termKind(firstRow);
 		int neighborKind = ValueIds.termKind(summaryLong(0, FIRST_NEIGHBOR));
@@ -680,7 +692,66 @@ final class CsfShard {
 		return summaryLong(page, minimum ? MIN_VALUE : MAX_VALUE);
 	}
 
+	private boolean integerPage(int page) {
+		return (summaryInt(page, 0) & CompactCsfPageFormat.FLAG_ROW_EXTREMA) != 0
+				&& ValueIds.isOrderedInteger(pageFirstRow(page));
+	}
+
+	private void addPage(CsfIntegerSum total, int page) {
+		long bits = Integer.toUnsignedLong(summaryInt(page, KIND_COUNTS))
+				| (long) summaryInt(page, KIND_COUNTS + Integer.BYTES) << 32;
+		total.add(bits, summaryInt(page, KIND_COUNTS + Long.BYTES));
+	}
+
+	boolean sum(CsfIntegerSum total, long from, long to, Runnable poll) {
+		if (from == 0 && to == quadCount) {
+			if (integerRunEnd(0) != pageCount) {
+				return false;
+			}
+			total.add(integerLow, integerHigh);
+			return true;
+		}
+		for (int i = 0; i < pageCount; i++) {
+			if (poll != null && (i & 63) == 0) {
+				poll.run();
+			}
+			long start = pageFirstQuadOrdinal(i);
+			if (start >= to) {
+				break;
+			}
+			long end = start + summaryInt(i, CompactCsfPageFormat.QUAD_COUNT_AT);
+			if (end <= from) {
+				continue;
+			}
+			if (!integerPage(i)) {
+				return false;
+			}
+			if (start >= from && end <= to) {
+				addPage(total, i);
+				continue;
+			}
+			// Only the cut pages need root IDs and weights. Their quad ordinals include continuations.
+			var reader = new CompactCsfPageReader();
+			page(i, reader);
+			for (int row = 0; row < reader.rowCount() && start < to; row++) {
+				if (poll != null && (row & 63) == 0) {
+					poll.run();
+				}
+				long next = start + reader.rowQuadCount(row);
+				if (next > from) {
+					total.product(ValueIds.orderedIntegerValue(reader.rowAt(row)),
+							Math.min(to, next) - Math.max(from, start));
+				}
+				start = next;
+			}
+		}
+		return true;
+	}
+
 	long summaryKindQuads(int page, boolean rows, int kind) {
+		if (rows && integerPage(page) && kind >= ValueIds.TERM_KIND_IRI && kind <= ValueIds.TERM_KIND_BNODE) {
+			return kind == ValueIds.TERM_KIND_LITERAL ? summaryInt(page, CompactCsfPageFormat.QUAD_COUNT_AT) : 0;
+		}
 		int index = kind - ValueIds.TERM_KIND_IRI;
 		return index < 0 || index >= 3 ? -1
 				: summaryInt(page, KIND_COUNTS + (index + (rows ? 0 : 3)) * Integer.BYTES);

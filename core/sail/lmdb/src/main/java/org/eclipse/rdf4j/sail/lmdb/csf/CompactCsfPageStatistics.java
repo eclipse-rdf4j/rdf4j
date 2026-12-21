@@ -33,6 +33,7 @@ final class CompactCsfPageStatistics {
 	static final int BYTES = 88;
 	private static final int KINDS = 3;
 	private final int[] counts = new int[2 * KINDS];
+	private final CsfIntegerSum total = new CsfIntegerSum();
 	private long minNeighbor;
 	private long maxNeighbor;
 	private long minValueId;
@@ -50,6 +51,8 @@ final class CompactCsfPageStatistics {
 		if (uniformNeighbors) {
 			count(KINDS, data.neighbor(0), data.quadCount);
 		}
+		boolean integer = uniformRows && ValueIds.isOrderedInteger(data.row(0));
+		total.low = total.high = 0;
 		minDegree = Integer.MAX_VALUE;
 		maxDegree = 0;
 		for (int i = 0; i < data.rowCount; i++) {
@@ -58,6 +61,8 @@ final class CompactCsfPageStatistics {
 			maxDegree = Math.max(maxDegree, degree);
 			if (!uniformRows) {
 				count(0, data.row(i), degree);
+			} else if (integer) {
+				total.product(ValueIds.orderedIntegerValue(data.row(i)), degree);
 			}
 		}
 		minNeighbor = maxNeighbor = data.neighbor(0);
@@ -85,6 +90,12 @@ final class CompactCsfPageStatistics {
 		LeBytes.putInt(summary, MAX_ROW_DEGREE_AT, maxDegree);
 		for (int i = 0; i < counts.length; i++) {
 			LeBytes.putInt(summary, KIND_COUNTS_AT + i * Integer.BYTES, counts[i]);
+		}
+		// Uniform literal roots have implicit counts (0, 0, quads). Reuse those three words.
+		// The weighted sum of at most Integer.MAX_VALUE 56-bit values fits in signed 96 bits.
+		if (integer && extrema == CompactCsfPageFormat.FLAG_ROW_EXTREMA) {
+			LeBytes.putLong(summary, KIND_COUNTS_AT, total.low);
+			LeBytes.putInt(summary, KIND_COUNTS_AT + Long.BYTES, Math.toIntExact(total.high));
 		}
 		return extrema | (minDegree == maxDegree ? CompactCsfPageFormat.FLAG_UNIFORM_DEGREE : 0);
 	}
@@ -193,8 +204,21 @@ final class CompactCsfPageStatistics {
 			throw new IllegalStateException("malformed CSF page bounds");
 		}
 		int kinds = offset + KIND_COUNTS_AT;
-		validateKindCounts(summary, kinds, quadCount, firstRow,
-				(flags & CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND) != 0);
+		boolean integers = (flags & CompactCsfPageFormat.FLAG_ROW_EXTREMA) != 0 && ValueIds.isOrderedInteger(firstRow);
+		if (integers) {
+			long bits = LeBytes.getLong(summary, kinds);
+			long upper = LeBytes.getInt(summary, kinds + Long.BYTES);
+			if ((flags & CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND) == 0
+					|| firstRow != LeBytes.getLong(summary, offset + MIN_VALUE_ID_AT)
+					|| lastRow != LeBytes.getLong(summary, offset + MAX_VALUE_ID_AT)
+					|| compareProduct(upper, bits, firstRow, quadCount) < 0
+					|| compareProduct(upper, bits, lastRow, quadCount) > 0) {
+				throw new IllegalStateException("malformed CSF integer total");
+			}
+		} else {
+			validateKindCounts(summary, kinds, quadCount, firstRow,
+					(flags & CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND) != 0);
+		}
 		validateKindCounts(summary, kinds + KINDS * Integer.BYTES, quadCount, firstNeighbor,
 				(flags & CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND) != 0);
 		long first = LeBytes.getLong(summary, offset + MIN_VALUE_ID_AT);
@@ -205,6 +229,12 @@ final class CompactCsfPageStatistics {
 						|| ValueIds.getIdType(first) != ValueIds.getIdType(last)) {
 			throw new IllegalStateException("malformed CSF value extrema");
 		}
+	}
+
+	private static int compareProduct(long upper, long bits, long id, long weight) {
+		long value = ValueIds.orderedIntegerValue(id);
+		int cmp = Long.compare(upper, Math.multiplyHigh(value, weight));
+		return cmp != 0 ? cmp : Long.compareUnsigned(bits, value * weight);
 	}
 
 	private static void validateKindCounts(byte[] summary, int offset, int quadCount, long first, boolean uniform) {

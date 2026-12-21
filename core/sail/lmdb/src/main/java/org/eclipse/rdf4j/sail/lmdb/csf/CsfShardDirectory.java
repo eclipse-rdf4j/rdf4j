@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class CsfShardDirectory {
 	static final CsfShardDirectory EMPTY = new CsfShardDirectory();
-	static final int MODELED_NODE_BYTES = 128;
+	static final int MODELED_NODE_BYTES = 144;
 
 	private final AtomicInteger owners = new AtomicInteger();
 	final CsfShardDirectory left;
@@ -39,6 +39,8 @@ final class CsfShardDirectory {
 	final int pages;
 	final long rows;
 	final long quads;
+	private final long integerLow;
+	private final long integerHigh;
 	final long nativeBytes;
 	final long usedBytes;
 
@@ -51,6 +53,7 @@ final class CsfShardDirectory {
 		integerRows = true;
 		size = partition = pages = 0;
 		rows = quads = nativeBytes = usedBytes = 0;
+		integerLow = integerHigh = 0;
 	}
 
 	private CsfShardDirectory(CsfShardDirectory left, int partition, CsfShard shard, CsfShardDirectory right,
@@ -62,6 +65,16 @@ final class CsfShardDirectory {
 		this.partition = partition;
 		height = (byte) (1 + Math.max(left.height, right.height));
 		integerRows = left.integerRows && right.integerRows && shard.integerRunEnd(0) == shard.pageCount();
+		if (integerRows) {
+			var sum = new CsfIntegerSum();
+			sum.add(left.integerLow, left.integerHigh);
+			sum.add(shard.integerLow, shard.integerHigh);
+			sum.add(right.integerLow, right.integerHigh);
+			integerLow = sum.low;
+			integerHigh = sum.high;
+		} else {
+			integerLow = integerHigh = 0;
+		}
 		domainHints = (short) (left.domainHints | right.domainHints
 				| (route == null ? 0 : CsfDomainInterner.hint(route.domain)));
 		size = Math.addExact(left.size + 1, right.size);
@@ -130,6 +143,30 @@ final class CsfShardDirectory {
 		}
 		return index < left.size ? with(left.withRoute(index, replacement), right)
 				: with(left, right.withRoute(index - left.size - 1, replacement));
+	}
+
+	// The caller clips to one partition before entering the global directory.
+	boolean sum(CsfIntegerSum total, long from, long to, Runnable poll) {
+		if (poll != null) {
+			poll.run();
+		}
+		if (from == 0 && to == quads) {
+			if (!integerRows) {
+				return false;
+			}
+			total.add(integerLow, integerHigh);
+			return true;
+		}
+		long pivot = left.quads;
+		long end = pivot + shard.quadCount();
+		if (from < pivot && !left.sum(total, from, Math.min(to, pivot), poll)) {
+			return false;
+		}
+		if (from < end && to > pivot
+				&& !shard.sum(total, Math.max(0, from - pivot), Math.min(to, end) - pivot, poll)) {
+			return false;
+		}
+		return to <= end || right.sum(total, Math.max(0, from - end), to - end, poll);
 	}
 
 	// Only subtrees beginning at the next shard and wholly inside the cursor's partition and

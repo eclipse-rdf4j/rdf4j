@@ -44,6 +44,81 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbNativeIntegerRangeCountTest {
 	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "1")
+	void reducesWeightedIntegerRangesAcrossShards(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:price");
+			var s = vf.createIRI("urn:s");
+			var graph = vf.createIRI("urn:g");
+			long start = 1L << 53;
+			for (var con : new SailRepositoryConnection[] { actual, expected }) {
+				con.begin();
+				for (int i = 0; i < 8192; i++) {
+					var value = vf.createLiteral(BigInteger.valueOf(start + i));
+					con.add(s, p, value);
+					if (i % 3 == 0) {
+						con.add(s, p, value, graph);
+					}
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = "SELECT (SUM(?o) AS ?sum) (AVG(?o) AS ?avg) (COUNT(*) AS ?n) WHERE {"
+					+ " ?s <urn:price> ?o FILTER (?o >= " + (start + 27) + " && ?o < " + (start + 8031) + ") }";
+			assertRangeSum(actual, expected, query, true);
+			String upper = query.substring(0, query.indexOf(" &&")) + ") }";
+			assertRangeSum(actual, expected, upper, true);
+			assertRangeSum(actual, expected, upper.replace(">=", "!="), true);
+			assertRangeSum(actual, expected, upper.replace("SUM(?o)", "SUM(DISTINCT ?o)"), false);
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			for (var con : new SailRepositoryConnection[] { actual, expected }) {
+				con.begin();
+				con.remove(s, p, vf.createLiteral(BigInteger.valueOf(start + 27)), graph);
+				con.remove(s, p, vf.createLiteral(BigInteger.valueOf(start + 4097)));
+				con.add(graph, p, vf.createLiteral(BigInteger.valueOf(start + 4098)));
+				con.commit();
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
+			assertRangeSum(actual, expected, query, true);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			assertRangeSum(actual, expected, query, true);
+			for (var con : new SailRepositoryConnection[] { actual, expected }) {
+				con.add(s, p, vf.createLiteral("broken", XSD.INTEGER));
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertRangeSum(actual, expected, query, false);
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	private static void assertRangeSum(SailRepositoryConnection actual, SailRepositoryConnection expected,
+			String query, boolean reduced) {
+		try (var got = actual.prepareTupleQuery(query).evaluate();
+				var oracle = expected.prepareTupleQuery(query).evaluate()) {
+			assertThat(got.next()).isEqualTo(oracle.next());
+			assertThat(got.hasNext()).isFalse();
+		}
+		String plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+		if (reduced) {
+			assertThat(plan).as(query)
+					.contains("integerRangeSumsActual=" + (query.contains("!=") ? 2 : 1))
+					.doesNotContainPattern("nativeIrValueFilterEvaluationsActual=[1-9]");
+		} else {
+			assertThat(plan).as(query).doesNotContain("integerRangeSumsActual=");
+		}
+	}
+
+	@Test
 	void countsUnionOfPromotedIntegerIntervals(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

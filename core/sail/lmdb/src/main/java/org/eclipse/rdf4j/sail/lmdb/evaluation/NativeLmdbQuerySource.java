@@ -1611,6 +1611,16 @@ public interface NativeLmdbQuerySource {
 			return null;
 		}
 
+		@InternalUseOnly
+		record IntegerRangeTotals(ObjectRangeCounts counts, BigInteger sum) {
+		}
+
+		/** Physical totals for one interval. Caller must establish the logical integer domain first. */
+		@InternalUseOnly
+		default IntegerRangeTotals integerRangeTotals(LmdbKeyRange range) {
+			return null;
+		}
+
 		/** Exact quad-weighted integer sum for this entire view, or null without complete integer coverage. */
 		@InternalUseOnly
 		default BigInteger integerSum() {
