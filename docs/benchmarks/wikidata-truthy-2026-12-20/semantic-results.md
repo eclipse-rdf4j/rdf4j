@@ -497,3 +497,56 @@ single rejected root's weight. Only complete masks allow that subtraction.
 The timings cover warm global counts with one forced strategy. They
 exclude acquisition and do not establish a gain for automatic counts,
 grouped queries, or the full Truthy workload.
+
+## Learning positions during weighted counts
+
+Compared `35e0424b80` (A) with `aa16a5aa0c` (B). Each process started
+with a fresh store and no earlier query to teach it match positions.
+The candidate records the accepted positions as it computes the weighted
+count. A later SELECT can use those positions even though it needs the
+individual subjects. Incomplete page reductions cannot publish a mask.
+
+Use JDK 25 with five active processors, 1–3 GiB heap, synchronous Janino
+at threshold zero, two lexical workers, SPOC/POSC, direct adjacency in
+PREFER mode and value overlays disabled. For each integer i from 0 through
+131071, add one English label to subject `urn:s{i}` under `urn:label`
+in the default graph. Repeat it in graph `urn:label` if divisible by four.
+Concatenate the following in order to construct each label.
+
+1. Include `x` if i is divisible by 16.
+2. Append i in decimal, then 256 copies of `y` for the padded fixture only.
+3. Append `🐾x!` if i is divisible by 32.
+4. Append `x` if i is divisible by 13.
+
+After rebuilding adjacency, prepare and drain
+`SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER(...) }`.
+In order, test STRSTARTS, STRENDS and CONTAINS with `'x'`, then CONTAINS
+with `'🐾x'`. Expected counts were 16,384, 12,604, 27,726 and 8,192.
+Rotate the starting query by one each pass. Force `irAggregate` with
+1 GiB adjacency for short labels and `irAggregateParallel` with four
+threads, minimum work estimate one and 256 MiB adjacency for padded labels.
+Compare revisions within each fixture. Differences between fixtures
+also include strategy and memory configuration.
+
+Each row compares 72 measured requests after six four-query warmup passes.
+All times are milliseconds, control → candidate, with nearest-rank p95.
+The first pass is part of warmup and includes preparation and JVM startup
+effects within the queries. It cannot isolate the cost of learning.
+
+| Order | First pass | Warm total | Mean | Geometric mean | Median | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Short AB | 231.792 → 247.182 | 195.312 → 146.485 | 2.713 → 2.035 | 2.671 → 2.007 | 2.720 → 1.980 | 3.622 → 2.716 |
+| Short BA | 233.146 → 242.278 | 197.591 → 149.005 | 2.744 → 2.070 | 2.703 → 2.044 | 2.697 → 2.052 | 3.656 → 2.695 |
+| Padded AB | 400.374 → 424.761 | 634.643 → 211.824 | 8.814 → 2.942 | 7.592 → 2.901 | 6.132 → 2.890 | 18.768 → 3.687 |
+| Padded BA | 436.784 → 487.171 | 672.644 → 221.129 | 9.342 → 3.071 | 8.138 → 3.037 | 6.584 → 3.024 | 20.182 → 3.793 |
+
+All 768 warmup and measured answers matched. A separate pass checked
+32 more answers and collected telemetry. Each short control scanned 128
+lexical pages. Each padded control scanned 30 and processed about 100,300
+roots in dictionary batches. All candidate plans used 128 position masks
+with no residual lexical scans or dictionary batches. Lexical search
+charges rose from zero to 109,696 bytes for short labels and 110,200
+for padded labels. All eight stores returned their full charges on close.
+The first pass was slower in both orders on both fixtures. Warm totals
+fell 25% and 67% respectively. These forced synthetic counts do not
+measure automatic selection, physical disk reads or Truthy latency.
