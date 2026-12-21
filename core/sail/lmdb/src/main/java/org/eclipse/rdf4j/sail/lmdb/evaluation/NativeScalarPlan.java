@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -371,20 +372,48 @@ final class NativeScalarPlan {
 				return null;
 			}
 			var field = calendarField(args.getFirst(), slot);
-			if (field == null || field == CalendarField.YEAR || field == CalendarField.SECONDS) {
+			if (field == null) {
 				return null;
 			}
+			boolean wide = field.maximumKey() >= Long.SIZE;
+			long[] keys = wide ? new long[args.size() - 1] : null;
+			int size = 0;
 			long members = 0;
 			for (int i = 1; i < args.size(); i++) {
 				Long key = fieldCut(args.get(i), field, CompareOp.EQ);
 				if (key == null) {
 					return null;
 				}
-				if (key >= 0 && key <= field.mask) {
-					members |= 1L << key;
+				if (key >= 0 && key <= field.maximumKey()) {
+					if (wide) {
+						keys[size++] = key;
+					} else {
+						members |= 1L << key;
+					}
 				}
 			}
-			return LmdbNativePredicateProof.fieldProof(field, CompareOp.EQ, members, true);
+			if (!wide || size == 0) {
+				return LmdbNativePredicateProof.fieldProof(field, CompareOp.EQ, members, true);
+			}
+			// Greedily cover sorted integer years or millisecond keys. Cap emitted code even
+			// when a constant list has many widely separated values.
+			Arrays.sort(keys, 0, size);
+			LmdbNativePredicateProof.InputProof result = null;
+			int windows = 0;
+			for (int i = 0; i < size;) {
+				if (++windows > (1 << depth)) {
+					return null;
+				}
+				long base = keys[i];
+				long bits = 0;
+				while (i < size && keys[i] - base < Long.SIZE) {
+					bits |= 1L << (keys[i++] - base);
+				}
+				var window = bits == 1 ? LmdbNativePredicateProof.fieldProof(field, CompareOp.EQ, base, false)
+						: LmdbNativePredicateProof.fieldWindow(field, base, bits);
+				result = result == null ? window : LmdbNativePredicateProof.combine(false, result, window);
+			}
+			return result;
 		}
 		if (value instanceof Compare compare && (compare.getLeftArg() instanceof FunctionCall
 				|| compare.getRightArg() instanceof FunctionCall)) {

@@ -79,6 +79,8 @@ class LmdbNativePackedFilterTest {
 			for (String query : List.of(
 					"SELECT (COUNT(*) AS ?n) (SUM(?o) AS ?v) WHERE { ?s <urn:price> ?o FILTER (?o >= 0.123) }",
 					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (MONTH(?o) IN (1,2,3)) }",
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (YEAR(?o) IN (1956,2020,2021)) }",
+					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (YEAR(?o) IN (2019,2021)) } GROUP BY ?s",
 					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (YEAR(?o) = 2020) } GROUP BY ?s",
 					"SELECT ?s (COUNT(*) AS ?n) (SUM(?o) AS ?v) WHERE { ?s <urn:price> ?o FILTER (?o >= 0.123) } GROUP BY ?s",
 					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (MONTH(?o) IN (1,2,3)) } GROUP BY ?s")) {
@@ -185,11 +187,19 @@ class LmdbNativePackedFilterTest {
 			for (String filter : List.of("YEAR(?o) = 2020", "MONTH(?o) IN (1, 2, 3, 2)", "DAY(?o) >= 15",
 					"3.5 > HOURS(?o)", "MINUTES(?o) <= 30", "SECONDS(?o) != 15.250",
 					"MINUTES(?o) IN (59, 64, -34, 30.001)", "MONTH(?o) NOT IN (3, 12, 1.1)",
+					"YEAR(?o) IN (1000,1100,1200,1300,1400,1500,1600,2020)",
+					"YEAR(?o) IN (1956, 2019, 2019.0, 2020.5)", "YEAR(?o) IN (1961, 2024)",
+					"YEAR(?o) NOT IN (2020, 2024, -1, 9000)", "YEAR(?o) IN (2019, 2084, 2024)",
+					"SECONDS(?o) IN (15.187, 15.250, 15.2500, 15.2501)", "SECONDS(?o) IN (0.064, 0.063)",
+					"SECONDS(?o) NOT IN (59.999, 0, 15.186)", "SECONDS(?o) IN (-1, 61, 0.0001)",
 					"SECONDS(?o) = 0", "0.0001 >= SECONDS(?o)",
 					"!(MONTH(?o) < 2 || DAY(?o) > 29)", "YEAR(?o) > 2019.999 && SECONDS(?o) < 0.0001")) {
-				for (String strategy : List.of("irKernel", "irKernelInterpreted", "batch", "nestedLoop", "count")) {
+				for (String strategy : List.of("irKernel", "irKernelInterpreted", "batch", "nestedLoop", "count",
+						"irAggregate", "irAggregateInterpreted")) {
 					boolean count = strategy.equals("count");
-					String text = (count ? "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)" : "SELECT ?s ?o")
+					String text = (count || strategy.startsWith("irAggregate")
+							? "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)"
+							: "SELECT ?s ?o")
 							+ " WHERE { ?s <urn:when> ?o FILTER (" + filter + ") }";
 					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
 					if (!count) {
@@ -202,13 +212,15 @@ class LmdbNativePackedFilterTest {
 					String plan = query.explain(Explanation.Level.Telemetry).toString();
 					assertThat(plan).as("%s %s", strategy, filter)
 							.contains(count ? "calendarFusedRootsActual=4" : "calendarFusedValuesActual=");
-					if (strategy.startsWith("irKernel")) {
+					if (strategy.startsWith("ir")) {
 						assertThat(plan).contains("calendarDirectComparisonsActual=", "nativeExecutionPath=" + strategy)
 								.doesNotContain("nativeExecutionPath=" + strategy + "Interpreted");
 					}
 				}
 			}
 			for (String filter : List.of("YEAR(?o) = 2020E0", "MONTH(?o) NOT IN (2, \"invalid\")",
+					"YEAR(?o) IN (1000,1100,1200,1300,1400,1500,1600,1700,2020)",
+					"YEAR(?o) IN (2019, 2020E0)", "SECONDS(?o) NOT IN (0, 1 / 0)",
 					"MONTH(?o) IN (12, 1 / 0)", "MONTH(?o) IN (1, DAY(?o))")) {
 				String text = "SELECT ?o WHERE { ?s <urn:when> ?o FILTER (" + filter + ") }";
 				var query = actual.prepareTupleQuery(text);
@@ -238,16 +250,21 @@ class LmdbNativePackedFilterTest {
 				if (step == 3) {
 					AdjacencyEngagementTestAccess.foldHead(store);
 				}
-				for (String filter : List.of("YEAR(?o) = 2020", "!(HOURS(?o) = 12)")) {
+				for (String filter : List.of("YEAR(?o) = 2020", "!(HOURS(?o) = 12)",
+						"YEAR(?o) IN (2019,2020)", "SECONDS(?o) NOT IN (15.250,15.251)")) {
 					String text = "SELECT ?o WHERE { ?s <urn:when> ?o FILTER (" + filter + ") }";
 					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
-					query.setForcedLmdbExecutionStrategy("irKernel");
+					boolean eligible = step > 0 && (step != 1 || filter.startsWith("YEAR"));
+					// A semantic list without a valid proof has no IR fusion opportunity.
+					if (eligible || !filter.contains(" IN ")) {
+						query.setForcedLmdbExecutionStrategy("irKernel");
+					}
 					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
 						assertThat(QueryResults.asList(a)).containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
 					}
 					String plan = query.explain(Explanation.Level.Telemetry).toString();
 					assertThat(plan.contains("calendarDirectComparisonsActual=")).as("%s at %d", filter, step)
-							.isEqualTo(step > 0 && (step != 1 || filter.startsWith("YEAR")));
+							.isEqualTo(eligible);
 				}
 			}
 		} finally {

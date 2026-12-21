@@ -130,7 +130,7 @@ final class LmdbNativePredicateProof {
 		return threshold;
 	}
 
-	private record FieldTest(CalendarField field, CompareOp op, long cut, boolean membership)
+	private record FieldTest(CalendarField field, CompareOp op, long cut, boolean membership, long base)
 			implements Logic, PackedCondition {
 		@Override
 		public PackedCondition bind(NativeAdjacency view, boolean allowInteger) {
@@ -150,7 +150,7 @@ final class LmdbNativePredicateProof {
 
 		@Override
 		public boolean matches(long id) {
-			return KernelScalar.PackedField.matches(field, op, membership, id, cut);
+			return KernelScalar.PackedField.matches(field, op, membership, id, cut, base);
 		}
 
 		@Override
@@ -160,12 +160,19 @@ final class LmdbNativePredicateProof {
 
 		@Override
 		public KernelScalar.PackedExpression lower(LongToIntFunction constants) {
-			return new KernelScalar.PackedField(field, op, membership, constants.applyAsInt(cut));
+			return new KernelScalar.PackedField(field, op, membership, constants.applyAsInt(cut),
+					membership && field.maximumKey() >= Long.SIZE
+							? constants.applyAsInt(base)
+							: -1);
 		}
 	}
 
 	static InputProof fieldProof(CalendarField field, CompareOp op, long cut, boolean membership) {
-		return new InputProof(null, null, null, null, new FieldTest(field, op, cut, membership), null);
+		return new InputProof(null, null, null, null, new FieldTest(field, op, cut, membership, 0), null);
+	}
+
+	static InputProof fieldWindow(CalendarField field, long base, long members) {
+		return new InputProof(null, null, null, null, new FieldTest(field, CompareOp.EQ, members, true, base), null);
 	}
 
 	private record DecimalTest(int scales, CompareOp op, long threshold) implements PackedCondition {

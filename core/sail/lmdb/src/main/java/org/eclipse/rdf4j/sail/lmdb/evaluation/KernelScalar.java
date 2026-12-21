@@ -149,6 +149,10 @@ final class KernelScalar {
 			this.mask = mask;
 		}
 
+		int maximumKey() {
+			return this == SECONDS ? mask * 1000 + 999 : mask;
+		}
+
 		long extract(long id) {
 			long field = (id >>> shift) & mask;
 			if (this != SECONDS) {
@@ -169,21 +173,30 @@ final class KernelScalar {
 		}
 	}
 
-	record PackedField(CalendarField field, CompareOp op, boolean membership, int index) implements PackedExpression {
-		static boolean matches(CalendarField field, CompareOp op, boolean membership, long id, long cut) {
+	record PackedField(CalendarField field, CompareOp op, boolean membership, int index, int baseIndex)
+			implements PackedExpression {
+		static boolean matches(CalendarField field, CompareOp op, boolean membership, long id, long cut, long base) {
 			long key = field.extract(id);
-			return membership ? (cut & (1L << key)) != 0
-					: LmdbNativeExpressionOps.compareOrdering(Long.compare(key, cut), op);
+			if (!membership) {
+				return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, cut), op);
+			}
+			long offset = key - base;
+			return (offset & ~63L) == 0 && (cut & (1L << offset)) != 0;
 		}
 
 		@Override
 		public boolean test(long id, long[] constants) {
-			return matches(field, op, membership, id, constants[index]);
+			return matches(field, op, membership, id, constants[index], baseIndex < 0 ? 0 : constants[baseIndex]);
 		}
 
 		@Override
 		public String javaExpression() {
 			String key = field.expression();
+			if (baseIndex >= 0) {
+				// Java masks the shift distance. Reject offsets outside this window before shifting.
+				String offset = "(" + key + " - c" + baseIndex + ")";
+				return "((" + offset + " & ~63L) == 0L && (c" + index + " & (1L << " + offset + ")) != 0L)";
+			}
 			return membership ? "((c" + index + " & (1L << " + key + ")) != 0L)"
 					: "(" + key + " " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " c" + index + ")";
 		}
@@ -196,11 +209,17 @@ final class KernelScalar {
 					.append(membership ? "IN" : op.name())
 					.append(",c")
 					.append(index);
+			if (baseIndex >= 0) {
+				key.append(",base=c").append(baseIndex);
+			}
 		}
 
 		@Override
 		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
 			requirements.constantIndex(index);
+			if (baseIndex >= 0) {
+				requirements.constantIndex(baseIndex);
+			}
 		}
 	}
 

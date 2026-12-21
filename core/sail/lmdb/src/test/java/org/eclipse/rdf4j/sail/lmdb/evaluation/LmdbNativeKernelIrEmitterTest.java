@@ -919,8 +919,8 @@ class LmdbNativeKernelIrEmitterTest {
 		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
 		for (boolean members : List.of(true, false)) {
 			var instruction = members
-					? new KernelScalar.PackedField(KernelScalar.CalendarField.MONTH, CompareOp.EQ, true, 0)
-					: new KernelScalar.PackedField(KernelScalar.CalendarField.SECONDS, CompareOp.GE, false, 0);
+					? new KernelScalar.PackedField(KernelScalar.CalendarField.MONTH, CompareOp.EQ, true, 0, -1)
+					: new KernelScalar.PackedField(KernelScalar.CalendarField.SECONDS, CompareOp.GE, false, 0, -1);
 			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
 			var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
 			String source = LmdbNativeKernelEmitter.emit(ir);
@@ -943,6 +943,39 @@ class LmdbNativeKernelIrEmitterTest {
 				}
 			} finally {
 				execution.close();
+			}
+		}
+	}
+
+	@Test
+	void calendarWindowRebindsBothMaskAndBaseWithoutShiftAliasing() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		for (var field : List.of(KernelScalar.CalendarField.YEAR, KernelScalar.CalendarField.SECONDS)) {
+			var instruction = new KernelScalar.PackedField(field, CompareOp.EQ, true, 0, 1);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+			var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains(" & ~63L) == 0L"));
+			assertFalse(source.contains("hooks.testScalar("));
+			long civil = 2024L | 2L << 13 | 29L << 17 | 64L << 49 | 15L << 33 | 250L << 39;
+			long id = ValueIds.createId(ValueIds.T_DATETIME, civil);
+			long key = field == KernelScalar.CalendarField.YEAR ? 2024 : 15250;
+			for (long offset : new long[] { -64, -1, 0, 1, 63, 64, 127 }) {
+				for (long mask : new long[] { 1, Long.MIN_VALUE, -1 }) {
+					// Reuse compiled code, with one cursor per binding as in production.
+					var execution = KernelCompilationTestSupport.compile(ir.className(), source);
+					try {
+						long[] constants = { mask, key - offset };
+						boolean keep = offset >= 0 && offset < 64 && (mask & (1L << offset)) != 0;
+						assertEquals(keep, instruction.test(id, constants));
+						execution.bind(context().constants(constants).domains(new long[] { id }).hooks(null).build());
+						assertEquals(keep ? 1 : 0, execution.fill(new long[1], 1),
+								field + " offset " + offset + " mask " + mask + " " + instruction.javaExpression());
+						assertEquals(0, execution.fill(new long[1], 1));
+					} finally {
+						execution.close();
+					}
+				}
 			}
 		}
 	}
