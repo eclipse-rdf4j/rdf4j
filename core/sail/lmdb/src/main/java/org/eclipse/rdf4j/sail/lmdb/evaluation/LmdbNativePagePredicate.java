@@ -281,12 +281,12 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			if (literal.getCoreDatatype() != CoreDatatype.XSD.INTEGER) {
 				return null;
 			}
-			long value;
-			try {
-				value = Long.parseLong(literal.getLabel());
-			} catch (NumberFormatException outsideLong) {
+			// A page decision must accept exactly the integer lexical forms used by scalar comparison.
+			var integer = LmdbNativeScalarExpressionCompiler.exactIntegerConstant(constant);
+			if (integer == null || integer.bitLength() > Long.SIZE - 1) {
 				return null;
 			}
+			long value = integer.longValue();
 			if (input(operand, slots, slot)) {
 				return integer(cmp.getOperator(), left, value);
 			}

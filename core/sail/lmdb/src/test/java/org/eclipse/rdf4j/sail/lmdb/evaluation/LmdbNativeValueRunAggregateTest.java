@@ -34,6 +34,53 @@ import org.junit.jupiter.params.provider.ValueSource;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValueRunAggregateTest {
 	@Test
+	void pageLengthComparisonsRequireValidIntegerConstants(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			connection.prepareUpdate("""
+					INSERT DATA {
+					  <urn:a> <urn:labels> "shared-Zulu", "shared-Alpha" .
+					  <urn:b> <urn:labels> "shared-Mike" .
+					}
+					""").execute();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			// Java's numeric parsers accept fullwidth and Arabic-Indic digits. XSD integers do not.
+			checkLengthFilter(connection, "STRLEN(?o) > '１'^^xsd:integer", 0);
+			checkLengthFilter(connection, "'١'^^xsd:integer < STRLEN(?o)", 0);
+			checkLengthFilter(connection, "(STRLEN(?o) > '１'^^xsd:integer && STRSTARTS(?o, 'sha'))"
+					+ " || STRLEN(?o) = 12", 1);
+			checkLengthFilter(connection, "STRLEN(?o) > '+001'^^xsd:integer", 3);
+			checkLengthFilter(connection, "'9223372036854775808'^^xsd:integer > STRLEN(?o)", 3);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static void checkLengthFilter(SailRepositoryConnection connection, String filter, int expected) {
+		String pattern = " WHERE { ?s <urn:labels> ?o FILTER (" + filter + ") }";
+		for (boolean forced : new boolean[] { false, true }) {
+			var count = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + pattern);
+			var rows = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?o" + pattern);
+			if (forced) {
+				count.setForcedLmdbExecutionStrategy("nestedLoop");
+				rows.setForcedLmdbExecutionStrategy("nestedLoop");
+			}
+			try (var result = count.evaluate()) {
+				assertThat(result.next().getValue("n").stringValue()).as("COUNT %s forced=%s", filter, forced)
+						.isEqualTo(Integer.toString(expected));
+				assertThat(result.hasNext()).isFalse();
+			}
+			try (var result = rows.evaluate()) {
+				assertThat(result.stream().count()).as("projection %s forced=%s", filter, forced).isEqualTo(expected);
+			}
+		}
+	}
+
+	@Test
 	void mixedPageSummaryAvoidsResidualScans(@TempDir File dir) {
 		String workers = "rdf4j.lmdb.adjacency.lexicalWorkers";
 		String old = System.setProperty(workers, "2");
