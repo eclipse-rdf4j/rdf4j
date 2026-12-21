@@ -172,12 +172,8 @@ public class Main {
             java.nio.file.Files.writeString(store.resolve("data.mdb"), "test");
             java.nio.file.Files.writeString(java.nio.file.Path.of(receipt), store.toString());
             var options = java.util.Arrays.asList(args);
-            if (!options.contains("-jvmArgsAppend") ||
-                    options.stream().noneMatch(a -> a.contains("-Djava.io.tmpdir=" + store.getParent()))) {
-                throw new AssertionError("JMH fork must use the owned directory");
-            }
-            if (options.contains("-Xmx128m") && !options.contains("-Djava.io.tmpdir=" + store.getParent())) {
-                throw new AssertionError("Repeated JMH arguments are passed to the fork verbatim");
+            if (options.contains("-Xmx128m") != "23".equals(System.getenv("TEST_EXIT"))) {
+                throw new AssertionError("Explicit JVM options must reach JMH");
             }
             // Skip all application cleanup, as with a crashed benchmark.
             Runtime.getRuntime().halt(Integer.parseInt(System.getenv("TEST_EXIT")));
@@ -228,7 +224,7 @@ for expected in 0 23; do
     TMPDIR="$fixture/temp parent" TEST_TEMP_RECEIPT="$fixture/receipt" TEST_EXIT="$expected" \
         bash "$runner" "${args[@]}" || status=$?
     store="$(cat "$fixture/receipt")"
-    if [[ "$status" != "$expected" || -e "$store" || -e "${store%/*}" || ! -f "$fixture/temp parent/keep" ]]; then
+    if [[ "$status" != "$expected" || "$store" != "$(cd "$fixture/temp parent" && pwd -P)"/rdf4j-benchmark.*/* || -e "$store" || -e "${store%/*}" || ! -f "$fixture/temp parent/keep" ]]; then
         echo "Expected exit $expected and cleanup of the private benchmark directory, got $status for $store" >&2
         exit 1
     fi
