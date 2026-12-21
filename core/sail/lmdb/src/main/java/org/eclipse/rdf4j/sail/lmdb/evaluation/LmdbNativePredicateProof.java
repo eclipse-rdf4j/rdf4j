@@ -175,7 +175,7 @@ final class LmdbNativePredicateProof {
 		return new InputProof(null, null, null, null, new FieldTest(field, CompareOp.EQ, members, true, base), null);
 	}
 
-	private record DecimalTest(int scales, CompareOp op, long threshold) implements PackedCondition {
+	record DecimalTest(int scales, CompareOp op, long threshold) implements PackedCondition {
 		static DecimalTest bind(int scales, CompareOp op, BigDecimal value) {
 			if (scales <= 0 || scales > 31) {
 				return null;

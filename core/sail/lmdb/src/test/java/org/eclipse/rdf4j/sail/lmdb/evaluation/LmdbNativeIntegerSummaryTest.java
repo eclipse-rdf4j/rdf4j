@@ -214,6 +214,118 @@ class LmdbNativeIntegerSummaryTest {
 	}
 
 	@Test
+	void mixedDecimalCutsOnlyInspectTheAmbiguousBand(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var graph = vf.createIRI("urn:g");
+			for (int sign : new int[] { 1, -1 }) {
+				var p = vf.createIRI("urn:price" + sign);
+				for (var con : new SailRepositoryConnection[] { actual, expected }) {
+					con.begin();
+					for (int i = 1; i <= 1024; i++) {
+						con.add(s, p, vf.createLiteral(BigDecimal.valueOf(sign * i, 2)));
+					}
+					for (int i : new int[] { 10, 11, 12, 20, 30 }) {
+						con.add(s, p, vf.createLiteral(BigDecimal.valueOf(sign * i, 3)));
+					}
+					con.add(s, p, vf.createLiteral(BigDecimal.valueOf(sign * 11, 3)), graph);
+					con.commit();
+				}
+				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+				String bound = sign > 0 ? "0.012" : "-0.012";
+				for (String filter : new String[] { "?o < " + bound, "?o <= " + bound, "?o > " + bound,
+						"?o >= " + bound, bound + " < ?o", bound + "5 >= ?o", "?o < 0", "?o > 0" }) {
+					String body = " WHERE { ?s <" + p + "> ?o FILTER (" + filter + ") }";
+					String query = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)" + body;
+					var result = one(actual, query);
+					assertThat(result).as(filter).isEqualTo(one(expected, query));
+					String plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan).as(filter)
+							.contains("decimalBandCountsActual=1")
+							.doesNotContain("packedFusedRootsActual=");
+					if (filter.equals("?o < 0.012")) {
+						assertThat(plan).contains("decimalBandRootsActual=12,");
+					}
+					String projected = "SELECT ?s ?o" + body;
+					var prepared = actual.prepareTupleQuery(projected);
+					try (var a = prepared.evaluate(); var b = expected.prepareTupleQuery(projected).evaluate()) {
+						assertThat(a.stream().toList()).as(filter)
+								.containsExactlyInAnyOrderElementsOf(b.stream().toList());
+					}
+					String route = prepared.explain(Explanation.Level.Telemetry).toString();
+					long n = Long.parseLong(result.getValue("d").stringValue());
+					if (n == 0) {
+						assertThat(route).contains("predicateInputsRejectedActual=1");
+					} else if (n <= 32) {
+						assertThat(route).contains("decimalProbeKeysActual=" + n);
+					} else {
+						assertThat(route).doesNotContain("decimalProbeKeysActual=");
+					}
+				}
+				for (int roots : new int[] { 32, 33 }) {
+					String threshold = BigDecimal.valueOf(sign * (roots - (sign > 0 ? 1 : 2)), 3).toPlainString();
+					String text = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <" + p
+							+ "> ?o FILTER (?o < " + threshold + ") }";
+					assertThat(one(actual, text)).as(text).isEqualTo(one(expected, text));
+					String plan = actual.prepareTupleQuery(text).explain(Explanation.Level.Telemetry).toString();
+					if (roots == 32) {
+						assertThat(plan).as(text).contains("decimalBandRootsActual=32,", "decimalBandCountsActual=1");
+					} else {
+						assertThat(plan).as(text)
+								.contains("packedFusedRootsActual=")
+								.doesNotContain("decimalBandCountsActual=", "decimalBandRootsActual=");
+					}
+				}
+				String dense = "SELECT (COUNT(*) AS ?n) WHERE { ?s <" + p + "> ?o FILTER (?o < "
+						+ (sign > 0 ? "0.1" : "-0.1") + ") }";
+				assertThat(one(actual, dense)).isEqualTo(one(expected, dense));
+				assertThat(actual.prepareTupleQuery(dense).explain(Explanation.Level.Telemetry).toString())
+						.contains("packedFusedRootsActual=")
+						.doesNotContain("decimalBandCountsActual=");
+
+				AdjacencyEngagementTestAccess.eagerFolding(store, false);
+				String body = " WHERE { ?s <" + p + "> ?o FILTER (?o " + (sign > 0 ? "< " : "> ") + bound + ") }";
+				String count = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)" + body;
+				try (var pinned = repo.getConnection()) {
+					pinned.begin(IsolationLevels.SNAPSHOT);
+					var original = one(pinned, count);
+					for (var con : new SailRepositoryConnection[] { actual, expected }) {
+						con.begin();
+						con.remove(s, p, vf.createLiteral(BigDecimal.valueOf(sign * 11, 3)));
+						con.add(s, p, vf.createLiteral(BigDecimal.valueOf(sign * 9, 3)));
+						con.commit();
+					}
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					for (boolean fold : new boolean[] { false, true }) {
+						if (fold) {
+							AdjacencyEngagementTestAccess.foldHead(store);
+						}
+						assertThat(one(actual, count)).isEqualTo(one(expected, count)).isNotEqualTo(original);
+						assertThat(one(pinned, count)).isEqualTo(original);
+						assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+								.contains("decimalBandCountsActual=1");
+						try (var a = actual.prepareTupleQuery("SELECT ?o" + body).evaluate();
+								var b = expected.prepareTupleQuery("SELECT ?o" + body).evaluate()) {
+							assertThat(a.stream().toList()).containsExactlyInAnyOrderElementsOf(b.stream().toList());
+						}
+					}
+					pinned.commit();
+				}
+			}
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
 	void decimalRankCountsRequireMonotoneCoefficients(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -275,7 +387,11 @@ class LmdbNativeIntegerSummaryTest {
 						assertThat(one(actual, query)).as("%s at %d", query, step).isEqualTo(one(expected, query));
 						String plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
 						boolean point = condition.contains(" = ") || condition.contains(" != ");
-						if ((step == 1 || step == 3) && !point) {
+						if (step == 3 && (condition.equals("?o < 0") || condition.contains("9999999999999999"))) {
+							assertThat(plan).as(condition)
+									.contains("decimalBandCountsActual=1")
+									.doesNotContain("packedFusedRootsActual=");
+						} else if ((step == 1 || step == 3) && !point) {
 							assertThat(plan).contains("packedFusedRootsActual=")
 									.doesNotContain("decimalRangeCountsActual=");
 						} else {

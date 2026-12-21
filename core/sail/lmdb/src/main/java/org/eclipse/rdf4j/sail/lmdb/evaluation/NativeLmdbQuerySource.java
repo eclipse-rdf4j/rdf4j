@@ -1699,6 +1699,12 @@ public interface NativeLmdbQuerySource {
 				return 0;
 			}
 
+			/** For a certified packed decimal population, +1 for all nonnegative, -1 for all negative, else zero. */
+			@InternalUseOnly
+			default int packedDecimalDirection() {
+				return 0;
+			}
+
 			long count(long selectedTags, boolean distinct);
 		}
 

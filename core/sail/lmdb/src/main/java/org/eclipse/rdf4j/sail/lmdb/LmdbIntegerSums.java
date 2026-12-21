@@ -616,6 +616,16 @@ final class LmdbIntegerSums {
 		}
 
 		@Override
+		public int packedDecimalDirection() {
+			if (packedDecimalScales() == 0) {
+				return 0;
+			}
+			int tag = firstTag(values);
+			long negative = values[tag + 2 + NEGATIVE];
+			return negative == 0 ? 1 : negative == values[tag] ? -1 : 0;
+		}
+
+		@Override
 		public long count(long selectedTags, boolean distinct) {
 			long result = 0;
 			for (long bits = selectedTags & tags; bits != 0; bits &= bits - 1) {

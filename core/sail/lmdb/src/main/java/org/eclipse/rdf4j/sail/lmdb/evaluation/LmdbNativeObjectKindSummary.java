@@ -124,10 +124,18 @@ final class LmdbNativeObjectKindSummary {
 							return null;
 						}
 						selection = proof.classifyCalendar(bounds, row);
-					} else if (proof.bind(view) != null) {
-						selection = null;
 					} else {
-						return null;
+						var test = proof.bind(view);
+						if (test == null) {
+							return null;
+						}
+						if (test instanceof LmdbNativePredicateProof.DecimalTest decimal) {
+							var counts = LmdbNativeIntegerSummary.decimalBandCounts(view, pattern, decimal, row);
+							if (counts != null) {
+								return new Reduction(result(aggregates, counts.quads(), counts.roots()), 0, 0, null);
+							}
+						}
+						selection = null;
 					}
 					if (selection == null) {
 						// Price from the logical snapshot. Opening the overlay cursor belongs to execution.

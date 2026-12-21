@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePredicateProof.DecimalTest;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.ObjectRangeCounts;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
@@ -195,6 +196,8 @@ final class LmdbNativeIntegerSummary {
 	}
 
 	private static final long COEFFICIENT_LIMIT = 1L << 47;
+	// One zigzag sign bit, eight scale bits and the seven-bit ID discriminator.
+	private static final int POSITION_SHIFT = 1 + 8 + 7;
 
 	private static List<LmdbKeyRange> decimalRanges(NativeAdjacency view, PatternPlan pattern,
 			DecimalComparison comparison) {
@@ -250,7 +253,7 @@ final class LmdbNativeIntegerSummary {
 			return null;
 		}
 		// Before both zigzag parities and all scales at this position.
-		return objectPrefix(pattern, position << (1 + 8 + 7));
+		return objectPrefix(pattern, position << POSITION_SHIFT);
 	}
 
 	private static byte[] objectPrefix(PatternPlan pattern, long id) {
@@ -258,6 +261,94 @@ final class LmdbNativeIntegerSummary {
 		Varint.writeUnsigned(key, pattern.p.constant);
 		Varint.writeUnsigned(key, id);
 		return Arrays.copyOf(key.array(), key.position());
+	}
+
+	static ObjectRangeCounts decimalBandCounts(NativeAdjacency view, PatternPlan pattern, DecimalTest test,
+			RowState row) {
+		var ranges = decimalBand(view, pattern, test, row);
+		if (ranges == null) {
+			return null;
+		}
+		long roots = 0;
+		long quads = 0;
+		for (var range : ranges) {
+			row.cancellation.check();
+			var counts = view.objectRangeCounts(range);
+			if (counts == null) {
+				return null;
+			}
+			roots = Math.addExact(roots, counts.roots());
+			quads = Math.addExact(quads, counts.quads());
+		}
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "decimalBandCountsActual", 1);
+		return new ObjectRangeCounts(roots, quads);
+	}
+
+	/** Outside the extreme scale cuts every term has the same decision on its side of the band. */
+	private static List<LmdbKeyRange> decimalBand(NativeAdjacency view, PatternPlan pattern, DecimalTest test,
+			RowState row) {
+		if (test.op() == Compare.CompareOp.EQ || test.op() == Compare.CompareOp.NE
+				|| Integer.bitCount(test.scales()) < 2 || !view.supportsKeyEnumeration()
+				|| !view.keysImplyNonEmptyRuns() || view.integerSummaryCount(true) <= MAX_PROBES) {
+			return null;
+		}
+		var histogram = view.literalHistogram();
+		int direction = histogram == null ? 0 : histogram.packedDecimalDirection();
+		if (direction == 0) {
+			return null;
+		}
+		// fixedCut already rounded to the finest present scale. Convert to the first excluded
+		// integer for a strict less-than test. Its saturation at +/- 2^61 leaves room for +1.
+		long cut = test.threshold() + (test.op() == Compare.CompareOp.LE || test.op() == Compare.CompareOp.GT ? 1 : 0);
+		boolean prefix = (test.op() == Compare.CompareOp.LT || test.op() == Compare.CompareOp.LE) == (direction > 0);
+		int spread = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(test.scales())
+				- Integer.numberOfTrailingZeros(test.scales());
+		long factor = 1;
+		for (int i = 0; i < spread; i++) {
+			factor *= 10;
+		}
+		// For a physical position k, a positive coefficient is k and a negative one is -k-1.
+		// (-k-1)*factor < cut iff k >= floor(-cut/factor). Intermediate scales lie between these cuts.
+		long fine = direction > 0 ? cut : -cut;
+		long coarse = direction > 0 ? Math.ceilDiv(cut, factor) : Math.floorDiv(-cut, factor);
+		long low = Math.clamp(Math.min(fine, coarse), 0L, COEFFICIENT_LIMIT);
+		long high = Math.clamp(Math.max(fine, coarse), 0L, COEFFICIENT_LIMIT);
+		var ranges = new ArrayList<LmdbKeyRange>();
+		if (low == high) {
+			decimalInterval(ranges, pattern, prefix ? 0 : low, prefix ? high : COEFFICIENT_LIMIT);
+			return ranges;
+		}
+		byte[] end = decimalBoundary(pattern, high);
+		var band = view.objectRangeCounts(new LmdbKeyRange(decimalBoundary(pattern, low), end,
+				"posc", TripleIndex.OBJ_IDX));
+		if (band == null || band.roots() > MAX_PROBES) {
+			return null;
+		}
+		// Merge adjacent accepted keys into disjoint ranges, including the proven prefix or suffix.
+		long start = low == 0 ? 0 : view.lowerBoundKeyOrdinal(low << POSITION_SHIFT);
+		boolean inside = prefix;
+		byte[] from = null;
+		for (long i = 0; i < band.roots(); i++) {
+			row.cancellation.check();
+			long key = view.keyAt(start + i);
+			boolean match = test.matches(key);
+			if (match != inside) {
+				byte[] boundary = objectPrefix(pattern, key);
+				if (inside) {
+					ranges.add(new LmdbKeyRange(from, boundary, "posc", TripleIndex.OBJ_IDX));
+				} else {
+					from = boundary;
+				}
+				inside = match;
+			}
+		}
+		if (inside) {
+			ranges.add(new LmdbKeyRange(from, prefix ? end : null, "posc", TripleIndex.OBJ_IDX));
+		} else if (!prefix && high < COEFFICIENT_LIMIT) {
+			ranges.add(new LmdbKeyRange(end, null, "posc", TripleIndex.OBJ_IDX));
+		}
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "decimalBandRootsActual", band.roots());
+		return ranges;
 	}
 
 	/** One possible object ID per certified scale. Zigzag interleaves signs, so only point cuts are ordered. */
@@ -422,9 +513,13 @@ final class LmdbNativeIntegerSummary {
 				if (decimal) {
 					var comparison = decimalComparison(pattern, filter);
 					if (comparison != null && comparison.operator() != Compare.CompareOp.EQ) {
-						return input;
+						var proof = LmdbNativePredicateProof.singleInput(filter, pattern.o.slot);
+						ranges = proof != null && proof.bind(view) instanceof DecimalTest test
+								? decimalBand(view, pattern, test, row)
+								: null;
+					} else {
+						ranges = decimalPoints(view, pattern, filter, comparison);
 					}
-					ranges = decimalPoints(view, pattern, filter, comparison);
 					if (ranges == null) {
 						return input;
 					}
