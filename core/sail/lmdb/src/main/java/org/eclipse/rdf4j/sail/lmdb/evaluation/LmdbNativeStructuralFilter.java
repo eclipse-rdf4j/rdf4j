@@ -82,9 +82,12 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		return key != 0 && row.source.estimatedTrigramRejection(predicate, key) > 0 ? single : null;
 	}
 
-	static long learnedTrigram(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
+	static MaskTree learnedMask(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
 		var learned = learnedFilter(pattern, filter, row);
-		return learned == null ? 0 : learned.singleKey();
+		if (learned == null) {
+			return null;
+		}
+		return learned.tree != null ? learned.tree : MaskTree.leaf(learned.singleKey());
 	}
 
 	long singleKey() {
@@ -135,12 +138,34 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 						"(" + left.shape + (expression instanceof Or ? "|" : "&") + right.shape + ")");
 			}
 			long key = leafKey(plan, slot, expression);
-			return key == 0 ? null : new MaskTree(key, null, null, 1, false, "x");
+			return key == 0 ? null : leaf(key);
+		}
+
+		private static MaskTree leaf(long key) {
+			return new MaskTree(key, null, null, 1, false, "x");
 		}
 
 		boolean promising(NativeLmdbQuerySource source, long predicate) {
 			return key != 0 ? source.estimatedTrigramRejection(predicate, key) > 0
 					: left.promising(source, predicate) && right.promising(source, predicate);
+		}
+
+		int probe(NativeLmdbQuerySource.NativeAdjacency view, long object) {
+			long position = view.trigramPosition(object);
+			return position < 0 ? 0 : decision(view, position);
+		}
+
+		// A known match settles OR and a known rejection settles AND even if the other leaf lacks coverage.
+		private int decision(NativeLmdbQuerySource.NativeAdjacency view, long position) {
+			if (key != 0) {
+				return view.trigramDecisionAt(key, position);
+			}
+			int first = left.decision(view, position);
+			if (union ? first > 0 : first < 0) {
+				return first;
+			}
+			int second = right.decision(view, position);
+			return union ? Math.max(first, second) : Math.min(first, second);
 		}
 
 		boolean load(NativeLmdbQuerySource.NativeAdjacency view, long page, int rows, long[][] masks, int base) {

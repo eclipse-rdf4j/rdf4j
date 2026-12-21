@@ -12,6 +12,10 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.util.List;
@@ -27,6 +31,7 @@ import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralFilter.MaskTree;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -157,6 +162,34 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
+	@Test
+	void compoundProbeUsesOneCoordinateAndOnlyDecisiveEvidence() {
+		var left = new MaskTree(1, null, null, 1, false, "x");
+		var right = new MaskTree(2, null, null, 1, false, "x");
+		var and = new MaskTree(0, left, right, 2, false, "(x&x)");
+		var or = new MaskTree(0, left, right, 2, true, "(x|x)");
+		for (var tree : List.of(and, or)) {
+			for (int a = -1; a <= 1; a++) {
+				for (int b = -1; b <= 1; b++) {
+					var view = mock(NativeLmdbQuerySource.NativeAdjacency.class);
+					long coordinate = (7L << 32) | 65;
+					when(view.trigramPosition(42)).thenReturn(coordinate);
+					when(view.trigramDecisionAt(1, coordinate)).thenReturn(a);
+					when(view.trigramDecisionAt(2, coordinate)).thenReturn(b);
+					int decisive = tree.union() ? 1 : -1;
+					int expected = a == decisive || b == decisive ? decisive : a == 0 || b == 0 ? 0 : -decisive;
+					assertThat(tree.probe(view, 42)).isEqualTo(expected);
+					verify(view).trigramPosition(42);
+					verify(view).trigramDecisionAt(1, coordinate);
+					if (a != decisive) {
+						verify(view).trigramDecisionAt(2, coordinate);
+					}
+					verifyNoMoreInteractions(view);
+				}
+			}
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "ask", "join" })
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
@@ -174,7 +207,7 @@ class LmdbNativeValueRunAggregateTest {
 			connection.begin();
 			for (int i = 0; i < 8192; i++) {
 				connection.add(vf.createIRI("urn:s" + (i % 32)), label,
-						vf.createLiteral((i >= 8160 ? "com" : "other") + i, "en"));
+						vf.createLiteral((i >= 8160 ? "com" : "other") + i + (i % 64 == 0 ? "cat" : ""), "en"));
 			}
 			for (int i = 0; i < 4; i++) {
 				connection.add(vf.createIRI("urn:s" + i), vf.createIRI("urn:gate"), vf.createIRI("urn:g"));
@@ -205,6 +238,31 @@ class LmdbNativeValueRunAggregateTest {
 							.contains("lexicalMembershipProbesActual=")
 							.doesNotContain("nativeIrValueFilterEvaluationsActual=")
 							.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+				}
+			}
+			if (shape.equals("join")) {
+				String query = "SELECT ?s WHERE { ?s <urn:gate> ?g . ?s <urn:label> ?o "
+						+ "FILTER(CONTAINS(?o,'cat') || (CONTAINS(?o,'com') && CONTAINS(?o,'zzz'))) }";
+				for (boolean covered : List.of(false, true)) {
+					if (covered) {
+						var seed = (SailTupleQuery) connection.prepareTupleQuery(
+								"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER(CONTAINS(?o,'cat')) }");
+						seed.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+						assertPositionCount(seed, 128);
+					}
+					var join = connection.prepareTupleQuery(query);
+					try (var rows = join.evaluate()) {
+						assertThat(rows.stream().map(row -> row.getValue("s")).toList())
+								.hasSize(128)
+								.containsOnly(vf.createIRI("urn:s0"));
+					}
+					String telemetry = join.explain(Explanation.Level.Telemetry).toString();
+					if (covered) {
+						assertThat(telemetry).contains("lexicalMembershipProbesActual=")
+								.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+					} else {
+						assertThat(telemetry).doesNotContain("lexicalMembershipProbesActual=");
+					}
 				}
 			}
 		} finally {

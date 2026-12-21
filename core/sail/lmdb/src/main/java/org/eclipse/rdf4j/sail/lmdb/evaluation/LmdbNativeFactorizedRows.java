@@ -1299,7 +1299,7 @@ final class LmdbNativeFactorizedRows {
 		final NativeBooleanFilter[] filters;
 		final boolean rejectNullContext;
 		private boolean checkedMembership;
-		private long trigram;
+		private LmdbNativeStructuralFilter.MaskTree membership;
 		private NativeLmdbQuerySource.NativeAdjacency incoming;
 		private LmdbQueryMemoryManager.Reservation membershipMemory;
 		final HashMap<GroupKey, TailResult> memo = new HashMap<>();
@@ -1342,8 +1342,8 @@ final class LmdbNativeFactorizedRows {
 					|| Arrays.binarySearch(freshSlots, pattern.o.slot) < 0) {
 				return;
 			}
-			trigram = LmdbNativeStructuralFilter.learnedTrigram(pattern, filters[0], row);
-			if (trigram != 0) {
+			membership = LmdbNativeStructuralFilter.learnedMask(pattern, filters[0], row);
+			if (membership != null) {
 				membershipMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L);
 				if (membershipMemory != null) {
 					incoming = probe.adjacency(pattern.p.constant, false);
@@ -1713,7 +1713,7 @@ final class LmdbNativeFactorizedRows {
 					ok = row.bind(freshSlots[j], buffer[base + freshQuadPos[j]]);
 				}
 				if (ok && incoming != null) {
-					int decision = incoming.trigramDecision(trigram, row.slots[pattern.o.slot]);
+					int decision = membership.probe(incoming, row.slots[pattern.o.slot]);
 					if (decision != 0) {
 						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipProbesActual", 1);
 						filters[0].recordPageOutcome(decision > 0, 1);

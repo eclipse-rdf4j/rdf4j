@@ -1780,9 +1780,15 @@ public interface NativeLmdbQuerySource {
 			return false;
 		}
 
-		/** Positive accepts the object, negative rejects it, zero requires the original FILTER. */
+		/** Opaque position valid only on this binding of this view. Negative if uncovered. */
 		@InternalUseOnly
-		default int trigramDecision(long key, long object) {
+		default long trigramPosition(long object) {
+			return -1L;
+		}
+
+		/** Positive accepts the object, negative rejects it, zero leaves this FILTER leaf undecided. */
+		@InternalUseOnly
+		default int trigramDecisionAt(long key, long position) {
 			return 0;
 		}
 
