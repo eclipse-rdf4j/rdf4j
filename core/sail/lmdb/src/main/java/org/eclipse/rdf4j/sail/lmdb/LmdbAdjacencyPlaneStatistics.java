@@ -19,6 +19,7 @@ import java.util.OptionalLong;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralHistogram;
 
 /**
@@ -214,6 +215,14 @@ final class LmdbAdjacencyPlaneStatistics {
 
 	boolean tracksIntegers() {
 		return baseIntegers != null;
+	}
+
+	LiteralException literalException(long predicate, LmdbStoreFormat format) {
+		if (baseIntegers == null) {
+			return null;
+		}
+		long[] total = new long[LmdbIntegerSums.WORDS];
+		return collectIntegers(predicate, total) ? LmdbIntegerSums.isolateReference(total, format) : null;
 	}
 
 	LiteralHistogram literalHistogram(long predicate, LmdbStoreFormat format) {

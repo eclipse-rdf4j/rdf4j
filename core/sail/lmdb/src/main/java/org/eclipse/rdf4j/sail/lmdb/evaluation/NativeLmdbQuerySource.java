@@ -1642,6 +1642,17 @@ public interface NativeLmdbQuerySource {
 			long count(long selectedTags, boolean distinct);
 		}
 
+		/** One dictionary root plus the complete histogram of all other literals, null for an empty remainder. */
+		@InternalUseOnly
+		record LiteralException(long id, long weight, LiteralHistogram remaining) {
+		}
+
+		/** Null unless exactly one dictionary-backed literal ID is proven for this snapshot. */
+		@InternalUseOnly
+		default LiteralException literalException() {
+			return null;
+		}
+
 		/** Null if even one visible literal lacks an authoritative encoded tag. */
 		@InternalUseOnly
 		default LiteralHistogram literalHistogram() {

@@ -15,6 +15,7 @@ import java.math.BigInteger;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralHistogram;
 
 /** One accumulator per input range. Even a split object contributes exactly its own fragment's quad count. */
@@ -26,7 +27,7 @@ final class LmdbIntegerSums {
 	private static final int INLINE = KINDS + 2 * ValueIds.TERM_KIND_TRIPLE;
 	private static final int ORDERED = INLINE + 1;
 	private static final int TAGS = ORDERED + 1;
-	static final int WORDS = TAGS + 2 * ((1 << ValueIds.CORE_LITERAL_DATATYPE_BITS) - 1);
+	static final int WORDS = TAGS + 2 * (1 << ValueIds.CORE_LITERAL_DATATYPE_BITS);
 	private final Base base;
 	private final long[] partial = new long[WORDS];
 	private int current = -1;
@@ -56,9 +57,17 @@ final class LmdbIntegerSums {
 			// specialization until its last occurrence disappears. Continuations still add weight.
 			int tag = ValueIds.encodedCoreDatatypeTag(id);
 			if (tag != 0) {
-				int index = start + TAGS + 2 * (tag - 1);
+				int index = start + TAGS + 2 * tag;
 				target[index] += weight;
 				target[index + 1] += presence;
+			}
+			// Slot zero is outside the datatype namespace. XOR on a root entering or leaving
+			// cancels in any merge order. Only a separate exact population of one proves identity.
+			if (ValueIds.isLiteralReference(id)) {
+				target[start + TAGS] += weight;
+				if (presence != 0) {
+					target[start + TAGS + 1] ^= id;
+				}
 			}
 			if (presence != 0 && ValueIds.isInlined(id)) {
 				target[start + INLINE] += presence;
@@ -153,7 +162,7 @@ final class LmdbIntegerSums {
 		if (row != null) {
 			for (int i = TAGS; i < WORDS; i += 2) {
 				if ((row[i] | row[i + 1]) != 0) {
-					mask |= 1L << (1 + (i - TAGS) / 2);
+					mask |= 1L << ((i - TAGS) / 2);
 				}
 			}
 		}
@@ -171,7 +180,7 @@ final class LmdbIntegerSums {
 		index += TAGS;
 		data[index++] = mask;
 		for (long bits = mask; bits != 0; bits &= bits - 1) {
-			int source = TAGS + 2 * (Long.numberOfTrailingZeros(bits) - 1);
+			int source = TAGS + 2 * Long.numberOfTrailingZeros(bits);
 			data[index++] = row[source];
 			data[index++] = row[source + 1];
 		}
@@ -181,9 +190,13 @@ final class LmdbIntegerSums {
 		mergeWords(target, start, data, index, TAGS);
 		index += TAGS;
 		for (long bits = data[index++]; bits != 0; bits &= bits - 1) {
-			int dst = start + TAGS + 2 * (Long.numberOfTrailingZeros(bits) - 1);
+			int dst = start + TAGS + 2 * Long.numberOfTrailingZeros(bits);
 			target[dst] = Math.addExact(target[dst], data[index++]);
-			target[dst + 1] = Math.addExact(target[dst + 1], data[index++]);
+			if (dst == start + TAGS) {
+				target[dst + 1] ^= data[index++];
+			} else {
+				target[dst + 1] = Math.addExact(target[dst + 1], data[index++]);
+			}
 		}
 	}
 
@@ -240,6 +253,29 @@ final class LmdbIntegerSums {
 		}
 	}
 
+	private static int firstTag(long[] values) {
+		return TAGS + 1 + ((values[TAGS] & 1L) == 0 ? 0 : 2);
+	}
+
+	/** Consumes an invocation-local dense row. Never resolves a reference during a lagging fold. */
+	static LiteralException isolateReference(long[] row, LmdbStoreFormat format) {
+		long references = row[KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1) + 1] - row[INLINE];
+		long weight = row[TAGS];
+		long id = row[TAGS + 1];
+		if (references != 1 || weight <= 0 || !ValueIds.isLiteralReference(id) || ValueIds.referenceOrdinal(id) == 0
+				|| format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION
+				|| ValueIds.isCoreLiteralReference(id) && !format.usesCoreDatatypeLiteralReferences()) {
+			return null;
+		}
+		accumulate(row, 0, id, -weight, -1);
+		if (row[INLINE] == 0) {
+			return row[KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1)] == 0 ? new LiteralException(id, weight, null)
+					: null;
+		}
+		var remaining = literalHistogram(compact(row), format);
+		return remaining == null || !remaining.validatedInline() ? null : new LiteralException(id, weight, remaining);
+	}
+
 	static LiteralHistogram literalHistogram(long[] values, LmdbStoreFormat format) {
 		long literals = values[KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1) + 1];
 		long inline = values[INLINE];
@@ -251,9 +287,9 @@ final class LmdbIntegerSums {
 			return null;
 		}
 		long statements = values[KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1)];
-		long tags = values[TAGS];
+		long tags = values[TAGS] & ~1L;
 		boolean validated = inline == literals;
-		for (int index = TAGS + 1; index < values.length; index += 2) {
+		for (int index = firstTag(values); index < values.length; index += 2) {
 			long weight = values[index];
 			long keys = values[index + 1];
 			if (keys <= 0 || weight < keys || keys > literals || weight > statements) {
@@ -271,7 +307,7 @@ final class LmdbIntegerSums {
 			long result = 0;
 			for (long bits = selectedTags & tags; bits != 0; bits &= bits - 1) {
 				int rank = Long.bitCount(tags & (Long.lowestOneBit(bits) - 1));
-				result += values[TAGS + 1 + 2 * rank + (distinct ? 1 : 0)];
+				result += values[firstTag(values) + 2 * rank + (distinct ? 1 : 0)];
 			}
 			return result;
 		}

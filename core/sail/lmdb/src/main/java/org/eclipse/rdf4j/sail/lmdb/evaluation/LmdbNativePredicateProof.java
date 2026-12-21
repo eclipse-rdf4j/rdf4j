@@ -87,7 +87,7 @@ final class LmdbNativePredicateProof {
 				if (view == null) {
 					return input;
 				}
-				var accepted = classify(proof, view);
+				var accepted = classify(proof, view, row, filter, slot);
 				if (accepted == null) {
 					return input;
 				}
@@ -107,23 +107,67 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
-	record Selection(int kinds, NativeAdjacency.LiteralHistogram histogram, long tags) {
+	record Selection(int kinds, NativeAdjacency.LiteralHistogram histogram, long tags, long exceptionWeight,
+			boolean accepted) {
+		Selection(int kinds, NativeAdjacency.LiteralHistogram histogram, long tags) {
+			this(kinds, histogram, tags, 0, false);
+		}
+
 		long count(NativeAdjacency view, boolean distinct, boolean complement) {
 			int mask = complement ? ~kinds : kinds;
-			if (histogram == null) {
+			if (histogram == null && exceptionWeight == 0) {
 				return view.objectKindCount(mask, distinct);
 			}
 			long other = view.objectKindCount(mask & ~(1 << ValueIds.TERM_KIND_LITERAL), distinct);
-			return other < 0 ? -1 : Math.addExact(other, histogram.count(complement ? ~tags : tags, distinct));
+			if (other < 0) {
+				return -1;
+			}
+			long count = histogram == null ? other
+					: Math.addExact(other, histogram.count(complement ? ~tags : tags, distinct));
+			return exceptionWeight > 0 && accepted != complement ? Math.addExact(count, distinct ? 1 : exceptionWeight)
+					: count;
 		}
 	}
 
-	static Selection classify(KernelTermKindProof proof, NativeAdjacency view) {
-		var histogram = view.literalHistogram();
-		boolean mixed = histogram != null && Long.bitCount(histogram.tags()) > 1;
+	static Selection classify(KernelTermKindProof proof, NativeAdjacency view, RowState row,
+			NativeBooleanFilter filter, int slot) {
+		var direct = classify(proof, view.literalHistogram(), false);
+		if (direct != null) {
+			return direct;
+		}
+		var exception = view.literalException();
+		if (exception == null) {
+			return null;
+		}
+		var remaining = classify(proof, exception.remaining(), true);
+		if (remaining == null) {
+			return null;
+		}
+		// The proof covers only this pure single-slot filter. Resolve the exception through
+		// the query's pinned authority, never through the current writer or a retained label.
+		row.cancellation.check();
+		int mark = row.mark();
+		try {
+			if (!row.bind(slot, exception.id())) {
+				return null;
+			}
+			boolean accepted = filter.accept(row);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateResidualObjectsActual", 1);
+			return new Selection(remaining.kinds, exception.remaining(), remaining.tags, exception.weight(), accepted);
+		} finally {
+			row.rollback(mark);
+		}
+	}
+
+	private static Selection classify(KernelTermKindProof proof, NativeAdjacency.LiteralHistogram histogram,
+			boolean isolated) {
+		boolean mixed = isolated || histogram != null && Long.bitCount(histogram.tags()) > 1;
 		long selected = 0;
 		int mask = 0;
 		for (int kind = ValueIds.TERM_KIND_IRI; kind <= ValueIds.TERM_KIND_TRIPLE; kind++) {
+			if (isolated && histogram == null && kind == ValueIds.TERM_KIND_LITERAL) {
+				continue;
+			}
 			boolean literal = kind == ValueIds.TERM_KIND_LITERAL && histogram != null;
 			// With no authoritative histogram include the unknown-tag case. Kind-only proofs
 			// can still succeed. Never turn a possible error under negation into a match.

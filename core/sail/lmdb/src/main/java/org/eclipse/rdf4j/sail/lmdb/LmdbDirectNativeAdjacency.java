@@ -971,6 +971,12 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public LiteralException literalException() {
+		var statistics = objectStatistics();
+		return statistics == null ? null : statistics.literalException(predicate, format);
+	}
+
+	@Override
 	public LiteralHistogram literalHistogram() {
 		var statistics = objectStatistics();
 		return statistics == null ? null : statistics.literalHistogram(predicate, format);

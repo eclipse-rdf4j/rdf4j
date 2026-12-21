@@ -31,6 +31,96 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeObjectKindSummaryTest {
 	@Test
+	void singleUntaggedObjectUsesOneSnapshotEvaluation(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		String datatype = query("isLiteral").replace("isLiteral(?o)", "DATATYPE(?o) != <" + XSD.INT + ">");
+		try (var actual = repo.getConnection();
+				var expected = generic.getConnection();
+				var pinned = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:kind");
+			var g = vf.createIRI("urn:g");
+			var custom = vf.createLiteral("01", vf.createIRI("urn:custom"));
+			var other = vf.createLiteral("01", vf.createIRI("urn:other"));
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				for (int i = 0; i < 2048; i++) {
+					con.add(s, p, vf.createLiteral(i));
+				}
+				con.add(s, p, custom, g);
+				con.add(s, p, custom);
+				con.add(s, p, g);
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			checkException(actual, expected, datatype);
+			checkException(actual, expected, query("isNumeric"));
+			String match = datatype.replace("!=", "=").replace(XSD.INT.stringValue(), "urn:custom");
+			checkException(actual, expected, match);
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var before = one(pinned, datatype);
+			for (var con : connections) {
+				con.add(s, p, other);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(one(actual, datatype)).isEqualTo(one(expected, datatype));
+			assertThat(plan(actual, datatype)).doesNotContain("objectExceptionSummariesActual=");
+			for (var con : connections) {
+				con.remove(s, p, custom);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkException(actual, expected, datatype);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			checkException(actual, expected, datatype);
+			assertThat(one(pinned, datatype)).isEqualTo(before);
+			pinned.commit();
+			for (var con : connections) {
+				con.begin();
+				con.remove(s, p, other);
+				con.add(s, p, custom);
+				con.commit();
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkException(actual, expected, datatype);
+			checkException(actual, expected, match);
+			var previous = custom;
+			for (String spelling : new String[] { "01", "broken", "+1" }) {
+				var next = vf.createLiteral(spelling, XSD.INT);
+				for (var con : connections) {
+					con.begin();
+					con.remove(s, p, previous);
+					con.add(s, p, next);
+					con.add(s, p, next, g);
+					con.commit();
+				}
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				checkException(actual, expected, query("isNumeric"));
+				checkException(actual, expected, query("isNumeric").replace("isNumeric", "!isNumeric"));
+				assertThat(one(actual, datatype)).isEqualTo(one(expected, datatype));
+				previous = next;
+			}
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	private static void checkException(SailRepositoryConnection actual, SailRepositoryConnection expected,
+			String query) {
+		assertThat(one(actual, query)).as(query).isEqualTo(one(expected, query));
+		assertThat(plan(actual, query)).contains("objectExceptionSummariesActual=1", "predicateResidualObjectsActual=1",
+				"nativeExecutionPath=adjacencyObjectKindSummary");
+	}
+
+	@Test
 	void mixedDatatypeCountsRespectWeightsAndSnapshotBoundaries(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

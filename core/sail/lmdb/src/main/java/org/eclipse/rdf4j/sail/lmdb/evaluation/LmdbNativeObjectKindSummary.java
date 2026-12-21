@@ -66,7 +66,7 @@ final class LmdbNativeObjectKindSummary {
 				}
 				var selection = proof == null
 						? new LmdbNativePredicateProof.Selection(filter.termKindFilter.acceptedKinds, null, 0)
-						: LmdbNativePredicateProof.classify(proof, view);
+						: LmdbNativePredicateProof.classify(proof, view, row, filter.filter, pattern.o.slot);
 				if (selection == null) {
 					return null;
 				}
@@ -80,9 +80,12 @@ final class LmdbNativeObjectKindSummary {
 					result.addBinding(aggregate.name,
 							AggContext.integerLiteral(aggregate.distinct ? objects : statements));
 				}
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, selection.histogram() == null
-						? "objectKindSummariesActual"
-						: "objectDatatypeSummariesActual", 1);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+						selection.exceptionWeight() > 0 ? "objectExceptionSummariesActual"
+								: selection.histogram() == null
+										? "objectKindSummariesActual"
+										: "objectDatatypeSummariesActual",
+						1);
 				return List.of(result);
 			}
 		}

@@ -35,6 +35,40 @@ class LmdbIntegerSumsTest {
 	}
 
 	@Test
+	void dictionaryXorRequiresOneDistinctRootAndSurvivesSplitAndReplacement() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		long a = ValueIds.createId(ValueIds.T_LITERAL, 1);
+		long b = ValueIds.createId(ValueIds.T_LITERAL, 2);
+		long c = ValueIds.createId(ValueIds.T_LITERAL, 4);
+		long numeric = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 5);
+		var base = new LmdbIntegerSums.Base(1, metadata);
+		var first = new LmdbIntegerSums(base);
+		var second = new LmdbIntegerSums(base);
+		first.add(0, a, 2, 1);
+		second.add(0, a, 5, 0);
+		second.add(0, numeric, 4, 1);
+		second.flush();
+		first.flush();
+		var row = unpack(base);
+		var exception = LmdbIntegerSums.isolateReference(row.clone(), format);
+		assertThat(exception.id()).isEqualTo(a);
+		assertThat(exception.weight()).isEqualTo(7);
+		assertThat(exception.remaining().count(-1L, false)).isEqualTo(4);
+		LmdbIntegerSums.accumulate(row, 0, b, 1, 1);
+		LmdbIntegerSums.accumulate(row, 0, c, 1, 1);
+		// Three reference IDs XOR to another well-formed reference.
+		assertThat(a ^ b ^ c).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL, 7));
+		assertThat(LmdbIntegerSums.isolateReference(row.clone(), format)).isNull();
+		LmdbIntegerSums.accumulate(row, 0, b, -1, -1);
+		LmdbIntegerSums.accumulate(row, 0, c, -1, -1);
+		var replacement = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.accumulate(replacement, 0, a, -7, -1);
+		LmdbIntegerSums.accumulate(replacement, 0, b, 7, 1);
+		LmdbIntegerSums.mergeRow(row, 0, LmdbIntegerSums.compact(replacement), 0);
+		assertThat(LmdbIntegerSums.isolateReference(row, format).id()).isEqualTo(b);
+	}
+
+	@Test
 	void refusedGrowthDropsPartialRowsAndKeepsUnrelatedCharges() {
 		assertThat(metadata.adjustTo(31)).isTrue();
 		var base = new LmdbIntegerSums.Base(1, metadata);
