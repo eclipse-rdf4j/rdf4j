@@ -4557,7 +4557,7 @@ final class LmdbNativeKernelLowering {
 					&& binding.operation() == KernelScalar.Operation.PACKED) {
 				var proof = packed.proof();
 				instruction = new KernelScalar.PackedComparison(proof.type(), proof.op(),
-						constantIndex(proof.threshold()));
+						constantIndex(proof.threshold()), proof.interval() ? constantIndex(proof.upper()) : -1);
 			}
 			placeFilter(new LmdbNativeKernelIr.FilterValue(filterId, args, filterReusable(delegate),
 					delegate.pageProof(argSlots), binding, instruction), filterDepth);

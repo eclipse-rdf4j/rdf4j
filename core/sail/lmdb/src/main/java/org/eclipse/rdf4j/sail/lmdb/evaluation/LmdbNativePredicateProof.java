@@ -26,9 +26,17 @@ final class LmdbNativePredicateProof {
 	private LmdbNativePredicateProof() {
 	}
 
-	record PackedTest(int type, CompareOp op, long threshold) {
+	record PackedTest(int type, CompareOp op, long threshold, long upper) {
+		PackedTest(int type, CompareOp op, long threshold) {
+			this(type, op, threshold, 0L);
+		}
+
+		boolean interval() {
+			return type == ValueIds.T_ORD_INTEGER && (op == CompareOp.EQ || op == CompareOp.NE);
+		}
+
 		boolean matches(long id) {
-			return KernelScalar.PackedComparison.matches(type, op, id, threshold);
+			return KernelScalar.PackedComparison.matches(type, op, id, threshold, upper);
 		}
 
 		boolean calendar() {
@@ -42,6 +50,25 @@ final class LmdbNativePredicateProof {
 			var bounds = view.calendarBounds();
 			return bounds != null && bounds.type() == constant.type() && bounds.zone() == constant.zone() ? bounds
 					: null;
+		}
+
+		// Only for residual rows. Counts retain the cheaper cumulative rank reduction.
+		PackedTest bindInteger(NativeAdjacency view) {
+			if (!scalar.numeric() || view.integerSum(false) == null) {
+				return null;
+			}
+			var range = LmdbNativeIntegerSummary.integerInterval(scalar, op);
+			if (range == null) {
+				return null;
+			}
+			// Compare biased payloads directly. The exclusive upper sentinel fits in a long.
+			long low = range.low() + ValueIds.ORDERED_BIAS;
+			long high = range.high() + ValueIds.ORDERED_BIAS;
+			return switch (op) {
+			case LT, LE -> new PackedTest(ValueIds.T_ORD_INTEGER, CompareOp.LT, high);
+			case GT, GE -> new PackedTest(ValueIds.T_ORD_INTEGER, CompareOp.GE, low);
+			case EQ, NE -> new PackedTest(ValueIds.T_ORD_INTEGER, op, low, high);
+			};
 		}
 
 		PackedTest bind(NativeAdjacency view) {
@@ -189,6 +216,9 @@ final class LmdbNativePredicateProof {
 				Selection accepted;
 				if (proof.scalar() != null) {
 					var test = proof.bind(view);
+					if (test == null) {
+						test = proof.bindInteger(view);
+					}
 					return test == null ? input : fuse(input, producers, producer, filter, slot, test, row);
 				}
 				if (proof.constant() != null) {

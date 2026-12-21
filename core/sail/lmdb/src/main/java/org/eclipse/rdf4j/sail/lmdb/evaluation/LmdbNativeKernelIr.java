@@ -2475,6 +2475,9 @@ final class LmdbNativeKernelIr {
 							.append(packed.op())
 							.append(",c")
 							.append(packed.constantIndex());
+					if (packed.upperIndex() >= 0) {
+						key.append(",c").append(packed.upperIndex());
+					}
 				} else if (direct != null) {
 					key.append(",fragment=").append(direct.ir().shapeKey());
 				} else if (tree != null) {
@@ -2495,6 +2498,9 @@ final class LmdbNativeKernelIr {
 			requirements.hooks = true;
 			if (packed != null) {
 				requirements.constantIndex(packed.constantIndex());
+				if (packed.upperIndex() >= 0) {
+					requirements.constantIndex(packed.upperIndex());
+				}
 			}
 			for (Operand arg : args) {
 				requirements.operand(arg);

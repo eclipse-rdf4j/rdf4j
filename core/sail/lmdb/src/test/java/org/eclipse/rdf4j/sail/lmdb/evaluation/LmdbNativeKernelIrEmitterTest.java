@@ -679,6 +679,39 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
+	void promotedEqualityRebindsBothIntegerCuts() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		long bias = ValueIds.ORDERED_BIAS;
+		long[] ids = { ValueIds.createId(ValueIds.T_ORD_LONG, bias - 1),
+				ValueIds.createId(ValueIds.T_ORD_INT, bias), ValueIds.createId(ValueIds.T_ORD_INTEGER, bias + 1) };
+		for (var op : List.of(CompareOp.EQ, CompareOp.NE)) {
+			var instruction = new KernelScalar.PackedComparison(ValueIds.T_ORD_INTEGER, op, 0, 1);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+			Kernel ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains("(a0 >> 7) >= c0 && (a0 >> 7) < c1"));
+			assertFalse(source.contains("hooks.testScalar("));
+			var execution = KernelCompilationTestSupport.compile(ir);
+			try {
+				for (long[] cuts : List.of(new long[] { bias - 1, bias + 1 }, new long[] { bias, bias },
+						new long[] { bias, bias + 2 })) {
+					execution.bind(context().constants(cuts).domains(ids).hooks(null).build());
+					long[] output = new long[1];
+					for (long id : ids) {
+						if (instruction.test(id, cuts)) {
+							assertEquals(1, execution.fill(output, 1));
+							assertEquals(id, output[0]);
+						}
+					}
+					assertEquals(0, execution.fill(output, 1));
+				}
+			} finally {
+				execution.close();
+			}
+		}
+	}
+
+	@Test
 	void floatingComparisonsUsePrimitiveOperators() throws Exception {
 		for (var type : List.of(CoreDatatype.XSD.FLOAT, CoreDatatype.XSD.DOUBLE)) {
 			boolean single = type == CoreDatatype.XSD.FLOAT;
@@ -706,7 +739,7 @@ class LmdbNativeKernelIrEmitterTest {
 						long[] output = new long[1];
 						for (int i = 0; i < ids.length; i++) {
 							boolean expected = LmdbNativeExpressionOps.compareDoubleValues(values[i], threshold, op);
-							assertEquals(expected, instruction.test(ids[i], bits));
+							assertEquals(expected, instruction.test(ids[i], new long[] { bits }));
 							if (expected) {
 								assertEquals(1, execution.fill(output, 1));
 								assertEquals(ids[i], output[0]);
@@ -750,7 +783,7 @@ class LmdbNativeKernelIrEmitterTest {
 					for (long threshold : new long[] { key, key + 1, key + 1998 }) {
 						var expected = new ArrayList<long[]>();
 						for (long id : ids) {
-							if (instruction.test(id, threshold)) {
+							if (instruction.test(id, new long[] { threshold })) {
 								expected.add(new long[] { id });
 							}
 						}

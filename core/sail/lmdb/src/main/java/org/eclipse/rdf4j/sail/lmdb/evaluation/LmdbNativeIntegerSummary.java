@@ -259,7 +259,7 @@ final class LmdbNativeIntegerSummary {
 	static final int MAX_PROBES = 32;
 	private static final long LIMIT = ValueIds.ORDERED_BIAS;
 
-	private record Interval(long low, long high) {
+	record Interval(long low, long high) {
 	}
 
 	private static final long[] NO_EXCEPTIONS = new long[0];
@@ -529,37 +529,42 @@ final class LmdbNativeIntegerSummary {
 			}
 			return ranges;
 		}
-		if (!(condition instanceof CachedCompareFilter comparison) || comparison.slot != pattern.o.slot) {
+		var proof = LmdbNativePredicateProof.singleInput(filter, pattern.o.slot);
+		if (proof == null || proof.scalar() == null) {
 			return null;
 		}
-		var op = comparison.constantOnLeft ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(comparison.op)
-				: comparison.op;
-		if (op == Compare.CompareOp.EQ || op == Compare.CompareOp.NE) {
-			var match = equality(comparison.constantDecoded);
-			if (match == null) {
-				return null;
-			}
-			if (op == Compare.CompareOp.EQ) {
-				return match.low == match.high ? List.of()
-						: List.of(LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, match.low,
-								match.high));
-			}
-			var ranges = new ArrayList<LmdbKeyRange>(2);
-			if (match.low > -LIMIT) {
-				ranges.add(LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, -LIMIT, match.low));
-			}
-			if (match.high < LIMIT) {
-				ranges.add(LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, match.high, LIMIT));
-			}
-			return ranges;
-		}
-		if (comparison.constantIntegerValue == null || comparison.constantIntegerValue < -LIMIT
-				|| comparison.constantIntegerValue >= LIMIT) {
+		var match = integerInterval(proof.scalar(), proof.op());
+		if (match == null) {
 			return null;
 		}
-		var range = LmdbNativeAggregatePatternCompiler.orderedIntegerRange("posc", pattern, TripleIndex.OBJ_IDX,
-				op, comparison.constantIntegerValue);
-		return range == null ? null : List.of(range);
+		if (proof.op() != Compare.CompareOp.NE) {
+			return match.low == match.high ? List.of()
+					: List.of(
+							LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, match.low, match.high));
+		}
+		var ranges = new ArrayList<LmdbKeyRange>(2);
+		if (match.low > -LIMIT) {
+			ranges.add(LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, -LIMIT, match.low));
+		}
+		if (match.high < LIMIT) {
+			ranges.add(LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, match.high, LIMIT));
+		}
+		return ranges;
+	}
+
+	/** Half-open integer preimage. NE uses the complement of the equality interval. */
+	static Interval integerInterval(LmdbNativeValueCodec.DecodedValue value, Compare.CompareOp op) {
+		var cuts = equality(value);
+		if (cuts == null) {
+			return null;
+		}
+		return switch (op) {
+		case EQ, NE -> cuts;
+		case LT -> new Interval(-LIMIT, cuts.low);
+		case LE -> new Interval(-LIMIT, cuts.high);
+		case GE -> new Interval(cuts.low, LIMIT);
+		case GT -> new Interval(cuts.high, LIMIT);
+		};
 	}
 
 	private static Interval equality(LmdbNativeValueCodec.DecodedValue value) {
@@ -574,12 +579,19 @@ final class LmdbNativeIntegerSummary {
 			boolean single = value.coreDatatype() == CoreDatatype.XSD.FLOAT;
 			return new Interval(boundary(binary, single, false), boundary(binary, single, true));
 		}
-		try {
-			long exact = value.decimalValue().longValueExact();
-			return exact < -LIMIT || exact >= LIMIT ? new Interval(0, 0) : new Interval(exact, exact + 1);
-		} catch (ArithmeticException fractionalOrWide) {
-			return new Interval(0, 0);
+		BigDecimal decimal = value.decimalValue();
+		if (decimal.scale() < -64 || decimal.scale() > 64 || decimal.precision() > 64) {
+			return null;
 		}
+		if (decimal.compareTo(BigDecimal.valueOf(-LIMIT)) < 0) {
+			return new Interval(-LIMIT, -LIMIT);
+		}
+		if (decimal.compareTo(BigDecimal.valueOf(LIMIT)) >= 0) {
+			return new Interval(LIMIT, LIMIT);
+		}
+		long floor = decimal.setScale(0, RoundingMode.FLOOR).longValueExact();
+		long ceil = decimal.setScale(0, RoundingMode.CEILING).longValueExact();
+		return new Interval(ceil, floor + 1);
 	}
 
 	// Promotion is monotone. Cast directly from long to float to avoid rounding through double.

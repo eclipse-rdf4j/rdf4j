@@ -71,12 +71,23 @@ final class KernelScalar {
 	}
 
 	/** The constant is rebound with each invocation. Only the proven encoding and operation affect code shape. */
-	record PackedComparison(int type, CompareOp op, int constantIndex) {
-		boolean test(long id, long threshold) {
-			return matches(type, op, id, threshold);
+	record PackedComparison(int type, CompareOp op, int constantIndex, int upperIndex) {
+		PackedComparison(int type, CompareOp op, int constantIndex) {
+			this(type, op, constantIndex, -1);
 		}
 
-		static boolean matches(int type, CompareOp op, long id, long threshold) {
+		boolean test(long id, long[] constants) {
+			return matches(type, op, id, constants[constantIndex], upperIndex < 0 ? 0 : constants[upperIndex]);
+		}
+
+		static boolean matches(int type, CompareOp op, long id, long threshold, long upper) {
+			if (type == ValueIds.T_ORD_INTEGER) {
+				long key = ValueIds.getValue(id);
+				if (op == CompareOp.EQ || op == CompareOp.NE) {
+					return (key >= threshold && key < upper) == (op == CompareOp.EQ);
+				}
+				return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, threshold), op);
+			}
 			if (type == ValueIds.T_FLOAT || type == ValueIds.T_DOUBLE) {
 				double value = type == ValueIds.T_FLOAT ? LmdbNativeValueCodec.decodeFloat(id)
 						: LmdbNativeValueCodec.decodeDouble(id);
@@ -93,7 +104,11 @@ final class KernelScalar {
 				operator = "==";
 			}
 			String threshold = "c" + constantIndex;
-			if (type == ValueIds.T_BOOLEAN) {
+			if (upperIndex >= 0) {
+				return (op == CompareOp.NE ? "!" : "") + "((a0 >> 7) >= " + threshold + " && (a0 >> 7) < c"
+						+ upperIndex + ")";
+			}
+			if (type == ValueIds.T_BOOLEAN || type == ValueIds.T_ORD_INTEGER) {
 				return "((a0 >> 7) " + operator + " " + threshold + ")";
 			}
 			if (type == ValueIds.T_FLOAT || type == ValueIds.T_DOUBLE) {

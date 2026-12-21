@@ -14,15 +14,19 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.math.BigDecimal;
 import java.util.List;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
@@ -34,6 +38,106 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @Isolated("Changes the Janino compiler properties")
 class LmdbNativePackedFilterTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	void orderedCutsFollowPromotedValueComparison() {
+		long limit = ValueIds.ORDERED_BIAS;
+		for (long pivot : new long[] { -limit, -(1L << 53), -(1L << 24), 0, 1L << 24, 1L << 53, limit }) {
+			for (var constant : List.of(VF.createLiteral((float) pivot), VF.createLiteral((double) pivot),
+					VF.createLiteral(pivot),
+					VF.createLiteral(BigDecimal.valueOf(pivot).subtract(new BigDecimal("0.25"))))) {
+				var value = LmdbNativeValueCodec.fromValue(constant);
+				for (var op : CompareOp.values()) {
+					var interval = LmdbNativeIntegerSummary.integerInterval(value, op);
+					for (long key = Math.max(-limit, pivot - 8); key < Math.min(limit, pivot + 9); key++) {
+						boolean inside = key >= interval.low() && key < interval.high();
+						boolean expected;
+						if (value.floatingValue() != null) {
+							double promoted = constant.getCoreDatatype() == CoreDatatype.XSD.FLOAT
+									? (float) key
+									: (double) key;
+							expected = LmdbNativeExpressionOps.compareDoubleValues(promoted, value.floatingValue(), op);
+						} else {
+							expected = LmdbNativeExpressionOps.compareOrdering(
+									BigDecimal.valueOf(key).compareTo(value.decimalValue()), op);
+						}
+						assertThat(inside != (op == CompareOp.NE)).as("%d %s %s", key, op, constant)
+								.isEqualTo(expected);
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void promotedIntegerCutsPreserveRanksAndFusedRows(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var p = VF.createIRI("urn:integer");
+		var s = VF.createIRI("urn:s");
+		var g = VF.createIRI("urn:g");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = -80; i <= 80; i++) {
+					con.add(s, p, VF.createLiteral(i));
+				}
+				for (long boundary : new long[] { 1L << 24, 1L << 53 }) {
+					for (int i = -2; i <= 2; i++) {
+						con.add(s, p, VF.createLiteral(boundary + i));
+						con.add(s, p, VF.createLiteral(-boundary + i));
+					}
+					con.add(s, p, VF.createLiteral(boundary + 1), g);
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String rounded = "'16777216'^^<http://www.w3.org/2001/XMLSchema#float>";
+			for (var filter : List.of("?o >= " + rounded, rounded + " < ?o", "?o = " + rounded,
+					"?o != 9007199254740992e0", "-9007199254740992e0 >= ?o", "?o < -1.25", "?o > 0.125")) {
+				String body = " WHERE { ?s <urn:integer> ?o FILTER (" + filter + ") }";
+				for (String strategy : List.of("irKernel", "irKernelInterpreted", "batch", "nestedLoop", "count",
+						"auto")) {
+					boolean count = strategy.equals("count");
+					String text = (count ? "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)" : "SELECT ?s ?o")
+							+ body;
+					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+					if (!count && !strategy.equals("auto")) {
+						query.setForcedLmdbExecutionStrategy(strategy);
+					}
+					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+						assertThat(QueryResults.asList(a)).as("%s %s", strategy, filter)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					String plan = query.explain(Explanation.Level.Telemetry).toString();
+					if (count) {
+						assertThat(plan).as(filter)
+								.contains("objectRangeCountsActual=")
+								.doesNotContain("packedFusedRootsActual=");
+					} else if (strategy.equals("auto") && filter.equals("?o = " + rounded)) {
+						assertThat(plan).contains("integerProbeKeysActual=2");
+					} else if (!strategy.equals("auto") || filter.contains("0.125")) {
+						assertThat(plan).as("%s %s", strategy, filter).contains("packedFusedValuesActual=");
+						if (strategy.startsWith("irKernel")) {
+							assertThat(plan)
+									.contains("packedDirectComparisonsActual=", "nativeExecutionPath=" + strategy)
+									.doesNotContain("nativeExecutionPath=" + strategy + "Interpreted");
+						}
+					}
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")

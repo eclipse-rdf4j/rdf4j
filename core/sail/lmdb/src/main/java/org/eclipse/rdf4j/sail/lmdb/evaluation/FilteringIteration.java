@@ -805,10 +805,14 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			return this;
 		}
 		boolean forced = forcedExecutionStrategyName() != null;
-		var input = LmdbNativePredicateProof.specialize(arg, row, forced);
-		if (!forced && input == arg && orderSlots.length == 0 && offset == 0 && limit < 0 && !row.encounterOrderRequired
+		// Prefer a bounded set of direct key probes over filtering an entire integer population.
+		var input = arg;
+		if (!forced && orderSlots.length == 0 && offset == 0 && limit < 0 && !row.encounterOrderRequired
 				&& LmdbRuntimeProperties.active().nativeRangePushdown()) {
 			input = LmdbNativeIntegerSummary.specializeRows(input, row);
+		}
+		if (input == arg) {
+			input = LmdbNativePredicateProof.specialize(arg, row, forced);
 		}
 		return input == arg ? this : withInput(input);
 	}
