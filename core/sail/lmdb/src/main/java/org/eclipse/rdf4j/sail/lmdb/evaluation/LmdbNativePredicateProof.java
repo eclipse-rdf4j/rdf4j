@@ -455,8 +455,8 @@ final class LmdbNativePredicateProof {
 		}
 		if (condition instanceof BooleanCombinationFilter binary) {
 			if (depth == MAX_LOGIC_DEPTH) {
-				var members = new NativeScalarPlan.CalendarMembers(binary.conjunction);
-				if (collectCalendarMembers(binary, slot, members)) {
+				var members = new NativeScalarPlan.FieldMembers(binary.conjunction);
+				if (collectFieldMembers(binary, slot, members)) {
 					return members.proof(depth);
 				}
 			}
@@ -478,19 +478,19 @@ final class LmdbNativePredicateProof {
 		return comparisonProof(value, op);
 	}
 
-	private static boolean collectCalendarMembers(NativeBooleanFilter filter, int slot,
-			NativeScalarPlan.CalendarMembers members) {
+	private static boolean collectFieldMembers(NativeBooleanFilter filter, int slot,
+			NativeScalarPlan.FieldMembers members) {
 		var condition = LmdbNativeStructuralPlan.inspect(filter);
 		if (condition instanceof BooleanCombinationFilter binary) {
 			return members.branch(binary.conjunction)
-					&& collectCalendarMembers(binary.left, slot, members)
-					&& collectCalendarMembers(binary.right, slot, members);
+					&& collectFieldMembers(binary.left, slot, members)
+					&& collectFieldMembers(binary.right, slot, members);
 		}
 		if (condition instanceof FragmentTruthFilter fragment) {
 			condition = fragment.exactFilter();
 		}
 		return condition instanceof LmdbNativeCompiledBoolean compiled && compiled.scalarPlan() != null
-				&& compiled.scalarPlan().collectCalendarMembers(slot, members);
+				&& compiled.scalarPlan().collectFieldMembers(slot, members);
 	}
 
 	private static boolean encodable(String label) {

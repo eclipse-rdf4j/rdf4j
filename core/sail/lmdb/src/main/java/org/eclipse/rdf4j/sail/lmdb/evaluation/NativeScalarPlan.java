@@ -329,8 +329,8 @@ final class NativeScalarPlan {
 	/** Read the frozen operands without cloning an arbitrary expression tree for each proof attempt. */
 	LmdbNativePredicateProof.InputProof comparisonProof(int slot, int depth) {
 		if (expression instanceof And || expression instanceof Or) {
-			var members = new CalendarMembers(expression instanceof And);
-			if (collectCalendarMembers(slot, members)) {
+			var members = new FieldMembers(expression instanceof And);
+			if (collectFieldMembers(slot, members)) {
 				return members.proof(depth);
 			}
 		}
@@ -392,7 +392,7 @@ final class NativeScalarPlan {
 			if (field == null) {
 				return null;
 			}
-			var members = new CalendarMembers(false);
+			var members = new FieldMembers(false);
 			for (int i = 1; i < args.size(); i++) {
 				if (!members.add(field, fieldCut(args.get(i), field, CompareOp.EQ))) {
 					return null;
@@ -458,24 +458,37 @@ final class NativeScalarPlan {
 
 	// NOT IN can arrive as a left-deep conjunction of != tests. Collect only equivalent
 	// comparisons of one pure field, without expanding the generic Boolean proof budget.
-	static final class CalendarMembers {
-		private final boolean negated;
+	static final class FieldMembers {
+		private final boolean conjunction;
+		private long lengths = -1;
 		private CalendarField field;
 		private int branches;
 		private long members;
 		private long[] keys;
 		private int size;
 
-		CalendarMembers(boolean negated) {
-			this.negated = negated;
+		FieldMembers(boolean conjunction) {
+			this.conjunction = conjunction;
 		}
 
 		boolean branch(boolean and) {
-			return negated == and && ++branches < 64;
+			return conjunction == and && ++branches < 64;
+		}
+
+		private boolean addLength(long mask) {
+			if (mask < 0 || field != null) {
+				return false;
+			}
+			if (lengths < 0) {
+				lengths = mask;
+			} else {
+				lengths = conjunction ? lengths & mask : lengths | mask;
+			}
+			return true;
 		}
 
 		private boolean add(CalendarField candidate, Long key) {
-			if (key == null || field != null && field != candidate) {
+			if (key == null || lengths >= 0 || field != null && field != candidate) {
 				return false;
 			}
 			field = candidate;
@@ -493,8 +506,11 @@ final class NativeScalarPlan {
 		}
 
 		LmdbNativePredicateProof.InputProof proof(int depth) {
+			if (lengths >= 0) {
+				return LmdbNativePredicateProof.lengthProof(lengths);
+			}
 			var proof = positive(depth);
-			return negated ? LmdbNativePredicateProof.negate(proof) : proof;
+			return conjunction ? LmdbNativePredicateProof.negate(proof) : proof;
 		}
 
 		private LmdbNativePredicateProof.InputProof positive(int depth) {
@@ -523,24 +539,32 @@ final class NativeScalarPlan {
 		}
 	}
 
-	boolean collectCalendarMembers(int slot, CalendarMembers members) {
-		return collectCalendarMembers(expression, slot, members);
+	boolean collectFieldMembers(int slot, FieldMembers members) {
+		return collectFieldMembers(expression, slot, members);
 	}
 
-	private boolean collectCalendarMembers(ValueExpr value, int slot, CalendarMembers members) {
+	private boolean collectFieldMembers(ValueExpr value, int slot, FieldMembers members) {
 		if (value instanceof BinaryValueOperator binary && (value instanceof And || value instanceof Or)) {
 			return members.branch(value instanceof And)
-					&& collectCalendarMembers(binary.getLeftArg(), slot, members)
-					&& collectCalendarMembers(binary.getRightArg(), slot, members);
+					&& collectFieldMembers(binary.getLeftArg(), slot, members)
+					&& collectFieldMembers(binary.getRightArg(), slot, members);
 		}
-		if (!(value instanceof Compare compare)
-				|| compare.getOperator() != (members.negated ? CompareOp.NE : CompareOp.EQ)) {
+		if (!(value instanceof Compare compare)) {
 			return false;
 		}
 		boolean reverse = compare.getRightArg() instanceof FunctionCall;
-		var field = calendarField(reverse ? compare.getRightArg() : compare.getLeftArg(), slot);
-		return field != null && members.add(field,
-				fieldCut(reverse ? compare.getLeftArg() : compare.getRightArg(), field, CompareOp.EQ));
+		var call = reverse ? compare.getRightArg() : compare.getLeftArg();
+		var constant = reverse ? compare.getLeftArg() : compare.getRightArg();
+		if (stringLength(call, slot)) {
+			var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+					: compare.getOperator();
+			return members.addLength(lengthMask(constant, op));
+		}
+		if (compare.getOperator() != (members.conjunction ? CompareOp.NE : CompareOp.EQ)) {
+			return false;
+		}
+		var field = calendarField(call, slot);
+		return field != null && members.add(field, fieldCut(constant, field, CompareOp.EQ));
 	}
 
 	private CalendarField calendarField(ValueExpr expr, int slot) {

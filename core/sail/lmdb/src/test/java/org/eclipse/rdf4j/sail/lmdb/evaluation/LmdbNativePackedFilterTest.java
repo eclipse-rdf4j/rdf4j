@@ -59,6 +59,7 @@ class LmdbNativePackedFilterTest {
 		var graph = VF.createIRI("urn:g");
 		var date = VF.createIRI("urn:date");
 		var price = VF.createIRI("urn:price");
+		var label = VF.createIRI("urn:label");
 		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
 			for (var con : List.of(actual, generic)) {
 				con.begin();
@@ -68,15 +69,20 @@ class LmdbNativePackedFilterTest {
 					var amount = VF.createLiteral(BigDecimal.valueOf(i - 512, i % 5));
 					con.add(s, date, when);
 					con.add(s, price, amount);
+					var text = VF.createLiteral(Integer.toString(4096 + i, 16) + (i % 5 == 0 ? "é" : "ab"));
+					con.add(s, label, text);
 					if (i % 3 == 0) {
 						con.add(s, date, when, graph);
 						con.add(s, price, amount, graph);
+						con.add(s, label, text, graph);
 					}
 				}
 				con.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			for (String query : List.of(
+					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER (STRLEN(?o) NOT IN (1,2,3,4,6)) } GROUP BY ?s",
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER (STRLEN(STR(?o)) IN (1,2,3,4,5)) }",
 					"SELECT (COUNT(*) AS ?n) (SUM(?o) AS ?v) WHERE { ?s <urn:price> ?o FILTER (?o >= 0.123) }",
 					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (MONTH(?o) IN (1,2,3)) }",
 					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (YEAR(?o) IN (1956,2020,2021)) }",
@@ -539,6 +545,9 @@ class LmdbNativePackedFilterTest {
 			for (String filter : List.of("STRLEN(?o) = 1", "STRLEN(STR(?o)) != 3", "1.5 < STRLEN(?o)",
 					"STRLEN(?o) >= 2", "STRLEN(?o) < 3", "STRLEN(?o) <= 2",
 					"STRLEN(?o) IN (0, 1, 1.0, 2.5, 6, 64)", "STRLEN(?o) NOT IN (1, 3, 5)",
+					"STRLEN(?o) NOT IN (1, 2, 2.0, 4, 5, 6, 7)",
+					"STRLEN(?o) = 1 || STRLEN(?o) = 4 || STRLEN(?o) = 5 || 3 = STRLEN(STR(?o)) || STRLEN(?o) = 6",
+					"STRLEN(?o) >= 1 && STRLEN(?o) != 2 && 7 > STRLEN(?o) && STRLEN(?o) != 5 && STRLEN(?o) < 4",
 					"STRLEN(?o) > 1 && CONTAINS(?o, 'a')",
 					"STRSTARTS(?o, 'a')", "STRENDS(STR(?o), 'é')", "CONTAINS(?o, '😀')",
 					"CONTAINS(?o, 'bc')", "STRSTARTS(?o, 'abcdef')", "STRENDS(?o, '')", "CONTAINS(?o, 'abcdefg')",
@@ -566,6 +575,28 @@ class LmdbNativePackedFilterTest {
 								.doesNotContain("nativeExecutionPath=" + strategy + "Interpreted");
 					}
 				}
+			}
+			for (int size : List.of(64, 65)) {
+				String text = "SELECT ?s ?o WHERE { ?s <urn:text> ?o FILTER (STRLEN(?o) NOT IN ("
+						+ "9,".repeat(size - 1) + "1)) }";
+				var query = actual.prepareTupleQuery(text);
+				try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+					assertThat(QueryResults.asList(a)).as(text)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				String plan = query.explain(Explanation.Level.Telemetry).toString();
+				assertThat(plan.contains("packedFusedValuesActual=")).as(text).isEqualTo(size == 64);
+			}
+			for (String filter : List.of("STRLEN(?o) NOT IN (1,2,3,4,'bad')", "STRLEN(?o) IN (1, 1 / 0)",
+					"STRLEN(?o) IN (1, STRLEN(STR(?s)))", "STRLEN(?o) NOT IN (1,2,3,4,YEAR(?o))")) {
+				String text = "SELECT ?s ?o WHERE { ?s <urn:text> ?o FILTER (" + filter + ") }";
+				var query = actual.prepareTupleQuery(text);
+				try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+					assertThat(QueryResults.asList(a)).as(filter)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				assertThat(query.explain(Explanation.Level.Telemetry).toString()).as(filter)
+						.doesNotContain("packedFusedFiltersActual=");
 			}
 			var pruned = (SailTupleQuery) actual
 					.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <urn:text> ?o FILTER (STRLEN(?o) < 6) }");
