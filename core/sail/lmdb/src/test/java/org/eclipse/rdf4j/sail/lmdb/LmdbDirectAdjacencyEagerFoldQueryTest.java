@@ -368,6 +368,9 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 		System.setProperty(LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, Long.toString(8L << 20));
 		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "true");
 		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				// This test requires a dictionary read during the manual fold. An idle asynchronous
+				// retirement pass can acquire the resize barrier even after its producer queue drains.
+				.setAsyncValueCleanup(false)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setDirectAdjacencyMaxBytes(1L << 30));
