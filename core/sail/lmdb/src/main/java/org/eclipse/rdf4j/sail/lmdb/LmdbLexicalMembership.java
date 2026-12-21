@@ -125,16 +125,15 @@ final class LmdbLexicalMembership {
 		if (!LmdbAdjacencyMemoryAccount.fitsHeap(growth)) {
 			return head;
 		}
-		long headroom = Math.min(512L << 20, account.maxBytes() / 16);
 		Charge charge;
 		if (entry == null) {
-			charge = account.tryChargeKeepingHeadroom(MemoryKind.LEXICAL_SEARCH, growth, headroom);
+			charge = account.tryCharge(MemoryKind.LEXICAL_SEARCH, growth);
 			if (charge == null) {
 				return head;
 			}
 		} else {
 			charge = entry.charge;
-			if (!charge.adjustTo(previous + growth, headroom)) {
+			if (!charge.adjustTo(previous + growth)) {
 				return head;
 			}
 		}

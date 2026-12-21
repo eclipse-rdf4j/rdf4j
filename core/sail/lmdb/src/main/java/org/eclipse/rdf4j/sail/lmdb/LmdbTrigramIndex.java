@@ -63,8 +63,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	private static Charge reserve(LmdbAdjacencyMemoryAccount account, long bytes) {
 		return LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
-				? account.tryChargeKeepingHeadroom(MemoryKind.LEXICAL_SEARCH, bytes,
-						Math.min(512L << 20, account.maxBytes() / 16))
+				? account.tryCharge(MemoryKind.LEXICAL_SEARCH, bytes)
 				: null;
 	}
 

@@ -35,9 +35,64 @@ import ch.qos.logback.core.read.ListAppender;
 class LmdbAdjacencyMemoryAccountTest {
 
 	@Test
+	void trigramDirectoryCanUseRemainingAdjacencyBytes() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		long bytes;
+		try (var sample = LmdbTrigramIndex.create(account)) {
+			bytes = sample.bytes();
+		}
+		try (var base = account.tryCharge(MemoryKind.BASE, account.availableBytes() - bytes);
+				var index = LmdbTrigramIndex.create(account)) {
+			assertThat(index).isNotNull();
+			assertThat(account.availableBytes()).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void learnedMembershipCanGrowToRemainingAdjacencyBytes() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		long[] mask = { 7 };
+		var sample = LmdbLexicalMembership.learn(account, null, 0, 1, mask, 4, true);
+		LmdbLexicalMembership.learn(account, sample, 1, 1, mask, 4, true);
+		long bytes = account.totalChargedBytes();
+		sample.close();
+		try (var base = account.tryCharge(MemoryKind.BASE, account.availableBytes() - bytes)) {
+			var head = LmdbLexicalMembership.learn(account, null, 0, 1, mask, 4, true);
+			assertThat(head).isNotNull();
+			try {
+				LmdbLexicalMembership.learn(account, head, 1, 1, mask, 4, true);
+				assertThat(account.availableBytes()).isZero();
+				assertThat(account.tryCharge(MemoryKind.LEXICAL_SEARCH, 1)).isNull();
+			} finally {
+				head.close();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void lexicalSearchUsesSpareAdjacencyCapacityBeyondFiveGiB() {
+		var repository = new LmdbAdjacencyMemoryAccount(90L << 30);
+		var worker = repository.childBudget(12L << 30);
+		try (var structural = repository.tryCharge(MemoryKind.BASE, 80L << 30);
+				var lexical = worker.tryCharge(MemoryKind.LEXICAL_SEARCH, 6L << 30)) {
+			assertThat(lexical).isNotNull();
+			assertThat(repository.chargedBytes(MemoryKind.LEXICAL_SEARCH)).isEqualTo(6L << 30);
+			assertThat(worker.tryChargeKeepingHeadroom(MemoryKind.LEXICAL_SEARCH, 4L << 30, 1)).isNull();
+			assertThat(lexical.adjustTo(10L << 30)).isTrue();
+			assertThat(repository.totalChargedBytes()).isEqualTo(90L << 30);
+			assertThat(worker.tryCharge(MemoryKind.LEXICAL_SEARCH, 1)).isNull();
+			assertThat(repository.tryCharge(MemoryKind.BASE, 1)).isNull();
+		}
+		assertThat(worker.totalChargedBytes()).isZero();
+		assertThat(repository.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void racingLexicalBuildersShareRemainingCapacityUntilLastReaderCloses() throws Exception {
-		long limit = 5L << 30;
-		var repository = new LmdbAdjacencyMemoryAccount(2 * limit);
+		long limit = 7L << 30;
+		var repository = new LmdbAdjacencyMemoryAccount(limit);
 		var pinned = new LmdbAdjacencySharedCharge(repository.tryCharge(MemoryKind.LEXICAL_SEARCH, limit - 1));
 		pinned.retain();
 		pinned.close();
@@ -60,8 +115,9 @@ class LmdbAdjacencyMemoryAccountTest {
 
 	@Test
 	void lexicalSearchSharesOneLimitAcrossBuildersAndPinnedGenerations() {
-		long limit = 5L << 30;
-		var repository = new LmdbAdjacencyMemoryAccount(2 * limit);
+		long limit = 7L << 30;
+		// Leave one byte for the ordinary charge below. Builders compete for the same remaining bytes.
+		var repository = new LmdbAdjacencyMemoryAccount(limit + 1);
 		var builder = repository.childBudget(2 * limit);
 		var reader = repository.childBudget(2 * limit);
 		MemoryKind search = MemoryKind.LEXICAL_SEARCH;

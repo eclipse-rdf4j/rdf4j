@@ -102,3 +102,10 @@ answer their original expression directly.
 Lists grow to 4,096 IDs. Above that bound they lose coverage and release
 their payload. An alphabet exceeding 76 extra code points declines the
 optional index. The other adjacency paths remain available.
+
+Lexical search and the rest of the in-memory adjacency index draw from
+the same configured `directAdjacencyMaxBytes` account. Builders, resident
+lists, growth and old versions held by readers consume the balance. There
+is no separate lexical byte limit or fixed reservation. A larger repository
+limit can allow more lists to be built, while complete coverage and the
+per-list bound still govern whether an individual search can use them.
