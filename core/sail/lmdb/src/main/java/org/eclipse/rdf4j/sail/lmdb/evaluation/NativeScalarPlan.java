@@ -377,6 +377,17 @@ final class NativeScalarPlan {
 			if (args.size() < 2 || args.size() > 65) {
 				return null;
 			}
+			if (stringLength(args.getFirst(), slot)) {
+				long accepted = 0;
+				for (int i = 1; i < args.size(); i++) {
+					long mask = lengthMask(args.get(i), CompareOp.EQ);
+					if (mask < 0) {
+						return null;
+					}
+					accepted |= mask;
+				}
+				return LmdbNativePredicateProof.lengthProof(accepted);
+			}
 			var field = calendarField(args.getFirst(), slot);
 			if (field == null) {
 				return null;
@@ -392,19 +403,57 @@ final class NativeScalarPlan {
 		if (value instanceof Compare compare && (compare.getLeftArg() instanceof FunctionCall
 				|| compare.getRightArg() instanceof FunctionCall)) {
 			boolean reverse = compare.getRightArg() instanceof FunctionCall;
-			var field = calendarField(reverse ? compare.getRightArg() : compare.getLeftArg(), slot);
+			var call = reverse ? compare.getRightArg() : compare.getLeftArg();
+			var constant = reverse ? compare.getLeftArg() : compare.getRightArg();
+			var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+					: compare.getOperator();
+			if (stringLength(call, slot)) {
+				long accepted = lengthMask(constant, op);
+				return accepted < 0 ? null : LmdbNativePredicateProof.lengthProof(accepted);
+			}
+			var field = calendarField(call, slot);
 			if (field == null) {
 				return null;
 			}
-			var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
-					: compare.getOperator();
-			Long key = fieldCut(reverse ? compare.getLeftArg() : compare.getRightArg(), field, op);
+			Long key = fieldCut(constant, field, op);
 			return key == null ? null : LmdbNativePredicateProof.fieldProof(field, op, key, false);
 		}
 		var comparison = constantComparison(value, slot);
 		return comparison == null ? null
 				: LmdbNativePredicateProof.comparisonProof(
 						LmdbNativeValueCodec.fromValue(comparison.constant()), comparison.operator());
+	}
+
+	private boolean stringLength(ValueExpr expression, int slot) {
+		if (!(expression instanceof FunctionCall call) || call.getArgs().size() != 1
+				|| !FN.STRING_LENGTH.stringValue().equals(call.getURI())
+				|| !LmdbNativeFunctionLibrary.inlineFastPathEnabled()
+				|| LmdbNativeFunctionLibrary.entry(call) == null) {
+			return false;
+		}
+		var input = call.getArgs().getFirst();
+		if (input instanceof Str str) {
+			input = str.getArg();
+		}
+		return input instanceof Var variable && !variable.hasValue()
+				&& slotMapping.getOrDefault(variable.getName(), -1) == slot;
+	}
+
+	// All attainable lengths fit in seven bits. Reuse the integer comparison's promotion rules.
+	private static long lengthMask(ValueExpr operand, CompareOp op) {
+		var constant = LmdbNativeScalarExpressionCompiler.constantOperand(operand);
+		var interval = constant == null ? null
+				: LmdbNativeIntegerSummary.integerInterval(LmdbNativeValueCodec.fromValue(constant), op);
+		if (interval == null) {
+			return -1;
+		}
+		long mask = 0;
+		for (int n = 0; n <= 6; n++) {
+			if ((n >= interval.low() && n < interval.high()) != (op == CompareOp.NE)) {
+				mask |= 1L << n;
+			}
+		}
+		return mask;
 	}
 
 	// NOT IN can arrive as a left-deep conjunction of != tests. Collect only equivalent

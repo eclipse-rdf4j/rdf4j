@@ -266,6 +266,39 @@ final class KernelScalar {
 		}
 	}
 
+	/** Certified short strings have one code point per byte that is not a UTF-8 continuation. */
+	record PackedLength(int index) implements PackedExpression {
+		private static final long HIGH = 0x808080808080L;
+
+		static boolean matches(long id, long accepted) {
+			int size = (int) (id >>> 7) & 255;
+			long bytes = id >>> 15;
+			int length = size - Long.bitCount(bytes & ~(bytes << 1) & HIGH);
+			return (accepted & (1L << length)) != 0;
+		}
+
+		@Override
+		public boolean test(long id, long[] constants) {
+			return matches(id, constants[index]);
+		}
+
+		@Override
+		public String javaExpression() {
+			String length = "(((int)(a0 >>> 7) & 255) - Long.bitCount((a0 >>> 15) & ~(a0 >>> 14) & " + HIGH + "L))";
+			return "((c" + index + " & (1L << " + length + ")) != 0L)";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append("length/c").append(index);
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			requirements.constantIndex(index);
+		}
+	}
+
 	/** A complete inline string is at most six big-endian UTF-8 bytes above the length byte and ID tag. */
 	record PackedString(Kind kind, int width, int index) implements PackedExpression {
 		@Override

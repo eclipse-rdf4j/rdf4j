@@ -536,7 +536,11 @@ class LmdbNativePackedFilterTest {
 				assertThat(QueryResults.asList(a)).hasSize(2)
 						.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
 			}
-			for (String filter : List.of("STRSTARTS(?o, 'a')", "STRENDS(STR(?o), 'é')", "CONTAINS(?o, '😀')",
+			for (String filter : List.of("STRLEN(?o) = 1", "STRLEN(STR(?o)) != 3", "1.5 < STRLEN(?o)",
+					"STRLEN(?o) >= 2", "STRLEN(?o) < 3", "STRLEN(?o) <= 2",
+					"STRLEN(?o) IN (0, 1, 1.0, 2.5, 6, 64)", "STRLEN(?o) NOT IN (1, 3, 5)",
+					"STRLEN(?o) > 1 && CONTAINS(?o, 'a')",
+					"STRSTARTS(?o, 'a')", "STRENDS(STR(?o), 'é')", "CONTAINS(?o, '😀')",
 					"CONTAINS(?o, 'bc')", "STRSTARTS(?o, 'abcdef')", "STRENDS(?o, '')", "CONTAINS(?o, 'abcdefg')",
 					"?o < '😀'", "'a' < ?o", "?o >= 'b'", "?o <= 'a'", "?o != 'a'", "?o = 'a' || CONTAINS(?o, 'b')",
 					"STRSTARTS(?o, 'a') || STRENDS(?o, 'a')", "!CONTAINS(?o, 'a')",
@@ -563,6 +567,16 @@ class LmdbNativePackedFilterTest {
 					}
 				}
 			}
+			var pruned = (SailTupleQuery) actual
+					.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <urn:text> ?o FILTER (STRLEN(?o) < 6) }");
+			pruned.setForcedLmdbExecutionStrategy("irKernel");
+			try (var rows = pruned.evaluate()) {
+				assertThat(QueryResults.asList(rows)).hasSize(2 * (labels.size() - 1));
+			}
+			assertThat(pruned.explain(Explanation.Level.Telemetry).toString())
+					.contains("packedFusedFiltersActual=1", "lexicalPagesAcceptedActual=2",
+							"lexicalPagesRejectedActual=1")
+					.doesNotContain("packedFusedValuesActual=");
 			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			var exception = VF.createLiteral("a longer label");
 			for (boolean insert : List.of(true, false)) {
@@ -575,14 +589,16 @@ class LmdbNativePackedFilterTest {
 				}
 				AdjacencyEngagementTestAccess.foldHead(store);
 				for (String projection : List.of("?s ?o", "(COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)")) {
-					String text = "SELECT " + projection + " WHERE { ?s <urn:text> ?o FILTER (STRSTARTS(?o, 'a')) }";
-					var query = actual.prepareTupleQuery(text);
-					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
-						assertThat(QueryResults.asList(a)).as(text)
-								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					for (String filter : List.of("STRSTARTS(?o, 'a')", "STRLEN(?o) != 3")) {
+						String text = "SELECT " + projection + " WHERE { ?s <urn:text> ?o FILTER (" + filter + ") }";
+						var query = actual.prepareTupleQuery(text);
+						try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+							assertThat(QueryResults.asList(a)).as(text)
+									.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+						}
+						String plan = query.explain(Explanation.Level.Telemetry).toString();
+						assertThat(plan.contains("packedFused")).as("%s inserted %s", text, insert).isEqualTo(!insert);
 					}
-					String plan = query.explain(Explanation.Level.Telemetry).toString();
-					assertThat(plan.contains("packedFused")).as("%s inserted %s", text, insert).isEqualTo(!insert);
 				}
 			}
 		} finally {

@@ -200,6 +200,41 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
+	private static CoreDatatype inlineType(NativeAdjacency view, NativeAdjacency.LiteralHistogram histogram) {
+		var domain = NativeAdjacency.LiteralDomain.uniform(histogram);
+		if (domain == null || !domain.validatedInline()
+				|| view.objectKindCount(~(1 << ValueIds.TERM_KIND_LITERAL), true) != 0) {
+			return null;
+		}
+		return ValueIds.coreDatatypeForTag(domain.tag());
+	}
+
+	private record LengthTest(long accepted) implements Logic, PackedCondition {
+		@Override
+		public PackedCondition bind(NativeAdjacency view, boolean allowInteger) {
+			return inlineType(view, view.literalHistogram()) == CoreDatatype.XSD.STRING ? this : null;
+		}
+
+		@Override
+		public boolean matches(long id) {
+			return KernelScalar.PackedLength.matches(id, accepted);
+		}
+
+		@Override
+		public boolean calendar() {
+			return false;
+		}
+
+		@Override
+		public KernelScalar.PackedExpression lower(LongToIntFunction constants) {
+			return new KernelScalar.PackedLength(constants.applyAsInt(accepted));
+		}
+	}
+
+	static InputProof lengthProof(long accepted) {
+		return new InputProof(null, null, null, null, new LengthTest(accepted), null);
+	}
+
 	private record TextTest(NativePackedLexical text) implements PackedCondition {
 		@Override
 		public boolean matches(long id) {
@@ -313,12 +348,10 @@ final class LmdbNativePredicateProof {
 				return compatibleBounds(view) == null ? null : new PackedTest(constant.type(), op, constant.key());
 			}
 			var histogram = view.literalHistogram();
-			var domain = NativeAdjacency.LiteralDomain.uniform(histogram);
-			if (domain == null || !domain.validatedInline()
-					|| view.objectKindCount(~(1 << ValueIds.TERM_KIND_LITERAL), true) != 0) {
+			var type = inlineType(view, histogram);
+			if (type == null) {
 				return null;
 			}
-			var type = ValueIds.coreDatatypeForTag(domain.tag());
 			if (text != null) {
 				return type == CoreDatatype.XSD.STRING ? new TextTest(text) : null;
 			}
@@ -383,6 +416,9 @@ final class LmdbNativePredicateProof {
 	}
 
 	static InputProof negate(InputProof operand) {
+		if (operand != null && operand.logic instanceof LengthTest length) {
+			return lengthProof(length.accepted ^ 0x7fL);
+		}
 		return operand == null || operand.kinds != null ? null
 				: new InputProof(null, null, null, null, new Negation(operand), null);
 	}
@@ -390,6 +426,9 @@ final class LmdbNativePredicateProof {
 	static InputProof combine(boolean and, InputProof left, InputProof right) {
 		if (left == null || right == null || left.kinds != null || right.kinds != null) {
 			return null;
+		}
+		if (left.logic instanceof LengthTest a && right.logic instanceof LengthTest b) {
+			return lengthProof(and ? a.accepted & b.accepted : a.accepted | b.accepted);
 		}
 		return new InputProof(null, null, null, null, new Junction(and, left, right), null);
 	}
