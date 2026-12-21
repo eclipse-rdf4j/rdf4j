@@ -52,6 +52,8 @@ final class DictionaryByteEstimate {
 	private final boolean distinct;
 	/** Returns the ID of a value the dictionary already holds under the current revision, else UNKNOWN_ID. */
 	private final ToLongFunction<Value> storedId;
+	/** The prefix and mandatory fingerprints share one sketch population, separate from the sampled tail. */
+	private final DictionaryByteEstimate fullyCounted;
 	private HllSketch[] sketches;
 	private long[] maximumBytes;
 	private String[] cachedStrings;
@@ -90,6 +92,15 @@ final class DictionaryByteEstimate {
 	DictionaryByteEstimate(boolean distinct, ToLongFunction<Value> storedId) {
 		this.distinct = distinct;
 		this.storedId = storedId;
+		this.fullyCounted = null;
+	}
+
+	/** Start a separate sample after a fully inspected prefix. The returned totals include both portions. */
+	DictionaryByteEstimate(DictionaryByteEstimate prefix) {
+		assert prefix.distinct && prefix.fullyCounted == null;
+		this.distinct = true;
+		this.storedId = prefix.storedId;
+		this.fullyCounted = prefix;
 	}
 
 	private boolean isStored(Value value) {
@@ -103,7 +114,7 @@ final class DictionaryByteEstimate {
 
 	/** Number of records that were fingerprinted and offered to a sketch (exact accounting), for diagnostics. */
 	long exactRecords() {
-		return exactRecords;
+		return fullyCounted == null ? exactRecords : LmdbUtil.saturatedAdd(fullyCounted.exactRecords, exactRecords);
 	}
 
 	/**
@@ -157,6 +168,11 @@ final class DictionaryByteEstimate {
 	}
 
 	void add(Value value) {
+		if (fullyCounted != null && value instanceof TripleTerm) {
+			// The whole closure is inspected even on skipped statements.
+			fullyCounted.add(value);
+			return;
+		}
 		Value checkpoint = value;
 		long power = 1L;
 		long length = 0L;
@@ -282,19 +298,26 @@ final class DictionaryByteEstimate {
 		return hash;
 	}
 
+	/** Large records, including large datatype IRIs, are always fingerprinted and never extrapolated. */
+	private DictionaryByteEstimate population(long bytes) {
+		return fullyCounted != null && bytes >= LARGE_RECORD_BYTES ? fullyCounted : this;
+	}
+
 	private long stringScalar(String lexical, long salt, int type, long overhead) {
+		long bytes = dictionaryBytes(utf8UpperBound(lexical) + overhead);
 		if (!distinct) {
-			record(0L, dictionaryBytes(utf8UpperBound(lexical) + overhead));
+			record(0L, bytes);
 			return 0L;
 		}
+		DictionaryByteEstimate target = population(bytes);
 		int index = stringCacheIndex(lexical);
 		if (findCachedString(lexical, type, index)) {
 			// Immutable lexical content plus term type fixes both fingerprint and size. Both were already recorded.
-			recordExactOffers(dictionaryBytes(utf8UpperBound(lexical) + overhead), 1L);
+			target.recordExactOffers(bytes, 1L);
 			return cachedHashes[index];
 		}
 		long hash = mix(salt ^ lexicalHash(lexical));
-		record(hash, dictionaryBytes(utf8UpperBound(lexical) + overhead));
+		target.record(hash, bytes);
 		cachedHashes[index] = hash;
 		cachedTypes[index] = (byte) type;
 		return hash;
@@ -303,13 +326,14 @@ final class DictionaryByteEstimate {
 	private long literal(Literal literal) {
 		String label = literal.getLabel();
 		String language = literal.getLanguage().orElse(null);
-		long datatypeHash = scalar(literal.getDatatype());
 		long bytes = dictionaryBytes(utf8UpperBound(label) + 32L
 				+ (language == null ? 0L : utf8UpperBound(language)));
+		DictionaryByteEstimate target = population(bytes);
+		long datatypeHash = target.scalar(literal.getDatatype());
 		long hash = distinct ? mix(LITERAL_HASH ^ labelHash(label) ^ Long.rotateLeft(datatypeHash, 13)
 				^ (language == null ? 0L : Long.rotateLeft(languageHash(language), 31))
 				^ literal.getBaseDirection().ordinal()) : 0L;
-		record(hash, bytes);
+		target.record(hash, bytes);
 		return hash;
 	}
 
@@ -364,7 +388,7 @@ final class DictionaryByteEstimate {
 	}
 
 	long bytes() {
-		long estimate = totalBytes;
+		long estimate = fullyCounted == null ? totalBytes : LmdbUtil.saturatedAdd(fullyCounted.bytes(), totalBytes);
 		if (sketches != null) {
 			for (int bucket = 0; bucket < sketches.length; bucket++) {
 				HllSketch sketch = sketches[bucket];

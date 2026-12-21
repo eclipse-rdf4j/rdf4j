@@ -16,7 +16,7 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const test = require('node:test');
 
-function run(shardExit = 0, mergeExit = 0, display = false, testCount = 6, filters = []) {
+function run(shardExit = 0, mergeExit = 0, display = false, testCount = 6, filters = [], browser = 'webkit') {
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'rdf4j-playwright-runner-'));
     const trace = path.join(temporary, 'commands.jsonl');
     fs.writeFileSync(path.join(temporary, 'npx'), `#!${process.execPath}
@@ -47,7 +47,7 @@ const timer = setInterval(() => {
 while [ "$#" -gt 0 ]; do
   case "$1" in -a) shift;; -s) shift 2;; *) break;; esac
 done
-export DISPLAY=":$BASHPID"
+export DISPLAY=":$$"
 exec "$@"
 `, { mode: 0o755 });
     const outcome = spawnSync(process.execPath, [path.resolve(__dirname, '../run-playwright.js'),
@@ -57,7 +57,7 @@ exec "$@"
             RUNNER_TRACE: trace, SHARD_EXIT: String(shardExit), MERGE_EXIT: String(mergeExit),
             RUNNER_TEST_COUNT: String(testCount),
             RUNNER_EXPECTED_STARTS: String(filters.length ? 1 : 2),
-            E2E_SHARDS: '2', E2E_BROWSER: 'webkit', E2E_NEEDS_XVFB: String(display) },
+            E2E_SHARDS: '2', E2E_BROWSER: browser, E2E_NEEDS_XVFB: String(display) },
         encoding: 'utf8', timeout: 20000
     });
     const events = fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse) : [];
@@ -95,6 +95,22 @@ test('two shards overlap, isolate output and displays, and merge after both fini
     assert.ok(isolated.args.includes('--output=test-results/isolated'));
     assert.ok(starts.every(event => event.blob !== isolated.blob));
     assert.ok(events.at(-1).args.includes('--reporter=html,json'));
+});
+
+test('Firefox WebGL specs run in the isolated phase and stay out of both concurrent shards', () => {
+    for (const browser of ['firefox', 'webkit', 'chromium']) {
+        const { outcome, events } = run(0, 0, false, 6, [], browser);
+        assert.equal(outcome.status, 0, outcome.stdout + outcome.stderr);
+        const [first, second, isolated] = events.filter(event => event.type === 'start');
+        const selection = isolated.args.find(arg => arg.startsWith('--grep=')).slice('--grep='.length);
+        assert.ok([first, second].every(event => event.args.includes(`--grep-invert=${selection}`)));
+        const matches = new RegExp(selection);
+        for (const spec of ['canvas-compositing', 'explorer-consistency', 'zoom-renderer']) {
+            assert.equal(matches.test(`${browser} tests/workbench-graph-${spec}.spec.js example`),
+                browser === 'firefox', `${browser} ${spec}`);
+        }
+        assert.equal(matches.test(`${browser} tests/workbench-graph-collections.spec.js example`), false);
+    }
 });
 
 test('a failed shard still waits for its peer and merges diagnostics, then fails the run', () => {
