@@ -726,6 +726,38 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
+	void negationSeparatesKernelShapesAndRebindsTheOperand() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var below = new KernelScalar.PackedComparison(ValueIds.T_ORD_INTEGER, CompareOp.LT, 0);
+		var not = new KernelScalar.PackedNot(below);
+		var domain = new EnumerateDomain(0, 0);
+		var operand = new Operand[] { Operand.col(0) };
+		var original = new Kernel(1, List.of(domain, new FilterValue(0, operand, true, null, binding, below)), emit(0));
+		var ir = new Kernel(1, List.of(domain, new FilterValue(0, operand, true, null, binding, not)), emit(0));
+		assertNotEquals(original.shapeKey(), ir.shapeKey());
+		assertTrue(LmdbNativeKernelEmitter.emit(ir).contains("!(((a0 >> 7) < c0))"));
+		var execution = KernelCompilationTestSupport.compile(ir);
+		try {
+			long[] ids = { orderedIntId(-1), orderedIntId(0), orderedIntId(1) };
+			for (int threshold : List.of(-1, 0, 1, 2)) {
+				long[] constants = { ValueIds.ORDERED_BIAS + threshold };
+				execution.bind(context().constants(constants).domains(ids).hooks(null).build());
+				long[] output = new long[1];
+				for (int i = 0; i < ids.length; i++) {
+					assertEquals(i - 1 >= threshold, not.test(ids[i], constants));
+					if (i - 1 >= threshold) {
+						assertEquals(1, execution.fill(output, 1));
+						assertEquals(ids[i], output[0]);
+					}
+				}
+				assertEquals(0, execution.fill(output, 1));
+			}
+		} finally {
+			execution.close();
+		}
+	}
+
+	@Test
 	void packedJunctionsKeyOperatorsAndRebindAllCuts() throws Exception {
 		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
 		var below = new KernelScalar.PackedComparison(ValueIds.T_ORD_INTEGER, CompareOp.LT, 0);

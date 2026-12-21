@@ -516,8 +516,10 @@ final class LmdbNativeIntegerSummary {
 		if (proof == null) {
 			return null;
 		}
-		var junction = proof.junction();
-		if (junction != null) {
+		if (proof.logic() instanceof LmdbNativePredicateProof.Negation not) {
+			return complement(matches(not.operand()));
+		}
+		if (proof.logic() instanceof LmdbNativePredicateProof.Junction junction) {
 			return combine(junction.and(), matches(junction.left()), matches(junction.right()));
 		}
 		var match = integerInterval(proof.scalar(), proof.op());
@@ -538,6 +540,26 @@ final class LmdbNativeIntegerSummary {
 			result.add(new Interval(match.high, LIMIT));
 		}
 		return result;
+	}
+
+	// Only the ordered integer population is complemented. Sparse exceptions still evaluate the
+	// original filter, including its ERROR outcome, when correcting the physical counts.
+	private static List<Interval> complement(List<Interval> ranges) {
+		if (ranges == null) {
+			return null;
+		}
+		var result = new ArrayList<Interval>();
+		long low = -LIMIT;
+		for (var range : ranges) {
+			if (low < range.low) {
+				result.add(new Interval(low, range.low));
+			}
+			low = range.high;
+		}
+		if (low < LIMIT) {
+			result.add(new Interval(low, LIMIT));
+		}
+		return result.size() <= MAX_PROBES ? result : null;
 	}
 
 	// Each child is already sorted and disjoint. Keep the bound on physical lookups after composition.

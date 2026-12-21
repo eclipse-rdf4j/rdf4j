@@ -329,6 +329,9 @@ final class NativeScalarPlan {
 	}
 
 	private LmdbNativePredicateProof.InputProof comparisonProof(ValueExpr value, int slot, int depth) {
+		if (depth > 0 && value instanceof Not not) {
+			return LmdbNativePredicateProof.negate(comparisonProof(not.getArg(), slot, depth - 1));
+		}
 		if (depth > 0 && value instanceof BinaryValueOperator binary && (value instanceof And || value instanceof Or)) {
 			return LmdbNativePredicateProof.combine(value instanceof And,
 					comparisonProof(binary.getLeftArg(), slot, depth - 1),

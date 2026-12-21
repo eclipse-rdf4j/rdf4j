@@ -239,7 +239,7 @@ class LmdbNativeIntegerRangeCountTest {
 					assertThat(got.stream().toList()).containsExactlyInAnyOrderElementsOf(oracle.stream().toList());
 				}
 				for (String condition : new String[] { "?o >= 7", "?o < -1", "?o = 7", "?o != 7",
-						"?o IN (7,7.0,-1.5,9.5)" }) {
+						"?o IN (7,7.0,-1.5,9.5)", "!(?o >= 7 && ?o < 9)" }) {
 					String query = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <urn:price> ?o FILTER ("
 							+ condition + ") }";
 					try (var got = actual.prepareTupleQuery(query).evaluate();
@@ -292,7 +292,7 @@ class LmdbNativeIntegerRangeCountTest {
 			String template = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <urn:score> ?o FILTER (%s) }";
 			for (String condition : new String[] { "?o >= 7", "?o < 7", "?o <= -2", "?o > -2", "7 <= ?o", "?o > 2000",
 					"?o < -2000", "?o = 7", "?o IN (6, 7, 7.0)", "?o != 7", "?o < 7 || ?o > 3",
-					"?o != 7 && ?o >= -7 || ?o > 11" }) {
+					"?o != 7 && ?o >= -7 || ?o > 11", "!(?o < 7)", "!(?o < 7 || ?o > 8)" }) {
 				String query = template.formatted(condition);
 				try (var got = actual.prepareTupleQuery(query).evaluate();
 						var oracle = expected.prepareTupleQuery(query).evaluate()) {

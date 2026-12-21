@@ -39,6 +39,23 @@ final class LmdbNativePredicateProof {
 		KernelScalar.PackedExpression lower(LongToIntFunction constants);
 	}
 
+	private record BoundNot(PackedCondition operand) implements PackedCondition {
+		@Override
+		public boolean matches(long id) {
+			return !operand.matches(id);
+		}
+
+		@Override
+		public boolean calendar() {
+			return operand.calendar();
+		}
+
+		@Override
+		public KernelScalar.PackedExpression lower(LongToIntFunction constants) {
+			return new KernelScalar.PackedNot(operand.lower(constants));
+		}
+	}
+
 	private record BoundJunction(boolean and, PackedCondition left, PackedCondition right) implements PackedCondition {
 		@Override
 		public boolean matches(long id) {
@@ -100,8 +117,23 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
-	record Junction(boolean and, InputProof left, InputProof right) {
-		PackedCondition bind(NativeAdjacency view, boolean allowInteger) {
+	sealed interface Logic {
+		PackedCondition bind(NativeAdjacency view, boolean allowInteger);
+	}
+
+	record Negation(InputProof operand) implements Logic {
+		@Override
+		public PackedCondition bind(NativeAdjacency view, boolean allowInteger) {
+			// Never negate a row gate that might have collapsed ERROR to false. Only total
+			// comparisons on the certified domain can become a PackedCondition.
+			var bound = operand.bind(view, allowInteger);
+			return bound == null ? null : new BoundNot(bound);
+		}
+	}
+
+	record Junction(boolean and, InputProof left, InputProof right) implements Logic {
+		@Override
+		public PackedCondition bind(NativeAdjacency view, boolean allowInteger) {
 			var a = left.bind(view, allowInteger);
 			if (a == null) {
 				return null;
@@ -127,7 +159,7 @@ final class LmdbNativePredicateProof {
 	}
 
 	record InputProof(KernelTermKindProof kinds, LmdbNativePackedCalendar.ComparisonKey constant, CompareOp op,
-			LmdbNativeValueCodec.DecodedValue scalar, Junction junction, NativePackedLexical text) {
+			LmdbNativeValueCodec.DecodedValue scalar, Logic logic, NativePackedLexical text) {
 		private InputProof(KernelTermKindProof kinds, LmdbNativePackedCalendar.ComparisonKey constant, CompareOp op,
 				LmdbNativeValueCodec.DecodedValue scalar) {
 			this(kinds, constant, op, scalar, null, null);
@@ -138,8 +170,8 @@ final class LmdbNativePredicateProof {
 		}
 
 		private PackedCondition bind(NativeAdjacency view, boolean allowInteger) {
-			if (junction != null) {
-				return junction.bind(view, allowInteger);
+			if (logic != null) {
+				return logic.bind(view, allowInteger);
 			}
 			var test = bindLiteral(view);
 			return test == null && allowInteger && scalar != null ? bindInteger(view) : test;
@@ -240,6 +272,11 @@ final class LmdbNativePredicateProof {
 		return singleInput(filter, slot, MAX_LOGIC_DEPTH);
 	}
 
+	static InputProof negate(InputProof operand) {
+		return operand == null || operand.kinds != null ? null
+				: new InputProof(null, null, null, null, new Negation(operand), null);
+	}
+
 	static InputProof combine(boolean and, InputProof left, InputProof right) {
 		if (left == null || right == null || left.kinds != null || right.kinds != null) {
 			return null;
@@ -258,6 +295,9 @@ final class LmdbNativePredicateProof {
 		}
 		if (condition instanceof FragmentTruthFilter fragment) {
 			condition = fragment.exactFilter();
+		}
+		if (condition instanceof NegatedNativeBooleanFilter not && not.errorFreeOperand) {
+			return depth == 0 ? null : negate(singleInput(not.delegate, slot, depth - 1));
 		}
 		if (condition instanceof BooleanCombinationFilter binary) {
 			return depth == 0 ? null
@@ -366,7 +406,7 @@ final class LmdbNativePredicateProof {
 					return input;
 				}
 				Selection accepted;
-				if (proof.scalar() != null || proof.junction() != null || proof.text() != null) {
+				if (proof.scalar() != null || proof.logic() != null || proof.text() != null) {
 					var test = proof.bind(view, true);
 					return test == null ? input : fuse(input, producers, producer, filter, slot, test, row);
 				}

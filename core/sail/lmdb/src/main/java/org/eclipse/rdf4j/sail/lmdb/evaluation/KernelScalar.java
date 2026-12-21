@@ -83,6 +83,29 @@ final class KernelScalar {
 		void requirements(LmdbNativeKernelIr.Requirements requirements);
 	}
 
+	record PackedNot(PackedExpression operand) implements PackedExpression {
+		@Override
+		public boolean test(long id, long[] constants) {
+			return !operand.test(id, constants);
+		}
+
+		@Override
+		public String javaExpression() {
+			return "!(" + operand.javaExpression() + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			operand.key(key.append("not("));
+			key.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			operand.requirements(requirements);
+		}
+	}
+
 	record PackedJunction(boolean and, PackedExpression left, PackedExpression right) implements PackedExpression {
 		@Override
 		public boolean test(long id, long[] constants) {
