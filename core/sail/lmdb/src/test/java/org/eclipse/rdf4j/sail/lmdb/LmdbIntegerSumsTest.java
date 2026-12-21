@@ -35,6 +35,25 @@ class LmdbIntegerSumsTest {
 	}
 
 	@Test
+	void referenceSetOverflowDiscardsPairsButNotSingletonRecovery() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		var row = new long[LmdbIntegerSums.WORDS];
+		for (int i = 1; i <= 8; i++) {
+			LmdbIntegerSums.accumulate(row, 0, ValueIds.createId(ValueIds.T_LITERAL, i), i, 1);
+		}
+		assertThat(LmdbIntegerSums.isolateReferences(row.clone(), format).pairs()).hasSize(16);
+		long ninth = ValueIds.createId(ValueIds.T_LITERAL, 9);
+		LmdbIntegerSums.accumulate(row, 0, ninth, 9, 1);
+		var merged = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.mergeRow(merged, 0, LmdbIntegerSums.compact(row), 0);
+		assertThat(LmdbIntegerSums.isolateReferences(merged.clone(), format)).isNull();
+		for (int i = 1; i <= 8; i++) {
+			LmdbIntegerSums.accumulate(merged, 0, ValueIds.createId(ValueIds.T_LITERAL, i), -i, -1);
+		}
+		assertThat(LmdbIntegerSums.isolateReferences(merged, format).pairs()).containsExactly(ninth, 9);
+	}
+
+	@Test
 	void dictionaryXorRequiresOneDistinctRootAndSurvivesSplitAndReplacement() {
 		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
 		long a = ValueIds.createId(ValueIds.T_LITERAL, 1);
@@ -50,22 +69,21 @@ class LmdbIntegerSumsTest {
 		second.flush();
 		first.flush();
 		var row = unpack(base);
-		var exception = LmdbIntegerSums.isolateReference(row.clone(), format);
-		assertThat(exception.id()).isEqualTo(a);
-		assertThat(exception.weight()).isEqualTo(7);
+		var exception = LmdbIntegerSums.isolateReferences(row.clone(), format);
+		assertThat(exception.pairs()).containsExactly(a, 7);
 		assertThat(exception.remaining().count(-1L, false)).isEqualTo(4);
 		LmdbIntegerSums.accumulate(row, 0, b, 1, 1);
 		LmdbIntegerSums.accumulate(row, 0, c, 1, 1);
 		// Three reference IDs XOR to another well-formed reference.
 		assertThat(a ^ b ^ c).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL, 7));
-		assertThat(LmdbIntegerSums.isolateReference(row.clone(), format)).isNull();
+		assertThat(LmdbIntegerSums.isolateReferences(row.clone(), format).pairs()).containsExactly(a, 7, b, 1, c, 1);
 		LmdbIntegerSums.accumulate(row, 0, b, -1, -1);
 		LmdbIntegerSums.accumulate(row, 0, c, -1, -1);
 		var replacement = new long[LmdbIntegerSums.WORDS];
 		LmdbIntegerSums.accumulate(replacement, 0, a, -7, -1);
 		LmdbIntegerSums.accumulate(replacement, 0, b, 7, 1);
 		LmdbIntegerSums.mergeRow(row, 0, LmdbIntegerSums.compact(replacement), 0);
-		assertThat(LmdbIntegerSums.isolateReference(row, format).id()).isEqualTo(b);
+		assertThat(LmdbIntegerSums.isolateReferences(row, format).pairs()).containsExactly(b, 7);
 	}
 
 	@Test

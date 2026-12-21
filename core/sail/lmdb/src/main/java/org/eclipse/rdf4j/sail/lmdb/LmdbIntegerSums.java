@@ -15,7 +15,7 @@ import java.math.BigInteger;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralExceptions;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralHistogram;
 
 /** One accumulator per input range. Even a split object contributes exactly its own fragment's quad count. */
@@ -27,7 +27,9 @@ final class LmdbIntegerSums {
 	private static final int INLINE = KINDS + 2 * ValueIds.TERM_KIND_TRIPLE;
 	private static final int ORDERED = INLINE + 1;
 	private static final int TAGS = ORDERED + 1;
-	static final int WORDS = TAGS + 2 * (1 << ValueIds.CORE_LITERAL_DATATYPE_BITS);
+	private static final int REFERENCES = TAGS + 2 * (1 << ValueIds.CORE_LITERAL_DATATYPE_BITS);
+	private static final int MAX_REFERENCES = 8;
+	static final int WORDS = REFERENCES + 1 + 2 * MAX_REFERENCES;
 	private final Base base;
 	private final long[] partial = new long[WORDS];
 	private int current = -1;
@@ -65,6 +67,7 @@ final class LmdbIntegerSums {
 			// cancels in any merge order. Only a separate exact population of one proves identity.
 			if (ValueIds.isLiteralReference(id)) {
 				target[start + TAGS] += weight;
+				addReference(target, start + REFERENCES, id, weight);
 				if (presence != 0) {
 					target[start + TAGS + 1] ^= id;
 				}
@@ -88,6 +91,41 @@ final class LmdbIntegerSums {
 		// Presence is -1, 0 or 1. A continuation contributes only to the weighted total.
 		long term = value * presence;
 		add128(target, start + 2, term, term >> 63);
+	}
+
+	// Signed weights are needed even for a fragment or an update with no change to distinct keys.
+	// On overflow discard the list, never its independent total and XOR. Dense predicates pay
+	// only a sentinel check per subsequent reference.
+	private static void addReference(long[] row, int offset, long id, long weight) {
+		int size = (int) row[offset];
+		if (size < 0 || weight == 0) {
+			return;
+		}
+		int end = offset + 1 + 2 * size;
+		for (int at = offset + 1; at < end; at += 2) {
+			if (row[at] == id) {
+				row[at + 1] = Math.addExact(row[at + 1], weight);
+				if (row[at + 1] == 0) {
+					row[at] = row[end - 2];
+					row[at + 1] = row[end - 1];
+					row[end - 2] = row[end - 1] = 0;
+					row[offset]--;
+				}
+				return;
+			}
+		}
+		if (size == MAX_REFERENCES) {
+			discardReferences(row, offset);
+			return;
+		}
+		row[end] = id;
+		row[end + 1] = weight;
+		row[offset]++;
+	}
+
+	private static void discardReferences(long[] row, int offset) {
+		Arrays.fill(row, offset + 1, offset + 1 + 2 * MAX_REFERENCES, 0L);
+		row[offset] = -1;
 	}
 
 	private static void add128(long[] target, int index, long low, long high) {
@@ -121,7 +159,7 @@ final class LmdbIntegerSums {
 				mergeRow(partial, 0, previous, 0);
 			}
 			long mask = tagMask(partial);
-			int length = rowLength(mask);
+			int length = rowLength(partial, mask);
 			int prior = previous == null ? TAGS + 1 : previous.length;
 			if (length != prior && !metadata.adjustTo(metadata.bytes() + Long.BYTES * (long) (length - prior))) {
 				// Drop the whole optional family. Never publish a prefix as a complete histogram.
@@ -152,7 +190,7 @@ final class LmdbIntegerSums {
 
 	static long[] compact(long[] row) {
 		long mask = tagMask(row);
-		long[] result = new long[rowLength(mask)];
+		long[] result = new long[rowLength(row, mask)];
 		writeRow(result, 0, row, mask);
 		return result;
 	}
@@ -160,7 +198,10 @@ final class LmdbIntegerSums {
 	private static long tagMask(long[] row) {
 		long mask = 0;
 		if (row != null) {
-			for (int i = TAGS; i < WORDS; i += 2) {
+			if (row[REFERENCES] != 0) {
+				mask = 1L;
+			}
+			for (int i = TAGS; i < REFERENCES; i += 2) {
 				if ((row[i] | row[i + 1]) != 0) {
 					mask |= 1L << ((i - TAGS) / 2);
 				}
@@ -169,8 +210,12 @@ final class LmdbIntegerSums {
 		return mask;
 	}
 
-	private static int rowLength(long mask) {
-		return TAGS + 1 + 2 * Long.bitCount(mask);
+	private static int rowLength(long[] row, long mask) {
+		return TAGS + 1 + 2 * Long.bitCount(mask) + ((mask & 1L) == 0 ? 0 : referenceWords(row[REFERENCES]));
+	}
+
+	private static int referenceWords(long size) {
+		return 1 + 2 * Math.max(0, (int) size);
 	}
 
 	private static void writeRow(long[] data, int index, long[] row, long mask) {
@@ -179,6 +224,11 @@ final class LmdbIntegerSums {
 		}
 		index += TAGS;
 		data[index++] = mask;
+		if ((mask & 1L) != 0) {
+			int length = referenceWords(row[REFERENCES]);
+			System.arraycopy(row, REFERENCES, data, index, length);
+			index += length;
+		}
 		for (long bits = mask; bits != 0; bits &= bits - 1) {
 			int source = TAGS + 2 * Long.numberOfTrailingZeros(bits);
 			data[index++] = row[source];
@@ -189,7 +239,18 @@ final class LmdbIntegerSums {
 	static void mergeRow(long[] target, int start, long[] data, int index) {
 		mergeWords(target, start, data, index, TAGS);
 		index += TAGS;
-		for (long bits = data[index++]; bits != 0; bits &= bits - 1) {
+		long mask = data[index++];
+		if ((mask & 1L) != 0) {
+			int count = (int) data[index++];
+			if (count < 0) {
+				discardReferences(target, start + REFERENCES);
+			}
+			for (int i = 0; i < count; i++) {
+				addReference(target, start + REFERENCES, data[index], data[index + 1]);
+				index += 2;
+			}
+		}
+		for (long bits = mask; bits != 0; bits &= bits - 1) {
 			int dst = start + TAGS + 2 * Long.numberOfTrailingZeros(bits);
 			target[dst] = Math.addExact(target[dst], data[index++]);
 			if (dst == start + TAGS) {
@@ -227,7 +288,7 @@ final class LmdbIntegerSums {
 
 		void append(long[] row) {
 			long mask = tagMask(row);
-			int needed = Math.addExact(end, rowLength(mask));
+			int needed = Math.addExact(end, rowLength(row, mask));
 			if (needed > data.length) {
 				data = Arrays.copyOf(data, Math.max(needed, data.length + (data.length >>> 1)));
 			}
@@ -254,26 +315,45 @@ final class LmdbIntegerSums {
 	}
 
 	private static int firstTag(long[] values) {
-		return TAGS + 1 + ((values[TAGS] & 1L) == 0 ? 0 : 2);
+		return TAGS + 1 + ((values[TAGS] & 1L) == 0 ? 0 : 2 + referenceWords(values[TAGS + 1]));
 	}
 
 	/** Consumes an invocation-local dense row. Never resolves a reference during a lagging fold. */
-	static LiteralException isolateReference(long[] row, LmdbStoreFormat format) {
+	static LiteralExceptions isolateReferences(long[] row, LmdbStoreFormat format) {
 		long references = row[KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1) + 1] - row[INLINE];
 		long weight = row[TAGS];
-		long id = row[TAGS + 1];
-		if (references != 1 || weight <= 0 || !ValueIds.isLiteralReference(id) || ValueIds.referenceOrdinal(id) == 0
-				|| format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION
-				|| ValueIds.isCoreLiteralReference(id) && !format.usesCoreDatatypeLiteralReferences()) {
+		if (references <= 0 || weight <= 0 || format == null
+				|| format.getVersion() != LmdbStoreFormat.CURRENT_VERSION) {
 			return null;
 		}
-		accumulate(row, 0, id, -weight, -1);
+		long[] pairs;
+		if (references == 1) {
+			// Recover even if an earlier revision overflowed the bounded set.
+			pairs = new long[] { row[TAGS + 1], weight };
+		} else if (references == row[REFERENCES]) {
+			pairs = Arrays.copyOfRange(row, REFERENCES + 1, REFERENCES + 1 + 2 * (int) references);
+		} else {
+			return null;
+		}
+		for (int i = 0; i < pairs.length; i += 2) {
+			long id = pairs[i];
+			long count = pairs[i + 1];
+			if (!ValueIds.isLiteralReference(id) || ValueIds.referenceOrdinal(id) == 0
+					|| ValueIds.isCoreLiteralReference(id) && !format.usesCoreDatatypeLiteralReferences()
+					|| count <= 0 || count > row[TAGS]) {
+				return null;
+			}
+			accumulate(row, 0, id, -count, -1);
+		}
+		if (row[TAGS] != 0 || row[TAGS + 1] != 0) {
+			return null;
+		}
 		if (row[INLINE] == 0) {
-			return row[KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1)] == 0 ? new LiteralException(id, weight, null)
+			return row[KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1)] == 0 ? new LiteralExceptions(pairs, null)
 					: null;
 		}
 		var remaining = literalHistogram(compact(row), format);
-		return remaining == null || !remaining.validatedInline() ? null : new LiteralException(id, weight, remaining);
+		return remaining == null || !remaining.validatedInline() ? null : new LiteralExceptions(pairs, remaining);
 	}
 
 	static LiteralHistogram literalHistogram(long[] values, LmdbStoreFormat format) {

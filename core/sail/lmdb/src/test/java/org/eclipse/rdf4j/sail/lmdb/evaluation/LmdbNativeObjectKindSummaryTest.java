@@ -31,7 +31,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeObjectKindSummaryTest {
 	@Test
-	void singleUntaggedObjectUsesOneSnapshotEvaluation(@TempDir File dir) {
+	void sparseReferencesUseOneSnapshotEvaluationPerObject(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -72,7 +72,11 @@ class LmdbNativeObjectKindSummaryTest {
 			}
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 			assertThat(one(actual, datatype)).isEqualTo(one(expected, datatype));
-			assertThat(plan(actual, datatype)).doesNotContain("objectExceptionSummariesActual=");
+			checkExceptions(actual, expected, datatype, 2);
+			checkExceptions(actual, expected, match, 2);
+			checkExceptions(actual, expected, query("isNumeric"), 2);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			checkExceptions(actual, expected, match, 2);
 			for (var con : connections) {
 				con.remove(s, p, custom);
 			}
@@ -115,8 +119,14 @@ class LmdbNativeObjectKindSummaryTest {
 
 	private static void checkException(SailRepositoryConnection actual, SailRepositoryConnection expected,
 			String query) {
+		checkExceptions(actual, expected, query, 1);
+	}
+
+	private static void checkExceptions(SailRepositoryConnection actual, SailRepositoryConnection expected,
+			String query, int objects) {
 		assertThat(one(actual, query)).as(query).isEqualTo(one(expected, query));
-		assertThat(plan(actual, query)).contains("objectExceptionSummariesActual=1", "predicateResidualObjectsActual=1",
+		assertThat(plan(actual, query)).contains("objectExceptionSummariesActual=1",
+				"predicateResidualObjectsActual=" + objects,
 				"nativeExecutionPath=adjacencyObjectKindSummary");
 	}
 

@@ -81,7 +81,7 @@ final class LmdbNativeObjectKindSummary {
 							AggContext.integerLiteral(aggregate.distinct ? objects : statements));
 				}
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
-						selection.exceptionWeight() > 0 ? "objectExceptionSummariesActual"
+						selection.hasExceptions() ? "objectExceptionSummariesActual"
 								: selection.histogram() == null
 										? "objectKindSummariesActual"
 										: "objectDatatypeSummariesActual",

@@ -1642,14 +1642,14 @@ public interface NativeLmdbQuerySource {
 			long count(long selectedTags, boolean distinct);
 		}
 
-		/** One dictionary root plus the complete histogram of all other literals, null for an empty remainder. */
+		/** Invocation-owned dictionary ID/weight pairs plus the histogram of remaining literals, null if empty. */
 		@InternalUseOnly
-		record LiteralException(long id, long weight, LiteralHistogram remaining) {
+		record LiteralExceptions(long[] pairs, LiteralHistogram remaining) {
 		}
 
-		/** Null unless exactly one dictionary-backed literal ID is proven for this snapshot. */
+		/** Null unless every dictionary-backed literal and its weight are known for this snapshot. */
 		@InternalUseOnly
-		default LiteralException literalException() {
+		default LiteralExceptions literalExceptions() {
 			return null;
 		}
 

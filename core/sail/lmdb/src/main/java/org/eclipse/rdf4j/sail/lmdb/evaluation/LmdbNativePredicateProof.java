@@ -107,15 +107,19 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
-	record Selection(int kinds, NativeAdjacency.LiteralHistogram histogram, long tags, long exceptionWeight,
-			boolean accepted) {
+	record Selection(int kinds, NativeAdjacency.LiteralHistogram histogram, long tags, long matchedWeight,
+			long missedWeight, int matchedKeys, int missedKeys) {
 		Selection(int kinds, NativeAdjacency.LiteralHistogram histogram, long tags) {
-			this(kinds, histogram, tags, 0, false);
+			this(kinds, histogram, tags, 0, 0, 0, 0);
+		}
+
+		boolean hasExceptions() {
+			return matchedKeys + missedKeys > 0;
 		}
 
 		long count(NativeAdjacency view, boolean distinct, boolean complement) {
 			int mask = complement ? ~kinds : kinds;
-			if (histogram == null && exceptionWeight == 0) {
+			if (histogram == null && !hasExceptions()) {
 				return view.objectKindCount(mask, distinct);
 			}
 			long other = view.objectKindCount(mask & ~(1 << ValueIds.TERM_KIND_LITERAL), distinct);
@@ -124,8 +128,9 @@ final class LmdbNativePredicateProof {
 			}
 			long count = histogram == null ? other
 					: Math.addExact(other, histogram.count(complement ? ~tags : tags, distinct));
-			return exceptionWeight > 0 && accepted != complement ? Math.addExact(count, distinct ? 1 : exceptionWeight)
-					: count;
+			long residual = distinct ? (complement ? missedKeys : matchedKeys)
+					: (complement ? missedWeight : matchedWeight);
+			return Math.addExact(count, residual);
 		}
 	}
 
@@ -135,7 +140,7 @@ final class LmdbNativePredicateProof {
 		if (direct != null) {
 			return direct;
 		}
-		var exception = view.literalException();
+		var exception = view.literalExceptions();
 		if (exception == null) {
 			return null;
 		}
@@ -145,18 +150,31 @@ final class LmdbNativePredicateProof {
 		}
 		// The proof covers only this pure single-slot filter. Resolve the exception through
 		// the query's pinned authority, never through the current writer or a retained label.
-		row.cancellation.check();
+		long matched = 0;
+		long missed = 0;
+		int accepted = 0;
+		long[] pairs = exception.pairs();
 		int mark = row.mark();
-		try {
-			if (!row.bind(slot, exception.id())) {
-				return null;
+		for (int i = 0; i < pairs.length; i += 2) {
+			row.cancellation.check();
+			try {
+				if (!row.bind(slot, pairs[i])) {
+					return null;
+				}
+				if (filter.accept(row)) {
+					matched = Math.addExact(matched, pairs[i + 1]);
+					accepted++;
+				} else {
+					missed = Math.addExact(missed, pairs[i + 1]);
+				}
+			} finally {
+				row.rollback(mark);
 			}
-			boolean accepted = filter.accept(row);
-			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateResidualObjectsActual", 1);
-			return new Selection(remaining.kinds, exception.remaining(), remaining.tags, exception.weight(), accepted);
-		} finally {
-			row.rollback(mark);
 		}
+		int objects = pairs.length / 2;
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateResidualObjectsActual", objects);
+		return new Selection(remaining.kinds, exception.remaining(), remaining.tags, matched, missed, accepted,
+				objects - accepted);
 	}
 
 	private static Selection classify(KernelTermKindProof proof, NativeAdjacency.LiteralHistogram histogram,
