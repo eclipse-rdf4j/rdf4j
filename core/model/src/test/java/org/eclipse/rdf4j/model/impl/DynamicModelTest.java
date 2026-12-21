@@ -26,6 +26,7 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.ConcurrentModificationException;
 import java.util.Iterator;
 import java.util.List;
@@ -49,6 +50,82 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 public class DynamicModelTest {
+
+	@Test
+	void transactionBufferDoesNotRemoveTheWrongRowAfterExternalMutation() {
+		var model = DynamicModel.transactionBuffer(new LinkedHashModelFactory());
+		var factory = SimpleValueFactory.getInstance();
+		var subject = factory.createIRI("urn:s");
+		var predicate = factory.createIRI("urn:p");
+		var first = factory.createStatement(subject, predicate, factory.createLiteral(1));
+		var second = factory.createStatement(subject, predicate, factory.createLiteral(2));
+		model.add(first);
+		model.add(second);
+		var rows = model.iterator();
+		assertThat(rows.next()).isSameAs(first);
+		model.remove(first);
+		model.add(first);
+		assertThatThrownBy(rows::remove).isInstanceOf(ConcurrentModificationException.class);
+		assertThat(model).containsExactly(second, first);
+	}
+
+	@Test
+	void transactionBufferHandlesCustomReplacementDuringIteration() {
+		var model = DynamicModel.transactionBuffer(new LinkedHashModelFactory());
+		var factory = SimpleValueFactory.getInstance();
+		var subject = factory.createIRI("urn:s");
+		var predicate = factory.createIRI("urn:p");
+		var first = factory.createStatement(subject, predicate, factory.createLiteral(1));
+		var second = factory.createStatement(subject, predicate, factory.createLiteral(2));
+		model.add(first);
+		model.add(second);
+		var rows = model.iterator();
+		assertThat(rows.next()).isSameAs(first);
+		Statement custom = new GenericStatement<>(subject, predicate, second.getObject(), null) {
+			private static final long serialVersionUID = 1L;
+		};
+		assertThat(model.add(custom)).isFalse();
+		assertThat(rows.next()).isSameAs(custom);
+		rows.remove();
+		assertThatThrownBy(rows::remove).isInstanceOf(IllegalStateException.class);
+		assertThat(model).containsExactly(first);
+	}
+
+	@Test
+	void transactionBufferPreservesCollisionsAndInsertionOrderAcrossSerialization() throws Exception {
+		var model = DynamicModel.transactionBuffer(new LinkedHashModelFactory());
+		var factory = SimpleValueFactory.getInstance();
+		var predicate = factory.createIRI("urn:p");
+		var object = factory.createLiteral(1);
+		var expected = new ArrayList<Statement>();
+		for (int i = 0; i < 256; i++) {
+			StringBuilder subject = new StringBuilder("urn:");
+			for (int bit = 0; bit < 8; bit++) {
+				subject.append((i & 1 << bit) == 0 ? "Aa" : "BB");
+			}
+			Statement row = factory.createStatement(factory.createIRI(subject.toString()), predicate, object);
+			expected.add(row);
+			assertThat(row.hashCode()).isEqualTo(expected.getFirst().hashCode());
+			assertThat(model.add(row)).isTrue();
+			assertThat(model.add(row)).isFalse();
+			if (i == 15 || i == 255) {
+				var bytes = new ByteArrayOutputStream();
+				try (var out = new ObjectOutputStream(bytes)) {
+					out.writeObject(model);
+				}
+				try (var input = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+					var deserialized = (DynamicModel) input.readObject();
+					assertThat(deserialized).containsExactlyElementsOf(expected);
+					var exact = deserialized.getStatements(row.getSubject(), predicate, object, (Resource) null);
+					var match = exact.iterator();
+					assertThat(match.next()).isEqualTo(row);
+					match.remove();
+					assertThat(deserialized.contains(row)).isFalse();
+				}
+			}
+		}
+		assertThat(model).containsExactlyElementsOf(expected);
+	}
 
 	@Test
 	public void testAddNamespace() {

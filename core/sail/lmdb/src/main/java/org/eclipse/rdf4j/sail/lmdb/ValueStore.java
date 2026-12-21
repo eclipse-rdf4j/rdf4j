@@ -1003,7 +1003,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private final ReverseIdCache<NamespaceKey, Object> namespaceIDCache;
 	/** Committed namespace mappings available only to an admitted dictionary writer. */
 	private final ReverseIdCache<NamespaceKey, Object> writerNamespaceIDCache;
-	private final ObjectLongHashMap<RdfTermKey> transactionValueIds = new ObjectLongHashMap<>();
+	// A large write can contain almost entirely new dictionary keys. Do not fill and probe a heap-sized map
+	// indefinitely when it cannot pay for itself. Measure one full window again after each sampled interval.
+	private static final int VALUE_MEMO_WINDOW = 4096;
+	private static final int VALUE_MEMO_SAMPLE_SHIFT = 4;
+	private int transactionValueProbes;
+	private int transactionValueHits;
+	private int transactionValueSampleRemaining;
+	private ObjectLongHashMap<RdfTermKey> transactionValueIds = new ObjectLongHashMap<>();
+	// The default 16-slot table accommodates eight entries before growth.
+	private int retainedValueCapacity = 8;
 	private final ObjectLongHashMap<String> transactionNamespaceIds = new ObjectLongHashMap<>();
 	private FreshValueSession activeFreshValueSession;
 
@@ -1178,6 +1187,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private long namespaceCandidateEnvironment;
 		private volatile Thread consumer;
 		private volatile boolean failedCleanup;
+		// Writer-thread only. Neither a different input nor a replacement writer inherits this permission.
+		private Value[] lexicalBatch;
+		private boolean reservingLexicalBatch;
+		private boolean drainingCheckpointRange;
+		private boolean wroteTripleTerm;
 
 		private WriterPublication(Thread owner, WriterTransaction transaction) {
 			this.owner = owner;
@@ -1324,6 +1338,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 */
 	private static final class ReadContext {
 		long borrowedTxn;
+		int valueCapacityHint;
 		ValueStoreRevision.Lazy borrowedRevision;
 		boolean hasReadLock;
 		boolean retainedDictionaryDecode;
@@ -8394,6 +8409,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return Boolean.TRUE.equals(safeRetirementReservationResize.get());
 	}
 
+	private boolean checkpointableLexicalPrefix(WriterPublication publication) {
+		return publication != null && publication == writerPublication && publication.owner == Thread.currentThread()
+				&& publication.consumer == null && publication.transaction.replayDecision == replayDecision
+				&& publication.reservingLexicalBatch && isSafeAllocationResize() && !publication.wroteTripleTerm
+				&& activeFreshValueSession == null && !invalidateRevisionOnCommit && writerReusedIds.isEmpty()
+				&& pendingValueAssociation == null && reclaimedRevisionIds.isEmpty() && droppedTermIndexDbis.isEmpty()
+				&& !retiredIdStore.hasTransactionChanges();
+	}
+
 	private boolean isFrozenReplay() {
 		TxnReplayPolicy.Decision decision = replayDecision;
 		return autoGrow && decision != null && decision.frozenReplay;
@@ -8413,17 +8437,17 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private void resizeForAllocation(long txn, long requiredSize) throws IOException {
-		resizeForAllocation(txn, requiredSize, null);
+		resizeForAllocation(txn, new AllocationReservation(requiredSize, 0L), null);
 	}
 
-	private void resizeForAllocation(long txn, long requiredSize, boolean[] activeWriteTxnCommitted)
+	private void resizeForAllocation(long txn, AllocationReservation reservation, boolean[] activeWriteTxnCommitted)
 			throws IOException {
 		// These allocation sites own copied key/value bytes or a prepared lexical closure and resolve the
 		// replacement writer only after resize.
 		// Collision cursors, index maintenance and retired-ID continuations retain native handles and are excluded.
 		safeAllocationResize.set(Boolean.TRUE);
 		try {
-			resizeMap(txn, requiredSize, activeWriteTxnCommitted);
+			resizeMap(txn, reservation.requiredBytes(), reservation.reserveOnlyBytes(), activeWriteTxnCommitted);
 		} finally {
 			safeAllocationResize.set(null);
 		}
@@ -8523,13 +8547,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private void resizeMap(long txn, long requiredSize) throws IOException {
-		resizeMap(txn, requiredSize, null);
+		resizeMap(txn, requiredSize, 0L, null);
 	}
 
-	private void resizeMap(long txn, long requiredSize, boolean[] activeWriteTxnCommitted) throws IOException {
+	private void resizeMap(long txn, long requiredSize, long reserveOnlyBytes, boolean[] activeWriteTxnCommitted)
+			throws IOException {
 		long committedBefore = nativeCommitGeneration;
 		try {
-			resizeMapInternal(txn, requiredSize);
+			resizeMapInternal(txn, requiredSize, reserveOnlyBytes);
 		} finally {
 			if (activeWriteTxnCommitted != null && nativeCommitGeneration != committedBefore) {
 				activeWriteTxnCommitted[0] = true;
@@ -8537,7 +8562,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
-	private void resizeMapInternal(long txn, long requiredSize) throws IOException {
+	private void resizeMapInternal(long txn, long requiredSize, long reserveOnlyBytes) throws IOException {
 		if (autoGrow) {
 			WriterPublication publication = writerPublication;
 			boolean activeWriteTxn = writeTxn != 0L && txn == writeTxn && publication != null;
@@ -8555,26 +8580,36 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						multiply(refCountsTxCache.size(), leafEntryBytes(MAX_ID_KEY_BYTES, MAX_UNSIGNED_ID_BYTES)));
 			}
 			long occupied = LmdbUtil.getNewSize(pageSize, txn, 0L);
-			boolean growthRecommended = growthPolicy.requiresGrowth(mapSize, occupied, requiredSize);
+			long projectedSize = requiredSize - reserveOnlyBytes;
+			boolean growthRecommended = growthPolicy.requiresGrowth(mapSize, occupied, projectedSize);
 			boolean capacityRequired = growthPolicy.hardCapacityRequired(mapSize, occupied, requiredSize);
 			// Soft pressure schedules the ordinary writer drain; a complete frozen input needs abort/replay
 			// only when allocation would violate hard capacity. Other writing snapshots remain pinned meanwhile.
-			if (decision != null && decision.frozenReplay && capacityRequired) {
+			// Only a pre-write reservation can checkpoint a clean lexical prefix. An actual MDB_MAP_FULL
+			// may have invalidated the native transaction and still requires certified frozen replay.
+			boolean lexicalCheckpoint = capacityRequired && decision != null && decision.frozenReplay
+					&& checkpointableLexicalPrefix(publication);
+			if (capacityRequired && decision != null && decision.frozenReplay && !lexicalCheckpoint) {
 				throw frozenCapacity(null);
 			}
 			if (activeWriteTxn && growthRecommended && mapGrowthRequestListener != null) {
 				mapGrowthRequestListener.request(LmdbSailStore.MapResizeKind.VALUE_STORE,
-						saturatedEstimateAdd(occupied, requiredSize), false);
+						saturatedEstimateAdd(occupied, projectedSize), false);
 			}
 			if (capacityRequired) {
 				if (activeWriteTxn && mapGrowthRequestListener != null) {
 					mapGrowthRequestListener.request(LmdbSailStore.MapResizeKind.VALUE_STORE,
 							saturatedEstimateAdd(occupied, requiredSize), true);
 				}
+				if (activeWriteTxn && publication.drainingCheckpointRange) {
+					// The scan position, forward GC and dependency frontier must commit together. Let the
+					// maintenance owner roll back the batch and request growth outside publication.
+					throw new LmdbTransactionRetryException("ValueStore", null);
+				}
 				if (decision != null && decision.checkpoint) {
 					throw new LmdbNativeChunkFullException(LmdbSailStore.MapResizeKind.VALUE_STORE, null);
 				}
-				if (decision != null && !decision.track) {
+				if (decision != null && !decision.track && !lexicalCheckpoint) {
 					growForTransactionRetry(requiredSize, null, decision, transaction);
 				}
 				LmdbSailStore.MapGrowthAttempt growthAttempt;
@@ -8582,6 +8617,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					// Only this supplied native writer may suspend or project the application's continuation.
 					// An independent reservation waits for its own map-growth admission below.
 					growthAttempt = activeWriteTxn ? beginMapGrowthAttempt() : null;
+					if (lexicalCheckpoint && growthAttempt == null) {
+						throw frozenCapacity(null);
+					}
 				} catch (LmdbTransactionRetryException unsafeContinuation) {
 					growForTransactionRetry(requiredSize, unsafeContinuation, decision, transaction);
 					throw unsafeContinuation;
@@ -8624,7 +8662,24 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						}
 
 						try {
-							transaction.invoke(() -> endTransaction(true, true));
+							long generation = nativeCommitGeneration;
+							try {
+								if (lexicalCheckpoint && enableGC()) {
+									// Never resize recursively here. A full metadata page takes the same certified
+									// replay path as a failed native checkpoint commit.
+									try (MemoryStack stack = stackPush()) {
+										retiredIdStore.recordCheckpoint(stack, writeTxn, writerFirstAppendedId, nextId,
+												format.isLegacy() ? null : allocations);
+									}
+								}
+								transaction.invoke(() -> endTransaction(true, true));
+							} catch (LmdbUtil.MapFullException mapFull) {
+								// A failed commit consumes its native pointer and can clear replayDecision.
+								if (lexicalCheckpoint && nativeCommitGeneration == generation) {
+									throw frozenCapacity(mapFull, decision);
+								}
+								throw mapFull;
+							}
 							detachStableReadSnapshots(growthAttempt);
 							txnManager.deactivate();
 
@@ -8756,9 +8811,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		boolean[] activeWriteTxnCommitted = new boolean[1];
 		try {
 			readTransaction(env, (stack, txn) -> {
-				long requiredBytes = preparedValueReservation(stack, txn, footprint);
-				observePreparedValueReservationForTest(requiredBytes);
-				resizeForAllocation(txn, requiredBytes, activeWriteTxnCommitted);
+				AllocationReservation reservation = allocationReservation(stack, txn, footprint);
+				observePreparedValueReservationForTest(reservation.requiredBytes());
+				resizeForAllocation(txn, reservation, activeWriteTxnCommitted);
 				return null;
 			});
 		} finally {
@@ -8926,20 +8981,30 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private long preparedValueReservation(MemoryStack stack, long txn, PreparedValueFootprint footprint)
 			throws IOException {
+		return allocationReservation(stack, txn, footprint).requiredBytes();
+	}
+
+	private record AllocationReservation(long requiredBytes, long reserveOnlyBytes) {
+	}
+
+	private AllocationReservation allocationReservation(MemoryStack stack, long txn, PreparedValueFootprint footprint)
+			throws IOException {
 		if (footprint.mainPuts == 0L && footprint.referencePuts == 0L && footprint.tripleRecords == 0L
 				&& footprint.unusedPuts == 0L && footprint.freePuts == 0L && footprint.retiredByIdPuts == 0L
 				&& footprint.retiredSequencePuts == 0L) {
-			return 0L;
+			return new AllocationReservation(0L, 0L);
 		}
 		MDBStat stat = MDBStat.malloc(stack);
 		PreparedDatabaseReservation main = preparedDatabaseReservation(txn, dbi, stat, footprint.mainPuts,
 				footprint.mainEntryBytes, footprint.mainOverflowPages);
 		long pages = main.pages();
+		long reserveOnlyPages = main.reserveOnlyPages();
 		long replaceablePages = main.replaceablePages();
 		if (footprint.referencePuts > 0L) {
 			PreparedDatabaseReservation references = preparedDatabaseReservation(txn, refCountsDbi, stat,
 					footprint.referencePuts, footprint.referenceEntryBytes, 0L);
 			pages = add(pages, references.pages());
+			reserveOnlyPages = add(reserveOnlyPages, references.reserveOnlyPages());
 			replaceablePages = add(replaceablePages, references.replaceablePages());
 		}
 		if (footprint.tripleRecords > 0L) {
@@ -8947,6 +9012,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				PreparedDatabaseReservation triples = preparedDatabaseReservation(txn, index.getDB(true), stat,
 						footprint.tripleRecords, footprint.tripleEntryBytes, 0L);
 				pages = add(pages, triples.pages());
+				reserveOnlyPages = add(reserveOnlyPages, triples.reserveOnlyPages());
 				replaceablePages = add(replaceablePages, triples.replaceablePages());
 			}
 		}
@@ -8954,12 +9020,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			PreparedDatabaseReservation unused = preparedDatabaseReservation(txn, unusedDbi, stat,
 					footprint.unusedPuts, footprint.unusedEntryBytes, 0L);
 			pages = add(pages, unused.pages());
+			reserveOnlyPages = add(reserveOnlyPages, unused.reserveOnlyPages());
 			replaceablePages = add(replaceablePages, unused.replaceablePages());
 		}
 		if (footprint.freePuts > 0L) {
 			PreparedDatabaseReservation free = preparedDatabaseReservation(txn, freeDbi, stat,
 					footprint.freePuts, footprint.freeEntryBytes, 0L);
 			pages = add(pages, free.pages());
+			reserveOnlyPages = add(reserveOnlyPages, free.reserveOnlyPages());
 			replaceablePages = add(replaceablePages, free.replaceablePages());
 		}
 		if (footprint.retiredByIdPuts > 0L) {
@@ -8967,6 +9035,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					retiredIdStore.retiredByIdDbi(), stat, footprint.retiredByIdPuts,
 					footprint.retiredByIdEntryBytes, 0L);
 			pages = add(pages, retiredById.pages());
+			reserveOnlyPages = add(reserveOnlyPages, retiredById.reserveOnlyPages());
 			replaceablePages = add(replaceablePages, retiredById.replaceablePages());
 		}
 		if (footprint.retiredSequencePuts > 0L) {
@@ -8974,10 +9043,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					retiredIdStore.retiredSequenceDbi(), stat, footprint.retiredSequencePuts,
 					footprint.retiredSequenceEntryBytes, 0L);
 			pages = add(pages, retiredSequence.pages());
+			reserveOnlyPages = add(reserveOnlyPages, retiredSequence.reserveOnlyPages());
 			replaceablePages = add(replaceablePages, retiredSequence.replaceablePages());
 		}
 		long freeDatabasePages = preparedFreeDatabasePages(txn, stat, replaceablePages);
-		return multiply(add(pages, freeDatabasePages), pageSize);
+		return new AllocationReservation(multiply(add(pages, freeDatabasePages), pageSize),
+				multiply(reserveOnlyPages, pageSize));
 	}
 
 	private long preparedAdditionalTripleIndexReservation(MemoryStack stack, long txn, int database, long entries)
@@ -9001,7 +9072,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private PreparedDatabaseReservation preparedDatabaseReservation(long txn, int database, MDBStat stat, long puts,
 			long entryBytes, long overflowPages) throws IOException {
 		if (puts == 0L) {
-			return new PreparedDatabaseReservation(0L, 0L);
+			return new PreparedDatabaseReservation(0L, 0L, 0L);
 		}
 		E(mdb_stat(txn, database, stat));
 		// A pinned reader can retain every old branch/leaf page. Each new put can also require a leaf and a branch
@@ -9011,7 +9082,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		long payloadPages = pageCeiling(entryBytes, pageSize - LMDB_PAGE_HEADER_BYTES);
 		long pages = add(1L, add(structuralPages, add(payloadPages, overflowPages)));
 		long replaceablePages = add(stat.ms_branch_pages(), stat.ms_leaf_pages());
-		return new PreparedDatabaseReservation(pages, replaceablePages);
+		// A put visits one root-to-leaf path. Project at most that many old pages for the soft warning,
+		// keeping the second leaf allowance, new splits, payload and overflow. The hard reservation still
+		// covers the entire existing tree, including pages retained by pinned readers.
+		long pathPages = saturatedEstimateMultiply(puts, (long) stat.ms_depth() + 1L);
+		long oldPages = add(replaceablePages, stat.ms_leaf_pages());
+		return new PreparedDatabaseReservation(pages, replaceablePages, Math.max(0L, oldPages - pathPages));
 	}
 
 	private long preparedFreeDatabasePages(long txn, MDBStat stat, long replaceablePages) throws IOException {
@@ -9031,7 +9107,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return preparedDatabaseReservation(txn, LMDB_FREE_DBI, stat, 1L, freeEntryBytes, freeOverflowPages).pages();
 	}
 
-	private record PreparedDatabaseReservation(long pages, long replaceablePages) {
+	private record PreparedDatabaseReservation(long pages, long replaceablePages, long reserveOnlyPages) {
 	}
 
 	private static long multiply(long left, long right) {
@@ -9069,7 +9145,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		addNextIdFootprint(footprint);
 		addPendingRefCountFootprint(footprint);
 		// Callers have closed lookup cursors and retain only their copied record bytes across this reservation.
-		resizeForAllocation(txn, preparedValueReservation(stack, txn, footprint));
+		resizeForAllocation(txn, allocationReservation(stack, txn, footprint), null);
 	}
 
 	private void reserveTripleTermCapacity(MemoryStack stack, long txn) throws IOException {
@@ -9081,7 +9157,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		addNextIdFootprint(footprint);
 		addPendingRefCountFootprint(footprint);
 		// The term lookup cursor has closed; the subsequent writer reconstructs its keys from child IDs.
-		resizeForAllocation(txn, preparedValueReservation(stack, txn, footprint));
+		resizeForAllocation(txn, allocationReservation(stack, txn, footprint), null);
 	}
 
 	private long reserveGarbageCollectionCapacity(MemoryStack stack, long txn, Collection<Long> ids)
@@ -9242,6 +9318,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return autoGrow ? mapSize : 0L;
 	}
 
+	boolean growthLikely(long estimatedBytes) {
+		return growthPolicy.requiresGrowth(mapSize, committedHighWaterBytes, estimatedBytes);
+	}
+
 	long committedHighWaterBytes() {
 		return committedHighWaterBytes;
 	}
@@ -9327,10 +9407,42 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	/**
 	 * Conservative dictionary demand of buffered statements whose values were never inspected: every position is
-	 * assumed to be a new record of bounded size. The exact preflight at prepare sizes the actual values.
+	 * assumed to be a new record of bounded size. Native reservations check the actual demand before mutation.
 	 */
 	long estimateAdvisoryWriteBytes(long statementCount) {
 		return saturatedEstimateMultiply(statementCount, DictionaryByteEstimate.UNINSPECTED_STATEMENT_BYTES);
+	}
+
+	/** Advisory counterpart of preparedDatabaseReservation. Native reservations remain authoritative. */
+	long frozenWriteHint(long rows, boolean prepared, boolean namedContexts) {
+		// Assume a shared predicate, a subject and object per row and optionally a graph name.
+		// Each term has forward and reverse puts. Prepared imports also reserve reference counts.
+		long puts = (namedContexts ? 3L : 2L) * (prepared ? 3L : 2L);
+		long structural = saturatedEstimateMultiply(rows, puts * 2 * pageSize);
+		return saturatedEstimateAdd(structural, estimateAdvisoryWriteBytes(rows));
+	}
+
+	/** Prepared batches already intern nested terms, predicates and graph names alongside subjects and objects. */
+	long preparedValueHint(int distinctValues) {
+		// Two structural pages for each forward, reverse and reference-count put, plus the lexical payload.
+		return saturatedEstimateMultiply(distinctValues,
+				6L * pageSize + DictionaryByteEstimate.UNINSPECTED_VALUE_BYTES);
+	}
+
+	/** Ordinary writes resolve one native batch at a time, even when the frozen input is much larger. */
+	long ordinaryFrozenWriteHint(long rows, int batchSize, boolean namedContexts) {
+		long lexical = estimateAdvisoryWriteBytes(rows);
+		if (!growthLikely(lexical)) {
+			return lexical;
+		}
+		// When growing anyway, budget one native batch plus the earlier leaves and their two copies
+		// in preparedDatabaseReservation. Cap the earlier leaves at one current map before counting
+		// copies. A larger payload forecast can already cover that reservation.
+		long batch = Math.min(rows, Math.max(1, batchSize));
+		long earlier = Math.min(mapSize, estimateAdvisoryWriteBytes(rows - batch));
+		long reservation = saturatedEstimateAdd(saturatedEstimateMultiply(earlier, 3L),
+				frozenWriteHint(batch, false, namedContexts));
+		return Math.max(lexical, reservation);
 	}
 
 	/**
@@ -9423,6 +9535,77 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return saturatedEstimateAdd(estimateWriteBytes(preflight.statements()), estimateWriteMetadataBytes(preflight));
 	}
 
+	/**
+	 * Bounded forecast for a frozen add-only write. A forecast may request early dictionary growth even when it does
+	 * not fit in the current map. Native reservations and certified replay are authoritative.
+	 *
+	 * @return a numeric forecast or -1 to use the full traversal
+	 */
+	long sampleWriteBytes(StatementInput input, int count, boolean fresh, int ordinaryRows) throws IOException {
+		if (!autoGrow || count <= 0) {
+			return -1L;
+		}
+		PreparedWriteProjection projection = fresh ? new PreparedWriteProjection() : null;
+		// Count repeated records conservatively. A distinct-count sketch is not worth building on this short prefix.
+		DictionaryByteEstimate dictionary = new DictionaryByteEstimate(false, this::storedValueId);
+		// About one row per 16 for larger batches, up to the original 256-row prefix. Inspect
+		// short inputs directly so a handful of repeated positions cannot dominate the projection.
+		int sample = Math.min(count, Math.clamp(Math.ceilDiv(count, 16), 32, 256));
+		Set<Value> batch = ordinaryRows > 0 ? HashSet.newHashSet(sample * 2) : null;
+		long puts = 0;
+		try (CloseableIteration<Statement> rows = input.openCursor()) {
+			for (int i = 0; i < sample; i++) {
+				if (!rows.hasNext()) {
+					return -1L;
+				}
+				Statement row = rows.next();
+				long before = dictionary.bytes();
+				dictionary.add(row.getSubject());
+				dictionary.add(row.getPredicate());
+				dictionary.add(row.getObject());
+				dictionary.add(row.getContext());
+				if (dictionary.bytes() - before > DictionaryByteEstimate.LARGE_RECORD_BYTES) {
+					// Avoid extrapolating one very large record across the entire transaction.
+					return -1L;
+				}
+				if (batch != null) {
+					if (row.getObject() instanceof TripleTerm) {
+						return -1L;
+					}
+					puts += sampledDictionaryPuts(row.getSubject(), batch);
+					puts += sampledDictionaryPuts(row.getPredicate(), batch);
+					puts += sampledDictionaryPuts(row.getObject(), batch);
+					puts += sampledDictionaryPuts(row.getContext(), batch);
+				} else if (projection != null) {
+					projection.accept(row);
+				}
+			}
+		}
+		input.validate();
+		if (batch != null) {
+			// Ordinary batches reserve two structural pages per native put. Budget both dictionary
+			// directions plus a reference count for each IRI or literal, excluding inline values.
+			// Scale only the new writes, never the existing database's branch and leaf pages.
+			long structural = saturatedEstimateMultiply(puts * 2L * pageSize, ordinaryRows) / sample;
+			long lexical = saturatedEstimateMultiply(dictionary.bytes(), count) / sample;
+			return Math.max(estimateAdvisoryWriteBytes(count), saturatedEstimateAdd(lexical, structural));
+		}
+		long bytes = Math.max(dictionary.bytes(), projection == null ? 0L : projection.bytes());
+		long extrapolated = saturatedEstimateMultiply(bytes, (count + sample - 1L) / sample);
+		long estimate = Math.max(estimateAdvisoryWriteBytes(count),
+				fresh ? extrapolated : saturatedEstimateMultiply(extrapolated, 2L));
+		return estimate == Long.MAX_VALUE ? -1L : estimate;
+	}
+
+	private int sampledDictionaryPuts(Value value, Set<Value> batch) {
+		// Hashing a stored lazy value can resolve it. Check its dictionary identity first.
+		if (value == null || storedValueId(value) != LmdbValue.UNKNOWN_ID
+				|| getInlineId(value) != LmdbValue.UNKNOWN_ID || !batch.add(value)) {
+			return 0;
+		}
+		return value.isBNode() ? 2 : 3;
+	}
+
 	/** One pass over the input: the observer sees every statement, so callers can count without a second cursor. */
 	long estimateWriteBytes(StatementInput input, Consumer<Statement> observer) {
 		long statementEstimate = 128L;
@@ -9437,9 +9620,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/** Statements fingerprinted exactly before a streamed estimate starts sampling subject runs. */
-	static final int EXACT_PREFIX_STATEMENTS = 8192;
+	static final int EXACT_PREFIX_STATEMENTS = 1024;
 	/** After the exact prefix, one in this many subject runs is fingerprinted; the rest are sized without hashing. */
-	static final int SAMPLE_INTERVAL = 8;
+	static final int SAMPLE_INTERVAL = 32;
+	/** Bound each sampling decision even when one subject owns the entire tail of an import. */
+	private static final int MAX_SAMPLE_RUN = 32;
 
 	/**
 	 * Feeds every statement of a streamed input to a distinct-aware dictionary estimate. Returns {@code null} for an
@@ -9460,20 +9645,38 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		Statement statement = statements.next();
 		boolean moreStatements = statements.hasNext();
-		DictionaryByteEstimate estimate = new DictionaryByteEstimate(moreStatements, storedId);
-		long index = 0L;
-		long run = 0L;
+		DictionaryByteEstimate prefix = new DictionaryByteEstimate(moreStatements, storedId);
+		for (int index = 0; index < EXACT_PREFIX_STATEMENTS; index++) {
+			observer.accept(statement);
+			prefix.add(statement.getSubject());
+			prefix.add(statement.getPredicate());
+			prefix.add(statement.getObject());
+			prefix.add(statement.getContext());
+			if (!moreStatements) {
+				return prefix;
+			}
+			statement = statements.next();
+			moreStatements = statements.hasNext();
+		}
+
+		// Start with a sample even for a short tail. The fully inspected prefix can have a completely
+		// different distinct fraction, so it must not influence the extrapolation of the remaining records.
+		DictionaryByteEstimate estimate = new DictionaryByteEstimate(prefix);
+		long run = -1L;
+		int runLength = 0;
 		Resource previousSubject = null;
 		do {
 			observer.accept(statement);
 			Resource subject = statement.getSubject();
-			if (subject != previousSubject && (previousSubject == null || !subject.equals(previousSubject))) {
-				// Grouped input (one subject, many statements) is sampled per subject run, so a sampled run
-				// contributes all of its statements and subject cardinality extrapolates correctly.
+			if (previousSubject == null || runLength == MAX_SAMPLE_RUN
+					|| (subject != previousSubject && !subject.equals(previousSubject))) {
+				// Keep short subject groups together so the sample captures their repeated terms.
 				run++;
+				runLength = 0;
 				previousSubject = subject;
 			}
-			if (index < EXACT_PREFIX_STATEMENTS || run % SAMPLE_INTERVAL == 0L) {
+			runLength++;
+			if (run % SAMPLE_INTERVAL == 0L) {
 				estimate.add(subject);
 				estimate.add(statement.getPredicate());
 				estimate.add(statement.getObject());
@@ -9484,7 +9687,6 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				estimate.skip(statement.getObject());
 				estimate.skip(statement.getContext());
 			}
-			index++;
 			if (!moreStatements) {
 				break;
 			}
@@ -10484,8 +10686,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return mdb_cursor_get(cursor, key, value, operation);
 	}
 
-	private void findIds(byte[][] data, CoreDatatype[] coreDatatypes, int[] indexes, long[] ids, int count)
-			throws IOException {
+	private void findIds(byte[][] data, CoreDatatype[] coreDatatypes, int[] indexes, long[] ids, int count,
+			WriterPublication lexicalWriter) throws IOException {
 		StoreOrder order = count > 1 ? sortedStoreOrder(data, count) : null;
 		if (writeTxn == 0) {
 			// Complete preflight before opening the standalone utility writer. The reservation may resize the map, so
@@ -10493,18 +10695,62 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			// writer opened below is always fresh.
 			reserveBatchValueCapacity(data, count);
 			writeTransaction((stack, txn) -> {
-				findIds(data, coreDatatypes, indexes, ids, count, order, stack, txn);
+				findIds(data, coreDatatypes, indexes, ids, 0, count, order, stack, txn);
 				return null;
 			});
 			return;
 		}
 		readTransaction(env, (stack, txn) -> {
-			reserveBatchValueCapacity(stack, txn, data, count);
+			if (lexicalWriter == null && count > 1 && txn == writeTxn && isFrozenReplay()) {
+				storeFrozenBatch(data, coreDatatypes, indexes, ids, order, 0, count, txn);
+				return null;
+			}
+			if (lexicalWriter == null) {
+				reserveBatchValueCapacity(stack, txn, data, count);
+			} else {
+				// All inputs have been copied and all dependency IDs are resolved. No batch cursor is open.
+				lexicalWriter.reservingLexicalBatch = true;
+				try {
+					reserveBatchValueCapacity(stack, txn, data, count);
+				} finally {
+					lexicalWriter.reservingLexicalBatch = false;
+				}
+			}
 			// The reservation can checkpoint and replace the owned writer. Never retain the callback's old native
 			// handle.
-			findIds(data, coreDatatypes, indexes, ids, count, order, stack, currentWriteTxn(txn));
+			try {
+				findIds(data, coreDatatypes, indexes, ids, 0, count, order, stack, currentWriteTxn(txn));
+			} catch (LmdbUtil.MapFullException mapFull) {
+				// This batch operates in the owned read callback, outside the usual writeTransaction catch.
+				if (lexicalWriter != null && currentWriterTransaction() == lexicalWriter.transaction
+						&& isFrozenReplay()) {
+					throw frozenCapacity(mapFull);
+				}
+				throw mapFull;
+			}
 			return null;
 		});
+	}
+
+	/**
+	 * A conservative split-page reservation for all distinct records can exceed a small map even when the data fits.
+	 * Reserve smaller consecutive runs in the same sorted order and native transaction. Only ordinary frozen writes may
+	 * do this: they cannot checkpoint or replace the writer between runs.
+	 */
+	private void storeFrozenBatch(byte[][] data, CoreDatatype[] coreDatatypes, int[] indexes, long[] ids,
+			StoreOrder order, int from, int to, long txn) throws IOException {
+		try (MemoryStack stack = stackPush()) {
+			AllocationReservation reservation = batchValueReservation(stack, txn, data, order, from, to);
+			if (to - from == 1 || !growthPolicy.hardCapacityRequired(mapSize,
+					LmdbUtil.getNewSize(pageSize, txn, 0L), reservation.requiredBytes())) {
+				resizeForAllocation(txn, reservation, null);
+				findIds(data, coreDatatypes, indexes, ids, from, to, order, stack, txn);
+				return;
+			}
+		}
+		int middle = from + (to - from) / 2;
+		storeFrozenBatch(data, coreDatatypes, indexes, ids, order, from, middle, txn);
+		storeFrozenBatch(data, coreDatatypes, indexes, ids, order, middle, to, txn);
 	}
 
 	/**
@@ -10526,10 +10772,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (!autoGrow || count == 0) {
 			return;
 		}
+		resizeForAllocation(txn, batchValueReservation(stack, txn, data, null, 0, count), null);
+	}
 
+	private AllocationReservation batchValueReservation(MemoryStack stack, long txn, byte[][] data, StoreOrder order,
+			int from, int to) throws IOException {
 		PreparedValueFootprint footprint = new PreparedValueFootprint();
-		for (int i = 0; i < count; i++) {
-			byte[] value = data[i];
+		for (int i = from; i < to; i++) {
+			byte[] value = data[order == null ? i : order.indexes[i]];
 			footprint.addStoredRecord(value.length, pageSize);
 			if (value.length > 0 && (value[0] == LITERAL_VALUE || value[0] == URI_VALUE)) {
 				footprint.addReference();
@@ -10543,16 +10793,17 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			footprint.addNamedDatabase("ref_counts");
 		}
 
-		resizeForAllocation(txn, preparedValueReservation(stack, txn, footprint));
+		return allocationReservation(stack, txn, footprint);
 	}
 
-	private void findIds(byte[][] data, CoreDatatype[] coreDatatypes, int[] indexes, long[] ids, int count,
+	private void findIds(byte[][] data, CoreDatatype[] coreDatatypes, int[] indexes, long[] ids, int from, int to,
 			StoreOrder order, MemoryStack stack, long txn) throws IOException {
-		if (order != null) {
+		// Frozen reservations can split a sorted batch. Warm the whole order only on its first run.
+		if (from == 0 && order != null) {
 			warmBatchHashes(order, data, stack, txn);
 		}
 		BatchIdStorer storer = new BatchIdStorer(stack, txn);
-		for (int i = 0; i < count; i++) {
+		for (int i = from; i < to; i++) {
 			int dataIndex = order == null ? i : order.indexes[i];
 			ids[indexes[dataIndex]] = storer.findId(data[dataIndex], coreDatatypes[dataIndex],
 					order == null ? 0 : order.keys[i]);
@@ -11109,6 +11360,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				incrementRefCount(stack2, writeTxn, pred);
 				incrementRefCount(stack2, writeTxn, obj);
 
+				WriterPublication publication = writerPublication;
+				if (publication != null) {
+					publication.wroteTripleTerm = true;
+				}
 				long id = nextId(TRIPLE_VALUE, CoreDatatype.NONE, writeTxn);
 				MDBVal keyVal = MDBVal.malloc(stack2);
 				MDBVal dataVal = MDBVal.calloc(stack2);
@@ -13842,6 +14097,61 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	/** Removes a polled batch after the caller has applied the normal liveness and ValueStore GC checks. */
 
+	void startCheckpointCleanup(WriterTransaction transaction) throws IOException {
+		transaction.invoke(() -> startTransaction(false, DictionaryTransactionPurpose.BOUNDED_RECLAMATION));
+		writerPublication.drainingCheckpointRange = true;
+	}
+
+	boolean hasCheckpointRanges() {
+		return enableGC() && retiredIdStore.hasCheckpointRanges();
+	}
+
+	// Called only with exclusive publication and native writer ownership. Read and advance the range in
+	// the transaction that will revalidate the candidates and remove their forward mappings. No native
+	// cursor or page survives the return to GC, which can itself request a map resize.
+	boolean collectCheckpointCandidates(Set<Long> roots, int maximum) throws IOException {
+		return writeTransaction((stack, txn) -> {
+			var range = retiredIdStore.firstRange(stack, txn);
+			if (range == null) {
+				return false;
+			}
+			long resume = 0;
+			PointerBuffer handle = stack.mallocPointer(1);
+			E(mdb_cursor_open(txn, dbi, handle));
+			long cursor = handle.get(0);
+			try {
+				MDBVal key = MDBVal.calloc(stack).mv_data(id2data(idBuffer(stack), range.seek()).flip());
+				MDBVal data = MDBVal.calloc(stack);
+				int rc = mdb_cursor_get(cursor, key, data, MDB_SET_RANGE);
+				int visited = 0;
+				while (rc == MDB_SUCCESS && isIdKey(key.mv_data())) {
+					long id = data2id(key.mv_data().duplicate());
+					// Bound the scan in physical key order, even across interleaved IDs. Ordinary
+					// references have seven discriminator bits and packed literals use a full byte.
+					long ordinal = range.core() ? id >>> Byte.SIZE : ValueIds.getValue(id);
+					if (ordinal >= range.limit()) {
+						break;
+					}
+					if (ordinal >= range.first() && range.accepts(id)) {
+						roots.add(id);
+					}
+					if (++visited == maximum) {
+						resume = id + 1;
+						break;
+					}
+					rc = mdb_cursor_get(cursor, key, data, MDB_NEXT);
+				}
+				if (rc != MDB_NOTFOUND && rc != MDB_SUCCESS) {
+					E(rc);
+				}
+			} finally {
+				mdb_cursor_close(cursor);
+			}
+			retiredIdStore.advanceRange(stack, txn, range, resume);
+			return true;
+		});
+	}
+
 	boolean hasRetiredIds() {
 		return retiredIdStore.hasPending();
 	}
@@ -13850,7 +14160,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 * One tree statistic, without reading queue records; retained backlog remains visible after auxiliary work ends.
 	 */
 	boolean hasDeferredValueMaintenance() throws IOException {
-		if (hasRetiredIds()) {
+		if (hasRetiredIds() || hasCheckpointRanges()) {
 			return true;
 		}
 		return readTransaction(env, (stack, txn) -> {
@@ -15456,6 +15766,44 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	void storeLexicalPrefix(Value[] values, long[] ids, int count, WriterTransaction writer) throws IOException {
+		WriterPublication publication = writerPublication;
+		if (publication == null || publication.transaction != writer || publication.owner != Thread.currentThread()
+				|| publication.lexicalBatch != null) {
+			throw new IOException("Lexical value batch lost its native writer");
+		}
+		publication.lexicalBatch = values;
+		try {
+			storeValues(values, ids, count);
+		} finally {
+			publication.lexicalBatch = null;
+		}
+	}
+
+	// Project the first batch's distinct term density over the input. Bound the number of
+	// batches projected by the number of distinct terms actually observed, so a tiny or
+	// repetitive sample cannot reserve the whole cache even with a very large size hint.
+	static int valueCapacityHint(int distinct, int rows, int statements, int limit) {
+		if (rows <= 0 || statements <= 0) {
+			return 0;
+		}
+		long projected = (long) distinct * statements / rows;
+		return (int) Math.min(limit, Math.min(projected, (long) distinct * distinct));
+	}
+
+	void storeBatchValues(Value[] values, long[] ids, int count, int rows, int statements) throws IOException {
+		// A caller may have to borrow the writer inside storeValues. Carry only the hint across
+		// that boundary and leave the live cache untouched until writer ownership is established.
+		ReadContext context = readContext.get();
+		int previous = context.valueCapacityHint;
+		context.valueCapacityHint = valueCapacityHint(count, rows, statements, transactionValueCacheLimit);
+		try {
+			storeValues(values, ids, count);
+		} finally {
+			context.valueCapacityHint = previous;
+		}
+	}
+
 	void storeValues(Value[] values, long[] ids, int count) throws IOException {
 		if (count == 0) {
 			return;
@@ -15470,6 +15818,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				});
 				return;
 			}
+		}
+
+		int hint = readContext.get().valueCapacityHint;
+		if (hint > 0 && isWriteTransactionOwner() && hint > retainedValueCapacity && transactionValueIds.isEmpty()) {
+			transactionValueIds = new ObjectLongHashMap<>(hint);
+			retainedValueCapacity = hint;
 		}
 
 		byte[][] unresolvedData = null;
@@ -15517,7 +15871,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 
 			if (unresolvedCount > 0) {
-				findIds(unresolvedData, unresolvedCoreDatatypes, unresolvedIndexes, ids, unresolvedCount);
+				WriterPublication publication = writerPublication;
+				findIds(unresolvedData, unresolvedCoreDatatypes, unresolvedIndexes, ids, unresolvedCount,
+						publication != null && publication.lexicalBatch == values ? publication : null);
 			}
 
 			for (int i = 0; i < count; i++) {
@@ -16368,7 +16724,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private void endTransaction(WriterPublication publication, boolean commit, boolean autoGrow) throws IOException {
-		if (commit && autoGrow && isFrozenReplay()) {
+		if (commit && autoGrow && isFrozenReplay() && !checkpointableLexicalPrefix(publication)) {
 			throw new IOException("ValueStore checkpoints are disabled during frozen statement replay");
 		}
 		if (commit) {
@@ -18396,20 +18752,50 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		});
 	}
 
+	/** Skip only an optional writer-local memo. Every miss still uses the normal dictionary resolution path. */
+	private boolean skipTransactionValue(Value value) {
+		// Sample by spelling, not position: later occurrences in a batch or a nested term select the same keys.
+		return transactionValueSampleRemaining > 0
+				&& (RdfTermKey.spellingHash(value) * 0x9e3779b9 >>> (Integer.SIZE - VALUE_MEMO_SAMPLE_SHIFT)) != 0;
+	}
+
 	private long getTransactionValueId(Value value) {
 		if (!isWriteTransactionOwner()) {
 			return LmdbValue.UNKNOWN_ID;
 		}
-		return transactionValueIds.getIfAbsent(RdfTermKey.of(value), LmdbValue.UNKNOWN_ID);
+		if (transactionValueSampleRemaining > 0) {
+			boolean skip = skipTransactionValue(value);
+			transactionValueSampleRemaining--;
+			return skip ? LmdbValue.UNKNOWN_ID
+					: transactionValueIds.getIfAbsent(RdfTermKey.of(value), LmdbValue.UNKNOWN_ID);
+		}
+		long id = transactionValueIds.getIfAbsent(RdfTermKey.of(value), LmdbValue.UNKNOWN_ID);
+		if (id != LmdbValue.UNKNOWN_ID) {
+			transactionValueHits++;
+		}
+		if (++transactionValueProbes == VALUE_MEMO_WINDOW) {
+			if (transactionValueHits < (VALUE_MEMO_WINDOW >>> VALUE_MEMO_SAMPLE_SHIFT)) {
+				transactionValueSampleRemaining = 8 * VALUE_MEMO_WINDOW;
+			}
+			transactionValueProbes = 0;
+			transactionValueHits = 0;
+		}
+		return id;
 	}
 
 	private void cacheTransactionValueId(Value value, long id) {
-		if (isWriteTransactionOwner() && transactionValueIds.size() < transactionValueCacheLimit) {
+		if (isWriteTransactionOwner() && transactionValueIds.size() < transactionValueCacheLimit
+				&& !skipTransactionValue(value)) {
 			transactionValueIds.put(RdfTermKey.of(value), id);
 		}
 	}
 
 	private void clearTransactionValueCaches() {
+		transactionValueProbes = 0;
+		transactionValueHits = 0;
+		transactionValueSampleRemaining = 0;
+		// clear() retains the backing arrays, including growth beyond the initial estimate.
+		retainedValueCapacity = Math.max(retainedValueCapacity, transactionValueIds.size());
 		transactionValueIds.clear();
 		transactionNamespaceIds.clear();
 	}

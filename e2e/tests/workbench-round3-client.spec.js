@@ -604,6 +604,14 @@ test('deleting a saved query leaves no delete parameter in the address', async (
 
 // C31: leaving the Query page by a full page load starts no IndexedDB work that the unload aborts (Firefox warns about
 // every such transaction). Its query tab keeps the stored result (query tabs, Part 2): the next Query page shows it.
+async function reloadStoredQuery(page) {
+	await page.reload({ waitUntil: 'load' });
+	await waitForRoute(page, 'query');
+	// The route is ready before its worker has reopened the saved rows. Navigating away then can cancel that request.
+	await expect(page.locator('#query-results .query-result-status')).toHaveText(/^12,000 rows · complete/,
+		{ timeout: 15000 });
+}
+
 for (const holdWorker of [false, true]) {
 test(`a full page load after the Query page aborts no IndexedDB work and keeps the tab's rows with a ${holdWorker ? 'held' : 'normal'} worker`, async ({ page }) => {
 	const warnings = [];
@@ -651,8 +659,7 @@ test(`a full page load after the Query page aborts no IndexedDB work and keeps t
 		await page.unroute('**/scripts/queryStreamWorker.js*');
 	}
 
-	await page.reload({ waitUntil: 'load' });
-	await waitForRoute(page, 'query');
+	await reloadStoredQuery(page);
 	await page.goto(repositoryPageUrl(REPOSITORY_ID, 'summary'));
 	await waitForRoute(page, 'summary');
 	await page.goBack({ waitUntil: 'load' });
@@ -729,8 +736,7 @@ test('a full page load after the Query page waits for a delayed row-store worker
 		expect(storeIds, 'a result of 12,000 rows is stored in a database of its own').toHaveLength(1);
 		expect(storeIds).toContain(storedId);
 
-		await page.reload({ waitUntil: 'load' });
-		await waitForRoute(page, 'query');
+		await reloadStoredQuery(page);
 		await page.goto(repositoryPageUrl(REPOSITORY_ID, 'summary'));
 		await waitForRoute(page, 'summary');
 		await page.goBack({ waitUntil: 'load' });
@@ -748,6 +754,35 @@ test('a full page load after the Query page waits for a delayed row-store worker
 	} finally {
 		releaseWorker?.();
 	}
+});
+
+test('an interrupted row-store worker load keeps the saved result for the next reload', async ({ page }) => {
+	await page.goto(repositoryPageUrl(REPOSITORY_ID, 'query'));
+	await waitForRoute(page, 'query');
+	const before = await storedResults(page);
+	await page.locator('.CodeMirror').first().evaluate((element, query) => element.CodeMirror.setValue(query),
+		largeQuery());
+	await page.locator('#exec').click();
+	await expect(page.locator('#query-results .query-result-status')).toHaveText(/^12,000 rows · complete/);
+	const saved = await waitForStoredQueryRows(page, before, 12000);
+	const executions = [];
+	page.on('request', request => {
+		if (request.method() === 'POST' && (request.postData() || '').includes('action=exec')) {
+			executions.push(request.url());
+		}
+	});
+	await reloadStoredQuery(page);
+
+	// A navigation can cancel the worker script while the tab is reopening its saved rows.
+	await page.route('**/queryStreamWorker.js*', route => route.abort('aborted'), { times: 1 });
+	await page.reload({ waitUntil: 'load' });
+	await waitForRoute(page, 'query');
+	const alert = page.locator('#query-results [role="alert"]');
+	await expect(alert).toBeVisible();
+	await expect(alert).toContainText('Reload the page to try again.');
+	await reloadStoredQuery(page);
+	expect(executions, 'the tab reopens its saved rows without executing the query again').toEqual([]);
+	expect((await storedResults(page)).databases).toContain(saved.id);
 });
 
 // C32a: the Repositories list and the repository switcher are in ID order.

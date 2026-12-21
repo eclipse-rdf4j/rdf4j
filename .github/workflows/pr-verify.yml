@@ -340,7 +340,15 @@ jobs:
         env:
           E2E_BROWSER: ${{ matrix.browser }}
           E2E_SHARDS: 2
-        run: exec ./run.sh ${{ matrix.runtime.argument }}
+        run: |
+          # Tomcat uses only public base images. Keep pull configuration local to this job.
+          if [[ "${{ matrix.runtime.argument }}" == docker-tomcat ]]; then
+            # Test the freshly pulled Tomcat base without relying on Ubuntu mirrors during index updates.
+            export SKIP_TOMCAT_APT_UPGRADE=true
+            DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/docker.XXXXXXXX")"
+            export DOCKER_CONFIG
+          fi
+          exec ./run.sh ${{ matrix.runtime.argument }}
       - name: Upload Playwright failure diagnostics (${{ matrix.runtime.label }}, ${{ matrix.browser }})
         if: ${{ (failure() && steps.e2e.outcome == 'failure') || hashFiles('e2e/test-results/**/trace.zip') != '' }}
         uses: actions/upload-artifact@v4
