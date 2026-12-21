@@ -1702,7 +1702,7 @@ public interface NativeLmdbQuerySource {
 			return sparse != null && sparse.orderedIntegerRemainder() ? sparse.pairs() : null;
 		}
 
-		/** Null unless every dictionary-backed literal and its weight are known for this snapshot. */
+		/** Null unless the pairs and remaining histogram together cover every literal in this snapshot. */
 		@InternalUseOnly
 		default LiteralExceptions literalExceptions() {
 			return null;

@@ -31,6 +31,65 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeObjectKindSummaryTest {
 	@Test
+	void taggedReferencesDoNotEvictSparseCustomDatatypes(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		String match = query("isLiteral").replace("isLiteral(?o)", "DATATYPE(?o) = <urn:custom>");
+		String strings = match.replace("urn:custom", XSD.STRING.stringValue());
+		try (var actual = repo.getConnection();
+				var expected = generic.getConnection();
+				var pinned = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:kind");
+			var g = vf.createIRI("urn:g");
+			var custom = vf.createLiteral("01", vf.createIRI("urn:custom"));
+			var other = vf.createLiteral("01", vf.createIRI("urn:other"));
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, custom);
+				for (int i = 0; i < 2048; i++) {
+					con.add(s, p, vf.createLiteral("dictionary-backed string " + i));
+				}
+				con.add(s, p, custom, g);
+				con.add(s, p, g);
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			checkException(actual, expected, match);
+			checkException(actual, expected, strings);
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var original = one(pinned, match);
+			for (var con : connections) {
+				con.begin();
+				con.remove(s, p, custom, g);
+				con.add(s, p, other, g);
+				con.commit();
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkExceptions(actual, expected, match, 2);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			checkExceptions(actual, expected, strings.replace(" = ", " != "), 2);
+			assertThat(one(pinned, match)).isEqualTo(original);
+			pinned.commit();
+			for (var con : connections) {
+				con.remove(s, p, custom);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkException(actual, expected, match);
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
 	void sparseReferencesUseOneSnapshotEvaluationPerObject(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

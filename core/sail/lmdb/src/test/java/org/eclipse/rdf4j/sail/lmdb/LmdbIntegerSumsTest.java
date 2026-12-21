@@ -131,6 +131,41 @@ class LmdbIntegerSumsTest {
 	}
 
 	@Test
+	void denseTaggedFragmentsPreserveOnlyUntaggedExceptionsInEitherMergeOrder() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		var dense = new long[LmdbIntegerSums.WORDS];
+		var sparse = new long[LmdbIntegerSums.WORDS];
+		long a = ValueIds.createId(ValueIds.T_LITERAL, 101);
+		long b = ValueIds.createId(ValueIds.T_LITERAL, 102);
+		LmdbIntegerSums.accumulate(dense, 0, a, 2, 1);
+		for (int i = 1; i <= 12; i++) {
+			LmdbIntegerSums.accumulate(dense, 0, ValueIds.createCoreLiteralReferenceId(i, CoreDatatype.XSD.STRING),
+					i, 1);
+		}
+		LmdbIntegerSums.accumulate(sparse, 0, a, 3, 0);
+		LmdbIntegerSums.accumulate(sparse, 0, b, 1, 1);
+		LmdbIntegerSums.accumulate(sparse, 0, ValueIds.createCoreLiteralReferenceId(13, CoreDatatype.XSD.INT), 2, 1);
+		for (boolean reverse : new boolean[] { false, true }) {
+			long[] row = (reverse ? sparse : dense).clone();
+			LmdbIntegerSums.mergeRow(row, 0, LmdbIntegerSums.compact(reverse ? dense : sparse), 0);
+			long[] copy = new long[LmdbIntegerSums.WORDS];
+			LmdbIntegerSums.mergeRow(copy, 0, LmdbIntegerSums.compact(row), 0);
+			assertThat(copy).containsExactly(row);
+			var proof = LmdbIntegerSums.isolateReferences(row.clone(), format);
+			assertThat(proof.pairs()).containsExactly(a, 5, b, 1);
+			assertThat(proof.remaining().validatedInline()).isFalse();
+			assertThat(proof.remaining().count(-1L, false)).isEqualTo(80);
+			assertThat(proof.remaining().count(-1L, true)).isEqualTo(13);
+			assertThat(proof.orderedIntegerRemainder()).isFalse();
+			assertThat(LmdbIntegerSums.integerExceptions(row.clone(), format)).isNull();
+			for (int i = 3; i <= 9; i++) {
+				LmdbIntegerSums.accumulate(row, 0, ValueIds.createId(ValueIds.T_LITERAL, 100 + i), 1, 1);
+			}
+			assertThat(LmdbIntegerSums.isolateReferences(row, format)).isNull();
+		}
+	}
+
+	@Test
 	void referenceSetOverflowDiscardsPairsButNotSingletonRecovery() {
 		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
 		var row = new long[LmdbIntegerSums.WORDS];

@@ -35,6 +35,8 @@ final class LmdbIntegerSums {
 	private static final int TAGS = ORDERED + 1;
 	private static final int REFERENCES = TAGS + 2 * (1 << ValueIds.CORE_LITERAL_DATATYPE_BITS);
 	private static final int MAX_REFERENCES = 8;
+	// A list can cover every reference, just the untagged ones, or neither (negative size).
+	private static final int UNTAGGED_ONLY = 16;
 	private static final int DECIMALS = REFERENCES + 1 + 2 * MAX_REFERENCES;
 	private static final long DECIMAL_MASK = 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.DECIMAL);
 	// A signed 48-bit coefficient scaled to four places fits in a long. Even after multiplying
@@ -88,7 +90,7 @@ final class LmdbIntegerSums {
 			// cancels in any merge order. Only a separate exact population of one proves identity.
 			if (ValueIds.isLiteralReference(id)) {
 				target[start + TAGS] += weight;
-				addReference(target, start + REFERENCES, id, weight);
+				addReference(target, start + REFERENCES, id, weight, true);
 				if (presence != 0) {
 					target[start + TAGS + 1] ^= id;
 				}
@@ -106,7 +108,7 @@ final class LmdbIntegerSums {
 				&& !(type == ValueIds.T_ORD_INT && value == (int) value)) {
 			// Keep the two limits independent so dense numeric data cannot evict dictionary proofs.
 			if (type == ValueIds.T_DECIMAL || type == ValueIds.T_FLOAT || type == ValueIds.T_DOUBLE) {
-				addReference(target, start + NUMERICS, id, weight);
+				addReference(target, start + NUMERICS, id, weight, false);
 			}
 			if (type == ValueIds.T_DECIMAL && !ValueIds.isDouble(id)) {
 				long payload = ValueIds.getValue(id);
@@ -156,13 +158,14 @@ final class LmdbIntegerSums {
 	}
 
 	// Signed weights are needed even for a fragment or an update with no change to distinct keys.
-	// On overflow discard the list, never its independent total and XOR. Dense predicates pay
-	// only a sentinel check per subsequent reference.
-	private static void addReference(long[] row, int offset, long id, long weight) {
-		int size = (int) row[offset];
-		if (size < 0 || weight == 0) {
+	// Tagged dictionary IDs already contribute to the datatype histogram. On overflow keep
+	// the other IDs so a few custom datatypes can still be checked against a pinned dictionary.
+	private static void addReference(long[] row, int offset, long id, long weight, boolean dictionary) {
+		int state = (int) row[offset];
+		if (state < 0 || weight == 0 || state >= UNTAGGED_ONLY && ValueIds.encodedCoreDatatypeTag(id) != 0) {
 			return;
 		}
+		int size = state & ~UNTAGGED_ONLY;
 		int end = offset + 1 + 2 * size;
 		for (int at = offset + 1; at < end; at += 2) {
 			if (row[at] == id) {
@@ -177,12 +180,34 @@ final class LmdbIntegerSums {
 			}
 		}
 		if (size == MAX_REFERENCES) {
+			if (dictionary && state < UNTAGGED_ONLY) {
+				retainUntagged(row, offset);
+				addReference(row, offset, id, weight, true);
+				return;
+			}
 			discardReferences(row, offset);
 			return;
 		}
 		row[end] = id;
 		row[end + 1] = weight;
 		row[offset]++;
+	}
+
+	private static void retainUntagged(long[] row, int offset) {
+		int size = (int) row[offset];
+		if (size < 0 || size >= UNTAGGED_ONLY) {
+			return;
+		}
+		int next = offset + 1;
+		int end = next + 2 * size;
+		for (int i = next; i < end; i += 2) {
+			if (ValueIds.encodedCoreDatatypeTag(row[i]) == 0) {
+				row[next++] = row[i];
+				row[next++] = row[i + 1];
+			}
+		}
+		Arrays.fill(row, next, end, 0L);
+		row[offset] = UNTAGGED_ONLY + (next - offset - 1) / 2;
 	}
 
 	private static void discardReferences(long[] row, int offset) {
@@ -305,7 +330,11 @@ final class LmdbIntegerSums {
 	}
 
 	private static int exceptionWords(long sizes) {
-		return 1 + 2 * Math.max(0, (int) sizes) + 2 * Math.max(0, (int) (sizes >> 32));
+		return 1 + 2 * referenceCount((int) sizes) + 2 * Math.max(0, (int) (sizes >> 32));
+	}
+
+	private static int referenceCount(int state) {
+		return state < 0 ? 0 : state & ~UNTAGGED_ONLY;
 	}
 
 	private static void writeRow(long[] data, int index, long[] row, long mask) {
@@ -316,7 +345,7 @@ final class LmdbIntegerSums {
 		data[index++] = mask;
 		if ((mask & 1L) != 0) {
 			data[index++] = sizes(row);
-			int references = 2 * Math.max(0, (int) row[REFERENCES]);
+			int references = 2 * referenceCount((int) row[REFERENCES]);
 			System.arraycopy(row, REFERENCES + 1, data, index, references);
 			index += references;
 			int numbers = 2 * Math.max(0, (int) row[NUMERICS]);
@@ -337,12 +366,17 @@ final class LmdbIntegerSums {
 		}
 	}
 
-	private static int mergeExceptions(long[] target, int offset, long[] data, int index, int count) {
+	private static int mergeExceptions(long[] target, int offset, long[] data, int index, int count,
+			boolean dictionary) {
 		if (count < 0) {
 			discardReferences(target, offset);
+		} else if (count >= UNTAGGED_ONLY) {
+			// Either side may have lost the tagged IDs, including a delta with no untagged pairs.
+			retainUntagged(target, offset);
+			count &= ~UNTAGGED_ONLY;
 		}
 		for (int i = 0; i < count; i++) {
-			addReference(target, offset, data[index], data[index + 1]);
+			addReference(target, offset, data[index], data[index + 1], dictionary);
 			index += 2;
 		}
 		return index;
@@ -354,8 +388,8 @@ final class LmdbIntegerSums {
 		long mask = data[index++];
 		if ((mask & 1L) != 0) {
 			long sizes = data[index++];
-			index = mergeExceptions(target, start + REFERENCES, data, index, (int) sizes);
-			index = mergeExceptions(target, start + NUMERICS, data, index, (int) (sizes >> 32));
+			index = mergeExceptions(target, start + REFERENCES, data, index, (int) sizes, true);
+			index = mergeExceptions(target, start + NUMERICS, data, index, (int) (sizes >> 32), false);
 		}
 		for (long bits = mask; bits != 0; bits &= bits - 1) {
 			int dst = start + TAGS + 2 * Long.numberOfTrailingZeros(bits);
@@ -486,9 +520,16 @@ final class LmdbIntegerSums {
 			return null;
 		}
 		long[] pairs;
+		boolean partial = references > 1 && row[REFERENCES] >= UNTAGGED_ONLY;
 		if (references == 1) {
 			// Recover even if an earlier revision overflowed the bounded set.
 			pairs = new long[] { row[TAGS + 1], weight };
+		} else if (partial) {
+			int count = referenceCount((int) row[REFERENCES]);
+			if (count == 0 || count > references) {
+				return null;
+			}
+			pairs = Arrays.copyOfRange(row, REFERENCES + 1, REFERENCES + 1 + 2 * count);
 		} else if (references == row[REFERENCES]) {
 			pairs = Arrays.copyOfRange(row, REFERENCES + 1, REFERENCES + 1 + 2 * (int) references);
 		} else {
@@ -503,6 +544,12 @@ final class LmdbIntegerSums {
 				return null;
 			}
 			accumulate(row, 0, id, -count, -1);
+		}
+		if (partial && references > pairs.length / 2) {
+			// Verify complete coverage of both remaining statement and root counts. Core tags
+			// establish datatype, but a stored reference need not have a valid numeric spelling.
+			var remaining = literalHistogram(compact(row), format);
+			return remaining == null ? null : new LiteralExceptions(pairs, remaining, false);
 		}
 		if (row[TAGS] != 0 || row[TAGS + 1] != 0) {
 			return null;
