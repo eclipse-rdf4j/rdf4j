@@ -54,6 +54,46 @@ public final class KernelRuntime {
 	private KernelRuntime() {
 	}
 
+	/** Ordinal date of a validated packed civil date, before timezone conversion. */
+	@InternalUseOnly
+	public static int packedDayOfYear(long bits) {
+		int month = (int) (bits >>> 13) & 15;
+		int day = (int) (bits >>> 17) & 31;
+		// Cumulative month starts with a 30-day February, then correct for the actual year.
+		int ordinal = (367 * month - 362) / 12 + day;
+		return month <= 2 ? ordinal : ordinal - (leap((int) bits & 8191) ? 1 : 2);
+	}
+
+	private static boolean leap(int year) {
+		return (year & 3) == 0 && (year % 100 != 0 || year % 400 == 0);
+	}
+
+	/** ISO weekday, Monday = 1. The caller has established a valid packed date in years 1 through 8191. */
+	@InternalUseOnly
+	public static int packedDayOfWeek(long bits) {
+		return weekday((int) bits & 8191, packedDayOfYear(bits));
+	}
+
+	private static int weekday(int year, int ordinal) {
+		// 0001-01-01 was Monday. Each complete year advances one weekday plus any leap day.
+		int prior = year - 1;
+		return (prior + prior / 4 - prior / 100 + prior / 400 + ordinal - 1) % 7 + 1;
+	}
+
+	/** ISO week of a validated packed civil date. The Thursday of the week determines its ISO year. */
+	@InternalUseOnly
+	public static int packedIsoWeek(long bits) {
+		int year = (int) bits & 8191;
+		int ordinal = packedDayOfYear(bits);
+		int thursday = ordinal + 4 - weekday(year, ordinal);
+		if (thursday < 1) {
+			thursday += leap(year - 1) ? 366 : 365;
+		} else if (thursday > (leap(year) ? 366 : 365)) {
+			return 1;
+		}
+		return (thursday - 1) / 7 + 1;
+	}
+
 	private static final long BYTE_HIGH = 0x8080808080808080L;
 	private static final long BYTE_ONES = 0x0101010101010101L;
 

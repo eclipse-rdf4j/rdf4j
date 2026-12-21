@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.util.Literals;
+import org.eclipse.rdf4j.model.vocabulary.DTF;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
@@ -600,6 +601,18 @@ final class NativeScalarPlan {
 		}
 		if (FN.MINUTES_FROM_DATETIME.stringValue().equals(uri)) {
 			return CalendarField.MINUTES;
+		}
+		if (DTF.dayOfWeek.stringValue().equals(uri)) {
+			return CalendarField.DAY_OF_WEEK;
+		}
+		if (DTF.dayOfYear.stringValue().equals(uri)) {
+			return CalendarField.DAY_OF_YEAR;
+		}
+		if (DTF.week.stringValue().equals(uri)) {
+			return CalendarField.WEEK;
+		}
+		if (DTF.quarter.stringValue().equals(uri)) {
+			return CalendarField.QUARTER;
 		}
 		return FN.SECONDS_FROM_DATETIME.stringValue().equals(uri) ? CalendarField.SECONDS : null;
 	}

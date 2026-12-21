@@ -16,8 +16,6 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedCalendar.NO
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedCalendar.timezoneBits;
 
 import java.math.BigDecimal;
-import java.time.LocalDate;
-import java.time.temporal.IsoFields;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Predicate;
@@ -186,6 +184,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedShortCast
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Dates;
 
@@ -547,13 +546,11 @@ final class LmdbNativeFunctionLibrary {
 			case QUARTER:
 				return integerResult((((bits >>> 13) & 0x0F) + 2) / 3);
 			case DAY_OF_WEEK:
+				return integerResult(KernelRuntime.packedDayOfWeek(bits));
 			case DAY_OF_YEAR:
+				return integerResult(KernelRuntime.packedDayOfYear(bits));
 			case WEEK:
-				LocalDate date = LocalDate.of((int) (bits & 0x1FFF), (int) ((bits >>> 13) & 15),
-						(int) ((bits >>> 17) & 31));
-				return integerResult(field == DateField.DAY_OF_WEEK ? date.getDayOfWeek().getValue()
-						: field == DateField.DAY_OF_YEAR ? date.getDayOfYear()
-								: date.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR));
+				return integerResult(KernelRuntime.packedIsoWeek(bits));
 			case YEAR:
 				return integerResult(bits & 0x1FFF);
 			case MONTH:

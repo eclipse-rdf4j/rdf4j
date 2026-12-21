@@ -139,21 +139,42 @@ final class KernelScalar {
 		DAY(17, 31),
 		HOURS(22, 31),
 		MINUTES(27, 63),
-		SECONDS(33, 63);
+		SECONDS(33, 63),
+		QUARTER(4),
+		DAY_OF_WEEK(7),
+		DAY_OF_YEAR(366),
+		WEEK(53);
 
-		final int shift;
-		final int mask;
+		private final int shift;
+		private final int mask;
+		private final int maximum;
+
+		CalendarField(int maximum) {
+			this.shift = -1;
+			this.mask = 0;
+			this.maximum = maximum;
+		}
 
 		CalendarField(int payloadShift, int mask) {
 			this.shift = payloadShift + 7;
 			this.mask = mask;
+			this.maximum = mask;
 		}
 
 		int maximumKey() {
-			return this == SECONDS ? mask * 1000 + 999 : mask;
+			return this == SECONDS ? mask * 1000 + 999 : maximum;
 		}
 
 		long extract(long id) {
+			if (shift < 0) {
+				return switch (this) {
+				case DAY_OF_YEAR -> KernelRuntime.packedDayOfYear(id >>> 7);
+				case DAY_OF_WEEK -> KernelRuntime.packedDayOfWeek(id >>> 7);
+				case WEEK -> KernelRuntime.packedIsoWeek(id >>> 7);
+				case QUARTER -> (((id >>> 20) & 15) + 2) / 3;
+				default -> throw new AssertionError(this);
+				};
+			}
 			long field = (id >>> shift) & mask;
 			if (this != SECONDS) {
 				return field;
@@ -164,6 +185,15 @@ final class KernelScalar {
 		}
 
 		String expression() {
+			if (shift < 0) {
+				return switch (this) {
+				case DAY_OF_YEAR -> "KernelRuntime.packedDayOfYear(a0 >>> 7)";
+				case DAY_OF_WEEK -> "KernelRuntime.packedDayOfWeek(a0 >>> 7)";
+				case WEEK -> "KernelRuntime.packedIsoWeek(a0 >>> 7)";
+				case QUARTER -> "((((a0 >>> 20) & 15L) + 2L) / 3L)";
+				default -> throw new AssertionError(this);
+				};
+			}
 			String field = "((a0 >>> " + shift + ") & " + mask + "L)";
 			if (this != SECONDS) {
 				return field;

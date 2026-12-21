@@ -20,6 +20,7 @@ import java.util.List;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.DTF;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -86,6 +87,10 @@ class LmdbNativePackedFilterTest {
 					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:price> ?o FILTER (ROUND(?o) = 0) } GROUP BY ?s",
 					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:price> ?o FILTER (ABS(?o) <= 0.123) } GROUP BY ?s",
 					"SELECT (COUNT(*) AS ?n) (SUM(?o) AS ?v) WHERE { ?s <urn:price> ?o FILTER (?o >= 0.123) }",
+					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (<" + DTF.week
+							+ ">(?o) IN (1,53)) } GROUP BY ?s",
+					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (<" + DTF.dayOfYear
+							+ ">(?o) >= 365) } GROUP BY ?s",
 					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (MONTH(?o) IN (1,2,3)) }",
 					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (YEAR(?o) IN (1956,2020,2021)) }",
 					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (YEAR(?o) IN (2019,2021)) } GROUP BY ?s",
@@ -192,7 +197,10 @@ class LmdbNativePackedFilterTest {
 				con.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			for (String filter : List.of("YEAR(?o) = 2020", "MONTH(?o) IN (1, 2, 3, 2)", "DAY(?o) >= 15",
+			for (String filter : List.of("<" + DTF.week + ">(?o) IN (1, 53)", "60 = <" + DTF.dayOfYear + ">(?o)",
+					"<" + DTF.dayOfWeek + ">(?o) >= 5.5", "<" + DTF.quarter + ">(?o) NOT IN (2,4)",
+					"<" + DTF.dayOfYear + ">(?o) IN (1,60,65,75,365,366)", "YEAR(?o) = 2020",
+					"MONTH(?o) IN (1, 2, 3, 2)", "DAY(?o) >= 15",
 					"3.5 > HOURS(?o)", "MINUTES(?o) <= 30", "SECONDS(?o) != 15.250",
 					"MINUTES(?o) IN (59, 64, -34, 30.001)", "MONTH(?o) NOT IN (3, 12, 1.1)",
 					"YEAR(?o) NOT IN (1950,1951,2014,2015,2039)",
@@ -231,7 +239,8 @@ class LmdbNativePackedFilterTest {
 					}
 				}
 			}
-			for (String filter : List.of("YEAR(?o) = 2020E0", "MONTH(?o) NOT IN (2, \"invalid\")",
+			for (String filter : List.of("<" + DTF.dayOfWeek + ">(?o) = 2E0",
+					"<" + DTF.week + ">(?o) IN (1, 1 / 0)", "YEAR(?o) = 2020E0", "MONTH(?o) NOT IN (2, \"invalid\")",
 					"YEAR(?o) IN (1000,1100,1200,1300,1400,1500,1600,1700,2020)",
 					"YEAR(?o) NOT IN (2020, 2019, 2018, 2017, 2024E0)",
 					"YEAR(?o) NOT IN (2017, 2018, 2019, 2020, MONTH(?o))",
@@ -266,10 +275,11 @@ class LmdbNativePackedFilterTest {
 					AdjacencyEngagementTestAccess.foldHead(store);
 				}
 				for (String filter : List.of("YEAR(?o) = 2020", "!(HOURS(?o) = 12)",
-						"YEAR(?o) IN (2019,2020)", "SECONDS(?o) NOT IN (15.250,15.251)")) {
+						"YEAR(?o) IN (2019,2020)", "<" + DTF.week + ">(?o) = 1",
+						"SECONDS(?o) NOT IN (15.250,15.251)")) {
 					String text = "SELECT ?o WHERE { ?s <urn:when> ?o FILTER (" + filter + ") }";
 					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
-					boolean eligible = step > 0 && (step != 1 || filter.startsWith("YEAR"));
+					boolean eligible = step > 0 && (step != 1 || filter.startsWith("YEAR") || filter.startsWith("<"));
 					// A semantic list without a valid proof has no IR fusion opportunity.
 					if (eligible || !filter.contains(" IN ")) {
 						query.setForcedLmdbExecutionStrategy("irKernel");

@@ -30,6 +30,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.time.LocalDate;
+import java.time.temporal.IsoFields;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -941,6 +943,52 @@ class LmdbNativeKernelIrEmitterTest {
 				} finally {
 					execution.close();
 				}
+			}
+		}
+	}
+
+	@Test
+	void derivedFieldsMatchEverySupportedCivilDate() {
+		for (var date = LocalDate.of(1, 1, 1); date.getYear() <= 8191; date = date.plusDays(1)) {
+			long bits = date.getYear() | (long) date.getMonthValue() << 13 | (long) date.getDayOfMonth() << 17
+					| 1023L << 39 | 64L << 49;
+			long id = ValueIds.createId(ValueIds.T_DATETIME, bits);
+			if (KernelScalar.CalendarField.QUARTER.extract(id) != date.get(IsoFields.QUARTER_OF_YEAR)
+					|| KernelScalar.CalendarField.DAY_OF_YEAR.extract(id) != date.getDayOfYear()
+					|| KernelScalar.CalendarField.DAY_OF_WEEK.extract(id) != date.getDayOfWeek().getValue()
+					|| KernelScalar.CalendarField.WEEK.extract(id) != date.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR)) {
+				throw new AssertionError("Derived calendar mismatch on " + date);
+			}
+		}
+	}
+
+	@Test
+	void derivedFieldKernelsRebindWithoutScalarHooks() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		long bits = 2021L | 1L << 13 | 1L << 17 | 1023L << 39 | 64L << 49;
+		long id = ValueIds.createId(ValueIds.T_DATETIMESTAMP, bits);
+		for (var field : List.of(KernelScalar.CalendarField.WEEK, KernelScalar.CalendarField.DAY_OF_YEAR,
+				KernelScalar.CalendarField.DAY_OF_WEEK, KernelScalar.CalendarField.QUARTER)) {
+			var instruction = new KernelScalar.PackedField(field, CompareOp.EQ, false, 0, -1);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+			var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains(field.expression()));
+			assertFalse(source.contains("hooks.testScalar("));
+			var execution = KernelCompilationTestSupport.compile(ir);
+			try {
+				long answer = field.extract(id);
+				for (long cut : new long[] { answer, answer + 1, answer }) {
+					execution.bind(context().constants(cut).domains(new long[] { id }).hooks(null).build());
+					var output = new long[1];
+					assertEquals(cut == answer ? 1 : 0, execution.fill(output, 1));
+					if (cut == answer) {
+						assertEquals(id, output[0]);
+					}
+					assertEquals(0, execution.fill(output, 1));
+				}
+			} finally {
+				execution.close();
 			}
 		}
 	}
