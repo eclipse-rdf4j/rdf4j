@@ -343,6 +343,74 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
+	void sharesCompleteTrigramCountsAcrossAggregateStrategies(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:gram");
+			for (var connection : List.of(actual, generic)) {
+				connection.begin();
+				for (int i = 0; i < 4096; i++) {
+					var s = vf.createIRI("urn:s" + i);
+					var o = vf.createLiteral((i % 2 == 0 ? "comcom" : "c🐾m") + i, "en");
+					connection.add(s, p, o);
+					if (i % 3 == 0) {
+						connection.add(s, p, o, p);
+					}
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String template = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:gram> ?o FILTER(%s) }";
+			var expressions = List.of("CONTAINS(?o,'com')", "REGEX(?o,'c.m')", "CONTAINS(?o,'xyz')",
+					"CONTAINS(?o,'c🐾m')");
+			var routes = List.of("irAggregateParallel", "irAggregateParallelInterpreted", "irAggregate",
+					"irAggregateInterpreted");
+			// None of these partial populations can supply the following full count.
+			String full = template.formatted(expressions.getFirst());
+			for (String partial : List.of(full.replace("?s <urn:gram>", "<urn:s0> <urn:gram>"),
+					full.replace("?s <urn:gram> ?o", "GRAPH <urn:gram> { ?s <urn:gram> ?o }"),
+					full.replace("COUNT(*)", "COUNT(DISTINCT ?o)"))) {
+				assertThat(languageCount(actual, partial)).isEqualTo(languageCount(generic, partial));
+			}
+			for (int i = 0; i < routes.size(); i++) {
+				String route = routes.get(i);
+				String text = template.formatted(expressions.get(i));
+				long expected = languageCount(generic, text);
+				var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+				query.setForcedLmdbExecutionStrategy(route);
+				try (var rows = query.evaluate()) {
+					assertThat(rows.next().getValue("n").stringValue()).isEqualTo(Long.toString(expected));
+					assertThat(rows.hasNext()).isFalse();
+				}
+				String repeat = i == 0 ? template.formatted("REGEX(?o,'com')") : text;
+				assertThat(actual.prepareTupleQuery(repeat).explain(Explanation.Level.Telemetry).toString())
+						.as(route)
+						.contains("predicateTrigramCountsActual=1")
+						.doesNotContain("lexicalScanPagesActual=", "structuralCountCopiedRowsActual=");
+				assertThat(languageCount(actual, repeat)).isEqualTo(expected);
+				assertThat(query.explain(Explanation.Level.Telemetry).toString())
+						.contains("nativeExecutionPath=" + route + ",");
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
 	private static long languageCount(SailRepositoryConnection connection, String query) {
 		try (var rows = connection.prepareTupleQuery(query).evaluate()) {
 			long n = Long.parseLong(rows.next().getValue("n").stringValue());

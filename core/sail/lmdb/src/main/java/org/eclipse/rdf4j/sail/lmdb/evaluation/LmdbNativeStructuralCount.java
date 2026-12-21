@@ -351,15 +351,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					&& !leaf.complement() && leaf.graph() == null && LmdbAdjacencyAggregatePlan.enabled()) {
 				var operation = leaf.filter().pageOperation();
 				long key = operation == null ? 0 : operation.trigramKey();
-				if (key != 0) {
-					row.cancellation.check();
-					try (var probe = row.source.newProbe(row.cursorCancellation());
-							var view = probe.adjacency(leaf.predicate(), false)) {
-						if (view != null) {
-							view.publishTrigramCount(key, result.longValueExact());
-						}
-					}
-				}
+				LmdbNativeLexicalPageBounds.publishTrigram(row, leaf.predicate(), key, result);
 			}
 		}
 		return result;

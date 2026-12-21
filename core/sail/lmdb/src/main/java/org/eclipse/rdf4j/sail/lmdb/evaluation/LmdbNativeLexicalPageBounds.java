@@ -16,6 +16,7 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -257,7 +258,7 @@ final class LmdbNativeLexicalPageBounds {
 		}
 	}
 
-	static BigInteger count(FilterPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+	static PatternPlan countPattern(FilterPlan input, AggregateSpec[] aggregates, RowState row) {
 		if (aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT || aggregates[0].distinct
 				|| !(input.arg instanceof PatternPlan pattern) || !LmdbNativeValueRunExtrema.unrestricted(pattern)
 				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
@@ -266,6 +267,41 @@ final class LmdbNativeLexicalPageBounds {
 		var count = aggregates[0];
 		if (!count.isWildcardCount()
 				&& (count.slot < 0 || count.slot != pattern.o.slot && count.slot != pattern.s.slot)) {
+			return null;
+		}
+		return row.pageProgram == null ? pattern : null;
+	}
+
+	static void learnCount(RowState row, FilterPlan input, PatternPlan pattern, String name, List<BindingSet> results)
+			throws IOException {
+		if (input.filterMask != (1L << pattern.o.slot) || results.size() != 1) {
+			return;
+		}
+		var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(input.filter),
+				pattern.o.slot);
+		var operation = filter == null ? null : filter.pageOperation();
+		long key = operation == null ? 0 : operation.trigramKey();
+		if (key != 0 && results.getFirst().getValue(name) instanceof Literal count) {
+			publishTrigram(row, pattern.p.constant, key, count.integerValue());
+		}
+	}
+
+	static void publishTrigram(RowState row, long predicate, long key, BigInteger matches) throws IOException {
+		if (key == 0 || matches.signum() < 0 || matches.bitLength() > 63) {
+			return;
+		}
+		row.cancellation.check();
+		try (var probe = row.source.newProbe(row.cursorCancellation());
+				var view = probe.adjacency(predicate, false)) {
+			if (view != null) {
+				view.publishTrigramCount(key, matches.longValueExact());
+			}
+		}
+	}
+
+	static BigInteger count(FilterPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+		var pattern = countPattern(input, aggregates, row);
+		if (pattern == null) {
 			return null;
 		}
 		boolean bySubject = pattern.s.hasSlot() && input.filterMask == (1L << pattern.s.slot);
@@ -281,9 +317,6 @@ final class LmdbNativeLexicalPageBounds {
 			compound = null;
 		}
 		var languages = predicate == null && !bySubject ? LmdbNativePagePredicate.languages(input.filter, slot) : null;
-		if (row.pageProgram != null) {
-			return null;
-		}
 		var filter = !bySubject && compound == null && languages == null
 				? LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(input.filter), slot)
 				: null;

@@ -2331,6 +2331,11 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				}
 				return List.of();
 			}
+			// Check scope before a strategy can bind slots. Only a completed global count
+			// over the entire predicate can teach a later query its matching weight.
+			FilterPlan input = groupSlots.length == 0 && havingCondition == null && rankedOutput == null
+					&& originalArg instanceof FilterPlan filter ? filter : null;
+			var pattern = input == null ? null : LmdbNativeLexicalPageBounds.countPattern(input, aggregates, row);
 			LmdbNativeDispatchLoop.Selection<List<BindingSet>> selection = loop.dispatch(null);
 			cancellation.check();
 			if (selection == null) {
@@ -2338,6 +2343,10 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			}
 			if (LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION.equals(selection.id())) {
 				recordParallelStrategy(metrics);
+			}
+			if (pattern != null && !LmdbNativeStructuralCount.SERIAL.equals(selection.id())
+					&& !LmdbNativeStructuralCount.PARALLEL.equals(selection.id())) {
+				LmdbNativeLexicalPageBounds.learnCount(row, input, pattern, aggregates[0].name, selection.value());
 			}
 			return selection.value();
 		} catch (IOException e) {
