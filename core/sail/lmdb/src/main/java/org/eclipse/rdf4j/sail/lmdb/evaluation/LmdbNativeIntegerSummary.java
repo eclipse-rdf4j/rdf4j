@@ -133,9 +133,55 @@ final class LmdbNativeIntegerSummary {
 
 	/** Expand only the visible RDF terms. A numeric match may span several integer subtypes and lexical forms. */
 	static SlotPlan specializeRows(SlotPlan input, RowState row) throws IOException {
-		if (!(input instanceof FilterPlan filter) || !(filter.arg instanceof PatternPlan pattern)
-				|| pattern.statementOrder != null || !LmdbNativeValueRunExtrema.unrestricted(pattern)
-				|| filter.filterMask != (1L << pattern.o.slot) || !LmdbAdjacencyAggregatePlan.enabled()
+		if (input instanceof MultiJoinPlan join && join.filters.length == 1) {
+			return specializeJoin(join, row);
+		}
+		return input instanceof FilterPlan filter && filter.arg instanceof PatternPlan pattern
+				? specializePattern(input, row, pattern, filter.filter, filter.filterMask)
+				: input;
+	}
+
+	private static SlotPlan specializeJoin(MultiJoinPlan join, RowState row) throws IOException {
+		var condition = join.filters[0];
+		if (Long.bitCount(condition.mask) != 1 || row.encounterOrderRequired) {
+			return join;
+		}
+		int producer = -1;
+		for (int i = 0; i < join.children.length; i++) {
+			if (!(join.children[i] instanceof PatternPlan pattern) || pattern.statementOrder != null) {
+				return join;
+			}
+			if (pattern.o.hasSlot() && condition.mask == (1L << pattern.o.slot)
+					&& LmdbNativeValueRunExtrema.unrestricted(pattern)) {
+				producer = i;
+			}
+		}
+		if (producer < 0) {
+			return join;
+		}
+		return specializePattern(join, row, (PatternPlan) join.children[producer], condition.filter, condition.mask);
+	}
+
+	private static SlotPlan priceJoin(MultiJoinPlan join, RowState row, MultiValuePatternPlan probes) {
+		int producer = Arrays.asList(join.children).indexOf(probes.fallback);
+		// The snapshot weights describe the first input only. Keep every sibling and
+		// price its conditional fan-out against that prefix, including duplicate quads.
+		var children = join.children.clone();
+		System.arraycopy(children, 0, children, 1, producer);
+		children[0] = probes;
+		var candidate = new MultiJoinPlan(children, new MaskedFilter[0]);
+		double original = LmdbNativeWork.expectedWork(join, row, 0L);
+		double revised = LmdbNativeWork.expectedWork(candidate, row, 0L);
+		if (!Double.isFinite(original) || !(revised < original)) {
+			return join;
+		}
+		return candidate;
+	}
+
+	private static SlotPlan specializePattern(SlotPlan input, RowState row, PatternPlan pattern,
+			NativeBooleanFilter filter, long mask) throws IOException {
+		if (pattern.statementOrder != null || !LmdbNativeValueRunExtrema.unrestricted(pattern)
+				|| mask != (1L << pattern.o.slot) || !LmdbAdjacencyAggregatePlan.enabled()
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return input;
 		}
@@ -144,7 +190,7 @@ final class LmdbNativeIntegerSummary {
 				return input;
 			}
 			row.cancellation.check();
-			var ranges = intervals(pattern, filter.filter);
+			var ranges = intervals(pattern, filter);
 			if (ranges == null) {
 				return input;
 			}
@@ -158,7 +204,13 @@ final class LmdbNativeIntegerSummary {
 					return input;
 				}
 				long[] keys = new long[MAX_PROBES];
-				int count = collectKeys(row, view, ranges, keys);
+				long incumbent = -1;
+				if (exceptions.length == 0 && input instanceof MultiJoinPlan join
+						&& join.children[0] instanceof PatternPlan first && first != pattern && first.plainPredicate()
+						&& first.s.hasSlot() && first.o.hasSlot()) {
+					incumbent = first.population.predicateRows();
+				}
+				int count = collectKeys(row, view, ranges, keys, incumbent);
 				if (count < 0) {
 					return input;
 				}
@@ -170,7 +222,7 @@ final class LmdbNativeIntegerSummary {
 							if (!row.bind(pattern.o.slot, exceptions[i])) {
 								return input;
 							}
-							if (filter.filter.accept(row)) {
+							if (filter.accept(row)) {
 								if (count == keys.length) {
 									return input;
 								}
@@ -186,8 +238,10 @@ final class LmdbNativeIntegerSummary {
 		}
 	}
 
-	private static int collectKeys(RowState row, NativeAdjacency view, List<LmdbKeyRange> ranges, long[] keys) {
+	private static int collectKeys(RowState row, NativeAdjacency view, List<LmdbKeyRange> ranges, long[] keys,
+			long incumbent) {
 		int count = 0;
+		long rows = 0;
 		for (var range : ranges) {
 			row.cancellation.check();
 			// Require bounded rank admission before asking for the merged key domain.
@@ -197,6 +251,15 @@ final class LmdbNativeIntegerSummary {
 			}
 			if (part.roots() == 0) {
 				continue;
+			}
+			// A narrow key interval can still be the largest input by far. Only propose
+			// moving a later pattern ahead of a known driver if it shrinks the prefix.
+			if (incumbent >= 0) {
+				rows = Math.addExact(rows, part.quads());
+				if (rows >= incumbent) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerJoinDriverRejectedActual", 1);
+					return -1;
+				}
 			}
 			long start = 0;
 			if (range.lowKey() != null) {
@@ -237,10 +300,19 @@ final class LmdbNativeIntegerSummary {
 					pattern.c, pattern.contexts, false, null, index, null, degree, pattern.accessProfile,
 					new PatternPlan.Population(pattern.population.predicateRows(), -1, degree));
 		}
+		var probes = new MultiValuePatternPlan(row.source, pattern.o.slot, Arrays.copyOf(keys, count),
+				alternatives, pattern);
+		SlotPlan result = probes;
+		if (input instanceof MultiJoinPlan join) {
+			result = priceJoin(join, row, probes);
+			if (result == join) {
+				return input;
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerJoinProbeRowsActual", rows);
+		}
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerProbeKeysActual", count);
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerProbeRowsActual", rows);
-		return new MultiValuePatternPlan(row.source, pattern.o.slot, Arrays.copyOf(keys, count), alternatives,
-				pattern);
+		return result;
 	}
 
 	private static List<LmdbKeyRange> intervals(PatternPlan pattern, NativeBooleanFilter filter) {

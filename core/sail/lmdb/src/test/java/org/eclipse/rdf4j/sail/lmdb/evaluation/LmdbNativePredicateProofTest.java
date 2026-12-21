@@ -138,6 +138,86 @@ class LmdbNativePredicateProofTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void pricesMandatoryJoinWithGenerationEnabled(@TempDir File dir) {
+		checkIntervalJoin(dir);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
+	void pricesMandatoryJoinFromIntervalWeights(@TempDir File dir) {
+		checkIntervalJoin(dir);
+	}
+
+	private static void checkIntervalJoin(File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var score = vf.createIRI("urn:score");
+			var tag = vf.createIRI("urn:tag");
+			var g = vf.createIRI("urn:g");
+			var one = vf.createIRI("urn:s:1");
+			for (var con : new SailRepositoryConnection[] { actual, expected }) {
+				con.begin();
+				for (int i = 0; i < 4096; i++) {
+					var s = vf.createIRI("urn:s:" + i);
+					con.add(s, score, vf.createLiteral(i < 4 ? i : 0));
+					if (i < 1024) {
+						con.add(s, tag, vf.createLiteral("t" + i));
+					}
+				}
+				con.add(one, score, vf.createLiteral(1), g);
+				con.add(one, tag, vf.createLiteral("other"));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String query = "SELECT ?s ?o ?t WHERE { ?s <urn:tag> ?t . ?s <urn:score> ?o FILTER (?o IN (1, 1.0, 2)) }";
+			var prepared = actual.prepareTupleQuery(query);
+			check(prepared, expected, query, 5, "integerJoinProbeRowsActual=3");
+			assertThat(prepared.explain(Explanation.Level.Telemetry).toString())
+					.contains("integerProbeKeysActual=2", "arity=2, access=per-value-index");
+			String three = query.replace("SELECT ?s", "SELECT ?t2 ?s").replace("FILTER", ". ?s <urn:tag> ?t2 . FILTER");
+			check(actual.prepareTupleQuery(three), expected, three, 9, "integerJoinProbeRowsActual=3");
+			String hot = query.replace("1, 1.0, 2", "0, 0.0");
+			check(actual.prepareTupleQuery(hot), expected, hot, 1021, null);
+			assertThat(actual.prepareTupleQuery(hot).explain(Explanation.Level.Telemetry).toString())
+					.contains("integerJoinDriverRejectedActual=1")
+					.doesNotContain("integerJoinProbeRowsActual=", "integerProbeKeysActual=");
+			String distinct = query.replace("SELECT", "SELECT DISTINCT");
+			check(actual.prepareTupleQuery(distinct), expected, distinct, 3, "integerJoinProbeRowsActual=3");
+			String ordered = query + " ORDER BY ?t LIMIT 1";
+			assertThat(actual.prepareTupleQuery(ordered).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("integerJoinProbeRowsActual=");
+			String absent = query.replace("1, 1.0, 2", "40, 41");
+			check(actual.prepareTupleQuery(absent), expected, absent, 0, "predicateInputsRejectedActual=1");
+			try (var pinned = repo.getConnection()) {
+				pinned.begin(IsolationLevels.SNAPSHOT);
+				var old = pinned.prepareTupleQuery(query);
+				var before = rows(old);
+				for (var con : new SailRepositoryConnection[] { actual, expected }) {
+					con.add(one, score, vf.createLiteral("01", XSD.INT));
+				}
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				check(prepared, expected, query, 7, "integerJoinProbeRowsActual=4");
+				AdjacencyEngagementTestAccess.foldHead(store);
+				check(prepared, expected, query, 7, "integerJoinProbeRowsActual=4");
+				assertThat(rows(old)).containsExactlyInAnyOrderElementsOf(before);
+				pinned.rollback();
+			}
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
 	void filtersAreSpecializedPerInvocationBeforeOpeningScansAndJoins(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
