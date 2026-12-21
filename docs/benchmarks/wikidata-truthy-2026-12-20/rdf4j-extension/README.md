@@ -124,3 +124,51 @@ continuation rows can count more than once. This measures work completed
 during the build. Check `installedEligible`, `refusals` and `discarded`
 in the final log to confirm publication and coverage. The older `keys`
 counter includes visits to other kinds of terms as well.
+
+### Full Truthy run, 21 December 2026
+
+The [label sample](sample.md) improved, but the full-store extension
+**did not finish**. After the upstream suite, the first request for
+[01-helmet-select](queries/01-helmet-select.rq) hit the 300 s deadline.
+The client received 965,478 bytes before timeout. The server reported
+`QueryInterruptedException`. Dispatch chose `irKernelInterpreted` while
+compilation was pending. This records the selected strategy but does
+not establish the cause of the timeout or how many IDs it pruned.
+The partial body has no validated answer. No repeat, queries 02–18 or
+post-run telemetry requests ran. There is no extension score.
+
+The upstream 105 queries completed separately. All 420 responses matched
+the [previous run](../semantic-rerun.md) in row count and SHA-256.
+The [measurements](upstream-90.tsv) include the first request and three
+immediate repeats per query. Each query has one digest across all four.
+
+| Upstream only | Total (s) | Mean (ms) | Geometric mean (ms) | Median (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| First request | 38.316 | 364.912 | 37.200 | 52.802 |
+| Median of repeats | 18.800 | 179.050 | 17.560 | 8.281 |
+| Previous RDF4J medians | 18.446 | 175.676 | 17.162 | 7.338 |
+| Published Fluree 5.0.1 | 444.024 | 4,228.800 | 148.128 | 373.857 |
+
+49 of 105 medians improved over the previous run and 73 were lower than
+[Fluree's published times](https://github.com/fluree/benchmark-db/blob/19fba6b57086ff7d1e33a320b0b29cd5eae78605/benchmarks/sparqloscope/reports/wikidata-truthy/REPORT.md).
+The 1.92% increase in summed RDF4J medians comes from one run with both
+code and budget changes. Hardware, datasets and protocols differ for
+Fluree. First use follows index construction without flushing OS caches.
+
+Use the [previous reproduction procedure](../semantic-rerun.md) on the
+same 7,919,157,949-statement SPOC/POSC dataset and M3 Max with 128 GiB,
+macOS 26.7.2, Temurin 25.0.1+8, eight active processors and 16 GiB heap.
+Use revision `63417e3b028c9732035fa362b8cf7d12bd6a164f`, set
+`directAdjacencyMaxBytes` to 96636764160 and use
+`-XX:MaxDirectMemorySize=94g`. Keep the default trigram alphabet.
+The Boot JAR SHA-256 was
+`69735add5677ec09d5a01feaa2f3bf881b680cf989cb97f2536cd31e5e9670ca`.
+All 3,481 LMDB classes matched. A focused test build ran separately
+during lexical construction and finished before query measurement.
+
+Structural publication took 11 min 47 s from build start. The ten-row
+native probe succeeded then. Lexical completion took 34 min 6 s from
+the same start, with 6,706,960 of 6,706,960 eligible pages installed
+and zero refusals. This revision predates the literal row counter.
+Run the original suite after lexical completion, then the extension
+against the same process.
