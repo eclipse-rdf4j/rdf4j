@@ -1598,6 +1598,63 @@ class LmdbBulkLoaderContractTest {
 	}
 
 	@Test
+	void parallelStagingBoundsRetainedBuffersAcrossPartitions() throws Exception {
+		Path log = temporaryDirectory.resolve("staging.log");
+		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+		Process child = new ProcessBuilder(java, "-ea", "-Xmx96m", "-cp", System.getProperty("java.class.path"),
+				StagingHeapProbe.class.getName(), temporaryDirectory.resolve("staging").toString())
+						.redirectErrorStream(true)
+						.redirectOutput(log.toFile())
+						.start();
+		try {
+			assertThat(child.waitFor(60, TimeUnit.SECONDS)).as("staging finished").isTrue();
+			assertThat(child.exitValue()).as("staging output: %s", Files.readString(log)).isZero();
+		} finally {
+			child.destroyForcibly();
+			assertThat(child.waitFor(10, TimeUnit.SECONDS)).as("staging child terminated").isTrue();
+		}
+	}
+
+	static final class StagingHeapProbe {
+		static void main(String[] args) throws Exception {
+			Path target = Path.of(args[0]);
+			long budget = ParallelStager.MINIMUM_MEMORY_BUDGET_BYTES;
+			var loader = LmdbBulkLoader.builder(target, new LmdbStoreConfig("spoc,posc"))
+					.partitionCount(256)
+					.memoryBudgetBytes(budget)
+					.maxOpenFiles(10)
+					.workers(2)
+					.build();
+			assertThat(ParallelStager.applicable(loader, List.of(RDFFormat.NTRIPLES))).isTrue();
+
+			// Retaining both 384 KiB buffers in 160 partitions requires at least 120 MiB, even if
+			// no partition is touched by both workers. Generate each input lazily in its own block.
+			String prefix = "x".repeat(384 * 1024);
+			boolean[] seen = new boolean[loader.partitionCount()];
+			List<ParallelStager.Input> inputs = new ArrayList<>();
+			for (int i = 0; i < 1024 && inputs.size() < 160; i++) {
+				String suffix = Integer.toString(i);
+				byte[] key = CanonicalTermCodec.encode(SimpleValueFactory.getInstance().createLiteral(prefix + suffix));
+				int partition = (int) CanonicalTermCodec.routeHash64(key) & (seen.length - 1);
+				if (!seen[partition]) {
+					seen[partition] = true;
+					inputs.add(new ParallelStager.Input(() -> new ByteArrayInputStream(
+							("<urn:s> <urn:p> \"" + prefix + suffix + "\" .\n").getBytes(StandardCharsets.UTF_8)),
+							RDFFormat.NTRIPLES, suffix, null));
+				}
+			}
+			assertThat(inputs).hasSize(160);
+			try (var scheduler = new BulkTaskScheduler(loader.workers(), budget, loader.maxOpenFiles());
+					var workspace = BulkLoadWorkspace.open(target, null)) {
+				var staged = ParallelStager.stage(loader, workspace, scheduler, inputs, 512 * 1024);
+				assertThat(staged.statements()).isEqualTo(inputs.size());
+				assertThat(staged.componentRecords()).isEqualTo(3L * inputs.size());
+				staged.verifyComponentFiles();
+			}
+		}
+	}
+
+	@Test
 	void parallelStagingAdmitsLongLineAfterOpeningBucketOutputs() throws Exception {
 		Path target = temporaryDirectory.resolve("long-line-after-commit");
 		long budget = ParallelStager.MINIMUM_MEMORY_BUDGET_BYTES;
