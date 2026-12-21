@@ -173,6 +173,92 @@ class LmdbNativePackedFilterTest {
 		checkPackedFilters(directory, true);
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void inlineStringsFuseAcrossRowsAndCounts(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var graph = VF.createIRI("urn:g");
+		var s = VF.createIRI("urn:s");
+		var p = VF.createIRI("urn:text");
+		var labels = List.of("", "a", "a\0", "ab", "abc", "abcdef", "b", "é", "éa", "aé", "a😀b", "\ue000", "😀");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (var label : labels) {
+					con.add(s, p, VF.createLiteral(label));
+					con.add(s, p, VF.createLiteral(label), graph);
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			// Standalone string equality is optimized into a bound scan before kernel dispatch.
+			String equality = "SELECT ?s ?o WHERE { ?s <urn:text> ?o FILTER (?o = 'a') }";
+			try (var a = actual.prepareTupleQuery(equality).evaluate();
+					var b = generic.prepareTupleQuery(equality).evaluate()) {
+				assertThat(QueryResults.asList(a)).hasSize(2)
+						.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+			}
+			for (String filter : List.of("STRSTARTS(?o, 'a')", "STRENDS(STR(?o), 'é')", "CONTAINS(?o, '😀')",
+					"CONTAINS(?o, 'bc')", "STRSTARTS(?o, 'abcdef')", "STRENDS(?o, '')", "CONTAINS(?o, 'abcdefg')",
+					"?o < '😀'", "'a' < ?o", "?o >= 'b'", "?o <= 'a'", "?o != 'a'", "?o = 'a' || CONTAINS(?o, 'b')",
+					"STRSTARTS(?o, 'a') || STRENDS(?o, 'a')")) {
+				String body = " WHERE { ?s <urn:text> ?o FILTER (" + filter + ") }";
+				for (String strategy : List.of("irKernel", "irKernelInterpreted", "batch", "nestedLoop", "count")) {
+					boolean count = strategy.equals("count");
+					String text = (count ? "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)" : "SELECT ?s ?o")
+							+ body;
+					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+					if (!count) {
+						query.setForcedLmdbExecutionStrategy(strategy);
+					}
+					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+						assertThat(QueryResults.asList(a)).as("%s %s", strategy, filter)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					String plan = query.explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan).as("%s %s", strategy, filter)
+							.contains(count ? "packedFusedRootsActual=" + labels.size() : "packedFusedValuesActual=");
+					if (strategy.startsWith("irKernel")) {
+						assertThat(plan).contains("packedDirectComparisonsActual=", "nativeExecutionPath=" + strategy)
+								.doesNotContain("nativeExecutionPath=" + strategy + "Interpreted");
+					}
+				}
+			}
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			var exception = VF.createLiteral("a longer label");
+			for (boolean insert : List.of(true, false)) {
+				for (var con : List.of(actual, generic)) {
+					if (insert) {
+						con.add(s, p, exception);
+					} else {
+						con.remove(s, p, exception);
+					}
+				}
+				AdjacencyEngagementTestAccess.foldHead(store);
+				for (String projection : List.of("?s ?o", "(COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)")) {
+					String text = "SELECT " + projection + " WHERE { ?s <urn:text> ?o FILTER (STRSTARTS(?o, 'a')) }";
+					var query = actual.prepareTupleQuery(text);
+					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+						assertThat(QueryResults.asList(a)).as(text)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					String plan = query.explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan.contains("packedFused")).as("%s inserted %s", text, insert).isEqualTo(!insert);
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
 	private void checkPackedFilters(File directory, boolean compound) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)

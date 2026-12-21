@@ -25,6 +25,8 @@ import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalOps.Kind;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentCompiler;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentIR;
@@ -108,6 +110,76 @@ final class KernelScalar {
 		}
 	}
 
+	/** A complete inline string is at most six big-endian UTF-8 bytes above the length byte and ID tag. */
+	record PackedString(Kind kind, int width, int index) implements PackedExpression {
+		@Override
+		public boolean test(long id, long[] constants) {
+			return matches(kind, width, constants[index], id);
+		}
+
+		static boolean matches(Kind kind, int width, long needle, long id) {
+			int size = (int) (id >>> 7) & 255;
+			if (width > size) {
+				return false;
+			}
+			long bytes = id >>> 15;
+			if (kind == Kind.STARTS) {
+				return bytes >>> ((size - width) * 8) == needle;
+			}
+			long mask = (1L << (8 * width)) - 1;
+			int last = kind == Kind.ENDS ? 0 : size - width;
+			for (int i = 0; i <= last; i++) {
+				if (((bytes >>> (i * 8)) & mask) == needle) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		@Override
+		public String javaExpression() {
+			if (width == 0 || width > 6) {
+				return width == 0 ? "true" : "false";
+			}
+			String size = "((int)(a0 >>> 7) & 255)";
+			if (kind == Kind.STARTS) {
+				return "(" + size + " >= " + width + " && (a0 >>> (15 + ("
+						+ size + " - " + width + ") * 8)) == c" + index + ")";
+			}
+			long mask = (1L << (8 * width)) - 1;
+			int last = kind == Kind.ENDS ? 0 : 6 - width;
+			StringBuilder expression = new StringBuilder("(");
+			for (int i = 0; i <= last; i++) {
+				if (i > 0) {
+					expression.append(" || ");
+				}
+				// Guard every position. Padding to the left is indistinguishable from a real NUL.
+				expression.append('(')
+						.append(size)
+						.append(" >= ")
+						.append(i + width)
+						.append(" && ((a0 >>> ")
+						.append(15 + 8 * i)
+						.append(") & ")
+						.append(mask)
+						.append("L) == c")
+						.append(index)
+						.append(')');
+			}
+			return expression.append(')').toString();
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append(kind).append('/').append(width).append(",c").append(index);
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			requirements.constantIndex(index);
+		}
+	}
+
 	/** The constant is rebound with each invocation. Only the proven encoding and operation affect code shape. */
 	record PackedComparison(int type, CompareOp op, int constantIndex, int upperIndex) implements PackedExpression {
 		PackedComparison(int type, CompareOp op, int constantIndex) {
@@ -136,6 +208,12 @@ final class KernelScalar {
 		}
 
 		static boolean matches(int type, CompareOp op, long id, long threshold, long upper) {
+			if (type == ValueIds.T_SHORTSTRING) {
+				long payload = ValueIds.getValue(id);
+				long key = op == CompareOp.EQ || op == CompareOp.NE ? payload
+						: KernelRuntime.packedStringOrderKey(payload);
+				return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, threshold), op);
+			}
 			if (type == ValueIds.T_ORD_INTEGER) {
 				long key = ValueIds.getValue(id);
 				if (op == CompareOp.EQ || op == CompareOp.NE) {
@@ -164,7 +242,10 @@ final class KernelScalar {
 				return (op == CompareOp.NE ? "!" : "") + "((a0 >> 7) >= " + threshold + " && (a0 >> 7) < c"
 						+ upperIndex + ")";
 			}
-			if (type == ValueIds.T_BOOLEAN || type == ValueIds.T_ORD_INTEGER) {
+			if (type == ValueIds.T_SHORTSTRING && op != CompareOp.EQ && op != CompareOp.NE) {
+				return "(KernelRuntime.packedStringOrderKey(a0 >> 7) " + operator + " " + threshold + ")";
+			}
+			if (type == ValueIds.T_BOOLEAN || type == ValueIds.T_ORD_INTEGER || type == ValueIds.T_SHORTSTRING) {
 				return "((a0 >> 7) " + operator + " " + threshold + ")";
 			}
 			if (type == ValueIds.T_FLOAT || type == ValueIds.T_DOUBLE) {

@@ -19,6 +19,7 @@ import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
@@ -82,6 +83,23 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
+	private record TextTest(NativePackedLexical text) implements PackedCondition {
+		@Override
+		public boolean matches(long id) {
+			return KernelScalar.PackedString.matches(text.kind(), text.width(), text.needle(), id);
+		}
+
+		@Override
+		public boolean calendar() {
+			return false;
+		}
+
+		@Override
+		public KernelScalar.PackedExpression lower(LongToIntFunction constants) {
+			return new KernelScalar.PackedString(text.kind(), text.width(), constants.applyAsInt(text.needle()));
+		}
+	}
+
 	record Junction(boolean and, InputProof left, InputProof right) {
 		PackedCondition bind(NativeAdjacency view, boolean allowInteger) {
 			var a = left.bind(view, allowInteger);
@@ -109,10 +127,10 @@ final class LmdbNativePredicateProof {
 	}
 
 	record InputProof(KernelTermKindProof kinds, LmdbNativePackedCalendar.ComparisonKey constant, CompareOp op,
-			LmdbNativeValueCodec.DecodedValue scalar, Junction junction) {
+			LmdbNativeValueCodec.DecodedValue scalar, Junction junction, NativePackedLexical text) {
 		private InputProof(KernelTermKindProof kinds, LmdbNativePackedCalendar.ComparisonKey constant, CompareOp op,
 				LmdbNativeValueCodec.DecodedValue scalar) {
-			this(kinds, constant, op, scalar, null);
+			this(kinds, constant, op, scalar, null, null);
 		}
 
 		PackedCondition bind(NativeAdjacency view) {
@@ -152,7 +170,7 @@ final class LmdbNativePredicateProof {
 			};
 		}
 
-		private PackedTest bindLiteral(NativeAdjacency view) {
+		private PackedCondition bindLiteral(NativeAdjacency view) {
 			if (constant != null) {
 				return compatibleBounds(view) == null ? null : new PackedTest(constant.type(), op, constant.key());
 			}
@@ -162,6 +180,23 @@ final class LmdbNativePredicateProof {
 				return null;
 			}
 			var type = ValueIds.coreDatatypeForTag(domain.tag());
+			if (text != null) {
+				return type == CoreDatatype.XSD.STRING ? new TextTest(text) : null;
+			}
+			if (type == CoreDatatype.XSD.STRING && scalar.coreDatatype() == CoreDatatype.XSD.STRING) {
+				String label = scalar.label();
+				if (!encodable(label)) {
+					return null;
+				}
+				var packed = NativePackedLexical.compile(NativeLexicalOps.Kind.CONTAINS, label);
+				if (packed.width() > 6) {
+					return null;
+				}
+				long payload = packed.needle() << 8 | packed.width();
+				return new PackedTest(ValueIds.T_SHORTSTRING, op, op == CompareOp.EQ || op == CompareOp.NE
+						? payload
+						: KernelRuntime.packedStringOrderKey(payload));
+			}
 			if (type == CoreDatatype.XSD.BOOLEAN && scalar.coreDatatype() == CoreDatatype.XSD.BOOLEAN) {
 				Boolean value = scalar.booleanValue();
 				return value == null ? null : new PackedTest(ValueIds.T_BOOLEAN, op, value ? 1L : 0L);
@@ -209,7 +244,7 @@ final class LmdbNativePredicateProof {
 		if (left == null || right == null || left.kinds != null || right.kinds != null) {
 			return null;
 		}
-		return new InputProof(null, null, null, null, new Junction(and, left, right));
+		return new InputProof(null, null, null, null, new Junction(and, left, right), null);
 	}
 
 	static InputProof singleInput(NativeBooleanFilter filter, int slot, int depth) {
@@ -243,11 +278,32 @@ final class LmdbNativePredicateProof {
 		return comparisonProof(value, op);
 	}
 
+	private static boolean encodable(String label) {
+		// Longer needles cannot match. Reject unpaired surrogates before UTF-8 encoding can replace them.
+		if (label.length() <= 6) {
+			for (int i = 0; i < label.length();) {
+				int point = label.codePointAt(i);
+				if (point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE) {
+					return false;
+				}
+				i += Character.charCount(point);
+			}
+		}
+		return true;
+	}
+
+	static InputProof textProof(NativeLexicalOps.Kind kind, String needle) {
+		return encodable(needle)
+				? new InputProof(null, null, null, null, null, NativePackedLexical.compile(kind, needle))
+				: null;
+	}
+
 	static InputProof comparisonProof(LmdbNativeValueCodec.DecodedValue value, CompareOp op) {
 		if (value == null || value.error()) {
 			return null;
 		}
-		if (value.numeric() || value.coreDatatype() == CoreDatatype.XSD.BOOLEAN) {
+		if (value.numeric() || value.coreDatatype() == CoreDatatype.XSD.BOOLEAN
+				|| value.coreDatatype() == CoreDatatype.XSD.STRING) {
 			return new InputProof(null, null, op, value);
 		}
 		var constant = LmdbNativePackedCalendar.comparisonKey(value);
@@ -310,7 +366,7 @@ final class LmdbNativePredicateProof {
 					return input;
 				}
 				Selection accepted;
-				if (proof.scalar() != null || proof.junction() != null) {
+				if (proof.scalar() != null || proof.junction() != null || proof.text() != null) {
 					var test = proof.bind(view, true);
 					return test == null ? input : fuse(input, producers, producer, filter, slot, test, row);
 				}

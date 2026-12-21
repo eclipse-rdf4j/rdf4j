@@ -679,6 +679,53 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
+	void packedStringOperationsRebindBytesWithoutTestingPadding() throws Exception {
+		var labels = List.of("", "a", "b", "\0", "\0a", "a\0", "a\0b", "abcdef", "éa", "😀");
+		long[] ids = labels.stream().mapToLong(label -> {
+			var data = NativePackedLexical.compile(NativeLexicalOps.Kind.CONTAINS, label);
+			return ValueIds.createId(ValueIds.T_SHORTSTRING, (data.needle() << 8) | data.width());
+		}).toArray();
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		String previous = null;
+		for (var kind : List.of(NativeLexicalOps.Kind.STARTS, NativeLexicalOps.Kind.ENDS,
+				NativeLexicalOps.Kind.CONTAINS)) {
+			var instruction = new KernelScalar.PackedString(kind, 1, 0);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+			var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+			assertNotEquals(previous, ir.shapeKey());
+			previous = ir.shapeKey();
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains("a0 >>>") && source.contains("c0"));
+			assertFalse(source.contains("hooks.testScalar("));
+			var execution = KernelCompilationTestSupport.compile(ir);
+			try {
+				for (String needle : List.of("\0", "a", "b")) {
+					long[] cuts = { needle.charAt(0) };
+					execution.bind(context().constants(cuts).domains(ids).hooks(null).build());
+					long[] output = new long[1];
+					for (int i = 0; i < ids.length; i++) {
+						String label = labels.get(i);
+						boolean match = switch (kind) {
+						case STARTS -> label.startsWith(needle);
+						case ENDS -> label.endsWith(needle);
+						case CONTAINS -> label.contains(needle);
+						default -> throw new AssertionError(kind);
+						};
+						assertEquals(match, instruction.test(ids[i], cuts));
+						if (match) {
+							assertEquals(1, execution.fill(output, 1));
+							assertEquals(ids[i], output[0]);
+						}
+					}
+					assertEquals(0, execution.fill(output, 1));
+				}
+			} finally {
+				execution.close();
+			}
+		}
+	}
+
+	@Test
 	void packedJunctionsKeyOperatorsAndRebindAllCuts() throws Exception {
 		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
 		var below = new KernelScalar.PackedComparison(ValueIds.T_ORD_INTEGER, CompareOp.LT, 0);

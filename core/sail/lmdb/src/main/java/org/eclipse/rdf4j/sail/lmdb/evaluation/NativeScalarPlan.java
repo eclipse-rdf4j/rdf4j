@@ -334,6 +334,32 @@ final class NativeScalarPlan {
 					comparisonProof(binary.getLeftArg(), slot, depth - 1),
 					comparisonProof(binary.getRightArg(), slot, depth - 1));
 		}
+		if (value instanceof FunctionCall call && call.getArgs().size() == 2
+				&& LmdbNativeFunctionLibrary.entry(call) != null) {
+			var arg = call.getArgs().getFirst();
+			if (arg instanceof Str str) {
+				arg = str.getArg();
+			}
+			if (!(arg instanceof Var variable) || variable.hasValue()
+					|| slotMapping.getOrDefault(variable.getName(), -1) != slot) {
+				return null;
+			}
+			String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
+			if (needle == null) {
+				return null;
+			}
+			String uri = call.getURI();
+			if (FN.STARTS_WITH.stringValue().equals(uri)) {
+				return LmdbNativePredicateProof.textProof(NativeLexicalOps.Kind.STARTS, needle);
+			}
+			if (FN.ENDS_WITH.stringValue().equals(uri)) {
+				return LmdbNativePredicateProof.textProof(NativeLexicalOps.Kind.ENDS, needle);
+			}
+			if (FN.CONTAINS.stringValue().equals(uri)) {
+				return LmdbNativePredicateProof.textProof(NativeLexicalOps.Kind.CONTAINS, needle);
+			}
+			return null;
+		}
 		var comparison = constantComparison(value, slot);
 		return comparison == null ? null
 				: LmdbNativePredicateProof.comparisonProof(
