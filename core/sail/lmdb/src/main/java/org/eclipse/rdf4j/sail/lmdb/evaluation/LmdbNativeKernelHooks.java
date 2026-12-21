@@ -460,7 +460,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				otherMatches = new long[16];
 			}
 			if (otherMatches != null) {
-				program.membership(pair, matchingRows, otherMatches);
+				program.membership(pair, matchingRows, otherMatches, filters[filter].source.filter);
 			}
 		} else if (program != null && scan != null) {
 			if (filter >= 0 && scan.trigramKey() != 0) {

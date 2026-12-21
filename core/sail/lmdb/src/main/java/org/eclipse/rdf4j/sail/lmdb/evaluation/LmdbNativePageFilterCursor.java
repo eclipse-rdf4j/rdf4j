@@ -73,8 +73,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		}
 		boolean bySubject = mask == (1L << pattern.s.slot);
 		var predicate = LmdbNativePagePredicate.compile(filter, bySubject ? pattern.s.slot : pattern.o.slot);
-		long trigram = bySubject ? 0 : LmdbNativeStructuralFilter.learnedTrigram(pattern, filter, row);
-		if (bySubject ? predicate == null || predicate.iriPrefix() == null : predicate == null && trigram == 0) {
+		var learned = bySubject ? null : LmdbNativeStructuralFilter.learnedFilter(pattern, filter, row);
+		if (bySubject ? predicate == null || predicate.iriPrefix() == null : predicate == null && learned == null) {
 			return null;
 		}
 		var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L);
@@ -100,8 +100,12 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 			if (cursor.program == null) {
 				return null;
 			}
-			if (trigram != 0) {
-				cursor.program.membership(trigram, new long[16]);
+			if (learned != null) {
+				if (learned.pair() != null) {
+					cursor.program.membership(learned.pair(), new long[16], new long[16], filter);
+				} else {
+					cursor.program.membership(learned.singleKey(), new long[16]);
+				}
 			}
 			if (row.runtimePlan != null) {
 				row.runtimePlan.adjacencyAccessAt(LmdbNativeExplain.describe(pattern, row.layout))

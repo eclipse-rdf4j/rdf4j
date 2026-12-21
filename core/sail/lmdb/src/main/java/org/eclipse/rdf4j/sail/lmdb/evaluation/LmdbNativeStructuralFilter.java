@@ -69,15 +69,32 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 	}
 
 	/** Probe eligibility only. The reader still needs an exact membership decision at every position. */
-	static long learnedTrigram(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
+	static LmdbNativeStructuralFilter learnedFilter(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
 		if (row.source == null || !pattern.p.isConstant() || !pattern.o.hasSlot()
 				|| !filter.capabilities().replaySafe()) {
-			return 0;
+			return null;
 		}
 		var single = tryCreate(LmdbNativeStructuralPlan.inspect(filter), pattern.o.slot);
-		var operation = single == null ? null : single.pageOperation();
-		long key = operation == null ? 0 : operation.trigramKey();
-		return key != 0 && row.source.estimatedTrigramRejection(pattern.p.constant, key) > 0 ? key : 0;
+		if (single == null) {
+			return null;
+		}
+		long predicate = pattern.p.constant;
+		if (single.pair != null) {
+			return row.source.estimatedTrigramRejection(predicate, single.pair.left) > 0
+					&& row.source.estimatedTrigramRejection(predicate, single.pair.right) > 0 ? single : null;
+		}
+		long key = single.singleKey();
+		return key != 0 && row.source.estimatedTrigramRejection(predicate, key) > 0 ? single : null;
+	}
+
+	static long learnedTrigram(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
+		var learned = learnedFilter(pattern, filter, row);
+		return learned == null ? 0 : learned.singleKey();
+	}
+
+	long singleKey() {
+		var operation = pageOperation();
+		return operation == null ? 0 : operation.trigramKey();
 	}
 
 	NativeLexicalOps pageOperation() {

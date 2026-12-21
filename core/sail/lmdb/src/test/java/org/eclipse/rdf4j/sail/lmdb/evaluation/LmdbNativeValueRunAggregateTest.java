@@ -212,11 +212,16 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "irKernel", "irKernelInterpreted", LmdbNativeStructuralCount.SERIAL,
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted", "batch", "irAggregate", "irAggregateInterpreted",
+			"irAggregateParallel", "irAggregateParallelInterpreted", LmdbNativeStructuralCount.SERIAL,
 			LmdbNativeStructuralCount.PARALLEL })
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
 	void combinesLearnedLexicalMasks(String strategy, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -246,7 +251,7 @@ class LmdbNativeValueRunAggregateTest {
 				seed.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
 				assertPositionCount(seed, expression.equals(left) ? 3074 : 1708);
 				boolean complete = expression.equals(right);
-				boolean count = strategy.startsWith("structuralCount");
+				boolean count = strategy.startsWith("structuralCount") || strategy.startsWith("irAggregate");
 				for (String operator : List.of(" || ", " && ")) {
 					boolean union = operator.contains("|");
 					String select = count ? "SELECT (COUNT(*) AS ?n)" : "SELECT ?s";

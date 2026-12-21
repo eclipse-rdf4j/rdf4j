@@ -62,7 +62,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private long[] other;
 	private long membershipPages;
 
-	void membership(LmdbNativeStructuralFilter.MaskPair pair, long[] result, long[] scratch) {
+	void membership(LmdbNativeStructuralFilter.MaskPair pair, long[] result, long[] scratch,
+			NativeBooleanFilter filter) {
+		scanFilter = filter;
 		this.pair = pair;
 		mask = result;
 		other = scratch;
@@ -135,6 +137,26 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
+		if (pair != null && matchingRows(pageOrdinal, page.rowCount()) != null) {
+			long weight = 0;
+			int rows = page.rowCount();
+			boolean unit = rows == page.quadCount();
+			for (int offset = 0; offset < rows; offset += Long.SIZE) {
+				row.cancellation.poll(offset >>> 6);
+				long bits = mask[offset >>> 6];
+				if (unit) {
+					weight += Long.bitCount(bits);
+				} else {
+					while (bits != 0) {
+						weight += page.rowQuadCount(offset + Long.numberOfTrailingZeros(bits));
+						bits &= bits - 1;
+					}
+				}
+			}
+			scanFilter.recordPageOutcome(true, weight);
+			scanFilter.recordPageOutcome(false, page.quadCount() - weight);
+			return weight;
+		}
 		if (scan == null) {
 			return -1;
 		}
