@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
@@ -1631,6 +1632,12 @@ public interface NativeLmdbQuerySource {
 		@InternalUseOnly
 		default BigInteger integerSum(boolean distinct) {
 			return distinct ? null : integerSum();
+		}
+
+		/** Exact decimal sum including integer contributions. Distinct requires canonical term IDs. */
+		@InternalUseOnly
+		default BigDecimal decimalSum(boolean distinct) {
+			return null;
 		}
 
 		/** Complete literal subset of a predicate. Nonliteral objects may still be present. */

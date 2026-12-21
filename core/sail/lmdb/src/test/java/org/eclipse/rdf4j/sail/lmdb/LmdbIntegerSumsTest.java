@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Arrays;
 
@@ -21,6 +22,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralDomain;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -32,6 +34,29 @@ class LmdbIntegerSumsTest {
 	void release() {
 		metadata.close();
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void decimalProductsRetainWideSignedCarriesAndZeroScaleEvidence() {
+		long n = -(1L << 47);
+		long value = Values.packCompactExact(n, 0, true);
+		long zero = Values.packCompactExact(0, 4, true);
+		assertThat(value).isNotZero();
+		assertThat(zero).isNotZero();
+		var row = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.accumulate(row, 0, value, Long.MAX_VALUE - 1, 1);
+		LmdbIntegerSums.accumulate(row, 0, zero, 1, 1);
+		var merged = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.mergeRow(merged, 0, LmdbIntegerSums.compact(row), 0);
+		var expected = BigDecimal.valueOf(n).multiply(BigDecimal.valueOf(Long.MAX_VALUE - 1));
+		assertThat(LmdbIntegerSums.decimalSum(merged, false).toPlainString()).isEqualTo(expected + ".0000");
+		assertThat(LmdbIntegerSums.decimalSum(merged, true).toPlainString()).isEqualTo(n + ".0000");
+		var delta = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.accumulate(delta, 0, zero, -1, -1);
+		LmdbIntegerSums.mergeRow(merged, 0, LmdbIntegerSums.compact(delta), 0);
+		assertThat(LmdbIntegerSums.decimalSum(merged, false).toPlainString()).isEqualTo(expected.toPlainString());
+		LmdbIntegerSums.accumulate(merged, 0, ValueIds.createId(ValueIds.T_DECIMAL, 5), 1, 1);
+		assertThat(LmdbIntegerSums.decimalSum(merged, false)).isNull();
 	}
 
 	@Test

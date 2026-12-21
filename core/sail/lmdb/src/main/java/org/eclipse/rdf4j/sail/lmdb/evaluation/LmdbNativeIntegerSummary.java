@@ -22,9 +22,12 @@ import java.util.List;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -504,10 +507,14 @@ final class LmdbNativeIntegerSummary {
 				Math.addExact(physical.quads(), quadDelta));
 	}
 
-	static List<BindingSet> reduce(SlotPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+	record Reduction(List<BindingSet> rows, boolean decimal) {
+	}
+
+	static Reduction reduce(SlotPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
 		if (aggregates.length > 0 && (aggregates[0].kind == AggKind.COUNT || input instanceof FilterPlan
 				|| input instanceof PatternPlan ranged && ranged.range != null)) {
-			return reduceRange(input, aggregates, row);
+			var result = reduceRange(input, aggregates, row);
+			return result == null ? null : new Reduction(result, false);
 		}
 		if (!(input instanceof PatternPlan pattern) || aggregates.length == 0
 				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)) {
@@ -540,7 +547,10 @@ final class LmdbNativeIntegerSummary {
 				}
 				var total = weighted ? view.integerSum(false) : null;
 				var unique = distinct ? view.integerSum(true) : null;
-				if (weighted && total == null || distinct && unique == null) {
+				boolean decimal = weighted && total == null || distinct && unique == null;
+				var exact = decimal && weighted ? view.decimalSum(false) : null;
+				var exactUnique = decimal && distinct ? view.decimalSum(true) : null;
+				if (decimal && (weighted && exact == null || distinct && exactUnique == null)) {
 					return null;
 				}
 				long quads = weighted ? view.integerSummaryCount(false) : 0;
@@ -550,14 +560,22 @@ final class LmdbNativeIntegerSummary {
 				}
 				var result = new QueryBindingSet(aggregates.length);
 				for (var aggregate : aggregates) {
+					long count = aggregate.distinct ? keys : quads;
+					if (decimal) {
+						var literal = SimpleValueFactory.getInstance()
+								.createLiteral(aggregate.distinct ? exactUnique : exact);
+						result.addBinding(aggregate.name, aggregate.kind == AggKind.SUM ? literal
+								: MathUtil.compute(literal, AggContext.integerLiteral(count), MathOp.DIVIDE));
+						continue;
+					}
 					var sum = new NativeExactIntegerSum();
 					sum.add(aggregate.distinct ? unique : total);
-					long count = aggregate.distinct ? keys : quads;
 					result.addBinding(aggregate.name,
 							aggregate.kind == AggKind.SUM ? sum.literal() : sum.average(count));
 				}
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerSummariesActual", 1);
-				return List.of(result);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+						decimal ? "decimalSummariesActual" : "integerSummariesActual", 1);
+				return new Reduction(List.of(result), decimal);
 			}
 		}
 	}

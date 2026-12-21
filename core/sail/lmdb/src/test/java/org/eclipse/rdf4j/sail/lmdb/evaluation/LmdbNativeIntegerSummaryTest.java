@@ -32,6 +32,76 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeIntegerSummaryTest {
 	@Test
+	void decimalScaleAndContributionsSurviveReplacementAndFold(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		String query = "SELECT (SUM(?o) AS ?n) (AVG(?o) AS ?a) (SUM(DISTINCT ?o) AS ?d)"
+				+ " (AVG(DISTINCT ?o) AS ?b) WHERE { ?s <urn:price> ?o }";
+		try (var actual = repo.getConnection();
+				var expected = generic.getConnection();
+				var pinned = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:price");
+			var g = vf.createIRI("urn:g");
+			var old = vf.createLiteral(new BigDecimal("1.20"));
+			var next = vf.createLiteral(new BigDecimal("-3.50"));
+			var bad = vf.createLiteral(new BigDecimal("1000000000000000000000.001"));
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, old);
+				con.add(s, p, vf.createLiteral(new BigDecimal("2.3")));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var original = one(pinned, query);
+			assertThat(original.getValue("n").stringValue()).isEqualTo("3.50");
+			for (int step = 0; step <= 7; step++) {
+				for (var con : connections) {
+					con.begin();
+					switch (step) {
+					case 1 -> {
+						con.remove(s, p, old);
+						con.add(s, p, next);
+					}
+					case 2 -> con.add(s, p, next, g);
+					case 3 -> con.add(s, p, bad);
+					case 4 -> con.remove(s, p, bad);
+					case 5 -> con.remove(s, p, next);
+					case 6 -> con.add(s, p, vf.createLiteral(-5));
+					}
+					con.commit();
+				}
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				if (step == 7) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				}
+				assertThat(one(actual, query)).as("step %d", step).isEqualTo(one(expected, query));
+				var plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+				if (step == 3) {
+					assertThat(plan).doesNotContain("decimalSummariesActual=");
+				} else {
+					assertThat(plan).as("step %d", step)
+							.contains("decimalSummariesActual=1",
+									"nativeExecutionPath=adjacencyDecimalSummary");
+				}
+			}
+			assertThat(one(pinned, query)).isEqualTo(original);
+			pinned.commit();
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
 	void replacementsAndLastExceptionSurvivePublicationAndFold(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
