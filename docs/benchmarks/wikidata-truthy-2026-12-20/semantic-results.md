@@ -172,3 +172,44 @@ warmups against the literal and unflagged dot patterns on decoded labels.
 All 576 answers matched (56/56/548 and 1,470/1,470/5,840). The first two
 expressions can share membership. Collect telemetry separately after timing.
 All eight stores refunded the entire adjacency charge at shutdown.
+
+## Reusing COUNT matches in SELECT, 21 December 2026
+
+The control `a8894507ce` already learned exact positions during structural
+counts. At `0b66d257c4` both IR row engines could consume those positions.
+The 131,072-label sample still chose subjects first and made 131,072 scalar
+filter evaluations for CONTAINS. Candidate `99b1d5009c` also prices the
+incoming direction using at most eight page samples. Execution checks every
+page independently. Missing coverage retains ordinary evaluation.
+
+| Label statements | Order | Sum of three warm SELECT medians, control → candidate | Reduction |
+| ---: | --- | --- | ---: |
+| 131,072 | AB | 86.328 → 6.231 ms | 92.78% |
+| 131,072 | BA | 82.444 → 6.198 ms | 92.48% |
+| 1,048,576 | BA | 714.210 → 7.404 ms | 98.96% |
+| 1,048,576 | AB | 714.424 → 7.925 ms | 98.89% |
+
+Use the preceding sample hashes, loading procedure, machine, JVM settings
+and rotation. The control used the 16 changed production sources from
+`a8894507ce` compiled ahead of the candidate on the same classpath. Set
+`rdf4j.lmdb.janinoCodegen.synchronous=true` and
+`rdf4j.lmdb.janinoCodegen.thresholdRows=0` on both sides. After rebuilding,
+run the three original queries once each with `structuralCount(serial)`.
+Replace `(COUNT(*) AS ?count)` with `?s` for all three queries. Force
+`irKernel`, time preparation through full drain and close, check each
+binding has a subject and verify the row counts. Discard six warmup rotations
+and take each query's median over the remaining 18. After timing, collect
+telemetry for each forced and automatic SELECT and drain each automatic
+query once more. All 576 timed executions including warmups and 24 automatic
+executions matched the expected counts. These checks cover cardinalities.
+The repository tests separately check subject multiplicities and projected
+literal identity on synthetic data.
+
+All 24 automatic plans chose `irKernel`. All 12 candidate automatic plans
+used membership. On the larger input CONTAINS moved from about one million
+scalar tests to about one thousand page masks with no scalar tests reported.
+Both arms retained the same membership charge of 28,298 or 232,724 bytes
+depending on sample size. All eight stores refunded the adjacency charge.
+These are warm, in-process SELECT measurements after learning. They exclude
+learning, HTTP serialization and physical I/O measurements. They do not
+establish performance for unseen terms or the full Truthy workload.
