@@ -1352,7 +1352,18 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 
 	private List<BindingSet> evaluateInitialized(RowState row) {
 		NativeFilterLease filterLease = new NativeFilterLease();
-		NativeGroupIteration speculative = withArg(filterLease.borrow(arg));
+		// Bind once to this evaluation's snapshot before the lease wraps the filter. Keep the
+		// original input for replay, and leave global reductions their rank and metadata proofs.
+		SlotPlan input = arg;
+		if (groupSlots.length != 0 && !LmdbNativeStrategyPreview.active() && !requiresOpaqueEncounterOrder()
+				&& SlotPlan.encounterOrderReplaySafe(arg)) {
+			try {
+				input = LmdbNativePredicateProof.specialize(arg, row, true);
+			} catch (IOException e) {
+				throw new QueryEvaluationException(e);
+			}
+		}
+		NativeGroupIteration speculative = withArg(filterLease.borrow(input));
 		LmdbNativeAttemptMetrics metrics = LmdbNativeAttemptMetrics.root(explainTarget);
 		try {
 			List<BindingSet> results = speculative.evaluateArbitrated(row, metrics, arg);

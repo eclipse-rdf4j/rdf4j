@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -38,6 +39,93 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @Isolated("Changes the Janino compiler properties")
 class LmdbNativePackedFilterTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
+	void groupedKernelsFuseCalendarAndDecimalInputs(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var graph = VF.createIRI("urn:g");
+		var date = VF.createIRI("urn:date");
+		var price = VF.createIRI("urn:price");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 1024; i++) {
+					var s = VF.createIRI("urn:s:" + i % 8);
+					var when = VF.createLiteral(LocalDate.of(2019, 1, 1).plusDays(i).toString(), CoreDatatype.XSD.DATE);
+					var amount = VF.createLiteral(BigDecimal.valueOf(i - 512, i % 5));
+					con.add(s, date, when);
+					con.add(s, price, amount);
+					if (i % 3 == 0) {
+						con.add(s, date, when, graph);
+						con.add(s, price, amount, graph);
+					}
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String query : List.of(
+					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (YEAR(?o) = 2020) } GROUP BY ?s",
+					"SELECT ?s (COUNT(*) AS ?n) (SUM(?o) AS ?v) WHERE { ?s <urn:price> ?o FILTER (?o >= 0.123) } GROUP BY ?s",
+					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (MONTH(?o) IN (1,2,3)) } GROUP BY ?s")) {
+				String metric = query.contains("urn:date") ? "calendar" : "packed";
+				for (String route : List.of("irAggregate", "irAggregateInterpreted", "irAggregateParallel",
+						"irAggregateParallelInterpreted")) {
+					var prepared = (SailTupleQuery) actual.prepareTupleQuery(query);
+					prepared.setForcedLmdbExecutionStrategy(route);
+					try (var a = prepared.evaluate(); var b = generic.prepareTupleQuery(query).evaluate()) {
+						assertThat(QueryResults.asList(a)).as("%s %s", route, query)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					var plan = prepared.explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan).as("%s %s", route, query)
+							.contains("nativeExecutionPath=" + route + ",", metric + "DirectComparisonsActual=");
+					if (route.contains("Parallel")) {
+						assertThat(plan).containsPattern("nativeIrParallelWorkersStartedActual=[2-4]\\b");
+					}
+				}
+			}
+			var extra = VF.createLiteral("2020-04-01T00:00:00.0001Z", CoreDatatype.XSD.DATETIME);
+			var subject = VF.createIRI("urn:extra");
+			String text = "SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (YEAR(?o) = 2020) } GROUP BY ?s";
+			var retained = (SailTupleQuery) actual.prepareTupleQuery(text);
+			retained.setForcedLmdbExecutionStrategy("irAggregate");
+			for (int step = 0; step <= 3; step++) {
+				for (var con : List.of(actual, generic)) {
+					if (step == 1) {
+						con.add(subject, date, extra);
+					} else if (step == 2) {
+						con.remove(subject, date, extra);
+					}
+				}
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				if (step == 3) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				}
+				try (var a = retained.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+					assertThat(QueryResults.asList(a)).as("step %d", step)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				String plan = retained.explain(Explanation.Level.Telemetry).toString();
+				assertThat(plan.contains("calendarDirectComparisonsActual=")).as("step %d", step).isEqualTo(step != 1);
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
