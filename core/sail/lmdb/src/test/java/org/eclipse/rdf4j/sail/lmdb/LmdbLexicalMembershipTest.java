@@ -14,11 +14,121 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import org.junit.jupiter.api.Test;
 
 class LmdbLexicalMembershipTest {
+
+	@Test
+	void concurrentReplacementOnlyReturnsCompleteMasksForTheRequestedKey() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var summaries = LmdbPageSummaries.create(1, account);
+				var workers = Executors.newFixedThreadPool(4)) {
+			var header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			assertThat(summaries.install(0, 1, 0, header, 0)).isTrue();
+			var futures = new ArrayList<Future<?>>();
+			for (int worker = 0; worker < 4; worker++) {
+				int offset = worker * 7;
+				futures.add(workers.submit(() -> {
+					long[] copy = new long[2];
+					for (int i = 0; i < 1024; i++) {
+						long key = offset + i % 7 + 1;
+						long[] mask = { key, ~key };
+						summaries.publishTrigramMatches(0, 0, key, mask, 128);
+						summaries.publishTrigramMatches(0, 0, key, mask, 128);
+						if (summaries.copyTrigramMatches(0, 0, key, copy, 128)) {
+							assertThat(copy).containsExactly(mask);
+						}
+					}
+				}));
+			}
+			for (var future : futures) {
+				future.get();
+			}
+			assertThat(account.chargedBytes(LEXICAL_SEARCH)).isPositive();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void cyclicMissProtectsActiveEntriesButCostSamplesDoNot() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var summaries = LmdbPageSummaries.create(1, account)) {
+			var header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			assertThat(summaries.install(0, 1, 0, header, 0)).isTrue();
+			for (int key = 1; key <= 4; key++) {
+				summaries.publishTrigramMatches(0, 0, key, new long[] { key }, 4);
+			}
+			long full = account.chargedBytes(LEXICAL_SEARCH);
+			long[] mask = new long[1];
+			for (int round = 0; round < 10; round++) {
+				summaries.publishTrigramMatches(0, 0, 5, new long[] { 5 }, 4);
+				for (int key = 1; key <= 4; key++) {
+					assertThat(summaries.copyTrigramMatches(0, 0, key, mask, 4)).isTrue();
+					assertThat(mask[0]).isEqualTo(key);
+				}
+				assertThat(summaries.trigramDecision(0, 0, 5, 0)).isZero();
+			}
+			summaries.publishTrigramMatches(0, 0, 5, new long[] { 5 }, 4);
+			assertThat(summaries.trigramRejection(0, 0, 1)).isEqualTo(0.75);
+			summaries.publishTrigramMatches(0, 0, 5, new long[] { 5 }, 4);
+			assertThat(summaries.trigramDecision(0, 0, 1, 0)).isZero();
+			assertThat(summaries.trigramDecision(0, 0, 5, 0)).isOne();
+			assertThat(summaries.trigramDecision(0, 0, 5, 1)).isEqualTo(-1);
+			assertThat(account.chargedBytes(LEXICAL_SEARCH)).isEqualTo(full + 2);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void repeatedMissReplacesOnlyAnIdleFeatureAfterReservation() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var summaries = LmdbPageSummaries.create(1, account)) {
+			var header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			for (int page : new int[] { 0, 63 }) {
+				assertThat(summaries.install(0, 64, page, header, 0)).isTrue();
+			}
+			long[] first = { 1, 0 };
+			long[] second = { 0, 1 };
+			for (int key = 1; key <= 4; key++) {
+				summaries.filterTrigram(0, 0, key, first, 2, true);
+			}
+			long full = account.chargedBytes(LEXICAL_SEARCH);
+			for (int key = 5; key <= 25; key++) {
+				summaries.filterTrigram(0, 0, key, second, 2, true);
+				summaries.filterTrigram(0, 63, key, second, 2, true);
+			}
+			assertThat(account.chargedBytes(LEXICAL_SEARCH)).isEqualTo(full);
+			long[] weights = { 2, 3 };
+			for (int key : new int[] { 2, 3, 4, 1 }) {
+				assertThat(summaries.filterTrigram(0, 0, key, weights, 2, false)).isTrue();
+			}
+			account.refuseKindForTest(LEXICAL_SEARCH);
+			summaries.filterTrigram(0, 0, 25, second, 2, true);
+			assertThat(summaries.filterTrigram(0, 0, 2, weights, 2, false)).isTrue();
+			account.clearRefusalForTest();
+			for (int i = 0; i < 2; i++) {
+				summaries.filterTrigram(0, 0, 25, second, 2, true);
+			}
+			weights[1] = 3;
+			assertThat(summaries.filterTrigram(0, 0, 25, weights, 2, false)).isTrue();
+			assertThat(weights).containsExactly(0, 3);
+			assertThat(summaries.filterTrigram(0, 63, 25, weights, 2, false)).isFalse();
+			assertThat(summaries.filterTrigram(0, 0, 1, weights, 2, false)).isTrue();
+			assertThat(summaries.filterTrigram(0, 0, 3, weights, 2, false)).isFalse();
+			assertThat(account.chargedBytes(LEXICAL_SEARCH)).isEqualTo(full);
+			summaries.filterTrigram(0, 63, 25, first, 2, true);
+			assertThat(summaries.filterTrigram(0, 63, 25, weights, 2, false)).isTrue();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void completePagesReapplySparseDenseAndComplementPositionsToNewWeights() {
@@ -45,16 +155,15 @@ class LmdbLexicalMembershipTest {
 					}
 					summaries.filterTrigram(0, page, key, learned, size, true);
 					Arrays.fill(learned, 0);
-					var positions = summaries.trigramPositions(0, page, key);
 					long[] mask = new long[(size + 63) >>> 6];
 					Arrays.fill(mask, -1L);
-					assertThat(positions.copyMatches(mask, size - 1)).isFalse();
-					assertThat(positions.copyMatches(new long[mask.length - 1], size)).isFalse();
-					assertThat(positions.copyMatches(mask, size)).isTrue();
-					assertThat(positions.decision(-1)).isZero();
-					assertThat(positions.decision(size)).isZero();
+					assertThat(summaries.copyTrigramMatches(0, page, key, mask, size - 1)).isFalse();
+					assertThat(summaries.copyTrigramMatches(0, page, key, new long[mask.length - 1], size)).isFalse();
+					assertThat(summaries.copyTrigramMatches(0, page, key, mask, size)).isTrue();
+					assertThat(summaries.trigramDecision(0, page, key, -1)).isZero();
+					assertThat(summaries.trigramDecision(0, page, key, size)).isZero();
 					for (int i = 0; i < size; i++) {
-						assertThat(positions.decision(i)).isEqualTo(expected[i] > 0 ? 1 : -1);
+						assertThat(summaries.trigramDecision(0, page, key, i)).isEqualTo(expected[i] > 0 ? 1 : -1);
 					}
 					for (int i = 0; i < mask.length * 64; i++) {
 						assertThat((mask[i >>> 6] & (1L << i)) != 0).isEqualTo(i < size && expected[i] > 0);

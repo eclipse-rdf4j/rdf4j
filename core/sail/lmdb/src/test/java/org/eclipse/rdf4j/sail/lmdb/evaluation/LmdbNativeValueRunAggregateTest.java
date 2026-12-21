@@ -487,13 +487,20 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			for (String expression : List.of("CONTAINS(?o,'com')", "STRENDS(?o,'x')", "STRSTARTS(?o,'oth')")) {
+			for (String expression : List.of("CONTAINS(?o,'com')", "STRENDS(?o,'x')", "STRSTARTS(?o,'oth')",
+					"CONTAINS(?o,'3')", "CONTAINS(?o,'7')")) {
 				String body = " WHERE { ?s <urn:acquire> ?o FILTER(" + expression + ") }";
 				var seed = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + body);
 				seed.setForcedLmdbExecutionStrategy(strategy);
 				assertThat(seed.explain(Explanation.Level.Telemetry).toString()).as(expression)
 						.contains(spill ? "dictionaryBatchRootsActual=" : "lexicalScanPagesActual=")
 						.doesNotContain("lexicalMembershipPagesActual=");
+				if (expression.equals("CONTAINS(?o,'7')")) {
+					// The fifth condition must recur before displacing an idle one.
+					assertThat(seed.explain(Explanation.Level.Telemetry).toString())
+							.contains(spill ? "dictionaryBatchRootsActual=" : "lexicalScanPagesActual=")
+							.doesNotContain("lexicalMembershipPagesActual=");
+				}
 				var projection = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s" + body);
 				projection.setForcedLmdbExecutionStrategy("irKernel");
 				assertThat(projection.explain(Explanation.Level.Telemetry).toString()).as(expression)
@@ -507,8 +514,14 @@ class LmdbNativeValueRunAggregateTest {
 				}
 				int total = 0;
 				for (int i = 0; i < seen.length; i++) {
-					boolean match = expression.startsWith("CONTAINS") ? i % 2 == 0
-							: expression.startsWith("STRENDS") ? i % 3 == 0 : i % 2 == 1;
+					boolean match = switch (expression) {
+					case "CONTAINS(?o,'com')" -> i % 2 == 0;
+					case "STRENDS(?o,'x')" -> i % 3 == 0;
+					case "STRSTARTS(?o,'oth')" -> i % 2 == 1;
+					case "CONTAINS(?o,'3')" -> Integer.toString(i).contains("3");
+					case "CONTAINS(?o,'7')" -> Integer.toString(i).contains("7");
+					default -> throw new AssertionError(expression);
+					};
 					int weight = !match ? 0 : i % 4 == 0 ? 2 : 1;
 					assertThat(seen[i]).as("%s subject %s", expression, i).isEqualTo(weight);
 					total += weight;

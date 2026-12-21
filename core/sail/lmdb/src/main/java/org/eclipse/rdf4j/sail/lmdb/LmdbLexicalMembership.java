@@ -20,8 +20,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 
 /**
  * FILTER acceptance for complete pages of one immutable incoming block. The owning block serializes lookup and
- * publication. Readers borrow immutable positions while pinning that block. Positions imply neither RDF-term
- * distinctness nor the multiplicity of any match. A missing entry always requires ordinary evaluation.
+ * publication. Readers finish consuming positions under that same lock before eviction. Positions imply neither
+ * RDF-term distinctness nor the multiplicity of any match. A missing entry always requires ordinary evaluation.
  */
 final class LmdbLexicalMembership {
 	private static final int MAX_FEATURES = 4;
@@ -29,21 +29,62 @@ final class LmdbLexicalMembership {
 	private final Positions[] pages = new Positions[LEXICAL_GROUP_PAGES];
 	private final long key;
 	private final Charge charge;
-	private final LmdbLexicalMembership next;
+	private LmdbLexicalMembership next;
+	private long lastUse;
+
+	// Only the head tracks the block clock and a single pending key. No per-miss allocation.
+	private long clock;
+	private long pendingKey;
+	private long pendingPages;
+	private long pendingSince;
 
 	private LmdbLexicalMembership(long key, Charge charge, LmdbLexicalMembership next) {
 		this.key = key;
 		this.charge = charge;
 		this.next = next;
+		lastUse = clock = next == null ? 1 : next.clock + 1;
 	}
 
-	static Positions find(LmdbLexicalMembership head, long page, long key) {
+	static Positions find(LmdbLexicalMembership head, long page, long key, boolean consume) {
 		for (var entry = head; entry != null; entry = entry.next) {
 			if (entry.key == key) {
-				return entry.pages[(int) (page % LEXICAL_GROUP_PAGES)];
+				var positions = entry.pages[(int) (page % LEXICAL_GROUP_PAGES)];
+				// Without competition even per-object join probes can stay read-only.
+				if (positions != null && consume && head.pendingKey != 0) {
+					entry.lastUse = ++head.clock;
+				}
+				return positions;
 			}
 		}
 		return null;
+	}
+
+	private LmdbLexicalMembership replacement(long candidate, int index) {
+		long bit = 1L << index;
+		if (pendingKey != candidate) {
+			pendingKey = candidate;
+			pendingPages = bit;
+			pendingSince = clock;
+			return null;
+		}
+		if ((pendingPages & bit) == 0) {
+			pendingPages |= bit;
+			return null;
+		}
+		// Even a full parallel traversal can be just one request. Require the same page twice.
+		var oldest = this;
+		for (var current = next; current != null; current = current.next) {
+			if (current.lastUse < oldest.lastUse) {
+				oldest = current;
+			}
+		}
+		if (oldest.lastUse > pendingSince) {
+			// All residents were used. Keep a cyclic scan from flushing the whole block.
+			pendingSince = clock;
+			pendingPages = bit;
+			return null;
+		}
+		return oldest;
 	}
 
 	private static boolean accepted(long[] data, boolean packed, int row) {
@@ -62,7 +103,11 @@ final class LmdbLexicalMembership {
 			features++;
 			entry = entry.next;
 		}
-		if (features == MAX_FEATURES || entry != null && entry.pages[index] != null) {
+		if (entry != null && entry.pages[index] != null) {
+			return head;
+		}
+		var victim = features == MAX_FEATURES ? head.replacement(key, index) : null;
+		if (features == MAX_FEATURES && victim == null) {
 			return head;
 		}
 		int hits = 0;
@@ -96,10 +141,8 @@ final class LmdbLexicalMembership {
 		try {
 			if (entry == null) {
 				entry = new LmdbLexicalMembership(key, charge, head);
-				head = entry;
 			}
 			entry.pages[index] = new Positions(data, packed, rows, hits > rows / 2, sparse ? exceptions : -1);
-			return head;
 		} catch (RuntimeException | Error failure) {
 			if (previous == 0) {
 				charge.close();
@@ -108,6 +151,21 @@ final class LmdbLexicalMembership {
 			}
 			throw failure;
 		}
+		if (previous == 0) {
+			head = entry;
+		} else {
+			entry.lastUse = ++head.clock;
+		}
+		if (victim != null) {
+			// Both charges must fit until the replacement has been completely constructed.
+			var predecessor = head;
+			while (predecessor.next != victim) {
+				predecessor = predecessor.next;
+			}
+			predecessor.next = victim.next;
+			victim.charge.close();
+		}
+		return head;
 	}
 
 	void close() {

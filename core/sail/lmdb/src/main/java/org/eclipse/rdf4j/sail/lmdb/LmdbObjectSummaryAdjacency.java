@@ -293,8 +293,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 			return false;
 		}
 		long physical = physicalPage(page, 1);
-		var positions = physical < 0 ? null : base.trigramPositions(summaryOrdinal(), plane, physical, key);
-		return positions != null && positions.copyMatches(mask, rows);
+		return physical >= 0 && base.copyTrigramMatches(summaryOrdinal(), plane, physical, key, mask, rows);
 	}
 
 	@Override

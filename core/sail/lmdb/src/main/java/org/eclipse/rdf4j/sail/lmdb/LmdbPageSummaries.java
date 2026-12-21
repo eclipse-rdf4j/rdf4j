@@ -74,8 +74,24 @@ final class LmdbPageSummaries implements AutoCloseable {
 	static final class Block {
 		private LmdbLexicalMembership membership;
 
-		synchronized LmdbLexicalMembership.Positions find(long page, long key) {
-			return LmdbLexicalMembership.find(membership, page, key);
+		synchronized double rejectedFraction(long page, long key) {
+			var positions = LmdbLexicalMembership.find(membership, page, key, false);
+			return positions == null ? 0 : positions.rejectedFraction();
+		}
+
+		synchronized int decision(long page, long key, int row) {
+			var positions = LmdbLexicalMembership.find(membership, page, key, true);
+			return positions == null ? 0 : positions.decision(row);
+		}
+
+		synchronized boolean copyMatches(long page, long key, long[] mask, int rows) {
+			var positions = LmdbLexicalMembership.find(membership, page, key, true);
+			return positions != null && positions.copyMatches(mask, rows);
+		}
+
+		synchronized boolean apply(long page, long key, long[] weights, int rows) {
+			var positions = LmdbLexicalMembership.find(membership, page, key, true);
+			return positions != null && positions.apply(weights, rows);
 		}
 
 		synchronized void learn(LmdbAdjacencyMemoryAccount account, long page, long key, long[] data, int rows,
@@ -317,10 +333,24 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return slot < 0 || slot >= planes.length ? null : planes[slot];
 	}
 
-	LmdbLexicalMembership.Positions trigramPositions(int slot, long page, long key) {
+	private Block membershipBlock(int slot, long page) {
 		var plane = plane(slot);
-		var block = plane == null ? null : plane.block(page);
-		return block == null || key == 0 ? null : block.find(page, key);
+		return plane == null ? null : plane.block(page);
+	}
+
+	double trigramRejection(int slot, long page, long key) {
+		var block = membershipBlock(slot, page);
+		return block == null ? 0 : block.rejectedFraction(page, key);
+	}
+
+	int trigramDecision(int slot, long page, long key, int row) {
+		var block = membershipBlock(slot, page);
+		return block == null ? 0 : block.decision(page, key, row);
+	}
+
+	boolean copyTrigramMatches(int slot, long page, long key, long[] mask, int rows) {
+		var block = membershipBlock(slot, page);
+		return block != null && block.copyMatches(page, key, mask, rows);
 	}
 
 	void publishTrigramMatches(int slot, long page, long key, long[] mask, int rows) {
@@ -341,8 +371,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			block.learn(account, page, key, weights, rows, false);
 			return false;
 		}
-		var positions = block.find(page, key);
-		return positions != null && positions.apply(weights, rows);
+		return block.apply(page, key, weights, rows);
 	}
 
 	private Charge reserve(long size) {

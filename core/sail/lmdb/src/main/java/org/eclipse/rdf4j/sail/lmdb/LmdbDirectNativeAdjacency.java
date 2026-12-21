@@ -955,8 +955,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		if (coordinate < 0) {
 			return 0;
 		}
-		var positions = base.trigramPositions(basePredicateOrdinal, plane, coordinate >>> 32, key);
-		return positions == null ? 0 : positions.decision((int) coordinate);
+		return base.trigramDecision(basePredicateOrdinal, plane, coordinate >>> 32, key, (int) coordinate);
 	}
 
 	@Override
