@@ -27,11 +27,16 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Model;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.model.vocabulary.SHACL;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -851,12 +856,165 @@ class ShaclRepositoryValidatorTest {
 		assertEquals(1, skipped.size());
 	}
 
+	// validation of the graphs of a dataset
+
+	@Test
+	void validatesOnlyTheGraphsOfTheDataset() throws IOException {
+		Repository shapes = repositoryWith(MIN_COUNT_SHAPE);
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			personIn(conn, GRAPH_A, "alice");
+			personIn(conn, GRAPH_B, "bob");
+		}
+
+		ShaclRepositoryValidator validator = new ShaclRepositoryValidator();
+
+		// without a dataset the whole repository is validated
+		assertEquals(Set.of(EX + "alice", EX + "bob"), focusNodes(validator.validate(data, shapes)));
+
+		assertEquals(Set.of(EX + "alice"), focusNodes(validator.validate(data, dataset(GRAPH_A), shapes)));
+		assertEquals(Set.of(EX + "bob"), focusNodes(validator.validate(data, dataset(GRAPH_B), shapes)));
+		assertEquals(Set.of(EX + "alice", EX + "bob"),
+				focusNodes(validator.validate(data, dataset(GRAPH_A, GRAPH_B), shapes)));
+	}
+
+	@Test
+	void graphsOfTheDatasetAreValidatedAsOneUnion() throws IOException {
+		Repository shapes = repositoryWith(MIN_COUNT_SHAPE);
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			// the person is in graph a and the name in graph b
+			personIn(conn, GRAPH_A, "alice");
+			conn.add(iri(EX + "alice"), iri(EX + "name"), literal("Alice"), GRAPH_B);
+		}
+
+		ShaclRepositoryValidator validator = new ShaclRepositoryValidator();
+
+		assertTrue(validator.validate(data, dataset(GRAPH_A, GRAPH_B), shapes).conforms());
+		assertEquals(Set.of(EX + "alice"), focusNodes(validator.validate(data, dataset(GRAPH_A), shapes)));
+	}
+
+	@Test
+	void defaultGraphOfTheRepositoryIsSelectedWithRdf4jNil() throws IOException {
+		Repository shapes = repositoryWith(MIN_COUNT_SHAPE);
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			personIn(conn, null, "inDefaultGraph");
+			personIn(conn, GRAPH_A, "inGraphA");
+		}
+
+		assertEquals(Set.of(EX + "inDefaultGraph"),
+				focusNodes(new ShaclRepositoryValidator().validate(data, dataset(RDF4J.NIL), shapes)));
+	}
+
+	@Test
+	void datasetCanBeCombinedWithShapesAsModel() throws IOException {
+		Model shapes = Rio.parse(new StringReader(MIN_COUNT_SHAPE), "", RDFFormat.TURTLE);
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			personIn(conn, GRAPH_A, "alice");
+			personIn(conn, GRAPH_B, "bob");
+		}
+
+		assertEquals(Set.of(EX + "bob"),
+				focusNodes(new ShaclRepositoryValidator().validate(data, dataset(GRAPH_B), shapes)));
+	}
+
+	@Test
+	void datasetRestrictsSparqlConstraints() throws IOException {
+		Repository shapes = repositoryWith(
+				PREFIXES + """
+						ex:PersonShape a sh:NodeShape ;
+						  sh:targetClass ex:Person ;
+						  sh:sparql [ a sh:SPARQLConstraint ;
+						    sh:select "SELECT $this ?value WHERE { $this <http://example.com/ns#status> ?value FILTER (?value = 'blocked') }" ] .
+						""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			personIn(conn, GRAPH_A, "alice");
+			conn.add(iri(EX + "alice"), iri(EX + "status"), literal("blocked"), GRAPH_A);
+			personIn(conn, GRAPH_B, "bob");
+			conn.add(iri(EX + "bob"), iri(EX + "status"), literal("blocked"), GRAPH_B);
+		}
+
+		assertEquals(Set.of(EX + "alice"),
+				focusNodes(new ShaclRepositoryValidator().validate(data, dataset(GRAPH_A), shapes)));
+	}
+
+	@Test
+	void shapeThatIsLinkedToADataGraphIsOnlyValidatedIfTheDatasetContainsIt() throws IOException {
+		// the shape is only for the data graph a: rsx:DataAndShapesGraphLink
+		Repository shapes = repository();
+		try (RepositoryConnection conn = shapes.getConnection()) {
+			conn.add(new StringReader("""
+					@prefix sh: <http://www.w3.org/ns/shacl#> .
+					@prefix ex: <http://example.com/ns#> .
+					@prefix rsx: <http://rdf4j.org/shacl-extensions#> .
+					@prefix g: <http://example.com/graphs#> .
+
+					[] a rsx:DataAndShapesGraphLink ; rsx:dataGraph g:a ; rsx:shapesGraph g:shapes .
+
+					g:shapes {
+					  ex:PersonShape a sh:NodeShape ;
+					    sh:targetClass ex:Person ;
+					    sh:property [ sh:path ex:name ; sh:minCount 1 ] .
+					}
+					"""), "", RDFFormat.TRIG);
+		}
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			personIn(conn, GRAPH_A, "alice");
+			personIn(conn, GRAPH_B, "bob");
+		}
+
+		ShaclRepositoryValidator validator = new ShaclRepositoryValidator();
+
+		assertEquals(Set.of(EX + "alice"), focusNodes(validator.validate(data, shapes)));
+		assertEquals(Set.of(EX + "alice"), focusNodes(validator.validate(data, dataset(GRAPH_A), shapes)));
+		assertEquals(Set.of(EX + "alice"), focusNodes(validator.validate(data, dataset(GRAPH_A, GRAPH_B), shapes)));
+		// the shape is for graph a, which is not part of the dataset: nothing outside of the dataset is read
+		assertTrue(validator.validate(data, dataset(GRAPH_B), shapes).conforms());
+	}
+
+	@Test
+	void datasetIsRequired() throws IOException {
+		Repository shapes = repositoryWith(MIN_COUNT_SHAPE);
+		ShaclRepositoryValidator validator = new ShaclRepositoryValidator();
+
+		assertThrows(NullPointerException.class, () -> validator.validate(repository(), (Dataset) null, shapes));
+	}
+
 	private static final String EX = "http://example.com/ns#";
 
 	private static void person(RepositoryConnection conn, String name, String... properties) {
 		conn.add(iri(EX + name), RDF.TYPE, iri(EX + "Person"));
 		for (String property : properties) {
 			conn.add(iri(EX + name), iri(EX + property), literal(1));
+		}
+	}
+
+	private static final IRI GRAPH_A = iri("http://example.com/graphs#a");
+	private static final IRI GRAPH_B = iri("http://example.com/graphs#b");
+
+	private static SimpleDataset dataset(IRI... defaultGraphs) {
+		SimpleDataset dataset = new SimpleDataset();
+		for (IRI graph : defaultGraphs) {
+			dataset.addDefaultGraph(graph);
+		}
+		return dataset;
+	}
+
+	private static void personIn(RepositoryConnection conn, Resource graph, String name, String... properties) {
+		Resource[] contexts = graph == null ? new Resource[0] : new Resource[] { graph };
+		conn.add(iri(EX + name), RDF.TYPE, iri(EX + "Person"), contexts);
+		for (String property : properties) {
+			conn.add(iri(EX + name), iri(EX + property), literal(1), contexts);
 		}
 	}
 

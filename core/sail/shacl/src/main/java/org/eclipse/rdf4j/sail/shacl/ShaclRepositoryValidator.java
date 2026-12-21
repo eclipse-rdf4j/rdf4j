@@ -16,19 +16,23 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.model.vocabulary.RSX;
 import org.eclipse.rdf4j.model.vocabulary.SHACL;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.TupleQuery;
+import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryResult;
@@ -89,6 +93,74 @@ public class ShaclRepositoryValidator {
 	 * @return the validation report
 	 */
 	public ValidationReport validate(Repository dataRepo, Repository shapesRepo) {
+		return validateRepositories(dataRepo, null, shapesRepo);
+	}
+
+	/**
+	 * Validate the data of the given graphs in the data repository against the shapes in the shapes repository. The
+	 * data is not copied, the graphs are selected when the generated queries are evaluated on the data repository.
+	 * <p>
+	 * The dataset has the same meaning as for {@link org.eclipse.rdf4j.query.Operation#setDataset(Dataset)}: the
+	 * default graphs of the dataset are validated as one graph (the union of them), a statement of another graph is
+	 * never read. The default graph of the repository (statements without a context) is selected with
+	 * {@link org.eclipse.rdf4j.model.vocabulary.RDF4J#NIL}. The named graphs of the dataset are only relevant for
+	 * queries of SPARQL constraints that use {@code GRAPH}.
+	 * <p>
+	 * A shape that is linked to a data graph in the shapes ({@code rsx:DataAndShapesGraphLink}) is only validated for
+	 * the graphs of that link that are also default graphs of the dataset, and not at all if there are none.
+	 *
+	 * @param dataRepo   repository holding the data to validate
+	 * @param dataset    the graphs of the data repository to validate
+	 * @param shapesRepo repository holding the shapes
+	 * @return the validation report
+	 */
+	public ValidationReport validate(Repository dataRepo, Dataset dataset, Repository shapesRepo) {
+		Objects.requireNonNull(dataset, "dataset");
+		return validateRepositories(dataRepo, dataset, shapesRepo);
+	}
+
+	/**
+	 * Validate the data in the data repository against the shapes in the given model. The model is loaded into a
+	 * temporary in-memory repository, so contexts of the statements are interpreted like in a shapes repository.
+	 *
+	 * @param dataRepo repository holding the data to validate
+	 * @param shapes   the SHACL shapes
+	 * @return the validation report
+	 */
+	public ValidationReport validate(Repository dataRepo, Model shapes) {
+		return validateModel(dataRepo, null, shapes);
+	}
+
+	/**
+	 * Validate the data of the given graphs in the data repository against the shapes in the given model, see
+	 * {@link #validate(Repository, Dataset, Repository)} for the meaning of the dataset. The model is loaded into a
+	 * temporary in-memory repository, so contexts of the statements are interpreted like in a shapes repository.
+	 *
+	 * @param dataRepo repository holding the data to validate
+	 * @param dataset  the graphs of the data repository to validate
+	 * @param shapes   the SHACL shapes
+	 * @return the validation report
+	 */
+	public ValidationReport validate(Repository dataRepo, Dataset dataset, Model shapes) {
+		Objects.requireNonNull(dataset, "dataset");
+		return validateModel(dataRepo, dataset, shapes);
+	}
+
+	private ValidationReport validateModel(Repository dataRepo, Dataset dataset, Model shapes) {
+		Objects.requireNonNull(shapes, "shapes");
+
+		SailRepository shapesRepo = new SailRepository(new MemoryStore());
+		try {
+			try (RepositoryConnection connection = shapesRepo.getConnection()) {
+				connection.add(shapes);
+			}
+			return validateRepositories(dataRepo, dataset, shapesRepo);
+		} finally {
+			shapesRepo.shutDown();
+		}
+	}
+
+	private ValidationReport validateRepositories(Repository dataRepo, Dataset dataset, Repository shapesRepo) {
 		Objects.requireNonNull(dataRepo, "dataRepo");
 		Objects.requireNonNull(shapesRepo, "shapesRepo");
 
@@ -100,16 +172,29 @@ public class ShaclRepositoryValidator {
 			for (ContextWithShape contextWithShape : shapes) {
 				Shape shape = contextWithShape.getShape();
 
+				Resource[] dataGraph = contextWithShape.getDataGraph();
+				Dataset evaluationDataset;
+				if (dataset == null) {
+					evaluationDataset = dataGraph.length == 0 ? null : PlanNodeHelper.asDefaultGraphDataset(dataGraph);
+				} else if (dataGraph.length == 0) {
+					evaluationDataset = dataset;
+				} else {
+					dataGraph = restrictToDataset(dataGraph, dataset);
+					if (dataGraph.length == 0) {
+						logger.debug("Skipping shape {}: its data graphs are not part of the dataset", shape.getId());
+						continue;
+					}
+					evaluationDataset = asDataset(dataGraph, dataset.getNamedGraphs());
+				}
+
 				ValidationQuery validationQuery = generateValidationQuery(shape, contextWithShape.getDataGraph());
 				if (validationQuery == null) {
 					continue;
 				}
 
-				Resource[] dataGraph = contextWithShape.getDataGraph();
-				Dataset dataset = dataGraph.length == 0 ? null : PlanNodeHelper.asDefaultGraphDataset(dataGraph);
-
+				Dataset queryDataset = evaluationDataset;
 				try (CloseableIteration<? extends ValidationTuple> tuples = validationQuery.evaluate(
-						(query, bindings) -> evaluate(dataConnection, query, bindings, dataset), dataGraph,
+						(query, bindings) -> evaluate(dataConnection, query, bindings, queryDataset), dataGraph,
 						shape.getContexts())) {
 					results.add(new ValidationResultIterator(tuples,
 							ShaclSailConfig.VALIDATION_RESULTS_LIMIT_PER_CONSTRAINT_DEFAULT));
@@ -125,25 +210,32 @@ public class ShaclRepositoryValidator {
 	}
 
 	/**
-	 * Validate the data in the data repository against the shapes in the given model. The model is loaded into a
-	 * temporary in-memory repository, so contexts of the statements are interpreted like in a shapes repository.
-	 *
-	 * @param dataRepo repository holding the data to validate
-	 * @param shapes   the SHACL shapes
-	 * @return the validation report
+	 * @return the data graphs of a shape that are default graphs of the dataset, the default graph of the repository is
+	 *         null in the data graphs of a shape and rdf4j:nil in a dataset
 	 */
-	public ValidationReport validate(Repository dataRepo, Model shapes) {
-		Objects.requireNonNull(shapes, "shapes");
-
-		SailRepository shapesRepo = new SailRepository(new MemoryStore());
-		try {
-			try (RepositoryConnection connection = shapesRepo.getConnection()) {
-				connection.add(shapes);
+	private static Resource[] restrictToDataset(Resource[] dataGraph, Dataset dataset) {
+		List<Resource> restricted = new ArrayList<>();
+		for (Resource graph : dataGraph) {
+			if (graph != null && !graph.isIRI()) {
+				throw new IllegalArgumentException("Trying to validate a data graph that is not an IRI.");
 			}
-			return validate(dataRepo, shapesRepo);
-		} finally {
-			shapesRepo.shutDown();
+			IRI datasetGraph = graph == null ? RDF4J.NIL : (IRI) graph;
+			if (dataset.getDefaultGraphs().contains(datasetGraph)) {
+				restricted.add(graph);
+			}
 		}
+		return restricted.toArray(new Resource[0]);
+	}
+
+	private static Dataset asDataset(Resource[] dataGraph, Set<IRI> namedGraphs) {
+		SimpleDataset dataset = new SimpleDataset();
+		for (Resource graph : dataGraph) {
+			dataset.addDefaultGraph(graph == null ? RDF4J.NIL : (IRI) graph);
+		}
+		for (IRI namedGraph : namedGraphs) {
+			dataset.addNamedGraph(namedGraph);
+		}
+		return dataset;
 	}
 
 	private ValidationQuery generateValidationQuery(Shape shape, Resource[] dataGraph) {
