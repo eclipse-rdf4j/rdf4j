@@ -36,7 +36,9 @@ def workload(directory):
         ) + " "
     if len(queries) != 105:
         raise ValueError("Expected 105 query files")
-    return sorted(queries.items())
+    # The manifest records the measured filename order. Sorting stems would move
+    # regex-3 ahead of regex-3-contains and regex-3-fixed, changing cache reuse.
+    return list(queries.items())
 
 
 def request(endpoint, query, file):

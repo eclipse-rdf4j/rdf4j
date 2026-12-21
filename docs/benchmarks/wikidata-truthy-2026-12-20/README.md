@@ -33,7 +33,9 @@ exceeds this RDF4J dataset's maximum version. No cross-engine answer equivalence
 * [Per-query TSV](comparison.tsv) pairs all 105 names with the medians from
   [Fluree's raw data](https://github.com/fluree/benchmark-db/blob/19fba6b57086ff7d1e33a320b0b29cd5eae78605/benchmarks/sparqloscope/reports/wikidata-truthy/engines/fluree.tsv).
   A ratio above one means higher RDF4J latency. Delta is RDF4J minus Fluree in ms.
-* The client ran alphabetically, one request at a time. Each query had one warmup then
+* The client used the filename order in [the manifest](inputs.sha256), one request at a time.
+  Keep the extension when sorting filenames. For example, `regex-3-contains.sparql` and
+  `regex-3-fixed.sparql` preceded `regex-3.sparql`. Each query had one warmup then
   up to three timed requests. Before another timed request it stopped if elapsed timed
   milliseconds plus the last duration would exceed 300,000 (each rounded to whole ms).
   Only `strbefore` had one measured run (196.061 s). All others had three.
