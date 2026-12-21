@@ -550,3 +550,89 @@ for padded labels. All eight stores returned their full charges on close.
 The first pass was slower in both orders on both fixtures. Warm totals
 fell 25% and 67% respectively. These forced synthetic counts do not
 measure automatic selection, physical disk reads or Truthy latency.
+
+## Reusing a fifth filter after the first four
+
+Each 64-page block holds at most four sets of positions. On `3ce040909a`
+(A), those first four filters occupied all slots until the block expired.
+On `56cf9f9f10` (B), a new filter can displace the oldest idle entry by recorded use if the same filter completes the same page twice and at least one
+resident was idle between observations. A scan over many different pages
+does not by itself qualify. Each block tracks one candidate, so interleaved
+new filters can still miss. Hit tracking begins when a challenger appears. Planner samples do not count as use. A failed
+reservation preserves the old entry.
+
+Repeat the preceding padded-label fixture with the same JDK and parallel
+settings. Seed all four filters in order. Execute five counts per pass for
+six warmup and eighteen measured passes in fresh JVMs in ABBA order.
+
+* **New favorite** repeats `CONTAINS(?o,'7')` five times per pass.
+* **Cycle** runs the original four then the same digit filter.
+* **One-off** runs the original four then CONTAINS with a new three-digit
+  substring on each pass, from 100 to 123 inclusive.
+* **Stable** uses only the original four, taking five consecutive filters
+  cyclically and advancing the starting index by one per pass.
+
+Control → candidate in milliseconds for 90 warm requests per process.
+First run the workloads in listed order, ABBA per workload. Repeat in
+reverse workload order with BAAB per workload.
+
+| Workload | Total | Mean | Geometric mean | Median | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| New favorite AB | 583.811 → 244.249 | 6.487 → 2.714 | 6.349 → 2.666 | 6.163 → 2.661 | 9.694 → 3.656 |
+| New favorite BA | 603.504 → 243.393 | 6.706 → 2.704 | 6.552 → 2.648 | 6.448 → 2.714 | 9.708 → 3.789 |
+| Cycle AB | 292.731 → 302.919 | 3.253 → 3.366 | 3.039 → 3.093 | 2.859 → 2.855 | 6.125 → 6.779 |
+| Cycle BA | 308.619 → 303.022 | 3.429 → 3.367 | 3.120 → 3.080 | 2.782 → 2.676 | 7.307 → 7.003 |
+| One-off AB | 318.301 → 362.923 | 3.537 → 4.032 | 3.141 → 3.366 | 2.848 → 2.857 | 7.992 → 10.925 |
+| One-off BA | 303.509 → 326.752 | 3.372 → 3.631 | 3.114 → 3.209 | 2.796 → 2.736 | 6.726 → 7.983 |
+| Stable AB | 243.376 → 250.244 | 2.704 → 2.780 | 2.663 → 2.726 | 2.622 → 2.755 | 3.567 → 3.669 |
+| Stable BA | 244.069 → 247.909 | 2.712 → 2.755 | 2.668 → 2.710 | 2.628 → 2.626 | 3.698 → 3.755 |
+| Stable BA | 248.376 → 249.210 | 2.760 → 2.769 | 2.708 → 2.719 | 2.644 → 2.797 | 3.810 → 3.654 |
+| Stable AB | 240.929 → 246.288 | 2.677 → 2.737 | 2.633 → 2.690 | 2.570 → 2.644 | 3.559 → 3.744 |
+| One-off BA | 309.953 → 298.265 | 3.444 → 3.314 | 3.112 → 3.043 | 2.808 → 2.899 | 7.505 → 6.375 |
+| One-off AB | 302.503 → 329.441 | 3.361 → 3.660 | 3.035 → 3.160 | 2.770 → 2.666 | 7.000 → 9.998 |
+| Cycle BA | 328.063 → 308.338 | 3.645 → 3.426 | 3.195 → 3.101 | 2.806 → 2.746 | 9.599 → 7.280 |
+| Cycle AB | 300.505 → 323.977 | 3.339 → 3.600 | 3.079 → 3.204 | 2.817 → 2.770 | 6.438 → 7.950 |
+| New favorite BA | 628.708 → 242.882 | 6.986 → 2.699 | 6.861 → 2.644 | 6.628 → 2.676 | 10.005 → 3.599 |
+| New favorite AB | 511.209 → 241.778 | 5.680 → 2.686 | 5.642 → 2.637 | 5.567 → 2.680 | 7.163 → 3.466 |
+
+All 4,128 counts matched, including seeds and five additional checks per
+process. The digit filter counted 61,735 statements. In the new favorite
+workload each of twenty control telemetry executions scanned 30 lexical
+pages and batched about 100,300 dictionary roots. All twenty candidate
+executions instead read 128 cached masks. Final lexical charges there
+were 110,200 → 110,768 bytes. All 32 shutdowns refunded all charges.
+Telemetry executes the filter again and can itself trigger admission.
+The cycle and one-off diagnostics showed four hits followed by a miss
+on both revisions. Before diagnostics both revisions retained
+110,200 bytes in each of the three control workloads.
+
+Across four pairs the new favorite took 58.2% less total time. The
+stable set took 1.7% more (slower in four pairs), the cycle 0.7% more
+(two pairs), and one-offs 6.7% more (three pairs). In the one-off
+workload most of the difference came from the uncached fifth requests.
+The fixture demonstrates a trade-off when the working set changes.
+It does not measure disk page faults or establish a general speedup.
+
+### Cost on individual join probes
+
+In the first prototype, tracking recency on every hit coincided with
+slower automatic factorized joins, even with only three keys. Warm
+totals were 252.941 → 272.131 and 251.294 → 267.434 ms. The published
+version updates hit recency only while a new key is waiting. To isolate
+that change I compiled the five affected production sources with the
+guard against the same test classpath, then ran the three-key nested
+join fixture above in ABBABAAB order against the original control.
+Each JVM ran six warmup and eighteen measured passes of the four
+queries. All 768 answers matched. All 32 diagnostics selected
+`factorizedRows` and reported about 16,300 membership probes.
+
+| Pair | Warm total, ms | Median, ms | p95, ms |
+| --- | ---: | ---: | ---: |
+| AB | 230.972 → 233.599 | 3.224 → 3.188 | 4.317 → 4.497 |
+| BA | 257.976 → 235.116 | 3.489 → 3.211 | 5.383 → 4.263 |
+| BA | 258.156 → 241.949 | 3.390 → 3.233 | 5.312 → 4.841 |
+| AB | 266.984 → 247.701 | 3.584 → 3.282 | 5.145 → 4.879 |
+
+The earlier consistent slowdown did not recur. Variation between
+control processes is substantial. This check cannot establish a join
+speedup or exclude contention under many concurrent clients.
