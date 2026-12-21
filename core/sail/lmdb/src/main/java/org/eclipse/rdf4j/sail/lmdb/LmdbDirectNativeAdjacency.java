@@ -937,56 +937,21 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	private static final int MAX_RANGE_OVERLAY_ROWS = 256;
 
 	@Override
-	public ObjectRangeCounts objectRangeCounts(LmdbKeyRange range) {
-		return rangeTotals(range, null);
-	}
-
-	@Override
-	public IntegerRangeTotals integerRangeTotals(LmdbKeyRange range) {
-		BigInteger[] sum = new BigInteger[1];
-		var counts = rangeTotals(range, sum);
-		return counts == null || sum[0] == null ? null : new IntegerRangeTotals(counts, sum[0]);
-	}
-
-	private ObjectRangeCounts rangeTotals(LmdbKeyRange range, BigInteger[] sum) {
+	ImmutablePagedQuadCsfIndex.KeyDomain rangeKeys() {
 		ensureOpen();
 		if (baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 				|| !baseOnly && (objectStatistics() == null || applicableGenerationCount != overlays.generationCount()
-						|| overlays.latestRowCount() > MAX_RANGE_OVERLAY_ROWS)
-				|| range.firstVaryingField() != TripleIndex.OBJ_IDX
-				|| !(range.indexFieldSeq().startsWith("po") || range.indexFieldSeq().startsWith("o"))) {
+						|| overlays.latestRowCount() > MAX_RANGE_OVERLAY_ROWS)) {
 			return null;
 		}
-		// Ordinary cursors may apply a residual check after widening either boundary. A count may not.
-		var bounds = range.directionalBounds(predicate, false);
-		if (range.lowKey() != null && bounds.lowInclusive == null
-				|| range.highKeyExclusive() != null && bounds.highExclusive == null) {
-			return null;
-		}
-		long from = bounds.lowInclusive == null ? 0 : baseKeys.lowerBoundOrdinal(bounds.lowInclusive[0]);
-		long to = bounds.highExclusive == null ? baseKeys.keyCount()
-				: baseKeys.lowerBoundOrdinal(bounds.highExclusive[0]);
-		// An interval with no base keys can still contain new roots.
-		long roots = Math.max(0L, to - from);
-		long first = roots == 0 ? 0 : baseKeys.quadsBeforeKey(from);
-		long limit = roots == 0 ? 0 : baseKeys.quadsBeforeKey(to);
-		long quads = limit - first;
-		if (sum != null) {
-			var cancel = NativeLmdbQuerySource.captureCursorCancellation();
-			sum[0] = roots == 0 ? BigInteger.ZERO
-					: baseKeys.integerRangeSum(first, limit, cancel == null ? null : cancel::poll);
-			if (sum[0] == null) {
-				return null;
-			}
-		}
-		if (baseOnly) {
-			return new ObjectRangeCounts(roots, quads);
-		}
-		return adjustRange(bounds, roots, quads, sum);
+		return baseKeys;
 	}
 
-	private ObjectRangeCounts adjustRange(LmdbKeyRange.DirectionalBounds bounds, long roots, long quads,
-			BigInteger[] sum) {
+	@Override
+	ObjectRangeCounts adjustRange(LmdbKeyRange.DirectionalBounds bounds, long roots, long quads, BigInteger[] sum) {
+		if (baseOnly) {
+			return super.adjustRange(bounds, roots, quads, sum);
+		}
 		var cancellation = NativeLmdbQuerySource.captureCursorCancellation();
 		Runnable poll = cancellation == null ? null : cancellation::poll;
 		var cursor = new LmdbAdjacencyRunCodec.RunCursor(poll);

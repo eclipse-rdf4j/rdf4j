@@ -15,6 +15,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
+import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
@@ -23,7 +25,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfAdaptiveMemoryTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.ObjectRangeCounts;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.CleanupMode;
 import org.junit.jupiter.api.io.TempDir;
@@ -34,6 +39,7 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 	private static final int ROWS = 1_024;
 	private static final long CHILD_HEAP_BYTES = 256L << 20;
 	private static final long PREDICATE = uri(10_000);
+	private static final long NUMBERS = uri(12_000);
 	private static final long FIRST_SUBJECT = uri(100_000);
 	private static final long FIRST_OBJECT = uri(200_000);
 
@@ -60,6 +66,13 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 
 		tripleStore.startTransaction();
 		for (int i = 0; i < ROWS; i++) {
+			if (predicates == 1) {
+				long key = integer(2L * i - ROWS);
+				tripleStore.storeTriple(uri(100_000 + i), NUMBERS, key, 0, true);
+				if (i % 3 == 0) {
+					tripleStore.storeTriple(uri(300_000 + i), NUMBERS, key, 0, true);
+				}
+			}
 			for (int p = 0; p < predicates; p++) {
 				tripleStore.storeTriple(uri(100_000 + i), uri(10_000 + p), uri(200_000 + i + p), 0, true);
 			}
@@ -271,8 +284,78 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 				fixture.setUp(Path.of(args[0]).toFile());
 				fixture.assertPromotionOutcome(refuse);
 				fixture.checkObjectProofs(refuse);
+				fixture.checkIntegerRanges(refuse);
 			}
 			System.out.println("PROMOTION_PROBE_COMPLETE refuse=" + refuse);
+		}
+	}
+
+	private static long integer(long value) {
+		return ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + value);
+	}
+
+	private static byte[] boundary(long value) {
+		var buffer = ByteBuffer.allocate(TripleIndex.MAX_KEY_LENGTH);
+		Varint.writeUnsigned(buffer, NUMBERS);
+		Varint.writeUnsigned(buffer, integer(value));
+		byte[] bytes = new byte[buffer.position()];
+		buffer.flip().get(bytes);
+		return bytes;
+	}
+
+	private void checkIntegerRanges(boolean refuse) throws Exception {
+		var middle = new LmdbKeyRange(boundary(-5), boundary(6), "posc", TripleIndex.OBJ_IDX);
+		var gap = new LmdbKeyRange(boundary(1), boundary(2), "posc", TripleIndex.OBJ_IDX);
+		// Five keys -4, -2, 0, 2 and 4, with a second subject on -4 and 2.
+		var counts = new ObjectRangeCounts(5, 7);
+		for (int lifetime = 0; lifetime < 2; lifetime++) {
+			try (var view = store.acquire(tripleStore.getDataRevision());
+					var incoming = store.adjacency(view, NUMBERS, false, true)) {
+				assertThat(incoming.objectRangeCounts(middle)).isEqualTo(counts);
+				for (int round = 0; round < 4; round++) {
+					for (int i = 0; i < ROWS; i++) {
+						assertThat(incoming.find(integer(2L * i - ROWS))).isPositive();
+					}
+				}
+			}
+		}
+		store.awaitAdaptiveAccelerationForTest();
+		try (var view = store.acquire(tripleStore.getDataRevision());
+				var incoming = store.adjacency(view, NUMBERS, false, true)) {
+			assertThat(incoming instanceof LmdbDecodedNativeAdjacency).isEqualTo(!refuse);
+			assertThat(incoming.objectRangeCounts(middle)).as("exact range after promotion").isEqualTo(counts);
+			assertThat(incoming.integerRangeTotals(middle).counts()).isEqualTo(counts);
+			assertThat(incoming.integerRangeTotals(middle).sum()).isEqualTo(BigInteger.valueOf(-2));
+			assertThat(incoming.objectRangeCounts(gap)).isEqualTo(new ObjectRangeCounts(0, 0));
+			assertThat(incoming.integerRangeTotals(gap).sum()).isEqualTo(BigInteger.ZERO);
+			assertThat(incoming.objectRangeCounts(new LmdbKeyRange(null, null, "spoc", TripleIndex.OBJ_IDX))).isNull();
+			assertThat(incoming.objectRangeCounts(new LmdbKeyRange(
+					TripleIndex.encodeKey("posc", FIRST_SUBJECT, NUMBERS, integer(0), 0), null, "posc",
+					TripleIndex.OBJ_IDX))).isNull();
+			assertThatThrownBy(() -> NativeCancellationTestAccess.withCancelledNativeToken(
+					() -> incoming.integerRangeTotals(middle))).isInstanceOf(KernelQueryCancelledException.class);
+
+			store.eagerFoldingForTest(false);
+			tripleStore.startTransaction();
+			tripleStore.storeTriple(FIRST_SUBJECT, NUMBERS, integer(1), 0, true);
+			tripleStore.commit();
+			store.applyCommitted(tripleStore.drainDirectAdjacencyCommitDelta());
+			store.pauseApplierForTest(false);
+			for (boolean fold : new boolean[] { false, true }) {
+				if (fold) {
+					store.consolidatePrefixNowForTest(1);
+				}
+				try (var current = store.acquire(tripleStore.getDataRevision());
+						var updated = store.adjacency(current, NUMBERS, false, true)) {
+					var overlays = current.state().overlays();
+					assertThat(overlays == null ? 0 : overlays.generationCount()).isEqualTo(fold ? 0 : 1);
+					assertThat(updated.objectRangeCounts(gap)).isEqualTo(new ObjectRangeCounts(1, 1));
+					assertThat(updated.integerRangeTotals(middle).counts()).isEqualTo(new ObjectRangeCounts(6, 8));
+					assertThat(updated.integerRangeTotals(middle).sum()).isEqualTo(BigInteger.valueOf(-1));
+				}
+				assertThat(incoming.objectRangeCounts(gap)).isEqualTo(new ObjectRangeCounts(0, 0));
+				assertThat(incoming.integerRangeTotals(middle).sum()).isEqualTo(BigInteger.valueOf(-2));
+			}
 		}
 	}
 
@@ -297,6 +380,7 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 			assertThat(incoming.objectKindCount(1 << ValueIds.TERM_KIND_LITERAL, false)).isZero();
 			assertThat(incoming.integerSummaryCount(false)).isEqualTo(ROWS);
 			assertThat(outgoing.objectKindCount(1 << ValueIds.TERM_KIND_IRI, true)).isNegative();
+			assertThat(outgoing.objectRangeCounts(new LmdbKeyRange(null, null, "posc", TripleIndex.OBJ_IDX))).isNull();
 		}
 	}
 
