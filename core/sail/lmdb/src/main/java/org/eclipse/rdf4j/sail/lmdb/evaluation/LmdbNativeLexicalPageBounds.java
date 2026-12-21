@@ -123,14 +123,19 @@ final class LmdbNativeLexicalPageBounds {
 			row.cancellation.check();
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, false)) {
-				if (!LmdbNativeDistinctRootCount.eligible(view)) {
-					return null;
-				}
-				long total = view.lexicalLengthSum(-1);
+				// An exact whole-domain sum requires neither key enumeration nor a merged page directory.
+				long total = view == null ? -1 : view.lexicalLengthSum(-1);
 				if (total < 0) {
 					return null;
 				}
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLengthPagesActual", view.pageCount());
+				if (row.telemetryTarget != null) {
+					long pages = view.lexicalPageCount();
+					if (pages > 0) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLengthPagesActual", pages);
+					} else {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLengthSumsActual", 1);
+					}
+				}
 				return BigInteger.valueOf(total);
 			}
 		}
@@ -235,7 +240,9 @@ final class LmdbNativeLexicalPageBounds {
 						: null;
 				if (languages != null || exact != null) {
 					long hits;
-					if (languages != null) {
+					if (languages instanceof LmdbNativePagePredicate.TagEquality equality) {
+						hits = view.languageCount(equality.tag());
+					} else if (languages != null) {
 						long[] countByTag = new long[1];
 						if (!view.visitLanguageCounts((tag, weight) -> {
 							row.cancellation.check();
@@ -257,7 +264,7 @@ final class LmdbNativeLexicalPageBounds {
 						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLanguageCountsActual", 1);
 						return BigInteger.valueOf(hits);
 					}
-					if (exact == null || exact.code() < 0) {
+					if (exact == null) {
 						return null;
 					}
 				}

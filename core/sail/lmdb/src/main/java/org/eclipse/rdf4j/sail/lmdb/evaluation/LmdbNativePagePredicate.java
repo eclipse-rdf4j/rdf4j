@@ -226,6 +226,23 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 		return left == null || right == null ? null : and ? left.and(right) : left.or(right);
 	}
 
+	// A complete predicate histogram can represent tags outside the compact page alphabet.
+	record TagEquality(String tag) implements Predicate<String> {
+		@Override
+		public boolean test(String value) {
+			return tag.equals(value);
+		}
+	}
+
+	private static String languageTag(Compare cmp, LmdbNativeSlotResolver slots, int slot) {
+		boolean left = cmp.getLeftArg() instanceof ValueConstant;
+		var operand = left ? cmp.getRightArg() : cmp.getLeftArg();
+		var constant = left ? cmp.getLeftArg() : cmp.getRightArg();
+		return cmp.getOperator() == CompareOp.EQ && operand instanceof Lang lang && input(lang.getArg(), slots, slot)
+				? LmdbNativeScalarExpressionCompiler.simpleStringConstant(constant)
+				: null;
+	}
+
 	private static Predicate<String> languages(ValueExpr expr, LmdbNativeSlotResolver slots, int slot) {
 		if (expr instanceof And || expr instanceof Or) {
 			var binary = (BinaryValueOperator) expr;
@@ -237,11 +254,9 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			String range = LmdbNativeScalarExpressionCompiler.simpleStringConstant(matches.getRightArg());
 			return range == null ? null : tag -> Literals.langMatches(tag, range);
 		}
-		if (expr instanceof Compare) {
-			var predicate = compile(expr, slots, slot);
-			if (predicate != null && predicate.test instanceof Language language) {
-				return language.tag::equals;
-			}
+		if (expr instanceof Compare cmp) {
+			String tag = languageTag(cmp, slots, slot);
+			return tag == null ? null : new TagEquality(tag);
 		}
 		return null;
 	}
@@ -327,16 +342,16 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			if (!(constant instanceof ValueConstant c) || !(c.getValue() instanceof Literal literal)) {
 				return null;
 			}
-			if (cmp.getOperator() == CompareOp.EQ && operand instanceof Lang lang && input(lang.getArg(), slots, slot)
-					&& literal.getCoreDatatype() == CoreDatatype.XSD.STRING) {
-				String tag = literal.getLabel();
+			String tag = languageTag(cmp, slots, slot);
+			if (tag != null) {
 				if (tag.length() != 2) {
-					return new LmdbNativePagePredicate(true, new Language(-1, tag));
+					return null;
 				}
-				int a = literal.getLabel().charAt(0) - 'a';
-				int b = literal.getLabel().charAt(1) - 'a';
-				int code = a >= 0 && a < 26 && b >= 0 && b < 26 ? a * 26 + b : -1;
-				return new LmdbNativePagePredicate(true, new Language(code, tag));
+				int a = tag.charAt(0) - 'a';
+				int b = tag.charAt(1) - 'a';
+				return a >= 0 && a < 26 && b >= 0 && b < 26
+						? new LmdbNativePagePredicate(true, new Language(a * 26 + b, tag))
+						: null;
 			}
 			if (literal.getCoreDatatype() == CoreDatatype.XSD.STRING && input(operand, slots, slot)) {
 				return string(cmp.getOperator(), left, literal.getLabel());

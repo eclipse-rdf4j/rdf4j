@@ -129,6 +129,7 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 		var s = iri("old");
 		var replacement = iri("new");
 		String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <" + p + "> ?o FILTER (LANG(?o) = 'en-gb') }";
+		String length = "SELECT (SUM(STRLEN(?o)) AS ?n) WHERE { ?s <" + p + "> ?o }";
 		try (var writer = repository.getConnection()) {
 			writer.begin();
 			writer.add(s, p, label);
@@ -164,9 +165,14 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 						.contains("predicateLanguageCountsActual=1");
 				assertThat(overlays.hasCachedPages(old, id, in, 1)).as("histogram must avoid overlay planning")
 						.isFalse();
+				assertThat(writer.prepareTupleQuery(length).explain(Explanation.Level.Telemetry).toString())
+						.contains("nativeExecutionPath=adjacencyLexicalLength", "predicateLengthSumsActual=1")
+						.doesNotContain("nativeTermDomainEvaluationsActual=22");
+				assertThat(lexicalRows(writer, length).getFirst().getValue("n").stringValue()).isEqualTo("131");
+				assertThat(overlays.hasCachedPages(old, id, in, 1)).as("length must avoid overlay planning").isFalse();
 				writer.begin();
 				writer.remove(replacement, p, label);
-				writer.add(replacement, p, VF.createLiteral("text", "de-at"));
+				writer.add(replacement, p, VF.createLiteral("longer", "de-at"));
 				writer.commit();
 				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
@@ -179,7 +185,9 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 				assertThat(lexicalRows(writer, query).getFirst().getValue("n").stringValue()).isEqualTo("0");
 				assertThat(writer.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
 						.doesNotContain("predicateLanguageCountsActual=");
+				assertThat(lexicalRows(writer, length).getFirst().getValue("n").stringValue()).isEqualTo("133");
 				direct.consolidateNowForTest();
+				assertThat(lexicalRows(writer, length).getFirst().getValue("n").stringValue()).isEqualTo("133");
 				assertThat(lexicalRows(writer, query).getFirst().getValue("n").stringValue()).isEqualTo("0");
 				assertThat(histogram.count("en-gb")).isOne();
 			}

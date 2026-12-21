@@ -1078,7 +1078,15 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 	@Override
 	public long lexicalLengthSum(long page) {
-		page = physicalPage(page, 1);
+		if (page == -1) {
+			ensureOpen();
+			// Only the complete sum is independent of the overlay's physical page boundaries.
+			if (baseKeys == null || !baseWeightsVisible()) {
+				return -1;
+			}
+		} else {
+			page = physicalPage(page, 1);
+		}
 		return page >= -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
 				? base.lexicalLengthSum(basePredicateOrdinal, plane, baseKeys.pageCount(), page)
 				: -1;
