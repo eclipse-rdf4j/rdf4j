@@ -100,6 +100,52 @@ class LmdbNativeRangeExecutionTest {
 			assertThat(rows(connection, route)).containsExactlyInAnyOrderElementsOf(expected);
 			String plan = prepare(connection, route).explain(Explanation.Level.Telemetry).toString();
 			assertThat(plan).contains("strategy: " + route + "\n", "lexicalPagesAmbiguousActual=1");
+			for (String condition : List.of("!(?year < 7777)", "!(?year < 7777 || ?year >= 20000)",
+					"?year >= 7776.5", "!(?year < 7777e0)")) {
+				var cut = (SailTupleQuery) connection.prepareTupleQuery(PROJECTION.replace("?year >= 7777", condition));
+				cut.setForcedLmdbExecutionStrategy(route);
+				try (var result = cut.evaluate()) {
+					assertThat(result.stream().map(row -> row.getValue("s").stringValue()).toList())
+							.as("%s %s", route, condition)
+							.containsExactlyInAnyOrderElementsOf(expected);
+				}
+				String proof = cut.explain(Explanation.Level.Telemetry).toString();
+				assertThat(proof).as("%s %s", route, condition)
+						.contains("strategy: " + route + "\n",
+								"lexicalPagesAmbiguousActual=1", "packedFusedFiltersActual=");
+				if (wholeShards) {
+					assertThat(proof).contains("nativeAdjacencyShardsRejectedActual=1",
+							"lexicalPagesConsideredActual=12");
+				} else {
+					assertThat(proof).contains("lexicalPagesConsideredActual=16", "lexicalPagesRejectedActual=7");
+				}
+			}
+			// Both ends of the containing page pass. Its interior still needs an equality test.
+			var unequal = (SailTupleQuery) connection.prepareTupleQuery(
+					PROJECTION.replace("?year >= 7777", "!(?year = 7777e0)"));
+			unequal.setForcedLmdbExecutionStrategy(route);
+			try (var result = unequal.evaluate()) {
+				var subjects = result.stream().map(row -> row.getValue("s").stringValue()).toList();
+				assertThat(subjects).hasSize(16_383);
+				assertThat(subjects.stream().filter(("urn:record:" + (7777 % 4096))::equals).count()).isEqualTo(3);
+			}
+			String equalityPlan = unequal.explain(Explanation.Level.Telemetry).toString();
+			// The serial kernel can prefer the smaller subject domain for an almost unrestricted scan.
+			if (equalityPlan.contains("JANINO_ADJACENCY_VIEW[direction=subject-to-object")) {
+				assertThat(equalityPlan).contains("packedDirectComparisonsActual=16.3K", "packedFusedFiltersActual=");
+			} else {
+				assertThat(equalityPlan).contains("lexicalPagesAmbiguousActual=1", "packedFusedFiltersActual=");
+			}
+			var bounded = (SailTupleQuery) connection.prepareTupleQuery(
+					PROJECTION.replace("?year >= 7777", "!(?year = 7777e0 || ?year >= 8192)"));
+			bounded.setForcedLmdbExecutionStrategy(route);
+			try (var result = bounded.evaluate()) {
+				var subjects = result.stream().map(row -> row.getValue("s").stringValue()).toList();
+				assertThat(subjects).hasSize(8191);
+				assertThat(subjects.stream().filter(("urn:record:" + (7777 % 4096))::equals).count()).isEqualTo(1);
+			}
+			assertThat(bounded.explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalPagesAmbiguousActual=1", "packedFusedFiltersActual=");
 			if (route.equals("nestedLoop")) {
 				assertThat(plan).contains("PAGE_FILTER[direction=object-to-subject]");
 			} else if (route.endsWith("Interpreted")) {

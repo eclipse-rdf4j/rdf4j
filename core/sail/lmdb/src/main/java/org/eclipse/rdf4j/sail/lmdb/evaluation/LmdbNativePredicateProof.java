@@ -18,6 +18,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePagePredicate.IntegerTest;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
@@ -442,6 +443,46 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
+	// Compile the same promoted cuts for shards and pages. Negation is safe here because
+	// each leaf has already been proved total. A zero decision always requires the residual.
+	private static IntegerTest integerTest(PackedCondition proof) {
+		if (proof instanceof BoundNot not) {
+			var child = integerTest(not.operand);
+			return child == null ? null : (min, max) -> -child.applyAsLong(min, max);
+		}
+		if (proof instanceof BoundJunction both) {
+			var left = integerTest(both.left);
+			if (left == null) {
+				return null;
+			}
+			var right = integerTest(both.right);
+			if (right == null) {
+				return null;
+			}
+			return both.and ? (min, max) -> Math.min(left.applyAsLong(min, max), right.applyAsLong(min, max))
+					: (min, max) -> Math.max(left.applyAsLong(min, max), right.applyAsLong(min, max));
+		}
+		if (!(proof instanceof PackedTest cut) || cut.type != ValueIds.T_ORD_INTEGER) {
+			return null;
+		}
+		if (cut.interval()) {
+			// Equal endpoints alone cannot exclude an interior match or a promotion collision.
+			int inside = cut.op == CompareOp.EQ ? 1 : -1;
+			return (min, max) -> {
+				long low = ValueIds.getValue(min);
+				long high = ValueIds.getValue(max);
+				if (cut.threshold == cut.upper || high < cut.threshold || low >= cut.upper) {
+					return -inside;
+				}
+				return low >= cut.threshold && high < cut.upper ? inside : 0;
+			};
+		}
+		return (min, max) -> {
+			boolean first = cut.matches(min);
+			return first == cut.matches(max) ? first ? 1 : -1 : 0;
+		};
+	}
+
 	private static SlotPlan fuse(SlotPlan input, SlotPlan producers, PatternPlan producer,
 			NativeBooleanFilter original, int slot, PackedCondition proof, RowState row) {
 		long mask = 1L << slot;
@@ -454,7 +495,10 @@ final class LmdbNativePredicateProof {
 				}
 			}
 		}
-		NativeBooleanFilter fused = new PackedFilter(slot, proof, LmdbNativePagePredicate.compile(original, slot),
+		var integer = integerTest(proof);
+		var page = integer == null ? LmdbNativePagePredicate.compile(original, slot)
+				: new LmdbNativePagePredicate(false, integer);
+		NativeBooleanFilter fused = new PackedFilter(slot, proof, page,
 				LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget) ? row.telemetryTarget : null);
 		if (original instanceof RecordingNativeBooleanFilter recording) {
 			fused = new RecordingNativeBooleanFilter(fused, recording.filter, recording.statistics, recording.adaptive);
