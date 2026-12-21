@@ -32,7 +32,6 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.InsertData;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
-import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailConnectionListener;
 import org.eclipse.rdf4j.sail.UpdateContext;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
@@ -170,10 +169,38 @@ class LmdbMutationDatasetGrowthTest {
 		}
 	}
 
+	@ParameterizedTest
+	@EnumSource(value = IsolationLevels.class, names = { "READ_COMMITTED", "SNAPSHOT_READ", "SNAPSHOT",
+			"SERIALIZABLE" })
+	void explicitUpdateAcquiresItsDatasetBeforeTheFirstMutation(IsolationLevels level) {
+		TxnManager triples = store.getBackingStore().getTripleStore().getTxnManager();
+		try (NotifyingSailConnection updating = store.getConnection()) {
+			updating.begin(level);
+			UpdateContext update = new UpdateContext(new InsertData(""), null, EmptyBindingSet.getInstance(), true);
+			Thread caller = Thread.currentThread();
+			List<TxnManager.Txn> acquired = new ArrayList<>();
+			triples.setAdmissionObserverForTest(txn -> {
+				if (Thread.currentThread() == caller) {
+					acquired.add(txn);
+				}
+			});
+			try {
+				updating.startUpdate(update);
+			} finally {
+				triples.setAdmissionObserverForTest(null);
+			}
+			assertTrue(acquired.stream().anyMatch(txn -> !txn.isClosed() && !txn.isIdle()),
+					"startUpdate must hold its eager snapshot even before a pure insertion");
+			updating.endUpdate(update);
+			updating.rollback();
+		}
+	}
+
 	/** The calls of a running INSERT DATA and DELETE DATA, which read no WHERE result while they write. */
 	@ParameterizedTest
-	@CsvSource({ "READ_COMMITTED,false", "READ_COMMITTED,true", "SNAPSHOT_READ,false", "SNAPSHOT_READ,true" })
-	void runningUpdateDoesNotBlockGrowth(IsolationLevels level, boolean listener) {
+	@CsvSource({ "READ_COMMITTED,false,false", "READ_COMMITTED,true,false", "SNAPSHOT_READ,false,false",
+			"SNAPSHOT_READ,true,false", "READ_COMMITTED,true,true", "SNAPSHOT_READ,true,true" })
+	void runningUpdateDoesNotBlockGrowth(IsolationLevels level, boolean listener, boolean includeInferred) {
 		List<Statement> added = new ArrayList<>();
 		List<Statement> removed = new ArrayList<>();
 		try (NotifyingSailConnection updating = store.getConnection()) {
@@ -191,7 +218,8 @@ class LmdbMutationDatasetGrowthTest {
 				});
 			}
 			updating.begin(level);
-			UpdateContext update = new UpdateContext(new InsertData(""), null, EmptyBindingSet.getInstance(), false);
+			UpdateContext update = new UpdateContext(new InsertData(""), null, EmptyBindingSet.getInstance(),
+					includeInferred);
 			updating.startUpdate(update);
 			updating.addStatement(update, FIRST, PREDICATE, FIRST);
 
@@ -213,11 +241,7 @@ class LmdbMutationDatasetGrowthTest {
 		assertStored(SEEDED, false);
 	}
 
-	/**
-	 * Busy writers reopen their snapshots while another commit grows the maps. An upgrade that meets a started growth
-	 * may still report its documented conflict and is retried; a commit must never need a retry because of those
-	 * snapshots.
-	 */
+	/** Fresh transactions must be able to start writing during growth without an application retry. */
 	@ParameterizedTest
 	@EnumSource(value = IsolationLevels.class, names = { "READ_COMMITTED", "SNAPSHOT_READ" })
 	void busyWritersWithListenersDoNotFailGrowth(IsolationLevels level) throws Exception {
@@ -241,9 +265,12 @@ class LmdbMutationDatasetGrowthTest {
 						});
 						for (int round = 0; round < rounds; round++) {
 							String prefix = "urn:busy:" + writer + ":" + round + ":";
-							while (!tryCommit(connection, level, prefix, statements)) {
-								Thread.onSpinWait();
+							connection.begin(level);
+							for (int i = 0; i < statements; i++) {
+								connection.addStatement(VF.createIRI(prefix + i), PREDICATE,
+										VF.createLiteral(prefix + i));
 							}
+							connection.commit();
 						}
 					}
 					return null;
@@ -258,22 +285,6 @@ class LmdbMutationDatasetGrowthTest {
 		}
 	}
 
-	private static boolean tryCommit(NotifyingSailConnection connection, IsolationLevels level, String prefix,
-			int statements) {
-		connection.begin(level);
-		try {
-			for (int i = 0; i < statements; i++) {
-				connection.addStatement(VF.createIRI(prefix + i), PREDICATE, VF.createLiteral(prefix + i));
-			}
-			connection.commit();
-			return true;
-		} catch (SailConflictException frozenUpgrade) {
-			connection.rollback();
-			return false;
-		}
-	}
-
-	/** Opens no reader afterwards: a scheduled growth may hold back new transactions until the idle writer finishes. */
 	private void commitWithGrowth(IsolationLevels level) {
 		TripleStore triples = store.getBackingStore().getTripleStore();
 		long before = triples.mapSizeBytes();

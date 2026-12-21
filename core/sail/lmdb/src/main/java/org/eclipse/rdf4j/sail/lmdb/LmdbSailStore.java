@@ -1846,15 +1846,51 @@ class LmdbSailStore implements SailStore {
 					valueStore.mapSizeBytes(), valueStore.committedHighWaterBytes());
 		}
 
+		/**
+		 * Called with the coordinator locked. Pending views signal us when ready, and child query views are never
+		 * retired.
+		 */
+		private void awaitWriterDrain(GrowthEpisode current) throws InterruptedException {
+			List<ReadViewLease> candidates = new ArrayList<>();
+			while (episode == current && !shuttingDown && (current.replayOnly ? current.attempts > 1 : hasWriters())) {
+				if (current.phase == GrowthPhase.DRAIN_WRITERS) {
+					for (ReadViewLease view : views.keySet()) {
+						ReadAttemptLease attempt = view.writerDependency;
+						if (!view.pending && blocksEmergency(view) && attempt == view.attempt
+								&& !attempt.preparing && attempt.owner instanceof LmdbStoreConnection connection
+								&& connection.canReleaseMutationDataset(attempt)) {
+							candidates.add(view);
+						}
+					}
+				}
+				if (candidates.isEmpty()) {
+					changed.await();
+					continue;
+				}
+				// Never acquire connection locks under the coordinator. A successful close signals changed
+				// before we reacquire the lock, so recheck the drain directly in that case.
+				lock.unlock();
+				try {
+					for (ReadViewLease view : candidates) {
+						requestIdleViewRelease(null, view);
+					}
+				} finally {
+					lock.lock();
+				}
+				if (episode == current && !shuttingDown && candidates.stream().noneMatch(ReadViewLease::isClosed)) {
+					// A mutation can finish using its cached dataset without closing it or signaling the coordinator.
+					changed.awaitNanos(TimeUnit.MILLISECONDS.toNanos(10));
+				}
+				candidates.clear();
+			}
+		}
+
 		private void driveGrowth(GrowthEpisode requestedEpisode) {
 			Throwable failure = null;
 			lock.lock();
 			try {
 				growthThread = Thread.currentThread();
-				while (episode == requestedEpisode && !shuttingDown
-						&& (requestedEpisode.replayOnly ? requestedEpisode.attempts > 1 : hasWriters())) {
-					changed.await();
-				}
+				awaitWriterDrain(requestedEpisode);
 				if (episode != requestedEpisode || shuttingDown) {
 					failure = new CancellationException("LMDB growth task stopped");
 				} else if (!requestedEpisode.replayOnly) {
@@ -1866,6 +1902,8 @@ class LmdbSailStore implements SailStore {
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 				failure = e;
+			} catch (RuntimeException | Error releaseFailure) {
+				failure = releaseFailure;
 			} finally {
 				lock.unlock();
 			}

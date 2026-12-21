@@ -163,7 +163,8 @@ class LmdbGrowthUpgradeTest {
 	}
 
 	@ParameterizedTest
-	@EnumSource(value = IsolationLevels.class, names = { "SNAPSHOT_READ", "SNAPSHOT", "SERIALIZABLE" })
+	@EnumSource(value = IsolationLevels.class, names = { "READ_COMMITTED", "SNAPSHOT_READ", "SNAPSHOT",
+			"SERIALIZABLE" })
 	@Timeout(value = 45, unit = TimeUnit.SECONDS)
 	void untouchedTransactionWaitsForReaderDrainBeforeFirstWrite(IsolationLevels isolation,
 			@TempDir Path dataDirectory) throws Exception {
@@ -250,7 +251,7 @@ class LmdbGrowthUpgradeTest {
 	}
 
 	@ParameterizedTest
-	@EnumSource(value = IsolationLevels.class, names = { "SNAPSHOT_READ", "SNAPSHOT" })
+	@EnumSource(value = IsolationLevels.class, names = { "READ_COMMITTED", "SNAPSHOT_READ", "SNAPSHOT" })
 	@Timeout(value = 45, unit = TimeUnit.SECONDS)
 	void upgradeAfterWriterDrainTransitionFailsPromptlyWithRetryableConflict(IsolationLevels isolation,
 			@TempDir Path dataDirectory) throws Exception {
@@ -274,7 +275,7 @@ class LmdbGrowthUpgradeTest {
 					try (CloseableIteration<? extends Statement> rows = owner.getStatements(
 							SEED_SUBJECT, SEED_PREDICATE, SEED_OBJECT, false)) {
 						assertTrue(rows.hasNext());
-						if (isolation == IsolationLevels.SNAPSHOT_READ) {
+						if (isolation != IsolationLevels.SNAPSHOT) {
 							// An operation-scoped read still counts after it releases its native snapshot.
 							rows.close();
 						}

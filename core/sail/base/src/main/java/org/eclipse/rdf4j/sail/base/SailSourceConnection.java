@@ -1070,27 +1070,15 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 */
 	@InternalUseOnly
 	protected final void releaseReadDatasetsBeforePrepare() throws SailException {
-		List<SailDataset> toCloseDatasets = new ArrayList<>();
+		List<SailDataset> toCloseDatasets;
 		datasetsLock.lock();
 		try {
-			toCloseDatasets.addAll(datasets.values());
-			datasets.clear();
-			if (explicitOnlyDataset != null) {
-				toCloseDatasets.add(explicitOnlyDataset);
-				explicitOnlyDataset = null;
-			}
-			if (inferredOnlyDataset != null) {
-				toCloseDatasets.add(inferredOnlyDataset);
-				inferredOnlyDataset = null;
-			}
+			toCloseDatasets = detachMutationDatasets();
 		} finally {
 			datasetsLock.unlock();
 		}
 
-		Throwable failure = null;
-		for (SailDataset dataset : toCloseDatasets) {
-			failure = closeResource(failure, dataset);
-		}
+		Throwable failure = closeMutationDatasets(toCloseDatasets);
 		failure = retireSharedReadDatasets(failure, false);
 		SailSource transactionBranch = includeInferredBranch;
 		if (transactionBranch != null) {
@@ -1137,27 +1125,47 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 					|| level.isCompatibleWith(IsolationLevels.SNAPSHOT)) {
 				return false;
 			}
-			List<SailDataset> idle = new ArrayList<>(datasets.values());
-			datasets.clear();
-			if (explicitOnlyDataset != null) {
-				idle.add(explicitOnlyDataset);
-				explicitOnlyDataset = null;
+			if (store instanceof SnapshotSailStore snapshotStore) {
+				try (SailClosable guard = snapshotStore.tryLockForDatasetRelease()) {
+					return guard == null || releaseMutationDatasets();
+				}
 			}
-			if (inferredOnlyDataset != null) {
-				idle.add(inferredOnlyDataset);
-				inferredOnlyDataset = null;
-			}
-			Throwable failure = null;
-			for (SailDataset dataset : idle) {
-				failure = closeResource(failure, dataset);
-			}
-			if (failure != null) {
-				rethrow(failure);
-			}
-			return !idle.isEmpty();
+			return releaseMutationDatasets();
 		} finally {
 			datasetsLock.unlock();
 		}
+	}
+
+	private boolean releaseMutationDatasets() {
+		List<SailDataset> idle = detachMutationDatasets();
+		Throwable failure = closeMutationDatasets(idle);
+		if (failure != null) {
+			rethrow(failure);
+		}
+		return !idle.isEmpty();
+	}
+
+	private List<SailDataset> detachMutationDatasets() {
+		assert datasetsLock.isHeldByCurrentThread();
+		List<SailDataset> detached = new ArrayList<>(datasets.values());
+		datasets.clear();
+		if (explicitOnlyDataset != null) {
+			detached.add(explicitOnlyDataset);
+			explicitOnlyDataset = null;
+		}
+		if (inferredOnlyDataset != null) {
+			detached.add(inferredOnlyDataset);
+			inferredOnlyDataset = null;
+		}
+		return detached;
+	}
+
+	private static Throwable closeMutationDatasets(List<SailDataset> detached) {
+		Throwable failure = null;
+		for (SailDataset dataset : detached) {
+			failure = closeResource(failure, dataset);
+		}
+		return failure;
 	}
 
 	private void closeTransactionBranchesForReadReplay() throws SailException {

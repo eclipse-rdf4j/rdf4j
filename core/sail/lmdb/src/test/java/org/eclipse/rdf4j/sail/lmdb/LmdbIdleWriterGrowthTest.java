@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
 import org.eclipse.rdf4j.sail.SailConnectionListener;
+import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -192,6 +193,60 @@ class LmdbIdleWriterGrowthTest {
 		}
 	}
 
+	@Test
+	void growthCannotReenterAnActiveListenerDataset(@TempDir Path dir) {
+		var repository = repository(dir);
+		try (var peer = repository.getConnection()) {
+			AtomicInteger callbacks = new AtomicInteger();
+			((NotifyingSailConnection) peer.getSailConnection()).addConnectionListener(new Listener() {
+				@Override
+				public void statementAdded(Statement statement) {
+					if (callbacks.incrementAndGet() == 1) {
+						assertRetryRequired(repository);
+					}
+				}
+			});
+			peer.begin(IsolationLevels.SNAPSHOT_READ);
+			peer.add(RDF.TYPE, RDF.TYPE, RDF.PROPERTY, RDF.TYPE, RDF.PROPERTY);
+			peer.commit();
+			assertEquals(2, callbacks.get());
+			assertEquals(2, peer.size());
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = IsolationLevels.class, names = { "READ_COMMITTED", "SNAPSHOT_READ" })
+	void scheduledGrowthReleasesIdleListenerDataset(IsolationLevels level, @TempDir Path dir) throws Exception {
+		var repository = repository(dir);
+		try (var idle = repository.getConnection();
+				var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+			var backing = ((LmdbStore) repository.getSail()).getBackingStore();
+			var listener = new Listener();
+			((NotifyingSailConnection) idle.getSailConnection()).addConnectionListener(listener);
+			idle.begin(level);
+			idle.add(RDF.TYPE, RDF.TYPE, RDF.PROPERTY);
+			try (var warning = backing.beginMapGrowthWarning(new Object())) {
+				var finished = executor.submit(() -> backing.awaitGrowthEnd(warning.token()));
+				try {
+					finished.get(5, TimeUnit.SECONDS);
+				} finally {
+					finished.cancel(true);
+				}
+			}
+			try (var reader = repository.getConnection()) {
+				assertEquals(0, reader.size());
+			}
+			idle.add(RDFS.LABEL, RDF.TYPE, RDF.PROPERTY);
+			idle.commit();
+			assertEquals(2, listener.added.get());
+			assertEquals(2, idle.size());
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	private static void assertRetryRequired(SailRepository repository) {
 		Throwable failure = assertThrows(RepositoryException.class, () -> grow(repository));
 		while (failure.getCause() != null) {
@@ -235,6 +290,56 @@ class LmdbIdleWriterGrowthTest {
 			assertEquals(commit ? 2 : 0, other.size());
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	@Test
+	void scheduledReleaseDoesNotWaitOnAPreparedPublisher(@TempDir Path dir) throws Exception {
+		var checked = new CountDownLatch(1);
+		var store = new LmdbStore(dir.toFile(), new LmdbStoreConfig()
+				.setTripleDBSize(1 << 20)
+				.setValueDBSize(1 << 20)) {
+			@Override
+			protected NotifyingSailConnection getConnectionInternal() {
+				return new LmdbStoreConnection(this) {
+					@Override
+					boolean releaseIdleMutationDataset(LmdbSailStore.ReadAttemptLease expected,
+							LmdbSailStore.ReadViewLease view) {
+						boolean retry = super.releaseIdleMutationDataset(expected, view);
+						checked.countDown();
+						return retry;
+					}
+				};
+			}
+		};
+		store.init();
+		try (var idle = store.getConnection(); var publisher = store.getConnection()) {
+			idle.begin(IsolationLevels.SNAPSHOT_READ);
+			assertTrue(((InferencerConnection) idle).addInferredStatement(RDF.TYPE, RDF.TYPE, RDF.PROPERTY));
+			publisher.begin(IsolationLevels.SNAPSHOT_READ);
+			for (int i = 0; i < 20_000; i++) {
+				publisher.addStatement(VF.createIRI("urn:publisher:" + i), RDFS.LABEL, VF.createLiteral("value " + i));
+			}
+			publisher.prepare();
+			var backing = store.getBackingStore();
+			try (var warning = backing.beginMapGrowthWarning(new Object())) {
+				try {
+					assertTrue(checked.await(5, TimeUnit.SECONDS),
+							"scheduled cleanup must give the prepared publisher a chance to release both datasets");
+					publisher.commit();
+				} finally {
+					if (publisher.isActive()) {
+						publisher.rollback();
+					}
+				}
+				backing.awaitGrowthEnd(warning.token());
+			}
+			assertTrue(backing.getTripleStore().mapSizeBytes() > 1 << 20);
+			idle.commit();
+			assertEquals(20_000, idle.size());
+			assertTrue(idle.hasStatement(RDF.TYPE, RDF.TYPE, RDF.PROPERTY, true));
+		} finally {
+			store.shutDown();
 		}
 	}
 

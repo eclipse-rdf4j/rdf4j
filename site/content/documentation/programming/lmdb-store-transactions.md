@@ -134,7 +134,7 @@ already read data gets a retryable conflict on its first write, even if it close
 can instead wait for admission on its first write, just as it would at `begin()`.
 
 At `READ_COMMITTED` and `SNAPSHOT_READ`, direct writes, inferred writes and SPARQL updates can keep read datasets
-between mutations. An explicit update acquires its dataset when the update starts. During commit recovery, LMDB
+between mutations. An explicit update acquires its dataset when the update starts. During writer drain or commit recovery, LMDB
 can release idle mutation datasets and reopen them when a later mutation needs to read. Buffered changes stay
 private and callbacks are not repeated. A running query or update's `WHERE` result can still prevent growth, as
 can a `SNAPSHOT` or `SERIALIZABLE` writer's transaction snapshot.
