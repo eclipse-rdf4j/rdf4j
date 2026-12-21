@@ -663,6 +663,11 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		return p != null && pages == p.pages ? p.lexicalRuns(page) : null;
 	}
 
+	LmdbCharacterSummary characters(long ordinal, int plane) {
+		var domain = eager(ordinal, plane);
+		return domain == null ? null : domain.characters;
+	}
+
 	LmdbLanguageHistogram languages(long ordinal, int plane) {
 		var domain = eager(ordinal, plane);
 		return domain == null ? null : domain.languages;

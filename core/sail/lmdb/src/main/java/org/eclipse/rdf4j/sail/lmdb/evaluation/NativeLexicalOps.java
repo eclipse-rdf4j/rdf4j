@@ -20,6 +20,7 @@ import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalPipeline.Sink;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalPipeline.Stage;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
 import org.lwjgl.system.MemoryUtil;
@@ -98,6 +99,20 @@ final class NativeLexicalOps {
 
 	int kind() {
 		return pipeline == null ? kind.ordinal() : Kind.values().length;
+	}
+
+	CharacterMeasure characterMeasure() {
+		if (pipeline != null || needle.length != 1 || needle[0] >= 128) {
+			return null;
+		}
+		return switch (kind) {
+		case BEFORE -> CharacterMeasure.BEFORE;
+		case AFTER -> CharacterMeasure.AFTER;
+		case STARTS -> CharacterMeasure.STARTS;
+		case ENDS -> CharacterMeasure.ENDS;
+		case CONTAINS -> CharacterMeasure.CONTAINS;
+		default -> null;
+		};
 	}
 
 	String startsNeedle() {

@@ -252,12 +252,19 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			runs = LmdbAdjacencyPlane.isOutgoing(plane) ? null : new LmdbLexicalRuns[index.pageCount()];
 		}
 
+		// Complete small predicates are cheap to scan. A boundary can be a tiny tail of a
+		// large predicate split across build ranges, so include it even for one root.
+		private static boolean collect(ImmutablePagedQuadCsfIndex.KeyDomain domain, int first, int words) {
+			return domain.keyCount() >= 1024 || first == 0 || first + domain.pageCount() * WORDS == words;
+		}
+
 		Chunk next() {
 			while (predicate < index.predicateCount()) {
 				var domain = index.keyDomain(predicate, plane);
 				long end = Math.min(page + CHUNK, domain.pageCount());
 				if (page < end) {
-					Chunk chunk = new Chunk(domain.pageCursor(page, end), this, offset, predicate * 4 + plane);
+					Chunk chunk = new Chunk(domain.pageCursor(page, end), this, offset, predicate * 4 + plane,
+							collect(domain, offset - Math.toIntExact(page * WORDS), data.length));
 					offset += (int) (end - page) * WORDS;
 					page = end;
 					return chunk;
@@ -269,7 +276,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 	}
 
-	private record Chunk(ImmutablePagedQuadCsfIndex.PageCursor cursor, Fragment fragment, int offset, int slot) {
+	private record Chunk(ImmutablePagedQuadCsfIndex.PageCursor cursor, Fragment fragment, int offset, int slot,
+			boolean characters) {
+		void bind(LmdbLexicalAccumulator acc, LmdbLanguageHistogram.Worker worker, boolean iri) {
+			boolean incoming = !iri && fragment.runs != null;
+			acc.collectLanguages(incoming ? worker.plane(slot) : null);
+			acc.collectCharacters(incoming && characters ? worker.characters(slot) : null);
+		}
 	}
 
 	// ID_KEY is followed by an order-preserving unsigned Varint. Merge by the raw encoded ID,
@@ -283,9 +296,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long key;
 
 		final int slot;
+		final boolean characters;
 
 		Head(Fragment fragment, ImmutablePagedQuadCsfIndex.KeyDomain domain, int offset, int slot) {
 			this.slot = slot;
+			characters = Fragment.collect(domain, offset, fragment.data.length);
 			this.fragment = fragment;
 			this.domain = domain;
 			this.offset = offset;
@@ -350,7 +365,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				return null;
 			}
 			Chunk chunk = new Chunk(head.domain.pageCursor(head.page, head.page + 1), head.fragment, head.offset,
-					head.slot);
+					head.slot, head.characters);
 			head.page++;
 			head.offset += WORDS;
 			head.advance();
@@ -406,7 +421,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			row = 0;
 			key = input.cursor.rootAt(0);
 			iri = input.cursor.kindQuads(true, ValueIds.TERM_KIND_IRI) != 0;
-			accumulator.collectLanguages(!iri && input.fragment.runs != null ? languages.plane(input.slot) : null);
+			input.bind(accumulator, languages, iri);
 			accumulator.reset();
 			beforeDictionary = accumulator.dictionaryReads();
 			beforeInline = accumulator.inlineReads();
@@ -635,7 +650,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					long iris = cursor.kindQuads(true, ValueIds.TERM_KIND_IRI);
 					boolean resources = iris + cursor.kindQuads(true, ValueIds.TERM_KIND_BNODE) == cursor.quads();
 					boolean iri = iris > 0 || resources;
-					acc.collectLanguages(!iri && fragment.runs != null ? languages.plane(chunk.slot) : null);
+					chunk.bind(acc, languages, iri);
 					physicalRoots += cursor.roots();
 					int result;
 					acc.beginWindow();
@@ -687,6 +702,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			}
 			if (reduce) {
 				acc.collectLanguages(null);
+				acc.collectCharacters(null);
 				acc.collectRuns(null);
 				reduce(acc);
 			}
@@ -989,7 +1005,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				var domain = table.plane(slot);
 				if (languageWorkers != null && !LmdbAdjacencyPlane.isOutgoing(plane) && complete
 						&& domain != null && domain.literals == expected && expected > 0) {
-					domain.languages = languageWorkers.combine(slot, base.csfBase().quadCount(p, plane));
+					long quads = base.csfBase().quadCount(p, plane);
+					domain.languages = languageWorkers.combine(slot, quads);
+					domain.characters = languageWorkers.combineCharacters(slot, quads);
+					if (domain.characters != null) {
+						domain.bytes += domain.characters.bytes();
+						table.bytes += domain.characters.bytes();
+					}
 					if (domain.languages != null && domain.languages.coveredByPageTags()) {
 						domain.languages.close();
 						domain.languages = null;

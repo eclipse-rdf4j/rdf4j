@@ -77,6 +77,11 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	}
 
 	private LmdbLanguageHistogram languages;
+	private LmdbCharacterSummary characters;
+
+	void collectCharacters(LmdbCharacterSummary characters) {
+		this.characters = characters;
+	}
 
 	void collectLanguages(LmdbLanguageHistogram languages) {
 		this.languages = languages;
@@ -170,6 +175,9 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		if (histogram != null && !histogram.adjust(tag, languageTagLength(), delta)) {
 			return false;
 		}
+		if (characters != null) {
+			characters.add(current, units, points, delta);
+		}
 		words[5] += change;
 		if (words[6] < 0 && language && tagSize == 2) {
 			int code = tagCode();
@@ -240,6 +248,9 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			}
 		} else {
 			languageMin = languageMax = 0;
+		}
+		if (characters != null && weight > 0) {
+			characters.add(current, units, points, weight);
 		}
 		if (languages != null && weight > 0) {
 			languages.add(tag, languageTagLength(), weight);

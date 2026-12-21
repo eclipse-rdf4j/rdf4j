@@ -197,13 +197,15 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		private final LmdbAdjacencyMemoryAccount account;
 		private final Charge directory;
 		private final LmdbLanguageHistogram[] slots;
+		private final LmdbCharacterSummary[] characters;
 		private final Worker next;
 
 		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next) {
 			this.account = account;
 			this.next = next;
-			directory = account.tryCharge(MemoryKind.BUILD_COUNTERS, 128L + 8L * length);
+			directory = account.tryCharge(MemoryKind.BUILD_COUNTERS, 128L + 16L * length);
 			slots = directory == null ? null : new LmdbLanguageHistogram[length];
+			characters = directory == null ? null : new LmdbCharacterSummary[length];
 		}
 
 		LmdbLanguageHistogram plane(int slot) {
@@ -214,6 +216,40 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 				slots[slot] = create(account, MemoryKind.BUILD_COUNTERS);
 			}
 			return slots[slot];
+		}
+
+		LmdbCharacterSummary characters(int slot) {
+			if (characters == null) {
+				return null;
+			}
+			if (characters[slot] == null) {
+				characters[slot] = LmdbCharacterSummary.create(account, MemoryKind.BUILD_COUNTERS);
+			}
+			return characters[slot];
+		}
+
+		LmdbCharacterSummary combineCharacters(int slot, long quads) {
+			if (quads < 1024) {
+				return null;
+			}
+			LmdbCharacterSummary result = null;
+			for (Worker w = this; w != null; w = w.next) {
+				var part = w.characters == null ? null : w.characters[slot];
+				if (part != null) {
+					if (result == null) {
+						result = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
+						if (result == null) {
+							return null;
+						}
+					}
+					result.merge(part);
+				}
+			}
+			if (result != null && !result.covers(quads)) {
+				result.close();
+				return null;
+			}
+			return result;
 		}
 
 		LmdbLanguageHistogram combine(int slot, long quads) {
@@ -253,6 +289,11 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			for (Worker w = this; w != null; w = w.next) {
 				if (w.slots != null) {
 					for (var part : w.slots) {
+						if (part != null) {
+							part.close();
+						}
+					}
+					for (var part : w.characters) {
 						if (part != null) {
 							part.close();
 						}

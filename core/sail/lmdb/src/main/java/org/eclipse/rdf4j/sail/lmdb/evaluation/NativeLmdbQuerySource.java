@@ -1690,6 +1690,21 @@ public interface NativeLmdbQuerySource {
 			return false;
 		}
 
+		@InternalUseOnly
+		enum CharacterMeasure {
+			BEFORE,
+			AFTER,
+			STARTS,
+			ENDS,
+			CONTAINS
+		}
+
+		/** Exact weighted sum for a single ASCII delimiter, or -1 without full incoming coverage. */
+		@InternalUseOnly
+		default long lexicalCharacterSum(int ascii, CharacterMeasure measure) {
+			return -1;
+		}
+
 		/** Exact sum of code point lengths weighted by quads. Page -1 addresses the entire incoming domain. */
 		@InternalUseOnly
 		default long lexicalLengthSum(long page) {

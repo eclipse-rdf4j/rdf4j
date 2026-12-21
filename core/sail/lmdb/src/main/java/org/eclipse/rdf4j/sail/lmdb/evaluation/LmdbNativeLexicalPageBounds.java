@@ -102,7 +102,10 @@ final class LmdbNativeLexicalPageBounds {
 
 	// A cached total is usable only for a complete, unrestricted domain. Filtered, partial and disjoint
 	// worker domains may still reduce individual pages via the shared kernel page program.
-	static BigInteger lengthSum(ExtensionPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+	record LexicalSum(BigInteger value, String path) {
+	}
+
+	static LexicalSum lexicalSum(ExtensionPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
 		if (aggregates.length != 1 || aggregates[0].kind != AggKind.SUM || aggregates[0].distinct
 				|| aggregates[0].resultDemand != NativeAggregateResultDemand.FULL_VALUE
 				|| input.copies.length != 1 || input.copies[0].targetSlot != aggregates[0].slot
@@ -112,8 +115,12 @@ final class LmdbNativeLexicalPageBounds {
 		}
 		var binding = new LmdbNativeKernelBindings.BindHook(input.copies[0], new int[] { pattern.o.slot });
 		var recipe = binding.lexicalInteger();
-		if (!binding.registerInput || recipe == null || recipe.operation() != NativeLexicalOps.LENGTH
+		if (!binding.registerInput || recipe == null
 				|| recipe.slot() != pattern.o.slot || binding.scalarPlan().dependencyMask() != (1L << recipe.slot())) {
+			return null;
+		}
+		var measure = recipe.operation().characterMeasure();
+		if (measure == null && recipe.operation() != NativeLexicalOps.LENGTH) {
 			return null;
 		}
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
@@ -123,6 +130,14 @@ final class LmdbNativeLexicalPageBounds {
 			row.cancellation.check();
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, false)) {
+				if (measure != null) {
+					long sum = view == null ? -1 : view.lexicalCharacterSum(recipe.operation().point(0), measure);
+					if (sum < 0) {
+						return null;
+					}
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateCharacterSumsActual", 1);
+					return new LexicalSum(BigInteger.valueOf(sum), "adjacencyLexicalCharacter");
+				}
 				// An exact whole-domain sum requires neither key enumeration nor a merged page directory.
 				long total = view == null ? -1 : view.lexicalLengthSum(-1);
 				if (total < 0) {
@@ -136,7 +151,7 @@ final class LmdbNativeLexicalPageBounds {
 						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLengthSumsActual", 1);
 					}
 				}
-				return BigInteger.valueOf(total);
+				return new LexicalSum(BigInteger.valueOf(total), "adjacencyLexicalLength");
 			}
 		}
 	}

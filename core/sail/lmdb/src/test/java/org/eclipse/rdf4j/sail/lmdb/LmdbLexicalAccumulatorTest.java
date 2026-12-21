@@ -27,11 +27,44 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbLexicalAccumulatorTest {
+	@Test
+	void characterWorkersRequireCoverageAndRefundRetainedSnapshots() {
+		var account = new LmdbAdjacencyMemoryAccount(32768);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null);
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, first)) {
+			char[] label = "🌲aAaa".toCharArray();
+			first.characters(1).add(label, label.length, 5, 1024);
+			last.characters(1).add(label, label.length, 5, 512);
+			assertNull(last.combineCharacters(1, 1537));
+			try (var result = last.combineCharacters(1, 1536);
+					var retained = result.retain();
+					var copy = result.copyForFold(account)) {
+				assertEquals(1536, result.sum('a', CharacterMeasure.BEFORE));
+				assertEquals(4608, result.sum('a', CharacterMeasure.AFTER));
+				assertEquals(1536, result.sum('A', CharacterMeasure.CONTAINS));
+				assertEquals(0, result.sum('A', CharacterMeasure.ENDS));
+				assertEquals(1536, result.sum('a', CharacterMeasure.ENDS));
+				assertEquals(0, result.sum('a', CharacterMeasure.STARTS));
+				assertEquals(-1, result.sum(128, CharacterMeasure.ENDS));
+				copy.add(label, label.length, 5, -512);
+				assertEquals(1024, copy.sum('a', CharacterMeasure.ENDS));
+				assertEquals(1536, retained.sum('a', CharacterMeasure.ENDS));
+				assertNull(result.copyForFold(new LmdbAdjacencyMemoryAccount(1)));
+			}
+			first.characters(1).add(label, label.length + 1, 6, 1);
+			assertNull(last.combineCharacters(1, 1536));
+			last.characters(2).add(label, label.length, 5, Long.MAX_VALUE);
+			assertNull(last.combineCharacters(2, Long.MAX_VALUE));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@Test
 	void languageHistogramRequiresEveryWeightAndRefundsBothOwners() {
 		var account = new LmdbAdjacencyMemoryAccount(8192);

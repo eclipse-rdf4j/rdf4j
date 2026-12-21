@@ -155,6 +155,73 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void weightedCharacterSumsUseCompleteLiteralDomains(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repository.getConnection(); var oracle = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:char");
+			var s = vf.createIRI("urn:subject");
+			for (var con : new SailRepositoryConnection[] { actual, oracle }) {
+				con.begin();
+				con.add(s, p, vf.createLiteral(""));
+				con.add(s, p, vf.createLiteral("a"));
+				for (int i = 0; i < 4096; i++) {
+					String label = "🌲" + i + (i % 3 == 0 ? "ab🐾a" : i % 3 == 1 ? "aaΩ" : "X");
+					var value = i % 2 == 0 ? vf.createLiteral(label, "en-gb") : vf.createLiteral(label);
+					con.add(s, p, value);
+					if (i % 5 == 0) {
+						con.add(s, p, value, p);
+					}
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String template = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (SUM(%s) AS ?n) "
+					+ "WHERE { ?s <urn:char> ?o }";
+			for (String expression : List.of("STRLEN(STRBEFORE(?o,'a'))", "STRLEN(STRAFTER(?o,'a'))",
+					"xsd:integer(STRENDS(?o,'a'))", "xsd:integer(STRSTARTS(?o,'a'))",
+					"xsd:integer(CONTAINS(?o,'a'))", "STRLEN(STRBEFORE(?o,'X'))",
+					"STRLEN(STRAFTER(?o,'!'))", "xsd:integer(STRENDS(STR(?o),'X'))")) {
+				String query = template.formatted(expression);
+				assertThat(languageCount(actual, query)).as(expression).isEqualTo(languageCount(oracle, query));
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(expression)
+						.contains("predicateCharacterSumsActual=1")
+						.doesNotContain("lexicalScanPagesActual=", "dictionaryBatchRootsActual=");
+			}
+			for (String expression : List.of("STRLEN(STRBEFORE(?o,'🐾'))", "STRLEN(STRAFTER(?o,'aa'))",
+					"xsd:integer(STRENDS(CONCAT(?o,'a'),'a'))")) {
+				String query = template.formatted(expression);
+				assertThat(languageCount(actual, query)).as(expression).isEqualTo(languageCount(oracle, query));
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("predicateCharacterSumsActual=");
+			}
+			for (var con : new SailRepositoryConnection[] { actual, oracle }) {
+				con.add(s, p, vf.createLiteral("a"), p);
+			}
+			String edited = template.formatted("xsd:integer(STRENDS(?o,'a'))");
+			assertThat(languageCount(actual, edited)).isEqualTo(languageCount(oracle, edited));
+			assertThat(actual.prepareTupleQuery(edited).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("predicateCharacterSumsActual=");
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			assertThat(languageCount(actual, edited)).isEqualTo(languageCount(oracle, edited));
+			assertThat(actual.prepareTupleQuery(edited).explain(Explanation.Level.Telemetry).toString())
+					.contains("predicateCharacterSumsActual=1");
+		} finally {
+			repository.shutDown();
+			generic.shutDown();
+		}
+	}
+
 	private static long languageCount(SailRepositoryConnection connection, String query) {
 		try (var rows = connection.prepareTupleQuery(query).evaluate()) {
 			long n = Long.parseLong(rows.next().getValue("n").stringValue());

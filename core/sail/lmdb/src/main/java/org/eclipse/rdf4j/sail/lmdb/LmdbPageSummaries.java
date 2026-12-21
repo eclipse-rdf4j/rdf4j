@@ -129,6 +129,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	static final class Plane {
 		LmdbLanguageHistogram languages;
+		LmdbCharacterSummary characters;
 		private final AtomicInteger refs = new AtomicInteger(1);
 		private final Charge directory;
 		private final Block[] blocks;
@@ -154,6 +155,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		void close() {
 			if (refs.decrementAndGet() == 0) {
+				if (characters != null) {
+					characters.close();
+				}
 				if (languages != null) {
 					languages.close();
 				}
@@ -399,6 +403,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 				// Splits and merges affect page boundaries but leave logical root extrema and tag counts intact.
 				target.min = source.min;
 				target.max = source.max;
+				if (source.characters != null) {
+					target.characters = source.characters.retain();
+					target.bytes += target.characters.bytes();
+					bytes += target.characters.bytes();
+				}
 				if (source.languages != null) {
 					target.languages = source.languages.retain();
 					target.bytes += target.languages.bytes();
@@ -416,6 +425,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()) {
 					merger.before = before;
 					merger.original = source;
+					if (source.characters != null) {
+						target.characters = source.characters.copyForFold(account);
+					}
 					if (source.languages != null) {
 						target.languages = source.languages.copyForFold(account);
 					}
@@ -428,11 +440,24 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (!worker.unavailable()) {
 					target.min = source.min;
 					target.max = source.max;
-					if (target.languages != null && target.languages.covers(domain.quadsBeforeKey(domain.keyCount()))) {
-						target.bytes += target.languages.bytes();
-						bytes += target.languages.bytes();
-					} else {
-						merger.discardAdjustment();
+					long quads = domain.quadsBeforeKey(domain.keyCount());
+					if (target.characters != null) {
+						if (target.characters.covers(quads)) {
+							target.bytes += target.characters.bytes();
+							bytes += target.characters.bytes();
+						} else {
+							target.characters.close();
+							target.characters = null;
+						}
+					}
+					if (target.languages != null) {
+						if (target.languages.covers(quads)) {
+							target.bytes += target.languages.bytes();
+							bytes += target.languages.bytes();
+						} else {
+							target.languages.close();
+							target.languages = null;
+						}
 					}
 				} else {
 					merger.discardAdjustment();
@@ -493,6 +518,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		void discardAdjustment() {
 			before = null;
+			if (target.characters != null) {
+				target.characters.close();
+				target.characters = null;
+			}
 			if (target.languages != null) {
 				target.languages.close();
 				target.languages = null;
@@ -556,7 +585,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				long delta = current.rootQuadCount(i) - old.rootQuadCount(i);
 				if (delta != 0) {
-					if (!worker.reweight(key, delta, words, target.languages)) {
+					worker.collectCharacters(target.characters);
+					boolean adjusted = worker.reweight(key, delta, words, target.languages);
+					worker.collectCharacters(null);
+					if (!adjusted) {
 						return false;
 					}
 					reweightedRoots++;

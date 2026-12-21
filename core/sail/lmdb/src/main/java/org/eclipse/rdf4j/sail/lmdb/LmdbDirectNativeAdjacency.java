@@ -1077,6 +1077,16 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public long lexicalCharacterSum(int ascii, CharacterMeasure measure) {
+		ensureOpen();
+		if (baseKeys == null || LmdbAdjacencyPlane.isOutgoing(plane) || !baseWeightsVisible()) {
+			return -1;
+		}
+		var summary = base.characters(basePredicateOrdinal, plane);
+		return summary == null ? -1 : summary.sum(ascii, measure);
+	}
+
+	@Override
 	public long lexicalLengthSum(long page) {
 		if (page == -1) {
 			ensureOpen();
