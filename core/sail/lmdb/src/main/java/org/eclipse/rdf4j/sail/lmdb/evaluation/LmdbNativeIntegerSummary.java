@@ -24,15 +24,28 @@ final class LmdbNativeIntegerSummary {
 	private LmdbNativeIntegerSummary() {
 	}
 
-	private static List<BindingSet> countRange(SlotPlan input, AggregateSpec count, RowState row) throws IOException {
+	private static List<BindingSet> countRange(SlotPlan input, AggregateSpec[] counts, RowState row)
+			throws IOException {
 		var filter = input instanceof FilterPlan f ? f : null;
 		if (!((filter == null ? input : filter.arg) instanceof PatternPlan pattern)
-				|| count.distinct || count.resultDemand != NativeAggregateResultDemand.FULL_VALUE
-				|| !count.isWildcardCount()
-						&& (count.slot < 0 || count.slot != pattern.s.slot && count.slot != pattern.o.slot)
 				|| !LmdbNativeValueRunExtrema.unrestrictedExceptRange(pattern)
 				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
+		}
+		// cleanInput checks canonical backing IDs. Each incoming root is one RDF object term,
+		// even when a row spans pages or several contexts contain the same subject and object.
+		for (var count : counts) {
+			if (count.kind != AggKind.COUNT || count.resultDemand != NativeAggregateResultDemand.FULL_VALUE) {
+				return null;
+			}
+			if (count.distinct) {
+				if (count.slot != pattern.o.slot) {
+					return null;
+				}
+			} else if (!count.isWildcardCount()
+					&& (count.slot < 0 || count.slot != pattern.s.slot && count.slot != pattern.o.slot)) {
+				return null;
+			}
 		}
 		LmdbKeyRange range = pattern.range;
 		if (filter != null) {
@@ -74,8 +87,11 @@ final class LmdbNativeIntegerSummary {
 				if (matches == null) {
 					return null;
 				}
-				var result = new QueryBindingSet(1);
-				result.addBinding(count.name, AggContext.integerLiteral(matches.quads()));
+				var result = new QueryBindingSet(counts.length);
+				for (var count : counts) {
+					result.addBinding(count.name,
+							AggContext.integerLiteral(count.distinct ? matches.roots() : matches.quads()));
+				}
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "objectRangeCountsActual", 1);
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyRangeRunsActual", matches.roots());
 				return List.of(result);
@@ -84,8 +100,8 @@ final class LmdbNativeIntegerSummary {
 	}
 
 	static List<BindingSet> reduce(SlotPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
-		if (aggregates.length == 1 && aggregates[0].kind == AggKind.COUNT) {
-			return countRange(input, aggregates[0], row);
+		if (aggregates.length > 0 && aggregates[0].kind == AggKind.COUNT) {
+			return countRange(input, aggregates, row);
 		}
 		if (!(input instanceof PatternPlan pattern) || aggregates.length == 0
 				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)) {

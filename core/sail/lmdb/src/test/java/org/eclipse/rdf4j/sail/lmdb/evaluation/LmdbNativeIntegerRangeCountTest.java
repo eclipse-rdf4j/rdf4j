@@ -137,6 +137,18 @@ class LmdbNativeIntegerRangeCountTest {
 			check(con, query.replace("?o >= 2147882675", "2147882675 <= ?o"), 3072, true);
 			check(con, query.replace("2147882675", "2325672138"), 0, true);
 			check(con, query.replace("2147882675", "-12"), 6144, true);
+			String distinct = query.replace("COUNT(?s)", "COUNT(DISTINCT ?o)");
+			check(con, distinct, 2048, true);
+			check(con, distinct.replace("2147882675", "2325672138"), 0, true);
+			String combined = distinct.replace("WHERE", "(COUNT(*) AS ?w) (COUNT(?o) AS ?m) WHERE");
+			check(con, combined, 2048, true);
+			try (var rows = con.prepareTupleQuery(combined).evaluate()) {
+				var row = rows.next();
+				assertThat(row.getValue("w").stringValue()).isEqualTo("3072");
+				assertThat(row.getValue("m").stringValue()).isEqualTo("3072");
+				assertThat(rows.hasNext()).isFalse();
+			}
+			check(con, distinct.replace("WHERE", "(COUNT(DISTINCT ?s) AS ?d) WHERE"), 2048, false);
 			check(con, query.replace("COUNT(?s)", "COUNT(DISTINCT ?s)"), 2048, false);
 			check(con, query.replace("{ ?s", "{ GRAPH <urn:g> { ?s") + " }", 1024, false);
 			// Keep the edited plane overlaid across both evaluation and the independent explain request.
@@ -145,6 +157,10 @@ class LmdbNativeIntegerRangeCountTest {
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 			assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
 			check(con, query, 3073, false);
+			check(con, distinct, 2048, false);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			check(con, query, 3073, true);
+			check(con, distinct, 2048, true);
 		} finally {
 			repo.shutDown();
 		}
