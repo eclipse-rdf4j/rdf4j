@@ -43,6 +43,56 @@ class LmdbNativePackedFilterTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void elidingTimezoneFilterPreservesAdjacencyEnumeration(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var p = VF.createIRI("urn:when");
+		var s = VF.createIRI("urn:s");
+		var graph = VF.createIRI("urn:g");
+		try (var con = repo.getConnection()) {
+			con.begin();
+			var start = LocalDate.of(1950, 1, 1);
+			for (int i = 0; i < 32768; i++) {
+				var value = VF.createLiteral(start.plusDays(i) + "T12:34:00Z", CoreDatatype.XSD.DATETIME);
+				con.add(s, p, value);
+				if (i % 3 == 0) {
+					con.add(s, p, value, graph);
+				}
+			}
+			con.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String text = "SELECT ?s WHERE { ?s <urn:when> ?o FILTER(TZ(?o) = 'Z') }";
+			var query = con.prepareTupleQuery(text);
+			try (var rows = query.evaluate()) {
+				int n = 0;
+				while (rows.hasNext()) {
+					assertThat(rows.next().getValue("s")).isEqualTo(s);
+					n++;
+				}
+				assertThat(n).isEqualTo(43691);
+			}
+			// The first access can warm an adaptive route. Also verify a newly prepared query.
+			for (int pass = 0; pass < 8; pass++) {
+				try (var rows = con.prepareTupleQuery(text).evaluate()) {
+					assertThat(QueryResults.asList(rows)).hasSize(43691);
+				}
+			}
+			assertThat(con.prepareTupleQuery(text).explain(Explanation.Level.Telemetry).toString())
+					.contains("predicateFiltersElidedActual=1", "adjacencyAccess:\n      used: true",
+							"outcome: SELECTED")
+					.doesNotContain("calendarFusedValuesActual=", "calendarDirectComparisonsActual=");
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
 	void timezoneProofsEliminateDecidableFilters(@TempDir File directory) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)

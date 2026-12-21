@@ -24,8 +24,10 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 		int rootFilters, double run) {
 
 	static LmdbNativeFilteredScan choose(SlotPlan plan, RowState row, long seenInputs, long seenMatches) {
+		boolean elided = plan instanceof PatternPlan standalone && standalone.p.isConstant();
 		if (row.source == null || row.encounterOrderRequired || row.directLmdbSweep
-				|| !(plan instanceof FilterPlan || plan instanceof MultiJoinPlan join && join.children.length == 1)
+				|| !(elided || plan instanceof FilterPlan
+						|| plan instanceof MultiJoinPlan join && join.children.length == 1)
 				|| (plan.producedMask() & row.boundMask()) != 0L) {
 			return null;
 		}
@@ -41,7 +43,7 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 			}
 			plan = join.children[0];
 		}
-		if (filters.isEmpty() || !(plan instanceof PatternPlan pattern) || !pattern.s.hasSlot()
+		if (!elided && filters.isEmpty() || !(plan instanceof PatternPlan pattern) || !pattern.s.hasSlot()
 				|| !pattern.o.hasSlot() || pattern.s.isConstant() || pattern.o.isConstant()
 				|| pattern.p.bindConstant || pattern.statementOrder != null || pattern.range != null
 				|| pattern.hasRepeatedSlot() || pattern.contexts.isEmpty() || pattern.contexts.isFixed()
@@ -76,7 +78,7 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 		var both = List.copyOf(filters);
 		var forward = side(pattern, both, true, rows, row.source);
 		var reverse = side(pattern, both, false, rows, row.source);
-		if (forward == null || reverse == null || forward.rootFilters == 0 && reverse.rootFilters == 0) {
+		if (forward == null || reverse == null || !elided && forward.rootFilters == 0 && reverse.rootFilters == 0) {
 			return null;
 		}
 		var demand = row.remainingDemand();

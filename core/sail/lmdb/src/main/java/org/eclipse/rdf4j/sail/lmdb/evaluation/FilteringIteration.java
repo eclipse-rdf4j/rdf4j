@@ -350,6 +350,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	 * instead of projections — the contract for BGP fragments the generic evaluator drives with its own bindings.
 	 */
 	boolean snapshotRows;
+	// Evaluation-local. A bare pattern produced by proof elimination can still use the
+	// standalone adjacency producer that competed before the filter disappeared.
+	private boolean elidedScanFilter;
 	/** Optional route label recorded before this step's ordinary bulk dispatcher chooses its concrete strategy. */
 	String entryPath;
 	QueryEvaluationStep genericStep;
@@ -814,7 +817,13 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		if (input == arg) {
 			input = LmdbNativePredicateProof.specialize(arg, row, forced);
 		}
-		return input == arg ? this : withInput(input);
+		if (input == arg) {
+			return this;
+		}
+		var result = withInput(input);
+		result.elidedScanFilter = arg instanceof FilterPlan filter && filter.arg == input
+				&& input instanceof PatternPlan && !distinct && orderSlots.length == 0 && limit < 0 && offset == 0;
+		return result;
 	}
 
 	private NativeRowsStep withInput(SlotPlan input) {
@@ -2013,7 +2022,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	private LmdbNativeOffers<NativeUnorderedInput> rowOffers(RowState row, NativeTupleDistinctPlan distinctPlan,
 			MultiJoinPlan multiJoin, boolean correlatedEntry, int[] retainedSlots) throws IOException {
-		var scan = LmdbNativeFilteredScanQuote.forPlan(arg, row);
+		var scan = LmdbNativeFilteredScanQuote.forPlan(arg, row, elidedScanFilter);
 		var arbiter = new LmdbNativeOffers<NativeUnorderedInput>(LmdbNativeDecisionPoint.ROW,
 				scan == null ? null : scan::price)
 						.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));

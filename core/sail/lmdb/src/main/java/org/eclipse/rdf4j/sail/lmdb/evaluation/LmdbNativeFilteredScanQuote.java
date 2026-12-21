@@ -118,8 +118,8 @@ final class LmdbNativeFilteredScanQuote {
 		this.prefix = prefix;
 	}
 
-	static LmdbNativeFilteredScanQuote forPlan(SlotPlan plan, RowState row) {
-		if (row.source == null || !(plan instanceof FilterPlan)
+	static LmdbNativeFilteredScanQuote forPlan(SlotPlan plan, RowState row, boolean elided) {
+		if (row.source == null || !elided && !(plan instanceof FilterPlan)
 				&& !(plan instanceof MultiJoinPlan join && join.children.length == 1 && join.filters.length > 0)) {
 			return null;
 		}
@@ -130,13 +130,16 @@ final class LmdbNativeFilteredScanQuote {
 		}
 		var direction = LmdbNativeFilteredScan.choose(plan, row, prefix == null ? 0L : prefix.inputs,
 				prefix == null ? 0L : prefix.matches);
+		if (elided && direction == null) {
+			return null;
+		}
 		if (direction == null
 				&& !(LmdbNativeKernelExecution.filteredWildcardScan(plan, row) && row.source.mayHaveWildcardViews())
 				&& NativeBatch.scanCapacity(plan, row) <= NativeBatch.rowsForDemand(row)) {
 			return null;
 		}
 		SlotPlan input = plan;
-		double pass = Double.NaN;
+		double pass = elided ? 1D : Double.NaN;
 		while (input instanceof FilterPlan filter) {
 			pass = combine(pass, passFraction(filter.filter));
 			input = filter.arg;
