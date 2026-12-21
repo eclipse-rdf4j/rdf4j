@@ -231,6 +231,7 @@ final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 	}
 
 	final ConstantMembership membership;
+	final LmdbNativePredicateProof.InputProof fieldMembership;
 
 	/** The shared evaluator (compile-once mode); null in per-evaluation mode. */
 	private final NativeBindingSetValueEvaluator evaluator;
@@ -247,6 +248,12 @@ final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 
 	NativeValueOutcomeBooleanFilter(NativeBindingSetValueEvaluator evaluator, long readMask,
 			ConstantMembership membership) {
+		this(evaluator, readMask, membership, null);
+	}
+
+	NativeValueOutcomeBooleanFilter(NativeBindingSetValueEvaluator evaluator, long readMask,
+			ConstantMembership membership, LmdbNativePredicateProof.InputProof fieldMembership) {
+		this.fieldMembership = fieldMembership;
 		this.membership = membership;
 		this.evaluator = evaluator;
 		this.readMask = readMask;
@@ -264,6 +271,7 @@ final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 	NativeValueOutcomeBooleanFilter(GenericSubplanDescriptor descriptor,
 			Function<NativeExecutionContext, NativeBindingSetValueEvaluator> perEvaluationCompile,
 			Supplier<NativeBindingSetValueEvaluator> sharedFallbackCompile, long readMask) {
+		this.fieldMembership = null;
 		this.membership = null;
 		this.evaluator = null;
 		this.readMask = readMask;

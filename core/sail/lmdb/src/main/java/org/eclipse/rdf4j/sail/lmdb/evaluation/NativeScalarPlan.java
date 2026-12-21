@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Coalesce;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.Datatype;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.HasLang;
@@ -75,6 +76,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelScalar.CalendarField;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
@@ -363,10 +365,80 @@ final class NativeScalarPlan {
 			}
 			return null;
 		}
+		if (value instanceof ListMemberOperator list) {
+			var args = list.getArguments();
+			if (args.size() < 2 || args.size() > 65) {
+				return null;
+			}
+			var field = calendarField(args.getFirst(), slot);
+			if (field == null || field == CalendarField.YEAR || field == CalendarField.SECONDS) {
+				return null;
+			}
+			long members = 0;
+			for (int i = 1; i < args.size(); i++) {
+				Long key = fieldCut(args.get(i), field, CompareOp.EQ);
+				if (key == null) {
+					return null;
+				}
+				if (key >= 0 && key <= field.mask) {
+					members |= 1L << key;
+				}
+			}
+			return LmdbNativePredicateProof.fieldProof(field, CompareOp.EQ, members, true);
+		}
+		if (value instanceof Compare compare && (compare.getLeftArg() instanceof FunctionCall
+				|| compare.getRightArg() instanceof FunctionCall)) {
+			boolean reverse = compare.getRightArg() instanceof FunctionCall;
+			var field = calendarField(reverse ? compare.getRightArg() : compare.getLeftArg(), slot);
+			if (field == null) {
+				return null;
+			}
+			var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+					: compare.getOperator();
+			Long key = fieldCut(reverse ? compare.getLeftArg() : compare.getRightArg(), field, op);
+			return key == null ? null : LmdbNativePredicateProof.fieldProof(field, op, key, false);
+		}
 		var comparison = constantComparison(value, slot);
 		return comparison == null ? null
 				: LmdbNativePredicateProof.comparisonProof(
 						LmdbNativeValueCodec.fromValue(comparison.constant()), comparison.operator());
+	}
+
+	private CalendarField calendarField(ValueExpr expr, int slot) {
+		if (!(expr instanceof FunctionCall call) || call.getArgs().size() != 1
+				|| !(call.getArgs().getFirst() instanceof Var var) || var.hasValue()
+				|| slotMapping.getOrDefault(var.getName(), -1) != slot
+				|| !LmdbNativeFunctionLibrary.inlineFastPathEnabled()
+				|| LmdbNativeFunctionLibrary.entry(call) == null) {
+			return null;
+		}
+		String uri = call.getURI();
+		if (FN.YEAR_FROM_DATETIME.stringValue().equals(uri)) {
+			return CalendarField.YEAR;
+		}
+		if (FN.MONTH_FROM_DATETIME.stringValue().equals(uri)) {
+			return CalendarField.MONTH;
+		}
+		if (FN.DAY_FROM_DATETIME.stringValue().equals(uri)) {
+			return CalendarField.DAY;
+		}
+		if (FN.HOURS_FROM_DATETIME.stringValue().equals(uri)) {
+			return CalendarField.HOURS;
+		}
+		if (FN.MINUTES_FROM_DATETIME.stringValue().equals(uri)) {
+			return CalendarField.MINUTES;
+		}
+		return FN.SECONDS_FROM_DATETIME.stringValue().equals(uri) ? CalendarField.SECONDS : null;
+	}
+
+	private static Long fieldCut(ValueExpr expression, CalendarField field, CompareOp op) {
+		Value constant = LmdbNativeScalarExpressionCompiler.constantOperand(expression);
+		if (constant == null) {
+			return null;
+		}
+		var value = LmdbNativeValueCodec.fromValue(constant);
+		return value.error() || !value.numeric() || value.floatingValue() != null ? null
+				: LmdbNativePredicateProof.fixedCut(field == CalendarField.SECONDS ? 3 : 0, op, value.decimalValue());
 	}
 
 	ConstantComparison constantComparison(int slot) {

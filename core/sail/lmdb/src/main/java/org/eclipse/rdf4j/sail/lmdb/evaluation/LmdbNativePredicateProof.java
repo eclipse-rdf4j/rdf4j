@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelScalar.CalendarField;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePagePredicate.IntegerTest;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -103,33 +104,77 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
-	private record DecimalTest(int scales, CompareOp op, long threshold) implements PackedCondition {
-		// Even the most negative coefficient times 10^4 has magnitude below 2^61.
-		private static final long OUTSIDE = 1L << 61;
+	// Even the most negative coefficient times 10^4 has magnitude below 2^61.
+	private static final long OUTSIDE = 1L << 61;
 
-		static DecimalTest bind(int scales, CompareOp op, BigDecimal value) {
-			if (scales <= 0 || scales > 31 || value == null || value.scale() < -64 || value.scale() > 64
-					|| value.precision() > 64) {
+	static Long fixedCut(int scale, CompareOp op, BigDecimal value) {
+		if (value == null || value.scale() < -64 || value.scale() > 64 || value.precision() > 64) {
+			return null;
+		}
+		var position = value.scaleByPowerOfTen(scale);
+		long threshold;
+		if (position.compareTo(BigDecimal.valueOf(OUTSIDE)) >= 0) {
+			threshold = OUTSIDE;
+		} else if (position.compareTo(BigDecimal.valueOf(-OUTSIDE)) <= 0) {
+			threshold = -OUTSIDE;
+		} else {
+			// Integral keys below a fractional cut are below its ceiling. A nonintegral
+			// equality cut cannot match any key, including when wrapped in NOT.
+			var rounded = position.setScale(0, op == CompareOp.LT || op == CompareOp.GE
+					? RoundingMode.CEILING
+					: RoundingMode.FLOOR);
+			threshold = (op == CompareOp.EQ || op == CompareOp.NE) && rounded.compareTo(position) != 0
+					? OUTSIDE
+					: rounded.longValueExact();
+		}
+		return threshold;
+	}
+
+	private record FieldTest(CalendarField field, CompareOp op, long cut, boolean membership)
+			implements Logic, PackedCondition {
+		@Override
+		public PackedCondition bind(NativeAdjacency view, boolean allowInteger) {
+			// Civil components do not require a common offset, only complete packed validity.
+			if (view.calendarTotals() == null) {
 				return null;
 			}
-			int scale = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales);
-			var position = value.scaleByPowerOfTen(scale);
-			long threshold;
-			if (position.compareTo(BigDecimal.valueOf(OUTSIDE)) >= 0) {
-				threshold = OUTSIDE;
-			} else if (position.compareTo(BigDecimal.valueOf(-OUTSIDE)) <= 0) {
-				threshold = -OUTSIDE;
-			} else {
-				// Integral keys below a fractional cut are below its ceiling. A nonintegral
-				// equality cut cannot match any key, including when wrapped in NOT.
-				var rounded = position.setScale(0, op == CompareOp.LT || op == CompareOp.GE
-						? RoundingMode.CEILING
-						: RoundingMode.FLOOR);
-				threshold = (op == CompareOp.EQ || op == CompareOp.NE) && rounded.compareTo(position) != 0
-						? OUTSIDE
-						: rounded.longValueExact();
+			if (field == CalendarField.HOURS || field == CalendarField.MINUTES || field == CalendarField.SECONDS) {
+				var histogram = view.literalHistogram();
+				if (histogram == null
+						|| (histogram.tags() & (1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATE))) != 0) {
+					return null;
+				}
 			}
-			return new DecimalTest(scales, op, threshold);
+			return this;
+		}
+
+		@Override
+		public boolean matches(long id) {
+			return KernelScalar.PackedField.matches(field, op, membership, id, cut);
+		}
+
+		@Override
+		public boolean calendar() {
+			return true;
+		}
+
+		@Override
+		public KernelScalar.PackedExpression lower(LongToIntFunction constants) {
+			return new KernelScalar.PackedField(field, op, membership, constants.applyAsInt(cut));
+		}
+	}
+
+	static InputProof fieldProof(CalendarField field, CompareOp op, long cut, boolean membership) {
+		return new InputProof(null, null, null, null, new FieldTest(field, op, cut, membership), null);
+	}
+
+	private record DecimalTest(int scales, CompareOp op, long threshold) implements PackedCondition {
+		static DecimalTest bind(int scales, CompareOp op, BigDecimal value) {
+			if (scales <= 0 || scales > 31) {
+				return null;
+			}
+			Long cut = fixedCut(Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales), op, value);
+			return cut == null ? null : new DecimalTest(scales, op, cut);
 		}
 
 		@Override
@@ -344,6 +389,11 @@ final class LmdbNativePredicateProof {
 
 	static InputProof singleInput(NativeBooleanFilter filter, int slot, int depth) {
 		var condition = LmdbNativeStructuralPlan.inspect(filter);
+		// Semantic IN retains its original evaluator and opaque scheduling contract. Only the
+		// separately proven, pinned, pure field test may replace it on a certified snapshot.
+		if (condition instanceof NativeValueOutcomeBooleanFilter semantic && semantic.batchReadMask() == (1L << slot)) {
+			return semantic.fieldMembership;
+		}
 		if (condition.capabilities().effects() != EffectClass.PURE) {
 			return null;
 		}

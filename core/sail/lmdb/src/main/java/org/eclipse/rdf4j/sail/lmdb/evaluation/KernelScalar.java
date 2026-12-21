@@ -133,6 +133,77 @@ final class KernelScalar {
 		}
 	}
 
+	enum CalendarField {
+		YEAR(0, 8191),
+		MONTH(13, 15),
+		DAY(17, 31),
+		HOURS(22, 31),
+		MINUTES(27, 63),
+		SECONDS(33, 63);
+
+		final int shift;
+		final int mask;
+
+		CalendarField(int payloadShift, int mask) {
+			this.shift = payloadShift + 7;
+			this.mask = mask;
+		}
+
+		long extract(long id) {
+			long field = (id >>> shift) & mask;
+			if (this != SECONDS) {
+				return field;
+			}
+			// Codes 1000, 1001 and 1023 retain zero precision or an absent fraction.
+			long fraction = (id >>> 46) & 1023;
+			return field * 1000 + (fraction < 1000 ? fraction : 0);
+		}
+
+		String expression() {
+			String field = "((a0 >>> " + shift + ") & " + mask + "L)";
+			if (this != SECONDS) {
+				return field;
+			}
+			String fraction = "((a0 >>> 46) & 1023L)";
+			return "(" + field + " * 1000L + (" + fraction + " < 1000L ? " + fraction + " : 0L))";
+		}
+	}
+
+	record PackedField(CalendarField field, CompareOp op, boolean membership, int index) implements PackedExpression {
+		static boolean matches(CalendarField field, CompareOp op, boolean membership, long id, long cut) {
+			long key = field.extract(id);
+			return membership ? (cut & (1L << key)) != 0
+					: LmdbNativeExpressionOps.compareOrdering(Long.compare(key, cut), op);
+		}
+
+		@Override
+		public boolean test(long id, long[] constants) {
+			return matches(field, op, membership, id, constants[index]);
+		}
+
+		@Override
+		public String javaExpression() {
+			String key = field.expression();
+			return membership ? "((c" + index + " & (1L << " + key + ")) != 0L)"
+					: "(" + key + " " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " c" + index + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append("field/")
+					.append(field)
+					.append(',')
+					.append(membership ? "IN" : op.name())
+					.append(",c")
+					.append(index);
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			requirements.constantIndex(index);
+		}
+	}
+
 	/** Compare at the largest proven scale without changing the ID or its observable lexical scale. */
 	record PackedDecimal(int scales, CompareOp op, int index) implements PackedExpression {
 		private static final int[] POWERS = { 1, 10, 100, 1000, 10000 };

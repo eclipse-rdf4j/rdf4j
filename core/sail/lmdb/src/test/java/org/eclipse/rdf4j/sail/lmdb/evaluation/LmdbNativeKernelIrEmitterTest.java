@@ -910,6 +910,44 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
+	void calendarFieldCodeRebindsMembershipAndMillisecondCuts() throws Exception {
+		long civil = 2024L | 2L << 13 | 29L << 17 | 64L << 49 | 15L << 33;
+		long[] ids = { ValueIds.createId(ValueIds.T_DATETIME, civil | 1000L << 39),
+				ValueIds.createId(ValueIds.T_DATETIME, civil | 1001L << 39),
+				ValueIds.createId(ValueIds.T_DATETIME, civil | 1023L << 39),
+				ValueIds.createId(ValueIds.T_DATETIME, civil | 999L << 39) };
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		for (boolean members : List.of(true, false)) {
+			var instruction = members
+					? new KernelScalar.PackedField(KernelScalar.CalendarField.MONTH, CompareOp.EQ, true, 0)
+					: new KernelScalar.PackedField(KernelScalar.CalendarField.SECONDS, CompareOp.GE, false, 0);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+			var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains(members ? "1L << ((a0 >>> 20)" : "a0 >>> 46"));
+			assertFalse(source.contains("hooks.testScalar("));
+			var execution = KernelCompilationTestSupport.compile(ir);
+			try {
+				for (long cut : members ? new long[] { 2, 4, 8 } : new long[] { 15000, 15001, 15999, 16000 }) {
+					execution.bind(context().constants(cut).domains(ids).hooks(null).build());
+					long[] output = new long[1];
+					for (int i = 0; i < ids.length; i++) {
+						boolean keep = members ? cut == 4 : (i == 3 ? 15999 : 15000) >= cut;
+						assertEquals(keep, instruction.test(ids[i], new long[] { cut }));
+						if (keep) {
+							assertEquals(1, execution.fill(output, 1));
+							assertEquals(ids[i], output[0]);
+						}
+					}
+					assertEquals(0, execution.fill(output, 1));
+				}
+			} finally {
+				execution.close();
+			}
+		}
+	}
+
+	@Test
 	void calendarComparisonBindsThresholdsOutsideGeneratedCode() throws Exception {
 		long civil = 2024L | 2L << 13 | 29L << 17 | 64L << 49;
 		for (int type : new int[] { ValueIds.T_DATE, ValueIds.T_DATETIME, ValueIds.T_DATETIMESTAMP }) {

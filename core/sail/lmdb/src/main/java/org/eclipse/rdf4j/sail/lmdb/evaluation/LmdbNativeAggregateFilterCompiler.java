@@ -47,6 +47,7 @@ import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
@@ -72,6 +73,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 @Experimental
 abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValuesCompiler {
@@ -706,9 +708,22 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 		// Preserve both the slot-aware reads and the evaluation source when semantic expressions re-enter native
 		// EXISTS.
+		long reads = genericReadMask(expr);
+		LmdbNativePredicateProof.InputProof membership = null;
+		ValueExpr candidate = expr instanceof Not not ? not.getArg() : expr;
+		if (Long.bitCount(reads) == 1 && candidate instanceof ListMemberOperator list
+				&& list.getArguments().size() >= 2 && list.getArguments().size() <= 65
+				&& list.getArguments().getFirst() instanceof FunctionCall) {
+			var plan = NativeScalarPlan.create(descriptor.pinnedExpr(), this::existingSlot,
+					NativeScalarPlan.ResultKind.BOOLEAN, strictCompare(), 0L, false, false);
+			if (plan != null && plan.effect() == EffectClass.PURE && plan.dependencyMask() == reads) {
+				membership = plan.comparisonProof(Long.numberOfTrailingZeros(reads),
+						LmdbNativePredicateProof.MAX_LOGIC_DEPTH);
+			}
+		}
 		return new NativeValueOutcomeBooleanFilter(descriptor.prepare(
 				() -> compileSemanticValue(strategy, descriptor.pinnedExpr(), slotAwareContext())),
-				genericReadMask(expr), constantMembership(expr));
+				reads, constantMembership(expr), membership);
 	}
 
 	private NativeValueOutcomeBooleanFilter.ConstantMembership constantMembership(ValueExpr expr) {
