@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -22,11 +23,13 @@ import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbLexicalReadinessTest {
 	private final CountDownLatch started = new CountDownLatch(1);
@@ -81,6 +84,85 @@ class LmdbLexicalReadinessTest {
 			connection.commit();
 		} finally {
 			seed.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	void coalescedReplacementCannotReuseLexicalFacts(@TempDir File directory) throws Exception {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setValueOverlayEnabled(false)
+				.setInlineLiterals(false)
+				.setAsyncValueCleanup(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		var store = new LmdbStore(directory, config);
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
+			var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
+			var vf = connection.getValueFactory();
+			var subject = vf.createIRI("urn:s:0");
+			var property = vf.createIRI("urn:p");
+			var original = vf.createLiteral("original label");
+			var replacement = vf.createLiteral("!replacement, this is a longer label");
+			int expected = replacement.getLabel().length();
+			connection.begin();
+			for (int i = 1; i <= 32; i++) {
+				var label = vf.createLiteral("initial label " + i);
+				connection.add(vf.createIRI("urn:s:" + i), property, label);
+				expected += label.getLabel().length();
+			}
+			connection.add(subject, property, original);
+			connection.add(subject, RDF.TYPE, RDF.BAG);
+			connection.commit();
+
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			long id = values.getId(original);
+			assertThat(id).isPositive();
+			// Apply the two commits together. Their raw quads match, but the label has changed.
+			direct.eagerFoldingForTest(false);
+			direct.pauseApplierForTest(true);
+			try {
+				connection.remove(subject, property, original);
+				LmdbGcTestMaintenance.awaitNoPinnedTripleSnapshot(store);
+				LmdbGcTestMaintenance.drainRetirements(backing);
+				// Reclamation requires the Cleaner to release the retired value cohort first.
+				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+				while (values.hasCleanupValueProtection() && System.nanoTime() < deadline) {
+					System.gc();
+					Thread.yield();
+				}
+				assertThat(values.hasCleanupValueProtection()).isFalse();
+				assertThat(LmdbGcTestMaintenance.reclaimUnusedValues(store, 64)).isPositive();
+				connection.add(subject, property, replacement);
+				assertThat(values.getId(replacement)).isEqualTo(id);
+				assertThat(direct.awaitHeadSealedForTest(10, TimeUnit.SECONDS)).isTrue();
+			} finally {
+				direct.pauseApplierForTest(false);
+			}
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertReplacementFacts(connection, expected);
+			direct.consolidateNowForTest();
+			assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
+			assertReplacementFacts(connection, expected);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static void assertReplacementFacts(SailRepositoryConnection connection, int expected) {
+		String sum = "SELECT (SUM(STRLEN(?o)) AS ?n) WHERE { ?s <urn:p> ?o }";
+		String prefix = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:p> ?o FILTER STRSTARTS(?o, '!') }";
+		try (var lengths = connection.prepareTupleQuery(sum).evaluate();
+				var matches = connection.prepareTupleQuery(prefix).evaluate()) {
+			assertThat(lengths.next().getValue("n").stringValue()).isEqualTo(Integer.toString(expected));
+			assertThat(matches.next().getValue("n").stringValue()).isEqualTo("1");
 		}
 	}
 

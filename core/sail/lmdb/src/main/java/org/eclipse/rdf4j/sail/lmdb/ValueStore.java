@@ -6099,6 +6099,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	/** Commit-time identity of the dictionary, independent of any read snapshot borrowed by this thread. */
+	NativeValueAssociation currentValueAssociation() {
+		return valueIdentity.lazy.association();
+	}
+
 	ValueStoreRevision getRevision() {
 		return completedRevision(currentReadRevision(LmdbValue.UNKNOWN_ID));
 	}

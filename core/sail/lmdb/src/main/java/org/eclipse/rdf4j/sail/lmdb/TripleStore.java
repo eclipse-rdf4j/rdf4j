@@ -6954,7 +6954,8 @@ class TripleStore implements Closeable {
 			CompletableFuture<LmdbDirectAdjacencyCommitDelta.SealedDirectDelta> sealing = directAdjacencyCommitDelta
 					.sealAsync(nextRevision);
 			// the commit log stages the seal; it becomes the log head only when the physical commit succeeds
-			adjacencyCommitLog.stage(nextRevision, sealing);
+			adjacencyCommitLog.stage(nextRevision, sealing,
+					valueStore == null ? null : valueStore.currentValueAssociation());
 			if (directAdjacencyCommitListener != null) {
 				prepared = directAdjacencyCommitListener.prepareAsync(sealing, nextRevision);
 			}
