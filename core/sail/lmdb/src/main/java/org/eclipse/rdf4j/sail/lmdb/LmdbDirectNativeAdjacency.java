@@ -1082,6 +1082,13 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public DecimalOrder decimalOrder() {
+		var statistics = objectStatistics();
+		return statistics == null || format == null || !format.inlinesLiterals()
+				|| format.getVersion() != LmdbStoreFormat.CURRENT_VERSION ? null : statistics.decimalOrder(predicate);
+	}
+
+	@Override
 	public BigDecimal decimalSum(boolean distinct) {
 		var statistics = objectStatistics();
 		return statistics == null || format == null || !format.inlinesLiterals()

@@ -1644,6 +1644,16 @@ public interface NativeLmdbQuerySource {
 			return null;
 		}
 
+		/** All visible objects are packed decimals at one scale, in increasing or decreasing value order. */
+		@InternalUseOnly
+		record DecimalOrder(int scale, boolean negative) {
+		}
+
+		@InternalUseOnly
+		default DecimalOrder decimalOrder() {
+			return null;
+		}
+
 		/** Exact decimal sum including integer contributions. Distinct requires canonical term IDs. */
 		@InternalUseOnly
 		default BigDecimal decimalSum(boolean distinct) {

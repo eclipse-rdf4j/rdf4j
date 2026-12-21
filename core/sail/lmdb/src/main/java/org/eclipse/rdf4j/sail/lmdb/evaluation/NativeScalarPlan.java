@@ -319,6 +319,27 @@ final class NativeScalarPlan {
 		return expression.clone();
 	}
 
+	record ConstantComparison(Value constant, Compare.CompareOp operator) {
+	}
+
+	/** Read the frozen operands without cloning an arbitrary expression tree for each proof attempt. */
+	ConstantComparison constantComparison(int slot) {
+		if (!(expression instanceof Compare compare)) {
+			return null;
+		}
+		boolean reverse = LmdbNativeScalarExpressionCompiler.constantOperand(compare.getLeftArg()) != null;
+		var operand = reverse ? compare.getRightArg() : compare.getLeftArg();
+		if (!(operand instanceof Var var) || var.hasValue() || slotMapping.getOrDefault(var.getName(), -1) != slot) {
+			return null;
+		}
+		var constant = LmdbNativeScalarExpressionCompiler.constantOperand(
+				reverse ? compare.getLeftArg() : compare.getRightArg());
+		return constant == null ? null
+				: new ConstantComparison(constant, reverse
+						? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+						: compare.getOperator());
+	}
+
 	/** The only closed scalar transfer currently admitted from a physical lexical-summary lane. */
 	int lexicalLengthInputSlot() {
 		if (expression instanceof FunctionCall function && FN.STRING_LENGTH.stringValue().equals(function.getURI())

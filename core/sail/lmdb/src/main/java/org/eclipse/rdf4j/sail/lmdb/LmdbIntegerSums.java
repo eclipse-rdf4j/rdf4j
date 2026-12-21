@@ -19,6 +19,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedCalendar;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CalendarTotals;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.DecimalOrder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralExceptions;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralHistogram;
 
@@ -38,7 +39,8 @@ final class LmdbIntegerSums {
 	// A signed 48-bit coefficient scaled to four places fits in a long. Even after multiplying
 	// by Long.MAX_VALUE quads the decimal subtotal fits in a signed 128-bit pair.
 	private static final int[] FACTORS = { 10000, 1000, 100, 10, 1 };
-	private static final int DECIMAL_WORDS = 4 + FACTORS.length;
+	private static final int NEGATIVE = 4 + FACTORS.length;
+	private static final int DECIMAL_WORDS = NEGATIVE + 1;
 	private static final int CALENDARS = DECIMALS + DECIMAL_WORDS;
 	private static final int CALENDAR_WORDS = 8;
 	private static final long DATE_MASK = 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATE);
@@ -114,6 +116,9 @@ final class LmdbIntegerSums {
 					long unique = scaled * presence;
 					add128(target, base + 2, unique, unique >> 63);
 					target[base + 4 + scale] += weight;
+					if (scaled < 0) {
+						target[base + NEGATIVE] += weight;
+					}
 				}
 			}
 			if (LmdbNativePackedCalendar.supportsType(type)) {
@@ -571,6 +576,19 @@ final class LmdbIntegerSums {
 		}
 		return new CalendarTotals(signed128(row, CALENDARS), signed128(row, CALENDARS + 2),
 				signed128(row, CALENDARS + 4), zoned);
+	}
+
+	static DecimalOrder decimalOrder(long[] row, long population) {
+		long negative = row[DECIMALS + NEGATIVE];
+		if (population <= 0 || row[4] != population || negative != 0 && negative != population) {
+			return null;
+		}
+		for (int scale = 0; scale < FACTORS.length; scale++) {
+			if (row[DECIMALS + 4 + scale] == population) {
+				return new DecimalOrder(scale, negative != 0);
+			}
+		}
+		return null;
 	}
 
 	static BigDecimal decimalSum(long[] row, boolean distinct) {

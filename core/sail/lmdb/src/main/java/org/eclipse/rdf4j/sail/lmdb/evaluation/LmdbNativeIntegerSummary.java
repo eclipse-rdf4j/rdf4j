@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -39,7 +41,7 @@ final class LmdbNativeIntegerSummary {
 	private LmdbNativeIntegerSummary() {
 	}
 
-	private static List<BindingSet> reduceRange(SlotPlan input, AggregateSpec[] counts, RowState row)
+	private static Reduction reduceRange(SlotPlan input, AggregateSpec[] counts, RowState row)
 			throws IOException {
 		var filter = input instanceof FilterPlan f ? f : null;
 		if (!((filter == null ? input : filter.arg) instanceof PatternPlan pattern)
@@ -82,7 +84,10 @@ final class LmdbNativeIntegerSummary {
 			row.cancellation.check();
 			var ranges = filter == null ? List.of(pattern.range)
 					: weighted ? sumIntervals(pattern, filter.filter) : intervals(pattern, filter.filter);
-			if (ranges == null) {
+			var comparison = ranges == null && filter != null && !weighted
+					? decimalComparison(pattern, filter.filter)
+					: null;
+			if (ranges == null && comparison == null) {
 				return null;
 			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
@@ -90,10 +95,24 @@ final class LmdbNativeIntegerSummary {
 				if (view == null) {
 					return null;
 				}
-				// A pushed interval already has exact physical bounds. A residual comparison
-				// needs a proof for all objects left after the bounded dictionary correction.
-				var exceptions = filter == null || weighted ? NO_EXCEPTIONS : integerExceptions(view);
-				if (exceptions == null || weighted && view.integerSum(false) == null) {
+				// A pushed interval already has exact physical bounds. Residual tests need an
+				// ordered domain after bounded corrections, or a separate proof of decimal order.
+				var exceptions = filter == null || weighted ? NO_EXCEPTIONS
+						: ranges == null ? null : integerExceptions(view);
+				boolean decimal = exceptions == null;
+				if (decimal) {
+					if (ranges != null) {
+						comparison = decimalComparison(pattern, filter.filter);
+					}
+					if (comparison == null) {
+						return null;
+					}
+					ranges = decimalRanges(view, pattern, comparison);
+					if (ranges == null) {
+						return null;
+					}
+					exceptions = NO_EXCEPTIONS;
+				} else if (weighted && view.integerSum(false) == null) {
 					return null;
 				}
 				var sum = weighted ? new NativeExactIntegerSum() : null;
@@ -136,11 +155,104 @@ final class LmdbNativeIntegerSummary {
 				if (weighted) {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerRangeSumsActual", ranges.size());
 				}
+				if (decimal) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "decimalRangeCountsActual", 1);
+				}
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "objectRangeCountsActual", ranges.size());
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyRangeRunsActual", matches.roots());
-				return List.of(result);
+				return new Reduction(List.of(result), decimal);
 			}
 		}
+	}
+
+	private record DecimalComparison(BigDecimal value, Compare.CompareOp operator) {
+	}
+
+	private static DecimalComparison decimalComparison(PatternPlan pattern, NativeBooleanFilter filter) {
+		var condition = LmdbNativeStructuralPlan.inspect(filter);
+		if (condition instanceof FragmentTruthFilter fragment) {
+			condition = fragment.exactFilter();
+		}
+		if (condition instanceof CachedCompareFilter comparison && comparison.slot == pattern.o.slot
+				&& comparison.constantDecoded != null && !comparison.constantDecoded.error()
+				&& comparison.constantDecoded.decimalValue() != null) {
+			return new DecimalComparison(comparison.constantDecoded.decimalValue(), comparison.constantOnLeft
+					? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(comparison.op)
+					: comparison.op);
+		}
+		// The scalar compiler owns comparisons whose constant has no dictionary ID.
+		if (condition instanceof LmdbNativeCompiledBoolean compiled && compiled.scalarPlan() != null) {
+			var comparison = compiled.scalarPlan().constantComparison(pattern.o.slot);
+			if (comparison != null) {
+				var value = LmdbNativeValueCodec.fromValue(comparison.constant());
+				if (!value.error() && value.decimalValue() != null) {
+					return new DecimalComparison(value.decimalValue(), comparison.operator());
+				}
+			}
+		}
+		return null;
+	}
+
+	private static final long COEFFICIENT_LIMIT = 1L << 47;
+
+	private static List<LmdbKeyRange> decimalRanges(NativeAdjacency view, PatternPlan pattern,
+			DecimalComparison comparison) {
+		var order = view.decimalOrder();
+		if (order == null) {
+			return null;
+		}
+		BigDecimal value = comparison.value();
+		// Keep boundary arithmetic bounded even for an arbitrarily long lexical constant.
+		if (value.scale() < -64 || value.scale() > 64 || value.precision() > 64) {
+			return null;
+		}
+		BigDecimal position = value.scaleByPowerOfTen(order.scale());
+		// Zigzag encodes coefficient n >= 0 at 2*n and n < 0 at 2*(-n-1)+1.
+		// Only one parity occurs. The low scale byte is constant throughout the domain.
+		if (order.negative()) {
+			position = position.negate().subtract(BigDecimal.ONE);
+		}
+		var op = order.negative() ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(comparison.operator())
+				: comparison.operator();
+		long lower = decimalCut(position.setScale(0, RoundingMode.CEILING));
+		long upper = decimalCut(position.setScale(0, RoundingMode.FLOOR).add(BigDecimal.ONE));
+		var ranges = new ArrayList<LmdbKeyRange>(2);
+		switch (op) {
+		case GE -> decimalInterval(ranges, pattern, lower, COEFFICIENT_LIMIT);
+		case GT -> decimalInterval(ranges, pattern, upper, COEFFICIENT_LIMIT);
+		case LE -> decimalInterval(ranges, pattern, 0, upper);
+		case LT -> decimalInterval(ranges, pattern, 0, lower);
+		case EQ -> decimalInterval(ranges, pattern, lower, upper);
+		case NE -> {
+			decimalInterval(ranges, pattern, 0, lower);
+			decimalInterval(ranges, pattern, upper, COEFFICIENT_LIMIT);
+		}
+		}
+		return ranges;
+	}
+
+	private static long decimalCut(BigDecimal boundary) {
+		return boundary.signum() <= 0 ? 0
+				: boundary.compareTo(BigDecimal.valueOf(COEFFICIENT_LIMIT)) >= 0 ? COEFFICIENT_LIMIT
+						: boundary.longValueExact();
+	}
+
+	private static void decimalInterval(List<LmdbKeyRange> ranges, PatternPlan pattern, long low, long high) {
+		if (low < high) {
+			ranges.add(new LmdbKeyRange(decimalBoundary(pattern, low), decimalBoundary(pattern, high), "posc",
+					TripleIndex.OBJ_IDX));
+		}
+	}
+
+	private static byte[] decimalBoundary(PatternPlan pattern, long position) {
+		if (position == 0 || position == COEFFICIENT_LIMIT) {
+			return null;
+		}
+		// Before both zigzag parities and all scales at this position.
+		var key = ByteBuffer.allocate(2 * (Long.BYTES + 1));
+		Varint.writeUnsigned(key, pattern.p.constant);
+		Varint.writeUnsigned(key, position << (1 + 8 + 7));
+		return Arrays.copyOf(key.array(), key.position());
 	}
 
 	// Bound both scratch and the number of overlay corrections per invocation.
@@ -512,8 +624,7 @@ final class LmdbNativeIntegerSummary {
 	static Reduction reduce(SlotPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
 		if (aggregates.length > 0 && (aggregates[0].kind == AggKind.COUNT || input instanceof FilterPlan
 				|| input instanceof PatternPlan ranged && ranged.range != null)) {
-			var result = reduceRange(input, aggregates, row);
-			return result == null ? null : new Reduction(result, false);
+			return reduceRange(input, aggregates, row);
 		}
 		if (!(input instanceof PatternPlan pattern) || aggregates.length == 0
 				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)) {

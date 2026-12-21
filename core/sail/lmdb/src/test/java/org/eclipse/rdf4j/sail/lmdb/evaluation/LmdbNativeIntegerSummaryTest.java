@@ -18,6 +18,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -31,6 +32,92 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeIntegerSummaryTest {
+	@Test
+	void decimalRankCountsRequireMonotoneCoefficients(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection();
+				var expected = generic.getConnection();
+				var pinned = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var g = vf.createIRI("urn:g");
+			var p = vf.createIRI("urn:price");
+			var negative = vf.createIRI("urn:loss");
+			var opposite = vf.createLiteral(new BigDecimal("-0.01"));
+			var otherScale = vf.createLiteral(new BigDecimal("2.000"));
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				for (int i = 0; i < 1024; i++) {
+					con.add(s, p, vf.createLiteral(BigDecimal.valueOf(i, 2)));
+					con.add(s, negative, vf.createLiteral(BigDecimal.valueOf(-1 - i, 2)));
+				}
+				con.add(s, p, vf.createLiteral(new BigDecimal("2.00")), g);
+				con.add(s, negative, vf.createLiteral(new BigDecimal("-2.00")), g);
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String template = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <%s> ?o FILTER (%s) }";
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var snapshot = template.formatted(p, "?o < 0");
+			var original = one(pinned, snapshot);
+			for (int step = 0; step <= 5; step++) {
+				if (step > 0 && step < 5) {
+					for (var con : connections) {
+						con.begin();
+						switch (step) {
+						case 1 -> con.add(s, p, opposite);
+						case 2 -> con.remove(s, p, opposite);
+						case 3 -> con.add(s, p, otherScale);
+						case 4 -> con.remove(s, p, otherScale);
+						}
+						con.commit();
+					}
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				} else if (step == 5) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				}
+				for (var predicate : step == 0 ? new IRI[] { p, negative } : new IRI[] { p }) {
+					var sign = predicate == negative ? "-" : "";
+					for (String condition : new String[] { "?o >= " + sign + "2.00", "?o < " + sign + "2.001",
+							sign + "2.0 <= ?o",
+							"?o = " + sign + "2", "?o != " + sign + "2.009", "?o < 0", "?o > 9999999999999999.0",
+							"?o != " + sign + "2.00", "?o > " + sign + "2.00",
+							"9999999999999999.0 > ?o", "?o <= " + sign + "2.00" }) {
+						String query = template.formatted(predicate, condition);
+						assertThat(one(actual, query)).as("%s at %d", query, step).isEqualTo(one(expected, query));
+						String plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+						if (step == 1 || step == 3) {
+							assertThat(plan).doesNotContain("decimalRangeCountsActual=");
+						} else {
+							assertThat(plan).as("%s at %d", query, step)
+									.contains("decimalRangeCountsActual=1",
+											"nativeExecutionPath=adjacencyDecimalSummary");
+						}
+					}
+				}
+			}
+			for (String condition : new String[] { "?o = 2E0", "?o < 2.25E0",
+					"?o > \"invalid\"^^<http://www.w3.org/2001/XMLSchema#decimal>" }) {
+				String query = template.formatted(p, condition);
+				assertThat(one(actual, query)).isEqualTo(one(expected, query));
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("decimalRangeCountsActual=");
+			}
+			assertThat(one(pinned, snapshot)).isEqualTo(original);
+			pinned.commit();
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
 	@Test
 	void decimalScaleAndContributionsSurviveReplacementAndFold(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
