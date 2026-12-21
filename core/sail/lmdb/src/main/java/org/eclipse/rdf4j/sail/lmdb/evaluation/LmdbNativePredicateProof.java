@@ -14,12 +14,15 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.List;
 import java.util.function.LongToIntFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelScalar.CalendarField;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePagePredicate.IntegerTest;
@@ -584,6 +587,54 @@ final class LmdbNativePredicateProof {
 		}
 		var constant = LmdbNativePackedCalendar.comparisonKey(value);
 		return constant == null ? null : new InputProof(null, constant, op, null);
+	}
+
+	/** A total comparison contributes a bound Boolean on every row, even when every comparison is false. */
+	static List<BindingSet> booleanAggregate(ExtensionPlan input, AggregateSpec[] aggregates, RowState row)
+			throws IOException {
+		if (aggregates.length != 1 || input.copies.length != 1 || input.copies[0].targetSlot != aggregates[0].slot
+				|| aggregates[0].resultDemand != NativeAggregateResultDemand.FULL_VALUE
+				|| !(input.arg instanceof PatternPlan pattern) || !LmdbNativeValueRunExtrema.unrestricted(pattern)
+				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		var aggregate = aggregates[0];
+		if (aggregate.kind != AggKind.SUM && aggregate.kind != AggKind.AVG
+				&& (aggregate.kind != AggKind.COUNT || aggregate.distinct)) {
+			return null;
+		}
+		int slot = pattern.o.slot;
+		var binding = new LmdbNativeKernelBindings.BindHook(input.copies[0], new int[] { slot });
+		if (!binding.registerInput || binding.scalarPlan().dependencyMask() != (1L << slot)) {
+			return null;
+		}
+		var proof = binding.scalarPlan().comparisonProof(slot, MAX_LOGIC_DEPTH);
+		if (proof == null) {
+			return null;
+		}
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
+			if (memory == null) {
+				return null;
+			}
+			row.cancellation.check();
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var view = probe.adjacency(pattern.p.constant, false)) {
+				// A page rejection alone can conflate false and error. Require the same total
+				// condition as packed negation, plus a nonempty exact bag at this revision.
+				long weight = view == null ? -1 : view.integerSummaryCount(false);
+				if (weight <= 0 || proof.bind(view, true) == null) {
+					return null;
+				}
+				var result = new QueryBindingSet(1);
+				if (aggregate.kind == AggKind.COUNT) {
+					result.addBinding(aggregate.name, AggContext.integerLiteral(weight));
+				}
+				// SUM and AVG over one or more Booleans are type errors even after DISTINCT.
+				// The global group still emits one solution, with the aggregate unbound.
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "booleanSummariesActual", 1);
+				return List.of(result);
+			}
+		}
 	}
 
 	static SlotPlan specialize(SlotPlan input, RowState row, boolean forced) throws IOException {

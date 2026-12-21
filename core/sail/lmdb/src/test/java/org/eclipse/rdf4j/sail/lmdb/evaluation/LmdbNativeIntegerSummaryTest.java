@@ -34,6 +34,99 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeIntegerSummaryTest {
 	@Test
+	void distinguishesTotalBooleanAggregatesFromMissingInput(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var oracle = generic.getConnection(); var pin = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("http://schema.org/version");
+			var s = vf.createIRI("urn:s");
+			var g = vf.createIRI("urn:g");
+			var other = vf.createLiteral("not numeric");
+			var connections = new SailRepositoryConnection[] { actual, oracle };
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, vf.createLiteral(-1));
+				con.add(s, p, vf.createLiteral(2));
+				con.add(s, p, vf.createLiteral(2), g);
+				con.add(s, vf.createIRI("urn:text"), other);
+				con.add(s, vf.createIRI("urn:short"), vf.createLiteral("abc"));
+				con.add(s, vf.createIRI("urn:date"), vf.createLiteral("2024-02-29Z", XSD.DATE));
+				con.add(s, vf.createIRI("urn:decimal"), vf.createLiteral("3.50", XSD.DECIMAL));
+				con.add(s, vf.createIRI("urn:float"), vf.createLiteral(1.25f));
+				con.add(s, vf.createIRI("urn:double"), vf.createLiteral(1.25d));
+				con.add(s, vf.createIRI("urn:boolean"), vf.createLiteral(true));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String template = "SELECT (%s AS ?n) WHERE { ?s <http://schema.org/version> ?o }";
+			String sum = template.formatted("SUM(?o > 0)");
+			for (String aggregate : new String[] { "SUM(?o > 0)", "AVG(0 < ?o)", "SUM(?o > 10)",
+					"COUNT(?o > 0)", "COUNT(?o > 10)", "SUM(DISTINCT ?o = 2)", "COUNT(?o > 0 && ?o < 3)" }) {
+				String query = template.formatted(aggregate);
+				var result = one(actual, query);
+				assertThat(result).as(aggregate).isEqualTo(one(oracle, query));
+				if (aggregate.startsWith("COUNT")) {
+					assertThat(result.getValue("n").stringValue()).isEqualTo("3");
+				} else {
+					assertThat(result.hasBinding("n")).isFalse();
+				}
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(aggregate)
+						.contains("nativeExecutionPath=adjacencyBooleanSummary", "booleanSummariesActual=1");
+			}
+			for (var example : new String[][] { { "short", "CONTAINS(?o, 'x')" }, { "date", "YEAR(?o) = 2024" },
+					{ "decimal", "?o > 3.4" }, { "float", "?o < 1" }, { "double", "?o = 1.25" },
+					{ "boolean", "false = ?o" } }) {
+				for (String operation : new String[] { "COUNT", "SUM" }) {
+					String query = template.replace(p.stringValue(), "urn:" + example[0])
+							.formatted(operation + "(" + example[1] + ")");
+					assertThat(one(actual, query)).as(query).isEqualTo(one(oracle, query));
+					assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+							.as(query)
+							.contains("booleanSummariesActual=1", "nativeRowTermDomainInputRowsActual=0");
+				}
+			}
+			for (String query : new String[] { template.formatted("COUNT(DISTINCT ?o > 0)"),
+					sum.replace(p.stringValue(), "urn:missing"), sum.replace(p.stringValue(), "urn:text"),
+					sum.replace("?s", "<urn:none>"), sum.replace("?o }", "?o FILTER(?o > 10) }"),
+					template.formatted("SUM(?o > (1/0))") }) {
+				assertThat(one(actual, query)).as(query).isEqualTo(one(oracle, query));
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("booleanSummariesActual=");
+			}
+			pin.begin(IsolationLevels.SNAPSHOT);
+			String count = template.formatted("COUNT(?o > 0)");
+			var before = one(pin, count);
+			for (var con : connections) {
+				con.add(s, p, other);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(one(actual, count)).isEqualTo(one(oracle, count));
+			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("booleanSummariesActual=");
+			for (var con : connections) {
+				con.remove(s, p, other);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			assertThat(one(actual, count)).isEqualTo(one(oracle, count));
+			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+					.contains("booleanSummariesActual=1");
+			assertThat(one(pin, count)).isEqualTo(before);
+			pin.commit();
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
 	void reducesIntegerExpressionsWithSignedWeights(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

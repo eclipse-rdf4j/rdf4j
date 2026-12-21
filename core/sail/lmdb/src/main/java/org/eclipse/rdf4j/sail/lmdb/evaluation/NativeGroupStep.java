@@ -1656,14 +1656,18 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			boolean grouped = groupSlots.length == 1;
 			var kinds = grouped ? null : LmdbNativeObjectKindSummary.reduce(arg, aggregates, row);
 			var numeric = grouped || kinds != null ? null : LmdbNativeIntegerSummary.reduce(arg, aggregates, row);
+			var booleans = !grouped && arg instanceof ExtensionPlan extension
+					? LmdbNativePredicateProof.booleanAggregate(extension, aggregates, row)
+					: null;
 			var summary = grouped
 					? LmdbNativeLexicalPageBounds.languageGroups(arg, groupSlots[0], slotNames[groupSlots[0]],
 							aggregates, row)
-					: numeric != null ? numeric.rows() : null;
+					: numeric != null ? numeric.rows() : booleans;
 			if (summary != null || kinds != null) {
 				String tag = grouped ? "adjacencyLanguageGroups"
-						: kinds != null ? "adjacencyObjectKindSummary"
-								: numeric.decimal() ? "adjacencyDecimalSummary" : "adjacencyIntegerSummary";
+						: booleans != null ? "adjacencyBooleanSummary"
+								: kinds != null ? "adjacencyObjectKindSummary"
+										: numeric.decimal() ? "adjacencyDecimalSummary" : "adjacencyIntegerSummary";
 				arbiter.offer(tag, () -> estimatedProposal(() -> {
 					if (row.runtimePlan != null) {
 						row.runtimePlan.activate(tag, new SlotPlan[0]);
