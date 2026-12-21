@@ -1,5 +1,7 @@
 # SPARQLoscope on Wikidata Truthy with RDF4J LMDB
 
+The [RDF4J extension](rdf4j-extension/README.md) adds 17 separately scored label-search queries.
+
 See the [later Truthy rerun with held-out filters](semantic-rerun.md).
 
 See also the [numeric range profile](range-results.md) and the
