@@ -29,6 +29,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 @InternalUseOnly
 public interface KernelHooks {
 
+	/** Generated per Boolean shape. All operands cover the same complete page, with the result in operand zero. */
+	@InternalUseOnly
+	interface MaskReducer {
+		void reduce(long[][] inputs, int words);
+	}
+
 	/** Bound to one fixed incoming plane. A partial traversal must close without publishing its unfinished page. */
 	@InternalUseOnly
 	interface PageProgram extends AutoCloseable {
@@ -41,6 +47,10 @@ public interface KernelHooks {
 		 */
 		default int tryAdvanceShard(AdjacencyPageCursor pages, boolean reduce) {
 			return 0;
+		}
+
+		/** Keep the interpreter unless the worker confirms the generated expression's shape. */
+		default void specializeMask(String shape, MaskReducer reducer) {
 		}
 
 		/** Observe the sole pure root test, before any neighbor or context expansion. */

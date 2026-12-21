@@ -4558,8 +4558,20 @@ final class LmdbNativeKernelLowering {
 				instruction = packed.proof().lower(this::constantIndex);
 			}
 			placeFilter(new LmdbNativeKernelIr.FilterValue(filterId, args, filterReusable(delegate),
-					delegate.pageProof(argSlots), binding, instruction), filterDepth);
+					delegate.pageProof(argSlots), binding, instruction, maskShape(delegate, argSlots)), filterDepth);
 			return true;
+		}
+
+		private static String maskShape(NativeBooleanFilter filter, int[] slots) {
+			if (slots.length != 1) {
+				return null;
+			}
+			if (filter instanceof FragmentTruthFilter fragment) {
+				filter = fragment.exactFilter();
+			}
+			return filter instanceof LmdbNativeCompiledBoolean scalar && scalar.scalarPlan() != null
+					? scalar.scalarPlan().lexicalMaskShape(slots[0])
+					: null;
 		}
 
 		/** Worker rebinding and replay across different mappings are independent proofs. */
@@ -6180,7 +6192,8 @@ final class LmdbNativeKernelLowering {
 			NativeBooleanFilter delegate = inspectFilter(masked.filter);
 			filterHooks.add(new LmdbNativeKernelBindings.FilterHook(masked, argSlots));
 			pipeline.add(new LmdbNativeKernelIr.FilterValue(filterHooks.size() - 1, args,
-					filterReusable(delegate), delegate.pageProof(argSlots), filterHooks.getLast().scalar));
+					filterReusable(delegate), delegate.pageProof(argSlots), filterHooks.getLast().scalar, null,
+					maskShape(delegate, argSlots)));
 			return true;
 		}
 

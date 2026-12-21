@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.util.List;
+import java.util.function.IntPredicate;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -234,7 +235,8 @@ class LmdbNativeValueRunAggregateTest {
 			connection.begin();
 			for (int i = 0; i < 4097; i++) {
 				var subject = vf.createIRI("urn:s" + i);
-				var label = vf.createLiteral((i % 2 == 0 ? "com" : "") + (i % 3 == 0 ? "cat" : "") + i, "en");
+				var label = vf.createLiteral((i % 2 == 0 ? "com" : "") + (i % 3 == 0 ? "cat" : "")
+						+ (i % 5 == 0 ? "dog" : "") + (i % 7 == 0 ? "bee" : "") + i, "en");
 				connection.add(subject, p, label);
 				if (i % 4 == 0) {
 					connection.add(subject, p, label, p);
@@ -245,18 +247,31 @@ class LmdbNativeValueRunAggregateTest {
 			String left = "CONTAINS(?o,'com')";
 			String right = "REGEX(?o,'cat')";
 			String where = " WHERE { ?s <urn:learn> ?o FILTER(%s) }";
-			for (String expression : List.of(left, right)) {
+			String third = "CONTAINS(?o,'dog')";
+			String fourth = "CONTAINS(?o,'bee')";
+			record MaskCase(String text, IntPredicate matches) {
+			}
+			var binary = List.of(new MaskCase(left + " || " + right, i -> i % 2 == 0 || i % 3 == 0),
+					new MaskCase(left + " && " + right, i -> i % 6 == 0));
+			var nested = List.of(
+					new MaskCase("(" + left + " || " + right + ") && (" + third + " || " + fourth + ")",
+							i -> (i % 2 == 0 || i % 3 == 0) && (i % 5 == 0 || i % 7 == 0)),
+					new MaskCase(left + " || (" + right + " && (" + third + " || " + fourth + "))",
+							i -> i % 2 == 0 || (i % 3 == 0 && (i % 5 == 0 || i % 7 == 0))),
+					new MaskCase("(" + fourth + " || " + left + ") && (" + right + " || " + third + ")",
+							i -> (i % 7 == 0 || i % 2 == 0) && (i % 3 == 0 || i % 5 == 0)));
+			for (String expression : List.of(left, right, third, fourth)) {
 				var seed = (SailTupleQuery) connection
 						.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where.formatted(expression));
 				seed.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
-				assertPositionCount(seed, expression.equals(left) ? 3074 : 1708);
-				boolean complete = expression.equals(right);
+				assertPositionCount(seed, expression.equals(left) ? 3074
+						: expression.equals(right) ? 1708 : expression.equals(third) ? 1025 : 733);
+				boolean complete = expression.equals(right) || expression.equals(fourth);
 				boolean count = strategy.startsWith("structuralCount") || strategy.startsWith("irAggregate");
-				for (String operator : List.of(" || ", " && ")) {
-					boolean union = operator.contains("|");
+				for (var test : expression.equals(left) || expression.equals(right) ? binary : nested) {
 					String select = count ? "SELECT (COUNT(*) AS ?n)" : "SELECT ?s";
 					var query = (SailTupleQuery) connection
-							.prepareTupleQuery(select + where.formatted(left + operator + right));
+							.prepareTupleQuery(select + where.formatted(test.text()));
 					query.setForcedLmdbExecutionStrategy(strategy);
 					int[] occurrences = new int[4097];
 					if (!count) {
@@ -269,7 +284,7 @@ class LmdbNativeValueRunAggregateTest {
 					}
 					int expected = 0;
 					for (int i = 0; i < occurrences.length; i++) {
-						boolean match = union ? i % 2 == 0 || i % 3 == 0 : i % 6 == 0;
+						boolean match = test.matches().test(i);
 						int weight = !match ? 0 : i % 4 == 0 ? 2 : 1;
 						if (!count) {
 							assertThat(occurrences[i]).as("subject %s", i).isEqualTo(weight);
@@ -281,11 +296,17 @@ class LmdbNativeValueRunAggregateTest {
 					}
 					String plan = query.explain(Explanation.Level.Telemetry).toString();
 					if (complete) {
-						assertThat(plan).as(operator)
+						assertThat(plan).as(test.text())
 								.contains("lexicalMembershipPagesActual=")
 								.doesNotContain("nativeIrValueFilterEvaluationsActual=", "dictionaryBatchRootsActual=");
+						if (strategy.equals("irKernel") || strategy.equals("irAggregate")
+								|| strategy.equals("irAggregateParallel")) {
+							assertThat(plan).contains("lexicalGeneratedMaskWordsActual=");
+						} else {
+							assertThat(plan).doesNotContain("lexicalGeneratedMaskWordsActual=");
+						}
 					} else {
-						assertThat(plan).as(operator).doesNotContain("lexicalMembershipPagesActual=");
+						assertThat(plan).as(test.text()).doesNotContain("lexicalMembershipPagesActual=");
 					}
 				}
 			}

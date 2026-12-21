@@ -30,7 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /** A pure, single-slot restriction. Only the immutable recipe can cross a worker boundary. */
 record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedKinds, StoredString stored,
-		MaskPair pair) {
+		MaskTree tree) {
 	// Scratch row, bounded compiled expression and the direct-mapped ID cache. Decoded values are charged separately.
 	static final long WORKSPACE_BYTES = 32768L;
 
@@ -55,12 +55,8 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 			} else if ((outcome & KernelTermKindProof.TRUE_BIT) != 0) {
 				var expression = plan.expression();
 				if (expression instanceof And || expression instanceof Or) {
-					var binary = (BinaryValueOperator) expression;
-					long left = leafKey(plan, slot, binary.getLeftArg());
-					long right = leafKey(plan, slot, binary.getRightArg());
-					return left == 0 || right == 0 ? null
-							: new LmdbNativeStructuralFilter(slot, plan, -1, null,
-									new MaskPair(left, right, expression instanceof Or));
+					var tree = MaskTree.compile(plan, slot, expression, MaskTree.MAX_LEAVES);
+					return tree == null ? null : new LmdbNativeStructuralFilter(slot, plan, -1, null, tree);
 				}
 				return lexical(plan, slot, expression);
 			}
@@ -79,9 +75,8 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 			return null;
 		}
 		long predicate = pattern.p.constant;
-		if (single.pair != null) {
-			return row.source.estimatedTrigramRejection(predicate, single.pair.left) > 0
-					&& row.source.estimatedTrigramRejection(predicate, single.pair.right) > 0 ? single : null;
+		if (single.tree != null) {
+			return single.tree.promising(row.source, predicate) ? single : null;
 		}
 		long key = single.singleKey();
 		return key != 0 && row.source.estimatedTrigramRejection(predicate, key) > 0 ? single : null;
@@ -118,13 +113,53 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 	// For positive FILTER trees, TRUE is the union or intersection of the operands' TRUE sets.
 	// FALSE and ERROR are both rejected. This representation cannot be negated or projected as a value.
-	record MaskPair(long left, long right, boolean union) {
-		boolean combine(NativeLmdbQuerySource.NativeAdjacency view, long page, int rows, long[] result, long[] other) {
-			if (rows <= 0 || rows > result.length * Long.SIZE || !view.copyTrigramMatches(page, left, result, rows)
-					|| !view.copyTrigramMatches(page, right, other, rows)) {
-				return false;
+	record MaskTree(long key, MaskTree left, MaskTree right, int leaves, boolean union, String shape) {
+		// The current immutable page block admits four learned conditions. Bound both recursion and worker scratch.
+		static final int MAX_LEAVES = 4;
+
+		static MaskTree compile(NativeScalarPlan plan, int slot, ValueExpr expression, int budget) {
+			if (expression instanceof And || expression instanceof Or) {
+				if (budget < 2) {
+					return null;
+				}
+				var binary = (BinaryValueOperator) expression;
+				var left = compile(plan, slot, binary.getLeftArg(), budget - 1);
+				if (left == null) {
+					return null;
+				}
+				var right = compile(plan, slot, binary.getRightArg(), budget - left.leaves);
+				if (right == null) {
+					return null;
+				}
+				return new MaskTree(0, left, right, left.leaves + right.leaves, expression instanceof Or,
+						"(" + left.shape + (expression instanceof Or ? "|" : "&") + right.shape + ")");
 			}
-			int words = (rows + 63) >>> 6;
+			long key = leafKey(plan, slot, expression);
+			return key == 0 ? null : new MaskTree(key, null, null, 1, false, "x");
+		}
+
+		boolean promising(NativeLmdbQuerySource source, long predicate) {
+			return key != 0 ? source.estimatedTrigramRejection(predicate, key) > 0
+					: left.promising(source, predicate) && right.promising(source, predicate);
+		}
+
+		boolean load(NativeLmdbQuerySource.NativeAdjacency view, long page, int rows, long[][] masks, int base) {
+			if (key != 0) {
+				return view.copyTrigramMatches(page, key, masks[base], rows);
+			}
+			return left.load(view, page, rows, masks, base)
+					&& right.load(view, page, rows, masks, base + left.leaves);
+		}
+
+		// Each subtree reduces in place into its first operand, after all leaves have proved coverage.
+		void combine(long[][] masks, int base, int words) {
+			if (key != 0) {
+				return;
+			}
+			left.combine(masks, base, words);
+			right.combine(masks, base + left.leaves, words);
+			long[] result = masks[base];
+			long[] other = masks[base + left.leaves];
 			if (union) {
 				for (int i = 0; i < words; i++) {
 					result[i] |= other[i];
@@ -134,7 +169,6 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 					result[i] &= other[i];
 				}
 			}
-			return true;
 		}
 	}
 
@@ -235,18 +269,19 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 		private final NativeLexicalOps.PageReducer reducer;
 		private final long trigram;
-		private final long[] mask = pair == null ? null : new long[16];
-		private final long[] other = pair == null ? null : new long[16];
+		private final long[][] masks = tree == null ? null : new long[tree.leaves][16];
 
 		@Override
 		public boolean filterMembership(NativeLmdbQuerySource.NativeAdjacency view, long page, long[] weights,
 				int rows) {
-			if (pair == null) {
+			if (tree == null) {
 				return StructuralCountCursor.PageFilter.super.filterMembership(view, page, weights, rows);
 			}
-			if (!pair.combine(view, page, rows, mask, other)) {
+			if (rows <= 0 || rows > 1024 || !tree.load(view, page, rows, masks, 0)) {
 				return false;
 			}
+			tree.combine(masks, 0, (rows + 63) >>> 6);
+			long[] mask = masks[0];
 			for (int i = 0; i < rows; i++) {
 				if ((mask[i >>> 6] & (1L << i)) == 0) {
 					weights[i] = 0;

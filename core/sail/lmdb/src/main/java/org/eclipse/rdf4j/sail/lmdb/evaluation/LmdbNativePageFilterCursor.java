@@ -101,8 +101,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 				return null;
 			}
 			if (learned != null) {
-				if (learned.pair() != null) {
-					cursor.program.membership(learned.pair(), new long[16], new long[16], filter);
+				if (learned.tree() != null) {
+					cursor.program.membership(learned.tree(), new long[learned.tree().leaves()][16], filter);
 				} else {
 					cursor.program.membership(learned.singleKey(), new long[16]);
 				}

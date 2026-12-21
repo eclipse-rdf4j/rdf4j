@@ -77,7 +77,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final KernelHooks keyHooks;
 	private final LmdbNativeValueCodec codec;
 	private long[] matchingRows;
-	private long[] otherMatches;
+	private long[][] maskInputs;
 	private boolean pageMemoryReserved;
 	private boolean dictionaryBatchReserved;
 	private int pageSumBind = -1;
@@ -397,7 +397,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		int sumOfTrue = -1;
 		boolean reduceLengths = false;
 		NativeLexicalOps scan = null;
-		LmdbNativeStructuralFilter.MaskPair pair = null;
+		LmdbNativeStructuralFilter.MaskTree tree = null;
 		if (filter >= 0) {
 			var hook = filters[filter];
 			if (hook.argSlots.length != 1) {
@@ -412,10 +412,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				var single = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(hook.source.filter),
 						hook.argSlots[0]);
 				scan = single == null ? null : single.pageOperation();
-				pair = single == null ? null : single.pair();
+				tree = single == null ? null : single.tree();
 			}
 			// A suffix or CONTAINS scan can still learn bounds from the dictionary records it already reads.
-			if (predicate == null && scan == null && pair == null && (hook.scalar == null || hook.scalar.tree() == null
+			if (predicate == null && scan == null && tree == null && (hook.scalar == null || hook.scalar.tree() == null
 					|| hook.scalar.tree().strings().isEmpty())) {
 				return null;
 			}
@@ -452,15 +452,12 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		pageSumBind = sumOfTrue;
 		var program = LmdbNativePageProgram.create(view, scratch, predicate, reduceLengths);
-		if (program != null && pair != null) {
-			if (matchingRows == null && memory.tryReserve(160L)) {
-				matchingRows = new long[16];
+		if (program != null && tree != null) {
+			if (maskInputs == null && memory.tryReserve(64L + 160L * LmdbNativeStructuralFilter.MaskTree.MAX_LEAVES)) {
+				maskInputs = new long[LmdbNativeStructuralFilter.MaskTree.MAX_LEAVES][16];
 			}
-			if (matchingRows != null && otherMatches == null && memory.tryReserve(160L)) {
-				otherMatches = new long[16];
-			}
-			if (otherMatches != null) {
-				program.membership(pair, matchingRows, otherMatches, filters[filter].source.filter);
+			if (maskInputs != null) {
+				program.membership(tree, maskInputs, filters[filter].source.filter);
 			}
 		} else if (program != null && scan != null) {
 			if (filter >= 0 && scan.trigramKey() != 0) {

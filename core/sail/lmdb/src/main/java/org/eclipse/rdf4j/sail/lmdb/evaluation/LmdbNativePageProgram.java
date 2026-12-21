@@ -58,16 +58,18 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private long capturePage;
 	private int captureRows;
 	private int captured;
-	private LmdbNativeStructuralFilter.MaskPair pair;
-	private long[] other;
+	private LmdbNativeStructuralFilter.MaskTree tree;
+	private long[][] inputs;
+	private KernelHooks.MaskReducer generated;
+	private long generatedWords;
 	private long membershipPages;
 
-	void membership(LmdbNativeStructuralFilter.MaskPair pair, long[] result, long[] scratch,
+	void membership(LmdbNativeStructuralFilter.MaskTree tree, long[][] inputs,
 			NativeBooleanFilter filter) {
 		scanFilter = filter;
-		this.pair = pair;
-		mask = result;
-		other = scratch;
+		this.tree = tree;
+		mask = inputs[0];
+		this.inputs = inputs;
 	}
 
 	private long membershipAccepted;
@@ -79,13 +81,27 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	}
 
 	@Override
+	public void specializeMask(String shape, KernelHooks.MaskReducer reducer) {
+		if (tree != null && tree.shape().equals(shape)) {
+			generated = reducer;
+		}
+	}
+
+	@Override
 	public long[] matchingRows(long pageOrdinal, int count) {
 		if (mask == null || count <= 0 || count > mask.length * Long.SIZE) {
 			return null;
 		}
-		if (pair != null) {
-			if (!pair.combine(view, pageOrdinal, count, mask, other)) {
+		if (tree != null) {
+			if (!tree.load(view, pageOrdinal, count, inputs, 0)) {
 				return null;
+			}
+			int words = (count + 63) >>> 6;
+			if (generated != null) {
+				generated.reduce(inputs, words);
+				generatedWords += words;
+			} else {
+				tree.combine(inputs, 0, words);
 			}
 		} else if (!view.copyTrigramMatches(pageOrdinal, trigram, mask, count)) {
 			capturePage = pageOrdinal;
@@ -137,7 +153,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
-		if (pair != null && matchingRows(pageOrdinal, page.rowCount()) != null) {
+		if (tree != null && matchingRows(pageOrdinal, page.rowCount()) != null) {
 			long weight = 0;
 			int rows = page.rowCount();
 			boolean unit = rows == page.quadCount();
@@ -509,6 +525,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		iriPage = null;
 		row.pageProgram = null;
 		var target = row.telemetryTarget;
+		if (generatedWords > 0) {
+			LmdbNativeExplain.addRuntimeMetric(target, "lexicalGeneratedMaskWordsActual", generatedWords);
+		}
 		if (membershipPages > 0) {
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalMembershipPagesActual", membershipPages);
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalMembershipAcceptedRootsActual", membershipAccepted);

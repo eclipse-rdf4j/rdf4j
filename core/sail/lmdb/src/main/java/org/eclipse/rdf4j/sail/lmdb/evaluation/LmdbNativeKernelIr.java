@@ -2425,6 +2425,7 @@ final class LmdbNativeKernelIr {
 		final KernelScalar.Direct direct;
 		final KernelScalar.PackedExpression packed;
 		final KernelFilterTree tree;
+		final String maskShape;
 		final boolean observed;
 
 		FilterValue(int filterId, Operand[] args) {
@@ -2446,6 +2447,12 @@ final class LmdbNativeKernelIr {
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
 				KernelScalar.Binding binding, KernelScalar.PackedExpression packed) {
+			this(filterId, args, reusable, pageProof, binding, packed, null);
+		}
+
+		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
+				KernelScalar.Binding binding, KernelScalar.PackedExpression packed, String maskShape) {
+			this.maskShape = reusable ? maskShape : null;
 			this.packed = packed;
 			this.scalar = binding == null ? null : binding.operation();
 			this.direct = binding == null ? null : binding.direct();
@@ -2463,6 +2470,9 @@ final class LmdbNativeKernelIr {
 		@Override
 		void key(StringBuilder key) {
 			key.append("fv(").append(filterId);
+			if (maskShape != null) {
+				key.append(",mask=").append(maskShape);
+			}
 			for (Operand arg : args) {
 				key.append(',').append(arg.token());
 			}

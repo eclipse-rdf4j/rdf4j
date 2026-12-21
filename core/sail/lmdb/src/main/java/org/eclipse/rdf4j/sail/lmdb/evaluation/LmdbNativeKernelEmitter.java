@@ -4761,6 +4761,35 @@ final class LmdbNativeKernelEmitter {
 			emitEarlyPhysicalProofMethod(site);
 		}
 
+		private String maskReducer(ProjectionSite site, int filterId) {
+			if (filterId < 0) {
+				return "";
+			}
+			var filter = (FilterValue) site.schedule.programs.get(LmdbNativeProducerSchedule.ROOT).getFirst();
+			String shape = filter.maskShape;
+			if (shape == null) {
+				return "";
+			}
+			// Emit only the closed grammar of the shape. Values and dictionary IDs stay in the bound page program.
+			var expression = new StringBuilder();
+			int operand = 0;
+			for (int i = 0; i < shape.length(); i++) {
+				char token = shape.charAt(i);
+				switch (token) {
+				case 'x' -> expression.append("m[").append(operand++).append("][i]");
+				case '(', ')', '&', '|' -> expression.append(token);
+				default -> throw new IllegalArgumentException("Invalid lexical mask shape");
+				}
+			}
+			String name = "MASK_" + site.id;
+			methods.add("    private static final KernelHooks.MaskReducer " + name
+					+ " = new KernelHooks.MaskReducer() {\n"
+					+ "        public void reduce(long[][] m, int words) {\n"
+					+ "            for (int i = 0; i < words; i++) m[0][i] = " + expression + ";\n"
+					+ "        }\n    };\n");
+			return ", \"" + shape + "\", " + name;
+		}
+
 		private String projectionSourceExpression(ProjectionSite site) {
 			LmdbNativeProducerSchedule schedule = site.schedule;
 			int siteId = site.id;
@@ -4769,7 +4798,8 @@ final class LmdbNativeKernelEmitter {
 				var pageSite = schedule.pageSite(kernel);
 				if (pageSite != null) {
 					return "KernelProjectionCursor.fixed(a" + keys.adjacency + ", hooks, " + keys.adjacency + ", "
-							+ pageSite.filter() + ", " + pageSite.bind() + ", " + pageSite.reduce() + ")";
+							+ pageSite.filter() + ", " + pageSite.bind() + ", " + pageSite.reduce()
+							+ maskReducer(site, pageSite.filter()) + ")";
 				}
 				return keys.wildcard
 						? "KernelProjectionCursor.wildcardKeys(wa" + keys.adjacency + ", "
