@@ -383,3 +383,41 @@ measure the combined effect of reusing four learned conditions and fusing
 their evaluation. They do not isolate the benefit of code generation over
 an interpreter with the same masks. Cold queries and partial coverage are
 outside this timing experiment.
+
+### Compound lexical probes in factorized joins
+
+Compared 08aa43a152 with 67cc24e9a2 on JDK 25 using four fresh JVMs in
+ABBA order, five active processors, 1–3 GiB heap, SPOC/POSC, 1 GiB
+adjacency and two lexical workers. The control overlaid the four changed
+production sources compiled against the same dependencies. Each store had
+131,072 English labels. For zero-based row i the subject was i modulo 32.
+The text was `other` plus i except for the last 128 rows, which used
+`com` plus i. Append `cat` when i is divisible by 64. Subjects 0–3
+each had one gate triple. Three serial structural counts learned
+`com`, `cat` and `zzz` before measurement on both arms.
+
+Each query projected the subject of a gated label and applied a FILTER
+to its object. Each operand below denotes CONTAINS on that label.
+Rotate the four queries by one each pass, warm up six passes and measure
+18 including preparation and draining. All 384 calls returned the expected
+cardinality with bound subjects. All 16 final telemetry checks selected
+`factorizedRows`. The nested hit changed from 16.3K reported row term
+evaluations to zero with 16.3K learned probes. All stores charged 45,312
+bytes to lexical search and refunded all charges on shutdown.
+
+| Filter | Rows | AB median ms, control → change | BA median ms, control → change |
+| --- | ---: | ---: | ---: |
+| com | 16 | 2.782 → 2.681 | 2.759 → 2.746 |
+| cat OR (com AND zzz) | 2,048 | 10.498 → 3.427 | 10.424 → 3.466 |
+| com OR cat | 2,062 | 10.421 → 3.495 | 10.210 → 3.467 |
+| zzz OR (cat AND zzz) | 0 | 9.837 → 2.787 | 9.845 → 2.830 |
+
+| Pair, control → change | Total ms | Arithmetic mean ms | Geometric mean ms | Median ms | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AB | 609.869 → 224.292 | 8.470 → 3.115 | 7.460 → 3.055 | 10.130 → 3.110 | 11.111 → 4.162 |
+| BA | 607.345 → 227.686 | 8.435 → 3.162 | 7.424 → 3.108 | 10.082 → 3.149 | 11.005 → 4.229 |
+
+These warm synthetic results isolate reuse of learned positions for
+compound join filters. The single-condition control already used positions.
+First-use acquisition, cold dictionary reads and full Truthy performance
+remain outside this comparison.
