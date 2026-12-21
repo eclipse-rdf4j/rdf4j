@@ -97,7 +97,16 @@ class LmdbNativePackedFilterTest {
 					}
 				}
 			}
-			var extra = VF.createLiteral("2020-04-01T00:00:00.0001Z", CoreDatatype.XSD.DATETIME);
+			String distinct = "SELECT ?s (COUNT(DISTINCT ?o) AS ?n) WHERE { ?s <urn:date> ?o "
+					+ "FILTER (MONTH(?o) IN (1,2,3)) } GROUP BY ?s";
+			var prefix = (SailTupleQuery) actual.prepareTupleQuery(distinct);
+			prefix.setForcedLmdbExecutionStrategy("prefixRunGroups");
+			try (var a = prefix.evaluate(); var b = generic.prepareTupleQuery(distinct).evaluate()) {
+				assertThat(QueryResults.asList(a)).containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+			}
+			assertThat(prefix.explain(Explanation.Level.Telemetry).toString())
+					.contains("nativeExecutionPath=prefixRunGroups", "calendarFusedValuesActual=");
+			var extra = VF.createLiteral("2020-03-01T00:00:00.0001Z", CoreDatatype.XSD.DATETIME);
 			var subject = VF.createIRI("urn:extra");
 			String text = "SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (YEAR(?o) = 2020) } GROUP BY ?s";
 			var retained = (SailTupleQuery) actual.prepareTupleQuery(text);
@@ -120,6 +129,14 @@ class LmdbNativePackedFilterTest {
 				}
 				String plan = retained.explain(Explanation.Level.Telemetry).toString();
 				assertThat(plan.contains("calendarDirectComparisonsActual=")).as("step %d", step).isEqualTo(step != 1);
+				try (var a = prefix.evaluate(); var b = generic.prepareTupleQuery(distinct).evaluate()) {
+					assertThat(QueryResults.asList(a)).as("prefix step %d", step)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				String prefixPlan = prefix.explain(Explanation.Level.Telemetry).toString();
+				assertThat(prefixPlan).contains("nativeExecutionPath=prefixRunGroups");
+				assertThat(prefixPlan.contains("calendarFusedValuesActual=")).as("prefix step %d", step)
+						.isEqualTo(step != 1);
 			}
 		} finally {
 			repo.shutDown();

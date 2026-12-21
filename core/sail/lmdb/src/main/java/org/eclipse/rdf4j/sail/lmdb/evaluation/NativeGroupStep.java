@@ -1538,9 +1538,17 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	}
 
 	private NativeGroupIteration withArg(SlotPlan attemptArg) {
+		// The prefix planner also saves the filter separately for each run representative.
+		// Only swap in the leased packed test for that same producer and original filter.
+		var runFilter = prefixRunFilter;
+		if (runFilter != null && arg instanceof FilterPlan original && original.filter == runFilter
+				&& attemptArg instanceof FilterPlan bound && bound.arg == prefixPattern
+				&& LmdbNativeStructuralPlan.inspect(bound.filter) instanceof LmdbNativePredicateProof.PackedFilter) {
+			runFilter = bound.filter;
+		}
 		NativeGroupIteration iteration = new NativeGroupIteration(source, attemptArg, layout, groupSlots, aggregates,
 				strictCompare, base,
-				prefixPattern, prefixRunPlan, prefixCountRunRows, prefixDistinctRuns, prefixRunFilter,
+				prefixPattern, prefixRunPlan, prefixCountRunRows, prefixDistinctRuns, runFilter,
 				prefixRootKindFilter, prefixMinRunCount, existsIntersection, adjacencyAggregate, havingCondition,
 				explainTarget,
 				cancellation, forcedExecutionStrategy, evaluationContext);
