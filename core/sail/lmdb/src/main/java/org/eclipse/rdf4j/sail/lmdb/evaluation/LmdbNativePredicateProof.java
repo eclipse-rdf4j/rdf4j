@@ -862,6 +862,42 @@ final class LmdbNativePredicateProof {
 		};
 	}
 
+	private record PairDomain(int type, int zone, int scales) {
+		static PairDomain from(NativeAdjacency view) {
+			if (view.hasOrderedIntegerDomain()) {
+				return new PairDomain(ValueIds.T_ORD_INTEGER, 0, 0);
+			}
+			var histogram = view.literalHistogram();
+			var datatype = inlineType(view, histogram);
+			if (datatype == CoreDatatype.XSD.DECIMAL) {
+				// A signed 48-bit coefficient scaled by at most 10^4 still fits in a long.
+				int scales = histogram.packedDecimalScales();
+				return scales > 0 && scales <= 31 ? new PairDomain(ValueIds.T_DECIMAL, 0, scales) : null;
+			}
+			if (datatype == CoreDatatype.XSD.FLOAT || datatype == CoreDatatype.XSD.DOUBLE) {
+				return new PairDomain(datatype == CoreDatatype.XSD.FLOAT ? ValueIds.T_FLOAT : ValueIds.T_DOUBLE, 0, 0);
+			}
+			if (datatype == CoreDatatype.XSD.STRING) {
+				return new PairDomain(ValueIds.T_SHORTSTRING, 0, 0);
+			}
+			// Calendar bounds independently certify one packed type and a common explicit timezone.
+			var bounds = view.calendarBounds();
+			return bounds == null ? null : new PairDomain(bounds.type(), bounds.zone(), 0);
+		}
+
+		PairDomain combine(PairDomain other) {
+			if (other == null || type != other.type || zone != other.zone) {
+				return null;
+			}
+			return new PairDomain(type, zone, scales | other.scales);
+		}
+
+		boolean comparable(PairDomain other) {
+			return type == other.type && zone == other.zone || KernelScalar.floating(type)
+					&& KernelScalar.floating(other.type);
+		}
+	}
+
 	private static SlotPlan specializePair(SlotPlan input, MultiJoinPlan join, RowState row,
 			NativeBooleanFilter original, OrderedSlotCompareFilter pair, long mask) throws IOException {
 		if (mask < 0 || input != join && join.filters.length != 0 || (join.producedMask & mask) != mask) {
@@ -876,6 +912,9 @@ final class LmdbNativePredicateProof {
 				return input;
 			}
 		}
+		int first = Math.min(pair.leftSlot, pair.rightSlot);
+		int second = Math.max(pair.leftSlot, pair.rightSlot);
+		var domains = new PairDomain[2];
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
 			if (memory == null) {
 				return input;
@@ -883,21 +922,30 @@ final class LmdbNativePredicateProof {
 			row.cancellation.check();
 			try (var probe = row.source.newProbe(row.cursorCancellation())) {
 				for (var child : join.children) {
-					if ((child.producedMask() & mask) != 0) {
-						row.cancellation.check();
-						try (var view = probe.adjacency(((PatternPlan) child).p.constant, false)) {
-							if (view == null || !view.hasOrderedIntegerDomain()) {
-								return input;
-							}
+					if ((child.producedMask() & mask) == 0) {
+						continue;
+					}
+					row.cancellation.check();
+					var pattern = (PatternPlan) child;
+					int index = pattern.o.slot == first ? 0 : 1;
+					try (var view = probe.adjacency(pattern.p.constant, false)) {
+						var domain = view == null ? null : PairDomain.from(view);
+						domains[index] = domains[index] == null ? domain : domains[index].combine(domain);
+						if (domains[index] == null) {
+							return input;
 						}
 					}
 				}
 			}
 		}
-		int first = Math.min(pair.leftSlot, pair.rightSlot);
-		int second = Math.max(pair.leftSlot, pair.rightSlot);
+		var left = domains[0];
+		var right = domains[1];
+		if (left == null || right == null || !left.comparable(right)) {
+			return input;
+		}
 		var op = first == pair.leftSlot ? pair.op : LmdbNativeAggregatePatternCompiler.reverseRangeOperator(pair.op);
-		var fused = new OrderedPairFilter(first, second, new KernelScalar.OrderedPair(op),
+		var proof = new KernelScalar.OrderedPair(op, left.type, right.type, left.scales | right.scales);
+		var fused = new OrderedPairFilter(first, second, proof,
 				LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget) ? row.telemetryTarget : null);
 		return replaceFilter(input, original, fused, mask, row, false);
 	}

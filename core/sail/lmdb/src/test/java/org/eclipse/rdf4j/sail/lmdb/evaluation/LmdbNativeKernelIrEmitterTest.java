@@ -904,6 +904,30 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
+	void literalPairKernelShapeIncludesBothEncodingsAndDecimalScales() {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var keys = new LinkedHashSet<String>();
+		for (var pair : List.of(new KernelScalar.OrderedPair(CompareOp.LE),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DECIMAL, ValueIds.T_DECIMAL, 1),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DECIMAL, ValueIds.T_DECIMAL, 31),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_FLOAT, ValueIds.T_FLOAT, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_FLOAT, ValueIds.T_DOUBLE, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DOUBLE, ValueIds.T_FLOAT, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DOUBLE, ValueIds.T_DOUBLE, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DATE, ValueIds.T_DATE, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DATETIME, ValueIds.T_DATETIME, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_SHORTSTRING, ValueIds.T_SHORTSTRING, 0))) {
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0), Operand.col(1) }, true, null, binding,
+					pair);
+			var ir = new Kernel(2, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1), filter), emit(0, 1));
+			assertTrue(keys.add(ir.shapeKey()), pair.toString());
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains(pair.javaExpression()));
+			assertFalse(source.contains("hooks.testScalar("));
+		}
+	}
+
+	@Test
 	void promotedEqualityRebindsBothIntegerCuts() throws Exception {
 		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
 		long bias = ValueIds.ORDERED_BIAS;

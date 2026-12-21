@@ -92,10 +92,27 @@ final class KernelScalar {
 		}
 	}
 
-	/** Both input domains certify ordered integer payloads. Operator follows ascending hook slot order. */
-	record OrderedPair(CompareOp op) implements PackedInstruction {
+	/** Both encodings and the operator follow ascending hook slot order. Scales cover both decimal inputs. */
+	record OrderedPair(CompareOp op, int firstType, int secondType, int scales) implements PackedInstruction {
+		OrderedPair(CompareOp op) {
+			this(op, ValueIds.T_ORD_INTEGER, ValueIds.T_ORD_INTEGER, 0);
+		}
+
 		boolean matches(long first, long second) {
-			return LmdbNativeExpressionOps.compareOrdering(ValueIds.compareOrderedIntegers(first, second), op);
+			if (floating(firstType)) {
+				return LmdbNativeExpressionOps.compareDoubleValues(floatingValue(firstType, first),
+						floatingValue(secondType, second), op);
+			}
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(key(first), key(second)), op);
+		}
+
+		private long key(long id) {
+			return switch (firstType) {
+			case ValueIds.T_ORD_INTEGER -> ValueIds.getValue(id);
+			case ValueIds.T_DECIMAL -> PackedDecimal.orderKey(scales, id);
+			case ValueIds.T_SHORTSTRING -> stringKey(op, id);
+			default -> LmdbNativePackedCalendar.orderKey(firstType, ValueIds.getValue(id));
+			};
 		}
 
 		@Override
@@ -105,12 +122,25 @@ final class KernelScalar {
 
 		@Override
 		public String javaExpression() {
-			return "((a0 >> 7) " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " (a1 >> 7))";
+			return "(" + operand(firstType, "a0") + " " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " "
+					+ operand(secondType, "a1") + ")";
+		}
+
+		private String operand(int type, String id) {
+			return type == ValueIds.T_DECIMAL ? PackedDecimal.coefficient(scales, id) : javaOperand(type, op, id);
 		}
 
 		@Override
 		public void key(StringBuilder key) {
-			key.append("orderedPair(").append(op.name()).append(')');
+			key.append("orderedPair(")
+					.append(op.name())
+					.append(',')
+					.append(firstType)
+					.append(',')
+					.append(secondType)
+					.append(',')
+					.append(scales)
+					.append(')');
 		}
 
 		@Override
@@ -295,10 +325,13 @@ final class KernelScalar {
 		private static final int[] POWERS = { 1, 10, 100, 1000, 10000 };
 
 		static boolean matches(int scales, CompareOp op, long id, long threshold) {
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(orderKey(scales, id), threshold), op);
+		}
+
+		private static long orderKey(int scales, long id) {
 			int target = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales);
-			long key = LmdbNativeValueCodec.inlineDecimalCoefficient(id)
+			return LmdbNativeValueCodec.inlineDecimalCoefficient(id)
 					* POWERS[target - LmdbNativeValueCodec.inlineDecimalScale(id)];
-			return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, threshold), op);
 		}
 
 		@Override
@@ -308,18 +341,24 @@ final class KernelScalar {
 
 		@Override
 		public String javaExpression() {
-			String coefficient = "((a0 >>> 16) ^ -((a0 >>> 15) & 1L))";
+			return "(" + coefficient(scales, "a0") + " " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " c"
+					+ index + ")";
+		}
+
+		private static String coefficient(int scales, String id) {
+			String coefficient = "((" + id + " >>> 16) ^ -((" + id + " >>> 15) & 1L))";
 			int target = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales);
 			if (Integer.bitCount(scales) > 1) {
 				String factor = "1";
 				for (int s = target - 1; s >= 0; s--) {
 					if ((scales & (1 << s)) != 0) {
-						factor = "((a0 >>> 7 & 255L) == " + s + " ? " + POWERS[target - s] + " : " + factor + ")";
+						factor = "((" + id + " >>> 7 & 255L) == " + s + " ? " + POWERS[target - s] + " : "
+								+ factor + ")";
 					}
 				}
 				coefficient += " * " + factor;
 			}
-			return "(" + coefficient + " " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " c" + index + ")";
+			return coefficient;
 		}
 
 		@Override
@@ -465,10 +504,7 @@ final class KernelScalar {
 
 		static boolean matches(int type, CompareOp op, long id, long threshold, long upper) {
 			if (type == ValueIds.T_SHORTSTRING) {
-				long payload = ValueIds.getValue(id);
-				long key = op == CompareOp.EQ || op == CompareOp.NE ? payload
-						: KernelRuntime.packedStringOrderKey(payload);
-				return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, threshold), op);
+				return LmdbNativeExpressionOps.compareOrdering(Long.compare(stringKey(op, id), threshold), op);
 			}
 			if (type == ValueIds.T_ORD_INTEGER) {
 				long key = ValueIds.getValue(id);
@@ -477,10 +513,9 @@ final class KernelScalar {
 				}
 				return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, threshold), op);
 			}
-			if (type == ValueIds.T_FLOAT || type == ValueIds.T_DOUBLE) {
-				double value = type == ValueIds.T_FLOAT ? LmdbNativeValueCodec.decodeFloat(id)
-						: LmdbNativeValueCodec.decodeDouble(id);
-				return LmdbNativeExpressionOps.compareDoubleValues(value, Double.longBitsToDouble(threshold), op);
+			if (floating(type)) {
+				return LmdbNativeExpressionOps.compareDoubleValues(floatingValue(type, id),
+						Double.longBitsToDouble(threshold), op);
 			}
 			long key = type == ValueIds.T_BOOLEAN ? ValueIds.getValue(id)
 					: LmdbNativePackedCalendar.orderKey(type, ValueIds.getValue(id));
@@ -498,34 +533,53 @@ final class KernelScalar {
 				return (op == CompareOp.NE ? "!" : "") + "((a0 >> 7) >= " + threshold + " && (a0 >> 7) < c"
 						+ upperIndex + ")";
 			}
-			if (type == ValueIds.T_SHORTSTRING && op != CompareOp.EQ && op != CompareOp.NE) {
-				return "(KernelRuntime.packedStringOrderKey(a0 >> 7) " + operator + " " + threshold + ")";
+			if (floating(type)) {
+				threshold = "Double.longBitsToDouble(" + threshold + ")";
 			}
-			if (type == ValueIds.T_BOOLEAN || type == ValueIds.T_ORD_INTEGER || type == ValueIds.T_SHORTSTRING) {
-				return "((a0 >> 7) " + operator + " " + threshold + ")";
-			}
-			if (type == ValueIds.T_FLOAT || type == ValueIds.T_DOUBLE) {
-				String value;
-				if (type == ValueIds.T_FLOAT) {
-					value = "Float.intBitsToFloat((int)((a0 >>> 8) ^ -((a0 >>> 7) & 1L)))";
-				} else {
-					// Restore IEEE sign, biased exponent (including zero and specials), and significand.
-					String exp = "(a0 >>> 54 & 511L)";
-					value = "Double.longBitsToDouble((a0 << 62 & Long.MIN_VALUE) | (a0 >>> 2 & 0xfffffffffffffL)"
-							+ " | ((" + exp + " == 0L ? 0L : " + exp + " == 511L ? 2047L : " + exp + " + 768L) << 52))";
-				}
-				return "(" + value + " " + operator + " Double.longBitsToDouble(" + threshold + "))";
-			}
-			// The stored payload starts at bit 7. Move its low-order civil fields to comparison order.
-			String key = "((a0 >>> 7 & 8191L) << 37) | ((a0 >>> 20 & 15L) << 33) | ((a0 >>> 24 & 31L) << 28)";
-			if (type != ValueIds.T_DATE) {
-				// Absent fractions and the alternate zero-scale encodings all compare as zero.
-				key += " | ((a0 >>> 29 & 31L) << 23) | ((a0 >>> 34 & 63L) << 17)"
-						+ " | ((a0 >>> 40 & 63L) << 11)"
-						+ " | ((a0 >>> 46 & 1023L) < 1000L ? (a0 >>> 46 & 1023L) << 1 : 0L)";
-			}
-			return "((" + key + ") " + operator + " c" + constantIndex + ")";
+			return "(" + javaOperand(type, op, "a0") + " " + operator + " " + threshold + ")";
 		}
+	}
+
+	private static long stringKey(CompareOp op, long id) {
+		long payload = ValueIds.getValue(id);
+		return op == CompareOp.EQ || op == CompareOp.NE ? payload : KernelRuntime.packedStringOrderKey(payload);
+	}
+
+	static boolean floating(int type) {
+		return type == ValueIds.T_FLOAT || type == ValueIds.T_DOUBLE;
+	}
+
+	private static double floatingValue(int type, long id) {
+		return type == ValueIds.T_FLOAT ? LmdbNativeValueCodec.decodeFloat(id) : LmdbNativeValueCodec.decodeDouble(id);
+	}
+
+	private static String javaOperand(int type, CompareOp op, String id) {
+		if (type == ValueIds.T_SHORTSTRING && op != CompareOp.EQ && op != CompareOp.NE) {
+			return "KernelRuntime.packedStringOrderKey(" + id + " >> 7)";
+		}
+		if (type == ValueIds.T_BOOLEAN || type == ValueIds.T_ORD_INTEGER || type == ValueIds.T_SHORTSTRING) {
+			return "(" + id + " >> 7)";
+		}
+		if (type == ValueIds.T_FLOAT) {
+			return "Float.intBitsToFloat((int)((" + id + " >>> 8) ^ -((" + id + " >>> 7) & 1L)))";
+		}
+		if (type == ValueIds.T_DOUBLE) {
+			// Restore IEEE sign, biased exponent (including zero and specials), and significand.
+			String exp = "(" + id + " >>> 54 & 511L)";
+			return "Double.longBitsToDouble((" + id + " << 62 & Long.MIN_VALUE) | (" + id
+					+ " >>> 2 & 0xfffffffffffffL) | ((" + exp + " == 0L ? 0L : " + exp + " == 511L ? 2047L : "
+					+ exp + " + 768L) << 52))";
+		}
+		// The stored payload starts at bit 7. Move its low-order civil fields to comparison order.
+		String key = "((" + id + " >>> 7 & 8191L) << 37) | ((" + id + " >>> 20 & 15L) << 33) | (("
+				+ id + " >>> 24 & 31L) << 28)";
+		if (type != ValueIds.T_DATE) {
+			// Absent fractions and the alternate zero-scale encodings all compare as zero.
+			key += " | ((" + id + " >>> 29 & 31L) << 23) | ((" + id + " >>> 34 & 63L) << 17)"
+					+ " | ((" + id + " >>> 40 & 63L) << 11)"
+					+ " | ((" + id + " >>> 46 & 1023L) < 1000L ? (" + id + " >>> 46 & 1023L) << 1 : 0L)";
+		}
+		return "(" + key + ")";
 	}
 
 	/** A closed Boolean fragment with no dictionary, store constant or escape site. */

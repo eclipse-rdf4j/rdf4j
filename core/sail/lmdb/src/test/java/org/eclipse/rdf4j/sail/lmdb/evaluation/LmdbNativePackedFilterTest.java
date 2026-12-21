@@ -37,6 +37,8 @@ import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated("Changes the Janino compiler properties")
@@ -129,6 +131,141 @@ class LmdbNativePackedFilterTest {
 						String select = route.startsWith("irAggregate") ? "SELECT (COUNT(*) AS ?n)" : "SELECT ?s ?x ?y";
 						checkPair(actual, generic, select + body, route, !insert);
 					}
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "decimal", "float", "double", "floatDouble", "date", "dateTime", "stamp", "string" })
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.nativeHashJoin.minRows", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
+	void certifiedLiteralPair(String family, @TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var left = VF.createIRI("urn:left");
+		var right = VF.createIRI("urn:right");
+		var subject = VF.createIRI("urn:s");
+		var graph = VF.createIRI("urn:g");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (var p : List.of(left, right)) {
+					var literals = switch (family) {
+					case "decimal" -> List.of(VF.createLiteral(new BigDecimal("-987654321.1")),
+							VF.createLiteral(new BigDecimal("1.2")), VF.createLiteral(new BigDecimal("1.2000")),
+							VF.createLiteral(new BigDecimal("1.1999")));
+					case "float", "double", "floatDouble" -> {
+						boolean single = family.equals("float") || family.equals("floatDouble") && p.equals(left);
+						// Negative zero is dictionary-backed for doubles. Check it separately below.
+						yield List.of(-1.5, single ? -0.0 : Double.MIN_VALUE, 0.0, 1.5, 0.1,
+								Double.POSITIVE_INFINITY, Double.NaN)
+								.stream()
+								.map(x -> single ? VF.createLiteral(x.floatValue()) : VF.createLiteral(x.doubleValue()))
+								.toList();
+					}
+					case "date" -> List.of(VF.createLiteral("2001-12-31Z", CoreDatatype.XSD.DATE),
+							VF.createLiteral("2002-01-01Z", CoreDatatype.XSD.DATE));
+					case "dateTime", "stamp" -> List.of("2001-12-31T23:59:59.999Z", "2002-01-01T00:00:00Z",
+							"2002-01-01T00:00:00.0Z", "2002-01-01T00:00:00.001Z")
+							.stream()
+							.map(x -> VF.createLiteral(x, family.equals("stamp") ? CoreDatatype.XSD.DATETIMESTAMP
+									: CoreDatatype.XSD.DATETIME))
+							.toList();
+					case "string" -> List.of("", "a", "a\0", "é", "😀", "\uE000", "abc123")
+							.stream()
+							.map(VF::createLiteral)
+							.toList();
+					default -> throw new AssertionError(family);
+					};
+					for (var value : literals) {
+						con.add(subject, p, value);
+					}
+					for (int i = 0; i < 256; i++) {
+						con.add(VF.createIRI("urn:row" + i), p, literals.get(i % literals.size()));
+					}
+					con.add(subject, p, literals.get(0), graph);
+				}
+				if (family.equals("decimal")) {
+					// Each scale mask contributes an encoding absent from the opposite input.
+					con.add(subject, left, VF.createLiteral(new BigDecimal("1.20")));
+					con.add(subject, right, VF.createLiteral(new BigDecimal("1.200")));
+				}
+				if (family.equals("dateTime")) {
+					con.add(subject, VF.createIRI("urn:offset"),
+							VF.createLiteral("2002-01-01T01:00:00+01:00", CoreDatatype.XSD.DATETIME));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (var op : CompareOp.values()) {
+				for (String comparison : List.of("?x " + op.getSymbol() + " ?y", "?y " + op.getSymbol() + " ?x")) {
+					String body = " WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y FILTER (" + comparison + ") }";
+					for (String route : List.of("irKernelInterpreted", "irKernel", "nestedLoop", "batch")) {
+						checkPair(actual, generic, "SELECT ?s ?x ?y" + body, route, true);
+					}
+					for (String route : List.of("irAggregateInterpreted", "irAggregate")) {
+						checkPair(actual, generic, "SELECT (COUNT(*) AS ?n)" + body, route, true);
+					}
+					if (op == CompareOp.EQ) {
+						String grouped = "SELECT ?s (COUNT(*) AS ?n)" + body + " GROUP BY ?s";
+						for (String route : List.of("irAggregateParallel", "irAggregateParallelInterpreted")) {
+							checkPair(actual, generic, grouped, route, true);
+						}
+						try (var a = actual.prepareTupleQuery(grouped).evaluate();
+								var b = generic.prepareTupleQuery(grouped).evaluate()) {
+							assertThat(QueryResults.asList(a))
+									.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+						}
+					}
+				}
+			}
+
+			if (family.equals("dateTime")) {
+				// Each side has a uniform offset, but comparing civil fields across offsets is unsafe.
+				for (String route : List.of("irKernelInterpreted", "irKernel")) {
+					checkPair(actual, generic,
+							"SELECT ?s ?x ?y WHERE { ?s <urn:left> ?x . ?s <urn:offset> ?y FILTER (?x = ?y) }",
+							route, false);
+				}
+			}
+			var exception = switch (family) {
+			case "decimal" -> VF.createLiteral(new BigDecimal("1.20001"));
+			case "float" -> VF.createLiteral(1.0);
+			case "double", "floatDouble" -> VF.createLiteral(-0.0);
+			case "date" -> VF.createLiteral("2001-12-31", CoreDatatype.XSD.DATE);
+			case "dateTime" -> VF.createLiteral("2002-01-01T01:00:00+01:00", CoreDatatype.XSD.DATETIME);
+			case "stamp" -> VF.createLiteral("2002-01-01T01:00:00+01:00", CoreDatatype.XSD.DATETIMESTAMP);
+			case "string" -> VF.createLiteral("dictionary");
+			default -> throw new AssertionError(family);
+			};
+			for (boolean add : List.of(true, false)) {
+				for (var con : List.of(actual, generic)) {
+					if (add) {
+						con.add(subject, right, exception);
+					} else {
+						con.remove(subject, right, exception);
+					}
+				}
+				AdjacencyEngagementTestAccess.foldHead(store);
+				for (String route : List.of("irKernelInterpreted", "irKernel")) {
+					checkPair(actual, generic,
+							"SELECT ?s ?x ?y WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y FILTER (?x = ?y) }",
+							route, !add);
 				}
 			}
 		} finally {
