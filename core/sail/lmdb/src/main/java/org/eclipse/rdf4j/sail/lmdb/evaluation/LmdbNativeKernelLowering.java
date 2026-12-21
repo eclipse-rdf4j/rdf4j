@@ -4551,13 +4551,13 @@ final class LmdbNativeKernelLowering {
 				return true;
 			}
 			var binding = filterHooks.get(filterId).scalar;
-			KernelScalar.CalendarComparison instruction = null;
-			if (bits == 1 && delegate instanceof LmdbNativePredicateProof.CalendarFilter calendar
-					&& calendar.slot() == argSlots[0] && binding != null
-					&& binding.operation() == KernelScalar.Operation.CALENDAR) {
-				var proof = calendar.proof();
-				instruction = new KernelScalar.CalendarComparison(proof.constant().type(), proof.op(),
-						constantIndex(proof.constant().key()));
+			KernelScalar.PackedComparison instruction = null;
+			if (bits == 1 && delegate instanceof LmdbNativePredicateProof.PackedFilter packed
+					&& packed.slot() == argSlots[0] && binding != null
+					&& binding.operation() == KernelScalar.Operation.PACKED) {
+				var proof = packed.proof();
+				instruction = new KernelScalar.PackedComparison(proof.type(), proof.op(),
+						constantIndex(proof.threshold()));
 			}
 			placeFilter(new LmdbNativeKernelIr.FilterValue(filterId, args, filterReusable(delegate),
 					delegate.pageProof(argSlots), binding, instruction), filterDepth);

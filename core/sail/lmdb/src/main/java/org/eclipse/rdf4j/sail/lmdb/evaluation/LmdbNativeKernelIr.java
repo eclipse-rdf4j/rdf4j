@@ -2423,7 +2423,7 @@ final class LmdbNativeKernelIr {
 		final KernelTermKindProof pageProof;
 		final KernelScalar.Operation scalar;
 		final KernelScalar.Direct direct;
-		final KernelScalar.CalendarComparison calendar;
+		final KernelScalar.PackedComparison packed;
 		final KernelFilterTree tree;
 		final boolean observed;
 
@@ -2445,8 +2445,8 @@ final class LmdbNativeKernelIr {
 		}
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
-				KernelScalar.Binding binding, KernelScalar.CalendarComparison calendar) {
-			this.calendar = calendar;
+				KernelScalar.Binding binding, KernelScalar.PackedComparison packed) {
+			this.packed = packed;
 			this.scalar = binding == null ? null : binding.operation();
 			this.direct = binding == null ? null : binding.direct();
 			this.tree = !reusable || binding == null || binding.tree() == null ? null : binding.tree().shape();
@@ -2468,19 +2468,19 @@ final class LmdbNativeKernelIr {
 			}
 			if (scalar != null) {
 				key.append(",scalar=").append(scalar);
-				if (calendar != null) {
-					key.append(",calendar=")
-							.append(calendar.type())
+				if (packed != null) {
+					key.append(",packed=")
+							.append(packed.type())
 							.append(',')
-							.append(calendar.op())
+							.append(packed.op())
 							.append(",c")
-							.append(calendar.constantIndex());
+							.append(packed.constantIndex());
 				} else if (direct != null) {
 					key.append(",fragment=").append(direct.ir().shapeKey());
 				} else if (tree != null) {
 					tree.key(key);
 				}
-				if ((direct != null || tree != null || calendar != null) && observed) {
+				if ((direct != null || tree != null || packed != null) && observed) {
 					key.append(",observed");
 				}
 			}
@@ -2493,8 +2493,8 @@ final class LmdbNativeKernelIr {
 		@Override
 		void requirements(Requirements requirements) {
 			requirements.hooks = true;
-			if (calendar != null) {
-				requirements.constantIndex(calendar.constantIndex());
+			if (packed != null) {
+				requirements.constantIndex(packed.constantIndex());
 			}
 			for (Operand arg : args) {
 				requirements.operand(arg);

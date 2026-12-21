@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -25,16 +26,52 @@ final class LmdbNativePredicateProof {
 	private LmdbNativePredicateProof() {
 	}
 
-	record InputProof(KernelTermKindProof kinds, LmdbNativePackedCalendar.ComparisonKey constant, CompareOp op) {
+	record PackedTest(int type, CompareOp op, long threshold) {
+		boolean matches(long id) {
+			return KernelScalar.PackedComparison.matches(type, op, id, threshold);
+		}
+
+		boolean calendar() {
+			return type == ValueIds.T_DATE || type == ValueIds.T_DATETIME || type == ValueIds.T_DATETIMESTAMP;
+		}
+	}
+
+	record InputProof(KernelTermKindProof kinds, LmdbNativePackedCalendar.ComparisonKey constant, CompareOp op,
+			LmdbNativeValueCodec.DecodedValue scalar) {
 		NativeAdjacency.CalendarBounds compatibleBounds(NativeAdjacency view) {
 			var bounds = view.calendarBounds();
 			return bounds != null && bounds.type() == constant.type() && bounds.zone() == constant.zone() ? bounds
 					: null;
 		}
 
-		boolean matchesCalendar(long id) {
-			long key = LmdbNativePackedCalendar.orderKey(constant.type(), ValueIds.getValue(id));
-			return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, constant.key()), op);
+		PackedTest bind(NativeAdjacency view) {
+			if (constant != null) {
+				return compatibleBounds(view) == null ? null : new PackedTest(constant.type(), op, constant.key());
+			}
+			var domain = view.literalDomain();
+			if (domain == null || !domain.validatedInline()
+					|| view.objectKindCount(~(1 << ValueIds.TERM_KIND_LITERAL), true) != 0) {
+				return null;
+			}
+			var type = ValueIds.coreDatatypeForTag(domain.tag());
+			if (type == CoreDatatype.XSD.BOOLEAN && scalar.coreDatatype() == CoreDatatype.XSD.BOOLEAN) {
+				Boolean value = scalar.booleanValue();
+				return value == null ? null : new PackedTest(ValueIds.T_BOOLEAN, op, value ? 1L : 0L);
+			}
+			if ((type != CoreDatatype.XSD.FLOAT && type != CoreDatatype.XSD.DOUBLE) || !scalar.numeric()) {
+				return null;
+			}
+			// Round exact constants directly to the promoted precision. Widening the resulting float is exact.
+			double threshold;
+			if (scalar.floatingValue() != null) {
+				threshold = scalar.floatingValue();
+			} else if (type == CoreDatatype.XSD.FLOAT) {
+				threshold = scalar.decimalValue().floatValue();
+			} else {
+				threshold = scalar.decimalValue().doubleValue();
+			}
+			return new PackedTest(type == CoreDatatype.XSD.FLOAT ? ValueIds.T_FLOAT : ValueIds.T_DOUBLE,
+					op, Double.doubleToRawLongBits(threshold));
 		}
 
 		Selection classifyCalendar(NativeAdjacency.CalendarBounds bounds, RowState row) {
@@ -63,7 +100,7 @@ final class LmdbNativePredicateProof {
 		}
 		var proof = condition.pageProof(new int[] { slot });
 		if (proof != null && proof != KernelTermKindProof.unknown()) {
-			return new InputProof(proof, null, null);
+			return new InputProof(proof, null, null, null);
 		}
 		if (condition instanceof FragmentTruthFilter fragment) {
 			condition = fragment.exactFilter();
@@ -84,8 +121,14 @@ final class LmdbNativePredicateProof {
 		} else {
 			return null;
 		}
-		var constant = value == null || value.error() ? null : LmdbNativePackedCalendar.comparisonKey(value);
-		return constant == null ? null : new InputProof(null, constant, op);
+		if (value == null || value.error()) {
+			return null;
+		}
+		if (value.numeric() || value.coreDatatype() == CoreDatatype.XSD.BOOLEAN) {
+			return new InputProof(null, null, op, value);
+		}
+		var constant = LmdbNativePackedCalendar.comparisonKey(value);
+		return constant == null ? null : new InputProof(null, constant, op, null);
 	}
 
 	static SlotPlan specialize(SlotPlan input, RowState row, boolean forced) throws IOException {
@@ -130,7 +173,7 @@ final class LmdbNativePredicateProof {
 			return input;
 		}
 		var proof = singleInput(filter, slot);
-		if (proof == null || forced && proof.constant() == null) {
+		if (proof == null || forced && proof.kinds() != null) {
 			return input;
 		}
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
@@ -144,6 +187,10 @@ final class LmdbNativePredicateProof {
 					return input;
 				}
 				Selection accepted;
+				if (proof.scalar() != null) {
+					var test = proof.bind(view);
+					return test == null ? input : fuse(input, producers, producer, filter, slot, test, row);
+				}
 				if (proof.constant() != null) {
 					var bounds = proof.compatibleBounds(view);
 					if (bounds == null) {
@@ -151,7 +198,8 @@ final class LmdbNativePredicateProof {
 					}
 					accepted = forced ? null : proof.classifyCalendar(bounds, row);
 					if (accepted == null) {
-						return fuseCalendar(input, producers, producer, filter, slot, proof, row);
+						return fuse(input, producers, producer, filter, slot,
+								new PackedTest(bounds.type(), proof.op(), proof.constant().key()), row);
 					}
 				} else {
 					accepted = classify(proof, view, row, filter, slot);
@@ -175,8 +223,8 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
-	private static SlotPlan fuseCalendar(SlotPlan input, SlotPlan producers, PatternPlan producer,
-			NativeBooleanFilter original, int slot, InputProof proof, RowState row) {
+	private static SlotPlan fuse(SlotPlan input, SlotPlan producers, PatternPlan producer,
+			NativeBooleanFilter original, int slot, PackedTest proof, RowState row) {
 		long mask = 1L << slot;
 		if (producers instanceof MultiJoinPlan join) {
 			// Reordering may test the slot as soon as another pattern binds it, before the join
@@ -187,12 +235,13 @@ final class LmdbNativePredicateProof {
 				}
 			}
 		}
-		NativeBooleanFilter fused = new CalendarFilter(slot, proof, LmdbNativePagePredicate.compile(original, slot),
+		NativeBooleanFilter fused = new PackedFilter(slot, proof, LmdbNativePagePredicate.compile(original, slot),
 				LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget) ? row.telemetryTarget : null);
 		if (original instanceof RecordingNativeBooleanFilter recording) {
 			fused = new RecordingNativeBooleanFilter(fused, recording.filter, recording.statistics, recording.adaptive);
 		}
-		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "calendarFusedFiltersActual", 1);
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+				proof.calendar() ? "calendarFusedFiltersActual" : "packedFusedFiltersActual", 1);
 		if (input instanceof MultiJoinPlan join) {
 			var prior = join.filters[0];
 			return new MultiJoinPlan(join.children, new MaskedFilter[] {
@@ -202,13 +251,14 @@ final class LmdbNativePredicateProof {
 	}
 
 	/** One snapshot, one mandatory stored producer. Both kernel backends bind the same primitive comparison. */
-	record CalendarFilter(int slot, InputProof proof, LmdbNativePagePredicate page, TupleExpr telemetry)
+	record PackedFilter(int slot, PackedTest proof, LmdbNativePagePredicate page, TupleExpr telemetry)
 			implements NativeBooleanFilter {
 		private boolean matches(long id) {
 			if (telemetry != null) {
-				LmdbNativeExplain.addRuntimeMetric(telemetry, "calendarFusedValuesActual", 1);
+				LmdbNativeExplain.addRuntimeMetric(telemetry,
+						proof.calendar() ? "calendarFusedValuesActual" : "packedFusedValuesActual", 1);
 			}
-			return proof.matchesCalendar(id);
+			return proof.matches(id);
 		}
 
 		@Override
@@ -231,10 +281,13 @@ final class LmdbNativePredicateProof {
 
 		@Override
 		public KernelScalar.Binding scalarBinding() {
-			return new KernelScalar.Binding(KernelScalar.Operation.CALENDAR, input -> matches(input.id(slot)), null,
+			return new KernelScalar.Binding(KernelScalar.Operation.PACKED, input -> matches(input.id(slot)), null,
 					telemetry == null ? null : accepted -> {
-						LmdbNativeExplain.addRuntimeMetric(telemetry, "calendarFusedValuesActual", 1);
-						LmdbNativeExplain.addRuntimeMetric(telemetry, "calendarDirectComparisonsActual", 1);
+						LmdbNativeExplain.addRuntimeMetric(telemetry,
+								proof.calendar() ? "calendarFusedValuesActual" : "packedFusedValuesActual", 1);
+						LmdbNativeExplain.addRuntimeMetric(telemetry,
+								proof.calendar() ? "calendarDirectComparisonsActual" : "packedDirectComparisonsActual",
+								1);
 					});
 		}
 

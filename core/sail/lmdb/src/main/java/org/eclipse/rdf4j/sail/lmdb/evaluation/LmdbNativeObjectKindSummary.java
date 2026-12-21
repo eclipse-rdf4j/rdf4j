@@ -36,7 +36,8 @@ final class LmdbNativeObjectKindSummary {
 				row.cancellation.check();
 				try (var probe = row.source.newProbe(row.cursorCancellation());
 						var view = probe.adjacency(predicate, false)) {
-					if (view == null || input.compatibleBounds(view) == null
+					var test = view == null ? null : input.bind(view);
+					if (test == null
 							|| !view.supportsKeyEnumeration() || !view.keysImplyNonEmptyRuns()) {
 						return null;
 					}
@@ -56,7 +57,7 @@ final class LmdbNativeObjectKindSummary {
 								return null;
 							}
 							for (int i = 0; i < n; i++) {
-								if (input.matchesCalendar(ids[i])) {
+								if (test.matches(ids[i])) {
 									statements += weights[i];
 									objects++;
 								}
@@ -64,7 +65,8 @@ final class LmdbNativeObjectKindSummary {
 							visited += n;
 						}
 					}
-					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "calendarFusedRootsActual", visited);
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+							test.calendar() ? "calendarFusedRootsActual" : "packedFusedRootsActual", visited);
 					return result(aggregates, statements, objects);
 				}
 			}
@@ -115,12 +117,18 @@ final class LmdbNativeObjectKindSummary {
 				LmdbNativePredicateProof.Selection selection;
 				if (proof == null) {
 					selection = new LmdbNativePredicateProof.Selection(filter.termKindFilter.acceptedKinds, null, 0);
-				} else if (proof.constant() != null) {
-					var bounds = proof.compatibleBounds(view);
-					if (bounds == null) {
+				} else if (proof.kinds() == null) {
+					if (proof.constant() != null) {
+						var bounds = proof.compatibleBounds(view);
+						if (bounds == null) {
+							return null;
+						}
+						selection = proof.classifyCalendar(bounds, row);
+					} else if (proof.bind(view) != null) {
+						selection = null;
+					} else {
 						return null;
 					}
-					selection = proof.classifyCalendar(bounds, row);
 					if (selection == null) {
 						// Price from the logical snapshot. Opening the overlay cursor belongs to execution.
 						long keys = view.objectKindCount(1 << ValueIds.TERM_KIND_LITERAL, true);

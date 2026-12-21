@@ -47,6 +47,7 @@ import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDecodedNativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
@@ -90,6 +91,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentCompiler;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentIR;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentNode;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -677,6 +679,49 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
+	void floatingComparisonsUsePrimitiveOperators() throws Exception {
+		for (var type : List.of(CoreDatatype.XSD.FLOAT, CoreDatatype.XSD.DOUBLE)) {
+			boolean single = type == CoreDatatype.XSD.FLOAT;
+			double[] values = { Double.NEGATIVE_INFINITY, -12.75, 0, single ? -0.0 : Double.MIN_VALUE,
+					single ? Float.MIN_VALUE : 1.5, 16777216, Double.POSITIVE_INFINITY, Double.NaN };
+			long[] ids = new long[values.length];
+			for (int i = 0; i < values.length; i++) {
+				ids[i] = Values.packCanonicalNumber(type, null, values[i], true);
+				assertTrue(ids[i] != 0);
+			}
+			for (var op : CompareOp.values()) {
+				var instruction = new KernelScalar.PackedComparison(single ? ValueIds.T_FLOAT : ValueIds.T_DOUBLE, op,
+						0);
+				var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+				var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+				Kernel ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+				String source = LmdbNativeKernelEmitter.emit(ir);
+				assertTrue(source.contains(single ? "Float.intBitsToFloat" : "a0 >>> 54"));
+				assertFalse(source.contains("hooks.testScalar("));
+				var execution = KernelCompilationTestSupport.compile(ir);
+				try {
+					for (double threshold : values) {
+						long bits = Double.doubleToRawLongBits(threshold);
+						execution.bind(context().constants(bits).domains(ids).hooks(null).build());
+						long[] output = new long[1];
+						for (int i = 0; i < ids.length; i++) {
+							boolean expected = LmdbNativeExpressionOps.compareDoubleValues(values[i], threshold, op);
+							assertEquals(expected, instruction.test(ids[i], bits));
+							if (expected) {
+								assertEquals(1, execution.fill(output, 1));
+								assertEquals(ids[i], output[0]);
+							}
+						}
+						assertEquals(0, execution.fill(output, 1));
+					}
+				} finally {
+					execution.close();
+				}
+			}
+		}
+	}
+
+	@Test
 	void calendarComparisonBindsThresholdsOutsideGeneratedCode() throws Exception {
 		long civil = 2024L | 2L << 13 | 29L << 17 | 64L << 49;
 		for (int type : new int[] { ValueIds.T_DATE, ValueIds.T_DATETIME, ValueIds.T_DATETIMESTAMP }) {
@@ -692,8 +737,8 @@ class LmdbNativeKernelIrEmitterTest {
 							ValueIds.createId(type, civil + time + (999L << 39)) };
 			long key = LmdbNativePackedCalendar.orderKey(type, civil + time);
 			for (CompareOp op : CompareOp.values()) {
-				var instruction = new KernelScalar.CalendarComparison(type, op, 0);
-				var binding = new KernelScalar.Binding(KernelScalar.Operation.CALENDAR, row -> false, null, null);
+				var instruction = new KernelScalar.PackedComparison(type, op, 0);
+				var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
 				var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
 				Kernel ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
 				String source = LmdbNativeKernelEmitter.emit(ir);

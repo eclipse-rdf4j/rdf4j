@@ -44,7 +44,7 @@ final class KernelScalar {
 		CONTAINS,
 		STARTS_WITH,
 		ENDS_WITH,
-		CALENDAR,
+		PACKED,
 		TRUTH
 	}
 
@@ -61,7 +61,7 @@ final class KernelScalar {
 
 		Binding observe(Predicate<LmdbNativeSlotReader> wrapped, Outcome observer) {
 			// Ordinary evaluators already notify their owners. Direct kernel comparisons bypass those wrappers.
-			Outcome combined = direct == null && tree == null && operation != Operation.CALENDAR ? null
+			Outcome combined = direct == null && tree == null && operation != Operation.PACKED ? null
 					: outcome == null ? observer : result -> {
 						outcome.accept(result);
 						observer.accept(result);
@@ -71,13 +71,43 @@ final class KernelScalar {
 	}
 
 	/** The constant is rebound with each invocation. Only the proven encoding and operation affect code shape. */
-	record CalendarComparison(int type, CompareOp op, int constantIndex) {
+	record PackedComparison(int type, CompareOp op, int constantIndex) {
 		boolean test(long id, long threshold) {
-			long key = LmdbNativePackedCalendar.orderKey(type, ValueIds.getValue(id));
+			return matches(type, op, id, threshold);
+		}
+
+		static boolean matches(int type, CompareOp op, long id, long threshold) {
+			if (type == ValueIds.T_FLOAT || type == ValueIds.T_DOUBLE) {
+				double value = type == ValueIds.T_FLOAT ? LmdbNativeValueCodec.decodeFloat(id)
+						: LmdbNativeValueCodec.decodeDouble(id);
+				return LmdbNativeExpressionOps.compareDoubleValues(value, Double.longBitsToDouble(threshold), op);
+			}
+			long key = type == ValueIds.T_BOOLEAN ? ValueIds.getValue(id)
+					: LmdbNativePackedCalendar.orderKey(type, ValueIds.getValue(id));
 			return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, threshold), op);
 		}
 
 		String javaExpression() {
+			String operator = op.getSymbol();
+			if (op == CompareOp.EQ) {
+				operator = "==";
+			}
+			String threshold = "c" + constantIndex;
+			if (type == ValueIds.T_BOOLEAN) {
+				return "((a0 >> 7) " + operator + " " + threshold + ")";
+			}
+			if (type == ValueIds.T_FLOAT || type == ValueIds.T_DOUBLE) {
+				String value;
+				if (type == ValueIds.T_FLOAT) {
+					value = "Float.intBitsToFloat((int)((a0 >>> 8) ^ -((a0 >>> 7) & 1L)))";
+				} else {
+					// Restore IEEE sign, biased exponent (including zero and specials), and significand.
+					String exp = "(a0 >>> 54 & 511L)";
+					value = "Double.longBitsToDouble((a0 << 62 & Long.MIN_VALUE) | (a0 >>> 2 & 0xfffffffffffffL)"
+							+ " | ((" + exp + " == 0L ? 0L : " + exp + " == 511L ? 2047L : " + exp + " + 768L) << 52))";
+				}
+				return "(" + value + " " + operator + " Double.longBitsToDouble(" + threshold + "))";
+			}
 			// The stored payload starts at bit 7. Move its low-order civil fields to comparison order.
 			String key = "((a0 >>> 7 & 8191L) << 37) | ((a0 >>> 20 & 15L) << 33) | ((a0 >>> 24 & 31L) << 28)";
 			if (type != ValueIds.T_DATE) {
@@ -86,14 +116,6 @@ final class KernelScalar {
 						+ " | ((a0 >>> 40 & 63L) << 11)"
 						+ " | ((a0 >>> 46 & 1023L) < 1000L ? (a0 >>> 46 & 1023L) << 1 : 0L)";
 			}
-			String operator = switch (op) {
-			case EQ -> "==";
-			case NE -> "!=";
-			case LT -> "<";
-			case LE -> "<=";
-			case GT -> ">";
-			case GE -> ">=";
-			};
 			return "((" + key + ") " + operator + " c" + constantIndex + ")";
 		}
 	}
