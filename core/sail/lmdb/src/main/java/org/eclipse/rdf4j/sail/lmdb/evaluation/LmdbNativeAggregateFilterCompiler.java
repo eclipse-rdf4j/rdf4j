@@ -708,7 +708,30 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		// EXISTS.
 		return new NativeValueOutcomeBooleanFilter(descriptor.prepare(
 				() -> compileSemanticValue(strategy, descriptor.pinnedExpr(), slotAwareContext())),
-				genericReadMask(expr));
+				genericReadMask(expr), constantMembership(expr));
+	}
+
+	private NativeValueOutcomeBooleanFilter.ConstantMembership constantMembership(ValueExpr expr) {
+		if (!(expr instanceof ListMemberOperator list)) {
+			return null;
+		}
+		var args = list.getArguments();
+		if (args.size() < 2 || args.size() - 1 > LmdbNativeIntegerSummary.MAX_PROBES
+				|| !(args.getFirst() instanceof Var var) || var.hasValue()) {
+			return null;
+		}
+		int slot = existingSlot(var.getName());
+		if (slot < 0) {
+			return null;
+		}
+		Value[] constants = new Value[args.size() - 1];
+		for (int i = 1; i < args.size(); i++) {
+			constants[i - 1] = constantValue(args.get(i));
+			if (constants[i - 1] == null) {
+				return null;
+			}
+		}
+		return new NativeValueOutcomeBooleanFilter.ConstantMembership(slot, constants);
 	}
 
 	/** A pinned condition projection cannot be represented by raw slot reads or fragment-local correlation. */

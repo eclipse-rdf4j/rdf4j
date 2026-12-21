@@ -12,9 +12,14 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
@@ -48,28 +53,8 @@ final class LmdbNativeIntegerSummary {
 				return null;
 			}
 		}
-		LmdbKeyRange range = pattern.range;
-		if (filter != null) {
-			if (range != null || filter.filterMask != (1L << pattern.o.slot)) {
-				return null;
-			}
-			var condition = LmdbNativeStructuralPlan.inspect(filter.filter);
-			if (condition instanceof FragmentTruthFilter fragment) {
-				condition = fragment.exactFilter();
-			}
-			if (!(condition instanceof CachedCompareFilter comparison) || comparison.slot != pattern.o.slot
-					|| comparison.constantIntegerValue == null
-					|| comparison.constantIntegerValue < -ValueIds.ORDERED_BIAS
-					|| comparison.constantIntegerValue >= ValueIds.ORDERED_BIAS) {
-				return null;
-			}
-			var op = comparison.constantOnLeft ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(comparison.op)
-					: comparison.op;
-			// This is the logical order of the incoming view. No physical LMDB index is opened.
-			range = LmdbNativeAggregatePatternCompiler.orderedIntegerRange("posc", pattern, TripleIndex.OBJ_IDX,
-					op, comparison.constantIntegerValue);
-		}
-		if (range == null) {
+		if (filter == null ? pattern.range == null
+				: pattern.range != null || filter.filterMask != (1L << pattern.o.slot)) {
 			return null;
 		}
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
@@ -77,6 +62,10 @@ final class LmdbNativeIntegerSummary {
 				return null;
 			}
 			row.cancellation.check();
+			var ranges = filter == null ? List.of(pattern.range) : intervals(pattern, filter.filter);
+			if (ranges == null) {
+				return null;
+			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, false)) {
 				if (view == null) {
@@ -92,12 +81,20 @@ final class LmdbNativeIntegerSummary {
 					}
 					exceptions = sparse.pairs();
 				}
-				var matches = view.objectRangeCounts(range);
-				if (matches == null) {
-					return null;
+				long roots = 0;
+				long quads = 0;
+				for (var range : ranges) {
+					row.cancellation.check();
+					var part = view.objectRangeCounts(range);
+					if (part == null) {
+						return null;
+					}
+					roots = Math.addExact(roots, part.roots());
+					quads = Math.addExact(quads, part.quads());
 				}
+				var matches = new ObjectRangeCounts(roots, quads);
 				if (exceptions != null) {
-					matches = correctRange(matches, range, pattern, filter.filter, exceptions, row);
+					matches = correctRange(matches, ranges, pattern, filter.filter, exceptions, row);
 					if (matches == null) {
 						return null;
 					}
@@ -107,14 +104,126 @@ final class LmdbNativeIntegerSummary {
 					result.addBinding(count.name,
 							AggContext.integerLiteral(count.distinct ? matches.roots() : matches.quads()));
 				}
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "objectRangeCountsActual", 1);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "objectRangeCountsActual", ranges.size());
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyRangeRunsActual", matches.roots());
 				return List.of(result);
 			}
 		}
 	}
 
-	private static ObjectRangeCounts correctRange(ObjectRangeCounts physical, LmdbKeyRange range,
+	// Bound both scratch and the number of overlay corrections per invocation.
+	static final int MAX_PROBES = 32;
+	private static final long LIMIT = ValueIds.ORDERED_BIAS;
+
+	private record Interval(long low, long high) {
+	}
+
+	private static List<LmdbKeyRange> intervals(PatternPlan pattern, NativeBooleanFilter filter) {
+		var condition = LmdbNativeStructuralPlan.inspect(filter);
+		if (condition instanceof FragmentTruthFilter fragment) {
+			condition = fragment.exactFilter();
+		}
+		Value[] constants = null;
+		if (condition instanceof ValueSetFilter set && set.slot == pattern.o.slot) {
+			constants = set.queryValues;
+		} else if (condition instanceof NativeValueOutcomeBooleanFilter semantic && semantic.membership != null
+				&& semantic.membership.slot() == pattern.o.slot) {
+			constants = semantic.membership.values();
+		}
+		if (constants != null && constants.length <= MAX_PROBES) {
+			var candidates = new ArrayList<Interval>(constants.length);
+			for (var value : constants) {
+				var interval = equality(LmdbNativeValueCodec.fromValue(value));
+				if (interval == null) {
+					return null;
+				}
+				candidates.add(interval);
+			}
+			// Numeric promotion need not be transitive. Merge the integer preimages, never the constants.
+			candidates.sort(Comparator.comparingLong(Interval::low));
+			var ranges = new ArrayList<LmdbKeyRange>();
+			for (int i = 0; i < candidates.size();) {
+				var first = candidates.get(i++);
+				long end = first.high;
+				while (i < candidates.size() && candidates.get(i).low <= end) {
+					end = Math.max(end, candidates.get(i++).high);
+				}
+				if (first.low < end) {
+					ranges.add(LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, first.low, end));
+				}
+			}
+			return ranges;
+		}
+		if (!(condition instanceof CachedCompareFilter comparison) || comparison.slot != pattern.o.slot) {
+			return null;
+		}
+		var op = comparison.constantOnLeft ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(comparison.op)
+				: comparison.op;
+		if (op == Compare.CompareOp.EQ || op == Compare.CompareOp.NE) {
+			var match = equality(comparison.constantDecoded);
+			if (match == null) {
+				return null;
+			}
+			if (op == Compare.CompareOp.EQ) {
+				return match.low == match.high ? List.of()
+						: List.of(LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, match.low,
+								match.high));
+			}
+			var ranges = new ArrayList<LmdbKeyRange>(2);
+			if (match.low > -LIMIT) {
+				ranges.add(LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, -LIMIT, match.low));
+			}
+			if (match.high < LIMIT) {
+				ranges.add(LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, match.high, LIMIT));
+			}
+			return ranges;
+		}
+		if (comparison.constantIntegerValue == null || comparison.constantIntegerValue < -LIMIT
+				|| comparison.constantIntegerValue >= LIMIT) {
+			return null;
+		}
+		var range = LmdbNativeAggregatePatternCompiler.orderedIntegerRange("posc", pattern, TripleIndex.OBJ_IDX,
+				op, comparison.constantIntegerValue);
+		return range == null ? null : List.of(range);
+	}
+
+	private static Interval equality(LmdbNativeValueCodec.DecodedValue value) {
+		if (value == null || value.error() || !value.numeric()) {
+			return null;
+		}
+		Double binary = value.floatingValue();
+		if (binary != null) {
+			if (!Double.isFinite(binary)) {
+				return null;
+			}
+			boolean single = value.coreDatatype() == CoreDatatype.XSD.FLOAT;
+			return new Interval(boundary(binary, single, false), boundary(binary, single, true));
+		}
+		try {
+			long exact = value.decimalValue().longValueExact();
+			return exact < -LIMIT || exact >= LIMIT ? new Interval(0, 0) : new Interval(exact, exact + 1);
+		} catch (ArithmeticException fractionalOrWide) {
+			return new Interval(0, 0);
+		}
+	}
+
+	// Promotion is monotone. Cast directly from long to float to avoid rounding through double.
+	private static long boundary(double target, boolean single, boolean exclusive) {
+		long low = -LIMIT;
+		long high = LIMIT;
+		while (low < high) {
+			long mid = low + ((high - low) >>> 1);
+			double promoted = single ? (float) mid : (double) mid;
+			if (promoted < target || exclusive && promoted == target) {
+				low = mid + 1;
+			} else {
+				high = mid;
+			}
+		}
+		return low;
+	}
+
+	private static ObjectRangeCounts correctRange(ObjectRangeCounts physical, List<LmdbKeyRange> ranges,
 			PatternPlan pattern, NativeBooleanFilter filter, long[] pairs, RowState row) {
 		// The generated POSC prefix stops at the object. Subject and graph cannot affect membership.
 		long[] quad = new long[4];
@@ -130,7 +239,7 @@ final class LmdbNativeIntegerSummary {
 					return null;
 				}
 				boolean accepted = filter.accept(row);
-				if (accepted != range.includes(quad, 0)) {
+				if (accepted != ranges.stream().anyMatch(range -> range.includes(quad, 0))) {
 					rootDelta += accepted ? 1 : -1;
 					quadDelta = Math.addExact(quadDelta, accepted ? pairs[i + 1] : -pairs[i + 1]);
 				}

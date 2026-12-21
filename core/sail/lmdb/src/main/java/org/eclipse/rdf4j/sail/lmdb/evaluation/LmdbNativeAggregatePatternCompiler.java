@@ -384,6 +384,13 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return null;
 	}
 
+	static LmdbKeyRange incomingIntegerInterval(PatternPlan pattern, long low, long high) {
+		byte[] prefix = rangePrefix("posc", pattern, TripleIndex.OBJ_IDX);
+		return new LmdbKeyRange(orderedIntegerBoundary(prefix, low),
+				high == ValueIds.ORDERED_BIAS ? null : orderedIntegerBoundary(prefix, high), "posc",
+				TripleIndex.OBJ_IDX);
+	}
+
 	private static byte[] orderedIntegerBoundary(byte[] prefix, long value) {
 		long rawValue = (value + ValueIds.ORDERED_BIAS) << 7;
 		ByteBuffer buffer = ByteBuffer.allocate(prefix.length + Long.BYTES + 1);

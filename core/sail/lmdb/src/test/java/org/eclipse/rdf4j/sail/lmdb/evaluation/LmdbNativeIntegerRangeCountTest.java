@@ -44,6 +44,69 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbNativeIntegerRangeCountTest {
 	@Test
+	void countsUnionOfPromotedIntegerIntervals(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:score");
+			var g = vf.createIRI("urn:g");
+			var s = vf.createIRI("urn:s");
+			for (var con : new SailRepositoryConnection[] { actual, expected }) {
+				con.begin();
+				for (int i = -1024; i < 1024; i++) {
+					con.add(s, p, vf.createLiteral(i));
+				}
+				con.add(s, p, vf.createLiteral(16777216));
+				con.add(s, p, vf.createLiteral(16777217));
+				con.add(s, p, vf.createLiteral(16777217), g);
+				con.add(s, p, vf.createLiteral(16777218));
+				con.add(s, p, vf.createLiteral(9007199254740992L));
+				con.add(s, p, vf.createLiteral(9007199254740993L));
+				con.add(s, p, vf.createLiteral(9007199254740994L));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String template = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <urn:score> ?o FILTER (%s) }";
+			String rounded = "\"16777216\"^^<http://www.w3.org/2001/XMLSchema#float>";
+			for (String condition : new String[] { "?o IN (16777216, " + rounded + ", 16777216)",
+					"?o IN (7, -2, 7.0, 6, 6, 10000)", "?o = 7", "7 = ?o", "?o != 7",
+					"?o IN (9007199254740992e0, 9007199254740993)", "?o IN (-0.0e0, 0, 0.5)" }) {
+				String query = template.formatted(condition);
+				try (var got = actual.prepareTupleQuery(query).evaluate();
+						var oracle = expected.prepareTupleQuery(query).evaluate()) {
+					var answer = got.next();
+					assertThat(answer).as(condition).isEqualTo(oracle.next());
+					if (condition.contains(rounded)) {
+						assertThat(answer.getValue("n").stringValue()).isEqualTo("3");
+						assertThat(answer.getValue("d").stringValue()).isEqualTo("2");
+					}
+					assertThat(got.hasNext()).isFalse();
+				}
+				int ranges = condition.contains("10000") ? 3 : condition.contains("!=") ? 2 : 1;
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(condition)
+						.contains("objectRangeCountsActual=" + ranges)
+						.doesNotContainPattern("nativeIrValueFilterEvaluationsActual=[1-9]");
+			}
+			check(actual, template.formatted("?o IN (" + "7,".repeat(31) + "7)"), 1, true);
+			check(actual, template.formatted("?o IN (" + "7,".repeat(32) + "7)"), 1, false);
+			check(actual, template.formatted("?o IN (\"bad\"^^<http://www.w3.org/2001/XMLSchema#int>, 7)"), 1, false);
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			actual.remove(s, p, vf.createLiteral(16777217), g);
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			check(actual, template.formatted("?o IN (16777216, " + rounded + ")"), 2, true);
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
 	void correctsPhysicalRanksForDictionaryExceptions(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -72,7 +135,7 @@ class LmdbNativeIntegerRangeCountTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String template = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <urn:score> ?o FILTER (%s) }";
 			for (String condition : new String[] { "?o >= 7", "?o < 7", "?o <= -2", "?o > -2", "7 <= ?o", "?o > 2000",
-					"?o < -2000" }) {
+					"?o < -2000", "?o = 7", "?o IN (6, 7, 7.0)", "?o != 7" }) {
 				String query = template.formatted(condition);
 				try (var got = actual.prepareTupleQuery(query).evaluate();
 						var oracle = expected.prepareTupleQuery(query).evaluate()) {
@@ -81,7 +144,8 @@ class LmdbNativeIntegerRangeCountTest {
 				}
 				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
 						.as(condition)
-						.contains("objectRangeCountsActual=1", "rangeResidualObjectsActual=5");
+						.contains("objectRangeCountsActual=" + (condition.contains("!=") ? 2 : 1),
+								"rangeResidualObjectsActual=5");
 			}
 			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			for (var con : connections) {

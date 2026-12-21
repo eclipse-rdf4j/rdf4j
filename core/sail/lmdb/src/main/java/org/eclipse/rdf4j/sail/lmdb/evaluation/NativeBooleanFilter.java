@@ -225,6 +225,13 @@ final class PlannedNativeBooleanFilter implements NativeBooleanFilter {
  */
 @Experimental
 final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
+	// A missing dictionary ID need not mean a missing numeric match. Keep the query operands
+	// for range proofs while retaining the semantic evaluator for residuals and fallback.
+	record ConstantMembership(int slot, Value[] values) {
+	}
+
+	final ConstantMembership membership;
+
 	/** The shared evaluator (compile-once mode); null in per-evaluation mode. */
 	private final NativeBindingSetValueEvaluator evaluator;
 	private final long readMask;
@@ -235,6 +242,12 @@ final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 	private volatile NativeBindingSetValueEvaluator sharedFallback;
 
 	NativeValueOutcomeBooleanFilter(NativeBindingSetValueEvaluator evaluator, long readMask) {
+		this(evaluator, readMask, null);
+	}
+
+	NativeValueOutcomeBooleanFilter(NativeBindingSetValueEvaluator evaluator, long readMask,
+			ConstantMembership membership) {
+		this.membership = membership;
 		this.evaluator = evaluator;
 		this.readMask = readMask;
 		this.descriptor = null;
@@ -251,6 +264,7 @@ final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 	NativeValueOutcomeBooleanFilter(GenericSubplanDescriptor descriptor,
 			Function<NativeExecutionContext, NativeBindingSetValueEvaluator> perEvaluationCompile,
 			Supplier<NativeBindingSetValueEvaluator> sharedFallbackCompile, long readMask) {
+		this.membership = null;
 		this.evaluator = null;
 		this.readMask = readMask;
 		this.descriptor = descriptor;
