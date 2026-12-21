@@ -127,6 +127,7 @@ adapter LmdbNativeRangeClaims.KeyWindowCursor
 adapter LmdbNativeStrategy
 adapter LmdbNativeTypeMatrix.TypeDomainWindow
 adapter LmdbNativeTypeMatrixKernel
+adapter LmdbObjectSummaryAdjacency
 adapter LmdbRecordIterator
 adapter LmdbStatementIterator
 adapter LmdbTripleTermIterator

@@ -120,6 +120,26 @@ class LmdbAdjacencyPredicateFastPathTest {
 	}
 
 	@Test
+	void decodedHistoricalReadCannotBorrowThePublishedHeadsObjectProofs() {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		try (Fixture fixture = new Fixture();
+				var historical = fixture.view(2L, fixture.tombstone(1L, Q, incoming),
+						fixture.tombstone(3L, P, incoming));
+				var current = fixture.view(1L, fixture.tombstone(1L, Q, incoming));
+				var earlier = fixture.store.adjacency(historical, P, false, true);
+				var latest = fixture.store.adjacency(current, P, false, true)) {
+			assertThat(earlier).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+			assertThat(latest).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+			assertThat(((LmdbDecodedNativeAdjacency) latest).objectStatistics())
+					.isSameAs(current.state().planeStatistics());
+			assertThat(((LmdbDecodedNativeAdjacency) earlier).objectStatistics()).isNull();
+			assertThat(earlier.integerSummaryCount(false)).isNegative();
+			assertThat(earlier.literalHistogram()).isNull();
+			assertThat(earlier.hasOrderedIntegerDomain()).isFalse();
+		}
+	}
+
+	@Test
 	void visibleChangesCannotBindAnInstalledDecodedPartition() {
 		try (Fixture fixture = new Fixture();
 				LmdbAdjacencyReadView view = fixture.view(1L, fixture.tombstone(1L, P, PLANE));
@@ -198,6 +218,9 @@ class LmdbAdjacencyPredicateFastPathTest {
 			when(base.contextCatalog()).thenReturn(contexts);
 			when(base.csfBase()).thenReturn(csf);
 			for (long ordinal = 0; ordinal < 2; ordinal++) {
+				when(base.keyDomain(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT)).thenReturn(keys);
+				when(csf.sharedPartitionLookupIfPresent(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT))
+						.thenReturn(decoded);
 				when(base.keyDomain(ordinal, PLANE)).thenReturn(keys);
 				when(csf.quadCount(ordinal, PLANE)).thenReturn(7L);
 				when(csf.sharedPartitionLookupIfPresent(ordinal, PLANE)).thenReturn(decoded);

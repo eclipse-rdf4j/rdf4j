@@ -270,8 +270,33 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 			try (AutoCloseable owner = fixture::tearDown) {
 				fixture.setUp(Path.of(args[0]).toFile());
 				fixture.assertPromotionOutcome(refuse);
+				fixture.checkObjectProofs(refuse);
 			}
 			System.out.println("PROMOTION_PROBE_COMPLETE refuse=" + refuse);
+		}
+	}
+
+	private void checkObjectProofs(boolean refuse) throws Exception {
+		for (int lifetime = 0; lifetime < 2; lifetime++) {
+			try (var view = store.acquire(tripleStore.getDataRevision());
+					var incoming = store.adjacency(view, PREDICATE, false, true)) {
+				assertThat(incoming.objectKindCount(1 << ValueIds.TERM_KIND_IRI, true)).isEqualTo(ROWS);
+				for (int round = 0; round < 4; round++) {
+					for (int i = 0; i < ROWS; i++) {
+						assertThat(incoming.find(FIRST_OBJECT + ((long) i << 7))).isPositive();
+					}
+				}
+			}
+		}
+		store.awaitAdaptiveAccelerationForTest();
+		try (var view = store.acquire(tripleStore.getDataRevision());
+				var incoming = store.adjacency(view, PREDICATE, false, true);
+				var outgoing = store.adjacency(view, PREDICATE, true, true)) {
+			assertThat(incoming instanceof LmdbDecodedNativeAdjacency).isEqualTo(!refuse);
+			assertThat(incoming.objectKindCount(1 << ValueIds.TERM_KIND_IRI, true)).isEqualTo(ROWS);
+			assertThat(incoming.objectKindCount(1 << ValueIds.TERM_KIND_LITERAL, false)).isZero();
+			assertThat(incoming.integerSummaryCount(false)).isEqualTo(ROWS);
+			assertThat(outgoing.objectKindCount(1 << ValueIds.TERM_KIND_IRI, true)).isNegative();
 		}
 	}
 
