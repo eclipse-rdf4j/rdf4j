@@ -13855,41 +13855,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		});
 	}
 
-	record Status(LmdbStore.EnvironmentStatus environment, OptionalLong count) {
-	}
-
-	Status status(boolean countStoredValues) throws IOException {
-		return txnManager.doWith((stack, txn) -> {
-			// Query generations deliberately hide CSPO, which still stores retained triple-term payloads.
-			var active = tripleTermIndexes;
-			OptionalLong count = countStoredValues ? OptionalLong.of(countStoredValues(stack, txn))
-					: OptionalLong.empty();
+	LmdbStore.EnvironmentStatus status() throws IOException {
+		long stamp = txnManager.acquireMetadataReadBarrier();
+		try (MemoryStack stack = stackPush()) {
 			MDBEnvInfo info = MDBEnvInfo.malloc(stack);
 			E(mdb_env_info(env, info));
-			return new Status(LmdbStore.EnvironmentStatus.from(active, dir, info, pageSize), count);
-		});
-	}
-
-	private long countStoredValues(MemoryStack stack, long txn) throws IOException {
-		long count = storedTripleTermCount(stack, txn);
-		PointerBuffer pointer = stack.mallocPointer(1);
-		E(mdb_cursor_open(txn, dbi, pointer));
-		long cursor = pointer.get(0);
-		try {
-			MDBVal key = MDBVal.calloc(stack).mv_data(stack.bytes(ID_KEY));
-			MDBVal data = MDBVal.calloc(stack);
-			for (int result = E(mdb_cursor_get(cursor, key, data, MDB_SET_RANGE)); result == MDB_SUCCESS
-					&& isIdKey(key.mv_data()); result = E(mdb_cursor_get(cursor, key, data, MDB_NEXT))) {
-				if (Thread.currentThread().isInterrupted()) {
-					throw new IOException("Interrupted counting stored LMDB values");
-				}
-				if (ValueIds.getIdType(data2id(key.mv_data())) != ValueIds.T_PTR) {
-					count++;
-				}
-			}
-			return count;
+			return LmdbStore.EnvironmentStatus.from(tripleTermIndexes, dir, info, pageSize);
 		} finally {
-			mdb_cursor_close(cursor);
+			txnManager.releaseMetadataReadBarrier(stamp);
 		}
 	}
 

@@ -4653,23 +4653,23 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	LmdbStore.DirectAdjacencyStatus status() {
 		var state = applierState();
-		var snapshot = snapshotMetrics(state);
-		long revision = snapshot.currentDataRevision;
+		var base = state.base();
+		var overlays = state.overlays();
+		long revision = tripleStore.getDataRevision();
 		boolean current = state.status() == AdjacencyState.Status.SERVING && state.minSnapshotRevision() <= revision
 				&& state.appliedRevision() >= revision && state.gapFromRevision() > revision;
+		// A full metrics snapshot can walk overlay sources to account for shared memory.
 		return new LmdbStore.DirectAdjacencyStatus(options.mode(), options.coverage(),
-				options.memoryRefused() ? "MEMORY_REFUSED" : state.phase().name(), current, snapshot.baseRevision,
-				snapshot.appliedRevision, revision, snapshot.overlayGenerationCount, snapshot.totalChargedBytes,
-				snapshot.highWaterBytes, snapshot.effectiveMaxBytes, snapshot.lookupHits, state.reason());
+				options.memoryRefused() ? "MEMORY_REFUSED" : state.phase().name(), current,
+				base == null ? -1L : base.baseRevision(), state.appliedRevision(), revision,
+				overlays == null ? 0 : overlays.generationCount(), account.totalChargedBytes(),
+				account.highWaterBytes(),
+				options.effectiveMaxBytes(), metrics.lookupHits(), state.reason());
 	}
 
 	@Override
 	public LmdbAdjacencyMetrics.Snapshot snapshotMetrics() {
-		return snapshotMetrics(applierState());
-	}
-
-	private LmdbAdjacencyMetrics.Snapshot snapshotMetrics(
-			AdjacencyState<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> state) {
+		var state = applierState();
 		LmdbInMemoryAdjacencyIndex base = state.base();
 		LmdbAdjacencyOverlaySet overlays = state.overlays();
 		return metrics.snapshot(maintenanceState().name(), base == null ? -1L : base.baseRevision(),
