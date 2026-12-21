@@ -261,7 +261,7 @@ final class LmdbAdjacencyPlaneStatistics {
 				}
 				index = unsignedIndexOf(update.predicates, predicate);
 				if (index >= 0) {
-					LmdbIntegerSums.merge(target, ordinal, update.integers.values, index);
+					LmdbIntegerSums.Deltas.mergeInto(target, ordinal, update.integers.values, index);
 				}
 			}
 		}
@@ -623,8 +623,9 @@ final class LmdbAdjacencyPlaneStatistics {
 			long[] quads = new long[Math.multiplyExact(predicates.length, PLANE_COUNT)];
 			long[] keys = new long[quads.length];
 			long[] squares = left.squareDeltas == null || right.squareDeltas == null ? null : new long[quads.length];
-			long[] integers = left.integers == null || right.integers == null ? null
-					: new long[Math.multiplyExact(predicates.length, LmdbIntegerSums.WORDS)];
+			var integers = left.integers == null || right.integers == null ? null
+					: new LmdbIntegerSums.Deltas(predicates.length);
+			long[] row = integers == null ? null : new long[LmdbIntegerSums.WORDS];
 			int leftAt = 0;
 			int rightAt = 0;
 			int output = 0;
@@ -641,11 +642,13 @@ final class LmdbAdjacencyPlaneStatistics {
 				}
 				if (integers != null) {
 					if (comparison <= 0) {
-						LmdbIntegerSums.merge(integers, output, left.integers.values, leftAt);
+						LmdbIntegerSums.Deltas.mergeInto(row, 0, left.integers.values, leftAt);
 					}
 					if (comparison >= 0) {
-						LmdbIntegerSums.merge(integers, output, right.integers.values, rightAt);
+						LmdbIntegerSums.Deltas.mergeInto(row, 0, right.integers.values, rightAt);
 					}
+					integers.append(row);
+					Arrays.fill(row, 0L);
 				}
 				long predicate;
 				if (comparison < 0) {
@@ -686,7 +689,7 @@ final class LmdbAdjacencyPlaneStatistics {
 							Arrays.copyOf(keys, output * PLANE_COUNT),
 							squares == null ? null : Column.of(Arrays.copyOf(squares, output * PLANE_COUNT)),
 							integers == null ? null
-									: Column.of(Arrays.copyOf(integers, output * LmdbIntegerSums.WORDS)));
+									: Column.of(integers.finish()));
 		}
 	}
 
@@ -698,7 +701,7 @@ final class LmdbAdjacencyPlaneStatistics {
 		private int size;
 
 		private long[] squareDeltas;
-		private long[] integers;
+		private long[][] integers;
 
 		UpdateBuilder() {
 			this(false);
@@ -709,7 +712,7 @@ final class LmdbAdjacencyPlaneStatistics {
 		}
 
 		UpdateBuilder(boolean track, boolean trackIntegers) {
-			integers = trackIntegers ? new long[predicates.length * LmdbIntegerSums.WORDS] : null;
+			integers = trackIntegers ? new long[predicates.length][] : null;
 			squareDeltas = track ? new long[keyDeltas.length] : null;
 		}
 
@@ -720,7 +723,10 @@ final class LmdbAdjacencyPlaneStatistics {
 			long presence = Long.signum(after) - Long.signum(before);
 			int slot = add(predicate, plane, weight, presence, delta);
 			if (slot >= 0 && integers != null && plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
-				LmdbIntegerSums.accumulate(integers, slot, key, weight, presence);
+				if (integers[slot] == null) {
+					integers[slot] = new long[LmdbIntegerSums.WORDS];
+				}
+				LmdbIntegerSums.accumulate(integers[slot], 0, key, weight, presence);
 			}
 		}
 
@@ -775,8 +781,7 @@ final class LmdbAdjacencyPlaneStatistics {
 			long[] compactQuads = new long[Math.multiplyExact(size, PLANE_COUNT)];
 			long[] compactKeys = new long[compactQuads.length];
 			long[] compactSquares = squareDeltas == null ? null : new long[compactQuads.length];
-			long[] compactIntegers = integers == null ? null
-					: new long[Math.multiplyExact(size, LmdbIntegerSums.WORDS)];
+			var compactIntegers = integers == null ? null : new LmdbIntegerSums.Deltas(size);
 			int retained = 0;
 			for (long predicate : sorted) {
 				int source = slot(predicate, predicates) * PLANE_COUNT;
@@ -785,19 +790,21 @@ final class LmdbAdjacencyPlaneStatistics {
 					nonzero |= quadDeltas[source + plane] != 0 || keyDeltas[source + plane] != 0
 							|| squareDeltas != null && squareDeltas[source + plane] != 0;
 				}
-				int integerSource = source / PLANE_COUNT * LmdbIntegerSums.WORDS;
-				if (integers != null) {
-					for (int word = 0; word < LmdbIntegerSums.WORDS; word++) {
-						nonzero |= integers[integerSource + word] != 0;
+				long[] row = integers == null ? null : integers[source / PLANE_COUNT];
+				if (!nonzero && row != null) {
+					for (long value : row) {
+						if (value != 0) {
+							nonzero = true;
+							break;
+						}
 					}
 				}
 				if (!nonzero) {
 					continue;
 				}
 				sorted[retained] = predicate;
-				if (integers != null) {
-					System.arraycopy(integers, integerSource, compactIntegers, retained * LmdbIntegerSums.WORDS,
-							LmdbIntegerSums.WORDS);
+				if (compactIntegers != null) {
+					compactIntegers.append(row);
 				}
 				System.arraycopy(quadDeltas, source, compactQuads, retained * PLANE_COUNT, PLANE_COUNT);
 				System.arraycopy(keyDeltas, source, compactKeys, retained * PLANE_COUNT, PLANE_COUNT);
@@ -814,16 +821,16 @@ final class LmdbAdjacencyPlaneStatistics {
 					Arrays.copyOf(compactKeys, retained * PLANE_COUNT),
 					compactSquares == null ? null : Column.of(Arrays.copyOf(compactSquares, retained * PLANE_COUNT)),
 					compactIntegers == null ? null
-							: Column.of(Arrays.copyOf(compactIntegers, retained * LmdbIntegerSums.WORDS)));
+							: Column.of(compactIntegers.finish()));
 		}
 
 		private void grow() {
 			long[] oldPredicates = predicates;
 			long[] oldQuads = quadDeltas;
 			long[] oldKeys = keyDeltas;
-			long[] oldIntegers = integers;
+			long[][] oldIntegers = integers;
 			if (oldIntegers != null) {
-				integers = new long[Math.multiplyExact(oldIntegers.length, 2)];
+				integers = new long[Math.multiplyExact(oldIntegers.length, 2)][];
 			}
 			long[] oldSquares = squareDeltas;
 			if (oldSquares != null) {
@@ -840,9 +847,7 @@ final class LmdbAdjacencyPlaneStatistics {
 				int newSlot = slot(predicate, predicates);
 				predicates[newSlot] = predicate;
 				if (oldIntegers != null) {
-					System.arraycopy(oldIntegers, oldSlot * LmdbIntegerSums.WORDS, integers,
-							newSlot * LmdbIntegerSums.WORDS,
-							LmdbIntegerSums.WORDS);
+					integers[newSlot] = oldIntegers[oldSlot];
 				}
 				System.arraycopy(oldQuads, oldSlot * PLANE_COUNT, quadDeltas, newSlot * PLANE_COUNT, PLANE_COUNT);
 				System.arraycopy(oldKeys, oldSlot * PLANE_COUNT, keyDeltas, newSlot * PLANE_COUNT, PLANE_COUNT);

@@ -26,6 +26,40 @@ class LmdbIntegerSumsTest {
 	}
 
 	@Test
+	void packedDeltasRoundTripSignedWeightsAndPresenceAfterDirectoryCompaction() {
+		var packed = new LmdbIntegerSums.Deltas(5);
+		var first = new long[LmdbIntegerSums.WORDS];
+		var second = new long[LmdbIntegerSums.WORDS];
+		var third = new long[LmdbIntegerSums.WORDS];
+		long key = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS - 12);
+		long label = ValueIds.createCoreLiteralReferenceId(17, CoreDatatype.RDF.LANGSTRING);
+		LmdbIntegerSums.accumulate(first, 0, key, -(1L << 44), 0);
+		LmdbIntegerSums.accumulate(first, 0, label, 0, -1);
+		LmdbIntegerSums.accumulate(second, 0, key, 1L << 44, 0);
+		LmdbIntegerSums.accumulate(second, 0, label, 0, 1);
+		for (var type : CoreDatatype.XSD.values()) {
+			if (ValueIds.coreDatatypeTag(type) != 0) {
+				long id = ValueIds.createCoreLiteralReferenceId(type.ordinal() + 1, type);
+				LmdbIntegerSums.accumulate(third, 0, id, 9, 1);
+			}
+		}
+		packed.append(first);
+		packed.append(null);
+		packed.append(second);
+		packed.append(third);
+		var column = packed.finish();
+		var result = new long[2 * LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.Deltas.mergeInto(result, 0, column, 1);
+		assertThat(result).containsOnly(0L);
+		LmdbIntegerSums.Deltas.mergeInto(result, 0, column, 0);
+		assertThat(result).startsWith(first);
+		LmdbIntegerSums.Deltas.mergeInto(result, 0, column, 2);
+		assertThat(result).containsOnly(0L);
+		LmdbIntegerSums.Deltas.mergeInto(result, 1, column, 3);
+		assertThat(result).endsWith(third);
+	}
+
+	@Test
 	void splitWeightsAndSignedPresenceAreIndependentAcrossTags() {
 		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
 		long label = ValueIds.createCoreLiteralReferenceId(17, CoreDatatype.RDF.LANGSTRING);

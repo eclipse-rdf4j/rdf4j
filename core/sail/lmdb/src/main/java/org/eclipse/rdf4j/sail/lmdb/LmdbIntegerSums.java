@@ -22,10 +22,10 @@ final class LmdbIntegerSums {
 	// A signed 56-bit value times at most Long.MAX_VALUE quads fits in 119 bits.
 	// Keep paired statement and root contributions in the same snapshot-owned column.
 	private static final int KINDS = 6;
-	private static final int TAGS = KINDS + 2 * ValueIds.TERM_KIND_TRIPLE;
-	private static final int INLINE = TAGS + 2 * ((1 << ValueIds.CORE_LITERAL_DATATYPE_BITS) - 1);
+	private static final int INLINE = KINDS + 2 * ValueIds.TERM_KIND_TRIPLE;
 	private static final int ORDERED = INLINE + 1;
-	static final int WORDS = ORDERED + 1;
+	private static final int TAGS = ORDERED + 1;
+	static final int WORDS = TAGS + 2 * ((1 << ValueIds.CORE_LITERAL_DATATYPE_BITS) - 1);
 	private final long[] sums;
 	private final long[] partial = new long[WORDS];
 	private int offset = -1;
@@ -87,12 +87,82 @@ final class LmdbIntegerSums {
 	}
 
 	static void merge(long[] target, int ordinal, long[] source, int from) {
-		int start = ordinal * WORDS;
-		int index = from * WORDS;
+		mergeWords(target, ordinal * WORDS, source, from * WORDS, WORDS);
+	}
+
+	private static void mergeWords(long[] target, int start, long[] source, int index, int length) {
 		add128(target, start, source[index], source[index + 1]);
 		add128(target, start + 2, source[index + 2], source[index + 3]);
-		for (int word = 4; word < WORDS; word++) {
+		for (int word = 4; word < length; word++) {
 			target[start + word] = Math.addExact(target[start + word], source[index + word]);
+		}
+	}
+
+	/**
+	 * A published update stores a directory of row offsets, then the fixed counters, a tag mask and signed pairs for
+	 * just the changed tags. Unlike a complete histogram a delta may have zero keys and nonzero weight or vice versa. A
+	 * carry needs only one dense scratch row.
+	 */
+	static final class Deltas {
+		private final int capacity;
+		private long[] data;
+		private int size;
+		private int end;
+
+		Deltas(int capacity) {
+			this.capacity = capacity;
+			end = capacity;
+			data = new long[Math.multiplyExact(capacity, TAGS + 2)];
+		}
+
+		void append(long[] row) {
+			long mask = 0;
+			if (row != null) {
+				for (int i = TAGS; i < WORDS; i += 2) {
+					if ((row[i] | row[i + 1]) != 0) {
+						mask |= 1L << (1 + (i - TAGS) / 2);
+					}
+				}
+			}
+			int needed = Math.addExact(end, TAGS + 1 + 2 * Long.bitCount(mask));
+			if (needed > data.length) {
+				data = Arrays.copyOf(data, Math.max(needed, data.length + (data.length >>> 1)));
+			}
+			data[size++] = end;
+			if (row != null) {
+				System.arraycopy(row, 0, data, end, TAGS);
+			}
+			end += TAGS;
+			data[end++] = mask;
+			for (long bits = mask; bits != 0; bits &= bits - 1) {
+				int index = TAGS + 2 * (Long.numberOfTrailingZeros(bits) - 1);
+				data[end++] = row[index];
+				data[end++] = row[index + 1];
+			}
+		}
+
+		long[] finish() {
+			// Some predicates may cancel or coincide during a binary carry.
+			int gap = capacity - size;
+			if (gap > 0) {
+				System.arraycopy(data, capacity, data, size, end - capacity);
+				for (int i = 0; i < size; i++) {
+					data[i] -= gap;
+				}
+			}
+			return end - gap == data.length ? data : Arrays.copyOf(data, end - gap);
+		}
+
+		static void mergeInto(long[] target, int ordinal, long[] data, int from) {
+			int start = ordinal * WORDS;
+			int index = Math.toIntExact(data[from]);
+			mergeWords(target, start, data, index, TAGS);
+			index += TAGS;
+			for (long bits = data[index++]; bits != 0; bits &= bits - 1) {
+				int dst = start + TAGS + 2 * (Long.numberOfTrailingZeros(bits) - 1);
+				target[dst] = Math.addExact(target[dst], data[index++]);
+				target[dst + 1] = Math.addExact(target[dst + 1], data[index++]);
+			}
 		}
 	}
 
@@ -110,7 +180,7 @@ final class LmdbIntegerSums {
 		long statements = values[start + KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1)];
 		long tags = 0;
 		boolean validated = inline == literals;
-		for (int index = TAGS; index < INLINE; index += 2) {
+		for (int index = TAGS; index < WORDS; index += 2) {
 			long weight = values[start + index];
 			long keys = values[start + index + 1];
 			if (weight == 0 && keys == 0) {
