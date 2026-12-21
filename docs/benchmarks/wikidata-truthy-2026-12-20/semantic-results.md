@@ -88,3 +88,43 @@ matching value occurred on 481,540 pages for `com` and 528,680 for `c.m`.
 Even perfect page absence tests could therefore skip at most 29.1% and 22.1% of
 those pages respectively. These are CSF pages. The number of dictionary pages
 saved depends on the physical placement of surviving IDs.
+
+## Dictionary page dispersion
+
+A separate offline probe at `a592c771e0fd8ab75516ac420f111b2ba6e7bb64`
+measured how many 16 KiB mapped value-store payload pages contain at least
+one matching object. It also simulated a two-bit trigram test against one
+64-bit signature per object. For the literal substring `com` the signature
+retained **97.36% of sampled label pages** for verification.
+
+| Predicate | Sampled IDs | Matching IDs | Mapped pages | Pages with matches | Pages with candidates |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| rdfs:label (386) | 1,048,576 | 16,151 | 13,211 | 6,104 | 97.36% |
+| schema:description (130) | 471,543 | 9,198 | 32,765 | 3,087 | 66.88% |
+| skos:altLabel (898) | 524,288 | 496 | 36,806 | 455 | 34.33% |
+
+Even `xyz`, with one matching label, retained 96.94% of sampled label pages.
+A filter can reject many objects and still leave work on almost every page.
+Exact matching positions could avoid that verification for covered expressions.
+Queries returning labels would still need to materialize their results.
+
+[Per-range observations](dictionary-sample.tsv) include two additional needles.
+Use one needle at a time to sum the denominators. On a private clone, plan 64
+explicit POSC scan partitions per predicate with only the predicate bound.
+Take every fourth partition for labels and every eighth for the others, starting
+at zero. Skip the first object in nonzero partitions and record up to 65,536
+objects per partition once the next key confirms each complete run. Count
+all quads in the run. Record each payload's page span inside the LMDB read
+transaction. Count distinct pages per sampled range, allowing repeats between
+ranges. Page runs count changes of starting page including the first. Of
+13,195 changes between successive label runs, 12,978 advanced by one page.
+
+For each consecutive triple of Unicode code points pack the first into bits
+42–62, the second into 21–41 and the last into 0–20. Apply the SplitMix64
+finalizer without the increment. Set the bits indexed by the low six and
+next six hash bits. Combine all trigrams by OR and require both needle bits
+for candidacy. Exact matches use case-sensitive substring search.
+
+These partition prefixes are skewed. The fraction of label pages containing
+`com` ranged from 0 to 85.41%. Mapped page counts describe address locality.
+They cannot establish cache misses, physical I/O or end-to-end speedups.

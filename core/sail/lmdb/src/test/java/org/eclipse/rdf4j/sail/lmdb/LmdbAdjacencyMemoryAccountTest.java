@@ -18,6 +18,9 @@ import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -30,6 +33,59 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 
 class LmdbAdjacencyMemoryAccountTest {
+
+	@Test
+	void racingLexicalBuildersShareRemainingCapacityUntilLastReaderCloses() throws Exception {
+		long limit = 5L << 30;
+		var repository = new LmdbAdjacencyMemoryAccount(2 * limit);
+		var pinned = new LmdbAdjacencySharedCharge(repository.tryCharge(MemoryKind.LEXICAL_SEARCH, limit - 1));
+		pinned.retain();
+		pinned.close();
+		var barrier = new CyclicBarrier(2);
+		try (var workers = Executors.newFixedThreadPool(2)) {
+			Callable<Charge> reserve = () -> {
+				barrier.await();
+				return repository.childBudget(limit).tryCharge(MemoryKind.LEXICAL_SEARCH, 1);
+			};
+			var attempts = workers.invokeAll(List.of(reserve, reserve));
+			try (var first = attempts.getFirst().get(); var second = attempts.getLast().get()) {
+				assertThat(first == null).isNotEqualTo(second == null);
+				assertThat(repository.totalChargedBytes()).isEqualTo(limit);
+			}
+		} finally {
+			pinned.close();
+		}
+		assertThat(repository.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void lexicalSearchSharesOneLimitAcrossBuildersAndPinnedGenerations() {
+		long limit = 5L << 30;
+		var repository = new LmdbAdjacencyMemoryAccount(2 * limit);
+		var builder = repository.childBudget(2 * limit);
+		var reader = repository.childBudget(2 * limit);
+		MemoryKind search = MemoryKind.LEXICAL_SEARCH;
+		try (var pinned = reader.tryCharge(search, limit - 1);
+				var scratch = builder.tryCharge(search, 1);
+				var ordinary = repository.tryCharge(MemoryKind.BASE, 1)) {
+			assertThat(repository.chargedBytes(search)).isEqualTo(limit);
+			assertThat(builder.tryCharge(search, 1)).isNull();
+			assertThat(scratch.adjustTo(2)).isFalse();
+			assertThat(scratch.bytes()).isOne();
+			assertThatIllegalArgumentException().isThrownBy(() -> pinned.reclassify(MemoryKind.RETAINED_SNAPSHOT));
+			assertThatIllegalArgumentException().isThrownBy(() -> ordinary.reclassify(search));
+			assertThat(repository.chargedBytes(search)).isEqualTo(limit);
+			assertThat(repository.totalChargedBytes()).isEqualTo(limit + 1);
+			assertThat(pinned.adjustTo(limit - 2)).isTrue();
+			assertThat(scratch.adjustTo(2)).isTrue();
+		}
+		assertThat(repository.totalChargedBytes()).isZero();
+		assertThat(reader.totalChargedBytes()).isZero();
+		assertThat(builder.totalChargedBytes()).isZero();
+		var small = new LmdbAdjacencyMemoryAccount(16);
+		assertThat(small.childBudget(limit).tryCharge(search, 17)).isNull();
+		assertThat(small.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void childBudgetPreservesTheRepositoryCapAndTransfersItsCharges() {

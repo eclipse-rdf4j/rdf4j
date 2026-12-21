@@ -29,6 +29,7 @@ import org.slf4j.LoggerFactory;
 final class LmdbAdjacencyMemoryAccount {
 
 	private static final long BYTES_PER_MIB = 1L << 20;
+	private static final long MAX_LEXICAL_SEARCH_BYTES = 5L << 30;
 	private static final long PROGRESS_LOG_INTERVAL_BYTES = 128L << 20;
 	private static final Logger logger = LoggerFactory.getLogger(LmdbAdjacencyMemoryAccount.class);
 
@@ -60,7 +61,9 @@ final class LmdbAdjacencyMemoryAccount {
 		/** Live immutable columns of squared directional degrees, independent of sampling. */
 		EDGE_FANOUT,
 		/** Snapshot-owned integer subtotals and coverage counters. */
-		INTEGER_SUMS
+		INTEGER_SUMS,
+		/** Optional lexical search blocks, including builder scratch and generations pinned by readers. */
+		LEXICAL_SEARCH
 	}
 
 	private final long maxBytes;
@@ -309,7 +312,8 @@ final class LmdbAdjacencyMemoryAccount {
 			return false;
 		}
 		long newTotal = Math.addExact(totalChargedBytes, bytes);
-		if (newTotal > maxBytes) {
+		if (newTotal > maxBytes || kind == MemoryKind.LEXICAL_SEARCH
+				&& bytes > MAX_LEXICAL_SEARCH_BYTES - chargedByKind.get(kind)) {
 			refusedBytes = Math.addExact(refusedBytes, bytes);
 			refusedCount++;
 			return false;
@@ -349,6 +353,10 @@ final class LmdbAdjacencyMemoryAccount {
 	synchronized void reclassify(MemoryKind from, MemoryKind to, long bytes) {
 		requireKindAndNonNegative(from, bytes);
 		requireKindAndNonNegative(to, bytes);
+		// Keep the same sublimit across publication, eviction and the last pinned reader.
+		if (from != to && (from == MemoryKind.LEXICAL_SEARCH || to == MemoryKind.LEXICAL_SEARCH)) {
+			throw new IllegalArgumentException("Lexical search allocations must keep their original budget");
+		}
 		long charged = chargedByKind.get(from);
 		if (bytes > charged) {
 			throw new IllegalStateException(
