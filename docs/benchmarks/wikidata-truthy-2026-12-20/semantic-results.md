@@ -462,3 +462,38 @@ and 472.462 → 475.388 ms. Those first passes include JVM startup effects
 such as class loading and compilation during execution. The comparison
 does not isolate the cost of learning or predict cold Truthy performance.
 These four conditions fill the current four-entry budget per block.
+
+### Weighted counts from learned lexical positions
+
+Compared 012ce2ab33 with d4ac4306c6 using the same JVM settings, store
+configuration and four expressions as the short projection experiment.
+Only LmdbNativePageProgram changed in production. Each fixture used
+four fresh JVMs in ABBA order. The sparse fixture repeats the projection
+data. In the dense fixture, insert `🐾x!` when i is **not** divisible
+by 32 and append the final `x` when i is **not** divisible by 13.
+Keep the prefix rule and duplicate graph unchanged.
+
+For each expression prepare
+`SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER(expression) }`.
+Learn all four with `structuralCount(serial)` on both revisions, then
+force `irAggregate` for six warmup and 18 measured passes, rotating by one
+per pass. Time preparation through result closure. In projection table
+order the expected counts were 16,384 / 12,604 / 27,726 / 8,192 for sparse
+and 16,384 / 151,236 / 163,840 / 155,648 for dense.
+
+| Pair, control → change | Total ms | Arithmetic mean ms | Geometric mean ms | Median ms | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sparse AB | 209.636 → 147.241 | 2.912 → 2.045 | 2.879 → 2.022 | 2.855 → 2.018 | 3.619 → 2.592 |
+| Sparse BA | 201.851 → 142.746 | 2.803 → 1.983 | 2.775 → 1.956 | 2.827 → 1.928 | 3.601 → 2.674 |
+| Dense AB | 225.553 → 140.771 | 3.133 → 1.955 | 3.101 → 1.931 | 3.162 → 1.900 | 3.890 → 2.615 |
+| Dense BA | 233.471 → 140.508 | 3.243 → 1.952 | 3.210 → 1.927 | 3.231 → 1.931 | 4.183 → 2.542 |
+
+All 768 warmup and measured results were exact. All 16 post-run control
+plans scanned 128 lexical pages each. All 16 candidate plans consumed
+128 learned masks each. Lexical search charges were unchanged at 109,696
+bytes on sparse and 94,338 bytes on dense, with full refunds. A separate
+65-root test reduced weight reads from 64 to one by subtracting the
+single rejected root's weight. Only complete masks allow that subtraction.
+The timings cover warm global counts with one forced strategy. They
+exclude acquisition and do not establish a gain for automatic counts,
+grouped queries, or the full Truthy workload.
