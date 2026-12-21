@@ -231,7 +231,11 @@ final class LmdbNativePredicateProof {
 
 		@Override
 		public KernelScalar.Binding scalarBinding() {
-			return new KernelScalar.Binding(KernelScalar.Operation.TRUTH, input -> matches(input.id(slot)), null, null);
+			return new KernelScalar.Binding(KernelScalar.Operation.CALENDAR, input -> matches(input.id(slot)), null,
+					telemetry == null ? null : accepted -> {
+						LmdbNativeExplain.addRuntimeMetric(telemetry, "calendarFusedValuesActual", 1);
+						LmdbNativeExplain.addRuntimeMetric(telemetry, "calendarDirectComparisonsActual", 1);
+					});
 		}
 
 		@Override

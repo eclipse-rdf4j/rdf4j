@@ -151,7 +151,11 @@ class LmdbNativeCalendarParityTest {
 								assertThat(QueryResults.asList(a)).as(strategy)
 										.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
 							}
-							assertThat(forced.explain(Explanation.Level.Telemetry).toString()).as(strategy)
+							String execution = forced.explain(Explanation.Level.Telemetry).toString();
+							if (strategy.startsWith("irKernel")) {
+								assertThat(execution).as(strategy).contains("calendarDirectComparisonsActual=");
+							}
+							assertThat(execution).as(strategy)
 									.contains("calendarFusedValuesActual=", "nativeExecutionPath=" + strategy)
 									.doesNotContain("nativeExecutionPath=" + strategy + "Interpreted");
 						}

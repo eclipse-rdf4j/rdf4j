@@ -4550,8 +4550,17 @@ final class LmdbNativeKernelLowering {
 						orderedCompare.constantOnLeft), filterDepth);
 				return true;
 			}
+			var binding = filterHooks.get(filterId).scalar;
+			KernelScalar.CalendarComparison instruction = null;
+			if (bits == 1 && delegate instanceof LmdbNativePredicateProof.CalendarFilter calendar
+					&& calendar.slot() == argSlots[0] && binding != null
+					&& binding.operation() == KernelScalar.Operation.CALENDAR) {
+				var proof = calendar.proof();
+				instruction = new KernelScalar.CalendarComparison(proof.constant().type(), proof.op(),
+						constantIndex(proof.constant().key()));
+			}
 			placeFilter(new LmdbNativeKernelIr.FilterValue(filterId, args, filterReusable(delegate),
-					delegate.pageProof(argSlots), filterHooks.get(filterId).scalar), filterDepth);
+					delegate.pageProof(argSlots), binding, instruction), filterDepth);
 			return true;
 		}
 

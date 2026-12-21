@@ -47,9 +47,11 @@ import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDecodedNativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
@@ -672,6 +674,54 @@ class LmdbNativeKernelIrEmitterTest {
 	private static long orderedIntId(long value) {
 		return org.eclipse.rdf4j.sail.lmdb.ValueIds.createId(org.eclipse.rdf4j.sail.lmdb.ValueIds.T_ORD_INTEGER,
 				value + org.eclipse.rdf4j.sail.lmdb.ValueIds.ORDERED_BIAS);
+	}
+
+	@Test
+	void calendarComparisonBindsThresholdsOutsideGeneratedCode() throws Exception {
+		long civil = 2024L | 2L << 13 | 29L << 17 | 64L << 49;
+		for (int type : new int[] { ValueIds.T_DATE, ValueIds.T_DATETIME, ValueIds.T_DATETIMESTAMP }) {
+			long time = type == ValueIds.T_DATE ? 0L : 23L << 22 | 59L << 27 | 47L << 33;
+			long[] ids = type == ValueIds.T_DATE
+					? new long[] { ValueIds.createId(type, civil - (1L << 17) + (1023L << 39)),
+							ValueIds.createId(type, civil + (1023L << 39)) }
+					: new long[] { ValueIds.createId(type, civil - (1L << 17) + time),
+							ValueIds.createId(type, civil + time),
+							ValueIds.createId(type, civil + time + (1000L << 39)),
+							ValueIds.createId(type, civil + time + (1001L << 39)),
+							ValueIds.createId(type, civil + time + (1023L << 39)),
+							ValueIds.createId(type, civil + time + (999L << 39)) };
+			long key = LmdbNativePackedCalendar.orderKey(type, civil + time);
+			for (CompareOp op : CompareOp.values()) {
+				var instruction = new KernelScalar.CalendarComparison(type, op, 0);
+				var binding = new KernelScalar.Binding(KernelScalar.Operation.CALENDAR, row -> false, null, null);
+				var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+				Kernel ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+				String source = LmdbNativeKernelEmitter.emit(ir);
+				assertTrue(source.contains("a0 >>> 7 & 8191L"));
+				assertEquals(type != ValueIds.T_DATE, source.contains("a0 >>> 46 & 1023L"));
+				assertFalse(source.contains("hooks.testScalar("));
+				var execution = KernelCompilationTestSupport.compile(ir);
+				try {
+					for (long threshold : new long[] { key, key + 1, key + 1998 }) {
+						var expected = new ArrayList<long[]>();
+						for (long id : ids) {
+							if (instruction.test(id, threshold)) {
+								expected.add(new long[] { id });
+							}
+						}
+						execution.bind(context().constants(threshold).domains(ids).hooks(null).build());
+						long[] output = new long[1];
+						for (var match : expected) {
+							assertEquals(1, execution.fill(output, 1));
+							assertEquals(match[0], output[0]);
+						}
+						assertEquals(0, execution.fill(output, 1));
+					}
+				} finally {
+					execution.close();
+				}
+			}
+		}
 	}
 
 	@Test

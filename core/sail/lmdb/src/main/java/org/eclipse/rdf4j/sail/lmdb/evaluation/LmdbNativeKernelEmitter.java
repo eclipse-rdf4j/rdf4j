@@ -5641,8 +5641,9 @@ final class LmdbNativeKernelEmitter {
 
 		private static String scalarCondition(FilterValue filter) {
 			String args = "(" + filter.filterId + ", a0, a1, a2)";
-			if (filter.direct != null) {
-				String condition = filter.direct.javaExpression();
+			if (filter.direct != null || filter.calendar != null) {
+				String condition = filter.calendar != null ? filter.calendar.javaExpression()
+						: filter.direct.javaExpression();
 				String result = filter.observed
 						? "hooks.recordScalarOutcome(" + filter.filterId + ", " + condition + ")"
 						: condition;

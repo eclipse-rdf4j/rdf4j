@@ -17,12 +17,14 @@ import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Bound;
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentCompiler;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentIR;
@@ -42,6 +44,7 @@ final class KernelScalar {
 		CONTAINS,
 		STARTS_WITH,
 		ENDS_WITH,
+		CALENDAR,
 		TRUTH
 	}
 
@@ -57,12 +60,41 @@ final class KernelScalar {
 		}
 
 		Binding observe(Predicate<LmdbNativeSlotReader> wrapped, Outcome observer) {
-			// Ordinary evaluators already notify their owners. Only a closed fragment bypasses those wrappers.
-			Outcome combined = direct == null && tree == null ? null : outcome == null ? observer : result -> {
-				outcome.accept(result);
-				observer.accept(result);
-			};
+			// Ordinary evaluators already notify their owners. Direct kernel comparisons bypass those wrappers.
+			Outcome combined = direct == null && tree == null && operation != Operation.CALENDAR ? null
+					: outcome == null ? observer : result -> {
+						outcome.accept(result);
+						observer.accept(result);
+					};
 			return new Binding(operation, wrapped, direct, combined, tree);
+		}
+	}
+
+	/** The constant is rebound with each invocation. Only the proven encoding and operation affect code shape. */
+	record CalendarComparison(int type, CompareOp op, int constantIndex) {
+		boolean test(long id, long threshold) {
+			long key = LmdbNativePackedCalendar.orderKey(type, ValueIds.getValue(id));
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, threshold), op);
+		}
+
+		String javaExpression() {
+			// The stored payload starts at bit 7. Move its low-order civil fields to comparison order.
+			String key = "((a0 >>> 7 & 8191L) << 37) | ((a0 >>> 20 & 15L) << 33) | ((a0 >>> 24 & 31L) << 28)";
+			if (type != ValueIds.T_DATE) {
+				// Absent fractions and the alternate zero-scale encodings all compare as zero.
+				key += " | ((a0 >>> 29 & 31L) << 23) | ((a0 >>> 34 & 63L) << 17)"
+						+ " | ((a0 >>> 40 & 63L) << 11)"
+						+ " | ((a0 >>> 46 & 1023L) < 1000L ? (a0 >>> 46 & 1023L) << 1 : 0L)";
+			}
+			String operator = switch (op) {
+			case EQ -> "==";
+			case NE -> "!=";
+			case LT -> "<";
+			case LE -> "<=";
+			case GT -> ">";
+			case GE -> ">=";
+			};
+			return "((" + key + ") " + operator + " c" + constantIndex + ")";
 		}
 	}
 
