@@ -129,6 +129,14 @@ final class LmdbNativeObjectKindSummary {
 						if (test == null) {
 							return null;
 						}
+						var zones = LmdbNativePredicateProof.timezoneCount(test, view);
+						if (zones != null) {
+							long objects = distinct ? zones.distinct(view) : 0;
+							if (objects >= 0) {
+								LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "timezoneSummariesActual", 1);
+								return new Reduction(result(aggregates, zones.statements(), objects), 0, 0, null);
+							}
+						}
 						if (test instanceof LmdbNativePredicateProof.DecimalTest decimal) {
 							var counts = LmdbNativeIntegerSummary.decimalBandCounts(view, pattern, decimal, row);
 							if (counts != null) {

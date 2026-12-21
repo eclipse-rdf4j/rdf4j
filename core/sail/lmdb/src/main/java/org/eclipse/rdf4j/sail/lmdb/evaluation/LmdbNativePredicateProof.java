@@ -658,6 +658,11 @@ final class LmdbNativePredicateProof {
 						test = new PackedTest(bounds.type(), proof.op(), proof.constant().key());
 					} else {
 						test = proof.bind(view, true);
+						var zones = forced ? null : timezoneCount(test, view);
+						if (zones != null && (zones.statements == 0 || zones.statements == zones.population)) {
+							return simplify(input, producers, row, view, new Selection(
+									zones.statements == 0 ? 0 : 1 << ValueIds.TERM_KIND_LITERAL, null, 0));
+						}
 					}
 				}
 				if (test == null) {
@@ -687,6 +692,61 @@ final class LmdbNativePredicateProof {
 				return fuse(input, producers, filter, slot, test, row);
 			}
 		}
+	}
+
+	// Only TZ leaves read exclusively the seven zone bits. In particular, a conjunction with
+	// YEAR cannot be decided by evaluating a synthetic zone payload.
+	private static boolean timezoneOnly(PackedCondition test) {
+		return switch (test) {
+		case FieldTest field -> field.field == CalendarField.TZ;
+		case BoundNot not -> timezoneOnly(not.operand);
+		case BoundJunction junction -> timezoneOnly(junction.left) && timezoneOnly(junction.right);
+		default -> false;
+		};
+	}
+
+	record TimezoneCount(long statements, long population) {
+		long distinct(NativeAdjacency view) {
+			if (statements == 0) {
+				return 0;
+			}
+			long keys = view.objectKindCount(1 << ValueIds.TERM_KIND_LITERAL, true);
+			// Every logical key has positive weight. Only a unit population permits interpreting
+			// an interior statement count as a count of distinct objects.
+			return statements == population ? keys : keys == population ? statements : -1;
+		}
+	}
+
+	static TimezoneCount timezoneCount(PackedCondition test, NativeAdjacency view) {
+		if (test == null || !timezoneOnly(test)) {
+			return null;
+		}
+		var totals = view.calendarTotals();
+		long population = view.objectKindCount(1 << ValueIds.TERM_KIND_LITERAL, false);
+		if (totals == null || population <= 0 || totals.withTimezone() > population) {
+			return null;
+		}
+		long zoned = totals.withTimezone();
+		long selected = test.matches((long) LmdbNativePackedCalendar.NO_TIMEZONE_BITS << 56)
+				? population - zoned
+				: 0;
+		if (zoned > 0) {
+			// Without a common offset, the weighted count is still exact if every possible
+			// present zone has the same outcome. No assumption about the distribution of offsets.
+			var bounds = zoned == population ? view.calendarBounds() : null;
+			int first = bounds == null ? 8 : bounds.zone();
+			int last = bounds == null ? 120 : first;
+			boolean accepted = test.matches((long) first << 56);
+			for (int zone = first + 1; zone <= last; zone++) {
+				if (test.matches((long) zone << 56) != accepted) {
+					return null;
+				}
+			}
+			if (accepted) {
+				selected += zoned;
+			}
+		}
+		return new TimezoneCount(selected, population);
 	}
 
 	private static SlotPlan simplify(SlotPlan input, SlotPlan producers, RowState row, NativeAdjacency view,

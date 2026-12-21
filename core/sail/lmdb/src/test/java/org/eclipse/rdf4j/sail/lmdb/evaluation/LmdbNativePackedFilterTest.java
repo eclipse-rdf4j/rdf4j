@@ -43,6 +43,126 @@ class LmdbNativePackedFilterTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 
 	@Test
+	void timezoneProofsEliminateDecidableFilters(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var p = VF.createIRI("urn:when");
+		var s = VF.createIRI("urn:s");
+		var missing = VF.createLiteral("2012-02-29", CoreDatatype.XSD.DATE);
+		var other = VF.createLiteral("2010-01-01T01:00:00-03:00", CoreDatatype.XSD.DATETIME);
+		var exceptional = VF.createLiteral("2010-01-01T01:00:00+01:01", CoreDatatype.XSD.DATETIME);
+		String body = " WHERE { ?s <urn:when> ?o FILTER (TZ(?o) = '+02:00') }";
+		String count = "SELECT (COUNT(*) AS ?n)";
+		String both = count + " (COUNT(DISTINCT ?o) AS ?d)";
+		String select = "SELECT ?s ?o";
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int year = 2001; year <= 2004; year++) {
+					var value = VF.createLiteral(year + "-01-01T00:00:00+02:00", CoreDatatype.XSD.DATETIME);
+					con.add(s, p, value);
+					con.add(s, p, value, VF.createIRI("urn:g"));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var projected = actual.prepareTupleQuery(select + body);
+			var aggregated = actual.prepareTupleQuery(both + body);
+			for (int step = 0; step < 6; step++) {
+				if (step > 0 && step < 5) {
+					for (var con : List.of(actual, generic)) {
+						con.begin();
+						switch (step) {
+						case 1 -> {
+							con.add(s, p, missing);
+							con.add(s, p, other);
+						}
+						case 2 -> con.add(s, p, exceptional);
+						case 3 -> con.remove(s, p, exceptional);
+						case 4 -> {
+							con.remove(s, p, missing);
+							con.remove(s, p, other);
+						}
+						}
+						con.commit();
+					}
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				} else if (step == 5) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				}
+				boolean uniform = step == 0 || step >= 4;
+				for (String prefix : List.of(select, both, count)) {
+					String text = prefix + body;
+					var query = prefix.equals(select) ? projected
+							: prefix.equals(both) ? aggregated
+									: actual.prepareTupleQuery(text);
+					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+						assertThat(QueryResults.asList(a)).as("%s step %d", text, step)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					String plan = query.explain(Explanation.Level.Telemetry).toString();
+					if (uniform) {
+						assertThat(plan).as("%s step %d", text, step)
+								.contains(prefix.equals(select) ? "predicateFiltersElidedActual=1"
+										: "timezoneSummariesActual=1")
+								.doesNotContain("calendarFusedRootsActual=", "calendarDirectComparisonsActual=");
+					} else {
+						assertThat(plan).doesNotContain("predicateFiltersElidedActual=", "timezoneSummariesActual=");
+					}
+				}
+				if (uniform) {
+					for (String condition : List.of("TZ(?o) NOT IN ('Z', '')", "TZ(?o) < '-01:00'",
+							"TZ(?o) = '+02:00' && YEAR(?o) = 2001")) {
+						String text = both + body.replace("TZ(?o) = '+02:00'", condition);
+						var query = actual.prepareTupleQuery(text);
+						try (var x = query.evaluate(); var y = generic.prepareTupleQuery(text).evaluate()) {
+							assertThat(QueryResults.asList(x)).as(text)
+									.containsExactlyInAnyOrderElementsOf(QueryResults.asList(y));
+						}
+						String plan = query.explain(Explanation.Level.Telemetry).toString();
+						if (condition.contains("YEAR")) {
+							assertThat(plan).contains("calendarFusedRootsActual=4")
+									.doesNotContain("timezoneSummariesActual=");
+						} else {
+							assertThat(plan).contains("timezoneSummariesActual=1")
+									.doesNotContain("calendarFusedRootsActual=");
+						}
+					}
+				}
+				String absent = body.replace("'+02:00'", "''");
+				for (String text : List.of(select + absent, count + absent, both + absent,
+						count + absent.replace(" = ", " != "), count + absent.replace(" = ", " <= "))) {
+					var query = actual.prepareTupleQuery(text);
+					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+						assertThat(QueryResults.asList(a)).as("%s step %d", text, step)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					String plan = query.explain(Explanation.Level.Telemetry).toString();
+					if (text.startsWith(select)) {
+						assertThat(plan.contains("predicateInputsRejectedActual=")).isEqualTo(uniform);
+					} else if (step == 2) {
+						assertThat(plan).doesNotContain("timezoneSummariesActual=");
+					} else if (!uniform && text.startsWith(both)) {
+						assertThat(plan).contains("calendarFusedRootsActual=6");
+					} else {
+						assertThat(plan).as("%s step %d", text, step)
+								.contains("timezoneSummariesActual=1")
+								.doesNotContain("calendarFusedRootsActual=");
+					}
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void timezoneMasksPreserveLexicalOrderingAndAbsence(@TempDir File directory) {
@@ -261,7 +381,7 @@ class LmdbNativePackedFilterTest {
 				con.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			for (String filter : List.of("TZ(?o) = 'Z'", "'' = TZ(?o)", "TZ(?o) != '+00:00'",
+			for (String filter : List.of("TZ(?o) = 'Z'", "'' = TZ(?o)", "TZ(?o) != '+00:00'", "TZ(?o) != 'Z'",
 					"TZ(?o) IN ('-05:00','+02:00','-00:00','Z')", "TZ(?o) NOT IN ('', 'Z')",
 					"TZ(?o) < '-03:00'", "'+02:00' <= TZ(?o)", "TZ(?o) <= ''", "TZ(?o) > '+01:00'",
 					"<" + DTF.week + ">(?o) IN (1, 53)", "60 = <" + DTF.dayOfYear + ">(?o)",
@@ -298,8 +418,14 @@ class LmdbNativePackedFilterTest {
 								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
 					}
 					String plan = query.explain(Explanation.Level.Telemetry).toString();
-					assertThat(plan).as("%s %s", strategy, filter)
-							.contains(count ? "calendarFusedRootsActual=4" : "calendarFusedValuesActual=");
+					if (count && filter.equals("TZ(?o) != '+00:00'")) {
+						// No certified packed value spells UTC as +00:00.
+						assertThat(plan).contains("timezoneSummariesActual=1")
+								.doesNotContain("calendarFusedRootsActual=");
+					} else {
+						assertThat(plan).as("%s %s", strategy, filter)
+								.contains(count ? "calendarFusedRootsActual=4" : "calendarFusedValuesActual=");
+					}
 					if (strategy.startsWith("ir")) {
 						assertThat(plan).contains("calendarDirectComparisonsActual=", "nativeExecutionPath=" + strategy)
 								.doesNotContain("nativeExecutionPath=" + strategy + "Interpreted");
