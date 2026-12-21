@@ -140,6 +140,7 @@ final class KernelScalar {
 		HOURS(22, 31),
 		MINUTES(27, 63),
 		SECONDS(33, 63),
+		TZ(49, 127),
 		QUARTER(4),
 		DAY_OF_WEEK(7),
 		DAY_OF_YEAR(366),

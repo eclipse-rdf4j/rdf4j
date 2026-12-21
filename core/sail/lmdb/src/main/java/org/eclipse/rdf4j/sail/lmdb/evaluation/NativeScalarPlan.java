@@ -426,6 +426,9 @@ final class NativeScalarPlan {
 			if (field == null) {
 				return null;
 			}
+			if (field == CalendarField.TZ && op != CompareOp.EQ && op != CompareOp.NE) {
+				return depth > 0 ? timezoneOrder(constant, op) : null;
+			}
 			Long key = fieldCut(constant, field, op);
 			return key == null ? null : LmdbNativePredicateProof.fieldProof(field, op, key, false);
 		}
@@ -602,6 +605,9 @@ final class NativeScalarPlan {
 		if (FN.MINUTES_FROM_DATETIME.stringValue().equals(uri)) {
 			return CalendarField.MINUTES;
 		}
+		if ("TZ".equals(uri)) {
+			return CalendarField.TZ;
+		}
 		if (DTF.dayOfWeek.stringValue().equals(uri)) {
 			return CalendarField.DAY_OF_WEEK;
 		}
@@ -617,7 +623,47 @@ final class NativeScalarPlan {
 		return FN.SECONDS_FROM_DATETIME.stringValue().equals(uri) ? CalendarField.SECONDS : null;
 	}
 
+	// Numeric offsets do not have string order. Bind the comparison once for all 114 possible spellings.
+	private static LmdbNativePredicateProof.InputProof timezoneOrder(ValueExpr operand, CompareOp op) {
+		String label = LmdbNativeScalarExpressionCompiler.simpleStringConstant(operand);
+		if (label == null) {
+			return null;
+		}
+		long low = 0;
+		long high = 0;
+		for (int code = 0; code <= CalendarField.TZ.maximumKey(); code++) {
+			String zone = LmdbNativeFunctionLibrary.packedTimezone(code);
+			if (zone != null && LmdbNativeExpressionOps.compareOrdering(zone.compareTo(label), op)) {
+				if (code < Long.SIZE) {
+					low |= 1L << code;
+				} else {
+					high |= 1L << (code - Long.SIZE);
+				}
+			}
+		}
+		if (low == 0) {
+			return LmdbNativePredicateProof.fieldWindow(CalendarField.TZ, Long.SIZE, high);
+		}
+		var first = LmdbNativePredicateProof.fieldWindow(CalendarField.TZ, 0, low);
+		return high == 0 ? first
+				: LmdbNativePredicateProof.combine(false, first,
+						LmdbNativePredicateProof.fieldWindow(CalendarField.TZ, Long.SIZE, high));
+	}
+
 	private static Long fieldCut(ValueExpr expression, CalendarField field, CompareOp op) {
+		if (field == CalendarField.TZ) {
+			String label = LmdbNativeScalarExpressionCompiler.simpleStringConstant(expression);
+			if (label == null) {
+				return null;
+			}
+			for (int code = 0; code <= field.maximumKey(); code++) {
+				if (label.equals(LmdbNativeFunctionLibrary.packedTimezone(code))) {
+					return (long) code;
+				}
+			}
+			// An impossible spelling cannot match a stored zone, even when it denotes the same offset.
+			return -1L;
+		}
 		Value constant = LmdbNativeScalarExpressionCompiler.constantOperand(expression);
 		if (constant == null) {
 			return null;

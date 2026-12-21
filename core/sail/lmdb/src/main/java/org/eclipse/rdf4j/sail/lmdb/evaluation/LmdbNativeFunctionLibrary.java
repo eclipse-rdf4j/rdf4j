@@ -609,24 +609,34 @@ final class LmdbNativeFunctionLibrary {
 			}
 			case TZ: {
 				int tzBits = timezoneBits(bits);
-				String tz;
-				if (tzBits == NO_TIMEZONE_BITS) {
-					tz = "";
-				} else {
-					int offsetMinutes = (tzBits - 64) * 15;
-					if (offsetMinutes == 0) {
-						tz = original != null && original.calendarHasNegativeZeroOffset() ? "-00:00" : "Z";
-					} else {
-						int minutes = Math.abs(offsetMinutes);
-						tz = (offsetMinutes < 0 ? "-" : "+") + pad2(minutes / 60) + ":" + pad2(minutes % 60);
-					}
-				}
+				String tz = tzBits == 64 && original != null && original.calendarHasNegativeZeroOffset()
+						? "-00:00"
+						: packedTimezone(tzBits);
 				return LmdbNativeValueCodec.DecodedValue.literal(tz, null,
 						CoreDatatype.XSD.STRING.getIri().stringValue(), CoreDatatype.XSD.STRING);
 			}
 			}
 			return null;
 		};
+	}
+
+	/** The lexical TZ result for a stored, validated packed value. Unused codes have no label. */
+	static String packedTimezone(int code) {
+		return ZoneLabels.LABELS[code];
+	}
+
+	private static final class ZoneLabels {
+		private static final String[] LABELS = new String[128];
+
+		static {
+			LABELS[NO_TIMEZONE_BITS] = "";
+			LABELS[64] = "Z";
+			for (int step = 1; step <= 56; step++) {
+				String offset = pad2(step / 4) + ":" + pad2(step % 4 * 15);
+				LABELS[64 + step] = "+" + offset;
+				LABELS[64 - step] = "-" + offset;
+			}
+		}
 	}
 
 	private static String pad2(int value) {

@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -40,6 +41,68 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @Isolated("Changes the Janino compiler properties")
 class LmdbNativePackedFilterTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void timezoneMasksPreserveLexicalOrderingAndAbsence(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var p = VF.createIRI("urn:when");
+		var s = VF.createIRI("urn:s");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int step = -56; step <= 56; step++) {
+					String zone = ZoneOffset.ofTotalSeconds(900 * step).getId();
+					con.add(s, p, VF.createLiteral("2020-02-29T00:30:00" + zone, CoreDatatype.XSD.DATETIMESTAMP));
+				}
+				con.add(s, p, VF.createLiteral("2020-02-29", CoreDatatype.XSD.DATE));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String filter : List.of("TZ(?o) = '-14:00'", "TZ(?o) > '+13:45'", "'-01:15' > TZ(?o)",
+					"TZ(?o) <= 'Z'", "TZ(?o) >= '+00:00'", "TZ(?o) != '-00:00'", "TZ(?o) < '-00:15'",
+					"TZ(?o) IN ('+14:00','-00:15','Z','','-14:00','+14:00')", "TZ(?o) NOT IN ('-13:45','Z','')")) {
+				String text = "SELECT ?o WHERE { ?s <urn:when> ?o FILTER (" + filter + ") }";
+				var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+				query.setForcedLmdbExecutionStrategy("irKernel");
+				try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+					assertThat(QueryResults.asList(a)).as(filter)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				assertThat(query.explain(Explanation.Level.Telemetry).toString()).as(filter)
+						.contains("calendarDirectComparisonsActual=114");
+			}
+			for (String suffix : List.of("-00:00", "+00:00", "+01:01")) {
+				var term = VF.createLiteral("2020-02-29T00:30:00" + suffix, CoreDatatype.XSD.DATETIME);
+				for (var con : List.of(actual, generic)) {
+					con.add(s, p, term);
+				}
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				String text = "SELECT ?o WHERE { ?s <urn:when> ?o FILTER(TZ(?o) = '" + suffix + "') }";
+				var query = actual.prepareTupleQuery(text);
+				try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+					assertThat(QueryResults.asList(a)).as(suffix)
+							.hasSize(1)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				assertThat(query.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("calendarFusedFiltersActual=");
+				for (var con : List.of(actual, generic)) {
+					con.remove(s, p, term);
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
@@ -87,6 +150,7 @@ class LmdbNativePackedFilterTest {
 					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:price> ?o FILTER (ROUND(?o) = 0) } GROUP BY ?s",
 					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:price> ?o FILTER (ABS(?o) <= 0.123) } GROUP BY ?s",
 					"SELECT (COUNT(*) AS ?n) (SUM(?o) AS ?v) WHERE { ?s <urn:price> ?o FILTER (?o >= 0.123) }",
+					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (TZ(?o) IN ('','Z')) } GROUP BY ?s",
 					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (<" + DTF.week
 							+ ">(?o) IN (1,53)) } GROUP BY ?s",
 					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (<" + DTF.dayOfYear
@@ -197,7 +261,10 @@ class LmdbNativePackedFilterTest {
 				con.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			for (String filter : List.of("<" + DTF.week + ">(?o) IN (1, 53)", "60 = <" + DTF.dayOfYear + ">(?o)",
+			for (String filter : List.of("TZ(?o) = 'Z'", "'' = TZ(?o)", "TZ(?o) != '+00:00'",
+					"TZ(?o) IN ('-05:00','+02:00','-00:00','Z')", "TZ(?o) NOT IN ('', 'Z')",
+					"TZ(?o) < '-03:00'", "'+02:00' <= TZ(?o)", "TZ(?o) <= ''", "TZ(?o) > '+01:00'",
+					"<" + DTF.week + ">(?o) IN (1, 53)", "60 = <" + DTF.dayOfYear + ">(?o)",
 					"<" + DTF.dayOfWeek + ">(?o) >= 5.5", "<" + DTF.quarter + ">(?o) NOT IN (2,4)",
 					"<" + DTF.dayOfYear + ">(?o) IN (1,60,65,75,365,366)", "YEAR(?o) = 2020",
 					"MONTH(?o) IN (1, 2, 3, 2)", "DAY(?o) >= 15",
@@ -239,7 +306,9 @@ class LmdbNativePackedFilterTest {
 					}
 				}
 			}
-			for (String filter : List.of("<" + DTF.dayOfWeek + ">(?o) = 2E0",
+			for (String filter : List.of("TZ(?o) IN ('Z', 1 / 0)", "TZ(?o) = 'Z'@en",
+					"TZ(<http://www.w3.org/2001/XMLSchema#date>(?o)) = '-00:00'",
+					"<" + DTF.dayOfWeek + ">(?o) = 2E0",
 					"<" + DTF.week + ">(?o) IN (1, 1 / 0)", "YEAR(?o) = 2020E0", "MONTH(?o) NOT IN (2, \"invalid\")",
 					"YEAR(?o) IN (1000,1100,1200,1300,1400,1500,1600,1700,2020)",
 					"YEAR(?o) NOT IN (2020, 2019, 2018, 2017, 2024E0)",
@@ -275,11 +344,12 @@ class LmdbNativePackedFilterTest {
 					AdjacencyEngagementTestAccess.foldHead(store);
 				}
 				for (String filter : List.of("YEAR(?o) = 2020", "!(HOURS(?o) = 12)",
-						"YEAR(?o) IN (2019,2020)", "<" + DTF.week + ">(?o) = 1",
+						"YEAR(?o) IN (2019,2020)", "TZ(?o) != 'Z'", "<" + DTF.week + ">(?o) = 1",
 						"SECONDS(?o) NOT IN (15.250,15.251)")) {
 					String text = "SELECT ?o WHERE { ?s <urn:when> ?o FILTER (" + filter + ") }";
 					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
-					boolean eligible = step > 0 && (step != 1 || filter.startsWith("YEAR") || filter.startsWith("<"));
+					boolean eligible = step > 0 && (step != 1 || filter.startsWith("YEAR") || filter.startsWith("<")
+							|| filter.startsWith("TZ"));
 					// A semantic list without a valid proof has no IR fusion opportunity.
 					if (eligible || !filter.contains(" IN ")) {
 						query.setForcedLmdbExecutionStrategy("irKernel");
