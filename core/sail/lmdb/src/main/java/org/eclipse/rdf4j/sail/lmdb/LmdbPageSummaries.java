@@ -126,6 +126,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	static final class Plane {
+		LmdbLanguageHistogram languages;
 		private final AtomicInteger refs = new AtomicInteger(1);
 		private final Charge directory;
 		private final Block[] blocks;
@@ -151,6 +152,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		void close() {
 			if (refs.decrementAndGet() == 0) {
+				if (languages != null) {
+					languages.close();
+				}
 				for (Block b : blocks) {
 					if (b != null) {
 						b.charge.close();

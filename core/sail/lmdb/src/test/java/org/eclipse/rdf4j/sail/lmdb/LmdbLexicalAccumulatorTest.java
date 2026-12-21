@@ -33,6 +33,47 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbLexicalAccumulatorTest {
 	@Test
+	void languageHistogramRequiresEveryWeightAndRefundsBothOwners() {
+		var account = new LmdbAdjacencyMemoryAccount(8192);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null);
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, first)) {
+			byte[] tag = { 'e', 'n' };
+			first.plane(1).add(tag, 2, 1L << 33);
+			last.plane(1).add(tag, 2, 9);
+			tag[0] = 'E';
+			last.plane(1).add(tag, 2, 1);
+			last.plane(1).add(tag, 0, 2);
+			long total = (1L << 33) + 12;
+			assertNull(last.combine(1, total + 1));
+			try (var complete = last.combine(1, total)) {
+				assertNotNull(complete);
+				assertEquals((1L << 33) + 9, complete.count("en"));
+				assertEquals(1, complete.count("En"));
+				assertEquals(2, complete.count(""));
+				assertEquals(0, complete.count("EN"));
+			}
+			first.plane(1).add(new byte[64], 64, 1);
+			assertNull(last.combine(1, total));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void languageHistogramRefusalInvalidatesEvenPreviouslySeenTags() {
+		var account = new LmdbAdjacencyMemoryAccount(1024);
+		try (var worker = new LmdbLanguageHistogram.Worker(account, 4, null)) {
+			var tags = worker.plane(1);
+			tags.add(new byte[] { 'a' }, 1, 10);
+			tags.add(new byte[] { 'b' }, 1, 20);
+			assertEquals(10, tags.count("a"));
+			tags.add(new byte[] { 'c' }, 1, 30);
+			assertEquals(-1, tags.count("a"));
+			assertEquals(-1, tags.count("d"));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void optionalFactsDeclineWithoutLosingWeightedLengths() {
 		var account = new LmdbAdjacencyMemoryAccount(4096);
 		try (var summaries = LmdbPageSummaries.create(1, account)) {

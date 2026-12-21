@@ -71,9 +71,9 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 		return bounds.length >= 12 && bounds[6] < 0 && (bounds[word] & bit) == 0;
 	}
 
-	record Language(int code) implements Test {
+	record Language(int code, String tag) implements Test {
 		long weight(long[] bounds) {
-			if (bounds == null || bounds.length < 12 || bounds[6] >= 0) {
+			if (code < 0 || bounds == null || bounds.length < 12 || bounds[6] >= 0) {
 				return -1;
 			}
 			for (int i = 0; i < 4; i++) {
@@ -268,12 +268,15 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 				return null;
 			}
 			if (cmp.getOperator() == CompareOp.EQ && operand instanceof Lang lang && input(lang.getArg(), slots, slot)
-					&& literal.getCoreDatatype() == CoreDatatype.XSD.STRING && literal.getLabel().length() == 2) {
+					&& literal.getCoreDatatype() == CoreDatatype.XSD.STRING) {
+				String tag = literal.getLabel();
+				if (tag.length() != 2) {
+					return new LmdbNativePagePredicate(true, new Language(-1, tag));
+				}
 				int a = literal.getLabel().charAt(0) - 'a';
 				int b = literal.getLabel().charAt(1) - 'a';
-				if (a >= 0 && a < 26 && b >= 0 && b < 26) {
-					return new LmdbNativePagePredicate(true, new Language(a * 26 + b));
-				}
+				int code = a >= 0 && a < 26 && b >= 0 && b < 26 ? a * 26 + b : -1;
+				return new LmdbNativePagePredicate(true, new Language(code, tag));
 			}
 			if (literal.getCoreDatatype() == CoreDatatype.XSD.STRING && input(operand, slots, slot)) {
 				return string(cmp.getOperator(), left, literal.getLabel());

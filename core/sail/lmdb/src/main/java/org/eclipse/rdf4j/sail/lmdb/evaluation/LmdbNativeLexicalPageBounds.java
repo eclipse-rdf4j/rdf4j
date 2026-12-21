@@ -161,6 +161,19 @@ final class LmdbNativeLexicalPageBounds {
 			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, bySubject)) {
+				if (!bySubject && view != null && predicate.test() instanceof LmdbNativePagePredicate.Language tag) {
+					long hits = view.languageCount(tag.tag());
+					if (hits >= 0 && view.quadCount() >= hits) {
+						row.cancellation.check();
+						input.filter.recordPageOutcome(true, hits);
+						input.filter.recordPageOutcome(false, view.quadCount() - hits);
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLanguageCountsActual", 1);
+						return BigInteger.valueOf(hits);
+					}
+					if (tag.code() < 0) {
+						return null;
+					}
+				}
 				if (!LmdbNativeDistinctRootCount.eligible(view) || !worthReducing(view, predicate)) {
 					return null;
 				}

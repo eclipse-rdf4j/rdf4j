@@ -1048,6 +1048,14 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public long languageCount(String tag) {
+		ensureOpen();
+		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
+				? base.languageCount(basePredicateOrdinal, plane, tag)
+				: -1;
+	}
+
+	@Override
 	public long lexicalLengthSum(long page) {
 		page = physicalPage(page, 1);
 		return page >= -1 && !LmdbAdjacencyPlane.isOutgoing(plane)

@@ -76,6 +76,12 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		reset();
 	}
 
+	private LmdbLanguageHistogram languages;
+
+	void collectLanguages(LmdbLanguageHistogram languages) {
+		this.languages = languages;
+	}
+
 	void collectRuns(LmdbLexicalRuns.Builder builder) {
 		runs = builder;
 	}
@@ -182,6 +188,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			}
 		} else {
 			languageMin = languageMax = 0;
+		}
+		if (languages != null && weight > 0) {
+			int length = language ? (tagSize == 0 || directional ? -1 : tagSize) : 0;
+			languages.add(tag, length, weight);
 		}
 		if (language && tagSize == 2 && weight > 0) {
 			int a = tag[0] - 'a';

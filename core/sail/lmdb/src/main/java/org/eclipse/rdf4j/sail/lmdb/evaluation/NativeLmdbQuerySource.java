@@ -1677,6 +1677,12 @@ public interface NativeLmdbQuerySource {
 			return distinct ? keyCount() : quadCount();
 		}
 
+		/** Exact visible quad count for a case-sensitive LANG result, or -1 without complete coverage. */
+		@InternalUseOnly
+		default long languageCount(String tag) {
+			return -1;
+		}
+
 		/** Exact sum of code point lengths weighted by quads. Page -1 addresses the entire incoming domain. */
 		@InternalUseOnly
 		default long lexicalLengthSum(long page) {

@@ -257,7 +257,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				var domain = index.keyDomain(predicate, plane);
 				long end = Math.min(page + CHUNK, domain.pageCount());
 				if (page < end) {
-					Chunk chunk = new Chunk(domain.pageCursor(page, end), this, offset);
+					Chunk chunk = new Chunk(domain.pageCursor(page, end), this, offset, predicate * 4 + plane);
 					offset += (int) (end - page) * WORDS;
 					page = end;
 					return chunk;
@@ -269,7 +269,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 	}
 
-	private record Chunk(ImmutablePagedQuadCsfIndex.PageCursor cursor, Fragment fragment, int offset) {
+	private record Chunk(ImmutablePagedQuadCsfIndex.PageCursor cursor, Fragment fragment, int offset, int slot) {
 	}
 
 	// ID_KEY is followed by an order-preserving unsigned Varint. Merge by the raw encoded ID,
@@ -282,7 +282,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long page;
 		long key;
 
-		Head(Fragment fragment, ImmutablePagedQuadCsfIndex.KeyDomain domain, int offset) {
+		final int slot;
+
+		Head(Fragment fragment, ImmutablePagedQuadCsfIndex.KeyDomain domain, int offset, int slot) {
+			this.slot = slot;
 			this.fragment = fragment;
 			this.domain = domain;
 			this.offset = offset;
@@ -332,7 +335,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				for (int p = 0; p < f.index.predicateCount() && !stop; p++) {
 					var domain = f.index.keyDomain(p, f.plane);
 					if (domain.pageCount() != 0) {
-						new Head(f, domain, offset).advance();
+						new Head(f, domain, offset, p * 4 + f.plane).advance();
 						offset += Math.toIntExact(domain.pageCount() * WORDS);
 					}
 				}
@@ -346,7 +349,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			if (head == null) {
 				return null;
 			}
-			Chunk chunk = new Chunk(head.domain.pageCursor(head.page, head.page + 1), head.fragment, head.offset);
+			Chunk chunk = new Chunk(head.domain.pageCursor(head.page, head.page + 1), head.fragment, head.offset,
+					head.slot);
 			head.page++;
 			head.offset += WORDS;
 			head.advance();
@@ -394,7 +398,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			accumulator.collectRuns(runs);
 		}
 
-		void open(Chunk input) {
+		void open(Chunk input, LmdbLanguageHistogram.Worker languages) {
 			chunk = input;
 			if (!input.cursor.advance()) {
 				throw new IllegalStateException("Missing lexical page");
@@ -402,6 +406,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			row = 0;
 			key = input.cursor.rootAt(0);
 			iri = input.cursor.kindQuads(true, ValueIds.TERM_KIND_IRI) != 0;
+			accumulator.collectLanguages(!iri && input.fragment.runs != null ? languages.plane(input.slot) : null);
 			accumulator.reset();
 			beforeDictionary = accumulator.dictionaryReads();
 			beforeInline = accumulator.inlineReads();
@@ -501,12 +506,12 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			heap[index] = lane;
 		}
 
-		boolean reducePages(LmdbLexicalAccumulator owner) throws IOException {
+		boolean reducePages(LmdbLexicalAccumulator owner, LmdbLanguageHistogram.Worker languages) throws IOException {
 			for (int i = 0; i < size; i++) {
 				if (lanes[i] == null) {
 					lanes[i] = new Lane(owner);
 				}
-				lanes[i].open(chunks[i]);
+				lanes[i].open(chunks[i], languages);
 				heap[i] = lanes[i];
 			}
 			int count = size;
@@ -581,6 +586,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		return null;
 	}
 
+	private LmdbLanguageHistogram.Worker languageWorkers;
+
+	private synchronized LmdbLanguageHistogram.Worker newLanguageWorker() {
+		languageWorkers = new LmdbLanguageHistogram.Worker(account, winners.length, languageWorkers);
+		return languageWorkers;
+	}
+
 	private void run() {
 		long cpu = cpuTime();
 		try (LmdbLexicalAccumulator acc = snapshot.openWorker(() -> stop);
@@ -592,12 +604,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 				return;
 			}
+			var languages = newLanguageWorker();
 			acc.collectRuns(runs);
 			Chunk chunk;
 			while ((chunk = claim(window)) != null) {
 				long begin = System.nanoTime();
 				if (window.size > 1) {
-					boolean available = window.reducePages(acc);
+					boolean available = window.reducePages(acc, languages);
 					synchronized (this) {
 						active--;
 						lastWork = System.nanoTime();
@@ -622,6 +635,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					long iris = cursor.kindQuads(true, ValueIds.TERM_KIND_IRI);
 					boolean resources = iris + cursor.kindQuads(true, ValueIds.TERM_KIND_BNODE) == cursor.quads();
 					boolean iri = iris > 0 || resources;
+					acc.collectLanguages(!iri && fragment.runs != null ? languages.plane(chunk.slot) : null);
 					physicalRoots += cursor.roots();
 					int result;
 					acc.beginWindow();
@@ -672,6 +686,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 			}
 			if (reduce) {
+				acc.collectLanguages(null);
 				acc.collectRuns(null);
 				reduce(acc);
 			}
@@ -972,6 +987,18 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 				int at = slot - 1;
 				var domain = table.plane(slot);
+				if (languageWorkers != null && !LmdbAdjacencyPlane.isOutgoing(plane) && complete
+						&& domain != null && domain.literals == expected && expected > 0) {
+					domain.languages = languageWorkers.combine(slot, base.csfBase().quadCount(p, plane));
+					if (domain.languages != null && domain.languages.coveredByPageTags()) {
+						domain.languages.close();
+						domain.languages = null;
+					}
+					if (domain.languages != null) {
+						domain.bytes += domain.languages.bytes();
+						table.bytes += domain.languages.bytes();
+					}
+				}
 				if (!LmdbAdjacencyPlane.isOutgoing(plane) && complete && domain != null
 						&& domain.literals == expected && winners[at] != 0 && winners[at + 1] != 0) {
 					domain.min = winners[at];
@@ -1084,6 +1111,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				heads = null;
 				sparseHeads = null;
 				headCharge.close();
+			}
+			if (languageWorkers != null) {
+				languageWorkers.close();
+				languageWorkers = null;
 			}
 			overhead.close();
 		}

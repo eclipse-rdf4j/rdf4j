@@ -24,15 +24,80 @@ import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValueRunAggregateTest {
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void predicateLanguageCountsUseCompleteWeightedTags(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repository.getConnection();
+				var oracle = generic.getConnection();
+				var pinned = repository.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:labels");
+			var s = vf.createIRI("urn:s");
+			String[] tags = { "en", "fr", "de", "nl", "es", "en-gb", "zh-hans", "" };
+			for (var con : new SailRepositoryConnection[] { actual, oracle }) {
+				con.begin();
+				for (int i = 0; i < 4096; i++) {
+					String tag = tags[i % tags.length];
+					var label = tag.isEmpty() ? vf.createLiteral("text" + i) : vf.createLiteral("text" + i, tag);
+					con.add(s, p, label);
+					if (i % 8 == 5) {
+						con.add(s, p, label, p);
+					}
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String template = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:labels> ?o FILTER (LANG(?o) = '%s') }";
+			for (var tag : new String[] { "en-gb", "zh-hans", "en", "es", "EN", "", "absent" }) {
+				String query = template.formatted(tag);
+				assertThat(languageCount(actual, query)).as(tag).isEqualTo(languageCount(oracle, query));
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(tag)
+						.contains("predicateLanguageCountsActual=1")
+						.doesNotContain("lexicalCountPagesActual=", "dictionaryBatchRootsActual=");
+			}
+			String query = template.formatted("en-gb");
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			assertThat(languageCount(pinned, query)).isEqualTo(1024);
+			actual.remove(s, p, vf.createLiteral("text5", "en-gb"), p);
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(languageCount(actual, query)).isEqualTo(1023);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			assertThat(languageCount(actual, query)).isEqualTo(1023);
+			assertThat(languageCount(pinned, query)).isEqualTo(1024);
+			pinned.rollback();
+		} finally {
+			repository.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	private static long languageCount(SailRepositoryConnection connection, String query) {
+		try (var rows = connection.prepareTupleQuery(query).evaluate()) {
+			long n = Long.parseLong(rows.next().getValue("n").stringValue());
+			assertThat(rows.hasNext()).isFalse();
+			return n;
+		}
+	}
+
 	@Test
 	void mixedPageSummaryAvoidsResidualScans(@TempDir File dir) {
 		String workers = "rdf4j.lmdb.adjacency.lexicalWorkers";
