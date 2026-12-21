@@ -14,8 +14,10 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.List;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -35,9 +37,25 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValueRunAggregateTest {
-	@Test
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
-	void predicateLanguageCountsUseCompleteWeightedTags(@TempDir File dir) {
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	void predicateLanguageCountsUseCompleteWeightedTags(boolean generated, @TempDir File dir) {
+		String key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY;
+		String previous = System.setProperty(key, Boolean.toString(generated));
+		String interpreter = System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY,
+				Boolean.toString(!generated));
+		try {
+			checkLanguageCounts(dir);
+		} finally {
+			restore(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, interpreter);
+			restore(key, previous);
+		}
+	}
+
+	private static void checkLanguageCounts(File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -92,6 +110,24 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(languageCount(actual, mixed)).isEqualTo(languageCount(oracle, mixed));
 			assertThat(actual.prepareTupleQuery(mixed).explain(Explanation.Level.Telemetry).toString())
 					.doesNotContain("predicateLanguageCountsActual=");
+			String grouped = "SELECT ?lang (COUNT(*) AS ?n) WHERE { ?s <urn:labels> ?o } GROUP BY (LANG(?o) AS ?lang)";
+			for (var group : new String[] { grouped,
+					grouped.replace("AS ?n)", "AS ?n) (COUNT(?s) AS ?subjects)"),
+					"SELECT ?lang (COUNT(?o) AS ?n) WHERE { ?s <urn:labels> ?o BIND(LANG(?o) AS ?lang) } GROUP BY ?lang" }) {
+				assertThat(languageGroups(actual, group)).hasSize(8)
+						.containsExactlyInAnyOrderElementsOf(languageGroups(oracle, group));
+				assertThat(actual.prepareTupleQuery(group).explain(Explanation.Level.Telemetry).toString())
+						.as(group)
+						.contains("predicateLanguageGroupsActual=8", "nativeExecutionPath=adjacencyLanguageGroups")
+						.doesNotContain("dictionaryBatchRootsActual=", "nativeIrRootsVisitedActual=");
+			}
+			String ranked = grouped + " ORDER BY DESC(?n) ?lang LIMIT 3";
+			assertThat(languageGroups(actual, ranked)).containsExactlyElementsOf(languageGroups(oracle, ranked));
+			String distinct = grouped.replace("COUNT(*)", "COUNT(DISTINCT ?o)");
+			assertThat(languageGroups(actual, distinct))
+					.containsExactlyInAnyOrderElementsOf(languageGroups(oracle, distinct));
+			assertThat(actual.prepareTupleQuery(distinct).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("predicateLanguageGroupsActual=");
 			String query = template.formatted("en-gb");
 			pinned.begin(IsolationLevels.SNAPSHOT);
 			assertThat(languageCount(pinned, query)).isEqualTo(1024);
@@ -101,10 +137,21 @@ class LmdbNativeValueRunAggregateTest {
 			AdjacencyEngagementTestAccess.foldHead(store);
 			assertThat(languageCount(actual, query)).isEqualTo(1023);
 			assertThat(languageCount(pinned, query)).isEqualTo(1024);
+			assertThat(languageGroups(pinned, grouped))
+					.containsExactlyInAnyOrderElementsOf(languageGroups(oracle, grouped));
+			oracle.remove(s, p, vf.createLiteral("text5", "en-gb"), p);
+			assertThat(languageGroups(actual, grouped))
+					.containsExactlyInAnyOrderElementsOf(languageGroups(oracle, grouped));
 			pinned.rollback();
 		} finally {
 			repository.shutDown();
 			generic.shutDown();
+		}
+	}
+
+	private static List<BindingSet> languageGroups(SailRepositoryConnection connection, String query) {
+		try (var rows = connection.prepareTupleQuery(query).evaluate()) {
+			return rows.stream().toList();
 		}
 	}
 

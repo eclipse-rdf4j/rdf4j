@@ -1633,11 +1633,16 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		}
 		lexicalExtrema = null;
 		if (replaySafe && !opaque && forcedExecutionStrategy == null && !LmdbNativeStrategyPreview.active()
-				&& groupSlots.length == 0 && havingCondition == null) {
-			var kinds = LmdbNativeObjectKindSummary.reduce(arg, aggregates, row);
-			var summary = kinds != null ? kinds : LmdbNativeIntegerSummary.reduce(arg, aggregates, row);
+				&& groupSlots.length <= 1 && havingCondition == null) {
+			boolean grouped = groupSlots.length == 1;
+			var kinds = grouped ? null : LmdbNativeObjectKindSummary.reduce(arg, aggregates, row);
+			var summary = grouped
+					? LmdbNativeLexicalPageBounds.languageGroups(arg, groupSlots[0], slotNames[groupSlots[0]],
+							aggregates, row)
+					: kinds != null ? kinds : LmdbNativeIntegerSummary.reduce(arg, aggregates, row);
 			if (summary != null) {
-				String tag = kinds != null ? "adjacencyObjectKindSummary" : "adjacencyIntegerSummary";
+				String tag = grouped ? "adjacencyLanguageGroups"
+						: kinds != null ? "adjacencyObjectKindSummary" : "adjacencyIntegerSummary";
 				arbiter.offer(tag, () -> estimatedProposal(() -> {
 					if (row.runtimePlan != null) {
 						row.runtimePlan.activate(tag, new SlotPlan[0]);
@@ -1647,10 +1652,11 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				}, tag, LmdbNativeWork.ZERO));
 				return;
 			}
-			var total = arg instanceof FilterPlan filter ? LmdbNativeLexicalPageBounds.count(filter, aggregates, row)
-					: arg instanceof ExtensionPlan extension
-							? LmdbNativeLexicalPageBounds.lengthSum(extension, aggregates, row)
-							: null;
+			var total = grouped ? null
+					: arg instanceof FilterPlan filter ? LmdbNativeLexicalPageBounds.count(filter, aggregates, row)
+							: arg instanceof ExtensionPlan extension
+									? LmdbNativeLexicalPageBounds.lengthSum(extension, aggregates, row)
+									: null;
 			if (total != null) {
 				String tag = arg instanceof FilterPlan ? LmdbNativeStructuralCount.SERIAL : "adjacencyLexicalLength";
 				arbiter.offer(tag, () -> estimatedProposal(() -> structuralResult(total, row, metrics, tag), tag,

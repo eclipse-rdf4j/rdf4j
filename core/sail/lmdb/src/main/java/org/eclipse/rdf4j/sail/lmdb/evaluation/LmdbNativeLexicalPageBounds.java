@@ -13,7 +13,14 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.List;
 
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.Lang;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
@@ -125,6 +132,64 @@ final class LmdbNativeLexicalPageBounds {
 				}
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLengthPagesActual", view.pageCount());
 				return BigInteger.valueOf(total);
+			}
+		}
+	}
+
+	static List<BindingSet> languageGroups(SlotPlan input, int group, String name, AggregateSpec[] aggregates,
+			RowState row) throws IOException {
+		if (!(input instanceof ExtensionPlan extension) || extension.copies.length != 1
+				|| extension.copies[0].targetSlot != group || !(extension.arg instanceof PatternPlan pattern)
+				|| !LmdbNativeValueRunExtrema.unrestricted(pattern) || group == pattern.o.slot
+				|| group == pattern.s.slot
+				|| aggregates.length == 0 || !LmdbAdjacencyAggregatePlan.enabled()
+				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		var binding = new LmdbNativeKernelBindings.BindHook(extension.copies[0], new int[] { pattern.o.slot });
+		var plan = binding.scalarPlan();
+		if (!binding.registerInput || plan == null || plan.dependencyMask() != (1L << pattern.o.slot)
+				|| !(plan.expression() instanceof Lang lang) || !(lang.getArg() instanceof Var var)
+				|| var.hasValue() || plan.frozenSlotResolver().slot(var.getName()) != pattern.o.slot) {
+			return null;
+		}
+		for (var count : aggregates) {
+			if (count.kind != AggKind.COUNT || count.distinct
+					|| count.resultDemand != NativeAggregateResultDemand.FULL_VALUE
+					|| !count.isWildcardCount() && (count.slot < 0 || count.slot != pattern.o.slot
+							&& count.slot != pattern.s.slot && count.slot != group)) {
+				return null;
+			}
+		}
+		// Bound materialized output independently of the number of dictionary records.
+		int limit = 1024;
+		// Reserve one extra entry to detect a larger provider and decline without partial output.
+		long bytes = 65536L + (limit + 1L) * (768L + 128L * aggregates.length);
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
+			if (memory == null) {
+				return null;
+			}
+			row.cancellation.check();
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var view = probe.adjacency(pattern.p.constant, false)) {
+				var results = new ArrayList<BindingSet>();
+				if (view == null || !view.visitLanguageCounts((tag, weight) -> {
+					row.cancellation.check();
+					if (results.size() <= limit) {
+						var result = new QueryBindingSet(1 + aggregates.length);
+						result.addBinding(name, SimpleValueFactory.getInstance().createLiteral(tag));
+						var value = AggContext.integerLiteral(weight);
+						for (var count : aggregates) {
+							result.addBinding(count.name, value);
+						}
+						results.add(result);
+					}
+				}) || results.size() > limit) {
+					return null;
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLanguageGroupsActual",
+						results.size());
+				return results;
 			}
 		}
 	}
