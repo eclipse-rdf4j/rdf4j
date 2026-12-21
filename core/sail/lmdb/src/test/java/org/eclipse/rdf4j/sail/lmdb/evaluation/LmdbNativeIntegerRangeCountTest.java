@@ -30,16 +30,16 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbNativeIntegerRangeCountTest {
 	@Test
 	void pushedRangeUsesPhysicalQuadRanks(@TempDir File dir) {
-		check(dir);
+		check(dir, true);
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.native.rangePushdown", value = "false")
 	void residualRangeUsesPhysicalQuadRanks(@TempDir File dir) {
-		check(dir);
+		check(dir, false);
 	}
 
-	private void check(File dir) {
+	private void check(File dir, boolean pushed) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -70,8 +70,19 @@ class LmdbNativeIntegerRangeCountTest {
 			check(con, query.replace("2147882675", "-12"), 6144, true);
 			check(con, query.replace("COUNT(?s)", "COUNT(DISTINCT ?s)"), 2048, false);
 			check(con, query.replace("{ ?s", "{ GRAPH <urn:g> { ?s") + " }", 1024, false);
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			con.add(g, p, vf.createLiteral(BigInteger.valueOf(2147882675L)));
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
 			check(con, query, 3073, false);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isZero();
+			// A fold restores physical ranks. Residual filters also need the integer proof from a full build.
+			check(con, query, 3073, pushed);
+			if (!pushed) {
+				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+				check(con, query, 3073, true);
+			}
 		} finally {
 			repo.shutDown();
 		}
