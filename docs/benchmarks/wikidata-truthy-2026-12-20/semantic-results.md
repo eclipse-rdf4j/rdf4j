@@ -278,3 +278,53 @@ Insertion order does not establish physical match order. The control ASK
 for "com" evaluated only about 4K roots. These are warm, fully covered
 synthetic queries. First-use cost, sparse coverage, disk pressure and the
 full Truthy HTTP workload remain separate questions.
+
+### Compound lexical filters on synthetic data
+
+Compare `0937438eef` with `de85d044b3` (measured before final whitespace formatting).
+Recompile the changed LMDB sources from the control
+revision and prepend them to the same test classpath for the control.
+Use the preceding JVM settings and ABBA protocol with one subject per
+label. For i from 0 through 131071, construct an English literal by
+concatenating "com" if i is divisible by 256 or "other" otherwise,
+then "cat" if i is divisible by 384, then the decimal digits of i.
+Seed the two membership sets with serial structural counts for CONTAINS
+on each needle. The counts are 512 and 342.
+
+Run both SELECT ?s and SELECT (COUNT(*) AS ?count) with automatic dispatch
+over the following body, testing both `||` and `&&`.
+
+```sparql
+WHERE {
+  ?s <urn:label> ?o .
+  FILTER(CONTAINS(?o, "com") || REGEX(?o, "cat"))
+}
+```
+
+All 384 calls including warmups returned the expected cardinality or count,
+683 for OR and 171 for AND. Prepared query creation and result consumption
+are included. The table gives medians after six warmups per shape per JVM.
+
+| Query | AB, control → candidate (ms) | BA, control → candidate (ms) |
+| --- | ---: | ---: |
+| SELECT AND | 24.188 → 1.957 | 23.880 → 1.875 |
+| SELECT OR | 25.158 → 2.272 | 24.830 → 2.177 |
+| COUNT AND | 11.603 → 3.013 | 8.756 → 3.135 |
+| COUNT OR | 20.899 → 2.847 | 16.116 → 2.831 |
+
+| Across 72 measured calls per JVM | AB, control → candidate | BA, control → candidate |
+| --- | ---: | ---: |
+| Total ms | 1469.145 → 195.284 | 1332.783 → 192.405 |
+| Arithmetic mean ms | 20.405 → 2.712 | 18.511 → 2.672 |
+| Geometric mean ms | 19.362 → 2.573 | 17.147 → 2.526 |
+| Median ms | 23.534 → 2.577 | 20.210 → 2.467 |
+| P95 ms, nearest rank | 26.403 → 3.723 | 25.592 → 3.692 |
+
+Separate telemetry showed batch SELECT on both sides. The candidate used
+128 page masks with zero ordinary term-domain evaluations. COUNT switched
+from parallel IR aggregation to parallel structural counting, so those
+times include the strategy change. Parallel workers can touch the same
+page at a partition boundary. All four stores charged 29,100 bytes to
+lexical search and refunded all charges. The comparison covers repeated
+queries after both features were learned. It leaves first-use costs and
+performance on the full Truthy store open.
