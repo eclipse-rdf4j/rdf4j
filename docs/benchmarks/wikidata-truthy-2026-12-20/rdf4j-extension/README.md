@@ -172,3 +172,38 @@ the same start, with 6,706,960 of 6,706,960 eligible pages installed
 and zero refusals. This revision predates the literal row counter.
 Run the original suite after lexical completion, then the extension
 against the same process.
+
+## Independent check of the first search
+
+On 22 December 2026 I scanned the explicit POSC label partition on a
+disposable clone of the same dataset with adjacency disabled. This gives
+a target of **8,740 result rows** for query 01 and a count of **8,740**
+for query 08. The scan did not run the HTTP queries or validate the
+projected bindings.
+
+To reproduce the counts, use the same store and JDK as above. Select
+`rdfs:label` in predicate-object-subject-context order and group consecutive
+equal object IDs across page boundaries. Count each group once in the ID
+column and add its size to the statement column. Decode the label once per
+group, apply Java `String.toLowerCase(Locale.ROOT)` to the whole label,
+and check contiguous substrings. The last row uses the original spelling.
+
+| Condition | Object IDs | Statements |
+| --- | ---: | ---: |
+| All labels | 695,154,989 | 741,215,281 |
+| `hel` | 6,297,654 | 6,568,118 |
+| `elm` | 1,411,717 | 1,521,498 |
+| `lme` | 807,187 | 875,676 |
+| `met` | 10,293,238 | 10,534,799 |
+| All four trigrams anywhere | 8,601 | 8,887 |
+| `helme` | 27,242 | 29,154 |
+| `elmet` | 11,785 | 12,192 |
+| `helmet` | 8,457 | 8,740 |
+| Case-sensitive `com` | 8,892,719 | 8,987,729 |
+
+Every individual trigram exceeds the timed revision's 4,096-ID posting
+capacity. Even the final match set exceeds its single candidate buffer.
+Intersecting all four lists would still leave 144 nonmatching IDs, so a
+search must verify the full expression before returning or counting rows.
+These counts explain why the bounded access path was unavailable. They
+do not apportion the timeout among scanning, dictionary reads and output.
