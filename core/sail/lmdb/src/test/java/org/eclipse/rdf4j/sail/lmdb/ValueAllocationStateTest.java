@@ -421,15 +421,20 @@ class ValueAllocationStateTest {
 		}
 	}
 
-	@Test
-	void failedNativeCommitRestoresFamilyCounters(@TempDir File directory) throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void failedNativeCommitRestoresFamilyCounters(boolean throwsOnCommit, @TempDir File directory) throws Exception {
 		var fail = new AtomicBoolean();
 		var factory = SimpleValueFactory.getInstance();
-		var writer = new ValueStore(new File(directory, "values"), new LmdbStoreConfig()) {
+		var config = new LmdbStoreConfig().setValueEvictionInterval(0).setValueHashCacheEnabled(true);
+		var writer = new ValueStore(new File(directory, "values"), config) {
 			@Override
 			int commitWriteTransaction(long transaction) {
 				if (fail.compareAndSet(true, false)) {
 					mdb_txn_abort(transaction);
+					if (throwsOnCommit) {
+						throw new IllegalStateException("Simulated commit failure");
+					}
 					return MDB_BAD_TXN;
 				}
 				return super.commitWriteTransaction(transaction);
@@ -439,11 +444,15 @@ class ValueAllocationStateTest {
 			writer.startTransaction(true);
 			long aborted = writer.storeValue(factory.createBNode("aborted"));
 			fail.set(true);
-			assertThatThrownBy(writer::commit).isInstanceOf(IOException.class);
+			assertThatThrownBy(writer::commit)
+					.isInstanceOf(throwsOnCommit ? IllegalStateException.class : IOException.class);
+			assertThat(writer.getStoredHash(aborted)).isZero();
 			writer.startTransaction(true);
-			long replacement = writer.storeValue(factory.createBNode("replacement"));
+			var replacementValue = factory.createBNode("replacement");
+			long replacement = writer.storeValue(replacementValue);
 			writer.commit();
 			assertThat(replacement).isEqualTo(aborted);
+			assertThat(writer.getLazyValue(replacement).hashCode()).isEqualTo(replacementValue.hashCode());
 			assertThat(writer.getId(factory.createBNode("aborted"))).isEqualTo(LmdbValue.UNKNOWN_ID);
 		} finally {
 			writer.close();

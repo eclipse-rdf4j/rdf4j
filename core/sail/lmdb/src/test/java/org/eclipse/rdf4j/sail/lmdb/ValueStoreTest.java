@@ -170,7 +170,7 @@ public class ValueStoreTest {
 	}
 
 	private LmdbStoreConfig hashCacheEnabledConfig() {
-		return new LmdbStoreConfig().setValueHashCacheEnabled(true);
+		return new LmdbStoreConfig().setValueEvictionInterval(0).setValueHashCacheEnabled(true);
 	}
 
 	@Test
@@ -2851,7 +2851,8 @@ public class ValueStoreTest {
 	@Test
 	public void testLateValueCompletionDoesNotRestoreRetiredCacheAssociation() throws Exception {
 		valueStore.close();
-		valueStore = createValueStore(hashCacheEnabledConfig().setAsyncValueCleanup(false));
+		valueStore = createValueStore(new LmdbStoreConfig().setValueHashCacheEnabled(true).setAsyncValueCleanup(false));
+		assertFalse(valueStore.valueHashCacheEnabled);
 		long id = storeBNodes("late-completion-original")[0];
 		LmdbValue original = valueStore.getLazyValue(id);
 		RevisionCollection collected = trackRevisionCollection(original);
@@ -2919,10 +2920,10 @@ public class ValueStoreTest {
 		assertNotEquals("The real values must have distinct hash codes", originalHash, replacementHash);
 		assertNotEquals(0, originalHash);
 		assertNotEquals(0, replacementHash);
-		long id = storeBNodes("hash-association-original")[0];
-		LmdbValue ready = valueStore.getLazyValue(id);
-		RevisionCollection collected = trackRevisionCollection(ready);
-		ready.init();
+		// With GC off a rolled-back allocation can still be reassigned to another value.
+		valueStore.startTransaction(true);
+		LmdbBNode ready = valueStore.createBNode("hash-association-original");
+		long id = valueStore.storeValue(ready);
 		assertEquals(originalHash, ready.hashCode());
 		if ("storeHash".equals(hashOperation)) {
 			valueStore.clearStoredHash(id);
@@ -2935,11 +2936,9 @@ public class ValueStoreTest {
 				hashThread.set(Thread.currentThread());
 				return ready.hashCode();
 			});
-			assertTrue("Hash access must capture the current, real dictionary revision before reclamation",
+			assertTrue("Hash access must capture the current, real dictionary revision before rollback",
 					revisionCaptured.await(5, TimeUnit.SECONDS));
-			retireValues(Set.of(id));
-			awaitReclamationEligibility(collected);
-			evictRetiredValues();
+			valueStore.rollback();
 			assertEquals("The replacement must physically reuse the original compound ID", id,
 					storeBNodes("hash-association-replacement")[0]);
 			releaseHashAccess.countDown();
@@ -5200,13 +5199,18 @@ public class ValueStoreTest {
 		valueStore.startTransaction(true);
 		firstId = valueStore.storeValue(first);
 		valueStore.commit();
-		valueStore.getLazyValue(firstId).hashCode();
+		assertEquals(firstHash, valueStore.getLazyValue(firstId).hashCode());
+		assertEquals(firstHash, valueStore.getStoredHash(firstId));
 
+		var gcConfig = new LmdbStoreConfig().setValueHashCacheEnabled(true);
+		reopenValueStore(gcConfig);
+		assertFalse(valueStore.valueHashCacheEnabled);
+		assertEquals(0, valueStore.getStoredHash(firstId));
 		valueStore.startTransaction(true);
 		valueStore.gcIds(Collections.singleton(firstId), new HashSet<>());
 		valueStore.commit();
 
-		reopenValueStore(hashCacheEnabledConfig());
+		reopenValueStore(gcConfig);
 		reclaimUnusedAfterExplicitMaintenance();
 
 		LmdbBNode second = valueStore.createBNode("hash-second");
@@ -5235,7 +5239,8 @@ public class ValueStoreTest {
 	@Test
 	public void testStaleBNodeHashCodeIgnoresReusedIdAfterClear() throws Exception {
 		valueStore.close();
-		valueStore = createValueStore(hashCacheEnabledConfig().setAsyncValueCleanup(false));
+		valueStore = createValueStore(new LmdbStoreConfig().setValueHashCacheEnabled(true).setAsyncValueCleanup(false));
+		assertFalse(valueStore.valueHashCacheEnabled);
 
 		LmdbBNode first = valueStore.createBNode("hash-first");
 		int firstHash = first.hashCode();

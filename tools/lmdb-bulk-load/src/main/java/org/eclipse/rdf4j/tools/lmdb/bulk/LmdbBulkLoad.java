@@ -372,7 +372,7 @@ public final class LmdbBulkLoad {
 				  --progress plain|json|none        Progress on stderr (default: plain)
 				  --temporary-directory PATH       Parent for loader spill files
 				  --inline-literals true|false     Enable LMDB inline literal IDs
-				  --value-hash-cache true|false    Populate hashes.dat
+				  --value-hash-cache true|false    Request hashes.dat (ignored with the default value GC)
 				  --write-transaction-records N    Maximum records per LMDB transaction
 				  --write-transaction-bytes BYTES  Maximum bytes per LMDB transaction
 				  --value-capacity POLICY          Capacity policy for the value store (default: default)
@@ -571,7 +571,8 @@ public final class LmdbBulkLoad {
 				"system default", input, output);
 		promptOptionalValue(values, recorded, "inline-literals", "Inline literals (true or false)", "true", input,
 				output);
-		promptOptionalValue(values, recorded, "value-hash-cache", "Value hash cache (true or false)", "false", input,
+		promptOptionalValue(values, recorded, "value-hash-cache",
+				"Value hash cache (true or false, ignored with the default value GC)", "false", input,
 				output);
 		promptOptionalValue(values, recorded, "write-transaction-records", "Maximum records per write transaction",
 				"loader default", input, output);

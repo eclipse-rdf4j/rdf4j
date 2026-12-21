@@ -103,7 +103,7 @@ final class NativeStoreWriter {
 					progress.completeIndex(ProgressSnapshot.IndexFamily.TRIPLE_TERM, indexRun.specification());
 				}
 			}
-			if (config.getValueHashCacheEnabled()) {
+			if (config.useValueHashCache()) {
 				try (LongTupleCursor cursor = new LongTupleCursor(values.valueHashes(), 3)) {
 					long[] tuple = new long[3];
 					store.appendValueHashes(target -> {

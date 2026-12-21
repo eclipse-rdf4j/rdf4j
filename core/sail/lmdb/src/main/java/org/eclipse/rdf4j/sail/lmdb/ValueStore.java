@@ -753,6 +753,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private static final int LMDB_FREE_DBI = 0;
 	private static final int MIN_TRANSACTION_VALUE_CACHE_SIZE = 4 * 1024;
 	private static final int MAX_TRANSACTION_VALUE_CACHE_SIZE = 1024 * 1024;
+	private static final int MAX_PENDING_HASH_UPDATES = 64 * 1024;
 	private static final long TRANSACTION_VALUE_CACHE_BYTES_PER_ENTRY = 4 * 1024L;
 	private static final int MAX_SHARED_VALUE_CACHE_LEXICAL_CHARS = 1024 * 1024;
 	private static final long BULK_AUXILIARY_DATABASE_RESERVATION_PAGES = 16L;
@@ -1441,7 +1442,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		this.valueEvictionInterval = config.getValueEvictionInterval();
 		this.asyncValueCleanup = config.getAsyncValueCleanup();
 		this.lazyRevisions = new LazyRevisionTracker(unusedRevisionIds, valueEvictionInterval, !asyncValueCleanup);
-		this.valueHashCacheEnabled = config.getValueHashCacheEnabled();
+		this.valueHashCacheEnabled = config.useValueHashCache();
+		if (config.getValueHashCacheEnabled() && !valueHashCacheEnabled) {
+			logger.error(
+					"Ignoring valueHashCacheEnabled=true because value GC is enabled (valueEvictionInterval={} ms). "
+							+ "Continuing with the value hash cache disabled.",
+					valueEvictionInterval);
+		}
 		this.inlineLiterals = format.inlinesLiterals();
 		this.valueOverlayEnabled = config.getValueOverlayEnabled();
 		this.compressedValues = valueOverlayEnabled ? ValueOverlayRegistry.configured() : null;
@@ -6206,13 +6213,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			return;
 		}
 		if (writeTxn != 0) {
-			int size = 0;
 			synchronized (pendingHashUpdates) {
-				pendingHashUpdates.put(id, hash);
-				size = pendingHashUpdates.size();
-			}
-			if (size > 1024 * 64) {
-				flushPendingHashUpdates();
+				// Rollback can reassign IDs even without GC. Never spill uncommitted hashes to hashes.dat.
+				// New entries beyond the bound are optional and can be recomputed on first use.
+				if (pendingHashUpdates.size() < MAX_PENDING_HASH_UPDATES || pendingHashUpdates.containsKey(id)) {
+					pendingHashUpdates.put(id, hash);
+				}
 			}
 			return;
 		}
@@ -16753,6 +16759,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					try {
 						// A consumed native pointer cannot retain IDs assigned by a failed writer, even when
 						// commit or subsequent metadata cleanup throws before the normal invalidation path.
+						clearPendingHashUpdates();
 						setNewRevision();
 						clearCaches();
 						publicationComplete = true;

@@ -110,8 +110,6 @@ config.setTripleIndexes("spoc,ospc,psoc");
 config.setForceSync(true);
 // disable autogrow, enabled by default
 config.setAutoGrow(false);
-// persist value hash codes across restarts, disabled by default
-config.setValueHashCacheEnabled(true);
 // enable optional query optimizations and sketch-based join estimation, both disabled by default
 config.setExperimentalQueryOptimizations(true);
 config.setSketchEstimatorEnabled(true);
@@ -160,10 +158,18 @@ omitting the property preserves `LOSSY_CONCURRENT`:
 parameter. See the module's `cache-competition/README.md` for real LMDB benchmark commands and the distinction
 between those runs and the supplied synthetic cache benchmarks.
 
-The optional value hash cache stores precomputed `Value.hashCode()` results in `hashes.dat`. It is disabled by default.
-When enabled, LMDB writes a `hashes.dat.integrity` sidecar on clean shutdown and only trusts the cache again on the
-next startup if that integrity metadata validates. Invalid or stale hash cache files are discarded automatically and
-the store falls back to recomputing hashes lazily.
+The optional value hash cache stores `Value.hashCode()` results in `values/hashes.dat` and rebuilds them on demand
+after a restart. The cache is off by default. It requires value garbage collection (GC) to be disabled because GC
+can reuse dictionary IDs. If you request caching with a positive `valueEvictionInterval` (the default is 60,000 ms),
+LMDB logs an error and continues with GC enabled and the hash cache off.
+
+To use the cache, set `valueEvictionInterval` to zero or a negative number. Disabling GC can increase disk usage
+because unused values may accumulate.
+
+```java
+config.setValueEvictionInterval(0);
+config.setValueHashCacheEnabled(true);
+```
 
 Sketch-based join estimation is disabled by default. To enable it, set
 both `LmdbStoreConfig.setExperimentalQueryOptimizations(true)` and

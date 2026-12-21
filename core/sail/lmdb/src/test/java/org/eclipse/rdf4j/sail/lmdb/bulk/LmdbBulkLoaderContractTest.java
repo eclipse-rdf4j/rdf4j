@@ -71,6 +71,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbBulkLoaderContractTest {
@@ -1032,8 +1033,10 @@ class LmdbBulkLoaderContractTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void resumesFromNativeRunsAndReclaimsResolvedValues(boolean valueHashCache) throws Exception {
+	@CsvSource({ "false,60000,false", "true,0,true", "true,60000,false" })
+	void resumesFromNativeRunsAndReclaimsResolvedValues(boolean requested, long evictionInterval,
+			boolean valueHashCache)
+			throws Exception {
 		StringBuilder input = new StringBuilder();
 		for (int i = 0; i < 200; i++) {
 			input.append("<urn:native:s:")
@@ -1042,7 +1045,8 @@ class LmdbBulkLoaderContractTest {
 					.append(i)
 					.append("> .\n");
 		}
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc,psoc").setValueHashCacheEnabled(valueHashCache);
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,psoc").setValueHashCacheEnabled(requested)
+				.setValueEvictionInterval(evictionInterval);
 		Path target = temporaryDirectory.resolve("native-resume-store");
 		Path workspace = BulkLoadWorkspace.controlDirectory(target);
 		Path stateFile = workspace.resolve("state.properties");
@@ -1064,7 +1068,9 @@ class LmdbBulkLoaderContractTest {
 		assertThat(hashes).isRegularFile();
 		// Two hundred distinct subjects and objects each, plus one shared predicate.
 		Properties state = BulkLoadWorkspace.inspect(workspace);
-		assertThat(state).containsEntry("native.value-hashes.records", valueHashCache ? "401" : "0")
+		// Resume restores the request, while the native records reflect whether the cache can actually run.
+		assertThat(state).containsEntry("config.value-hash-cache", Boolean.toString(requested))
+				.containsEntry("native.value-hashes.records", valueHashCache ? "401" : "0")
 				.containsEntry("native.value-hashes.bytes", Long.toString(Files.size(hashes)));
 		if (valueHashCache) {
 			assertThat(Files.size(hashes)).isPositive();
@@ -1077,7 +1083,8 @@ class LmdbBulkLoaderContractTest {
 		assertThat(workspace.resolve("assigned-values.bin")).doesNotExist();
 		assertThat(workspace.resolve("resolved-value-components.bin")).doesNotExist();
 
-		var incompatible = new LmdbStoreConfig("spoc,psoc").setValueHashCacheEnabled(!valueHashCache);
+		var incompatible = new LmdbStoreConfig("spoc,psoc").setValueHashCacheEnabled(!requested)
+				.setValueEvictionInterval(evictionInterval);
 		assertThatThrownBy(() -> LmdbBulkLoader.builder(target, incompatible)
 				.partitionCount(8)
 				.maxOpenFiles(3)
@@ -1095,6 +1102,7 @@ class LmdbBulkLoaderContractTest {
 
 		assertThat(result.parsedStatements()).isEqualTo(200);
 		assertThat(result.storedStatements()).isEqualTo(200);
+		assertThat(Files.exists(target.resolve("values/hashes.dat"))).isEqualTo(valueHashCache);
 		assertThat(resumedProgress)
 				.anyMatch(snapshot -> snapshot.resumed() && snapshot.phase() == BulkLoadPhase.WRITE_GENERATION
 						&& snapshot.phaseNumber() == BulkLoadPhase.WRITE_GENERATION.ordinal() + 1
@@ -1113,7 +1121,7 @@ class LmdbBulkLoaderContractTest {
 				""";
 		Path target = temporaryDirectory.resolve("incremental-after-bulk-store");
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,psoc");
-		config.setValueHashCacheEnabled(valueHashCache);
+		config.setValueEvictionInterval(0).setValueHashCacheEnabled(valueHashCache);
 		config.setTripleTermIndexes("spoc,cspo,posc");
 		LmdbBulkLoader.builder(target, config)
 				.partitionCount(4)
