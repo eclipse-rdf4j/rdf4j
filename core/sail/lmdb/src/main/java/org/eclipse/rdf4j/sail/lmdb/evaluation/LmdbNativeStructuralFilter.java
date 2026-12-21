@@ -13,7 +13,10 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.Arrays;
 
+import org.eclipse.rdf4j.query.algebra.And;
+import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
@@ -26,7 +29,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /** A pure, single-slot restriction. Only the immutable recipe can cross a worker boundary. */
-record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedKinds, StoredString stored) {
+record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedKinds, StoredString stored,
+		MaskPair pair) {
 	// Scratch row, bounded compiled expression and the direct-mapped ID cache. Decoded values are charged separately.
 	static final long WORKSPACE_BYTES = 32768L;
 
@@ -49,10 +53,19 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 			if (outcome == KernelTermKindProof.TRUE_BIT) {
 				accepted |= bit;
 			} else if ((outcome & KernelTermKindProof.TRUE_BIT) != 0) {
-				return lexical(plan, slot);
+				var expression = plan.expression();
+				if (expression instanceof And || expression instanceof Or) {
+					var binary = (BinaryValueOperator) expression;
+					long left = leafKey(plan, slot, binary.getLeftArg());
+					long right = leafKey(plan, slot, binary.getRightArg());
+					return left == 0 || right == 0 ? null
+							: new LmdbNativeStructuralFilter(slot, plan, -1, null,
+									new MaskPair(left, right, expression instanceof Or));
+				}
+				return lexical(plan, slot, expression);
 			}
 		}
-		return new LmdbNativeStructuralFilter(slot, plan, accepted, null);
+		return new LmdbNativeStructuralFilter(slot, plan, accepted, null, null);
 	}
 
 	/** Probe eligibility only. The reader still needs an exact membership decision at every position. */
@@ -86,10 +99,43 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		return acceptedKinds < 0;
 	}
 
-	private static LmdbNativeStructuralFilter lexical(NativeScalarPlan plan, int slot) {
+	// For positive FILTER trees, TRUE is the union or intersection of the operands' TRUE sets.
+	// FALSE and ERROR are both rejected. This representation cannot be negated or projected as a value.
+	record MaskPair(long left, long right, boolean union) {
+		boolean combine(NativeLmdbQuerySource.NativeAdjacency view, long page, int rows, long[] result, long[] other) {
+			if (rows <= 0 || rows > result.length * Long.SIZE || !view.copyTrigramMatches(page, left, result, rows)
+					|| !view.copyTrigramMatches(page, right, other, rows)) {
+				return false;
+			}
+			int words = (rows + 63) >>> 6;
+			if (union) {
+				for (int i = 0; i < words; i++) {
+					result[i] |= other[i];
+				}
+			} else {
+				for (int i = 0; i < words; i++) {
+					result[i] &= other[i];
+				}
+			}
+			return true;
+		}
+	}
+
+	private static long leafKey(NativeScalarPlan plan, int slot, ValueExpr expression) {
+		var leaf = lexical(plan, slot, expression);
+		if (leaf == null) {
+			return 0;
+		}
+		var op = leaf.stored == null && expression instanceof Regex regex
+				? NativeLexicalInteger.regexOperation(regex)
+				: leaf.pageOperation();
+		return op == null ? 0 : op.trigramKey();
+	}
+
+	private static LmdbNativeStructuralFilter lexical(NativeScalarPlan plan, int slot, ValueExpr expression) {
 		ValueExpr input;
 		StoredString stored = null;
-		if (plan.expression() instanceof Regex regex) {
+		if (expression instanceof Regex regex) {
 			input = regex.getArg();
 			if (!boundedRegex(regex)) {
 				return null;
@@ -100,7 +146,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				stored = LmdbNativeExpressionCompiler.storedString(input, plan.frozenSlotResolver(),
 						prefix ? Kind.STARTS_WITH : Kind.CONTAINS, prefix ? pattern.substring(1) : pattern);
 			}
-		} else if (plan.expression() instanceof FunctionCall call && call.getArgs().size() == 2
+		} else if (expression instanceof FunctionCall call && call.getArgs().size() == 2
 				&& LmdbNativeFunctionLibrary.entry(call) != null) {
 			input = call.getArgs().getFirst();
 			String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
@@ -126,7 +172,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				|| plan.frozenSlotResolver().slot(var.getName()) != slot) {
 			return null;
 		}
-		return new LmdbNativeStructuralFilter(slot, plan, -1, stored);
+		return new LmdbNativeStructuralFilter(slot, plan, -1, stored, null);
 	}
 
 	/** Only unflagged fixed-width patterns with optional start anchor and dot wildcards. */
@@ -172,6 +218,25 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 		private final NativeLexicalOps.PageReducer reducer;
 		private final long trigram;
+		private final long[] mask = pair == null ? null : new long[16];
+		private final long[] other = pair == null ? null : new long[16];
+
+		@Override
+		public boolean filterMembership(NativeLmdbQuerySource.NativeAdjacency view, long page, long[] weights,
+				int rows) {
+			if (pair == null) {
+				return StructuralCountCursor.PageFilter.super.filterMembership(view, page, weights, rows);
+			}
+			if (!pair.combine(view, page, rows, mask, other)) {
+				return false;
+			}
+			for (int i = 0; i < rows; i++) {
+				if ((mask[i >>> 6] & (1L << i)) == 0) {
+					weights[i] = 0;
+				}
+			}
+			return true;
+		}
 
 		@Override
 		public long trigramKey() {

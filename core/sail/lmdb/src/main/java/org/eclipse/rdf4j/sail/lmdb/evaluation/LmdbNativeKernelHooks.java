@@ -77,6 +77,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final KernelHooks keyHooks;
 	private final LmdbNativeValueCodec codec;
 	private long[] matchingRows;
+	private long[] otherMatches;
 	private boolean pageMemoryReserved;
 	private boolean dictionaryBatchReserved;
 	private int pageSumBind = -1;
@@ -396,6 +397,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		int sumOfTrue = -1;
 		boolean reduceLengths = false;
 		NativeLexicalOps scan = null;
+		LmdbNativeStructuralFilter.MaskPair pair = null;
 		if (filter >= 0) {
 			var hook = filters[filter];
 			if (hook.argSlots.length != 1) {
@@ -410,9 +412,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				var single = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(hook.source.filter),
 						hook.argSlots[0]);
 				scan = single == null ? null : single.pageOperation();
+				pair = single == null ? null : single.pair();
 			}
 			// A suffix or CONTAINS scan can still learn bounds from the dictionary records it already reads.
-			if (predicate == null && scan == null && (hook.scalar == null || hook.scalar.tree() == null
+			if (predicate == null && scan == null && pair == null && (hook.scalar == null || hook.scalar.tree() == null
 					|| hook.scalar.tree().strings().isEmpty())) {
 				return null;
 			}
@@ -449,7 +452,17 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		pageSumBind = sumOfTrue;
 		var program = LmdbNativePageProgram.create(view, scratch, predicate, reduceLengths);
-		if (program != null && scan != null) {
+		if (program != null && pair != null) {
+			if (matchingRows == null && memory.tryReserve(160L)) {
+				matchingRows = new long[16];
+			}
+			if (matchingRows != null && otherMatches == null && memory.tryReserve(160L)) {
+				otherMatches = new long[16];
+			}
+			if (otherMatches != null) {
+				program.membership(pair, matchingRows, otherMatches);
+			}
+		} else if (program != null && scan != null) {
 			if (filter >= 0 && scan.trigramKey() != 0) {
 				if (matchingRows == null && memory.tryReserve(160L)) {
 					matchingRows = new long[16];

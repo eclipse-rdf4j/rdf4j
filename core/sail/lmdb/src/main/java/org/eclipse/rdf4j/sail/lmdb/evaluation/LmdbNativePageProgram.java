@@ -58,7 +58,16 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private long capturePage;
 	private int captureRows;
 	private int captured;
+	private LmdbNativeStructuralFilter.MaskPair pair;
+	private long[] other;
 	private long membershipPages;
+
+	void membership(LmdbNativeStructuralFilter.MaskPair pair, long[] result, long[] scratch) {
+		this.pair = pair;
+		mask = result;
+		other = scratch;
+	}
+
 	private long membershipAccepted;
 	private long membershipRejected;
 
@@ -72,7 +81,11 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (mask == null || count <= 0 || count > mask.length * Long.SIZE) {
 			return null;
 		}
-		if (!view.copyTrigramMatches(pageOrdinal, trigram, mask, count)) {
+		if (pair != null) {
+			if (!pair.combine(view, pageOrdinal, count, mask, other)) {
+				return null;
+			}
+		} else if (!view.copyTrigramMatches(pageOrdinal, trigram, mask, count)) {
 			capturePage = pageOrdinal;
 			captureRows = count;
 			captured = 0;

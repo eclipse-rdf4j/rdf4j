@@ -104,6 +104,11 @@ public final class StructuralCountCursor implements AutoCloseable {
 
 		boolean filterPage(NativeAdjacency view, long ordinal, long[] weights);
 
+		default boolean filterMembership(NativeAdjacency view, long page, long[] weights, int rows) {
+			long key = trigramKey();
+			return key != 0 && view.filterTrigramPage(page, key, weights, rows, false);
+		}
+
 		default long trigramKey() {
 			return 0;
 		}
@@ -608,7 +613,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 
 	private boolean filterCompletePage(int n) {
 		long key = pageFilter.trigramKey();
-		if (key != 0 && adjacency.filterTrigramPage(pageOrdinal, key, counts, n, false)) {
+		if (pageFilter.filterMembership(adjacency, pageOrdinal, counts, n)) {
 			lexicalMembershipPages++;
 			return true;
 		}
