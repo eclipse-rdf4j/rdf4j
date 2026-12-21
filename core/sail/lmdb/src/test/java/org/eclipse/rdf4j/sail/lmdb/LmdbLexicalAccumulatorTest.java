@@ -126,6 +126,54 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void foldReadsOnlyTiedEndpointsAndBoundsTheirCost(@TempDir File dir) throws Exception {
+		var store = newDictionary(dir);
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try {
+			store.startTransaction(true);
+			long[] ids = new long[129];
+			for (int i = 0; i < ids.length; i++) {
+				String label = switch (i) {
+				case 0 -> "a\0";
+				case 127 -> "a";
+				case 128 -> "高-bound";
+				default -> "middle-" + i;
+				};
+				ids[i] = store.storeValue(store.createLiteral(label));
+			}
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false);
+					var summaries = LmdbPageSummaries.create(1, account)) {
+				long[] words = new long[64];
+				for (int i = 0; i < ids.length; i++) {
+					worker.reset();
+					assertTrue(worker.accept(ids[i], 1));
+					worker.write(words, 0);
+					assertTrue(summaries.install(0, ids.length, i, words, 0));
+					if (i > 0 && i <= 65) {
+						assertTrue(summaries.install(1, 65, i - 1, words, 0));
+					}
+				}
+				long reads = worker.dictionaryReads() + worker.inlineReads() + worker.repeats();
+				var plane = summaries.plane(0);
+				plane.repairExtrema(worker, words);
+				assertEquals(ids[127], plane.min);
+				assertEquals(ids[128], plane.max);
+				assertEquals(reads + 2, worker.dictionaryReads() + worker.inlineReads() + worker.repeats());
+				var tied = summaries.plane(1);
+				tied.repairExtrema(worker, words);
+				assertEquals(0, tied.min);
+				assertEquals(0, tied.max);
+				assertEquals(reads + 2, worker.dictionaryReads() + worker.inlineReads() + worker.repeats());
+			}
+			assertEquals(0, account.totalChargedBytes());
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void retainsLanguageOrderApartFromLexicalOrder(@TempDir File dir) throws Exception {
 		var store = newDictionary(dir);
 		try {

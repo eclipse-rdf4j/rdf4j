@@ -153,6 +153,81 @@ final class LmdbPageSummaries implements AutoCloseable {
 			bytes = reservation.bytes();
 		}
 
+		// Only called on an unpublished incoming plane with a dictionary pinned at the fold head.
+		void repairExtrema(LmdbLexicalAccumulator worker, long[] scratch) {
+			if (min != 0 || literals != pages || worker.unavailable()) {
+				return;
+			}
+			try {
+				long low = endpoint(0, worker, scratch);
+				long high = low == 0 ? 0 : endpoint(1, worker, scratch);
+				if (high != 0) {
+					min = low;
+					max = high;
+				}
+			} catch (IOException failure) {
+				throw new UncheckedIOException(failure);
+			}
+		}
+
+		private long endpoint(int side, LmdbLexicalAccumulator worker, long[] scratch) throws IOException {
+			long best = side == 0 ? -1L : 0L;
+			for (Block block : blocks) {
+				if (worker.stopped()) {
+					return 0;
+				}
+				// A full group's padded UTF-16 bounds cover every page. A partial tail has no header.
+				int start = block.literals == GROUP ? block.summary() : 0;
+				for (int at = start; at < block.data.length; at += block.width) {
+					if (block.data[at + 1] == -2) {
+						return 0;
+					}
+					long prefix = block.data[at + 2 + side];
+					int order = Long.compareUnsigned(prefix, best);
+					if (side == 0 ? order < 0 : order > 0) {
+						best = prefix;
+					}
+				}
+			}
+			int candidates = 0;
+			for (Block block : blocks) {
+				if (worker.stopped()) {
+					return 0;
+				}
+				if (block.literals == GROUP && block.data[block.summary() + 2 + side] != best) {
+					continue;
+				}
+				for (int at = 0; at < block.literals * block.width; at += block.width) {
+					if (block.data[at + 2 + side] != best) {
+						continue;
+					}
+					if (block.data[at] == 0) {
+						return 0;
+					}
+					long id = block.data[at + side];
+					if (candidates > 0 && scratch[candidates - 1] == id) {
+						continue;
+					}
+					if (candidates == scratch.length) {
+						return 0;
+					}
+					scratch[candidates++] = id;
+				}
+			}
+			if (candidates <= 1) {
+				return candidates == 0 ? 0 : scratch[0];
+			}
+			// Only break prefix ties after proving that the entire candidate set fits.
+			worker.reset();
+			for (int i = 0; i < candidates; i++) {
+				if (!worker.accept(scratch[i], 0)) {
+					return 0;
+				}
+			}
+			worker.write(scratch, 0);
+			return scratch[0] == 0 ? 0 : scratch[side];
+		}
+
 		void close() {
 			if (refs.decrementAndGet() == 0) {
 				if (characters != null) {
@@ -371,6 +446,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	void fold(LmdbInMemoryAdjacencyIndex next, LmdbInMemoryAdjacencyIndex previous, LmdbPageSummaries old,
 			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator worker) {
 		long[] scratch = new long[IRI_WORDS];
+		long[] endpoints = worker == null ? null : new long[GROUP];
 		for (int slot = 0; slot < planes.length; slot++) {
 			int ordinal = slot / 4;
 			int direction = slot % 4;
@@ -462,6 +538,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				} else {
 					merger.discardAdjustment();
 				}
+			}
+			if (worker != null && !LmdbAdjacencyPlane.isOutgoing(direction)) {
+				target.repairExtrema(worker, endpoints);
 			}
 			missingPages += pages - target.known;
 		}

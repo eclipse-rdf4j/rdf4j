@@ -418,6 +418,12 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 					assertThat(next.lexicalPageCount(ordinal, in, pages)).isPositive();
 					assertThat(next.lexicalLengthSum(ordinal, in, pages, changed) >= 0).isEqualTo(!lagging);
 					assertThat(next.lexicalLengthSum(ordinal, in, pages, -1)).isEqualTo(lagging ? -1 : length(fresh));
+					long[] extremes = new long[2];
+					assertThat(next.lexicalBounds(ordinal, in, pages, -1, extremes, false)).isEqualTo(!lagging);
+					if (!lagging) {
+						assertThat(extremes).containsExactly(source.idOf(VF.createLiteral("middle-0")),
+								source.idOf(after));
+					}
 					var original = pinned.state().base();
 					long oldOrdinal = original.bindPredicate(predicate);
 					long oldPages = original.keyDomain(oldOrdinal, in).pageCount();
