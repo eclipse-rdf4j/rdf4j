@@ -1014,8 +1014,13 @@ class LmdbAsyncValueCleanupIntegrationTest {
 			try (SailDataset ignored = pin(durable)) {
 				remove(durable);
 				assertTrue(values.hasRetiredIds());
+				// Shut down while the reader still pins. Releasing the last pinning reader of an open store wakes
+				// the durable retirement drain, which races the shutdown and may leave no backlog for the next
+				// opener.
+				durable.shutDown();
 			}
 		} finally {
+			// idempotent; reached with the store still open only when a step above failed
 			durable.shutDown();
 		}
 		ObservedStore asynchronous = new ObservedStore(directory, configuration(true));

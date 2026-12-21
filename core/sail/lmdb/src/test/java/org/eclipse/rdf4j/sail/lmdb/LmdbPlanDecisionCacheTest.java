@@ -259,6 +259,175 @@ class LmdbPlanDecisionCacheTest {
 		assertEquals("outside-stability-envelope", decision.reason());
 	}
 
+	// ------------------------------------------------ a first sighting may replace the oldest never-served family
+
+	private static LmdbPlanDecisionCache fullCache(Fixture first, Fixture second) {
+		LmdbPlanDecisionCache cache = new LmdbPlanDecisionCache(2, 1024 * 1024L);
+		assertTrue(cache.publishBuild(first.publication(first.evidence())));
+		assertTrue(cache.publishBuild(second.publication(second.evidence())));
+		assertEquals(2, cache.residentFamiliesForTest().size());
+		return cache;
+	}
+
+	private static LmdbPlanDecisionCache.AdmissionDecline firstSighting(LmdbPlanDecisionCache cache, Fixture candidate,
+			long planningStartedNanos) {
+		return cache.publishFlightOutcome(candidate.publication(candidate.evidence()), null, false, 0L, false,
+				Long.MIN_VALUE, planningStartedNanos);
+	}
+
+	private static void serve(LmdbPlanDecisionCache cache, Fixture fixture) {
+		assertInstanceOf(LmdbPlanDecisionCache.Use.class,
+				cache.lookupExact(fixture.exactKey(), fixture.request(fixture.evidence())));
+	}
+
+	@Test
+	void aFirstSightingReplacesTheOldestNeverServedResident() {
+		Fixture a = fixture("never-served-a", 1L);
+		Fixture b = fixture("never-served-b", 1L);
+		Fixture candidate = fixture("never-served-candidate", 1L);
+		LmdbPlanDecisionCache cache = fullCache(a, b);
+
+		LmdbPlanDecisionCache.AdmissionDecline outcome = firstSighting(cache, candidate, System.nanoTime());
+
+		assertEquals(LmdbPlanDecisionCache.AdmissionDecline.NONE, outcome);
+		assertEquals(Set.of(b.familyKey(), candidate.familyKey()), cache.residentFamiliesForTest().keySet(),
+				"the oldest never-served resident gave way, the younger one stays");
+	}
+
+	@Test
+	void aFirstSightingNeverReplacesAServedResident() {
+		Fixture a = fixture("served-a", 1L);
+		Fixture b = fixture("served-b", 1L);
+		Fixture candidate = fixture("served-candidate", 1L);
+		LmdbPlanDecisionCache cache = fullCache(a, b);
+		serve(cache, a);
+		serve(cache, b);
+
+		LmdbPlanDecisionCache.AdmissionDecline outcome = firstSighting(cache, candidate, System.nanoTime());
+
+		assertEquals(LmdbPlanDecisionCache.AdmissionDecline.PUBLICATION_NO_ROOM, outcome, "refused as before");
+		assertEquals(Set.of(a.familyKey(), b.familyKey()), cache.residentFamiliesForTest().keySet());
+	}
+
+	@Test
+	void aFirstSightingReplacesTheNeverServedOneWhenTheOtherWasServed() {
+		Fixture a = fixture("mixed-a", 1L);
+		Fixture b = fixture("mixed-b", 1L);
+		Fixture candidate = fixture("mixed-candidate", 1L);
+		LmdbPlanDecisionCache cache = fullCache(a, b);
+		serve(cache, a);
+
+		LmdbPlanDecisionCache.AdmissionDecline outcome = firstSighting(cache, candidate, System.nanoTime());
+
+		assertEquals(LmdbPlanDecisionCache.AdmissionDecline.NONE, outcome);
+		assertEquals(Set.of(a.familyKey(), candidate.familyKey()), cache.residentFamiliesForTest().keySet(),
+				"the older family was served and stays; the younger never-served one is replaced");
+	}
+
+	@Test
+	void aFirstSightingNeverReplacesAResidentWhoseRefreshIsInFlight() {
+		Fixture a = fixture("refreshing-a", 1L);
+		Fixture b = fixture("refreshing-b", 1L);
+		Fixture candidate = fixture("refreshing-candidate", 1L);
+		LmdbPlanDecisionCache cache = fullCache(a, b);
+		cache.refreshInFlightForTest(a.familyKey(), 1L).set(true);
+
+		LmdbPlanDecisionCache.AdmissionDecline outcome = firstSighting(cache, candidate, System.nanoTime());
+
+		assertEquals(LmdbPlanDecisionCache.AdmissionDecline.NONE, outcome);
+		assertEquals(Set.of(a.familyKey(), candidate.familyKey()), cache.residentFamiliesForTest().keySet(),
+				"the older family is the incumbent of a refresh in flight; the next oldest gave way");
+
+		cache.refreshInFlightForTest(candidate.familyKey(), 1L).set(false);
+		cache.refreshInFlightForTest(a.familyKey(), 1L).set(true);
+		Fixture another = fixture("refreshing-another", 1L);
+		cache.refreshInFlightForTest(candidate.familyKey(), 1L).set(true);
+		assertEquals(LmdbPlanDecisionCache.AdmissionDecline.PUBLICATION_NO_ROOM,
+				firstSighting(cache, another, System.nanoTime()), "every resident is refreshing: refused as before");
+	}
+
+	@Test
+	void aFirstSightingNeverReplacesAResidentPublishedAfterItsPlanningBegan() {
+		Fixture a = fixture("late-a", 1L);
+		Fixture b = fixture("late-b", 1L);
+		Fixture candidate = fixture("late-candidate", 1L);
+		long planningStarted = System.nanoTime();
+		LmdbPlanDecisionCache cache = fullCache(a, b);
+
+		LmdbPlanDecisionCache.AdmissionDecline outcome = firstSighting(cache, candidate, planningStarted);
+
+		assertEquals(LmdbPlanDecisionCache.AdmissionDecline.PUBLICATION_NO_ROOM, outcome,
+				"both residents were published after the candidate's planning began");
+		assertEquals(Set.of(a.familyKey(), b.familyKey()), cache.residentFamiliesForTest().keySet());
+	}
+
+	@Test
+	void aProvenRepeatKeepsItsOwnEvictionRuleAndNoPlanningStartIsNeeded() {
+		Fixture a = fixture("repeat-a", 1L);
+		Fixture b = fixture("repeat-b", 1L);
+		Fixture candidate = fixture("repeat-candidate", 1L);
+		LmdbPlanDecisionCache cache = fullCache(a, b);
+		serve(cache, a);
+		serve(cache, b);
+
+		LmdbPlanDecisionCache.AdmissionDecline outcome = cache.publishFlightOutcome(
+				candidate.publication(candidate.evidence()), null, true, 0L, false, Long.MIN_VALUE, Long.MIN_VALUE);
+
+		assertEquals(LmdbPlanDecisionCache.AdmissionDecline.NONE, outcome, "a proven repeat evicts least recent");
+	}
+
+	@Test
+	void aPlanStampedWithoutFrontierStatisticsIsNotServedOnceFrontierStatisticsExist() {
+		LmdbPlanDecisionCache cache = new LmdbPlanDecisionCache(8, 1024 * 1024L);
+		Fixture fixture = withEvidence(fixture(1L), frontierEvidence(1L, "global-unavailable", 7L));
+		assertTrue(cache.publishBuild(fixture.publication(fixture.evidence())));
+
+		LmdbPlanDecisionCache.ReplanBeforeUse decision = assertInstanceOf(LmdbPlanDecisionCache.ReplanBeforeUse.class,
+				cache.lookupExact(fixture.exactKey(), fixture.request(frontierEvidence(1L, "global", 8L))));
+
+		assertEquals("frontier-availability-changed", decision.reason(),
+				"the plan was priced from the scalar estimator: no stale-reuse bound exists for Frontier pricing");
+	}
+
+	@Test
+	void aPlanStampedWithFrontierStatisticsIsNotServedAfterTheyDisappear() {
+		LmdbPlanDecisionCache cache = new LmdbPlanDecisionCache(8, 1024 * 1024L);
+		Fixture fixture = withEvidence(fixture(1L), frontierEvidence(1L, "global", 7L));
+		assertTrue(cache.publishBuild(fixture.publication(fixture.evidence())));
+
+		LmdbPlanDecisionCache.ReplanBeforeUse decision = assertInstanceOf(LmdbPlanDecisionCache.ReplanBeforeUse.class,
+				cache.lookupExact(fixture.exactKey(), fixture.request(frontierEvidence(1L, "global-unavailable", 8L))));
+
+		assertEquals("frontier-availability-changed", decision.reason());
+	}
+
+	@Test
+	void aFrontierGenerationDriftWithUnchangedAvailabilityStillUsesTheChampionAndRefreshes() {
+		LmdbPlanDecisionCache cache = new LmdbPlanDecisionCache(8, 1024 * 1024L);
+		Fixture fixture = withEvidence(fixture(1L), frontierEvidence(1L, "global", 7L));
+		assertTrue(cache.publishBuild(fixture.publication(fixture.evidence())));
+
+		LmdbPlanDecisionCache.UseAndRefresh decision = assertInstanceOf(LmdbPlanDecisionCache.UseAndRefresh.class,
+				cache.lookupExact(fixture.exactKey(), fixture.request(frontierEvidence(1L, "global", 8L))));
+
+		assertEquals("outside-stability-envelope", decision.reason());
+	}
+
+	private static Fixture withEvidence(Fixture fixture, LmdbPlanDecisionCache.EvidenceSnapshot evidence) {
+		return new Fixture(fixture.familyKey(), fixture.exactKey(), fixture.dependencies(), evidence,
+				fixture.capabilityDependency(), fixture.template());
+	}
+
+	private static LmdbPlanDecisionCache.EvidenceSnapshot frontierEvidence(long generation, String frontierIdentity,
+			long frontierGeneration) {
+		return new LmdbPlanDecisionCache.EvidenceSnapshot(1L, generation, frontierGeneration, generation, generation,
+				1L, Set.of(
+						new LmdbPlanDecisionCache.EvidenceDependency(
+								LmdbPlanDecisionCache.EvidenceKind.PHYSICAL_CAPABILITY, "spo-index", 1L),
+						new LmdbPlanDecisionCache.EvidenceDependency(LmdbPlanDecisionCache.EvidenceKind.FRONTIER,
+								frontierIdentity, frontierGeneration)));
+	}
+
 	@Test
 	void broadQualityEpochLazilyDecertifiesWithoutWalkingFamilies() throws Exception {
 		LmdbPlanDecisionCache cache = new LmdbPlanDecisionCache(8, 1024 * 1024L);

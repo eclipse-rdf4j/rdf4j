@@ -166,7 +166,7 @@ class LmdbExactFactExecutionContextTest {
 									: learned.exactEvidenceCount() + " observation(s), mean "
 											+ learned.mean()));
 
-			// Control: a genuinely unbound execution still teaches both the fact and the posterior.
+			// Control: a genuinely unbound execution still publishes the fact.
 			Execution unbound = execute(store, connection, READER);
 			assertEquals(NAMES, unbound.rows());
 			FrontierLearningModel.PosteriorSnapshot control = rowPosterior(store, reader);
@@ -174,8 +174,15 @@ class LmdbExactFactExecutionContextTest {
 					() -> assertEquals(NAMES,
 							feedback(store).exactCardinalityFact(reader.logicalKey(), reader.applicability()), 0.0d,
 							"an unbound single open still publishes the true count"),
-					() -> assertTrue(control != null && control.exactEvidenceCount() == 1L,
-							"an unbound single open still teaches the unbound row posterior"));
+					// With Frontier READY the planner proves the standalone count (a database-exact contract): nothing
+					// is left for the row posterior to learn, so even a genuinely unbound open teaches none
+					// (FrontierLearningModel.observeResolved skips DATABASE_EXACT contracts); the fact is still
+					// published.
+					() -> assertTrue(reader.contract().admits(RuntimeFeedbackContract.DATABASE_EXACT),
+							"COVERAGE_PREREQUISITE: the planned leaf proves its count"),
+					() -> assertTrue(control == null || control.exactEvidenceCount() == 0L,
+							"an unbound open of a proved count has no row posterior to teach, but has "
+									+ (control == null ? "none" : control.exactEvidenceCount() + " observation(s)")));
 		});
 	}
 
@@ -361,7 +368,16 @@ class LmdbExactFactExecutionContextTest {
 			assertTrue(algorithms.contains("LeftJoinIterator"),
 					"COVERAGE_PREREQUISITE: the outer OPTIONAL ran as a bind join " + algorithms);
 			FrontierLearningModel.PosteriorSnapshot residual = filterResidual(store, bound);
+			FrontierLearningModel.PosteriorSnapshot logicalBound = feedback(store).logicalPosterior(bound.logicalKey(),
+					bound.applicability(), FrontierCostDimension.OUTPUT_ROWS);
 			assertAll(
+					// The FILTER group's output is estimated, not proved, so its row posterior is learnable: this is
+					// the
+					// row-posterior half of the bound/unbound property for a leaf that is not database-exact.
+					() -> assertTrue(logicalBound == null || logicalBound.exactEvidenceCount() == 0L,
+							"opens with ?member bound must not teach the unbound FILTER's row posterior, but it has "
+									+ (logicalBound == null ? "none"
+											: logicalBound.exactEvidenceCount() + " observation(s)")),
 					() -> assertTrue(residual == null || residual.exactEvidenceCount() == 0L,
 							"opens with ?member bound must not teach the unbound FILTER's physical residual, but it has "
 									+ (residual == null ? "none" : residual.exactEvidenceCount() + " observation(s)")),
@@ -395,7 +411,14 @@ class LmdbExactFactExecutionContextTest {
 					"COVERAGE_PREREQUISITE: the FILTER side ran once, unbound, as a hash join operand "
 							+ joinAlgorithms);
 			FrontierLearningModel.PosteriorSnapshot control = filterResidual(store, bound);
+			FrontierLearningModel.PosteriorSnapshot logicalControl = feedback(store).logicalPosterior(
+					bound.logicalKey(), bound.applicability(), FrontierCostDimension.OUTPUT_ROWS);
 			assertAll(
+					() -> assertTrue(logicalControl != null && logicalControl.exactEvidenceCount() == 1L,
+							"an unbound open still teaches the FILTER's row posterior; contractDatabaseExact="
+									+ bound.contract().admits(RuntimeFeedbackContract.DATABASE_EXACT) + " posterior="
+									+ (logicalControl == null ? "none"
+											: logicalControl.exactEvidenceCount() + " observation(s)")),
 					() -> assertTrue(control != null && control.exactEvidenceCount() == 1L,
 							"an unbound open still teaches the FILTER's physical residual"),
 					() -> assertTrue(filterLifecycle(store, bound).lastGood(),
@@ -524,7 +547,12 @@ class LmdbExactFactExecutionContextTest {
 	}
 
 	private static void withStore(Path directory, int loans, StoreBody body) throws Exception {
-		LmdbStore store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,ospc,psoc,posc"));
+		withStore(directory, loans, new LmdbStoreConfig("spoc,ospc,psoc,posc"), true, body);
+	}
+
+	private static void withStore(Path directory, int loans, LmdbStoreConfig config, boolean frontierReady,
+			StoreBody body) throws Exception {
+		LmdbStore store = new LmdbStore(directory.toFile(), config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -538,7 +566,9 @@ class LmdbExactFactExecutionContextTest {
 				connection.add(member, AGE, VF.createLiteral(index));
 			}
 			connection.commit();
-			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			if (frontierReady) {
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			}
 			LmdbTestUtil.awaitBackgroundMaintenance(store, 60, TimeUnit.SECONDS);
 			body.run(store, connection);
 		} finally {

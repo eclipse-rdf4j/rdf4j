@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
@@ -63,6 +64,9 @@ class LmdbWitnessDirectoryAvailabilityTest {
 		try (var connection = repo.getConnection()) {
 			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
 			assertDirectory(store, p, 1, true);
+			// The test needs the commit to stay a delta over the built base; an eager fold would rebuild the flat
+			// directory at once (fb0aac2de7).
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			connection.add(t, q, object);
 			LmdbTestUtil.awaitBackgroundMaintenance(store, 60, TimeUnit.SECONDS);
 			assertDirectory(store, p, 1, false);

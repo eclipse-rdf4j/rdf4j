@@ -220,7 +220,18 @@ class NativeSealedOptionalConditionProjectionTest {
 				Arguments.of("BIND of an optional-side name over a conditioned OPTIONAL",
 						"SELECT ?s ?x { ?s :p ?v OPTIONAL { ?s :q ?w FILTER(?w > ?v) } BIND(?w AS ?x) }"),
 				Arguments.of("right side is a subselect",
-						"SELECT ?s ?v ?w { ?s :p ?v OPTIONAL { { SELECT ?s ?w WHERE { ?s :q ?w } } FILTER(?w > ?v) } }"),
+						"SELECT ?s ?v ?w { ?s :p ?v OPTIONAL { { SELECT ?s ?w WHERE { ?s :q ?w } } FILTER(?w > ?v) } }"));
+	}
+
+	/**
+	 * The condition of an OPTIONAL whose right-only name is used by a later join. The pipeline relocates the condition
+	 * into the right arm as a gate with a required input; while the cost-based planner refused such a gate the query
+	 * kept the semantic route (CONDITION_NAME). The planner now moves the gate back to the OPTIONAL as its condition,
+	 * which is the admitted shape, so the query runs sealed; bag and every row's origin facts equal the ordinary
+	 * evaluator's.
+	 */
+	static Stream<Arguments> sealedAfterThePlannerRestoresTheCondition() {
+		return Stream.of(
 				Arguments.of("non-well-designed: right-only name used outside",
 						"SELECT ?s ?v ?w ?t { { ?s :p ?v OPTIONAL { ?s :q ?w FILTER(?w > ?v) } } ?t :r ?w }"));
 	}
@@ -266,6 +277,15 @@ class NativeSealedOptionalConditionProjectionTest {
 	void refusedShapesKeepBagAndOriginFactsAndAreNotSealed(String label, String query) {
 		assertDifferential(label, query);
 		assertFalse(explain(query, null).contains("SealedProjection("), "not sealed: " + label);
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("sealedAfterThePlannerRestoresTheCondition")
+	void aConditionTheCostBasedPlannerRestoresKeepsBagAndOriginFactsAndRunsSealed(String label, String query) {
+		assertDifferential(label, query);
+		String line = sealedLine(explain(query, null));
+		assertTrue(line != null, "executed plan is a sealed projection: " + label);
+		assertTrue(line.contains("LeftJoin"), "a native LeftJoin plan inside the sealed projection: " + line);
 	}
 
 	@ParameterizedTest(name = "{0}")

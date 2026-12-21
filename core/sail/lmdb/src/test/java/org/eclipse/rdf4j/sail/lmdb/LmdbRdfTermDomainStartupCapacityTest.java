@@ -158,6 +158,30 @@ class LmdbRdfTermDomainStartupCapacityTest {
 		assertColdReopen(directory, seed.predicateId(), seed.objectId());
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void transientlyUnavailableIdentityAfterPublicationDoesNotWithdrawTheCommittedDomain(boolean fullRebuild,
+			@TempDir Path directory) throws Exception {
+		Seed seed = seed(directory, fullRebuild);
+		Probe probe = new Probe(seed, Mode.CAPACITY_COMMIT, null);
+		probe.identityUnavailableAfterPublication.set(true);
+		LmdbStore reopened = instrumentedStore(directory, config(SEED_MAP_BYTES).setAsyncValueCleanup(false), probe);
+		reopened.init();
+		try {
+			LmdbTestUtil.awaitPostReadyInitialization(reopened, 30, TimeUnit.SECONDS);
+			assertEquals(1, probe.identityUnavailableReads.get(), "the transient unavailability was reached");
+			assertEquals(1, probe.injectedFailures.get());
+			assertEquals(2, probe.commitCalls.get(),
+					"an unavailable identity is not a changed identity: the committed domain is not scanned again");
+			assertEquals(1, probe.publicationBarriers.get(), "only the successful native commit may publish");
+			assertCanonicalDomain(reopened, seed.predicateId());
+			assertRowsAndIds(reopened, seed.predicateId(), seed.objectId());
+		} finally {
+			reopened.shutDown();
+		}
+		assertClosedQualification(directory);
+	}
+
 	@ParameterizedTest(name = "full rebuild={0}")
 	@ValueSource(booleans = { false, true })
 	void capacityFailureWithRollbackCleanupFailureDoesNotRetry(boolean fullRebuild,
@@ -219,6 +243,9 @@ class LmdbRdfTermDomainStartupCapacityTest {
 			} catch (ExecutionException failed) {
 				completion.set(failed.getCause());
 			}
+			// This test waits for the index rebuild, so the term-index maintenance is let run; the cleanup stays
+			// parked so that it cannot hold publication admission while the later-owner check below runs.
+			probe.releaseTermIndexMaintenance();
 			assertTrue(store.awaitIndexRebuild(30, TimeUnit.SECONDS), "unrelated index maintenance has settled");
 			boolean laterOwnerAdmitted;
 			try (var source = store.getBackingStore().getExplicitSailSource();
@@ -755,6 +782,53 @@ class LmdbRdfTermDomainStartupCapacityTest {
 		private final Mode mode;
 		private final Throwable initiatingFailure;
 		private final AtomicBoolean faultRemaining = new AtomicBoolean(true);
+		/** When armed, the first identity read after the domain publication reports a transient unavailable. */
+		private final AtomicBoolean identityUnavailableAfterPublication = new AtomicBoolean();
+		/**
+		 * Parks every maintenance commit that is not the domain worker's own, so that no other writer advances the
+		 * value store while the one failed and one complete domain attempt are counted. Three actors can otherwise
+		 * commit at an arbitrary moment of the start-up domain work: the cleanup coordinator (idle pass and recovered
+		 * batches, which the seed leaves owed as a spool or durable retirement), the durable retirement drain, and the
+		 * term-index maintenance worker. The store legitimately answers such a commit by abandoning the committed
+		 * domain and rescanning it (a third admission), which these tests must not observe.
+		 */
+		private final CountDownLatch maintenanceRelease = new CountDownLatch(1);
+		private final CountDownLatch termIndexRelease = new CountDownLatch(1);
+		private final Thread testThread = Thread.currentThread();
+
+		/** Lets all parked maintenance run; call after the assertions that need a quiet value store. */
+		void releaseMaintenance() {
+			maintenanceRelease.countDown();
+			termIndexRelease.countDown();
+		}
+
+		/** Lets only the term-index maintenance run (cleanup stays parked). */
+		void releaseTermIndexMaintenance() {
+			termIndexRelease.countDown();
+		}
+
+		private boolean parks() {
+			Thread current = Thread.currentThread();
+			return current != testThread && !current.getName().equals("LmdbStore-PostReady");
+		}
+
+		void parkMaintenance() {
+			if (parks()) {
+				try {
+					maintenanceRelease.await();
+				} catch (InterruptedException interrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+
+		void parkMaintenanceInterruptibly() throws InterruptedException {
+			if (parks()) {
+				termIndexRelease.await();
+			}
+		}
+
+		private final AtomicInteger identityUnavailableReads = new AtomicInteger();
 		private final AtomicInteger domainAdmissions = new AtomicInteger();
 		private final AtomicInteger commitCalls = new AtomicInteger();
 		private final AtomicInteger injectedFailures = new AtomicInteger();
@@ -875,6 +949,13 @@ class LmdbRdfTermDomainStartupCapacityTest {
 	private static LmdbStore instrumentedStore(Path directory, LmdbStoreConfig config, Probe probe) {
 		return new LmdbStore(directory.toFile(), config) {
 			@Override
+			public void shutDown() throws SailException {
+				// Close must never wait on a parked maintenance thread.
+				probe.releaseMaintenance();
+				super.shutDown();
+			}
+
+			@Override
 			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
 					throws IOException, SailException {
 				return new LmdbSailStore(dataDir, properties, config,
@@ -888,7 +969,17 @@ class LmdbRdfTermDomainStartupCapacityTest {
 									// growth.
 									probe.mode == Mode.UNREPRESENTABLE_GROWTH
 											? LmdbRdfTermDomainStartupCapacityTest.config(SEED_MAP_BYTES)
-											: valueConfig);
+											: valueConfig) {
+								@Override
+								void beforeDurableRetirementBatchForTest() {
+									probe.parkMaintenance();
+								}
+
+								@Override
+								void beforeTermIndexMaintenanceForTest() throws InterruptedException {
+									probe.parkMaintenanceInterruptibly();
+								}
+							};
 						},
 						(tripleDir, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDir,
 								tripleProperties, tripleConfig, values, probe) {
@@ -911,6 +1002,17 @@ class LmdbRdfTermDomainStartupCapacityTest {
 											tripleProperties);
 								}
 								super.startTransaction(decision);
+							}
+
+							@Override
+							long currentOwnedDomainTransaction() throws IOException {
+								if (Thread.currentThread() == probe.domainWorker && probe.publicationBarriers.get() > 0
+										&& probe.identityUnavailableAfterPublication.compareAndSet(true, false)) {
+									// What a momentarily busy native lock reports: -1 means unavailable, not changed.
+									probe.identityUnavailableReads.incrementAndGet();
+									return -1L;
+								}
+								return super.currentOwnedDomainTransaction();
 							}
 
 							@Override
@@ -986,6 +1088,11 @@ class LmdbRdfTermDomainStartupCapacityTest {
 								return result;
 							}
 						}) {
+					@Override
+					void beforeAsyncValueCleanupForTest() {
+						probe.parkMaintenance();
+					}
+
 					@Override
 					void completeWriterRollback(Object owner) {
 						super.completeWriterRollback(owner);

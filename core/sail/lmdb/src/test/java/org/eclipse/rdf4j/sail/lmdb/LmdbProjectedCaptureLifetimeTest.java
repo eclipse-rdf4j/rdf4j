@@ -186,8 +186,11 @@ class LmdbProjectedCaptureLifetimeTest {
 				var row = reading.get(10, TimeUnit.SECONDS);
 				assertInstanceOf(NativeProjectedBindingSet.class, row);
 				assertEquals(2, store.values.captures.get(), "closing cannot pull another row speculatively");
-				assertEquals(batchCapture ? 1 : 0, store.values.batchLookupAttempts.get(),
-						"a paused batch must hand off to scalar capture once its value scope closes");
+				// Closing the result only defers the retirement of its source: the value scope stays open until the
+				// admitted capture has finished, so the paused batch completes both projected handles (the subject
+				// and the payload) itself instead of handing the second one to the scalar capture.
+				assertEquals(batchCapture ? 2 : 0, store.values.batchLookupAttempts.get(),
+						"the admitted batch finishes its row under the still-open value scope");
 				for (var binding : row) {
 					assertInstanceOf(ValueStoreRevision.Lazy.class,
 							((LmdbValue) binding.getValue()).getValueStoreRevision());

@@ -65,6 +65,11 @@ final class LmdbFiniteJoinSurfaceEstimator {
 	private static final int MAX_FACTORS = 8;
 	private static final int MAX_ROWS = 16_384;
 	private static final int MAX_SCANNED_ROWS = 4_096;
+	/**
+	 * Scan allowance of the single whole-set request of a join region. It is a budget of its own, so that whether the
+	 * whole set can be answered exactly does not depend on which other exact requests came first.
+	 */
+	private static final int WHOLE_SET_MAX_SCANNED_ROWS = 2 * MAX_SCANNED_ROWS;
 	private static final int MAX_ALTERNATIVE_BRANCHES = 8;
 	private static final int MAX_ALTERNATIVE_FACTOR_OCCURRENCES = 32;
 	private static final long UNBOUND_ID = Long.MIN_VALUE;
@@ -763,6 +768,10 @@ final class LmdbFiniteJoinSurfaceEstimator {
 
 	static ScanBudget newScanBudget() {
 		return new ScanBudget(MAX_SCANNED_ROWS);
+	}
+
+	static ScanBudget newWholeSetScanBudget() {
+		return new ScanBudget(WHOLE_SET_MAX_SCANNED_ROWS);
 	}
 
 	private PatternIds patternIds(StatementPattern pattern, long[] row, VarSlots slots) throws IOException {

@@ -39,6 +39,12 @@ final class LmdbPlanningCutAwareCostSession implements PackedCostSession {
 	private final LmdbStatementIndexSelection statementIndexes;
 	/** Cut count when the planning that opened this session began. */
 	private final long planningMark;
+	/**
+	 * Whether this planning priced a leaf from a residual comparison bound (switch on): such a price ranks, it does not
+	 * predict the execution time, so the root has no execution estimate and the planning allowance stays at the
+	 * maximum, as for any unpriced root.
+	 */
+	private boolean comparisonOnlyPrice;
 
 	LmdbPlanningCutAwareCostSession(PackedCostSession delegate, long planningMark,
 			LmdbStatementIndexSelection statementIndexes) {
@@ -65,16 +71,30 @@ final class LmdbPlanningCutAwareCostSession implements PackedCostSession {
 	@Override
 	public void estimate(int relationId, PackedCostContext context, PackedCostEstimate output) {
 		delegate.estimate(relationId, context, output);
+		noteComparisonBound(output);
 	}
 
 	@Override
 	public void estimateLeaf(int relationId, PackedCostContext context, PackedCostEstimate output) {
 		delegate.estimateLeaf(relationId, context, output);
+		noteComparisonBound(output);
+	}
+
+	private void noteComparisonBound(PackedCostEstimate output) {
+		if (!comparisonOnlyPrice && output != null && LmdbPackedCostModel.residualComparisonBoundEnabled()
+				&& output.plannedDoubleMetric("plannedResidualScanComparisonBound", Double.NaN) >= 0.0d) {
+			comparisonOnlyPrice = true;
+		}
 	}
 
 	@Override
 	public void appendFactor(int relationId, PackedCostContext context, PackedCostEstimate output) {
 		delegate.appendFactor(relationId, context, output);
+	}
+
+	@Override
+	public boolean estimateSet(int relationId, PackedCostContext context, PackedCostEstimate output) {
+		return delegate.estimateSet(relationId, context, output);
 	}
 
 	@Override
@@ -114,7 +134,7 @@ final class LmdbPlanningCutAwareCostSession implements PackedCostSession {
 
 	@Override
 	public long estimatedRootExecutionNanos(double rootObjective, double rootRows) {
-		if (!Double.isFinite(rootObjective) || rootObjective < 0.0d) {
+		if (!Double.isFinite(rootObjective) || rootObjective < 0.0d || comparisonOnlyPrice) {
 			return -1L;
 		}
 		return (long) Math.ceil(LmdbNativeStaticPrior.modeledNanos(rootObjective));

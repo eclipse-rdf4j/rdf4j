@@ -84,13 +84,51 @@ class LmdbDeferredProviderFeedbackLifecycleTest {
 			assertTrue(entered.await(10, TimeUnit.SECONDS));
 			Filter filter = filter();
 			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				// An outcome is recordable only for a filter that carries the contract prepared against the actual
+				// source.
+				read.statistics().prepareFilterOutcome(filter, read.source(), null);
 				read.statistics().recordFilterOutcome(filter, 20L, 80L);
 			}
 			release.countDown();
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			var estimate = store.getBackingStore().getEvaluationStatistics().estimateFilterPass(filter);
+			// A qualified estimate is read through a current paired source, like the observation itself.
+			EvaluationStatistics.FilterPassEstimate estimate;
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				estimate = read.statistics().estimateFilterPass(filter);
+			}
 			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, estimate.getSource(),
 					"the pre-publication direct observation is not lost");
+			assertEquals(0.2d, estimate.getPassRatio(), 0.000_001d);
+			assertEquals(100L, estimate.getEvidenceCount());
+		} finally {
+			release.countDown();
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void directOutcomeAfterPublicationIsVisible(@TempDir(cleanup = CleanupMode.NEVER) Path path)
+			throws Exception {
+		CountDownLatch entered = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		LmdbStore store = new HeldStore(path, entered, release);
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try {
+			assertTrue(entered.await(10, TimeUnit.SECONDS));
+			release.countDown();
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			Filter filter = filter();
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				read.statistics().prepareFilterOutcome(filter, read.source(), null);
+				read.statistics().recordFilterOutcome(filter, 20L, 80L);
+			}
+			EvaluationStatistics.FilterPassEstimate estimate;
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				estimate = read.statistics().estimateFilterPass(filter);
+			}
+			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, estimate.getSource(),
+					"a prepared filter's outcome observed after publication is learned");
 			assertEquals(0.2d, estimate.getPassRatio(), 0.000_001d);
 			assertEquals(100L, estimate.getEvidenceCount());
 		} finally {

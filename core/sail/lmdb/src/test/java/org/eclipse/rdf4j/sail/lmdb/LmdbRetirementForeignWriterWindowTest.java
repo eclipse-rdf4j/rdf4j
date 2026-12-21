@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -163,13 +164,10 @@ class LmdbRetirementForeignWriterWindowTest {
 								cause.getMessage());
 					}
 				} else {
-					var expected = assertThrows(org.eclipse.rdf4j.repository.RepositoryException.class,
-							repository::shutDown);
-					Throwable cause = expected;
-					while (cause.getCause() != null) {
-						cause = cause.getCause();
-					}
-					assertEquals("LMDB store is closed or shutting down", cause.getMessage());
+					// The store was closed completely by the shutdown thread above (closeFailure is null). Closing a
+					// completed LmdbSailStore again is a no-op since de7d35f97b (`closeComplete`), so the repository's
+					// own shutdown finds nothing left to fail.
+					assertDoesNotThrow(repository::shutDown);
 				}
 			} catch (Exception | Error cleanup) {
 				if (primary == null) {
@@ -704,19 +702,26 @@ class LmdbRetirementForeignWriterWindowTest {
 			assertTrue(values.nativeCommitReached.await(10, TimeUnit.SECONDS));
 			assertTrue(awaitDictionaryResetOrCompletion(recovery, recovered));
 			recovery.interrupt();
-			Throwable failure = recovered.get(20, TimeUnit.SECONDS);
-			boolean committed = values.lastNativeCommitSucceeded();
+			// The reader reset after a durable native commit is not optional and waits uninterruptibly
+			// (ValueStore.writeLockAfterCommit, f0adec73f4): the interrupt neither abandons the reset nor ends the
+			// wait behind the held dictionary barrier. Once the reader lets go the reset completes, the owner reports
+			// its interruption and keeps its interrupt flag.
+			assertFalse(recovered.isDone(), "the reset must stay blocked behind the held dictionary barrier");
 			values.releaseMetadataBarrier.countDown();
 			assertNull(held.get(20, TimeUnit.SECONDS));
+			Throwable failure = recovered.get(20, TimeUnit.SECONDS);
+			boolean committed = values.lastNativeCommitSucceeded();
 			assertAll(
-					() -> assertNotNull(failure),
+					() -> assertTrue(failure instanceof IOException,
+							"the interrupted owner must report its interruption"),
 					() -> assertTrue(interruptedOnReturn.get()),
 					() -> assertTrue(committed),
 					() -> assertEquals(LmdbValue.UNKNOWN_ID, values.getId(orphan)),
 					() -> assertNull(values.currentWriterTransaction()),
 					() -> assertNull(backing.getTripleStore().currentWriterTransaction()));
-			assertThrows(IllegalStateException.class, () -> values.warmCompressedValueOverlay(options),
-					"failed reader reset must keep lookup proof closed");
+			// the completed reset reopened the lookup proof
+			values.warmCompressedValueOverlay(options);
+			assertNotNull(values.compressedValueOverlayStats());
 			var later = vf.createBNode("interrupted-proof-later");
 			values.startTransaction(true);
 			long laterId = values.storeValue(later);
@@ -1449,22 +1454,26 @@ class LmdbRetirementForeignWriterWindowTest {
 						closed.complete(failure);
 					}
 				});
-				Throwable recoveryFailure = recovered.get(20, TimeUnit.SECONDS);
-				recovery.join(TimeUnit.SECONDS.toMillis(20));
+				assertTrue(awaitValueCloseWaitOrCompletion(closer, closed), "the closer must reach its wait");
 				boolean closedWhileHeld = closed.isDone();
 				boolean environmentOpen = values.isNativeEnvironmentOpen();
 				boolean statementsOpen = backing.getTripleStore().isNativeEnvironmentOpen();
 				boolean directoryLocked = new org.eclipse.rdf4j.sail.helpers.DirectoryLockManager(directory.toFile())
 						.isLocked();
+				// The reader reset after a durable commit cannot be abandoned (ValueStore.writeLockAfterCommit,
+				// f0adec73f4): close cancels the retirement operation, but the owner stays behind the held barrier
+				// until the reader lets go and then reports that the store is closing.
+				assertFalse(recovered.isDone(), "the reset must stay blocked behind the held dictionary barrier");
 				values.releaseMetadataBarrier.countDown();
 				Throwable holderFailure = held.get(20, TimeUnit.SECONDS);
+				Throwable recoveryFailure = recovered.get(20, TimeUnit.SECONDS);
+				recovery.join(TimeUnit.SECONDS.toMillis(20));
 				Throwable closeFailure = closed.get(20, TimeUnit.SECONDS);
 				assertAll(
 						() -> assertTrue(recoveryFailure instanceof IOException,
 								"direct close must propagate retirement cancellation"),
-						() -> assertTrue(recoveryFailure.getCause() instanceof InterruptedException,
-								"the actual reset wait must report its interruption"),
-						() -> assertTrue(recoveryInterrupted.get(), "the reset owner must retain interruption"),
+						() -> assertEquals("LMDB store is closing", recoveryFailure.getMessage(),
+								"the retirement owner must report the close that cancelled it"),
 						() -> assertTrue(nativeCommitted,
 								"the first physical commit receipt must be recorded before reset"),
 						() -> assertTrue(generationAfter > generationBefore),
@@ -1598,6 +1607,13 @@ class LmdbRetirementForeignWriterWindowTest {
 				}
 			});
 			assertTrue(awaitNativeBeginOrCompletion(recovery, recovered), "the foreign writer must block native begin");
+			// The first native begin of the recovery is not necessarily the statement writer's: wait until its
+			// logical statement writer exists (the begin blocked behind the foreign writer belongs to it).
+			long fenceDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+			while (backing.getTripleStore().currentWriterTransaction() == null && !recovered.isDone()
+					&& System.nanoTime() < fenceDeadline) {
+				Thread.onSpinWait();
+			}
 			WriterTransaction statementOwner = backing.getTripleStore().currentWriterTransaction();
 			closer = Thread.ofPlatform().name("interrupted-direct-value-close").start(() -> {
 				try {
@@ -2233,16 +2249,18 @@ class LmdbRetirementForeignWriterWindowTest {
 			assertTrue(values.nativeCommitReached.await(10, TimeUnit.SECONDS));
 			assertTrue(awaitDictionaryResetOrCompletion(recovery, recovered));
 			recovery.interrupt();
+			// see interruptedResetKeepsLookupProofClosedUntilALaterCommitResetsReaders: the reset waits uninterruptibly
+			assertFalse(recovered.isDone(), "the reset must stay blocked behind the held dictionary barrier");
+			values.releaseMetadataBarrier.countDown();
+			assertNull(held.get(20, TimeUnit.SECONDS));
 			Throwable failure = recovered.get(20, TimeUnit.SECONDS);
 			boolean nativeCommitted = values.lastNativeCommitSucceeded();
 			long generationAfter = values.nativeCommitGeneration();
 			WriterTransaction statementWriter = backing.getTripleStore().currentWriterTransaction();
 			WriterTransaction dictionaryWriter = values.currentWriterTransaction();
-			values.releaseMetadataBarrier.countDown();
-			assertNull(held.get(20, TimeUnit.SECONDS));
 			var remaining = values.pollRetiredIds(Long.MAX_VALUE, 64);
 			assertAll(
-					() -> assertNotNull(failure, "interrupted reset must propagate its failure"),
+					() -> assertTrue(failure instanceof IOException, "interrupted reset must propagate its failure"),
 					() -> assertTrue(interruptedOnReturn.get(), "reset interruption must remain visible to its owner"),
 					() -> assertTrue(nativeCommitted,
 							"the already committed dictionary receipt must survive reset failure"),
@@ -2638,7 +2656,7 @@ class LmdbRetirementForeignWriterWindowTest {
 		Throwable primary = null;
 		try {
 			repository.init();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			LmdbSailStore backing = store.getBackingStore();
 			ProbeValues values = store.values.get();
 			values.startTransaction(true);

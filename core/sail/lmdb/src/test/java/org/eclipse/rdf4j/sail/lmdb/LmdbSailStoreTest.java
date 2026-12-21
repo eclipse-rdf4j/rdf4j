@@ -465,8 +465,12 @@ public class LmdbSailStoreTest {
 				assertEquals(secondSubject, iteration.next().getSubject());
 				assertFalse(iteration.hasNext());
 			}
-			verify(tripleStoreSpy, times(1)).getTriples(any(), anyLong(), anyLong(), anyLong(), anyLong(), anyBoolean(),
-					any(LmdbValueIdFilter.class));
+			// Since GH-6444 (2a80996e23) the statement source opens its cursor through the cancellation overload
+			// (a null cancellation for this plain lookup); the filter overload is no longer the entry point.
+			verify(tripleStoreSpy, times(1)).getTriples(any(), anyLong(), anyLong(), anyLong(), anyLong(),
+					anyBoolean(), nullable(NativeLmdbQuerySource.CursorCancellation.class));
+			verify(tripleStoreSpy, never()).getTriples(any(), anyLong(), anyLong(), anyLong(), anyLong(),
+					anyBoolean(), any(LmdbValueIdFilter.class));
 		} finally {
 			tripleStoreField.set(backingStore, originalTripleStore);
 		}
@@ -1604,7 +1608,10 @@ public class LmdbSailStoreTest {
 						.explain(Explanation.Level.Executed)
 						.toString();
 				assertEquals(actual, List.of("urn:s3", "urn:s2", "urn:s1"), subjects);
-				assertTrue(actual, actual.contains("indexName=posc"));
+				// The pattern's own indexName is the planner's pick among equally long prefixes (psoc comes first in
+				// the configured list); the access that satisfies the requested object order is chosen when the
+				// cursor is opened and reported as the SELECTED_LMDB reason of the executed plan.
+				assertTrue(actual, actual.contains("SELECTED_LMDB[") && actual.contains("index=posc]"));
 			}
 		} finally {
 			orderedRepo.shutDown();

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -40,7 +41,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
+// Pins the planner allowance to counted work: an allowance measured in wall-clock time shrinks under load, and a search
+// that ends early never reaches the stored-range anchor rewrite this suite pins.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbNativeKernelRangeTest {
 
 	private static final String EX = "http://example.com/";
@@ -114,6 +119,16 @@ class LmdbNativeKernelRangeTest {
 				connection.add(subject, observation, observed);
 				connection.add(observed, observationValue, vf.createLiteral(i));
 			}
+		}
+		// The range-to-values rewrite reads the predicate-object domain facts that the store publishes after it opens,
+		// and the plan needs the published statistics generation: a query planned before either is ready keeps the
+		// range residual and takes the outgoing route (no finite rewrite domain, plan completeness unchanged).
+		LmdbStore store = (LmdbStore) repository.getSail();
+		try {
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 60, TimeUnit.SECONDS);
+			LmdbFrontierTestAccess.settle(store, 60, TimeUnit.SECONDS);
+		} catch (IOException | InterruptedException failure) {
+			throw new IllegalStateException("the store did not settle", failure);
 		}
 	}
 

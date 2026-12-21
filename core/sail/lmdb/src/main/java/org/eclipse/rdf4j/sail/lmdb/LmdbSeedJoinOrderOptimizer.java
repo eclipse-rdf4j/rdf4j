@@ -18,18 +18,25 @@ import java.util.Map;
 
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
+import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryJoinOptimizer;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 
 /**
- * Orders the statement patterns of a join before the plan search sees them, by the cardinality of each pattern and the
- * variables the patterns before it bind, as the generic join optimizer does.
+ * Orders the statement patterns and property paths of a join before the plan search sees them, by the cardinality of
+ * each and the variables the operands before it bind, as the generic join optimizer does.
  *
  * <p>
  * The search prices the plan of the tree it is given first and improves on it for as long as its allowance lasts. A
@@ -42,10 +49,15 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
  * regret workload it was the better for starting from the written order (see {@code LmdbPlanRegretHarnessTest}).
  *
  * <p>
- * Only a join of nothing but statement patterns is ordered. Such a join has the same solutions in every order. A join
- * with any other operand keeps the order it was written in: a sub-select, a single-use list of rows or an operand that
- * reads what the operands before it bound can depend on its place, and the search knows those rules where this step
- * does not.
+ * Only a join of nothing but statement patterns and property paths is ordered. Such a join is one the generic optimizer
+ * and the search both order freely. A path counts with the filter the parser puts on {@code ?s :p* ?s}, which reads
+ * nothing but the two ends of its path. A join with any other operand keeps the order it was written in: a sub-select,
+ * a single-use list of rows or an operand that reads what the operands before it bound can depend on its place, and the
+ * search knows those rules where this step does not.
+ *
+ * <p>
+ * Without the paths a query that writes its path first starts the search at a plan that walks the path from every node
+ * of the store, and a search that is stopped at its first plan runs it.
  *
  * <p>
  * The generic optimizer works on a copy of the patterns, and only the order it finds is taken over. It writes the size
@@ -63,6 +75,9 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 	/** Set to {@code false} to give the search the joins in the order of the query text. */
 	static final String ENABLED_PROPERTY = "rdf4j.optimizer.lmdb.seedJoinOrder";
 
+	/** Set to {@code false} to order only joins of nothing but statement patterns. */
+	static final String PATHS_PROPERTY = "rdf4j.optimizer.lmdb.seedJoinOrder.paths";
+
 	private final QueryJoinOptimizer order;
 
 	LmdbSeedJoinOrderOptimizer(EvaluationStatistics statistics) {
@@ -79,12 +94,17 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 		if (LmdbCascadesOptimizer.exactSearchConfigured()) {
 			return;
 		}
+		boolean paths = !"false".equalsIgnoreCase(System.getProperty(PATHS_PROPERTY));
 		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			public void meet(Join join) {
-				List<StatementPattern> patterns = new ArrayList<>();
-				if (collectPatterns(join, patterns)) {
-					reorder(join, patterns, dataset, bindings);
+				List<TupleExpr> operands = new ArrayList<>();
+				if (collectOperands(join, operands, paths)) {
+					reorder(join, operands, dataset, bindings);
+					for (TupleExpr operand : operands) {
+						// The expression a path repeats can hold a join of its own.
+						operand.visitChildren(this);
+					}
 				} else {
 					super.meet(join);
 				}
@@ -92,26 +112,60 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 		});
 	}
 
-	/** The operands of a join whose operands are all statement patterns, in the order they are written. */
-	private static boolean collectPatterns(Join join, List<StatementPattern> patterns) {
-		return collectPatterns(join.getLeftArg(), patterns) && collectPatterns(join.getRightArg(), patterns);
+	/** The operands of a join whose operands are all patterns or paths, in the order they are written. */
+	private static boolean collectOperands(Join join, List<TupleExpr> operands, boolean paths) {
+		return collectOperands(join.getLeftArg(), operands, paths)
+				&& collectOperands(join.getRightArg(), operands, paths);
 	}
 
-	private static boolean collectPatterns(TupleExpr operand, List<StatementPattern> patterns) {
-		if (operand.getClass() == StatementPattern.class) {
-			patterns.add((StatementPattern) operand);
+	private static boolean collectOperands(TupleExpr operand, List<TupleExpr> operands, boolean paths) {
+		if (operand.getClass() == StatementPattern.class || paths && isPath(operand)) {
+			operands.add(operand);
 			return true;
 		}
 		// A join that opens a scope of its own is one operand of its parent, and not a pattern.
 		return operand.getClass() == Join.class && !((Join) operand).isVariableScopeChange()
-				&& !operand.isIndependentInputScope() && collectPatterns((Join) operand, patterns);
+				&& !operand.isIndependentInputScope() && collectOperands((Join) operand, operands, paths);
 	}
 
-	private void reorder(Join join, List<StatementPattern> patterns, Dataset dataset, BindingSet bindings) {
-		Map<StatementPattern, StatementPattern> originals = new IdentityHashMap<>();
+	/** A property path in the scope of its join, alone or under a filter that compares its two ends. */
+	private static boolean isPath(TupleExpr operand) {
+		if (opensScope(operand) || operand.isIndependentInputScope()) {
+			return false;
+		}
+		if (operand.getClass() == ArbitraryLengthPath.class || operand.getClass() == ZeroLengthPath.class) {
+			return true;
+		}
+		if (operand.getClass() != Filter.class) {
+			return false;
+		}
+		Filter filter = (Filter) operand;
+		if (filter.getArg().getClass() != ArbitraryLengthPath.class || opensScope(filter.getArg())
+				|| !(filter.getCondition() instanceof SameTerm)) {
+			return false;
+		}
+		ArbitraryLengthPath path = (ArbitraryLengthPath) filter.getArg();
+		SameTerm sameTerm = (SameTerm) filter.getCondition();
+		return isEnd(sameTerm.getLeftArg(), path) && isEnd(sameTerm.getRightArg(), path);
+	}
+
+	private static boolean opensScope(TupleExpr operand) {
+		return operand instanceof VariableScopeChange && ((VariableScopeChange) operand).isVariableScopeChange();
+	}
+
+	private static boolean isEnd(Object compared, ArbitraryLengthPath path) {
+		if (!(compared instanceof Var) || ((Var) compared).hasValue()) {
+			return false;
+		}
+		String name = ((Var) compared).getName();
+		return name.equals(path.getSubjectVar().getName()) || name.equals(path.getObjectVar().getName());
+	}
+
+	private void reorder(Join join, List<TupleExpr> patterns, Dataset dataset, BindingSet bindings) {
+		Map<TupleExpr, TupleExpr> originals = new IdentityHashMap<>();
 		TupleExpr copies = null;
-		for (StatementPattern pattern : patterns) {
-			StatementPattern copy = pattern.clone();
+		for (TupleExpr pattern : patterns) {
+			TupleExpr copy = pattern.clone();
 			originals.put(copy, pattern);
 			copies = copies == null ? copy : new Join(copies, copy);
 		}
@@ -120,14 +174,20 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 		// do not make the cached plan one that has to be made again.
 		LmdbPlanningReadLog.unrecorded(() -> order.optimize(holder, dataset, bindings));
 
-		List<StatementPattern> ordered = new ArrayList<>(patterns.size());
+		List<TupleExpr> ordered = new ArrayList<>(patterns.size());
 		holder.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
-			public void meet(StatementPattern copy) {
-				ordered.add(originals.get(copy));
+			protected void meetNode(QueryModelNode node) {
+				TupleExpr original = originals.remove(node);
+				if (original != null) {
+					// An operand is taken whole: what is inside a path is not an operand of the join.
+					ordered.add(original);
+				} else {
+					super.meetNode(node);
+				}
 			}
 		});
-		if (ordered.size() != patterns.size() || ordered.contains(null)) {
+		if (ordered.size() != patterns.size() || !originals.isEmpty()) {
 			// Not the patterns that went in: the written order stands.
 			return;
 		}
@@ -144,7 +204,7 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 		join.setRightArg(ordered.get(last));
 	}
 
-	private static boolean sameOrder(List<StatementPattern> ordered, List<StatementPattern> written) {
+	private static boolean sameOrder(List<TupleExpr> ordered, List<TupleExpr> written) {
 		for (int index = 0; index < written.size(); index++) {
 			if (ordered.get(index) != written.get(index)) {
 				return false;

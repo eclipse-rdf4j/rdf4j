@@ -12,5 +12,15 @@
 
 package org.eclipse.rdf4j.sail.lmdb.sketch;
 
-public record PatternFilterSampleEstimate(double passRatio, long sampleSize) {
+/**
+ * A sampled filter pass ratio.
+ *
+ * @param census whether the sample read the whole population of its statement pattern (nothing drawn, nothing cut), so
+ *               that it is a function of the committed data and not of a draw
+ */
+public record PatternFilterSampleEstimate(double passRatio, long sampleSize, boolean census) {
+
+	public PatternFilterSampleEstimate(double passRatio, long sampleSize) {
+		this(passRatio, sampleSize, false);
+	}
 }

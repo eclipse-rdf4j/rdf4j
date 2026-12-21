@@ -1780,6 +1780,7 @@ class LmdbNativeFilterAttemptCompletionTest {
 			QueryEvaluationContext context = new QueryEvaluationContext.Minimal((Dataset) null);
 			var triples = new SailDatasetTripleTermSource(fixture.repository.getValueFactory(), fixture.dataset);
 			var strategy = new LmdbNativeEvaluationStrategy(triples, null, null, 0L, fixture.statistics, false);
+			strategy.setQueryExecutionPolicy(fixture.store.getQueryExecutionPolicy());
 			var compiled = LmdbNativeAggregateCompiler.compileRoot(grouped.get(), context, strategy,
 					(NativeLmdbQuerySource) fixture.dataset);
 			assertThat(compiled.isSupported()).isTrue();
@@ -4260,7 +4261,7 @@ class LmdbNativeFilterAttemptCompletionTest {
 				List<String> rows = parallelOwnershipOpening(fixture, false, false, new AtomicInteger(), null,
 						true, false, false, null, probe);
 				assertThat(rows).isEmpty();
-				assertIncomplete(fixture.statistics);
+				assertIncompleteOrWholeInput(fixture.statistics, 128);
 			} finally {
 				probe.workerClosing.countDown();
 			}
@@ -5062,6 +5063,27 @@ class LmdbNativeFilterAttemptCompletionTest {
 		assertThat(statistics.rawCalls).as("native completion never uses the raw overload").hasValue(0);
 	}
 
+	/**
+	 * A close that races with the workers may arrive after the single morsel holding the whole input was already
+	 * decided and its producer had enqueued its end marker: the filter then really saw its entire input and the census
+	 * is complete. What must never happen is a complete observation of a partial population, so a complete observation
+	 * has to account for exactly the {@code inputRows} rows of the filter's input (the fixture's statement count, one
+	 * decision per row); every other observation is incomplete and says why.
+	 */
+	private static void assertIncompleteOrWholeInput(RecordingStatistics statistics, long inputRows) {
+		assertThat(statistics.typed).isNotEmpty().allSatisfy(observation -> {
+			if (observation.completed()) {
+				assertThat(observation.passedCount() + observation.filteredCount())
+						.as("a complete population is the whole filter input, never a part of it")
+						.isEqualTo(inputRows);
+				assertThat(observation.poisonReason()).isEmpty();
+			} else {
+				assertThat(observation.poisonReason()).isNotEmpty();
+			}
+		});
+		assertThat(statistics.rawCalls).hasValue(0);
+	}
+
 	private static void assertIncomplete(RecordingStatistics statistics) {
 		assertThat(statistics.typed).isNotEmpty().allSatisfy(observation -> {
 			assertThat(observation.completed()).isFalse();
@@ -5140,6 +5162,7 @@ class LmdbNativeFilterAttemptCompletionTest {
 		QueryEvaluationStep quarterStep(boolean summary) {
 			var source = new SailDatasetTripleTermSource(repository.getValueFactory(), dataset);
 			var strategy = new LmdbNativeEvaluationStrategy(source, null, null, 0L, statistics, false);
+			strategy.setQueryExecutionPolicy(store.getQueryExecutionPolicy());
 			var root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
 					"SELECT ?s ?v WHERE { ?s <urn:native-attempt:p> ?v FILTER(<" + function.getURI() + ">(?v)) }",
 					null).getTupleExpr();

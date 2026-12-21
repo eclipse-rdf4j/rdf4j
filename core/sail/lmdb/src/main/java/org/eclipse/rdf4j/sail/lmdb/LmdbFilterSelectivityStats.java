@@ -414,6 +414,19 @@ class LmdbFilterSelectivityStats
 		reset();
 	}
 
+	/**
+	 * Records a durable commit whose own publication did not complete. Readers of the published state still read what
+	 * this evidence describes, so it is kept; the stamp advances so a persisted sidecar is validated against the data,
+	 * and the next published commit resets the evidence as usual.
+	 */
+	synchronized void recordUnpublishedStoreMutation(long committedStatementMutationStamp) {
+		LearnedStateObserver observer = learnedStateObserver;
+		if (observer != null) {
+			observer.storeMutationRecorded(committedStatementMutationStamp);
+		}
+		advanceAppliedStatementMutationStamp(committedStatementMutationStamp);
+	}
+
 	@Override
 	public synchronized void recordCall(PatternKey key) {
 		// not used for filter selectivity
@@ -447,11 +460,23 @@ class LmdbFilterSelectivityStats
 
 	synchronized void recordFilterOutcome(Filter filter, long passedCount, long filteredCount,
 			LmdbFeedbackReadAuthority.Publication publication) {
+		recordFilterOutcome(filter, passedCount, filteredCount, publication, false, 0L);
+	}
+
+	/**
+	 * @param completeExact whether the filter ran to exhaustion over its whole input
+	 * @param dataRevision  the data revision of the observation, see
+	 *                      {@link #recordPreparedFilterOutcome(PreparedFilterOutcome, long, long, boolean, long)}
+	 */
+	synchronized void recordFilterOutcome(Filter filter, long passedCount, long filteredCount,
+			LmdbFeedbackReadAuthority.Publication publication, boolean completeExact, long dataRevision) {
 		publication.publishPrepared(() -> {
 			StatementPattern legacyPattern = filter == null ? null
 					: LmdbEstimatorExpressionSupport.basePattern(filter.getArg());
 			PreparedFilterOutcome prepared = prepareFilterOutcome(filter, legacyPattern, passedCount, filteredCount);
-			return prepared == null ? null : () -> recordPreparedFilterOutcome(prepared, passedCount, filteredCount);
+			return prepared == null ? null
+					: () -> recordPreparedFilterOutcome(prepared, passedCount, filteredCount, completeExact,
+							dataRevision);
 		}, () -> recordFilterOutcome(filter, passedCount, filteredCount));
 	}
 
@@ -505,18 +530,44 @@ class LmdbFilterSelectivityStats
 	/** Same nonblocking publication/monitor order as the ordinary prepared legacy path. */
 	synchronized void recordPreparedFilterOutcome(PreparedFilterOutcome prepared, long passedCount, long filteredCount,
 			LmdbFeedbackReadAuthority.Publication publication) {
+		recordPreparedFilterOutcome(prepared, passedCount, filteredCount, publication, false, 0L);
+	}
+
+	/**
+	 * @param completeExact whether the filter ran to exhaustion over its whole input (a complete exact observation)
+	 * @param dataRevision  the data revision the observation was made on; an identical complete observation on the same
+	 *                      revision is a repeat of one fact, see {@link FrontierLearningModel.ExactRepeatMode}
+	 */
+	synchronized void recordPreparedFilterOutcome(PreparedFilterOutcome prepared, long passedCount, long filteredCount,
+			LmdbFeedbackReadAuthority.Publication publication, boolean completeExact, long dataRevision) {
 		if (prepared == null || !adaptiveEvidenceAllowed() || passedCount <= 0L && filteredCount <= 0L) {
 			return;
 		}
-		publication.publishPrepared(() -> () -> recordPreparedFilterOutcome(prepared, passedCount, filteredCount),
-				() -> recordPreparedFilterOutcome(prepared, passedCount, filteredCount));
+		publication.publishPrepared(
+				() -> () -> recordPreparedFilterOutcome(prepared, passedCount, filteredCount, completeExact,
+						dataRevision),
+				() -> recordPreparedFilterOutcome(prepared, passedCount, filteredCount, completeExact,
+						dataRevision));
 	}
 
 	private void recordPreparedFilterOutcome(PreparedFilterOutcome prepared, long passedCount, long filteredCount) {
+		recordPreparedFilterOutcome(prepared, passedCount, filteredCount, false, 0L);
+	}
+
+	/** Package-private so the repeat rule is testable without a publication; the callers hold the monitor. */
+	void recordPreparedFilterOutcome(PreparedFilterOutcome prepared, long passedCount, long filteredCount,
+			boolean completeExact, long dataRevision) {
 		boolean changed = false;
 		FilterSurfaceKey exact = prepared.exact();
 		FilterSurfaceKey generalized = prepared.generalized();
 		if (reserveLearnedSurfaceCells(exact, generalized)) {
+			FilterSurfaceKey primary = exact != null ? exact : generalized;
+			if (primary != null && FrontierLearningModel.exactRepeatMode() != FrontierLearningModel.ExactRepeatMode.OFF
+					&& learnedSurfaceCell(primary).noteExactRun(completeExact, passedCount, filteredCount,
+							dataRevision)) {
+				// A repeat of the cell's last complete exact observation beyond the gate's minimum: no information.
+				return;
+			}
 			if (exact != null) {
 				learnedSurfaceCell(exact).add(passedCount, filteredCount);
 				changed = true;
@@ -776,7 +827,7 @@ class LmdbFilterSelectivityStats
 			boolean available = adaptiveEvidenceAllowed();
 			SampledPassRatio cached = available ? sampledByFilter.get(key) : null;
 			PatternFilterSampleEstimate estimate = isUsableSampledPassRatio(cached)
-					? new PatternFilterSampleEstimate(cached.passRatio, cached.reportedSampleSize())
+					? new PatternFilterSampleEstimate(cached.passRatio, cached.reportedSampleSize(), cached.census)
 					: new PatternFilterSampleEstimate(-1.0d, -1L);
 			LmdbPlanningReadLog.cachedSample(this, key.patternKey(), key.filterKey(), estimate, !available);
 			return estimate;
@@ -789,7 +840,7 @@ class LmdbFilterSelectivityStats
 				? sampledByFilter.get(new PatternFilterKey(patternKey, filterKey))
 				: null;
 		return isUsableSampledPassRatio(cached)
-				? new PatternFilterSampleEstimate(cached.passRatio, cached.reportedSampleSize())
+				? new PatternFilterSampleEstimate(cached.passRatio, cached.reportedSampleSize(), cached.census)
 				: new PatternFilterSampleEstimate(-1.0d, -1L);
 	}
 
@@ -843,7 +894,7 @@ class LmdbFilterSelectivityStats
 		}
 
 		cacheSampleIfCurrent(key, sampled, revision);
-		return new PatternFilterSampleEstimate(sampled.passRatio, sampled.reportedSampleSize());
+		return new PatternFilterSampleEstimate(sampled.passRatio, sampled.reportedSampleSize(), sampled.census);
 	}
 
 	private synchronized long currentStatisticsRevision() {
@@ -856,6 +907,7 @@ class LmdbFilterSelectivityStats
 			dirty = true;
 			if (!sampled.equals(previous)) {
 				planningRevision++;
+				LmdbPlanningReadLog.ownFilterRevisionMove();
 			}
 		}
 	}
@@ -1628,8 +1680,9 @@ class LmdbFilterSelectivityStats
 				return null;
 			}
 			boolean truncated = scannedRows[0] < exactPopulation;
+			// The whole population was read and evaluated: the ratio is a function of the committed data alone.
 			return new SampledPassRatio((double) passed / samples.size(), samples.size(), truncated,
-					view.isCurrentForStatistics());
+					view.isCurrentForStatistics(), !truncated);
 		}
 
 		boolean useStrata = stratifiedSamplingEnabled();
@@ -2733,6 +2786,30 @@ class LmdbFilterSelectivityStats
 		private long passedCount;
 		private long filteredCount;
 		private int leases;
+		/* The run of identical complete exact observations on one data revision; not persisted. */
+		private long runPassed;
+		private long runFiltered;
+		private long runRevision;
+		private int runLength;
+
+		/** Records an observation in the run; true when it repeats the run beyond the gate's minimum. */
+		private boolean noteExactRun(boolean completeExact, long passed, long filtered, long dataRevision) {
+			if (!completeExact) {
+				runLength = 0;
+				return false;
+			}
+			if (runLength > 0 && passed == runPassed && filtered == runFiltered && dataRevision == runRevision) {
+				if (runLength < Integer.MAX_VALUE) {
+					runLength++;
+				}
+			} else {
+				runPassed = passed;
+				runFiltered = filtered;
+				runRevision = dataRevision;
+				runLength = 1;
+			}
+			return runLength > FrontierLearningModel.minimumExactObservations();
+		}
 
 		private void add(long passedCount, long filteredCount) {
 			this.passedCount += Math.max(0L, passedCount);
@@ -2764,7 +2841,12 @@ class LmdbFilterSelectivityStats
 		}
 	}
 
-	private record SampledPassRatio(double passRatio, int sampleSize, boolean truncated, boolean cacheableSnapshot) {
+	private record SampledPassRatio(double passRatio, int sampleSize, boolean truncated, boolean cacheableSnapshot,
+			boolean census) {
+
+		private SampledPassRatio(double passRatio, int sampleSize, boolean truncated, boolean cacheableSnapshot) {
+			this(passRatio, sampleSize, truncated, cacheableSnapshot, false);
+		}
 
 		/*
 		 * An index-order prefix sample that stopped before covering the pattern's range is systematically biased when

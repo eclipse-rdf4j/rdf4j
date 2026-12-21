@@ -65,6 +65,8 @@ class ServiceQueryEvaluationStepTelemetryTest {
 
 		FederatedService federatedService = mock(FederatedService.class);
 		when(federatedService.ask(eq(service), any(BindingSet.class), eq(service.getBaseURI()))).thenReturn(true);
+		// The evaluator passes its context; the context overload of the interface defaults to the context-free one.
+		when(federatedService.ask(any(), any(), any(), any(ServiceEvaluationContext.class))).thenCallRealMethod();
 		FederatedServiceResolver resolver = mock(FederatedServiceResolver.class);
 		when(resolver.getService("http://example.com/service")).thenReturn(federatedService);
 

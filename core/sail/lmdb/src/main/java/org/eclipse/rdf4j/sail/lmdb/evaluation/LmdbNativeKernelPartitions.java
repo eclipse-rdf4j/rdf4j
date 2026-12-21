@@ -457,8 +457,17 @@ final class LmdbNativeKernelPartitions {
 		}
 		// Composite nodes hide producers inside their arms; anything that can carry a nested scan is treated as a
 		// possible second reader rather than walked, because a missed arm would corrupt results silently.
-		if (node instanceof LmdbNativeKernelIr.Union || node instanceof LmdbNativeKernelIr.Exists
-				|| node instanceof LmdbNativeKernelIr.Intersect) {
+		if (node instanceof LmdbNativeKernelIr.Exists exists) {
+			// A witness runs its own sub-pipeline over its own scan sites: only a read of the root's site would
+			// inherit the worker's partition bound.
+			for (Node inner : exists.pipeline) {
+				if (scanSiteUsed(inner, rootScan)) {
+					return true;
+				}
+			}
+			return false;
+		}
+		if (node instanceof LmdbNativeKernelIr.Union || node instanceof LmdbNativeKernelIr.Intersect) {
 			return true;
 		}
 		return false;

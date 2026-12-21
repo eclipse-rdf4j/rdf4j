@@ -179,7 +179,8 @@ class LmdbIndependentFiniteAnchorJoinPlanningTest {
 								.getStringMetricPlanned(TelemetryMetricNames.PLANNED_ESTIMATE_SOURCE))
 						.allMatch(source -> source != null && source.startsWith("frontier-v2-")
 								|| "lmdb-frontier".equals(source)
-								|| "lmdb-finite-binding-lookup".equals(source)),
+								|| "lmdb-finite-binding-lookup".equals(source)
+								|| source != null && source.startsWith(LmdbPackedCostModel.FINITE_DOMAIN_EXACT_SOURCE)),
 						"Frontier leaves must keep either sampled provenance or stronger exact-access provenance. plan="
 								+ optimized);
 			}

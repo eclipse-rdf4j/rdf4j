@@ -180,16 +180,40 @@ final class NativeAliasJoinPlan implements SlotPlan {
 	static SlotPlan create(JoinPlan original) {
 		SlotPlan left = original.left;
 		SlotPlan right = original.right;
-		if (!(left instanceof ExtensionPlan) || !movable(right)
+		// Conditions that sit above the alias copies but read none of the aliases select the same rows below them.
+		List<FilterPlan> above = new ArrayList<>();
+		SlotPlan extended = left;
+		while (extended instanceof FilterPlan filter && filter.filterMask >= 0L) {
+			above.add(filter);
+			extended = filter.arg;
+		}
+		if (!(extended instanceof ExtensionPlan) || !movable(right)
 				|| (SlotPlan.fixedValueOutputMask(left) & right.producedMask()) != 0L
 				|| (SlotPlan.fixedValueOutputMask(right) & left.producedMask()) != 0L) {
 			return original;
 		}
 		List<CopyBinding[]> layers = new ArrayList<>();
-		SlotPlan base = left;
+		SlotPlan base = extended;
 		while (base instanceof ExtensionPlan extension) {
 			layers.add(0, extension.copies);
 			base = extension.arg;
+		}
+		if (!above.isEmpty()) {
+			long aliased = 0L;
+			for (CopyBinding[] layer : layers) {
+				for (CopyBinding copy : layer) {
+					aliased |= copy.targetSlot < 0 ? 0L : 1L << copy.targetSlot;
+				}
+			}
+			for (FilterPlan filter : above) {
+				if ((filter.filterMask & aliased) != 0L) {
+					return original;
+				}
+			}
+			for (int i = above.size() - 1; i >= 0; i--) {
+				FilterPlan filter = above.get(i);
+				base = new FilterPlan(base, filter.filter, filter.filterMask, filter.termKindFilter);
+			}
 		}
 		if (!movable(base)) {
 			return original;

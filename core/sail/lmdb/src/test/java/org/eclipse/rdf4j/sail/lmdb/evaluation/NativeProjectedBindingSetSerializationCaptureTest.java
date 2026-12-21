@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
 /** Captures the actual detached native BindingSet bytes supplied by the public repository result path. */
@@ -128,6 +129,7 @@ class NativeProjectedBindingSetSerializationCaptureTest {
 	}
 
 	@Test
+	@EnabledIfSystemProperty(named = "rdf4j.nativeProjectedRowPreimage", matches = ".+")
 	void preservedSailRowStreamCanBeReadWithoutChangingItsBytes() throws Exception {
 		Path serializedPath = Path.of(System.getProperty("rdf4j.nativeProjectedRowPreimage"));
 		byte[] serialized = Files.readAllBytes(serializedPath);

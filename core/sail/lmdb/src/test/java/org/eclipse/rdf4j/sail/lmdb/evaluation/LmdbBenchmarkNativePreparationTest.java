@@ -66,6 +66,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbBenchmarkQueryPlan;
 import org.eclipse.rdf4j.sail.lmdb.LmdbEvaluationStrategy;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryOptimizerPipeline;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.NativeExecutionObservation;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -74,6 +75,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+@org.junitpioneer.jupiter.SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbBenchmarkNativePreparationTest {
 	private static final String ROOT_QUERY = """
 			SELECT ?s ?n ?v WHERE {
@@ -99,7 +101,8 @@ class LmdbBenchmarkNativePreparationTest {
 		RecordingFactory factory = new RecordingFactory();
 		LmdbStore store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(false));
+				.setSketchEstimatorEnabled(false)
+				.setOptimizerSamplingMaxMillis(30_000L));
 		store.setEvaluationStrategyFactory(factory);
 		SailRepository repository = new SailRepository(store);
 		try {
@@ -333,6 +336,34 @@ class LmdbBenchmarkNativePreparationTest {
 				}
 				assertNull(NativeExecutionObservation.current());
 				assertEquals(NativeExecutionObservation.Coverage.UNOBSERVED, enclosing.snapshot().coverage());
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	/**
+	 * A narrower projection runs under the projection boundary: the rows step runs in a child evaluation context. Its
+	 * native row region must still be reported to the receipt of the evaluation it runs for.
+	 */
+	@Test
+	void aProjectionBoundaryEvaluationReportsItsRowRegion(@TempDir File directory) {
+		RecordingFactory factory = new RecordingFactory(true);
+		LmdbStore store = nativeStore(directory, factory);
+		SailRepository repository = new SailRepository(store);
+		try {
+			repository.init();
+			try (var connection = repository.getConnection()) {
+				ValueFactory values = repository.getValueFactory();
+				seed(connection, values);
+				try (LmdbBenchmarkQueryPlan plan = LmdbBenchmarkQueryPlan.prepare(store, connection,
+						"SELECT ?s ?w WHERE { ?s <urn:benchmark-native:p> ?n OPTIONAL { ?s <urn:benchmark-native:q> ?w } }",
+						0, true,
+						LmdbBenchmarkQueryPlan.RuntimeTelemetryMode.SAMPLED_FULL);
+						var complete = plan.evaluateObserved(64, 64)) {
+					assertEquals(2, drainInScope(complete.result(), null).size());
+					assertRowTerminal(complete.snapshot(), NativeExecutionObservation.Phase.COMPLETED);
+				}
 			}
 		} finally {
 			repository.shutDown();
@@ -934,6 +965,16 @@ class LmdbBenchmarkNativePreparationTest {
 				values.createLiteral(1.0d));
 		connection.add(values.createIRI("urn:benchmark-native:b"), values.createIRI("urn:benchmark-native:p"),
 				values.createLiteral(2.0d));
+		// Plans (and with them the row route) depend on the store's statistics: wait until the start-up worker and the
+		// statistics maintenance have settled, or the first plan is priced from structural defaults.
+		try {
+			LmdbTestUtil.awaitBackgroundMaintenance(
+					(LmdbStore) ((org.eclipse.rdf4j.repository.sail.SailRepository) connection.getRepository())
+							.getSail(),
+					30, java.util.concurrent.TimeUnit.SECONDS);
+		} catch (Exception interrupted) {
+			throw new AssertionError(interrupted);
+		}
 	}
 
 	private static List<BindingSet> rootRows(ValueFactory values) {

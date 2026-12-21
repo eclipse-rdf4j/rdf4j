@@ -56,6 +56,33 @@ class LmdbNativeKernelPartitionSafetyTest {
 	}
 
 	@Test
+	void rootScanStaysPartitionableUnderAWitnessThatReadsAnotherScanSite() {
+		LmdbNativeKernelIr.ScanQuad root = scan(0, 0);
+		assertEquals(0, LmdbNativeKernelPartitions.partitionableRootScan(
+				List.of(root, new Exists(false, List.of(scan(1, 1))))),
+				"a witness over its own scan site does not see the root's partition bound");
+		assertEquals(0, LmdbNativeKernelPartitions.partitionableRootScan(
+				List.of(root, new Exists(true, List.of(scan(1, 1), new Exists(false, List.of(scan(2, 2))))))),
+				"nested witnesses are walked as well");
+	}
+
+	@Test
+	void rootScanIsNotPartitionableWhenAWitnessReadsItsSite() {
+		LmdbNativeKernelIr.ScanQuad root = scan(0, 0);
+		assertEquals(-1, LmdbNativeKernelPartitions.partitionableRootScan(
+				List.of(root, new Exists(false, List.of(scan(0, 1))))),
+				"a witness over the root's own scan site would inherit the worker's slice");
+		assertEquals(-1, LmdbNativeKernelPartitions.partitionableRootScan(
+				List.of(root, new Exists(false, List.of(scan(1, 1), new Exists(true, List.of(scan(0, 2))))))),
+				"a nested witness over the root's own scan site would inherit the worker's slice");
+	}
+
+	private static LmdbNativeKernelIr.ScanQuad scan(int site, int column) {
+		return new LmdbNativeKernelIr.ScanQuad(site,
+				new Operand[] { null, Operand.constant(0), null, null }, new int[] { column, -1, -1, -1 });
+	}
+
+	@Test
 	void sipDomainReadersRespectAdjacencyAndDomainPartitionAliases() {
 		EnumerateAdjKeys adjacencyRoot = new EnumerateAdjKeys(FIXED_ADJACENCY, 0, 1);
 		assertAll(

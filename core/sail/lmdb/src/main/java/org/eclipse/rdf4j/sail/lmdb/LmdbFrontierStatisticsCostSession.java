@@ -227,6 +227,12 @@ final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
 	}
 
 	@Override
+	public boolean estimateSet(int relationId, PackedCostContext context, PackedCostEstimate output) {
+		requireCurrentRead();
+		return delegate.estimateSet(relationId, context, output);
+	}
+
+	@Override
 	public boolean wantsSelectedInput(int relationId) {
 		return mappedCostModel.wantsSelectedInput(query, relationId);
 	}

@@ -121,6 +121,85 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 		ADMITTED_PROVEN_REPEAT
 	}
 
+	/** Kill switch of the replacement of never-served families by a first sighting (default on). */
+	static final String REPLACE_NEVER_SERVED_PROPERTY = "rdf4j.optimizer.lmdb.planCache.replaceNeverServed";
+	/**
+	 * Kill switch: {@code false} restores the earlier rule in which a family's read log lives in the budget's slack and
+	 * is dropped first whenever a charge needs room (see {@link #logsWithFamily}). Read once per cache.
+	 */
+	static final String LOGS_WITH_FAMILY_PROPERTY = "rdf4j.optimizer.lmdb.planCache.logsChargedWithFamily";
+
+	/**
+	 * Why a planned request did not become (or replace) a resident plan family, counted per request and named on the
+	 * plan ({@code optimizer.planCacheAdmission}). NONE: the build was published.
+	 */
+	enum AdmissionDecline {
+		NONE,
+		/** The cache is switched off. */
+		DISABLED,
+		/** No source, context or revision supplier: the request is not cacheable at all. */
+		NOT_APPLICABLE,
+		/**
+		 * The pipeline could not build a cache context for the request (the dataset or bindings are not identifiable).
+		 */
+		NO_CONTEXT,
+		/** The revision moved between the request's capture and the start of its lookup. */
+		REVISION_MOVED_BEFORE_PLANNING,
+		/** The request's context holds state that cannot be retained. */
+		CONTEXT_NOT_RETAINABLE,
+		/** The query holds no input a later request could reuse. */
+		NO_REUSABLE_INPUTS,
+		/** The query has no structural key. */
+		NO_STRUCTURAL_KEY,
+		/** The segment's flight table is full. */
+		FLIGHT_TABLE_FULL,
+		/** The admission budget had no room for the request's transient identity. */
+		ADMISSION_BYPASS,
+		/** The data revision moved during planning and the planning's log did not replay identical. */
+		REVISION_MOVED_DURING_PLANNING,
+		/** The plan can never be retained (not reusable, not copyable). */
+		PLAN_NEVER_RETAINABLE,
+		/** The planning cannot be reproduced (a wall-clock cut, a deadline, an unranked auto-effort comparison). */
+		PLANNING_NOT_REPRODUCIBLE,
+		/**
+		 * Another retained family may not be displaced by this decision, or the key was retired under newer evidence.
+		 */
+		PUBLICATION_BLOCKED,
+		/** The family can never fit next to the budget's resident charges. */
+		PUBLICATION_OVERSIZED,
+		/** No room now, and no proof of reuse (a first sighting) to make room. */
+		PUBLICATION_NO_ROOM,
+		/** The evidence moved during planning. */
+		PUBLICATION_STALE,
+		/** Not retainable at all. */
+		PUBLICATION_REFUSED,
+		/** Publication threw. */
+		PUBLICATION_FAILED
+	}
+
+	private final java.util.concurrent.atomic.AtomicLongArray admissionCounts = new java.util.concurrent.atomic.AtomicLongArray(
+			AdmissionDecline.values().length);
+
+	void countAdmission(AdmissionDecline decline) {
+		admissionCounts.incrementAndGet(decline.ordinal());
+	}
+
+	/** The count of every admission outcome since construction, by name; permanent and cheap. */
+	java.util.Map<String, Long> admissionHistogram() {
+		java.util.Map<String, Long> histogram = new java.util.LinkedHashMap<>();
+		for (AdmissionDecline decline : AdmissionDecline.values()) {
+			histogram.put(decline.name(), admissionCounts.get(decline.ordinal()));
+		}
+		return histogram;
+	}
+
+	/** The FRONTIER evidence identity of a planning that read a published Frontier statistics generation. */
+	static final String FRONTIER_AVAILABLE = "global";
+	/**
+	 * The FRONTIER evidence identity of a planning that had no Frontier generation and priced from scalar estimators.
+	 */
+	static final String FRONTIER_UNAVAILABLE = "global-unavailable";
+
 	enum EvidenceKind {
 		GLOBAL_DATA,
 		PREDICATE,
@@ -780,6 +859,11 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 			return PreparationStatus.CURRENT;
 		}
 
+		/** As above, reading the current revisions through the runtime that owns the calling thread's read scope. */
+		default PreparationStatus preparationStatus(EvidenceSnapshot evidence, LmdbEstimatorRuntime observer) {
+			return preparationStatus(evidence);
+		}
+
 		default PackedProviderCacheIdentity cacheIdentity() {
 			return null;
 		}
@@ -874,6 +958,11 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 			// A pipeline version is charged its own records whoever publishes it (a build or a detached refresh): its
 			// template is charged per object, and the rest of a build's fixed charge belongs to the family.
 			this.retainedBytes = automaticPlanningState ? LmdbPipelinePlanCache.VERSION_OBJECT_BYTES : retainedBytes;
+		}
+
+		/** Test and measurement seam: the retained template, never to be mutated. */
+		TupleExpr templateForTest() {
+			return template;
 		}
 
 		@Override
@@ -1187,10 +1276,24 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 		private final PlanFamilyKey key;
 		private final AtomicReference<FamilyVersion> current;
 		private final ConcurrentHashMap<Long, RefreshClaim> refreshClaims = new ConcurrentHashMap<>();
+		/** {@link System#nanoTime()} of the first publication of the family. */
+		private final long publishedNanos = System.nanoTime();
+		/** How many lookups were answered from this family (a use, a use with refresh, a revalidated use). */
+		private final AtomicLong serves = new AtomicLong();
 
 		private PlanFamily(PlanFamilyKey key, FamilyVersion version) {
 			this.key = key;
 			current = new AtomicReference<>(version);
+		}
+
+		/** Whether a detached refresh of any of its variants is in flight. */
+		private boolean refreshInFlight() {
+			for (RefreshClaim claim : refreshClaims.values()) {
+				if (claim.inFlight.get()) {
+					return true;
+				}
+			}
+			return false;
 		}
 
 		PlanFamilyKey key() {
@@ -1228,7 +1331,17 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 			InvocationFeatures invocationFeatures, double maximumExpectedRegret, boolean executableRecipeCompatible,
 			boolean lifecycleBlocked, boolean resourceGuardViolated, long invocationRegionId,
 			long deterministicInvocationHash, boolean canaryEligible,
-			LmdbPipelinePlanCache.Revision revalidationRevision) {
+			LmdbPipelinePlanCache.Revision revalidationRevision, LmdbEstimatorRuntime requestRuntime) {
+
+		LookupRequest(SemanticDependencies semanticDependencies, EvidenceSnapshot evidenceSnapshot,
+				InvocationFeatures invocationFeatures, double maximumExpectedRegret,
+				boolean executableRecipeCompatible, boolean lifecycleBlocked, boolean resourceGuardViolated,
+				long invocationRegionId, long deterministicInvocationHash, boolean canaryEligible,
+				LmdbPipelinePlanCache.Revision revalidationRevision) {
+			this(semanticDependencies, evidenceSnapshot, invocationFeatures, maximumExpectedRegret,
+					executableRecipeCompatible, lifecycleBlocked, resourceGuardViolated, invocationRegionId,
+					deterministicInvocationHash, canaryEligible, revalidationRevision, null);
+		}
 
 		LookupRequest(SemanticDependencies semanticDependencies, EvidenceSnapshot evidenceSnapshot,
 				InvocationFeatures invocationFeatures, double maximumExpectedRegret,
@@ -1236,7 +1349,7 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 				long invocationRegionId, long deterministicInvocationHash, boolean canaryEligible) {
 			this(semanticDependencies, evidenceSnapshot, invocationFeatures, maximumExpectedRegret,
 					executableRecipeCompatible, lifecycleBlocked, resourceGuardViolated, invocationRegionId,
-					deterministicInvocationHash, canaryEligible, null);
+					deterministicInvocationHash, canaryEligible, null, null);
 		}
 
 		LookupRequest {
@@ -1261,14 +1374,21 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 		LookupRequest withCanary(long regionId, long invocationHash) {
 			return new LookupRequest(semanticDependencies, evidenceSnapshot, invocationFeatures, maximumExpectedRegret,
 					executableRecipeCompatible, lifecycleBlocked, resourceGuardViolated, regionId, invocationHash,
-					true, revalidationRevision);
+					true, revalidationRevision, requestRuntime);
 		}
 
 		/** This request, able to replay a variant's read log on a learned-state-only drift from {@code revision}. */
 		LookupRequest withRevalidation(LmdbPipelinePlanCache.Revision revision) {
 			return new LookupRequest(semanticDependencies, evidenceSnapshot, invocationFeatures, maximumExpectedRegret,
 					executableRecipeCompatible, lifecycleBlocked, resourceGuardViolated, invocationRegionId,
-					deterministicInvocationHash, canaryEligible, revision);
+					deterministicInvocationHash, canaryEligible, revision, requestRuntime);
+		}
+
+		/** This request, whose thread holds the planning read scope of {@code runtime}. */
+		LookupRequest withRequestRuntime(LmdbEstimatorRuntime runtime) {
+			return new LookupRequest(semanticDependencies, evidenceSnapshot, invocationFeatures, maximumExpectedRegret,
+					executableRecipeCompatible, lifecycleBlocked, resourceGuardViolated, invocationRegionId,
+					deterministicInvocationHash, canaryEligible, revalidationRevision, runtime);
 		}
 	}
 
@@ -1469,6 +1589,11 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 	private final ThreadPoolExecutor refreshExecutor;
 	private final ConcurrentHashMap<PlanFamilyKey, PlanFamily> families = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<ExactInvocationKey, ExactAlias> exactAliases = new ConcurrentHashMap<>();
+	/**
+	 * {@link System#nanoTime()} at which the planning of the build being published by a first sighting began, or
+	 * {@link Long#MIN_VALUE} when no first sighting may replace a never-served family. Guarded by admissionLock.
+	 */
+	private long candidatePlanningStartedNanos = Long.MIN_VALUE;
 	private final ConcurrentHashMap<EvidenceRoutingKey, Set<PlanFamilyKey>> reverseEvidence = new ConcurrentHashMap<>();
 	private final Object admissionLock = new Object();
 	private final LinkedHashMap<PlanFamilyKey, Long> recency = new LinkedHashMap<>(16, 0.75f, true);
@@ -1483,11 +1608,18 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 	private final AtomicLong evictions = new AtomicLong();
 	private final LmdbPlanCacheRevalidation.Counters revalidation = new LmdbPlanCacheRevalidation.Counters();
 	/*
-	 * F1: the bytes the retained read logs occupy. They are never part of a decision: every admission, OVERSIZED,
-	 * NO_ROOM and eviction decision sees retainedBytes (the families' bytes without their logs) exactly as with the
-	 * read-log switch off; logs live in the slack (retained + logs + reservations + doorkeeper <= budget) and are
-	 * dropped, coldest family first, whenever a charge needs it. Changed only under admissionLock.
+	 * A family's read log is charged with the family and kept as long as the family is resident (unless
+	 * LOGS_WITH_FAMILY_PROPERTY is false). Making room for a log evicts the coldest other families exactly as
+	 * publishing a plan does; a log is refused only when it alone exceeds the retention cap or when it and its plan
+	 * together exceed the whole budget. Reason, measured on the 303-query audit corpus at the default 16 MiB budget:
+	 * plans alone filled 99.6% of the budget, the slack was 0.04-0.12 MB, so every log was dropped, and 166 of 166
+	 * replans per round that met a resident family met one without a log: a resident plan could then be served only on
+	 * bit-identical evidence. A plan whose reads cannot be replayed cannot be revalidated, so its bytes were spent on a
+	 * plan the cache could not use. The bytes the retained read logs occupy are summed here; logs are charged into
+	 * every room decision through decisionBytes(). Changed only under admissionLock.
 	 */
+	private final boolean logsWithFamily = !"false"
+			.equalsIgnoreCase(System.getProperty(LOGS_WITH_FAMILY_PROPERTY));
 	private final AtomicLong readLogBytes = new AtomicLong();
 	/** Test seam: runs in a refresh publication between its observation of the family and its commit. */
 	private volatile Runnable beforeRefreshCommit = () -> {
@@ -1726,7 +1858,22 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 
 	/** Bytes other than in-flight reservations that are charged to the budget. Caller holds admissionLock. */
 	private long occupiedBytes() {
-		return saturatedAdd(retainedBytes.get(), doorkeeper.chargedBytes());
+		return saturatedAdd(decisionBytes(), doorkeeper.chargedBytes());
+	}
+
+	/** The bytes the families occupy for room decisions: with the logs charged with their family, the logs too. */
+	private long decisionBytes() {
+		return logsWithFamily ? saturatedAdd(retainedBytes.get(), readLogBytes.get()) : retainedBytes.get();
+	}
+
+	/** What a family version occupies for room decisions (its log included when logs are charged with the family). */
+	private long familyCharge(FamilyVersion version) {
+		return logsWithFamily ? saturatedAdd(version.retainedBytes(), logBytes(version)) : version.retainedBytes();
+	}
+
+	/** The part of {@link #familyCharge} that is the log, zero when logs live in the slack. */
+	private long chargedLogBytes(FamilyVersion version) {
+		return logsWithFamily ? logBytes(version) : 0L;
 	}
 
 	/** Bytes the retained families may occupy next to the current reservations. Caller holds admissionLock. */
@@ -1738,7 +1885,7 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 	private int recordMiss(long missFingerprint) {
 		if (!doorkeeper.charged()) {
 			if (doorkeeper.modeledBytes() > maximumRetainedBytes - pendingProviderIdentities.bytes()
-					- retainedBytes.get()) {
+					- decisionBytes()) {
 				return MissDoorkeeper.FIRST_MISS;
 			}
 			doorkeeper.charge();
@@ -1800,19 +1947,50 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 	 */
 	boolean publishFlight(BuildPublication publication, PackedProviderCacheIdentity transientIdentity,
 			boolean provenRepeat, long missFingerprint, boolean fingerprinted, long liveDataRevisionHorizon) {
+		return publishFlightOutcome(publication, transientIdentity, provenRepeat, missFingerprint, fingerprinted,
+				liveDataRevisionHorizon) == AdmissionDecline.NONE;
+	}
+
+	AdmissionDecline publishFlightOutcome(BuildPublication publication, PackedProviderCacheIdentity transientIdentity,
+			boolean provenRepeat, long missFingerprint, boolean fingerprinted, long liveDataRevisionHorizon) {
+		return publishFlightOutcome(publication, transientIdentity, provenRepeat, missFingerprint, fingerprinted,
+				liveDataRevisionHorizon, Long.MIN_VALUE);
+	}
+
+	/**
+	 * @param planningStartedNanos {@link System#nanoTime()} when the planning of this build began; a first sighting may
+	 *                             replace a never-served family published before it (see {@link #replaceNeverServed}).
+	 *                             {@link Long#MIN_VALUE} for none.
+	 */
+	AdmissionDecline publishFlightOutcome(BuildPublication publication, PackedProviderCacheIdentity transientIdentity,
+			boolean provenRepeat, long missFingerprint, boolean fingerprinted, long liveDataRevisionHorizon,
+			long planningStartedNanos) {
 		synchronized (admissionLock) {
 			if (transientIdentity != null) {
 				pendingProviderIdentities.release(transientIdentity);
 			}
-			Publication outcome = fingerprinted && doorkeeper.retiredUnder(missFingerprint, publication.buildEvidence())
-					? Publication.BLOCKED
-					: publishCanonical(publication, provenRepeat, fingerprinted ? missFingerprint : 0L,
-							liveDataRevisionHorizon);
+			candidatePlanningStartedNanos = provenRepeat ? Long.MIN_VALUE : planningStartedNanos;
+			Publication outcome;
+			try {
+				outcome = fingerprinted && doorkeeper.retiredUnder(missFingerprint, publication.buildEvidence())
+						? Publication.BLOCKED
+						: publishCanonical(publication, provenRepeat, fingerprinted ? missFingerprint : 0L,
+								liveDataRevisionHorizon);
+			} finally {
+				candidatePlanningStartedNanos = Long.MIN_VALUE;
+			}
 			if (fingerprinted && outcome != Publication.NO_ROOM && outcome != Publication.STALE) {
 				doorkeeper.markPublishable(missFingerprint, outcome == Publication.PUBLISHED);
 			}
 			fitReadLogs();
-			return outcome == Publication.PUBLISHED;
+			return switch (outcome) {
+			case PUBLISHED -> AdmissionDecline.NONE;
+			case BLOCKED -> AdmissionDecline.PUBLICATION_BLOCKED;
+			case OVERSIZED -> AdmissionDecline.PUBLICATION_OVERSIZED;
+			case NO_ROOM -> AdmissionDecline.PUBLICATION_NO_ROOM;
+			case STALE -> AdmissionDecline.PUBLICATION_STALE;
+			case REFUSED -> AdmissionDecline.PUBLICATION_REFUSED;
+			};
 		}
 	}
 
@@ -1925,29 +2103,44 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 			}
 		}
 		long previousBytes = existing == null ? 0L : existing.current().get().retainedBytes();
+		long previousLogBytes = existing == null ? 0L : logBytes(existing.current().get());
 		if (publicationBytes > familyHeadroom()) {
 			// Not even with every other family evicted: evict nothing for it now.
 			return Publication.NO_ROOM;
 		}
-		makeRoomForBuild(publication.familyKey(), publicationBytes, previousBytes, existing == null, mayEvict,
+		if (logsWithFamily && logCharge > 0L && saturatedAdd(publicationBytes, logCharge) > familyHeadroom()) {
+			// The log does not fit even next to nothing else: the family is published without it.
+			revalidation.logOverRetentionCap();
+			revalidation.logDropped(LmdbPlanCacheRevalidation.OVER_RETENTION_CAP);
+			basis = LmdbPlanCacheRevalidation.Basis.dropped(LmdbPlanCacheRevalidation.OVER_RETENTION_CAP);
+			logCharge = 0L;
+		}
+		// With the logs charged with their family the log is part of what is evicted for, and of what is replaced.
+		long incomingWithLog = logsWithFamily ? saturatedAdd(publicationBytes, logCharge) : publicationBytes;
+		long replacingWithLog = logsWithFamily ? saturatedAdd(previousBytes, previousLogBytes) : previousBytes;
+		makeRoomForBuild(publication.familyKey(), incomingWithLog, replacingWithLog, existing == null, mayEvict,
 				liveDataRevisionHorizon);
 		if (families.size() >= maximumFamilies && existing == null
-				|| retainedBytes.get() - previousBytes > familyHeadroom() - publicationBytes) {
+				|| decisionBytes() - replacingWithLog > familyHeadroom() - incomingWithLog) {
 			return Publication.NO_ROOM;
 		}
-		// Admitted on its bytes without its log. The log keeps to the slack: colder families' logs are dropped for it,
-		// coldest first; if it still does not fit, the family is published without it.
-		long previousLogBytes = existing == null ? 0L : logBytes(existing.current().get());
+		// Admitted on its bytes. Logs charged with the family are admitted with it; otherwise the log keeps to the
+		// slack: colder families' logs are dropped for it, coldest first, and the family is published without it if it
+		// still does not fit.
 		if (logCharge > 0L) {
-			long growth = publicationBytes - previousBytes - previousLogBytes + logCharge;
-			if (!fitsInSlack(growth)) {
-				dropColdestLogs(publication.familyKey(), growth, LmdbPlanCacheRevalidation.DROPPED_FOR_SLACK);
-			}
-			if (fitsInSlack(growth)) {
+			if (logsWithFamily) {
 				basis = basis.charged(logCharge);
 			} else {
-				revalidation.logDropped(LmdbPlanCacheRevalidation.NO_ROOM);
-				basis = LmdbPlanCacheRevalidation.Basis.dropped(LmdbPlanCacheRevalidation.NO_ROOM);
+				long growth = publicationBytes - previousBytes - previousLogBytes + logCharge;
+				if (!fitsInSlack(growth)) {
+					dropColdestLogs(publication.familyKey(), growth, LmdbPlanCacheRevalidation.DROPPED_FOR_SLACK);
+				}
+				if (fitsInSlack(growth)) {
+					basis = basis.charged(logCharge);
+				} else {
+					revalidation.logDropped(LmdbPlanCacheRevalidation.NO_ROOM);
+					basis = LmdbPlanCacheRevalidation.Basis.dropped(LmdbPlanCacheRevalidation.NO_ROOM);
+				}
 			}
 		}
 		long familyVersionId = familyVersionSequence.incrementAndGet();
@@ -2200,12 +2393,14 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 			if (updatedBytes < 0L || updatedBytes > residentHeadroom()) {
 				return Publication.OVERSIZED;
 			}
-			if (updatedBytes > familyHeadroom()) {
+			long keptLog = chargedLogBytes(observed);
+			if (saturatedAdd(updatedBytes, keptLog) > familyHeadroom()) {
 				return Publication.NO_ROOM;
 			}
-			makeRoomForBuild(publication.familyKey(), updatedBytes, observed.retainedBytes(), false, mayEvict,
-					liveDataRevisionHorizon);
-			if (retainedBytes.get() - observed.retainedBytes() > familyHeadroom() - updatedBytes) {
+			makeRoomForBuild(publication.familyKey(), saturatedAdd(updatedBytes, keptLog), familyCharge(observed),
+					false,
+					mayEvict, liveDataRevisionHorizon);
+			if (decisionBytes() - familyCharge(observed) > familyHeadroom() - saturatedAdd(updatedBytes, keptLog)) {
 				return Publication.NO_ROOM;
 			}
 			FamilyVersion updated = new FamilyVersion(familyVersionId, observed.semanticValidity(),
@@ -2376,12 +2571,13 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 			// F11: a version that differs from the observed one only by dropped read logs is the observed one; the
 			// commit is made from it, so a dropped log is not resurrected and the log accounting stays a recomputation.
 			FamilyVersion committed = base == observed ? refreshed : rebased(refreshed, observed, base);
-			if (refreshedRetainedBytes > familyHeadroom()) {
+			long refreshedWithLog = saturatedAdd(refreshedRetainedBytes, chargedLogBytes(committed));
+			if (refreshedWithLog > familyHeadroom()) {
 				// Not even with every other family evicted: evict nothing for it.
 				return false;
 			}
-			makeRoom(publication.familyKey(), refreshedRetainedBytes, base.retainedBytes());
-			if (retainedBytes.get() - base.retainedBytes() > familyHeadroom() - refreshedRetainedBytes
+			makeRoom(publication.familyKey(), refreshedWithLog, familyCharge(base));
+			if (decisionBytes() - familyCharge(base) > familyHeadroom() - refreshedWithLog
 					|| !family.current().compareAndSet(base, committed)) {
 				stalePublications.incrementAndGet();
 				countRestampRace(base, family.current().get());
@@ -2472,12 +2668,13 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 			}
 			// F11: committed from the current version when it differs from the observed one only by dropped logs.
 			FamilyVersion committed = base == observed ? updated : rebased(updated, observed, base);
-			if (updatedBytes > familyHeadroom()) {
+			long updatedWithLog = saturatedAdd(updatedBytes, chargedLogBytes(committed));
+			if (updatedWithLog > familyHeadroom()) {
 				// Not even with every other family evicted: evict nothing for it.
 				return false;
 			}
-			makeRoom(publication.familyKey(), updatedBytes, base.retainedBytes());
-			if (retainedBytes.get() - base.retainedBytes() > familyHeadroom() - updatedBytes
+			makeRoom(publication.familyKey(), updatedWithLog, familyCharge(base));
+			if (decisionBytes() - familyCharge(base) > familyHeadroom() - updatedWithLog
 					|| !family.current().compareAndSet(base, committed)) {
 				stalePublications.incrementAndGet();
 				return false;
@@ -2795,6 +2992,35 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 	}
 
 	/** Test seam: the resident families' current versions, read under the admission lock. */
+	/** Test and measurement seam: evicts every resident family (what only they retain becomes garbage). */
+	void evictAllForTest() {
+		synchronized (admissionLock) {
+			for (PlanFamilyKey key : new ArrayList<>(families.keySet())) {
+				evict(key);
+			}
+		}
+	}
+
+	/** Test seam: whether a detached refresh of the family is in flight, settable. */
+	AtomicBoolean refreshInFlightForTest(PlanFamilyKey key, long variantId) {
+		return families.get(key).refreshClaim(variantId).inFlight;
+	}
+
+	/** One resident family's use, for the measurement of what fills the cache: age in nanoseconds and serves. */
+	record ResidentUse(long ageNanos, long serves, long retainedBytes) {
+	}
+
+	/** Test and measurement seam: the use of every resident family. */
+	List<ResidentUse> residentUseForTest() {
+		long now = System.nanoTime();
+		synchronized (admissionLock) {
+			List<ResidentUse> uses = new ArrayList<>();
+			families.forEach((key, family) -> uses.add(new ResidentUse(now - family.publishedNanos,
+					family.serves.get(), family.current().get().retainedBytes())));
+			return uses;
+		}
+	}
+
 	Map<PlanFamilyKey, FamilyVersion> residentFamiliesForTest() {
 		synchronized (admissionLock) {
 			Map<PlanFamilyKey, FamilyVersion> resident = new LinkedHashMap<>();
@@ -2901,6 +3127,12 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 		if (variant == null || !variant.applicabilityGuard().covers(request.invocationFeatures())) {
 			return replan("outside-all-applicability-guards");
 		}
+		if (frontierAvailabilityDiffers(variant.evidenceSnapshot(), request.evidenceSnapshot())) {
+			// A plan priced without Frontier statistics (or with them, when they are gone) is a different kind of plan:
+			// no stale-reuse bound relates the two pricings. Retire it so the replacement can be published.
+			hardInvalidate(family, version);
+			return replan("frontier-availability-changed");
+		}
 		PlanVersion plan = variant.champion();
 		if (requestedPlanVersion != 0L && plan.version() != requestedPlanVersion) {
 			return replan("exact-alias-plan-version-retired");
@@ -2925,7 +3157,9 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 			}
 		}
 		if (!evidenceStable && plan.detachedRefreshWork() != null) {
-			PreparationStatus preparation = plan.detachedRefreshWork().preparationStatus(request.evidenceSnapshot());
+			PreparationStatus preparation = plan.detachedRefreshWork()
+					.preparationStatus(request.evidenceSnapshot(),
+							request.requestRuntime());
 			if (preparation != PreparationStatus.CURRENT) {
 				// A foreground build must be able to replace this frozen input. A replay racing another reader's
 				// evidence, or a request pinned behind the champion, cannot retire that reader's version.
@@ -2946,7 +3180,7 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 				return replan("exact-input-incumbent-not-identical");
 			}
 			hits.incrementAndGet();
-			touch(key);
+			touchServed(key);
 			return new Use(key, version.version(), variant.variantId(), plan, variant.qualityState(),
 					"exact-input-incumbent", false, request.invocationRegionId(), variant.searchCertificate(),
 					variant.evidenceSnapshot().globalEpoch(), true);
@@ -2959,7 +3193,7 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 				return replan("replay-only-not-identical");
 			}
 			hits.incrementAndGet();
-			touch(key);
+			touchServed(key);
 			return new Use(key, version.version(), variant.variantId(), plan, variant.qualityState(),
 					"replay-only-identical-request", false, request.invocationRegionId(),
 					variant.searchCertificate(), variant.evidenceSnapshot().globalEpoch(), true);
@@ -2971,13 +3205,13 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 				return replan("detached-refresh-unavailable");
 			}
 			refreshUses.incrementAndGet();
-			touch(key);
+			touchServed(key);
 			return new UseAndRefresh(key, version.version(), variant.variantId(), plan, QualityState.SUSPECT,
 					"robust-fallback-outside-specialized-regions", false, request.invocationRegionId(),
 					variant.searchCertificate(), variant.evidenceSnapshot().globalEpoch(), false);
 		}
 		if (variant.qualityState() == QualityState.CONFIDENT && evidenceStable) {
-			touch(key);
+			touchServed(key);
 			PlanVersion canary = requestedPlanVersion == 0L ? selectCanary(variant, request) : null;
 			if (canary != null) {
 				hits.incrementAndGet();
@@ -3008,7 +3242,7 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 				return replan("detached-refresh-unavailable");
 			}
 			refreshUses.incrementAndGet();
-			touch(key);
+			touchServed(key);
 			QualityState effectiveQuality = evidenceStable ? variant.qualityState() : QualityState.SUSPECT;
 			return new UseAndRefresh(key, version.version(), variant.variantId(), plan, effectiveQuality,
 					evidenceStable ? "quality-refresh-required" : "outside-stability-envelope", false,
@@ -3016,6 +3250,19 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 					variant.evidenceSnapshot().globalEpoch(), evidenceStable);
 		}
 		return replan("expected-regret-exceeds-bound");
+	}
+
+	private static boolean frontierAvailabilityDiffers(EvidenceSnapshot stamped, EvidenceSnapshot requested) {
+		return !frontierIdentity(stamped).equals(frontierIdentity(requested));
+	}
+
+	private static String frontierIdentity(EvidenceSnapshot evidence) {
+		for (EvidenceDependency dependency : evidence.dependencies()) {
+			if (dependency.kind() == EvidenceKind.FRONTIER) {
+				return dependency.identity();
+			}
+		}
+		return FRONTIER_AVAILABLE;
 	}
 
 	private ReplanBeforeUse replan(String reason) {
@@ -3144,7 +3391,7 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 	private Use revalidatedUse(PlanFamilyKey key, FamilyVersion version, PlanVariant variant,
 			EvidenceSnapshot evidence, long invocationRegionId, boolean withinTolerance) {
 		hits.incrementAndGet();
-		touch(key);
+		touchServed(key);
 		revalidation.served(withinTolerance);
 		return new Use(key, version.version(), variant.variantId(), variant.champion(), variant.qualityState(),
 				withinTolerance ? LmdbPlanCacheRevalidation.REVALIDATED_WITHIN_TOLERANCE
@@ -3176,7 +3423,7 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 
 	/** Drops logs, coldest family first, until everything fits the budget. Caller holds admissionLock. */
 	private void fitReadLogs() {
-		if (readLogBytes.get() > 0L && !fitsInSlack(0L)) {
+		if (!logsWithFamily && readLogBytes.get() > 0L && !fitsInSlack(0L)) {
 			dropColdestLogs(null, 0L, LmdbPlanCacheRevalidation.DROPPED_FOR_SLACK);
 		}
 	}
@@ -3363,6 +3610,15 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 		return maximumRetainedBytes > 0L && !closed.get();
 	}
 
+	/** {@link #touch} for a lookup that answers a request from the family: the family has now been served. */
+	private void touchServed(PlanFamilyKey key) {
+		PlanFamily family = families.get(key);
+		if (family != null) {
+			family.serves.incrementAndGet();
+		}
+		touch(key);
+	}
+
 	private void touch(PlanFamilyKey key) {
 		synchronized (admissionLock) {
 			if (recency.containsKey(key)) {
@@ -3375,7 +3631,7 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 	private void makeRoom(PlanFamilyKey protectedKey, long incomingBytes, long replacingBytes) {
 		while (!recency.isEmpty()
 				&& (families.size() >= maximumFamilies && !families.containsKey(protectedKey)
-						|| retainedBytes.get() - replacingBytes > familyHeadroom() - incomingBytes)) {
+						|| decisionBytes() - replacingBytes > familyHeadroom() - incomingBytes)) {
 			if (!releaseOneLeastRecent(protectedKey)) {
 				break;
 			}
@@ -3410,12 +3666,59 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 	private void makeRoomForBuild(PlanFamilyKey protectedKey, long incomingBytes, long replacingBytes,
 			boolean needsFamilySlot, boolean mayEvict, long liveDataRevisionHorizon) {
 		while ((needsFamilySlot && families.size() >= maximumFamilies
-				|| retainedBytes.get() - replacingBytes > familyHeadroom() - incomingBytes)
+				|| decisionBytes() - replacingBytes > familyHeadroom() - incomingBytes)
 				&& reclaimOneDead(protectedKey, liveDataRevisionHorizon)) {
 			// Each round evicts one dead replay.
 		}
 		if (mayEvict) {
 			makeRoom(protectedKey, incomingBytes, replacingBytes);
+		} else if (candidatePlanningStartedNanos != Long.MIN_VALUE) {
+			replaceNeverServed(protectedKey, incomingBytes, replacingBytes, needsFamilySlot);
+		}
+	}
+
+	/**
+	 * A first sighting has no proof of reuse and may not evict a family that has one. A resident that was never served
+	 * and was published before the candidate's planning began has no better claim to its place than the candidate, and
+	 * unlike the candidate it had its chance: the oldest such residents are evicted for it, one after the other, but
+	 * only when that makes room for the candidate (nothing is evicted for a candidate that would still not fit). A
+	 * resident that was served, one published after the candidate's planning began, one whose detached refresh is in
+	 * flight and the protected family are never replaced. Caller holds admissionLock.
+	 */
+	private void replaceNeverServed(PlanFamilyKey protectedKey, long incomingBytes, long replacingBytes,
+			boolean needsFamilySlot) {
+		if ("false".equalsIgnoreCase(System.getProperty(REPLACE_NEVER_SERVED_PROPERTY))) {
+			return;
+		}
+		List<PlanFamily> candidates = new ArrayList<>();
+		for (PlanFamilyKey key : recency.keySet()) {
+			PlanFamily family = families.get(key);
+			if (family != null && !key.equals(protectedKey) && family.serves.get() == 0L
+					&& family.publishedNanos - candidatePlanningStartedNanos < 0L && !family.refreshInFlight()) {
+				candidates.add(family);
+			}
+		}
+		candidates.sort(Comparator.comparingLong(family -> family.publishedNanos));
+		long freed = 0L;
+		int evicted = 0;
+		int needed = 0;
+		for (PlanFamily family : candidates) {
+			boolean slotOk = !needsFamilySlot || families.size() - evicted < maximumFamilies;
+			boolean bytesOk = decisionBytes() - freed - replacingBytes <= familyHeadroom() - incomingBytes;
+			if (slotOk && bytesOk) {
+				break;
+			}
+			freed = saturatedAdd(freed, familyCharge(family.current().get()));
+			evicted++;
+			needed = evicted;
+		}
+		boolean slotOk = !needsFamilySlot || families.size() - evicted < maximumFamilies;
+		boolean bytesOk = decisionBytes() - freed - replacingBytes <= familyHeadroom() - incomingBytes;
+		if (!slotOk || !bytesOk) {
+			return;
+		}
+		for (int index = 0; index < needed; index++) {
+			evict(candidates.get(index).key());
 		}
 	}
 
@@ -3665,7 +3968,7 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 			return false;
 		}
 		// The first tier: the variants' read logs (they never count toward a decision, but go before anything else).
-		if (dropLogs(family, LmdbPlanCacheRevalidation.SHED)) {
+		if (!logsWithFamily && dropLogs(family, LmdbPlanCacheRevalidation.SHED)) {
 			return true;
 		}
 		while (true) {

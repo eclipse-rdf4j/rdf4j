@@ -39,11 +39,26 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 
 	private static final int[] NO_CHILDREN = new int[0];
 	private static final int MAX_FINITE_VALUES = PackedPredicateRange.MAX_FINITE_ANCHOR_VALUES;
+	/**
+	 * {@code false} removes the rule that offers a stored-domain anchor for every pattern whose subject or object has a
+	 * complete finite stored domain, whether or not the query constrains that variable. The rule is on by default. It
+	 * is expensive in search (a group and a parallel alternative of every observer: 57 times the search of a
+	 * three-pattern join with a VALUES table, which then stops at the retained-state limit), and over 600 audit-corpus
+	 * plans and 52 theme plans its anchor was never selected; but with it off the planner no longer proves a missing
+	 * edge before compilation, no longer prices a first-witness traversal under a DISTINCT count together with its
+	 * input, and no longer drives two finite values as one exact-domain drive (LmdbDirectAdjacencyQueryTest,
+	 * LmdbDistinctRootWitnessPlanningTest, LmdbFiniteDomainEmptyWitnessTest, LmdbAdjacencyPlannerEvidenceTest). A
+	 * narrower rule that keeps those and drops the rest has not been written.
+	 */
+	static final String STORED_ANCHOR_EVERYWHERE_PROPERTY = "rdf4j.optimizer.lmdb.cascades.storedAnchorEverywhere";
 	private static final int EQUALITY_COMPARISON = Compare.CompareOp.EQ.ordinal() + 1;
 	private static final int GREATER_THAN_COMPARISON = Compare.CompareOp.GT.ordinal() + 1;
 	private static final int GREATER_OR_EQUAL_COMPARISON = Compare.CompareOp.GE.ordinal() + 1;
 	private static final int LESS_THAN_COMPARISON = Compare.CompareOp.LT.ordinal() + 1;
 	private static final int LESS_OR_EQUAL_COMPARISON = Compare.CompareOp.LE.ordinal() + 1;
+
+	private final boolean storedAnchorEverywhere = !"false"
+			.equalsIgnoreCase(System.getProperty(STORED_ANCHOR_EVERYWHERE_PROPERTY));
 
 	private final PackedExpressionInterner relations;
 	private final PackedExpressionInterner scalars;
@@ -2520,6 +2535,9 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 	 * alternative inside that group, preserving the permanent-group and acyclic-memo invariants.
 	 */
 	private void addStoredPredicateRangeAnchorAlternative(int observerExpressionId) {
+		if (!storedAnchorEverywhere) {
+			return;
+		}
 		int operator = relations.operatorTag(observerExpressionId);
 		int childCount = relations.childCount(observerExpressionId);
 		if (domainFacts == null || childCount == 0 || operator == PackedRelOp.FILTER

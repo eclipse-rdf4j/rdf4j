@@ -14,12 +14,14 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.io.IOException;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.function.IntPredicate;
 import java.util.stream.Stream;
 
@@ -42,6 +44,7 @@ import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -70,6 +73,9 @@ class LmdbNativeRangeSpecializationMatrixTest {
 	private static final String ADJACENCY = LmdbNativeAttemptMetrics.PATH_ADJACENCY_AGGREGATE;
 	private static final String IR_AGGREGATE = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED;
 	private static final int SUBJECTS = 8;
+	/** Stored {@code :score} objects far below and above the others, each owned by a subject without tag or mirror. */
+	private static final int LOW = -1000;
+	private static final int HIGH = 1000;
 
 	@TempDir
 	File directory;
@@ -126,7 +132,7 @@ class LmdbNativeRangeSpecializationMatrixTest {
 						BATCH_ROWS, true),
 				new Case("reversed-exclusive-subject-prefix", Shape.SUBJECT_DISTINCT, "-2 > ?n", n -> n < -2,
 						PREFIX_ROWS, true),
-				new Case("empty-negative-object-prefix", Shape.OBJECT_DISTINCT, "?n <= -5", n -> n <= -5,
+				new Case("outlier-only-negative-object-prefix", Shape.OBJECT_DISTINCT, "?n <= -5", n -> n <= -5,
 						PREFIX_ROWS, true),
 				new Case("duplicate-sensitive-factorized-count", Shape.JOIN_REPLAY, "?n > -1", n -> n > -1,
 						FACTORIZED, true),
@@ -144,9 +150,9 @@ class LmdbNativeRangeSpecializationMatrixTest {
 						ADJACENCY, true),
 				new Case("range-join-count-and-sum", Shape.SUM_JOIN, "?n >= 2", n -> n >= 2,
 						IR_AGGREGATE, true),
-				new Case("empty-join-count-and-sum", Shape.SUM_JOIN, "?n > 7", n -> n > 7,
+				new Case("outlier-only-join-count-and-sum", Shape.SUM_JOIN, "?n > 7", n -> n > 7,
 						IR_AGGREGATE, true),
-				new Case("empty-reversed-object-grouping", Shape.GROUP_VALUES, "-5 >= ?n", n -> n <= -5,
+				new Case("outlier-only-reversed-object-grouping", Shape.GROUP_VALUES, "-5 >= ?n", n -> n <= -5,
 						ADJACENCY, true));
 	}
 
@@ -163,6 +169,25 @@ class LmdbNativeRangeSpecializationMatrixTest {
 		set("rdf4j.lmdb.factorizedRows.enabled", "true");
 		set("rdf4j.lmdb.packedFtree.enabled", "true");
 		set(NativeBatch.ENABLED_PROPERTY, "true");
+		// The default planning allowance is measured on the clock, so a cold or busy JVM searches less and may
+		// choose another plan; counting work units gives every run the same plan.
+		set("rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", "1000");
+	}
+
+	/**
+	 * Opens the fixture once its start-up work has finished, so the planner meets the same evidence in every run.
+	 * <p>
+	 * When every {@code :score} object is a canonical integer, the planner may replace a numeric comparison by the list
+	 * of integers that the stored value range admits (a VALUES anchor), and then a range kernel is not what executes.
+	 * That needs the stored range to cover at most 64 values on the side of the comparison, so the fixture of the range
+	 * specializations adds one outlier on each side ({@value #LOW}, {@value #HIGH}), which keeps the comparison a
+	 * physical range; the narrow fixture is the route the anchor takes. A comparison that no stored value can satisfy
+	 * is proven empty by the planner and never reaches a kernel, which is why the "outlier-only" cases accept exactly
+	 * the outliers.
+	 *
+	 * @param outlier whether to store the outliers
+	 */
+	private void open(boolean outlier) {
 		store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc").setForceSync(false)
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -183,10 +208,19 @@ class LmdbNativeRangeSpecializationMatrixTest {
 						connection.add(iri("s" + subject), iri("tag"), iri("tag" + tag));
 					}
 				}
+				if (outlier) {
+					connection.add(iri("lo"), iri("score"), number(LOW));
+					connection.add(iri("hi"), iri("score"), number(HIGH));
+				}
 				connection.commit();
 			}
 		}
 		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		try {
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+		} catch (IOException | InterruptedException failure) {
+			throw new IllegalStateException(failure);
+		}
 	}
 
 	@AfterEach
@@ -216,7 +250,8 @@ class LmdbNativeRangeSpecializationMatrixTest {
 	@ParameterizedTest(name = "{0}")
 	@MethodSource("cases")
 	void optimizedSpecializationsPreserveExactNumericBoundaries(Case test) throws Exception {
-		Map<Map<String, Value>, Integer> expected = expected(test);
+		open(true);
+		Map<Map<String, Value>, Integer> expected = expected(test, true);
 		assertThat(query(memory, test.query(), null)).as("explicit MemoryStore bag for " + test.name)
 				.isEqualTo(expected);
 		set(NATIVE, "false");
@@ -286,6 +321,25 @@ class LmdbNativeRangeSpecializationMatrixTest {
 		}
 	}
 
+	/**
+	 * The same boundaries on the fixture whose stored range is narrow enough for the planner to answer a numeric
+	 * comparison from the integers it admits instead of a physical range: the rows must be right there too, whichever
+	 * route the planner then picks.
+	 */
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("cases")
+	void anchoredPlanningPreservesExactNumericBoundaries(Case test) throws Exception {
+		open(false);
+		Map<Map<String, Value>, Integer> expected = expected(test, false);
+		assertThat(query(memory, test.query(), null)).as("explicit MemoryStore bag for " + test.name)
+				.isEqualTo(expected);
+		set(NATIVE, "false");
+		assertThat(query(repository, test.query(), null)).as("generic LMDB bag for " + test.name).isEqualTo(expected);
+		set(NATIVE, "true");
+		assertThat(query(repository, test.query(), null)).as("default optimized bag for " + test.name)
+				.isEqualTo(expected);
+	}
+
 	private static void observe(Case test, List<Opened> sink) {
 		LmdbNativeDecisionPoint point = test.shape.aggregate ? LmdbNativeDecisionPoint.GROUP
 				: LmdbNativeDecisionPoint.ROW;
@@ -330,7 +384,7 @@ class LmdbNativeRangeSpecializationMatrixTest {
 		throw new AssertionError("unexpected matrix input shape: " + plan.getClass().getSimpleName());
 	}
 
-	private static Map<Map<String, Value>, Integer> expected(Case test) {
+	private static Map<Map<String, Value>, Integer> expected(Case test, boolean outlier) {
 		List<Map<String, Value>> rows = new ArrayList<>();
 		Map<Value, Long> groups = new LinkedHashMap<>();
 		LinkedHashSet<Value> distinct = new LinkedHashSet<>();
@@ -362,6 +416,26 @@ class LmdbNativeRangeSpecializationMatrixTest {
 				case SUM_JOIN -> {
 					count += tagCount(subject);
 					sum += (long) value * tagCount(subject);
+				}
+				}
+			}
+		}
+		if (outlier) {
+			// An outlier's subject has a score but neither a mirror nor a tag: it joins with nothing.
+			for (int value : new int[] { LOW, HIGH }) {
+				if (!test.accepts.test(value)) {
+					continue;
+				}
+				Value s = iri(value < 0 ? "lo" : "hi"), n = number(value);
+				switch (test.shape) {
+				case SUBJECT_DISTINCT -> rows.add(Map.of("s", s));
+				case OBJECT_DISTINCT -> rows.add(Map.of("n", n));
+				case SUBJECT_OBJECT -> rows.add(Map.of("s", s, "n", n));
+				case PREDICATE_OBJECT -> rows.add(Map.of("p", iri("score"), "n", n));
+				case DISTINCT_VALUES -> distinct.add(n);
+				case DISTINCT_SUBJECTS -> distinct.add(s);
+				case GROUP_VALUES -> groups.merge(n, 1L, Long::sum);
+				case JOIN_REPLAY, JOIN_ENUM, JOIN_DISTINCT_OBJECT, SUM_JOIN -> {
 				}
 				}
 			}

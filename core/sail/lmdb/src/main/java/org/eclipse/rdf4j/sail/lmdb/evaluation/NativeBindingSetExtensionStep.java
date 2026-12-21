@@ -109,6 +109,20 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 		return input == null ? null : new NativeBindingSetExtensionStep(input, assignments);
 	}
 
+	/** The row this extension hands to an ORDER BY above it; its assignments here are variables and constants. */
+	BindingSet orderInputRow(BindingSet source) {
+		var result = new org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet(source);
+		for (Assignment assignment : assignments) {
+			NativeValueOutcome outcome = assignment.evaluator().evaluate(result);
+			if (outcome.isBound()) {
+				result.setBinding(assignment.name(), outcome.value());
+			} else {
+				result.removeBinding(assignment.name());
+			}
+		}
+		return result;
+	}
+
 	@Override
 	public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
 		return physicalPlan(bindings, NativeRowDemand.ALL);

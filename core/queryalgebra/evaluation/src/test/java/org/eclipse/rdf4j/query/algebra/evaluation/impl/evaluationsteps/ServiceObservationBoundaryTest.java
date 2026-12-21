@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
@@ -117,6 +118,8 @@ class ServiceObservationBoundaryTest {
 			observed.add(new QueryBindingSet(input));
 			return ALLOWED.equals(input.getValue(INPUT));
 		});
+		// The evaluator passes its context; the context overload of the interface defaults to the context-free one.
+		when(backend.ask(any(), any(), any(), any(ServiceEvaluationContext.class))).thenCallRealMethod();
 		return backend;
 	}
 

@@ -1155,6 +1155,12 @@ final class PackedJoinEnumerator {
 		private byte[] paretoActiveStates;
 		private int size;
 		private boolean available;
+		/**
+		 * Transitions that published no state because their price is unavailable (unknown work, or a contextual factor
+		 * winner that does not exist for the prefix). A target that stays unreachable after such a drop is an unpriced
+		 * lattice, not a broken invariant.
+		 */
+		private int unpricedTransitions;
 
 		private DenseCorrelatedStates(int factorCount, int filterCount, PackedSearchBudget budget) {
 			this.budget = budget;
@@ -1243,6 +1249,7 @@ final class PackedJoinEnumerator {
 			System.arraycopy(source.factorWinnerIds, 0, factorWinnerIds, 0, factorWinnerIds.length);
 			copyCandidates(source, source.size + 1);
 			size = source.size;
+			unpricedTransitions = source.unpricedTransitions;
 		}
 
 		private int key(int subset, int appliedFilterSet) {
@@ -1893,6 +1900,13 @@ final class PackedJoinEnumerator {
 	private int savedFactorFrameDepth;
 	private PackedCostEstimate composedMetadataEstimate;
 	private PackedCostEstimate dependentReopenEstimate;
+	/** Join region whose whole-set rows were asked for, and the answer: NaN when the provider has none. */
+	private int wholeSetRootRelationId;
+	private double wholeSetRows = Double.NaN;
+	private String wholeSetSource;
+	private PackedCostEstimate wholeSetEstimate;
+	/** Rows every candidate of the full set is priced with while the full set is re-priced; NaN otherwise. */
+	private double repricedFullSetRows = Double.NaN;
 	private PackedCostEstimate contextualChildEstimate;
 	private PackedEvidenceContext dependentEvidenceContext;
 	private LeftDeepOrderCache leftDeepOrderCache;
@@ -2060,6 +2074,7 @@ final class PackedJoinEnumerator {
 	}
 
 	int optimize(int rootRelationId) {
+		repricedFullSetRows = Double.NaN;
 		long workStart = budget.workUnits();
 		boolean previousObservation = observesPhysicalOrder;
 		observesPhysicalOrder = memo.physicallyObservedGroup(memo.logicalGroupId(rootRelationId));
@@ -2075,6 +2090,86 @@ final class PackedJoinEnumerator {
 			return saturatedInt(budget.workUnits() - workStart);
 		} finally {
 			observesPhysicalOrder = previousObservation;
+		}
+	}
+
+	/**
+	 * Rows of the complete join of this region from evidence that is a function of the relation set (the provider
+	 * decides which evidence qualifies), or NaN. Asked once per region.
+	 */
+	private double wholeSetRows(int rootRelationId, int[] factors) {
+		if (wholeSetRootRelationId == rootRelationId) {
+			return wholeSetRows;
+		}
+		wholeSetRootRelationId = rootRelationId;
+		wholeSetRows = Double.NaN;
+		wholeSetSource = null;
+		if (costSession == null || factors.length < 2 || isFiniteFilterRecipe(rootRelationId)
+				|| !isPlainJoinOfAccesses(rootRelationId, factors)) {
+			return Double.NaN;
+		}
+		ensureCostingScratch();
+		if (wholeSetEstimate == null) {
+			wholeSetEstimate = new PackedCostEstimate();
+		}
+		wholeSetEstimate.clear();
+		int[] prefix = Arrays.copyOf(factors, factors.length - 1);
+		costContext.reset(prefix, 0, prefix.length, 1.0d, 0);
+		costContext.setPrefixRelationsDescribeRows(true);
+		if (costSession.estimateSet(factors[factors.length - 1], costContext, wholeSetEstimate)
+				&& wholeSetEstimate.hasContextualOutputRows() && !wholeSetEstimate.hasComponentOutputRows()
+				&& finiteNonNegative(wholeSetEstimate.outputRows())) {
+			wholeSetRows = wholeSetEstimate.outputRows();
+			wholeSetSource = wholeSetEstimate.estimateSource();
+		}
+		return wholeSetRows;
+	}
+
+	/**
+	 * Whether the region's result is exactly the join of its factors: a JOIN root over statement patterns and finite
+	 * relations. A root or factor that carries a filter, a path or another operator has rows the join alone does not
+	 * describe.
+	 */
+	private boolean isPlainJoinOfAccesses(int rootRelationId, int[] factors) {
+		if (query.relOperator(rootRelationId) != PackedRelOp.JOIN) {
+			return false;
+		}
+		for (int factor : factors) {
+			int operator = query.relOperator(factor);
+			if (operator != PackedRelOp.STATEMENT_PATTERN && operator != PackedRelOp.BINDING_SET_ASSIGNMENT) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * The whole-set rows already asked for this region, or NaN. Dense regions only: a finite filter recipe never asks.
+	 */
+	private double wholeSetRowsOrNaN(int rootRelationId) {
+		return wholeSetRootRelationId == rootRelationId ? wholeSetRows : Double.NaN;
+	}
+
+	/** The rows a full-set candidate is priced with, otherwise the rows it was derived with. */
+	private double repriced(double rows) {
+		return Double.isNaN(repricedFullSetRows) ? rows : repricedFullSetRows;
+	}
+
+	private void forceRepricedRows(PackedCostEstimate estimate) {
+		if (Double.isNaN(repricedFullSetRows)) {
+			return;
+		}
+		if (estimate.hasExplicitPhysicalCost()) {
+			estimate.setContextualOutputRowsPreservingPhysicalCost(repricedFullSetRows);
+		} else {
+			estimate.setContextualRows(repricedFullSetRows, estimate.workRows());
+		}
+	}
+
+	private void stampWholeSet(PackedCostEstimate estimate) {
+		if (!Double.isNaN(repricedFullSetRows)) {
+			estimate.putPlannedDoubleMetric("optimizer.wholeSetRows", repricedFullSetRows);
+			estimate.putPlannedStringMetric("optimizer.wholeSetRowsSource", String.valueOf(wholeSetSource));
 		}
 	}
 
@@ -2099,6 +2194,10 @@ final class PackedJoinEnumerator {
 		collectFactors(rootRelationId, factors);
 		if (requiresWrittenSequence(factors)) {
 			return costSession == null ? 0 : emitSelectedOrder(rootRelationId, factors);
+		}
+		if (factorCount <= DENSE_FACTOR_LIMIT) {
+			// Before any derivation can spend the provider's exact-surface budget, which is shared by the whole query.
+			wholeSetRows(rootRelationId, factors);
 		}
 		if (factorCount == 2) {
 			if (costSession == null) {
@@ -2186,7 +2285,11 @@ final class PackedJoinEnumerator {
 						prefixContributionRows, prefixCount, prefixRows, prefixEvidenceStateId, bindingLayoutId,
 						correlationMaskId, semanticScopeMaskId, prefixCostEventId);
 			}
-			if (contextualAtomicFactor(rootRelationId, defaultWinnerId)) {
+			if (contextualAtomicFactor(rootRelationId, defaultWinnerId)
+					&& !(query.relOperator(rootRelationId) == PackedRelOp.JOIN && factorCount(rootRelationId) >= 2)) {
+				// A join of several factors that the context-free search implemented as one childless physical
+				// expression (for example a finite VALUES lookup) is not an access the provider can price as a unit
+				// under an inherited prefix: enumerate its factors under that prefix instead.
 				return contextualizeLeaf(rootRelationId, defaultWinnerId, prefixRelations, prefixContributionRows,
 						prefixCount, prefixRows, prefixEvidenceStateId, bindingLayoutId, correlationMaskId,
 						semanticScopeMaskId, prefixCostEventId);
@@ -5087,6 +5190,15 @@ final class PackedJoinEnumerator {
 		if (budget.traversalLimitReached()) {
 			return false;
 		}
+		if (states.unpricedTransitions != 0) {
+			/*
+			 * The target is unreachable only through transitions whose price is unavailable. The non-correlated search
+			 * leaves such a transition out the same way and keeps the retained default winner; so does this lattice:
+			 * nothing is certified, the comparison is flagged incomplete, and the lattice publishes no terminal.
+			 */
+			budget.markUnavailableCostComparison();
+			return false;
+		}
 		throw new PackedMemoInvariantException("correlated DPhyp target was unreachable: factors="
 				+ Integer.toBinaryString(states.fullSet) + ", filters=" + Integer.toBinaryString(targetFilterSet));
 	}
@@ -5160,6 +5272,9 @@ final class PackedJoinEnumerator {
 		int targetKey = states.key(subset, appliedFilterSet | filterBit);
 		double candidateCost = Math.max(states.costs[state], scheduledFilterCompleteCost);
 		if (!finiteNonNegative(candidateCost)) {
+			if (Double.isNaN(candidateCost)) {
+				states.unpricedTransitions++;
+			}
 			return workUnits + 1;
 		}
 		long candidateDigest = PackedRelationDigest.compose(states.digests[state], conditionDigest(filterRelationId),
@@ -5300,6 +5415,7 @@ final class PackedJoinEnumerator {
 				 * and evidence to a different physical continuation. Leave the transition absent; the retained default
 				 * root winner remains the resource-bounded fallback.
 				 */
+				states.unpricedTransitions++;
 				return contextualFactorWorkUnits + 1;
 			}
 			if (factorWinnerId != defaultFactorWinnerId) {
@@ -5366,6 +5482,11 @@ final class PackedJoinEnumerator {
 			stampPhysicalJoinAlternativeCosts(alternativePhysicalJoinEstimate, dependentCost, hashCost);
 			stampPhysicalJoinAlternativeCosts(independentPhysicalJoinEstimate, dependentCost, hashCost);
 			int targetKey = states.key(combined, appliedFilterSet);
+			if (!finiteNonNegative(hashCost) && (Double.isNaN(dependentCost) || Double.isNaN(states.costs[state])
+					|| Double.isNaN(states.costs[factorState]))) {
+				// Neither implementation has a price because an input price is unknown; an illegal order is not that.
+				states.unpricedTransitions++;
+			}
 			if (!requiresHash && finiteNonNegative(dependentCost)) {
 				retainDenseCorrelatedJoinCandidate(factors, states, state, factorOrdinal, factorWinnerId,
 						defaultFactorWinnerId, targetKey, candidateRows,
@@ -5381,6 +5502,9 @@ final class PackedJoinEnumerator {
 			return contextualFactorWorkUnits + 1;
 		}
 		candidateCost = Math.max(states.costs[state], candidateCost);
+		if (Double.isNaN(candidateCost)) {
+			states.unpricedTransitions++;
+		}
 		int targetKey = states.key(combined, appliedFilterSet);
 		int previousBest = states.best(targetKey);
 		if (finiteNonNegative(candidateCost)
@@ -5748,6 +5872,9 @@ final class PackedJoinEnumerator {
 
 	private int optimizeDense(int rootRelationId, int[] factors, int fixedFirstOrdinal, DenseJoinStates states) {
 		int factorCount = factors.length;
+		if (costSession != null && !isFiniteFilterRecipe(rootRelationId)) {
+			wholeSetRows(rootRelationId, factors);
+		}
 		int requiredFirstBit = fixedFirstOrdinal < 0 ? 0 : 1 << fixedFirstOrdinal;
 		int[] prefixRelations = costSession == null ? null : new int[factorCount];
 		double[] prefixContributionRows = costSession == null ? null : new double[factorCount];
@@ -6118,7 +6245,18 @@ final class PackedJoinEnumerator {
 		resetInheritedCostContext(prefixRelations, prefixCount, prefixRows, prefixEvidenceStateId,
 				bindingLayoutId, correlationMaskId, semanticScopeMaskId);
 		setUnrelatedPrefixRows(prefixRelations, prefixContributionRows, prefixCount, factorRelationId);
-		costSession.estimate(factorRelationId, costContext, costEstimate);
+		int factorOperator = query.relOperator(factorRelationId);
+		boolean constantRelation = factorOperator == PackedRelOp.EMPTY_SET
+				|| factorOperator == PackedRelOp.SINGLETON_SET;
+		/*
+		 * A factor that shares no variable with the inherited prefix (the right side of an OPTIONAL can start with a
+		 * pattern that joins only to another right-side factor) and is not an atomic access has no prefix-specific
+		 * quote: the provider declines to price a composite or constant relation under a prefix, and an unanswered
+		 * callback must not turn the factor's own, finite context-free price into an unavailable one.
+		 */
+		if (!constantRelation && (connected || contextualAtomicFactor(factorRelationId, defaultFactorWinnerId))) {
+			costSession.estimate(factorRelationId, costContext, costEstimate);
+		}
 		if (unavailableFactorWork(costEstimate, factorWork)) {
 			budget.markUnavailableCostComparison();
 			return 1;
@@ -7250,6 +7388,27 @@ final class PackedJoinEnumerator {
 			int[] leftRelations,
 			double[] leftContributionRows, int[] rightRelations, double[] rightContributionRows, int[] workUnits,
 			long maximumWorkUnits) {
+		double rows = (leftSubset | rightSubset) == states.fullSet ? wholeSetRowsOrNaN(rootRelationId) : Double.NaN;
+		if (Double.isNaN(rows)) {
+			return costDenseBushyOrientationPriced(rootRelationId, factors, states, retainedRecipe, leftSubset,
+					rightSubset, requiredFirstBit, leftRelations, leftContributionRows, rightRelations,
+					rightContributionRows, workUnits, maximumWorkUnits);
+		}
+		repricedFullSetRows = rows;
+		try {
+			return costDenseBushyOrientationPriced(rootRelationId, factors, states, retainedRecipe, leftSubset,
+					rightSubset, requiredFirstBit, leftRelations, leftContributionRows, rightRelations,
+					rightContributionRows, workUnits, maximumWorkUnits);
+		} finally {
+			repricedFullSetRows = Double.NaN;
+		}
+	}
+
+	private boolean costDenseBushyOrientationPriced(int rootRelationId, int[] factors, DenseJoinStates states,
+			RetainedJoinRecipe retainedRecipe, int leftSubset, int rightSubset, int requiredFirstBit,
+			int[] leftRelations,
+			double[] leftContributionRows, int[] rightRelations, double[] rightContributionRows, int[] workUnits,
+			long maximumWorkUnits) {
 		int combined = leftSubset | rightSubset;
 		for (int leftStateId = states.firstActive(leftSubset); leftStateId != 0; leftStateId = states
 				.nextActive(states.nextSubsetStateIds[leftStateId])) {
@@ -7289,6 +7448,8 @@ final class PackedJoinEnumerator {
 								states.evidenceStateIds[leftStateId], states.evidenceStateIds[rightStateId],
 								joinEstimate);
 					}
+					candidateRows = repriced(candidateRows);
+					forceRepricedRows(joinEstimate);
 					double dependentCost = PackedInputFrameScheduling.dependent(query, leftRelations, prefixCount,
 							rightRelations, 0, rightCount)
 									? refinePhysicalJoinCandidate(PackedPhysicalJoinCosting.DEPENDENT_ITERATION,
@@ -7300,6 +7461,7 @@ final class PackedJoinEnumerator {
 									: Double.POSITIVE_INFINITY;
 					if (finiteNonNegative(dependentCost) && dependentCost <= incumbentCost) {
 						copyEstimate(physicalJoinEstimate, alternativePhysicalJoinEstimate);
+						stampWholeSet(alternativePhysicalJoinEstimate);
 						int dependentMetadataId = memo.addPhysicalMetadata(alternativePhysicalJoinEstimate,
 								candidateRows, dependentCost);
 						if (dependentMetadataId == 0 && budget.resourceLimitReached()) {
@@ -7334,9 +7496,10 @@ final class PackedJoinEnumerator {
 							states.evidenceStateIds[leftStateId], states.evidenceStateIds[rightStateId], 0.0d,
 							joinEstimate);
 					if (finiteNonNegative(hashCost) && hashCost <= incumbentCost) {
-						double hashRows = finiteNonNegative(physicalJoinEstimate.outputRows())
+						double hashRows = repriced(finiteNonNegative(physicalJoinEstimate.outputRows())
 								? physicalJoinEstimate.outputRows()
-								: candidateRows;
+								: candidateRows);
+						stampWholeSet(physicalJoinEstimate);
 						int hashEvidenceStateId = physicalJoinEstimate.evidenceStateId() != 0
 								? physicalJoinEstimate.evidenceStateId()
 								: joinEstimate.evidenceStateId();
@@ -7360,10 +7523,14 @@ final class PackedJoinEnumerator {
 					}
 				}
 
+				// The right recipe is priced under its own prefix: its inner joins are not the full set.
+				double fullSetRows = repricedFullSetRows;
+				repricedFullSetRows = Double.NaN;
 				int contextualRightWinnerId = continueRetainedRecipeUnderPrefix(rootRelationId, retainedRecipe,
 						rightStateId, leftRelations, leftContributionRows, prefixCount, states.rows[leftStateId],
 						states.evidenceStateIds[leftStateId], states.costEventIds[leftStateId], rightRelations,
 						rightContributionRows);
+				repricedFullSetRows = fullSetRows;
 				workUnits[0] = saturatedInt((long) workUnits[0] + contextualRecipeWorkUnits);
 				if (contextualRightWinnerId == 0) {
 					if (budget.exhausted()) {
@@ -7398,6 +7565,8 @@ final class PackedJoinEnumerator {
 							states.evidenceStateIds[leftStateId], winnerEvidenceStateId(contextualRightWinnerId),
 							joinEstimate);
 				}
+				contextualRows = repriced(contextualRows);
+				forceRepricedRows(joinEstimate);
 				double contextualCost = PackedInputFrameScheduling.dependent(query, leftRelations, prefixCount,
 						rightRelations, 0, rightCount)
 								? refinePhysicalJoinCandidate(PackedPhysicalJoinCosting.DEPENDENT_ITERATION,
@@ -7414,6 +7583,7 @@ final class PackedJoinEnumerator {
 						? Double.POSITIVE_INFINITY
 						: states.costs[incumbentStateId];
 				if (finiteNonNegative(contextualCost) && contextualCost <= incumbentCost) {
+					stampWholeSet(physicalJoinEstimate);
 					int contextualMetadataId = memo.addPhysicalMetadata(physicalJoinEstimate, contextualRows,
 							contextualCost);
 					if (contextualMetadataId == 0 && budget.resourceLimitReached()) {
@@ -7731,7 +7901,29 @@ final class PackedJoinEnumerator {
 				|| denseCandidateStartsWith(states, stateId, requiredFirstBit);
 	}
 
+	/**
+	 * Costs one append. The last transition of a region whose whole set has a set-function answer is priced with those
+	 * rows, whatever the rows of the prefix state are, so every candidate of the region reports one row count.
+	 */
 	private int costDenseAppend(int rootRelationId, int[] factors, DenseJoinStates states, int stateId,
+			int factorOrdinal, int[] prefixRelations, double[] prefixContributionRows) {
+		double rows = (states.subsets[stateId] | 1 << factorOrdinal) == states.fullSet
+				? wholeSetRowsOrNaN(rootRelationId)
+				: Double.NaN;
+		if (Double.isNaN(rows)) {
+			return costDenseAppendPriced(rootRelationId, factors, states, stateId, factorOrdinal, prefixRelations,
+					prefixContributionRows);
+		}
+		repricedFullSetRows = rows;
+		try {
+			return costDenseAppendPriced(rootRelationId, factors, states, stateId, factorOrdinal, prefixRelations,
+					prefixContributionRows);
+		} finally {
+			repricedFullSetRows = Double.NaN;
+		}
+	}
+
+	private int costDenseAppendPriced(int rootRelationId, int[] factors, DenseJoinStates states, int stateId,
 			int factorOrdinal, int[] prefixRelations, double[] prefixContributionRows) {
 		states.beginTransition();
 		int subset = states.subsets[stateId];
@@ -7776,17 +7968,20 @@ final class PackedJoinEnumerator {
 			activeFactorInputFrame = captureFactorPhysicalCost(costEstimate, costContext,
 					states.costCompletionIds[stateId], inputContextId, atomic);
 			activeFactorSourceCompletion = memo.plannerCostCompletionId(costEstimate);
-			candidateRows = rowComposition.effectiveRows(costEstimate, prefixRelations, prefixContributionRows,
-					prefixCount, factors[factorOrdinal], candidateRows);
+			candidateRows = repriced(rowComposition.effectiveRows(costEstimate, prefixRelations,
+					prefixContributionRows, prefixCount, factors[factorOrdinal], candidateRows));
 			factorContributionRows = rowComposition.factorContributionRows();
 			boolean quotedFactor = costEstimate.hasExplicitPhysicalCost() || finiteNonNegative(costEstimate.workRows());
 			if (quotedFactor) {
 				factorWork = objectiveWork(costEstimate);
 			}
+			double fullSetRows = repricedFullSetRows;
+			repricedFullSetRows = Double.NaN;
 			factorWinnerId = contextualizeDependentFactor(factors[factorOrdinal], defaultFactorWinnerId,
 					prefixRelations, prefixContributionRows, prefixCount, states.rows[stateId],
 					states.evidenceStateIds[stateId], 0, 0, query.relSemanticScope(rootRelationId),
 					states.costEventIds[stateId]);
+			repricedFullSetRows = fullSetRows;
 			int contextualWorkUnits = contextualFactorWorkUnits;
 			if (factorWinnerId == 0) {
 				states.markLeftDeepTransitionIfEmpty(stateId, factorBit);
@@ -7794,8 +7989,8 @@ final class PackedJoinEnumerator {
 			}
 			if (factorWinnerId != defaultFactorWinnerId) {
 				restoreContextualFactorWinnerEstimate(factorWinnerId);
-				candidateRows = rowComposition.effectiveRows(costEstimate, prefixRelations,
-						prefixContributionRows, prefixCount, factors[factorOrdinal], candidateRows);
+				candidateRows = repriced(rowComposition.effectiveRows(costEstimate, prefixRelations,
+						prefixContributionRows, prefixCount, factors[factorOrdinal], candidateRows));
 				factorContributionRows = rowComposition.factorContributionRows();
 				factorWork = memo.winnerTotalCost(factorWinnerId);
 			} else if (inputContextId != 0 && quotedFactor && !unavailableFactorWork(costEstimate, factorWork)
@@ -7828,6 +8023,14 @@ final class PackedJoinEnumerator {
 				if (finiteNonNegative(joinEstimate.outputRows())) {
 					candidateRows = joinEstimate.outputRows();
 				}
+				candidateRows = repriced(candidateRows);
+				forceRepricedRows(joinEstimate);
+				double cappedRootRows = capDistinctFiniteLookupRows(candidateRows, prefixRelations, prefixCount,
+						factors[factorOrdinal], states.rows[stateId], states.rows[factorStateId]);
+				if (cappedRootRows != candidateRows) {
+					candidateRows = cappedRootRows;
+					forceRows(joinEstimate, candidateRows);
+				}
 				if (finiteNonNegative(joinEstimate.workRows())) {
 					candidateCost = Math.max(states.costs[stateId] + factorWork + iteratorProbeWork,
 							objectiveWork(joinEstimate));
@@ -7842,6 +8045,12 @@ final class PackedJoinEnumerator {
 				candidateRows = refineIntermediateJoinCandidate(prefixRelations, prefixCount, states.rows[stateId],
 						states.rows[factorStateId], candidateRows, states.evidenceStateIds[stateId],
 						winnerEvidenceStateId(defaultFactorWinnerId), joinEstimate);
+				double cappedRows = capDistinctFiniteLookupRows(candidateRows, prefixRelations, prefixCount,
+						factors[factorOrdinal], states.rows[stateId], states.rows[factorStateId]);
+				if (cappedRows != candidateRows) {
+					candidateRows = cappedRows;
+					forceRows(joinEstimate, candidateRows);
+				}
 			}
 			double dependentCost = refinePhysicalJoinCandidate(PackedPhysicalJoinCosting.DEPENDENT_ITERATION,
 					prefixRelations, prefixCount, states.rows[stateId], states.costs[stateId],
@@ -7945,6 +8154,7 @@ final class PackedJoinEnumerator {
 			if (retainsContextualFactorMetadata) {
 				transitionMetadataId = addComposedPhysicalMetadata(costEstimate, candidateRows, factorWork);
 			}
+			stampWholeSet(physicalJoinEstimate);
 			operatorMetadataId = memo.addPhysicalMetadata(physicalJoinEstimate, candidateRows, candidateCost);
 			if (operatorMetadataId == 0 && budget.resourceLimitReached()) {
 				return;
@@ -10789,6 +10999,13 @@ final class PackedJoinEnumerator {
 				if (finiteNonNegative(joinEstimate.outputRows())) {
 					outputRows = joinEstimate.outputRows();
 				}
+				if (wholeSetRootRelationId == rootRelationId && !Double.isNaN(wholeSetRows)
+						&& !isFiniteFilterRecipe(rootRelationId)) {
+					// Every candidate of the region reports the rows of the whole set, whatever order built it.
+					repricedFullSetRows = wholeSetRows;
+					outputRows = wholeSetRows;
+					forceRepricedRows(joinEstimate);
+				}
 				if (finiteNonNegative(joinEstimate.workRows())) {
 					totalCost = Math.max(currentCost + factorWork + iteratorProbeWork,
 							objectiveWork(joinEstimate));
@@ -10800,6 +11017,7 @@ final class PackedJoinEnumerator {
 							currentCost, currentEvidenceStateId, defaultFactorWinnerId,
 							rootRefined ? joinEstimate : costEstimate, 1.0d);
 			double hashOutputRows = independentHashRows;
+			repricedFullSetRows = Double.NaN;
 			if (existingGroups != null) {
 				combinedSubset |= factorBits == null ? 1 << ordinal : factorBits[ordinal];
 			}
@@ -11510,9 +11728,11 @@ final class PackedJoinEnumerator {
 			costContext.setOperatorInputs(leftRows, rightRows, leftEvidenceStateId, rightEvidenceStateId);
 			costSession.refineIntermediateJoin(costContext, independentJoinEstimate);
 		}
-		independentHashRows = finiteNonNegative(independentJoinEstimate.outputRows())
+		independentHashRows = repriced(finiteNonNegative(independentJoinEstimate.outputRows())
 				? independentJoinEstimate.outputRows()
-				: fallbackRows;
+				: fallbackRows);
+		independentHashRows = capDistinctFiniteLookupRows(independentHashRows, prefixRelations, prefixCount,
+				factorRelationId, leftRows, rightRows);
 		double hashCost = hashJoinCost(prefixRelations, prefixCount, factorRelationId, leftRows, leftWork,
 				rightRows, rightWork, independentHashRows);
 		if (!finiteNonNegative(hashCost)) {
@@ -12553,6 +12773,100 @@ final class PackedJoinEnumerator {
 			return joinRows(prefixRows, factorRows, connected);
 		}
 		return finiteLookupJoinRows(prefixRows, factorRows);
+	}
+
+	private PackedQueryView planningView;
+
+	/**
+	 * A join of a statement pattern with a finite relation that is DISTINCT on the shared variables is a subset of the
+	 * pattern, so its rows cannot exceed the pattern's rows with the joined positions unbound. Applies to exactly two
+	 * relations (the finite relation and one pattern: a sub-join factor is not capped) and only when no two rows of the
+	 * VALUES agree on the shared variables (a duplicated key can match one pattern row twice). Returns the rows
+	 * unchanged otherwise. The work of the probes is not capped: a probe that is not covered by an index prefix can
+	 * scan the pattern once per key, so only the rows are bounded.
+	 */
+	private double capDistinctFiniteLookupRows(double rows, int[] prefixRelations, int prefixCount,
+			int factorRelationId, double prefixStateRows, double factorStateRows) {
+		if (prefixCount != 1 || !finiteNonNegative(rows)) {
+			return rows;
+		}
+		int prefixRelationId = prefixRelations[0];
+		int prefixOperator = query.relOperator(prefixRelationId);
+		int factorOperator = query.relOperator(factorRelationId);
+		int valuesRelationId;
+		int patternRelationId;
+		double patternRows;
+		if (prefixOperator == PackedRelOp.BINDING_SET_ASSIGNMENT && factorOperator == PackedRelOp.STATEMENT_PATTERN) {
+			valuesRelationId = prefixRelationId;
+			patternRelationId = factorRelationId;
+			patternRows = factorStateRows;
+		} else if (prefixOperator == PackedRelOp.STATEMENT_PATTERN
+				&& factorOperator == PackedRelOp.BINDING_SET_ASSIGNMENT) {
+			valuesRelationId = factorRelationId;
+			patternRelationId = prefixRelationId;
+			patternRows = prefixStateRows;
+		} else {
+			return rows;
+		}
+		if (!finiteNonNegative(patternRows) || rows <= patternRows
+				|| !distinctOnSharedBindings(valuesRelationId, patternRelationId)) {
+			return rows;
+		}
+		return patternRows;
+	}
+
+	private boolean distinctOnSharedBindings(int valuesRelationId, int patternRelationId) {
+		if (planningView == null) {
+			planningView = new PackedQueryView(query);
+		}
+		java.util.Set<String> patternNames = new java.util.HashSet<>();
+		for (int component = 0; component < 3; component++) {
+			if (planningView.statementPatternValue(patternRelationId, component) == null) {
+				String name = planningView.statementPatternName(patternRelationId, component);
+				if (name != null) {
+					patternNames.add(name);
+				}
+			}
+		}
+		int rowCount = planningView.bindingAssignmentRowCount(valuesRelationId);
+		java.util.Set<java.util.List<Object>> keys = new java.util.HashSet<>();
+		java.util.List<String> shared = null;
+		for (int row = 0; row < rowCount; row++) {
+			int rowId = planningView.bindingAssignmentRowId(valuesRelationId, row);
+			if (shared == null) {
+				shared = new java.util.ArrayList<>();
+				for (int ordinal = 0; ordinal < planningView.bindingRowSize(rowId); ordinal++) {
+					String name = planningView.bindingRowName(rowId, ordinal);
+					if (patternNames.contains(name)) {
+						shared.add(name);
+					}
+				}
+				if (shared.isEmpty()) {
+					return false;
+				}
+			}
+			java.util.List<Object> key = new java.util.ArrayList<>(shared.size());
+			for (String name : shared) {
+				Object value = planningView.bindingAssignmentValue(valuesRelationId, row, name);
+				if (value == null) {
+					// An unbound shared variable joins with everything: not a distinct key.
+					return false;
+				}
+				key.add(value);
+			}
+			if (!keys.add(key)) {
+				return false;
+			}
+		}
+		return rowCount > 0;
+	}
+
+	private static void forceRows(PackedCostEstimate estimate, double rows) {
+		if (estimate.hasExplicitPhysicalCost()) {
+			estimate.setContextualOutputRowsPreservingPhysicalCost(rows);
+		} else {
+			estimate.setContextualRows(rows, estimate.workRows());
+		}
 	}
 
 	private static double finiteLookupJoinRows(double prefixRows, double factorRows) {

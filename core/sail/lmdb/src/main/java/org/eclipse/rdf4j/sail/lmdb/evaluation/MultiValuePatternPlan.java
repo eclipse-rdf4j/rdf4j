@@ -192,6 +192,19 @@ final class MultiValuePatternPlan implements SlotPlan {
 		return membership < probes ? MEMBERSHIP : ENUMERATE;
 	}
 
+	/**
+	 * The per-value alternatives that an open with this entry row would enumerate one after another, or null when it
+	 * would scan the original pattern by membership or has no free value to enumerate. The result is the bag union of
+	 * the alternatives, so a consumer may distribute them like the arms of a UNION.
+	 */
+	PatternPlan[] enumeratedAlternatives(RowState row) {
+		boolean entryBound = constrainedSlot >= 0 && row.slots[constrainedSlot] != UNKNOWN;
+		if (entryBound || alternatives.length == 0 || fallback != null && shouldUseFallback(row)) {
+			return null;
+		}
+		return alternatives;
+	}
+
 	@Override
 	public long producedMask() {
 		return producedMask;

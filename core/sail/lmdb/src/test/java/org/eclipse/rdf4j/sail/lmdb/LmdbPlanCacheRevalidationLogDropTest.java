@@ -37,6 +37,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Phase B round 3, F11: a log drop never changes a cache decision. Dropping a log replaces the family's version object
@@ -80,6 +81,7 @@ class LmdbPlanCacheRevalidationLogDropTest {
 	 * family's log holds, inside the refresh publication's commit window.
 	 */
 	@Test
+	@SetSystemProperty(key = LmdbPlanDecisionCache.LOGS_WITH_FAMILY_PROPERTY, value = "false")
 	void aLogDroppedForAnotherFlightDuringARefreshPublicationDoesNotLoseTheRefresh() throws Exception {
 		// Sizing on an unconstrained cache: the refreshing family and its log, the reservations held while another
 		// key's flight plans during the refresh's commit window.

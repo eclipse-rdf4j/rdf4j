@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
@@ -157,6 +158,24 @@ public class OrderLimitOptimizerTest extends QueryOptimizerTest {
 		assertSame(root, reduced.getParentNode());
 		assertSame(reduced, order.getParentNode());
 		assertSame(order, projection.getParentNode());
+	}
+
+	// The relaxed root is the same plan node as the DISTINCT it replaces: the planner's invocation diagnostics, which
+	// the planner attached to that node, stay on the root the explanation shows.
+	@Test
+	void theReducedThatReplacesADistinctKeepsItsPlannedMetrics() {
+		ParsedTupleQuery query = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
+				"SELECT DISTINCT ?x WHERE { ?x <urn:p> ?o } ORDER BY ?x", null);
+		TupleExpr expr = query.getTupleExpr();
+		Distinct distinct = (Distinct) ((QueryRoot) expr).getArg();
+		distinct.setStringMetricPlanned("optimizer.cascadesPriceAvailability", "AVAILABLE");
+		distinct.setDoubleMetricPlanned("optimizer.cascadesWorkUnits", 7.0d);
+
+		getOptimizer().optimize(expr, null, EmptyBindingSet.getInstance());
+
+		Reduced reduced = assertInstanceOf(Reduced.class, ((QueryRoot) expr).getArg());
+		assertEquals("AVAILABLE", reduced.getStringMetricPlanned("optimizer.cascadesPriceAvailability"));
+		assertEquals(7.0d, reduced.getDoubleMetricPlanned("optimizer.cascadesWorkUnits"));
 	}
 
 	@Test

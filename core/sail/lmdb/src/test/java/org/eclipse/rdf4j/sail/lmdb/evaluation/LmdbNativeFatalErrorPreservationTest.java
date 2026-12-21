@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestSystemProperties;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.io.TempDir;
@@ -38,7 +39,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Condition C2 (error preservation): the native planner may only fold a join to an empty relation when the discarded
@@ -53,6 +53,15 @@ class LmdbNativeFatalErrorPreservationTest {
 	private static final String EX = "http://example.com/";
 	private static final String SCOPED_FILTER = "{ ?endpoint <" + EX + "p> ?value "
 			+ "FILTER(?endpoint IN (<" + EX + "missing1>, <" + EX + "missing2>)) }";
+
+	/**
+	 * The same scoped filter over terms the store holds (as an object and as a context) that are not the subject of any
+	 * <p>
+	 * statement: empty at run time, not at compile time. With terms the store lacks, the planner's finite anchor is
+	 * empty at compile time and the plan has no columns for a forced kernel to run on.
+	 */
+	private static final String SCOPED_FILTER_ON_STORED_TERMS = "{ ?endpoint <" + EX + "p> ?value "
+			+ "FILTER(?endpoint IN (<" + EX + "o>, <" + EX + "g1>)) }";
 
 	static Stream<Arguments> cases() {
 		Stream.Builder<Arguments> cases = Stream.builder();
@@ -120,23 +129,25 @@ class LmdbNativeFatalErrorPreservationTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
-	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
-	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
-	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
 	void runtimeEmptyScopedFilterPreservesFixedServiceFailureInBothKernels(boolean experimental) {
-		String failure = "scoped-filter SERVICE failure";
-		try (RepositoryConnection connection = open(experimental, serviceUrl -> {
-			throw new QueryEvaluationException(failure);
-		})) {
-			for (String route : List.of("irKernel", "irKernelInterpreted")) {
-				SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(
-						"SELECT * { " + SCOPED_FILTER + " " + SVC + " }");
-				query.setForcedLmdbExecutionStrategy(route);
-				assertThatThrownBy(() -> QueryResults.asList(query.evaluate()))
-						.as(route)
-						.isInstanceOf(QueryEvaluationException.class)
-						.hasMessageContaining(failure);
+		// Set and restored by hand: the annotation on a parameterized test left the value set after the class.
+		try (LmdbTestSystemProperties ignored = LmdbTestSystemProperties.set(LmdbNativeJaninoCodegen.ENABLED_PROPERTY,
+				"true", LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true",
+				LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, "0", LmdbNativeKernelInterpreter.ENABLED_PROPERTY,
+				"true")) {
+			String failure = "scoped-filter SERVICE failure";
+			try (RepositoryConnection connection = open(experimental, serviceUrl -> {
+				throw new QueryEvaluationException(failure);
+			})) {
+				for (String route : List.of("irKernel", "irKernelInterpreted")) {
+					SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(
+							"SELECT * { " + SCOPED_FILTER_ON_STORED_TERMS + " " + SVC + " }");
+					query.setForcedLmdbExecutionStrategy(route);
+					assertThatThrownBy(() -> QueryResults.asList(query.evaluate()))
+							.as(route)
+							.isInstanceOf(QueryEvaluationException.class)
+							.hasMessageContaining(failure);
+				}
 			}
 		}
 	}
@@ -235,7 +246,32 @@ class LmdbNativeFatalErrorPreservationTest {
 		return open(experimental, null);
 	}
 
+	/**
+	 * The same join at a fixture of 51 statements: the cost-based planner now has statistics to rewrite the scoped
+	 * filter (estimated to match nothing) into a join with a finite VALUES, and the join must still be executed lazily.
+	 * Closing the unpulled result must send no remote request in any of the four parameter combinations.
+	 */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void closingUnpulledRuntimeEmptyJoinDoesNotInvokeServiceAtAGrownFixture(boolean experimental) {
+		AtomicInteger requests = new AtomicInteger();
+		try (RepositoryConnection connection = open(experimental, serviceUrl -> {
+			requests.incrementAndGet();
+			throw new QueryEvaluationException("unexpected SERVICE request");
+		}, 50)) {
+			for (String right : List.of(SVC, "GRAPH ?g { " + SVC + " }")) {
+				String query = "SELECT * { " + SCOPED_FILTER + " " + right + " }";
+				connection.prepareTupleQuery(query).evaluate().close();
+			}
+		}
+		assertThat(requests).hasValue(0);
+	}
+
 	private RepositoryConnection open(boolean experimental, FederatedServiceResolver resolver) {
+		return open(experimental, resolver, 0);
+	}
+
+	private RepositoryConnection open(boolean experimental, FederatedServiceResolver resolver, int extraStatements) {
 		LmdbStore store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc")
 				.setNativeEvaluationEnabled(true)
 				.setSketchEstimatorEnabled(false));
@@ -250,6 +286,11 @@ class LmdbNativeFatalErrorPreservationTest {
 		connection.add(repository.getValueFactory().createIRI(EX + "a"),
 				repository.getValueFactory().createIRI(EX + "p"), repository.getValueFactory().createIRI(EX + "o"),
 				g1);
+		for (int i = 0; i < extraStatements; i++) {
+			connection.add(repository.getValueFactory().createIRI(EX + "s" + i),
+					repository.getValueFactory().createIRI(EX + "p"),
+					repository.getValueFactory().createIRI(EX + "o" + i), g1);
+		}
 		return connection;
 	}
 }

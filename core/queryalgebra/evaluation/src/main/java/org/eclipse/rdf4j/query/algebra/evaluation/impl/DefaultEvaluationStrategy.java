@@ -341,6 +341,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	private QueryOptimizerPipeline pipeline;
 
 	private final TupleFunctionRegistry tupleFuncRegistry;
+	private static final Function<QueryEvaluationStep, QueryEvaluationStep> NO_INSTRUMENTATION = Function.identity();
+
 	private final EvaluationStatistics evaluationStatistics;
 	private final ThreadLocal<RuntimeFeedbackCompilation> runtimeFeedbackCompilation = new ThreadLocal<>();
 	private LongSupplier telemetryNanoClock = System::nanoTime;
@@ -943,9 +945,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 					return prepared.evaluate(bindings);
 				};
 				var plan = RestrictionPlanProvider.find(prepared);
-				return RestrictionCompiler.attach(admitted, plan == null ? null : plan.withOpener((bindings, owner) -> {
+				return RestrictionCompiler.attach(admitted, withInputPreparation(plan, bindings -> {
 					reserveInvocationBindings(allocation, bindings);
-					return plan.open(bindings, owner);
+					return bindings;
 				}));
 			}
 		} finally {
@@ -953,6 +955,16 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			compilation.depth--;
 			compilations.leave(compilation);
 		}
+	}
+
+	/** Prepares every probe's input, including the order-preserving variant that a parent join may select instead. */
+	private static PreparedRestrictionPlan withInputPreparation(PreparedRestrictionPlan plan,
+			Function<BindingSet, BindingSet> preparation) {
+		if (plan == null) {
+			return null;
+		}
+		return plan.withOpener((input, owner) -> plan.open(preparation.apply(input), owner))
+				.withOrderedVariant(withInputPreparation(plan.orderedVariant(), preparation));
 	}
 
 	private static void reserveInvocationBindings(BlankNodeAllocationScope allocation, BindingSet bindings) {
@@ -1059,8 +1071,19 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			RuntimeFeedbackCompilation compilation, boolean compilationRoot, boolean generic, TupleCompiler compiler) {
 		QueryEvaluationStep prepared = compiler != null ? compiler.compile(expr, context)
 				: generic ? precompileGenericPlanned(expr, context) : precompileTupleExpr(expr, context);
-		QueryEvaluationStep tracked = AdaptiveFilterEvaluationStep.decorate(prepared,
-				preparedStepDecorator(expr, compilation, compilationRoot));
+		// The overridable hook applies the instrumentation. The root of a compilation is announced to it, because
+		// only the root publishes the collected feedback.
+		if (compilationRoot) {
+			compilation.root = expr;
+		}
+		QueryEvaluationStep tracked;
+		try {
+			tracked = trackPreparedStep(expr, prepared);
+		} finally {
+			if (compilationRoot) {
+				compilation.root = null;
+			}
+		}
 		if (compilationRoot) {
 			QueryEvaluationStep entry = tracked;
 			boolean requestEntry = !BindingScopeAnalysis.isPartOfSubQuery(expr)
@@ -1076,9 +1099,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				// input origin as its ordinary evaluation and must stay visible to the enclosing restriction.
 				PreparedRestrictionPlan entryPlan = RestrictionPlanProvider.find(entry);
 				tracked = RestrictionCompiler.attach(bindings -> entry.evaluate(entryInput.apply(bindings)),
-						entryPlan == null ? null
-								: entryPlan.withOpener(
-										(input, owner) -> entryPlan.open(entryInput.apply(input), owner)));
+						withInputPreparation(entryPlan, entryInput));
 			}
 		}
 		AdaptiveFilterEvaluationStep.recordPrepared(context, expr, tracked);
@@ -1196,7 +1217,16 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	@InternalUseOnly
 	public QueryEvaluationStep trackPreparedStep(TupleExpr expr, QueryEvaluationStep step) {
 		Objects.requireNonNull(step, "prepared step must not be null");
-		return AdaptiveFilterEvaluationStep.decorate(step, preparedStepDecorator(expr));
+		return decoratePrepared(step, preparedStepDecorator(expr));
+	}
+
+	/**
+	 * A step with nothing to instrument stays as the operator prepared it. Decorating it anyway would hide the
+	 * operator's own capabilities (such as the member-field selection of a FILTER under a GROUP) from its parent.
+	 */
+	private static QueryEvaluationStep decoratePrepared(QueryEvaluationStep step,
+			Function<QueryEvaluationStep, QueryEvaluationStep> decorator) {
+		return decorator == NO_INSTRUMENTATION ? step : AdaptiveFilterEvaluationStep.decorate(step, decorator);
 	}
 
 	/** Captures instrumentation while preparing a physical adapter, including adapters rebound during evaluation. */
@@ -1207,7 +1237,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			compilation = new RuntimeFeedbackCompilation(evaluationStatistics, false);
 		}
 		Function<QueryEvaluationStep, QueryEvaluationStep> decorator = preparedStepDecorator(expr, compilation,
-				standalone);
+				standalone || compilation.root == expr);
 		if (standalone) {
 			compilation.freeze();
 		}
@@ -1237,7 +1267,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		} else if (compilationRoot && compilation.hasPublishableData()) {
 			instrumentation = step -> trackRuntimeFeedbackRoot(step, compilation);
 		} else {
-			instrumentation = Function.identity();
+			instrumentation = NO_INSTRUMENTATION;
 		}
 		Function<QueryEvaluationStep, QueryEvaluationStep> decorator = instrumentation;
 		if (BindingScopeAnalysis.isNestedSubSelectRoot(expr)) {
@@ -3706,6 +3736,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		private NodeTelemetryAccumulator[] telemetry;
 		private Runnable[] publishers;
 		private boolean published;
+		private TupleExpr root;
 
 		private RuntimeFeedbackCompilation(EvaluationStatistics statistics, boolean resolveTargets) {
 			this.statistics = statistics;

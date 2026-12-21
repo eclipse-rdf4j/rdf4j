@@ -1318,6 +1318,18 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 			return metric(Metric.FILTERED);
 		}
 
+		@Override
+		public long getDistinctCursorSkipSeekCountActual() {
+			long total = -1L;
+			for (LmdbPrefixRunCursor cursor : cursors) {
+				long value = cursor.getDistinctCursorSkipSeekCountActual();
+				if (value >= 0L) {
+					total = addSaturated(Math.max(0L, total), value);
+				}
+			}
+			return total;
+		}
+
 		private long metric(Metric metric) {
 			long total = 0L;
 			for (LmdbPrefixRunCursor cursor : cursors) {

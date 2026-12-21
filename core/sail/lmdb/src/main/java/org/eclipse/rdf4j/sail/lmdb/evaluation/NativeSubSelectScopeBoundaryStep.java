@@ -63,19 +63,35 @@ final class NativeSubSelectScopeBoundaryStep implements NativeResultStep, LmdbNa
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet input) {
+		return evaluate(input, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public CloseableIteration<BindingSet> evaluate(BindingSet input, NativeRowDemand demand) {
 		if (needsFullComparison(input)) {
 			return fullValueFallback.evaluate(input);
 		}
-		return NativeResultSteps.rdf(evaluateNative(input));
+		return NativeResultSteps.rdf(evaluateNative(input, demand));
 	}
 
 	@Override
 	public NativeResultCursor evaluateNative(BindingSet input) {
+		return evaluateNative(input, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativeResultCursor evaluateNative(BindingSet input, NativeRowDemand demand) {
 		if (needsFullComparison(input)) {
 			return NativeResultSteps.open(fullValueFallback, input);
 		}
 		if (input.isEmpty()) {
-			return NativeResultSteps.open(unit, input);
+			// No outer mapping: the unit's rows are the result rows, and its consumer's demand is the unit's. Under a
+			// bounded demand the unit's fixed producer for that demand is read directly, as a sub-select of a row
+			// plan reads it; without one the unit chooses its producer when it opens.
+			NativePhysicalResultPlan fixed = demand.bounded() && unit instanceof NativeResultStep nativeUnit
+					? nativeUnit.physicalPlan(input, demand)
+					: null;
+			return NativeResultSteps.open(fixed == null ? unit : fixed.step(), input, demand);
 		}
 		Set<String> names = new LinkedHashSet<>(substitutedNames);
 		names.addAll(BindingSetOrigin.of(input).requestNames());
@@ -85,7 +101,8 @@ final class NativeSubSelectScopeBoundaryStep implements NativeResultStep, LmdbNa
 			}
 		}
 		BindingSet inner = BindingScopeAnalysis.retain(input, names);
-		NativeResultCursor delegate = NativeResultSteps.open(unit, inner);
+		// The compatibility join below can reject rows without reporting acceptance to a grouping producer.
+		NativeResultCursor delegate = NativeResultSteps.open(unit, inner, demand.withoutGroupPrefixTrial());
 		try {
 			return new ScopeJoinCursor(delegate, input);
 		} catch (Throwable failure) {
@@ -109,6 +126,51 @@ final class NativeSubSelectScopeBoundaryStep implements NativeResultStep, LmdbNa
 	@Override
 	public void explainStrategies() {
 		LmdbNativeStrategyPreview.inspect(unit);
+	}
+
+	@Override
+	public void explainStrategies(NativeRowDemand demand) {
+		LmdbNativeStrategyPreview.inspect(unit, demand);
+	}
+
+	/**
+	 * With no outer mapping this boundary passes the unit's rows through unchanged, so the unit's own physical recipe
+	 * is the boundary's. A recipe quoted for a non-empty entry is never exported: its rows still need the compatibility
+	 * join.
+	 */
+	@Override
+	public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+		return physicalPlan(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
+		return bindings.isEmpty() && unit instanceof NativeResultStep nativeStep
+				? passThrough(nativeStep.physicalPlan(bindings, demand))
+				: null;
+	}
+
+	@Override
+	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
+		return boundedLexicalPlan(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
+		return bindings.isEmpty() && unit instanceof NativeResultStep nativeStep
+				? passThrough(nativeStep.boundedLexicalPlan(bindings, demand))
+				: null;
+	}
+
+	private static NativePhysicalResultPlan passThrough(NativePhysicalResultPlan child) {
+		if (child == null || child.rebindRecipe() == null) {
+			return child;
+		}
+		// A worker prepares this boundary again; its recipe binds to the unit inside it.
+		return new NativePhysicalResultPlan(child.step(), child.input(),
+				(prepared, worker, entry) -> prepared instanceof NativeSubSelectScopeBoundaryStep actual
+						&& entry.isEmpty() ? passThrough(child.rebind(actual.unit, worker, entry)) : null,
+				child.physicalProperties(), child.outputEvidence());
 	}
 
 	@Override

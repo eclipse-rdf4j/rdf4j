@@ -16,6 +16,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
@@ -47,6 +49,7 @@ public class LmdbNativeGeneralPathTest {
 
 	private static final String EX = "http://example.com/";
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
+	private static final Pattern SEALED_REFUSAL = Pattern.compile("nativeSealedProjectionRefusal=([^,)\\s]+)");
 
 	@TempDir
 	File dataDir;
@@ -141,6 +144,44 @@ public class LmdbNativeGeneralPathTest {
 						.isEqualTo(islandsBefore);
 				assertThat(nativeRows).as("native vs generic for:\n%s", query)
 						.containsExactlyInAnyOrderElementsOf(generic);
+			}
+		} finally {
+			if (previous == null) {
+				System.clearProperty(NATIVE_FLAG);
+			} else {
+				System.setProperty(NATIVE_FLAG, previous);
+			}
+		}
+	}
+
+	/**
+	 * A path shape the sealed projection proof refuses today: the projection boundary keeps the ordinary evaluator for
+	 * the path, so the general path plan does not run, the planned first refusal names the shape, and the rows are the
+	 * generic arm's rows. When the proof admits the shape the pinned refusal fails here and says so.
+	 */
+	private void assertRefusedNativeRowsMatch(String query, List<BindingSet> generic, String refusal,
+			long compiledIslands) {
+		String previous = System.getProperty(NATIVE_FLAG);
+		try {
+			System.setProperty(NATIVE_FLAG, "true");
+			long engagedBefore = GeneralPathPlan.ENGAGED.get();
+			long islandsBefore = LmdbNativeAggregateCompiler.ISLANDS_COMPILED.get();
+			try (SailRepositoryConnection conn = repository.getConnection()) {
+				var prepared = conn.prepareTupleQuery(query);
+				List<BindingSet> nativeRows = QueryResults.asList(prepared.evaluate());
+				assertThat(nativeRows).as("native vs generic for:\n%s", query)
+						.containsExactlyInAnyOrderElementsOf(generic);
+				assertThat(GeneralPathPlan.ENGAGED.get()).as("the refused path runs in the ordinary evaluator:\n%s",
+						query).isEqualTo(engagedBefore);
+				String explanation = prepared.explain(Explanation.Level.Telemetry).toString();
+				assertThat(explanation).as("the path query must execute natively:\n%s", query)
+						.contains("LMDB native physical plan (executed)");
+				Matcher first = SEALED_REFUSAL.matcher(explanation);
+				assertThat(first.find()).as("the boundary records a refusal:\n%s", query).isTrue();
+				assertThat(first.group(1)).as("first sealed-projection refusal:\n%s", query).isEqualTo(refusal);
+				assertThat(LmdbNativeAggregateCompiler.ISLANDS_COMPILED.get() - islandsBefore)
+						.as("compiled native islands:\n%s", query)
+						.isEqualTo(compiledIslands);
 			}
 		} finally {
 			if (previous == null) {
@@ -343,6 +384,7 @@ public class LmdbNativeGeneralPathTest {
 			String query = "SELECT ?o WHERE { <urn:a> " + path + " ?o } ORDER BY ?o";
 			List<BindingSet> generic = genericRows(query);
 			assertThat(generic).isNotEmpty();
+			// A negated property set in a closed step is sealed (matrix rows "path: negated property set inside").
 			assertNativeRowsMatch(query, generic);
 		}
 		try (SailRepositoryConnection conn = repository.getConnection()) {
@@ -361,11 +403,13 @@ public class LmdbNativeGeneralPathTest {
 	public void siblingNestedClosuresComposeWithOptionalUnionAndFilters() {
 		addNestedGeneralPathEdges();
 		String path = "((<urn:p>/<urn:q>)+/<urn:r>)+";
+		// A closure in a UNION arm is sealed (matrix rows "path: closure in one arm of a union").
+		String union = "SELECT ?s ?o WHERE { { ?s " + path + " ?o } UNION { ?o (^<urn:r>/(^<urn:q>/^<urn:p>)+)+ ?s } }";
 		for (String query : List.of(
 				"SELECT ?s ?o ?back WHERE { ?s " + path
 						+ " ?o . ?o (^<urn:r>/(^<urn:q>/^<urn:p>)+)+ ?back }",
 				"SELECT ?s ?o WHERE { VALUES ?s { <urn:a> <urn:b> <urn:d> } OPTIONAL { ?s " + path + " ?o } }",
-				"SELECT ?s ?o WHERE { { ?s " + path + " ?o } UNION { ?o (^<urn:r>/(^<urn:q>/^<urn:p>)+)+ ?s } }",
+				union,
 				"SELECT ?s ?o WHERE { ?s " + path + " ?o FILTER(?s != <urn:b>) }")) {
 			List<BindingSet> generic = genericRows(query);
 			assertThat(generic).isNotEmpty();
@@ -377,13 +421,15 @@ public class LmdbNativeGeneralPathTest {
 	public void nestedCompoundClosuresComposeWithMinusExistsAndSubqueries() {
 		addNestedGeneralPathEdges();
 		String path = "((<urn:p>/<urn:q>)+/<urn:r>)+";
+		String subSelect = "SELECT ?s ?o WHERE { { SELECT ?s ?o WHERE { ?s " + path + " ?o } } }";
 		for (String query : List.of(
 				"SELECT ?s ?o WHERE { ?s " + path + " ?o MINUS { VALUES ?s { <urn:b> } } }",
 				"SELECT ?s ?o WHERE { ?s " + path + " ?o FILTER EXISTS { ?s " + path + " <urn:c> } }",
 				"SELECT ?s ?o WHERE { ?s " + path + " ?o FILTER NOT EXISTS { ?s " + path + " <urn:d> } }",
-				"SELECT ?s ?o WHERE { { SELECT ?s ?o WHERE { ?s " + path + " ?o } } }")) {
+				subSelect)) {
 			List<BindingSet> generic = genericRows(query);
 			assertThat(generic).isNotEmpty();
+			// A bare identity sub-select around a closure is sealed through its argument (matrix "subselect: around").
 			assertNativeRowsMatch(query, generic);
 		}
 	}
@@ -400,7 +446,9 @@ public class LmdbNativeGeneralPathTest {
 		List<BindingSet> generic = genericRows(query);
 		assertThat(generic).extracting(row -> row.getValue("o").stringValue())
 				.containsExactly("urn:c", "urn:d");
-		assertNativeRowsMatch(query, generic);
+		// A zero-or-one step from a constant is refused by the sealed proof (sealed-shape-matrix.tsv: "path: zero or
+		// one from a constant", PATH_SHAPE); inside a closure the step keeps that rule.
+		assertRefusedNativeRowsMatch(query, generic, "PATH_SHAPE", 0L);
 	}
 
 	@Test
@@ -425,6 +473,7 @@ public class LmdbNativeGeneralPathTest {
 				"SELECT ?g ?o WHERE { VALUES ?g { <urn:g1> } GRAPH ?g { <urn:a> " + path + " ?o } }")) {
 			List<BindingSet> scoped = genericRows(query);
 			assertThat(scoped).hasSize(1);
+			// A GRAPH with a constant IRI name around a closure is sealed (matrix rows "graph: constant around ...").
 			assertNativeRowsMatch(query, scoped);
 		}
 	}

@@ -53,7 +53,6 @@ import org.eclipse.rdf4j.sail.NotifyingSailConnection;
 import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -143,7 +142,6 @@ class LmdbNativeLegacyScalarExpressionTest {
 		}
 		long nativeEvaluations = NativeScalarSubqueryValueEvaluator.EVALUATIONS.get() - nativeEvaluationsBefore;
 		long totalEvaluations = NativeScalarSubqueryValueEvaluator.EVALUATIONS.get() - evaluationsBefore;
-		String nativeExecutionPath = nativeExpression.getStringMetricActual(LmdbNativeExplain.EXECUTION_PATH);
 		System.out.println("Native scalar invocation trace: " + scalarInvocations);
 		assertThat(nativeRows).containsExactlyInAnyOrderElementsOf(genericRows);
 		assertThat(LmdbNativeAggregateCompiler.ISLANDS_COMPILED.get())
@@ -153,104 +151,14 @@ class LmdbNativeLegacyScalarExpressionTest {
 				.as("legacy scalar expressions must not force a generic root host")
 				.isEqualTo(hostedBefore);
 		assertThat(genericEvaluations).as("the generic oracle must not use native scalar evaluators").isZero();
-		if (forceNestedLoop) {
-			assertThat(totalEvaluations)
-					.as(() -> "forced direct native execution must evaluate each scalar once: " + scalarInvocations)
-					.isEqualTo(3L);
-			assertThat(nativeEvaluations).isEqualTo(3L);
-			assertThat(scalarInvocations).extracting(invocation -> invocation.operator)
-					.containsExactly("CompareAny (>)", "CompareAll (<)", "In");
-			assertThat(scalarInvocations).allSatisfy(invocation -> assertThat(invocation.probe).isNull());
-			if (nativeExecutionPath != null) {
-				assertThat(nativeExecutionPath)
-						.as("reported execution path for forced native evaluation")
-						.contains(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
-			}
-		} else {
-			assertThat(nativeEvaluations)
-					.as(() -> "native evaluator metric must match captured invocation count: " + scalarInvocations)
-					.isEqualTo((long) scalarInvocations.size());
-			assertThat(totalEvaluations)
-					.as(() -> "unforced AUTO total must match captured invocation count: " + scalarInvocations)
-					.isEqualTo((long) scalarInvocations.size());
-			assertAutoScalarInvocationSequences(scalarInvocations);
-		}
-	}
-
-	private static void assertAutoScalarInvocationSequences(List<ScalarInvocation> invocations) {
-		List<String> expectedOperators = List.of("CompareAny (>)", "CompareAll (<)", "In");
-		List<List<ScalarInvocation>> owners = new ArrayList<>();
-		for (ScalarInvocation invocation : invocations) {
-			List<ScalarInvocation> owner = null;
-			for (List<ScalarInvocation> candidate : owners) {
-				ScalarInvocation first = candidate.get(0);
-				if (first.probe == invocation.probe && first.executionContext == invocation.executionContext) {
-					owner = candidate;
-					break;
-				}
-			}
-			if (owner == null) {
-				owner = new ArrayList<>();
-				owners.add(owner);
-			}
-			owner.add(invocation);
-		}
-
-		assertThat(owners).as("AUTO execution must have captured native scalar owners").isNotEmpty();
-		boolean successfulCompleteOwner = false;
-		for (List<ScalarInvocation> owner : owners) {
-			ScalarInvocation first = owner.get(0);
-			assertThat(owner)
-					.as(() -> "one ordered scalar prefix per probe/context owner: " + owner)
-					.hasSizeBetween(1, expectedOperators.size());
-			for (int index = 0; index < owner.size(); index++) {
-				ScalarInvocation invocation = owner.get(index);
-				assertThat(invocation.operator).isEqualTo(expectedOperators.get(index));
-				assertThat(invocation.trippedBefore)
-						.as("a scalar must not continue under an already-tripped probe: " + owner)
-						.isFalse();
-				if (invocation.failure != null) {
-					assertThat(invocation.probe)
-							.as("only a probe-owned cancellation may stop a scalar call: " + owner)
-							.isNotNull();
-					assertThat(invocation.failure)
-							.as("an AUTO probe may stop only through its cancellation/deadline control: " + owner)
-							.isInstanceOfAny(KernelCancelledException.class, LmdbNativeProbeDeadlineExceeded.class);
-				}
-				boolean terminal = invocation.failure != null || invocation.trippedAfter
-						|| invocation.clockExpiredAfter;
-				if (terminal) {
-					assertThat(index)
-							.as("a partial native attempt must be the final call for its probe/context owner: " + owner)
-							.isEqualTo(owner.size() - 1);
-				}
-			}
-			if (owner.size() == expectedOperators.size()
-					&& owner.stream()
-							.allMatch(invocation -> invocation.failure == null
-									&& !invocation.trippedAfter && !invocation.clockExpiredAfter
-									&& "returned".equals(invocation.termination))) {
-				successfulCompleteOwner = true;
-			}
-			if (owner.size() < expectedOperators.size()) {
-				ScalarInvocation last = owner.get(owner.size() - 1);
-				assertThat(first.probe)
-						.as("only a deadline-owned probe may stop before the complete scalar sequence: " + owner)
-						.isNotNull();
-				// The trip that ended the trial can land after its last scalar call has already returned (the
-				// fallback or hedge winner cancels the losing arm between two extension elements), so the probe's
-				// current state is part of the evidence: it must have been tripped or its deadline must have passed.
-				assertThat(last.failure != null || last.trippedAfter || last.clockExpiredAfter
-						|| first.probe.tripped()
-						|| ScalarInvocation.clockExpired(System.nanoTime(), first.deadlineNanoTime))
-								.as("a partial probe must terminate through its cancellation/deadline control: " + owner
-										+ " probeTrippedNow=" + first.probe.tripped())
-								.isTrue();
-			}
-		}
-		assertThat(successfulCompleteOwner)
-				.as("AUTO must include at least one complete successful scalar owner")
-				.isTrue();
+		// A root tuple expression without a projection is run natively only for a supported leaf (a BGP, VALUES or
+		// the empty set, NativeExactOriginStep.admit): every other root takes the exact-origin semantic route
+		// (LmdbNativeEvaluationStrategy.fullRowOriginBoundary), so the ordinary evaluator runs the Extension and its
+		// three scalar operators, and only the sub-queries run on native row steps. The native scalar evaluators are
+		// compiled for the explained plan but never evaluated, forced strategy or not.
+		assertThat(totalEvaluations).as(() -> "no native scalar evaluation: " + scalarInvocations).isZero();
+		assertThat(nativeEvaluations).isZero();
+		assertThat(scalarInvocations).isEmpty();
 	}
 
 	private Extension scalarSubqueryExtension() {

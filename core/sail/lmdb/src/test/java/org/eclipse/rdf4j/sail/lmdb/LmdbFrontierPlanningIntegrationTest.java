@@ -118,60 +118,77 @@ class LmdbFrontierPlanningIntegrationTest {
 					PlanningGraphDomain.defaultGraph(), new Join(new Join(first, second), third));
 
 			SailStore sailStore = store.getSailStore();
-			try (SailSource branch = sailStore.getExplicitSailSource().fork();
-					SailDataset dataset = branch.dataset(store.getDefaultIsolationLevel())) {
-				PlanningReadCountingSource statementSource = new PlanningReadCountingSource(
-						sailStore.getValueFactory(), dataset);
-				LmdbEstimatorRuntime runtime = ((LmdbEstimatorRuntimeProvider) sailStore.getEvaluationStatistics())
-						.estimatorRuntime();
-				var strategy = store.getEvaluationStrategyFactory()
-						.createEvaluationStrategy(null, statementSource, sailStore.getEvaluationStatistics());
-				LmdbPackedCostModel model = new LmdbPackedCostModel(runtime,
-						OptionalLong.of(statementSource.getSnapshotEpoch().orElseThrow()), true, statementSource,
-						strategy);
-				try (PackedCostSession session = model.openSession(call.query())) {
-					int[] statementRelationIds = new int[3];
-					int statementRelationCount = 0;
-					for (int relationId = 1; relationId <= call.query().relationCount(); relationId++) {
-						if (!call.query().isStatementPattern(relationId)) {
-							continue;
+			// Frontier evidence is read only through a planning read the planner owns: a detached snapshot, its pinned
+			// read pair and a read scope for the source the model plans with. The source must be exactly a
+			// SailDatasetTripleTermSource (a subclass is refused by SailDatasetReadComposition.resolve, so no
+			// Frontier evidence would be admitted); statement reads are counted one level below it.
+			LmdbEstimatorRuntime runtime = ((LmdbEstimatorRuntimeProvider) sailStore.getEvaluationStatistics())
+					.estimatorRuntime();
+			var snapshots = (LmdbDetachedPlanningSnapshotProvider) sailStore.getEvaluationStatistics();
+			try (var snapshot = snapshots
+					.openDetachedPlanningSnapshot(org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe.EXPLICIT);
+					var pin = snapshot.pinPlanningReads(runtime)) {
+				LmdbPhysicalReadComposition composition = org.eclipse.rdf4j.sail.base.SailDatasetReadComposition
+						.resolve(snapshot.tripleSource(), LmdbPhysicalReadComposition.class,
+								LmdbPhysicalReadComposition::union)
+						.orElseThrow();
+				CountingDataset counting = new CountingDataset(
+						snapshot.tripleSource().unwrapDataset(SailDataset.class).orElseThrow(), composition);
+				SailDatasetTripleTermSource statementSource = new SailDatasetTripleTermSource(
+						sailStore.getValueFactory(), counting);
+				try (var scope = runtime.beginFrontierReadScope(statementSource, null,
+						org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe.EXPLICIT)) {
+					var strategy = store.getEvaluationStrategyFactory()
+							.createEvaluationStrategy(null, statementSource, sailStore.getEvaluationStatistics());
+					LmdbPackedCostModel model = new LmdbPackedCostModel(runtime,
+							OptionalLong.of(statementSource.getSnapshotEpoch().orElseThrow()), true, statementSource,
+							strategy);
+					try (PackedCostSession session = model.openSession(call.query())) {
+						int[] statementRelationIds = new int[3];
+						int statementRelationCount = 0;
+						for (int relationId = 1; relationId <= call.query().relationCount(); relationId++) {
+							if (!call.query().isStatementPattern(relationId)) {
+								continue;
+							}
+							statementRelationIds[statementRelationCount++] = relationId;
+							PackedCostEstimate estimate = new PackedCostEstimate();
+							session.estimateLeaf(relationId, call.emptyContext(), estimate);
+							assertTrue(estimate.estimateSource().startsWith("frontier-v2"),
+									"V2 must remain the leaf source when the deprecated query budget is 1 KiB; source="
+											+ estimate.estimateSource());
+							assertEquals(0.0d,
+									estimate.plannedDoubleMetric("plannedFrontierQueryIndexVisitedRows", 0.0d));
 						}
-						statementRelationIds[statementRelationCount++] = relationId;
-						PackedCostEstimate estimate = new PackedCostEstimate();
-						session.estimateLeaf(relationId, call.emptyContext(), estimate);
-						assertTrue(estimate.estimateSource().startsWith("frontier-v2"),
-								"V2 must remain the leaf source when the deprecated query budget is 1 KiB");
-						assertEquals(0.0d,
-								estimate.plannedDoubleMetric("plannedFrontierQueryIndexVisitedRows", 0.0d));
+						assertEquals(3, statementRelationCount);
+						PackedCostEstimate prefix = new PackedCostEstimate();
+						session.estimateLeaf(statementRelationIds[0], call.emptyContext(), prefix);
+						PackedCostEstimate pair = new PackedCostEstimate();
+						session.estimateLeaf(statementRelationIds[1], call.emptyContext(), pair);
+						session.appendFactor(statementRelationIds[1], PackedCostTestSupport.prefixContext(
+								statementRelationIds, 1, prefix.outputRows(), prefix.evidenceStateId()), pair);
+						assertTrue(pair.estimateSource().startsWith("frontier-v2"),
+								"a READY V2 pair must be joined from mapped statistics");
+
+						PackedCostEstimate triple = new PackedCostEstimate();
+						session.estimateLeaf(statementRelationIds[2], call.emptyContext(), triple);
+						session.appendFactor(statementRelationIds[2], PackedCostTestSupport.prefixContext(
+								statementRelationIds, 2, pair.outputRows(), pair.evidenceStateId()), triple);
+						assertTrue(triple.estimateSource().startsWith("frontier-v2"),
+								"a READY V2 subgraph must be joined from mapped statistics");
+
+						PackedCostEstimate rootJoin = new PackedCostEstimate();
+						rootJoin.setRows(triple.outputRows(), triple.workRows());
+						session.refineOperator(call.operatorRelationId(), call.operatorContext(
+								pair.outputRows(), triple.outputRows(), pair.evidenceStateId(),
+								triple.evidenceStateId()),
+								rootJoin);
+						assertNotEquals("lmdb-finite-connected-surface", rootJoin.estimateSource(),
+								"a READY V2 operator must not reopen the statement snapshot for exact refinement");
+						assertEquals(0, counting.statementCountCalls,
+								"V2 planning must not count exact statement leaves");
+						assertEquals(0, counting.statementIterationCalls,
+								"V2 planning must not materialize exact statement leaves");
 					}
-					assertEquals(3, statementRelationCount);
-					PackedCostEstimate prefix = new PackedCostEstimate();
-					session.estimateLeaf(statementRelationIds[0], call.emptyContext(), prefix);
-					PackedCostEstimate pair = new PackedCostEstimate();
-					session.estimateLeaf(statementRelationIds[1], call.emptyContext(), pair);
-					session.appendFactor(statementRelationIds[1], PackedCostTestSupport.prefixContext(
-							statementRelationIds, 1, prefix.outputRows(), prefix.evidenceStateId()), pair);
-					assertTrue(pair.estimateSource().startsWith("frontier-v2"),
-							"a READY V2 pair must be joined from mapped statistics");
-
-					PackedCostEstimate triple = new PackedCostEstimate();
-					session.estimateLeaf(statementRelationIds[2], call.emptyContext(), triple);
-					session.appendFactor(statementRelationIds[2], PackedCostTestSupport.prefixContext(
-							statementRelationIds, 2, pair.outputRows(), pair.evidenceStateId()), triple);
-					assertTrue(triple.estimateSource().startsWith("frontier-v2"),
-							"a READY V2 subgraph must be joined from mapped statistics");
-
-					PackedCostEstimate rootJoin = new PackedCostEstimate();
-					rootJoin.setRows(triple.outputRows(), triple.workRows());
-					session.refineOperator(call.operatorRelationId(), call.operatorContext(
-							pair.outputRows(), triple.outputRows(), pair.evidenceStateId(), triple.evidenceStateId()),
-							rootJoin);
-					assertNotEquals("lmdb-finite-connected-surface", rootJoin.estimateSource(),
-							"a READY V2 operator must not reopen the statement snapshot for exact refinement");
-					assertEquals(0, statementSource.statementCountCalls,
-							"V2 planning must not count exact statement leaves");
-					assertEquals(0, statementSource.statementIterationCalls,
-							"V2 planning must not materialize exact statement leaves");
 				}
 			}
 		} finally {
@@ -179,27 +196,137 @@ class LmdbFrontierPlanningIntegrationTest {
 		}
 	}
 
-	private static final class PlanningReadCountingSource extends SailDatasetTripleTermSource {
+	/**
+	 * Counts the statement reads of a genuine detached dataset. It deliberately does not extend DelegatingSailDataset
+	 * (a generic delegate has no read composition) and the triple source on top of it is the genuine
+	 * SailDatasetTripleTermSource class, so SailDatasetReadComposition.resolve still finds the physical composition
+	 * through {@link LmdbPhysicalReadComposition}.
+	 */
+	private static final class CountingDataset implements SailDataset, LmdbPhysicalReadComposition {
 
+		private final SailDataset delegate;
+		private final LmdbPhysicalReadComposition composition;
 		private int statementCountCalls;
 		private int statementIterationCalls;
 
-		private PlanningReadCountingSource(ValueFactory valueFactory, SailDataset dataset) {
-			super(valueFactory, dataset);
+		private CountingDataset(SailDataset delegate, LmdbPhysicalReadComposition composition) {
+			this.delegate = delegate;
+			this.composition = composition;
 		}
 
 		@Override
-		public long getStatementCount(StatementPattern statementPattern, Resource subject, IRI predicate, Value object,
-				Resource... contexts) throws QueryEvaluationException {
-			statementCountCalls++;
-			return super.getStatementCount(statementPattern, subject, predicate, object, contexts);
+		public List<PlaneOccurrence> planeOccurrences() {
+			return composition.planeOccurrences();
 		}
 
 		@Override
-		public CloseableIteration<? extends Statement> getStatements(StatementPattern statementPattern,
-				Resource subject, IRI predicate, Value object, Resource... contexts) throws QueryEvaluationException {
+		public java.util.OptionalLong getSnapshotEpoch() {
+			return delegate.getSnapshotEpoch();
+		}
+
+		@Override
+		public <T> java.util.Optional<T> unwrap(Class<T> type) {
+			return type.isInstance(this) ? java.util.Optional.of(type.cast(this)) : delegate.unwrap(type);
+		}
+
+		@Override
+		public java.util.function.Function<Value, Value> getValuePreparer() {
+			return delegate.getValuePreparer();
+		}
+
+		@Override
+		public java.util.function.Function<Value, Value> getValueCapturer() {
+			return delegate.getValueCapturer();
+		}
+
+		@Override
+		public void close() {
+			delegate.close();
+		}
+
+		@Override
+		public CloseableIteration<? extends org.eclipse.rdf4j.model.Namespace> getNamespaces() {
+			return delegate.getNamespaces();
+		}
+
+		@Override
+		public String getNamespace(String prefix) {
+			return delegate.getNamespace(prefix);
+		}
+
+		@Override
+		public CloseableIteration<? extends Resource> getContextIDs() {
+			return delegate.getContextIDs();
+		}
+
+		@Override
+		public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
+				Resource... contexts) {
 			statementIterationCalls++;
-			return super.getStatements(statementPattern, subject, predicate, object, contexts);
+			return delegate.getStatements(subj, pred, obj, contexts);
+		}
+
+		@Override
+		public CloseableIteration<? extends Statement> getStatements(StatementPattern statementPattern, Resource subj,
+				IRI pred, Value obj, Resource... contexts) {
+			statementIterationCalls++;
+			return delegate.getStatements(statementPattern, subj, pred, obj, contexts);
+		}
+
+		@Override
+		public CloseableIteration<? extends Statement> getStatements(
+				org.eclipse.rdf4j.common.order.StatementOrder statementOrder, Resource subj, IRI pred, Value obj,
+				Resource... contexts) {
+			statementIterationCalls++;
+			return delegate.getStatements(statementOrder, subj, pred, obj, contexts);
+		}
+
+		@Override
+		public CloseableIteration<? extends Statement> getOrderedStatements(StatementPattern pattern,
+				org.eclipse.rdf4j.common.order.StatementOrder order, Resource subj, IRI pred, Value obj,
+				Resource... contexts) {
+			statementIterationCalls++;
+			return delegate.getOrderedStatements(pattern, order, subj, pred, obj, contexts);
+		}
+
+		@Override
+		public long getStatementCount(Resource subj, IRI pred, Value obj, Resource... contexts) {
+			statementCountCalls++;
+			return delegate.getStatementCount(subj, pred, obj, contexts);
+		}
+
+		@Override
+		public long getStatementCount(StatementPattern statementPattern, Resource subj, IRI pred, Value obj,
+				Resource... contexts) {
+			statementCountCalls++;
+			return delegate.getStatementCount(statementPattern, subj, pred, obj, contexts);
+		}
+
+		@Override
+		public boolean hasStatements(Resource subj, IRI pred, Value obj, Resource... contexts) {
+			statementIterationCalls++;
+			return delegate.hasStatements(subj, pred, obj, contexts);
+		}
+
+		@Override
+		public java.util.Set<org.eclipse.rdf4j.common.order.StatementOrder> getSupportedOrders(Resource subj, IRI pred,
+				Value obj, Resource... contexts) {
+			return delegate.getSupportedOrders(subj, pred, obj, contexts);
+		}
+
+		@Override
+		public java.util.Comparator<Value> getComparator() {
+			return delegate.getComparator();
+		}
+
+		@Override
+		public boolean isSnapshotCurrent() {
+			return delegate.isSnapshotCurrent();
+		}
+
+		@Override
+		public boolean isSnapshotCompatibleWithCurrentAdmission() {
+			return delegate.isSnapshotCompatibleWithCurrentAdmission();
 		}
 	}
 

@@ -38,6 +38,41 @@ final class FrontierLearningModel {
 
 	private static final int MAX_KEYS = 4096;
 	private static final int MIN_EXACT_GATE_OBSERVATIONS = 3;
+
+	/** System property selecting how repeated identical complete exact observations of one cell are treated. */
+	static final String EXACT_REPEAT_PROPERTY = "rdf4j.optimizer.lmdb.learning.exactRepeat";
+
+	/**
+	 * How n identical complete exact observations of one posterior cell (whose key carries the data revision) are
+	 * counted. The default is FACT. OFF: every one is another sample (the behaviour before the rule). SATURATE: they
+	 * add evidence until the cell holds the gate's minimum of them, then are no-ops (no value, count or counter moves).
+	 * FACT: as SATURATE, and from then on the cell's planning-readable estimate is the observed fact itself, still
+	 * inside the evidence clamp.
+	 */
+	enum ExactRepeatMode {
+		OFF,
+		SATURATE,
+		FACT
+	}
+
+	/**
+	 * The mode named by {@link #EXACT_REPEAT_PROPERTY}; FACT when it is absent or unknown. Allocation free: the
+	 * observation path calls it once per observation.
+	 */
+	static ExactRepeatMode exactRepeatMode() {
+		String value = System.getProperty(EXACT_REPEAT_PROPERTY);
+		if (value == null) {
+			return ExactRepeatMode.FACT;
+		}
+		if ("off".equalsIgnoreCase(value)) {
+			return ExactRepeatMode.OFF;
+		}
+		if ("saturate".equalsIgnoreCase(value)) {
+			return ExactRepeatMode.SATURATE;
+		}
+		return ExactRepeatMode.FACT;
+	}
+
 	private static final int MIN_CALIBRATION_OBSERVATIONS = 32;
 	private static final int MAX_CALIBRATION_OBSERVATIONS = 256;
 	private static final double OOD_QUANTILE = 0.99d;
@@ -257,19 +292,22 @@ final class FrontierLearningModel {
 			}
 		}
 		boolean posteriorChanged = false;
+		boolean completeExact = observation.rootCompleted() && observation.earlySuccesses() == 0L
+				&& observation.partialCloses() == 0L && observation.cancellations() == 0L
+				&& observation.failures() == 0L;
 		if (unboundPopulationObserved && cells.logical != null
 				&& contract.admits(RuntimeFeedbackContract.ADMIT_LOGICAL)
 				&& !contract.admits(RuntimeFeedbackContract.DATABASE_EXACT)
 				&& observation.exactLogicalCardinality()) {
 			posteriorChanged |= observeAbsolute(cells.logical, FrontierCostDimension.OUTPUT_ROWS,
-					logicalCardinalityObservation(contract, observation), epoch);
+					logicalCardinalityObservation(contract, observation), epoch, completeExact);
 		}
 		long probes = saturatingAdd(observation.hits(), observation.misses());
 		if (cells.logical != null && contract.admits(RuntimeFeedbackContract.ADMIT_SEMI_ANTI)
 				&& observation.rootCompleted() && observation.cancellations() == 0L
 				&& observation.failures() == 0L && observation.partialCloses() == 0L && probes > 0L) {
 			posteriorChanged |= observeAbsolute(cells.logical, FrontierCostDimension.SEMI_ANTI_HIT_RATE,
-					observation.hits() / (double) probes, epoch);
+					observation.hits() / (double) probes, epoch, completeExact);
 		}
 		boolean matchingPhysicalImplementation = contract.physicalImplementationId() != 0
 				&& observation.actualPhysicalImplementationId() == contract.physicalImplementationId();
@@ -278,33 +316,33 @@ final class FrontierLearningModel {
 				&& observation.admissiblePhysicalWork() && matchingPhysicalImplementation) {
 			posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.RESULT_ROWS,
 					observation.rawPredictedWork(InvocationAggregateView.RESULT_ROWS),
-					observation.actualWork(InvocationAggregateView.RESULT_ROWS), epoch);
+					observation.actualWork(InvocationAggregateView.RESULT_ROWS), epoch, completeExact);
 			if (cells.physicalSource != null) {
 				posteriorChanged |= observeResidual(cells.physicalSource, FrontierCostDimension.SOURCE_ROWS_SCANNED,
 						observation.rawPredictedWork(InvocationAggregateView.SOURCE_ROWS),
-						observation.actualWork(InvocationAggregateView.SOURCE_ROWS), epoch);
+						observation.actualWork(InvocationAggregateView.SOURCE_ROWS), epoch, completeExact);
 			}
 			posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.INDEX_SEEKS,
 					observation.rawPredictedWork(InvocationAggregateView.RANDOM_SEEKS),
-					observation.actualWork(InvocationAggregateView.RANDOM_SEEKS), epoch);
+					observation.actualWork(InvocationAggregateView.RANDOM_SEEKS), epoch, completeExact);
 			posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.ITERATOR_OPENS,
 					observation.rawPredictedWork(InvocationAggregateView.ITERATOR_OPENS),
-					observation.actualWork(InvocationAggregateView.ITERATOR_OPENS), epoch);
+					observation.actualWork(InvocationAggregateView.ITERATOR_OPENS), epoch, completeExact);
 			posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.EXPRESSION_EVALUATIONS,
 					observation.rawPredictedWork(InvocationAggregateView.EXPRESSION_EVALUATIONS),
-					observation.actualWork(InvocationAggregateView.EXPRESSION_EVALUATIONS), epoch);
+					observation.actualWork(InvocationAggregateView.EXPRESSION_EVALUATIONS), epoch, completeExact);
 			posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.HASH_BUILD_ROWS,
 					observation.rawPredictedWork(InvocationAggregateView.HASH_BUILD_ROWS),
-					observation.actualWork(InvocationAggregateView.HASH_BUILD_ROWS), epoch);
+					observation.actualWork(InvocationAggregateView.HASH_BUILD_ROWS), epoch, completeExact);
 			posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.HASH_PROBE_ROWS,
 					observation.rawPredictedWork(InvocationAggregateView.HASH_PROBE_ROWS),
-					observation.actualWork(InvocationAggregateView.HASH_PROBE_ROWS), epoch);
+					observation.actualWork(InvocationAggregateView.HASH_PROBE_ROWS), epoch, completeExact);
 			posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.PATH_EXPANSIONS,
 					observation.rawPredictedWork(InvocationAggregateView.PATH_EXPANSIONS),
-					observation.actualWork(InvocationAggregateView.PATH_EXPANSIONS), epoch);
+					observation.actualWork(InvocationAggregateView.PATH_EXPANSIONS), epoch, completeExact);
 			posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.REMOTE_CALLS,
 					observation.rawPredictedWork(InvocationAggregateView.REMOTE_CALLS),
-					observation.actualWork(InvocationAggregateView.REMOTE_CALLS), epoch);
+					observation.actualWork(InvocationAggregateView.REMOTE_CALLS), epoch, completeExact);
 		}
 		boolean admissibleTypedPhysicalEvidence = unboundPopulationObserved && cells.physical != null
 				&& contract.admits(RuntimeFeedbackContract.ADMIT_PHYSICAL)
@@ -316,33 +354,35 @@ final class FrontierLearningModel {
 			if (observation.hits() > 0L) {
 				posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.FIRST_MATCH_WORK,
 						predictionSum(dependent.firstMatchWork(), observation.hits()),
-						observation.firstMatchWork(), epoch);
+						observation.firstMatchWork(), epoch, completeExact);
 			}
 			if (observation.misses() > 0L) {
 				posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.EXHAUSTION_WORK,
 						predictionSum(dependent.exhaustionWork(), observation.misses()),
-						observation.exhaustionWork(), epoch);
+						observation.exhaustionWork(), epoch, completeExact);
 			}
 			posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.CACHE_HIT_WORK,
-					predictionSum(dependent.cacheHitWork(), observation.opens()), observation.cacheHits(), epoch);
+					predictionSum(dependent.cacheHitWork(), observation.opens()), observation.cacheHits(), epoch,
+					completeExact);
 			posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.CACHE_MISS_WORK,
-					predictionSum(dependent.cacheMissWork(), observation.opens()), observation.cacheMisses(), epoch);
+					predictionSum(dependent.cacheMissWork(), observation.opens()), observation.cacheMisses(), epoch,
+					completeExact);
 			posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.CACHE_EVICTION_WORK,
 					predictionSum(dependent.cacheEvictionWork(), observation.opens()), observation.cacheEvictions(),
-					epoch);
+					epoch, completeExact);
 			if (observation.materializationBuilds() > 0L) {
 				posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.MATERIALIZATION_BUILD_WORK,
 						predictionSum(dependent.materializationBuildWork(), observation.opens()),
-						observation.materializationBuildWork(), epoch);
+						observation.materializationBuildWork(), epoch, completeExact);
 			}
 			if (observation.materializationLookups() > 0L) {
 				posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.MATERIALIZATION_LOOKUP_WORK,
 						predictionSum(dependent.materializationLookupWork(), observation.opens()),
-						observation.materializationLookupWork(), epoch);
+						observation.materializationLookupWork(), epoch, completeExact);
 			}
 			posteriorChanged |= observeResidual(cells.physical, FrontierCostDimension.MEMORY_SPILL_WORK,
 					dependent.memorySpillWork(), observation.actualWork(InvocationAggregateView.PEAK_MEMORY_ROWS),
-					epoch);
+					epoch, completeExact);
 		}
 		changed |= posteriorChanged;
 		if (posteriorChanged) {
@@ -350,8 +390,7 @@ final class FrontierLearningModel {
 					|| observation.admissiblePhysicalWork())) {
 				featureCalibration(applicability).observe(features);
 			}
-			revision = Math.max(revision + 1L, Math.max(0L, epoch));
-			noteDecayClockMove();
+			advanceRevisionForTypedObservation(epoch);
 		}
 		return changed;
 	}
@@ -448,6 +487,16 @@ final class FrontierLearningModel {
 
 	synchronized void observeLogical(LogicalLearningKey key, LearningApplicability applicability,
 			FrontierCostDimension dimension, LearningFeatureEnvelope features, double actual, long epoch) {
+		observeLogical(key, applicability, dimension, features, actual, epoch, false);
+	}
+
+	/**
+	 * @param completeExact whether the observation is a complete exact one (root completed, no early stop, no partial
+	 *                      close): only such an observation can be absorbed as a repeat, see {@link ExactRepeatMode}
+	 */
+	synchronized void observeLogical(LogicalLearningKey key, LearningApplicability applicability,
+			FrontierCostDimension dimension, LearningFeatureEnvelope features, double actual, long epoch,
+			boolean completeExact) {
 		if (key == null || applicability == null
 				|| (dimension != FrontierCostDimension.OUTPUT_ROWS
 						&& dimension != FrontierCostDimension.SEMI_ANTI_HIT_RATE)
@@ -455,10 +504,9 @@ final class FrontierLearningModel {
 			return;
 		}
 		DimensionCounts counts = cell(logicalExact, new LogicalPosteriorKey(key, applicability));
-		if (counts != null && observeAbsolute(counts, dimension, actual, epoch)) {
+		if (counts != null && observeAbsolute(counts, dimension, actual, epoch, completeExact)) {
 			featureCalibration(applicability).observe(features);
-			revision = Math.max(revision + 1L, Math.max(0L, epoch));
-			noteDecayClockMove();
+			advanceRevisionForTypedObservation(epoch);
 		}
 	}
 
@@ -475,6 +523,12 @@ final class FrontierLearningModel {
 	synchronized void observePhysical(LogicalLearningKey logicalKey, PhysicalResidualKey physicalKey,
 			LearningApplicability applicability, FrontierCostDimension dimension, LearningFeatureEnvelope features,
 			double predicted, double actual, long epoch) {
+		observePhysical(logicalKey, physicalKey, applicability, dimension, features, predicted, actual, epoch, false);
+	}
+
+	synchronized void observePhysical(LogicalLearningKey logicalKey, PhysicalResidualKey physicalKey,
+			LearningApplicability applicability, FrontierCostDimension dimension, LearningFeatureEnvelope features,
+			double predicted, double actual, long epoch, boolean completeExact) {
 		if (physicalKey != null && dimension == FrontierCostDimension.SOURCE_ROWS_SCANNED) {
 			physicalKey = physicalKey.sourceRowsPredictor();
 		}
@@ -486,10 +540,9 @@ final class FrontierLearningModel {
 		}
 		DimensionCounts counts = cell(physicalExact,
 				new PhysicalPosteriorKey(logicalKey, physicalKey, applicability));
-		if (counts != null && observeResidual(counts, dimension, predicted, actual, epoch)) {
+		if (counts != null && observeResidual(counts, dimension, predicted, actual, epoch, completeExact)) {
 			featureCalibration(applicability).observe(features);
-			revision = Math.max(revision + 1L, Math.max(0L, epoch));
-			noteDecayClockMove();
+			advanceRevisionForTypedObservation(epoch);
 		}
 	}
 
@@ -503,7 +556,7 @@ final class FrontierLearningModel {
 	}
 
 	private boolean observeResidual(DimensionCounts counts, FrontierCostDimension dimension,
-			double predicted, double actual, long epoch) {
+			double predicted, double actual, long epoch, boolean completeExact) {
 		if (counts == null || !finiteNonNegative(predicted) || !finiteNonNegative(actual)) {
 			return false;
 		}
@@ -511,13 +564,17 @@ final class FrontierLearningModel {
 		if (!Double.isFinite(logError)) {
 			return false;
 		}
+		double value = Math.clamp(logError, -MAX_ABS_LOG_ERROR, MAX_ABS_LOG_ERROR);
+		if (counts.absorbsExactRepeat(dimension, value, completeExact)) {
+			return false;
+		}
 		planningVisibleMutations++;
-		counts.observe(dimension, Math.clamp(logError, -MAX_ABS_LOG_ERROR, MAX_ABS_LOG_ERROR), epoch);
+		counts.observe(dimension, value, epoch);
 		return true;
 	}
 
 	private boolean observeAbsolute(DimensionCounts counts, FrontierCostDimension dimension,
-			double actual, long epoch) {
+			double actual, long epoch, boolean completeExact) {
 		if (counts == null || !finiteNonNegative(actual)) {
 			return false;
 		}
@@ -525,8 +582,12 @@ final class FrontierLearningModel {
 		if (!Double.isFinite(logValue)) {
 			return false;
 		}
+		double value = Math.min(logValue, MAX_ABS_LOG_ERROR);
+		if (counts.absorbsExactRepeat(dimension, value, completeExact)) {
+			return false;
+		}
 		planningVisibleMutations++;
-		counts.observe(dimension, Math.min(logValue, MAX_ABS_LOG_ERROR), epoch);
+		counts.observe(dimension, value, epoch);
 		return true;
 	}
 
@@ -806,6 +867,13 @@ final class FrontierLearningModel {
 		}
 		Posterior posterior = Posterior.base().update(exactStatistics);
 		double correctionCap = MAX_LOG_CORRECTION_PER_EVIDENCE_WEIGHT * exactStatistics.weight();
+		double fact = exactRepeatMode() == ExactRepeatMode.FACT ? counts.executedFact(dimension) : Double.NaN;
+		if (!Double.isNaN(fact)) {
+			// The cell holds the gate's minimum of identical complete exact observations: the estimate is the fact,
+			// still limited by the evidence envelope (correctionCap) every estimate passes through.
+			return new PosteriorSnapshot(fact, 0.0d, 0.0d, posterior.precision, correctionCap, exactStatistics.count,
+					0L, 0L, true);
+		}
 		return new PosteriorSnapshot(posterior.mean, posterior.meanVariance(), posterior.predictiveVariance(),
 				posterior.precision, correctionCap,
 				exactStatistics.count, 0L, 0L);
@@ -920,7 +988,8 @@ final class FrontierLearningModel {
 		double upper = inverseLogBound(centerLog + spread);
 		return new DimensionEstimate(corrected, lower, upper, snapshot.mean(), snapshot.meanVariance(),
 				snapshot.predictiveVariance(), snapshot.precision(),
-				snapshot.exactEvidenceCount(), snapshot.familyEvidenceCount(), snapshot.legacyEvidenceCount());
+				snapshot.exactEvidenceCount(), snapshot.familyEvidenceCount(), snapshot.legacyEvidenceCount(),
+				snapshot.executedExactFact());
 	}
 
 	static DimensionEstimate estimateLogical(PosteriorSnapshot snapshot, FrontierCostDimension dimension,
@@ -964,7 +1033,8 @@ final class FrontierLearningModel {
 		predictiveUpper = Math.max(predictiveUpper, corrected);
 		return new DimensionEstimate(corrected, predictiveLower, predictiveUpper, snapshot.mean(),
 				snapshot.meanVariance(), snapshot.predictiveVariance(), snapshot.precision(),
-				snapshot.exactEvidenceCount(), snapshot.familyEvidenceCount(), snapshot.legacyEvidenceCount());
+				snapshot.exactEvidenceCount(), snapshot.familyEvidenceCount(), snapshot.legacyEvidenceCount(),
+				snapshot.executedExactFact());
 	}
 
 	private static double predictiveSpread(double predictiveVariance) {
@@ -989,7 +1059,13 @@ final class FrontierLearningModel {
 
 	record PosteriorSnapshot(double mean, double meanVariance, double predictiveVariance, double precision,
 			double correctionCap,
-			long exactEvidenceCount, long familyEvidenceCount, long legacyEvidenceCount) {
+			long exactEvidenceCount, long familyEvidenceCount, long legacyEvidenceCount, boolean executedExactFact) {
+		PosteriorSnapshot(double mean, double meanVariance, double predictiveVariance, double precision,
+				double correctionCap, long exactEvidenceCount, long familyEvidenceCount, long legacyEvidenceCount) {
+			this(mean, meanVariance, predictiveVariance, precision, correctionCap, exactEvidenceCount,
+					familyEvidenceCount, legacyEvidenceCount, false);
+		}
+
 		PosteriorSnapshot(double mean, double meanVariance, double precision, double correctionCap,
 				long exactEvidenceCount, long familyEvidenceCount, long legacyEvidenceCount) {
 			this(mean, meanVariance,
@@ -1038,7 +1114,20 @@ final class FrontierLearningModel {
 		return legacyPosteriorMutations;
 	}
 
-	/** The decay clock moves, or the legacy maps are about to change wholesale: a held legacy posterior changes. */
+	/**
+	 * A typed observation advances the revision counter. The legacy posteriors age by completed half-lives of that
+	 * counter on a global grid ({@code revision / EPOCH_DECAY_HALF_LIFE}), so a held legacy posterior changes only when
+	 * the grid cell changes, not with every tick.
+	 */
+	private void advanceRevisionForTypedObservation(long epoch) {
+		long before = revision;
+		revision = Math.max(revision + 1L, Math.max(0L, epoch));
+		if (before / EPOCH_DECAY_HALF_LIFE != revision / EPOCH_DECAY_HALF_LIFE) {
+			noteDecayClockMove();
+		}
+	}
+
+	/** The decay grid moves, or the legacy maps are about to change wholesale: a held legacy posterior changes. */
 	private void noteDecayClockMove() {
 		if (!exact.isEmpty() || !families.isEmpty() || !legacyFamilyPriors.isEmpty()) {
 			legacyPosteriorMutations++;
@@ -1359,7 +1448,15 @@ final class FrontierLearningModel {
 
 	record DimensionEstimate(double correctedValue, double lowerValue, double upperValue, double posteriorLogMean,
 			double posteriorLogMeanVariance, double posteriorPredictiveVariance, double posteriorPrecision,
-			long exactEvidenceCount, long familyEvidenceCount, long legacyEvidenceCount) {
+			long exactEvidenceCount, long familyEvidenceCount, long legacyEvidenceCount, boolean executedExactFact) {
+		DimensionEstimate(double correctedValue, double lowerValue, double upperValue, double posteriorLogMean,
+				double posteriorLogMeanVariance, double posteriorPredictiveVariance, double posteriorPrecision,
+				long exactEvidenceCount, long familyEvidenceCount, long legacyEvidenceCount) {
+			this(correctedValue, lowerValue, upperValue, posteriorLogMean, posteriorLogMeanVariance,
+					posteriorPredictiveVariance, posteriorPrecision, exactEvidenceCount, familyEvidenceCount,
+					legacyEvidenceCount, false);
+		}
+
 		DimensionEstimate {
 			if (!finiteNonNegative(lowerValue) || !finiteNonNegative(correctedValue)
 					|| !(finiteNonNegative(upperValue) || upperValue == Double.POSITIVE_INFINITY)
@@ -1379,7 +1476,7 @@ final class FrontierLearningModel {
 			}
 			return new DimensionEstimate(correctedValue, lower, upper, posteriorLogMean,
 					posteriorLogMeanVariance, posteriorPredictiveVariance, posteriorPrecision,
-					exactEvidenceCount, familyEvidenceCount, legacyEvidenceCount);
+					exactEvidenceCount, familyEvidenceCount, legacyEvidenceCount, executedExactFact);
 		}
 	}
 
@@ -1809,6 +1906,24 @@ final class FrontierLearningModel {
 			statistics(dimension, true).observe(value, 1.0d, epoch);
 		}
 
+		/**
+		 * Whether this observation repeats, bit for bit, the cell's last complete exact observation in the dimension
+		 * and the cell already holds the gate's minimum of them: it then adds no information. An observation that is
+		 * not complete exact, or that differs, restarts the run. Always false when the mode is OFF.
+		 */
+		boolean absorbsExactRepeat(FrontierCostDimension dimension, double value, boolean completeExact) {
+			if (exactRepeatMode() == ExactRepeatMode.OFF) {
+				return false;
+			}
+			return statistics(dimension, true).noteExactRun(completeExact, value);
+		}
+
+		/** The observed log value of a complete run that reached the gate, or NaN. */
+		double executedFact(FrontierCostDimension dimension) {
+			MutableStatistics statistics = statistics(dimension, false);
+			return statistics == null ? Double.NaN : statistics.executedFact();
+		}
+
 		/** Whether any dimension holds an observation; a cell without one reads exactly like an absent cell. */
 		boolean holdsObservations() {
 			for (int ordinal = 0; ordinal < dimensions.length; ordinal++) {
@@ -1904,6 +2019,31 @@ final class FrontierLearningModel {
 		private double sum;
 		private double sumSquares;
 		private long lastEpoch;
+		/* The run of identical complete exact observations; not persisted: a reload restarts the run. */
+		private long runBits;
+		private int runLength;
+
+		/** Records an observation in the run and returns whether it is absorbed (the run is beyond the gate). */
+		boolean noteExactRun(boolean completeExact, double value) {
+			if (!completeExact) {
+				runLength = 0;
+				return false;
+			}
+			long bits = Double.doubleToLongBits(value);
+			if (runLength > 0 && bits == runBits) {
+				if (runLength < Integer.MAX_VALUE) {
+					runLength++;
+				}
+			} else {
+				runBits = bits;
+				runLength = 1;
+			}
+			return runLength > MIN_EXACT_GATE_OBSERVATIONS;
+		}
+
+		double executedFact() {
+			return runLength >= MIN_EXACT_GATE_OBSERVATIONS ? Double.longBitsToDouble(runBits) : Double.NaN;
+		}
 
 		void observe(double value, double observationWeight, long epoch) {
 			if (!(observationWeight > 0.0d) || !Double.isFinite(observationWeight)) {
@@ -1917,6 +2057,7 @@ final class FrontierLearningModel {
 		}
 
 		void decay(double factor) {
+			runLength = 0;
 			weight *= factor;
 			sum *= factor;
 			sumSquares *= factor;
@@ -1935,14 +2076,21 @@ final class FrontierLearningModel {
 
 		/*
 		 * Effective-sample-size aging: evidence not refreshed for a half-life counts half as much. The scale is applied
-		 * to the snapshot, never the stored counts, so refreshed keys recover their full weight history.
+		 * to the snapshot, never the stored counts, so refreshed keys recover their full weight history. The age is the
+		 * distance of the model-wide revision counter, which every observation of any key advances; it is not evidence
+		 * about this cell. The scale therefore halves once per half-life grid step (revision / half-life) crossed since
+		 * the cell's last observation instead of sliding continuously, so a cell's planning-readable estimate stays
+		 * fixed while nothing is learned about it and a plan that read it stays reusable.
 		 */
 		SufficientStatistics snapshot(long currentEpoch) {
 			if (!epochDecayEnabled() || currentEpoch <= lastEpoch || count == 0L) {
 				return snapshot();
 			}
-			double scale = Math.pow(0.5d, (currentEpoch - lastEpoch) / (double) EPOCH_DECAY_HALF_LIFE);
-			return snapshot().withWeight(scale);
+			long completedHalfLives = currentEpoch / EPOCH_DECAY_HALF_LIFE - lastEpoch / EPOCH_DECAY_HALF_LIFE;
+			if (completedHalfLives == 0L) {
+				return snapshot();
+			}
+			return snapshot().withWeight(Math.pow(0.5d, completedHalfLives));
 		}
 
 		void addStatistics(SufficientStatistics statistics, long epoch) {

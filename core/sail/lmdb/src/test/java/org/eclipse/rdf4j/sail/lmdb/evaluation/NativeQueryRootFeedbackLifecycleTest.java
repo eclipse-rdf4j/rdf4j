@@ -262,26 +262,75 @@ class NativeQueryRootFeedbackLifecycleTest {
 		}
 	}
 
+	/**
+	 * The Union is hosted by a hybrid root without an owning native scope, so each GROUP arm owns its own query scope
+	 * and publishes at its own EOF: that census is complete (the group consumed its whole input) and is not revised by
+	 * the tail. A tail that is itself a native group publishes its own census separately (see the next test).
+	 */
 	@ParameterizedTest
 	@EnumSource(Transport.class)
-	void innerGroupEofDoesNotPublishBeforeTheOuterUnionTailFinishes(Transport transport) throws Exception {
+	void innerGroupEofPublishesItsOwnCompleteCensusBeforeTheOuterUnionTailFinishes(Transport transport)
+			throws Exception {
 		try (Fixture fixture = new Fixture(directory)) {
 			TupleExpr body = new Union(queryRoot(COUNT_QUERY).getArg().clone(), countValues(fixture, -1, -2));
 			assertEquals(List.of("-1", "-2", "32"), values(fixture.ordinary(new QueryRoot(body.clone())), "count"));
 			Prepared prepared = fixture.prepare(new QueryRoot(body), true);
+			assertEquals(LmdbNativeExplain.KIND_HYBRID,
+					prepared.root().getStringMetricPlanned(TelemetryMetricNames.PLANNED_EXECUTION_KIND),
+					"a hosted Union root: no native scope owns the arms");
+			fixture.assertNoLearning();
 			List<BindingSet> returned = new ArrayList<>();
 			try (Opened rows = transport.open(prepared.step())) {
-				for (int index = 0; index < 3; index++) {
+				BindingSet group = rows.next();
+				assertNotNull(group);
+				returned.add(group);
+				assertEquals("32", group.getValue("count").stringValue(), "the group arm is the first arm");
+				fixture.assertLearned(prepared.filter(), INPUTS);
+				for (int index = 0; index < 2; index++) {
 					BindingSet row = rows.next();
 					assertNotNull(row);
 					returned.add(row);
-					fixture.assertNoLearning();
+					fixture.assertLearned(prepared.filter(), INPUTS);
 				}
 				assertEquals(List.of("-1", "-2", "32"), values(returned, "count"));
-				assertNativeGroup(prepared);
+				assertNativeGroupInput(prepared);
 				assertNull(rows.next());
 			}
 			fixture.assertLearned(prepared.filter(), INPUTS);
+		}
+	}
+
+	/** Two native group arms: each publishes its complete census once; nothing is lost or partial. */
+	@ParameterizedTest
+	@EnumSource(Transport.class)
+	void unionOfTwoGroupsPublishesEachArmsCompleteCensus(Transport transport) throws Exception {
+		try (Fixture fixture = new Fixture(directory)) {
+			TupleExpr body = new Union(queryRoot(COUNT_QUERY).getArg().clone(),
+					queryRoot(COUNT_QUERY).getArg().clone());
+			Prepared prepared = fixture.prepare(new QueryRoot(body), true);
+			List<Filter> filters = new ArrayList<>();
+			prepared.root().visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				public void meet(Filter node) {
+					filters.add(node);
+					super.meet(node);
+				}
+			});
+			assertEquals(2, filters.size());
+			List<BindingSet> returned = new ArrayList<>();
+			try (Opened rows = transport.open(prepared.step())) {
+				for (BindingSet row; (row = rows.next()) != null;) {
+					returned.add(row);
+				}
+			}
+			assertEquals(List.of("32", "32"), values(returned, "count"));
+			for (Filter filter : filters) {
+				FilterPassEstimate estimate = fixture.statistics.estimateFilterPass(filter);
+				assertEquals(FilterPassEstimate.Source.LEARNED_FILTER, estimate.getSource());
+				assertEquals(0.25d, estimate.getPassRatio(), 0.0d);
+				assertEquals(2L * INPUTS, estimate.getEvidenceCount(),
+						"both arms' complete censuses, one per arm, for the shared template");
+			}
 		}
 	}
 
@@ -381,6 +430,17 @@ class NativeQueryRootFeedbackLifecycleTest {
 			}
 			return returned;
 		}
+	}
+
+	/**
+	 * A Group arm of a hosted Union reports its route on the native FILTER population it consumed, not on the Group
+	 * node itself (telemetry gap: the Group's own nativeExecutionPath stays unset there).
+	 */
+	private static void assertNativeGroupInput(Prepared prepared) {
+		String path = prepared.filter().getStringMetricActual(TelemetryMetricNames.NATIVE_EXECUTION_PATH);
+		assertNotNull(path, "the Group's native input must report its actual route");
+		assertFalse(path.isBlank());
+		assertNotEquals(LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK, path);
 	}
 
 	private static void assertNativeGroup(Prepared prepared) {

@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.ref.Reference;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -344,8 +345,20 @@ class ValueStoreLanguageTagKeyMigrationTest {
 		} finally {
 			repository.shutDown();
 		}
-		assertEquals(StoreProperties.LANGUAGE_TAG_KEY_CANONICAL, languageTagKey(storeDir),
-				"LmdbStore persists the migrated policy");
+		// A legacy (format 2) store.properties stays as an older writer left it: the reconcile is recorded in a
+		// separate witness file instead (LmdbLanguageTagReconcileWitnessTest pins the same for the properties bytes).
+		assertNull(languageTagKey(storeDir), "LmdbStore leaves the legacy store.properties without the policy");
+		assertTrue(Files.isRegularFile(storeDir.toPath().resolve(LmdbLanguageTagVariantMerge.WITNESS_FILE_NAME)),
+				"LmdbStore records the completed reconcile in the witness");
+		List<LmdbLanguageTagVariantMerge.Step> steps = new ArrayList<>();
+		LmdbLanguageTagVariantMerge.stepObserverForTesting = steps::add;
+		try {
+			SailRepository reopened = open(storeDir);
+			reopened.shutDown();
+		} finally {
+			LmdbLanguageTagVariantMerge.stepObserverForTesting = null;
+		}
+		assertEquals(List.of(), steps, "a witnessed reconcile is not planned again on the next open");
 	}
 
 	@ParameterizedTest(name = "collectFirst={0}")

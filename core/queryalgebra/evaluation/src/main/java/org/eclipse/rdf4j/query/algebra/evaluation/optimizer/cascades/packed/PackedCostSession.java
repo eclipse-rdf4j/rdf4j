@@ -110,6 +110,18 @@ public interface PackedCostSession extends AutoCloseable {
 	}
 
 	/**
+	 * Writes the output rows of the complete join of {@code relationId} and the prefix relations of {@code context},
+	 * which together are one whole relation set, and returns whether an answer exists. An answer must be a function of
+	 * that SET alone: the same rows whatever the order in which the relations were appended and whatever the rows of
+	 * the prefix. Path-scaled estimates, planner formulas and bounds-only results are not answers. The default has no
+	 * answer.
+	 */
+	@InternalUseOnly
+	default boolean estimateSet(int relationId, PackedCostContext context, PackedCostEstimate output) {
+		return false;
+	}
+
+	/**
 	 * Whether this native session can refine implementation-specific join candidates after logical operator costing.
 	 *
 	 * <p>
@@ -244,6 +256,11 @@ final class ScalarPackedCostSession implements PackedCostSession {
 	}
 
 	@Override
+	public boolean estimateSet(int relationId, PackedCostContext context, PackedCostEstimate output) {
+		return model.estimateSet(query, relationId, context, output);
+	}
+
+	@Override
 	public void appendFactor(int relationId, PackedCostContext context, PackedCostEstimate output) {
 		double isolatedRows = output.outputRows();
 		model.estimate(query, relationId, context, output);
@@ -352,6 +369,16 @@ final class WorkAdmittedPackedCostSession implements PackedCostSession {
 						previousStop);
 			}
 		}
+	}
+
+	@Override
+	public boolean estimateSet(int relationId, PackedCostContext context, PackedCostEstimate output) {
+		// Only an answer is a provider callback: a provider without a whole-set answer does no admitted work.
+		boolean answered = delegate.estimateSet(relationId, context, output);
+		if (answered) {
+			work.require(1L);
+		}
+		return answered;
 	}
 
 	@Override
@@ -583,6 +610,11 @@ final class EventSourcingPackedCostSession implements PackedCostSession {
 		} catch (FrontierMemoryLimitException insufficientMemory) {
 			throw resourceLimit(insufficientMemory);
 		}
+	}
+
+	@Override
+	public boolean estimateSet(int relationId, PackedCostContext context, PackedCostEstimate output) {
+		return delegate.estimateSet(relationId, context, output);
 	}
 
 	@Override
@@ -846,6 +878,11 @@ final class ProofAwarePackedCostSession implements PackedCostSession {
 	@Override
 	public void refineIntermediateJoin(PackedCostContext context, PackedCostEstimate output) {
 		delegate.refineIntermediateJoin(context, output);
+	}
+
+	@Override
+	public boolean estimateSet(int relationId, PackedCostContext context, PackedCostEstimate output) {
+		return delegate.estimateSet(relationId, context, output);
 	}
 
 	@Override

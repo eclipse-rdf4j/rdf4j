@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -195,67 +196,80 @@ public class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 				&& graph.getArg().getClass() == StatementPattern.class
 				&& graph.getArg() instanceof StatementPattern body
 				&& LmdbDistinctRequirement.from(graph).isPresent()) {
-			LmdbGraphDistinctQueryEvaluationStep.recordOrdinary(body);
-			var decorator = preparedStepDecorator(body);
-			QueryEvaluationStep ordinary = GraphQueryEvaluationStep.supply(graph, this, tripleSource, context,
-					(ignored, activeContext) -> RestrictionCompiler.decorate(super.prepare(body, activeContext),
-							decorator),
-					this::specializeGraphBodyRestriction);
-			PreparedRestrictionPlan restriction = RestrictionPlanProvider.find(ordinary);
-			var requirement = LmdbDistinctRequirement.from(graph);
-			if (optimizerPipeline instanceof LmdbQueryOptimizerPipeline pipeline && requirement.isPresent()
-					&& LmdbGraphDistinctQueryEvaluationStep.supports(graph, body, requirement.orElseThrow())) {
-				return RestrictionCompiler.attach(new LmdbGraphDistinctQueryEvaluationStep(graph, body,
-						requirement.orElseThrow(), context, pipeline,
-						(pattern, activeContext) -> decorator.apply(super.prepare(pattern, activeContext)), ordinary),
-						restriction);
-			}
-			return RestrictionCompiler.attach(bindings -> {
-				LmdbGraphDistinctQueryEvaluationStep.recordOrdinary(body);
-				return ordinary.evaluate(bindings);
-			}, restriction);
+			// A point lookup that applies reads one index prefix once; the DISTINCT route enumerates the catalog
+			// (measured on the fixture of LmdbVariableGraphPointTest: 7 rows scanned and one open against 21 and
+			// three).
+			QueryEvaluationStep point = preparePointLookup(expression, context,
+					() -> prepareDistinctGraph(graph, body, context));
+			return point != null ? point : prepareDistinctGraph(graph, body, context);
 		}
-		return prepareStandardGraph(expression, context);
+		QueryEvaluationStep point = preparePointLookup(expression, context, () -> super.prepare(expression, context));
+		return point != null ? point : super.prepare(expression, context);
 	}
 
-	private QueryEvaluationStep prepareStandardGraph(UnaryTupleOperator expr, QueryEvaluationContext context) {
+	private QueryEvaluationStep prepareDistinctGraph(Graph graph, StatementPattern body,
+			QueryEvaluationContext context) {
+		LmdbGraphDistinctQueryEvaluationStep.recordOrdinary(body);
+		var decorator = preparedStepDecorator(body);
+		QueryEvaluationStep ordinary = GraphQueryEvaluationStep.supply(graph, this, tripleSource, context,
+				(ignored, activeContext) -> RestrictionCompiler.decorate(super.prepare(body, activeContext),
+						decorator),
+				this::specializeGraphBodyRestriction);
+		PreparedRestrictionPlan restriction = RestrictionPlanProvider.find(ordinary);
+		var requirement = LmdbDistinctRequirement.from(graph);
+		if (optimizerPipeline instanceof LmdbQueryOptimizerPipeline pipeline && requirement.isPresent()
+				&& LmdbGraphDistinctQueryEvaluationStep.supports(graph, body, requirement.orElseThrow())) {
+			return RestrictionCompiler.attach(new LmdbGraphDistinctQueryEvaluationStep(graph, body,
+					requirement.orElseThrow(), context, pipeline,
+					(pattern, activeContext) -> decorator.apply(super.prepare(pattern, activeContext)), ordinary),
+					restriction);
+		}
+		return RestrictionCompiler.attach(bindings -> {
+			LmdbGraphDistinctQueryEvaluationStep.recordOrdinary(body);
+			return ordinary.evaluate(bindings);
+		}, restriction);
+	}
+
+	/** The named-context point lookup, or null when the GRAPH shape or the source does not admit it. */
+	private QueryEvaluationStep preparePointLookup(UnaryTupleOperator expr, QueryEvaluationContext context,
+			Supplier<QueryEvaluationStep> ordinarySupplier) {
 		if (!context.allowsDirectVariableReads() || !(expr instanceof Graph graph) || graph.getClass() != Graph.class
 				|| !(graph.getArg() instanceof StatementPattern body) || body.getClass() != StatementPattern.class
 				|| body.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || body.getContextVar() != null
 				|| body.getStatementOrder() != null || context.getDataset() != null || context.getActiveGraph() != null
 				|| hasGraphAncestor(graph)) {
-			return super.prepare(expr, context);
+			return null;
 		}
 		Var name = graph.getGraphName();
 		if (!simpleUnboundEndpoint(name) || name.isAnonymous()) {
-			return super.prepare(expr, context);
+			return null;
 		}
 		// Cost gate, not semantics: a constant predicate with a constant endpoint bounds the named-context scan
 		// to one index prefix.
 		if (!body.getPredicateVar().isConstant()
 				|| !body.getSubjectVar().isConstant() && !body.getObjectVar().isConstant()) {
-			return super.prepare(expr, context);
+			return null;
 		}
 		for (Var var : body.getVarList()) {
 			if (var.getClass() != Var.class || var.hasApiInputOrigin() || var.getName().equals(name.getName())
 					|| var.hasValue() && (!var.isConstant() || !(var.getValue() instanceof IRI))) {
-				return super.prepare(expr, context);
+				return null;
 			}
 		}
 		if (statementSource == null || statementSource.mayHaveWildcardViews()) {
 			// Keep adjacency-enabled stores on their existing path.
-			return super.prepare(expr, context);
+			return null;
 		}
 		Runnable validate = fixedGraphBodyReuseValidator();
 		if (validate == null) {
-			return super.prepare(expr, context);
+			return null;
 		}
 		// The pinned LMDB catalog includes every non-null context of a matching statement. On a pure
 		// positive statement, an empty graph contributes no solutions. With an unbound selector, a single
 		// named-context lookup therefore produces the same bag as visiting every graph separately.
 		StatementPattern physical = GraphScopeOptimizer.namedContextStatement(body, name, true,
 				LmdbValueIdFilter::copySemanticKinds);
-		QueryEvaluationStep ordinary = super.prepare(expr, context);
+		QueryEvaluationStep ordinary = ordinarySupplier.get();
 		// Compiled once, on the snapshot this strategy pins, exactly like the generic step beside it. The
 		// validator only fails a stale snapshot; it never moves a prepared step onto a newer one. The lookup's
 		// row and time actuals are recorded on the visible body.

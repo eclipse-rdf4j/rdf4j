@@ -111,6 +111,7 @@ final class LmdbValueLookupOptimizer implements QueryOptimizer {
 
 			// Preserve an existing stable producer contract; materialization itself must not create that proof.
 			boolean stableSource = BindingSetAssignmentKeyability.canInspect(node);
+			boolean repeatable = node.getBindingSets() instanceof BindingSetAssignment.RepeatableBindingSetSource;
 			List<BindingSet> bindingSets = new ArrayList<>();
 			boolean changed = false;
 			for (BindingSet bindingSet : node.getBindingSets()) {
@@ -145,7 +146,10 @@ final class LmdbValueLookupOptimizer implements QueryOptimizer {
 			}
 
 			if (changed) {
-				node.setBindingSets(bindingSets);
+				// Normalizing values does not change which rows exist or how often a source can be read. A source that
+				// declared itself repeatable must still say so, or consumers that require the marker (named-graph quad
+				// access, VALUES-driven graph costing) refuse the rewritten rows.
+				node.setBindingSets(repeatable ? BindingSetAssignment.snapshotBindingSets(bindingSets) : bindingSets);
 			}
 		}
 	}

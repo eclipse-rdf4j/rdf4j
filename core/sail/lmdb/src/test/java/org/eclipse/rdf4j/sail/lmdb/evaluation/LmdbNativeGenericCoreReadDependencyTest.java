@@ -22,6 +22,7 @@ import java.util.Set;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -32,12 +33,16 @@ import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
@@ -125,7 +130,13 @@ class LmdbNativeGenericCoreReadDependencyTest {
 			assertThat(drain(strategy.genericOnlyView().precompile(root.clone())))
 					.as("independent generic complete bag: DISTINCT removes one duplicate and preserves UNDEF")
 					.containsExactlyInAnyOrderElementsOf(expected);
-			NativeRowsStep step = compile(root, strategy, dataset);
+			assertRefusedByTheSealedProof(root, strategy, dataset, expected);
+			// The same body as a projection-less fragment (what an interior compile builds): there is no consumer
+			// demand, so the native graph is the lexical one and the construction order can be inspected.
+			TupleExpr fragmentRoot = new QueryRoot(((Projection) root).getArg().clone());
+			fragmentRoot.setRuntimeTelemetryEnabled(true);
+			NativeRowsStep step = compile(fragmentRoot, strategy, dataset);
+			root = fragmentRoot;
 			SlotPlan original = LmdbNativeInteriorPlans.lexical(step.arg);
 			List<GenericEvalPlan> found = new ArrayList<>();
 			genericLeaves(original, found);
@@ -158,26 +169,19 @@ class LmdbNativeGenericCoreReadDependencyTest {
 			assertThat(drain(step))
 					.as("complete native bag before admission or counter oracle; c must exist when its filter runs")
 					.containsExactlyInAnyOrderElementsOf(expected);
+			// The carrier (lexical graph plus moved graph) is still built where the core can be moved, and still not
+			// where a native condition reads the island's binding. A consumerRequest, which selects the moved graph,
+			// exists only for a final tuple result with a Projection, and the projection boundary now pre-empts that.
 			assertThat(LmdbNativeInteriorPlans.hasAlternatives(step.arg)).isEqualTo(!externalRead);
-			assertThat(step.consumerRequest != null).isEqualTo(!externalRead);
+			assertThat(step.consumerRequest).isNull();
 			try (Owned owned = new Owned(step)) {
 				RowState row = owned.row();
 				LmdbNativeInteriorPlans.Selection selected = LmdbNativeInteriorPlans.select(step.arg, row,
 						step.consumerRequest);
 				assertThat(LmdbNativeInteriorPlans.hasAlternatives(selected.plan)).isFalse();
-				if (!externalRead) {
-					assertThat(selected.plan).isInstanceOf(JoinPlan.class);
-					JoinPlan legacy = (JoinPlan) selected.plan;
-					assertThat(legacy.right).isSameAs(boundary);
-					assertThat(legacy.left).isInstanceOf(MultiJoinPlan.class);
-					MultiJoinPlan core = (MultiJoinPlan) legacy.left;
-					assertThat(core.children).hasSize(2);
-					assertThat(core.children[0]).isSameAs(originalPatterns.get(0));
-					assertThat(core.children[1]).isSameAs(originalPatterns.get(1));
-				}
 				long before = root.getLongMetricActual(OPTIMIZED);
 				assertThat(drainSelected(step, row, selected, false)).containsExactlyInAnyOrderElementsOf(expected);
-				assertThat(root.getLongMetricActual(OPTIMIZED) > before).isEqualTo(!externalRead);
+				assertThat(root.getLongMetricActual(OPTIMIZED)).isLessThanOrEqualTo(before);
 				long opened = root.getLongMetricActual(OPTIMIZED);
 				assertThat(drainSelected(step, owned.row(), selected, true)).containsExactlyElementsOf(nativeOrdered);
 				assertThat(root.getLongMetricActual(OPTIMIZED)).isEqualTo(opened);
@@ -186,10 +190,30 @@ class LmdbNativeGenericCoreReadDependencyTest {
 				assertThat(drainSelected(step, unknown, plain, false)).containsExactlyElementsOf(nativeUnknown);
 				assertThat(root.getLongMetricActual(OPTIMIZED)).isEqualTo(opened);
 			}
-			TupleExpr fragment = root(position, externalRead);
-			assertThat(drain(strategy.precompile(fragment, context()))).containsExactlyElementsOf(nativeUnknown);
+			TupleExpr fragment = new QueryRoot(((Projection) root(position, externalRead)).getArg().clone());
+			assertThat(drain(strategy.precompile(fragment, context())))
+					.containsExactlyInAnyOrderElementsOf(nativeUnknown);
 			assertThat(fragment.getLongMetricActual(OPTIMIZED)).isLessThanOrEqualTo(0L);
 		}
+	}
+
+	/**
+	 * The sealed proof refuses a Distinct operand (NODE_CLASS:Distinct, a hosted DISTINCT island is a known proof gap):
+	 * the boundary runs the semantic projection, with the full bag.
+	 */
+	private void assertRefusedByTheSealedProof(TupleExpr root, LmdbNativeEvaluationStrategy strategy,
+			SailDataset dataset, List<BindingSet> expected) {
+		TupleExpr compiledRoot = QueryEvaluationUtility.pinFunctions(root.clone());
+		LmdbNativeAggregateCompiler.CompileOutcome compiled = LmdbNativeAggregateCompiler.compileFinalTupleResult(
+				compiledRoot, context(), strategy, (NativeLmdbQuerySource) dataset);
+		assertThat(compiled.isSupported()).isTrue();
+		assertThat(compiledRoot.getStringMetricPlanned(LmdbNativeExplain.SEALED_REFUSAL))
+				.isEqualTo("NODE_CLASS:Distinct");
+		QueryEvaluationStep argument = NativeRootPipeline.projectionBoundaryArgument(compiled.step());
+		assertThat(argument).as("the projection boundary is present").isNotNull();
+		assertThat(NativeSealedProjection.sealedRowsStep(argument)).as("no sealed row step under the boundary")
+				.isNull();
+		assertThat(drain(compiled.step())).containsExactlyInAnyOrderElementsOf(expected);
 	}
 
 	private TupleExpr root(Position position, boolean externalRead) {
@@ -235,9 +259,16 @@ class LmdbNativeGenericCoreReadDependencyTest {
 		return root;
 	}
 
+	/**
+	 * A condition over a local name and the VALUES column {@code c}. {@code BOUND} of assured names is folded to a
+	 * constant by the optimizer, which removed the external read; string lengths are decided only per row.
+	 */
 	private static Filter condition(TupleExpr input, String local) {
-		return new Filter(input, new Compare(new Bound(new Var(local)), new Bound(new Var("c")),
-				Compare.CompareOp.EQ));
+		return new Filter(input, new Compare(stringLength(local), stringLength("c"), Compare.CompareOp.GE));
+	}
+
+	private static ValueExpr stringLength(String name) {
+		return new FunctionCall(FN.STRING_LENGTH.stringValue(), new Str(new Var(name)));
 	}
 
 	private List<BindingSet> hand() {

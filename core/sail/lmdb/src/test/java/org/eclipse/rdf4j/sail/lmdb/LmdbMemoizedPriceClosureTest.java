@@ -173,7 +173,10 @@ class LmdbMemoizedPriceClosureTest {
 					"the actual callback supplies an independent whole price rather than a weighted-resource proxy");
 			var objective = new LmdbPhysicalCostObjective(fixture.runtime);
 			double delta = objective.score(output) - objective.score(before);
-			assertTrue(surcharge ? delta > 0.0d : delta < 0.0d, "the real learned lease must apply the signed change");
+			assertTrue(surcharge ? delta > 0.0d : delta < 0.0d,
+					"the real learned lease must apply the signed change: delta=" + delta + " before.work="
+							+ before.workRows() + " after.work=" + output.workRows() + " mode="
+							+ FrontierLearningModel.exactRepeatMode());
 			double expected = 5_000.0d + delta;
 			assertEquals(expected, output.workRows(),
 					"complete weighted price plus the signed same-unit resource change");
@@ -532,8 +535,14 @@ class LmdbMemoizedPriceClosureTest {
 		for (int observation = 0; observation < 32; observation++) {
 			RuntimeFeedbackTarget target = feedback.resolveRuntimeFeedbackTarget(contract);
 			assertTrue(target.active(), "this must be a genuine resolved physical/lifecycle lease");
+			// n identical complete observations are one fact and calibrate nothing (ExactRepeatMode): the 32
+			// observations that calibrate the applicability differ, in the work counters they report by one; the output
+			// rows stay the same fact (the test asserts the learned output is unchanged), so every learned resource
+			// dimension keeps 32 genuine samples as it had before.
+			long alternating = observation % 2;
 			target.open();
-			target.close(1_000L, 5_000.0d, actualSource, 0L, 1L, 1_000L, 0L, 0L, 0L, 0L, termination);
+			target.close(1_000L, 5_000.0d, actualSource + alternating, 0L, 1L + alternating, 1_000L + alternating, 0L,
+					0L, 0L, 0L, termination);
 			target.recordActualPhysicalImplementation(contract.physicalImplementationId());
 			feedback.publishRuntimeFeedbackTargets(new RuntimeFeedbackTarget[] { target }, 1, true);
 		}

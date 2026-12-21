@@ -347,8 +347,11 @@ class LmdbPhysicalFallbackReplacementTest {
 		for (int index = 0; index < 32; index++) {
 			RuntimeFeedbackTarget target = feedback.resolveRuntimeFeedbackTarget(contract);
 			assertTrue(target.active(), "native feedback must resolve the real producer's physical/lifecycle lease");
+			// n identical complete observations are one fact and calibrate nothing (ExactRepeatMode): the 32
+			// observations that calibrate the applicability differ, alternating by one row.
+			long alternating = index % 2;
 			target.open();
-			target.close(101L, 500.0d, 40L, 2L, 4L, 0L, 0L, 0L, 7L, 0L,
+			target.close(101L + alternating, 500.0d, 40L + alternating, 2L, 4L, 0L, 0L, 0L, 7L, 0L,
 					EvaluationStatistics.TerminationClassification.EXHAUSTED);
 			target.recordActualPhysicalImplementation(contract.physicalImplementationId());
 			feedback.publishRuntimeFeedbackTargets(new RuntimeFeedbackTarget[] { target }, 1, true);

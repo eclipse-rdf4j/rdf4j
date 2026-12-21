@@ -450,9 +450,12 @@ class LmdbSailStoreOverlayStartupTest {
 				writer.addStatement(RETIRED, PREDICATE, VF.createLiteral("removed"));
 				writer.commit();
 			}
-			try (NotifyingSailConnection reader = store.getConnection()) {
-				reader.begin(IsolationLevels.SNAPSHOT);
-				try (var statements = reader.getStatements(RETIRED, PREDICATE, null, false)) {
+			// The reader that defers the retirement is a dataset of the backing store, not a connection: the store
+			// can then be shut down while it still pins. Releasing the last pinning reader of an open store wakes
+			// the durable retirement drain, which races the shutdown and may reclaim the intent this seed preserves.
+			var snapshot = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT);
+			try {
+				try (var statements = snapshot.getStatements(RETIRED, PREDICATE, null)) {
 					assertThat(statements.hasNext()).isTrue();
 				}
 				try (NotifyingSailConnection writer = store.getConnection()) {
@@ -461,9 +464,12 @@ class LmdbSailStoreOverlayStartupTest {
 					writer.commit();
 				}
 				assertThat(store.getBackingStore().valueStore().hasRetiredIds()).isTrue();
-				reader.commit();
+				store.shutDown();
+			} finally {
+				snapshot.close();
 			}
 		} finally {
+			// idempotent; reached with the store still open only when a step above failed
 			store.shutDown();
 		}
 	}

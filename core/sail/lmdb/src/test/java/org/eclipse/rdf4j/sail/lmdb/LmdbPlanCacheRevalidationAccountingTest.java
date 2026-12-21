@@ -360,28 +360,33 @@ class LmdbPlanCacheRevalidationAccountingTest {
 	@ParameterizedTest(name = "cores={0}")
 	@ValueSource(ints = { 4, 9 })
 	void theSameScriptGivesTheSameDecisionsWithTheSwitchOffAndOn(int cores) throws Exception {
-		System.setProperty(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "true");
-		long[] sizes = sizes();
-		long budget = LmdbPlanDecisionCache.doorkeeperBytes(FAMILIES) + cores * sizes[0] + sizes[1] * 3L / 2L;
-		List<String> off = script(false, budget);
-		List<String> on = script(true, budget);
-		System.out
-				.println("[revalidation-differential] cores=" + cores + " refreshes(on)=" + refreshes.get() + " steps="
-						+ off.size() + " budget=" + budget + "\n  lastOff="
-						+ off.get(off.size() - 1) + "\n  lastOn =" + on.get(on.size() - 1));
-		int firstDifference = -1;
-		for (int step = 0; step < Math.min(off.size(), on.size()); step++) {
-			if (!off.get(step).equals(on.get(step))) {
-				firstDifference = step;
-				break;
+		// Set and restored by hand: the annotation on a parameterized test left the value set after the class.
+		try (LmdbTestSystemProperties ignored = LmdbTestSystemProperties
+				.set(LmdbPlanDecisionCache.LOGS_WITH_FAMILY_PROPERTY, "false")) {
+			System.setProperty(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "true");
+			long[] sizes = sizes();
+			long budget = LmdbPlanDecisionCache.doorkeeperBytes(FAMILIES) + cores * sizes[0] + sizes[1] * 3L / 2L;
+			List<String> off = script(false, budget);
+			List<String> on = script(true, budget);
+			System.out
+					.println("[revalidation-differential] cores=" + cores + " refreshes(on)=" + refreshes.get()
+							+ " steps="
+							+ off.size() + " budget=" + budget + "\n  lastOff="
+							+ off.get(off.size() - 1) + "\n  lastOn =" + on.get(on.size() - 1));
+			int firstDifference = -1;
+			for (int step = 0; step < Math.min(off.size(), on.size()); step++) {
+				if (!off.get(step).equals(on.get(step))) {
+					firstDifference = step;
+					break;
+				}
 			}
+			String context = firstDifference < 0 ? ""
+					: " first difference at step " + firstDifference + ": off=" + off.get(firstDifference) + " on="
+							+ on.get(firstDifference);
+			assertTrue(off.stream().anyMatch(line -> line.contains("evictions=1")),
+					"COVERAGE_PREREQUISITE: the script evicts");
+			assertEquals(off, on, "decisions differ:" + context);
 		}
-		String context = firstDifference < 0 ? ""
-				: " first difference at step " + firstDifference + ": off=" + off.get(firstDifference) + " on="
-						+ on.get(firstDifference);
-		assertTrue(off.stream().anyMatch(line -> line.contains("evictions=1")),
-				"COVERAGE_PREREQUISITE: the script evicts");
-		assertEquals(off, on, "decisions differ:" + context);
 	}
 
 	private List<String> script(boolean validation, long budget) throws Exception {

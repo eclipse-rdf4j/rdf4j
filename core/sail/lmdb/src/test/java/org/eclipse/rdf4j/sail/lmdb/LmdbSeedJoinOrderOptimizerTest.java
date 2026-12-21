@@ -15,12 +15,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.junit.jupiter.api.Test;
@@ -103,6 +107,91 @@ class LmdbSeedJoinOrderOptimizerTest {
 		optimizer.optimize(root, null, EmptyBindingSet.getInstance());
 
 		assertSame(open, ((Join) root.getArg()).getLeftArg());
+	}
+
+	@Test
+	void aStarPathIsOrderedWithThePatternsOfItsJoin() {
+		ArbitraryLengthPath path = starPath("s", "o");
+		StatementPattern anchored = pattern("s", "urn:r", "urn:o", null);
+		QueryRoot root = new QueryRoot(new Join(path, anchored));
+
+		optimizer.optimize(root, null, EmptyBindingSet.getInstance());
+
+		Join top = (Join) root.getArg();
+		assertSame(anchored, top.getLeftArg(), "the pattern with a constant is read before the path it then probes");
+		assertSame(path, top.getRightArg());
+		assertEquals(-1, path.getResultSizeEstimate(), "the order is handed on, not the sizes it was found with");
+	}
+
+	@Test
+	void aZeroLengthPathIsOrderedWithThePatternsOfItsJoin() {
+		ZeroLengthPath path = new ZeroLengthPath(new Var("a"), new Var("b"));
+		StatementPattern open = pattern("b", "urn:p", null, "c");
+		StatementPattern anchored = pattern("c", "urn:r", "urn:o", null);
+		QueryRoot root = new QueryRoot(new Join(new Join(path, open), anchored));
+
+		optimizer.optimize(root, null, EmptyBindingSet.getInstance());
+
+		Join top = (Join) root.getArg();
+		Join inner = (Join) top.getLeftArg();
+		assertSame(anchored, inner.getLeftArg());
+		assertSame(open, inner.getRightArg());
+		assertSame(path, top.getRightArg());
+	}
+
+	@Test
+	void theFilteredStarPathOfAReflexivePathIsOrderedAsOneOperand() {
+		ArbitraryLengthPath path = starPath("s", "alias");
+		Filter reflexive = new Filter(path, new SameTerm(new Var("s"), new Var("alias")));
+		StatementPattern anchored = pattern("s", "urn:r", "urn:o", null);
+		QueryRoot root = new QueryRoot(new Join(reflexive, anchored));
+
+		optimizer.optimize(root, null, EmptyBindingSet.getInstance());
+
+		Join top = (Join) root.getArg();
+		assertSame(anchored, top.getLeftArg());
+		assertSame(reflexive, top.getRightArg());
+		assertSame(path, reflexive.getArg(), "the filter stays on its path");
+	}
+
+	@Test
+	void aFilterThatReadsANameItsPathDoesNotBindKeepsTheWrittenOrder() {
+		Filter correlated = new Filter(starPath("s", "alias"), new SameTerm(new Var("s"), new Var("elsewhere")));
+		QueryRoot root = new QueryRoot(new Join(correlated, pattern("s", "urn:r", "urn:o", null)));
+		TupleExpr written = root.clone();
+
+		optimizer.optimize(root, null, EmptyBindingSet.getInstance());
+
+		assertEquals(written, root);
+	}
+
+	@Test
+	void aPathThatOpensAScopeKeepsTheWrittenOrder() {
+		ArbitraryLengthPath path = starPath("s", "o");
+		path.setVariableScopeChange(true);
+		QueryRoot root = new QueryRoot(new Join(path, pattern("s", "urn:r", "urn:o", null)));
+		TupleExpr written = root.clone();
+
+		optimizer.optimize(root, null, EmptyBindingSet.getInstance());
+
+		assertEquals(written, root);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.seedJoinOrder.paths", value = "false")
+	void withPathsSwitchedOffAJoinWithAPathKeepsTheWrittenOrder() {
+		QueryRoot root = new QueryRoot(new Join(starPath("s", "o"), pattern("s", "urn:r", "urn:o", null)));
+		TupleExpr written = root.clone();
+
+		optimizer.optimize(root, null, EmptyBindingSet.getInstance());
+
+		assertEquals(written, root);
+	}
+
+	private static ArbitraryLengthPath starPath(String subject, String object) {
+		StatementPattern edge = new StatementPattern(new Var(subject),
+				new Var("_const_urn:edge", VF.createIRI("urn:edge")), new Var(object));
+		return new ArbitraryLengthPath(new Var(subject), edge, new Var(object), 0);
 	}
 
 	private static StatementPattern pattern(String subject, String predicate, String object, String objectName) {

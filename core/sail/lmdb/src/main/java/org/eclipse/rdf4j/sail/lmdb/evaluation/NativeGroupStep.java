@@ -289,8 +289,8 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				NativeValuesFoldPlan.atEntry(arg, bindings), layout, groupSlots, aggregates,
 				strictCompare, bindings, prefixPattern, prefixRunPlan, prefixCountRunRows, prefixDistinctRuns,
 				prefixRunFilter, prefixRootKindFilter, prefixMinRunCount, existsIntersection, adjacencyAggregate,
-				havingCondition, originalExpr, forcedExecutionStrategyName(), evaluationContext(evaluation));
-		iteration.terminalResultHandoff = ownsTerminalResult(evaluation);
+				havingCondition, originalExpr, forcedExecutionStrategyName(), evaluationContext(evaluation),
+				ownsTerminalResult(evaluation));
 		iteration.typeMatrix = typeMatrix;
 		iteration.alternatives = alternatives;
 		boolean closeContext = evaluation != source && !SyntheticValueSource.inheritedEvaluation(evaluation);
@@ -592,8 +592,8 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 			NativeGroupIteration iteration = new NativeGroupIteration(evalSource, variant.wrap(arg), layout,
 					groupSlots, aggregates,
 					strictCompare, variant.filteredBase, null, null, false, false, null, null, 0L, null,
-					null, havingCondition, originalExpr, forcedExecutionStrategyName(), evaluationContext);
-			iteration.terminalResultHandoff = ownsTerminalResult(evalSource);
+					null, havingCondition, originalExpr, forcedExecutionStrategyName(), evaluationContext,
+					ownsTerminalResult(evalSource));
 			return applyScopedHaving(
 					NativeGroupInvocationFrame.rdf(withContextLifetime(iteration, evalSource), bindings, producedNames),
 					evalSource, havingDescriptor);
@@ -604,8 +604,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				aggregates, strictCompare, bindings,
 				prefixPattern, prefixRunPlan, prefixCountRunRows, prefixDistinctRuns, prefixRunFilter,
 				prefixRootKindFilter, prefixMinRunCount, existsIntersection, adjacencyAggregate, havingCondition,
-				originalExpr, forcedExecutionStrategyName(), evaluationContext);
-		nativeIteration.terminalResultHandoff = ownsTerminalResult(evalSource);
+				originalExpr, forcedExecutionStrategyName(), evaluationContext, ownsTerminalResult(evalSource));
 		nativeIteration.typeMatrix = typeMatrix;
 		nativeIteration.consumerRequest = consumerRequest;
 		nativeIteration.alternatives = alternatives;
@@ -616,7 +615,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 			var synthetic = (SyntheticValueSource) evalSource;
 			NativeResultTopK ranker = NativeResultTopK.tryCreate(synthetic, nativeIteration.cancellation,
 					nativeIteration.resultLedger(), ranked.retained(), ranked.order().ascending(), comparator,
-					"physical grouped TopK");
+					ranked.order().ties(), "physical grouped TopK");
 			if (ranker == null) {
 				iteration.close();
 				return ranked.fallback().evaluate(bindings);
@@ -663,8 +662,8 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 	}
 
 	/** Offers a complete producer/consumer pair only for an unfiltered, fixed-plane grouped COUNT stream. */
-	QueryEvaluationStep adjacencyTopK(String[] names, boolean[] ascending, boolean strict, int offset, int retained,
-			QueryEvaluationStep fallback) {
+	QueryEvaluationStep adjacencyTopK(String[] names, boolean[] ascending, boolean strict,
+			NativeTopKSelection.ContentTies ties, int offset, int retained, QueryEvaluationStep fallback) {
 		if (adjacencyAggregate == null || groupSlots.length != 1 || havingCondition != null
 				|| forcedExecutionStrategyName() != null) {
 			return null;
@@ -693,7 +692,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 						RowState row = new RowState(evaluation, layout, bindings, originalExpr, owner.cancellation);
 						CloseableIteration<BindingSet> result = initializeRow(row, bindings, evaluation, layout)
 								? adjacencyAggregate.directionalTopK(owner, row, keys, ascending,
-										owner.aggContext.comparator, offset, retained)
+										owner.aggContext.comparator, ties, offset, retained)
 								: null;
 						try {
 							owner.cancellation.check();
@@ -982,7 +981,8 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 final class NativeGroupIteration implements CloseableIteration<BindingSet>, CooperativeCancellation, BufferedIteration {
 	final long diagnosticBoundaryId = NativeAggregateExecutionEvent.nextBoundaryId();
 	private LmdbNativeQueryMemoryScope resultMemoryScope;
-	boolean terminalResultHandoff;
+	/** Fixed at construction: every copy of an iteration must say whether it owns the terminal result. */
+	final boolean terminalResultHandoff;
 	private static final Logger logger = LoggerFactory.getLogger(NativeGroupIteration.class);
 
 	static final AtomicLong PRIMITIVE_TUPLE_GROUP_ROWS = new AtomicLong();
@@ -1101,7 +1101,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		this(source, arg, layout, groupSlots, aggregates, strictCompare, base, prefixPattern, prefixRunPlan,
 				prefixCountRunRows, prefixDistinctRuns, prefixRunFilter, null, prefixMinRunCount, existsIntersection,
 				adjacencyAggregate, havingCondition, explainTarget, NativeCancellationToken.forSource(source),
-				LmdbNativeEvaluationStrategy.forcedExecutionStrategyForCurrentThread(), null);
+				LmdbNativeEvaluationStrategy.forcedExecutionStrategyForCurrentThread(), null, false);
 	}
 
 	NativeGroupIteration(NativeLmdbQuerySource source, SlotPlan arg, NativeSlotLayout layout,
@@ -1115,7 +1115,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				prefixCountRunRows, prefixDistinctRuns, prefixRunFilter, prefixRootKindFilter, prefixMinRunCount,
 				existsIntersection, adjacencyAggregate, havingCondition, explainTarget,
 				NativeCancellationToken.forSource(source),
-				forcedExecutionStrategy, null);
+				forcedExecutionStrategy, null, false);
 	}
 
 	NativeGroupIteration(NativeLmdbQuerySource source, SlotPlan arg, NativeSlotLayout layout,
@@ -1129,8 +1129,22 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		this(source, arg, layout, groupSlots, aggregates, strictCompare, base, prefixPattern, prefixRunPlan,
 				prefixCountRunRows, prefixDistinctRuns, prefixRunFilter, prefixRootKindFilter, prefixMinRunCount,
 				existsIntersection, adjacencyAggregate, havingCondition, explainTarget,
+				forcedExecutionStrategy, evaluationContext, false);
+	}
+
+	NativeGroupIteration(NativeLmdbQuerySource source, SlotPlan arg, NativeSlotLayout layout,
+			int[] groupSlots, AggregateSpec[] aggregates, boolean strictCompare, BindingSet base,
+			PatternPlan prefixPattern, LmdbPrefixRunPlan prefixRunPlan, boolean prefixCountRunRows,
+			boolean prefixDistinctRuns, NativeBooleanFilter prefixRunFilter,
+			LmdbNativeTermKindFilter prefixRootKindFilter, long prefixMinRunCount,
+			LmdbNativeExistsIntersection existsIntersection, LmdbAdjacencyAggregatePlan adjacencyAggregate,
+			ValueExpr havingCondition, TupleExpr explainTarget, String forcedExecutionStrategy,
+			QueryEvaluationContext evaluationContext, boolean terminalResultHandoff) {
+		this(source, arg, layout, groupSlots, aggregates, strictCompare, base, prefixPattern, prefixRunPlan,
+				prefixCountRunRows, prefixDistinctRuns, prefixRunFilter, prefixRootKindFilter, prefixMinRunCount,
+				existsIntersection, adjacencyAggregate, havingCondition, explainTarget,
 				NativeCancellationToken.forSource(source),
-				forcedExecutionStrategy, evaluationContext);
+				forcedExecutionStrategy, evaluationContext, terminalResultHandoff);
 	}
 
 	/** A structural producer reuses the common renderer and reducers under its accepted cancellation owner. */
@@ -1138,7 +1152,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			int[] groups, AggregateSpec[] specs, NativeCancellationToken cancellation, TupleExpr target) {
 		return new NativeGroupIteration(source, SlotPlan.singleton(), layout, groups, specs, true,
 				EmptyBindingSet.getInstance(), null, null, false, false, null, null, 0L, null, null, null,
-				target, new NativeCancellationToken(cancellation), null, null);
+				target, new NativeCancellationToken(cancellation), null, null, false);
 	}
 
 	private NativeGroupIteration(NativeLmdbQuerySource source, SlotPlan arg, NativeSlotLayout layout,
@@ -1149,7 +1163,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			LmdbNativeExistsIntersection existsIntersection, LmdbAdjacencyAggregatePlan adjacencyAggregate,
 			ValueExpr havingCondition, TupleExpr explainTarget,
 			NativeCancellationToken cancellation, String forcedExecutionStrategy,
-			QueryEvaluationContext evaluationContext) {
+			QueryEvaluationContext evaluationContext, boolean terminalResultHandoff) {
+		this.terminalResultHandoff = terminalResultHandoff;
 		this.source = source;
 		this.arg = arg;
 		this.layout = layout;
@@ -1673,7 +1688,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				prefixPattern, prefixRunPlan, prefixCountRunRows, prefixDistinctRuns, prefixRunFilter,
 				prefixRootKindFilter, prefixMinRunCount, existsIntersection, adjacencyAggregate, havingCondition,
 				explainTarget,
-				cancellation, forcedExecutionStrategy, evaluationContext);
+				cancellation, forcedExecutionStrategy, evaluationContext, terminalResultHandoff);
 		iteration.typeMatrix = typeMatrix;
 		iteration.filterAttempt = filterAttempt;
 		iteration.consumerRequest = consumerRequest;
@@ -1691,14 +1706,13 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				prefixMinRunCount,
 				existsIntersection, adjacencyAggregate, havingCondition, explainTarget, cancellation,
 				forcedExecutionStrategy,
-				evaluationContext);
+				evaluationContext, terminalResultHandoff);
 		iteration.typeMatrix = typeMatrix;
 		iteration.filterAttempt = filters;
 		iteration.consumerRequest = consumerRequest;
 		iteration.consumerInput = consumerInput == null ? null : consumerInput.borrow(filters);
 		iteration.alternatives = alternatives;
 		iteration.resultOwner = resultOwner == null ? this : resultOwner;
-		iteration.terminalResultHandoff = terminalResultHandoff;
 		iteration.rankedOutput = rankedOutput;
 		return iteration;
 	}
@@ -2090,7 +2104,9 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		// the
 		// opener will bind; wildcardIr and the other source-shape hints are suitable for pricing only.
 		boolean allowFixedContexts = singleAuthority || forcedExecutionStrategy != null || !eliminatesDistinctHashing;
-		SlotPlan directKernelInput = compiledIr || interpretedIr
+		// The selected interior alternative must be the stream that opens, so it is not replaced by the exclusive
+		// direct input of its boundaries.
+		SlotPlan directKernelInput = (compiledIr || interpretedIr) && consumerInput == null
 				? NativeLogicalResultTransferPlan.bindExclusiveAggregateInput(arg, row)
 				: null;
 		if (directKernelInput != null && SlotPlan.requiresPhysicalCells(directKernelInput)) {
@@ -2211,8 +2227,11 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				&& groupChoice.payload() instanceof LmdbStructuralGroupProgram program
 				&& Double.isFinite(program.typeMatrixEdges());
 		if ((!typeMatrixOwned || retainedMatrix) && (!opaque || forcedExecutionStrategy != null)) {
-			SlotPlan planned = directKernelInput == null ? NativeAggregatePhysicalPlan.bindLexicalInputs(arg, row)
-					: directKernelInput;
+			// A selected interior alternative is itself the stream the consumer opens and observes; rebinding its
+			// boundaries to their lexical physical plans would open a different graph that the selection never sees.
+			SlotPlan planned = consumerInput != null ? null
+					: directKernelInput == null ? NativeAggregatePhysicalPlan.bindLexicalInputs(arg, row)
+							: directKernelInput;
 			SlotPlan quotedInput = planned != null && planned != arg
 					&& NativeAggregateCostQuotes.describe(planned, row, row.boundMask()) != null ? planned : arg;
 			boolean reserveStartup = !LmdbNativeForceableStrategies.forces(forcedExecutionStrategy,

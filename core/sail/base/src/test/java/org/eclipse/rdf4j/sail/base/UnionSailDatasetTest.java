@@ -303,6 +303,8 @@ class UnionSailDatasetTest {
 		when(dataset.getComparator()).thenReturn(comparator);
 		when(dataset.getStatements((StatementPattern) null, null, null, null)).thenAnswer(ignored -> rows);
 		when(dataset.getStatements(StatementOrder.S, null, null, null)).thenAnswer(ignored -> rows);
+		// The union reads its branches through the pattern-aware ordered entry point.
+		when(dataset.getOrderedStatements(null, StatementOrder.S, null, null, null)).thenAnswer(ignored -> rows);
 		return dataset;
 	}
 

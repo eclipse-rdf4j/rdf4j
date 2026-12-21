@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.Query;
+import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -53,6 +54,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryModelNormalizerOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.RegexAsStringFunctionOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.SameTermFilterOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer.EvaluationContract;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeJoinOrdering;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.StandardQueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.UnionScopeChangeOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
@@ -61,11 +65,14 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanDecisionSummary;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailDatasetReadComposition;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
 
 @Experimental
 @InternalUseOnly
@@ -192,6 +199,43 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 	}
 
 	TupleExpr optimize(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings) {
+		TupleExpr planned = optimizePlanned(tupleExpr, dataset, bindings);
+		if (planned != null) {
+			// The packed planner keeps the algebra as it is. This pass retains the tree too (restrictions only) and
+			// publishes which sub-select, GRAPH and UNION operands can take a pushed join key, so that the evaluator
+			// may choose its restriction join; the planner's own hash hint does not block it. The published access
+			// is bound by identity to this tree, root and strategy, so it is recomputed on every emission, also for
+			// a tree served from the plan cache.
+			new ScopeChangeOptimizer(strategy, tripleSource, EvaluationContract.RESTRICTIONS_ONLY).optimize(planned,
+					dataset, bindings);
+			if (scopeEdgeStampEnabled() && strategy instanceof LmdbNativeEvaluationStrategy) {
+				stampScopeEdges(planned, bindings);
+			}
+		}
+		return planned;
+	}
+
+	/** Kill switch (default on): false leaves native strategies without planned restriction edges, as before. */
+	private static boolean scopeEdgeStampEnabled() {
+		return !"false".equalsIgnoreCase(System.getProperty("rdf4j.optimizer.lmdb.scopeEdgeStamp"));
+	}
+
+	/**
+	 * The packed planner builds no restriction edges, so the native claim would swallow a join whose right operand
+	 * takes a pushed key. Stamp the edge where the engine's work formulas prefer probes; the tree is not rewritten.
+	 */
+	private void stampScopeEdges(TupleExpr planned, BindingSet bindings) {
+		var analysis = QueryAlgebraBindingAnalysis.withBindingValues(planned, bindings);
+		planned.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Join join) {
+				ScopeJoinOrdering.stampPlannedEdge(join, analysis, evaluationStatistics);
+				super.meet(join);
+			}
+		});
+	}
+
+	private TupleExpr optimizePlanned(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings) {
 		if (evaluationStatistics instanceof LmdbEvaluationStatistics lmdbStatistics) {
 			lmdbStatistics.bindOptimizerDataset(tripleSource, dataset);
 		}
@@ -202,14 +246,17 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 				LmdbEstimatorRuntime.PlanningReadScope population = runtime == null ? NO_PLANNING_READ_SCOPE
 						: runtime.beginFrontierReadScope(tripleSource, dataset)) {
 			if (tupleExpr == null || planCache == null) {
-				return optimizeUncached(tupleExpr, dataset, bindings);
+				return annotateUncached(optimizeUncached(tupleExpr, dataset, bindings),
+						planCache == null ? "NO_PLAN_CACHE: " + noPlanCacheReason : "NOT_APPLICABLE");
 			}
 			// Observed once, where this request pinned its planning reads: the cache gate, the cache key and the
 			// detached refresh work all use this value and never re-read the planes.
 			int readPlanes = population.observedReadPlanes();
 			LmdbPipelinePlanCache.Context context = context(tupleExpr, dataset, bindings, readPlanes);
 			if (context == null) {
-				return optimizeUncached(tupleExpr, dataset, bindings);
+				planCache.countAdmission(LmdbPlanDecisionCache.AdmissionDecline.NO_CONTEXT);
+				return annotateUncached(optimizeUncached(tupleExpr, dataset, bindings),
+						"NO_CONTEXT: " + noContextReason);
 			}
 			// The request replays a cached variant's read log inside its own planning read scope; the audit re-plans
 			// an untouched copy of the request's source. With the switch off, neither is allocated (F8).
@@ -220,7 +267,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 											readPlanes));
 			LmdbPipelinePlanCache.Result result = planCache.getOrComputePlan(tupleExpr, context, this::revision,
 					() -> computePlan(tupleExpr, dataset, bindings, context, readPlanes), liveDataRevisionHorizon,
-					validator);
+					validator, runtime);
 			if (!result.cacheHit()) {
 				return result.plan();
 			}
@@ -274,21 +321,31 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		}
 	}
 
+	/**
+	 * Why this pipeline has no plan cache (its source is not a qualified execution snapshot), for the plan's metric.
+	 */
+	private String noPlanCacheReason = "none";
+
 	private OptionalLong qualifiedExecutionSnapshotEpoch() {
 		if (!(tripleSource instanceof SailDatasetTripleTermSource source)) {
+			noPlanCacheReason = "source-is-not-a-sail-dataset-source";
 			return OptionalLong.empty();
 		}
 		OptionalLong epoch = source.getSnapshotEpoch();
 		if (runtime == null || epoch.isEmpty()) {
+			noPlanCacheReason = runtime == null ? "no-runtime" : "source-has-no-snapshot-epoch";
 			return OptionalLong.empty();
 		}
 		Optional<LmdbPinnedReadTxnSource> candidate = source.unwrapDataset(LmdbPinnedReadTxnSource.class);
 		if (candidate.isEmpty() || !completeSourceUsesPair(source, candidate.orElseThrow())) {
+			noPlanCacheReason = candidate.isEmpty() ? "no-pinned-read-transaction" : "source-is-not-the-planning-pair";
 			return OptionalLong.empty();
 		}
-		return candidate.orElseThrow().pinnedReadTxn().orElseThrow().nativeTransactionId() == epoch.getAsLong()
-				? epoch
-				: OptionalLong.empty();
+		if (candidate.orElseThrow().pinnedReadTxn().orElseThrow().nativeTransactionId() != epoch.getAsLong()) {
+			noPlanCacheReason = "snapshot-epoch-differs-from-the-pinned-transaction";
+			return OptionalLong.empty();
+		}
+		return epoch;
 	}
 
 	private boolean completeSourceUsesPair(SailDatasetTripleTermSource source, LmdbPinnedReadTxnSource candidate) {
@@ -354,6 +411,14 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 	}
 
 	private LmdbPipelinePlanCache.PlanComputation computePlan(TupleExpr tupleExpr, Dataset dataset,
+			BindingSet bindings, LmdbPipelinePlanCache.Context context, int readPlanes) {
+		// The request-bound rewrites and the packed search of one planning ask the statistics the same questions.
+		try (LmdbPlanningMemo ignored = LmdbPlanningMemo.open(runtime)) {
+			return computePlanInMemo(tupleExpr, dataset, bindings, context, readPlanes);
+		}
+	}
+
+	private LmdbPipelinePlanCache.PlanComputation computePlanInMemo(TupleExpr tupleExpr, Dataset dataset,
 			BindingSet bindings, LmdbPipelinePlanCache.Context context, int readPlanes) {
 		// Packed refresh starts at the prepared tree. It can reproduce downstream prices, but cannot redo the
 		// preceding rewrites. Keep their learned reads as a separate, exact precondition for detached reuse.
@@ -468,6 +533,14 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 	 * optimizer, including those that run before the packed planner opens its cost session, keeps that planning out of
 	 * the packed plan cache. (A cached planning runs in the pipeline cache's own scope; a cache hit plans nothing.)
 	 */
+	/** Names, on the plan, why the pipeline plan cache was not consulted for it. */
+	private static TupleExpr annotateUncached(TupleExpr plan, String reason) {
+		if (plan != null) {
+			plan.setStringMetricPlanned("optimizer.planCacheAdmission", reason);
+		}
+		return plan;
+	}
+
 	private TupleExpr optimizeUncached(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings) {
 		if (tupleExpr == null) {
 			return null;
@@ -546,9 +619,12 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 				preserveSerializableObservationOrder, strategy, tripleSource, executionSnapshotEpoch);
 	}
 
+	private String noContextReason = "none";
+
 	private LmdbPipelinePlanCache.Context context(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings,
 			int readPlanes) {
 		// Unknown physical compositions have no plane-qualified reusable query plan or detached refresh owner.
+		noContextReason = "read-planes-unknown";
 		if (readPlanes == 0) {
 			return null;
 		}
@@ -559,15 +635,18 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		LmdbPipelinePlanCache.BindingIdentity bindingIdentity = LmdbPipelinePlanCache.BindingIdentity.of(bindings);
 		LmdbPipelinePlanCache.DatasetIdentity datasetIdentity = LmdbPipelinePlanCache.DatasetIdentity.of(dataset);
 		if (bindingIdentity == null || datasetIdentity == null) {
+			noContextReason = bindingIdentity == null ? "bindings-not-identifiable" : "dataset-not-identifiable";
 			return null;
 		}
 		TupleExpr detachedSource = LmdbCacheValueCopies.copy(tupleExpr, false);
 		if (detachedSource == null) {
+			noContextReason = "source-not-copyable";
 			return null;
 		}
 		PackedPlanCache.StructuralKey sourceIdentity = PackedPlanCache.structuralKey(detachedSource,
 				LmdbCacheValueCopies.CODEC);
 		if (sourceIdentity == null) {
+			noContextReason = "source-has-no-structural-key";
 			return null;
 		}
 		LmdbPipelinePlanCache.Context context = new LmdbPipelinePlanCache.Context(
@@ -577,6 +656,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 				planningConfiguration(readPlanes), preserveSerializableObservationOrder, strategy.isTrackResultSize(),
 				strategy.isTrackTime(), strategy.getQueryEvaluationMode().name(), tupleExpr.isRuntimeTelemetryEnabled(),
 				filterReadIdentity(tupleExpr, dataset, bindings)).withSource(sourceIdentity);
+		noContextReason = "context-not-retainable";
 		return context.retainable() ? context : null;
 	}
 

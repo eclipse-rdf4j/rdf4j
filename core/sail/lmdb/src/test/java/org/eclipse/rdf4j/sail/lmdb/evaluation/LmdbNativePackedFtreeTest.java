@@ -1151,7 +1151,7 @@ class LmdbNativePackedFtreeTest {
 		try (LmdbNativeStrategyProposal<NativeUnorderedInput> proposal = LmdbNativePackedFtree.proposeRows(
 				pattern, row, new int[] { 0, 1, 2 }, false, null)) {
 			assertNotNull(proposal, "a genuine singleton packed leaf must reach row dispatch");
-			assertEquals(LmdbNativeAttemptMetrics.PATH_PACKED_FTREE, proposal.tag);
+			assertEquals(LmdbNativePackedFtree.ROWS_SERIAL, proposal.tag);
 			try (NativeUnorderedInput input = proposal.open()) {
 				assertNotNull(input);
 				while (row.advance(input.cursor)) {
@@ -2268,8 +2268,17 @@ class LmdbNativePackedFtreeTest {
 			TupleExpr target) throws Exception {
 		try (NativeGroupIteration owner = new NativeGroupIteration(row.source, plan, row.layout, new int[0], aggregates,
 				false, row.base, null, null, false, target)) {
-			return LmdbNativePackedAlgebraAggregate.evaluate(plan, row, new int[0], aggregates, owner, target);
+			return copiedWhileOwned(LmdbNativePackedAlgebraAggregate.evaluate(plan, row, new int[0], aggregates, owner,
+					target));
 		}
+	}
+
+	/**
+	 * A completed aggregate may be a replay list owned by the group iteration (97b8e01125); it is readable only until
+	 * that owner closes, so the rows are copied before the helper's try-with-resources releases it.
+	 */
+	private static List<BindingSet> copiedWhileOwned(List<BindingSet> results) {
+		return results == null ? null : new ArrayList<>(results);
 	}
 
 	/** A real opaque two-column producer for the all-endpoints-may-bound refusal. */
@@ -2322,7 +2331,8 @@ class LmdbNativePackedFtreeTest {
 			throws Exception {
 		try (NativeGroupIteration owner = new NativeGroupIteration(row.source, plan, row.layout, new int[0], aggregates,
 				false, row.base, null, null, false, null)) {
-			return LmdbNativePackedAlgebraAggregate.evaluate(plan, row, new int[0], aggregates, owner, null);
+			return copiedWhileOwned(LmdbNativePackedAlgebraAggregate.evaluate(plan, row, new int[0], aggregates, owner,
+					null));
 		}
 	}
 

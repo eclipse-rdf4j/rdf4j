@@ -47,12 +47,14 @@ import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceJoinIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.InvocationOwner;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
@@ -211,7 +213,7 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 							runtimeTelemetryTrackingActive));
 			boolean graphProbe = candidate.graph();
 			eval = bindings -> {
-				if (!independent && bindings != EmptyBindingSet.getInstance()) {
+				if (!independent && !isEntryWithoutInput(bindings)) {
 					// The dependent right operand receives the row emitted by the left. A projection may have
 					// removed a caller-only binding from that row. Opening the receiver or reversed driver on
 					// the entry frame would restore the removed binding. Internal null slots count here too.
@@ -586,6 +588,17 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
 		return eval.apply(bindings);
+	}
+
+	/**
+	 * Whether the join is entered without any caller input. A Sail hands the query an empty copy of its bindings, not
+	 * the shared empty instance; it carries neither names, request origin nor a graph frame, so a reversed probe may
+	 * open the receiver on it exactly as on the shared instance.
+	 */
+	private static boolean isEntryWithoutInput(BindingSet bindings) {
+		return bindings == EmptyBindingSet.getInstance() || bindings.isEmpty()
+				&& !BindingSetOrigin.isTrackedInput(bindings)
+				&& GraphFrameBindings.from(bindings) == GraphFrameBindings.EMPTY;
 	}
 
 	/**

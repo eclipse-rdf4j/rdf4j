@@ -101,7 +101,8 @@ class LmdbPlanningReadReplayTest {
 		assertNotNull(recorded, "COVERAGE_PREREQUISITE: an estimate is recorded");
 		LmdbPlanningReadLog.Log log = record(() -> logicalRead(stats, key));
 
-		teach(stats, key, 1, 7L);
+		// A different fact: one more identical observation is no new information (the estimate would not move).
+		teach(stats, key, 1, 8L);
 		FrontierLearningModel.DimensionEstimate nudged = logicalRead(stats, key).estimate();
 		assertNotEquals(recorded, nudged, "COVERAGE_PREREQUISITE: one more observation moves the estimate");
 		LmdbPlanningReadLog.ReplayResult withinTolerance = log.replayAgainstOwners(TOLERANCE, () -> {
@@ -131,9 +132,14 @@ class LmdbPlanningReadReplayTest {
 		boolean servedWithinTolerance = false;
 		LmdbPlanningReadLog.ReplayResult last = null;
 		double rows = 7.0d;
+		long previousRows = 0L;
 		for (int step = 0; step < 400; step++) {
 			rows *= 1.05d;
-			teach(stats, key, 1, Math.round(rows));
+			// Strictly increasing observations: three identical ones in a row would make the cell a fact, a
+			// different regime in which the estimate does not drift by steps (FrontierLearningModel.ExactRepeatMode).
+			long observed = Math.max(Math.round(rows), previousRows + 1L);
+			previousRows = observed;
+			teach(stats, key, 1, observed);
 			FrontierLearningModel.DimensionEstimate current = logicalRead(stats, key).estimate();
 			assertNotNull(current, "COVERAGE_PREREQUISITE: the estimate stays present");
 			assertTrue(logDistance(previous, current) <= TOLERANCE,
@@ -253,7 +259,8 @@ class LmdbPlanningReadReplayTest {
 				new RuntimeFeedbackAccumulator.Destination() {
 					@Override
 					public void publish(InvocationAggregateView observation) {
-						admitted[0] = model.observeResolved(cells, contract, observation, 5L);
+						// 4099: a revision in the next half-life, which ages the held legacy posterior
+						admitted[0] = model.observeResolved(cells, contract, observation, 4099L);
 					}
 
 					@Override
@@ -557,18 +564,134 @@ class LmdbPlanningReadReplayTest {
 
 		assertAll(
 				() -> assertChanged(used.replayAgainstOwners(TOLERANCE, () -> {
-				}), LmdbPlanningReadLog.LEGACY_GUARD, 0),
+				}), LmdbPlanningReadLog.LEGACY_OPERATOR, 0),
 				() -> assertEquals(LmdbPlanningReadLog.Verdict.IDENTICAL, unused.replayAgainstOwners(0.0d, () -> {
 				}).verdict()));
 	}
 
 	@Test
-	void aSemiAntiSurfaceReadIsGuardedByTheLegacyVersion(@TempDir Path directory) throws Exception {
+	void aLegacyOperatorReadIsReplayedByTheValuePlanningTookNotByTheLegacyVersion(@TempDir Path directory)
+			throws Exception {
+		LmdbOperatorFeedbackStats stats = feedback(directory);
+		Join observed = join();
+		complete(observed, 100L, 10.0d, 20.0d);
+		observed.setJoinLeftBindingsConsumedActual(50L);
+		observed.setJoinRightBindingsConsumedActual(100L);
+		stats.recordOperatorOutcome(observed);
+		LmdbPlanningReadLog.Log used = record(() -> assertNotNull(stats.estimate(join(), 200.0d, 100.0d, 10.0d,
+				20.0d), "COVERAGE_PREREQUISITE: the legacy operator reader has evidence"));
+		assertEquals(1, used.count(LmdbPlanningReadLog.LEGACY_OPERATOR));
+		assertEquals(0, used.count(LmdbPlanningReadLog.LEGACY_GUARD), "the read is a value, not a version guard");
+
+		// an observation of another operator moves the legacy version and not the answer this planning took
+		Join other = otherJoin();
+		complete(other, 100L, 10.0d, 20.0d);
+		other.setJoinLeftBindingsConsumedActual(50L);
+		other.setJoinRightBindingsConsumedActual(100L);
+		stats.recordOperatorOutcome(other);
+		LmdbPlanningReadLog.ReplayResult afterOther = used.replayAgainstOwners(0.0d, () -> {
+		});
+
+		// an observation of the same operator changes the answer: at tolerance 0 it is changed
+		Join again = join();
+		complete(again, 300L, 10.0d, 20.0d);
+		again.setJoinLeftBindingsConsumedActual(50L);
+		again.setJoinRightBindingsConsumedActual(300L);
+		stats.recordOperatorOutcome(again);
+		LmdbPlanningReadLog.ReplayResult afterOwn = used.replayAgainstOwners(0.0d, () -> {
+		});
+		LmdbPlanningReadLog.ReplayResult withinHugeTolerance = used.replayAgainstOwners(1.0e6d, () -> {
+		});
+
+		assertAll(
+				() -> assertEquals(LmdbPlanningReadLog.Verdict.IDENTICAL, afterOther.verdict(), afterOther.toString()),
+				() -> assertChanged(afterOwn, LmdbPlanningReadLog.LEGACY_OPERATOR, 0),
+				() -> assertEquals(LmdbPlanningReadLog.Verdict.WITHIN_TOLERANCE, withinHugeTolerance.verdict(),
+						withinHugeTolerance.toString()));
+	}
+
+	@Test
+	void aLegacyOperatorReadIsChangedOnceAdaptiveEvidenceIsNoLongerAllowed(@TempDir Path directory)
+			throws Exception {
+		Path estimatorPath = directory.resolve("read-replay-adaptive.rjes");
+		Files.createDirectories(estimatorPath);
+		Files.writeString(estimatorPath.resolve("metadata.bin"), "metadata");
+		java.util.concurrent.atomic.AtomicBoolean allowed = new java.util.concurrent.atomic.AtomicBoolean(true);
+		LmdbOperatorFeedbackStats stats = new LmdbOperatorFeedbackStats(estimatorPath, () -> IDENTITY, allowed::get,
+				() -> 0L);
+		Join observed = join();
+		complete(observed, 100L, 10.0d, 20.0d);
+		observed.setJoinLeftBindingsConsumedActual(50L);
+		observed.setJoinRightBindingsConsumedActual(100L);
+		stats.recordOperatorOutcome(observed);
+		LmdbPlanningReadLog.Log used = record(() -> assertNotNull(stats.estimate(join(), 200.0d, 100.0d, 10.0d,
+				20.0d), "COVERAGE_PREREQUISITE: the legacy operator reader has evidence"));
+		assertEquals(LmdbPlanningReadLog.Verdict.IDENTICAL, used.replayAgainstOwners(0.0d, () -> {
+		}).verdict());
+
+		allowed.set(false);
+
+		assertChanged(used.replayAgainstOwners(0.0d, () -> {
+		}), LmdbPlanningReadLog.LEGACY_OPERATOR, 0);
+	}
+
+	@Test
+	void aSemiAntiSurfaceReadThatFoundNothingIsNotGuardedByTheLegacyVersion(@TempDir Path directory)
+			throws Exception {
 		LmdbOperatorFeedbackStats stats = feedback(directory);
 		Filter filter = filter("semi-anti");
-		LmdbPlanningReadLog.Log log = record(() -> stats.frontierSemiAntiEstimate(filter, "EXISTS", "hash"));
+		LmdbPlanningReadLog.Log log = record(() -> assertNull(stats.frontierSemiAntiEstimate(filter, "EXISTS",
+				"hash")));
+		Join unrelated = join();
+		complete(unrelated, 100L, 10.0d, 20.0d);
+		unrelated.setJoinLeftBindingsConsumedActual(50L);
+		unrelated.setJoinRightBindingsConsumedActual(100L);
+		stats.recordOperatorOutcome(unrelated);
 
-		assertEquals(1, log.count(LmdbPlanningReadLog.LEGACY_GUARD));
+		assertAll(
+				() -> assertEquals(0, log.count(LmdbPlanningReadLog.LEGACY_GUARD),
+						"an absent surface is a fact about its own keys, not about the legacy clock"),
+				() -> assertEquals(LmdbPlanningReadLog.Verdict.IDENTICAL,
+						log.replayAgainstOwners(0.0d, () -> {
+						}).verdict(), "an observation of another operator leaves the absent surface absent"));
+	}
+
+	@Test
+	void aLegacyOperatorReadThatFoundNothingIgnoresObservationsOfOtherOperators(@TempDir Path directory)
+			throws Exception {
+		LmdbOperatorFeedbackStats stats = feedback(directory);
+		Join observed = join();
+		complete(observed, 100L, 10.0d, 20.0d);
+		observed.setJoinLeftBindingsConsumedActual(50L);
+		observed.setJoinRightBindingsConsumedActual(100L);
+		stats.recordOperatorOutcome(observed);
+		LmdbPlanningReadLog.Log absent = record(() -> assertNull(
+				stats.estimate(otherJoin(), 200.0d, 100.0d, 10.0d, 20.0d),
+				"COVERAGE_PREREQUISITE: nothing is learned for the other operator"));
+
+		Join again = join();
+		complete(again, 300L, 10.0d, 20.0d);
+		again.setJoinLeftBindingsConsumedActual(50L);
+		again.setJoinRightBindingsConsumedActual(300L);
+		stats.recordOperatorOutcome(again);
+		LmdbPlanningReadLog.ReplayResult afterUnrelated = absent.replayAgainstOwners(0.0d, () -> {
+		});
+
+		Join other = otherJoin();
+		complete(other, 100L, 10.0d, 20.0d);
+		other.setJoinLeftBindingsConsumedActual(50L);
+		other.setJoinRightBindingsConsumedActual(100L);
+		stats.recordOperatorOutcome(other);
+		LmdbPlanningReadLog.ReplayResult afterOwn = absent.replayAgainstOwners(0.0d, () -> {
+		});
+
+		assertAll(
+				() -> assertEquals(LmdbPlanningReadLog.Verdict.IDENTICAL, afterUnrelated.verdict(),
+						"an observation of another operator leaves this operator without evidence: "
+								+ afterUnrelated),
+				() -> assertEquals(LmdbPlanningReadLog.Verdict.CHANGED, afterOwn.verdict(), afterOwn.toString()),
+				() -> assertEquals("legacy-absent", LmdbPlanningReadLog.kindName(afterOwn.kind()),
+						"evidence for the operator itself is the change: " + afterOwn));
 	}
 
 	@Test
@@ -583,8 +706,10 @@ class LmdbPlanningReadReplayTest {
 		long afterLegacy = model.legacyPosteriorMutations();
 		FrontierLearningModel.DimensionEstimate before = model.estimate(legacy, FrontierCostDimension.OUTPUT_ROWS,
 				10.0d);
+		// The legacy posterior ages by completed half-lives (4096 revisions) of the revision counter: a tick inside a
+		// half-life moves nothing, so the observation that must decay it lands in the next half-life.
 		model.observeLogical(logical("typed-only"), APPLICABILITY, FrontierCostDimension.OUTPUT_ROWS, ROWS_ONLY,
-				7.0d, 3L);
+				7.0d, 4097L);
 		FrontierLearningModel.DimensionEstimate after = model.estimate(legacy, FrontierCostDimension.OUTPUT_ROWS,
 				10.0d);
 
@@ -683,10 +808,16 @@ class LmdbPlanningReadReplayTest {
 		return stats.planLifecycleDecision(key, physical, APPLICABILITY, envelope);
 	}
 
-	/** Publishes {@code count} completed executions of the logical key, each observing {@code rows} rows. */
+	/**
+	 * Publishes {@code count} completed executions of the key that observe about {@code rows} rows. n identical
+	 * complete observations of one key are one fact (FrontierLearningModel.ExactRepeatMode) and calibrate nothing, so a
+	 * cell that is to hold many observations is taught alternating neighbouring values: observations that differ, which
+	 * is what a posterior test needs. A single observation is exactly {@code rows}.
+	 */
 	private static void teach(LmdbOperatorFeedbackStats stats, LogicalLearningKey key, int count, long rows) {
 		for (int index = 0; index < count; index++) {
-			publish(stats, contract(key, APPLICABILITY, ROWS_ONLY, LOGICAL), rows, rows);
+			long observed = count > 1 && index % 2 == 1 ? rows + 1L : rows;
+			publish(stats, contract(key, APPLICABILITY, ROWS_ONLY, LOGICAL), observed, observed);
 		}
 	}
 
@@ -745,6 +876,12 @@ class LmdbPlanningReadReplayTest {
 
 	private static Join join() {
 		Join root = new Join(pattern("s", P1, "x"), pattern("x", P2, "o"));
+		PlanningGraphDomains.capture(root, PlanningGraphDomain.defaultGraph());
+		return root;
+	}
+
+	private static Join otherJoin() {
+		Join root = new Join(pattern("s", P2, "x"), pattern("x", P1, "o"));
 		PlanningGraphDomains.capture(root, PlanningGraphDomain.defaultGraph());
 		return root;
 	}

@@ -77,6 +77,11 @@ public final class FrontierStatisticsLease implements AutoCloseable {
 		return generation.shards();
 	}
 
+	FrontierStatisticsGeneration generationForTest() {
+		requireReady();
+		return generation;
+	}
+
 	synchronized FrontierLeafEstimate estimateLeaf(FrontierLeafProbe probe) throws java.io.IOException {
 		requireReady();
 		scratch.beginEstimate();

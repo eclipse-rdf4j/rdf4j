@@ -109,6 +109,11 @@ service: a service value as the key of a pattern	sealed
 service: distinct rows	sealed	
 service: a variable endpoint	sealed	
 service: a zero-or-more path after the service	sealed	
+service: finite anchor of absent values before it	sealed	
+service: finite anchor of absent values before a silent service	sealed	
+service: finite anchor of absent values, no shared variable	sealed	
+service: finite anchor of present values before it	sealed	
+service: empty values before it	sealed	
 service: inside a minus	refused	NODE_CLASS:Service
 service: inside an exists	refused	NODE_CLASS:Service
 subselect: plain	sealed	
@@ -116,6 +121,7 @@ subselect: distinct	sealed
 subselect: ordered slice	sealed	
 subselect: with an optional inside	sealed	
 subselect: inside an optional	refused	PLAN_OPTIONAL
+subselect: inside an optional with a condition	refused	PLAN_RECIPE
 subselect: alias projection	sealed	
 subselect: a hidden inner variable shares an outer name	sealed	
 subselect: computed projection that can fail	sealed	
@@ -126,6 +132,9 @@ subselect: global aggregate	sealed
 subselect: global aggregate over nothing	sealed	
 subselect: expression over an aggregate	refused	EXTENSION_SHAPE
 subselect: aggregate with having	sealed	
+subselect: distinct over identical union arms	sealed	
+subselect: body in doubly braced group	sealed	
+subselect: distinct over identical union arms under an aggregate	native	
 minus	sealed	
 minus beside optional	sealed	
 minus with an inner filter	sealed	
@@ -134,9 +143,17 @@ minus in a group beside a pattern	sealed
 minus in a union arm	sealed	
 minus in an optional	by MINUS implementation	direct: sealed, assured-shared anti-join: refused PLAN_RECIPE
 minus sharing an optional variable	sealed	
+minus: sub-select on the right	sealed	
+minus: sub-select with a limit on the right	sealed	
+minus: aggregate sub-select on the right	sealed	
+minus: constant graph on the right	sealed	
+minus: closure on the right	refused	PLAN_NODE_CLASS:NativeSubqueryPlan
 distinct over optional with condition	refused	PLAN_RECIPE
 order: by a variable the projection drops	refused	NODE_CLASS:Order
 order: by an expression over a dropped variable	refused	NODE_CLASS:Order
+order below a select star over optional	sealed	
+order below a select star over optional, tied keys	sealed	
+distinct order below a select star over optional	sealed	
 ordered slice over optional	sealed	
 ordered offset over union	native	
 ordered slice over a bind target	sealed	
@@ -169,6 +186,53 @@ path: closure beside optional	sealed
 path: zero or more from a term the store does not hold	sealed	
 path: zero or more to a term the store does not hold	sealed	
 path: one or more from a term the store does not hold	sealed	
+graph: constant around a closure	sealed	
+graph: constant around a closure with variable endpoints	sealed	
+graph: constant around a zero-or-one	sealed	NOT_ROOT
+graph: constant around a closure beside optional	sealed	
+graph: constant around a closure with a filter	sealed	
+graph: constant around a closure, distinct above	sealed	
+graph: constant around a closure, a triple in two graphs	sealed	
+graph: constant around a closure, a graph that holds nothing	sealed	
+graph: constant around a closure and a pattern	sealed	
+graph: constant around a closure beside a default-graph pattern	native	
+graph: constant around a zero-or-more from a constant	sealed	
+graph: constant around a closure with an optional inside	sealed	
+graph: constant around a closure and a pattern, duplicate rows	sealed	
+graph: constant around a zero-or-one with a filter	sealed	
+graph: constant around a union with a closure arm	sealed	
+path: closure over a triple in three graphs	sealed	
+distinct: wildcard predicate in a constant graph	sealed	
+path: zero or one with a filter	sealed	
+path: zero or one with a filter on a term kind	sealed	
+distinct: wildcard predicate	native	
+distinct: wildcard predicate from a constant	native	
+path: alias projection over zero or one	sealed	
+path: alias projection over a closure	sealed	
+subselect: around a zero-or-one	sealed	
+subselect: around a closure	sealed	
+dataset: FROM with a zero-or-one	sealed	
+dataset: two FROM with a zero-or-one	sealed	
+dataset: FROM NAMED only with a zero-or-one	generic	
+dataset: FROM and FROM NAMED with a zero-or-one	sealed	
+dataset: FROM a graph that does not exist with a zero-or-one	sealed	
+dataset: FROM with an alias over a zero-or-one	sealed	
+dataset: FROM with a closure	refused	PLAN_PATH
+dataset: FROM NAMED with a closure in GRAPH	sealed	
+path: closures in the arms of a union	sealed	
+path: closure in one arm of a union	sealed	
+path: negated property set inside a closure, variable endpoints	sealed	
+subselect: around a closure with an optional inside	sealed	
+subselect: around a closure with a filter	sealed	
+subselect: around a closure, distinct above	sealed	
+subselect: around a closure, projected in another order	refused	PLAN_NOT_ROWS
+subselect: around a closure, a subset projected	refused	PLAN_NOT_ROWS
+subselect: around a closure in a constant graph	sealed	
+path: closures in the arms of a union, equal arms	sealed	
+path: closures in the arms of a union with a filter	refused	EXTENSION_SHAPE
+path: closures in the arms of a union, distinct above	sealed	
+path: closures in the arms of a union beside optional	sealed	
+path: negated property set inside a closure in a constant graph	sealed	
 key: object-only optional key	sealed	
 key: object-only key over a union	native	
 key: literal constant beside optional	sealed	
@@ -180,3 +244,14 @@ aggregate: ordered sum	native
 combination: union, optional, filter and bind	sealed	
 combination: optional over two patterns and a string filter	sealed	
 combination: exists, bind and optional	sealed	
+carrier: trailing region	sealed	
+carrier: boundary first with a trailing boundary	sealed	
+carrier: interior island	sealed	
+carrier: two interior islands	sealed	
+carrier: relocated filter	sealed	
+carrier: interior island with a filter	sealed	
+carrier: interior island beside optional	sealed	
+carrier: filter over the boundary and a trailing pattern	sealed	
+carrier: filter between two interior patterns	sealed	
+carrier: filter on the boundary after a trailing region	sealed	
+carrier: ordered slice over an interior island	sealed	

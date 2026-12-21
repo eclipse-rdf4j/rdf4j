@@ -218,10 +218,15 @@ public final class PackedInputFrameNormalizer {
 			Map<TupleExpr, ScalarEvaluationEffects.Effect> effects) {
 		Set<String> required = new HashSet<>(filter.getRequiredInputBindingNames());
 		required.removeAll(analysis.outputFacts(filter.getArg()).guaranteedOutputs());
+		TupleExprs.ConditionBindingDomain observations = TupleExprs.conditionBindingDomain(filter.getCondition());
+		if (observations.known()) {
+			// A promised input the condition no longer reads (an optimizer replaced the variable by its constant
+			// value and kept the promise) is not an input of this gate: the condition evaluates the same without it.
+			required.retainAll(observations.names());
+		}
 		if (required.isEmpty()) {
 			return new GatePlan(filter, null);
 		}
-		TupleExprs.ConditionBindingDomain observations = TupleExprs.conditionBindingDomain(filter.getCondition());
 		Set<String> originalFrame = TupleExprs.filterConditionBindingNames(filter.getCondition(),
 				filter.isVariableScopeChange(), filter.getArg(), analysis.declaredOutputBindingNames());
 		if (!observations.known() || !ScalarEvaluationEffects.reorderingIsSafe(filter.getCondition())
@@ -232,24 +237,38 @@ public final class PackedInputFrameNormalizer {
 		while (current.getParentNode() instanceof TupleExpr parent) {
 			if (parent instanceof Filter crossed && !TupleExprs.isVariableScopeChange(crossed)
 					&& ScalarEvaluationEffects.reorderingIsSafe(crossed.getCondition())) {
-				proveFrame(filter, parent, null, originalFrame, observations, analysis, effects);
+				proveFrame(filter, parent, null, originalFrame, observations, analysis, effects, false);
 				current = parent;
 				continue;
 			}
-			if (parent instanceof Join join && !TupleExprs.isVariableScopeChange(join)) {
+			if (parent instanceof Join join) {
 				TupleExpr crossed = join.getLeftArg() == current ? join.getRightArg() : join.getLeftArg();
-				proveFrame(filter, parent, crossed, originalFrame, observations, analysis, effects);
+				proveFrame(filter, parent, crossed, originalFrame, observations, analysis, effects, false);
 				if (join.getRightArg() == current && supplies(analysis, join.getLeftArg(), current, required)) {
+					// A scope-changing join is the root of a nested group: the filter was pushed into it from the
+					// group's own filter, so the join is a legal destination. It is never crossed (below).
 					return new GatePlan(filter, join);
+				}
+				if (TupleExprs.isVariableScopeChange(join)) {
+					// Moving the filter above a group root would let the enclosing group's bindings reach it.
+					throw unsupported(filter);
 				}
 				current = parent;
 				continue;
 			}
-			if (parent instanceof LeftJoin optional && optional.getRightArg() == current
-					&& !TupleExprs.isVariableScopeChange(optional)
-					&& supplies(analysis, optional.getLeftArg(), current, required)) {
-				proveFrame(filter, optional, optional.getLeftArg(), originalFrame, observations, analysis, effects);
-				return new GatePlan(filter, optional);
+			if (parent instanceof LeftJoin optional) {
+				if (optional.getRightArg() == current && supplies(analysis, optional.getLeftArg(), current, required)) {
+					proveFrame(filter, optional, optional.getLeftArg(), originalFrame, observations, analysis, effects,
+							true);
+					return new GatePlan(filter, optional);
+				}
+				if (optional.getLeftArg() == current && !TupleExprs.isVariableScopeChange(optional)) {
+					// A filter of the left operand also holds for every row the OPTIONAL derives from that row.
+					proveFrame(filter, optional, optional.getRightArg(), originalFrame, observations, analysis,
+							effects, false);
+					current = parent;
+					continue;
+				}
 			}
 			throw unsupported(filter);
 		}
@@ -286,7 +305,7 @@ public final class PackedInputFrameNormalizer {
 
 	private void proveFrame(Filter filter, TupleExpr joined, TupleExpr crossed, Set<String> originalFrame,
 			TupleExprs.ConditionBindingDomain observations, QueryAlgebraBindingAnalysis analysis,
-			Map<TupleExpr, ScalarEvaluationEffects.Effect> effects) {
+			Map<TupleExpr, ScalarEvaluationEffects.Effect> effects, boolean leftJoinCondition) {
 		Set<String> destination = TupleExprs.filterConditionBindingNames(filter.getCondition(),
 				filter.isVariableScopeChange(), joined, analysis.declaredOutputBindingNames());
 		Set<String> newlyVisible = new HashSet<>(destination);
@@ -294,7 +313,7 @@ public final class PackedInputFrameNormalizer {
 		QueryAlgebraBindingAnalysis.ReadOnlyContext input = analysis.contextAt(joined);
 		QueryAlgebraBindingAnalysis.ReadOnlyContext destinationFrame;
 		boolean placementSafe;
-		if (joined instanceof LeftJoin optional) {
+		if (leftJoinCondition && joined instanceof LeftJoin optional) {
 			ValueExpr residual = optional.hasCondition()
 					? new If(filter.getCondition().clone(), optional.getCondition().clone(),
 							new ValueConstant(BooleanLiteral.FALSE))

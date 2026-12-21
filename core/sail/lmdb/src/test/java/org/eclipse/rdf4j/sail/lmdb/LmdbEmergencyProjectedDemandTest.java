@@ -482,6 +482,10 @@ class LmdbEmergencyProjectedDemandTest {
 		InspectableLmdbStore store = new InspectableLmdbStore(dataDir.toFile(), smallMapConfig());
 		try {
 			store.init();
+			// The start-up worker commits its own value-store pages (LmdbStore-PostReady); a baseline taken before it
+			// has
+			// finished would count them as part of the grouped write.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			LmdbSailStore backing = store.getBackingStore();
 			backing.enableMultiThreading = false;
 			ValueStore valueStore = store.capturedValueStore();

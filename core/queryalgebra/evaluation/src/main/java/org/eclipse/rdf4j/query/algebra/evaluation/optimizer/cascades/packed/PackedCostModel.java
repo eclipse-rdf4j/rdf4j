@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /** Allocation-free ID-based cost extension point for a packed planning call. */
 @Experimental
@@ -77,6 +78,13 @@ public interface PackedCostModel {
 			PackedCostEstimate output) {
 		double rows = estimateRows(query, relationId);
 		output.setRows(rows, estimateLocalWork(query, relationId, rows));
+	}
+
+	/** Model-side counterpart of {@link PackedCostSession#estimateSet(int, PackedCostContext, PackedCostEstimate)}. */
+	@InternalUseOnly
+	default boolean estimateSet(PackedQueryView query, int relationId, PackedCostContext context,
+			PackedCostEstimate output) {
+		return false;
 	}
 
 	/**

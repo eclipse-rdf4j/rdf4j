@@ -182,29 +182,57 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 				.isEqualTo(generic);
 	}
 
-	private List<BindingSet> rowsWithNativePlan(String query, boolean nativeEnabled) {
+	/** The physical route a native query must report. */
+	private enum Route {
+		/** The filter runs inside the native row plan, forced to the batch strategy. */
+		NATIVE_BATCH_FILTER,
+		/**
+		 * The filter names a variable that no pattern binds. That is a decided refusal of the sealed projection proof
+		 * (CONDITION_NAME): the projection boundary stays, the ordinary evaluator filters the rows of the native batch.
+		 */
+		PROJECTION_BOUNDARY_CONDITION_NAME,
+		/**
+		 * An equality against a constant: after learned evidence the planner anchors it on the finite set of terms
+		 * equal to the constant (the batch strategy, which has no filter left to run, then declines the plan); before
+		 * that the filter runs inside the native batch. Both are native plans, so nothing is forced.
+		 */
+		EQUALITY_AGAINST_CONSTANT
+	}
+
+	private List<BindingSet> rowsWithNativePlan(String query, boolean nativeEnabled, Route route) {
 		String previous = System.getProperty(NATIVE_FLAG);
 		System.setProperty(NATIVE_FLAG, Boolean.toString(nativeEnabled));
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			SailTupleQuery prepared = (SailTupleQuery) conn.prepareTupleQuery(query);
-			if (nativeEnabled) {
+			if (nativeEnabled && route != Route.EQUALITY_AGAINST_CONSTANT) {
 				// This fixture exercises native batch semantics; adaptive winner can depend on learned strategy costs.
 				prepared.setForcedLmdbExecutionStrategy("batch");
 			}
 			List<BindingSet> result = QueryResults.asList(prepared.evaluate());
 			String telemetry = prepared.explain(Explanation.Level.Telemetry).toString();
 			if (nativeEnabled) {
-				assertThat(telemetry)
-						.contains("plannedExecutionEngine=lmdb-native", "nativePhysicalPlan=NativeRows")
-						.contains("nativeExecutionPath=batch")
+				assertThat(telemetry).contains("plannedExecutionEngine=lmdb-native")
 						.containsPattern("nativeInvocationsActual=[1-9][0-9]*");
-				// A sealed projection wraps the native row plan: SealedProjection(NativeRows(...)).
-				if (query.contains("FILTER(")) {
-					assertThat(telemetry)
-							.containsPattern("nativePhysicalPlan=(SealedProjection\\()?NativeRows\\(arg=Filter");
-				} else {
-					assertThat(telemetry)
-							.containsPattern("nativePhysicalPlan=(SealedProjection\\()?NativeRows\\(arg=Extension");
+				switch (route) {
+				case NATIVE_BATCH_FILTER:
+					assertThat(telemetry).contains("nativePhysicalPlan=NativeRows")
+							.contains("nativeExecutionPath=batch");
+					// A sealed projection wraps the native row plan: SealedProjection(NativeRows(...)).
+					assertThat(telemetry).containsPattern(
+							query.contains("FILTER(")
+									? "nativePhysicalPlan=(SealedProjection\\()?NativeRows\\(arg=Filter"
+									: "nativePhysicalPlan=(SealedProjection\\()?NativeRows\\(arg=Extension");
+					break;
+				case PROJECTION_BOUNDARY_CONDITION_NAME:
+					assertThat(telemetry).contains("nativeSealedProjectionRefusal=CONDITION_NAME")
+							.contains("nativePhysicalPlan=NativeProjection(")
+							.contains("nativeExecutionPath=nativeProjectionBoundary")
+							.contains("nativeExecutionPath=batch");
+					break;
+				case EQUALITY_AGAINST_CONSTANT:
+					assertThat(telemetry).containsPattern("nativePhysicalPlan=(SealedProjection\\()?NativeRows\\(arg="
+							+ "(Filter|MultiJoin\\(order=\\[Values\\()");
+					break;
 				}
 			} else {
 				assertThat(telemetry).doesNotContain("nativeInvocationsActual=");
@@ -219,24 +247,34 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		}
 	}
 
+	private void assertNativeParity(String query, List<BindingSet> expected, Route route) {
+		assertThat(rowsWithNativePlan(query, false, route)).as("generic result bag for:\n%s", query)
+				.containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(rowsWithNativePlan(query, true, route)).as("native result bag for:\n%s", query)
+				.containsExactlyInAnyOrderElementsOf(expected);
+	}
+
 	private void assertNativeParity(String query, List<BindingSet> expected) {
-		assertThat(rowsWithNativePlan(query, false)).as("generic result bag for:\n%s", query)
-				.containsExactlyInAnyOrderElementsOf(expected);
-		assertThat(rowsWithNativePlan(query, true)).as("native result bag for:\n%s", query)
-				.containsExactlyInAnyOrderElementsOf(expected);
+		assertNativeParity(query, expected, Route.NATIVE_BATCH_FILTER);
 	}
 
 	@Test
 	void nestedTripleComponentExpressionsMatchGenericWithNativeExecution() {
 		String triple = "TRIPLE(IRI(STR(?value)), ex:predicate, COALESCE(?missing, STR(?value)))";
-		for (String comparison : List.of("SUBJECT(" + triple + ") = ?value",
+		List<String> comparisons = List.of("SUBJECT(" + triple + ") = ?value",
 				"PREDICATE(" + triple + ") = ex:predicate", "OBJECT(" + triple + ") = STR(?value)",
 				"IF(false, SUBJECT(TRIPLE(\"invalid\", ?value, ?value)), ?value) = ?value",
 				"COALESCE(?value, SUBJECT(TRIPLE(\"invalid\", ?value, ?value))) = ?value",
-				"COALESCE(SUBJECT(TRIPLE(\"invalid\", ?value, ?value)), ?value) = ?value")) {
+				"COALESCE(SUBJECT(TRIPLE(\"invalid\", ?value, ?value)), ?value) = ?value");
+		// The filters that read the unbound ?missing, and the one whose first COALESCE argument is a failing triple
+		// component, are decided refusals of the sealed projection proof (CONDITION_NAME); the rest run in the native
+		// batch.
+		boolean[] refused = { true, true, true, false, false, true };
+		for (int index = 0; index < comparisons.size(); index++) {
 			String query = "PREFIX ex: <" + EX + "> SELECT ?s WHERE { ?s ex:ref ?value . FILTER("
-					+ comparison + ") }";
-			assertNativeParity(query, subjectRows("r1", "r2"));
+					+ comparisons.get(index) + ") }";
+			assertNativeParity(query, subjectRows("r1", "r2"),
+					refused[index] ? Route.PROJECTION_BOUNDARY_CONDITION_NAME : Route.NATIVE_BATCH_FILTER);
 		}
 	}
 
@@ -382,11 +420,14 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 
 	@Test
 	public void numericComparisonsUseTheDatatypePromotionLattice() {
-		// This variable/constant comparison exercises float promotion in a native filter batch.
+		// Equalities against a constant are anchored by the planner on the finite set of terms that are equal to it
+		// (Route.EQUALITY_AGAINST_CONSTANT), so the batch strategy has no filter to run there; their rows must still
+		// follow
+		// the promotion lattice. The other comparisons exercise float promotion in a native filter batch.
 		String floatEqualsInteger = numericValueQuery("floatRoundingValue", "?value = 16777217");
-		assertNativeParity(floatEqualsInteger, subjectRows("floatRounding"));
+		assertNativeParity(floatEqualsInteger, subjectRows("floatRounding"), Route.EQUALITY_AGAINST_CONSTANT);
 		assertNativeParity(numericValueQuery("floatRoundingValue", "16777217 = ?value"),
-				subjectRows("floatRounding"));
+				subjectRows("floatRounding"), Route.EQUALITY_AGAINST_CONSTANT);
 		assertNativeParity(numericValueQuery("floatRoundingValue", "?value != 16777217"), List.of());
 		assertNativeParity(numericValueQuery("floatRoundingValue", "?value < 16777217"), List.of());
 		assertNativeParity(numericValueQuery("floatRoundingValue", "16777217 > ?value"), List.of());
@@ -406,7 +447,7 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 				subjectRows("integerBoundary"));
 		// A double is the one promotion case where rounding to binary64 is required.
 		assertNativeParity(numericValueQuery("doubleBoundaryValue", "?value = 9007199254740993"),
-				subjectRows("doubleBoundary"));
+				subjectRows("doubleBoundary"), Route.EQUALITY_AGAINST_CONSTANT);
 
 		assertNativeParity(numericValueQuery("nanValue", "?value < 1"), List.of());
 		assertNativeParity(numericValueQuery("nanValue", "?value > 1"), List.of());
@@ -414,7 +455,8 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 				subjectRows("positiveInfinity"));
 		assertNativeParity(numericValueQuery("negativeInfinityValue", "?value < 1"),
 				subjectRows("negativeInfinity"));
-		assertNativeParity(numericValueQuery("negativeZeroValue", "?value = 0"), subjectRows("negativeZero"));
+		assertNativeParity(numericValueQuery("negativeZeroValue", "?value = 0"), subjectRows("negativeZero"),
+				Route.EQUALITY_AGAINST_CONSTANT);
 		assertNativeParity(numericValueQuery("negativeZeroValue", "?value < 0"), List.of());
 
 		// Both-variable comparisons remain controls for native/generic result parity without requiring this

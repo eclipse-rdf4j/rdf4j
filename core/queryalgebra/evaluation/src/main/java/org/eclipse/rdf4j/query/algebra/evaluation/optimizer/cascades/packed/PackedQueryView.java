@@ -988,6 +988,16 @@ public final class PackedQueryView {
 		return operator == PackedRelOp.DISTINCT || operator == PackedRelOp.REDUCED;
 	}
 
+	/**
+	 * The largest number of this relation's output rows that any consumer reads before it stops, or positive infinity
+	 * when nothing bounds it. Finite only below an OFFSET/LIMIT window (which includes ASK) that is reached through
+	 * operators passing rows through one for one. A cost model uses it to price work that stops early.
+	 */
+	@InternalUseOnly
+	public double rowDemand(int relationId) {
+		return query.rowDemand(relationId);
+	}
+
 	public boolean isSlice(int relationId) {
 		return query.relOperator(relationId) == PackedRelOp.SLICE;
 	}

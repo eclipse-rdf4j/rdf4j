@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -180,7 +181,16 @@ class LmdbNativeKernelRowsPrimaryContractTest {
 
 	@Test
 	void actualLiveProbeDeadlineKeepsItsControlIdentityWhenCleanupSucceeds() throws Exception {
-		assertThat(assertLiveProbeOutcome(null)).isSameAs(KernelCancelledException.INSTANCE);
+		// A tripped probe deadline reaches the caller as one of two control singletons. The cursor polls the ambient
+		// deadline first (checkCancellation, f0adec73f4) and then asks its workers; which singleton wins depends on
+		// whether a worker has already published its own KernelCancelledException by then (workers filter their stop
+		// only after close() has set the cursor's cancelled flag). Both are the same control signal for every catcher
+		// (NativeStructuralWorkers treats them alike); what the test pins is that it is exactly one of the two
+		// singletons, so no cleanup failure was attached to a control, and that nothing else is reported.
+		Throwable observed = assertLiveProbeOutcome(null);
+		assertThat(observed).isIn(KernelCancelledException.INSTANCE, LmdbNativeProbeDeadlineExceeded.INSTANCE);
+		assertThat(observed.getSuppressed()).isEmpty();
+		assertThat(LmdbNativeProbeDeadlineExceeded.INSTANCE.getSuppressed()).isEmpty();
 	}
 
 	@Test
@@ -222,18 +232,18 @@ class LmdbNativeKernelRowsPrimaryContractTest {
 	}
 
 	@Test
-	void actualCursorCloseReportsCleanupWhileIOExceptionIsPending() throws Exception {
+	void actualCursorCloseReportsPendingFailureWithCleanupWhileIOExceptionIsPending() throws Exception {
 		assertCloseAfterPendingBodyFailure(new IOException("synthetic pending kernel scan failure"));
 	}
 
 	@Test
-	void actualCursorCloseReportsCleanupWhileRuntimeFailureIsPending() throws Exception {
+	void actualCursorCloseReportsPendingFailureWithCleanupWhileRuntimeFailureIsPending() throws Exception {
 		assertCloseAfterPendingBodyFailure(
 				new IllegalStateException("synthetic pending kernel runtime failure"));
 	}
 
 	@Test
-	void actualCursorCloseReportsCleanupWhileErrorIsPending() throws Exception {
+	void actualCursorCloseReportsPendingFailureWithCleanupWhileErrorIsPending() throws Exception {
 		assertCloseAfterPendingBodyFailure(new AssertionError("synthetic pending kernel error"));
 	}
 
@@ -296,7 +306,13 @@ class LmdbNativeKernelRowsPrimaryContractTest {
 			assertThat(fixture.blockedWorkers.await(10L, TimeUnit.SECONDS)).isTrue();
 			fixture.row.cancellation.requestCancellation();
 			fixture.releaseFailure.countDown();
-			assertThat(cursor.next()).as("the enclosing query cancellation owns its public terminal result").isFalse();
+			// A cancelled query is terminal: next() throws the query's own cancellation signal, attributed to the token
+			// that was cancelled (f0adec73f4 replaced the earlier "return false"); it is not a worker failure.
+			Throwable cancelled = catchThrowable(cursor::next);
+			assertThat(cancelled).as("the enclosing query cancellation owns its public terminal result")
+					.isInstanceOf(KernelQueryCancelledException.class);
+			assertThat(((KernelQueryCancelledException) cancelled).origin()).isSameAs(fixture.row.cancellation);
+			assertThat(cancelled.getSuppressed()).isEmpty();
 			assertThat(catchThrowable(cursor::close)).isNull();
 		} finally {
 			fixture.releaseFailure.countDown();
@@ -332,8 +348,18 @@ class LmdbNativeKernelRowsPrimaryContractTest {
 			assertThat(fixture.failedProbeClosed.await(10L, TimeUnit.SECONDS))
 					.as("the failing worker probe must close before the owner closes the cursor")
 					.isTrue();
-			assertThat(catchThrowable(cursor::close)).as("public close reports the distinct cleanup failure")
-					.isSameAs(cleanup);
+			// Closing a cursor whose body failure no next() call has reported delivers that failure, and the
+			// cleanup failure of the same close travels with it (33b9e379e9 replaced the cleanup-only report).
+			Throwable closed = catchThrowable(cursor::close);
+			if (primary instanceof IOException) {
+				assertThat(closed).as("a checked scan failure reaches the caller wrapped")
+						.isInstanceOf(QueryEvaluationException.class);
+				assertThat(closed.getCause()).isSameAs(primary);
+			} else {
+				assertThat(closed).as("public close reports the pending body failure itself").isSameAs(primary);
+			}
+			assertThat(carries(closed, cleanup)).as("public close keeps the distinct cleanup failure as evidence")
+					.isTrue();
 			assertThat(catchThrowable(cursor::close)).as("the terminal cursor close is reported once").isNull();
 		} catch (Exception | Error failure) {
 			initiatingFailure = failure;
@@ -355,6 +381,26 @@ class LmdbNativeKernelRowsPrimaryContractTest {
 		assertThat(fixture.children.get(0).failureCalls).hasValue(1);
 		assertThat(fixture.children.get(1).cleanupCalls).hasValue(1);
 		assertThat(KernelCancelledException.INSTANCE.getSuppressed()).isEmpty();
+	}
+
+	/** True when {@code evidence} is {@code root}, or is reachable from it through causes and suppressed failures. */
+	private static boolean carries(Throwable root, Throwable evidence) {
+		return carries(root, evidence, new java.util.IdentityHashMap<>());
+	}
+
+	private static boolean carries(Throwable node, Throwable evidence, Map<Throwable, Boolean> seen) {
+		if (node == null || seen.put(node, Boolean.TRUE) != null) {
+			return false;
+		}
+		if (node == evidence || carries(node.getCause(), evidence, seen)) {
+			return true;
+		}
+		for (Throwable suppressed : node.getSuppressed()) {
+			if (carries(suppressed, evidence, seen)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static List<Throwable> cleanupFailures() {

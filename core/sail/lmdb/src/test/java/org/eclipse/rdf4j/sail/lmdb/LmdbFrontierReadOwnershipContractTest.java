@@ -71,10 +71,17 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** Real factories, reader pairs and query entries own every planner proof used in this class. */
+// These tests pin the mapped Frontier program's evidence ownership, source and fusion labels. A small finite domain is
+// otherwise counted exactly (lmdb-finite-domain-exact-count, LmdbFiniteDomainExactCountTest), which replaces those labels.
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.finiteDomainExactCount", value = "false")
 class LmdbFrontierReadOwnershipContractTest {
 	private static final QueryParseOptions GRAPH_ALGEBRA = QueryParseOptions.DEFAULT
 			.withGraphAlgebraMode(QueryParseOptions.GraphAlgebraMode.GRAPH);
@@ -1779,6 +1786,9 @@ class LmdbFrontierReadOwnershipContractTest {
 					connection.commit();
 				}
 			}
+			// The first commit lets the store publish its deferred RDF term domain in the background; that publication
+			// advances the store's publication version, and a read opened before it is no longer the current read.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			assertEquals(Map.of(A, 1L, B, 1L), oracle(FrontierLeafProbe.EXPLICIT));
 			assertEquals(Map.of(C, 1L), oracle(FrontierLeafProbe.INFERRED));
 			if (mode != FrontierEstimatorMode.OFF) {

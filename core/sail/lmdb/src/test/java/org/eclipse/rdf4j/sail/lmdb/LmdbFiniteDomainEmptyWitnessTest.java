@@ -149,7 +149,9 @@ class LmdbFiniteDomainEmptyWitnessTest {
 			assertThat(count(fixture.repository, query, false))
 					.as("the present member still excludes both matching patients")
 					.isEqualTo(3L);
-			assertThat(observation.optimizedPlan).contains("packed-finite-filter-values");
+			assertThat(observation.optimizedPlan)
+					.as("the finite domain still drives: both values are one exact-domain drive")
+					.contains("ExactDomainDrive");
 			assertThat(observation.aggregateIrShape)
 					.as("one present value prevents an all-absent proof even when another value is absent")
 					.contains("nx{");

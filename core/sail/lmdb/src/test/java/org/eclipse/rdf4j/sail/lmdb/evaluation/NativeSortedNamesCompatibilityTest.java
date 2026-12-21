@@ -45,7 +45,13 @@ import org.junit.jupiter.api.Test;
 /** Compatibility controls that compile unchanged on the baseline and the proposed source. */
 class NativeSortedNamesCompatibilityTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
-	static final long ORIGINAL_UID = -5726858793461980591L;
+	/**
+	 * The explicit serialVersionUID of NativeProjectedBindingSet, pinned by upstream (GH-6444, 2a80996e23) as the
+	 * default UID of the class before compact snapshot metadata was added. No release contains the class and no store
+	 * persists its serial form (spill files are written and read by one process), so the earlier default UID of this
+	 * branch's own pre-merge class shape is not a compatibility target.
+	 */
+	static final long ORIGINAL_UID = -7813114252830058655L;
 
 	@Test
 	void unqualifiedArraySubclassKeepsItsActualDomainInMixedNativeComparisons() {

@@ -100,12 +100,16 @@ class LmdbPhysicalLearningKeyStabilityTest {
 			"_anon_path_1eef0probe", "_anon_path_3dddprobe", "_anon_path_7b9fprobe", "_anon_path_f00dprobe");
 
 	/**
-	 * Golden digests of the persisted key bytes of {@link #PLAIN}, captured on the unchanged code base. A query whose
-	 * names are all exact (user variables and parser constants only) keeps byte-identical learning identities. The
-	 * applicability's data and catalog epochs are zeroed first: they depend on which store a JVM opened first.
+	 * Golden digests of the persisted key bytes of {@link #PLAIN}, captured on the unchanged code base. The logical
+	 * digests of every shape below moved once, with 437fd596ea (2026-12-01): the applicability bucket of a statement
+	 * pattern names the evidence guarantee of its leaf estimate, and Frontier exact leaf counts are now labelled
+	 * {@code database_exact} (before: {@code scalar_fallback} or {@code measure_unbiased}). That is the only changed
+	 * field; the physical residual and event digests are the original ones. A query whose names are all exact (user
+	 * variables and parser constants only) keeps byte-identical learning identities. The applicability's data and
+	 * catalog epochs are zeroed first: they depend on which store a JVM opened first.
 	 */
-	private static final String PLAIN_LOGICAL_GOLDEN = "53ea818ceb96c25602ed06af41fd8899"
-			+ "4d08f1f1e639f2c1cf36d4793bf221ef";
+	private static final String PLAIN_LOGICAL_GOLDEN = "9f42861c2515e4851760d274872b39df"
+			+ "346c7d18269feb59896e5b2e540f33cd";
 	private static final String PLAIN_PHYSICAL_GOLDEN = "edc09acdffa871afe1be29cc1e33902d"
 			+ "907746eebf5c763091bae073eb46e493";
 	private static final String PLAIN_EVENT_GOLDEN = "a4e76ba9f7a96585e52085d195c1f1e2"
@@ -114,20 +118,20 @@ class LmdbPhysicalLearningKeyStabilityTest {
 	private static final String NO_EVENTS = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 	/** Join, OPTIONAL and GROUP BY shapes with user names only: captured on the unchanged code base. */
 	private static final Golden JOIN_GOLDEN = new Golden(
-			"f5f939b44dc347f196ae9d2674b25dce149553d9ae3b4bdfee6ed53ca1d1a2c5",
+			"7ffb08138ab3d80795b36801b568d0eb3cead0cfdc8a404ba0352040629058ac",
 			"72504996af341e2040895fce449ab67b6f741ea0155e7d3d7812df39ed825955", NO_EVENTS);
 	private static final Golden OPTIONAL_GOLDEN = new Golden(
-			"ce0a41c01e32afcae2f18769b33e4f5a51bbb8682fc9f5c3d29f147fde1dddb8",
+			"4038bc8da14abd5350e520e9d3e862b93147ae86389ceeccde06444c246520e8",
 			"6c44a89e1228b75885880105db32b5fadc04f4e57cc656446b904606998aa902", NO_EVENTS);
 	private static final Golden GROUP_GOLDEN = new Golden(
-			"7e56b8884be2eb4685cbcafb183c08250aa4ec18ffa329a88b62e7d9e010f57d",
+			"f3d0eba27a794c118c916c4c917df29ad8189c81e2d1d11a4b860c32061becd3",
 			"f85ba99d616a37c311bb4e34a8ea5e309ca1de41e7fd67c8f8503504f2eedd45", NO_EVENTS);
 	/**
 	 * FILTER EXISTS keys changed once by design: their visible numbering now follows the filter's insertion-ordered
 	 * binding names instead of hash order, so this pins the changed code's value (an accepted deviation).
 	 */
 	private static final Golden EXISTS_GOLDEN = new Golden(
-			"53abfa58a7a34e16aa1e466f648ec022112c38b45d77119193988796e111c0c0",
+			"76dcfdd2ba81600f0285c78ce6972db8e35af853e7d8ca5b836e3a6ef6770ce7",
 			"1494bb5ba4e6dd42aa3292ec6e80bde5217c521bb0da6f9adaa5c9209c47dab7", NO_EVENTS);
 
 	@Test

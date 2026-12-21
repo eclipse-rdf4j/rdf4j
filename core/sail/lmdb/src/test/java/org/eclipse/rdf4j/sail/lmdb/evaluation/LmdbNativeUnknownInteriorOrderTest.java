@@ -149,8 +149,7 @@ class LmdbNativeUnknownInteriorOrderTest {
 			LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(root,
 					context(), strategy, (NativeLmdbQuerySource) dataset);
 			assertThat(outcome.isSupported()).isTrue();
-			assertThat(outcome.step()).isInstanceOf(NativeRowsStep.class);
-			NativeRowsStep step = (NativeRowsStep) outcome.step();
+			NativeRowsStep step = sealedRows(outcome.step());
 			NativeLmdbQuerySource evaluated = step.evaluationSource(EmptyBindingSet.getInstance());
 			assertThat(evaluated).isInstanceOf(SyntheticValueSource.class);
 			assertThat(SyntheticValueSource.inheritedEvaluation(evaluated)).isFalse();
@@ -183,8 +182,7 @@ class LmdbNativeUnknownInteriorOrderTest {
 			LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(
 					orderedRoot(query(), source), context(), strategy, (NativeLmdbQuerySource) dataset);
 			assertThat(outcome.isSupported()).isTrue();
-			assertThat(outcome.step()).isInstanceOf(NativeRowsStep.class);
-			NativeRowsStep step = (NativeRowsStep) outcome.step();
+			NativeRowsStep step = sealedRows(outcome.step());
 			NativeLmdbQuerySource evaluated = step.evaluationSource(EmptyBindingSet.getInstance());
 			assertThat(evaluated).isInstanceOf(SyntheticValueSource.class);
 			try (NativeExecutionContext owner = ((SyntheticValueSource) evaluated).executionContext()) {
@@ -305,5 +303,14 @@ class LmdbNativeUnknownInteriorOrderTest {
 		return "SELECT ?a ?b ?n ?c ?u WHERE { <" + EX + "anchor> <" + EX + "a> ?a . "
 				+ "{ SELECT (CONCAT(\"a\", \"b\") AS ?c) ?u WHERE { VALUES ?u { 1 1 } } } "
 				+ "?b <" + EX + "b> ?n }";
+	}
+
+	/** The sealed row step under the projection boundary; the boundary itself stays and is asserted. */
+	private static NativeRowsStep sealedRows(QueryEvaluationStep boundary) {
+		QueryEvaluationStep argument = NativeRootPipeline.projectionBoundaryArgument(boundary);
+		assertThat(argument).as("the projection boundary is present").isNotNull();
+		NativeRowsStep rows = NativeSealedProjection.sealedRowsStep(argument);
+		assertThat(rows).as("the sealed proof admits this shape").isNotNull();
+		return rows;
 	}
 }

@@ -20,7 +20,12 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -581,17 +586,41 @@ class LmdbInitialRunImportTest {
 	}
 
 	private static void copyDirectory(File source, File target) throws IOException {
-		Files.createDirectories(target.toPath());
-		try (var files = Files.walk(source.toPath())) {
-			for (java.nio.file.Path path : (Iterable<java.nio.file.Path>) files::iterator) {
-				java.nio.file.Path destination = target.toPath().resolve(source.toPath().relativize(path).toString());
-				if (Files.isDirectory(path)) {
-					Files.createDirectories(destination);
-				} else if (!path.getFileName().toString().equals("lock")) {
-					Files.copy(path, destination);
-				}
+		Path from = source.toPath();
+		Path to = target.toPath();
+		Files.createDirectories(to);
+		// The store is live while it is copied: a file it writes atomically (write a sibling, then move it over the
+		// target) can vanish between listing and copying. A crash snapshot simply does not contain such a file.
+		Files.walkFileTree(from, new SimpleFileVisitor<Path>() {
+			@Override
+			public FileVisitResult preVisitDirectory(Path dir,
+					BasicFileAttributes attrs) throws IOException {
+				Files.createDirectories(to.resolve(from.relativize(dir).toString()));
+				return FileVisitResult.CONTINUE;
 			}
-		}
+
+			@Override
+			public FileVisitResult visitFile(Path file,
+					BasicFileAttributes attrs) throws IOException {
+				if (!file.getFileName().toString().equals("lock")) {
+					try {
+						Files.copy(file, to.resolve(from.relativize(file).toString()));
+					} catch (NoSuchFileException vanished) {
+						// moved or deleted by the running store after it was listed
+					}
+				}
+				return FileVisitResult.CONTINUE;
+			}
+
+			@Override
+			public FileVisitResult visitFileFailed(Path file, IOException e)
+					throws IOException {
+				if (e instanceof NoSuchFileException) {
+					return FileVisitResult.CONTINUE;
+				}
+				throw e;
+			}
+		});
 	}
 
 	@Test

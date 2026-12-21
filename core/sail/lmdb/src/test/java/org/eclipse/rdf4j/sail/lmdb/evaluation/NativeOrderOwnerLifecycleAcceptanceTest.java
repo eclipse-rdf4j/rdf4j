@@ -344,13 +344,15 @@ class NativeOrderOwnerLifecycleAcceptanceTest {
 			result = step.evaluate(EmptyBindingSet.getInstance());
 			NativeExecutionContext owner = NativeExecutionContextCarrier.contextOf(result);
 			assertNotNull(owner);
-			TestReader reader = producer.readers.getLast();
 			AtomicBoolean callbackWhileReaderLive = new AtomicBoolean();
-			key.arm(() -> reader.pulled.get() == 3, () -> {
-				callbackWhileReaderLive.set(!reader.eofObserved && !reader.closed.get());
+			// The bounded ORDER opens its input on the first pull, so its reader exists only once keys are read.
+			key.arm(() -> producer.readers.getLast().pulled.get() == 3, () -> {
+				TestReader live = producer.readers.getLast();
+				callbackWhileReaderLive.set(!live.eofObserved && !live.closed.get());
 				throw comparisonFailure;
 			});
 			Throwable actual = assertThrows(RuntimeException.class, result::hasNext);
+			TestReader reader = producer.readers.getLast();
 			SealedBoundaryTestSupport.orderStage(root, true);
 			assertTrue(key.invoked.get(), "the selected comparison reached the intentional failure callback");
 			assertTrue(callbackWhileReaderLive.get(), "the failing TopK comparison runs before child EOF or close");

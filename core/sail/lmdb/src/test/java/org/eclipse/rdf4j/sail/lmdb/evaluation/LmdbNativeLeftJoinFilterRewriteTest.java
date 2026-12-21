@@ -355,14 +355,24 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
 				.isEqualTo(before);
 	}
 
-	/** The q8 shape end-to-end: the OPTIONAL's IN filter becomes exact name probes that seed the triangle join. */
+	/**
+	 * The q8 shape end-to-end: the OPTIONAL's IN filter becomes exact name probes that seed the triangle join. A list
+	 * of at most 64 names is a small proved domain: the optimizer anchors it as a finite VALUES leaf joined with the
+	 * name pattern (bound object, so each name is an exact probe) before the native compiler ever sees a filter.
+	 */
 	@Test
 	public void triangleSeedsFromExactNameProbes() {
 		long before = LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS.get();
 		assertSameAsGeneric(TRIANGLE_Q8_SHAPE);
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			assertThat(conn.prepareTupleQuery(TRIANGLE_Q8_SHAPE).explain(Explanation.Level.Optimized).toString())
+					.as("the optional-name IN filter seeds the join as exact name probes")
+					.containsPattern("Values\\(rows=3\\) -> Pattern\\(s=\\?a#0, p=const\\(\\d+\\), o=\\?optName#1, "
+							+ "c=\\*, contexts=any, indexName=posc");
+		}
 		assertThat(LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS.get())
-				.as("triangle's optional-name IN filter folded into exact pattern probes")
-				.isGreaterThan(before);
+				.as("a finite VALUES anchor leaves nothing for the native compiler to push into the pattern")
+				.isEqualTo(before);
 	}
 
 	/** Numeric IN candidates value-collapse across lexical forms; they must NOT fold into term-exact probes. */

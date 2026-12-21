@@ -59,6 +59,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 @Experimental
 final class LmdbNativeKernelLowering {
 
+	/** Kill switch read per lowering: {@code false} restores the blanket maybe-null marking of assignment aliases. */
+	private static final String ASSURED_ASSIGNMENT_ALIAS_PROPERTY = "rdf4j.lmdb.native.kernel.assuredAssignmentAlias";
+
 	/** Groups DISTINCT witness candidates by shared slots outside the supplied anchor mask. */
 	static WitnessComponents witnessComponents(long[] slotsByChild, long anchored) {
 		int[] roots = new int[slotsByChild.length];
@@ -3293,6 +3296,25 @@ final class LmdbNativeKernelLowering {
 			return reads;
 		}
 
+		/**
+		 * Whether the target of a plain variable assignment can be absent although its source column is not maybe-null.
+		 * A Var assignment turns an occupied null mapping (a column holding 0, which only an entry binding can supply)
+		 * into an absent target. A source column that a statement pattern of this pipeline binds as its subject holds a
+		 * real id on every row, and a fresh target is never occupied (checked by the caller), so its alias is assured
+		 * too. Any other source, including every entry-supplied slot, keeps the conservative marking.
+		 */
+		private boolean assignmentAliasMayBeNull(CopyBinding copy, Operand source) {
+			if (!copy.assignment || copy.sourceSlot < 0) {
+				return false;
+			}
+			if (!"false".equalsIgnoreCase(System.getProperty(ASSURED_ASSIGNMENT_ALIAS_PROPERTY))
+					&& source.kind == Operand.COL && copy.sourceSlot < 64
+					&& (entryMask >>> copy.sourceSlot & 1L) == 0L && (assuredMask >>> copy.sourceSlot & 1L) == 1L) {
+				return false;
+			}
+			return true;
+		}
+
 		private boolean lowerExtensionCopies(ExtensionPlan extension) {
 			int firstHook = bindHooks.size();
 			boolean needsSolutionScope = false;
@@ -3359,7 +3381,7 @@ final class LmdbNativeKernelLowering {
 				int target = newColumn(copy.targetSlot);
 				// Row-rung only: an alias of a maybe-null column is itself maybe-null. Without this the alias column
 				// looks assured, and a later OPTIONAL arm keyed on it would pass `operandMaybeNull` and probe with -1.
-				if (operandMaybeNull(source) || copy.assignment && copy.sourceSlot >= 0) {
+				if (operandMaybeNull(source) || assignmentAliasMayBeNull(copy, source)) {
 					optionalColMask |= 1L << target;
 				}
 				if (source.kind == Operand.COL && source.index < columnOrderedDomains.size()) {

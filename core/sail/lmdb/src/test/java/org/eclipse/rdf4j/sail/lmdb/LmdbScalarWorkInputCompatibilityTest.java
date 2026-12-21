@@ -152,8 +152,20 @@ class LmdbScalarWorkInputCompatibilityTest {
 		new LmdbMappedFrontierLearningSession(runtime, call.query(), true).applyOperator(
 				call.operatorRelationId(), new int[] { call.inputRelationId() }, scalarContext, scalar, false);
 		var oldBase = (LmdbRuntimeFeedbackDescriptor) scalar.runtimeFeedbackContract().descriptor();
-		var retainedSeeks = feedback.physicalPosterior(oldBase.logicalKey(), oldBase.physicalKey(),
-				oldBase.applicability(), FrontierCostDimension.INDEX_SEEKS);
+		// The identity this sidecar was captured under, decoded once from the fixture. Two deliberate identity changes
+		// since: the dataset scope names its read plane (4b2a72bc4c) and the visible variables count the value-bound
+		// ?predicate Var of this hand-built algebra, so the current keys no longer address these cells.
+		var legacyLogical = LogicalLearningKey.parse(
+				"llk1|cHJvamVjdGlvbg|OGMxYzMzZjlkM2FjM2VkZWI1ZDVlZDYwNTUyZjQ2ZGFlNWQ0YTg2Yzc1ODMzNDRmYzQxY2UwMDlhN2Y1ZDI1Mg|ODZmYjgyOWQwMmVmNGFjMzYyMmNlMmZhNWQ1ZDA2ZDZhZDRjNWU2ZjM3YzgyZjJiNjM3YmQwOTU5YzZjOGY0NA|OGMxYzMzZjlkM2FjM2VkZWI1ZDVlZDYwNTUyZjQ2ZGFlNWQ0YTg2Yzc1ODMzNDRmYzQxY2UwMDlhN2Y1ZDI1Mg|djAsdjE|bm9uZQ|YmFnfGR1cGxpY2F0ZS1zZW5zaXRpdmV8c3BhcnFsLXVuYm91bmQ|c3RvcmUtZGVmYXVsdHN8bWl4ZWQtc2NvcGU");
+		var legacyPhysical = PhysicalResidualKey.parse(
+				"prk1|cHJvamVjdGlvbg|bG9va3VwPTA6bWlzc2luZz0wOnByZWZpeD0wOmltcGxlbWVudGF0aW9uPXVuc3BlY2lmaWVk|bm9uZTpub25l|c2luZ2xlLW9wZW4|bm9uZQ|bm9uZQ|bm9uZQ|bGF5b3V0OmQ0MTJlY2U4NzAzNWE3ODV8ZXhlY3V0aW9uOm1hcHBlZC1zdGF0aXN0aWNzLXYy");
+		var legacyApplicability = LearningApplicability.parse(
+				"lap1|61c882d8f564ba51|4c839a0a38711e21|aW5wdXQ6MGUyYTU4Y2JlZDg2MDEyMzA1NTk1Yjg2NWJjZWU4MzM2YzcxOGM0ZjY2NThhNjY3MzU0ZGJiMjZmNWY1NjYyZnxyYW5nZTp1bmtub3dufGd1YXJhbnRlZTpzY2FsYXJfZmFsbGJhY2s|0|0|2");
+		assertNotNull(legacyLogical);
+		assertNotNull(legacyPhysical);
+		assertNotNull(legacyApplicability);
+		var retainedSeeks = feedback.physicalPosterior(legacyLogical, legacyPhysical, legacyApplicability,
+				FrontierCostDimension.INDEX_SEEKS);
 		assertNotNull(retainedSeeks, "unaffected physical dimensions from the old sidecar remain addressable");
 		assertEquals(32L, retainedSeeks.exactEvidenceCount());
 
@@ -180,8 +192,15 @@ class LmdbScalarWorkInputCompatibilityTest {
 		assertEquals(10.0d, current.outputRows());
 		assertEquals(101.0d, current.sequentialRows(),
 				"legacy scalar-derived SOURCE calibration cannot correct a newly declared physical quantity");
-		assertEquals(retainedSeeks, feedback.physicalPosterior(now.logicalKey(), now.physicalKey(),
-				now.applicability(), FrontierCostDimension.INDEX_SEEKS));
+		assertEquals(retainedSeeks, feedback.physicalPosterior(legacyLogical, legacyPhysical, legacyApplicability,
+				FrontierCostDimension.INDEX_SEEKS), "applying the declared predictor leaves the old cells untouched");
+		assertNotEquals(legacyLogical, now.logicalKey(),
+				"the qualified logical identity orphans the legacy cells instead of reusing them");
+		assertEquals(null, feedback.physicalPosterior(now.logicalKey(), now.physicalKey(), now.applicability(),
+				FrontierCostDimension.INDEX_SEEKS), "the current identity cannot read the legacy calibration");
+		assertEquals(null, feedback.physicalPosterior(legacyLogical, now.physicalKey(), now.applicability(),
+				FrontierCostDimension.INDEX_SEEKS),
+				"even under the legacy population the declared predictor reads no legacy calibration");
 	}
 
 	@Test
@@ -486,8 +505,33 @@ class LmdbScalarWorkInputCompatibilityTest {
 		}
 		var current = actualMemoizedPrediction(mock(LmdbEstimatorRuntime.class), 110_000.0d);
 		var descriptor = (LmdbRuntimeFeedbackDescriptor) current.descriptor();
-		assertEquals(oldLogical, descriptor.logicalKey(), "logical population identity stays unchanged");
-		assertEquals(oldApplicability, descriptor.applicability(), "statistical applicability stays unchanged");
+		// Two deliberate identity changes since this sidecar was captured: the dataset scope names its read plane
+		// (4b2a72bc4c), and the visible variables count the value-bound ?predicate Var of this hand-built algebra.
+		// The operator, expression, child-group, predicate-value, outer-variable and semantics fields are unchanged.
+		String[] legacyFields = oldLogical.externalForm().split("\\|", -1);
+		String[] currentFields = descriptor.logicalKey().externalForm().split("\\|", -1);
+		assertEquals(legacyFields.length, currentFields.length);
+		for (int field : new int[] { 0, 1, 2, 3, 4, 6, 7 }) {
+			assertEquals(legacyFields[field], currentFields[field], "logical field " + field + " stays unchanged");
+		}
+		assertEquals("v0,v1,v2", LearningKeyCodec.decode(legacyFields[5]));
+		assertEquals("v0,v1,v2,v3", LearningKeyCodec.decode(currentFields[5]));
+		assertEquals(LearningKeyCodec.decode(legacyFields[8]) + "|mapped-read-v2:planes:3",
+				LearningKeyCodec.decode(currentFields[8]));
+		assertNotEquals(oldLogical, descriptor.logicalKey(),
+				"the qualified logical identity orphans the legacy cells instead of reusing them");
+		// The binding-shape fingerprint (field 1) hashes the logical fields that changed above; the correlation
+		// contract, conditional feature bucket and epochs are unchanged.
+		String[] legacyApplicability = oldApplicability.externalForm().split("\\|", -1);
+		String[] currentApplicability = descriptor.applicability().externalForm().split("\\|", -1);
+		assertEquals(legacyApplicability.length, currentApplicability.length);
+		assertNotEquals(legacyApplicability[1], currentApplicability[1]);
+		for (int field = 0; field < legacyApplicability.length; field++) {
+			if (field != 1) {
+				assertEquals(legacyApplicability[field], currentApplicability[field],
+						"statistical applicability field " + field + " stays unchanged");
+			}
+		}
 		assertNotEquals(oldPhysical, descriptor.physicalKey(),
 				"the actual complete-RHS resource formula must not consume the persisted old local-only predictors");
 		for (FrontierCostDimension dimension : new FrontierCostDimension[] { FrontierCostDimension.INDEX_SEEKS,
@@ -497,6 +541,9 @@ class LmdbScalarWorkInputCompatibilityTest {
 				FrontierCostDimension.REMOTE_CALLS }) {
 			assertEquals(null, reopened.physicalPosterior(descriptor.logicalKey(), descriptor.physicalKey(),
 					descriptor.applicability(), dimension), "old raw formula cannot calibrate " + dimension);
+			assertEquals(null, reopened.physicalPosterior(oldLogical, descriptor.physicalKey(),
+					descriptor.applicability(), dimension),
+					"even under the legacy population the old raw formula cannot calibrate " + dimension);
 		}
 	}
 

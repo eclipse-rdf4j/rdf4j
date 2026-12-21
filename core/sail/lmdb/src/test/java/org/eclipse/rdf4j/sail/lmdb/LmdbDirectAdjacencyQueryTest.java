@@ -155,6 +155,8 @@ class LmdbDirectAdjacencyQueryTest {
 	private LmdbSailStore backing;
 	private LmdbDirectAdjacencyStore direct;
 	private Map<String, String> previousSystemProperties;
+	/** Set before {@link #openStore} to keep published overlays; see {@link #openPreferStoreKeepingOverlays()}. */
+	private boolean keepPublishedOverlays;
 
 	// resolved raw ids
 	private long s1;
@@ -217,6 +219,10 @@ class LmdbDirectAdjacencyQueryTest {
 		sail = storeFactory.apply(config);
 		repo = new SailRepository(sail);
 		repo.init();
+		if (keepPublishedOverlays) {
+			// Before the first commit, so that no publication of the fixture data is folded into the base.
+			sail.getBackingStore().directAdjacencyStore().eagerFoldingForTest(false);
+		}
 		try (RepositoryConnection conn = repo.getConnection()) {
 			conn.add(S1, P1, O1);
 			conn.add(S1, P1, O2, G1);
@@ -304,6 +310,18 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	private void openPreferStore() throws IOException {
+		openStore(DirectAdjacencyMode.PREFER, null, null);
+	}
+
+	/**
+	 * Opens the store the way these tests expect it: every commit stays a published overlay generation. With the
+	 * default eager folding the small fixture is folded into the base at once, the planner then proves a missing edge
+	 * or an empty predicate itself (packed-predicate-range-empty, via the subject-domain proof that needs a base
+	 * without visible overlays), and the pattern never reaches the compile-time exact-empty proof that the tests below
+	 * assert.
+	 */
+	private void openPreferStoreKeepingOverlays() throws IOException {
+		keepPublishedOverlays = true;
 		openStore(DirectAdjacencyMode.PREFER, null, null);
 	}
 
@@ -2236,7 +2254,9 @@ class LmdbDirectAdjacencyQueryTest {
 	void fixedPredicateBidirectionalAggregateMatrixUsesAdjacency() throws IOException {
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
-		openPreferStore();
+		// The aggregate must run over adjacency runs; a base folded at once lets the planner drive the two-subject
+		// domain value by value instead, and whether the fold has happened when the query is planned is a race.
+		openPreferStoreKeepingOverlays();
 		try (RepositoryConnection connection = repo.getConnection()) {
 			connection.add(S1, P1, O1, G2);
 		}
@@ -2518,7 +2538,9 @@ class LmdbDirectAdjacencyQueryTest {
 	@Test
 	void adjacencyAggregateCountChannelCrossProductMatchesGenericEvaluation() throws IOException {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
-		openPreferStore();
+		// The aggregate must run over adjacency runs; a base folded at once lets the planner drive the two-subject
+		// domain value by value instead, and whether the fold has happened when the query is planned is a race.
+		openPreferStoreKeepingOverlays();
 		try (RepositoryConnection connection = repo.getConnection()) {
 			connection.add(S1, P1, O1, G2);
 		}
@@ -2674,7 +2696,7 @@ class LmdbDirectAdjacencyQueryTest {
 	void flaggedEmptyPlaneCountUsesExactZeroWithoutScanningLmdb() throws IOException {
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
-		openPreferStore();
+		openPreferStoreKeepingOverlays();
 		try (RepositoryConnection connection = repo.getConnection()) {
 			connection.remove(S1, P2, O1);
 		}
@@ -2705,7 +2727,7 @@ class LmdbDirectAdjacencyQueryTest {
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(EXACT_EMPTY_PRUNING_PROPERTY, "true");
-		openPreferStore();
+		openPreferStoreKeepingOverlays();
 		removeAllStatementsForPredicate(P2);
 
 		long prunesBefore = JoinDispatchTestAccess.exactEmptyPrunes();
@@ -2723,7 +2745,7 @@ class LmdbDirectAdjacencyQueryTest {
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(EXACT_EMPTY_PRUNING_PROPERTY, "true");
-		openPreferStore();
+		openPreferStoreKeepingOverlays();
 		removeAllStatementsForPredicate(P2);
 
 		long prunesBefore = JoinDispatchTestAccess.exactEmptyPrunes();
@@ -3358,7 +3380,7 @@ class LmdbDirectAdjacencyQueryTest {
 	void flaggedExactEmptyPruningKillsJoinSubtreeBeforeExecution() throws IOException {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(EXACT_EMPTY_PRUNING_PROPERTY, "true");
-		openPreferStore();
+		openPreferStoreKeepingOverlays();
 		// Both predicates have O1 as an object. Only the missing edge at S2 proves the first pattern empty.
 		String query = "SELECT ?x ?y WHERE { <%s> <%s> ?x . ?y <%s> ?x }";
 		assertThat(queryRows(query.formatted(S1, P2, P1), "x", "y"))
@@ -3378,9 +3400,33 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	@Test
+	void foldedBaseLetsThePlannerProveAMissingEdgeBeforeCompilation() throws IOException {
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty(EXACT_EMPTY_PRUNING_PROPERTY, "true");
+		openPreferStore();
+		// A rebuilt base has no visible overlay, so the subject-domain proof can answer for the planner.
+		assertThat(direct.rebuildNowForTest()).isTrue();
+		awaitDirectAdjacencyReady();
+		String missingEdge = "SELECT ?x ?y WHERE { <%s> <%s> ?x . ?y <%s> ?x }".formatted(S2, P2, P1);
+		long prunesBefore = JoinDispatchTestAccess.exactEmptyPrunes();
+		assertThat(queryRows(missingEdge, "x", "y")).isEmpty();
+		assertThat(JoinDispatchTestAccess.exactEmptyPrunes())
+				.as("the planner already replaced the pattern by an empty set, so compilation has nothing to prune")
+				.isEqualTo(prunesBefore);
+		try (RepositoryConnection connection = repo.getConnection()) {
+			GenericPlanNode plan = connection.prepareTupleQuery(missingEdge)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			assertThat(plan.getStringMetricPlanned("optimizer.cascadesProofs"))
+					.contains("packed-predicate-range-empty");
+			assertThat(plan.getPhysicalPlanPrelude()).contains("NO_STATEMENT_ACCESS_REACHED");
+		}
+	}
+
+	@Test
 	void literalOnlyPredicateRangePrunesJoinBeforeStatementAccess() throws IOException {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
-		openPreferStore();
+		openPreferStoreKeepingOverlays();
 		String query = "SELECT ?x ?y WHERE { <" + S2 + "> <" + P3 + "> ?x . ?x <" + P1 + "> ?y }";
 		assertThat(queryRows(query, "x", "y")).isEmpty();
 		try (RepositoryConnection connection = repo.getConnection()) {

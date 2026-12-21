@@ -198,7 +198,7 @@ class LmdbNativeAndUnknownBindingContractTest {
 				}
 			} else {
 				Set<String> supplied = variant.equals("graph-context") ? Set.of("graph") : Set.of("kind");
-				assertOwnedNative(runtime, call, appendedId, supplied, context.prefixRows(), isolated,
+				assertOwnedNative(runtime, call, appendedId, supplied, prefix, context.prefixRows(), isolated,
 						"scheduled/" + variant);
 			}
 
@@ -265,7 +265,7 @@ class LmdbNativeAndUnknownBindingContractTest {
 				assertDeclinedPopulationLearning(isolated);
 				assertEquals(6, isolated.lookupComponentMask());
 			} else {
-				assertOwnedNative(runtime, call, appendedId, Set.of("kind"), joined.outputRows(), isolated,
+				assertOwnedNative(runtime, call, appendedId, Set.of("kind"), raw, joined.outputRows(), isolated,
 						"joined/" + route);
 			}
 
@@ -431,9 +431,15 @@ class LmdbNativeAndUnknownBindingContractTest {
 	}
 
 	private static void assertOwnedNative(LmdbEstimatorRuntime runtime, PackedCostTestSupport.BinaryCostCall call,
-			int relation, Set<String> supplied, double rows, PackedCostEstimate actual, String reason) {
+			int relation, Set<String> supplied, int[] prefix, double rows, PackedCostEstimate actual, String reason) {
+		// The physical fallback hands the prefix factors to the estimator so that they bound the distinct values of
+		// the assured inputs (1f5ad11c98); they still do not describe the prefix rows. The expected producer is
+		// priced from the same prefix, not from an empty one.
+		var factors = call.query()
+				.materializePrefix(PackedCostTestSupport.restrictedPrefixContext(prefix, prefix.length, rows, 0))
+				.factors();
 		var context = JoinFactorCostModel.CostContext.forOptimization(supplied, rows, Double.NaN, true, true,
-				Map.of(), List.of()).withPrefixFactorsDescribeCurrentRows(false);
+				Map.of(), factors).withPrefixFactorsDescribeCurrentRows(false);
 		var producer = runtime.factorCost(call.query().materializeRelation(relation), context).orElseThrow();
 		assertEquals(JoinFactorCostModel.RowScope.FOR_CONTEXT, producer.getRowScope());
 		assertTrue(producer.hasPhysicalAccessPath());

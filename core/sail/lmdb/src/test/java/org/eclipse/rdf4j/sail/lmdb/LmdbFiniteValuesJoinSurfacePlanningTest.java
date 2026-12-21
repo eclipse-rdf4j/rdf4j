@@ -62,6 +62,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.CascadesPlan;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.CascadesPlanner;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationCompleteness;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.PhysicalProperties;
@@ -95,6 +96,7 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Timeout(60)
 class LmdbFiniteValuesJoinSurfacePlanningTest {
@@ -598,6 +600,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 	void unifiedAutoKeepsFiniteBranchPrefixAcrossSemiAndAntiPredicates(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc");
 		LmdbStore store = new LmdbStore(dataDir, config);
@@ -619,7 +622,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 					"  FILTER EXISTS { ?copy a lib:Copy . }",
 					"  MINUS { ?copy lib:locatedAt ?branch . FILTER(CONTAINS(STR(?branch), \"branch/0\")) }",
 					"}");
-			CascadesPlan plan = planAuto(store, query);
+			CascadesPlan plan = planAutoInOwnedRead(store, query);
 
 			TupleExpr optimized = plan.tupleExpr();
 			StatementPattern plannedLocatedAt = findOuterStatementPattern(optimized, LIB_LOCATED_AT, "branch");
@@ -638,6 +641,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 	void unifiedAutoKeepsFiniteBranchPrefixAcrossExistsPredicate(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc");
 		LmdbStore store = new LmdbStore(dataDir, config);
@@ -658,7 +662,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 					"  FILTER(?branchName = \"Branch 0\" || ?branchName = \"Branch 1\")",
 					"  FILTER EXISTS { ?copy a lib:Copy . }",
 					"}");
-			CascadesPlan plan = planAuto(store, query);
+			CascadesPlan plan = planAutoInOwnedRead(store, query);
 
 			TupleExpr optimized = plan.tupleExpr();
 			StatementPattern plannedLocatedAt = findStatementPattern(optimized, LIB_LOCATED_AT, "branch");
@@ -882,36 +886,80 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 					assertNotNull(filterKey);
 					assertEquals("filter", filterKey.logicalOperator());
 
-					PackedCostEstimate factor = new PackedCostEstimate();
-					session.estimateLeaf(call.factorRelationId(), call.emptyContext(), factor);
-					double isolatedRows = factor.outputRows();
-					double isolatedWork = factor.workRows();
-					factor.clear();
-					factor.setRows(isolatedRows, isolatedWork);
-					session.appendFactor(call.factorRelationId(),
-							call.prefixContext(filtered.outputRows(), filtered.evidenceStateId()), factor);
-
-					PackedCostEstimate physicalJoin = new PackedCostEstimate();
-					physicalJoin.setContextualRows(factor.outputRows(), factor.workRows());
-					physicalJoin.setEvidenceStateId(factor.evidenceStateId());
-					physicalJoin.setRuntimeFeedbackContract(filtered.runtimeFeedbackContract());
-					physicalJoin.putPlannedStringMetric("optimizer.physicalJoinImplementation", "dependent-iteration");
-					session.refineIntermediateJoin(
-							call.prefixContext(filtered.outputRows(), factor.evidenceStateId()), physicalJoin);
-
-					LogicalLearningKey physicalJoinKey = LogicalLearningKey.parse(
-							physicalJoin.plannedStringMetric("optimizer.logicalLearningKey"));
-					assertNotNull(physicalJoinKey);
-					assertEquals("join", physicalJoinKey.logicalOperator(),
-							"A physical join must use its current canonical factor group, not an inherited filter key");
-					assertNotEquals(filterKey, physicalJoinKey,
+					// Appending a factor after a FILTER-refined prefix: the mapped evidence declines the join across
+					// the
+					// filter (no contextual rows, no evidence state), so the physical event has no logical group of its
+					// own to key. It may carry no key, but never the filter's key it was refined from.
+					PackedCostEstimate afterFilter = appendedFactor(session, call, filtered);
+					assertEquals(0, afterFilter.evidenceStateId(),
+							"the join across a filter carries no evidence state");
+					LogicalLearningKey keyAfterFilter = physicalJoinKey(session, call, filtered, afterFilter);
+					assertNotEquals(filterKey, keyAfterFilter,
 							"Non-equivalent logical groups must never share a cardinality posterior");
+					if (keyAfterFilter != null) {
+						assertEquals("join", keyAfterFilter.logicalOperator());
+					}
+
 				}
 				return null;
 			});
+
+			// What the planner itself produces for the same shape: every physical join of the real plan is keyed by
+			// its own canonical join group, never by the filter's key.
+			String query = "SELECT * WHERE { ?assembly <" + ENG_NAME.stringValue() + "> ?assemblyName . "
+					+ "FILTER(CONTAINS(?assemblyName, \"Assembly 1\")) ?assembly <" + RDF_TYPE.stringValue() + "> <"
+					+ ENG_ASSEMBLY.stringValue() + "> }";
+			TupleExpr planned = planAutoInOwnedRead(store, query).tupleExpr();
+			List<String> filterKeys = new ArrayList<>();
+			List<String> joinKeys = new ArrayList<>();
+			planned.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				public void meet(Filter node) {
+					addKey(filterKeys, node);
+					super.meet(node);
+				}
+
+				@Override
+				public void meet(Join node) {
+					addKey(joinKeys, node);
+					super.meet(node);
+				}
+
+				private void addKey(List<String> keys, TupleExpr node) {
+					String key = node.getStringMetricPlanned("optimizer.logicalLearningKey");
+					if (key != null) {
+						keys.add(key);
+					}
+				}
+			});
+			assertFalse(joinKeys.isEmpty(), "the planned join must carry a logical learning key. plan=" + planned);
+			for (String joinKey : joinKeys) {
+				assertEquals("join", LogicalLearningKey.parse(joinKey).logicalOperator(), planned::toString);
+				assertFalse(filterKeys.contains(joinKey), "a join must not carry its filter's key. plan=" + planned);
+			}
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	private static PackedCostEstimate appendedFactor(PackedCostSession session,
+			PackedCostTestSupport.FilteredPairCostCall call, PackedCostEstimate prefix) {
+		PackedCostEstimate factor = new PackedCostEstimate();
+		session.appendFactor(call.factorRelationId(),
+				call.prefixContext(prefix.outputRows(), prefix.evidenceStateId()), factor);
+		return factor;
+	}
+
+	private static LogicalLearningKey physicalJoinKey(PackedCostSession session,
+			PackedCostTestSupport.FilteredPairCostCall call, PackedCostEstimate prefix, PackedCostEstimate factor) {
+		PackedCostEstimate physicalJoin = new PackedCostEstimate();
+		physicalJoin.setContextualRows(factor.outputRows(), factor.workRows());
+		physicalJoin.setEvidenceStateId(factor.evidenceStateId());
+		physicalJoin.putPlannedStringMetric("optimizer.physicalJoinImplementation", "dependent-iteration");
+		session.refineIntermediateJoin(call.prefixContext(prefix.outputRows(), factor.evidenceStateId()),
+				physicalJoin);
+		String key = physicalJoin.plannedStringMetric("optimizer.logicalLearningKey");
+		return key == null ? null : LogicalLearningKey.parse(key);
 	}
 
 	@Test
@@ -1047,8 +1095,12 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 	private static void assertFiniteLookupSource(StatementPattern pattern, String message) {
 		String source = pattern.getStringMetricPlanned(TelemetryMetricNames.PLANNED_ESTIMATE_SOURCE);
+		// An exact prefix count of every binding of a small domain (lmdb-finite-domain-exact-count) is the stronger
+		// form
+		// of the sampled finite-domain estimate (frontier-v2-omni-finite-domain): the same provenance, counted.
 		assertTrue("lmdb-finite-binding-lookup".equals(source)
-				|| source != null && List.of(source.split("\\+")).contains("frontier-v2-omni-finite-domain"),
+				|| source != null && (List.of(source.split("\\+")).contains("frontier-v2-omni-finite-domain")
+						|| List.of(source.split("\\+")).contains(LmdbPackedCostModel.FINITE_DOMAIN_EXACT_SOURCE)),
 				() -> message + ": " + source);
 	}
 
@@ -1528,6 +1580,22 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 			}
 			return count;
 		}
+	}
+
+	/**
+	 * Plans in the default AUTO mode inside a planning read that the request owns: only such a request is served the
+	 * mapped Frontier evidence the finite-prefix winner is priced from (an unowned caller reads the fallbacks).
+	 */
+	private static CascadesPlan planAutoInOwnedRead(LmdbStore store, String query) throws Exception {
+		TupleExpr input = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+		PlanningGraphDomains.capture(input, PlanningGraphDomain.defaultGraph());
+		OptimizationGoal baseGoal = OptimizationGoal.root(input, PhysicalProperties.ANY);
+		OptimizationGoal autoGoal = new OptimizationGoal(baseGoal.requiredProperties(), baseGoal.semanticScope(),
+				baseGoal.costPolicy(), baseGoal.costBound(), baseGoal.excludedProperties(),
+				OptimizationGoal.SearchMode.AUTO, Long.MAX_VALUE, 4_096, baseGoal.rowGoal(),
+				baseGoal.estimationTier(), baseGoal.inputBindingContext());
+		return inOwnedRead(store, (runtime, model) -> new CascadesPlanner(LmdbStatementPatternSemanticsCodec.INSTANCE)
+				.optimize(input, autoGoal, model, new LmdbPackedPredicateRangeProvider(runtime)));
 	}
 
 	private static CascadesPlan planAuto(LmdbStore store, String query) {

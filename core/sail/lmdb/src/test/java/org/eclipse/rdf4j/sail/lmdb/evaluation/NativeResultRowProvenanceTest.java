@@ -74,8 +74,9 @@ class NativeResultRowProvenanceTest {
 		Frame augmented = new Frame(target, source.hidden());
 		Producer producer = new Producer(List.of(augmented.row(), augmented.row()), context.cancellation());
 		try (context;
-				NativeLazyResultReplay replay = new NativeLazyResultReplay(new String[] { "payload", "written" },
-						context, context.cancellation(), producer);
+				NativeLazyResultReplay replay = new NativeLazyResultReplay(
+						new String[] { "payload", "privateGraph", "written" }, context, context.cancellation(),
+						producer);
 				NativeResultCursor reader = replay.cursor(context.cancellation())) {
 			assertFrame(augmented, reader.next().toBindingSet());
 			assertTrue(BindingSetOrigin.of(augmented.row()).isLocal("written"));

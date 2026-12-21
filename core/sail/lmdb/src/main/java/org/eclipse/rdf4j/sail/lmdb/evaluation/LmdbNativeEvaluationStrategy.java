@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Service;
@@ -52,11 +53,14 @@ import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceRes
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.AdaptiveFilterEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionBlueprint;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeJoinOrdering;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.OrderComparator;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -77,7 +81,27 @@ import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 @Experimental
 @InternalUseOnly
 public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
-		implements org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.BatchCorrelatedJoinProvider.Host {
+		implements org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.BatchCorrelatedJoinProvider.Host,
+		org.eclipse.rdf4j.query.algebra.evaluation.optimizer.RestrictionOwner {
+
+	/** Views, workers and the strategy itself prepare restrictions for the strategy that ran the optimizer. */
+	@Override
+	public Object restrictionOwner() {
+		return scopeRestrictionEnabled() ? restrictionOwner : this;
+	}
+
+	/**
+	 * Whether a native view prepares restrictions certified for the strategy that ran the optimizer (one owner for all
+	 * views of a strategy), so that a join with a planned restriction edge stays with the ordinary evaluator's
+	 * restriction join. Off (the default): a view is its own owner, as before. Off by default because the packed
+	 * planner prices a sub-select receiver only as a hash join and publishes no keyed edge, so nothing priced decides
+	 * which joins leave the native engine.
+	 */
+	static boolean scopeRestrictionEnabled() {
+		return Boolean.parseBoolean(System.getProperty(SCOPE_RESTRICTION_PROPERTY, "false"));
+	}
+
+	static final String SCOPE_RESTRICTION_PROPERTY = "rdf4j.lmdb.nativeScopeRestriction.enabled";
 
 	private final NativeLmdbQuerySource nativeSource;
 	private final boolean nativeEnabled;
@@ -96,6 +120,8 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	private volatile QueryOptimizerPipeline optimizerPipelineShadow;
 	private volatile boolean trackTimeShadow;
 	private volatile boolean trackResultSizeShadow;
+	/** The strategy that ran the optimizer: this one, or the one this view, worker or sibling was derived from. */
+	private volatile Object restrictionOwner = this;
 	private volatile LmdbNativeEvaluationStrategy genericOnlyView;
 	private volatile LmdbNativeEvaluationStrategy exactOriginView;
 	private final boolean requireExactOrigins;
@@ -339,6 +365,7 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 					view.setQueryExecutionPolicy(getQueryExecutionPolicy());
 					view.valuePositions = valuePositions;
 					view.scopedValuePositions = scopedValuePositions;
+					view.restrictionOwner = restrictionOwner;
 					if (optimizerPipelineShadow != null) {
 						view.setOptimizerPipeline(optimizerPipelineShadow);
 					}
@@ -382,6 +409,7 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 					view.setQueryExecutionPolicy(getQueryExecutionPolicy());
 					view.valuePositions = valuePositions;
 					view.scopedValuePositions = scopedValuePositions;
+					view.restrictionOwner = restrictionOwner;
 					if (optimizerPipelineShadow != null) {
 						view.setOptimizerPipeline(optimizerPipelineShadow);
 					}
@@ -431,6 +459,7 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 		worker.setQueryEvaluationMode(getQueryEvaluationMode());
 		worker.setQueryExecutionPolicy(getQueryExecutionPolicy());
 		worker.valuePositions = positions;
+		worker.restrictionOwner = restrictionOwner;
 		if (optimizerPipelineShadow != null) {
 			worker.setOptimizerPipeline(optimizerPipelineShadow);
 		}
@@ -493,6 +522,20 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 		}
 	}
 
+	/** Whether this store stages unbounded DISTINCT/ORDER BY collections on disk (iteration cache threshold). */
+	boolean stagesOnDisk() {
+		return iterationCacheSyncThresholdArg > 0;
+	}
+
+	/** The generic full sort (sorted runs on disk, merged) over native rows, for {@link #stagesOnDisk()}. */
+	QueryEvaluationStep diskStagedOrder(Order node, QueryEvaluationContext context, boolean stableKeys,
+			QueryEvaluationStep input) {
+		ValueComparator vcmp = new ValueComparator(getQueryExecutionPolicy());
+		vcmp.setStrict(getQueryEvaluationMode() == QueryEvaluationMode.STRICT);
+		OrderComparator cmp = new OrderComparator(this, node, vcmp, context, !stableKeys);
+		return new OrderQueryEvaluationStep(node, cmp, Long.MAX_VALUE, false, input, iterationCacheSyncThresholdArg);
+	}
+
 	@Override
 	public synchronized void setCollectionFactory(Supplier<CollectionFactory> collectionFactory) {
 		super.setCollectionFactory(collectionFactory);
@@ -550,7 +593,25 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	@Override
 	protected QueryEvaluationStep precompileFinalTupleResultExpr(TupleExpr expr, QueryEvaluationContext context) {
 		NativeValuePositionAnalysis positions = selectValuePositions(expr);
-		return withValuePositions(positions, () -> precompileWithPreparedValues(expr, context, true));
+		return withScopeRestrictionBoundaries(expr, context,
+				() -> withValuePositions(positions, () -> precompileWithPreparedValues(expr, context, true)));
+	}
+
+	/**
+	 * Binds the joins that stay with the ordinary evaluator's restriction join while {@code compile} prepares the root:
+	 * the final-result entry reaches the native compiler without {@link #precompileTupleExpr}, so it binds them too.
+	 */
+	private QueryEvaluationStep withScopeRestrictionBoundaries(TupleExpr expr, QueryEvaluationContext context,
+			java.util.function.Supplier<QueryEvaluationStep> compile) {
+		if (nativeEnabled && nativeSource != null && !forceRootGeneric && !scopeRestrictionBoundaries.isBound()
+				&& AdaptiveFilterEvaluationStep.includesScopeRestrictionRegion(context)) {
+			GraphJoinOptimization mode = getQueryExecutionPolicy().graphJoinOptimization();
+			if (mode == GraphJoinOptimization.AUTO || mode == GraphJoinOptimization.REQUIRE_RESTRICTED) {
+				var boundaries = ScopeRestrictionBoundaries.collect(expr, this);
+				return ScopedValue.where(scopeRestrictionBoundaries, boundaries).call(compile::get);
+			}
+		}
+		return compile.get();
 	}
 
 	@Override
@@ -739,6 +800,16 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 				&& context.getCorrelatedPathBindingNames().isEmpty()
 				&& !RemoteBNode.containsRemoteIdentity(graph.physicalGraph())
 				&& !TupleExprs.containsGraphBoundary(expression);
+	}
+
+	/**
+	 * Native GRAPH bodies are compiled by this strategy, not by the stock operators, so the generic GRAPH lowering and
+	 * named-quad access that assume standard body evaluation must not replace the native restriction route. The
+	 * inherited answer of the generic LMDB strategy only holds for that strategy's own class.
+	 */
+	@Override
+	protected boolean usesStandardGraphBodyEvaluation() {
+		return false;
 	}
 
 	private boolean keepsGraphRestrictionBoundary(TupleExpr expr, QueryEvaluationContext context) {

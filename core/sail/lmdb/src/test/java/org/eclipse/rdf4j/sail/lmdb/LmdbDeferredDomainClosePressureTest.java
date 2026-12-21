@@ -58,6 +58,10 @@ class LmdbDeferredDomainClosePressureTest {
 				.setPredicateGuaranteeIndexEnabled(true)
 				.setPredicateGuaranteeIndexAutoRebuild(true)
 				.setForceSync(true)
+				// The asynchronous cleanup worker runs idle passes that wait on the same dictionary barrier this test
+				// holds; close then (by design) refuses with "did not quiesce" before it reaches the probe under
+				// test. The subject here is the close probe, so the synchronous cleanup the test describes is pinned.
+				.setAsyncValueCleanup(false)
 				.setDirectAdjacencyEnabled(false)
 				.setValueOverlayEnabled(false);
 		ProbeStore store = new ProbeStore(directory, config, failSync);

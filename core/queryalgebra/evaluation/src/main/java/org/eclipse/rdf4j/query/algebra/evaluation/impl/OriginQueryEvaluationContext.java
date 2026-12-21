@@ -47,13 +47,33 @@ final class OriginQueryEvaluationContext implements QueryEvaluationContext {
 	}
 
 	@Override
+	public GraphCatalog getGraphCatalog() {
+		return delegate.getGraphCatalog();
+	}
+
+	@Override
 	public boolean allowsDirectVariableReads() {
 		return delegate.allowsDirectVariableReads();
 	}
 
 	@Override
+	public boolean allowsGraphBodySpeculation() {
+		return delegate.allowsGraphBodySpeculation();
+	}
+
+	@Override
 	public boolean canOmitUnusedStatementBindings() {
 		return delegate.canOmitUnusedStatementBindings();
+	}
+
+	@Override
+	public QueryEvaluationContext freshBindingSetFactory() {
+		return delegate.freshBindingSetFactory();
+	}
+
+	@Override
+	public boolean hasTransparentBinding(String name) {
+		return delegate.hasTransparentBinding(name);
 	}
 
 	@Override

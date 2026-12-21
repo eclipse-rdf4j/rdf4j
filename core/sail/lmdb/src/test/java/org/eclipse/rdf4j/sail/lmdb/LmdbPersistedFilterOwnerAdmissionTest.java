@@ -197,6 +197,68 @@ class LmdbPersistedFilterOwnerAdmissionTest {
 		assertArrayEquals(policy, Files.readAllBytes(directory.resolve("store.properties")));
 	}
 
+	/**
+	 * A plan served across a commit (USE_AND_REFRESH) carries contracts stamped at the older data epoch. What its
+	 * FILTER observes (rows in, rows passed, completeness) is a fact about the data the execution read, so it teaches
+	 * under the current identity; the operators' predictions are stale, so operators teach nothing until the refreshed
+	 * entry.
+	 */
+	@Test
+	void servedPlanAcrossACommitTeachesItsFilterButNotItsOperatorsUntilTheRefresh(@TempDir Path directory)
+			throws Exception {
+		try (Fixture fixture = Fixture.modern(directory)) {
+			fixture.load();
+			try (Compiled first = fixture.compile(PATTERN)) {
+				fixture.teach(first, 11L, 8L);
+				assertTrue(first.filter().getArg().isCostFeedbackCompletedActual(),
+						"at its own epoch the operator teaches");
+			}
+			fixture.commitMiss("urn:filter-owner:s:served");
+			fixture.ready();
+			fixture.awaitRefreshes();
+			try (Compiled served = fixture.compile(PATTERN)) {
+				assertEquals("USE_AND_REFRESH", served.lookup());
+				fixture.teach(served, 12L, 8L);
+				assertFalse(served.filter().getArg().isCostFeedbackCompletedActual(),
+						"an operator of a plan served across a commit must not teach from its stale prediction");
+			}
+			fixture.awaitRefreshes();
+			try (Compiled refreshed = fixture.compile(PATTERN)) {
+				assertNotEquals("USE_AND_REFRESH", refreshed.lookup());
+				assertEquals(fixture.expectedSubjects(12L, 8L), refreshed.subjects());
+				assertTrue(refreshed.filter().isCostFeedbackCompletedActual());
+				assertTrue(refreshed.filter().getArg().isCostFeedbackCompletedActual(),
+						"after the refresh the operator teaches again");
+				// one execution counted once: 12 inputs from the served run plus 12 from this one, never doubled
+				assertEstimate(fixture.filters().estimateLearnedSurface(refreshed.filter()), 8.0d / 12.0d, 24L, false);
+			}
+		}
+	}
+
+	@Test
+	void fiveExecutionsAfterACommitSettleOnTheRefreshedEntry(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = Fixture.modern(directory)) {
+			fixture.load();
+			try (Compiled first = fixture.compile(PATTERN)) {
+				fixture.teach(first, 11L, 8L);
+			}
+			fixture.commitMiss("urn:filter-owner:s:served");
+			fixture.ready();
+			List<String> lookups = new ArrayList<>();
+			for (int execution = 0; execution < 5; execution++) {
+				try (Compiled compiled = fixture.compile(PATTERN)) {
+					assertEquals(fixture.expectedSubjects(12L, 8L), compiled.subjects());
+					lookups.add(compiled.cacheHit() + "/" + compiled.lookup());
+					fixture.awaitRefreshes();
+				}
+			}
+			assertEquals("true/USE_AND_REFRESH", lookups.get(0));
+			for (int execution = 2; execution < 5; execution++) {
+				assertEquals(lookups.get(2), lookups.get(execution), "settled, no oscillation: " + lookups);
+			}
+		}
+	}
+
 	private static Path extract(Path evidence) throws Exception {
 		LmdbCompatibilityFixtures.extract("canonical-iri-format-2.zip", evidence);
 		return evidence.resolve("store");
@@ -240,7 +302,7 @@ class LmdbPersistedFilterOwnerAdmissionTest {
 	}
 
 	private record Compiled(SailDataset dataset, LmdbEvaluationStatistics statistics, Filter filter,
-			QueryEvaluationStep step) implements AutoCloseable {
+			QueryEvaluationStep step, String lookup, String cacheHit) implements AutoCloseable {
 		List<String> subjects() {
 			try (var rows = step.evaluate(EmptyBindingSet.getInstance())) {
 				return QueryResults.asList(rows).stream().map(row -> row.getValue("s").stringValue()).sorted().toList();
@@ -316,6 +378,21 @@ class LmdbPersistedFilterOwnerAdmissionTest {
 				connection.add(CanonicalIriCompatibilityProcess.CURRENT_SUBJECT,
 						CanonicalIriCompatibilityProcess.PREDICATE, CanonicalIriCompatibilityProcess.CURRENT_IRI);
 			}
+		}
+
+		void commitMiss(String subject) {
+			try (var connection = repository.getConnection()) {
+				connection.add(store.getValueFactory().createIRI(subject), store.getValueFactory().createIRI(predicate),
+						store.getValueFactory().createLiteral("miss"));
+			}
+		}
+
+		void awaitRefreshes() {
+			LmdbPlanCacheRevalidationLogDropTest.awaitRefreshesIdle(
+					((LmdbEvaluationStatistics) store.getBackingStore().getEvaluationStatistics())
+							.estimatorRuntime()
+							.frontierSettings()
+							.pipelinePlanCache());
 		}
 
 		void ready() throws Exception {
@@ -398,7 +475,9 @@ class LmdbPersistedFilterOwnerAdmissionTest {
 						.findFirst()
 						.orElseThrow();
 				descriptor(filter);
-				return new Compiled(dataset, statistics, filter, step);
+				return new Compiled(dataset, statistics, filter, step,
+						optimized.getStringMetricPlanned("optimizer.planCacheLookupOutcome"),
+						optimized.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"));
 			} catch (RuntimeException | Error failure) {
 				dataset.close();
 				throw failure;

@@ -118,9 +118,12 @@ class LmdbStatsLoggingTest {
 			}
 			committed = store.getLmdbStats();
 			committedRefCounts = readRefCountSnapshot(store.getBackingStore().valueStore());
-			assertThat(committedRefCounts.marker()).isNull();
+			// Startup writes the dirty integrity marker in its own transaction (ValueStore.beginStartupInitialization,
+			// on the thread that calls init()); until the clean close replaces it, an open store carries exactly that
+			// one metadata record next to its reference counts.
+			assertRefCountMarker(committedRefCounts, false);
 			assertThat(committed.valueDatabases().get("ref_counts").entries())
-					.isEqualTo((long) committedRefCounts.counts().size());
+					.isEqualTo((long) committedRefCounts.counts().size() + 1L);
 			assertThat(snapshots(Level.INFO)).hasSize(1);
 		} finally {
 			store.shutDown();

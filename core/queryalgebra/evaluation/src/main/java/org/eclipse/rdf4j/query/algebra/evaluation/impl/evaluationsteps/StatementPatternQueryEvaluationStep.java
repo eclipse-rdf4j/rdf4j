@@ -421,6 +421,25 @@ public class StatementPatternQueryEvaluationStep
 		return prepared == null ? bindings : prepared;
 	}
 
+	/**
+	 * A variable that stands for a caller's API binding (see BindingAssignerOptimizer) is a participant of the join
+	 * with the row this pattern receives: a producer that ran before this pattern, for example a VALUES block the join
+	 * order put first, may have bound the same name to another RDF term, and the two solutions are then incompatible.
+	 * Other value-carrying variables (finite anchors, same-term aliases, canonical lookup spellings) are lookup
+	 * restrictions only and keep the row's value, as ValuedProducerFixedOutputFactsTest pins.
+	 */
+	private boolean conflictsWithApiInput(BindingSet bindings) {
+		for (Var variable : parameterVariables) {
+			if (variable.hasApiInputOrigin()) {
+				Value bound = bindings.getValue(variable.getName());
+				if (bound != null && !bound.equals(variable.getValue())) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	BindingSet producedBindings(BindingSet bindings) {
 		return BindingSetOrigin.produced(bindings, producedNames(bindings));
 	}
@@ -583,7 +602,7 @@ public class StatementPatternQueryEvaluationStep
 					: BindingSetOrigin.with(bindings, BindingSetOrigin.of(bindings));
 		}
 		bindings = BindingSetOrigin.materializeParameters(bindings, parameterVariables, context);
-		if (emptyGraph || unboundTest.test(bindings)
+		if (emptyGraph || conflictsWithApiInput(bindings) || unboundTest.test(bindings)
 				|| subjectSlot >= 0 && frame.unboundOnly(subjectSlot)
 				|| predicateSlot >= 0 && frame.unboundOnly(predicateSlot)
 				|| objectSlot >= 0 && frame.unboundOnly(objectSlot)) {
@@ -692,7 +711,7 @@ public class StatementPatternQueryEvaluationStep
 					: BindingSetOrigin.with(bindings, BindingSetOrigin.of(bindings));
 		}
 		bindings = BindingSetOrigin.materializeParameters(bindings, parameterVariables, context);
-		if (emptyGraph || !hasCompatibleInheritedContext(bindings)) {
+		if (emptyGraph || conflictsWithApiInput(bindings) || !hasCompatibleInheritedContext(bindings)) {
 			return QueryEvaluationStep.EMPTY_ITERATION;
 		} else if (bindings.isEmpty()) {
 			ConvertStatementToBindingSetIterator iteration = getIteration();
@@ -906,7 +925,7 @@ public class StatementPatternQueryEvaluationStep
 					: BindingSetOrigin.with(bindings, BindingSetOrigin.of(bindings));
 		}
 		bindings = BindingSetOrigin.materializeParameters(bindings, parameterVariables, context);
-		if (emptyGraph || !hasCompatibleInheritedContext(bindings)) {
+		if (emptyGraph || conflictsWithApiInput(bindings) || !hasCompatibleInheritedContext(bindings)) {
 			return false;
 		}
 		if (unboundTest.test(bindings)) {

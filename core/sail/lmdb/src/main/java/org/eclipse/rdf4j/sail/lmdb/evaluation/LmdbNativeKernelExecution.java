@@ -1071,6 +1071,11 @@ final class LmdbNativeKernelExecution {
 			LmdbNativeAttemptMetrics.captureDecline(tag, "The compiled input has no operator fusion opportunity");
 			LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeAttemptMetrics.PATH_IR_KERNEL,
 					"no-fusion-opportunity");
+			if (!LmdbNativeAttemptMetrics.PATH_IR_KERNEL.equals(tag)) {
+				// The interpreted and parallel tiers decline for the same plan reason: publish the same code, not
+				// only the explanation sentence, so that decline readers classify them alike.
+				LmdbNativeAttemptMetrics.recordDecline(originalExpr, tag, "no-fusion-opportunity");
+			}
 			return null;
 		}
 		boolean tierAvailable = interpretedTier ? LmdbNativeKernelInterpreter.enabled() : janinoAdmitted(arg);

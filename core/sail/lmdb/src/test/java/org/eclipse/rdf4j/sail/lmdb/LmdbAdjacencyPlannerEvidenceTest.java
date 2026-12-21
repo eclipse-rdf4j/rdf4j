@@ -22,7 +22,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -56,8 +58,55 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
+// The AUTO search stops at its allowance on the 2 ms wall clock, before it has applied the proof-derived EmptySet
+// alternative to the filter; the work clock makes the search outcome repeatable.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbAdjacencyPlannerEvidenceTest {
+	@Test
+	void afterAnAdjacencyRebuildTheFamilyIsServedFromTheCacheAgain(@TempDir Path root) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var predicate = vf.createIRI("urn:adjacency-planning:cached-subject");
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setSketchEstimatorEnabled(false)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
+				.setOptimizerSamplingEnabled(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyBuildOnStart(false);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(root.toFile(), config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			var adjacency = store.getBackingStore().directAdjacencyStore();
+			adjacency.pauseApplierForTest(true);
+			connection.add(vf.createIRI("urn:adjacency-planning:known-subject"), predicate, vf.createLiteral(7));
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30L, TimeUnit.SECONDS);
+			String query = "SELECT ?s WHERE { ?s <" + predicate + "> ?o FILTER(isBlank(?s)) }";
+			optimized(connection, query);
+			assertEquals("USE",
+					optimized(connection, query).getStringMetricPlanned("optimizer.planCacheLookupOutcome"));
+			assertTrue(adjacency.rebuildNowForTest());
+			// The store no longer changes. Whatever the first lookup after the new evidence answers, a family that
+			// is replaced or refreshed must be served again within a few lookups: it must not stay undecidable.
+			List<String> outcomes = new ArrayList<>();
+			boolean served = false;
+			for (int lookup = 0; lookup < 8 && !served; lookup++) {
+				TupleExpr plan = optimized(connection, query);
+				outcomes.add(plan.getStringMetricPlanned("optimizer.pipelinePlanCacheHit") + "/"
+						+ plan.getStringMetricPlanned("optimizer.planCacheLookupOutcome") + "/"
+						+ plan.getStringMetricPlanned("optimizer.planCacheRefreshReason"));
+				served = "true".equals(plan.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"));
+			}
+			assertTrue(served, "an unchanged store must be served from the plan cache again: " + outcomes);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	@Test
 	void detachedPlannerCanAcquireANewSubjectProof(@TempDir Path root) throws Exception {
 		var vf = SimpleValueFactory.getInstance();
@@ -87,8 +136,10 @@ class LmdbAdjacencyPlannerEvidenceTest {
 					() -> cacheState(hot, store));
 			assertTrue(adjacency.rebuildNowForTest());
 			assertEquals(1L, adjacencyObjectDomain(store, predicate).orElseThrow());
-			assertEquals("USE_AND_REFRESH",
-					optimized(connection, query).getStringMetricPlanned("optimizer.planCacheLookupOutcome"));
+			TupleExpr revised = optimized(connection, query);
+			assertEquals("USE_AND_REFRESH", revised.getStringMetricPlanned("optimizer.planCacheLookupOutcome"),
+					() -> "hot completion=" + hot.getStringMetricPlanned("optimizer.planCacheSearchCompletion") + " "
+							+ cacheState(revised, store));
 			var refreshed = LmdbPlannerAwait.awaitDetachedPlanRefreshPlan(() -> optimized(connection, query));
 			assertTrue(refreshed.toString().contains("EmptySet"),
 					"the refreshed snapshot supplied the new subject proof");

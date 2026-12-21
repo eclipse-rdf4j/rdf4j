@@ -45,6 +45,32 @@ class LmdbNativeParallelAggregationCacheCleanupTest {
 		checkWorkerCache(true, cancelled);
 	}
 
+	/** The parallel owner is `it.withArg(...)`: every copy of an iteration keeps its terminal-result grant. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void everyCopyOfAnIterationKeepsItsTerminalResultGrant(boolean granted) throws Exception {
+		DictionarySource backing = new DictionarySource(Map.of());
+		SyntheticValueSource source = new SyntheticValueSource(backing, PlanValueCatalog.EMPTY).forEvaluation();
+		try {
+			NativeSlotLayout layout = new NativeSlotLayout(Map.of("value", 0), null);
+			layout.freeze(List.of("value"));
+			PatternPlan root = new PatternPlan(Term.constant(1L), Term.constant(7L), Term.slot(0), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, 3D);
+			MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { root }, new MaskedFilter[0]);
+			AggregateSpec[] aggregates = { AggregateSpec.slot("minimum", 0, false, AggKind.MIN) };
+			NativeGroupIteration iteration = new NativeGroupIteration(source, plan, layout, new int[0], aggregates,
+					false, EmptyBindingSet.getInstance(), null, null, false, false, null, null, 0L, null, null, null,
+					null, null, null, granted);
+			assertThat(iteration.terminalResultHandoff).isEqualTo(granted);
+			assertThat(iteration.withArg(plan).terminalResultHandoff).as("parallel owner").isEqualTo(granted);
+			assertThat(iteration.withFilterAttempt(new NativeFilterLease()).terminalResultHandoff)
+					.as("filter attempt copy")
+					.isEqualTo(granted);
+		} finally {
+			source.executionContext().close();
+		}
+	}
+
 	private void checkWorkerCache(boolean stop, boolean cancelled) throws Exception {
 		LmdbQueryMemoryManager previousManager = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);

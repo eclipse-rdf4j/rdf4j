@@ -126,7 +126,7 @@ final class LmdbAdmittedFrontierRead {
 		requireCurrent();
 		requirePlane(probe);
 		budget.requireWork();
-		double result = view.estimateProjectedDistinct(probe, component);
+		double result = LmdbPlanningMemo.projectedDistinct(runtime, view, probe, component);
 		requireCurrent();
 		return result;
 	}

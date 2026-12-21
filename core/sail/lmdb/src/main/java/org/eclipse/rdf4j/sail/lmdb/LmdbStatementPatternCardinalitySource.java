@@ -69,7 +69,50 @@ final class LmdbStatementPatternCardinalitySource {
 	}
 
 	double estimateForPlanning(StatementPattern pattern) {
+		if (pattern != null && pattern.getScope() == StatementPattern.Scope.NAMED_CONTEXTS
+				&& constantValue(pattern.getContextVar()) == null) {
+			double named = estimateNamedContextsForPlanning(pattern);
+			if (named >= 0.0d) {
+				return named;
+			}
+		}
 		return estimate(pattern, true);
+	}
+
+	/**
+	 * Rows of a pattern over the named contexts only: every context's rows minus the default context's rows. A count
+	 * over all contexts also holds the default graph's quads and would over-count {@code GRAPH ?g}. Returns a negative
+	 * value when the difference cannot be formed, in which case the all-contexts count stays an upper bound.
+	 */
+	private double estimateNamedContextsForPlanning(StatementPattern pattern) {
+		if (repeatedComponentPairMask(pattern) != 0) {
+			return -1.0d;
+		}
+		Value subj = constantValue(pattern.getSubjectVar());
+		Value pred = constantValue(pattern.getPredicateVar());
+		Value obj = constantValue(pattern.getObjectVar());
+		if (!(subj instanceof Resource)) {
+			subj = null;
+		}
+		if (!(pred instanceof IRI)) {
+			pred = null;
+		}
+		try {
+			long subjId = resolveId(subj);
+			long predId = resolveId(pred);
+			long objId = resolveId(obj);
+			if (subjId == Long.MIN_VALUE || predId == Long.MIN_VALUE || objId == Long.MIN_VALUE) {
+				return 0.0d;
+			}
+			LmdbPlanningCardinality all = qualifiedIds(subjId, predId, objId, LmdbValue.UNKNOWN_ID, true);
+			LmdbPlanningCardinality inDefaultGraph = qualifiedIds(subjId, predId, objId, 0L, true);
+			if (all == null || inDefaultGraph == null) {
+				return -1.0d;
+			}
+			return Math.max(0.0d, all.rows() - inDefaultGraph.rows());
+		} catch (IOException | RuntimeException e) {
+			return -1.0d;
+		}
 	}
 
 	/**

@@ -39,16 +39,34 @@ final class LmdbPropertyPathEstimator {
 	static final String PLANNED_PATH_CANDIDATE_ROWS = "plannedPathCandidateRows";
 	static final String PLANNED_PATH_STEP_LOOKUPS = "plannedPathStepLookups";
 	static final String PLANNED_PATH_EXPANSION_ITERATIONS = "plannedPathExpansionIterations";
+	/**
+	 * {@code false} restores the earlier price of an unbound zero-or-more path, whose zero-length arm was counted over
+	 * the endpoints of the path's own edges only.
+	 */
+	static final String ZERO_LENGTH_NODE_DOMAIN_PROPERTY = "rdf4j.optimizer.lmdb.zeroLengthNodeDomainEstimate";
 
 	List<EstimateCandidate> candidates(ArbitraryLengthPath path, StatementPattern step,
 			List<EstimateCandidate> directCandidates, EstimateContext context,
 			double subjectDistinct, double objectDistinct) {
+		return candidates(path, step, directCandidates, context, subjectDistinct, objectDistinct, null);
+	}
+
+	List<EstimateCandidate> candidates(ArbitraryLengthPath path, StatementPattern step,
+			List<EstimateCandidate> directCandidates, EstimateContext context,
+			double subjectDistinct, double objectDistinct, Supplier<EndpointDomain> storeDomain) {
 		if (step == null || directCandidates == null || directCandidates.isEmpty()) {
 			return List.of(heuristic(path, context));
 		}
 		boolean subjectBound = bound(path.getSubjectVar(), context);
 		boolean objectBound = bound(path.getObjectVar(), context);
 		boolean identityGuaranteed = sameEndpoint(path.getSubjectVar(), path.getObjectVar());
+		// The zero-length arm of a zero-or-more path with both endpoints free yields every node of the store once, not
+		// only the endpoints of the path's own edges. The count is an upper estimate (NaN when unknown): it enters the
+		// point estimate, the upper bound and the work, and never the lower bound.
+		double nodes = path.getMinLength() == 0L && !subjectBound && !objectBound && storeDomain != null
+				&& !"false".equalsIgnoreCase(System.getProperty(ZERO_LENGTH_NODE_DOMAIN_PROPERTY))
+						? storeDomain.get().nodes()
+						: Double.NaN;
 		List<EstimateCandidate> result = new ArrayList<>(directCandidates.size());
 		for (EstimateCandidate direct : directCandidates) {
 			RowEvidence directRows = direct.evidence();
@@ -60,15 +78,16 @@ final class LmdbPropertyPathEstimator {
 					directRows.estimate());
 			double rows = rows(directRows.estimate(), path.getMinLength(), distinctSubjects, distinctObjects,
 					subjectBound, objectBound, context.invocationCount(), identityGuaranteed,
-					pointFirstStep);
+					pointFirstStep, nodes);
 			ArbitraryPathWork work = pathWork(directRows.estimate(), path.getMinLength(), distinctSubjects,
-					distinctObjects, subjectBound, objectBound, context.invocationCount(), pointFirstStep);
+					distinctObjects, subjectBound, objectBound, context.invocationCount(), pointFirstStep, nodes);
 			double lower = Math.min(rows, rows(directRows.lowerBound(), path.getMinLength(), distinctSubjects,
 					distinctObjects, subjectBound, objectBound, context.invocationCount(), identityGuaranteed,
-					scaledFirstStep(conditionedFirstStep, directRows.estimate(), directRows.lowerBound())));
+					scaledFirstStep(conditionedFirstStep, directRows.estimate(), directRows.lowerBound()),
+					Double.NaN));
 			double conditionedUpper = rows(directRows.upperBound(), path.getMinLength(), distinctSubjects,
 					distinctObjects, subjectBound, objectBound, context.invocationCount(), identityGuaranteed,
-					scaledFirstStep(conditionedFirstStep, directRows.estimate(), directRows.upperBound()));
+					scaledFirstStep(conditionedFirstStep, directRows.estimate(), directRows.upperBound()), nodes);
 			/*
 			 * The pair-conditioned point estimate may be far tighter than the global reachability model. Keep the
 			 * latter as the uncertainty ceiling: a direct-edge sketch cannot prove that longer paths add no endpoint
@@ -76,14 +95,17 @@ final class LmdbPropertyPathEstimator {
 			 */
 			double globalUpper = rows(directRows.upperBound(), path.getMinLength(), distinctSubjects,
 					distinctObjects, subjectBound, objectBound, context.invocationCount(), identityGuaranteed,
-					Double.NaN);
+					Double.NaN, nodes);
 			double upper = Math.max(rows, Math.max(conditionedUpper, globalUpper));
 			boolean complete = path.getMinLength() > 0L && exactZero(directRows);
 			RowEvidence evidence = new RowEvidence(rows, lower, upper,
 					complete ? 1.0d : directRows.confidence() * 0.75d, complete, context.snapshotIdentity(),
 					context.snapshotVersion(), SOURCE);
+			// Every node is an endpoint of its own identity row.
 			BagEstimate estimate = withPathWork(bag(path.getSubjectVar(), path.getObjectVar(), rows,
-					distinctSubjects, distinctObjects, subjectBound, objectBound, context, SOURCE), work);
+					nodes > distinctSubjects ? nodes : distinctSubjects,
+					nodes > distinctObjects ? nodes : distinctObjects, subjectBound, objectBound, context, SOURCE),
+					work);
 			result.add(new EstimateCandidate(estimate, evidence,
 					direct.kind(),
 					direct.freshness(), subjectBound || objectBound ? RowScope.FOR_CONTEXT : RowScope.PER_INVOCATION));
@@ -172,6 +194,15 @@ final class LmdbPropertyPathEstimator {
 			return positive(Double.isFinite(objectEstimate) ? objectEstimate : statementPoint);
 		}
 
+		/**
+		 * An upper estimate of the nodes of the population: a node is a subject or an object, so the distinct subjects
+		 * and the distinct objects together bound them, and a term in both roles is counted twice. Without a distinct
+		 * count a role falls back to one endpoint per statement.
+		 */
+		double nodes() {
+			return saturatingAdd(subjectPoint(), objectPoint());
+		}
+
 		EstimateCandidate.Kind kind() {
 			return Double.isFinite(subjectEstimate) || Double.isFinite(objectEstimate)
 					? EstimateCandidate.Kind.SYNOPSIS
@@ -181,7 +212,7 @@ final class LmdbPropertyPathEstimator {
 
 	private static double rows(double directRows, long minLength, double distinctSubjects, double distinctObjects,
 			boolean subjectBound, boolean objectBound, double invocationCount, boolean identityGuaranteed,
-			double conditionedFirstStep) {
+			double conditionedFirstStep, double zeroLengthNodes) {
 		double direct = finiteNonNegative(directRows);
 		double subjectDomain = positive(distinctSubjects);
 		double objectDomain = positive(distinctObjects);
@@ -236,6 +267,10 @@ final class LmdbPropertyPathEstimator {
 		}
 		double pairCap = saturatingMultiply(subjectDomain, objectDomain);
 		result = Math.min(result, Math.min(pairCap, saturatingMultiply(Math.max(direct, domain), 4.0d)));
+		if (minLength == 0L && !subjectBound && !objectBound && zeroLengthNodes > domain) {
+			// The endpoints of the path's own edges are counted above; every other node adds its identity row.
+			result = saturatingAdd(result, zeroLengthNodes - domain);
+		}
 		if (subjectBound && objectBound) {
 			double perInvocation = Math.min(1.0d, result / Math.max(1.0d, pairCap));
 			if (minLength == 0L && identityGuaranteed) {
@@ -249,6 +284,13 @@ final class LmdbPropertyPathEstimator {
 	static ArbitraryPathWork pathWork(double directRows, long minLength, double distinctSubjects,
 			double distinctObjects, boolean subjectBound, boolean objectBound, double invocationCount,
 			double conditionedFirstStep) {
+		return pathWork(directRows, minLength, distinctSubjects, distinctObjects, subjectBound, objectBound,
+				invocationCount, conditionedFirstStep, Double.NaN);
+	}
+
+	private static ArbitraryPathWork pathWork(double directRows, long minLength, double distinctSubjects,
+			double distinctObjects, boolean subjectBound, boolean objectBound, double invocationCount,
+			double conditionedFirstStep, double zeroLengthNodes) {
 		double direct = finiteNonNegative(directRows);
 		double subjectDomain = positive(distinctSubjects);
 		double objectDomain = positive(distinctObjects);
@@ -284,7 +326,8 @@ final class LmdbPropertyPathEstimator {
 			double modelCap = Math.min(pairCap, saturatingMultiply(Math.max(direct, domain), 4.0d));
 			candidateRows = reachableCandidateRows(direct, fanout, minLength, modelCap);
 			initialLookups = 1.0d;
-			identityIterations = minLength == 0L ? 1.0d : 0.0d;
+			// With both endpoints free the zero-length arm visits every node once.
+			identityIterations = minLength == 0L ? zeroLengthNodes > 1.0d ? zeroLengthNodes : 1.0d : 0.0d;
 		}
 		double stepLookups = saturatingAdd(initialLookups, candidateRows);
 		return new ArbitraryPathWork(candidateRows, stepLookups,

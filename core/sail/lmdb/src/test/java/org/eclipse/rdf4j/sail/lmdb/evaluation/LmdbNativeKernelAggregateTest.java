@@ -875,7 +875,7 @@ public class LmdbNativeKernelAggregateTest {
 	}
 
 	@Test
-	public void twoKeyZeroPayloadHashJoinMatchesGeneric() {
+	public void twoKeyZeroPayloadHashJoinMatchesGeneric() throws Exception {
 		String hashRows = System.setProperty("rdf4j.lmdb.nativeHashJoin.minRows", "0");
 		String hashEnabled = System.setProperty(LmdbNativeHashJoin.ENABLED_PROPERTY, "true");
 		String factorized = System.setProperty("rdf4j.lmdb.factorizedRows.enabled", "false");
@@ -886,16 +886,52 @@ public class LmdbNativeKernelAggregateTest {
 		// The interpreter is off, so the compiled tier is the only kernel candidate; compile synchronously so that
 		// forcing it does not meet a pending compile on the first open.
 		String synchronous = System.setProperty(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true");
+		File privateDir = null;
+		SailRepository hashRepository = null;
 		try {
-			List<String> expected = genericRows(HASH_JOIN_TWO_KEY_QUERY);
-			warmRowSeeds();
+			// The planner anchors a variable that the adjacency index proves to range over a few keys (here the nine
+			// subjects of ex:knows) with a VALUES driver, and a three-child join is not a two-pattern hash join. The
+			// proof exists once the adjacency base serves the subject domain, which this test's own warm-up (keyed
+			// probes) and the shared store's state decide. A store without direct adjacency gives no such proof, so the
+			// two-pattern join the hash lowering is about is the plan on every run.
+			privateDir = Files.createTempDirectory("rdf4j-hash-join").toFile();
+			hashRepository = new SailRepository(new LmdbStore(privateDir, new LmdbStoreConfig("spoc,ospc,psoc,posc")
+					.setNativeEvaluationEnabled(true)
+					.setDirectAdjacencyEnabled(false)
+					.setForceSync(false)));
+			hashRepository.init();
+			ValueFactory vf = SimpleValueFactory.getInstance();
+			try (SailRepositoryConnection connection = hashRepository.getConnection()) {
+				connection.begin();
+				int[][] edges = { { 0, 1 }, { 1, 2 }, { 2, 0 }, { 3, 4 }, { 4, 5 }, { 5, 3 }, { 6, 7 }, { 7, 8 },
+						{ 0, 3 }, { 1, 4 }, { 8, 0 } };
+				for (int[] edge : edges) {
+					connection.add(vf.createIRI(EX + "p" + edge[0]), vf.createIRI(EX + "knows"),
+							vf.createIRI(EX + "p" + edge[1]));
+				}
+				connection.commit();
+			}
+			System.setProperty(NATIVE_FLAG, "false");
+			List<String> expected;
+			try {
+				expected = rows(hashRepository, HASH_JOIN_TWO_KEY_QUERY, null);
+			} finally {
+				System.setProperty(NATIVE_FLAG, "true");
+			}
 			for (int round = 0; round < 300 && KernelExecutionTestAccess.hashJoinLowerings() == 0L; round++) {
-				rows(HASH_JOIN_TWO_KEY_QUERY, LmdbNativeAttemptMetrics.PATH_IR_KERNEL);
+				rows(hashRepository, HASH_JOIN_TWO_KEY_QUERY, LmdbNativeAttemptMetrics.PATH_IR_KERNEL);
 			}
 			assertTrue(KernelExecutionTestAccess.hashJoinLowerings() > 0L,
-					"the two-key join was not lowered through HashBuild/HashProbe");
-			assertEquals(expected, rows(HASH_JOIN_TWO_KEY_QUERY));
+					"the two-key join was not lowered through HashBuild/HashProbe (planned="
+							+ KernelExecutionTestAccess.planned() + ", declined="
+							+ KernelExecutionTestAccess.declined() + ", opened="
+							+ KernelExecutionTestAccess.opened() + ")");
+			assertEquals(expected, rows(hashRepository, HASH_JOIN_TWO_KEY_QUERY, null));
 		} finally {
+			if (hashRepository != null) {
+				hashRepository.shutDown();
+			}
+			FileUtils.deleteQuietly(privateDir);
 			restoreProperty(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, synchronous);
 			restoreProperty("rdf4j.lmdb.nativeHashJoin.minRows", hashRows);
 			restoreProperty(LmdbNativeHashJoin.ENABLED_PROPERTY, hashEnabled);
@@ -1012,7 +1048,7 @@ public class LmdbNativeKernelAggregateTest {
 	public void orderByLimitUsesTheSemanticNativeTopK() throws Exception {
 		List<String> expected = genericOrderedRows(ORDER_LIMIT_QUERY);
 		assertEquals(3, expected.size(), "fixture must fill the LIMIT, got " + expected);
-		assertSemanticOrderedRows(ORDER_LIMIT_QUERY, expected);
+		assertSemanticOrderedRows(ORDER_LIMIT_QUERY, expected, LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K);
 	}
 
 	@Test
@@ -1026,7 +1062,7 @@ public class LmdbNativeKernelAggregateTest {
 	public void orderByWithoutLimitUsesTheSemanticNativeFullSort() throws Exception {
 		List<String> expected = genericOrderedRows(ORDER_NO_LIMIT_QUERY);
 		assertEquals(8, expected.size(), "fixture must produce the full ordered sequence");
-		assertSemanticOrderedRows(ORDER_NO_LIMIT_QUERY, expected);
+		assertSemanticOrderedRows(ORDER_NO_LIMIT_QUERY, expected, LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT);
 	}
 
 	@Test
@@ -1110,8 +1146,12 @@ public class LmdbNativeKernelAggregateTest {
 	}
 
 	private List<String> rows(String query, String forcedStrategy) {
+		return rows(repository, query, forcedStrategy);
+	}
+
+	private static List<String> rows(SailRepository target, String query, String forcedStrategy) {
 		List<String> result = new ArrayList<>();
-		try (SailRepositoryConnection connection = repository.getConnection()) {
+		try (SailRepositoryConnection connection = target.getConnection()) {
 			SailTupleQuery preparedQuery = (SailTupleQuery) connection.prepareTupleQuery(QueryLanguage.SPARQL, query);
 			preparedQuery.setForcedLmdbExecutionStrategy(forcedStrategy);
 			try (TupleQueryResult tupleResult = preparedQuery.evaluate()) {
@@ -1184,6 +1224,11 @@ public class LmdbNativeKernelAggregateTest {
 
 	/** Proves the safe native sort path without relying on a doomed ordered kernel's lowering counters. */
 	private void assertSemanticOrderedRows(String query, List<String> expected) throws Exception {
+		assertSemanticOrderedRows(query, expected, null);
+	}
+
+	private void assertSemanticOrderedRows(String query, List<String> expected, String expectedSort)
+			throws Exception {
 		warmRowSeeds();
 		long hostedBefore = KernelExecutionTestAccess.hostedGenericCompiles();
 		long islandsBefore = KernelExecutionTestAccess.islandCompiles();
@@ -1202,8 +1247,19 @@ public class LmdbNativeKernelAggregateTest {
 				.filter(LmdbNativeDecisionTestAccess.Captured::admitted)
 				.anyMatch(candidate -> candidate.id().startsWith(LmdbNativeAttemptMetrics.PATH_IR_KERNEL)),
 				"emitted sort keys must not offer non-resumable ordered row kernels");
-		assertFalse(selections.stream().anyMatch(selection -> "ORDER".equals(selection.point())),
-				"with factorization disabled the direct semantic materializer owns sorting");
+		// The semantic native sort is itself the selected ORDER strategy since the measured selector (855a77e816):
+		// exactly one, and never the factorized or a kernel sort that factorization or the row kernels would offer.
+		List<String> sorts = selections.stream()
+				.filter(selection -> "ORDER".equals(selection.point()))
+				.map(LmdbNativeDecisionTestAccess.Selected::id)
+				.toList();
+		assertEquals(1, sorts.size(), "one ORDER selection: " + sorts);
+		assertTrue(LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K.equals(sorts.get(0))
+				|| LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT.equals(sorts.get(0)),
+				"with factorization disabled the direct semantic materializer owns sorting: " + sorts);
+		if (expectedSort != null) {
+			assertEquals(expectedSort, sorts.get(0), "the sort strategy this query shape selects");
+		}
 		assertEquals(1L, selections.stream().filter(selection -> "ROW".equals(selection.point())).count(),
 				"the semantic sort must open its real native row producer");
 		assertEquals(modsBefore, KernelExecutionTestAccess.outputModsLowerings(),

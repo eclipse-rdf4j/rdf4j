@@ -121,9 +121,46 @@ final class PackedIncumbentSearch {
 		joinEnumerator.bindProviderWork(providerWork);
 	}
 
+	/**
+	 * For each canonical relation whose group has a proved-empty alternative (an EMPTY_SET carrying the
+	 * predicate-range-empty proof), the id of that alternative; 0 otherwise. A proof of emptiness is not one more
+	 * costed alternative: every other alternative of the group is dominated for every continuation, so the group is
+	 * settled before any search clock can stop the search, and parents are costed against zero rows.
+	 */
+	private int[] provedEmptyAlternatives() {
+		int[] alternatives = null;
+		for (int id = 1; id <= query.relationCount(); id++) {
+			if (query.relOperator(id) == PackedRelOp.EMPTY_SET
+					&& (query.relRuleMask(id) & PackedRuleProofs.PREDICATE_RANGE_EMPTY) != 0L
+					&& !isCanonicalRelation(id)) {
+				if (alternatives == null) {
+					alternatives = new int[query.relationCount() + 1];
+				}
+				int canonical = query.relGroup(id);
+				if (alternatives[canonical] == 0 && query.relOperator(canonical) != PackedRelOp.EMPTY_SET) {
+					alternatives[canonical] = id;
+				}
+			}
+		}
+		return alternatives;
+	}
+
+	/** Kill switch for the settling rule (default on). */
+	static final String PROVED_EMPTY_SETTLING_PROPERTY = "rdf4j.optimizer.lmdb.cascades.provedEmptySettling";
+
+	private static boolean provedEmptySettlingDisabled() {
+		return "false".equalsIgnoreCase(System.getProperty(PROVED_EMPTY_SETTLING_PROPERTY));
+	}
+
+	private boolean settledEmpty(int[] provedEmpty, int logicalExpressionId) {
+		return provedEmpty != null && provedEmpty[query.relGroup(logicalExpressionId)] != 0;
+	}
+
 	int build() {
 		int anyPropertyId = memo.anyPropertyId();
 		int rootWinnerId = 0;
+		int[] provedEmpty = hasLogicalAlternatives && !provedEmptySettlingDisabled() ? provedEmptyAlternatives()
+				: null;
 		boolean[] prioritizedCanonicalJoinRegions = null;
 		int prioritizedCanonicalJoinRegion = 0;
 		boolean[] prioritizedCanonicalCorrelatedRegions = null;
@@ -163,6 +200,11 @@ final class PackedIncumbentSearch {
 			 * The canonical child-before-parent tree establishes one executable incumbent for every group. Contextual
 			 * candidates are costed by the hypergraph pass below after all of their factor inputs exist.
 			 */
+			if (provedEmpty != null && provedEmpty[logicalExpressionId] != 0) {
+				// Settled: the group's incumbent is its proved-empty alternative, offered before anything else.
+				rootWinnerId = offerLogicalImplementation(provedEmpty[logicalExpressionId], anyPropertyId, false);
+				continue;
+			}
 			int groupId = logicalGroupId(logicalExpressionId);
 			int preparedWinnerId = resumingDetachedCheckpoint
 					? preparedWinnerForExpression(logicalExpressionId, anyPropertyId)
@@ -211,7 +253,7 @@ final class PackedIncumbentSearch {
 			 * spend a bounded budget before that exact correlated search space even exists.
 			 */
 			for (int logicalExpressionId = 1; logicalExpressionId <= query.relationCount(); logicalExpressionId++) {
-				if (isCanonicalRelation(logicalExpressionId)) {
+				if (isCanonicalRelation(logicalExpressionId) || settledEmpty(provedEmpty, logicalExpressionId)) {
 					continue;
 				}
 				int preparedWinnerId = resumingDetachedCheckpoint
@@ -242,7 +284,7 @@ final class PackedIncumbentSearch {
 			 * dependency worklist below then propagates any late group improvement through arbitrary operator nesting.
 			 */
 			for (int logicalExpressionId = 1; logicalExpressionId <= query.relationCount(); logicalExpressionId++) {
-				if (query.relChildCount(logicalExpressionId) == 0) {
+				if (query.relChildCount(logicalExpressionId) == 0 || settledEmpty(provedEmpty, logicalExpressionId)) {
 					continue;
 				}
 				boolean correlatedPredicate = isCorrelatedPredicateOperator(query.relOperator(logicalExpressionId));

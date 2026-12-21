@@ -72,6 +72,10 @@ public class LmdbFrontierPlanningBenchmark {
 	private static final int MIDDLE_ROWS = 1_024;
 	private static final int RIGHT_ROWS = 256;
 
+	public static String multiBridgeQuery() {
+		return MULTI_BRIDGE_QUERY;
+	}
+
 	@Benchmark
 	public int estimateMultiBridge(PlanningState state) {
 		try (LmdbBenchmarkQueryPlan plan = LmdbBenchmarkQueryPlan.prepare(
@@ -97,12 +101,26 @@ public class LmdbFrontierPlanningBenchmark {
 		@Param({ "COMPLETE" })
 		public PlanningExpectation planningExpectation = PlanningExpectation.COMPLETE;
 
+		/** Index configuration of the fixture store; the measurement test also plans the query on spoc,posc. */
+		public String indexes = "spoc,ospc";
+
+		/** When not negative, the Frontier cache evidence budget (zero switches the planner caches off). */
+		public long cacheBudget = -1L;
+
 		private File storeDirectory;
 		private LmdbStore store;
 		private SailRepository repository;
 		private SailRepositoryConnection connection;
 		private long uncachedQueryOrdinal;
 		private final PlanningReceiptCounts planningReceipts = new PlanningReceiptCounts();
+
+		public LmdbStore store() {
+			return store;
+		}
+
+		public SailRepositoryConnection connection() {
+			return connection;
+		}
 
 		private void observePlanning(PlanningReceipt receipt, boolean freshPathRequired) {
 			planningReceipts.record(receipt);
@@ -120,10 +138,13 @@ public class LmdbFrontierPlanningBenchmark {
 		@Setup(Level.Trial)
 		public void setup() throws IOException {
 			storeDirectory = Files.createTempDirectory("rdf4j-frontier-planning-jmh-").toFile();
-			LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc")
+			LmdbStoreConfig config = new LmdbStoreConfig(indexes)
 					.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 					.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L)
 					.setFrontierHeapBudgetBytes(32L * 1024L * 1024L);
+			if (cacheBudget >= 0L) {
+				config.setFrontierCacheEvidenceBudgetBytes(cacheBudget);
+			}
 
 			store = new LmdbStore(storeDirectory, config);
 			repository = new SailRepository(store);

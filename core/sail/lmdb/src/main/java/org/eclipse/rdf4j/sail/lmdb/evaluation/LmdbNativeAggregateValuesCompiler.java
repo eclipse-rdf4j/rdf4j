@@ -425,13 +425,14 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			if (value == null) {
 				return null;
 			}
-			logicalProbeCount++;
 			long id = idOf(value, layout.positionMask(variable));
 			if (id == UNKNOWN) {
 				// A dictionary value absent from the current snapshot cannot match a statement. Dropping it is
 				// equivalent to the optimizer-produced VALUES join and keeps mixed present/missing domains useful.
+				// It never reaches the physical probe stage, so it is not a probe in the telemetry either.
 				continue;
 			}
+			logicalProbeCount++;
 			if (value instanceof Literal literal && literal.getLanguage().isPresent()) {
 				// tag case is observable in the produced binding while the store mints one id per spelling
 				return null;

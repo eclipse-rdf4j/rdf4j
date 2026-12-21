@@ -382,7 +382,11 @@ public final class PackedCascadesPlanner {
 					rangeProvider, executionCodec);
 		}
 		PackedPlanCache.Fingerprint fingerprint = cache.fingerprint(tupleExpr, sourceIdentity);
-		PackedPlanCache.PlanEntry hit = cache.findPlan(fingerprint, context, tupleExpr, sourceIdentity, limits);
+		// A detached refresh exists to improve on the entry the foreground planned: a plan the cache hands back is the
+		// refresh doing nothing, and its log is incomplete (a refresh takes no entry, exact, family or awaited; it
+		// still publishes, and still resumes a retained checkpoint, which is real work).
+		PackedPlanCache.PlanEntry hit = detachedRefresh ? null
+				: cache.findPlan(fingerprint, context, tupleExpr, sourceIdentity, limits);
 		if (hit != null) {
 			return cachedResult(hit, tupleExpr, System.nanoTime() - cacheStart);
 		}
@@ -393,7 +397,8 @@ public final class PackedCascadesPlanner {
 					rangeProvider == null ? null : rangeProvider.withProofBudget(work, memory), semanticsCodec,
 					supportsProjectedWitness(costModel));
 		}
-		PackedPlanCache.PlanEntry familyHit = cache.findFamilyPlan(fingerprint, context, familyIdentity, limits);
+		PackedPlanCache.PlanEntry familyHit = detachedRefresh ? null
+				: cache.findFamilyPlan(fingerprint, context, familyIdentity, limits);
 		if (familyHit != null) {
 			return cachedResult(familyHit, familyIdentity.concreteQuery(), System.nanoTime() - cacheStart, false);
 		}
@@ -407,9 +412,9 @@ public final class PackedCascadesPlanner {
 						rangeProvider, executionCodec);
 			}
 			if (claim.hit() != null) {
-				PackedPlanningResult replay = claimedCachedResult(claim.hit(), tupleExpr, sourceIdentity,
-						familyIdentity,
-						context, System.nanoTime() - cacheStart);
+				PackedPlanningResult replay = detachedRefresh ? null
+						: claimedCachedResult(claim.hit(), tupleExpr, sourceIdentity, familyIdentity, context,
+								System.nanoTime() - cacheStart);
 				return replay != null ? replay
 						: optimize(executionSource, independentAttempt(budget, limits), exploreReorderings, costModel,
 								rangeProvider,
@@ -421,8 +426,9 @@ public final class PackedCascadesPlanner {
 			PackedPlanCache.FlightWait waited = claim.await(budget);
 			PackedPlanCache.PlanEntry awaited = waited.plan();
 			if (awaited != null) {
-				PackedPlanningResult replay = claimedCachedResult(awaited, tupleExpr, sourceIdentity, familyIdentity,
-						context, System.nanoTime() - cacheStart);
+				PackedPlanningResult replay = detachedRefresh ? null
+						: claimedCachedResult(awaited, tupleExpr, sourceIdentity, familyIdentity, context,
+								System.nanoTime() - cacheStart);
 				return replay != null ? replay
 						: optimize(executionSource, independentAttempt(budget, limits), exploreReorderings, costModel,
 								rangeProvider,
@@ -1572,6 +1578,15 @@ public final class PackedCascadesPlanner {
 		public void refineIntermediateJoin(PackedCostContext context, PackedCostEstimate output) {
 			try {
 				delegate.refineIntermediateJoin(context, output);
+			} catch (PackedCheckpointRejectedException failure) {
+				throw new ReplayProviderFailure(failure);
+			}
+		}
+
+		@Override
+		public boolean estimateSet(int relationId, PackedCostContext context, PackedCostEstimate output) {
+			try {
+				return delegate.estimateSet(relationId, context, output);
 			} catch (PackedCheckpointRejectedException failure) {
 				throw new ReplayProviderFailure(failure);
 			}

@@ -234,11 +234,12 @@ class LmdbStatementPatternIdNormalizationTest {
 			String branch = "{ ?target <" + PREDICATE + "> ?computed }";
 			String query = "SELECT ?s WHERE { GRAPH <" + GRAPH + "> { " + computed + unused + "?s <" + LINK
 					+ "> ?target . " + branch + " UNION " + branch + " } }";
+			fixture.resolveByEquality("native payload");
 			assertUnionRows(fixture.evaluateBindings(query, null, null));
 			fixture.assertBoundNativeInputs();
 			fixture.assertObjectInputs(LiteralShape.CUSTOM.value());
 			fixture.assertLiteralStatementInputObserved("native payload");
-			fixture.assertPayloadLookupCount("native payload", 1);
+			fixture.assertDictionaryResolutionCount(1);
 			fixture.assertPayloadLookupCount("unused", 0);
 		}
 	}
@@ -416,6 +417,16 @@ class LmdbStatementPatternIdNormalizationTest {
 			}
 		}
 
+		private void resolveByEquality(String label) {
+			store.values.plainResolutions.set(0);
+			store.values.plainLabel = label;
+		}
+
+		private void assertDictionaryResolutionCount(int expected) {
+			assertEquals(expected, store.values.plainResolutions.get(),
+					"Dictionary resolutions of the computed typed literal across the whole query");
+		}
+
 		private void assertPayloadLookupCount(String label, int expected) {
 			int captures = 0;
 			for (Map.Entry<Value, Integer> entry : store.values.payloadLookups.entrySet()) {
@@ -475,6 +486,15 @@ class LmdbStatementPatternIdNormalizationTest {
 		private final Map<Value, Integer> payloadLookups = new IdentityHashMap<>();
 
 		private final List<Value> unknownLookups = new ArrayList<>();
+
+		/**
+		 * Label of a typed literal that stays a plain native literal, so the store's lexical-identity memo (which only
+		 * serves exact native literals, not observing subclasses) applies to it, and every dictionary resolution of an
+		 * equal literal is counted by value.
+		 */
+		private volatile String plainLabel;
+
+		private final AtomicInteger plainResolutions = new AtomicInteger();
 
 		private ProbeValueStore(File directory, StoreProperties properties, LmdbStoreConfig config,
 				List<PatternInputs> normalizedInputs, List<PatternInput> roleAwareInputs) throws IOException {
@@ -553,6 +573,11 @@ class LmdbStatementPatternIdNormalizationTest {
 
 		@Override
 		long getId(ReadSnapshot snapshot, Value value) throws IOException {
+			String plain = plainLabel;
+			if (plain != null && value instanceof Literal literal && literal.getLabel().equals(plain)
+					&& DATATYPE.equals(literal.getDatatype())) {
+				plainResolutions.incrementAndGet();
+			}
 			AtomicInteger calls = payloadCalls.get(value);
 			int before = calls == null ? 0 : calls.get();
 			long id = super.getId(snapshot, value);
@@ -624,7 +649,7 @@ class LmdbStatementPatternIdNormalizationTest {
 		}
 
 		private LmdbLiteral observe(LmdbLiteral value) {
-			if (payloadCalls == null) {
+			if (payloadCalls == null || plainLabel != null && plainLabel.equals(value.getLabel())) {
 				return value;
 			}
 			ObservedLiteral observed = new ObservedLiteral(value.getValueStoreRevision(), value.getLabel(),

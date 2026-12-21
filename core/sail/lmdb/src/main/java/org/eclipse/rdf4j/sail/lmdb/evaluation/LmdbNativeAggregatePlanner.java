@@ -262,6 +262,13 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				QueryEvaluationStep step = compile(filter);
 				return step == null ? null : new AggregateRootStack(step, (Group) filter.getArg());
 			}
+			if (filter.getArg() instanceof Projection projection && projection.isSubquery()
+					&& FilterBindingScope.allowsAllConditionBindings(filter)
+					&& NativeGroupedFilter.applies(projection, filter.getCondition())) {
+				// The row compiler moves this filter into the sub-select's HAVING, where the grouped producer can
+				// stop at the first accepted group. A wrapper here would only see completed groups.
+				return null;
+			}
 			AggregateRootStack arg = compileAggregateRootStack(filter.getArg(), templates);
 			if (arg == null) {
 				return null;
@@ -2189,7 +2196,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				// These operands can evaluate with the join-entry bindings even when the driver supplies no row.
 				// A direct variable SERVICE uses the ordinary per-row native join.
 				if (left == EmptyPlan.INSTANCE) {
-					return null;
+					// A driver that is empty at compile time (for example a finite VALUES whose terms the store
+					// does not hold) gives no row, but the ordinary join still evaluates the operand once with the
+					// entry bindings. The guard does that on the first pull of the consumer and never before, so a
+					// result closed unpulled sends no request, and the join keeps the shape of the other drivers.
+					return new DrainGuardPlan(left, right, DrainGuardPlan.Trigger.ON_EMPTY);
 				}
 				if (left != SingletonPlan.INSTANCE) {
 					return new JoinPlan(new DrainGuardPlan(left, right, DrainGuardPlan.Trigger.ON_EMPTY), right);
@@ -2719,6 +2730,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		GenericSubplanDescriptor pinnedBody = sourceBody == sourceExpr ? pinned
 				: GenericSubplanDescriptor.create(sourceBody, strategy);
 		TupleExpr body = pinnedBody.pinnedExpr();
+		// The boundary runs on its pinned copy; its metrics and execution paths belong to the nodes the query shows.
+		NativeGraphFusion.linkLogicalOrigins(sourceExpr, expr);
+		if (body != expr) {
+			NativeGraphFusion.linkLogicalOrigins(sourceBody, body);
+		}
 		LinkedHashSet<GraphFrameMapping> mappings = new LinkedHashSet<>(Arrays.asList(subqueryGraphFrames(expr)));
 		LinkedHashSet<String> privateParameters = new LinkedHashSet<>();
 		for (GraphFrameMapping frame : mappings) {
@@ -3117,10 +3133,18 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	 * slots. Any other Distinct shape returns null (island/hosted floor).
 	 */
 	private SlotPlan compileZeroOrOnePathShape(Distinct distinct, boolean duplicateInsensitive) {
-		if (!(distinct.getArg() instanceof Projection)) {
+		// The optimizer may place filters between the DISTINCT and the projection; they read only the projected
+		// names, so they are applied to the union's rows below the projection (checked after the projection is known).
+		List<Filter> filters = new ArrayList<>();
+		TupleExpr projected = distinct.getArg();
+		while (projected.getClass() == Filter.class) {
+			filters.add((Filter) projected);
+			projected = ((Filter) projected).getArg();
+		}
+		if (!(projected instanceof Projection)) {
 			return null;
 		}
-		Projection projection = (Projection) distinct.getArg();
+		Projection projection = (Projection) projected;
 		if (!(projection.getArg() instanceof org.eclipse.rdf4j.query.algebra.Union)) {
 			return null;
 		}
@@ -3134,9 +3158,40 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				return null;
 			}
 		}
-		SlotPlan arg = compileTuple(union, duplicateInsensitive);
+		Set<String> previousRequired = requiredAggregateNames;
+		if (!filters.isEmpty()) {
+			Set<String> projectedNames = new HashSet<>();
+			for (ProjectionElem elem : elems) {
+				projectedNames.add(elem.getName());
+			}
+			Set<String> filterRequired = new HashSet<>(previousRequired);
+			for (Filter filter : filters) {
+				if (!filter.getRequiredInputBindingNames().isEmpty()
+						|| !FilterBindingScope.allowsAllConditionBindings(filter)
+						|| !projectedNames.containsAll(filterConditionInputNames(filter))) {
+					return null;
+				}
+				filterRequired.addAll(filterConditionInputNames(filter));
+			}
+			requiredAggregateNames = filterRequired;
+		}
+		SlotPlan arg;
+		try {
+			arg = compileTuple(union, duplicateInsensitive);
+		} finally {
+			requiredAggregateNames = previousRequired;
+		}
 		if (arg == null || arg instanceof GenericEvalPlan) {
 			return null;
+		}
+		for (int i = filters.size() - 1; i >= 0; i--) {
+			Filter filter = filters.get(i);
+			NativeBooleanFilter condition = compileBoolean(filter.getCondition(), SlotPlan.assuredMask(arg));
+			if (condition == null) {
+				return null;
+			}
+			arg = SlotPlan.filter(arg, recordFilterOutcomes(filter, condition), placeableFilterMask(filter),
+					termKindFilter(filter.getCondition()));
 		}
 		int[] projSlots = new int[elems.size()];
 		for (int i = 0; i < elems.size(); i++) {

@@ -739,15 +739,20 @@ class NativeExternalFactorSourceOwnerTest {
 			epoch = fixture.dataset.getSnapshotEpoch();
 			assertTrue(epoch.isPresent(), "SETUP_PREMISE: actual LMDB snapshot epoch is present");
 			NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class, delegatesTo(fixture.source));
-			doAnswer(invocation -> {
-				NativeLmdbQuerySource.NativeProbe real = fixture.source.newProbe();
+			// The Runtime opens its probe with the row's cursor cancellation, so both overloads must be observed.
+			org.mockito.stubbing.Answer<NativeLmdbQuerySource.NativeProbe> probes = invocation -> {
+				NativeLmdbQuerySource.NativeProbe real = invocation.getArguments().length == 0
+						? fixture.source.newProbe()
+						: fixture.source.newProbe(invocation.getArgument(0));
 				try {
 					return probe(real);
 				} catch (Exception | Error failure) {
 					closeInstrumentationFailure(real, failure);
 					throw failure;
 				}
-			}).when(source).newProbe();
+			};
+			doAnswer(probes).when(source).newProbe();
+			doAnswer(probes).when(source).newProbe(any());
 			assertSame(fixture.source.idSpace(), source.idSpace());
 			assertEquals(fixture.source.hasCanonicalIds(), source.hasCanonicalIds());
 			row = new RowState(source, fixture.row.layout, EmptyBindingSet.getInstance());
@@ -1176,8 +1181,10 @@ class NativeExternalFactorSourceOwnerTest {
 			assertTrue(epoch.isPresent());
 			NativeLmdbQuerySource source = org.mockito.Mockito.mock(NativeLmdbQuerySource.class,
 					org.mockito.AdditionalAnswers.delegatesTo(fixture.source));
-			org.mockito.Mockito.doAnswer(i -> {
-				var actual = fixture.source.newProbe();
+			// The Runtime opens its probe with the row's cursor cancellation, so both overloads must be observed.
+			org.mockito.stubbing.Answer<NativeLmdbQuerySource.NativeProbe> probes = i -> {
+				var actual = i.getArguments().length == 0 ? fixture.source.newProbe()
+						: fixture.source.newProbe(i.getArgument(0));
 				probeOpens++;
 				events.add("probe-opened");
 				try {
@@ -1186,7 +1193,9 @@ class NativeExternalFactorSourceOwnerTest {
 					runtimeCloseInstrumentationFailure(actual, failure);
 					throw failure;
 				}
-			}).when(source).newProbe();
+			};
+			org.mockito.Mockito.doAnswer(probes).when(source).newProbe();
+			org.mockito.Mockito.doAnswer(probes).when(source).newProbe(org.mockito.ArgumentMatchers.any());
 			assertSame(fixture.source.idSpace(), source.idSpace());
 			assertEquals(fixture.source.hasCanonicalIds(), source.hasCanonicalIds());
 			row = new RowState(source, fixture.row.layout, EmptyBindingSet.getInstance());

@@ -2785,6 +2785,10 @@ class LmdbSailStore implements SailStore {
 	private final AtomicLong valueCleanupMaintenanceCommits = new AtomicLong();
 	private final AtomicLong writerOwnerContentionWaitNanos = new AtomicLong();
 	private final ReplayRetirementExecutor replayRetirementExecutor = new ReplayRetirementExecutor();
+	private final AtomicBoolean durableRetirementWake = new AtomicBoolean();
+	private volatile Thread durableRetirementDrainThread;
+	/** Durable retirement was held back by a pinned reader; the release of that reader owes a drain. */
+	private volatile boolean retirementDeferredByReader;
 	private final ThreadLocal<Runnable> replayRetirementOwner = new ThreadLocal<>();
 
 	private final TripleStore tripleStore;
@@ -2991,7 +2995,7 @@ class LmdbSailStore implements SailStore {
 	private volatile LmdbOperatorFeedbackStats operatorFeedbackStats;
 	/** One coherent publication for existing and newly created query statistics. */
 	private volatile LmdbEstimatorRuntime.PublishedProviders publishedProviders = new LmdbEstimatorRuntime.PublishedProviders(
-			0L, null, null, null);
+			0L, null, null, null, new LmdbPendingProviderFeedback());
 
 	@FunctionalInterface
 	private interface PostReadyInitialization {
@@ -4384,6 +4388,8 @@ class LmdbSailStore implements SailStore {
 	 * Boolean indicating whether any {@link LmdbSailSink} has started a transaction on the {@link TripleStore}.
 	 */
 	private final AtomicBoolean storeTxnStarted = new AtomicBoolean(false);
+	/** When the open writer transaction began (System.nanoTime), or -1 while none is open. */
+	private volatile long storeTxnOpenSinceNanos = FrontierRebuildSchedulePolicy.NO_WRITER;
 	/** True after the active store transaction records its first genuine statement mutation. */
 	private final AtomicBoolean storeTxnDirty = new AtomicBoolean(false);
 	/** Monotonic identity of the physical writer transaction, guarded by {@link #sinkStoreAccessLock}. */
@@ -7518,6 +7524,7 @@ class LmdbSailStore implements SailStore {
 			properties.deferRdfTermDomainInitialization = true;
 			try {
 				tripleStore = tripleStoreFactory.create(new File(dataDir, "triples"), properties, config, valueStore);
+				tripleStore.setSnapshotReleaseObserver(this::snapshotReleased);
 			} finally {
 				properties.deferRdfTermDomainInitialization = previouslyDeferred;
 			}
@@ -7647,8 +7654,16 @@ class LmdbSailStore implements SailStore {
 				postReadyStatus = initialImportClosing ? "CANCELLED" : "READY";
 			} catch (IOException | RuntimeException problem) {
 				failure = problem;
-				postReadyStatus = "FAILED: " + problem.getMessage();
-				logger.warn("Optional LMDB post-ready maintenance failed; committed indexes remain available", problem);
+				if (initialImportClosing) {
+					// Shutdown stops this worker by interrupting it, which aborts in-flight channel I/O with an
+					// exception; that is the cancellation, not a maintenance failure.
+					postReadyStatus = "CANCELLED";
+					logger.debug("Optional LMDB post-ready maintenance was cancelled by shutdown", problem);
+				} else {
+					postReadyStatus = "FAILED: " + problem.getMessage();
+					logger.warn("Optional LMDB post-ready maintenance failed; committed indexes remain available",
+							problem);
+				}
 			} catch (Error problem) {
 				failure = problem;
 				postReadyStatus = "FAILED: " + problem.getMessage();
@@ -8050,6 +8065,7 @@ class LmdbSailStore implements SailStore {
 			boolean waitForWriter = false;
 			boolean waitForSink = false;
 			boolean retry = false;
+			boolean waitForIdentity = false;
 			boolean qualified = false;
 			SailClosable publication = tryBeginPublicationScope(null);
 			if (publication == null) {
@@ -8060,10 +8076,10 @@ class LmdbSailStore implements SailStore {
 						waitForSink = true;
 					} else {
 						try {
-							if (tripleStore.validateDeferredRdfTermDomainPublication()) {
-								qualified = true;
-							} else {
-								retry = true;
+							switch (tripleStore.validateDeferredRdfTermDomainPublication()) {
+							case VALID -> qualified = true;
+							case UNAVAILABLE -> waitForIdentity = true;
+							case CHANGED -> retry = true;
 							}
 						} finally {
 							sinkStoreAccessLock.unlock();
@@ -8081,6 +8097,10 @@ class LmdbSailStore implements SailStore {
 			} else if (waitForSink) {
 				lockForFrontierAdmission(sinkStoreAccessLock);
 				sinkStoreAccessLock.unlock();
+			} else if (waitForIdentity) {
+				// Not a change: wait with no authority held until the native identity is readable, then ask again.
+				tripleStore.awaitDomainIdentityReady();
+				valueStore.awaitDomainIdentityReady();
 			} else if (retry) {
 				tripleStore.awaitDomainIdentityReady();
 				valueStore.awaitDomainIdentityReady();
@@ -8102,6 +8122,7 @@ class LmdbSailStore implements SailStore {
 			}
 			boolean waitForPublication = false;
 			boolean waitForSink = false;
+			boolean waitForIdentity = false;
 			boolean gate = false;
 			try {
 				gate = publicationGate.tryLock();
@@ -8116,13 +8137,18 @@ class LmdbSailStore implements SailStore {
 					waitForSink = true;
 				} else {
 					try {
-						if (!tripleStore.validateDeferredRdfTermDomainPublication()) {
+						TripleStore.DeferredDomainValidity validity = tripleStore
+								.validateDeferredRdfTermDomainPublication();
+						if (validity == TripleStore.DeferredDomainValidity.CHANGED) {
 							return false;
 						}
-						// Invalidate read views created between scope cleanup and visibility before the volatile flag.
-						publicationVersion += 2L;
-						tripleStore.activateDeferredRdfTermDomainPublication();
-						return true;
+						if (validity == TripleStore.DeferredDomainValidity.VALID) {
+							// Invalidate read views created between scope cleanup and visibility before the flag.
+							publicationVersion += 2L;
+							tripleStore.activateDeferredRdfTermDomainPublication();
+							return true;
+						}
+						waitForIdentity = true;
 					} finally {
 						sinkStoreAccessLock.unlock();
 					}
@@ -8138,6 +8164,9 @@ class LmdbSailStore implements SailStore {
 			} else if (waitForSink) {
 				lockForFrontierAdmission(sinkStoreAccessLock);
 				sinkStoreAccessLock.unlock();
+			} else if (waitForIdentity) {
+				tripleStore.awaitDomainIdentityReady();
+				valueStore.awaitDomainIdentityReady();
 			}
 		}
 		return false;
@@ -8220,7 +8249,11 @@ class LmdbSailStore implements SailStore {
 						filterSelectivityStats = loaded;
 						LmdbEstimatorRuntime.PublishedProviders previous = publishedProviders;
 						publishedProviders = new LmdbEstimatorRuntime.PublishedProviders(previous.generation() + 1L,
-								loaded, loadedFeedback, previous.statistics());
+								loaded, loadedFeedback, previous.statistics(), previous.pending());
+						if (previous.pending() != null) {
+							// Observations of executions that finished before this publication, still on the same data.
+							previous.pending().publishTo(loadedFeedback, tripleStore::getDataRevision);
+						}
 						break;
 					}
 				} finally {
@@ -8536,7 +8569,7 @@ class LmdbSailStore implements SailStore {
 			statisticsService = opened;
 			LmdbEstimatorRuntime.PublishedProviders previous = publishedProviders;
 			publishedProviders = new LmdbEstimatorRuntime.PublishedProviders(previous.generation() + 1L,
-					previous.filters(), previous.feedback(), opened);
+					previous.filters(), previous.feedback(), opened, previous.pending());
 			published = true;
 			if (opened.rebuildRequired() || frontierDimensionRebuildRequired
 					|| status.availability() != FrontierStatisticsAvailability.READY
@@ -9073,6 +9106,7 @@ class LmdbSailStore implements SailStore {
 				noneWriteState.statementsAdded = false;
 				noneWriteState.statementsRemoved = false;
 			}
+			storeTxnOpenSinceNanos = FrontierRebuildSchedulePolicy.NO_WRITER;
 			storeTxnStarted.set(false);
 			mapGrowthCoordinator.retireProjectedWriter(storeTransactionOwner, storeTxnGeneration);
 			storeTransactionOwner = null;
@@ -9235,6 +9269,7 @@ class LmdbSailStore implements SailStore {
 					&& !previousNamespaces.equals(currentNamespaces);
 			boolean nativeCommitted = false;
 			boolean derivedPublicationCompleted = false;
+			boolean learnedStateSettled = false;
 			List<LmdbBackupDeltaCodec.Record> backupRecords = null;
 			long previousRequiredTxn = tripleStore.getRequiredBackupTxnId();
 			long nativeCommitGenerationBefore = tripleStore.getNativeCommitGeneration();
@@ -9300,12 +9335,14 @@ class LmdbSailStore implements SailStore {
 						}
 						noneWriteState.published();
 					}
+					storeTxnOpenSinceNanos = FrontierRebuildSchedulePolicy.NO_WRITER;
 					storeTxnStarted.set(false);
 					mapGrowthCoordinator.retireProjectedWriter(storeTransactionOwner, storeTxnGeneration);
 					storeTransactionOwner = null;
 					storeNativeTransaction = null;
 					markPublicationChanged();
-					completeLearnedStateAfterCommit(nativeCommitGenerationBefore);
+					learnedStateSettled = true;
+					completeLearnedStateAfterCommit(nativeCommitGenerationBefore, true);
 				} else if (namespacesChanged) {
 					// This transaction changes no RDF or dictionary state. Commit the namespace DB in the TripleStore
 					// environment, but do not advance its data revision: retirement horizons are about RDF contents.
@@ -9415,12 +9452,23 @@ class LmdbSailStore implements SailStore {
 					}
 					namespaceTransactionOwner = null;
 					if (activeTransaction) {
+						storeTxnOpenSinceNanos = FrontierRebuildSchedulePolicy.NO_WRITER;
 						storeTxnStarted.set(false);
 						mapGrowthCoordinator.retireProjectedWriter(storeTransactionOwner, storeTxnGeneration);
 						storeTransactionOwner = null;
 						storeNativeTransaction = null;
 						multiThreadingActive = false;
 						clearDictionaryCheckpointPending(transactionGeneration);
+					}
+					if (activeTransaction && !learnedStateSettled) {
+						// The native commit and its receipt are durable, so the learned services must still settle
+						// against that receipt exactly once, even though a later step of the commit failed.
+						learnedStateSettled = true;
+						try {
+							completeLearnedStateAfterCommit(nativeCommitGenerationBefore, false);
+						} catch (RuntimeException | Error settlementFailure) {
+							retainRollbackFailure(e, settlementFailure);
+						}
 					}
 				} else {
 					if (namespacesChanged && !stateUnknown) {
@@ -9693,7 +9741,9 @@ class LmdbSailStore implements SailStore {
 	private enum RetirementDrain {
 		EMPTY,
 		DEFERRED,
-		PROGRESSED
+		PROGRESSED,
+		/** No progress, and the batch's horizon was held back by a pinned reader while records were still queued. */
+		HELD_BY_READER
 	}
 
 	private RetirementDrain processRetiredValueIds(long maxRevisionInclusive, int maximum) throws IOException {
@@ -9761,9 +9811,14 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
+	/** Inert test seam: the cleanup coordinator is about to run one idle pass or one recovered batch. */
+	void beforeAsyncValueCleanupForTest() throws IOException {
+	}
+
 	/** One complete maintenance transaction; the worker calls this without holding its queue lock or a read view. */
 	private boolean processAsyncValueCleanup(long[] ids, int size, ValueStore.CleanupReservation identity)
 			throws IOException {
+		beforeAsyncValueCleanupForTest();
 		if (initialImportClosing || !valueStore.isValueReclamationEnabled()) {
 			return false;
 		}
@@ -10562,6 +10617,72 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
+	/**
+	 * Called when a read transaction has released its snapshot. Durable retirement (no async cleanup) otherwise runs
+	 * only after a commit, so the release of the last pinning reader must itself wake the drain: the retired owners
+	 * were deferred because that reader could still see them. The drain runs on the replay-retirement workers, which
+	 * the store awaits before it closes, never on the releasing thread (it holds reader and view state).
+	 */
+	void snapshotReleased() {
+		if (asyncValueCleanup || closing || initialImportClosing
+				|| durableRetirementDrainThread == Thread.currentThread()
+				|| !valueStore.isValueReclamationEnabled() || !valueStore.hasRetiredIds()
+				|| tripleStore.getTxnManager().minPinnedSnapshotRevision() != Long.MAX_VALUE) {
+			return;
+		}
+		if (!retirementDeferredByReader || !durableRetirementWake.compareAndSet(false, true)) {
+			return;
+		}
+		try {
+			replayRetirementExecutor.submit(() -> {
+				// Clear before draining: a release that arrives during the drain schedules the next one.
+				durableRetirementWake.set(false);
+				retirementDeferredByReader = false;
+				// The drain's own readers must not wake it again.
+				durableRetirementDrainThread = Thread.currentThread();
+				boolean stoppedForReader = false;
+				try {
+					while (!closing && valueStore.hasRetiredIds()) {
+						if (tripleStore.getTxnManager().minPinnedSnapshotRevision() != Long.MAX_VALUE) {
+							stoppedForReader = true;
+							break;
+						}
+						RetirementDrain batch = recoverRetiredValueIds(Long.MAX_VALUE, false);
+						if (batch == RetirementDrain.HELD_BY_READER) {
+							// A reader pinned after the check above and before the batch read its horizon, and every
+							// record left is newer than that reader: it owes this drain its release.
+							stoppedForReader = true;
+							break;
+						}
+						if (batch != RetirementDrain.PROGRESSED) {
+							break;
+						}
+						// one bounded batch per publication
+						valueStore.betweenDurableRetirementBatchesForTest();
+					}
+				} catch (IOException | RuntimeException failure) {
+					logger.warn("Unable to reclaim retired LMDB value IDs; durable intents remain for a later retry",
+							failure);
+					stoppedForReader = !closing && valueStore.hasRetiredIds()
+							&& tripleStore.getTxnManager().minPinnedSnapshotRevision() != Long.MAX_VALUE;
+				} finally {
+					durableRetirementDrainThread = null;
+					if (stoppedForReader) {
+						// A reader pinned the queue while this drain still had work: its release owes the next drain.
+						// Publish that before the pin is looked at again; if the reader is already gone by now,
+						// snapshotReleased() (which re-checks every condition) runs the drain once more. A drain that
+						// stopped for any other reason never comes back here, so this cannot spin.
+						retirementDeferredByReader = true;
+						snapshotReleased();
+					}
+					valueStore.durableRetirementDrainEndedForTest();
+				}
+			});
+		} catch (RejectedExecutionException shuttingDown) {
+			durableRetirementWake.set(false);
+		}
+	}
+
 	/** Runs only after the application attempt has released its read views and logical writer admission. */
 	void completePostCommitValueMaintenance() {
 		try {
@@ -10572,9 +10693,14 @@ class LmdbSailStore implements SailStore {
 				return;
 			}
 			if (valueStore.hasRetiredIds()) {
+				// Publish the owed wake-up before looking at the readers, so a reader that releases in between sees it.
+				retirementDeferredByReader = true;
 				long horizon = deferValueGcForPinnedReaders()
 						? tripleStore.getTxnManager().minPinnedSnapshotRevision()
 						: Long.MAX_VALUE;
+				if (horizon == Long.MAX_VALUE) {
+					retirementDeferredByReader = false;
+				}
 				recoverRetiredValueIds(horizon, false);
 			}
 		} catch (IOException | RuntimeException failure) {
@@ -10672,13 +10798,15 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
-	private void recoverRetiredValueIds(long maxRevisionInclusive, boolean recoverBufferedRetirements)
+	private RetirementDrain recoverRetiredValueIds(long maxRevisionInclusive, boolean recoverBufferedRetirements)
 			throws IOException {
 		LmdbStartupDiagnostics.observe(LmdbStartupDiagnostics.Operation.RETIREMENT_RECOVERY);
+		RetirementDrain drained = RetirementDrain.EMPTY;
 		long initialMapSize = mapSizeBytesWithNativeReadBarrier(MapResizeKind.VALUE_STORE);
 		while (true) {
 			Object owner = new Object();
 			preflightRetirementRecovery(owner, maxRevisionInclusive, recoverBufferedRetirements);
+			valueStore.beforeDurableRetirementBatchForTest();
 			MapGrowthToken retryGrowth = null;
 			try (SailClosable publication = beginPublicationScope(owner)) {
 				try {
@@ -10705,7 +10833,11 @@ class LmdbSailStore implements SailStore {
 					long currentHorizon = deferValueGcForPinnedReaders()
 							? Math.min(maxRevisionInclusive, tripleStore.getTxnManager().minPinnedSnapshotRevision())
 							: maxRevisionInclusive;
-					processRetiredValueIds(currentHorizon, false);
+					drained = processRetiredValueIds(currentHorizon, false);
+					if (drained != RetirementDrain.PROGRESSED && currentHorizon < maxRevisionInclusive
+							&& valueStore.hasRetiredIds()) {
+						drained = RetirementDrain.HELD_BY_READER;
+					}
 				} catch (LmdbTransactionRetryException | LmdbUtil.MapFullException capacity) {
 					if (!autoGrow || capacity.getSuppressed().length != 0) {
 						throw capacity;
@@ -10717,7 +10849,7 @@ class LmdbSailStore implements SailStore {
 			}
 			if (retryGrowth == null) {
 				finishMaintenanceGrowth(owner, MapResizeKind.VALUE_STORE, initialMapSize);
-				return;
+				return drained;
 			}
 			awaitGrowthEnd(retryGrowth);
 		}
@@ -10806,7 +10938,13 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
-	private void completeLearnedStateAfterCommit(long generationBeforeCommit) {
+	/**
+	 * Settles the learned services against the commit's receipt. A commit whose own publication completed decays or
+	 * resets the evidence and also does the Frontier bookkeeping and persistence scheduling. A commit whose later step
+	 * failed only records the receipt in each service (observer and mutation stamp) and keeps the evidence that the
+	 * still published state is read with: nothing reads or publishes the committed native state.
+	 */
+	private void completeLearnedStateAfterCommit(long generationBeforeCommit, boolean published) {
 		LmdbSailSink aggregate = null;
 		try {
 			for (LmdbSailSink sink : learnedMutationSinks) {
@@ -10821,8 +10959,19 @@ class LmdbSailStore implements SailStore {
 				}
 			}
 			if (aggregate != null) {
-				aggregate.maintainLearnedStateAfterCommit(
-						tripleStore.statementCommitReceiptAfter(generationBeforeCommit));
+				TripleStore.StatementCommitReceipt receipt = tripleStore
+						.statementCommitReceiptAfter(generationBeforeCommit);
+				// A later step of the commit may have failed after the data revision was published: readers then see
+				// the committed statements while the normal maintenance (coordinates, touched predicates, decay) never
+				// ran, so evidence that predates them is dropped (fail toward "no evidence"). A commit whose revision
+				// is still unpublished keeps the old published state and the evidence its readers use; the services
+				// only record its receipt.
+				boolean revisionPublished = receipt != null && tripleStore.getDataRevision() >= receipt.revision();
+				if (!published && revisionPublished) {
+					aggregate.degradeLearnedServices();
+				} else {
+					aggregate.maintainLearnedStateAfterCommit(receipt, published);
+				}
 			}
 		} finally {
 			learnedMutationSinks.clear();
@@ -11623,8 +11772,9 @@ class LmdbSailStore implements SailStore {
 			}
 			boolean start = FrontierRebuildSchedulePolicy.shouldStartBaseRebuild(now, frontierRebuildRequestedNanos,
 					true, frontierBaseRebuildPendingSinceNanos,
-					TimeUnit.MILLISECONDS.toNanos(estimatorPersistDelayMillis), FRONTIER_REBUILD_MAX_DEFERRAL_NANOS);
-			if (!start || storeTxnStarted.get()) {
+					TimeUnit.MILLISECONDS.toNanos(estimatorPersistDelayMillis), FRONTIER_REBUILD_MAX_DEFERRAL_NANOS,
+					storeTxnOpenSinceNanos);
+			if (!start) {
 				retry = true;
 				return;
 			}
@@ -13122,10 +13272,15 @@ class LmdbSailStore implements SailStore {
 		if (statementPattern != null) {
 			statementPattern.setStringMetricActual(COUNT_RUNTIME_METRIC, "iterator");
 		}
+		// The scan opens and drains inside this call, so no caller holds a cursor to request cancellation on.
+		CursorCancellation cancellation = NativeLmdbQuerySource.captureCountCancellation();
+		if (cancellation != null) {
+			cancellation.checkpointNow();
+		}
 		for (long contextID : contextIDList) {
 			try (RecordIterator records = source == null
 					? tripleStore.getTriples(txn, subjID, predID, objID, contextID, explicit, idFilter)
-					: source.statementRecords(null, subjID, predID, objID, contextID, idFilter)) {
+					: source.statementRecords(null, subjID, predID, objID, contextID, idFilter, cancellation)) {
 				while (true) {
 					QueryExecutionContext.checkpointReplaySafepoint();
 					if (records.next() == null) {
@@ -14227,7 +14382,7 @@ class LmdbSailStore implements SailStore {
 		 * that already landed. Each service that fails degrades toward "no evidence" (reset / refresh) rather than
 		 * silently serving evidence that no longer matches the committed store.
 		 */
-		private void maintainLearnedStateAfterCommit(TripleStore.StatementCommitReceipt receipt) {
+		private void maintainLearnedStateAfterCommit(TripleStore.StatementCommitReceipt receipt, boolean published) {
 			StoreSnapshotCoordinates committedSnapshot;
 			try {
 				if (receipt != null) {
@@ -14246,30 +14401,44 @@ class LmdbSailStore implements SailStore {
 				degradeLearnedServices();
 				return;
 			}
+			// A fatal error of one service must not leave the other services unsettled for this receipt: each service
+			// is settled once, and the first fatal error is rethrown after all of them (later ones are suppressed).
+			Error fatal = null;
 			LmdbFilterSelectivityStats filterStats = filterSelectivityStats;
 			if (filterStats != null) {
-				try {
-					filterStats.recordStoreMutation(committedSnapshot.statementMutationStamp());
-				} catch (RuntimeException e) {
-					logger.warn("Post-commit filter selectivity maintenance failed; learned filter evidence is reset",
-							e);
-					resetQuietly(filterStats::reset, "filter selectivity");
-				}
+				fatal = settleLearnedService(fatal,
+						() -> {
+							if (published) {
+								filterStats.recordStoreMutation(committedSnapshot.statementMutationStamp());
+							} else {
+								filterStats.recordUnpublishedStoreMutation(committedSnapshot.statementMutationStamp());
+							}
+						}, filterStats::reset, "filter selectivity", "learned filter evidence");
 			}
 			LmdbOperatorFeedbackStats operatorStats = operatorFeedbackStats;
 			if (operatorStats != null) {
-				try {
-					operatorStats.recordStoreMutation(committedSnapshot.statementMutationStamp(),
-							learnedOptimizerTouchedPredicates(), committedMutationExtent());
-				} catch (RuntimeException e) {
-					logger.warn("Post-commit operator feedback maintenance failed; learned operator evidence is reset",
-							e);
-					resetQuietly(operatorStats::reset, "operator feedback");
-				}
+				fatal = settleLearnedService(fatal,
+						() -> {
+							if (published) {
+								operatorStats.recordStoreMutation(committedSnapshot.statementMutationStamp(),
+										learnedOptimizerTouchedPredicates(), committedMutationExtent());
+							} else {
+								// Not even the statement count is read: that would open a reader at native state
+								// the failed commit has not published.
+								operatorStats.recordUnpublishedStoreMutation(committedSnapshot.statementMutationStamp(),
+										learnedOptimizerTouchedPredicates());
+							}
+						}, operatorStats::reset, "operator feedback", "learned operator evidence");
 			}
 			// The mutation tracking belongs to the transaction that just committed, whether or not a learned service
 			// consumed it.
 			clearLeoTouchedPredicates();
+			if (!published) {
+				if (fatal != null) {
+					throw fatal;
+				}
+				return;
+			}
 			LmdbStatisticsService service = statisticsService;
 			if (service != null) {
 				try {
@@ -14295,6 +14464,49 @@ class LmdbSailStore implements SailStore {
 					logger.warn("Failed to schedule planning statistics persistence after commit", e);
 				}
 			}
+			if (fatal != null) {
+				throw fatal;
+			}
+		}
+
+		/**
+		 * Settles one learned service for a durable commit. A failed service degrades toward "no evidence": it is
+		 * reset, and a failing reset is kept as a suppressed error of the failure that made it necessary. A
+		 * {@link RuntimeException} is logged and absorbed; an {@link Error} is returned to the caller, which rethrows
+		 * the first one after every service has been settled.
+		 */
+		private Error settleLearnedService(Error fatal, Runnable maintenance, Runnable reset, String service,
+				String evidence) {
+			try {
+				maintenance.run();
+				return fatal;
+			} catch (RuntimeException e) {
+				logger.warn("Post-commit {} maintenance failed; {} is reset", service, evidence, e);
+				try {
+					reset.run();
+				} catch (RuntimeException resetFailure) {
+					logger.warn("Failed to reset learned {} evidence after a post-commit maintenance failure",
+							service, resetFailure);
+				} catch (Error resetFailure) {
+					return fatal == null ? resetFailure : suppress(fatal, resetFailure);
+				}
+				return fatal;
+			} catch (Error e) {
+				Error primary = fatal == null ? e : suppress(fatal, e);
+				try {
+					reset.run();
+				} catch (RuntimeException | Error resetFailure) {
+					suppress(primary, resetFailure);
+				}
+				return primary;
+			}
+		}
+
+		private Error suppress(Error primary, Throwable secondary) {
+			if (secondary != primary) {
+				primary.addSuppressed(secondary);
+			}
+			return primary;
 		}
 
 		/**
@@ -14684,6 +14896,7 @@ class LmdbSailStore implements SailStore {
 					sinkTransactionOwner = owner;
 					flushRequested = false;
 					if (storeTxnStarted.compareAndSet(false, true)) {
+						storeTxnOpenSinceNanos = System.nanoTime();
 						synchronized (frontierStatisticsMonitor) {
 							frontierStatisticsMonitor.notifyAll();
 						}
@@ -19779,7 +19992,12 @@ class LmdbSailStore implements SailStore {
 		/** Preserve generic ordering and the raw-filter/distinct access contract at the owning source. */
 		private RecordIterator statementRecords(StatementPattern statementPattern, long subj, long pred, long obj,
 				long context, LmdbValueIdFilter idFilter) throws IOException {
-			CursorCancellation cancellation = NativeLmdbQuerySource.captureCursorCancellation();
+			return statementRecords(statementPattern, subj, pred, obj, context, idFilter,
+					NativeLmdbQuerySource.captureCursorCancellation());
+		}
+
+		private RecordIterator statementRecords(StatementPattern statementPattern, long subj, long pred, long obj,
+				long context, LmdbValueIdFilter idFilter, CursorCancellation cancellation) throws IOException {
 			boolean distinctAccess = statementPattern != null && LmdbDistinctCursorSkipSupport.ACCESS_MODE.equals(
 					statementPattern.getStringMetricPlanned(TelemetryMetricNames.PLANNED_INDEX_ACCESS_MODE));
 			if (idFilter.isEmpty() && !distinctAccess) {
@@ -21423,14 +21641,28 @@ class LmdbSailStore implements SailStore {
 								: reservation.openPinnedFamilyUnderReadLock(txn::snapshotRevision);
 						// The lease keeps commits, reset, and map-resize renewals out until the final sibling closes.
 						// Refuse instead of mixing a stale original dataset with newly opened worker transactions.
+						// The siblings must agree with the parent on the statement data and on the statement-index
+						// generation, not on the native snapshot id: metadata-only commits (Frontier journal
+						// acknowledgements, namespaces) move the id without touching a statement or an index.
+						// Every statement commit publishes its data revision while holding the
+						// write lock that the read lock above excludes, so this revision is exactly the one a sibling
+						// opened now can observe. The parent's pinned revision equals it only if no statement commit
+						// happened since the parent's snapshot was taken.
+						long parentRevision = txn.snapshotRevision();
+						boolean sameStatementData = parentRevision >= 0L
+								&& parentRevision == tripleStore.getDataRevision();
 						for (int i = 0; i < count; i++) {
 							Txn siblingTxn = admitted[i];
 							boolean transferred = false;
 							try {
 								long siblingSnapshotId = mdb_txn_id(siblingTxn.get());
-								if (siblingSnapshotId != expectedSnapshotId) {
+								if (siblingSnapshotId != expectedSnapshotId
+										&& !(sameStatementData && tripleStore.sameIndexGeneration(txn, siblingTxn))) {
 									return null;
 								}
+								// Siblings that only differ by metadata commits carry the parent's token, so every
+								// family member (and every composite child) names the same statement snapshot.
+								siblingSnapshotId = expectedSnapshotId;
 								// same LMDB snapshot id as the source ⇒ same data revision: siblings of a pinned
 								// SNAPSHOT dataset inherit its revision for generation-aware CSR lookups
 								siblingTxn.setSnapshotRevision(txn.snapshotRevision());
@@ -21658,6 +21890,11 @@ class LmdbSailStore implements SailStore {
 			@Override
 			public long getSourceRowsFilteredActual() {
 				return delegate.getSourceRowsFilteredActual();
+			}
+
+			@Override
+			public long getDistinctCursorSkipSeekCountActual() {
+				return delegate.getDistinctCursorSkipSeekCountActual();
 			}
 
 			@Override

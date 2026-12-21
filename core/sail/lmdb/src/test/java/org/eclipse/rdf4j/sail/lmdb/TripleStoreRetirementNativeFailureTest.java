@@ -141,6 +141,10 @@ class TripleStoreRetirementNativeFailureTest {
 			return invocation.callRealMethod();
 		})) {
 			var config = new LmdbStoreConfig("spoc,posc").setForceSync(true)
+					// Durable retirement queue contract; async cleanup (default since 08f1369ea3) would drain the
+					// recorded retirement and hold the dictionary writer from its own worker while the test drives
+					// both.
+					.setAsyncValueCleanup(false)
 					.setInlineLiterals(false)
 					.setSketchEstimatorEnabled(false)
 					.setDirectAdjacencyEnabled(false)

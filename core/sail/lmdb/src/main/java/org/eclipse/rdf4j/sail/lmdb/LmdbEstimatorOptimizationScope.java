@@ -59,6 +59,9 @@ final class LmdbEstimatorOptimizationScope {
 				finiteJoinSurfaceEstimator, this, exactFiniteSurfaceCache, dataRevision, currentRevision);
 	}
 
+	/** The planning memo this scope keeps open: a scope opened inside a planning shares that planning's memo. */
+	LmdbPlanningMemo planningMemo;
+
 	Object factorFingerprint(TupleExpr factor) {
 		Object cached = factorFingerprints.get(factor);
 		if (cached != null) {

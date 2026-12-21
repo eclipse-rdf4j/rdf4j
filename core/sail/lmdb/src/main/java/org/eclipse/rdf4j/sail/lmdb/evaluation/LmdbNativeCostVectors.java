@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
@@ -33,6 +34,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.LmdbValueIdFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 
@@ -44,6 +46,16 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
  * identical for all of them, two strategies over the same plan differ exactly by what they do differently.
  */
 final class LmdbNativeCostVectors {
+
+	/** The source a plan search names for rows that no provider of the store priced. */
+	private static final String UNPRICED_ESTIMATE_SOURCE = "cascades";
+
+	/** What the planner writes at the root of every plan it installs: whether the plan has a price. */
+	private static final String PRICE_AVAILABILITY_METRIC = "optimizer.cascadesPriceAvailability";
+	private static final String PRICE_UNAVAILABLE = "UNAVAILABLE";
+
+	/** Set to {@code false} to size strategies from the rows an unpriced plan carries, as before. */
+	static final String STORE_ROWS_FOR_UNPRICED_PATTERNS_PROPERTY = "rdf4j.lmdb.native.storeRowsForUnpricedPatterns";
 
 	private LmdbNativeCostVectors() {
 	}
@@ -218,6 +230,12 @@ final class LmdbNativeCostVectors {
 		}
 		double annotated = expr.getResultSizeEstimate();
 		if (Double.isFinite(annotated) && annotated >= 0D) {
+			if (expr instanceof StatementPattern pattern && annotatedWithoutEvidence(pattern)) {
+				double stored = patternRows(pattern, source);
+				if (Double.isFinite(stored)) {
+					return stored;
+				}
+			}
 			return capRows(annotated, algebraRowLimit(expr));
 		}
 		if (expr instanceof StatementPattern pattern) {
@@ -291,18 +309,59 @@ final class LmdbNativeCostVectors {
 		return Double.isFinite(estimate) ? Math.min(estimate, limit) : limit;
 	}
 
+	/**
+	 * Whether the rows annotated on this pattern are a bound from its shape alone. A plan search that is stopped before
+	 * its provider has priced the first plan keeps the plan it was given and writes, for every pattern, a hundred rows
+	 * for each free position: no statistic of the store stands behind that figure, and a strategy sized from it is
+	 * sized for another store. The planner says at the root of such a plan that the plan has no price, and a pattern
+	 * nobody priced carries the planner's own name as the source of its estimate and no access rows. The root is asked
+	 * first: the planner writes its name on every node that has no source of its own, in priced plans too.
+	 */
+	static boolean annotatedWithoutEvidence(StatementPattern pattern) {
+		return UNPRICED_ESTIMATE_SOURCE
+				.equals(pattern.getStringMetricPlanned(TelemetryMetricNames.PLANNED_ESTIMATE_SOURCE))
+				&& !(pattern.getDoubleMetricPlanned(TelemetryMetricNames.PLANNED_ACCESS_ROWS) >= 0D)
+				&& planHasNoPrice(pattern)
+				&& !"false".equalsIgnoreCase(System.getProperty(STORE_ROWS_FOR_UNPRICED_PATTERNS_PROPERTY));
+	}
+
+	/** What the nearest plan root above this node says about the price of its plan. */
+	private static boolean planHasNoPrice(QueryModelNode node) {
+		for (QueryModelNode current = node.getParentNode(); current != null; current = current.getParentNode()) {
+			String availability = current.getStringMetricPlanned(PRICE_AVAILABILITY_METRIC);
+			if (availability != null) {
+				return PRICE_UNAVAILABLE.equals(availability);
+			}
+		}
+		return false;
+	}
+
 	private static double patternRows(StatementPattern pattern, NativeLmdbQuerySource source) {
 		if (source == null) {
 			return Double.NaN;
 		}
-		double rows = source.estimate(constantId(pattern.getSubjectVar(), source),
-				constantId(pattern.getPredicateVar(), source), constantId(pattern.getObjectVar(), source),
-				constantId(pattern.getContextVar(), source));
+		long subject = constantId(pattern.getSubjectVar(), source);
+		long predicate = constantId(pattern.getPredicateVar(), source);
+		long object = constantId(pattern.getObjectVar(), source);
+		long context = constantId(pattern.getContextVar(), source);
+		if (subject == UNRESOLVED || predicate == UNRESOLVED || object == UNRESOLVED || context == UNRESOLVED) {
+			// The source cannot name this constant. Its id would read as a wildcard and count the whole store, and
+			// zero is not known either: a value can live in a part of the source this lookup does not reach.
+			return Double.NaN;
+		}
+		double rows = source.estimate(subject, predicate, object, context);
 		return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
 	}
 
+	/** Returned for a constant the source has no id for; a variable is the wildcard {@code -1}. */
+	private static final long UNRESOLVED = Long.MIN_VALUE;
+
 	private static long constantId(Var var, NativeLmdbQuerySource source) {
-		return var == null || !var.hasValue() ? -1L : Math.max(-1L, source.idOf(var.getValue()));
+		if (var == null || !var.hasValue()) {
+			return -1L;
+		}
+		long id = source.idOf(var.getValue());
+		return id < 0L ? UNRESOLVED : id;
 	}
 
 	/** Complete-open output bounds, including the derived order of a flat join. Samples are never bounds. */

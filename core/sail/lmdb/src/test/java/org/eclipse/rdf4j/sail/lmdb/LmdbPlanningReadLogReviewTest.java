@@ -165,7 +165,7 @@ class LmdbPlanningReadLogReviewTest {
 					Double.POSITIVE_INFINITY,
 					LmdbMappedFrontierLearningSession.intersectsMappedBounds(estimate, 0.0d, Double.POSITIVE_INFINITY));
 		});
-		teach(stats, key, 1, 7L);
+		teach(stats, key, 1, 8L);
 
 		LmdbPlanningReadLog.ReplayResult replayed = log.replayAgainstOwners(TOLERANCE, () -> {
 		});
@@ -187,7 +187,7 @@ class LmdbPlanningReadLogReviewTest {
 			logicalRead(stats, key);
 			LmdbPlanningReadLog.priceAdmission(stats, 1.0d, 4.0d);
 		});
-		teach(stats, key, 1, 7L);
+		teach(stats, key, 1, 8L);
 
 		LmdbPlanningReadLog.ReplayResult stableReplay = stable.replayAgainstOwners(TOLERANCE, () -> {
 		});
@@ -206,7 +206,7 @@ class LmdbPlanningReadLogReviewTest {
 		LogicalLearningKey key = logical("enforced");
 		teach(stats, key, 40, 7L);
 		LmdbPlanningReadLog.Log log = record(() -> logicalRead(stats, key));
-		teach(stats, key, 1, 7L);
+		teach(stats, key, 1, 8L);
 		LmdbPlanningReadLog.ReplayResult monitoring = log.replayAgainstOwners(TOLERANCE, () -> {
 		});
 
@@ -264,6 +264,35 @@ class LmdbPlanningReadLogReviewTest {
 				() -> assertEquals("low-confidence-sample", lowLive.incompleteReason()),
 				() -> assertTrue(confident.complete(), confident.incompleteReason()),
 				() -> assertTrue(none.complete(), "'none' stays replayable: " + none.incompleteReason()));
+	}
+
+	/** A census read the whole population: it is a function of the snapshot, whatever its confidence. */
+	@Test
+	void aCensusBelowTheReSampleConfidenceStaysReplayable(@TempDir Path directory) {
+		LmdbFilterSelectivityStats filters = filters(directory);
+		PatternKey pattern = new PatternKey(VF.createIRI("urn:review:p"), 1);
+		PatternFilterSampleEstimate census = new PatternFilterSampleEstimate(0.125d, 8L, true);
+
+		LmdbPlanningReadLog.Log cached = record(
+				() -> LmdbPlanningReadLog.cachedSample(filters, pattern, "f", census, false));
+		LmdbPlanningReadLog.Log live = record(() -> {
+			LmdbPlanningReadLog.cachedSample(filters, pattern, "f", null, false);
+			LmdbPlanningReadLog.liveSample(filters, pattern, "f", census, false);
+		});
+		LmdbPlanningReadLog.Log cutCensus = record(() -> {
+			LmdbPlanningReadLog.liveSample(filters, pattern, "f", census, false);
+			LmdbPlanningWallClockCuts.recordCut();
+		});
+
+		assertAll(
+				() -> assertTrue(
+						LmdbFilterPassSelection.sampledFilterPass(census)
+								.getConfidenceScore() < LmdbFilterPassSelection.LIVE_SAMPLE_CONFIDENCE_THRESHOLD,
+						"COVERAGE_PREREQUISITE: the census is below the re-sample threshold"),
+				() -> assertTrue(cached.complete(), cached.incompleteReason()),
+				() -> assertTrue(live.complete(), live.incompleteReason()),
+				() -> assertEquals("wall-clock-cut", cutCensus.incompleteReason(),
+						"the wall-clock safety stop still refuses a planning"));
 	}
 
 	@Test
@@ -346,8 +375,9 @@ class LmdbPlanningReadLogReviewTest {
 		LmdbPlanningReadLog.ReplayResult replayed = log.replayAgainstOwners(0.0d, () -> {
 		});
 		assertAll(
-				() -> assertTrue(log.count(LmdbPlanningReadLog.LEGACY_GUARD) > 0,
-						"COVERAGE_PREREQUISITE: the log holds a guard read"),
+				// The semi/anti filter of this fixture has no surface key, so its read depends on no learned state
+				// and is not recorded; the logical read is what binds the log to the provider.
+				() -> assertTrue(log.readCount() > 0, "COVERAGE_PREREQUISITE: the log holds a read of the provider"),
 				() -> assertNull(provider.get(), "the log kept a superseded provider alive"),
 				() -> assertEquals(LmdbPlanningReadLog.Verdict.CHANGED, replayed.verdict(), replayed.toString()),
 				() -> assertEquals(LmdbPlanningReadLog.PROVIDERS, replayed.kind(), replayed.toString()));
@@ -692,8 +722,20 @@ class LmdbPlanningReadLogReviewTest {
 				10.0d);
 	}
 
+	/**
+	 * Publishes {@code count} completed executions of the key that observe about {@code rows} rows. n identical
+	 * complete observations of one key are one fact (FrontierLearningModel.ExactRepeatMode) and calibrate nothing, so a
+	 * cell that is to hold many observations is taught alternating neighbouring values: observations that differ, which
+	 * is what a posterior test needs. A single observation is exactly {@code rows}.
+	 */
 	private static void teach(LmdbOperatorFeedbackStats stats, LogicalLearningKey key, int count, long rows) {
 		for (int index = 0; index < count; index++) {
+			teachOnce(stats, key, count > 1 && index % 2 == 1 ? rows + 1L : rows);
+		}
+	}
+
+	private static void teachOnce(LmdbOperatorFeedbackStats stats, LogicalLearningKey key, long rows) {
+		{
 			RuntimeFeedbackTarget target = stats.resolveRuntimeFeedbackTarget(contract(key));
 			target.open();
 			target.close(rows, rows, rows, 0L, 0L, 0L, 0L, 0L, 0L, 0L, TerminationClassification.EXHAUSTED);

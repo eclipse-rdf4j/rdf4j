@@ -622,7 +622,10 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		if (ordered != null) {
 			offerGroupingPlan(offers, quotes, ordered, row, trial);
 		}
-		NativeGroupStep full = owner.requiresPhysicalResults() ? owner.fullValueAlternative() : owner;
+		// A compiled full-value alternative is the FULL producer of this site. Without one, an owner that already
+		// produces full values is its own ordinary dispatch.
+		NativeGroupStep alternative = owner.fullValueAlternative();
+		NativeGroupStep full = alternative != null ? alternative : owner.requiresPhysicalResults() ? null : owner;
 		FullAttempt fullAttempt = null;
 		if (full != null) {
 			fullAttempt = new FullAttempt(full, iteration);
@@ -1146,6 +1149,11 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			Throwable retained = retiring.finish(primary);
 			failure = retained == cancellation ? null : retained;
 		}
+		if (completed && failure == null && context != null) {
+			// The group consumed its whole input and has no further row. When this context owns the query scope, no
+			// consumer can see another row either, so its filter populations are complete before the lease is released.
+			context.filterRootExhausted();
+		}
 		// Keep the evaluation and its feedback destination alive until the selected filter receipt is settled.
 		failure = KernelRuntime.closeResource(selectionLease, failure);
 		selectionLease = null;
@@ -1321,8 +1329,8 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 						full.prefixCountRunRows, full.prefixDistinctRuns, full.prefixRunFilter,
 						full.prefixRootKindFilter,
 						full.prefixMinRunCount, full.existsIntersection, full.adjacencyAggregate, full.havingCondition,
-						parent.explainTarget, parent.forcedExecutionStrategy, full.evaluationContext(evaluation));
-				accepted.terminalResultHandoff = parent.terminalResultHandoff;
+						parent.explainTarget, parent.forcedExecutionStrategy, full.evaluationContext(evaluation),
+						parent.terminalResultHandoff);
 				accepted.typeMatrix = full.typeMatrix;
 				accepted.alternatives = full.alternatives;
 				acceptedRow = new RowState(evaluation, full.layout, parent.base, parent.explainTarget,

@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderMemory;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor;
 
 /**
@@ -66,7 +67,7 @@ final class PhysicalEventKey {
 	}
 
 	void accountRetainedMemory(RuntimeFeedbackDescriptor.RetainedMemoryAccount account) {
-		account.add(currentFrame, 40L + 2L * currentFrame.length());
+		account.add(currentFrame, RetainedMemoryLayout.stringBytes(currentFrame));
 		root.workspace.account(root, account);
 	}
 
@@ -575,25 +576,26 @@ final class PhysicalEventKey {
 
 		synchronized void account(Origin root, RuntimeFeedbackDescriptor.RetainedMemoryAccount account) {
 			int top = 0;
+			int reference = RetainedMemoryLayout.referenceBytes();
 			try {
-				if (account.add(this, 80L)) {
-					account.add(leftSlots, 16L + 8L * leftSlots.length);
-					account.add(matches, 16L + 8L * matches.length);
-					account.add(rightSlots, 16L + 8L * rightSlots.length);
-					account.add(stackLeft, 16L + 8L * stackLeft.length);
-					account.add(stackRight, 16L + 8L * stackRight.length);
-					account.add(ordered, 16L + 8L * ordered.length);
-					account.add(indices, 16L + 4L * indices.length);
+				if (account.add(this, RetainedMemoryLayout.objectBytes(4 + 7 * reference))) {
+					account.add(leftSlots, RetainedMemoryLayout.arrayBytes(leftSlots.length, reference));
+					account.add(matches, RetainedMemoryLayout.arrayBytes(matches.length, reference));
+					account.add(rightSlots, RetainedMemoryLayout.arrayBytes(rightSlots.length, reference));
+					account.add(stackLeft, RetainedMemoryLayout.arrayBytes(stackLeft.length, reference));
+					account.add(stackRight, RetainedMemoryLayout.arrayBytes(stackRight.length, reference));
+					account.add(ordered, RetainedMemoryLayout.arrayBytes(ordered.length, reference));
+					account.add(indices, RetainedMemoryLayout.arrayBytes(indices.length, 4));
 				}
 				stackLeft[top++] = root;
 				while (top != 0) {
 					Origin node = stackLeft[--top];
 					stackLeft[top] = null;
-					if (!account.add(node, 72L)) {
+					if (!account.add(node, RetainedMemoryLayout.objectBytes(1 + 5 * reference + 8))) {
 						continue;
 					}
-					account.add(node.source, 40L + 2L * node.source.length());
-					account.add(node.frame, 40L + 2L * node.frame.length());
+					account.add(node.source, RetainedMemoryLayout.stringBytes(node.source));
+					account.add(node.frame, RetainedMemoryLayout.stringBytes(node.frame));
 					if (node.right != null) {
 						stackLeft[top++] = node.right;
 					}

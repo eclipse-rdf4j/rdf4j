@@ -72,6 +72,20 @@ record LmdbSemiAntiPhysicalCost(double outerRows, double streamingRowsExamined, 
 		}
 	}
 
+	/**
+	 * The outer rows read before the consumer stops after {@code rowDemand} result rows. Results are taken to be spread
+	 * evenly over the outer rows; a consumer that reads every result reads every outer row.
+	 */
+	static double outerRowsRead(double outerRows, double resultRows, double rowDemand) {
+		if (!(rowDemand < resultRows) || !(outerRows > 0.0d)) {
+			return outerRows;
+		}
+		if (!(rowDemand > 0.0d)) {
+			return 0.0d;
+		}
+		return Math.min(outerRows, Math.ceil(rowDemand * (outerRows / resultRows)));
+	}
+
 	static double firstMatchWork(double exhaustionWork, double outputRows) {
 		if (!(exhaustionWork > 0.0d)) {
 			return 0.0d;

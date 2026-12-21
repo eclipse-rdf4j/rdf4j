@@ -307,11 +307,42 @@ class LmdbNativePackedAlgebraTest {
 		// compared the whole forced value against "packedFtree", so a preference list led by it fell through to
 		// the ordinary ladder and nestedLoop ran instead (source-validated review finding, 2026-11-03)
 		String query = "SELECT ?u WHERE { { ?s ex:p ?p } UNION { ?s ex:p ?p } BIND(UUID() AS ?u) }";
-		assertEquals("packedFtree(serial)", executionPath(query, "packedFtree"));
-		assertEquals("packedFtree(serial)", executionPath(query, "packedFtree,nestedLoop"));
+		// UUID() is evaluation-scoped state: the sealed proof refuses it (EVALUATION_SCOPED) and the projection
+		// boundary runs the ordinary evaluator, so no packed strategy can be forced at the root any more.
+		assertEquals("nativeProjectionBoundary", executionPath(query, "packedFtree"));
+		assertEquals("nativeProjectionBoundary", executionPath(query, "packedFtree,nestedLoop"));
+		assertEquals("EVALUATION_SCOPED", sealedRefusal(query, "packedFtree"));
 		List<BindingSet> rows = evaluate(query, "packedFtree,nestedLoop", null);
 		assertEquals(20, rows.size());
 		assertEquals(20, rows.stream().map(r -> r.getValue("u")).collect(Collectors.toSet()).size());
+	}
+
+	/** The first planned sealed-projection refusal of the explained plan ({@code LmdbNativeExplain.SEALED_REFUSAL}). */
+	private String sealedRefusal(String query, String forced) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
+			prepared.setForcedLmdbExecutionStrategy(forced);
+			return plannedRefusal(prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode());
+		}
+	}
+
+	private static String plannedRefusal(GenericPlanNode node) {
+		if (node == null) {
+			return null;
+		}
+		String reason = node.getStringMetricPlanned("nativeSealedProjectionRefusal");
+		if (reason != null) {
+			return reason;
+		}
+		if (node.getPlans() != null) {
+			for (GenericPlanNode child : node.getPlans()) {
+				String found = plannedRefusal(child);
+				if (found != null) {
+					return found;
+				}
+			}
+		}
+		return null;
 	}
 
 	private String executionPath(String query, String forced) {
@@ -434,7 +465,10 @@ class LmdbNativePackedAlgebraTest {
 		} finally {
 			memory.shutDown();
 		}
-		assertPath(query, "packedFtree", "packedFtree");
+		// The OPTIONAL branch has no witness the sealed proof can use (NO_BRANCH_WITNESS), so the projection
+		// boundary runs the ordinary evaluator; the rows above are the same bag on every route.
+		assertPath(query, "packedFtree", "nativeProjectionBoundary");
+		assertEquals("NO_BRANCH_WITNESS", sealedRefusal(query, "packedFtree"));
 	}
 
 	@Test
@@ -487,8 +521,8 @@ class LmdbNativePackedAlgebraTest {
 		} finally {
 			memory.shutDown();
 		}
-		assertPath(ordinary, "packedFtree", "packedFtree");
-		assertPath(distinct, "packedFtree", "packedFtree");
+		assertPath(ordinary, "packedFtree", "packedFtree(serial)");
+		assertPath(distinct, "packedFtree", "packedFtree(serial)");
 	}
 
 	private void assertSameBag(String query, String forced, Value subject) {

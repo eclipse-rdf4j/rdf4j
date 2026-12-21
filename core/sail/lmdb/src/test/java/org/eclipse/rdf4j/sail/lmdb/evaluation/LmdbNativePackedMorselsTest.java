@@ -436,9 +436,9 @@ class LmdbNativePackedMorselsTest {
 		assertEquals(hand, canonical(evaluate(RANGE_AGGREGATE_QUERY, null, null)), RANGE_AGGREGATE_QUERY);
 		QueryEvaluationException failure = assertThrows(QueryEvaluationException.class,
 				() -> evaluate(RANGE_AGGREGATE_QUERY, "packedFtreeAggregate", null));
+		// The packed aggregate names why it cannot take a ranged root; the forcing error carries that reason.
 		assertEquals("LMDB execution strategy 'packedFtreeAggregate' could not be forced at GROUP BY dispatch: "
-				+ "it was never a candidate for this query's shape at this decision point"
-				+ " (its structural precondition was not met).", failure.getMessage());
+				+ "it was offered and declined ('unsupported input shape').", failure.getMessage());
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			String explanation = connection.prepareTupleQuery(PREFIX + RANGE_AGGREGATE_QUERY)
 					.explain(Explanation.Level.Optimized)
@@ -966,8 +966,10 @@ class LmdbNativePackedMorselsTest {
 			}
 			QueryEvaluationException failure = assertThrows(QueryEvaluationException.class,
 					() -> evaluateRangeRepository(ranged, query, "packedFtreeAggregate"));
+			// A physical range is one root: too little work to partition, and the decline says so.
 			assertEquals("LMDB execution strategy 'packedFtreeAggregate' could not be forced at GROUP BY dispatch: "
-					+ "it was offered and declined (its opener returned null).", failure.getMessage());
+					+ "it was offered and declined ('insufficient packed root work (estimated roots=1.0, "
+					+ "estimated partitions=1.0)').", failure.getMessage());
 		} finally {
 			ranged.shutDown();
 		}

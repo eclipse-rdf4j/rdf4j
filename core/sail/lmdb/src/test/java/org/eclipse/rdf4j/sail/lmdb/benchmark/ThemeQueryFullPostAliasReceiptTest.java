@@ -43,6 +43,7 @@ import org.junit.jupiter.api.MethodOrderer.OrderAnnotation;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
 /**
  * Full-current-dataset q12 receipts after sealed alias admission. This diagnostic uses three independently cloned,
@@ -50,6 +51,7 @@ import org.junit.jupiter.api.TestMethodOrder;
  * deliberately separate from plan capture.
  */
 @TestMethodOrder(OrderAnnotation.class)
+@EnabledIfSystemProperty(named = "rdf4j.q12.postAliasRoot", matches = ".+")
 class ThemeQueryFullPostAliasReceiptTest {
 	private static final long EXPECTED_ROWS = 347_473L;
 	private static final long EXPECTED_PUBLIC_STATEMENTS = 16_482_110L;

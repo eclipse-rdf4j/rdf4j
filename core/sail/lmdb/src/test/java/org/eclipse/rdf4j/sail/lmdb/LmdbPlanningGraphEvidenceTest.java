@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -144,7 +145,7 @@ class LmdbPlanningGraphEvidenceTest {
 	}
 
 	@Test
-	void universalRangeDoesNotProveSelectedGraphMembershipOrCount(@TempDir Path directory) {
+	void universalRangeDoesNotProveSelectedGraphMembershipOrCount(@TempDir Path directory) throws Exception {
 		IRI predicate = VF.createIRI("urn:planning-graph:p");
 		LmdbStore store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc")
 				.setOptimizerSamplingEnabled(false)
@@ -158,6 +159,9 @@ class LmdbPlanningGraphEvidenceTest {
 			connection.add(VF.createIRI("urn:planning-graph:anchor"), VF.createIRI("urn:planning-graph:other"),
 					VF.createIRI("urn:planning-graph:anchor-object"), FIRST_GRAPH);
 			connection.commit();
+			// The object-domain table of the predicate is published by the post-ready worker.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			LmdbEvaluationStatistics statistics = assertInstanceOf(LmdbEvaluationStatistics.class,
 					store.getSailStore().getEvaluationStatistics());
 			LmdbEstimatorRuntime runtime = statistics.estimatorRuntime();

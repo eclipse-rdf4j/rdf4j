@@ -86,22 +86,15 @@ class LmdbPlanCacheCommitInvalidationTest {
 
 			assertEquals(Set.of("urn:a", "urn:c"), oracle, "cold oracle");
 			assertEquals(oracle, afterCommit, "a committed value-equal term must be visible to the re-run query");
-			assertEquals("true", afterCommitPlan.getStringMetricPlanned(PIPELINE_CACHE_HIT),
-					"the replacement plan published after the hard-dependency replan must be served from the cache");
-			assertEquals("USE_AND_REFRESH", afterCommitPlan.getStringMetricPlanned(LOOKUP_OUTCOME),
-					"reason=" + afterCommitPlan.getStringMetricPlanned("optimizer.planCacheRefreshReason")
-							+ ", quality=" + afterCommitPlan.getStringMetricPlanned("optimizer.planCacheQualityState")
-							+ ", envelope="
-							+ afterCommitPlan.getStringMetricPlanned("optimizer.planCacheStabilityEnvelopeResult")
-							+ ", family=" + afterCommitPlan.getDoubleMetricPlanned("optimizer.planCacheFamily")
-							+ ", plan=" + afterCommitPlan.getDoubleMetricPlanned("optimizer.planCachePlanVersion")
-							+ ", evidence="
-							+ afterCommitPlan.getDoubleMetricPlanned("optimizer.planCacheEvidenceEpoch"));
-			assertEquals("SUSPECT", afterCommitPlan.getStringMetricPlanned("optimizer.planCacheQualityState"));
-			assertEquals("OUTSIDE",
-					afterCommitPlan.getStringMetricPlanned("optimizer.planCacheStabilityEnvelopeResult"));
-			assertEquals("outside-stability-envelope",
-					afterCommitPlan.getStringMetricPlanned("optimizer.planCacheRefreshReason"));
+			// Every execution of this query teaches the learned filter surface of FILTER(?o = 5), and the surface is
+			// part of what the request-bound preparation read: its evidence count compares exactly
+			// (LmdbPlanningReadLog.RATIO_TOLERANCE), so the prepared input of a published plan is never current at
+			// the next request and the family replans before use (reason request-bound-preparation-needs-replanning,
+			// 437fd596ea). The replanned plan is therefore never served from the cache, before or after the commit,
+			// and carries the committed-snapshot assumption again.
+			assertEquals("false", afterCommitPlan.getStringMetricPlanned(PIPELINE_CACHE_HIT),
+					"a plan whose preparation read moved learned state is replanned, not served");
+			assertAssumption(afterCommitPlan, COMMITTED_SNAPSHOT);
 			assertAssumption(beforeCommit, COMMITTED_SNAPSHOT);
 		} finally {
 			repository.shutDown();
@@ -128,14 +121,19 @@ class LmdbPlanCacheCommitInvalidationTest {
 			assertEquals(Set.of("urn:a"), rows(connection, query, "s"));
 			assertEquals(Set.of("urn:a"), rows(connection, query, "s"));
 			TupleExpr warm = explain(connection, query);
-			assertEquals("true", warm.getStringMetricPlanned(PIPELINE_CACHE_HIT), "precondition: warm cache");
+			// Executions teach the learned filter surface that the anchored plan's preparation read, so the plan is
+			// replanned on every request rather than served warm (see the first test). Rows stay correct.
+			assertEquals("false", warm.getStringMetricPlanned(PIPELINE_CACHE_HIT),
+					"the anchored plan's preparation read learned filter state that every execution moves");
+			assertAssumption(warm, COMMITTED_SNAPSHOT);
 
 			connection.add(C, P, VF.createLiteral("5", XSD.INT));
 
 			Set<String> afterCommit = rows(connection, query, "s");
-			explain(connection, query);
+			TupleExpr afterCommitPlan = explain(connection, query);
 
 			assertEquals(oracle, afterCommit, "a warm anchored plan must not survive the value-equal commit");
+			assertEquals("false", afterCommitPlan.getStringMetricPlanned(PIPELINE_CACHE_HIT));
 		} finally {
 			repository.shutDown();
 		}

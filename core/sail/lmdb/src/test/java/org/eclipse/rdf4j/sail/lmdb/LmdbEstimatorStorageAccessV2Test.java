@@ -156,4 +156,31 @@ class LmdbEstimatorStorageAccessV2Test {
 		assertEquals(100.0d, output.outputRows(), 0.0d);
 		verify(cardinalities, never()).estimateDistinctCursorSkip(any(), anyInt());
 	}
+
+	@Test
+	void explicitPlaneReadOfAStoreWithoutInferredStatementsUsesTheLegacyBothPlaneCount() throws Exception {
+		ValueStore valueStore = mock(ValueStore.class);
+		TripleStore tripleStore = mock(TripleStore.class);
+		LmdbStatementPatternCardinalitySource cardinalities = mock(LmdbStatementPatternCardinalitySource.class);
+		when(cardinalities.estimateForPlanningQualified(null, PREDICATE, null, null, 0))
+				.thenReturn(LmdbPlanningCardinality.unqualified(64.0d));
+		LmdbFrontierReadSelection selection = mock(LmdbFrontierReadSelection.class);
+		when(selection.matchesStores(valueStore, tripleStore)).thenReturn(true);
+		when(selection.isCurrent()).thenReturn(true);
+		when(selection.isCurrentForSharedEvidence()).thenReturn(true);
+		when(selection.population()).thenReturn(LmdbFrontierReadPopulation.STORE_DEFAULTS);
+		when(selection.planeMask()).thenReturn(FrontierLeafProbe.EXPLICIT);
+
+		// No inferred statement was ever stored: the BOTH-plane count is the explicit-plane count.
+		LmdbEstimatorStorageAccess explicitOnlyStore = new LmdbEstimatorStorageAccess(valueStore, tripleStore,
+				cardinalities, () -> false, null);
+		LmdbPlanningCardinality rows = explicitOnlyStore.packedReadRowsQualified(null, PREDICATE, null, null, 0,
+				selection, null);
+		assertEquals(64.0d, rows.rows(), 0.0d);
+
+		// An inferred statement may exist: the same count would over-state the explicit plane, so it is declined.
+		LmdbEstimatorStorageAccess inferredStore = new LmdbEstimatorStorageAccess(valueStore, tripleStore,
+				cardinalities, () -> true, null);
+		assertEquals(null, inferredStore.packedReadRowsQualified(null, PREDICATE, null, null, 0, selection, null));
+	}
 }

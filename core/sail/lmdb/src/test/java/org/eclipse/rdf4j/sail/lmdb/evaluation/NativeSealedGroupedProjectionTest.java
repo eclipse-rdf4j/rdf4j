@@ -68,12 +68,14 @@ class NativeSealedGroupedProjectionTest {
 	void groupedNamedGraphsFeedTheExecutedSealedProjection() {
 		try (var fixture = newFixture()) {
 			var expected = fixture.rowsWithProvenance(COVERAGE, false, null);
-			assertEquals(3, expected.values().stream().mapToInt(Integer::intValue).sum());
+			// Three groups of the :p property and two of the :e edges the fixture holds in :g1 and :g2.
+			assertEquals(5, expected.values().stream().mapToInt(Integer::intValue).sum());
 			var actual = fixture.rowsWithProvenance(COVERAGE, true, null);
 			assertEquals(expected, actual);
 			var row = actual.keySet()
 					.stream()
-					.filter(result -> SealedDifferentialFixture.iri("T0").equals(result.values().get("class")))
+					.filter(result -> SealedDifferentialFixture.iri("T0").equals(result.values().get("class"))
+							&& SealedDifferentialFixture.iri("p").equals(result.values().get("p")))
 					.findFirst()
 					.orElseThrow()
 					.values();
@@ -111,8 +113,8 @@ class NativeSealedGroupedProjectionTest {
 
 			String restricted = query.replace("\nWHERE {\n", "\nFROM NAMED :g2\nWHERE {\n");
 			var expected = fixture.rowsWithProvenance(restricted, false, null);
-			assertEquals(1, expected.size());
-			assertTrue(expected.keySet().iterator().next().locals().contains("classAlias"));
+			assertEquals(2, expected.size());
+			assertTrue(expected.keySet().stream().allMatch(row -> row.locals().contains("classAlias")));
 			assertEquals(expected, fixture.rowsWithProvenance(restricted, true, null));
 		}
 	}

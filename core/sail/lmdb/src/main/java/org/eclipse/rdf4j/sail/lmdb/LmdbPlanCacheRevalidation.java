@@ -156,12 +156,31 @@ final class LmdbPlanCacheRevalidation {
 	 */
 	static boolean publishableUnder(Validator validator, LmdbPlanningReadLog.Log log,
 			LmdbPipelinePlanCache.Revision start, LmdbPipelinePlanCache.Revision end) {
-		if (validator == null || log == null || !log.complete() || start == null
-				|| !start.onlyLearnedStateDiffers(end)) {
-			return false;
+		return publishableRefusal(validator, log, start, end) == null;
+	}
+
+	/** Why {@link #publishableUnder} refuses, or null when the planning is publishable under {@code end}. */
+	static String publishableRefusal(Validator validator, LmdbPlanningReadLog.Log log,
+			LmdbPipelinePlanCache.Revision start, LmdbPipelinePlanCache.Revision end) {
+		if (validator == null) {
+			return "no-validator";
+		}
+		if (log == null) {
+			return "no-log";
+		}
+		if (!log.complete()) {
+			return "log-incomplete:" + log.incompleteReason();
+		}
+		if (start == null || !start.onlyLearnedStateDiffers(end)) {
+			return "not-learned-state-only";
 		}
 		Outcome outcome = validator.validate(log, end, 0.0d);
-		return outcome.identical();
+		if (outcome.identical()) {
+			return null;
+		}
+		return outcome.capturesMatched() ? "replay:" + outcome.result().verdict() + ":"
+				+ (outcome.result().kind() < 0 ? "?" : LmdbPlanningReadLog.kindName(outcome.result().kind()))
+				: "replay-captures-differ";
 	}
 
 	/** Replays a cached variant's log for a request; supplied by the request (the cache keeps no runtime). */

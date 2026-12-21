@@ -383,6 +383,15 @@ class TripleStore implements Closeable {
 		return generation(txn.nativeTransactionId());
 	}
 
+	/**
+	 * Whether two read snapshots resolve to the same statement-index generation, i.e. the same structural catalog of
+	 * access paths. A snapshot taken before an index cutover and one taken after it hold the same statements but not
+	 * the same physical indexes.
+	 */
+	boolean sameIndexGeneration(Txn first, Txn second) {
+		return generation(first) == generation(second);
+	}
+
 	private IndexGeneration generation(long transactionId) {
 		IndexGeneration previous = previousQueryGeneration;
 		return previous != null && transactionId < indexCutoverTransactionId ? previous : queryGeneration;
@@ -769,6 +778,13 @@ class TripleStore implements Closeable {
 	private final Long2ObjectOpenHashMap<PendingRdfTermDomain> pendingRdfTermDomains = new Long2ObjectOpenHashMap<>();
 	private final AtomicLong nativeCommitGeneration = new AtomicLong();
 	private volatile StatementCommitReceipt lastStatementCommitReceipt;
+	/**
+	 * Inert test seams around the independent Frontier acknowledgement commit: the first runs when an acknowledgement
+	 * is about to start its own write transaction, the second after that commit and the reader reset. Null in
+	 * production.
+	 */
+	volatile Runnable beforeFrontierAcknowledgementCommitForTest;
+	volatile Runnable afterFrontierAcknowledgementCommitForTest;
 
 	/** Coordinates recorded from the authoritative write transaction before its native handle is consumed. */
 	record StatementCommitReceipt(long generation, long epoch, long sequence, long revision) {
@@ -981,7 +997,13 @@ class TripleStore implements Closeable {
 			frontierMutationJournalDbi = databaseHandles.frontierJournalDbi();
 
 			txnManager = new TxnManager(env, Mode.RESET, LmdbSailStore.MapResizeKind.TRIPLE_STORE);
-			txnManager.setReaderRetirementListener(this::signalIndexRebuild);
+			txnManager.setReaderRetirementListener(() -> {
+				signalIndexRebuild();
+				Runnable observer = snapshotReleaseObserver;
+				if (observer != null) {
+					observer.run();
+				}
+			});
 			pageEstimator = pageWalkingEstimatorEnabled ? new LmdbPageCardinalityEstimator(dataMdbFile, env, mainDbi)
 					: null;
 			exactIndexReader = pageEstimator != null ? pageEstimator
@@ -1959,8 +1981,11 @@ class TripleStore implements Closeable {
 			}
 			long afterTriples = currentOwnedDomainTransaction();
 			long afterValues = valueStore.currentOwnedDomainTransaction();
-			if (afterTriples < 0L || afterValues < 0L || afterTriples != qualifiedTriples
-					|| afterValues != plan.valueTransaction()) {
+			// A negative identity is "not readable at this instant", not a change: the pending publication is
+			// validated against these same transactions before it becomes visible (see
+			// validateDeferredRdfTermDomainPublication), after waiting for the identity without any authority held.
+			if (afterTriples >= 0L && afterTriples != qualifiedTriples
+					|| afterValues >= 0L && afterValues != plan.valueTransaction()) {
 				if (committed) {
 					withdrawCommittedDeferredDomains();
 				}
@@ -2003,18 +2028,32 @@ class TripleStore implements Closeable {
 		}
 	}
 
+	/** Outcome of checking a prepared domain publication against the live native identity. */
+	enum DeferredDomainValidity {
+		VALID,
+		/** The pair, the profile or the pending plan no longer matches: the committed domain cannot be activated. */
+		CHANGED,
+		/** The identity could not be read at this instant (native lock or writer gate busy): wait and ask again. */
+		UNAVAILABLE
+	}
+
 	/** Caller owns the paired store's publication and sink authority, or its final visibility gate. */
-	boolean validateDeferredRdfTermDomainPublication() throws IOException {
+	DeferredDomainValidity validateDeferredRdfTermDomainPublication() throws IOException {
 		DeferredRdfTermDomainPublication pending = pendingDeferredRdfTermDomainPublication;
 		if (pending == null || pending.plan().startup() != deferredRdfTermDomainStartup) {
-			return false;
+			return DeferredDomainValidity.CHANGED;
 		}
 		long triples = currentOwnedDomainTransaction();
 		long values = valueStore.currentOwnedDomainTransaction();
-		return triples >= 0L && values >= 0L && triples == pending.tripleTransaction()
-				&& values == pending.plan().valueTransaction()
+		if (triples < 0L || values < 0L) {
+			// A negative identity is "not readable now", never evidence that another writer advanced the store.
+			return DeferredDomainValidity.UNAVAILABLE;
+		}
+		return triples == pending.tripleTransaction() && values == pending.plan().valueTransaction()
 				&& (properties.ownerLocalLegacyRdfTermDomains
-						|| properties.hasAvailableRdfTermDomainsVersion(currentRdfTermDomainsVersion()));
+						|| properties.hasAvailableRdfTermDomainsVersion(currentRdfTermDomainsVersion()))
+								? DeferredDomainValidity.VALID
+								: DeferredDomainValidity.CHANGED;
 	}
 
 	/** Called immediately after successful validation while the same final visibility gate remains held. */
@@ -4459,6 +4498,8 @@ class TripleStore implements Closeable {
 		return TripleIndex.boundMask(subj, pred, obj, context);
 	}
 
+	private volatile Runnable snapshotReleaseObserver;
+
 	private void initializePageAndMapSize(long tripleDbSize) throws IOException {
 		// Discover page size and emptiness while active. LMDB must not resize its map while the transaction is pinned,
 		// because the native resize may invalidate the transaction's mapping.
@@ -4466,7 +4507,10 @@ class TripleStore implements Closeable {
 			MDBStat stat = MDBStat.malloc(stack);
 			TripleIndex mainIndex = indexes.getFirst();
 			E(mdb_stat(txn, mainIndex.getDB(true), stat));
-			return new PageAndMapState(stat.ms_psize(), stat.ms_entries() == 0);
+			// A store whose only data is a namespace snapshot has no statements but did grow its map to write it:
+			// it is not an empty bootstrap, and its persisted map size and free-space reserve must survive a reopen.
+			return new PageAndMapState(stat.ms_psize(),
+					stat.ms_entries() == 0 && readNamespaceDatabaseVersion(stack, txn) == 0);
 		});
 		pageSize = state.pageSize();
 
@@ -4682,6 +4726,11 @@ class TripleStore implements Closeable {
 			return "FINISHING";
 		}
 		return indexRebuildState;
+	}
+
+	/** Wakes the owner's maintenance whenever a read snapshot is released; it must only signal, never work inline. */
+	void setSnapshotReleaseObserver(Runnable observer) {
+		snapshotReleaseObserver = observer;
 	}
 
 	private void signalIndexRebuild() {
@@ -9668,6 +9717,10 @@ class TripleStore implements Closeable {
 		if (!observed.acknowledgementChangesState(coveredSequence)) {
 			return null;
 		}
+		Runnable beforeCommit = beforeFrontierAcknowledgementCommitForTest;
+		if (beforeCommit != null) {
+			beforeCommit.run();
+		}
 		/*
 		 * LMDB admits exactly one write transaction at a time. Starting this independent writer before taking the
 		 * TxnManager write lock is intentional: a main store writer owns its LMDB transaction for the whole Sail
@@ -9710,6 +9763,10 @@ class TripleStore implements Closeable {
 			independentWriterGate.release();
 		}
 		resetReadersAfterIndependentWrite();
+		Runnable afterCommit = afterFrontierAcknowledgementCommitForTest;
+		if (afterCommit != null && acknowledgement != null) {
+			afterCommit.run();
+		}
 		return acknowledgement;
 	}
 

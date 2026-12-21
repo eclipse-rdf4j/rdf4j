@@ -15,9 +15,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.AbstractAggregateOperator;
@@ -69,6 +71,10 @@ final class NativeAggregateDemandAnalysis {
 	static NativeAggregateDemandAnalysis analyze(TupleExpr root) {
 		Builder builder = new Builder();
 		builder.observeAll(builder.tuple(root, Map.of()), Builder.FULL);
+		if (builder.unprovedRows) {
+			// Rows nobody may inspect can bind any name, so none of the aggregate results is proved unobserved.
+			builder.aggregates.values().forEach(definition -> builder.observe(definition, Builder.FULL));
+		}
 		builder.propagate();
 		IdentityHashMap<GroupElem, Evidence> demands = new IdentityHashMap<>();
 		builder.aggregates.forEach((element, definition) -> demands.put(element, new Evidence(
@@ -217,6 +223,7 @@ final class NativeAggregateDemandAnalysis {
 		static final int FULL = 3;
 		final IdentityHashMap<GroupElem, Definition> aggregates = new IdentityHashMap<>();
 		final ArrayDeque<Definition> pending = new ArrayDeque<>();
+		boolean unprovedRows;
 
 		Map<String, Definition> tuple(TupleExpr expression, Map<String, Definition> inherited) {
 			if (expression instanceof QueryRoot root) {
@@ -301,7 +308,15 @@ final class NativeAggregateDemandAnalysis {
 			}
 			if (expression instanceof StatementPattern || expression instanceof BindingSetAssignment) {
 				Map<String, Definition> result = new HashMap<>(inherited);
-				for (String name : expression.getBindingNames()) {
+				Set<String> names = expression.getBindingNames();
+				if (expression instanceof BindingSetAssignment values) {
+					// The declared header does not bound what the rows bind: an actual row may carry an undeclared
+					// column, and rows that cannot be inspected without consuming them prove nothing.
+					names = new LinkedHashSet<>(names);
+					names.addAll(values.getPossibleBindingNames());
+					unprovedRows |= values.getBindingSets() != null && !values.hasRepeatableBindingSets();
+				}
+				for (String name : names) {
 					observe(inherited.get(name), FULL);
 					result.putIfAbsent(name, new Definition(null));
 				}

@@ -147,6 +147,9 @@ class LmdbBoundedKeyedSubqueryPlanningTest {
 			connection.add(vf.createIRI("urn:choice:b"), chosen, key);
 			connection.commit();
 			assertTrue(AdjacencyEngagementTestAccess.buildNow(store));
+			// The second round needs a committed overlay over the built base; eager folding would merge the write
+			// into the base at once and the count would again come from the run header.
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			var query = connection.prepareTupleQuery("SELECT ?key ?n WHERE { ?choice <urn:chosen> ?key . "
 					+ "{ SELECT ?key (COUNT(DISTINCT ?v) AS ?n) WHERE { ?v <urn:member> ?key } GROUP BY ?key } }");
 			query.setIncludeInferred(false);

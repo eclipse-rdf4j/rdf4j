@@ -539,6 +539,8 @@ class LmdbStoreFlushReproductionTest {
 		SailRepository repository = new SailRepository(store);
 		try {
 			repository.init();
+			// The start-up worker publishes native commits of its own after init(); the test counts commits.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			store.addSailChangedListener(event -> notifications.incrementAndGet());
 			try (RepositoryConnection seedWriter = repository.getConnection()) {
 				seedWriter.begin(IsolationLevels.SNAPSHOT);

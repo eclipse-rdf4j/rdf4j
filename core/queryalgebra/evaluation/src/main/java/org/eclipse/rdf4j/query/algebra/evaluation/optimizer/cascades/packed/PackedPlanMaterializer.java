@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -585,6 +586,7 @@ final class PackedPlanMaterializer {
 			Iterable<BindingSet> originalRows = query.originalBindingSets(sourceRelId);
 			if (originalRows != null) {
 				assignment.setBindingSets(originalRows);
+				recordExactlyEmpty(assignment, originalRows);
 			}
 			return assignment;
 		}
@@ -600,8 +602,20 @@ final class PackedPlanMaterializer {
 				rows.add(bindingRow(query, query.payloadChild(payloadId, ordinal), stableRows));
 			}
 			assignment.setBindingSets(stableRows ? List.copyOf(rows) : rows);
+			recordExactlyEmpty(assignment, rows);
 		}
 		return assignment;
+	}
+
+	/**
+	 * An assignment without rows has exactly zero of them. The node is new here, so the row count an optimizer recorded
+	 * on the node it stands for (a provably empty operand replaced by an empty VALUES) would otherwise be lost on every
+	 * path that hands the materialized tree out as it is.
+	 */
+	private static void recordExactlyEmpty(BindingSetAssignment assignment, Iterable<BindingSet> rows) {
+		if (rows instanceof Collection<?> && ((Collection<?>) rows).isEmpty()) {
+			assignment.setCardinality(0);
+		}
 	}
 
 	private static BindingSet bindingRow(PackedQuery query, int rowId, boolean stable) {

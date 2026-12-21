@@ -146,6 +146,170 @@ class LmdbRetirementLivenessRegressionTest {
 		}
 	}
 
+	/**
+	 * A reader that pins between two bounded batches of the drain stops the drain with work left. Its own release,
+	 * after the drain task has ended, must wake the drain again: nothing else (no write) is going to.
+	 */
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void readerPinnedBetweenDrainBatchesOwesTheDrainItsRelease(@TempDir(cleanup = CleanupMode.NEVER) Path directory)
+			throws Exception {
+		String key = "rdf4j.lmdb.valueGc.drainBatchSize";
+		String previous = System.getProperty(key);
+		System.setProperty(key, "2");
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setForceSync(true)
+				.setAsyncValueCleanup(false)
+				.setInlineLiterals(false)
+				.setSketchEstimatorEnabled(false)
+				.setDirectAdjacencyEnabled(false)
+				.setValueOverlayEnabled(false);
+		ProbeStore store = new ProbeStore(directory, config);
+		SailRepository repository = new SailRepository(store);
+		ExecutorService writer = Executors.newSingleThreadExecutor();
+		ProbeValues values = null;
+		try {
+			repository.init();
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			var vf = SimpleValueFactory.getInstance();
+			IRI predicate = vf.createIRI("urn:retirement-between:predicate");
+			var object = vf.createLiteral("retirement-between-object");
+			IRI keeper = vf.createIRI("urn:retirement-between:keeper");
+			List<IRI> subjects = new ArrayList<>();
+			try (var connection = repository.getConnection()) {
+				connection.begin(IsolationLevels.NONE);
+				connection.add(keeper, vf.createIRI("urn:retirement-between:keep"), object);
+				for (int i = 0; i < 7; i++) {
+					IRI subject = vf.createIRI("urn:retirement-between:subject:" + i);
+					subjects.add(subject);
+					connection.add(subject, predicate, object);
+				}
+				connection.commit();
+			}
+			values = store.values.get();
+			LmdbSailStore backing = store.getBackingStore();
+			values.betweenBatchesArmed.set(true);
+			try (LmdbSailStore.DatasetAdmission old = backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ,
+					null)) {
+				writer.submit(() -> {
+					try (var connection = repository.getConnection()) {
+						connection.begin(IsolationLevels.NONE);
+						for (IRI subject : subjects) {
+							connection.remove(subject, predicate, object);
+						}
+						connection.commit();
+					}
+				}).get(30, TimeUnit.SECONDS);
+				assertTrue(backing.hasRetiredValueIds(), "the removed owners must remain queued while pinned");
+			}
+			// the release of `old` woke the drain: one batch is done and the drain waits between batches
+			assertTrue(values.betweenBatches.await(10, TimeUnit.SECONDS), "the drain must run its first batch");
+			assertTrue(backing.hasRetiredValueIds(), "a queue larger than one bounded batch must still hold work");
+			LmdbSailStore.DatasetAdmission pinning = backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ,
+					null);
+			values.observeNextCompletedDrain.set(true);
+			values.readerPinned.countDown();
+			assertTrue(values.drainEnded.await(10, TimeUnit.SECONDS), "the drain task must end on the pinned reader");
+			assertTrue(backing.hasRetiredValueIds(), "the pinned reader leaves the rest of the queue");
+			pinning.close();
+			assertTrue(values.queueDrained.await(10, TimeUnit.SECONDS),
+					"the release of the reader that stopped the drain must wake it for the rest of the queue");
+			assertFalse(backing.hasRetiredValueIds());
+		} finally {
+			if (values != null) {
+				values.readerPinned.countDown();
+			}
+			try {
+				writer.shutdownNow();
+				assertTrue(writer.awaitTermination(30, TimeUnit.SECONDS));
+				repository.shutDown();
+			} finally {
+				if (previous == null) {
+					System.clearProperty(key);
+				} else {
+					System.setProperty(key, previous);
+				}
+			}
+		}
+	}
+
+	/**
+	 * A reader pins after the drain task checked for readers and before its batch reads the horizon, and every queued
+	 * record is newer than that reader: the batch makes no progress. The reader's release must still wake the drain.
+	 */
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void readerPinnedBeforeABatchHorizonOwesTheDrainItsRelease(@TempDir(cleanup = CleanupMode.NEVER) Path directory)
+			throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setForceSync(true)
+				.setAsyncValueCleanup(false)
+				.setInlineLiterals(false)
+				.setSketchEstimatorEnabled(false)
+				.setDirectAdjacencyEnabled(false)
+				.setValueOverlayEnabled(false);
+		ProbeStore store = new ProbeStore(directory, config);
+		SailRepository repository = new SailRepository(store);
+		ExecutorService writer = Executors.newSingleThreadExecutor();
+		ProbeValues values = null;
+		try {
+			repository.init();
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			var vf = SimpleValueFactory.getInstance();
+			IRI predicate = vf.createIRI("urn:retirement-horizon:predicate");
+			IRI subject = vf.createIRI("urn:retirement-horizon:subject");
+			var object = vf.createLiteral("retirement-horizon-object");
+			try (var connection = repository.getConnection()) {
+				connection.begin(IsolationLevels.NONE);
+				connection.add(subject, predicate, object);
+				connection.commit();
+			}
+			values = store.values.get();
+			long subjectId = values.getId(subject);
+			LmdbSailStore backing = store.getBackingStore();
+
+			try (LmdbSailStore.DatasetAdmission old = backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ,
+					null)) {
+				writer.submit(() -> {
+					try (var connection = repository.getConnection()) {
+						connection.begin(IsolationLevels.NONE);
+						connection.remove(subject, predicate, object);
+						connection.commit();
+					}
+				}).get(30, TimeUnit.SECONDS);
+				assertTrue(backing.hasRetiredValueIds(), "the removed owner must remain queued while pinned");
+				values.beforeBatchArmed.set(true);
+			}
+			// the release of `old` woke the drain; it waits at the start of its first batch
+			assertTrue(values.beforeBatch.await(10, TimeUnit.SECONDS), "the drain must start its first batch");
+			LmdbSailStore.DatasetAdmission pinning = backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ,
+					null);
+			// every record is now newer than the pinning reader's snapshot
+			// (the removed owner's record is replaced by an orphan retired at a later revision, so that the batch
+			// finds no stale record to clean up and therefore cannot count as progress)
+			var pending = values.pollRetiredIds(Long.MAX_VALUE, 64);
+			assertNotNull(pending);
+			values.startTransaction(true);
+			values.removeRetiredIds(pending);
+			long orphanId = values.storeValue(vf.createIRI("urn:retirement-horizon:orphan"));
+			values.recordRetiredIds(List.of(orphanId), backing.getTripleStore().getDataRevision() + 10L);
+			values.commit();
+			values.observeNextCompletedDrain.set(true);
+			values.beforeBatchRelease.countDown();
+			assertTrue(values.drainEnded.await(10, TimeUnit.SECONDS), "the batch must end without progress");
+			assertTrue(backing.hasRetiredValueIds(), "nothing may be reclaimed for the pinned reader");
+			pinning.close();
+			assertTrue(values.queueDrained.await(10, TimeUnit.SECONDS),
+					"the release of the reader that held the batch back must wake the drain");
+			assertFalse(backing.hasRetiredValueIds());
+		} finally {
+			if (values != null) {
+				values.beforeBatchRelease.countDown();
+			}
+			writer.shutdownNow();
+			assertTrue(writer.awaitTermination(30, TimeUnit.SECONDS));
+			repository.shutDown();
+		}
+	}
+
 	@Test
 	void concurrentWriterCannotInterleaveBetweenLivenessAndReclamation(
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
@@ -257,9 +421,14 @@ class LmdbRetirementLivenessRegressionTest {
 	private static boolean awaitWriterAuthority(Thread contender, long timeout, TimeUnit unit) {
 		long deadline = System.nanoTime() + unit.toNanos(timeout);
 		while (contender.isAlive() && System.nanoTime() < deadline) {
+			// The writer is held back either at the logical writer lease or, when the reclamation transaction is
+			// already
+			// inside its native commit, at the dictionary association gate that this commit owns.
 			boolean waitsForOwner = Arrays.stream(contender.getStackTrace())
 					.anyMatch(frame -> frame.getClassName().equals(LmdbSailStore.class.getName())
-							&& frame.getMethodName().equals("acquireWriterLease"));
+							&& frame.getMethodName().equals("acquireWriterLease")
+							|| frame.getClassName().equals(ValueAssociationGate.class.getName())
+									&& frame.getMethodName().startsWith("read"));
 			if (waitsForOwner) {
 				return true;
 			}
@@ -294,9 +463,56 @@ class LmdbRetirementLivenessRegressionTest {
 		private final CountDownLatch gcEntered = new CountDownLatch(1);
 		private final AtomicReference<List<Long>> gcCandidates = new AtomicReference<>();
 		private final CountDownLatch releaseGc = new CountDownLatch(1);
+		private final AtomicBoolean betweenBatchesArmed = new AtomicBoolean();
+		private final CountDownLatch betweenBatches = new CountDownLatch(1);
+		private final CountDownLatch readerPinned = new CountDownLatch(1);
+		private final CountDownLatch drainEnded = new CountDownLatch(1);
+		private final AtomicBoolean beforeBatchArmed = new AtomicBoolean();
+		private final CountDownLatch beforeBatch = new CountDownLatch(1);
+		private final CountDownLatch beforeBatchRelease = new CountDownLatch(1);
 
 		private ProbeValues(File directory, StoreProperties properties, LmdbStoreConfig config) throws IOException {
 			super(directory, properties, config);
+		}
+
+		@Override
+		void beforeDurableRetirementBatchForTest() {
+			// null while the constructor of the superclass runs
+			if (beforeBatchArmed != null && beforeBatchArmed.getAndSet(false)) {
+				beforeBatch.countDown();
+				try {
+					if (!beforeBatchRelease.await(30, TimeUnit.SECONDS)) {
+						throw new IllegalStateException("fixture did not release the batch");
+					}
+				} catch (InterruptedException interrupted) {
+					Thread.currentThread().interrupt();
+					throw new IllegalStateException(interrupted);
+				}
+			}
+		}
+
+		@Override
+		void betweenDurableRetirementBatchesForTest() {
+			// null while the constructor of the superclass runs
+			if (betweenBatchesArmed != null && betweenBatchesArmed.getAndSet(false)) {
+				betweenBatches.countDown();
+				try {
+					if (!readerPinned.await(30, TimeUnit.SECONDS)) {
+						throw new IllegalStateException("fixture did not pin its reader");
+					}
+				} catch (InterruptedException interrupted) {
+					Thread.currentThread().interrupt();
+					throw new IllegalStateException(interrupted);
+				}
+			}
+		}
+
+		@Override
+		void durableRetirementDrainEndedForTest() {
+			if (drainEnded != null && betweenBatches != null && (betweenBatches.getCount() == 0
+					|| beforeBatch.getCount() == 0)) {
+				drainEnded.countDown();
+			}
 		}
 
 		@Override

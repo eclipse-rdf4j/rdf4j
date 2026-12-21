@@ -61,8 +61,11 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbPropertyPathCorrelatedBudgetTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
@@ -106,7 +109,13 @@ class LmdbPropertyPathCorrelatedBudgetTest {
 		}
 	}
 
+	/**
+	 * The decline to the scalar model is the behaviour with the endpoint-factor fallback off; with it on the refused
+	 * program is answered by its endpoint factor (LmdbMappedPathEndpointFactorTest).
+	 */
 	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.mappedPathEndpointFactorFallback", value = "false")
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
 	void pathsAndSemiAntiShareTheSameFiniteReserveAndRepeatedDeclinesDoNotRetry(@TempDir Path directory) {
 		withSession(directory, 1L, false, 1, (call, session, view, ids, filterId, unrelatedId) -> {
 			PackedCostEstimate prefix = exhaustGeneralRefinement(call, session, view, ids);

@@ -66,6 +66,11 @@ final class LmdbFrontierScalarCostSession implements PackedCostSession {
 	}
 
 	@Override
+	public boolean estimateSet(int relationId, PackedCostContext context, PackedCostEstimate output) {
+		return scalar.estimateSet(relationId, context, output);
+	}
+
+	@Override
 	public boolean wantsSelectedInput(int relationId) {
 		return scalar.wantsSelectedInput(relationId);
 	}

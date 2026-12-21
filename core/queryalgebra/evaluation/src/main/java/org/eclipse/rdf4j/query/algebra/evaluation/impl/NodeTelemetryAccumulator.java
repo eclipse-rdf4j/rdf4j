@@ -247,12 +247,6 @@ final class NodeTelemetryAccumulator {
 		if (sourceRowsFiltered > 0L) {
 			node.setSourceRowsFilteredActual(add(node.getSourceRowsFilteredActual(), sourceRowsFiltered));
 		}
-		if (TelemetryMetricNames.INDEX_ACCESS_MODE_DISTINCT_CURSOR_SKIP
-				.equals(node.getStringMetricPlanned(TelemetryMetricNames.PLANNED_INDEX_ACCESS_MODE))) {
-			long completedSkips = Math.max(0L, sourceRowsMatched - 1L);
-			distinctCursorSkipCount = Math.max(distinctCursorSkipCount, completedSkips);
-			distinctCursorSkipSeekCount = Math.max(distinctCursorSkipSeekCount, completedSkips);
-		}
 		addLong(node, TelemetryMetricNames.DISTINCT_CURSOR_SKIP_COUNT_ACTUAL, distinctCursorSkipCount);
 		addLong(node, TelemetryMetricNames.DISTINCT_CURSOR_SKIP_SEEK_COUNT_ACTUAL,
 				distinctCursorSkipSeekCount);

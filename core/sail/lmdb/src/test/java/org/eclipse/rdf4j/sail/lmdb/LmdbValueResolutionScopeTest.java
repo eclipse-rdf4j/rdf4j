@@ -1175,15 +1175,62 @@ class LmdbValueResolutionScopeTest {
 			}
 			assertEquals(2, deferred.size());
 			int beforeGetter = ordinaryCapacity(store.values.getTxnManager());
-			deferred.get(0).getID();
-			assertEquals(beforeGetter - 1, ordinaryCapacity(store.values.getTxnManager()),
-					"the transaction must retain its foreground dictionary reader after a cold getter");
-			deferred.get(1).getID();
-			assertEquals(beforeGetter - 1, ordinaryCapacity(store.values.getTxnManager()),
-					"successive dictionary getters must reuse the same ordinary reader");
+			// Foreground result calls share their parked reader while the transaction's scope is foreground
+			// (ValueStore.resolveValue consults the thread's active scope); outside it a cold read takes a short
+			// reader.
+			try (SailClosable foreground = transactionScope(reader).activateForeground()) {
+				deferred.get(0).getID();
+				assertEquals(beforeGetter - 1, ordinaryCapacity(store.values.getTxnManager()),
+						"the transaction must retain its foreground dictionary reader after a cold getter");
+				deferred.get(1).getID();
+				assertEquals(beforeGetter - 1, ordinaryCapacity(store.values.getTxnManager()),
+						"successive dictionary getters must reuse the same ordinary reader");
+			}
 			reader.rollback();
 			assertEquals(beforeGetter, ordinaryCapacity(store.values.getTxnManager()),
 					"transaction completion must return the resolution reader, preserving existing snapshot ownership");
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void lazyBNodeLabelSurvivesTheEndOfItsTransactionAndItsRetirement(@TempDir File dataDir) throws Exception {
+		SimpleValueFactory vf = SimpleValueFactory.getInstance();
+		ObservedStore store = new ObservedStore(dataDir);
+		store.init();
+		try {
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				writer.addStatement(vf.createIRI("urn:scope:first"), vf.createIRI("urn:scope:predicate"),
+						vf.createBNode("first-dictionary-value"));
+				writer.commit();
+			}
+			store.values.clearCaches();
+			List<BNode> deferred = new ArrayList<>();
+			try (SailConnection reader = store.getConnection()) {
+				reader.begin(IsolationLevels.SNAPSHOT);
+				try (SailClosable activation = transactionScope(reader).activate()) {
+					long id = store.values.getId(vf.createBNode("first-dictionary-value"));
+					deferred.add((BNode) store.values.getLazyValue(id));
+				}
+				assertFalse(((LmdbValue) deferred.get(0)).isInitialized());
+				reader.rollback();
+			}
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.NONE);
+				writer.removeStatements(vf.createIRI("urn:scope:first"), vf.createIRI("urn:scope:predicate"), null);
+				writer.commit();
+			}
+			LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
+			// A cold lazy value read after its transaction ended and after the commit that retired it is decoded
+			// from the dictionary through a short reader (or the retained epoch): it yields its label, no error.
+			try {
+				assertEquals("first-dictionary-value", deferred.get(0).getID());
+			} catch (SailException released) {
+				// Or a clean refusal when the retirement already released the value's dictionary epoch: never garbage.
+				assertTrue(released.getMessage().contains("no longer has a live owner"), released.getMessage());
+			}
 		} finally {
 			store.shutDown();
 		}

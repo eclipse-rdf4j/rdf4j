@@ -124,7 +124,10 @@ final class LmdbMappedSemiAntiCosting {
 						: "one-key-per-estimated-right-row");
 			}
 		}
-		double objective = addKnownWork(accessWork, saturatedAdd(rightRows, outerRows, spillLookups));
+		// The right side is built in full whatever the consumer reads; only the left rows read are probed.
+		double rowDemand = query.rowDemand(relationId);
+		double readRows = LmdbSemiAntiPhysicalCost.outerRowsRead(outerRows, output.outputRows(), rowDemand);
+		double objective = addKnownWork(accessWork, saturatedAdd(rightRows, readRows, spillLookups));
 		// The structural Difference has an explicit RHS child. The packed search composes its
 		// access price, so only the compatibility workspace is local to this operator.
 		output.setLocalPhysicalCost(
@@ -133,11 +136,15 @@ final class LmdbMappedSemiAntiCosting {
 				0.0d,
 				0.0d,
 				rightRows,
-				outerRows,
+				readRows,
 				0.0d,
-				output.outputRows(),
+				Math.min(output.outputRows(), rowDemand),
 				0.0d,
 				rightRows);
+		if (readRows < outerRows) {
+			output.putPlannedDoubleMetric("plannedRowDemand", rowDemand);
+			output.putPlannedDoubleMetric("plannedCorrelationOuterRowsRead", readRows);
+		}
 		if (footprint != null) {
 			output.setPeakMemoryBytes(0, footprint.peakBytes(), Double.POSITIVE_INFINITY);
 			output.putPlannedDoubleMetric("plannedSemiAntiRhsReservationBytes", footprint.peakBytes());
@@ -239,7 +246,11 @@ final class LmdbMappedSemiAntiCosting {
 		double materializationBuildRows = independent != null && finiteNonNegative(independent.outputRows())
 				? independent.outputRows()
 				: rhsRows;
-		LmdbSemiAntiPhysicalCost physical = LmdbSemiAntiPhysicalCost.estimate(outerRows, memoizedCostingDistinctKeys,
+		// A consumer that stops early reads only part of the left side: probes are paid per row read, a build in full.
+		double rowDemand = query.rowDemand(relationId);
+		double readRows = LmdbSemiAntiPhysicalCost.outerRowsRead(outerRows, resultRows, rowDemand);
+		double producedRows = Math.min(resultRows, rowDemand);
+		LmdbSemiAntiPhysicalCost physical = LmdbSemiAntiPhysicalCost.estimate(readRows, memoizedCostingDistinctKeys,
 				costingHitProbability, firstMatchWorkRows, probeWorkRows, materializationAccessRows,
 				materializationBuildRows);
 		double streamingRowsExamined = physical.streamingRowsExamined();
@@ -251,9 +262,13 @@ final class LmdbMappedSemiAntiCosting {
 		double materializedObjective = physical.materializedObjective();
 		int cheapestAlgorithm = physical.cheapestAlgorithm();
 		if (assuredMinus && algorithm == PackedQueryView.SEMI_ANTI_MATERIALIZED) {
-			applyIndependentMaterialization(output, independent, materializationBuildRows, outerRows, resultRows);
+			applyIndependentMaterialization(output, independent, materializationBuildRows, readRows, producedRows);
 		} else {
-			physical.apply(output, algorithm, resultRows);
+			physical.apply(output, algorithm, producedRows);
+		}
+		if (readRows < outerRows) {
+			output.putPlannedDoubleMetric("plannedRowDemand", rowDemand);
+			output.putPlannedDoubleMetric("plannedCorrelationOuterRowsRead", readRows);
 		}
 		output.setContextualOutputRowsPreservingPhysicalCost(resultRows);
 
@@ -291,12 +306,13 @@ final class LmdbMappedSemiAntiCosting {
 		}
 		output.putPlannedDoubleMetric("plannedSemiAntiStreamingFirstMatchWork", firstMatchWorkRows);
 		output.putPlannedDoubleMetric("plannedSemiAntiStreamingExhaustionWork", probeWorkRows);
+		double readShare = outerRows > 0.0d ? readRows / outerRows : 1.0d;
 		output.putPlannedDoubleMetric("plannedSemiAntiStreamingMatchedProbeRows",
-				saturatedMultiply(costingMatchedRows, firstMatchWorkRows));
+				saturatedMultiply(costingMatchedRows * readShare, firstMatchWorkRows));
 		output.putPlannedDoubleMetric("plannedSemiAntiStreamingUnmatchedProbeRows",
-				saturatedMultiply(costingUnmatchedRows, probeWorkRows));
+				saturatedMultiply(costingUnmatchedRows * readShare, probeWorkRows));
 		output.putPlannedDoubleMetric("plannedSemiAntiMemoizedCacheMisses", memoizedMisses);
-		output.putPlannedDoubleMetric("plannedSemiAntiMemoizedCacheHits", Math.max(0.0d, outerRows - memoizedMisses));
+		output.putPlannedDoubleMetric("plannedSemiAntiMemoizedCacheHits", Math.max(0.0d, readRows - memoizedMisses));
 		output.putPlannedDoubleMetric("plannedSemiAntiMemoizedCacheRows", memoizedCacheRows);
 		output.putPlannedDoubleMetric("plannedSemiAntiMemoizedCostingDistinctKeys", memoizedCostingDistinctKeys);
 		output.putPlannedDoubleMetric("plannedSemiAntiMaterializationWorkRows", materializationAccessRows);
@@ -307,7 +323,7 @@ final class LmdbMappedSemiAntiCosting {
 		output.putPlannedDoubleMetric("plannedSemiAntiMaterializedObjectiveCost", materializedObjective);
 		output.putPlannedDoubleMetric("plannedSemiAntiBreakEvenDistinctKeys",
 				probeWorkRows == 0.0d ? memoizedCostingDistinctKeys
-						: Math.min(outerRows,
+						: Math.min(readRows,
 								materializedObjective / Math.max(1.0d, probeWorkRows)));
 		output.putPlannedStringMetric("plannedSemiAntiProbeBindingDomain", String.join(",", correlationNames));
 		output.putPlannedStringMetric("plannedSemiAntiHashBindingDomain", String.join(",", correlationNames));
@@ -318,7 +334,7 @@ final class LmdbMappedSemiAntiCosting {
 		int accessRelationId = singleStatementPattern(rightRelationId);
 		if (accessRelationId != 0) {
 			costModel.annotateMappedSemiAntiAccess(query, accessRelationId, correlationNames,
-					probeWorkRows, Math.max(1.0d, outerRows), "Probe", output, accessScratch);
+					probeWorkRows, Math.max(1.0d, readRows), "Probe", output, accessScratch);
 			double materializationScanRows = independent == null ? rhsRows : independent.sequentialRows();
 			costModel.annotateMappedSemiAntiAccess(query, accessRelationId, NO_BINDINGS,
 					materializationScanRows, 1.0d, "Materialization", output, accessScratch);

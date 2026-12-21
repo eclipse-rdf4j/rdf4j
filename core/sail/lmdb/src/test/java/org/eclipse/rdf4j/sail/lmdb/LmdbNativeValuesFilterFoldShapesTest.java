@@ -18,6 +18,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -42,6 +44,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Pins where the LMDB native planner must fold a multi-row {@code VALUES} table that is consumed only by an equality
@@ -53,6 +56,14 @@ import org.junit.jupiter.params.provider.MethodSource;
  * but an OR-of-equals condition over one other variable. Every shape, folded or not, must return exactly what the
  * generic engine over a {@link MemoryStore} returns.
  */
+// Pins the planner allowance to counted work so the asserted plan shape does not depend on machine load, and the search
+// mode itself: the shapes are those of the default (auto) search. A mode left behind by an earlier class of the same
+// JVM made one shape plan in exact mode, where the search with stored anchors ends at its retained-state limit and
+// keeps the user's VALUES table.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "auto")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.minPlanningMillis", value = "60000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbNativeValuesFilterFoldShapesTest {
 
 	private static final String EX = "http://example.com/";
@@ -60,6 +71,7 @@ class LmdbNativeValuesFilterFoldShapesTest {
 			+ "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n";
 	private static final String EXACT_DOMAIN_DRIVE = "ExactDomainDrive(";
 	private static final String VALUES_TABLE = "Values(rows=";
+	private static final String USER_VALUES_TABLE = "Values(rows=2)";
 
 	enum Expectation {
 		/** The VALUES table disappears and the filtered pattern is driven by the exact value domain. */
@@ -79,7 +91,7 @@ class LmdbNativeValuesFilterFoldShapesTest {
 	private static SailRepository memoryRepository;
 
 	@BeforeAll
-	static void setUp() {
+	static void setUp() throws Exception {
 		lmdbRepository = new SailRepository(new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -87,6 +99,15 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		memoryRepository = new SailRepository(new MemoryStore());
 		load(lmdbRepository);
 		load(memoryRepository);
+		// The finite-anchor rewrite and the exact-domain choice depend on the published statistics generation; with
+		// the generation built in the background, the first shapes were planned against either state.
+		LmdbStore store = (LmdbStore) lmdbRepository.getSail();
+		LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+		LmdbFrontierTestAccess.settle(store, 30, TimeUnit.SECONDS);
+		org.assertj.core.api.Assertions.assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS))
+				.as("the exact-domain probes need the direct adjacency view: %s",
+						store.getDirectAdjacencyReadinessDescription())
+				.isTrue();
 	}
 
 	@AfterAll
@@ -111,10 +132,12 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		// the whole text.
 		String folded = foldedPlan(rendered);
 		switch (expectation) {
+		// The planner may add finite-anchor tables of its own (a stored-id domain of another size, for example
+		// Values(rows=6) ahead of a type pattern); the user's two-row VALUES table is the one that must disappear.
 		case DOMAIN_DRIVE -> assertThat(folded)
 				.as("VALUES consumed only by an equality FILTER must become exact-domain probes:\n" + query)
 				.contains(EXACT_DOMAIN_DRIVE)
-				.doesNotContain(VALUES_TABLE);
+				.doesNotContain(USER_VALUES_TABLE);
 		case NO_VALUES_TABLE -> assertThat(folded)
 				.as("a single-row VALUES must be inlined, not joined as a table:\n" + query)
 				.doesNotContain(VALUES_TABLE);
@@ -129,6 +152,55 @@ class LmdbNativeValuesFilterFoldShapesTest {
 			}
 		}
 		}
+	}
+
+	/**
+	 * Pins the size of the planner's search, not a plan. Every predicate of this fixture has a complete finite stored
+	 * domain (at most 64 values), which used to give every pattern group an extra stored-domain anchor and parallel
+	 * alternatives of its observers: the search over these five relations ran to the 64 MB retained-state limit (24.0K
+	 * work units, 16.6K retained candidates, 556 groups) and kept whatever incumbent it had at the cut, so the plan of
+	 * this query depended on where the cut fell. Without the anchors the search completes in a few hundred units. The
+	 * anchors are on by default (other planner capabilities depend on them), so this test switches them off: it records
+	 * what the restriction buys, as the target for a narrower anchor rule.
+	 */
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.storedAnchorEverywhere", value = "false")
+	void joinOverAValuesTableAndFiniteStoredDomainsCompletesItsSearchWithinBoundedWork() {
+		String query = PREFIXES + """
+				SELECT (COUNT(DISTINCT ?p) AS ?count) WHERE {
+				  VALUES ?t { "DX-200" "DX-201" }
+				  ?p a ex:Patient ; ex:hasCondition ?e .
+				  ?e ex:code ?code .
+				  FILTER(?code = ?t)
+				}
+				""";
+		GenericPlanNode root;
+		try (RepositoryConnection connection = lmdbRepository.getConnection()) {
+			root = connection.prepareTupleQuery(query).explain(Explanation.Level.Optimized).toGenericPlanNode();
+		}
+		GenericPlanNode searched = searchRoot(root);
+		assertThat(searched).as("a planned root must carry the search metrics").isNotNull();
+		assertThat(searched.getStringMetricPlanned("optimizer.cascadesCompleteness"))
+				.as("the search must finish, not stop at a resource limit")
+				.isEqualTo("COMPLETE");
+		assertThat(searched.getDoubleMetricPlanned("optimizer.cascadesWorkUnits")).isLessThan(2_000d);
+		assertThat(searched.getDoubleMetricPlanned("optimizer.cascadesRetainedCandidates")).isLessThan(1_000d);
+	}
+
+	private static GenericPlanNode searchRoot(
+			GenericPlanNode node) {
+		if (node.getDoubleMetricPlanned("optimizer.cascadesWorkUnits") != null) {
+			return node;
+		}
+		if (node.getPlans() != null) {
+			for (var child : node.getPlans()) {
+				var found = searchRoot(child);
+				if (found != null) {
+					return found;
+				}
+			}
+		}
+		return null;
 	}
 
 	@Test
@@ -349,6 +421,25 @@ class LmdbNativeValuesFilterFoldShapesTest {
 						"}")));
 		fold(shapes, "conjunction with an unrelated range predicate", String.join("\n",
 				"SELECT (COUNT(DISTINCT ?e) AS ?count) WHERE {",
+				"  VALUES ?t { \"DX-200\" \"DX-201\" }",
+				"  ?e a ex:Condition ; ex:code ?code ; ex:severity ?sev .",
+				"  FILTER(?code = ?t && ?sev > 1)",
+				"}"));
+		fold(shapes, "the range predicate as a separate filter", String.join("\n",
+				"SELECT (COUNT(DISTINCT ?e) AS ?count) WHERE {",
+				"  VALUES ?t { \"DX-200\" \"DX-201\" }",
+				"  ?e a ex:Condition ; ex:code ?code ; ex:severity ?sev .",
+				"  FILTER(?code = ?t)",
+				"  FILTER(?sev > 1)",
+				"}"));
+		fold(shapes, "conjunction with the range predicate first", String.join("\n",
+				"SELECT (COUNT(DISTINCT ?e) AS ?count) WHERE {",
+				"  VALUES ?t { \"DX-200\" \"DX-201\" }",
+				"  ?e a ex:Condition ; ex:code ?code ; ex:severity ?sev .",
+				"  FILTER(?sev > 1 && ?code = ?t)",
+				"}"));
+		fold(shapes, "conjunction under SELECT DISTINCT", String.join("\n",
+				"SELECT DISTINCT ?e WHERE {",
 				"  VALUES ?t { \"DX-200\" \"DX-201\" }",
 				"  ?e a ex:Condition ; ex:code ?code ; ex:severity ?sev .",
 				"  FILTER(?code = ?t && ?sev > 1)",
@@ -816,4 +907,5 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		connection.add(subject, RDF.TYPE, type);
 		return subject;
 	}
+
 }

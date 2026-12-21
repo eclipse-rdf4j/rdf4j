@@ -209,7 +209,10 @@ class LmdbDataRevisionRestartTest {
 	@Test
 	void pipelineAnchoredPlanReplansAfterFirstPostRestartCommit(@TempDir File dataDir) {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
-				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
+				// The foreground filter sample of the FILTER below has a 2 ms wall clock by default; a cut sample
+				// (the cold first planning of a JVM) makes the planning unreproducible and it is not published.
+				.setOptimizerSamplingMaxMillis(60_000L);
 		String query = "SELECT ?s WHERE { ?s <urn:p> ?o FILTER(?o = 7) }";
 		SailRepository repository = repository(dataDir, config);
 		try (RepositoryConnection connection = repository.getConnection()) {
@@ -231,17 +234,19 @@ class LmdbDataRevisionRestartTest {
 					"the pre-commit anchored plan must not be served unchanged after the commit");
 			assertEquals(Set.of("urn:c"), rows(connection, query, "s"),
 					"a committed value-equal term must be visible after the first post-restart commit");
-			// The replacement plan built at the new data revision replaces the stale family version and is served
-			// from the cache again.
+			// Executing the replacement query moved the learned filter state its stamped evidence is keyed on, so
+			// the lookup after that execution plans once more before use (437fd596ea). The plan that replaced the
+			// stale family version is published all the same: the next preparation, with no execution in between,
+			// is served from the cache.
 			TupleExpr replacement = explain(connection, query);
-			assertEquals("true", replacement.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"),
-					"the replacement plan must be publishable after the hard-dependency replan");
-			// Executing the replacement observed new filter outcomes after its quality certificate was built.
-			assertEquals("USE_AND_REFRESH", replacement.getStringMetricPlanned("optimizer.planCacheLookupOutcome"));
-			assertEquals("SUSPECT", replacement.getStringMetricPlanned("optimizer.planCacheQualityState"));
-			assertEquals("OUTSIDE", replacement.getStringMetricPlanned("optimizer.planCacheStabilityEnvelopeResult"));
-			assertEquals("outside-stability-envelope",
-					replacement.getStringMetricPlanned("optimizer.planCacheRefreshReason"));
+			TupleExpr settled = explain(connection, query);
+			assertEquals("true", settled.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"),
+					"the replacement plan must be publishable after the hard-dependency replan. outcome="
+							+ settled.getStringMetricPlanned("optimizer.planCacheLookupOutcome") + " reason="
+							+ settled.getStringMetricPlanned("optimizer.planCacheRefreshReason")
+							+ " first outcome=" + replacement.getStringMetricPlanned("optimizer.planCacheLookupOutcome")
+							+ " reason=" + replacement.getStringMetricPlanned("optimizer.planCacheRefreshReason"));
+			assertEquals("USE", settled.getStringMetricPlanned("optimizer.planCacheLookupOutcome"));
 		} finally {
 			repository.shutDown();
 		}

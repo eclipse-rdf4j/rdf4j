@@ -16,6 +16,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.Objects;
 
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /** Versioned identity for implementation-specific work residuals; it intentionally contains no cardinality. */
@@ -111,18 +112,19 @@ final class PhysicalResidualKey {
 
 	void accountRetainedMemory(RetainedMemoryAccount account) {
 		PhysicalResidualKey current = this;
-		while (current != null && account.add(current, 112L)) {
-			account.add(current.algorithm, 40L + 2L * current.algorithm.length());
-			account.add(current.accessKernel, 40L + 2L * current.accessKernel.length());
-			account.add(current.indexMode, 40L + 2L * current.indexMode.length());
-			account.add(current.reopenMode, 40L + 2L * current.reopenMode.length());
-			account.add(current.cacheMode, 40L + 2L * current.cacheMode.length());
-			account.add(current.cacheCapacityClass, 40L + 2L * current.cacheCapacityClass.length());
+		while (current != null && account.add(current,
+				RetainedMemoryLayout.objectBytes(4 + 11 * RetainedMemoryLayout.referenceBytes()))) {
+			account.add(current.algorithm, RetainedMemoryLayout.stringBytes(current.algorithm));
+			account.add(current.accessKernel, RetainedMemoryLayout.stringBytes(current.accessKernel));
+			account.add(current.indexMode, RetainedMemoryLayout.stringBytes(current.indexMode));
+			account.add(current.reopenMode, RetainedMemoryLayout.stringBytes(current.reopenMode));
+			account.add(current.cacheMode, RetainedMemoryLayout.stringBytes(current.cacheMode));
+			account.add(current.cacheCapacityClass, RetainedMemoryLayout.stringBytes(current.cacheCapacityClass));
 			account.add(current.materializationParameterDomain,
-					40L + 2L * current.materializationParameterDomain.length());
-			account.add(current.bindingLayoutClass, 40L + 2L * current.bindingLayoutClass.length());
-			account.add(current.externalForm, 40L + 2L * current.externalForm.length());
-			account.add(current.digest, 40L + 2L * current.digest.length());
+					RetainedMemoryLayout.stringBytes(current.materializationParameterDomain));
+			account.add(current.bindingLayoutClass, RetainedMemoryLayout.stringBytes(current.bindingLayoutClass));
+			account.add(current.externalForm, RetainedMemoryLayout.stringBytes(current.externalForm));
+			account.add(current.digest, RetainedMemoryLayout.stringBytes(current.digest));
 			current = current.sourceRowsPredictor;
 		}
 	}

@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ProjectionQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ProjectionIterator;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 
 /** Semantic native projection over an already-native BindingSet producer. */
@@ -97,6 +98,12 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 			}
 		}
 		return rewriteInput(rewrite);
+	}
+
+	/** The row this projection hands to an ORDER BY above it, for one row of an invocation without input. */
+	BindingSet orderInputRow(BindingSet source) {
+		return project(source, EmptyBindingSet.getInstance(), sourceNames, targetNames, includeAllParentBindings,
+				parameterSources);
 	}
 
 	/** Projection emits one row per input and can wrap an already ordered and sliced child. */

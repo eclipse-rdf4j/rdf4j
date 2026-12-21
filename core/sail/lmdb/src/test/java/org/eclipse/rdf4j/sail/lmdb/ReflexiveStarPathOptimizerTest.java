@@ -25,9 +25,19 @@ import org.eclipse.rdf4j.query.QueryParseOptions;
 import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Extension;
+import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Graph;
+import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.IsURI;
+import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -330,6 +340,147 @@ class ReflexiveStarPathOptimizerTest {
 
 		assertThat(nodes(expr, ZeroLengthPath.class)).as("%s", expr).isEmpty();
 		assertThat(expr).isEqualTo(before);
+	}
+
+	/**
+	 * A packed plan can leave the filter above the join it ordered instead of on the path. The path is then replaced in
+	 * its join position and the filter is dropped, because the alias occurs only in the path and the comparison.
+	 */
+	@Test
+	public void sameTermFilterAboveAJoinOfThePathBecomesZeroLengthPath() {
+		TupleExpr expr = parse("SELECT ?s { ?s a <urn:C> . ?s <urn:p>* ?s }");
+		ArbitraryLengthPath path = nodes(expr, ArbitraryLengthPath.class).get(0);
+		path.setResultSizeEstimate(77);
+		hoistAboveJoin(expr);
+
+		getOptimizer().optimize(expr, null, EmptyBindingSet.getInstance());
+		new ParentReferenceChecker(getOptimizer()).optimize(expr, null, EmptyBindingSet.getInstance());
+
+		List<ZeroLengthPath> zeroLengthPaths = nodes(expr, ZeroLengthPath.class);
+		assertThat(zeroLengthPaths).as("%s", expr).hasSize(1);
+		assertThat(nodes(expr, ArbitraryLengthPath.class)).as("%s", expr).isEmpty();
+		assertThat(nodes(expr, SameTerm.class)).as("%s", expr).isEmpty();
+		assertThat(nodes(expr, Filter.class)).as("%s", expr).isEmpty();
+		assertThat(zeroLengthPaths.get(0).getParentNode()).isInstanceOf(Join.class);
+		assertThat(zeroLengthPaths.get(0).getResultSizeEstimate()).isEqualTo(77);
+	}
+
+	@Test
+	public void sameTermFilterAboveAJoinKeepsItsTreeWhenAnotherPatternNamesTheAlias() {
+		assertAboveJoinRewriteDeclined(expr -> {
+			Filter filter = (Filter) nodes(expr, SameTerm.class).get(0).getParentNode();
+			Var alias = aliasOf(expr);
+			filter.setArg(new Join(filter.getArg(), new StatementPattern(alias.clone(),
+					new Var("_const_other", SimpleValueFactory.getInstance().createIRI("urn:q"), true, false),
+					new Var("z"))));
+		});
+	}
+
+	@Test
+	public void sameTermFilterAboveAJoinKeepsItsTreeWhenAnotherFilterNamesTheAlias() {
+		assertAboveJoinRewriteDeclined(expr -> {
+			Filter filter = (Filter) nodes(expr, SameTerm.class).get(0).getParentNode();
+			Filter outer = new Filter();
+			outer.setCondition(new SameTerm(aliasOf(expr).clone(), new Var("other")));
+			filter.replaceWith(outer);
+			outer.setArg(filter);
+		});
+	}
+
+	@Test
+	public void sameTermFilterAboveAJoinKeepsItsTreeWhenTheProjectionNamesTheAlias() {
+		assertAboveJoinRewriteDeclined(expr -> nodes(expr, Projection.class).get(0)
+				.getProjectionElemList()
+				.addElement(new ProjectionElem(aliasOf(expr).getName())));
+	}
+
+	@Test
+	public void sameTermFilterAboveAJoinKeepsItsTreeWhenAnExtensionAssignsTheAlias() {
+		assertAboveJoinRewriteDeclined(expr -> {
+			Filter filter = (Filter) nodes(expr, SameTerm.class).get(0).getParentNode();
+			Extension extension = new Extension();
+			filter.replaceWith(extension);
+			extension.setArg(filter);
+			extension.addElement(new ExtensionElem(new Var("s"), aliasOf(expr).getName()));
+		});
+	}
+
+	@Test
+	public void sameTermFilterAboveAJoinKeepsItsTreeWhenAGroupKeysOnTheAlias() {
+		assertAboveJoinRewriteDeclined(expr -> {
+			Filter filter = (Filter) nodes(expr, SameTerm.class).get(0).getParentNode();
+			Group group = new Group();
+			filter.replaceWith(group);
+			group.setArg(filter);
+			group.addGroupBindingName(aliasOf(expr).getName());
+		});
+	}
+
+	@Test
+	public void sameTermFilterAboveAJoinKeepsItsTreeWhenValuesBindTheAlias() {
+		assertAboveJoinRewriteDeclined(expr -> {
+			Filter filter = (Filter) nodes(expr, SameTerm.class).get(0).getParentNode();
+			BindingSetAssignment values = new BindingSetAssignment();
+			values.setBindingNames(Set.of(aliasOf(expr).getName()));
+			values.setBindingSets(List.of());
+			filter.setArg(new Join(filter.getArg(), values));
+		});
+	}
+
+	@Test
+	public void sameTermFilterAboveAJoinKeepsItsTreeWhenAnOrderingReadsTheAlias() {
+		assertAboveJoinRewriteDeclined(expr -> {
+			Filter filter = (Filter) nodes(expr, SameTerm.class).get(0).getParentNode();
+			Order order = new Order();
+			filter.replaceWith(order);
+			order.setArg(filter);
+			order.addElement(new OrderElem(aliasOf(expr).clone(), true));
+		});
+	}
+
+	@Test
+	public void sameTermFilterAboveAnOptionalKeepsItsTree() {
+		assertAboveJoinRewriteDeclined(expr -> {
+			Filter filter = (Filter) nodes(expr, SameTerm.class).get(0).getParentNode();
+			Join join = (Join) filter.getArg();
+			LeftJoin leftJoin = new LeftJoin(join.getLeftArg().clone(), join.getRightArg().clone());
+			join.replaceWith(leftJoin);
+		});
+	}
+
+	@Test
+	public void sameTermFilterAboveAJoinWithAScopeBoundaryKeepsItsTree() {
+		assertAboveJoinRewriteDeclined(expr -> ((Filter) nodes(expr, SameTerm.class).get(0).getParentNode())
+				.setVariableScopeChange(true));
+	}
+
+	private void assertAboveJoinRewriteDeclined(java.util.function.Consumer<TupleExpr> mutation) {
+		TupleExpr before = parse("SELECT ?s { ?s a <urn:C> . ?s <urn:p>* ?s }");
+		hoistAboveJoin(before);
+		mutation.accept(before);
+		TupleExpr expr = before.clone();
+
+		getOptimizer().optimize(expr, null, EmptyBindingSet.getInstance());
+
+		assertThat(nodes(expr, ZeroLengthPath.class)).as("%s", expr).isEmpty();
+		assertThat(nodes(expr, ArbitraryLengthPath.class)).as("%s", expr).hasSize(1);
+		assertThat(expr).isEqualTo(before);
+	}
+
+	private static Var aliasOf(TupleExpr expr) {
+		ArbitraryLengthPath path = nodes(expr, ArbitraryLengthPath.class).get(0);
+		return path.getSubjectVar().isAnonymous() ? path.getSubjectVar() : path.getObjectVar();
+	}
+
+	/** Moves the parser's filter from the path to above the join that holds the path, as a packed plan can. */
+	private static Filter hoistAboveJoin(TupleExpr expr) {
+		ArbitraryLengthPath path = nodes(expr, ArbitraryLengthPath.class).get(0);
+		Filter filter = (Filter) path.getParentNode();
+		Join join = (Join) filter.getParentNode();
+		filter.replaceWith(path);
+		join.replaceWith(filter);
+		filter.setArg(join);
+		return filter;
 	}
 
 	private static TupleExpr parse(String query) {

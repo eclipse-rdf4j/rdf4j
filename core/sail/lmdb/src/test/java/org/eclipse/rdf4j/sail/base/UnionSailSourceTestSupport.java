@@ -22,6 +22,6 @@ public final class UnionSailSourceTestSupport {
 
 	public static SailDataset dataset(SailSource primary, SailSource additional, IsolationLevel level)
 			throws SailException {
-		return new UnionSailSource(primary, additional).dataset(level);
+		return SailBranches.union(primary, additional).dataset(level);
 	}
 }

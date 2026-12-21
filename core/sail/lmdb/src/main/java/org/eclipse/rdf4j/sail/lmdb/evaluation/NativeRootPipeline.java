@@ -21,7 +21,10 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
+import org.eclipse.rdf4j.collection.factory.api.CollectionFactory;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
@@ -54,6 +57,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.OrderByHint;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DistinctBindingSetKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.OrderComparator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
@@ -61,6 +65,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
+import org.eclipse.rdf4j.sail.lmdb.NativeExecutionObservation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregatePlanner.NativeHavingStep;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.slf4j.Logger;
@@ -154,6 +159,10 @@ final class NativeRootPipeline {
 		TupleExpr node = expression instanceof QueryRoot root ? root.getArg() : expression;
 		List<TupleExpr> wrappers = new ArrayList<>();
 		while (node instanceof Slice || node instanceof Order || node instanceof Distinct || node instanceof Reduced) {
+			if (node instanceof Slice slice && requiresEagerSliceInput(slice)) {
+				// An empty demand never opens the slice's input here; the ordinary slice still evaluates it.
+				return null;
+			}
 			wrappers.add(node);
 			node = ((org.eclipse.rdf4j.query.algebra.UnaryTupleOperator) node).getArg();
 		}
@@ -184,6 +193,11 @@ final class NativeRootPipeline {
 		// inside the sealed row step: it sorts slot rows (or keeps the best offset+limit of them) instead of turning
 		// every row into a binding set for the sort stage. The ordinary component keeps the same modifiers.
 		int absorbable = NativeSealedProjection.absorbableModifiers(wrappers, projection);
+		if (absorbable > 0 && strategy.stagesOnDisk() && !(absorbable == 2
+				&& boundedTopK((Slice) wrappers.get(wrappers.size() - 2)))) {
+			// the in-row sort of the sealed step is a heap buffer: an unbounded sort goes through the staged order
+			absorbable = 0;
+		}
 		if (absorbable > 0) {
 			List<TupleExpr> inner = wrappers.subList(wrappers.size() - absorbable, wrappers.size());
 			List<TupleExpr> outer = wrappers.subList(0, wrappers.size() - absorbable);
@@ -311,6 +325,75 @@ final class NativeRootPipeline {
 		}
 	}
 
+	/** The step a projection boundary runs under it, or null when the step is not a projection boundary. */
+	static QueryEvaluationStep projectionBoundaryArgument(QueryEvaluationStep step) {
+		return step instanceof ProjectionBoundary boundary ? boundary.arg() : null;
+	}
+
+	/**
+	 * The native row region of a projection boundary. The boundary owns the evaluation's fresh execution context; the
+	 * sealed row step runs in a child of it and appends no region of its own, so the boundary reserves the region on
+	 * its own context and offers it, during preparation only, to the one sealed row step it hosts. A step that does not
+	 * claim it (the semantic alternative runs) releases the reservation without an event.
+	 */
+	static final class BoundaryRow implements AutoCloseable {
+		private static final ThreadLocal<BoundaryRow> OFFERED = new ThreadLocal<>();
+		private final NativeExecutionContext root;
+		private final NativeExecutionObservation.RowRegion region;
+		private BoundaryRow previous;
+		private boolean claimed;
+
+		private BoundaryRow(NativeExecutionContext root, NativeExecutionObservation.RowRegion region) {
+			this.root = root;
+			this.region = region;
+		}
+
+		static BoundaryRow reserve(SyntheticValueSource evaluation) {
+			NativeExecutionObservation.Capture capture = NativeExecutionObservation.current();
+			if (capture == null || !capture.enabled() || SyntheticValueSource.inheritedEvaluation(evaluation)) {
+				return null;
+			}
+			NativeExecutionContext root = evaluation.executionContext();
+			NativeExecutionObservation.RowRegion region = capture.reserveRow(root.cancellation().evaluationId());
+			if (region == null) {
+				return null;
+			}
+			if (!root.observeRowSettlement(region)) {
+				region.discard();
+				return null;
+			}
+			return new BoundaryRow(root, region);
+		}
+
+		BoundaryRow offer() {
+			previous = OFFERED.get();
+			OFFERED.set(this);
+			return this;
+		}
+
+		/** The region for a sealed row step running in a child of {@code root}, at most once; otherwise null. */
+		static NativeExecutionObservation.RowRegion claim(NativeExecutionContext queryScopeOwner) {
+			BoundaryRow offered = OFFERED.get();
+			if (offered == null || offered.claimed || offered.root != queryScopeOwner) {
+				return null;
+			}
+			offered.claimed = true;
+			return offered.region;
+		}
+
+		@Override
+		public void close() {
+			if (previous == null) {
+				OFFERED.remove();
+			} else {
+				OFFERED.set(previous);
+			}
+			if (!claimed) {
+				region.discard();
+			}
+		}
+	}
+
 	private record ProjectionBoundary(QueryEvaluationStep arg, TupleExpr expression, NativeLmdbQuerySource source,
 			LmdbNativeEvaluationStrategy strategy) implements NativeResultStep, LmdbNativePhysicalPlan {
 		@Override
@@ -320,11 +403,20 @@ final class NativeRootPipeline {
 			SyntheticValueSource evaluation = SyntheticValueSource.forInvocation(source,
 					strategy.getQueryExecutionPolicy(), bindings);
 			strategy.captureEvaluationValues(evaluation);
+			// The sealed row step this boundary hosts runs in a child of the boundary's own context, which is the
+			// fresh owner of the observed row region: reserve it here and hand it to that step while it is prepared.
+			BoundaryRow offer = BoundaryRow.reserve(evaluation);
 			// Ordinary semantic operators need not expose a native carrier. Own their complete native query scope
 			// around preparation and every advance, so native descendants share the actual frame/term authority and
 			// a cached consumer can retain it after producer EOF through the existing carrier protocol.
-			return NativeExecutionContextCarrier.evaluate(() -> arg.evaluate(bindings), evaluation,
-					!SyntheticValueSource.inheritedEvaluation(evaluation));
+			return NativeExecutionContextCarrier.evaluate(() -> {
+				if (offer == null) {
+					return arg.evaluate(bindings);
+				}
+				try (BoundaryRow ignored = offer.offer()) {
+					return arg.evaluate(bindings);
+				}
+			}, evaluation, !SyntheticValueSource.inheritedEvaluation(evaluation));
 		}
 
 		@Override
@@ -387,16 +479,26 @@ final class NativeRootPipeline {
 						+ ", keys=" + order.getElements().size() + ")";
 				topK = true;
 				i--;
+			} else if (wrapper instanceof Order order && strategy.stagesOnDisk()) {
+				// A store with an iteration cache sync threshold stages a full sort in runs on disk and merges them,
+				// as the generic operator does; the native buffer below only exists for the unbounded heap.
+				OrderSpec spec = compiledOrderKeys.get(order);
+				step = strategy.diskStagedOrder(order, spec.context(), spec.stableKeys(), step);
+				description = "Order(keys=" + order.getElements().size() + ", staged)";
 			} else if (wrapper instanceof Order order) {
 				step = new NativeOrderStep(step, compiledOrderKeys.get(order), strict,
 						strategy.getQueryExecutionPolicy());
 				description = "Order(keys=" + order.getElements().size() + ")";
 			} else if (wrapper instanceof Distinct distinct) {
-				step = new NativeDistinctStep(step, distinct.getArg());
+				if (step instanceof NativeDistinctConsumerAware aware) {
+					// The DISTINCT stays; the row step only learns that its duplicates are not observable.
+					step = aware.forDistinctConsumer();
+				}
+				step = new NativeDistinctStep(step, distinct.getArg(), strategy.getCollectionFactory());
 				description = "Distinct";
 			} else {
 				// Exact duplicate elimination is one legal REDUCED implementation.
-				step = new NativeDistinctStep(step, ((Reduced) wrapper).getArg());
+				step = new NativeDistinctStep(step, ((Reduced) wrapper).getArg(), strategy.getCollectionFactory());
 				description = "Reduced";
 			}
 			if (stages.length() > 0) {
@@ -633,20 +735,33 @@ final class NativeRootPipeline {
 		}
 
 		QueryEvaluationStep withGroupedInput() {
-			GroupRank order = GroupRank.create(keys.keys());
+			GroupRank order = GroupRank.create(keys.keys(), contentTies());
 			QueryEvaluationStep fused = order == null ? null : groupedTopK(arg, order);
 			return fused == null ? this
 					: new NativeTopKStep(arg, keys, strict, policy, offset, limit, retained, source, fused);
 		}
 
+		/**
+		 * Rows that tie on every key are ordered by their contents, exactly as the staged sort orders them. A ranker
+		 * fed below this step applies the same order, so a bounded result is a prefix of the complete one.
+		 */
+		private NativeTopKSelection.ContentTies contentTies() {
+			var values = new ValueComparator(policy);
+			values.setStrict(strict);
+			return new NativeTopKSelection.ContentTies(UnaryOperator.identity(),
+					new OrderComparator(keys.strategy(), new Order(), values, keys.context()));
+		}
+
 		private QueryEvaluationStep groupedTopK(QueryEvaluationStep child, GroupRank order) {
 			if (child instanceof NativeBindingSetProjectionStep projection) {
+				GroupRank below = order.below(projection::orderInputRow);
 				return projection.rewriteOrderPreservingInput(order.inputs(),
-						candidate -> groupedTopK(candidate, order));
+						candidate -> groupedTopK(candidate, below));
 			}
 			if (child instanceof NativeBindingSetExtensionStep extension) {
+				GroupRank below = order.below(extension::orderInputRow);
 				return extension.rewriteOrderPreservingInput(order.inputs(),
-						candidate -> groupedTopK(candidate, order));
+						candidate -> groupedTopK(candidate, below));
 			}
 			if (child instanceof NativeHavingStep having) {
 				Set<String> inputs = having.rankedInputs();
@@ -663,9 +778,8 @@ final class NativeRootPipeline {
 			if (order.variables() == null || !order.filters().isEmpty()) {
 				return ranked;
 			}
-			QueryEvaluationStep adjacency = group.adjacencyTopK(order.variables(), order.ascending(), strict, first,
-					capacity,
-					ranked == null ? fallback : ranked);
+			QueryEvaluationStep adjacency = group.adjacencyTopK(order.variables(), order.ascending(), strict,
+					order.ties(), first, capacity, ranked == null ? fallback : ranked);
 			return adjacency == null ? ranked : adjacency;
 		}
 
@@ -754,7 +868,7 @@ final class NativeRootPipeline {
 			comparator.setStrict(strict);
 			NativeResultTopK ranker = NativeResultTopK.tryCreate(evaluation, cancellation,
 					evaluation.executionContext().memoryLedger(), Math.toIntExact(retained), ascending, comparator,
-					"physical grouped TopK");
+					contentTies(), "physical grouped TopK");
 			if (ranker == null) {
 				return null;
 			}
@@ -809,8 +923,8 @@ final class NativeRootPipeline {
 
 	/** ORDER and HAVING closures whose input names survive every intervening wrapper. */
 	record GroupRank(OrderKey[] keys, String[] variables, boolean[] ascending, Set<String> keyInputs, String[] inputs,
-			List<NativeHavingStep> filters) {
-		static GroupRank create(OrderKey[] keys) {
+			List<NativeHavingStep> filters, NativeTopKSelection.ContentTies ties) {
+		static GroupRank create(OrderKey[] keys, NativeTopKSelection.ContentTies ties) {
 			String[] variables = new String[keys.length];
 			boolean[] ascending = new boolean[keys.length];
 			Set<String> inputs = new HashSet<>();
@@ -826,7 +940,12 @@ final class NativeRootPipeline {
 				bare &= key.variable() != null;
 			}
 			return new GroupRank(keys, bare ? variables : null, ascending, Set.copyOf(inputs),
-					inputs.toArray(String[]::new), List.of());
+					inputs.toArray(String[]::new), List.of(), ties);
+		}
+
+		/** The same ranking for rows read below a wrapper that maps each of its inputs to one output. */
+		GroupRank below(UnaryOperator<BindingSet> wrapper) {
+			return new GroupRank(keys, variables, ascending, keyInputs, inputs, filters, ties.below(wrapper));
 		}
 
 		GroupRank withHaving(NativeHavingStep having, Set<String> filterInputs) {
@@ -835,7 +954,7 @@ final class NativeRootPipeline {
 			List<NativeHavingStep> predicates = new ArrayList<>(filters);
 			predicates.add(having);
 			return new GroupRank(keys, variables, ascending, keyInputs, required.toArray(String[]::new),
-					List.copyOf(predicates));
+					List.copyOf(predicates), ties);
 		}
 
 		QueryEvaluationStep withFilters(QueryEvaluationStep child) {
@@ -1149,9 +1268,12 @@ final class NativeRootPipeline {
 	private static final class NativeDistinctStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		private final QueryEvaluationStep arg;
 		private final Set<String> producedNames;
+		private final Supplier<CollectionFactory> collectionFactory;
 
-		private NativeDistinctStep(QueryEvaluationStep arg, TupleExpr declaredArgument) {
+		private NativeDistinctStep(QueryEvaluationStep arg, TupleExpr declaredArgument,
+				Supplier<CollectionFactory> collectionFactory) {
 			this.arg = arg;
+			this.collectionFactory = collectionFactory;
 			this.producedNames = Set.copyOf(TupleExprs.declaredOutputBindingNames(declaredArgument,
 					TupleExpr::getBindingNames));
 		}
@@ -1174,7 +1296,8 @@ final class NativeRootPipeline {
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
 			CloseableIteration<BindingSet> delegate = NativeResultSteps.evaluate(arg, bindings, demand);
-			return new DistinctIteration(delegate, NativeExecutionContextCarrier.contextOf(delegate), producedNames);
+			return new DistinctIteration(delegate, NativeExecutionContextCarrier.contextOf(delegate), producedNames,
+					collectionFactory.get());
 		}
 
 		@Override
@@ -1196,7 +1319,11 @@ final class NativeRootPipeline {
 	private static final class DistinctIteration
 			implements CloseableIteration<BindingSet>, CooperativeCancellation, NativeExecutionContextCarrier {
 		private final CloseableIteration<BindingSet> delegate;
-		private final Set<BindingSet> seen = new HashSet<>();
+		/**
+		 * The seen rows live in the store's collection factory: on disk past its sync threshold, as generic DISTINCT.
+		 */
+		private final CollectionFactory collectionFactory;
+		private final Set<DistinctBindingSetKey> seen;
 		private final NativeExecutionContext executionContext;
 		private final NativeExecutionContext.Lease lease;
 		private final Set<String> producedNames;
@@ -1204,11 +1331,34 @@ final class NativeRootPipeline {
 		private boolean closed;
 
 		private DistinctIteration(CloseableIteration<BindingSet> delegate, NativeExecutionContext executionContext,
-				Set<String> producedNames) {
+				Set<String> producedNames, CollectionFactory collectionFactory) {
 			this.delegate = delegate;
 			this.executionContext = executionContext;
-			this.lease = NativeExecutionContextCarrier.retain(delegate);
 			this.producedNames = producedNames;
+			this.collectionFactory = collectionFactory;
+			Set<DistinctBindingSetKey> created;
+			NativeExecutionContext.Lease retained = null;
+			try {
+				created = collectionFactory.createSet();
+				retained = NativeExecutionContextCarrier.retain(delegate);
+			} catch (RuntimeException | Error failure) {
+				closeFactory(collectionFactory, failure);
+				throw failure;
+			}
+			this.seen = created;
+			this.lease = retained;
+		}
+
+		private static void closeFactory(CollectionFactory factory, Throwable primary) {
+			try {
+				factory.close();
+			} catch (RuntimeException | Error cleanup) {
+				if (primary != null && cleanup != primary) {
+					primary.addSuppressed(cleanup);
+				} else if (primary == null) {
+					throw cleanup;
+				}
+			}
 		}
 
 		@Override
@@ -1219,7 +1369,7 @@ final class NativeRootPipeline {
 			try {
 				while (next == null && delegate.hasNext()) {
 					BindingSet candidate = delegate.next();
-					if (seen.add(candidate)) {
+					if (seen.add(new DistinctBindingSetKey(candidate))) {
 						next = candidate;
 					}
 				}
@@ -1272,8 +1422,15 @@ final class NativeRootPipeline {
 			if (!closed) {
 				closed = true;
 				next = null;
-				seen.clear();
-				NativeExecutionContextCarrier.closeWithLease(delegate, lease);
+				try {
+					seen.clear();
+				} finally {
+					try {
+						NativeExecutionContextCarrier.closeWithLease(delegate, lease);
+					} finally {
+						closeFactory(collectionFactory, null);
+					}
+				}
 			}
 		}
 

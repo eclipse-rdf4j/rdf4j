@@ -827,7 +827,10 @@ class LmdbFilterSimplifierOptimizerTest {
 		StatementPattern member = statementPattern("member", "type", "memberType");
 		StatementPattern loan = statementPattern("loan", "borrowedBy", "member");
 		StatementPattern optionalTitle = statementPattern("book", "title", "optTitle");
-		StatementPattern nestedDue = statementPattern("loan", "dueDate", "due");
+		// The parser marks every pattern constant as a constant Var; only the name of the nested pattern's own
+		// variables is a condition input.
+		StatementPattern nestedDue = new StatementPattern(new Var("loan"),
+				Var.of("dueDate", VF.createIRI("urn:dueDate"), false, true), new Var("due"));
 		Filter filter = new Filter(new LeftJoin(new Join(member, loan), optionalTitle),
 				new And(new Compare(new Var("optTitle"), new ValueConstant(VF.createLiteral("")), CompareOp.NE),
 						new Not(new Exists(nestedDue))));
@@ -837,6 +840,25 @@ class LmdbFilterSimplifierOptimizerTest {
 		assertInstanceOf(Join.class, retainedFilter.getArg());
 		assertFalse(containsLeftJoin(retainedFilter.getArg()));
 		assertInstanceOf(And.class, retainedFilter.getCondition());
+	}
+
+	@Test
+	void keepsOptionalWhenNestedExistsReadsAValuedNameOutsideTheFilterScope() {
+		StatementPattern member = statementPattern("member", "type", "memberType");
+		StatementPattern loan = statementPattern("loan", "borrowedBy", "member");
+		StatementPattern optionalTitle = statementPattern("book", "title", "optTitle");
+		// A valued variable that is not marked constant (a request parameter substituted by an optimizer) stays an
+		// input name of the condition, but the filter's retained scope does not list it: the rewrite is declined
+		// instead of guessing that the nested EXISTS cannot observe the name.
+		StatementPattern nestedDue = new StatementPattern(new Var("loan"),
+				new Var("dueDate", VF.createIRI("urn:dueDate")), new Var("due"));
+		Filter filter = new Filter(new LeftJoin(new Join(member, loan), optionalTitle),
+				new And(new Compare(new Var("optTitle"), new ValueConstant(VF.createLiteral("")), CompareOp.NE),
+						new Not(new Exists(nestedDue))));
+		QueryRoot root = new QueryRoot(filter);
+		new LmdbFilterSimplifierOptimizer(new EvaluationStatistics()).optimize(root, null, null);
+		Filter retainedFilter = assertInstanceOf(Filter.class, root.getArg());
+		assertInstanceOf(LeftJoin.class, retainedFilter.getArg());
 	}
 
 	@Test

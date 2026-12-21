@@ -19,6 +19,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
@@ -26,9 +27,11 @@ import java.util.Objects;
 import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryModelTreePrinter;
@@ -1085,6 +1088,18 @@ public abstract class AbstractQueryModelNode implements QueryModelNode, Variable
 	 */
 	@InternalUseOnly
 	public synchronized boolean freezeDetachedPlanningState() {
+		return freezeDetachedPlanningState(null);
+	}
+
+	/**
+	 * {@link #freezeDetachedPlanningState()} for the nodes of one template: when {@code canonical} is given, every
+	 * metric value (a String or a boxed number, immutable and compared by value) is replaced by the object that
+	 * function returns for it, so equal values of the template's nodes are one object, and every metric name becomes
+	 * the JVM's canonical instance ({@link String#intern()}), which the accounting does not charge. The maps are equal
+	 * to the unpooled ones; only the sharing differs.
+	 */
+	@InternalUseOnly
+	public synchronized boolean freezeDetachedPlanningState(UnaryOperator<Object> canonical) {
 		Map<String, String> strings = new HashMap<>(stringMetricsPlanned);
 		Map<String, DeferredStringMetric> deferred = new HashMap<>();
 		IdentityHashMap<DeferredStringMetric, DeferredStringMetric> frozen = new IdentityHashMap<>();
@@ -1107,20 +1122,36 @@ public abstract class AbstractQueryModelNode implements QueryModelNode, Variable
 				}
 			}
 		}
-		longMetricsActual = rebuilt(longMetricsActual);
-		doubleMetricsActual = rebuilt(doubleMetricsActual);
-		stringMetricsActual = rebuilt(stringMetricsActual);
-		longMetricsPlanned = rebuilt(longMetricsPlanned);
-		doubleMetricsPlanned = rebuilt(doubleMetricsPlanned);
-		stringMetricsPlanned = rebuilt(strings);
-		deferredStringMetricsPlanned = rebuilt(deferred);
+		longMetricsActual = rebuilt(longMetricsActual, canonical);
+		doubleMetricsActual = rebuilt(doubleMetricsActual, canonical);
+		stringMetricsActual = rebuilt(stringMetricsActual, canonical);
+		longMetricsPlanned = rebuilt(longMetricsPlanned, canonical);
+		doubleMetricsPlanned = rebuilt(doubleMetricsPlanned, canonical);
+		stringMetricsPlanned = rebuilt(strings, canonical);
+		deferredStringMetricsPlanned = rebuilt(deferred, null);
 		detachedPlanningStateFrozen = true;
 		return true;
 	}
 
-	/** A copy-constructed HashMap of the final contents, or the shared empty singleton. */
-	private static <V> Map<String, V> rebuilt(Map<String, V> map) {
-		return map.isEmpty() ? Collections.emptyMap() : new HashMap<>(map);
+	/**
+	 * A copy-constructed HashMap of the final contents, or the shared empty singleton; with a canonical function the
+	 * names are interned and the values replaced by their canonical objects.
+	 */
+	@SuppressWarnings("unchecked")
+	private static <V> Map<String, V> rebuilt(Map<String, V> map, UnaryOperator<Object> canonical) {
+		if (map.isEmpty()) {
+			return Collections.emptyMap();
+		}
+		if (canonical == null) {
+			return new HashMap<>(map);
+		}
+		// Source iteration order, then the same copy construction as the unpooled case: a HashMap's iteration order
+		// depends on its table size, which the copy constructor chooses, and a cached plan explains in that order.
+		Map<String, V> pooled = new LinkedHashMap<>(map.size() * 2);
+		for (Map.Entry<String, V> entry : map.entrySet()) {
+			pooled.put(entry.getKey().intern(), (V) canonical.apply(entry.getValue()));
+		}
+		return new HashMap<>(pooled);
 	}
 
 	@Override
@@ -1176,20 +1207,17 @@ public abstract class AbstractQueryModelNode implements QueryModelNode, Variable
 			if (value instanceof String text) {
 				accountString(text, account);
 			} else {
-				account.add(value, 24L);
+				account.add(value, RetainedMemoryLayout.objectBytes(8));
 			} // only this class's Long/Double metric maps
 		}
 	}
 
 	/**
 	 * A frozen map is a HashMap copy-constructed from its final contents and never modified (or the shared empty
-	 * singleton, which no node owns), so its table has tableSizeFor(ceil(size / 0.75)) slots; tableSizeFor(size * 4 / 3
-	 * + 1) also covers JDKs that pre-size with size / 0.75 + 1. Each object is sized for a 64-bit JVM with or without
-	 * compressed oops (header at most 12 bytes with compressed class pointers, reference at most 8, 8-byte alignment):
-	 * the HashMap 64, its entry, key and value views 3 x 24 (each created at most once), the table 16 plus 8 per slot,
-	 * and a list node 40 per entry. A bin turns into a tree only with eight colliding keys, which a fixed metric
-	 * vocabulary does not produce. An unfrozen map may have been modified, so it keeps the conservative 192 plus 96 per
-	 * entry.
+	 * singleton, which no node owns), so its table has tableSizeFor(size / 0.75 + 1) slots: it is charged what the
+	 * running JVM holds for such a map ({@link RetainedMemoryLayout#hashMapBytes}). A bin turns into a tree only with
+	 * eight colliding keys, which a fixed metric vocabulary does not produce. An unfrozen map may have been modified,
+	 * so it keeps the conservative 192 plus 96 per entry.
 	 */
 	private static long mapBytes(Map<?, ?> map, boolean frozen) {
 		if (!frozen) {
@@ -1198,9 +1226,7 @@ public abstract class AbstractQueryModelNode implements QueryModelNode, Variable
 		if (map == Collections.emptyMap()) {
 			return 0L;
 		}
-		long requested = map.size() * 4L / 3L + 1L;
-		long slots = requested == 1L ? 1L : Long.highestOneBit(requested - 1L) << 1;
-		return 64L + 3L * 24L + 16L + 8L * slots + 40L * map.size();
+		return RetainedMemoryLayout.hashMapBytes(map.size());
 	}
 
 	/**
@@ -1219,7 +1245,7 @@ public abstract class AbstractQueryModelNode implements QueryModelNode, Variable
 	private static void accountString(String value,
 			RetainedMemoryAccount account) {
 		if (value != null) {
-			account.add(value, 40L + 2L * value.length());
+			account.add(value, RetainedMemoryLayout.stringBytes(value));
 		}
 	}
 

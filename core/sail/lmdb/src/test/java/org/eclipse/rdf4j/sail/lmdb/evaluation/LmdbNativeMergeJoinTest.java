@@ -37,6 +37,7 @@ import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Parity and eligibility tests for the symmetric leapfrog merge join: results must equal the generic engine's bag
@@ -524,7 +525,11 @@ class LmdbNativeMergeJoinTest {
 		}
 	}
 
+	// The scenario needs the sparse pattern on the left. The default search may stop on a query this cheap before it
+	// has priced both orders, and then keeps the order it was seeded with, which statistics that have not yet seen
+	// the rows added below can turn around (about one run in four). The exact search prices both orders every time.
 	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	void skewedRunsBufferTheSmallerSideInsteadOfRescanning() {
 		System.setProperty(LmdbNativeHashJoin.ENABLED_PROPERTY, "false");
 		try (SailRepositoryConnection connection = repository.getConnection()) {

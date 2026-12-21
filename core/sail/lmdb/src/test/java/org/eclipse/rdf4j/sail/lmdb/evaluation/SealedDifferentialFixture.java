@@ -67,9 +67,12 @@ final class SealedDifferentialFixture implements AutoCloseable {
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 
 	private final SailRepository repository;
+	private final LmdbStore store;
 	private final SailRepository remote;
 	private final FederatedService remoteService;
 	private final String previousFlag;
+	/** When set, the native runs mark every MINUS as planned to run as the materialized hash (see below). */
+	private boolean forceMaterializedMinus;
 
 	record Row(Map<String, Value> values, boolean tracked, Set<String> requests, Set<String> locals,
 			Map<String, Value> parameters, Map<String, Value> graphs) {
@@ -92,6 +95,13 @@ final class SealedDifferentialFixture implements AutoCloseable {
 	}
 
 	SealedDifferentialFixture(File directory, Consumer<SailRepositoryConnection> addData) {
+		this(directory, config -> {
+		}, addData);
+	}
+
+	/** {@code configure} adjusts the local store's configuration (for example its direct adjacency). */
+	SealedDifferentialFixture(File directory, Consumer<LmdbStoreConfig> configure,
+			Consumer<SailRepositoryConnection> addData) {
 		previousFlag = System.getProperty(FLAG);
 		// A second store behind SERVICE :remote, with its own dictionary and always the ordinary strict evaluator.
 		Map<String, FederatedService> endpoints = new HashMap<>();
@@ -119,8 +129,9 @@ final class SealedDifferentialFixture implements AutoCloseable {
 		remoteService = new RepositoryFederatedService(remote, false);
 		remoteService.initialize();
 		endpoints.put(EX + "remote", remoteService);
-		LmdbStore store = new LmdbStore(new File(directory, "local"),
-				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true));
+		LmdbStoreConfig localConfig = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true);
+		configure.accept(localConfig);
+		store = new LmdbStore(new File(directory, "local"), localConfig);
 		store.setFederatedServiceResolver(resolver);
 		repository = new SailRepository(store);
 		repository.init();
@@ -180,6 +191,17 @@ final class SealedDifferentialFixture implements AutoCloseable {
 			c.add(iri("a1"), iri("in"), g2);
 			c.add(iri("a2"), iri("in"), iri("g3"));
 			c.add(g1, p, VF.createLiteral(7), g1);
+			// Edges of :e for the path shapes that run inside a GRAPH or a dataset: a chain a0 -> a1 -> a2 -> a3 in the
+			// default graph, the same chain closed into a cycle in :g1 and a prefix of it in :g2, so that a triple
+			// is present in two or three graphs and a closure has more than one step to take.
+			IRI e = iri("e");
+			for (int i = 0; i < 3; i++) {
+				c.add(iri("a" + i), e, iri("a" + (i + 1)));
+				c.add(iri("a" + i), e, iri("a" + (i + 1)), g1);
+			}
+			c.add(iri("a3"), e, iri("a0"), g1);
+			c.add(iri("a0"), e, iri("a1"), g2);
+			c.add(iri("a5"), e, iri("a6"), g2);
 			addData.accept(c);
 			c.commit();
 		}
@@ -195,6 +217,11 @@ final class SealedDifferentialFixture implements AutoCloseable {
 		}
 	}
 
+	/** Builds the direct adjacency of the local store now. */
+	boolean buildAdjacency() {
+		return org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess.buildNow(store);
+	}
+
 	@Override
 	public void close() {
 		if (previousFlag == null) {
@@ -207,10 +234,42 @@ final class SealedDifferentialFixture implements AutoCloseable {
 		remote.shutDown();
 	}
 
+	/**
+	 * The planner picks the materialized hash MINUS by cost, which no fixture of this size pins. With this switch the
+	 * native runs carry the planned metric the selection reads, on every MINUS of the parsed query; the ordinary runs
+	 * stay unmarked and are the reference.
+	 */
+	SealedDifferentialFixture forceMaterializedMinus(boolean force) {
+		forceMaterializedMinus = force;
+		return this;
+	}
+
+	private void markMaterializedMinus(TupleExpr expression) {
+		expression.visit(new org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(org.eclipse.rdf4j.query.algebra.Difference node) {
+				node.setStringMetricPlanned("optimizer.semiAntiAlgorithm", "materialized-hash");
+				super.meet(node);
+			}
+		});
+	}
+
+	private TupleQuery prepare(SailRepositoryConnection c, String query, boolean nativeEngine) {
+		TupleQuery tq = c.prepareTupleQuery(PREFIX + query);
+		if (forceMaterializedMinus && nativeEngine) {
+			markMaterializedMinus(((org.eclipse.rdf4j.repository.sail.SailTupleQuery) tq).getParsedQuery()
+					.getTupleExpr());
+		}
+		return tq;
+	}
+
 	Map<Row, Integer> rowsWithProvenance(String query, boolean nativeEngine, Map<String, Value> input) {
 		System.setProperty(FLAG, Boolean.toString(nativeEngine));
 		var parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, PREFIX + query, null);
 		TupleExpr expression = parsed.getTupleExpr();
+		if (forceMaterializedMinus && nativeEngine) {
+			markMaterializedMinus(expression);
+		}
 		TupleExpr root = expression instanceof QueryRoot ? expression.clone() : new QueryRoot(expression.clone());
 		MapBindingSet bindings = new MapBindingSet();
 		if (input != null) {
@@ -260,7 +319,7 @@ final class SealedDifferentialFixture implements AutoCloseable {
 		System.setProperty(FLAG, Boolean.toString(nativeEngine));
 		Map<Map<String, Value>, Integer> result = new HashMap<>();
 		try (SailRepositoryConnection c = repository.getConnection()) {
-			TupleQuery tq = c.prepareTupleQuery(PREFIX + query);
+			TupleQuery tq = prepare(c, query, nativeEngine);
 			if (input != null) {
 				input.forEach(tq::setBinding);
 			}
@@ -279,7 +338,7 @@ final class SealedDifferentialFixture implements AutoCloseable {
 	String explain(String query, Map<String, Value> input) {
 		System.setProperty(FLAG, "true");
 		try (SailRepositoryConnection c = repository.getConnection()) {
-			TupleQuery tq = c.prepareTupleQuery(PREFIX + query);
+			TupleQuery tq = prepare(c, query, true);
 			if (input != null) {
 				input.forEach(tq::setBinding);
 			}

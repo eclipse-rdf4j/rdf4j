@@ -606,16 +606,16 @@ public class QueryPlanRetrievalTest {
 			String actual = query.explain(Explanation.Level.Optimized).toString();
 			assertExplainTextEqualsIgnoringAnnotations(actual,
 					"""
-							Join (JoinIterator)
-							╠══ Filter (new scope) [left]
-							║  ├── Not
-							║  │     Exists
-							║  │        StatementPattern (resultSizeEstimate=12)
-							║  │           s: Var (name=o)
-							║  │           p: Var (name=s)
-							║  │           o: Var (name=c)
-							║  └── BindingSetAssignment ([])
-							╚══ BindingSetAssignment ([[s=http://example/S]]) (costEstimate=6.00, resultSizeEstimate=1.00) [right]
+							Join (HashJoinIteration)
+							╠══ BindingSetAssignment ([[s=http://example/S]]) [left]
+							╚══ Filter (new scope) [right]
+							   ├── Not
+							   │     Exists
+							   │        StatementPattern (resultSizeEstimate=12)
+							   │           s: Var (name=o)
+							   │           p: Var (name=s)
+							   │           o: Var (name=c)
+							   └── BindingSetAssignment ([])
 							""");
 		}
 		sailRepository.shutDown();
@@ -1652,9 +1652,9 @@ public class QueryPlanRetrievalTest {
 					+
 					"            ║  │                                o: Var (name=buyerrole)\n" +
 					"            ║  └── ExtensionElem (year)\n" +
-					"            ║        PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#year-from-dateTime)\n"
+					"            ║        Prepared (http://www.w3.org/2005/xpath-functions#year-from-dateTime)\n"
 					+
-					"            ║           PinnedFunctionCall (http://www.w3.org/2001/XMLSchema#dateTime)\n" +
+					"            ║           Prepared (http://www.w3.org/2001/XMLSchema#dateTime)\n" +
 					"            ║              Var (name=ddate)\n" +
 					"            ╚══ Distinct (new scope) [right]\n" +
 					"                  Projection\n" +
@@ -2191,9 +2191,9 @@ public class QueryPlanRetrievalTest {
 				+
 				"            ║  │                                o: Var (name=buyerrole)\n" +
 				"            ║  └── ExtensionElem (year)\n" +
-				"            ║        PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#year-from-dateTime)\n"
+				"            ║        Prepared (http://www.w3.org/2005/xpath-functions#year-from-dateTime)\n"
 				+
-				"            ║           PinnedFunctionCall (http://www.w3.org/2001/XMLSchema#dateTime)\n" +
+				"            ║           Prepared (http://www.w3.org/2001/XMLSchema#dateTime)\n" +
 				"            ║              Var (name=ddate)\n" +
 				"            ╚══ Distinct (new scope) [right]\n" +
 				"                  Projection\n" +

@@ -194,7 +194,7 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 		public void meet(Filter filter) {
 			super.meet(filter);
 			if (filter.getArg() instanceof Filter childFilter && canMerge(filter, (Filter) filter.getArg())) {
-				var bindingScope = FilterBindingScope.resolve(filter);
+				var bindingScope = mergedConditionScope(filter, childFilter);
 				Set<String> requiredInputs = new LinkedHashSet<>(filter.getRequiredInputBindingNames());
 				requiredInputs.addAll(childFilter.getRequiredInputBindingNames());
 				filter.setRequiredInputBindingNames(requiredInputs);
@@ -351,7 +351,7 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 		return !isVariableScopeChange(parent) && !isVariableScopeChange(child)
 				&& QueryEvaluationUtility.isRepeatable(parent.getCondition())
 				&& QueryEvaluationUtility.isRepeatable(child.getCondition())
-				&& FilterBindingScope.resolve(parent).equals(FilterBindingScope.resolve(child))
+				&& mergedConditionScope(parent, child) != null
 				&& new Filter(child.getArg().clone(), mergeConditions(child.getCondition(), parent.getCondition()))
 						.getBindingNames()
 						.equals(parent.getBindingNames());
@@ -359,6 +359,42 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 
 	private static boolean isVariableScopeChange(Filter filter) {
 		return filter instanceof VariableScopeChange && ((VariableScopeChange) filter).isVariableScopeChange();
+	}
+
+	/**
+	 * The scope of the filter that results from merging two adjacent filters, or null when their scopes differ. An
+	 * automatic scope is the argument's outputs plus the names the filter's own condition reads, so two filters over
+	 * the same rows can differ in the physical inputs each of them declared (names a correlated right operand receives
+	 * from its left operand). Those declared inputs are the only difference that does not prevent a merge: the merged
+	 * filter reads both conditions and therefore retains both sets, and a condition never reads a name only the other
+	 * adds.
+	 */
+	private static Filter.ConditionBindingScope mergedConditionScope(Filter parent, Filter child) {
+		var parentScope = FilterBindingScope.resolve(parent);
+		var childScope = FilterBindingScope.resolve(child);
+		if (parentScope.equals(childScope)) {
+			return parentScope;
+		}
+		if (parentScope.retainsAllBindings() || childScope.retainsAllBindings()) {
+			return null;
+		}
+		if (parent.getRequiredInputBindingNames().isEmpty() || child.getRequiredInputBindingNames().isEmpty()) {
+			// A filter without declared inputs does not depend on the operand that precedes it: it can be placed and
+			// proved on its own (a plain right-arm filter of an OPTIONAL stays apart from the correlated condition).
+			// Merged into a correlated filter the whole conjunction would become correlated.
+			return null;
+		}
+		Set<String> onlyParent = new LinkedHashSet<>(parentScope.bindingNames());
+		onlyParent.removeAll(childScope.bindingNames());
+		Set<String> onlyChild = new LinkedHashSet<>(childScope.bindingNames());
+		onlyChild.removeAll(parentScope.bindingNames());
+		if (!parent.getRequiredInputBindingNames().containsAll(onlyParent)
+				|| !child.getRequiredInputBindingNames().containsAll(onlyChild)) {
+			return null;
+		}
+		Set<String> union = new LinkedHashSet<>(parentScope.bindingNames());
+		union.addAll(childScope.bindingNames());
+		return Filter.ConditionBindingScope.retain(union);
 	}
 
 	private static And mergeConditions(ValueExpr leftCondition, ValueExpr rightCondition) {

@@ -71,6 +71,7 @@ import org.eclipse.rdf4j.repository.util.RDFInserter;
 import org.eclipse.rdf4j.rio.helpers.NTriplesUtil;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Disabled;
@@ -305,6 +306,13 @@ public class ThemeQueryBenchmark {
 		} finally {
 			try {
 				if (repository != null) {
+					if (explanationFailure == null && publishCompletedDataset) {
+						try {
+							awaitOwnedPostReadyMaintenance();
+						} catch (IOException failure) {
+							throw new UncheckedIOException("Unable to finish LMDB post-ready maintenance", failure);
+						}
+					}
 					repository.shutDown();
 					if (explanationFailure == null && publishCompletedDataset) {
 						try {
@@ -1133,6 +1141,23 @@ public class ThemeQueryBenchmark {
 		} else {
 			System.out.println("Restoring property " + property + "=" + previousValue);
 			System.setProperty(property, previousValue);
+		}
+	}
+
+	/**
+	 * Shutdown interrupts post-ready maintenance, and its deferred RDF term-domain publication is a native write that
+	 * the next open performs if it was interrupted. The completed dataset's transaction identity is only final after
+	 * that maintenance has finished, whatever the wait requests are, so a later normal open finds nothing to write.
+	 */
+	private void awaitOwnedPostReadyMaintenance() throws IOException {
+		if (store == null || !repository.isInitialized()) {
+			return;
+		}
+		try {
+			LmdbTestUtil.awaitPostReadyInitialization(store, 120L, TimeUnit.SECONDS);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new IOException("Interrupted while waiting for LMDB post-ready maintenance", e);
 		}
 	}
 

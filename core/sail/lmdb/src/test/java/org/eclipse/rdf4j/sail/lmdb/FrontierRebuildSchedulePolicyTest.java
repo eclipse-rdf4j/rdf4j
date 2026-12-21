@@ -49,6 +49,60 @@ class FrontierRebuildSchedulePolicyTest {
 				DEADLINE));
 	}
 
+	private static final long NO_WRITER = FrontierRebuildSchedulePolicy.NO_WRITER;
+
+	@Test
+	void youngOpenWriterTransactionCannotVetoARebuildPastItsDeadline() {
+		long now = T0 + DEADLINE;
+		long lastRequest = now - TimeUnit.MILLISECONDS.toNanos(100L);
+		long writerSince = now - TimeUnit.MILLISECONDS.toNanos(900L);
+		assertTrue(FrontierRebuildSchedulePolicy.shouldStartBaseRebuild(now, lastRequest, true, T0, QUIET, DEADLINE,
+				writerSince), "a commit in progress is momentary and must not starve the rebuild");
+	}
+
+	@Test
+	void slowYoungWriterThatMakesTheStoreLookQuietStillCannotVeto() {
+		long now = T0 + 2L * DEADLINE;
+		long lastRequest = now - 3L * QUIET;
+		long writerSince = now - 3L * QUIET;
+		assertTrue(FrontierRebuildSchedulePolicy.shouldStartBaseRebuild(now, lastRequest, true, T0, QUIET, DEADLINE,
+				writerSince));
+	}
+
+	@Test
+	void writerOpenLongerThanTheMaximumDeferralDefersADueRebuildUntilItEnds() {
+		long now = T0 + 3L * DEADLINE;
+		long lastRequest = now - 2L * QUIET;
+		long bulkSince = now - DEADLINE - TimeUnit.MILLISECONDS.toNanos(1L);
+		assertFalse(FrontierRebuildSchedulePolicy.shouldStartBaseRebuild(now, lastRequest, true, T0, QUIET, DEADLINE,
+				bulkSince), "a bulk transaction defers the rebuild for as long as it stays open");
+		long later = now + 10L * DEADLINE;
+		assertFalse(FrontierRebuildSchedulePolicy.shouldStartBaseRebuild(later, later - 2L * QUIET, true, T0, QUIET,
+				DEADLINE, bulkSince), "the wait is bounded by that transaction, not by the deadline");
+		assertTrue(FrontierRebuildSchedulePolicy.shouldStartBaseRebuild(later, later - 2L * QUIET, true, T0, QUIET,
+				DEADLINE, NO_WRITER), "the first attempt after the bulk transaction ended starts the rebuild");
+		assertTrue(FrontierRebuildSchedulePolicy.shouldStartBaseRebuild(later, later - 2L * QUIET, true, T0, QUIET,
+				DEADLINE, later - QUIET), "a younger transaction that replaced it does not defer");
+	}
+
+	@Test
+	void withoutAWriterTheBasePolicyDecides() {
+		long now = T0 + DEADLINE;
+		long lastRequest = now - TimeUnit.MILLISECONDS.toNanos(100L);
+		assertTrue(FrontierRebuildSchedulePolicy.shouldStartBaseRebuild(now, lastRequest, true, T0, QUIET, DEADLINE,
+				NO_WRITER));
+		assertFalse(FrontierRebuildSchedulePolicy.shouldStartBaseRebuild(T0 + TimeUnit.MILLISECONDS.toNanos(2_500L),
+				T0 + TimeUnit.MILLISECONDS.toNanos(2_200L), true, T0, QUIET, DEADLINE, NO_WRITER));
+	}
+
+	@Test
+	void beforeTheDeadlineAnOpenWriterChangesNothing() {
+		long now = T0 + TimeUnit.MILLISECONDS.toNanos(2_500L);
+		long lastRequest = now - TimeUnit.MILLISECONDS.toNanos(300L);
+		assertFalse(FrontierRebuildSchedulePolicy.shouldStartBaseRebuild(now, lastRequest, true, T0, QUIET, DEADLINE,
+				now - TimeUnit.MILLISECONDS.toNanos(100L)));
+	}
+
 	@Test
 	void withoutPendingRebuildOnlyTheQuietPeriodApplies() {
 		long now = T0 + 2L * DEADLINE;

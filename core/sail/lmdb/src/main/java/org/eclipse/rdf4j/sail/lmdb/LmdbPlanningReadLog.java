@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PatternKey;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.eclipse.rdf4j.sail.lmdb.sketch.PatternFilterSampleEstimate;
@@ -107,18 +108,30 @@ final class LmdbPlanningReadLog {
 	 * guard per log stands for all of them and replays as changed once enforcement is on.
 	 */
 	static final byte LIFECYCLE_NOT_ENFORCED = 22;
+	/**
+	 * A legacy operator or semi/anti read that found no evidence: the keys it asked by (a
+	 * {@link LmdbOperatorFeedbackStats.LegacyAbsence}). Replayed by asking again; other observations do not move it.
+	 */
+	static final byte LEGACY_ABSENT = 23;
+	/**
+	 * A legacy operator read that found evidence: the keys it asked by, the operator class and the Frontier key (a
+	 * {@link LmdbOperatorFeedbackStats.LegacyOperatorRead}), the inputs it priced from and the value it took. Replayed
+	 * by asking again with the same inputs and comparing the value, not by the version of the whole legacy state (which
+	 * every executed query moves).
+	 */
+	static final byte LEGACY_OPERATOR = 24;
 	/** {@code true} records every read with its full keys (no compact witnesses); for diagnosis and comparison. */
 	static final String FULL_KEYS_PROPERTY = "rdf4j.lmdb.planningReadLog.fullKeys";
 	private static final String[] KIND_NAMES = { "logical", "physical", "event", "exact-fact", "lifecycle",
 			"learned-surface", "filter-ratio", "template-ratio", "pattern-ratio", "filter-count", "template-count",
 			"pattern-count", "sample", "legacy-guard", "learned-filter-guard", "providers",
 			"consumer-bounds", "consumer-exact", "absent-logical", "absent-physical", "absent-event", "absent-fact",
-			"lifecycle-not-enforced" };
+			"lifecycle-not-enforced", "legacy-absent", "legacy-operator" };
 
 	/** The log object and the headers of its eight arrays. */
 	static final long LOG_BYTES = 48L + 8L * 16L;
 	/** Four key references and a kind. */
-	static final long GROUP_BYTES = 4L * 8L + 1L;
+	static final long GROUP_BYTES = 4L * RetainedMemoryLayout.referenceBytes() + 1L;
 	/** A compact witness's key group: a 128-bit key digest and a kind. */
 	static final long DIGEST_GROUP_BYTES = 2L * Long.BYTES + 1L;
 	/** A key-group index and the read's flags (and, for a model read, its dimension). */
@@ -135,6 +148,8 @@ final class LmdbPlanningReadLog {
 	private static final int UNAVAILABLE = 0x40;
 	/** Learned-surface read answered by the generalized surface. */
 	private static final int GENERALIZED = 0x80;
+	/** Sample read: the value was a census of the whole population of its pattern (a function of the data). */
+	private static final int CENSUS = 0x80;
 	/** Lifecycle read: the alternative was eligible. */
 	private static final int ELIGIBLE = 0x20;
 	/** Lifecycle read: the alternative was the verified last good one. */
@@ -689,6 +704,27 @@ final class LmdbPlanningReadLog {
 		}
 	}
 
+	/**
+	 * The planning read the legacy operator state through {@code read} with the given inputs and took {@code rows} and
+	 * {@code workRows} from the key at {@code hitIndex}.
+	 */
+	static void legacyOperator(LmdbOperatorFeedbackStats owner, LmdbOperatorFeedbackStats.LegacyOperatorRead read,
+			int hitIndex, double leftRows, double rightRows, double baseRows, double baseWorkRows, double rows,
+			double workRows) {
+		Recorder recorder = active();
+		if (recorder != null && recorder.feedback(owner)) {
+			recorder.legacyOperator(read, hitIndex, leftRows, rightRows, baseRows, baseWorkRows, rows, workRows);
+		}
+	}
+
+	/** The planning read the legacy operator state and found no evidence for the keys of {@code absence}. */
+	static void legacyAbsent(LmdbOperatorFeedbackStats owner, LmdbOperatorFeedbackStats.LegacyAbsence absence) {
+		Recorder recorder = active();
+		if (recorder != null && recorder.feedback(owner)) {
+			recorder.legacyAbsent(absence);
+		}
+	}
+
 	static void learnedSurface(LmdbFilterSelectivityStats owner, FilterSurfaceKey exact, FilterSurfaceKey generalized,
 			LmdbFilterSelectivityStats.LearnedSurfaceEstimate outcome, boolean unavailable) {
 		Recorder recorder = active();
@@ -809,8 +845,37 @@ final class LmdbPlanningReadLog {
 	}
 
 	/** The bytes charged for a logical learning key: the key and its nine strings. */
-	static long logicalKeyBytes(LogicalLearningKey key) {
-		return 64L + 10L * 40L + 4L * key.externalForm().length();
+	static long logicalKeyBytes(LogicalLearningKey... keys) {
+		Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+		long[] bytes = { 0L };
+		for (LogicalLearningKey key : keys) {
+			key.accountRetainedMemory((identity, modeledBytes) -> {
+				if (!seen.add(identity)) {
+					return false;
+				}
+				bytes[0] += identity instanceof String text ? RetainedMemoryLayout.stringBytes(text) : modeledBytes;
+				return true;
+			});
+		}
+		return bytes[0];
+	}
+
+	private static final ThreadLocal<long[]> OWN_FILTER_REVISION_MOVES = ThreadLocal.withInitial(() -> new long[1]);
+
+	/**
+	 * How many times this thread, while a planning was recording its reads, advanced the filter statistics' planning
+	 * revision itself (caching a sample the planning had just read). The counter only grows; a planning compares the
+	 * value before and after it.
+	 */
+	static long ownFilterRevisionMoves() {
+		return OWN_FILTER_REVISION_MOVES.get()[0];
+	}
+
+	/** Called where the filter statistics advance their planning revision; counts only inside a recorded planning. */
+	static void ownFilterRevisionMove() {
+		if (active() != null) {
+			OWN_FILTER_REVISION_MOVES.get()[0]++;
+		}
 	}
 
 	private static Recorder active() {
@@ -856,6 +921,11 @@ final class LmdbPlanningReadLog {
 		private String incompleteReason;
 		private int incompleteEvents;
 		private int dedupeFloor;
+		/**
+		 * The read index of the last legacy operator read per (key group, inputs, answer): a read bit-equal to one
+		 * already recorded since the last slice mark adds nothing a replay could tell apart.
+		 */
+		private final HashMap<List<Long>, Integer> legacyOperatorLast = new HashMap<>();
 		private LmdbOperatorFeedbackStats feedback;
 		private LmdbFilterSelectivityStats filters;
 		private LmdbLearnedFilterSelectivity learned;
@@ -902,6 +972,7 @@ final class LmdbPlanningReadLog {
 			incompleteReason = null;
 			incompleteEvents = 0;
 			dedupeFloor = 0;
+			legacyOperatorLast.clear();
 			feedback = null;
 			filters = null;
 			learned = null;
@@ -1212,6 +1283,43 @@ final class LmdbPlanningReadLog {
 		 * A version guard, recorded once per planning (once more after a slice mark) for the same version. Its group
 		 * keeps no reference to the owner: a replay reads the version from the log's own (weakly held) owner.
 		 */
+		private void legacyAbsent(LmdbOperatorFeedbackStats.LegacyAbsence absence) {
+			int group = group(LEGACY_ABSENT, canonical(absence), null, null, null);
+			if (group < 0) {
+				return;
+			}
+			int last = groupLastRead[group];
+			if (last >= dedupeFloor && last >= 0) {
+				return;
+			}
+			read(group, 0);
+		}
+
+		private void legacyOperator(LmdbOperatorFeedbackStats.LegacyOperatorRead read, int hitIndex, double leftRows,
+				double rightRows, double baseRows, double baseWorkRows, double rows, double workRows) {
+			int group = group(LEGACY_OPERATOR, canonical(read), null, null, null);
+			if (group < 0) {
+				return;
+			}
+			List<Long> signature = java.util.Arrays.asList((long) group, (long) hitIndex,
+					Double.doubleToLongBits(rows), Double.doubleToLongBits(workRows), Double.doubleToLongBits(leftRows),
+					Double.doubleToLongBits(rightRows), Double.doubleToLongBits(baseRows),
+					Double.doubleToLongBits(baseWorkRows));
+			Integer last = legacyOperatorLast.get(signature);
+			if (last != null && last >= dedupeFloor) {
+				return;
+			}
+			read(group, 0);
+			legacyOperatorLast.put(signature, readCount - 1);
+			value(hitIndex);
+			value(rows);
+			value(workRows);
+			value(leftRows);
+			value(rightRows);
+			value(baseRows);
+			value(baseWorkRows);
+		}
+
 		private void guard(byte kind, long version) {
 			int group = group(kind, null, null, null, null);
 			if (group < 0) {
@@ -1237,10 +1345,13 @@ final class LmdbPlanningReadLog {
 				// rows may then keep rows that pass and answer a value. Only a deterministic "none" is replayable.
 				incomplete("randomised-none-sample");
 			}
-			if (present && LmdbFilterPassSelection.sampledFilterPass(outcome)
+			boolean census = present && outcome.census();
+			if (present && !census && LmdbFilterPassSelection.sampledFilterPass(outcome)
 					.getConfidenceScore() < LmdbFilterPassSelection.LIVE_SAMPLE_CONFIDENCE_THRESHOLD) {
 				// The selection re-samples live whenever its best estimate is below this confidence: the next planning
 				// samples again instead of reading this value, so the planning is not a function of the cached state.
+				// A census is exempt: the selection reads it as it is cached (re-sampling would draw the same value)
+				// and a replay requires the cache to hold the identical census.
 				incomplete("low-confidence-sample");
 			}
 			if (live && !unavailable && readCount > dedupeFloor) {
@@ -1251,7 +1362,7 @@ final class LmdbPlanningReadLog {
 						&& Objects.equals(refs[base], pattern) && Objects.equals(refs[base + 1], filterKey)) {
 					// The cached read of this key found nothing and the live read just sampled it: one read.
 					if (present) {
-						readBits[last] = (byte) PRESENT;
+						readBits[last] = (byte) (PRESENT | (census ? CENSUS : 0));
 						doubles[doubleCount - 1] = outcome.passRatio();
 						longs[longCount - 1] = outcome.sampleSize();
 					}
@@ -1262,7 +1373,7 @@ final class LmdbPlanningReadLog {
 			if (group < 0) {
 				return;
 			}
-			read(group, unavailable ? UNAVAILABLE : present ? PRESENT : 0);
+			read(group, unavailable ? UNAVAILABLE : present ? PRESENT | (census ? CENSUS : 0) : 0);
 			value(present ? outcome.passRatio() : -1.0d);
 			count(present ? outcome.sampleSize() : -1L);
 		}
@@ -1298,12 +1409,17 @@ final class LmdbPlanningReadLog {
 				}
 				int base = sliceGroup * 4;
 				byte kind = slice.groupKinds[sliceGroup];
-				int group = group(kind, slice.refs[base], slice.refs[base + 1], slice.refs[base + 2],
-						slice.refs[base + 3]);
+				// Equal absences recorded by different plannings are one key group of this log.
+				Object first = kind == LEGACY_ABSENT || kind == LEGACY_OPERATOR ? canonical(slice.refs[base])
+						: slice.refs[base];
+				int group = group(kind, first, slice.refs[base + 1], slice.refs[base + 2], slice.refs[base + 3]);
 				if (group < 0) {
 					return;
 				}
 				int bits = slice.readBits[index] & 0xFF;
+				if (kind == LEGACY_ABSENT && groupLastRead[group] >= dedupeFloor && groupLastRead[group] >= 0) {
+					continue;
+				}
 				if (kind == LIFECYCLE_NOT_ENFORCED && groupLastRead[group] >= dedupeFloor) {
 					// The planning already holds the guard; it carries no values or counts.
 					continue;
@@ -1495,6 +1611,7 @@ final class LmdbPlanningReadLog {
 		case CONSUMER_BOUNDS -> 3;
 		case LIFECYCLE -> 4;
 		case LEARNED_SURFACE -> (bits & PRESENT) != 0 ? 1 : 0;
+		case LEGACY_OPERATOR -> 7;
 		default -> 0;
 		};
 	}
@@ -1833,6 +1950,11 @@ final class LmdbPlanningReadLog {
 			case SAMPLE -> rereadSample(filters, bits, first, second, value, count, RATIO_TOLERANCE);
 			case LEGACY_GUARD -> longs[count] == feedback.legacyPlanningVersion() ? IDENTICAL : CHANGED;
 			case LEARNED_FILTER_GUARD -> longs[count] == owners.learned.planningRevision() ? IDENTICAL : CHANGED;
+			case LEGACY_OPERATOR -> rereadLegacyOperator(feedback,
+					(LmdbOperatorFeedbackStats.LegacyOperatorRead) first, value, tolerance);
+			case LEGACY_ABSENT -> feedback.legacyStillAbsent((LmdbOperatorFeedbackStats.LegacyAbsence) first)
+					? IDENTICAL
+					: CHANGED;
 			case CONSUMER_BOUNDS -> rereadBoundsCheck(feedback, bits, first, third, fourth, value);
 			case CONSUMER_EXACT -> IDENTICAL;
 			case LIFECYCLE_NOT_ENFORCED -> feedback.planLifecycleEnforced() ? CHANGED : IDENTICAL;
@@ -1912,6 +2034,23 @@ final class LmdbPlanningReadLog {
 					&& Double.compare(decision.comparisonCost(), doubles[value + 3]) == 0 ? IDENTICAL : CHANGED;
 		}
 
+		/**
+		 * Asks the legacy operator state again with the inputs the planning priced from. The same key must still be the
+		 * one that answers, with the same rows and work: bit for bit, or within the plan's tolerance (an exact-input
+		 * incumbent replays at tolerance 0).
+		 */
+		private int rereadLegacyOperator(LmdbOperatorFeedbackStats feedback,
+				LmdbOperatorFeedbackStats.LegacyOperatorRead read, int value, double tolerance) {
+			double[] now = feedback.legacyOperatorAnswer(read, doubles[value + 3], doubles[value + 4],
+					doubles[value + 5], doubles[value + 6]);
+			if (now == null || now[0] != doubles[value]) {
+				return CHANGED;
+			}
+			int rows = compareValue(doubles[value + 1], now[1], tolerance);
+			int work = compareValue(doubles[value + 2], now[2], tolerance);
+			return Math.max(rows, work);
+		}
+
 		private int rereadSurface(LmdbFilterSelectivityStats filters, int bits, Object first, Object second, int value,
 				int count, double tolerance) {
 			if ((bits & UNAVAILABLE) != 0) {
@@ -1946,6 +2085,10 @@ final class LmdbPlanningReadLog {
 			if (!present) {
 				return IDENTICAL;
 			}
+			if (now.census() != ((bits & CENSUS) != 0)) {
+				// A fresh planning re-samples a value that is not a census and reads one that is.
+				return CHANGED;
+			}
 			if (now.sampleSize() != longs[count]) {
 				return CHANGED;
 			}
@@ -1967,7 +2110,8 @@ final class LmdbPlanningReadLog {
 				if (!seen.add(identity)) {
 					return false;
 				}
-				keys[0] += modeledBytes;
+				// the provider account prices every String by its layout: the log's own charge agrees with it
+				keys[0] += identity instanceof String text ? RetainedMemoryLayout.stringBytes(text) : modeledBytes;
 				return true;
 			};
 			for (Object ref : refs) {
@@ -1983,7 +2127,7 @@ final class LmdbPlanningReadLog {
 			return;
 		}
 		if (key instanceof LogicalLearningKey logical) {
-			account.add(logical, logicalKeyBytes(logical));
+			logical.accountRetainedMemory(account);
 		} else if (key instanceof PhysicalResidualKey physical) {
 			physical.accountRetainedMemory(account);
 		} else if (key instanceof PhysicalEventKey event) {
@@ -2010,6 +2154,10 @@ final class LmdbPlanningReadLog {
 					accountString(predicate.stringValue(), account);
 				}
 			}
+		} else if (key instanceof LmdbOperatorFeedbackStats.LegacyAbsence absence) {
+			absence.accountRetainedMemory(account);
+		} else if (key instanceof LmdbOperatorFeedbackStats.LegacyOperatorRead read) {
+			read.accountRetainedMemory(account);
 		} else if (key instanceof String text) {
 			accountString(text, account);
 		} else {
@@ -2019,7 +2167,7 @@ final class LmdbPlanningReadLog {
 
 	private static void accountString(String text, RetainedMemoryAccount account) {
 		if (text != null) {
-			account.add(text, 40L + 2L * text.length());
+			account.add(text, RetainedMemoryLayout.stringBytes(text));
 		}
 	}
 
@@ -2051,6 +2199,18 @@ final class LmdbPlanningReadLog {
 		}
 		return CREDIBLE_INTERVAL_Z * Math.abs(Math.sqrt(recorded) - Math.sqrt(now)) <= tolerance ? WITHIN
 				: CHANGED;
+	}
+
+	/** A recorded row count or work against the value now: identical, within a log-ratio tolerance, or changed. */
+	static int compareValue(double recorded, double now, double tolerance) {
+		if (Double.compare(recorded, now) == 0) {
+			return IDENTICAL;
+		}
+		if (tolerance <= 0.0d || !(recorded > 0.0d) || !(now > 0.0d) || !Double.isFinite(recorded)
+				|| !Double.isFinite(now)) {
+			return CHANGED;
+		}
+		return Math.abs(Math.log(recorded) - Math.log(now)) <= tolerance ? WITHIN : CHANGED;
 	}
 
 	/** A pass ratio in plain log space against the recorded value; zero equals only zero; absent equals absent. */

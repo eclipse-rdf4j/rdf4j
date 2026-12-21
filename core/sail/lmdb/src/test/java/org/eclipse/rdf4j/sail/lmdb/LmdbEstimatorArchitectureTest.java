@@ -34,11 +34,23 @@ class LmdbEstimatorArchitectureTest {
 			"EstimateEvidenceResolver.java",
 			"LmdbAccessCostModel.java",
 			"LmdbEstimationEngine.java",
+			"LmdbEstimatorFeedbackHooks.java",
 			"LmdbEstimatorRuntime.java",
+			"LmdbFactorCostEstimator.java",
+			"LmdbFeedbackObservationDelivery.java",
 			"LmdbFilterEstimateTransform.java",
+			"LmdbFilterPassEstimator.java",
+			"LmdbFiniteSurfaceEstimates.java",
 			"LmdbFrontierLeafAnswer.java",
+			"LmdbFrontierReadScopes.java",
+			"LmdbIntegerRangeFilterEvidence.java",
 			"LmdbMappedFilterEvidence.java",
+			"LmdbMissingIriFilterEvidence.java",
+			"LmdbPackedPlanningRows.java",
+			"LmdbPlanningRevisionCapture.java",
 			"LmdbPropertyPathEstimator.java",
+			"LmdbProviderViews.java",
+			"LmdbSemanticEstimates.java",
 			"LmdbStorageEstimatorEvidence.java");
 
 	@Test

@@ -17,7 +17,6 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -115,8 +114,11 @@ class LmdbCommitMutationExtentTest {
 		}
 	}
 
+	// The join estimator (and its in-transaction recovery after a failure) was retired by 311e34cfd9; the extent and
+	// the touched predicates were already store-mutation facts independent of it. This pins that a transaction that
+	// writes statements in two separate approve calls still reports both statements and both predicates.
 	@Test
-	void joinEstimatorFailureInsideTheTransactionMustNotShrinkTheCommitExtent(@TempDir Path dataDir)
+	void statementsApprovedInSeparateStepsOfOneTransactionAllCountInTheCommitExtent(@TempDir Path dataDir)
 			throws Exception {
 		LmdbStoreConfig config = config(FrontierEstimatorMode.AUTHORITATIVE).setBulkOperationSize(0);
 		LmdbStore store = new LmdbStore(dataDir.toFile(), config);
@@ -128,11 +130,6 @@ class LmdbCommitMutationExtentTest {
 			SailSink sink = backingStore.getExplicitSailSource().sink(IsolationLevels.NONE);
 			try {
 				sink.approve(VF.createIRI("urn:test:commit-extent:before"), P1, VF.createLiteral("before"), null);
-				// the join estimator gives up on its in-transaction state; the statements still commit
-				Method recover = sink.getClass()
-						.getDeclaredMethod("recoverEstimatorAfterFailure", String.class, RuntimeException.class);
-				recover.setAccessible(true);
-				recover.invoke(sink, "applying add", new IllegalStateException("injected estimator failure"));
 				sink.approve(VF.createIRI("urn:test:commit-extent:after"), P2, VF.createLiteral("after"), null);
 				sink.flush();
 			} finally {
@@ -141,9 +138,9 @@ class LmdbCommitMutationExtentTest {
 
 			RecordedMutation mutation = mutations.last();
 			assertEquals(new MutationExtent(2L, 2L), mutation.extent(),
-					"both committed statements count, including the one written before the estimator failure");
+					"both committed statements count");
 			assertEquals(2, mutation.predicateIds().size(),
-					"the predicate written before the estimator failure must still have its evidence decayed");
+					"both written predicates must have their evidence decayed");
 		} finally {
 			store.shutDown();
 		}

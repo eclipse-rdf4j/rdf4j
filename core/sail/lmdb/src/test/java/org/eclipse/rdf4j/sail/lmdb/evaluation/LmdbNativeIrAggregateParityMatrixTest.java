@@ -82,7 +82,7 @@ class LmdbNativeIrAggregateParityMatrixTest {
 	private SailRepository repository;
 
 	@BeforeEach
-	void setUp() {
+	void setUp() throws Exception {
 		for (String property : PROPERTIES) {
 			previousProperties.put(property, System.getProperty(property));
 		}
@@ -138,6 +138,10 @@ class LmdbNativeIrAggregateParityMatrixTest {
 			}
 			connection.commit();
 		}
+		// The start-up worker still publishes native commits of its own after init(); a parallel aggregate opens
+		// sibling transactions that must read the snapshot of the query's own, so the fixture waits for it first.
+		org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil.awaitPostReadyInitialization(store, 30,
+				java.util.concurrent.TimeUnit.SECONDS);
 		assertThat(AdjacencyEngagementTestAccess.buildNow(store))
 				.as("the parity fixture must have an exact direct-adjacency snapshot")
 				.isTrue();

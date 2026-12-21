@@ -95,7 +95,8 @@ class RepositoryValueIterationTest {
 		try (ObservedValues store = new ObservedValues(directory); var workers = Executors.newSingleThreadExecutor()) {
 			ValueResolutionScope creator = store.openValueResolutionScope();
 			List<Value> values = seed(store, creator, 1);
-			long revision = ((LmdbValue) values.getFirst()).getValueStoreRevision().getRevisionId();
+			ValueStoreRevision.Lazy earlier = (ValueStoreRevision.Lazy) ((LmdbValue) values.getFirst())
+					.getValueStoreRevision();
 			rotate(store, creator);
 			CountDownLatch entered = new CountDownLatch(1);
 			CountDownLatch release = new CountDownLatch(1);
@@ -114,7 +115,7 @@ class RepositoryValueIterationTest {
 						Thread.currentThread().interrupt();
 						throw new QueryInterruptedException(e);
 					}
-					assertFalse(store.unusedRevisionIds.contains(revision),
+					assertTrue(isEpochProtected(store, earlier),
 							"the value horizon must still be retained inside the callback");
 					if (outcome == CancellationOutcome.FAILED) {
 						throw callbackFailure;
@@ -152,7 +153,7 @@ class RepositoryValueIterationTest {
 					result.close();
 					assertEquals(1, sourceCloses.get(), "close must still signal the source immediately");
 					assertEquals(0, drains.get(), "the admitted callback must retain the value horizon");
-					assertFalse(store.unusedRevisionIds.contains(revision));
+					assertTrue(isEpochProtected(store, earlier));
 				} finally {
 					release.countDown();
 				}
@@ -162,10 +163,12 @@ class RepositoryValueIterationTest {
 					assertSame(callbackFailure, error.getCause());
 					assertEquals(List.of(drainFailure), List.of(error.getCause().getSuppressed()));
 				} else {
-					assertEquals(outcome == CancellationOutcome.ACCEPTED, request.get(5, TimeUnit.SECONDS));
+					// The iteration itself accepts the request (it stops exposing values at its next poll point), so
+					// the answer does not mirror the source's verdict; upstream's lifetime-monitor design, f0adec73f4.
+					assertTrue(request.get(5, TimeUnit.SECONDS));
 				}
 				assertEquals(1, drains.get(), "the callback exit must drain exactly once");
-				assertTrue(store.unusedRevisionIds.contains(revision));
+				assertFalse(isEpochProtected(store, earlier));
 			}
 		}
 	}

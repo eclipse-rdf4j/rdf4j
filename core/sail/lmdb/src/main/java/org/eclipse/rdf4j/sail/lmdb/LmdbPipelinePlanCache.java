@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.ScalarEvaluationEffects;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCacheMemory;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanDecisionSummary;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderCacheIdentity;
@@ -198,11 +199,31 @@ final class LmdbPipelinePlanCache {
 	Result getOrComputePlan(TupleExpr source, Context context, Supplier<Revision> currentRevision,
 			PlanComputer computer, LongSupplier liveDataRevisionHorizon,
 			LmdbPlanCacheRevalidation.Validator validator) {
+		return getOrComputePlan(source, context, currentRevision, computer, liveDataRevisionHorizon, validator,
+				null);
+	}
+
+	/**
+	 * @param requestRuntime the runtime whose planning read scope this thread holds: the cache reads the current
+	 *                       evidence through it when it checks a retained detached input; null reads it through the
+	 *                       retained input's own runtime
+	 */
+	Result getOrComputePlan(TupleExpr source, Context context, Supplier<Revision> currentRevision,
+			PlanComputer computer, LongSupplier liveDataRevisionHorizon,
+			LmdbPlanCacheRevalidation.Validator validator, LmdbEstimatorRuntime requestRuntime) {
 		Objects.requireNonNull(computer, "computer");
-		if (!enabled || source == null || context == null || currentRevision == null
-				|| !context.revision().equals(currentRevision.get()) || !context.retainable()
-				|| !hasReusableInputs(source)) {
-			return new Result(compute(computer, false).computation().plan(), false);
+		LmdbPlanDecisionCache.AdmissionDecline early = !enabled ? LmdbPlanDecisionCache.AdmissionDecline.DISABLED
+				: source == null || context == null || currentRevision == null
+						? LmdbPlanDecisionCache.AdmissionDecline.NOT_APPLICABLE
+						: !context.revision().equals(currentRevision.get())
+								? LmdbPlanDecisionCache.AdmissionDecline.REVISION_MOVED_BEFORE_PLANNING
+								: !context.retainable()
+										? LmdbPlanDecisionCache.AdmissionDecline.CONTEXT_NOT_RETAINABLE
+										: !hasReusableInputs(source)
+												? LmdbPlanDecisionCache.AdmissionDecline.NO_REUSABLE_INPUTS
+												: LmdbPlanDecisionCache.AdmissionDecline.NONE;
+		if (early != LmdbPlanDecisionCache.AdmissionDecline.NONE) {
+			return declined(compute(computer, false).computation().plan(), early);
 		}
 		// Read once per request: with the switch off, no log is kept and lookups and publications decide alone. A
 		// request without a validator still keeps its planning's log for later requests that can replay it.
@@ -217,22 +238,24 @@ final class LmdbPipelinePlanCache {
 							LmdbCacheValueCopies.CODEC);
 		}
 		if (query == null) {
-			return new Result(compute(computer, false).computation().plan(), false);
+			return declined(compute(computer, false).computation().plan(),
+					LmdbPlanDecisionCache.AdmissionDecline.NO_STRUCTURAL_KEY);
 		}
 		context = context.withSource(query);
 		if (!context.retainable()) {
-			return new Result(compute(computer, false).computation().plan(), false);
+			return declined(compute(computer, false).computation().plan(),
+					LmdbPlanDecisionCache.AdmissionDecline.CONTEXT_NOT_RETAINABLE);
 		}
 		long fingerprint = fingerprintStrategy.fingerprint(context, query);
 		CacheKey key = new CacheKey(fingerprint, context, query);
 		LmdbPlanDecisionCache.ExactInvocationKey exactKey = exactInvocationKey(key);
 		LmdbPlanDecisionCache.LookupDecision decision;
 		try {
-			LmdbPlanDecisionCache.LookupRequest request = lookupRequest(context);
+			LmdbPlanDecisionCache.LookupRequest request = lookupRequest(context).withRequestRuntime(requestRuntime);
 			decision = decisionCache.lookupExact(exactKey,
 					validation ? request.withRevalidation(context.revision()) : request);
 			if (decision instanceof LmdbPlanDecisionCache.Revalidate revalidate) {
-				decision = revalidate(revalidate, exactKey, context, validator);
+				decision = revalidate(revalidate, exactKey, context, validator, requestRuntime);
 			}
 		} catch (RuntimeException cacheFailure) {
 			decision = new LmdbPlanDecisionCache.ReplanBeforeUse("lookup-failure-closed");
@@ -265,6 +288,7 @@ final class LmdbPipelinePlanCache {
 		Flight owner = null;
 		CompletableFuture<TupleExpr> shared = null;
 		boolean bypass = false;
+		LmdbPlanDecisionCache.AdmissionDecline bypassReason = LmdbPlanDecisionCache.AdmissionDecline.ADMISSION_BYPASS;
 		synchronized (segment) {
 			Flight existing = segment.flights.get(key);
 			if (existing != null) {
@@ -272,6 +296,7 @@ final class LmdbPipelinePlanCache {
 				shared = existing.result;
 			} else if (segment.flights.size() >= segment.capacity) {
 				bypass = true;
+				bypassReason = LmdbPlanDecisionCache.AdmissionDecline.FLIGHT_TABLE_FULL;
 			} else {
 				// Lock order: segment, then the decision cache's admission lock (which may evict retained families).
 				LmdbPlanDecisionCache.FlightAdmission admission = decisionCache.admitFlight(context.inputIdentity(),
@@ -293,7 +318,7 @@ final class LmdbPipelinePlanCache {
 			}
 		}
 		if (bypass) {
-			return new Result(compute(computer, false).computation().plan(), false);
+			return declined(compute(computer, false).computation().plan(), bypassReason);
 		}
 		if (shared != null) {
 			TupleExpr template;
@@ -320,6 +345,7 @@ final class LmdbPipelinePlanCache {
 
 		Planned planned;
 		long wallClockCutsBefore = LmdbPlanningWallClockCuts.count();
+		long ownFilterMovesBefore = LmdbPlanningReadLog.ownFilterRevisionMoves();
 		try {
 			planned = compute(computer, keepLogs);
 		} catch (RuntimeException | Error failure) {
@@ -328,6 +354,7 @@ final class LmdbPipelinePlanCache {
 		}
 		PlanComputation computation = planned.computation();
 		boolean wallClockCut = LmdbPlanningWallClockCuts.count() != wallClockCutsBefore;
+		long ownFilterMoves = LmdbPlanningReadLog.ownFilterRevisionMoves() - ownFilterMovesBefore;
 		// The revision was captured before planning and is re-read after it. TripleStore publishes a new data
 		// revision only after the committed data became readable, so a plan whose probes read newer data under the
 		// captured revision is caught here (or, at worst, keyed under a revision no later lookup uses again); a plan
@@ -335,6 +362,7 @@ final class LmdbPipelinePlanCache {
 		// planning the same way (LmdbDetachedPlanRefresh.execute). A move in learned state alone is published under
 		// the end capture when the planning's own log replays identical against it (B3).
 		Revision publishedUnder;
+		String[] rescueRefusal = new String[1];
 		boolean retainable;
 		TupleExpr computed;
 		TupleExpr template;
@@ -343,9 +371,19 @@ final class LmdbPipelinePlanCache {
 			publishedUnder = context.revision().equals(current) ? context.revision() : null;
 			computed = computation.plan();
 			retainable = retainable(computed);
-			if (publishedUnder == null && validation && retainable && !wallClockCut
-					&& !exactInputIncumbent(computation.decisionSummary())
-					&& rescued(validator, planned.log(), context.revision(), current)) {
+			// An exact-input incumbent's price must not be restamped after learned evidence moved. A move that is only
+			// this planning's own insert of the samples it read is not evidence: the price was computed from exactly
+			// the state it is stamped with, which its log replaying identical at tolerance 0 confirms.
+			boolean incumbentMayBeRestamped = !exactInputIncumbent(computation.decisionSummary())
+					|| context.revision().onlyOwnFilterInsertsDiffer(current, ownFilterMoves);
+			if (publishedUnder == null) {
+				rescueRefusal[0] = !validation ? "validation-off"
+						: !retainable ? "not-retainable"
+								: wallClockCut ? "wall-clock-cut"
+										: !incumbentMayBeRestamped ? "exact-input-incumbent" : null;
+			}
+			if (publishedUnder == null && validation && retainable && !wallClockCut && incumbentMayBeRestamped
+					&& rescued(validator, planned.log(), context.revision(), current, rescueRefusal)) {
 				publishedUnder = current;
 			}
 			template = publishedUnder != null && retainable ? detachedTemplate(computed) : null;
@@ -358,21 +396,34 @@ final class LmdbPipelinePlanCache {
 		LmdbPlanCacheRevalidation.Basis basis = keepLogs && publishedUnder != null
 				? LmdbPlanCacheRevalidation.basis(publishedUnder, planned.log(), planned.missingReason())
 				: null;
-		publish(segment, owner, template, computation, publishedUnder != null && !retainable, wallClockCut,
-				liveDataRevisionHorizon, publishedUnder, basis);
-		return new Result(computed, false);
+		LmdbPlanDecisionCache.AdmissionDecline outcome = publish(segment, owner, template, computation,
+				publishedUnder != null && !retainable, wallClockCut, liveDataRevisionHorizon, publishedUnder, basis,
+				publishedUnder == null ? LmdbPlanDecisionCache.AdmissionDecline.REVISION_MOVED_DURING_PLANNING
+						: !retainable ? LmdbPlanDecisionCache.AdmissionDecline.PLAN_NEVER_RETAINABLE
+								: LmdbPlanDecisionCache.AdmissionDecline.PLANNING_NOT_REPRODUCIBLE);
+		if (decision instanceof LmdbPlanDecisionCache.ReplanBeforeUse replan) {
+			computed.setStringMetricPlanned("optimizer.planCacheReplanReason", replan.reason());
+		}
+		if (publishedUnder == null) {
+			computed.setStringMetricPlanned("optimizer.planCacheRevisionMoved",
+					context.revision().movedComponents(currentRevision.get()) + " rescue=" + rescueRefusal[0]);
+		}
+		return declined(computed, outcome);
 	}
 
 	/** B3: whether a planning whose revision moved may be published under its end capture. */
 	private boolean rescued(LmdbPlanCacheRevalidation.Validator validator, LmdbPlanningReadLog.Log log,
-			Revision start, Revision end) {
+			Revision start, Revision end, String[] refusal) {
 		assert !holdsCacheLock() : "a read log is replayed with no cache lock held";
 		boolean publishable;
 		try {
-			publishable = LmdbPlanCacheRevalidation.publishableUnder(validator, log, start, end);
+			String why = LmdbPlanCacheRevalidation.publishableRefusal(validator, log, start, end);
+			refusal[0] = why;
+			publishable = why == null;
 		} catch (RuntimeException replayFailure) {
 			// Counted as a failed replay; the planning is refused as before (fails closed) and still serves its
 			// request.
+			refusal[0] = "replay-failed";
 			decisionCache.revalidationCounters().replayed(null);
 			return false;
 		}
@@ -390,7 +441,7 @@ final class LmdbPipelinePlanCache {
 	 */
 	private LmdbPlanDecisionCache.LookupDecision revalidate(LmdbPlanDecisionCache.Revalidate candidate,
 			LmdbPlanDecisionCache.ExactInvocationKey exactKey, Context context,
-			LmdbPlanCacheRevalidation.Validator validator) {
+			LmdbPlanCacheRevalidation.Validator validator, LmdbEstimatorRuntime requestRuntime) {
 		assert !holdsCacheLock() : "a read log is replayed with no cache lock held";
 		LmdbPlanCacheRevalidation.Outcome outcome;
 		try {
@@ -409,7 +460,7 @@ final class LmdbPipelinePlanCache {
 				return served;
 			}
 		}
-		return decisionCache.lookupExact(exactKey, lookupRequest(context));
+		return decisionCache.lookupExact(exactKey, lookupRequest(context).withRequestRuntime(requestRuntime));
 	}
 
 	private static boolean revalidated(LmdbPlanDecisionCache.Use use) {
@@ -572,9 +623,24 @@ final class LmdbPipelinePlanCache {
 		decisionCache.close();
 	}
 
-	private void publish(Segment segment, Flight flight, TupleExpr template, PlanComputation computation,
-			boolean neverRetainable, boolean wallClockCut, LongSupplier liveDataRevisionHorizon,
-			Revision publishedUnder, LmdbPlanCacheRevalidation.Basis basis) {
+	/** Counts a request the pipeline did not hand to the cache at all. */
+	void countAdmission(LmdbPlanDecisionCache.AdmissionDecline decline) {
+		decisionCache.countAdmission(decline);
+	}
+
+	/** Counts the admission outcome and names it on the plan; the plan is the request's own, not the template. */
+	private Result declined(TupleExpr plan, LmdbPlanDecisionCache.AdmissionDecline decline) {
+		decisionCache.countAdmission(decline);
+		if (plan != null) {
+			plan.setStringMetricPlanned("optimizer.planCacheAdmission", decline.name());
+		}
+		return new Result(plan, false);
+	}
+
+	private LmdbPlanDecisionCache.AdmissionDecline publish(Segment segment, Flight flight, TupleExpr template,
+			PlanComputation computation, boolean neverRetainable, boolean wallClockCut,
+			LongSupplier liveDataRevisionHorizon, Revision publishedUnder, LmdbPlanCacheRevalidation.Basis basis,
+			LmdbPlanDecisionCache.AdmissionDecline templateRefusal) {
 		// The template's nodes are charged per object (LmdbCacheValueCopies.account) and the family keeps only the
 		// source's structural key, charged under its input identity: the entry adds only its fixed records.
 		long entryBytes = template == null ? Long.MAX_VALUE : ENTRY_OBJECT_BYTES;
@@ -588,8 +654,9 @@ final class LmdbPipelinePlanCache {
 		try {
 			// The removed flight no longer owns a cache key. Final publication charges that same input graph and
 			// releases the flight's transient reservation in the same admission critical section.
-			boolean retained = publishDecision(flight, template, entryBytes, computation, neverRetainable,
-					wallClockCut, liveDataRevisionHorizon, publishedUnder, basis);
+			LmdbPlanDecisionCache.AdmissionDecline outcome = publishDecision(flight, template, entryBytes, computation,
+					neverRetainable, wallClockCut, liveDataRevisionHorizon, publishedUnder, basis, templateRefusal);
+			boolean retained = outcome == LmdbPlanDecisionCache.AdmissionDecline.NONE;
 			// Waiters may retain a completed future after the separately charged family is retired or evicted.
 			TupleExpr flightTemplate = retained ? template : null;
 			if (flightTemplate != null && FactorCostCacheKey.retainsProviderPayload(flightTemplate)) {
@@ -597,6 +664,7 @@ final class LmdbPipelinePlanCache {
 				FactorCostCacheKey.stripProviderPayload(flightTemplate);
 			}
 			flight.result.complete(flightTemplate);
+			return outcome;
 		} catch (RuntimeException | Error failure) {
 			flight.result.completeExceptionally(failure);
 			throw failure;
@@ -620,9 +688,10 @@ final class LmdbPipelinePlanCache {
 	 * request as unable to publish, so it stops evicting for its flights; a transient refusal (moved revisions, a
 	 * wall-clock cut inside planning) does not.
 	 */
-	private boolean publishDecision(Flight flight, TupleExpr template, long entryBytes, PlanComputation computation,
-			boolean neverRetainable, boolean wallClockCut, LongSupplier liveDataRevisionHorizon,
-			Revision publishedUnder, LmdbPlanCacheRevalidation.Basis basis) {
+	private LmdbPlanDecisionCache.AdmissionDecline publishDecision(Flight flight, TupleExpr template,
+			long entryBytes, PlanComputation computation, boolean neverRetainable, boolean wallClockCut,
+			LongSupplier liveDataRevisionHorizon, Revision publishedUnder, LmdbPlanCacheRevalidation.Basis basis,
+			LmdbPlanDecisionCache.AdmissionDecline templateRefusal) {
 		PackedProviderCacheIdentity transientIdentity = flight.key.context().inputIdentity();
 		long fingerprint = flight.missFingerprint.orElse(0L);
 		boolean fingerprinted = flight.missFingerprint.isPresent();
@@ -631,7 +700,8 @@ final class LmdbPipelinePlanCache {
 		if (refusal != Refusal.NONE) {
 			decisionCache.abandonFlight(transientIdentity, fingerprint, fingerprinted,
 					refusal == Refusal.EVERY_REPLAN);
-			return false;
+			return template == null ? templateRefusal
+					: LmdbPlanDecisionCache.AdmissionDecline.PLANNING_NOT_REPRODUCIBLE;
 		}
 		LmdbPlanDecisionCache.BuildPublication publication;
 		long horizon;
@@ -644,10 +714,10 @@ final class LmdbPipelinePlanCache {
 		}
 		try {
 			// Releases the transient reservation first, under the admission lock, whatever the outcome.
-			return decisionCache.publishFlight(publication, transientIdentity, flight.provenRepeat, fingerprint,
-					fingerprinted, horizon);
+			return decisionCache.publishFlightOutcome(publication, transientIdentity, flight.provenRepeat,
+					fingerprint, fingerprinted, horizon, flight.startedNanos);
 		} catch (RuntimeException cacheFailure) {
-			return false;
+			return LmdbPlanDecisionCache.AdmissionDecline.PUBLICATION_FAILED;
 		}
 	}
 
@@ -714,7 +784,8 @@ final class LmdbPipelinePlanCache {
 		boolean exactInputIncumbent = exactInputIncumbent(summary);
 		LmdbPlanDecisionCache.EvidenceSnapshot evidence = evidence(publishedUnder.planningRevisions());
 		LmdbPlanDecisionCache.SemanticDependencies semanticDependencies = hardDependencies(
-				semanticDependencies(key.context()), computation.assumptions().committedSnapshotDependent(),
+				semanticDependencies(key.context()),
+				computation.assumptions().committedSnapshotDependent() || carriesDataBoundPayload(computation.plan()),
 				guaranteeDependent(summary, computation.assumptions()));
 		String physicalFingerprint = summary == null
 				? "unsupported-" + Long.toUnsignedString(key.fingerprint(), 16)
@@ -759,6 +830,32 @@ final class LmdbPipelinePlanCache {
 	 * keeps use-and-refresh across commits. The lookup side always supplies both dimensions and {@code matchesCurrent}
 	 * only compares the ones the stored version declared.
 	 */
+	/**
+	 * Whether a node of the plan carries a provider's physical-strategy payload: detached executable instructions whose
+	 * priced alternatives and guards were made from the data of the snapshot the plan was planned against (the
+	 * projected-distinct witness program quotes its row alternatives from the join key distribution). A plan with such
+	 * a payload is valid only for that data revision: served after a commit, its guards no longer admit the priced
+	 * alternatives and execution falls back to the unpriced recipe, so it must be planned again, not served stale.
+	 */
+	static boolean carriesDataBoundPayload(TupleExpr plan) {
+		if (plan == null) {
+			return false;
+		}
+		boolean[] found = new boolean[1];
+		plan.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(org.eclipse.rdf4j.query.algebra.QueryModelNode node) {
+				PackedPhysicalStrategy choice = PackedPhysicalStrategy.selected(node);
+				if (choice != null && choice.payload() != null) {
+					found[0] = true;
+					return;
+				}
+				super.meetNode(node);
+			}
+		});
+		return found[0];
+	}
+
 	static LmdbPlanDecisionCache.SemanticDependencies hardDependencies(
 			LmdbPlanDecisionCache.SemanticDependencies dependencies, boolean committedSnapshotDependent,
 			boolean guaranteeDependent) {
@@ -923,7 +1020,9 @@ final class LmdbPipelinePlanCache {
 						new LmdbPlanDecisionCache.EvidenceDependency(LmdbPlanDecisionCache.EvidenceKind.GLOBAL_DATA,
 								"global", revisions.dataRevision()),
 						new LmdbPlanDecisionCache.EvidenceDependency(LmdbPlanDecisionCache.EvidenceKind.FRONTIER,
-								"global", revisions.frontierRevision()),
+								revisions.frontierAvailable() ? LmdbPlanDecisionCache.FRONTIER_AVAILABLE
+										: LmdbPlanDecisionCache.FRONTIER_UNAVAILABLE,
+								revisions.frontierRevision()),
 						new LmdbPlanDecisionCache.EvidenceDependency(LmdbPlanDecisionCache.EvidenceKind.LEO,
 								"global", revisions.leoRevision())));
 	}
@@ -1028,6 +1127,66 @@ final class LmdbPipelinePlanCache {
 
 		Revision(LmdbEstimatorRuntime.PlanningRevisions planningRevisions, boolean adaptiveEvidenceAllowed) {
 			this(planningRevisions, 0L, adaptiveEvidenceAllowed);
+		}
+
+		/**
+		 * Whether this capture and {@code other} differ only in the filter statistics' planning revision, by exactly
+		 * {@code ownInserts}: every move was an insert of a sample the planning itself had read. False for any other
+		 * component, a foreign move (the revision moved by more than the planning's own inserts) or no insert at all.
+		 */
+		boolean onlyOwnFilterInsertsDiffer(Revision other, long ownInserts) {
+			if (other == null || ownInserts <= 0L || planningRevisions == null || other.planningRevisions == null
+					|| planningRevisions.learned() == null || other.planningRevisions.learned() == null) {
+				return false;
+			}
+			LmdbEstimatorRuntime.PlanningRevisions mine = planningRevisions;
+			LmdbEstimatorRuntime.PlanningRevisions theirs = other.planningRevisions;
+			return mine.dataRevision() == theirs.dataRevision() && mine.frontierRevision() == theirs.frontierRevision()
+					&& mine.learned().providerGeneration() == theirs.learned().providerGeneration()
+					&& mine.learned().feedback() == theirs.learned().feedback()
+					&& mine.learned().learnedFilters() == theirs.learned().learnedFilters()
+					&& predicateRangeVersion == other.predicateRangeVersion
+					&& adaptiveEvidenceAllowed == other.adaptiveEvidenceAllowed
+					&& theirs.learned().filters() - mine.learned().filters() == ownInserts;
+		}
+
+		/** Names the components in which this capture differs from {@code other}, for the admission diagnostics. */
+		String movedComponents(Revision other) {
+			if (other == null) {
+				return "unknown";
+			}
+			LmdbEstimatorRuntime.PlanningRevisions mine = planningRevisions;
+			LmdbEstimatorRuntime.PlanningRevisions theirs = other.planningRevisions;
+			java.util.StringJoiner moved = new java.util.StringJoiner("+");
+			if (mine.dataRevision() != theirs.dataRevision()) {
+				moved.add("data");
+			}
+			if (mine.frontierRevision() != theirs.frontierRevision()) {
+				moved.add("frontier");
+			}
+			if (mine.learned() != null && theirs.learned() != null) {
+				if (mine.learned().feedback() != theirs.learned().feedback()) {
+					moved.add("leo-feedback");
+				}
+				if (mine.learned().filters() != theirs.learned().filters()) {
+					moved.add("leo-filters");
+				}
+				if (mine.learned().learnedFilters() != theirs.learned().learnedFilters()) {
+					moved.add("leo-learned-filters");
+				}
+				if (mine.learned().providerGeneration() != theirs.learned().providerGeneration()) {
+					moved.add("provider-generation");
+				}
+			} else if (mine.leoRevision() != theirs.leoRevision()) {
+				moved.add("leo");
+			}
+			if (predicateRangeVersion != other.predicateRangeVersion) {
+				moved.add("predicate-range");
+			}
+			if (adaptiveEvidenceAllowed != other.adaptiveEvidenceAllowed) {
+				moved.add("adaptive-switch");
+			}
+			return moved.length() == 0 ? "none" : moved.toString();
 		}
 
 		/**
@@ -1555,6 +1714,8 @@ final class LmdbPipelinePlanCache {
 		/** Doorkeeper fingerprint of the owning request, read only by the owning thread. */
 		private final OptionalLong missFingerprint;
 		private final CompletableFuture<TupleExpr> result = new CompletableFuture<>();
+		/** {@link System#nanoTime()} when the flight, and so the planning of its request, began. */
+		private final long startedNanos = System.nanoTime();
 
 		private Flight(CacheKey key, boolean provenRepeat, OptionalLong missFingerprint) {
 			this.key = key;

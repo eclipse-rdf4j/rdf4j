@@ -263,16 +263,25 @@ class LmdbNativeNeutralRangeOrderTest {
 			members.add(original.children[0]);
 			LmdbNativeWork.Chain quote = LmdbNativeWork.chain(members.toArray(SlotPlan[]::new), members.size(), row,
 					0L);
-			// A bounded control over genuine repeated pattern occurrences, not fabricated IDs or a policy cap.
-			for (int count = 0; quote.estimatedPriceable() && count < 2 * Double.MAX_EXPONENT; count++) {
+			// A repeated occurrence of a pattern whose variables its predecessors already bind is a bound existence
+			// probe,
+			// not a new fanout: the expected rows decay (24, 576, 144, 36, ...) and the expected price stays finite
+			// however often it repeats (LmdbNativeWork.expectedPatternEstimate), so the chain can never overflow the
+			// expected-price channel. What the second occurrence does lose is the hard quote.
+			assertTrue(quote.known(), "SETUP: the single real pattern is priced");
+			members.add(original.children[1]);
+			quote = LmdbNativeWork.chain(members.toArray(SlotPlan[]::new), members.size(), row, 0L);
+			assertTrue(!quote.known(), "SETUP: the real two-pattern chain has no hard quote");
+			for (int count = 0; count < 64; count++) {
 				members.add(original.children[1]);
 				quote = LmdbNativeWork.chain(members.toArray(SlotPlan[]::new), members.size(), row, 0L);
+				assertTrue(quote.estimatedPriceable(), "repeated bound probes keep a finite expected price");
+				assertTrue(quote.rows() <= 576D, "and never grow the expected rows");
 			}
-			assertTrue(!quote.estimatedPriceable(),
-					"SETUP: repeated actual-source fanout must overflow the point channel");
 			MultiJoinPlan unpriced = new MultiJoinPlan(members.toArray(SlotPlan[]::new), new MaskedFilter[0]);
 			assertSame(unpriced, LmdbNativeNeutralRangeOrder.prepare(unpriced, row, 0L));
-			assertTrue(!unpriced.estimateWork(row, 0L).known(), "an unknown expected price cannot invent a hard quote");
+			assertTrue(!unpriced.estimateWork(row, 0L).known(),
+					"an unknown hard price cannot be invented from the expected price");
 		}
 	}
 

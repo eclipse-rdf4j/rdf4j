@@ -145,7 +145,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 	/** The entry row every candidate binds against; it is restored between attempts. */
 	LmdbNativeDispatchLoop<C, T> sharedRow(RowState row) {
 		this.sharedRow = row;
-		if (filterParent == null) {
+		if (filterParent == null && row != null) {
 			filterParent = NativeFilterLease.parentOf(row);
 		}
 		return this;
@@ -652,7 +652,8 @@ final class LmdbNativeDispatchLoop<C, T> {
 						if (listener != null) {
 							listener.selected(explainTarget, label, route, record);
 						}
-						// The fallback opener reports no quote for the execution it bound: no calibrated candidate to credit.
+						// The fallback opener reports no quote for the execution it bound: no calibrated candidate to
+						// credit.
 						LmdbNativeCostObservation observation = compilerFallback ? null
 								: observation(chosen, ranking.quotedExpectedNanos()[winner], openStarted);
 						discardUnselectedAttempts(unselectedAttempts);

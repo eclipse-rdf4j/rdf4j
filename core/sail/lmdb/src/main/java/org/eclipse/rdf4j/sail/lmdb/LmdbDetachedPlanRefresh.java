@@ -234,16 +234,29 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 
 	@Override
 	public LmdbPlanDecisionCache.PreparationStatus preparationStatus(LmdbPlanDecisionCache.EvidenceSnapshot evidence) {
+		return preparationStatus(evidence, runtime);
+	}
+
+	/**
+	 * @param requestRuntime the runtime whose planning read scope the calling thread holds. A lookup runs on the
+	 *                       request's thread, inside the request's own scope, while this work keeps the runtime of the
+	 *                       planning that built it: its thread-local scope is empty here, so reading the revisions
+	 *                       through it would see no adjacency generation and never equal the request's evidence.
+	 */
+	@Override
+	public LmdbPlanDecisionCache.PreparationStatus preparationStatus(LmdbPlanDecisionCache.EvidenceSnapshot evidence,
+			LmdbEstimatorRuntime requestRuntime) {
+		LmdbEstimatorRuntime observer = requestRuntime == null ? runtime : requestRuntime;
 		if (retainedIdentity.preparedReads().readCount() == 0) {
 			return LmdbPlanDecisionCache.PreparationStatus.CURRENT;
 		}
-		LmdbEstimatorRuntime.PlanningRevisions revisions = runtime.capturePlanningRevisions();
+		LmdbEstimatorRuntime.PlanningRevisions revisions = observer.capturePlanningRevisions();
 		if (!LmdbPipelinePlanCache.evidence(revisions).equals(evidence)) {
 			return LmdbPlanDecisionCache.PreparationStatus.INDETERMINATE;
 		}
 		// This precondition is intrinsic to the partial program even when optional full-plan revalidation is off.
-		var replay = retainedIdentity.preparedReads().replay(runtime, 0d);
-		if (!runtime.capturePlanningRevisions().equals(revisions)
+		var replay = retainedIdentity.preparedReads().replay(observer, 0d);
+		if (!observer.capturePlanningRevisions().equals(revisions)
 				|| replay.verdict() == LmdbPlanningReadLog.Verdict.CHANGED_DURING_REPLAY) {
 			return LmdbPlanDecisionCache.PreparationStatus.INDETERMINATE;
 		}
@@ -410,7 +423,8 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 				&& (planningRangeIdentity == null || !planningRangeIdentity.equals(currentRangeIdentity))) {
 			throw new IllegalStateException("detached refresh predicate-range evidence changed during packed planning");
 		}
-		boolean committedSnapshotDependent = assumptions.committedSnapshotDependent();
+		boolean committedSnapshotDependent = assumptions.committedSnapshotDependent()
+				|| LmdbPipelinePlanCache.carriesDataBoundPayload(executable);
 		LmdbDetachedPlanRefresh nextRefresh = ranked ? new LmdbDetachedPlanRefresh(runtime, detachedPlanningSnapshots,
 				packedWork.forIncumbent(summary), datasetIdentity, bindingIdentity, trackResultSize,
 				preserveObservationOrder, runtimeTelemetry, queryEvaluationMode, mode, predicateRangeVersion,
@@ -610,11 +624,12 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 		return right > Long.MAX_VALUE - left ? Long.MAX_VALUE : left + right;
 	}
 
+	/**
+	 * The object itself and its small non-identity fields. The prepared source tree, the structural locator, the goal
+	 * and the build range predicates are charged exactly, once each, by {@link #accountCacheIdentity}; charging an
+	 * estimate of them here as well counted them twice.
+	 */
 	private static long retainedBytes(PackedPlanRefreshWork packedWork, List<IRI> predicates) {
-		long retained = saturatedAdd(OBJECT_BYTES, packedWork.retainedBytes());
-		for (IRI predicate : predicates) {
-			retained = saturatedAdd(retained, 48L + 2L * predicate.stringValue().length());
-		}
-		return retained;
+		return OBJECT_BYTES;
 	}
 }

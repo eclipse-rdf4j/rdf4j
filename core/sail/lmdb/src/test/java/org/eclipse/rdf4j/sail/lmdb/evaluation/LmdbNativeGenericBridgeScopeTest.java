@@ -317,21 +317,26 @@ public class LmdbNativeGenericBridgeScopeTest {
 				new EvaluationStatistics(), false);
 		QueryEvaluationStep generic = strategy.genericOnlyView().precompile(expression.clone());
 		QueryEvaluationStep nativeStep = strategy.precompile(expression.clone());
+		// The Lmdb dataset resolves stored blank-node IDs itself since 5e167b376c, so an unknown value factory no
+		// longer
+		// makes the fixed references unsupported: both routes complete, and every evaluation allocates a fresh blank
+		// node that avoids the fixed, nested and API-supplied labels.
 		for (int invocation = 0; invocation < 2; invocation++) {
-			assertThatThrownBy(() -> {
-				try (var rows = generic.evaluate(input)) {
-					while (rows.hasNext()) {
-						rows.next();
+			for (QueryEvaluationStep step : List.of(generic, nativeStep)) {
+				List<BindingSet> rows = new ArrayList<>();
+				try (var result = step.evaluate(input)) {
+					while (result.hasNext()) {
+						rows.add(result.next());
 					}
 				}
-			}).hasMessage("Unsupported blank-node identity: backend cannot check stored IDs");
-			assertThatThrownBy(() -> {
-				try (var rows = nativeStep.evaluate(input)) {
-					while (rows.hasNext()) {
-						rows.next();
-					}
-				}
-			}).hasMessage("Unsupported blank-node identity: backend cannot check stored IDs");
+				assertThat(rows).hasSize(1);
+				BindingSet row = rows.getFirst();
+				assertThat(row.getValue("fresh")).isInstanceOf(BNode.class);
+				assertThat(((BNode) row.getValue("fresh")).getID()).isNotIn("reserved-bridge-node",
+						"api-bridge-node");
+				assertThat(row.getValue("fixed")).isEqualTo(nested);
+				assertThat(row.getValue("apiCopy")).isEqualTo(input.getValue("api"));
+			}
 		}
 	}
 

@@ -65,6 +65,9 @@ final class LmdbReplayOpenCloseProbe {
 		phase.accept("initializing LMDB store");
 		store.init();
 		observer.accept(store.getBackingStore());
+		// The post-ready worker is an admitted writer of its own while it publishes predicate domains; the map growth
+		// below must be the only writer, otherwise capacity recovery correctly refuses to replace the worker.
+		LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 		phase.accept("LMDB store initialized");
 		try (var seed = store.getConnection()) {
 			phase.accept("seeding namespace");

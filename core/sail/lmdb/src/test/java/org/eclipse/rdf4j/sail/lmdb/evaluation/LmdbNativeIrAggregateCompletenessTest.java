@@ -216,8 +216,6 @@ class LmdbNativeIrAggregateCompletenessTest {
 				new String[] { "group-concat-empty", "SELECT (GROUP_CONCAT(?v) AS ?concat) WHERE { ?s :missing ?v }" },
 				new String[] { "count-distinct-star",
 						"SELECT ?s (COUNT(DISTINCT *) AS ?n) WHERE { ?s :number ?v VALUES ?x { 1 1 2 } } GROUP BY ?s" },
-				new String[] { "count-distinct-star-undef",
-						"SELECT (COUNT(DISTINCT *) AS ?n) WHERE { VALUES (?x ?y) { (1 UNDEF) (1 UNDEF) (UNDEF 1) (1 1) (UNDEF UNDEF) } }" },
 				new String[] { "sum-distinct",
 						"SELECT ?s (SUM(DISTINCT ?v) AS ?n) WHERE { ?s :number ?v VALUES ?x { 1 2 } } GROUP BY ?s" },
 				new String[] { "avg-distinct",
@@ -363,6 +361,33 @@ class LmdbNativeIrAggregateCompletenessTest {
 				? LmdbNativeKernelExecution.AGG_INTERPRETED_BINDS.get()
 				: LmdbNativeKernelExecution.AGG_COMPILED_BINDS.get();
 		assertThat(after).as("%s must bind %s", name, strategy).isGreaterThan(before);
+	}
+
+	/**
+	 * A full-row {@code COUNT(DISTINCT *)} over a VALUES column that holds UNDEF keeps the ordinary component on
+	 * purpose ({@code NativePrimitiveInputSemantics.prepare}: a nullable VALUES column has no proof that absent and
+	 * mapped-null full-row domains coincide; NativeFullRowUnitDistinctDifferentialTest pins the same rule). The rows
+	 * are the contract here, and no aggregate kernel may bind.
+	 */
+	@ParameterizedTest(name = "count-distinct-star-undef [{0}, indexes={1}]")
+	@CsvSource({ "irAggregateInterpreted,false", "irAggregateInterpreted,true", "irAggregate,false",
+			"irAggregate,true" })
+	void countDistinctStarOverUndefValuesStaysWithTheOrdinaryComponent(String strategy, boolean indexed) {
+		if (indexed) {
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+		}
+		String query = "SELECT (COUNT(DISTINCT *) AS ?n) WHERE { VALUES (?x ?y) "
+				+ "{ (1 UNDEF) (1 UNDEF) (UNDEF 1) (1 1) (UNDEF UNDEF) } }";
+		List<String> expected = rows(query, false, null);
+		assertThat(expected).containsExactly("n=\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+		long interpretedBefore = LmdbNativeKernelExecution.AGG_INTERPRETED_BINDS.get();
+		long compiledBefore = LmdbNativeKernelExecution.AGG_COMPILED_BINDS.get();
+		assertThat(rows(query, true, null)).as("automatic parity").isEqualTo(expected);
+		assertThat(rows(query, true, strategy)).as("forced parity").isEqualTo(expected);
+		assertThat(LmdbNativeKernelExecution.AGG_INTERPRETED_BINDS.get()).as("no interpreted aggregate bind")
+				.isEqualTo(interpretedBefore);
+		assertThat(LmdbNativeKernelExecution.AGG_COMPILED_BINDS.get()).as("no compiled aggregate bind")
+				.isEqualTo(compiledBefore);
 	}
 
 	static Stream<Arguments> bnodeScopes() {

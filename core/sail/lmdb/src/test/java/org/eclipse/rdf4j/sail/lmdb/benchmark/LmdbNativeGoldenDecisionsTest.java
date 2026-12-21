@@ -27,6 +27,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -36,7 +37,9 @@ import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbFrontierTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.benchmark.FoafCliqueQueryCatalog.QueryScenario;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -131,10 +134,17 @@ class LmdbNativeGoldenDecisionsTest {
 			// parallel strategies are priced per worker, so the decision must not depend on the machine's core count
 			// (a 4-core CI runner prices irKernelParallel above wcoj on cycle5 where a 16-core laptop does not)
 			"rdf4j.lmdb.parallel.threads", "4",
-			"rdf4j.lmdb.parallel.maxTasks", "4");
+			"rdf4j.lmdb.parallel.maxTasks", "4",
+			// the plan the engine decides on must not depend on the clock either: the default search is stopped by
+			// counted work, never by elapsed time (cycle4ValuesFilteredOrdered was planned with a REDUCED root alone
+			// and
+			// a DISTINCT root late in a long run), and not by a search mode an earlier class left set
+			"rdf4j.optimizer.lmdb.cascades.mode", "auto",
+			"rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", "1000",
+			"rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", "60000");
 
 	@Test
-	void decisionsMatchGoldenFixture() throws IOException {
+	void decisionsMatchGoldenFixture() throws IOException, InterruptedException {
 		Map<String, String> previous = new LinkedHashMap<>();
 		STATIC_DECISION_PROPERTIES.forEach((key, value) -> {
 			previous.put(key, System.getProperty(key));
@@ -226,7 +236,8 @@ class LmdbNativeGoldenDecisionsTest {
 		}
 	}
 
-	private List<String> captureConfiguration(String indexes, boolean adjacency) throws IOException {
+	private List<String> captureConfiguration(String indexes, boolean adjacency)
+			throws IOException, InterruptedException {
 		Path dataDir = Files.createTempDirectory("rdf4j-lmdb-golden-decisions");
 		LmdbStoreConfig config = new LmdbStoreConfig(indexes)
 				.setForceSync(false)
@@ -250,6 +261,12 @@ class LmdbNativeGoldenDecisionsTest {
 						.as("adjacency index built for %s", indexes)
 						.isTrue();
 			}
+			// The statistics generation is built in the background after the load; a query planned right after it
+			// was planned against either state.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 60, TimeUnit.SECONDS);
+			assertThat(LmdbFrontierTestAccess.settle(store, 60, TimeUnit.SECONDS))
+					.as("statistics settled for %s", indexes)
+					.isTrue();
 			String prefix = indexes + "\t" + (adjacency ? "adjacency" : "lmdbOnly");
 			for (QueryScenario scenario : FoafCliqueQueryCatalog.allScenarios()) {
 				lines.addAll(capture(repository, scenario.benchmarkMethodName() + "\t" + prefix, scenario.query()));
@@ -264,6 +281,13 @@ class LmdbNativeGoldenDecisionsTest {
 		return lines;
 	}
 
+	private static void awaitPlanRefreshes(SailRepository repository) {
+		assertThat(
+				LmdbFrontierTestAccess.awaitPlanRefreshesIdle((LmdbStore) repository.getSail(), 60, TimeUnit.SECONDS))
+						.as("plan refreshes finished")
+						.isTrue();
+	}
+
 	private static List<String> capture(SailRepository repository, String rowPrefix, String query) {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			// warm once so one-time compilation and cache fills do not change the recorded dispatch
@@ -272,10 +296,13 @@ class LmdbNativeGoldenDecisionsTest {
 					result.next();
 				}
 			}
+			// an execution can start a background refresh of the plan it used; the next planning must not race it
+			awaitPlanRefreshes(repository);
 			// structured decisions are recorded in explain-preview mode, which the Optimized level enables
 			GenericPlanNode optimized = connection.prepareTupleQuery(query)
 					.explain(Explanation.Level.Optimized)
 					.toGenericPlanNode();
+			awaitPlanRefreshes(repository);
 			// the strategy that actually ran is recorded as the execution path of the executed plan
 			GenericPlanNode executed = connection.prepareTupleQuery(query)
 					.explain(Explanation.Level.Executed)

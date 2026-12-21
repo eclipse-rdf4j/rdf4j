@@ -70,6 +70,9 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  * End-to-end tests for DISTINCT/REDUCED planning on LMDB index order: results must always equal a MemoryStore, and the
  * default (non-native) path must plan the leading pattern on an index order without moving any join argument.
  */
+// Plan choice is asserted, so the default search ends on counted work instead of its 2 ms wall clock: on a loaded
+// machine the clock stops it after about ten candidates, before it has considered the EXISTS witness alternative.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbDistinctStableOrderPlanningTest {
 
 	private static final String FORCE_ROOT_GENERIC = "rdf4j.lmdb.nativeQueryEngine.forceRootGeneric";

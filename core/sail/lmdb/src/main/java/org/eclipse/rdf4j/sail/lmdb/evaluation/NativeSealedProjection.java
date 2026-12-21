@@ -77,6 +77,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ProjectionIterator;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
@@ -128,8 +129,8 @@ final class NativeSealedProjection {
 		/** An expression whose observed binding names are not exactly the names the proof walked. */
 		EXPRESSION_NAMES,
 		/**
-		 * A computed BIND in an OPTIONAL or UNION arm that binds no variable of its own: no bound variable tells a row
-		 * of that arm from the other rows.
+		 * A computed BIND, or a VALUES column (a local name on every row of its arm), in an OPTIONAL or UNION arm that
+		 * binds no variable of its own: no bound variable tells a row of that arm from the other rows.
 		 */
 		NO_BRANCH_WITNESS,
 		/**
@@ -251,6 +252,43 @@ final class NativeSealedProjection {
 		return wrappers.size() > 1 && wrappers.get(wrappers.size() - 2).getClass() == Slice.class ? 2 : 1;
 	}
 
+	/**
+	 * Whether an ORDER BY below a projection sorts by plain variables the projection passes through unchanged: every
+	 * element projects a name to itself, no target occurs twice and every key is one of them.
+	 */
+	private static boolean identityOrder(Order order, String[] names, String[] targets, Set<String> observed) {
+		if (observed.size() != names.length)
+			return false;
+		for (int i = 0; i < names.length; i++)
+			if (!names[i].equals(targets[i]))
+				return false;
+		for (var key : order.getElements())
+			if (key.getExpr().getClass() != Var.class || ((Var) key.getExpr()).hasValue()
+					|| !observed.contains(((Var) key.getExpr()).getName()))
+				return false;
+		return true;
+	}
+
+	/**
+	 * Whether this sub-select projection is the identity over the names (and targets) of the enclosing projection: the
+	 * same plain names in the same order, no alias, no graph context, and no aggregate below it.
+	 */
+	private static boolean identityUnit(Projection unit, String[] names, String[] targets) {
+		if (unit.getClass() != Projection.class || unit.getProjectionContext() != null
+				|| unit.getInheritedGraphParameter() != null || aggregateOf(unit.getArg()) != null)
+			return false;
+		List<ProjectionElem> elements = unit.getProjectionElemList().getElements();
+		if (elements.size() != names.length)
+			return false;
+		for (int i = 0; i < names.length; i++) {
+			ProjectionElem element = elements.get(i);
+			if (!element.getName().equals(names[i]) || !names[i].equals(targets[i])
+					|| !element.getProjectionAlias().orElse(names[i]).equals(names[i]))
+				return false;
+		}
+		return true;
+	}
+
 	/** The source name of the one projection element with this target, or null. */
 	private static String keySource(Projection projection, String target) {
 		String source = null;
@@ -319,14 +357,33 @@ final class NativeSealedProjection {
 		// in every evaluation; the semantic route does that (EvaluationScopedSubtree), a sealed plan is compiled once.
 		// A SERVICE is an island of the plan and is prepared again in every evaluation by the island itself
 		// (NativeExecutionContext.genericStep), so only the rest of the body must be share-safe.
-		if (!GenericSubplanDescriptor.create(withoutServices(projection.getArg()), strategy)
-				.shareableAcrossEvaluations()) {
+		// An ORDER BY directly below the projection sorts the full body rows before the projection drops or renames
+		// anything. It is run by the row step (as an absorbed ORDER BY is) only where sorting before the projection
+		// and after it give one sequence: the projection is the identity over plain names, every sort key is one of
+		// them, and (checked once the body is proved) the body binds no other name, so the rows that tie on every key
+		// are ordered by the same visible bindings in both places.
+		Order innerOrder = absorbed.isEmpty() && projection.getArg().getClass() == Order.class
+				? (Order) projection.getArg()
+				: null;
+		if (innerOrder != null && !identityOrder(innerOrder, names, targets, observed))
+			return why.no(Refusal.NODE_CLASS, innerOrder);
+		TupleExpr bodyArg = innerOrder == null ? projection.getArg() : innerOrder.getArg();
+		// A bare sub-select that projects exactly what this projection takes from it, in the same order, adds
+		// nothing to its argument's rows: the row compiler returns no row step for a body that is one island, so the
+		// argument is proved and compiled in its place (as a unit body: its root may carry the unit's scope flag).
+		boolean identityUnit = innerOrder == null && bodyArg.getClass() == Projection.class
+				&& identityUnit((Projection) bodyArg, names, targets);
+		if (identityUnit)
+			bodyArg = ((Projection) bodyArg).getArg();
+		if (!GenericSubplanDescriptor.create(withoutServices(bodyArg), strategy).shareableAcrossEvaluations()) {
 			return why.no(Refusal.EVALUATION_SCOPED);
 		}
-		BodyProof proof = plainBody(projection.getArg(), observed, storeIds, Set.of(), false, why);
+		BodyProof proof = plainBody(bodyArg, observed, storeIds, Set.of(), identityUnit, why);
 		if (proof == null) {
 			return null;
 		}
+		if (innerOrder != null && (proof.hasAssignments() || !observed.containsAll(proof.possibleNames())))
+			return why.no(Refusal.NODE_CLASS, innerOrder);
 		if (proof.hasAssignments() && (proof.shared || !plainObservers(expression, projection))) {
 			return why.no(Refusal.ASSIGNMENT_OBSERVER);
 		}
@@ -363,20 +420,20 @@ final class NativeSealedProjection {
 		ProjectionElemList demand = new ProjectionElemList();
 		for (String name : demanded)
 			demand.addElement(new ProjectionElem(name));
-		Projection copy = new Projection(projection.getArg().clone(), demand);
+		Projection copy = new Projection(bodyArg.clone(), demand);
 		// The copy is detached from its ancestors: keep the condition scope every FILTER resolved against them, and
 		// bind every node of the copy to its original, so that the executed path, the decisions and the runtime
 		// metrics of an inner operator are reported on the node the explanation shows.
-		NativeGraphFusion.linkLogicalOrigins(projection.getArg(), copy.getArg());
-		NativeValuePositionAnalysis positions = strategy.copyValuePositions(projection.getArg(), copy.getArg());
+		NativeGraphFusion.linkLogicalOrigins(bodyArg, copy.getArg());
+		NativeValuePositionAnalysis positions = strategy.copyValuePositions(bodyArg, copy.getArg());
 		// Modifiers the row step runs itself: the ORDER BY directly above the projection, keyed by projected
 		// variables, and a slice directly above it. The demand copy has no alias, so a key is its source name.
 		String[] keyNames = {};
 		boolean[] keyAscending = {};
 		long expectedOffset = 0L, expectedLimit = -1L;
 		TupleExpr root = copy;
-		if (!absorbed.isEmpty()) {
-			Order order = (Order) absorbed.get(absorbed.size() - 1);
+		if (!absorbed.isEmpty() || innerOrder != null) {
+			Order order = innerOrder != null ? innerOrder : (Order) absorbed.get(absorbed.size() - 1);
 			keyNames = new String[order.getElements().size()];
 			keyAscending = new boolean[keyNames.length];
 			List<org.eclipse.rdf4j.query.algebra.OrderElem> keys = new java.util.ArrayList<>();
@@ -400,9 +457,16 @@ final class NativeSealedProjection {
 			planner.rootEvaluationScoped = true;
 			return planner.compileRowRoot(rowRoot, inputs);
 		});
-		if (!(compiled instanceof NativeRowsStep rows)) {
+		if (!(compiled instanceof NativeRowsStep planned)) {
 			return why.no(Refusal.PLAN_NOT_ROWS, compiled);
 		}
+		// A carrier plan node holds a lexical graph and a moved graph; the moved graph is selected only for a
+		// consumer Request, and completeRows refuses a step that has one. This step therefore can only ever run the
+		// retained lexical graph: it is rebuilt on exactly that graph, so no carrier and no second alternative is left
+		// for the proof below to miss, and every node it walks is a node that runs.
+		SlotPlan lexicalArg = planned.consumerRequest == null ? LmdbNativeInteriorPlans.lexical(planned.arg)
+				: planned.arg;
+		NativeRowsStep rows = lexicalArg == planned.arg ? planned : planned.withArg(lexicalArg);
 		if (rows.orderSlots.length != keyNames.length || rows.offset != expectedOffset
 				|| rows.limit != expectedLimit) {
 			return why.no(Refusal.PLAN_ROWS_SHAPE);
@@ -425,18 +489,43 @@ final class NativeSealedProjection {
 		if (!(rows.source instanceof SyntheticValueSource carrier) || carrier.delegate != source)
 			return why.no(Refusal.PLAN_OUTPUT);
 		TupleExpr observer = expression instanceof QueryRoot queryRoot ? queryRoot.getArg() : expression;
-		boolean witnessEligible = storeIds && observer instanceof Distinct distinct && distinct.getArg() == projection
+		boolean witnessEligible = storeIds && innerOrder == null && observer instanceof Distinct distinct
+				&& distinct.getArg() == projection
 				&& rows.arg instanceof MultiJoinPlan join && join.filters.length == 0
 				&& Arrays.stream(join.children).allMatch(PatternPlan.class::isInstance);
 		RowProjection output = new RowProjection(names, targets, demanded, rows.sourceSlots, rows.layout, source,
 				carrier.catalog, semantic, rows.arg, inputs, proof.localRules(), witnessEligible);
+		if (!witnessEligible && innerOrder == null && absorbed.isEmpty()
+				&& observer instanceof Distinct distinctObserver
+				&& distinctObserver.getArg() == projection && output.factsFollowVisibleRow()
+				&& rows.orderSlots.length == 0 && rows.offset == 0L && rows.limit < 0L
+				&& SlotPlan.encounterOrderReplaySafe(rows.arg)
+				&& QueryEvaluationUtility.isRepeatableWithinPreparation(copy)
+				&& QueryEvaluationUtility.canDiscardWithoutEvaluation(copy)) {
+			// The projection's DISTINCT consumer deduplicates on the visible names, all of them demanded source slots
+			// that the rewrite retains: private mandatory components become existence witnesses (see the obligation
+			// in LmdbNativeDistinctOptionalWitnesses). The rows, their first occurrences and their facts are unchanged.
+			long retained = NativeSlotOrder.mask(rows.sourceSlots);
+			for (String name : rows.optionalOnlyNames) {
+				Integer optional = rows.layout.slot(name);
+				if (optional != null) {
+					retained |= 1L << optional;
+				}
+			}
+			SlotPlan witnessed = LmdbNativeDistinctOptionalWitnesses.rewrite(rows.arg, retained);
+			if (witnessed != rows.arg) {
+				rows = rows.withArg(witnessed);
+				output = new RowProjection(names, targets, demanded, rows.sourceSlots, rows.layout, source,
+						carrier.catalog, semantic, rows.arg, inputs, proof.localRules(), false);
+			}
+		}
 		if (keyNames.length != 0 && !output.factsFollowVisibleRow()) {
 			// The row step orders tied rows by their visible bindings, as the ordinary sort does. Rows with the same
 			// visible bindings but different facts would still come in the row step's own sequence.
 			return why.no(Refusal.PLAN_ROWS_SHAPE);
 		}
 		NativeRowsStep sealed = rows.withSealedProjection(output);
-		TupleExpr owner = projection.getArg();
+		TupleExpr owner = bodyArg;
 		LmdbNativeExplain.bindLogicalOrigin(copy, owner);
 		// The row step reports its execution path against its own root; with absorbed modifiers that is the copy's
 		// ORDER or slice, which stands for the same owner.
@@ -559,7 +648,8 @@ final class NativeSealedProjection {
 		BodyProof steps = plainBody(expression, observed, true, Set.of(), true, why);
 		if (steps == null)
 			return null;
-		if (steps.hasAssignments() || steps.filters() != 0 || steps.subSelects() != 0 || steps.services() != 0)
+		if (steps.hasAssignments() || steps.filters() != 0 && !onlyNegatedSetFilters(expression)
+				|| steps.subSelects() != 0 || steps.services() != 0)
 			return why.no(Refusal.PATH_SHAPE);
 		long possible = 0L;
 		for (Var endpoint : new Var[] { subject, object }) {
@@ -581,6 +671,42 @@ final class NativeSealedProjection {
 			possible |= 1L << slot;
 		}
 		return new Domain(possible, possible, 0L);
+	}
+
+	/** Whether the node is an arm of a UNION, possibly below filters the optimizer pushed into the arm. */
+	private static boolean unionArmParent(TupleExpr node) {
+		QueryModelNode parent = node.getParentNode();
+		while (parent != null && parent.getClass() == Filter.class)
+			parent = parent.getParentNode();
+		return parent != null && parent.getClass() == Union.class;
+	}
+
+	/**
+	 * Whether every FILTER of a path expression is a negated property set: a conjunction of {@code !=} comparisons of
+	 * the step's own anonymous predicate variable with an IRI constant. Such a filter reads no name of the row.
+	 */
+	private static boolean onlyNegatedSetFilters(TupleExpr expression) {
+		boolean[] ok = { true };
+		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Filter filter) {
+				ok[0] &= negatedSetCondition(filter.getCondition());
+				super.meet(filter);
+			}
+		});
+		return ok[0];
+	}
+
+	private static boolean negatedSetCondition(ValueExpr condition) {
+		if (condition.getClass() == And.class)
+			return negatedSetCondition(((And) condition).getLeftArg())
+					&& negatedSetCondition(((And) condition).getRightArg());
+		if (condition.getClass() != Compare.class || ((Compare) condition).getOperator() != Compare.CompareOp.NE)
+			return false;
+		ValueExpr left = ((Compare) condition).getLeftArg(), right = ((Compare) condition).getRightArg();
+		return left.getClass() == Var.class && !((Var) left).isConstant() && !((Var) left).hasValue()
+				&& ((Var) left).isAnonymous() && right.getClass() == ValueConstant.class
+				&& ((ValueConstant) right).getValue() instanceof IRI;
 	}
 
 	/**
@@ -928,7 +1054,10 @@ final class NativeSealedProjection {
 				// the enclosing body could read, and keeps the semantic route.
 				if (unit.getProjectionContext() != null || unit.getInheritedGraphParameter() != null)
 					return why.no(Refusal.SCOPE_CHANGE, node);
+				List<Filter> unitFilters = new java.util.ArrayList<>();
 				for (TupleExpr wrapper = node; wrapper != unit; wrapper = ((UnaryTupleOperator) wrapper).getArg()) {
+					if (wrapper.getClass() == Filter.class)
+						unitFilters.add((Filter) wrapper);
 					// Same rule as the node check above: a modifier wrapper is never a GRAPH lowering product, and a
 					// physical copy (graph fusion) carries the origin of the wrapper it stands for.
 					if (!storeIds && !LmdbNativeExplain.hasOwnLogicalOrigin(wrapper))
@@ -942,6 +1071,8 @@ final class NativeSealedProjection {
 				for (ProjectionElem element : unit.getProjectionElemList().getElements())
 					projected.add(element.getName());
 				Group group = aggregateOf(unit.getArg());
+				if (group != null && !unitFilters.isEmpty())
+					return why.no(Refusal.NODE_CLASS, unitFilters.get(0));
 				if (group != null) {
 					// An aggregate sub-select: its grouped body is proved as a closed body of its own, and the unit
 					// gives its projected names. A group key or an aggregate result is a local name exactly where it
@@ -983,6 +1114,19 @@ final class NativeSealedProjection {
 						true, why);
 				if (inner == null)
 					return null;
+				for (Filter unitFilter : unitFilters) {
+					// The same conditions as a Filter node of a body; its argument binds the projected names.
+					if (!unitFilter.getRequiredInputBindingNames().isEmpty()
+							|| !FilterBindingScope.allowsAllConditionBindings(unitFilter))
+						return why.no(Refusal.CONDITION_NAME);
+					Set<String> readNames = filterNames(unitFilter.getCondition(), projected, storeIds, projected, why);
+					if (readNames == null)
+						return null;
+					for (String name : readNames)
+						if (!projected.contains(name) || !inner.possibleNames().contains(name))
+							return why.no(Refusal.CONDITION_NAME);
+					filters++;
+				}
 				long possible = 0L, assured = 0L;
 				Set<String> unitTargets = new HashSet<>();
 				Map<Integer, List<Long>> unitRules = new HashMap<>();
@@ -1030,8 +1174,13 @@ final class NativeSealedProjection {
 					|| scoped == Union.class || scoped == Join.class || scoped == LeftJoin.class
 					|| scoped == Extension.class || scoped == BindingSetAssignment.class
 					|| scoped == Difference.class || scoped == Service.class);
+			// A closure that is an arm of a UNION carries the flag of its braced group; it reads no name but its two
+			// endpoints, so (like a pattern) the flag does not change what it means.
+			boolean pathArm = scoped == ArbitraryLengthPath.class && !node.isIndependentInputScope()
+					&& unionArmParent(node);
 			if ((node.isIndependentInputScope() || TupleExprs.isVariableScopeChange(node))
-					&& !(scopedRoot && node == body && !node.isIndependentInputScope()) && !scopeFreeNode)
+					&& !(scopedRoot && node == body && !node.isIndependentInputScope()) && !scopeFreeNode
+					&& !pathArm)
 				return why.no(Refusal.SCOPE_CHANGE, node);
 			Class<?> type = node.getClass();
 			if (type == StatementPattern.class) {
@@ -1305,17 +1454,29 @@ final class NativeSealedProjection {
 				// GRAPH with a variable name: the argument runs in each named graph and the graph name joins its
 				// rows. The name is bound and produced on every row, and it is a resource; it is not a variable of the
 				// argument itself.
+				// GRAPH with a constant IRI name (not an API input): the same selection step runs the argument in
+				// that one graph and no name joins its rows, so the node gives exactly its argument's domain.
 				Graph graph = (Graph) node;
 				Var name = graph.getGraphName();
+				boolean fixedName = name != null && name.isConstant() && name.hasValue()
+						&& name.getValue() instanceof IRI && !name.hasApiInputOrigin() && name.getName() != null
+						&& !observed.contains(name.getName());
 				if (!visit.after) {
-					if (name == null || name.getClass() != Var.class || name.isConstant() || name.hasValue()
-							|| name.getName() == null)
+					if (!fixedName && (name == null || name.getClass() != Var.class || name.isConstant()
+							|| name.hasValue() || name.getName() == null))
 						return why.no(Refusal.NODE_CLASS, node);
 					pending.push(new Visit(node, true));
 					pending.push(new Visit(graph.getArg(), false));
 					continue;
 				}
 				Domain input = domains.get(graph.getArg());
+				if (fixedName) {
+					computedMasks.put(node, computedMasks.getOrDefault(graph.getArg(), 0L));
+					localRules.put(node, localRules.getOrDefault(graph.getArg(), Map.of()));
+					domains.put(node, input);
+					graphs++;
+					continue;
+				}
 				Integer slot = slots.get(name.getName());
 				if (slot == null) {
 					if (slots.size() == LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS)
@@ -1351,6 +1512,12 @@ final class NativeSealedProjection {
 					return why.no(Refusal.NODE_CLASS, minus.getRightArg());
 				conditions += removed.conditions();
 				filters += 1 + removed.filters();
+				// The right operand's closed leaves (a sub-select, a constant GRAPH) are plan nodes of this plan too:
+				// the
+				// physical proof admits them only for a logical body that proved them. A closure on the right stays
+				// refused (its plan is a scoped sub-query the proof has no rule for).
+				subSelects += removed.subSelects();
+				graphs += removed.graphs();
 				computedMasks.put(node, computedMasks.getOrDefault(minus.getLeftArg(), 0L));
 				localRules.put(node, localRules.getOrDefault(minus.getLeftArg(), Map.of()));
 				domains.put(node, domains.get(minus.getLeftArg()));
@@ -1526,9 +1693,15 @@ final class NativeSealedProjection {
 	/** The Projection of a sub-select rooted at this node, below its DISTINCT, ORDER and slice wrappers; else null. */
 	private static Projection subSelect(TupleExpr node) {
 		TupleExpr current = node;
+		// A FILTER the optimizer placed between a DISTINCT and the projection belongs to the unit (it reads the
+		// projected names); a FILTER above every DISTINCT is an ordinary filter of the enclosing body.
+		boolean distinct = false;
 		while (current.getClass() == Slice.class || current.getClass() == Order.class
-				|| current.getClass() == Distinct.class || current.getClass() == Reduced.class)
+				|| current.getClass() == Distinct.class || current.getClass() == Reduced.class
+				|| distinct && current.getClass() == Filter.class) {
+			distinct |= current.getClass() == Distinct.class || current.getClass() == Reduced.class;
 			current = ((UnaryTupleOperator) current).getArg();
+		}
 		return current.getClass() == Projection.class ? (Projection) current : null;
 	}
 
@@ -1616,6 +1789,14 @@ final class NativeSealedProjection {
 					} else if (node instanceof MinusPlan minus) {
 						pending.push(new PhysicalVisit(minus.right, false));
 						pending.push(new PhysicalVisit(minus.left, false));
+					} else if (node instanceof MaterializedMinusPlan minus) {
+						// The bounded hash of the same logical MINUS: the right operand is read once into a set of
+						// key tuples and the left rows pass through unchanged when their tuple is not in it. A run
+						// that cannot take the primitive path (an entry binding, a lexical scope) runs the ordinary
+						// MINUS, whose rows the logical proof describes. Its fallback operand is not a plan node of
+						// this tree and is not walked.
+						pending.push(new PhysicalVisit(minus.right, false));
+						pending.push(new PhysicalVisit(minus.left, false));
 					} else if (node instanceof FilterPlan filter
 							&& (conditionRights.containsKey(node) || logical.filters() != 0)) {
 						// Besides an OPTIONAL condition, a FilterPlan is a logical FILTER the planner placed: it
@@ -1694,6 +1875,8 @@ final class NativeSealedProjection {
 						conditioned++;
 				} else if (node instanceof MinusPlan minus) {
 					possible = proof.possible.get(minus.left);
+				} else if (node instanceof MaterializedMinusPlan minus) {
+					possible = proof.possible.get(minus.left);
 				} else if (node instanceof UnionPlan union) {
 					possible = proof.possible.get(union.left) | proof.possible.get(union.right);
 				} else if (node instanceof FilterPlan filter) {
@@ -1712,6 +1895,14 @@ final class NativeSealedProjection {
 											|| closedLeaf(node, logical) ? node.producedMask() : 0L;
 				}
 				proof.possible.put(node, possible);
+				// A path leaf binds every endpoint slot it produces on every row it emits (a failed bind drops the
+				// row), and a DISTINCT only drops duplicates: the logical proof says the same of both. SlotPlan's
+				// general claim stays 0 for these plans, so the strengthened fact is kept in this private map.
+				if (node instanceof PathPlan || node instanceof GeneralPathPlan
+						|| node instanceof ZeroLengthPathPlan)
+					proof.assured.put(node, node.producedMask());
+				else if (node instanceof RowDistinctPlan distinct)
+					proof.assured.put(node, proof.assured.get(distinct.arg));
 				// Every child's private fact is already present, including proved alias targets; this is O(outdegree).
 				if (!(node instanceof ExtensionPlan))
 					SlotPlan.assuredMask(node, proof.assured);
@@ -1731,7 +1922,7 @@ final class NativeSealedProjection {
 		return node instanceof NativeSubqueryPlan && logical.subSelects() != 0
 				|| node instanceof NativeGraphPlan && logical.graphs() != 0
 				|| node instanceof GeneralPathPlan && logical.generalPaths()
-				|| node instanceof ZeroLengthPathPlan zero && zero.ctxIds == null && logical.generalPaths()
+				|| node instanceof ZeroLengthPathPlan && logical.generalPaths()
 				|| node instanceof GenericEvalPlan island && logical.services() != 0
 						&& island.descriptor.pinnedExpr() instanceof Service;
 	}
@@ -1871,6 +2062,9 @@ final class NativeSealedProjection {
 			} else if (node instanceof MinusPlan minus) {
 				pending.push(new PlanFrame(minus.right, input | physical.possible.get(minus.left)));
 				pending.push(new PlanFrame(minus.left, input));
+			} else if (node instanceof MaterializedMinusPlan minus) {
+				pending.push(new PlanFrame(minus.right, input | physical.possible.get(minus.left)));
+				pending.push(new PlanFrame(minus.left, input));
 			} else if (node instanceof DrainGuardPlan guard) {
 				// The drained operand runs from the guard's entry frame (an ON_EMPTY drain first rolls the row
 				// back), so it sees at most what this frame can bind.
@@ -1933,25 +2127,57 @@ final class NativeSealedProjection {
 		return true;
 	}
 
+	/** The sealed row step of a compiled sealed projection, or null when the step is not one (a refused proof). */
+	static NativeRowsStep sealedRowsStep(QueryEvaluationStep step) {
+		return step instanceof Choice choice ? choice.nativeStep() : null;
+	}
+
 	private record Choice(NativeRowsStep nativeStep, QueryEvaluationStep semantic)
-			implements NativeResultStep, LmdbNativePhysicalPlan {
+			implements NativeResultStep, LmdbNativePhysicalPlan, NativeDistinctConsumerAware {
+		/** Only the native alternative learns of the DISTINCT consumer; the semantic alternative is untouched. */
+		@Override
+		public QueryEvaluationStep forDistinctConsumer() {
+			if (nativeStep.canServeDistinctConsumer()) {
+				return new Choice(nativeStep.withConsumerDistinct(), semantic);
+			}
+			return nativeStep.canServeGeneratedKeyConsumer() ? new Choice(nativeStep.withOwnDistinct(), semantic)
+					: this;
+		}
+
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet input) {
+			return evaluate(input, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet input, NativeRowDemand demand) {
 			// Guard the actual visible entry, never RowState.base alone. Refusal precedes source opening and
-			// retains the original mapping/authority on the prepared semantic Projection branch.
-			return nativeStep.supportsSealedDispatch(input) ? nativeStep.evaluate(input) : semantic.evaluate(input);
+			// retains the original mapping/authority on the prepared semantic Projection branch. The sealed row
+			// step emits one final row per accepted row, so its consumer's demand is its own.
+			return nativeStep.supportsSealedDispatch(input) ? nativeStep.evaluate(input, demand)
+					: semantic.evaluate(input);
 		}
 
 		@Override
 		public NativeResultCursor evaluateNative(BindingSet input) {
-			return NativeResultSteps.open(ignored -> evaluate(input), input);
+			return evaluateNative(input, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet input, NativeRowDemand demand) {
+			return NativeResultSteps.open(ignored -> evaluate(input, demand), input);
 		}
 
 		@Override
 		public void explainStrategies() {
+			explainStrategies(NativeRowDemand.ALL);
+		}
+
+		@Override
+		public void explainStrategies(NativeRowDemand demand) {
 			BindingSet input = org.eclipse.rdf4j.query.explanation.QueryExplanationContext.bindings();
 			if (nativeStep.supportsSealedDispatch(input))
-				nativeStep.explainStrategies();
+				nativeStep.explainStrategies(demand);
 			else
 				LmdbNativeStrategyPreview.inspect(semantic);
 		}

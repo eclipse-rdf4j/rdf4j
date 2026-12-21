@@ -13,14 +13,11 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -36,7 +33,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.CostContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.EstimationTier;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.FactorCostEstimate;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationScopeProvider.QueryOptimizationScope;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostEstimate;
@@ -45,18 +41,19 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedQueryView.PrefixMaterialization;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationEstimate;
-import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 
 /** Shared engine runtime consumed by facades and planner collaborators. */
 final class LmdbEstimatorRuntime {
 
 	static final String OPERATOR_FEEDBACK_APPLY_PROPERTY = "rdf4j.optimizer.lmdb.operatorFeedbackApply";
-	private static final int MAX_EXACT_FILTER_DISTINCT_TERMS = 4_096;
 	private final LmdbLearnedFilterSelectivity learned;
+	private final LmdbProviderViews providerViews;
+	private final LmdbFrontierReadScopes frontierScopes;
 	private final LmdbEstimatorStorageAccess storageAccess;
 	private final LmdbFiniteJoinSurfaceEstimator finiteJoinSurfaceEstimator;
 	private final PackedPlanCache cascadesPlanCache;
@@ -64,15 +61,7 @@ final class LmdbEstimatorRuntime {
 	private final BooleanSupplier adaptiveEvidenceAllowedSupplier;
 	private final LmdbStatementPatternCardinalitySource cardinalities;
 	private final BooleanSupplier mayHaveInferred;
-	private final Supplier<PublishedProviders> providerSupplier;
-	private final AtomicReference<ProviderView> latestView = new AtomicReference<>();
-	private final ThreadLocal<PinnedView> scopedView = new ThreadLocal<>();
 	private final ThreadLocal<LmdbEstimatorOptimizationScope> optimizationScope = new ThreadLocal<>();
-	private final boolean standalonePhysicalPopulation;
-	private final ThreadLocal<FrontierReadScope> frontierReadScope = new ThreadLocal<>();
-
-	private record FrontierReadScope(LmdbFrontierReadSelection selection, FrontierReadScope previous) {
-	}
 
 	/**
 	 * A Frontier read scope opened inside a request's planning-read pin. The request observes its read planes exactly
@@ -88,95 +77,51 @@ final class LmdbEstimatorRuntime {
 
 	PlanningReadScope beginFrontierReadScope(org.eclipse.rdf4j.query.algebra.evaluation.TripleSource source,
 			org.eclipse.rdf4j.query.Dataset dataset) {
-		return beginFrontierReadScope(source, dataset, -1);
+		return frontierScopes.beginFrontierReadScope(this, source, dataset);
 	}
 
 	PlanningReadScope beginFrontierReadScope(org.eclipse.rdf4j.query.algebra.evaluation.TripleSource source,
 			org.eclipse.rdf4j.query.Dataset dataset, int requiredPlaneMask) {
-		LmdbFrontierReadSelection selected = LmdbFrontierReadSelection.capture(this, source, dataset);
-		if (requiredPlaneMask != -1 && selected.representedPlaneMask() != requiredPlaneMask) {
-			selected = LmdbFrontierReadSelection.UNAVAILABLE;
-		}
-		FrontierReadScope scope = new FrontierReadScope(selected, frontierReadScope.get());
-		frontierReadScope.set(scope);
-		return new PlanningReadScope() {
-			private boolean closed;
-
-			@Override
-			public int observedReadPlanes() {
-				return scope.selection().representedPlaneMask();
-			}
-
-			@Override
-			public void close() {
-				if (!closed) {
-					if (frontierReadScope.get() != scope) {
-						throw new IllegalStateException("Frontier read scopes must close in invocation order");
-					}
-					closed = true;
-					if (scope.previous() == null) {
-						frontierReadScope.remove();
-					} else {
-						frontierReadScope.set(scope.previous());
-					}
-				}
-			}
-		};
+		return frontierScopes.beginFrontierReadScope(this, source, dataset, requiredPlaneMask);
 	}
 
 	boolean frontierReadSelectionIsActive(LmdbFrontierReadSelection selection) {
-		FrontierReadScope scope = frontierReadScope.get();
-		return scope != null && scope.selection() == selection;
+		return frontierScopes.frontierReadSelectionIsActive(selection);
 	}
 
 	LmdbFrontierReadSelection frontierPlanningReadSelection(
 			org.eclipse.rdf4j.query.algebra.evaluation.TripleSource source) {
-		FrontierReadScope scope = frontierReadScope.get();
-		return scope != null && scope.selection().matchesSource(source) && scope.selection().isCurrent()
-				? scope.selection()
-				: LmdbFrontierReadSelection.UNAVAILABLE;
+		return frontierScopes.frontierPlanningReadSelection(source);
 	}
 
 	LmdbFrontierReadSelection currentFrontierReadSelection() {
-		FrontierReadScope scope = frontierReadScope.get();
-		return scope == null ? LmdbFrontierReadSelection.UNAVAILABLE : scope.selection();
+		return frontierScopes.currentFrontierReadSelection();
 	}
 
 	LmdbFrontierReadPopulation frontierReadPopulation() {
-		FrontierReadScope scope = frontierReadScope.get();
-		return scope != null ? scope.selection().population()
-				: standalonePhysicalPopulation ? LmdbFrontierReadPopulation.PHYSICAL_DEFAULT
-						: LmdbFrontierReadPopulation.UNSUPPORTED;
+		return frontierScopes.frontierReadPopulation();
 	}
 
 	long frontierReadSnapshotEpoch() {
-		FrontierReadScope scope = frontierReadScope.get();
-		return scope == null ? -1L : scope.selection().snapshotEpoch();
+		return frontierScopes.frontierReadSnapshotEpoch();
 	}
 
-	/** Per-read evidence admission: 0 while the active selection is not current, even inside one request. */
 	int frontierReadPlaneMask() {
-		FrontierReadScope scope = frontierReadScope.get();
-		return scope != null ? scope.selection().planeMask()
-				: standalonePhysicalPopulation ? org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe.BOTH_PLANES : 0;
+		return frontierScopes.frontierReadPlaneMask();
 	}
 
 	/** One atomic store publication; Frontier may become available after the filter/operator pair. */
 	record PublishedProviders(long generation, LmdbFilterSelectivityStats filters,
-			LmdbOperatorFeedbackStats feedback, LmdbStatisticsService statistics) {
-	}
-
-	private record ProviderView(PublishedProviders providers, LmdbEstimatorStorageAccess storage,
-			LmdbEstimationEngine engine, LmdbFactorCostAssembler factorCosts, LmdbPrefixEvidenceResolver prefixes) {
-	}
-
-	private static final class PinnedView {
-		private final ProviderView view;
-		private int depth;
-
-		private PinnedView(ProviderView view) {
-			this.view = view;
+			LmdbOperatorFeedbackStats feedback, LmdbStatisticsService statistics,
+			LmdbPendingProviderFeedback pending) {
+		PublishedProviders(long generation, LmdbFilterSelectivityStats filters, LmdbOperatorFeedbackStats feedback,
+				LmdbStatisticsService statistics) {
+			this(generation, filters, feedback, statistics, null);
 		}
+	}
+
+	record ProviderView(PublishedProviders providers, LmdbEstimatorStorageAccess storage,
+			LmdbEstimationEngine engine, LmdbFactorCostAssembler factorCosts, LmdbPrefixEvidenceResolver prefixes) {
 	}
 
 	LmdbEstimatorRuntime(ValueStore valueStore, TripleStore tripleStore, LmdbFilterSelectivityStats filters,
@@ -243,64 +188,18 @@ final class LmdbEstimatorRuntime {
 				: adaptiveEvidenceAllowedSupplier;
 		this.finiteJoinSurfaceEstimator = new LmdbFiniteJoinSurfaceEstimator(valueStore, tripleStore, cardinalities);
 		PublishedProviders fixed = new PublishedProviders(0L, filters, feedback, statistics);
-		this.providerSupplier = providerSupplier == null ? () -> fixed : providerSupplier;
-		this.standalonePhysicalPopulation = providerSupplier == null;
-		latestView.set(createView(this.providerSupplier.get()));
+		Supplier<PublishedProviders> published = providerSupplier == null ? () -> fixed : providerSupplier;
+		this.frontierScopes = new LmdbFrontierReadScopes(providerSupplier == null);
+		this.providerViews = new LmdbProviderViews(this, storageAccess, cardinalities, mayHaveInferred,
+				frontierSettings, finiteJoinSurfaceEstimator, learned, published);
 	}
 
-	private ProviderView createView(PublishedProviders providers) {
-		LmdbEstimatorStorageAccess access = new LmdbEstimatorStorageAccess(storageAccess.valueStore(),
-				storageAccess.physicalTripleStore(), cardinalities, mayHaveInferred, providers.statistics(),
-				frontierSettings.mode());
-		LmdbStorageEstimatorEvidence evidence = new LmdbStorageEstimatorEvidence(storageAccess.valueStore(),
-				cardinalities, providers.filters(), providers.feedback(), finiteJoinSurfaceEstimator,
-				this::exactCorrelatedSurface, providers.statistics(), frontierSettings.mode(), learned,
-				this::currentFrontierReadSelection);
-		LmdbEstimationEngine engine = new LmdbEstimationEngine(evidence, new EstimateEvidenceResolver());
-		return new ProviderView(providers, access, engine,
-				new LmdbFactorCostAssembler(engine, storageAccess.physicalTripleStore()),
-				new LmdbPrefixEvidenceResolver(engine, this::rootContext));
-	}
-
-	private ProviderView providerView() {
-		PinnedView pinned = scopedView.get();
-		if (pinned != null) {
-			return pinned.view;
-		}
-		while (true) {
-			PublishedProviders published = providerSupplier.get();
-			ProviderView current = latestView.get();
-			if (current.providers() == published) {
-				return current;
-			}
-			ProviderView updated = createView(published);
-			if (providerSupplier.get() == published && latestView.compareAndSet(current, updated)) {
-				return updated;
-			}
-		}
+	ProviderView providerView() {
+		return providerViews.providerView(this);
 	}
 
 	QueryOptimizationScope pinProviderView() {
-		PinnedView pinned = scopedView.get();
-		if (pinned == null) {
-			pinned = new PinnedView(providerView());
-			scopedView.set(pinned);
-		}
-		pinned.depth++;
-		PinnedView active = pinned;
-		return new QueryOptimizationScope() {
-			private boolean closed;
-
-			@Override
-			public void close() {
-				if (!closed) {
-					closed = true;
-					if (scopedView.get() == active && --active.depth == 0) {
-						scopedView.remove();
-					}
-				}
-			}
-		};
+		return providerViews.pinProviderView(this);
 	}
 
 	ValueStore valueStore() {
@@ -324,57 +223,48 @@ final class LmdbEstimatorRuntime {
 	}
 
 	BagEstimate estimate(TupleExpr expression) {
-		return estimate(expression, null);
+		return new LmdbSemanticEstimates(this).estimate(expression);
 	}
 
 	BagEstimate estimate(TupleExpr expression, LmdbFilterReadContext readContext) {
-		return estimate(expression, Set.of(), EstimationTier.STANDARD, false, readContext);
+		return new LmdbSemanticEstimates(this).estimate(expression, readContext);
 	}
 
 	BagEstimate estimate(TupleExpr expression, LmdbFilterReadContext readContext,
 			LmdbAdmittedFrontierRead admittedRead) {
-		try (QueryOptimizationScope ignored = pinProviderView()) {
-			EstimateContext context = rootContext(expression, readContext, admittedRead)
-					.withBoundNames(Set.of())
-					.withEstimationTier(EstimationTier.STANDARD)
-					.withExactProbePermission(false);
-			BagEstimate estimate = semanticEstimate(expression, context);
-			context.requireAdmittedRead();
-			return estimate;
-		}
+		return new LmdbSemanticEstimates(this).estimate(expression, readContext, admittedRead);
 	}
 
 	BagEstimate estimate(TupleExpr expression, Set<String> boundNames, EstimationTier tier,
 			boolean exactProbePermitted) {
-		return estimate(expression, boundNames, tier, exactProbePermitted, null);
+		return new LmdbSemanticEstimates(this).estimate(expression, boundNames, tier, exactProbePermitted);
 	}
 
 	BagEstimate estimate(TupleExpr expression, Set<String> boundNames, EstimationTier tier,
 			boolean exactProbePermitted, LmdbFilterReadContext readContext) {
-		try (QueryOptimizationScope ignored = pinProviderView()) {
-			EstimateContext context = rootContext(expression, readContext)
-					.withBoundNames(boundNames == null ? Set.of() : boundNames)
-					.withEstimationTier(tier)
-					.withExactProbePermission(exactProbePermitted);
-			return semanticEstimate(expression, context);
-		}
+		return new LmdbSemanticEstimates(this).estimate(expression, boundNames, tier, exactProbePermitted, readContext);
 	}
 
 	BagEstimate estimateFilter(TupleExpr input, ValueExpr condition, BagEstimate inputEstimate,
 			Set<String> boundNames, EstimationTier tier, boolean exactProbePermitted) {
-		return estimateFilter(input, condition, inputEstimate, boundNames, tier, exactProbePermitted, null);
+		return new LmdbSemanticEstimates(this).estimateFilter(input, condition, inputEstimate, boundNames, tier,
+				exactProbePermitted);
 	}
 
 	BagEstimate estimateFilter(TupleExpr input, ValueExpr condition, BagEstimate inputEstimate,
 			Set<String> boundNames, EstimationTier tier, boolean exactProbePermitted,
 			LmdbFilterReadContext readContext) {
-		try (QueryOptimizationScope ignored = pinProviderView()) {
-			EstimateContext context = rootContext(input, readContext)
-					.withBoundNames(boundNames == null ? Set.of() : boundNames)
-					.withEstimationTier(tier)
-					.withExactProbePermission(exactProbePermitted);
-			return providerView().engine().estimateFilter(input, condition, inputEstimate, context);
-		}
+		return new LmdbSemanticEstimates(this).estimateFilter(input, condition, inputEstimate, boundNames, tier,
+				exactProbePermitted,
+				readContext);
+	}
+
+	ThreadLocal<LmdbEstimatorOptimizationScope> optimizationScope() {
+		return optimizationScope;
+	}
+
+	LmdbFiniteJoinSurfaceEstimator finiteJoinSurfaceEstimator() {
+		return finiteJoinSurfaceEstimator;
 	}
 
 	LmdbLearnedFilterSelectivity learnedFilters() {
@@ -382,305 +272,113 @@ final class LmdbEstimatorRuntime {
 	}
 
 	LmdbLearnedFilterEvidence learnedFilterEvidence(Filter filter) {
-		return adaptiveEvidenceAllowed() ? LmdbLearnedFilterEvidence.from(filters(), filter) : null;
+		return new LmdbEstimatorFeedbackHooks(this).learnedFilterEvidence(filter);
 	}
 
 	void recordSemiAntiOutcome(Filter filter, EvaluationStatistics.SemiAntiOutcomeObservation observation) {
-		recordSemiAntiOutcome(filter, observation, LmdbFeedbackReadAuthority.Publication.UNRESTRICTED);
+		new LmdbEstimatorFeedbackHooks(this).recordSemiAntiOutcome(filter, observation);
 	}
 
 	void recordSemiAntiOutcome(Filter filter, EvaluationStatistics.SemiAntiOutcomeObservation observation,
 			LmdbFeedbackReadAuthority.Publication publication) {
-		LmdbOperatorFeedbackStats feedback = feedback();
-		if (feedback != null && LmdbPlanningGraphEvidence.allows(filter)) {
-			feedback.recordSemiAntiOutcome(filter, observation, publication);
-		}
+		new LmdbEstimatorFeedbackHooks(this).recordSemiAntiOutcome(filter, observation, publication);
 	}
 
 	LmdbOperatorFeedbackStats.SemiAntiEstimate semiAntiFeedback(
 			Filter filter, String semanticKind, String physicalAlgorithm) {
-		LmdbOperatorFeedbackStats feedback = feedback();
-		return feedback == null || !LmdbPlanningGraphEvidence.allows(filter) ? null
-				: feedback.semiAntiEstimate(filter, semanticKind, physicalAlgorithm);
+		return new LmdbEstimatorFeedbackHooks(this).semiAntiFeedback(filter, semanticKind, physicalAlgorithm);
 	}
 
 	LmdbOperatorFeedbackStats.SemiAntiEstimate frontierSemiAntiFeedback(
 			Filter filter, String semanticKind, String physicalAlgorithm) {
-		LmdbOperatorFeedbackStats feedback = feedback();
-		return feedback == null || !LmdbPlanningGraphEvidence.allows(filter) ? null
-				: feedback.frontierSemiAntiEstimate(filter, semanticKind, physicalAlgorithm);
+		return new LmdbEstimatorFeedbackHooks(this).frontierSemiAntiFeedback(filter, semanticKind, physicalAlgorithm);
 	}
 
 	Optional<BindingSetAssignment> exactStoredTermFilterAnchor(StatementPattern pattern, ValueExpr condition,
 			String bindingName) {
-		LmdbFilterSelectivityStats filters = filters();
-		if (filters == null || !LmdbPlanningGraphEvidence.allows(pattern) || condition == null || bindingName == null
-				|| !pattern.getAssuredBindingNames().contains(bindingName)) {
-			return Optional.empty();
-		}
-		LmdbFilterSelectivityStats.DistinctFilterValues values = filters.exactMatchingDistinctValues(pattern,
-				condition, bindingName, MAX_EXACT_FILTER_DISTINCT_TERMS);
-		if (values.status() != LmdbFilterSelectivityStats.DistinctFilterStatus.COMPLETE
-				|| values.matchingValues().isEmpty()) {
-			return Optional.empty();
-		}
-		LinkedHashSet<Value> actualTerms = new LinkedHashSet<>(values.matchingValues());
-		return Optional.ofNullable(LmdbJoinPlanSupport.smallLiteralFilterAnchor(bindingName, actualTerms));
+		return new LmdbEstimatorFeedbackHooks(this).exactStoredTermFilterAnchor(pattern, condition, bindingName);
 	}
 
 	Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> exactAlternativeSurface(TupleExpr expression) {
-		if (!LmdbPlanningGraphEvidence.allows(expression)) {
-			return Optional.empty();
-		}
-		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return scope == null
-				? finiteJoinSurfaceEstimator.estimateAlternative(expression)
-				: scope.finiteSurfaces.estimateAlternative(expression, rootContext(expression));
+		return new LmdbFiniteSurfaceEstimates(this).exactAlternativeSurface(expression);
 	}
 
 	Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> exactConnectedSurface(TupleExpr expression) {
-		if (!LmdbPlanningGraphEvidence.allows(expression)) {
-			return Optional.empty();
-		}
-		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return scope == null
-				? finiteJoinSurfaceEstimator.estimateConnected(expression)
-				: scope.finiteSurfaces.estimateConnected(expression, rootContext(expression));
+		return new LmdbFiniteSurfaceEstimates(this).exactConnectedSurface(expression);
 	}
 
 	Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> exactCorrelatedSurface(
 			FiniteRelationEstimate relation, TupleExpr accessKernel) {
-		if (!LmdbPlanningGraphEvidence.allows(accessKernel)) {
-			return Optional.empty();
-		}
-		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return scope == null
-				? finiteJoinSurfaceEstimator.estimate(relation, accessKernel)
-				: scope.finiteSurfaces.estimateCorrelated(
-						null, relation, accessKernel, EstimationTier.DECISION_EXACT);
+		return new LmdbFiniteSurfaceEstimates(this).exactCorrelatedSurface(relation, accessKernel);
 	}
 
 	Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> exactCorrelatedSurface(
 			Object frontierStateKey, FiniteRelationEstimate correlatedRelation, TupleExpr accessKernel,
 			EstimationTier tier) {
-		if (correlatedRelation == null || !LmdbPlanningGraphEvidence.allows(accessKernel)) {
-			return Optional.empty();
-		}
-		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return scope == null
-				? finiteJoinSurfaceEstimator.estimate(correlatedRelation, accessKernel)
-				: scope.finiteSurfaces.estimateCorrelated(
-						frontierStateKey, correlatedRelation, accessKernel, tier);
+		return new LmdbFiniteSurfaceEstimates(this).exactCorrelatedSurface(frontierStateKey, correlatedRelation,
+				accessKernel, tier);
+	}
+
+	Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> exactWholeSetSurface(
+			List<TupleExpr> prefixFactors, TupleExpr accessKernel,
+			Map<String, Set<Value>> finiteBindingValues) {
+		return new LmdbFiniteSurfaceEstimates(this).exactWholeSetSurface(prefixFactors, accessKernel,
+				finiteBindingValues);
 	}
 
 	Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> exactDerivedSurface(
 			List<TupleExpr> prefixFactors, TupleExpr accessKernel,
 			Map<String, Set<Value>> finiteBindingValues) {
-		if (!LmdbPlanningGraphEvidence.allows(accessKernel) || !LmdbPlanningGraphEvidence.allowsAll(prefixFactors)) {
-			return Optional.empty();
-		}
-		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return scope == null
-				? finiteJoinSurfaceEstimator.estimate(prefixFactors, accessKernel, finiteBindingValues)
-				: scope.finiteSurfaces.estimateDerived(prefixFactors, accessKernel, finiteBindingValues);
+		return new LmdbFiniteSurfaceEstimates(this).exactDerivedSurface(prefixFactors, accessKernel,
+				finiteBindingValues);
 	}
 
 	Optional<FactorCostEstimate> factorCost(TupleExpr expression, CostContext costContext) {
-		return factorCost(expression, costContext, null);
+		return new LmdbFactorCostEstimator(this).factorCost(expression, costContext);
 	}
 
 	Optional<FactorCostEstimate> factorCost(TupleExpr expression, CostContext costContext,
 			LmdbFilterReadContext readContext) {
-		try (QueryOptimizationScope ignored = pinProviderView()) {
-			return factorCostInScope(expression, costContext, readContext, null);
-		}
+		return new LmdbFactorCostEstimator(this).factorCost(expression, costContext, readContext);
 	}
 
 	Optional<FactorCostEstimate> factorCost(TupleExpr expression, CostContext costContext,
 			LmdbFilterReadContext readContext, LmdbAdmittedFrontierRead admittedRead) {
-		try (QueryOptimizationScope ignored = pinProviderView()) {
-			return factorCostInScope(expression, costContext, readContext, admittedRead);
-		}
-	}
-
-	private Optional<FactorCostEstimate> factorCostInScope(TupleExpr expression, CostContext costContext,
-			LmdbFilterReadContext readContext, LmdbAdmittedFrontierRead admittedRead) {
-		if (expression == null) {
-			return Optional.empty();
-		}
-		CostContext cost = costContext == null ? CostContext.of(Set.of(), 1.0d, 1.0d, false) : costContext;
-		EstimateContext context = context(expression, cost, readContext, admittedRead);
-		context.requireAdmittedRead();
-		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		// Its retained graph is not admitted by the mapped session's provider-memory budget.
-		ScopedFactorCostCacheKey cacheKey = scope == null || admittedRead != null
-				? null
-				: ScopedFactorCostCacheKey.of(expression, cost, context, scope);
-		if (cacheKey != null) {
-			Optional<FactorCostEstimate> cached = scope.factorCosts.get(cacheKey);
-			if (cached != null) {
-				if (LmdbPlanningReadLog.predatesSlice(scope.sliceStamps.get(cacheKey))) {
-					// The entry predates a cache computation that records its reads as a slice, and a factor cost has
-					// no value equality to recheck it against: the slice cannot vouch for it.
-					LmdbPlanningReadLog.markIncomplete("scope-cache-factor-cost");
-				}
-				context.requireAdmittedRead();
-				return cached;
-			}
-		}
-		ProviderView view = providerView();
-		EstimateEvidenceResolver.ResolvedEstimate qualified = view.engine()
-				.estimateQualified(expression, context, scope);
-		BagEstimate semantic = qualified.estimate();
-		FactorCostEstimate result = view.factorCosts()
-				.assemble(expression, context, qualified,
-						LmdbEstimateClassification.databaseExact(semantic), scope);
-		// A mapped session must not introduce the legacy raw finite-surface scan through delegated costing.
-		if (admittedRead == null) {
-			result = finiteDerivedFactorCost(expression, cost, semantic, result, scope).orElse(result);
-		}
-		context.requireAdmittedRead();
-		Optional<FactorCostEstimate> estimate = Optional.of(result);
-		if (cacheKey != null) {
-			ScopedFactorCostCacheKey storable = cacheKey.toStorable();
-			scope.factorCosts.put(storable, estimate);
-			LmdbPlanningReadLog.stampSliceEntry(scope.sliceStamps, storable);
-		}
-		return estimate;
-	}
-
-	private BagEstimate semanticEstimate(TupleExpr expression, EstimateContext context) {
-		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return providerView().engine().estimate(expression, context, scope);
-	}
-
-	private Optional<FactorCostEstimate> finiteDerivedFactorCost(TupleExpr expression, CostContext cost,
-			BagEstimate semantic, FactorCostEstimate base, LmdbEstimatorOptimizationScope scope) {
-		if (!LmdbPlanningGraphEvidence.allows(expression)
-				|| !LmdbPlanningGraphEvidence.allowsAll(cost.getPrefixFactors())) {
-			return Optional.empty();
-		}
-		if (cost == null || base == null || !cost.isNestedIteratorInvocation()
-				|| !cost.prefixFactorsDescribeCurrentRows()
-				|| (cost.getPrefixFactors().isEmpty() && cost.getFiniteBindingValues().size() != 1)) {
-			return Optional.empty();
-		}
-		Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> surface = exactDerivedSurface(
-				cost.getPrefixFactors(), expression, cost.getFiniteBindingValues());
-		if (surface.isEmpty()) {
-			return Optional.empty();
-		}
-		LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate surfaceEstimate = surface.orElseThrow();
-		double outputRows = surfaceEstimate.surfaceRows();
-		double invocations = Math.max(1.0d, surfaceEstimate.prefixRows());
-		double accessRows = outputRows == 0.0d ? 0.0d : Math.max(1.0d, outputRows / invocations);
-		double workRows = Math.max(outputRows, invocations);
-
-		Map<String, String> strings = new LinkedHashMap<>(base.getStringMetrics());
-		strings.put(TelemetryMetricNames.PLANNED_ESTIMATE_SOURCE, "lmdb-finite-derived-surface");
-		Map<String, Double> metrics = new LinkedHashMap<>(base.getDoubleMetrics());
-		metrics.put("plannedRowsPerInvocation", accessRows);
-		metrics.put("plannedRepeatedInvocations", invocations);
-		metrics.put("plannedSeeks", invocations);
-		metrics.put("plannedSurfaceRows", outputRows);
-		metrics.put("plannedPrefixSurfaceRows", surfaceEstimate.prefixRows());
-		metrics.put("plannedSurfaceBranches", (double) surfaceEstimate.branchCount());
-		metrics.put("plannedSurfaceExact", surfaceEstimate.exact() ? 1.0d : 0.0d);
-		if (surfaceEstimate.exact()) {
-			metrics.put("plannedExactSurfaceScannedRows", (double) surfaceEstimate.scannedRows());
-		} else {
-			metrics.put("plannedSurfaceCardinalityProbes", (double) surfaceEstimate.cardinalityProbes());
-		}
-		metrics.put(TelemetryMetricNames.PLANNED_CARDINALITY_ROWS, outputRows);
-		metrics.put(TelemetryMetricNames.PLANNED_COST_FINAL_ROWS, outputRows);
-		metrics.put(TelemetryMetricNames.PLANNED_ACCESS_ROWS, accessRows);
-		metrics.put(TelemetryMetricNames.PLANNED_ACCESS_WORK_ROWS, accessRows);
-		metrics.put(TelemetryMetricNames.PLANNED_WORK_ROWS, workRows);
-		metrics.put(TelemetryMetricNames.PLANNED_COST_WORK_ROWS, workRows);
-		BagEstimate surfaceBag = semantic.withRowsPreservingEvidence(outputRows, workRows,
-				surfaceEstimate.exact() ? 1.0d : semantic.confidence(),
-				"lmdb-finite-derived-surface", Map.copyOf(metrics), false)
-				.withFiniteRelation(surfaceEstimate.relation());
-		return Optional.of(new FactorCostEstimate(workRows, outputRows, Map.copyOf(strings), Map.copyOf(metrics),
-				base.hasPhysicalAccessPath(), base.isDirectLookup(), base.getLookupComponentMask(),
-				base.getMissingLookupComponentMask(), accessRows, true, surfaceEstimate.exact()).withBag(surfaceBag));
+		return new LmdbFactorCostEstimator(this).factorCost(expression, costContext, readContext, admittedRead);
 	}
 
 	LmdbOperatorFeedbackStats.OperatorEstimate operatorFeedback(TupleExpr expression, double leftRows,
 			double rightRows, double baseRows, double baseWorkRows, String executionMode) {
-		LmdbOperatorFeedbackStats feedback = feedback();
-		if (feedback == null || expression == null
-				|| !(Boolean.getBoolean(OPERATOR_FEEDBACK_APPLY_PROPERTY)
-						|| feedback.shouldExposePlanningEvidence(expression))) {
-			return null;
-		}
-		return feedback.estimate(expression, leftRows, rightRows, baseRows, baseWorkRows, executionMode);
+		return new LmdbEstimatorFeedbackHooks(this).operatorFeedback(expression, leftRows, rightRows, baseRows,
+				baseWorkRows, executionMode);
 	}
 
 	LmdbOperatorFeedbackStats.OperatorEstimate operatorMultiplierFeedback(TupleExpr expression, double baseRows,
 			double baseWorkRows, String executionMode) {
-		LmdbOperatorFeedbackStats feedback = feedback();
-		if (feedback == null || expression == null
-				|| !(Boolean.getBoolean(OPERATOR_FEEDBACK_APPLY_PROPERTY)
-						|| feedback.shouldExposeMultiplierPlanningEvidence(expression))) {
-			return null;
-		}
-		return feedback.multiplierEstimate(expression, baseRows, baseWorkRows, executionMode);
+		return new LmdbEstimatorFeedbackHooks(this).operatorMultiplierFeedback(expression, baseRows, baseWorkRows,
+				executionMode);
 	}
 
 	long leoRevision() {
-		ProviderView view = providerView();
-		LmdbOperatorFeedbackStats feedback = view.providers().feedback();
-		LmdbFilterSelectivityStats filters = view.providers().filters();
-		return leoRevision(feedback == null ? 0L : feedback.planningRevision(),
-				filters == null ? 0L : filters.planningRevision(), learned == null ? 0L : learned.planningRevision(),
-				view.providers().generation());
+		return new LmdbPlanningRevisionCapture(this).leoRevision();
 	}
 
-	private static long leoRevision(long feedback, long filters, long learnedFilters, long providerGeneration) {
-		long revision = LmdbEstimatorRevisionSupport.mixRevision(0x4c454f5f52455649L, feedback);
-		revision = LmdbEstimatorRevisionSupport.mixRevision(revision, filters);
-		revision = LmdbEstimatorRevisionSupport.mixRevision(revision, learnedFilters);
-		return LmdbEstimatorRevisionSupport.mixRevision(revision, providerGeneration) & Long.MAX_VALUE;
-	}
-
-	/** The four inputs of the LEO revision, read in its order (feedback, filters, learned filters, generation). */
-	private LearnedRevisions learnedRevisions(ProviderView view) {
-		LmdbOperatorFeedbackStats feedback = view.providers().feedback();
-		LmdbFilterSelectivityStats filters = view.providers().filters();
-		return new LearnedRevisions(feedback == null ? 0L : feedback.planningRevision(),
-				filters == null ? 0L : filters.planningRevision(), learned == null ? -1L : learned.planningRevision(),
-				view.providers().generation());
+	long frontierPlanningRevision() {
+		return new LmdbPlanningRevisionCapture(this).frontierPlanningRevision();
 	}
 
 	/**
-	 * Revision of the planning evidence: the Frontier version plus the authenticated query-owned adjacency statistics
-	 * generation. A rebuilt or newly available provider can refresh a plan without a data revision change.
+	 * Whether a Frontier statistics generation is published: only then does planning open a mapped session and price
+	 * from Frontier. Without one the planner prices from the scalar estimators, a different kind of plan.
 	 */
-	long frontierPlanningRevision() {
+	boolean frontierGenerationAvailable() {
 		LmdbStatisticsService statistics = providerView().providers().statistics();
-		long revision = statistics == null
-				? 0L
-				: LmdbEstimatorRevisionSupport.frontierPlanningRevision(statistics.status());
-		OptionalLong adjacencyGeneration = currentFrontierReadSelection().adjacencyStatisticsGeneration();
-		if (adjacencyGeneration.isPresent()) {
-			revision = LmdbEstimatorRevisionSupport.mixRevision(revision, 0x41444a4143454e43L);
-			revision = LmdbEstimatorRevisionSupport.mixRevision(revision, adjacencyGeneration.getAsLong());
-		}
-		return revision & Long.MAX_VALUE;
+		return statistics != null
+				&& statistics.status().availability() == FrontierStatisticsAvailability.READY;
 	}
 
 	PlanningRevisions capturePlanningRevisions() {
-		try (QueryOptimizationScope ignored = pinProviderView()) {
-			long dataRevision = snapshotVersion();
-			long frontierRevision = frontierPlanningRevision();
-			LearnedRevisions learnedRevisions = learnedRevisions(providerView());
-			long leoRevision = learnedRevisions.leoRevision();
-			long learnedEvidenceRevision = LmdbEstimatorRevisionSupport.learnedEvidenceRevision(
-					dataRevision, leoRevision, frontierRevision);
-			return new PlanningRevisions(dataRevision, frontierRevision, leoRevision, learnedEvidenceRevision,
-					learnedRevisions);
-		}
+		return new LmdbPlanningRevisionCapture(this).capturePlanningRevisions();
 	}
 
 	/**
@@ -693,17 +391,23 @@ final class LmdbEstimatorRuntime {
 			long frontierRevision,
 			long leoRevision,
 			long learnedEvidenceRevision,
-			LearnedRevisions learned) {
+			LearnedRevisions learned,
+			boolean frontierAvailable) {
 
 		PlanningRevisions(long dataRevision, long frontierRevision, long leoRevision, long learnedEvidenceRevision) {
-			this(dataRevision, frontierRevision, leoRevision, learnedEvidenceRevision, null);
+			this(dataRevision, frontierRevision, leoRevision, learnedEvidenceRevision, null, true);
+		}
+
+		PlanningRevisions(long dataRevision, long frontierRevision, long leoRevision, long learnedEvidenceRevision,
+				LearnedRevisions learned) {
+			this(dataRevision, frontierRevision, leoRevision, learnedEvidenceRevision, learned, true);
 		}
 	}
 
 	/** The LEO revision's inputs; {@code learnedFilters} is -1 when learned filter selectivity is absent. */
 	record LearnedRevisions(long feedback, long filters, long learnedFilters, long providerGeneration) {
 		long leoRevision() {
-			return LmdbEstimatorRuntime.leoRevision(feedback, filters, learnedFilters < 0L ? 0L : learnedFilters,
+			return LmdbPlanningRevisionCapture.leoRevision(feedback, filters, learnedFilters < 0L ? 0L : learnedFilters,
 					providerGeneration);
 		}
 	}
@@ -719,6 +423,7 @@ final class LmdbEstimatorRuntime {
 						snapshotVersion(),
 						this::snapshotVersion);
 				optimizationScope.set(scope);
+				scope.planningMemo = LmdbPlanningMemo.open(this);
 			} catch (RuntimeException | Error failure) {
 				view.close();
 				throw failure;
@@ -853,67 +558,53 @@ final class LmdbEstimatorRuntime {
 
 	double packedStatementPatternRows(Resource subject, IRI predicate, Value object, Resource context,
 			int repeatedComponentPairMask) {
-		return providerView().storage()
-				.packedStatementPatternRows(subject, predicate, object, context,
-						repeatedComponentPairMask);
+		return new LmdbPackedPlanningRows(this).packedStatementPatternRows(subject, predicate, object, context,
+				repeatedComponentPairMask);
 	}
 
 	LmdbPlanningCardinality packedStatementPatternRowsQualified(Resource subject, IRI predicate, Value object,
 			Resource context, int repeatedComponentPairMask) {
-		return providerView().storage()
-				.packedStatementPatternRowsQualified(subject, predicate, object, context,
-						repeatedComponentPairMask);
+		return new LmdbPackedPlanningRows(this).packedStatementPatternRowsQualified(subject, predicate, object, context,
+				repeatedComponentPairMask);
 	}
 
 	LmdbPlanningCardinality packedReadRowsQualified(Resource subject, IRI predicate, Value object, Resource context,
 			int repeatedComponentPairMask, LmdbFrontierReadSelection selection,
 			org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView ownedView) {
-		return providerView().storage()
-				.packedReadRowsQualified(subject, predicate, object, context,
-						repeatedComponentPairMask, selection, ownedView);
+		return new LmdbPackedPlanningRows(this).packedReadRowsQualified(subject, predicate, object, context,
+				repeatedComponentPairMask,
+				selection, ownedView);
+	}
+
+	LmdbPlanningCardinality exactPrefixCountQualified(Resource subject, IRI predicate, Value object,
+			Resource context, LmdbFrontierReadSelection selection) {
+		return new LmdbPackedPlanningRows(this).exactPrefixCountQualified(subject, predicate, object, context,
+				selection);
 	}
 
 	double conventionalStatementPatternRows(StatementPattern pattern) {
-		BagEstimate estimate = estimate(pattern, Set.of(), EstimationTier.STANDARD, false);
-		return Double.isFinite(estimate.rows()) && estimate.rows() >= 0.0d ? estimate.rows() : Double.NaN;
+		return new LmdbPackedPlanningRows(this).conventionalStatementPatternRows(pattern);
+	}
+
+	BagEstimate namedContextStatementPatternEstimate(StatementPattern pattern) {
+		return new LmdbPackedPlanningRows(this).namedContextStatementPatternEstimate(pattern);
 	}
 
 	double packedTransitionRows(StatementPattern pattern, String joinVariable, double patternRows,
 			double prefixRows) {
-		double mapped = providerView().storage()
-				.packedTransitionRows(pattern, joinVariable, patternRows, prefixRows, frontierReadPopulation(),
-						frontierReadPlaneMask(), frontierReadSnapshotEpoch());
-		if (Double.isFinite(mapped)) {
-			return mapped;
-		}
-		if (!Double.isFinite(patternRows) || patternRows < 0D || !Double.isFinite(prefixRows) || prefixRows < 0D) {
-			return Double.NaN;
-		}
-		OptionalLong domain = adjacencyKeyDomain(pattern, joinVariable);
-		if (domain.isEmpty() || domain.getAsLong() <= 0L || domain.getAsLong() > patternRows) {
-			return Double.NaN;
-		}
-		// This is conditional fan-out among keys present in the predicate. No overlap with the prefix is proved.
-		double rowsPerPrefix = patternRows / domain.getAsLong();
-		return rowsPerPrefix > Double.MAX_VALUE / Math.max(1D, prefixRows)
-				? Double.MAX_VALUE
-				: prefixRows * rowsPerPrefix;
+		return new LmdbPackedPlanningRows(this).packedTransitionRows(pattern, joinVariable, patternRows, prefixRows);
+	}
+
+	double scalarExactDistinctTransitionRows(StatementPattern pattern, String variable, double rows, double prefix) {
+		return storageAccess.scalarExactDistinctTransitionRows(pattern, variable, rows, prefix);
 	}
 
 	OptionalLong adjacencyKeyDomain(StatementPattern pattern, String variable) {
-		return LmdbAdjacencyPlannerEvidence.keyDomain(pattern, variable, currentFrontierReadSelection());
+		return new LmdbPackedPlanningRows(this).adjacencyKeyDomain(pattern, variable);
 	}
 
 	boolean describePackedDistinctCursorSkip(StatementPattern pattern, double normalRows, PackedCostEstimate output) {
-		try (QueryOptimizationScope ignored = pinProviderView()) {
-			ProviderView view = providerView();
-			BagEstimate conventional = view.providers().statistics() == null
-					? null
-					: estimate(pattern, Set.of(), EstimationTier.STANDARD, false);
-			return view.storage()
-					.describePackedDistinctCursorSkip(pattern, normalRows, conventional, output,
-							frontierReadPopulation(), frontierReadPlaneMask(), frontierReadSnapshotEpoch());
-		}
+		return new LmdbPackedPlanningRows(this).describePackedDistinctCursorSkip(pattern, normalRows, output);
 	}
 
 	void describePackedAccessPath(int lookupMask, double accessRows, double invocations, String estimateSource,
@@ -930,6 +621,11 @@ final class LmdbEstimatorRuntime {
 		return storageAccess.rdfTermDomain(predicate);
 	}
 
+	/** Where an observation made while no operator provider exists is retained; null when the store keeps none. */
+	LmdbPendingProviderFeedback pendingFeedback() {
+		return providerView().providers().pending();
+	}
+
 	LmdbOperatorFeedbackStats feedback() {
 		return providerView().providers().feedback();
 	}
@@ -940,84 +636,31 @@ final class LmdbEstimatorRuntime {
 
 	Optional<EvaluationStatistics.FilterPassEstimate> patternFilterPass(ValueExpr condition,
 			StatementPattern pattern) {
-		return patternFilterPass(condition, pattern, null);
+		return new LmdbFilterPassEstimator(this).patternFilterPass(condition, pattern);
 	}
 
 	Optional<EvaluationStatistics.FilterPassEstimate> patternFilterPass(ValueExpr condition,
 			StatementPattern pattern, LmdbFilterReadContext readContext) {
-		return patternFilterPass(condition, pattern, readContext, Set.of());
+		return new LmdbFilterPassEstimator(this).patternFilterPass(condition, pattern, readContext);
 	}
 
 	Optional<EvaluationStatistics.FilterPassEstimate> patternFilterPass(ValueExpr condition,
 			StatementPattern pattern, LmdbFilterReadContext readContext, Set<String> externalBoundNames) {
-		try (QueryOptimizationScope ignored = pinProviderView()) {
-			return patternFilterPassInScope(condition, pattern, readContext, externalBoundNames);
-		}
+		return new LmdbFilterPassEstimator(this).patternFilterPass(condition, pattern, readContext, externalBoundNames);
 	}
 
-	private Optional<EvaluationStatistics.FilterPassEstimate> patternFilterPassInScope(ValueExpr condition,
-			StatementPattern pattern, LmdbFilterReadContext readContext, Set<String> externalBoundNames) {
-		if (condition == null || !LmdbPlanningGraphEvidence.allows(pattern)) {
-			return Optional.empty();
-		}
-		Filter synthetic = new Filter(pattern.clone(), condition.clone());
-		PlanningGraphDomains.copy(pattern, synthetic);
-		EstimateContext qualifiedContext = rootContext(synthetic, readContext).withBoundNames(externalBoundNames);
-		LmdbFilterReadContext effectiveRead = qualifiedContext.filterReadContext();
-		if (effectiveRead != null && !effectiveRead.allows(synthetic, qualifiedContext)) {
-			effectiveRead = effectiveRead.withoutOptionalLookup();
-		}
-		// Keep the historical scalar fallback intact while refusing an unconditioned new sample for an unknown
-		// conditional provider input. Refusal must also cover the inner estimate, before any heuristic relabeling.
-		BagEstimate input = estimate(pattern, effectiveRead);
-		BagEstimate output = estimateFilter(pattern, condition, input, Set.of(), EstimationTier.STANDARD, false,
-				effectiveRead);
-		// Preserve qualified source provenance before scalar ratio fallback relabels it.
-		LmdbFilterReadContext qualifiedRead = qualifiedContext.filterReadContext();
-		if (frontierSettings.mode() != FrontierEstimatorMode.AUTHORITATIVE && adaptiveEvidenceAllowed()
-				&& learned != null && qualifiedRead != null
-				&& qualifiedRead.family().ownerToken() == learned.outcomeOwnerToken()
-				&& qualifiedRead.allows(synthetic, qualifiedContext)) {
-			EvaluationStatistics.FilterPassEstimate qualified = learned.estimateQualified(valueStore(),
-					qualifiedRead.read().dataEpoch(), synthetic, qualifiedRead.read());
-			if (qualified != null && !LmdbEstimateClassification.databaseExact(output)) {
-				return Optional.of(qualified);
-			}
-		}
-		double ratio = input.rows() <= 0.0d ? (output.rows() == 0.0d ? 1.0d : Double.NaN)
-				: output.rows() / input.rows();
-		boolean exactRatio = LmdbEstimateClassification.databaseExact(input)
-				&& LmdbEstimateClassification.databaseExact(output);
-		EvaluationStatistics.FilterPassEstimate fallback = Double.isFinite(ratio) && ratio >= 0.0d && ratio <= 1.0d
-				? new EvaluationStatistics.FilterPassEstimate(ratio,
-						exactRatio
-								? EvaluationStatistics.FilterPassEstimate.Source.EXACT
-								: EvaluationStatistics.FilterPassEstimate.Source.HEURISTIC)
-				: null;
-		if (fallback != null && LmdbEstimateClassification.databaseExact(output)) {
-			return Optional.of(fallback);
-		}
-		/* Mapped statistics own filter-pass selection only when Frontier is authoritative; SHADOW observes only. */
-		EvaluationStatistics.FilterPassEstimate best = LmdbFilterPassSelection.mappedOrBestAvailable(
-				statisticsService() != null && frontierSettings.mode() == FrontierEstimatorMode.AUTHORITATIVE,
-				filters(), synthetic, pattern, fallback, adaptiveEvidenceAllowed());
-		return best.getSource() == EvaluationStatistics.FilterPassEstimate.Source.UNKNOWN
-				? Optional.empty()
-				: Optional.of(best);
-	}
-
-	private EstimateContext context(TupleExpr expression, CostContext cost, LmdbFilterReadContext readContext,
+	EstimateContext context(TupleExpr expression, CostContext cost, LmdbFilterReadContext readContext,
 			LmdbAdmittedFrontierRead admittedRead) {
 		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
 		return LmdbEstimateContextBuilder.forCost(expression, cost, rootContext(expression, readContext, admittedRead),
 				providerView().prefixes(), scope);
 	}
 
-	private EstimateContext rootContext(TupleExpr expression) {
+	EstimateContext rootContext(TupleExpr expression) {
 		return rootContext(expression, null);
 	}
 
-	private EstimateContext rootContext(TupleExpr expression, LmdbFilterReadContext readContext) {
+	EstimateContext rootContext(TupleExpr expression, LmdbFilterReadContext readContext) {
 		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
 		return LmdbEstimateContextBuilder.root(expression, snapshotVersion(),
 				leoRevision(), scope, adaptiveEvidenceAllowed())
@@ -1025,7 +668,7 @@ final class LmdbEstimatorRuntime {
 				.withReadPopulation(frontierReadPopulation(), frontierReadPlaneMask(), frontierReadSnapshotEpoch());
 	}
 
-	private EstimateContext rootContext(TupleExpr expression, LmdbFilterReadContext readContext,
+	EstimateContext rootContext(TupleExpr expression, LmdbFilterReadContext readContext,
 			LmdbAdmittedFrontierRead admittedRead) {
 		if (admittedRead != null) {
 			admittedRead.requireRuntime(this);
@@ -1046,6 +689,10 @@ final class LmdbEstimatorRuntime {
 			return;
 		}
 		if (--scope.depth <= 0) {
+			if (scope.planningMemo != null) {
+				scope.planningMemo.close();
+				scope.planningMemo = null;
+			}
 			optimizationScope.remove();
 		}
 	}

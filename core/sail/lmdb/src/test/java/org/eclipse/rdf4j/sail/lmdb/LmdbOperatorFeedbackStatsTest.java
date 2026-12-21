@@ -589,7 +589,8 @@ class LmdbOperatorFeedbackStatsTest {
 		oneObservation.observe(key, FrontierCostDimension.OUTPUT_ROWS, 100.0d, 40.0d, 1L);
 		FrontierLearningModel twoObservations = new FrontierLearningModel();
 		twoObservations.observe(key, FrontierCostDimension.OUTPUT_ROWS, 100.0d, 40.0d, 1L);
-		twoObservations.observe(key, FrontierCostDimension.SOURCE_ROWS_SCANNED, 1_000.0d, 250.0d, 1L);
+		// The second observation lands in the next half-life (4096 revisions) so that it ages the first one.
+		twoObservations.observe(key, FrontierCostDimension.SOURCE_ROWS_SCANNED, 1_000.0d, 250.0d, 4097L);
 		double actual = frontierCorrection(stats, key, FrontierCostDimension.OUTPUT_ROWS, 100.0d, false);
 		double one = oneObservation.correct(key, FrontierCostDimension.OUTPUT_ROWS, 100.0d, false).orElseThrow();
 		double two = twoObservations.correct(key, FrontierCostDimension.OUTPUT_ROWS, 100.0d, false).orElseThrow();

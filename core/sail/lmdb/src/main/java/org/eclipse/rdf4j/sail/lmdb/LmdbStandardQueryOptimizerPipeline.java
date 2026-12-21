@@ -89,11 +89,12 @@ public final class LmdbStandardQueryOptimizerPipeline implements QueryOptimizerP
 	}
 
 	static ScopeChangeOptimizer scopeOptimizer(EvaluationStrategy strategy, TripleSource tripleSource) {
-		if (strategy instanceof LmdbEvaluationStrategy) {
-			return new ScopeChangeOptimizer(strategy, tripleSource, EvaluationContract.STANDARD_ROWS);
-		}
+		// The native strategy extends the generic LMDB strategy, so it has to be tested first.
 		if (strategy instanceof LmdbNativeEvaluationStrategy) {
 			return new ScopeChangeOptimizer(strategy, tripleSource, EvaluationContract.RESTRICTIONS_ONLY);
+		}
+		if (strategy instanceof LmdbEvaluationStrategy) {
+			return new ScopeChangeOptimizer(strategy, tripleSource, EvaluationContract.STANDARD_ROWS);
 		}
 		return new ScopeChangeOptimizer(strategy, tripleSource);
 	}

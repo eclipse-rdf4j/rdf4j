@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
@@ -43,6 +44,7 @@ import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
@@ -209,7 +211,7 @@ class NativeDuplicateProjectionParameterTest {
 				new EvaluationStatistics(), false);
 		expression.setExecutionSummaryEnabled(true);
 		values.setExecutionSummaryEnabled(true);
-		org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep step = LmdbNativeAggregateCompiler.tryCompile(
+		QueryEvaluationStep step = LmdbNativeAggregateCompiler.tryCompile(
 				expression,
 				new QueryEvaluationContext.Minimal((Dataset) null), nativeStrategy, SOURCE);
 		LmdbNativePhysicalPlan physical = assertInstanceOf(LmdbNativePhysicalPlan.class, step);
@@ -222,7 +224,30 @@ class NativeDuplicateProjectionParameterTest {
 		assertFalse(path.contains(LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK), path);
 		assertFalse(path.contains("genericHostedRoot"), path);
 		assertEquals(expected, actual, "native projected bag after exact DISTINCT");
-		assertTrue(physical.nativePhysicalPlan().contains("Values"), physical::nativePhysicalPlan);
+		boolean repeatedTarget = columns.getElements()
+				.stream()
+				.map(element -> element.getProjectionAlias().orElse(element.getName()))
+				.distinct()
+				.count() < columns.getElements().size();
+		QueryEvaluationStep boundaryArgument = NativeRootPipeline.projectionBoundaryArgument(step);
+		if (repeatedTarget) {
+			// A projection naming one target twice runs under the projection boundary (NativeRootPipeline
+			// .needsSemanticProjection), with DISTINCT, ORDER and the slice applied above it in this order. The
+			// pipeline plan names its outermost stage only, so the stages are pinned instead of the VALUES leaf.
+			assertNotNull(boundaryArgument, "the projection boundary is present");
+			assertNull(expression.getStringMetricPlanned(LmdbNativeExplain.SEALED_REFUSAL),
+					"the sealed proof accepts the repeated-target projection");
+			assertTrue(path.contains("nativeProjectionBoundary"), path);
+			String stages = !ordered ? "Distinct"
+					: offset != 0L || limit >= 0L
+							? "TopK(offset=" + offset + ", limit=" + limit + ", keys=1) -> Distinct"
+							: "Order(keys=1) -> Distinct";
+			assertTrue(physical.nativePhysicalPlan().startsWith("RootPipeline(stages=[" + stages + "]"),
+					physical::nativePhysicalPlan);
+		} else {
+			assertNull(boundaryArgument, "a unique-target projection has no boundary");
+			assertTrue(physical.nativePhysicalPlan().contains("Values"), physical::nativePhysicalPlan);
+		}
 	}
 
 	private static MapBindingSet row(String name, Value value) {

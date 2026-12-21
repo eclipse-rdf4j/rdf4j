@@ -52,9 +52,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+// Pins the planner allowance to counted work so the asserted plan shape does not depend on machine load.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 public class LmdbNativeQueryExplanationTest {
 	// This class asserts interpreted-strategy internals; the IR kernel rung must stay off so it cannot absorb the
 	// shapes first (plan: plans/lmdb-native-engine/20-kernel-lowering-row.md). Since the interpreted kernel tier
@@ -238,7 +241,17 @@ public class LmdbNativeQueryExplanationTest {
 			assertThat(json).as(text).contains("strategyDecisions", "capturedAtMillis");
 			// a decision record names only the strategies its own point asked; a nested GROUP BY decision appears
 			// when the subquery is dispatched, which the duplicate-insensitive OPTIONAL prune skips entirely
-			if (!body.startsWith("?s a ex:Item OPTIONAL")) {
+			if (body.startsWith("?s a ex:Item MINUS")) {
+				// A MINUS with a sub-select on its right side is sealed (NativeSealedProjection): the right side stays
+				// a
+				// native sub-select whose GROUP BY is enumerated from an adjacency prefix run (group keys without
+				// per-row aggregation). The earlier report read the pattern directly with no NativeGroup at all; the
+				// aggregation node is now part of the report, and the rows are what the ordinary evaluator returns.
+				assertThat(json).as(text)
+						.contains("Pattern(s=?s#", "p=?p#", "o=?o#", "NativeSubquery(", "NativeGroup(",
+								"adjacencyAggregate=true");
+				assertMinusRowsEqualOrdinary();
+			} else if (!body.startsWith("?s a ex:Item OPTIONAL")) {
 				assertThat(json).as(text).contains("GROUP BY");
 			}
 		}
@@ -348,9 +361,14 @@ public class LmdbNativeQueryExplanationTest {
 
 		String rendered = explain(Explanation.Level.Optimized, query).toString();
 
+		// The planner leads the inner path with the optimizer-produced finite domain itself (a two-row VALUES leaf
+		// whose
+		// variable is the ?name pattern's object), so the ?name probes are the per-value probes an ExactDomainDrive
+		// would issue; no row is read before the domain.
 		assertThat(rendered)
 				.as("a null-rejected OPTIONAL join must become an inner path driven by the exact domain")
-				.contains("ExactDomainDrive(slot=")
+				.containsPattern("MultiJoin\\(order=\\[Values\\(rows=2\\) -> Pattern\\(s=\\?s#\\d+, p=const\\(\\d+\\), "
+						+ "o=\\?name#\\d+")
 				.doesNotContain("LeftJoin(");
 	}
 
@@ -976,7 +994,9 @@ public class LmdbNativeQueryExplanationTest {
 		assertThat(explanation.toString())
 				.contains("ExactDomainDrive(slot=")
 				.contains("arity=1")
-				.contains("nativeExactValuesProbesActual=2")
+				// the planner already intersects the finite domain with the stored items, so the absent id never
+				// reaches the probe stage: one physical probe, one match
+				.contains("nativeExactValuesProbesActual=1")
 				.contains("nativeExactValuesMatchedRowsActual=1");
 	}
 
@@ -1008,6 +1028,32 @@ public class LmdbNativeQueryExplanationTest {
 		} finally {
 			restoreProperty(previous);
 		}
+	}
+
+	private void assertMinusRowsEqualOrdinary() {
+		String query = "PREFIX ex: <" + EX
+				+ "> SELECT DISTINCT ?s WHERE { ?s a ex:Item MINUS { SELECT ?s (COUNT(?o) AS ?n)"
+				+ " WHERE { ?s ?p ?o FILTER(?s = ex:item0) } GROUP BY ?s } }";
+		java.util.Set<String> nativeRows = subjects(query);
+		String previous = System.getProperty(NATIVE_FLAG);
+		System.setProperty(NATIVE_FLAG, "false");
+		try {
+			assertThat(subjects(query)).as("native rows equal the ordinary evaluator's").isEqualTo(nativeRows);
+		} finally {
+			restoreProperty(previous);
+		}
+		assertThat(nativeRows).hasSize(3);
+	}
+
+	private java.util.Set<String> subjects(String query) {
+		java.util.Set<String> result = new java.util.TreeSet<>();
+		try (SailRepositoryConnection conn = repository.getConnection();
+				var rows = conn.prepareTupleQuery(query).evaluate()) {
+			while (rows.hasNext()) {
+				result.add(rows.next().getValue("s").stringValue());
+			}
+		}
+		return result;
 	}
 
 	private Explanation explain(Explanation.Level level, String query) {
@@ -1098,4 +1144,5 @@ public class LmdbNativeQueryExplanationTest {
 			System.setProperty(property, previous);
 		}
 	}
+
 }

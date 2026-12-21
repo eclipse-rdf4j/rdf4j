@@ -20,6 +20,6 @@ public final class FilterLearningFullReadView {
 
 	public static SailDataset open(SailStore store, IsolationLevel level) {
 		return SourceClosingSailDataset.open(
-				new UnionSailSource(store.getInferredSailSource(), store.getExplicitSailSource()), level);
+				SailBranches.union(store.getInferredSailSource(), store.getExplicitSailSource()), level);
 	}
 }

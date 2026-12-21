@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.benchmark.rio.util.ThemeDataSetGenerator.Theme;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanQualityAuditResult;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedSearchCompletionStatus;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -48,6 +49,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbBenchmarkQueryPlanTest {
 
@@ -320,6 +322,8 @@ class LmdbBenchmarkQueryPlanTest {
 
 	@Test
 	@Timeout(120)
+	// The default search stops on a 2 ms wall clock, so the number of alternatives the audit sees depends on the load.
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 	void planQualityPhysicalIdentitiesSurviveIndependentFrontierRebuilds(@TempDir File dataDir) {
 		String query = ThemeQueryCatalog.queryFor(Theme.MEDICAL_RECORDS, 3);
 		List<Long> firstFingerprints;
@@ -345,8 +349,9 @@ class LmdbBenchmarkQueryPlanTest {
 				assertTrue(first.auditResult()
 						.alternatives()
 						.stream()
-						.anyMatch(alternative -> alternative.decisionTraceJson()
-								.contains("\"guarantee\":\"MEASURE_UNBIASED\"")),
+						.anyMatch(alternative -> SAMPLED_FRONTIER_FUSIONS.stream()
+								.anyMatch(fusion -> alternative.decisionTraceJson()
+										.contains("\"estimateFusion\":\"" + fusion + "\""))),
 						"the regression must exercise sampled Frontier evidence");
 				firstFingerprints = first.auditResult()
 						.alternatives()
@@ -377,8 +382,19 @@ class LmdbBenchmarkQueryPlanTest {
 		}
 	}
 
+	/**
+	 * Mapped join and Omni finite-domain estimates are the sampled Frontier evidence. Since f99b95547f the mapped join
+	 * intervals are labelled as estimator uncertainty (SCALAR_FALLBACK guarantee, no sampling-design proof), so the
+	 * former MEASURE_UNBIASED guarantee no longer identifies them; the fusion label does.
+	 */
+	private static final List<String> SAMPLED_FRONTIER_FUSIONS = List.of("frontier_v2_mapped_join",
+			"frontier_v2_mapped_finite_domain_join", "frontier_v2_omni_finite_domain");
+
 	private static LmdbStoreConfig sampledFrontierConfig() {
+		// The foreground filter sampler has its own 2 ms wall clock; a sample cut on a loaded machine leaves the audit
+		// without sampled evidence. The test needs the sampled evidence, not the sampler's deadline.
 		return new LmdbStoreConfig("spoc,posc")
+				.setOptimizerSamplingMaxMillis(30_000L)
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 				.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L);
 	}
@@ -410,7 +426,22 @@ class LmdbBenchmarkQueryPlanTest {
 					512L * 1024L * 1024L)) {
 				assertEquals(PackedSearchCompletionStatus.EXACT_COMPLETE,
 						audit.auditResult().selectedPlanningResult().completionStatus());
-				assertTrue(audit.alternativeCount() > 1, audit.auditResult()::toString);
+				var auditResult = audit.auditResult();
+				if (audit.alternativeCount() <= 1) {
+					/*
+					 * A written join order whose right factor depends on the left prefix has no contextual price (an
+					 * isolated price is not one), so its root candidate is unranked, and unranked candidates are not
+					 * materialized under finite owner limits (this audit runs under a deadline and a retained-byte
+					 * limit). A single retained alternative is therefore legitimate only when every other root
+					 * candidate is accounted for as unranked and omitted for exactly that reason.
+					 */
+					assertEquals(auditResult.rootCandidateCount() - auditResult.dominatedCandidateCount(),
+							auditResult.alternatives().size() + auditResult.omittedUnrankedCandidateCount(),
+							auditResult::toString);
+					assertTrue(auditResult.omittedUnrankedCandidateCount() > 0, auditResult::toString);
+					assertEquals(PackedPlanQualityAuditResult.UnrankedAdmission.RESOURCE_PROOF_UNAVAILABLE,
+							auditResult.unrankedAdmission(), auditResult::toString);
+				}
 				audit.auditResult().alternatives().forEach(alternative -> {
 					String decisionTrace = alternative.decisionTraceJson();
 					assertFalse(decisionTrace.contains("\"scalarFallback\":true"), decisionTrace);

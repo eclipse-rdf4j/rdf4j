@@ -22,9 +22,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -485,6 +487,17 @@ class LmdbPhysicalReadCompositionTest {
 						VF.createLiteral(index), G);
 			}
 			connection.commit();
+		}
+		// The first commit lets the store publish its deferred RDF term domain in the background. That publication
+		// advances the publication version, so a dataset captured before it is no longer the current owner and the
+		// currentness these tests measure would depend on that race: every fixture waits for it here.
+		try {
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+		} catch (IOException | InterruptedException e) {
+			if (e instanceof InterruptedException) {
+				Thread.currentThread().interrupt();
+			}
+			throw new IllegalStateException("LMDB background maintenance did not settle after the seed commit", e);
 		}
 	}
 

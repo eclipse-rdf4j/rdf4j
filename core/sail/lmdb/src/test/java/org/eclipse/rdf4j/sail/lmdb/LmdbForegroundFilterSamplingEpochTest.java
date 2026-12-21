@@ -1013,9 +1013,10 @@ class LmdbForegroundFilterSamplingEpochTest {
 	void nestedForegroundSamplingUsesItsAlreadyAdmittedReadView(
 			@TempDir(cleanup = CleanupMode.NEVER) Path dataDirectory) throws Exception {
 		SamplingPause pause = new SamplingPause();
-		// Automatic retirement needs a leading index for every RDF position to prove an IRI is unused.
+		// Automatic retirement needs a leading index for every RDF position to prove an IRI is unused. The test pins
+		// the durable retirement queue; async cleanup (default since 08f1369ea3) spools the hints instead.
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(),
-				samplingConfig().setTripleIndexes("spoc,posc,ospc"), pause);
+				samplingConfig().setTripleIndexes("spoc,posc,ospc").setAsyncValueCleanup(false), pause);
 		SailRepository repository = new SailRepository(sail);
 		ExecutorService sampler = Executors.newSingleThreadExecutor();
 		ExecutorService writer = Executors.newSingleThreadExecutor();
@@ -1126,12 +1127,18 @@ class LmdbForegroundFilterSamplingEpochTest {
 		}
 	}
 
+	/**
+	 * A missing subject or predicate leading index leaves an IRI unprovable. A missing object leading index does not
+	 * when a predicate-object index exists: absence as an object is then proven by bounded predicate/object prefix
+	 * seeks (08f1369ea3, pinned by TripleStorePoLivenessTest), so "spoc,posc" is not part of this list.
+	 */
 	@ParameterizedTest
-	@ValueSource(strings = { "spoc,posc", "spoc,ospc", "posc,ospc" })
+	@ValueSource(strings = { "spoc,ospc", "posc,ospc" })
 	void missingLeadingIndexKeepsRetirementsDurableUntilExplicitRecovery(String indexes,
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
+		// Durable retirement queue contract; async cleanup (default since 08f1369ea3) spools the hints instead.
 		ProbeLmdbStore sail = new ProbeLmdbStore(directory.toFile(),
-				samplingConfig().setTripleIndexes(indexes), new SamplingPause());
+				samplingConfig().setTripleIndexes(indexes).setAsyncValueCleanup(false), new SamplingPause());
 		SailRepository repository = new SailRepository(sail);
 		try {
 			repository.init();
@@ -1174,6 +1181,59 @@ class LmdbForegroundFilterSamplingEpochTest {
 			assertEquals(LmdbValue.UNKNOWN_ID, sail.valueStore().getId(subject),
 					"explicit exhaustive recovery must reclaim the released, unused owner");
 			assertFalse(sail.valueStore().hasRetiredIds(), "explicit recovery must finish this finite durable backlog");
+			assertEquals(objectId, sail.valueStore().getId(object), "a shared live child must retain its mapping");
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				assertTrue(connection.hasStatement(keeper, NAME, object, false));
+				assertTrue(connection.hasStatement(keeper, ANCHOR, object, false));
+				assertFalse(connection.hasStatement(subject, NAME, object, false));
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void predicateObjectIndexProvesAbsentObjectsSoRetirementsDrainAutomaticallyAfterThePinnedViewCloses(
+			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
+		// Durable retirement queue contract; async cleanup (default since 08f1369ea3) spools the hints instead.
+		ProbeLmdbStore sail = new ProbeLmdbStore(directory.toFile(),
+				samplingConfig().setTripleIndexes("spoc,posc").setAsyncValueCleanup(false), new SamplingPause());
+		SailRepository repository = new SailRepository(sail);
+		try {
+			repository.init();
+			awaitSamplingInitialization(sail);
+			assertTrue(sail.valueStore().hasTrustedReferenceCounts(), "the fresh fixture must have exact owner counts");
+			SeededTerms seeded = seedMatchedRows(repository, sail, 1);
+			IRI subject = seeded.subjectsById().values().iterator().next();
+			Literal object = seeded.namesById().values().iterator().next();
+			IRI keeper = SimpleValueFactory.getInstance().createIRI("urn:test:sparse-retirement-keeper");
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				connection.begin(IsolationLevels.NONE);
+				connection.add(keeper, NAME, object);
+				connection.commit();
+			}
+			long subjectId = sail.valueStore().getId(subject);
+			long objectId = sail.valueStore().getId(object);
+			LmdbSailStore backing = sail.getBackingStore();
+			try (LmdbSailStore.DatasetAdmission old = backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ,
+					null)) {
+				try (SailRepositoryConnection connection = repository.getConnection()) {
+					connection.begin(IsolationLevels.NONE);
+					connection.remove(subject, NAME, object);
+					connection.commit();
+				}
+				assertEquals(subjectId, sail.valueStore().getId(old.view().valueSnapshot(), subject),
+						"the pinned dictionary snapshot must retain the removed owner");
+				assertTrue(sail.valueStore().hasRetiredIds(), "the removed owner must be durable while pinned");
+			}
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				connection.begin(IsolationLevels.NONE);
+				connection.add(keeper, ANCHOR, object);
+				connection.commit();
+			}
+			assertEquals(LmdbValue.UNKNOWN_ID, sail.valueStore().getId(subject),
+					"subject and predicate leading indexes plus predicate-object seeks prove the IRI unused");
+			assertFalse(sail.valueStore().hasRetiredIds(), "automatic maintenance must finish this finite backlog");
 			assertEquals(objectId, sail.valueStore().getId(object), "a shared live child must retain its mapping");
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				assertTrue(connection.hasStatement(keeper, NAME, object, false));

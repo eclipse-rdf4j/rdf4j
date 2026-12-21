@@ -196,7 +196,11 @@ class ValueStoreCacheTest {
 
 	@Test
 	void datatypeLookupIsCachedAcrossValueCacheCollisions(@TempDir File dataDir) throws Exception {
-		LmdbStoreConfig config = new LmdbStoreConfig().setValueCacheSize(1).setInlineLiterals(false);
+		// The value cache is four-way set associative since GH-6498 (65f86cc5d0): a size of one is a single set of
+		// four ways, so the datatype and both literals no longer collide. A switched-off value cache (size 0) is the
+		// deterministic form of "the value cache cannot keep the datatype"; the separate datatype cache must still
+		// make the second lookup free.
+		LmdbStoreConfig config = new LmdbStoreConfig().setValueCacheSize(0).setInlineLiterals(false);
 		CountingValueStore valueStore = new CountingValueStore(dataDir, config);
 		try {
 			IRI datatype = valueStore.createIRI("urn:example:datatype");
@@ -222,11 +226,21 @@ class ValueStoreCacheTest {
 		}
 	}
 
+	/**
+	 * The datatype cache serves a dictionary where the datatype of a literal is an ordinary record that every decoded
+	 * literal refers to: format 2. With core-datatype literal references (format 7) an xsd:* literal carries its
+	 * datatype in its ID and decoding it needs no datatype lookup at all, so the premise exists only in format 2. The
+	 * value cache is switched off (size 0) so that it cannot keep the datatype either (it is four-way set associative
+	 * since GH-6498, 65f86cc5d0, so a size of one no longer collides).
+	 */
 	@Test
 	void datatypeLookupCachesCoreDatatypeAcrossValueCacheCollisions(@TempDir File dataDir) throws Exception {
-		LmdbStoreConfig config = new LmdbStoreConfig().setValueCacheSize(1).setInlineLiterals(false);
-		CountingValueStore valueStore = new CountingValueStore(dataDir, config);
+		LmdbStoreConfig config = new LmdbStoreConfig().setValueCacheSize(0).setInlineLiterals(false);
+		StoreProperties properties = new StoreProperties(dataDir);
+		properties.setVersion(Integer.toString(LmdbStoreFormat.LEGACY_VERSION));
+		CountingValueStore valueStore = new CountingValueStore(dataDir, properties, config);
 		try {
+			assertEquals(LmdbStoreFormat.LEGACY_VERSION, valueStore.getFormat().getVersion());
 			Literal firstLiteral = valueStore.createLiteral("1", CoreDatatype.XSD.INT);
 			Literal secondLiteral = valueStore.createLiteral("2", CoreDatatype.XSD.INT);
 			valueStore.startTransaction(true);
@@ -315,6 +329,10 @@ class ValueStoreCacheTest {
 
 		private CountingValueStore(File dir, LmdbStoreConfig config) throws IOException {
 			super(dir, config);
+		}
+
+		private CountingValueStore(File dir, StoreProperties properties, LmdbStoreConfig config) throws IOException {
+			super(dir, properties, config);
 		}
 
 		@Override

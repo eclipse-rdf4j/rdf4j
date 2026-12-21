@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestSystemProperties;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -130,89 +131,91 @@ class LmdbNativeHavingGuardTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
-	@SetSystemProperty(key = "rdf4j.lmdb.nativeQueryEngine.enabled", value = "true")
-	@SetSystemProperty(key = LmdbNativeKernelLowering.HAVING_SINK_PROPERTY, value = "true")
-	@SetSystemProperty(key = LmdbNativeKernelLowering.SCAN_SOURCES_PROPERTY, value = "true")
-	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
 	void countGuardPreservesEarlierHavingFailure(boolean earlierCountGuard, @TempDir Path directory) {
-		String functionUri = "urn:rdf4j:test:fatal-having-guard";
-		String singletonGroup = "urn:single";
-		var expectedFailure = new IllegalStateException("Reached HAVING for the singleton group");
-		Function callback = new Function() {
-			@Override
-			public String getURI() {
-				return functionUri;
-			}
-
-			@Override
-			public Determinism getDeterminism() {
-				return Determinism.VOLATILE;
-			}
-
-			@Override
-			public Value evaluate(ValueFactory factory, Value... arguments) {
-				if (singletonGroup.equals(arguments[0].stringValue())) {
-					throw expectedFailure;
+		// Set and restored by hand: the annotation on a parameterized test left the value set after the class.
+		try (LmdbTestSystemProperties ignored = LmdbTestSystemProperties.set("rdf4j.lmdb.nativeQueryEngine.enabled",
+				"true", LmdbNativeKernelLowering.HAVING_SINK_PROPERTY, "true",
+				LmdbNativeKernelLowering.SCAN_SOURCES_PROPERTY, "true", LmdbNativeKernelInterpreter.ENABLED_PROPERTY,
+				"true")) {
+			String functionUri = "urn:rdf4j:test:fatal-having-guard";
+			String singletonGroup = "urn:single";
+			var expectedFailure = new IllegalStateException("Reached HAVING for the singleton group");
+			Function callback = new Function() {
+				@Override
+				public String getURI() {
+					return functionUri;
 				}
-				return factory.createLiteral(true);
-			}
-		};
-		FunctionRegistry registry = FunctionRegistry.getInstance();
-		Function previous = registry.get(functionUri).orElse(null);
-		registry.add(callback);
-		var repository = new SailRepository(new LmdbStore(directory.toFile(),
-				new LmdbStoreConfig("spoc,ospc,psoc,posc").setNativeEvaluationEnabled(true)
-						.setDirectAdjacencyEnabled(false)));
-		try {
-			repository.init();
-			try (var connection = repository.getConnection()) {
-				var factory = connection.getValueFactory();
-				var edge = factory.createIRI("urn:edge");
-				var singleton = factory.createIRI(singletonGroup);
-				var pair = factory.createIRI("urn:pair");
-				var middle1 = factory.createIRI("urn:middle1");
-				var middle2 = factory.createIRI("urn:middle2");
-				var end = factory.createIRI("urn:end");
-				connection.begin();
-				connection.add(singleton, edge, middle1);
-				connection.add(pair, edge, middle1);
-				connection.add(pair, edge, middle2);
-				connection.add(middle1, edge, end);
-				connection.add(middle2, edge, end);
-				connection.commit();
 
-				// Attach HAVING directly to the group to exercise the kernel guard through the public algebra API.
-				var input = new Join(
-						new StatementPattern(Var.of("s"), Var.of("_p1", edge), Var.of("mid")),
-						new StatementPattern(Var.of("mid"), Var.of("_p2", edge), Var.of("o")));
-				var group = new Group(input, List.of("s"), List.of(new GroupElem("n", new Count(null, false))));
-				var weaker = new Compare(Var.of("n"), new ValueConstant(factory.createLiteral(0)),
-						Compare.CompareOp.GT);
-				var stronger = new Compare(Var.of("n"), new ValueConstant(factory.createLiteral(1)),
-						Compare.CompareOp.GT);
-				var call = new FunctionCall(functionUri, Var.of("s"));
-				var condition = new And(earlierCountGuard ? new And(weaker, call) : call, stronger);
-				var having = new Filter(group, condition);
-				having.setConditionBindingScope(Filter.ConditionBindingScope.ALL);
-				var projection = new Projection(having,
-						new ProjectionElemList(new ProjectionElem("s"), new ProjectionElem("n")), false);
-				var query = new SailTupleQuery(new ParsedTupleQuery(new QueryRoot(projection)), connection);
-				query.setLmdbResultCacheRequested(false);
-				query.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED);
+				@Override
+				public Determinism getDeterminism() {
+					return Determinism.VOLATILE;
+				}
 
-				long opened = KernelExecutionTestAccess.aggOpened();
-				Throwable failure = catchThrowable(() -> QueryResults.asList(query.evaluate()));
-				assertThat(KernelExecutionTestAccess.aggOpened()).as("interpreted aggregate kernel opened")
-						.isGreaterThan(opened);
-				assertThat(failure).isSameAs(expectedFailure);
-			}
-		} finally {
+				@Override
+				public Value evaluate(ValueFactory factory, Value... arguments) {
+					if (singletonGroup.equals(arguments[0].stringValue())) {
+						throw expectedFailure;
+					}
+					return factory.createLiteral(true);
+				}
+			};
+			FunctionRegistry registry = FunctionRegistry.getInstance();
+			Function previous = registry.get(functionUri).orElse(null);
+			registry.add(callback);
+			var repository = new SailRepository(new LmdbStore(directory.toFile(),
+					new LmdbStoreConfig("spoc,ospc,psoc,posc").setNativeEvaluationEnabled(true)
+							.setDirectAdjacencyEnabled(false)));
 			try {
-				repository.shutDown();
+				repository.init();
+				try (var connection = repository.getConnection()) {
+					var factory = connection.getValueFactory();
+					var edge = factory.createIRI("urn:edge");
+					var singleton = factory.createIRI(singletonGroup);
+					var pair = factory.createIRI("urn:pair");
+					var middle1 = factory.createIRI("urn:middle1");
+					var middle2 = factory.createIRI("urn:middle2");
+					var end = factory.createIRI("urn:end");
+					connection.begin();
+					connection.add(singleton, edge, middle1);
+					connection.add(pair, edge, middle1);
+					connection.add(pair, edge, middle2);
+					connection.add(middle1, edge, end);
+					connection.add(middle2, edge, end);
+					connection.commit();
+
+					// Attach HAVING directly to the group to exercise the kernel guard through the public algebra API.
+					var input = new Join(
+							new StatementPattern(Var.of("s"), Var.of("_p1", edge), Var.of("mid")),
+							new StatementPattern(Var.of("mid"), Var.of("_p2", edge), Var.of("o")));
+					var group = new Group(input, List.of("s"), List.of(new GroupElem("n", new Count(null, false))));
+					var weaker = new Compare(Var.of("n"), new ValueConstant(factory.createLiteral(0)),
+							Compare.CompareOp.GT);
+					var stronger = new Compare(Var.of("n"), new ValueConstant(factory.createLiteral(1)),
+							Compare.CompareOp.GT);
+					var call = new FunctionCall(functionUri, Var.of("s"));
+					var condition = new And(earlierCountGuard ? new And(weaker, call) : call, stronger);
+					var having = new Filter(group, condition);
+					having.setConditionBindingScope(Filter.ConditionBindingScope.ALL);
+					var projection = new Projection(having,
+							new ProjectionElemList(new ProjectionElem("s"), new ProjectionElem("n")), false);
+					var query = new SailTupleQuery(new ParsedTupleQuery(new QueryRoot(projection)), connection);
+					query.setLmdbResultCacheRequested(false);
+					query.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED);
+
+					long opened = KernelExecutionTestAccess.aggOpened();
+					Throwable failure = catchThrowable(() -> QueryResults.asList(query.evaluate()));
+					assertThat(KernelExecutionTestAccess.aggOpened()).as("interpreted aggregate kernel opened")
+							.isGreaterThan(opened);
+					assertThat(failure).isSameAs(expectedFailure);
+				}
 			} finally {
-				registry.remove(callback);
-				if (previous != null) {
-					registry.add(previous);
+				try {
+					repository.shutDown();
+				} finally {
+					registry.remove(callback);
+					if (previous != null) {
+						registry.add(previous);
+					}
 				}
 			}
 		}

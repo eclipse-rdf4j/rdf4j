@@ -15,7 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-final class LmdbEstimateAuditQueryCorpus {
+public final class LmdbEstimateAuditQueryCorpus {
 
 	private static final int QUERY_COUNT = 300;
 	private static final String PREFIXES = """
@@ -30,7 +30,7 @@ final class LmdbEstimateAuditQueryCorpus {
 	private LmdbEstimateAuditQueryCorpus() {
 	}
 
-	static List<AuditQuery> generatedQueries() {
+	public static List<AuditQuery> generatedQueries() {
 		List<AuditQuery> queries = new ArrayList<>(QUERY_COUNT);
 		for (int i = 0; i < QUERY_COUNT; i++) {
 			queries.add(new AuditQuery("audit-q" + i, stampedQuery(i), tags(i)));
@@ -509,6 +509,6 @@ final class LmdbEstimateAuditQueryCorpus {
 		return DIAGNOSES[Math.floorMod(index, DIAGNOSES.length)];
 	}
 
-	record AuditQuery(String id, String sparql, Set<String> tags) {
+	public record AuditQuery(String id, String sparql, Set<String> tags) {
 	}
 }

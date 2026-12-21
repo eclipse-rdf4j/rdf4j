@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -50,7 +51,7 @@ class LmdbNativeLexicalOptionalConditionTest {
 
 	@Test
 	void projectedRightConditionSeesMergedLeftBindings() {
-		assertCase(new Case("left-dependent condition", LEFT, RIGHT, "?candidate = ?seed", COLUMNS,
+		assertCase(new Case("PLAN_RECIPE", "left-dependent condition", LEFT, RIGHT, "?candidate = ?seed", COLUMNS,
 				List.of("a|a", "b|b")));
 	}
 
@@ -63,38 +64,38 @@ class LmdbNativeLexicalOptionalConditionTest {
 		String emptyBranch = "{ VALUES ?candidate { :c } ?candidate :available true }";
 		String matchingBranch = "{ VALUES ?candidate { :a :b } ?candidate :available true }";
 		return Stream.of(
-				new Case("false after the merge", LEFT, RIGHT,
+				new Case("EXPRESSION_CLASS:Prepared", "false after the merge", LEFT, RIGHT,
 						"?candidate = ?seed && STRLEN(STR(?seed)) < 0", COLUMNS,
 						List.of("a|UNBOUND", "b|UNBOUND")),
-				new Case("unbound condition is rejection", LEFT, RIGHT,
+				new Case("CONDITION_NAME", "unbound condition is rejection", LEFT, RIGHT,
 						"?candidate = ?seed && ?missing = ?seed", COLUMNS,
 						List.of("a|UNBOUND", "b|UNBOUND")),
-				new Case("condition type error is rejection", LEFT, RIGHT,
+				new Case("EXPRESSION_CLASS:Prepared", "condition type error is rejection", LEFT, RIGHT,
 						"?candidate = ?seed && xsd:integer(STR(?seed)) > 0", COLUMNS,
 						List.of("a|UNBOUND", "b|UNBOUND")),
-				new Case("mixed matching and missing left keys",
+				new Case("PLAN_RECIPE", "mixed matching and missing left keys",
 						"VALUES ?seed { :a :c } ?request :seed ?seed .", RIGHT, "?candidate = ?seed", COLUMNS,
 						List.of("a|a", "c|UNBOUND")),
-				new Case("empty independent operand", LEFT,
+				new Case("PLAN_RECIPE", "empty independent operand", LEFT,
 						"{ SELECT ?candidate WHERE { VALUES ?candidate { :c } ?candidate :available true } }",
 						"?candidate = ?seed", COLUMNS, List.of("a|UNBOUND", "b|UNBOUND")),
-				new Case("union preserves duplicate right solutions", LEFT, duplicateRight,
+				new Case("PLAN_RECIPE", "union preserves duplicate right solutions", LEFT, duplicateRight,
 						"?candidate = ?seed", COLUMNS, List.of("a|a", "a|a", "b|b")),
-				new Case("empty union branch first", LEFT,
+				new Case("PLAN_RECIPE", "empty union branch first", LEFT,
 						"{ SELECT ?candidate WHERE { " + emptyBranch + " UNION " + matchingBranch + " } }",
 						"?candidate = ?seed", COLUMNS, List.of("a|a", "b|b")),
-				new Case("empty union branch last", LEFT,
+				new Case("PLAN_RECIPE", "empty union branch last", LEFT,
 						"{ SELECT ?candidate WHERE { " + matchingBranch + " UNION " + emptyBranch + " } }",
 						"?candidate = ?seed", COLUMNS, List.of("a|a", "b|b")),
-				new Case("shared names are checked before condition acceptance",
+				new Case("PLAN_RECIPE", "shared names are checked before condition acceptance",
 						"VALUES (?seed ?candidate) { (:a :a) (:b :a) } ?request :seed ?seed .", payloadRight,
 						"?candidate = ?seed", List.of("seed", "candidate", "payload"),
 						List.of("a|a|present", "b|a|UNBOUND")),
-				new Case("unbound shared left name accepts a compatible right value",
+				new Case("PLAN_RECIPE", "unbound shared left name accepts a compatible right value",
 						"VALUES (?seed ?candidate) { (:a UNDEF) (:b :a) } ?request :seed ?seed .", payloadRight,
 						"?candidate = ?seed", List.of("seed", "candidate", "payload"),
 						List.of("a|a|present", "b|a|UNBOUND")),
-				new Case("repeated outer keys retain multiplicity and null extension",
+				new Case("PLAN_RECIPE", "repeated outer keys retain multiplicity and null extension",
 						"VALUES ?seed { :a :a :b :c } ?request :seed ?seed .", RIGHT, "?candidate = ?seed", COLUMNS,
 						List.of("a|a", "a|a", "b|b", "c|UNBOUND")));
 	}
@@ -119,7 +120,7 @@ class LmdbNativeLexicalOptionalConditionTest {
 				  FILTER (xsd:integer(?raw) > 0 && BOUND(?nested))
 				}
 				""";
-		assertCase(new Case("nested OPTIONAL/EXISTS merged-pair condition",
+		assertCase(new Case("EXPRESSION_CLASS:Exists", "nested OPTIONAL/EXISTS merged-pair condition",
 				"VALUES ?seed { :a :b :c } ?request :seed ?seed .", RIGHT, condition, COLUMNS,
 				List.of("a|a", "b|UNBOUND", "c|UNBOUND")));
 	}
@@ -140,17 +141,24 @@ class LmdbNativeLexicalOptionalConditionTest {
 				  }
 				} GROUP BY ?seed
 				""";
-		assertQuery(query, List.of("seed", "rows", "stamps"), List.of("a|2|1", "b|1|1", "c|1|0"));
+		assertQuery(query, List.of("seed", "rows", "stamps"), List.of("a|2|1", "b|1|1", "c|1|0"), null);
 	}
 
 	private void assertCase(Case scenario) {
 		String query = PREFIXES + "SELECT " + String.join(" ", scenario.columns.stream().map(n -> "?" + n).toList())
 				+ " WHERE { " + scenario.left + " OPTIONAL { " + scenario.right
 				+ " FILTER (" + scenario.condition + ") } }";
-		assertQuery(query, scenario.columns, scenario.expected);
+		assertQuery(query, scenario.columns, scenario.expected, scenario.refusal);
 	}
 
-	private void assertQuery(String query, List<String> columns, List<String> expected) {
+	/**
+	 * @param refusal null when the query's argument has a proved row origin (an aggregate root), so the independent
+	 *                native lexical OPTIONAL runs; otherwise the first refusal the sealed projection proof records. A
+	 *                projection over a sub-select OPTIONAL runs under the projection boundary: the sealed proof
+	 *                excludes every lexical OPTIONAL (shape matrix: "subselect: inside an optional" is refused with
+	 *                PLAN_OPTIONAL), and the ordinary evaluator runs the OPTIONAL over native leaves.
+	 */
+	private void assertQuery(String query, List<String> columns, List<String> expected, String refusal) {
 		String previousNative = System.getProperty(NATIVE_FLAG);
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc");
 		config.setNativeEvaluationEnabled(true);
@@ -181,11 +189,23 @@ class LmdbNativeLexicalOptionalConditionTest {
 			try (var connection = repository.getConnection()) {
 				telemetry = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
 			}
-			assertTrue(telemetry.contains("LexicalHashLeftJoin"),
-					() -> "the real projected operand must select the independent native lexical OPTIONAL\n"
-							+ query + "\n" + telemetry);
+			if (refusal == null) {
+				assertTrue(telemetry.contains("LexicalHashLeftJoin"),
+						() -> "the proved-origin operand must select the independent native lexical OPTIONAL\n"
+								+ query + "\n" + telemetry);
+			} else {
+				assertTrue(telemetry.contains("nativeProjectionBoundary"),
+						() -> "the projection boundary must own the projection\n" + query + "\n" + telemetry);
+				assertEquals(null, SealedDifferentialFixture.sealedLine(telemetry),
+						() -> "the sealed proof must not admit a lexical OPTIONAL\n" + query + "\n" + telemetry);
+				assertEquals(refusal, SealedDifferentialFixture.refusal(telemetry),
+						() -> "the first sealed-proof refusal\n" + query + "\n" + telemetry);
+				assertFalse(telemetry.contains("LexicalHashLeftJoin") || telemetry.contains("LexicalReplayLeftJoin"),
+						() -> "the ordinary evaluator runs the OPTIONAL, not the native lexical arm\n" + query + "\n"
+								+ telemetry);
+			}
 			assertTrue(NATIVE_EXECUTION.matcher(telemetry).find(),
-					() -> "the reported native OPTIONAL must execute\n" + query + "\n" + telemetry);
+					() -> "the native leaves of the query must execute\n" + query + "\n" + telemetry);
 			assertEquals(expected, nativeRows, () -> query + "\n" + telemetry);
 			assertEquals(standard, nativeRows, "native and standard execution preserve the same solution bag");
 		} finally {
@@ -219,7 +239,7 @@ class LmdbNativeLexicalOptionalConditionTest {
 		return result;
 	}
 
-	private record Case(String name, String left, String right, String condition, List<String> columns,
+	private record Case(String refusal, String name, String left, String right, String condition, List<String> columns,
 			List<String> expected) {
 		@Override
 		public String toString() {

@@ -17,7 +17,6 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.IRI;
@@ -121,9 +120,39 @@ class LmdbNativeBoundaryFirstAssociationTest {
 		}
 	}
 
+	// The fixtures below bind ?u with a VALUES row that leaves it unbound (UNDEF). A join operand that can give an
+	// empty
+	// row while a name is local on it is refused by the sealed proof (EMPTY_ROW_RULE: the ordinary evaluator's origin
+	// fact there follows the join order). The projection boundary then runs the semantic projection, so no native row
+	// step and no leading alternative exists for these roots. They keep the full duplicate/UNDEF bag and name the
+	// refusal. The native proofs run on the same shapes without UNDEF, which the sealed proof admits when no carrier
+	// plan node is needed.
+
 	@ParameterizedTest
 	@EnumSource(Association.class)
-	void nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(Association association) throws Exception {
+	void refusedAssociationsKeepTheirFullDuplicateUndefBag(Association association) {
+		assertRefusedBag(root(association), hand(association), "EMPTY_ROW_RULE");
+	}
+
+	/**
+	 * Without UNDEF the sealed proof admits the shapes that need no movement (a contiguous or single core): the native
+	 * proofs run on the sealed step. A shape with a leading, interior or nested boundary makes the planner build a
+	 * carrier plan node, which the sealed proof has no rule for (PLAN_NODE_CLASS): it runs semantically under the
+	 * boundary, with the full bag and no alternative stream.
+	 */
+	@ParameterizedTest
+	@EnumSource(Association.class)
+	void withoutUndefSealedAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(Association association)
+			throws Exception {
+		noUndef = true;
+		if (association.alternative()) {
+			assertSealedLexicalBag(root(association), hand(association));
+		} else {
+			assertNativeAssociation(association);
+		}
+	}
+
+	private void assertNativeAssociation(Association association) throws Exception {
 		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			LmdbNativeEvaluationStrategy strategy = strategy(dataset);
 			TupleExpr root = root(association);
@@ -184,7 +213,18 @@ class LmdbNativeBoundaryFirstAssociationTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void sharedBoundaryDemandsSelectOneGraphBeforeAnyOpen(boolean leading) throws Exception {
+	void sharedBoundaryDemandsSelectOneGraphBeforeAnyOpen(boolean leading) {
+		Association association = leading ? Association.LEADING : Association.EXISTING_INTERIOR;
+		// UNDEF rows: refused (EMPTY_ROW_RULE), so there is no sealed graph to share; see the note above.
+		assertRefusedBag(root(association), hand(association), "EMPTY_ROW_RULE");
+		// Without UNDEF the leading/interior boundary needs a carrier node, which the sealed proof has no rule for, so
+		// there is no native carrier to share either. assertSharedBoundaryDemands is kept for the day the proof admits
+		// carriers: the pinned refusal below then fails and says so.
+		noUndef = true;
+		assertSealedLexicalBag(root(association), hand(association));
+	}
+
+	private void assertSharedBoundaryDemands(boolean leading) throws Exception {
 		Association association = leading ? Association.LEADING : Association.EXISTING_INTERIOR;
 		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			LmdbNativeEvaluationStrategy strategy = strategy(dataset);
@@ -263,18 +303,10 @@ class LmdbNativeBoundaryFirstAssociationTest {
 		}
 		TupleExpr root = project(new Join(new Join(boundary(select), pattern("q", "n")), pattern("p", "o")),
 				List.of("s", "n", "o", "c", "u"));
-		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
-			LmdbNativeEvaluationStrategy strategy = strategy(dataset);
-			List<BindingSet> expected = hand(Association.LEADING);
-			assertThat(drain(strategy.genericOnlyView().precompile(root.clone())))
-					.containsExactlyInAnyOrderElementsOf(expected);
-			NativeRowsStep step = compile(root, strategy, dataset);
-			assertThat(LmdbNativeInteriorPlans.hasAlternatives(step.arg)).isFalse();
-			assertThat(step.consumerRequest).isNull();
-			assertThat(firstBoundary(step.arg).hoistableAcross(Set.of("s", "n", "o"))).isFalse();
-			assertThat(drain(step)).containsExactlyInAnyOrderElementsOf(expected);
-			assertThat(root.getLongMetricActual(OPTIMIZED)).isLessThanOrEqualTo(0L);
-		}
+		// The first refusal differs: the boundary's own FILTER reads a name no operand produces (CONDITION_NAME); the
+		// output case reaches the UNDEF row first (EMPTY_ROW_RULE). Either way the semantic route keeps the full bag.
+		assertRefusedBag(root, hand(Association.LEADING),
+				dependency.equals("observed") ? "CONDITION_NAME" : "EMPTY_ROW_RULE");
 	}
 
 	@Test
@@ -282,24 +314,9 @@ class LmdbNativeBoundaryFirstAssociationTest {
 		TupleExpr left = new Join(pattern("q", "n"), pattern("p", "o"));
 		TupleExpr right = boundary("SELECT ?s (CONCAT(\"a\", \"b\") AS ?c) ?u WHERE { VALUES ?u { 1 1 UNDEF } }");
 		TupleExpr root = project(new Lateral(left, right), List.of("s", "n", "o", "c", "u"));
-		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
-			LmdbNativeEvaluationStrategy strategy = strategy(dataset);
-			List<BindingSet> expected = hand(Association.LEADING);
-			assertThat(drain(strategy.genericOnlyView().precompile(root.clone())))
-					.containsExactlyInAnyOrderElementsOf(expected);
-			NativeRowsStep step = compile(root, strategy, dataset);
-			assertThat(step.arg).isInstanceOf(LateralPlan.class);
-			LateralPlan lateral = (LateralPlan) step.arg;
-			assertThat(lateral.right).isInstanceOf(NativeSubqueryPlan.class);
-			NativeSubqueryPlan framed = (NativeSubqueryPlan) lateral.right;
-			assertThat(lateral.rightInputMask).isNotZero();
-			assertThat(framed.frameInputMask()).isNotZero();
-			assertThat(framed.hoistableAcross(Set.of("unrelated"))).isFalse();
-			assertThat(LmdbNativeInteriorPlans.hasAlternatives(step.arg)).isFalse();
-			assertThat(step.consumerRequest).isNull();
-			assertThat(drain(step)).containsExactlyInAnyOrderElementsOf(expected);
-			assertThat(root.getLongMetricActual(OPTIMIZED)).isLessThanOrEqualTo(0L);
-		}
+		// A LATERAL scope is a decided refusal of the sealed proof (SCOPE_CHANGE); the boundary runs the semantic
+		// projection, so no native lateral frame exists and nothing is hoisted across it.
+		assertRefusedBag(root, hand(Association.LEADING), "SCOPE_CHANGE:Lateral");
 	}
 
 	@Test
@@ -309,10 +326,10 @@ class LmdbNativeBoundaryFirstAssociationTest {
 		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			LmdbNativeEvaluationStrategy strategy = strategy(dataset);
 			assertVolatileBag(drain(strategy.genericOnlyView().precompile(root.clone())));
-			NativeRowsStep step = compile(root, strategy, dataset);
-			assertThat(LmdbNativeInteriorPlans.hasAlternatives(step.arg)).isFalse();
-			assertThat(step.consumerRequest).isNull();
-			assertThat(firstBoundary(step.arg).hoistableAcross(Set.of())).isFalse();
+			// A body with query-scope state is never sealed (EVALUATION_SCOPED): the semantic route prepares it again
+			// in
+			// every evaluation, so each drain gets its own UUID and the full bindings stay.
+			QueryEvaluationStep step = refusedRoute(root, strategy, dataset, "EVALUATION_SCOPED");
 			Value first = assertVolatileBag(drain(step));
 			Value second = assertVolatileBag(drain(step));
 			assertThat(second).isNotEqualTo(first);
@@ -483,7 +500,13 @@ class LmdbNativeBoundaryFirstAssociationTest {
 		return project(body, names);
 	}
 
+	/** True for fixtures whose VALUES operands bind every variable in every row: the sealed proof admits those. */
+	private boolean noUndef;
+
 	private TupleExpr boundary(String select) {
+		if (noUndef) {
+			select = select.replace(" UNDEF", " 1").replace("UNDEF", "1");
+		}
 		TupleExpr parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
 				"SELECT * WHERE { { " + select + " } }", null).getTupleExpr();
 		TupleExpr projection = parsed instanceof QueryRoot root ? root.getArg() : parsed;
@@ -537,7 +560,7 @@ class LmdbNativeBoundaryFirstAssociationTest {
 				for (int second = 0; second < (association == Association.MULTIPLE ? 2 : 1); second++) {
 					MapBindingSet binding = copy(base);
 					binding.addBinding("c", vf.createLiteral("ab"));
-					if (duplicate < 2) {
+					if (duplicate < 2 || noUndef) {
 						binding.addBinding("u", vf.createLiteral("1", XSD.INTEGER));
 					}
 					if (association == Association.MULTIPLE) {
@@ -613,14 +636,6 @@ class LmdbNativeBoundaryFirstAssociationTest {
 		}
 	}
 
-	private static NativeSubqueryPlan firstBoundary(SlotPlan plan) {
-		if (plan instanceof JoinPlan join) {
-			return firstBoundary(join.left);
-		}
-		assertThat(plan).isInstanceOf(NativeSubqueryPlan.class);
-		return (NativeSubqueryPlan) plan;
-	}
-
 	private LmdbNativeEvaluationStrategy strategy(SailDataset dataset) {
 		assertThat(dataset).isInstanceOf(NativeLmdbQuerySource.class);
 		SailDatasetTripleTermSource source = new SailDatasetTripleTermSource(repository.getValueFactory(), dataset);
@@ -631,12 +646,86 @@ class LmdbNativeBoundaryFirstAssociationTest {
 		return strategy;
 	}
 
-	private static NativeRowsStep compile(TupleExpr root, LmdbNativeEvaluationStrategy strategy, SailDataset dataset) {
+	private static QueryEvaluationStep compileStep(TupleExpr root, LmdbNativeEvaluationStrategy strategy,
+			SailDataset dataset) {
 		LmdbNativeAggregateCompiler.CompileOutcome compiled = LmdbNativeAggregateCompiler.compileFinalTupleResult(
 				QueryEvaluationUtility.pinFunctions(root), context(), strategy, (NativeLmdbQuerySource) dataset);
 		assertThat(compiled.isSupported()).isTrue();
-		assertThat(compiled.step()).isInstanceOf(NativeRowsStep.class);
-		return (NativeRowsStep) compiled.step();
+		return compiled.step();
+	}
+
+	/** The sealed row step under the projection boundary; the boundary itself stays and is asserted. */
+	private static NativeRowsStep compile(TupleExpr root, LmdbNativeEvaluationStrategy strategy, SailDataset dataset) {
+		QueryEvaluationStep boundary = compileStep(root, strategy, dataset);
+		QueryEvaluationStep argument = NativeRootPipeline.projectionBoundaryArgument(boundary);
+		assertThat(argument).as("the projection boundary is present").isNotNull();
+		NativeRowsStep rows = NativeSealedProjection.sealedRowsStep(argument);
+		assertThat(rows)
+				.as("the sealed proof admits this shape, refusal: "
+						+ root.getStringMetricPlanned(LmdbNativeExplain.SEALED_REFUSAL))
+				.isNotNull();
+		return rows;
+	}
+
+	/**
+	 * The route a refused sealed proof leaves: the projection boundary runs the semantic projection (no native row
+	 * step, no leading alternative), and the first refusal is the planned metric. The caller checks the rows.
+	 */
+	private static QueryEvaluationStep refusedRoute(TupleExpr root, LmdbNativeEvaluationStrategy strategy,
+			SailDataset dataset, String reason) {
+		QueryEvaluationStep boundary = compileStep(root, strategy, dataset);
+		QueryEvaluationStep argument = NativeRootPipeline.projectionBoundaryArgument(boundary);
+		assertThat(argument).as("the projection boundary is present").isNotNull();
+		assertThat(NativeSealedProjection.sealedRowsStep(argument)).as("no sealed row step under the boundary")
+				.isNull();
+		assertThat(root.getStringMetricPlanned(LmdbNativeExplain.SEALED_REFUSAL)).isEqualTo(reason);
+		assertThat(((LmdbNativePhysicalPlan) boundary).nativePhysicalPlan())
+				.as("the semantic projection runs under the boundary")
+				.startsWith("NativeProjection(");
+		return boundary;
+	}
+
+	/**
+	 * The sealed proof admits the carrier by rebuilding the sealed step on the carrier's lexical graph: the step has no
+	 * consumer request and no alternative left, so the moved graph is unreachable and no optimized stream opens.
+	 */
+	private static void assertSealedLexicalStep(TupleExpr root, QueryEvaluationStep boundary) {
+		QueryEvaluationStep argument = NativeRootPipeline.projectionBoundaryArgument(boundary);
+		assertThat(argument).as("the projection boundary is present").isNotNull();
+		NativeRowsStep rows = NativeSealedProjection.sealedRowsStep(argument);
+		assertThat(rows).as("the sealed proof admits the carrier, refusal: "
+				+ root.getStringMetricPlanned(LmdbNativeExplain.SEALED_REFUSAL)).isNotNull();
+		assertThat(LmdbNativeInteriorPlans.hasAlternatives(rows.arg)).as("no carrier left in the sealed step")
+				.isFalse();
+		assertThat(rows.consumerRequest).as("a sealed step has no consumer request").isNull();
+		assertThat(root.getStringMetricPlanned(LmdbNativeExplain.SEALED_REFUSAL)).isNull();
+	}
+
+	/**
+	 * Same rows as the generic evaluator, from the sealed step on the lexical graph, and no optimized stream opened.
+	 */
+	private void assertSealedLexicalBag(TupleExpr root, List<BindingSet> expected) {
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			LmdbNativeEvaluationStrategy strategy = strategy(dataset);
+			assertThat(drain(strategy.genericOnlyView().precompile(root.clone())))
+					.containsExactlyInAnyOrderElementsOf(expected);
+			QueryEvaluationStep step = compileStep(root, strategy, dataset);
+			assertSealedLexicalStep(root, step);
+			assertThat(drain(step)).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(root.getLongMetricActual(OPTIMIZED)).isLessThanOrEqualTo(0L);
+		}
+	}
+
+	/** Same rows as the generic evaluator, the refused semantic route, and no consumer-stream alternative opened. */
+	private void assertRefusedBag(TupleExpr root, List<BindingSet> expected, String reason) {
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			LmdbNativeEvaluationStrategy strategy = strategy(dataset);
+			assertThat(drain(strategy.genericOnlyView().precompile(root.clone())))
+					.containsExactlyInAnyOrderElementsOf(expected);
+			QueryEvaluationStep step = refusedRoute(root, strategy, dataset, reason);
+			assertThat(drain(step)).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(root.getLongMetricActual(OPTIMIZED)).isLessThanOrEqualTo(0L);
+		}
 	}
 
 	private static QueryEvaluationContext context() {

@@ -127,6 +127,11 @@ final class LmdbSinglePatternPrefix {
 
 	record Scan(NativeLmdbQuerySource source, LmdbPrefixRunPlan plan, StatementPattern statement, long subject,
 			long predicate, long object) {
+		/** The same scan, but seeking to the next prefix right after each representative. */
+		Scan withEagerSkip() {
+			return new Scan(source, plan.withEagerSkip(), statement, subject, predicate, object);
+		}
+
 		LmdbPrefixRunCursor open() throws IOException {
 			return source.prefixRuns(plan, subject, predicate, object, UNKNOWN_ID, false);
 		}
@@ -173,6 +178,17 @@ final class LmdbSinglePatternPrefix {
 						+ cursor.getSourceRowsMatchedActual());
 				statement.setSourceRowsFilteredActual(Math.max(0L, statement.getSourceRowsFilteredActual())
 						+ cursor.getSourceRowsFilteredActual());
+				// Seeks the cursor physically issued past the rest of a prefix; a cursor that does not count them
+				// reports nothing rather than a number derived from the rows it matched.
+				long skipSeeks = cursor.getDistinctCursorSkipSeekCountActual();
+				if (skipSeeks >= 0L) {
+					statement.setLongMetricActual(TelemetryMetricNames.DISTINCT_CURSOR_SKIP_COUNT_ACTUAL,
+							Math.max(0L, statement.getLongMetricActual(
+									TelemetryMetricNames.DISTINCT_CURSOR_SKIP_COUNT_ACTUAL)) + skipSeeks);
+					statement.setLongMetricActual(TelemetryMetricNames.DISTINCT_CURSOR_SKIP_SEEK_COUNT_ACTUAL,
+							Math.max(0L, statement.getLongMetricActual(
+									TelemetryMetricNames.DISTINCT_CURSOR_SKIP_SEEK_COUNT_ACTUAL)) + skipSeeks);
+				}
 			}
 		}
 	}

@@ -455,6 +455,8 @@ class LmdbNoneStreamingIngestionTest {
 			sail.init();
 			ObservingTripleStore triples = sail.triples.get();
 			assertNotNull(triples, "the instrumented TripleStore factory must be used");
+			// The start-up worker still commits metadata after init(); wait so the baseline is stable.
+			LmdbTestUtil.awaitPostReadyInitialization(sail, 30, TimeUnit.SECONDS);
 			long generationBefore = triples.getNativeCommitGeneration();
 			try (LmdbStoreConnection writer = (LmdbStoreConnection) sail.getConnection()) {
 				writer.begin(IsolationLevels.NONE);
@@ -493,6 +495,8 @@ class LmdbNoneStreamingIngestionTest {
 			sail.init();
 			ObservingTripleStore triples = sail.triples.get();
 			assertNotNull(triples, "the instrumented TripleStore factory must be used");
+			// The start-up worker still commits metadata after init(); wait so the baseline is stable.
+			LmdbTestUtil.awaitPostReadyInitialization(sail, 30, TimeUnit.SECONDS);
 			long generationBefore = triples.getNativeCommitGeneration();
 			try (LmdbStoreConnection writer = (LmdbStoreConnection) sail.getConnection()) {
 				writer.begin(IsolationLevels.NONE);
@@ -2195,6 +2199,9 @@ class LmdbNoneStreamingIngestionTest {
 
 		try {
 			store.init();
+			// The start-up worker publishes native commits of its own after init(); see the comment in
+			// admittedPeerPublishesWhileNoOpNamespaceOwnerGrows.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			store.getBackingStore().enableMultiThreading = false;
 			store.addSailChangedListener(changes::add);
 			LmdbSailStore backing = store.getBackingStore();
@@ -3218,6 +3225,9 @@ class LmdbNoneStreamingIngestionTest {
 			ObservingValueStore values = sail.values.get();
 			assertNotNull(triples, "the observed TripleStore factory must be used");
 			assertNotNull(values, "the observed ValueStore factory must be used");
+			// The start-up worker publishes its own native commits after init() returns (measured: generation 1 at
+			// open, 2 or 3 once it is done). The generations compared below must not include them.
+			LmdbTestUtil.awaitPostReadyInitialization(sail, 30, TimeUnit.SECONDS);
 			if (noOp == NamespaceNoOp.SET_EXISTING) {
 				try (SailSink seed = backing.getExplicitSailSource(new Object()).sink(IsolationLevels.NONE)) {
 					seed.setNamespace(stablePrefix, stableNamespace);
@@ -4384,6 +4394,9 @@ class LmdbNoneStreamingIngestionTest {
 			LmdbSailStore backing = sail.getBackingStore();
 			ObservingTripleStore triples = sail.triples.get();
 			assertNotNull(triples, "the instrumented TripleStore factory must be used");
+			// The start-up worker still commits metadata after init(); its commits would move the generation
+			// this test pins as "no commit by the abandoned participants".
+			LmdbTestUtil.awaitPostReadyInitialization(sail, 30, TimeUnit.SECONDS);
 			Object abandonedOwner = new Object();
 			long generationBefore = triples.getNativeCommitGeneration();
 			Statement explicitRow = statement("shared-close-explicit", bulkSize);

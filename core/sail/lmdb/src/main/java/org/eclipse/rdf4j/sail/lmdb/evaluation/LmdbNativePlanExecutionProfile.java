@@ -322,7 +322,9 @@ final class LmdbNativePlanExecutionProfile {
 		// The scan retry reads a B-tree prefix instead, if the view cannot bind at execution time.
 		var access = LmdbNativeAccessFacts.forPattern(pattern, row.source).quote(LmdbNativeAccessFacts.PREDICATE);
 		double emitted = access.outputRows();
+		// Opening the key enumeration is one cursor positioning of its own, before any header is advanced.
 		var keyRuns = LmdbNativeCostVector.builder()
+				.add(Feature.INDEX_SEEK, 1D)
 				.add(Feature.SCANNED_ROW, keys.getAsLong())
 				.add(Feature.DECODED_ROW, 0d, emitted, Math.max(emitted, access.sourceRowsHigh()))
 				.build();
@@ -815,8 +817,11 @@ final class LmdbNativePlanExecutionProfile {
 	 */
 	private LmdbNativeCostVector firstMatchPlan(SlotPlan plan, long mask, long assuredMask) {
 		if (plan instanceof PatternPlan pattern) {
-			return LmdbNativeCostVectors.firstMatch(pattern, row, mask)
-					.plus(LmdbNativeCostVector.point(Feature.BRANCH_OPEN, 1D));
+			LmdbNativeCostVector first = LmdbNativeCostVectors.firstMatch(pattern, row, mask);
+			// A kernel witness over a bound adjacency view seeks the run in place; only a scan or a cursor body
+			// opens a branch per probe.
+			return kernelAdjacencyWitness(pattern, mask) ? first
+					: first.plus(LmdbNativeCostVector.point(Feature.BRANCH_OPEN, 1D));
 		}
 		if (plan instanceof FilterPlan filter) {
 			LmdbNativeCostVector first = firstMatchPlan(filter.arg, mask, assuredMask)
@@ -854,7 +859,21 @@ final class LmdbNativePlanExecutionProfile {
 					mask | join.left.producedMask(), assuredAfter(join.left, mask, assuredMask)));
 			return withNativeBodyBounds(first, join, mask, assuredMask);
 		}
+		if (mode == Mode.KERNEL && plan instanceof MultiValuePatternPlan finite && finite.exactFilterRewrite
+				&& finite.membershipEquivalent) {
+			// The same exact finite probes that kernelWitness prices for a whole body; they seek, they open no branch.
+			return LmdbNativeCostVectors.plan(finite, row, mask, Feature.GENERATED_ROW);
+		}
 		return fullWitnessBody(plan, mask, assuredMask).plus(LmdbNativeCostVector.point(Feature.BRANCH_OPEN, 1D));
+	}
+
+	private boolean kernelAdjacencyWitness(PatternPlan pattern, long mask) {
+		if (mode != Mode.KERNEL || row == null || row.source == null) {
+			return false;
+		}
+		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row.source);
+		return facts != null
+				&& facts.quote(pattern.physicalMask(mask)).selectedSource() == LmdbNativeAccessFacts.Source.ADJACENCY;
 	}
 
 	private LmdbNativeCostVector fullWitnessBody(SlotPlan plan, long mask, long assuredMask) {

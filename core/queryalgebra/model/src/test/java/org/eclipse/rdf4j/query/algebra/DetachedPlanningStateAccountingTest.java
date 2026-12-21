@@ -17,9 +17,13 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.junit.jupiter.api.Test;
 
 /** Accounting of a detached planning copy that a cache freezes as its own retained template. */
@@ -82,7 +86,7 @@ class DetachedPlanningStateAccountingTest {
 		assertFalse(frozen.containsKey("optimizer.constantLong"), "a class-constant name is retained by its class");
 		assertFalse(frozen.containsKey("optimizer.constantDouble"));
 		assertFalse(frozen.containsKey("optimizer.constantString"));
-		assertEquals(40L + 2L * dynamicName.length(), frozen.get(dynamicName),
+		assertEquals(RetainedMemoryLayout.stringBytes(dynamicName), frozen.get(dynamicName),
 				"a name built at run time is retained by the copy and stays charged");
 
 		IdentityHashMap<Object, Long> unfrozen = ledger(detachedCopy(source));
@@ -106,10 +110,12 @@ class DetachedPlanningStateAccountingTest {
 			assertEquals(layoutModel(size), frozen.get(longs), "long map, size=" + size);
 			assertEquals(layoutModel(size), frozen.get(doubles), "double map, size=" + size);
 			for (Long value : longs.values()) {
-				assertEquals(24L, frozen.get(value), "a boxed Long is header plus 8 bytes, aligned");
+				assertEquals(RetainedMemoryLayout.objectBytes(8), frozen.get(value),
+						"a boxed Long is header plus 8 bytes, aligned");
 			}
 			for (Double value : doubles.values()) {
-				assertEquals(24L, frozen.get(value), "a boxed Double is header plus 8 bytes, aligned");
+				assertEquals(RetainedMemoryLayout.objectBytes(8), frozen.get(value),
+						"a boxed Double is header plus 8 bytes, aligned");
 			}
 
 			SingletonSet unfrozenCopy = detachedCopy(source);
@@ -119,13 +125,92 @@ class DetachedPlanningStateAccountingTest {
 	}
 
 	/**
-	 * The frozen HashMap model: the map object 64, its entry, key and value views 3 x 24, the table header 16 plus 8
-	 * per slot for tableSizeFor(size * 4 / 3 + 1) slots, and 40 per node.
+	 * A cache that freezes the nodes of one template gives them a canonical pool: equal metric values (strings and
+	 * boxed numbers) become one object, and metric names built at run time become the JVM's canonical instance, so the
+	 * nodes retain, and the ledger charges, each once. The maps are equal to the unpooled ones.
+	 */
+	@Test
+	void freezingWithACanonicalPoolSharesEqualValuesAndCanonicalizesNames() {
+		SingletonSet first = new SingletonSet();
+		SingletonSet second = new SingletonSet();
+		for (SingletonSet node : List.of(first, second)) {
+			node.setDoubleMetricPlanned(new String("built.at.run.time.double"), 0.25d);
+			node.setLongMetricPlanned(new String("built.at.run.time.long"), 1_000_000L);
+			node.setStringMetricPlanned(new String("built.at.run.time.string"), new String("a repeated rendering"));
+		}
+		SingletonSet unpooledFirst = frozenCopy(first);
+		SingletonSet unpooledSecond = frozenCopy(second);
+		long unpooled = ledgerOf(unpooledFirst, unpooledSecond);
+
+		Map<Object, Object> pool = new HashMap<>();
+		UnaryOperator<Object> canonical = value -> value == null ? null : pool.computeIfAbsent(value, v -> v);
+		SingletonSet pooledFirst = detachedCopy(first);
+		SingletonSet pooledSecond = detachedCopy(second);
+		assertTrue(pooledFirst.freezeDetachedPlanningState(canonical));
+		assertTrue(pooledSecond.freezeDetachedPlanningState(canonical));
+
+		assertEquals(first.getDoubleMetricsPlanned(), pooledFirst.getDoubleMetricsPlanned());
+		assertEquals(first.getLongMetricsPlanned(), pooledFirst.getLongMetricsPlanned());
+		assertEquals(first.getStringMetricsPlanned(), pooledFirst.getStringMetricsPlanned());
+		assertSame(pooledFirst.getDoubleMetricsPlanned().get("built.at.run.time.double"),
+				pooledSecond.getDoubleMetricsPlanned().get("built.at.run.time.double"));
+		assertSame(pooledFirst.getLongMetricsPlanned().get("built.at.run.time.long"),
+				pooledSecond.getLongMetricsPlanned().get("built.at.run.time.long"));
+		assertSame(pooledFirst.getStringMetricsPlanned().get("built.at.run.time.string"),
+				pooledSecond.getStringMetricsPlanned().get("built.at.run.time.string"));
+		for (String name : pooledFirst.getDoubleMetricsPlanned().keySet()) {
+			assertSame(name.intern(), name, "a name built at run time is the canonical instance once frozen");
+		}
+		assertTrue(ledgerOf(pooledFirst, pooledSecond) < unpooled,
+				"the pooled nodes are charged less: shared values once, canonical names not at all");
+	}
+
+	/**
+	 * A cached plan explains its metrics in the iteration order of its maps, which for a HashMap depends on the table
+	 * size the copy constructor chooses (it differs at 6, 12, 24, 48 ... entries from a map sized by size * 4 / 3 + 1).
+	 * Pooling must not change that order.
+	 */
+	@Test
+	void freezingWithACanonicalPoolKeepsTheIterationOrderOfTheUnpooledMaps() {
+		for (int size : new int[] { 1, 5, 6, 7, 12, 13, 24, 25, 48, 49, 96 }) {
+			SingletonSet source = new SingletonSet();
+			for (int index = 0; index < size; index++) {
+				source.setDoubleMetricPlanned("optimizer.metric" + index * 7919, index / 4.0d);
+				source.setStringMetricPlanned("optimizer.text" + index * 104729, "value " + index);
+			}
+			SingletonSet unpooled = frozenCopy(source);
+			SingletonSet pooled = detachedCopy(source);
+			Map<Object, Object> pool = new HashMap<>();
+			assertTrue(pooled.freezeDetachedPlanningState(value -> value == null ? null
+					: pool.computeIfAbsent(value, v -> v)));
+			assertEquals(List.copyOf(unpooled.getDoubleMetricsPlanned().keySet()),
+					List.copyOf(pooled.getDoubleMetricsPlanned().keySet()), "double metric order, size=" + size);
+			assertEquals(List.copyOf(unpooled.getStringMetricsPlanned().keySet()),
+					List.copyOf(pooled.getStringMetricsPlanned().keySet()), "string metric order, size=" + size);
+		}
+	}
+
+	private static long ledgerOf(QueryModelNode... nodes) {
+		IdentityHashMap<Object, Long> memory = new IdentityHashMap<>();
+		for (QueryModelNode node : nodes) {
+			assertTrue(node.accountDetachedPlanningState((object, bytes) -> memory.putIfAbsent(object, bytes) == null,
+					(key, value, account) -> false));
+		}
+		return memory.values().stream().mapToLong(Long::longValue).sum();
+	}
+
+	/**
+	 * The frozen HashMap model under the running JVM's layout: the map object (size, modification count, threshold,
+	 * load factor and four references), its entry, key and value views (one reference each), the table of
+	 * tableSizeFor(size / 0.75 + 1) references and one node (hash and three references) per entry.
 	 */
 	private static long layoutModel(int size) {
-		int requested = size * 4 / 3 + 1;
-		long slots = requested == 1 ? 1 : Integer.highestOneBit(requested - 1) << 1;
-		return 64L + 3L * 24L + 16L + 8L * slots + 40L * size;
+		int reference = RetainedMemoryLayout.referenceBytes();
+		int requested = (int) (size / 0.75f + 1.0f);
+		long slots = requested <= 1 ? 1 : Integer.highestOneBit(requested - 1) << 1;
+		return RetainedMemoryLayout.objectBytes(16 + 4 * reference) + 3L * RetainedMemoryLayout.objectBytes(reference)
+				+ RetainedMemoryLayout.arrayBytes(slots, reference)
+				+ size * RetainedMemoryLayout.objectBytes(4 + 3 * reference);
 	}
 
 	private static SingletonSet frozenCopyWith(OwnedStringDiagnostic diagnostic) {

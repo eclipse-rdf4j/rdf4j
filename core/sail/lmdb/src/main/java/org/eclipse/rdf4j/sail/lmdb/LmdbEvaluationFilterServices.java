@@ -172,7 +172,8 @@ final class LmdbEvaluationFilterServices {
 			LmdbFilterSelectivityStats filters = filterStatistics();
 			if (nativeOutcomeAllowed() && filters != null && surface != null) {
 				filters.recordPreparedFilterOutcome(surface, observation.passedCount(), observation.filteredCount(),
-						authority);
+						authority, observation.completed() && observation.poisonReason().isEmpty(),
+						runtime.snapshotVersion());
 			}
 		}
 	}
@@ -273,6 +274,20 @@ final class LmdbEvaluationFilterServices {
 	private void recordFilterOutcomeInScope(Filter filter, EvaluationStatistics.FilterOutcomeObservation observation) {
 		LmdbFilterSelectivityStats filterStatistics = filterStatistics();
 		RuntimeFeedbackContract contract = filter == null ? null : filter.getRuntimeFeedbackContract();
+		if (filterStatistics == null && learned != null && optionalOutcomeAllowed() && filter != null
+				&& contract != null && contract.admits(RuntimeFeedbackContract.ADMIT_FILTER)
+				&& contract.dataEpoch() == runtime.snapshotVersion()
+				&& contract.descriptor() instanceof LmdbFilterOutcomeFeedbackDescriptor outcomeDescriptor
+				&& observation != null && observation.completed() && observation.poisonReason().isEmpty()
+				&& LmdbPlanningGraphEvidence.allows(filter)
+				&& LmdbReinvocablePositions.filterOutcomeRecordable(filter)) {
+			// No filter provider exists yet: the qualified learner does not depend on one, so the observation of a
+			// prepared filter is kept there instead of being lost.
+			PreparedOutcome prepared = bindQualifiedOutcome(outcomeDescriptor);
+			if (prepared != null) {
+				prepared.outcome().record(observation.passedCount(), observation.filteredCount());
+			}
+		}
 		if (learned != null && adaptiveEvidenceAllowed() && runtime.adaptiveEvidenceAllowed()
 				&& filter != null && LmdbPlanningGraphEvidence.allows(filter)
 				&& contract != null && contract.admits(RuntimeFeedbackContract.ADMIT_FILTER)
@@ -292,7 +307,7 @@ final class LmdbEvaluationFilterServices {
 				&& observation.poisonReason().isEmpty()
 				&& LmdbReinvocablePositions.filterOutcomeRecordable(filter)) {
 			filterStatistics.recordFilterOutcome(filter, observation.passedCount(), observation.filteredCount(),
-					feedbackAuthority.get());
+					feedbackAuthority.get(), true, runtime.snapshotVersion());
 		}
 	}
 
@@ -306,6 +321,11 @@ final class LmdbEvaluationFilterServices {
 			RuntimeFeedbackContract contract) {
 		LmdbOperatorFeedbackStats feedback = runtime.feedback();
 		LmdbFilterSelectivityStats filterStatistics = filterStatistics();
+		if (contract != null && node instanceof Filter && feedback != null
+				&& (contract.dataEpoch() != runtime.snapshotVersion()
+						|| contract.catalogEpoch() != runtime.snapshotVersion())) {
+			contract = filterOnlyContractAtCurrentEpoch(contract);
+		}
 		if (!(node instanceof TupleExpr expression) || !LmdbPlanningGraphEvidence.allows(expression)
 				|| contract == null
 				|| contract.dataEpoch() != runtime.snapshotVersion()
@@ -328,7 +348,8 @@ final class LmdbEvaluationFilterServices {
 			}
 		}
 		if (feedback == null) {
-			return LmdbEarlyFilterFeedbackTarget.create(contract, learnedOutcome);
+			RuntimeFeedbackTarget early = LmdbEarlyFilterFeedbackTarget.create(contract, learnedOutcome);
+			return early.active() ? early : LmdbEarlyTypedFeedbackTarget.create(contract, openInputNames(expression));
 		}
 		RuntimeFeedbackTarget target = feedback.resolveRuntimeFeedbackTarget(contract, filterStatistics, filterCells,
 				learnedOutcome, feedbackAuthority.get(), openInputNames(expression));
@@ -337,6 +358,35 @@ final class LmdbEvaluationFilterServices {
 			filterStatistics.releaseRuntimeFeedbackTarget(filterCells);
 		}
 		return target;
+	}
+
+	/**
+	 * A plan served across a commit (a plan-cache use-and-refresh) carries contracts stamped at the data and catalog
+	 * epoch it was planned at. For a FILTER that does not make what it observes stale: rows in, rows passed and
+	 * completeness are facts about the data this execution read, whatever the plan predicted, and the qualified and
+	 * legacy filter surfaces they update are keyed by the current read identity, never by the contract's epoch. What is
+	 * stale is the planner's prediction, so evidence that is relative to a prediction (operator multipliers, correction
+	 * ratios actual/estimated, plan lifecycle, exact facts, physical residuals) must not be taught from a contract
+	 * stamped at another epoch. The returned contract therefore admits the filter outcome only, claims no prediction,
+	 * and carries the current epoch; the resolved target then updates the filter cells and the learned outcome (itself
+	 * bound only to the current epoch) and nothing else. Every other node of the served plan keeps teaching nothing
+	 * until the refreshed entry replaces the cached one.
+	 *
+	 * @return the filter-only contract, or null when the stale contract does not admit a FILTER outcome or is not a
+	 *         planner contract of this store
+	 */
+	private RuntimeFeedbackContract filterOnlyContractAtCurrentEpoch(RuntimeFeedbackContract stale) {
+		if (!stale.admits(RuntimeFeedbackContract.ADMIT_FILTER)
+				|| !(stale.descriptor() instanceof LmdbRuntimeFeedbackDescriptor)
+				|| stale.semanticKind() != RuntimeFeedbackContract.SemanticKind.FILTER) {
+			return null;
+		}
+		long epoch = runtime.snapshotVersion();
+		return new RuntimeFeedbackContract(stale.descriptor(), RuntimeFeedbackContract.PredictionVector.UNKNOWN,
+				RuntimeFeedbackContract.PredictionVector.UNKNOWN, Double.NaN, Double.NaN, Double.NaN,
+				Double.POSITIVE_INFINITY, RuntimeFeedbackContract.SemanticKind.FILTER,
+				RuntimeFeedbackContract.Algorithm.UNKNOWN, RuntimeFeedbackContract.Access.UNKNOWN, 0, epoch, epoch,
+				0L, RuntimeFeedbackContract.ADMIT_FILTER);
 	}
 
 	/**

@@ -14,9 +14,12 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
@@ -90,6 +93,7 @@ import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.ReifiedTripleRef;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.Sample;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -485,7 +489,14 @@ public final class LmdbCacheValueCopies {
 					}
 					rows.add(new ListBindingSet(names, rowValues));
 				}
-				((BindingSetAssignment) target).setBindingSets(List.copyOf(rows));
+				List<BindingSet> copiedRows = List.copyOf(rows);
+				BindingSetAssignment copiedAssignment = (BindingSetAssignment) target;
+				copiedAssignment.setBindingSets(copiedRows);
+				if (copiedRows.isEmpty()) {
+					// clone() drops the cached cardinality. An assignment without rows has exactly zero of them, which
+					// is what FilterOptimizer recorded when it replaced a provably empty operand by this node.
+					copiedAssignment.setCardinality(0);
+				}
 			}
 		}
 		for (QueryModelNode original : originals) {
@@ -542,6 +553,11 @@ public final class LmdbCacheValueCopies {
 	 * What a plan served from the cache returns for an explanation diagnostic the cache did not retain. Plan tooling
 	 * recognizes the {@code "omitted:"} prefix (QueryPlanCapture records an omitted optimizer trace as omitted).
 	 */
+	/**
+	 * Kill switch of the template's value pool and canonical metric names (default on); also the A/B of the harness.
+	 */
+	static final String TEMPLATE_POOL_PROPERTY = "rdf4j.optimizer.lmdb.planCache.poolTemplateValues";
+
 	static final String OMITTED_CACHED_DIAGNOSTIC = "omitted: replayed from the plan cache";
 
 	/**
@@ -568,6 +584,12 @@ public final class LmdbCacheValueCopies {
 			return null;
 		}
 		List<String> omitted = new ArrayList<>(EXPLANATION_DIAGNOSTICS.size());
+		// The nodes of one template repeat their metric values (the same estimate source, applicability digest or
+		// 0.0 on every operator) and build their metric names at run time: one pool per template shares each value
+		// once, and frozen names are the JVM's canonical instances. Equal maps, fewer objects retained and charged.
+		Map<Object, Object> pool = new HashMap<>();
+		UnaryOperator<Object> canonical = "false".equalsIgnoreCase(System.getProperty(TEMPLATE_POOL_PROPERTY)) ? null
+				: value -> value == null ? null : pool.computeIfAbsent(value, v -> v);
 		for (QueryModelNode node : nodes) {
 			if (!retainDiagnostics) {
 				omitted.clear();
@@ -576,7 +598,7 @@ public final class LmdbCacheValueCopies {
 					node.setStringMetricPlanned(name, OMITTED_CACHED_DIAGNOSTIC);
 				}
 			}
-			if (!(node instanceof AbstractQueryModelNode owned) || !owned.freezeDetachedPlanningState()) {
+			if (!(node instanceof AbstractQueryModelNode owned) || !owned.freezeDetachedPlanningState(canonical)) {
 				return null;
 			}
 		}
@@ -627,7 +649,11 @@ public final class LmdbCacheValueCopies {
 		return ownedNodes(root, false);
 	}
 
-	private static List<QueryModelNode> ownedNodes(TupleExpr root, boolean allowInvocationFunctions) {
+	/**
+	 * With {@code planningOnly} the traversal also admits what the packed planner can encode but no cached copy may
+	 * own: invocation-pinned functions. Every cached copy still goes through the strict set.
+	 */
+	private static List<QueryModelNode> ownedNodes(TupleExpr root, boolean planningOnly) {
 		if (root == null) {
 			return null;
 		}
@@ -649,8 +675,9 @@ public final class LmdbCacheValueCopies {
 				}
 				continue;
 			}
-			if (!known(node) && !(allowInvocationFunctions && node instanceof FunctionCall call
-					&& QueryEvaluationUtility.isPinnedFunction(call))) {
+			// A SERVICE is planned (its position among its siblings is kept by the enumerator) but never cached.
+			if (!known(node) && !(planningOnly && (node instanceof Service || node instanceof FunctionCall call
+					&& QueryEvaluationUtility.isPinnedFunction(call)))) {
 				return null;
 			}
 			if (node instanceof BindingSetAssignment assignment) {

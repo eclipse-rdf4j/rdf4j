@@ -1181,7 +1181,10 @@ class LmdbPlanningReadLogCompactTest {
 
 		/** Enough observations under the applicability that its feature calibration admits estimates. */
 		void calibrate(LearningApplicability applicability) {
-			teachLogical(logical("calibration"), applicability, 40, 7L);
+			// One distinct fact per key: n identical observations of one key are one fact and calibrate nothing more.
+			for (int index = 0; index < 40; index++) {
+				teachLogical(logical("calibration-" + index), applicability, 1, 7L);
+			}
 		}
 
 		void teachLogical(LogicalLearningKey key, LearningApplicability applicability, int count, long rows) {

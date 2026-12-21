@@ -333,6 +333,8 @@ class LmdbQueryReadyBulkLoadTest {
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try {
+			// The start-up worker commits to the triple environment after init(); take the baseline after it.
+			awaitStartupWriters(store);
 			try (RepositoryConnection connection = repository.getConnection()) {
 				long transactionIdBeforeLoad = store.getBackingStore().tripleStoreTransactionId();
 				Model statements = statements();

@@ -222,7 +222,13 @@ class LmdbGraphWitnessAndSumTest {
 				var rows = result.stream().toList();
 				var root = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 				if (nativeEngine) {
-					return new Run(rows, root.getLongMetricActual("nativeIrScanOpensActual"), null);
+					// The root projection boundary runs its argument natively and publishes the kernel counters on
+					// that argument, so the counter is read from the one plan node that carries it.
+					var carriers = nodes(root).map(node -> node.getLongMetricActual("nativeIrScanOpensActual"))
+							.filter(java.util.Objects::nonNull)
+							.toList();
+					assertThat(carriers).as("plan nodes publishing the native scan opens").hasSizeLessThanOrEqualTo(1);
+					return new Run(rows, carriers.isEmpty() ? null : carriers.get(0), null);
 				}
 				var patterns = nodes(root).filter(node -> node.getType().startsWith("StatementPattern"))
 						.toList();

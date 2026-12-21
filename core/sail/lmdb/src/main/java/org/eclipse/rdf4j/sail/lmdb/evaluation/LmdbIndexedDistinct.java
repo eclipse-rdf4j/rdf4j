@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.CancellationPoints;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 
 /** Produces projected DISTINCT bindings directly from a compatible statement prefix. */
@@ -102,10 +103,16 @@ public final class LmdbIndexedDistinct {
 			swap(prefix, 0, position);
 			fixedFields = 1;
 		}
-		LmdbSinglePatternPrefix.Scan scan = planPrefix(pattern, prefix, fixedFields);
-		if (scan == null) {
+		LmdbSinglePatternPrefix.Scan plannedScan = planPrefix(pattern, prefix, fixedFields);
+		if (plannedScan == null) {
 			return null;
 		}
+		// The planner priced this pattern as one seek per distinct prefix; reading ahead in each run would read up to
+		// a whole batch of keys that the DISTINCT never uses.
+		LmdbSinglePatternPrefix.Scan scan = TelemetryMetricNames.INDEX_ACCESS_MODE_DISTINCT_CURSOR_SKIP
+				.equals(statement.getStringMetricPlanned(TelemetryMetricNames.PLANNED_INDEX_ACCESS_MODE))
+						? plannedScan.withEagerSkip()
+						: plannedScan;
 		QueryEvaluationStep ordinary = fallback.get();
 		QueryEvaluationStep indexed = bindings -> {
 			try {

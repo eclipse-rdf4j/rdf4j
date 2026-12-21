@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -160,11 +161,15 @@ class NativeNestedSelectInvocationScopeTest {
 		String query = "SELECT ?result WHERE { VALUES ?s { <urn:select-boundary:missing> } LATERAL { "
 				+ "SELECT ?s ?result WHERE { { SELECT ?s (COUNT(*) AS ?result) WHERE { " + BODY
 				+ " } GROUP BY ?s } } } }";
-		assertParity(parse(query), data(), EmptyBindingSet.getInstance(), typed, 0L, true, true, false);
-		// The empty branch has no executed Group marker. A distinct real invocation with a stored subject
-		// proves that the same LATERAL/projection composition retains its actual nonfallback native child.
+		// A LATERAL under the root projection is not a row origin the projection can prove: the boundary stays, the
+		// sealed proof refuses the scope change, and the ordinary evaluator runs the LATERAL and the aggregate over
+		// the native statement leaf. The aggregate therefore has no native path of its own on this plan.
+		assertParity(parse(query), data(), EmptyBindingSet.getInstance(), typed, 0L, 0, true, false, null,
+				"SCOPE_CHANGE:Lateral");
+		// The empty branch executes no Group. A distinct real invocation with a stored subject proves that the same
+		// composition keeps the correlated input visible through both projections and reads the native leaf.
 		assertParity(parse(query.replace("<urn:select-boundary:missing>", "<urn:select-boundary:a>")),
-				data(), EmptyBindingSet.getInstance(), typed, 1L, false, true, false);
+				data(), EmptyBindingSet.getInstance(), typed, 1L, 1, true, false, null, "SCOPE_CHANGE:Lateral");
 	}
 
 	static Stream<Arguments> summaryCollisions() {
@@ -381,6 +386,16 @@ class NativeNestedSelectInvocationScopeTest {
 
 	private static void assertParity(TupleExpr root, List<Statement> data, BindingSet input, boolean typed,
 			long result, int expectedRows, boolean summary, boolean completeRoot, Dataset dataset) {
+		assertParity(root, data, input, typed, result, expectedRows, summary, completeRoot, dataset, null);
+	}
+
+	/**
+	 * @param boundaryRefusal null when the Group runs natively on this plan; else the sealed refusal under which the
+	 *                        root's projection boundary keeps the ordinary evaluator, which then runs the Group
+	 */
+	private static void assertParity(TupleExpr root, List<Statement> data, BindingSet input, boolean typed,
+			long result, int expectedRows, boolean summary, boolean completeRoot, Dataset dataset,
+			String boundaryRefusal) {
 		var source = new Source(data);
 		var context = new QueryEvaluationContext.Minimal(dataset);
 		var ordinary = new DefaultEvaluationStrategy(source,
@@ -406,6 +421,9 @@ class NativeNestedSelectInvocationScopeTest {
 		assertEquals(1, groups.size());
 		if (summary) {
 			groups.getFirst().setExecutionSummaryEnabled(true);
+			if (boundaryRefusal != null) {
+				root.setExecutionSummaryEnabled(true);
+			}
 		}
 		var strategy = new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false)
 				.forWorker(source);
@@ -441,7 +459,14 @@ class NativeNestedSelectInvocationScopeTest {
 			assertEquals(materialized(left, context), materialized(right, context));
 			assertEquals(reentered(left), reentered(right));
 		}
-		if (summary && expectedRows != 0) {
+		if (boundaryRefusal != null) {
+			String rootPath = root.getStringMetricActual("nativeExecutionPath");
+			assertNotNull(rootPath, "the root executed on this same plan");
+			assertTrue(rootPath.contains("nativeProjectionBoundary"), rootPath);
+			assertEquals(boundaryRefusal, root.getStringMetricPlanned(LmdbNativeExplain.SEALED_REFUSAL));
+			assertNull(groups.getFirst().getStringMetricActual("nativeExecutionPath"),
+					"the ordinary evaluator ran the aggregate: no native aggregate path is reported");
+		} else if (summary && expectedRows != 0) {
 			String path = groups.getFirst().getStringMetricActual("nativeExecutionPath");
 			assertNotNull(path, "the Group on this same executed plan owns its actual aggregate path");
 			assertFalse(path.contains(LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK), path);

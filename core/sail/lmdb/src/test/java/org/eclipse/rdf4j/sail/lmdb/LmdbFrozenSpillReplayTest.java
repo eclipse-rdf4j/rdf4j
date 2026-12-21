@@ -522,6 +522,8 @@ class LmdbFrozenSpillReplayTest {
 			});
 			try {
 				repository.init();
+				// The start-up worker still opens its own write transactions after init(); they are not main attempts.
+				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 				store.getBackingStore().enableMultiThreading = false;
 				probe.resetRuntimeCounts();
 				probe.failAfterInferredPrefix.set(true);
@@ -685,6 +687,8 @@ class LmdbFrozenSpillReplayTest {
 		try (GcNotifications gc = new GcNotifications()) {
 			try {
 				repository.init();
+				// The start-up worker still opens its own write transactions after init(); they are not main attempts.
+				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 				store.getBackingStore().enableMultiThreading = false;
 				probe.resetRuntimeCounts();
 				store.addSailChangedListener(event -> probe.notifications.incrementAndGet());

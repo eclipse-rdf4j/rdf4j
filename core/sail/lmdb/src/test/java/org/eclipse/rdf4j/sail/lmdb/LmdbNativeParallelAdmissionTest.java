@@ -48,12 +48,144 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbNativeParallelAdmissionTest {
 
 	@Test
-	void metadataOnlyCommitMakesPinnedParentDeclineParallelSiblings(@TempDir Path dataDir) throws Exception {
-		LmdbStore store = new LmdbStore(dataDir.toFile(), new LmdbStoreConfig("spoc,posc")
-				.setNativeEvaluationEnabled(true)
-				.setForceSync(false));
-		store.init();
-		try {
+	void metadataOnlyCommitKeepsParallelSiblingsAvailable(@TempDir Path dataDir) throws Exception {
+		try (WindowFixture fixture = new WindowFixture(dataDir)) {
+			fixture.metadataCommit("metadata-admission");
+			assertTrue(fixture.triples.snapshotCoordinates()[0] > fixture.originalEpoch,
+					"a real metadata commit must advance the physical epoch");
+			assertEquals(fixture.originalRevision, fixture.triples.getDataRevision(),
+					"metadata alone must preserve the logical statement revision");
+			assertNull(fixture.triples.statementCommitReceiptAfter(fixture.generationBefore),
+					"the metadata transaction must not masquerade as a statement commit");
+			assertEquals(fixture.expected, records(fixture.source),
+					"the parent must retain its original statement snapshot");
+			NativeLmdbQuerySource.ParallelSource[] siblings = fixture.source.openParallelSources(2);
+			try {
+				assertNotNull(siblings, "unchanged statement rows must still admit the sibling family");
+				assertEquals(2, siblings.length);
+				assertEquals(siblings[0].snapshotId(), siblings[1].snapshotId());
+				for (NativeLmdbQuerySource.ParallelSource sibling : siblings) {
+					assertEquals(fixture.expected, records(sibling),
+							"each sibling must read exactly the parent's statements");
+				}
+			} finally {
+				close(siblings);
+			}
+			assertEquals(fixture.availableBefore, fixture.manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0),
+					"closing the family must release every reserved reader");
+		}
+	}
+
+	@Test
+	void statementCommitBetweenParentAndSiblingsDeclinesParallelFamily(@TempDir Path dataDir) throws Exception {
+		try (WindowFixture fixture = new WindowFixture(dataDir)) {
+			fixture.statementCommit("statement-admission-1");
+			assertEquals(fixture.expected, records(fixture.source),
+					"the parent must retain its original statement snapshot");
+			NativeLmdbQuerySource.ParallelSource[] siblings = fixture.source.openParallelSources(2);
+			try {
+				assertNull(siblings, "a statement commit after the parent's snapshot must decline the family");
+			} finally {
+				close(siblings);
+			}
+			assertEquals(fixture.availableBefore, fixture.manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0),
+					"declining the family must release every reserved reader");
+		}
+	}
+
+	@Test
+	void metadataCommitFollowedByStatementCommitDeclinesParallelFamily(@TempDir Path dataDir) throws Exception {
+		try (WindowFixture fixture = new WindowFixture(dataDir)) {
+			fixture.metadataCommit("metadata-then-statement");
+			fixture.statementCommit("statement-admission-2");
+			NativeLmdbQuerySource.ParallelSource[] siblings = fixture.source.openParallelSources(2);
+			try {
+				assertNull(siblings, "a statement commit after a metadata commit must still decline the family");
+			} finally {
+				close(siblings);
+			}
+			assertEquals(fixture.availableBefore, fixture.manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0),
+					"declining the family must release every reserved reader");
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(StatementPath.class)
+	void everyOtherStatementCommitPathDeclinesTheParallelFamily(StatementPath path, @TempDir Path dataDir)
+			throws Exception {
+		try (WindowFixture fixture = new WindowFixture(dataDir)) {
+			path.commit(fixture);
+			assertEquals(fixture.expected, records(fixture.source),
+					"the parent must retain its original statement snapshot");
+			NativeLmdbQuerySource.ParallelSource[] siblings = fixture.source.openParallelSources(2);
+			try {
+				assertNull(siblings, path + " commits statements after the parent's snapshot");
+			} finally {
+				close(siblings);
+			}
+			assertEquals(fixture.availableBefore, fixture.manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0),
+					"declining the family must release every reserved reader");
+		}
+	}
+
+	@Test
+	void rolledBackWriteLeavesTheParallelFamilyAvailable(@TempDir Path dataDir) throws Exception {
+		try (WindowFixture fixture = new WindowFixture(dataDir)) {
+			fixture.rolledBackWrite("rolled-back");
+			NativeLmdbQuerySource.ParallelSource[] siblings = fixture.source.openParallelSources(2);
+			try {
+				assertNotNull(siblings, "a rollback commits nothing");
+				for (NativeLmdbQuerySource.ParallelSource sibling : siblings) {
+					assertEquals(fixture.expected, records(sibling));
+				}
+			} finally {
+				close(siblings);
+			}
+		}
+	}
+
+	private enum StatementPath {
+		REMOVE_ONLY {
+			@Override
+			void commit(WindowFixture fixture) throws Exception {
+				fixture.removeCommit();
+			}
+		},
+		CLEAR {
+			@Override
+			void commit(WindowFixture fixture) throws Exception {
+				fixture.clearCommit();
+			}
+		},
+		INFERRED {
+			@Override
+			void commit(WindowFixture fixture) throws Exception {
+				fixture.inferredCommit("inferred-window");
+			}
+		};
+
+		abstract void commit(WindowFixture fixture) throws Exception;
+	}
+
+	/** A pinned parent source over one seeded statement, with commits parked between it and its sibling family. */
+	static final class WindowFixture implements AutoCloseable {
+		final LmdbStore store;
+		final LmdbSailStore backing;
+		final TripleStore triples;
+		final TxnManager manager;
+		final SailDataset dataset;
+		final NativeLmdbQuerySource source;
+		final List<String> expected;
+		final long originalRevision;
+		final long originalEpoch;
+		final long generationBefore;
+		final int availableBefore;
+
+		WindowFixture(Path dataDir) throws Exception {
+			store = new LmdbStore(dataDir.toFile(), new LmdbStoreConfig("spoc,posc")
+					.setNativeEvaluationEnabled(true)
+					.setForceSync(false));
+			store.init();
 			try (SailConnection seed = store.getConnection()) {
 				seed.begin(IsolationLevels.SNAPSHOT);
 				seed.addStatement(store.getValueFactory().createIRI("urn:metadata-admission:subject"),
@@ -62,58 +194,82 @@ class LmdbNativeParallelAdmissionTest {
 				seed.commit();
 			}
 			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
-			LmdbSailStore backing = store.getBackingStore();
-			TripleStore triples = backing.getTripleStore();
-			TxnManager manager = triples.getTxnManager();
-			try (SailDataset dataset = backing.getExplicitSailSource().dataset(IsolationLevels.NONE)) {
-				NativeLmdbQuerySource source = assertInstanceOf(NativeLmdbQuerySource.class, dataset);
-				List<String> expected = records(source);
-				assertEquals(1, expected.size());
-				long originalRevision = triples.getDataRevision();
-				long originalEpoch = triples.snapshotCoordinates()[0];
-				long generationBeforeMetadata = triples.getNativeCommitGeneration();
-				int availableBefore = manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0);
-				assertTrue(availableBefore >= 2, "the control must have capacity for both siblings");
-				try (SailConnection writer = store.getConnection()) {
-					writer.begin(IsolationLevels.SNAPSHOT);
-					writer.setNamespace("metadata-admission", "urn:metadata-admission:");
-					writer.commit();
-				}
-				long metadataEpoch = triples.snapshotCoordinates()[0];
-				assertTrue(metadataEpoch > originalEpoch, "a real metadata commit must advance the physical epoch");
-				assertEquals(originalRevision, triples.getDataRevision(),
-						"metadata alone must preserve the logical statement revision");
-				assertNull(triples.statementCommitReceiptAfter(generationBeforeMetadata),
-						"the metadata transaction must not masquerade as a statement commit");
-				assertEquals(expected, records(source), "the parent must retain its original statement snapshot");
-				NativeLmdbQuerySource.ParallelSource[] stale = source.openParallelSources(2);
-				try {
-					assertNull(stale, "unchanged statement rows cannot authorize physically newer siblings");
-				} finally {
-					close(stale);
-				}
-				assertEquals(availableBefore, manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0),
-						"declining the stale family must release every reserved reader");
-				try (SailDataset fresh = backing.getExplicitSailSource().dataset(IsolationLevels.NONE)) {
-					NativeLmdbQuerySource freshSource = assertInstanceOf(NativeLmdbQuerySource.class, fresh);
-					NativeLmdbQuerySource.ParallelSource[] siblings = freshSource.openParallelSources(2);
-					try {
-						assertNotNull(siblings, "a fresh parent must admit the same two-worker family");
-						assertEquals(2, siblings.length);
-						assertEquals(metadataEpoch, siblings[0].snapshotId());
-						assertEquals(metadataEpoch, siblings[1].snapshotId());
-						for (NativeLmdbQuerySource.ParallelSource sibling : siblings) {
-							assertEquals(expected, records(sibling));
-						}
-					} finally {
-						close(siblings);
-					}
-				}
-				assertEquals(availableBefore, manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0),
-						"closing the fresh family and parent must release all additional native readers");
+			backing = store.getBackingStore();
+			triples = backing.getTripleStore();
+			manager = triples.getTxnManager();
+			dataset = backing.getExplicitSailSource().dataset(IsolationLevels.NONE);
+			source = assertInstanceOf(NativeLmdbQuerySource.class, dataset);
+			expected = records(source);
+			assertEquals(1, expected.size());
+			originalRevision = triples.getDataRevision();
+			originalEpoch = triples.snapshotCoordinates()[0];
+			generationBefore = triples.getNativeCommitGeneration();
+			availableBefore = manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0);
+			assertTrue(availableBefore >= 2, "the control must have capacity for both siblings");
+		}
+
+		void metadataCommit(String prefix) throws Exception {
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				writer.setNamespace(prefix, "urn:" + prefix + ":");
+				writer.commit();
 			}
-		} finally {
-			store.shutDown();
+		}
+
+		void statementCommit(String name) throws Exception {
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				writer.addStatement(store.getValueFactory().createIRI("urn:" + name + ":s"),
+						store.getValueFactory().createIRI("urn:" + name + ":p"),
+						store.getValueFactory().createLiteral(name));
+				writer.commit();
+			}
+		}
+
+		void removeCommit() throws Exception {
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				writer.removeStatements(null, null, null);
+				writer.commit();
+			}
+		}
+
+		void clearCommit() throws Exception {
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				writer.clear();
+				writer.commit();
+			}
+		}
+
+		void inferredCommit(String name) throws Exception {
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				((org.eclipse.rdf4j.sail.inferencer.InferencerConnection) writer).addInferredStatement(
+						store.getValueFactory().createIRI("urn:" + name + ":s"),
+						store.getValueFactory().createIRI("urn:" + name + ":p"),
+						store.getValueFactory().createLiteral(name));
+				writer.commit();
+			}
+		}
+
+		void rolledBackWrite(String name) throws Exception {
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				writer.addStatement(store.getValueFactory().createIRI("urn:" + name + ":s"),
+						store.getValueFactory().createIRI("urn:" + name + ":p"),
+						store.getValueFactory().createLiteral(name));
+				writer.rollback();
+			}
+		}
+
+		@Override
+		public void close() throws Exception {
+			try {
+				dataset.close();
+			} finally {
+				store.shutDown();
+			}
 		}
 	}
 
@@ -125,6 +281,8 @@ class LmdbNativeParallelAdmissionTest {
 				.setNativeEvaluationEnabled(true)
 				.setForceSync(false));
 		store.init();
+		// The start-up worker still reads after init(); it must not release a reader slot while the family is probed.
+		LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 		try {
 			try (SailConnection seed = store.getConnection()) {
 				seed.begin(IsolationLevels.SNAPSHOT);
@@ -343,7 +501,7 @@ class LmdbNativeParallelAdmissionTest {
 		throw new AssertionError("the actual native opener must wait on the held TripleStore barrier");
 	}
 
-	private static List<String> records(NativeLmdbQuerySource source) throws IOException {
+	static List<String> records(NativeLmdbQuerySource source) throws IOException {
 		List<String> rows = new ArrayList<>();
 		try (RecordIterator records = source.statements(-1L, -1L, -1L, -1L)) {
 			long[] quad;
@@ -355,7 +513,7 @@ class LmdbNativeParallelAdmissionTest {
 		return rows;
 	}
 
-	private static void close(NativeLmdbQuerySource.ParallelSource[] siblings) {
+	static void close(NativeLmdbQuerySource.ParallelSource[] siblings) {
 		if (siblings != null) {
 			for (NativeLmdbQuerySource.ParallelSource sibling : siblings) {
 				if (sibling != null) {

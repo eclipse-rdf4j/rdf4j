@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.sail.SailConnection;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
@@ -85,6 +86,10 @@ class LmdbPostCommitRetirementPressureTest {
 			assertTrue(values.isValueReclamationEnabled());
 			long firstId = values.getId(first);
 			assertNotEquals(LmdbValue.UNKNOWN_ID, firstId);
+			// The release of the last pinning reader wakes a durable drain (LmdbRetirementLivenessRegressionTest). This
+			// fixture holds the retirements back with injected pressure, so one reader that began after the removal
+			// stays pinned until the assertions are done; the retirements remain eligible for the liveness passes.
+			SailConnection hold = store.getConnection();
 			try (SailConnection old = store.getConnection()) {
 				old.begin(IsolationLevels.SNAPSHOT);
 				try (CloseableIteration<? extends Statement> rows = old.getStatements(first, predicate, null, true)) {
@@ -95,6 +100,10 @@ class LmdbPostCommitRetirementPressureTest {
 						remove.commit();
 					}
 					assertTrue(values.hasRetiredIds(), "the old snapshot must keep the first retirement durable");
+				}
+				hold.begin(IsolationLevels.SNAPSHOT);
+				try (CloseableIteration<? extends Statement> pin = hold.getStatements(second, predicate, null, true)) {
+					assertTrue(pin.hasNext());
 				}
 				old.rollback();
 			}
@@ -216,6 +225,7 @@ class LmdbPostCommitRetirementPressureTest {
 								"capacity pressure must not reclaim any pending value");
 					}
 					assertEquals(firstId, values.getId(first), "capacity pressure must not reclaim the old subject");
+					hold.rollback();
 				} finally {
 					injectFull.set(false);
 					allowNative.countDown();
@@ -230,12 +240,21 @@ class LmdbPostCommitRetirementPressureTest {
 					pinned.close();
 				}
 			}
+			hold.close();
 			try (SailConnection check = store.getConnection()) {
 				check.begin(IsolationLevels.SNAPSHOT);
 				try (CloseableIteration<? extends Statement> rows = check.getStatements(null, null, null, true)) {
 					assertFalse(rows.hasNext(), "the clear must remain committed");
 				}
 				check.rollback();
+			}
+			// The last reader's release woke the store's own durable drain (LmdbRetirementLivenessRegressionTest): it
+			// runs
+			// next to this explicit maintenance. Its publication is the in-flight unit of work, so taking the
+			// publication
+			// once makes both finished before the final state is read.
+			try (SailClosable quiescent = store.getBackingStore().getExplicitSailSource().beginPublication()) {
+				assertNotNull(quiescent);
 			}
 			LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
 			assertEquals(LmdbValue.UNKNOWN_ID, values.getId(first), "later maintenance must finish the retained work");

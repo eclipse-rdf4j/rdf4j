@@ -215,7 +215,7 @@ class LmdbPlanCacheRevalidationTest {
 			teach(stats, key, 40, 7L);
 			replayOnly.publish(learned(17L, 3L), false, () -> logicalRead(stats, key));
 			ranked.publish(learned(17L, 3L), true, () -> logicalRead(stats, key));
-			teach(stats, key, 1, 7L);
+			teach(stats, key, 1, 8L);
 			OwnerValidator validator = new OwnerValidator();
 
 			LmdbPipelinePlanCache.Result replay = replayOnly.lookup(learned(17L, 30L), false, validator);
@@ -846,6 +846,165 @@ class LmdbPlanCacheRevalidationTest {
 		}
 	}
 
+	private record PricedPayload() implements
+			org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy.Payload {
+		private static final long serialVersionUID = 1L;
+
+		@Override
+		public String executableProgramIdentity() {
+			return "priced-row-alternatives";
+		}
+
+		@Override
+		public long estimatedRetainedBytes() {
+			return 16L;
+		}
+	}
+
+	private boolean servedAfterTheDataRevisionMoved(boolean withPayload) {
+		try (Harness harness = new Harness()) {
+			LmdbPipelinePlanCache.Context planned = learned(17L, 3L);
+			LmdbPipelinePlanCache.Context later = learned(18L, 3L);
+			QueryRoot source = query("_anon_payload" + withPayload);
+			harness.cache.getOrComputePlan(source, planned, planned::revision, () -> harness.decision(true, source,
+					() -> {
+						if (withPayload) {
+							source.setQueryModelMetadata(
+									org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy.class,
+									new org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy(
+											"lmdb", "projectedDistinctJoin", "irKernelDistinctInterpreted", 2, 2,
+											new PricedPayload()));
+						}
+					}), () -> Long.MIN_VALUE, null);
+			assertEquals(1, harness.cache.entryCount(), "COVERAGE_PREREQUISITE: the decision is published");
+			return harness.lookup(later, true, null).cacheHit();
+		}
+	}
+
+	@Test
+	void aPlanWithAPricedProviderPayloadIsNotServedAfterTheDataRevisionMoves() {
+		assertFalse(servedAfterTheDataRevisionMoved(true),
+				"the payload's priced alternatives are bound to the planned snapshot");
+	}
+
+	@Test
+	void aPlanWithoutAPayloadStillSurvivesACommitWhileItIsRefreshed() {
+		assertTrue(servedAfterTheDataRevisionMoved(false), "use-and-refresh across commits is unchanged");
+	}
+
+	/**
+	 * A planning that ran without predicate-range proofs (the provider is not paired yet, or a transaction is dirty)
+	 * stamps predicate-range version 0; the same request once proofs exist carries another version. The plan made
+	 * without proofs must not be served then, whether or not it consumed a proof: the version is a hard dependency.
+	 */
+	@Test
+	void aPlanMadeWithoutPredicateRangeProofsIsNotServedOnceTheyAreAvailable() {
+		try (Harness harness = new Harness()) {
+			LmdbPipelinePlanCache.Context without = learned(17L, 2L, 3L, 7L, 0L, true);
+			LmdbPipelinePlanCache.Context with = learned(17L, 2L, 3L, 7L, 9L, true);
+			harness.publish(without, false);
+			assertTrue(harness.lookup(without, false, null).cacheHit(), "COVERAGE_PREREQUISITE: served as made");
+			int computations = harness.computations.get();
+
+			LmdbPipelinePlanCache.Result later = harness.lookup(with, false, null);
+
+			assertFalse(later.cacheHit(), "the plan without proofs is not served under proofs");
+			assertEquals(computations + 1, harness.computations.get(), "it was planned again");
+			assertTrue(harness.lookup(with, false, null).cacheHit(), "and the new plan is resident");
+		}
+	}
+
+	/** A learned capture whose filter statistics' planning revision is {@code filters}. */
+	private static LmdbPipelinePlanCache.Context filterRevision(long filters) {
+		LmdbEstimatorRuntime.LearnedRevisions learned = new LmdbEstimatorRuntime.LearnedRevisions(3L, filters, -1L,
+				7L);
+		long leo = learned.leoRevision();
+		LmdbEstimatorRuntime.PlanningRevisions planning = new LmdbEstimatorRuntime.PlanningRevisions(17L, 2L, leo,
+				LmdbEstimatorRevisionSupport.learnedEvidenceRevision(17L, leo, 2L), learned);
+		return context(new LmdbPipelinePlanCache.Revision(planning, 0L, true));
+	}
+
+	private static LmdbPipelinePlanCache.Result planIncumbentWhoseFiltersMoved(Harness harness, int ownInserts,
+			long startFilters, long endFilters, StubValidator validator) {
+		LmdbPipelinePlanCache.Context start = filterRevision(startFilters);
+		LmdbPipelinePlanCache.Context end = filterRevision(endFilters);
+		AtomicReference<LmdbPipelinePlanCache.Revision> current = new AtomicReference<>(start.revision());
+		QueryRoot source = query("_anon_1");
+		return harness.cache.getOrComputePlan(source, start, current::get, () -> {
+			for (int insert = 0; insert < ownInserts; insert++) {
+				LmdbPlanningReadLog.ownFilterRevisionMove();
+			}
+			current.set(end.revision());
+			harness.computations.incrementAndGet();
+			source.setStringMetricPlanned(LmdbCascadesOptimizer.APPLIED_METRIC, "true");
+			source.setStringMetricPlanned(COST_COMPARISON_METRIC, "UNAVAILABLE_COST");
+			return new LmdbPipelinePlanCache.PlanComputation(source, exactInputIncumbentSummary(), null);
+		}, () -> Long.MIN_VALUE, validator);
+	}
+
+	@Test
+	void anIncumbentWhoseFilterRevisionMovedOnlyByItsOwnSampleInsertsIsPublishedAndServedNext() {
+		setProperty(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "true");
+		try (Harness harness = new Harness()) {
+			StubValidator validator = new StubValidator(LmdbPlanningReadLog.Verdict.IDENTICAL);
+
+			LmdbPipelinePlanCache.Result planned = planIncumbentWhoseFiltersMoved(harness, 1, 5L, 6L, validator);
+			LmdbPipelinePlanCache.Result next = harness.lookup(filterRevision(6L), false, validator);
+
+			assertAll(
+					() -> assertFalse(planned.cacheHit()),
+					() -> assertEquals(1, validator.calls.get(), "the planning's own log is replayed once"),
+					() -> assertEquals(0.0d, validator.tolerance.get(), 0.0d),
+					() -> assertEquals(1L, harness.revalidation().publicationsRescued()),
+					() -> assertTrue(next.cacheHit(),
+							"stamped with the post-planning revision, served at the next one"),
+					() -> assertEquals("EXACT_INPUT_INCUMBENT",
+							next.plan().getStringMetricPlanned("optimizer.planCacheAuthority")));
+		}
+	}
+
+	@Test
+	void anIncumbentWhoseFilterRevisionMovedByItsOwnInsertAndAForeignObservationIsRefused() {
+		setProperty(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "true");
+		try (Harness harness = new Harness()) {
+			StubValidator validator = new StubValidator(LmdbPlanningReadLog.Verdict.IDENTICAL);
+
+			// The revision moved by two, the planning made one of the moves.
+			planIncumbentWhoseFiltersMoved(harness, 1, 5L, 7L, validator);
+
+			assertAll(() -> assertEquals(0, harness.cache.entryCount(), "a foreign move keeps today's refusal"),
+					() -> assertEquals(0, validator.calls.get()),
+					() -> assertEquals(0L, harness.revalidation().publicationsRescued()));
+		}
+	}
+
+	@Test
+	void anIncumbentWhoseOwnInsertsMovedTheRevisionButWhoseLogDoesNotReplayIdenticalIsRefused() {
+		setProperty(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "true");
+		try (Harness harness = new Harness()) {
+			StubValidator validator = new StubValidator(LmdbPlanningReadLog.Verdict.CHANGED);
+
+			planIncumbentWhoseFiltersMoved(harness, 1, 5L, 6L, validator);
+
+			assertAll(() -> assertEquals(0, harness.cache.entryCount(), "a sample that differs from what was read"),
+					() -> assertEquals(1, validator.calls.get()),
+					() -> assertEquals(0L, harness.revalidation().publicationsRescued()));
+		}
+	}
+
+	@Test
+	void anIncumbentWhoseRevisionMovedWithoutAnyOwnInsertIsRefusedAsToday() {
+		setProperty(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "true");
+		try (Harness harness = new Harness()) {
+			StubValidator validator = new StubValidator(LmdbPlanningReadLog.Verdict.IDENTICAL);
+
+			planIncumbentWhoseFiltersMoved(harness, 0, 5L, 6L, validator);
+
+			assertAll(() -> assertEquals(0, harness.cache.entryCount()),
+					() -> assertEquals(0, validator.calls.get()));
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "changed", "switch-off", "data-moved", "frontier-published" })
 	void aPlanningWhoseRevisionMovedOtherwiseIsRefusedAsToday(String why) {
@@ -1410,12 +1569,20 @@ class LmdbPlanCacheRevalidationTest {
 				10.0d);
 	}
 
+	/**
+	 * Publishes {@code count} completed executions of the key that observe about {@code rows} rows. n identical
+	 * complete observations of one key are one fact (FrontierLearningModel.ExactRepeatMode) and calibrate nothing, so a
+	 * cell that is to hold many observations is taught alternating neighbouring values: observations that differ, which
+	 * is what a posterior test needs. A single observation is exactly {@code rows}.
+	 */
 	static void teach(LmdbOperatorFeedbackStats stats, LogicalLearningKey key, int count, long rows) {
 		for (int index = 0; index < count; index++) {
+			long observed = count > 1 && index % 2 == 1 ? rows + 1L : rows;
 			RuntimeFeedbackContract contract = learningContract(key);
 			RuntimeFeedbackTarget target = stats.resolveRuntimeFeedbackTarget(contract);
 			target.open();
-			target.close(rows, rows, rows, 0L, 0L, 0L, 0L, 0L, 0L, 0L, TerminationClassification.EXHAUSTED);
+			target.close(observed, observed, observed, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
+					TerminationClassification.EXHAUSTED);
 			target.recordActualPhysicalImplementation(contract.physicalImplementationId());
 			stats.publishRuntimeFeedbackTargets(new RuntimeFeedbackTarget[] { target }, 1, true);
 		}

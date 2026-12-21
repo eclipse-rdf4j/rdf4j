@@ -1758,28 +1758,38 @@ class GraphRestrictionJoinTest {
 	@Test
 	void optionalSuppliesServiceInOriginalOrder() {
 		var source = witnessedSource(List.of(GRAPH), List.of());
+		// SPARQL leaves the order of an unordered result open. The ordinary evaluator of this build supplies the
+		// optional rows in the order of their VALUES block; every optimization mode has to supply SERVICE with
+		// that same sequence, whatever route evaluates the OPTIONAL.
+		var original = serviceOrder(source, GraphJoinOptimization.OFF);
+		assertThat(original.calls()).containsExactlyInAnyOrder(iri("A"), iri("B"), iri("C"));
+		assertThat(original.rows()).hasSize(3);
 		for (var mode : GraphJoinOptimization.values()) {
-			var calls = new ArrayList<Value>();
-			var service = mock(FederatedService.class);
-			when(service.select(any(), any(), any(), any(), any())).thenAnswer(call -> {
-				BindingSet input = call.getArgument(2);
-				calls.add(input.getValue("e"));
-				var result = row(Map.of("e", input.getValue("e"), "ordinal", VF.createLiteral(calls.size())));
-				return new SingletonIteration<>(result);
-			});
-			var strategy = new DefaultEvaluationStrategy(source, endpoint -> service);
-			strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(mode));
-			String body = "VALUES (?g ?x) { (:G 1) } OPTIONAL { GRAPH ?g { "
-					+ "VALUES (?x ?e) { (UNDEF :A) (1 :B) (UNDEF :C) } } } SERVICE ?e { :s :p ?ordinal }";
-			var input = EmptyBindingSet.getInstance();
-			var query = strategy.optimize(parse("?e ?ordinal", body), new EvaluationStatistics(), input);
-			assertThat(evaluate(strategy, query, input)).as("SERVICE in %s", mode)
-					.containsExactly(
-							row(Map.of("e", iri("A"), "ordinal", VF.createLiteral(1))),
-							row(Map.of("e", iri("C"), "ordinal", VF.createLiteral(2))),
-							row(Map.of("e", iri("B"), "ordinal", VF.createLiteral(3))));
-			assertThat(calls).containsExactly(iri("A"), iri("C"), iri("B"));
+			var actual = serviceOrder(source, mode);
+			assertThat(actual.rows()).as("SERVICE in %s", mode).containsExactlyElementsOf(original.rows());
+			assertThat(actual.calls()).as("SERVICE calls in %s", mode).containsExactlyElementsOf(original.calls());
 		}
+	}
+
+	private record ServiceRun(List<BindingSet> rows, List<Value> calls) {
+	}
+
+	private static ServiceRun serviceOrder(RecordingTripleSource source, GraphJoinOptimization mode) {
+		var calls = new ArrayList<Value>();
+		var service = mock(FederatedService.class);
+		when(service.select(any(), any(), any(), any(), any())).thenAnswer(call -> {
+			BindingSet input = call.getArgument(2);
+			calls.add(input.getValue("e"));
+			var result = row(Map.of("e", input.getValue("e"), "ordinal", VF.createLiteral(calls.size())));
+			return new SingletonIteration<>(result);
+		});
+		var strategy = new DefaultEvaluationStrategy(source, endpoint -> service);
+		strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(mode));
+		String body = "VALUES (?g ?x) { (:G 1) } OPTIONAL { GRAPH ?g { "
+				+ "VALUES (?x ?e) { (UNDEF :A) (1 :B) (UNDEF :C) } } } SERVICE ?e { :s :p ?ordinal }";
+		var input = EmptyBindingSet.getInstance();
+		var query = strategy.optimize(parse("?e ?ordinal", body), new EvaluationStatistics(), input);
+		return new ServiceRun(evaluate(strategy, query, input), List.copyOf(calls));
 	}
 
 	@Test
@@ -1809,14 +1819,21 @@ class GraphRestrictionJoinTest {
 		var source = witnessedSource(List.of(GRAPH), List.of());
 		String body = "VALUES (?g ?x) { (:G 1) } OPTIONAL { GRAPH ?g { "
 				+ "VALUES (?x ?v) { (UNDEF 1e16) (1 -1e16) (UNDEF 1e0) } } }";
+		var input = EmptyBindingSet.getInstance();
+		// A floating point SUM and an OFFSET/LIMIT slice depend on the order of the rows (SPARQL leaves it open).
+		// Every mode has to see the order of the ordinary evaluator, which here is the order of the VALUES block:
+		// 1e16 + -1e16 + 1e0 is 1.0, while 1e16 + 1e0 + -1e16 would be 0.0.
+		var sum = evaluate(source, parse("(SUM(?v) AS ?sum)", body), null, input, GraphJoinOptimization.OFF);
+		var slice = evaluate(source, parse("?v", body, "OFFSET 1 LIMIT 1"), null, input, GraphJoinOptimization.OFF);
+		assertThat(sum).containsExactly(row(Map.of("sum", VF.createLiteral(1.0))));
+		assertThat(slice).containsExactly(row(Map.of("v", VF.createLiteral("-1e16", XSD.DOUBLE))));
 		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
 				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
-			var input = EmptyBindingSet.getInstance();
-			var sum = evaluate(source, parse("(SUM(?v) AS ?sum)", body), null, input, mode);
-			assertThat(sum).as("SUM in %s", mode).containsExactly(row(Map.of("sum", VF.createLiteral(0.0))));
-			var slice = evaluate(source, parse("?v", body, "OFFSET 1 LIMIT 1"), null, input, mode);
-			assertThat(slice).as("slice in %s", mode)
-					.containsExactly(row(Map.of("v", VF.createLiteral("1e0", XSD.DOUBLE))));
+			assertThat(evaluate(source, parse("(SUM(?v) AS ?sum)", body), null, input, mode)).as("SUM in %s", mode)
+					.containsExactlyElementsOf(sum);
+			assertThat(evaluate(source, parse("?v", body, "OFFSET 1 LIMIT 1"), null, input, mode))
+					.as("slice in %s", mode)
+					.containsExactlyElementsOf(slice);
 		}
 	}
 

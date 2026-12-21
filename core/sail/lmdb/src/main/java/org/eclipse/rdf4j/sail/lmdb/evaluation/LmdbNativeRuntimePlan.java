@@ -17,6 +17,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -157,6 +158,29 @@ final class LmdbNativeRuntimePlan {
 		}
 	}
 
+	/** A term id in a rendered pattern; a correlated subplan is compiled again per outer row with that row's ids. */
+	private static final Pattern CONSTANT_ID = Pattern.compile("const\\(\\d+\\)");
+
+	/**
+	 * The site of a statement access: where it happens with the per-row term ids elided. Keyed on the raw rendering,
+	 * one entry per outer row accumulated and the rendered summary (re-rendered on publication) grew with the rows.
+	 */
+	private static String accessSite(String where) {
+		return where == null || where.indexOf("const(") < 0
+				? where
+				: CONSTANT_ID.matcher(where).replaceAll("const(#)");
+	}
+
+	/**
+	 * A candidate's reason carries the arbiter's cost interval for the probe ({@code ,cost=low..high]}), which differs
+	 * with every bound term; the access is keyed without it and keeps the first interval as its representative.
+	 */
+	private static String reasonWithoutCost(String reason) {
+		int cost = reason == null ? -1 : reason.indexOf(",cost=");
+		int end = cost < 0 ? -1 : reason.indexOf(']', cost);
+		return end < 0 ? reason : reason.substring(0, cost) + reason.substring(end);
+	}
+
 	private static final class Summary {
 		private final TupleExpr target;
 		private final List<Invocation> invocations = new ArrayList<>();
@@ -276,6 +300,8 @@ final class LmdbNativeRuntimePlan {
 		private List<String> generatedOrder = List.of();
 		private boolean adjacencyAccessUsed;
 		private final Map<AdjacencyAccessKey, AdjacencyAccess> adjacencyAccesses = new LinkedHashMap<>();
+		/** Compiled instances (observers) that reported statement access, per access site. */
+		private final Map<String, long[]> siteInstances = new LinkedHashMap<>();
 		private final AdjacencyMeasurement adjacencyMeasurement = new AdjacencyMeasurement("IN_MEMORY_ADJACENCY");
 		private final AdjacencyMeasurement lmdbMeasurement = new AdjacencyMeasurement("LMDB");
 		private boolean adjacencyUsed;
@@ -322,6 +348,8 @@ final class LmdbNativeRuntimePlan {
 				left.count += right.count;
 				return left;
 			}));
+			completed.siteInstances
+					.forEach((site, count) -> siteInstances.computeIfAbsent(site, key -> new long[1])[0] += count[0]);
 			adjacencyMeasurement.merge(completed.adjacencyMeasurement);
 			lmdbMeasurement.merge(completed.lmdbMeasurement);
 			if (completed.adjacencyUsed) {
@@ -422,6 +450,7 @@ final class LmdbNativeRuntimePlan {
 				generatedOrder = List.of();
 				adjacencyAccessUsed = false;
 				adjacencyAccesses.clear();
+				siteInstances.clear();
 				adjacencyMeasurement.clear();
 				lmdbMeasurement.clear();
 				adjacencyUsed = false;
@@ -483,40 +512,44 @@ final class LmdbNativeRuntimePlan {
 		}
 
 		NativeLmdbQuerySource.AdjacencyAccessObserver adjacencyAccessAt(String where) {
+			String site = accessSite(where);
+			synchronized (this) {
+				siteInstances.computeIfAbsent(site, key -> new long[1])[0]++;
+			}
 			return new NativeLmdbQuerySource.AdjacencyAccessObserver() {
 				@Override
 				public void access(boolean used, String reason, StatementOrder requestedOrder, long subj, long pred,
 						long obj, long context) {
 					recordAdjacencyAccess("ADJACENCY", used ? "SELECTED" : "INELIGIBLE", used, reason,
-							requestedOrder, subj, pred, obj, context, where);
+							requestedOrder, subj, pred, obj, context, where, site);
 				}
 
 				@Override
 				public void candidate(String source, String reason, StatementOrder requestedOrder, long subj,
 						long pred, long obj, long context) {
 					recordAdjacencyAccess(source, "CANDIDATE", false, reason, requestedOrder, subj, pred, obj,
-							context, where);
+							context, where, site);
 				}
 
 				@Override
 				public void selected(boolean adjacency, String reason, StatementOrder requestedOrder, long subj,
 						long pred, long obj, long context) {
 					recordAdjacencyAccess(adjacency ? "ADJACENCY" : "LMDB", "SELECTED", adjacency, reason,
-							requestedOrder, subj, pred, obj, context, where);
+							requestedOrder, subj, pred, obj, context, where, site);
 				}
 
 				@Override
 				public void outranked(String source, String reason, StatementOrder requestedOrder, long subj,
 						long pred, long obj, long context) {
 					recordAdjacencyAccess(source, "OUTRANKED", false, reason, requestedOrder, subj, pred, obj,
-							context, where);
+							context, where, site);
 				}
 
 				@Override
 				public void ineligible(String reason, StatementOrder requestedOrder, long subj, long pred, long obj,
 						long context) {
 					recordAdjacencyAccess("ADJACENCY", "INELIGIBLE", false, reason, requestedOrder, subj, pred, obj,
-							context, where);
+							context, where, site);
 				}
 
 				@Override
@@ -540,16 +573,17 @@ final class LmdbNativeRuntimePlan {
 		}
 
 		private void recordAdjacencyAccess(String source, String outcome, boolean used, String reason,
-				StatementOrder requestedOrder, long subj, long pred, long obj, long context, String where) {
+				StatementOrder requestedOrder, long subj, long pred, long obj, long context, String where,
+				String site) {
 			boolean publish;
 			synchronized (this) {
 				adjacencyAccessUsed |= used;
-				AdjacencyAccessKey key = new AdjacencyAccessKey(source, outcome, reason, requestedOrder, subj > 0L,
-						pred > 0L, obj > 0L, context > 0L, where);
+				AdjacencyAccessKey key = new AdjacencyAccessKey(source, outcome, reasonWithoutCost(reason),
+						requestedOrder, subj > 0L, pred > 0L, obj > 0L, context > 0L, site);
 				AdjacencyAccess matched = adjacencyAccesses.get(key);
 				if (matched == null) {
 					adjacencyAccesses.put(key, new AdjacencyAccess(source, outcome, reason, requestedOrder, subj, pred,
-							obj, context, where));
+							obj, context, where, site));
 					publish = true;
 				} else {
 					publish = matched.incrementAndShouldPublish();
@@ -670,7 +704,8 @@ final class LmdbNativeRuntimePlan {
 			} else {
 				int accessIndex = 0;
 				for (AdjacencyAccess access : adjacencyAccesses.values()) {
-					access.render(out, accessIndex++);
+					long[] instances = siteInstances.get(access.site);
+					access.render(out, accessIndex++, instances == null ? 1L : instances[0]);
 				}
 			}
 			out.append("\n      measurements:");
@@ -912,10 +947,11 @@ final class LmdbNativeRuntimePlan {
 			private final long obj;
 			private final long context;
 			private final String where;
+			private final String site;
 			private long count = 1L;
 
 			private AdjacencyAccess(String source, String outcome, String reason, StatementOrder requestedOrder,
-					long subj, long pred, long obj, long context, String where) {
+					long subj, long pred, long obj, long context, String where, String site) {
 				this.source = source;
 				this.outcome = outcome;
 				this.reason = reason;
@@ -925,6 +961,7 @@ final class LmdbNativeRuntimePlan {
 				this.obj = obj;
 				this.context = context;
 				this.where = where;
+				this.site = site;
 			}
 
 			private boolean incrementAndShouldPublish() {
@@ -932,7 +969,7 @@ final class LmdbNativeRuntimePlan {
 				return (count & (count - 1L)) == 0L;
 			}
 
-			private void render(StringBuilder out, int index) {
+			private void render(StringBuilder out, int index, long instances) {
 				out.append("\n        ")
 						.append(index)
 						.append(":")
@@ -957,6 +994,7 @@ final class LmdbNativeRuntimePlan {
 				out.append("\n          bindingValues: ")
 						.append(count == 1L ? "exact" : "representative (aggregated by bound/unbound shape)");
 				out.append("\n          opens: ").append(count);
+				out.append("\n          instances: ").append(instances);
 			}
 
 			private static void appendTerm(StringBuilder out, long id) {

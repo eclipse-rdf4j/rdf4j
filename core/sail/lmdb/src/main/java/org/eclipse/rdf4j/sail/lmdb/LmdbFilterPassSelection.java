@@ -41,8 +41,12 @@ final class LmdbFilterPassSelection {
 		best = prefer(best, learnedSurfaceFilterPass(statistics, filter));
 		if (pattern != null) {
 			best = prefer(best, learnedFilterPass(statistics, filter, pattern));
-			best = prefer(best, sampledFilterPass(statistics.estimateCachedFilterPass(filter, pattern)));
-			if (best == null || best.getConfidenceScore() < LIVE_SAMPLE_CONFIDENCE_THRESHOLD) {
+			PatternFilterSampleEstimate cached = statistics.estimateCachedFilterPass(filter, pattern);
+			best = prefer(best, sampledFilterPass(cached));
+			// A cached census is the ratio of the whole population as committed (every store mutation drops the
+			// cache), so a live sample would read the same rows and tie: the cached read is the planning's input.
+			boolean cachedCensus = cached != null && cached.census() && isValidPassRatio(cached.passRatio());
+			if (!cachedCensus && (best == null || best.getConfidenceScore() < LIVE_SAMPLE_CONFIDENCE_THRESHOLD)) {
 				best = prefer(best, sampledFilterPass(statistics.estimateLiveFilterPass(filter, pattern)));
 			}
 		}

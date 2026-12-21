@@ -90,6 +90,8 @@ class LmdbPreparedBulkStoreTest {
 		SailRepository repository = new SailRepository(store);
 		try {
 			repository.init();
+			// The paired predicate domain is published by the start-up worker after init() returns.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, java.util.concurrent.TimeUnit.SECONDS);
 			TripleStore triples = store.getBackingStore().getTripleStore();
 			long openedTransaction = triples.trustedTransactionId();
 			var values = SimpleValueFactory.getInstance();

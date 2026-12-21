@@ -49,6 +49,8 @@ class LmdbPackedFactorCoverageCleanupTest {
 		var cleanup = new IllegalStateException("fixture probe close failed");
 		when(source.idSpace()).thenReturn(new Object());
 		when(source.newProbe()).thenReturn(probe);
+		// production opens its probe with the cursor cancellation; a mock does not forward the new overload
+		when(source.newProbe(any())).thenReturn(probe);
 		when(source.adjacencyKeyDomainCardinality(anyLong(), anyBoolean())).thenReturn(OptionalLong.empty());
 		when(source.exactDegree(anyLong(), anyLong(), anyBoolean())).thenReturn(OptionalLong.empty());
 		when(source.meanFanOut(anyLong(), anyBoolean())).thenReturn(OptionalDouble.empty());

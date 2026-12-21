@@ -42,6 +42,7 @@ import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ServiceQueryEvaluationStep;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -69,6 +70,9 @@ class ServiceJoinIteratorTelemetryTest {
 		when(federatedService.preservesBNodeResultProvenance()).thenReturn(true);
 		when(federatedService.evaluate(eq(service), any(), eq(service.getBaseURI())))
 				.thenReturn(new CloseableIteratorIteration<>(List.of(EmptyBindingSet.getInstance()).iterator()));
+		// The evaluator passes its context; the context overload of the interface defaults to the context-free one.
+		when(federatedService.evaluate(any(), any(), any(), any(ServiceEvaluationContext.class)))
+				.thenCallRealMethod();
 		FederatedServiceResolver resolver = mock(FederatedServiceResolver.class);
 		new ServiceQueryEvaluationStep(service, service.getServiceRef(), resolver);
 		EvaluationStrategy strategy = mock(EvaluationStrategy.class);

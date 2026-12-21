@@ -1124,7 +1124,11 @@ final class PackedQueryCodec {
 				}
 				assuredNames.removeIf(name -> !row.hasBinding(name));
 				int slot = reserveScratch(1);
-				scratch[slot] = bindingRow(row, count);
+				// Encode first: bindingRow reserves scratch too and may replace the array, which a direct
+				// scratch[slot] = bindingRow(...) would then write into the stale one (rows beyond the initial
+				// capacity were lost).
+				int rowId = bindingRow(row, count);
+				scratch[slot] = rowId;
 				count++;
 			}
 			int assured = assuredNames == null ? 0 : nameSetPayload(assuredNames);

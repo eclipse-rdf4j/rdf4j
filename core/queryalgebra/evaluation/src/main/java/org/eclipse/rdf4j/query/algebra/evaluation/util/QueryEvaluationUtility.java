@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.PureValueFactoryTermConstruction;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.base.AbstractLiteral;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
@@ -633,7 +634,8 @@ public class QueryEvaluationUtility {
 	/** Only captured builtin implementations have a known callback and occurrence contract. */
 	@InternalUseOnly
 	public static boolean isPinnedDeterministicBuiltin(FunctionCall call) {
-		Function function = call instanceof PinnedFunctionCall ? resolveFunction(call).orElse(null) : null;
+		// A prepared call carries the implementation it captured, exactly as a pinned call does.
+		Function function = isPinnedFunction(call) ? resolveFunction(call).orElse(null) : null;
 		return function != null && DETERMINISTIC_FUNCTION_CLASSES.contains(function.getClass());
 	}
 
@@ -799,12 +801,13 @@ public class QueryEvaluationUtility {
 			return !operator.isDistinct();
 		}
 		if (operator.getClass() != Sum.class || !(((Sum) operator).getArg() instanceof ValueConstant constant)
-				|| !(constant.getValue() instanceof SimpleLiteral literal)
-				|| literal.getClass() != SimpleLiteral.class) {
+				|| !(constant.getValue() instanceof AbstractLiteral literal)) {
 			return false;
 		}
 		// A stored or application-provided term can fail in its decoder even when reading the variable succeeded.
-		// For a fixed ordinary literal, check the same numeric conversion the SUM collector will perform.
+		// A query constant is part of the query text: a store may have re-wrapped it in its own AbstractLiteral
+		// (LMDB does, to capture it), and the Value contract lets its label and datatype be read without failure.
+		// For such a fixed literal, check the same numeric conversion the SUM collector will perform.
 		CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 		if (datatype == null || !datatype.isNumericDatatype()
 				|| !XMLDatatypeUtil.isValidValue(literal.getLabel(), datatype)) {

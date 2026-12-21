@@ -25,13 +25,15 @@ import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
  */
 final class LmdbPairedPlanningRead implements AutoCloseable {
 	private final SailDataset owner;
+	private final SailDatasetTripleTermSource source;
 	private final SailClosable view;
 	private final TripleStore.PlanningReadPin pin;
 	private final LmdbEvaluationStatistics statistics;
 
-	private LmdbPairedPlanningRead(SailDataset owner, SailClosable view, TripleStore.PlanningReadPin pin,
-			LmdbEvaluationStatistics statistics) {
+	private LmdbPairedPlanningRead(SailDataset owner, SailDatasetTripleTermSource source, SailClosable view,
+			TripleStore.PlanningReadPin pin, LmdbEvaluationStatistics statistics) {
 		this.owner = owner;
+		this.source = source;
 		this.view = view;
 		this.pin = pin;
 		this.statistics = statistics;
@@ -55,7 +57,7 @@ final class LmdbPairedPlanningRead implements AutoCloseable {
 							"the fixture owns the actual paired planning readers");
 					assertTrue(statistics.feedbackPublicationAllowed(),
 							"a live current paired source authorizes feedback");
-					return new LmdbPairedPlanningRead(owner, view, pin, statistics);
+					return new LmdbPairedPlanningRead(owner, source, view, pin, statistics);
 				} catch (RuntimeException | Error failure) {
 					closeAfterFailure(failure, pin::close);
 					throw failure;
@@ -72,6 +74,11 @@ final class LmdbPairedPlanningRead implements AutoCloseable {
 
 	LmdbEvaluationStatistics statistics() {
 		return statistics;
+	}
+
+	/** The actual paired source this fixture bound the statistics to, for preparing a filter outcome contract. */
+	SailDatasetTripleTermSource source() {
+		return source;
 	}
 
 	@Override

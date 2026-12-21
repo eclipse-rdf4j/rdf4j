@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderCacheIdentity;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -104,6 +105,12 @@ final class FactorCostCacheKey {
 			}
 			if (modeledBytes < 0L) {
 				throw new IllegalArgumentException("negative retained provider bytes");
+			}
+			if (identity instanceof String text) {
+				// The owners price a String as the UTF-16 upper bound (40 + 2 per char); the heap holds a Latin-1
+				// string
+				// at one byte per char, and the layout of the running JVM decides the rest.
+				modeledBytes = RetainedMemoryLayout.stringBytes(text);
 			}
 			bytes = saturatedAdd(bytes, modeledBytes);
 			return true;

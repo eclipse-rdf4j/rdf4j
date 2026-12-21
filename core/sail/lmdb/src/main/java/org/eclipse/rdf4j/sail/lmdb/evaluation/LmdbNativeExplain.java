@@ -576,8 +576,10 @@ final class LmdbNativeExplain {
 			return "Path";
 		}
 		if (plan instanceof MaterializedMinusPlan minus) {
+			// The left arm is where the folded VALUES / exact-domain drive sits, so the plan text must show it.
 			return "MaterializedMinus(algorithm=bounded-native-hash, right=independent, keys="
-					+ describeSlots(minus.keys, slotNames) + ", fallback=bounded-hash)";
+					+ describeSlots(minus.keys, slotNames) + ", fallback=bounded-hash, left="
+					+ describe(minus.left, slotNames, boundMask, description) + ")";
 		}
 		if (plan instanceof GenericEvalPlan island) {
 			if (island.materializedDifference != null) {

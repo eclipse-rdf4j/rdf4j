@@ -105,7 +105,9 @@ class NativeOrderSelectedFilterReceiptTest {
 				assertTrue(outcome.isSupported(), "the actual root compiler admits the complete ORDER/LIMIT query");
 				String planned = nativeRoot.getStringMetricPlanned(LmdbNativeExplain.PHYSICAL_PLAN);
 				assertNotNull(planned, "root compile publishes its actual selected plan");
-				assertTrue(planned.contains("RootPipeline(stages=[") && planned.contains("TopK("), planned);
+				// LIMIT 0 asks for no row: the root keeps a plain zero slice over the ORDER and opens nothing.
+				assertTrue(planned.contains("RootPipeline(stages=[")
+						&& planned.contains(limit == 0L ? "Slice(offset=0, limit=0)" : "TopK("), planned);
 				// The root plan describes its TopK wrapper; the exact selected FILTER is proved by its lease receipt
 				// below.
 				List<?> actual;

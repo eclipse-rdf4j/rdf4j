@@ -333,9 +333,12 @@ class LmdbRuntimeFeedbackTargetTest {
 		RuntimeFeedbackContract contract = contract();
 		RuntimeFeedbackTarget[] singleton = new RuntimeFeedbackTarget[1];
 		for (int observation = 0; observation < 32; observation++) {
+			// n identical complete observations are one fact and calibrate nothing (ExactRepeatMode), so the 32
+			// observations that calibrate the applicability are different ones: 100 and 101 rows alternate.
+			long rows = 100L + observation % 2;
 			RuntimeFeedbackTarget target = statistics.resolveRuntimeFeedbackTarget(contract);
 			target.open();
-			target.close(100L, 100.0d, 100L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
+			target.close(rows, (double) rows, rows, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
 					EvaluationStatistics.TerminationClassification.EXHAUSTED);
 			target.recordActualPhysicalImplementation(contract.physicalImplementationId());
 			singleton[0] = target;

@@ -132,7 +132,10 @@ class LmdbRecordIterator implements RecordIterator {
 
 	private boolean exactKeyFound = false;
 
-	private static final int SKIP_MIN_RUN = 4;
+	/**
+	 * Consecutive rejected keys after which a skip-scan seeks past the run; also the residual-scan bound's run length.
+	 */
+	static final int SKIP_MIN_RUN = 4;
 
 	/** A certified upper bound on rejected keys can exclude every adaptive skip in a prefix walk. */
 	static boolean cannotSkip(double prefixUpperRows, double matchingLowerRows) {
@@ -175,6 +178,12 @@ class LmdbRecordIterator implements RecordIterator {
 	private long sourceRowsScannedActual;
 	private long sourceRowsMatchedActual;
 	private long sourceRowsFilteredActual;
+	/** Physical MDB_NEXT calls issued on the cursor for the current probe open. */
+	private long cursorStepCallsActual;
+	/** Physical positioning calls (MDB_SET_RANGE, MDB_FIRST) issued on the cursor for the current probe open. */
+	private long cursorSeekCallsActual;
+	/** Physical cursor calls that returned a key, counted where the call is made, independent of the row filters. */
+	private long cursorKeysReadActual;
 	private int cancellationTick;
 
 	LmdbRecordIterator(TripleIndex index, boolean rangeSearch, long subj, long pred, long obj,
@@ -511,6 +520,7 @@ class LmdbRecordIterator implements RecordIterator {
 							resumeExclusive = null;
 							if (!idFilter.accept(quad[0], quad[1], quad[2], quad[3])) {
 								sourceRowsFilteredActual++;
+								cursorStepCallsActual++;
 								lastResult = mdb_cursor_get(cursor, keyData, valueData, MDB_NEXT);
 								continue;
 							}
@@ -756,7 +766,9 @@ class LmdbRecordIterator implements RecordIterator {
 				if (matchStatus == TripleIndex.KEY_OUT_OF_RANGE) {
 					break;
 				}
-				lastResult = advancePastFiltered(keyAddress);
+				// A DISTINCT cursor skip seeks over the rejected remainder of its prefix instead of walking it.
+				lastResult = distinctPrefixLength > 0 ? fetchNextFilteredCursorPosition()
+						: advancePastFiltered(keyAddress);
 			}
 		}
 		finish();
@@ -1056,6 +1068,9 @@ class LmdbRecordIterator implements RecordIterator {
 				this.sourceRowsScannedActual = 0L;
 				this.sourceRowsMatchedActual = 0L;
 				this.sourceRowsFilteredActual = 0L;
+				this.cursorStepCallsActual = 0L;
+				this.cursorSeekCallsActual = 0L;
+				this.cursorKeysReadActual = 0L;
 				this.cancellationTick = 0;
 				this.matchSubj = subj > 0 ? subj : -1;
 				this.matchPred = pred > 0 ? pred : -1;
@@ -1197,7 +1212,28 @@ class LmdbRecordIterator implements RecordIterator {
 		if (cancellation != null) {
 			cancellation.poll();
 		}
-		return mdb_cursor_get(cursor, keyData, valueData, operation);
+		if (operation == MDB_NEXT) {
+			cursorStepCallsActual++;
+		} else {
+			cursorSeekCallsActual++;
+		}
+		int rc = mdb_cursor_get(cursor, keyData, valueData, operation);
+		if (rc == MDB_SUCCESS) {
+			cursorKeysReadActual++;
+		}
+		return rc;
+	}
+
+	long getCursorStepCallsActual() {
+		return cursorStepCallsActual;
+	}
+
+	long getCursorSeekCallsActual() {
+		return cursorSeekCallsActual;
+	}
+
+	long getCursorKeysReadActual() {
+		return cursorKeysReadActual;
 	}
 
 	private void finish() {
@@ -1334,7 +1370,7 @@ class LmdbRecordIterator implements RecordIterator {
 		if (distinctPrefixLength <= 0) {
 			return -1;
 		}
-		return Math.max(distinctCursorSkipCountActual, Math.max(0L, sourceRowsMatchedActual - 1L));
+		return distinctCursorSkipCountActual;
 	}
 
 	@Override
@@ -1342,7 +1378,7 @@ class LmdbRecordIterator implements RecordIterator {
 		if (distinctPrefixLength <= 0) {
 			return -1;
 		}
-		return Math.max(distinctCursorSkipSeekCountActual, Math.max(0L, sourceRowsMatchedActual - 1L));
+		return distinctCursorSkipSeekCountActual;
 	}
 
 	@Override

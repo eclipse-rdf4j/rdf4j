@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterAll;
@@ -106,7 +107,9 @@ class LmdbNativeLazyTopKQueryTest {
 	void theJoinRunsAsAFactorizedTopK() {
 		long before = NativeRowsStep.ORDERED_FACTORIZED_TOPK.get();
 
-		rows(PREFIX + JOIN + "ORDER BY DESC(?w) ?s LIMIT 50", true);
+		// The measured selector prefers an IR kernel with the ordinary bounded top-K on this join; force the
+		// factorized one, whose held rows keep the joined value beside them.
+		rows(PREFIX + JOIN + "ORDER BY DESC(?w) ?s LIMIT 50", true, "orderedFactorizedTopK");
 
 		assertThat(NativeRowsStep.ORDERED_FACTORIZED_TOPK.get())
 				.as("the join with a joined value outside the order keys keeps that value beside each held row")
@@ -114,12 +117,20 @@ class LmdbNativeLazyTopKQueryTest {
 	}
 
 	private static List<String> rows(String query, boolean nativeEngine) {
+		return rows(query, nativeEngine, null);
+	}
+
+	private static List<String> rows(String query, boolean nativeEngine, String forcedStrategy) {
 		String previous = System.getProperty(NATIVE_FLAG);
 		try {
 			System.setProperty(NATIVE_FLAG, Boolean.toString(nativeEngine));
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				List<String> rows = new ArrayList<>();
-				for (BindingSet row : QueryResults.asList(connection.prepareTupleQuery(query).evaluate())) {
+				SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+				if (forcedStrategy != null) {
+					prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
+				}
+				for (BindingSet row : QueryResults.asList(prepared.evaluate())) {
 					rows.add(row.getBindingNames()
 							.stream()
 							.sorted()

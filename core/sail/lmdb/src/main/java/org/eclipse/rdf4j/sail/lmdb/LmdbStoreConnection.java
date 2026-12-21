@@ -342,6 +342,20 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		if (!extractor.hasValues()) {
 			return value;
 		}
+		// The value is already complete; decoding it is not a cancellation point. An interrupt left behind by a time
+		// limit that ended the evaluation must neither fail the admission wait nor be lost: set it aside and restore
+		// it.
+		boolean pendingInterrupt = Thread.interrupted();
+		try {
+			return exposeCompletedValue(value, extractor);
+		} finally {
+			if (pendingInterrupt) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	private <T> T exposeCompletedValue(T value, SailResultValueExtractor<? super T> extractor) {
 		ValueResolutionScope transaction = valueResolutionScope;
 		try (ValueResolutionScope scope = ((ValueStore) lmdbStore.getBackingStore().getValueFactory())
 				.openResultValueResolutionScope();
@@ -3061,8 +3075,15 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 						growthKind = pendingGrowthKind;
 					}
 					boolean conflict = isMapResizeConflict(failure, growthToken, growthKind);
-					if ((failure == null || conflict) && observationOwner != null
-							&& observationOwner.cancellationRequested) {
+					// A call that completed (or met a resize conflict) is cancelled only on a cancellation request: a
+					// plain close lets the admitted call finish and deliver its row. A wait that an interrupt ended is
+					// a
+					// cancellation whenever the owner stopped the result, by request or by closing it.
+					boolean cancelledByRequest = (failure == null || conflict) && observationOwner != null
+							&& observationOwner.cancellationRequested;
+					boolean interruptedByOwnerStop = causedByInterrupt(failure) && observationOwner != null
+							&& observationOwner.stoppedByOwner();
+					if (cancelledByRequest || interruptedByOwnerStop) {
 						// The delegate can accept cancellation while producing its final row or EOF.
 						QueryInterruptedException cancelled = new QueryInterruptedException(
 								"Query evaluation was cancelled");
@@ -4327,6 +4348,16 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 	private static final int OBSERVED_SCAN_ROWS = 32;
 
+	/** A wait that the query's own cancellation or time limit ended by interrupting the thread. */
+	private static boolean causedByInterrupt(Throwable failure) {
+		for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+			if (cause instanceof InterruptedException || cause instanceof InterruptedSailException) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	private static boolean mustStopBufferedRead(RuntimeException failure) {
 		if (QueryExecutionContext.isReplaySafepointFailure(failure)) {
 			return true;
@@ -4403,6 +4434,27 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		private boolean closeClaimed;
 		private volatile Throwable replayFailure;
 		private volatile boolean cancellationRequested;
+
+		/** The owner asked this result to stop: by cancellation, or by closing it beneath an active read. */
+		private boolean stoppedByOwner() {
+			return cancellationRequested || closeClaimed || isClosed();
+		}
+
+		/**
+		 * The failure of a read. For a query result, an interrupt that arrives after the owner asked the result to stop
+		 * ends it as cancelled, and anything else is an unreadable iteration; a store-level iteration keeps its own
+		 * failure.
+		 */
+		private RuntimeException unreadable(SailException failure) {
+			if (!queryResult) {
+				return failure;
+			}
+			if (stoppedByOwner() && causedByInterrupt(failure)) {
+				return new QueryInterruptedException("Query evaluation was cancelled", failure);
+			}
+			return new QueryEvaluationException("Unable to read from an LMDB iteration", failure);
+		}
+
 		// Identity counts for admitted callbacks, guarded by readAttemptLock; allocated only on cancellation.
 		private IdentityHashMap<CooperativeCancellation, Integer> activeCancellationDelegates;
 		private final Object callLock = new Object();
@@ -4497,8 +4549,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				return hasNext;
 			} catch (SailException failure) {
 				closeResources(failure, this::close);
-				throw queryResult ? new QueryEvaluationException("Unable to read from an LMDB iteration", failure)
-						: failure;
+				throw unreadable(failure);
 			}
 		}
 
@@ -4539,8 +4590,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				throw failure;
 			} catch (SailException failure) {
 				closeResources(failure, this::close);
-				throw queryResult ? new QueryEvaluationException("Unable to read from an LMDB iteration", failure)
-						: failure;
+				throw unreadable(failure);
 			}
 		}
 
@@ -4664,8 +4714,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				throw failure;
 			} catch (SailException failure) {
 				closeResources(failure, this::close);
-				throw queryResult ? new QueryEvaluationException("Unable to read from an LMDB iteration", failure)
-						: failure;
+				throw unreadable(failure);
 			}
 		}
 

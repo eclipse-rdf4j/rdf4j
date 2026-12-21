@@ -486,22 +486,23 @@ public class LmdbNativeParallelPipelinesTest {
 				+ "?secondSubject <" + EX + "constantRoot/second> ?secondValue . "
 				+ "?thirdSubject <" + EX + "constantRoot/third> ?thirdValue . "
 				+ "}";
+		// A fully constant pattern is an existence guard, not a root: the cost-based join order starts at a pattern
+		// that
+		// produces rows and keeps the guard behind it (one seek per left row), so no join in this query has a root
+		// without produced slots and nothing is partitionable on it. The premise of the external-root chunk pipeline
+		// without produced slots is therefore unreachable from SPARQL;
+		// externalRootChunkRefillDoesNotCarryDownstreamBindings
+		// covers the external root itself.
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Optimized).toString())
+					.containsPattern("MultiJoin\\(order=\\[Pattern\\(s=\\?(second|third)Subject#0.*"
+							+ "Pattern\\(s=const\\(\\d+\\), p=const\\(\\d+\\), o=const\\(\\d+\\)");
+		}
 		long parallelBefore = LmdbNativeParallelPipelines.PARALLEL_ROW_RUNS.get();
-		long factorizedBefore = LmdbNativeFactorizedRows.ENGAGED.get();
-		long chunkBefore = LmdbNativeChunkPipeline.ENGAGED.get();
-
 		List<String> parallel = allRows(query, LmdbNativeAttemptMetrics.PATH_PARALLEL_PIPELINES);
-
 		assertThat(LmdbNativeParallelPipelines.PARALLEL_ROW_RUNS.get())
-				.as("the constant root remains a partitionable pattern: %s",
-						LmdbNativeParallelPipelines.LAST_REJECTION.get())
-				.isEqualTo(parallelBefore + 1L);
-		assertThat(LmdbNativeFactorizedRows.ENGAGED.get())
-				.as("retaining a zero-produced-slot root must leave the two projected patterns factorized")
-				.isGreaterThan(factorizedBefore);
-		assertThat(LmdbNativeChunkPipeline.ENGAGED.get())
-				.as("external-root retention must be positional, not inferred from the root's produced-slot mask")
-				.isGreaterThan(chunkBefore);
+				.as("no parallel row run can start on a guard")
+				.isEqualTo(parallelBefore);
 		assertThat(parallel)
 				.hasSize(4)
 				.containsExactlyElementsOf(allRowsWithProperty(PARALLEL_FLAG, "false", query))

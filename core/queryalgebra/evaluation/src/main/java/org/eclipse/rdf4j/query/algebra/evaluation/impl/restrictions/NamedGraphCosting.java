@@ -35,6 +35,8 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.GraphQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.GraphScopeOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
@@ -301,8 +303,14 @@ public final class NamedGraphCosting {
 						|| GraphScopeOptimizer.requiresSemanticSelection(graph.getValue()))) {
 			return null;
 		}
-		return new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS, subject, predicate,
+		var pattern = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS, subject, predicate,
 				bound(statement.getObjectVar(), row), graph);
+		// A detached physical named-context pattern carries its own GRAPH selector. Without this proof the planning
+		// graph authority is unknown and storage-backed statistics decline to answer from index evidence, which priced
+		// a
+		// subject present in three graphs as one row (RestrictionJoinCost.cardinality attaches the same proof).
+		PlanningGraphDomains.attach(pattern, PlanningGraphDomain.defaultGraph());
+		return pattern;
 	}
 
 	private static Var bound(Var var, BindingSet row) {

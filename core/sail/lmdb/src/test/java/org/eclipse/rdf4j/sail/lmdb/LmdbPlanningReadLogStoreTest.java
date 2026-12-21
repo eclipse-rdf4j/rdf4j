@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
@@ -44,6 +45,7 @@ import org.eclipse.rdf4j.sail.lmdb.sketch.PatternFilterSampleEstimate;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Store-level, through the public query API: the planning read log a planning records replays as identical right after
@@ -52,6 +54,9 @@ import org.junit.jupiter.api.io.TempDir;
  * leaves the log incomplete.
  */
 @Timeout(900)
+// The 2 ms wall clock of the AUTO search decides whether a planning completes or leaves a checkpoint to resume; the
+// work clock makes both the foreground and the refresh searches repeatable.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbPlanningReadLogStoreTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
@@ -277,18 +282,23 @@ class LmdbPlanningReadLogStoreTest {
 			for (LmdbPlanningReadLog.Log slice : slices) {
 				if (slice.complete()) {
 					complete++;
-					if (slice.count(LmdbPlanningReadLog.LEGACY_GUARD) == 0) {
+					if (legacyReads(slice) == 0) {
 						missing.add(slice.readCount() + " reads");
 					}
 				}
 			}
 			int completeSlices = complete;
 			assertAll(
-					() -> assertTrue(log.count(LmdbPlanningReadLog.LEGACY_GUARD) > 0,
+					() -> assertTrue(legacyReads(log) > 0,
 							"COVERAGE_PREREQUISITE: the planning reads the legacy state"),
 					() -> assertTrue(completeSlices > 0, "COVERAGE_PREREQUISITE: complete retained slices"),
-					() -> assertEquals(List.of(), missing, "complete retained slices without their legacy guard"));
+					() -> assertEquals(List.of(), missing, "complete retained slices without their legacy read"));
 		}
+	}
+
+	/** The reads of the legacy operator state a log holds: guarded by the version, or an absence of evidence. */
+	private static int legacyReads(LmdbPlanningReadLog.Log log) {
+		return log.count(LmdbPlanningReadLog.LEGACY_GUARD) + log.count(LmdbPlanningReadLog.LEGACY_ABSENT);
 	}
 
 	/**
@@ -422,6 +432,13 @@ class LmdbPlanningReadLogStoreTest {
 	// ---------------------------------------------------------------- review round (R1, R3)
 
 	@Test
+	// The point of this test is the mapped-bounds read of a learned logical estimate, which a single real query can
+	// only
+	// reach by repeating itself 48 times. n identical complete executions are one fact (ExactRepeatMode), so the
+	// feature
+	// calibration (32 observations per applicability) is not reached by repetition any more; the test pins the
+	// behaviour of the learner when every repeat counts.
+	@org.junitpioneer.jupiter.SetSystemProperty(key = FrontierLearningModel.EXACT_REPEAT_PROPERTY, value = "off")
 	void aLearnedLogicalEstimateRecordsTheMappedBoundsCheckAndReplaysIt(@TempDir Path directory) throws Exception {
 		// Exact facts would answer the join's rows before its learned estimate; the planner caches are off so that
 		// the planning after the executions runs its cost session.
@@ -452,21 +469,35 @@ class LmdbPlanningReadLogStoreTest {
 	}
 
 	@Test
-	void aDetachedRefreshServedByThePackedCacheYieldsAnIncompleteLog(@TempDir Path directory) throws Exception {
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000000")
+	void aDetachedRefreshIsNotServedByThePackedCache(@TempDir Path directory) throws Exception {
 		try (Fixture fixture = new Fixture(directory, false)) {
 			LmdbPlanDecisionCache.DetachedRefreshWork refresh = null;
+			String planned = null;
 			for (String query : List.of(JOIN, FILTERED_JOIN, OPTIONAL, FILTER, HAVING, LEAF)) {
 				fixture.plan(query);
 				refresh = fixture.refreshWork();
 				if (refresh != null) {
+					planned = query;
 					break;
 				}
 			}
 			assertTrue(refresh != null, "COVERAGE_PREREQUISITE: a published family carries detached refresh work");
+			// A cold packed cache for the first refresh: the planning above left either a complete entry (a hit) or a
+			// checkpoint (a resume) under the evidence of its time. Learned state the family never read moves first, so
+			// that the refresh plans under other evidence and runs its cost session in full.
+			for (String other : List.of(JOIN, FILTERED_JOIN, OPTIONAL, FILTER, HAVING, LEAF)) {
+				if (!other.equals(planned)) {
+					assertTrue(fixture.evaluate(other) > 0L);
+					break;
+				}
+			}
+			fixture.settle();
 			LmdbPlanDecisionCache.DetachedRefreshWork work = refresh;
 
-			// The first refresh plans in its own context and publishes a packed entry for it; the second is served by
-			// that entry (an exact, family or waiter hit) without running the cost session.
+			// The first refresh plans in its own context and publishes a packed entry for it; the second, at the same
+			// context, is not served by that entry (an exact, family or waiter hit would return the plan without
+			// running the cost session, a refresh that did nothing): it plans, or resumes the retained checkpoint.
 			Runnable refreshOnce = () -> {
 				try {
 					work.execute();
@@ -483,8 +514,97 @@ class LmdbPlanningReadLogStoreTest {
 							"COVERAGE_PREREQUISITE: the first refresh searched: "
 									+ first.getFirst().incompleteReason()),
 					() -> assertEquals(1, second.size()),
-					() -> assertEquals("packed-plan-cache-hit", second.getFirst().incompleteReason(),
-							"a refresh served by the packed plan cache skipped the cost session's reads"));
+					() -> assertNotEquals("packed-plan-cache-hit", second.getFirst().incompleteReason(),
+							"a refresh is never served by the packed plan cache"));
+		}
+	}
+
+	// ---------------------------------------------------------------- census samples (F9)
+
+	/** A population below the sample reservoir, so that a live sample reads all of it. */
+	private static final int CENSUS_PEOPLE = 120;
+	private static final String CENSUS_FILTER = PREFIX
+			+ "SELECT ?s WHERE { ?s ex:name ?n FILTER(CONTAINS(?n, \"7\")) }";
+	private static final String CENSUS_FILTER_REORDERED = CENSUS_FILTER.replace("SELECT ?s", "SELECT ?n ?s");
+
+	@Test
+	void aCensusSampleIsAReplayableReadNotAnIncompleteLog(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, true, false, -1L, 0, 0, CENSUS_PEOPLE)) {
+			long attempts = fixture.runtime.filters().foregroundSampleAttempts();
+			LmdbPlanningReadLog.Log sampled = fixture.plan(CENSUS_FILTER);
+			long afterFirst = fixture.runtime.filters().foregroundSampleAttempts();
+			// Another pipeline key over the same filter: the planning reads the cached census and does not sample
+			// again.
+			LmdbPlanningReadLog.Log reread = fixture.plan(CENSUS_FILTER_REORDERED);
+			long afterSecond = fixture.runtime.filters().foregroundSampleAttempts();
+			assertAll(
+					() -> assertTrue(afterFirst > attempts, "COVERAGE_PREREQUISITE: the first planning sampled live"),
+					() -> assertTrue(present(sampled, LmdbPlanningReadLog.SAMPLE),
+							"COVERAGE_PREREQUISITE: the sample is a recorded read"),
+					() -> assertTrue(sampled.complete(), "a census of the whole population is a function of the "
+							+ "snapshot: " + sampled.incompleteReason()),
+					() -> assertEquals(afterFirst, afterSecond, "the cached census is read, not drawn again"),
+					() -> assertTrue(reread.complete(), reread.incompleteReason()),
+					() -> assertEquals(LmdbPlanningReadLog.Verdict.IDENTICAL,
+							sampled.replay(fixture.runtime, 0.0d).verdict()),
+					() -> assertEquals(LmdbPlanningReadLog.Verdict.IDENTICAL,
+							reread.replay(fixture.runtime, 0.0d).verdict()));
+		}
+	}
+
+	@Test
+	void everyFilterRevisionMoveOfAPlanningThatSamplesIsItsOwnInsertAndItsLogReplaysIdentical(@TempDir Path directory)
+			throws Exception {
+		try (Fixture fixture = new Fixture(directory, true, false, -1L, 0, 0, CENSUS_PEOPLE)) {
+			long revisionBefore = fixture.runtime.filters().planningRevision();
+			long ownBefore = LmdbPlanningReadLog.ownFilterRevisionMoves();
+
+			LmdbPlanningReadLog.Log sampled = fixture.plan(CENSUS_FILTER);
+			long moved = fixture.runtime.filters().planningRevision() - revisionBefore;
+			long own = LmdbPlanningReadLog.ownFilterRevisionMoves() - ownBefore;
+
+			assertAll(
+					() -> assertTrue(moved > 0L,
+							"COVERAGE_PREREQUISITE: planning cached a sample and moved the revision"),
+					() -> assertEquals(moved, own, "no planning-time move of the filter revision is a foreign one"),
+					() -> assertTrue(sampled.complete(), sampled.incompleteReason()),
+					() -> assertEquals(LmdbPlanningReadLog.Verdict.IDENTICAL,
+							sampled.replay(fixture.runtime, 0.0d).verdict(),
+							"the sample inserted is the value the planning read"));
+		}
+	}
+
+	@Test
+	void aCommitThatTouchesTheSampledPopulationChangesACensusRead(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, true, false, -1L, 0, 0, CENSUS_PEOPLE)) {
+			LmdbPlanningReadLog.Log sampled = fixture.plan(CENSUS_FILTER);
+			assertTrue(sampled.complete(), "COVERAGE_PREREQUISITE: " + sampled.incompleteReason());
+			fixture.connection.add(VF.createIRI(NS + "person/extra"), NAME, VF.createLiteral("Person 7777"));
+			fixture.settle();
+			LmdbPlanningReadLog.ReplayResult after = sampled.replay(fixture.runtime, 0.0d);
+			assertEquals(LmdbPlanningReadLog.Verdict.CHANGED, after.verdict(), after.toString());
+		}
+	}
+
+	@Test
+	void aLowConfidenceSampleThatIsNotACensusIsNotReplayable(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, true, false, -1L, 0, 0, CENSUS_PEOPLE)) {
+			LmdbPlanningReadLog.Log sampled = fixture.plan(CENSUS_FILTER);
+			var read = sampled.reads()
+					.stream()
+					.filter(r -> r.kind() == LmdbPlanningReadLog.SAMPLE)
+					.findFirst()
+					.orElseThrow();
+			PatternKey pattern = (PatternKey) read.first();
+			String filterKey = (String) read.second();
+			PatternFilterSampleEstimate cached = fixture.runtime.filters().peekCachedSample(pattern, filterKey);
+			assertTrue(cached.census(), "COVERAGE_PREREQUISITE: the cached sample is a census");
+			// The same value logged as an ordinary (non-census) sample is not the census that is cached now: a fresh
+			// planning would re-sample the low-confidence value, so the log is incomplete and never replays.
+			LmdbPlanningReadLog.Log asSample = LmdbPlanningReadLogEncodingTest.record(
+					() -> LmdbPlanningReadLog.cachedSample(fixture.runtime.filters(), pattern, filterKey,
+							new PatternFilterSampleEstimate(cached.passRatio(), cached.sampleSize()), false));
+			assertEquals(LmdbPlanningReadLog.Verdict.INCOMPLETE, asSample.replay(fixture.runtime, 0.0d).verdict());
 		}
 	}
 
@@ -551,6 +671,13 @@ class LmdbPlanningReadLogStoreTest {
 		/** {@code inferredNames} more names are stored as inferred statements (a second sampling plane). */
 		Fixture(Path directory, boolean liveSampling, boolean backgroundSampling,
 				long plannerCacheBudget, int maxSampleRows, int inferredNames) throws Exception {
+			this(directory, liveSampling, backgroundSampling, plannerCacheBudget, maxSampleRows, inferredNames,
+					PEOPLE);
+		}
+
+		/** {@code people} persons are stored: a population below the sample reservoir is sampled as a census. */
+		Fixture(Path directory, boolean liveSampling, boolean backgroundSampling,
+				long plannerCacheBudget, int maxSampleRows, int inferredNames, int people) throws Exception {
 			LmdbStoreConfig config = new LmdbStoreConfig();
 			if (maxSampleRows > 0) {
 				config.setOptimizerSamplingMaxRows(maxSampleRows);
@@ -566,13 +693,13 @@ class LmdbPlanningReadLogStoreTest {
 			repository.init();
 			connection = repository.getConnection();
 			connection.begin();
-			for (int index = 0; index < PEOPLE; index++) {
+			for (int index = 0; index < people; index++) {
 				IRI person = VF.createIRI(NS + "person/" + index);
 				connection.add(person, NAME, VF.createLiteral("Person " + index));
 				connection.add(person, AGE, VF.createLiteral(index % 100));
 				connection.add(person, CATEGORY, VF.createLiteral("c" + index % 7));
-				connection.add(person, KNOWS, VF.createIRI(NS + "person/" + (index + 1) % PEOPLE));
-				connection.add(person, KNOWS, VF.createIRI(NS + "person/" + index * 7 % PEOPLE));
+				connection.add(person, KNOWS, VF.createIRI(NS + "person/" + (index + 1) % people));
+				connection.add(person, KNOWS, VF.createIRI(NS + "person/" + index * 7 % people));
 			}
 			connection.commit();
 			if (inferredNames > 0) {

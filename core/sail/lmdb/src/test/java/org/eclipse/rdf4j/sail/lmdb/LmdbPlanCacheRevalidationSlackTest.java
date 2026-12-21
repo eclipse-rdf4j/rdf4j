@@ -36,6 +36,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Phase B review round, F1: a read log never costs a family. Every admission, OVERSIZED, NO_ROOM and eviction decision
@@ -43,14 +44,17 @@ import org.junit.jupiter.api.io.TempDir;
  * are dropped, coldest family first, whenever a charge needs it, and first when a family sheds; a log that does not fit
  * after its family was admitted is not kept. Charged bytes equal a recomputation after every drop.
  */
+// Pins the earlier rule (logs live in the slack and never cost a family), which the kill switch keeps reachable:
+// the new rule is pinned by LmdbPlanCacheLogsWithFamilyTest. Delete with the switch.
+@SetSystemProperty(key = LmdbPlanDecisionCache.LOGS_WITH_FAMILY_PROPERTY, value = "false")
 @Timeout(120)
 class LmdbPlanCacheRevalidationSlackTest {
 
 	private static final int FAMILIES = 32;
 	/** Learned keys a planning reads for a log larger than the difference between a flight and its family. */
-	private static final int LARGE_LOG_READS = 32;
+	private static final int LARGE_LOG_READS = 64;
 	/** Learned keys a planning reads for a log between the difference of a flight and its family, and the flight. */
-	private static final int MEDIUM_LOG_READS = 8;
+	private static final int MEDIUM_LOG_READS = 12;
 
 	@TempDir
 	Path directory;

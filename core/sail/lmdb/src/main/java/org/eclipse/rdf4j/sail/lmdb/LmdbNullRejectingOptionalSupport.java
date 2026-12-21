@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.RewriteAssumption;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.RewriteCertificate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.RewriteSafety;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
@@ -83,6 +84,11 @@ final class LmdbNullRejectingOptionalSupport {
 		TupleExpr proofLeftArg = hoist == null ? leftJoin.getLeftArg() : hoist.seedArg();
 		TupleExpr rightArg = leftJoin.getRightArg();
 		if (!barrierFreeSubtree(proofLeftArg) || !barrierFreeSubtree(rightArg)) {
+			return null;
+		}
+		// The mandatory join lets later planning choose how often the right operand runs. That is only safe when
+		// running it again with the same bindings gives the same rows, as for the anchor rewrite of this optimizer.
+		if (!QueryEvaluationUtility.isRepeatable(rightArg)) {
 			return null;
 		}
 		Set<String> outerVisible = outerVisibleBindings == null ? Set.of() : outerVisibleBindings;

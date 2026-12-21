@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -63,6 +64,15 @@ public class LmdbNativeInteriorIslandTest {
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String ISLANDS_FLAG = "rdf4j.lmdb.islands.enabled";
 	private static final String FORCE_FLAG = "rdf4j.lmdb.nativeQueryEngine.forceInteriorIslands";
+	/** The planned explain metric of a projection the sealed proof refused to run natively (first refusal). */
+	private static final String CARRIER_REFUSED = "PLAN_NODE_CLASS:Carrier";
+	/**
+	 * The planner already places the independent boundary in front of one contiguous native core (both patterns in a
+	 * single MultiJoin), so no movement of the boundary is needed and no alternative stream exists.
+	 */
+	private static final Pattern BOUNDARY_BEFORE_CONTIGUOUS_CORE = Pattern
+			.compile(
+					"Join\\(left=NativeSubquery\\(.*\\), right=MultiJoin\\(order=\\[Pattern\\([^\\]]*\\) -> Pattern\\(");
 
 	@TempDir
 	File dataDir;
@@ -626,13 +636,12 @@ public class LmdbNativeInteriorIslandTest {
 					.map(LmdbNativeInteriorIslandTest::render)
 					.collect(Collectors.toList());
 			assertThat(genericRows(query)).containsExactlyInAnyOrderElementsOf(hand);
-			long before = LmdbNativeAggregateCompiler.ISLAND_HOISTS.get();
 			assertThat(rows(query)).containsExactlyInAnyOrderElementsOf(hand);
-			assertThat(LmdbNativeAggregateCompiler.ISLAND_HOISTS.get() - before)
-					.as("the native lexical boundary must reach the facts-gated local movement rule")
-					.isPositive();
 			String plan = scopeOptimizedPlan(query, Map.of());
-			assertThat(plan).contains("MultiJoin(", "NativeSubquery(").doesNotContain("GenericEvalPlan");
+			assertThat(plan).contains("MultiJoin(", "NativeSubquery(", "SealedProjection(")
+					.doesNotContain("GenericEvalPlan", "nativeSealedProjectionRefusal");
+			assertThat(plan).as("the independent boundary leads one contiguous native core, no movement needed")
+					.containsPattern(BOUNDARY_BEFORE_CONTIGUOUS_CORE);
 		});
 	}
 
@@ -653,8 +662,11 @@ public class LmdbNativeInteriorIslandTest {
 			long before = LmdbNativeAggregateCompiler.ISLAND_HOISTS.get();
 			assertThat(rows(query)).containsExactlyInAnyOrderElementsOf(hand);
 			assertThat(LmdbNativeAggregateCompiler.ISLAND_HOISTS.get() - before).isPositive();
-			assertThat(scopeOptimizedPlan(query, Map.of())).contains("MultiJoin(", "NativeSubquery(")
-					.doesNotContain("GenericEvalPlan");
+			// The planner builds a carrier plan node for the moved boundary; the sealed proof admits it on the
+			// carrier's lexical graph, so the projection boundary wraps a sealed native step and names no carrier
+			// refusal (a nested sub-select may carry its own, unrelated refusal).
+			assertThat(scopeOptimizedPlan(query, Map.of())).contains("MultiJoin(", "SealedProjection(")
+					.doesNotContain("GenericEvalPlan", CARRIER_REFUSED);
 		});
 	}
 
@@ -696,7 +708,12 @@ public class LmdbNativeInteriorIslandTest {
 	public void countConsumerOpensOptimizedNativeBoundaryStreamWithItsHandBag() {
 		String query = "SELECT (COUNT(?c) AS ?rows) WHERE { ?s <" + EX + "p> ?o . "
 				+ "{ SELECT (CONCAT(\"a\", \"b\") AS ?c) WHERE { } } ?s <" + EX + "q> ?n }";
-		withIslands(() -> assertCountConsumerHoist(query, 2L, true, "rows"));
+		withIslands(() -> {
+			// The planner already leads with the independent boundary before one contiguous core, so there is
+			// nothing to move and no optimized stream opens; the COUNT bag is still the hand bag.
+			assertCountConsumerHoist(query, 2L, false, "rows");
+			assertThat(scopeOptimizedPlan(query, Map.of())).containsPattern(BOUNDARY_BEFORE_CONTIGUOUS_CORE);
+		});
 	}
 
 	@ParameterizedTest
@@ -790,9 +807,14 @@ public class LmdbNativeInteriorIslandTest {
 			assertThat(rows(query)).containsExactlyInAnyOrderElementsOf(hand);
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				Explanation executed = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry);
+				// The planner already leads with the independent boundary before one contiguous core: the sealed
+				// final-result input has no alternative to open.
 				assertThat(hasActualOptimizedHoistOpen(executed.toGenericPlanNode()))
-						.as("actual Sail final-result input must open the optimized alternative: %s", executed)
-						.isTrue();
+						.as("no movement is needed, so no optimized stream opens: %s", executed)
+						.isFalse();
+				assertThat(executed.toString()).contains("SealedProjection(")
+						.containsPattern(
+								BOUNDARY_BEFORE_CONTIGUOUS_CORE);
 			}
 		});
 	}
@@ -820,7 +842,9 @@ public class LmdbNativeInteriorIslandTest {
 			assertThat(scopeBindingRows(query, Map.of(), true)).containsExactlyInAnyOrderElementsOf(hand);
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				Explanation executed = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry);
-				assertThat(hasActualOptimizedHoistOpen(executed.toGenericPlanNode())).isTrue();
+				// The sealed step runs the carrier's lexical graph: no optimized stream opens and nothing is refused.
+				assertThat(hasActualOptimizedHoistOpen(executed.toGenericPlanNode())).isFalse();
+				assertThat(executed.toString()).contains("SealedProjection(").doesNotContain(CARRIER_REFUSED);
 			}
 		});
 	}

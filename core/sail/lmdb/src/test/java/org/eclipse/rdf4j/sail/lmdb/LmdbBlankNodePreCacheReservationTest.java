@@ -59,12 +59,51 @@ class LmdbBlankNodePreCacheReservationTest {
 			assertEquals(LmdbValue.UNKNOWN_ID, dictionary.getId(VF.createBNode(FIXED), false));
 			SailDatasetTripleTermSource source = new SailDatasetTripleTermSource(store.getValueFactory(), dataset);
 			EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
+			StringBuilder warming = new StringBuilder();
 			if (hot) {
-				try (var ignored = new BlankNodeAllocationScope("warming-", id -> false).activate()) {
-					EvaluationStrategy strategy = store.getEvaluationStrategyFactory()
-							.createEvaluationStrategy(null, source, statistics);
-					strategy.optimize(expression(false, false), statistics, EmptyBindingSet.getInstance());
+				// A planning is published to the cache only when its AUTO search is reproducible and its revisions did
+				// not move; whether the first one is, is not this test's subject. Warm until a planning is published
+				// (its admission is NONE), then the control must hit.
+				boolean published = false;
+				var decisionCache = ((LmdbEvaluationStatistics) statistics).estimatorRuntime()
+						.frontierSettings()
+						.pipelinePlanCache()
+						.decisionCacheForTest();
+				for (int attempt = 1; attempt <= 4 && !published; attempt++) {
+					var beforeAttempt = decisionCache.admissionHistogram();
+					try (var ignored = new BlankNodeAllocationScope("warming-", id -> false).activate()) {
+						EvaluationStrategy strategy = store.getEvaluationStrategyFactory()
+								.createEvaluationStrategy(null, source, statistics);
+						TupleExpr warm = strategy.optimize(expression(false, false), statistics,
+								EmptyBindingSet.getInstance());
+						String admission = warm.getStringMetricPlanned("optimizer.planCacheAdmission");
+						var afterAttempt = decisionCache.admissionHistogram();
+						afterAttempt.replaceAll((reason, count) -> count - beforeAttempt.get(reason));
+						afterAttempt.values().removeIf(count -> count == 0L);
+						published = afterAttempt.getOrDefault("NONE", 0L) > 0L;
+						warming.append(" [uncached/other: ")
+								.append(admission)
+								.append("]")
+								.append(" [attempt ")
+								.append(attempt)
+								.append(" admission ")
+								.append(afterAttempt)
+								.append(']');
+						warming.append(" [warming ")
+								.append(attempt)
+								.append(": hit=")
+								.append(warm.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"))
+								.append(" admission=")
+								.append(admission)
+								.append(" replan=")
+								.append(warm.getStringMetricPlanned("optimizer.planCacheReplanReason"))
+								.append(" moved=")
+								.append(warm.getStringMetricPlanned("optimizer.planCacheRevisionMoved"))
+								.append(']');
+					}
 				}
+				System.err.println("LmdbBlankNodePreCacheReservationTest hot control warming:" + warming);
+				assertTrue(published, "COVERAGE_PREREQUISITE: a warming planning is published:" + warming);
 			}
 			BlankNodeAllocationScope scope = new BlankNodeAllocationScope("pre-cache-", id -> false);
 			try (var ignored = scope.activate()) {
@@ -77,7 +116,10 @@ class LmdbBlankNodePreCacheReservationTest {
 						"the actual optimizer must remove the now-true fixed-reference condition");
 				assertEquals(hot,
 						Boolean.parseBoolean(optimized.getStringMetricPlanned("optimizer.pipelinePlanCacheHit")),
-						"the hot control must execute a genuine native pipeline-cache hit");
+						"the hot control must execute a genuine native pipeline-cache hit:" + warming
+								+ " now: admission="
+								+ optimized.getStringMetricPlanned("optimizer.planCacheAdmission") + " replan="
+								+ optimized.getStringMetricPlanned("optimizer.planCacheReplanReason"));
 				assertNotEquals(FIXED, scope.createBNode(store.getValueFactory()).getID(),
 						"original occupied identities must be reserved before optimization or cache lookup");
 			}
@@ -135,6 +177,13 @@ class LmdbBlankNodePreCacheReservationTest {
 		store.init();
 		try (LmdbStoreConnection connection = (LmdbStoreConnection) store.getConnection()) {
 			seed(connection);
+		}
+		// The hot control expects a cache hit, which needs the planes of a settled store (planning on a store whose
+		// startup maintenance still runs observes no read planes and is not cacheable).
+		try {
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, java.util.concurrent.TimeUnit.SECONDS);
+		} catch (java.io.IOException | InterruptedException failure) {
+			throw new IllegalStateException(failure);
 		}
 		return store;
 	}

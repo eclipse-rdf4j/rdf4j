@@ -517,8 +517,10 @@ class LmdbSnapshotLifetimeTest {
 		try (var snapshot = snapshot()) {
 			remove(doomed);
 			assertBoundStatements(snapshot, doomedStatements());
+			// Shut down while the snapshot still pins. Releasing the last pinning reader of an open store wakes the
+			// durable retirement drain, which races the shutdown and may reclaim the record asserted below.
+			store.shutDown();
 		}
-		store.shutDown();
 		assertThat(LmdbCompatibilityFixtures.nativeGet(directory, "retired_ids",
 				LmdbCompatibilityFixtures.unsigned(subjectId))).isNotNull();
 		assertThat(LmdbCompatibilityFixtures.nativeGet(directory, "gc_meta", new byte[] { 3 }))

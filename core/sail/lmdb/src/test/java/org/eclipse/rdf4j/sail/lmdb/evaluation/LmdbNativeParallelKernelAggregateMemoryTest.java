@@ -58,6 +58,7 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -207,6 +208,14 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 				.as("the committed fixture must finish direct-adjacency construction before parallel admission; state=%s",
 						AdjacencyEngagementTestAccess.state(store))
 				.isTrue();
+		// The start-up worker (LmdbStore-PostReady) publishes term domains and plans statistics after init(); wait for
+		// it so every query below is planned against the same evidence. The scheduled Frontier delta publication
+		// (LmdbPlanningStatistics-Persist) commits only journal metadata, which no longer declines a parallel source.
+		try {
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+		} catch (IOException | InterruptedException failure) {
+			throw new IllegalStateException(failure);
+		}
 	}
 
 	@AfterEach
@@ -1207,8 +1216,8 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 				});
 			}
 			NativeGroupIteration emitter = new NativeGroupIteration(source, SlotPlan.singleton(), layout, groups,
-					specs, false, base, null, null, false, explainTarget);
-			emitter.terminalResultHandoff = true;
+					specs, false, base, null, null, false, false, null, null, 0L, null, null, null, explainTarget,
+					null, null, true);
 			RowState row = new RowState(source, layout, base);
 			assertThat(emitter.initialize(row)).isTrue();
 

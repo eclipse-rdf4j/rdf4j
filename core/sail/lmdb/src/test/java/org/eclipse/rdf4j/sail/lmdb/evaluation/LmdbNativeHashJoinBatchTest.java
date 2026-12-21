@@ -316,21 +316,29 @@ class LmdbNativeHashJoinBatchTest {
 	}
 
 	@Test
-	void bushyBuildDrainsMinusGroupOnceAndMatchesGeneric() {
-		// Join(Pattern, Minus(...)) — the one fragment shape the optimizers leave beside an inner join (M4
-		// survey). The MINUS group's sweep is input-independent (memoReadMask known, keys assured by its left
-		// arm), so the batch hash join must drain it ONCE into the primitive table instead of nested-looping
-		// the fragment per probe row.
+	void minusGroupDrivingTheJoinMatchesGenericWithoutAnyBuild() {
+		// The cost planner no longer leaves Join(Pattern, Minus(...)): it drives the join from the small MINUS group
+		// (30 rows after the anti-join) and probes the 200-row pattern by ?key, so the MINUS group is evaluated once
+		// as the left input and the 'batch' join, which would have to reverse that driver, declines. That plan
+		// reads far fewer rows than a build-and-probe over all 200 pattern rows, so the bushy build (still pinned at
+		// plan level by bushyAdmissionRejectsNullableUnionKeyBeforeCosting) is not reached from this query.
 		addMinusGroupData();
 		List<String> generic = genericRows(BUSHY_MINUS_QUERY);
 		resetCounters();
 
 		assertThat(rows(BUSHY_MINUS_QUERY)).isEqualTo(generic).hasSize(300);
-		assertThat(LmdbNativeHashJoin.BUILDS.get()).isOne();
-		assertThat(LmdbNativeHashJoin.BUSHY_BUILDS.get()).isOne();
+		assertThat(LmdbNativeHashJoin.BUILDS.get()).isZero();
+		assertThat(LmdbNativeHashJoin.BUSHY_BUILDS.get()).isZero();
 		assertThat(LmdbNativeHashJoin.BUSHY_ABORTS.get()).isZero();
-		assertThat(LmdbNativeHashJoin.PROBE_BATCHES.get()).isPositive();
-		assertThat(LmdbNativeHashJoin.CAP_FALLBACKS.get()).isZero();
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(BUSHY_MINUS_QUERY);
+			prepared.setForcedLmdbExecutionStrategy("batch,nestedLoop");
+			String plan = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode().toString();
+			assertThat(plan).contains("strategy: nestedLoop").contains("Join(left=Minus(");
+			// The decline names its reason: a batch join would reverse the driver (the pattern reads a name the MINUS
+			// group produces), which the generic "Declined for this plan shape" text did not say.
+			assertThat(plan).contains("batch:driver-reversal");
+		}
 	}
 
 	@Test
@@ -348,8 +356,7 @@ class LmdbNativeHashJoinBatchTest {
 	@Test
 	void bushyBuildKeepsNullableUnionOnTheNestedLoopPath() {
 		// One UNION branch never binds the join key ?key: such a build row would have to match EVERY probe
-		// key, which a bushy hash table cannot express. The root hash candidate therefore declines, while the
-		// ordinary two-pattern arm may still build its own table.
+		// key, which a bushy hash table cannot express. The root hash candidate therefore declines.
 		addMinusGroupData();
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			ValueFactory vf = connection.getValueFactory();
@@ -362,7 +369,8 @@ class LmdbNativeHashJoinBatchTest {
 		resetCounters();
 
 		assertThat(rows(unionQuery)).isEqualTo(generic);
-		assertThat(LmdbNativeHashJoin.BUILDS.get()).isOne();
+		// Whether the ordinary arm builds its own table is the planner's cost decision; the contract is that the
+		// nullable union never becomes a bushy build.
 		assertThat(LmdbNativeHashJoin.BUSHY_BUILDS.get()).isZero();
 		assertThat(LmdbNativeHashJoin.BUSHY_ABORTS.get()).isZero();
 	}

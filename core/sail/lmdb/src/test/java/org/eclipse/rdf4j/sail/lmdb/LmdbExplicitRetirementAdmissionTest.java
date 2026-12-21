@@ -45,6 +45,9 @@ class LmdbExplicitRetirementAdmissionTest {
 	void explicitRecoveryReservesReaderBeforePublicationAndNativeWriter(boolean interrupt,
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setForceSync(true)
+				// Durable retirement queue contract; the async cleanup worker (default since 08f1369ea3) would hold
+				// dictionary writers of its own while the test samples "no writer held".
+				.setAsyncValueCleanup(false)
 				.setInlineLiterals(false)
 				.setSketchEstimatorEnabled(false)
 				.setDirectAdjacencyEnabled(false)
@@ -130,6 +133,9 @@ class LmdbExplicitRetirementAdmissionTest {
 			int publicationsWhileWaiting = recoveryPublications.get();
 			if (interrupt) {
 				recovery.interrupt();
+				// The interrupt must be what ends the recovery: release the held readers only afterwards, or the
+				// recovery may be admitted and commit before it looks at its interrupt flag.
+				recoveryOutcome.get(10, TimeUnit.SECONDS);
 			}
 			releasePriority.countDown();
 			for (TxnManager.Txn filler : fillers) {

@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.BNode;
@@ -332,7 +333,10 @@ class LmdbResourceDatasetCompositionTest {
 		Object origin = new Object();
 		RemoteBNode first = remoteNode(new BlankNodeAllocationScope("context-a-", id -> false), origin, true);
 		RemoteBNode second = remoteNode(new BlankNodeAllocationScope("context-b-", id -> false), origin, true);
-		assertEquals(packedContext(dataset(first, first), null), packedContext(dataset(second, second), null));
+		// The cache snapshot authenticates the alias (RemoteBNode.CacheSnapshot.equals): the same remote term keeps
+		// its context, while an equal canonical origin under another alias is a different cached identity.
+		assertEquals(packedContext(dataset(first, first), null), packedContext(dataset(first, first), null));
+		assertNotEquals(packedContext(dataset(first, first), null), packedContext(dataset(second, second), null));
 		assertNotEquals(packedContext(dataset(first, first), null),
 				packedContext(dataset(VF.createBNode(first.getID()), VF.createBNode(first.getID())), null));
 	}
@@ -354,8 +358,16 @@ class LmdbResourceDatasetCompositionTest {
 		left.addBinding("input", first);
 		MapBindingSet right = new MapBindingSet();
 		right.addBinding("input", other);
-		if (variant.equals("canonical-copy")) {
-			assertEquals(packedContext(null, left), packedContext(null, right));
+		if (variant.equals("nested-forgery")) {
+			// A triple term anywhere in a binding refuses flat semantic observation
+			// (LmdbQueryValueIdentity.Kind.TRIPLE),
+			// so no packed cache context exists and the plan is searched afresh instead of being cached.
+			assertNull(packedContext(null, left));
+			assertNull(packedContext(null, right));
+		} else if (variant.equals("canonical-copy")) {
+			// A canonical copy under another alias is a different cached identity; the same term keeps its context.
+			assertEquals(packedContext(null, left), packedContext(null, left));
+			assertNotEquals(packedContext(null, left), packedContext(null, right));
 		} else {
 			assertNotEquals(packedContext(null, left), packedContext(null, right));
 		}
@@ -364,7 +376,7 @@ class LmdbResourceDatasetCompositionTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void resourceAndExplicitEmptyQueriesKeepTheirDomainAfterCacheRefresh(boolean explicitEmpty,
-			@TempDir Path directory) {
+			@TempDir Path directory) throws Exception {
 		SailRepository repository = new SailRepository(new LmdbStore(directory.toFile()));
 		repository.init();
 		try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -372,6 +384,9 @@ class LmdbResourceDatasetCompositionTest {
 			IRI q = VF.createIRI("urn:dataset:q");
 			connection.add(VF.createIRI("urn:dataset:s"), P, VF.createLiteral("selected"), graph);
 			connection.add(VF.createIRI("urn:dataset:s"), q, VF.createLiteral("support"), graph);
+			// A commit starts background work (adjacency fold, start-up publication) that moves the data revision and
+			// the read composition a lookup is keyed on; the cache expectations below are about a settled store.
+			LmdbTestUtil.awaitBackgroundMaintenance((LmdbStore) repository.getSail(), 30, TimeUnit.SECONDS);
 			TupleQuery query = connection.prepareTupleQuery(
 					"SELECT ?o WHERE { ?s <urn:dataset:p> ?o . ?s <urn:dataset:q> ?other }");
 			SimpleDataset selected = explicitEmpty ? new SimpleDataset() : dataset(graph, null);
@@ -382,6 +397,7 @@ class LmdbResourceDatasetCompositionTest {
 			TupleExpr initial = (TupleExpr) query.explain(Explanation.Level.Optimized).tupleExpr();
 			assertEquals("true", initial.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"));
 			connection.add(VF.createIRI("urn:dataset:unrelated"), P, VF.createLiteral("outside"));
+			LmdbTestUtil.awaitBackgroundMaintenance((LmdbStore) repository.getSail(), 30, TimeUnit.SECONDS);
 			TupleExpr awaiting = (TupleExpr) query.explain(Explanation.Level.Optimized).tupleExpr();
 			assertEquals("USE_AND_REFRESH", awaiting.getStringMetricPlanned("optimizer.planCacheLookupOutcome"));
 			LmdbPlannerAwait.awaitDetachedPlanRefresh(() -> query.explain(Explanation.Level.Optimized));

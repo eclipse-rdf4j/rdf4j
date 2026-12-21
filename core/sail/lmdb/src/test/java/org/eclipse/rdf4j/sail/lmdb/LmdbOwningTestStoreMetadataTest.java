@@ -16,8 +16,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -87,7 +90,10 @@ class LmdbOwningTestStoreMetadataTest {
 			assertCapabilities(values.getFormat());
 			assertThat(values.getId(iri)).isEqualTo(id);
 			properties.save();
-			assertThat(Files.readAllBytes(directory.resolve(StoreProperties.FILE_NAME))).isEqualTo(originalMetadata);
+			// Opening withdraws and the save republishes the domain qualification, so the file is rewritten and
+			// Properties.store stamps it with the current time: everything but that comment line must be identical.
+			assertThat(withoutTimestamp(Files.readAllBytes(directory.resolve(StoreProperties.FILE_NAME))))
+					.isEqualTo(withoutTimestamp(originalMetadata));
 		} finally {
 			values.close();
 		}
@@ -133,6 +139,15 @@ class LmdbOwningTestStoreMetadataTest {
 				config().setInlineLiterals(true))).isInstanceOf(SailException.class)
 						.hasMessageContaining("original setting");
 		assertThat(LmdbCompatibilityFixtures.snapshot(directory)).isEqualTo(before);
+	}
+
+	/** The properties file is a header comment, the store time stamp comment, then the sorted key/value lines. */
+	private static List<String> withoutTimestamp(byte[] metadata) {
+		List<String> lines = new ArrayList<>(new String(metadata, StandardCharsets.ISO_8859_1).lines().toList());
+		assertThat(lines.get(0)).isEqualTo("#LmdbStore meta-data");
+		assertThat(lines.get(1)).startsWith("#");
+		lines.remove(1);
+		return lines;
 	}
 
 	private long seedPair(IRI iri) throws Exception {

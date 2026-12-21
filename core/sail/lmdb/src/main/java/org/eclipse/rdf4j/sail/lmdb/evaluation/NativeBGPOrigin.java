@@ -75,7 +75,13 @@ final class NativeBGPOrigin {
 				events.add(new PatternEvent(List.of(), Map.of(), Set.copyOf(produced), null, true));
 				continue;
 			}
-			if (org.eclipse.rdf4j.query.algebra.helpers.TupleExprs.isVariableScopeChange(node)
+			// A scope flag on a plain pattern outside every join only records that the pattern was a braced group of
+			// its own (an arm of a UNION that an optimizer collapsed, a doubly braced sub-select body). The pattern
+			// still yields the same single producer event, and no join order or sibling is there to change; an
+			// independent input boundary, and a scope flag on any other node or on a join operand, stay refused.
+			boolean loneScopedPattern = !visit.inJoin && node.getClass() == StatementPattern.class;
+			if (!loneScopedPattern
+					&& org.eclipse.rdf4j.query.algebra.helpers.TupleExprs.isVariableScopeChange(node)
 					|| node.isIndependentInputScope()) {
 				return null;
 			}
@@ -211,8 +217,9 @@ final class NativeBGPOrigin {
 		if (!supportsInput(input)) {
 			return false;
 		}
-		if ((!BindingSetOrigin.isTrackedInput(input) || input.isEmpty())
-				&& BindingSetOrigin.of(input).hasRetainedMetadata()) {
+		BindingSetOrigin origin = BindingSetOrigin.of(input);
+		if ((!BindingSetOrigin.isTrackedInput(input) || input.isEmpty()) && origin.hasRetainedMetadata()
+				&& !isRequestParametersOnly(input, origin)) {
 			return false;
 		}
 		if (input.isEmpty() && !GraphFrameBindings.from(input).retainedParametersForTransport().isEmpty()) {
@@ -235,6 +242,18 @@ final class NativeBGPOrigin {
 			return false;
 		}
 		return true;
+	}
+
+	/**
+	 * The entry a Sail request binding creates: an empty tracked mapping that keeps only the supplied request values
+	 * (every request name has its retained parameter) and no locally produced name. Such an entry has no hidden event
+	 * from another operator to lose, so the native frame (which keeps the entry's request authority and adds this
+	 * pattern's own local names) and the ordinary evaluator give the same row and the same origin facts. An empty input
+	 * that also carries local names, or any graph frame (refused separately below), is not this kind.
+	 */
+	private static boolean isRequestParametersOnly(BindingSet input, BindingSetOrigin origin) {
+		return input.isEmpty() && BindingSetOrigin.isTrackedInput(input) && origin.localNames().isEmpty()
+				&& origin.retainedParametersForTransport().keySet().containsAll(origin.requestNames());
 	}
 
 	NativeRowProvenance frame(BindingSet input) {

@@ -39,6 +39,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * The shape matrix of the semantic projection boundary. For every query shape the native engine's bag, every row's
@@ -52,6 +53,9 @@ import org.junit.jupiter.params.provider.MethodSource;
  * from refused to sealed only together with the differential staying green.
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
+// A shape's admission depends on the plan chosen for it (a MINUS planned as a materialized hash is another plan
+// node than a streaming one), so the plan must not depend on the default search's wall clock.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class NativeSealedShapeMatrixTest {
 	private static final String FIXTURE = "lmdb-native/sealed-shape-matrix.tsv";
 	private static final String NAMED_GRAPH_QUERY = "SELECT ?g ?s FROM NAMED :g2 { GRAPH ?g { ?s :p ?v } }";
@@ -286,6 +290,19 @@ class NativeSealedShapeMatrixTest {
 						"SELECT ?s ?v ?r { VALUES ?e { :remote } ?s :q ?v SERVICE ?e { ?s :rq ?r } }"),
 				shape("service: a zero-or-more path after the service",
 						"SELECT ?s ?r ?t { ?s :q ?v SERVICE :remote { ?s :rq ?r } ?s :l* ?t }"),
+				// The planner turns an IN filter into a join with a finite VALUES; terms the store does not hold make
+				// that
+				// driver empty at compile time, and the SERVICE operand must still run (once, on the first pull).
+				shape("service: finite anchor of absent values before it",
+						"SELECT ?s ?v ?r { { ?s :q ?v FILTER(?s IN (:nope1, :nope2)) } SERVICE :remote { ?s :rq ?r } }"),
+				shape("service: finite anchor of absent values before a silent service",
+						"SELECT ?s ?v ?r { { ?s :q ?v FILTER(?s IN (:nope1, :nope2)) } SERVICE SILENT :remote { ?s :rq ?r } }"),
+				shape("service: finite anchor of absent values, no shared variable",
+						"SELECT * { { ?e :p ?v FILTER(?e IN (:nope1, :nope2)) } SERVICE :remote { ?s :rq ?r } }"),
+				shape("service: finite anchor of present values before it",
+						"SELECT ?s ?v ?r { { ?s :q ?v FILTER(?s IN (:a0, :a2, :a4)) } SERVICE :remote { ?s :rq ?r } }"),
+				shape("service: empty values before it",
+						"SELECT ?k ?s ?r { VALUES ?k { } SERVICE :remote { ?s :rq ?r } }"),
 				shape("service: inside a minus",
 						"SELECT ?s ?v { ?s :q ?v MINUS { SERVICE :remote { ?s :rq ?r } } }"),
 				shape("service: inside an exists",
@@ -301,6 +318,8 @@ class NativeSealedShapeMatrixTest {
 						"SELECT ?s ?v ?w { ?s :p ?v { SELECT ?s ?w { ?s :u ?d OPTIONAL { ?s :q ?w } } } }"),
 				shape("subselect: inside an optional",
 						"SELECT ?s ?v ?w { ?s :p ?v OPTIONAL { SELECT ?s ?w { ?s :q ?w } } }"),
+				shape("subselect: inside an optional with a condition",
+						"SELECT ?s ?v ?w { ?s :p ?v OPTIONAL { { SELECT ?s ?w { ?s :q ?w } } FILTER(?w > ?v) } }"),
 				shape("subselect: alias projection",
 						"SELECT ?s ?v ?y { ?s :p ?v { SELECT ?s (?w AS ?y) { ?s :q ?w } } }"),
 				shape("subselect: a hidden inner variable shares an outer name",
@@ -321,6 +340,13 @@ class NativeSealedShapeMatrixTest {
 						"SELECT ?c ?n ?s { ?s :l ?o . ?s :t ?c { SELECT ?c (SUM(?v) + 1 AS ?n) { ?x :t ?c . ?x :p ?v } GROUP BY ?c } }"),
 				shape("subselect: aggregate with having",
 						"SELECT ?c ?n ?s { ?s :l ?o . ?s :t ?c { SELECT ?c (COUNT(?x) AS ?n) { ?x :t ?c } GROUP BY ?c HAVING(COUNT(?x) > 15) } }"),
+				// A sub-select whose body is one pattern that still carries the scope flag of its braced group.
+				shape("subselect: distinct over identical union arms",
+						"SELECT ?s ?v { ?s :p ?v { SELECT DISTINCT ?s { { ?s :q ?w } UNION { ?s :q ?w } } } }"),
+				shape("subselect: body in doubly braced group",
+						"SELECT ?s ?v ?w { ?s :p ?v { SELECT ?s ?w { { ?s :q ?w } } } }"),
+				shape("subselect: distinct over identical union arms under an aggregate",
+						"SELECT ?s (COUNT(?w) AS ?n) { { SELECT DISTINCT ?s { { ?s :q ?w } UNION { ?s :q ?w } } } ?s :q ?w } GROUP BY ?s"),
 				shape("minus", "SELECT ?s ?v { ?s :p ?v MINUS { ?s :q ?w } }"),
 				shape("minus beside optional",
 						"SELECT ?s ?v ?z { ?s :p ?v OPTIONAL { ?s :l ?z } MINUS { ?s :q ?w } }"),
@@ -332,12 +358,30 @@ class NativeSealedShapeMatrixTest {
 				OPTIONAL_MINUS,
 				shape("minus sharing an optional variable",
 						"SELECT ?s ?w { ?s :p ?v OPTIONAL { ?s :q ?w } MINUS { ?z :l ?s . ?z :q ?w } }"),
+				shape("minus: sub-select on the right", "SELECT ?s ?v { ?s :p ?v MINUS { SELECT ?s { ?s :q ?w } } }"),
+				shape("minus: sub-select with a limit on the right",
+						"SELECT ?s ?v { ?s :p ?v MINUS { SELECT DISTINCT ?s { ?s :q ?w } ORDER BY ?s LIMIT 5 } }"),
+				shape("minus: aggregate sub-select on the right",
+						"SELECT ?s ?v { ?s :p ?v MINUS { SELECT ?s (COUNT(?w) AS ?c) { ?s :q ?w } GROUP BY ?s } }"),
+				shape("minus: constant graph on the right",
+						"SELECT ?s ?v { ?s :p ?v MINUS { GRAPH :g1 { ?s :q ?w } } }"),
+				shape("minus: closure on the right", "SELECT ?s ?v { ?s :p ?v MINUS { ?s :e+ ?x } }"),
 				shape("distinct over optional with condition",
 						"SELECT DISTINCT ?c ?w { ?s :t ?c OPTIONAL { ?s :q ?w FILTER(?w < 6) } }"),
 				ordered("order: by a variable the projection drops",
 						"SELECT ?s ?w { ?s :q ?v OPTIONAL { ?s :l ?w } } ORDER BY DESC(?v)", "s,w"),
 				ordered("order: by an expression over a dropped variable",
 						"SELECT ?s ?w { ?s :q ?v OPTIONAL { ?s :l ?w } } ORDER BY DESC(?v * 2)", "s,w"),
+				// SELECT * keeps its ORDER BY below the projection. It is sealed where the projection is the identity
+				// over
+				// every name the body binds (the sort then sees what the projection passes on). A projection that drops
+				// or renames a name the sort sees keeps the ordinary evaluator (the two "order: by" shapes above).
+				ordered("order below a select star over optional",
+						"SELECT * { ?s :u ?d OPTIONAL { ?s :q ?w } } ORDER BY ?d ?s", "d,s,w"),
+				ordered("order below a select star over optional, tied keys",
+						"SELECT * { ?s :u ?d OPTIONAL { ?s :q ?w } } ORDER BY DESC(?d)", "d,s,w"),
+				ordered("distinct order below a select star over optional",
+						"SELECT DISTINCT * { ?s :t ?c OPTIONAL { ?s :q ?w } } ORDER BY ?w ?s", "w,s,c"),
 				ordered("ordered slice over optional",
 						"SELECT ?s ?w { ?s :t ?c OPTIONAL { ?s :q ?w } } ORDER BY ?w ?s LIMIT 7", "w,s"),
 				ordered("ordered offset over union",
@@ -390,6 +434,102 @@ class NativeSealedShapeMatrixTest {
 				shape("path: zero or more to a term the store does not hold", "SELECT ?s { ?s :l* :absent }"),
 				shape("path: one or more from a term the store does not hold", "SELECT ?o { :absent :l+ ?o }"),
 
+				// Gaps of the sealed proof found while closing the projection boundary (see the STATUS of that work).
+				shape("graph: constant around a closure",
+						"SELECT ?o { GRAPH :g1 { :a0 ((:e/:e)+/:e)+ ?o } }"),
+				shape("graph: constant around a closure with variable endpoints",
+						"SELECT ?s ?o { GRAPH :g1 { ?s (:e/:e)+ ?o } }"),
+				shape("graph: constant around a zero-or-one",
+						"SELECT ?s ?o { GRAPH :g1 { ?s :e? ?o } }"),
+				shape("graph: constant around a closure beside optional",
+						"SELECT ?s ?o ?w { GRAPH :g1 { ?s :e+ ?o } OPTIONAL { ?o :q ?w } }"),
+				shape("graph: constant around a closure with a filter",
+						"SELECT ?s ?o { GRAPH :g1 { ?s :e+ ?o FILTER(?s != :a1) } }"),
+				shape("graph: constant around a closure, distinct above",
+						"SELECT DISTINCT ?o { GRAPH :g1 { ?s :e+ ?o } }"),
+				shape("graph: constant around a closure, a triple in two graphs",
+						"SELECT ?s ?o { GRAPH :g2 { ?s :e+ ?o } }"),
+				shape("graph: constant around a closure, a graph that holds nothing",
+						"SELECT ?s ?o { GRAPH :g3 { ?s :e+ ?o } }"),
+				shape("graph: constant around a closure and a pattern",
+						"SELECT ?s ?o ?v { GRAPH :g1 { ?s :e+ ?o . ?o :p ?v } }"),
+				shape("graph: constant around a closure beside a default-graph pattern",
+						"SELECT ?s ?o ?n { GRAPH :g1 { ?s :e+ ?o } ?o :n ?n }"),
+				shape("graph: constant around a zero-or-more from a constant",
+						"SELECT ?o { GRAPH :g1 { :a0 :e* ?o } }"),
+				shape("graph: constant around a closure with an optional inside",
+						"SELECT ?s ?o ?v { GRAPH :g1 { ?s :e+ ?o OPTIONAL { ?o :p ?v } } }"),
+				shape("graph: constant around a closure and a pattern, duplicate rows",
+						"SELECT ?o ?c { GRAPH :g1 { ?s :e+ ?o . ?o :t ?c } }"),
+				shape("graph: constant around a zero-or-one with a filter",
+						"SELECT ?s ?o { GRAPH :g1 { ?s :e? ?o FILTER(?s != ?o) } }"),
+				shape("graph: constant around a union with a closure arm",
+						"SELECT ?s ?o { GRAPH :g1 { { ?s :e+ ?o } UNION { ?s :t ?o } } }"),
+				shape("path: closure over a triple in three graphs",
+						"SELECT ?s ?o { ?s :e+ ?o }"),
+				shape("distinct: wildcard predicate in a constant graph",
+						"SELECT DISTINCT ?p { GRAPH :g1 { ?s ?p ?o } }"),
+				shape("path: zero or one with a filter",
+						"SELECT ?s ?o { ?s :e? ?o FILTER(?s != ?o) }"),
+				shape("path: zero or one with a filter on a term kind",
+						"SELECT ?s ?o { ?s :e? ?o FILTER(isIRI(?s)) }"),
+				shape("distinct: wildcard predicate",
+						"SELECT DISTINCT ?p { ?s ?p ?o }"),
+				shape("distinct: wildcard predicate from a constant",
+						"SELECT DISTINCT ?p { :a0 ?p ?o }"),
+				shape("path: alias projection over zero or one",
+						"SELECT (?o AS ?r) { ?s :e? ?o }"),
+				shape("path: alias projection over a closure",
+						"SELECT ?s (?o AS ?r) { ?s :e+ ?o }"),
+				shape("subselect: around a zero-or-one",
+						"SELECT ?s ?o { { SELECT ?s ?o { ?s :e? ?o } } }"),
+				shape("subselect: around a closure",
+						"SELECT ?s ?o { { SELECT ?s ?o { ?s :e+ ?o } } }"),
+				shape("dataset: FROM with a zero-or-one",
+						"SELECT ?s ?o FROM :g1 { ?s :e? ?o }"),
+				shape("dataset: two FROM with a zero-or-one",
+						"SELECT ?s ?o FROM :g1 FROM :g2 { ?s :e? ?o }"),
+				shape("dataset: FROM NAMED only with a zero-or-one",
+						"SELECT ?s ?o FROM NAMED :g1 { ?s :e? ?o }"),
+				shape("dataset: FROM and FROM NAMED with a zero-or-one",
+						"SELECT ?s ?o FROM :g2 FROM NAMED :g1 { ?s :e? ?o }"),
+				shape("dataset: FROM a graph that does not exist with a zero-or-one",
+						"SELECT ?s ?o FROM :nowhere { ?s :e? ?o }"),
+				shape("dataset: FROM with an alias over a zero-or-one",
+						"SELECT (?o AS ?r) FROM :g1 { ?s :e? ?o }"),
+				shape("dataset: FROM with a closure",
+						"SELECT ?s ?o FROM :g1 { ?s :e+ ?o }"),
+				shape("dataset: FROM NAMED with a closure in GRAPH",
+						"SELECT ?g ?s ?o FROM NAMED :g1 { GRAPH ?g { ?s :e+ ?o } }"),
+				shape("path: closures in the arms of a union",
+						"SELECT ?s ?o { { ?s :e+ ?o } UNION { ?s :l+ ?o } }"),
+				shape("path: closure in one arm of a union",
+						"SELECT ?s ?o { { ?s :e+ ?o } UNION { ?s :q ?o } }"),
+				shape("path: negated property set inside a closure, variable endpoints",
+						"SELECT ?s ?o { ?s ((:e/:e)+/!(:p|:u|:q|:n|:t))+ ?o }"),
+				shape("subselect: around a closure with an optional inside",
+						"SELECT ?s ?o ?v { { SELECT ?s ?o ?v { ?s :e+ ?o OPTIONAL { ?o :p ?v } } } }"),
+				shape("subselect: around a closure with a filter",
+						"SELECT ?s ?o { { SELECT ?s ?o { ?s :e+ ?o FILTER(?s != :a1) } } }"),
+				shape("subselect: around a closure, distinct above",
+						"SELECT DISTINCT ?s ?o { { SELECT ?s ?o { ?s :e+ ?o } } }"),
+				shape("subselect: around a closure, projected in another order",
+						"SELECT ?o ?s { { SELECT ?s ?o { ?s :e+ ?o } } }"),
+				shape("subselect: around a closure, a subset projected",
+						"SELECT ?o { { SELECT ?s ?o { ?s :e+ ?o } } }"),
+				shape("subselect: around a closure in a constant graph",
+						"SELECT ?s ?o { { SELECT ?s ?o { GRAPH :g1 { ?s :e+ ?o } } } }"),
+				shape("path: closures in the arms of a union, equal arms",
+						"SELECT ?s ?o { { ?s :e+ ?o } UNION { ?s :e+ ?o } }"),
+				shape("path: closures in the arms of a union with a filter",
+						"SELECT ?s ?o { { ?s :e+ ?o } UNION { ?s :l+ ?o } FILTER(?s != :a0) }"),
+				shape("path: closures in the arms of a union, distinct above",
+						"SELECT DISTINCT ?s ?o { { ?s :e+ ?o } UNION { ?s :e+ ?o } }"),
+				shape("path: closures in the arms of a union beside optional",
+						"SELECT ?s ?o ?w { { ?s :e+ ?o } UNION { ?s :l+ ?o } OPTIONAL { ?o :q ?w } }"),
+				shape("path: negated property set inside a closure in a constant graph",
+						"SELECT ?o { GRAPH :g1 { :a0 ((:e/:e)+/!(:p|:u|:q|:n|:t))+ ?o } }"),
+
 				// Join keys and constants.
 				shape("key: object-only optional key", "SELECT ?s ?o ?z { ?s :n ?o OPTIONAL { ?z :n ?o } }"),
 				shape("key: object-only key over a union",
@@ -416,7 +556,33 @@ class NativeSealedShapeMatrixTest {
 								+ "FILTER(STRSTARTS(STR(?n), \"name\")) }"),
 				shape("combination: exists, bind and optional",
 						"SELECT ?s ?x ?w { ?s :q ?v BIND(?v * 2 AS ?x) OPTIONAL { ?s :l ?w } "
-								+ "FILTER EXISTS { ?s :n ?n } }"));
+								+ "FILTER EXISTS { ?s :n ?n } }"),
+
+				// Carrier plan nodes: the planner moves an independent boundary (a sub-select) across native patterns
+				// and keeps the lexical graph beside the moved one.
+				shape("carrier: trailing region",
+						"SELECT ?s ?n ?o ?c ?u { ?s :q ?n . ?s :p ?o { SELECT (CONCAT(\"a\", \"b\") AS ?c) ?u WHERE { VALUES ?u { 1 1 2 } } } }"),
+				shape("carrier: boundary first with a trailing boundary",
+						"SELECT ?s ?n ?o ?c ?u ?d ?v { { SELECT (CONCAT(\"a\", \"b\") AS ?c) ?u WHERE { VALUES ?u { 1 1 2 } } } ?s :q ?n . ?s :p ?o { SELECT (CONCAT(\"c\", \"d\") AS ?d) ?v WHERE { VALUES ?v { 2 2 } } } }"),
+				shape("carrier: interior island",
+						"SELECT ?s ?o ?n ?c ?u { ?s :p ?o { SELECT (CONCAT(\"a\", \"b\") AS ?c) ?u WHERE { VALUES ?u { 1 1 2 } } } ?s :q ?n }"),
+				shape("carrier: two interior islands",
+						"SELECT ?s ?o ?n ?c ?d ?u ?v { ?s :p ?o { SELECT (CONCAT(\"a\", \"b\") AS ?c) ?u WHERE { VALUES ?u { 1 1 2 } } } { SELECT (CONCAT(\"c\", \"d\") AS ?d) ?v WHERE { VALUES ?v { 2 2 } } } ?s :q ?n }"),
+				shape("carrier: relocated filter",
+						"SELECT ?s ?n ?o ?c ?u { { SELECT (CONCAT(\"a\", \"b\") AS ?c) ?u WHERE { VALUES ?u { 1 1 2 } } } ?s :q ?n . ?s :p ?o FILTER(?n = ?c) }"),
+				shape("carrier: interior island with a filter",
+						"SELECT ?s ?o ?n ?c ?u { ?s :p ?o { SELECT (CONCAT(\"a\", \"b\") AS ?c) ?u WHERE { VALUES ?u { 1 1 2 } } } ?s :q ?n FILTER(?n != ?u) }"),
+				shape("carrier: interior island beside optional",
+						"SELECT ?s ?o ?n ?c ?u ?w { ?s :p ?o { SELECT (CONCAT(\"a\", \"b\") AS ?c) ?u WHERE { VALUES ?u { 1 1 2 } } } ?s :q ?n OPTIONAL { ?s :l ?w } }"),
+				shape("carrier: filter over the boundary and a trailing pattern",
+						"SELECT ?s ?n ?o ?c ?u ?t { { SELECT (CONCAT(\"a\", \"b\") AS ?c) ?u WHERE { VALUES ?u { 1 1 2 } } } ?s :q ?n . ?s :p ?o . ?s :t ?t FILTER(?t = ?c || ?n > 2) }"),
+				shape("carrier: filter between two interior patterns",
+						"SELECT ?s ?n ?o ?c ?u ?t { ?s :q ?n { SELECT (CONCAT(\"a\", \"b\") AS ?c) ?u WHERE { VALUES ?u { 1 1 2 } } } ?s :p ?o . ?s :t ?t FILTER(?t != ?c) }"),
+				shape("carrier: filter on the boundary after a trailing region",
+						"SELECT ?s ?n ?o ?c ?u { ?s :q ?n . ?s :p ?o { SELECT (CONCAT(\"a\", \"b\") AS ?c) ?u WHERE { VALUES ?u { 1 1 2 } } } FILTER(?c = \"ab\" && ?n > 2) }"),
+				ordered("carrier: ordered slice over an interior island",
+						"SELECT ?s ?o ?n ?c ?u { ?s :p ?o { SELECT (CONCAT(\"a\", \"b\") AS ?c) ?u WHERE { VALUES ?u { 1 1 2 } } } ?s :q ?n } ORDER BY ?s ?u LIMIT 9",
+						"s,u"));
 	}
 
 	@BeforeEach
@@ -462,6 +628,22 @@ class NativeSealedShapeMatrixTest {
 			assertTrue(explain.contains("rule=packed-minus-correlated-not-exists"));
 			assertFalse(sealed, "the physical right-arm filter lacks a sealed OPTIONAL condition recipe");
 			assertEquals("PLAN_RECIPE", reason);
+		}
+	}
+
+	/**
+	 * A caller binding on a variable of a body under a constant GRAPH keeps the ordinary evaluator's rows, sealed or
+	 * not: the projection boundary does not look at the binding, the engines must agree.
+	 */
+	@Test
+	void aCallerBindingUnderAConstantGraphKeepsTheOrdinaryBag() {
+		for (String query : List.of("SELECT ?s ?o { GRAPH :g1 { ?s :e+ ?o } }",
+				"SELECT ?s ?o { GRAPH :g1 { ?s :e? ?o } }")) {
+			for (Map<String, Value> input : List.of(Map.<String, Value>of("s", iri("a0")),
+					Map.<String, Value>of("o", iri("a2")))) {
+				assertEquals(fixture.bag(query, false, input), fixture.bag(query, true, input),
+						"bag with a caller binding: " + query + " " + input);
+			}
 		}
 	}
 

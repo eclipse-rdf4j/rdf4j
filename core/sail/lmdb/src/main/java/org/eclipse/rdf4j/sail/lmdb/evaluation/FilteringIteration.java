@@ -311,7 +311,7 @@ final class NativeOrderedRowsIteration extends DelayedIteration<BindingSet> impl
 }
 
 @Experimental
-final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
+final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, NativeDistinctConsumerAware {
 	/** Test observability: ORDER BY evaluations that sorted flat factorized rows instead of enumerated rows. */
 	static final AtomicLong ORDERED_FACTORIZED_SORTS = new AtomicLong();
 	/** Test observability: ORDER BY + LIMIT evaluations that kept a bounded heap of flat factorized rows. */
@@ -329,6 +329,11 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	final int[] sourceSlots;
 	final String[] targetNames;
 	final boolean distinct;
+	/**
+	 * The step's only consumer is a DISTINCT over exactly its output: duplicates may be dropped early (demand only; the
+	 * consumer still removes the rest), so the physical row demand is a set over the source slots.
+	 */
+	final boolean consumerDistinct;
 	final int[] orderSlots;
 	final boolean[] orderAscending;
 	final NativeSortLayout sortLayout;
@@ -411,6 +416,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		this.sourceSlots = sourceSlots;
 		this.targetNames = targetNames;
 		this.distinct = distinct;
+		this.consumerDistinct = false;
 		this.orderSlots = orderSlots;
 		this.orderAscending = orderAscending;
 		this.sortLayout = NativeSortLayout.create(layout.slotNames().length, sourceSlots, orderSlots);
@@ -445,6 +451,17 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	}
 
 	private NativeRowsStep(NativeRowsStep source, SlotPlan arg, NativeSealedProjection.RowProjection sealedProjection) {
+		this(source, arg, sealedProjection, source.consumerDistinct);
+	}
+
+	private NativeRowsStep(NativeRowsStep source, SlotPlan arg, NativeSealedProjection.RowProjection sealedProjection,
+			boolean consumerDistinct) {
+		this(source, arg, sealedProjection, consumerDistinct, false);
+	}
+
+	private NativeRowsStep(NativeRowsStep source, SlotPlan arg, NativeSealedProjection.RowProjection sealedProjection,
+			boolean consumerDistinct, boolean ownDistinct) {
+		this.consumerDistinct = consumerDistinct;
 		this.sealedProjection = sealedProjection;
 		this.arg = arg;
 		this.replaySafe = SlotPlan.encounterOrderReplaySafe(arg);
@@ -452,7 +469,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		this.layout = source.layout;
 		this.sourceSlots = source.sourceSlots;
 		this.targetNames = source.targetNames;
-		this.distinct = source.distinct;
+		this.distinct = source.distinct || ownDistinct;
 		this.orderSlots = source.orderSlots;
 		this.orderAscending = source.orderAscending;
 		this.sortLayout = source.sortLayout;
@@ -471,8 +488,11 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		this.optionalOnlyNames = source.optionalOnlyNames;
 		this.prefixPattern = source.prefixPattern;
 		this.prefixRunPlan = source.prefixRunPlan;
-		this.distinctPlan = source.arg instanceof NativeValuesFoldPlan ? previewDistinctPlan() : source.distinctPlan;
-		this.generatedKeys = source.generatedKeys;
+		this.generatedKeys = ownDistinct
+				? NativeGeneratedKeyPlan.distinct(LmdbNativeInteriorPlans.lexical(arg), sourceSlots)
+				: source.generatedKeys;
+		this.distinctPlan = ownDistinct || source.arg instanceof NativeValuesFoldPlan ? previewDistinctPlan()
+				: source.distinctPlan;
 		this.constantFalseGuards = source.constantFalseGuards;
 		this.snapshotRows = source.snapshotRows;
 		this.entryPath = source.entryPath;
@@ -485,6 +505,42 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	NativeRowsStep withArg(SlotPlan arg) {
 		return new NativeRowsStep(this, arg);
+	}
+
+	/** A sealed, unmodified row step whose DISTINCT consumer may let it drop duplicates early. */
+	boolean canServeDistinctConsumer() {
+		// Early deduplication on the source slots is sound only where the DISTINCT consumer sees nothing but the values
+		// of those slots and the facts of the surviving row are the same whichever duplicate survives: one stored
+		// pattern (no computed column, no OPTIONAL side, no filter), no modifier inside the step, and projected facts
+		// that follow the visible row.
+		return sealedProjection != null && !distinct && orderSlots.length == 0 && offset == 0L && limit < 0L
+				&& arg instanceof PatternPlan && consumerRequest == null && sealedProjection.factsFollowVisibleRow();
+	}
+
+	@Override
+	public QueryEvaluationStep forDistinctConsumer() {
+		return canServeDistinctConsumer() ? withConsumerDistinct() : this;
+	}
+
+	/**
+	 * A sealed, unmodified row step whose directly consuming DISTINCT stage lets it deduplicate its source slots
+	 * itself, and whose duplicate elimination is proved to run on generated terminal keys (the stage above still
+	 * removes whatever differs by id only). Deduplicating on all source slots only merges rows equal in every column
+	 * the consumer sees, so the first row of every visible key, its facts and the order of the first occurrences are
+	 * those of the full stream.
+	 */
+	boolean canServeGeneratedKeyConsumer() {
+		return sealedProjection != null && !distinct && orderSlots.length == 0 && offset == 0L && limit < 0L
+				&& consumerRequest == null && sealedProjection.factsFollowVisibleRow()
+				&& !NativeGeneratedKeyPlan.distinct(LmdbNativeInteriorPlans.lexical(arg), sourceSlots).isEmpty();
+	}
+
+	NativeRowsStep withOwnDistinct() {
+		return new NativeRowsStep(this, arg, sealedProjection, consumerDistinct, true);
+	}
+
+	NativeRowsStep withConsumerDistinct() {
+		return new NativeRowsStep(this, arg, sealedProjection, true);
 	}
 
 	NativeRowsStep withSealedProjection(NativeSealedProjection.RowProjection projection) {
@@ -936,6 +992,19 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		NativeExecutionContext owner = ((SyntheticValueSource) evalSource).executionContext();
 		NativeContextClosingIteration carrier = new NativeContextClosingIteration(iteration, owner);
 		NativeExecutionObservation.Capture capture = NativeExecutionObservation.current();
+		if (sealedProjection != null && iteration instanceof NativeRowsIteration hosted
+				&& owner.filterOutcomeOwner() != owner) {
+			// Under a projection boundary this step runs in a child of the boundary's context, which reserved the
+			// row region on itself and offers it here.
+			NativeExecutionObservation.RowRegion hostedRegion = NativeRootPipeline.BoundaryRow
+					.claim(owner.filterOutcomeOwner());
+			if (hostedRegion != null) {
+				hosted.observedRow = hostedRegion;
+				carrier.observeRow(hostedRegion);
+				hostedRegion.opened();
+				return carrier;
+			}
+		}
 		if (!(iteration instanceof NativeRowsIteration rows) || owner.filterOutcomeOwner() != owner
 				|| capture == null || !capture.enabled()) {
 			return carrier;
@@ -972,7 +1041,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		result.snapshotRows = snapshotRows;
 		result.entryPath = entryPath;
 		result.rootEvaluationScoped = rootEvaluationScoped;
-		return sealedProjection == null ? result : new NativeRowsStep(result, result.arg, sealedProjection);
+		NativeRowsStep copy = sealedProjection == null ? result
+				: new NativeRowsStep(result, result.arg, sealedProjection);
+		return consumerDistinct ? copy.withConsumerDistinct() : copy;
 	}
 
 	boolean hasOptionalOnlyBinding(BindingSet bindings) {
@@ -2673,7 +2744,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				&& replaySafe && LmdbNativeFactorAlgebra.candidate(arg);
 		boolean factors = multiJoin != null || composedFactors
 				|| forcedIncludes(forcedExecutionStrategyName(), LmdbNativeAttemptMetrics.PATH_PACKED_FTREE);
-		int capacity = replaySafe ? NativeBatch.configuredRows() : 1;
+		// The join arms read no further ahead than the rows their consumer asked for, as the batch arm does.
+		int capacity = replaySafe ? NativeBatch.rowsForDemand(row.remainingDemand()) : 1;
 		for (LmdbNativeRowArm arm : LmdbNativeRowArm.REGISTERED) {
 			LmdbNativeCandidateOffers.Proposer<NativeUnorderedInput> proposer = switch (arm) {
 			case PREFIX -> orderSlots.length == 0 ? () -> proposePrefixRun(row) : null;
@@ -2699,7 +2771,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					: null;
 			case FACTORIZED -> () -> proposeFactorized(row, multiJoin, correlatedEntry, retainedSlots);
 			case WILDCARD -> {
-				if (!distinct && arg instanceof PatternPlan pattern) {
+				if (!distinct && !consumerDistinct && arg instanceof PatternPlan pattern) {
 					yield () -> wrapBatchProposal(row, capacity,
 							LmdbWildcardPredicateBatch.proposePayload(pattern, row, capacity), null);
 				}
@@ -2987,15 +3059,22 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		// Effectful expressions must follow pull demand, including early close and short-circuit consumers.
 		int capacity = replaySafe ? NativeBatch.rowsForDemand(row.remainingDemand()) : 1;
 		if (arg instanceof JoinPlan join) {
-			return wrapBatchProposal(row, capacity, join.proposeChainBatch(row, capacity), join);
+			LmdbNativeStrategyProposal<BatchCursor> chain = join.proposeChainBatch(row, capacity);
+			if (chain == null && !join.allowsBatch()) {
+				// A batch join would reverse the driver: a side reads a name the other side produces.
+				LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeAttemptMetrics.PATH_BATCH,
+						"driver-reversal");
+			}
+			return wrapBatchProposal(row, capacity, chain, join);
 		}
 		MultiJoinPlan batchJoin = multiJoin;
-		if (batchJoin == null && distinct && arg instanceof PatternPlan pattern) {
+		boolean setDemand = distinct || consumerDistinct;
+		if (batchJoin == null && setDemand && arg instanceof PatternPlan pattern) {
 			batchJoin = new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]);
 		}
 		LmdbNativeStrategyProposal<BatchCursor> proposal = batchJoin == null ? null
 				: LmdbWildcardPredicateBatch.propose(batchJoin,
-						row, capacity, distinct, sourceSlots, orderSlots);
+						row, capacity, setDemand, sourceSlots, orderSlots);
 		if (proposal == null && multiJoin == null) {
 			boolean directPatternBatch = arg instanceof PatternPlan pattern && pattern.p.isConstant();
 			LmdbNativeStrategyProposal<NativeUnorderedInput> direct = planProposal(

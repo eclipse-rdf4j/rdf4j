@@ -57,6 +57,7 @@ class LmdbDeferredLearnedFeedbackRegressionTest {
 		repository.init();
 		try {
 			assertTrue(entered.await(10, TimeUnit.SECONDS), "the real post-ready worker must be held");
+			EvaluationStatistics.FilterPassEstimate oldObject;
 			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
 				LmdbEvaluationStatistics early = read.statistics();
 				assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
@@ -64,17 +65,19 @@ class LmdbDeferredLearnedFeedbackRegressionTest {
 				release.countDown();
 				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 				early.recordFilterOutcome(filter(), 20L, 80L);
-				EvaluationStatistics.FilterPassEstimate oldObject = early.estimateFilterPass(filter());
-				EvaluationStatistics.FilterPassEstimate newObject = store.getBackingStore()
-						.getEvaluationStatistics()
-						.estimateFilterPass(filter());
-				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, oldObject.getSource(),
-						"a query-owned statistics instance must see its committed observation after publication");
-				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, newObject.getSource(),
-						"the store's later query must see the same observation");
-				assertEquals(0.2d, newObject.getPassRatio(), 0.000_001d);
-				assertEquals(100L, newObject.getEvidenceCount());
+				oldObject = early.estimateFilterPass(filter());
 			}
+			// A qualified estimate is read through a current paired source (as in the sibling tests).
+			EvaluationStatistics.FilterPassEstimate newObject;
+			try (LmdbPairedPlanningRead later = LmdbPairedPlanningRead.open(store)) {
+				newObject = later.statistics().estimateFilterPass(filter());
+			}
+			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, oldObject.getSource(),
+					"a query-owned statistics instance must see its committed observation after publication");
+			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, newObject.getSource(),
+					"the store's later query must see the same observation");
+			assertEquals(0.2d, newObject.getPassRatio(), 0.000_001d);
+			assertEquals(100L, newObject.getEvidenceCount());
 		} finally {
 			release.countDown();
 			repository.shutDown();

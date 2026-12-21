@@ -243,7 +243,9 @@ class LmdbNativeQualifiedFilterFeedbackTest {
 			QueryEvaluationStep nativeStep = strategy.precompile(nativeRoot);
 			String planned = nativeRoot.getStringMetricPlanned(LmdbNativeExplain.PHYSICAL_PLAN);
 			assertNotNull(planned, "the normal compiler publishes its selected physical plan");
-			assertTrue(planned.contains("RootPipeline(stages=[") && planned.contains("TopK(")
+			// LIMIT 0 asks for no row: the root keeps a plain zero slice over the ORDER and opens nothing.
+			assertTrue(planned.contains("RootPipeline(stages=[")
+					&& planned.contains(limit == 0L ? "Slice(offset=0, limit=0)" : "TopK(")
 					&& planned.contains("limit=" + limit), planned);
 
 			List<BindingSet> actual = drain(nativeStep, EmptyBindingSet.getInstance());

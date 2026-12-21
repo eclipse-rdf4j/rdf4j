@@ -39,122 +39,125 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbWildcardPrefixPlanningTest {
 	@ParameterizedTest
 	@CsvSource({ "true,true", "false,true", "true,false" })
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
-	@SetSystemProperty(key = "rdf4j.lmdb.wildcardAdjacencyBatch.enabled", value = "true")
 	void snapshotQualifiedWildcardBatchPricesBothPayloadAndWeightedCounts(boolean outgoing, boolean enabled,
 			@TempDir Path dir) throws Exception {
-		System.setProperty("rdf4j.lmdb.wildcardAdjacencyBatch.enabled", Boolean.toString(enabled));
-		var config = new LmdbStoreConfig("spoc,posc,ospc,cspo").setNativeEvaluationEnabled(true)
-				.setDirectAdjacencyEnabled(true)
-				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
-				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
-				.setDirectAdjacencyMaxBytes(1L << 30)
-				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
-		config.setExperimentalQueryOptimizations(true);
-		var store = new LmdbStore(dir.toFile(), config);
-		var repository = new SailRepository(store);
-		repository.init();
-		var vf = SimpleValueFactory.getInstance();
-		var assigned = vf.createIRI("urn:crew:assigned");
-		var ticket = vf.createIRI("urn:crew:ticket");
-		var certification = vf.createIRI("urn:crew:certification");
-		try (var conn = repository.getConnection()) {
-			conn.begin();
-			for (int person = 0; person < 12; person++) {
-				var operator = vf.createIRI("urn:crew:operator:" + person);
-				for (int shift = 0; shift < 2; shift++) {
-					conn.add(vf.createIRI("urn:crew:shift:" + shift), assigned, operator);
-				}
-				conn.add(operator, certification, vf.createIRI("urn:crew:driver"));
-				for (int issued = 0; issued < 3; issued++) {
-					conn.add(operator, ticket, vf.createIRI("urn:crew:ticket:" + issued));
-				}
-			}
-			conn.commit();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30L, TimeUnit.SECONDS);
-			assertTrue(AdjacencyEngagementTestAccess.buildNow(store),
-					() -> AdjacencyEngagementTestAccess.publicationDiagnostics(store));
-			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
-			for (boolean grouped : List.of(false, true)) {
-				String projection = grouped ? "?operator ?p (COUNT(*) AS ?n)" : "?operator ?p ?target";
-				String body = "?shift <" + assigned + "> ?operator . "
-						+ (outgoing ? "?operator ?p ?target" : "?target ?p ?operator");
-				var query = conn.prepareTupleQuery("SELECT " + projection + " WHERE {" + body + "}"
-						+ (grouped ? " GROUP BY ?operator ?p" : ""));
-				query.setIncludeInferred(false);
-				Map<String, Integer> bag = new HashMap<>();
-				try (var rows = query.evaluate()) {
-					while (rows.hasNext()) {
-						BindingSet row = rows.next();
-						String key = row.getValue("operator") + "/" + row.getValue("p");
-						if (grouped) {
-							assertNull(bag.put(key, Integer.parseInt(row.getValue("n").stringValue())));
-						} else {
-							bag.merge(key + "/" + row.getValue("target"), 1, Integer::sum);
-						}
-					}
-				}
-				Map<String, Integer> expected = new HashMap<>();
+		// Set and restored by hand: the annotation on a parameterized test left the value set after the class.
+		try (LmdbTestSystemProperties ignored = LmdbTestSystemProperties.set("rdf4j.optimizer.lmdb.cascades.mode",
+				"exact", "rdf4j.lmdb.wildcardAdjacencyBatch.enabled", "true")) {
+			System.setProperty("rdf4j.lmdb.wildcardAdjacencyBatch.enabled", Boolean.toString(enabled));
+			var config = new LmdbStoreConfig("spoc,posc,ospc,cspo").setNativeEvaluationEnabled(true)
+					.setDirectAdjacencyEnabled(true)
+					.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+					.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+					.setDirectAdjacencyMaxBytes(1L << 30)
+					.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+			config.setExperimentalQueryOptimizations(true);
+			var store = new LmdbStore(dir.toFile(), config);
+			var repository = new SailRepository(store);
+			repository.init();
+			var vf = SimpleValueFactory.getInstance();
+			var assigned = vf.createIRI("urn:crew:assigned");
+			var ticket = vf.createIRI("urn:crew:ticket");
+			var certification = vf.createIRI("urn:crew:certification");
+			try (var conn = repository.getConnection()) {
+				conn.begin();
 				for (int person = 0; person < 12; person++) {
-					String operator = "urn:crew:operator:" + person + "/";
-					if (outgoing) {
-						expected.put(operator + certification + (grouped ? "" : "/urn:crew:driver"), 2);
-						if (grouped) {
-							expected.put(operator + ticket, 6);
-						} else {
-							for (int issued = 0; issued < 3; issued++) {
-								expected.put(operator + ticket + "/urn:crew:ticket:" + issued, 2);
-							}
-						}
-					} else if (grouped) {
-						expected.put(operator + assigned, 4);
-					} else {
-						for (int shift = 0; shift < 2; shift++) {
-							expected.put(operator + assigned + "/urn:crew:shift:" + shift, 2);
-						}
+					var operator = vf.createIRI("urn:crew:operator:" + person);
+					for (int shift = 0; shift < 2; shift++) {
+						conn.add(vf.createIRI("urn:crew:shift:" + shift), assigned, operator);
+					}
+					conn.add(operator, certification, vf.createIRI("urn:crew:driver"));
+					for (int issued = 0; issued < 3; issued++) {
+						conn.add(operator, ticket, vf.createIRI("urn:crew:ticket:" + issued));
 					}
 				}
-				assertEquals(expected, bag);
-				List<TupleExpr> consumers = new ArrayList<>();
-				((TupleExpr) query.explain(Explanation.Level.Telemetry).tupleExpr())
-						.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-							@Override
-							public void meet(Projection projection) {
-								if (!grouped) {
-									consumers.add(projection);
-								}
-								super.meet(projection);
+				conn.commit();
+				LmdbTestUtil.awaitPostReadyInitialization(store, 30L, TimeUnit.SECONDS);
+				assertTrue(AdjacencyEngagementTestAccess.buildNow(store),
+						() -> AdjacencyEngagementTestAccess.publicationDiagnostics(store));
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+				for (boolean grouped : List.of(false, true)) {
+					String projection = grouped ? "?operator ?p (COUNT(*) AS ?n)" : "?operator ?p ?target";
+					String body = "?shift <" + assigned + "> ?operator . "
+							+ (outgoing ? "?operator ?p ?target" : "?target ?p ?operator");
+					var query = conn.prepareTupleQuery("SELECT " + projection + " WHERE {" + body + "}"
+							+ (grouped ? " GROUP BY ?operator ?p" : ""));
+					query.setIncludeInferred(false);
+					Map<String, Integer> bag = new HashMap<>();
+					try (var rows = query.evaluate()) {
+						while (rows.hasNext()) {
+							BindingSet row = rows.next();
+							String key = row.getValue("operator") + "/" + row.getValue("p");
+							if (grouped) {
+								assertNull(bag.put(key, Integer.parseInt(row.getValue("n").stringValue())));
+							} else {
+								bag.merge(key + "/" + row.getValue("target"), 1, Integer::sum);
 							}
+						}
+					}
+					Map<String, Integer> expected = new HashMap<>();
+					for (int person = 0; person < 12; person++) {
+						String operator = "urn:crew:operator:" + person + "/";
+						if (outgoing) {
+							expected.put(operator + certification + (grouped ? "" : "/urn:crew:driver"), 2);
+							if (grouped) {
+								expected.put(operator + ticket, 6);
+							} else {
+								for (int issued = 0; issued < 3; issued++) {
+									expected.put(operator + ticket + "/urn:crew:ticket:" + issued, 2);
+								}
+							}
+						} else if (grouped) {
+							expected.put(operator + assigned, 4);
+						} else {
+							for (int shift = 0; shift < 2; shift++) {
+								expected.put(operator + assigned + "/urn:crew:shift:" + shift, 2);
+							}
+						}
+					}
+					assertEquals(expected, bag);
+					List<TupleExpr> consumers = new ArrayList<>();
+					((TupleExpr) query.explain(Explanation.Level.Telemetry).tupleExpr())
+							.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+								@Override
+								public void meet(Projection projection) {
+									if (!grouped) {
+										consumers.add(projection);
+									}
+									super.meet(projection);
+								}
 
-							@Override
-							public void meet(Group group) {
-								if (grouped) {
-									consumers.add(group);
+								@Override
+								public void meet(Group group) {
+									if (grouped) {
+										consumers.add(group);
+									}
+									super.meet(group);
 								}
-								super.meet(group);
-							}
-						});
-				String arm = grouped ? "wildcardPredicateReduced" : "wildcardPredicateBatch";
-				var selected = consumers.stream().filter(node -> {
-					String priced = node.getStringMetricPlanned(grouped ? "optimizer.nativeGroupPricedArms"
-							: "optimizer.nativePricedRowArms");
-					return priced != null && priced.contains(arm);
-				}).findFirst().orElse(null);
-				if (!enabled) {
-					assertNull(selected, "the query must use ordinary available producers");
-					continue;
+							});
+					String arm = grouped ? "wildcardPredicateReduced" : "wildcardPredicateBatch";
+					var selected = consumers.stream().filter(node -> {
+						String priced = node.getStringMetricPlanned(grouped ? "optimizer.nativeGroupPricedArms"
+								: "optimizer.nativePricedRowArms");
+						return priced != null && priced.contains(arm);
+					}).findFirst().orElse(null);
+					if (!enabled) {
+						assertNull(selected, "the query must use ordinary available producers");
+						continue;
+					}
+					assertNotNull(selected,
+							"the same snapshot's prefix, predicate planes and row grain must price " + arm);
+					String bound = selected.getStringMetricActual("nativeBoundPlanningOffers");
+					assertTrue(bound != null && bound.contains(arm),
+							"the executing selector consumed its recorded price");
 				}
-				assertNotNull(selected, "the same snapshot's prefix, predicate planes and row grain must price " + arm);
-				String bound = selected.getStringMetricActual("nativeBoundPlanningOffers");
-				assertTrue(bound != null && bound.contains(arm), "the executing selector consumed its recorded price");
+			} finally {
+				repository.shutDown();
 			}
-		} finally {
-			repository.shutDown();
 		}
 	}
 }

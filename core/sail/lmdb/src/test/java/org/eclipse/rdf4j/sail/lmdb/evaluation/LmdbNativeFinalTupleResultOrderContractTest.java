@@ -73,6 +73,7 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 	private static final String EX = "http://example.com/final-result/";
 	private static final String OPTIMIZED = "nativeHoistOptimizedStreamsOpenedActual";
 	private static final String LEXICAL = "nativeHoistLexicalStreamsOpenedActual";
+	/** The first refusal of the sealed proof for every shape that makes the planner build a carrier plan node. */
 	private static final double[] VALUES = { 1.0E16, -1.0E16, 1.0D };
 
 	@TempDir
@@ -127,8 +128,14 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 		}
 	}
 
+	/**
+	 * The projection boundary wraps the final result and the old-API fragment alike. The planner moves the generic
+	 * boundary into a carrier plan node, which the sealed proof has no rule for (PLAN_NODE_CLASS), so both run the
+	 * semantic projection under the boundary: the fragment keeps the exact lexical sequence, the final result its full
+	 * bag, and no consumer-stream alternative opens in either.
+	 */
 	@Test
-	void finalResultActuallyOptimizesWhileOldApiFragmentsStayLexicalOnTheSameStrategy() {
+	void finalResultAndOldApiFragmentsRunTheRefusedSemanticRouteOnTheSameStrategy() {
 		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			SailDatasetTripleTermSource source = source(dataset);
 			LmdbNativeEvaluationStrategy strategy = strategy(source);
@@ -138,20 +145,16 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 					.containsExactlyElementsOf(hand);
 			TupleExpr firstFragment = orderedRoot(query(), source);
 			assertThat(drain(strategy.precompile(firstFragment, context()))).containsExactlyElementsOf(hand);
-			assertLexicalNativeOpen(firstFragment);
+			assertSealedLexicalRoute(firstFragment);
 			TupleExpr finalRoot = orderedRoot(query(), source);
 			QueryEvaluationStep finalStep = strategy
 					.precompileFinalTupleResult(QueryEvaluationUtility.pinFunctions(finalRoot));
 			assertThat(drain(finalStep)).containsExactlyInAnyOrderElementsOf(hand);
-			long firstOpens = finalRoot.getLongMetricActual(OPTIMIZED);
-			assertThat(firstOpens).isPositive();
 			assertThat(drain(finalStep)).containsExactlyInAnyOrderElementsOf(hand);
-			assertThat(finalRoot.getLongMetricActual(OPTIMIZED)).isGreaterThan(firstOpens);
-			assertThat(finalRoot.getLongMetricActual("nativeInvocationsActual")).isPositive();
-			assertThat(finalRoot.getLongMetricActual(OPTIMIZED)).isPositive();
+			assertSealedLexicalRoute(finalRoot);
 			TupleExpr laterFragment = orderedRoot(query(), source);
 			assertThat(drain(strategy.precompile(laterFragment, context()))).containsExactlyElementsOf(hand);
-			assertLexicalNativeOpen(laterFragment);
+			assertSealedLexicalRoute(laterFragment);
 		}
 	}
 
@@ -164,7 +167,7 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 			strategy.precompileFinalTupleResult(QueryEvaluationUtility.pinFunctions(orderedRoot(query(), source)));
 			TupleExpr exactInput = orderedRoot(query(), source);
 			assertThat(drain(strategy.precompile(exactInput, context()))).containsExactlyElementsOf(hand());
-			assertLexicalNativeOpen(exactInput);
+			assertSealedLexicalRoute(exactInput);
 			TupleExpr input = ((QueryRoot) orderedRoot(query(), source)).getArg();
 			input.setRuntimeTelemetryEnabled(true);
 			Group group = new Group(input);
@@ -176,12 +179,17 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 			expected.addBinding("avg", repository.getValueFactory().createLiteral(1.0D / 6.0D));
 			expected.addBinding("rows", repository.getValueFactory().createLiteral("6", XSD.INTEGER));
 			assertThat(drain(strategy.genericPrecompile(group, context()))).containsExactly(expected);
-			assertLexicalNativeOpen(input);
+			assertSemanticBoundaryRoute(input, null);
 		}
 	}
 
+	/**
+	 * The ordered consumer's contract is the lexical sequence of the explicit subject order. The compiled root is a
+	 * projection boundary over the refused semantic route, which returns exactly that sequence (both copies of every
+	 * row, in order); the native ordered open of the retained carrier is unreachable while the proof refuses it.
+	 */
 	@Test
-	void explicitOrderedOpenKeepsTheRealLexicalSequenceAndRestoresTheRowFlag() throws Exception {
+	void explicitOrderedOpenKeepsTheRealLexicalSequenceOnTheRefusedRoute() {
 		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			SailDatasetTripleTermSource source = source(dataset);
 			LmdbNativeEvaluationStrategy strategy = strategy(source);
@@ -190,8 +198,23 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 			LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(root,
 					context(), strategy, (NativeLmdbQuerySource) dataset);
 			assertThat(outcome.isSupported()).isTrue();
-			assertThat(outcome.step()).isInstanceOf(NativeRowsStep.class);
-			NativeRowsStep step = (NativeRowsStep) outcome.step();
+			assertSealedLexicalStep(root, outcome.step());
+			assertThat(values(drain(outcome.step()))).containsExactlyElementsOf(lexicalValues());
+			assertThat(root.getLongMetricActual(OPTIMIZED)).isLessThanOrEqualTo(0L);
+		}
+	}
+
+	/** The native body of the test above, for the day the sealed proof admits carrier plan nodes. */
+	private void assertExplicitOrderedOpenNative() throws Exception {
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			SailDatasetTripleTermSource source = source(dataset);
+			LmdbNativeEvaluationStrategy strategy = strategy(source);
+			assertOrderedValues(source, strategy);
+			TupleExpr root = orderedRoot(query(), source);
+			LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(root,
+					context(), strategy, (NativeLmdbQuerySource) dataset);
+			assertThat(outcome.isSupported()).isTrue();
+			NativeRowsStep step = sealedRows(root, outcome.step());
 			NativeLmdbQuerySource evaluated = step.evaluationSource(EmptyBindingSet.getInstance());
 			assertThat(evaluated).isInstanceOf(SyntheticValueSource.class);
 			assertThat(SyntheticValueSource.inheritedEvaluation(evaluated)).isFalse();
@@ -217,18 +240,34 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 		}
 	}
 
+	/**
+	 * A final-input permission cannot override an explicit ordered consumer. The compiled final result is a projection
+	 * boundary over the refused semantic route: it keeps the full bag, returns the lexical sequence, and never opens an
+	 * optimized stream.
+	 */
 	@Test
-	void authenticatedFinalInputPermissionCannotOverrideAnExplicitOrderedConsumer() throws Exception {
+	void authenticatedFinalInputPermissionCannotOverrideAnExplicitOrderedConsumerOnTheRefusedRoute() {
 		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			SailDatasetTripleTermSource source = source(dataset);
 			LmdbNativeEvaluationStrategy strategy = strategy(source);
 			assertOrderedValues(source, strategy);
-			LmdbNativeAggregateCompiler.CompileOutcome compiled = LmdbNativeAggregateCompiler.compileFinalTupleResult(
-					QueryEvaluationUtility.pinFunctions(orderedRoot(query(), source)), context(), strategy,
-					(NativeLmdbQuerySource) dataset);
-			assertThat(compiled.isSupported()).isTrue();
-			assertThat(compiled.step()).isInstanceOf(NativeRowsStep.class);
-			NativeRowsStep step = (NativeRowsStep) compiled.step();
+			TupleExpr root = orderedRoot(query(), source);
+			QueryEvaluationStep step = compileStep(root, strategy, dataset);
+			assertSealedLexicalStep(root, step);
+			assertThat(values(drain(step))).containsExactlyInAnyOrderElementsOf(lexicalValues());
+			assertThat(values(drain(step))).containsExactlyElementsOf(lexicalValues());
+			assertThat(root.getLongMetricActual(OPTIMIZED)).isLessThanOrEqualTo(0L);
+		}
+	}
+
+	/** The native body of the test above, for the day the sealed proof admits carrier plan nodes. */
+	private void assertAuthenticatedFinalInputNative() throws Exception {
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			SailDatasetTripleTermSource source = source(dataset);
+			LmdbNativeEvaluationStrategy strategy = strategy(source);
+			assertOrderedValues(source, strategy);
+			TupleExpr root = orderedRoot(query(), source);
+			NativeRowsStep step = sealedRows(root, compileStep(root, strategy, dataset));
 			assertThat(drainOwnedFinalInput(step, false)).containsExactlyInAnyOrderElementsOf(lexicalValues());
 			long optimizedBefore = step.originalExpr.getLongMetricActual(OPTIMIZED);
 			assertThat(optimizedBefore).isPositive();
@@ -303,16 +342,49 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 	}
 
 	@Test
-	void sharedCarrierWithMixedDemandsSelectsOneLexicalGraphBeforeOpen() throws Exception {
-		assertSharedSelections(true, false);
-		assertSharedSelections(true, true);
+	void sharedCarrierWithMixedDemandsSelectsOneLexicalGraphBeforeOpen() {
+		// The carrier node the planner builds for this root has no rule in the sealed proof (PLAN_NODE_CLASS), so the
+		// boundary runs the semantic projection and there is no native carrier to share. assertSharedSelections is
+		// kept for the day the proof admits carriers: the pinned refusal then fails and says so.
+		assertSharedRefusal();
 	}
 
 	@Test
-	void selectedSharedOptimizedGraphRequalifiesBeforeAnOrderedOpen() throws Exception {
-		assertSharedSelections(false, false);
+	void selectedSharedOptimizedGraphRequalifiesBeforeAnOrderedOpen() {
+		assertSharedRefusal();
 	}
 
+	/** The shared expression keeps its full duplicated bag on the generic evaluator; the root runs refused. */
+	private void assertSharedRefusal() {
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			SailDatasetTripleTermSource source = source(dataset);
+			LmdbNativeEvaluationStrategy strategy = strategy(source);
+			assertOrderedValues(source, strategy);
+			TupleExpr root = orderedRoot(query(), source);
+			QueryEvaluationStep step = compileStep(root, strategy, dataset);
+			assertSealedLexicalStep(root, step);
+			assertThat(drain(step)).containsExactlyInAnyOrderElementsOf(hand());
+			List<BindingSet> expected = new ArrayList<>();
+			for (BindingSet binding : hand()) {
+				expected.add(binding);
+				expected.add(binding);
+			}
+			for (boolean opaque : List.of(false, true)) {
+				TupleExpr rootArg = ((QueryRoot) orderedRoot(query(), source)).getArg();
+				TupleExpr otherExpr = opaque
+						? new Filter(rootArg.clone(),
+								new ValueConstant(repository.getValueFactory().createLiteral(true)))
+						: rootArg.clone();
+				assertThat(drain(strategy.genericOnlyView().precompile(new Join(rootArg.clone(), otherExpr))))
+						.containsExactlyElementsOf(expected);
+				assertThat(drain(strategy.genericOnlyView().precompile(new Join(otherExpr.clone(), rootArg.clone()))))
+						.containsExactlyElementsOf(expected);
+			}
+			assertThat(root.getLongMetricActual(OPTIMIZED)).isLessThanOrEqualTo(0L);
+		}
+	}
+
+	/** The native body of the shared tests above, for the day the sealed proof admits carrier plan nodes. */
 	private void assertSharedSelections(boolean opaque, boolean normalizedOther) throws Exception {
 		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			SailDatasetTripleTermSource source = source(dataset);
@@ -320,13 +392,7 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 			assertOrderedValues(source, strategy);
 			for (boolean reverse : List.of(false, true)) {
 				TupleExpr root = orderedRoot(query(), source);
-				LmdbNativeAggregateCompiler.CompileOutcome compiled = LmdbNativeAggregateCompiler
-						.compileFinalTupleResult(
-								QueryEvaluationUtility.pinFunctions(root), context(), strategy,
-								(NativeLmdbQuerySource) dataset);
-				assertThat(compiled.isSupported()).isTrue();
-				assertThat(compiled.step()).isInstanceOf(NativeRowsStep.class);
-				NativeRowsStep step = (NativeRowsStep) compiled.step();
+				NativeRowsStep step = sealedRows(root, compileStep(root, strategy, dataset));
 				assertThat(step.consumerRequest).isNotNull();
 				assertThat(LmdbNativeInteriorPlans.hasAlternatives(step.arg)).isTrue();
 				SlotPlan otherInput = normalizedOther ? LmdbNativeInteriorPlans.lexical(step.arg) : step.arg;
@@ -432,9 +498,15 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 		return result;
 	}
 
+	/**
+	 * The generic island here is a DISTINCT over VALUES, an explicit decline of the native compiler that stays a hosted
+	 * generic node. The sealed proof has no rule for that node class (NODE_CLASS), so the boundary runs the semantic
+	 * projection: the fragment keeps the exact lexical sequence and the final result its full bag, and no
+	 * consumer-stream alternative opens.
+	 */
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void repeatedAndNestedGenericBoundariesKeepTheirNativeCoreAndLexicalAlternative(boolean islandOnLeft) {
+	void repeatedAndNestedGenericBoundariesRunTheRefusedSemanticRoute(boolean islandOnLeft) {
 		String previous = System.getProperty("rdf4j.lmdb.islands.enabled");
 		System.setProperty("rdf4j.lmdb.islands.enabled", "true");
 		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
@@ -446,23 +518,13 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 				List<BindingSet> expected = genericChainHand(islandOnLeft, nested);
 				assertThat(drain(strategy.genericOnlyView().precompile(root.clone())))
 						.containsExactlyElementsOf(expected);
-				long before = LmdbNativeAggregateCompiler.ISLAND_HOISTS.get();
-				LmdbNativeAggregateCompiler.CompileOutcome compiled = LmdbNativeAggregateCompiler
-						.compileFinalTupleResult(
-								QueryEvaluationUtility.pinFunctions(root), context(), strategy,
-								(NativeLmdbQuerySource) dataset);
-				assertThat(compiled.isSupported()).isTrue();
-				assertThat(compiled.step()).isInstanceOf(NativeRowsStep.class);
-				assertThat(LmdbNativeAggregateCompiler.ISLAND_HOISTS.get() - before)
-						.as("every legacy movement remains eligible through its retained carrier")
-						.isGreaterThanOrEqualTo(nested ? 4L : 2L);
-				NativeRowsStep step = (NativeRowsStep) compiled.step();
-				assertThat(step.consumerRequest).isNotNull();
+				QueryEvaluationStep step = compileStep(root, strategy, dataset);
+				assertRefusedStep(root, step, "NODE_CLASS:Distinct");
 				assertThat(drain(step)).containsExactlyInAnyOrderElementsOf(expected);
-				assertThat(root.getLongMetricActual(OPTIMIZED)).isPositive();
+				assertThat(root.getLongMetricActual(OPTIMIZED)).isLessThanOrEqualTo(0L);
 				TupleExpr fragment = genericChain(source, islandOnLeft, nested);
 				assertThat(drain(strategy.precompile(fragment, context()))).containsExactlyElementsOf(expected);
-				assertLexicalNativeOpen(fragment);
+				assertSemanticBoundaryRoute(fragment, "NODE_CLASS:Distinct");
 			}
 		} finally {
 			if (previous == null) {
@@ -587,10 +649,69 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 				.toList()).containsExactlyElementsOf(expected);
 	}
 
-	private void assertLexicalNativeOpen(TupleExpr root) {
+	/**
+	 * The route a refused sealed proof leaves: a projection boundary over the semantic projection, the first refusal as
+	 * the planned metric (null: not asserted, for a projection nested in an operator), and no consumer-stream
+	 * alternative opened.
+	 */
+	private void assertSemanticBoundaryRoute(TupleExpr root, String reason) {
 		assertThat(root.getLongMetricActual("nativeInvocationsActual")).isPositive();
-		assertThat(root.getLongMetricActual(LEXICAL)).isPositive();
+		if (reason != null) {
+			assertThat(root.getStringMetricPlanned(LmdbNativeExplain.SEALED_REFUSAL)).isEqualTo(reason);
+		}
 		assertThat(root.getLongMetricActual(OPTIMIZED)).isLessThanOrEqualTo(0L);
+		assertThat(root.getLongMetricActual(LEXICAL)).isLessThanOrEqualTo(0L);
+	}
+
+	/** The sealed row step runs the carrier's lexical graph: no carrier, no consumer request, no refusal. */
+	private static void assertSealedLexicalStep(TupleExpr root, QueryEvaluationStep boundary) {
+		NativeRowsStep rows = sealedRows(root, boundary);
+		assertThat(LmdbNativeInteriorPlans.hasAlternatives(rows.arg)).as("no carrier left in the sealed step")
+				.isFalse();
+		assertThat(rows.consumerRequest).as("a sealed step has no consumer request").isNull();
+		assertThat(root.getStringMetricPlanned(LmdbNativeExplain.SEALED_REFUSAL)).isNull();
+	}
+
+	/** A sealed route: invocations ran, no refusal, and the moved graph never opened. */
+	private void assertSealedLexicalRoute(TupleExpr root) {
+		assertThat(root.getLongMetricActual("nativeInvocationsActual")).isPositive();
+		assertThat(root.getStringMetricPlanned(LmdbNativeExplain.SEALED_REFUSAL)).isNull();
+		assertThat(root.getLongMetricActual(OPTIMIZED)).isLessThanOrEqualTo(0L);
+	}
+
+	private static void assertRefusedStep(TupleExpr root, QueryEvaluationStep boundary, String reason) {
+		QueryEvaluationStep argument = NativeRootPipeline.projectionBoundaryArgument(boundary);
+		assertThat(argument).as("the projection boundary is present").isNotNull();
+		assertThat(NativeSealedProjection.sealedRowsStep(argument)).as("no sealed row step under the boundary")
+				.isNull();
+		assertThat(root.getStringMetricPlanned(LmdbNativeExplain.SEALED_REFUSAL)).isEqualTo(reason);
+		assertThat(((LmdbNativePhysicalPlan) boundary).nativePhysicalPlan())
+				.as("the semantic projection runs under the boundary")
+				.startsWith("NativeProjection(");
+	}
+
+	private static QueryEvaluationStep compileStep(TupleExpr root, LmdbNativeEvaluationStrategy strategy,
+			SailDataset dataset) {
+		LmdbNativeAggregateCompiler.CompileOutcome compiled = LmdbNativeAggregateCompiler.compileFinalTupleResult(
+				QueryEvaluationUtility.pinFunctions(root), context(), strategy, (NativeLmdbQuerySource) dataset);
+		assertThat(compiled.isSupported()).isTrue();
+		return compiled.step();
+	}
+
+	/** The sealed row step under the projection boundary; the boundary itself stays and is asserted. */
+	private static NativeRowsStep sealedRows(TupleExpr root, QueryEvaluationStep boundary) {
+		QueryEvaluationStep argument = NativeRootPipeline.projectionBoundaryArgument(boundary);
+		assertThat(argument).as("the projection boundary is present").isNotNull();
+		NativeRowsStep rows = NativeSealedProjection.sealedRowsStep(argument);
+		assertThat(rows)
+				.as("the sealed proof admits this shape, refusal: "
+						+ root.getStringMetricPlanned(LmdbNativeExplain.SEALED_REFUSAL))
+				.isNotNull();
+		return rows;
+	}
+
+	private static List<Value> values(List<BindingSet> rows) {
+		return rows.stream().map(row -> row.getValue("n")).toList();
 	}
 
 	private List<Value> lexicalValues() {

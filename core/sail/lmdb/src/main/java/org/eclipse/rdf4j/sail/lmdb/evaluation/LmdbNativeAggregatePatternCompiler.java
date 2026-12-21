@@ -855,6 +855,10 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 			double global = sp.getDoubleMetricPlanned(PLANNED_CONTEXT_GLOBAL_ROWS_METRIC);
 			return Double.isFinite(global) && global >= 0D ? global : staticEstimate(s, p, o, c, contexts);
 		}
+		if (LmdbNativeCostVectors.annotatedWithoutEvidence(sp)) {
+			// rows a stopped search wrote from the shape of the pattern alone are not a scan size either
+			return staticEstimate(s, p, o, c, contexts);
+		}
 		return algebraEstimate(sp);
 	}
 

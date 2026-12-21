@@ -154,6 +154,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbOptimizerPipelineTest {
 
@@ -672,7 +673,9 @@ class LmdbOptimizerPipelineTest {
 	void narrowingProjectionSurvivesPrepassesAndIsCostedBeforeBlockingOrder() {
 		String previousMode = System.setProperty(LmdbCascadesOptimizer.MODE_PROPERTY, "exact");
 		try {
-			BindingSetAssignment rows = wideOrderValues(128);
+			// Packed planning declines numeric literal objects (see LmdbCacheValueCopies and
+			// LmdbBuiltinValueCacheAdmissionTest), so the rows carry lexical xsd:int terms.
+			BindingSetAssignment rows = wideOrderValuesWithLexicalNumbers(128);
 			ProjectionElemList projectedNames = new ProjectionElemList();
 			projectedNames.addElement(new ProjectionElem("o"));
 			QueryRoot root = new QueryRoot(new Slice(
@@ -2214,6 +2217,22 @@ class LmdbOptimizerPipelineTest {
 		return assignment;
 	}
 
+	private static BindingSetAssignment wideOrderValuesWithLexicalNumbers(int rowCount) {
+		ValueFactory valueFactory = SimpleValueFactory.getInstance();
+		List<BindingSet> rows = new ArrayList<>(rowCount);
+		for (int index = 0; index < rowCount; index++) {
+			MapBindingSet row = new MapBindingSet();
+			row.addBinding("s", valueFactory.createIRI("urn:subject:" + index));
+			row.addBinding("p", valueFactory.createIRI("urn:predicate:" + index % 4));
+			row.addBinding("o", valueFactory.createLiteral(String.valueOf(index % 16),
+					org.eclipse.rdf4j.model.vocabulary.XSD.INT));
+			rows.add(row);
+		}
+		BindingSetAssignment assignment = new BindingSetAssignment();
+		assignment.setBindingSets(rows);
+		return assignment;
+	}
+
 	private static ProjectionElemList allOrderValueNames() {
 		return new ProjectionElemList(new ProjectionElem("s"), new ProjectionElem("p"), new ProjectionElem("o"));
 	}
@@ -2576,6 +2595,11 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
+	// The default search measures its allowance on the clock and returns its first plan on a loaded machine (this
+	// test was red in whole-module runs and green alone). Counted work was not enough: it still stops on a cheap
+	// plan, after an amount of provider work that depends on which statistics are published at that moment (red
+	// again in a whole run). The exact search prices every alternative.
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	void pageOnlyPipelineKeepsExistsAfterSelectiveJoinBeforeOptional(@TempDir File dataDir) {
 		// This is a planner-admission fixture, not a foreground-deadline test. Its bounded 304-row name
 		// population fits the sampling cap, with ample time for a complete finite-support observation.
@@ -3006,8 +3030,15 @@ class LmdbOptimizerPipelineTest {
 				"The optimizer-authored VALUES join must replace the filter:\n" + tupleExpr);
 	}
 
+	/**
+	 * Without a store there are no estimates: every statement pattern is priced at the default 10K rows and a bound
+	 * lookup at 1K rows, so a VALUES join costs about 1K work per constant against a flat 20K for the filter. One
+	 * constant (duplicates counted once) is priced below the filter and becomes VALUES; 32 or more constants are not,
+	 * and the filter stays. The choice that follows real counted work on a store, for 8 to 64 constants, is in
+	 * {@link LmdbFilterInValuesChoiceTest}. Above the shared 64-value limit the filter always stays.
+	 */
 	@Test
-	void lmdbPackedPipelineHonorsSharedExactValuesDistinctLimitOnColdAndWarmPlans() {
+	void lmdbPackedPipelineHonorsSharedExactValuesDistinctLimitOnUnpricedPlans() {
 		TripleSource tripleSource = new EmptyTripleSource();
 		StrictEvaluationStrategy strategy = experimentalStrategy(tripleSource);
 		EvaluationStatistics statistics = new EvaluationStatistics();
@@ -3019,17 +3050,18 @@ class LmdbOptimizerPipelineTest {
 					optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
 				}
 				BindingSetAssignment assignment = firstBindingSetAssignment(tupleExpr);
-				if (valueCount <= 64) {
+				if (valueCount == 1) {
 					assertFalse(containsFilter(tupleExpr),
-							"Safe exact values should replace the filter for " + valueCount
-									+ " distinct constants (run "
-									+ execution + "):\n" + tupleExpr);
+							"One constant is priced below the filter and replaces it (run " + execution + "):\n"
+									+ tupleExpr);
 					assertEquals(valueCount, bindingSetCount(assignment),
 							"Duplicate constants must not count against the shared distinct-value limit");
 				} else {
 					assertTrue(containsFilter(tupleExpr),
-							"The shared optimizer must retain filters above its 64-value contract");
-					assertEquals(null, assignment, "No LMDB-specific VALUES rewrite may bypass the shared limit");
+							"Unpriced lookups cost more than the filter for " + valueCount + " constants (run "
+									+ execution + "):\n" + tupleExpr);
+					assertEquals(null, assignment,
+							"No LMDB-specific VALUES rewrite may bypass the pricing or the limit");
 				}
 			}
 		}

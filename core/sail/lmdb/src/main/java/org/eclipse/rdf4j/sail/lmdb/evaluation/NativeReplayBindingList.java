@@ -97,8 +97,11 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 				NativeResultRow row;
 				while ((row = rows.next()) != null) {
 					add(row);
-					// The source is still live here; retain a distinct actual producer before its EOF/close.
-					replay.retainProducerAuthority(rows);
+					// The source is still live here; retain a distinct actual producer before its EOF/close. A
+					// ranked output copies the row into its own retained set and publishes no replay.
+					if (replay != null) {
+						replay.retainProducerAuthority(rows);
+					}
 				}
 			}
 		}

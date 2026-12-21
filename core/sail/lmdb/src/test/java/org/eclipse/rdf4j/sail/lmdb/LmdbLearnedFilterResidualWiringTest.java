@@ -63,7 +63,6 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Exercises selectivity learning on arithmetic residual filters separately from direct variable ranges.
@@ -147,45 +146,48 @@ public class LmdbLearnedFilterResidualWiringTest {
 	// clock, which on a cold or loaded machine is before it gets there; the plan of a completed search is asserted.
 	@ParameterizedTest(name = "{0}, trackResultSize={3}")
 	@MethodSource("originalRangeProfiles")
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	public void originalRangeQueriesKeepTheirTypedFinitePlanAndExactBag(String profile, String query,
 			int firstValue, boolean trackResultSize) throws Exception {
-		store.setTrackResultSize(trackResultSize);
-		try (SailRepositoryConnection connection = repository.getConnection();
-				SailDataset dataset = FilterLearningFullReadView.open(store.getBackingStore(),
-						IsolationLevels.SNAPSHOT_READ)) {
-			PreparedQuery prepared = prepareActualQuery(connection, dataset, query, trackResultSize);
-			List<BindingSetAssignment> assignments = findAssignments(prepared.optimized());
-			assertThat(assignments).as("the selected plan contains its finite subject-independent value anchor")
-					.hasSize(1);
-			BindingSetAssignment assignment = assignments.get(0);
-			assertThat(assignment.getBindingNames()).containsExactly("v");
-			List<Value> actualValues = new ArrayList<>();
-			for (BindingSet bindingSet : assignment.getBindingSets()) {
-				actualValues.add(bindingSet.getValue("v"));
+		// Set and restored by hand: the annotation on a parameterized test left the value set after the class.
+		try (LmdbTestSystemProperties ignored = LmdbTestSystemProperties.set("rdf4j.optimizer.lmdb.cascades.mode",
+				"exact")) {
+			store.setTrackResultSize(trackResultSize);
+			try (SailRepositoryConnection connection = repository.getConnection();
+					SailDataset dataset = FilterLearningFullReadView.open(store.getBackingStore(),
+							IsolationLevels.SNAPSHOT_READ)) {
+				PreparedQuery prepared = prepareActualQuery(connection, dataset, query, trackResultSize);
+				List<BindingSetAssignment> assignments = findAssignments(prepared.optimized());
+				assertThat(assignments).as("the selected plan contains its finite subject-independent value anchor")
+						.hasSize(1);
+				BindingSetAssignment assignment = assignments.get(0);
+				assertThat(assignment.getBindingNames()).containsExactly("v");
+				List<Value> actualValues = new ArrayList<>();
+				for (BindingSet bindingSet : assignment.getBindingSets()) {
+					actualValues.add(bindingSet.getValue("v"));
+				}
+				ValueFactory vf = connection.getValueFactory();
+				List<Value> expectedValues = IntStream.range(firstValue, firstValue + 20)
+						.mapToObj(vf::createLiteral)
+						.map(value -> (Value) value)
+						.toList();
+				assertThat(actualValues).as("the chosen anchor keeps all twenty exact xsd:int values")
+						.containsExactlyInAnyOrderElementsOf(expectedValues);
+				assertThat(actualValues).allSatisfy(value -> {
+					assertThat(value).isInstanceOf(Literal.class);
+					assertThat(((Literal) value).getDatatype()).isEqualTo(XSD.INT);
+				});
+				assertThat(containsPlannedStringMetric(prepared.optimized(), "optimizer.cascadesProofs",
+						"packed-predicate-range-anchor"))
+								.as("the actual selected plan retains the predicate-range proof")
+								.isTrue();
+				assertThat(containsPlannedStringMetric(prepared.optimized(), "optimizer.cascadesProofs",
+						"packed-finite-filter-values"))
+								.as("the actual selected plan retains the finite-filter values proof")
+								.isTrue();
+				List<String> actualSubjects = evaluateSubjects(prepared);
+				assertThat(actualSubjects).as("the full query result bag has the independently derived twenty subjects")
+						.containsExactlyElementsOf(expectedSubjects(firstValue));
 			}
-			ValueFactory vf = connection.getValueFactory();
-			List<Value> expectedValues = IntStream.range(firstValue, firstValue + 20)
-					.mapToObj(vf::createLiteral)
-					.map(value -> (Value) value)
-					.toList();
-			assertThat(actualValues).as("the chosen anchor keeps all twenty exact xsd:int values")
-					.containsExactlyInAnyOrderElementsOf(expectedValues);
-			assertThat(actualValues).allSatisfy(value -> {
-				assertThat(value).isInstanceOf(Literal.class);
-				assertThat(((Literal) value).getDatatype()).isEqualTo(XSD.INT);
-			});
-			assertThat(containsPlannedStringMetric(prepared.optimized(), "optimizer.cascadesProofs",
-					"packed-predicate-range-anchor"))
-							.as("the actual selected plan retains the predicate-range proof")
-							.isTrue();
-			assertThat(containsPlannedStringMetric(prepared.optimized(), "optimizer.cascadesProofs",
-					"packed-finite-filter-values"))
-							.as("the actual selected plan retains the finite-filter values proof")
-							.isTrue();
-			List<String> actualSubjects = evaluateSubjects(prepared);
-			assertThat(actualSubjects).as("the full query result bag has the independently derived twenty subjects")
-					.containsExactlyElementsOf(expectedSubjects(firstValue));
 		}
 	}
 

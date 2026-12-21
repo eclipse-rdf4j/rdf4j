@@ -56,6 +56,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -74,7 +75,7 @@ class NativeGenericSpillReceiptAdmissionTest {
 	Path directory;
 
 	@ParameterizedTest(name = "generic spill, {0}")
-	@EnumSource(FrameKind.class)
+	@EnumSource(value = FrameKind.class, names = "FULL_AUTHORITY")
 	void normalizedSpillEitherKeepsAProvedReceiptOrDeclinesBeforeInput(FrameKind kind) throws Exception {
 		try (Fixture fixture = new Fixture(directory)) {
 			BindingSet original = frame(kind, new Object());
@@ -117,6 +118,34 @@ class NativeGenericSpillReceiptAdmissionTest {
 				assertNotNull(freshMatching, "A fresh receipt uses the actual restored representatives and authority");
 				assertEquals(before, fixture.source.operations.get());
 				fixture.execute(freshMatching.step(), restored);
+			}
+			assertTrue(evaluation.executionContext().isClosed());
+			fixture.source.assertClosed();
+		}
+	}
+
+	/**
+	 * An empty entry that carries local-name layers is the ambiguous invocation {@code NativeBGPOrigin.supportsFrame}
+	 * declines before any cursor opens: the ordinary evaluator starts a fresh row there and drops hidden flags the
+	 * native frame would keep (NativeSealedShapeMatrixTest, "values: a row of only UNDEF before a pattern": ordinary
+	 * locals [v, s], native [v, x, s]). So no physical quote exists, before or after a spill, and nothing is consumed.
+	 */
+	@Test
+	void emptyEntryWithLocalNamesDeclinesTheNativeQuoteBeforeAnyInput() throws Exception {
+		try (Fixture fixture = new Fixture(directory)) {
+			BindingSet original = frame(FrameKind.LOCAL_ONLY, new Object());
+			BindingSet restored = spill(original);
+			assertSpilledAuthority(original, restored, FrameKind.LOCAL_ONLY);
+			NativeRowsStep rows = fixture.compile();
+			SyntheticValueSource evaluation = SyntheticValueSource.forEvaluation(rows.source);
+			try (NativeExecutionContext owner = evaluation.executionContext();
+					var active = SyntheticValueSource.attachEvaluation(evaluation)) {
+				int before = fixture.source.operations.get();
+				for (BindingSet input : List.of(original, restored)) {
+					owner.initializeQueryBase(input);
+					assertNull(rows.physicalPlan(input), "an empty entry with local names has no native quote");
+				}
+				assertEquals(before, fixture.source.operations.get(), "declined before scan/count/has/next");
 			}
 			assertTrue(evaluation.executionContext().isClosed());
 			fixture.source.assertClosed();
@@ -299,8 +328,12 @@ class NativeGenericSpillReceiptAdmissionTest {
 		NativeRowsStep compile() {
 			LmdbNativeEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
 					new EvaluationStatistics(), false);
-			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(query.clone(), context, strategy,
-					source);
+			// The query is the root of its evaluation: only a root compile emits the projected names alone, whereas
+			// an interior fragment compile also carries the input mapping's foreign bindings (the generic root
+			// evaluation this fixture compares with never does).
+			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler
+					.compileRoot(query.clone(), context, strategy, source)
+					.step();
 			return assertInstanceOf(NativeRowsStep.class, compiled,
 					"The actual simple statement projection is naturally admitted; a decline is a setup finding");
 		}

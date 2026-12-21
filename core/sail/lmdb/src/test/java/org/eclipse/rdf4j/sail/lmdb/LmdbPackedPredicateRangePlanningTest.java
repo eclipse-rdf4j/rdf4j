@@ -387,6 +387,39 @@ class LmdbPackedPredicateRangePlanningTest {
 	}
 
 	@Test
+	void aSettledProvedEmptyPlanIsNotServedAfterACommitMakesTheRangeNonEmpty(@TempDir File dataDir) throws Exception {
+		String query = """
+				SELECT ?s WHERE {
+				  ?s <http://example.com/intValued> ?o .
+				  FILTER(?o = 9)
+				}
+				""";
+		SailRepository repository = repository(dataDir);
+		try {
+			try (RepositoryConnection connection = repository.getConnection()) {
+				connection.add(VF.createIRI("http://example.com/s1"), INT_PREDICATE, VF.createLiteral("7", XSD.INT));
+			}
+			makeLmdbOptimizerReady(repository);
+
+			assertTrue(explainOptimized(repository, query).contains("EmptySet"),
+					"fixture: range [7, 7] is empty for 9");
+			assertEquals(0, countResults(repository, query));
+			assertEquals(0, countResults(repository, query), "the second planning may serve the cached EmptySet");
+
+			try (RepositoryConnection connection = repository.getConnection()) {
+				connection.add(VF.createIRI("http://example.com/s2"), INT_PREDICATE, VF.createLiteral("9", XSD.INT));
+			}
+
+			String plan = explainOptimized(repository, query);
+			assertFalse(plan.contains("EmptySet"),
+					"the cached EmptySet must not be served after the range grew\n" + plan);
+			assertEquals(1, countResults(repository, query));
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	void unusedKnownRangeReportsStableInapplicabilityReason(@TempDir File dataDir) throws Exception {
 		String query = """
 				SELECT ?s ?o WHERE {

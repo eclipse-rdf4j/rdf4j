@@ -167,7 +167,14 @@ class LmdbDetachedPlanningOwnershipTest {
 		}
 	}
 
+	/*
+	 * The AUTO search stops by a wall-clock budget; a planning whose search the clock cut is refused publication
+	 * (PLANNING_NOT_REPRODUCIBLE: another invocation may complete it), so under load the first preparation was not
+	 * resident and the second did not hit. The work-unit pin makes the search outcome a function of the query, not of
+	 * the machine, like the other cache-hit tests of this suite.
+	 */
 	@Test
+	@org.junitpioneer.jupiter.SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 	void repeatedFreshMedicalQ10QueriesHitThePipelineCacheForBothInferenceModes(@TempDir Path directory)
 			throws Exception {
 		var config = new LmdbStoreConfig("spoc,ospc,posc")
@@ -193,15 +200,47 @@ class LmdbDetachedPlanningOwnershipTest {
 					store.getDirectAdjacencyReadinessDescription());
 
 			for (boolean includeInferred : new boolean[] { false, true }) {
-				for (int iteration = 1; iteration <= 2; iteration++) {
+				// Two fresh preparations in a row share one cached plan. An execution in between moves the learned
+				// state the lookup is stamped with (replanned on purpose, 437fd596ea), so the rows are read afterwards.
+				// A planning whose AUTO search is unranked and incomplete is not published (PLANNING_NOT_REPRODUCIBLE:
+				// another invocation may complete it), so how many preparations it takes to become resident depends on
+				// the search. The contract is that a preparation that follows a published one hits.
+				boolean previousPublished = false;
+				boolean hitSeen = false;
+				StringBuilder history = new StringBuilder();
+				for (int iteration = 1; iteration <= 4 && !hitSeen; iteration++) {
 					try (var connection = repository.getConnection()) {
 						TupleQuery query = connection.prepareTupleQuery(MEDICAL_Q10);
 						query.setIncludeInferred(includeInferred);
 						TupleExpr optimized = (TupleExpr) query.explain(Explanation.Level.Optimized).tupleExpr();
-						if (iteration == 2) {
-							assertEquals("true", optimized.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"),
-									"second fresh q10 preparation should hit for includeInferred=" + includeInferred);
+						String hit = optimized.getStringMetricPlanned("optimizer.pipelinePlanCacheHit");
+						String admission = optimized.getStringMetricPlanned("optimizer.planCacheAdmission");
+						history.append(" [preparation ")
+								.append(iteration)
+								.append(": hit=")
+								.append(hit)
+								.append(" admission=")
+								.append(admission)
+								.append(" replan=")
+								.append(optimized.getStringMetricPlanned("optimizer.planCacheReplanReason"))
+								.append(" moved=")
+								.append(optimized.getStringMetricPlanned("optimizer.planCacheRevisionMoved"))
+								.append(']');
+						if (previousPublished) {
+							assertEquals("true", hit,
+									"a preparation after a published one should hit for includeInferred="
+											+ includeInferred + history);
 						}
+						previousPublished = "NONE".equals(admission);
+						hitSeen = "true".equals(hit);
+					}
+				}
+				assertTrue(hitSeen, "q10 should become resident and hit within four preparations for includeInferred="
+						+ includeInferred + history);
+				for (int iteration = 1; iteration <= 2; iteration++) {
+					try (var connection = repository.getConnection()) {
+						TupleQuery query = connection.prepareTupleQuery(MEDICAL_Q10);
+						query.setIncludeInferred(includeInferred);
 						try (var rows = query.evaluate()) {
 							assertTrue(rows.hasNext());
 							assertEquals("1", rows.next().getValue("count").stringValue());

@@ -52,6 +52,45 @@ final class FrontierRebuildSchedulePolicy {
 		return pending && nowNanos - pendingSinceNanos >= maximumDeferralNanos;
 	}
 
+	/** The value of {@code writerTransactionOpenSinceNanos} when no writer transaction is open. */
+	static final long NO_WRITER = -1L;
+
+	/**
+	 * As {@link #shouldStartBaseRebuild(long, long, boolean, long, long, long)}, but a long-lived writer transaction
+	 * defers a due rebuild.
+	 *
+	 * <p>
+	 * The rebuild holds read transactions on the snapshot it scans for its whole duration. While they are open, LMDB
+	 * cannot reuse the pages that a concurrent write transaction frees, so a statistics rebuild running beside a large
+	 * write transaction makes the file grow, and it describes a snapshot that the transaction is about to replace
+	 * anyway. Whether a writer is open is therefore decided by the age of that one transaction, never by a sample of "a
+	 * transaction is open": under load a short commit stalls for seconds and is sampled as open again and again, which
+	 * starved the rebuild past its deadline.
+	 * </p>
+	 * <ul>
+	 * <li>No writer transaction open: the base policy decides.</li>
+	 * <li>A writer transaction open for no longer than the maximum deferral (a commit in progress): the base policy
+	 * decides, so the wait is bounded by the quiet period and the deadline of the pending rebuild.</li>
+	 * <li>A writer transaction open for longer than the maximum deferral (a bulk load): a due rebuild defers for as
+	 * long as that same transaction stays open, and starts at the first attempt after it ended or was replaced by a
+	 * younger one. The wait is bounded by the lifetime of that transaction, not by the deadline.</li>
+	 * </ul>
+	 *
+	 * @param writerTransactionOpenSinceNanos when the currently open writer transaction began
+	 *                                        ({@link System#nanoTime()} clock), or {@link #NO_WRITER}
+	 */
+	static boolean shouldStartBaseRebuild(long nowNanos, long lastRequestNanos, boolean pending,
+			long pendingSinceNanos, long quietPeriodNanos, long maximumDeferralNanos,
+			long writerTransactionOpenSinceNanos) {
+		if (!shouldStartBaseRebuild(nowNanos, lastRequestNanos, pending, pendingSinceNanos, quietPeriodNanos,
+				maximumDeferralNanos)) {
+			return false;
+		}
+		boolean longLivedWriter = writerTransactionOpenSinceNanos != NO_WRITER
+				&& nowNanos - writerTransactionOpenSinceNanos > maximumDeferralNanos;
+		return !longLivedWriter;
+	}
+
 	/**
 	 * Classifies a failed signed-delta publication.
 	 *

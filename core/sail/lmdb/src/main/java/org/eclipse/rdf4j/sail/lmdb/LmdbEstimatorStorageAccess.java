@@ -307,10 +307,47 @@ final class LmdbEstimatorStorageAccess {
 			return null;
 		}
 		// This legacy estimator explicitly counts BOTH planes. Its certified empty superset is also empty in either
-		// plane, but an ordinary positive BOTH point is not a single-plane point. No empty-plane store flag is proof.
-		return planes == FrontierLeafProbe.BOTH_PLANES || physical.certifiedBounds() && physical.upperRows() == 0.0d
-				? physical
-				: null;
+		// plane, but an ordinary positive BOTH point is not a single-plane point. The one exception is an explicit-only
+		// read of a store that has never held an inferred statement: the store itself answers its inferred cursor
+		// with an empty iteration in that state (see physicalInferredCursorIsShortCircuited), so the BOTH-plane count
+		// is the explicit count. The flag only ever turns true, and it is read after the count, so a concurrent
+		// inferred add makes this decline instead of mislabeling the count.
+		boolean explicitPlaneIsWholeStore = planes == FrontierLeafProbe.EXPLICIT && !mayHaveInferred();
+		return planes == FrontierLeafProbe.BOTH_PLANES || explicitPlaneIsWholeStore
+				|| physical.certifiedBounds() && physical.upperRows() == 0.0d
+						? physical
+						: null;
+	}
+
+	/**
+	 * The exact number of rows of one concrete statement prefix, read through the bounded page estimator and nothing
+	 * else: a Frontier summary is a sample and may know a heavy key only by its average. No row is scanned (the
+	 * estimator walks pages, and settles a sampled zero by a key walk of at most
+	 * {@link LmdbStatementPatternCardinalitySource#ZERO_ESCALATION_MAX_KEYS} keys). Returns {@code null} when the count
+	 * is not exact (the range is only sampled, or a component is a residual), or when the read selection does not
+	 * describe the one population and planes the count covers; the caller keeps its estimate and may say why.
+	 */
+	LmdbPlanningCardinality exactPrefixCountQualified(Resource subject, IRI predicate, Value object, Resource context,
+			LmdbFrontierReadSelection selection) {
+		if (cardinalities == null || selection == null || !selection.matchesStores(valueStore, tripleStore)
+				|| !selection.isCurrent() || selection.population() != LmdbFrontierReadPopulation.STORE_DEFAULTS
+				|| org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL.equals(context)
+				|| org.eclipse.rdf4j.model.vocabulary.SESAME.NIL.equals(context)) {
+			return null;
+		}
+		int planes = selection.planeMask();
+		if (!(planes == FrontierLeafProbe.BOTH_PLANES
+				|| planes == FrontierLeafProbe.EXPLICIT && !mayHaveInferred())) {
+			// The page estimator counts both planes together: for one plane of a store that holds inferred statements
+			// the count is only an upper bound.
+			return null;
+		}
+		if (!selection.isCurrentForSharedEvidence()) {
+			return null;
+		}
+		LmdbPlanningCardinality count = cardinalities.estimateForPlanningQualified(subject, predicate, object,
+				context, 0);
+		return count != null && count.exact() && selection.isCurrentForSharedEvidence() ? count : null;
 	}
 
 	double packedTransitionRows(StatementPattern pattern, String joinVariable, double patternRows,
@@ -345,6 +382,43 @@ final class LmdbEstimatorStorageAccess {
 		}
 		double rowsPerPrefix = patternRows / distinct;
 		return rowsPerPrefix > Double.MAX_VALUE / prefixRows ? Double.MAX_VALUE : prefixRows * rowsPerPrefix;
+	}
+
+	/**
+	 * Largest number of distinct values the scalar join estimate reads from the store (same bound as the exact
+	 * finite-domain probe).
+	 */
+	static final int MAX_EXACT_DISTINCT_JOIN_VALUES = 64;
+
+	/**
+	 * Rows of {@code pattern} appended to a prefix of {@code prefixRows} rows on {@code joinVariable} when the store
+	 * itself has no Frontier statistics: {@code prefixRows x patternRows / d}, with {@code d} the exact distinct count
+	 * of that variable in the pattern, and never more than {@code prefixRows x patternRows}. {@code d} comes from the
+	 * bounded distinct cursor-skip walk: it is exact only when the walk finishes within
+	 * {@link #MAX_EXACT_DISTINCT_JOIN_VALUES} values and the store holds no inferred statement (the walk counts both
+	 * planes). Returns NaN whenever the count is not exact: the caller keeps its fallback.
+	 */
+	double scalarExactDistinctTransitionRows(StatementPattern pattern, String joinVariable, double patternRows,
+			double prefixRows) {
+		if (cardinalities == null || pattern == null || joinVariable == null || mayHaveInferred()
+				|| pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || pattern.getContextVar() != null
+				|| !Double.isFinite(patternRows) || patternRows < 0.0d || !Double.isFinite(prefixRows)
+				|| prefixRows < 0.0d) {
+			return Double.NaN;
+		}
+		if (patternRows == 0.0d || prefixRows == 0.0d) {
+			return 0.0d;
+		}
+		OptionalDouble distinct = cardinalities.estimateDistinct(pattern, joinVariable, MAX_EXACT_DISTINCT_JOIN_VALUES);
+		if (distinct == null || distinct.isEmpty() || !Double.isFinite(distinct.getAsDouble())
+				|| distinct.getAsDouble() <= 0.0d) {
+			return Double.NaN;
+		}
+		double product = prefixRows * patternRows;
+		if (!Double.isFinite(product)) {
+			return Double.NaN;
+		}
+		return Math.min(product, product / distinct.getAsDouble());
 	}
 
 	boolean describePackedDistinctCursorSkip(StatementPattern pattern, double normalRows, PackedCostEstimate output) {

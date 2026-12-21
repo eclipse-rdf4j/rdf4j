@@ -61,12 +61,15 @@ final class LmdbScalarSemiAntiCosting {
 				: probeWork;
 		// Without projected distinct evidence, one key per outer row is the conservative reuse bound. A genuinely
 		// uncorrelated repeatable RHS observes the same empty binding frame on every invocation.
-		double distinctKeys = names.length == 0 ? Math.min(1.0d, outerRows) : outerRows;
-		LmdbSemiAntiPhysicalCost physical = LmdbSemiAntiPhysicalCost.estimate(outerRows, distinctKeys, hitProbability,
+		// A consumer that stops early reads only part of the left side: probes are paid per row read, a build in full.
+		double rowDemand = query.rowDemand(relationId);
+		double readRows = LmdbSemiAntiPhysicalCost.outerRowsRead(outerRows, resultRows, rowDemand);
+		double distinctKeys = names.length == 0 ? Math.min(1.0d, readRows) : readRows;
+		LmdbSemiAntiPhysicalCost physical = LmdbSemiAntiPhysicalCost.estimate(readRows, distinctKeys, hitProbability,
 				firstMatchWork, probeWork, independent.getWorkRows(), independent.getOutputRows());
 		boolean contextual = output.hasContextualOutputRows();
 		boolean component = output.hasComponentOutputRows();
-		physical.apply(output, query.semiAntiAlgorithm(relationId), resultRows);
+		physical.apply(output, query.semiAntiAlgorithm(relationId), Math.min(resultRows, rowDemand));
 		if (component) {
 			output.setComponentOutputRowsPreservingPhysicalCost(resultRows);
 		} else if (contextual) {
@@ -77,6 +80,10 @@ final class LmdbScalarSemiAntiCosting {
 		output.setDependentSubqueriesCosted(true);
 		output.putPlannedStringMetric("optimizer.semiAntiCosting", "scalar-native");
 		output.putPlannedDoubleMetric("plannedCorrelationOuterRows", outerRows);
+		if (readRows < outerRows) {
+			output.putPlannedDoubleMetric("plannedRowDemand", rowDemand);
+			output.putPlannedDoubleMetric("plannedCorrelationOuterRowsRead", readRows);
+		}
 		output.putPlannedDoubleMetric("plannedCorrelationDistinctKeys", distinctKeys);
 		output.putPlannedDoubleMetric("plannedSemiAntiProbeWorkRows", probeWork);
 		output.putPlannedDoubleMetric("plannedSemiAntiProbeOutputRows", correlated.getOutputRows());

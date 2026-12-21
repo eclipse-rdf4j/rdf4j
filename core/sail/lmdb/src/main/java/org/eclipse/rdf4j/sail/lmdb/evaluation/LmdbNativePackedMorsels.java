@@ -246,6 +246,15 @@ final class LmdbNativePackedMorsels {
 		if (plan instanceof UnionPlan union)
 			return partitionWork(union.left, row, reads, populations)
 					.plus(partitionWork(union.right, row, reads, populations));
+		if (plan instanceof MultiValuePatternPlan values) {
+			PatternPlan[] alternatives = values.enumeratedAlternatives(row);
+			if (alternatives != null) {
+				PartitionWork sum = partitionWork(alternatives[0], row, reads, populations);
+				for (int i = 1; i < alternatives.length; i++)
+					sum = sum.plus(partitionWork(alternatives[i], row, reads, populations));
+				return sum;
+			}
+		}
 		if (plan instanceof FilterPlan filter)
 			return partitionWork(filter.arg, row, reads | filter.groupedReadMask(), populations);
 		if (plan instanceof EntryBindingCompatibilityPlan entry)
@@ -557,6 +566,10 @@ final class LmdbNativePackedMorsels {
 		if (plan instanceof UnionPlan union) {
 			split(union.left, row, reads, continuation, jobs);
 			split(union.right, row, reads, continuation, jobs);
+		} else if (plan instanceof MultiValuePatternPlan values && values.enumeratedAlternatives(row) != null) {
+			// An exact-values anchor enumerates one pattern per value, which is a UNION of those patterns.
+			for (PatternPlan alternative : values.enumeratedAlternatives(row))
+				split(alternative, row, reads, continuation, jobs);
 		} else if (plan instanceof FilterPlan filter) {
 			split(filter.arg, row, reads | filter.groupedReadMask(), child -> continuation.apply(
 					new FilterPlan(child, filter.filter, filter.filterMask, filter.termKindFilter)), jobs);

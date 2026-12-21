@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestSystemProperties;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -129,11 +130,10 @@ public class LmdbNativeAggregateExpressionTest {
 		String query = "SELECT ?s (COUNT(?v) AS ?c) WHERE { ?s <" + EX
 				+ "val> ?v } GROUP BY ?s HAVING (COUNT(?v) >= 1)";
 		List<BindingSet> expected;
-		System.setProperty(NATIVE_FLAG, "false");
-		try (SailRepositoryConnection conn = repository.getConnection()) {
+		// The switch returns to what it was: the store's own configuration turns the native engine on.
+		try (LmdbTestSystemProperties ignored = LmdbTestSystemProperties.set(NATIVE_FLAG, "false");
+				SailRepositoryConnection conn = repository.getConnection()) {
 			expected = QueryResults.asList(conn.prepareTupleQuery(query).evaluate());
-		} finally {
-			System.setProperty(NATIVE_FLAG, "true");
 		}
 
 		long hostedBefore = LmdbNativeAggregateCompiler.HOSTED_GENERIC.get();

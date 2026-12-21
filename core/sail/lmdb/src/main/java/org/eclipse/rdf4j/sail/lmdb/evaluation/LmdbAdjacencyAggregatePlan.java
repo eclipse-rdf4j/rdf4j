@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.OptionalLong;
@@ -706,7 +707,8 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	}
 
 	CloseableIteration<BindingSet> directionalTopK(NativeGroupIteration owner, RowState row, int[] columns,
-			boolean[] ascending, ValueComparator comparator, int offset, int retained) {
+			boolean[] ascending, ValueComparator comparator, NativeTopKSelection.ContentTies ties, int offset,
+			int retained) {
 		row.cancellation.check();
 		if (!handles(row) || !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 			return null;
@@ -726,7 +728,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				if (!memory.tryReserve(winnerBytes + rowBytes) || !workspace.tryReserve(selectionBytes - winnerBytes)) {
 					return null;
 				}
-				winners = rankDirectionalGroups(owner, row, columns, ascending, comparator, offset, retained);
+				winners = rankDirectionalGroups(owner, row, columns, ascending, comparator, ties, offset, retained);
 				if (winners == null) {
 					return null;
 				}
@@ -753,15 +755,20 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	}
 
 	private List<DirectionalGroup> rankDirectionalGroups(NativeGroupIteration owner, RowState row, int[] columns,
-			boolean[] ascending, ValueComparator comparator, int offset, int retained) throws IOException {
+			boolean[] ascending, ValueComparator comparator, NativeTopKSelection.ContentTies ties, int offset,
+			int retained) throws IOException {
 		boolean outgoing = groupField == TripleIndex.SUBJ_IDX;
 		int neighbor = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
 		int position = row.positionMask(groupSlot);
+		DirectionalTies tied = ties == null ? null : new DirectionalTies(owner, ties);
 		var best = new NativeTopKSelection<DirectionalGroup>(retained, ascending, comparator,
-				id -> owner.source.lazyValue(id, position), row.cancellation::check);
+				id -> owner.source.lazyValue(id, position), row.cancellation::check, tied);
 		// A visible overlay can combine base and delta inside one root. Read exact (root, neighbor) runs when needed.
 		boolean scanned = scanDirectional(owner, predicate, outgoing, false, (root, rows, distinct) -> {
 			var candidate = best.candidate();
+			if (tied != null) {
+				tied.pending(candidate, root, rows, distinct);
+			}
 			for (int index = 0; index < columns.length; index++) {
 				int column = columns[index];
 				if (column < 0) {
@@ -779,6 +786,45 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 			}
 		});
 		return scanned ? best.results(offset, group -> group) : null;
+	}
+
+	/** Orders groups that tie on every key by the contents of the row ORDER BY would have compared. */
+	private final class DirectionalTies implements Comparator<NativeTopKSelection.Entry<DirectionalGroup>> {
+		private final NativeGroupIteration owner;
+		private final NativeTopKSelection.ContentTies ties;
+		/** The entry under admission, whose group is not yet its payload. */
+		private NativeTopKSelection.Entry<DirectionalGroup> pending;
+		private long root;
+		private long rows;
+		private long distinct;
+
+		private DirectionalTies(NativeGroupIteration owner, NativeTopKSelection.ContentTies ties) {
+			this.owner = owner;
+			this.ties = ties;
+		}
+
+		private void pending(NativeTopKSelection.Entry<DirectionalGroup> entry, long root, long rows, long distinct) {
+			this.pending = entry;
+			this.root = root;
+			this.rows = rows;
+			this.distinct = distinct;
+		}
+
+		@Override
+		public int compare(NativeTopKSelection.Entry<DirectionalGroup> left,
+				NativeTopKSelection.Entry<DirectionalGroup> right) {
+			return ties.contents().compare(content(left), content(right));
+		}
+
+		private BindingSet content(NativeTopKSelection.Entry<DirectionalGroup> entry) {
+			if (entry.tieContent == null) {
+				entry.tieContent = entry == pending && entry.payload == null
+						? ties.content(binding(owner, root, groupCounts(rows, distinct)))
+						: ties.content(binding(owner, entry.payload.root,
+								groupCounts(entry.payload.rows, entry.payload.distinct)));
+			}
+			return entry.tieContent;
+		}
 	}
 
 	private final class DirectionalTopKResult implements CloseableIteration<BindingSet> {

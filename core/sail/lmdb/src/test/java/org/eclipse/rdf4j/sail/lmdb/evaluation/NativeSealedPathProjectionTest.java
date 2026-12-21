@@ -168,7 +168,6 @@ class NativeSealedPathProjectionTest {
 	static Stream<Arguments> refused() {
 		return Stream.of(
 				Arguments.of("<c> :p? ?o", "SELECT ?o WHERE { :n0 :p? ?o }"),
-				Arguments.of("GRAPH <g>", "SELECT ?o WHERE { GRAPH :g { :n2 :p+ ?o } }"),
 				Arguments.of("literal constant endpoint", "SELECT ?s WHERE { ?s :p+ \"leaf\" }"),
 				Arguments.of("FROM", "SELECT ?o FROM :g WHERE { :n2 :p+ ?o }"),
 				Arguments.of("FROM NAMED", "SELECT ?o FROM NAMED :g WHERE { :n2 :p+ ?o }"));
@@ -238,7 +237,11 @@ class NativeSealedPathProjectionTest {
 				Arguments.of("reachable <c> :p+ <d>", "SELECT * WHERE { :n0 :p+ :n4 }", 1),
 				Arguments.of("unreachable <c> :p+ <d>", "SELECT * WHERE { :n4 :p+ :n0 }", 0),
 				Arguments.of("reachable <c> :p* <d>", "SELECT * WHERE { :n0 :p* :n4 }", 1),
-				Arguments.of("unreachable <c> :p* <d>", "SELECT * WHERE { :n4 :p* :n0 }", 0));
+				Arguments.of("unreachable <c> :p* <d>", "SELECT * WHERE { :n4 :p* :n0 }", 0),
+				// A GRAPH with a constant IRI name around a path: the two statements of :g, no graph name bound.
+				Arguments.of("GRAPH <g> around a path", "SELECT ?o WHERE { GRAPH :g { :n2 :p+ ?o } }", 2),
+				Arguments.of("GRAPH <g> around a path, the graph holds no start",
+						"SELECT ?o WHERE { GRAPH :g { :n0 :p+ ?o } }", 0));
 	}
 
 	/** Row provenance (tracked, requests, locals, parameters, graphs) of every sealed shape equals the ordinary one. */

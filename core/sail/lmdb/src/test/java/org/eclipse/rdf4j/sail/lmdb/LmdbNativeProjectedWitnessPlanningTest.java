@@ -39,6 +39,7 @@ class LmdbNativeProjectedWitnessPlanningTest {
 	private static final String QUERY = "SELECT DISTINCT ?s { ?x <urn:q> ?y . ?s <urn:p> ?x }";
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
 	void nativeWitnessRepricesAfterJoinKeyDistributionChanges(@TempDir Path directory) throws Exception {
 		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc")
@@ -54,6 +55,19 @@ class LmdbNativeProjectedWitnessPlanningTest {
 						.isEqualTo(FrontierStatisticsAvailability.READY);
 				LmdbTestUtil.awaitBackgroundMaintenance(store, 120, TimeUnit.SECONDS);
 				String expectedArm = shared ? "irKernelDistinctInterpreted" : "irKernelInterpreted";
+				var runtime = ((LmdbEvaluationStatistics) store.getSailStore().getEvaluationStatistics())
+						.estimatorRuntime();
+				// The data and the Frontier generation moved: the cache may serve the previous plan while a detached
+				// refresh reprices it (a ranked plan with refresh work). Reprice first, then assert the arm.
+				var trigger = (TupleExpr) connection.prepareTupleQuery(QUERY)
+						.explain(Explanation.Level.Optimized)
+						.tupleExpr();
+				var triggerChoice = PackedPhysicalStrategy.selected(observer(trigger));
+				String triggerNote = "shared=" + shared + " trigger: hit="
+						+ trigger.getStringMetricPlanned("optimizer.pipelinePlanCacheHit") + " outcome="
+						+ trigger.getStringMetricPlanned("optimizer.planCacheLookupOutcome") + " strategy="
+						+ (triggerChoice == null ? null : triggerChoice.strategy() + "/" + triggerChoice.variant());
+				LmdbPlanCacheRevalidationLogDropTest.awaitRefreshesIdle(runtime.frontierSettings().pipelinePlanCache());
 				var fresh = (TupleExpr) connection.prepareTupleQuery(QUERY)
 						.explain(Explanation.Level.Optimized)
 						.tupleExpr();
@@ -61,8 +75,6 @@ class LmdbNativeProjectedWitnessPlanningTest {
 						.explain(Explanation.Level.Optimized)
 						.tupleExpr();
 				assertThat(warm.getStringMetricPlanned("optimizer.pipelinePlanCacheHit")).isEqualTo("true");
-				var runtime = ((LmdbEvaluationStatistics) store.getSailStore().getEvaluationStatistics())
-						.estimatorRuntime();
 				var matched = runtime.frontierSettings()
 						.pipelinePlanCache()
 						.decisionCacheForTest()
@@ -70,14 +82,20 @@ class LmdbNativeProjectedWitnessPlanningTest {
 						.values()
 						.stream()
 						.flatMap(family -> family.dispatcher().variants().stream())
-						.filter(variant -> variant.searchCertificate().replayOnly()
-								&& variant.champion().detachedRefreshWork() == null)
+						.filter(variant -> variant.qualityState() == LmdbPlanDecisionCache.QualityState.CONFIDENT)
 						.count();
-				assertThat(matched).as("unpriced physical alternatives allow exact-revision replay").isGreaterThan(0L);
+				// Replay-only (unpriced physical alternatives, no refresh work) was the shape of the variant when this
+				// test was written; the alternatives are priced now and the variant is a ranked one. What the cache
+				// owes
+				// is that the warm preparation is served by a confident resident variant under identical evidence.
+				assertThat(matched).as("a resident confident variant backs the served plan").isGreaterThan(0L);
 				for (var tree : List.of(fresh, warm)) {
 					var choice = PackedPhysicalStrategy.selected(observer(tree));
 					assertThat(choice).as("root DISTINCT native consumer").isNotNull();
-					assertThat(choice.strategy()).isEqualTo("projectedDistinctJoin");
+					assertThat(choice.strategy()).as(triggerNote + " tree hit="
+							+ tree.getStringMetricPlanned("optimizer.pipelinePlanCacheHit") + " outcome="
+							+ tree.getStringMetricPlanned("optimizer.planCacheLookupOutcome"))
+							.isEqualTo("projectedDistinctJoin");
 					assertThat(choice.variant()).isEqualTo(expectedArm);
 				}
 				var query = connection.prepareTupleQuery(QUERY);

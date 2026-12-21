@@ -547,8 +547,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 					// the original operands and their existing scope metadata: no BIND is extracted here, so applying
 					// the
 					// OPTIONAL fallback's new-scope mark would itself change the retained evaluation contract.
-					visitAt(node.getLeftArg());
-					visitAt(node.getRightArg());
+					visitOperandsOfRetainedJoin(node);
 					return;
 				}
 				if (hasUnsafeOptionalReorder(node, joinArgs)) {
@@ -560,8 +559,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 						}
 					}
 					bindingAnalysis.invalidate();
-					visitAt(node.getLeftArg());
-					visitAt(node.getRightArg());
+					visitOperandsOfRetainedJoin(node);
 					return;
 				}
 
@@ -1734,6 +1732,23 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 		private double normalizeCost(double cost) {
 			return Double.isNaN(cost) ? Double.POSITIVE_INFINITY : cost;
+		}
+
+		/**
+		 * A join that keeps its order selects no operand, so the highest selection cost of an enclosing join says
+		 * nothing about its operands. Each operand prices its own joins from the neutral start, as an operand optimized
+		 * in its own scope does.
+		 */
+		private void visitOperandsOfRetainedJoin(Join node) {
+			double enclosingHighestCost = currentHighestCost;
+			try {
+				currentHighestCost = 1;
+				visitAt(node.getLeftArg());
+				currentHighestCost = 1;
+				visitAt(node.getRightArg());
+			} finally {
+				currentHighestCost = enclosingHighestCost;
+			}
 		}
 
 		private List<TupleExpr> optimizeInNewScope(List<TupleExpr> subSelects) {

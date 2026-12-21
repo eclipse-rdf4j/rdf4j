@@ -78,6 +78,7 @@ public class LmdbValueGcRecoveryTest {
 		AtomicReference<Thread> firstWriterIdentity = new AtomicReference<>();
 		AtomicReference<Throwable> firstFailure = new AtomicReference<>();
 		AtomicReference<Throwable> secondFailure = new AtomicReference<>();
+		Thread testThread = Thread.currentThread();
 		LmdbStore store = new LmdbStore(dataDir, options) {
 			@Override
 			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
@@ -87,6 +88,17 @@ public class LmdbValueGcRecoveryTest {
 								valueProperties, valueOptions) {
 							private final ThreadLocal<Boolean> attemptedInlineGc = ThreadLocal.withInitial(() -> false);
 							private final ThreadLocal<Boolean> finalMaintenance = ThreadLocal.withInitial(() -> false);
+
+							@Override
+							void beforeDurableRetirementBatchForTest() {
+								// A reader's release now drains the durable retirement queue in the background, which
+								// would free the backlog this test needs both writers to find. Only the foreground
+								// writers (and the test thread) may recover retirements until both commits finish.
+								Thread current = Thread.currentThread();
+								if (current != testThread && !current.getName().startsWith("adjacency-")) {
+									awaitGate(commitsFinished);
+								}
+							}
 
 							@Override
 							boolean hasRetiredIds() {

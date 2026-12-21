@@ -53,6 +53,8 @@ final class PackedQuery {
 	// Learning-identity side data indexed by object ID: the plan identity's canonical ordinal of a name, else -1.
 	// Null when no object has one. Execution, costing and the cache identity never read it.
 	private final int[] canonicalNameOrdinals;
+	// Derived lazily from the relation structure; indexed by group. Never part of the query's identity.
+	private volatile double[] rowDemands;
 
 	PackedQuery(int rootRelId, PackedExpressionInterner relations, PackedExpressionInterner scalars,
 			PackedExpressionInterner payloads, PackedBindingSetArena bindingSets, PackedNodeMetadataArena metadata,
@@ -818,6 +820,81 @@ final class PackedQuery {
 		}
 		double remaining = Math.max(0.0d, inputRows - Math.max(0L, sliceOffset(payload)));
 		return limit < 0L ? remaining : Math.min(remaining, limit);
+	}
+
+	/**
+	 * The largest number of this relation's output rows that any consumer reads before it stops, or positive infinity
+	 * when nothing bounds it. A bound starts at an OFFSET/LIMIT window and reaches only the inputs of operators that
+	 * pass rows through one for one; every other operator may read any number of rows for the rows it returns. The
+	 * bound belongs to the relation's group, so a logically equivalent alternative added later has the same one.
+	 */
+	double rowDemand(int relationId) {
+		double[] demands = rowDemands;
+		if (demands == null) {
+			demands = computeRowDemands();
+			rowDemands = demands;
+		}
+		int group = relGroup(relationId);
+		return group > 0 && group < demands.length && demands[group] >= 0.0d
+				? demands[group]
+				: Double.POSITIVE_INFINITY;
+	}
+
+	private double[] computeRowDemands() {
+		int count = relationCount();
+		int groups = 0;
+		for (int relId = 1; relId <= count; relId++) {
+			groups = Math.max(groups, relGroup(relId));
+		}
+		int[] firstMember = new int[groups + 1];
+		int[] nextMember = new int[count + 1];
+		for (int relId = count; relId >= 1; relId--) {
+			int group = relGroup(relId);
+			if (group > 0) {
+				nextMember[relId] = firstMember[group];
+				firstMember[group] = relId;
+			}
+		}
+		double[] demands = new double[groups + 1];
+		Arrays.fill(demands, -1.0d);
+		raiseRowDemand(relGroup(rootRelId), Double.POSITIVE_INFINITY, demands, firstMember, nextMember);
+		return demands;
+	}
+
+	/** A group read by several consumers keeps the largest demand; an unvisited group is unbounded. */
+	private void raiseRowDemand(int group, double demand, double[] demands, int[] firstMember, int[] nextMember) {
+		if (group <= 0 || group >= demands.length || demand <= demands[group]) {
+			return;
+		}
+		demands[group] = demand;
+		for (int relId = firstMember[group]; relId != 0; relId = nextMember[relId]) {
+			int children = relChildCount(relId);
+			for (int ordinal = 0; ordinal < children; ordinal++) {
+				raiseRowDemand(relChild(relId, ordinal), inputRowDemand(relId, ordinal, demand), demands,
+						firstMember, nextMember);
+			}
+		}
+	}
+
+	private double inputRowDemand(int relId, int childOrdinal, double demand) {
+		if (childOrdinal != 0) {
+			return Double.POSITIVE_INFINITY;
+		}
+		switch (relOperator(relId)) {
+		case PackedRelOp.QUERY_ROOT:
+		case PackedRelOp.PROJECTION:
+		case PackedRelOp.EXTENSION:
+			return demand;
+		case PackedRelOp.SLICE:
+			int payload = relPayload(relId);
+			long limit = sliceLimit(payload);
+			if (limit == 0L) {
+				return 0.0d;
+			}
+			return (limit < 0L ? demand : Math.min(demand, limit)) + Math.max(0L, sliceOffset(payload));
+		default:
+			return Double.POSITIVE_INFINITY;
+		}
 	}
 
 	/** Whether this relation produces one aggregate row for one isolated invocation. */

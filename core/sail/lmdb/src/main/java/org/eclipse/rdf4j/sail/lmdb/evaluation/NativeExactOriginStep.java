@@ -93,6 +93,11 @@ final class NativeExactOriginStep implements NativeResultStep, LmdbNativePhysica
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet input) {
+		return evaluate(input, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public CloseableIteration<BindingSet> evaluate(BindingSet input, NativeRowDemand demand) {
 		// VALUES' real setters and empty-input snapshot have row-dependent GRAPH effects. Its native primitive
 		// table has no such event carrier, so use the already prepared semantic leaf before opening either branch.
 		if (!NativeBGPOrigin.supportsInput(input) || bgp != null && !bgp.supportsFrame(input)
@@ -101,7 +106,8 @@ final class NativeExactOriginStep implements NativeResultStep, LmdbNativePhysica
 			return ordinary.evaluate(input);
 		}
 		NativeRowProvenance frame = bgp == null ? null : bgp.frame(input);
-		return NativeResultSteps.mapBindings(nativeStep.evaluate(input), raw -> {
+		// The origin frame maps each native row to exactly one result row: the consumer's demand is the leaf's.
+		return NativeResultSteps.mapBindings(NativeResultSteps.evaluate(nativeStep, input, demand), raw -> {
 			QueryBindingSet result = kind == Kind.VALUES && input.isEmpty() ? new QueryBindingSet()
 					: new QueryBindingSet(input);
 			for (Binding binding : raw) {
@@ -118,13 +124,23 @@ final class NativeExactOriginStep implements NativeResultStep, LmdbNativePhysica
 
 	@Override
 	public NativeResultCursor evaluateNative(BindingSet bindings) {
+		return evaluateNative(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
 		// These admitted leaf protocols produce full RDF terms. No lexical-summary cell is converted or discarded.
-		return NativeResultSteps.open(ignored -> evaluate(bindings), bindings);
+		return NativeResultSteps.open(ignored -> evaluate(bindings, demand), bindings);
 	}
 
 	@Override
 	public void explainStrategies() {
 		LmdbNativeStrategyPreview.inspect(nativeStep);
+	}
+
+	@Override
+	public void explainStrategies(NativeRowDemand demand) {
+		LmdbNativeStrategyPreview.inspect(nativeStep, demand);
 	}
 
 	@Override

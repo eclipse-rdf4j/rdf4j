@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.rio.helpers.NTriplesUtil;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
 /**
  * Scratch-only full-dataset q12 probe using the real ThemeQueryBenchmark lifecycle. The plan-capture mode is separate
@@ -54,6 +55,7 @@ class ThemeQueryFullLifecycleProbeTest {
 			ThemeQueryFullLifecycleProbeTest::newSha256Digest);
 
 	@Test
+	@EnabledIfSystemProperty(named = "rdf4j.q12.mode", matches = ".+")
 	void runFullThemeQueryLifecycle() throws Exception {
 		String mode = required("rdf4j.q12.mode");
 		assertTrue(Arrays.asList("prepare", "execute", "plan").contains(mode), "known probe mode");

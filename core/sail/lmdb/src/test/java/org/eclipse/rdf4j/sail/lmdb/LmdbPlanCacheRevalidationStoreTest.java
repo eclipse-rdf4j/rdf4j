@@ -57,6 +57,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Phase B of plan-cache validity through the public query API on a real store with its default cache configuration: a
@@ -66,6 +67,10 @@ import org.junit.jupiter.params.provider.ValueSource;
  * published; and an audit that re-plans every revalidated serve finds no structural difference.
  */
 @Timeout(900)
+// A planning that the 2 ms wall clock cut short leaves a checkpoint or a packed entry that a later refresh resumes or
+// is served by, and then no cost session runs and its log stays incomplete. The work clock makes the search outcome
+// repeatable, so the refreshes below search in full as these tests assume.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000000")
 class LmdbPlanCacheRevalidationStoreTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
@@ -191,8 +196,24 @@ class LmdbPlanCacheRevalidationStoreTest {
 			TupleExpr next = fixture.explain(EXISTS);
 			assertNotEquals(LmdbPlanCacheRevalidation.REVALIDATED,
 					next.getStringMetricPlanned("optimizer.planCacheRefreshReason"));
+			if ("USE_AND_REFRESH".equals(next.getStringMetricPlanned("optimizer.planCacheLookupOutcome"))) {
+				// After a changed read the ordinary lookup may still serve the cached plan once, within the cache's
+				// regret bound, while a detached refresh replaces it (LmdbPlanDecisionCache.lookupVersion); whether it
+				// does depends on the measured regret of the earlier executions. The replacement must follow.
+				TupleExpr[] refreshed = new TupleExpr[1];
+				LmdbPlannerAwait.awaitPlannerAssertion("a detached refresh publishes a new plan version", () -> {
+					refreshed[0] = fixture.explain(EXISTS);
+					assertNotEquals(cached.getDoubleMetricPlanned("optimizer.planCachePlanVersion"),
+							refreshed[0].getDoubleMetricPlanned("optimizer.planCachePlanVersion"));
+				});
+				next = refreshed[0];
+			}
 			assertNotEquals(cached.getDoubleMetricPlanned("optimizer.planCachePlanVersion"),
-					next.getDoubleMetricPlanned("optimizer.planCachePlanVersion"));
+					next.getDoubleMetricPlanned("optimizer.planCachePlanVersion"),
+					"outcome=" + next.getStringMetricPlanned("optimizer.planCacheLookupOutcome") + " reason="
+							+ next.getStringMetricPlanned("optimizer.planCacheRefreshReason") + " quality="
+							+ next.getStringMetricPlanned("optimizer.planCacheQualityState") + " envelope="
+							+ next.getStringMetricPlanned("optimizer.planCacheStabilityEnvelopeResult"));
 			assertTrue(fixture.revalidation().changedByKind().containsKey("exact-fact"));
 			fixture.cache(EXISTS);
 			assertEquals(connected, fixture.rows(EXISTS));
@@ -559,8 +580,13 @@ class LmdbPlanCacheRevalidationStoreTest {
 			// The commit resets the legacy operator estimates used by request-bound preparation. Its old input
 			// cannot be repriced. Prepare the same query under the new data and still-unpublished Frontier, then
 			// exercise the publication race on this genuinely current worker.
-			IllegalStateException staleInput = assertThrows(IllegalStateException.class, work::execute);
-			assertTrue(staleInput.getMessage().contains("prepare the detached input"), staleInput.getMessage());
+			try {
+				// Reads that found nothing no longer move with a commit (LEGACY_ABSENT), so the old input may still be
+				// current and then simply refreshes; when it cannot be repriced it refuses as below.
+				work.execute();
+			} catch (IllegalStateException staleInput) {
+				assertTrue(staleInput.getMessage().contains("prepare the detached input"), staleInput.getMessage());
+			}
 			fixture.cache(cachedQuery);
 			work = fixture.refreshWork();
 			assertNotNull(work, "the foreground replacement has current detached preparation");
@@ -706,6 +732,164 @@ class LmdbPlanCacheRevalidationStoreTest {
 		feedback.publishRuntimeFeedbackTargets(new RuntimeFeedbackTarget[] { target }, 1, true);
 	}
 
+	// ---------------------------------------------------------------- a detached refresh plans in full
+
+	/**
+	 * A detached refresh exists to improve on the entry the foreground planned, so a plan the packed plan cache hands
+	 * back for the same context is a refresh that did nothing: it re-serves that entry as a "refresh" whose log is
+	 * incomplete ("packed-plan-cache-hit"), which B3 can neither judge nor publish under newer evidence. The first
+	 * execution plans (and may resume the foreground's retained checkpoint, which is real work); it leaves its result
+	 * in the packed cache at the refresh's own context, and the second execution at that context must not be answered
+	 * by it.
+	 */
+	@Test
+	void aDetachedRefreshIsNeverAnsweredByAPlanFromThePackedCache(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, false, true)) {
+			LmdbPlanDecisionCache.DetachedRefreshWork work = null;
+			for (String query : List.of(JOIN, OPTIONAL, HAVING)) {
+				fixture.cache(query);
+				work = fixture.refreshWork();
+				if (work != null) {
+					break;
+				}
+			}
+			assertNotNull(work, "COVERAGE_PREREQUISITE: a published family carries detached refresh work");
+			work.execute();
+			List<LmdbPlanningReadLog.Log> refreshLogs = new ArrayList<>();
+			Thread owner = Thread.currentThread();
+			Consumer<LmdbPlanningReadLog.Log> previousObserver = LmdbPlanningReadLog
+					.setCompletedPlanningObserver(log -> {
+						if (Thread.currentThread() == owner) {
+							refreshLogs.add(log);
+						}
+					});
+			try {
+				work.execute();
+			} finally {
+				LmdbPlanningReadLog.setCompletedPlanningObserver(previousObserver);
+			}
+			List<String> states = refreshLogs.stream()
+					.map(log -> log.complete() ? "complete" : "incomplete:" + log.incompleteReason())
+					.toList();
+			assertEquals(1, states.size(), "COVERAGE_PREREQUISITE: the second refresh planned once: " + states);
+			assertNotEquals("incomplete:packed-plan-cache-hit", states.get(0),
+					"the refresh was answered by a plan from the packed cache");
+		}
+	}
+
+	// ---------------------------------------------------------------- logs charged with their family
+
+	/**
+	 * A cache whose plans fill its budget keeps the read log of every family it keeps, so a family that stays warm and
+	 * whose learned reads are unchanged is served by revalidation after unrelated learning. Before the rule the plans
+	 * filled the budget, the slack was empty, and the log of every family but the newest was dropped: the lookup found
+	 * a resident family without a log and replanned.
+	 */
+	@Test
+	void aCacheFilledByPlansKeepsTheLogOfTheFamilyItKeepsAndRevalidatesIt(@TempDir Path directory)
+			throws Exception {
+		TupleExpr served = filledCacheThenRevalidate(directory, true);
+
+		assertAll(
+				() -> assertEquals("USE", served.getStringMetricPlanned("optimizer.planCacheLookupOutcome"),
+						"reason=" + served.getStringMetricPlanned("optimizer.planCacheRefreshReason")),
+				() -> assertEquals(LmdbPlanCacheRevalidation.REVALIDATED,
+						served.getStringMetricPlanned("optimizer.planCacheRefreshReason")));
+	}
+
+	/** The kill switch restores the earlier rule exactly: the log of the older family is dropped, no replay. */
+	@Test
+	void theKillSwitchRestoresTheEarlierRuleInWhichTheOlderLogIsDropped(@TempDir Path directory) throws Exception {
+		AssertionError missingLog = assertThrows(AssertionError.class,
+				() -> filledCacheThenRevalidate(directory, false));
+
+		assertTrue(missingLog.getMessage().contains("missing read log"), missingLog.getMessage());
+	}
+
+	private TupleExpr filledCacheThenRevalidate(Path directory, boolean logsWithFamily) throws Exception {
+		// The read-log switches this test depends on, whatever an earlier test of the JVM left behind (the pinned
+		// slack-rule tests of this package run with the kill switch off).
+		setProperty(LmdbPlanDecisionCache.LOGS_WITH_FAMILY_PROPERTY, Boolean.toString(logsWithFamily));
+		setProperty(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "true");
+		setProperty(LmdbPlanCacheRevalidation.MAX_BYTES_PROPERTY, Long.toString(64L << 20));
+		setProperty(LmdbPlanningReadLog.FULL_KEYS_PROPERTY, "false");
+		long[] cores = new long[3];
+		long[] logs = new long[3];
+		try (Fixture probe = new Fixture(directory.resolve("probe"), false)) {
+			int index = 0;
+			long previousCore = 0L;
+			long previousLog = 0L;
+			for (String query : List.of(LEAF, JOIN, FILTER)) {
+				probe.cache(query);
+				LmdbPlanDecisionCache.Statistics statistics = decisions(probe).statistics();
+				long log = statistics.revalidation().readLogBytes();
+				long core = statistics.retainedBytes() - log;
+				cores[index] = core - previousCore;
+				logs[index] = log - previousLog;
+				previousCore = core;
+				previousLog = log;
+				index++;
+			}
+		}
+		long plans = cores[0] + cores[1] + cores[2];
+		long logsOfAll = logs[0] + logs[1] + logs[2];
+		long smallestLog = Math.min(logs[0], Math.min(logs[1], logs[2]));
+		// The family under test (LEAF) and the third one (FILTER) are the two that survive with their logs; JOIN is
+		// the coldest. The budget holds the three plans and half a log next to the doorkeeper (the plans fill it), and
+		// at least the two survivors with their logs. Derived from the measured sizes, so it holds under any object
+		// layout.
+		long survivors = cores[0] + logs[0] + cores[2] + logs[2];
+		long room = Math.max(plans + smallestLog / 2L, survivors);
+		long pipelineBudget = LmdbPlanDecisionCache.doorkeeperBytes(256) + room;
+		assertTrue(smallestLog > 0L && room < plans + logsOfAll,
+				"COVERAGE_PREREQUISITE: not all three families fit with their logs: plans=" + plans + " logs="
+						+ logsOfAll + " survivors=" + survivors);
+		try (Fixture fixture = new Fixture(directory.resolve("full"), false, false, 4L * pipelineBudget)) {
+			fixture.cache(LEAF);
+			fixture.cache(JOIN);
+			fixture.explain(LEAF);
+			fixture.cache(FILTER);
+			// The plan the warm family serves now (a refresh may have replaced the cached one); its log is resident
+			// (logFor throws "missing read log" when it was dropped).
+			TupleExpr cached = fixture.explain(LEAF);
+			try {
+				assertNotNull(fixture.logFor(cached));
+			} catch (AssertionError missing) {
+				StringBuilder state = new StringBuilder("sizes cores=" + java.util.Arrays.toString(cores) + " logs="
+						+ java.util.Arrays.toString(logs) + " budget=" + pipelineBudget + " "
+						+ decisions(fixture).statistics() + " served=" + cached.getStringMetricPlanned(
+								"optimizer.planCacheLookupOutcome")
+						+ "/" + cached.getStringMetricPlanned(
+								"optimizer.planCacheRefreshReason"));
+				for (LmdbPlanDecisionCache.FamilyVersion family : decisions(fixture).residentFamiliesForTest()
+						.values()) {
+					for (LmdbPlanDecisionCache.PlanVariant variant : family.dispatcher().variants()) {
+						state.append(" [champion ")
+								.append(variant.champion().version())
+								.append(" log=")
+								.append(variant.keepsReadLog() ? "kept"
+										: variant.readLogBasis() == null ? "none"
+												: variant.readLogBasis().missingReason())
+								.append(" bytes=")
+								.append(family.retainedBytes())
+								.append(']');
+					}
+				}
+				throw new AssertionError(missing.getMessage() + " :: " + state, missing);
+			}
+			long leo = fixture.runtime.capturePlanningRevisions().leoRevision();
+			assertTrue(fixture.evaluate(OTHER) > 0L);
+			fixture.settle();
+			assertNotEquals(leo, fixture.runtime.capturePlanningRevisions().leoRevision(),
+					"COVERAGE_PREREQUISITE: the other query's feedback moved the learned revision");
+			return fixture.explain(LEAF);
+		}
+	}
+
+	private static LmdbPlanDecisionCache decisions(Fixture fixture) {
+		return fixture.runtime.frontierSettings().pipelinePlanCache().decisionCacheForTest();
+	}
+
 	private static final class Fixture implements AutoCloseable {
 		/** The class's own timeout: a held Frontier refresh never outlives the test that holds it. */
 		private static final long HOLD_SECONDS = 900L;
@@ -795,6 +979,10 @@ class LmdbPlanCacheRevalidationStoreTest {
 				if ("USE".equals(outcome)) {
 					return plan;
 				}
+				// A detached refresh plans for real (it takes no plan from the packed cache): the next lookup is served
+				// plainly only once it has published.
+				LmdbPlanCacheRevalidationLogDropTest
+						.awaitRefreshesIdle(runtime.frontierSettings().pipelinePlanCache());
 			}
 			throw new AssertionError("COVERAGE_PREREQUISITE: the decision is cached: " + outcomes);
 		}

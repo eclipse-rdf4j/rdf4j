@@ -112,6 +112,42 @@ public class LmdbNativeWideQueryTest {
 		return query.append("}").toString();
 	}
 
+	/**
+	 * The same ~73 variables, one projected, as one plain basic graph pattern: every projected name is guaranteed and
+	 * its producer is a known BGP, so the projection boundary does not take the root (a FILTER, an OPTIONAL arm or any
+	 * other unproved shape makes it a semantic boundary and the demotion is then never reached) and the native row
+	 * compiler runs out of slots.
+	 */
+	private String internalHeavyBgpQuery() {
+		StringBuilder query = new StringBuilder("SELECT ?s WHERE { ");
+		for (int i = 0; i < GROUPS; i++) {
+			query.append("?s <")
+					.append(EX)
+					.append("p")
+					.append(i)
+					.append("> ?x")
+					.append(i)
+					.append(" . ?x")
+					.append(i)
+					.append(" <")
+					.append(EX)
+					.append("q")
+					.append(i)
+					.append("> ?y")
+					.append(i)
+					.append(" . ?y")
+					.append(i)
+					.append(" <")
+					.append(EX)
+					.append("r")
+					.append(i)
+					.append("> ?z")
+					.append(i)
+					.append(" . ");
+		}
+		return query.append("}").toString();
+	}
+
 	/** 64 projected variables bound through required patterns: genuinely wide output. */
 	private String genuinelyWideQuery() {
 		StringBuilder query = new StringBuilder("SELECT ?s");
@@ -140,7 +176,7 @@ public class LmdbNativeWideQueryTest {
 
 	@Test
 	public void internalHeavyQueryDemotesToNativeHybrid() {
-		String query = internalHeavyQuery();
+		String query = internalHeavyBgpQuery();
 		List<String> generic = genericRows(query);
 		assertThat(generic).hasSize(1);
 
@@ -158,10 +194,13 @@ public class LmdbNativeWideQueryTest {
 	public void internalHeavyQueryWithoutIslandsStaysHostedAndCorrect() {
 		String query = internalHeavyQuery();
 		withProperty(ISLANDS_FLAG, "false", () -> {
+			// The sealed proof refuses a root whose slots exceed the native budget (TOO_MANY_SLOTS); the projection
+			// boundary then runs the ordinary evaluator, which is the hosted floor (no hosted generic engine count).
+			assertThat(explain(query)).contains("nativeSealedProjectionRefusal=TOO_MANY_SLOTS");
 			long hostedBefore = LmdbNativeAggregateCompiler.HOSTED_GENERIC.get();
 			List<String> hosted = rows(query);
 			assertThat(hosted).isEqualTo(genericRows(query));
-			assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get() - hostedBefore).isEqualTo(1);
+			assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get() - hostedBefore).isZero();
 		});
 	}
 

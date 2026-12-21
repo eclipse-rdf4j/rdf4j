@@ -88,6 +88,8 @@ class StoreProperties {
 	private UUID ownerIdentity;
 	/** Serializes publications without holding the state monitor during filesystem operations. */
 	private final Object saveLock = new Object();
+	/** One monitor per properties file in this process; see {@link #save()}. */
+	private static final java.util.concurrent.ConcurrentHashMap<Path, Object> FILE_SAVE_LOCKS = new java.util.concurrent.ConcurrentHashMap<>();
 	/** Identity changes whenever a serialized property is mutated. Guarded by this object's monitor. */
 	private Object revision = new Object();
 	/** The last file contents known to have completed a load or atomic save; guarded by this monitor. */
@@ -294,12 +296,21 @@ class StoreProperties {
 		if (propertiesFile == null) {
 			return;
 		}
+		Path target = propertiesFile.toPath().toAbsolutePath().normalize();
+		// The temporary file name is fixed (it is part of the on-disk contract), so every instance that saves this
+		// file in this process must write it one at a time: a store still winding down and a store that reopens the
+		// same directory otherwise move each other's temporary file away.
+		synchronized (FILE_SAVE_LOCKS.computeIfAbsent(target, ignored -> new Object())) {
+			saveSerialized(target);
+		}
+	}
+
+	private void saveSerialized(Path target) {
 		synchronized (saveLock) {
 			SaveSnapshot snapshot = snapshotIfDirty();
 			if (snapshot == null) {
 				return;
 			}
-			Path target = propertiesFile.toPath().toAbsolutePath().normalize();
 			Path parent = target.getParent();
 			Path temporary = target.resolveSibling(target.getFileName() + ".tmp");
 			try {

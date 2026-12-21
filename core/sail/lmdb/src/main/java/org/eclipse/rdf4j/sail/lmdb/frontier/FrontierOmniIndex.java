@@ -1752,6 +1752,14 @@ final class FrontierOmniIndex {
 			}
 		}
 
+		/**
+		 * Whether the estimate in progress is the outermost one, that is, runs on the full work budget. A nested
+		 * estimate shares the budget its outer estimate has already spent.
+		 */
+		boolean outermostEstimate() {
+			return estimateDepth == 1;
+		}
+
 		void endEstimate() {
 			if (estimateDepth > 0) {
 				estimateDepth--;

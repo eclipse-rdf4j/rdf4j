@@ -52,6 +52,14 @@ final class FrontierStatisticsGeneration {
 	private final Map<FrontierJoinProbe, FrontierJoinEstimate> joinEstimates = new ConcurrentHashMap<>();
 	private final Map<ConditionalJoin, FrontierJoinEstimate> conditionalJoinEstimates = new ConcurrentHashMap<>();
 	private final Map<FrontierJoinProgram, FrontierJoinEstimate> subgraphEstimates = new ConcurrentHashMap<>();
+	// The projected-distinct estimate of a probe and component, the most expensive single call of a planning, obeys the
+	// same contract: the planner asks it for the same patterns again and again, and its answer is a function of the
+	// probe,
+	// the component and these statistics alone. Only a finite answer of an outermost estimate is kept (see below).
+	private final Map<ProjectedDistinct, Double> projectedDistinctEstimates = new ConcurrentHashMap<>();
+
+	private record ProjectedDistinct(FrontierLeafProbe probe, int component) {
+	}
 
 	private record ConditionalJoin(FrontierJoinProbe probe, double upperRowsPerLeft) {
 	}
@@ -258,7 +266,26 @@ final class FrontierStatisticsGeneration {
 
 	double estimateProjectedDistinct(FrontierLeafProbe probe, int component, FrontierOmniIndex.Scratch scratch)
 			throws IOException {
-		return mappedStatistics.estimateProjectedDistinct(probe, component, scratch);
+		if (!scratch.outermostEstimate()) {
+			// Inside another estimate the work budget is partly spent: the answer is not a function of the probe
+			// alone, so it is neither taken from nor added to the retained ones.
+			return mappedStatistics.estimateProjectedDistinct(probe, component, scratch);
+		}
+		ProjectedDistinct key = new ProjectedDistinct(probe, component);
+		Double retained = projectedDistinctEstimates.get(key);
+		if (retained != null) {
+			return retained;
+		}
+		double result = mappedStatistics.estimateProjectedDistinct(probe, component, scratch);
+		if (!Double.isNaN(result)) {
+			// An unavailable answer is not evidence: it is asked again, and a failure behind it is seen again.
+			retain(projectedDistinctEstimates, key, result);
+		}
+		return result;
+	}
+
+	int retainedProjectedDistinctEstimatesForTest() {
+		return projectedDistinctEstimates.size();
 	}
 
 	FrontierJoinEstimate estimateJoin(FrontierJoinProbe probe, FrontierOmniIndex.Scratch scratch)

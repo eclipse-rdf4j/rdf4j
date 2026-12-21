@@ -229,6 +229,67 @@ class LmdbPropertyPathEstimatorTest {
 				"Failed endpoint checks still pay for the traversed candidate frontier");
 	}
 
+	/**
+	 * The zero-length arm of an unbound zero-or-more path yields every node of the store, not only the endpoints of the
+	 * path's own edges: ten edges in a store of 2,800 nodes give at least 2,800 rows and as many identity iterations. A
+	 * bound endpoint and a path of positive length have no such arm over the store and keep their estimate.
+	 */
+	@Test
+	void unboundZeroOrMorePricesItsIdentityArmWithTheNodesOfTheStore() {
+		IRI predicate = VF.createIRI("urn:p");
+		StatementPattern step = new StatementPattern(Var.of("s"), Var.of("p", predicate), Var.of("o"));
+		ArbitraryLengthPath star = new ArbitraryLengthPath(Var.of("s"), step, Var.of("o"), 0L);
+		ArbitraryLengthPath plus = new ArbitraryLengthPath(Var.of("s"), step, Var.of("o"), 1L);
+		RowEvidence rows = new RowEvidence(10.0d, 10.0d, 10.0d, 1.0d, true, IDENTITY, 7L, "complete-rows");
+		EstimateCandidate direct = new EstimateCandidate(BagEstimate.heuristic(10.0d, "complete-rows"), rows,
+				EstimateCandidate.Kind.SYNOPSIS, 7L);
+		LmdbPropertyPathEstimator estimator = new LmdbPropertyPathEstimator();
+		// 1,600 distinct subjects and 1,200 distinct objects bound the nodes of the store by 2,800.
+		LmdbPropertyPathEstimator.EndpointDomain store = new LmdbPropertyPathEstimator.EndpointDomain(1600.0d, 1200.0d,
+				1610.0d, 1610.0d);
+		EstimateContext unbound = EstimateContext.root(star, IDENTITY, 7L);
+
+		EstimateCandidate stepOnly = estimator.candidates(star, step, List.of(direct), unbound, 10.0d, 10.0d)
+				.getFirst();
+		EstimateCandidate withNodes = estimator
+				.candidates(star, step, List.of(direct), unbound, 10.0d, 10.0d, () -> store)
+				.getFirst();
+
+		assertTrue(stepOnly.estimate().rows() < 100.0d, "without a node count: " + stepOnly.estimate().rows());
+		assertTrue(withNodes.estimate().rows() >= 2800.0d, "rows " + withNodes.estimate().rows());
+		assertTrue(withNodes.estimate().rows() <= 2.0d * 2800.0d, "rows " + withNodes.estimate().rows());
+		assertTrue(withNodes.evidence().upperBound() >= withNodes.estimate().rows());
+		assertTrue(withNodes.evidence().lowerBound() <= withNodes.estimate().rows());
+		assertTrue(metric(withNodes, LmdbPropertyPathEstimator.PLANNED_PATH_EXPANSION_ITERATIONS) >= 2800.0d,
+				"identity iterations "
+						+ metric(withNodes, LmdbPropertyPathEstimator.PLANNED_PATH_EXPANSION_ITERATIONS));
+
+		EstimateContext bound = EstimateContext.root(star, IDENTITY, 7L)
+				.withBoundNames(Set.of("s"))
+				.withInvocationCount(10.0d);
+		assertEquals(
+				estimator.candidates(star, step, List.of(direct), bound, 10.0d, 10.0d).getFirst().estimate().rows(),
+				estimator.candidates(star, step, List.of(direct), bound, 10.0d, 10.0d, () -> store)
+						.getFirst()
+						.estimate()
+						.rows(),
+				"a bound endpoint has one identity row per invocation");
+		EstimateContext positive = EstimateContext.root(plus, IDENTITY, 7L);
+		assertEquals(
+				estimator.candidates(plus, step, List.of(direct), positive, 10.0d, 10.0d).getFirst().estimate().rows(),
+				estimator.candidates(plus, step, List.of(direct), positive, 10.0d, 10.0d, () -> store)
+						.getFirst()
+						.estimate()
+						.rows(),
+				"a path of positive length has no identity arm");
+		assertEquals(stepOnly.estimate().rows(),
+				estimator.candidates(star, step, List.of(direct), unbound, 10.0d, 10.0d, () -> UNKNOWN_DOMAIN)
+						.getFirst()
+						.estimate()
+						.rows(),
+				"a store domain without counts changes nothing");
+	}
+
 	private static double metric(EstimateCandidate candidate, String name) {
 		return candidate.estimate().metrics().getOrDefault(name, Double.NaN);
 	}

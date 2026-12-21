@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +25,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQuery;
@@ -152,9 +154,21 @@ class LmdbNativeMedicalQ0SemanticTest {
 	void q0CountsInclusiveBoundaryPatientsOnceAcrossAggregateRoutes() {
 		assertThat(memoryCount(Q0)).as("the MemoryStore oracle count").isEqualTo(3L);
 		assertThat(lmdbCount(Q0, null)).as("automatic LMDB execution").isEqualTo(3L);
+		// The planner roots this join at the selective date-range pattern (encounter, then patient, then the type
+		// pattern), so the patient is not the order prefix of the input and the ordered-distinct strategy is never a
+		// candidate for the shape; every strategy that is a candidate must give the same count.
+		List<String> notCandidates = new ArrayList<>();
 		for (String strategy : FORCED_AGGREGATE_STRATEGIES) {
-			assertThat(lmdbCount(Q0, strategy)).as("forced LMDB execution: %s", strategy).isEqualTo(3L);
+			try {
+				assertThat(lmdbCount(Q0, strategy)).as("forced LMDB execution: %s", strategy).isEqualTo(3L);
+			} catch (QueryEvaluationException unavailable) {
+				assertThat(unavailable).hasMessageContaining("could not be forced")
+						.hasMessageContaining("it was never a candidate for this query's shape");
+				notCandidates.add(strategy);
+			}
 		}
+		assertThat(notCandidates).as("strategies that are not candidates for today's plan shape")
+				.containsExactly(LmdbNativeAttemptMetrics.PATH_ORDERED_DISTINCT_GROUPS);
 
 		assertThat(lmdbPatients(Q0_PATIENTS, null)).containsExactly(
 				MEDICAL + "patient/after",

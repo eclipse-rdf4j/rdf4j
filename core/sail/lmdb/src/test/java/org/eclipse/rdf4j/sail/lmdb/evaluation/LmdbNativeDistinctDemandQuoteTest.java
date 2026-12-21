@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -35,7 +36,9 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.LmdbFrontierTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.junit.jupiter.api.Test;
@@ -206,9 +209,9 @@ class LmdbNativeDistinctDemandQuoteTest {
 	@ParameterizedTest
 	@ValueSource(strings = { " LIMIT 2", " OFFSET 1 LIMIT 1" })
 	void aParsedTwoPatternJoinReachesTheSameDistinctDemandMismatch(String slice) throws Exception {
-		SailRepository repository = new SailRepository(new LmdbStore(dataDir,
-				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
-						.setDirectAdjacencyEnabled(false)));
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false));
+		SailRepository repository = new SailRepository(store);
 		try {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				ValueFactory vf = connection.getValueFactory();
@@ -222,6 +225,10 @@ class LmdbNativeDistinctDemandQuoteTest {
 						vf.createIRI("urn:distinct-demand:marker"));
 				connection.commit();
 			}
+			// The distinct-key budget of a quote depends on whether the statistics of the committed data have been
+			// published when the query is planned; the three queries below must all see them (or none).
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+			LmdbFrontierTestAccess.settle(store, 30, TimeUnit.SECONDS);
 			QueryMeasured bag = query(repository, "SELECT ?s" + JOIN);
 			QueryMeasured full = query(repository, "SELECT DISTINCT ?s" + JOIN);
 			QueryMeasured limited = query(repository, "SELECT DISTINCT ?s" + JOIN + slice);

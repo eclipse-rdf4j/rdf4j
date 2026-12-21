@@ -367,7 +367,13 @@ public class LmdbKeyedSubqueryJoinTest {
 		assertThat(expected).as("the data literal 3 and the count 3 of the edgeless class are one value")
 				.contains(EXPECTED_THREE);
 		assertThat(rows(nativeRepository, DISTINCT_COUNTS_AGAINST_DATA, "value")).isEqualTo(expected);
-		assertThat(telemetry(nativeRepository, DISTINCT_COUNTS_AGAINST_DATA)).contains(ADJACENCY_TAG);
+		// The BIND of the count into ?value inside a UNION branch is a decided refusal of the sealed projection proof
+		// (EXTENSION_SHAPE), so the DISTINCT projection runs behind the projection boundary in the ordinary evaluator
+		// and the keyed adjacency count does not engage; the rows above are what the boundary must keep equal.
+		assertThat(telemetry(nativeRepository, DISTINCT_COUNTS_AGAINST_DATA))
+				.contains("nativeExecutionPath=nativeProjectionBoundary")
+				.contains("nativeSealedProjectionRefusal=EXTENSION_SHAPE")
+				.doesNotContain(ADJACENCY_TAG);
 	}
 
 	@Test

@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
 import org.eclipse.rdf4j.query.algebra.Extension;
+import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.MultiProjection;
 import org.eclipse.rdf4j.query.algebra.Projection;
@@ -35,7 +36,9 @@ import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
+import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -126,8 +129,23 @@ final class NativePrimitiveInputSemantics {
 		// A known whole-subtree domain proves each descendant's domain is known. Reuse this one
 		// traversal for the closed assignment family instead of rescanning every nested argument.
 		// An unknown whole domain retains the original narrower per-assignment check.
-		var observations = sealedProjection ? TupleExprs.tupleBindingObservationDomain(argument, facts)
+		var plainObservations = sealedProjection ? TupleExprs.tupleBindingObservationDomain(argument, facts)
 				: TupleExprs.tupleBindingObservationDomain(argument);
+		// A full-row count without assignments whose only unknown observer is a DISTINCT over a closed projection (the
+		// parser's zero-or-one path wrapper, a DISTINCT sub-select): the DISTINCT compares whole rows, so it can
+		// observe
+		// names an invocation supplies, and without an input-frame proof its domain is unknown. The frame analysis
+		// bounds it exactly as it does for the sealed dispatcher, under the same restriction: the unit is native for
+		// an invocation without any binding and stays with the ordinary component for every other one.
+		boolean closedDistinctOnly = false;
+		if (!sealedProjection && fullRow && assignments.isEmpty() && !plainObservations.known()) {
+			var framed = TupleExprs.tupleBindingObservationDomain(argument, facts);
+			if (framed.known()) {
+				plainObservations = framed;
+				closedDistinctOnly = true;
+			}
+		}
+		var observations = plainObservations;
 		// A SERVICE has an unknown observation domain because its backend may read invocation bindings its pattern
 		// does not mention. An invocation without any binding has none to read, so an assignment whose only unknown
 		// is a SERVICE needs the semantic component for every other invocation, and not for that one.
@@ -135,7 +153,7 @@ final class NativePrimitiveInputSemantics {
 				.tupleBindingObservationDomain(NativeSealedProjection.withoutServices(argument))
 				.known();
 		Set<String> targets = new HashSet<>();
-		boolean semantic = false, emptyInvocationOnly = sealedProjection;
+		boolean semantic = false, emptyInvocationOnly = sealedProjection || closedDistinctOnly;
 		for (Extension extension : assignments) {
 			var inputs = facts.outputFacts(extension.getArg());
 			var frame = facts.contextAt(extension);
@@ -151,8 +169,14 @@ final class NativePrimitiveInputSemantics {
 			for (var assignment : extension.getElements()) {
 				String target = assignment.getName();
 				targets.add(target);
-				semantic |= !written.add(target) || inputs.possibleOutputs().contains(target)
-						|| frame.maybeBoundNames().contains(target);
+				// Copying a variable onto itself (the template binding of a CONSTRUCT variable that its WHERE clause
+				// already produces) writes the value the input holds, so a name the input can bind is no clash. An
+				// invocation that supplies the name is still routed to the semantic component through targets.
+				boolean identity = assignment.getExpr() instanceof Var copied && !copied.hasValue()
+						&& target.equals(copied.getName());
+				semantic |= !written.add(target)
+						|| !identity && (inputs.possibleOutputs().contains(target)
+								|| frame.maybeBoundNames().contains(target));
 			}
 		}
 		// Detached structural preparation can retain an enclosing projection only in its context. Do not derive
@@ -195,8 +219,17 @@ final class NativePrimitiveInputSemantics {
 						return;
 					}
 					if (node instanceof TupleExpr tuple && TupleExprs.isVariableScopeChange(tuple)) {
-						scope[0] = true;
-						return;
+						// A sub-select is a closed unit: the full row sees only its projected names, and a mapped-null
+						// value needs a context variable or VALUES column, which a unit without either cannot hold. A
+						// braced UNION only groups its arms, so each arm is inspected in its own right. Every other
+						// scope change keeps the semantic component.
+						if (tuple instanceof Projection && !hasNullableContextInside(tuple)) {
+							return;
+						}
+						if (tuple.getClass() != Union.class) {
+							scope[0] = true;
+							return;
+						}
 					}
 					super.meetNode(node);
 				}
@@ -209,6 +242,41 @@ final class NativePrimitiveInputSemantics {
 				emptyInvocationOnly);
 	}
 
+	/**
+	 * True when a sub-select body holds anything that can produce a null-mapped or origin-dependent column of its own:
+	 * a context variable, a GRAPH, VALUES, SERVICE or a scope change other than a nested sub-select.
+	 */
+	private static boolean hasNullableContextInside(TupleExpr unit) {
+		boolean[] found = { false };
+		unit.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(StatementPattern pattern) {
+				var graph = pattern.getContextVar();
+				found[0] |= graph != null && !graph.isConstant();
+				super.meet(pattern);
+			}
+
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (found[0] || node instanceof ValueExpr) {
+					return;
+				}
+				if (node instanceof BindingSetAssignment || node instanceof Service
+						|| node instanceof Graph) {
+					found[0] = true;
+					return;
+				}
+				if (node != unit && node instanceof TupleExpr tuple && !(node instanceof Projection)
+						&& TupleExprs.isVariableScopeChange(tuple)) {
+					found[0] = true;
+					return;
+				}
+				super.meetNode(node);
+			}
+		});
+		return found[0];
+	}
+
 	/** Only the original guarded assignment owner can certify this exact closed target set. */
 	boolean supportsSealedTargets(Set<String> writtenTargets) {
 		return !semantic && !fullRow && targets.equals(writtenTargets)
@@ -219,6 +287,32 @@ final class NativePrimitiveInputSemantics {
 		return this == NONE;
 	}
 
+	/**
+	 * Whether the invocation supplies, in any form but one, a name that an assignment of this unit writes. The ordinary
+	 * component keeps the invocations that carry such a name as a mapping value, a local name of an upstream row, a
+	 * retained parameter that is not a request name, or a graph-frame parameter: it decides which value an assignment
+	 * replaces there. The one form that is native is the hidden request value a Sail binding creates (a request name
+	 * with its retained parameter and no mapping value): an assignment replaces it when it succeeds and leaves the name
+	 * unbound when it fails, exactly as the ordinary component does, and the rows carry the same origin facts
+	 * ({@code NativeBindTargetRequestDifferentialTest}).
+	 */
+	static boolean suppliesAssignedName(Set<String> targets, BindingSet input) {
+		BindingSetOrigin origin = BindingSetOrigin.of(input);
+		var graphs = GraphFrameBindings.from(input).retainedParametersForTransport();
+		for (String target : targets) {
+			if (input.hasBinding(target) || origin.isLocal(target) || graphs.containsKey(target)) {
+				return true;
+			}
+			boolean hiddenRequest = origin.isRequest(target)
+					&& origin.retainedParametersForTransport().containsKey(target);
+			if (!hiddenRequest
+					&& (origin.isRequest(target) || origin.retainedParametersForTransport().containsKey(target))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	boolean needsSemantic(BindingSet input) {
 		if (this == NONE) {
 			return false;
@@ -226,13 +320,8 @@ final class NativePrimitiveInputSemantics {
 		if (semantic || emptyInvocationOnly && !NativeSealedProjection.emptyFrame(input)) {
 			return true;
 		}
-		BindingSetOrigin origin = BindingSetOrigin.of(input);
-		var graphs = GraphFrameBindings.from(input).retainedParametersForTransport();
-		for (String target : targets) {
-			if (input.hasBinding(target) || origin.isRequest(target) || origin.isLocal(target)
-					|| origin.retainedParametersForTransport().containsKey(target) || graphs.containsKey(target)) {
-				return true;
-			}
+		if (suppliesAssignedName(targets, input)) {
+			return true;
 		}
 		if (!fullRow || input.isEmpty()) {
 			return false;

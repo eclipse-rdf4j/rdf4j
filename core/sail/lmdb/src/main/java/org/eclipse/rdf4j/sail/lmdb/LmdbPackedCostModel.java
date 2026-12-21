@@ -17,6 +17,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -28,6 +29,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
@@ -63,7 +65,10 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQuer
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterator.GraphFrameMapping;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingSetAssignmentKeyability;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterValuesAnchorSupport;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.GraphScopeOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedAutoSearchPolicy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostEstimate;
@@ -86,6 +91,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EstimateMath;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EvidenceGuarantee;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EvidenceStateSummary;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.VariableEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
@@ -137,14 +143,46 @@ final class LmdbPackedCostModel
 			TelemetryMetricNames.PLANNED_DISTINCT_REQUIREMENT_SOURCE };
 
 	private static final int MAX_FINITE_LOOKUP_COMBINATIONS = 1_024;
+	/**
+	 * Most distinct finite-domain bindings whose statement prefix is counted exactly by the page estimator (one page
+	 * walk each). Above it the mapped Frontier estimate stays the answer.
+	 */
+	private static final int MAX_EXACT_FINITE_DOMAIN_PROBES = 64;
+	static final String FINITE_DOMAIN_EXACT_SOURCE = "lmdb-finite-domain-exact-count";
+	static final String FINITE_DOMAIN_EXACT_DECLINE_METRIC = "plannedFiniteDomainExactDecline";
+	/** Off ({@code false}) restores the Frontier estimate for every finite domain; on by default. */
+	/** Off ({@code false}) restores rows-per-key estimates that assume every path row hits a key of the pattern. */
+	static final String PATH_PREFIX_CONTAINMENT_PROPERTY = "rdf4j.optimizer.lmdb.pathPrefixContainment";
+	static final String FINITE_DOMAIN_EXACT_PROPERTY = "rdf4j.optimizer.lmdb.finiteDomainExactCount";
+	/**
+	 * Off ({@code false}) restores the scalar path estimate whenever the shared correlated reserve refuses the full
+	 * prefix program; on by default.
+	 */
+	static final String MAPPED_PATH_ENDPOINT_FACTOR_PROPERTY = "rdf4j.optimizer.lmdb.mappedPathEndpointFactorFallback";
+	static final String MAPPED_ENDPOINT_FACTOR_SOURCE = "mapped-endpoint-factor";
+	private static final String MAPPED_PATH_SOURCE = "frontier-v2-omni-path-subgraph";
+	/** Exact finite-domain counts read, and the time they took, since the JVM started (diagnosis and tests). */
+	static final AtomicLong FINITE_DOMAIN_EXACT_PROBES = new AtomicLong();
+	static final AtomicLong FINITE_DOMAIN_EXACT_NANOS = new AtomicLong();
 	private static final int MAX_MAPPED_PROPERTY_PATH_DEPTH = 8;
+	/**
+	 * Work (statement patterns of the programs) the endpoint-factor path programs may draw per statement pattern of the
+	 * query. The programs are keyed by the endpoint factor and the path step only, so they are cached across contexts:
+	 * the reserve bounds the number of distinct programs, not the number of asks.
+	 */
+	private static final int MAX_MAPPED_ENDPOINT_FACTOR_WORK_PER_PATTERN = 8;
 	static final int MAX_MAPPED_LINEAGE_FACTOR_WORK_PER_PATTERN = 2;
 	static final int MAX_MAPPED_CORRELATED_FACTOR_WORK_PER_PATTERN = 2;
+	/** Kill switch for the whole-set rows of a join region, read per call; any value but "false" leaves it on. */
+	static final String WHOLE_SET_ROWS_PROPERTY = "rdf4j.optimizer.lmdb.cascades.wholeSetRows";
 	private static final String CARDINALITY_SOURCE = "lmdb-packed-cardinality";
+	private static final String GRAPH_DOMAIN_SOURCE = "lmdb-graph-domain-cardinality";
 	private static final String FINITE_FILTER_SURFACE_SOURCE = "lmdb-finite-filter-surface";
 	private static final String FINITE_LOOKUP_SOURCE = "lmdb-finite-binding-lookup";
 	private static final String FRONTIER_CORRELATED_SURFACE_SOURCE = "lmdb-frontier-correlated-surface";
 	private static final String TRANSITION_SOURCE = "lmdb-packed-transition";
+	private static final String SCALAR_EXACT_DISTINCT_SOURCE = "lmdb-packed-transition-exact-distinct";
+	static final String SCALAR_EXACT_DISTINCT_PROPERTY = "rdf4j.optimizer.lmdb.scalarExactDistinctJoin";
 
 	private final LmdbEstimatorRuntime runtime;
 	private final LmdbFilterReadContext filterReadContext;
@@ -160,6 +198,8 @@ final class LmdbPackedCostModel
 	private final PackedQueryView planningQuery;
 	private final boolean unpinnedMappedStatisticsAllowed;
 	private final MappedStatisticsSessionCache mappedStatisticsCache;
+	/** Set by the last correlated lineage estimate: it was refused by the shared reserve and by nothing else. */
+	private boolean correlatedRefusedByReserve;
 	private final LmdbAdmittedFrontierRead admittedRead;
 	private final LmdbStatementIndexSelection statementIndexes;
 	private LmdbStoredInputShapes storedInputShapes;
@@ -527,6 +567,63 @@ final class LmdbPackedCostModel
 		return physical == null ? Double.NaN : physical.rows();
 	}
 
+	/**
+	 * Prices a statement pattern that sits inside a GRAPH which is kept as algebra. Evidence about "the pattern over
+	 * the store's default view" does not describe such a pattern, so none of it is used. The rows are computed for the
+	 * pattern's own domain instead: the quads of that pattern in the named graph the GRAPH selects (a constant
+	 * selector), or in any named graph (a variable selector). A variable of the pattern that the prefix binds turns the
+	 * isolated rows into rows per prefix row (rows divided by that variable's distinct count in the same domain).
+	 *
+	 * @return whether a data-based estimate was written
+	 */
+	private boolean estimateActiveGraphStatement(PackedQueryView query, int relationId, PackedCostContext context,
+			PackedCostEstimate output) {
+		if (!query.isStatementPattern(relationId)) {
+			return false;
+		}
+		PlanningGraphDomain domain = query.graphDomain(relationId);
+		if (domain.kind() != PlanningGraphDomain.Kind.ACTIVE || domain.selector() == null
+				|| !(query.materializeRelation(relationId) instanceof StatementPattern source)
+				|| source.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || source.getContextVar() != null
+				|| source.getSubjectVar() == null || source.getPredicateVar() == null
+				|| source.getObjectVar() == null) {
+			return false;
+		}
+		PlanningGraphDomain.Selector selector = domain.selector();
+		Var graph;
+		if (selector.value() == null) {
+			graph = Var.of(selector.name(), selector.anonymous());
+		} else if (selector.value() instanceof Resource
+				&& !GraphScopeOptimizer.requiresSemanticSelection(selector.value())) {
+			graph = Var.of(selector.name(), selector.value(), selector.anonymous(), selector.constant());
+		} else {
+			return false;
+		}
+		StatementPattern detached = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS,
+				source.getSubjectVar().clone(), source.getPredicateVar().clone(), source.getObjectVar().clone(), graph);
+		// The detached pattern carries its own graph selector, so the store may answer from index evidence.
+		PlanningGraphDomains.attach(detached, PlanningGraphDomain.defaultGraph());
+		BagEstimate estimate = runtime.namedContextStatementPatternEstimate(detached);
+		double rows = estimate.rows();
+		if (!finiteNonNegative(rows)) {
+			return false;
+		}
+		String kind = selector.value() == null ? "named_contexts" : "graph_context";
+		// A variable that the prefix binds selects one key of this pattern: rows per prefix row are rows / distinct.
+		double transition = transitionRows(query, relationId, context, rows, detached);
+		if (finiteNonNegative(transition)) {
+			output.setContextualRows(transition, Math.max(transition, invocationCount(context)));
+			output.setEstimateProvenance(GRAPH_DOMAIN_SOURCE, kind + "_transition");
+		} else {
+			output.setRows(rows, rows);
+			output.setEstimateProvenance(GRAPH_DOMAIN_SOURCE, kind + "_leaf");
+		}
+		output.setEvidenceGuarantee(EvidenceGuarantee.SCALAR_FALLBACK);
+		output.putPlannedStringMetric("plannedGraphDomainEvidence",
+				kind + (estimate.isExact() ? "-exact/" : "-estimate/") + estimate.source());
+		return true;
+	}
+
 	private static boolean hasImpossibleStatementConstant(PackedQueryView query, int relationId) {
 		Value subject = query.statementPatternValue(relationId, 0);
 		Value predicate = query.statementPatternValue(relationId, 1);
@@ -581,11 +678,82 @@ final class LmdbPackedCostModel
 				: Double.NaN;
 	}
 
+	/**
+	 * Rows of the complete join of {@code relationId} and the prefix relations, from evidence that is a function of the
+	 * relation SET: the exact derived surface of a scalar session, or the mapped statistics of the whole connected
+	 * statement component. Estimates scaled by the prefix rows, formulas and bounds are not answers.
+	 */
+	@Override
+	public boolean estimateSet(PackedQueryView query, int relationId, PackedCostContext context,
+			PackedCostEstimate output) {
+		if ("false".equalsIgnoreCase(System.getProperty(WHOLE_SET_ROWS_PROPERTY))
+				|| context.prefixRelationCount() == 0 || !context.prefixRelationsDescribeRows()
+				|| !datasetUsesStoreDefaults || !query.isStatementPattern(relationId)
+				|| !nativeGraphDomain(query, relationId, context)) {
+			return false;
+		}
+		if (statisticsView != null) {
+			return estimateMappedSet(query, relationId, context, output);
+		}
+		PrefixMaterialization prefix = materializePrefix(query, context);
+		if (prefix.factors().size() != context.prefixRelationCount()) {
+			return false;
+		}
+		Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> estimated = runtime.exactWholeSetSurface(
+				prefix.factors(), materializeRelation(query, relationId), prefix.finiteBindingValues());
+		if (estimated.isEmpty() || !estimated.orElseThrow().exact()
+				|| !finiteNonNegative(estimated.orElseThrow().surfaceRows())) {
+			return false;
+		}
+		double rows = estimated.orElseThrow().surfaceRows();
+		output.setContextualRows(rows, rows);
+		output.setEstimateProvenance("lmdb-finite-derived-surface", "exact_whole_set_surface");
+		output.setEvidenceGuarantee(EvidenceGuarantee.DATABASE_EXACT);
+		return true;
+	}
+
+	private boolean estimateMappedSet(PackedQueryView query, int relationId, PackedCostContext context,
+			PackedCostEstimate output) {
+		if (runtime.frontierSettings().mode() != FrontierEstimatorMode.AUTHORITATIVE) {
+			return false;
+		}
+		int[] relationIds = new int[context.prefixRelationCount() + 1];
+		for (int ordinal = 0; ordinal < context.prefixRelationCount(); ordinal++) {
+			relationIds[ordinal] = context.prefixRelationId(ordinal);
+		}
+		relationIds[relationIds.length - 1] = relationId;
+		Arrays.sort(relationIds);
+		List<TupleExpr> factors = new ArrayList<>(relationIds.length);
+		List<Integer> factorRelationIds = new ArrayList<>(relationIds.length);
+		for (int member : relationIds) {
+			TupleExpr expression = query.materializeRelation(member);
+			if (!hasCompleteMappedSurface(expression)) {
+				return false;
+			}
+			factors.add(expression);
+			factorRelationIds.add(member);
+		}
+		if (LmdbFrontierProbeFactory.connectedLineageComponent(factors, 0).size() != factors.size()) {
+			return false;
+		}
+		MappedRowsEstimate joined = mappedLineageEstimate(factors, lineageSubsetKey(factors, factors,
+				factorRelationIds));
+		if (joined == null || !finiteNonNegative(joined.pointRows())) {
+			return false;
+		}
+		output.setContextualRows(joined.pointRows(), joined.pointRows());
+		output.setEstimateProvenance(joined.source(), "frontier_v2_mapped_whole_set");
+		output.setEvidenceGuarantee(EvidenceGuarantee.SCALAR_FALLBACK);
+		return true;
+	}
+
 	@Override
 	public void estimate(PackedQueryView query, int relationId, PackedCostContext context,
 			PackedCostEstimate output) {
 		if (!query.isBindingSetAssignment(relationId) && !nativeGraphDomain(query, relationId, context)) {
-			output.setRows(Double.NaN, Double.NaN);
+			if (!estimateActiveGraphStatement(query, relationId, context, output)) {
+				output.setRows(Double.NaN, Double.NaN);
+			}
 			return;
 		}
 		if (!query.isStatementPattern(relationId)) {
@@ -635,6 +803,7 @@ final class LmdbPackedCostModel
 		double rows = finiteLookup == null ? Double.NaN : finiteLookup.rows();
 		boolean contextualRows = finiteLookup != null;
 		boolean transitionRows = false;
+		boolean exactDistinctTransition = false;
 		if (!contextualRows) {
 			double patternRows = mappedLeaf == null
 					? legacyEstimateRows(query, relationId)
@@ -646,6 +815,11 @@ final class LmdbPackedCostModel
 			rows = mappedJoin == null
 					? transitionRows(query, relationId, context, patternRows)
 					: mappedJoin.pointRows();
+			if (mappedJoin == null && !Double.isFinite(rows) && !mappedStatisticsSession
+					&& scalarExactDistinctJoinEnabled()) {
+				rows = scalarExactDistinctRows(query, relationId, context, patternRows);
+				exactDistinctTransition = Double.isFinite(rows);
+			}
 			contextualRows = Double.isFinite(rows);
 			transitionRows = contextualRows;
 			if (!contextualRows) {
@@ -707,7 +881,8 @@ final class LmdbPackedCostModel
 		}
 		String accessSource = finiteLookup != null
 				? FINITE_LOOKUP_SOURCE
-				: transitionRows ? TRANSITION_SOURCE : CARDINALITY_SOURCE;
+				: exactDistinctTransition ? SCALAR_EXACT_DISTINCT_SOURCE
+						: transitionRows ? TRANSITION_SOURCE : CARDINALITY_SOURCE;
 		StatementPattern requiredAccess = query.statementPatternHasAccessRequirement(relationId)
 				? (StatementPattern) query.materializeRelation(relationId)
 				: null;
@@ -724,6 +899,7 @@ final class LmdbPackedCostModel
 		boolean residualNamedContext = (accessLookupMask & FrontierLeafProbe.CONTEXT) == 0
 				&& query.statementPatternUsesNamedContexts(relationId);
 		boolean partialNativeCost = false;
+		ResidualScanBound residualScanBound = null;
 		NativePrefixPopulation population = null;
 		if (residualLookup || residualEquality || residualNamedContext) {
 			int nativePrefixMask = output.lookupComponentMask();
@@ -749,6 +925,13 @@ final class LmdbPackedCostModel
 				}
 			}
 			partialNativeCost = residualLookup && (finiteNonNegative(nativeRows) || mappedReadCurrent());
+			// A residual lookup's visited entries and seeks stay unknown (a skip scan seeks past most of the prefix
+			// population, so the population is not measured work). With the switch on, the planner still gets a
+			// comparison-only upper bound that ranks the access; it fills no physical axis and is labelled.
+			if (residualComparisonBoundEnabled() && residualLookup && !residualEquality && !unknownFactorAccess) {
+				residualScanBound = residualScanBound(nativePrefixMask, prefixLength, missingMask, indexName, query,
+						relationId, perInvocationRows);
+			}
 			output.setAccess(nativePrefixMask, missingMask, prefixLength,
 					partialNativeCost ? Double.NaN : accessRows, invocations, indexName,
 					accessSource, accessMode);
@@ -764,7 +947,11 @@ final class LmdbPackedCostModel
 		// A residual skip scan cannot price visits or seeks from the prefix population; neither can an isolated
 		// cardinality certify the work of a factor whose input bindings may vary across invocations.
 		setStatementAccessPhysicalCost(output, population, accessRows, partialNativeCost || unknownFactorAccess,
-				sameFactorInput, partialNativeCost || unknownFactorAccess);
+				sameFactorInput, partialNativeCost || unknownFactorAccess,
+				residualScanBound == null ? Double.NaN : residualScanBound.perInvocation());
+		if (residualScanBound != null) {
+			residualScanBound.annotate(output);
+		}
 		if (statementIndexes != null && readSelection.supportsNamedStatementIndex()
 				&& (requiredAccess == null || requiredAccess.getIndexName() == null)) {
 			double coveredVisits = residualEquality || residualNamedContext || unknownFactorAccess ? Double.NaN
@@ -804,6 +991,19 @@ final class LmdbPackedCostModel
 			output.putPlannedDoubleMetric("plannedLookupDomainAverageOutputRows",
 					distinctBindings == 0.0d ? 0.0d : mappedFiniteDomain.pointRows() / distinctBindings);
 			output.setEstimateFusion("frontier_v2_omni_finite_domain");
+			if (mappedFiniteDomain.leafGuarantee() == FrontierLeafEstimate.Guarantee.EXACT
+					&& FINITE_DOMAIN_EXACT_SOURCE.equals(mappedFiniteDomain.source())) {
+				// Every binding of the finite domain was counted exhaustively: a learned correction must not be put on
+				// top of it (the same rule as for an exactly counted finite probe).
+				output.setEvidenceGuarantee(EvidenceGuarantee.DATABASE_EXACT);
+				output.setEstimateFusion("finite_domain_exact_prefix_count");
+			}
+		}
+		if (mappedFiniteDomain != null && output.evidenceGuarantee() != EvidenceGuarantee.DATABASE_EXACT) {
+			String decline = finiteDomainExactDecline(relationId, context);
+			if (decline != null) {
+				output.putPlannedStringMetric(FINITE_DOMAIN_EXACT_DECLINE_METRIC, decline);
+			}
 		}
 		if (finiteLookup != null) {
 			output.setEstimateFusion("finite_binding_probe");
@@ -847,8 +1047,9 @@ final class LmdbPackedCostModel
 		if (!canObserveInput) {
 			return true;
 		}
-		if (!context.prefixRelationsDescribeRows() || context.bindingLayoutId() != 0
-				|| context.correlationMaskId() != 0) {
+		if (!context.prefixRelationsDescribeRows()
+				|| inheritedBindingsMayBindStatementInput(query, relationId, context.bindingLayoutId())
+				|| inheritedBindingsMayBindStatementInput(query, relationId, context.correlationMaskId())) {
 			return false;
 		}
 		int inherited = context.assuredBindingRelationId();
@@ -863,6 +1064,27 @@ final class LmdbPackedCostModel
 			}
 		}
 		return true;
+	}
+
+	/**
+	 * Whether an inherited binding layout or correlation mask can supply a variable of this statement pattern. A
+	 * statement that shares no variable with the inherited bindings (the right side of an OPTIONAL may start with a
+	 * pattern that joins only to another right-side pattern) reads the same input in every invocation; treating any
+	 * non-empty layout as a possible binding left its per-invocation access rows unknown and the plan without a price.
+	 */
+	private static boolean inheritedBindingsMayBindStatementInput(PackedQueryView query, int relationId, int maskId) {
+		if (maskId == 0) {
+			return false;
+		}
+		List<String> inherited = query.bindingNames(maskId);
+		for (int component = 0; component < 4; component++) {
+			String name = query.statementPatternName(relationId, component);
+			if (name != null && query.statementPatternValue(relationId, component) == null
+					&& inherited.contains(name)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private void annotateMappedStatistics(PackedCostEstimate output) {
@@ -1647,18 +1869,31 @@ final class LmdbPackedCostModel
 		return fuseMixedPrefixEstimates(componentConditional, projectedDistinctConditional);
 	}
 
+	/** Why the exact count of a finite domain was not used, by relation-subset key; read back for the explain. */
+	private final Map<Long, String> finiteDomainExactDeclines = new HashMap<>();
+
 	private MappedRowsEstimate mappedFiniteDomainEstimate(PackedQueryView query, int relationId,
 			PackedCostContext context) {
 		if (statisticsView == null || context.prefixRelationCount() == 0 || !query.isStatementPattern(relationId)) {
 			return null;
 		}
+		return mappedFiniteDomainEstimate(query, finiteDomainRelationIds(relationId, context));
+	}
+
+	private static int[] finiteDomainRelationIds(int relationId, PackedCostContext context) {
 		int[] relationIds = new int[context.prefixRelationCount() + 1];
 		for (int ordinal = 0; ordinal < context.prefixRelationCount(); ordinal++) {
 			relationIds[ordinal] = context.prefixRelationId(ordinal);
 		}
 		relationIds[relationIds.length - 1] = relationId;
 		Arrays.sort(relationIds);
-		return mappedFiniteDomainEstimate(query, relationIds);
+		return relationIds;
+	}
+
+	/** The reason the exact count of this finite domain was declined, or {@code null} when it was not attempted. */
+	private String finiteDomainExactDecline(int relationId, PackedCostContext context) {
+		long subsetKey = relationSubsetKey(finiteDomainRelationIds(relationId, context));
+		return subsetKey == 0L ? null : finiteDomainExactDeclines.get(subsetKey);
 	}
 
 	private MappedRowsEstimate mappedFiniteDomainEstimate(PackedQueryView query, int[] relationIds) {
@@ -1670,14 +1905,15 @@ final class LmdbPackedCostModel
 				&& mappedStatisticsCache.finiteDomainEstimateResolved(subsetKey)) {
 			return mappedStatisticsCache.finiteDomainEstimate(subsetKey);
 		}
-		MappedRowsEstimate estimate = computeMappedFiniteDomainEstimate(query, relationIds);
+		MappedRowsEstimate estimate = computeMappedFiniteDomainEstimate(query, relationIds, subsetKey);
 		if (mappedStatisticsCache != null && subsetKey != 0L) {
 			mappedStatisticsCache.storeFiniteDomainEstimate(subsetKey, estimate);
 		}
 		return estimate;
 	}
 
-	private MappedRowsEstimate computeMappedFiniteDomainEstimate(PackedQueryView query, int[] relationIds) {
+	private MappedRowsEstimate computeMappedFiniteDomainEstimate(PackedQueryView query, int[] relationIds,
+			long subsetKey) {
 		int[] assignmentIds = new int[relationIds.length];
 		int assignmentCount = 0;
 		long combinations = 1L;
@@ -1715,9 +1951,13 @@ final class LmdbPackedCostModel
 		}
 		Map<String, Value> bindings = new LinkedHashMap<>();
 		List<String> insertedBindings = new ArrayList<>();
+		ExactDomainProbe exactProbe = exactDomainProbe(statementFactors, combinations);
 		if (!accumulateMappedFiniteDomain(query, assignmentIds, assignmentCount, 0, statementFactors,
-				lookupBindingNames, bindings, insertedBindings, accumulator)) {
+				lookupBindingNames, bindings, insertedBindings, accumulator, exactProbe)) {
 			return null;
+		}
+		if (exactProbe != null && subsetKey != 0L && exactProbe.declineReason != null) {
+			finiteDomainExactDeclines.put(subsetKey, exactProbe.declineReason);
 		}
 		return accumulator.toFiniteDomainEstimate();
 	}
@@ -1725,9 +1965,12 @@ final class LmdbPackedCostModel
 	private boolean accumulateMappedFiniteDomain(PackedQueryView query, int[] assignmentIds, int assignmentCount,
 			int assignmentOrdinal, List<TupleExpr> statementFactors, Set<String> lookupBindingNames,
 			Map<String, Value> bindings,
-			List<String> insertedBindings, MappedRowsAccumulator accumulator) {
+			List<String> insertedBindings, MappedRowsAccumulator accumulator, ExactDomainProbe exactProbe) {
 		if (assignmentOrdinal == assignmentCount) {
-			MappedRowsEstimate contribution = computeMappedBoundLineageEstimate(statementFactors, bindings);
+			MappedRowsEstimate contribution = exactProbe == null ? null : exactProbe.count(bindings);
+			if (contribution == null) {
+				contribution = computeMappedBoundLineageEstimate(statementFactors, bindings);
+			}
 			if (contribution == null) {
 				return false;
 			}
@@ -1754,7 +1997,7 @@ final class LmdbPackedCostModel
 			}
 			boolean supported = !compatible || accumulateMappedFiniteDomain(query, assignmentIds, assignmentCount,
 					assignmentOrdinal + 1, statementFactors, lookupBindingNames, bindings, insertedBindings,
-					accumulator);
+					accumulator, exactProbe);
 			while (insertedBindings.size() > insertionMark) {
 				bindings.remove(insertedBindings.remove(insertedBindings.size() - 1));
 			}
@@ -1763,6 +2006,91 @@ final class LmdbPackedCostModel
 			}
 		}
 		return true;
+	}
+
+	/**
+	 * Counts the statement prefix of one finite-domain binding exactly. A Frontier summary is a sample: it prices a
+	 * heavy key at about the average degree, while the page estimator walks the few pages of a small range and counts
+	 * it. Only one plain pattern of the store's default graph, a domain of at most
+	 * {@value #MAX_EXACT_FINITE_DOMAIN_PROBES} bindings and an exact count qualify; anything else keeps the mapped
+	 * estimate and records why. The count does not draw on the finite-surface scan budget: it reads no rows.
+	 */
+	private ExactDomainProbe exactDomainProbe(List<TupleExpr> statementFactors, long combinations) {
+		String decline = null;
+		if ("false".equalsIgnoreCase(System.getProperty(FINITE_DOMAIN_EXACT_PROPERTY))) {
+			decline = "disabled";
+		} else if (!datasetUsesStoreDefaults || !mappedReadCurrent()) {
+			decline = "read-selection";
+		} else if (combinations > MAX_EXACT_FINITE_DOMAIN_PROBES) {
+			decline = "domain-above-limit";
+		} else if (statementFactors.size() != 1 || !(statementFactors.getFirst() instanceof StatementPattern pattern)
+				|| pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || pattern.getContextVar() != null) {
+			decline = "not-one-default-graph-pattern";
+		} else if (hasRepeatedUnboundName(pattern)) {
+			decline = "repeated-variable";
+		}
+		if (decline != null) {
+			ExactDomainProbe declined = new ExactDomainProbe(null);
+			declined.declineReason = decline;
+			return declined;
+		}
+		return new ExactDomainProbe((StatementPattern) statementFactors.getFirst());
+	}
+
+	private static boolean hasRepeatedUnboundName(StatementPattern pattern) {
+		Set<String> names = new HashSet<>();
+		for (Var var : new Var[] { pattern.getSubjectVar(), pattern.getPredicateVar(), pattern.getObjectVar() }) {
+			if (var != null && !var.hasValue() && var.getName() != null && !names.add(var.getName())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private final class ExactDomainProbe {
+		private final StatementPattern pattern;
+		private String declineReason;
+
+		private ExactDomainProbe(StatementPattern pattern) {
+			this.pattern = pattern;
+		}
+
+		/** The exact count for these bindings, or null (reason recorded once) when it cannot be exact. */
+		MappedRowsEstimate count(Map<String, Value> bindings) {
+			if (pattern == null || declineReason != null) {
+				return null;
+			}
+			Value subject = componentValue(pattern.getSubjectVar(), bindings);
+			Value predicate = componentValue(pattern.getPredicateVar(), bindings);
+			Value object = componentValue(pattern.getObjectVar(), bindings);
+			LmdbPlanningCardinality count;
+			if (subject != null && !(subject instanceof Resource) || predicate != null && !(predicate instanceof IRI)) {
+				// A literal in a resource position matches no stored statement: an exact zero.
+				count = LmdbPlanningCardinality.exact(0.0d, 0L);
+			} else {
+				long started = System.nanoTime();
+				count = runtime.exactPrefixCountQualified((Resource) subject, (IRI) predicate, object, null,
+						qualifiedReadSelection());
+				FINITE_DOMAIN_EXACT_PROBES.incrementAndGet();
+				FINITE_DOMAIN_EXACT_NANOS.addAndGet(System.nanoTime() - started);
+			}
+			if (count == null) {
+				declineReason = "count-not-exact";
+				return null;
+			}
+			return new MappedRowsEstimate(count.rows(), count.rows(), count.rows(), 1.0d,
+					FINITE_DOMAIN_EXACT_SOURCE, -1.0d, FrontierLeafEstimate.Guarantee.EXACT);
+		}
+
+		private Value componentValue(Var var, Map<String, Value> bindings) {
+			if (var == null) {
+				return null;
+			}
+			if (var.hasValue()) {
+				return var.getValue();
+			}
+			return var.getName() == null ? null : bindings.get(var.getName());
+		}
 	}
 
 	private MappedRowsEstimate computeMappedBoundLineageEstimate(List<TupleExpr> statementFactors,
@@ -1919,6 +2247,16 @@ final class LmdbPackedCostModel
 			rowsPerInvocation = Math.min(rowsPerInvocation, leaf.pointRows() / distinct);
 			upperRowsPerInvocation = Math.min(upperRowsPerInvocation,
 					saturatedMultiply(leaf.upperRows() / distinct, 2.0d));
+			/*
+			 * Rows per matching key says nothing about how many prefix rows carry a key of this pattern. When the one
+			 * relation that binds the variable is a property path, its endpoint domain gives the distinct values the
+			 * prefix ranges over, and the pattern's keys are a part of that domain: containment, not certainty. Without
+			 * such evidence the factor is 1 (the estimate above).
+			 */
+			double prefixDistinct = pathPrefixDistinct(query, context, relationId, component);
+			if (prefixDistinct > distinct) {
+				rowsPerInvocation *= distinct / prefixDistinct;
+			}
 		}
 		if ((effectiveBoundMask & 0x0f) == 0x0f) {
 			conditioned = true;
@@ -1936,13 +2274,48 @@ final class LmdbPackedCostModel
 				FrontierFallbackReason.NONE);
 	}
 
+	/**
+	 * The distinct values of the variable bound at {@code component} of the appended pattern in the prefix, when the
+	 * only prefix relation that binds it is a property path: the path's own estimate of that endpoint (the domain of
+	 * the step predicate), bounded by the prefix rows. NaN when no relation, or more than one, binds it, the binder is
+	 * not a path, or the path has no distinct count for it.
+	 */
+	private double pathPrefixDistinct(PackedQueryView query, PackedCostContext context, int relationId,
+			int component) {
+		String name = query.statementPatternName(relationId, component);
+		if (name == null || "false".equalsIgnoreCase(System.getProperty(PATH_PREFIX_CONTAINMENT_PROPERTY))) {
+			return Double.NaN;
+		}
+		int binder = 0;
+		for (int ordinal = 0; ordinal < context.prefixRelationCount(); ordinal++) {
+			int prefixRelationId = context.prefixRelationId(ordinal);
+			if (query.relationBindsStatementComponent(prefixRelationId, relationId, component)) {
+				if (binder != 0) {
+					return Double.NaN;
+				}
+				binder = prefixRelationId;
+			}
+		}
+		if (binder == 0 || !query.isArbitraryLengthPath(binder) && !query.isZeroLengthPath(binder)) {
+			return Double.NaN;
+		}
+		BagEstimate path = semanticEstimate(materializeRelation(query, binder));
+		VariableEstimate variable = path == null ? null : path.variables().get(name);
+		if (variable == null || !(variable.distinctRows() > 0.0d) || !Double.isFinite(variable.distinctRows())) {
+			return Double.NaN;
+		}
+		double prefixRows = context.prefixRows();
+		return finiteNonNegative(prefixRows) && prefixRows > 0.0d ? Math.min(variable.distinctRows(), prefixRows)
+				: variable.distinctRows();
+	}
+
 	private double mappedProjectedDistinct(FrontierLeafProbe probe, int component) {
 		if (mappedStatisticsCache != null && mappedStatisticsCache.projectedDistinctResolved(probe, component)) {
 			return mappedStatisticsCache.projectedDistinct(probe, component);
 		}
 		double distinct;
 		if (statisticsView != null) {
-			distinct = statisticsView.estimateProjectedDistinct(probe, component);
+			distinct = LmdbPlanningMemo.projectedDistinct(runtime, statisticsView, probe, component);
 		} else {
 			LmdbStatisticsService statistics = runtime.statisticsService();
 			distinct = executionSnapshotEpoch.isPresent()
@@ -2046,6 +2419,17 @@ final class LmdbPackedCostModel
 	}
 
 	private MappedRowsEstimate mappedCorrelatedLineageEstimate(List<TupleExpr> factors) {
+		return mappedCorrelatedLineageEstimate(factors, false);
+	}
+
+	/**
+	 * @param endpointFactorReserve whether the programs draw on the endpoint-factor reserve instead of the shared
+	 *                              correlated reserve; the shared "begin" bookkeeping then does not apply (a cached
+	 *                              result answers repeats, the reserve bounds the distinct programs)
+	 */
+	private MappedRowsEstimate mappedCorrelatedLineageEstimate(List<TupleExpr> factors,
+			boolean endpointFactorReserve) {
+		correlatedRefusedByReserve = false;
 		if (factors == null || factors.isEmpty()) {
 			return null;
 		}
@@ -2068,10 +2452,15 @@ final class LmdbPackedCostModel
 					return cached;
 				}
 			}
-			if (mappedStatisticsCache != null
-					&& (!mappedStatisticsCache.beginCorrelatedJoinEstimate(probe)
-							|| !mappedStatisticsCache.tryAcquireCorrelatedFactorWork(2))) {
-				return null;
+			if (mappedStatisticsCache != null) {
+				boolean admitted = endpointFactorReserve
+						? mappedStatisticsCache.tryAcquireEndpointFactorWork(2)
+						: mappedStatisticsCache.beginCorrelatedJoinEstimate(probe)
+								&& mappedStatisticsCache.tryAcquireCorrelatedFactorWork(2);
+				if (!admitted) {
+					correlatedRefusedByReserve = !endpointFactorReserve;
+					return null;
+				}
 			}
 			MappedRowsEstimate result = MappedRowsEstimate.from(statisticsView.estimateJoin(probe));
 			if (mappedStatisticsCache != null) {
@@ -2090,10 +2479,15 @@ final class LmdbPackedCostModel
 				return cached;
 			}
 		}
-		if (mappedStatisticsCache != null
-				&& (!mappedStatisticsCache.beginCorrelatedProgramEstimate(program)
-						|| !mappedStatisticsCache.tryAcquireCorrelatedFactorWork(program.patternCount()))) {
-			return null;
+		if (mappedStatisticsCache != null) {
+			boolean admitted = endpointFactorReserve
+					? mappedStatisticsCache.tryAcquireEndpointFactorWork(program.patternCount())
+					: mappedStatisticsCache.beginCorrelatedProgramEstimate(program)
+							&& mappedStatisticsCache.tryAcquireCorrelatedFactorWork(program.patternCount());
+			if (!admitted) {
+				correlatedRefusedByReserve = !endpointFactorReserve;
+				return null;
+			}
 		}
 		MappedRowsEstimate result = MappedRowsEstimate.from(statisticsView.estimateSubgraph(program));
 		if (mappedStatisticsCache != null) {
@@ -2215,6 +2609,10 @@ final class LmdbPackedCostModel
 			output.setEstimateProvenance(finiteDomain.source(), "frontier_v2_mapped_finite_domain_join");
 			annotateMappedJoinEvidence(output, finiteDomain.lowerRows(), finiteDomain.upperRows(),
 					finiteDomain.confidence(), finiteDomain.asJoinEstimate().basis());
+			if (finiteDomain.leafGuarantee() == FrontierLeafEstimate.Guarantee.EXACT
+					&& FINITE_DOMAIN_EXACT_SOURCE.equals(finiteDomain.source())) {
+				output.setEvidenceGuarantee(EvidenceGuarantee.DATABASE_EXACT);
+			}
 			return true;
 		}
 		if (output.evidenceGuarantee() == EvidenceGuarantee.DATABASE_EXACT) {
@@ -2565,7 +2963,7 @@ final class LmdbPackedCostModel
 		output.putPlannedDoubleMetric("plannedFrontierAccessSurfaceProbes", cardinalityProbes);
 		output.putPlannedDoubleMetric("plannedFrontierAccessLookupMask", lookupMask);
 		output.putPlannedStringMetric("plannedFrontierAccessBindingDomain", bindingDomain);
-		setStatementAccessPhysicalCost(output);
+		setSurfacePhysicalCost(query, relationId, output);
 		return true;
 	}
 
@@ -4840,6 +5238,21 @@ final class LmdbPackedCostModel
 	}
 
 	/** Qualified native quantities: no inherited population, finite values or sketches enter this producer. */
+	/**
+	 * Whether a factor estimate whose scope is "for the context" was in fact computed for the connected component's
+	 * share of the prefix: the estimator reports the prefix rows it used, and when the prefix has unrelated components
+	 * those are the prefix rows divided by the unrelated rows.
+	 */
+	private static boolean describesOnlyTheConnectedComponent(JoinFactorCostModel.FactorCostEstimate estimate,
+			PackedCostContext context) {
+		double unrelated = context.unrelatedPrefixRows();
+		Double usedPrefixRows = estimate.getDoubleMetrics().get("plannedContextPrefixRows");
+		double prefixRows = context.prefixRows();
+		return unrelated > 1.0d && usedPrefixRows != null && Double.isFinite(usedPrefixRows)
+				&& finiteNonNegative(prefixRows)
+				&& Math.abs(usedPrefixRows * unrelated - prefixRows) <= 1e-6d * Math.max(1.0d, prefixRows);
+	}
+
 	PhysicalFactorCost physicalFallback(PackedQueryView query, int relationId, PackedCostContext context,
 			Set<String> assuredInputs) {
 		if (assuredInputs.isEmpty() || !finiteNonNegative(context.prefixRows())
@@ -4882,7 +5295,7 @@ final class LmdbPackedCostModel
 					estimate.getStringMetrics().get(TelemetryMetricNames.PLANNED_INDEX_NAME),
 					estimate.getStringMetrics().get(TelemetryMetricNames.PLANNED_ESTIMATE_SOURCE),
 					estimate.getStringMetrics().get(TelemetryMetricNames.PLANNED_INDEX_ACCESS_MODE));
-			setStatementAccessPhysicalCost(declared);
+			setSurfacePhysicalCost(query, relationId, declared);
 		} else {
 			setPropertyPathPhysicalCost(expression, estimate, estimate.getOutputRows(), declared);
 		}
@@ -4923,6 +5336,11 @@ final class LmdbPackedCostModel
 		if (rowScope == JoinFactorCostModel.RowScope.PER_INVOCATION && finiteNonNegative(rows)) {
 			rows = saturatedMultiply(rows, context.prefixRows());
 			rowScope = JoinFactorCostModel.RowScope.FOR_CONTEXT;
+		} else if (rowScope == JoinFactorCostModel.RowScope.FOR_CONTEXT
+				&& describesOnlyTheConnectedComponent(estimate, context)) {
+			// The rows were computed for the prefix rows of the connected component alone (the other components only
+			// multiply them): declaring them complete-prefix rows would drop that multiplicity.
+			rowScope = JoinFactorCostModel.RowScope.COMPONENT;
 		}
 		return new PhysicalFactorCost(declared, totalContext, Map.copyOf(strings), Map.copyOf(metrics), rows, rowScope);
 	}
@@ -5004,7 +5422,9 @@ final class LmdbPackedCostModel
 			output.setEstimateProvenance("lmdb-property-path",
 					"lmdb-property-path".equals(engineSource) ? null : engineSource);
 		} else {
-			output.setEstimateProvenance(engineSource, "frontier_v2_mapped_path");
+			output.setEstimateProvenance(engineSource, MAPPED_ENDPOINT_FACTOR_SOURCE.equals(engineSource)
+					? "frontier_v2_mapped_endpoint_factor"
+					: "frontier_v2_mapped_path");
 		}
 		String endpointMode = propertyPathEndpointMode(expression, boundNames);
 		output.putPlannedStringMetric("plannedPropertyPathMethod", "lmdb-property-path");
@@ -5257,8 +5677,25 @@ final class LmdbPackedCostModel
 		// Conditional path programs share the bounded reserve used by correlated semi/anti costing. General join
 		// refinement can exhaust its own channel before this invocation, without exhausting that conditional reserve.
 		MappedRowsEstimate mappedPrefix = mappedCorrelatedLineageEstimate(prefixComponent);
+		boolean endpointFactorOnly = false;
 		if (mappedPrefix == null || !(mappedPrefix.pointRows() > 0.0d) || !(mappedPrefix.confidence() > 0.0d)) {
-			return null;
+			/*
+			 * Only a refusal by the shared reserve falls back; every other null stays one. The per-binding fan-out of
+			 * the path depends on the factor that binds the endpoint, not on the rest of the prefix, so that factor
+			 * alone (no reserve for its own estimate) answers, scaled to this context's rows below.
+			 */
+			if (!correlatedRefusedByReserve || !mappedPathEndpointFactorFallbackEnabled()) {
+				return null;
+			}
+			List<TupleExpr> endpointFactor = List.of(statementFactors.get(anchorOrdinal));
+			MappedRowsEstimate endpointPrefix = mappedCorrelatedLineageEstimate(endpointFactor, true);
+			if (endpointPrefix == null || !(endpointPrefix.pointRows() > 0.0d)
+					|| !(endpointPrefix.confidence() > 0.0d)) {
+				return null;
+			}
+			prefixComponent = endpointFactor;
+			mappedPrefix = endpointPrefix;
+			endpointFactorOnly = true;
 		}
 		double componentPrefixRows = connectedComponentRows(context, completePrefixComponent);
 		if (!finiteNonNegative(componentPrefixRows)) {
@@ -5289,7 +5726,7 @@ final class LmdbPackedCostModel
 			String nextName = uniquePathVariable(occupiedNames, depth, -1);
 			pathProgram.add(pathStep(step, inputName, outputName, currentName, nextName, depth, occupiedNames));
 			occupiedNames.add(nextName);
-			MappedRowsEstimate mappedDepth = mappedCorrelatedLineageEstimate(pathProgram);
+			MappedRowsEstimate mappedDepth = mappedCorrelatedLineageEstimate(pathProgram, endpointFactorOnly);
 			if (mappedDepth == null || !(mappedDepth.confidence() > 0.0d)) {
 				break;
 			}
@@ -5321,7 +5758,11 @@ final class LmdbPackedCostModel
 				saturatedAdd(stepLookups, saturatedAdd(expansionIterations, rows)));
 		return new MappedPropertyPathEstimate(rows, Math.min(rows, lowerRows), Math.max(rows, upperRows),
 				confidence, candidateRows, stepLookups, expansionIterations, componentPrefixRows, workRows,
-				"frontier-v2-omni-path-subgraph");
+				endpointFactorOnly ? MAPPED_ENDPOINT_FACTOR_SOURCE : MAPPED_PATH_SOURCE);
+	}
+
+	static boolean mappedPathEndpointFactorFallbackEnabled() {
+		return !"false".equalsIgnoreCase(System.getProperty(MAPPED_PATH_ENDPOINT_FACTOR_PROPERTY));
 	}
 
 	private static double connectedComponentRows(PackedCostContext context, boolean completePrefixComponent) {
@@ -5516,16 +5957,17 @@ final class LmdbPackedCostModel
 			output.setEvidenceGuarantee(EvidenceGuarantee.DATABASE_EXACT);
 		}
 		copyFactorDoubleMetrics(surface, output);
-		setStatementAccessPhysicalCost(output);
+		setSurfacePhysicalCost(query, relationId, output);
 		return true;
 	}
 
 	private static void setStatementAccessPhysicalCost(PackedCostEstimate output) {
-		setStatementAccessPhysicalCost(output, null, output.accessRows(), false, true, false);
+		setStatementAccessPhysicalCost(output, null, output.accessRows(), false, true, false, Double.NaN);
 	}
 
 	private static void setStatementAccessPhysicalCost(PackedCostEstimate output, NativePrefixPopulation population,
-			double candidateRowsPerInvocation, boolean unknownVisits, boolean sameFactorInput, boolean retainUnknown) {
+			double candidateRowsPerInvocation, boolean unknownVisits, boolean sameFactorInput, boolean retainUnknown,
+			double comparisonBoundPerInvocation) {
 		if (!finiteNonNegative(output.outputRows())
 				|| !retainUnknown && !finiteNonNegative(candidateRowsPerInvocation)
 				|| !finiteNonNegative(output.invocations())) {
@@ -5538,9 +5980,15 @@ final class LmdbPackedCostModel
 		double resultRows = quantities.emittedRows().point();
 		double resultWork = quantities.emittedRowsAcrossInvocations(sameFactorInput).point();
 		if (unknownVisits || !finiteNonNegative(resultWork)) {
+			double price = Double.NaN;
+			if (finiteNonNegative(comparisonBoundPerInvocation) && finiteNonNegative(resultWork)
+					&& finiteNonNegative(quantities.cursorOpens().point())) {
+				price = saturatedAdd(saturatedAdd(saturatedMultiply(comparisonBoundPerInvocation,
+						output.invocations()), quantities.cursorOpens().point()), resultWork);
+			}
 			output.setLocalPhysicalCostPreservingUnknown(quantities.visitedEntries().point(),
 					quantities.indexSeeks().point(), quantities.cursorOpens().point(), 0.0d, 0.0d,
-					0.0d, 0.0d, resultWork, 0.0d, 0.0d, Double.NaN);
+					0.0d, 0.0d, resultWork, 0.0d, 0.0d, price);
 		} else {
 			output.setLocalPhysicalCost(quantities.visitedEntries().point(), quantities.indexSeeks().point(),
 					quantities.cursorOpens().point(), 0.0d, 0.0d, 0.0d, 0.0d, resultWork, 0.0d, 0.0d);
@@ -5924,12 +6372,53 @@ final class LmdbPackedCostModel
 		return Double.isFinite(value) && value >= 0.0d;
 	}
 
+	private static boolean scalarExactDistinctJoinEnabled() {
+		return !"false".equalsIgnoreCase(System.getProperty(SCALAR_EXACT_DISTINCT_PROPERTY));
+	}
+
+	/**
+	 * The connected join of a pattern with the prefix on a scalar store: the smallest of the per-shared-variable
+	 * {@code prefixRows x patternRows / distinct}, each distinct count an exact bounded count read from the store. NaN
+	 * when no shared variable has one.
+	 */
+	private double scalarExactDistinctRows(PackedQueryView query, int relationId, PackedCostContext context,
+			double patternRows) {
+		if (context.prefixRelationCount() == 0 || !finiteNonNegative(context.prefixRows())
+				|| !finiteNonNegative(patternRows) || !query.isStatementPattern(relationId)) {
+			return Double.NaN;
+		}
+		StatementPattern pattern = annotatedStatementPattern(query, relationId);
+		double best = Double.NaN;
+		for (int ordinal = 0; ordinal < context.prefixRelationCount(); ordinal++) {
+			int prefixRelationId = context.prefixRelationId(ordinal);
+			for (int prefixComponent = 0; prefixComponent < 4; prefixComponent++) {
+				String name = query.isStatementPattern(prefixRelationId)
+						? variableName(query, prefixRelationId, prefixComponent)
+						: null;
+				if (name == null || !containsVariable(query, relationId, name)) {
+					continue;
+				}
+				double candidate = runtime.scalarExactDistinctTransitionRows(pattern, name, patternRows,
+						context.prefixRows());
+				if (Double.isFinite(candidate) && (!Double.isFinite(best) || candidate < best)) {
+					best = candidate;
+				}
+			}
+		}
+		return best;
+	}
+
 	private double transitionRows(PackedQueryView query, int relationId, PackedCostContext context,
 			double patternRows) {
+		return transitionRows(query, relationId, context, patternRows, null);
+	}
+
+	/** {@code pattern}: the pattern to probe for distinct counts; null selects the relation's annotated pattern. */
+	private double transitionRows(PackedQueryView query, int relationId, PackedCostContext context,
+			double patternRows, StatementPattern pattern) {
 		if (context.prefixRelationCount() == 0) {
 			return Double.NaN;
 		}
-		StatementPattern pattern = null;
 		double transitionRows = Double.NaN;
 		for (int ordinal = 0; ordinal < context.prefixRelationCount(); ordinal++) {
 			int prefixRelationId = context.prefixRelationId(ordinal);
@@ -6312,6 +6801,219 @@ final class LmdbPackedCostModel
 				prefix.object(), prefix.graph(), mappedPlaneMask(), 0);
 	}
 
+	static final String RESIDUAL_COMPARISON_BOUND_PROPERTY = "rdf4j.optimizer.lmdb.cascades.residualComparisonBound";
+
+	/** Default off: with the switch off a residual lookup's estimate is exactly what it was without the bound. */
+	static boolean residualComparisonBoundEnabled() {
+		return Boolean.getBoolean(RESIDUAL_COMPARISON_BOUND_PROPERTY);
+	}
+
+	/**
+	 * Comparison-only upper bound on the entries one invocation of a residual scan visits. It ranks candidates and is
+	 * never a physical quantity: the visited-entries and seek axes of the estimate stay unknown, nothing here is
+	 * offered to calibration, and the plan states its source.
+	 *
+	 * <p>
+	 * Model: the scan walks the groups of the free components that precede the last residual component in index order;
+	 * per group it reads at most the matching entries plus the rejected keys before and after them that the adaptive
+	 * skip needs to engage (twice the skip run, plus the key it lands on), and never more than the prefix population.
+	 * Without a group count the population itself is the bound.
+	 */
+	record ResidualScanBound(double perInvocation, String source, double groups) {
+
+		/** Source label of the one price here that is an average over keys, an estimate, not an upper bound. */
+		static final String AVERAGE_KEY_GROUP = "average-key-group";
+
+		void annotate(PackedCostEstimate output) {
+			if (AVERAGE_KEY_GROUP.equals(source)) {
+				output.putPlannedStringMetric("plannedResidualScanComparisonBoundNote",
+						"estimate: average rows per distinct key of the outer-bound prefix, not an upper bound");
+			}
+			output.putPlannedDoubleMetric("plannedResidualScanComparisonBound",
+					saturatedMultiply(perInvocation, output.invocations()));
+			output.putPlannedDoubleMetric("plannedResidualScanComparisonBoundPerInvocation", perInvocation);
+			output.putPlannedStringMetric("plannedResidualScanComparisonBoundSource", source);
+			if (finiteNonNegative(groups)) {
+				output.putPlannedDoubleMetric("plannedResidualScanGroups", groups);
+			}
+		}
+	}
+
+	/**
+	 * The bound for {@code groups} groups and {@code matches} matches over a population of {@code prefixRows}: per
+	 * group the scan reads the rejected keys before the skip engages ({@code SKIP_MIN_RUN}), the key it lands on, the
+	 * same again after the matches, plus the matches, plus the key that ends the range.
+	 */
+	static double residualScanBoundRows(double groups, double matches, double prefixRows) {
+		double modeled = saturatedAdd(
+				saturatedAdd(saturatedMultiply(groups, 2.0d * (LmdbRecordIterator.SKIP_MIN_RUN + 1.0d)),
+						matches),
+				1.0d);
+		// the cursor also reads the key that ends the range: one more than the population
+		double cap = saturatedAdd(prefixRows, 1.0d);
+		return Math.max(Math.min(matches, cap), Math.min(cap, modeled));
+	}
+
+	/**
+	 * Price per invocation for a residual lookup, or {@code null} when none can be justified.
+	 *
+	 * <p>
+	 * With a constant prefix (or none) the price is an upper bound: the population of the constant part, at its upper
+	 * rows, shortened by the skip-scan model. When a prefix component is bound by the outer row, the scan reads the
+	 * group of one key of that component, not the whole population: the price is then {@code average-key-group}, the
+	 * population of the constant part divided by the distinct values of the outer-bound components within it (the
+	 * mapped projected distinct of a Frontier store), limited by the skip-scan model for the residual positions after
+	 * the prefix. That price is an ESTIMATE, an average over keys: a heavy key reads more. If no distinct count is
+	 * available (a store without Frontier statistics included) the population bound stays.
+	 */
+	private ResidualScanBound residualScanBound(int prefixMask, int prefixLength, int missingMask, String indexName,
+			PackedQueryView query, int relationId, double matchRows) {
+		int constantPrefix = prefixMask & constantLookupMask(query, relationId);
+		FiniteLookupKey prefix = nativePrefix(new FiniteLookupKey(query.statementPatternValue(relationId, 0),
+				query.statementPatternValue(relationId, 1), query.statementPatternValue(relationId, 2),
+				query.statementPatternValue(relationId, 3)), constantPrefix);
+		NativePrefixPopulation population = nativePrefixPopulation(prefix);
+		if (population == null) {
+			return null;
+		}
+		LmdbPlanningCardinality cardinality = population.cardinality();
+		double prefixRows = Double.isFinite(cardinality.upperRows()) ? Math.max(cardinality.rows(),
+				cardinality.upperRows()) : cardinality.rows();
+		if (!finiteNonNegative(prefixRows)) {
+			return null;
+		}
+		double matches = finiteNonNegative(matchRows) ? Math.min(matchRows, prefixRows) : prefixRows;
+		boolean constantOnly = constantPrefix == prefixMask;
+		ResidualScanBound populationBound = new ResidualScanBound(prefixRows,
+				constantOnly ? "prefix-population-bound" : "constant-prefix-population-bound", Double.NaN);
+		if (!constantOnly) {
+			ResidualScanBound group = averageKeyGroup(prefixMask, prefixLength, indexName, query, relationId, prefix,
+					prefixRows, matches);
+			return group != null ? group : populationBound;
+		}
+		if (indexName == null || indexName.length() != 4
+				|| statisticsView == null && runtime.statisticsService() == null) {
+			return populationBound;
+		}
+		int lastResidual = -1;
+		for (int position = prefixLength; position < 4; position++) {
+			if ((missingMask & componentBit(indexName.charAt(position))) != 0) {
+				lastResidual = position;
+			}
+		}
+		FrontierLeafProbe probe = lastResidual < 0 ? null : nativePrefixProbe(prefix);
+		if (probe == null) {
+			return populationBound;
+		}
+		double groups = 1.0d;
+		for (int position = prefixLength; position < lastResidual; position++) {
+			int bit = componentBit(indexName.charAt(position));
+			if ((missingMask & bit) != 0) {
+				continue;
+			}
+			double distinct = mappedProjectedDistinct(probe, Integer.numberOfTrailingZeros(bit));
+			if (!(distinct >= 1.0d) || !Double.isFinite(distinct)) {
+				return populationBound;
+			}
+			groups = saturatedMultiply(groups, distinct);
+		}
+		groups = Math.min(groups, prefixRows);
+		return new ResidualScanBound(residualScanBoundRows(groups, matches, prefixRows), "skip-scan-model", groups);
+	}
+
+	/**
+	 * The estimated rows one invocation reads when the leading prefix components are bound by the outer row:
+	 * {@code populationOfTheConstantPart / distinct(outer-bound components)}, then the skip-scan arithmetic inside that
+	 * group for the residual positions after the prefix (one group, as the number of groups inside a key is unknown).
+	 * Returns {@code null} when no distinct count is available.
+	 */
+	private ResidualScanBound averageKeyGroup(int prefixMask, int prefixLength, String indexName,
+			PackedQueryView query, int relationId, FiniteLookupKey constantPrefixKey, double populationRows,
+			double matches) {
+		if (indexName == null || indexName.length() != 4 || prefixLength <= 0 || !(populationRows > 0.0d)) {
+			return null;
+		}
+		int constants = constantLookupMask(query, relationId);
+		List<Integer> outerBound = new ArrayList<>();
+		for (int position = 0; position < prefixLength; position++) {
+			int bit = componentBit(indexName.charAt(position));
+			if ((prefixMask & bit) != 0 && (constants & bit) == 0) {
+				int component = Integer.numberOfTrailingZeros(bit);
+				if (component > 2) {
+					return null;
+				}
+				outerBound.add(component);
+			}
+		}
+		if (outerBound.isEmpty()) {
+			return null;
+		}
+		double distinct = 1.0d;
+		if (statisticsView != null || runtime.statisticsService() != null) {
+			FrontierLeafProbe probe = nativePrefixProbe(constantPrefixKey);
+			if (probe == null) {
+				return null;
+			}
+			for (int component : outerBound) {
+				double count = mappedProjectedDistinct(probe, component);
+				if (!(count >= 1.0d) || !Double.isFinite(count)) {
+					return null;
+				}
+				distinct = saturatedMultiply(distinct, count);
+			}
+			distinct = Math.min(distinct, populationRows);
+		} else {
+			return null;
+		}
+		return skipInsideGroup(populationRows / distinct, matches, distinct);
+	}
+
+	private static ResidualScanBound skipInsideGroup(double group, double matches, double distinct) {
+		double perInvocation = Math.min(group, residualScanBoundRows(1.0d, Math.min(matches, group), group));
+		return new ResidualScanBound(perInvocation, ResidualScanBound.AVERAGE_KEY_GROUP, distinct);
+	}
+
+	/**
+	 * The physical cost of a surface access when no comparison bound applies: the covered arithmetic (one seek per
+	 * invocation, the access rows as visited entries), for a residual lookup too. For a residual lookup that seeks past
+	 * much of a prefix population this is too low, but withholding the price removes the dependent probe altogether: an
+	 * unpriced factor never becomes a candidate, and the independent scans that remain were measurably worse (AAS query
+	 * 3: 1.79x statement access; object-bound alias joins served by adjacency). A true price for these probes is the
+	 * comparison bound's job, behind its switch.
+	 */
+	static void setSurfacePhysicalCostWithoutBound(PackedCostEstimate output) {
+		setStatementAccessPhysicalCost(output);
+	}
+
+	/**
+	 * Physical cost of a statement access reached through a connected surface or a correlated Frontier surface. With
+	 * the residual comparison bound on, a residual lookup there is priced like one from the plain access path: its
+	 * visited entries and seeks stay unknown and its price is the comparison bound. Priced as a covered access it would
+	 * look free next to bounded residual accesses.
+	 */
+	private void setSurfacePhysicalCost(PackedQueryView query, int relationId, PackedCostEstimate output) {
+		if (!residualComparisonBoundEnabled() || output.missingLookupComponentMask() == 0) {
+			setSurfacePhysicalCostWithoutBound(output);
+			return;
+		}
+		ResidualScanBound bound = residualScanBound(output.lookupComponentMask(), output.indexPrefixLength(),
+				output.missingLookupComponentMask(), output.indexName(), query, relationId, output.accessRows());
+		setStatementAccessPhysicalCost(output, null, output.accessRows(), true, true, true,
+				bound == null ? Double.NaN : bound.perInvocation());
+		if (bound != null) {
+			bound.annotate(output);
+		}
+	}
+
+	private static int componentBit(char field) {
+		return switch (field) {
+		case 's' -> FrontierLeafProbe.SUBJECT;
+		case 'p' -> FrontierLeafProbe.PREDICATE;
+		case 'o' -> FrontierLeafProbe.OBJECT;
+		default -> FrontierLeafProbe.CONTEXT;
+		};
+	}
+
 	private static FiniteLookupKey nativePrefix(FiniteLookupKey values, int mask) {
 		return new FiniteLookupKey((mask & 1) == 0 ? null : values.subject(),
 				(mask & 2) == 0 ? null : values.predicate(), (mask & 4) == 0 ? null : values.object(),
@@ -6558,6 +7260,7 @@ final class LmdbPackedCostModel
 		private final Map<Long, FrontierJoinEstimate> conditionalEstimates = new HashMap<>();
 		private long remainingLineageFactorWork = Long.MAX_VALUE;
 		private long remainingCorrelatedFactorWork = Long.MAX_VALUE;
+		private long remainingEndpointFactorWork = Long.MAX_VALUE;
 
 		private void initializeLineageWorkBudget(int statementPatterns) {
 			if (statementPatterns < 0 || remainingLineageFactorWork != Long.MAX_VALUE
@@ -6568,6 +7271,8 @@ final class LmdbPackedCostModel
 					(long) statementPatterns, MAX_MAPPED_LINEAGE_FACTOR_WORK_PER_PATTERN);
 			remainingCorrelatedFactorWork = Math.multiplyExact(
 					(long) statementPatterns, MAX_MAPPED_CORRELATED_FACTOR_WORK_PER_PATTERN);
+			remainingEndpointFactorWork = Math.multiplyExact(
+					(long) statementPatterns, MAX_MAPPED_ENDPOINT_FACTOR_WORK_PER_PATTERN);
 		}
 
 		private boolean tryAcquireLineageFactorWork(int factors) {
@@ -6578,6 +7283,17 @@ final class LmdbPackedCostModel
 				return false;
 			}
 			remainingLineageFactorWork -= factors;
+			return true;
+		}
+
+		private boolean tryAcquireEndpointFactorWork(int factors) {
+			if (factors < 2) {
+				throw new IllegalArgumentException("mapped endpoint-factor work requires at least two factors");
+			}
+			if (factors > remainingEndpointFactorWork) {
+				return false;
+			}
+			remainingEndpointFactorWork -= factors;
 			return true;
 		}
 
@@ -6814,9 +7530,12 @@ final class LmdbPackedCostModel
 		private double confidence = 1.0d;
 		private boolean observed;
 		private final Set<Map<String, Value>> distinctLookupBindings = new LinkedHashSet<>();
+		private boolean everyContributionExact = true;
 
 		private void add(MappedRowsEstimate estimate, Map<String, Value> bindings,
 				Set<String> lookupBindingNames) {
+			everyContributionExact &= estimate.leafGuarantee() == FrontierLeafEstimate.Guarantee.EXACT
+					&& FINITE_DOMAIN_EXACT_SOURCE.equals(estimate.source());
 			pointRows = saturatedAdd(pointRows, estimate.pointRows());
 			lowerRows = saturatedAdd(lowerRows, estimate.lowerRows());
 			upperRows = saturatedAdd(upperRows, estimate.upperRows());
@@ -6833,6 +7552,10 @@ final class LmdbPackedCostModel
 		}
 
 		private MappedRowsEstimate toFiniteDomainEstimate() {
+			if (observed && everyContributionExact) {
+				return new MappedRowsEstimate(pointRows, pointRows, pointRows, 1.0d, FINITE_DOMAIN_EXACT_SOURCE,
+						distinctLookupBindings.size(), FrontierLeafEstimate.Guarantee.EXACT);
+			}
 			return observed
 					? new MappedRowsEstimate(pointRows, Math.min(pointRows, lowerRows),
 							Math.max(pointRows, upperRows), confidence, "frontier-v2-omni-finite-domain",

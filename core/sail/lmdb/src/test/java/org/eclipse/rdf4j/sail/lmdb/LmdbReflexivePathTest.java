@@ -73,6 +73,7 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbReflexivePathTest {
 	private final Source source = new Source();
@@ -293,14 +294,11 @@ class LmdbReflexivePathTest {
 		var generic = new SailRepository(lmdb(dataDir.resolve("generic"), false));
 		var nativeEngine = new SailRepository(lmdb(dataDir.resolve("native"), true));
 		try {
-			// Both LMDB engines apply the request value to a join fed by VALUES: with ?s supplied as :a, only the
-			// VALUES row for :a joins. The MemoryStore keeps the other VALUES rows (it also returns a row for :missing
-			// from VALUES ?s { :a :missing } ?s :p ?o with ?s supplied as :a, which no binding of ?s = :a can produce).
-			// The remaining projection, graph and correlated-existence cases must agree with MemoryStore.
+			// Every store applies the request value to a join fed by VALUES: with ?s supplied as :a, only the VALUES
+			// row for :a joins (the shared evaluation refuses a pattern whose caller-supplied variable conflicts with
+			// the row). No difference from MemoryStore is pinned any more: every case must agree with it.
 			String missing = "urn:ref:missing";
-			Map<String, List<String>> lmdbDifferences = Map.of(
-					"SELECT ?s WHERE { VALUES ?s { :a :missing \"not-on-p\" \"absent\" } ?s :p* ?s } | ?s=" + source.a,
-					List.of("{s=urn:ref:a}"));
+			Map<String, List<String>> lmdbDifferences = Map.of();
 			Set<String> pinnedDifferencesSeen = new HashSet<>();
 			List<String> mismatches = new ArrayList<>();
 			for (String select : selects) {
@@ -453,6 +451,22 @@ class LmdbReflexivePathTest {
 	 */
 	@Test
 	void typePatternLeadsTheJoinWithTheReflexiveStar(@TempDir Path dataDir) {
+		assertTypePatternLeadsTheJoin(dataDir);
+	}
+
+	/**
+	 * The same order by price alone. The default search may stop at its first complete plan when the query is cheap to
+	 * run, and that plan keeps the written order of a group that holds a path; with the search run to its end, every
+	 * pipeline and both engines open the type statement first because the path with both endpoints free is priced with
+	 * the nodes of the store.
+	 */
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void typePatternLeadsTheJoinWithTheReflexiveStarWhenTheSearchRunsToItsEnd(@TempDir Path dataDir) {
+		assertTypePatternLeadsTheJoin(dataDir);
+	}
+
+	private void assertTypePatternLeadsTheJoin(Path dataDir) {
 		IRI type = source.vf.createIRI("urn:ref:Type");
 		List<Statement> data = new ArrayList<>();
 		List<String> typed = new ArrayList<>();

@@ -54,6 +54,11 @@ public final class LmdbStatisticsService implements AutoCloseable {
 	private final ArrayList<FrontierStatisticsGeneration> retiredGenerations = new ArrayList<>();
 
 	private volatile FrontierStatisticsGeneration current;
+	/**
+	 * The generation that {@link #requireCurrentOwnerBase()} fenced and unmapped, or -1. It answers no query, but the
+	 * next publication must still extend it, and its files stay on disk as the manifest predecessor.
+	 */
+	private volatile long fencedPredecessorGeneration = -1L;
 	private volatile boolean closed;
 	private volatile boolean rebuildRequired;
 	private volatile String lastFailure = "";
@@ -125,13 +130,21 @@ public final class LmdbStatisticsService implements AutoCloseable {
 		mutationTail = FrontierMutationTail.EMPTY;
 		rebuildRequired = true;
 		lastFailure = "A complete current-owner base is required for legacy native data";
+		FrontierStatisticsGeneration fenced = current;
+		if (fenced != null) {
+			// Nothing may be served from it until a complete base replaces it, so the service gives up its mapping
+			// now. A lease admitted before the fence keeps its own reference and unmaps it when it closes.
+			fencedPredecessorGeneration = fenced.manifest().generationId();
+			current = null;
+			fenced.release();
+		}
 	}
 
 	/** Identity only, for publication chaining; this does not grant query evidence from the predecessor. */
 	@org.eclipse.rdf4j.common.annotation.InternalUseOnly
 	public long publicationPredecessorGeneration() {
 		FrontierStatisticsGeneration observed = current;
-		return observed == null ? -1L : observed.manifest().generationId();
+		return observed == null ? fencedPredecessorGeneration : observed.manifest().generationId();
 	}
 
 	/** Called only by the owner after the actual complete native snapshot builder produced this base. */
@@ -157,12 +170,12 @@ public final class LmdbStatisticsService implements AutoCloseable {
 					"Frontier statistics generation exceeds the configured disk budget");
 		}
 		FrontierStatisticsGeneration old = current;
-		long expectedPrevious = old == null ? -1L : old.manifest().generationId();
+		long expectedPrevious = old == null ? fencedPredecessorGeneration : old.manifest().generationId();
 		if (manifest.previousGenerationId() != expectedPrevious) {
 			throw new IOException("Frontier statistics manifest does not extend the current generation: expected "
 					+ expectedPrevious + " but found " + manifest.previousGenerationId());
 		}
-		if (old != null && manifest.generationId() <= old.manifest().generationId()) {
+		if (manifest.generationId() <= expectedPrevious) {
 			throw new IOException("Frontier statistics generation IDs must increase monotonically");
 		}
 
@@ -172,6 +185,7 @@ public final class LmdbStatisticsService implements AutoCloseable {
 			candidate = FrontierStatisticsGeneration.open(manifestStore, manifest, fileOps, heapGovernor, old);
 			manifestStore.publish(manifest);
 			installGeneration(candidate, false, "");
+			fencedPredecessorGeneration = -1L;
 			mutationTail = mutationTail.after(manifest.coveredSequence());
 			candidate = null;
 			buildPhase = FrontierStatisticsBuildPhase.IDLE;

@@ -30,6 +30,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
@@ -421,7 +422,11 @@ class LmdbStoreConnectionValueMaterializationTest {
 		return row;
 	}
 
-	private static class RecordingLmdbValue implements LmdbValue {
+	/**
+	 * A foreign dictionary value. It is an IRI because the store captures a foreign value by its RDF kind
+	 * ({@code Value.getType()}, which must not throw on a valid term since GH-6524, 7ae31a9b95).
+	 */
+	private static class RecordingLmdbValue implements LmdbValue, IRI {
 
 		private static final long serialVersionUID = 1L;
 
@@ -470,6 +475,12 @@ class LmdbStoreConnectionValueMaterializationTest {
 			return initialized;
 		}
 
+		private void ensureInitialized() {
+			if (!initialized) {
+				init();
+			}
+		}
+
 		@Override
 		public ValueStoreRevision getValueStoreRevision() {
 			return revision;
@@ -481,9 +492,10 @@ class LmdbStoreConnectionValueMaterializationTest {
 			copiedFrom = initializedValue;
 		}
 
+		/** Like a lazy dictionary IRI, reading the lexical form of a cold value initializes it. */
 		@Override
 		public String stringValue() {
-			return name;
+			return getNamespace() + getLocalName();
 		}
 
 		@Override
@@ -507,11 +519,15 @@ class LmdbStoreConnectionValueMaterializationTest {
 			return Objects.hash(name, id);
 		}
 
+		@Override
 		public String getNamespace() {
+			ensureInitialized();
 			return "urn:materialized:";
 		}
 
+		@Override
 		public String getLocalName() {
+			ensureInitialized();
 			return name;
 		}
 

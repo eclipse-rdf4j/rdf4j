@@ -17,6 +17,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
@@ -24,6 +25,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -58,13 +60,14 @@ class LmdbNativeResultHandoffMemoryTest {
 	}
 
 	@Test
-	void terminalParallelAggregateHandsOffResultBeyondRegularBudget(@TempDir Path directory) {
+	void terminalParallelAggregateHandsOffResultBeyondRegularBudget(@TempDir Path directory) throws Exception {
 		var previousProperties = new HashMap<String, String>();
 		PARALLEL_PROPERTIES.forEach((key, value) -> previousProperties.put(key, System.setProperty(key, value)));
 		var previousMemory = LmdbNativeHashJoin.queryMemoryOverride;
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.DISABLED);
-		var repository = new SailRepository(new LmdbStore(directory.toFile(), config));
+		var store = new LmdbStore(directory.toFile(), config);
+		var repository = new SailRepository(store);
 		try {
 			repository.init();
 			try (var connection = repository.getConnection()) {
@@ -77,6 +80,8 @@ class LmdbNativeResultHandoffMemoryTest {
 							index == 0 ? expected : values.createLiteral("z" + index));
 				}
 				connection.commit();
+				// Parallel readers need the start-up worker's reader slots and the settled statistics.
+				LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 
 				String aggregate = "SELECT (MIN(?value) AS ?min) WHERE { ?s <urn:result-handoff:p> ?value }";
 				for (boolean limited : new boolean[] { false, true }) {

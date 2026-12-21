@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * A store with the default budgets keeps the plans of a small application: forty query shapes that have each run to
@@ -38,6 +39,9 @@ import org.junit.jupiter.api.io.TempDir;
  * of every operator and weighs about a quarter of a megabyte, so the share of the budget its cache gets decides how
  * many shapes that is.
  */
+// A plan whose search the 2 ms wall clock stopped is kept for repeat refinement, not served as final: the work clock
+// makes the search outcome repeatable on a loaded machine.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbDefaultPlanCacheCapacityTest {
 
 	private static final int SHAPES = 40;
@@ -62,7 +66,9 @@ class LmdbDefaultPlanCacheCapacityTest {
 			for (int round = 0; round < 2; round++) {
 				for (String text : texts) {
 					TupleQuery query = connection.prepareTupleQuery(text);
-					query.setMaxExecutionTime(5);
+					// A generous bound only: one shape returns about 2.8 million rows, which takes 3.5 s on an idle
+					// machine and tripped the former 5 s limit under load.
+					query.setMaxExecutionTime(120);
 					try (TupleQueryResult result = query.evaluate()) {
 						while (result.hasNext()) {
 							result.next();

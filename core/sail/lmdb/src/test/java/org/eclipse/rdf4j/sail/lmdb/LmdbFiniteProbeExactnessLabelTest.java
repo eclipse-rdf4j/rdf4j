@@ -66,6 +66,7 @@ class LmdbFiniteProbeExactnessLabelTest {
 	private static final IRI BIG = VF.createIRI(NS, "big");
 	private static final IRI HUB = VF.createIRI(NS, "hub");
 	private static final String FINITE_LOOKUP_SOURCE = "lmdb-finite-binding-lookup";
+	private static final String DERIVED_SURFACE_SOURCE = "lmdb-finite-derived-surface";
 	private static final String GUARANTEE_METRIC = "plannedFrontierGuarantee";
 	private static final String PROBE_EXACT_METRIC = "plannedFiniteProbeExact";
 	private static final int SAMPLED_HUB_ROWS = 40_000;
@@ -126,15 +127,7 @@ class LmdbFiniteProbeExactnessLabelTest {
 
 			StatementPattern planned = planHubProbe(store);
 
-			assertEquals(FINITE_LOOKUP_SOURCE,
-					planned.getStringMetricPlanned(TelemetryMetricNames.PLANNED_ESTIMATE_SOURCE),
-					"metrics=" + planned.getStringMetricsPlanned());
-			assertEquals("database_exact", planned.getStringMetricPlanned(GUARANTEE_METRIC),
-					"an exhaustively counted finite probe keeps its database-exact guarantee. metrics="
-							+ planned.getStringMetricsPlanned());
-			assertEquals(12.0d, planned.getResultSizeEstimate(), 0.0d);
-			assertEquals(1.0d, planned.getDoubleMetricPlanned(PROBE_EXACT_METRIC), 0.0d,
-					"doubles=" + planned.getDoubleMetricsPlanned());
+			assertExhaustivelyCountedEvidence(planned, 12.0d);
 		} finally {
 			repository.shutDown();
 		}
@@ -197,18 +190,30 @@ class LmdbFiniteProbeExactnessLabelTest {
 
 			StatementPattern planned = planProbe(store, absentSubject);
 
-			assertEquals(FINITE_LOOKUP_SOURCE,
-					planned.getStringMetricPlanned(TelemetryMetricNames.PLANNED_ESTIMATE_SOURCE),
-					"metrics=" + planned.getStringMetricsPlanned());
-			assertEquals("database_exact", planned.getStringMetricPlanned(GUARANTEE_METRIC),
-					"a zero over both planes is a zero over any plane subset. metrics="
-							+ planned.getStringMetricsPlanned());
-			assertEquals(0.0d, planned.getResultSizeEstimate(), 0.0d);
-			assertEquals(1.0d, planned.getDoubleMetricPlanned(PROBE_EXACT_METRIC), 0.0d,
-					"doubles=" + planned.getDoubleMetricsPlanned());
+			assertExhaustivelyCountedEvidence(planned, 0.0d);
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	/**
+	 * An exhaustively counted single finite binding is priced either by the per-row binding probe or by the exact
+	 * derived surface (the whole relation is walked); which of the two annotates the node depends on how the planner
+	 * orders equally priced alternatives. Both prove their rows, so the guarantee must be database-exact with the exact
+	 * row count, and the evidence behind the label must itself say it was exhaustive.
+	 */
+	private static void assertExhaustivelyCountedEvidence(StatementPattern planned, double rows) {
+		String source = planned.getStringMetricPlanned(TelemetryMetricNames.PLANNED_ESTIMATE_SOURCE);
+		assertTrue(FINITE_LOOKUP_SOURCE.equals(source) || DERIVED_SURFACE_SOURCE.equals(source),
+				"the VALUES-driven pattern must be priced from an exact finite probe or surface. metrics="
+						+ planned.getStringMetricsPlanned());
+		assertEquals("database_exact", planned.getStringMetricPlanned(GUARANTEE_METRIC),
+				"an exhaustively counted finite probe keeps its database-exact guarantee. metrics="
+						+ planned.getStringMetricsPlanned());
+		assertEquals(rows, planned.getResultSizeEstimate(), 0.0d);
+		String exactness = FINITE_LOOKUP_SOURCE.equals(source) ? PROBE_EXACT_METRIC : "plannedSurfaceExact";
+		assertEquals(1.0d, planned.getDoubleMetricPlanned(exactness), 0.0d,
+				exactness + " must say the evidence was exhaustive. doubles=" + planned.getDoubleMetricsPlanned());
 	}
 
 	private static LmdbStore frontierOffStore(File dataDir) {

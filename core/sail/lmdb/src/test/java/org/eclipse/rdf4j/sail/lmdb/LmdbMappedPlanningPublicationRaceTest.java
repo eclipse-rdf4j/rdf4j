@@ -169,7 +169,9 @@ class LmdbMappedPlanningPublicationRaceTest {
 					public PackedCostSession openSession(PackedQueryView query, PackedProviderWork work,
 							PackedProviderMemory memory) {
 						PackedCostSession admitted = delegate.openSession(query, work, memory);
-						assertInstanceOf(LmdbFrontierStatisticsCostSession.class, admitted);
+						// Since 437fd596ea the model hands out its Frontier session wrapped so that wall-clock cuts are
+						// counted; the plan's output rows below prove that the explicit snapshot population is read.
+						assertInstanceOf(LmdbPlanningCutAwareCostSession.class, admitted);
 						try {
 							publication[0] = fixture.store.getBackingStore().beginPublication(new Object());
 							return admitted;

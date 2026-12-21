@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -22,6 +23,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.query.Dataset;
@@ -71,7 +73,7 @@ class LmdbGenericFilterFactorReadContextTest {
 	}
 
 	@BeforeEach
-	void setUp() {
+	void setUp() throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc");
 		config.setNativeEvaluationEnabled(false);
 		config.setExperimentalQueryOptimizations(true);
@@ -91,6 +93,7 @@ class LmdbGenericFilterFactorReadContextTest {
 			}
 			connection.commit();
 		}
+		LmdbTestUtil.awaitPostReadyInitialization(store, 30L, TimeUnit.SECONDS);
 	}
 
 	@AfterEach
@@ -225,13 +228,19 @@ class LmdbGenericFilterFactorReadContextTest {
 		warm(ReadView.EXPLICIT);
 		train(ReadView.EXPLICIT);
 		try (PlanningRead foreground = open(ReadView.EXPLICIT, null)) {
-			TupleExpr stale = foreground.strategy.optimize(parse(NEXT_QUERY), foreground.statistics,
+			// Since 437fd596ea a cached plan whose request-bound preparation no longer matches the request's evidence
+			// is replanned in the foreground ("request-bound-preparation-needs-replanning"): the stale plan is never
+			// served with a detached refresh behind it, so the first plan after training already prices with the
+			// learned factor and is then the cached one.
+			TupleExpr replanned = foreground.strategy.optimize(parse(NEXT_QUERY), foreground.statistics,
 					EmptyBindingSet.getInstance());
-			assertEquals("USE_AND_REFRESH", stale.getStringMetricPlanned("optimizer.planCacheLookupOutcome"),
-					"actual optional evidence revision must request store-owned detached work\n" + diagnostic(stale));
-			TupleExpr settled = LmdbPlannerAwait.awaitDetachedPlanRefreshPlan(() -> foreground.strategy.optimize(
-					parse(NEXT_QUERY), foreground.statistics, EmptyBindingSet.getInstance()));
-			assertLearnedPlan(settled);
+			assertNull(replanned.getStringMetricPlanned("optimizer.planCacheLookupOutcome"),
+					"changed optional evidence must not be served from the cache\n" + diagnostic(replanned));
+			assertLearnedPlan(replanned);
+			TupleExpr hit = foreground.strategy.optimize(parse(NEXT_QUERY), foreground.statistics,
+					EmptyBindingSet.getInstance());
+			assertEquals("true", hit.getStringMetricPlanned(PIPELINE_HIT), diagnostic(hit));
+			assertLearnedPlan(hit);
 		}
 	}
 
@@ -240,16 +249,21 @@ class LmdbGenericFilterFactorReadContextTest {
 		warm(ReadView.FULL);
 		train(ReadView.FULL);
 		train(ReadView.EXPLICIT);
-		// Both optional namespaces now have real exhausted observations. The refresh provider really opens an
-		// explicit-only snapshot; neither that sample nor the foreground full sample licenses the old full family.
+		// Both optional namespaces now have real exhausted observations. Since 437fd596ea a cached plan whose
+		// request-bound preparation no longer matches the request's evidence is replanned in the foreground, so no
+		// stale plan is served and no detached refresh runs behind it. The refresh provider would open an
+		// explicit-only snapshot; neither that sample nor the foreground full sample may license the other family, so
+		// the foreground plan is priced from the full family's own evidence and the cached plan keeps that pricing.
 		try (PlanningRead foreground = open(ReadView.FULL, null)) {
-			TupleExpr stale = foreground.strategy.optimize(parse(NEXT_QUERY), foreground.statistics,
+			TupleExpr replanned = foreground.strategy.optimize(parse(NEXT_QUERY), foreground.statistics,
 					EmptyBindingSet.getInstance());
-			assertEquals("USE_AND_REFRESH", stale.getStringMetricPlanned("optimizer.planCacheLookupOutcome"),
-					"actual full family must enter detached refresh\n" + diagnostic(stale));
-			TupleExpr settled = LmdbPlannerAwait.awaitDetachedPlanRefreshPlan(() -> foreground.strategy.optimize(
-					parse(NEXT_QUERY), foreground.statistics, EmptyBindingSet.getInstance()));
-			assertUnlearnedPlan(settled);
+			assertNull(replanned.getStringMetricPlanned("optimizer.planCacheLookupOutcome"),
+					"changed optional evidence must not be served from the cache\n" + diagnostic(replanned));
+			assertLearnedPlan(replanned);
+			TupleExpr hit = foreground.strategy.optimize(parse(NEXT_QUERY), foreground.statistics,
+					EmptyBindingSet.getInstance());
+			assertEquals("true", hit.getStringMetricPlanned(PIPELINE_HIT), diagnostic(hit));
+			assertLearnedPlan(hit);
 		}
 	}
 

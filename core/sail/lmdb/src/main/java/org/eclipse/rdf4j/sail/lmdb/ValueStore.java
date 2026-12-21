@@ -156,6 +156,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.OwnedValueCapturer;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource.StatementInputLookup;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LeftJoinQueryEvaluationStep.ReplayValueCapturer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderMemory;
+import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
@@ -4281,6 +4282,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	/** Inert test seam: the term-index maintenance worker is about to claim the writer for one batch. */
+	void beforeTermIndexMaintenanceForTest() throws InterruptedException {
+	}
+
 	private boolean claimTermMaintenanceWriter() throws InterruptedException {
 		synchronized (writerAdmission) {
 			while (!termIndexMaintenanceCancelled && !shuttingDown
@@ -4323,6 +4328,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				if (batch != null) {
 					observeTermIndexMaintenance("copy-read");
 				}
+				beforeTermIndexMaintenanceForTest();
 				if (!claimTermMaintenanceWriter()) {
 					return;
 				}
@@ -5452,7 +5458,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private ValueResolutionScope captureResolutionScope(boolean oldestProtected, boolean borrowedRevision) {
 		while (true) {
 			if (Thread.currentThread().isInterrupted()) {
-				throw new SailException("Interrupted while capturing dictionary identity");
+				throw new InterruptedSailException("Interrupted while capturing dictionary identity");
 			}
 			ValueStoreRevision.Lazy anchor = currentReadRevision(LmdbValue.UNKNOWN_ID);
 			EpochReservation reservation = oldestProtected ? lazyRevisions.reserveOldestProtected()
@@ -7051,7 +7057,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				for (int i = 0; i < length; i++) {
 					long id = ids[offset + i];
 					long datatypeId = -1L;
-					if (ValueIds.getIdType(id) == ValueIds.T_LITERAL) {
+					int idType = ValueIds.getIdType(id);
+					// Same literal-reference test as the single-id lookup: core-datatype literals (language and
+					// xsd:* literals of format 7) carry the T_CORE_LITERAL tag and are stored like any other literal.
+					if (idType == ValueIds.T_LITERAL || idType == ValueIds.T_CORE_LITERAL) {
 						if (overlay != null && overlay.visitRecord(id, header)) {
 							datatypeId = header
 									.kind() == org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordView.Kind.LITERAL
@@ -17592,6 +17601,20 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	DeferredRetirementReset deferRetirementReset() throws IOException {
 		return new DeferredRetirementReset();
+	}
+
+	/**
+	 * Inert seam between two bounded batches of the durable retirement drain (after one batch, before the next check).
+	 */
+	void betweenDurableRetirementBatchesForTest() {
+	}
+
+	/** Inert seam at the start of one retirement recovery batch, before its horizon is read and publication taken. */
+	void beforeDurableRetirementBatchForTest() {
+	}
+
+	/** Inert seam after the durable retirement drain task has left its loop and cleared its ownership. */
+	void durableRetirementDrainEndedForTest() {
 	}
 
 	/** Inert seam immediately before deferred overlay invalidation. */

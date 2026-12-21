@@ -14,7 +14,6 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -28,7 +27,6 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
-import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
@@ -87,7 +85,7 @@ public class LmdbContextFunctionPlanReuseTest {
 			registry.add(replacement);
 			assertEquals(23, evaluateSingle(conn, query, "n"), "a new invocation sees its replacement's constant");
 			registry.remove(replacement);
-			assertThrows(QueryEvaluationException.class, () -> evaluateSingle(conn, query, "n"));
+			assertUnbound(conn, query, "n", "a removed function must not replay the value folded for it");
 		} finally {
 			registry.remove(replacement);
 			previous.ifPresent(registry::add);
@@ -145,7 +143,7 @@ public class LmdbContextFunctionPlanReuseTest {
 			registry.add(new RegisteredValue(uri, 37));
 			assertEquals(37L, evaluateSingle(conn, folded, "n"));
 			registry.remove(builtin);
-			assertThrows(QueryEvaluationException.class, () -> evaluateSingle(conn, query, "n"));
+			assertUnbound(conn, query, "n", "a removed built-in must not replay its cached plan's result");
 			registry.add(builtin);
 			assertEquals(4L, evaluateSingle(conn, query, "n"));
 		} finally {
@@ -194,6 +192,18 @@ public class LmdbContextFunctionPlanReuseTest {
 					"warm executions must not reuse the cold execution's folded tick, got " + counts);
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	/**
+	 * An unregistered function is a failed invocation (the row stays, the projected value is unbound) unless the legacy
+	 * {@code org.eclipse.rdf4j.query.failOnUnknownFunction} handling is enabled: {@code UnregisteredFunctionException}.
+	 */
+	private static void assertUnbound(SailRepositoryConnection conn, String query, String name, String message) {
+		try (TupleQueryResult result = conn.prepareTupleQuery(query).evaluate()) {
+			assertTrue(result.hasNext(), "one result row expected");
+			assertEquals(null, result.next().getValue(name), message);
+			assertTrue(!result.hasNext(), "exactly one result row expected");
 		}
 	}
 

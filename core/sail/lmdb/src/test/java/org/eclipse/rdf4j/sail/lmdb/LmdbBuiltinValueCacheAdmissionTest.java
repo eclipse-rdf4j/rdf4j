@@ -84,8 +84,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** Admission contracts for immutable RDF4J built-ins and caller-owned value capabilities. */
+// A planning cut by the 2 ms wall clock is not published (the cold first planning of a JVM is); the work clock makes
+// the search outcome repeatable.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbBuiltinValueCacheAdmissionTest {
 	private static final SimpleValueFactory SIMPLE = SimpleValueFactory.getInstance();
 	private static final AbstractValueFactory GENERIC = new AbstractValueFactory() {
@@ -593,6 +597,9 @@ class LmdbBuiltinValueCacheAdmissionTest {
 				.setNativeEvaluationEnabled(true)
 				.setSketchEstimatorEnabled(false)
 				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
+				// Foreground filter sampling reads under a wall clock; a cut sample (the cold first planning of a JVM)
+				// makes the planning unreproducible and it is not published. The cache expectations do not need it.
+				.setOptimizerSamplingEnabled(false)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL);
@@ -608,17 +615,28 @@ class LmdbBuiltinValueCacheAdmissionTest {
 					store.getDirectAdjacencyReadinessDescription());
 			List<Map<String, Long>> bags = new ArrayList<>();
 			List<String> cacheHits = new ArrayList<>();
-			for (int iteration = 1; iteration <= 2; iteration++) {
+			List<String> lookups = new ArrayList<>();
+			// Fresh parses in a row end up sharing one cached plan: the first sighting of a key is only recorded, the
+			// second publishes the plan and the third is served from it. An execution in between moves the learned
+			// filter state the lookup is stamped with (replanned on purpose, 437fd596ea), so the rows are read
+			// afterwards.
+			for (int iteration = 1; iteration <= 3; iteration++) {
 				try (var connection = repository.getConnection()) {
 					TupleQuery query = connection.prepareTupleQuery(QUERY);
 					query.setIncludeInferred(includeInferred);
 					TupleExpr plan = (TupleExpr) query.explain(Explanation.Level.Optimized).tupleExpr();
-					String pipelineHit = plannedMetric(plan, "optimizer.pipelinePlanCacheHit");
-					cacheHits.add(pipelineHit);
+					cacheHits.add(plannedMetric(plan, "optimizer.pipelinePlanCacheHit"));
+					lookups.add("outcome=" + plannedMetric(plan, "optimizer.planCacheLookupOutcome") + " reason="
+							+ plannedMetric(plan, "optimizer.planCacheRefreshReason"));
+				}
+			}
+			for (int iteration = 1; iteration <= 2; iteration++) {
+				try (var connection = repository.getConnection()) {
+					TupleQuery query = connection.prepareTupleQuery(QUERY);
+					query.setIncludeInferred(includeInferred);
 					bags.add(readBag(query));
-					System.err.println(
-							"BUILTIN_VALUE_CACHE includeInferred=" + includeInferred + " iteration=" + iteration
-									+ " pipelineHit=" + pipelineHit + " bag=" + bags.getLast());
+					System.err.println("BUILTIN_VALUE_CACHE includeInferred=" + includeInferred + " iteration="
+							+ iteration + " pipelineHit=" + cacheHits.get(iteration - 1) + " bag=" + bags.getLast());
 				}
 			}
 			assertEquals(bags.get(0), bags.get(1), "fresh equivalent parsed queries must return equal result bags");
@@ -630,7 +648,8 @@ class LmdbBuiltinValueCacheAdmissionTest {
 			}
 			assertEquals(expected, bags.get(0), "explicit and inferred source results must match their selected plane");
 			assertFalse("true".equals(cacheHits.get(0)), "first execution should not be a warm cache hit");
-			assertEquals("true", cacheHits.get(1), "the second fresh parsed query must hit the pipeline cache");
+			assertEquals("true", cacheHits.get(2),
+					"the third fresh parsed query must hit the pipeline cache. lookups=" + lookups);
 		} finally {
 			repository.shutDown();
 		}

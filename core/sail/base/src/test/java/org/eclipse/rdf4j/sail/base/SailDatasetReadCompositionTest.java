@@ -169,7 +169,8 @@ class SailDatasetReadCompositionTest {
 		Leaf old = new Leaf("old");
 		Leaf replacement = new Leaf("replacement");
 		AtomicInteger acquisitions = new AtomicInteger();
-		SailSourceBranch branch = new SailSourceBranch(new Backing(
+		// Generations are retired by the branch that coordinates writes; the plain branch has no such hook.
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(new Backing(
 				() -> acquisitions.getAndIncrement() == 0 ? old : replacement), new DynamicModelFactory(), false);
 		try (branch; SailDataset first = branch.dataset(IsolationLevels.SNAPSHOT)) {
 			branch.retireSnapshotsPreservingBorrowers();

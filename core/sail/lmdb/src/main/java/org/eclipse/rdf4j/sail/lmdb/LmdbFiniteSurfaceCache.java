@@ -39,6 +39,7 @@ final class LmdbFiniteSurfaceCache {
 	private final Map<CorrelatedSurfaceCacheKey, Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate>> correlations = new HashMap<>();
 	private final Map<FiniteDerivedSurfaceCacheKey, Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate>> derived = new HashMap<>();
 	private final Map<FiniteDerivedPrefixCacheKey, FiniteRelationEstimate> derivedPrefixes = new HashMap<>();
+	private final Map<FiniteDerivedSurfaceCacheKey, Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate>> wholeSets = new HashMap<>();
 	private final LmdbFiniteJoinSurfaceEstimator.ScanBudget scanBudget = LmdbFiniteJoinSurfaceEstimator
 			.newScanBudget();
 
@@ -88,6 +89,15 @@ final class LmdbFiniteSurfaceCache {
 		}
 		correlations.put(key, result);
 		return result;
+	}
+
+	/** The join of the prefix factors and {@code factor} as one whole set, with a scan allowance of its own. */
+	Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> estimateWholeSet(List<TupleExpr> prefixFactors,
+			TupleExpr factor, Map<String, Set<Value>> finiteBindingValues) {
+		FiniteDerivedSurfaceCacheKey key = FiniteDerivedSurfaceCacheKey.of(prefixFactors, factor,
+				finiteBindingValues, scope);
+		return wholeSets.computeIfAbsent(key, ignored -> estimator.estimate(prefixFactors, factor,
+				finiteBindingValues, LmdbFiniteJoinSurfaceEstimator.newWholeSetScanBudget()));
 	}
 
 	Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> estimateDerived(List<TupleExpr> prefixFactors,

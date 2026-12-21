@@ -63,6 +63,7 @@ import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
@@ -80,6 +81,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.StrictEvaluationStrategy;
@@ -784,6 +786,102 @@ class PackedInputFrameContractTest {
 	}
 
 	@Test
+	void aScopeChangingJoinOrOptionalIsTheDestinationOfItsRightArmGate() {
+		// The flag marks the join as the root of a nested group, where the filter was pushed from the group's own
+		// FILTER: the join that supplies the gate's names is where the gate belongs.
+		for (boolean optional : List.of(false, true)) {
+			TupleExpr source;
+			if (optional) {
+				LeftJoin leftJoin = new LeftJoin(values("u", "1", "2", "2", "3"), parameterized(values("x", "1", "2")));
+				leftJoin.setVariableScopeChange(true);
+				source = leftJoin;
+			} else {
+				Join join = new Join(values("u", "1", "2", "2", "3"), parameterized(values("x", "1", "2")));
+				join.setVariableScopeChange(true);
+				source = join;
+			}
+			List<String> expected = optional
+					? List.of("u=\"1\"|x=\"1\"", "u=\"2\"|x=\"2\"", "u=\"2\"|x=\"2\"", "u=\"3\"")
+					: List.of("u=\"1\"|x=\"1\"", "u=\"2\"|x=\"2\"", "u=\"2\"|x=\"2\"");
+			assertEquals(expected, evaluate(source, null), "original rows, optional=" + optional);
+			assertPackedRoutes(source, expected);
+		}
+	}
+
+	@Test
+	void aScopeChangingJoinThatDoesNotSupplyTheNamesIsNeverCrossed() {
+		// u comes from outside the nested group: lifting the gate over the group root would show it the outer row.
+		Join group = new Join(values("w", "a"), parameterized(values("x", "1", "2")));
+		group.setVariableScopeChange(true);
+		TupleExpr source = new Join(values("u", "1", "2"), group);
+		assertThrows(UnsupportedCascadesOperatorException.class, () -> PackedQueryCodec.encodeForPlanning(source),
+				"the supplier is beyond the scope boundary");
+		LeftJoin optionalGroup = new LeftJoin(values("w", "a"), parameterized(values("x", "1", "2")));
+		optionalGroup.setVariableScopeChange(true);
+		TupleExpr optionalSource = new Join(values("u", "1", "2"), optionalGroup);
+		assertThrows(UnsupportedCascadesOperatorException.class,
+				() -> PackedQueryCodec.encodeForPlanning(optionalSource),
+				"the supplier is beyond the scope boundary of an OPTIONAL group");
+	}
+
+	@Test
+	void aGateInTheLeftArmOfAnOptionalMovesUpToTheOptionalThatSuppliesIt() {
+		// ?s p ?v OPTIONAL { ?s q ?w FILTER(?w > ?v) OPTIONAL { ?s r ?z } }: the pipeline pushed the filter into the
+		// left arm of the inner OPTIONAL; its names come from the outer left side.
+		LeftJoin inner = new LeftJoin(parameterized(values("x", "1", "2")), values("y", "k"));
+		TupleExpr source = new LeftJoin(values("u", "1", "2", "3"), inner);
+		List<String> expected = List.of("u=\"1\"|x=\"1\"|y=\"k\"", "u=\"2\"|x=\"2\"|y=\"k\"", "u=\"3\"");
+		assertEquals(expected, evaluate(source, null));
+		assertPackedRoutes(source, expected);
+		// the same gate below a plain join supplies by the join
+		TupleExpr joined = new Join(values("u", "1", "2", "3"),
+				new LeftJoin(parameterized(values("x", "1", "2")), values("y", "k")));
+		assertPackedRoutes(joined, List.of("u=\"1\"|x=\"1\"|y=\"k\"", "u=\"2\"|x=\"2\"|y=\"k\""));
+	}
+
+	@Test
+	void aGateInTheLeftArmOfAnOptionalDoesNotMoveOverNamesTheRightArmIntroduces() {
+		// The gate also tests !BOUND(?z); ?z only exists above the OPTIONAL, where the right arm has bound it.
+		Filter gate = new Filter(values("x", "1"), new And(new Compare(Var.of("x"), Var.of("u")),
+				new Not(new Bound(Var.of("z")))));
+		gate.setVariableScopeChange(false);
+		gate.setRequiredInputBindingNames(Set.of("u"));
+		TupleExpr source = new Join(values("u", "1"), new LeftJoin(gate,
+				new Extension(new SingletonSet(), new ExtensionElem(new ValueConstant(VF.createLiteral("k")), "z"))));
+		assertEquals(List.of("u=\"1\"|x=\"1\"|z=\"k\""), evaluate(source, null));
+		Filter above = new Filter(new LeftJoin(values("x", "1"), new Extension(new SingletonSet(),
+				new ExtensionElem(new ValueConstant(VF.createLiteral("k")), "z"))),
+				new And(new Compare(Var.of("x"), Var.of("u")), new Not(new Bound(Var.of("z")))));
+		assertEquals(List.of(), evaluate(new Join(values("u", "1"), above), null),
+				"moving the gate above the OPTIONAL would drop the matched row");
+		assertThrows(UnsupportedCascadesOperatorException.class, () -> PackedQueryCodec.encodeForPlanning(source));
+	}
+
+	@Test
+	void aGateInTheLeftArmOfAScopeChangingOptionalIsNotMovedOutOfItsGroup() {
+		LeftJoin group = new LeftJoin(parameterized(values("x", "1", "2")), values("y", "k"));
+		group.setVariableScopeChange(true);
+		TupleExpr source = new Join(values("u", "1", "2"), group);
+		assertThrows(UnsupportedCascadesOperatorException.class, () -> PackedQueryCodec.encodeForPlanning(source));
+	}
+
+	@Test
+	void aPromisedInputTheConditionNoLongerReadsIsDroppedAndAReadOneStillNeedsItsSupplier() {
+		// An optimizer replaced ?u by its constant value in the condition and kept the promise. Nothing supplies u.
+		Filter stale = new Filter(values("x", "1", "2"),
+				new Compare(Var.of("x"), new ValueConstant(VF.createLiteral("1"))));
+		stale.setVariableScopeChange(false);
+		stale.setRequiredInputBindingNames(Set.of("u"));
+		TupleExpr source = new LeftJoin(values("t", "a"), stale);
+		List<String> expected = List.of("t=\"a\"|x=\"1\"");
+		assertEquals(expected, evaluate(source, null));
+		assertPackedRoutes(source, expected);
+		// the same position with a condition that reads u must still be refused
+		TupleExpr reading = new LeftJoin(values("t", "a"), parameterized(values("x", "1", "2")));
+		assertThrows(UnsupportedCascadesOperatorException.class, () -> PackedQueryCodec.encodeForPlanning(reading));
+	}
+
+	@Test
 	void earlierAbsentScalarReadsCannotAcquireValuesFromLaterJoinFactors() {
 		for (String later : List.of("VALUES ?y { \"v\" }", "{ VALUES ?y { \"v\" } } UNION { VALUES ?y { \"w\" } }")) {
 			TupleExpr source = PackedPlanDifferentialSupport.parse("SELECT * WHERE { VALUES ?x { \"1\" \"2\" \"3\" } "
@@ -1109,6 +1207,12 @@ class PackedInputFrameContractTest {
 	private static FederatedServiceResolver serviceResolver() {
 		FederatedService remote = mock(FederatedService.class);
 		when(remote.ask(any(Service.class), any(BindingSet.class), anyString())).thenReturn(true);
+		// The evaluator passes its context; the context overload of the interface defaults to the context-free one.
+		when(remote.ask(any(), any(), any(), any(ServiceEvaluationContext.class))).thenCallRealMethod();
+		when(remote.select(any(), any(), any(), any(), any(ServiceEvaluationContext.class))).thenCallRealMethod();
+		// The evaluator passes its context; the context overload of the interface defaults to the context-free one.
+		when(remote.ask(any(), any(), any(), any(ServiceEvaluationContext.class))).thenCallRealMethod();
+		when(remote.select(any(), any(), any(), any(), any(ServiceEvaluationContext.class))).thenCallRealMethod();
 		when(remote.select(any(Service.class), anySet(), any(BindingSet.class), anyString())).thenAnswer(invocation -> {
 			BindingSet bindings = invocation.getArgument(2);
 			assertEquals(VF.createIRI("urn:remote"), bindings.getValue("endpoint"));

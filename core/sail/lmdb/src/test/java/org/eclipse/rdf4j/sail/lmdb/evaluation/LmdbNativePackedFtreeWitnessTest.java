@@ -31,7 +31,6 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
-import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -304,10 +303,12 @@ public class LmdbNativePackedFtreeWitnessTest {
 						assertThat(AdjacencyIntersectionProbe.ACTIVE_PROBES.get()).isZero();
 					}
 					Explanation explanation = forced.explain(Explanation.Level.Telemetry);
-					assertThat(String.valueOf(explanation))
-							.contains("nativeExecutionPath=" + PACKED_STRATEGY)
-							.contains("nativeOnePassPackedRegionsOpenedActual");
-					assertThat(hasPositiveOnePassPackedOpens(explanation.toGenericPlanNode())).isTrue();
+					// The plan keeps its EXISTS / NOT EXISTS witness as a MultiJoin filter over replay-safe patterns,
+					// so the
+					// ordinary packed route opens its regions. The one-pass COUNT route
+					// (LmdbNativePackedAlgebraAggregate.onePass)
+					// exists for plans that are not replay-safe and is not entered here: its counter is absent by rule.
+					assertWitnessRanOnTheOrdinaryPackedRoute(explanation);
 					assertThat(AdjacencyIntersectionProbe.ACTIVE_PROBES.get()).isZero();
 				}
 			}
@@ -352,8 +353,7 @@ public class LmdbNativePackedFtreeWitnessTest {
 							.hasMessageContaining("never a candidate");
 				}
 				Explanation explanation = forced.explain(Explanation.Level.Telemetry);
-				assertThat(String.valueOf(explanation)).contains("nativeExecutionPath=" + PACKED_STRATEGY);
-				assertThat(hasPositiveOnePassPackedOpens(explanation.toGenericPlanNode())).isTrue();
+				assertWitnessRanOnTheOrdinaryPackedRoute(explanation);
 				assertThat(AdjacencyIntersectionProbe.ACTIVE_PROBES.get()).isZero();
 				assertThatThrownBy(() -> QueryResults.asList(ineligible.evaluate()))
 						.isInstanceOf(QueryEvaluationException.class)
@@ -406,11 +406,14 @@ public class LmdbNativePackedFtreeWitnessTest {
 					assertThat(((Literal) expected.getFirst().getValue("n")).longValue()).isEqualTo(handRows);
 					assertThat(((Literal) expected.getFirst().getValue("c")).longValue()).isEqualTo(PATIENTS);
 					assertThat(QueryResults.asList(ordinary.evaluate())).containsExactlyElementsOf(expected);
-					assertThatThrownBy(() -> QueryResults.asList(forced.evaluate()))
-							.isInstanceOf(QueryEvaluationException.class)
-							.hasMessage("LMDB execution strategy '" + PACKED_STRATEGY
-									+ "' could not be forced at row/join dispatch: it was never a candidate for this query's "
-									+ "shape at this decision point (its structural precondition was not met).");
+					// The packed route serves LeftJoin, Union and Extension plans since the #6616 merge of 2026-12-11
+					// (see
+					// LmdbNativeFactorAlgebra.candidate), so forcing it is no longer refused for this shape: the rows
+					// it
+					// serves must be the independent oracle's, duplicates and UNDEF included.
+					assertThat(QueryResults.asList(forced.evaluate())).containsExactlyElementsOf(expected);
+					assertThat(String.valueOf(forced.explain(Explanation.Level.Telemetry)))
+							.contains("nativeExecutionPath=" + PACKED_STRATEGY);
 					assertThat(AdjacencyIntersectionProbe.ACTIVE_PROBES.get()).isZero();
 				}
 			}
@@ -419,20 +422,11 @@ public class LmdbNativePackedFtreeWitnessTest {
 		}
 	}
 
-	private static boolean hasPositiveOnePassPackedOpens(GenericPlanNode node) {
-		Long opened = node.getLongMetricActual("nativeOnePassPackedRegionsOpenedActual");
-		if (opened != null && opened > 0L) {
-			return true;
-		}
-		List<GenericPlanNode> children = node.getPlans();
-		if (children != null) {
-			for (GenericPlanNode child : children) {
-				if (hasPositiveOnePassPackedOpens(child)) {
-					return true;
-				}
-			}
-		}
-		return false;
+	private static void assertWitnessRanOnTheOrdinaryPackedRoute(Explanation explanation) {
+		assertThat(String.valueOf(explanation))
+				.contains("nativeExecutionPath=" + PACKED_STRATEGY)
+				.contains("filterDepths=[")
+				.doesNotContain("nativeOnePassPackedRegionsOpenedActual");
 	}
 
 	private static SailRepository independentWitnessMemory() {

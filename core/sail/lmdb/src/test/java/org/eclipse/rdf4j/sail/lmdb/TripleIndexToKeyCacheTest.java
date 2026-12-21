@@ -149,12 +149,10 @@ class TripleIndexToKeyCacheTest {
 		TripleIndex laterIndex = new FixedScoreTripleIndex(tripleStore, "posc", 0, true);
 		tripleStore.endTransaction(true);
 
-		List<TripleIndex> indexes = getIndexes();
-		indexes.clear();
-		indexes.add(perfectIndex);
-		indexes.add(laterIndex);
-
-		assertSame(perfectIndex, tripleStore.getBestIndex(1L, 2L, 3L, 0L));
+		// The store's own index list is immutable and its per-mask choice is precomputed from it when an index
+		// generation is built (GH-6260, 52992a2ee8); the scoring loop that stops at a perfect score is the static
+		// selector that computes those choices, so it is exercised directly on an ordered list.
+		assertSame(perfectIndex, TripleIndex.getBestIndex(List.of(perfectIndex, laterIndex), 1L, 2L, 3L, 0L));
 	}
 
 	private int expectedPatternScore(String fieldSequence, long subj, long pred, long obj, long context) {
@@ -173,13 +171,6 @@ class TripleIndexToKeyCacheTest {
 			score++;
 		}
 		return score;
-	}
-
-	@SuppressWarnings("unchecked")
-	private List<TripleIndex> getIndexes() throws Exception {
-		Field indexesField = TripleStore.class.getDeclaredField("indexes");
-		indexesField.setAccessible(true);
-		return (List<TripleIndex>) indexesField.get(tripleStore);
 	}
 
 	private static class FixedScoreTripleIndex extends TripleIndex {

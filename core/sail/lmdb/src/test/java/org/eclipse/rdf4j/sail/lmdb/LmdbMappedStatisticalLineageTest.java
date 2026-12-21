@@ -86,10 +86,17 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
+// These tests pin the mapped Frontier program's evidence ownership, source and fusion labels. A small finite domain is
+// otherwise counted exactly (lmdb-finite-domain-exact-count, LmdbFiniteDomainExactCountTest), which replaces those labels.
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.finiteDomainExactCount", value = "false")
 @Timeout(60)
 class LmdbMappedStatisticalLineageTest {
 

@@ -181,13 +181,21 @@ class LmdbIndexMetadataCompatibilityTest {
 			connection.commit();
 			termId = ((ValueStore) repository.getValueFactory()).getId(term);
 			assertTrue(termId != LmdbValue.UNKNOWN_ID);
-			try (var snapshot = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+		}
+		var snapshot = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT);
+		try {
+			try (var connection = repository.getConnection()) {
 				connection.begin(IsolationLevels.SNAPSHOT_READ);
 				connection.remove(subject, predicate, term);
 				connection.commit();
-				assertEquals(1, QueryResults.asList(snapshot.getStatements(subject, predicate, term)).size());
 			}
+			assertEquals(1, QueryResults.asList(snapshot.getStatements(subject, predicate, term)).size());
+			// Shut down while the snapshot still pins the old revision. Releasing the last pinning reader first would
+			// wake the durable retirement drain, which races the shutdown and may reclaim the term this test retires.
+			repository.shutDown();
 		} finally {
+			snapshot.close();
+			// idempotent; reached early only when an assertion above failed
 			repository.shutDown();
 		}
 		assertTrue(LmdbCompatibilityFixtures.nativeGet(directory, "retired_ids",

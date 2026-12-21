@@ -304,8 +304,10 @@ class LmdbPlanningReadLogEncodingTest {
 		}
 	}
 
+	/** What {@code key} adds to a log that already holds the "grouped" key: strings they share are charged once. */
 	private static long keyBytes(LogicalLearningKey key) {
-		return LmdbPlanningReadLog.logicalKeyBytes(key);
+		LogicalLearningKey held = logical("grouped");
+		return LmdbPlanningReadLog.logicalKeyBytes(held, key) - LmdbPlanningReadLog.logicalKeyBytes(held);
 	}
 
 	private static FrontierLearningModel.DimensionDecision decision(FrontierLearningModel.DimensionEstimate estimate) {

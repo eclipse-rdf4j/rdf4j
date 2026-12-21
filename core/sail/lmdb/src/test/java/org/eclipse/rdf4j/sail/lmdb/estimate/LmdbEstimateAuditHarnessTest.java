@@ -53,9 +53,14 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbEstimateAuditHarnessTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
@@ -1130,12 +1135,17 @@ class LmdbEstimateAuditHarnessTest {
 	}
 
 	@Test
-	void mixedAasMedicalImpossibleNumericFilterDoesNotFallbackToPositiveRows(@TempDir File dataDir) {
-		SailRepository repository = new SailRepository(new LmdbStore(dataDir, scalarAuditConfig()));
+	void mixedAasMedicalImpossibleNumericFilterDoesNotFallbackToPositiveRows(@TempDir File dataDir) throws Exception {
+		LmdbStore store = new LmdbStore(dataDir, scalarAuditConfig());
+		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				loadMixedAuditData(connection);
+				// While the store's auxiliary maintenance still runs after the load there is no paired planning
+				// authority, the predicate range is answered UNRESTRICTED and the impossible filter is not proved
+				// empty.
+				LmdbTestUtil.awaitBackgroundMaintenance(store, 60, java.util.concurrent.TimeUnit.SECONDS);
 
 				LmdbEstimateAuditQueryCorpus.AuditQuery query = LmdbEstimateAuditQueryCorpus.generatedQueries()
 						.stream()
@@ -1161,12 +1171,16 @@ class LmdbEstimateAuditHarnessTest {
 	}
 
 	@Test
-	void orderedSliceImpossibleNumericFilterDoesNotEstimateLimitRows(@TempDir File dataDir) {
-		SailRepository repository = new SailRepository(new LmdbStore(dataDir, scalarAuditConfig()));
+	void orderedSliceImpossibleNumericFilterDoesNotEstimateLimitRows(@TempDir File dataDir) throws Exception {
+		LmdbStore store = new LmdbStore(dataDir, scalarAuditConfig());
+		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				loadMixedAuditData(connection);
+				// See the q44 test: without the wait the predicate range is answered UNRESTRICTED while the auxiliary
+				// maintenance that follows the load is still running.
+				LmdbTestUtil.awaitBackgroundMaintenance(store, 60, java.util.concurrent.TimeUnit.SECONDS);
 
 				LmdbEstimateAuditQueryCorpus.AuditQuery query = LmdbEstimateAuditQueryCorpus.generatedQueries()
 						.stream()

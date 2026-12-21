@@ -78,6 +78,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorKey.UnkeyableOperatorException;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorLearningPolicy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoRolloutProfile;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
@@ -1025,6 +1026,16 @@ final class LmdbOperatorFeedbackStats {
 		}
 	}
 
+	/** As {@code LmdbFilterSelectivityStats.recordUnpublishedStoreMutation}: stamp and observer only, evidence kept. */
+	synchronized void recordUnpublishedStoreMutation(long committedStatementMutationStamp,
+			Set<Long> predicateIds) {
+		LearnedStateObserver observer = learnedStateObserver;
+		if (observer != null) {
+			observer.storeMutationRecorded(committedStatementMutationStamp, predicateIds, MutationExtent.UNKNOWN);
+		}
+		advanceAppliedStatementMutationStamp(committedStatementMutationStamp);
+	}
+
 	synchronized void recordStoreMutation(long committedStatementMutationStamp, Set<Long> predicateIds,
 			MutationExtent extent) {
 		LearnedStateObserver observer = learnedStateObserver;
@@ -1625,14 +1636,34 @@ final class LmdbOperatorFeedbackStats {
 		if (!adaptiveEvidenceAllowed() || !LmdbPlanningGraphEvidence.allows(filter)) {
 			return null;
 		}
-		if (LmdbPlanningReadLog.recording()) {
-			// The semi/anti surfaces change only through the legacy observation path, which the legacy version counts.
-			LmdbPlanningReadLog.legacy(this, legacyPlanningVersion());
-		}
 		SemiAntiSurfaceKey key = SemiAntiSurfaceKey.from(filter, semanticKind, physicalAlgorithm);
 		if (key == null) {
 			return null;
 		}
+		SemiAntiEstimate result = semiAntiLookup(filter, key, semanticKind, physicalAlgorithm, requireFrontierOrigin);
+		if (LmdbPlanningReadLog.recording()) {
+			// The semi/anti surfaces change only through the legacy observation path. A read that found no surface
+			// under any key it asked by stays absent until one of those keys is observed; any other answer is
+			// recorded against the legacy version.
+			SemiAntiSurfaceKey exactKey = semiAntiExactSurfaceTierEnabled()
+					? SemiAntiSurfaceKey.from(filter, semanticKind, physicalAlgorithm,
+							LeoOperatorKey.ConstantMode.EXACT)
+					: null;
+			boolean absent = result == null && !semiAntiBySurface.containsKey(key)
+					&& (exactKey == null || !semiAntiBySurface.containsKey(exactKey));
+			if (absent) {
+				List<SemiAntiSurfaceKey> asked = exactKey == null || exactKey.equals(key) ? List.of(key)
+						: List.of(exactKey, key);
+				LmdbPlanningReadLog.legacyAbsent(this, new LegacyAbsence(null, List.of(), asked));
+			} else {
+				LmdbPlanningReadLog.legacy(this, legacyPlanningVersion());
+			}
+		}
+		return result;
+	}
+
+	private SemiAntiEstimate semiAntiLookup(Filter filter, SemiAntiSurfaceKey key, String semanticKind,
+			String physicalAlgorithm, boolean requireFrontierOrigin) {
 		if (semiAntiExactSurfaceTierEnabled()) {
 			SemiAntiSurfaceKey exactKey = SemiAntiSurfaceKey.from(filter, semanticKind, physicalAlgorithm,
 					LeoOperatorKey.ConstantMode.EXACT);
@@ -2418,9 +2449,21 @@ final class LmdbOperatorFeedbackStats {
 			return false;
 		}
 		long epoch = nextFeedbackEpoch();
+		boolean completeExact = completeExactObservation(
+				aggregate != null ? aggregate : EvaluationStatistics.legacyInvocationAggregateObservation(node, true));
+		long dataStamp = appliedStatementMutationStamp;
+		boolean[] changed = new boolean[1];
 		for (OperatorKey key : keys) {
-			publishPrepared(() -> learnedByOperator.computeIfAbsent(key, ignored -> new LearnedOperatorCounts())
-					.add(observation, key.abstractedSignature(), appliedFeedbackEpoch(epoch)));
+			publishPrepared(() -> {
+				LearnedOperatorCounts counts = learnedByOperator.computeIfAbsent(key,
+						ignored -> new LearnedOperatorCounts());
+				if (counts.absorbsExactRepeat(completeExact, observation, dataStamp, epoch)) {
+					// a repeat of the run's identical complete observation beyond the gate: no information
+					return;
+				}
+				counts.add(observation, key.abstractedSignature(), appliedFeedbackEpoch(epoch));
+				changed[0] = true;
+			});
 			trace("record", node, key, "actualRows=" + observation.actualRows() + ", plannedRows="
 					+ observation.plannedRows() + ", actualWorkRows=" + observation.actualWorkRows()
 					+ ", plannedWorkRows=" + observation.plannedWorkRows());
@@ -2428,9 +2471,18 @@ final class LmdbOperatorFeedbackStats {
 		updateRuleSteeringSafety(node, observation, epoch);
 		publishPrepared(() -> {
 			evictOldestIfNeeded();
-			dirty = true;
+			if (changed[0]) {
+				dirty = true;
+			}
 		});
 		return true;
+	}
+
+	/** Whether the invocation ran to exhaustion everywhere: only such an observation can repeat a fact. */
+	private static boolean completeExactObservation(InvocationAggregateObservation aggregate) {
+		return aggregate != null && aggregate.rootCompleted() && aggregate.opens() > 0L
+				&& aggregate.exhaustedOpens() == aggregate.opens() && aggregate.earlySuccesses() == 0L
+				&& aggregate.partialCloses() == 0L && aggregate.cancellations() == 0L && aggregate.failures() == 0L;
 	}
 
 	private boolean recordMultiplierOutcome(TupleExpr node, InvocationAggregateObservation aggregate) {
@@ -2511,22 +2563,33 @@ final class LmdbOperatorFeedbackStats {
 		if (!adaptiveEvidenceAllowed() || !LmdbPlanningGraphEvidence.allows(node)) {
 			return null;
 		}
-		if (LmdbPlanningReadLog.recording()) {
-			LmdbPlanningReadLog.legacy(this, legacyPlanningVersion());
-		}
+		boolean recording = LmdbPlanningReadLog.recording();
 		OperatorEstimate frontierEstimate = frontierOperatorEstimate(node, baseRows, baseWorkRows);
 		if (frontierEstimate != null) {
+			if (recording) {
+				LmdbPlanningReadLog.legacy(this, legacyPlanningVersion());
+			}
 			return frontierEstimate;
 		}
+		// A read that found nothing depends only on the evidence held for its own keys: it is recorded as that
+		// absence, not against the version of the whole legacy state (which every observed execution moves).
+		boolean frontierAbsent = recording && frontierPosteriorAbsent(node);
 		if (learnedByOperator.isEmpty()) {
 			trace("estimate-skip-empty", node, null, "");
+			if (recording) {
+				recordLegacyOperatorRead(frontierAbsent, node, keysForEstimate(node, executionMode, planningContext));
+			}
 			return null;
 		}
 		List<OperatorKey> keys = keysForEstimate(node, executionMode, planningContext);
 		if (keys.isEmpty()) {
 			trace("estimate-skip-key", node, null, "executionMode=" + executionMode);
+			if (recording) {
+				recordLegacyOperatorRead(frontierAbsent, node, keys);
+			}
 			return null;
 		}
+		boolean noEvidenceForAnyKey = true;
 		for (OperatorKey key : keys) {
 			LearnedOperatorCounts counts = learnedByOperator.get(key);
 			if (counts == null || counts.sampleCount <= 0L) {
@@ -2534,6 +2597,7 @@ final class LmdbOperatorFeedbackStats {
 						+ learnedByOperator.size());
 				continue;
 			}
+			noEvidenceForAnyKey = false;
 			if (key.generalized() && (counts.sampleCount < MIN_GENERALIZED_KEY_SAMPLES
 					|| counts.distinctGeneralizedSignatures() < MIN_GENERALIZED_DISTINCT_SIGNATURES)) {
 				trace("estimate-skip-generalized-undertrained", node, key, "executionMode=" + executionMode
@@ -2542,7 +2606,7 @@ final class LmdbOperatorFeedbackStats {
 				continue;
 			}
 			OperatorEstimate estimate = counts.estimate(node, leftRows, rightRows, baseRows, baseWorkRows,
-					key.toString(), feedbackEpoch);
+					key.toString(), feedbackEpoch, appliedStatementMutationStamp);
 			if (estimate == null || !isFiniteNonNegative(estimate.rows())
 					|| !isFiniteNonNegative(estimate.workRows())) {
 				trace("estimate-invalid", node, key, "executionMode=" + executionMode);
@@ -2550,9 +2614,184 @@ final class LmdbOperatorFeedbackStats {
 			}
 			trace("estimate-hit", node, key, "executionMode=" + executionMode + ", rows=" + estimate.rows()
 					+ ", workRows=" + estimate.workRows() + ", source=" + estimate.source());
+			if (recording) {
+				// What planning took is the key that answered and its numbers for these inputs: replayed by value.
+				LmdbPlanningReadLog.legacyOperator(this,
+						new LegacyOperatorRead(keys, node.getClass(),
+								FrontierLearningKey.parse(node.getStringMetricPlanned(FRONTIER_LEARNING_KEY))),
+						keys.indexOf(key), leftRows, rightRows, baseRows, baseWorkRows, estimate.rows(),
+						estimate.workRows());
+			}
 			return estimate;
 		}
+		if (recording) {
+			recordLegacyOperatorRead(frontierAbsent && noEvidenceForAnyKey, node, keys);
+		}
 		return null;
+	}
+
+	/** Whether the frontier model holds no output-rows posterior for the node's learning key (or the node has none). */
+	private boolean frontierPosteriorAbsent(TupleExpr node) {
+		FrontierLearningKey key = FrontierLearningKey.parse(node.getStringMetricPlanned(FRONTIER_LEARNING_KEY));
+		return key == null || frontierLearning.posterior(key, FrontierCostDimension.OUTPUT_ROWS) == null;
+	}
+
+	/**
+	 * Records an operator read that answered nothing: as the absence of evidence for its keys when that is all it
+	 * depended on, else against the legacy version.
+	 */
+	private void recordLegacyOperatorRead(boolean absent, TupleExpr node, List<OperatorKey> keys) {
+		if (absent) {
+			FrontierLearningKey frontierKey = FrontierLearningKey
+					.parse(node.getStringMetricPlanned(FRONTIER_LEARNING_KEY));
+			LmdbPlanningReadLog.legacyAbsent(this, new LegacyAbsence(frontierKey, keys, List.of()));
+		} else {
+			LmdbPlanningReadLog.legacy(this, legacyPlanningVersion());
+		}
+	}
+
+	/**
+	 * What a planning read of the legacy operator state asked by when evidence answered: the operator keys in the order
+	 * they are tried, the operator class and the Frontier learning key that was found absent. Replayed by asking again
+	 * with the recorded inputs ({@link #legacyOperatorAnswer}).
+	 */
+	record LegacyOperatorRead(List<OperatorKey> keys, Class<?> nodeClass, FrontierLearningKey frontierKey) {
+
+		/** Charges the retained key objects and their strings, each object once. */
+		void accountRetainedMemory(
+				org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount account) {
+			int reference = RetainedMemoryLayout.referenceBytes();
+			if (!account.add(this, RetainedMemoryLayout.objectBytes(3 * reference))) {
+				return;
+			}
+			accountKeys(account, keys);
+			if (frontierKey != null) {
+				frontierKey.accountRetainedMemory(account);
+			}
+		}
+
+		/** A coarse charge for the retained key objects and their strings. */
+		long retainedBytes() {
+			long bytes = 64L + 16L * keys.size();
+			for (OperatorKey key : keys) {
+				bytes += 2L * key.toString().length();
+			}
+			return frontierKey == null ? bytes : bytes + 2L * frontierKey.externalForm().length();
+		}
+	}
+
+	/**
+	 * The answer the legacy operator state gives now to a read recorded as a {@link LegacyOperatorRead}: {@code
+	 * {index of the key that answers, rows, workRows}}, or null when the Frontier model now answers first or no key
+	 * does. It applies the conditions {@link #estimate} applies, so a changed answer is a changed read.
+	 */
+	synchronized double[] legacyOperatorAnswer(LegacyOperatorRead read, double leftRows, double rightRows,
+			double baseRows, double baseWorkRows) {
+		if (!adaptiveEvidenceAllowed()) {
+			// planning (estimate) reads nothing then, so a read that took a value is changed
+			return null;
+		}
+		if (read.frontierKey() != null
+				&& frontierLearning.posterior(read.frontierKey(), FrontierCostDimension.OUTPUT_ROWS) != null) {
+			return null;
+		}
+		for (int index = 0; index < read.keys().size(); index++) {
+			OperatorKey key = read.keys().get(index);
+			LearnedOperatorCounts counts = learnedByOperator.get(key);
+			if (counts == null || counts.sampleCount <= 0L) {
+				continue;
+			}
+			if (key.generalized() && (counts.sampleCount < MIN_GENERALIZED_KEY_SAMPLES
+					|| counts.distinctGeneralizedSignatures() < MIN_GENERALIZED_DISTINCT_SIGNATURES)) {
+				continue;
+			}
+			OperatorEstimate estimate = counts.estimate(read.nodeClass(), leftRows, rightRows, baseRows,
+					baseWorkRows, key.toString(), feedbackEpoch, appliedStatementMutationStamp);
+			if (estimate == null || !isFiniteNonNegative(estimate.rows())
+					|| !isFiniteNonNegative(estimate.workRows())) {
+				continue;
+			}
+			return new double[] { index, estimate.rows(), estimate.workRows() };
+		}
+		return null;
+	}
+
+	/**
+	 * What a planning read of the legacy operator state looked up and found no evidence for: the frontier learning key
+	 * and the operator and semi/anti surface keys it asked by. Replayed by looking the same keys up again.
+	 */
+	/** Charges a list of keys: the list, and each operator key with its strings; another key by its text. */
+	private static void accountKeys(
+			org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount account,
+			List<?> keys) {
+		if (keys == null || keys.isEmpty()) {
+			return;
+		}
+		account.add(keys, RetainedMemoryLayout.objectBytes(8 + RetainedMemoryLayout.referenceBytes())
+				+ RetainedMemoryLayout.arrayBytes(keys.size(), RetainedMemoryLayout.referenceBytes()));
+		for (Object key : keys) {
+			if (key instanceof OperatorKey operatorKey) {
+				if (account.add(operatorKey,
+						RetainedMemoryLayout.objectBytes(7 * RetainedMemoryLayout.referenceBytes()))) {
+					for (String text : new String[] { operatorKey.operatorType(), operatorKey.fingerprint(),
+							operatorKey.leftBindings(), operatorKey.rightBindings(), operatorKey.sharedBindings(),
+							operatorKey.displayBindings(), operatorKey.abstractedSignature() }) {
+						account.add(text, RetainedMemoryLayout.stringBytes(text));
+					}
+				}
+			} else if (key != null) {
+				account.add(key, 64L + 2L * key.toString().length());
+			}
+		}
+	}
+
+	record LegacyAbsence(FrontierLearningKey frontierKey, List<?> operatorKeys, List<?> semiAntiKeys) {
+
+		/** Charges the retained key objects and their strings, each object once. */
+		void accountRetainedMemory(
+				org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount account) {
+			int reference = RetainedMemoryLayout.referenceBytes();
+			if (!account.add(this, RetainedMemoryLayout.objectBytes(3 * reference))) {
+				return;
+			}
+			accountKeys(account, operatorKeys);
+			accountKeys(account, semiAntiKeys);
+			if (frontierKey != null) {
+				frontierKey.accountRetainedMemory(account);
+			}
+		}
+
+		/** A coarse charge for the retained key objects and their strings. */
+		long retainedBytes() {
+			long bytes = 64L + 16L * (operatorKeys.size() + semiAntiKeys.size());
+			for (Object key : operatorKeys) {
+				bytes += 2L * key.toString().length();
+			}
+			for (Object key : semiAntiKeys) {
+				bytes += 2L * key.toString().length();
+			}
+			return frontierKey == null ? bytes : bytes + 2L * frontierKey.externalForm().length();
+		}
+	}
+
+	/** Whether every key of a recorded absence is still without evidence. */
+	synchronized boolean legacyStillAbsent(LegacyAbsence absence) {
+		if (absence.frontierKey() != null
+				&& frontierLearning.posterior(absence.frontierKey(), FrontierCostDimension.OUTPUT_ROWS) != null) {
+			return false;
+		}
+		for (Object key : absence.operatorKeys()) {
+			LearnedOperatorCounts counts = learnedByOperator.get(key);
+			if (counts != null && counts.sampleCount > 0L) {
+				return false;
+			}
+		}
+		for (Object key : absence.semiAntiKeys()) {
+			if (semiAntiBySurface.containsKey(key)) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private OperatorEstimate frontierOperatorEstimate(TupleExpr node, double baseRows, double baseWorkRows) {
@@ -4528,6 +4767,63 @@ final class LmdbOperatorFeedbackStats {
 		private LeoConfidenceModel confidenceModel = LeoConfidenceModel.empty();
 		private final Set<String> generalizedSignatures = new HashSet<>();
 		private long lastObservedEpoch;
+		/**
+		 * The run of identical complete observations (their execution-derived numbers, bit for bit, on one data stamp)
+		 * that ends in the latest one; mirrors FrontierLearningModel's MutableStatistics.noteExactRun and
+		 * LmdbFilterSelectivityStats' noteExactRun. Not persisted: a reopened store starts a new run.
+		 */
+		private int runLength;
+		private long runStamp;
+		private long[] runTuple;
+		/** Exactly one observation of the run, held while the run stands at the gate: the fact the estimate reads. */
+		private LearnedOperatorCounts runCounts;
+
+		/**
+		 * Notes an observation in the run; true when it repeats the run beyond the gate's minimum, so it adds nothing.
+		 * An observation that is not complete exact, that differs or that was made on other data restarts the run.
+		 * Always false when the exact-repeat mode is OFF.
+		 */
+		boolean absorbsExactRepeat(boolean completeExact, OperatorObservation observation, long dataStamp,
+				long epoch) {
+			if (FrontierLearningModel.exactRepeatMode() == FrontierLearningModel.ExactRepeatMode.OFF) {
+				return false;
+			}
+			if (!completeExact) {
+				runLength = 0;
+				runCounts = null;
+				return false;
+			}
+			long[] tuple = { Double.doubleToLongBits(observation.actualRows()),
+					Double.doubleToLongBits(observation.actualWorkRows()),
+					Double.doubleToLongBits(observation.leftRows()), Double.doubleToLongBits(observation.rightRows()),
+					Double.doubleToLongBits(observation.leftRowsWithMatch()),
+					Double.doubleToLongBits(observation.emptyProbeCount()),
+					Double.doubleToLongBits(observation.maxRightRowsPerLeft()),
+					Double.doubleToLongBits(observation.leftBranchRows()),
+					Double.doubleToLongBits(observation.rightBranchRows()) };
+			if (runLength > 0 && dataStamp == runStamp && java.util.Arrays.equals(tuple, runTuple)) {
+				if (runLength < Integer.MAX_VALUE) {
+					runLength++;
+				}
+			} else {
+				runTuple = tuple;
+				runStamp = dataStamp;
+				runLength = 1;
+				runCounts = null;
+			}
+			if (runCounts == null && runLength >= FrontierLearningModel.minimumExactObservations()) {
+				runCounts = new LearnedOperatorCounts();
+				runCounts.add(observation, null, epoch);
+			}
+			return runLength > FrontierLearningModel.minimumExactObservations();
+		}
+
+		/** Whether the counts hold the gate's minimum of identical complete observations on the data as it is now. */
+		private boolean holdsFact(long dataStamp) {
+			return FrontierLearningModel.exactRepeatMode() == FrontierLearningModel.ExactRepeatMode.FACT
+					&& runCounts != null && runLength >= FrontierLearningModel.minimumExactObservations()
+					&& runStamp == dataStamp;
+		}
 
 		void add(OperatorObservation observation, String abstractedSignature, long epoch) {
 			sampleCount++;
@@ -4577,48 +4873,69 @@ final class LmdbOperatorFeedbackStats {
 		}
 
 		OperatorEstimate estimate(TupleExpr node, double leftRows, double rightRows, double baseRows,
-				double baseWorkRows, String feedbackKey, long currentEpoch) {
+				double baseWorkRows, String feedbackKey, long currentEpoch, long dataStamp) {
+			return estimate(node.getClass(), leftRows, rightRows, baseRows, baseWorkRows, feedbackKey, currentEpoch,
+					dataStamp);
+		}
+
+		OperatorEstimate estimate(Class<?> node, double leftRows, double rightRows, double baseRows,
+				double baseWorkRows, String feedbackKey, long currentEpoch, long dataStamp) {
+			// While a run of identical complete observations stands, the estimate is that run's observation alone,
+			// as in FrontierLearningModel.exactPosterior: older, different history is not the observed fact.
+			return holdsFact(dataStamp)
+					? runCounts.estimateOn(node, leftRows, rightRows, baseRows, baseWorkRows, feedbackKey,
+							currentEpoch, true)
+					: estimateOn(node, leftRows, rightRows, baseRows, baseWorkRows, feedbackKey, currentEpoch, false);
+		}
+
+		private OperatorEstimate estimateOn(Class<?> node, double leftRows, double rightRows, double baseRows,
+				double baseWorkRows, String feedbackKey, long currentEpoch, boolean fact) {
 			double learnedRows;
 			double learnedWorkRows;
-			if (node instanceof LeftJoin) {
+			if (LeftJoin.class.isAssignableFrom(node)) {
 				learnedRows = estimateLeftJoinRows(leftRows, baseRows);
 				learnedWorkRows = estimateProbeWorkRows(leftRows, baseWorkRows);
-			} else if (node instanceof Join) {
+			} else if (Join.class.isAssignableFrom(node)) {
 				learnedRows = estimateJoinRows(leftRows, baseRows);
 				learnedWorkRows = estimateProbeWorkRows(leftRows, baseWorkRows);
-			} else if (node instanceof Union) {
+			} else if (Union.class.isAssignableFrom(node)) {
 				learnedRows = estimateByOperatorRatio(baseRows);
 				learnedWorkRows = estimateUnionWorkRows(baseWorkRows);
-			} else if (node instanceof Difference || node instanceof Intersection) {
+			} else if (Difference.class.isAssignableFrom(node) || Intersection.class.isAssignableFrom(node)) {
 				learnedRows = estimateDifferenceRows(leftRows, baseRows);
 				learnedWorkRows = estimateByWorkRatio(baseWorkRows);
-			} else if (node instanceof ArbitraryLengthPath || node instanceof ZeroLengthPath) {
+			} else if (ArbitraryLengthPath.class.isAssignableFrom(node)
+					|| ZeroLengthPath.class.isAssignableFrom(node)) {
 				learnedRows = estimateByOperatorRatio(baseRows);
 				learnedWorkRows = estimateByWorkRatio(baseWorkRows);
 			} else {
 				return null;
 			}
 
-			double confidence = confidenceModel.sampleCount() > 0L
-					? confidenceModel.decayedConfidence(currentEpoch, CONFIDENCE_DECAY_HALF_LIFE_EPOCHS)
-					: confidence(sampleCount);
-			double correctionConfidence = correctionBlendConfidence(confidence, sampleCount, rowQErrorMax,
-					workQErrorMax, qErrorMean(rowQErrorSum, rowQErrorSampleCount),
-					qErrorMean(workQErrorSum, workQErrorSampleCount));
+			// The counts hold a run of identical complete observations of this operator on the data as it is: the
+			// ratios learned from them are the observed fact, taken whole and independent of the epoch.
+			double confidence = fact ? 1.0d
+					: confidenceModel.sampleCount() > 0L
+							? confidenceModel.decayedConfidence(currentEpoch, CONFIDENCE_DECAY_HALF_LIFE_EPOCHS)
+							: confidence(sampleCount);
+			double correctionConfidence = fact ? 1.0d
+					: correctionBlendConfidence(confidence, sampleCount, rowQErrorMax,
+							workQErrorMax, qErrorMean(rowQErrorSum, rowQErrorSampleCount),
+							qErrorMean(workQErrorSum, workQErrorSampleCount));
 			double rows = blend(baseRows, learnedRows, correctionConfidence);
 			double workRows = blend(baseWorkRows, learnedWorkRows, correctionConfidence);
 			if (!isFiniteNonNegative(workRows)) {
 				workRows = Math.max(rows, finiteOr(baseWorkRows, rows));
 			}
-			if (node instanceof LeftJoin && isFiniteNonNegative(leftRows)) {
+			if (LeftJoin.class.isAssignableFrom(node) && isFiniteNonNegative(leftRows)) {
 				rows = Math.max(leftRows, rows);
 			}
 			double rowQErrorMean = qErrorMean(rowQErrorSum, rowQErrorSampleCount);
 			double workQErrorMean = qErrorMean(workQErrorSum, workQErrorSampleCount);
 			double uncertaintyRows = uncertaintyRows(rows, workRows, rowQErrorMax, workQErrorMax, confidence);
-			String source = node instanceof LeftJoin
+			String source = LeftJoin.class.isAssignableFrom(node)
 					? LEARNED_LEFT_JOIN_SURFACE
-					: node instanceof ArbitraryLengthPath || node instanceof ZeroLengthPath
+					: ArbitraryLengthPath.class.isAssignableFrom(node) || ZeroLengthPath.class.isAssignableFrom(node)
 							? LEARNED_PROPERTY_PATH
 							: LEARNED_OPERATOR;
 			return new OperatorEstimate(rows, Math.max(rows, workRows), source, sampleCount, confidence,
