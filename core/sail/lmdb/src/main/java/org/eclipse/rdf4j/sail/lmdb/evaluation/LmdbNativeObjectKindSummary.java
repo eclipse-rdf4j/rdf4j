@@ -36,7 +36,6 @@ final class LmdbNativeObjectKindSummary {
 				row.cancellation.check();
 				try (var probe = row.source.newProbe(row.cursorCancellation());
 						var view = probe.adjacency(predicate, false)) {
-					var constant = input.constant();
 					if (view == null || input.compatibleBounds(view) == null
 							|| !view.supportsKeyEnumeration() || !view.keysImplyNonEmptyRuns()) {
 						return null;
@@ -57,10 +56,7 @@ final class LmdbNativeObjectKindSummary {
 								return null;
 							}
 							for (int i = 0; i < n; i++) {
-								long key = LmdbNativePackedCalendar.orderKey(constant.type(),
-										ValueIds.getValue(ids[i]));
-								if (LmdbNativeExpressionOps.compareOrdering(Long.compare(key, constant.key()),
-										input.op())) {
+								if (input.matchesCalendar(ids[i])) {
 									statements += weights[i];
 									objects++;
 								}

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.IOException;
 
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
@@ -29,6 +30,11 @@ final class LmdbNativePredicateProof {
 			var bounds = view.calendarBounds();
 			return bounds != null && bounds.type() == constant.type() && bounds.zone() == constant.zone() ? bounds
 					: null;
+		}
+
+		boolean matchesCalendar(long id) {
+			long key = LmdbNativePackedCalendar.orderKey(constant.type(), ValueIds.getValue(id));
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, constant.key()), op);
 		}
 
 		Selection classifyCalendar(NativeAdjacency.CalendarBounds bounds, RowState row) {
@@ -82,7 +88,7 @@ final class LmdbNativePredicateProof {
 		return constant == null ? null : new InputProof(null, constant, op);
 	}
 
-	static SlotPlan specialize(SlotPlan input, RowState row) throws IOException {
+	static SlotPlan specialize(SlotPlan input, RowState row, boolean forced) throws IOException {
 		NativeBooleanFilter filter;
 		long mask;
 		SlotPlan producers;
@@ -124,7 +130,7 @@ final class LmdbNativePredicateProof {
 			return input;
 		}
 		var proof = singleInput(filter, slot);
-		if (proof == null) {
+		if (proof == null || forced && proof.constant() == null) {
 			return input;
 		}
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
@@ -137,7 +143,19 @@ final class LmdbNativePredicateProof {
 				if (view == null) {
 					return input;
 				}
-				var accepted = classify(proof, view, row, filter, slot);
+				Selection accepted;
+				if (proof.constant() != null) {
+					var bounds = proof.compatibleBounds(view);
+					if (bounds == null) {
+						return input;
+					}
+					accepted = forced ? null : proof.classifyCalendar(bounds, row);
+					if (accepted == null) {
+						return fuseCalendar(input, producers, producer, filter, slot, proof, row);
+					}
+				} else {
+					accepted = classify(proof, view, row, filter, slot);
+				}
 				if (accepted == null) {
 					return input;
 				}
@@ -154,6 +172,91 @@ final class LmdbNativePredicateProof {
 				}
 				return input;
 			}
+		}
+	}
+
+	private static SlotPlan fuseCalendar(SlotPlan input, SlotPlan producers, PatternPlan producer,
+			NativeBooleanFilter original, int slot, InputProof proof, RowState row) {
+		long mask = 1L << slot;
+		if (producers instanceof MultiJoinPlan join) {
+			// Reordering may test the slot as soon as another pattern binds it, before the join
+			// has restricted it to the certified domain.
+			for (var child : join.children) {
+				if (child != producer && (child.producedMask() & mask) != 0) {
+					return input;
+				}
+			}
+		}
+		NativeBooleanFilter fused = new CalendarFilter(slot, proof, LmdbNativePagePredicate.compile(original, slot),
+				LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget) ? row.telemetryTarget : null);
+		if (original instanceof RecordingNativeBooleanFilter recording) {
+			fused = new RecordingNativeBooleanFilter(fused, recording.filter, recording.statistics, recording.adaptive);
+		}
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "calendarFusedFiltersActual", 1);
+		if (input instanceof MultiJoinPlan join) {
+			var prior = join.filters[0];
+			return new MultiJoinPlan(join.children, new MaskedFilter[] {
+					new MaskedFilter(fused, mask, prior.adaptive, prior.plannedDepth) });
+		}
+		return new FilterPlan(producers, fused, mask);
+	}
+
+	/** One snapshot, one mandatory stored producer. Both kernel backends bind the same primitive comparison. */
+	record CalendarFilter(int slot, InputProof proof, LmdbNativePagePredicate page, TupleExpr telemetry)
+			implements NativeBooleanFilter {
+		private boolean matches(long id) {
+			if (telemetry != null) {
+				LmdbNativeExplain.addRuntimeMetric(telemetry, "calendarFusedValuesActual", 1);
+			}
+			return proof.matchesCalendar(id);
+		}
+
+		@Override
+		public boolean accept(RowState row) {
+			return matches(row.slots[slot]);
+		}
+
+		@Override
+		public int selectBatch(NativeBatch batch, int[] selection, int count, RowState scratch) {
+			int offset = slot * batch.capacity;
+			int accepted = 0;
+			for (int i = 0; i < count; i++) {
+				int index = selection[i];
+				if (matches(batch.slots[offset + index])) {
+					selection[accepted++] = index;
+				}
+			}
+			return accepted;
+		}
+
+		@Override
+		public KernelScalar.Binding scalarBinding() {
+			return new KernelScalar.Binding(KernelScalar.Operation.TRUTH, input -> matches(input.id(slot)), null, null);
+		}
+
+		@Override
+		public NativeScalarCosts.ScalarWork scalarWork() {
+			return new NativeScalarCosts.ScalarWork(1, 0, false, 0);
+		}
+
+		@Override
+		public NativePredicateCapabilities capabilities() {
+			return new NativePredicateCapabilities(batchReadMask(), EffectClass.PURE, false, true, true, false, false);
+		}
+
+		@Override
+		public long batchReadMask() {
+			return 1L << slot;
+		}
+
+		@Override
+		public boolean parallelWorkerForkable() {
+			return true;
+		}
+
+		@Override
+		public NativeBooleanFilter forkForParallelWorker() {
+			return this;
 		}
 	}
 
@@ -186,10 +289,6 @@ final class LmdbNativePredicateProof {
 
 	static Selection classify(InputProof input, NativeAdjacency view, RowState row,
 			NativeBooleanFilter filter, int slot) {
-		if (input.constant() != null) {
-			var bounds = input.compatibleBounds(view);
-			return bounds == null ? null : input.classifyCalendar(bounds, row);
-		}
 		var proof = input.kinds();
 		var direct = classify(proof, view.literalHistogram(), false);
 		if (direct != null) {

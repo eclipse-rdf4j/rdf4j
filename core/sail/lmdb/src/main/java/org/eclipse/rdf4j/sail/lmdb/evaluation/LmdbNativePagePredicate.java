@@ -263,6 +263,9 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 
 	static LmdbNativePagePredicate compile(NativeBooleanFilter filter, int slot) {
 		filter = LmdbNativeStructuralPlan.inspect(filter);
+		if (filter instanceof LmdbNativePredicateProof.CalendarFilter calendar && calendar.slot() == slot) {
+			return calendar.page();
+		}
 		if (filter instanceof FragmentTruthFilter fragment) {
 			filter = fragment.exactFilter();
 		}

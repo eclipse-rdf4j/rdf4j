@@ -40,6 +40,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated("Changes the native engine property")
 class LmdbNativeCalendarParityTest {
@@ -51,6 +52,8 @@ class LmdbNativeCalendarParityTest {
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void temporalBoundsFollowOffsetChangesAndPreserveJoinBags(@TempDir File directory) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
@@ -131,6 +134,35 @@ class LmdbNativeCalendarParityTest {
 						assertThat(plan).as("%s at %d", filter, stage).contains("calendarRangeProofsActual=1");
 					} else if (!uniform || stage == 5 || !filter.endsWith(lower)) {
 						assertThat(plan).as("%s at %d", filter, stage).doesNotContain("calendarRangeProofsActual=");
+					}
+				}
+				for (String partial : List.of(join.replace("?o >= " + lower, "?o != " + upper),
+						"SELECT ?s ?o WHERE { ?s <urn:calendar:value> ?o FILTER (" + upper + " > ?o) }")) {
+					var prepared = actual.prepareTupleQuery(partial);
+					try (var a = prepared.evaluate(); var b = generic.prepareTupleQuery(partial).evaluate()) {
+						assertThat(QueryResults.asList(a)).as("%s at %d", partial, stage)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					if (stage == 0 && !partial.contains("urn:labels")) {
+						for (String strategy : List.of("nestedLoop", "batch", "irKernelInterpreted", "irKernel")) {
+							var forced = (SailTupleQuery) actual.prepareTupleQuery(partial);
+							forced.setForcedLmdbExecutionStrategy(strategy);
+							try (var a = forced.evaluate(); var b = generic.prepareTupleQuery(partial).evaluate()) {
+								assertThat(QueryResults.asList(a)).as(strategy)
+										.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+							}
+							assertThat(forced.explain(Explanation.Level.Telemetry).toString()).as(strategy)
+									.contains("calendarFusedValuesActual=", "nativeExecutionPath=" + strategy)
+									.doesNotContain("nativeExecutionPath=" + strategy + "Interpreted");
+						}
+					}
+					String plan = prepared.explain(Explanation.Level.Telemetry).toString();
+					if (uniform) {
+						assertThat(plan).as("%s at %d", partial, stage)
+								.contains("calendarFusedFiltersActual=1",
+										"calendarFusedValuesActual=");
+					} else {
+						assertThat(plan).as("%s at %d", partial, stage).doesNotContain("calendarFusedFiltersActual=");
 					}
 				}
 				try (var a = actual.prepareTupleQuery(join).evaluate();

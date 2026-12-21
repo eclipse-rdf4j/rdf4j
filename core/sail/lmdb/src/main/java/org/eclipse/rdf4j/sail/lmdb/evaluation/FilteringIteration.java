@@ -800,12 +800,13 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	}
 
 	NativeRowsStep specialize(RowState row) throws IOException {
-		if (forcedExecutionStrategyName() != null || LmdbNativeStrategyPreview.active() || !replaySafe
+		if (LmdbNativeStrategyPreview.active() || !replaySafe
 				|| optionalOnlyNames.length != 0 || limit == 0 || row.demand.empty()) {
 			return this;
 		}
-		var input = LmdbNativePredicateProof.specialize(arg, row);
-		if (input == arg && orderSlots.length == 0 && offset == 0 && limit < 0 && !row.encounterOrderRequired
+		boolean forced = forcedExecutionStrategyName() != null;
+		var input = LmdbNativePredicateProof.specialize(arg, row, forced);
+		if (!forced && input == arg && orderSlots.length == 0 && offset == 0 && limit < 0 && !row.encounterOrderRequired
 				&& LmdbRuntimeProperties.active().nativeRangePushdown()) {
 			input = LmdbNativeIntegerSummary.specializeRows(input, row);
 		}
