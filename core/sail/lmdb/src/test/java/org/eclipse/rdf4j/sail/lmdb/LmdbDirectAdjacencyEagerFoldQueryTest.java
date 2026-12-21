@@ -194,6 +194,70 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 		}
 	}
 
+	@Test
+	void foldAdjustsOnlyChangedLiteralWeights() throws Exception {
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "true");
+		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		repository = new SailRepository(store);
+		var p = iri("label");
+		var s = iri("subject");
+		var english = VF.createLiteral("🌲abc", "en-gb");
+		var french = VF.createLiteral("bonjour", "fr");
+		String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <" + p + "> ?o FILTER (LANG(?o) = 'en-gb') }";
+		try (var writer = repository.getConnection()) {
+			writer.begin();
+			writer.add(s, p, english);
+			writer.add(s, p, french);
+			writer.add(s, p, french, G1);
+			for (int i = 100; i < 200; i++) {
+				writer.add(s, p, VF.createLiteral("name" + i, "fr"));
+			}
+			writer.commit();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.eagerFoldingForTest(false);
+			long id;
+			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+				id = ((NativeLmdbQuerySource) dataset).idOf(p);
+			}
+			int in = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			try (var pinned = direct.acquire(backing.getTripleStore().getDataRevision())) {
+				var old = pinned.state().base();
+				long ordinal = old.bindPredicate(id);
+				assertThat(old.lexicalLengthSum(ordinal, in, old.keyDomain(ordinal, in).pageCount(), -1))
+						.isEqualTo(718);
+				assertThat(old.languages(ordinal, in).count("fr")).isEqualTo(102);
+				for (boolean swap : List.of(true, false)) {
+					writer.begin();
+					writer.remove(s, p, swap ? french : english, G1);
+					writer.add(s, p, swap ? english : french, G1);
+					writer.commit();
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					direct.consolidateNowForTest();
+					var next = direct.publishedStateForTest().base();
+					assertThat(next.languages(ordinal, in)).isNotNull();
+					assertThat(next.summaries().reweightedRoots).isEqualTo(2);
+					assertThat(next.languages(ordinal, in).count("fr")).isEqualTo(swap ? 101 : 102);
+					assertThat(next.lexicalLengthSum(ordinal, in, next.keyDomain(ordinal, in).pageCount(), -1))
+							.isEqualTo(swap ? 715 : 718);
+					assertThat(lexicalRows(writer, query).getFirst().getValue("n").stringValue())
+							.isEqualTo(swap ? "2" : "1");
+					assertThat(writer.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+							.contains("predicateLanguageCountsActual=1");
+					assertThat(old.languages(ordinal, in).count("fr")).isEqualTo(102);
+					assertThat(old.lexicalLengthSum(ordinal, in, old.keyDomain(ordinal, in).pageCount(), -1))
+							.isEqualTo(718);
+				}
+			}
+		}
+	}
+
 	private enum FoldTiming {
 		AUTOMATIC,
 		BEFORE_REVISION_BUMP,

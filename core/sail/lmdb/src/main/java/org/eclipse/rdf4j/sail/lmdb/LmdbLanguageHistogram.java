@@ -146,6 +146,43 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		return 0;
 	}
 
+	// The tag byte arrays are immutable. Charge their full size to each snapshot so either
+	// can retire first, and keep mutable weights private to the unpublished fold.
+	LmdbLanguageHistogram copyForFold(LmdbAdjacencyMemoryAccount account) {
+		var reservation = account.tryCharge(MemoryKind.JAVA_METADATA, bytes());
+		if (reservation == null) {
+			return null;
+		}
+		try {
+			var copy = new LmdbLanguageHistogram(reservation);
+			copy.keys = keys.clone();
+			copy.counts = counts.clone();
+			copy.size = size;
+			copy.total = total;
+			return copy;
+		} catch (RuntimeException | Error failure) {
+			reservation.close();
+			throw failure;
+		}
+	}
+
+	boolean adjust(byte[] tag, int length, long delta) {
+		if (length < 0 || length > 63) {
+			return false;
+		}
+		int slot = find(tag, length);
+		if (keys[slot] == null || counts[slot] <= -delta || total > Long.MAX_VALUE - Math.max(0, delta)) {
+			return false;
+		}
+		counts[slot] += delta;
+		total += delta;
+		return true;
+	}
+
+	boolean covers(long quads) {
+		return total == quads && quads > 0;
+	}
+
 	LmdbLanguageHistogram retain() {
 		owners.retain();
 		return this;

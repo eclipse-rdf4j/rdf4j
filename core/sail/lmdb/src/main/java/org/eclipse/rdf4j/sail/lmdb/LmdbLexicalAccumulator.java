@@ -157,6 +157,58 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return true;
 	}
 
+	// A fold may retain all unweighted facts when both pages contain the identical root sequence.
+	// Only the changed roots need dictionary access. Page degrees and code point counts fit in ints.
+	boolean reweight(long id, long delta, long[] words, LmdbLanguageHistogram histogram) throws IOException {
+		if (!prepare(id, false) || words[5] < 0) {
+			return false;
+		}
+		long change = delta * points;
+		if (words[5] < -change || change > Long.MAX_VALUE - words[5]) {
+			return false;
+		}
+		if (histogram != null && !histogram.adjust(tag, languageTagLength(), delta)) {
+			return false;
+		}
+		words[5] += change;
+		if (words[6] < 0 && language && tagSize == 2) {
+			int code = tagCode();
+			if (code >= 0) {
+				// The retained four need not remain the most common. A full table never proves
+				// absence, and a saturated counter remains unknown even after a deletion.
+				for (int i = 0; i < 4; i++) {
+					int word = 10 + i / 2;
+					int shift = (1 - i % 2) * 32;
+					int entry = (int) (words[word] >>> shift);
+					if (entry != 0 && (entry & 1023) == code) {
+						int limit = (1 << 22) - 1;
+						long count = entry >>> 10;
+						if (count != limit) {
+							long updated = Math.min(limit, count + delta);
+							if (updated <= 0) {
+								return false;
+							}
+							words[word] = (words[word] & ~(0xffffffffL << shift))
+									| ((updated << 10 | code) << shift);
+						}
+						break;
+					}
+				}
+			}
+		}
+		return true;
+	}
+
+	private int languageTagLength() {
+		return language ? (tagSize == 0 || directional ? -1 : tagSize) : 0;
+	}
+
+	private int tagCode() {
+		int a = tag[0] - 'a';
+		int b = tag[1] - 'a';
+		return a >= 0 && a < 26 && b >= 0 && b < 26 ? a * 26 + b : -1;
+	}
+
 	boolean accept(long id, long weight) throws IOException {
 		runWeight = weight;
 		if (weight < 0 || !prepare(id, false)) {
@@ -190,14 +242,11 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			languageMin = languageMax = 0;
 		}
 		if (languages != null && weight > 0) {
-			int length = language ? (tagSize == 0 || directional ? -1 : tagSize) : 0;
-			languages.add(tag, length, weight);
+			languages.add(tag, languageTagLength(), weight);
 		}
 		if (language && tagSize == 2 && weight > 0) {
-			int a = tag[0] - 'a';
-			int b = tag[1] - 'a';
-			if (a >= 0 && a < 26 && b >= 0 && b < 26) {
-				int code = a * 26 + b;
+			int code = tagCode();
+			if (code >= 0) {
 				if (tagWeights[code] == 0) {
 					seenTags[tagCount++] = (short) code;
 				}

@@ -314,6 +314,51 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void foldKeepsSaturatedPageWeightsUnknownAndHistogramExact(@TempDir File dir) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(2048);
+		var store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long english = store.storeValue(store.createLiteral("a🐾", "en"));
+			long french = store.storeValue(store.createLiteral("bonjour", "fr"));
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false);
+					var original = LmdbLanguageHistogram.create(account,
+							LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA)) {
+				int limit = (1 << 22) - 1;
+				worker.collectLanguages(original);
+				worker.reset();
+				assertTrue(worker.accept(english, limit - 1));
+				assertTrue(worker.accept(french, 4));
+				worker.collectLanguages(null);
+				long[] words = new long[12];
+				worker.write(words, 0);
+				assertNull(original.copyForFold(new LmdbAdjacencyMemoryAccount(1)));
+				try (var copy = original.copyForFold(account)) {
+					assertNotNull(copy);
+					assertTrue(worker.reweight(english, 3, words, copy));
+					assertTrue(worker.reweight(english, -5, words, copy));
+					assertTrue(worker.reweight(french, -2, words, copy));
+					assertEquals(limit, words[10] >>> 42);
+					assertEquals(2, (int) words[10] >>> 10);
+					assertEquals(2L * (limit - 3) + 14, words[5]);
+					assertEquals(limit - 3, copy.count("en"));
+					assertEquals(2, copy.count("fr"));
+					assertEquals(limit - 1, original.count("en"));
+					assertEquals(4, original.count("fr"));
+					assertFalse(copy.adjust(new byte[] { 'd', 'e' }, 2, 1));
+					assertFalse(copy.adjust(new byte[] { 'f', 'r' }, 2, -2));
+					assertTrue(copy.covers(limit - 1));
+				}
+			}
+		} finally {
+			store.close();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void downgradesOnlyAffectedFactsAndDeclinesInvalidInput(@TempDir File dir) throws Exception {
 		ValueStore store = newDictionary(dir);
 		try {

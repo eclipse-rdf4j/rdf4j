@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.PageCursor;
 
 /**
  * Immutable after publication. A snapshot owns a directory of predicate directions. Unchanged directions retain one
@@ -41,6 +42,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	long sharedPages;
 	long copiedPages;
 	long rebuiltPages;
+	long reweightedRoots;
 	long missingPages;
 
 	private LmdbPageSummaries(int size, LmdbAdjacencyMemoryAccount account, Charge charge) {
@@ -405,10 +407,37 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			var merger = new Merger(target, domain, worker, scratch);
 			if (source != null) {
-				domain.forEachSharedPageRange(previous.keyDomain(ordinal, direction),
+				var before = previous.keyDomain(ordinal, direction);
+				// Only a pinned head dictionary and one non-coalesced revision can certify that a
+				// surviving numeric ID still identifies the same literal.
+				if (!stable && worker != null && !LmdbAdjacencyPlane.isOutgoing(direction)
+						&& source.pages == pages && source.literals == pages && before.keyCount() == domain.keyCount()
+						&& prefix.generationCount() == 1
+						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()) {
+					merger.before = before;
+					merger.original = source;
+					if (source.languages != null) {
+						target.languages = source.languages.copyForFold(account);
+					}
+				}
+				domain.forEachSharedPageRange(before,
 						(from, to, count) -> merger.copy(source, from, to, count));
 			}
 			merger.fill(target.pages);
+			if (merger.before != null) {
+				if (!worker.unavailable()) {
+					target.min = source.min;
+					target.max = source.max;
+					if (target.languages != null && target.languages.covers(domain.quadsBeforeKey(domain.keyCount()))) {
+						target.bytes += target.languages.bytes();
+						bytes += target.languages.bytes();
+					} else {
+						merger.discardAdjustment();
+					}
+				} else {
+					merger.discardAdjustment();
+				}
+			}
 			missingPages += pages - target.known;
 		}
 	}
@@ -452,6 +481,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private final LmdbLexicalAccumulator worker;
 		private final long[] words;
 		private int position;
+		private KeyDomain before;
+		private Plane original;
 
 		Merger(Plane target, KeyDomain domain, LmdbLexicalAccumulator worker, long[] words) {
 			this.target = target;
@@ -460,7 +491,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 			this.words = words;
 		}
 
+		void discardAdjustment() {
+			before = null;
+			if (target.languages != null) {
+				target.languages.close();
+				target.languages = null;
+			}
+		}
+
 		void copy(Plane source, int from, int to, int count) {
+			if (before != null && from != to) {
+				discardAdjustment();
+			}
 			fill(to);
 			if (source.runs != null) {
 				for (int i = 0; i < count; i++) {
@@ -498,12 +540,49 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 
+		private boolean adjustPage(PageCursor old, PageCursor current) throws IOException {
+			if (worker.stopped() || !old.advance() || old.roots() != current.roots()
+					|| old.firstRoot() != current.firstRoot()
+					|| old.lastRoot() != current.lastRoot()) {
+				return false;
+			}
+			var block = original.block(position);
+			System.arraycopy(block.data, block.offset(position), words, 0, block.literalWidth());
+			int rows = current.roots();
+			for (int i = 0; i < rows; i++) {
+				long key = current.rootAt(i);
+				if (key != old.rootAt(i)) {
+					return false;
+				}
+				long delta = current.rootQuadCount(i) - old.rootQuadCount(i);
+				if (delta != 0) {
+					if (!worker.reweight(key, delta, words, target.languages)) {
+						return false;
+					}
+					reweightedRoots++;
+				}
+			}
+			return true;
+		}
+
 		void fill(int end) {
 			if (end > position && worker != null && !worker.unavailable()) {
 				var cursor = domain.pageCursor(position, end);
+				var old = before == null ? null : before.pageCursor(position, end);
 				try {
 					while (cursor.advance() && !worker.unavailable()) {
 						Arrays.fill(words, 0L);
+						if (before != null) {
+							if (adjustPage(old, cursor)) {
+								if (write(target, position, words, 0)) {
+									copiedPages++;
+								}
+								position++;
+								continue;
+							}
+							discardAdjustment();
+							Arrays.fill(words, 0L);
+						}
 						if (LmdbLexicalBuildCoordinator.reducePage(cursor, worker, words)
 								&& write(target, position, words, 0)) {
 							rebuiltPages++;
