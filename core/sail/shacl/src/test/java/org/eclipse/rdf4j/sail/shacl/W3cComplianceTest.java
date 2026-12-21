@@ -51,7 +51,19 @@ public class W3cComplianceTest extends AbstractW3cComplianceTest {
 			"/core/path/path-zeroOrOne-001.ttl",
 			"/core/property/qualifiedMinCountDisjoint-001.ttl",
 			"/core/property/qualifiedValueShapesDisjoint-001.ttl",
-			"/core/property/uniqueLang-002.ttl"
+			"/core/property/uniqueLang-002.ttl",
+			// SHACL-SPARQL test suite (w3c/sparql)
+			"/sparql/component/optional-001.ttl",
+			"/sparql/component/propertyValidator-select-001.ttl",
+			"/sparql/component/validator-001.ttl",
+			"/sparql/pre-binding/pre-binding-006.ttl",
+			"/sparql/pre-binding/shapesGraph-001.ttl",
+			"/sparql/pre-binding/unsupported-sparql-001.ttl",
+			"/sparql/pre-binding/unsupported-sparql-002.ttl",
+			"/sparql/pre-binding/unsupported-sparql-003.ttl",
+			"/sparql/pre-binding/unsupported-sparql-004.ttl",
+			"/sparql/pre-binding/unsupported-sparql-005.ttl",
+			"/sparql/pre-binding/unsupported-sparql-006.ttl"
 	);
 
 	// The validation report conforms as expected, but it does not contain all the expected sh:ValidationResult
@@ -77,7 +89,7 @@ public class W3cComplianceTest extends AbstractW3cComplianceTest {
 
 	@Override
 	protected Model validate(URL resourceName) throws IOException {
-		SailRepository data = new SailRepository(new MemoryStore());
+		SailRepository data = new SailRepository(createDataStore());
 		try {
 
 			try (SailRepositoryConnection connection = data.getConnection()) {

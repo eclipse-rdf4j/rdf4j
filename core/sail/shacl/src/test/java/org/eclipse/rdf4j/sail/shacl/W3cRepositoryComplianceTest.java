@@ -62,7 +62,19 @@ public class W3cRepositoryComplianceTest extends AbstractW3cComplianceTest {
 			"/core/property/qualifiedValueShape-001.ttl",
 			"/core/property/qualifiedValueShapesDisjoint-001.ttl",
 			"/core/property/uniqueLang-002.ttl",
-			"/core/targets/targetClassImplicit-001.ttl"
+			"/core/targets/targetClassImplicit-001.ttl",
+			// SHACL-SPARQL test suite (w3c/sparql)
+			"/sparql/component/optional-001.ttl",
+			"/sparql/component/propertyValidator-select-001.ttl",
+			"/sparql/component/validator-001.ttl",
+			"/sparql/pre-binding/pre-binding-006.ttl",
+			"/sparql/pre-binding/shapesGraph-001.ttl",
+			"/sparql/pre-binding/unsupported-sparql-001.ttl",
+			"/sparql/pre-binding/unsupported-sparql-002.ttl",
+			"/sparql/pre-binding/unsupported-sparql-003.ttl",
+			"/sparql/pre-binding/unsupported-sparql-004.ttl",
+			"/sparql/pre-binding/unsupported-sparql-005.ttl",
+			"/sparql/pre-binding/unsupported-sparql-006.ttl"
 	);
 
 	private static final Set<String> TESTS_FAILING_DUE_TO_DEVIATING_VALIDATION_RESULTS = Set.of(
@@ -87,7 +99,7 @@ public class W3cRepositoryComplianceTest extends AbstractW3cComplianceTest {
 
 	@Override
 	protected Model validate(URL resourceName) throws IOException {
-		SailRepository data = new SailRepository(new MemoryStore());
+		SailRepository data = new SailRepository(createDataStore());
 		try {
 			try (RepositoryConnection connection = data.getConnection()) {
 				connection.add(resourceName, "http://example.org/", RDFFormat.TRIG);
