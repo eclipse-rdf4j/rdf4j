@@ -14,15 +14,60 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.math.BigInteger;
+import java.util.Arrays;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralDomain;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 class LmdbIntegerSumsTest {
+	private final LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 20);
+	private final Charge metadata = account.tryCharge(MemoryKind.JAVA_METADATA, 0);
+
+	@AfterEach
+	void release() {
+		metadata.close();
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void refusedGrowthDropsPartialRowsAndKeepsUnrelatedCharges() {
+		assertThat(metadata.adjustTo(31)).isTrue();
+		var base = new LmdbIntegerSums.Base(1, metadata);
+		var sums = new LmdbIntegerSums(base);
+		sums.add(0, ValueIds.createId(ValueIds.T_URI, 17), 1, 1);
+		sums.flush();
+		assertThat(metadata.bytes()).isEqualTo(31 + 176);
+		account.refuseKindForTest(MemoryKind.JAVA_METADATA);
+		sums.add(0, ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS), 1, 1);
+		sums.flush();
+		account.refuseKindForTest(null);
+		sums.add(0, ValueIds.createId(ValueIds.T_URI, 18), 1, 1);
+		sums.flush();
+		assertThat(base.finish()).isNull();
+		assertThat(metadata.bytes()).isEqualTo(31);
+	}
+
+	private static long[] unpack(LmdbIntegerSums.Base base) {
+		var rows = base.finish();
+		var words = new long[rows.length * LmdbIntegerSums.WORDS];
+		for (int i = 0; i < rows.length; i++) {
+			LmdbIntegerSums.mergeRow(words, i * LmdbIntegerSums.WORDS, rows[i], 0);
+		}
+		return words;
+	}
+
+	private static long[] packed(long[] words, int index) {
+		return LmdbIntegerSums
+				.compact(Arrays.copyOfRange(words, index * LmdbIntegerSums.WORDS, (index + 1) * LmdbIntegerSums.WORDS));
+	}
+
 	private static LiteralDomain literalDomain(long[] words, int index, LmdbStoreFormat format) {
-		return LiteralDomain.uniform(LmdbIntegerSums.literalHistogram(words, index, format));
+		return LiteralDomain.uniform(LmdbIntegerSums.literalHistogram(packed(words, index), format));
 	}
 
 	@Test
@@ -67,16 +112,17 @@ class LmdbIntegerSumsTest {
 		long labels = 1L << ValueIds.coreDatatypeTag(CoreDatatype.RDF.LANGSTRING);
 		long numbers = 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.INT);
 		long weight = 1L << 35;
-		var words = new long[2 * LmdbIntegerSums.WORDS];
-		var head = new LmdbIntegerSums(words);
-		var tail = new LmdbIntegerSums(words);
+		var base = new LmdbIntegerSums.Base(2, metadata);
+		var head = new LmdbIntegerSums(base);
+		var tail = new LmdbIntegerSums(base);
 		head.add(1, key, 4, 1);
 		tail.add(1, key, weight, 0);
 		tail.add(1, label, 2, 1);
 		tail.flush();
 		head.flush();
+		var words = unpack(base);
 		LmdbIntegerSums.accumulate(words, 1, label, -1, 0);
-		var h = LmdbIntegerSums.literalHistogram(words, 1, format);
+		var h = LmdbIntegerSums.literalHistogram(packed(words, 1), format);
 		assertThat(h.tags()).isEqualTo(numbers | labels);
 		assertThat(h.count(numbers, false)).isEqualTo(weight + 4);
 		assertThat(h.count(labels, false)).isOne();
@@ -95,13 +141,14 @@ class LmdbIntegerSumsTest {
 		long key = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 22);
 		long tagged = ValueIds.createCoreLiteralReferenceId(17, CoreDatatype.XSD.INT);
 		long untagged = ValueIds.createId(ValueIds.T_LITERAL, 32);
-		var words = new long[2 * LmdbIntegerSums.WORDS];
-		var head = new LmdbIntegerSums(words);
-		var tail = new LmdbIntegerSums(words);
+		var base = new LmdbIntegerSums.Base(2, metadata);
+		var head = new LmdbIntegerSums(base);
+		var tail = new LmdbIntegerSums(base);
 		head.add(1, key, 4, 1);
 		tail.add(1, key, 2, 0);
 		tail.flush();
 		head.flush();
+		var words = unpack(base);
 		assertThat(literalDomain(words, 0, format)).isNull();
 		assertThat(literalDomain(words, 1, null)).isNull();
 		assertThat(literalDomain(words, 1, unordered)).isNull();
@@ -143,8 +190,8 @@ class LmdbIntegerSumsTest {
 
 	@Test
 	void removingLastUnsupportedOccurrenceRestoresSignedSubtotal() {
-		var words = new long[LmdbIntegerSums.WORDS];
-		var sums = new LmdbIntegerSums(words);
+		var base = new LmdbIntegerSums.Base(1, metadata);
+		var sums = new LmdbIntegerSums(base);
 		long unsupported = ValueIds.createId(ValueIds.T_LITERAL, 1);
 		long positive = ValueIds.createId(ValueIds.T_ORD_LONG, ValueIds.ORDERED_BIAS + 7);
 		long negative = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS - 3);
@@ -152,22 +199,21 @@ class LmdbIntegerSumsTest {
 		sums.add(0, unsupported, 3, 1);
 		sums.add(0, negative, 4, 1);
 		sums.flush();
+		var words = unpack(base);
 		assertThat(LmdbIntegerSums.read(words, 0, false)).isNull();
-		sums.add(0, unsupported, -2, 0);
-		sums.add(0, positive, -1, 0);
-		sums.flush();
+		LmdbIntegerSums.accumulate(words, 0, unsupported, -2, 0);
+		LmdbIntegerSums.accumulate(words, 0, positive, -1, 0);
 		assertThat(LmdbIntegerSums.read(words, 0, false)).isNull();
-		sums.add(0, unsupported, -1, -1);
-		sums.flush();
+		LmdbIntegerSums.accumulate(words, 0, unsupported, -1, -1);
 		assertThat(LmdbIntegerSums.read(words, 0, false)).isEqualTo(BigInteger.valueOf(16));
 		assertThat(LmdbIntegerSums.read(words, 0, true)).isEqualTo(BigInteger.valueOf(4));
 	}
 
 	@Test
 	void splitObjectContributesByFragmentWeightAndMissingCoveragePoisonsOnlyItsPredicate() {
-		var words = new long[4 * LmdbIntegerSums.WORDS];
-		var first = new LmdbIntegerSums(words);
-		var second = new LmdbIntegerSums(words);
+		var base = new LmdbIntegerSums.Base(4, metadata);
+		var first = new LmdbIntegerSums(base);
+		var second = new LmdbIntegerSums(base);
 		long n = ValueIds.ORDERED_BIAS - 1;
 		long positive = ValueIds.createId(ValueIds.T_ORD_INTEGER, n + ValueIds.ORDERED_BIAS);
 		long negative = ValueIds.createId(ValueIds.T_ORD_INTEGER, 0L);
@@ -182,6 +228,7 @@ class LmdbIntegerSumsTest {
 		second.add(3, positive, 1, 1);
 		second.flush();
 		first.flush();
+		var words = unpack(base);
 		int literals = 1 << ValueIds.TERM_KIND_LITERAL;
 		assertThat(LmdbIntegerSums.kindCount(words, 0, literals, false, Long.MAX_VALUE)).isEqualTo(Long.MAX_VALUE);
 		assertThat(LmdbIntegerSums.kindCount(words, 0, literals, true, 1)).isOne();

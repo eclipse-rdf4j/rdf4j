@@ -36,14 +36,14 @@ final class LmdbAdjacencyPlaneStatistics {
 	private final long[] basePredicates;
 	private final long[] baseQuadCounts;
 	private final long[] baseKeyCounts;
-	private final Column baseSquares;
-	private final Column baseIntegers;
+	private final Column<long[]> baseSquares;
+	private final Column<long[][]> baseIntegers;
 	private static final long UNKNOWN = Long.MIN_VALUE;
 	private final Update[] summaryLevels;
 	private volatile PredicateDomain predicateDomain;
 
 	private LmdbAdjacencyPlaneStatistics(long[] basePredicates, long[] baseQuadCounts, long[] baseKeyCounts,
-			Column baseSquares, Column baseIntegers, Update[] summaryLevels) {
+			Column<long[]> baseSquares, Column<long[][]> baseIntegers, Update[] summaryLevels) {
 		this.basePredicates = basePredicates;
 		this.baseQuadCounts = baseQuadCounts;
 		this.baseKeyCounts = baseKeyCounts;
@@ -82,7 +82,7 @@ final class LmdbAdjacencyPlaneStatistics {
 	}
 
 	static LmdbAdjacencyPlaneStatistics fromCsf(long[] sortedRawPredicates, ImmutablePagedQuadCsfIndex csf,
-			long[] squares, long[] integers) {
+			long[] squares, long[][] integers) {
 		if (sortedRawPredicates.length != csf.predicateCount()) {
 			throw new IllegalArgumentException("predicate catalog and CSF partition counts differ");
 		}
@@ -97,7 +97,7 @@ final class LmdbAdjacencyPlaneStatistics {
 		}
 		validateStrictUnsigned(sortedRawPredicates);
 		return new LmdbAdjacencyPlaneStatistics(sortedRawPredicates.clone(), quadCounts, keyCounts, Column.of(squares),
-				Column.of(integers), NO_UPDATES);
+				Column.rows(integers), NO_UPDATES);
 	}
 
 	LmdbAdjacencyPlaneStatistics with(Update update) {
@@ -158,10 +158,16 @@ final class LmdbAdjacencyPlaneStatistics {
 		long[] quadCounts = new long[Math.multiplyExact(unique, PLANE_COUNT)];
 		long[] keyCounts = new long[quadCounts.length];
 		long[] squares = baseSquares == null ? null : new long[quadCounts.length];
-		long[] integers = baseIntegers == null ? null : new long[Math.multiplyExact(unique, LmdbIntegerSums.WORDS)];
+		long[][] integers = baseIntegers == null ? null : new long[unique][];
+		long[] row = integers == null ? null : new long[LmdbIntegerSums.WORDS];
 		for (int predicate = 0; predicate < unique; predicate++) {
-			if (integers != null && !collectIntegers(predicates[predicate], integers, predicate)) {
-				integers = null;
+			if (integers != null) {
+				if (collectIntegers(predicates[predicate], row)) {
+					integers[predicate] = LmdbIntegerSums.compact(row);
+					Arrays.fill(row, 0L);
+				} else {
+					integers = null;
+				}
 			}
 			for (int plane = 0; plane < PLANE_COUNT; plane++) {
 				int index = predicate * PLANE_COUNT + plane;
@@ -173,7 +179,7 @@ final class LmdbAdjacencyPlaneStatistics {
 			}
 		}
 		return new LmdbAdjacencyPlaneStatistics(predicates, quadCounts, keyCounts, Column.of(squares),
-				Column.of(integers), NO_UPDATES);
+				Column.rows(integers), NO_UPDATES);
 	}
 
 	// Canceled predicates can outlive their materialized rows. The union of the live statistics
@@ -196,8 +202,10 @@ final class LmdbAdjacencyPlaneStatistics {
 		if (baseIntegers != null) {
 			bytes += baseIntegers.bytes();
 			for (Update update : summaryLevels) {
-				if (update != null) {
-					bytes += Long.BYTES * (long) update.predicates.length * LmdbIntegerSums.WORDS;
+				if (update != null && update.integers != null) {
+					// At most one new row per delta predicate. The row reference replaces its offset,
+					// and the union cannot contain more tag pairs than the two inputs combined.
+					bytes += Long.BYTES * (long) update.integers.values.length + 16L * update.predicates.length;
 				}
 			}
 		}
@@ -214,10 +222,12 @@ final class LmdbAdjacencyPlaneStatistics {
 		}
 		if (summaryLevels.length == 0) {
 			int ordinal = unsignedIndexOf(basePredicates, predicate);
-			return ordinal < 0 ? null : LmdbIntegerSums.literalHistogram(baseIntegers.values, ordinal, format);
+			return ordinal < 0 ? null : LmdbIntegerSums.literalHistogram(baseIntegers.values[ordinal], format);
 		}
 		long[] total = new long[LmdbIntegerSums.WORDS];
-		return collectIntegers(predicate, total, 0) ? LmdbIntegerSums.literalHistogram(total, 0, format) : null;
+		return collectIntegers(predicate, total)
+				? LmdbIntegerSums.literalHistogram(LmdbIntegerSums.compact(total), format)
+				: null;
 	}
 
 	long objectKindCount(long predicate, int mask, boolean distinct) {
@@ -229,10 +239,10 @@ final class LmdbAdjacencyPlaneStatistics {
 		if (summaryLevels.length == 0) {
 			int ordinal = unsignedIndexOf(basePredicates, predicate);
 			return ordinal < 0 ? -1
-					: LmdbIntegerSums.kindCount(baseIntegers.values, ordinal, mask, distinct, population);
+					: LmdbIntegerSums.kindCount(baseIntegers.values[ordinal], 0, mask, distinct, population);
 		}
 		long[] total = new long[LmdbIntegerSums.WORDS];
-		return collectIntegers(predicate, total, 0) ? LmdbIntegerSums.kindCount(total, 0, mask, distinct, population)
+		return collectIntegers(predicate, total) ? LmdbIntegerSums.kindCount(total, 0, mask, distinct, population)
 				: -1;
 	}
 
@@ -242,16 +252,16 @@ final class LmdbAdjacencyPlaneStatistics {
 		}
 		if (summaryLevels.length == 0) {
 			int ordinal = unsignedIndexOf(basePredicates, predicate);
-			return ordinal < 0 ? null : LmdbIntegerSums.read(baseIntegers.values, ordinal, distinct);
+			return ordinal < 0 ? null : LmdbIntegerSums.read(baseIntegers.values[ordinal], 0, distinct);
 		}
 		long[] total = new long[LmdbIntegerSums.WORDS];
-		return collectIntegers(predicate, total, 0) ? LmdbIntegerSums.read(total, 0, distinct) : null;
+		return collectIntegers(predicate, total) ? LmdbIntegerSums.read(total, 0, distinct) : null;
 	}
 
-	private boolean collectIntegers(long predicate, long[] target, int ordinal) {
+	private boolean collectIntegers(long predicate, long[] target) {
 		int index = unsignedIndexOf(basePredicates, predicate);
 		if (index >= 0) {
-			LmdbIntegerSums.merge(target, ordinal, baseIntegers.values, index);
+			LmdbIntegerSums.mergeRow(target, 0, baseIntegers.values[index], 0);
 		}
 		for (int i = summaryLevels.length - 1; i >= 0; i--) {
 			Update update = summaryLevels[i];
@@ -261,7 +271,7 @@ final class LmdbAdjacencyPlaneStatistics {
 				}
 				index = unsignedIndexOf(update.predicates, predicate);
 				if (index >= 0) {
-					LmdbIntegerSums.Deltas.mergeInto(target, ordinal, update.integers.values, index);
+					LmdbIntegerSums.Deltas.mergeInto(target, 0, update.integers.values, index);
 				}
 			}
 		}
@@ -270,21 +280,34 @@ final class LmdbAdjacencyPlaneStatistics {
 
 	// A binary carry creates a new column even when older generations are still pinned. Tie the
 	// reservation to that immutable column, never to the generation sequence that can be compacted.
-	private static final class Column {
-		final long[] values;
+	private static final class Column<T> {
+		final T values;
+		private final long bytes;
 		private Charge charge;
 		private int owners;
 
-		private Column(long[] values) {
+		private Column(T values, long bytes) {
 			this.values = values;
+			this.bytes = bytes;
 		}
 
-		static Column of(long[] values) {
-			return values == null ? null : new Column(values);
+		static Column<long[]> of(long[] values) {
+			return values == null ? null : new Column<>(values, 16L + Long.BYTES * (long) values.length);
+		}
+
+		static Column<long[][]> rows(long[][] values) {
+			if (values == null) {
+				return null;
+			}
+			long bytes = 16L + 24L * values.length;
+			for (long[] row : values) {
+				bytes += Long.BYTES * (long) row.length;
+			}
+			return new Column<>(values, bytes);
 		}
 
 		long bytes() {
-			return 16L + Long.BYTES * (long) values.length;
+			return bytes;
 		}
 
 		synchronized void attach(Charge metadata, MemoryKind kind) {
@@ -351,7 +374,7 @@ final class LmdbAdjacencyPlaneStatistics {
 	}
 
 	// If any level refuses its charge, discard only this family of summaries for the new snapshot.
-	private boolean retainColumn(Column base, MemoryKind kind) {
+	private boolean retainColumn(Column<?> base, MemoryKind kind) {
 		if (base == null) {
 			return false;
 		}
@@ -361,7 +384,7 @@ final class LmdbAdjacencyPlaneStatistics {
 			for (; retained < summaryLevels.length; retained++) {
 				Update level = summaryLevels[retained];
 				if (level != null) {
-					Column column = level.column(kind);
+					Column<?> column = level.column(kind);
 					if (column == null || !column.retain(base.charge, kind)) {
 						return false;
 					}
@@ -578,10 +601,11 @@ final class LmdbAdjacencyPlaneStatistics {
 		private final long[] predicates;
 		private final long[] quadDeltas;
 		private final long[] keyDeltas;
-		private final Column squareDeltas;
-		private final Column integers;
+		private final Column<long[]> squareDeltas;
+		private final Column<long[]> integers;
 
-		private Update(long[] predicates, long[] quadDeltas, long[] keyDeltas, Column squares, Column integers) {
+		private Update(long[] predicates, long[] quadDeltas, long[] keyDeltas, Column<long[]> squares,
+				Column<long[]> integers) {
 			this.predicates = predicates;
 			this.quadDeltas = quadDeltas;
 			this.keyDeltas = keyDeltas;
@@ -589,7 +613,7 @@ final class LmdbAdjacencyPlaneStatistics {
 			this.integers = integers;
 		}
 
-		private Column column(MemoryKind kind) {
+		private Column<?> column(MemoryKind kind) {
 			return kind == MemoryKind.EDGE_FANOUT ? squareDeltas : integers;
 		}
 

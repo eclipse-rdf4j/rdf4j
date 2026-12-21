@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.math.BigInteger;
 import java.util.Arrays;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralHistogram;
 
 /** One accumulator per input range. Even a split object contributes exactly its own fragment's quad count. */
@@ -26,18 +27,18 @@ final class LmdbIntegerSums {
 	private static final int ORDERED = INLINE + 1;
 	private static final int TAGS = ORDERED + 1;
 	static final int WORDS = TAGS + 2 * ((1 << ValueIds.CORE_LITERAL_DATATYPE_BITS) - 1);
-	private final long[] sums;
+	private final Base base;
 	private final long[] partial = new long[WORDS];
-	private int offset = -1;
+	private int current = -1;
 
-	LmdbIntegerSums(long[] sums) {
-		this.sums = sums;
+	LmdbIntegerSums(Base base) {
+		this.base = base;
 	}
 
 	void add(int ordinal, long id, long weight, long presence) {
-		if (offset != ordinal * WORDS) {
+		if (current != ordinal) {
 			flush();
-			offset = ordinal * WORDS;
+			current = ordinal;
 		}
 		accumulate(partial, 0, id, weight, presence);
 	}
@@ -86,8 +87,104 @@ final class LmdbIntegerSums {
 		target[index + 1] += high + (Long.compareUnsigned(target[index], before) < 0 ? 1 : 0);
 	}
 
-	static void merge(long[] target, int ordinal, long[] source, int from) {
-		mergeWords(target, ordinal * WORDS, source, from * WORDS, WORDS);
+	/** A worker publishes one partial row at a time. Only the small reduction is serialized. */
+	static final class Base {
+		private final Charge metadata;
+		private final long before;
+		private long[][] rows;
+
+		Base(int predicates, Charge metadata) {
+			this.metadata = metadata;
+			before = metadata.bytes();
+			// One reference, one array header, fixed counters and one presence mask per predicate.
+			long fixed = 16L + predicates * (24L + Long.BYTES * (TAGS + 1));
+			if (metadata.adjustTo(Math.addExact(before, fixed))) {
+				rows = new long[predicates][];
+			}
+		}
+
+		synchronized void merge(int ordinal, long[] partial) {
+			if (rows == null) {
+				return;
+			}
+			long[] previous = rows[ordinal];
+			if (previous != null) {
+				mergeRow(partial, 0, previous, 0);
+			}
+			long mask = tagMask(partial);
+			int length = rowLength(mask);
+			int prior = previous == null ? TAGS + 1 : previous.length;
+			if (length != prior && !metadata.adjustTo(metadata.bytes() + Long.BYTES * (long) (length - prior))) {
+				// Drop the whole optional family. Never publish a prefix as a complete histogram.
+				rows = null;
+				metadata.adjustTo(before);
+				return;
+			}
+			// When ranges split a predicate, at most one old row overlaps the replacement.
+			// It fits in the worker's precharged scratch.
+			long[] target = previous != null && length == prior ? previous : new long[length];
+			writeRow(target, 0, partial, mask);
+			rows[ordinal] = target;
+		}
+
+		synchronized long[][] finish() {
+			long[][] result = rows;
+			rows = null;
+			if (result != null) {
+				for (int i = 0; i < result.length; i++) {
+					if (result[i] == null) {
+						result[i] = new long[TAGS + 1];
+					}
+				}
+			}
+			return result;
+		}
+	}
+
+	static long[] compact(long[] row) {
+		long mask = tagMask(row);
+		long[] result = new long[rowLength(mask)];
+		writeRow(result, 0, row, mask);
+		return result;
+	}
+
+	private static long tagMask(long[] row) {
+		long mask = 0;
+		if (row != null) {
+			for (int i = TAGS; i < WORDS; i += 2) {
+				if ((row[i] | row[i + 1]) != 0) {
+					mask |= 1L << (1 + (i - TAGS) / 2);
+				}
+			}
+		}
+		return mask;
+	}
+
+	private static int rowLength(long mask) {
+		return TAGS + 1 + 2 * Long.bitCount(mask);
+	}
+
+	private static void writeRow(long[] data, int index, long[] row, long mask) {
+		if (row != null) {
+			System.arraycopy(row, 0, data, index, TAGS);
+		}
+		index += TAGS;
+		data[index++] = mask;
+		for (long bits = mask; bits != 0; bits &= bits - 1) {
+			int source = TAGS + 2 * (Long.numberOfTrailingZeros(bits) - 1);
+			data[index++] = row[source];
+			data[index++] = row[source + 1];
+		}
+	}
+
+	static void mergeRow(long[] target, int start, long[] data, int index) {
+		mergeWords(target, start, data, index, TAGS);
+		index += TAGS;
+		for (long bits = data[index++]; bits != 0; bits &= bits - 1) {
+			int dst = start + TAGS + 2 * (Long.numberOfTrailingZeros(bits) - 1);
+			target[dst] = Math.addExact(target[dst], data[index++]);
+			target[dst + 1] = Math.addExact(target[dst + 1], data[index++]);
+		}
 	}
 
 	private static void mergeWords(long[] target, int start, long[] source, int index, int length) {
@@ -116,29 +213,14 @@ final class LmdbIntegerSums {
 		}
 
 		void append(long[] row) {
-			long mask = 0;
-			if (row != null) {
-				for (int i = TAGS; i < WORDS; i += 2) {
-					if ((row[i] | row[i + 1]) != 0) {
-						mask |= 1L << (1 + (i - TAGS) / 2);
-					}
-				}
-			}
-			int needed = Math.addExact(end, TAGS + 1 + 2 * Long.bitCount(mask));
+			long mask = tagMask(row);
+			int needed = Math.addExact(end, rowLength(mask));
 			if (needed > data.length) {
 				data = Arrays.copyOf(data, Math.max(needed, data.length + (data.length >>> 1)));
 			}
 			data[size++] = end;
-			if (row != null) {
-				System.arraycopy(row, 0, data, end, TAGS);
-			}
-			end += TAGS;
-			data[end++] = mask;
-			for (long bits = mask; bits != 0; bits &= bits - 1) {
-				int index = TAGS + 2 * (Long.numberOfTrailingZeros(bits) - 1);
-				data[end++] = row[index];
-				data[end++] = row[index + 1];
-			}
+			writeRow(data, end, row, mask);
+			end = needed;
 		}
 
 		long[] finish() {
@@ -154,55 +236,42 @@ final class LmdbIntegerSums {
 		}
 
 		static void mergeInto(long[] target, int ordinal, long[] data, int from) {
-			int start = ordinal * WORDS;
-			int index = Math.toIntExact(data[from]);
-			mergeWords(target, start, data, index, TAGS);
-			index += TAGS;
-			for (long bits = data[index++]; bits != 0; bits &= bits - 1) {
-				int dst = start + TAGS + 2 * (Long.numberOfTrailingZeros(bits) - 1);
-				target[dst] = Math.addExact(target[dst], data[index++]);
-				target[dst + 1] = Math.addExact(target[dst + 1], data[index++]);
-			}
+			mergeRow(target, ordinal * WORDS, data, Math.toIntExact(data[from]));
 		}
 	}
 
-	static LiteralHistogram literalHistogram(long[] values, int ordinal, LmdbStoreFormat format) {
-		int start = ordinal * WORDS;
-		long literals = values[start + KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1) + 1];
-		long inline = values[start + INLINE];
-		long ordered = values[start + ORDERED];
+	static LiteralHistogram literalHistogram(long[] values, LmdbStoreFormat format) {
+		long literals = values[KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1) + 1];
+		long inline = values[INLINE];
+		long ordered = values[ORDERED];
 		if (format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION || literals <= 0
 				|| inline < 0 || inline > literals || ordered < 0 || ordered > inline
 				|| inline != 0 && !format.inlinesLiterals() || ordered != 0 && !format.usesOrderedNumericIds()
 				|| inline < literals && !format.usesCoreDatatypeLiteralReferences()) {
 			return null;
 		}
-		long statements = values[start + KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1)];
-		long tags = 0;
+		long statements = values[KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1)];
+		long tags = values[TAGS];
 		boolean validated = inline == literals;
-		for (int index = TAGS; index < WORDS; index += 2) {
-			long weight = values[start + index];
-			long keys = values[start + index + 1];
-			if (weight == 0 && keys == 0) {
-				continue;
-			}
+		for (int index = TAGS + 1; index < values.length; index += 2) {
+			long weight = values[index];
+			long keys = values[index + 1];
 			if (keys <= 0 || weight < keys || keys > literals || weight > statements) {
 				return null;
 			}
-			tags |= 1L << (1 + (index - TAGS) / 2);
 			statements -= weight;
 			literals -= keys;
 		}
-		return statements == 0 && literals == 0 ? new Histogram(values, start, tags, validated) : null;
+		return statements == 0 && literals == 0 ? new Histogram(values, tags, validated) : null;
 	}
 
-	private record Histogram(long[] values, int start, long tags, boolean validatedInline) implements LiteralHistogram {
+	private record Histogram(long[] values, long tags, boolean validatedInline) implements LiteralHistogram {
 		@Override
 		public long count(long selectedTags, boolean distinct) {
 			long result = 0;
 			for (long bits = selectedTags & tags; bits != 0; bits &= bits - 1) {
-				int tag = Long.numberOfTrailingZeros(bits);
-				result += values[start + TAGS + 2 * (tag - 1) + (distinct ? 1 : 0)];
+				int rank = Long.bitCount(tags & (Long.lowestOneBit(bits) - 1));
+				result += values[TAGS + 1 + 2 * rank + (distinct ? 1 : 0)];
 			}
 			return result;
 		}
@@ -227,14 +296,11 @@ final class LmdbIntegerSums {
 	}
 
 	void flush() {
-		if (offset < 0) {
-			return;
+		if (current >= 0) {
+			base.merge(current, partial);
+			Arrays.fill(partial, 0L);
+			current = -1;
 		}
-		synchronized (sums) {
-			merge(sums, offset / WORDS, partial, 0);
-		}
-		Arrays.fill(partial, 0L);
-		offset = -1;
 	}
 
 	static BigInteger read(long[] sums, long ordinal, boolean distinct) {
