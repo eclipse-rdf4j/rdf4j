@@ -156,7 +156,7 @@ class LmdbBulkLoaderContractTest {
 	void nativeWriterRequiresExplicitTransactionLimits() throws Exception {
 		assertThat(NativeStoreWriter.class.getDeclaredMethod("write", Path.class, LmdbStoreConfig.class,
 				LmdbStoreFormat.class,
-				ValueStoreBulkRecords.Output.class, ResolvedIdQuadSpool.class, CanonicalStagedInput.class, long.class,
+				ValueStoreBulkRecords.Output.class, StatementCheckpoint.class, CanonicalStagedInput.class, long.class,
 				int.class, int.class, long.class, BulkCompression.class, BooleanSupplier.class,
 				BulkTaskScheduler.class, NativeStoreWriter.PreparationHook.class, BulkCapacityPolicy.class,
 				BulkCapacityPolicy.class, long.class, BulkLoadProgress.class, long[].class)).isNotNull();

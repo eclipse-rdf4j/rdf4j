@@ -68,9 +68,6 @@ import org.junit.jupiter.api.parallel.Isolated;
 @EnabledIfSystemProperty(named = "rdf4j.lmdb.regret.enabled", matches = "true")
 class LmdbNativeStrategyRegretHarnessTest {
 
-	@TempDir
-	Path temporaryRoot;
-
 	private static final String PREFIX = "rdf4j.lmdb.regret.";
 	private static final int PEOPLE = Integer.getInteger("rdf4j.lmdb.regret.people", 3000);
 	private static final int MEASUREMENTS = Integer.getInteger("rdf4j.lmdb.regret.measurements", 7);
@@ -111,7 +108,7 @@ class LmdbNativeStrategyRegretHarnessTest {
 
 	@Test
 	@Timeout(value = 12, unit = TimeUnit.HOURS)
-	void measureEveryAdmittedStrategy() throws Exception {
+	void measureEveryAdmittedStrategy(@TempDir Path temporaryRoot) throws Exception {
 		// Fail a mistyped selection or protocol before creating and populating any store.
 		Map<String, String> queries = selectQueries(System.getProperty(PREFIX + "queries", ""));
 		Protocol protocol = configuredProtocol();
@@ -133,11 +130,11 @@ class LmdbNativeStrategyRegretHarnessTest {
 			}
 			for (String indexes : INDEX_SETS) {
 				if (ADJACENCY_MODES.contains("lmdbOnly")) {
-					measureConfiguration(indexes, false, queries, protocol, timings, controls, output);
+					measureConfiguration(temporaryRoot, indexes, false, queries, protocol, timings, controls, output);
 				}
 				if (ADJACENCY_MODES.contains("adjacency")
 						&& LmdbNativeGoldenDecisionsTest.ADJACENCY_INDEX_SETS.contains(indexes)) {
-					measureConfiguration(indexes, true, queries, protocol, timings, controls, output);
+					measureConfiguration(temporaryRoot, indexes, true, queries, protocol, timings, controls, output);
 				}
 			}
 		} finally {
@@ -154,7 +151,8 @@ class LmdbNativeStrategyRegretHarnessTest {
 		assertThat(timings).isNotEmpty();
 	}
 
-	private void measureConfiguration(String indexes, boolean adjacency, Map<String, String> queries,
+	private void measureConfiguration(Path temporaryRoot, String indexes, boolean adjacency,
+			Map<String, String> queries,
 			Protocol protocol, List<Timing> timings, Map<String, WinnerControl> controls, Path output)
 			throws Exception {
 		Path dataDir = Files.createTempDirectory(temporaryRoot, "rdf4j-lmdb-regret");
