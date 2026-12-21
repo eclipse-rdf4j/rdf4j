@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.File;
 import java.io.IOException;
@@ -26,6 +27,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -553,6 +556,40 @@ class LmdbDirectAdjacencyConsolidationTest {
 	}
 
 	@Test
+	void exactRangesBoundTheWholeOverlayAndRespectRevisionCutoffs() throws Exception {
+		store.eagerFoldingForTest(false);
+		commitAdd(S1, P1, O_BASE);
+		assertThat(store.buildNowForTest()).isTrue();
+		// 255 incoming changes plus one outgoing row.
+		commitAdds(S1, P1, 10000, 255);
+		store.pauseApplierForTest(false);
+		long prefix = tripleStore.getDataRevision();
+		var all = new LmdbKeyRange(null, null, "posc", TripleIndex.OBJ_IDX);
+		try (var pinned = store.acquire(prefix);
+				var old = store.bindRetainedAdjacency(pinned, P1, false, true)) {
+			assertThat(pinned.state().overlays().latestRowCount()).isEqualTo(256);
+			assertThrows(KernelQueryCancelledException.class,
+					() -> NativeCancellationTestAccess.withCancelledNativeToken(() -> old.objectRangeCounts(all)));
+			assertThat(old.objectRangeCounts(all).roots()).isEqualTo(256);
+			assertThat(old.objectRangeCounts(all).quads()).isEqualTo(256);
+			commitRemove(S1, P1, O_BASE, 0, true);
+			store.pauseApplierForTest(false);
+			try (var current = store.acquire(tripleStore.getDataRevision());
+					var now = store.bindRetainedAdjacency(current, P1, false, true)) {
+				assertThat(current.state().overlays().latestRowCount()).isEqualTo(257);
+				assertThat(now.objectRangeCounts(all)).isNull();
+			}
+			store.consolidatePrefixNowForTest(1);
+			try (var current = store.acquire(tripleStore.getDataRevision());
+					var now = store.bindRetainedAdjacency(current, P1, false, true)) {
+				assertThat(now.objectRangeCounts(all).roots()).isEqualTo(255);
+				assertThat(now.objectRangeCounts(all).quads()).isEqualTo(255);
+			}
+			assertThat(old.objectRangeCounts(all).quads()).isEqualTo(256);
+		}
+	}
+
+	@Test
 	void foldedPrefixCannotExposeSuffixIntegerTotalsToHistoricalReads() throws Exception {
 		store.eagerFoldingForTest(false);
 		long seven = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 7);
@@ -565,6 +602,11 @@ class LmdbDirectAdjacencyConsolidationTest {
 		try (var pinned = store.acquire(prefix)) {
 			commitAdd(S1, P1, three);
 			store.pauseApplierForTest(false);
+			var all = new LmdbKeyRange(null, null, "posc", TripleIndex.OBJ_IDX);
+			try (var historical = store.acquire(prefix);
+					var past = store.bindRetainedAdjacency(historical, P1, false, true)) {
+				assertThat(past.objectRangeCounts(all)).isNull();
+			}
 			store.consolidatePrefixNowForTest(1);
 			assertThat(store.publishedStateForTest().baseRevision()).isEqualTo(prefix);
 			try (var old = store.bindRetainedAdjacency(pinned, P1, false, true);

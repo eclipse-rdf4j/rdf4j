@@ -94,7 +94,12 @@ class LmdbNativeSnapshotAccessTest {
 				assertThat(metadata.statistics(request)).isEqualTo(stats);
 				try (var fresh = source.dataset(IsolationLevels.SNAPSHOT)) {
 					var latest = ((NativeLmdbQuerySource) fresh).accessMetadata();
-					assertThat(latest.statistics(request).rows()).isEmpty();
+					var adjusted = latest.statistics(request);
+					assertThat(adjusted.rows()).hasValue(3);
+					assertThat(adjusted.distinctKeys()).hasValue(1);
+					assertThat(adjusted.conditionalMean()).hasValue(3D);
+					assertThat(adjusted.evidence()).isEqualTo(NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT);
+					assertThat(metadata.statistics(request)).isEqualTo(stats);
 				}
 			}
 		} finally {

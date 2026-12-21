@@ -90,7 +90,7 @@ class LmdbNativeIntegerRangeCountTest {
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 			assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
 			String edited = template.formatted("?o >= 7");
-			check(actual, edited, 1019, false);
+			check(actual, edited, 1019, true);
 			AdjacencyEngagementTestAccess.foldHead(store);
 			check(actual, edited, 1019, true);
 			try (var got = actual.prepareTupleQuery(edited).evaluate();
@@ -227,8 +227,21 @@ class LmdbNativeIntegerRangeCountTest {
 			con.add(g, p, vf.createLiteral(BigInteger.valueOf(2147882675L)));
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 			assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
-			check(con, query, 3073, false);
-			check(con, distinct, 2048, false);
+			check(con, query, 3073, true);
+			check(con, distinct, 2048, true);
+			// The base interval is empty. Only the latest replacement for this new key counts.
+			var high = vf.createLiteral(BigInteger.valueOf(3000000000L));
+			String above = query.replace("2147882675", "2325672138");
+			con.add(g, p, high);
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			check(con, above, 1, true);
+			con.add(g, p, high, g);
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			check(con, above, 2, true);
+			check(con, distinct.replace("2147882675", "2325672138"), 1, true);
+			con.remove(g, p, high);
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			check(con, above, 0, true);
 			AdjacencyEngagementTestAccess.foldHead(store);
 			check(con, query, 3073, true);
 			check(con, distinct, 2048, true);

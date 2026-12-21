@@ -85,7 +85,7 @@ final class LmdbNativeIntegerSummary {
 				// A pushed interval already has exact physical bounds. A residual comparison
 				// needs a proof for all objects left after the bounded dictionary correction.
 				long[] exceptions = null;
-				if (filter != null && view.integerSum() == null) {
+				if (filter != null && view.integerSum(false) == null) {
 					var sparse = view.literalExceptions();
 					if (sparse == null || !sparse.orderedIntegerRemainder()) {
 						return null;

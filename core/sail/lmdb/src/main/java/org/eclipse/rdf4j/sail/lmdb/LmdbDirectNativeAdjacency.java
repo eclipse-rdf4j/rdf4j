@@ -932,10 +932,16 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		return runs == null ? -1 : reducer.applyAsLong(runs);
 	}
 
+	// Count the whole latest-row index before visiting it. Counting just this predicate
+	// would already require a full walk, even when there are no matching changes.
+	private static final int MAX_RANGE_OVERLAY_ROWS = 256;
+
 	@Override
 	public ObjectRangeCounts objectRangeCounts(LmdbKeyRange range) {
 		ensureOpen();
-		if (!baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+		if (baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+				|| !baseOnly && (objectStatistics() == null || applicableGenerationCount != overlays.generationCount()
+						|| overlays.latestRowCount() > MAX_RANGE_OVERLAY_ROWS)
 				|| range.firstVaryingField() != TripleIndex.OBJ_IDX
 				|| !(range.indexFieldSeq().startsWith("po") || range.indexFieldSeq().startsWith("o"))) {
 			return null;
@@ -949,10 +955,48 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		long from = bounds.lowInclusive == null ? 0 : baseKeys.lowerBoundOrdinal(bounds.lowInclusive[0]);
 		long to = bounds.highExclusive == null ? baseKeys.keyCount()
 				: baseKeys.lowerBoundOrdinal(bounds.highExclusive[0]);
-		if (to <= from) {
-			return new ObjectRangeCounts(0, 0);
+		// An interval with no base keys can still contain new roots.
+		long roots = Math.max(0L, to - from);
+		long quads = roots == 0 ? 0 : baseKeys.quadsBeforeKey(to) - baseKeys.quadsBeforeKey(from);
+		if (baseOnly) {
+			return new ObjectRangeCounts(roots, quads);
 		}
-		return new ObjectRangeCounts(to - from, baseKeys.quadsBeforeKey(to) - baseKeys.quadsBeforeKey(from));
+		return adjustRange(bounds, roots, quads);
+	}
+
+	private ObjectRangeCounts adjustRange(LmdbKeyRange.DirectionalBounds bounds, long roots, long quads) {
+		var cancellation = NativeLmdbQuerySource.captureCursorCancellation();
+		Runnable poll = cancellation == null ? null : cancellation::poll;
+		var cursor = new LmdbAdjacencyRunCodec.RunCursor(poll);
+		long[] delta = new long[2];
+		overlays.forEachLatestRow((generation, generationIndex, row) -> {
+			if (poll != null) {
+				poll.run();
+			}
+			if (generation.rowPlaneAt(row) != plane || generation.rowPredicateAt(row) != predicate) {
+				return;
+			}
+			long key = generation.rowKeyAt(row);
+			if (bounds.lowInclusive != null && Long.compareUnsigned(key, bounds.lowInclusive[0]) < 0
+					|| bounds.highExclusive != null && Long.compareUnsigned(key, bounds.highExclusive[0]) >= 0) {
+				return;
+			}
+			// Each latest handle replaces the complete base row, including all contexts.
+			long previous = base.findRunByOrdinal(key, plane, basePredicateOrdinal, searchContext, -1L, poll);
+			long removed = 0;
+			if (previous > 0) {
+				LmdbAdjacencyRunCodec.resolve(base.arenaCatalog(), previous, cursor);
+				removed = cursor.edgeCount();
+			}
+			long added = 0;
+			if (!generation.tombstoneAt(row)) {
+				LmdbAdjacencyRunCodec.resolve(generation.catalog(), generation.handleAt(row), cursor);
+				added = cursor.edgeCount();
+			}
+			delta[0] += Long.signum(added) - Long.signum(removed);
+			delta[1] = Math.addExact(delta[1], added - removed);
+		});
+		return new ObjectRangeCounts(Math.addExact(roots, delta[0]), Math.addExact(quads, delta[1]));
 	}
 
 	@Override
