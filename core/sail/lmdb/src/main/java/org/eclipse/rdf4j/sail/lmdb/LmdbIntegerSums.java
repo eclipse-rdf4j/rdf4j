@@ -348,12 +348,16 @@ final class LmdbIntegerSums {
 		if (row[TAGS] != 0 || row[TAGS + 1] != 0) {
 			return null;
 		}
+		// Both unsupported totals include nonliterals. A histogram alone only covers literals.
+		boolean orderedRemainder = row[4] == 0 && row[5] == 0;
 		if (row[INLINE] == 0) {
-			return row[KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1)] == 0 ? new LiteralExceptions(pairs, null)
+			return row[KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1)] == 0
+					? new LiteralExceptions(pairs, null, orderedRemainder)
 					: null;
 		}
 		var remaining = literalHistogram(compact(row), format);
-		return remaining == null || !remaining.validatedInline() ? null : new LiteralExceptions(pairs, remaining);
+		return remaining == null || !remaining.validatedInline() ? null
+				: new LiteralExceptions(pairs, remaining, orderedRemainder);
 	}
 
 	static LiteralHistogram literalHistogram(long[] values, LmdbStoreFormat format) {

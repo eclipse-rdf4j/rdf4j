@@ -19,6 +19,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.ObjectRangeCounts;
 
 final class LmdbNativeIntegerSummary {
 	private LmdbNativeIntegerSummary() {
@@ -78,14 +79,28 @@ final class LmdbNativeIntegerSummary {
 			row.cancellation.check();
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, false)) {
-				// A residual comparison needs proof that every object is an ordered integer. Pushed ranges
-				// already have a physical key interval with no outstanding predicate.
-				if (view == null || filter != null && view.integerSum() == null) {
+				if (view == null) {
 					return null;
+				}
+				// A pushed interval already has exact physical bounds. A residual comparison
+				// needs a proof for all objects left after the bounded dictionary correction.
+				long[] exceptions = null;
+				if (filter != null && view.integerSum() == null) {
+					var sparse = view.literalExceptions();
+					if (sparse == null || !sparse.orderedIntegerRemainder()) {
+						return null;
+					}
+					exceptions = sparse.pairs();
 				}
 				var matches = view.objectRangeCounts(range);
 				if (matches == null) {
 					return null;
+				}
+				if (exceptions != null) {
+					matches = correctRange(matches, range, pattern, filter.filter, exceptions, row);
+					if (matches == null) {
+						return null;
+					}
 				}
 				var result = new QueryBindingSet(counts.length);
 				for (var count : counts) {
@@ -97,6 +112,36 @@ final class LmdbNativeIntegerSummary {
 				return List.of(result);
 			}
 		}
+	}
+
+	private static ObjectRangeCounts correctRange(ObjectRangeCounts physical, LmdbKeyRange range,
+			PatternPlan pattern, NativeBooleanFilter filter, long[] pairs, RowState row) {
+		// The generated POSC prefix stops at the object. Subject and graph cannot affect membership.
+		long[] quad = new long[4];
+		quad[TripleIndex.PRED_IDX] = pattern.p.constant;
+		long rootDelta = 0;
+		long quadDelta = 0;
+		int mark = row.mark();
+		for (int i = 0; i < pairs.length; i += 2) {
+			row.cancellation.check();
+			quad[TripleIndex.OBJ_IDX] = pairs[i];
+			try {
+				if (!row.bind(pattern.o.slot, pairs[i])) {
+					return null;
+				}
+				boolean accepted = filter.accept(row);
+				if (accepted != range.includes(quad, 0)) {
+					rootDelta += accepted ? 1 : -1;
+					quadDelta = Math.addExact(quadDelta, accepted ? pairs[i + 1] : -pairs[i + 1]);
+				}
+			} finally {
+				row.rollback(mark);
+			}
+		}
+		// Accumulate the signed delta first so a temporary addition cannot overflow a full interval.
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "rangeResidualObjectsActual", pairs.length / 2);
+		return new ObjectRangeCounts(Math.addExact(physical.roots(), rootDelta),
+				Math.addExact(physical.quads(), quadDelta));
 	}
 
 	static List<BindingSet> reduce(SlotPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {

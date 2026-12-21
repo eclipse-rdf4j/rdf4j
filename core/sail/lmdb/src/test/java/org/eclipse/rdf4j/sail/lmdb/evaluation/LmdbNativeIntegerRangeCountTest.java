@@ -24,6 +24,7 @@ import java.io.File;
 import java.math.BigInteger;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
@@ -36,11 +37,81 @@ import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbNativeIntegerRangeCountTest {
+	@Test
+	void correctsPhysicalRanksForDictionaryExceptions(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:score");
+			var g = vf.createIRI("urn:g");
+			var s = vf.createIRI("urn:s");
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				for (int i = -1024; i < 1024; i++) {
+					con.add(s, p, vf.createLiteral(i));
+				}
+				for (var value : new String[] { "+7", "007", "-0002", "broken" }) {
+					con.add(s, p, vf.createLiteral(value, XSD.INT));
+				}
+				con.add(s, p, vf.createLiteral("007", XSD.INT), g);
+				con.add(s, p, vf.createLiteral("7", vf.createIRI("urn:custom")));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String template = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <urn:score> ?o FILTER (%s) }";
+			for (String condition : new String[] { "?o >= 7", "?o < 7", "?o <= -2", "?o > -2", "7 <= ?o", "?o > 2000",
+					"?o < -2000" }) {
+				String query = template.formatted(condition);
+				try (var got = actual.prepareTupleQuery(query).evaluate();
+						var oracle = expected.prepareTupleQuery(query).evaluate()) {
+					assertThat(got.next()).as(condition).isEqualTo(oracle.next());
+					assertThat(got.hasNext()).isFalse();
+				}
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(condition)
+						.contains("objectRangeCountsActual=1", "rangeResidualObjectsActual=5");
+			}
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			for (var con : connections) {
+				con.remove(s, p, vf.createLiteral("007", XSD.INT), g);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
+			String edited = template.formatted("?o >= 7");
+			check(actual, edited, 1019, false);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			check(actual, edited, 1019, true);
+			try (var got = actual.prepareTupleQuery(edited).evaluate();
+					var oracle = expected.prepareTupleQuery(edited).evaluate()) {
+				assertThat(got.next()).isEqualTo(oracle.next());
+			}
+			// An inline non-integer outside the exception set invalidates the ordered remainder.
+			for (var con : connections) {
+				con.add(s, p, vf.createLiteral(true));
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			String query = template.formatted("?o >= 7");
+			assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("objectRangeCountsActual=", "rangeResidualObjectsActual=");
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.native.rangePushdown", value = "true")
 	void requestsIntegerProofOnlyForUsableIndexOrder() {

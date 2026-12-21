@@ -1644,7 +1644,7 @@ public interface NativeLmdbQuerySource {
 
 		/** Invocation-owned dictionary ID/weight pairs plus the histogram of remaining literals, null if empty. */
 		@InternalUseOnly
-		record LiteralExceptions(long[] pairs, LiteralHistogram remaining) {
+		record LiteralExceptions(long[] pairs, LiteralHistogram remaining, boolean orderedIntegerRemainder) {
 		}
 
 		/** Null unless every dictionary-backed literal and its weight are known for this snapshot. */
