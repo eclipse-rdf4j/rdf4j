@@ -636,3 +636,54 @@ queries. All 768 answers matched. All 32 diagnostics selected
 The earlier consistent slowdown did not recur. Variation between
 control processes is substantial. This check cannot establish a join
 speedup or exclude contention under many concurrent clients.
+
+## First-use counts under dictionary pressure
+
+Compared `e8e4eb97f6` with `eefe4ebf52`. The candidate counts lowercase
+ASCII letter triples and pairs of lowercase ASCII letters separated by
+one regex dot during lexical construction. Each object contributes its
+statement weight at most once per pattern. Dot consumes one Unicode
+scalar and excludes Java's unflagged line terminators. Unsupported
+patterns keep the existing evaluator. The table can answer a weighted
+predicate count. It cannot identify which subjects matched.
+
+The policy considers incoming domains with at least 262,144 keys when
+a 32-byte estimate per label exceeds the store's lexical run budget.
+This is a cost estimate. Every contributing worker must have a complete
+table, and both worker and published copies must fit the shared lexical
+search and adjacency budgets. Refusal keeps the cheaper character facts.
+The threshold is provisional pending larger-scale measurements.
+
+Take the first 1,048,576 rdfs:label statements in source order from
+the Truthy archive described above. The unmodified N-Triples lines have
+SHA-256 `31961913cfd41b6bea8a628b28be324f54b6db1bd0ad5d900fe7ee3ec14bcda8`.
+Use JDK 25, five active processors, 1–3 GiB heap, SPOC/POSC, direct
+adjacency in PREFER mode with a 256 MiB allowance, native evaluation,
+two lexical workers and automatic query selection. Use four fresh JVMs
+in ABBA order. Rebuild each store six times before querying. Report
+the median of rebuilds 2–6 and their lexical phase in milliseconds.
+The first query includes compilation. The fixed regex follows the
+equivalent CONTAINS and can reuse it on the control.
+
+| JVM | Rebuild | Lexical phase | First CONTAINS com | Fixed regex | First c.m | Eight unseen total | Unseen mean | Unseen geometric mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A1 | 142.767 | 86 | 193.548 | 3.802 | 63.360 | 190.773 | 23.847 | 23.760 |
+| B1 | 157.834 | 102 | 32.931 | 3.750 | 3.880 | 11.357 | 1.420 | 1.416 |
+| B2 | 166.366 | 107 | 33.271 | 3.444 | 3.636 | 11.651 | 1.456 | 1.449 |
+| A2 | 139.295 | 85 | 195.881 | 4.096 | 74.721 | 169.784 | 21.223 | 21.165 |
+
+Rotate the three original queries for 24 passes. Their expected counts
+are 1,470, 1,470 and 5,840. After those passes, substitute five unseen
+CONTAINS literals (ing, the, ent, and, zzz) and three unseen regex
+patterns (x.y, a.e, t.n). Expected counts from an independent source
+scan were 17,172, 6,880, 11,928, 19,760, 0, 46, 53,394 and 32,620.
+All 320 answers matched. The last 18 passes of the original queries
+totaled 94.471, 93.077, 91.138 and 91.623 ms respectively. The benefit
+was concentrated in first use. Repeated requests could already reuse
+learned counts.
+
+The added table retained 182,712 charged bytes. All four stores returned
+their full charges on shutdown. The sample was warm and the build took
+longer. This comparison does not measure physical reads avoided on a
+full cold repository, nor the cost on a workload that never requests
+these filters.
