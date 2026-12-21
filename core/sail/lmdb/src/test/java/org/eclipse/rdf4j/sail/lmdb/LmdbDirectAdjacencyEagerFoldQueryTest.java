@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -112,6 +113,77 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 	@Test
 	void laggingFoldRetainsOnlyUnchangedBounds() throws Exception {
 		checkFoldedBounds(true, FoldTiming.LAGGING_PREFIX);
+	}
+
+	@Test
+	void subjectReplacementPreservesLanguageWeightsThroughPartialFold() throws Exception {
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "true");
+		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		repository = new SailRepository(store);
+		var p = iri("label");
+		var label = VF.createLiteral("text", "en-gb");
+		var s = iri("old");
+		var replacement = iri("new");
+		String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <" + p + "> ?o FILTER (LANG(?o) = 'en-gb') }";
+		try (var writer = repository.getConnection()) {
+			writer.begin();
+			writer.add(s, p, label);
+			writer.add(s, p, VF.createLiteral("bonjour", "fr"));
+			// Exceed the bounded dictionary-exception route.
+			for (int i = 10; i < 30; i++) {
+				writer.add(s, p, VF.createLiteral("name" + i, "fr"));
+			}
+			writer.commit();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.eagerFoldingForTest(false);
+			long id;
+			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+				id = ((NativeLmdbQuerySource) dataset).idOf(p);
+			}
+			int in = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			try (var pinned = direct.acquire(backing.getTripleStore().getDataRevision())) {
+				var old = pinned.state().base();
+				var histogram = old.languages(old.bindPredicate(id), in);
+				assertThat(histogram).isNotNull();
+				assertThat(histogram.count("en-gb")).isOne();
+				writer.begin();
+				writer.remove(s, p, label);
+				writer.add(replacement, p, label);
+				writer.commit();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				var overlays = direct.publishedStateForTest().overlays();
+				assertThat(overlays.hasCachedPages(old, id, in, 1)).isFalse();
+				assertThat(writer.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.contains("predicateLanguageCountsActual=1");
+				assertThat(overlays.hasCachedPages(old, id, in, 1)).as("histogram must avoid overlay planning")
+						.isFalse();
+				writer.begin();
+				writer.remove(replacement, p, label);
+				writer.add(replacement, p, VF.createLiteral("text", "de-at"));
+				writer.commit();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
+				direct.consolidatePrefixNowForTest(1);
+				var base = direct.publishedStateForTest().base();
+				long ordinal = base.bindPredicate(id);
+				assertThat(base.languages(ordinal, in)).isSameAs(histogram);
+				assertThat(base.lexicalLengthSum(ordinal, in, base.keyDomain(ordinal, in).pageCount(), -1))
+						.isEqualTo(131);
+				assertThat(lexicalRows(writer, query).getFirst().getValue("n").stringValue()).isEqualTo("0");
+				assertThat(writer.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("predicateLanguageCountsActual=");
+				direct.consolidateNowForTest();
+				assertThat(lexicalRows(writer, query).getFirst().getValue("n").stringValue()).isEqualTo("0");
+				assertThat(histogram.count("en-gb")).isOne();
+			}
+		}
 	}
 
 	private enum FoldTiming {

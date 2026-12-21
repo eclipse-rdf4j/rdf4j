@@ -1048,11 +1048,16 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		return distinct ? statistics.keyCount(predicate, plane) : statistics.quadCount(predicate, plane);
 	}
 
+	private boolean baseWeightsVisible() {
+		return baseOnly || baseKeys != null && overlays.preservesRowWeights(snapshotRevision, plane, predicate);
+	}
+
 	private LmdbLanguageHistogram languages() {
 		ensureOpen();
-		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
-				? base.languages(basePredicateOrdinal, plane)
-				: null;
+		return baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
+				&& baseWeightsVisible()
+						? base.languages(basePredicateOrdinal, plane)
+						: null;
 	}
 
 	@Override
@@ -1189,7 +1194,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	@Override
 	public long quadCount() {
 		ensureOpen();
-		if (baseOnly) {
+		if (baseWeightsVisible()) {
 			return baseCsf == null ? -1L : baseCsf.quadCount(basePredicateOrdinal, plane);
 		}
 		return overlayPages() == null ? -1L : estimatedWorkBeforeKey(domainKeyCount);

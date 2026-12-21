@@ -730,6 +730,8 @@ final class LmdbAdjacencyPlaneStatistics {
 	static final class UpdateBuilder {
 		private long[] predicates = new long[16];
 		private long[] quadDeltas = new long[16 * PLANE_COUNT];
+		// Unlike the signed totals, two opposite row changes must never cancel this proof.
+		private byte[] changedWeights = new byte[16];
 		private long[] keyDeltas = new long[16 * PLANE_COUNT];
 		private int size;
 
@@ -790,6 +792,7 @@ final class LmdbAdjacencyPlaneStatistics {
 				predicates[slot] = rawPredicate;
 				size++;
 			}
+			changedWeights[slot] |= (byte) (1 << plane);
 			int index = slot * PLANE_COUNT + plane;
 			quadDeltas[index] = Math.addExact(quadDeltas[index], quadDelta);
 			keyDeltas[index] = Math.addExact(keyDeltas[index], keyDelta);
@@ -797,6 +800,10 @@ final class LmdbAdjacencyPlaneStatistics {
 				squareDeltas[index] = combine(squareDeltas[index], squareDelta);
 			}
 			return slot;
+		}
+
+		int changedWeightMask(long predicate) {
+			return changedWeights[slot(predicate, predicates)];
 		}
 
 		Update build() {
@@ -859,6 +866,8 @@ final class LmdbAdjacencyPlaneStatistics {
 
 		private void grow() {
 			long[] oldPredicates = predicates;
+			byte[] oldWeights = changedWeights;
+			changedWeights = new byte[oldWeights.length * 2];
 			long[] oldQuads = quadDeltas;
 			long[] oldKeys = keyDeltas;
 			long[][] oldIntegers = integers;
@@ -879,6 +888,7 @@ final class LmdbAdjacencyPlaneStatistics {
 				}
 				int newSlot = slot(predicate, predicates);
 				predicates[newSlot] = predicate;
+				changedWeights[newSlot] = oldWeights[oldSlot];
 				if (oldIntegers != null) {
 					integers[newSlot] = oldIntegers[oldSlot];
 				}

@@ -20,6 +20,22 @@ import org.junit.jupiter.api.Test;
 class LmdbAdjacencyPlaneStatisticsTest {
 
 	@Test
+	void individualWeightChangesSurviveCancellationAndBuilderGrowth() {
+		var builder = new LmdbAdjacencyPlaneStatistics.UpdateBuilder(true);
+		for (int i = 1; i <= 128; i++) {
+			int plane = i % 4;
+			builder.transition(uri(i), plane, uri(200), 2, 1);
+			builder.transition(uri(i), plane, uri(201), 1, 2);
+			builder.transition(uri(i), (plane + 1) % 4, uri(202), 2, 2);
+		}
+		assertThat(builder.build().isEmpty()).isTrue();
+		for (int i = 1; i <= 128; i++) {
+			assertThat(builder.changedWeightMask(uri(i))).isEqualTo(1 << (i % 4));
+		}
+		assertThat(builder.changedWeightMask(uri(129))).isZero();
+	}
+
+	@Test
 	void nodeProfilesAreSharedWithinOneSnapshotAndFollowPlaneUpdates() {
 		int outgoing = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
 		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;

@@ -26,7 +26,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 /**
  * Immutable after publication. A snapshot owns a directory of predicate directions. Unchanged directions retain one
  * reference each, changed directions retain complete aligned blocks and repack only their boundary fragments. A missing
- * entry is unknown. Only physical page identity permits reuse across a changed direction.
+ * entry is unknown. A rewrite can also retain root facts when every weight and page boundary is preserved.
  */
 final class LmdbPageSummaries implements AutoCloseable {
 	private static final int GROUP = LEXICAL_GROUP_PAGES;
@@ -370,7 +370,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 			int direction = slot % 4;
 			Plane source = old.plane(slot);
 			long predicate = next.predicateCatalog().rawForOrdinal(ordinal);
-			if (!prefix.hasApplicableRows(next.baseRevision(), direction, predicate)) {
+			boolean untouched = !prefix.hasApplicableRows(next.baseRevision(), direction, predicate);
+			boolean stable = !untouched && source != null
+					&& prefix.preservesRowWeights(next.baseRevision(), direction, predicate);
+			if (untouched || stable && sameWeightedPages(previous.keyDomain(ordinal, direction),
+					next.keyDomain(ordinal, direction))) {
 				if (source != null) {
 					source.refs.incrementAndGet();
 					planes[slot] = source;
@@ -389,6 +393,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 				missingPages += pages;
 				continue;
 			}
+			if (stable) {
+				// Splits and merges affect page boundaries but leave logical root extrema and tag counts intact.
+				target.min = source.min;
+				target.max = source.max;
+				if (source.languages != null) {
+					target.languages = source.languages.retain();
+					target.bytes += target.languages.bytes();
+					bytes += target.languages.bytes();
+				}
+			}
 			var merger = new Merger(target, domain, worker, scratch);
 			if (source != null) {
 				domain.forEachSharedPageRange(previous.keyDomain(ordinal, direction),
@@ -397,6 +411,39 @@ final class LmdbPageSummaries implements AutoCloseable {
 			merger.fill(target.pages);
 			missingPages += pages - target.known;
 		}
+	}
+
+	// The ordered root sequence and every logical degree are already proven identical.
+	// Inside a physical page only its boundary roots can be split across adjacent pages.
+	private static boolean sameWeightedPages(KeyDomain before, KeyDomain after) {
+		if (before.pageCount() != after.pageCount()) {
+			return false;
+		}
+		int[] position = { 0 };
+		after.forEachSharedPageRange(before, (from, to, count) -> {
+			if (position[0] >= 0) {
+				position[0] = from == to && sameBoundaries(before, after, position[0], to) ? to + count : -1;
+			}
+		});
+		return position[0] >= 0 && sameBoundaries(before, after, position[0], after.pageCount());
+	}
+
+	private static boolean sameBoundaries(KeyDomain before, KeyDomain after, int start, long end) {
+		if (start == end) {
+			return true;
+		}
+		var old = before.pageCursor(start, end);
+		var current = after.pageCursor(start, end);
+		while (old.advance()) {
+			int last = old.roots() - 1;
+			if (!current.advance() || current.roots() != old.roots()
+					|| old.firstRoot() != current.firstRoot() || old.lastRoot() != current.lastRoot()
+					|| old.rootQuadCount(0) != current.rootQuadCount(0)
+					|| old.rootQuadCount(last) != current.rootQuadCount(last)) {
+				return false;
+			}
+		}
+		return !current.advance();
 	}
 
 	private final class Merger {

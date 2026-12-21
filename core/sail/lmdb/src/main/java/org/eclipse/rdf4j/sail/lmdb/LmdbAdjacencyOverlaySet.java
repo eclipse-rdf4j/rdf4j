@@ -210,6 +210,19 @@ final class LmdbAdjacencyOverlaySet {
 		return false;
 	}
 
+	boolean preservesRowWeights(long snapshotRevision, int plane, long predicate) {
+		for (int index = 0; index < generationCount(); index++) {
+			var generation = generation(index);
+			if (generation.revision() > snapshotRevision) {
+				break;
+			}
+			if (!generation.preservesRowWeights(plane, predicate)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	LmdbAdjacencyDeltaGeneration[] generationsSnapshot() {
 		LmdbAdjacencyDeltaGeneration[] snapshot = new LmdbAdjacencyDeltaGeneration[generations.size];
 		generations.copyTo(snapshot);

@@ -249,10 +249,11 @@ final class LmdbNativeLexicalPageBounds {
 					} else {
 						hits = view.languageCount(exact.tag());
 					}
-					if (hits >= 0 && view.quadCount() >= hits) {
+					long quads = hits >= 0 ? view.quadCount() : -1;
+					if (hits >= 0 && quads >= hits) {
 						row.cancellation.check();
 						input.filter.recordPageOutcome(true, hits);
-						input.filter.recordPageOutcome(false, view.quadCount() - hits);
+						input.filter.recordPageOutcome(false, quads - hits);
 						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLanguageCountsActual", 1);
 						return BigInteger.valueOf(hits);
 					}

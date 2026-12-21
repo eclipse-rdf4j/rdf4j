@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 /** Worker-local during construction. Only complete, immutable quad histograms reach readers. */
 final class LmdbLanguageHistogram implements AutoCloseable {
 	private final Charge charge;
+	private final LmdbAdjacencySharedCharge owners;
 	private byte[][] keys = new byte[4][];
 	private long[] counts = new long[4];
 	private int size;
@@ -28,6 +29,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 
 	private LmdbLanguageHistogram(Charge charge) {
 		this.charge = charge;
+		owners = new LmdbAdjacencySharedCharge(charge);
 	}
 
 	private static long bytes(int capacity) {
@@ -144,9 +146,14 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		return 0;
 	}
 
+	LmdbLanguageHistogram retain() {
+		owners.retain();
+		return this;
+	}
+
 	@Override
 	public void close() {
-		charge.close();
+		owners.close();
 	}
 
 	static final class Worker implements AutoCloseable {

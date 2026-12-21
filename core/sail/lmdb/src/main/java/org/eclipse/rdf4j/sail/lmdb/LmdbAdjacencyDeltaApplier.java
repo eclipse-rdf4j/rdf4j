@@ -250,7 +250,7 @@ final class LmdbAdjacencyDeltaApplier {
 			try {
 				generation = new LmdbAdjacencyDeltaGeneration(sealed.revision(), arenaOwner, catalog,
 						generationMetadataCharge, directory.keys, directory.planes, directory.predicates,
-						directory.runRefs, directory.distinctCounts);
+						directory.runRefs, directory.distinctCounts, planeStatistics);
 			} catch (RuntimeException | Error failure) {
 				// The generation constructor owns and closes all transferred resources if validation fails.
 				catalog = null;

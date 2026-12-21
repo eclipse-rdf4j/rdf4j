@@ -112,10 +112,11 @@ final class LmdbAdjacencyDeltaGeneration {
 
 	LmdbAdjacencyDeltaGeneration(long revision, LmdbAdjacencyDeltaArenaOwner arenaOwner,
 			LmdbAdjacencyArenaCatalog catalog, Charge metadataCharge, long[] rowKeys, byte[] rowPlanes,
-			long[] rowPredicates, long[] runRefs, long[] distinctCounts) {
+			long[] rowPredicates, long[] runRefs, long[] distinctCounts,
+			LmdbAdjacencyPlaneStatistics.UpdateBuilder transitions) {
 		this(revision, arenaOwner, catalog, metadataCharge,
 				saturatingAdd(arenaOwner.bytes(), metadataCharge.bytes()), rowKeys, rowPlanes, rowPredicates, runRefs,
-				distinctCounts);
+				distinctCounts, transitions);
 	}
 
 	LmdbAdjacencyDeltaGeneration(long revision, LmdbAdjacencyArena arena, LmdbAdjacencyArenaCatalog catalog,
@@ -135,6 +136,14 @@ final class LmdbAdjacencyDeltaGeneration {
 	LmdbAdjacencyDeltaGeneration(long revision, LmdbAdjacencyDeltaArenaOwner arenaOwner,
 			LmdbAdjacencyArenaCatalog catalog, Charge metadataCharge, long compactionWeightBytes, long[] rowKeys,
 			byte[] rowPlanes, long[] rowPredicates, long[] runRefs, long[] distinctCounts) {
+		this(revision, arenaOwner, catalog, metadataCharge, compactionWeightBytes, rowKeys, rowPlanes,
+				rowPredicates, runRefs, distinctCounts, null);
+	}
+
+	private LmdbAdjacencyDeltaGeneration(long revision, LmdbAdjacencyDeltaArenaOwner arenaOwner,
+			LmdbAdjacencyArenaCatalog catalog, Charge metadataCharge, long compactionWeightBytes, long[] rowKeys,
+			byte[] rowPlanes, long[] rowPredicates, long[] runRefs, long[] distinctCounts,
+			LmdbAdjacencyPlaneStatistics.UpdateBuilder transitions) {
 		this.revision = revision;
 		this.firstRevision = revision;
 		this.arenaOwner = arenaOwner;
@@ -192,6 +201,14 @@ final class LmdbAdjacencyDeltaGeneration {
 				}
 			}
 			touchedPlanes = planes;
+			// Low nibble identifies touched planes. High nibble certifies unchanged weight
+			// at every individual key, including changes discarded by statistics compaction.
+			if (transitions != null) {
+				for (int i = 0; i < touchedPredicates.length; i++) {
+					int stable = touchedPredicatePlanes[i] & ~transitions.changedWeightMask(touchedPredicates[i]);
+					touchedPredicatePlanes[i] |= (byte) (stable << 4);
+				}
+			}
 			// The peak reservation covered sorting and trimming. Only the distinct predicate columns survive.
 			metadataCharge.adjustTo(retainedJavaBytes(rowKeys.length, touchedPredicates.length));
 		} catch (RuntimeException | Error failure) {
@@ -238,6 +255,18 @@ final class LmdbAdjacencyDeltaGeneration {
 		}
 		int predicate = Arrays.binarySearch(touchedPredicates, rawPredicateId);
 		return predicate >= 0 && (touchedPredicatePlanes[predicate] & 1 << plane) != 0;
+	}
+
+	boolean preservesRowWeights(int plane, long rawPredicateId) {
+		if (!hasRows(plane)) {
+			return true;
+		}
+		int predicate = Arrays.binarySearch(touchedPredicates, rawPredicateId);
+		if (predicate < 0 || (touchedPredicatePlanes[predicate] & 1 << plane) == 0) {
+			return true;
+		}
+		// A coalesced endpoint can hide removal and recycling of a dictionary ID.
+		return firstRevision == revision && (touchedPredicatePlanes[predicate] & 16 << plane) != 0;
 	}
 
 	long chargedBytes() {
@@ -582,7 +611,7 @@ final class LmdbAdjacencyDeltaGeneration {
 			LmdbAdjacencyArenaCatalog catalog, GenerationCharges charges, long[] rowKeys, byte[] rowPlanes,
 			long[] rowPredicates, long[] runRefs) {
 		this(revision, new LmdbAdjacencyDeltaArenaOwner(arena, charges.nativeCharge), catalog, charges.metadataCharge,
-				rowKeys, rowPlanes, rowPredicates, runRefs, null);
+				rowKeys, rowPlanes, rowPredicates, runRefs, null, null);
 	}
 
 	private static GenerationCharges adoptCharges(LmdbAdjacencyMemoryAccount account, long nativeBytes,
