@@ -1780,6 +1780,11 @@ public interface NativeLmdbQuerySource {
 			return false;
 		}
 
+		/** Offer a complete page of FILTER acceptance bits. Implementations must not retain the scratch array. */
+		@InternalUseOnly
+		default void publishTrigramMatches(long page, long key, long[] mask, int rows) {
+		}
+
 		/** Copy exact FILTER acceptance bits for the current page. A miss leaves the caller's mask untouched. */
 		@InternalUseOnly
 		default boolean copyTrigramMatches(long page, long key, long[] mask, int rows) {

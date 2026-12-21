@@ -917,6 +917,14 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 		return pageDecision > 0;
 	}
 
+	/** Record a completed sole root test. A failed or interrupted evaluation supplies no observation. */
+	public boolean observeRootFilter(boolean accepted) {
+		if (pageProgram != null && pageRow >= 0) {
+			pageProgram.observeRootFilter(pageRow, accepted);
+		}
+		return accepted;
+	}
+
 	/** The current root passed the first pure filter, even if other rows in its page did not. */
 	public boolean rootFilterMatches() {
 		return pageDecision > 0 || matchingRows != null;

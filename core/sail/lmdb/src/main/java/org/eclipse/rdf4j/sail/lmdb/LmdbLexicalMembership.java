@@ -46,9 +46,13 @@ final class LmdbLexicalMembership {
 		return null;
 	}
 
+	private static boolean accepted(long[] data, boolean packed, int row) {
+		return packed ? (data[row >>> 6] & (1L << row)) != 0 : data[row] > 0;
+	}
+
 	static LmdbLexicalMembership learn(LmdbAdjacencyMemoryAccount account, LmdbLexicalMembership head,
-			long page, long key, long[] weights, int rows) {
-		if (rows <= 0 || rows > 1024 || rows > weights.length || key == 0) {
+			long page, long key, long[] data, int rows, boolean packed) {
+		if (rows <= 0 || rows > 1024 || (packed ? (rows + 63) >>> 6 : rows) > data.length || key == 0) {
 			return head;
 		}
 		int index = (int) (page % LEXICAL_GROUP_PAGES);
@@ -63,7 +67,7 @@ final class LmdbLexicalMembership {
 		}
 		int hits = 0;
 		for (int i = 0; i < rows; i++) {
-			if (weights[i] > 0) {
+			if (accepted(data, packed, i)) {
 				hits++;
 			}
 		}
@@ -94,7 +98,7 @@ final class LmdbLexicalMembership {
 				entry = new LmdbLexicalMembership(key, charge, head);
 				head = entry;
 			}
-			entry.pages[index] = new Positions(weights, rows, hits > rows / 2, sparse ? exceptions : -1);
+			entry.pages[index] = new Positions(data, packed, rows, hits > rows / 2, sparse ? exceptions : -1);
 			return head;
 		} catch (RuntimeException | Error failure) {
 			if (previous == 0) {
@@ -118,7 +122,7 @@ final class LmdbLexicalMembership {
 		private final short[] exceptions;
 		private final long[] rejected;
 
-		private Positions(long[] weights, int rows, boolean majority, int sparse) {
+		private Positions(long[] data, boolean packed, int rows, boolean majority, int sparse) {
 			this.rows = rows;
 			this.majority = majority;
 			if (sparse >= 0) {
@@ -126,7 +130,7 @@ final class LmdbLexicalMembership {
 				rejected = null;
 				int at = 0;
 				for (int i = 0; i < rows; i++) {
-					if ((weights[i] > 0) != majority) {
+					if (accepted(data, packed, i) != majority) {
 						exceptions[at++] = (short) i;
 					}
 				}
@@ -134,7 +138,7 @@ final class LmdbLexicalMembership {
 				exceptions = null;
 				rejected = new long[(rows + 63) >>> 6];
 				for (int i = 0; i < rows; i++) {
-					if (weights[i] == 0) {
+					if (!accepted(data, packed, i)) {
 						rejected[i >>> 6] |= 1L << i;
 					}
 				}

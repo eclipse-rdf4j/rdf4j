@@ -68,6 +68,46 @@ class LmdbNativePagePredicateTest {
 	}
 
 	@Test
+	void onlyPublishUninterruptedRootCoverageAtPageEnd() {
+		var layout = new NativeSlotLayout(Map.of("v", 0), null);
+		layout.freeze(List.of("v"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var view = mock(NativeAdjacency.class);
+		long[] words = { -1L, -1L };
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.membership(73, words);
+			assertThat(program.matchingRows(0, 3)).isNull();
+			program.observeRootFilter(0, true);
+			program.finishPage();
+			assertThat(program.matchingRows(1, 3)).isNull();
+			program.observeRootFilter(0, true);
+			program.observeRootFilter(2, true);
+			program.observeRootFilter(1, false);
+			program.finishPage();
+			assertThat(program.matchingRows(2, 2)).isNull();
+			program.observeRootFilter(0, true);
+			program.observeRootFilter(0, false);
+			program.observeRootFilter(1, false);
+			program.finishPage();
+			assertThat(program.matchingRows(3, 65)).isNull();
+			for (int i = 0; i < 65; i++) {
+				program.observeRootFilter(i, i >= 63);
+			}
+			program.finishPage();
+			program.finishPage();
+			assertThat(words).containsExactly(Long.MIN_VALUE, 1L);
+			verify(view).publishTrigramMatches(3, 73, words, 65);
+			assertThat(program.matchingRows(4, 1)).isNull();
+			program.observeRootFilter(0, true);
+			// An interrupted owner closes without a page-end callback.
+		}
+		verify(view, never()).publishTrigramMatches(0, 73, words, 3);
+		verify(view, never()).publishTrigramMatches(1, 73, words, 3);
+		verify(view, never()).publishTrigramMatches(2, 73, words, 2);
+		verify(view, never()).publishTrigramMatches(4, 73, words, 1);
+	}
+
+	@Test
 	void learnOnlyCompletePagesAcrossMixedInlineAndStoredUtf8() {
 		var layout = new NativeSlotLayout(Map.of("v", 0), null);
 		layout.freeze(List.of("v"));

@@ -78,8 +78,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return LmdbLexicalMembership.find(membership, page, key);
 		}
 
-		synchronized void learn(LmdbAdjacencyMemoryAccount account, long page, long key, long[] weights, int rows) {
-			membership = LmdbLexicalMembership.learn(account, membership, page, key, weights, rows);
+		synchronized void learn(LmdbAdjacencyMemoryAccount account, long page, long key, long[] data, int rows,
+				boolean packed) {
+			membership = LmdbLexicalMembership.learn(account, membership, page, key, data, rows, packed);
 		}
 
 		private void close() {
@@ -322,6 +323,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return block == null || key == 0 ? null : block.find(page, key);
 	}
 
+	void publishTrigramMatches(int slot, long page, long key, long[] mask, int rows) {
+		var plane = plane(slot);
+		var block = plane == null ? null : plane.block(page);
+		if (block != null && block.literal(block.offset(page))) {
+			block.learn(account, page, key, mask, rows, true);
+		}
+	}
+
 	boolean filterTrigram(int slot, long page, long key, long[] weights, int rows, boolean publish) {
 		var plane = plane(slot);
 		var block = plane == null ? null : plane.block(page);
@@ -329,7 +338,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return false;
 		}
 		if (publish) {
-			block.learn(account, page, key, weights, rows);
+			block.learn(account, page, key, weights, rows, false);
 			return false;
 		}
 		var positions = block.find(page, key);

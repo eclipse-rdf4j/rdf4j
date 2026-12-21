@@ -161,6 +161,63 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnsOnlyCompleteRootFiltersForLaterCounts(String strategy, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:learn");
+			connection.begin();
+			for (int i = 0; i < 4097; i++) {
+				var s = vf.createIRI("urn:s" + i);
+				var label = vf.createLiteral((i % 3 == 0 ? "skip" : "com") + i, "en");
+				connection.add(s, p, label);
+				if (i % 2 == 0) {
+					connection.add(s, p, label, p);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var select = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?s WHERE { ?s <urn:learn> ?o FILTER(CONTAINS(?o,'com')) }");
+			select.setForcedLmdbExecutionStrategy(strategy);
+			try (var partial = select.evaluate()) {
+				assertThat(partial.hasNext()).isTrue();
+				partial.next();
+			}
+			int[] occurrences = new int[4097];
+			try (var rows = select.evaluate()) {
+				while (rows.hasNext()) {
+					String subject = rows.next().getValue("s").stringValue();
+					occurrences[Integer.parseInt(subject.substring("urn:s".length()))]++;
+				}
+			}
+			int expected = 0;
+			for (int i = 0; i < occurrences.length; i++) {
+				int count = i % 3 == 0 ? 0 : i % 2 == 0 ? 2 : 1;
+				assertThat(occurrences[i]).as("subject %s", i).isEqualTo(count);
+				expected += count;
+			}
+			var count = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:learn> ?o FILTER(REGEX(?o,'com')) }");
+			count.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			assertThat(count.explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalMembershipPagesActual=")
+					.doesNotContain("lexicalScanPagesActual=", "dictionaryBatchRootsActual=");
+			assertPositionCount(count, expected);
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	void pricesKnownLexicalPositionsAboveSubjectFanout(String strategy, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

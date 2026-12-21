@@ -685,6 +685,13 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		return current == null ? null : current.trigramPositions(iriPrefixSlot(ordinal, plane), page, key);
 	}
 
+	void publishTrigramMatches(long ordinal, int plane, long page, long key, long[] mask, int rows) {
+		var current = summaries;
+		if (current != null) {
+			current.publishTrigramMatches(iriPrefixSlot(ordinal, plane), page, key, mask, rows);
+		}
+	}
+
 	boolean filterTrigram(long ordinal, int plane, long page, long key, long[] weights, int rows, boolean publish) {
 		var current = summaries;
 		return current != null

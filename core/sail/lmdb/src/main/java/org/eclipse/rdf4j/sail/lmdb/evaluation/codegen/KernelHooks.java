@@ -43,6 +43,10 @@ public interface KernelHooks {
 			return 0;
 		}
 
+		/** Observe the sole pure root test, before any neighbor or context expansion. */
+		default void observeRootFilter(int offset, boolean accepted) {
+		}
+
 		/** Borrow exact first-filter bits until the next page, or null for ordinary evaluation. */
 		default long[] matchingRows(long ordinal, int rows) {
 			return null;

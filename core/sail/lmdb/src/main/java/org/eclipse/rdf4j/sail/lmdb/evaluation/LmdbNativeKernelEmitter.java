@@ -4514,14 +4514,13 @@ final class LmdbNativeKernelEmitter {
 					.append("                    boolean accepted;\n")
 					.append("                    switch (grain) {\n");
 			for (int level = LmdbNativeProducerSchedule.INPUT; level < LmdbNativeProducerSchedule.GRAINS; level++) {
+				boolean soleRoot = level == LmdbNativeProducerSchedule.ROOT && schedule.canBypassRootTest(kernel);
 				source.append("                    case ")
 						.append(level)
 						.append(": accepted = ")
-						.append(level == LmdbNativeProducerSchedule.ROOT && schedule.canBypassRootTest(kernel)
-								? "physical.rootFilterMatches() || "
-								: "")
+						.append(soleRoot ? "physical.rootFilterMatches() || physical.observeRootFilter(" : "")
 						.append(site.programs.get(level))
-						.append("(); break;\n");
+						.append(soleRoot ? "()); break;\n" : "(); break;\n");
 			}
 			source.append("                    default: return false;\n")
 					.append("                    }\n")

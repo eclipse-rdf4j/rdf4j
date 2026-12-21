@@ -55,6 +55,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private NativeLexicalOps dictionaryOperation;
 	private long trigram;
 	private long[] mask;
+	private long capturePage;
+	private int captureRows;
+	private int captured;
 	private long membershipPages;
 	private long membershipAccepted;
 	private long membershipRejected;
@@ -66,7 +69,13 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public long[] matchingRows(long pageOrdinal, int count) {
-		if (mask == null || !view.copyTrigramMatches(pageOrdinal, trigram, mask, count)) {
+		if (mask == null || count <= 0 || count > mask.length * Long.SIZE) {
+			return null;
+		}
+		if (!view.copyTrigramMatches(pageOrdinal, trigram, mask, count)) {
+			capturePage = pageOrdinal;
+			captureRows = count;
+			captured = 0;
 			return null;
 		}
 		learning = null;
@@ -78,6 +87,25 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		membershipAccepted += hits;
 		membershipRejected += count - hits;
 		return mask;
+	}
+
+	@Override
+	public void observeRootFilter(int offset, boolean accepted) {
+		if (captureRows == 0) {
+			return;
+		}
+		if (offset != captured || offset >= captureRows) {
+			// A graph restriction or a clipped scan may have skipped a row. Never infer its truth.
+			captureRows = 0;
+			return;
+		}
+		if ((offset & 63) == 0) {
+			mask[offset >>> 6] = 0;
+		}
+		if (accepted) {
+			mask[offset >>> 6] |= 1L << offset;
+		}
+		captured++;
 	}
 
 	private long batchRoots;
@@ -410,6 +438,13 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public void finishPage() {
+		if (captureRows > 0) {
+			int count = captureRows;
+			captureRows = 0;
+			if (captured == count) {
+				view.publishTrigramMatches(capturePage, trigram, mask, count);
+			}
+		}
 		if (iriPage != null) {
 			if (next == rows && rows > 0) {
 				if (iriWeight == 0 || iriWeight == iriPage.quadCount()) {

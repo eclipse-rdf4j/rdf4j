@@ -1540,7 +1540,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				ProjectionProgram previous = activeProjection;
 				activeProjection = this;
 				try {
-					if (!entry[level].run()) {
+					boolean accepted = entry[level].run();
+					if (canBypassRootTest && level == LmdbNativeProducerSchedule.ROOT) {
+						physical.observeRootFilter(accepted);
+					}
+					if (!accepted) {
 						return false;
 					}
 				} finally {
