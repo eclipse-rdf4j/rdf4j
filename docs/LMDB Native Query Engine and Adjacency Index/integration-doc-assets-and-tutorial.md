@@ -23,8 +23,8 @@ lookup complexity. Consult the source-backed
 [adjacency lifecycle guide](storage-adjacency-lifecycle.md) for implementation
 contracts.
 
-The tutorial's current embedded pages identify format version 4 and a
-format-hash value, which its tests pin against the fixture payload. This
+The tutorial's current embedded pages identify format version 8 and
+format hash `0x81f4c392`, which its tests pin against the fixture payload. This
 checks that the teaching artifact is internally consistent; it is not a
 second encoder or an independent persistent-format specification. When the
 format changes, the page's fixture and format labels must be reviewed against
