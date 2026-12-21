@@ -213,3 +213,36 @@ depending on sample size. All eight stores refunded the adjacency charge.
 These are warm, in-process SELECT measurements after learning. They exclude
 learning, HTTP serialization and physical I/O measurements. They do not
 establish performance for unseen terms or the full Truthy workload.
+
+## Learning during ordinary SELECT, 21 December 2026
+
+This isolates the reverse direction. Use the 131,072-label sample and JVM
+settings above. Replace each original subject with `<urn:row:N>` using its
+zero-based row number in decimal, preserving the rest of the line. The
+resulting N-Triples SHA-256 is
+`c48aeee49e97824192a22a36d9cfaa4e3d076f7b92dbc0c19f97ebddd4466c6a`.
+Distinct synthetic subjects make both versions choose incoming traversal.
+This fixture changes the subject distribution and cannot predict how often
+an unseeded query on real Wikidata would choose that traversal.
+
+Use ABBA with control `865204bb14` and candidate `ba6368ae03`. As above,
+compile the changed production sources at the control revision ahead of
+the candidate classpath. Omit the COUNT seed. Warm the generated SELECT
+four times with `xyz` in place of `com` before running the same three
+rotating SELECT queries. Perform the automatic checks after measurement.
+Finally explain and evaluate the original CONTAINS and dot regex queries
+using structuralCount(serial).
+
+| Run order | First CONTAINS | First fixed regex after CONTAINS | First dot regex | Sum of three warm medians |
+| --- | ---: | ---: | ---: | ---: |
+| AB, control → candidate (ms) | 47.419 → 52.857 | 26.299 → 4.306 | 61.255 → 77.734 | 60.371 → 6.110 |
+| BA, control → candidate (ms) | 48.644 → 53.320 | 27.771 → 4.277 | 66.505 → 66.631 | 59.578 → 6.276 |
+
+The first CONTAINS cost an extra 4.7–5.4 ms in these two pairs. The fixed
+regex could immediately reuse that same membership. Warm totals fell by
+89.88% and 89.47%. All 288 timed SELECTs, 12 automatic checks and 8 counts
+matched expected cardinalities. The four candidate counts used 128 masks
+each where controls scanned 128 lexical pages each. All six candidate
+automatic plans used membership. After the count checks, membership charges
+were 28,292 bytes on controls and 41,988 on candidates, which also retained
+the warmup feature. All four stores refunded their charges at shutdown.
