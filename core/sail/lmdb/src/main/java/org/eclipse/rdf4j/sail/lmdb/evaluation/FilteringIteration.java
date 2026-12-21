@@ -796,7 +796,20 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	}
 
 	private NativeRowsStep withEntryBindingVariant(NativeEntryBindingVariant variant) {
-		NativeRowsStep result = new NativeRowsStep(source, variant.wrap(arg), layout, sourceSlots, targetNames,
+		return withInput(variant.wrap(arg));
+	}
+
+	NativeRowsStep specialize(RowState row) throws IOException {
+		if (forcedExecutionStrategyName() != null || LmdbNativeStrategyPreview.active() || !replaySafe
+				|| optionalOnlyNames.length != 0 || limit == 0 || row.demand.empty()) {
+			return this;
+		}
+		var input = LmdbNativePredicateProof.specialize(arg, row);
+		return input == arg ? this : withInput(input);
+	}
+
+	private NativeRowsStep withInput(SlotPlan input) {
+		NativeRowsStep result = new NativeRowsStep(source, input, layout, sourceSlots, targetNames,
 				distinct,
 				orderSlots, orderAscending, offset, limit, strictCompare, strategy, originalExpr, context, Set.of(),
 				null,
@@ -4537,6 +4550,10 @@ final class NativeRowsIteration
 		row.demand = step.inputDemand(demand);
 		if (!initializeRow(row, base, source, step.layout)) {
 			LmdbNativeExplain.recordExecutionPath(step.originalExpr, LmdbNativeAttemptMetrics.PATH_EMPTY_SEED);
+			return false;
+		}
+		step = step.specialize(row);
+		if (step.arg == EmptyPlan.INSTANCE) {
 			return false;
 		}
 		row.terminalKernelOutput = step.rootEvaluationScoped;
