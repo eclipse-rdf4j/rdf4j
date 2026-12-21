@@ -19,6 +19,7 @@ import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.function.LongBinaryOperator;
+import java.util.function.ObjLongConsumer;
 import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -1047,12 +1048,27 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		return distinct ? statistics.keyCount(predicate, plane) : statistics.quadCount(predicate, plane);
 	}
 
-	@Override
-	public long languageCount(String tag) {
+	private LmdbLanguageHistogram languages() {
 		ensureOpen();
 		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
-				? base.languageCount(basePredicateOrdinal, plane, tag)
-				: -1;
+				? base.languages(basePredicateOrdinal, plane)
+				: null;
+	}
+
+	@Override
+	public long languageCount(String tag) {
+		var counts = languages();
+		return counts == null ? -1 : counts.count(tag);
+	}
+
+	@Override
+	public boolean visitLanguageCounts(ObjLongConsumer<String> visitor) {
+		var counts = languages();
+		if (counts == null) {
+			return false;
+		}
+		counts.visit(visitor);
+		return true;
 	}
 
 	@Override

@@ -227,7 +227,7 @@ final class PlannedNativeBooleanFilter implements NativeBooleanFilter {
 final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 	// A missing dictionary ID need not mean a missing numeric match. Keep the query operands
 	// for range proofs while retaining the semantic evaluator for residuals and fallback.
-	record ConstantMembership(int slot, Value[] values) {
+	record ConstantMembership(int slot, Value[] values, boolean language) {
 	}
 
 	final ConstantMembership membership;

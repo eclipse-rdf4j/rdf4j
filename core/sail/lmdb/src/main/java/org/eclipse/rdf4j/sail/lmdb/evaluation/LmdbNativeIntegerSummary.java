@@ -252,7 +252,7 @@ final class LmdbNativeIntegerSummary {
 		if (condition instanceof ValueSetFilter set && set.slot == pattern.o.slot) {
 			constants = set.queryValues;
 		} else if (condition instanceof NativeValueOutcomeBooleanFilter semantic && semantic.membership != null
-				&& semantic.membership.slot() == pattern.o.slot) {
+				&& !semantic.membership.language() && semantic.membership.slot() == pattern.o.slot) {
 			constants = semantic.membership.values();
 		}
 		if (constants != null && constants.length <= MAX_PROBES) {

@@ -152,7 +152,9 @@ final class LmdbNativeLexicalPageBounds {
 		} else {
 			compound = null;
 		}
-		if (predicate == null || bySubject && predicate.iriPrefix() == null || row.pageProgram != null) {
+		var languages = predicate == null && !bySubject ? LmdbNativePagePredicate.languages(input.filter, slot) : null;
+		if (row.pageProgram != null
+				|| languages == null && (predicate == null || bySubject && predicate.iriPrefix() == null)) {
 			return null;
 		}
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
@@ -161,8 +163,27 @@ final class LmdbNativeLexicalPageBounds {
 			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, bySubject)) {
-				if (!bySubject && view != null && predicate.test() instanceof LmdbNativePagePredicate.Language tag) {
-					long hits = view.languageCount(tag.tag());
+				if (view == null) {
+					return null;
+				}
+				var exact = predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language tag ? tag
+						: null;
+				if (languages != null || exact != null) {
+					long hits;
+					if (languages != null) {
+						long[] countByTag = new long[1];
+						if (!view.visitLanguageCounts((tag, weight) -> {
+							row.cancellation.check();
+							if (languages.test(tag)) {
+								countByTag[0] = Math.addExact(countByTag[0], weight);
+							}
+						})) {
+							return null;
+						}
+						hits = countByTag[0];
+					} else {
+						hits = view.languageCount(exact.tag());
+					}
 					if (hits >= 0 && view.quadCount() >= hits) {
 						row.cancellation.check();
 						input.filter.recordPageOutcome(true, hits);
@@ -170,7 +191,7 @@ final class LmdbNativeLexicalPageBounds {
 						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLanguageCountsActual", 1);
 						return BigInteger.valueOf(hits);
 					}
-					if (tag.code() < 0) {
+					if (exact == null || exact.code() < 0) {
 						return null;
 					}
 				}

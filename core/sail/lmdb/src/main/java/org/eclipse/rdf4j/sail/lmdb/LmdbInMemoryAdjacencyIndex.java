@@ -663,9 +663,9 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		return p != null && pages == p.pages ? p.lexicalRuns(page) : null;
 	}
 
-	long languageCount(long ordinal, int plane, String tag) {
+	LmdbLanguageHistogram languages(long ordinal, int plane) {
 		var domain = eager(ordinal, plane);
-		return domain == null || domain.languages == null ? -1 : domain.languages.count(tag);
+		return domain == null ? null : domain.languages;
 	}
 
 	long lexicalLengthSum(long ordinal, int plane, long pages, long page) {

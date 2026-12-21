@@ -74,6 +74,24 @@ class LmdbNativeValueRunAggregateTest {
 						.contains("predicateLanguageCountsActual=1")
 						.doesNotContain("lexicalCountPagesActual=", "dictionaryBatchRootsActual=");
 			}
+			String filtered = "SELECT (COUNT(?s) AS ?n) WHERE { ?s <urn:labels> ?o FILTER (%s) }";
+			for (var condition : new String[] {
+					"LANGMATCHES(LANG(?o), 'EN')", "LANGMATCHES(LANG(?o), '*')",
+					"LANGMATCHES(LANG(?o), 'zh')", "LANGMATCHES(LANG(?o), 'e')",
+					"LANG(?o) IN ('en-gb','en','en-gb','EN','absent')", "LANG(?o) IN ('', 'fr')",
+					"LANGMATCHES(LANG(?o), 'en') || LANG(?o) = 'en-gb'" }) {
+				String expression = filtered.formatted(condition);
+				assertThat(languageCount(actual, expression)).as(condition)
+						.isEqualTo(languageCount(oracle, expression));
+				assertThat(actual.prepareTupleQuery(expression).explain(Explanation.Level.Telemetry).toString())
+						.as(condition)
+						.contains("predicateLanguageCountsActual=1")
+						.doesNotContain("lexicalCountPagesActual=", "dictionaryBatchRootsActual=");
+			}
+			String mixed = filtered.formatted("LANG(?o) IN (1, 'en-gb', 'fr'@fr)");
+			assertThat(languageCount(actual, mixed)).isEqualTo(languageCount(oracle, mixed));
+			assertThat(actual.prepareTupleQuery(mixed).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("predicateLanguageCountsActual=");
 			String query = template.formatted("en-gb");
 			pinned.begin(IsolationLevels.SNAPSHOT);
 			assertThat(languageCount(pinned, query)).isEqualTo(1024);

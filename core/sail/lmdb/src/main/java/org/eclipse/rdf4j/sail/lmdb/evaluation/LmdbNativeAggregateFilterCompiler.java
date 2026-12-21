@@ -716,8 +716,15 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			return null;
 		}
 		var args = list.getArguments();
-		if (args.size() < 2 || args.size() - 1 > LmdbNativeIntegerSummary.MAX_PROBES
-				|| !(args.getFirst() instanceof Var var) || var.hasValue()) {
+		if (args.size() < 2 || args.size() - 1 > LmdbNativeIntegerSummary.MAX_PROBES) {
+			return null;
+		}
+		var operand = args.getFirst();
+		boolean language = operand instanceof Lang;
+		if (language) {
+			operand = ((Lang) operand).getArg();
+		}
+		if (!(operand instanceof Var var) || var.hasValue()) {
 			return null;
 		}
 		int slot = existingSlot(var.getName());
@@ -731,7 +738,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 				return null;
 			}
 		}
-		return new NativeValueOutcomeBooleanFilter.ConstantMembership(slot, constants);
+		return new NativeValueOutcomeBooleanFilter.ConstantMembership(slot, constants, language);
 	}
 
 	/** A pinned condition projection cannot be represented by raw slot reads or fragment-local correlation. */

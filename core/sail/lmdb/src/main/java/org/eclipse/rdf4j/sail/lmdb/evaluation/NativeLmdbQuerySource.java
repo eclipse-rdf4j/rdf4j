@@ -22,6 +22,7 @@ import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongSupplier;
+import java.util.function.ObjLongConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
@@ -1681,6 +1682,12 @@ public interface NativeLmdbQuerySource {
 		@InternalUseOnly
 		default long languageCount(String tag) {
 			return -1;
+		}
+
+		/** Visit each distinct LANG result with its visible quad count. False declines before any callbacks. */
+		@InternalUseOnly
+		default boolean visitLanguageCounts(ObjLongConsumer<String> visitor) {
+			return false;
 		}
 
 		/** Exact sum of code point lengths weighted by quads. Page -1 addresses the entire incoming domain. */
