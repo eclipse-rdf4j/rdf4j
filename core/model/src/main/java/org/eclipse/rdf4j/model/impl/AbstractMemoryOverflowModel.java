@@ -221,7 +221,7 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	private volatile boolean closed;
 
 	public AbstractMemoryOverflowModel() {
-		memory = new DynamicModel(new LinkedHashModelFactory());
+		memory = DynamicModel.transactionBuffer(new LinkedHashModelFactory());
 	}
 
 	public AbstractMemoryOverflowModel(Set<Namespace> namespaces) {

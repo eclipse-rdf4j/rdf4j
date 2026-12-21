@@ -302,6 +302,10 @@ class SailSourceModel extends AbstractModel implements AutoCloseable {
 		}
 	}
 
+	synchronized long knownSize() {
+		return Math.max(0L, size);
+	}
+
 	@Override
 	public synchronized int size() {
 		checkPublication();

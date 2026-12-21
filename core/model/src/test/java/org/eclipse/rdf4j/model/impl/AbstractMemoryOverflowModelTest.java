@@ -39,6 +39,7 @@ import javax.management.NotificationListener;
 import javax.management.openmbean.CompositeData;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
@@ -53,6 +54,40 @@ import org.mockito.Mockito;
 import com.sun.management.GarbageCollectionNotificationInfo;
 
 public class AbstractMemoryOverflowModelTest {
+
+	@Test
+	void transactionBufferKeepsFirstRowsAndHandlesRemovalAcrossGrowth() throws Exception {
+		ValueFactory values = SimpleValueFactory.getInstance();
+		var predicate = values.createIRI("urn:p");
+		var graph = values.createIRI("urn:g");
+		try (RecordingOverflowModel model = new RecordingOverflowModel()) {
+			List<Statement> expected = new ArrayList<>();
+			for (int i = 0; i < 8192; i++) {
+				var subject = values.createIRI("urn:s:" + i);
+				var row = values.createStatement(subject, predicate, values.createLiteral(i),
+						(i & 1) == 0 ? graph : null);
+				assertThat(model.add(row)).isTrue();
+				expected.add(row);
+			}
+			for (var row : expected) {
+				var duplicate = values.createStatement(row.getSubject(), predicate, row.getObject(), row.getContext());
+				assertThat(model.add(duplicate)).isFalse();
+				assertThat(model.contains(duplicate)).isTrue();
+			}
+			int index = 0;
+			for (var rows = model.iterator(); rows.hasNext();) {
+				assertThat(rows.next()).isSameAs(expected.get(index));
+				if ((index++ & 3) == 2) {
+					rows.remove();
+				}
+			}
+			expected.removeIf(row -> (((Literal) row.getObject()).intValue() & 3) == 2);
+			assertThat(model).containsExactlyElementsOf(expected);
+			assertThat(model.remove(expected.getFirst())).isTrue();
+			assertThat(model.add(expected.removeFirst())).isTrue();
+			assertThat(model.filter(null, null, null, graph)).hasSize(2048);
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(strings = { "statement", "components", "collection" })
@@ -600,8 +635,11 @@ public class AbstractMemoryOverflowModelTest {
 			// in addition to the allocation checkpoints, even though both models are below the reserve.
 			assertThat(firstSamples).as("no recovery polling without recent GC activity")
 					.isEqualTo(4 + (limitedHeadroom ? 1 : 12));
-			// Epsilon never reclaims the arrays. Subtract the matching second migration to isolate the probe.
-			long allocated = (free - afterFirst) - (afterFirst - afterSecond);
+			// Epsilon never reclaims the arrays. Subtract each model's own migration to isolate what its spill
+			// decision allocated. One migration cannot stand in for the other: once C2 compiles the copy, it
+			// no longer allocates 168 bytes of temporary literal labels per statement.
+			long allocated = (free - afterFirst) - first.migrationBytes;
+			long allocatedBySecond = (afterFirst - afterSecond) - second.migrationBytes;
 			if (limitedHeadroom) {
 				assertThat(free - allocated).as("headroom before migration").isBetween(24 * mib, 25 * mib);
 				assertThat(firstSamples - secondSamples).isOne();
@@ -609,7 +647,9 @@ public class AbstractMemoryOverflowModelTest {
 				assertThat(allocated).as("96 MiB of arrays plus their headers").isBetween(96 * mib, 97 * mib);
 				assertThat(firstSamples - secondSamples).as("one heap check every 8 MiB").isEqualTo(12);
 			}
-			assertThat(afterFirst - afterSecond).as("second model must not probe again").isLessThan(mib);
+			// Apart from its migration the second model only writes two log lines, a few KiB at most. Not even
+			// one 64 KiB probe array fits below this limit.
+			assertThat(allocatedBySecond).as("second model must not probe again").isLessThan(64 * 1024L);
 			assertThat(first.spillCount).isOne();
 			assertThat(second.spillCount).isOne();
 		}
@@ -2079,15 +2119,19 @@ public class AbstractMemoryOverflowModelTest {
 
 		private int spillCount;
 		private int sizeAtSpill;
+		// Heap the last migration consumed. Exact only on a heap that never collects and has no TLABs.
+		private long migrationBytes;
 		private LinkedHashModel spilledStatements;
 
 		@Override
 		protected void overflowToDiskInner(Model memory) {
 			spillCount++;
 			sizeAtSpill = memory.size();
+			long available = availableHeapBytes();
 			spilledStatements = new LinkedHashModel(memory);
 			memory.getNamespaces().forEach(spilledStatements::setNamespace);
 			disk = spilledStatements;
+			migrationBytes = available - availableHeapBytes();
 		}
 
 		@Override

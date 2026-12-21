@@ -117,7 +117,8 @@ public abstract class AbstractSailConnection implements SailConnection {
 	private final LongAdder blockClose = new LongAdder();
 	private final LongAdder unblockClose = new LongAdder();
 	private final Object operationLock = new Object();
-	private final ThreadLocal<OperationThread> operationThread = ThreadLocal.withInitial(OperationThread::new);
+	private final OperationThread ownerOperation = new OperationThread();
+	private final ThreadLocal<OperationThread> otherOperations = ThreadLocal.withInitial(OperationThread::new);
 	private OperationThread activeOperationThreads;
 	/** Guarded by operationLock: each thread that has mutated statements here, registered once; see beginMutation. */
 	private final List<OperationThread> mutationThreads = new ArrayList<>(1);
@@ -145,8 +146,6 @@ public abstract class AbstractSailConnection implements SailConnection {
 		private CancellationSignal cachedEffective;
 		/** The thread inside a statement mutation; read by the close drain and by shutdown's interrupt. */
 		private volatile Thread mutator;
-		/** Nested statement mutations; touched only by the owning thread. */
-		private int mutationDepth;
 		/** Whether this node is in the connection's mutation registry; touched only by the owning thread. */
 		private boolean mutationRegistered;
 	}
@@ -252,11 +251,17 @@ public abstract class AbstractSailConnection implements SailConnection {
 		}
 	}
 
+	// Keep the creator's node directly accessible on the per-statement path. All admissions on a thread
+	// must share one node so a callback sees its enclosing operation even on a transferred connection.
+	private OperationThread currentOperationThread() {
+		return Thread.currentThread() == owner ? ownerOperation : otherOperations.get();
+	}
+
 	/** Registers the executing task, rather than the thread that originally created the connection. */
 	final void beginOperation() {
 		synchronized (operationLock) {
 			verifyIsOpen();
-			OperationThread registration = operationThread.get();
+			OperationThread registration = currentOperationThread();
 			CancellationSignal ambient = CancellationSignal.current();
 			CancellationSignal effective = cancellation;
 			if (ambient != CancellationSignal.NONE && ambient != cancellation) {
@@ -312,33 +317,32 @@ public abstract class AbstractSailConnection implements SailConnection {
 	 * @return the node to pass to {@link #endMutation}, or null when an admitted call on this thread already covers it
 	 */
 	private OperationThread beginMutation() {
-		OperationThread registration = operationThread.get();
-		if (registration.depth != 0) {
+		OperationThread registration = currentOperationThread();
+		if (registration.depth != 0 || registration.mutator != null) {
+			// Only the outermost call owns the slot and receives a node to release.
 			return null;
 		}
-		if (registration.mutationDepth++ == 0) {
-			if (!registration.mutationRegistered) {
-				synchronized (operationLock) {
-					mutationThreads.add(registration);
-				}
-				registration.mutationRegistered = true;
+		if (!registration.mutationRegistered) {
+			synchronized (operationLock) {
+				mutationThreads.add(registration);
 			}
-			registration.mutator = Thread.currentThread();
-			try {
-				if (!((boolean) IS_OPEN.getVolatile(this))) {
-					throw new IllegalStateException("Connection has been closed");
-				}
-				checkOperationCancellation();
-			} catch (RuntimeException | Error failure) {
-				endMutation(registration);
-				throw failure;
+			registration.mutationRegistered = true;
+		}
+		registration.mutator = Thread.currentThread();
+		try {
+			if (!((boolean) IS_OPEN.getVolatile(this))) {
+				throw new IllegalStateException("Connection has been closed");
 			}
+			checkOperationCancellation();
+		} catch (RuntimeException | Error failure) {
+			endMutation(registration);
+			throw failure;
 		}
 		return registration;
 	}
 
 	private void endMutation(OperationThread registration) {
-		if (registration != null && --registration.mutationDepth == 0) {
+		if (registration != null) {
 			registration.mutator = null;
 			// Same release as a result pull: wake a waiting drain, or wait for an interrupt aimed at this mutation.
 			resultPullReleased();
@@ -391,7 +395,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 			if (closeCompleted) {
 				return false;
 			}
-			OperationThread registration = operationThread.get();
+			OperationThread registration = currentOperationThread();
 			if (registration.depth == 0 && closeDrained && closingThread != Thread.currentThread()) {
 				awaitCloseCompletion();
 				return false;
@@ -412,7 +416,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 			if (!((boolean) IS_OPEN.getAcquire(this))) {
 				throw new IllegalStateException("Connection has been closed");
 			}
-			admitOperation(operationThread.get(), CancellationSignal.NONE);
+			admitOperation(currentOperationThread(), CancellationSignal.NONE);
 		}
 	}
 
@@ -422,7 +426,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 		if (ambient == CancellationSignal.NONE || ambient == cancellation) {
 			return cancellation;
 		}
-		OperationThread registration = operationThread.get();
+		OperationThread registration = currentOperationThread();
 		if (registration.depth > 0 && ambient == registration.cachedEffective) {
 			// The innermost admitted operation of this connection already composed its own cancellation.
 			return ambient;
@@ -449,7 +453,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 
 	final void endOperation() {
 		synchronized (operationLock) {
-			OperationThread registration = operationThread.get();
+			OperationThread registration = currentOperationThread();
 			int depth = --registration.depth;
 			CancellationSignal.restoreCurrent(registration.previousSignals[depth]);
 			registration.previousSignals[depth] = null;
@@ -613,7 +617,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	}
 
 	final boolean hasCurrentOperation() {
-		if (operationThread.get().mutationDepth != 0) {
+		if (currentOperationThread().mutator != null) {
 			return true;
 		}
 		synchronized (operationLock) {

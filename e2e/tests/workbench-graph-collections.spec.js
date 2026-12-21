@@ -336,6 +336,7 @@ test('a new layout picks up the moving paths of a network with loops and paralle
 });
 
 test('a layout chosen from the dot overview finishes moving before the cards appear', async ({page}) => {
+    await page.clock.install();
     const {pageErrors} = await openGraph(page);
     const scene = page.locator('.graph-explorer');
     await settled(scene.locator('.graph-node').first());
@@ -344,22 +345,20 @@ test('a layout chosen from the dot overview finishes moving before the cards app
     for (let step = 0; step < 30 && !await dots.count(); step++) await zoomOut.click();
     await expect(dots).toBeVisible();
     await scene.getByLabel('Choose graph layout').click();
-    await scene.evaluate(element => {
-        const drawn = new Set();
-        const observe = () => {
-            const canvas = element.querySelector('.large-graph-interactive');
-            if (!canvas) {
-                element.setAttribute('data-moving-dot-frames', String(drawn.size));
-                return;
-            }
-            if (element.textContent.includes('Arranged in a square.')) drawn.add(canvas.getAttribute('data-frames'));
-            requestAnimationFrame(observe);
-        };
-        requestAnimationFrame(observe);
-    });
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
     await scene.getByRole('button', {name: 'Square', exact: true}).click();
+    await expect(scene.getByText('Arranged in a square.', {exact: true})).toBeVisible();
+    // Sample each draw directly. The cards can appear before a separate animation callback reports its count.
+    const drawn = new Set();
+    await expect.poll(async () => {
+        await page.clock.runFor(16);
+        const frame = await scene.evaluate(element =>
+            element.querySelector('.large-graph-interactive')?.getAttribute('data-frames'));
+        if (frame) drawn.add(frame);
+        return frame === undefined;
+    }, {intervals: [0]}).toBe(true);
     await expect(scene.locator('.graph-node').first()).toBeVisible();
-    expect(Number(await scene.getAttribute('data-moving-dot-frames'))).toBeGreaterThan(2);
+    expect(drawn.size).toBeGreaterThan(2);
     expect(pageErrors).toEqual([]);
 });
 
