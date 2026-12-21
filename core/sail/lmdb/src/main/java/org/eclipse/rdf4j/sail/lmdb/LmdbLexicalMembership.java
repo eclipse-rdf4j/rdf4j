@@ -141,6 +141,17 @@ final class LmdbLexicalMembership {
 			}
 		}
 
+		double rejectedFraction() {
+			if (rejected == null) {
+				return (majority ? exceptions.length : rows - exceptions.length) / (double) rows;
+			}
+			int misses = 0;
+			for (long word : rejected) {
+				misses += Long.bitCount(word);
+			}
+			return misses / (double) rows;
+		}
+
 		boolean copyMatches(long[] mask, int count) {
 			int words = (rows + 63) >>> 6;
 			if (rows != count || mask.length < words) {

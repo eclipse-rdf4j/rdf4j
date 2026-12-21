@@ -15661,6 +15661,15 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public double estimatedTrigramRejection(long predicate, long key) {
+			checkOpen();
+			if (!explicit || directAdjacency == null || !hasStatementsInSource()) {
+				return 0;
+			}
+			return directAdjacency.estimatedTrigramRejection(exactAdjacencyView(false), predicate, key);
+		}
+
+		@Override
 		public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 			checkOpen();
 			if (!hasStatementsInSource()) {
@@ -17759,6 +17768,13 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public boolean supportsBorrowedFactorCounts() {
 			return directAdjacency != null;
+		}
+
+		@Override
+		public double estimatedTrigramRejection(long predicate, long key) {
+			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
+					? directAdjacency.estimatedTrigramRejection(adjacencyView, predicate, key)
+					: 0D);
 		}
 
 		@Override

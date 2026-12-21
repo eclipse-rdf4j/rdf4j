@@ -4258,6 +4258,18 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return OptionalDouble.of((double) quads / keys);
 	}
 
+	double estimatedTrigramRejection(LmdbAdjacencyReadView view, long predicate, long key) {
+		if (predicateStatistics(view, predicate) == null || !view.fullyApplied()) {
+			return 0;
+		}
+		var state = view.state();
+		if (state.overlays() != null && state.overlays().generationCount() != 0) {
+			return 0;
+		}
+		long ordinal = state.base().bindPredicate(predicate);
+		return ordinal < 0 ? 0 : state.base().estimatedTrigramRejection(ordinal, key);
+	}
+
 	OptionalLong keyDomainCardinality(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
 			boolean explicit) {
 		LmdbAdjacencyPlaneStatistics statistics = predicateStatistics(view, predicate);

@@ -970,6 +970,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public double estimatedTrigramRejection(long predicate, long key) {
+		return synthetic(predicate) ? 0 : delegate.estimatedTrigramRejection(predicate, key);
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return synthetic(predicate) ? OptionalLong.empty()
 				: delegate.adjacencyKeyDomainCardinality(predicate, bySubject);

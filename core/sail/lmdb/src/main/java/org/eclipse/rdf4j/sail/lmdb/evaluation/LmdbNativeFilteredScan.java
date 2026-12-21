@@ -94,6 +94,23 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 		}
 		double subjectCost = forward.price(Math.max(rows, seenInputs), forwardInputs, requested);
 		double objectCost = reverse.price(rows, inputs, requested);
+		if (subjectCost < objectCost && !demand.bounded() && pattern.p.isConstant()
+				&& both.size() == 1 && reverse.rootFilters == 1) {
+			var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(both.getFirst().filter),
+					pattern.o.slot);
+			var operation = filter == null ? null : filter.pageOperation();
+			long key = operation == null ? 0 : operation.trigramKey();
+			if (key != 0) {
+				double skipped = row.source.estimatedTrigramRejection(pattern.p.constant, key);
+				if (skipped > 0 && skipped <= 1) {
+					// Charge a scanned word per 64 roots and retain ordinary costs for all estimated survivors.
+					// This changes direction only. Execution must still prove every page at the reader's revision.
+					double words = Math.ceil(rows / reverse.run / Long.SIZE);
+					objectCost = words * LmdbNativeStaticPrior.DEFAULT.coefficient(Feature.SCANNED_ROW)
+							+ (1 - skipped) * objectCost;
+				}
+			}
+		}
 		return subjectCost < objectCost ? forward : objectCost < subjectCost ? reverse : null;
 	}
 

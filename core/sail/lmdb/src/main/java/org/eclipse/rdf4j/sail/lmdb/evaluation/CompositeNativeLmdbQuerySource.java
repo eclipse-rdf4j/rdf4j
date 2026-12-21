@@ -741,6 +741,12 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public double estimatedTrigramRejection(long predicate, long key) {
+		var active = onlyActiveSource();
+		return active == null ? 0 : active.estimatedTrigramRejection(predicate, key);
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		if (activeSources.isEmpty()) {
 			return OptionalLong.of(0L);
@@ -1733,6 +1739,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public boolean supportsBorrowedFactorCounts() {
 			return delegate.supportsBorrowedFactorCounts();
+		}
+
+		@Override
+		public double estimatedTrigramRejection(long predicate, long key) {
+			return delegate.estimatedTrigramRejection(predicate, key);
 		}
 
 		@Override

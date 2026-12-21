@@ -3274,6 +3274,12 @@ public interface NativeLmdbQuerySource {
 		return false;
 	}
 
+	/** Sampling hint for incoming FILTER work only. Zero also covers unknown membership. */
+	@InternalUseOnly
+	default double estimatedTrigramRejection(long predicate, long key) {
+		return 0;
+	}
+
 	/** Exact distinct-key count for a revision-valid adjacency entry, used for cost admission before opening it. */
 	default OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return OptionalLong.empty();

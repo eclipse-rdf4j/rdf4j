@@ -663,6 +663,23 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		return p != null && pages == p.pages ? p.lexicalRuns(page) : null;
 	}
 
+	// Cost hint only. Missing pages contribute no savings. Never turn the sample into a cardinality bound.
+	double estimatedTrigramRejection(long ordinal, long key) {
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var domain = keyDomain(ordinal, plane);
+		long pages = domain == null ? 0 : domain.pageCount();
+		int samples = (int) Math.min(8, pages);
+		double rejected = 0;
+		for (int i = 0; i < samples; i++) {
+			long page = samples == 1 ? 0 : i * (pages - 1) / (samples - 1);
+			var positions = trigramPositions(ordinal, plane, page, key);
+			if (positions != null) {
+				rejected += positions.rejectedFraction();
+			}
+		}
+		return samples == 0 ? 0 : rejected / samples;
+	}
+
 	LmdbLexicalMembership.Positions trigramPositions(long ordinal, int plane, long page, long key) {
 		var current = summaries;
 		return current == null ? null : current.trigramPositions(iriPrefixSlot(ordinal, plane), page, key);
