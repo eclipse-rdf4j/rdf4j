@@ -971,6 +971,12 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public LiteralDomain literalDomain() {
+		var statistics = objectStatistics();
+		return statistics == null ? null : statistics.literalDomain(predicate, format);
+	}
+
+	@Override
 	public long objectKindCount(int acceptedKinds, boolean distinct) {
 		var statistics = objectStatistics();
 		return statistics == null ? -1L : statistics.objectKindCount(predicate, acceptedKinds, distinct);

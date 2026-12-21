@@ -15,9 +15,49 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.math.BigInteger;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 
 class LmdbIntegerSumsTest {
+	@Test
+	void datatypeProofTracksPresenceAcrossEncodingsAndPartialRanges() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		var unordered = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setOrderedNumericIds(false));
+		var references = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(false));
+		long key = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 22);
+		long tagged = ValueIds.createCoreLiteralReferenceId(17, CoreDatatype.XSD.INT);
+		long untagged = ValueIds.createId(ValueIds.T_LITERAL, 32);
+		var words = new long[2 * LmdbIntegerSums.WORDS];
+		var head = new LmdbIntegerSums(words);
+		var tail = new LmdbIntegerSums(words);
+		head.add(1, key, 4, 1);
+		tail.add(1, key, 2, 0);
+		tail.flush();
+		head.flush();
+		assertThat(LmdbIntegerSums.literalDomain(words, 0, format)).isNull();
+		assertThat(LmdbIntegerSums.literalDomain(words, 1, null)).isNull();
+		assertThat(LmdbIntegerSums.literalDomain(words, 1, unordered)).isNull();
+		assertThat(LmdbIntegerSums.literalDomain(words, 1, references)).isNull();
+		var inline = LmdbIntegerSums.literalDomain(words, 1, format);
+		assertThat(inline.validatedInline()).isTrue();
+		assertThat(inline.tag()).isEqualTo(ValueIds.coreDatatypeTag(CoreDatatype.XSD.INT));
+
+		LmdbIntegerSums.accumulate(words, 1, tagged, 3, 1);
+		LmdbIntegerSums.accumulate(words, 1, tagged, -2, 0);
+		var mixed = LmdbIntegerSums.literalDomain(words, 1, format);
+		assertThat(mixed.tag()).isEqualTo(inline.tag());
+		assertThat(mixed.validatedInline()).isFalse();
+		LmdbIntegerSums.accumulate(words, 1, untagged, 1, 1);
+		assertThat(LmdbIntegerSums.literalDomain(words, 1, format)).isNull();
+		LmdbIntegerSums.accumulate(words, 1, untagged, -1, -1);
+		assertThat(LmdbIntegerSums.literalDomain(words, 1, format)).isEqualTo(mixed);
+		LmdbIntegerSums.accumulate(words, 1, key, -6, -1);
+		assertThat(LmdbIntegerSums.literalDomain(words, 1, references)).isEqualTo(mixed);
+		LmdbIntegerSums.accumulate(words, 1, tagged, -1, -1);
+		assertThat(LmdbIntegerSums.literalDomain(words, 1, format)).isNull();
+	}
+
 	@Test
 	void unclassifiedObjectsBlockAbsenceProofUntilRemoved() {
 		var words = new long[LmdbIntegerSums.WORDS];

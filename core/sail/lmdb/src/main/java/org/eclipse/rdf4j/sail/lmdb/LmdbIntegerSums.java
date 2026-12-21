@@ -14,13 +14,18 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.math.BigInteger;
 import java.util.Arrays;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralDomain;
+
 /** One accumulator per input range. Even a split object contributes exactly its own fragment's quad count. */
 final class LmdbIntegerSums {
 	// Two signed 128-bit totals followed by unsupported quad and root counts.
 	// A signed 56-bit value times at most Long.MAX_VALUE quads fits in 119 bits.
 	// Keep paired statement and root contributions in the same snapshot-owned column.
 	private static final int KINDS = 6;
-	static final int WORDS = KINDS + 2 * ValueIds.TERM_KIND_TRIPLE;
+	private static final int TAG_BITS = KINDS + 2 * ValueIds.TERM_KIND_TRIPLE;
+	private static final int INLINE = TAG_BITS + ValueIds.CORE_LITERAL_DATATYPE_BITS;
+	private static final int ORDERED = INLINE + 1;
+	static final int WORDS = ORDERED + 1;
 	private final long[] sums;
 	private final long[] partial = new long[WORDS];
 	private int offset = -1;
@@ -44,6 +49,19 @@ final class LmdbIntegerSums {
 			int index = start + KINDS + 2 * (kind - 1);
 			target[index] += weight;
 			target[index + 1] += presence;
+		}
+		if (kind == ValueIds.TERM_KIND_LITERAL && presence != 0) {
+			// Count each set bit across distinct IDs. A zero (unclassified) tag prevents a nonzero
+			// unanimous tag. Multiplicity-only edits and continuation fragments leave the proof unchanged.
+			for (int bits = ValueIds.encodedCoreDatatypeTag(id); bits != 0; bits &= bits - 1) {
+				target[start + TAG_BITS + Integer.numberOfTrailingZeros(bits)] += presence;
+			}
+			if (ValueIds.isInlined(id)) {
+				target[start + INLINE] += presence;
+				if (ValueIds.isOrderedInteger(id)) {
+					target[start + ORDERED] += presence;
+				}
+			}
 		}
 		long value = ValueIds.orderedIntegerValue(id);
 		int type = ValueIds.getIdType(id);
@@ -73,6 +91,29 @@ final class LmdbIntegerSums {
 		for (int word = 4; word < WORDS; word++) {
 			target[start + word] = Math.addExact(target[start + word], source[index + word]);
 		}
+	}
+
+	static LiteralDomain literalDomain(long[] values, int ordinal, LmdbStoreFormat format) {
+		int start = ordinal * WORDS;
+		long literals = values[start + KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1) + 1];
+		long inline = values[start + INLINE];
+		long ordered = values[start + ORDERED];
+		if (format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION || literals <= 0
+				|| inline < 0 || inline > literals || ordered < 0 || ordered > inline
+				|| inline != 0 && !format.inlinesLiterals() || ordered != 0 && !format.usesOrderedNumericIds()
+				|| inline < literals && !format.usesCoreDatatypeLiteralReferences()) {
+			return null;
+		}
+		int tag = 0;
+		for (int bit = 0; bit < ValueIds.CORE_LITERAL_DATATYPE_BITS; bit++) {
+			long count = values[start + TAG_BITS + bit];
+			if (count == literals) {
+				tag |= 1 << bit;
+			} else if (count != 0) {
+				return null;
+			}
+		}
+		return tag == 0 ? null : new LiteralDomain(tag, inline == literals);
 	}
 
 	static long kindCount(long[] values, int ordinal, int mask, boolean distinct, long population) {

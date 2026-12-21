@@ -1622,6 +1622,17 @@ public interface NativeLmdbQuerySource {
 			return distinct ? null : integerSum();
 		}
 
+		/** Complete literal subset of a predicate. Nonliteral objects may still be present. */
+		@InternalUseOnly
+		record LiteralDomain(int tag, boolean validatedInline) {
+		}
+
+		/** Null when no single encoded datatype covers every visible literal object. */
+		@InternalUseOnly
+		default LiteralDomain literalDomain() {
+			return null;
+		}
+
 		/** Exact matching quads or physical object keys by term-kind mask, or -1 without complete coverage. */
 		@InternalUseOnly
 		default long objectKindCount(int acceptedKinds, boolean distinct) {

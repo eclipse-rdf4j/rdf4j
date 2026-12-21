@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -29,6 +30,72 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeObjectKindSummaryTest {
+	@Test
+	void datatypeSurvivesInvalidLexicalFormButNumericProofRecoversOnlyAfterDeletion(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		String datatype = query("isLiteral").replace("isLiteral(?o)", "DATATYPE(?o) = <" + XSD.INT + ">");
+		String numeric = query("isNumeric");
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:kind");
+			var g = vf.createIRI("urn:g");
+			var broken = vf.createLiteral("broken", XSD.INT);
+			var foreign = vf.createLiteral(11L);
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				for (int i = 0; i < 2048; i++) {
+					con.add(s, p, vf.createLiteral(i));
+				}
+				con.add(s, p, vf.createLiteral(1), g);
+				con.add(s, p, g);
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			checkSummary(actual, expected, datatype, true);
+			checkSummary(actual, expected, numeric, true);
+			checkSummary(actual, expected, datatype.replace(" = ", " != "), true);
+			for (var con : connections) {
+				con.add(s, p, broken);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkSummary(actual, expected, datatype, true);
+			checkSummary(actual, expected, numeric, false);
+			for (var con : connections) {
+				con.begin();
+				con.remove(s, p, broken);
+				con.add(s, p, foreign);
+				con.commit();
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkSummary(actual, expected, datatype, false);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			checkSummary(actual, expected, datatype, false);
+			for (var con : connections) {
+				con.remove(s, p, foreign);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkSummary(actual, expected, datatype, true);
+			checkSummary(actual, expected, numeric, true);
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	private static void checkSummary(SailRepositoryConnection actual, SailRepositoryConnection expected,
+			String query, boolean summarized) {
+		assertThat(one(actual, query)).as(query).isEqualTo(one(expected, query));
+		assertThat(plan(actual, query).contains("objectKindSummariesActual=1")).as(query).isEqualTo(summarized);
+	}
+
 	@Test
 	void equalWeightReplacementsPreserveKindCounts(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)

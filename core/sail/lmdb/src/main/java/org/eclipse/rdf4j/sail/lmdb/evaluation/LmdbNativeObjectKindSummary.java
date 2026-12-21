@@ -16,6 +16,10 @@ import java.util.List;
 
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /** Match an exact object type test against a complete snapshot, before scanning any rows. */
 final class LmdbNativeObjectKindSummary {
@@ -23,9 +27,10 @@ final class LmdbNativeObjectKindSummary {
 	}
 
 	static List<BindingSet> reduce(SlotPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
-		if (!(input instanceof FilterPlan filter) || filter.termKindFilter == null
+		if (!(input instanceof FilterPlan filter)
 				|| !(filter.arg instanceof PatternPlan pattern) || !LmdbNativeValueRunExtrema.unrestricted(pattern)
-				|| filter.termKindFilter.slot != pattern.o.slot || filter.filterMask != (1L << pattern.o.slot)
+				|| filter.termKindFilter != null && filter.termKindFilter.slot != pattern.o.slot
+				|| filter.filterMask != (1L << pattern.o.slot)
 				|| aggregates.length == 0 || !LmdbAdjacencyAggregatePlan.enabled()
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
@@ -44,6 +49,17 @@ final class LmdbNativeObjectKindSummary {
 			weighted |= !aggregate.distinct;
 			distinct |= aggregate.distinct;
 		}
+		KernelTermKindProof proof = null;
+		if (filter.termKindFilter == null) {
+			var condition = LmdbNativeStructuralPlan.inspect(filter.filter);
+			if (condition.capabilities().effects() != EffectClass.PURE) {
+				return null;
+			}
+			proof = condition.pageProof(new int[] { pattern.o.slot });
+			if (proof == null || proof == KernelTermKindProof.unknown()) {
+				return null;
+			}
+		}
 		// Clean input includes canonical backing IDs. Without that guarantee distinct keys may alias.
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
 			if (memory == null) {
@@ -55,7 +71,10 @@ final class LmdbNativeObjectKindSummary {
 				if (view == null) {
 					return null;
 				}
-				int mask = filter.termKindFilter.acceptedKinds;
+				int mask = proof == null ? filter.termKindFilter.acceptedKinds : acceptedKinds(proof, view);
+				if (mask < 0) {
+					return null;
+				}
 				long statements = weighted ? view.objectKindCount(mask, false) : 0;
 				long objects = distinct ? view.objectKindCount(mask, true) : 0;
 				if (statements < 0 || objects < 0) {
@@ -70,5 +89,24 @@ final class LmdbNativeObjectKindSummary {
 				return List.of(result);
 			}
 		}
+	}
+
+	private static int acceptedKinds(KernelTermKindProof proof, NativeAdjacency view) {
+		var domain = view.literalDomain();
+		if (domain == null) {
+			return -1;
+		}
+		int mask = 0;
+		for (int kind = ValueIds.TERM_KIND_IRI; kind <= ValueIds.TERM_KIND_TRIPLE; kind++) {
+			boolean literal = kind == ValueIds.TERM_KIND_LITERAL;
+			int outcome = proof.evaluateDomain(1 << kind, literal ? domain.tag() : 0,
+					literal && domain.validatedInline());
+			if (outcome == KernelTermKindProof.TRUE_BIT) {
+				mask |= 1 << kind;
+			} else if ((outcome & KernelTermKindProof.TRUE_BIT) != 0) {
+				return -1;
+			}
+		}
+		return mask;
 	}
 }
