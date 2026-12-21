@@ -124,7 +124,11 @@ final class LmdbNativeLexicalPageBounds {
 		}
 		var recipe = binding.lexicalInteger();
 		if (recipe == null) {
-			return calendarTotal(binding.scalarPlan(), pattern, aggregates[0].kind, row);
+			var sum = aggregates[0].kind == AggKind.SUM
+					? LmdbNativeIntegerSummary.expressionSum(binding.scalarPlan(), pattern, row)
+					: null;
+			return sum == null ? calendarTotal(binding.scalarPlan(), pattern, aggregates[0].kind, row)
+					: new ExtensionTotal(sum, "adjacencyIntegerSummary");
 		}
 		if (aggregates[0].kind != AggKind.SUM || recipe.slot() != pattern.o.slot) {
 			return null;

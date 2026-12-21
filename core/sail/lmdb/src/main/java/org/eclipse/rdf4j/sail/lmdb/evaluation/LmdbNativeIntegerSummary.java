@@ -15,6 +15,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -41,6 +42,43 @@ import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 
 final class LmdbNativeIntegerSummary {
 	private LmdbNativeIntegerSummary() {
+	}
+
+	/** The caller has proved one unrestricted, non-distinct SUM over the object expression. */
+	static BigInteger expressionSum(NativeScalarPlan plan, PatternPlan pattern, RowState row) throws IOException {
+		var transform = plan.integerTransform(pattern.o.slot);
+		if (transform == null) {
+			return null;
+		}
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
+			if (memory == null) {
+				return null;
+			}
+			row.cancellation.check();
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var view = probe.adjacency(pattern.p.constant, false)) {
+				var sum = view == null ? null : view.integerSum(false);
+				if (sum == null || view.integerSummaryCount(false) <= 0) {
+					return null;
+				}
+				// CEIL, FLOOR and ROUND preserve integers. ABS changes only the negative
+				// contribution, including all graph occurrences of each object.
+				if (transform == NativeScalarPlan.IntegerTransform.ABSOLUTE) {
+					if (!view.hasOrderedIntegerDomain()) {
+						return null;
+					}
+					var negative = view.integerRangeTotals(LmdbNativeAggregatePatternCompiler
+							.incomingIntegerInterval(pattern, -ValueIds.ORDERED_BIAS, 0));
+					if (negative == null) {
+						return null;
+					}
+					sum = sum.subtract(negative.sum().shiftLeft(1));
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerRangeSumsActual", 1);
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerSummariesActual", 1);
+				return transform == NativeScalarPlan.IntegerTransform.DOUBLE_VALUE ? sum.shiftLeft(1) : sum;
+			}
+		}
 	}
 
 	private static Reduction reduceRange(SlotPlan input, AggregateSpec[] counts, RowState row)

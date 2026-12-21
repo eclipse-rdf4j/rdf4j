@@ -673,6 +673,37 @@ final class NativeScalarPlan {
 				: LmdbNativePredicateProof.fixedCut(field == CalendarField.SECONDS ? 3 : 0, op, value.decimalValue());
 	}
 
+	enum IntegerTransform {
+		IDENTITY,
+		ABSOLUTE,
+		DOUBLE_VALUE
+	}
+
+	/** Classify only the top operator and its direct operands on a proven integer input. */
+	IntegerTransform integerTransform(int slot) {
+		if (effect != EffectClass.PURE || slot < 0) {
+			return null;
+		}
+		if (expression instanceof MathExpr math && math.getOperator() == MathExpr.MathOp.PLUS
+				&& readsSlot(math.getLeftArg(), slot) && readsSlot(math.getRightArg(), slot)) {
+			return IntegerTransform.DOUBLE_VALUE;
+		}
+		if (!(expression instanceof FunctionCall call) || call.getArgs().size() != 1
+				|| !readsSlot(call.getArgs().getFirst(), slot) || LmdbNativeFunctionLibrary.entry(call) == null) {
+			return null;
+		}
+		String uri = call.getURI();
+		if (FN.NUMERIC_ABS.stringValue().equals(uri)) {
+			return IntegerTransform.ABSOLUTE;
+		}
+		return FN.NUMERIC_CEIL.stringValue().equals(uri) || FN.NUMERIC_FLOOR.stringValue().equals(uri)
+				|| FN.NUMERIC_ROUND.stringValue().equals(uri) ? IntegerTransform.IDENTITY : null;
+	}
+
+	private boolean readsSlot(ValueExpr operand, int slot) {
+		return operand instanceof Var var && !var.hasValue() && slotMapping.getOrDefault(var.getName(), -1) == slot;
+	}
+
 	ConstantComparison constantComparison(int slot) {
 		return constantComparison(expression, slot);
 	}

@@ -34,6 +34,79 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeIntegerSummaryTest {
 	@Test
+	void reducesIntegerExpressionsWithSignedWeights(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var oracle = generic.getConnection(); var pin = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:score");
+			var g = vf.createIRI("urn:g");
+			var s = vf.createIRI("urn:s");
+			var negative = vf.createLiteral("-128", XSD.BYTE);
+			var decimal = vf.createLiteral("3.50", XSD.DECIMAL);
+			var connections = new SailRepositoryConnection[] { actual, oracle };
+			for (var con : connections) {
+				con.begin();
+				con.add(s, vf.createIRI("http://schema.org/version"),
+						vf.createLiteral(BigInteger.valueOf(2147882675L)));
+				con.add(s, p, negative);
+				con.add(s, p, negative, g);
+				con.add(s, p, vf.createLiteral(128));
+				con.add(s, p, vf.createLiteral(0));
+				con.add(s, p, vf.createLiteral("-9", XSD.NEGATIVE_INTEGER));
+				for (int i = 0; i < 300; i++) {
+					con.add(vf.createIRI("urn:s" + i), p, vf.createLiteral(BigInteger.ONE.shiftLeft(55).negate()));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String query = "SELECT (SUM(%s) AS ?n) WHERE { ?s <urn:score> ?o }";
+			String abs = query.formatted("ABS(?o)");
+			for (String expr : new String[] { "ABS(?o)", "CEIL(?o)", "FLOOR(?o)", "ROUND(?o)", "?o + ?o" }) {
+				summarized(actual, oracle, query.formatted(expr));
+			}
+			assertThat(actual.prepareTupleQuery(abs).explain(Explanation.Level.Telemetry).toString())
+					.contains("integerRangeSumsActual=1")
+					.contains("nativeRowTermDomainInputRowsActual=0");
+			summarized(actual, oracle, abs.replace("urn:score", "http://schema.org/version"));
+			for (String restricted : new String[] { query.formatted("DISTINCT ABS(?o)"),
+					abs.replace("?s", "<urn:s>"), abs.replace("?o }", "?o FILTER(?o < 0) }"),
+					query.formatted("ABS(?o + 1)"), query.formatted("?o + 1") }) {
+				fallback(actual, oracle, restricted);
+			}
+			pin.begin(IsolationLevels.SNAPSHOT);
+			var before = one(pin, abs);
+			for (var con : connections) {
+				con.remove(s, p, negative, g);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			summarized(actual, oracle, abs);
+			for (var con : connections) {
+				con.add(s, p, decimal);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			fallback(actual, oracle, abs);
+			for (var con : connections) {
+				con.remove(s, p, decimal);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			summarized(actual, oracle, abs);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			summarized(actual, oracle, abs);
+			assertThat(one(pin, abs)).isEqualTo(before);
+			pin.commit();
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
 	void derivedIntegerSummariesSurviveChangesAndFolds(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
