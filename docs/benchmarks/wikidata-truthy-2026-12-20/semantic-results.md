@@ -328,3 +328,58 @@ page at a partition boundary. All four stores charged 29,100 bytes to
 lexical search and refunded all charges. The comparison covers repeated
 queries after both features were learned. It leaves first-use costs and
 performance on the full Truthy store open.
+
+### Nested lexical filters and generated word operations
+
+Compare `44b28f0375` with `58afd84d63` using the same JVM settings and
+ABBA protocol as the compound filter study. For i from 0 through 131071
+construct each English literal as in that study, inserting "dog" when i
+is divisible by 5 and then "bee" when i is divisible by 7 before appending
+the digits. Seed four serial structural counts using CONTAINS, one per
+needle. Run SELECT ?s and SELECT (COUNT(*) AS ?count) for each expression.
+
+```sparql
+FILTER((CONTAINS(?o, "com") || REGEX(?o, "cat")) &&
+       (CONTAINS(?o, "dog") || CONTAINS(?o, "bee")))
+```
+
+```sparql
+FILTER(CONTAINS(?o, "com") ||
+       (REGEX(?o, "cat") && (CONTAINS(?o, "dog") || CONTAINS(?o, "bee"))))
+```
+
+With one unique subject per label the counts are 215 and 565. The control
+declined forced IR for this shape before timing. Keep automatic dispatch
+on that dataset. For a separate generated comparison use two distinct
+subjects per label on both revisions (430 and 1130 results), forcing
+`irKernel` and `irAggregate`. Compare revisions only within each dataset.
+Each JVM runs 24 passes rotating the four queries and discards the first
+six passes for timing. Preparation and full result consumption are included.
+
+| Fixture and query | AB median ms, control → candidate | BA median ms, control → candidate |
+| --- | ---: | ---: |
+| Automatic SELECT AND | 43.664 → 1.915 | 43.741 → 1.914 |
+| Automatic SELECT OR | 43.389 → 2.274 | 43.477 → 2.182 |
+| Automatic COUNT AND | 16.635 → 2.843 | 16.782 → 2.817 |
+| Automatic COUNT OR | 16.207 → 2.758 | 16.571 → 2.638 |
+| Forced SELECT AND | 43.703 → 2.177 | 43.473 → 2.080 |
+| Forced SELECT OR | 43.831 → 2.340 | 43.768 → 2.381 |
+| Forced COUNT AND | 45.587 → 2.286 | 45.196 → 2.161 |
+| Forced COUNT OR | 45.462 → 2.156 | 44.978 → 2.025 |
+
+| Fixture and order, 72 measured calls | Total ms | Arithmetic mean ms | Geometric mean ms | Median ms | Nearest-rank p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Automatic AB | 2107.905 → 186.685 | 29.276 → 2.593 | 26.292 → 2.467 | 22.413 → 2.438 | 44.484 → 3.603 |
+| Automatic BA | 2114.473 → 182.681 | 29.368 → 2.537 | 26.432 → 2.423 | 22.285 → 2.390 | 45.018 → 3.414 |
+| Forced AB | 3232.950 → 166.757 | 44.902 → 2.316 | 44.886 → 2.277 | 44.923 → 2.238 | 46.575 → 3.235 |
+| Forced BA | 3198.566 → 162.961 | 44.425 → 2.263 | 44.414 → 2.225 | 44.473 → 2.179 | 46.347 → 3.132 |
+
+All 768 calls including warmups matched expected cardinalities. All eight
+stores charged 89,260 bytes to lexical search and refunded all charges.
+The automatic SELECT route used batch on both revisions. Automatic COUNT
+switched from parallel IR to parallel structural counting. All eight forced
+candidate telemetry checks reported generated mask words. These comparisons
+measure the combined effect of reusing four learned conditions and fusing
+their evaluation. They do not isolate the benefit of code generation over
+an interpreter with the same masks. Cold queries and partial coverage are
+outside this timing experiment.
