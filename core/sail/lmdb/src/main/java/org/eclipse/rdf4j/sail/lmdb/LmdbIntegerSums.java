@@ -18,6 +18,7 @@ import java.util.Arrays;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedCalendar;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CalendarBounds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CalendarTotals;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.DecimalOrder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralExceptions;
@@ -42,7 +43,9 @@ final class LmdbIntegerSums {
 	private static final int NEGATIVE = 4 + FACTORS.length;
 	private static final int DECIMAL_WORDS = NEGATIVE + 1;
 	private static final int CALENDARS = DECIMALS + DECIMAL_WORDS;
-	private static final int CALENDAR_WORDS = 8;
+	private static final int ZONES = 8;
+	private static final int BOUNDS = ZONES + 4;
+	private static final int CALENDAR_WORDS = BOUNDS + 2;
 	private static final long DATE_MASK = 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATE);
 	private static final long CALENDAR_MASK = DATE_MASK | 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATETIME)
 			| 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATETIMESTAMP);
@@ -130,8 +133,15 @@ final class LmdbIntegerSums {
 					addField(target, base + 2, (bits >>> 13) & 15, weight);
 					addField(target, base + 4, (bits >>> 17) & 31, weight);
 					target[base + 6] += weight;
-					if (LmdbNativePackedCalendar.timezoneBits(bits) != 127) {
+					int zone = LmdbNativePackedCalendar.timezoneBits(bits);
+					if (zone != 127) {
 						target[base + 7] += weight;
+						addField(target, base + ZONES, zone, weight);
+						addField(target, base + ZONES + 2, zone * zone, weight);
+						if (weight > 0) {
+							long key = LmdbNativePackedCalendar.orderKey(type, bits);
+							includeBounds(target, base + BOUNDS, key, key);
+						}
 					}
 				}
 			}
@@ -361,8 +371,20 @@ final class LmdbIntegerSums {
 			index += DECIMAL_WORDS;
 		}
 		if ((mask & CALENDAR_MASK) != 0) {
-			mergeWords(target, start + CALENDARS, data, index, 6, CALENDAR_WORDS);
+			int base = start + CALENDARS;
+			mergeWords(target, base, data, index, 6, ZONES);
+			mergeWords(target, base + ZONES, data, index + ZONES, 4, 4);
+			includeBounds(target, base + BOUNDS, data[index + BOUNDS], data[index + BOUNDS + 1]);
 		}
+	}
+
+	// A valid civil year starts at one. Zero means no positive contribution in this delta.
+	// Deletions can leave wider bounds, which are safe for exclusion but never for MIN or MAX.
+	private static void includeBounds(long[] row, int at, long low, long high) {
+		if (low != 0 && (row[at] == 0 || low < row[at])) {
+			row[at] = low;
+		}
+		row[at + 1] = Math.max(row[at + 1], high);
 	}
 
 	private static void mergeWords(long[] target, int start, long[] source, int index, int wideWords, int length) {
@@ -567,6 +589,32 @@ final class LmdbIntegerSums {
 			return null;
 		}
 		return signed128(sums, distinct ? offset + 2 : offset);
+	}
+
+	static CalendarBounds calendarBounds(long[] row, long population) {
+		int base = CALENDARS;
+		if (population <= 0 || row[base + 7] != population || row[base + BOUNDS] == 0) {
+			return null;
+		}
+		int type;
+		if (row[TAGS + 2 * ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATETIME)] == population) {
+			type = ValueIds.T_DATETIME;
+		} else if (row[TAGS + 2 * ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATE)] == population) {
+			type = ValueIds.T_DATE;
+		} else if (row[TAGS + 2 * ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATETIMESTAMP)] == population) {
+			type = ValueIds.T_DATETIMESTAMP;
+		} else {
+			return null;
+		}
+		// Zero variance proves one offset. Even the two 128-bit moments together need
+		// a wider product at query time, so never multiply them in a primitive long.
+		var sum = signed128(row, base + ZONES);
+		var squares = signed128(row, base + ZONES + 2);
+		var n = BigInteger.valueOf(population);
+		if (!sum.multiply(sum).equals(squares.multiply(n))) {
+			return null;
+		}
+		return new CalendarBounds(type, sum.divide(n).intValueExact(), row[base + BOUNDS], row[base + BOUNDS + 1]);
 	}
 
 	static CalendarTotals calendarTotals(long[] row, long population) {

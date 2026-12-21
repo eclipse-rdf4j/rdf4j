@@ -1634,6 +1634,16 @@ public interface NativeLmdbQuerySource {
 			return distinct ? null : integerSum();
 		}
 
+		/** Inclusive conservative civil bounds for one validated datatype and one explicit timezone. */
+		@InternalUseOnly
+		record CalendarBounds(int type, int zone, long lower, long upper) {
+		}
+
+		@InternalUseOnly
+		default CalendarBounds calendarBounds() {
+			return null;
+		}
+
 		/** Civil calendar fields before timezone normalization. Missing offsets contribute no TIMEZONE value. */
 		@InternalUseOnly
 		record CalendarTotals(BigInteger years, BigInteger months, BigInteger days, long withTimezone) {

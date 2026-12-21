@@ -16,7 +16,6 @@ import java.util.List;
 
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 
 /** Match an exact object type test against a complete snapshot, before scanning any rows. */
 final class LmdbNativeObjectKindSummary {
@@ -46,7 +45,7 @@ final class LmdbNativeObjectKindSummary {
 			weighted |= !aggregate.distinct;
 			distinct |= aggregate.distinct;
 		}
-		KernelTermKindProof proof = null;
+		LmdbNativePredicateProof.InputProof proof = null;
 		if (filter.termKindFilter == null) {
 			proof = LmdbNativePredicateProof.singleInput(filter.filter, pattern.o.slot);
 			if (proof == null) {

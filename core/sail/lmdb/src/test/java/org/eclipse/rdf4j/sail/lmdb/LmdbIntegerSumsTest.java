@@ -37,6 +37,30 @@ class LmdbIntegerSumsTest {
 	}
 
 	@Test
+	void timezoneVarianceDetectsBalancedOffsetsAtMaximumWeight() {
+		long utc = ValueIds.createId(ValueIds.T_DATE, (64L << 49) | (1023L << 39) | (1L << 17) | (2L << 13) | 2024);
+		long before = utc - (1L << 56);
+		long after = utc + (1L << 56);
+		long n = Long.MAX_VALUE;
+		var row = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.accumulate(row, 0, utc, n - 2, 1);
+		LmdbIntegerSums.accumulate(row, 0, before, 1, 1);
+		LmdbIntegerSums.accumulate(row, 0, after, 1, 1);
+		var total = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.mergeRow(total, 0, LmdbIntegerSums.compact(row), 0);
+		assertThat(LmdbIntegerSums.calendarBounds(total, n)).isNull();
+		var delta = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.accumulate(delta, 0, before, -1, -1);
+		LmdbIntegerSums.accumulate(delta, 0, after, -1, -1);
+		LmdbIntegerSums.accumulate(delta, 0, utc, 2, 0);
+		LmdbIntegerSums.mergeRow(total, 0, LmdbIntegerSums.compact(delta), 0);
+		var restored = LmdbIntegerSums.calendarBounds(total, n);
+		assertThat(restored.zone()).isEqualTo(64);
+		assertThat(restored.type()).isEqualTo(ValueIds.T_DATE);
+		assertThat(restored.lower()).isEqualTo(restored.upper());
+	}
+
+	@Test
 	void calendarFieldsCarryWithoutMixingAdjacentDecimalAndCalendarColumns() {
 		long valid = ValueIds.createId(ValueIds.T_DATE, (64L << 49) | (1023L << 39) | (29L << 17) | (2L << 13) | 2024);
 		long invalid = valid - (1L << 7);

@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
@@ -23,13 +24,39 @@ final class LmdbNativePredicateProof {
 	private LmdbNativePredicateProof() {
 	}
 
-	static KernelTermKindProof singleInput(NativeBooleanFilter filter, int slot) {
+	record InputProof(KernelTermKindProof kinds, LmdbNativePackedCalendar.ComparisonKey constant, CompareOp op) {
+	}
+
+	static InputProof singleInput(NativeBooleanFilter filter, int slot) {
 		var condition = LmdbNativeStructuralPlan.inspect(filter);
 		if (condition.capabilities().effects() != EffectClass.PURE) {
 			return null;
 		}
 		var proof = condition.pageProof(new int[] { slot });
-		return proof == KernelTermKindProof.unknown() ? null : proof;
+		if (proof != null && proof != KernelTermKindProof.unknown()) {
+			return new InputProof(proof, null, null);
+		}
+		if (condition instanceof FragmentTruthFilter fragment) {
+			condition = fragment.exactFilter();
+		}
+		LmdbNativeValueCodec.DecodedValue value;
+		CompareOp op;
+		if (condition instanceof CachedCompareFilter comparison && comparison.slot == slot) {
+			value = comparison.constantDecoded;
+			op = comparison.constantOnLeft ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(comparison.op)
+					: comparison.op;
+		} else if (condition instanceof LmdbNativeCompiledBoolean compiled && compiled.scalarPlan() != null) {
+			var comparison = compiled.scalarPlan().constantComparison(slot);
+			if (comparison == null) {
+				return null;
+			}
+			value = LmdbNativeValueCodec.fromValue(comparison.constant());
+			op = comparison.operator();
+		} else {
+			return null;
+		}
+		var constant = value == null || value.error() ? null : LmdbNativePackedCalendar.comparisonKey(value);
+		return constant == null ? null : new InputProof(null, constant, op);
 	}
 
 	static SlotPlan specialize(SlotPlan input, RowState row) throws IOException {
@@ -134,8 +161,31 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
-	static Selection classify(KernelTermKindProof proof, NativeAdjacency view, RowState row,
+	static Selection classify(InputProof input, NativeAdjacency view, RowState row,
 			NativeBooleanFilter filter, int slot) {
+		if (input.constant() != null) {
+			var bounds = view.calendarBounds();
+			var constant = input.constant();
+			if (bounds == null || bounds.type() != constant.type() || bounds.zone() != constant.zone()) {
+				return null;
+			}
+			long key = constant.key();
+			long low = bounds.lower();
+			long high = bounds.upper();
+			// Equal endpoint outcomes are conclusive for monotone tests. For equality and
+			// inequality the interior can still contain the constant even when neither end does.
+			if ((input.op() == CompareOp.EQ || input.op() == CompareOp.NE) && low < key && key < high) {
+				return null;
+			}
+			boolean lower = LmdbNativeExpressionOps.compareOrdering(Long.compare(low, key), input.op());
+			boolean upper = LmdbNativeExpressionOps.compareOrdering(Long.compare(high, key), input.op());
+			if (lower != upper) {
+				return null;
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "calendarRangeProofsActual", 1);
+			return new Selection(lower ? 1 << ValueIds.TERM_KIND_LITERAL : 0, null, 0);
+		}
+		var proof = input.kinds();
 		var direct = classify(proof, view.literalHistogram(), false);
 		if (direct != null) {
 			return direct;

@@ -51,6 +51,99 @@ class LmdbNativeCalendarParityTest {
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
 
 	@Test
+	void temporalBoundsFollowOffsetChangesAndPreserveJoinBags(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var graph = VF.createIRI("urn:g");
+		var labels = VF.createIRI("urn:labels");
+		var first = VF.createLiteral("2023-12-31T23:59:59.999+05:30", XSD.DATETIME);
+		var last = VF.createLiteral("2024-01-01T00:00:00+05:30", XSD.DATETIME);
+		var different = VF.createLiteral("2024-01-01T00:00:00+05:45", XSD.DATETIME);
+		var absent = VF.createLiteral("2024-01-01T00:00:00", XSD.DATETIME);
+		var earlier = VF.createLiteral("2023-12-30T00:00:00+05:30", XSD.DATETIME);
+		String count = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <urn:calendar:value> ?o FILTER (%s) }";
+		String type = "^^<http://www.w3.org/2001/XMLSchema#dateTime>";
+		String lower = "'2023-12-31T23:59:59.999+05:30'" + type;
+		String upper = "'2024-01-01T00:00:00+05:30'" + type;
+		String join = "SELECT ?s ?o ?l WHERE { ?s <urn:calendar:value> ?o . ?s <urn:labels> ?l FILTER (?o >= " + lower
+				+ ") }";
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection(); var pin = repo.getConnection()) {
+			var connections = List.of(actual, generic);
+			for (var con : connections) {
+				con.begin();
+				con.add(FIRST, PREDICATE, first);
+				con.add(FIRST, PREDICATE, first, graph);
+				con.add(SECOND, PREDICATE, last);
+				con.add(FIRST, labels, FIRST);
+				con.add(FIRST, labels, SECOND);
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			pin.begin(IsolationLevels.SNAPSHOT);
+			String before = count.formatted("?o < " + lower);
+			var original = result(pin, before);
+			for (int stage = 0; stage <= 7; stage++) {
+				if (stage == 7) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				} else if (stage > 0) {
+					for (var con : connections) {
+						con.begin();
+						switch (stage) {
+						case 1 -> {
+							con.remove(SECOND, PREDICATE, last);
+							con.add(SECOND, PREDICATE, different);
+						}
+						case 2 -> {
+							con.remove(SECOND, PREDICATE, different);
+							con.add(SECOND, PREDICATE, last);
+						}
+						case 3 -> con.add(SECOND, PREDICATE, absent);
+						case 4 -> con.remove(SECOND, PREDICATE, absent);
+						case 5 -> con.add(SECOND, PREDICATE, earlier);
+						case 6 -> con.remove(SECOND, PREDICATE, earlier);
+						}
+						con.commit();
+					}
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				}
+				boolean uniform = stage != 1 && stage != 3;
+				for (String filter : List.of("?o <= " + upper, upper + " < ?o", "?o < " + lower, "?o >= " + lower,
+						"?o = " + upper,
+						"?o < '2023-12-31T23:59:59.9995+05:30'" + type, "?o > '2024-01-01T00:00:00Z'" + type)) {
+					String query = count.formatted(filter);
+					assertThat(result(actual, query)).as("%s at %d", filter, stage).isEqualTo(result(generic, query));
+					String plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+					if (uniform && (filter.startsWith(upper) || filter.startsWith("?o <=")
+							|| stage < 5 && filter.endsWith(lower))) {
+						assertThat(plan).as("%s at %d", filter, stage).contains("calendarRangeProofsActual=1");
+					} else if (!uniform || stage == 5 || !filter.endsWith(lower)) {
+						assertThat(plan).as("%s at %d", filter, stage).doesNotContain("calendarRangeProofsActual=");
+					}
+				}
+				try (var a = actual.prepareTupleQuery(join).evaluate();
+						var b = generic.prepareTupleQuery(join).evaluate()) {
+					assertThat(QueryResults.asList(a)).containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				if (uniform && stage < 5) {
+					assertThat(actual.prepareTupleQuery(join).explain(Explanation.Level.Telemetry).toString())
+							.contains("predicateFiltersElidedActual=1", "calendarRangeProofsActual=1");
+				}
+			}
+			assertThat(result(pin, before)).isEqualTo(original);
+			pin.commit();
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
 	void localFieldTotalsFollowVisibleWeightsAndTimezonePresence(@TempDir File directory) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
