@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
+import java.util.Arrays;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -26,6 +27,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 
 @Experimental
@@ -152,6 +154,8 @@ enum LmdbNativeTruth {
 
 @Experimental
 final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
+	private static final int INDEX_BITS = 10;
+	private static final int WINDOW = 1 << INDEX_BITS;
 	private final long requiredMask;
 	private final LmdbNativeTruthEvaluator evaluator;
 	private final NativeScalarPlan scalarPlan;
@@ -196,6 +200,20 @@ final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
 	@Override
 	public int selectBatch(NativeBatch batch, int[] sel, int n, RowState scratch) {
 		BatchSlotReader reader = new BatchSlotReader(batch, scratch);
+		if (groupLabels(n, scratch)) {
+			int slot = Long.numberOfTrailingZeros(requiredMask);
+			int offset = slot * batch.capacity;
+			if (scattered(batch, offset, sel, n, reader)) {
+				int size = Math.min(n, WINDOW);
+				int words = (size + 63) >>> 6;
+				var ledger = scratch.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+				try (var reserved = ledger.reserveIfAvailable(48L + (size + words) * Long.BYTES)) {
+					if (reserved != null) {
+						return orderedSelection(batch, sel, n, reader, offset, new long[size], new long[words]);
+					}
+				}
+			}
+		}
 		int accepted = 0;
 		for (int i = 0; i < n; i++) {
 			int physicalRow = sel[i];
@@ -205,6 +223,70 @@ final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
 			}
 		}
 		return accepted;
+	}
+
+	boolean groupLabels(int count, RowState row) {
+		return count >= 64 && scalarPlan != null && scalarPlan.unaryTextFilter(requiredMask)
+				&& !row.encounterOrderRequired && !row.remainingDemand().bounded() && !row.hashedExpressionDomains;
+	}
+
+	private static boolean scattered(NativeBatch batch, int offset, int[] sel, int n, BatchSlotReader reader) {
+		long previous = -1;
+		int breaks = 0;
+		for (int i = 0; i < n; i++) {
+			if ((i & (WINDOW - 1)) == 0) {
+				NativeExpressionDomain.checkReader(reader);
+			}
+			long id = batch.slots[offset + sel[i]];
+			if (id >>> (63 - INDEX_BITS) != 0 || !ValueIds.isLiteralReference(id)) {
+				return false;
+			}
+			if (id <= previous) {
+				breaks++;
+			}
+			previous = id;
+			if (i == 63 && breaks < 4) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// ValueStore keys encode the complete ID. Keep the original selection lane in its low bits.
+	// Equal IDs share a pure FILTER result only in this batch and on this reader.
+	private int orderedSelection(NativeBatch batch, int[] sel, int n, BatchSlotReader reader, int offset,
+			long[] keys, long[] matches) {
+		int kept = 0;
+		for (int start = 0; start < n;) {
+			NativeExpressionDomain.checkReader(reader);
+			int count = Math.min(n - start, WINDOW);
+			for (int i = 0; i < count; i++) {
+				keys[i] = batch.slots[offset + sel[start + i]] << INDEX_BITS | i;
+			}
+			Arrays.sort(keys, 0, count);
+			Arrays.fill(matches, 0L);
+			long previous = -1;
+			boolean pass = false;
+			for (int i = 0; i < count; i++) {
+				int lane = (int) keys[i] & (WINDOW - 1);
+				long id = keys[i] >>> INDEX_BITS;
+				if (id != previous) {
+					reader.physicalRow = sel[start + lane];
+					pass = accept(reader);
+					previous = id;
+				}
+				if (pass) {
+					matches[lane >>> 6] |= 1L << lane;
+				}
+			}
+			for (int i = 0; i < count; i++) {
+				if ((matches[i >>> 6] & (1L << i)) != 0) {
+					sel[kept++] = sel[start + i];
+				}
+			}
+			start += count;
+		}
+		return kept;
 	}
 
 	@Override

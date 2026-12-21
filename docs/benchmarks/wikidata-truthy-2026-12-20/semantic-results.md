@@ -687,3 +687,36 @@ their full charges on shutdown. The sample was warm and the build took
 longer. This comparison does not measure physical reads avoided on a
 full cold repository, nor the cost on a workload that never requests
 these filters.
+
+### Dictionary order in scattered filter batches
+
+On 21 December, sample the first 65,536 addressable literal IDs in
+partitions 0, 16, 32 and 48 of the 64 POSC ranges for labels, and
+partitions 0 and 32 for descriptions and alternative labels. As in the
+page survey above, skip the initial object in nonzero partitions and
+record the payload start page in the read transaction. For each span
+below, split each sample into consecutive non-overlapping spans.
+Seed java.util.Random with 101 plus partition number plus predicate
+index (label 0, description 1, alternative 2) for each sample and span
+size. Draw 1,024 keys with replacement per window and use
+floor(span / 1,024) + 1 windows per span.
+
+| Span | Input requests | Distinct requests per window, summed | Page runs in draw order | Page runs in ID order |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 2,097,152 | 514,745 | 1,476,003 | 47,484 |
+| 1,024 | 1,048,576 | 662,576 | 957,202 | 75,121 |
+| 4,096 | 655,360 | 579,898 | 640,464 | 112,104 |
+| 65,536 | 532,480 | 528,295 | 531,752 | 321,070 |
+
+A run includes the first page or a change of page in a window.
+The sorted replay visited each distinct payload start page once per
+window on this sample. These are synthetic request sequences over
+real mapped addresses. Both orders touched the same set of pages.
+This experiment measures potential reuse and says nothing about the
+frequency of scattered batches in the benchmark or actual disk misses.
+
+The implementation groups eligible pure unary text filters by full
+dictionary ID in windows of at most 1,024 lanes, then restores input
+order and multiplicity. It checks the first 64 lanes for at least four
+non-increasing steps and avoids sorting already ordered scans. Bounded
+demand, incompatible IDs and workspace refusal retain scalar execution.

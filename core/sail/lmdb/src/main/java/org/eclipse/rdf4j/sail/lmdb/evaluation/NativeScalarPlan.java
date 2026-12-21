@@ -878,6 +878,21 @@ final class NativeScalarPlan {
 		return effect == EffectClass.PURE || effect == EffectClass.QUERY_STABLE && dependencyMask == 0L;
 	}
 
+	boolean unaryTextFilter(long mask) {
+		if (effect != EffectClass.PURE || dependencyMask != mask || Long.bitCount(mask) != 1) {
+			return false;
+		}
+		if (expression instanceof Regex) {
+			return true;
+		}
+		if (expression instanceof FunctionCall call) {
+			String uri = call.getURI();
+			return FN.CONTAINS.stringValue().equals(uri) || FN.STARTS_WITH.stringValue().equals(uri)
+					|| FN.ENDS_WITH.stringValue().equals(uri);
+		}
+		return false;
+	}
+
 	/**
 	 * Returns whether a plan may be reused across logical solutions when the caller has explicitly propagated the
 	 * query's evaluation scope. QUERY_STABLE expressions may still read row slots; their grain is then supplied by the
