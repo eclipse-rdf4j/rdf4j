@@ -68,6 +68,11 @@ final class LmdbAdjacencySharedCharge implements AutoCloseable {
 
 	@Override
 	public void close() {
+		releaseLast();
+	}
+
+	/** True only for the owner responsible for releasing any attached allocations. */
+	boolean releaseLast() {
 		long current;
 		do {
 			current = references.get();
@@ -77,6 +82,8 @@ final class LmdbAdjacencySharedCharge implements AutoCloseable {
 		} while (!references.compareAndSet(current, current - 1));
 		if (current == 1) {
 			charge.close();
+			return true;
 		}
+		return false;
 	}
 }

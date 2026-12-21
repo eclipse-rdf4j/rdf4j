@@ -278,6 +278,15 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	}
 
 	@Override
+	public boolean filterTrigramPage(long page, long key, long[] weights, int rows, boolean publish) {
+		if (plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || base == null || page < 0) {
+			return false;
+		}
+		long physical = physicalPage(page, 1);
+		return physical >= 0 && base.filterTrigram(summaryOrdinal(), plane, physical, key, weights, rows, publish);
+	}
+
+	@Override
 	public long trigramCount(long key) {
 		var summary = characters();
 		return summary == null ? -1 : summary.trigram(key);

@@ -128,3 +128,47 @@ for candidacy. Exact matches use case-sensitive substring search.
 These partition prefixes are skewed. The fraction of label pages containing
 `com` ranged from 0 to 85.41%. Mapped page counts describe address locality.
 They cannot establish cache misses, physical I/O or end-to-end speedups.
+
+## Reusing complete page matches in structural counts
+
+An isolated test compared `1b643ee2c7` with the implementation of
+`LmdbLexicalMembership` on this branch. Forcing `structuralCount(serial)`
+exposes the per-row filter cost. An automatic COUNT can already use a complete
+weighted count instead. This experiment measures **repeated scans** rather
+than first-use HTTP latency.
+
+| Label statements | Run order | Sum of three warm medians, A → B | Reduction | Extra charged bytes |
+| ---: | --- | --- | ---: | ---: |
+| 131,072 | AB | 16.701 → 8.376 ms | 49.85% | 28,298 |
+| 131,072 | BA | 15.962 → 8.484 ms | 46.85% | 28,298 |
+| 1,048,576 | BA | 158.778 → 14.692 ms | 90.75% | 232,724 |
+| 1,048,576 | AB | 166.560 → 16.218 ms | 90.26% | 232,724 |
+
+For the larger input each control query scanned 497 lexical pages and submitted
+about 537,100 roots to dictionary batches. The candidate reused about 1,000
+pages with neither scan nor batch work reported. Both still copied about a
+million structural rows. The **first** CONTAINS took 174.9 → 176.3 ms and
+163.6 → 171.1 ms. That request includes query preparation and JVM warmup.
+There were only two pairs per size and no measurement of physical reads.
+
+To repeat on the machine described above, use Temurin 25.0.1+8 with
+`-ea -XX:ActiveProcessorCount=5 -Xms1g -Xmx3g --enable-native-access=ALL-UNNAMED`.
+Use a fresh JVM and temporary LMDB SailRepository per letter, A for control
+and B for candidate. Take the first N lines with the literal predicate and
+object marker ` <http://www.w3.org/2000/01/rdf-schema#label> "` from the
+decompressed Truthy dump in file order. The selected N-Triples SHA-256 digests
+including line endings were
+
+* 131,072 — `72ce7bfd28de69bdd7d6a1803eec3c7a18fc64ac449888ed6814aeefd0466888`
+* 1,048,576 — `31961913cfd41b6bea8a628b28be324f54b6db1bd0ad5d900fe7ee3ec14bcda8`
+
+Load in one transaction with native evaluation, SPOC/POSC, direct adjacency
+PREFER, two lexical workers and respective adjacency limits of 1 GiB and
+256 MiB. Rebuild synchronously before measuring. Run the suite queries
+`regex-3-contains`, `regex-3-fixed` and `regex-3` in that order, rotating the
+first query by one each iteration. Time preparation through complete result
+consumption and close. Keep iterations 7–24 of 24. Check all answers including
+warmups against the literal and unflagged dot patterns on decoded labels.
+All 576 answers matched (56/56/548 and 1,470/1,470/5,840). The first two
+expressions can share membership. Collect telemetry separately after timing.
+All eight stores refunded the entire adjacency charge at shutdown.

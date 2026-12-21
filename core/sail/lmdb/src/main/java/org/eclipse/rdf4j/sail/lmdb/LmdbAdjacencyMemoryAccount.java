@@ -144,10 +144,14 @@ final class LmdbAdjacencyMemoryAccount {
 		 * Reconciles this charge with the allocation's actual size. A growth refusal leaves the charge unchanged.
 		 */
 		synchronized boolean adjustTo(long targetBytes) {
+			return adjustTo(targetBytes, 0);
+		}
+
+		synchronized boolean adjustTo(long targetBytes, long headroom) {
 			ensureOpen();
 			requireKindAndNonNegative(kind, targetBytes);
 			if (targetBytes > bytes) {
-				if (!account.tryReserve(kind, targetBytes - bytes)) {
+				if (!account.tryReserve(kind, targetBytes - bytes, headroom)) {
 					return false;
 				}
 			} else if (targetBytes < bytes) {

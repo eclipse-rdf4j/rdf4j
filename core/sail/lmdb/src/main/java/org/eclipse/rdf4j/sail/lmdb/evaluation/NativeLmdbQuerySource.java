@@ -1771,6 +1771,15 @@ public interface NativeLmdbQuerySource {
 			CONTAINS
 		}
 
+		/**
+		 * Apply exact FILTER membership to one complete incoming page, leaving positive weights intact. With publish
+		 * set, learn from already filtered weights and return false. A miss never changes weights.
+		 */
+		@InternalUseOnly
+		default boolean filterTrigramPage(long page, long key, long[] weights, int rows, boolean publish) {
+			return false;
+		}
+
 		/** Weighted occurrences of a three-scalar pattern, or -1 without a complete scan. */
 		@InternalUseOnly
 		default long trigramCount(long key) {

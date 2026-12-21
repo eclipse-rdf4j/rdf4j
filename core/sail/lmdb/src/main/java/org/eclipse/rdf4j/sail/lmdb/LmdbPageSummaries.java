@@ -72,6 +72,22 @@ final class LmdbPageSummaries implements AutoCloseable {
 	// One bit per incompatible page distinguishes it from an unknown gap, even without a payload.
 	// Only blocks containing resource summaries need room for packed UTF-16 prefixes.
 	static final class Block {
+		private LmdbLexicalMembership membership;
+
+		synchronized LmdbLexicalMembership.Positions find(long page, long key) {
+			return LmdbLexicalMembership.find(membership, page, key);
+		}
+
+		synchronized void learn(LmdbAdjacencyMemoryAccount account, long page, long key, long[] weights, int rows) {
+			membership = LmdbLexicalMembership.learn(account, membership, page, key, weights, rows);
+		}
+
+		private void close() {
+			if (charge.releaseLast() && membership != null) {
+				membership.close();
+			}
+		}
+
 		private final int width;
 		private long incompatible;
 		private final LmdbAdjacencySharedCharge charge;
@@ -238,7 +254,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				for (Block b : blocks) {
 					if (b != null) {
-						b.charge.close();
+						b.close();
 					}
 				}
 				if (runs != null) {
@@ -298,6 +314,20 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	Plane plane(int slot) {
 		return slot < 0 || slot >= planes.length ? null : planes[slot];
+	}
+
+	boolean filterTrigram(int slot, long page, long key, long[] weights, int rows, boolean publish) {
+		var plane = plane(slot);
+		var block = plane == null ? null : plane.block(page);
+		if (block == null || !block.literal(block.offset(page)) || key == 0) {
+			return false;
+		}
+		if (publish) {
+			block.learn(account, page, key, weights, rows);
+			return false;
+		}
+		var positions = block.find(page, key);
+		return positions != null && positions.apply(weights, rows);
 	}
 
 	private Charge reserve(long size) {
@@ -411,7 +441,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			long delta = charge.bytes();
 			if (b != null) {
 				delta -= b.charge.bytes();
-				b.charge.close();
+				b.close();
 			}
 			p.blocks[index] = b = replacement;
 			p.bytes += delta;

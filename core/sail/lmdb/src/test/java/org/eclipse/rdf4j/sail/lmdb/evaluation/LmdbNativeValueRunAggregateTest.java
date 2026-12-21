@@ -32,6 +32,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -155,9 +156,109 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "1")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
-	void learnsOnlyCompleteWeightedTrigrams(@TempDir File dir) {
+	void reusesExactTrigramPositionsBeforeClippingAndMerging(boolean generated, @TempDir File dir) {
+		String previous = System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(generated));
+		String interpreter = System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY,
+				Boolean.toString(!generated));
+		try {
+			checkTrigramPositions(generated, dir);
+		} finally {
+			restore(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, previous);
+			restore(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, interpreter);
+		}
+	}
+
+	private static void checkTrigramPositions(boolean generated, File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:positions");
+			connection.begin();
+			for (int i = 0; i < 4096; i++) {
+				var s = vf.createIRI("urn:s" + i);
+				var o = vf.createLiteral((i % 2 == 0 ? "comcom" : "c🐾m") + i, "en");
+				connection.add(s, p, o);
+				if (i % 3 == 0) {
+					connection.add(s, p, o, p);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String template = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:positions> ?o FILTER(%s) }";
+			var first = (SailTupleQuery) connection.prepareTupleQuery(template.formatted("CONTAINS(?o,'com')"));
+			first.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			assertThat(first.explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalScanPagesActual=")
+					.doesNotContain("lexicalMembershipPagesActual=");
+			var repeat = (SailTupleQuery) connection.prepareTupleQuery(template.formatted("REGEX(?o,'com')"));
+			repeat.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			try (var rows = repeat.evaluate()) {
+				assertThat(rows.next().getValue("n").stringValue()).isEqualTo("2731");
+				assertThat(rows.hasNext()).isFalse();
+			}
+			assertThat(repeat.explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalMembershipPagesActual=")
+					.doesNotContain("lexicalScanPagesActual=", "dictionaryBatchRootsActual=");
+			repeat.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.PARALLEL);
+			assertThat(repeat.explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalMembershipPagesActual=", generated ? "structuralCountGeneratedWorkersActual="
+							: "structuralCountInterpretedWorkersActual=")
+					.doesNotContain("lexicalScanPagesActual=", "dictionaryBatchRootsActual=");
+			assertPositionCount(repeat, 2731);
+			var dot = (SailTupleQuery) connection.prepareTupleQuery(template.formatted("REGEX(?o,'c.m')"));
+			dot.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			assertPositionCount(dot, 5462);
+			assertThat(dot.explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalMembershipPagesActual=");
+			try (var snapshot = repo.getConnection()) {
+				snapshot.begin(IsolationLevels.SNAPSHOT);
+				var pinned = (SailTupleQuery) snapshot.prepareTupleQuery(template.formatted("CONTAINS(?o,'com')"));
+				pinned.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+				assertPositionCount(pinned, 2731);
+				connection.begin();
+				connection.remove(vf.createIRI("urn:s0"), p, vf.createLiteral("comcom0", "en"));
+				connection.add(vf.createIRI("urn:s0"), p, vf.createLiteral("no match", "en"));
+				connection.add(vf.createIRI("urn:s0"), p, vf.createLiteral("no match", "en"), p);
+				connection.commit();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				repeat.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+				assertPositionCount(repeat, 2729);
+				AdjacencyEngagementTestAccess.foldHead(store);
+				assertPositionCount(repeat, 2729);
+				assertPositionCount(pinned, 2731);
+				assertThat(pinned.explain(Explanation.Level.Telemetry).toString())
+						.contains("lexicalMembershipPagesActual=");
+				snapshot.rollback();
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	private static void assertPositionCount(SailTupleQuery query, long expected) {
+		try (var rows = query.evaluate()) {
+			assertThat(rows.next().getValue("n").stringValue()).isEqualTo(Long.toString(expected));
+			assertThat(rows.hasNext()).isFalse();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnsOnlyCompleteWeightedTrigrams(boolean refuse, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -186,9 +287,18 @@ class LmdbNativeValueRunAggregateTest {
 			String literal = template.formatted("CONTAINS(?o,'com')");
 			String metric = "predicateTrigramCountsActual=1";
 			String distinct = literal.replace("COUNT(*)", "COUNT(DISTINCT ?o)");
+			if (refuse) {
+				AdjacencyEngagementTestAccess.refuseLexicalSearch(store);
+			}
 			assertThat(languageCount(actual, distinct)).isEqualTo(languageCount(oracle, distinct));
+			// Automatic DISTINCT can also use a different physical input. Exercise the producer explicitly.
+			var producer = (SailTupleQuery) actual.prepareTupleQuery(distinct);
+			producer.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			assertPositionCount(producer, languageCount(oracle, distinct));
+			// DISTINCT can teach individual positions, but cannot teach the weighted total.
 			assertThat(actual.prepareTupleQuery(literal).explain(Explanation.Level.Telemetry).toString())
-					.contains("lexicalScanPagesActual=")
+					.contains(refuse ? "lexicalScanPagesActual=" : "lexicalMembershipPagesActual=")
+					.doesNotContain(refuse ? "lexicalMembershipPagesActual=" : "lexicalScanPagesActual=")
 					.doesNotContain(metric);
 			for (String expr : List.of("REGEX(?o,'com')", "REGEX(?o,'c.m')", "CONTAINS(?o,'c.m')",
 					"CONTAINS(STR(?o),'c🐾m')", "CONTAINS(?o,'xyz')")) {
@@ -235,7 +345,11 @@ class LmdbNativeValueRunAggregateTest {
 			AdjacencyEngagementTestAccess.foldHead(store);
 			assertThat(actual.prepareTupleQuery(literal).explain(Explanation.Level.Telemetry).toString())
 					.contains(metric);
-			// Eight different zero counts displace the previous positive weight.
+			// Populate this folded generation independently of the automatic weighted count route.
+			var folded = (SailTupleQuery) actual.prepareTupleQuery(literal);
+			folded.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			assertPositionCount(folded, retained);
+			// Eight different zero counts displace the previous positive weight, not the page positions.
 			for (int i = 0; i < 8; i++) {
 				String query = template.formatted("CONTAINS(?o,'zz" + i + "')");
 				assertThat(languageCount(actual, query)).isZero();
@@ -243,7 +357,8 @@ class LmdbNativeValueRunAggregateTest {
 						.contains(metric);
 			}
 			assertThat(actual.prepareTupleQuery(literal).explain(Explanation.Level.Telemetry).toString())
-					.contains("lexicalScanPagesActual=")
+					.contains(refuse ? "lexicalScanPagesActual=" : "lexicalMembershipPagesActual=")
+					.doesNotContain(refuse ? "lexicalMembershipPagesActual=" : "lexicalScanPagesActual=")
 					.doesNotContain(metric);
 			assertThat(languageCount(actual, literal)).isEqualTo(retained);
 		} finally {
@@ -504,8 +619,8 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(booleans = { true, false })
-	void eagerStringScansUseWeightedPageLabels(boolean generated, @TempDir File dir) {
+	@CsvSource({ "true,true", "false,true", "true,false", "false,false" })
+	void eagerStringScansUseWeightedPageLabels(boolean generated, boolean refuse, @TempDir File dir) {
 		String key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY;
 		String previous = System.setProperty(key, Boolean.toString(generated));
 		String workers = "rdf4j.lmdb.adjacency.lexicalWorkers";
@@ -538,6 +653,9 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			if (refuse) {
+				AdjacencyEngagementTestAccess.refuseLexicalSearch(store);
+			}
 			var automatic = connection.prepareTupleQuery(
 					"SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:plain> ?o FILTER REGEX(?o, '^100') }");
 			try (var result = automatic.evaluate()) {
@@ -571,9 +689,13 @@ class LmdbNativeValueRunAggregateTest {
 					try (var result = forced.evaluate()) {
 						assertThat(result.next().getValue("c").stringValue()).as(query).isEqualTo(operation[2]);
 					}
+					boolean reuse = !refuse && execution.equals(LmdbNativeStructuralCount.SERIAL)
+							&& (operation[1].contains("'xyz'") || operation[1].contains("'x.z'"));
 					assertThat(forced.explain(Explanation.Level.Telemetry).toString()).as(query)
 							.contains("nativeExecutionPath=" + execution)
-							.containsPattern("lexicalScanPagesActual=[1-9]");
+							.containsPattern(
+									reuse ? "lexicalMembershipPagesActual=[1-9]" : "lexicalScanPagesActual=[1-9]")
+							.doesNotContain(reuse ? "lexicalScanPagesActual=" : "lexicalMembershipPagesActual=");
 				}
 			}
 			// Changing a graph weight invalidates the page even if all dictionary IDs are unchanged.

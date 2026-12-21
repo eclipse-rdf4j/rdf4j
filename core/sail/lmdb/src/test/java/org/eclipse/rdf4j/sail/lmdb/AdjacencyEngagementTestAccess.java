@@ -34,6 +34,11 @@ public final class AdjacencyEngagementTestAccess {
 	private AdjacencyEngagementTestAccess() {
 	}
 
+	/** Exercise the ordinary scan when the optional membership allocation is refused on this fixture's store. */
+	public static void refuseLexicalSearch(LmdbStore store) {
+		adjacency(store).memoryAccount().refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH);
+	}
+
 	/** Startup work can overlap a foreground query under observation in another package. */
 	public static boolean isQueryWarmupThread() {
 		return Thread.currentThread() instanceof LmdbQueryWarmup;

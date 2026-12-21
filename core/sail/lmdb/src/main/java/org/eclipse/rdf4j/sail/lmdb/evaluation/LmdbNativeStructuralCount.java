@@ -928,6 +928,10 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				}
 				for (var cursor : cursors) {
 					if (cursor != null) {
+						if (cursor.lexicalMembershipPages > 0) {
+							LmdbNativeExplain.addRuntimeMetric(target, "lexicalMembershipPagesActual",
+									cursor.lexicalMembershipPages);
+						}
 						if (cursor.iriPrefixPagesResolved > 0) {
 							LmdbNativeExplain.addRuntimeMetric(target, "iriPrefixPagesResolvedActual",
 									cursor.iriPrefixPagesResolved);

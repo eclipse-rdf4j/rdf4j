@@ -104,6 +104,10 @@ public final class StructuralCountCursor implements AutoCloseable {
 
 		boolean filterPage(NativeAdjacency view, long ordinal, long[] weights);
 
+		default long trigramKey() {
+			return 0;
+		}
+
 		/** Only whole, in-range pages. A decline must leave the caller's weights unchanged. */
 		default boolean filterDictionary(long[] keys, long[] weights, int count) {
 			return false;
@@ -116,6 +120,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 	private int observed;
 	private long matched;
 	public long alignedBatches;
+	public long lexicalMembershipPages;
 	// Worker-private scratch for a complete logical window. Bit rank selects the compact count lane.
 	long domainWord;
 
@@ -601,6 +606,22 @@ public final class StructuralCountCursor implements AutoCloseable {
 		return low;
 	}
 
+	private boolean filterCompletePage(int n) {
+		long key = pageFilter.trigramKey();
+		if (key != 0 && adjacency.filterTrigramPage(pageOrdinal, key, counts, n, false)) {
+			lexicalMembershipPages++;
+			return true;
+		}
+		boolean scanned = pageFilter.filterPage(adjacency, pageOrdinal, counts)
+				|| Long.compareUnsigned(keys[0], lower) >= 0 && Long.compareUnsigned(keys[n - 1], upper) < 0
+						&& pageFilter.filterDictionary(keys, counts, n);
+		if (scanned && key != 0) {
+			KernelRuntime.checkCancelled(cancellation);
+			adjacency.filterTrigramPage(pageOrdinal, key, counts, n, true);
+		}
+		return scanned;
+	}
+
 	private void fillPage(long seek) {
 		if (row == rows) {
 			advancePage();
@@ -638,11 +659,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 			limit = n;
 		} else {
 			// Keep physical lane alignment until the normal range clipping and continuation merge.
-			boolean scanned = !unfilteredPage && pageFilter != null && n == rows
-					&& (pageFilter.filterPage(adjacency, pageOrdinal, counts)
-							|| Long.compareUnsigned(keys[0], lower) >= 0
-									&& Long.compareUnsigned(keys[n - 1], upper) < 0
-									&& pageFilter.filterDictionary(keys, counts, n));
+			boolean scanned = !unfilteredPage && pageFilter != null && n == rows && filterCompletePage(n);
 			for (int i = 0; i < n; i++) {
 				if (i != 0 && i % KernelRuntime.SCAN_BATCH_ROWS == 0) {
 					KernelRuntime.checkCancelled(cancellation);

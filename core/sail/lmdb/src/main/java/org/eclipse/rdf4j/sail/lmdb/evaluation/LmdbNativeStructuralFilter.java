@@ -159,6 +159,13 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		}
 
 		private final NativeLexicalOps.PageReducer reducer;
+		private final long trigram;
+
+		@Override
+		public long trigramKey() {
+			return trigram;
+		}
+
 		private long scannedPages;
 		private final LmdbNativeValueCodec.DictionaryBatch dictionary;
 		private long batchRoots;
@@ -228,6 +235,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		private Bound(RowState scratch, LmdbNativeCompiledBoolean exact, LmdbNativeValueCodec codec) {
 			var operation = pageOperation();
 			reducer = operation == null ? null : operation.pageReducer();
+			trigram = operation == null ? 0 : operation.trigramKey();
 			var store = reducer == null || codec == null ? null : codec.storeForSource(scratch.source);
 			dictionary = store != null && !store.getFormat().isLegacy()
 					&& scratch.termAuthority() instanceof LmdbNativeTermAuthority owned && owned.ownsStoreIds(store)
