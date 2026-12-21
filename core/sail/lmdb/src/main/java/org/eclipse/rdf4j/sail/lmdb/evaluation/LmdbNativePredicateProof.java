@@ -652,6 +652,12 @@ final class LmdbNativePredicateProof {
 		} else {
 			return input;
 		}
+		if (Long.bitCount(mask) == 2 && producers instanceof MultiJoinPlan join
+				&& LmdbNativeStructuralPlan.inspect(filter) instanceof OrderedSlotCompareFilter pair
+				&& pair.batchReadMask() == mask && pair.capabilities().effects() == EffectClass.PURE
+				&& LmdbAdjacencyAggregatePlan.enabled() && LmdbNativeStructuralPlan.cleanInput(row)) {
+			return specializePair(input, join, row, filter, pair, mask);
+		}
 		if (Long.bitCount(mask) != 1 || !LmdbAdjacencyAggregatePlan.enabled()
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return input;
@@ -740,7 +746,7 @@ final class LmdbNativePredicateProof {
 						}
 					}
 				}
-				return fuse(input, producers, filter, slot, test, row);
+				return fuse(input, filter, slot, test, row);
 			}
 		}
 	}
@@ -856,7 +862,47 @@ final class LmdbNativePredicateProof {
 		};
 	}
 
-	private static SlotPlan fuse(SlotPlan input, SlotPlan producers,
+	private static SlotPlan specializePair(SlotPlan input, MultiJoinPlan join, RowState row,
+			NativeBooleanFilter original, OrderedSlotCompareFilter pair, long mask) throws IOException {
+		if (mask < 0 || input != join && join.filters.length != 0 || (join.producedMask & mask) != mask) {
+			return input;
+		}
+		// Every possible first binder must supply the certified encoding, even if another pattern
+		// would eventually eliminate its exceptional values. Join order is chosen independently.
+		for (var child : join.children) {
+			long bound = child.producedMask() & mask;
+			if (!(child instanceof PatternPlan pattern) || bound != 0
+					&& (!LmdbNativeValueRunExtrema.unrestricted(pattern) || bound != (1L << pattern.o.slot))) {
+				return input;
+			}
+		}
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
+			if (memory == null) {
+				return input;
+			}
+			row.cancellation.check();
+			try (var probe = row.source.newProbe(row.cursorCancellation())) {
+				for (var child : join.children) {
+					if ((child.producedMask() & mask) != 0) {
+						row.cancellation.check();
+						try (var view = probe.adjacency(((PatternPlan) child).p.constant, false)) {
+							if (view == null || !view.hasOrderedIntegerDomain()) {
+								return input;
+							}
+						}
+					}
+				}
+			}
+		}
+		int first = Math.min(pair.leftSlot, pair.rightSlot);
+		int second = Math.max(pair.leftSlot, pair.rightSlot);
+		var op = first == pair.leftSlot ? pair.op : LmdbNativeAggregatePatternCompiler.reverseRangeOperator(pair.op);
+		var fused = new OrderedPairFilter(first, second, new KernelScalar.OrderedPair(op),
+				LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget) ? row.telemetryTarget : null);
+		return replaceFilter(input, original, fused, mask, row, false);
+	}
+
+	private static SlotPlan fuse(SlotPlan input,
 			NativeBooleanFilter original, int slot, PackedCondition proof, RowState row) {
 		long mask = 1L << slot;
 		var integer = integerTest(proof);
@@ -864,17 +910,85 @@ final class LmdbNativePredicateProof {
 				: new LmdbNativePagePredicate(false, integer);
 		NativeBooleanFilter fused = new PackedFilter(slot, proof, page,
 				LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget) ? row.telemetryTarget : null);
+		return replaceFilter(input, original, fused, mask, row, proof.calendar());
+	}
+
+	private static SlotPlan replaceFilter(SlotPlan input, NativeBooleanFilter original, NativeBooleanFilter fused,
+			long mask, RowState row, boolean calendar) {
 		if (original instanceof RecordingNativeBooleanFilter recording) {
 			fused = new RecordingNativeBooleanFilter(fused, recording.filter, recording.statistics, recording.adaptive);
 		}
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
-				proof.calendar() ? "calendarFusedFiltersActual" : "packedFusedFiltersActual", 1);
+				calendar ? "calendarFusedFiltersActual" : "packedFusedFiltersActual", 1);
 		if (input instanceof MultiJoinPlan join) {
 			var prior = join.filters[0];
 			return new MultiJoinPlan(join.children, new MaskedFilter[] {
 					new MaskedFilter(fused, mask, prior.adaptive, prior.plannedDepth) });
 		}
-		return new FilterPlan(producers, fused, mask);
+		return new FilterPlan(((FilterPlan) input).arg, fused, mask);
+	}
+
+	record OrderedPairFilter(int first, int second, KernelScalar.OrderedPair proof, TupleExpr telemetry)
+			implements NativeBooleanFilter {
+		private boolean matches(long a, long b) {
+			if (telemetry != null) {
+				LmdbNativeExplain.addRuntimeMetric(telemetry, "packedFusedValuesActual", 1);
+			}
+			return proof.matches(a, b);
+		}
+
+		@Override
+		public boolean accept(RowState row) {
+			return matches(row.slots[first], row.slots[second]);
+		}
+
+		@Override
+		public int selectBatch(NativeBatch batch, int[] selection, int count, RowState scratch) {
+			int a = first * batch.capacity;
+			int b = second * batch.capacity;
+			int accepted = 0;
+			for (int i = 0; i < count; i++) {
+				int index = selection[i];
+				if (matches(batch.slots[a + index], batch.slots[b + index])) {
+					selection[accepted++] = index;
+				}
+			}
+			return accepted;
+		}
+
+		@Override
+		public KernelScalar.Binding scalarBinding() {
+			return new KernelScalar.Binding(KernelScalar.Operation.PACKED,
+					input -> matches(input.id(first), input.id(second)), null, telemetry == null ? null : accepted -> {
+						LmdbNativeExplain.addRuntimeMetric(telemetry, "packedFusedValuesActual", 1);
+						LmdbNativeExplain.addRuntimeMetric(telemetry, "packedDirectComparisonsActual", 1);
+					});
+		}
+
+		@Override
+		public NativeScalarCosts.ScalarWork scalarWork() {
+			return new NativeScalarCosts.ScalarWork(1, 0, false, 0);
+		}
+
+		@Override
+		public NativePredicateCapabilities capabilities() {
+			return new NativePredicateCapabilities(batchReadMask(), EffectClass.PURE, false, true, true, false, false);
+		}
+
+		@Override
+		public long batchReadMask() {
+			return 1L << first | 1L << second;
+		}
+
+		@Override
+		public boolean parallelWorkerForkable() {
+			return true;
+		}
+
+		@Override
+		public NativeBooleanFilter forkForParallelWorker() {
+			return this;
+		}
 	}
 
 	/**

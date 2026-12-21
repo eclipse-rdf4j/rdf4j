@@ -4551,11 +4551,15 @@ final class LmdbNativeKernelLowering {
 				return true;
 			}
 			var binding = filterHooks.get(filterId).scalar;
-			KernelScalar.PackedExpression instruction = null;
+			KernelScalar.PackedInstruction instruction = null;
 			if (bits == 1 && delegate instanceof LmdbNativePredicateProof.PackedFilter packed
 					&& packed.slot() == argSlots[0] && binding != null
 					&& binding.operation() == KernelScalar.Operation.PACKED) {
 				instruction = packed.proof().lower(this::constantIndex);
+			} else if (bits == 2 && delegate instanceof LmdbNativePredicateProof.OrderedPairFilter pair
+					&& pair.batchReadMask() == mask && binding != null
+					&& binding.operation() == KernelScalar.Operation.PACKED) {
+				instruction = pair.proof();
 			}
 			placeFilter(new LmdbNativeKernelIr.FilterValue(filterId, args, filterReusable(delegate),
 					delegate.pageProof(argSlots), binding, instruction, maskShape(delegate, argSlots)), filterDepth);

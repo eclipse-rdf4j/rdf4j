@@ -73,14 +73,50 @@ final class KernelScalar {
 	}
 
 	// Keep logical structure in the cache key. Only constant slots belong to the shared kernel.
-	sealed interface PackedExpression {
-		boolean test(long id, long[] constants);
+	sealed interface PackedInstruction {
+		boolean test(long first, long second, long[] constants);
 
 		String javaExpression();
 
 		void key(StringBuilder key);
 
 		void requirements(LmdbNativeKernelIr.Requirements requirements);
+	}
+
+	sealed interface PackedExpression extends PackedInstruction {
+		boolean test(long id, long[] constants);
+
+		@Override
+		default boolean test(long first, long second, long[] constants) {
+			return test(first, constants);
+		}
+	}
+
+	/** Both input domains certify ordered integer payloads. Operator follows ascending hook slot order. */
+	record OrderedPair(CompareOp op) implements PackedInstruction {
+		boolean matches(long first, long second) {
+			return LmdbNativeExpressionOps.compareOrdering(ValueIds.compareOrderedIntegers(first, second), op);
+		}
+
+		@Override
+		public boolean test(long first, long second, long[] constants) {
+			return matches(first, second);
+		}
+
+		@Override
+		public String javaExpression() {
+			return "((a0 >> 7) " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " (a1 >> 7))";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append("orderedPair(").append(op.name()).append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			// Both operands are supplied by the producer columns.
+		}
 	}
 
 	record PackedNot(PackedExpression operand) implements PackedExpression {

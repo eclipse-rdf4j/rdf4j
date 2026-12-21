@@ -2423,7 +2423,7 @@ final class LmdbNativeKernelIr {
 		final KernelTermKindProof pageProof;
 		final KernelScalar.Operation scalar;
 		final KernelScalar.Direct direct;
-		final KernelScalar.PackedExpression packed;
+		final KernelScalar.PackedInstruction packed;
 		final KernelFilterTree tree;
 		final String maskShape;
 		final boolean observed;
@@ -2446,12 +2446,12 @@ final class LmdbNativeKernelIr {
 		}
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
-				KernelScalar.Binding binding, KernelScalar.PackedExpression packed) {
+				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed) {
 			this(filterId, args, reusable, pageProof, binding, packed, null);
 		}
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
-				KernelScalar.Binding binding, KernelScalar.PackedExpression packed, String maskShape) {
+				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed, String maskShape) {
 			this.maskShape = reusable ? maskShape : null;
 			this.packed = packed;
 			this.scalar = binding == null ? null : binding.operation();

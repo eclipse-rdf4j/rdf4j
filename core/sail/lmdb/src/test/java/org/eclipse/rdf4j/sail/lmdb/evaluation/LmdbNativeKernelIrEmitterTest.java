@@ -872,6 +872,38 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
+	void orderedIntegerPairUsesBothPayloadsAndKeysTheOperator() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		long bias = ValueIds.ORDERED_BIAS;
+		long[] left = { ValueIds.createId(ValueIds.T_ORD_INTEGER, 0),
+				ValueIds.createId(ValueIds.T_ORD_INT, bias), ValueIds.createId(ValueIds.T_ORD_LONG, bias * 2 - 1) };
+		long[] right = { ValueIds.createId(ValueIds.T_ORD_SHORT, bias - 1),
+				ValueIds.createId(ValueIds.T_ORD_BYTE, bias), ValueIds.createId(ValueIds.T_ORD_INTEGER, bias + 1) };
+		var keys = new ArrayList<String>();
+		for (var op : CompareOp.values()) {
+			var instruction = new KernelScalar.OrderedPair(op);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0), Operand.col(1) }, true, null, binding,
+					instruction);
+			var ir = new Kernel(2, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1), filter), emit(0, 1));
+			assertFalse(keys.contains(ir.shapeKey()));
+			keys.add(ir.shapeKey());
+			String symbol = op == CompareOp.EQ ? "==" : op.getSymbol();
+			assertTrue(LmdbNativeKernelEmitter.emit(ir).contains("(a0 >> 7) " + symbol + " (a1 >> 7)"));
+			var expected = new ArrayList<long[]>();
+			for (long x : left) {
+				for (long y : right) {
+					if (LmdbNativeExpressionOps.compareOrdering(ValueIds.compareOrderedIntegers(x, y), op)) {
+						expected.add(new long[] { x, y });
+					}
+				}
+			}
+			long[][] rows = expected.toArray(long[][]::new);
+			assertRows(run(ir, context().domains(left, right).hooks(null)), rows, "generated " + op);
+			assertRows(runInterpreted(ir, context().domains(left, right).hooks(null), 1), rows, "interpreted " + op);
+		}
+	}
+
+	@Test
 	void promotedEqualityRebindsBothIntegerCuts() throws Exception {
 		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
 		long bias = ValueIds.ORDERED_BIAS;

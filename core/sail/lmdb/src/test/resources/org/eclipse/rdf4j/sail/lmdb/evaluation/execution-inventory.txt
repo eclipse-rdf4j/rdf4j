@@ -523,6 +523,7 @@ entry LmdbNativeParallelKernelRows.PageOutput offer
 entry LmdbNativeParallelPipelines propose tryOpen
 entry LmdbNativeParallelPipelines.ParallelRowCursor closeWorker offerOutput runWorker runWorker
 entry LmdbNativePhysicalAccessTrace.Attempt worker
+entry LmdbNativePredicateProof.OrderedPairFilter forkForParallelWorker
 entry LmdbNativePredicateProof.PackedFilter forkForParallelWorker
 entry LmdbNativeTypeMatrix accumulatePageMorsel stealMorsel stealTypeDomainMorsel
 entry LmdbNativeTypeMatrixKernel runBound

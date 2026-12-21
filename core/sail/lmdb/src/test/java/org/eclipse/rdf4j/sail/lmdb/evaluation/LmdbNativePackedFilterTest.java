@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.model.vocabulary.DTF;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
@@ -41,6 +42,119 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @Isolated("Changes the Janino compiler properties")
 class LmdbNativePackedFilterTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.nativeHashJoin.minRows", value = "1")
+	void orderedIntegerPair(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var left = VF.createIRI("urn:left");
+		var right = VF.createIRI("urn:right");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = -128; i < 128; i++) {
+					var subject = VF.createIRI("urn:s" + i);
+					con.add(subject, left, VF.createLiteral(i));
+					con.add(subject, left, VF.createLiteral((long) i));
+					con.add(subject, right, VF.createLiteral((short) (i + i % 3)));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (var op : CompareOp.values()) {
+				for (String comparison : List.of("?x " + op.getSymbol() + " ?y", "?y " + op.getSymbol() + " ?x")) {
+					String body = " WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y FILTER (" + comparison + ") }";
+					String auto = "SELECT ?s ?x ?y" + body;
+					try (var a = actual.prepareTupleQuery(auto).evaluate();
+							var b = generic.prepareTupleQuery(auto).evaluate()) {
+						assertThat(QueryResults.asList(a)).as(auto)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					for (String route : List.of("irKernelInterpreted", "irKernel", "nestedLoop", "batch")) {
+						checkPair(actual, generic, "SELECT ?s ?x ?y" + body, route, true);
+					}
+					for (String route : List.of("irAggregateInterpreted", "irAggregate", "irAggregateParallel",
+							"irAggregateParallelInterpreted")) {
+						checkPair(actual, generic, "SELECT (COUNT(*) AS ?n)" + body, route, true);
+						checkPair(actual, generic, "SELECT ?s (COUNT(*) AS ?n)" + body + " GROUP BY ?s", route, true);
+					}
+				}
+			}
+			var exception = VF.createLiteral(BigDecimal.valueOf(25, 1));
+			var s = VF.createIRI("urn:s2");
+			var third = VF.createIRI("urn:third");
+			for (var con : List.of(actual, generic)) {
+				con.add(s, third, VF.createLiteral(2));
+				con.add(VF.createIRI("urn:unmatched"), third, exception);
+			}
+			for (boolean mixed : List.of(true, false)) {
+				if (!mixed) {
+					for (var con : List.of(actual, generic)) {
+						con.remove(VF.createIRI("urn:unmatched"), third, exception);
+					}
+				}
+				AdjacencyEngagementTestAccess.foldHead(store);
+				for (String route : List.of("irKernel", "irKernelInterpreted")) {
+					checkPair(actual, generic,
+							"SELECT ?s ?x ?y WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y . ?s <urn:third> ?x FILTER (?x < ?y) }",
+							route, !mixed);
+				}
+			}
+			for (var predicate : List.of(left, right)) {
+				for (boolean insert : List.of(true, false)) {
+					for (var con : List.of(actual, generic)) {
+						if (insert) {
+							con.add(s, predicate, exception);
+						} else {
+							con.remove(s, predicate, exception);
+						}
+					}
+					AdjacencyEngagementTestAccess.foldHead(store);
+					String body = " WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y FILTER (?x < ?y) }";
+					for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted",
+							"irAggregate")) {
+						String select = route.startsWith("irAggregate") ? "SELECT (COUNT(*) AS ?n)" : "SELECT ?s ?x ?y";
+						checkPair(actual, generic, select + body, route, !insert);
+					}
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	private static void checkPair(RepositoryConnection actual, RepositoryConnection generic, String text, String route,
+			boolean packed) {
+		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+		query.setForcedLmdbExecutionStrategy(route);
+		try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+			assertThat(QueryResults.asList(a)).as("%s %s", route, text)
+					.isNotEmpty()
+					.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+		}
+		String plan = query.explain(Explanation.Level.Telemetry).toString();
+		assertThat(plan).as(text).contains("nativeExecutionPath=" + route + ",");
+		assertThat(plan.contains("packedFusedValuesActual=")).as("%s %s", route, text).isEqualTo(packed);
+		assertThat(plan.contains("packedDirectComparisonsActual=")).as("%s %s", route, text)
+				.isEqualTo(packed && route.startsWith("ir"));
+		if (route.contains("Parallel")) {
+			assertThat(plan).containsPattern("nativeIrParallelWorkersStartedActual=[2-4]\\b");
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
