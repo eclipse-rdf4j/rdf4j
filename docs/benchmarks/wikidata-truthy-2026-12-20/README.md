@@ -1,5 +1,7 @@
 # SPARQLoscope on Wikidata Truthy with RDF4J LMDB
 
+See the [later Truthy rerun with held-out filters](semantic-rerun.md).
+
 See also the [numeric range profile](range-results.md) and the
 [21 December semantic summary results](semantic-results.md).
 

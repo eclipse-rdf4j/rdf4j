@@ -1,5 +1,7 @@
 # Truthy semantic summaries on 21 December 2026
 
+See the [later Truthy rerun with held-out filters](semantic-rerun.md).
+
 RDF4J 6.2.0-SNAPSHOT at `f3d3797f93210b9b6c06e2e02bc5270e160f8e39` completed
 **105 of 105 queries**. The sum of representative HTTP times fell 46.5% from
 [the previous deployment](range-results.md). All 418 responses matched the previous
@@ -720,3 +722,108 @@ dictionary ID in windows of at most 1,024 lanes, then restores input
 order and multiplicity. It checks the first 64 lanes for at least four
 non-increasing steps and avoids sorting already ordered scans. Bounded
 demand, incompatible IDs and workspace refusal retain scalar execution.
+
+## Comparison coverage on 2df2ec502b
+
+The audit classified 195 named functions (162 native census entries,
+33 generic), 48 algebra entries and 36 physical tags. A census entry
+describes availability. It does not establish that every strategy
+removes the general evaluator.
+
+For the two-variable case all possible first producers of both inputs
+must be eligible object bindings with certified ordered integer IDs.
+The comparison uses the numeric payload. It preserves equal values
+carried by distinct RDF terms. The compiled shape includes operand order
+through the normalized operator. A third producer with a decimal that
+does not survive the join still prevents the shortcut.
+
+Run LmdbNativePackedFilterTest#orderedIntegerPair and
+LmdbNativeKernelIrEmitterTest#orderedIntegerPairUsesBothPayloadsAndKeysTheOperator.
+The first compares complete bags against MemoryStore for six comparisons
+in both directions. Twelve forced consumers per comparison include
+nested loop, batch, generated and interpreted rows and global and
+grouped aggregates with serial and parallel execution. The fixture
+lowers the minimum hash join size to exercise the small batch case.
+It also checks automatic row results, decimal insertion and deletion
+on either input, and the additional producer. The second checks shape
+keys, emitted operators, payload extremes and interpreted execution.
+
+Nullable or unproven domains retain the general evaluation paths.
+The direct two-variable instruction covers ordered integers. Constant
+proofs for floating-point, decimal, text and temporal expressions do
+not license a direct comparison of two arbitrary stored IDs. This
+coverage establishes correctness and execution paths, without a
+pair-specific latency claim.
+
+## Write cost and retained readers
+
+On 21 December 2026 compare f3d3797f93 (A) and 622553e927 (B).
+Build each complete LMDB module from its committed production sources
+with Temurin 25.0.1 and the same 131 dependency jars. Run two ABBA
+sequences of fresh JVMs on the same Mac, with five active processors,
+512 MiB initial heap, 2 GiB maximum heap, SPOC and POSC, native
+evaluation, synchronous maintenance, direct adjacency preferred with a
+256 MiB allowance. Keep this workload separate from HTTP.
+
+Create 262,144 distinct French literals on one subject with prefix
+"com " for every eighth value and "abc " otherwise, followed by
+1,000,000 plus the zero-based ordinal. Give another subject one
+English (en-gb) four-code-point label containing "com", one French
+"bonjour" and a second copy of the French label in a named graph.
+After query warmup, rebuild, wait for compaction and disable eager
+folding for the test. Alternate the named-graph occurrence between
+these two existing objects. Time commit after staging, check for
+a single applied generation, explicitly fold and check the new
+revision and weighted values. Keep the initial two revisions pinned
+with one continuously validating reader each. The readers inspect
+immutable summaries directly. This is a concurrency test, with no
+claim about simultaneous HTTP client throughput.
+
+Discard ten warmups per process. Each row below reports 100 further
+observations in milliseconds, with nearest-rank p95 and p99.
+
+| Sequence | Process | Build | Commit median | p95 | p99 | Fold median | p95 | p99 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | A1 | 179.916 | 2.426 | 2.797 | 2.907 | 1.107 | 1.312 | 1.530 |
+| 1 | B1 | 175.991 | 2.408 | 2.754 | 2.989 | 1.087 | 1.304 | 1.364 |
+| 1 | B2 | 153.390 | 2.493 | 2.982 | 3.473 | 1.377 | 2.136 | 2.422 |
+| 1 | A2 | 141.405 | 2.372 | 2.827 | 2.906 | 1.068 | 1.266 | 1.395 |
+| 2 | A1 | 177.498 | 2.387 | 2.757 | 2.972 | 1.086 | 1.329 | 1.401 |
+| 2 | B1 | 187.180 | 2.417 | 2.800 | 3.145 | 1.111 | 1.272 | 1.331 |
+| 2 | B2 | 138.283 | 2.395 | 2.886 | 3.114 | 1.080 | 1.384 | 1.544 |
+| 2 | A2 | 157.236 | 2.424 | 2.772 | 2.884 | 1.081 | 1.300 | 1.367 |
+
+Commit p99 rose in all four comparisons by 2.84%, 19.49%, 5.83%
+and 7.95%. Fold p99 changed by −10.88%, +73.68%, −4.96% and +12.92%.
+The large fold change led to the second complete sequence. All
+measurements are retained here. With 100 observations per process,
+the tail is sensitive to a few events. This comparison covers the
+combined change set. It cannot isolate the cost of a single summary.
+
+| Tracked adjacency bytes | Control | Candidate |
+| --- | ---: | ---: |
+| Initial | 1,737,951 | 1,920,671 |
+| Two old revisions held | 1,832,039 | 2,380,199 |
+| Settled after releasing pins | 1,748,305 | 1,931,025 |
+| High water | 19,063,447 | 19,611,607 |
+| After shutdown | 0 | 0 |
+
+Before the first query the candidate already supplied the exact counts
+32,769 and 32,770 on the two pins. Each revision preserved both the
+weighted length and language distribution. The separate fanout check
+grew a second predicate from one outgoing key to 2,049 and back, with
+page counts 1, 3 and 1. All eight processes refunded their tracked
+bytes. Both revisions logged a debug message about missing metadata
+when attempting to renew a bulk startup certificate on shutdown of
+these disposable stores. This test does not cover bulk-certificate
+renewal.
+
+The separate incoming continuation tests in
+LmdbDirectAdjacencyEagerFoldQueryTest grow a label by 80,000 subjects,
+then remove them. The fold compares the ordered logical roots of
+rewritten gaps and applies the weight change once across fragments.
+The singleton needs one incoming lookup per fold. The mixed fixture
+allows one additional 1,024-root page to be rebuilt at split and
+requires one lookup at merge. Existing readers retain the old counts.
+A lagging dictionary, unproven identity or an unmatched fragment
+without a corresponding logical root can still require fallback.
