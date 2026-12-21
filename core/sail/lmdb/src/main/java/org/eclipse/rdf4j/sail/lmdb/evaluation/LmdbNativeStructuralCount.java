@@ -340,7 +340,29 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				return total;
 			}
 		}
-		return execute(row, workers, route, null);
+		var result = execute(row, workers, route, null);
+		// A single physical leaf may also implement repeated patterns. Require a single
+		// logical occurrence and the full multiset before sharing its filtered weight.
+		if (result != null && result.signum() >= 0 && result.bitLength() <= 63
+				&& program instanceof LmdbNativeStructuralKernel scalar && !scalar.distinct()
+				&& scalar.expression() instanceof Input && leaves.size() == 1) {
+			var leaf = leaves.getFirst();
+			if (!leaf.bySubject() && leaf.filterRoot() && leaf.filter() != null && !leaf.diagonal()
+					&& !leaf.complement() && leaf.graph() == null && LmdbAdjacencyAggregatePlan.enabled()) {
+				var operation = leaf.filter().pageOperation();
+				long key = operation == null ? 0 : operation.trigramKey();
+				if (key != 0) {
+					row.cancellation.check();
+					try (var probe = row.source.newProbe(row.cursorCancellation());
+							var view = probe.adjacency(leaf.predicate(), false)) {
+						if (view != null) {
+							view.publishTrigramCount(key, result.longValueExact());
+						}
+					}
+				}
+			}
+		}
+		return result;
 	}
 
 	boolean executeGroups(RowState row, StructuralCountKernel.GroupConsumer groups) throws IOException {

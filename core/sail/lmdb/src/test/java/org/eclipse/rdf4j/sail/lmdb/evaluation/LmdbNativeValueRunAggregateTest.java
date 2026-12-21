@@ -157,6 +157,103 @@ class LmdbNativeValueRunAggregateTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnsOnlyCompleteWeightedTrigrams(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repository.getConnection(); var oracle = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:gram");
+			var s = vf.createIRI("urn:subject");
+			String[] labels = { "comcom", "c.m", "c🐾m", "c\nm", "c\u2028m", "COM", "other" };
+			for (var con : new SailRepositoryConnection[] { actual, oracle }) {
+				con.begin();
+				for (int i = 0; i < 4096; i++) {
+					var object = vf.createLiteral(i + labels[i % labels.length], "en");
+					con.add(s, p, object);
+					if (i % 3 == 0) {
+						con.add(s, p, object, p);
+					}
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String template = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:gram> ?o FILTER(%s) }";
+			String literal = template.formatted("CONTAINS(?o,'com')");
+			String metric = "predicateTrigramCountsActual=1";
+			String distinct = literal.replace("COUNT(*)", "COUNT(DISTINCT ?o)");
+			assertThat(languageCount(actual, distinct)).isEqualTo(languageCount(oracle, distinct));
+			assertThat(actual.prepareTupleQuery(literal).explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalScanPagesActual=")
+					.doesNotContain(metric);
+			for (String expr : List.of("REGEX(?o,'com')", "REGEX(?o,'c.m')", "CONTAINS(?o,'c.m')",
+					"CONTAINS(STR(?o),'c🐾m')", "CONTAINS(?o,'xyz')")) {
+				String query = template.formatted(expr);
+				long expected = languageCount(oracle, query);
+				assertThat(languageCount(actual, query)).as(expr).isEqualTo(expected);
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(expr)
+						.contains(metric)
+						.doesNotContain("lexicalScanPagesActual=", "structuralCountCopiedRowsActual=");
+				assertThat(languageCount(actual, query)).as(expr).isEqualTo(expected);
+			}
+			for (String query : List.of(distinct, template.formatted("REGEX(?o,'com','i')"),
+					template.formatted("REGEX(?o,'^com')"), template.formatted("CONTAINS(LCASE(?o),'com')"),
+					literal.replace("?s <urn:gram> ?o", "GRAPH <urn:gram> { ?s <urn:gram> ?o }"))) {
+				assertThat(languageCount(actual, query)).as(query).isEqualTo(languageCount(oracle, query));
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain(metric);
+			}
+			try (var old = repository.getConnection()) {
+				old.begin(IsolationLevels.SNAPSHOT);
+				long before = languageCount(old, literal);
+				actual.remove(s, p, vf.createLiteral("0comcom", "en"), p);
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				assertThat(languageCount(actual, literal)).isEqualTo(before - 1);
+				assertThat(actual.prepareTupleQuery(literal).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain(metric);
+				AdjacencyEngagementTestAccess.foldHead(store);
+				assertThat(languageCount(actual, literal)).isEqualTo(before - 1);
+				assertThat(actual.prepareTupleQuery(literal).explain(Explanation.Level.Telemetry).toString())
+						.contains(metric);
+				assertThat(languageCount(old, literal)).isEqualTo(before);
+				old.rollback();
+			}
+			long retained = languageCount(actual, literal);
+			var object = vf.createLiteral("0comcom", "en");
+			actual.begin();
+			actual.remove(s, p, object);
+			actual.add(vf.createIRI("urn:replacement"), p, object);
+			actual.commit();
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(actual.prepareTupleQuery(literal).explain(Explanation.Level.Telemetry).toString())
+					.contains(metric);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			assertThat(actual.prepareTupleQuery(literal).explain(Explanation.Level.Telemetry).toString())
+					.contains(metric);
+			// Eight different zero counts displace the previous positive weight.
+			for (int i = 0; i < 8; i++) {
+				String query = template.formatted("CONTAINS(?o,'zz" + i + "')");
+				assertThat(languageCount(actual, query)).isZero();
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.contains(metric);
+			}
+			assertThat(actual.prepareTupleQuery(literal).explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalScanPagesActual=")
+					.doesNotContain(metric);
+			assertThat(languageCount(actual, literal)).isEqualTo(retained);
+		} finally {
+			repository.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	void weightedCharacterSumsUseCompleteLiteralDomains(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

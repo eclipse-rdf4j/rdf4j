@@ -246,7 +246,9 @@ final class LmdbNativeLexicalPageBounds {
 				: null;
 		var operation = filter == null ? null : filter.pageOperation();
 		var measure = operation == null ? null : operation.characterMeasure();
-		if (measure == null && languages == null && (predicate == null || bySubject && predicate.iriPrefix() == null)) {
+		long trigram = operation == null ? 0 : operation.trigramKey();
+		if (trigram == 0 && measure == null && languages == null
+				&& (predicate == null || bySubject && predicate.iriPrefix() == null)) {
 			return null;
 		}
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
@@ -260,14 +262,17 @@ final class LmdbNativeLexicalPageBounds {
 				}
 				// A direct lexical filter contributes one boolean per statement, even when
 				// the same delimiter occurs several times in a matching label.
-				if (measure != null) {
-					long hits = view.lexicalCharacterSum(operation.point(0), measure);
+				if (measure != null || trigram != 0) {
+					long hits = trigram != 0 ? view.trigramCount(trigram)
+							: view.lexicalCharacterSum(operation.point(0), measure);
 					long quads = hits >= 0 ? view.quadCount() : -1;
 					if (hits >= 0 && quads >= hits) {
 						row.cancellation.check();
 						input.filter.recordPageOutcome(true, hits);
 						input.filter.recordPageOutcome(false, quads - hits);
-						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateCharacterCountsActual", 1);
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, trigram != 0
+								? "predicateTrigramCountsActual"
+								: "predicateCharacterCountsActual", 1);
 						return BigInteger.valueOf(hits);
 					}
 					if (predicate == null) {

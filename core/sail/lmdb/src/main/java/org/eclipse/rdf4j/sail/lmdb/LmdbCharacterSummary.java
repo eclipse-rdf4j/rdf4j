@@ -18,8 +18,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 final class LmdbCharacterSummary implements AutoCloseable {
 	private static final int ASCII = 128;
 	private static final int WIDTH = 5;
-	private static final long BYTES = 224L + ASCII * WIDTH * Long.BYTES;
-	private final long[] sums = new long[ASCII * WIDTH];
+	private static final int ADDITIVE = ASCII * WIDTH;
+	private static final int LEARNED = 8;
+	private static final int WORDS = ADDITIVE + LEARNED * 2;
+	private static final long BYTES = 232L + WORDS * Long.BYTES;
+	private final long[] sums = new long[WORDS];
+	private int next;
 	private final LmdbAdjacencySharedCharge charge;
 	private long weight;
 	private long length;
@@ -112,9 +116,33 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		}
 		weight += part.weight;
 		length += part.length;
-		for (int i = 0; i < sums.length; i++) {
+		// Learned weights belong only to the exact population that produced them.
+		for (int i = 0; i < ADDITIVE; i++) {
 			sums[i] += part.sums[i];
 		}
+	}
+
+	// The immutable base may be queried concurrently. Only the bounded tail is mutable
+	// after publication. A weight-preserving fold retains this instance and its entries.
+	synchronized long trigram(long key) {
+		if (key != 0) {
+			for (int i = ADDITIVE; i < WORDS; i += 2) {
+				if (sums[i] == key) {
+					return sums[i + 1];
+				}
+			}
+		}
+		return -1;
+	}
+
+	synchronized void learnTrigram(long key, long matches) {
+		if (key == 0 || matches < 0 || matches > weight || trigram(key) >= 0) {
+			return;
+		}
+		int at = ADDITIVE + next * 2;
+		sums[at] = key;
+		sums[at + 1] = matches;
+		next = (next + 1) % LEARNED;
 	}
 
 	boolean covers(long quads) {

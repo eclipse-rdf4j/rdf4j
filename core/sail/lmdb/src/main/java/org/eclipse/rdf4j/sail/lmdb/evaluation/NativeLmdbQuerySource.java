@@ -1699,6 +1699,17 @@ public interface NativeLmdbQuerySource {
 			CONTAINS
 		}
 
+		/** Weighted occurrences of a three-scalar pattern, or -1 without a complete scan. */
+		@InternalUseOnly
+		default long trigramCount(long key) {
+			return -1;
+		}
+
+		/** Record only a completed, unrestricted incoming bag reduction on this snapshot. */
+		@InternalUseOnly
+		default void publishTrigramCount(long key, long matches) {
+		}
+
 		/** Exact weighted sum for a single ASCII delimiter, or -1 without full incoming coverage. */
 		@InternalUseOnly
 		default long lexicalCharacterSum(int ascii, CharacterMeasure measure) {

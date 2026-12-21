@@ -101,6 +101,16 @@ final class NativeLexicalOps {
 		return pipeline == null ? kind.ordinal() : Kind.values().length;
 	}
 
+	// Three 21-bit Unicode scalars, with the sign bit distinguishing unflagged
+	// regex dot from literal dot. Reserve zero for unsupported operations.
+	long trigramKey() {
+		if (pipeline != null || needle.length != 3 || kind != Kind.CONTAINS && kind != Kind.DOT) {
+			return 0;
+		}
+		long literal = ((long) needle[0] << 42) | ((long) needle[1] << 21) | needle[2];
+		return kind == Kind.DOT ? literal | Long.MIN_VALUE : literal + 1;
+	}
+
 	CharacterMeasure characterMeasure() {
 		if (pipeline != null || needle.length != 1 || needle[0] >= 128) {
 			return null;

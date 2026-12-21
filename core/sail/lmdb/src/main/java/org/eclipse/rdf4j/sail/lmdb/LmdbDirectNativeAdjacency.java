@@ -1076,13 +1076,30 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		return true;
 	}
 
+	private LmdbCharacterSummary characters() {
+		ensureOpen();
+		return baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane) && baseWeightsVisible()
+				? base.characters(basePredicateOrdinal, plane)
+				: null;
+	}
+
+	@Override
+	public long trigramCount(long key) {
+		var summary = characters();
+		return summary == null ? -1 : summary.trigram(key);
+	}
+
+	@Override
+	public void publishTrigramCount(long key, long matches) {
+		var summary = characters();
+		if (summary != null) {
+			summary.learnTrigram(key, matches);
+		}
+	}
+
 	@Override
 	public long lexicalCharacterSum(int ascii, CharacterMeasure measure) {
-		ensureOpen();
-		if (baseKeys == null || LmdbAdjacencyPlane.isOutgoing(plane) || !baseWeightsVisible()) {
-			return -1;
-		}
-		var summary = base.characters(basePredicateOrdinal, plane);
+		var summary = characters();
 		return summary == null ? -1 : summary.sum(ascii, measure);
 	}
 
