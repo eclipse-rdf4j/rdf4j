@@ -114,9 +114,7 @@ final class CsfShard {
 		this.retainedPhysicalBytes = retainedPhysicalBytes;
 		this.reservation = Objects.requireNonNull(reservation, "reservation");
 		this.summaries = address + summaryOffset(pageCount);
-		if (integerRowFencesCoverPages()) {
-			UnsafeAccess.putIntLE(address + INTEGER_ROWS_AT, 1);
-		}
+		UnsafeAccess.putIntLE(address + INTEGER_ROWS_AT, integerGroups());
 		long graph = summaryLong(0, CompactCsfPageFormat.COMMON_CONTEXT_AT);
 		int rowKind = ValueIds.termKind(firstRow);
 		int neighborKind = ValueIds.termKind(summaryLong(0, FIRST_NEIGHBOR));
@@ -144,29 +142,41 @@ final class CsfShard {
 		UnsafeAccess.putIntLE(address + UNIFORM_GRAPH_AT, 1);
 	}
 
-	// A pair of integer endpoints alone cannot certify the interior or another value family.
-	private boolean integerRowFencesCoverPages() {
-		if (!ValueIds.isOrderedInteger(firstRow) || !ValueIds.isOrderedInteger(lastRow)) {
-			return false;
-		}
-		long low = ValueIds.orderedIntegerValue(firstRow);
-		long high = ValueIds.orderedIntegerValue(lastRow);
-		for (int page = 0; page < pageCount; page++) {
-			if ((summaryInt(page, 0) & CompactCsfPageFormat.FLAG_ROW_EXTREMA) == 0) {
-				return false;
+	// One bit per consecutive group in the old integer flag word. At the default shard size
+	// one exceptional page leaves at most seven neighboring pages for the ordinary evaluator.
+	private int integerGroups() {
+		int width = (pageCount + 31) >>> 5;
+		int mask = 0;
+		for (int start = 0, bit = 1; start < pageCount; start += width, bit <<= 1) {
+			int end = Math.min(pageCount, start + width);
+			for (int i = start; i < end; i++) {
+				// Row extrema certify one value family across the page. Ordered integer IDs
+				// sort by biased value first, then subtype, so adjacent proofs compose.
+				if ((summaryInt(i, 0) & CompactCsfPageFormat.FLAG_ROW_EXTREMA) == 0
+						|| summaryValue(i, true) < 0 || !ValueIds.isOrderedInteger(summaryValue(i, true))
+						|| !ValueIds.isOrderedInteger(summaryValue(i, false))) {
+					break;
+				}
+				if (i + 1 == end) {
+					mask |= bit;
+				}
 			}
-			long min = summaryValue(page, true);
-			long max = summaryValue(page, false);
-			if (!ValueIds.isOrderedInteger(min) || !ValueIds.isOrderedInteger(max)
-					|| ValueIds.orderedIntegerValue(min) < low || ValueIds.orderedIntegerValue(max) > high) {
-				return false;
-			}
 		}
-		return true;
+		return mask;
 	}
 
-	boolean hasIntegerRowBounds() {
-		return UnsafeAccess.getIntLE(address + INTEGER_ROWS_AT) != 0;
+	int integerRunEnd(int start) {
+		int mask = UnsafeAccess.getIntLE(address + INTEGER_ROWS_AT);
+		if (mask == 0) {
+			return start;
+		}
+		int width = (pageCount + 31) >>> 5;
+		int group = start / width;
+		if (start != group * width || group > 0 && (mask & (1 << (group - 1))) != 0) {
+			return start;
+		}
+		int groups = Integer.numberOfTrailingZeros(~(mask >>> group));
+		return Math.min(pageCount, (group + groups) * width);
 	}
 
 	/** A mixed page remains a candidate. A uniform page can reject a disjoint graph without opening it. */

@@ -6066,6 +6066,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private boolean payloadBound;
 		private int payloadOpens;
 		private boolean shardReady;
+		private long consumedQuads;
 
 		private PageCursor(ImmutablePagedQuadCsfIndex owner, int partition, long fromPage, long toPage) {
 			this.owner = owner;
@@ -6103,6 +6104,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		private void consumeShard(CsfShard shard) {
 			current = shard;
+			page = 0;
+			consumedQuads = shard.quadCount();
 			shardIndex++;
 			pagesRemaining -= shard.pageCount();
 			ready = false;
@@ -6128,21 +6131,41 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return true;
 		}
 
-		/** Classify an entire ordered integer row interval. A zero decision leaves every page unconsumed. */
+		/** Classify a complete run of certified integer groups. A zero decision consumes nothing. */
 		@InternalUseOnly
 		public int tryAdvanceIntegerShard(LongBinaryOperator classify) {
-			CsfShard shard = completeShard();
-			// Rejection depends only on the root interval. A positive decision requires the caller's
-			// unrestricted count proof, so it also covers every graph in a mixed shard.
-			if (shard == null || !shard.hasIntegerRowBounds()) {
+			ensureOwnerOpen();
+			if (pagesRemaining == 0 || shardIndex >= shardEnd) {
 				return 0;
 			}
-			long decision = classify.applyAsLong(shard.firstRow(), shard.lastRow());
+			CsfShard shard = localPage == 0 || current != null && localPage == current.pageCount()
+					? completeShard()
+					: current != null ? current : owner.shardAt(shardIndex);
+			if (shard == null) {
+				return 0;
+			}
+			int end = shard.integerRunEnd(localPage);
+			int count = end - localPage;
+			if (count == 0 || count > pagesRemaining) {
+				return 0;
+			}
+			long decision = classify.applyAsLong(shard.pageFirstRow(localPage), shard.pageLastRow(end - 1));
 			if (decision == 0) {
 				return 0;
 			}
-			consumeShard(shard);
-			return decision < 0 ? -shard.pageCount() : shard.pageCount();
+			if (count == shard.pageCount()) {
+				consumeShard(shard);
+			} else {
+				current = shard;
+				page = localPage;
+				long limit = end == shard.pageCount() ? shard.quadCount() : shard.pageFirstQuadOrdinal(end);
+				consumedQuads = limit - shard.pageFirstQuadOrdinal(page);
+				localPage = end;
+				pagesRemaining -= count;
+				ready = false;
+				shardReady = true;
+			}
+			return decision < 0 ? -count : count;
 		}
 
 		public boolean advance() {
@@ -6178,7 +6201,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		public long quads() {
 			if (shardReady) {
 				ensureOwnerOpen();
-				return current.quadCount();
+				return consumedQuads;
 			}
 			ensurePageReady();
 			return Integer.toUnsignedLong(current.summaryInt(page, CompactCsfPageFormat.QUAD_COUNT_AT));
@@ -6187,7 +6210,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		public long firstRoot() {
 			if (shardReady) {
 				ensureOwnerOpen();
-				return current.firstRow();
+				return current.pageFirstRow(page);
 			}
 			ensurePageReady();
 			return current.pageFirstRow(page);
@@ -6260,7 +6283,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		public long firstNeighbor() {
 			if (shardReady) {
 				ensureOwnerOpen();
-				return current.summaryLong(0, CsfShard.FIRST_NEIGHBOR);
+				return current.summaryLong(page, CsfShard.FIRST_NEIGHBOR);
 			}
 			ensurePageReady();
 			return current.summaryLong(page, CsfShard.FIRST_NEIGHBOR);

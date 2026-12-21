@@ -55,6 +55,68 @@ class CsfRangeCursorTest {
 	}
 
 	@Test
+	void mixedShardRetainsCertifiedIntegerPages() {
+		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+			for (int i = 0; i < 4096; i++) {
+				builder.beginRow(0, 0,
+						i == 0 ? 258 : ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + i));
+				builder.pair(258 + i, 0);
+				builder.endRow();
+			}
+		}), (nativeBytes, javaBytes) -> () -> {
+		})) {
+			var domain = index.keyDomain(0, 0);
+			assertThat(domain.pageCount()).isEqualTo(4);
+			for (int sign : new int[] { -1, 1 }) {
+				var cursor = domain.pageCursor();
+				assertThat(cursor.tryAdvanceIntegerShard((min, max) -> sign)).isZero();
+				assertThat(cursor.advance()).isTrue();
+				assertThat(cursor.quads()).isEqualTo(1024);
+				assertThat(cursor.tryAdvanceIntegerShard((min, max) -> 0)).isZero();
+				assertThat(cursor.tryAdvanceIntegerShard((min, max) -> {
+					assertThat(ValueIds.orderedIntegerValue(min)).isEqualTo(1024);
+					assertThat(ValueIds.orderedIntegerValue(max)).isEqualTo(4095);
+					return sign;
+				})).isEqualTo(sign * 3);
+				assertThat(cursor.quads()).isEqualTo(3072);
+				assertThat(ValueIds.orderedIntegerValue(cursor.firstRoot())).isEqualTo(1024);
+				assertThat(cursor.firstNeighbor()).isEqualTo(1282);
+				assertThat(cursor.payloadOpens()).isZero();
+				assertThat(cursor.advance()).isFalse();
+			}
+			var clipped = domain.pageCursor(1, 3);
+			assertThat(clipped.tryAdvanceIntegerShard((min, max) -> 1)).isZero();
+			assertThat(clipped.advance()).isTrue();
+		}
+	}
+
+	@Test
+	void groupedIntegerMaskPreservesInteriorExceptionAndLastBit() {
+		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+			for (int i = 0; i < 65536; i++) {
+				int type = i == 32769 ? ValueIds.T_ORD_LONG : ValueIds.T_ORD_INTEGER;
+				builder.beginRow(0, 0, ValueIds.createId(type, ValueIds.ORDERED_BIAS + i));
+				builder.pair(258, 0);
+				builder.endRow();
+			}
+		}), (nativeBytes, javaBytes) -> () -> {
+		})) {
+			var cursor = index.keyDomain(0, 0).pageCursor();
+			assertThat(cursor.tryAdvanceIntegerShard((min, max) -> -1)).isEqualTo(-32);
+			assertThat(cursor.quads()).isEqualTo(32768);
+			for (int i = 32; i < 34; i++) {
+				assertThat(cursor.tryAdvanceIntegerShard((min, max) -> 1)).isZero();
+				assertThat(cursor.advance()).isTrue();
+				assertThat(ValueIds.orderedIntegerValue(cursor.firstRoot())).isEqualTo(i * 1024L);
+			}
+			assertThat(cursor.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(30);
+			assertThat(cursor.quads()).isEqualTo(30720);
+			assertThat(cursor.advance()).isFalse();
+			assertThat(cursor.payloadOpens()).isZero();
+		}
+	}
+
+	@Test
 	void integerProofDoesNotGrantACommonGraph() {
 		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
 			for (int i = 0; i < 2048; i++) {

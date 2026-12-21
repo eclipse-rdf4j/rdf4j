@@ -603,12 +603,24 @@ class NativeAggregateMetadataCostTest {
 		checkIntegerShards("?year >= 7777", 8607, 2, 1, true);
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
+	void mixedIntegerPageLeavesOtherGroupsEligible() throws Exception {
+		checkIntegerShards("?year >= 7777", 8607, 2, 1, false, true);
+	}
+
 	private void checkIntegerShards(String condition, int matches, int accepted, int mixed) throws Exception {
 		checkIntegerShards(condition, matches, accepted, mixed, false);
 	}
 
 	private void checkIntegerShards(String condition, int matches, int accepted, int mixed, boolean named)
 			throws Exception {
+		checkIntegerShards(condition, matches, accepted, mixed, named, false);
+	}
+
+	private void checkIntegerShards(String condition, int matches, int accepted, int mixed, boolean named,
+			boolean exception) throws Exception {
 		var values = SimpleValueFactory.getInstance();
 		var year = values.createIRI(EX + "year");
 		var graph = values.createIRI(GRAPH);
@@ -616,7 +628,8 @@ class NativeAggregateMetadataCostTest {
 			connection.begin();
 			for (int i = 0; i < 16_384; i++) {
 				connection.add(values.createIRI(EX + "record" + i), year,
-						values.createLiteral(BigInteger.valueOf(i)), named && (i & 1) != 0 ? graph : null);
+						exception && i == 0 ? values.createLiteral(i) : values.createLiteral(BigInteger.valueOf(i)),
+						named && (i & 1) != 0 ? graph : null);
 			}
 			connection.commit();
 		}
@@ -650,9 +663,12 @@ class NativeAggregateMetadataCostTest {
 				assertEquals(1L, longMetric(result, "nativeAdjacencyShardsRejectedActual"), result::toString);
 				assertEquals((long) accepted, longMetric(result, "nativeAdjacencyShardsReducedActual"),
 						result::toString);
-				assertEquals(4L * mixed, longMetric(result, route.equals(serial) ? "nativeIrPagesVisitedActual"
-						: "nativeIrParallelPagesVisitedActual"), result::toString);
-				assertEquals((long) mixed, longMetric(result, "lexicalPagesAmbiguousActual"), result::toString);
+				assertEquals(4L * mixed + (exception ? 1 : 0),
+						longMetric(result, route.equals(serial) ? "nativeIrPagesVisitedActual"
+								: "nativeIrParallelPagesVisitedActual"),
+						result::toString);
+				assertEquals((long) mixed + (exception ? 1 : 0), longMetric(result, "lexicalPagesAmbiguousActual"),
+						result::toString);
 				assertTrue(positiveMetric(result, interpreted ? "nativeIrInterpretedFillEntriesActual"
 						: "nativeIrGeneratedFillEntriesActual"), result::toString);
 				assertEquals(0L, longMetric(result, interpreted ? "nativeIrGeneratedFillEntriesActual"
