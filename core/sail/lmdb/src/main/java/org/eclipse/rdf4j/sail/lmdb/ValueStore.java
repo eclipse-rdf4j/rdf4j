@@ -2168,10 +2168,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		invalidateRefCountIntegrity("explicit offline owner-graph reconstruction");
 		// Commit UNKNOWN before the first partial count batch. A crash cannot revive an older completion marker.
-		writeTransaction((stack, txn) -> {
-			invalidateUntrustedCountMetadata(stack, txn);
-			return null;
-		});
+		commitRefCountRecoveryState();
 		refCountRecoveryInProgress = true;
 		try {
 			rebuildRefCounts();
@@ -2181,11 +2178,30 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		refCountRecoveryRequired = false;
 		refCountIntegrityEstablished = true;
 		try {
-			writeTransaction((stack, txn) -> null);
+			commitRefCountRecoveryState();
 			observeReferenceCountMaintenance("exact");
 		} catch (IOException | RuntimeException failure) {
 			invalidateRefCountIntegrity("failed reconstruction proof publication");
 			throw failure;
+		}
+	}
+
+	private void commitRefCountRecoveryState() throws IOException {
+		long generation = nativeCommitGeneration;
+		long retryReservation = 0L;
+		for (;;) {
+			try {
+				// The standalone writer invalidates untrusted metadata and writes the current proof at commit.
+				writeTransaction((stack, txn) -> null);
+				return;
+			} catch (LmdbUtil.MapFullException mapFull) {
+				// Never replay a committed proof if subsequent publication or reader cleanup failed.
+				if (!autoGrow || nativeCommitGeneration != generation) {
+					throw mapFull;
+				}
+				retryReservation = nextRecoveryRetryReservation(retryReservation);
+				reserveWriteCapacity(retryReservation);
+			}
 		}
 	}
 
@@ -2925,6 +2941,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			int mutationResult;
 			try {
 				mutationResult = mutation.execute(stack, txn);
+				if (mutationResult == MDB_SUCCESS && !format.isLegacy() && !allocationRecoveryPending) {
+					mutationResult = putAllocationProof(stack, txn, openDatabaseWithTxn(txn, "gc_meta", 0));
+				}
 			} catch (IOException | RuntimeException | Error failure) {
 				mdb_txn_abort(txn);
 				txn = 0L;
@@ -2936,9 +2955,6 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				throw new RefCountRecoveryMapFullException("the mutation");
 			}
 			E(mutationResult);
-			if (!format.isLegacy() && !allocationRecoveryPending) {
-				writeAllocationProof(stack, txn, openDatabaseWithTxn(txn, "gc_meta", 0));
-			}
 			int commitResult = mdb_txn_commit(txn);
 			// mdb_txn_commit consumes the native handle even when it reports an error.
 			txn = 0L;
@@ -2975,6 +2991,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			long countRecords = Math.max(1L, stat.ms_entries());
 			PreparedValueFootprint footprint = new PreparedValueFootprint();
 			footprint.addNamedDatabase("ref_counts");
+			addNextIdFootprint(footprint);
 			footprint.referencePuts = countRecords;
 			footprint.referenceEntryBytes = multiply(countRecords,
 					leafEntryBytes(MAX_ID_KEY_BYTES, MAX_UNSIGNED_ID_BYTES));
@@ -2989,6 +3006,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return readTransaction(env, (stack, txn) -> {
 			PreparedValueFootprint footprint = new PreparedValueFootprint();
 			footprint.addNamedDatabase("ref_counts");
+			addNextIdFootprint(footprint);
 			for (Long ignored : counts.keySet()) {
 				footprint.addReference();
 			}
@@ -3073,13 +3091,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private void openHashFileQuietly() {
 		hashFile = null;
-		if (!valueHashCacheEnabled) {
-			return;
-		}
 		try {
-			hashFile = new ValueStoreHashFile(dir);
+			if (valueHashCacheEnabled) {
+				hashFile = new ValueStoreHashFile(dir);
+			} else if (enableGC()) {
+				// Earlier readers can trust a surviving cache after GC has reused its dictionary IDs.
+				ValueStoreHashFile.deleteIfPresent(dir);
+			}
 		} catch (IOException e) {
-			logger.warn("Could not initialize LMDB hash cache", e);
+			logger.warn("Could not {} LMDB hash cache", valueHashCacheEnabled ? "initialize" : "delete", e);
 		}
 	}
 
@@ -4864,6 +4884,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			MDBVal key = MDBVal.calloc(stack);
 			MDBVal data = MDBVal.calloc(stack);
 			for (int database : new int[] { dbi, freeDbi, unusedDbi, retiredIdStore.retiredByIdDbi() }) {
+				boolean retirements = database == retiredIdStore.retiredByIdDbi();
 				E(mdb_cursor_open(txn, database, handle));
 				long cursor = handle.get(0);
 				try {
@@ -4874,12 +4895,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						if (database == unusedDbi) {
 							Varint.readUnsigned(bytes);
 						}
-						long id = database == retiredIdStore.retiredByIdDbi() ? Varint.readUnsigned(bytes)
-								: data2id(bytes);
-						if (bytes.hasRemaining() || id <= 0 || ValueIds.isInlined(id)) {
+						long id = retirements ? Varint.readUnsigned(bytes) : data2id(bytes);
+						// Earlier triple-term cleanup could queue inline children. They own no dictionary slot.
+						boolean inline = ValueIds.isInlined(id);
+						if (bytes.hasRemaining() || (inline ? !retirements : id <= 0)) {
 							throw new IOException("Invalid ValueStore allocation owner " + id);
 						}
-						observeAssignedId(id);
+						if (!inline) {
+							observeAssignedId(id);
+						}
 						rc = mdb_cursor_get(cursor, key, data, MDB_NEXT);
 					}
 					if (rc != MDB_SUCCESS && rc != MDB_NOTFOUND) {
@@ -14411,7 +14435,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		if (!format.isLegacy()) {
 			if (!allocationRecoveryPending) {
-				writeAllocationProof(stack, txn, metadata);
+				E(putAllocationProof(stack, txn, metadata));
 			}
 			return;
 		}
@@ -14426,11 +14450,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
-	private void writeAllocationProof(MemoryStack stack, long txn, int metadata) throws IOException {
+	private int putAllocationProof(MemoryStack stack, long txn, int metadata) throws IOException {
 		MDBVal key = MDBVal.calloc(stack).mv_data(stack.bytes(ValueAllocationState.KEY));
 		MDBVal value = MDBVal.calloc(stack)
 				.mv_data(stack.bytes(allocations.encode(referenceCountGeneration, mdb_txn_id(txn))));
-		E(mdb_put(txn, metadata, key, value, 0));
+		return mdb_put(txn, metadata, key, value, 0);
 	}
 
 	int compareRegion(ByteBuffer array1, int startIdx1, ByteBuffer array2, int startIdx2, int length) {
@@ -16237,7 +16261,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 							stack.pop();
 						}
 						for (int i = 0; i < 3; i++) {
-							if (decrementRefCount(stack, writeTxn, quad[i])) {
+							// Inline children have a reference count but no dictionary record to reclaim.
+							if (decrementRefCount(stack, writeTxn, quad[i]) && !ValueIds.isInlined(quad[i])) {
 								newGcIds.add(quad[i]);
 							}
 						}

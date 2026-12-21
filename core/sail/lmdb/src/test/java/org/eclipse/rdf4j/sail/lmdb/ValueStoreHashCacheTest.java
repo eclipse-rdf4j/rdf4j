@@ -138,6 +138,24 @@ class ValueStoreHashCacheTest {
 		assertEquals(last.hashCode(), valueStore.getStoredHash(lastId));
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void gcDeletesExistingHashCache(boolean requested, @TempDir File dataDir) throws Exception {
+		valueStore = createValueStore(dataDir, hashCacheEnabledConfig());
+		IRI iri = Values.iri("urn:hash:before-gc");
+		long id = storeValue(iri);
+		valueStore.close();
+		valueStore = null;
+		assertTrue(hashFile(dataDir).exists());
+		assertTrue(integrityFile(dataDir).exists());
+
+		valueStore = createValueStore(dataDir, new LmdbStoreConfig().setValueHashCacheEnabled(requested));
+		assertFalse(valueStore.valueHashCacheEnabled);
+		assertFalse(integrityFile(dataDir).exists());
+		assertFalse(hashFile(dataDir).exists());
+		assertEquals(iri, valueStore.getValue(id));
+	}
+
 	@Test
 	void defaultConfigShouldNotPersistHashCache(@TempDir File dataDir) throws Exception {
 		valueStore = createValueStore(dataDir, new LmdbStoreConfig());

@@ -327,6 +327,62 @@ class ValueAllocationStateTest {
 		}
 	}
 
+	@Test
+	void inlineTripleTermChildIsNeverRetired(@TempDir File directory) throws Exception {
+		var writer = new ValueStore(new File(directory, "values"), new LmdbStoreConfig().setInlineLiterals(true));
+		try {
+			var factory = SimpleValueFactory.getInstance();
+			var term = factory.createTripleTerm(factory.createIRI("urn:s"), factory.createIRI("urn:p"),
+					factory.createLiteral(42));
+			writer.startTransaction(true);
+			long id = writer.storeValue(term);
+			writer.commit();
+			long subject = writer.getId(term.getSubject());
+			long predicate = writer.getId(term.getPredicate());
+			assertThat(ValueIds.isInlined(writer.getId(term.getObject()))).isTrue();
+
+			var frontier = new HashSet<Long>();
+			writer.startTransaction(true);
+			writer.gcIds(Set.of(id), frontier);
+			writer.commit();
+			assertThat(frontier).containsExactlyInAnyOrder(subject, predicate);
+		} finally {
+			writer.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void allocationRecoveryIgnoresPersistedInlineRetirements(boolean missing, @TempDir File directory)
+			throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(true);
+		var factory = SimpleValueFactory.getInstance();
+		File values = new File(directory, "values");
+		var writer = new ValueStore(values, config);
+		try {
+			writer.startTransaction(true);
+			writer.storeValue(factory.createBNode("first"));
+			long inline = writer.storeValue(factory.createLiteral(42));
+			assertThat(ValueIds.isInlined(inline)).isTrue();
+			// Older triple-term cleanup could enqueue the inline object along with its dictionary siblings.
+			writer.recordRetiredIds(Set.of(inline), 1L);
+			writer.commit();
+		} finally {
+			writer.close();
+		}
+		LmdbCompatibilityFixtures.nativePut(directory.toPath(), "gc_meta",
+				missing ? ValueAllocationState.KEY : ReferenceCountProof.KEY, null);
+		var reopened = new ValueStore(values, config);
+		try {
+			reopened.startTransaction(true);
+			long next = reopened.storeValue(factory.createBNode("second"));
+			reopened.commit();
+			assertThat(ValueIds.referenceOrdinal(next)).isEqualTo(2);
+		} finally {
+			reopened.close();
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void missingOrStaleProofReconstructsIndependentFamilyBounds(boolean missing, @TempDir File directory)

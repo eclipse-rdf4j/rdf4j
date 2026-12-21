@@ -63,6 +63,45 @@ final class NativeLexicalOpsTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void cancellationIsBoundedInSupplementaryIriNamespace(boolean overlay, @TempDir File directory) throws Exception {
+		try (var store = new ObservedStore(directory, false); var probe = new Probe(store)) {
+			// The odd-length prefix makes every subsequent code point start at an odd UTF-16 offset.
+			var iri = Values.iri("urn:a" + "🌲".repeat(4096) + "/abc");
+			long id = store.insert(List.of(iri))[0];
+			if (overlay) {
+				store.warmOverlay();
+			} else {
+				store.clearCompressedValueOverlay();
+			}
+			var row = probe.reader(id);
+			var codec = new LmdbNativeValueCodec(store);
+			var token = new NativeCancellationToken();
+			class CancellingSink implements NativeLexicalPipeline.Sink {
+				int seen;
+
+				@Override
+				public void accept(int point) {
+					if (++seen == 10) {
+						token.requestCancellation();
+					}
+				}
+
+				@Override
+				public int finish() {
+					return seen;
+				}
+			}
+			var sink = new CancellingSink();
+			var operation = new NativeLexicalOps(() -> sink);
+			try (var scope = token.enter()) {
+				assertThrows(KernelQueryCancelledException.class, () -> codec.lexical(row, 0, id, true, operation));
+			}
+			assertTrue(sink.seen <= 10 + NativeCancellationToken.POLL_INTERVAL, "Accepted code points: " + sink.seen);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void repeatedIriPredicateReusesOnlyTheMatchingOperationAndId(boolean overlay, @TempDir File directory)
 			throws Exception {
 		try (var store = new ObservedStore(directory, false); var probe = new Probe(store)) {
