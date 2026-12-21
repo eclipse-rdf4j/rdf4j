@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.LongPredicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -1855,6 +1856,7 @@ final class LmdbNativePackedFtree {
 		EdgePlan[] constraintEdges = new EdgePlan[0];
 		UnaryPlan[] unary = new UnaryPlan[0];
 		MaskedFilter[] filters = new MaskedFilter[0];
+		LongPredicate directFilter;
 		/** Single-pattern EXISTS/NOT-EXISTS conditions keyed by this node's slot, evaluated as long-keyed probes. */
 		WitnessPlan[] witnesses = new WitnessPlan[0];
 		RootSeed seed;
@@ -2449,6 +2451,29 @@ final class LmdbNativePackedFtree {
 			return Double.isFinite(best) ? best : 1024D;
 		}
 
+		// A single proven filter on this lane needs neither parent bindings nor a mutable row.
+		// Keep the owned filter for closing and notify the same lease and feedback observers as IR.
+		private static LongPredicate directFilter(NativeBooleanFilter filter, int slot) {
+			if (!(LmdbNativeStructuralPlan.inspect(filter) instanceof LmdbNativePredicateProof.PackedFilter packed)
+					|| packed.slot() != slot) {
+				return null;
+			}
+			var binding = filter.scalarBinding();
+			if (binding == null || binding.operation() != KernelScalar.Operation.PACKED) {
+				return null;
+			}
+			var proof = packed.proof();
+			var observer = binding.outcome();
+			if (observer == null) {
+				return proof::matches;
+			}
+			return id -> {
+				boolean accepted = proof.matches(id);
+				observer.accept(accepted);
+				return accepted;
+			};
+		}
+
 		private static boolean placeFilters(MultiJoinPlan join, Map<Integer, NodePlan> nodes, NodePlan root,
 				RowState row) {
 			Map<NodePlan, List<MaskedFilter>> placed = new HashMap<>();
@@ -2491,7 +2516,11 @@ final class LmdbNativePackedFtree {
 				placed.computeIfAbsent(deepest, ignored -> new ArrayList<>()).add(filter);
 			}
 			for (Map.Entry<NodePlan, List<MaskedFilter>> entry : placed.entrySet()) {
-				entry.getKey().filters = entry.getValue().toArray(MaskedFilter[]::new);
+				var node = entry.getKey();
+				node.filters = entry.getValue().toArray(MaskedFilter[]::new);
+				if (node.filters.length == 1 && node.filters[0].mask == (1L << node.slot)) {
+					node.directFilter = directFilter(node.filters[0].filter, node.slot);
+				}
 			}
 			for (Map.Entry<NodePlan, List<WitnessPlan>> entry : placedWitnesses.entrySet()) {
 				entry.getKey().witnesses = entry.getValue().toArray(WitnessPlan[]::new);
@@ -4540,6 +4569,9 @@ final class LmdbNativePackedFtree {
 		private boolean filtersAccept(Chunk chunk, NodePlan node, long value, int parentLane) {
 			if (node.filters.length == 0) {
 				return true;
+			}
+			if (node.directFilter != null) {
+				return node.directFilter.test(value);
 			}
 			int mark = row.mark();
 			try {

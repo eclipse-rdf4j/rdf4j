@@ -575,46 +575,73 @@ final class LmdbNativePredicateProof {
 				return input;
 			}
 			row.cancellation.check();
-			try (var probe = row.source.newProbe(row.cursorCancellation());
-					var view = probe.adjacency(producer.p.constant, false)) {
-				if (view == null) {
-					return input;
-				}
-				Selection accepted;
-				if (proof.scalar() != null || proof.logic() != null || proof.text() != null) {
-					var test = proof.bind(view, true);
-					return test == null ? input : fuse(input, producers, producer, filter, slot, test, row);
-				}
-				if (proof.constant() != null) {
-					var bounds = proof.compatibleBounds(view);
-					if (bounds == null) {
+			try (var probe = row.source.newProbe(row.cursorCancellation())) {
+				PackedCondition test;
+				try (var view = probe.adjacency(producer.p.constant, false)) {
+					if (view == null) {
 						return input;
 					}
-					accepted = forced ? null : proof.classifyCalendar(bounds, row);
-					if (accepted == null) {
-						return fuse(input, producers, producer, filter, slot,
-								new PackedTest(bounds.type(), proof.op(), proof.constant().key()), row);
+					if (proof.kinds() != null) {
+						var selection = classify(proof, view, row, filter, slot);
+						return selection == null ? input : simplify(input, producers, row, view, selection);
 					}
-				} else {
-					accepted = classify(proof, view, row, filter, slot);
+					if (proof.constant() != null) {
+						var bounds = proof.compatibleBounds(view);
+						if (bounds == null) {
+							return input;
+						}
+						var selection = forced ? null : proof.classifyCalendar(bounds, row);
+						if (selection != null) {
+							return simplify(input, producers, row, view, selection);
+						}
+						test = new PackedTest(bounds.type(), proof.op(), proof.constant().key());
+					} else {
+						test = proof.bind(view, true);
+					}
 				}
-				if (accepted == null) {
+				if (test == null) {
 					return input;
 				}
-				// Only zero is invariant under arbitrary filtering and duplication by the other patterns.
-				if (accepted.count(view, false, false) == 0) {
-					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateInputsRejectedActual", 1);
-					return EmptyPlan.INSTANCE;
+				// A reordered join can test the slot before intersecting the domains. Certify
+				// every possible first binding, keeping only one adjacency view open at a time.
+				if (producers instanceof MultiJoinPlan join) {
+					for (var child : join.children) {
+						if (child == producer || (child.producedMask() & mask) == 0) {
+							continue;
+						}
+						if (!(child instanceof PatternPlan pattern) || pattern.o.slot != slot
+								|| !LmdbNativeValueRunExtrema.unrestricted(pattern)) {
+							return input;
+						}
+						if (pattern.p.constant != producer.p.constant) {
+							row.cancellation.check();
+							try (var other = probe.adjacency(pattern.p.constant, false)) {
+								if (other == null || !test.equals(proof.bind(other, true))) {
+									return input;
+								}
+							}
+						}
+					}
 				}
-				if (accepted.count(view, false, true) == 0) {
-					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateFiltersElidedActual", 1);
-					return input instanceof MultiJoinPlan join
-							? new MultiJoinPlan(join.children, new MaskedFilter[0])
-							: producers;
-				}
-				return input;
+				return fuse(input, producers, filter, slot, test, row);
 			}
 		}
+	}
+
+	private static SlotPlan simplify(SlotPlan input, SlotPlan producers, RowState row, NativeAdjacency view,
+			Selection accepted) {
+		// Only zero is invariant under arbitrary filtering and duplication by the other patterns.
+		if (accepted.count(view, false, false) == 0) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateInputsRejectedActual", 1);
+			return EmptyPlan.INSTANCE;
+		}
+		if (accepted.count(view, false, true) == 0) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateFiltersElidedActual", 1);
+			return input instanceof MultiJoinPlan join
+					? new MultiJoinPlan(join.children, new MaskedFilter[0])
+					: producers;
+		}
+		return input;
 	}
 
 	// Compile the same promoted cuts for shards and pages. Negation is safe here because
@@ -657,18 +684,9 @@ final class LmdbNativePredicateProof {
 		};
 	}
 
-	private static SlotPlan fuse(SlotPlan input, SlotPlan producers, PatternPlan producer,
+	private static SlotPlan fuse(SlotPlan input, SlotPlan producers,
 			NativeBooleanFilter original, int slot, PackedCondition proof, RowState row) {
 		long mask = 1L << slot;
-		if (producers instanceof MultiJoinPlan join) {
-			// Reordering may test the slot as soon as another pattern binds it, before the join
-			// has restricted it to the certified domain.
-			for (var child : join.children) {
-				if (child != producer && (child.producedMask() & mask) != 0) {
-					return input;
-				}
-			}
-		}
 		var integer = integerTest(proof);
 		var page = integer == null ? LmdbNativePagePredicate.compile(original, slot)
 				: new LmdbNativePagePredicate(false, integer);
@@ -687,7 +705,10 @@ final class LmdbNativePredicateProof {
 		return new FilterPlan(producers, fused, mask);
 	}
 
-	/** One snapshot, one mandatory stored producer. Both kernel backends bind the same primitive comparison. */
+	/**
+	 * One snapshot, identical tests for all mandatory producers. Both kernel backends bind the same primitive
+	 * comparison.
+	 */
 	record PackedFilter(int slot, PackedCondition proof, LmdbNativePagePredicate page, TupleExpr telemetry)
 			implements NativeBooleanFilter {
 		private boolean matches(long id) {

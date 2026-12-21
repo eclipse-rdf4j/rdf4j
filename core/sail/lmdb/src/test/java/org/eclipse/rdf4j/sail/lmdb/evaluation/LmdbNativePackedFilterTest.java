@@ -638,6 +638,77 @@ class LmdbNativePackedFilterTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void sharedObjectFiltersRequireAgreementFromEveryProducer(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var left = VF.createIRI("urn:left");
+		var right = VF.createIRI("urn:right");
+		var exception = VF.createLiteral("a dictionary-backed value");
+		var extra = VF.createIRI("urn:extra");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 256; i++) {
+					var label = VF.createLiteral(Integer.toString(i + 256, 16) + (i % 3 == 0 ? "é" : "ab"));
+					con.add(VF.createIRI("urn:l" + i), left, label);
+					if (i % 5 != 0) {
+						con.add(VF.createIRI("urn:r" + i), right, label);
+						con.add(extra, right, label);
+					}
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (int step = 0; step < 3; step++) {
+				if (step > 0) {
+					for (var con : List.of(actual, generic)) {
+						if (step == 1) {
+							con.add(extra, right, exception);
+						} else {
+							con.remove(extra, right, exception);
+						}
+					}
+					AdjacencyEngagementTestAccess.foldHead(store);
+				}
+				for (String patterns : List.of("?a <urn:left> ?o . ?b <urn:right> ?o",
+						"?b <urn:right> ?o . ?a <urn:left> ?o")) {
+					String body = " WHERE { " + patterns + " FILTER (STRLEN(?o) = 4) }";
+					for (String route : List.of("nestedLoop", "irKernel", "irKernelInterpreted", "irAggregate",
+							"irAggregateInterpreted")) {
+						boolean grouped = route.startsWith("irAggregate");
+						String text = grouped ? "SELECT ?b (COUNT(*) AS ?n)" + body + " GROUP BY ?b"
+								: "SELECT ?a ?b ?o" + body;
+						var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+						query.setForcedLmdbExecutionStrategy(route);
+						try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+							assertThat(QueryResults.asList(a)).as("%s %s", route, text)
+									.isNotEmpty()
+									.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+						}
+						String plan = query.explain(Explanation.Level.Telemetry).toString();
+						assertThat(plan).as(text).contains("nativeExecutionPath=" + route + ",");
+						assertThat(plan.contains("packedFusedValuesActual=")).as("%s step %s %s", route, step, text)
+								.isEqualTo(step != 1);
+						if (route.startsWith("ir") && step != 1) {
+							assertThat(plan).contains("packedDirectComparisonsActual=");
+						}
+					}
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
 	private void checkPackedFilters(File directory, boolean compound, boolean negate) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
@@ -694,6 +765,21 @@ class LmdbNativePackedFilterTest {
 			}
 			if (compound) {
 				return;
+			}
+			// Both inputs independently support a numeric cut, but only equal representations
+			// can share one primitive instruction after the physical join order is chosen.
+			for (String other : List.of("float", "double")) {
+				String text = "SELECT ?a ?b ?o WHERE { ?a <urn:float> ?o . ?b <urn:" + other
+						+ "> ?o FILTER (?o < 0) }";
+				var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+				query.setForcedLmdbExecutionStrategy("nestedLoop");
+				try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+					assertThat(QueryResults.asList(a)).as(text)
+							.hasSize(other.equals("float") ? 4 : 0)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				String plan = query.explain(Explanation.Level.Telemetry).toString();
+				assertThat(plan.contains("packedFusedFiltersActual=")).as(text).isEqualTo(other.equals("float"));
 			}
 			var predicate = VF.createIRI("urn:float");
 			String body = " WHERE { ?s <urn:float> ?o FILTER (16777217 = ?o) }";
