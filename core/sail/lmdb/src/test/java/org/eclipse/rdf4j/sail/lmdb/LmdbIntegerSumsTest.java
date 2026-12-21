@@ -17,9 +17,42 @@ import java.math.BigInteger;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralDomain;
 import org.junit.jupiter.api.Test;
 
 class LmdbIntegerSumsTest {
+	private static LiteralDomain literalDomain(long[] words, int index, LmdbStoreFormat format) {
+		return LiteralDomain.uniform(LmdbIntegerSums.literalHistogram(words, index, format));
+	}
+
+	@Test
+	void splitWeightsAndSignedPresenceAreIndependentAcrossTags() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		long label = ValueIds.createCoreLiteralReferenceId(17, CoreDatatype.RDF.LANGSTRING);
+		long key = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 22);
+		long labels = 1L << ValueIds.coreDatatypeTag(CoreDatatype.RDF.LANGSTRING);
+		long numbers = 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.INT);
+		long weight = 1L << 35;
+		var words = new long[2 * LmdbIntegerSums.WORDS];
+		var head = new LmdbIntegerSums(words);
+		var tail = new LmdbIntegerSums(words);
+		head.add(1, key, 4, 1);
+		tail.add(1, key, weight, 0);
+		tail.add(1, label, 2, 1);
+		tail.flush();
+		head.flush();
+		LmdbIntegerSums.accumulate(words, 1, label, -1, 0);
+		var h = LmdbIntegerSums.literalHistogram(words, 1, format);
+		assertThat(h.tags()).isEqualTo(numbers | labels);
+		assertThat(h.count(numbers, false)).isEqualTo(weight + 4);
+		assertThat(h.count(labels, false)).isOne();
+		assertThat(h.count(~numbers, true)).isOne();
+		assertThat(h.count(-1L, true)).isEqualTo(2);
+		assertThat(h.validatedInline()).isFalse();
+		LmdbIntegerSums.accumulate(words, 1, label, -1, -1);
+		assertThat(literalDomain(words, 1, format).validatedInline()).isTrue();
+	}
+
 	@Test
 	void datatypeProofTracksPresenceAcrossEncodingsAndPartialRanges() {
 		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
@@ -35,27 +68,27 @@ class LmdbIntegerSumsTest {
 		tail.add(1, key, 2, 0);
 		tail.flush();
 		head.flush();
-		assertThat(LmdbIntegerSums.literalDomain(words, 0, format)).isNull();
-		assertThat(LmdbIntegerSums.literalDomain(words, 1, null)).isNull();
-		assertThat(LmdbIntegerSums.literalDomain(words, 1, unordered)).isNull();
-		assertThat(LmdbIntegerSums.literalDomain(words, 1, references)).isNull();
-		var inline = LmdbIntegerSums.literalDomain(words, 1, format);
+		assertThat(literalDomain(words, 0, format)).isNull();
+		assertThat(literalDomain(words, 1, null)).isNull();
+		assertThat(literalDomain(words, 1, unordered)).isNull();
+		assertThat(literalDomain(words, 1, references)).isNull();
+		var inline = literalDomain(words, 1, format);
 		assertThat(inline.validatedInline()).isTrue();
 		assertThat(inline.tag()).isEqualTo(ValueIds.coreDatatypeTag(CoreDatatype.XSD.INT));
 
 		LmdbIntegerSums.accumulate(words, 1, tagged, 3, 1);
 		LmdbIntegerSums.accumulate(words, 1, tagged, -2, 0);
-		var mixed = LmdbIntegerSums.literalDomain(words, 1, format);
+		var mixed = literalDomain(words, 1, format);
 		assertThat(mixed.tag()).isEqualTo(inline.tag());
 		assertThat(mixed.validatedInline()).isFalse();
 		LmdbIntegerSums.accumulate(words, 1, untagged, 1, 1);
-		assertThat(LmdbIntegerSums.literalDomain(words, 1, format)).isNull();
+		assertThat(literalDomain(words, 1, format)).isNull();
 		LmdbIntegerSums.accumulate(words, 1, untagged, -1, -1);
-		assertThat(LmdbIntegerSums.literalDomain(words, 1, format)).isEqualTo(mixed);
+		assertThat(literalDomain(words, 1, format)).isEqualTo(mixed);
 		LmdbIntegerSums.accumulate(words, 1, key, -6, -1);
-		assertThat(LmdbIntegerSums.literalDomain(words, 1, references)).isEqualTo(mixed);
+		assertThat(literalDomain(words, 1, references)).isEqualTo(mixed);
 		LmdbIntegerSums.accumulate(words, 1, tagged, -1, -1);
-		assertThat(LmdbIntegerSums.literalDomain(words, 1, format)).isNull();
+		assertThat(literalDomain(words, 1, format)).isNull();
 	}
 
 	@Test

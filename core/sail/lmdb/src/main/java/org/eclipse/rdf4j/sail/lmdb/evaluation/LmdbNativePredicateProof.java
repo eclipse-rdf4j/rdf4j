@@ -87,16 +87,16 @@ final class LmdbNativePredicateProof {
 				if (view == null) {
 					return input;
 				}
-				int accepted = acceptedKinds(proof, view);
-				if (accepted < 0) {
+				var accepted = classify(proof, view);
+				if (accepted == null) {
 					return input;
 				}
 				// Only zero is invariant under arbitrary filtering and duplication by the other patterns.
-				if (view.objectKindCount(accepted, false) == 0) {
+				if (accepted.count(view, false, false) == 0) {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateInputsRejectedActual", 1);
 					return EmptyPlan.INSTANCE;
 				}
-				if (view.objectKindCount(~accepted, false) == 0) {
+				if (accepted.count(view, false, true) == 0) {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateFiltersElidedActual", 1);
 					return input instanceof MultiJoinPlan join
 							? new MultiJoinPlan(join.children, new MaskedFilter[0])
@@ -107,19 +107,41 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
-	static int acceptedKinds(KernelTermKindProof proof, NativeAdjacency view) {
-		var domain = view.literalDomain();
+	record Selection(int kinds, NativeAdjacency.LiteralHistogram histogram, long tags) {
+		long count(NativeAdjacency view, boolean distinct, boolean complement) {
+			int mask = complement ? ~kinds : kinds;
+			if (histogram == null) {
+				return view.objectKindCount(mask, distinct);
+			}
+			long other = view.objectKindCount(mask & ~(1 << ValueIds.TERM_KIND_LITERAL), distinct);
+			return other < 0 ? -1 : Math.addExact(other, histogram.count(complement ? ~tags : tags, distinct));
+		}
+	}
+
+	static Selection classify(KernelTermKindProof proof, NativeAdjacency view) {
+		var histogram = view.literalHistogram();
+		boolean mixed = histogram != null && Long.bitCount(histogram.tags()) > 1;
+		long selected = 0;
 		int mask = 0;
 		for (int kind = ValueIds.TERM_KIND_IRI; kind <= ValueIds.TERM_KIND_TRIPLE; kind++) {
-			boolean literal = domain != null && kind == ValueIds.TERM_KIND_LITERAL;
-			int outcome = proof.evaluateDomain(1 << kind, literal ? domain.tag() : 0,
-					literal && domain.validatedInline());
-			if (outcome == KernelTermKindProof.TRUE_BIT) {
-				mask |= 1 << kind;
-			} else if ((outcome & KernelTermKindProof.TRUE_BIT) != 0) {
-				return -1;
+			boolean literal = kind == ValueIds.TERM_KIND_LITERAL && histogram != null;
+			// With no authoritative histogram include the unknown-tag case. Kind-only proofs
+			// can still succeed. Never turn a possible error under negation into a match.
+			long tags = literal ? histogram.tags() : 1L;
+			for (long bits = tags; bits != 0; bits &= bits - 1) {
+				int tag = Long.numberOfTrailingZeros(bits);
+				int outcome = proof.evaluateDomain(1 << kind, tag, literal && histogram.validatedInline());
+				if (outcome == KernelTermKindProof.TRUE_BIT) {
+					if (literal && mixed) {
+						selected |= 1L << tag;
+					} else {
+						mask |= 1 << kind;
+					}
+				} else if ((outcome & KernelTermKindProof.TRUE_BIT) != 0) {
+					return null;
+				}
 			}
 		}
-		return mask;
+		return new Selection(mask, mixed ? histogram : null, selected);
 	}
 }

@@ -93,6 +93,10 @@ class LmdbNativePredicateProofTest {
 			check(prepared, expected, query, 2048, null);
 			check(joined, expected, join, 3072, null);
 			check(rejected, expected, empty, 1, null);
+			String numeric = query.replace("datatype(?o) = <" + XSD.INT + ">", "isNumeric(?o)");
+			check(actual.prepareTupleQuery(numeric), expected, numeric, 2049, "predicateFiltersElidedActual=1");
+			String missing = query.replace(XSD.INT.stringValue(), XSD.DATE.stringValue());
+			check(actual.prepareTupleQuery(missing), expected, missing, 0, "predicateInputsRejectedActual=1");
 			AdjacencyEngagementTestAccess.foldHead(store);
 			assertThat(rows(old)).isEmpty();
 			pinned.commit();

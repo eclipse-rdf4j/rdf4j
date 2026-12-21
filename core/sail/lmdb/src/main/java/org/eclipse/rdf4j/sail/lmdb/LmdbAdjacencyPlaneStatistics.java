@@ -19,7 +19,7 @@ import java.util.OptionalLong;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralDomain;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralHistogram;
 
 /**
  * Snapshot-owned exact quad and distinct-key counts for every covered predicate/plane. Base counts are immutable and
@@ -208,16 +208,16 @@ final class LmdbAdjacencyPlaneStatistics {
 		return baseIntegers != null;
 	}
 
-	LiteralDomain literalDomain(long predicate, LmdbStoreFormat format) {
+	LiteralHistogram literalHistogram(long predicate, LmdbStoreFormat format) {
 		if (baseIntegers == null) {
 			return null;
 		}
 		if (summaryLevels.length == 0) {
 			int ordinal = unsignedIndexOf(basePredicates, predicate);
-			return ordinal < 0 ? null : LmdbIntegerSums.literalDomain(baseIntegers.values, ordinal, format);
+			return ordinal < 0 ? null : LmdbIntegerSums.literalHistogram(baseIntegers.values, ordinal, format);
 		}
 		long[] total = new long[LmdbIntegerSums.WORDS];
-		return collectIntegers(predicate, total, 0) ? LmdbIntegerSums.literalDomain(total, 0, format) : null;
+		return collectIntegers(predicate, total, 0) ? LmdbIntegerSums.literalHistogram(total, 0, format) : null;
 	}
 
 	long objectKindCount(long predicate, int mask, boolean distinct) {

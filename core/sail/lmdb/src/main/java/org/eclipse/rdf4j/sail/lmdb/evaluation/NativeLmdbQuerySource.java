@@ -1625,12 +1625,33 @@ public interface NativeLmdbQuerySource {
 		/** Complete literal subset of a predicate. Nonliteral objects may still be present. */
 		@InternalUseOnly
 		record LiteralDomain(int tag, boolean validatedInline) {
+			@InternalUseOnly
+			public static LiteralDomain uniform(LiteralHistogram histogram) {
+				return histogram == null || Long.bitCount(histogram.tags()) != 1 ? null
+						: new LiteralDomain(Long.numberOfTrailingZeros(histogram.tags()), histogram.validatedInline());
+			}
+		}
+
+		/** Exact literal subset of the incoming snapshot. Borrowed only while this view is open. */
+		@InternalUseOnly
+		interface LiteralHistogram {
+			long tags();
+
+			boolean validatedInline();
+
+			long count(long selectedTags, boolean distinct);
+		}
+
+		/** Null if even one visible literal lacks an authoritative encoded tag. */
+		@InternalUseOnly
+		default LiteralHistogram literalHistogram() {
+			return null;
 		}
 
 		/** Null when no single encoded datatype covers every visible literal object. */
 		@InternalUseOnly
 		default LiteralDomain literalDomain() {
-			return null;
+			return LiteralDomain.uniform(literalHistogram());
 		}
 
 		/** Exact matching quads or physical object keys by term-kind mask, or -1 without complete coverage. */

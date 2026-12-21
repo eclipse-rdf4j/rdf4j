@@ -14,7 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.math.BigInteger;
 import java.util.Arrays;
 
-import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralDomain;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralHistogram;
 
 /** One accumulator per input range. Even a split object contributes exactly its own fragment's quad count. */
 final class LmdbIntegerSums {
@@ -22,8 +22,8 @@ final class LmdbIntegerSums {
 	// A signed 56-bit value times at most Long.MAX_VALUE quads fits in 119 bits.
 	// Keep paired statement and root contributions in the same snapshot-owned column.
 	private static final int KINDS = 6;
-	private static final int TAG_BITS = KINDS + 2 * ValueIds.TERM_KIND_TRIPLE;
-	private static final int INLINE = TAG_BITS + ValueIds.CORE_LITERAL_DATATYPE_BITS;
+	private static final int TAGS = KINDS + 2 * ValueIds.TERM_KIND_TRIPLE;
+	private static final int INLINE = TAGS + 2 * ((1 << ValueIds.CORE_LITERAL_DATATYPE_BITS) - 1);
 	private static final int ORDERED = INLINE + 1;
 	static final int WORDS = ORDERED + 1;
 	private final long[] sums;
@@ -50,13 +50,16 @@ final class LmdbIntegerSums {
 			target[index] += weight;
 			target[index + 1] += presence;
 		}
-		if (kind == ValueIds.TERM_KIND_LITERAL && presence != 0) {
-			// Count each set bit across distinct IDs. A zero (unclassified) tag prevents a nonzero
-			// unanimous tag. Multiplicity-only edits and continuation fragments leave the proof unchanged.
-			for (int bits = ValueIds.encodedCoreDatatypeTag(id); bits != 0; bits &= bits - 1) {
-				target[start + TAG_BITS + Integer.numberOfTrailingZeros(bits)] += presence;
+		if (kind == ValueIds.TERM_KIND_LITERAL) {
+			// Zero is unknown. Check both totals when consuming so an unclassified literal blocks
+			// specialization until its last occurrence disappears. Continuations still add weight.
+			int tag = ValueIds.encodedCoreDatatypeTag(id);
+			if (tag != 0) {
+				int index = start + TAGS + 2 * (tag - 1);
+				target[index] += weight;
+				target[index + 1] += presence;
 			}
-			if (ValueIds.isInlined(id)) {
+			if (presence != 0 && ValueIds.isInlined(id)) {
 				target[start + INLINE] += presence;
 				if (ValueIds.isOrderedInteger(id)) {
 					target[start + ORDERED] += presence;
@@ -93,7 +96,7 @@ final class LmdbIntegerSums {
 		}
 	}
 
-	static LiteralDomain literalDomain(long[] values, int ordinal, LmdbStoreFormat format) {
+	static LiteralHistogram literalHistogram(long[] values, int ordinal, LmdbStoreFormat format) {
 		int start = ordinal * WORDS;
 		long literals = values[start + KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1) + 1];
 		long inline = values[start + INLINE];
@@ -104,16 +107,35 @@ final class LmdbIntegerSums {
 				|| inline < literals && !format.usesCoreDatatypeLiteralReferences()) {
 			return null;
 		}
-		int tag = 0;
-		for (int bit = 0; bit < ValueIds.CORE_LITERAL_DATATYPE_BITS; bit++) {
-			long count = values[start + TAG_BITS + bit];
-			if (count == literals) {
-				tag |= 1 << bit;
-			} else if (count != 0) {
+		long statements = values[start + KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1)];
+		long tags = 0;
+		boolean validated = inline == literals;
+		for (int index = TAGS; index < INLINE; index += 2) {
+			long weight = values[start + index];
+			long keys = values[start + index + 1];
+			if (weight == 0 && keys == 0) {
+				continue;
+			}
+			if (keys <= 0 || weight < keys || keys > literals || weight > statements) {
 				return null;
 			}
+			tags |= 1L << (1 + (index - TAGS) / 2);
+			statements -= weight;
+			literals -= keys;
 		}
-		return tag == 0 ? null : new LiteralDomain(tag, inline == literals);
+		return statements == 0 && literals == 0 ? new Histogram(values, start, tags, validated) : null;
+	}
+
+	private record Histogram(long[] values, int start, long tags, boolean validatedInline) implements LiteralHistogram {
+		@Override
+		public long count(long selectedTags, boolean distinct) {
+			long result = 0;
+			for (long bits = selectedTags & tags; bits != 0; bits &= bits - 1) {
+				int tag = Long.numberOfTrailingZeros(bits);
+				result += values[start + TAGS + 2 * (tag - 1) + (distinct ? 1 : 0)];
+			}
+			return result;
+		}
 	}
 
 	static long kindCount(long[] values, int ordinal, int mask, boolean distinct, long population) {

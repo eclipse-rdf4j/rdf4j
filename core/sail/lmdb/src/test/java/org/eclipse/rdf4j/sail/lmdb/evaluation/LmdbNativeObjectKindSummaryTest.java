@@ -31,6 +31,78 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeObjectKindSummaryTest {
 	@Test
+	void mixedDatatypeCountsRespectWeightsAndSnapshotBoundaries(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		String datatype = query("isLiteral").replace("isLiteral(?o)", "DATATYPE(?o) = <" + XSD.INT + ">");
+		try (var actual = repo.getConnection();
+				var expected = generic.getConnection();
+				var pinned = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:kind");
+			var g = vf.createIRI("urn:g");
+			var integer = vf.createLiteral(1);
+			var wide = vf.createLiteral(1L);
+			var unknown = vf.createLiteral("value", vf.createIRI("urn:datatype"));
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				for (int i = 0; i < 2048; i++) {
+					con.add(s, p, vf.createLiteral(i));
+				}
+				con.add(s, p, integer, g);
+				con.add(s, p, wide);
+				con.add(s, p, g);
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			checkMixed(actual, expected, datatype);
+			checkMixed(actual, expected, datatype.replace(" = ", " != "));
+			checkMixed(actual, expected, datatype.replace(XSD.INT.stringValue(), XSD.DATE.stringValue()));
+			checkMixed(actual, expected, query("isNumeric"));
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var original = one(pinned, datatype);
+			for (var con : connections) {
+				con.begin();
+				con.remove(s, p, integer, g);
+				con.add(s, p, wide, g);
+				con.commit();
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkMixed(actual, expected, datatype);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			checkMixed(actual, expected, datatype);
+			assertThat(one(pinned, datatype)).isEqualTo(original);
+			pinned.commit();
+			for (var con : connections) {
+				con.add(s, p, unknown);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(one(actual, datatype)).isEqualTo(one(expected, datatype));
+			assertThat(plan(actual, datatype)).doesNotContain("objectDatatypeSummariesActual=");
+			for (var con : connections) {
+				con.remove(s, p, unknown);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkMixed(actual, expected, datatype);
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	private static void checkMixed(SailRepositoryConnection actual, SailRepositoryConnection expected, String query) {
+		assertThat(one(actual, query)).as(query).isEqualTo(one(expected, query));
+		assertThat(plan(actual, query)).as(query).contains("objectDatatypeSummariesActual=1");
+	}
+
+	@Test
 	void datatypeSurvivesInvalidLexicalFormButNumericProofRecoversOnlyAfterDeletion(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -76,8 +148,10 @@ class LmdbNativeObjectKindSummaryTest {
 			}
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 			checkSummary(actual, expected, datatype, false);
+			checkMixed(actual, expected, datatype);
 			AdjacencyEngagementTestAccess.foldHead(store);
 			checkSummary(actual, expected, datatype, false);
+			checkMixed(actual, expected, datatype);
 			for (var con : connections) {
 				con.remove(s, p, foreign);
 			}

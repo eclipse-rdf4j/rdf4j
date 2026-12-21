@@ -64,13 +64,14 @@ final class LmdbNativeObjectKindSummary {
 				if (view == null) {
 					return null;
 				}
-				int mask = proof == null ? filter.termKindFilter.acceptedKinds
-						: LmdbNativePredicateProof.acceptedKinds(proof, view);
-				if (mask < 0) {
+				var selection = proof == null
+						? new LmdbNativePredicateProof.Selection(filter.termKindFilter.acceptedKinds, null, 0)
+						: LmdbNativePredicateProof.classify(proof, view);
+				if (selection == null) {
 					return null;
 				}
-				long statements = weighted ? view.objectKindCount(mask, false) : 0;
-				long objects = distinct ? view.objectKindCount(mask, true) : 0;
+				long statements = weighted ? selection.count(view, false, false) : 0;
+				long objects = distinct ? selection.count(view, true, false) : 0;
 				if (statements < 0 || objects < 0) {
 					return null;
 				}
@@ -79,7 +80,9 @@ final class LmdbNativeObjectKindSummary {
 					result.addBinding(aggregate.name,
 							AggContext.integerLiteral(aggregate.distinct ? objects : statements));
 				}
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "objectKindSummariesActual", 1);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, selection.histogram() == null
+						? "objectKindSummariesActual"
+						: "objectDatatypeSummariesActual", 1);
 				return List.of(result);
 			}
 		}
