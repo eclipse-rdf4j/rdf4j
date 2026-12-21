@@ -3566,7 +3566,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			if (shared != null && shared.neighborsDecoded()) {
 				return new LmdbDecodedNativeAdjacency(csf, shared, base.keyDomain(basePredicateOrdinal, plane),
 						csf.quadCount(basePredicateOrdinal, plane), valueStore == null ? null : valueStore.getFormat(),
-						predicate, plane, LmdbObjectSummaryAdjacency.visibleStatistics(view, plane));
+						predicate, plane, LmdbObjectSummaryAdjacency.visibleStatistics(view, plane), base,
+						basePredicateOrdinal);
 			}
 		}
 		return bindRetainedAdjacency(view, predicate, basePredicateOrdinal, bySubject, explicit);

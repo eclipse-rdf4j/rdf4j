@@ -22,6 +22,8 @@ import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfAdaptiveMemoryTestAccess;
@@ -286,7 +288,91 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 				fixture.checkObjectProofs(refuse);
 				fixture.checkIntegerRanges(refuse);
 			}
+			checkLexicalPromotion(Path.of(args[2]).resolve("labels"), refuse);
 			System.out.println("PROMOTION_PROBE_COMPLETE refuse=" + refuse);
+		}
+	}
+
+	private static void checkLexicalPromotion(Path path, boolean refuse) throws Exception {
+		var sail = new LmdbStore(path.toFile(), new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(sail);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var subject = vf.createIRI("urn:s");
+			var labels = vf.createIRI("urn:labels");
+			connection.begin();
+			for (int i = 0; i < ROWS; i++) {
+				var label = vf.createLiteral("label-" + (1000 + i), i % 2 == 0 ? "en-gb" : "fr");
+				connection.add(subject, labels, label);
+				if (i % 4 == 0) {
+					connection.add(subject, labels, label, labels);
+				}
+			}
+			connection.commit();
+			var backing = sail.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.buildNowForTest()).isTrue();
+			long id = backing.valueStore().getId(labels);
+			long revision = backing.getTripleStore().getDataRevision();
+			for (int lifetime = 0; lifetime < 3; lifetime++) {
+				try (var view = direct.acquire(revision);
+						var incoming = direct.adjacency(view, id, false, true)) {
+					if (lifetime == 2) {
+						assertThat(incoming instanceof LmdbDecodedNativeAdjacency).isEqualTo(!refuse);
+					}
+					assertThat(incoming.languageCount("en-gb")).as("language weight at lifetime %s", lifetime)
+							.isEqualTo(768);
+					assertThat(incoming.languageCount("de")).isZero();
+					assertThat(incoming.lexicalLengthSum(-1)).isEqualTo(12800);
+					assertThat(incoming.lexicalPageCount()).isEqualTo(1);
+					assertThat(incoming.readLexicalBounds(0, new long[5])).isTrue();
+					long[] total = { 0 };
+					assertThat(incoming.visitLanguageCounts((tag, weight) -> total[0] += weight)).isTrue();
+					assertThat(total[0]).isEqualTo(1280);
+					assertThat(incoming.lexicalLengthSum(0)).isEqualTo(12800);
+					for (int round = 0; round < 4; round++) {
+						for (int i = 0; i < ROWS; i++) {
+							assertThat(incoming.find(incoming.keyAt(i))).isPositive();
+						}
+					}
+				}
+				direct.awaitAdaptiveAccelerationForTest();
+			}
+			var query = connection.prepareTupleQuery(
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:labels> ?o FILTER (LANG(?o) = 'en-gb') }");
+			try (var results = query.evaluate()) {
+				assertThat(results.next().getValue("n").stringValue()).isEqualTo("768");
+				assertThat(results.hasNext()).isFalse();
+			}
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("predicateLanguageCountsActual=1")
+					.doesNotContain("lexicalCountPagesActual=", "dictionaryBatchRootsActual=");
+			var projected = connection.prepareTupleQuery(
+					"SELECT (?o AS ?label) WHERE { ?s <urn:labels> ?o FILTER STRSTARTS(?o, 'other') }");
+			try (var results = projected.evaluate()) {
+				assertThat(results.hasNext()).isFalse();
+			}
+			assertThat(projected.explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalPagesRejectedActual=1", "nativeRowTermDomainEvaluationsActual=0");
+			try (var view = direct.acquire(revision);
+					var pinned = direct.adjacency(view, id, false, true)) {
+				connection.add(subject, labels, vf.createLiteral("other", "en-gb"));
+				direct.pauseApplierForTest(false);
+				try (var fresh = direct.acquire(backing.getTripleStore().getDataRevision());
+						var changed = direct.adjacency(fresh, id, false, true)) {
+					assertThat(changed.languageCount("en-gb")).isIn(-1L, 769L);
+					assertThat(pinned.languageCount("en-gb")).isEqualTo(768);
+				}
+				try (var results = projected.evaluate()) {
+					assertThat(results.next().getValue("label")).isEqualTo(vf.createLiteral("other", "en-gb"));
+					assertThat(results.hasNext()).isFalse();
+				}
+			}
+		} finally {
+			repo.shutDown();
 		}
 	}
 

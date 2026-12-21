@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.function.ObjLongConsumer;
+import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
@@ -21,7 +23,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.NativeAdjacency {
 	final LmdbStoreFormat format;
 
-	LmdbObjectSummaryAdjacency(LmdbStoreFormat format) {
+	final LmdbInMemoryAdjacencyIndex base;
+	final int plane;
+
+	LmdbObjectSummaryAdjacency(LmdbStoreFormat format, LmdbInMemoryAdjacencyIndex base, int plane) {
+		this.base = base;
+		this.plane = plane;
 		this.format = format;
 	}
 
@@ -159,4 +166,175 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	ObjectRangeCounts adjustRange(LmdbKeyRange.DirectionalBounds bounds, long roots, long quads, BigInteger[] sum) {
 		return new ObjectRangeCounts(roots, quads);
 	}
+
+	abstract long summaryOrdinal();
+
+	abstract long basePages();
+
+	// A decoded partition has no applicable changes. The direct adapter checks the overlay at its read cut.
+	boolean baseWeightsVisible() {
+		return base != null;
+	}
+
+	// -1 addresses the complete partition. -2 declines when the requested region cannot be shared.
+	long physicalPage(long page, int length) {
+		return base == null ? -2 : page;
+	}
+
+	@Override
+	public boolean readLexicalBounds(long page, long[] target) {
+		return lexicalBounds(page, target, false);
+	}
+
+	@Override
+	public boolean readLexicalGroup(long page, long[] target) {
+		page = physicalPage(page, LEXICAL_GROUP_PAGES);
+		return page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
+				&& base.lexicalGroup(summaryOrdinal(), plane, basePages(), page, target);
+	}
+
+	@Override
+	public boolean readIriBounds(long page, long[] target) {
+		page = physicalPage(page, 1);
+		return page >= 0 && base.iriBounds(summaryOrdinal(), plane, page, target);
+	}
+
+	@Override
+	public boolean iriPrefixGroup(long page, String prefix, long[] counts) {
+		page = physicalPage(page, LEXICAL_GROUP_PAGES);
+		return page >= 0
+				&& base.iriGroup(summaryOrdinal(), plane, basePages(), page, prefix, counts);
+	}
+
+	@Override
+	public boolean hasIriPrefix(String prefix) {
+		return base != null && base.hasIriPrefix(summaryOrdinal(), plane, prefix);
+	}
+
+	@Override
+	public int iriPrefixDecision(long page, String prefix) {
+		page = physicalPage(page, 1);
+		return page >= 0 ? base.iriPrefixDecision(summaryOrdinal(), plane, page, prefix) : 0;
+	}
+
+	@Override
+	public void publishIriPrefixDecision(long page, String prefix, int decision) {
+		page = physicalPage(page, 1);
+		if (page >= 0) {
+			base.publishIriPrefixDecision(summaryOrdinal(), plane, basePages(), page, prefix, decision);
+		}
+	}
+
+	@Override
+	public long iriPrefixWeight(long page, String prefix) {
+		page = physicalPage(page, 1);
+		return page >= 0 ? base.iriPrefixWeight(summaryOrdinal(), plane, page, prefix) : -1;
+	}
+
+	@Override
+	public void publishIriPrefixWeight(long page, String prefix, long matched) {
+		page = physicalPage(page, 1);
+		if (page >= 0) {
+			base.publishIriPrefixWeight(summaryOrdinal(), plane, basePages(), page, prefix, matched);
+		}
+	}
+
+	@Override
+	public long reduceLexicalRuns(long page, ToLongFunction<byte[]> reducer) {
+		page = physicalPage(page, 1);
+		byte[] runs = page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
+				? base.lexicalRuns(summaryOrdinal(), plane, basePages(), page)
+				: null;
+		return runs == null ? -1 : reducer.applyAsLong(runs);
+	}
+
+	private LmdbLanguageHistogram languages() {
+		return basePages() >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
+				&& baseWeightsVisible()
+						? base.languages(summaryOrdinal(), plane)
+						: null;
+	}
+
+	@Override
+	public long languageCount(String tag) {
+		var counts = languages();
+		return counts == null ? -1 : counts.count(tag);
+	}
+
+	@Override
+	public boolean visitLanguageCounts(ObjLongConsumer<String> visitor) {
+		var counts = languages();
+		if (counts == null) {
+			return false;
+		}
+		counts.visit(visitor);
+		return true;
+	}
+
+	private LmdbCharacterSummary characters() {
+		return basePages() >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane) && baseWeightsVisible()
+				? base.characters(summaryOrdinal(), plane)
+				: null;
+	}
+
+	@Override
+	public long trigramCount(long key) {
+		var summary = characters();
+		return summary == null ? -1 : summary.trigram(key);
+	}
+
+	@Override
+	public void publishTrigramCount(long key, long matches) {
+		var summary = characters();
+		if (summary != null) {
+			summary.learnTrigram(key, matches);
+		}
+	}
+
+	@Override
+	public long lexicalCharacterSum(int ascii, CharacterMeasure measure) {
+		var summary = characters();
+		return summary == null ? -1 : summary.sum(ascii, measure);
+	}
+
+	@Override
+	public long lexicalLengthSum(long page) {
+		if (page == -1) {
+			// Only the complete sum is independent of the overlay's physical page boundaries.
+			if (basePages() < 0 || !baseWeightsVisible()) {
+				return -1;
+			}
+		} else {
+			page = physicalPage(page, 1);
+		}
+		return page >= -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
+				? base.lexicalLengthSum(summaryOrdinal(), plane, basePages(), page)
+				: -1;
+	}
+
+	@Override
+	public long lexicalPageCount() {
+		return physicalPage(-1, 1) == -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
+				? base.lexicalPageCount(summaryOrdinal(), plane, basePages())
+				: -1;
+	}
+
+	@Override
+	public boolean incompatibleLexicalPage(long page) {
+		page = physicalPage(page, 1);
+		return page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
+				&& base.incompatibleLexicalPage(summaryOrdinal(), plane, basePages(), page);
+	}
+
+	@Override
+	public boolean publishLexicalBounds(long page, long[] bounds) {
+		return lexicalBounds(page, bounds, true);
+	}
+
+	private boolean lexicalBounds(long page, long[] bounds, boolean publish) {
+		page = physicalPage(page, 1);
+		return page >= -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
+				&& base.lexicalBounds(summaryOrdinal(), plane, basePages(), page, bounds, publish);
+	}
+
 }

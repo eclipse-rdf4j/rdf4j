@@ -44,7 +44,7 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 	private final ImmutablePagedQuadCsfIndex.KeyDomain keys;
 	private final long quadCount;
 	private final long predicate;
-	private final int plane;
+	private final long basePredicateOrdinal;
 	private final LmdbAdjacencyPlaneStatistics statistics;
 
 	/** Lazily allocated only for context/lower-bound consumers; neighbor-only generated kernels never pay for it. */
@@ -62,16 +62,16 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 	LmdbDecodedNativeAdjacency(ImmutablePagedQuadCsfIndex csf,
 			ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup, ImmutablePagedQuadCsfIndex.KeyDomain keys,
 			long quadCount, LmdbStoreFormat format) {
-		this(csf, lookup, keys, quadCount, format, 0L, -1, null);
+		this(csf, lookup, keys, quadCount, format, 0L, -1, null, null, -1L);
 	}
 
 	LmdbDecodedNativeAdjacency(ImmutablePagedQuadCsfIndex csf,
 			ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup, ImmutablePagedQuadCsfIndex.KeyDomain keys,
 			long quadCount, LmdbStoreFormat format, long predicate, int plane,
-			LmdbAdjacencyPlaneStatistics statistics) {
-		super(format);
+			LmdbAdjacencyPlaneStatistics statistics, LmdbInMemoryAdjacencyIndex base, long basePredicateOrdinal) {
+		super(format, base, plane);
 		this.predicate = predicate;
-		this.plane = plane;
+		this.basePredicateOrdinal = basePredicateOrdinal;
 		this.statistics = statistics;
 		this.csf = Objects.requireNonNull(csf, "csf");
 		this.lookup = Objects.requireNonNull(lookup, "lookup");
@@ -86,6 +86,16 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 	ImmutablePagedQuadCsfIndex.KeyDomain rangeKeys() {
 		// Binding this adapter proves there are no applicable overlays, even at an older snapshot.
 		return plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT ? keys : null;
+	}
+
+	@Override
+	long summaryOrdinal() {
+		return basePredicateOrdinal;
+	}
+
+	@Override
+	long basePages() {
+		return base == null ? -1 : keys.pageCount();
 	}
 
 	@Override

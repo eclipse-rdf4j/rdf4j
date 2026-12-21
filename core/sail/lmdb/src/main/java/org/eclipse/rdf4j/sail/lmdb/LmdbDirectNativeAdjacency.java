@@ -19,8 +19,6 @@ import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.function.LongBinaryOperator;
-import java.util.function.ObjLongConsumer;
-import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -70,7 +68,6 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	private static final int MATERIALIZE_WINDOW_EDGES = 4096;
 
 	private final LmdbAdjacencyReadView readView;
-	private final LmdbInMemoryAdjacencyIndex base;
 	private final LmdbAdjacencyOverlaySet overlays;
 	private final long snapshotRevision;
 	private final long lifetimeId;
@@ -80,7 +77,6 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	private boolean baseAbsent;
 	private long predicate;
 	private long basePredicateOrdinal;
-	private final int plane;
 	private ImmutablePagedQuadCsfIndex.KeyDomain baseKeys;
 	/** Index 0 is the base catalog; index i+1 is generation i's catalog of the retained state. */
 	private final LmdbAdjacencyArenaCatalog[] sources;
@@ -167,14 +163,12 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	LmdbDirectNativeAdjacency(LmdbAdjacencyReadView view, long predicate,
 			long basePredicateOrdinal, int plane, LmdbAdjacencyArenaCatalog[] sources, ContextCatalog contexts,
 			Executor adaptiveExecutor, LmdbStoreFormat format) {
-		super(format);
+		super(format, view.state().base(), plane);
 		this.readView = view;
-		this.base = view.state().base();
 		this.overlays = view.state().overlays();
 		this.snapshotRevision = view.snapshotRevision();
 		this.lifetimeId = view.lifetimeId();
 		this.applicableGenerationCount = applicableGenerationCount(overlays, snapshotRevision);
-		this.plane = plane;
 		this.sources = sources;
 		this.contexts = contexts;
 		this.adaptiveExecutor = Objects.requireNonNull(adaptiveExecutor, "adaptiveExecutor");
@@ -863,75 +857,6 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		return rootScanCursor(0, keyCount());
 	}
 
-	@Override
-	public boolean readLexicalBounds(long page, long[] target) {
-		return lexicalBounds(page, target, false);
-	}
-
-	@Override
-	public boolean readLexicalGroup(long page, long[] target) {
-		page = physicalPage(page, LEXICAL_GROUP_PAGES);
-		return page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				&& base.lexicalGroup(basePredicateOrdinal, plane, baseKeys.pageCount(), page, target);
-	}
-
-	@Override
-	public boolean readIriBounds(long page, long[] target) {
-		page = physicalPage(page, 1);
-		return page >= 0 && base.iriBounds(basePredicateOrdinal, plane, page, target);
-	}
-
-	@Override
-	public boolean iriPrefixGroup(long page, String prefix, long[] counts) {
-		page = physicalPage(page, LEXICAL_GROUP_PAGES);
-		return page >= 0
-				&& base.iriGroup(basePredicateOrdinal, plane, baseKeys.pageCount(), page, prefix, counts);
-	}
-
-	@Override
-	public boolean hasIriPrefix(String prefix) {
-		ensureOpen();
-		return baseKeys != null && (baseOnly || overlayPages() != null)
-				&& base.hasIriPrefix(basePredicateOrdinal, plane, prefix);
-	}
-
-	@Override
-	public int iriPrefixDecision(long page, String prefix) {
-		page = physicalPage(page, 1);
-		return page >= 0 ? base.iriPrefixDecision(basePredicateOrdinal, plane, page, prefix) : 0;
-	}
-
-	@Override
-	public void publishIriPrefixDecision(long page, String prefix, int decision) {
-		page = physicalPage(page, 1);
-		if (page >= 0) {
-			base.publishIriPrefixDecision(basePredicateOrdinal, plane, baseKeys.pageCount(), page, prefix, decision);
-		}
-	}
-
-	@Override
-	public long iriPrefixWeight(long page, String prefix) {
-		page = physicalPage(page, 1);
-		return page >= 0 ? base.iriPrefixWeight(basePredicateOrdinal, plane, page, prefix) : -1;
-	}
-
-	@Override
-	public void publishIriPrefixWeight(long page, String prefix, long matched) {
-		page = physicalPage(page, 1);
-		if (page >= 0) {
-			base.publishIriPrefixWeight(basePredicateOrdinal, plane, baseKeys.pageCount(), page, prefix, matched);
-		}
-	}
-
-	@Override
-	public long reduceLexicalRuns(long page, ToLongFunction<byte[]> reducer) {
-		page = physicalPage(page, 1);
-		byte[] runs = page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				? base.lexicalRuns(basePredicateOrdinal, plane, baseKeys.pageCount(), page)
-				: null;
-		return runs == null ? -1 : reducer.applyAsLong(runs);
-	}
-
 	// Count the whole latest-row index before visiting it. Counting just this predicate
 	// would already require a full walk, even when there are no matching changes.
 	private static final int MAX_RANGE_OVERLAY_ROWS = 256;
@@ -1015,101 +940,26 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		return visibleStatistics(readView, plane);
 	}
 
-	private boolean baseWeightsVisible() {
+	@Override
+	long summaryOrdinal() {
+		return basePredicateOrdinal;
+	}
+
+	@Override
+	long basePages() {
+		ensureOpen();
+		return baseKeys == null ? -1L : baseKeys.pageCount();
+	}
+
+	@Override
+	public boolean hasIriPrefix(String prefix) {
+		ensureOpen();
+		return baseKeys != null && (baseOnly || overlayPages() != null) && super.hasIriPrefix(prefix);
+	}
+
+	@Override
+	boolean baseWeightsVisible() {
 		return baseOnly || baseKeys != null && overlays.preservesRowWeights(snapshotRevision, plane, predicate);
-	}
-
-	private LmdbLanguageHistogram languages() {
-		ensureOpen();
-		return baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
-				&& baseWeightsVisible()
-						? base.languages(basePredicateOrdinal, plane)
-						: null;
-	}
-
-	@Override
-	public long languageCount(String tag) {
-		var counts = languages();
-		return counts == null ? -1 : counts.count(tag);
-	}
-
-	@Override
-	public boolean visitLanguageCounts(ObjLongConsumer<String> visitor) {
-		var counts = languages();
-		if (counts == null) {
-			return false;
-		}
-		counts.visit(visitor);
-		return true;
-	}
-
-	private LmdbCharacterSummary characters() {
-		ensureOpen();
-		return baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane) && baseWeightsVisible()
-				? base.characters(basePredicateOrdinal, plane)
-				: null;
-	}
-
-	@Override
-	public long trigramCount(long key) {
-		var summary = characters();
-		return summary == null ? -1 : summary.trigram(key);
-	}
-
-	@Override
-	public void publishTrigramCount(long key, long matches) {
-		var summary = characters();
-		if (summary != null) {
-			summary.learnTrigram(key, matches);
-		}
-	}
-
-	@Override
-	public long lexicalCharacterSum(int ascii, CharacterMeasure measure) {
-		var summary = characters();
-		return summary == null ? -1 : summary.sum(ascii, measure);
-	}
-
-	@Override
-	public long lexicalLengthSum(long page) {
-		if (page == -1) {
-			ensureOpen();
-			// Only the complete sum is independent of the overlay's physical page boundaries.
-			if (baseKeys == null || !baseWeightsVisible()) {
-				return -1;
-			}
-		} else {
-			page = physicalPage(page, 1);
-		}
-		return page >= -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				? base.lexicalLengthSum(basePredicateOrdinal, plane, baseKeys.pageCount(), page)
-				: -1;
-	}
-
-	@Override
-	public long lexicalPageCount() {
-		ensureOpen();
-		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
-				? base.lexicalPageCount(basePredicateOrdinal, plane, baseKeys.pageCount())
-				: -1;
-	}
-
-	@Override
-	public boolean incompatibleLexicalPage(long page) {
-		page = physicalPage(page, 1);
-		return page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				&& base.incompatibleLexicalPage(basePredicateOrdinal, plane, baseKeys.pageCount(), page);
-	}
-
-	@Override
-	public boolean publishLexicalBounds(long page, long[] bounds) {
-		return lexicalBounds(page, bounds, true);
-	}
-
-	private boolean lexicalBounds(long page, long[] bounds, boolean publish) {
-		page = physicalPage(page, 1);
-		return page >= -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				&& base.lexicalBounds(basePredicateOrdinal, plane, baseKeys.pageCount(), page, bounds, publish);
 	}
 
 	private LmdbOverlayPages overlayPages() {
@@ -1143,7 +993,8 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	/** Page -1 is the whole immutable plane. Never translate a miss into that special ordinal. */
-	private long physicalPage(long page, int length) {
+	@Override
+	long physicalPage(long page, int length) {
 		ensureOpen();
 		if (baseKeys == null) {
 			return -2;
