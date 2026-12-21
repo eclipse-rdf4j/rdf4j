@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Model;
@@ -60,6 +61,7 @@ import org.slf4j.LoggerFactory;
  * (a debug message is logged). Updates are not validated, this validator only checks the data that is currently in the
  * repository.
  */
+@Experimental
 public class ShaclRepositoryValidator {
 
 	private static final Logger logger = LoggerFactory.getLogger(ShaclRepositoryValidator.class);
