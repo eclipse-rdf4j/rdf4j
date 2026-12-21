@@ -537,6 +537,50 @@ class LmdbNativeValueRunAggregateTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@DefaultLocale("en")
+	void streamsFoldedCandidatesBeyondTheSmallResultBuffer(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var actual = repository.getConnection()) {
+			var vf = actual.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var item = vf.createIRI("urn:item");
+			var graph = vf.createIRI("urn:g");
+			actual.begin();
+			for (int i = 0; i < 262144; i++) {
+				String prefix = i < 4097 ? "HeLmEt" : i < 4102 ? "hel elm lme met" : "other";
+				actual.add(item, label, vf.createLiteral(prefix + i, "en"));
+			}
+			actual.add(item, label, vf.createLiteral("HeLmEt4096", "en"), graph);
+			actual.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = " WHERE { ?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
+			String select = "SELECT ?item ?label" + body;
+			try (var result = actual.prepareTupleQuery(select).evaluate()) {
+				var labels = result.stream().map(row -> row.getValue("label").stringValue()).toList();
+				assertThat(labels).hasSize(4098).allMatch(value -> value.startsWith("HeLmEt"));
+				assertThat(new HashSet<>(labels)).hasSize(4097);
+				assertThat(labels.stream().filter("HeLmEt4096"::equals).count()).isEqualTo(2);
+			}
+			String count = "SELECT (COUNT(*) AS ?n)" + body;
+			assertThat(languageCount(actual, count)).isEqualTo(4098);
+			for (String query : List.of(select, select + " LIMIT 1")) {
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(query)
+						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			}
+			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalCandidateScansActual=1", "predicatePostingCountsActual=1");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@DefaultLocale("en")
 	void largeIndividualPostingsStillDriveSelectiveFoldedSearch(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

@@ -271,7 +271,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		return true;
 	}
 
-	private LmdbCharacterSummary characters() {
+	final LmdbCharacterSummary characters() {
 		return basePages() >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane) && baseWeightsVisible()
 				? base.characters(summaryOrdinal(), plane)
 				: null;

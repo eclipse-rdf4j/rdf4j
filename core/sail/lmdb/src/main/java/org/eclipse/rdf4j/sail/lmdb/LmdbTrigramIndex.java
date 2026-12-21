@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -281,36 +282,26 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// Every list used for intersection must cover every matching object on this snapshot.
 	// A missing list contributes no constraint, even when some of its IDs are known.
 	// Null declines enumeration. Empty proves absence. Positive IDs require the original FILTER.
+	private static boolean supported(String needle, boolean lower) {
+		// Context-dependent lowercase expansion can break individual folded triples.
+		return !lower || needle.indexOf(0x307) < 0 && switch (Locale.getDefault().getLanguage()) {
+		case "tr", "az", "lt" -> false;
+		default -> true;
+		};
+	}
+
 	long[] candidates(String needle, boolean lower) {
-		// Default Unicode lowercasing can expand dotted capital I to i + combining dot.
-		// Single-scalar folding preserves every required triple except those containing that dot.
-		if (lower && (needle.indexOf(0x307) >= 0 || switch (Locale.getDefault().getLanguage()) {
-		case "tr", "az", "lt" -> true;
-		default -> false;
-		})) {
+		if (!supported(needle, lower)) {
 			return null;
 		}
 		long[] result = new long[POSTING_LIMIT];
 		long[] next = new long[POSTING_LIMIT];
-		Posting[] large = null;
-		int anchors = 0;
 		int size = -1, a = BEFORE_START, b = BEFORE_START;
 		for (int i = 0; i < needle.length();) {
 			int c = needle.codePointAt(i);
 			i += Character.charCount(c);
 			int last = folded(c);
 			int n = copyFolded(a, b, last, size < 0 ? result : next);
-			if (n < 0 && size < 0 && compatible && (a | b | last) >= 0) {
-				int position = foldedBase + (a * foldedWidth + b) * foldedWidth + last;
-				var block = blocks[position >>> SHIFT];
-				var posting = block == null ? null : block.postings[position & (WIDTH - 1)];
-				if (posting != null && posting.sealed != null) {
-					if (large == null) {
-						large = new Posting[4];
-					}
-					anchors = selectAnchor(large, anchors, posting);
-				}
-			}
 			a = b;
 			b = last;
 			if (n < 0) {
@@ -334,10 +325,47 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				break;
 			}
 		}
-		if (size < 0 && anchors > 1) {
-			size = intersect(large, anchors, result, next);
+		if (size < 0) {
+			var batches = candidateBatches(needle, lower, null);
+			if (batches == null) {
+				return null;
+			}
+			size = 0;
+			int n;
+			while ((n = batches.applyAsInt(next)) != 0) {
+				if (n < 0 || n > POSTING_LIMIT - size) {
+					return null;
+				}
+				System.arraycopy(next, 0, result, size, n);
+				size += n;
+			}
+			Arrays.sort(result, 0, size);
 		}
-		return size < 0 ? null : Arrays.copyOf(result, size);
+		return Arrays.copyOf(result, size);
+	}
+
+	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint) {
+		if (!compatible || !supported(needle, lower)) {
+			return null;
+		}
+		Posting[] large = new Posting[4];
+		int anchors = 0, a = BEFORE_START, b = BEFORE_START;
+		for (int i = 0; i < needle.length();) {
+			int c = needle.codePointAt(i);
+			i += Character.charCount(c);
+			int last = folded(c);
+			if ((a | b | last) >= 0) {
+				int position = foldedBase + (a * foldedWidth + b) * foldedWidth + last;
+				var block = blocks[position >>> SHIFT];
+				var posting = block == null ? null : block.postings[position & (WIDTH - 1)];
+				if (posting != null && posting.sealed != null) {
+					anchors = selectAnchor(large, anchors, posting);
+				}
+			}
+			a = b;
+			b = last;
+		}
+		return anchors > 1 ? new Batches(large, anchors, checkpoint) : null;
 	}
 
 	// Additional grams are optional constraints. Prefer the smallest complete input batches.
@@ -358,61 +386,82 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return count;
 	}
 
-	// Each drive batch is independent. Probe *all* segments of the other postings before
-	// eliminating any ID. A single oversized batch result declines before exposing any rows.
-	private static int intersect(Posting[] lists, int count, long[] output, long[] batch) {
-		long[] hits = new long[POSTING_LIMIT / Long.SIZE];
-		int used = 0;
-		Posting driver = lists[0];
-		var sealed = driver.sealed;
-		int size = driver.size;
-		System.arraycopy(driver.ids, 0, batch, 0, size);
-		while (true) {
-			Arrays.sort(batch, 0, size);
-			for (int i = 1; i < count && size > 0; i++) {
-				Arrays.fill(hits, 0);
-				Posting probe = lists[i];
-				for (int j = 0; j < probe.size; j++) {
-					hit(batch, size, probe.ids[j], hits);
-				}
-				for (var part = probe.sealed; part != null; part = part.previous) {
-					if (Thread.currentThread().isInterrupted()) {
-						return -1;
+	// Every driver segment owns its IDs minus those in earlier segments. A worker merge or
+	// a remove/reinsert can place the same ID in nonadjacent segments in arbitrary order.
+	private static final class Batches implements ToIntFunction<long[]> {
+		private final Posting[] lists;
+		private final int count;
+		private final Runnable checkpoint;
+		private final long[] hits = new long[POSTING_LIMIT / Long.SIZE];
+		private boolean tail = true;
+		private LmdbLexicalPostingBlock next;
+
+		Batches(Posting[] lists, int count, Runnable checkpoint) {
+			this.lists = lists;
+			this.count = count;
+			this.checkpoint = checkpoint;
+			next = lists[0].sealed;
+		}
+
+		@Override
+		public int applyAsInt(long[] batch) {
+			Posting driver = lists[0];
+			while (tail || next != null) {
+				boolean first = tail;
+				var current = next;
+				int size;
+				if (first) {
+					size = driver.size;
+					System.arraycopy(driver.ids, 0, batch, 0, size);
+					tail = false;
+				} else {
+					size = POSTING_LIMIT;
+					for (int j = 0; j < size; j++) {
+						batch[j] = current.id(j);
 					}
-					for (int j = 0; j < POSTING_LIMIT; j++) {
-						hit(batch, size, part.id(j), hits);
-					}
+					next = current.previous;
 				}
-				int retained = 0;
+				Arrays.sort(batch, 0, size);
+				int unique = 0;
 				for (int j = 0; j < size; j++) {
-					if ((hits[j >>> 6] & (1L << j)) != 0) {
-						batch[retained++] = batch[j];
+					if (unique == 0 || batch[unique - 1] != batch[j]) {
+						batch[unique++] = batch[j];
 					}
 				}
-				size = retained;
+				size = unique;
+				for (int i = first ? 1 : 0; i < count && size > 0; i++) {
+					Arrays.fill(hits, 0);
+					Posting probe = lists[i];
+					for (int j = 0; j < probe.size; j++) {
+						hit(batch, size, probe.ids[j], hits);
+					}
+					// Subtract only previously visited driver segments. Intersect all other lists in full.
+					var stop = i == 0 ? current : null;
+					for (var part = probe.sealed; part != stop; part = part.previous) {
+						if (checkpoint != null) {
+							checkpoint.run();
+						} else if (Thread.currentThread().isInterrupted()) {
+							return -1;
+						}
+						for (int j = 0; j < POSTING_LIMIT; j++) {
+							hit(batch, size, part.id(j), hits);
+						}
+					}
+					int retained = 0;
+					for (int j = 0; j < size; j++) {
+						boolean found = (hits[j >>> 6] & (1L << j)) != 0;
+						if (found == (i != 0)) {
+							batch[retained++] = batch[j];
+						}
+					}
+					size = retained;
+				}
+				if (size > 0) {
+					return size;
+				}
 			}
-			if (size > output.length - used) {
-				return -1;
-			}
-			System.arraycopy(batch, 0, output, used, size);
-			used += size;
-			if (sealed == null) {
-				break;
-			}
-			for (int j = 0; j < POSTING_LIMIT; j++) {
-				batch[j] = sealed.id(j);
-			}
-			sealed = sealed.previous;
-			size = POSTING_LIMIT;
+			return 0;
 		}
-		Arrays.sort(output, 0, used);
-		int distinct = 0;
-		for (int i = 0; i < used; i++) {
-			if (distinct == 0 || output[distinct - 1] != output[i]) {
-				output[distinct++] = output[i];
-			}
-		}
-		return distinct;
 	}
 
 	private static void hit(long[] batch, int size, long id, long[] hits) {

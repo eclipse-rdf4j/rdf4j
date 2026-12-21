@@ -26,6 +26,7 @@ import java.util.function.LongSupplier;
 import java.util.function.ObjLongConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToIntFunction;
 import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -1540,6 +1541,17 @@ public interface NativeLmdbQuerySource {
 		 */
 		@InternalUseOnly
 		default long[] lexicalCandidates(String needle, boolean lower) {
+			return null;
+		}
+
+		/**
+		 * Optional continuation for a search too large for one array. Each call fills the start of a 4096-ID buffer and
+		 * returns its size, or zero at exhaustion. The complete stream contains each candidate once. Only views
+		 * guaranteeing covered lookups until close may supply this cursor. The caller checks visibility and evaluates
+		 * the original expression. All storage is borrowed from this view or query-local.
+		 */
+		@InternalUseOnly
+		default ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
 			return null;
 		}
 

@@ -416,6 +416,12 @@ final class LmdbNativeLexicalPageBounds {
 							while (candidates.advance(view, row, slot, input.filter)) {
 								total = Math.addExact(total, candidates.weight());
 							}
+							// A complete streamed reduction replaces the scan that used to teach the exact
+							// literal count. Publish only after the full filter has checked every candidate.
+							if (candidates.streamed() && trigram != 0) {
+								row.cancellation.check();
+								view.publishTrigramCount(trigram, total);
+							}
 							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicatePostingCountsActual", 1);
 							return BigInteger.valueOf(total);
 						}

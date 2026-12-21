@@ -36,6 +36,40 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbLexicalAccumulatorTest {
 	@Test
+	void repeatedIdsAcrossSealedBatchesAreVerifiedOnlyOnce() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] word = "helmet".toCharArray();
+			for (int i = 1; i <= 8200; i++) {
+				index.add(i, word, word.length, 1);
+			}
+			// A repeated ID in the middle batch and two nonconsecutive entries in the tail.
+			for (long id : new long[] { 4100, 100, 4100, 8200 }) {
+				index.add(id, word, word.length, 1);
+			}
+			assertNull(index.candidates("helmet", true));
+			int[] polls = { 0 };
+			var stream = index.candidateBatches("helmet", true, () -> polls[0]++);
+			long[] ids = new long[4096];
+			boolean[] seen = new boolean[8201];
+			int n, total = 0;
+			while ((n = stream.applyAsInt(ids)) != 0) {
+				for (int i = 0; i < n; i++) {
+					int id = Math.toIntExact(ids[i]);
+					assertTrue(id > 0 && id <= 8200);
+					assertFalse(seen[id]);
+					seen[id] = true;
+				}
+				total += n;
+			}
+			assertEquals(8200, total);
+			assertTrue(polls[0] > 0);
+			assertEquals(0, stream.applyAsInt(ids));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void commonFoldedGramsRetainSmallIntersectionAcrossWorkers() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var first = LmdbTrigramIndex.create(account);

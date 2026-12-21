@@ -19,6 +19,7 @@ import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.function.LongBinaryOperator;
+import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -231,6 +232,13 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 
 	static long localOf(long kernelHandle) {
 		return kernelHandle & LOCAL_MASK;
+	}
+
+	@Override
+	public ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
+		ensureOpen();
+		var summary = characters();
+		return summary == null ? null : summary.candidateBatches(needle, lower, checkpoint);
 	}
 
 	@Override
