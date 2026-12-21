@@ -534,6 +534,48 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void countsUnseenTrigramsOnLargeIncomingDomains(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var actual = repository.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:gram");
+			String[] labels = { "comcom", "c.m", "c🐾m", "c\nm", "c\rm", "c\u0085m", "c\u2028m", "c\u2029m", "COM",
+					"aaaa" };
+			actual.begin();
+			for (int i = 0; i < 270000; i++) {
+				var s = vf.createIRI("urn:s" + (i % 100));
+				var object = vf.createLiteral(i + labels[i % labels.length], "en");
+				actual.add(s, p, object);
+				if (i % 10 == 0) {
+					actual.add(s, p, object, p);
+				}
+			}
+			actual.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String template = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:gram> ?o FILTER(%s) }";
+			long[] counts = { 54000, 108000, 27000, 0 };
+			int index = 0;
+			for (String expr : List.of("CONTAINS(?o,'com')", "REGEX(?o,'c.m')", "REGEX(?o,'aaa')",
+					"CONTAINS(?o,'xyz')")) {
+				String query = template.formatted(expr);
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(expr)
+						.contains("predicateTrigramCountsActual=1")
+						.doesNotContain("lexicalScanPagesActual=", "dictionaryBatchRootsActual=",
+								"structuralCountCopiedRowsActual=");
+				assertThat(languageCount(actual, query)).as(expr).isEqualTo(counts[index++]);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	void shortMembershipKeysPreserveOperationsCoercionsAndScalarBoundaries() {
 		var keys = new HashSet<Long>();
 		String max = Character.toString(Character.MAX_CODE_POINT);

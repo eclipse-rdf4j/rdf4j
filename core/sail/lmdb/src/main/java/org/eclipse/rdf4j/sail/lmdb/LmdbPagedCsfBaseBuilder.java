@@ -264,7 +264,7 @@ final class LmdbPagedCsfBaseBuilder {
 				}
 
 				if (!deferLexical) {
-					lexical.finish();
+					lexical.finish(csf);
 				}
 				validateSourceFamily(sourceFamily);
 				catalog = LmdbAdjacencyArenaCatalog.of(dictionaryArena, csf);

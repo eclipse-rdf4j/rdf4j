@@ -602,9 +602,15 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	}
 
 	private LmdbLanguageHistogram.Worker languageWorkers;
+	private ImmutablePagedQuadCsfIndex sealed;
+
+	private boolean collectTrigrams(int slot) {
+		return sealed != null && runsBudget.prefersCounts(sealed.keyDomain(slot / 4, slot % 4).keyCount());
+	}
 
 	private synchronized LmdbLanguageHistogram.Worker newLanguageWorker() {
-		languageWorkers = new LmdbLanguageHistogram.Worker(account, winners.length, languageWorkers);
+		languageWorkers = new LmdbLanguageHistogram.Worker(account, winners.length, languageWorkers,
+				this::collectTrigrams);
 		return languageWorkers;
 	}
 
@@ -841,7 +847,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		try {
 			publisher = Thread.ofPlatform().daemon().name("lmdb-lexical-publisher").start(() -> {
 				try {
-					finish();
+					finish(base.csfBase());
 					install(base, winners.length / 4);
 				} catch (IOException | RuntimeException | Error e) {
 					if (!Thread.currentThread().isInterrupted()) {
@@ -910,9 +916,14 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	}
 
 	void finish() throws IOException {
+		finish(null);
+	}
+
+	void finish(ImmutablePagedQuadCsfIndex index) throws IOException {
 		if (!enabled()) {
 			return;
 		}
+		sealed = index;
 		generationStart = System.nanoTime();
 		if (idle == 0 && !discarded && !mapIncomplete) {
 			prepareMerge();

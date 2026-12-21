@@ -26,6 +26,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
@@ -33,6 +34,50 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbLexicalAccumulatorTest {
+	@Test
+	void weightedTrigramsSurviveFoldCopiesAndDeclineIncompleteWorkers() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true);
+		long literal = ((long) 'c' << 42 | (long) 'o' << 21 | 'm') + 1;
+		long dot = Long.MIN_VALUE | (long) 'c' << 42 | (long) '.' << 21 | 'm';
+		char[] repeated = "comcom".toCharArray();
+		char[] supplementary = "c🐾m".toCharArray();
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, first, slot -> true)) {
+			var left = first.characters(1);
+			for (int i = 0; i < 65537; i++) {
+				left.add(repeated, repeated.length, 6, 2);
+			}
+			last.characters(1).add(supplementary, supplementary.length, 3, 500);
+			assertNull(last.combineCharacters(1, 131573));
+			try (var result = last.combineCharacters(1, 131574);
+					var pin = result.retain();
+					var fold = result.copyForFold(account)) {
+				assertTrue(account.chargedBytes(MemoryKind.LEXICAL_SEARCH) > 0);
+				assertEquals(131074, result.trigram(literal));
+				assertEquals(131574, result.trigram(dot));
+				fold.add(repeated, repeated.length, 6, -2);
+				fold.add(supplementary, supplementary.length, 3, 2);
+				assertEquals(131072, fold.trigram(literal));
+				assertEquals(131574, fold.trigram(dot));
+				assertEquals(131074, pin.trigram(literal));
+				account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				try (var refused = pin.copyForFold(account)) {
+					assertEquals(-1, refused.trigram(literal));
+					assertEquals(131574, refused.sum('c', CharacterMeasure.CONTAINS));
+				}
+				first.characters(2).add(repeated, repeated.length, 6, 1024);
+				account.clearRefusalForTest();
+				last.characters(2).add(repeated, repeated.length, 6, 1024);
+				try (var partial = last.combineCharacters(2, 2048)) {
+					assertFalse(partial.hasTrigrams());
+					assertEquals(-1, partial.trigram(dot));
+					assertEquals(2048, partial.sum('c', CharacterMeasure.CONTAINS));
+				}
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@Test
 	void characterWorkersRequireCoverageAndRefundRetainedSnapshots() {
 		var account = new LmdbAdjacencyMemoryAccount(32768);

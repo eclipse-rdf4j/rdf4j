@@ -52,6 +52,12 @@ final class LmdbLexicalRuns {
 			remaining = limit;
 		}
 
+		// Estimate pressure once per whole incoming predicate, independent of the worker's fragment size.
+		// Admission only. Neither the estimated 32 bytes per label nor key count proves coverage.
+		boolean prefersCounts(long keys) {
+			return keys >= 262144 && keys > limit / 32;
+		}
+
 		// Rank by charged bytes per dictionary lookup avoided. Require at least a twofold improvement
 		// before displacing an earlier page, so similar pages never churn as workers finish out of order.
 		private synchronized Charge reserve(long bytes, int bucket) {

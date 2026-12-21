@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.function.IntPredicate;
 import java.util.function.ObjLongConsumer;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -199,10 +200,16 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		private final LmdbLanguageHistogram[] slots;
 		private final LmdbCharacterSummary[] characters;
 		private final Worker next;
+		private final IntPredicate collectTrigrams;
 
 		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next) {
+			this(account, length, next, slot -> false);
+		}
+
+		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next, IntPredicate collectTrigrams) {
 			this.account = account;
 			this.next = next;
+			this.collectTrigrams = collectTrigrams;
 			directory = account.tryCharge(MemoryKind.BUILD_COUNTERS, 128L + 16L * length);
 			slots = directory == null ? null : new LmdbLanguageHistogram[length];
 			characters = directory == null ? null : new LmdbCharacterSummary[length];
@@ -224,6 +231,9 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			}
 			if (characters[slot] == null) {
 				characters[slot] = LmdbCharacterSummary.create(account, MemoryKind.BUILD_COUNTERS);
+				if (characters[slot] != null && collectTrigrams.test(slot)) {
+					characters[slot].enableTrigrams(account);
+				}
 			}
 			return characters[slot];
 		}
@@ -240,6 +250,9 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 						result = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
 						if (result == null) {
 							return null;
+						}
+						if (part.hasTrigrams()) {
+							result.enableTrigrams(account);
 						}
 					}
 					result.merge(part);
