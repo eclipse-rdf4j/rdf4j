@@ -1412,6 +1412,13 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
+		public void publishTrigramMatches(long page, long key, long[] mask, int rows) {
+			if (page >= 0 && page < pageCount()) {
+				delegate.publishTrigramMatches(fromPage + page, key, mask, rows);
+			}
+		}
+
+		@Override
 		public long reduceLexicalRuns(long page, ToLongFunction<byte[]> reducer) {
 			return page >= 0 && page < pageCount() ? delegate.reduceLexicalRuns(fromPage + page, reducer) : -1;
 		}

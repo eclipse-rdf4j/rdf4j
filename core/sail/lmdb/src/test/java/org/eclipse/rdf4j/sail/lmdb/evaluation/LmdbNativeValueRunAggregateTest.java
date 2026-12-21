@@ -454,6 +454,72 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "irAggregate,false", "irAggregateInterpreted,false", "irAggregateParallel,false",
+			"irAggregateParallelInterpreted,false", "irAggregateParallel,true" })
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
+	void learnsPositionsDuringFirstWeightedReduction(String strategy, boolean spill, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setValueOverlayEnabled(false)
+				.setDirectAdjacencyMaxBytes(spill ? 256L << 20 : 1L << 30));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:acquire");
+			String padding = spill ? "y".repeat(3000) : "";
+			connection.begin();
+			for (int i = 0; i < 4097; i++) {
+				var subject = vf.createIRI("urn:s" + i);
+				var label = vf.createLiteral((i % 2 == 0 ? "com" : "other") + i + padding + (i % 3 == 0 ? "x" : ""),
+						"en");
+				connection.add(subject, p, label);
+				if (i % 4 == 0) {
+					connection.add(subject, p, label, p);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String expression : List.of("CONTAINS(?o,'com')", "STRENDS(?o,'x')", "STRSTARTS(?o,'oth')")) {
+				String body = " WHERE { ?s <urn:acquire> ?o FILTER(" + expression + ") }";
+				var seed = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + body);
+				seed.setForcedLmdbExecutionStrategy(strategy);
+				assertThat(seed.explain(Explanation.Level.Telemetry).toString()).as(expression)
+						.contains(spill ? "dictionaryBatchRootsActual=" : "lexicalScanPagesActual=")
+						.doesNotContain("lexicalMembershipPagesActual=");
+				var projection = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s" + body);
+				projection.setForcedLmdbExecutionStrategy("irKernel");
+				assertThat(projection.explain(Explanation.Level.Telemetry).toString()).as(expression)
+						.contains("lexicalMembershipPagesActual=")
+						.doesNotContain("nativeIrValueFilterEvaluationsActual=");
+				int[] seen = new int[4097];
+				try (var rows = projection.evaluate()) {
+					while (rows.hasNext()) {
+						seen[Integer.parseInt(rows.next().getValue("s").stringValue().substring(5))]++;
+					}
+				}
+				int total = 0;
+				for (int i = 0; i < seen.length; i++) {
+					boolean match = expression.startsWith("CONTAINS") ? i % 2 == 0
+							: expression.startsWith("STRENDS") ? i % 3 == 0 : i % 2 == 1;
+					int weight = !match ? 0 : i % 4 == 0 ? 2 : 1;
+					assertThat(seen[i]).as("%s subject %s", expression, i).isEqualTo(weight);
+					total += weight;
+				}
+				assertPositionCount(seed, total);
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
 	@Test
 	void shortMembershipKeysPreserveOperationsCoercionsAndScalarBoundaries() {
 		var keys = new HashSet<Long>();
@@ -1235,12 +1301,10 @@ class LmdbNativeValueRunAggregateTest {
 					try (var result = forced.evaluate()) {
 						assertThat(result.next().getValue("c").stringValue()).as(query).isEqualTo(operation[2]);
 					}
-					// The preceding literal CONTAINS populated the same positions as unflagged REGEX.
-					boolean seeded = operation[1].equals("FILTER REGEX(?o, 'xyz')");
-					boolean structural = execution.equals(LmdbNativeStructuralCount.SERIAL)
+					// Both IR and structural counts can learn a complete short filter during evaluate().
+					boolean reuse = !refuse
 							&& (operation[1].contains("'xyz'") || operation[1].contains("'x.z'")
 									|| operation[1].contains("'^100'") || operation[1].contains("'🌲z'"));
-					boolean reuse = !refuse && (seeded || structural);
 					assertThat(forced.explain(Explanation.Level.Telemetry).toString()).as(query)
 							.contains("nativeExecutionPath=" + execution)
 							.containsPattern(

@@ -262,6 +262,7 @@ final class NativeLexicalOps {
 		private final int dot;
 		private final byte[] label = new byte[kind == Kind.ENDS ? 255 : 4096];
 		private long[] output;
+		private int maskRows;
 
 		private PageReducer(byte[] bytes, int dot) {
 			this.bytes = bytes;
@@ -269,21 +270,36 @@ final class NativeLexicalOps {
 		}
 
 		boolean filter(NativeLmdbQuerySource.NativeAdjacency view, long ordinal, long[] weights) {
-			output = weights;
+			return reducePage(view, ordinal, weights, 0) >= 0;
+		}
+
+		long reducePage(NativeLmdbQuerySource.NativeAdjacency view, long ordinal, long[] target, int rows) {
+			output = target;
+			maskRows = rows;
 			try {
-				return view.reduceLexicalRuns(ordinal, this) >= 0;
+				return view.reduceLexicalRuns(ordinal, this);
 			} finally {
 				output = null;
+				maskRows = 0;
 			}
 		}
 
 		@Override
 		public long applyAsLong(byte[] data) {
-			return reduce(data, bytes, dot, output, label);
+			return reduce(data, bytes, dot, output, label, maskRows);
 		}
 	}
 
-	private long reduce(byte[] data, byte[] bytes, int dot, long[] output, byte[] label) {
+	// A zero mask size requests ordinary per-root weights. Positive sizes request packed acceptance.
+	private static void record(long[] output, int maskRows, int row, long contribution) {
+		if (maskRows == 0) {
+			output[row] = contribution;
+		} else if (row < maskRows && contribution != 0) {
+			output[row >>> 6] |= 1L << row;
+		}
+	}
+
+	private long reduce(byte[] data, byte[] bytes, int dot, long[] output, byte[] label, int maskRows) {
 		int row = 0;
 		long sum = 0;
 		int untilCheck = 0;
@@ -322,7 +338,7 @@ final class NativeLexicalOps {
 				}
 				int contribution = matchedPrefix == bytes.length ? weight : 0;
 				if (output != null) {
-					output[row++] = contribution;
+					record(output, maskRows, row++, contribution);
 				}
 				sum += contribution;
 				untilCheck -= size + prefix + 1;
@@ -343,7 +359,7 @@ final class NativeLexicalOps {
 						&& (shared == 0 || Arrays.equals(label, prefix - shared, prefix, bytes, 0, shared));
 				int contribution = match ? weight : 0;
 				if (output != null) {
-					output[row++] = contribution;
+					record(output, maskRows, row++, contribution);
 				}
 				sum += contribution;
 				untilCheck -= size + prefix + 1;
@@ -373,11 +389,11 @@ final class NativeLexicalOps {
 			// Each page has an int-sized quad count and each contribution is at most the int-sized label length.
 			long weighted = (long) contribution * weight;
 			if (output != null) {
-				output[row++] = weighted;
+				record(output, maskRows, row++, weighted);
 			}
 			sum += weighted;
 		}
-		return sum;
+		return maskRows == 0 || row == maskRows ? sum : -1;
 	}
 
 	private static int first(byte[] data, int at, int end, byte[] bytes, int dot) {

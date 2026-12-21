@@ -26,6 +26,7 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.model.vocabulary.FN;
@@ -49,6 +50,40 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 class LmdbNativePagePredicateTest {
+	@Test
+	void onlyCompleteWeightedScansPublishPositionsAtTheOriginalPage() {
+		var layout = new NativeSlotLayout(Map.of("v", 0), null);
+		layout.freeze(List.of("v"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var view = mock(NativeAdjacency.class);
+		when(view.pageCount()).thenReturn(12L);
+		var window = new LmdbNativeKernelPartitions.PageWindowView(view, 7, 10);
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowCount()).thenReturn(2);
+		when(page.quadCount()).thenReturn(3L);
+		// The complete page has weight-two 'y' and weight-one 'x'. First omit a row, then supply one too many.
+		byte[][] data = { { 5, 2, 'x' }, { 5, 2, 'x', 4, 'x', 4, 'x' }, { 5, 2, 'y', 4, 'x' } };
+		when(view.reduceLexicalRuns(anyLong(), any())).thenAnswer(call -> {
+			long ordinal = call.getArgument(0);
+			ToLongFunction<byte[]> reducer = call.getArgument(1);
+			return reducer.applyAsLong(data[(int) ordinal - 7]);
+		});
+		long[] words = { -1L };
+		try (var program = LmdbNativePageProgram.create(window, row, null)) {
+			program.membership(73, words);
+			program.scan(NativeLexicalOps.contains("x"), mock(NativeBooleanFilter.class));
+			assertThat(program.reducedWeight(0, page)).isNegative();
+			program.finishPage();
+			assertThat(program.reducedWeight(1, page)).isNegative();
+			program.finishPage();
+			verify(view, never()).publishTrigramMatches(anyLong(), anyLong(), any(), anyInt());
+			assertThat(program.reducedWeight(2, page)).isEqualTo(1);
+			assertThat(words).containsExactly(2L);
+			verify(view).publishTrigramMatches(9, 73, words, 2);
+			verify(view, times(3)).reduceLexicalRuns(anyLong(), any());
+		}
+	}
+
 	@Test
 	void denseLearnedCountsReadOnlyRejectedWeights() {
 		var layout = new NativeSlotLayout(Map.of("v", 0), null);

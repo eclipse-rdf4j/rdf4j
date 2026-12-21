@@ -818,7 +818,18 @@ final class LmdbNativeValueCodec {
 			return true;
 		}
 
-		long reduce(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor page, RowState row) {
+		private long[] matches;
+
+		long reduce(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor page, RowState row, long[] mask) {
+			matches = mask;
+			try {
+				return reducePage(page, row);
+			} finally {
+				matches = null;
+			}
+		}
+
+		private long reducePage(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor page, RowState row) {
 			sum = 0;
 			int rows = page.rowCount();
 			for (int start = 0; start < rows;) {
@@ -827,7 +838,8 @@ final class LmdbNativeValueCodec {
 				if (count <= 0 || count > ids.length || count > rows - start) {
 					return -1;
 				}
-				if (!visit(count)) {
+				offset = start;
+				if (!visit(count) || next != count) {
 					return -1;
 				}
 				start += count;
@@ -864,8 +876,12 @@ final class LmdbNativeValueCodec {
 				accepted[offset + next++] = literal.result != 0;
 				return true;
 			}
-			long weight = weights[next++];
 			int value = literal.result;
+			if (matches != null && value != 0) {
+				int index = offset + next;
+				matches[index >>> 6] |= 1L << index;
+			}
+			long weight = weights[next++];
 			if (value > 0 && weight > (Long.MAX_VALUE - sum) / value) {
 				return false;
 			}
