@@ -827,3 +827,107 @@ allows one additional 1,024-root page to be rebuilt at split and
 requires one lookup at merge. Existing readers retain the old counts.
 A lagging dictionary, unproven identity or an unmatched fragment
 without a corresponding logical root can still require fallback.
+
+## Follow-up on mixed case, longer filters and maintenance
+
+These experiments follow the [full rerun](semantic-rerun.md). They use
+local stores and no HTTP server. The full rerun's timings predate these
+changes.
+
+### Label searches
+
+Use the first 1,048,576 RDFS label statements from the same Truthy input,
+preserving original N-Triples lines. The sample SHA-256 is
+`31961913cfd41b6bea8a628b28be324f54b6db1bd0ad5d900fe7ee3ec14bcda8`.
+Use JDK 25, five active processors, 1–3 GiB heap, two lexical workers,
+SPOC/POSC, PREFER and a 256 MiB adjacency limit. Use a fresh store and JVM
+for each process, alternating 622553e927 (A) and 4680cbbc2c (B)
+in ABBA order. Rebuild six times and report the median of the final five.
+Before the extra probes, run the three regex-3 queries 24 times each,
+rotating their order. These are warm data with previously unseen filters.
+
+Run the 14 needles below in order with the label COUNT query from the
+full rerun. Use unflagged REGEX for needles containing a dot and CONTAINS
+otherwise. For each, evaluate once, then three immediate repeats, then a
+separate telemetry explanation. All 224 timed probe counts matched direct
+checks on the sample, including statement multiplicity. The list gives
+the expected counts in parentheses.
+
+    Com (1444), COM (4), C.m (4193), zxyzzq (0), zxy (0), t.e (25911),
+    University (182), scientific (1), ComCom (0), Amsterdam (99),
+    AmsterdamX (0), zzzzzz (0), Cat (1711), cOm (0)
+
+| Process | First requests summed (ms) | Sum of repeat medians (ms) | Median rebuild (ms) | Lexical search bytes |
+| --- | ---: | ---: | ---: | ---: |
+| A1 | 553.17 | 165.26 | 154.07 | 182,712 |
+| B1 | 218.58 | 15.88 | 173.45 | 5,299,648 |
+| B2 | 208.00 | 19.12 | 179.37 | 5,299,648 |
+| A2 | 403.24 | 121.03 | 145.30 | 182,712 |
+
+First-use Com fell from 114–170 ms to 1.25–1.35 ms. For zxyzzq the
+range fell from 46–63 ms to 1.18–1.76 ms. The sample has no zxy,
+whereas the full dataset has three matching statements. A separate
+fixture tests nonempty intersections, repeated substrings and false
+candidates. Common triples still require work. University took 136–148 ms
+on B versus 34–50 ms on A. Fixed probe order moves the first expensive
+scan in the process, so the comparison includes initialization effects.
+
+The index counts case-sensitive ASCII letter triples and single-dot
+patterns on admitted incoming predicates. For a longer substring it
+intersects complete lists of up to four object IDs per literal triple.
+Survivors require a visibility check, the full filter and the current
+statement weight. An overflowed list supplies no negative evidence.
+Complete unrestricted counts of four to ten ASCII alphanumeric characters
+can also be learned on the current snapshot. This optimization targets
+global counts. Its measured costs and gains cannot be extrapolated to
+arbitrary projections, Unicode case folding or the full store.
+
+### Fold allocation and retention
+
+Using the write fixture above, run ten warmups and 100 measured swaps per
+fresh JVM. Take JVM-wide thread allocation deltas around commit, wait and
+explicit fold separately. Compare active readers, two inactive pinned
+readers and released pins. Report process quantiles separately in both
+orders. This measures heap allocation across threads. Live charges come
+from the adjacency account.
+
+In the first 16 processes, compare the original f3d3797f93 control with
+622553e927, then isolate trigram maintenance by disabling that table alone
+in a diagnostic build. A further variant reserves, allocates and releases
+an empty table during folding. With active readers the table accounts for
+182,672–182,696 of the extra 182,944–182,952 median bytes per fold.
+The empty table reproduced the allocation within 40 bytes. It changed
+fold p95 by −20 and +69 microseconds relative to disabling the table.
+Latency outliers also occurred without the table and without pins.
+
+The second comparison used 12 fresh processes with the new index and
+its storage integration over 622553e927 versus unchanged 622553e927.
+The index shares immutable 128-entry blocks and copies touched blocks
+during a fold. Each pair below reports candidate minus control in
+microseconds, forward and reverse order.
+
+| Reader state | Commit p95 | Commit p99 | Fold p95 | Fold p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Two active | −90.9 / −94.3 | −223.0 / +33.0 | −2.1 / +15.6 | −34.3 / −34.3 |
+| Two idle pins | −227.8 / −156.4 | −1,680.4 / −259.9 | +14.4 / −32.9 | −2,549.9 / +12.0 |
+| Pins released | −23.1 / −6.5 | +57.5 / −136.9 | +5.7 / +84.3 | −31.9 / +36.4 |
+
+Median heap allocation per fold fell by 115,200–118,288 bytes. The extra
+charge for two pinned revisions fell from 438,382 to 212,350 bytes. This
+fixture has very few distinct triples of letters. The more varied sample
+above uses considerably more memory. All 28 processes returned their
+tracked charges on shutdown. These runs support allocation and retention
+attribution. They do not establish a stable percentage of tail latency
+caused by either factor.
+
+### Variable comparisons
+
+Run LmdbNativePackedFilterTest and LmdbNativeKernelIrEmitterTest. The
+two-input specialization extends ordered integers to certified inline
+decimals with scales 0–4, float and double including mixed promotion,
+short strings, and compatible packed date, dateTime or dateTimeStamp
+values with the same explicit offset. Both operand encodings and the
+combined scale mask participate in generated code identity. The tests
+compare result bags with MemoryStore across all six comparisons, both
+operand directions and row and aggregate strategies. Grouped parallel
+cases cover equality. Incompatible domains retain general evaluation.
