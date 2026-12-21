@@ -51,6 +51,11 @@ class LmdbLexicalMembershipTest {
 					assertThat(positions.copyMatches(mask, size - 1)).isFalse();
 					assertThat(positions.copyMatches(new long[mask.length - 1], size)).isFalse();
 					assertThat(positions.copyMatches(mask, size)).isTrue();
+					assertThat(positions.decision(-1)).isZero();
+					assertThat(positions.decision(size)).isZero();
+					for (int i = 0; i < size; i++) {
+						assertThat(positions.decision(i)).isEqualTo(expected[i] > 0 ? 1 : -1);
+					}
 					for (int i = 0; i < mask.length * 64; i++) {
 						assertThat((mask[i >>> 6] & (1L << i)) != 0).isEqualTo(i < size && expected[i] > 0);
 					}

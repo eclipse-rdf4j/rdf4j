@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -1297,6 +1298,10 @@ final class LmdbNativeFactorizedRows {
 		final int[] valueQuadPos;
 		final NativeBooleanFilter[] filters;
 		final boolean rejectNullContext;
+		private boolean checkedMembership;
+		private long trigram;
+		private NativeLmdbQuerySource.NativeAdjacency incoming;
+		private LmdbQueryMemoryManager.Reservation membershipMemory;
 		final HashMap<GroupKey, TailResult> memo = new HashMap<>();
 		final GroupKey probeKey;
 		FactorizedTail.MemoBudget memoBudget;
@@ -1323,6 +1328,27 @@ final class LmdbNativeFactorizedRows {
 			this.filters = filters;
 			this.rejectNullContext = rejectNullContext;
 			this.probeKey = new GroupKey(new long[keySlots.length]);
+		}
+
+		private void openProbe(RowState row) throws IOException {
+			if (probe == null) {
+				probe = row.source.newProbe(row.cursorCancellation());
+			}
+			if (checkedMembership) {
+				return;
+			}
+			checkedMembership = true;
+			if (filters.length != 1 || !pattern.o.hasSlot() || pattern.o.isConstant()
+					|| Arrays.binarySearch(freshSlots, pattern.o.slot) < 0) {
+				return;
+			}
+			trigram = LmdbNativeStructuralFilter.learnedTrigram(pattern, filters[0], row);
+			if (trigram != 0) {
+				membershipMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L);
+				if (membershipMemory != null) {
+					incoming = probe.adjacency(pattern.p.constant, false);
+				}
+			}
 		}
 
 		TailResult result(RowState row, LmdbNativeFactorizedRows owner) throws IOException {
@@ -1417,9 +1443,7 @@ final class LmdbNativeFactorizedRows {
 			if (!ensureEnumScratch(initialCapacity)) {
 				return TailResult.REFUSED;
 			}
-			if (probe == null) {
-				probe = row.source.newProbe(row.cursorCancellation());
-			}
+			openProbe(row);
 			long count = 0L;
 			try (PatternCursor cursor = pattern.openRaw(row, probe)) {
 				while (true) {
@@ -1645,9 +1669,7 @@ final class LmdbNativeFactorizedRows {
 			if (lexical != null) {
 				return collectLexical(row);
 			}
-			if (probe == null) {
-				probe = row.source.newProbe(row.cursorCancellation());
-			}
+			openProbe(row);
 			try (PatternCursor cursor = pattern.openRaw(row, probe)) {
 				boolean existsOnly = role == ROLE_EXISTS;
 				// without per-quad checks an existence probe needs exactly one record
@@ -1690,6 +1712,14 @@ final class LmdbNativeFactorizedRows {
 				for (int j = 0; j < freshSlots.length && ok; j++) {
 					ok = row.bind(freshSlots[j], buffer[base + freshQuadPos[j]]);
 				}
+				if (ok && incoming != null) {
+					int decision = incoming.trigramDecision(trigram, row.slots[pattern.o.slot]);
+					if (decision != 0) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipProbesActual", 1);
+						filters[0].recordPageOutcome(decision > 0, 1);
+						return decision > 0;
+					}
+				}
 				for (int f = 0; f < filters.length && ok; f++) {
 					ok = filters[f].accept(row);
 				}
@@ -1727,6 +1757,8 @@ final class LmdbNativeFactorizedRows {
 					failure = addCloseFailure(failure, problem);
 				}
 			}
+			incoming = null;
+			failure = KernelRuntime.closeResource(membershipMemory, failure);
 			failure = closeFilters(filters, failure);
 			int ownedReservedEntries = reservedEntries;
 			long ownedReservedValues = reservedValues;

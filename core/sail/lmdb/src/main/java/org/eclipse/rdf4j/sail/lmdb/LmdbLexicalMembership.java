@@ -145,6 +145,16 @@ final class LmdbLexicalMembership {
 			}
 		}
 
+		int decision(int row) {
+			if (row < 0 || row >= rows) {
+				return 0;
+			}
+			boolean match = rejected == null
+					? majority != (Arrays.binarySearch(exceptions, (short) row) >= 0)
+					: (rejected[row >>> 6] & (1L << row)) == 0;
+			return match ? 1 : -1;
+		}
+
 		double rejectedFraction() {
 			if (rejected == null) {
 				return (majority ? exceptions.length : rows - exceptions.length) / (double) rows;

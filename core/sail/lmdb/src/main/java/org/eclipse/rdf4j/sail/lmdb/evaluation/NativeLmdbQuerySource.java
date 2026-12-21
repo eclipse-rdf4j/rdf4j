@@ -1780,6 +1780,12 @@ public interface NativeLmdbQuerySource {
 			return false;
 		}
 
+		/** Positive accepts the object, negative rejects it, zero requires the original FILTER. */
+		@InternalUseOnly
+		default int trigramDecision(long key, long object) {
+			return 0;
+		}
+
 		/** Offer a complete page of FILTER acceptance bits. Implementations must not retain the scratch array. */
 		@InternalUseOnly
 		default void publishTrigramMatches(long page, long key, long[] mask, int rows) {

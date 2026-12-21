@@ -157,6 +157,61 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(strings = { "ask", "join" })
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnedPositionsReachWitnessAndJoinFilters(String shape, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			connection.begin();
+			for (int i = 0; i < 8192; i++) {
+				connection.add(vf.createIRI("urn:s" + (i % 32)), label,
+						vf.createLiteral((i >= 8160 ? "com" : "other") + i, "en"));
+			}
+			for (int i = 0; i < 4; i++) {
+				connection.add(vf.createIRI("urn:s" + i), vf.createIRI("urn:gate"), vf.createIRI("urn:g"));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String needle : List.of("zzz", "com")) {
+				String body = "?s <urn:label> ?o FILTER(CONTAINS(?o,'" + needle + "'))";
+				var seed = (SailTupleQuery) connection
+						.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { " + body + " }");
+				seed.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+				boolean found = needle.equals("com");
+				assertPositionCount(seed, found ? 32 : 0);
+				if (shape.equals("ask")) {
+					var ask = connection.prepareBooleanQuery("ASK WHERE { " + body + " }");
+					assertThat(ask.evaluate()).isEqualTo(found);
+					assertThat(ask.explain(Explanation.Level.Telemetry).toString())
+							.contains("lexicalMembershipPagesActual=")
+							.doesNotContain("nativeIrValueFilterEvaluationsActual=")
+							.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+				} else {
+					var join = (SailTupleQuery) connection.prepareTupleQuery(
+							"SELECT ?s WHERE { ?s <urn:gate> ?g . " + body + " }");
+					try (var rows = join.evaluate()) {
+						assertThat(rows.stream().count()).isEqualTo(found ? 4 : 0);
+					}
+					assertThat(join.explain(Explanation.Level.Telemetry).toString())
+							.contains("lexicalMembershipProbesActual=")
+							.doesNotContain("nativeIrValueFilterEvaluationsActual=")
+							.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")

@@ -55,6 +55,18 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		return new LmdbNativeStructuralFilter(slot, plan, accepted, null);
 	}
 
+	/** Probe eligibility only. The reader still needs an exact membership decision at every position. */
+	static long learnedTrigram(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
+		if (row.source == null || !pattern.p.isConstant() || !pattern.o.hasSlot()
+				|| !filter.capabilities().replaySafe()) {
+			return 0;
+		}
+		var single = tryCreate(LmdbNativeStructuralPlan.inspect(filter), pattern.o.slot);
+		var operation = single == null ? null : single.pageOperation();
+		long key = operation == null ? 0 : operation.trigramKey();
+		return key != 0 && row.source.estimatedTrigramRejection(pattern.p.constant, key) > 0 ? key : 0;
+	}
+
 	NativeLexicalOps pageOperation() {
 		if (!lexical()) {
 			return null;

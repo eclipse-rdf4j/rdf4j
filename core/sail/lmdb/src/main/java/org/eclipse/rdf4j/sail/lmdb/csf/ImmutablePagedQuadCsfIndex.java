@@ -5831,6 +5831,17 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return pageStart(start + owner.partitionSize(partition)) - pageStart(start);
 		}
 
+		/** Partition-local page in the high word and row in the low word, or -1 for an absent key. */
+		@InternalUseOnly
+		public long findPageRow(long key, LookupCursor cursor) {
+			long reference = owner.findLocalReferenceByPartition(partition, key, cursor);
+			if (reference == 0) {
+				return -1L;
+			}
+			int page = unpackPageId(reference) - pageStart(owner.partitionStart(partition));
+			return ((long) page << 32) | unpackLocalRow(reference);
+		}
+
 		/** Translate a partition-local page to the start of its physical shard without opening the payload. */
 		@InternalUseOnly
 		public long shardStartPage(long page) {

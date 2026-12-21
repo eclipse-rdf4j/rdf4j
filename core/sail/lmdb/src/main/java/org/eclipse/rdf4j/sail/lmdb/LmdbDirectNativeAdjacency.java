@@ -941,6 +941,20 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	public int trigramDecision(long key, long object) {
+		ensureOpen();
+		if (!baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+			return 0;
+		}
+		long coordinate = baseKeys.findPageRow(object, searchContext.csfCursor());
+		if (coordinate < 0) {
+			return 0;
+		}
+		var positions = base.trigramPositions(basePredicateOrdinal, plane, coordinate >>> 32, key);
+		return positions == null ? 0 : positions.decision((int) coordinate);
+	}
+
+	@Override
 	long summaryOrdinal() {
 		return basePredicateOrdinal;
 	}

@@ -45,6 +45,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	private long remaining;
 	private int mark = -1;
 	private long[] batchEntrySlots;
+	private long[] matches;
+	private long matchedWeight;
 	private boolean all;
 	private boolean closed;
 	private int tick;
@@ -71,7 +73,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		}
 		boolean bySubject = mask == (1L << pattern.s.slot);
 		var predicate = LmdbNativePagePredicate.compile(filter, bySubject ? pattern.s.slot : pattern.o.slot);
-		if (predicate == null || bySubject && predicate.iriPrefix() == null) {
+		long trigram = bySubject ? 0 : LmdbNativeStructuralFilter.learnedTrigram(pattern, filter, row);
+		if (bySubject ? predicate == null || predicate.iriPrefix() == null : predicate == null && trigram == 0) {
 			return null;
 		}
 		var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L);
@@ -85,7 +88,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 			cursor.probe = row.source.newProbe(row.cursorCancellation());
 			cursor.view = cursor.probe.adjacency(pattern.p.constant, bySubject);
 			if (!LmdbNativeDistinctRootCount.eligible(cursor.view)
-					|| predicate.requiresLexicalBounds() && predicate.iriPrefix() == null
+					|| predicate != null && predicate.requiresLexicalBounds() && predicate.iriPrefix() == null
 							&& !LmdbNativePagePredicate.hasBounds(cursor.view)) {
 				return null;
 			}
@@ -96,6 +99,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 			cursor.program = LmdbNativePageProgram.create(cursor.view, row, predicate);
 			if (cursor.program == null) {
 				return null;
+			}
+			if (trigram != 0) {
+				cursor.program.membership(trigram, new long[16]);
 			}
 			if (row.runtimePlan != null) {
 				row.runtimePlan.adjacencyAccessAt(LmdbNativeExplain.describe(pattern, row.layout))
@@ -148,6 +154,16 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		while (true) {
 			while (nextRow == rows) {
 				row.cursorCancellation().checkpointNow();
+				if (matches != null) {
+					if (matchedWeight > 0) {
+						filter.recordPageOutcome(true, matchedWeight);
+					}
+					if (matchedWeight < pages.quadCount()) {
+						filter.recordPageOutcome(false, pages.quadCount() - matchedWeight);
+					}
+					matches = null;
+					matchedWeight = 0;
+				}
 				program.finishPage();
 				int consumed = program.tryAdvanceShard(pages, false);
 				if (consumed < 0) {
@@ -167,9 +183,19 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 				}
 				all = decision > 0;
 				rows = pages.rowCount();
+				matches = all ? null : program.matchingRows(ordinal - 1, rows);
 				nextRow = 0;
 			}
 			row.cancellation.poll(tick++);
+			if (matches != null) {
+				long bits = matches[nextRow >>> 6] & (-1L << nextRow);
+				if (bits == 0) {
+					nextRow = Math.min(rows, (nextRow | 63) + 1);
+					continue;
+				}
+				nextRow = (nextRow & ~63) + Long.numberOfTrailingZeros(bits);
+				matchedWeight += pages.rowQuadCount(nextRow);
+			}
 			int index = nextRow++;
 			root = pages.rowAt(index);
 			if (program.onlyIris()) {
@@ -178,11 +204,12 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 				if (!accepted) {
 					continue;
 				}
-			} else if (!all) {
+			} else if (!all && matches == null) {
 				int saved = row.mark();
 				try {
 					boolean accepted = row.bind(bySubject ? pattern.s.slot : pattern.o.slot, root)
 							&& filter.acceptRun(row, pages.rowQuadCount(index));
+					program.observeRootFilter(index, accepted);
 					program.observeFilter(root, accepted);
 					if (!accepted) {
 						continue;
