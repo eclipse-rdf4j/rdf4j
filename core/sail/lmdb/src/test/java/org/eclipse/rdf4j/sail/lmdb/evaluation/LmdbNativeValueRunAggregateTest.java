@@ -374,6 +374,86 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "irAggregate,true", "irAggregate,false", "irAggregateInterpreted,true",
+			"irAggregateInterpreted,false", "irAggregateParallel,true", "irAggregateParallel,false",
+			"irAggregateParallelInterpreted,true", "irAggregateParallelInterpreted,false" })
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
+	void reducesLearnedMasksInGroupedAndGlobalCounts(String strategy, boolean grouped, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:label");
+			connection.begin();
+			for (int i = 0; i < 4097; i++) {
+				var label = vf.createLiteral((i % 3 == 0 ? "com" : "other") + i + (i % 5 == 0 ? "x" : ""), "en");
+				for (int j = 0; j < 2; j++) {
+					var subject = vf.createIRI("urn:s" + (2 * i + j));
+					connection.add(subject, p, label);
+					if (j == 0 && i % 4 == 0) {
+						connection.add(subject, p, label, p);
+					}
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String a = "CONTAINS(?o,'com')";
+			String b = "STRENDS(?o,'x')";
+			for (String filter : List.of(a, b, a + " || " + b)) {
+				String body = " WHERE { ?s <urn:label> ?o FILTER(" + filter + ") }";
+				String count = "SELECT (COUNT(*) AS ?n)" + body;
+				int[] expected = new int[8194];
+				int total = 0;
+				for (int i = 0; i < 4097; i++) {
+					if ((!filter.equals(b) && i % 3 == 0) || (!filter.equals(a) && i % 5 == 0)) {
+						expected[2 * i] = i % 4 == 0 ? 2 : 1;
+						expected[2 * i + 1] = 1;
+						total += expected[2 * i] + 1;
+					}
+				}
+				if (filter.equals(a) || filter.equals(b)) {
+					var seed = (SailTupleQuery) connection.prepareTupleQuery(count);
+					seed.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+					assertPositionCount(seed, total);
+				}
+				var query = (SailTupleQuery) connection.prepareTupleQuery(grouped
+						? "SELECT ?s (COUNT(*) AS ?n)" + body + " GROUP BY ?s"
+						: count);
+				query.setForcedLmdbExecutionStrategy(strategy);
+				if (grouped) {
+					try (var rows = query.evaluate()) {
+						while (rows.hasNext()) {
+							var result = rows.next();
+							int index = Integer.parseInt(result.getValue("s").stringValue().substring(5));
+							assertThat(expected[index]).isPositive();
+							assertThat(result.getValue("n").stringValue()).isEqualTo(Integer.toString(expected[index]));
+							expected[index] = 0;
+						}
+					}
+					assertThat(expected).containsOnly(0);
+				} else {
+					assertPositionCount(query, total);
+				}
+				assertThat(query.explain(Explanation.Level.Telemetry).toString()).as(filter)
+						.contains("lexicalMembershipPagesActual=")
+						.doesNotContain("lexicalScanPagesActual=", "dictionaryBatchRootsActual=",
+								"nativeIrValueFilterEvaluationsActual=");
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
 	@Test
 	void shortMembershipKeysPreserveOperationsCoercionsAndScalarBoundaries() {
 		var keys = new HashSet<Long>();
@@ -1155,9 +1235,12 @@ class LmdbNativeValueRunAggregateTest {
 					try (var result = forced.evaluate()) {
 						assertThat(result.next().getValue("c").stringValue()).as(query).isEqualTo(operation[2]);
 					}
-					boolean reuse = !refuse && execution.equals(LmdbNativeStructuralCount.SERIAL)
+					// The preceding literal CONTAINS populated the same positions as unflagged REGEX.
+					boolean seeded = operation[1].equals("FILTER REGEX(?o, 'xyz')");
+					boolean structural = execution.equals(LmdbNativeStructuralCount.SERIAL)
 							&& (operation[1].contains("'xyz'") || operation[1].contains("'x.z'")
 									|| operation[1].contains("'^100'") || operation[1].contains("'🌲z'"));
+					boolean reuse = !refuse && (seeded || structural);
 					assertThat(forced.explain(Explanation.Level.Telemetry).toString()).as(query)
 							.contains("nativeExecutionPath=" + execution)
 							.containsPattern(

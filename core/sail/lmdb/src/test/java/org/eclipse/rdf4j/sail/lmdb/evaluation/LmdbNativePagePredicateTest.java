@@ -14,9 +14,11 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.inlined.Values.packLiteral;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -47,6 +49,46 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 class LmdbNativePagePredicateTest {
+	@Test
+	void denseLearnedCountsReadOnlyRejectedWeights() {
+		var layout = new NativeSlotLayout(Map.of("v", 0), null);
+		layout.freeze(List.of("v"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var view = mock(NativeAdjacency.class);
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowCount()).thenReturn(65);
+		when(page.quadCount()).thenReturn(70L);
+		when(page.rowQuadCount(anyInt())).thenAnswer(call -> {
+			int index = call.getArgument(0);
+			assertThat(index).isBetween(0, 64);
+			return index == 63 ? 6L : 1L;
+		});
+		long[] words = { Long.MAX_VALUE, 1L };
+		when(view.copyTrigramMatches(0, 73, words, 65)).thenReturn(true);
+		var filter = mock(NativeBooleanFilter.class);
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.membership(73, words);
+			program.scan(NativeLexicalOps.contains("com"), filter);
+			assertThat(program.reducedWeight(0, page)).isEqualTo(64);
+			verify(filter).recordPageOutcome(true, 64);
+			verify(filter).recordPageOutcome(false, 6);
+			verify(page, times(1)).rowQuadCount(anyInt());
+			verify(page).rowQuadCount(63);
+			words[0] = -1L;
+			assertThat(program.reducedWeight(0, page)).isEqualTo(70);
+			words[1] = 0L;
+			assertThat(program.reducedWeight(0, page)).isEqualTo(69);
+			verify(page).rowQuadCount(64);
+			words[0] = 0L;
+			assertThat(program.reducedWeight(0, page)).isZero();
+			when(page.quadCount()).thenReturn(65L);
+			words[0] = -1L;
+			assertThat(program.reducedWeight(0, page)).isEqualTo(64);
+			verify(page, times(2)).rowQuadCount(anyInt());
+			verify(view, never()).reduceLexicalRuns(anyLong(), any());
+		}
+	}
+
 	@Test
 	void incompleteAndSaturatedTagCountsRequireExactFallback() {
 		var predicate = compile(

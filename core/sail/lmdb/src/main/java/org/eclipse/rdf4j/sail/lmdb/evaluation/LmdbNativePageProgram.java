@@ -89,12 +89,18 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public long[] matchingRows(long pageOrdinal, int count) {
+		return loadMatches(pageOrdinal, count, true) >= 0 ? mask : null;
+	}
+
+	// Return the exact number of accepted roots, or -1 on a miss. Only row enumeration
+	// supplies a complete sequence of individual outcomes from which we can learn.
+	private int loadMatches(long pageOrdinal, int count, boolean capture) {
 		if (mask == null || count <= 0 || count > mask.length * Long.SIZE) {
-			return null;
+			return -1;
 		}
 		if (tree != null) {
 			if (!tree.load(view, pageOrdinal, count, inputs, 0)) {
-				return null;
+				return -1;
 			}
 			int words = (count + 63) >>> 6;
 			if (generated != null) {
@@ -104,10 +110,12 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 				tree.combine(inputs, 0, words);
 			}
 		} else if (!view.copyTrigramMatches(pageOrdinal, trigram, mask, count)) {
-			capturePage = pageOrdinal;
-			captureRows = count;
-			captured = 0;
-			return null;
+			if (capture) {
+				capturePage = pageOrdinal;
+				captureRows = count;
+				captured = 0;
+			}
+			return -1;
 		}
 		learning = null;
 		membershipPages++;
@@ -117,7 +125,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		}
 		membershipAccepted += hits;
 		membershipRejected += count - hits;
-		return mask;
+		return hits;
 	}
 
 	@Override
@@ -153,24 +161,35 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
-		if (tree != null && matchingRows(pageOrdinal, page.rowCount()) != null) {
-			long weight = 0;
+		int hits = mask == null || scanFilter == null ? -1 : loadMatches(pageOrdinal, page.rowCount(), false);
+		if (hits >= 0) {
 			int rows = page.rowCount();
-			boolean unit = rows == page.quadCount();
-			for (int offset = 0; offset < rows; offset += Long.SIZE) {
-				row.cancellation.poll(offset >>> 6);
-				long bits = mask[offset >>> 6];
-				if (unit) {
-					weight += Long.bitCount(bits);
-				} else {
+			long quads = page.quadCount();
+			long weight = hits;
+			if (hits == rows) {
+				weight = quads;
+			} else if (hits != 0 && rows != quads) {
+				// This is a complete acceptance mask. Count the smaller side using the current page's weights.
+				boolean subtract = hits > rows / 2;
+				weight = 0;
+				for (int offset = 0; offset < rows; offset += Long.SIZE) {
+					row.cancellation.poll(offset >>> 6);
+					long bits = mask[offset >>> 6];
+					if (subtract) {
+						int lanes = Math.min(Long.SIZE, rows - offset);
+						bits = ~bits & (-1L >>> (Long.SIZE - lanes));
+					}
 					while (bits != 0) {
 						weight += page.rowQuadCount(offset + Long.numberOfTrailingZeros(bits));
 						bits &= bits - 1;
 					}
 				}
+				if (subtract) {
+					weight = quads - weight;
+				}
 			}
 			scanFilter.recordPageOutcome(true, weight);
-			scanFilter.recordPageOutcome(false, page.quadCount() - weight);
+			scanFilter.recordPageOutcome(false, quads - weight);
 			return weight;
 		}
 		if (scan == null) {
