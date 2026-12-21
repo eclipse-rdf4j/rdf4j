@@ -415,6 +415,12 @@ final class LmdbNativePredicateProof {
 			return depth == 0 ? null : negate(singleInput(not.delegate, slot, depth - 1));
 		}
 		if (condition instanceof BooleanCombinationFilter binary) {
+			if (depth == MAX_LOGIC_DEPTH) {
+				var members = new NativeScalarPlan.CalendarMembers(binary.conjunction);
+				if (collectCalendarMembers(binary, slot, members)) {
+					return members.proof(depth);
+				}
+			}
 			return depth == 0 ? null
 					: combine(binary.conjunction, singleInput(binary.left, slot, depth - 1),
 							singleInput(binary.right, slot, depth - 1));
@@ -431,6 +437,21 @@ final class LmdbNativePredicateProof {
 			return null;
 		}
 		return comparisonProof(value, op);
+	}
+
+	private static boolean collectCalendarMembers(NativeBooleanFilter filter, int slot,
+			NativeScalarPlan.CalendarMembers members) {
+		var condition = LmdbNativeStructuralPlan.inspect(filter);
+		if (condition instanceof BooleanCombinationFilter binary) {
+			return members.branch(binary.conjunction)
+					&& collectCalendarMembers(binary.left, slot, members)
+					&& collectCalendarMembers(binary.right, slot, members);
+		}
+		if (condition instanceof FragmentTruthFilter fragment) {
+			condition = fragment.exactFilter();
+		}
+		return condition instanceof LmdbNativeCompiledBoolean compiled && compiled.scalarPlan() != null
+				&& compiled.scalarPlan().collectCalendarMembers(slot, members);
 	}
 
 	private static boolean encodable(String label) {

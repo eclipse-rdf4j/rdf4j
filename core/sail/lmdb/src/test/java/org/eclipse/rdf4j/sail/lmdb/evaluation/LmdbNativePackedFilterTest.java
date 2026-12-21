@@ -187,6 +187,11 @@ class LmdbNativePackedFilterTest {
 			for (String filter : List.of("YEAR(?o) = 2020", "MONTH(?o) IN (1, 2, 3, 2)", "DAY(?o) >= 15",
 					"3.5 > HOURS(?o)", "MINUTES(?o) <= 30", "SECONDS(?o) != 15.250",
 					"MINUTES(?o) IN (59, 64, -34, 30.001)", "MONTH(?o) NOT IN (3, 12, 1.1)",
+					"YEAR(?o) NOT IN (1950,1951,2014,2015,2039)",
+					"2019 != YEAR(?o) && YEAR(?o) != 2022 && 2021 != YEAR(?o) && 2023 != YEAR(?o) && 2024 != YEAR(?o)",
+					"YEAR(?o) = 2024 || MONTH(?o) = 2", "YEAR(?o) != 2019 && YEAR(?o) = 2024",
+					"YEAR(?o) = 2019 || YEAR(?o) = 2020 || YEAR(?o) = 2021 || YEAR(?o) = 2022 || YEAR(?o) = 2023",
+					"SECONDS(?o) NOT IN (0, 0.060, 0.120, 15.250, 15.251, 59.999)",
 					"YEAR(?o) IN (1000,1100,1200,1300,1400,1500,1600,2020)",
 					"YEAR(?o) IN (1956, 2019, 2019.0, 2020.5)", "YEAR(?o) IN (1961, 2024)",
 					"YEAR(?o) NOT IN (2020, 2024, -1, 9000)", "YEAR(?o) IN (2019, 2084, 2024)",
@@ -220,6 +225,8 @@ class LmdbNativePackedFilterTest {
 			}
 			for (String filter : List.of("YEAR(?o) = 2020E0", "MONTH(?o) NOT IN (2, \"invalid\")",
 					"YEAR(?o) IN (1000,1100,1200,1300,1400,1500,1600,1700,2020)",
+					"YEAR(?o) NOT IN (2020, 2019, 2018, 2017, 2024E0)",
+					"YEAR(?o) NOT IN (2017, 2018, 2019, 2020, MONTH(?o))",
 					"YEAR(?o) IN (2019, 2020E0)", "SECONDS(?o) NOT IN (0, 1 / 0)",
 					"MONTH(?o) IN (12, 1 / 0)", "MONTH(?o) IN (1, DAY(?o))")) {
 				String text = "SELECT ?o WHERE { ?s <urn:when> ?o FILTER (" + filter + ") }";
