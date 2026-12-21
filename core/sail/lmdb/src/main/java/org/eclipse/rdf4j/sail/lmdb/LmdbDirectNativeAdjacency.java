@@ -1069,6 +1069,13 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public CalendarTotals calendarTotals() {
+		var statistics = objectStatistics();
+		return statistics == null || format == null || !format.inlinesLiterals()
+				|| format.getVersion() != LmdbStoreFormat.CURRENT_VERSION ? null : statistics.calendarTotals(predicate);
+	}
+
+	@Override
 	public BigDecimal decimalSum(boolean distinct) {
 		var statistics = objectStatistics();
 		return statistics == null || format == null || !format.inlinesLiterals()

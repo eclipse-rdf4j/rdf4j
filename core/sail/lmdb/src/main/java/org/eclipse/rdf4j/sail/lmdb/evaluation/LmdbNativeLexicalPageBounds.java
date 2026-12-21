@@ -17,7 +17,9 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
@@ -102,11 +104,13 @@ final class LmdbNativeLexicalPageBounds {
 
 	// A cached total is usable only for a complete, unrestricted domain. Filtered, partial and disjoint
 	// worker domains may still reduce individual pages via the shared kernel page program.
-	record LexicalSum(BigInteger value, String path) {
+	record ExtensionTotal(BigInteger value, String path) {
 	}
 
-	static LexicalSum lexicalSum(ExtensionPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
-		if (aggregates.length != 1 || aggregates[0].kind != AggKind.SUM || aggregates[0].distinct
+	static ExtensionTotal extensionTotal(ExtensionPlan input, AggregateSpec[] aggregates, RowState row)
+			throws IOException {
+		if (aggregates.length != 1 || aggregates[0].distinct
+				|| aggregates[0].kind != AggKind.SUM && aggregates[0].kind != AggKind.COUNT
 				|| aggregates[0].resultDemand != NativeAggregateResultDemand.FULL_VALUE
 				|| input.copies.length != 1 || input.copies[0].targetSlot != aggregates[0].slot
 				|| !(input.arg instanceof PatternPlan pattern) || !LmdbNativeValueRunExtrema.unrestricted(pattern)
@@ -114,9 +118,14 @@ final class LmdbNativeLexicalPageBounds {
 			return null;
 		}
 		var binding = new LmdbNativeKernelBindings.BindHook(input.copies[0], new int[] { pattern.o.slot });
+		if (!binding.registerInput || binding.scalarPlan().dependencyMask() != (1L << pattern.o.slot)) {
+			return null;
+		}
 		var recipe = binding.lexicalInteger();
-		if (!binding.registerInput || recipe == null
-				|| recipe.slot() != pattern.o.slot || binding.scalarPlan().dependencyMask() != (1L << recipe.slot())) {
+		if (recipe == null) {
+			return calendarTotal(binding.scalarPlan(), pattern, aggregates[0].kind, row);
+		}
+		if (aggregates[0].kind != AggKind.SUM || recipe.slot() != pattern.o.slot) {
 			return null;
 		}
 		var measure = recipe.operation().characterMeasure();
@@ -136,7 +145,7 @@ final class LmdbNativeLexicalPageBounds {
 						return null;
 					}
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateCharacterSumsActual", 1);
-					return new LexicalSum(BigInteger.valueOf(sum), "adjacencyLexicalCharacter");
+					return new ExtensionTotal(BigInteger.valueOf(sum), "adjacencyLexicalCharacter");
 				}
 				// An exact whole-domain sum requires neither key enumeration nor a merged page directory.
 				long total = view == null ? -1 : view.lexicalLengthSum(-1);
@@ -151,7 +160,41 @@ final class LmdbNativeLexicalPageBounds {
 						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLengthSumsActual", 1);
 					}
 				}
-				return new LexicalSum(BigInteger.valueOf(total), "adjacencyLexicalLength");
+				return new ExtensionTotal(BigInteger.valueOf(total), "adjacencyLexicalLength");
+			}
+		}
+	}
+
+	private static ExtensionTotal calendarTotal(NativeScalarPlan plan, PatternPlan pattern, AggKind kind,
+			RowState row) throws IOException {
+		if (!(plan.expression() instanceof FunctionCall call) || call.getArgs().size() != 1
+				|| !(call.getArgs().getFirst() instanceof Var var) || var.hasValue()
+				|| plan.frozenSlotResolver().slot(var.getName()) != pattern.o.slot
+				|| !LmdbNativeFunctionLibrary.inlineFastPathEnabled()
+				|| LmdbNativeFunctionLibrary.entry(call) == null) {
+			return null;
+		}
+		String uri = call.getURI();
+		boolean year = FN.YEAR_FROM_DATETIME.stringValue().equals(uri);
+		boolean month = FN.MONTH_FROM_DATETIME.stringValue().equals(uri);
+		boolean zone = FN.TIMEZONE_FROM_DATETIME.stringValue().equals(uri);
+		if (kind == AggKind.COUNT ? !zone : !year && !month && !FN.DAY_FROM_DATETIME.stringValue().equals(uri)) {
+			return null;
+		}
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
+			if (memory == null) {
+				return null;
+			}
+			row.cancellation.check();
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var view = probe.adjacency(pattern.p.constant, false)) {
+				var totals = view == null ? null : view.calendarTotals();
+				if (totals == null) {
+					return null;
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "calendarSummariesActual", 1);
+				return new ExtensionTotal(zone ? BigInteger.valueOf(totals.withTimezone())
+						: year ? totals.years() : month ? totals.months() : totals.days(), "adjacencyCalendarSummary");
 			}
 		}
 	}

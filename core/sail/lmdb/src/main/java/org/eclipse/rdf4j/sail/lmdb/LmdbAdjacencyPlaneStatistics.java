@@ -20,6 +20,7 @@ import java.util.OptionalLong;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CalendarTotals;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralExceptions;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralHistogram;
 
@@ -254,6 +255,15 @@ final class LmdbAdjacencyPlaneStatistics {
 		long[] total = new long[LmdbIntegerSums.WORDS];
 		return collectIntegers(predicate, total) ? LmdbIntegerSums.kindCount(total, 0, mask, distinct, population)
 				: -1;
+	}
+
+	CalendarTotals calendarTotals(long predicate) {
+		if (baseIntegers == null) {
+			return null;
+		}
+		long[] row = new long[LmdbIntegerSums.WORDS];
+		return collectIntegers(predicate, row) ? LmdbIntegerSums.calendarTotals(row,
+				quadCount(predicate, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT)) : null;
 	}
 
 	BigDecimal decimalSum(long predicate, boolean distinct) {

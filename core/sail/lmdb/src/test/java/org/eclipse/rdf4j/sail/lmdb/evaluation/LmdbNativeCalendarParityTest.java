@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.util.List;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -27,10 +28,14 @@ import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -44,6 +49,85 @@ class LmdbNativeCalendarParityTest {
 	private static final IRI FIRST = VF.createIRI("urn:calendar:first");
 	private static final IRI SECOND = VF.createIRI("urn:calendar:second");
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
+
+	@Test
+	void localFieldTotalsFollowVisibleWeightsAndTimezonePresence(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var old = VF.createLiteral("2024-01-01T00:01:00+14:00", XSD.DATETIME);
+		var next = VF.createLiteral("2023-12-31T23:59:59-10:00", XSD.DATETIME);
+		var invalid = VF.createLiteral("2024-02-29T12:34:56", XSD.DATETIMESTAMP);
+		var external = VF.createLiteral("1234567890-02-03T04:05:06.123456-05:30", XSD.DATETIME);
+		var graph = VF.createIRI("urn:g");
+		String query = "SELECT (%s AS ?n) WHERE { ?s <urn:calendar:value> ?o }";
+		try (var actual = repo.getConnection();
+				var generic = oracle.getConnection();
+				var pinned = repo.getConnection()) {
+			var connections = List.of(actual, generic);
+			for (var con : connections) {
+				con.begin();
+				con.add(FIRST, PREDICATE, old);
+				con.add(SECOND, PREDICATE, VF.createLiteral("2020-02-29", XSD.DATE));
+				con.add(SECOND, PREDICATE, VF.createLiteral("2020-03-01T00:00:00.00Z", XSD.DATETIMESTAMP));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var year = query.formatted("SUM(YEAR(?o))");
+			var original = result(pinned, year);
+			for (int step = 0; step <= 7; step++) {
+				for (var con : connections) {
+					con.begin();
+					switch (step) {
+					case 1 -> {
+						con.remove(FIRST, PREDICATE, old);
+						con.add(FIRST, PREDICATE, next);
+					}
+					case 2 -> con.add(FIRST, PREDICATE, next, graph);
+					case 3 -> con.add(FIRST, PREDICATE, invalid);
+					case 4 -> con.remove(FIRST, PREDICATE, invalid);
+					case 5 -> con.add(FIRST, PREDICATE, external);
+					case 6 -> con.remove(FIRST, PREDICATE, external);
+					}
+					con.commit();
+				}
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				if (step == 7) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				}
+				for (String operation : List.of("SUM(YEAR(?o))", "SUM(MONTH(?o))", "SUM(DAY(?o))",
+						"COUNT(TIMEZONE(?o))", "SUM(DISTINCT YEAR(?o))")) {
+					String text = query.formatted(operation);
+					assertThat(result(actual, text)).as("%s stage %d", operation, step)
+							.isEqualTo(result(generic, text));
+					var plan = actual.prepareTupleQuery(text).explain(Explanation.Level.Telemetry).toString();
+					if (step == 3 || step == 5 || operation.contains("DISTINCT")) {
+						assertThat(plan).doesNotContain("calendarSummariesActual=");
+					} else {
+						assertThat(plan).as("%s stage %d", operation, step)
+								.contains("calendarSummariesActual=1", "nativeExecutionPath=adjacencyCalendarSummary");
+					}
+				}
+			}
+			assertThat(result(pinned, year)).isEqualTo(original);
+			pinned.commit();
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	private static BindingSet result(SailRepositoryConnection connection, String text) {
+		try (var rows = connection.prepareTupleQuery(text).evaluate()) {
+			return QueryResults.singleResult(rows);
+		}
+	}
 
 	@ParameterizedTest
 	@CsvSource({ "true, false", "false, false", "true, true", "false, true" })

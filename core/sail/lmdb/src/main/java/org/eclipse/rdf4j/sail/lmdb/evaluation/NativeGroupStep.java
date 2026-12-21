@@ -1654,15 +1654,15 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				}, tag, LmdbNativeWork.ZERO));
 				return;
 			}
-			var lexical = !grouped && arg instanceof ExtensionPlan extension
-					? LmdbNativeLexicalPageBounds.lexicalSum(extension, aggregates, row)
+			var extensionTotal = !grouped && arg instanceof ExtensionPlan extension
+					? LmdbNativeLexicalPageBounds.extensionTotal(extension, aggregates, row)
 					: null;
-			var total = lexical != null ? lexical.value()
+			var total = extensionTotal != null ? extensionTotal.value()
 					: !grouped && arg instanceof FilterPlan filter
 							? LmdbNativeLexicalPageBounds.count(filter, aggregates, row)
 							: null;
 			if (total != null) {
-				String tag = lexical == null ? LmdbNativeStructuralCount.SERIAL : lexical.path();
+				String tag = extensionTotal == null ? LmdbNativeStructuralCount.SERIAL : extensionTotal.path();
 				arbiter.offer(tag, () -> estimatedProposal(() -> structuralResult(total, row, metrics, tag), tag,
 						LmdbNativeWork.ZERO));
 				return;

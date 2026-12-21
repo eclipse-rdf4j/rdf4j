@@ -17,6 +17,8 @@ import java.util.Arrays;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedCalendar;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CalendarTotals;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralExceptions;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralHistogram;
 
@@ -37,7 +39,12 @@ final class LmdbIntegerSums {
 	// by Long.MAX_VALUE quads the decimal subtotal fits in a signed 128-bit pair.
 	private static final int[] FACTORS = { 10000, 1000, 100, 10, 1 };
 	private static final int DECIMAL_WORDS = 4 + FACTORS.length;
-	static final int WORDS = DECIMALS + DECIMAL_WORDS;
+	private static final int CALENDARS = DECIMALS + DECIMAL_WORDS;
+	private static final int CALENDAR_WORDS = 8;
+	private static final long DATE_MASK = 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATE);
+	private static final long CALENDAR_MASK = DATE_MASK | 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATETIME)
+			| 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATETIMESTAMP);
+	static final int WORDS = CALENDARS + CALENDAR_WORDS;
 	private final Base base;
 	private final long[] partial = new long[WORDS];
 	private int current = -1;
@@ -104,6 +111,20 @@ final class LmdbIntegerSums {
 					target[base + 4 + scale] += weight;
 				}
 			}
+			if (LmdbNativePackedCalendar.supportsType(type)) {
+				long bits = ValueIds.getValue(id);
+				if (LmdbNativePackedCalendar.valid(type, bits)) {
+					int base = start + CALENDARS;
+					// YEAR, MONTH and DAY use local fields even when the UTC day differs.
+					addField(target, base, bits & 8191, weight);
+					addField(target, base + 2, (bits >>> 13) & 15, weight);
+					addField(target, base + 4, (bits >>> 17) & 31, weight);
+					target[base + 6] += weight;
+					if (LmdbNativePackedCalendar.timezoneBits(bits) != 127) {
+						target[base + 7] += weight;
+					}
+				}
+			}
 			target[start + 4] += weight;
 			target[start + 5] += presence;
 			return;
@@ -147,6 +168,10 @@ final class LmdbIntegerSums {
 	private static void discardReferences(long[] row, int offset) {
 		Arrays.fill(row, offset + 1, offset + 1 + 2 * MAX_REFERENCES, 0L);
 		row[offset] = -1;
+	}
+
+	private static void addField(long[] row, int at, long value, long weight) {
+		add128(row, at, value * weight, Math.multiplyHigh(value, weight));
 	}
 
 	private static void add128(long[] target, int index, long low, long high) {
@@ -223,7 +248,7 @@ final class LmdbIntegerSums {
 				mask = 1L;
 			}
 			// A replacement can change only the decimal subtotal while both datatype counts cancel.
-			for (int i = DECIMALS; i < WORDS; i++) {
+			for (int i = DECIMALS; i < CALENDARS; i++) {
 				if (row[i] != 0) {
 					mask |= DECIMAL_MASK;
 					break;
@@ -234,12 +259,23 @@ final class LmdbIntegerSums {
 					mask |= 1L << ((i - TAGS) / 2);
 				}
 			}
+			// A same-type replacement can leave only field deltas. In that case carry a zero
+			// date pair through the delta stream. Repacking the visible row removes empty pairs.
+			if ((mask & CALENDAR_MASK) == 0) {
+				for (int i = CALENDARS; i < WORDS; i++) {
+					if (row[i] != 0) {
+						mask |= DATE_MASK;
+						break;
+					}
+				}
+			}
 		}
 		return mask;
 	}
 
 	private static int rowLength(long[] row, long mask) {
 		return TAGS + 1 + 2 * Long.bitCount(mask) + ((mask & DECIMAL_MASK) == 0 ? 0 : DECIMAL_WORDS)
+				+ ((mask & CALENDAR_MASK) == 0 ? 0 : CALENDAR_WORDS)
 				+ ((mask & 1L) == 0 ? 0 : referenceWords(row[REFERENCES]));
 	}
 
@@ -265,11 +301,15 @@ final class LmdbIntegerSums {
 		}
 		if ((mask & DECIMAL_MASK) != 0) {
 			System.arraycopy(row, DECIMALS, data, index, DECIMAL_WORDS);
+			index += DECIMAL_WORDS;
+		}
+		if ((mask & CALENDAR_MASK) != 0) {
+			System.arraycopy(row, CALENDARS, data, index, CALENDAR_WORDS);
 		}
 	}
 
 	static void mergeRow(long[] target, int start, long[] data, int index) {
-		mergeWords(target, start, data, index, TAGS);
+		mergeWords(target, start, data, index, 4, TAGS);
 		index += TAGS;
 		long mask = data[index++];
 		if ((mask & 1L) != 0) {
@@ -292,14 +332,19 @@ final class LmdbIntegerSums {
 			}
 		}
 		if ((mask & DECIMAL_MASK) != 0) {
-			mergeWords(target, start + DECIMALS, data, index, DECIMAL_WORDS);
+			mergeWords(target, start + DECIMALS, data, index, 4, DECIMAL_WORDS);
+			index += DECIMAL_WORDS;
+		}
+		if ((mask & CALENDAR_MASK) != 0) {
+			mergeWords(target, start + CALENDARS, data, index, 6, CALENDAR_WORDS);
 		}
 	}
 
-	private static void mergeWords(long[] target, int start, long[] source, int index, int length) {
-		add128(target, start, source[index], source[index + 1]);
-		add128(target, start + 2, source[index + 2], source[index + 3]);
-		for (int word = 4; word < length; word++) {
+	private static void mergeWords(long[] target, int start, long[] source, int index, int wideWords, int length) {
+		for (int word = 0; word < wideWords; word += 2) {
+			add128(target, start + word, source[index + word], source[index + word + 1]);
+		}
+		for (int word = wideWords; word < length; word++) {
 			target[start + word] = Math.addExact(target[start + word], source[index + word]);
 		}
 	}
@@ -465,6 +510,15 @@ final class LmdbIntegerSums {
 			return null;
 		}
 		return signed128(sums, distinct ? offset + 2 : offset);
+	}
+
+	static CalendarTotals calendarTotals(long[] row, long population) {
+		long zoned = row[CALENDARS + 7];
+		if (population <= 0 || row[CALENDARS + 6] != population || zoned < 0 || zoned > population) {
+			return null;
+		}
+		return new CalendarTotals(signed128(row, CALENDARS), signed128(row, CALENDARS + 2),
+				signed128(row, CALENDARS + 4), zoned);
 	}
 
 	static BigDecimal decimalSum(long[] row, boolean distinct) {

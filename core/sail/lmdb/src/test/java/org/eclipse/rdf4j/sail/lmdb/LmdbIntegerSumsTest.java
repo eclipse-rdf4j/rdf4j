@@ -37,6 +37,30 @@ class LmdbIntegerSumsTest {
 	}
 
 	@Test
+	void calendarFieldsCarryWithoutMixingAdjacentDecimalAndCalendarColumns() {
+		long valid = ValueIds.createId(ValueIds.T_DATE, (64L << 49) | (1023L << 39) | (29L << 17) | (2L << 13) | 2024);
+		long invalid = valid - (1L << 7);
+		long decimal = Values.packCompactExact(1234, 2, true);
+		var words = new long[LmdbIntegerSums.WORDS];
+		long n = Long.MAX_VALUE - 2;
+		LmdbIntegerSums.accumulate(words, 0, valid, n, 1);
+		LmdbIntegerSums.accumulate(words, 0, invalid, 1, 1);
+		LmdbIntegerSums.accumulate(words, 0, decimal, 1, 1);
+		var row = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.mergeRow(row, 0, LmdbIntegerSums.compact(words), 0);
+		assertThat(row).containsExactly(words);
+		assertThat(LmdbIntegerSums.calendarTotals(row, n + 2)).isNull();
+		LmdbIntegerSums.accumulate(row, 0, decimal, -1, -1);
+		assertThat(LmdbIntegerSums.calendarTotals(row, n + 1)).isNull();
+		LmdbIntegerSums.accumulate(row, 0, invalid, -1, -1);
+		var totals = LmdbIntegerSums.calendarTotals(row, n);
+		assertThat(totals.years()).isEqualTo(BigInteger.valueOf(n).multiply(BigInteger.valueOf(2024)));
+		assertThat(totals.months()).isEqualTo(BigInteger.valueOf(n).multiply(BigInteger.TWO));
+		assertThat(totals.days()).isEqualTo(BigInteger.valueOf(n).multiply(BigInteger.valueOf(29)));
+		assertThat(totals.withTimezone()).isEqualTo(n);
+	}
+
+	@Test
 	void decimalProductsRetainWideSignedCarriesAndZeroScaleEvidence() {
 		long n = -(1L << 47);
 		long value = Values.packCompactExact(n, 0, true);

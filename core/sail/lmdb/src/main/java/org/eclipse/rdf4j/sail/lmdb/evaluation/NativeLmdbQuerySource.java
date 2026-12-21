@@ -1634,6 +1634,16 @@ public interface NativeLmdbQuerySource {
 			return distinct ? null : integerSum();
 		}
 
+		/** Civil calendar fields before timezone normalization. Missing offsets contribute no TIMEZONE value. */
+		@InternalUseOnly
+		record CalendarTotals(BigInteger years, BigInteger months, BigInteger days, long withTimezone) {
+		}
+
+		@InternalUseOnly
+		default CalendarTotals calendarTotals() {
+			return null;
+		}
+
 		/** Exact decimal sum including integer contributions. Distinct requires canonical term IDs. */
 		@InternalUseOnly
 		default BigDecimal decimalSum(boolean distinct) {
