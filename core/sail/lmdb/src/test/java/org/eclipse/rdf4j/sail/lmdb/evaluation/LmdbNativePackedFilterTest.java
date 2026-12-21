@@ -77,6 +77,8 @@ class LmdbNativePackedFilterTest {
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			for (String query : List.of(
+					"SELECT (COUNT(*) AS ?n) (SUM(?o) AS ?v) WHERE { ?s <urn:price> ?o FILTER (?o >= 0.123) }",
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (MONTH(?o) IN (1,2,3)) }",
 					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (YEAR(?o) = 2020) } GROUP BY ?s",
 					"SELECT ?s (COUNT(*) AS ?n) (SUM(?o) AS ?v) WHERE { ?s <urn:price> ?o FILTER (?o >= 0.123) } GROUP BY ?s",
 					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (MONTH(?o) IN (1,2,3)) } GROUP BY ?s")) {
@@ -109,6 +111,9 @@ class LmdbNativePackedFilterTest {
 			var extra = VF.createLiteral("2020-03-01T00:00:00.0001Z", CoreDatatype.XSD.DATETIME);
 			var subject = VF.createIRI("urn:extra");
 			String text = "SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (YEAR(?o) = 2020) } GROUP BY ?s";
+			String globalText = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (YEAR(?o) = 2020) }";
+			var global = (SailTupleQuery) actual.prepareTupleQuery(globalText);
+			global.setForcedLmdbExecutionStrategy("irAggregateParallel");
 			var retained = (SailTupleQuery) actual.prepareTupleQuery(text);
 			retained.setForcedLmdbExecutionStrategy("irAggregate");
 			for (int step = 0; step <= 3; step++) {
@@ -129,6 +134,14 @@ class LmdbNativePackedFilterTest {
 				}
 				String plan = retained.explain(Explanation.Level.Telemetry).toString();
 				assertThat(plan.contains("calendarDirectComparisonsActual=")).as("step %d", step).isEqualTo(step != 1);
+				try (var a = global.evaluate(); var b = generic.prepareTupleQuery(globalText).evaluate()) {
+					assertThat(QueryResults.asList(a)).as("global step %d", step)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				String globalPlan = global.explain(Explanation.Level.Telemetry).toString();
+				assertThat(globalPlan).contains("nativeExecutionPath=irAggregateParallel,");
+				assertThat(globalPlan.contains("calendarDirectComparisonsActual=")).as("global step %d", step)
+						.isEqualTo(step != 1);
 				try (var a = prefix.evaluate(); var b = generic.prepareTupleQuery(distinct).evaluate()) {
 					assertThat(QueryResults.asList(a)).as("prefix step %d", step)
 							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));

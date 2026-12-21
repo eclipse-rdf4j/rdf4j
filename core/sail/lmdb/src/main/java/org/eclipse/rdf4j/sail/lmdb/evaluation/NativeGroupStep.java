@@ -2048,24 +2048,31 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		// opener will bind; wildcardIr and the other source-shape hints are suitable for pricing only.
 		boolean allowFixedContexts = singleAuthority || forcedExecutionStrategy != null
 				|| !orderedDistinctSpecialist;
+		// Global reductions need the original expression for rank and metadata lookups. Only
+		// specialize the remaining IR proposals, with one snapshot proof shared by both backends.
+		SlotPlan kernelInput = groupSlots.length == 0 && replaySafe && !opaque && (compiledIr || interpretedIr)
+				&& !LmdbNativeStrategyPreview.active() ? LmdbNativePredicateProof.specialize(arg, row, true) : arg;
 		SlotPlan directKernelInput = compiledIr || interpretedIr
-				? NativeLogicalResultTransferPlan.bindExclusiveAggregateInput(arg, row)
+				? NativeLogicalResultTransferPlan.bindExclusiveAggregateInput(kernelInput, row)
 				: null;
 		if (directKernelInput != null && SlotPlan.requiresPhysicalCells(directKernelInput)) {
 			directKernelInput = null;
 		}
-		SerialKernel compiled = compiledIr ? serialKernel(row, directKernelInput, false, allowFixedContexts) : null;
-		SerialKernel interpreted = interpretedIr ? serialKernel(row, directKernelInput, true, allowFixedContexts)
+		SerialKernel compiled = compiledIr
+				? serialKernel(row, kernelInput, directKernelInput, false, allowFixedContexts)
+				: null;
+		SerialKernel interpreted = interpretedIr
+				? serialKernel(row, kernelInput, directKernelInput, true, allowFixedContexts)
 				: null;
 		String compiledSerialRoute = compiled == null ? null : compiled.admission().route();
 		String interpretedSerialRoute = interpreted == null ? null : interpreted.admission().route();
 		// An exclusive cursor belongs to the serial evaluation. Retain the original worker-bindable producer
 		// independently, and price it with its own admission rather than the serial handoff's quote.
 		LmdbNativeKernelExecution.AggregateAdmission compiledParallel = parallelIr && compiledIr
-				? parallelKernelAdmission(compiled, row, false, allowFixedContexts)
+				? parallelKernelAdmission(kernelInput, compiled, row, false, allowFixedContexts)
 				: null;
 		LmdbNativeKernelExecution.AggregateAdmission interpretedParallel = parallelIr && interpretedIr
-				? parallelKernelAdmission(interpreted, row, true, allowFixedContexts)
+				? parallelKernelAdmission(kernelInput, interpreted, row, true, allowFixedContexts)
 				: null;
 		compiledIr = compiled != null;
 		interpretedIr = interpreted != null;
@@ -2133,11 +2140,13 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			}
 			final LmdbNativeWork irAggregatePlanning = candidatePlanning;
 			if (compiledParallel != null) {
-				arbiter.offer(() -> parallelKernelProposal(row, compiledParallel, compiledParallelTag, false,
-						allowFixedContexts, irAggregateWork, irAggregatePlanning));
+				arbiter.offer(
+						() -> parallelKernelProposal(row, kernelInput, compiledParallel, compiledParallelTag, false,
+								allowFixedContexts, irAggregateWork, irAggregatePlanning));
 			}
 			if (interpretedParallel != null) {
-				arbiter.offer(() -> parallelKernelProposal(row, interpretedParallel, interpretedParallelTag, true,
+				arbiter.offer(() -> parallelKernelProposal(row, kernelInput, interpretedParallel,
+						interpretedParallelTag, true,
 						allowFixedContexts, irAggregateWork, irAggregatePlanning));
 			}
 			if (compiled != null) {
@@ -2383,7 +2392,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	private record SerialKernel(SlotPlan input, LmdbNativeKernelExecution.AggregateAdmission admission) {
 	}
 
-	private SerialKernel serialKernel(RowState row, SlotPlan direct, boolean interpreted, boolean allowFixedContexts) {
+	private SerialKernel serialKernel(RowState row, SlotPlan input, SlotPlan direct, boolean interpreted,
+			boolean allowFixedContexts) {
 		if (direct != null) {
 			LmdbNativeKernelExecution.AggregateAdmission admission = LmdbNativeKernelExecution.aggregateAdmission(
 					direct, row, groupSlots, aggregates, havingCondition, interpreted, strictCompare,
@@ -2393,16 +2403,17 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			}
 		}
 		LmdbNativeKernelExecution.AggregateAdmission admission = LmdbNativeKernelExecution.aggregateAdmission(
-				arg, row, groupSlots, aggregates, havingCondition, interpreted, strictCompare,
+				input, row, groupSlots, aggregates, havingCondition, interpreted, strictCompare,
 				allowFixedContexts, explainTarget);
-		return admission == null ? null : new SerialKernel(arg, admission);
+		return admission == null ? null : new SerialKernel(input, admission);
 	}
 
-	private LmdbNativeKernelExecution.AggregateAdmission parallelKernelAdmission(SerialKernel serial, RowState row,
+	private LmdbNativeKernelExecution.AggregateAdmission parallelKernelAdmission(SlotPlan input, SerialKernel serial,
+			RowState row,
 			boolean interpreted, boolean allowFixedContexts) {
-		return serial != null && serial.input() == arg && serial.admission().accesses().plans().isEmpty()
+		return serial != null && serial.input() == input && serial.admission().accesses().plans().isEmpty()
 				? serial.admission()
-				: LmdbNativeKernelExecution.aggregateAdmission(arg, row, groupSlots, aggregates, havingCondition,
+				: LmdbNativeKernelExecution.aggregateAdmission(input, row, groupSlots, aggregates, havingCondition,
 						interpreted, strictCompare, allowFixedContexts, explainTarget, AccessAssignment.EMPTY);
 	}
 
@@ -2436,10 +2447,10 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				input, row, tag, 0, admission);
 	}
 
-	private LmdbNativeStrategyProposal<List<BindingSet>> parallelKernelProposal(RowState row,
+	private LmdbNativeStrategyProposal<List<BindingSet>> parallelKernelProposal(RowState row, SlotPlan input,
 			LmdbNativeKernelExecution.AggregateAdmission admission, String tag, boolean interpreted,
 			boolean allowFixedContexts, LmdbNativeWork serialWork, LmdbNativeWork serialPlanning) {
-		if (!admission.parallelWorkAdmitted(arg, row)) {
+		if (!admission.parallelWorkAdmitted(input, row)) {
 			LmdbNativeAttemptMetrics.captureDecline(tag, "below-threshold");
 			return null;
 		}
@@ -2454,7 +2465,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			// Match the bound pattern and target used when the winning proposal opens its ranges.
 			long[] quad = LmdbNativeKernelPartitions.rootScanQuad(
 					LmdbNativeKernelPartitions.rootScanNode(lowered.kernel.pipeline), lowered.bindings, row);
-			int target = LmdbNativeParallelPipelines.rangePartitionTarget(workers, arg.estimate(row));
+			int target = LmdbNativeParallelPipelines.rangePartitionTarget(workers, input.estimate(row));
 			long ceiling = row.source.rootScanPartitionCountUpperBound(quad[0], quad[1], quad[2], quad[3], target)
 					.orElse(workers);
 			if (ceiling >= 0L && ceiling < workers) {
@@ -2467,15 +2478,15 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			}
 		}
 		boolean union = LmdbNativeComposedKernelPartitions.isLeadingUnion(lowered.kernel.pipeline);
-		var unionWork = union ? LmdbNativeComposedKernelPartitions.unionWork(admission.lowered(), arg, row, workers)
+		var unionWork = union ? LmdbNativeComposedKernelPartitions.unionWork(admission.lowered(), input, row, workers)
 				: null;
 		if (union && unionWork == null && forcedExecutionStrategy == null) {
 			reservation.close();
 			LmdbNativeAttemptMetrics.captureDecline(tag, "union-work-unproven");
 			return null;
 		}
-		var shape = unionWork != null ? unionWork.shape() : admission.parallelShape(arg, row, groupSlots);
-		var subquery = LmdbNativeComposedKernelPartitions.subqueryWork(lowered, arg, row, workers, groupSlots);
+		var shape = unionWork != null ? unionWork.shape() : admission.parallelShape(input, row, groupSlots);
+		var subquery = LmdbNativeComposedKernelPartitions.subqueryWork(lowered, input, row, workers, groupSlots);
 		if (subquery != null) {
 			workers = reservation.limitTo(subquery.workers());
 			shape = subquery.shape();
@@ -2485,7 +2496,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			LmdbNativeAttemptMetrics.captureDecline(tag, "subquery-work-unproven");
 			return null;
 		}
-		if (arg instanceof NativeGraphPlan graph && LmdbNativeComposedKernelPartitions
+		if (input instanceof NativeGraphPlan graph && LmdbNativeComposedKernelPartitions
 				.graphRoot(admission.lowered().kernel, admission.lowered().bindings) >= 0) {
 			var graphShape = graph.parallelShape(row, workers, groupSlots);
 			if (graphShape == null && forcedExecutionStrategy == null) {
@@ -2498,22 +2509,22 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			}
 		}
 		var proposal = estimatedProposal(
-				() -> LmdbNativeKernelExecution.tryEvaluateAggregateParallel(arg, row, groupSlots, aggregates,
+				() -> LmdbNativeKernelExecution.tryEvaluateAggregateParallel(input, row, groupSlots, aggregates,
 						this, explainTarget, havingCondition, interpreted, allowFixedContexts, reservation),
 				tag, LmdbNativeKernelExecution.parallelProposalWork(serialWork, workers),
 				LmdbNativeKernelExecution.parallelStartupWork())
 						.withWorkerStartupInWork(true)
 						.withParallelReservation(reservation)
 						.withPlanningWork(LmdbNativeKernelExecution.parallelProposalWork(serialPlanning, workers))
-						.withOptionalAggregatePhysicalPlan(admission.physicalPlan(arg, row, true, workers));
+						.withOptionalAggregatePhysicalPlan(admission.physicalPlan(input, row, true, workers));
 		proposal.withParallelShape(shape);
 		if (subquery != null) {
 			if (lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate) {
 				proposal.outputGuard = aggregate.having;
 			}
-			return proposal.withCostQuote(kernelQuote(arg, row, tag, workers, admission, shape, subquery));
+			return proposal.withCostQuote(kernelQuote(input, row, tag, workers, admission, shape, subquery));
 		}
-		return withKernelQuote(proposal, arg, row, tag, workers, admission);
+		return withKernelQuote(proposal, input, row, tag, workers, admission);
 	}
 
 	private void offerStructuralCount(LmdbNativeCandidateOffers<List<BindingSet>> arbiter, RowState row,
