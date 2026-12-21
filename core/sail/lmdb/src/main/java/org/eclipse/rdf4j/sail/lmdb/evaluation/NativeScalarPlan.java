@@ -411,6 +411,16 @@ final class NativeScalarPlan {
 				long accepted = lengthMask(constant, op);
 				return accepted < 0 ? null : LmdbNativePredicateProof.lengthProof(accepted);
 			}
+			if (depth > 0 && call instanceof FunctionCall function && function.getArgs().size() == 1
+					&& function.getArgs().getFirst() instanceof Var var && !var.hasValue()
+					&& slotMapping.getOrDefault(var.getName(), -1) == slot
+					&& LmdbNativeScalarExpressionCompiler.numericBuiltin(function.getURI())
+					&& LmdbNativeFunctionLibrary.entry(function) != null) {
+				var operand = LmdbNativeScalarExpressionCompiler.constantOperand(constant);
+				return operand == null ? null
+						: LmdbNativePredicateProof.numericFunction(
+								function.getURI(), op, LmdbNativeValueCodec.fromValue(operand));
+			}
 			var field = calendarField(call, slot);
 			if (field == null) {
 				return null;

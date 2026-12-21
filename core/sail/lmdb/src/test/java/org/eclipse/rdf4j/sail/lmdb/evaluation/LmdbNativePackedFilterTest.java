@@ -83,6 +83,8 @@ class LmdbNativePackedFilterTest {
 			for (String query : List.of(
 					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER (STRLEN(?o) NOT IN (1,2,3,4,6)) } GROUP BY ?s",
 					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER (STRLEN(STR(?o)) IN (1,2,3,4,5)) }",
+					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:price> ?o FILTER (ROUND(?o) = 0) } GROUP BY ?s",
+					"SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:price> ?o FILTER (ABS(?o) <= 0.123) } GROUP BY ?s",
 					"SELECT (COUNT(*) AS ?n) (SUM(?o) AS ?v) WHERE { ?s <urn:price> ?o FILTER (?o >= 0.123) }",
 					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (MONTH(?o) IN (1,2,3)) }",
 					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:date> ?o FILTER (YEAR(?o) IN (1956,2020,2021)) }",
@@ -304,7 +306,7 @@ class LmdbNativePackedFilterTest {
 			for (var con : List.of(actual, generic)) {
 				con.begin();
 				for (var label : List.of("-140737488355328", "-1.2345", "-0.01", "0.0", "0.0001", "1.2",
-						"1.20", "1.200", "1.2000", "140737488355327", "2.31")) {
+						"1.20", "1.200", "1.2000", "140737488355327", "2.31", "-1.5", "1.5", "-1.5001")) {
 					con.add(s, p, VF.createLiteral(new BigDecimal(label)));
 				}
 				con.add(s, p, VF.createLiteral(new BigDecimal("1.20")), graph);
@@ -314,7 +316,9 @@ class LmdbNativePackedFilterTest {
 			for (String filter : List.of("?o >= 1.20", "1.2 = ?o", "?o != 1.20000", "-0.01001 < ?o",
 					"?o <= -1.23451", "?o < -1.2345", "?o > 0", "?o = 1.20001", "?o != -0.00001",
 					"?o < 999999999999999999999.9", "?o >= -999999999999999999999.9",
-					"!(?o < -0.01 || ?o >= 2.31)")) {
+					"!(?o < -0.01 || ?o >= 2.31)", "ABS(?o) < 1.21", "1.2 = ABS(?o)", "ABS(?o) != -1",
+					"FLOOR(?o) = -2", "CEIL(?o) != 2", "ROUND(?o) >= -1", "1.5 > ROUND(?o)",
+					"FLOOR(?o) = 0.5", "CEIL(?o) <= -0.1", "ABS(?o) >= 0", "ROUND(?o) = -1")) {
 				for (String strategy : List.of("irKernel", "irKernelInterpreted", "batch", "nestedLoop", "count")) {
 					boolean count = strategy.equals("count");
 					String text = (count ? "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)" : "SELECT ?s ?o")
@@ -329,7 +333,7 @@ class LmdbNativePackedFilterTest {
 					}
 					String plan = query.explain(Explanation.Level.Telemetry).toString();
 					assertThat(plan).as("%s %s", strategy, filter)
-							.contains(count ? "packedFusedRootsActual=11" : "packedFusedValuesActual=");
+							.contains(count ? "packedFusedRootsActual=14" : "packedFusedValuesActual=");
 					if (strategy.startsWith("irKernel")) {
 						assertThat(plan).contains("packedDirectComparisonsActual=", "nativeExecutionPath=" + strategy)
 								.doesNotContain("nativeExecutionPath=" + strategy + "Interpreted");
@@ -350,16 +354,17 @@ class LmdbNativePackedFilterTest {
 				} else {
 					AdjacencyEngagementTestAccess.foldHead(store);
 				}
-				for (String operand : List.of("1.20001", "1.20001E0")) {
-					String text = "SELECT ?o WHERE { ?s <urn:price> ?o FILTER (?o >= " + operand + ") }";
+				for (String filter : List.of("?o >= 1.20001", "?o >= 1.20001E0", "ABS(?o) >= 1.20001",
+						"ROUND(?o) = 1e0")) {
+					String text = "SELECT ?o WHERE { ?s <urn:price> ?o FILTER (" + filter + ") }";
 					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
 					query.setForcedLmdbExecutionStrategy("irKernel");
 					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
 						assertThat(QueryResults.asList(a)).containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
 					}
 					String plan = query.explain(Explanation.Level.Telemetry).toString();
-					assertThat(plan.contains("packedDirectComparisonsActual=")).as("%s at %d", operand, step)
-							.isEqualTo(step > 0 && operand.equals("1.20001"));
+					assertThat(plan.contains("packedDirectComparisonsActual=")).as("%s at %d", filter, step)
+							.isEqualTo(step > 0 && filter.endsWith("1.20001"));
 				}
 			}
 		} finally {
@@ -451,7 +456,8 @@ class LmdbNativePackedFilterTest {
 			for (var filter : List.of("?o >= " + rounded, rounded + " < ?o", "?o = " + rounded,
 					"?o != 9007199254740992e0", "-9007199254740992e0 >= ?o", "?o < -1.25", "?o > 0.125", "?o = 7",
 					"0 != ?o", "?o < -4 || (?o >= 7 && ?o < 34)", "!(?o < -4 || (?o >= 7 && ?o < 34))",
-					"!(?o = " + rounded + ")")) {
+					"!(?o = " + rounded + ")", "ABS(?o) = 7", "ABS(?o) > 7.2", "FLOOR(?o) >= -1", "CEIL(?o) != 2",
+					"7 < ROUND(?o)")) {
 				String body = " WHERE { ?s <urn:integer> ?o FILTER (" + filter + ") }";
 				for (String strategy : List.of("irKernel", "irKernelInterpreted", "batch", "nestedLoop", "count",
 						"auto")) {
@@ -642,6 +648,17 @@ class LmdbNativePackedFilterTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void sharedObjectFiltersRequireAgreementFromEveryProducer(@TempDir File directory) {
+		sharedObjectFilters(directory, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void numericFunctionsRequireAgreementFromEveryProducer(@TempDir File directory) {
+		sharedObjectFilters(directory, true);
+	}
+
+	private void sharedObjectFilters(File directory, boolean numeric) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -657,7 +674,8 @@ class LmdbNativePackedFilterTest {
 			for (var con : List.of(actual, generic)) {
 				con.begin();
 				for (int i = 0; i < 256; i++) {
-					var label = VF.createLiteral(Integer.toString(i + 256, 16) + (i % 3 == 0 ? "é" : "ab"));
+					var label = numeric ? VF.createLiteral(BigDecimal.valueOf(i - 128, 2))
+							: VF.createLiteral(Integer.toString(i + 256, 16) + (i % 3 == 0 ? "é" : "ab"));
 					con.add(VF.createIRI("urn:l" + i), left, label);
 					if (i % 5 != 0) {
 						con.add(VF.createIRI("urn:r" + i), right, label);
@@ -680,7 +698,8 @@ class LmdbNativePackedFilterTest {
 				}
 				for (String patterns : List.of("?a <urn:left> ?o . ?b <urn:right> ?o",
 						"?b <urn:right> ?o . ?a <urn:left> ?o")) {
-					String body = " WHERE { " + patterns + " FILTER (STRLEN(?o) = 4) }";
+					String filter = numeric ? "ABS(?o) < 0.35" : "STRLEN(?o) = 4";
+					String body = " WHERE { " + patterns + " FILTER (" + filter + ") }";
 					for (String route : List.of("nestedLoop", "irKernel", "irKernelInterpreted", "irAggregate",
 							"irAggregateInterpreted")) {
 						boolean grouped = route.startsWith("irAggregate");

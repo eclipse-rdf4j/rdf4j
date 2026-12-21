@@ -17,6 +17,7 @@ import java.math.RoundingMode;
 import java.util.function.LongToIntFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -256,6 +257,64 @@ final class LmdbNativePredicateProof {
 		PackedCondition bind(NativeAdjacency view, boolean allowInteger);
 	}
 
+	/** Invert an exact numeric function once. Only the original object's comparison enters the kernel. */
+	record ExactNumeric(InputProof integers, InputProof decimals) implements Logic {
+		@Override
+		public PackedCondition bind(NativeAdjacency view, boolean allowInteger) {
+			if (allowInteger && view.hasOrderedIntegerDomain()) {
+				return integers.bind(view, true);
+			}
+			return inlineType(view, view.literalHistogram()) == CoreDatatype.XSD.DECIMAL
+					? decimals.bind(view, false)
+					: null;
+		}
+	}
+
+	static InputProof numericFunction(String uri, CompareOp op, LmdbNativeValueCodec.DecodedValue constant) {
+		var value = constant.decimalValue();
+		if (constant.error() || value == null || value.scale() < -64 || value.scale() > 64 || value.precision() > 64) {
+			return null;
+		}
+		var integers = comparisonProof(constant, op);
+		InputProof decimals;
+		if (FN.NUMERIC_ABS.stringValue().equals(uri)) {
+			// |x| < c is -c < x < c. For equality with a negative constant the preimage is empty.
+			boolean and = op == CompareOp.LT || op == CompareOp.LE || op == CompareOp.NE;
+			if (value.signum() < 0 && (op == CompareOp.EQ || op == CompareOp.NE)) {
+				integers = combine(op == CompareOp.EQ, decimalCut(CompareOp.LT, BigDecimal.ZERO),
+						decimalCut(CompareOp.GE, BigDecimal.ZERO));
+			} else {
+				integers = combine(and, integers, decimalCut(
+						LmdbNativeAggregatePatternCompiler.reverseRangeOperator(op), value.negate()));
+			}
+			decimals = integers;
+		} else {
+			// For integer-valued f, f(x) = c iff ceil(c) <= f(x) < floor(c)+1.
+			// On decimals floor(x) >= n iff x >= n, ceil(x) >= n iff x > n-1,
+			// and SPARQL round breaks ties toward positive infinity, including negative halves.
+			boolean ceil = FN.NUMERIC_CEIL.stringValue().equals(uri);
+			BigDecimal shift = ceil ? BigDecimal.ONE
+					: FN.NUMERIC_ROUND.stringValue().equals(uri) ? BigDecimal.valueOf(5, 1) : BigDecimal.ZERO;
+			var low = value.setScale(0, RoundingMode.CEILING).subtract(shift);
+			var high = value.setScale(0, RoundingMode.FLOOR).add(BigDecimal.ONE).subtract(shift);
+			var below = ceil ? CompareOp.LE : CompareOp.LT;
+			var above = ceil ? CompareOp.GT : CompareOp.GE;
+			decimals = switch (op) {
+			case LT -> decimalCut(below, low);
+			case LE -> decimalCut(below, high);
+			case GT -> decimalCut(above, high);
+			case GE -> decimalCut(above, low);
+			case EQ -> combine(true, decimalCut(above, low), decimalCut(below, high));
+			case NE -> combine(false, decimalCut(below, low), decimalCut(above, high));
+			};
+		}
+		return new InputProof(null, null, null, null, new ExactNumeric(integers, decimals), null);
+	}
+
+	private static InputProof decimalCut(CompareOp op, BigDecimal value) {
+		return comparisonProof(LmdbNativeValueCodec.DecodedValue.decimal(value, CoreDatatype.XSD.DECIMAL), op);
+	}
+
 	record Negation(InputProof operand) implements Logic {
 		@Override
 		public PackedCondition bind(NativeAdjacency view, boolean allowInteger) {
@@ -303,7 +362,7 @@ final class LmdbNativePredicateProof {
 		PackedCondition bind(NativeAdjacency view) {
 			var test = bind(view, false);
 			// Prefer ranks for monotone domains and bounded equality preimages. Keep tiny bags on the fused cursor.
-			if (test instanceof DecimalTest decimal && (Integer.bitCount(decimal.scales()) == 1
+			if (logic == null && test instanceof DecimalTest decimal && (Integer.bitCount(decimal.scales()) == 1
 					&& view.decimalOrder() != null
 					|| (op == CompareOp.EQ || op == CompareOp.NE)
 							&& view.integerSummaryCount(true) > LmdbNativeIntegerSummary.MAX_PROBES)) {

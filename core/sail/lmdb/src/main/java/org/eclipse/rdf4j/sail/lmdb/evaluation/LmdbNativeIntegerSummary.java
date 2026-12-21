@@ -711,6 +711,9 @@ final class LmdbNativeIntegerSummary {
 		if (proof == null) {
 			return null;
 		}
+		if (proof.logic() instanceof LmdbNativePredicateProof.ExactNumeric function) {
+			return matches(function.integers());
+		}
 		if (proof.logic() instanceof LmdbNativePredicateProof.Negation not) {
 			return complement(matches(not.operand()));
 		}
