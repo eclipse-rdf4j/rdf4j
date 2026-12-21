@@ -1803,6 +1803,12 @@ public interface NativeLmdbQuerySource {
 			return false;
 		}
 
+		/** Copy a complete superset of candidate object IDs, or return -1. Recheck visibility and the full filter. */
+		@InternalUseOnly
+		default int trigramCandidates(long key, long[] output) {
+			return -1;
+		}
+
 		/** Weighted occurrences of a three-scalar pattern, or -1 without a complete scan. */
 		@InternalUseOnly
 		default long trigramCount(long key) {

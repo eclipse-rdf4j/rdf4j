@@ -284,7 +284,7 @@ final class LmdbNativeLexicalPageBounds {
 		var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(input.filter),
 				pattern.o.slot);
 		var operation = filter == null ? null : filter.pageOperation();
-		long key = operation == null ? 0 : operation.trigramKey();
+		long key = operation == null ? 0 : operation.countKey();
 		if (key != 0 && results.getFirst().getValue(name) instanceof Literal count) {
 			publishTrigram(row, pattern.p.constant, key, count.integerValue());
 		}
@@ -300,6 +300,65 @@ final class LmdbNativeLexicalPageBounds {
 			if (view != null) {
 				view.publishTrigramCount(key, matches.longValueExact());
 			}
+		}
+	}
+
+	// Every matching label must contain every consecutive triple. Lists can include deleted IDs,
+	// disjoint occurrences and wrong order. Even a singleton intersection requires exact verification.
+	private static long countCandidates(RowState row, NativeAdjacency view, LmdbNativeStructuralFilter filter,
+			NativeLexicalOps operation) {
+		long[] candidates = new long[4];
+		long[] next = new long[4];
+		int size = -1;
+		for (int i = 0; i + 2 < operation.width(); i++) {
+			int count = view.trigramCandidates(operation.literalTriple(i), size < 0 ? candidates : next);
+			if (count < 0) {
+				continue;
+			}
+			if (size < 0) {
+				size = count;
+			} else {
+				int kept = 0;
+				for (int j = 0; j < size; j++) {
+					for (int k = 0; k < count; k++) {
+						if (candidates[j] == next[k]) {
+							candidates[kept++] = candidates[j];
+							break;
+						}
+					}
+				}
+				size = kept;
+			}
+			if (size == 0) {
+				return 0;
+			}
+		}
+		if (size < 0) {
+			return -1;
+		}
+		try (var bound = filter.bind(row, row.source, row.cancellation)) {
+			if (bound == null) {
+				return -1;
+			}
+			long total = 0;
+			for (int i = 0; i < size; i++) {
+				row.cancellation.check();
+				long handle = view.find(candidates[i]);
+				if (handle == NativeAdjacency.NOT_FOUND) {
+					continue;
+				}
+				if (handle <= 0) {
+					return -1;
+				}
+				long weight = view.size(handle);
+				if (weight <= 0) {
+					return -1;
+				}
+				if (bound.test(candidates[i])) {
+					total = Math.addExact(total, weight);
+				}
+			}
+			return total;
 		}
 	}
 
@@ -326,12 +385,14 @@ final class LmdbNativeLexicalPageBounds {
 				: null;
 		var operation = filter == null ? null : filter.pageOperation();
 		var measure = operation == null ? null : operation.characterMeasure();
-		long trigram = operation == null ? 0 : operation.trigramKey();
-		if (trigram == 0 && measure == null && languages == null
+		long trigram = operation == null ? 0 : operation.countKey();
+		boolean postings = operation != null && operation.hasMandatoryTriples();
+		if (!postings && trigram == 0 && measure == null && languages == null
 				&& (predicate == null || bySubject && predicate.iriPrefix() == null)) {
 			return null;
 		}
-		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
+		long bytes = 65536L + 4096L + (postings ? LmdbNativeStructuralFilter.WORKSPACE_BYTES : 0L);
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
 			if (memory == null) {
 				return null;
 			}
@@ -342,17 +403,24 @@ final class LmdbNativeLexicalPageBounds {
 				}
 				// A direct lexical filter contributes one boolean per statement, even when
 				// the same delimiter occurs several times in a matching label.
-				if (measure != null || trigram != 0) {
-					long hits = trigram != 0 ? view.trigramCount(trigram)
-							: view.lexicalCharacterSum(operation.point(0), measure);
+				if (postings || measure != null || trigram != 0) {
+					long hits = trigram != 0 ? view.trigramCount(trigram) : -1;
+					String metric;
+					if (postings && hits < 0) {
+						hits = countCandidates(row, view, filter, operation);
+						metric = "predicatePostingCountsActual";
+					} else if (measure != null) {
+						hits = view.lexicalCharacterSum(operation.point(0), measure);
+						metric = "predicateCharacterCountsActual";
+					} else {
+						metric = postings ? "predicateLearnedLiteralCountsActual" : "predicateTrigramCountsActual";
+					}
 					long quads = hits >= 0 ? view.quadCount() : -1;
 					if (hits >= 0 && quads >= hits) {
 						row.cancellation.check();
 						input.filter.recordPageOutcome(true, hits);
 						input.filter.recordPageOutcome(false, quads - hits);
-						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, trigram != 0
-								? "predicateTrigramCountsActual"
-								: "predicateCharacterCountsActual", 1);
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, metric, 1);
 						return BigInteger.valueOf(hits);
 					}
 					if (predicate == null) {

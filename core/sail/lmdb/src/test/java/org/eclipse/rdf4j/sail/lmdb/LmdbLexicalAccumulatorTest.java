@@ -35,6 +35,45 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbLexicalAccumulatorTest {
 	@Test
+	void postingsShareBlocksAndDeclineUnprovenCoverage() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'B' << 21 | 'c') + 1;
+		long[] ids = new long[4];
+		char[] input = "aBcaBc".toCharArray();
+		try (var left = LmdbTrigramIndex.create(account);
+				var right = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			left.add(8, input, input.length, 3);
+			right.add(8, input, input.length, 2);
+			right.add(9, input, input.length, 1);
+			long bytes = account.totalChargedBytes();
+			fold.merge(left);
+			assertEquals(bytes, account.totalChargedBytes());
+			fold.merge(right);
+			assertEquals(6, fold.count(key));
+			assertEquals(2, fold.candidates(key, ids));
+			assertArrayEquals(new long[] { 8, 9, 0, 0 }, ids);
+			assertEquals(-1, fold.candidates(key, new long[1]));
+			for (int id = 10; id <= 12; id++) {
+				fold.add(id, input, input.length, 1);
+			}
+			assertEquals(-1, fold.candidates(key, ids));
+			assertEquals(9, fold.count(key));
+			assertEquals(3, left.count(key));
+			assertEquals(1, left.candidates(key, ids));
+			try (var refused = LmdbTrigramIndex.create(account)) {
+				refused.merge(left);
+				account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				refused.add(9, input, input.length, 1);
+				assertEquals(-1, refused.count(key));
+				assertEquals(-1, refused.candidates(key, ids));
+				assertEquals(3, left.count(key));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void weightedTrigramsSurviveFoldCopiesAndDeclineIncompleteWorkers() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		var first = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true);

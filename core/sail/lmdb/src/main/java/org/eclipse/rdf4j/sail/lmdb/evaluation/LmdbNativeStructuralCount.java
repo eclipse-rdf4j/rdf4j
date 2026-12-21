@@ -350,7 +350,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 			if (!leaf.bySubject() && leaf.filterRoot() && leaf.filter() != null && !leaf.diagonal()
 					&& !leaf.complement() && leaf.graph() == null && LmdbAdjacencyAggregatePlan.enabled()) {
 				var operation = leaf.filter().pageOperation();
-				long key = operation == null ? 0 : operation.trigramKey();
+				long key = operation == null ? 0 : operation.countKey();
 				LmdbNativeLexicalPageBounds.publishTrigram(row, leaf.predicate(), key, result);
 			}
 		}

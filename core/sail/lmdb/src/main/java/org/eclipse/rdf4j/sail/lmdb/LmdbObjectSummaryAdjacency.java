@@ -306,6 +306,12 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	}
 
 	@Override
+	public int trigramCandidates(long key, long[] output) {
+		var summary = characters();
+		return summary == null ? -1 : summary.candidates(key, output);
+	}
+
+	@Override
 	public long trigramCount(long key) {
 		var summary = characters();
 		return summary == null ? -1 : summary.trigram(key);

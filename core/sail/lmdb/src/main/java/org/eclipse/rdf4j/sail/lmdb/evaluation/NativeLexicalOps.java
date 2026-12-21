@@ -103,12 +103,35 @@ final class NativeLexicalOps {
 
 	// Three 21-bit Unicode scalars, with the sign bit distinguishing unflagged
 	// regex dot from literal dot. Reserve zero for unsupported operations.
-	long trigramKey() {
+	long countKey() {
+		// A leading scalar above U+10FFFF cannot collide with an encoded triple. Ten nonzero
+		// six-bit digits preserve length, spelling and case without retaining a query string.
+		if (hasMandatoryTriples() && needle.length <= 10) {
+			long digits = 0;
+			for (int c : needle) {
+				int digit = c >= 'a' && c <= 'z' ? c - 'a' + 1
+						: c >= 'A' && c <= 'Z' ? c - 'A' + 27
+								: c >= '0' && c <= '9' ? c - '0' + 53 : 0;
+				if (digit == 0) {
+					return 0;
+				}
+				digits = (digits << 6) | digit;
+			}
+			return 0x6000000000000000L | digits;
+		}
 		if (pipeline != null || needle.length != 3 || kind != Kind.CONTAINS && kind != Kind.DOT) {
 			return 0;
 		}
 		long literal = ((long) needle[0] << 42) | ((long) needle[1] << 21) | needle[2];
 		return kind == Kind.DOT ? literal | Long.MIN_VALUE : literal + 1;
+	}
+
+	boolean hasMandatoryTriples() {
+		return kind == Kind.CONTAINS && needle.length > 3;
+	}
+
+	long literalTriple(int start) {
+		return (((long) needle[start] << 42) | ((long) needle[start + 1] << 21) | needle[start + 2]) + 1;
 	}
 
 	// Membership is independent of the predicate's weighted character and trigram counts.

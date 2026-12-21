@@ -555,13 +555,18 @@ class LmdbNativeValueRunAggregateTest {
 					actual.add(s, p, object, p);
 				}
 			}
+			for (String label : List.of("ComCom", "zxyzzz", "zzqzxy", "zxyzzqzxyzzq", "zxy zzq xyz yzz")) {
+				var value = vf.createLiteral(label, "en");
+				actual.add(p, p, value);
+				actual.add(p, p, value, p);
+			}
 			actual.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String template = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:gram> ?o FILTER(%s) }";
-			long[] counts = { 54000, 108000, 27000, 0 };
+			long[] counts = { 54000, 108000, 27000, 0, 2, 27000, 6 };
 			int index = 0;
 			for (String expr : List.of("CONTAINS(?o,'com')", "REGEX(?o,'c.m')", "REGEX(?o,'aaa')",
-					"CONTAINS(?o,'xyz')")) {
+					"CONTAINS(?o,'qqq')", "CONTAINS(?o,'Com')", "REGEX(?o,'C.M')", "CONTAINS(?o,'xyz')")) {
 				String query = template.formatted(expr);
 				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
 						.as(expr)
@@ -570,6 +575,21 @@ class LmdbNativeValueRunAggregateTest {
 								"structuralCountCopiedRowsActual=");
 				assertThat(languageCount(actual, query)).as(expr).isEqualTo(counts[index++]);
 			}
+			for (String needle : List.of("zxyzzq", "zzqzxy", "zzqzxyzzz", "zzqzzq", "zxyzzQ")) {
+				String query = template.formatted("CONTAINS(?o,'" + needle + "')");
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(needle)
+						.contains("predicatePostingCountsActual=1")
+						.doesNotContain("lexicalScanPagesActual=", "dictionaryBatchRootsActual=");
+				assertThat(languageCount(actual, query)).as(needle)
+						.isEqualTo(needle.equals("zxyzzq") ? 2 : needle.equals("zzqzxy") ? 4 : 0);
+			}
+			// All three anchors overflow. Only a complete scan can teach this exact ordered needle.
+			String common = template.formatted("CONTAINS(?o,'comcom')");
+			assertThat(languageCount(actual, common)).isEqualTo(54000);
+			assertThat(actual.prepareTupleQuery(common).explain(Explanation.Level.Telemetry).toString())
+					.contains("predicateLearnedLiteralCountsActual=1");
+			assertThat(languageCount(actual, template.formatted("CONTAINS(?o,'omcomc')"))).isZero();
 		} finally {
 			repository.shutDown();
 		}

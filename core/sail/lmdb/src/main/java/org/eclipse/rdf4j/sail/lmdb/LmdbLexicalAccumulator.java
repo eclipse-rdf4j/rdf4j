@@ -172,7 +172,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			return false;
 		}
 		if (summary != null) {
-			summary.add(current, units, points, delta);
+			summary.add(lastId, current, units, points, delta);
 		}
 		return true;
 	}
@@ -262,7 +262,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			languageMin = languageMax = 0;
 		}
 		if (characters != null && weight > 0) {
-			characters.add(current, units, points, weight);
+			characters.add(id, current, units, points, weight);
 		}
 		if (languages != null && weight > 0) {
 			languages.add(tag, languageTagLength(), weight);
