@@ -1780,6 +1780,12 @@ public interface NativeLmdbQuerySource {
 			return false;
 		}
 
+		/** Copy exact FILTER acceptance bits for the current page. A miss leaves the caller's mask untouched. */
+		@InternalUseOnly
+		default boolean copyTrigramMatches(long page, long key, long[] mask, int rows) {
+			return false;
+		}
+
 		/** Weighted occurrences of a three-scalar pattern, or -1 without a complete scan. */
 		@InternalUseOnly
 		default long trigramCount(long key) {

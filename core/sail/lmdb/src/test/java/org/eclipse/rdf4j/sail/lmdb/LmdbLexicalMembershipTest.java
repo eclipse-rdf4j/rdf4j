@@ -45,6 +45,15 @@ class LmdbLexicalMembershipTest {
 					}
 					summaries.filterTrigram(0, page, key, learned, size, true);
 					Arrays.fill(learned, 0);
+					var positions = summaries.trigramPositions(0, page, key);
+					long[] mask = new long[(size + 63) >>> 6];
+					Arrays.fill(mask, -1L);
+					assertThat(positions.copyMatches(mask, size - 1)).isFalse();
+					assertThat(positions.copyMatches(new long[mask.length - 1], size)).isFalse();
+					assertThat(positions.copyMatches(mask, size)).isTrue();
+					for (int i = 0; i < mask.length * 64; i++) {
+						assertThat((mask[i >>> 6] & (1L << i)) != 0).isEqualTo(i < size && expected[i] > 0);
+					}
 					long[] weights = new long[size + 1];
 					Arrays.setAll(weights, i -> i == size ? -1 : i + 1L);
 					assertThat(summaries.filterTrigram(0, page, key, weights, size - 1, false)).isFalse();

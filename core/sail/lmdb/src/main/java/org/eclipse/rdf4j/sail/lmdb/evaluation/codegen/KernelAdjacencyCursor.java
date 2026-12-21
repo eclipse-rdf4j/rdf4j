@@ -82,6 +82,7 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	}
 
 	private int pageRow = -1;
+	private long[] matchingRows;
 	private int pageRows;
 	private int pageRootBatchFrom = -1;
 	private int pageRootBatchSize;
@@ -539,10 +540,10 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 
 	private boolean advancePageRoot() {
 		for (;;) {
-			if (pageRow >= 0 && pageRow + 1 < pageRows) {
-				pageRow++;
+			if (pageRow >= 0 && pageRow + 1 < pageRows && selectPageRow(pageRow + 1)) {
 				return exposePageRoot();
 			}
+			matchingRows = null;
 			pageRow = -1;
 			pageRows = 0;
 			pageRootBatchFrom = -1;
@@ -591,7 +592,13 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 					throw new IllegalStateException("page cursor returned a negative row count");
 				}
 				if (pageRows > 0) {
-					pageRow = 0;
+					matchingRows = pageDecision == 0 && !reducePage && pageProgram != null
+							? pageProgram.matchingRows(pageOrdinal - 1, pageRows)
+							: null;
+					if (!selectPageRow(0)) {
+						matchingRows = null;
+						continue;
+					}
 					pageRootBatchFrom = -1;
 					pageRootBatchSize = 0;
 					if (pageDecision > 0 && reducePage) {
@@ -607,6 +614,23 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 				}
 			}
 		}
+	}
+
+	private boolean selectPageRow(int start) {
+		if (matchingRows == null) {
+			pageRow = start;
+			return true;
+		}
+		int word = start >>> 6;
+		long bits = matchingRows[word] & (-1L << start);
+		while (bits == 0) {
+			if ((++word << 6) >= pageRows) {
+				return false;
+			}
+			bits = matchingRows[word];
+		}
+		pageRow = (word << 6) + Long.numberOfTrailingZeros(bits);
+		return true;
 	}
 
 	private boolean exposePageRoot() {
@@ -893,6 +917,11 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 		return pageDecision > 0;
 	}
 
+	/** The current root passed the first pure filter, even if other rows in its page did not. */
+	public boolean rootFilterMatches() {
+		return pageDecision > 0 || matchingRows != null;
+	}
+
 	boolean pageRejected() {
 		return pageDecision < 0;
 	}
@@ -1169,6 +1198,7 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	private void resetReusable(KernelCancellation cancellation) {
 		ensureOpen();
 		this.cancellation = cancellation;
+		matchingRows = null;
 		pageRow = -1;
 		pageRows = 0;
 		pageRootBatchFrom = -1;

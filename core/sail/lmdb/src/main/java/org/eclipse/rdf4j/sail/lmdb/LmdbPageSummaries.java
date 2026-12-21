@@ -316,6 +316,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return slot < 0 || slot >= planes.length ? null : planes[slot];
 	}
 
+	LmdbLexicalMembership.Positions trigramPositions(int slot, long page, long key) {
+		var plane = plane(slot);
+		var block = plane == null ? null : plane.block(page);
+		return block == null || key == 0 ? null : block.find(page, key);
+	}
+
 	boolean filterTrigram(int slot, long page, long key, long[] weights, int rows, boolean publish) {
 		var plane = plane(slot);
 		var block = plane == null ? null : plane.block(page);

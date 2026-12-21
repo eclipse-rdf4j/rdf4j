@@ -43,6 +43,11 @@ public interface KernelHooks {
 			return 0;
 		}
 
+		/** Borrow exact first-filter bits until the next page, or null for ordinary evaluation. */
+		default long[] matchingRows(long ordinal, int rows) {
+			return null;
+		}
+
 		/** A single-channel aggregate may also collapse a mixed page into one weighted witness. */
 		default long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
 			return -1;

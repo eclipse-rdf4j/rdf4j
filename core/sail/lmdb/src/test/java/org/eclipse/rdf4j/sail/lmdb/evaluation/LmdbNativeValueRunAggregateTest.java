@@ -218,6 +218,39 @@ class LmdbNativeValueRunAggregateTest {
 							: "structuralCountInterpretedWorkersActual=")
 					.doesNotContain("lexicalScanPagesActual=", "dictionaryBatchRootsActual=");
 			assertPositionCount(repeat, 2731);
+			var select = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?s WHERE { ?s <urn:positions> ?o FILTER(CONTAINS(?o,'com')) }");
+			select.setForcedLmdbExecutionStrategy(generated ? "irKernel" : "irKernelInterpreted");
+			int[] multiplicity = new int[4096];
+			try (var rows = select.evaluate()) {
+				while (rows.hasNext()) {
+					String subject = rows.next().getValue("s").stringValue();
+					multiplicity[Integer.parseInt(subject.substring("urn:s".length()))]++;
+				}
+			}
+			for (int i = 0; i < multiplicity.length; i++) {
+				assertThat(multiplicity[i]).as("subject %s", i).isEqualTo(i % 2 != 0 ? 0 : i % 3 == 0 ? 2 : 1);
+			}
+			assertThat(select.explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalMembershipPagesActual=", "lexicalMembershipRejectedRootsActual=",
+							"lexicalMembershipAcceptedRootsActual=")
+					.doesNotContain("nativeIrValueFilterEvaluationsActual=");
+			var extra = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?s ?o WHERE { ?s <urn:positions> ?o FILTER(CONTAINS(?o,'com')) "
+							+ "FILTER(STRENDS(?o,'2')) }");
+			extra.setForcedLmdbExecutionStrategy(generated ? "irKernel" : "irKernelInterpreted");
+			int[] subset = new int[4096];
+			try (var rows = extra.evaluate()) {
+				while (rows.hasNext()) {
+					var row = rows.next();
+					int i = Integer.parseInt(row.getValue("s").stringValue().substring("urn:s".length()));
+					assertThat(row.getValue("o")).isEqualTo(vf.createLiteral("comcom" + i, "en"));
+					subset[i]++;
+				}
+			}
+			for (int i = 0; i < subset.length; i++) {
+				assertThat(subset[i]).as("subject %s", i).isEqualTo(i % 10 != 2 ? 0 : i % 3 == 0 ? 2 : 1);
+			}
 			var dot = (SailTupleQuery) connection.prepareTupleQuery(template.formatted("REGEX(?o,'c.m')"));
 			dot.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
 			assertPositionCount(dot, 5462);
@@ -236,8 +269,10 @@ class LmdbNativeValueRunAggregateTest {
 				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 				repeat.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
 				assertPositionCount(repeat, 2729);
+				assertUpdatedSubjects(select);
 				AdjacencyEngagementTestAccess.foldHead(store);
 				assertPositionCount(repeat, 2729);
+				assertUpdatedSubjects(select);
 				assertPositionCount(pinned, 2731);
 				assertThat(pinned.explain(Explanation.Level.Telemetry).toString())
 						.contains("lexicalMembershipPagesActual=");
@@ -246,6 +281,17 @@ class LmdbNativeValueRunAggregateTest {
 		} finally {
 			repo.shutDown();
 		}
+	}
+
+	private static void assertUpdatedSubjects(SailTupleQuery select) {
+		int count = 0;
+		try (var rows = select.evaluate()) {
+			while (rows.hasNext()) {
+				assertThat(rows.next().getValue("s").stringValue()).isNotEqualTo("urn:s0");
+				count++;
+			}
+		}
+		assertThat(count).isEqualTo(2729);
 	}
 
 	private static void assertPositionCount(SailTupleQuery query, long expected) {

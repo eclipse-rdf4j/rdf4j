@@ -141,6 +141,25 @@ final class LmdbLexicalMembership {
 			}
 		}
 
+		boolean copyMatches(long[] mask, int count) {
+			int words = (rows + 63) >>> 6;
+			if (rows != count || mask.length < words) {
+				return false;
+			}
+			if (rejected != null) {
+				for (int i = 0; i < words; i++) {
+					mask[i] = ~rejected[i];
+				}
+			} else {
+				Arrays.fill(mask, 0, words, majority ? -1L : 0L);
+				for (short offset : exceptions) {
+					mask[offset >>> 6] ^= 1L << offset;
+				}
+			}
+			mask[words - 1] &= -1L >>> -rows;
+			return true;
+		}
+
 		boolean apply(long[] weights, int count) {
 			if (rows != count || weights.length < count) {
 				return false;

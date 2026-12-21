@@ -76,6 +76,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final boolean orderedArithmetic;
 	private final KernelHooks keyHooks;
 	private final LmdbNativeValueCodec codec;
+	private long[] matchingRows;
 	private boolean pageMemoryReserved;
 	private boolean dictionaryBatchReserved;
 	private int pageSumBind = -1;
@@ -449,6 +450,12 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		pageSumBind = sumOfTrue;
 		var program = LmdbNativePageProgram.create(view, scratch, predicate, reduceLengths);
 		if (program != null && scan != null) {
+			if (filter >= 0 && scan.trigramKey() != 0) {
+				if (matchingRows == null && memory.tryReserve(160L)) {
+					matchingRows = new long[16];
+				}
+				program.membership(scan.trigramKey(), matchingRows);
+			}
 			program.scan(scan, filter < 0 ? null : filters[filter].source.filter);
 			if (!adjacencyRequests[adjacency].bySubject) {
 				program.dictionary(this, scan);

@@ -53,6 +53,33 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private LmdbNativeValueCodec.DictionaryBatch dictionary;
 	private LmdbNativeKernelHooks dictionaryOwner;
 	private NativeLexicalOps dictionaryOperation;
+	private long trigram;
+	private long[] mask;
+	private long membershipPages;
+	private long membershipAccepted;
+	private long membershipRejected;
+
+	void membership(long key, long[] scratch) {
+		trigram = key;
+		mask = scratch;
+	}
+
+	@Override
+	public long[] matchingRows(long pageOrdinal, int count) {
+		if (mask == null || !view.copyTrigramMatches(pageOrdinal, trigram, mask, count)) {
+			return null;
+		}
+		learning = null;
+		membershipPages++;
+		int hits = 0;
+		for (int i = 0; i < (count + 63) >>> 6; i++) {
+			hits += Long.bitCount(mask[i]);
+		}
+		membershipAccepted += hits;
+		membershipRejected += count - hits;
+		return mask;
+	}
+
 	private long batchRoots;
 
 	void dictionary(LmdbNativeKernelHooks owner, NativeLexicalOps operation) {
@@ -412,6 +439,11 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		iriPage = null;
 		row.pageProgram = null;
 		var target = row.telemetryTarget;
+		if (membershipPages > 0) {
+			LmdbNativeExplain.addRuntimeMetric(target, "lexicalMembershipPagesActual", membershipPages);
+			LmdbNativeExplain.addRuntimeMetric(target, "lexicalMembershipAcceptedRootsActual", membershipAccepted);
+			LmdbNativeExplain.addRuntimeMetric(target, "lexicalMembershipRejectedRootsActual", membershipRejected);
+		}
 		if (integerReductions > 0) {
 			LmdbNativeExplain.addObservedMetric(target, "nativeIntegerRangeDecisionsActual", integerReductions);
 			LmdbNativeExplain.addObservedMetric(target, "nativeAdjacencyShardsReducedActual", shardsReduced);

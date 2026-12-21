@@ -4518,7 +4518,7 @@ final class LmdbNativeKernelEmitter {
 						.append(level)
 						.append(": accepted = ")
 						.append(level == LmdbNativeProducerSchedule.ROOT && schedule.canBypassRootTest(kernel)
-								? "physical.wholePageMatches() || "
+								? "physical.rootFilterMatches() || "
 								: "")
 						.append(site.programs.get(level))
 						.append("(); break;\n");
