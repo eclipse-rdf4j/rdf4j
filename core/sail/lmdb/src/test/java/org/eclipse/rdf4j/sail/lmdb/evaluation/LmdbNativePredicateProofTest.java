@@ -15,6 +15,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -30,8 +32,111 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbNativePredicateProofTest {
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void promotedProbesWithGenerationEnabled(@TempDir File dir) {
+		checkPromotedProbes(dir);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
+	void probesOnlyVisibleKeysInPromotedIntervals(@TempDir File dir) {
+		checkPromotedProbes(dir);
+	}
+
+	private static void checkPromotedProbes(File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		String query = "SELECT ?s ?o WHERE { ?s <urn:score> ?o FILTER (?o IN (16777216, "
+				+ "\"16777216\"^^<http://www.w3.org/2001/XMLSchema#float>, 16777216, 7, 7.0, -10)) }";
+		try (var actual = repo.getConnection();
+				var expected = generic.getConnection();
+				var pinned = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:score");
+			var s = vf.createIRI("urn:s");
+			var g = vf.createIRI("urn:g");
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				for (int i = 0; i < 2048; i++) {
+					con.add(s, p, vf.createLiteral(i));
+				}
+				con.add(s, p, vf.createLiteral(7L));
+				con.add(s, p, vf.createLiteral(16777216));
+				con.add(s, p, vf.createLiteral(16777217));
+				con.add(s, p, vf.createLiteral(16777217), g);
+				con.add(s, p, vf.createLiteral(16777218));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			var prepared = actual.prepareTupleQuery(query);
+			check(prepared, expected, query, 5, "integerProbeKeysActual=4");
+			assertThat(prepared.explain(Explanation.Level.Telemetry).toString())
+					.contains("integerProbeRowsActual=5", "arity=4, access=per-value-index");
+			String point = "SELECT ?s ?o WHERE { ?s <urn:score> ?o FILTER (?o = 7) }";
+			check(actual.prepareTupleQuery(point), expected, point, 2, "integerProbeKeysActual=2");
+			// The int and long spellings of 7 require two probes for one constant.
+			String members = IntStream.range(0, 31).mapToObj(Integer::toString).collect(Collectors.joining(","));
+			String atLimit = point.replace("= 7", "IN (" + members + ")");
+			check(actual.prepareTupleQuery(atLimit), expected, atLimit, 32, "integerProbeKeysActual=32");
+			String overLimit = point.replace("= 7", "IN (" + members + ",31)");
+			check(actual.prepareTupleQuery(overLimit), expected, overLimit, 33, null);
+			assertThat(actual.prepareTupleQuery(overLimit).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("integerProbeKeysActual=");
+			String absent = point.replace("= 7", "= 7000");
+			check(actual.prepareTupleQuery(absent), expected, absent, 0, "predicateInputsRejectedActual=1");
+			var sliced = actual.prepareTupleQuery(query + " LIMIT 1");
+			assertThat(rows(sliced)).hasSize(1);
+			assertThat(sliced.explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("integerProbeKeysActual=");
+			String wide = point.replace("= 7", "!= 7");
+			check(actual.prepareTupleQuery(wide), expected, wide, 2051, null);
+			assertThat(actual.prepareTupleQuery(wide).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("integerProbeKeysActual=");
+			String distinct = query.replace("SELECT", "SELECT DISTINCT");
+			check(actual.prepareTupleQuery(distinct), expected, distinct, 4, "integerProbeKeysActual=4");
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var old = pinned.prepareTupleQuery(query);
+			var before = rows(old);
+			for (var con : connections) {
+				con.remove(s, p, vf.createLiteral(7L));
+				con.add(g, p, vf.createLiteral(-10));
+				con.add(g, p, vf.createLiteral(-10), g);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			check(prepared, expected, query, 6, "integerProbeKeysActual=4");
+			AdjacencyEngagementTestAccess.foldHead(store);
+			assertThat(rows(old)).containsExactlyInAnyOrderElementsOf(before);
+			pinned.commit();
+			check(prepared, expected, query, 6, "integerProbeKeysActual=4");
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, vf.createLiteral("007", XSD.INT));
+				con.add(g, p, vf.createLiteral("007", XSD.INT));
+				con.add(s, p, vf.createLiteral("bad", XSD.INT));
+				con.commit();
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			check(prepared, expected, query, 8, "integerProbeKeysActual=5");
+			AdjacencyEngagementTestAccess.foldHead(store);
+			check(prepared, expected, query, 8, "integerProbeRowsActual=8");
+			check(actual.prepareTupleQuery(point), expected, point, 3, "integerProbeKeysActual=2");
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
 	@Test
 	void filtersAreSpecializedPerInvocationBeforeOpeningScansAndJoins(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)

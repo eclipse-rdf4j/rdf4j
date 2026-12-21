@@ -805,6 +805,10 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			return this;
 		}
 		var input = LmdbNativePredicateProof.specialize(arg, row);
+		if (input == arg && orderSlots.length == 0 && offset == 0 && limit < 0 && !row.encounterOrderRequired
+				&& LmdbRuntimeProperties.active().nativeRangePushdown()) {
+			input = LmdbNativeIntegerSummary.specializeRows(input, row);
+		}
 		return input == arg ? this : withInput(input);
 	}
 
