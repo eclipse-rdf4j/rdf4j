@@ -1534,6 +1534,16 @@ public interface NativeLmdbQuerySource {
 		long NOT_COVERED = -2L;
 
 		/**
+		 * Complete superset of incoming object IDs whose text contains the literal needle, optionally after lowercasing
+		 * the text with the root locale. Returns at most 4096 distinct IDs, an empty array for proven absence, or null
+		 * for unavailable or incomplete coverage. Check visibility and the original filter before using a candidate.
+		 */
+		@InternalUseOnly
+		default long[] lexicalCandidates(String needle, boolean lower) {
+			return null;
+		}
+
+		/**
 		 * Copies an exact lexical summary of an immutable incoming page into five longs (minimum and maximum term IDs,
 		 * lower and upper lexical prefixes, packed length bounds). Zero in the first word marks a range without winner
 		 * IDs. In that case the second word is -1 for plain strings or -2 if language tags occur. Page -1 addresses the

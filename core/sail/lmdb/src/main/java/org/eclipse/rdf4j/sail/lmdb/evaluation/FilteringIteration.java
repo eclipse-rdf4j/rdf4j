@@ -1817,6 +1817,18 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				return openDirectScalarFilterAttempt(row, proposal);
 			}
 		}
+		// A complete, bounded posting list can drive this input without scanning either full predicate.
+		// Keep all ordinary offers available if the snapshot or the lookup cannot prove coverage.
+		if (forcedStrategy == null && !correlatedEntry && orderSlots.length == 0 && !row.encounterOrderRequired
+				&& !LmdbNativeStrategyPreview.active()) {
+			var start = LmdbNativeLexicalCandidates.Start.match(arg);
+			if (start != null) {
+				var input = openDirectScalarFilterAttempt(row, () -> openLexicalStart(row, start));
+				if (input != null) {
+					return input;
+				}
+			}
+		}
 		// An explicitly requested strategy takes precedence over the wildcard existence shortcut.
 		if (forcedStrategy == null && !correlatedEntry
 				&& LmdbWildcardPredicateBatch.ownsExistenceParallelRound(arg, row)) {
@@ -1866,8 +1878,33 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		}
 	}
 
+	private NativeUnorderedInput openLexicalStart(RowState row, LmdbNativeLexicalCandidates.Start start)
+			throws IOException {
+		var cursor = LmdbNativePageFilterCursor.open(start.labels(), start.filter(), start.mask(), row, true);
+		if (cursor == null) {
+			return null;
+		}
+		RowCursor rows = cursor;
+		try {
+			MultiJoinPlan joined = null;
+			if (start.check() != null) {
+				joined = new MultiJoinPlan(new SlotPlan[] { start.labels(), start.check() }, new MaskedFilter[0]);
+				rows = joined.openChainFrom(joined.derivedPlan(row), cursor, 2, row);
+			}
+			return acceptNested(row, rows, joined);
+		} catch (IOException | RuntimeException | Error failure) {
+			KernelRuntime.closeResource(rows, failure);
+			throw failure;
+		}
+	}
+
 	private static NativeUnorderedInput openDirectScalarFilterAttempt(RowState row,
 			LmdbNativeStrategyProposal<NativeUnorderedInput> proposal) throws IOException {
+		return openDirectScalarFilterAttempt(row, proposal::open);
+	}
+
+	private static NativeUnorderedInput openDirectScalarFilterAttempt(RowState row,
+			LmdbNativeStrategyProposal.Opener<NativeUnorderedInput> proposal) throws IOException {
 		NativeScalarFilterAttempt previous = row.scalarFilterAttempt;
 		row.startScalarFilterAttempt();
 		try {

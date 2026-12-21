@@ -387,11 +387,15 @@ final class LmdbNativeLexicalPageBounds {
 		var measure = operation == null ? null : operation.characterMeasure();
 		long trigram = operation == null ? 0 : operation.countKey();
 		boolean postings = operation != null && operation.hasMandatoryTriples();
-		if (!postings && trigram == 0 && measure == null && languages == null
+		var recipe = !bySubject && input.filterMask == 1L << slot
+				? LmdbNativeLexicalCandidates.recipe(input.filter, slot)
+				: null;
+		if (recipe == null && !postings && trigram == 0 && measure == null && languages == null
 				&& (predicate == null || bySubject && predicate.iriPrefix() == null)) {
 			return null;
 		}
-		long bytes = 65536L + 4096L + (postings ? LmdbNativeStructuralFilter.WORKSPACE_BYTES : 0L);
+		long bytes = 65536L + 4096L + (postings ? LmdbNativeStructuralFilter.WORKSPACE_BYTES : 0L)
+				+ (recipe == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
 			if (memory == null) {
 				return null;
@@ -403,8 +407,19 @@ final class LmdbNativeLexicalPageBounds {
 				}
 				// A direct lexical filter contributes one boolean per statement, even when
 				// the same delimiter occurs several times in a matching label.
-				if (postings || measure != null || trigram != 0) {
+				if (recipe != null || postings || measure != null || trigram != 0) {
 					long hits = trigram != 0 ? view.trigramCount(trigram) : -1;
+					if (hits < 0 && recipe != null) {
+						var candidates = LmdbNativeLexicalCandidates.resolve(view, recipe, row);
+						if (candidates != null) {
+							long total = 0;
+							while (candidates.advance(view, row, slot, input.filter)) {
+								total = Math.addExact(total, candidates.weight());
+							}
+							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicatePostingCountsActual", 1);
+							return BigInteger.valueOf(total);
+						}
+					}
 					String metric;
 					if (postings && hits < 0) {
 						hits = countCandidates(row, view, filter, operation);

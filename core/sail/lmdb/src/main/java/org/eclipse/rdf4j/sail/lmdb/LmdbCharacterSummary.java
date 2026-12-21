@@ -60,6 +60,10 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		}
 	}
 
+	long[] candidates(String needle, boolean lower) {
+		return trigrams == null || weight < 0 ? null : trigrams.candidates(needle, lower);
+	}
+
 	int candidates(long key, long[] output) {
 		return trigrams == null ? -1 : trigrams.candidates(key, output);
 	}

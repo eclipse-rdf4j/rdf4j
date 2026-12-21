@@ -35,6 +35,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	private NativeProbe probe;
 	private NativeAdjacency view;
 	private AdjacencyPageCursor pages;
+	private LmdbNativeLexicalCandidates candidates;
 	private long ordinal;
 	private int rows;
 	private int nextRow;
@@ -62,6 +63,11 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 
 	static LmdbNativePageFilterCursor tryOpen(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row)
 			throws IOException {
+		return open(input, filter, mask, row, false);
+	}
+
+	static LmdbNativePageFilterCursor open(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row,
+			boolean postingsOnly) throws IOException {
 		if (!(input instanceof PatternPlan pattern) || !pattern.s.hasSlot() || pattern.statementOrder != null
 				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)
 				|| (mask != (1L << pattern.o.slot) && mask != (1L << pattern.s.slot))
@@ -72,12 +78,17 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 			return null;
 		}
 		boolean bySubject = mask == (1L << pattern.s.slot);
-		var predicate = LmdbNativePagePredicate.compile(filter, bySubject ? pattern.s.slot : pattern.o.slot);
-		var learned = bySubject ? null : LmdbNativeStructuralFilter.learnedFilter(pattern, filter, row);
-		if (bySubject ? predicate == null || predicate.iriPrefix() == null : predicate == null && learned == null) {
+		var predicate = postingsOnly ? null
+				: LmdbNativePagePredicate.compile(filter, bySubject ? pattern.s.slot : pattern.o.slot);
+		var learned = bySubject || postingsOnly ? null : LmdbNativeStructuralFilter.learnedFilter(pattern, filter, row);
+		var recipe = bySubject ? null : LmdbNativeLexicalCandidates.recipe(filter, pattern.o.slot);
+		boolean canScanPages = bySubject ? predicate != null && predicate.iriPrefix() != null
+				: predicate != null || learned != null;
+		if (recipe == null && !canScanPages) {
 			return null;
 		}
-		var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L);
+		long bytes = 65536L + 4096L + (recipe == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
+		var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
 		if (memory == null) {
 			return null;
 		}
@@ -87,31 +98,40 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		try {
 			cursor.probe = row.source.newProbe(row.cursorCancellation());
 			cursor.view = cursor.probe.adjacency(pattern.p.constant, bySubject);
-			if (!LmdbNativeDistinctRootCount.eligible(cursor.view)
-					|| predicate != null && predicate.requiresLexicalBounds() && predicate.iriPrefix() == null
-							&& !LmdbNativePagePredicate.hasBounds(cursor.view)) {
-				return null;
+			if (recipe != null && cursor.view != null) {
+				cursor.candidates = LmdbNativeLexicalCandidates.resolve(cursor.view, recipe, row);
 			}
-			cursor.pages = cursor.view.openPageCursor();
-			if (cursor.pages == null) {
-				return null;
-			}
-			cursor.program = LmdbNativePageProgram.create(cursor.view, row, predicate);
-			if (cursor.program == null) {
-				return null;
-			}
-			if (learned != null) {
-				if (learned.tree() != null) {
-					cursor.program.membership(learned.tree(), new long[learned.tree().leaves()][16], filter);
-				} else {
-					cursor.program.membership(learned.singleKey(), new long[16]);
+			if (cursor.candidates == null) {
+				if (!canScanPages) {
+					return null;
+				}
+				if (!LmdbNativeDistinctRootCount.eligible(cursor.view)
+						|| predicate != null && predicate.requiresLexicalBounds() && predicate.iriPrefix() == null
+								&& !LmdbNativePagePredicate.hasBounds(cursor.view)) {
+					return null;
+				}
+				cursor.pages = cursor.view.openPageCursor();
+				if (cursor.pages == null) {
+					return null;
+				}
+				cursor.program = LmdbNativePageProgram.create(cursor.view, row, predicate);
+				if (cursor.program == null) {
+					return null;
+				}
+				if (learned != null) {
+					if (learned.tree() != null) {
+						cursor.program.membership(learned.tree(), new long[learned.tree().leaves()][16], filter);
+					} else {
+						cursor.program.membership(learned.singleKey(), new long[16]);
+					}
 				}
 			}
 			if (row.runtimePlan != null) {
 				row.runtimePlan.adjacencyAccessAt(LmdbNativeExplain.describe(pattern, row.layout))
 						.selected(true,
-								bySubject ? "PAGE_FILTER[direction=subject-to-object]"
-										: "PAGE_FILTER[direction=object-to-subject]",
+								cursor.candidates != null ? "LEXICAL_CANDIDATES[direction=object-to-subject]"
+										: bySubject ? "PAGE_FILTER[direction=subject-to-object]"
+												: "PAGE_FILTER[direction=object-to-subject]",
 								null,
 								LmdbNativeAggregateCompiler.UNKNOWN, pattern.p.constant,
 								LmdbNativeAggregateCompiler.UNKNOWN, LmdbNativeAggregateCompiler.UNKNOWN);
@@ -138,12 +158,23 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		if ((tick++ & (NativeCancellationToken.POLL_INTERVAL - 1)) == 0) {
 			row.cursorCancellation().checkpointNow();
 		}
-		while (remaining == 0) {
-			if (nextFiber == fibers && !advanceObject()) {
-				return false;
+		if (candidates != null) {
+			if (remaining == 0) {
+				if (!candidates.advance(view, row, pattern.o.slot, filter)) {
+					return false;
+				}
+				root = candidates.id();
+				remaining = candidates.weight();
 			}
-			neighbor = pages.neighborAt(nextRow - 1, nextFiber);
-			remaining = pages.fiberContextCount(nextRow - 1, nextFiber++);
+			neighbor = view.neighborAt(candidates.handle(), candidates.weight() - remaining);
+		} else {
+			while (remaining == 0) {
+				if (nextFiber == fibers && !advanceObject()) {
+					return false;
+				}
+				neighbor = pages.neighborAt(nextRow - 1, nextFiber);
+				remaining = pages.fiberContextCount(nextRow - 1, nextFiber++);
+			}
 		}
 		mark = row.mark();
 		if (!row.bind(pattern.o.slot, bySubject ? neighbor : root)

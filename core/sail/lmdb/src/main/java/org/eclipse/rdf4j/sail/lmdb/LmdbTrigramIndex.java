@@ -12,35 +12,53 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
+import java.util.Locale;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 
 /**
- * Case-sensitive ASCII letter triples and single-dot patterns. Blocks follow the immutable predicate snapshot. A
- * private builder writes its own blocks. Combining workers or starting a fold shares blocks until the first write.
+ * Case-sensitive triples, single-dot patterns and folded candidate lists. Blocks follow the immutable predicate
+ * snapshot. A private builder writes its own blocks. Combining workers or starting a fold shares blocks until the first
+ * write.
  */
 final class LmdbTrigramIndex implements AutoCloseable {
-	private static final int LETTERS = 52;
-	private static final int PAIRS = LETTERS * LETTERS;
-	private static final int LITERALS = PAIRS * LETTERS;
+	private static final int ASCII_LETTERS = 52;
+	private static final int MAX_EXTRA = 76;
+	private static final int POSTING_LIMIT = 4096;
+	private final int[] extra;
+	private final int letters;
+	private final int literals;
+	private final int foldedBase;
+	private final int foldedWidth;
+	private final int wildcardBase;
+	private static final int BEFORE_START = -2;
 	private static final int SHIFT = 7;
 	private static final int WIDTH = 1 << SHIFT;
-	private static final int BLOCKS = (LITERALS + PAIRS + WIDTH - 1) >>> SHIFT;
 	private static final int LIMIT = 4;
-	private static final long DIRECTORY = 256L + BLOCKS * 10L;
-	private static final long PAYLOAD = 320L + WIDTH * (Long.BYTES * (1 + LIMIT) + Short.BYTES + 1);
+	private static final long PAYLOAD = 384L + WIDTH * (Long.BYTES * (2 + LIMIT) + Short.BYTES + 1);
 	private final LmdbAdjacencyMemoryAccount account;
 	private final Charge directory;
-	private final Block[] blocks = new Block[BLOCKS];
-	private final boolean[] borrowed = new boolean[BLOCKS];
-	private final boolean[] missing = new boolean[BLOCKS];
+	private final Block[] blocks;
+	private final boolean[] borrowed;
+	private final boolean[] missing;
 	private short stamp;
-	private long bytes = DIRECTORY;
+	private long bytes;
+	private boolean compatible = true;
 
-	private LmdbTrigramIndex(LmdbAdjacencyMemoryAccount account, Charge directory) {
+	private LmdbTrigramIndex(LmdbAdjacencyMemoryAccount account, Charge directory, int[] extra, int size) {
 		this.account = account;
 		this.directory = directory;
+		this.extra = extra;
+		letters = ASCII_LETTERS + extra.length;
+		literals = letters * letters * letters;
+		foldedBase = literals + letters * letters;
+		foldedWidth = 26 + extra.length;
+		wildcardBase = foldedBase + foldedWidth * foldedWidth * foldedWidth;
+		blocks = new Block[size];
+		borrowed = new boolean[size];
+		missing = new boolean[size];
+		bytes = directory.bytes();
 	}
 
 	private static Charge reserve(LmdbAdjacencyMemoryAccount account, long bytes) {
@@ -51,12 +69,25 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account) {
-		var charge = reserve(account, DIRECTORY);
+		String configured = System.getProperty("rdf4j.lmdb.adjacency.trigramExtraCharacters", "");
+		int[] extra = configured.codePoints()
+				.filter(c -> ascii(c) < 0)
+				.distinct()
+				.limit(MAX_EXTRA + 1)
+				.sorted()
+				.toArray();
+		if (extra.length > MAX_EXTRA) {
+			return null;
+		}
+		int n = ASCII_LETTERS + extra.length;
+		int f = 26 + extra.length;
+		int size = (n * n * (n + 1) + f * f * (f + 3) + WIDTH - 1) >>> SHIFT;
+		var charge = reserve(account, 768L + size * 10L);
 		if (charge == null) {
 			return null;
 		}
 		try {
-			return new LmdbTrigramIndex(account, charge);
+			return new LmdbTrigramIndex(account, charge, extra, size);
 		} catch (RuntimeException | Error failure) {
 			charge.close();
 			throw failure;
@@ -64,17 +95,43 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	long bytes() {
-		return bytes;
+		long retained = bytes;
+		for (Block block : blocks) {
+			if (block != null) {
+				retained += block.postingBytes;
+			}
+		}
+		return retained;
 	}
 
-	private static int letter(int c) {
+	private static int ascii(int c) {
 		if (c >= 'a' && c <= 'z') {
 			return c - 'a';
 		}
 		return c >= 'A' && c <= 'Z' ? c - 'A' + 26 : -1;
 	}
 
-	private static int index(long key) {
+	private int letter(int c) {
+		int slot = ascii(c);
+		if (slot >= 0 || extra.length == 0) {
+			return slot;
+		}
+		int found = Arrays.binarySearch(extra, c);
+		return found < 0 ? -1 : ASCII_LETTERS + found;
+	}
+
+	// Coalesce contextual final sigma with ordinary sigma. Extra characters opt into their
+	// lowercase class when the lowercase scalar is present in the configured alphabet.
+	private int folded(int c) {
+		int scalar = c < 128 ? c : Character.toLowerCase(c);
+		int slot = letter(scalar == 0x3c2 ? 0x3c3 : scalar);
+		return slot >= 26 ? slot - 26 : slot;
+	}
+
+	private int index(long key) {
+		if (!compatible) {
+			return -1;
+		}
 		long packed = key < 0 ? key & Long.MAX_VALUE : key - 1;
 		int first = letter((int) (packed >>> 42));
 		int last = letter((int) (packed & 0x1fffff));
@@ -83,10 +140,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		int middle = (int) ((packed >>> 21) & 0x1fffff);
 		if (key < 0) {
-			return middle == '.' ? LITERALS + first * LETTERS + last : -1;
+			return middle == '.' ? literals + first * letters + last : -1;
 		}
 		int second = letter(middle);
-		return second < 0 ? -1 : first * PAIRS + second * LETTERS + last;
+		return second < 0 ? -1 : first * letters * letters + second * letters + last;
 	}
 
 	long count(long key) {
@@ -100,7 +157,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	int candidates(long key, long[] output) {
 		int index = index(key);
-		if (index < 0 || index >= LITERALS || missing[index >>> SHIFT]) {
+		if (index < 0 || index >= literals || missing[index >>> SHIFT]) {
 			return -1;
 		}
 		Block block = blocks[index >>> SHIFT];
@@ -109,6 +166,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return 0;
 		}
 		int size = block.sizes[slot];
+		if (size < 0 && output.length > LIMIT) {
+			long packed = key - 1;
+			return copyFolded(folded((int) (packed >>> 42)), folded((int) (packed >>> 21 & 0x1fffff)),
+					folded((int) (packed & 0x1fffff)), output);
+		}
 		if (size <= 0 || size > output.length) {
 			return -1;
 		}
@@ -128,46 +190,166 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			stamp++;
 		}
-		for (int i = 2; i < units; i++) {
-			int last = letter(text[i]);
-			if (last < 0) {
-				continue;
+		int first = -1, second = -1, prev = -1, left = BEFORE_START, mid = BEFORE_START;
+		for (int i = 0; i < units;) {
+			int c = Character.codePointAt(text, i, units);
+			i += Character.charCount(c);
+			int last = letter(c);
+			if (first >= 0 && last >= 0) {
+				if (second >= 0) {
+					mark((first * letters + second) * letters + last, id, delta);
+				}
+				if (prev != '\n' && prev != '\r' && prev != 0x85 && prev != 0x2028 && prev != 0x2029) {
+					mark(literals + first * letters + last, 0, delta);
+				}
 			}
-			char middle = text[i - 1];
-			int start = Character.isLowSurrogate(middle) ? i - 3 : i - 2;
-			int first = start < 0 ? -1 : letter(text[start]);
-			if (first < 0) {
-				continue;
-			}
-			int second = letter(middle);
-			if (second >= 0) {
-				mark(first * PAIRS + second * LETTERS + last, id, delta);
-			}
-			if (middle != '\n' && middle != '\r' && middle != 0x85 && middle != 0x2028 && middle != 0x2029) {
-				mark(LITERALS + first * LETTERS + last, 0, delta);
+			first = second;
+			second = last;
+			prev = c;
+			// A removal may leave a false positive. The reader validates visibility and the full expression.
+			if (delta > 0) {
+				int right = folded(c);
+				if ((left | mid | right) >= 0) {
+					mark(foldedBase + (left * foldedWidth + mid) * foldedWidth + right, id, 1);
+				}
+				// Three positional projections retain the two known scalars. Unlike regex dot,
+				// the omitted scalar may also be a line terminator or an indexed letter.
+				if (left != BEFORE_START) {
+					if ((left | mid) >= 0) {
+						mark(pair(0, left, mid), id, 1);
+					}
+					if ((left | right) >= 0) {
+						mark(pair(1, left, right), id, 1);
+					}
+					if ((mid | right) >= 0) {
+						mark(pair(2, mid, right), id, 1);
+					}
+				}
+				left = mid;
+				mid = right;
 			}
 		}
 	}
 
+	private int pair(int shape, int a, int b) {
+		return wildcardBase + (shape * foldedWidth + a) * foldedWidth + b;
+	}
+
+	private int copyFolded(int a, int b, int c, long[] output) {
+		if (!compatible || a == BEFORE_START) {
+			return -1;
+		}
+		if ((a | b | c) >= 0) {
+			return copyList(foldedBase + (a * foldedWidth + b) * foldedWidth + c, output);
+		}
+		if ((a | b) >= 0) {
+			return copyList(pair(0, a, b), output);
+		}
+		if ((a | c) >= 0) {
+			return copyList(pair(1, a, c), output);
+		}
+		return (b | c) >= 0 ? copyList(pair(2, b, c), output) : -1;
+	}
+
+	private int copyList(int position, long[] output) {
+		int page = position >>> SHIFT;
+		if (missing[page]) {
+			return -1;
+		}
+		var block = blocks[page];
+		if (block == null) {
+			return 0;
+		}
+		int slot = position & (WIDTH - 1);
+		var list = block.postings[slot];
+		int size = list == null || block.sizes[slot] < 0 ? block.sizes[slot] : list.size;
+		if (size < 0 || size > output.length) {
+			return -1;
+		}
+		System.arraycopy(list == null ? block.ids : list.ids, list == null ? slot * LIMIT : 0, output, 0, size);
+		Arrays.sort(output, 0, size);
+		int unique = 0;
+		for (int i = 0; i < size; i++) {
+			if (unique == 0 || output[i] != output[unique - 1]) {
+				output[unique++] = output[i];
+			}
+		}
+		return unique;
+	}
+
+	// Every list used for intersection must cover every matching object on this snapshot.
+	// A missing list contributes no constraint, even when some of its IDs are known.
+	// Null declines enumeration. Empty proves absence. Positive IDs require the original FILTER.
+	long[] candidates(String needle, boolean lower) {
+		// Default Unicode lowercasing can expand dotted capital I to i + combining dot.
+		// Single-scalar folding preserves every required triple except those containing that dot.
+		if (lower && (needle.indexOf(0x307) >= 0 || switch (Locale.getDefault().getLanguage()) {
+		case "tr", "az", "lt" -> true;
+		default -> false;
+		})) {
+			return null;
+		}
+		long[] result = new long[POSTING_LIMIT];
+		long[] next = new long[POSTING_LIMIT];
+		int size = -1, a = BEFORE_START, b = BEFORE_START;
+		for (int i = 0; i < needle.length();) {
+			int c = needle.codePointAt(i);
+			i += Character.charCount(c);
+			int last = folded(c);
+			int n = copyFolded(a, b, last, size < 0 ? result : next);
+			a = b;
+			b = last;
+			if (n < 0) {
+				continue;
+			}
+			if (size < 0) {
+				size = n;
+			} else {
+				int used = 0;
+				for (int j = 0, k = 0; j < size && k < n; j++) {
+					while (k < n && next[k] < result[j]) {
+						k++;
+					}
+					if (k < n && next[k] == result[j]) {
+						result[used++] = result[j];
+					}
+				}
+				size = used;
+			}
+			if (size == 0) {
+				break;
+			}
+		}
+		return size < 0 ? null : Arrays.copyOf(result, size);
+	}
+
 	private void mark(int index, long id, long delta) {
-		Block block = writable(index >>> SHIFT);
 		int slot = index & (WIDTH - 1);
+		int page = index >>> SHIFT;
+		if (index >= foldedBase && blocks[page] != null && blocks[page].sizes[slot] < 0) {
+			return;
+		}
+		Block block = writable(page);
 		if (block == null || block.seen[slot] == stamp) {
 			return;
 		}
 		block.seen[slot] = stamp;
+		if (index >= foldedBase) {
+			block.record(slot, id, true);
+			return;
+		}
 		block.counts[slot] += delta;
 		if (block.counts[slot] == 0) {
 			block.sizes[slot] = 0;
 		} else if (delta > 0) {
-			block.record(slot, id);
+			block.record(slot, id, false);
 		}
 	}
 
 	private void discard(int b) {
 		missing[b] = true;
 		if (blocks[b] != null) {
-			blocks[b].charge.close();
+			blocks[b].release();
 			blocks[b] = null;
 			bytes -= PAYLOAD;
 		}
@@ -187,14 +369,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return null;
 		}
 		try {
-			blocks[b] = new Block(charge, old);
+			blocks[b] = new Block(account, charge, old);
 		} catch (RuntimeException | Error failure) {
 			charge.close();
 			throw failure;
 		}
 		borrowed[b] = false;
 		if (old != null) {
-			old.charge.close();
+			old.release();
 		} else {
 			bytes += PAYLOAD;
 		}
@@ -203,6 +385,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	// The source is sealed before merging. Its per-label stamps are never reused by the destination.
 	void merge(LmdbTrigramIndex part) {
+		if (!part.compatible || !Arrays.equals(extra, part.extra)) {
+			compatible = false;
+			return;
+		}
 		for (int b = 0; b < blocks.length; b++) {
 			Block source = part.blocks[b];
 			if (part.missing[b]) {
@@ -216,7 +402,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				} else {
 					Block dest = writable(b);
 					if (dest != null) {
-						dest.merge(source);
+						dest.merge(source, foldedBase - (b << SHIFT));
 					}
 				}
 			}
@@ -227,29 +413,116 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	public void close() {
 		for (Block block : blocks) {
 			if (block != null) {
-				block.charge.close();
+				block.release();
 			}
 		}
 		directory.close();
 	}
 
+	private static final class Posting {
+		private final LmdbAdjacencySharedCharge charge;
+		private final long[] ids;
+		private final Object owner;
+		private int size;
+
+		Posting(Charge reservation, int capacity, Object owner) {
+			this.charge = new LmdbAdjacencySharedCharge(reservation);
+			this.ids = new long[capacity];
+			this.owner = owner;
+		}
+
+		long bytes() {
+			return 256L + ids.length * Long.BYTES;
+		}
+	}
+
 	private static final class Block {
+		private final Object owner = new Object();
+		private final Posting[] postings = new Posting[WIDTH];
+		private long postingBytes;
+		private final LmdbAdjacencyMemoryAccount account;
 		private final LmdbAdjacencySharedCharge charge;
 		private final long[] counts;
 		private final short[] seen = new short[WIDTH];
 		private final byte[] sizes;
 		private final long[] ids;
 
-		Block(Charge reservation, Block original) {
+		Block(LmdbAdjacencyMemoryAccount account, Charge reservation, Block original) {
+			this.account = account;
 			charge = new LmdbAdjacencySharedCharge(reservation);
 			counts = original == null ? new long[WIDTH] : original.counts.clone();
 			sizes = original == null ? new byte[WIDTH] : original.sizes.clone();
 			ids = original == null ? new long[WIDTH * LIMIT] : original.ids.clone();
+			if (original != null) {
+				for (int i = 0; i < WIDTH; i++) {
+					if (original.postings[i] != null) {
+						postings[i] = original.postings[i];
+						postings[i].charge.retain();
+					}
+				}
+				postingBytes = original.postingBytes;
+			}
+		}
+
+		void release() {
+			if (charge.releaseLast()) {
+				for (Posting list : postings) {
+					if (list != null) {
+						list.charge.close();
+					}
+				}
+			}
+		}
+
+		// Unknown is sticky for this generation. An incomplete inclusion list could remove
+		// real matches. Drop its storage even when a previous generation still owns it.
+		private void invalidate(int slot) {
+			sizes[slot] = -1;
+			var old = postings[slot];
+			if (old != null) {
+				postings[slot] = null;
+				postingBytes -= old.bytes();
+				old.charge.close();
+			}
+		}
+
+		private void append(int slot, long id) {
+			Posting old = postings[slot];
+			int size = old == null ? LIMIT : old.size;
+			if (old != null && old.ids[size - 1] == id) {
+				return;
+			}
+			if (old == null || old.owner != owner || size == old.ids.length) {
+				int capacity = old == null || size == old.ids.length ? size * 2 : old.ids.length;
+				var reservation = capacity > POSTING_LIMIT ? null : reserve(account, 256L + capacity * Long.BYTES);
+				if (reservation == null) {
+					invalidate(slot);
+					return;
+				}
+				try {
+					var copy = new Posting(reservation, capacity, owner);
+					System.arraycopy(old == null ? ids : old.ids, old == null ? slot * LIMIT : 0, copy.ids, 0, size);
+					copy.size = size;
+					postings[slot] = copy;
+					postingBytes += copy.bytes();
+				} catch (RuntimeException | Error failure) {
+					reservation.close();
+					throw failure;
+				}
+				if (old != null) {
+					postingBytes -= old.bytes();
+					old.charge.close();
+				}
+			}
+			var list = postings[slot];
+			if (list != null) {
+				list.ids[list.size++] = id;
+			}
 		}
 
 		// Saturation forfeits the list, never the count. Deletions can leave stale candidates.
 		// Consumers must confirm visibility before reading a label and use its current run size.
-		void record(int slot, long id) {
+		void record(int slot, long id, boolean expand) {
 			int size = sizes[slot];
 			if (size < 0) {
 				return;
@@ -260,22 +533,26 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					return;
 				}
 			}
-			if (size == LIMIT || id == 0) {
-				sizes[slot] = -1;
+			if (size == LIMIT && id != 0 && expand) {
+				append(slot, id);
+			} else if (size == LIMIT || id == 0) {
+				invalidate(slot);
 			} else {
 				ids[base + size] = id;
 				sizes[slot]++;
 			}
 		}
 
-		void merge(Block source) {
+		void merge(Block source, int firstFolded) {
 			for (int i = 0; i < WIDTH; i++) {
 				counts[i] += source.counts[i];
 				if (source.sizes[i] < 0) {
-					sizes[i] = -1;
+					invalidate(i);
 				} else {
-					for (int j = 0; j < source.sizes[i]; j++) {
-						record(i, source.ids[i * LIMIT + j]);
+					var list = source.postings[i];
+					int length = list == null ? source.sizes[i] : list.size;
+					for (int j = 0; j < length && sizes[i] >= 0; j++) {
+						record(i, list == null ? source.ids[i * LIMIT + j] : list.ids[j], i >= firstFolded);
 					}
 				}
 			}

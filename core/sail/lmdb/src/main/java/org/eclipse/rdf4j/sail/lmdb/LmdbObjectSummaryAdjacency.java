@@ -306,6 +306,12 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	}
 
 	@Override
+	public long[] lexicalCandidates(String needle, boolean lower) {
+		var summary = characters();
+		return summary == null ? null : summary.candidates(needle, lower);
+	}
+
+	@Override
 	public int trigramCandidates(long key, long[] output) {
 		var summary = characters();
 		return summary == null ? -1 : summary.candidates(key, output);

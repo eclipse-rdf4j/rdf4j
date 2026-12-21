@@ -11,7 +11,7 @@ import extension as ext
 
 class ExtensionTest(unittest.TestCase):
     def test_manifest(self):
-        self.assertEqual(17, len(ext.workload()))
+        self.assertEqual(18, len(ext.workload()))
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             (root / "inputs.sha256").write_bytes((ext.ROOT / "inputs.sha256").read_bytes())

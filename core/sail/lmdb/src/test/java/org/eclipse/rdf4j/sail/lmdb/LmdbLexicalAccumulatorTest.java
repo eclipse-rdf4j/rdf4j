@@ -32,8 +32,138 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbLexicalAccumulatorTest {
+	@Test
+	void incompletePostingsCannotDriveScansAndReleaseUnusablePayloads() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var pinned = LmdbTrigramIndex.create(account);
+				var saturated = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			char[] value = "abc".toCharArray();
+			for (int id = 1; id <= 4096; id++) {
+				pinned.add(id, value, 3, 1);
+				saturated.add(id, value, 3, 1);
+			}
+			saturated.add(4097, value, 3, 1);
+			fold.merge(pinned);
+			fold.merge(saturated);
+			assertNull(fold.candidates("abc", true));
+			assertEquals(4096, pinned.candidates("abc", true).length);
+			assertEquals(saturated.bytes(), fold.bytes());
+			// Only bcd has a complete list. The extra ID is possible until full-label verification.
+			fold.add(4098, "abcd".toCharArray(), 4, 1);
+			fold.add(4099, "bcd".toCharArray(), 3, 1);
+			assertArrayEquals(new long[] { 4098, 4099 }, fold.candidates("abcd", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "0123456789!@#$%^&*()_+-=~[]{};:æøåÆØÅαβγδεζηθικλμνξοπρστυφχψωΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ")
+	void oversizedAlphabetDeclinesWithoutCharging() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			assertNull(index);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void unsupportedScalarIntersectsAllThreeWildcardPositions() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			String[] values = { "LoǥHG", "lo🐾hg", "loXhg", "zoǥhg", "loǥhz", "lozzhg", "lo\nhg" };
+			for (int i = 0; i < values.length; i++) {
+				char[] chars = values[i].toCharArray();
+				index.add(i + 1, chars, chars.length, 3);
+			}
+			assertArrayEquals(new long[] { 1, 2, 3, 5, 6, 7 }, index.candidates("loǥ", true));
+			assertArrayEquals(new long[] { 1, 2, 3, 4, 5, 7 }, index.candidates("oǥh", true));
+			assertArrayEquals(new long[] { 1, 2, 3, 4, 6, 7 }, index.candidates("ǥhg", true));
+			assertArrayEquals(new long[] { 1, 2, 3, 7 }, index.candidates("loǥhg", true));
+			assertArrayEquals(new long[] { 1, 2, 3, 7 }, index.candidates("lo🐾hg", false));
+			assertNull(index.candidates("ǥ🐾h", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void foldedIntersectionSharesPinnedListsAndFallsBackAfterSaturation() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var pinned = LmdbTrigramIndex.create(account);
+				var worker = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			for (int i = 1; i <= 4096; i++) {
+				pinned.add(i, "HEL".toCharArray(), 3, 1);
+			}
+			for (int i = 1; i <= 32; i++) {
+				worker.add(i, "hElMeT".toCharArray(), 6, 5);
+			}
+			long bytes = account.totalChargedBytes();
+			fold.merge(pinned);
+			assertEquals(bytes, account.totalChargedBytes());
+			fold.merge(worker);
+			assertEquals(4096, pinned.candidates("hel", true).length);
+			assertNull(fold.candidates("hel", true));
+			assertEquals(32, fold.candidates("helmet", true).length);
+			fold.add(87, "ELM".toCharArray(), 3, 1);
+			assertEquals(32, fold.candidates("helmet", true).length);
+			assertEquals(33, fold.candidates("elm", true).length);
+			assertEquals(32, worker.candidates("elm", true).length);
+			assertEquals(0, fold.candidates("zxc", true).length);
+			assertNull(fold.candidates("123", true));
+			assertNull(fold.candidates("i\u0307b", true));
+			fold.add(14, "Kit".toCharArray(), 3, 1);
+			assertArrayEquals(new long[] { 14 }, fold.candidates("kit", true));
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try (var ignored = LmdbTrigramIndex.create(account)) {
+				assertNull(ignored);
+			}
+			for (int i = 100; i < 180; i++) {
+				fold.add(i, "elm".toCharArray(), 3, 1);
+			}
+			assertNull(fold.candidates("elm", true));
+			assertEquals(32, worker.candidates("elm", true).length);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "01.!æøåÆØÅ🐾ø")
+	void configuredCharactersIncludeSupplementaryScalarsAndLiteralDot() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		char[] text = "æøå0.1!🐾a0x1".toCharArray();
+		try (var index = LmdbTrigramIndex.create(account)) {
+			index.add(3, text, text.length, 7);
+			for (String word : new String[] { "æøå", "å0.", "0.1", "!🐾a", "🐾a0" }) {
+				int[] c = word.codePoints().toArray();
+				long key = ((long) c[0] << 42 | (long) c[1] << 21 | c[2]) + 1;
+				assertEquals(7, index.count(key), word);
+			}
+			assertEquals(7, index.count(Long.MIN_VALUE | (long) '0' << 42 | (long) '.' << 21 | '1'));
+			assertEquals(-1, index.count(((long) 'a' << 42 | (long) 'b' << 21 | '2') + 1));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void largerCandidateBufferCanRecoverSaturatedLists() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'h' << 42 | (long) 'e' << 21 | 'l') + 1;
+		long[] ids = new long[4096];
+		try (var index = LmdbTrigramIndex.create(account)) {
+			for (int i = 1; i <= 32; i++) {
+				index.add(i, "helmet".toCharArray(), 6, 3);
+			}
+			assertEquals(32, index.candidates(key, ids));
+			assertEquals(96, index.count(key));
+			assertEquals(32, ids[31]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@Test
 	void postingsShareBlocksAndDeclineUnprovenCoverage() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);

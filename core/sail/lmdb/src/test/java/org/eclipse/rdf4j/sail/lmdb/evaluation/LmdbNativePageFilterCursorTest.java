@@ -15,9 +15,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -25,18 +27,146 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.util.Values;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Regex;
+import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.DefaultLocale;
 
 final class LmdbNativePageFilterCursorTest {
+	@ParameterizedTest
+	@DefaultLocale("en")
+	@ValueSource(strings = { "projection", "join", "batch", "limit", "count", "empty", "uncovered", "oversized",
+			"unknown" })
+	void intersectsBeforeExpandingAndChecksTheOriginalFilter(String path, @TempDir File dir) throws Exception {
+		try (var dictionary = new LmdbNativeStringMatcherTest.ObservedStore(dir, false);
+				var reader = new LmdbNativeStringMatcherTest.Probe(dictionary)) {
+			checkIncomingCandidates(path, dictionary, reader);
+		}
+	}
+
+	private static void checkIncomingCandidates(String path, LmdbNativeStringMatcherTest.ObservedStore dictionary,
+			LmdbNativeStringMatcherTest.Probe reader) throws Exception {
+		// The stale candidate still has valid matching dictionary text. A second has all trigrams out of position.
+		long[] ids = dictionary.insert(List.of(Values.literal("stale helmet"), Values.literal("hel elm lme met"),
+				Values.literal("Safety HELMET")));
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeAdjacency.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(probe.adjacency(11L, false)).thenReturn(view);
+		when(view.lexicalCandidates("helmet", true)).thenReturn(switch (path) {
+		case "empty" -> new long[0];
+		case "oversized" -> new long[4097];
+		case "unknown" -> null;
+		default -> ids;
+		});
+		when(view.find(ids[0])).thenReturn(NativeAdjacency.NOT_FOUND);
+		when(view.find(ids[1])).thenReturn(31L);
+		when(view.size(31)).thenReturn(8L);
+		when(view.find(ids[2])).thenReturn(path.equals("uncovered") ? NativeAdjacency.NOT_COVERED : 32L);
+		when(view.size(32)).thenReturn(3L);
+		when(view.neighborAt(32, 0)).thenReturn(101L);
+		when(view.neighborAt(32, 1)).thenReturn(101L);
+		when(view.neighborAt(32, 2)).thenReturn(102L);
+		when(view.quadCount()).thenReturn(5000L);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 5000D);
+		var lower = new FunctionCall(FN.LOWER_CASE.stringValue(), new Str(Var.of("o")));
+		var contains = new FunctionCall(FN.CONTAINS.stringValue(), lower, new ValueConstant(Values.literal("helmet")));
+		var scalar = NativeScalarPlan.create(contains, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		var exact = reader.compile(contains);
+		var tested = new ArrayList<Long>();
+		var payloads = new ArrayList<Long>();
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> {
+			long id = input.id(1);
+			tested.add(id);
+			dictionary.onNextRead(() -> payloads.add(id));
+			return reader.accept(exact, id) ? LmdbNativeTruth.TRUE : LmdbNativeTruth.FALSE;
+		}, scalar);
+		var subjects = new ArrayList<Long>();
+		boolean decline = path.equals("uncovered") || path.equals("oversized") || path.equals("unknown");
+		if (decline) {
+			assertThat(LmdbNativePageFilterCursor.tryOpen(pattern, filter, 2L, row)).isNull();
+			verify(view).lexicalCandidates("helmet", true);
+			verify(view, never()).size(anyLong());
+		} else if (path.equals("count")) {
+			var aggregate = AggregateSpec.star("n");
+			assertThat(LmdbNativeLexicalPageBounds.count(new FilterPlan(pattern, filter, 2L),
+					new AggregateSpec[] { aggregate }, row)).isEqualTo(3);
+			verify(view, never()).neighborAt(anyLong(), anyLong());
+		} else if (path.equals("batch")) {
+			var scan = new LmdbNativeFilteredScan(pattern, List.of(new MaskedFilter(filter, 2L)), false, 1, 2D);
+			try (var cursor = LmdbWildcardPredicateBatch.tryOpenFiltered(scan, row, 2)) {
+				assertThat(cursor).isInstanceOf(LmdbNativePageFilterCursor.class);
+				var batch = new NativeBatch(2, 2);
+				for (int n; (n = cursor.fill(batch)) > 0;) {
+					for (int i = 0; i < n; i++) {
+						subjects.add(batch.get(0, i));
+					}
+					batch.copyToRow(batch.selection[0], row.slots);
+					row.recomputeBoundMask();
+				}
+			}
+		} else {
+			var suffix = new ValuesPlan(new ValuesRow[] { new ValuesRow(new int[] { 0 }, new long[] { 101L }) });
+			var order = new SlotPlan[] { pattern, suffix };
+			var join = new MultiJoinPlan(order, new MaskedFilter[] { new MaskedFilter(filter, 2L) });
+			try (var cursor = path.equals("join")
+					? join.openChain(new MultiJoinPlan.OrderedPlan(order, new int[] { 0 }), 2, row)
+					: LmdbNativePageFilterCursor.tryOpen(pattern, filter, 2L, row)) {
+				assertThat(cursor).as("incoming lexical candidate scan").isNotNull();
+				while (cursor.next()) {
+					subjects.add(row.id(0));
+					assertThat(row.id(1)).isEqualTo(ids[2]);
+					if (path.equals("limit")) {
+						break;
+					}
+				}
+			}
+		}
+		assertThat(tested).isEqualTo(decline || path.equals("empty") ? List.of() : List.of(ids[1], ids[2]));
+		assertThat(payloads).isEqualTo(tested);
+		assertThat(subjects).isEqualTo(switch (path) {
+		case "count", "empty", "unknown", "uncovered", "oversized" -> List.of();
+		case "limit" -> List.of(101L);
+		case "join" -> List.of(101L, 101L);
+		default -> List.of(101L, 101L, 102L);
+		});
+		assertThat(row.boundMask()).isZero();
+		verify(view, never()).openPageCursor();
+		verify(view).close();
+		verify(probe).close();
+	}
+
+	@Test
+	@DefaultLocale("tr")
+	void lowerCaseMatchingDeclinesWhenTheLocaleCanChangeMembership() {
+		var lower = new FunctionCall(FN.LOWER_CASE.stringValue(), new Str(Var.of("o")));
+		var contains = new FunctionCall(FN.CONTAINS.stringValue(), lower, new ValueConstant(Values.literal("iii")));
+		var scalar = NativeScalarPlan.create(contains, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, scalar);
+		assertThat(LmdbNativeLexicalCandidates.recipe(filter, 1)).isNull();
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "projection", "join", "batch", "batchRoot", "batchClose", "limit" })
 	void prunesBeforeExpandingSubjectsAndPreservesWeights(String path) throws Exception {

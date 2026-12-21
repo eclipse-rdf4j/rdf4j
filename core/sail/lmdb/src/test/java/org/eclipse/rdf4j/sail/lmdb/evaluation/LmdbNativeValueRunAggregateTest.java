@@ -41,6 +41,7 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -535,6 +536,7 @@ class LmdbNativeValueRunAggregateTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@DefaultLocale("en")
 	void countsUnseenTrigramsOnLargeIncomingDomains(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -555,11 +557,13 @@ class LmdbNativeValueRunAggregateTest {
 					actual.add(s, p, object, p);
 				}
 			}
-			for (String label : List.of("ComCom", "zxyzzz", "zzqzxy", "zxyzzqzxyzzq", "zxy zzq xyz yzz")) {
+			for (String label : List.of("ComCom", "zxyzzz", "zzqzxy", "zxyzzqzxyzzq", "zxy zzq xyz yzz",
+					"Helmet supplier", "HELMET", "hel elm lme met", "LoǥHg", "loXhg")) {
 				var value = vf.createLiteral(label, "en");
 				actual.add(p, p, value);
 				actual.add(p, p, value, p);
 			}
+			actual.add(p, vf.createIRI("urn:type"), vf.createIRI("urn:company"));
 			actual.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String template = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:gram> ?o FILTER(%s) }";
@@ -584,6 +588,48 @@ class LmdbNativeValueRunAggregateTest {
 				assertThat(languageCount(actual, query)).as(needle)
 						.isEqualTo(needle.equals("zxyzzq") ? 2 : needle.equals("zzqzxy") ? 4 : 0);
 			}
+			String lower = "CONTAINS(LCASE(STR(?o)), 'helmet')";
+			String count = template.formatted(lower);
+			assertThat(languageCount(actual, count)).isEqualTo(4);
+			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalCandidateScansActual=1", "lexicalCandidateIdsActual=3",
+							"predicatePostingCountsActual=1");
+			String select = "SELECT ?s ?o WHERE { ?s <urn:gram> ?o FILTER(" + lower + ") }";
+			try (var rows = actual.prepareTupleQuery(select).evaluate()) {
+				assertThat(rows.stream().map(binding -> binding.getValue("o").stringValue()).toList())
+						.containsExactlyInAnyOrder("Helmet supplier", "Helmet supplier", "HELMET", "HELMET");
+			}
+			String join = select.replace("WHERE {", "WHERE { ?s <urn:type> <urn:company> .");
+			for (var query : List.of(select, select + " LIMIT 2", join, join + " LIMIT 2")) {
+				try (var rows = actual.prepareTupleQuery(query).evaluate()) {
+					assertThat(rows.stream().map(binding -> binding.getValue("s")).toList())
+							.hasSize(query.endsWith("LIMIT 2") ? 2 : 4)
+							.containsOnly(p);
+				}
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(query)
+						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			}
+			for (String tag : List.of("en", "fr")) {
+				String restricted = select.replace("FILTER(", "FILTER(LANGMATCHES(LANG(?o), '" + tag + "')) FILTER(");
+				try (var rows = actual.prepareTupleQuery(restricted).evaluate()) {
+					assertThat(rows.stream().count()).isEqualTo(tag.equals("en") ? 4 : 0);
+				}
+				assertThat(actual.prepareTupleQuery(restricted).explain(Explanation.Level.Telemetry).toString())
+						.as(restricted)
+						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			}
+			String unicode = select.replace("'helmet'", "'loǥhg'");
+			try (var rows = actual.prepareTupleQuery(unicode).evaluate()) {
+				assertThat(rows.stream().map(binding -> binding.getValue("o").stringValue()).toList())
+						.containsExactly("LoǥHg", "LoǥHg");
+			}
+			assertThat(actual.prepareTupleQuery(unicode).explain(Explanation.Level.Telemetry).toString())
+					.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			String unicodeCount = count.replace("'helmet'", "'loǥhg'");
+			assertThat(languageCount(actual, unicodeCount)).isEqualTo(2);
+			assertThat(actual.prepareTupleQuery(unicodeCount).explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalCandidateScansActual=1", "predicatePostingCountsActual=1");
 			// All three anchors overflow. Only a complete scan can teach this exact ordered needle.
 			String common = template.formatted("CONTAINS(?o,'comcom')");
 			assertThat(languageCount(actual, common)).isEqualTo(54000);

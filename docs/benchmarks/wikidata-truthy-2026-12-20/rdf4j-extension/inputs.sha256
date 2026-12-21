@@ -15,3 +15,4 @@ c2307e68a45f13deca219c7d42b0d4dc219539b4566cd22d6b2b003aa6ae523c  queries/10-com
 0d8d5b0bd56de1bd79095d7b585248b0fbbe0043ff61f888c2c5a87f80bad6c2  queries/15-helmet-languages.rq
 d47bf0d1d1f84fdec9783f2d001d705b95d37898c09e75a067df9ec9900aca40  queries/16-folded-com.rq
 697873ff7481e2a3d7fc7cda15212de23c9488577803869bcfb13088ead1bc93  queries/17-helmet-company-limit.rq
+5b31116dd4b3765d682c8c2416fa127f8b674e1df89bea478402908ff845cb27  queries/18-unsupported-middle.rq

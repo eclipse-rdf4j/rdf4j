@@ -20,8 +20,8 @@ from measure import check_repository
 def workload(root=ROOT):
     entries = (root / "inputs.sha256").read_text().splitlines()
     paths = sorted((root / "queries").glob("*.rq"))
-    if len(entries) != 17 or len(paths) != len(entries):
-        raise ValueError("Expected 17 RDF4J extension queries")
+    if len(entries) != 18 or len(paths) != len(entries):
+        raise ValueError("Expected 18 RDF4J extension queries")
     queries = []
     for index, (path, line) in enumerate(zip(paths, entries), 1):
         query = path.read_bytes()
@@ -53,7 +53,7 @@ def answer(number, data):
             raise ValueError("Missing ASK boolean")
         return json.dumps(result)
     header = {"05": "?item\t?label\t?country", "07": "?item", "15": "?language\t?count"}.get(
-        number, "?count" if "08" <= number <= "14" or number == "16" else "?item\t?label")
+        number, "?count" if "08" <= number <= "14" or number in {"16", "18"} else "?item\t?label")
     lines = data.decode().removesuffix("\n").split("\n")
     if (not data.endswith(b"\n") or lines[0] != header
             or any(line.count("\t") != header.count("\t") or not line for line in lines[1:])):
