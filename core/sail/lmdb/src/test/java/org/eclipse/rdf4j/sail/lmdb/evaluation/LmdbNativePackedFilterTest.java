@@ -121,7 +121,7 @@ class LmdbNativePackedFilterTest {
 			String rounded = "'16777216'^^<http://www.w3.org/2001/XMLSchema#float>";
 			for (var filter : List.of("?o >= " + rounded, rounded + " < ?o", "?o = " + rounded,
 					"?o != 9007199254740992e0", "-9007199254740992e0 >= ?o", "?o < -1.25", "?o > 0.125", "?o = 7",
-					"0 != ?o")) {
+					"0 != ?o", "?o < -4 || (?o >= 7 && ?o < 34)")) {
 				String body = " WHERE { ?s <urn:integer> ?o FILTER (" + filter + ") }";
 				for (String strategy : List.of("irKernel", "irKernelInterpreted", "batch", "nestedLoop", "count",
 						"auto")) {
@@ -163,6 +163,17 @@ class LmdbNativePackedFilterTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void packedFiltersPreserveBagsAndWeights(@TempDir File directory) {
+		checkPackedFilters(directory, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void compoundFiltersFuseAcrossRowsAndCounts(@TempDir File directory) {
+		checkPackedFilters(directory, true);
+	}
+
+	private void checkPackedFilters(File directory, boolean compound) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -186,7 +197,12 @@ class LmdbNativePackedFilterTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			for (String type : List.of("boolean", "float", "double")) {
 				String constant = type.equals("boolean") ? "true" : "0";
-				String body = " WHERE { ?s <urn:" + type + "> ?o FILTER (?o < " + constant + ") }";
+				String filter = "?o < " + constant;
+				if (compound) {
+					filter = type.equals("boolean") ? "?o = false || (true = ?o && ?o != true)"
+							: "?o < -2 || (1 < ?o && ?o <= 3)";
+				}
+				String body = " WHERE { ?s <urn:" + type + "> ?o FILTER (" + filter + ") }";
 				for (String strategy : List.of("irKernel", "irKernelInterpreted", "batch", "nestedLoop", "count")) {
 					boolean count = strategy.equals("count");
 					String text = (count ? "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)" : "SELECT ?s ?o")
@@ -207,6 +223,9 @@ class LmdbNativePackedFilterTest {
 								.doesNotContain("nativeExecutionPath=" + strategy + "Interpreted");
 					}
 				}
+			}
+			if (compound) {
+				return;
 			}
 			var predicate = VF.createIRI("urn:float");
 			String body = " WHERE { ?s <urn:float> ?o FILTER (16777217 = ?o) }";

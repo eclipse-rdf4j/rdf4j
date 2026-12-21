@@ -679,6 +679,44 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
+	void packedJunctionsKeyOperatorsAndRebindAllCuts() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var below = new KernelScalar.PackedComparison(ValueIds.T_ORD_INTEGER, CompareOp.LT, 0);
+		var above = new KernelScalar.PackedComparison(ValueIds.T_ORD_INTEGER, CompareOp.GE, 1);
+		long bias = ValueIds.ORDERED_BIAS;
+		long[] ids = { orderedIntId(-1), orderedIntId(0), orderedIntId(1) };
+		String previous = null;
+		for (boolean and : List.of(false, true)) {
+			var instruction = new KernelScalar.PackedJunction(and, below, above);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+			var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+			assertNotEquals(previous, ir.shapeKey());
+			previous = ir.shapeKey();
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains("((a0 >> 7) < c0)" + (and ? " && " : " || ") + "((a0 >> 7) >= c1)"));
+			var execution = KernelCompilationTestSupport.compile(ir);
+			try {
+				for (long[] cuts : List.of(new long[] { bias, bias + 1 }, new long[] { bias + 1, bias })) {
+					execution.bind(context().constants(cuts).domains(ids).hooks(null).build());
+					long[] output = new long[1];
+					for (int i = 0; i < ids.length; i++) {
+						long value = bias + i - 1;
+						boolean match = and ? value < cuts[0] && value >= cuts[1] : value < cuts[0] || value >= cuts[1];
+						assertEquals(match, instruction.test(ids[i], cuts));
+						if (match) {
+							assertEquals(1, execution.fill(output, 1));
+							assertEquals(ids[i], output[0]);
+						}
+					}
+					assertEquals(0, execution.fill(output, 1));
+				}
+			} finally {
+				execution.close();
+			}
+		}
+	}
+
+	@Test
 	void promotedEqualityRebindsBothIntegerCuts() throws Exception {
 		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
 		long bias = ValueIds.ORDERED_BIAS;

@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.util.function.LongToIntFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
@@ -23,10 +24,39 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /** Bind value-domain proofs to one execution. No predicate cardinality flows through a join. */
 final class LmdbNativePredicateProof {
+	// At most eight leaves, including comparisons inside a shared scalar plan.
+	static final int MAX_LOGIC_DEPTH = 3;
+
 	private LmdbNativePredicateProof() {
 	}
 
-	record PackedTest(int type, CompareOp op, long threshold, long upper) {
+	sealed interface PackedCondition {
+		boolean matches(long id);
+
+		boolean calendar();
+
+		KernelScalar.PackedExpression lower(LongToIntFunction constants);
+	}
+
+	private record BoundJunction(boolean and, PackedCondition left, PackedCondition right) implements PackedCondition {
+		@Override
+		public boolean matches(long id) {
+			boolean result = left.matches(id);
+			return result == and ? right.matches(id) : result;
+		}
+
+		@Override
+		public boolean calendar() {
+			return left.calendar();
+		}
+
+		@Override
+		public KernelScalar.PackedExpression lower(LongToIntFunction constants) {
+			return new KernelScalar.PackedJunction(and, left.lower(constants), right.lower(constants));
+		}
+	}
+
+	record PackedTest(int type, CompareOp op, long threshold, long upper) implements PackedCondition {
 		PackedTest(int type, CompareOp op, long threshold) {
 			this(type, op, threshold, 0L);
 		}
@@ -35,17 +65,68 @@ final class LmdbNativePredicateProof {
 			return type == ValueIds.T_ORD_INTEGER && (op == CompareOp.EQ || op == CompareOp.NE);
 		}
 
-		boolean matches(long id) {
+		@Override
+		public KernelScalar.PackedExpression lower(LongToIntFunction constants) {
+			return new KernelScalar.PackedComparison(type, op, constants.applyAsInt(threshold),
+					interval() ? constants.applyAsInt(upper) : -1);
+		}
+
+		@Override
+		public boolean matches(long id) {
 			return KernelScalar.PackedComparison.matches(type, op, id, threshold, upper);
 		}
 
-		boolean calendar() {
+		@Override
+		public boolean calendar() {
 			return type == ValueIds.T_DATE || type == ValueIds.T_DATETIME || type == ValueIds.T_DATETIMESTAMP;
 		}
 	}
 
+	record Junction(boolean and, InputProof left, InputProof right) {
+		PackedCondition bind(NativeAdjacency view, boolean allowInteger) {
+			var a = left.bind(view, allowInteger);
+			if (a == null) {
+				return null;
+			}
+			var b = right.bind(view, allowInteger);
+			if (b == null) {
+				return null;
+			}
+			// Both leaves are total on the same certified producer. Collapse the entire Boolean
+			// truth table to a single comparison, including tautologies and contradictions.
+			if (a instanceof PackedTest x && x.type == ValueIds.T_BOOLEAN
+					&& b instanceof PackedTest y && y.type == ValueIds.T_BOOLEAN) {
+				long zero = ValueIds.createId(ValueIds.T_BOOLEAN, 0);
+				long one = ValueIds.createId(ValueIds.T_BOOLEAN, 1);
+				boolean onFalse = and ? x.matches(zero) && y.matches(zero) : x.matches(zero) || y.matches(zero);
+				boolean onTrue = and ? x.matches(one) && y.matches(one) : x.matches(one) || y.matches(one);
+				return new PackedTest(ValueIds.T_BOOLEAN, onFalse == onTrue
+						? (onTrue ? CompareOp.GE : CompareOp.LT)
+						: (onTrue ? CompareOp.NE : CompareOp.EQ), 0);
+			}
+			return new BoundJunction(and, a, b);
+		}
+	}
+
 	record InputProof(KernelTermKindProof kinds, LmdbNativePackedCalendar.ComparisonKey constant, CompareOp op,
-			LmdbNativeValueCodec.DecodedValue scalar) {
+			LmdbNativeValueCodec.DecodedValue scalar, Junction junction) {
+		private InputProof(KernelTermKindProof kinds, LmdbNativePackedCalendar.ComparisonKey constant, CompareOp op,
+				LmdbNativeValueCodec.DecodedValue scalar) {
+			this(kinds, constant, op, scalar, null);
+		}
+
+		PackedCondition bind(NativeAdjacency view) {
+			return bind(view, false);
+		}
+
+		private PackedCondition bind(NativeAdjacency view, boolean allowInteger) {
+			if (junction != null) {
+				return junction.bind(view, allowInteger);
+			}
+			var test = bindLiteral(view);
+			return test == null && allowInteger && scalar != null ? bindInteger(view) : test;
+		}
+
 		NativeAdjacency.CalendarBounds compatibleBounds(NativeAdjacency view) {
 			var bounds = view.calendarBounds();
 			return bounds != null && bounds.type() == constant.type() && bounds.zone() == constant.zone() ? bounds
@@ -71,7 +152,7 @@ final class LmdbNativePredicateProof {
 			};
 		}
 
-		PackedTest bind(NativeAdjacency view) {
+		private PackedTest bindLiteral(NativeAdjacency view) {
 			if (constant != null) {
 				return compatibleBounds(view) == null ? null : new PackedTest(constant.type(), op, constant.key());
 			}
@@ -121,6 +202,17 @@ final class LmdbNativePredicateProof {
 	}
 
 	static InputProof singleInput(NativeBooleanFilter filter, int slot) {
+		return singleInput(filter, slot, MAX_LOGIC_DEPTH);
+	}
+
+	static InputProof combine(boolean and, InputProof left, InputProof right) {
+		if (left == null || right == null || left.kinds != null || right.kinds != null) {
+			return null;
+		}
+		return new InputProof(null, null, null, null, new Junction(and, left, right));
+	}
+
+	static InputProof singleInput(NativeBooleanFilter filter, int slot, int depth) {
 		var condition = LmdbNativeStructuralPlan.inspect(filter);
 		if (condition.capabilities().effects() != EffectClass.PURE) {
 			return null;
@@ -132,6 +224,11 @@ final class LmdbNativePredicateProof {
 		if (condition instanceof FragmentTruthFilter fragment) {
 			condition = fragment.exactFilter();
 		}
+		if (condition instanceof BooleanCombinationFilter binary) {
+			return depth == 0 ? null
+					: combine(binary.conjunction, singleInput(binary.left, slot, depth - 1),
+							singleInput(binary.right, slot, depth - 1));
+		}
 		LmdbNativeValueCodec.DecodedValue value;
 		CompareOp op;
 		if (condition instanceof CachedCompareFilter comparison && comparison.slot == slot) {
@@ -139,15 +236,14 @@ final class LmdbNativePredicateProof {
 			op = comparison.constantOnLeft ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(comparison.op)
 					: comparison.op;
 		} else if (condition instanceof LmdbNativeCompiledBoolean compiled && compiled.scalarPlan() != null) {
-			var comparison = compiled.scalarPlan().constantComparison(slot);
-			if (comparison == null) {
-				return null;
-			}
-			value = LmdbNativeValueCodec.fromValue(comparison.constant());
-			op = comparison.operator();
+			return compiled.scalarPlan().comparisonProof(slot, depth);
 		} else {
 			return null;
 		}
+		return comparisonProof(value, op);
+	}
+
+	static InputProof comparisonProof(LmdbNativeValueCodec.DecodedValue value, CompareOp op) {
 		if (value == null || value.error()) {
 			return null;
 		}
@@ -214,11 +310,8 @@ final class LmdbNativePredicateProof {
 					return input;
 				}
 				Selection accepted;
-				if (proof.scalar() != null) {
-					var test = proof.bind(view);
-					if (test == null) {
-						test = proof.bindInteger(view);
-					}
+				if (proof.scalar() != null || proof.junction() != null) {
+					var test = proof.bind(view, true);
 					return test == null ? input : fuse(input, producers, producer, filter, slot, test, row);
 				}
 				if (proof.constant() != null) {
@@ -254,7 +347,7 @@ final class LmdbNativePredicateProof {
 	}
 
 	private static SlotPlan fuse(SlotPlan input, SlotPlan producers, PatternPlan producer,
-			NativeBooleanFilter original, int slot, PackedTest proof, RowState row) {
+			NativeBooleanFilter original, int slot, PackedCondition proof, RowState row) {
 		long mask = 1L << slot;
 		if (producers instanceof MultiJoinPlan join) {
 			// Reordering may test the slot as soon as another pattern binds it, before the join
@@ -281,7 +374,7 @@ final class LmdbNativePredicateProof {
 	}
 
 	/** One snapshot, one mandatory stored producer. Both kernel backends bind the same primitive comparison. */
-	record PackedFilter(int slot, PackedTest proof, LmdbNativePagePredicate page, TupleExpr telemetry)
+	record PackedFilter(int slot, PackedCondition proof, LmdbNativePagePredicate page, TupleExpr telemetry)
 			implements NativeBooleanFilter {
 		private boolean matches(long id) {
 			if (telemetry != null) {

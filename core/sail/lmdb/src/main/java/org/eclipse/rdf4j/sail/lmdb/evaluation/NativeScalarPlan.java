@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
+import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Coalesce;
 import org.eclipse.rdf4j.query.algebra.Compare;
@@ -323,8 +324,28 @@ final class NativeScalarPlan {
 	}
 
 	/** Read the frozen operands without cloning an arbitrary expression tree for each proof attempt. */
+	LmdbNativePredicateProof.InputProof comparisonProof(int slot, int depth) {
+		return comparisonProof(expression, slot, depth);
+	}
+
+	private LmdbNativePredicateProof.InputProof comparisonProof(ValueExpr value, int slot, int depth) {
+		if (depth > 0 && value instanceof BinaryValueOperator binary && (value instanceof And || value instanceof Or)) {
+			return LmdbNativePredicateProof.combine(value instanceof And,
+					comparisonProof(binary.getLeftArg(), slot, depth - 1),
+					comparisonProof(binary.getRightArg(), slot, depth - 1));
+		}
+		var comparison = constantComparison(value, slot);
+		return comparison == null ? null
+				: LmdbNativePredicateProof.comparisonProof(
+						LmdbNativeValueCodec.fromValue(comparison.constant()), comparison.operator());
+	}
+
 	ConstantComparison constantComparison(int slot) {
-		if (!(expression instanceof Compare compare)) {
+		return constantComparison(expression, slot);
+	}
+
+	private ConstantComparison constantComparison(ValueExpr value, int slot) {
+		if (!(value instanceof Compare compare)) {
 			return null;
 		}
 		boolean reverse = LmdbNativeScalarExpressionCompiler.constantOperand(compare.getLeftArg()) != null;

@@ -70,13 +70,68 @@ final class KernelScalar {
 		}
 	}
 
+	// Keep logical structure in the cache key. Only constant slots belong to the shared kernel.
+	sealed interface PackedExpression {
+		boolean test(long id, long[] constants);
+
+		String javaExpression();
+
+		void key(StringBuilder key);
+
+		void requirements(LmdbNativeKernelIr.Requirements requirements);
+	}
+
+	record PackedJunction(boolean and, PackedExpression left, PackedExpression right) implements PackedExpression {
+		@Override
+		public boolean test(long id, long[] constants) {
+			boolean result = left.test(id, constants);
+			return result == and ? right.test(id, constants) : result;
+		}
+
+		@Override
+		public String javaExpression() {
+			return "(" + left.javaExpression() + (and ? " && " : " || ") + right.javaExpression() + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append(and ? "and(" : "or(");
+			left.key(key);
+			right.key(key.append(','));
+			key.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			left.requirements(requirements);
+			right.requirements(requirements);
+		}
+	}
+
 	/** The constant is rebound with each invocation. Only the proven encoding and operation affect code shape. */
-	record PackedComparison(int type, CompareOp op, int constantIndex, int upperIndex) {
+	record PackedComparison(int type, CompareOp op, int constantIndex, int upperIndex) implements PackedExpression {
 		PackedComparison(int type, CompareOp op, int constantIndex) {
 			this(type, op, constantIndex, -1);
 		}
 
-		boolean test(long id, long[] constants) {
+		@Override
+		public void key(StringBuilder key) {
+			key.append(type).append(',').append(op).append(",c").append(constantIndex);
+			if (upperIndex >= 0) {
+				key.append(",c").append(upperIndex);
+			}
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			requirements.constantIndex(constantIndex);
+			if (upperIndex >= 0) {
+				requirements.constantIndex(upperIndex);
+			}
+		}
+
+		@Override
+		public boolean test(long id, long[] constants) {
 			return matches(type, op, id, constants[constantIndex], upperIndex < 0 ? 0 : constants[upperIndex]);
 		}
 
@@ -98,7 +153,8 @@ final class KernelScalar {
 			return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, threshold), op);
 		}
 
-		String javaExpression() {
+		@Override
+		public String javaExpression() {
 			String operator = op.getSymbol();
 			if (op == CompareOp.EQ) {
 				operator = "==";

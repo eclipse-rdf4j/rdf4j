@@ -2423,7 +2423,7 @@ final class LmdbNativeKernelIr {
 		final KernelTermKindProof pageProof;
 		final KernelScalar.Operation scalar;
 		final KernelScalar.Direct direct;
-		final KernelScalar.PackedComparison packed;
+		final KernelScalar.PackedExpression packed;
 		final KernelFilterTree tree;
 		final boolean observed;
 
@@ -2445,7 +2445,7 @@ final class LmdbNativeKernelIr {
 		}
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
-				KernelScalar.Binding binding, KernelScalar.PackedComparison packed) {
+				KernelScalar.Binding binding, KernelScalar.PackedExpression packed) {
 			this.packed = packed;
 			this.scalar = binding == null ? null : binding.operation();
 			this.direct = binding == null ? null : binding.direct();
@@ -2469,15 +2469,7 @@ final class LmdbNativeKernelIr {
 			if (scalar != null) {
 				key.append(",scalar=").append(scalar);
 				if (packed != null) {
-					key.append(",packed=")
-							.append(packed.type())
-							.append(',')
-							.append(packed.op())
-							.append(",c")
-							.append(packed.constantIndex());
-					if (packed.upperIndex() >= 0) {
-						key.append(",c").append(packed.upperIndex());
-					}
+					packed.key(key.append(",packed="));
 				} else if (direct != null) {
 					key.append(",fragment=").append(direct.ir().shapeKey());
 				} else if (tree != null) {
@@ -2497,10 +2489,7 @@ final class LmdbNativeKernelIr {
 		void requirements(Requirements requirements) {
 			requirements.hooks = true;
 			if (packed != null) {
-				requirements.constantIndex(packed.constantIndex());
-				if (packed.upperIndex() >= 0) {
-					requirements.constantIndex(packed.upperIndex());
-				}
+				packed.requirements(requirements);
 			}
 			for (Operand arg : args) {
 				requirements.operand(arg);

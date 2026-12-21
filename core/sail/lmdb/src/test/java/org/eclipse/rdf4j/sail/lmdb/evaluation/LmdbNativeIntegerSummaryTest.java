@@ -74,6 +74,15 @@ class LmdbNativeIntegerSummaryTest {
 			assertThat(one(actual, range)).isEqualTo(one(expected, range));
 			assertThat(actual.prepareTupleQuery(range).explain(Explanation.Level.Telemetry).toString())
 					.contains("integerRangeSumsActual=1");
+			for (String filter : new String[] { "(?o >= 0 && ?o < 7) || ?o >= 1",
+					"?o >= 0 || ?o = 7", "?o < 1 || ?o >= 7" }) {
+				String combined = range.replace("?o >= -0.5", filter);
+				assertThat(one(actual, combined)).isEqualTo(one(expected, combined));
+				int intervals = filter.startsWith("?o <") ? 2 : 1;
+				assertThat(actual.prepareTupleQuery(combined).explain(Explanation.Level.Telemetry).toString())
+						.as(filter)
+						.contains("integerRangeSumsActual=" + intervals);
+			}
 			pin.begin(IsolationLevels.SNAPSHOT);
 			var original = one(pin, query);
 			for (var con : connections) {

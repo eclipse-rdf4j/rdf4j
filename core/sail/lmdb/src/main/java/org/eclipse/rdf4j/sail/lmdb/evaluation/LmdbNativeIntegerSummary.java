@@ -83,7 +83,7 @@ final class LmdbNativeIntegerSummary {
 			}
 			row.cancellation.check();
 			var ranges = filter == null ? List.of(pattern.range)
-					: weighted ? sumIntervals(pattern, filter.filter) : intervals(pattern, filter.filter);
+					: intervals(pattern, filter.filter);
 			var comparison = ranges == null && filter != null && !weighted
 					? decimalComparison(pattern, filter.filter)
 					: null;
@@ -466,90 +466,124 @@ final class LmdbNativeIntegerSummary {
 		return result;
 	}
 
-	private static List<LmdbKeyRange> sumIntervals(PatternPlan pattern, NativeBooleanFilter filter) {
-		var condition = LmdbNativeStructuralPlan.inspect(filter);
-		if (condition instanceof FragmentTruthFilter fragment) {
-			condition = fragment.exactFilter();
-		}
-		if (!(condition instanceof BooleanCombinationFilter both) || !both.conjunction) {
-			return intervals(pattern, filter);
-		}
-		var left = intervals(pattern, both.left);
-		var right = intervals(pattern, both.right);
-		if (left == null || right == null || left.size() != 1 || right.size() != 1) {
+	private static List<LmdbKeyRange> intervals(PatternPlan pattern, NativeBooleanFilter filter) {
+		var matches = matches(filter, pattern.o.slot, LmdbNativePredicateProof.MAX_LOGIC_DEPTH);
+		if (matches == null) {
 			return null;
 		}
-		var a = left.get(0);
-		var b = right.get(0);
-		byte[] low = a.lowKey();
-		byte[] high = a.highKeyExclusive();
-		if (low == null || b.lowKey() != null && Arrays.compareUnsigned(low, b.lowKey()) < 0) {
-			low = b.lowKey();
+		var ranges = new ArrayList<LmdbKeyRange>(matches.size());
+		for (var match : matches) {
+			ranges.add(LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, match.low, match.high));
 		}
-		if (high == null || b.highKeyExclusive() != null && Arrays.compareUnsigned(high, b.highKeyExclusive()) > 0) {
-			high = b.highKeyExclusive();
-		}
-		return low != null && high != null && Arrays.compareUnsigned(low, high) >= 0 ? List.of()
-				: List.of(new LmdbKeyRange(low, high, "posc", TripleIndex.OBJ_IDX));
+		return ranges;
 	}
 
-	private static List<LmdbKeyRange> intervals(PatternPlan pattern, NativeBooleanFilter filter) {
+	private static List<Interval> matches(NativeBooleanFilter filter, int slot, int depth) {
 		var condition = LmdbNativeStructuralPlan.inspect(filter);
 		if (condition instanceof FragmentTruthFilter fragment) {
 			condition = fragment.exactFilter();
 		}
+		if (condition instanceof BooleanCombinationFilter both) {
+			return depth == 0 ? null
+					: combine(both.conjunction, matches(both.left, slot, depth - 1),
+							matches(both.right, slot, depth - 1));
+		}
 		Value[] constants = null;
-		if (condition instanceof ValueSetFilter set && set.slot == pattern.o.slot) {
+		if (condition instanceof ValueSetFilter set && set.slot == slot) {
 			constants = set.queryValues;
 		} else if (condition instanceof NativeValueOutcomeBooleanFilter semantic && semantic.membership != null
-				&& !semantic.membership.language() && semantic.membership.slot() == pattern.o.slot) {
+				&& !semantic.membership.language() && semantic.membership.slot() == slot) {
 			constants = semantic.membership.values();
 		}
-		if (constants != null && constants.length <= MAX_PROBES) {
-			var candidates = new ArrayList<Interval>(constants.length);
-			for (var value : constants) {
-				var interval = equality(LmdbNativeValueCodec.fromValue(value));
-				if (interval == null) {
-					return null;
-				}
-				candidates.add(interval);
-			}
-			// Numeric promotion need not be transitive. Merge the integer preimages, never the constants.
-			candidates.sort(Comparator.comparingLong(Interval::low));
-			var ranges = new ArrayList<LmdbKeyRange>();
-			for (int i = 0; i < candidates.size();) {
-				var first = candidates.get(i++);
-				long end = first.high;
-				while (i < candidates.size() && candidates.get(i).low <= end) {
-					end = Math.max(end, candidates.get(i++).high);
-				}
-				if (first.low < end) {
-					ranges.add(LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, first.low, end));
-				}
-			}
-			return ranges;
+		if (constants == null) {
+			return matches(LmdbNativePredicateProof.singleInput(filter, slot, depth));
 		}
-		var proof = LmdbNativePredicateProof.singleInput(filter, pattern.o.slot);
-		if (proof == null || proof.scalar() == null) {
+		if (constants.length > MAX_PROBES) {
 			return null;
+		}
+		var candidates = new ArrayList<Interval>(constants.length);
+		for (var value : constants) {
+			var interval = equality(LmdbNativeValueCodec.fromValue(value));
+			if (interval == null) {
+				return null;
+			}
+			candidates.add(interval);
+		}
+		return union(candidates);
+	}
+
+	private static List<Interval> matches(LmdbNativePredicateProof.InputProof proof) {
+		if (proof == null) {
+			return null;
+		}
+		var junction = proof.junction();
+		if (junction != null) {
+			return combine(junction.and(), matches(junction.left()), matches(junction.right()));
 		}
 		var match = integerInterval(proof.scalar(), proof.op());
 		if (match == null) {
 			return null;
 		}
 		if (proof.op() != Compare.CompareOp.NE) {
-			return match.low == match.high ? List.of()
-					: List.of(
-							LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, match.low, match.high));
+			return match.low == match.high ? List.of() : List.of(match);
 		}
-		var ranges = new ArrayList<LmdbKeyRange>(2);
+		if (match.low == match.high) {
+			return List.of(new Interval(-LIMIT, LIMIT));
+		}
+		var result = new ArrayList<Interval>(2);
 		if (match.low > -LIMIT) {
-			ranges.add(LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, -LIMIT, match.low));
+			result.add(new Interval(-LIMIT, match.low));
 		}
 		if (match.high < LIMIT) {
-			ranges.add(LmdbNativeAggregatePatternCompiler.incomingIntegerInterval(pattern, match.high, LIMIT));
+			result.add(new Interval(match.high, LIMIT));
 		}
-		return ranges;
+		return result;
+	}
+
+	// Each child is already sorted and disjoint. Keep the bound on physical lookups after composition.
+	private static List<Interval> combine(boolean and, List<Interval> left, List<Interval> right) {
+		if (left == null || right == null) {
+			return null;
+		}
+		var result = new ArrayList<Interval>();
+		if (!and) {
+			result.addAll(left);
+			result.addAll(right);
+			return union(result);
+		}
+		for (int i = 0, j = 0; i < left.size() && j < right.size();) {
+			var a = left.get(i);
+			var b = right.get(j);
+			long low = Math.max(a.low, b.low);
+			long high = Math.min(a.high, b.high);
+			if (low < high) {
+				result.add(new Interval(low, high));
+			}
+			if (a.high <= b.high) {
+				i++;
+			}
+			if (b.high <= a.high) {
+				j++;
+			}
+		}
+		return result.size() <= MAX_PROBES ? result : null;
+	}
+
+	// Numeric promotion need not be transitive. Merge the integer preimages, never the constants.
+	private static List<Interval> union(List<Interval> candidates) {
+		candidates.sort(Comparator.comparingLong(Interval::low));
+		var result = new ArrayList<Interval>();
+		for (int i = 0; i < candidates.size();) {
+			var first = candidates.get(i++);
+			long end = first.high;
+			while (i < candidates.size() && candidates.get(i).low <= end) {
+				end = Math.max(end, candidates.get(i++).high);
+			}
+			if (first.low < end) {
+				result.add(new Interval(first.low, end));
+			}
+		}
+		return result.size() <= MAX_PROBES ? result : null;
 	}
 
 	/** Half-open integer preimage. NE uses the complement of the equality interval. */
