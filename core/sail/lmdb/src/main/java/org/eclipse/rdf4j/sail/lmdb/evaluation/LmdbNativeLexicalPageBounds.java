@@ -238,8 +238,15 @@ final class LmdbNativeLexicalPageBounds {
 			compound = null;
 		}
 		var languages = predicate == null && !bySubject ? LmdbNativePagePredicate.languages(input.filter, slot) : null;
-		if (row.pageProgram != null
-				|| languages == null && (predicate == null || bySubject && predicate.iriPrefix() == null)) {
+		if (row.pageProgram != null) {
+			return null;
+		}
+		var filter = !bySubject && compound == null && languages == null
+				? LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(input.filter), slot)
+				: null;
+		var operation = filter == null ? null : filter.pageOperation();
+		var measure = operation == null ? null : operation.characterMeasure();
+		if (measure == null && languages == null && (predicate == null || bySubject && predicate.iriPrefix() == null)) {
 			return null;
 		}
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
@@ -250,6 +257,22 @@ final class LmdbNativeLexicalPageBounds {
 					var view = probe.adjacency(pattern.p.constant, bySubject)) {
 				if (view == null) {
 					return null;
+				}
+				// A direct lexical filter contributes one boolean per statement, even when
+				// the same delimiter occurs several times in a matching label.
+				if (measure != null) {
+					long hits = view.lexicalCharacterSum(operation.point(0), measure);
+					long quads = hits >= 0 ? view.quadCount() : -1;
+					if (hits >= 0 && quads >= hits) {
+						row.cancellation.check();
+						input.filter.recordPageOutcome(true, hits);
+						input.filter.recordPageOutcome(false, quads - hits);
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateCharacterCountsActual", 1);
+						return BigInteger.valueOf(hits);
+					}
+					if (predicate == null) {
+						return null;
+					}
 				}
 				var exact = predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language tag ? tag
 						: null;
@@ -291,13 +314,8 @@ final class LmdbNativeLexicalPageBounds {
 					if (pages == null || program == null) {
 						return null;
 					}
-					if (!bySubject && compound == null) {
-						var filter = LmdbNativeStructuralFilter.tryCreate(
-								LmdbNativeStructuralPlan.inspect(input.filter), slot);
-						var operation = filter == null ? null : filter.pageOperation();
-						if (operation != null) {
-							program.scan(operation, input.filter);
-						}
+					if (operation != null) {
+						program.scan(operation, input.filter);
 					}
 					long ordinal = 0, total = 0;
 					long languagePages = 0;

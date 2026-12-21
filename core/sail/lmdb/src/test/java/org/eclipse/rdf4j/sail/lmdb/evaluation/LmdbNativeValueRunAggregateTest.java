@@ -204,15 +204,39 @@ class LmdbNativeValueRunAggregateTest {
 				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
 						.doesNotContain("predicateCharacterSumsActual=");
 			}
+			String filtered = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:char> ?o FILTER(%s) }";
+			for (String expression : List.of("CONTAINS(?o,'a')", "STRSTARTS(STR(?o),'a')", "STRENDS(?o,'a')",
+					"REGEX(?o,'a')", "REGEX(?o,'^X')", "CONTAINS(?o,'!')")) {
+				String query = filtered.formatted(expression);
+				assertThat(languageCount(actual, query)).as(expression).isEqualTo(languageCount(oracle, query));
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(expression)
+						.contains("predicateCharacterCountsActual=1")
+						.doesNotContain("lexicalScanPagesActual=", "structuralCountCopiedRowsActual=");
+			}
+			for (String expression : List.of("REGEX(?o,'A','i')", "REGEX(?o,'.')", "CONTAINS(?o,'aa')",
+					"CONTAINS(?o,'🐾')", "CONTAINS(CONCAT(?o,'a'),'a')", "CONTAINS(?o,'a') && STRENDS(?o,'X')")) {
+				String query = filtered.formatted(expression);
+				assertThat(languageCount(actual, query)).as(expression).isEqualTo(languageCount(oracle, query));
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("predicateCharacterCountsActual=");
+			}
 			for (var con : new SailRepositoryConnection[] { actual, oracle }) {
 				con.add(s, p, vf.createLiteral("a"), p);
 			}
+			String count = filtered.formatted("STRENDS(?o,'a')");
+			assertThat(languageCount(actual, count)).isEqualTo(languageCount(oracle, count));
+			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("predicateCharacterCountsActual=");
 			String edited = template.formatted("xsd:integer(STRENDS(?o,'a'))");
 			assertThat(languageCount(actual, edited)).isEqualTo(languageCount(oracle, edited));
 			assertThat(actual.prepareTupleQuery(edited).explain(Explanation.Level.Telemetry).toString())
 					.doesNotContain("predicateCharacterSumsActual=");
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 			AdjacencyEngagementTestAccess.foldHead(store);
+			assertThat(languageCount(actual, count)).isEqualTo(languageCount(oracle, count));
+			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+					.contains("predicateCharacterCountsActual=1");
 			assertThat(languageCount(actual, edited)).isEqualTo(languageCount(oracle, edited));
 			assertThat(actual.prepareTupleQuery(edited).explain(Explanation.Level.Telemetry).toString())
 					.contains("predicateCharacterSumsActual=1");
@@ -254,7 +278,8 @@ class LmdbNativeValueRunAggregateTest {
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			for (String[] test : new String[][] {
-					{ "STRSTARTS(?o, 'C')", "0", "lexicalPagesRejectedActual" },
+					{ "STRSTARTS(?o, 'C')", "0", "predicateCharacterCountsActual" },
+					{ "STRSTARTS(?o, 'Cx')", "0", "lexicalPagesRejectedActual" },
 					{ "STRENDS(?o, 'π')", "0", "lexicalPagesRejectedActual" },
 					{ "LANG(?o) = 'en'", "1000", "lexicalLanguagePagesActual" },
 					{ "'fr' = LANG(?o)", "500", "lexicalLanguagePagesActual" },
@@ -266,6 +291,13 @@ class LmdbNativeValueRunAggregateTest {
 					assertThat(result.next().getValue("c").stringValue()).as(test[0]).isEqualTo(test[1]);
 				}
 				String plan = query.explain(Explanation.Level.Telemetry).toString();
+				if (test[2].equals("predicateCharacterCountsActual")) {
+					assertThat(plan).as(test[0])
+							.contains("predicateCharacterCountsActual=1")
+							.doesNotContain("lexicalCountPagesActual=", "lexicalScanPagesActual=",
+									"dictionaryBatchRootsActual=", "structuralCountCopiedRowsActual=");
+					continue;
+				}
 				assertThat(plan).as(test[0])
 						.containsPattern("lexicalCountPagesActual=[1-9]")
 						.doesNotContain("lexicalScanPagesActual=", "dictionaryBatchRootsActual=");
