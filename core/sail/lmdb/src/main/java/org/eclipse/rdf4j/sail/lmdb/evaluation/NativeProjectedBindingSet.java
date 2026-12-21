@@ -592,6 +592,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		private NativeProjectedBindingSet previous;
 		/** The last packed projection is reusable only for this exact layout, read scope, snapshot and epoch. */
 		private PackedResults packedOwner;
+		private long packedBorrow;
 		private Value[] packedValues;
 
 		DetachedProjection(NativeLmdbQuerySource source, Object snapshot, ValueResolutionScope scope, long epoch,
@@ -1181,9 +1182,16 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			Value[] previous = cache.packedOwner == this ? cache.packedValues : null;
 			Value[] values = writer == null ? new Value[columns.length]
 					: buffers.target(offset, columns.length, previous);
-			// Always compare the first row of each page, including at worker handoff. Within a certified
-			// page we already have the ID and term. For shorter runs compare just the adjacent IDs.
-			long constants = page == null || row == 0 || previous == null ? 0L : page.constantColumns;
+			// Each owner has one terminal page, refilled on every borrow. Ordinary UTF-8 pulls can consume
+			// the start of a new borrow without projecting model values, so row > 0 alone proves nothing.
+			long constants = 0L;
+			if (page != null) {
+				if (previous != null && cache.packedBorrow == page.borrowSequence) {
+					constants = page.constantColumns;
+				} else {
+					cache.packedBorrow = page.borrowSequence;
+				}
+			}
 			if (compiled != null) {
 				compiled.previous = previous;
 				compiled.values = values;
