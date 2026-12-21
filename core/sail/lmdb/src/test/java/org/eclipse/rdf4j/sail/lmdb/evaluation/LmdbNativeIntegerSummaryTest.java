@@ -116,6 +116,104 @@ class LmdbNativeIntegerSummaryTest {
 	}
 
 	@Test
+	void decimalPointsRetainEveryEqualTermAndWeight(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:price");
+			var graph = vf.createIRI("urn:g");
+			for (var con : new SailRepositoryConnection[] { actual, expected }) {
+				con.begin();
+				for (int i = -512; i < 512; i++) {
+					con.add(s, p, vf.createLiteral(BigDecimal.valueOf(i, 2)));
+				}
+				for (var label : new String[] { "1.2", "1.200", "1.2000", "-1.2000", "0.0", "0.000",
+						"-140737488355328", "140737488355327" }) {
+					con.add(s, p, vf.createLiteral(new BigDecimal(label)));
+				}
+				con.add(s, p, vf.createLiteral(new BigDecimal("1.20")), graph);
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			for (String filter : new String[] { "?o = 1.20", "-1.2 = ?o", "?o = 0", "?o = 1.20001",
+					"?o = -140737488355328", "?o = 140737488355327", "?o = 140737488355328",
+					"?o IN (1.2, -1.20, 1.200, 0, 1.20001)", "?o != 1.2000" }) {
+				String body = " WHERE { ?s <urn:price> ?o FILTER (" + filter + ") }";
+				String count = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)" + body;
+				assertThat(one(actual, count)).as(filter).isEqualTo(one(expected, count));
+				assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+						.as(filter)
+						.contains("decimalRangeCountsActual=1")
+						.doesNotContain("packedFusedRootsActual=");
+				String rows = "SELECT ?s ?o" + body;
+				var prepared = actual.prepareTupleQuery(rows);
+				try (var a = prepared.evaluate(); var b = expected.prepareTupleQuery(rows).evaluate()) {
+					assertThat(a.stream().toList()).as(filter).containsExactlyInAnyOrderElementsOf(b.stream().toList());
+				}
+				if (!filter.contains("!=")) {
+					String plan = prepared.explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan).as(filter)
+							.containsAnyOf("decimalProbeKeysActual=", "predicateInputsRejectedActual=1");
+					if (filter.equals("?o = 1.20")) {
+						assertThat(plan).contains("decimalProbeKeysActual=4", "decimalProbeRowsActual=5");
+					}
+				}
+			}
+			String template = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <urn:price> ?o FILTER (%s) }";
+			for (String condition : new String[] { "?o = 1.2E0", "?o IN (1.20, 1.2E0)", "?o IN (1.20, 'bad')" }) {
+				String text = template.formatted(condition);
+				assertThat(one(actual, text)).as(condition).isEqualTo(one(expected, text));
+				assertThat(actual.prepareTupleQuery(text).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("decimalRangeCountsActual=");
+			}
+			var outside = vf.createLiteral(new BigDecimal("1.20000"));
+			String text = template.formatted("?o = 1.2");
+			try (var pinned = repo.getConnection()) {
+				pinned.begin(IsolationLevels.SNAPSHOT);
+				var original = one(pinned, text);
+				for (int step = 0; step < 3; step++) {
+					if (step == 2) {
+						AdjacencyEngagementTestAccess.foldHead(store);
+					} else {
+						for (var con : new SailRepositoryConnection[] { actual, expected }) {
+							if (step == 0) {
+								con.add(s, p, outside);
+							} else {
+								con.remove(s, p, outside);
+							}
+						}
+						AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					}
+					assertThat(one(actual, text)).isEqualTo(one(expected, text));
+					assertThat(one(pinned, text)).isEqualTo(original);
+					String plan = actual.prepareTupleQuery(text).explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan.contains("decimalRangeCountsActual=1")).as("step %d", step).isEqualTo(step > 0);
+				}
+				pinned.commit();
+			}
+			// The scale mask covers literals only. An IRI must not enter the complement of the equal terms.
+			for (var con : new SailRepositoryConnection[] { actual, expected }) {
+				con.add(s, p, graph);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			String mixed = template.formatted("?o != 1.20");
+			assertThat(one(actual, mixed)).isEqualTo(one(expected, mixed));
+			assertThat(actual.prepareTupleQuery(mixed).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("decimalRangeCountsActual=");
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
 	void decimalRankCountsRequireMonotoneCoefficients(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -176,7 +274,8 @@ class LmdbNativeIntegerSummaryTest {
 						String query = template.formatted(predicate, condition);
 						assertThat(one(actual, query)).as("%s at %d", query, step).isEqualTo(one(expected, query));
 						String plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
-						if (step == 1 || step == 3) {
+						boolean point = condition.contains(" = ") || condition.contains(" != ");
+						if ((step == 1 || step == 3) && !point) {
 							assertThat(plan).contains("packedFusedRootsActual=")
 									.doesNotContain("decimalRangeCountsActual=");
 						} else {

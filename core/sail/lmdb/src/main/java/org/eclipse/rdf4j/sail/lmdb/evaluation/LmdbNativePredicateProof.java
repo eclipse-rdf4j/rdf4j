@@ -302,9 +302,11 @@ final class LmdbNativePredicateProof {
 
 		PackedCondition bind(NativeAdjacency view) {
 			var test = bind(view, false);
-			// Leave a monotone decimal count to the logarithmic rank reduction.
-			if (test instanceof DecimalTest decimal && Integer.bitCount(decimal.scales()) == 1
-					&& view.decimalOrder() != null) {
+			// Prefer ranks for monotone domains and bounded equality preimages. Keep tiny bags on the fused cursor.
+			if (test instanceof DecimalTest decimal && (Integer.bitCount(decimal.scales()) == 1
+					&& view.decimalOrder() != null
+					|| (op == CompareOp.EQ || op == CompareOp.NE)
+							&& view.integerSummaryCount(true) > LmdbNativeIntegerSummary.MAX_PROBES)) {
 				return null;
 			}
 			return test;

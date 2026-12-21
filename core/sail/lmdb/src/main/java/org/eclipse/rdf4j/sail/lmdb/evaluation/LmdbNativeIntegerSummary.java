@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.ObjectRangeCounts;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 
 final class LmdbNativeIntegerSummary {
 	private LmdbNativeIntegerSummary() {
@@ -104,10 +105,10 @@ final class LmdbNativeIntegerSummary {
 					if (ranges != null) {
 						comparison = decimalComparison(pattern, filter.filter);
 					}
-					if (comparison == null) {
-						return null;
+					ranges = comparison == null ? null : decimalRanges(view, pattern, comparison);
+					if (ranges == null) {
+						ranges = decimalPoints(view, pattern, filter.filter, comparison);
 					}
-					ranges = decimalRanges(view, pattern, comparison);
 					if (ranges == null) {
 						return null;
 					}
@@ -249,10 +250,86 @@ final class LmdbNativeIntegerSummary {
 			return null;
 		}
 		// Before both zigzag parities and all scales at this position.
+		return objectPrefix(pattern, position << (1 + 8 + 7));
+	}
+
+	private static byte[] objectPrefix(PatternPlan pattern, long id) {
 		var key = ByteBuffer.allocate(2 * (Long.BYTES + 1));
 		Varint.writeUnsigned(key, pattern.p.constant);
-		Varint.writeUnsigned(key, position << (1 + 8 + 7));
+		Varint.writeUnsigned(key, id);
 		return Arrays.copyOf(key.array(), key.position());
+	}
+
+	/** One possible object ID per certified scale. Zigzag interleaves signs, so only point cuts are ordered. */
+	private static List<LmdbKeyRange> decimalPoints(NativeAdjacency view, PatternPlan pattern,
+			NativeBooleanFilter filter, DecimalComparison comparison) {
+		Value[] values = comparison == null ? membership(filter, pattern.o.slot) : null;
+		if (comparison == null ? values == null || values.length > MAX_PROBES
+				: comparison.operator() != Compare.CompareOp.EQ && comparison.operator() != Compare.CompareOp.NE) {
+			return null;
+		}
+		var histogram = view.literalHistogram();
+		int scales = histogram == null ? 0 : histogram.packedDecimalScales();
+		if (scales <= 0 || scales > 31 || view.integerSummaryCount(true) <= MAX_PROBES
+				|| view.objectKindCount(~(1 << ValueIds.TERM_KIND_LITERAL), true) != 0) {
+			return null;
+		}
+		var points = new ArrayList<Interval>();
+		if (comparison != null) {
+			if (!addDecimalPoints(points, scales, comparison.value())) {
+				return null;
+			}
+		} else {
+			for (Value value : values) {
+				var decoded = LmdbNativeValueCodec.fromValue(value);
+				if (decoded.error() || decoded.floatingValue() != null
+						|| !addDecimalPoints(points, scales, decoded.decimalValue())) {
+					return null;
+				}
+			}
+		}
+		var unique = union(points);
+		if (unique == null) {
+			return null;
+		}
+		// Union physical IDs, not numerically equivalent operands. Different scales remain different RDF terms.
+		boolean exclude = comparison != null && comparison.operator() == Compare.CompareOp.NE;
+		var ranges = new ArrayList<LmdbKeyRange>(unique.size() + 1);
+		byte[] previous = null;
+		for (var point : unique) {
+			var low = objectPrefix(pattern, point.low);
+			var high = objectPrefix(pattern, point.high);
+			ranges.add(new LmdbKeyRange(exclude ? previous : low, exclude ? low : high, "posc", TripleIndex.OBJ_IDX));
+			previous = high;
+		}
+		if (exclude) {
+			ranges.add(new LmdbKeyRange(previous, null, "posc", TripleIndex.OBJ_IDX));
+		}
+		return ranges;
+	}
+
+	private static boolean addDecimalPoints(List<Interval> points, int scales, BigDecimal value) {
+		if (value == null || value.scale() < -64 || value.scale() > 64 || value.precision() > 64) {
+			return false;
+		}
+		var normalized = value.stripTrailingZeros();
+		for (int bits = scales; bits != 0; bits &= bits - 1) {
+			int scale = Integer.numberOfTrailingZeros(bits);
+			if (normalized.scale() > scale) {
+				continue;
+			}
+			var coefficient = normalized.scaleByPowerOfTen(scale);
+			if (coefficient.compareTo(BigDecimal.valueOf(-COEFFICIENT_LIMIT)) < 0
+					|| coefficient.compareTo(BigDecimal.valueOf(COEFFICIENT_LIMIT)) >= 0) {
+				break;
+			}
+			long id = Values.packCompactExact(coefficient.longValueExact(), scale, false);
+			if (id == 0 || points.size() >= MAX_PROBES) {
+				return false;
+			}
+			points.add(new Interval(id, id + 1));
+		}
+		return true;
 	}
 
 	// Bound both scratch and the number of overlay corrections per invocation.
@@ -341,8 +418,17 @@ final class LmdbNativeIntegerSummary {
 					return input;
 				}
 				var exceptions = integerExceptions(view);
-				if (exceptions == null) {
-					return input;
+				boolean decimal = exceptions == null;
+				if (decimal) {
+					var comparison = decimalComparison(pattern, filter);
+					if (comparison != null && comparison.operator() != Compare.CompareOp.EQ) {
+						return input;
+					}
+					ranges = decimalPoints(view, pattern, filter, comparison);
+					if (ranges == null) {
+						return input;
+					}
+					exceptions = NO_EXCEPTIONS;
 				}
 				long[] keys = new long[MAX_PROBES];
 				long incumbent = -1;
@@ -351,7 +437,7 @@ final class LmdbNativeIntegerSummary {
 						&& first.s.hasSlot() && first.o.hasSlot()) {
 					incumbent = first.population.predicateRows();
 				}
-				int count = collectKeys(row, view, ranges, keys, incumbent);
+				int count = collectKeys(row, view, ranges, keys, incumbent, decimal);
 				if (count < 0) {
 					return input;
 				}
@@ -374,13 +460,13 @@ final class LmdbNativeIntegerSummary {
 						}
 					}
 				}
-				return probePlan(input, row, pattern, view, keys, count, incumbent);
+				return probePlan(input, row, pattern, view, keys, count, incumbent, decimal);
 			}
 		}
 	}
 
 	private static int collectKeys(RowState row, NativeAdjacency view, List<LmdbKeyRange> ranges, long[] keys,
-			long incumbent) {
+			long incumbent, boolean decimal) {
 		int count = 0;
 		long rows = 0;
 		for (var range : ranges) {
@@ -398,7 +484,8 @@ final class LmdbNativeIntegerSummary {
 			if (incumbent >= 0) {
 				rows = Math.addExact(rows, part.quads());
 				if (rows >= incumbent) {
-					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerJoinDriverRejectedActual", 1);
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+							decimal ? "decimalJoinDriverRejectedActual" : "integerJoinDriverRejectedActual", 1);
 					// A single matching RDF term can constrain the existing lookup without
 					// displacing the smaller driver. Never infer identity from numeric equality.
 					if (ranges.size() != 1 || part.roots() != 1) {
@@ -408,7 +495,7 @@ final class LmdbNativeIntegerSummary {
 			}
 			long start = 0;
 			if (range.lowKey() != null) {
-				// intervals() constructs canonical POSC prefixes ending at the object.
+				// Both integer and decimal intervals use canonical POSC prefixes ending at the object.
 				var prefix = ByteBuffer.wrap(range.lowKey());
 				Varint.readUnsigned(prefix);
 				start = view.lowerBoundKeyOrdinal(Varint.readUnsigned(prefix));
@@ -416,7 +503,7 @@ final class LmdbNativeIntegerSummary {
 			for (long i = 0; i < part.roots(); i++) {
 				long key = view.keyAt(start + i);
 				// Dictionary terms are tested once below, even when outside every physical interval.
-				if (ValueIds.isOrderedInteger(key)) {
+				if (decimal || ValueIds.isOrderedInteger(key)) {
 					keys[count++] = key;
 				}
 			}
@@ -425,7 +512,7 @@ final class LmdbNativeIntegerSummary {
 	}
 
 	private static SlotPlan probePlan(SlotPlan input, RowState row, PatternPlan pattern, NativeAdjacency view,
-			long[] keys, int count, long incumbent) {
+			long[] keys, int count, long incumbent, boolean decimal) {
 		if (count == 0) {
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateInputsRejectedActual", 1);
 			return EmptyPlan.INSTANCE;
@@ -448,7 +535,8 @@ final class LmdbNativeIntegerSummary {
 		if (input instanceof MultiJoinPlan join && incumbent >= 0 && count == 1 && rows >= incumbent) {
 			var children = join.children.clone();
 			children[Arrays.asList(children).indexOf(pattern)] = alternatives[0];
-			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerJoinBoundObjectActual", 1);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+					decimal ? "decimalJoinBoundObjectActual" : "integerJoinBoundObjectActual", 1);
 			return new MultiJoinPlan(children, new MaskedFilter[0]);
 		}
 		var probes = new MultiValuePatternPlan(row.source, pattern.o.slot, Arrays.copyOf(keys, count),
@@ -459,10 +547,13 @@ final class LmdbNativeIntegerSummary {
 			if (result == join) {
 				return input;
 			}
-			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerJoinProbeRowsActual", rows);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+					decimal ? "decimalJoinProbeRowsActual" : "integerJoinProbeRowsActual", rows);
 		}
-		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerProbeKeysActual", count);
-		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerProbeRowsActual", rows);
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+				decimal ? "decimalProbeKeysActual" : "integerProbeKeysActual", count);
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+				decimal ? "decimalProbeRowsActual" : "integerProbeRowsActual", rows);
 		return result;
 	}
 
@@ -488,13 +579,7 @@ final class LmdbNativeIntegerSummary {
 					: combine(both.conjunction, matches(both.left, slot, depth - 1),
 							matches(both.right, slot, depth - 1));
 		}
-		Value[] constants = null;
-		if (condition instanceof ValueSetFilter set && set.slot == slot) {
-			constants = set.queryValues;
-		} else if (condition instanceof NativeValueOutcomeBooleanFilter semantic && semantic.membership != null
-				&& !semantic.membership.language() && semantic.membership.slot() == slot) {
-			constants = semantic.membership.values();
-		}
+		Value[] constants = membership(filter, slot);
 		if (constants == null) {
 			return matches(LmdbNativePredicateProof.singleInput(filter, slot, depth));
 		}
@@ -510,6 +595,21 @@ final class LmdbNativeIntegerSummary {
 			candidates.add(interval);
 		}
 		return union(candidates);
+	}
+
+	private static Value[] membership(NativeBooleanFilter filter, int slot) {
+		var condition = LmdbNativeStructuralPlan.inspect(filter);
+		if (condition instanceof FragmentTruthFilter fragment) {
+			condition = fragment.exactFilter();
+		}
+		if (condition instanceof ValueSetFilter set && set.slot == slot) {
+			return set.queryValues;
+		}
+		if (condition instanceof NativeValueOutcomeBooleanFilter semantic && semantic.membership != null
+				&& !semantic.membership.language() && semantic.membership.slot() == slot) {
+			return semantic.membership.values();
+		}
+		return null;
 	}
 
 	private static List<Interval> matches(LmdbNativePredicateProof.InputProof proof) {
