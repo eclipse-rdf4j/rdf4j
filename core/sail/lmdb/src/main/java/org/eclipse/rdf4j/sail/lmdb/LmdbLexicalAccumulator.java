@@ -162,6 +162,21 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return true;
 	}
 
+	boolean reweightPredicate(long id, long delta, LmdbLanguageHistogram histogram, LmdbCharacterSummary summary)
+			throws IOException {
+		return prepare(id, false) && adjustPredicate(delta, histogram, summary);
+	}
+
+	private boolean adjustPredicate(long delta, LmdbLanguageHistogram histogram, LmdbCharacterSummary summary) {
+		if (histogram != null && !histogram.adjust(tag, languageTagLength(), delta)) {
+			return false;
+		}
+		if (summary != null) {
+			summary.add(current, units, points, delta);
+		}
+		return true;
+	}
+
 	// A fold may retain all unweighted facts when both pages contain the identical root sequence.
 	// Only the changed roots need dictionary access. Page degrees and code point counts fit in ints.
 	boolean reweight(long id, long delta, long[] words, LmdbLanguageHistogram histogram) throws IOException {
@@ -172,11 +187,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		if (words[5] < -change || change > Long.MAX_VALUE - words[5]) {
 			return false;
 		}
-		if (histogram != null && !histogram.adjust(tag, languageTagLength(), delta)) {
+		if (!adjustPredicate(delta, histogram, characters)) {
 			return false;
-		}
-		if (characters != null) {
-			characters.add(current, units, points, delta);
 		}
 		words[5] += change;
 		if (words[6] < 0 && language && tagSize == 2) {

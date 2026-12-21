@@ -43,6 +43,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	long copiedPages;
 	long rebuiltPages;
 	long reweightedRoots;
+	long incomingFoldReads;
 	long missingPages;
 
 	private LmdbPageSummaries(int size, LmdbAdjacencyMemoryAccount account, Charge charge) {
@@ -54,10 +55,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	static LmdbPageSummaries create(long predicates, LmdbAdjacencyMemoryAccount account) {
 		if (predicates <= 0 || predicates > (Integer.MAX_VALUE - 8) / 4
-				|| !LmdbAdjacencyMemoryAccount.fitsHeap(128 + predicates * 32)) {
+				|| !LmdbAdjacencyMemoryAccount.fitsHeap(136 + predicates * 32)) {
 			return null;
 		}
-		var charge = account.tryCharge(MemoryKind.JAVA_METADATA, 128 + predicates * 32);
+		var charge = account.tryCharge(MemoryKind.JAVA_METADATA, 136 + predicates * 32);
 		if (charge == null) {
 			return null;
 		}
@@ -564,13 +565,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 					bytes += target.languages.bytes();
 				}
 			}
+			long reads = worker == null ? 0 : worker.dictionaryReads();
 			var merger = new Merger(target, domain, worker, scratch);
 			if (source != null) {
 				var before = previous.keyDomain(ordinal, direction);
 				// Only a pinned head dictionary and one non-coalesced revision can certify that a
 				// surviving numeric ID still identifies the same literal.
 				if (!stable && worker != null && !LmdbAdjacencyPlane.isOutgoing(direction)
-						&& source.pages == pages && source.literals == pages && before.keyCount() == domain.keyCount()
+						&& source.literals == source.pages && before.keyCount() == domain.keyCount()
 						&& prefix.generationCount() == 1
 						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()) {
 					merger.before = before;
@@ -585,7 +587,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				domain.forEachSharedPageRange(before,
 						(from, to, count) -> merger.copy(source, from, to, count));
 			}
-			merger.fill(target.pages);
+			merger.fill(source == null ? 0 : source.pages, target.pages);
 			if (merger.before != null) {
 				if (!worker.unavailable()) {
 					target.min = source.min;
@@ -615,6 +617,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			if (worker != null && !LmdbAdjacencyPlane.isOutgoing(direction)) {
 				target.repairExtrema(worker, endpoints);
+				incomingFoldReads += worker.dictionaryReads() - reads;
 			}
 			missingPages += pages - target.known;
 		}
@@ -659,6 +662,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private final LmdbLexicalAccumulator worker;
 		private final long[] words;
 		private int position;
+		private int oldPosition;
 		private KeyDomain before;
 		private Plane original;
 
@@ -682,10 +686,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 
 		void copy(Plane source, int from, int to, int count) {
-			if (before != null && from != to) {
-				discardAdjustment();
-			}
-			fill(to);
+			fill(from, to);
+			oldPosition = from + count;
 			if (source.runs != null) {
 				for (int i = 0; i < count; i++) {
 					var entry = source.runs[from + i];
@@ -722,14 +724,60 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 
-		private boolean adjustPage(PageCursor old, PageCursor current) throws IOException {
-			if (worker.stopped() || !old.advance() || old.roots() != current.roots()
-					|| old.firstRoot() != current.firstRoot()
-					|| old.lastRoot() != current.lastRoot()) {
-				return false;
+		// Rewritten gaps are bounded by identical physical ranges. Compare their logical roots,
+		// combining each contiguous stretch of continuation fragments before applying a delta.
+		private boolean adjustGap(int oldEnd, int end) throws IOException {
+			var left = new Roots(before.pageCursor(oldPosition, oldEnd));
+			var right = new Roots(domain.pageCursor(position, end));
+			while (left.ready && right.ready) {
+				long key = left.key();
+				if (worker.stopped() || key != right.key()) {
+					return false;
+				}
+				long delta = right.take(key) - left.take(key);
+				if (worker.stopped()) {
+					return false;
+				}
+				if (delta != 0) {
+					if (!worker.reweightPredicate(key, delta, target.languages, target.characters)) {
+						return false;
+					}
+					reweightedRoots++;
+				}
 			}
-			var block = original.block(position);
-			System.arraycopy(block.data, block.offset(position), words, 0, block.literalWidth());
+			return !left.ready && !right.ready;
+		}
+
+		private final class Roots {
+			private final PageCursor cursor;
+			private int row;
+			private boolean ready;
+
+			Roots(PageCursor cursor) {
+				this.cursor = cursor;
+				ready = cursor.advance();
+			}
+
+			long key() {
+				return cursor.rootAt(row);
+			}
+
+			long take(long key) {
+				long weight = 0;
+				do {
+					weight += cursor.rootQuadCount(row);
+					if (++row == cursor.roots()) {
+						row = 0;
+						ready = cursor.advance();
+					}
+				} while (ready && key() == key && !worker.stopped());
+				return weight;
+			}
+		}
+
+		private boolean adjustPage(PageCursor old, PageCursor current) throws IOException {
+			var block = original.block(oldPosition);
+			System.arraycopy(block.data, block.offset(oldPosition), words, 0, block.literalWidth());
 			int rows = current.roots();
 			for (int i = 0; i < rows; i++) {
 				long key = current.rootAt(i);
@@ -750,23 +798,36 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return true;
 		}
 
-		void fill(int end) {
+		void fill(int oldEnd, int end) {
+			if (end == position && before != null && oldEnd != oldPosition) {
+				discardAdjustment();
+			}
 			if (end > position && worker != null && !worker.unavailable()) {
 				var cursor = domain.pageCursor(position, end);
-				var old = before == null ? null : before.pageCursor(position, end);
+				var old = before == null ? null : before.pageCursor(oldPosition, oldEnd);
 				try {
 					while (cursor.advance() && !worker.unavailable()) {
 						Arrays.fill(words, 0L);
-						if (before != null) {
-							if (adjustPage(old, cursor)) {
+						if (old != null) {
+							if (oldEnd - oldPosition != end - position || !old.advance()
+									|| old.roots() != cursor.roots() || old.firstRoot() != cursor.firstRoot()
+									|| old.lastRoot() != cursor.lastRoot()) {
+								if (!adjustGap(oldEnd, end)) {
+									discardAdjustment();
+								}
+							} else if (!worker.stopped() && adjustPage(old, cursor)) {
 								if (write(target, position, words, 0)) {
 									copiedPages++;
 								}
 								position++;
+								oldPosition++;
 								continue;
+							} else {
+								discardAdjustment();
+								Arrays.fill(words, 0L);
 							}
-							discardAdjustment();
-							Arrays.fill(words, 0L);
+							// A changed layout needs fresh physical facts, independent of the logical proof.
+							old = null;
 						}
 						if (LmdbLexicalBuildCoordinator.reducePage(cursor, worker, words)
 								&& write(target, position, words, 0)) {

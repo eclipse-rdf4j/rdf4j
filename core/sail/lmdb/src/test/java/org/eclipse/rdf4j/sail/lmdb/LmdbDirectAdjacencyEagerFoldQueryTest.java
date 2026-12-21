@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -66,6 +67,8 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 	private static final String[] PROPERTIES = {
 			"rdf4j.lmdb.nativeQueryEngine.enabled",
 			LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY,
+			LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY,
+			LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY,
 			LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY
 	};
 
@@ -254,6 +257,175 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 					assertThat(old.lexicalLengthSum(ordinal, in, old.keyDomain(ordinal, in).pageCount(), -1))
 							.isEqualTo(718);
 				}
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 2048 })
+	void splitAndMergePreserveLogicalContributions(int suffix) throws Exception {
+		System.setProperty(LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, Long.toString(32L << 20));
+		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "true");
+		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(4L << 30));
+		repository = new SailRepository(store);
+		var p = iri("label");
+		var english = VF.createLiteral("🌲abc", "en-gb");
+		int in = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		try (var writer = repository.getConnection()) {
+			writer.begin();
+			// Character summaries are installed only from 1024 statements onwards.
+			int initialWeight = suffix == 0 ? 1024 : 1;
+			for (int i = 0; i < initialWeight; i++) {
+				writer.add(iri("initial" + i), p, english);
+			}
+			for (int i = 1000; i < 1000 + suffix; i++) {
+				writer.add(iri("subject"), p, VF.createLiteral("name" + i, "fr"));
+			}
+			writer.commit();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.eagerFoldingForTest(false);
+			long id;
+			long englishId;
+			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+				id = ((NativeLmdbQuerySource) dataset).idOf(p);
+				englishId = ((NativeLmdbQuerySource) dataset).idOf(english);
+			}
+			long held;
+			try (var pinned = direct.acquire(backing.getTripleStore().getDataRevision())) {
+				var old = pinned.state().base();
+				long ordinal = old.bindPredicate(id);
+				long pages = old.keyDomain(ordinal, in).pageCount();
+				assertThat(old.languages(ordinal, in).count("en-gb")).isEqualTo(initialWeight);
+				long expanded = 0;
+				for (boolean split : List.of(true, false)) {
+					writer.begin();
+					if (split) {
+						for (int i = 0; i < 80_000; i++) {
+							writer.add(iri("extra" + i), p, english, G1);
+						}
+					} else {
+						writer.remove((IRI) null, p, english, G1);
+					}
+					writer.commit();
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					direct.consolidateNowForTest();
+					var next = direct.publishedStateForTest().base();
+					var domain = next.keyDomain(ordinal, in);
+					assertThat(domain.keyCount()).isEqualTo(suffix + 1);
+					if (split) {
+						expanded = domain.pageCount();
+						assertThat(expanded).isGreaterThan(pages);
+					} else {
+						assertThat(domain.pageCount()).isLessThan(expanded);
+					}
+					long weight = initialWeight + (split ? 80_000 : 0);
+					assertThat(next.languages(ordinal, in)).isNotNull();
+					assertThat(next.languages(ordinal, in).count("en-gb")).isEqualTo(weight);
+					assertThat(next.languages(ordinal, in).count("fr")).isEqualTo(suffix);
+					assertThat(next.characters(ordinal, in).covers(suffix + weight)).isTrue();
+					assertThat(next.characters(ordinal, in).sum('b', CharacterMeasure.CONTAINS)).isEqualTo(weight);
+					assertThat(next.summaries().reweightedRoots).isOne();
+					// The split may repack one mixed page. Neither the unchanged suffix nor the
+					// singleton's continuation fragments require a fresh lookup per physical page.
+					assertThat(next.summaries().incomingFoldReads)
+							.isBetween(1L, split && suffix > 0 ? 1025L : 1L);
+					var cursor = domain.pageCursor();
+					long page = 0;
+					while (cursor.advance()) {
+						long length = 0;
+						for (int i = 0; i < cursor.roots(); i++) {
+							length += cursor.rootQuadCount(i) * (cursor.rootAt(i) == englishId ? 4 : 8);
+						}
+						assertThat(next.lexicalLengthSum(ordinal, in, domain.pageCount(), page++)).isEqualTo(length);
+					}
+					assertThat(next.lexicalLengthSum(ordinal, in, domain.pageCount(), -1))
+							.isEqualTo(suffix * 8 + weight * 4);
+					assertThat(old.languages(ordinal, in).count("en-gb")).isEqualTo(initialWeight);
+					assertThat(old.lexicalLengthSum(ordinal, in, pages, -1)).isEqualTo(suffix * 8 + initialWeight * 4);
+				}
+				held = direct.memoryAccount().totalChargedBytes();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isLessThan(held);
+		}
+		var account = store.getBackingStore().directAdjacencyStore().memoryAccount();
+		repository.shutDown();
+		repository = null;
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void repackedContinuationTailRetainsPredicateContributions() throws Exception {
+		// A parallel builder cuts the same row at additional worker boundaries. Keep
+		// the prefix full so the tail rewrite has exactly one adjacent page to repair.
+		System.setProperty(LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, "1");
+		int subjects = 80_000;
+		System.setProperty(LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, Long.toString(8L << 20));
+		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "true");
+		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		repository = new SailRepository(store);
+		var p = iri("label");
+		var english = VF.createLiteral("🌲abc", "en-gb");
+		int in = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		try (var writer = repository.getConnection()) {
+			// Delete by physical neighbor ID. Transaction insertion order need not match the stored order.
+			writer.begin();
+			for (int i = 0; i < subjects; i++) {
+				writer.add(iri("s" + i), p, english);
+			}
+			writer.commit();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.eagerFoldingForTest(false);
+			long id;
+			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+				id = ((NativeLmdbQuerySource) dataset).idOf(p);
+			}
+			try (var pinned = direct.acquire(backing.getTripleStore().getDataRevision())) {
+				var old = pinned.state().base();
+				long ordinal = old.bindPredicate(id);
+				var initial = old.keyDomain(ordinal, in);
+				assertThat(initial.pageCount()).isGreaterThan(1);
+				var tail = initial.pageCursor(initial.pageCount() - 1, initial.pageCount());
+				assertThat(tail.advance()).isTrue();
+				int weight = subjects - Math.toIntExact(tail.quads());
+				writer.begin();
+				try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+					var source = (NativeLmdbQuerySource) dataset;
+					for (int i = 0; i < tail.fibers(); i++) {
+						writer.remove((IRI) source.lazyValue(tail.neighborAt(0, i)), p, english);
+					}
+				}
+				writer.commit();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				direct.consolidateNowForTest();
+				var next = direct.publishedStateForTest().base();
+				var domain = next.keyDomain(ordinal, in);
+				assertThat(domain.pageCount()).isEqualTo(initial.pageCount() - 1);
+				int[] shared = { 0 };
+				domain.forEachSharedPageRange(initial, (from, to, count) -> {
+					assertThat(from).isEqualTo(shared[0]);
+					assertThat(to).isEqualTo(from);
+					shared[0] += count;
+				});
+				// The partial overlay leaf repacks the preceding page while sharing the earlier prefix.
+				assertThat(shared[0]).isEqualTo(Math.toIntExact(domain.pageCount() - 1));
+				assertThat(next.languages(ordinal, in)).isNotNull();
+				assertThat(next.languages(ordinal, in).count("en-gb")).isEqualTo(weight);
+				assertThat(next.characters(ordinal, in).sum('b', CharacterMeasure.CONTAINS)).isEqualTo(weight);
+				assertThat(next.lexicalLengthSum(ordinal, in, domain.pageCount(), -1)).isEqualTo(weight * 4);
+				assertThat(next.summaries().incomingFoldReads).isOne();
+				assertThat(old.languages(ordinal, in).count("en-gb")).isEqualTo(subjects);
 			}
 		}
 	}
