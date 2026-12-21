@@ -54,7 +54,7 @@ public interface ConstraintComponent extends Exportable, TargetChainInterface {
 
 	/**
 	 * Whether this constraint component can be validated by only evaluating SPARQL select queries through the
-	 * Repository API, see {@link org.eclipse.rdf4j.sail.shacl.ShaclRepositoryValidator}. This is a superset of
+	 * Repository API, see {@link org.eclipse.rdf4j.shacl.ShaclRepositoryValidator}. This is a superset of
 	 * {@link ValidationApproach#SPARQL} as the generated validation query may require several queries to be evaluated,
 	 * which the ShaclSail does not support.
 	 */
