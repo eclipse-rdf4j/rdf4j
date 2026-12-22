@@ -40,8 +40,10 @@ final class SailModelCleanup {
 		return retained;
 	}
 
-	static void beginLock() {
-		CURRENT.get().beginHold();
+	static State beginLock() {
+		State state = CURRENT.get();
+		state.beginHold();
+		return state;
 	}
 
 	/** Intermediate unlocks must neither run delegate cleanup nor replace an in-flight failure. */
@@ -117,7 +119,10 @@ final class SailModelCleanup {
 	 * Thread-confined bookkeeping: only the owning thread reaches its {@code State} through {@link #CURRENT}, so no
 	 * monitor is needed here. Cross-thread hand-off of completed work goes through the shared {@link Gate} only.
 	 */
-	private static final class State {
+	static final class State {
+		private State() {
+		}
+
 		private final Gate gate = new Gate();
 		private int holds;
 		private int scopes;
@@ -141,7 +146,7 @@ final class SailModelCleanup {
 			endHold();
 		}
 
-		private void endHold() {
+		void endHold() {
 			if (--holds < 0) {
 				throw new IllegalStateException("Model cleanup suppression underflow");
 			}

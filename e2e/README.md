@@ -38,6 +38,8 @@ An isolated phase then runs tests tagged `@performance` with their existing timi
 `workbench-visual-refinement-operation-states` specs. These specs submit live delete-safety checks, which scan every
 repository configuration and must not overlap another spec's repository teardown. The phase uses one worker after both
 functional shards finish, also preventing competing browser work from distorting performance assertions.
+Firefox also runs the graph canvas compositing, explorer consistency and zoom renderer specs in this phase
+so their WebGL contexts do not compete with a second browser process.
 All results are merged into `playwright-report/` and a JSON summary
 beside the raw blob reports. Any test or report-merge failure fails the job, as does an entirely empty test selection.
 Explicit `--grep` or `--grep-invert` selections passed to `run-playwright.js` use one process so those filters retain

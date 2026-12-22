@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.impl.AbstractMemoryOverflowModel;
 import org.eclipse.rdf4j.model.util.ModelException;
 import org.eclipse.rdf4j.sail.SailException;
+import org.eclipse.rdf4j.sail.base.StatementInput;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,7 +31,14 @@ import org.slf4j.LoggerFactory;
  * statements are added and the estimated memory usage is more than the amount of free memory available. Once the
  * threshold is cross this implementation seamlessly changes to a disk based {@link SailSourceModel}.
  */
-abstract class MemoryOverflowModel extends AbstractMemoryOverflowModel<SailSourceModel> {
+abstract class MemoryOverflowModel extends AbstractMemoryOverflowModel<SailSourceModel>
+		implements StatementInput.CachedSize {
+
+	@Override
+	public synchronized long knownSize() {
+		// A removal invalidates the disk count. Calling size() there would reopen and scan the spilled store.
+		return disk == null ? size() : disk.knownSize();
+	}
 
 	private static final Logger logger = LoggerFactory.getLogger(MemoryOverflowModel.class);
 	private static final ConcurrentCleaner CLEANER = new ConcurrentCleaner();

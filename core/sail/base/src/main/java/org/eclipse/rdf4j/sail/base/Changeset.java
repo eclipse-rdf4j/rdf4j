@@ -707,8 +707,7 @@ public abstract class Changeset implements SailSink, ModelFactory {
 					}
 				}
 				state.unlockReader();
-				SailModelCleanup.beginLock();
-				state.writerStamp = state.readWriteLock.writeLock();
+				state.lockWriter();
 				try {
 					materializeApproved(state);
 				} finally {
@@ -995,13 +994,7 @@ public abstract class Changeset implements SailSink, ModelFactory {
 				}
 				writeLock.approved.add(statement);
 				writeLock.approvedEmpty = false;
-				Resource context = statement.getContext();
-				if (context != null) {
-					if (writeLock.approvedContexts == null) {
-						writeLock.approvedContexts = new HashSet<>();
-					}
-					writeLock.approvedContexts.add(context);
-				}
+				recordApprovedContext(writeLock, statement.getContext());
 				signalWritePreflight = recordWriteIntent(tracked, 1L, false);
 			} finally {
 				writeLock.unlockWriter();
@@ -1111,7 +1104,8 @@ public abstract class Changeset implements SailSink, ModelFactory {
 			ModelWriteState destination = acquireModelWriteLock();
 			ModelWriteState source = null;
 			try {
-				checkModelMutation(destination);
+				checkMutationOpen();
+				checkMutationBarriers(destination);
 				StatementInput.Generation before = new StatementInput.Generation(destination.identity,
 						destination.revision);
 				if (mutation != null) {
@@ -1248,8 +1242,7 @@ public abstract class Changeset implements SailSink, ModelFactory {
 				List<ModelWriteState> retainedBarriers = List.copyOf(barriers);
 				copy = cloneContents(state);
 				Transfer transfer = new Transfer(copy);
-				SailModelCleanup.beginLock();
-				next.writerStamp = next.readWriteLock.writeLock();
+				next.lockWriter();
 				try {
 					StreamingWritePreflight.transferred(branch, this, copy,
 							new StatementInput.Generation(state.identity, state.revision),
@@ -1477,6 +1470,104 @@ public abstract class Changeset implements SailSink, ModelFactory {
 				|| (state.removedPrefixes != null && !state.removedPrefixes.isEmpty());
 	}
 
+	/** Capture the statement and observation revisions at the same read boundary. */
+	record PreparedGeneration(Changeset change, Object identity, long revision, long observations) {
+	}
+
+	/** Only the original, unshared addition sink can become a buffered change without a transfer. */
+	boolean canAdoptPrivateUpdate() {
+		ModelWriteState state = acquireModelWriteLock();
+		try {
+			if (closed || readerView || observed != null || !inheritedMutationBarriers.isEmpty()
+					|| state.approvedEmpty || !privateAdditions(state) || !prependLock.tryAcquire()) {
+				return false;
+			}
+			try {
+				return prepend == null;
+			} finally {
+				prependLock.release();
+			}
+		} finally {
+			state.unlockWriter();
+		}
+	}
+
+	private boolean privateAdditions(ModelWriteState state) {
+		return !transferred && state.owners.get() == 1 && !state.sealed && state.frozenOwners.get() == 0
+				&& !state.statementCleared && !state.namespaceCleared && state.addedNamespaces == null
+				&& state.removedPrefixes == null && state.deprecatedContexts == null && state.deprecatedEmpty;
+	}
+
+	/** A private transaction can borrow an unshared generation until commit. Never enumerate an unknown model. */
+	long privateAdditionCount() {
+		ModelWriteState state = acquireModelReadLock();
+		try {
+			if (!privateAdditions(state)) {
+				return -1;
+			}
+			if (state.approvedEmpty) {
+				return 0;
+			}
+			long count = state.compactApproved != null ? state.compactApproved.size()
+					: state.approved instanceof StatementInput.CachedSize model ? model.knownSize() : -1;
+			return count > 0 ? count : -1;
+		} finally {
+			state.unlockReader();
+		}
+	}
+
+	void sealForCommit(PreparedGeneration generation) {
+		ModelWriteState state = acquireModelWriteLock();
+		try {
+			if (state.owners.get() != 1 || !matchesGeneration(state, generation)) {
+				throw new SailConflictException("Private statement generation changed before commit");
+			}
+			state.sealed = true;
+		} finally {
+			state.unlockWriter();
+		}
+	}
+
+	boolean sealedForCommit() {
+		return modelWriteState.sealed;
+	}
+
+	PreparedGeneration preparedGeneration() {
+		ModelWriteState state = acquireModelReadLock();
+		try {
+			return new PreparedGeneration(this, state.identity, state.revision,
+					observed == null ? -1 : observationRevision);
+		} finally {
+			state.unlockReader();
+		}
+	}
+
+	boolean matchesPreparation(PreparedGeneration generation) {
+		ModelWriteState state = acquireModelReadLock();
+		try {
+			return matchesGeneration(state, generation);
+		} finally {
+			state.unlockReader();
+		}
+	}
+
+	private boolean matchesGeneration(ModelWriteState state, PreparedGeneration generation) {
+		return generation.change() == this && state.identity == generation.identity()
+				&& state.revision == generation.revision()
+				&& (observed == null ? -1 : observationRevision) == generation.observations();
+	}
+
+	/** A new validation carrier may have observations but no unaccounted writes. */
+	StatementInput.Generation emptyWriteGeneration() {
+		ModelWriteState state = acquireModelReadLock();
+		try {
+			return !closed && !transferred && hasWriteChanges(state) ? null
+					: new StatementInput.Generation(state.identity, state.revision);
+		} finally {
+			state.unlockReader();
+		}
+	}
+
 	StatementInput.Generation statementGeneration() {
 		ModelWriteState state = acquireModelReadLock();
 		try {
@@ -1561,6 +1652,53 @@ public abstract class Changeset implements SailSink, ModelFactory {
 		}
 
 		@Override
+		public int frozenAdditionCount() {
+			try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
+				SailModelCleanup.beginLock();
+				state.readWriteLock.readLock();
+				try {
+					synchronized (this) {
+						if (inputClosed || state.frozenOwners.get() == 0
+								|| state.revision != generations.getFirst().revision()
+								|| state.deprecated != null || state.hasUnestimatedWriteIntent) {
+							return -1;
+						}
+						if (state.compactApproved != null) {
+							return state.compactApproved.size();
+						}
+						// Add-only spill models maintain a count; an arbitrary size() can open a cursor.
+						if (state.approved instanceof AbstractMemoryOverflowModel) {
+							int size = state.approved.size();
+							return size == Integer.MAX_VALUE ? -1 : size;
+						}
+						return -1;
+					}
+				} finally {
+					state.unlockReader();
+				}
+			}
+		}
+
+		@Override
+		public Additions knownAdditions() {
+			try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
+				SailModelCleanup.beginLock();
+				state.readWriteLock.readLock();
+				try {
+					if (!state.sealed && state.frozenOwners.get() == 0 || state.approvedEmpty) {
+						return Additions.UNKNOWN;
+					}
+					// An arbitrary model's size() may enumerate its statements.
+					long rows = state.compactApproved != null ? state.compactApproved.size()
+							: state.approved instanceof StatementInput.CachedSize model ? model.knownSize() : 0L;
+					return new Additions(rows, state.approvedContexts != null && !state.approvedContexts.isEmpty());
+				} finally {
+					state.unlockReader();
+				}
+			}
+		}
+
+		@Override
 		public boolean isCurrent() {
 			try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 				SailModelCleanup.beginLock();
@@ -1608,8 +1746,7 @@ public abstract class Changeset implements SailSink, ModelFactory {
 
 		private void openNext() {
 			try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
-				SailModelCleanup.beginLock();
-				state.writerStamp = state.readWriteLock.writeLock();
+				state.lockWriter();
 				try {
 					if (revision != state.revision) {
 						throw new SailConflictException("Statement generation changed before traversal");
@@ -2361,8 +2498,7 @@ public abstract class Changeset implements SailSink, ModelFactory {
 		while (true) {
 			ModelWriteState state = modelWriteState;
 			checkWriteContinuation(state);
-			SailModelCleanup.beginLock();
-			state.writerStamp = state.readWriteLock.writeLock();
+			state.lockWriter();
 			if (state != modelWriteState) {
 				state.unlockWriter();
 				continue;
@@ -2380,17 +2516,23 @@ public abstract class Changeset implements SailSink, ModelFactory {
 
 	/** Protects shared logical contents without preventing observation or wrapper lifecycle cleanup. */
 	private void checkModelMutation() {
-		checkModelMutation(modelWriteState);
+		ModelWriteState state = modelWriteState;
+		checkMutationOpen();
+		checkWriteContinuation(state);
+		checkMutationBarriers(state);
 	}
 
-	private void checkModelMutation(ModelWriteState state) {
+	private void checkMutationOpen() {
 		if (closed) {
 			throw new IllegalStateException("The changeset is closed");
 		}
-		checkWriteContinuation(state);
+	}
+
+	private void checkMutationBarriers(ModelWriteState state) {
 		checkMutationBarrier(state);
-		for (ModelWriteState inherited : inheritedMutationBarriers) {
-			checkMutationBarrier(inherited);
+		List<ModelWriteState> inherited = inheritedMutationBarriers;
+		for (int i = 0; i < inherited.size(); i++) {
+			checkMutationBarrier(inherited.get(i));
 		}
 	}
 
@@ -2403,7 +2545,8 @@ public abstract class Changeset implements SailSink, ModelFactory {
 	private ModelWriteState acquireModelMutationLock(StreamingWritePreflight.Mutation mutation) {
 		ModelWriteState state = acquireModelWriteLock();
 		try {
-			checkModelMutation(state);
+			checkMutationOpen();
+			checkMutationBarriers(state);
 			ModelWriteState mutable = detachTransferredGeneration(state);
 			if (mutation != null) {
 				// Only a covered publication frame needs the generation witnesses; plain writes allocate nothing.
@@ -2671,6 +2814,18 @@ public abstract class Changeset implements SailSink, ModelFactory {
 
 		private final AdderBasedReadWriteLock readWriteLock = new AdderBasedReadWriteLock();
 		private long writerStamp;
+		private SailModelCleanup.State writerCleanup;
+
+		private void lockWriter() {
+			SailModelCleanup.State cleanup = SailModelCleanup.beginLock();
+			try {
+				writerStamp = readWriteLock.writeLock();
+				writerCleanup = cleanup;
+			} catch (RuntimeException | Error failure) {
+				cleanup.endHold();
+				throw failure;
+			}
+		}
 
 		private void unlockReader() {
 			readWriteLock.unlockReader(true);
@@ -2678,8 +2833,14 @@ public abstract class Changeset implements SailSink, ModelFactory {
 		}
 
 		private void unlockWriter() {
-			readWriteLock.unlockWriter(writerStamp);
-			SailModelCleanup.endLock();
+			// Capture and clear before publishing the lock to the next writer.
+			SailModelCleanup.State cleanup = writerCleanup;
+			writerCleanup = null;
+			try {
+				readWriteLock.unlockWriter(writerStamp);
+			} finally {
+				cleanup.endHold();
+			}
 		}
 
 		private final AtomicInteger suspendedWriteModels = new AtomicInteger();

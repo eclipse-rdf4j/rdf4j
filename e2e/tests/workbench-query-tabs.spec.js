@@ -138,7 +138,15 @@ test.describe('Query tabs', () => {
         await expect(tabs(page).nth(1).locator('.query-tabs__badge')).toHaveText('3');
     });
 
-    test('switching tabs goes from one result to the next without a blank area or "No results" in between',
+    // Install before the page's first timers (including those set during beforeEach).
+    const clockTest = test.extend({
+        page: async ({ page }, use) => {
+            await page.clock.install();
+            await use(page);
+        }
+    });
+
+    clockTest('switching tabs goes from one result to the next without a blank area or "No results" in between',
         async ({ page }) => {
             await runAndWaitForBadge(page, 'PREFIX ex: <http://example.org/>\nSELECT ?t WHERE { ?t a ex:Thing }');
             await page.click('#query-tabs .query-tabs__new');
@@ -146,6 +154,8 @@ test.describe('Query tabs', () => {
                 'PREFIX ex: <http://example.org/>\nSELECT ?label WHERE { ?s ex:label ?label }');
             await expect(page.locator('#query-results')).toContainText('3 rows');
 
+            // Exercise a restore within the 300 ms hold even when IndexedDB is slow on a busy runner.
+            await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
             // Every state the results area goes through, on each change and each frame.
             await page.evaluate(() => {
                 const area = document.getElementById('query-results');
@@ -186,9 +196,16 @@ test.describe('Query tabs', () => {
             for (const [index, rows] of [[0, '2 rows'], [1, '3 rows'], [0, '2 rows']]) {
                 const from = await count();
                 await tabs(page).nth(index).click();
+                // Run each animation frame while the saved result opens. The curtain must lift on
+                // render completion, before its fallback timer can expose the loading screen.
+                const curtain = page.locator('#query-results > .query-result-curtain');
+                await expect.poll(async () => {
+                    await page.clock.runFor(16);
+                    return curtain.count();
+                }).toBe(0);
                 await expect(page.locator('#query-results > .query-result-layout:not(.query-result-curtain)'))
                     .toContainText(rows);
-                await expect(page.locator('#query-results > .query-result-curtain')).toHaveCount(0);
+                await expect(curtain).toHaveCount(0);
                 const states = await statesSince(from);
                 expect(states.length).toBeGreaterThan(0);
                 expect(states.filter((state) => state.hidden), 'the area never goes away').toEqual([]);
