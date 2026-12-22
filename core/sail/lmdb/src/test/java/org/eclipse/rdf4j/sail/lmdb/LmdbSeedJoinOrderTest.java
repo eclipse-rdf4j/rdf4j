@@ -19,13 +19,19 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -33,6 +39,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
@@ -44,6 +52,10 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbSeedJoinOrderTest {
 
 	private static final String NS = LmdbHeldOutWorkload.NS;
+
+	private static final String LINKED = "SELECT * WHERE { ?a <" + NS + "many> ?b . ?b <" + NS + "few> ?c . }";
+	private static final String LINKED_BACKWARD = "SELECT * WHERE { ?b <" + NS + "few> ?c . ?a <" + NS
+			+ "many> ?b . }";
 
 	private SailRepository repository;
 	private SailRepositoryConnection connection;
@@ -114,10 +126,182 @@ class LmdbSeedJoinOrderTest {
 		assertEquals(describe(joinOrder(forward)), describe(joinOrder(backward)));
 	}
 
+	/**
+	 * Without an index that starts at the object, a lookup of {@code ?a p ?b} for a known {@code ?b} reads the whole
+	 * store. The smaller pattern read first asks for that once per row (80 times 12,088 statements here in place of
+	 * 12,000 short lookups), so the search has to start at the larger one.
+	 */
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "budgeted")
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.budget", value = "1")
+	void aPatternThatNoIndexCanLookUpIsReadFirstWhenItsLookupsWouldReadTheStore(@TempDir Path directory) {
+		withLinkedData(directory, "spoc", linked -> {
+			assertEquals("?a many ?b . ?b few ?c . ", describe(joinOrder(linked, LINKED)));
+			assertEquals("?a many ?b . ?b few ?c . ", describe(joinOrder(linked, LINKED_BACKWARD)));
+		});
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "budgeted")
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.budget", value = "1")
+	void theSmallerPatternIsReadFirstWhenAnIndexCanLookUpTheLarger(@TempDir Path directory) {
+		withLinkedData(directory, "spoc,posc",
+				linked -> assertEquals("?b few ?c . ?a many ?b . ",
+						describe(joinOrder(linked, LINKED))));
+	}
+
+	/** One scan of the store for one row is less work than a lookup for each of the rows of the larger pattern. */
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "budgeted")
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.budget", value = "1")
+	void aSingleRowIsReadFirstThoughNoIndexCanLookUpTheOtherPattern(@TempDir Path directory) {
+		withLinkedData(directory, "spoc",
+				linked -> assertEquals("one points ?b . ?a many ?b . ", describe(joinOrder(linked,
+						"SELECT * WHERE { ?a <" + NS + "many> ?b . <" + NS + "one> <" + NS + "points> ?b . }"))));
+	}
+
+	/** The generic order starts at the seven {@code tiny} rows and can look up neither of the other two patterns. */
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "budgeted")
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.budget", value = "1")
+	void aChainIsReadInTheDirectionTheOnlyIndexCanFollow(@TempDir Path directory) {
+		withLinkedData(directory, "spoc", linked -> {
+			String many = "?a <" + NS + "many> ?b . ";
+			String few = "?b <" + NS + "few> ?c . ";
+			String tiny = "?c <" + NS + "tiny> ?d . ";
+			for (String patterns : List.of(many + few + tiny, tiny + few + many, few + tiny + many)) {
+				assertEquals("?a many ?b . ?b few ?c . ?c tiny ?d . ",
+						describe(joinOrder(linked, "SELECT * WHERE { " + patterns + "}")), patterns);
+			}
+		});
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "budgeted")
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.budget", value = "1")
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.seedJoinOrder", value = "false")
+	void withTheSeedOrderSwitchedOffTheWrittenOrderStands(@TempDir Path directory) {
+		withLinkedData(directory, "spoc", linked -> {
+			assertEquals("?a many ?b . ?b few ?c . ", describe(joinOrder(linked, LINKED)));
+			assertEquals("?b few ?c . ?a many ?b . ", describe(joinOrder(linked, LINKED_BACKWARD)));
+		});
+	}
+
+	@Test
+	void aPathIsOrderedWithThePatternsItIsReadBetween(@TempDir Path directory) {
+		withLinkedData(directory, "spoc",
+				linked -> assertEquals("many next few ", seedOrder(linked, 12_000, 25, "SELECT * WHERE { ?b <" + NS
+						+ "few> ?c . ?b <" + NS + "next>* ?d . ?a <" + NS + "many> ?b . }")));
+	}
+
+	/**
+	 * Read from its other end the path would need lookups of its own that nothing here estimates, so an order that does
+	 * so is not taken although the lookups of {@code many} read the store.
+	 */
+	@Test
+	void aPathKeepsTheEndTheGenericOrderEntersItBy(@TempDir Path directory) {
+		withLinkedData(directory, "spoc",
+				linked -> assertEquals("few next many ", seedOrder(linked, 12_000, 100_000, "SELECT * WHERE { ?a <"
+						+ NS + "many> ?b . ?b <" + NS + "next>+ ?c . ?c <" + NS + "few> ?d . }")));
+	}
+
+	@ParameterizedTest
+	@ValueSource(doubles = { Double.NaN, Double.POSITIVE_INFINITY })
+	void anUnknownEstimateLeavesTheGenericOrder(double unknown, @TempDir Path directory) {
+		withLinkedData(directory, "spoc", linked -> {
+			assertEquals("many few ", seedOrder(linked, 12_000, 0, LINKED), "with an estimate the order changes");
+			assertEquals("few many ", seedOrder(linked, unknown, 0, LINKED));
+			assertEquals("few many ", seedOrder(linked, unknown, 0, LINKED_BACKWARD));
+		});
+	}
+
+	/** The predicates in the order the optimizer alone gives them, from fixed sizes and the indexes of the store. */
+	private static String seedOrder(SailRepositoryConnection connection, double many, double path, String query) {
+		LmdbStore store = (LmdbStore) ((SailRepository) connection.getRepository()).getSail();
+		LmdbEvaluationStatistics statistics = new FixedSizes(store.getBackingStore().valueStore(),
+				store.getBackingStore().getTripleStore(), many, path);
+		TupleExpr expression = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+		new LmdbSeedJoinOrderOptimizer(statistics).optimize(expression, null, EmptyBindingSet.getInstance());
+		StringBuilder predicates = new StringBuilder();
+		for (StatementPattern pattern : patterns(expression)) {
+			predicates.append(term(pattern.getPredicateVar())).append(' ');
+		}
+		return predicates.toString();
+	}
+
+	private static final class FixedSizes extends LmdbEvaluationStatistics {
+
+		private final double many;
+		private final double path;
+
+		private FixedSizes(ValueStore valueStore, TripleStore tripleStore, double many, double path) {
+			super(valueStore, tripleStore);
+			this.many = many;
+			this.path = path;
+		}
+
+		@Override
+		public boolean supportsJoinEstimation() {
+			// The generic order then follows from the sizes below alone.
+			return false;
+		}
+
+		@Override
+		public double getCardinality(TupleExpr expression) {
+			if (expression instanceof ArbitraryLengthPath) {
+				return path;
+			}
+			return expression instanceof StatementPattern pattern
+					&& term(pattern.getPredicateVar()).equals("many") ? many : 80.0d;
+		}
+	}
+
+	/**
+	 * 3,000 subjects with four {@code many} links each to 40 values, which have two {@code few} links each to seven
+	 * values with one {@code tiny} link each.
+	 */
+	private static void withLinkedData(Path directory, String indexes, Consumer<SailRepositoryConnection> test) {
+		LmdbStore store = new LmdbStore(directory.resolve("linked").toFile(), new LmdbStoreConfig(indexes));
+		SailRepository linkedRepository = new SailRepository(store);
+		linkedRepository.init();
+		try (SailRepositoryConnection linked = linkedRepository.getConnection()) {
+			ValueFactory vf = linked.getValueFactory();
+			linked.begin();
+			for (int subject = 0; subject < 3000; subject++) {
+				for (int link = 0; link < 4; link++) {
+					linked.add(vf.createIRI(NS, "a" + subject), vf.createIRI(NS, "many"),
+							vf.createIRI(NS, "b" + (subject * 7 + link * 11) % 40));
+				}
+			}
+			for (int value = 0; value < 40; value++) {
+				linked.add(vf.createIRI(NS, "b" + value), vf.createIRI(NS, "few"), vf.createIRI(NS, "c" + value % 7));
+				linked.add(vf.createIRI(NS, "b" + value), vf.createIRI(NS, "few"),
+						vf.createIRI(NS, "c" + (value + 3) % 7));
+			}
+			for (int value = 0; value < 7; value++) {
+				linked.add(vf.createIRI(NS, "c" + value), vf.createIRI(NS, "tiny"), vf.createIRI(NS, "d" + value));
+			}
+			linked.add(vf.createIRI(NS, "one"), vf.createIRI(NS, "points"), vf.createIRI(NS, "b1"));
+			linked.commit();
+			store.rebuildFrontierStatistics();
+			test.accept(linked);
+		} finally {
+			linkedRepository.shutDown();
+		}
+	}
+
 	private List<StatementPattern> joinOrder(String query) {
+		return joinOrder(connection, query);
+	}
+
+	private static List<StatementPattern> joinOrder(SailRepositoryConnection connection, String query) {
 		TupleExpr plan = (TupleExpr) connection.prepareTupleQuery(query)
 				.explain(Explanation.Level.Optimized)
 				.tupleExpr();
+		return patterns(plan);
+	}
+
+	private static List<StatementPattern> patterns(TupleExpr plan) {
 		List<StatementPattern> order = new ArrayList<>();
 		plan.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override

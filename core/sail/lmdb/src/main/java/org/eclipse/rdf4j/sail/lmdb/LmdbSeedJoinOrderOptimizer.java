@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
@@ -65,6 +66,11 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
  * size that holds at any place.
  *
  * <p>
+ * The generic order does not know the indexes of the store. When it looks up a pattern by variables that are in the
+ * prefix of no index, {@link LmdbSeedIndexOrder} compares it with other orders and takes the one that reads the fewest
+ * entries.
+ *
+ * <p>
  * The generic optimizer nests its result to the right: {@code Join(a, Join(b, c))}. The search prices a subtree on its
  * own before its parent, and the right subtree of such a join is the join of the patterns that were meant to be read
  * last, without the patterns that bind their variables. The patterns are therefore nested to the left, the way the
@@ -80,9 +86,13 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 
 	private final QueryJoinOptimizer order;
 
+	/** {@code null} for statistics that do not know the indexes of a store. */
+	private final LmdbEvaluationStatistics indexStatistics;
+
 	LmdbSeedJoinOrderOptimizer(EvaluationStatistics statistics) {
 		// No triple source: the order of an index is a physical choice, and those are the search's to make.
 		this.order = new QueryJoinOptimizer(statistics, false);
+		this.indexStatistics = statistics instanceof LmdbEvaluationStatistics lmdbStatistics ? lmdbStatistics : null;
 	}
 
 	static boolean enabled() {
@@ -170,23 +180,19 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 			copies = copies == null ? copy : new Join(copies, copy);
 		}
 		QueryRoot holder = new QueryRoot(copies);
+		List<TupleExpr> orderedCopies = new ArrayList<>(patterns.size());
 		// The order is where the search starts, not something the plan it ends with rests on: sizes that change later
 		// do not make the cached plan one that has to be made again.
-		LmdbPlanningReadLog.unrecorded(() -> order.optimize(holder, dataset, bindings));
+		LmdbPlanningReadLog.unrecorded(
+				() -> orderedCopies.addAll(orderOf(holder, originals.keySet(), dataset, bindings)));
 
 		List<TupleExpr> ordered = new ArrayList<>(patterns.size());
-		holder.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-			@Override
-			protected void meetNode(QueryModelNode node) {
-				TupleExpr original = originals.remove(node);
-				if (original != null) {
-					// An operand is taken whole: what is inside a path is not an operand of the join.
-					ordered.add(original);
-				} else {
-					super.meetNode(node);
-				}
+		for (TupleExpr copy : orderedCopies) {
+			TupleExpr original = originals.remove(copy);
+			if (original != null) {
+				ordered.add(original);
 			}
-		});
+		}
 		if (ordered.size() != patterns.size() || !originals.isEmpty()) {
 			// Not the patterns that went in: the written order stands.
 			return;
@@ -202,6 +208,28 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 		// The join itself stays where it is, with what it says about its scope.
 		join.setLeftArg(left);
 		join.setRightArg(ordered.get(last));
+	}
+
+	/** Orders the join under {@code holder} and returns its operands in the order they are to be read. */
+	private List<TupleExpr> orderOf(QueryRoot holder, Set<TupleExpr> operands, Dataset dataset, BindingSet bindings) {
+		order.optimize(holder, dataset, bindings);
+		List<TupleExpr> generic = new ArrayList<>(operands.size());
+		holder.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (node instanceof TupleExpr operand && operands.contains(operand)) {
+					// An operand is taken whole: what is inside a path is not an operand of the join.
+					generic.add(operand);
+				} else {
+					super.meetNode(node);
+				}
+			}
+		});
+		if (indexStatistics == null || generic.size() != operands.size()) {
+			return generic;
+		}
+		return LmdbSeedIndexOrder.choose(indexStatistics, generic,
+				bindings == null ? Set.of() : bindings.getBindingNames());
 	}
 
 	private static boolean sameOrder(List<TupleExpr> ordered, List<TupleExpr> written) {
