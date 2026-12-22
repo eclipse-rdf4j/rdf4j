@@ -562,6 +562,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					}
 					var entry = groups.next();
 					base = entry.getKey();
+					word = 0;
 					for (int i = 0; i < keys.length; i++) {
 						long[] target = i == 0 ? bits : other;
 						for (var part = entry.getValue(); part != null; part = part.next) {
@@ -578,11 +579,15 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 								other[j] = 0;
 							}
 						}
+						// Intersection only clears bits. Resume at the first remaining word
+						// and skip all subsequent probes if this group has no possible IDs.
+						skipEmptyWords();
+						if (word == bits.length) {
+							break;
+						}
 					}
-					word = 0;
-				}
-				while (word < bits.length && bits[word] == 0) {
-					word++;
+				} else {
+					skipEmptyWords();
 				}
 				if (word < bits.length) {
 					int offset = word * Long.SIZE + Long.numberOfTrailingZeros(bits[word]);
@@ -591,6 +596,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				}
 			}
 			return used;
+		}
+
+		private void skipEmptyWords() {
+			while (word < bits.length && bits[word] == 0) {
+				word++;
+			}
 		}
 	}
 }

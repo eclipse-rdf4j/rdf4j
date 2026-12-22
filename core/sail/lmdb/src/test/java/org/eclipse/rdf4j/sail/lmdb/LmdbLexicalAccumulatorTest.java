@@ -169,6 +169,29 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void emptyGroupsSkipRemainingAnchorProbes() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			long group = 1L << 22;
+			// One segment per group. The first lacks abcde. In the second, abcde and bcdef
+			// occur on different IDs. Only the third needs all four probes.
+			worker.add(9, "zbcdefgh".toCharArray(), 8);
+			worker.add(group + 9, "abcde".toCharArray(), 5);
+			worker.add(group + 265, "bcdefgh".toCharArray(), 7);
+			worker.add(2 * group + 9, "abcdefgh".toCharArray(), 8);
+			worker.sealWorker();
+			int[] probes = { 0 };
+			var stream = worker.candidates("abcdefgh", () -> probes[0]++);
+			long[] ids = new long[2];
+			assertEquals(1, stream.applyAsInt(ids));
+			assertEquals(2 * group + 9, ids[0]);
+			assertEquals(0, stream.applyAsInt(ids));
+			assertEquals(1 + 2 + 4, probes[0]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void longWindowsAndHanPairsSurviveSkippedPrefixes() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var worker = new LmdbLexicalAnchors(account)) {
