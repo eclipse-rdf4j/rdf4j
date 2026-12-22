@@ -1456,7 +1456,7 @@ class LmdbNativeWildcardPredicateBatchTest {
 						var reference = expected.get(position++);
 						assertThat(batch.bindingCount(row)).isEqualTo(reference.size());
 						for (int i = 0; i < batch.names().length; i++) {
-							assertThat(batch.terms(row)[i].toValue()).isEqualTo(reference.getValue(batch.names()[i]));
+							assertThat(batch.term(row, i).toValue()).isEqualTo(reference.getValue(batch.names()[i]));
 						}
 					}
 				}

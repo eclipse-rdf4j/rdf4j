@@ -181,14 +181,6 @@ public final class WriterBindingSet extends AbstractBindingSet implements Utf8Bi
 			return columns[column][lanes[row]];
 		}
 
-		public Term[] terms(int row) {
-			Term[] result = new Term[columns.length];
-			for (int i = 0; i < result.length; i++) {
-				result[i] = term(row, i);
-			}
-			return result;
-		}
-
 		public int bindingCount(int row) {
 			return counts[row];
 		}
@@ -320,11 +312,6 @@ public final class WriterBindingSet extends AbstractBindingSet implements Utf8Bi
 		return pulling == Thread.currentThread();
 	}
 
-	/** The producer owns both arrays. The writer reads the current slice in projection encounter order. */
-	public void bind(String[] names, Value[] values, Term[] terms, int size) {
-		bind(names, values, terms, size, null);
-	}
-
 	/** Start a fresh interval, even when the producer revisits an earlier page. */
 	public Run newRun(int varyingColumn) {
 		return acceptsRuns ? new Run(varyingColumn) : null;
@@ -334,7 +321,10 @@ public final class WriterBindingSet extends AbstractBindingSet implements Utf8Bi
 		return run;
 	}
 
-	/** The certificate belongs to this row, independently of any read-ahead on the same pull. */
+	/**
+	 * The producer owns the arrays. The writer reads the current slice in projection encounter order. The certificate
+	 * belongs to this row, independently of any read-ahead on the same pull.
+	 */
 	public void bind(String[] names, Value[] values, Term[] terms, int size, Run run) {
 		assert isPulling() && (values == null) != (terms == null);
 		assert run == null || acceptsRuns && terms == null && size == names.length

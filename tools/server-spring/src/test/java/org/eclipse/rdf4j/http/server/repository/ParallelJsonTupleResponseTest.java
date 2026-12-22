@@ -364,7 +364,7 @@ class ParallelJsonTupleResponseTest {
 					for (int i = 0; i < columns.length; i++) {
 						values[i] = next.getValue(columns[i]);
 					}
-					view.bind(columns, values, null, next.size());
+					view.bind(columns, values, null, next.size(), null);
 					borrowed++;
 					return view;
 				}
@@ -466,7 +466,7 @@ class ParallelJsonTupleResponseTest {
 		public BindingSet next() {
 			var terms = terms(position++);
 			if (view != null) {
-				view.bind(NAMES, null, terms, terms.length);
+				view.bind(NAMES, null, terms, terms.length, null);
 				return view;
 			}
 			var row = new MapBindingSet();

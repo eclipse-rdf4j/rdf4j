@@ -165,8 +165,9 @@ public class LmdbTupleExportBenchmark {
 
 		@Override
 		public void handleSolution(BindingSet row) {
-			if (row instanceof Utf8BindingSet encoded && encoded.utf8Terms() != null) {
-				consume(encoded.utf8Terms());
+			var terms = row instanceof Utf8BindingSet encoded ? encoded.utf8Terms() : null;
+			if (terms != null) {
+				consume(terms[0], terms[1]);
 			} else {
 				sum += row.getValue("s").stringValue().length() + row.getValue("o").stringValue().length();
 				count++;
@@ -177,12 +178,12 @@ public class LmdbTupleExportBenchmark {
 		public void handleBatch(WriterBindingSet.Batch batch) {
 			transferred += batch.size();
 			for (int i = 0; i < batch.size(); i++) {
-				consume(batch.terms(i));
+				consume(batch.term(i, 0), batch.term(i, 1));
 			}
 		}
 
-		private void consume(Utf8BindingSet.Term[] terms) {
-			sum += terms[0].lexical().length + terms[1].lexical().length;
+		private void consume(Utf8BindingSet.Term subject, Utf8BindingSet.Term object) {
+			sum += subject.lexical().length + object.lexical().length;
 			count++;
 		}
 	}
