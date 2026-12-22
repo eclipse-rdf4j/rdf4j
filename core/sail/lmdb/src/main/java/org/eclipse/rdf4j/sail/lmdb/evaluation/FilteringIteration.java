@@ -4616,6 +4616,11 @@ final class NativeRowsIteration
 		}
 		step = step.specialize(row);
 		if (step.arg == EmptyPlan.INSTANCE) {
+			// Record the proof even though no physical cursor needs to be opened.
+			row.runtimePlan = LmdbNativeExplain.recordRuntimeEntryPlan(step.originalExpr, step.arg, step.layout,
+					row.boundMask());
+			LmdbNativeExplain.addRuntimeMetric(step.originalExpr, "nativeInvocationsActual", 1L);
+			LmdbNativeExplain.recordExecutionPath(step.originalExpr, LmdbNativeAttemptMetrics.PATH_EMPTY_PLAN);
 			return false;
 		}
 		row.terminalKernelOutput = step.rootEvaluationScoped;
