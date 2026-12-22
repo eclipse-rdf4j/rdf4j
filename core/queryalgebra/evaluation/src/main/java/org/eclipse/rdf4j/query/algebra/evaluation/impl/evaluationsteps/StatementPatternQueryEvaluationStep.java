@@ -495,7 +495,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 					return view != null && (view.source() == tripleSource || view.source() == provider)
 							? PreparedRestrictionPlan.iteratorInvocation(
 									frame -> evaluateRestricted(input, frame, subjectSlot, predicateSlot, objectSlot))
-							: RestrictionCompiler.replayInvocation(this, input, collections,
+							: RestrictionCompiler.replayInvocation(context, this, input,
 									tripleSource.getValueCapturer(),
 									statementPatternForMetrics);
 				});

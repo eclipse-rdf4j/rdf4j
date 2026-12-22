@@ -16,6 +16,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryPoolMXBean;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -27,13 +29,17 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
 import javax.management.NotificationEmitter;
 import javax.management.NotificationListener;
+import javax.management.openmbean.CompositeData;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
@@ -45,7 +51,50 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
+import com.sun.management.GarbageCollectionNotificationInfo;
+
 public class AbstractMemoryOverflowModelTest {
+
+	@Test
+	void transactionBufferKeepsFirstRowsAndHandlesRemovalAcrossGrowth() throws Exception {
+		ValueFactory values = SimpleValueFactory.getInstance();
+		var predicate = values.createIRI("urn:p");
+		var graph = values.createIRI("urn:g");
+		try (RecordingOverflowModel model = new RecordingOverflowModel()) {
+			List<Statement> expected = new ArrayList<>();
+			for (int i = 0; i < 8192; i++) {
+				var subject = values.createIRI("urn:s:" + i);
+				var row = values.createStatement(subject, predicate, values.createLiteral(i),
+						(i & 1) == 0 ? graph : null);
+				assertThat(model.add(row)).isTrue();
+				expected.add(row);
+			}
+			for (var row : expected) {
+				var duplicate = values.createStatement(row.getSubject(), predicate, row.getObject(), row.getContext());
+				assertThat(model.add(duplicate)).isFalse();
+				assertThat(model.contains(duplicate)).isTrue();
+			}
+			int index = 0;
+			for (var rows = model.iterator(); rows.hasNext();) {
+				assertThat(rows.next()).isSameAs(expected.get(index));
+				if ((index++ & 3) == 2) {
+					rows.remove();
+				}
+			}
+			expected.removeIf(row -> (((Literal) row.getObject()).intValue() & 3) == 2);
+			assertThat(model).containsExactlyElementsOf(expected);
+			assertThat(model.remove(expected.getFirst())).isTrue();
+			assertThat(model.add(expected.removeFirst())).isTrue();
+			assertThat(model.filter(null, null, null, graph)).hasSize(2048);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "statement", "components", "collection" })
+	void closedModelReleasesLargeStatementMapOnFirstCollection(String path) throws Exception {
+		runInConstrainedHeap(256, "release-closed-" + path, "-Xms256m", "-Xmn128m", "-XX:+UseSerialGC",
+				"-XX:-DisableExplicitGC");
+	}
 
 	@Test
 	void publicPressureHookSpillsAfterGcPressureNotification() throws Exception {
@@ -55,6 +104,81 @@ public class AbstractMemoryOverflowModelTest {
 	@Test
 	void publicMinimumMemoryReserveSpillsAndKeepsAdoptedModelStable() throws Exception {
 		runInConstrainedHeap("minimum-memory-reserve");
+	}
+
+	@Test
+	void spillDoesNotRequestFullGarbageCollection() throws Exception {
+		runInConstrainedHeap("spill-without-full-gc", "-Xms128m", "-Xmn64m", "-XX:+UseSerialGC");
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 512, 8192 })
+	void reclaimableYoungGarbageDoesNotForceSpill(int freeEdenKiB) throws Exception {
+		runInConstrainedHeap("young-garbage-" + freeEdenKiB, "-Xms128m", "-Xmn32m", "-XX:+UseSerialGC", "-XX:-UseTLAB",
+				"-XX:+DisableExplicitGC");
+	}
+
+	@Test
+	void g1ReclaimsYoungGarbageAcrossProbeCheckpoints() throws Exception {
+		runInConstrainedHeap(256, "young-garbage-24576", "-Xms256m", "-Xmn64m", "-XX:+UseG1GC",
+				"-XX:ActiveProcessorCount=2", "-XX:+DisableExplicitGC");
+	}
+
+	@Test
+	void allocationProbeBudgetIsSharedAcrossSpillingModels() throws Exception {
+		runInConstrainedHeap(320, "probe-budget", "-Xms320m", "-XX:+UnlockExperimentalVMOptions", "-XX:+UseEpsilonGC",
+				"-XX:-UseTLAB", "-XX:+DisableExplicitGC");
+	}
+
+	@Test
+	void allocationProbeLeavesRoomForMigration() throws Exception {
+		runInConstrainedHeap(128, "probe-headroom", "-Xms128m", "-XX:+UnlockExperimentalVMOptions", "-XX:+UseEpsilonGC",
+				"-XX:-UseTLAB", "-XX:+DisableExplicitGC");
+	}
+
+	@Test
+	void earlyProbeDoesNotPollAfterCompletedGc() throws Exception {
+		runInConstrainedHeap("early-probe", "-Xms128m", "-Xmn32m", "-XX:+UseSerialGC", "-XX:-DisableExplicitGC");
+	}
+
+	@Test
+	void recoveryParksUseOnlyTheRemainingBudget() {
+		long ms = TimeUnit.MILLISECONDS.toNanos(1);
+		// Drive elapsed time directly. Real parks can return early and notifications take their own heap samples.
+		long elapsed = 0;
+		for (int i = 0; i < 12; i++) {
+			long park = AbstractMemoryOverflowModel.recoveryParkNanos(elapsed);
+			assertThat(park).isEqualTo(2 * ms);
+			elapsed += park;
+		}
+		assertThat(AbstractMemoryOverflowModel.recoveryParkNanos(elapsed)).isEqualTo(ms);
+		assertThat(AbstractMemoryOverflowModel.recoveryParkNanos(25 * ms - 1)).isOne();
+		assertThat(AbstractMemoryOverflowModel.recoveryParkNanos(25 * ms)).isZero();
+		assertThat(AbstractMemoryOverflowModel.recoveryParkNanos(26 * ms)).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "reclaimable", "retained", "disabled" })
+	void fullGcFallbackRechecksReserveBeforeSpill(String scenario) throws Exception {
+		runInConstrainedHeap("fallback-" + scenario, "-Xms128m", "-Xmn32m", "-XX:+UseSerialGC",
+				scenario.equals("disabled") ? "-XX:+DisableExplicitGC" : "-XX:-DisableExplicitGC");
+	}
+
+	@Test
+	void failedSpillIsRetriedOnlyByItsOwner() throws Exception {
+		runInConstrainedHeap("spill-owner");
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 128, 384 })
+	void idleGcRecoveryRearmsTheNextPressureEpisode(int heapMiB) throws Exception {
+		runInConstrainedHeap(heapMiB, "idle-recovery", "-Xms" + heapMiB + "m", "-Xmn8m", "-XX:+UseSerialGC",
+				"-XX:-DisableExplicitGC");
+	}
+
+	@Test
+	void recoveryFromLowHeadroomDoesNotCountAsSustainedGcLoad() throws Exception {
+		runInConstrainedHeap("recovered-headroom");
 	}
 
 	@Test
@@ -98,6 +222,13 @@ public class AbstractMemoryOverflowModelTest {
 				"-XX:+UseEpsilonGC");
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "statement", "collection", "multiple-batches" })
+	void recoveredFullBatchStillChecksHeadroomDuringTheNextBatch(String path) throws Exception {
+		runInConstrainedHeap("next-batch-" + path, "-Xms128m", "-Xmn16m", "-XX:+UseSerialGC",
+				"-XX:-DisableExplicitGC", "-XX:+ExitOnOutOfMemoryError");
+	}
+
 	@Test
 	void distinctPayloadAddedUnderSustainedPressureTriggersEarlySpill() throws Exception {
 		runInConstrainedHeap("sustained-pressure");
@@ -115,7 +246,7 @@ public class AbstractMemoryOverflowModelTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "canonical", "indexed", "nested" })
+	@ValueSource(strings = { "unindexed", "indexed", "nested" })
 	void separatelyAllocatedEqualLiteralsCountAccordingToRetainedStatements(String source) throws Exception {
 		runInConstrainedHeap("retained-source-statement-payload-" + source);
 	}
@@ -200,6 +331,34 @@ public class AbstractMemoryOverflowModelTest {
 		}
 	}
 
+	@Test
+	void bulkChecksCountDuplicateInputsAndPreserveInsertionOrder() {
+		var vf = SimpleValueFactory.getInstance();
+		var subject = vf.createIRI("urn:subject");
+		var predicate = vf.createIRI("urn:predicate");
+		int batch = AbstractMemoryOverflowModel.BATCH_SIZE;
+		var statements = IntStream.range(0, batch)
+				.mapToObj(i -> vf.createStatement(subject, predicate, vf.createLiteral(i)))
+				.toList();
+		try (RecordingOverflowModel model = new RecordingOverflowModel()) {
+			assertThat(model.addAll(statements)).isTrue();
+			var duplicates = new ArrayList<Statement>();
+			for (int i = 0; i < 2 * batch; i++) {
+				duplicates.add(statements.getFirst());
+			}
+			long before = AbstractMemoryOverflowModel.heapSamples;
+			assertThat(model.addAll(duplicates)).isFalse();
+			long samples = AbstractMemoryOverflowModel.heapSamples - before;
+			assertThat(samples).isGreaterThan(1).isLessThan(duplicates.size() / 8);
+			var tail = vf.createStatement(subject, predicate, vf.createLiteral("tail"));
+			duplicates.add(tail);
+			assertThat(model.addAll(duplicates)).isTrue();
+			var expected = new ArrayList<>(statements);
+			expected.add(tail);
+			assertThat(model).containsExactlyElementsOf(expected);
+		}
+	}
+
 	public static void main(String[] args) throws Exception {
 		if (args.length != 1) {
 			throw new IllegalArgumentException("Expected one pressure probe name");
@@ -212,6 +371,24 @@ public class AbstractMemoryOverflowModelTest {
 			AbstractMemoryOverflowModel.BATCH_SIZE = 1;
 		}
 		AbstractMemoryOverflowModelTest test = new AbstractMemoryOverflowModelTest();
+		if (args[0].startsWith("release-closed-")) {
+			WeakReference<Statement> statement = closeLargeModel(args[0].substring("release-closed-".length()));
+			System.gc();
+			assertThat(statement.refersTo(null)).as("statement released on the first collection after close").isTrue();
+			return;
+		}
+		if (args[0].startsWith("young-garbage-")) {
+			test.youngGarbageProbe(Integer.parseInt(args[0].substring("young-garbage-".length())));
+			return;
+		}
+		if (args[0].startsWith("next-batch-")) {
+			test.nextBatchProbe(args[0].substring("next-batch-".length()));
+			return;
+		}
+		if (args[0].startsWith("fallback-")) {
+			test.fullGcFallbackProbe(args[0].substring("fallback-".length()));
+			return;
+		}
 		if (args[0].startsWith("duplicate-payload-")) {
 			test.duplicatePayloadProbe(args[0].substring("duplicate-payload-".length()));
 			return;
@@ -226,6 +403,25 @@ public class AbstractMemoryOverflowModelTest {
 			return;
 		}
 		switch (args[0]) {
+		case "idle-recovery":
+			test.idleRecoveryProbe();
+			break;
+		case "recovered-headroom":
+			test.recoveredHeadroomProbe();
+			break;
+		case "probe-budget":
+		case "probe-headroom":
+			test.probeBudget(args[0].equals("probe-headroom"));
+			break;
+		case "early-probe":
+			test.earlyProbeAfterCompletedGc();
+			break;
+		case "spill-owner":
+			test.spillOwnerProbe();
+			break;
+		case "spill-without-full-gc":
+			test.spillWithoutFullGcProbe();
+			break;
 		case "pressure-hook":
 			test.pressureHookProbe();
 			break;
@@ -292,6 +488,10 @@ public class AbstractMemoryOverflowModelTest {
 	}
 
 	private static void runInConstrainedHeap(String probe, String... heapOptions) throws Exception {
+		runInConstrainedHeap(128, probe, heapOptions);
+	}
+
+	private static void runInConstrainedHeap(int heapMiB, String probe, String... heapOptions) throws Exception {
 		String classpath = System.getProperty("surefire.test.class.path");
 		if (classpath == null || classpath.isBlank()) {
 			classpath = System.getProperty("java.class.path");
@@ -299,7 +499,7 @@ public class AbstractMemoryOverflowModelTest {
 		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
 		String mockitoAgent = Path.of(Mockito.class.getProtectionDomain().getCodeSource().getLocation().toURI())
 				.toString();
-		List<String> command = new ArrayList<>(List.of(java, "-Xmx128m"));
+		List<String> command = new ArrayList<>(List.of(java, "-Xmx" + heapMiB + "m"));
 		command.addAll(List.of(heapOptions));
 		command.addAll(List.of("-javaagent:" + mockitoAgent, "-cp", classpath,
 				AbstractMemoryOverflowModelTest.class.getName(), probe));
@@ -315,7 +515,305 @@ public class AbstractMemoryOverflowModelTest {
 				.findFirst()
 				.orElseThrow(() -> new AssertionError(output));
 		long maxMemory = Long.parseLong(maxMemoryLine.substring("RUNTIME_MAX_MEMORY_BYTES=".length()));
-		assertThat(maxMemory).isLessThanOrEqualTo(128L * 1024 * 1024);
+		assertThat(maxMemory).isLessThanOrEqualTo(heapMiB * 1024L * 1024);
+	}
+
+	private static volatile byte[] garbage;
+
+	// Leave the helper frame before collecting so no local variable can keep the model or its contents alive.
+	private static WeakReference<Statement> closeLargeModel(String path) {
+		ValueFactory values = SimpleValueFactory.getInstance();
+		IRI subject = values.createIRI("urn:subject");
+		IRI predicate = values.createIRI("urn:predicate");
+		int size = 65_536; // The former threshold for registering a statement map with the cleaner.
+		try (RecordingOverflowModel model = new RecordingOverflowModel()) {
+			switch (path) {
+			case "statement":
+				for (int i = 0; i < size; i++) {
+					model.add(values.createStatement(subject, predicate, values.createLiteral(i)));
+				}
+				break;
+			case "components":
+				for (int i = 0; i < size; i++) {
+					model.add(subject, predicate, values.createLiteral(i));
+				}
+				break;
+			case "collection":
+				model.addAll(IntStream.range(0, size)
+						.mapToObj(i -> values.createStatement(subject, predicate, values.createLiteral(i)))
+						.toList());
+				break;
+			default:
+				throw new IllegalArgumentException(path);
+			}
+			assertThat(model.size()).isEqualTo(size);
+			assertThat(model.spillCount).isZero();
+			return new WeakReference<>(model.iterator().next());
+		}
+	}
+
+	private static void fillBatch(RecordingOverflowModel model) {
+		ValueFactory values = SimpleValueFactory.getInstance();
+		IRI subject = values.createIRI("urn:subject");
+		IRI predicate = values.createIRI("urn:predicate");
+		for (int i = 0; i < AbstractMemoryOverflowModel.BATCH_SIZE; i++) {
+			model.add(subject, predicate, values.createLiteral(i));
+		}
+	}
+
+	private void recoveredHeadroomProbe() throws Exception {
+		try (RecordingOverflowModel model = new RecordingOverflowModel();
+				GcNotifications notifications = new GcNotifications()) {
+			fillBatch(model);
+			int reserve = AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING;
+			setPressureThresholds(Integer.MAX_VALUE, Integer.MAX_VALUE, -1, minimumAboveMaxHeapMiB());
+			notifications.requestGcAndAwait();
+			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = reserve;
+			model.spillToDiskIfNeeded();
+			assertThat(model.spillCount).as("the reserve recovered without sustained GC load").isZero();
+		}
+	}
+
+	private void youngGarbageProbe(int freeEdenKiB) {
+		try (RecordingOverflowModel model = new RecordingOverflowModel()) {
+			fillBatch(model);
+			// The next young collection can restore the reserve, even if Eden is several MiB from full.
+			MemoryPoolMXBean eden = ManagementFactory.getMemoryPoolMXBeans()
+					.stream()
+					.filter(pool -> pool.getName().contains("Eden"))
+					.findFirst()
+					.orElseThrow();
+			long capacity = eden.getUsage().getCommitted();
+			for (long bytes = 0; bytes < 2 * capacity
+					&& eden.getUsage().getUsed() < capacity - freeEdenKiB * 1024L; bytes += 32 * 1024) {
+				garbage = new byte[32 * 1024];
+			}
+			garbage = null;
+			long free = availableHeapBytes();
+			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = Math
+					.toIntExact(free / (1024 * 1024) + 2);
+			model.spillToDiskIfNeeded();
+			// Capture the recovered heap before assertion initialization can consume it.
+			long recovered = availableHeapBytes();
+			assertThat(model.spillCount).as("a young collection can restore the reserve").isZero();
+			assertThat(recovered).isGreaterThanOrEqualTo(
+					AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING * 1024L * 1024);
+			assertThat(model).hasSize(AbstractMemoryOverflowModel.BATCH_SIZE);
+		}
+	}
+
+	private void probeBudget(boolean limitedHeadroom) {
+		long mib = 1024L * 1024;
+		// Load the migration code before measuring allocation on the non-collecting heap.
+		try (RecordingOverflowModel warmup = new RecordingOverflowModel()) {
+			fillBatch(warmup);
+			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = minimumAboveMaxHeapMiB();
+			warmup.spillToDiskIfNeeded();
+			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = 32;
+		}
+		try (RecordingOverflowModel first = new RecordingOverflowModel();
+				RecordingOverflowModel second = new RecordingOverflowModel()) {
+			fillBatch(first);
+			fillBatch(second);
+			if (limitedHeadroom) {
+				while (availableHeapBytes() > 30 * mib) {
+					garbage = new byte[64 * 1024];
+				}
+				garbage = null;
+			}
+			long free = availableHeapBytes();
+			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = Math.toIntExact(free / mib + 2);
+			long before = AbstractMemoryOverflowModel.heapSamples;
+			first.spillToDiskIfNeeded();
+			long firstSamples = AbstractMemoryOverflowModel.heapSamples - before;
+			long afterFirst = availableHeapBytes();
+			before = AbstractMemoryOverflowModel.heapSamples;
+			second.spillToDiskIfNeeded();
+			long secondSamples = AbstractMemoryOverflowModel.heapSamples - before;
+			long afterSecond = availableHeapBytes();
+			// Epsilon emits no GC signal. Only the pressure, claim, fallback and final heap checks can run
+			// in addition to the allocation checkpoints, even though both models are below the reserve.
+			assertThat(firstSamples).as("no recovery polling without recent GC activity")
+					.isEqualTo(4 + (limitedHeadroom ? 1 : 12));
+			// Epsilon never reclaims the arrays. Subtract each model's own migration to isolate what its spill
+			// decision allocated. One migration cannot stand in for the other: once C2 compiles the copy, it
+			// no longer allocates 168 bytes of temporary literal labels per statement.
+			long allocated = (free - afterFirst) - first.migrationBytes;
+			long allocatedBySecond = (afterFirst - afterSecond) - second.migrationBytes;
+			if (limitedHeadroom) {
+				assertThat(free - allocated).as("headroom before migration").isBetween(24 * mib, 25 * mib);
+				assertThat(firstSamples - secondSamples).isOne();
+			} else {
+				assertThat(allocated).as("96 MiB of arrays plus their headers").isBetween(96 * mib, 97 * mib);
+				assertThat(firstSamples - secondSamples).as("one heap check every 8 MiB").isEqualTo(12);
+			}
+			// Apart from its migration the second model only writes two log lines, a few KiB at most. Not even
+			// one 64 KiB probe array fits below this limit.
+			assertThat(allocatedBySecond).as("second model must not probe again").isLessThan(64 * 1024L);
+			assertThat(first.spillCount).isOne();
+			assertThat(second.spillCount).isOne();
+		}
+	}
+
+	private void earlyProbeAfterCompletedGc() throws Exception {
+		try (RecordingOverflowModel model = new RecordingOverflowModel();
+				GcNotifications notifications = new GcNotifications()) {
+			fillBatch(model);
+			ValueFactory values = SimpleValueFactory.getInstance();
+			Statement next = values.createStatement(values.createIRI("urn:subject"), values.createIRI("urn:predicate"),
+					values.createLiteral(AbstractMemoryOverflowModel.BATCH_SIZE));
+			// Keep free space inside the early probe band even after a completed, stop-the-world collection.
+			int mib = 1024 * 1024;
+			setPressureThresholds(Integer.MAX_VALUE, Integer.MAX_VALUE, -1, 32);
+			garbage = new byte[64 * mib];
+			notifications.requestGcAndAwait();
+			long free = availableHeapBytes();
+			long before = AbstractMemoryOverflowModel.heapSamples;
+			boolean added = model.add(next);
+			long samples = AbstractMemoryOverflowModel.heapSamples - before;
+
+			assertThat(free).isBetween(34L * mib, 64L * mib - 1);
+			assertThat(added).isTrue();
+			assertThat(model.spillCount).isZero();
+			// At most twelve allocation checkpoints plus the pressure, claim, fallback and final checks.
+			assertThat(samples).as("heap samples above the spill reserve").isLessThanOrEqualTo(16);
+		} finally {
+			garbage = null;
+		}
+	}
+
+	private void idleRecoveryProbe() throws Exception {
+		try (RecordingOverflowModel first = new RecordingOverflowModel();
+				RecordingOverflowModel second = new RecordingOverflowModel()) {
+			fillBatch(first);
+			fillBatch(second);
+			GarbageCollectorMXBean old = ManagementFactory.getGarbageCollectorMXBeans()
+					.stream()
+					.filter(bean -> List.of(bean.getMemoryPoolNames()).contains("Tenured Gen"))
+					.findFirst()
+					.orElseThrow();
+			int mib = 1024 * 1024;
+			// Larger than Eden and Serial GC's allowed old-generation dead space on both heaps.
+			int payloadBytes = 32 * mib;
+			garbage = new byte[payloadBytes];
+			System.gc();
+			int reserve = Math.toIntExact(availableHeapBytes() / mib + 8);
+			setPressureThresholds(Integer.MAX_VALUE, Integer.MAX_VALUE, -1, reserve);
+			long before = old.getCollectionCount();
+			first.spillToDiskIfNeeded();
+			assertThat(first.spillCount).isOne();
+			assertThat(old.getCollectionCount()).isEqualTo(before + 1);
+
+			// Only the GC listener observes the restored headroom. Ignore delayed events from the first episode.
+			CountDownLatch recovered = new CountDownLatch(1);
+			long previous = old.getCollectionCount();
+			NotificationListener listener = (notification, handback) -> {
+				if (GarbageCollectionNotificationInfo.from((CompositeData) notification.getUserData())
+						.getGcInfo()
+						.getId() > previous) {
+					recovered.countDown();
+				}
+			};
+			NotificationEmitter emitter = (NotificationEmitter) old;
+			emitter.addNotificationListener(listener, null, null);
+			try {
+				garbage = null;
+				System.gc();
+				assertThat(recovered.await(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(availableHeapBytes()).isGreaterThan(reserve * (long) mib);
+			} finally {
+				emitter.removeNotificationListener(listener);
+			}
+
+			garbage = new byte[payloadBytes];
+			garbage = null;
+			assertThat(availableHeapBytes()).isLessThan(reserve * (long) mib);
+			before = old.getCollectionCount();
+			second.spillToDiskIfNeeded();
+			assertThat(second.spillCount).as("reclaimable second episode").isZero();
+			assertThat(old.getCollectionCount()).isEqualTo(before + 1);
+			assertThat(second).containsExactlyInAnyOrderElementsOf(first);
+		} finally {
+			garbage = null;
+		}
+	}
+
+	private void fullGcFallbackProbe(String scenario) throws Exception {
+		try (RecordingOverflowModel first = new RecordingOverflowModel();
+				RecordingOverflowModel second = new RecordingOverflowModel()) {
+			fillBatch(first);
+			fillBatch(second);
+			GarbageCollectorMXBean oldCollector = ManagementFactory.getGarbageCollectorMXBeans()
+					.stream()
+					.filter(bean -> List.of(bean.getMemoryPoolNames()).contains("Tenured Gen"))
+					.findFirst()
+					.orElseThrow();
+			// Promote the array before releasing it. When explicit GC is disabled, keep it live so
+			// an incidental young collection cannot restore the reserve.
+			int mib = 1024 * 1024;
+			garbage = new byte[16 * mib];
+			if (!scenario.equals("disabled")) {
+				// Enter the wait with a fresh notification even if delivery lags behind System.gc().
+				try (GcNotifications notifications = new GcNotifications()) {
+					notifications.requestGcAndAwait();
+				}
+			}
+			long free = availableHeapBytes();
+			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = Math.toIntExact(free / mib + 8);
+			if (scenario.equals("reclaimable")) {
+				garbage = null;
+			}
+			long before = oldCollector.getCollectionCount();
+			first.spillToDiskIfNeeded();
+			second.spillToDiskIfNeeded();
+			assertThat(oldCollector.getCollectionCount() - before).as("at most one fallback across both models")
+					.isEqualTo(scenario.equals("disabled") ? 0 : 1);
+			int expectedSpills = scenario.equals("reclaimable") ? 0 : 1;
+			assertThat(first.spillCount).isEqualTo(expectedSpills);
+			assertThat(second.spillCount).isEqualTo(expectedSpills);
+			assertThat(first).hasSize(AbstractMemoryOverflowModel.BATCH_SIZE);
+			assertThat(second).containsExactlyInAnyOrderElementsOf(first);
+		} finally {
+			garbage = null;
+		}
+	}
+
+	private void spillOwnerProbe() {
+		try (RetryableOverflowModel first = new RetryableOverflowModel();
+				RecordingOverflowModel other = new RecordingOverflowModel()) {
+			ValueFactory values = SimpleValueFactory.getInstance();
+			IRI subject = values.createIRI("urn:subject");
+			IRI predicate = values.createIRI("urn:predicate");
+			for (int i = 0; i < AbstractMemoryOverflowModel.BATCH_SIZE; i++) {
+				Statement statement = values.createStatement(subject, predicate, values.createLiteral(i));
+				first.add(statement);
+				other.add(statement);
+			}
+			int reserve = AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING;
+			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = minimumAboveMaxHeapMiB();
+			assertThatThrownBy(first::spillToDiskIfNeeded).hasMessage("simulated spill import failure");
+			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = reserve;
+			other.spillToDiskIfNeeded();
+			assertThat(other.spillCount).isZero();
+			first.spillToDiskIfNeeded();
+			assertThat(first.spillAttempts).isEqualTo(2);
+			assertThat(first).containsExactlyInAnyOrderElementsOf(other);
+		}
+	}
+
+	private void spillWithoutFullGcProbe() {
+		try (RecordingOverflowModel model = new RecordingOverflowModel()) {
+			fillBatch(model);
+			assertThat(model.spillCount).isZero();
+			List<GarbageCollectorMXBean> collectors = ManagementFactory.getGarbageCollectorMXBeans();
+			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = minimumAboveMaxHeapMiB();
+			long before = collectors.stream().mapToLong(GarbageCollectorMXBean::getCollectionCount).sum();
+			model.spillToDiskIfNeeded();
+			long after = collectors.stream().mapToLong(GarbageCollectorMXBean::getCollectionCount).sum();
+			assertThat(model.spillCount).isOne();
+			assertThat(model).hasSize(AbstractMemoryOverflowModel.BATCH_SIZE);
+			assertThat(after).as("a spill with ample heap should not force a collection").isEqualTo(before);
+		}
 	}
 
 	private void minimumMemoryReserveProbe() throws Exception {
@@ -558,6 +1056,58 @@ public class AbstractMemoryOverflowModelTest {
 		}
 	}
 
+	private void nextBatchProbe(String path) {
+		try (RecordingOverflowModel model = new RecordingOverflowModel()) {
+			var vf = SimpleValueFactory.getInstance();
+			var subject = vf.createIRI("urn:subject");
+			var predicate = vf.createIRI("urn:predicate");
+			String prefix = "x".repeat(64 * 1024);
+			int batch = AbstractMemoryOverflowModel.BATCH_SIZE;
+			for (int i = 0; i < batch; i++) {
+				model.add(vf.createStatement(subject, predicate, vf.createLiteral(prefix + i)));
+			}
+
+			// The full batch just fits. Collecting an old-generation array restores the reserve, but
+			// there is room for only another 16 MiB of live results before we cross it a second time.
+			int mib = 1024 * 1024;
+			System.gc();
+			int reserve = Math.toIntExact(availableHeapBytes() / mib - 16);
+			setPressureThresholds(Integer.MAX_VALUE, Integer.MAX_VALUE, -1, reserve);
+			garbage = new byte[28 * mib];
+			assertThat(availableHeapBytes()).isLessThan(reserve * (long) mib);
+			garbage = null;
+			model.add(vf.createStatement(subject, predicate, vf.createLiteral("boundary")));
+			assertThat(model.spillCount).as("the first pressure episode was reclaimable").isZero();
+			assertThat(availableHeapBytes()).isGreaterThan(reserve * (long) mib);
+
+			// Generate on demand. A complete second batch would exhaust this heap before the next
+			// batch-size check. Stop growing the payload after 24 MiB so the failure is an assertion.
+			int rows = path.equals("multiple-batches") ? batch + 1 : 384;
+			Collection<Statement> additions = new AbstractCollection<>() {
+				@Override
+				public Iterator<Statement> iterator() {
+					return IntStream.range(0, rows)
+							.mapToObj(i -> vf.createStatement(subject, predicate,
+									vf.createLiteral(i < 384 ? prefix + (batch + i) : "tail" + i)))
+							.iterator();
+				}
+
+				@Override
+				public int size() {
+					return rows;
+				}
+			};
+			if (path.equals("statement")) {
+				additions.forEach(model::add);
+			} else {
+				model.addAll(additions);
+			}
+			assertThat(model.spillCount).as("new live data consumed the recovered headroom").isOne();
+			assertThat(model.sizeAtSpill).as("spill before the next full batch").isLessThan(2 * batch);
+			assertThat(model).hasSize(batch + 1 + rows);
+		}
+	}
+
 	private static long availableHeapBytes() {
 		Runtime runtime = Runtime.getRuntime();
 		return runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory());
@@ -702,7 +1252,7 @@ public class AbstractMemoryOverflowModelTest {
 		try (RecordingOverflowModel model = new RecordingOverflowModel()) {
 			AbstractMemoryOverflowModel.BATCH_SIZE = 1024;
 			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = minimumAboveMaxHeapMiB();
-			if (!List.of("canonical", "indexed", "nested").contains(source)) {
+			if (!List.of("unindexed", "indexed", "nested").contains(source)) {
 				throw new IllegalArgumentException("Unknown source statement probe: " + source);
 			}
 			ValueFactory values = SimpleValueFactory.getInstance();
@@ -721,7 +1271,7 @@ public class AbstractMemoryOverflowModelTest {
 				sourceModel = new LinkedHashModel();
 				sourceModel.addAll(statements);
 			}
-			if (!source.equals("canonical")) {
+			if (!source.equals("unindexed")) {
 				// A wildcard filter upgrades the delegate before its first statement is added.
 				assertThat(model.filter(null, null, null).size()).isZero();
 			}
@@ -734,13 +1284,9 @@ public class AbstractMemoryOverflowModelTest {
 			model.spillToDiskIfNeeded();
 
 			assertThat(model.spillCount)
-					.as("indexed statements retain distinct original literal labels; the canonical map does not")
-					.isEqualTo(source.equals("canonical") ? 0 : 1);
-			if (!source.equals("canonical")) {
-				assertThat(model.spilledStatements).containsExactlyElementsOf(statements);
-			} else {
-				assertThat(model).containsExactlyElementsOf(statements);
-			}
+					.as("the two distinct 70 KiB labels exceed the partial batch budget")
+					.isOne();
+			assertThat(model.spilledStatements).containsExactlyElementsOf(statements);
 		} finally {
 			AbstractMemoryOverflowModel.BATCH_SIZE = oldBatchSize;
 			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = oldMinimum;
@@ -1572,14 +2118,20 @@ public class AbstractMemoryOverflowModelTest {
 		private static final long serialVersionUID = 4119844228099208171L;
 
 		private int spillCount;
+		private int sizeAtSpill;
+		// Heap the last migration consumed. Exact only on a heap that never collects and has no TLABs.
+		private long migrationBytes;
 		private LinkedHashModel spilledStatements;
 
 		@Override
 		protected void overflowToDiskInner(Model memory) {
 			spillCount++;
+			sizeAtSpill = memory.size();
+			long available = availableHeapBytes();
 			spilledStatements = new LinkedHashModel(memory);
 			memory.getNamespaces().forEach(spilledStatements::setNamespace);
 			disk = spilledStatements;
+			migrationBytes = available - availableHeapBytes();
 		}
 
 		@Override

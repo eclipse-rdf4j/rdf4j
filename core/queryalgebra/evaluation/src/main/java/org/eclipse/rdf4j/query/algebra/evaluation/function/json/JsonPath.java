@@ -88,26 +88,17 @@ final class JsonPath {
 		}
 		List<Step> steps = new ArrayList<>();
 		while (pos < p.length()) {
-			char c = p.charAt(pos);
-			if (c == '.') {
-				pos++;
-				boolean recursive = false;
-				if (pos < p.length() && p.charAt(pos) == '.') {
-					recursive = true;
+			boolean recursive = p.startsWith("..", pos);
+			if (recursive) {
+				pos += 2;
+			}
+			if (p.startsWith("[", pos)) {
+				int end = bracketEnd(p, pos + 1, path);
+				steps.add(bracket(p.substring(pos + 1, end).trim(), recursive, path));
+				pos = end + 1;
+			} else if (recursive || p.startsWith(".", pos)) {
+				if (!recursive) {
 					pos++;
-				}
-				if (pos < p.length() && p.charAt(pos) == '[') {
-					if (!recursive) {
-						throw invalid(path);
-					}
-					// "..[*]" / "..['x']" handled by the bracket branch with recursive flag
-					int end = p.indexOf(']', pos);
-					if (end < 0) {
-						throw invalid(path);
-					}
-					steps.add(bracket(p.substring(pos + 1, end).trim(), recursive, path));
-					pos = end + 1;
-					continue;
 				}
 				int start = pos;
 				while (pos < p.length() && p.charAt(pos) != '.' && p.charAt(pos) != '[') {
@@ -122,18 +113,43 @@ final class JsonPath {
 				} else {
 					steps.add(new Step(recursive ? Kind.RECURSIVE_KEY : Kind.KEY, name, 0));
 				}
-			} else if (c == '[') {
-				int end = p.indexOf(']', pos);
-				if (end < 0) {
-					throw invalid(path);
-				}
-				steps.add(bracket(p.substring(pos + 1, end).trim(), false, path));
-				pos = end + 1;
 			} else {
 				throw invalid(path);
 			}
 		}
 		return new JsonPath(steps.toArray(new Step[0]));
+	}
+
+	private static int bracketEnd(String p, int pos, String path) {
+		while (pos < p.length() && p.charAt(pos) <= ' ') {
+			pos++;
+		}
+		if (pos < p.length() && (p.charAt(pos) == '\'' || p.charAt(pos) == '"')) {
+			char quote = p.charAt(pos++);
+			while (pos < p.length()) {
+				if (p.charAt(pos++) != quote) {
+					continue;
+				}
+				// Doubled quotes are part of the member name and remain literal.
+				if (pos < p.length() && p.charAt(pos) == quote) {
+					pos++;
+					continue;
+				}
+				while (pos < p.length() && p.charAt(pos) <= ' ') {
+					pos++;
+				}
+				if (pos < p.length() && p.charAt(pos) == ']') {
+					return pos;
+				}
+				throw invalid(path);
+			}
+			throw invalid(path);
+		}
+		int end = p.indexOf(']', pos);
+		if (end < 0) {
+			throw invalid(path);
+		}
+		return end;
 	}
 
 	private static Step bracket(String content, boolean recursive, String path) {

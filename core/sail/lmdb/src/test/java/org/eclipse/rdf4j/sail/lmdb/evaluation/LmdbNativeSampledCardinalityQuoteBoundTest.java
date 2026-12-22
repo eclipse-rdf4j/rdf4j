@@ -154,7 +154,12 @@ class LmdbNativeSampledCardinalityQuoteBoundTest {
 			LmdbNativeCostVector output = LmdbNativeCostVectors.boundedRows(Feature.OUTPUT_MATERIALIZATION, sample,
 					new LmdbNativeWork.RowBounds(0D, SOURCE_ENTRIES));
 			assertThat(output.low(Feature.OUTPUT_MATERIALIZATION)).isZero();
-			assertThat(output.expected(Feature.OUTPUT_MATERIALIZATION)).isZero();
+			if (Double.isNaN(sample)) {
+				assertThat(output.expected(Feature.OUTPUT_MATERIALIZATION)).isNaN();
+			} else {
+				assertThat(output.expected(Feature.OUTPUT_MATERIALIZATION)).isZero();
+			}
+			assertThat(output.hasExpectedWork()).isEqualTo(Double.isFinite(sample));
 			assertThat(output.high(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(SOURCE_ENTRIES);
 		}
 	}

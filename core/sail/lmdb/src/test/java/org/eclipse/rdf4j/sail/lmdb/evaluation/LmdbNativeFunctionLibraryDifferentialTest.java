@@ -262,6 +262,23 @@ public class LmdbNativeFunctionLibraryDifferentialTest {
 	}
 
 	@Test
+	public void calendarCastsComposeWithDatePartsAndBind() {
+		assertSameRowsNonEmpty(PREFIX + "SELECT ?s ?date ?midnight ?timezone ?seconds ?year WHERE { "
+				+ "?s ex:date ?d . BIND(xsd:date(?d) AS ?date) BIND(xsd:dateTime(?date) AS ?midnight) "
+				+ "BIND(TZ(xsd:dateTime(xsd:date(?d))) AS ?timezone) BIND(SECONDS(?midnight) AS ?seconds) "
+				+ "BIND(YEAR(xsd:dateTime(?d)) AS ?year) }");
+	}
+
+	@Test
+	public void packedCalendarConstantsCompareInFiltersAndBindings() {
+		String date = "\"2024-03-05T10:20:30+02:00\"^^xsd:dateTime";
+		assertSameRowsNonEmpty(PREFIX + "SELECT ?s ?right ?left WHERE { ?s ex:date ?d . BIND(?d >= " + date
+				+ " AS ?right) BIND(" + date + " <= ?d AS ?left) }");
+		assertSameRowsNonEmpty(PREFIX + "SELECT ?s WHERE { ?s ex:date ?d . FILTER(?d >= " + date + ") }");
+		assertSameRowsNonEmpty(PREFIX + "SELECT ?s WHERE { ?s ex:date ?d . FILTER(" + date + " <= ?d) }");
+	}
+
+	@Test
 	public void datePartFastPathAgreesWithEvaluatorPath() {
 		// same queries with the inline bit-math fast path forced off must produce identical rows
 		String query = PREFIX + "SELECT ?s ?y ?mo ?d ?h ?mi ?sec ?tz WHERE { ?s ex:date ?dt . "
@@ -407,13 +424,40 @@ public class LmdbNativeFunctionLibraryDifferentialTest {
 	// ---------------------------------------------------------------- M4: casts
 
 	@Test
+	void negativeIntegerCastRejectsBothBooleanResults() {
+		String query = PREFIX + """
+				SELECT ?s (xsd:negativeInteger(?n = ?n) AS ?yes) (xsd:negativeInteger(?n != ?n) AS ?no)
+				WHERE { ?s ex:num ?n }
+				""";
+		List<String> subjects = rows(PREFIX + "SELECT ?s WHERE { ?s ex:num ?n }", false);
+		assertThat(subjects).hasSize(6);
+		assertThat(rows(query, false)).containsExactlyInAnyOrderElementsOf(subjects);
+		assertThat(rows(query, true)).containsExactlyInAnyOrderElementsOf(subjects);
+	}
+
+	@Test
 	public void castMatrixOverMixedValues() {
-		for (String cast : new String[] { "xsd:boolean", "xsd:byte", "xsd:short", "xsd:int", "xsd:integer",
+		for (String cast : new String[] { "xsd:byte", "xsd:short", "xsd:int", "xsd:integer",
 				"xsd:long", "xsd:decimal", "xsd:double", "xsd:float", "xsd:string", "xsd:unsignedByte",
 				"xsd:unsignedShort", "xsd:unsignedInt", "xsd:unsignedLong", "xsd:positiveInteger",
 				"xsd:negativeInteger", "xsd:nonNegativeInteger", "xsd:nonPositiveInteger" }) {
 			assertSameRowsNonEmpty(PREFIX + "SELECT ?s ?x WHERE { ?s ex:num ?n . BIND(" + cast + "(?n) AS ?x) }");
 		}
+		// Check both cast results against explicit RDF terms.
+		// Nonzero doubles cast to true, and neither Boolean maps to a strictly negative integer.
+		assertThat(rows(PREFIX + "SELECT ?s ?x WHERE { ?s ex:num ?n . BIND(xsd:boolean(?n) AS ?x) }", true))
+				.containsExactlyInAnyOrderElementsOf(rows(PREFIX + """
+						SELECT ?s ?x WHERE { VALUES (?s ?x) {
+						  (ex:n1 true) (ex:n2 true) (ex:n3 true) (ex:n4 true) (ex:n5 UNDEF) (ex:n6 true)
+						} }
+						""", false));
+		assertThat(rows(PREFIX + "SELECT ?s ?x WHERE { ?s ex:num ?n . BIND(xsd:negativeInteger(?n) AS ?x) }", true))
+				.containsExactlyInAnyOrderElementsOf(rows(PREFIX + """
+						SELECT ?s ?x WHERE { VALUES (?s ?x) {
+						  (ex:n1 UNDEF) (ex:n2 UNDEF) (ex:n3 "-3"^^xsd:negativeInteger)
+						  (ex:n4 UNDEF) (ex:n5 UNDEF) (ex:n6 UNDEF)
+						} }
+						""", false));
 		assertSameRowsNonEmpty(PREFIX + "SELECT ?s ?x WHERE { ?s ex:date ?d . BIND(xsd:dateTime(?d) AS ?x) }");
 		assertSameRowsNonEmpty(PREFIX + "SELECT ?s ?x WHERE { ?s ex:date ?d . BIND(xsd:string(?d) AS ?x) }");
 		// casting an IRI: only xsd:string succeeds

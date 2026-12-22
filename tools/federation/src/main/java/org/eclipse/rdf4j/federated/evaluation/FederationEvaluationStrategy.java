@@ -143,6 +143,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceJoinIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.ActiveGraphQueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
@@ -1099,6 +1100,24 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 		return pe;
 	}
 
+	/**
+	 * Supplies the dataset of the federated query to a SERVICE that FedX evaluates with the common RDF4J code, so that
+	 * the {@link FederatedService} receives it in its {@link ServiceEvaluationContext}. The strategy itself has no
+	 * dataset, and the scalar and variable-endpoint paths compile the SERVICE with a context created by the strategy.
+	 */
+	@Override
+	protected QueryEvaluationStep prepare(Service service, QueryEvaluationContext context)
+			throws QueryEvaluationException {
+		if (context.getDataset() == null && service.getParentNode() instanceof FedXService) {
+			QueryInfo queryInfo = ((FedXService) service.getParentNode()).getQueryInfo();
+			Dataset queryDataset = queryInfo == null ? null : FedXUtil.toRdfDataset(queryInfo.getDataset());
+			if (queryDataset != null) {
+				return super.prepare(service, new DatasetQueryEvaluationContext(context, queryDataset));
+			}
+		}
+		return super.prepare(service, context);
+	}
+
 	public CloseableIteration<BindingSet> evaluateSingleSourceQuery(SingleSourceQuery query,
 			BindingSet bindings) throws QueryEvaluationException {
 
@@ -2000,7 +2019,8 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 			((RepositoryFederatedService) fs).setBoundJoinBlockSize(0);
 		}
 		return fs.evaluate(service.getService(), new CollectionIteration<>(bindings),
-				service.getService().getBaseURI());
+				service.getService().getBaseURI(),
+				ServiceEvaluationContext.of(FedXUtil.toRdfDataset(service.getQueryInfo().getDataset())));
 	}
 
 	@Deprecated(forRemoval = true)

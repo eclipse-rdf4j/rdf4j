@@ -3847,6 +3847,9 @@ namespace workbench {
             try {
                 worker = createRowStoreWorker(config);
             } catch (error) {
+                if (reopened) {
+                    reopened.releaseLock();
+                }
                 return Promise.reject(error);
             }
 
@@ -6645,7 +6648,7 @@ namespace workbench {
                 var message = this.errorMessageForDisplay();
                 var classified = this.appendFailure || !error || error.status === 403
                     || ['timeout', 'cancelled', 'circuit-breaker', 'incomplete', 'empty-query', 'saved-result-busy',
-                        'saved-result-gone'].indexOf(error.code) >= 0
+                        'saved-result-gone', 'saved-result-unavailable'].indexOf(error.code) >= 0
                     || message !== error.message;
                 var location = classified ? null : errorLocation(message);
                 this.errorResult.textContent = '';
@@ -7179,11 +7182,17 @@ namespace workbench {
                     }
                     if (!this.disposed) {
                         this.batchContexts = [];
-                        var busy = error && error.code === 'busy';
-                        this.fail(busy
-                            ? 'This saved result is open in another window. Close it there, or execute the query again.'
-                            : 'The saved result is no longer stored in this browser. Execute the query again to see it.',
-                            busy ? 'saved-result-busy' : 'saved-result-gone');
+                        if (error && error.code === 'busy') {
+                            this.fail('This saved result is open in another window. Close it there, or execute the query again.',
+                                'saved-result-busy');
+                        } else if (error && error.code === 'gone') {
+                            this.fail('The saved result is no longer stored in this browser. Execute the query again to see it.',
+                                'saved-result-gone');
+                        } else {
+                            // A cancelled worker load can leave the stored rows intact. Keep the tab's reference.
+                            this.fail('The saved result could not be opened. Reload the page to try again.',
+                                'saved-result-unavailable');
+                        }
                     }
                     return 0;
                 });
@@ -7301,7 +7310,7 @@ namespace workbench {
                     total: state.complete && Number.isSafeInteger(total) ? total : null,
                     complete: !!state.complete,
                     error: !!state.error,
-                    // Why it failed, when it says (saved-result-busy, saved-result-gone: a saved result did not open).
+                    // The tab only forgets a saved result when the store reports it gone.
                     errorCode: state.error && state.error.code || null
                 };
                 var key = JSON.stringify(detail);
@@ -7979,7 +7988,7 @@ namespace workbench {
              */
             private scrollMode = '';
             private floatingSignature = '';
-            private pageEndIntent = false;
+            private pageEndIntent: 'native' | 'follow' | null = null;
             private reflowAnchor: { row: number; within: number; end: boolean } = null;
             private viewportMeasurement: { width: number; height: number } = null;
             private tablePosition: ResultScrollPosition = { logical: 0, physical: 0, committed: 0 };
@@ -8211,6 +8220,7 @@ namespace workbench {
                     return;
                 }
                 this.suspended = true;
+                this.pageEndIntent = null;
                 this.windowListeners.forEach((entry) => entry[0].removeEventListener(entry[1], entry[2], entry[3]));
             }
 
@@ -9134,11 +9144,11 @@ namespace workbench {
             private followPageEnd(renderedEnd: number) {
                 var view = this.pageView();
                 var documentElement = this.document.documentElement;
-                if (!this.pageEndIntent || !view || !documentElement || this.scrollMode !== 'page') {
+                if (this.pageEndIntent !== 'follow' || !view || !documentElement || this.scrollMode !== 'page') {
                     return;
                 }
                 if (renderedEnd >= this.source.rowCount() && this.pageAtBottom()) {
-                    this.pageEndIntent = false;
+                    this.pageEndIntent = null;
                     return;
                 }
                 view.scrollTo(view.scrollX, documentElement.scrollHeight);
@@ -9150,14 +9160,26 @@ namespace workbench {
                     var editable = target && (target.isContentEditable
                         || /^(?:INPUT|TEXTAREA|SELECT)$/.test(target.tagName || ''));
                     var toEnd = event.key === 'End' || (event.key === 'ArrowDown' && (event.metaKey || event.ctrlKey));
-                    this.pageEndIntent = toEnd && !editable && !event.defaultPrevented;
+                    this.pageEndIntent = null;
+                    if (toEnd && !editable && !event.defaultPrevented && this.scrollMode === 'page'
+                            && this.active && !this.rendersAllRows() && !this.pageAtBottom()) {
+                        // A scrollTo during the browser's End animation can be undone by a later native frame.
+                        this.pageEndIntent = 'onscrollend' in this.document ? 'native' : 'follow';
+                    }
+                };
+                var onScrollEnd = () => {
+                    if (this.pageEndIntent === 'native') {
+                        this.pageEndIntent = 'follow';
+                        this.requestScheduledRender();
+                    }
                 };
                 var cancel = (event: any) => {
                     if (!event || event.type !== 'wheel' || event.deltaY < 0) {
-                        this.pageEndIntent = false;
+                        this.pageEndIntent = null;
                     }
                 };
                 this.listenWindow(view, 'keydown', onKey, false);
+                this.listenWindow(this.document, 'scrollend', onScrollEnd, false);
                 this.listenWindow(view, 'wheel', cancel, { passive: true });
                 this.listenWindow(view, 'touchstart', cancel, { passive: true });
                 this.listenWindow(view, 'mousedown', cancel, false);

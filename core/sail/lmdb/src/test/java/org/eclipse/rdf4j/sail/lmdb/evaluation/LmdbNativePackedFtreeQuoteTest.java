@@ -15,6 +15,9 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.edge;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.row;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess.mockScanSource;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doReturn;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
@@ -50,7 +53,8 @@ class LmdbNativePackedFtreeQuoteTest {
 		LmdbNativeCostVector quote = LmdbNativePackedFtreeQuote.quote(starPlan(row), row, Site.ROWS, 0L, 27_000D)
 				.total();
 		// the root walks its 3000 adjacency keys; each edge binds once per root lane and copies 3 neighbours
-		assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(6_000D);
+		assertThat(quote.expected(Feature.INDEX_SEEK)).isZero();
+		assertThat(quote.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(6_000D);
 		assertThat(quote.expected(Feature.SCANNED_ROW)).isEqualTo(3_000D + 18_000D);
 		assertThat(quote.expected(Feature.DECODED_ROW)).isZero();
 		// every lane is packed once: 3000 roots + 9000 + 9000 lanes, without an aggregate count pass
@@ -59,6 +63,77 @@ class LmdbNativePackedFtreeQuoteTest {
 		assertThat(quote.expected(Feature.GENERATED_ROW)).isEqualTo(27_000D);
 		// one chunk per 1024 roots
 		assertThat(quote.expected(Feature.OPEN)).isEqualTo(3D);
+	}
+
+	private static RowState borrowableStar() {
+		NativeLmdbQuerySource source = mockScanSource(NativeLmdbQuerySource.class, delegatesTo(star(true)));
+		doReturn(true).when(source).supportsBorrowedFactorCounts();
+		return row(source);
+	}
+
+	@Test
+	void aStarCountBorrowsUndemandedTerminalGroupsWithoutPackingTheirMembers() {
+		RowState row = borrowableStar();
+		LmdbNativePackedFtree.Plan plan = starPlan(row);
+		LmdbNativeCostVector count = LmdbNativePackedFtreeQuote.quote(plan, row, Site.AGGREGATE, 0L, 27_000D)
+				.total();
+		// Three thousand key lanes are packed once and counted once. Each edge supplies one summary per key.
+		assertThat(count.expected(Feature.BATCH_ROW)).isEqualTo(6_000D);
+		assertThat(count.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(6_000D);
+		assertThat(count.expected(Feature.SCANNED_ROW)).isEqualTo(3_000D);
+		// A declined borrow must still be allowed to materialize every neighbor.
+		assertThat(count.high(Feature.BATCH_ROW)).isGreaterThanOrEqualTo(42_000D);
+		assertThat(count.high(Feature.SCANNED_ROW)).isGreaterThanOrEqualTo(21_000D);
+		assertThat(count.high(Feature.BRANCH_OPEN)).isGreaterThanOrEqualTo(6_000D);
+		LmdbNativeCostVector oneValue = LmdbNativePackedFtreeQuote
+				.quote(plan, row, Site.AGGREGATE, 1L << A, 27_000D)
+				.total();
+		assertThat(oneValue.expected(Feature.BATCH_ROW)).isEqualTo(24_000D);
+		assertThat(oneValue.expected(Feature.SCANNED_ROW)).isEqualTo(12_000D);
+	}
+
+	@Test
+	void aCorrelatedFilterPaysForAccessAlongThePackedPath() {
+		RowState row = borrowableStar();
+		try {
+			// Both endpoints come from the outer path. The predicate must still inspect the actual pair.
+			NativeBooleanFilter condition = new ExistsFilter(edge(S, P, A, 9_000D));
+			long mask = (1L << S) | (1L << A);
+			MultiJoinPlan join = new MultiJoinPlan(new PatternPlan[] { edge(S, P1, A, 9_000D), edge(S, P2, B, 9_000D) },
+					new MaskedFilter[] { new MaskedFilter(condition, mask) });
+			var plan = LmdbNativePackedFtree.Planner.plan(join, row, new int[0]);
+			assertThat(plan).isNotNull();
+			assertThat(plan.bySlot.get(A).filters).hasSize(1);
+			LmdbNativeCostVector probe = LmdbNativePlanExecutionProfile.nativeFilter(condition, row, mask, 9_000D,
+					LmdbNativeWork.RowBounds.UNKNOWN);
+			assertThat(probe.expected(Feature.INDEX_SEEK)).isPositive();
+			for (Site site : new Site[] { Site.AGGREGATE, Site.ROWS }) {
+				var quote = LmdbNativePackedFtreeQuote.quote(plan, row, site, 0L, 27_000D).total();
+				assertThat(quote.expected(Feature.INTERPRETED_ROW)).isEqualTo(9_000D);
+				assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(probe.expected(Feature.INDEX_SEEK));
+				assertThat(quote.high(Feature.INDEX_SEEK)).isEqualTo(LmdbNativeCostQuote.UNBOUNDED_COUNT);
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void countOnlyStillPacksFilteredAndNonresidentLeaves() {
+		RowState row = borrowableStar();
+		LmdbNativePackedFtree.Plan plan = starPlan(row);
+		plan.bySlot.get(A).filters = new MaskedFilter[] { new MaskedFilter(candidate -> true, 1L << A) };
+		LmdbNativeCostVector filtered = LmdbNativePackedFtreeQuote.quote(plan, row, Site.AGGREGATE, 0L, 27_000D)
+				.total();
+		assertThat(filtered.expected(Feature.INTERPRETED_ROW)).isEqualTo(9_000D);
+		assertThat(filtered.expected(Feature.BATCH_ROW)).isEqualTo(24_000D);
+
+		RowState raw = row(star(false));
+		LmdbNativeCostVector unserved = LmdbNativePackedFtreeQuote
+				.quote(starPlan(raw), raw, Site.AGGREGATE, 0L, 27_000D)
+				.total();
+		assertThat(unserved.expected(Feature.BRANCH_OPEN)).isEqualTo(6_000D);
+		assertThat(unserved.expected(Feature.BATCH_ROW)).isEqualTo(42_000D);
 	}
 
 	@Test
@@ -103,8 +178,8 @@ class LmdbNativePackedFtreeQuoteTest {
 		LmdbNativeCostVector quote = LmdbNativePackedFtreeQuote.quote(plan, row, Site.ROWS, 0L, 27D).total();
 		// 3000 roots and 9000 second-level lanes; the closing edge binds once per second-level lane and the
 		// intersection tests each of the 27000 third-level candidates, of which one in a thousand (3 / 3000) survives
-		assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(3_000D + 9_000D + 9_000D);
-		assertThat(quote.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(27_000D);
+		assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(9_000D);
+		assertThat(quote.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(3_000D + 9_000D + 27_000D);
 		assertThat(quote.expected(Feature.BATCH_ROW)).isEqualTo(3_000D + 9_000D + 27D);
 	}
 
@@ -120,7 +195,7 @@ class LmdbNativePackedFtreeQuoteTest {
 		assertThat(plan.root.slot).isEqualTo(S);
 		LmdbNativeCostVector quote = LmdbNativePackedFtreeQuote.quote(plan, row, Site.ROWS, 0L, 18D).total();
 		// the root's key walk is paid, but only two lanes survive the filter: each edge binds twice, not 3000 times
-		assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(4D);
+		assertThat(quote.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(4D);
 		assertThat(quote.expected(Feature.SCANNED_ROW)).isEqualTo(3_000D + 2D * 2D * 3D);
 	}
 }

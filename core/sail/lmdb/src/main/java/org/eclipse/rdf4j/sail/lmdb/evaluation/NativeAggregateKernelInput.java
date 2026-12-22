@@ -12,10 +12,14 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.DECODED_ROW;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.DISTINCT_UPDATE;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.GENERATED_ROW;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.GROUP_UPDATE;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.HASH_BUILD_ROW;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.HASH_PROBE;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.INDEX_SEEK;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.INTERPRETED_ROW;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.MEMBERSHIP_TEST;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.SCANNED_ROW;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.SORT_N_LOG2_N;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.WORKER_START;
@@ -23,19 +27,29 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeProducerSchedule.
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.BitSet;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindHook;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateWildcard;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Exists;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterCompareId;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterDateCompare;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterFragmentCompare;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterInConstants;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterRangeUnsigned;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterValue;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftGroup;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 
 /** Pricing facts from the same lowered producer and projection schedule that a candidate opens. */
 record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lowered lowered,
@@ -60,15 +74,184 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				+ ",storage=" + storage + ']';
 	}
 
-	static boolean hasRootFilters(LmdbNativeKernelLowering.Lowered lowered, Node producer) {
+	static boolean canQuoteRootProgram(LmdbNativeKernelLowering.Lowered lowered, Node producer, boolean parallel) {
 		if (!(producer instanceof EnumerateAdjKeys keys) || keys.wildcard || keys.ctxActive()) {
 			return false;
 		}
 		LmdbNativeProducerSchedule schedule = lowered.kernel.producerSchedules.forNode(producer);
-		return schedule != null && schedule.firstIndex == 0 && schedule.nextIndex == lowered.kernel.pipeline.size()
-				&& schedule.aggregate && !schedule.contextObserved && schedule.outputMask == (1 << ROOT)
-				&& schedule.programMask() == (1 << ROOT)
-				&& schedule.programs.get(ROOT).stream().allMatch(LmdbNativeKernelIr::isFilter);
+		if (schedule == null || schedule.firstIndex != 0 || schedule.nextIndex != lowered.kernel.pipeline.size()
+				|| !schedule.aggregate || schedule.contextObserved || schedule.outputMask != (1 << ROOT)
+				|| schedule.programMask() != (1 << ROOT)) {
+			return false;
+		}
+		boolean binding = false;
+		for (Node node : schedule.programs.get(ROOT)) {
+			if (node instanceof BindHook bind && !bind.effectful
+					&& lowered.bindings.bindHooks[bind.bindId].scalarPlan() != null || node instanceof BindAlias) {
+				binding = true;
+			} else if (!LmdbNativeKernelIr.isFilter(node)) {
+				return false;
+			}
+		}
+		// A reusable binding is charged at the grain where the admitted weighted reducer consumes it.
+		// Retained or order-sensitive terminals need their own proof of physical work.
+		if (binding && (!schedule.weightedNumeric || !plainGlobalAggregate(lowered, true))) {
+			return false;
+		}
+		return !parallel || plainGlobalAggregate(lowered, binding)
+				&& LmdbNativeKernelPartitions.partitionableRootAdjacency(lowered.kernel.pipeline) >= 0;
+	}
+
+	static boolean canQuoteAdjacencyCount(LmdbNativeKernelLowering.Lowered lowered, Node producer, boolean parallel) {
+		if (!(lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate)) {
+			return false;
+		}
+		// The producer owns the same directory lookups regardless of where COUNT state lives.
+		// Group tables, distinct membership, ordering and partial unions are costed by the sink.
+		for (var output : aggregate.outputs) {
+			if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR && output.kind != LmdbNativeKernelIr.AGG_COUNT
+					&& output.kind != LmdbNativeKernelIr.AGG_COUNT_DISTINCT) {
+				return false;
+			}
+		}
+		return aggregate.having == null && canQuoteAdjacencyInput(lowered, producer, parallel);
+	}
+
+	static boolean canQuoteAdjacencyEvents(LmdbNativeKernelLowering.Lowered lowered, Node producer, boolean parallel) {
+		if (!parallel || !unmodifiedGlobalAggregate(lowered)) {
+			return false;
+		}
+		var aggregate = (LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal;
+		boolean orderedEvents = false;
+		for (int index = 0; index < aggregate.outputs.length; index++) {
+			if (aggregate.outputs[index].kind == LmdbNativeKernelIr.AGG_ROW_STATE) {
+				var reducer = lowered.bindings.groupLayout.outs[index].spec.reducer;
+				if (reducer.spillEncoding == NativeReducerCapabilities.SpillEncoding.OPAQUE) {
+					return false;
+				}
+				orderedEvents |= reducer.mergeLaw != NativeReducerCapabilities.MergeLaw.ELIGIBLE_SAMPLE;
+			}
+		}
+		// The worker replaces the aggregate terminal with emitted reducer inputs. This continuation proof
+		// counts that unfused input grain, while the shared event-store quote owns membership and sorting.
+		return orderedEvents && canQuoteAdjacencyInput(lowered, producer, true);
+	}
+
+	private static boolean canQuoteAdjacencyInput(LmdbNativeKernelLowering.Lowered lowered, Node producer,
+			boolean parallel) {
+		if (!(producer instanceof EnumerateAdjKeys root) || root.wildcard || root.ctxActive()) {
+			return false;
+		}
+		List<Node> nodes = lowered.kernel.pipeline;
+		if (nodes.size() < 2 || parallel && LmdbNativeKernelPartitions.partitionableRootAdjacency(nodes) < 0) {
+			return false;
+		}
+		BitSet bound = new BitSet(lowered.kernel.columnCount);
+		bound.set(root.keyCol);
+		if (root.valueCol >= 0) {
+			bound.set(root.valueCol);
+		}
+		List<Node> continuation = nodes.subList(1, nodes.size());
+		// Inner probes use the same bound-key directory accesses as OPTIONAL and witness arms. The
+		// lowered count tail can fold its last run, and adjacencyWork prices that exact physical grain.
+		return hasBoundAdjacencyKeys(continuation, bound);
+	}
+
+	static boolean canQuoteWeightedPlanCount(LmdbNativeKernelLowering.Lowered lowered, Node producer,
+			boolean parallel) {
+		if (parallel || !(producer instanceof LmdbNativeKernelIr.PlanRows planRows)
+				|| !LmdbNativeKernelIr.weightedPlanCount(lowered.kernel) || !plainGlobalAggregate(lowered, false)) {
+			return false;
+		}
+		var request = lowered.bindings.planRequests[planRows.plan];
+		if (!request.batchSafe || request.inputSlots.length != 0 || request.outputSlots.length != 0
+				|| !(request.plan instanceof MultiJoinPlan join) || join.filters.length != 0) {
+			return false;
+		}
+		for (SlotPlan child : join.children) {
+			if (!(child instanceof PatternPlan pattern) || !pattern.p.isConstant()) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static boolean hasBoundAdjacencyKeys(List<Node> nodes, BitSet bound) {
+		for (Node node : nodes) {
+			if (node instanceof LeftGroup group) {
+				// A null-extended arm does not assure any new columns in the outer continuation.
+				if (!hasBoundAdjacencyKeys(group.arm, (BitSet) bound.clone())) {
+					return false;
+				}
+				continue;
+			}
+			AdjacencyAccess access = adjacencyAccess(node);
+			if (access == null || access.key.kind != Operand.COL || !bound.get(access.key.index)) {
+				return false;
+			}
+			if (node instanceof Probe probe) {
+				bound.set(probe.valueCol);
+			}
+		}
+		return true;
+	}
+
+	private record AdjacencyAccess(int adjacency, Operand key) {
+	}
+
+	private static AdjacencyAccess adjacencyAccess(Node node) {
+		if (node instanceof Probe probe && !probe.ctxActive()) {
+			return new AdjacencyAccess(probe.adjacency, probe.key);
+		}
+		if (node instanceof LeftProbe optional) {
+			return new AdjacencyAccess(optional.adjacency, optional.key);
+		}
+		if (node instanceof Exists witness && witness.pipeline.size() == 1
+				&& witness.pipeline.getFirst() instanceof Probe point && !point.ctxActive()) {
+			return new AdjacencyAccess(point.adjacency, point.key);
+		}
+		return null;
+	}
+
+	private static boolean plainGlobalAggregate(LmdbNativeKernelLowering.Lowered lowered, boolean weightedNumeric) {
+		// Each worker retains only fixed scalar channels and reads the same producer program. Other terminal
+		// rewrites and retained grouping need their own proof of physical work.
+		if (!unmodifiedGlobalAggregate(lowered)) {
+			return false;
+		}
+		var aggregate = (LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal;
+		for (LmdbNativeKernelIr.AggregateOutput output : aggregate.outputs) {
+			if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR && output.kind != LmdbNativeKernelIr.AGG_COUNT
+					&& !(weightedNumeric
+							&& (output.kind == LmdbNativeKernelIr.AGG_SUM
+									|| output.kind == LmdbNativeKernelIr.AGG_AVG))) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static boolean unmodifiedGlobalAggregate(LmdbNativeKernelLowering.Lowered lowered) {
+		return lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate
+				&& aggregate.groupCols.length == 0 && aggregate.having == null && aggregate.mods.orderKeys == null
+				&& aggregate.mods.limit < 0 && aggregate.mods.offset == 0;
+	}
+
+	boolean quotesPartitionedResidentWork() {
+		// Resident reducers scan and update each partition on its worker. Membership union and output
+		// sorting also have coordinator work, so the selector keeps those feature totals serial. Deferred
+		// event reducers replay their updates on the coordinator and need a separate phase description.
+		return parallel && storage == NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE
+				&& lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate;
+	}
+
+	boolean quotesPartitionedEventWork() {
+		return parallel && storage == NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS
+				&& lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate;
+	}
+
+	private boolean quotesPartitionedInputWork() {
+		return quotesPartitionedResidentWork() || quotesPartitionedEventWork();
 	}
 
 	@Override
@@ -78,28 +261,36 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			return certifiedWork;
 		}
 		Node producer = lowered.kernel.pipeline.getFirst();
+		if (canQuoteWeightedPlanCount(lowered, producer, parallel)) {
+			return weightedPlanCount(row, (LmdbNativeKernelIr.PlanRows) producer);
+		}
 		LmdbNativeProducerSchedule schedule = lowered.kernel.producerSchedules.forNode(producer);
-		boolean rootFilters = !parallel && hasRootFilters(lowered, producer);
+		boolean rootProgram = canQuoteRootProgram(lowered, producer, parallel);
+		boolean adjacencyCount = canQuoteAdjacencyCount(lowered, producer, parallel)
+				|| canQuoteAdjacencyEvents(lowered, producer, parallel);
 		// Other continuations lack a proof of physical grain.
-		if (!rootFilters && schedule != null
+		if (!rootProgram && !adjacencyCount && schedule != null
 				&& (schedule.programMask() != 0 || !schedule.aggregate || schedule.contextObserved)) {
 			return null;
 		}
 		if (producer instanceof EnumerateAdjKeys keys) {
 			// Context filtering and runtime plane binding change the compressed producer's physical grain.
 			// A logical statement estimate does not prove how many roots, fibers or contexts it will visit.
-			return keys.wildcard || keys.ctxActive() ? null : fixed(row, keys, schedule, rootFilters);
+			return keys.wildcard || keys.ctxActive() ? null : fixed(row, keys, schedule, rootProgram, adjacencyCount);
 		}
 		if (producer instanceof LmdbNativeKernelIr.ScanQuad) {
 			NativeAggregateCostQuotes.Input ordinary = NativeAggregateCostQuotes.describe(input, row, row.boundMask());
-			return ordinary == null ? null : work(ordinary, 1, ordinary.rows(), ordinary.highRows());
+			NativeAggregatePhysicalPlan.Work work = ordinary == null ? null
+					: work(row, ordinary, 1, ordinary.rows(), ordinary.highRows());
+			return work == null || !quotesPartitionedInputWork() ? work
+					: partitionedWork(row, work, scanWindows(row), 1D);
 		}
 		if (!(producer instanceof EnumerateWildcard wildcard) || wildcard.ctxActive()) {
 			return null;
 		}
 		try (NativeLmdbQuerySource.NativeProbe probe = row.source.newProbe(row.cursorCancellation());
 				NativeLmdbQuerySource.WildcardAdjacency view = probe.wildcardAdjacency(wildcard.bySubject)) {
-			if (view == null) {
+			if (view == null || view.predicateCount() < 0) {
 				return null;
 			}
 			boolean rootsOnly = schedule != null
@@ -107,11 +298,15 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 							| (1 << LmdbNativeProducerSchedule.PLANE) | (1 << LmdbNativeProducerSchedule.ROOT))) == 0;
 			double low = 0D, high = 0D;
 			int nonempty = 0;
+			long rootUnits = 0L, preferredUnits = 0L, maximumUnits = 0L;
+			boolean windowed = quotesPartitionedInputWork()
+					&& LmdbNativeKernelPartitions.partitionableRootWildcardWindow(lowered.kernel.pipeline) >= 0;
+			boolean pages = windowed && LmdbNativeParallelKernelAggregate.usesPagePartitions(lowered.kernel, producer);
 			for (int ordinal = 0; ordinal < view.predicateCount(); ordinal++) {
 				row.cancellation.check();
 				OptionalLong rootCount = row.source.adjacencyKeyDomainCardinality(view.predicateAt(ordinal),
 						wildcard.bySubject);
-				if (rootCount.isEmpty()) {
+				if (rootCount.isEmpty() || rootCount.getAsLong() < 0L) {
 					return null;
 				}
 				long roots = rootCount.getAsLong();
@@ -119,6 +314,14 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 					continue;
 				}
 				nonempty++;
+				if (windowed) {
+					view.bind(ordinal);
+					long pageCount = pages ? view.pageCount() : -1L;
+					long preferred = pageCount >= 2L ? pageCount : roots;
+					rootUnits = addUnits(rootUnits, roots);
+					preferredUnits = addUnits(preferredUnits, preferred);
+					maximumUnits = addUnits(maximumUnits, Math.max(roots, preferred));
+				}
 				if (wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY) {
 					low = add(low, 1D);
 					high = add(high, 1D);
@@ -139,7 +342,16 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			NativeAggregateCostQuotes.Input input = new NativeAggregateCostQuotes.Input(high, 0D,
 					view.predicateCount(), 0D, 0D, low, high,
 					LmdbNativeCostVector.bounds(SCANNED_ROW, low, high, high));
-			NativeAggregatePhysicalPlan.Work work = work(input, nonempty, low, high);
+			NativeAggregatePhysicalPlan.Work work = work(row, input, nonempty, low, high);
+			if (quotesPartitionedInputWork()) {
+				// A page plan too small to occupy the workers falls back to the larger root domain.
+				if (windowed && preferredUnits < workers) {
+					preferredUnits = Math.max(preferredUnits, rootUnits);
+				}
+				WindowWork windows = windowed ? windows(preferredUnits, maximumUnits, nonempty, 0L, false)
+						: windows(view.predicateCount(), view.predicateCount(), 1, 0L, false);
+				work = partitionedWork(row, work, windows, nonempty);
+			}
 			if (lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate
 					&& aggregate.groupCols.length == 0) {
 				boolean predicateSetsOnly = true;
@@ -158,7 +370,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 					// Parallel partials and the final union each retain at most that domain per distinct channel.
 					double copies = parallel ? 1D + workers : 1D;
 					return new NativeAggregatePhysicalPlan.Work(input, work.extra(),
-							1D + copies * sets * view.predicateCount());
+							1D + copies * sets * view.predicateCount(), work.outputProof(), work.coordinator());
 				}
 			}
 			return work;
@@ -167,8 +379,127 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		}
 	}
 
+	private NativeAggregatePhysicalPlan.Work weightedPlanCount(RowState row, LmdbNativeKernelIr.PlanRows producer) {
+		MultiJoinPlan join = (MultiJoinPlan) lowered.bindings.planRequests[producer.plan].plan;
+		if (row.encounterOrderRequired || (join.producedMask() & row.boundMask()) != 0L) {
+			return null;
+		}
+		if (!LmdbNativePackedFtree.enabled() || !LmdbNativePackedFtree.borrowedFactorsEnabled()) {
+			return alternativePlanCount(row, join);
+		}
+		var packedPlan = LmdbNativePackedFtree.Planner.plan(join, row, new int[0]);
+		if (packedPlan == null) {
+			return null;
+		}
+		double logicalRows = LmdbNativeWork.rowsOut(join, row, row.boundMask());
+		LmdbNativeCostQuote packed = LmdbNativePackedFtreeQuote.quote(packedPlan, row,
+				LmdbNativePackedFtreeQuote.Site.AGGREGATE, 0L, logicalRows);
+		if (packed == null) {
+			return null;
+		}
+		LmdbNativeCostVector preferred = packed.total();
+		// BoundPlan first tries the empty packed projection. A capability or memory refusal can then
+		// try a full factor cursor before selecting merge/hash transport or the ordinary row chain.
+		// Those attempts do not change the expected packed grain, but all belong to its upper envelope.
+		LmdbNativeCostVector fallback = LmdbNativePlanExecutionProfile.profile(join, row, row.boundMask(),
+				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
+		if (LmdbNativeFactorRows.enabled()) {
+			var factorPlan = LmdbNativePackedFtree.Planner.plan(join, row,
+					LmdbNativeAggregateCompiler.slotsOf(join.producedMask()));
+			if (factorPlan != null) {
+				LmdbNativeCostQuote factors = LmdbNativePackedFtreeQuote.quote(factorPlan, row,
+						LmdbNativePackedFtreeQuote.Site.ROWS, 0L, logicalRows);
+				if (factors == null) {
+					return null;
+				}
+				fallback = fallback.plus(factors.total());
+			}
+			try (LmdbNativeStrategyProposal<BatchCursor> batch = join.proposeBatch(row, NativeBatch.configuredRows())) {
+				if (batch != null) {
+					fallback = fallback.plus(batch.costQuote().total());
+					if (batch.costQuote().total().high(HASH_BUILD_ROW) > 0D) {
+						fallback = fallback.plus(groupedHashGrowthCeiling(join, row));
+					}
+				}
+			}
+		}
+		LmdbNativeCostVector.Builder inherited = LmdbNativeCostVector.builder();
+		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+			if (feature != GROUP_UPDATE) {
+				inherited.add(feature, 0D, preferred.expected(feature),
+						LmdbNativeCostVector.upperAdd(preferred.high(feature), fallback.high(feature)));
+			}
+		}
+		// The empty projection transfers one weighted count per root chunk, while fallback can transfer
+		// every logical row. The aggregate owner adds these updates exactly once, outside producer work.
+		double updates = preferred.expected(GROUP_UPDATE);
+		double maximum = Math.max(preferred.high(GROUP_UPDATE),
+				LmdbNativeCostVectors.rowBounds(join, row, row.boundMask()).high());
+		var description = new NativeAggregateCostQuotes.Input(updates, 0D, 0D, 0D, 0D, 0D, maximum,
+				inherited.build());
+		return work(row, description, 1, 0D, updates, maximum);
+	}
+
+	private NativeAggregatePhysicalPlan.Work alternativePlanCount(RowState row, MultiJoinPlan join) {
+		// The admitted count request has only fixed-predicate patterns and no filters, excluding wildcard
+		// transport. When packed projection is unavailable, MultiJoin.openFactors still offers merge first.
+		LmdbNativeCostQuote selected = null;
+		boolean groupedHash = false;
+		if (LmdbNativeFactorRows.enabled()) {
+			int capacity = NativeBatch.configuredRows();
+			selected = LmdbNativeMergeJoin.batchQuote(join, row, capacity);
+			if (selected == null) {
+				selected = LmdbNativeHashJoin.factorQuote(join, row, capacity, 0L);
+				groupedHash = selected != null;
+			}
+		}
+		double rows = selected == null ? LmdbNativeWork.rowsOut(join, row, row.boundMask()) : selected.outputRows();
+		if (!Double.isFinite(rows) || rows < 0D) {
+			return null;
+		}
+		// BoundPlan.openRows opens the native chain when every projection/factor transport declines. Merge
+		// and scalar transport emit logical rows; grouped hash emits one weighted row per matching probe.
+		LmdbNativeCostVector operations = selected == null
+				? LmdbNativePlanExecutionProfile.profile(join, row, row.boundMask(),
+						LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL)
+				: selected.total();
+		if (groupedHash) {
+			operations = operations.plus(groupedHashGrowthCeiling(join, row));
+		} else if (selected != null) {
+			// The merge-to-row bridge reserves its batch before either source is opened. A refusal closes
+			// the untouched merge and opens the native chain, so these are alternative complete executions.
+			LmdbNativeCostVector fallback = LmdbNativePlanExecutionProfile.profile(join, row, row.boundMask(),
+					LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
+			LmdbNativeCostVector.Builder alternatives = LmdbNativeCostVector.builder();
+			for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+				alternatives.add(feature, Math.min(operations.low(feature), fallback.low(feature)),
+						operations.expected(feature), Math.max(operations.high(feature), fallback.high(feature)));
+			}
+			operations = alternatives.build();
+		}
+		// A grouped build refusal can transfer every logical row. The blocking global aggregate owns the
+		// complete source/build work and all physical updates before emitting its single result.
+		double maximum = Math.max(rows,
+				LmdbNativeCostVectors.rowBounds(join, row, row.boundMask()).high());
+		var description = new NativeAggregateCostQuotes.Input(rows, 0D, 0D, 0D, 0D, 0D, maximum, operations);
+		return work(row, description, 1, 0D, rows, maximum);
+	}
+
+	private static LmdbNativeCostVector groupedHashGrowthCeiling(MultiJoinPlan join, RowState row) {
+		// The grouped hash bridge can grow and rehash its build before declining to the chain.
+		// A sampled build estimate does not bound the number of keys it might insert.
+		double relationHigh = 0D;
+		for (SlotPlan child : join.children) {
+			relationHigh = LmdbNativeCostVector.upperAdd(relationHigh,
+					LmdbNativeCostVectors.rowBounds(child, row, row.boundMask()).high());
+		}
+		return LmdbNativeCostVector.bounds(HASH_BUILD_ROW, 0D, 0D,
+				LmdbNativeCostVector.upperMultiply(3D, relationHigh))
+				.plus(LmdbNativeCostVector.bounds(HASH_PROBE, 0D, 0D, relationHigh));
+	}
+
 	private NativeAggregatePhysicalPlan.Work fixed(RowState row, EnumerateAdjKeys keys,
-			LmdbNativeProducerSchedule schedule, boolean rootFilters) {
+			LmdbNativeProducerSchedule schedule, boolean rootProgram, boolean adjacencyCount) {
 		LmdbNativeKernelBindings.AdjacencyRequest request = lowered.bindings.adjacencies[keys.adjacency];
 		try (NativeLmdbQuerySource.NativeProbe probe = row.source.newProbe(row.cursorCancellation())) {
 			NativeLmdbQuerySource.NativeAdjacency view = probe.adjacency(request.predicate, request.bySubject);
@@ -178,65 +509,401 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			row.cancellation.check();
 			OptionalLong rootCount = row.source.adjacencyKeyDomainCardinality(request.predicate, request.bySubject);
 			long roots = rootCount.orElse(-1L);
-			if (rootFilters) {
-				if (roots < 0L) {
-					return null;
-				}
-				// A continued page can revisit a root. An expanded producer can also fall back to its quad
-				// loop if the projection cannot open. Both are bounded by the visible plane's quad count.
-				long ceiling = keys.valueCol < 0 || roots == 0L ? roots : view.quadCount();
-				return roots < 0L || ceiling < roots ? null
-						: filteredRoots(roots, ceiling, schedule.programs.get(ROOT));
-			}
-			boolean rootsOnly = keys.valueCol < 0 || schedule != null
-					&& (schedule.outputMask & ~((1 << LmdbNativeProducerSchedule.INPUT)
-							| (1 << LmdbNativeProducerSchedule.PLANE) | (1 << LmdbNativeProducerSchedule.ROOT))) == 0;
-			if (rootsOnly) {
-				return roots < 0L ? null
-						: work(new NativeAggregateCostQuotes.Input(roots, roots, 1D, 0D, 0D), 1, roots, roots);
-			}
-			long quads = view.quadCount();
-			if (roots >= 0L && quads >= roots) {
-				return work(new NativeAggregateCostQuotes.Input(quads, 0D, 1D, 0D, 0D, roots, quads,
-						LmdbNativeCostVector.bounds(SCANNED_ROW, roots, quads, quads)), 1, roots, quads);
-			}
-			// Expanded rows retain their existing captured logical estimate when exact physical headers are absent.
-			// A keys-only producer cannot use that fallback: its row grain is different.
-			NativeAggregateCostQuotes.Input ordinary = NativeAggregateCostQuotes.describe(input, row, row.boundMask());
-			return ordinary == null ? null : work(ordinary, 1, ordinary.lowRows(), ordinary.highRows());
+			NativeAggregatePhysicalPlan.Work work = fixedWork(row, keys, schedule, rootProgram, adjacencyCount,
+					probe, view, roots);
+			return work == null || !quotesPartitionedInputWork() ? work
+					: partitionedWork(row, work, adjacencyWindows(row, keys, view, roots, work.input().rows()), 1D);
 		} catch (IOException failure) {
 			throw new QueryEvaluationException(failure);
 		}
 	}
 
-	private NativeAggregatePhysicalPlan.Work filteredRoots(long roots, long ceiling, List<Node> filters) {
+	private NativeAggregatePhysicalPlan.Work fixedWork(RowState row, EnumerateAdjKeys keys,
+			LmdbNativeProducerSchedule schedule, boolean rootProgram, boolean adjacencyCount,
+			NativeLmdbQuerySource.NativeProbe probe, NativeLmdbQuerySource.NativeAdjacency view, long roots)
+			throws IOException {
+		if (adjacencyCount) {
+			long quads = keys.valueCol < 0 ? roots : view.quadCount();
+			return roots < 0L || quads < roots ? null : adjacencyCount(row, probe, keys, roots, quads);
+		}
+		if (rootProgram) {
+			if (roots < 0L) {
+				return null;
+			}
+			// A continued page can revisit a root. An expanded producer can also fall back to its quad
+			// loop if the projection cannot open. Both are bounded by the visible plane's quad count.
+			long ceiling = keys.valueCol < 0 || roots == 0L ? roots : view.quadCount();
+			return roots < 0L || ceiling < roots ? null
+					: scheduledRoots(row, roots, ceiling, schedule.programs.get(ROOT));
+		}
+		boolean rootsOnly = keys.valueCol < 0 || schedule != null
+				&& (schedule.outputMask & ~((1 << LmdbNativeProducerSchedule.INPUT)
+						| (1 << LmdbNativeProducerSchedule.PLANE) | (1 << LmdbNativeProducerSchedule.ROOT))) == 0;
+		if (rootsOnly) {
+			return roots < 0L ? null
+					: work(row, new NativeAggregateCostQuotes.Input(roots, roots, 1D, 0D, 0D), 1, roots, roots);
+		}
+		long quads = view.quadCount();
+		if (roots >= 0L && quads >= roots) {
+			return work(row, new NativeAggregateCostQuotes.Input(quads, 0D, 1D, 0D, 0D, roots, quads,
+					LmdbNativeCostVector.bounds(SCANNED_ROW, roots, quads, quads)), 1, roots, quads);
+		}
+		// Expanded rows retain their existing captured logical estimate when exact physical headers are absent.
+		// A keys-only producer cannot use that fallback: its row grain is different.
+		NativeAggregateCostQuotes.Input ordinary = NativeAggregateCostQuotes.describe(input, row, row.boundMask());
+		return ordinary == null ? null : work(row, ordinary, 1, ordinary.lowRows(), ordinary.highRows());
+	}
+
+	private record WindowWork(double expected, double high, boolean completedGroups) {
+	}
+
+	private WindowWork adjacencyWindows(RowState row, EnumerateAdjKeys root,
+			NativeLmdbQuerySource.NativeAdjacency adjacency, long knownRoots, double rows) {
+		long roots = knownRoots >= 0L ? knownRoots : adjacency.keyCount();
+		boolean pages = LmdbNativeParallelKernelAggregate.usesPagePartitions(lowered.kernel, root);
+		long pageCount = pages ? adjacency.pageCount() : -1L;
+		pages &= pageCount >= 2L && !(pageCount < 2L * workers && roots >= 2L * workers);
+		long preferred = pages ? pageCount : roots >= 0L ? roots : (long) rows;
+		long maximum = roots < 0L ? Long.MAX_VALUE : Math.max(roots, pages ? pageCount : 0L);
+		var aggregate = (LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal;
+		boolean dictionary = LmdbNativeParallelKernelAggregate.dictionaryReduction(lowered, aggregate);
+		long dictionaryKeys = dictionary ? roots < 0L ? Long.MAX_VALUE : roots : 0L;
+		boolean complete = !pages && LmdbNativeParallelKernelAggregate.ownsCompleteAdjacencyGroups(
+				lowered.kernel.pipeline, aggregate, lowered.bindings.groupLayout, root, row);
+		return windows(preferred, maximum, 1, dictionaryKeys, complete);
+	}
+
+	private WindowWork scanWindows(RowState row) {
+		int target = LmdbNativeParallelPipelines.rangePartitionTarget(workers, input.estimate(row));
+		long[] quad = LmdbNativeKernelPartitions.rootScanQuad(
+				(LmdbNativeKernelIr.ScanQuad) lowered.kernel.pipeline.getFirst(), lowered.bindings, row);
+		OptionalLong bound = row.source.rootScanPartitionCountUpperBound(quad[0], quad[1], quad[2], quad[3], target);
+		double high = bound.isPresent() && bound.getAsLong() >= 0L ? bound.getAsLong() : Double.POSITIVE_INFINITY;
+		return new WindowWork(Math.min(target, high), high, false);
+	}
+
+	private WindowWork windows(long preferredUnits, long maximumUnits, int planes, long dictionaryKeys,
+			boolean completedGroups) {
+		int preferred = LmdbNativeParallelKernelAggregate.aggregateWindows(preferredUnits, workers, dictionaryKeys)
+				.count();
+		int maximum = LmdbNativeParallelKernelAggregate.aggregateWindows(maximumUnits, workers, dictionaryKeys)
+				.count();
+		// A flattened window can cross a predicate-plane boundary and open another kernel there. Each
+		// nonempty plane after the first can add at most one such segment; aligned boundaries add none.
+		double crossings = Math.max(0, planes - 1);
+		return new WindowWork(Math.min(preferredUnits, preferred + crossings),
+				Math.min(maximumUnits, maximum + crossings), completedGroups);
+	}
+
+	private NativeAggregatePhysicalPlan.Work partialReductions(RowState row, NativeAggregatePhysicalPlan.Work work,
+			WindowWork windows) {
+		LmdbNativeCostVector local = LmdbNativeCostVector.zero();
+		LmdbNativeCostVector coordinator = LmdbNativeCostVector.zero();
+		if (!windows.completedGroups()) {
+			var aggregate = (LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal;
+			boolean global = aggregate.groupCols.length == 0;
+			double groups = expectedOutputGroups(row, aggregate, work.input().rows());
+			// A resident kernel emits each group once per segment. A global state also emits the empty
+			// aggregate when a segment's filters reject all rows, so input rows do not cap its partials.
+			double localExpected = global ? windows.expected()
+					: Math.min(work.input().rows(), multiply(groups, windows.expected()));
+			double localHigh = global ? windows.high() : work.input().highRows();
+			local = LmdbNativeCostVector.bounds(GROUP_UPDATE, 0D, localExpected, localHigh);
+			boolean flushEachFill = Arrays.stream(aggregate.outputs)
+					.anyMatch(LmdbNativeKernelIr.AggregateOutput::isDistinctKind);
+			// DISTINCT hook state is transferred after each fill. Other small tables stay in a worker's
+			// map until it finishes; tables reaching the actual batch limit are transferred repeatedly.
+			double mergeExpected = flushEachFill || groups >= LmdbNativeParallelKernelAggregate.PARTIAL_BATCH_GROUPS
+					? localExpected
+					: Math.min(localExpected, multiply(groups, workers));
+			double mergeHigh = global && !flushEachFill ? Math.min(workers, localHigh) : localHigh;
+			coordinator = LmdbNativeCostVector.bounds(GROUP_UPDATE, 0D, mergeExpected, mergeHigh);
+			if (requiresHashing) {
+				double memberships = 0D;
+				double membershipHigh = 0D;
+				for (int index = 0; index < aggregate.outputs.length; index++) {
+					var output = aggregate.outputs[index];
+					if (output.isDistinctKind() || output.kind == LmdbNativeKernelIr.AGG_ROW_STATE
+							&& lowered.bindings.groupLayout.outs[index].spec.distinct) {
+						double members = expectedMembers(row, aggregate, output, work.input().rows());
+						double transferred = Math.min(work.input().rows(), multiply(members, windows.expected()));
+						memberships = add(memberships, transferred);
+						membershipHigh = LmdbNativeCostVector.upperAdd(membershipHigh, work.input().highRows());
+					}
+				}
+				// The kernel inserts each hashed group and DISTINCT member once per segment. A hook-DISTINCT
+				// worker variant uses hashed groups even when the original ordered kernel streams them.
+				boolean hashedGroups = !global && (flushEachFill
+						|| lowered.kernel.aggregateStateMode == LmdbNativeKernelIr.Kernel.AggregateStateMode.HASHED);
+				double kernelKeys = add(hashedGroups ? localExpected : 0D, memberships);
+				double kernelHigh = LmdbNativeCostVector.upperAdd(hashedGroups ? localHigh : 0D, membershipHigh);
+				// mergeRow probes the worker map once per emitted group. Only new keys enter the batch
+				// and reach the coordinator. DISTINCT sets are copied and published after every fill.
+				double probes = add(global ? 0D : localExpected, memberships);
+				double keys = add(global ? 0D : mergeExpected, memberships);
+				double keyHigh = LmdbNativeCostVector.upperAdd(global ? 0D : mergeHigh, membershipHigh);
+				local = local.plus(LmdbNativeCostVector.bounds(HASH_PROBE, 0D, probes, keyHigh))
+						.plus(LmdbNativeCostVector.bounds(HASH_BUILD_ROW, 0D, add(kernelKeys, keys),
+								LmdbNativeCostVector.upperMultiply(3D,
+										LmdbNativeCostVector.upperAdd(kernelHigh, keyHigh))));
+				coordinator = coordinator.plus(LmdbNativeCostVector.bounds(DISTINCT_UPDATE, 0D,
+						memberships, membershipHigh))
+						.plus(LmdbNativeCostVector.bounds(HASH_PROBE, 0D, keys, keyHigh))
+						.plus(LmdbNativeCostVector.bounds(HASH_BUILD_ROW, 0D, keys,
+								LmdbNativeCostVector.upperMultiply(3D, keyHigh)));
+			}
+		}
+		LmdbNativeCostVector extra = windows.completedGroups() ? completedRangeHashWork(row, work) : work.extra();
+		return new NativeAggregatePhysicalPlan.Work(work.input(), extra.plus(local), work.retainedRows(),
+				work.outputProof(), coordinator);
+	}
+
+	private NativeAggregatePhysicalPlan.Work partitionedWork(RowState row, NativeAggregatePhysicalPlan.Work work,
+			WindowWork windows, double pricedPlanes) {
+		// Each segment binds a fresh kernel and independently positions its root cursor. The serial input
+		// already prices one positioning per plane; only additional windows belong to this parallel setup.
+		// Descendant directory probes and the wildcard predicate catalog remain in their original features.
+		LmdbNativeCostVector extra = work.extra()
+				.plus(LmdbNativeCostVector.bounds(INDEX_SEEK, 0D,
+						Math.max(0D, windows.expected() - pricedPlanes), Math.max(0D, windows.high() - pricedPlanes)));
+		if (quotesPartitionedEventWork()) {
+			// Emitted row events enter one synchronized store. The aggregate quote adds that complete serial
+			// phase, so there are no resident worker/group partials to merge here.
+			return new NativeAggregatePhysicalPlan.Work(work.input(), extra, work.retainedRows(), work.outputProof(),
+					LmdbNativeCostVector.zero());
+		}
+		return partialReductions(row, new NativeAggregatePhysicalPlan.Work(work.input(), extra, work.retainedRows(),
+				work.outputProof(), work.coordinator()), windows);
+	}
+
+	private double expectedMembers(RowState row, LmdbNativeKernelIr.Aggregate aggregate,
+			LmdbNativeKernelIr.AggregateOutput output, double rows) {
+		if (output.kind == LmdbNativeKernelIr.AGG_ROW_STATE) {
+			return rows;
+		}
+		int[] columns = Arrays.copyOf(aggregate.groupCols, aggregate.groupCols.length + 1);
+		columns[aggregate.groupCols.length] = output.col;
+		return expectedKeys(row, columns, rows);
+	}
+
+	private LmdbNativeCostVector completedRangeHashWork(RowState row, NativeAggregatePhysicalPlan.Work work) {
+		var aggregate = (LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal;
+		int channels = aggregate.groupCols.length > 0
+				&& lowered.kernel.aggregateStateMode == LmdbNativeKernelIr.Kernel.AggregateStateMode.HASHED ? 1 : 0;
+		double keys = channels == 0 ? 0D : expectedOutputGroups(row, aggregate, work.input().rows());
+		for (int index = 0; index < aggregate.outputs.length; index++) {
+			var output = aggregate.outputs[index];
+			if (output.isDistinctKind()
+					&& lowered.kernel.aggregateDistinctModes[index] == LmdbNativeKernelIr.Kernel.AggregateDistinctMode.HASH
+					|| output.kind == LmdbNativeKernelIr.AGG_ROW_STATE
+							&& lowered.bindings.groupLayout.outs[index].spec.distinct) {
+				channels++;
+				keys = add(keys, expectedMembers(row, aggregate, output, work.input().rows()));
+			}
+		}
+		// Complete groups belong to one kernel each and bypass both partial maps. Their original
+		// ordered DISTINCT modes survive, so streamed keys need no table.
+		return work.extra()
+				.plus(LmdbNativeCostVector.bounds(HASH_BUILD_ROW, 0D, keys,
+						LmdbNativeCostVector.upperMultiply(3D * channels, work.input().highRows())));
+	}
+
+	private static long addUnits(long left, long right) {
+		return left > Long.MAX_VALUE - right ? Long.MAX_VALUE : left + right;
+	}
+
+	// The arm's surviving left rows are counted before fanout. Only those with no surviving
+	// match get a null extension, even when other keys produced several matches each.
+	private record AccessRows(double low, double expected, double high, double surviving) {
+		AccessRows startArm() {
+			return new AccessRows(low, expected, high, expected);
+		}
+
+		AccessRows optional(AccessRows matched, double misses) {
+			return new AccessRows(low, Math.max(expected, add(matched.expected, misses)),
+					LmdbNativeCostVector.upperAdd(high, matched.high), surviving);
+		}
+	}
+
+	private record Plane(long predicate, boolean bySubject) {
+	}
+
+	// Facts belong to a particular binding, not a slot number for its entire lifetime. Immutable
+	// snapshots let a nested OPTIONAL refine its own keys without constraining the outer rows.
+	private record KeyDomain(double size, Map<Plane, Boolean> witnesses) {
+		KeyDomain(double size, long predicate, boolean bySubject) {
+			this(size, Map.of(new Plane(predicate, bySubject), true));
+		}
+
+		KeyDomain restrict(Plane plane, long keys, boolean present) {
+			if (witnesses.containsKey(plane)) {
+				return this;
+			}
+			var facts = new HashMap<>(witnesses);
+			facts.put(plane, present);
+			double narrowed = present ? size > 0D ? Math.min(size, keys) : keys : size;
+			return new KeyDomain(narrowed, facts);
+		}
+	}
+
+	private NativeAggregatePhysicalPlan.Work adjacencyCount(RowState row, NativeLmdbQuerySource.NativeProbe scope,
+			EnumerateAdjKeys root, long roots, long quads) throws IOException {
+		// Follow the same liveness proof as the interpreter and emitter. A weighted root visits
+		// one run per key. Its multiplicity contributes to the answer, never to the number of probes.
+		var kernel = lowered.kernel;
+		var weights = kernel.countPlan.weights();
+		double visits = weights != null && weights.run(root) ? roots : quads;
+		LmdbNativeCostVector.Builder operations = LmdbNativeCostVector.builder()
+				.add(SCANNED_ROW, roots, visits, quads);
+		KeyDomain[] domains = new KeyDomain[kernel.columnCount];
+		var request = lowered.bindings.adjacencies[root.adjacency];
+		domains[root.keyCol] = new KeyDomain(roots, request.predicate, request.bySubject);
+		if (root.valueCol >= 0 && visits == quads) {
+			double size = LmdbNativeFanOutFacts.keyDomain(row.source, request.predicate, !request.bySubject);
+			domains[root.valueCol] = new KeyDomain(size, request.predicate, !request.bySubject);
+		}
+		List<Node> nodes = kernel.pipeline;
+		AccessRows output = adjacencyWork(nodes.subList(1, nodes.size()), new AccessRows(roots, visits, quads, visits),
+				domains, foldedTail(), row, scope, operations);
+		if (output == null) {
+			return null;
+		}
+		// Logical empty input and a nonempty aggregate state have separate bounds.
+		return work(row, new NativeAggregateCostQuotes.Input(output.expected, 0D, 1D, 0D, 0D, output.low,
+				output.high, operations.build()), 1, roots, visits, quads);
+	}
+
+	private Node foldedTail() {
+		var kernel = lowered.kernel;
+		int tail = kernel.vectorTailIndex;
+		if (tail != kernel.pipeline.size() - 1 || LmdbNativeProducerSchedule.vectorCountColumn(kernel) < 0) {
+			return null;
+		}
+		Node producer = kernel.pipeline.get(tail);
+		return producer instanceof Probe || producer instanceof LeftProbe ? producer : null;
+	}
+
+	private AccessRows adjacencyWork(List<Node> nodes, AccessRows rows, KeyDomain[] domains, Node foldedTail,
+			RowState row,
+			NativeLmdbQuerySource.NativeProbe scope, LmdbNativeCostVector.Builder operations) throws IOException {
+		var weights = lowered.kernel.countPlan.weights();
+		for (Node node : nodes) {
+			boolean weighted = weights != null && weights.run(node);
+			if (node instanceof LeftGroup group) {
+				AccessRows matched = adjacencyWork(group.arm, rows.startArm(), domains.clone(), null, row, scope,
+						operations);
+				if (matched == null) {
+					return null;
+				}
+				// A counted OPTIONAL evaluates the arm, then continues once with its weight or one.
+				if (!weighted) {
+					rows = rows.optional(matched, rows.expected - matched.surviving);
+				}
+				continue;
+			}
+			AdjacencyAccess access = adjacencyAccess(node);
+			LmdbNativeKernelBindings.AdjacencyRequest request = lowered.bindings.adjacencies[access.adjacency];
+			OptionalLong keys = row.source.adjacencyKeyDomainCardinality(request.predicate, request.bySubject);
+			if (keys.isEmpty() || keys.getAsLong() < 0L) {
+				return null;
+			}
+			// A native adjacency lookup uses the directory. A point witness stops at its first entry.
+			operations.add(MEMBERSHIP_TEST, rows.low, rows.expected, rows.high);
+			// A run's mean length is conditional on finding the key. Use the distinct domain
+			// that produced this column, never the number of (possibly repeated) probe rows.
+			int column = access.key.index;
+			KeyDomain domain = domains[column];
+			Plane plane = new Plane(request.predicate, request.bySubject);
+			Boolean known = domain.witnesses.get(plane);
+			long keyCount = keys.getAsLong();
+			double probability = keyCount == 0L ? 0D : domain.size > 0D ? Math.min(1D, keyCount / domain.size) : 1D;
+			if (known != null) {
+				probability = known ? 1D : 0D;
+			}
+			if (node instanceof Exists witness) {
+				// With no domain evidence, keep the full population for either polarity. Once tested,
+				// every surviving row agrees on this exact predicate, direction and bound key.
+				double fraction = witness.negated
+						? known == null && !(domain.size > 0D) ? 1D : 1D - probability
+						: probability;
+				domains[column] = domain.restrict(plane, keyCount, !witness.negated);
+				if (keyCount == 0L) {
+					rows = witness.negated ? rows : new AccessRows(0D, 0D, 0D, 0D);
+				} else {
+					rows = new AccessRows(0D, multiply(rows.expected, fraction), rows.high,
+							multiply(rows.surviving, fraction));
+				}
+				continue;
+			}
+			double hits = multiply(rows.expected, probability);
+			double misses = rows.expected - hits;
+			NativeLmdbQuerySource.NativeAdjacency view = scope.adjacency(request.predicate, request.bySubject);
+			long planeQuads = view == null ? -1L : view.quadCount();
+			if (planeQuads < keys.getAsLong()) {
+				return null;
+			}
+			double meanRun = keyCount == 0L ? 0D : (double) planeQuads / keyCount;
+			AccessRows matched = new AccessRows(0D, multiply(hits, meanRun),
+					LmdbNativeCostVector.upperMultiply(rows.high, planeQuads), multiply(rows.surviving, probability));
+			AccessRows expanded = node instanceof LeftProbe ? rows.optional(matched, misses) : matched;
+			if (node instanceof Probe probe) {
+				domains[column] = domain.restrict(plane, keyCount, true);
+				if (!weighted && node != foldedTail) {
+					double size = LmdbNativeFanOutFacts.keyDomain(row.source, request.predicate, !request.bySubject);
+					domains[probe.valueCol] = new KeyDomain(size, request.predicate, !request.bySubject);
+				}
+			}
+			if (weighted || node == foldedTail) {
+				// Both execution tiers take the run's size directly. An empty OPTIONAL arm still contributes
+				// one null-extension. Keep the expanded ceiling for the scalar fallback.
+				operations.add(SCANNED_ROW, 0D, 0D, matched.high);
+				double updates = node instanceof LeftProbe ? rows.expected : hits;
+				rows = new AccessRows(expanded.low, updates, expanded.high, expanded.surviving);
+			} else {
+				operations.add(SCANNED_ROW, 0D, matched.expected, matched.high);
+				rows = expanded;
+			}
+		}
+		return rows;
+	}
+
+	private NativeAggregatePhysicalPlan.Work scheduledRoots(RowState row, long roots, long ceiling,
+			List<Node> program) {
 		LmdbNativeCostVector.Feature execution = interpreted ? INTERPRETED_ROW : GENERATED_ROW;
 		// A page proof can reject roots before enumeration. Otherwise each root is visited and reaches the
 		// first predicate. A later predicate or reducer only sees roots accepted by every earlier predicate.
-		boolean pagePruning = filters.stream()
+		boolean pagePruning = program.stream()
 				.anyMatch(node -> node instanceof FilterValue filter
 						&& filter.pageProof != null);
 		double visitFloor = pagePruning ? 0D : roots;
 		LmdbNativeCostVector.Builder operations = LmdbNativeCostVector.builder()
 				.add(SCANNED_ROW, visitFloor, roots, ceiling);
-		double filterFloor = visitFloor;
-		for (Node node : filters) {
-			LmdbNativeCostVector scalar = filterScalarWork(node);
+		double programFloor = visitFloor;
+		for (Node node : program) {
+			LmdbNativeCostVector scalar = scheduledScalarWork(node);
 			if (scalar == null) {
 				return null;
 			}
-			operations.add(execution, filterFloor, roots, ceiling);
+			operations.add(execution, programFloor, roots, ceiling);
 			operations.add(LmdbNativeCostVectors.repeated(scalar, roots,
-					new LmdbNativeWork.RowBounds(filterFloor, ceiling)));
-			filterFloor = 0D;
+					new LmdbNativeWork.RowBounds(programFloor, ceiling)));
+			if (LmdbNativeKernelIr.isFilter(node)) {
+				programFloor = 0D;
+			}
 		}
 		// A surviving root contributes its adjacency multiplicity in one event per fragment. Selectivity
 		// is unknown, including whether any fragment reaches the reducer.
-		return work(new NativeAggregateCostQuotes.Input(roots, 0D, 1D, 0D, 0D, 0D, ceiling, operations.build()),
+		return work(row, new NativeAggregateCostQuotes.Input(roots, 0D, 1D, 0D, 0D, 0D, ceiling, operations.build()),
 				1, visitFloor, roots, ceiling);
 	}
 
-	private LmdbNativeCostVector filterScalarWork(Node node) {
+	private LmdbNativeCostVector scheduledScalarWork(Node node) {
+		if (node instanceof BindHook binding) {
+			return NativeScalarCosts.expression(lowered.bindings.bindHooks[binding.bindId].scalarPlan());
+		}
+		if (node instanceof BindAlias) {
+			return LmdbNativeCostVector.zero();
+		}
 		int hook = switch (node) {
 		case FilterValue filter -> filter.filterId;
 		case FilterDateCompare filter -> filter.filterId;
@@ -264,17 +931,22 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				: null;
 	}
 
-	private NativeAggregatePhysicalPlan.Work work(NativeAggregateCostQuotes.Input input, int planes,
+	private NativeAggregatePhysicalPlan.Work work(RowState row, NativeAggregateCostQuotes.Input input, int planes,
 			double low, double high) {
-		return work(input, planes, low, high, high);
+		return work(row, input, planes, low, high, high);
 	}
 
-	private NativeAggregatePhysicalPlan.Work work(NativeAggregateCostQuotes.Input input, int planes,
-			double low, double expected, double high) {
+	private NativeAggregatePhysicalPlan.Work work(RowState row, NativeAggregateCostQuotes.Input input, int planes,
+			double loopLow, double loopExpected, double loopHigh) {
+		// Record producer entries separately. Probes may expand or eliminate rows before
+		// reducer state, membership and ordering see them.
 		LmdbNativeCostVector.Builder extra = LmdbNativeCostVector.builder()
-				.add(interpreted ? INTERPRETED_ROW : GENERATED_ROW, Math.min(Double.MAX_VALUE, low),
-						Math.min(Double.MAX_VALUE, expected), high);
-		if (storage == NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE && requiresHashing
+				.add(interpreted ? INTERPRETED_ROW : GENERATED_ROW, Math.min(Double.MAX_VALUE, loopLow),
+						Math.min(Double.MAX_VALUE, loopExpected), loopHigh);
+		double expected = input.rows();
+		double high = input.highRows();
+		// Parallel kernel and worker table sizes depend on the physical window and publication counts.
+		if (!parallel && storage == NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE && requiresHashing
 				&& lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate) {
 			int keyChannels = aggregate.groupCols.length == 0 ? 0 : 1;
 			for (int index = 0; index < aggregate.outputs.length; index++) {
@@ -288,31 +960,45 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			double attemptsHigh = LmdbNativeCostVector.upperMultiply(high, keyChannels);
 			// These ledger-owned tables allocate/grow or decline. Their doubling rehash visits fewer than twice
 			// the accepted keys in addition to insertion; it cannot become an external membership sort.
-			extra.add(HASH_BUILD_ROW, 0D, attempts,
-					LmdbNativeCostVector.upperMultiply(parallel ? 9D : 3D, attemptsHigh));
-			if (parallel) {
-				// A key can enter a range partial, its worker's retained partial, and the coordinator union. The last
-				// two stages probe their own tables; duplicate/error eligibility remains an explicit interval.
-				extra.add(HASH_PROBE, 0D, multiply(2D, attempts),
-						LmdbNativeCostVector.upperMultiply(2D, attemptsHigh));
-			}
+			extra.add(HASH_BUILD_ROW, 0D, attempts, LmdbNativeCostVector.upperMultiply(3D, attemptsHigh));
 		}
 		if ((storage == NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE
 				|| storage == NativeAggregatePhysicalPlan.Retention.STREAMING)
 				&& lowered.kernel.terminal.mods.orderKeys != null
 				&& lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate) {
 			double groups = aggregate.groupCols.length == 0 ? 1D : high;
-			double expectedGroups = aggregate.groupCols.length == 0 ? 1D : expected;
+			double expectedGroups = expectedOutputGroups(row, aggregate, expected);
 			double comparisons = expectedGroups <= 1D ? 0D
 					: multiply(expectedGroups, Math.log(expectedGroups) / Math.log(2D));
 			// An explicit output ORDER owns a separate sort even when membership stays in primitive tables.
 			extra.add(SORT_N_LOG2_N, 0D, comparisons,
 					groups <= 1D ? 0D : LmdbNativeCostVector.upperMultiply(groups, Math.log(groups) / Math.log(2D)));
 		}
-		if (parallel && high > 0D && planes > 0) {
+		if (parallel && loopHigh > 0D && planes > 0) {
 			extra.add(WORKER_START, Math.min(1D, workers), workers, workers);
 		}
 		return new NativeAggregatePhysicalPlan.Work(input, extra.build());
+	}
+
+	private double expectedOutputGroups(RowState row, LmdbNativeKernelIr.Aggregate aggregate, double rows) {
+		if (aggregate.groupCols.length == 0) {
+			return 1D;
+		}
+		return expectedKeys(row, aggregate.groupCols, rows);
+	}
+
+	private double expectedKeys(RowState row, int[] columns, double rows) {
+		int[] mapping = lowered.bindings.kernelColumnEngineSlots;
+		int[] groupSlots = new int[columns.length];
+		for (int index = 0; index < groupSlots.length; index++) {
+			int column = columns[index];
+			if (column < 0 || column >= mapping.length || mapping[column] < 0 || mapping[column] >= Long.SIZE) {
+				// A scratch grouping column has no source-slot domain witness.
+				return rows;
+			}
+			groupSlots[index] = mapping[column];
+		}
+		return LmdbNativeStaticPrior.ParallelShape.groupRows(input, row, row.boundMask(), groupSlots, rows);
 	}
 
 	private static double add(double left, double right) {

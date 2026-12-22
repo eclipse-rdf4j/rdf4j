@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.edge;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.row;
 
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -63,6 +64,29 @@ class LmdbNativePackedReducerParallelQuoteTest {
 					.isGreaterThan(fixture.serial.startup().expected(Feature.GROUP_UPDATE));
 			assertThat(fixture.parallel.streaming().expected(Feature.GROUP_UPDATE))
 					.isLessThan(fixture.serial.streaming().expected(Feature.GROUP_UPDATE));
+		}
+	}
+
+	@Test
+	void indivisibleValuesArmLimitsParallelCredit() {
+		try (Fixture fixture = new Fixture(shared("count"))) {
+			var values = new ValuesRow[80_000];
+			Arrays.fill(values, new ValuesRow(new int[] { 0 }, new long[] { 3L }));
+			var left = new MultiJoinPlan(new SlotPlan[] { edge(0, 1L, 1, 20_000D),
+					edge(0, 2L, 2, 20_000D) }, new MaskedFilter[0]);
+			var input = new UnionPlan(left, new ValuesPlan(values));
+			var groups = new int[] { 0 };
+			var counts = new AggregateSpec[] { AggregateSpec.star("n") };
+			var serial = LmdbNativeFactorAlgebra.aggregateQuote(input, fixture.row, groups, counts);
+			try (var proposal = LmdbNativePackedFtree.proposeParallelAggregate(input, fixture.row, groups, counts,
+					fixture.owner, null)) {
+				assertThat(proposal).isNotNull();
+				var parallel = LmdbNativeStrategyProposal.quote(proposal);
+				assertThat(serial.streaming().expected(Feature.BATCH_ROW)).isPositive();
+				assertThat(parallel.streaming().expected(Feature.BATCH_ROW))
+						.as("one unsplittable job carries four fifths of the input")
+						.isGreaterThanOrEqualTo(0.8 * serial.streaming().expected(Feature.BATCH_ROW));
+			}
 		}
 	}
 

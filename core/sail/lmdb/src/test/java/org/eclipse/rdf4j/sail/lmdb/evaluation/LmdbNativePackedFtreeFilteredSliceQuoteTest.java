@@ -43,7 +43,7 @@ class LmdbNativePackedFtreeFilteredSliceQuoteTest {
 		assertThat(first.keys()).isEqualTo(LmdbNativePackedFtree.ROOT_BATCH_SIZE);
 		assertThat(first.binds()).isEqualTo(2L);
 		assertThat(first.neighbors()).isEqualTo(6L);
-		assertThat(first.quote().forSlice(1D).expected(Feature.INDEX_SEEK))
+		assertThat(first.quote().forSlice(1D).expected(Feature.MEMBERSHIP_TEST))
 				.as("at least one accepted root must have both children built to produce a row")
 				.isGreaterThanOrEqualTo(first.binds());
 	}
@@ -58,7 +58,7 @@ class LmdbNativePackedFtreeFilteredSliceQuoteTest {
 		assertThat(sliced.high(Feature.SCANNED_ROW))
 				.as("unknown placement of accepted roots must allow a complete raw-directory walk")
 				.isGreaterThanOrEqualTo(first.keys() + first.neighbors());
-		assertThat(sliced.high(Feature.INDEX_SEEK)).isGreaterThanOrEqualTo(first.binds());
+		assertThat(sliced.high(Feature.MEMBERSHIP_TEST)).isGreaterThanOrEqualTo(first.binds());
 		assertThat(sliced.expected(Feature.GENERATED_ROW)).isEqualTo(1D);
 	}
 
@@ -71,7 +71,7 @@ class LmdbNativePackedFtreeFilteredSliceQuoteTest {
 		// Every accepted root has exactly three neighbours on each of its two children. Its nine output rows
 		// cannot satisfy LIMIT10 alone; this fixture's expected count is not a bound for skewed fan-out.
 		LmdbNativeCostVector sliced = first.quote().forSlice(10D);
-		assertThat(sliced.expected(Feature.INDEX_SEEK)).isEqualTo(first.binds());
+		assertThat(sliced.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(first.binds());
 		assertThat(sliced.expected(Feature.GENERATED_ROW)).isEqualTo(10D);
 	}
 
@@ -84,8 +84,8 @@ class LmdbNativePackedFtreeFilteredSliceQuoteTest {
 		// The same mean degree and total output can hide a first product of twelve rows and a last one of six.
 		// Rounding expected productive roots must not turn that expectation into a proven lower bound.
 		LmdbNativeCostVector sliced = first.quote().forSlice(10D);
-		assertThat(sliced.low(Feature.INDEX_SEEK)).isLessThanOrEqualTo(first.binds());
-		assertThat(sliced.high(Feature.INDEX_SEEK)).isGreaterThanOrEqualTo(first.binds());
+		assertThat(sliced.low(Feature.MEMBERSHIP_TEST)).isLessThanOrEqualTo(first.binds());
+		assertThat(sliced.high(Feature.MEMBERSHIP_TEST)).isGreaterThanOrEqualTo(first.binds());
 		assertThat(sliced.expected(Feature.GENERATED_ROW)).isEqualTo(10D);
 	}
 
@@ -99,7 +99,7 @@ class LmdbNativePackedFtreeFilteredSliceQuoteTest {
 		assertThat(sliced.high(Feature.SCANNED_ROW))
 				.as("a late child join can require the complete root directory without a root value-set filter")
 				.isGreaterThanOrEqualTo(first.keys() + first.neighbors());
-		assertThat(sliced.high(Feature.INDEX_SEEK)).isGreaterThanOrEqualTo(first.binds());
+		assertThat(sliced.high(Feature.MEMBERSHIP_TEST)).isGreaterThanOrEqualTo(first.binds());
 		assertThat(sliced.expected(Feature.GENERATED_ROW)).isEqualTo(1D);
 	}
 
@@ -107,20 +107,28 @@ class LmdbNativePackedFtreeFilteredSliceQuoteTest {
 	void aParallelWaveKeepsFilteredRootPopulationsAndCompleteRunBounds() throws Exception {
 		LmdbNativeCostQuote serial = firstRow(2_999L, 3_000L).quote();
 		int wave = 2 * LmdbNativePackedFtree.ROOT_BATCH_SIZE;
-		LmdbNativeCostQuote.ChunkedWork construction = serial.chunked().scaled(0.5D, wave);
+		LmdbNativeCostQuote.ChunkedWork construction = serial.chunked().partitioned(2, 2D, wave);
 		assertThat(construction.rootCount()).isEqualTo(3_000D);
 		assertThat(construction.acceptedRootCount()).isEqualTo(2D);
 		assertThat(construction.batchSize()).isEqualTo(wave);
-		assertThat(construction.rawRootWork()).isEqualTo(serial.chunked().rawRootWork().scale(0.5D));
-		assertThat(construction.descendantWork()).isEqualTo(serial.chunked().descendantWork().scale(0.5D));
+		for (Feature feature : Feature.values()) {
+			assertThat(construction.rawRootWork().expected(feature))
+					.isEqualTo(serial.chunked().rawRootWork().expected(feature) / 2D);
+			assertThat(construction.rawRootWork().high(feature))
+					.isEqualTo(serial.chunked().rawRootWork().high(feature));
+			assertThat(construction.descendantWork().expected(feature))
+					.isEqualTo(serial.chunked().descendantWork().expected(feature) / 2D);
+			assertThat(construction.descendantWork().high(feature))
+					.isEqualTo(serial.chunked().descendantWork().high(feature));
+		}
 		assertThat(construction.vector().expected(Feature.OPEN))
 				.isEqualTo(serial.chunked().vector().expected(Feature.OPEN));
 		LmdbNativeCostQuote parallel = new LmdbNativeCostQuote(serial.startup(), serial.streaming().scale(0.5D),
 				serial.outputRows(), false, false, construction);
-		assertThat(construction.rawRootWork().high(Feature.SCANNED_ROW)).isEqualTo(1_500D);
+		assertThat(construction.rawRootWork().high(Feature.SCANNED_ROW)).isEqualTo(3_000D);
 		// The exact root directory remains bounded, but sampled child fan-out is not a physical ceiling.
 		assertThat(parallel.forSlice(1D).high(Feature.SCANNED_ROW)).isInfinite();
-		assertThat(parallel.forSlice(1D).expected(Feature.INDEX_SEEK)).isGreaterThanOrEqualTo(1D);
+		assertThat(parallel.forSlice(1D).expected(Feature.MEMBERSHIP_TEST)).isGreaterThanOrEqualTo(1D);
 	}
 
 	private record Measured(LmdbNativeCostQuote quote, long keys, long binds, long neighbors) {

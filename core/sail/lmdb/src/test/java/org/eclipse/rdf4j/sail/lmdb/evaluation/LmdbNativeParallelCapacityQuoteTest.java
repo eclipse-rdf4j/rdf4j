@@ -12,24 +12,44 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.edge;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.row;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess.mockScanSource;
 import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
+import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.AdjacencyRequest;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Exists;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -52,6 +72,213 @@ class LmdbNativeParallelCapacityQuoteTest {
 					.as("only two of the configured eight workers are available")
 					.isEqualTo(2D);
 			assertThat(fixture.probes.get()).as("quoting never opens storage").isZero();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aHelperCanStealRawRowsFromAnActiveLastRange(boolean chunked) throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var scan = mock(RecordIterator.class);
+		var range = new LmdbRootScanPartition(0, new LmdbKeyRange(null, null, "posc"));
+		var empty = range.withMember(1);
+		var ranges = new LmdbNativeExchange.PartitionClaims(new LmdbRootScanPartition[] { range, empty, empty }, 3);
+		doReturn(mock(RecordIterator.class)).when(source)
+				.partitionStatements(anyLong(), anyLong(), anyLong(),
+						anyLong(), org.mockito.ArgumentMatchers.eq(empty), any());
+		var root = edge(0, 1L, 1, 2048);
+		RowState first = row(source);
+		RowState second = row(source);
+		RowState third = row(source);
+		int batchSize = LmdbNativeExchange.MORSEL_ROWS;
+		var batches = new AtomicInteger();
+		doAnswer(call -> {
+			int batch = batches.getAndIncrement();
+			if (batch == 2) {
+				return 0;
+			}
+			long[] quads = call.getArgument(0);
+			for (int i = 0; i < batchSize; i++) {
+				quads[4 * i] = batch * batchSize + i + 1;
+				quads[4 * i + 1] = 1L;
+				quads[4 * i + 2] = 42L;
+			}
+			return batchSize;
+		}).when(scan).fill(any(long[].class), anyInt());
+		doReturn(scan).when(source)
+				.partitionStatements(anyLong(), anyLong(), anyLong(), anyLong(),
+						org.mockito.ArgumentMatchers.eq(range), any());
+		var failure = new AtomicReference<Throwable>();
+		var stop = new AtomicBoolean();
+		try (var owner = new LmdbNativeExchange.PartitionCursor(ranges, root, first, failure, stop);
+				var helper = new LmdbNativeExchange.PartitionCursor(ranges, root, second, failure, stop);
+				var last = new LmdbNativeExchange.PartitionCursor(ranges, root, third, failure, stop)) {
+			var seen = new HashSet<Long>();
+			var input = new LmdbNativeChunkPipeline.ExternalRootBatchStage(owner, first, root.producedMask());
+			var batch = new NativeBatch(first.slots.length, batchSize);
+			if (chunked) {
+				int count = input.fill(batch);
+				assertThat(count).isBetween(1, batchSize - 1);
+				for (int i = 0; i < count; i++) {
+					assertThat(seen.add(batch.get(0, i))).isTrue();
+				}
+			} else {
+				assertThat(owner.next()).isTrue();
+				seen.add(first.slots[0]);
+			}
+			assertThat(helper.next()).as("a second consumer can help before the owner completes its fill").isTrue();
+			long stolen = second.slots[0];
+			assertThat(last.next()).as("a helper can donate a disjoint suffix").isTrue();
+			assertThat(seen.add(third.slots[0])).isTrue();
+			if (chunked) {
+				int count;
+				while ((count = input.fill(batch)) > 0) {
+					for (int i = 0; i < count; i++) {
+						assertThat(seen.add(batch.get(0, i))).isTrue();
+					}
+				}
+			} else {
+				while (owner.next()) {
+					assertThat(seen.add(first.slots[0])).isTrue();
+				}
+			}
+			// The owner has already reused its buffer for a second batch.
+			assertThat(seen.add(stolen)).isTrue();
+			while (helper.next()) {
+				assertThat(seen.add(second.slots[0])).isTrue();
+			}
+			while (last.next()) {
+				assertThat(seen.add(third.slots[0])).isTrue();
+			}
+			assertThat(seen).hasSize(2 * batchSize).allMatch(id -> id > 0 && id <= 2 * batchSize);
+			assertThat(batches).hasValue(3);
+		} finally {
+			first.memoryScope.close();
+			second.memoryScope.close();
+			third.memoryScope.close();
+		}
+	}
+
+	@Test
+	void aggregateProducerPaysForTheCompleteRoot() throws Exception {
+		try (KernelFixture fixture = new KernelFixture()) {
+			set(fixture.previous, "rdf4j.lmdb.parallel.rangePartition.enabled", "false");
+			try (var owner = new NativeGroupIteration(fixture.source, fixture.join, fixture.row.layout,
+					new int[0], new AggregateSpec[] { AggregateSpec.star("n") }, false,
+					fixture.row.base, null, null, false, null);
+					var proposal = LmdbNativeParallelAggregation.propose(owner, fixture.join, fixture.row,
+							LmdbNativeAttemptMetrics.direct())) {
+				assertThat(proposal).isNotNull();
+				var root = (PatternPlan) fixture.join.children[0];
+				double scan = LmdbNativeCostVectors.pattern(root, fixture.row, 0L).expected(Feature.SCANNED_ROW);
+				assertThat(scan).isPositive();
+				var selected = FactorizedTail.select(fixture.join, fixture.row, owner.groupSlots, owner.aggregates,
+						LmdbNativeAttemptMetrics.direct());
+				var shape = LmdbNativeStaticPrior.ParallelShape.aggregate(fixture.join, fixture.row, 0L,
+						owner.groupSlots);
+				double speedup = LmdbNativeStaticPrior.parallelSpeedup(shape, 8);
+				assertThat(speedup).isGreaterThan(1D);
+				double full;
+				try {
+					full = (selected.tail == null
+							? LmdbNativePlanExecutionProfile.batchJoin(fixture.join, selected.derived, fixture.row, 0L)
+							: selected.tailWork(fixture.join.filters, fixture.row, false, shape.rowsOut(), 8))
+									.expected(Feature.SCANNED_ROW);
+				} finally {
+					if (selected.tail != null) {
+						selected.tail.discardUnopenedProbe();
+					}
+				}
+				assertThat(LmdbNativeStrategyProposal.quote(proposal).streaming().expected(Feature.SCANNED_ROW))
+						.as("a shared producer reads the complete root even with eight consumers")
+						.isGreaterThanOrEqualTo(scan + (full - scan) / speedup);
+			}
+		}
+	}
+
+	@Test
+	void anIndivisibleHeavyRangeCapsTheExpectedSpeedup() {
+		var heavy = mock(LmdbRootScanPartition.class);
+		var light = mock(LmdbRootScanPartition.class);
+		when(heavy.estimatedRows()).thenReturn(900L);
+		when(light.estimatedRows()).thenReturn(50L);
+		var partitions = new LmdbRootScanPartition[] { heavy, light, light };
+		var plan = NativeParallelSchedule.forRanges(partitions, 8);
+		assertThat(plan.workers()).isEqualTo(3);
+		assertThat(plan.limitSpeedup(3D)).isEqualTo(1000D / 900D);
+		assertThat(plan.limitSpeedup(1D)).isEqualTo(1D);
+		// Mixed metadata is unknown, so the worker count is the only valid cap.
+		when(light.estimatedRows()).thenReturn(-1L);
+		assertThat(NativeParallelSchedule.forRanges(partitions, 8).limitSpeedup(8D)).isEqualTo(3D);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void prefixDistinctQuotesLocalMembershipAndFinalUnion(boolean grouped) throws Exception {
+		try (KernelFixture fixture = new KernelFixture()) {
+			set(fixture.previous, "rdf4j.lmdb.parallel.rangePartition.enabled", "false");
+			double[] local = new double[2];
+			double[] union = new double[2];
+			for (int index = 0; index < 2; index++) {
+				AggregateSpec first = AggregateSpec.slot("n", 0, true, AggKind.COUNT);
+				AggregateSpec[] specs = index == 0 ? new AggregateSpec[] { first }
+						: new AggregateSpec[] { first, AggregateSpec.slot("m", 0, true, AggKind.COUNT) };
+				try (var owner = new NativeGroupIteration(fixture.source, fixture.join, fixture.row.layout,
+						grouped ? new int[] { 1 } : new int[0], specs, false, fixture.row.base, null, null, false,
+						null);
+						var proposal = LmdbNativeParallelAggregation.propose(owner, fixture.join, fixture.row,
+								LmdbNativeAttemptMetrics.direct())) {
+					var quote = LmdbNativeStrategyProposal.quote(proposal);
+					local[index] = quote.streaming().expected(Feature.DISTINCT_UPDATE);
+					union[index] = quote.startup().expected(Feature.DISTINCT_UPDATE);
+					assertThat(local[index]).as("each worker inserts prefix ids into its membership set").isPositive();
+					assertThat(union[index]).as("the coordinator unions partial sets").isPositive();
+				}
+			}
+			assertThat(local[1]).as("the same argument shares a membership channel").isEqualTo(local[0]);
+			assertThat(union[1]).isEqualTo(union[0]);
+		}
+	}
+
+	@Test
+	void anAggregateOnlyQuotesReadersForRealRanges() throws Exception {
+		try (KernelFixture fixture = new KernelFixture()) {
+			set(fixture.previous, "rdf4j.lmdb.parallel.rangePartition.enabled", "true");
+			var partitions = new LmdbRootScanPartition[] {
+					new LmdbRootScanPartition(0, new LmdbKeyRange(null, new byte[] { 1, 1, 1, 1 }, "posc")),
+					new LmdbRootScanPartition(0, new LmdbKeyRange(new byte[] { 1, 1, 1, 1 }, null, "posc")) };
+			doReturn(partitions).when(fixture.source)
+					.planRootScanPartitions(anyLong(), anyLong(), anyLong(),
+							anyLong(), anyInt());
+			try (var owner = new NativeGroupIteration(fixture.source, fixture.join, fixture.row.layout,
+					new int[0], new AggregateSpec[] { AggregateSpec.star("n") }, false,
+					fixture.row.base, null, null, false, null);
+					var proposal = LmdbNativeParallelAggregation.propose(owner, fixture.join, fixture.row,
+							LmdbNativeAttemptMetrics.direct())) {
+				assertThat(proposal).isNotNull();
+				assertThat(LmdbNativeStrategyProposal.quote(proposal).startup().expected(Feature.WORKER_START))
+						.as("only two raw ranges can be processed at once")
+						.isEqualTo(2D);
+			}
+		}
+	}
+
+	@Test
+	void failedWindowPlanningDoesNotLeakSiblingReadersOrPermits() throws Exception {
+		var source = new LmdbNativePackedParallelQuoteOwnershipTest.SnapshotSource();
+		var failure = new IllegalStateException("adjacency snapshot closed during window planning");
+		source.beforeWindowPlanning = () -> {
+			throw failure;
+		};
+		try (KernelFixture fixture = new KernelFixture(source);
+				var other = LmdbNativeParallelPipelines.tryReserveTasks(false, 6)) {
+			try (var proposal = fixture.rows(false)) {
+				assertThatThrownBy(proposal::open).isSameAs(failure);
+			}
+			try (var restored = LmdbNativeParallelPipelines.tryReserveTasks(false, 2)) {
+				assertThat(restored.grantedWorkers()).isEqualTo(2);
+			}
+			assertThat(source.closed.get()).isEqualTo(source.opened.get());
 		}
 	}
 
@@ -111,42 +338,148 @@ class LmdbNativeParallelCapacityQuoteTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void retainedCountsUseTheBoundAdjacencyProducer(boolean distinct) throws Exception {
+		try (KernelFixture fixture = new KernelFixture()) {
+			// Exercise the directory producer directly, independent of the packed projection candidate.
+			set(fixture.previous, LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY, "false");
+			var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+			var adjacency = mock(NativeLmdbQuerySource.NativeAdjacency.class);
+			doReturn(probe).when(fixture.source).newProbe();
+			doReturn(probe).when(fixture.source).newProbe(any());
+			when(probe.adjacency(1L, true)).thenReturn(adjacency);
+			when(probe.adjacency(2L, true)).thenReturn(adjacency);
+			when(adjacency.keyCount()).thenReturn(30_000L);
+			when(adjacency.quadCount()).thenReturn(90_000L);
+			AggregateSpec[] outputs = { distinct ? AggregateSpec.slot("n", 1, true, AggKind.COUNT)
+					: AggregateSpec.star("n") };
+			int[] groups = distinct ? new int[0] : new int[] { 1 };
+			for (boolean interpreted : new boolean[] { false, true }) {
+				var admission = LmdbNativeKernelExecution.aggregateAdmission(fixture.join, fixture.row, groups,
+						outputs, null, interpreted, false, true, null);
+				assertThat(admission).isNotNull();
+				for (boolean parallel : new boolean[] { false, true }) {
+					var plan = admission.physicalPlan(fixture.join, fixture.row, parallel, parallel ? 3 : 1);
+					assertThat(plan).as(
+							"count over bound adjacency probes must price the kernel traversal %s parallel=%s interpreted=%s",
+							admission.lowered().kernel.shapeKey(), parallel, interpreted)
+							.isNotNull();
+					assertThat(plan.producer()).isInstanceOf(NativeAggregateKernelInput.class);
+					var work = plan.producer().quote(fixture.row);
+					assertThat(work).isNotNull();
+					assertThat(work.extra().expected(Feature.WORKER_START)).isEqualTo(parallel ? 3D : 0D);
+				}
+			}
+		}
+	}
+
+	@Test
+	void aGroupedDistinctKeyContributesItsDomainOnlyOnce() {
+		var source = new StatsSource(90_000L).predicate(1L, 300D, 300L).predicateByObject(1L, 9_000D, 10L);
+		RowState state = row(source);
+		try {
+			var input = edge(0, 1L, 1, 90_000D);
+			assertThat(LmdbNativeStaticPrior.ParallelShape.groupRows(input, state, 0L, new int[] { 0, 1, 0 }, 90_000D))
+					.isEqualTo(3_000D);
+		} finally {
+			state.memoryScope.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void weightedCountsProbeOncePerRunBeforeAnExistenceTest(boolean negated) throws Exception {
+		try (KernelFixture fixture = new KernelFixture()) {
+			var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+			var view = mock(NativeLmdbQuerySource.NativeAdjacency.class);
+			doReturn(probe).when(fixture.source).newProbe(any());
+			doReturn(OptionalLong.of(negated ? 0L : 30_000L)).when(fixture.source)
+					.adjacencyKeyDomainCardinality(3L, true);
+			when(probe.adjacency(1L, true)).thenReturn(view);
+			when(probe.adjacency(2L, true)).thenReturn(view);
+			when(view.keyCount()).thenReturn(30_000L);
+			when(view.quadCount()).thenReturn(90_000L);
+			var root = new EnumerateAdjKeys(0, 0, 1);
+			var inner = new Probe(1, Operand.col(0), 2);
+			var witness = new Exists(negated, List.of(new Probe(2, Operand.col(0), 3)));
+			var count = new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() },
+					null, OutputMods.none());
+			var kernel = new Kernel(4, List.of(root, inner, witness), count);
+			assertThat(kernel.countPlan.weights().run(root)).isTrue();
+			assertThat(kernel.countPlan.weights().run(inner)).isTrue();
+			var bindings = new LmdbNativeKernelBindings(
+					new AdjacencyRequest[] { new AdjacencyRequest(1L, true, true),
+							new AdjacencyRequest(2L, true, false), new AdjacencyRequest(3L, true, false) },
+					new long[0], new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
+					new LmdbNativeKernelBindings.FilterHook[0], new int[] { 0, 1, 2, -1 }, List.of());
+			var lowered = new LmdbNativeKernelLowering.Lowered(kernel, bindings);
+			for (boolean interpreted : new boolean[] { false, true }) {
+				for (boolean parallel : new boolean[] { false, true }) {
+					var producer = new NativeAggregateKernelInput(fixture.join, lowered, interpreted, parallel,
+							parallel ? 3 : 1, NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, false, null);
+					var work = producer.quote(fixture.row);
+					assertThat(work.input().rows()).as("one update carries both multiplicities").isEqualTo(30_000D);
+					assertThat(work.input().operations().expected(Feature.MEMBERSHIP_TEST)).isEqualTo(60_000D);
+					assertThat(work.input().operations().expected(Feature.SCANNED_ROW)).isEqualTo(30_000D);
+					assertThat(work.extra().expected(interpreted ? Feature.INTERPRETED_ROW : Feature.GENERATED_ROW))
+							.isEqualTo(30_000D);
+				}
+			}
+		}
+	}
+
+	@Test
+	void scanKernelCannotPriceMoreWorkersThanTheRangeCeiling() throws Exception {
+		try (KernelFixture fixture = new KernelFixture()) {
+			PatternPlan scan = edge(0, 1L, 0, 90_000D);
+			doReturn(OptionalLong.of(2L)).when(fixture.source)
+					.rootScanPartitionCountUpperBound(
+							anyLong(), anyLong(), anyLong(), anyLong(), anyInt());
+			assertKernelWorkers(fixture, scan);
+		}
+	}
+
 	@Test
 	void anAggregateKernelQuoteUsesTheAvailableWorkerGroup() throws Exception {
 		try (KernelFixture fixture = new KernelFixture();
 				LmdbNativeParallelPipelines.TaskReservation other = LmdbNativeParallelPipelines.tryReserveTasks(false,
 						6)) {
-			AggregateSpec[] aggregates = { AggregateSpec.star("n") };
-			NativeGroupIteration owner = new NativeGroupIteration(fixture.source, fixture.join, fixture.row.layout,
-					new int[0], aggregates, false, fixture.row.base, null, null, false, null);
-			Map<String, LmdbNativeCostQuote> quotes = new LinkedHashMap<>();
-			try (owner) {
-				owner.offerCandidates(fixture.row, LmdbNativeAttemptMetrics.direct(), fixture.join,
-						new LmdbNativeCandidateOffers<>() {
-							@Override
-							LmdbNativeCandidateOffers<List<BindingSet>> offer(Proposer<List<BindingSet>> proposer)
-									throws java.io.IOException {
-								try (LmdbNativeStrategyProposal<List<BindingSet>> proposal = proposer.propose()) {
-									if (proposal != null) {
-										quotes.put(proposal.tag, LmdbNativeStrategyProposal.quote(proposal));
-									}
-								}
-								return this;
-							}
+			assertKernelWorkers(fixture, fixture.join);
+		}
+	}
 
-							@Override
-							LmdbNativeCandidateOffers<List<BindingSet>> terminalFallback(
-									Proposer<List<BindingSet>> proposer) {
-								return this;
+	private static void assertKernelWorkers(KernelFixture fixture, SlotPlan input) throws Exception {
+		AggregateSpec[] aggregates = { AggregateSpec.star("n") };
+		NativeGroupIteration owner = new NativeGroupIteration(fixture.source, input, fixture.row.layout,
+				new int[0], aggregates, false, fixture.row.base, null, null, false, null);
+		Map<String, LmdbNativeCostQuote> quotes = new LinkedHashMap<>();
+		try (owner) {
+			owner.offerCandidates(fixture.row, LmdbNativeAttemptMetrics.direct(), input,
+					new LmdbNativeCandidateOffers<>() {
+						@Override
+						LmdbNativeCandidateOffers<List<BindingSet>> offer(Proposer<List<BindingSet>> proposer)
+								throws java.io.IOException {
+							try (LmdbNativeStrategyProposal<List<BindingSet>> proposal = proposer.propose()) {
+								if (proposal != null) {
+									quotes.put(proposal.tag, LmdbNativeStrategyProposal.quote(proposal));
+								}
 							}
-						});
-				LmdbNativeCostQuote quote = quotes.get(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED);
-				assertThat(quote).as("interpreted parallel aggregate is independently offered").isNotNull();
-				assertThat(quote.startup().expected(Feature.WORKER_START)).isEqualTo(2D);
-				assertThat(fixture.probes.get()).isZero();
-			} finally {
-				owner.aggContext.close();
-			}
+							return this;
+						}
+
+						@Override
+						LmdbNativeCandidateOffers<List<BindingSet>> terminalFallback(
+								Proposer<List<BindingSet>> proposer) {
+							return this;
+						}
+					});
+			LmdbNativeCostQuote quote = quotes.get(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED);
+			assertThat(quote).as("interpreted parallel aggregate is independently offered").isNotNull();
+			assertThat(quote.startup().expected(Feature.WORKER_START)).isEqualTo(2D);
+			assertThat(fixture.probes.get()).isZero();
+		} finally {
+			owner.aggContext.close();
 		}
 	}
 
@@ -180,8 +513,8 @@ class LmdbNativeParallelCapacityQuoteTest {
 						}).withParallelReservation(reservation)) {
 			assertThat(reservation.grantedWorkers()).isEqualTo(2);
 			LmdbNativeCostQuote quote = LmdbNativeStrategyProposal.quote(proposal);
-			assertThat(quote.startup().expected(Feature.SCANNED_ROW)).isEqualTo(7D);
-			assertThat(quote.streaming().high(Feature.SCANNED_ROW))
+			assertThat(quote.startup().expected(Feature.INTERPRETED_ROW)).isEqualTo(7D);
+			assertThat(quote.streaming().high(Feature.INTERPRETED_ROW))
 					.isGreaterThanOrEqualTo(LmdbNativeCostQuote.UNBOUNDED_COUNT);
 			assertThat(quote.startup().expected(Feature.WORKER_START)).isEqualTo(2D);
 			assertThat(quote.streaming().expected(Feature.WORKER_START)).isZero();
@@ -296,6 +629,30 @@ class LmdbNativeParallelCapacityQuoteTest {
 					System.setProperty(key, value);
 				}
 			});
+		}
+	}
+
+	@Test
+	void anInlineMorselProducerCannotDivideItsRootScanAmongWorkers() throws Exception {
+		try (KernelFixture fixture = new KernelFixture()) {
+			set(fixture.previous, "rdf4j.lmdb.parallel.rangePartition.enabled", "false");
+			NativeRowsStep step = new NativeRowsStep(fixture.source, fixture.join, fixture.row.layout,
+					new int[] { 0, 1, 2 }, new String[] { "s", "a", "b" }, false, new int[0], new boolean[0],
+					0L, -1L, false, null, null, null, Set.of(), null, null);
+			var order = LmdbNativeFactorizedRows.selectFactorizedOrder(fixture.join, 0L, 0L, 1);
+			var root = (PatternPlan) order.order[0];
+			var full = LmdbNativePlanExecutionProfile.batchJoin(fixture.join, order, fixture.row, 0L);
+			var scan = LmdbNativeCostVectors.pattern(root, fixture.row, 0L);
+			double speedup = LmdbNativeStaticPrior.parallelSpeedup(
+					LmdbNativeStaticPrior.ParallelShape.rows(fixture.join, fixture.row, 0L), 8);
+			assertThat(speedup).isGreaterThan(1D);
+			try (var proposal = LmdbNativeParallelPipelines.propose(step, fixture.row)) {
+				var actual = LmdbNativeStrategyProposal.quote(proposal).total();
+				assertThat(scan.expected(Feature.SCANNED_ROW)).isPositive();
+				assertThat(actual.expected(Feature.SCANNED_ROW)).isGreaterThanOrEqualTo(
+						scan.expected(Feature.SCANNED_ROW) +
+								(full.expected(Feature.SCANNED_ROW) - scan.expected(Feature.SCANNED_ROW)) / speedup);
+			}
 		}
 	}
 

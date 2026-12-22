@@ -64,6 +64,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
@@ -124,9 +125,15 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	private boolean noneCheckpointAdded;
 	private boolean noneCheckpointRemoved;
 	private SailSource.FlushBatch flushBatch;
+	private Supplier<SailSource.FlushBatch> privateCommit;
 	private Boolean frozenTransaction;
 	private boolean frozenCommitConfirmed;
 	private DefaultSailChangedEvent frozenCommittedEvent;
+
+	boolean hasFrozenWriteBatch() {
+		WriteAttempt attempt = writeAttempt;
+		return flushBatch != null && attempt != null && attempt.isolation() != IsolationLevels.NONE;
+	}
 
 	/** Consume the event before acknowledgement can invoke cleanup delegates or reentrant user callbacks. */
 	void recordFrozenCommit(SailSource.FlushBatch batch) {
@@ -223,7 +230,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	}
 
 	private boolean replayTransactionStart;
-	private boolean transactionWriteAttempted;
+	private volatile boolean transactionWriteAttempted;
 	private boolean transactionObserved;
 	private boolean transactionReplayable = true;
 	private boolean transactionFinished;
@@ -239,6 +246,17 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 	WriteAttempt writeAttempt() {
 		return writeAttempt;
+	}
+
+	boolean canReleaseMutationDataset(LmdbSailStore.ReadAttemptLease expected) {
+		WriteAttempt attempt = writeAttempt;
+		return transactionAdmissionLease == expected && attempt != null
+				&& (attempt.isolation() == IsolationLevels.READ_COMMITTED
+						|| attempt.isolation() == IsolationLevels.SNAPSHOT_READ);
+	}
+
+	boolean releaseIdleMutationDataset(LmdbSailStore.ReadAttemptLease expected, LmdbSailStore.ReadViewLease view) {
+		return tryReleaseIdleMutationDatasets(() -> !view.isClosed() && canReleaseMutationDataset(expected));
 	}
 
 	boolean ownsWriteAttempt(WriteAttempt attempt) {
@@ -310,11 +328,27 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		synchronized (repositoryValueIterations) {
 			if (!repositoryExposureClosed) {
 				repositoryValueIterations.add(exposure);
-				return super.registerIteration(exposure);
+				var registered = super.registerIteration(exposure);
+				return exposure.canProject() ? new ProjectedIteration<>(registered, exposure) : registered;
 			}
 		}
 		exposure.close();
 		throw new SailException("Cannot expose values from a closed LMDB connection");
+	}
+
+	/** The registered iteration remains responsible for connection shutdown and abandoned-result cleanup. */
+	private static final class ProjectedIteration<T> extends IterationWrapper<T> implements Utf8BindingSet.Source {
+		private final RepositoryValueIteration<T> exposure;
+
+		ProjectedIteration(CloseableIteration<T> registered, RepositoryValueIteration<T> exposure) {
+			super(registered);
+			this.exposure = exposure;
+		}
+
+		@Override
+		public void enableUtf8Results() {
+			exposure.enableUtf8Results();
+		}
 	}
 
 	@Override
@@ -427,6 +461,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				}
 			}
 			super.startTransactionInternal();
+			privateCommit = null;
 			frozenTransaction = null;
 			transactionReadView = null;
 			noneCheckpointPublished = false;
@@ -448,6 +483,10 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	@Override
 	protected void prepareInternal() throws SailException {
 		lmdbStore.getBackingStore().checkWriterTransaction(this);
+		LmdbSailStore.ReadAttemptLease admission = transactionAdmissionLease;
+		if (admission != null) {
+			admission.beginPrepare();
+		}
 		// Public transaction operations after prepare are restricted to commit, rollback, and close. Seal the retryable
 		// attempt after SHACL validation but before branch preparation can retain publication or cleanup locks. Closing
 		// the paired read snapshot releases its native handles. Shared lazy value identity, branch changes, and
@@ -504,6 +543,14 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					&& FrozenReplayCoverage.supports(getTransactionInferredRoot());
 		}
 		if (frozenTransaction && flushBatch == null) {
+			LmdbSailStore backing = lmdbStore.getBackingStore();
+			if (writeAttempt != null && writeAttempt.isolation() != IsolationLevels.NONE
+					&& backing.getTripleStore().hasPrivateWriteCapacity() && source.writePreflightGroup() == backing) {
+				privateCommit = preparePrivateAdditions(source, 999, () -> backing.canBorrowAdditions(this));
+				if (privateCommit != null) {
+					return;
+				}
+			}
 			flushBatch = source.freezeForFlush();
 		}
 		super.prepareTransaction(source);
@@ -519,7 +566,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			return;
 		}
 		if (flushBatch == null) {
-			flushBatch = source.freezeForFlush();
+			flushBatch = privateCommit == null ? source.freezeForFlush() : privateCommit.get();
 		}
 		flushAndCommitWithRetry(flushBatch);
 	}
@@ -607,8 +654,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		finishReadAttempt();
 		try {
 			// Decided once: nothing can be buffered between this check and the branches being closed below.
-			commitWithoutPublication = flushBatch == null && transactionHasNothingToPublish();
-			if (flushBatch != null || commitWithoutPublication) {
+			commitWithoutPublication = privateCommit == null && flushBatch == null && transactionHasNothingToPublish();
+			if (privateCommit != null || flushBatch != null || commitWithoutPublication) {
 				super.commitInternal();
 			} else {
 				// NONE uses its existing checkpoint publication rather than a frozen statement graph.
@@ -634,6 +681,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			frozenCommitConfirmed = false;
 			frozenCommittedEvent = null;
 			flushBatch = null;
+			privateCommit = null;
 			frozenTransaction = null;
 			commitWithoutPublication = false;
 			// Base isActive remains true until commitInternal returns; queued aliases must already be revoked.
@@ -678,34 +726,79 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		lmdbStore.notifySailChanged(committedEvent);
 	}
 
+	@FunctionalInterface
+	private interface RollbackStep {
+		void run(LmdbStoreConnection connection, WriteAttempt attempt);
+	}
+
+	// Keep the cleanup order fixed without capturing the connection in a new array of callbacks on every abort.
+	private static final RollbackStep[] ROLLBACK_STEPS = {
+			(c, attempt) -> c.finishReadAttempt(),
+			(c, attempt) -> c.releaseFlushBatch(),
+			(c, attempt) -> {
+				if (needsNoneCleanup(attempt)) {
+					c.lmdbStore.getBackingStore().rollbackInitialRunImport(c);
+				}
+			},
+			(c, attempt) -> {
+				if (needsNoneCleanup(attempt)) {
+					c.lmdbStore.getBackingStore().discardNonePending(c);
+				}
+			},
+			(c, attempt) -> c.lmdbStore.getBackingStore().rollback(c),
+			(c, attempt) -> c.rollbackBranches(),
+			(c, attempt) -> c.lmdbStore.getBackingStore().completeWriterRollback(c),
+			(c, attempt) -> {
+				if (needsNoneCleanup(attempt)) {
+					c.lmdbStore.getBackingStore().finishInitialNoneImport(c, attempt);
+				}
+			},
+			(c, attempt) -> c.releaseTransactionReadView(),
+			(c, attempt) -> {
+				if (c.txnLock != null && c.txnLock.isActive()) {
+					c.txnLock.release();
+				}
+			},
+			(c, attempt) -> c.releaseAdjacencyWrite(),
+			(c, attempt) -> c.completeTransactionAdmission(),
+			(c, attempt) -> c.lmdbStore.getBackingStore().rebuildAfterInitialNoneImport(),
+			(c, attempt) -> c.notifyNoneCheckpointRollback()
+	};
+
+	// A failed commit can already have cleared its attempt. In that case keep every cleanup step.
+	private static boolean needsNoneCleanup(WriteAttempt attempt) {
+		return attempt == null || attempt.isolation() == IsolationLevels.NONE;
+	}
+
+	private void releaseFlushBatch() {
+		SailSource.FlushBatch batch = flushBatch;
+		flushBatch = null;
+		privateCommit = null;
+		frozenTransaction = null;
+		if (batch != null) {
+			batch.close();
+		}
+	}
+
+	private void rollbackBranches() {
+		super.rollbackInternal();
+	}
+
 	@Override
 	protected void rollbackInternal() throws SailException {
 		WriteAttempt rollbackAttempt = writeAttempt != null ? writeAttempt
 				: lmdbStore.getBackingStore().failedWriterAttempt(this);
 		try (SailClosable writerOwner = lmdbStore.getBackingStore().enterWriterOwner(this)) {
-			// Every cleanup step, including notification of an already committed NONE prefix, must run even
-			// when native abort or branch retirement fails. Preserve the first failure and suppress later ones.
-			closeResources(null, this::finishReadAttempt, () -> {
-				SailSource.FlushBatch batch = flushBatch;
-				flushBatch = null;
-				frozenTransaction = null;
-				if (batch != null) {
-					batch.close();
+			// A failed abort must still release every resource and notify any committed NONE prefix.
+			Throwable failure = null;
+			for (RollbackStep step : ROLLBACK_STEPS) {
+				try {
+					step.run(this, rollbackAttempt);
+				} catch (RuntimeException | Error cleanup) {
+					failure = retainCleanupFailure(failure, cleanup);
 				}
-			},
-					() -> lmdbStore.getBackingStore().rollbackInitialRunImport(this),
-					() -> lmdbStore.getBackingStore().discardNonePending(this),
-					() -> lmdbStore.getBackingStore().rollback(this), super::rollbackInternal,
-					() -> lmdbStore.getBackingStore().completeWriterRollback(this),
-					() -> lmdbStore.getBackingStore().finishInitialNoneImport(this, rollbackAttempt),
-					this::releaseTransactionReadView,
-					() -> {
-						if (txnLock != null && txnLock.isActive()) {
-							txnLock.release();
-						}
-					}, this::releaseAdjacencyWrite, this::completeTransactionAdmission,
-					() -> lmdbStore.getBackingStore().rebuildAfterInitialNoneImport(),
-					this::notifyNoneCheckpointRollback);
+			}
+			throwCleanupFailure(failure);
 		}
 	}
 
@@ -1176,6 +1269,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		 * thread writes and reads it; see {@link ReplayableIteration#pullRepositoryRow()}.
 		 */
 		private RepositoryValueIteration<?> directPull;
+		private ValueStore.Utf8Projection utf8;
+
 		/**
 		 * While set, {@link #next()} hands out a native row as its producer made it, and the repository pull that set
 		 * it captures the rows it took together through {@link #captureAhead}. Only the pulling thread writes and reads
@@ -1197,9 +1292,16 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				if (deferCapture) {
 					return row;
 				}
-				RepositoryValueIteration<?> direct = directPull;
-				if (direct != null && !direct.isClosed()
-						|| RepositoryValueIteration.capturesRepositoryProjection(this)) {
+				var owner = directPull != null ? directPull : RepositoryValueIteration.projectionOwner(this);
+				if (owner != null && !owner.isClosed()) {
+					if (owner.utf8Results()) {
+						if (utf8 == null) {
+							utf8 = new ValueStore.Utf8Projection();
+						}
+						if (utf8.capture(nativeRow, valueScope)) {
+							return row;
+						}
+					}
 					nativeRow.captureRepositoryAndDetach(valueScope, scratch);
 				} else {
 					nativeProjection = true;
@@ -1233,6 +1335,13 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				while (end < to && rows[end] instanceof NativeProjectedBindingSet) {
 					end++;
 				}
+				if (utf8 != null) {
+					int captured = utf8.capture(nativeRow, rows, index, end, valueScope);
+					if (captured > 0) {
+						index += captured;
+						continue;
+					}
+				}
 				index += NativeProjectedBindingSet.captureRepositoryBatch(rows, index, end, valueScope, scratch);
 				if (index < end) {
 					if (index == from) {
@@ -1247,6 +1356,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 		@Override
 		protected void handleClose() {
+			utf8 = null;
 			scratch.close();
 			super.handleClose();
 		}
@@ -3401,31 +3511,41 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 	private void markTransactionWriteAttempted() {
 		verifyMutationAdmission();
-		LmdbSailStore backing = lmdbStore.getBackingStore();
-		if (valueCleanupAdmissionGate != null && !backing.hasValueCleanupProducer(this)) {
-			lockValueCleanupAdmission();
-			try {
-				boolean mayWait;
-				synchronized (readAttemptLock) {
-					mayWait = !transactionObserved && activeReadOperations == 0 && activeReadCreations == 0
-							&& operationReadAttempts.isEmpty() && replayableIterations.isEmpty();
-				}
-				synchronized (readViewLock) {
-					mayWait &= transactionReadView == null;
-				}
-				// Keep concurrent reads on this same connection from opening a new native view during the wait.
-				// Existing views require nonblocking admission; no writer/publication ownership is acquired here.
-				backing.admitValueCleanupProducer(this, mayWait);
-			} finally {
-				valueCleanupAdmissionGate.unlock();
-			}
-		}
 		LmdbSailStore.ReadAttemptLease admission = transactionAdmissionLease;
+		if (valueCleanupAdmissionGate != null && (admission == null || !admission.cleanupProducerAdmitted())) {
+			admitValueCleanupProducer(admission);
+		}
 		if (admission != null) {
 			admission.markWriteIntent();
 		}
-		synchronized (readAttemptLock) {
-			transactionWriteAttempted = true;
+		// Only the first transition must serialize with the read replay decision. Admission above
+		// still runs on every mutation, including after a growth episode or a concurrent close.
+		if (!transactionWriteAttempted) {
+			synchronized (readAttemptLock) {
+				transactionWriteAttempted = true;
+			}
+		}
+	}
+
+	private void admitValueCleanupProducer(LmdbSailStore.ReadAttemptLease admission) {
+		lockValueCleanupAdmission();
+		try {
+			if (admission != null && admission.cleanupProducerAdmitted()) {
+				return;
+			}
+			boolean mayWait;
+			synchronized (readAttemptLock) {
+				mayWait = !transactionObserved && activeReadOperations == 0 && activeReadCreations == 0
+						&& operationReadAttempts.isEmpty() && replayableIterations.isEmpty();
+			}
+			synchronized (readViewLock) {
+				mayWait &= transactionReadView == null;
+			}
+			// Keep concurrent reads on this same connection from opening a new native view during the wait.
+			// Existing views require nonblocking admission; no writer/publication ownership is acquired here.
+			lmdbStore.getBackingStore().admitValueCleanupProducer(this, mayWait);
+		} finally {
+			valueCleanupAdmissionGate.unlock();
 		}
 	}
 
@@ -3484,20 +3604,30 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			try {
 				resource.run();
 			} catch (RuntimeException | Error cleanup) {
-				if (failure == null) {
-					failure = cleanup;
-				} else if (failure != cleanup) {
-					failure.addSuppressed(cleanup);
-				}
+				failure = retainCleanupFailure(failure, cleanup);
 			}
 		}
 		if (primary == null) {
-			if (failure instanceof Error error) {
-				throw error;
-			}
-			if (failure != null) {
-				throw (RuntimeException) failure;
-			}
+			throwCleanupFailure(failure);
+		}
+	}
+
+	private static Throwable retainCleanupFailure(Throwable failure, Throwable cleanup) {
+		if (failure == null) {
+			return cleanup;
+		}
+		if (failure != cleanup) {
+			failure.addSuppressed(cleanup);
+		}
+		return failure;
+	}
+
+	private static void throwCleanupFailure(Throwable failure) {
+		if (failure instanceof Error error) {
+			throw error;
+		}
+		if (failure != null) {
+			throw (RuntimeException) failure;
 		}
 	}
 

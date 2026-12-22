@@ -16,6 +16,7 @@ import java.util.IdentityHashMap;
 import java.util.Set;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
@@ -29,14 +30,21 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 
-/** Scalar work shared by cursor and generated plans, whose BIND hooks use the same value evaluators. */
+/** Scalar work shared by cursor and generated plans, whose hooks use the same expression evaluators. */
 final class NativeScalarCosts {
 	/** A native producer executes its own callbacks; outer kernel hook elimination does not apply inside it. */
-	record Execution(Predicate<CopyBinding> copies, Set<SlotPlan> nativePlans) {
-		static final Execution ALL = new Execution(copy -> true, Set.of());
+	record Execution(Predicate<CopyBinding> copies, Predicate<NativeBooleanFilter> filters, Set<SlotPlan> nativePlans,
+			boolean preserveAliasOrder) {
+		static final Execution ALL = new Execution(copy -> true, filter -> true, Set.of(), false);
 
 		Execution at(SlotPlan plan) {
 			return nativePlans.contains(plan) ? ALL : this;
+		}
+
+		SlotPlan aliasPlan(NativeAliasJoinPlan alias, RowState row, long mask) {
+			// Aggregate lowering deliberately keeps the original alias order. A delegated native producer
+			// restores ALL at its boundary and makes the ordinary cursor's own guarded choice instead.
+			return preserveAliasOrder ? alias.original : alias.select(row, mask);
 		}
 	}
 
@@ -71,11 +79,61 @@ final class NativeScalarCosts {
 		return total;
 	}
 
+	/** Expression work beyond the predicate dispatch already charged by the cursor or physical operator. */
+	static LmdbNativeCostVector additionalFilter(NativeBooleanFilter filter) {
+		return describedFilter(filter).features();
+	}
+
+	static LmdbNativeCostVector additionalFilter(NativeBooleanFilter filter,
+			Predicate<NativeBooleanFilter> included) {
+		if (included.test(filter)) {
+			return additionalFilter(filter);
+		}
+		filter = NativeFilterLease.inspect(filter);
+		if (filter instanceof RecordingNativeBooleanFilter recording) {
+			return additionalFilter(recording.delegate, included);
+		}
+		if (filter instanceof NegatedNativeBooleanFilter negated) {
+			return additionalFilter(negated.delegate, included);
+		}
+		if (filter instanceof BooleanCombinationFilter combination) {
+			// A lowered boolean node can retain only one operand as a callback. Its own operation belongs to IR.
+			return additionalFilter(combination.left, included).plus(additionalFilter(combination.right, included));
+		}
+		return LmdbNativeCostVector.zero();
+	}
+
+	private static ScalarWork describedFilter(NativeBooleanFilter filter) {
+		// Read metadata before unwrapping: a PlannedNativeBooleanFilter may own the expression description.
+		ScalarWork described = filter.scalarWork();
+		if (described != null) {
+			return described;
+		}
+		filter = NativeFilterLease.inspect(filter);
+		if (filter instanceof RecordingNativeBooleanFilter recording) {
+			return describedFilter(recording.delegate);
+		}
+		if (filter instanceof NegatedNativeBooleanFilter negated) {
+			ScalarWork operand = describedFilter(negated.delegate);
+			return new ScalarWork(1D + operand.operators(), operand.decodedSlots(), operand.variableWork(),
+					operand.textSlots());
+		}
+		if (filter instanceof BooleanCombinationFilter combination) {
+			return describedFilter(combination.left).booleanCombination(describedFilter(combination.right));
+		}
+		if (filter instanceof StatementPatternExistsFilter || filter instanceof ExistsFilter) {
+			// Witness tuple work is priced separately; it must not hide a typed sibling in a boolean expression.
+			return new ScalarWork(0D, 0L, false, 0L);
+		}
+		// As with an opaque BIND closure, the dispatch is known but its callback has no proved operation ceiling.
+		return new ScalarWork(0D, 0L, true, 0L);
+	}
+
 	/** Typed leaf work can be composed without copying the algebra of a boolean subtree. */
-	record ScalarWork(double operators, long decodedSlots, boolean variableWork) {
+	record ScalarWork(double operators, long decodedSlots, boolean variableWork, long textSlots) {
 		ScalarWork booleanCombination(ScalarWork right) {
 			return new ScalarWork(1D + operators + right.operators, decodedSlots | right.decodedSlots,
-					variableWork || right.variableWork);
+					variableWork || right.variableWork, textSlots | right.textSlots);
 		}
 
 		LmdbNativeCostVector features() {
@@ -93,7 +151,7 @@ final class NativeScalarCosts {
 		return scalar == null ? null : analyze(scalar, true);
 	}
 
-	private static LmdbNativeCostVector expression(NativeScalarPlan scalar) {
+	static LmdbNativeCostVector expression(NativeScalarPlan scalar) {
 		return analyze(scalar, false).features();
 	}
 
@@ -101,6 +159,7 @@ final class NativeScalarCosts {
 		class Operations extends AbstractQueryModelVisitor<RuntimeException> {
 			double operators;
 			long decodedSlots;
+			long textSlots;
 			boolean variableWork;
 			int lexicalDepth;
 
@@ -125,6 +184,9 @@ final class NativeScalarCosts {
 					Integer slot = scalar.slotMapping().get(variable.getName());
 					if (slot != null) {
 						decodedSlots |= 1L << slot;
+						if (readsText(variable.getParentNode())) {
+							textSlots |= 1L << slot;
+						}
 					}
 				}
 				super.meetNode(node);
@@ -142,7 +204,23 @@ final class NativeScalarCosts {
 		}
 		Operations operations = new Operations();
 		scalar.expression().visit(operations);
-		return new ScalarWork(operations.operators, operations.decodedSlots, operations.variableWork);
+		return new ScalarWork(operations.operators, operations.decodedSlots, operations.variableWork,
+				operations.textSlots);
+	}
+
+	/** The decode estimate also includes numeric functions. Only a direct lexical operand justifies finer scans. */
+	private static boolean readsText(QueryModelNode parent) {
+		if (parent instanceof Str || parent instanceof Regex) {
+			return true;
+		}
+		if (!(parent instanceof FunctionCall call)) {
+			return false;
+		}
+		// The scheduler separately requires a pure plan, which rejects unrecognized and replaced functions.
+		String uri = call.getURI();
+		return FN.CONTAINS.stringValue().equals(uri) || FN.STARTS_WITH.stringValue().equals(uri)
+				|| FN.ENDS_WITH.stringValue().equals(uri) || FN.STRING_LENGTH.stringValue().equals(uri)
+				|| FN.LOWER_CASE.stringValue().equals(uri) || FN.UPPER_CASE.stringValue().equals(uri);
 	}
 
 	static LmdbNativeCostVector forInput(LmdbNativeCostVector work, SlotPlan input, RowState row, long mask) {
@@ -174,7 +252,7 @@ final class NativeScalarCosts {
 	}
 
 	static Execution execution(LmdbNativeKernelBindings.BindHook[] hooks) {
-		return new Execution(executedCopies(hooks), Set.of());
+		return new Execution(executedCopies(hooks), filter -> true, Set.of(), false);
 	}
 
 	static Execution execution(LmdbNativeKernelBindings bindings) {
@@ -182,7 +260,20 @@ final class NativeScalarCosts {
 		for (LmdbNativeKernelBindings.PlanRequest request : bindings.planRequests) {
 			nativePlans.add(request.plan);
 		}
-		return new Execution(executedCopies(bindings.bindHooks), Collections.unmodifiableSet(nativePlans));
+		Set<NativeBooleanFilter> filters = Collections.newSetFromMap(new IdentityHashMap<>());
+		for (LmdbNativeKernelBindings.FilterHook hook : bindings.filterHooks) {
+			filters.add(NativeFilterLease.inspect(hook.source.filter));
+		}
+		for (MaskedFilter filter : bindings.residualFilters) {
+			filters.add(NativeFilterLease.inspect(filter.filter));
+		}
+		for (MaskedFilter filter : bindings.kernelResiduals) {
+			filters.add(NativeFilterLease.inspect(filter.filter));
+		}
+		return new Execution(executedCopies(bindings.bindHooks),
+				filter -> filters.contains(NativeFilterLease.inspect(filter)),
+				Collections.unmodifiableSet(nativePlans),
+				bindings.groupLayout != null);
 	}
 
 	static Predicate<CopyBinding> executedCopies(LmdbNativeKernelBindings.BindHook[] hooks) {
@@ -205,13 +296,38 @@ final class NativeScalarCosts {
 	private static LmdbNativeCostVector additionalForPlan(SlotPlan plan, RowState row, long mask,
 			Execution execution) {
 		execution = execution.at(plan);
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			// The native cursor retains ownership of every callback in both children and in its conditions.
+			return additionalForPlan(check.left, row, mask, Execution.ALL)
+					.plus(forInput(optionalConditionProbe(check, row, mask), check.left, row, mask));
+		}
+		if (plan instanceof MultiValuePatternPlan multi) {
+			return LmdbNativeMultiValueCosts.scalar(multi, row, mask, execution);
+		}
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			JoinPlan ordered = keyed.orderedFallback(row);
+			return additionalForPlan(ordered == null ? keyed.probe : ordered, row, mask, Execution.ALL);
+		}
+		if (plan instanceof OrderedUnionPlan union) {
+			return additionalForPlan(union.left, row, mask, Execution.ALL)
+					.plus(additionalForPlan(union.right, row, mask, Execution.ALL));
+		}
+		if (plan instanceof EntryBindingCompatibilityPlan entry) {
+			return additionalForPlan(entry.arg, row, mask & ~entry.restoredMask, execution);
+		}
+		if (plan instanceof DrainGuardPlan guard) {
+			var drain = guard.drainCost(row, mask);
+			return additionalForPlan(guard.delegate, row, mask, Execution.ALL)
+					.plus(drain.apply(additionalForPlan(guard.drained, row, drain.mask(), Execution.ALL)));
+		}
 		if (plan instanceof ExtensionPlan extension) {
 			LmdbNativeCostVector copies = additionalCopies(extension.copies, execution.copies());
 			return additionalForPlan(extension.arg, row, mask, execution)
 					.plus(forInput(copies, extension.arg, row, mask));
 		}
 		if (plan instanceof FilterPlan filter) {
-			return additionalForPlan(filter.arg, row, mask, execution);
+			return additionalForPlan(filter.arg, row, mask, execution)
+					.plus(forInput(additionalFilter(filter.filter, execution.filters()), filter.arg, row, mask));
 		}
 		if (plan instanceof RowDistinctPlan distinct) {
 			return additionalForPlan(distinct.arg, row, mask, execution);
@@ -224,19 +340,46 @@ final class NativeScalarCosts {
 			return join(join.left, join.right, row, mask, execution);
 		}
 		if (plan instanceof LeftJoinPlan join) {
-			return join(join.left, join.right, row, mask, execution);
+			if (join.lexicalSharedSlots != null && join.lexicalProblemSlots == null) {
+				return additionalForPlan(join.left, row, mask, execution)
+						.plus(additionalForPlan(join.right, row, mask, execution));
+			}
+			long leftMask = join.leftBoundMask(row, mask);
+			LmdbNativeCostVector probes = additionalForPlan(join.right, row, join.rightBoundMask(mask), execution);
+			if (join.hasIndependentRetry(row, mask)) {
+				probes = probes.plus(LmdbNativeCostVectors.repeated(
+						additionalForPlan(join.right, row, join.retryBoundMask(row, mask), execution),
+						join.retryFraction(row, mask), new LmdbNativeWork.RowBounds(0D, 1D)));
+			}
+			return additionalForPlan(join.left, row, leftMask, execution)
+					.plus(forInput(probes, join.left, row, leftMask));
 		}
 		if (plan instanceof LateralPlan lateral) {
-			return join(lateral.left, lateral.right, row, mask, execution);
+			return additionalForPlan(lateral.left, row, mask, execution)
+					.plus(forInput(additionalForPlan(lateral.right, lateral.rightCostingRow(row, mask),
+							lateral.rightBoundMask(mask), execution),
+							lateral.left, row, mask));
 		}
 		if (plan instanceof MinusPlan minus) {
-			return join(minus.left, minus.right, row, mask, execution);
+			if (minus.sharedMask == 0L) {
+				return additionalForPlan(minus.left, row, mask, execution)
+						.plus(LmdbNativeCostVectors.firstOpen(additionalForPlan(minus.right, row,
+								MinusPlan.independentBoundMask(row, mask), execution),
+								LmdbNativeCostVectors.rows(minus.left, row, mask),
+								LmdbNativeCostVectors.rowBounds(minus.left, row, mask)));
+			}
+			return additionalForPlan(minus.left, row, mask, execution)
+					.plus(forInput(additionalForPlan(minus.right, row,
+							minus.rightBoundMask(row, mask | minus.left.producedMask()), execution),
+							minus.left, row, mask));
 		}
 		if (plan instanceof MultiJoinPlan multi) {
 			LmdbNativeCostVector total = LmdbNativeCostVector.zero();
 			double prefixRows = 1D;
 			LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
-			for (SlotPlan child : multi.derivedPlan(mask).order) {
+			MultiJoinPlan.OrderedPlan ordered = multi.derivedPlan(mask);
+			for (int index = 0; index < ordered.order.length; index++) {
+				SlotPlan child = ordered.order[index];
 				total = total.plus(LmdbNativeCostVectors.repeated(additionalForPlan(child, row, mask, execution),
 						prefixRows, prefixBounds));
 				double rows = LmdbNativeCostVectors.rows(child, row, mask);
@@ -244,16 +387,92 @@ final class NativeScalarCosts {
 				prefixBounds = LmdbNativeCostVectors.productBounds(prefixBounds,
 						LmdbNativeCostVectors.rowBounds(child, row, mask));
 				mask |= child.producedMask();
+				for (int filter = 0; filter < multi.filters.length; filter++) {
+					if (ordered.filterDepth[filter] == index) {
+						total = total.plus(LmdbNativeCostVectors.repeated(
+								additionalFilter(multi.filters[filter].filter, execution.filters()), prefixRows,
+								prefixBounds));
+						prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
+					}
+				}
+			}
+			for (int filter = 0; filter < multi.filters.length; filter++) {
+				if (ordered.filterDepth[filter] < 0 || ordered.filterDepth[filter] >= ordered.order.length) {
+					total = total.plus(LmdbNativeCostVectors.repeated(
+							additionalFilter(multi.filters[filter].filter, execution.filters()), prefixRows,
+							prefixBounds));
+					prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
+				}
 			}
 			return total;
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
-			return additionalForPlan(alias.original, row, mask, execution);
+			return additionalForPlan(execution.aliasPlan(alias, row, mask), row, mask, execution);
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan alias) {
 			return additionalForPlan(alias.original, row, mask, execution);
 		}
 		return LmdbNativeCostVector.zero();
+	}
+
+	private static LmdbNativeCostVector optionalConditionProbe(OptionalConditionCheckPlan check, RowState row,
+			long mask) {
+		long rightMask = mask | check.left.producedMask();
+		LmdbNativeCostVector conditions = LmdbNativeCostVector.zero();
+		for (NativeBooleanFilter condition : check.conditions) {
+			conditions = conditions.plus(additionalFilter(condition));
+		}
+		return additionalForFirst(check.right, row, rightMask)
+				.plus(LmdbNativeOptionalConditionCosts.whenWitness(conditions, check, row, rightMask));
+	}
+
+	/** Native FIRST demand keeps eager scalar effects and all work that may precede an accepted witness. */
+	private static LmdbNativeCostVector additionalForFirst(SlotPlan plan, RowState row, long mask) {
+		LmdbNativeCostVector full = additionalForPlan(plan, row, mask, Execution.ALL);
+		if (full.isZero()) {
+			return full;
+		}
+		LmdbNativeCostVector first;
+		if (plan instanceof DrainGuardPlan guard) {
+			var drain = guard.drainCost(row, mask);
+			first = additionalForFirst(guard.delegate, row, mask)
+					.plus(drain.apply(additionalForPlan(guard.drained, row, drain.mask(), Execution.ALL)));
+		} else if (plan instanceof FilterPlan filter) {
+			first = additionalForFirst(filter.arg, row, mask)
+					.plus(LmdbNativeCostVectors.firstOpen(additionalFilter(filter.filter),
+							LmdbNativeCostVectors.rows(filter.arg, row, mask),
+							LmdbNativeCostVectors.rowBounds(filter.arg, row, mask)));
+		} else if (plan instanceof ExtensionPlan extension) {
+			first = additionalForFirst(extension.arg, row, mask)
+					.plus(LmdbNativeCostVectors.firstOpen(additionalCopies(extension.copies),
+							LmdbNativeCostVectors.rows(extension.arg, row, mask),
+							LmdbNativeCostVectors.rowBounds(extension.arg, row, mask)));
+		} else if (plan instanceof RowDistinctPlan distinct) {
+			first = additionalForFirst(distinct.arg, row, mask);
+		} else if (plan instanceof EntryBindingCompatibilityPlan entry) {
+			first = additionalForFirst(entry.arg, row, mask & ~entry.restoredMask);
+		} else if (plan instanceof OrderedUnionPlan union) {
+			// Choosing the first ordered row requires a head from both branches.
+			first = additionalForFirst(union.left, row, mask).plus(additionalForFirst(union.right, row, mask));
+		} else if (plan instanceof OptionalConditionCheckPlan check) {
+			first = additionalForFirst(check.left, row, mask)
+					.plus(LmdbNativeCostVectors.firstOpen(optionalConditionProbe(check, row, mask),
+							LmdbNativeCostVectors.rows(check.left, row, mask),
+							LmdbNativeCostVectors.rowBounds(check.left, row, mask)));
+		} else if (plan instanceof NativeAliasJoinPlan alias) {
+			first = additionalForFirst(alias.select(row, mask), row, mask);
+		} else if (plan instanceof NativeAliasJoinMemoPlan memo) {
+			first = additionalForFirst(memo.original, row, mask);
+		} else {
+			// For an opaque or correlated body, no scalar prefix is certified shorter than a complete search.
+			return full;
+		}
+		LmdbNativeCostVector.Builder bounded = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			bounded.add(feature, Math.min(first.low(feature), full.low(feature)), first.expected(feature),
+					Math.max(first.high(feature), full.high(feature)));
+		}
+		return bounded.build();
 	}
 
 	private static LmdbNativeCostVector join(SlotPlan left, SlotPlan right, RowState row, long mask,

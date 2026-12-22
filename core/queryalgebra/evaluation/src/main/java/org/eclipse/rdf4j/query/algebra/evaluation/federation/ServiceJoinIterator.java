@@ -46,6 +46,7 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 	protected EvaluationStrategy strategy;
 	private final QueryEvaluationStep scalarRight;
 	private final BlankNodeAllocationScope allocation;
+	private final ServiceEvaluationContext serviceContext;
 
 	/**
 	 * Construct a service join iteration to use vectored evaluation. The constructor automatically starts evaluation.
@@ -72,7 +73,20 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 	public ServiceJoinIterator(CloseableIteration<BindingSet> leftIter, Service service,
 			BindingSet bindings, EvaluationStrategy strategy, QueryEvaluationStep scalarRight,
 			BlankNodeAllocationScope allocation) {
+		this(leftIter, service, bindings, strategy, scalarRight, allocation, ServiceEvaluationContext.empty());
+	}
+
+	/**
+	 * Construct a service join iteration to use vectored evaluation. The constructor automatically starts evaluation.
+	 *
+	 * @param serviceContext information about the invoking query evaluation that is passed to the
+	 *                       {@link FederatedService}
+	 */
+	public ServiceJoinIterator(CloseableIteration<BindingSet> leftIter, Service service,
+			BindingSet bindings, EvaluationStrategy strategy, QueryEvaluationStep scalarRight,
+			BlankNodeAllocationScope allocation, ServiceEvaluationContext serviceContext) {
 		super(leftIter, service, bindings);
+		this.serviceContext = serviceContext == null ? ServiceEvaluationContext.empty() : serviceContext;
 		this.service = service;
 		this.strategy = strategy;
 		this.scalarRight = scalarRight;
@@ -149,7 +163,7 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 							.initializeBindings(checkedInputs);
 					try (var active = allocation.activate();
 							QueryExecutionContext.Activation ignored = QueryExecutionContext.deferReplaySafepoints()) {
-						result = fs.evaluate(service, externalBindings, service.getBaseURI());
+						result = fs.evaluate(service, externalBindings, service.getBaseURI(), serviceContext);
 					}
 				} finally {
 					if (runtimeTelemetryEnabled) {

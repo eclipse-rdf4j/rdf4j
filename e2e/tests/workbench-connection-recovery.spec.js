@@ -75,12 +75,14 @@ test.describe('a server that refuses the user', () => {
             await waitForRoute(page, 'server');
 
             const signIn = async (secret) => {
-                await page.locator('#workbench-server').fill(refusing.url);
-                const user = page.locator('#server-user');
-                if (!await user.isVisible()) {
-                    await page.locator('#server-auth-toggle').click();
+                // Verify the selected server without moving focus back into the URL field on the second visit.
+                await expect(page.locator('#workbench-server')).toHaveValue(refusing.url);
+                const advanced = page.locator('#server-auth-toggle');
+                if (await advanced.getAttribute('aria-expanded') !== 'true') {
+                    await advanced.click();
                 }
-                await user.fill('connection-user');
+                await expect(advanced).toHaveAttribute('aria-expanded', 'true');
+                await page.locator('#server-user').fill('connection-user');
                 await page.locator('#server-password').fill(secret);
                 await Promise.all([
                     page.waitForURL((url) => !/\/NONE\/server(?:[?#]|$)/.test(url.toString()), { timeout: 15000 }),

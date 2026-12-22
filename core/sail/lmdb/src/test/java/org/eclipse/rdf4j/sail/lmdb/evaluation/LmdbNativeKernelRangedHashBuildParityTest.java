@@ -12,8 +12,6 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.spy;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -147,9 +145,8 @@ class LmdbNativeKernelRangedHashBuildParityTest {
 		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
 			var triples = new SailDatasetTripleTermSource(repository.getValueFactory(), dataset);
-			LmdbNativeEvaluationStrategy strategy = spy(new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
-					new EvaluationStatistics(), false));
-			doReturn(route).when(strategy).forcedExecutionStrategyName();
+			var strategy = new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
+					new EvaluationStatistics(), false);
 			TupleExpr parsed = optimized.expression();
 			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(parsed,
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, source);
@@ -169,10 +166,10 @@ class LmdbNativeKernelRangedHashBuildParityTest {
 			PatternPlan rangedBuild = ranged.getFirst();
 			assertThat(rangedBuild.statementOrder).isNull();
 			RowState row = new RowState(step.source, step.layout, EmptyBindingSet.getInstance());
+			Map<Value, Integer> actual = new LinkedHashMap<>();
 			try {
 				assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, row.source, row.layout)).isTrue();
-				LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(step.arg, row, parsed,
-						false);
+				var lowered = KernelCompilationTestSupport.lowerHashRows(join, row, parsed, rangedBuild);
 				assertThat(lowered).isNotNull();
 				List<LmdbNativeKernelIr.Node> nodes = new ArrayList<>();
 				LmdbNativeKernelIr.visitNodes(lowered.kernel.pipeline, nodes::add);
@@ -191,32 +188,12 @@ class LmdbNativeKernelRangedHashBuildParityTest {
 								.isEqualTo(rangedBuild.range));
 				assertThat(nodes).anyMatch(LmdbNativeKernelIr.HashProbe.class::isInstance);
 				assertThat(lowered.kernel.resumable).isTrue();
+				for (var result : KernelCompilationTestSupport.runRows(lowered, row, interpreted, "n")) {
+					actual.merge(result.getValue("n"), 1, Integer::sum);
+				}
 			} finally {
 				row.memoryScope.close();
 			}
-			List<String> selected = new ArrayList<>();
-			long binds = interpreted ? LmdbNativeKernelExecution.INTERPRETED_BINDS.get()
-					: LmdbNativeKernelExecution.COMPILED_BINDS.get();
-			long hashBefore = LmdbNativeKernelLowering.HASH_JOIN_LOWERINGS.get();
-			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
-				if (record.point() == LmdbNativeDecisionPoint.ROW) {
-					selected.add(id);
-				}
-			});
-			Map<Value, Integer> actual = new LinkedHashMap<>();
-			try (var rows = compiled.evaluate(EmptyBindingSet.getInstance())) {
-				while (rows.hasNext()) {
-					actual.merge(rows.next().getValue("n"), 1, Integer::sum);
-				}
-			} finally {
-				LmdbNativeDispatchLoop.observeSelections(null);
-			}
-			assertThat(selected).as("the requested tier really opened successfully").containsExactly(route);
-			assertThat(interpreted ? LmdbNativeKernelExecution.INTERPRETED_BINDS.get()
-					: LmdbNativeKernelExecution.COMPILED_BINDS.get()).isGreaterThan(binds);
-			assertThat(LmdbNativeKernelLowering.HASH_JOIN_LOWERINGS.get()).isGreaterThan(hashBefore);
-			System.out.printf("range route=%s hash=true expectedRows=%d actualRows=%d index=%s%n", route,
-					expected.size(), actual.size(), rangedBuild.indexName);
 			assertThat(optimized.bag()).as("the ordinary optimized repository route must retain the executable range")
 					.isEqualTo(expected);
 			assertThat(actual).as("an opened row kernel must not widen a range-bearing build's answer bag")
@@ -257,9 +234,8 @@ class LmdbNativeKernelRangedHashBuildParityTest {
 			NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
 			long buildPredicate = source.idOf(build);
 			var triples = new SailDatasetTripleTermSource(repository.getValueFactory(), dataset);
-			LmdbNativeEvaluationStrategy strategy = spy(new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
-					new EvaluationStatistics(), false));
-			doReturn(route).when(strategy).forcedExecutionStrategyName();
+			var strategy = new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
+					new EvaluationStatistics(), false);
 			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(optimized.expression(),
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, source);
 			assertThat(compiled).isInstanceOf(NativeRowsStep.class);
@@ -275,9 +251,12 @@ class LmdbNativeKernelRangedHashBuildParityTest {
 					.toList();
 			assertThat(ranged).hasSize(1);
 			RowState row = new RowState(step.source, step.layout, EmptyBindingSet.getInstance());
+			Map<Value, Integer> actual = new LinkedHashMap<>();
 			try {
 				assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, row.source, row.layout)).isTrue();
-				var lowered = LmdbNativeKernelLowering.lowerRows(step.arg, row, optimized.expression(), false);
+				var plainBuild = (PatternPlan) (join.children[0] == ranged.getFirst() ? join.children[1]
+						: join.children[0]);
+				var lowered = KernelCompilationTestSupport.lowerHashRows(join, row, optimized.expression(), plainBuild);
 				assertThat(lowered).isNotNull();
 				List<LmdbNativeKernelIr.Node> nodes = new ArrayList<>();
 				LmdbNativeKernelIr.visitNodes(lowered.kernel.pipeline, nodes::add);
@@ -285,7 +264,7 @@ class LmdbNativeKernelRangedHashBuildParityTest {
 						.filter(LmdbNativeKernelIr.HashBuild.class::isInstance)
 						.map(LmdbNativeKernelIr.HashBuild.class::cast)
 						.toList();
-				assertThat(builds).as("the legal non-ranged hash build must remain admitted").hasSize(1);
+				assertThat(builds).as("the legal non-ranged hash build must remain available").hasSize(1);
 				List<LmdbNativeKernelIr.Node> buildNodes = new ArrayList<>();
 				LmdbNativeKernelIr.visitNodes(builds.getFirst().pipeline, buildNodes::add);
 				assertThat(buildNodes).anySatisfy(node -> {
@@ -298,31 +277,13 @@ class LmdbNativeKernelRangedHashBuildParityTest {
 				assertThat(lowered.bindings.scanSites)
 						.anySatisfy(site -> assertThat(site.range()).isEqualTo(ranged.getFirst().range));
 				assertThat(lowered.kernel.resumable).isTrue();
+				for (var result : KernelCompilationTestSupport.runRows(lowered, row, interpreted, "n")) {
+					actual.merge(result.getValue("n"), 1, Integer::sum);
+				}
 			} finally {
 				row.memoryScope.close();
 			}
-			List<String> selected = new ArrayList<>();
-			long binds = interpreted ? LmdbNativeKernelExecution.INTERPRETED_BINDS.get()
-					: LmdbNativeKernelExecution.COMPILED_BINDS.get();
-			long hashBefore = LmdbNativeKernelLowering.HASH_JOIN_LOWERINGS.get();
-			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
-				if (record.point() == LmdbNativeDecisionPoint.ROW) {
-					selected.add(id);
-				}
-			});
-			Map<Value, Integer> actual = new LinkedHashMap<>();
-			try (var rows = compiled.evaluate(EmptyBindingSet.getInstance())) {
-				while (rows.hasNext()) {
-					actual.merge(rows.next().getValue("n"), 1, Integer::sum);
-				}
-			} finally {
-				LmdbNativeDispatchLoop.observeSelections(null);
-			}
-			assertThat(selected).containsExactly(route);
-			assertThat(interpreted ? LmdbNativeKernelExecution.INTERPRETED_BINDS.get()
-					: LmdbNativeKernelExecution.COMPILED_BINDS.get()).isGreaterThan(binds);
-			assertThat(LmdbNativeKernelLowering.HASH_JOIN_LOWERINGS.get()).isGreaterThan(hashBefore);
-			assertThat(optimized.bag()).as("ordinary optimized hash with a ranged probe").isEqualTo(expected);
+			assertThat(optimized.bag()).as("ordinary optimized query with a ranged probe").isEqualTo(expected);
 			assertThat(actual).as("the opened hash retains the probe's executable range").isEqualTo(expected);
 		}
 	}

@@ -435,7 +435,7 @@ final class ExtensionPlan implements SlotPlan {
 		return rows == null ? null : new RowBatchCursor(new ExtensionCursor(rows, copies, row), row);
 	}
 
-	private boolean copiesReplaySafe() {
+	boolean copiesReplaySafe() {
 		for (CopyBinding copy : copies) {
 			if (!copy.encounterOrderReplaySafe) {
 				return false;
@@ -660,6 +660,23 @@ final class MinusPlan implements SlotPlan {
 		this.sharedMask = sharedMask;
 	}
 
+	/** An independent MINUS operand retains semantic scope inputs, never bindings from a physical join prefix. */
+	static long independentBoundMask(RowState row, long boundMask) {
+		return row == null ? 0L : boundMask & row.lexicalInputMask;
+	}
+
+	/** A correlated compatibility probe retains only shared and semantic input bindings. */
+	static long correlatedBoundMask(RowState row, long boundMask, long sharedMask) {
+		return boundMask & sharedMask | independentBoundMask(row, boundMask);
+	}
+
+	/** The same nullable-shared gate used by MinusCursor.openAndCheckRight. */
+	long rightBoundMask(RowState row, long availableMask) {
+		return (availableMask & sharedMask & ~SlotPlan.assuredMask(right)) == 0L
+				? correlatedBoundMask(row, availableMask, sharedMask)
+				: independentBoundMask(row, availableMask);
+	}
+
 	@Override
 	public RowCursor open(RowState row) throws IOException {
 		if (right instanceof PatternPlan pattern) {
@@ -878,7 +895,7 @@ final class MinusCursor implements FactorizedRowCursor {
 	 * is still physical probe state and must not leak into the right operand.
 	 */
 	boolean openCorrelatedRight() throws IOException {
-		long clearMask = row.boundMask() & ~(sharedMask | row.lexicalInputMask);
+		long clearMask = row.boundMask() & ~MinusPlan.correlatedBoundMask(row, row.boundMask(), sharedMask);
 		int clearedCount = clearSlots(clearMask);
 		NativeRowDemand previousDemand = row.demand;
 		row.demand = NativeRowDemand.FIRST;
@@ -897,7 +914,7 @@ final class MinusCursor implements FactorizedRowCursor {
 		// accumulated by this operand's surrounding joins or by its left child are only physical probe state and must
 		// not correlate the right operand. Save and clear all of them, then restore the active left row after the
 		// probe.
-		long clearMask = row.boundMask() & ~row.lexicalInputMask;
+		long clearMask = row.boundMask() & ~MinusPlan.independentBoundMask(row, row.boundMask());
 		for (int i = 0; i < sharedSlots.length; i++) {
 			int slot = sharedSlots[i];
 			leftSharedValues[i] = row.slots[slot];

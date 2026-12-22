@@ -174,7 +174,6 @@ class LmdbNativeWorkerLifecycleTest {
 		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", Boolean.toString(rowKernel));
 		System.setProperty("rdf4j.lmdb.janinoCodegen.synchronous", "true");
 		System.setProperty("rdf4j.lmdb.janinoCodegen.thresholdRows", "0");
-		System.setProperty("rdf4j.lmdb.kernelInterpreter.warmup", "true");
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(rowKernel)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER);

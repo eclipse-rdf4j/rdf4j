@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import java.math.BigDecimal;
 
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -38,6 +39,58 @@ class ExtensionAggregateRegressionTest {
 			var row = result.next();
 			assertFalse(row.hasBinding("r"));
 			assertEquals("1", row.getValue("n").stringValue());
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void approximateCountRespectsRdfTermIdentity() {
+		String values = "'a'@en 'a'@En 'a'@EN 'a'@eN";
+		assertEquals(number("COUNT(DISTINCT ?x)", values), number("agg:approxCountDistinct(?x)", values));
+	}
+
+	@Test
+	void medianHandlesNumericWhitespace() {
+		assertEquals(1.5, number("agg:median(?x)", "' 1 '^^xsd:integer 2"));
+	}
+
+	@Test
+	void medianRespectsDeclaredPrecisionOfFloats() {
+		assertEquals(1.0, number("agg:median(?x)", "'1.00000001'^^xsd:float '1'^^xsd:float"));
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "9007199254740992 9007199254740993 0e0", "9007199254740993 9007199254740992 0e0" })
+	void discretePercentileComparesExactPairsInMixedGroups(String values) {
+		assertEquals("9007199254740992", aggregate("agg:percentileDisc(?x, 0.5)", values).getValue("r").stringValue());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "0e0 1e100", "0e0 1e-100" })
+	void selfCorrelationIsIndependentOfScale(String values) {
+		assertEquals(1.0, number("agg:corr(?x,?x)", values), 1e-15);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "agg:median(?x)", "agg:percentileCont(?x,0.5)" })
+	void interpolationKeepsFiniteMidpoints(String expression) {
+		assertEquals(0.0, number(expression, "-1e308 1e308"));
+		assertEquals(Double.MIN_VALUE, number(expression, "-5e-324 1.5e-323"));
+	}
+
+	private static double number(String expression, String values) {
+		return ((Literal) aggregate(expression, values).getValue("r")).doubleValue();
+	}
+
+	private static BindingSet aggregate(String expression, String values) {
+		SailRepository repository = new SailRepository(new MemoryStore());
+		try (var connection = repository.getConnection();
+				var result = connection.prepareTupleQuery(PREFIXES + "SELECT (" + expression
+						+ " AS ?r) WHERE { VALUES ?x { " + values + " } }").evaluate()) {
+			var row = result.next();
+			assertFalse(result.hasNext());
+			return row;
 		} finally {
 			repository.shutDown();
 		}

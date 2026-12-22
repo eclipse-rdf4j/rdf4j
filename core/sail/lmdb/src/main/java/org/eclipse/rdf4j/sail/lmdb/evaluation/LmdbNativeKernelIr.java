@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
 
@@ -64,6 +65,161 @@ final class LmdbNativeKernelIr {
 		QUAD
 	}
 
+	/** A folded OPTIONAL may sum exact child degrees if its intermediate key is the only dependency. */
+	record CountedJoin(Probe first, Probe second) {
+	}
+
+	static CountedJoin countedJoin(Kernel kernel, LeftGroup group) {
+		var weights = kernel.countPlan.weights();
+		if (weights == null || !weights.run(group) || group.arm.size() != 2
+				|| !(group.arm.getFirst() instanceof Probe first) || first.ctxActive()
+				|| !(group.arm.getLast() instanceof Probe second) || !weights.run(second)
+				|| second.key.kind != Operand.COL || second.key.index != first.valueCol
+				|| first.key.kind == Operand.COL && first.key.index == first.valueCol) {
+			return null;
+		}
+		return new CountedJoin(first, second);
+	}
+
+	/** The existing vector proof ensures no group, aggregate, graph guard or later filter needs the payload. */
+	record FilteredCount(Probe probe, Operand target, boolean negated) {
+	}
+
+	static FilteredCount filteredCount(Kernel kernel) {
+		int column = LmdbNativeProducerSchedule.vectorCountColumn(kernel);
+		if (column < 0 || kernel.telemetryMode != Kernel.TelemetryMode.NONE
+				|| kernel.vectorTailIndex != kernel.pipeline.size() - 2
+				|| !(kernel.pipeline.get(kernel.vectorTailIndex) instanceof Probe probe)
+				|| !(kernel.pipeline.getLast() instanceof FilterCompareId filter)) {
+			return null;
+		}
+		Operand target = filter.left.kind == Operand.COL && filter.left.index == column ? filter.right : filter.left;
+		return new FilteredCount(probe, target, filter.negated);
+	}
+
+	/**
+	 * A mandatory run may consume its immediately dependent terminal count once per consecutive distinct key. Grouping
+	 * and telemetry observe the intermediate rows, and earlier readers may see the previous iteration's registers. Keep
+	 * all those cases on the ordinary continuation path.
+	 */
+	record JoinedCount(int index, EnumerateDomain domain, Probe outer, Probe inner, Probe degree,
+			FilteredCount filter) {
+		boolean comparesDomainKey() {
+			return domain != null && filter != null && filter.target.kind == Operand.COL
+					&& filter.target.index == domain.col;
+		}
+	}
+
+	private static JoinedCount joinedCount(Kernel kernel) {
+		List<Node> nodes = kernel.pipeline;
+		if (nodes.size() < 2 || !(kernel.terminal instanceof Aggregate aggregate)
+				|| !LmdbNativeWeightedPipeline.plainCounts(aggregate) || kernel.countPlan.requiresRowOrder()
+				|| kernel.telemetryMode != Kernel.TelemetryMode.NONE || kernel.aggregateProjections != null
+				|| factorPlan(kernel) != null) {
+			return null;
+		}
+		CountedJoin join = nodes.getLast() instanceof LeftGroup group ? countedJoin(kernel, group) : null;
+		FilteredCount filter = join == null ? filteredCount(kernel) : null;
+		if (join == null && filter == null) {
+			return null;
+		}
+		int index = join == null ? kernel.vectorTailIndex - 1 : nodes.size() - 2;
+		Probe inner = join == null ? filter.probe : join.first;
+		if (index < 0 || !(nodes.get(index) instanceof Probe outer) || outer.ctxActive()
+				|| inner.key.kind != Operand.COL || inner.key.index != outer.valueCol
+				|| kernel.producerSchedules.get(nodes, outer) != null) {
+			return null;
+		}
+		BitSet omitted = new BitSet();
+		outer.produced(omitted);
+		inner.produced(omitted);
+		if (join != null) {
+			join.second.produced(omitted);
+		} else if (Kernel.reads(filter.target, omitted)) {
+			return null;
+		}
+		for (int i = 0; i <= index; i++) {
+			if (Kernel.readsColumns(nodes.get(i), omitted)) {
+				return null;
+			}
+		}
+		// A domain driving the run is itself a bag. Earlier pipeline code must not observe its last register.
+		EnumerateDomain domain = null;
+		if (index > 0 && nodes.get(index - 1) instanceof EnumerateDomain keys
+				&& outer.key.kind == Operand.COL && keys.col == outer.key.index) {
+			omitted.set(keys.col);
+			boolean observed = false;
+			for (int i = 0; i < index - 1 && !observed; i++) {
+				observed = Kernel.readsColumns(nodes.get(i), omitted);
+			}
+			if (!observed) {
+				domain = keys;
+				index--;
+			}
+		}
+		return new JoinedCount(index, domain, outer, inner, join == null ? null : join.second, filter);
+	}
+
+	static final class FlatRootExists {
+		final EnumerateAdjKeys root;
+		final Exists exists;
+
+		FlatRootExists(EnumerateAdjKeys root, Exists exists) {
+			this.root = root;
+			this.exists = exists;
+		}
+	}
+
+	/** A global count over a fixed key domain and a positive, short-circuiting probe witness. */
+	static FlatRootExists flatRootExists(Kernel kernel) {
+		if (!(kernel.terminal instanceof Aggregate aggregate)
+				|| aggregate.groupCols.length != 0
+				|| aggregate.outputs.length != 1
+				|| aggregate.outputs[0].kind != LmdbNativeKernelIr.AGG_COUNT_STAR
+				|| aggregate.having != null
+				|| aggregate.mods.orderKeys != null
+				|| aggregate.mods.limit >= 0
+				|| aggregate.mods.offset != 0
+				|| kernel.pipeline.size() != 2
+				|| !(kernel.pipeline.get(0) instanceof EnumerateAdjKeys root)
+				|| root.wildcard || root.valueCol >= 0
+				|| root.ctxActive()
+				|| !(kernel.pipeline.get(1) instanceof Exists exists)
+				|| exists.negated) {
+			return null;
+		}
+		boolean hasProbe = false;
+		// The flat loop declares each output as a Java local. Reads of earlier roots and register overwrites
+		// require the general pipeline, which retains the scratch row across invocations.
+		BitSet unassigned = new BitSet(kernel.columnCount);
+		unassigned.set(0, kernel.columnCount);
+		unassigned.clear(root.keyCol);
+		for (Node node : exists.pipeline) {
+			if (Kernel.readsColumns(node, unassigned)) {
+				return null;
+			}
+			int output;
+			if (node instanceof Probe probe) {
+				if (probe.ctxActive()) {
+					return null;
+				}
+				hasProbe = true;
+				output = probe.valueCol;
+			} else if (node instanceof BindAlias alias) {
+				output = alias.dstCol;
+			} else if (LmdbNativeKernelIr.isFilter(node)) {
+				continue;
+			} else {
+				return null;
+			}
+			if (!unassigned.get(output)) {
+				return null;
+			}
+			unassigned.clear(output);
+		}
+		return hasProbe ? new FlatRootExists(root, exists) : null;
+	}
+
 	/** Exact weighted transfer is legal only with no intervening per-mapping work or distinct channel. */
 	/** A complete tail duplicate group has one binding; only bag counts may consume its exact multiplicity. */
 	static boolean intersectionCountTail(Kernel kernel) {
@@ -75,6 +231,59 @@ final class LmdbNativeKernelIr {
 			if (output.kind != AGG_COUNT_STAR && output.kind != AGG_COUNT)
 				return false;
 		return true;
+	}
+
+	/** A wildcard run can be weighted when its payload is absent from all remaining observations. */
+	private static Node wildcardMultiplicityTail(Kernel kernel) {
+		if (!(kernel.terminal instanceof Aggregate aggregate) || kernel.pipeline.isEmpty()) {
+			return null;
+		}
+		Node producer = kernel.pipeline.getLast();
+		int valueCol;
+		int ctxCol;
+		if (producer instanceof EnumeratePredicates enumerate && enumerate.wildcard
+				&& enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
+				&& enumerate.target == null && !enumerate.ctxActive()) {
+			valueCol = enumerate.valueCol;
+			ctxCol = enumerate.ctxCol;
+		} else if (producer instanceof EnumerateWildcard enumerate
+				&& enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
+				&& !enumerate.ctxActive()) {
+			valueCol = enumerate.valueCol;
+			ctxCol = enumerate.ctxCol;
+		} else if (producer instanceof SipDomainWildcard wildcard
+				&& wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
+				&& !wildcard.ctxActive()) {
+			valueCol = wildcard.valueCol;
+			ctxCol = wildcard.ctxCol;
+		} else if (producer instanceof SipKeyWildcard wildcard
+				&& wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
+				&& !wildcard.ctxActive()) {
+			valueCol = wildcard.valueCol;
+			ctxCol = wildcard.ctxCol;
+		} else {
+			return null;
+		}
+		for (int groupCol : aggregate.groupCols) {
+			if (groupCol == valueCol || groupCol == ctxCol) {
+				return null;
+			}
+		}
+		for (AggregateOutput output : aggregate.outputs) {
+			if (output.kind != AGG_COUNT_STAR
+					&& (output.kind != AGG_COUNT
+							|| output.col == valueCol || output.col == ctxCol)) {
+				return null;
+			}
+		}
+		// Both tiers dispatch by identity. A reused node can have a different continuation, e.g. an EXISTS witness.
+		int[] occurrences = { 0 };
+		visitNodes(kernel.pipeline, node -> {
+			if (node == producer) {
+				occurrences[0]++;
+			}
+		});
+		return occurrences[0] == 1 ? producer : null;
 	}
 
 	/** No per-value continuation or grouping can observe the intersection members. */
@@ -297,6 +506,8 @@ final class LmdbNativeKernelIr {
 		int nodePredicateViews;
 		int dynamicViews;
 		int wildcardViews;
+		private BitSet usedWildcardViews;
+		private BitSet sharedWildcardViews;
 		int nodeDomainIntersections;
 		int typeMatrices;
 		boolean hooks;
@@ -313,6 +524,16 @@ final class LmdbNativeKernelIr {
 
 		void wildcardView(int index) {
 			wildcardViews = Math.max(wildcardViews, index + 1);
+			if (usedWildcardViews == null) {
+				usedWildcardViews = new BitSet();
+			}
+			if (usedWildcardViews.get(index)) {
+				if (sharedWildcardViews == null) {
+					sharedWildcardViews = new BitSet();
+				}
+				sharedWildcardViews.set(index);
+			}
+			usedWildcardViews.set(index);
 		}
 
 		void nodeDomainIntersection(int index) {
@@ -471,6 +692,11 @@ final class LmdbNativeKernelIr {
 		EnumerateAdjKeys reversed() {
 			return new EnumerateAdjKeys(adjacency, wildcard, runtimePredicate, !bySubject, valueCol, keyCol,
 					ctxCol, ctxMatch, ctxExcludeDefault, sipDriven, sipConsumer);
+		}
+
+		EnumerateAdjKeys withSipConsumer(String consumer) {
+			return new EnumerateAdjKeys(adjacency, wildcard, runtimePredicate, bySubject, keyCol, valueCol,
+					ctxCol, ctxMatch, ctxExcludeDefault, true, consumer);
 		}
 
 		@Override
@@ -745,6 +971,64 @@ final class LmdbNativeKernelIr {
 			this.terminalCols = terminalCols;
 			this.terminalValues = terminalValues;
 			this.terminalDependencies = terminalDependencies;
+		}
+
+		/** Indexed by the guard mask. Only small guard sets enter this proof, so there are at most 16 slots. */
+		long[] fusedRegions() {
+			long[] regions = new long[1 << guards.length];
+			for (int i = 0; i < guards.length; i++) {
+				int same = 0;
+				for (int j = 0; j < guards.length; j++) {
+					if (dependencies[i] == dependencies[j]) {
+						same |= 1 << j;
+					}
+				}
+				regions[1 << i] = regions[same] = dependencies[i];
+				regions[regions.length - 1] |= dependencies[i];
+			}
+			if (Long.bitCount(regions[regions.length - 1]) > 2) {
+				regions[regions.length - 1] = 0L;
+			}
+			return regions;
+		}
+
+		/** The smallest finite superset of IDs accepted by this conjunction for one varying column. */
+		Node finiteDomain(long region, int position) {
+			Node best = null;
+			int size = Integer.MAX_VALUE;
+			for (long rest = region; rest != 0L; rest &= rest - 1L) {
+				Node node = guards[Long.numberOfTrailingZeros(rest)];
+				int width;
+				if (node instanceof FilterInConstants filter && position(filter.value) == position) {
+					width = filter.constantIndices.length;
+				} else if (node instanceof FilterEntryCompatible filter && position(filter.value) == position) {
+					width = 2;
+				} else if (node instanceof FilterCompareId filter && !filter.negated
+						&& (position(filter.left) == position) != (position(filter.right) == position)) {
+					return node;
+				} else {
+					continue;
+				}
+				if (width < size) {
+					best = node;
+					size = width;
+				}
+			}
+			return best;
+		}
+
+		/** With one varying column, unbounded cross-column inequalities benefit from separate mask passes. */
+		boolean fuseUnary(long region, int position) {
+			if (Long.bitCount(region) > 1 && finiteDomain(region, position) == null) {
+				for (long rest = region; rest != 0L; rest &= rest - 1L) {
+					int guard = Long.numberOfTrailingZeros(rest);
+					if (guards[guard] instanceof FilterCompareId filter && filter.negated
+							&& Long.bitCount(dependencies[guard]) == 2) {
+						return false;
+					}
+				}
+			}
+			return true;
 		}
 
 		int position(Operand operand) {
@@ -1871,7 +2155,8 @@ final class LmdbNativeKernelIr {
 		final int[] engineSlots;
 
 		FilterResidual(int residualId, Operand[] args, int[] engineSlots) {
-			if (args.length != engineSlots.length || args.length == 0) {
+			// An uncorrelated witness can read the active dataset without reading any outer slots.
+			if (args.length != engineSlots.length) {
 				throw new IllegalArgumentException("residual args must pair with engine slots");
 			}
 			this.residualId = residualId;
@@ -2126,6 +2411,9 @@ final class LmdbNativeKernelIr {
 		final Operand[] args;
 		final boolean reusable;
 		final KernelTermKindProof pageProof;
+		final KernelScalar.Operation scalar;
+		final KernelScalar.Direct direct;
+		final boolean observed;
 
 		FilterValue(int filterId, Operand[] args) {
 			this(filterId, args, false);
@@ -2136,13 +2424,21 @@ final class LmdbNativeKernelIr {
 		}
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof) {
+			this(filterId, args, reusable, pageProof, null);
+		}
+
+		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
+				KernelScalar.Binding binding) {
+			this.scalar = binding == null ? null : binding.operation();
+			this.direct = binding == null ? null : binding.direct();
+			this.observed = binding != null && binding.outcome() != null;
 			if (args.length > 3) {
 				throw new IllegalArgumentException("value filters take at most 3 arguments");
 			}
 			this.filterId = filterId;
 			this.args = args;
 			this.reusable = reusable;
-			this.pageProof = pageProof;
+			this.pageProof = pageProof == KernelTermKindProof.unknown() ? null : pageProof;
 		}
 
 		@Override
@@ -2150,6 +2446,15 @@ final class LmdbNativeKernelIr {
 			key.append("fv(").append(filterId);
 			for (Operand arg : args) {
 				key.append(',').append(arg.token());
+			}
+			if (scalar != null) {
+				key.append(",scalar=").append(scalar);
+				if (direct != null) {
+					key.append(",fragment=").append(direct.ir().shapeKey());
+					if (observed) {
+						key.append(",observed");
+					}
+				}
 			}
 			if (pageProof != null) {
 				key.append(",proof=").append(pageProof.canonicalKey());
@@ -2226,6 +2531,29 @@ final class LmdbNativeKernelIr {
 			this.pipeline = List.copyOf(pipeline);
 		}
 
+		/**
+		 * A final unrestricted probe contributes just a boolean. Retain the payload if its scratch register can feed a
+		 * later activation, including a read by the probe itself. Eligibility belongs to this occurrence, since an
+		 * identical probe can also occur in a branch that observes the neighbor.
+		 */
+		Probe presenceTail() {
+			if (!(pipeline.getLast() instanceof Probe probe) || probe.ctxActive()) {
+				return null;
+			}
+			BitSet output = new BitSet();
+			output.set(probe.valueCol);
+			for (Node node : pipeline) {
+				if (Kernel.readsColumns(node, output)) {
+					return null;
+				}
+			}
+			return probe;
+		}
+
+		boolean simplePresence() {
+			return pipeline.size() == 1 && presenceTail() != null;
+		}
+
 		@Override
 		void key(StringBuilder key) {
 			key.append(negated ? "nx{" : "ex{");
@@ -2256,6 +2584,11 @@ final class LmdbNativeKernelIr {
 	 * binds leaks into the main loop's column state.
 	 */
 	static final class HashBuild extends Node {
+		enum Side {
+			LEFT,
+			RIGHT
+		}
+
 		final int tableId;
 		final int[] keyCols;
 		final int[] payloadCols;
@@ -2267,6 +2600,8 @@ final class LmdbNativeKernelIr {
 		 * shape key: the generated source never depends on it, so differing estimates share one compiled class.
 		 */
 		final long estimatedRows;
+		final int sourceOrdinal;
+		final Side side;
 
 		HashBuild(int tableId, int[] keyCols, int[] payloadCols, List<Node> pipeline, int maxRows) {
 			this(tableId, keyCols, payloadCols, pipeline, maxRows, 1L);
@@ -2274,6 +2609,11 @@ final class LmdbNativeKernelIr {
 
 		HashBuild(int tableId, int[] keyCols, int[] payloadCols, List<Node> pipeline, int maxRows,
 				long estimatedRows) {
+			this(tableId, keyCols, payloadCols, pipeline, maxRows, estimatedRows, -1, null);
+		}
+
+		HashBuild(int tableId, int[] keyCols, int[] payloadCols, List<Node> pipeline, int maxRows,
+				long estimatedRows, int sourceOrdinal, Side side) {
 			if (pipeline.isEmpty()) {
 				throw new IllegalArgumentException("hash build sub-pipeline must not be empty");
 			}
@@ -2286,6 +2626,12 @@ final class LmdbNativeKernelIr {
 			this.pipeline = List.copyOf(pipeline);
 			this.maxRows = maxRows;
 			this.estimatedRows = estimatedRows;
+			this.sourceOrdinal = sourceOrdinal;
+			this.side = side;
+		}
+
+		HashBuild withPipeline(List<Node> revised) {
+			return new HashBuild(tableId, keyCols, payloadCols, revised, maxRows, estimatedRows, sourceOrdinal, side);
 		}
 
 		@Override
@@ -2453,6 +2799,8 @@ final class LmdbNativeKernelIr {
 	 */
 	static final class LeftGroup extends Node {
 		final List<Node> arm;
+		/** Query-local structural occurrence, independent of the generated control flow. */
+		final int sourceOrdinal;
 		private final int[] resetColumns;
 		private final int[] restoreColumns;
 
@@ -2461,6 +2809,11 @@ final class LmdbNativeKernelIr {
 		}
 
 		LeftGroup(List<Node> arm, int[] resetColumns, int[] restoreColumns) {
+			this(arm, resetColumns, restoreColumns, -1);
+		}
+
+		private LeftGroup(List<Node> arm, int[] resetColumns, int[] restoreColumns, int sourceOrdinal) {
+			this.sourceOrdinal = sourceOrdinal;
 			if (arm.isEmpty()) {
 				throw new IllegalArgumentException("left group arm must not be empty");
 			}
@@ -2493,8 +2846,11 @@ final class LmdbNativeKernelIr {
 		}
 
 		LeftGroup withArm(List<Node> replacement) {
-			return resetColumns == null ? new LeftGroup(replacement)
-					: new LeftGroup(replacement, resetColumns, restoreColumns);
+			return new LeftGroup(replacement, resetColumns, restoreColumns, sourceOrdinal);
+		}
+
+		LeftGroup withSourceOrdinal(int ordinal) {
+			return new LeftGroup(arm, resetColumns, restoreColumns, ordinal);
 		}
 
 		@Override
@@ -3086,6 +3442,7 @@ final class LmdbNativeKernelIr {
 		final int[] groupCols;
 		final AggregateOutput[] outputs;
 		final Having having; // nullable
+		private final int inputChannel;
 
 		Aggregate(int[] groupCols, AggregateOutput[] outputs, Having having, OutputMods mods) {
 			super(mods);
@@ -3115,6 +3472,26 @@ final class LmdbNativeKernelIr {
 			this.groupCols = groupCols;
 			this.outputs = outputs;
 			this.having = having;
+			int channel = 0;
+			for (int i = 0; i < outputs.length; i++) {
+				int kind = outputs[i].kind;
+				if (kind == AGG_COUNT_STAR) {
+					channel = i;
+					break;
+				}
+				if (kind == AGG_COUNT || kind == AGG_SUM || kind == AGG_AVG) {
+					channel = i;
+				}
+			}
+			inputChannel = channel;
+		}
+
+		/**
+		 * Projection schedules partition output ordinals into sorted channel sets. Charge input to one set only. Prefer
+		 * COUNT(*) or a weighted argument. A support-only projection must not force hidden multiplicities.
+		 */
+		boolean accountsForInput(int[] channels) {
+			return Arrays.binarySearch(channels, inputChannel) >= 0;
 		}
 
 		Aggregate having(int outputIndex, int op, long threshold) {
@@ -3314,6 +3691,25 @@ final class LmdbNativeKernelIr {
 		return Boolean.parseBoolean(System.getProperty(WILDCARD_PREDICATES_PROPERTY, "true"));
 	}
 
+	private static int wildcardView(Node node) {
+		if (node instanceof EnumerateAdjKeys keys && keys.wildcard) {
+			return keys.adjacency;
+		}
+		if (node instanceof EnumeratePredicates predicates && predicates.wildcard) {
+			return predicates.view;
+		}
+		if (node instanceof EnumerateWildcard wildcard) {
+			return wildcard.view;
+		}
+		if (node instanceof SipDomainWildcard wildcard) {
+			return wildcard.wildcardView;
+		}
+		if (node instanceof SipKeyWildcard wildcard) {
+			return wildcard.wildcardView;
+		}
+		return -1;
+	}
+
 	/**
 	 * A pipeline can stream when its terminal writes plain rows with no post-pass over the whole result — ordering
 	 * needs every row in hand before the first can be served; LIMIT/OFFSET are streaming counters — and when every node
@@ -3321,12 +3717,8 @@ final class LmdbNativeKernelIr {
 	 * to save and restore (the looping producers). Single-activation nodes have a saved completion flag so expressions
 	 * and SERVICE witnesses are not re-evaluated when a downstream producer resumes.
 	 * <p>
-	 * {@code ProbeClose} is admitted even though it produces no column, because its state is a single repetition
-	 * counter and its repetition count is recomputable from the adjacency view: it re-emits the continuation once per
-	 * matching neighbour (multiplicity) or at most once (semi), and both collapse to "emit {@code reps} times" with
-	 * {@code reps} derived from the key on every entry. Note that semi mode is the {@code EnumerateEntry} hazard in
-	 * disguise — at most one emission per key — and is only safe here because the counter distinguishes "not started"
-	 * from "already emitted".
+	 * {@code ProbeClose} retains both the match count and the current repetition across pauses. The same state
+	 * distinguishes a semi-join that has already emitted its one match from one that has not yet been tested.
 	 */
 	private static boolean isResumable(List<Node> pipeline, Terminal terminal) {
 		if (!(terminal instanceof Emit)) {
@@ -3439,9 +3831,12 @@ final class LmdbNativeKernelIr {
 		final Requirements requirements;
 		final FactorCountGuards factorCountGuards;
 		final AggregateProjections aggregateProjections;
+		final Node wildcardMultiplicityTail;
+		final LmdbNativeWeightedPipeline.Analysis countPlan;
+		final JoinedCount joinedCount;
 		final LmdbNativeProducerSchedule.Index producerSchedules;
 		/** Emission choice is captured once and participates in the compiler cache identity. */
-		final boolean compiledCountSpecialization;
+		final boolean countSpecialization;
 		/** Shared native top-K/spill sink; capture admission in the generated shape. */
 		final boolean boundedOrder;
 		final boolean boundedGroups;
@@ -3483,6 +3878,175 @@ final class LmdbNativeKernelIr {
 			return needsState;
 		}
 
+		/**
+		 * Index in the emitted tuple that partitions an outer DISTINCT. Both tiers must preserve the same physical key
+		 * order. A scheduled projection may scatter page fragments even when its ordinary fallback is ordered.
+		 */
+		int contiguousDistinctOutput(NativeLmdbQuerySource.NativeAdjacency[] views) {
+			if (!resumable || !(terminal instanceof Emit emit) || emit.distinct || emit.mods.orderKeys != null) {
+				return -1;
+			}
+			int column = contiguousDistinctColumn(pipeline, views);
+			if (column >= 0) {
+				for (int i = 0; i < emit.cols.length; i++) {
+					if (emit.cols[i] == column) {
+						return i;
+					}
+				}
+			}
+			return -1;
+		}
+
+		private int contiguousDistinctColumn(List<Node> nodes, NativeLmdbQuerySource.NativeAdjacency[] views) {
+			for (int i = 0; i < nodes.size(); i++) {
+				Node node = nodes.get(i);
+				if (isStatelessRowNode(node) || isSingleActivationNode(node)
+						|| node instanceof ProbeClose close && !close.multiplicity) {
+					continue;
+				}
+				if (producerSchedules.get(nodes, node) != null) {
+					return -1;
+				}
+				int column;
+				BitSet writes = new BitSet(columnCount);
+				if (node instanceof EnumerateAdjKeys keys && !keys.wildcard
+						&& distinctRoot(views[keys.adjacency], keys.keyCol, keys.valueCol, keys.ctxCol)) {
+					column = keys.keyCol;
+				} else if (node instanceof SipKeyProbe probe
+						&& distinctRoot(views[probe.domainAdjacency], probe.keyCol, probe.valueCol, probe.ctxCol)) {
+					column = probe.keyCol;
+				} else if (node instanceof LexicalFrameLeftJoin lexical) {
+					column = contiguousDistinctColumn(lexical.left, views);
+					// Every right row and the null extension must retain the current left key.
+					addColumns(writes, lexical.problemCols);
+					addFusedWrites(lexical.right, writes);
+				} else {
+					return -1;
+				}
+				if (column < 0) {
+					return -1;
+				}
+				addFusedWrites(nodes, i + 1, writes);
+				return writes.get(column) ? -1 : column;
+			}
+			return -1;
+		}
+
+		private static boolean distinctRoot(NativeLmdbQuerySource.NativeAdjacency view, int key, int value,
+				int context) {
+			return key != value && (context < 0 || context != key && context != value)
+					&& view != null && view.supportsKeyEnumeration();
+		}
+
+		static void addColumns(BitSet writes, int... columns) {
+			for (int column : columns) {
+				if (column >= 0) {
+					writes.set(column);
+				}
+			}
+		}
+
+		void addProjectionWrites(LmdbNativeProducerSchedule schedule, BitSet writes) {
+			var layout = schedule.layout;
+			addColumns(writes, layout.predicateCol(), layout.rootCol(), layout.neighborCol(), layout.contextCol());
+			for (int level = 0; level < schedule.savedColumns.length; level++) {
+				// open() captures INPUT from the activation row before any advancement, and enter(INPUT) can only
+				// replace it with values already covered by the layout, later-grain saves, or program writes below.
+				// A retained input therefore cannot change a column outside the enclosing and local write effects.
+				if (level != LmdbNativeProducerSchedule.INPUT) {
+					addColumns(writes, schedule.savedColumns[level]);
+				}
+				addFusedWrites(schedule.programs.get(level), writes);
+			}
+		}
+
+		private void addFusedWrites(List<Node> nodes, BitSet writes) {
+			addFusedWrites(nodes, 0, writes);
+		}
+
+		private void addFusedWrites(List<Node> nodes, int first, BitSet writes) {
+			for (int i = first; i < nodes.size(); i++) {
+				Node node = nodes.get(i);
+				// The ordinary program can execute when projection admission is refused.
+				addNodeWrites(node, writes);
+				LmdbNativeProducerSchedule schedule = producerSchedules.get(nodes, node);
+				if (schedule != null) {
+					addProjectionWrites(schedule, writes);
+				}
+			}
+		}
+
+		/** Only a shared wildcard slot needs to restore its predicate when a nested scan returns. */
+		int sharedWildcardView(Node node) {
+			if (requirements.sharedWildcardViews == null) {
+				return -1;
+			}
+			int view = wildcardView(node);
+			return view >= 0 && requirements.sharedWildcardViews.get(view) ? view : -1;
+		}
+
+		/** Register effects of audited native operations, including fused programs that share the pull register row. */
+		void addNodeWrites(Node node, BitSet writes) {
+			switch (node) {
+			case PlanRows plan -> {
+				// produced() excludes correlated columns and, for PlanFactors, non-scalar outputs.
+				addColumns(writes, plan.outCols);
+			}
+			case Exists exists -> addFusedWrites(exists.pipeline, writes);
+			case HashBuild hash -> addFusedWrites(hash.pipeline, writes);
+			case Union union -> {
+				addColumns(writes, union.resetColumns());
+				for (List<Node> branch : union.branches) {
+					addFusedWrites(branch, writes);
+				}
+			}
+			case LeftGroup left -> {
+				addColumns(writes, left.resetColumns());
+				addColumns(writes, left.restoreColumns());
+				addFusedWrites(left.arm, writes);
+			}
+			case LexicalFrameLeftJoin lexical -> {
+				addColumns(writes, lexical.problemCols);
+				addColumns(writes, lexical.resetColumns());
+				addFusedWrites(lexical.left, writes);
+				addFusedWrites(lexical.right, writes);
+			}
+			// Even some non-payload fused wildcard operations install a context register.
+			case EnumeratePredicates enumerate -> addWildcardWrites(enumerate, enumerate.ctxCol, writes);
+			case EnumerateWildcard enumerate -> addWildcardWrites(enumerate, enumerate.ctxCol, writes);
+			case SipDomainWildcard probe -> addWildcardWrites(probe, probe.ctxCol, writes);
+			case SipKeyWildcard probe -> addWildcardWrites(probe, probe.ctxCol, writes);
+			case EnumerateAdjKeys _,EnumerateDomain _,EnumerateNodeDomainIntersection _,EnumerateTerms _,SipDomainProbe _,SipKeyProbe _,Probe _,ProbeVariable _,ScanQuad _,Intersect _,LeftProbe _,PathExpand _,HashProbe _,BindAlias _,BindHook _ ->
+				node.produced(writes);
+			case EnumerateEntry _,ProbeClose _,FilterEntryCompatible _ -> {
+				// These guards and entry producers leave the row untouched.
+			}
+			default -> {
+				if (!LmdbNativeKernelIr.isFilter(node)) {
+					writes.set(0, columnCount);
+				}
+			}
+			}
+		}
+
+		private static void addWildcardWrites(Node node, int contextColumn, BitSet writes) {
+			node.produced(writes);
+			addColumns(writes, contextColumn);
+		}
+
+		boolean specializedScalarCount() {
+			if (!countSpecialization || !(terminal instanceof Aggregate aggregate)
+					|| aggregate.groupCols.length != 0) {
+				return false;
+			}
+			for (AggregateOutput output : aggregate.outputs) {
+				if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR || output.hookDistinct) {
+					return false;
+				}
+			}
+			return true;
+		}
+
 		Kernel(int columnCount, List<Node> pipeline, Terminal terminal) {
 			this(columnCount, pipeline, terminal, TelemetryMode.NONE);
 		}
@@ -3509,7 +4073,7 @@ final class LmdbNativeKernelIr {
 			this.terminal.requirements(requirements);
 			validateColumns();
 			this.factorCountGuards = factorCountGuards(this);
-			this.compiledCountSpecialization = factorCountGuards != null && factorCountGuards.guards.length > 0
+			this.countSpecialization = factorCountGuards != null && factorCountGuards.guards.length > 0
 					&& factorCountGuards.guards.length <= 4
 					&& !"false".equals(System.getProperty(COUNT_SPECIALIZATION_PROPERTY));
 			AggregateProperties aggregateProperties = aggregateProperties(this.pipeline, this.terminal);
@@ -3522,8 +4086,10 @@ final class LmdbNativeKernelIr {
 			this.aggregateDistinctModes = aggregateProperties.distinctModes;
 			this.orderedInputsRequired = aggregateProperties.orderedInputsRequired;
 			this.uniqueDomainsRequired = (BitSet) aggregateProperties.uniqueDomainsRequired.clone();
+			this.wildcardMultiplicityTail = wildcardMultiplicityTail(this);
+			this.countPlan = LmdbNativeWeightedPipeline.analyze(this);
 			this.producerSchedules = LmdbNativeProducerSchedule.create(this);
-			int vectorTail = vectorTailEnabled() ? findVectorTail(this.pipeline) : -1;
+			int vectorTail = !countPlan.requiresRowOrder() && vectorTailEnabled() ? findVectorTail(this.pipeline) : -1;
 			if (vectorTail >= 0) {
 				Node tailProducer = this.pipeline.get(vectorTail);
 				LmdbNativeProducerSchedule schedule = producerSchedules.get(this.pipeline, tailProducer);
@@ -3544,8 +4110,12 @@ final class LmdbNativeKernelIr {
 			this.vectorTailIndex = resumable && vectorTail >= 0 && this.pipeline.get(vectorTail) instanceof LeftProbe
 					? -1
 					: vectorTail;
+			this.joinedCount = joinedCount(this);
 			StringBuilder key = new StringBuilder("ir1:");
 			producerSchedules.key(key);
+			if (wildcardMultiplicityTail != null) {
+				key.append("wm1;");
+			}
 			if (aggregateProjections != null)
 				key.append("marginals1;");
 			if (boundedOrder)
@@ -3554,7 +4124,7 @@ final class LmdbNativeKernelIr {
 				key.append("bg1;");
 			if (factorCountGuards != null)
 				key.append("fw1;");
-			if (compiledCountSpecialization)
+			if (countSpecialization)
 				key.append("ff1;");
 			if (vectorTailIndex >= 0) {
 				key.append("vt").append(vectorTailIndex).append(';');
@@ -3580,6 +4150,20 @@ final class LmdbNativeKernelIr {
 			}
 			this.terminal.key(key);
 			this.shapeKey = key.toString();
+		}
+
+		/** Number like instructions across nested regions, including sibling builds reusing one table slot. */
+		int operatorOrdinal(Node wanted) {
+			int[] state = { 0, -1 };
+			visitNodes(pipeline, node -> {
+				if (node.getClass() == wanted.getClass()) {
+					if (node == wanted) {
+						state[1] = state[0];
+					}
+					state[0]++;
+				}
+			});
+			return state[1];
 		}
 
 		Kernel withTelemetry(TelemetryMode mode) {
@@ -4280,6 +4864,39 @@ final class LmdbNativeKernelIr {
 
 		String className() {
 			return "org.eclipse.rdf4j.sail.lmdb.gen.IrKernel_" + Long.toHexString(fnv(shapeKey));
+		}
+
+		/**
+		 * Maps registers to quad positions for a top-level projection with only membership guards. Such a pipeline
+		 * never needs a suspended inner frame, and at most one result can consume each input.
+		 */
+		int[] directScanOffsets() {
+			if (!resumable || !(terminal instanceof Emit emit) || emit.distinct || pipeline.isEmpty()
+					|| !(pipeline.getFirst() instanceof ScanQuad scan) || !producerSchedules.isEmpty()) {
+				return null;
+			}
+			int[] offsets = new int[columnCount];
+			Arrays.fill(offsets, -1);
+			for (int i = 0; i < scan.outCols.length; i++) {
+				if (scan.outCols[i] >= 0) {
+					offsets[scan.outCols[i]] = i;
+				}
+			}
+			for (int col : emit.cols) {
+				if (offsets[col] < 0) {
+					return null;
+				}
+			}
+			for (int i = 1; i < pipeline.size(); i++) {
+				if (!(pipeline.get(i) instanceof Exists exists) || !exists.simplePresence()) {
+					return null;
+				}
+				Operand key = ((Probe) exists.pipeline.getFirst()).key;
+				if (key.kind != Operand.COL || offsets[key.index] < 0) {
+					return null;
+				}
+			}
+			return offsets;
 		}
 
 		int stride() {

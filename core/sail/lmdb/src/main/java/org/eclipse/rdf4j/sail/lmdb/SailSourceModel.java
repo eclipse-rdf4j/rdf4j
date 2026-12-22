@@ -42,15 +42,11 @@ import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.SailStore;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * A {@link Model} that keeps the {@link Statement}s in an {@link SailSource}.
  */
 class SailSourceModel extends AbstractModel implements AutoCloseable {
-
-	private static final Logger logger = LoggerFactory.getLogger(SailSourceModel.class);
 
 	private boolean closed;
 
@@ -190,7 +186,7 @@ class SailSourceModel extends AbstractModel implements AutoCloseable {
 
 	final SailSource source;
 
-	private final AutoCloseable ownedWriterCleanup;
+	private final LmdbSailStore.PrivateModelWriterOwner writerOwner;
 
 	SailDataset dataset;
 
@@ -205,19 +201,18 @@ class SailSourceModel extends AbstractModel implements AutoCloseable {
 	public SailSourceModel(SailStore store) {
 		// Store-backed models own a private NONE publication independently of the outer changeset.
 		if (store instanceof LmdbSailStore lmdb) {
-			Object owner = new LmdbSailStore.PrivateModelWriterOwner();
-			source = lmdb.getExplicitSailSource(owner);
-			ownedWriterCleanup = () -> lmdb.completeWriterRollback(owner);
+			writerOwner = lmdb.new PrivateModelWriterOwner();
+			source = lmdb.getExplicitSailSource(writerOwner);
 		} else {
 			source = store.getExplicitSailSource();
-			ownedWriterCleanup = null;
+			writerOwner = null;
 		}
 	}
 
 	public SailSourceModel(SailSource source) {
 		// An arbitrary backing source can carry a stronger transaction; do not grant checkpoint authority.
 		this.source = source;
-		ownedWriterCleanup = null;
+		writerOwner = null;
 	}
 
 	@Override
@@ -277,7 +272,7 @@ class SailSourceModel extends AbstractModel implements AutoCloseable {
 			}
 			failure = closeResource(currentSink, failure);
 		}
-		failure = closeResource(ownedWriterCleanup, failure);
+		failure = closeResource(writerOwner, failure);
 		if (failure != null) {
 			throw propagate(failure);
 		}
@@ -307,16 +302,22 @@ class SailSourceModel extends AbstractModel implements AutoCloseable {
 		}
 	}
 
+	synchronized long knownSize() {
+		return Math.max(0L, size);
+	}
+
 	@Override
 	public synchronized int size() {
+		checkPublication();
 		if (size < 0) {
+			long count = 0;
 			try {
 				CloseableIteration<? extends Statement> iter;
 				iter = dataset().getStatements(null, null, null);
 				try {
 					while (iter.hasNext()) {
 						iter.next();
-						size++;
+						count++;
 					}
 				} finally {
 					iter.close();
@@ -324,6 +325,7 @@ class SailSourceModel extends AbstractModel implements AutoCloseable {
 			} catch (SailException e) {
 				throw new ModelException(e);
 			}
+			size = count;
 		}
 		if (size > Integer.MAX_VALUE) {
 			return Integer.MAX_VALUE;
@@ -405,28 +407,52 @@ class SailSourceModel extends AbstractModel implements AutoCloseable {
 			throw new UnsupportedOperationException("Incomplete statement");
 		}
 		try {
-			if (contains(subj, pred, obj, contexts)) {
-				logger.trace("already contains statement {} {} {} {}", subj, pred, obj, contexts);
-				return false;
-			}
-			if (size >= 0) {
-				size++;
-			}
 			if (contexts == null || contexts.length == 0) {
-				sink().approve(subj, pred, obj, null);
-			} else {
-				for (Resource ctx : contexts) {
-					sink().approve(subj, pred, obj, ctx);
-				}
+				return addQuad(subj, pred, obj, null);
 			}
-			return true;
+			boolean added = false;
+			for (Resource context : contexts) {
+				added |= addQuad(subj, pred, obj, context);
+			}
+			return added;
 		} catch (SailException e) {
 			throw new ModelException(e);
 		}
 	}
 
+	private boolean addQuad(Resource subj, IRI pred, Value obj, Resource context) {
+		if (writerOwner != null && writerOwner.isOverflow()) {
+			// Resolve caller-owned or lazy terms before entering the writer or closing their read view.
+			Statement captured = writerOwner.capture(subj, pred, obj, context);
+			subj = captured.getSubject();
+			pred = captured.getPredicate();
+			obj = captured.getObject();
+			context = captured.getContext();
+		}
+		Optional<Boolean> pending = writerOwner == null ? Optional.empty()
+				: writerOwner.contains(sink, subj, pred, obj, context);
+		if (pending.isPresent() ? pending.get() : contains(subj, pred, obj, context)) {
+			return false;
+		}
+		releaseOverflowReader();
+		sink().approve(subj, pred, obj, context);
+		if (size >= 0) {
+			size++;
+		}
+		return true;
+	}
+
+	private void releaseOverflowReader() {
+		if (writerOwner != null && writerOwner.isOverflow() && dataset != null) {
+			Throwable failure = releaseReader();
+			if (failure != null) {
+				throw propagate(failure);
+			}
+		}
+	}
+
 	@Override
-	public boolean addAll(Collection<? extends Statement> statements) {
+	public synchronized boolean addAll(Collection<? extends Statement> statements) {
 		if (statements.isEmpty()) {
 			return false;
 		}
@@ -443,6 +469,7 @@ class SailSourceModel extends AbstractModel implements AutoCloseable {
 
 		for (Statement statement : statements) {
 			if (tempSet.size() >= 1024) {
+				releaseOverflowReader();
 				sink().approveAll(tempSet, contexts);
 				if (size >= 0) {
 					size += tempSet.size();
@@ -459,6 +486,7 @@ class SailSourceModel extends AbstractModel implements AutoCloseable {
 		}
 
 		if (!tempSet.isEmpty()) {
+			releaseOverflowReader();
 			sink().approveAll(tempSet, contexts);
 			if (size >= 0) {
 				size += tempSet.size();
@@ -597,18 +625,26 @@ class SailSourceModel extends AbstractModel implements AutoCloseable {
 		return sink;
 	}
 
+	/** A failed private publication can leave both a stale count and a readable but incomplete prefix. */
+	private void checkPublication() {
+		if (writerOwner != null) {
+			try {
+				writerOwner.checkTransaction();
+			} catch (SailException failure) {
+				throw new ModelException(failure);
+			}
+		}
+	}
+
 	private synchronized SailDataset dataset() throws SailException {
 		if (closed) {
 			throw new IllegalStateException("SailSourceModel is closed");
 		}
+		checkPublication();
 		if (sink != null) {
 			SailSink pendingSink = sink;
-			SailDataset staleDataset = dataset;
 			sink = null;
-			dataset = null;
-			Throwable failure = closeOpenStatementIterators();
-			// The pending publication can require map growth. Release our obsolete reader before it drains views.
-			failure = closeResource(staleDataset, failure);
+			Throwable failure = releaseReader();
 			try {
 				pendingSink.flush();
 			} catch (Throwable e) {
@@ -623,6 +659,13 @@ class SailSourceModel extends AbstractModel implements AutoCloseable {
 			dataset = source.dataset(level);
 		}
 		return dataset;
+	}
+
+	/** A write or a publication can require map growth that drains this reader. */
+	private Throwable releaseReader() {
+		SailDataset staleDataset = dataset;
+		dataset = null;
+		return closeResource(staleDataset, closeOpenStatementIterators());
 	}
 
 	private Throwable closeOpenStatementIterators() {
@@ -656,7 +699,7 @@ class SailSourceModel extends AbstractModel implements AutoCloseable {
 		dataset = null;
 		failure = closeResource(partialSink, failure);
 		failure = closeResource(partialDataset, failure);
-		return closeResource(ownedWriterCleanup, failure);
+		return closeResource(writerOwner, failure);
 	}
 
 	private static Throwable closeResource(AutoCloseable resource, Throwable failure) {

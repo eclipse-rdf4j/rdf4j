@@ -40,9 +40,31 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 	/** Immutable after cancellationRequested is published; null means an unattributed thread interruption. */
 	private Object cancellationOrigin;
 	private final NativeCancellationToken parent;
+	private final LmdbNativeQueryMemoryScope memoryScope;
 	private final long evaluationId;
 	private final long ownerThreadId;
 	private boolean cancellationAcknowledged;
+	private LmdbNativePhysicalAccessTrace physicalTrace;
+	private PlanningBudget planningBudget;
+
+	PlanningBudget planningBudget(LmdbNativeQueryMemoryScope scope) {
+		synchronized (evaluationOwner) {
+			if (evaluationOwner.planningBudget == null) {
+				evaluationOwner.planningBudget = PlanningBudget.forEvaluation(scope.regularRemainingBytes());
+			}
+			return evaluationOwner.planningBudget;
+		}
+	}
+
+	/** All sibling and nested evaluations share one bounded trace when telemetry was requested. */
+	LmdbNativePhysicalAccessTrace physicalTrace() {
+		synchronized (evaluationOwner) {
+			if (evaluationOwner.physicalTrace == null) {
+				evaluationOwner.physicalTrace = new LmdbNativePhysicalAccessTrace();
+			}
+			return evaluationOwner.physicalTrace;
+		}
+	}
 
 	NativeCancellationToken() {
 		this(null);
@@ -50,12 +72,27 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 
 	/** A pipeline can stop its workers without cancelling its enclosing query or a later fallback. */
 	NativeCancellationToken(NativeCancellationToken parent) {
+		this(parent, parent == null ? null : parent.memoryScope);
+	}
+
+	NativeCancellationToken(NativeCancellationToken parent, LmdbNativeQueryMemoryScope memoryScope) {
+		this(parent, memoryScope, null);
+	}
+
+	NativeCancellationToken(NativeCancellationToken parent, LmdbNativeQueryMemoryScope memoryScope,
+			PlanningBudget planningBudget) {
+		this.memoryScope = memoryScope;
+		this.planningBudget = planningBudget;
 		this.parent = parent;
 		this.evaluationThread = parent == null ? Thread.currentThread() : parent.evaluationThread;
 		this.evaluationOwner = parent == null ? this : parent.evaluationOwner;
 		this.cursorWork = parent == null ? new CursorWork.PerThread() : null;
 		this.evaluationId = parent == null ? NEXT_EVALUATION_ID.incrementAndGet() : parent.evaluationId;
 		this.ownerThreadId = parent == null ? evaluationThread.threadId() : parent.ownerThreadId;
+	}
+
+	LmdbNativeQueryMemoryScope memoryScope() {
+		return memoryScope;
 	}
 
 	/** Each operator can stop locally while retaining the evaluation owner's cancellation. */
@@ -263,6 +300,12 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 		if (current != null) {
 			current.check();
 		}
+	}
+
+	/** Checks both the executing query and any speculative probe on this thread. */
+	static void checkpoint() {
+		checkCurrent();
+		LmdbNativeProbeDeadline.poll(0);
 	}
 
 	@Override

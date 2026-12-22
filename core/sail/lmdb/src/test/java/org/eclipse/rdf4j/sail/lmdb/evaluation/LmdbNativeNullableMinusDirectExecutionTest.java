@@ -24,6 +24,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -50,6 +52,108 @@ class LmdbNativeNullableMinusDirectExecutionTest {
 			+ "FILTER EXISTS { ?x :anchor :yes MINUS { ?x :anchor :yes . ?s :witness :yes } } }";
 	@TempDir
 	File directory;
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2, 3 })
+	void minusBatchRestoresNullableUnionRowBeforeRefilling(int batchRows) throws Exception {
+		String previousBatchRows = System.getProperty(NativeBatch.ROWS_PROPERTY);
+		String previousNativeBatch = System.getProperty(NativeBatch.ENABLED_PROPERTY);
+		String previousWildcard = System.getProperty(LmdbWildcardPredicateBatch.ENABLED_PROPERTY);
+		System.setProperty(NativeBatch.ROWS_PROPERTY, Integer.toString(batchRows));
+		System.setProperty(NativeBatch.ENABLED_PROPERTY, "true");
+		System.setProperty(LmdbWildcardPredicateBatch.ENABLED_PROPERTY, "true");
+		LmdbStore store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false));
+		SailRepository nativeRepository = new SailRepository(store);
+		SailRepository memory = new SailRepository(new MemoryStore());
+		try {
+			String data = "@prefix : <" + NS + "> . "
+					+ ":a :anchor :yes . :a :value \"x\" . "
+					+ ":b1 :anchor :yes . :b2 :anchor :yes . :b1 :blockedBy :blocked .";
+			for (SailRepository repository : List.of(nativeRepository, memory)) {
+				repository.init();
+				try (var connection = repository.getConnection()) {
+					connection.add(new StringReader(data), "", RDFFormat.TURTLE);
+				}
+			}
+			String query = "PREFIX : <" + NS + "> SELECT ?s ?x WHERE { "
+					+ "{ { VALUES (?s ?x) { (:a \"x\") } } UNION { VALUES ?s { :b1 :b2 } } } "
+					+ "MINUS { ?s ?p :blocked } }";
+			List<String> expected = minusRows(memory, query);
+			assertThat(expected).containsExactlyInAnyOrder(NS + "a|x", NS + "b2|<unbound>");
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
+				NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "x", 1, "p", 2), null);
+				layout.freeze(List.of("s", "x", "p"));
+				RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+				try {
+					assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, source, layout)).isTrue();
+					var factory = SimpleValueFactory.getInstance();
+					ValuesPlan first = new ValuesPlan(new ValuesRow[] {
+							new ValuesRow(new int[] { 0, 1 },
+									new long[] { source.idOf(factory.createIRI(NS + "a")),
+											source.idOf(factory.createLiteral("x")) }) });
+					ValuesPlan second = new ValuesPlan(new ValuesRow[] {
+							new ValuesRow(new int[] { 0 }, new long[] { source.idOf(factory.createIRI(NS + "b1")) }),
+							new ValuesRow(new int[] { 0 }, new long[] { source.idOf(factory.createIRI(NS + "b2")) }) });
+					PatternPlan right = new PatternPlan(Term.slot(0), Term.slot(2),
+							Term.constant(source.idOf(factory.createIRI(NS + "blocked"))), Term.unbound(),
+							ContextConstraint.UNRESTRICTED, false, null, "", null, 1D,
+							source.indexAccessProfile());
+					MinusPlan plan = new MinusPlan(new UnionPlan(first, second), right, 1L);
+					try (var scope = LmdbFusedSipFactorizedRuntime.enter(1L, 1L << 24, false);
+							RowCursor cursor = plan.open(row)) {
+						assertThat(cursor).as("the wildcard MINUS batch route is active").isNotNull();
+						assertThat(cursor.getClass().getSimpleName()).isEqualTo("MinusBatchCursor");
+						List<String> actual = new ArrayList<>();
+						while (row.advance(cursor)) {
+							actual.add(row.view.getValue("s").stringValue() + "|"
+									+ (row.view.hasBinding("x") ? row.view.getValue("x").stringValue() : "<unbound>"));
+						}
+						assertThat(actual).as("native batch %s vs generic SPARQL bag", batchRows)
+								.containsExactlyInAnyOrderElementsOf(expected);
+					}
+				} finally {
+					row.memoryScope.close();
+				}
+			}
+		} finally {
+			try {
+				nativeRepository.shutDown();
+			} finally {
+				memory.shutDown();
+				if (previousBatchRows == null) {
+					System.clearProperty(NativeBatch.ROWS_PROPERTY);
+				} else {
+					System.setProperty(NativeBatch.ROWS_PROPERTY, previousBatchRows);
+				}
+				if (previousNativeBatch == null) {
+					System.clearProperty(NativeBatch.ENABLED_PROPERTY);
+				} else {
+					System.setProperty(NativeBatch.ENABLED_PROPERTY, previousNativeBatch);
+				}
+				if (previousWildcard == null) {
+					System.clearProperty(LmdbWildcardPredicateBatch.ENABLED_PROPERTY);
+				} else {
+					System.setProperty(LmdbWildcardPredicateBatch.ENABLED_PROPERTY, previousWildcard);
+				}
+			}
+		}
+	}
+
+	private static List<String> minusRows(SailRepository repository, String query) {
+		try (var connection = repository.getConnection();
+				var result = connection.prepareTupleQuery(query).evaluate()) {
+			return QueryResults.asList(result)
+					.stream()
+					.map(bindings -> bindings.getValue("s").stringValue() + "|"
+							+ (bindings.hasBinding("x") ? bindings.getValue("x").stringValue() : "<unbound>"))
+					.toList();
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })

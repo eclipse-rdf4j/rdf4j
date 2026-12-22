@@ -74,7 +74,8 @@ class LmdbNativeParallelHashBuildQuoteTest {
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED;
 	private static final String NS = "urn:parallel-hash-build:";
 	private static final int BUILD_ROWS = 512;
-	private static final int PROBE_ROWS = 1024;
+	// A full feature-priced private build needs enough avoided probes to repay every root window.
+	private static final int PROBE_ROWS = 8192;
 	private static final IRI VALUE = SimpleValueFactory.getInstance().createIRI(NS + "value");
 	private static final IRI BUILD = SimpleValueFactory.getInstance().createIRI(NS + "build");
 	private static final IRI PROBE = SimpleValueFactory.getInstance().createIRI(NS + "probe");
@@ -163,7 +164,8 @@ class LmdbNativeParallelHashBuildQuoteTest {
 		Measured measured = measure(limit);
 		double required = limit < 0 ? measured.buildRows() : BUILD_ROWS;
 		assertThat(measured.features().expected(Feature.OUTPUT_MATERIALIZATION))
-				.isEqualTo(limit < 0 ? BUILD_ROWS : limit);
+				.as("the probe-first membership point expects one match per probe; the actual bag is checked separately")
+				.isEqualTo(limit < 0 ? PROBE_ROWS : limit);
 		assertThat(measured.features().expected(Feature.HASH_BUILD_ROW))
 				.as("full consumption replays every window; the first output requires at least one complete private build")
 				.isGreaterThanOrEqualTo(required / measured.speedup());
@@ -194,7 +196,8 @@ class LmdbNativeParallelHashBuildQuoteTest {
 	void missingProbeDomainMetadataDoesNotEraseAnActuallyOpenedPrivateBuild(int limit) throws Exception {
 		Measured measured = measure(limit, true);
 		assertThat(measured.features().expected(Feature.OUTPUT_MATERIALIZATION))
-				.isEqualTo(limit < 0 ? BUILD_ROWS : limit);
+				.as("the probe-first membership point expects one match per probe; the actual bag is checked separately")
+				.isEqualTo(limit < 0 ? PROBE_ROWS : limit);
 		// A successfully admitted adjacency root has at least 2 * grantedWorkers keys/windows, even when its
 		// optional cost metadata is absent. Before the first output only one complete build is unavoidable.
 		double required = limit < 0 ? 2D * 2D * BUILD_ROWS : BUILD_ROWS;
@@ -238,7 +241,11 @@ class LmdbNativeParallelHashBuildQuoteTest {
 			LmdbNativeEvaluationStrategy strategy = spy(new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
 					new EvaluationStatistics(), false));
 			doReturn(ROUTE).when(strategy).forcedExecutionStrategyName();
-			TupleExpr parsed = optimized.expression();
+			QueryEvaluationStep optimizedCompiled = LmdbNativeAggregateCompiler.tryCompile(optimized.expression(),
+					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
+			assertThat(optimizedCompiled).isInstanceOf(NativeRowsStep.class);
+			NativeHashQuoteTestFixture.assertSmallerFirstChainPreferred((NativeRowsStep) optimizedCompiled);
+			TupleExpr parsed = NativeHashQuoteTestFixture.probeFirst(optimized.expression(), PROBE);
 			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(parsed,
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
 			assertThat(compiled).as("the ordinary compiler must retain the complete parsed row query")

@@ -35,6 +35,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** A measured strategy needs execution evidence at one identifiable decision occurrence. */
 @Isolated
@@ -101,6 +103,41 @@ class LmdbNativeRegretExecutionAuditTest {
 				.as("A timing of LIMIT 0 is not a measurement of a nested-loop execution")
 				.isNaN();
 		assertThat(measurement.note()).contains("nestedLoop");
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void regretRowsSeparateServedAndUnavailableAlternatives(boolean interleaved) throws Exception {
+		String query = "SELECT ?s ?o WHERE { ?s <urn:p> ?m . ?m <urn:p> ?o }";
+		var timings = interleaved
+				? LmdbNativeRegretHarness.measureQueryInterleaved(repository, "chain", "spoc,posc", "lmdbOnly",
+						query, 0, 1, 0)
+				: LmdbNativeRegretHarness.measureQuery(repository, "chain", "spoc,posc", "lmdbOnly", query, 0, 1);
+		List<String> lines = LmdbNativeRegretHarness.render(timings);
+		assertThat(lines.get(0))
+				.endsWith("\ttraceVersion\tscope\trequested\tserving\tterminal\tdemand\tstate\tresult\tcomplete");
+		var rows = lines.stream().skip(1).map(line -> line.split("\t", -1)).toList();
+		assertThat(rows).allSatisfy(row -> {
+			assertThat(row).hasSize(23);
+			assertThat(row[14]).isEqualTo("1");
+			assertThat(row[15]).isEqualTo("outer");
+			assertThat(row[16]).isEqualTo(row[4]);
+		});
+		var served = rows.stream().filter(row -> row[22].equals("true")).toList();
+		assertThat(served).isNotEmpty().allSatisfy(row -> {
+			assertThat(row[17]).isEqualTo(row[16]);
+			assertThat(row[18]).isEqualTo("EXHAUSTED");
+			assertThat(row[8]).isEqualTo("1");
+			for (int field = 19; field <= 21; field++) {
+				assertThat(row[field]).isNotBlank().isEqualTo(served.get(0)[field]);
+			}
+		});
+		assertThat(rows).anySatisfy(row -> {
+			assertThat(row[12]).contains("declined:");
+			assertThat(row[6]).isEqualTo("NaN");
+			assertThat(row[17]).isEmpty();
+			assertThat(row[22]).isEqualTo("false");
+		});
 	}
 
 	@Test

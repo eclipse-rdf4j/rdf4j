@@ -19,12 +19,15 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeAccessRequirement.Capability;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.Test;
@@ -349,6 +352,101 @@ class LmdbNativeDispatchLoopEdgeCaseTest {
 	}
 
 	@Test
+	void revisedRowsProposalLosesToUnchangedRival() throws IOException {
+		for (double replacementPrice : new double[] { 100D, 25D }) {
+			var proposals = new AtomicInteger();
+			var originalReleases = new AtomicInteger();
+			var replacementReleases = new AtomicInteger();
+			var replacementOpens = new AtomicInteger();
+			var rivalProposals = new AtomicInteger();
+			String incomingRow = "unchanged";
+			var shared = LmdbNativeFactorizedQuoteTest.row(new LmdbNativeRowDetachmentTest.FakeStoreSource());
+			shared.replaceSlot(0, 17);
+			var requirement = new NativeAccessRequirement(new SnapshotScope(), 0, 7L, true, Capability.VIEW);
+			var revised = LmdbNativeStrategy.<String, String>scoped(LmdbNativeDecisionPoint.ROW, "revised",
+					(row, exclusions) -> {
+						assertThat(row).isSameAs(incomingRow);
+						assertThat(shared.slots[0]).isEqualTo(17L);
+						proposals.incrementAndGet();
+						if (exclusions.isEmpty()) {
+							return LmdbNativeAdmission.of(candidate("revised", 10D, () -> {
+								shared.replaceSlot(0, 42);
+								throw new NativeAccessRequirement.Refused(requirement, "VIEW_UNAVAILABLE");
+							}, originalReleases::incrementAndGet).requiring(Set.of(requirement)));
+						}
+						assertThat(exclusions).containsExactly(requirement);
+						return LmdbNativeAdmission.of(candidate("revised", replacementPrice, () -> {
+							replacementOpens.incrementAndGet();
+							return "replacement";
+						}, replacementReleases::incrementAndGet));
+					});
+			var rival = LmdbNativeStrategy.<String, String>of(LmdbNativeDecisionPoint.ROW, "rival", row -> {
+				rivalProposals.incrementAndGet();
+				return LmdbNativeAdmission.of(candidate("rival", 40D, () -> "rival", () -> {
+				}));
+			});
+			String label = "scoped row refusal";
+			var decision = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW, List.of(revised, rival), null)
+					.label(label)
+					.sharedRow(shared);
+			var ranked = new ArrayList<LmdbNativeDecisionRecord>();
+			LmdbNativeDispatchLoop.observeDecisions((record, actualLabel) -> {
+				if (label.equals(actualLabel)) {
+					ranked.add(record);
+				}
+			});
+			LmdbNativeDispatchLoop.Selection<String> selection;
+			try {
+				selection = decision.dispatch(incomingRow);
+			} finally {
+				LmdbNativeDispatchLoop.observeDecisions(null);
+				shared.memoryScope.close();
+			}
+			boolean replacementWins = replacementPrice < 40D;
+			assertThat(selection.id()).isEqualTo(replacementWins ? "revised" : "rival");
+			assertThat(ranked).extracting(record -> record.entries().get(record.winner()).id())
+					.containsExactly("revised", selection.id());
+			assertThat(proposals).hasValue(2);
+			assertThat(rivalProposals).hasValue(1);
+			assertThat(originalReleases).hasValue(1);
+			assertThat(replacementOpens).hasValue(replacementWins ? 1 : 0);
+			assertThat(replacementReleases).hasValue(replacementWins ? 0 : 1);
+		}
+	}
+
+	@Test
+	void bindingCleanupFailureOrAppliedRequirementCannotBeRetried() throws IOException {
+		for (boolean cleanupFailure : new boolean[] { false, true }) {
+			var requirement = new NativeAccessRequirement(new SnapshotScope(), 0, 7L, true, Capability.VIEW);
+			var refusal = new NativeAccessRequirement.Refused(requirement, "VIEW_UNAVAILABLE");
+			if (cleanupFailure) {
+				refusal.addSuppressed(new IOException("close failed"));
+			}
+			var admissions = new AtomicInteger();
+			var opens = new AtomicInteger();
+			var releases = new AtomicInteger();
+			var revised = LmdbNativeStrategy.<Void, String>scoped(LmdbNativeDecisionPoint.ROW, "revised",
+					(row, exclusions) -> {
+						admissions.incrementAndGet();
+						return LmdbNativeAdmission.of(candidate("revised", 10D, () -> {
+							opens.incrementAndGet();
+							throw refusal;
+						}, releases::incrementAndGet).requiring(Set.of(requirement)));
+					});
+			var decision = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW, List.of(revised), null);
+
+			if (cleanupFailure) {
+				assertThat(catchThrowable(() -> decision.dispatch(null))).isSameAs(refusal);
+			} else {
+				assertThat(decision.dispatch(null)).isNull();
+			}
+			assertThat(admissions).hasValue(cleanupFailure ? 1 : 2);
+			assertThat(opens).hasValue(1);
+			assertThat(releases).hasValue(cleanupFailure ? 1 : 2);
+		}
+	}
+
+	@Test
 	void groupMemoryDeclineHonorsExactForcingAndExplicitPreferences() throws IOException {
 		String parallelId = LmdbNativePackedFtree.AGGREGATE_PARALLEL;
 		String serialId = LmdbNativePackedFtree.AGGREGATE_SERIAL;
@@ -375,6 +473,34 @@ class LmdbNativeDispatchLoopEdgeCaseTest {
 				.hasMessageContaining(LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
 		assertThat(loop.forcing(parallelId + "," + alternativeId).dispatch(null).id()).isEqualTo(alternativeId);
 		assertThat(serialOpens).hasValue(0);
+	}
+
+	@Test
+	void compilerFallbackDoesNotBorrowAnIndependentlyQuotedWorkerGroup() throws Exception {
+		String compiledId = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL;
+		String interpretedId = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED;
+		var compiled = LmdbNativeCandidate.of(compiledId,
+				LmdbNativeCostQuote.streaming(LmdbNativeCostVector.point(Feature.WORKER_START, 2D), 1D), () -> {
+					LmdbNativeDispatchLoop.servedByInterpreter(compiledId, interpretedId, "COMPILE_PENDING");
+					return "two workers";
+				}, () -> {
+				});
+		var interpreter = LmdbNativeCandidate.<String>of(interpretedId,
+				LmdbNativeCostQuote.streaming(LmdbNativeCostVector.point(Feature.WORKER_START, 8D), 1D), () -> {
+					throw new AssertionError("the independent eight-worker plan must not run");
+				}, () -> {
+				});
+		var loop = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.GROUP,
+				List.of(groupStrategy(compiled), groupStrategy(interpreter)), null)
+						.advice(new LmdbNativeAdvisoryLearner(null).scope(1L, LmdbNativeAccessFacts.Source.LMDB, 0));
+
+		var selection = loop.dispatch(null);
+
+		assertAll(
+				() -> assertThat(selection.id()).isEqualTo(interpretedId),
+				() -> assertThat(selection.value()).isEqualTo("two workers"),
+				() -> assertThat(selection.expectedNanos()).isNaN(),
+				() -> assertThat(selection.observation()).isNull());
 	}
 
 	private static LmdbNativeStrategy<Void, String> groupStrategy(LmdbNativeCandidate<String> candidate) {

@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.ExactPr
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.ExactWork;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRun;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRunBuffer;
+import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.RankedRange;
 import org.eclipse.rdf4j.sail.lmdb.util.GroupMatcher;
 
 /**
@@ -515,6 +516,10 @@ final class LmdbBtreeRangeCounter {
 	 * a billion-statement index before a build.
 	 */
 	double estimateRankFraction(LmdbDb db, byte[] key, int keyLength) throws IOException {
+		return estimateRankFraction(db, key, keyLength, false);
+	}
+
+	private double estimateRankFraction(LmdbDb db, byte[] key, int keyLength, boolean after) throws IOException {
 		if (db.isEmpty()) {
 			return 0;
 		}
@@ -547,10 +552,55 @@ final class LmdbBtreeRangeCounter {
 		}
 		if (page.numKeys > 0) {
 			SearchResult leafSearch = findFirstGreaterOrEqual(page, key, keyLength, true, db.flags());
-			int index = Math.max(0, Math.min(leafSearch.index, page.numKeys));
+			int index = Math.max(0, Math.min(leafSearch.index + (after && leafSearch.exact ? 1 : 0), page.numKeys));
 			fraction += scale * index / page.numKeys;
 		}
 		return Math.max(0, Math.min(1, fraction));
+	}
+
+	/**
+	 * Invert the same equal-sibling mass model as estimateRankFraction. Each descent returns an existing key, even if
+	 * adjacent IDs differ by orders of magnitude. The enclosing transaction pins all pages. Work is bounded by the
+	 * number of requested ranges times tree depth, independent of the number of rows in a run.
+	 */
+	List<RankedRange> partitionByRank(LmdbDb db, byte[] first, byte[] last, int partitions) throws IOException {
+		double start = estimateRankFraction(db, first, first.length);
+		double end = estimateRankFraction(db, last, last.length, true);
+		List<RankedRange> ranges = new ArrayList<>();
+		byte[] previous = first;
+		double previousRank = start;
+		for (int i = 1; i < partitions; i++) {
+			double fraction = start + (end - start) * i / partitions;
+			LmdbPage page = rankPage(db.rootPgno());
+			double rank = 0D;
+			double scale = 1D;
+			for (int depth = 1; page.isBranch(); depth++) {
+				if (depth >= db.depth() || page.numKeys == 0) {
+					throw new IOException("Invalid branch in statement index at page " + page.expectedPgno);
+				}
+				scale /= page.numKeys;
+				int child = Math.clamp((int) ((fraction - rank) / scale), 0, page.numKeys - 1);
+				rank += child * scale;
+				page = rankPage(page.branchPgnoAt(page.nodeOffset(child)));
+			}
+			ensureOuterLeaf(page);
+			if (page.numKeys == 0) {
+				throw new IOException("Empty leaf in statement index at page " + page.expectedPgno);
+			}
+			scale /= page.numKeys;
+			int entry = Math.clamp((int) ((fraction - rank) / scale), 0, page.numKeys - 1);
+			byte[] key = new byte[page.keySizeAt(page.nodeOffset(entry))];
+			page.copyKey(entry, key);
+			if (Arrays.compareUnsigned(previous, key) >= 0 || Arrays.compareUnsigned(key, last) > 0) {
+				continue;
+			}
+			double boundary = rank + entry * scale;
+			ranges.add(new RankedRange(previous, Math.max(1L, Math.round((boundary - previousRank) * db.entries()))));
+			previous = key;
+			previousRank = boundary;
+		}
+		ranges.add(new RankedRange(previous, Math.max(1L, Math.round((end - previousRank) * db.entries()))));
+		return ranges;
 	}
 
 	private LmdbPage rankPage(long pgno) throws IOException {

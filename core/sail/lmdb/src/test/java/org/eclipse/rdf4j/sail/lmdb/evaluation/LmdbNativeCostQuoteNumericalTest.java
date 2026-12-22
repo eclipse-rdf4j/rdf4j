@@ -50,9 +50,15 @@ class LmdbNativeCostQuoteNumericalTest {
 		for (double rows : new double[] { Double.NaN, Double.POSITIVE_INFINITY, 0D, -1D }) {
 			LmdbNativeCostQuote quote = new LmdbNativeCostQuote(LmdbNativeCostVector.point(Feature.OPEN, 1D),
 					LmdbNativeCostVector.point(Feature.INTERPRETED_ROW, 512D), rows, false, false);
-			assertThat(quote.forSlice(1D).expected(Feature.INTERPRETED_ROW)).as("unusable rows %s", rows)
-					.isEqualTo(512D);
-			assertThat(quote.forSlice(1D).expected(Feature.OUTPUT_MATERIALIZATION)).isZero();
+			LmdbNativeCostVector slice = quote.forSlice(1D);
+			assertThat(slice.expected(Feature.INTERPRETED_ROW)).as("unusable rows %s", rows).isEqualTo(512D);
+			if (rows == 0D) {
+				assertThat(slice.expected(Feature.OUTPUT_MATERIALIZATION)).isZero();
+			} else {
+				assertThat(slice.expected(Feature.OUTPUT_MATERIALIZATION)).isNaN();
+			}
+			assertThat(slice.low(Feature.OUTPUT_MATERIALIZATION)).isZero();
+			assertThat(slice.high(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(1D);
 		}
 	}
 
@@ -64,7 +70,7 @@ class LmdbNativeCostQuoteNumericalTest {
 	}
 
 	@Test
-	void aFiniteExactWorkCountDoesNotOverflowItsMidpoint() {
+	void aFiniteExactWorkCountRetainsItsPoint() {
 		LmdbNativeCostQuote quote = LmdbNativeCostQuote.ofWork(LmdbNativeWork.exact(Double.MAX_VALUE), 1D);
 		assertThat(quote.total().low(Feature.SCANNED_ROW)).isEqualTo(Double.MAX_VALUE);
 		assertThat(quote.total().expected(Feature.SCANNED_ROW)).isEqualTo(Double.MAX_VALUE);
@@ -75,8 +81,11 @@ class LmdbNativeCostQuoteNumericalTest {
 	void aLargeFiniteIntervalKeepsItsExpectedCountBetweenItsBounds() {
 		double low = Double.MAX_VALUE * 0.75D;
 		double high = Double.MAX_VALUE;
-		LmdbNativeCostQuote quote = LmdbNativeCostQuote.ofWork(LmdbNativeWork.between(low, high), 1D);
-		assertThat(quote.total().expected(Feature.SCANNED_ROW)).isEqualTo(low + (high - low) / 2D);
+		LmdbNativeWork interval = LmdbNativeWork.between(low, high);
+		assertThat(LmdbNativeCostQuote.ofWork(interval, 1D).total().expected(Feature.SCANNED_ROW)).isNaN();
+		double expected = low + (high - low) / 2D;
+		LmdbNativeCostQuote quote = LmdbNativeCostQuote.ofWork(LmdbNativeWork.ZERO, interval, expected, 1D);
+		assertThat(quote.total().expected(Feature.SCANNED_ROW)).isEqualTo(expected).isFinite();
 		assertThat(quote.total().low(Feature.SCANNED_ROW)).isEqualTo(low);
 		assertThat(quote.total().high(Feature.SCANNED_ROW)).isEqualTo(high);
 	}
@@ -86,9 +95,13 @@ class LmdbNativeCostQuoteNumericalTest {
 		double low = 2e15D; // A finite floor above the former magnitude sentinel.
 		LmdbNativeCostQuote quote = LmdbNativeCostQuote.ofWork(LmdbNativeWork.atLeast(low), 1D);
 		assertThat(quote.total().low(Feature.SCANNED_ROW)).isEqualTo(low);
-		assertThat(quote.total().expected(Feature.SCANNED_ROW)).isEqualTo(low);
-		assertThat(quote.total().high(Feature.SCANNED_ROW)).isGreaterThanOrEqualTo(low);
+		assertThat(quote.total().expected(Feature.SCANNED_ROW)).isNaN();
+		assertThat(quote.total().high(Feature.SCANNED_ROW)).isPositive().isInfinite();
 		assertThat(quote.bounded()).isFalse();
+		LmdbNativeCostQuote modeled = LmdbNativeCostQuote.ofWork(LmdbNativeWork.ZERO, LmdbNativeWork.atLeast(low),
+				low, 1D);
+		assertThat(modeled.total().expected(Feature.SCANNED_ROW)).isEqualTo(low);
+		assertThat(modeled.bounded()).isFalse();
 	}
 
 	@Test
@@ -97,8 +110,13 @@ class LmdbNativeCostQuoteNumericalTest {
 				.plus(LmdbNativeWork.exact(Double.MAX_VALUE));
 		assertThat(overflowed.low()).isPositive().isInfinite();
 		LmdbNativeCostQuote quote = LmdbNativeCostQuote.ofWork(overflowed, 1D);
-		assertThat(quote.total().expected(Feature.SCANNED_ROW)).isEqualTo(Double.MAX_VALUE);
+		assertThat(quote.total().low(Feature.SCANNED_ROW)).isEqualTo(Double.MAX_VALUE);
+		assertThat(quote.total().expected(Feature.SCANNED_ROW)).isNaN();
 		assertThat(quote.total().high(Feature.SCANNED_ROW)).isPositive().isInfinite();
 		assertThat(quote.bounded()).isFalse();
+		LmdbNativeCostQuote modeled = LmdbNativeCostQuote.ofWork(LmdbNativeWork.ZERO, overflowed, Double.MAX_VALUE,
+				1D);
+		assertThat(modeled.total().expected(Feature.SCANNED_ROW)).isEqualTo(Double.MAX_VALUE);
+		assertThat(modeled.bounded()).isFalse();
 	}
 }

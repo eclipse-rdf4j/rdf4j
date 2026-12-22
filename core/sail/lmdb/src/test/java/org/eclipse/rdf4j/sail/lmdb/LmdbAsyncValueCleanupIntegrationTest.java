@@ -68,6 +68,145 @@ class LmdbAsyncValueCleanupIntegrationTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void bufferedAddsAdmitOncePerTransaction(boolean rollback, @TempDir File directory) {
+		ObservedStore store = new ObservedStore(directory, configuration(true));
+		store.init();
+		try (SailConnection writer = store.getConnection()) {
+			writer.begin(IsolationLevels.SNAPSHOT);
+			writer.addStatement(SUBJECT, PREDICATE, OBJECT);
+			writer.addStatement(SUBJECT, PREDICATE, VF.createLiteral("second"));
+			assertEquals(1, store.producerAdmissions.get());
+			assertEquals(0, store.producerLookups.get());
+			if (rollback) {
+				writer.rollback();
+			} else {
+				writer.commit();
+			}
+
+			int previousAdmissions = store.producerAdmissions.get();
+			writer.begin(IsolationLevels.SNAPSHOT);
+			writer.addStatement(SUBJECT, PREDICATE, VF.createLiteral("third"));
+			assertEquals(previousAdmissions + 1, store.producerAdmissions.get());
+			assertTrue(store.getBackingStore().hasValueCleanupProducer(writer));
+			writer.rollback();
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = IsolationLevels.class, names = { "READ_COMMITTED", "SNAPSHOT_READ", "SNAPSHOT",
+			"SERIALIZABLE" })
+	void preparedRollbackSkipsNoneImportCleanup(IsolationLevels isolation, @TempDir File directory) {
+		ObservedStore store = new ObservedStore(directory, configuration(true));
+		store.init();
+		try (SailConnection writer = store.getConnection()) {
+			writer.begin(isolation);
+			writer.addStatement(SUBJECT, PREDICATE, OBJECT);
+			writer.prepare();
+			int before = store.noneCleanupCalls.get();
+			writer.rollback();
+			assertEquals(before, store.noneCleanupCalls.get());
+			assertFalse(store.getBackingStore().hasValueCleanupProducer(writer));
+			writer.begin(IsolationLevels.NONE);
+			assertEquals(0, writer.size());
+			writer.rollback();
+			assertTrue(store.noneCleanupCalls.get() > before);
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void bufferedRollbackSkipsNativeAbort(@TempDir File directory) {
+		ObservedStore store = new ObservedStore(directory, configuration(true));
+		store.init();
+		try (SailConnection writer = store.getConnection()) {
+			writer.begin(IsolationLevels.SNAPSHOT);
+			writer.addStatement(SUBJECT, PREDICATE, OBJECT);
+			int before = store.nativeRollbacks.get();
+			writer.rollback();
+			assertEquals(before, store.nativeRollbacks.get());
+			assertFalse(store.getBackingStore().hasValueCleanupProducer(writer));
+			writer.begin(IsolationLevels.SNAPSHOT);
+			assertEquals(0, writer.size());
+			writer.commit();
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void publicationReusesAdmittedCleanupProducer(@TempDir File directory) {
+		ObservedStore store = new ObservedStore(directory, configuration(true));
+		store.init();
+		try (SailConnection writer = store.getConnection()) {
+			writer.begin(IsolationLevels.SNAPSHOT);
+			writer.addStatement(SUBJECT, PREDICATE, OBJECT);
+			writer.addStatement(SUBJECT, PREDICATE, VF.createLiteral("another"));
+			writer.commit();
+			assertEquals(1, store.producerAdmissions.get());
+			assertFalse(store.getBackingStore().hasValueCleanupProducer(writer));
+			assertEquals(2, writer.size());
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void delayedAdmissionCannotReplaceTheNextTransactionsProducer(@TempDir File directory) {
+		ObservedStore store = new ObservedStore(directory, configuration(true));
+		store.init();
+		try (LmdbStoreConnection writer = (LmdbStoreConnection) store.getConnection()) {
+			AsyncValueRetirementCoordinator coordinator = store.getBackingStore().asyncValueCleanupCoordinator();
+			writer.begin(IsolationLevels.SNAPSHOT);
+			writer.addStatement(SUBJECT, PREDICATE, OBJECT);
+			var previous = writer.valueCleanupGeneration();
+			writer.rollback();
+
+			writer.begin(IsolationLevels.SNAPSHOT);
+			writer.addStatement(SUBJECT, PREDICATE, OBJECT);
+			// An earlier sink captured its generation before rollback and only now reaches the coordinator.
+			assertThrows(SailException.class, () -> coordinator.admit(writer, false, previous));
+			writer.addStatement(SUBJECT, PREDICATE, VF.createLiteral("second"));
+			assertTrue(coordinator.hasProducer(writer, writer.valueCleanupGeneration()));
+			writer.rollback();
+			assertFalse(coordinator.hasProducer(writer));
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void rejectedCleanupAdmissionCanBeRetriedOnTheSameTransaction(@TempDir File directory) {
+		ObservedStore store = new ObservedStore(directory,
+				configuration(true).setAsyncValueCleanupMaxPendingProducers(1));
+		store.init();
+		try (SailConnection holder = store.getConnection(); SailConnection writer = store.getConnection()) {
+			add(store);
+			holder.begin(IsolationLevels.SNAPSHOT);
+			holder.addStatement(SUBJECT, PREDICATE, VF.createLiteral("holder"));
+			writer.begin(IsolationLevels.SNAPSHOT);
+			// A transaction with an observed snapshot must fail immediately when the only slot is occupied.
+			assertTrue(writer.hasStatement(SUBJECT, PREDICATE, OBJECT, false));
+			Literal retried = VF.createLiteral("retry");
+			SailException failure = assertThrows(SailException.class,
+					() -> writer.addStatement(SUBJECT, PREDICATE, retried));
+			assertTrue(failure.getMessage().contains("cleanup admission capacity is exhausted"));
+			assertFalse(store.getBackingStore().hasValueCleanupProducer(writer));
+
+			holder.rollback();
+			writer.addStatement(SUBJECT, PREDICATE, retried);
+			assertTrue(store.getBackingStore().hasValueCleanupProducer(writer));
+			writer.commit();
+			assertTrue(writer.hasStatement(SUBJECT, PREDICATE, retried, false));
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void connectionCompletionRetainsCleanupProducerUntilOuterPublicationCloses(boolean rollback,
 			@TempDir File directory) throws Exception {
 		ObservedStore store = new ObservedStore(directory, configuration(true));
@@ -1213,6 +1352,10 @@ class LmdbAsyncValueCleanupIntegrationTest {
 	}
 
 	private static class ObservedStore extends LmdbStore {
+		final AtomicInteger producerLookups = new AtomicInteger();
+		final AtomicInteger noneCleanupCalls = new AtomicInteger();
+		final AtomicInteger nativeRollbacks = new AtomicInteger();
+		final AtomicInteger producerAdmissions = new AtomicInteger();
 		final AtomicInteger maintenanceAttempts = new AtomicInteger();
 		final AtomicInteger foregroundGcCalls = new AtomicInteger();
 		final AtomicInteger foregroundReclamationCalls = new AtomicInteger();
@@ -1276,6 +1419,42 @@ class LmdbAsyncValueCleanupIntegrationTest {
 							super.close();
 						}
 					}, TripleStore::new) {
+				@Override
+				void rollbackInitialRunImport(Object owner) {
+					noneCleanupCalls.incrementAndGet();
+					super.rollbackInitialRunImport(owner);
+				}
+
+				@Override
+				void discardNonePending(Object owner) {
+					noneCleanupCalls.incrementAndGet();
+					super.discardNonePending(owner);
+				}
+
+				@Override
+				void finishInitialNoneImport(Object owner, LmdbStoreConnection.WriteAttempt attempt) {
+					noneCleanupCalls.incrementAndGet();
+					super.finishInitialNoneImport(owner, attempt);
+				}
+
+				@Override
+				void rollback() {
+					nativeRollbacks.incrementAndGet();
+					super.rollback();
+				}
+
+				@Override
+				boolean hasValueCleanupProducer(Object owner) {
+					producerLookups.incrementAndGet();
+					return super.hasValueCleanupProducer(owner);
+				}
+
+				@Override
+				void admitValueCleanupProducer(Object owner, boolean mayWait) {
+					producerAdmissions.incrementAndGet();
+					super.admitValueCleanupProducer(owner, mayWait);
+				}
+
 				@Override
 				void afterAsyncValueCleanupAdmissionForTest(Object owner) {
 					afterCleanupAdmission.accept(owner);

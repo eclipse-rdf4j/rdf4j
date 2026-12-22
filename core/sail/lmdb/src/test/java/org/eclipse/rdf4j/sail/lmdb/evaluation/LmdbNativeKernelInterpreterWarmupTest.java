@@ -38,20 +38,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
-/**
- * Pending-compile warm-up tier (M5 of {@code .agent/lmdb-kernel-interpreter-execplan.md}): with janino ENABLED but the
- * compile deterministically unavailable (thresholdRows = Long.MAX_VALUE forces the below-threshold decline with no
- * async race), the grouped arbiter still offers the interpreted tier independently of the compiled tier. The warm-up
- * property controls the compiled tier's AUTO fallback and does not disable that independent interpreted candidate, so
- * the warm-up-on and warm-up-off cases both require exact results, interpreter engagement, and zero compiled binds.
- * Separate interpreter-disabled controls prove that the compiled tier declines and the sequential ladder keeps
- * answering correctly when no interpreted candidate is available.
- * <p>
- * The interpreter-engagement cases force the interpreted tier ({@code irAggregateInterpreted} / {@code
- * irKernelInterpreted}): on this 30-statement fixture the measured selector prices the sequential path below every
- * kernel, so engagement must be requested rather than left to the price comparison. The interpreter-disabled controls
- * stay unforced, since they assert that nothing kernel-shaped opens at all.
- */
+/** Standalone interpreter offers and the separate fallback from an automatically selected kernel. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeKernelInterpreterWarmupTest {
 
@@ -63,7 +50,6 @@ class LmdbNativeKernelInterpreterWarmupTest {
 			"rdf4j.lmdb.janinoCodegen.thresholdRows",
 			"rdf4j.lmdb.janinoCodegen.synchronous",
 			"rdf4j.lmdb.kernelInterpreter.enabled",
-			"rdf4j.lmdb.kernelInterpreter.warmup",
 			"rdf4j.lmdb.wcoj.enabled",
 			"rdf4j.lmdb.factorizedRows.enabled",
 			"rdf4j.lmdb.factorizedTail.enabled",
@@ -156,9 +142,8 @@ class LmdbNativeKernelInterpreterWarmupTest {
 	}
 
 	@Test
-	void warmupOnLeavesTheAggregateInterpreterAvailableWhenCompileIsUnavailable() {
+	void standaloneAggregateInterpreterCanBeForced() {
 		List<String> expected = generic(AGGREGATE_QUERY);
-		System.setProperty("rdf4j.lmdb.kernelInterpreter.warmup", "true");
 		LmdbNativeKernelExecution.resetMetrics();
 		assertThat(nativeRows(AGGREGATE_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED))
 				.isEqualTo(expected);
@@ -172,29 +157,13 @@ class LmdbNativeKernelInterpreterWarmupTest {
 	}
 
 	@Test
-	void warmupOffRetainsTheIndependentAggregateInterpreter() {
-		List<String> expected = generic(AGGREGATE_QUERY);
-		System.setProperty("rdf4j.lmdb.kernelInterpreter.warmup", "false");
-		LmdbNativeKernelExecution.resetMetrics();
-		assertThat(nativeRows(AGGREGATE_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED))
-				.isEqualTo(expected);
-		assertThat(LmdbNativeKernelExecution.AGG_OPENED.get())
-				.as("warmup=false must leave the independently offered aggregate interpreter available")
-				.isPositive();
-		assertThat(JaninoPipelineTestAccess.openedAny())
-				.as("warmup=false must not open a compiled aggregate kernel below the threshold")
-				.isZero();
+	void smallAggregateKeepsItsCheaperNonKernelPlan() {
+		assertFallbackWithStandaloneInterpreterDisabled(AGGREGATE_QUERY, generic(AGGREGATE_QUERY), true);
 	}
 
 	@Test
-	void interpreterDisabledAggregateFallsBackAfterCompiledDecline() {
-		assertInterpreterDisabledFallback(AGGREGATE_QUERY, generic(AGGREGATE_QUERY), true);
-	}
-
-	@Test
-	void warmupOnLeavesTheRowInterpreterAvailableWhenCompileIsUnavailable() {
+	void standaloneRowInterpreterCanBeForced() {
 		List<String> expected = generic(ROW_QUERY);
-		System.setProperty("rdf4j.lmdb.kernelInterpreter.warmup", "true");
 		LmdbNativeKernelExecution.resetMetrics();
 		assertThat(nativeRows(ROW_QUERY, LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED)).isEqualTo(expected);
 		assertThat(LmdbNativeKernelExecution.OPENED.get())
@@ -207,43 +176,27 @@ class LmdbNativeKernelInterpreterWarmupTest {
 	}
 
 	@Test
-	void warmupOffRetainsTheIndependentRowInterpreter() {
-		List<String> expected = generic(ROW_QUERY);
-		System.setProperty("rdf4j.lmdb.kernelInterpreter.warmup", "false");
-		LmdbNativeKernelExecution.resetMetrics();
-		assertThat(nativeRows(ROW_QUERY, LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED)).isEqualTo(expected);
-		assertThat(LmdbNativeKernelExecution.OPENED.get())
-				.as("warmup=false must leave the independently offered row interpreter available")
-				.isPositive();
-		assertThat(JaninoPipelineTestAccess.openedAny())
-				.as("warmup=false must not open a compiled row kernel below the threshold")
-				.isZero();
+	void autoRowQueryFallsBackWithStandaloneInterpreterDisabled() {
+		assertFallbackWithStandaloneInterpreterDisabled(ROW_QUERY, generic(ROW_QUERY), false);
 	}
 
-	@Test
-	void interpreterDisabledRowFallsBackAfterCompiledDecline() {
-		assertInterpreterDisabledFallback(ROW_QUERY, generic(ROW_QUERY), false);
-	}
-
-	private void assertInterpreterDisabledFallback(String query, List<String> expected, boolean aggregate) {
+	private void assertFallbackWithStandaloneInterpreterDisabled(String query, List<String> expected,
+			boolean aggregate) {
 		String previousInterpreter = System.getProperty("rdf4j.lmdb.kernelInterpreter.enabled");
-		String previousWarmup = System.getProperty("rdf4j.lmdb.kernelInterpreter.warmup");
 		try {
 			System.setProperty("rdf4j.lmdb.kernelInterpreter.enabled", "false");
-			System.setProperty("rdf4j.lmdb.kernelInterpreter.warmup", "false");
 			LmdbNativeKernelExecution.resetMetrics();
 			assertThat(nativeRows(query)).isEqualTo(expected);
-			assertThat(aggregate ? LmdbNativeKernelExecution.AGG_OPENED.get()
-					: LmdbNativeKernelExecution.OPENED.get())
-							.as("with the interpreter disabled, the below-threshold %s kernel must decline",
-									aggregate ? "aggregate" : "row")
-							.isZero();
+			if (aggregate) {
+				assertThat(LmdbNativeKernelExecution.AGG_OPENED.get()).isZero();
+			} else {
+				assertThat(LmdbNativeKernelExecution.INTERPRETED_BINDS.get()).isPositive();
+			}
 			assertThat(JaninoPipelineTestAccess.openedAny())
 					.as("with the interpreter disabled, no compiled kernel may open below the threshold")
 					.isZero();
 		} finally {
 			restoreProperty("rdf4j.lmdb.kernelInterpreter.enabled", previousInterpreter);
-			restoreProperty("rdf4j.lmdb.kernelInterpreter.warmup", previousWarmup);
 		}
 	}
 

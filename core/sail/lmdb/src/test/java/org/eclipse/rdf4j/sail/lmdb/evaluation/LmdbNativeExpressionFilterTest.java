@@ -105,8 +105,6 @@ public class LmdbNativeExpressionFilterTest {
 	private void resetNativeExpressionCounters() {
 		LmdbNativeExpressionCompiler.COMPILED_FILTERS.set(0);
 		LmdbNativeExpressionCompiler.LAZY_VALUE_CALLS.set(0);
-		LmdbNativeValueCodec.ZERO_COPY_READS.set(0);
-		LmdbNativeValueCodec.CACHE_HITS.set(0);
 	}
 
 	@Test
@@ -148,6 +146,7 @@ public class LmdbNativeExpressionFilterTest {
 	@Test
 	public void stringFunctionFilterDoesNotMaterializeStoredLiterals() {
 		resetNativeExpressionCounters();
+		long before = LmdbNativeValueCodec.ZERO_COPY_READS.get();
 
 		long result = count("PREFIX ex: <" + EX + ">\n"
 				+ "SELECT (COUNT(?s) AS ?c) WHERE {\n"
@@ -158,8 +157,9 @@ public class LmdbNativeExpressionFilterTest {
 		assertThat(result).isEqualTo(2);
 		assertThat(LmdbNativeExpressionCompiler.COMPILED_FILTERS.get()).isGreaterThan(0);
 		assertThat(LmdbNativeExpressionCompiler.LAZY_VALUE_CALLS.get()).isZero();
-		assertThat(LmdbNativeValueCodec.ZERO_COPY_READS.get()).isGreaterThan(0);
-		assertThat(LmdbNativeValueCodec.ZERO_COPY_READS.get())
+		long reads = LmdbNativeValueCodec.ZERO_COPY_READS.get() - before;
+		assertThat(reads).isGreaterThan(0);
+		assertThat(reads)
 				.as("stored decoding is bounded by two label records plus shared datatype and namespace records")
 				.isLessThanOrEqualTo(4);
 	}

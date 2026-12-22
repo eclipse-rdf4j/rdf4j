@@ -12,14 +12,37 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 
 import java.util.List;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.junit.jupiter.api.Test;
 
 class LmdbNativeCostQuoteEdgeCaseTest {
+
+	@Test
+	void parallelRowQuotesDoNotLowerAnIneligibleLexicalProducer() {
+		var row = new RowState(mock(NativeLmdbQuerySource.class), NativeSlotLayout.empty(),
+				EmptyBindingSet.getInstance());
+		var graph = mock(NativeGraphPlan.class);
+		var subquery = mock(NativeSubqueryPlan.class);
+		var projectedGraph = new ExtensionPlan(graph, new CopyBinding[0]);
+		var filteredSubquery = new FilterPlan(subquery, ignored -> true, 0L);
+		var nested = new RowDistinctPlan(new FilterPlan(projectedGraph, ignored -> true, 0L), new int[0]);
+		try (var lowering = mockStatic(LmdbNativeKernelLowering.class)) {
+			for (SlotPlan plan : List.of(graph, subquery, projectedGraph, filteredSubquery, nested)) {
+				for (boolean interpreted : List.of(false, true)) {
+					var quote = LmdbNativeParallelKernelRows.composedRootQuote(plan, row, 100_000, 8, interpreted);
+					assertThat(quote.speedup()).isEqualTo(1D);
+				}
+			}
+			lowering.verifyNoInteractions();
+		}
+	}
 
 	@Test
 	void anInfiniteOutputEstimateCannotMakeUnknownWorkFreeForALimit() {

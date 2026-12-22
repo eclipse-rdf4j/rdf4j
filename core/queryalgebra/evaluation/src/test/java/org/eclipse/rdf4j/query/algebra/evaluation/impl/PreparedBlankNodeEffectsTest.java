@@ -81,6 +81,7 @@ import org.eclipse.rdf4j.query.algebra.WindowFunctionCall;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunction;
@@ -362,7 +363,7 @@ class PreparedBlankNodeEffectsTest {
 		var second = new MapBindingSet();
 		second.addBinding("key", VF.createLiteral(1));
 		second.addBinding("node", VF.createBNode("document-label"));
-		when(remote.select(any(), any(), any(), nullable(String.class)))
+		when(remote.select(any(), any(), any(), nullable(String.class), any(ServiceEvaluationContext.class)))
 				.thenAnswer(ignored -> new CloseableIteratorIteration<BindingSet>(
 						List.<BindingSet>of(first, second).iterator()));
 		var service = new Service(Var.of("endpoint", VF.createIRI("urn:service")),

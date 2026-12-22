@@ -17,6 +17,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
@@ -68,6 +69,19 @@ public final class GraphFrameBindings implements Serializable {
 	public static boolean isSupplied(BindingSet bindings, String parameter) {
 		Value supplied = from(bindings).parameters.get(parameter);
 		return supplied != null && supplied.equals(bindings.getValue(parameter));
+	}
+
+	/** Size the hidden graph inputs retained by a buffered row as well as its public bindings. */
+	public long retainedBytes(ToLongFunction<Value> valueBytes) {
+		long bytes = 0L;
+		for (var parameter : parameters.entrySet()) {
+			bytes = Math.addExact(bytes, 64L + 2L * parameter.getKey().length());
+			bytes = Math.addExact(bytes, valueBytes.applyAsLong(parameter.getValue()));
+		}
+		for (ClearedInput input : clearedInputs()) {
+			bytes = Math.addExact(bytes, 64L + 2L * input.name().length());
+		}
+		return bytes;
 	}
 
 	public GraphFrameBindings merge(GraphFrameBindings other) {

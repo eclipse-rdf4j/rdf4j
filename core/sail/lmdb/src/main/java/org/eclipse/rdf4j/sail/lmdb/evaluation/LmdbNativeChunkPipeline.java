@@ -730,6 +730,11 @@ final class LmdbNativeChunkPipeline {
 				for (int slot : rootProducedSlots) {
 					out.set(slot, target, row.slots[slot]);
 				}
+				// Run the continuation before reclaiming our own published suffix. A short batch is
+				// valid here. Only an empty fill signals end-of-input.
+				if (input instanceof LmdbNativeExchange.PartitionCursor partition && partition.atOfferedBoundary()) {
+					break;
+				}
 			}
 			out.finishRows(rows);
 			if (rows == 0) {
