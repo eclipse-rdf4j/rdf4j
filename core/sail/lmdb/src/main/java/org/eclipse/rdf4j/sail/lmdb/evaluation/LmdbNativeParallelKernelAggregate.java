@@ -401,11 +401,7 @@ final class LmdbNativeParallelKernelAggregate {
 			// order-dependent consumer sees
 			return debugDecline(explainTarget, "root-scan-ordered");
 		}
-		if (rootScan >= 0 && bindings.scanSites[rootScan].range() != null) {
-			// The scan already owns semantic filter bounds. Root partitioning would replace rather than intersect
-			// those bounds, so retain the exact sequential kernel until bounded-range intersection is represented.
-			return debugDecline(explainTarget, "root-scan-already-ranged");
-		}
+
 		if (rootScan >= 0 && !LmdbNativeParallelPipelines.rangePartitionEnabled()) {
 			return debugDecline(explainTarget, "range-partition-disabled");
 		}
@@ -436,6 +432,8 @@ final class LmdbNativeParallelKernelAggregate {
 				// split planning is best-effort, exactly as it is for the interpreted engine
 				return debugDecline(explainTarget, "root-scan-unplannable-" + e);
 			}
+			scanPartitions = LmdbNativeKernelPartitions.restrictRanges(scanPartitions,
+					bindings.scanSites[rootScan].range());
 			if (scanPartitions == null || scanPartitions.length < 2) {
 				return debugDecline(explainTarget, "root-scan-not-splittable");
 			}

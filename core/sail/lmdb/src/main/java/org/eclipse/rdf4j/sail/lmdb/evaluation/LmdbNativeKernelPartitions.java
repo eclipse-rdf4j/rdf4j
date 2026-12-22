@@ -21,6 +21,8 @@ import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.FilterHook;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateDomain;
@@ -404,6 +406,37 @@ final class LmdbNativeKernelPartitions {
 		}
 		seeded.recomputeBoundMask();
 		return seeded.boundMask() == row.boundMask() && Arrays.equals(seeded.slots, row.slots);
+	}
+
+	/** Clip each member's half-open partition to the filter in the same physical key space. */
+	static LmdbRootScanPartition[] restrictRanges(LmdbRootScanPartition[] planned, LmdbKeyRange filter) {
+		if (filter == null || planned == null) {
+			return planned;
+		}
+		var result = new LmdbRootScanPartition[planned.length];
+		int size = 0;
+		for (var partition : planned) {
+			var range = partition.range();
+			if (!filter.indexFieldSeq().equals(range.indexFieldSeq()) || range.firstVaryingField() >= 0
+					&& range.firstVaryingField() != filter.firstVaryingField()) {
+				return null;
+			}
+			byte[] low = range.lowKey();
+			byte[] high = range.highKeyExclusive();
+			if (low == null || filter.lowKey() != null && Arrays.compareUnsigned(low, filter.lowKey()) < 0) {
+				low = filter.lowKey();
+			}
+			if (high == null || filter.highKeyExclusive() != null
+					&& Arrays.compareUnsigned(high, filter.highKeyExclusive()) > 0) {
+				high = filter.highKeyExclusive();
+			}
+			if (low != null && high != null && Arrays.compareUnsigned(low, high) >= 0) {
+				continue;
+			}
+			result[size++] = new LmdbRootScanPartition(partition.member(),
+					new LmdbKeyRange(low, high, filter.indexFieldSeq(), filter.firstVaryingField()));
+		}
+		return size == result.length ? result : Arrays.copyOf(result, size);
 	}
 
 	/**

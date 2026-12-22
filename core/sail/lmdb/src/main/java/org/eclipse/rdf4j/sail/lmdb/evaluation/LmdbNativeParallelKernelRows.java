@@ -265,10 +265,7 @@ final class LmdbNativeParallelKernelRows {
 			// A partitioned open carries no StatementOrder.
 			return "root-scan-ordered";
 		}
-		if (bindings.scanSites[scan].range() != null) {
-			// Root partitioning would replace the semantic filter bounds instead of intersecting them.
-			return "root-scan-already-ranged";
-		}
+
 		return LmdbNativeParallelPipelines.rangePartitionEnabled() ? null : "range-partition-disabled";
 	}
 
@@ -424,6 +421,8 @@ final class LmdbNativeParallelKernelRows {
 				// split planning is best-effort, exactly as it is for the interpreted engine
 				return debugDecline(explainTarget, "root-scan-unplannable-" + e);
 			}
+			scanPartitions = LmdbNativeKernelPartitions.restrictRanges(scanPartitions,
+					bindings.scanSites[rootScan].range());
 			if (scanPartitions == null || scanPartitions.length < 2) {
 				return debugDecline(explainTarget, "root-scan-not-splittable");
 			}

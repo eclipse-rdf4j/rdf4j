@@ -425,7 +425,6 @@ final class LmdbNativeKernelExecution {
 			}
 			int scan = LmdbNativeKernelPartitions.partitionableRootScan(pipeline);
 			if (scan >= 0 && lowered.bindings.scanOrders[scan] == null
-					&& lowered.bindings.scanSites[scan].range() == null
 					&& LmdbNativeParallelPipelines.rangePartitionEnabled()) {
 				return new LmdbNativeStaticPrior.ParallelShape(true, shape.rootRows(), true, shape.groups(),
 						shape.rowsOut());
