@@ -69,7 +69,10 @@ class LmdbLiteralJoinKeyRouteDifferentialTest {
 		try {
 			Literal firstInput = SimpleValueFactory.getInstance().createLiteral("label", "\u017f");
 			Literal secondInput = SimpleValueFactory.getInstance().createLiteral("label", "S");
+			Literal canonical = SimpleValueFactory.getInstance().createLiteral("label", "s");
 			assertThat(firstInput).as("the model accepts the original spelling pair as equal").isEqualTo(secondInput);
+			assertThat(canonical).as("the canonical spelling is the same RDF term").isEqualTo(firstInput);
+			Map<String, Long> storedBag = Map.of("key=" + NTriplesUtil.toNTriplesString(canonical), 1L);
 
 			Path genericPath = temporary.resolve("literal-generic");
 			writeStatement(genericPath, LEFT_LITERAL_SUBJECT, LEFT_LITERAL_PREDICATE, firstInput);
@@ -114,23 +117,26 @@ class LmdbLiteralJoinKeyRouteDifferentialTest {
 			assertAll("current-format literal join key provenance and semantics",
 					() -> assertThat(stored.formatVersion).as("the reproduction uses the current format")
 							.isEqualTo(LmdbStoreFormat.CURRENT_VERSION),
-					() -> assertThat(stored.left.language).isEqualTo("\u017f"),
+					() -> assertThat(stored.left.label).isEqualTo("label"),
+					() -> assertThat(stored.right.label).isEqualTo("label"),
+					() -> assertThat(stored.left.language).as("both spellings are stored canonically").isEqualTo("s"),
 					() -> assertThat(stored.right.language).isEqualTo("s"),
-					() -> assertThat(stored.left.internalId).isNotEqualTo(stored.right.internalId),
-					() -> assertThat(stored.left.value).isEqualTo("\"label\"@\u017f"),
+					() -> assertThat(stored.left.internalId).as("one RDF term has one id")
+							.isEqualTo(stored.right.internalId),
+					() -> assertThat(stored.left.value).isEqualTo("\"label\"@s"),
 					() -> assertThat(stored.right.value).isEqualTo("\"label\"@s"),
 					() -> assertThat(memory.bag).as("the independent ordinary oracle finds the model-equal join")
 							.isEqualTo(Map.of("key=\"label\"@\u017f", 1L)),
-					() -> assertThat(genericDefault.bag).as("default generic LMDB preserves the ordinary bag")
-							.isEqualTo(memory.bag),
+					() -> assertThat(genericDefault.bag).as("default generic LMDB finds the join, stored spelling")
+							.isEqualTo(storedBag),
 					() -> assertThat(genericExperimental.bag)
-							.as("experimental generic LMDB preserves the ordinary bag and representative")
-							.isEqualTo(memory.bag),
-					() -> assertThat(nativeDefault.bag).as("default native LMDB preserves the ordinary bag")
-							.isEqualTo(memory.bag),
+							.as("experimental generic LMDB finds the join, stored spelling")
+							.isEqualTo(storedBag),
+					() -> assertThat(nativeDefault.bag).as("default native LMDB finds the join, stored spelling")
+							.isEqualTo(storedBag),
 					() -> assertThat(nativeExperimental.bag)
-							.as("experimental native LMDB preserves the ordinary bag and representative")
-							.isEqualTo(memory.bag));
+							.as("experimental native LMDB finds the join, stored spelling")
+							.isEqualTo(storedBag));
 		} finally {
 			restoreProperty(NATIVE_ENGINE_PROPERTY, priorNativeProperty);
 		}

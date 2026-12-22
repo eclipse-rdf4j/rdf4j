@@ -187,6 +187,8 @@ class FreshValueReservationTest {
 			}
 			for (int languageLength : new int[] { 21, 22, 63, 64, 127, 128 }) {
 				values.add(factory.createLiteral("language-" + languageLength, "EN-" + "İ".repeat(languageLength)));
+				// The canonical spelling of this letter needs three bytes, the written one two.
+				values.add(factory.createLiteral("wider-" + languageLength, "EN-" + "Ⱥ".repeat(languageLength)));
 				values.add(factory.createLiteral("direction-" + languageLength, "A".repeat(languageLength),
 						Literal.BaseDirection.RTL));
 			}
@@ -205,11 +207,13 @@ class FreshValueReservationTest {
 				if (input[i] instanceof Literal literal && literal.getLanguage().isPresent()) {
 					String language = literal.getLanguage().get();
 					if (canonicalLanguages) {
-						language = language.toLowerCase(Locale.ROOT);
+						language = language.replace("EN-", "en-").replace('A', 'a').replace('İ', 'i').replace('Ⱥ', 'ⱥ');
 					}
 					expected = factory.createLiteral(literal.getLabel(), language, literal.getBaseDirection());
 					assertEquals(language,
 							((Literal) store.getValue(ids[i])).getLanguage().orElseThrow());
+					assertEquals(input[i], store.getValue(ids[i]), "the stored literal is the same RDF term");
+					assertEquals(ids[i], store.getId(input[i]), "the written spelling finds it");
 				}
 				assertEquals(expected, store.getValue(ids[i]));
 				assertEquals(ids[i], store.getId(expected));

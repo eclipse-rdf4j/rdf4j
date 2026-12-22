@@ -124,11 +124,30 @@ public final class ValueStoreRecordCodec {
 				canonicalLanguageTags);
 	}
 
+	/**
+	 * The one spelling under which a store with canonical language tags keeps a tag. Two tags have the same canonical
+	 * spelling exactly when {@link String#equalsIgnoreCase} holds for them, which is how {@link Literal#equals}
+	 * compares tags: one RDF term must get one id. For an ASCII tag, the only kind BCP 47 allows, that is its lower
+	 * case. For any other tag the lower case of the string is not enough: it keeps the long s (U+017F) and s apart,
+	 * picks a sigma by its position, and maps U+0130 to two characters.
+	 */
+	public static String canonicalLanguageTag(String language) {
+		for (int i = 0; i < language.length(); i++) {
+			if (language.charAt(i) > 0x7F) {
+				return language.codePoints()
+						.map(codePoint -> Character.toLowerCase(Character.toUpperCase(codePoint)))
+						.collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
+						.toString();
+			}
+		}
+		return language.toLowerCase(Locale.ROOT);
+	}
+
 	static byte[] literalData(String labelValue, Optional<String> literalLanguage,
 			Literal.BaseDirection baseDirection, long datatypeId, boolean canonicalLanguageTags) {
 		Optional<String> language = literalLanguage;
 		if (canonicalLanguageTags && language.isPresent()) {
-			language = Optional.of(language.get().toLowerCase(Locale.ROOT));
+			language = Optional.of(canonicalLanguageTag(language.get()));
 		}
 		byte[] languageBytes = language.map(value -> value.getBytes(StandardCharsets.UTF_8)).orElse(null);
 		int languageLength = languageBytes == null ? 0 : languageBytes.length;

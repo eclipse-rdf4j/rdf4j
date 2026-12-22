@@ -17,7 +17,6 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.Locale;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.model.BNode;
@@ -28,6 +27,7 @@ import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.lmdb.ValueStoreRecordCodec;
 
 /**
  * Canonical byte representation used by every bulk-loader staging phase.
@@ -223,7 +223,7 @@ final class CanonicalTermCodec {
 			writeUtf8(output, literal.getLabel());
 			writeUtf8(output, literal.getDatatype().stringValue());
 			writeNullableUtf8(output,
-					literal.getLanguage().map(language -> language.toLowerCase(Locale.ROOT)).orElse(null));
+					literal.getLanguage().map(ValueStoreRecordCodec::canonicalLanguageTag).orElse(null));
 			Literal.BaseDirection direction = literal.getBaseDirection();
 			output.writeByte(direction == Literal.BaseDirection.LTR ? 1
 					: direction == Literal.BaseDirection.RTL ? 2 : 0);

@@ -15,11 +15,14 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 
 import org.eclipse.rdf4j.model.Literal;
@@ -202,6 +205,57 @@ class ValueStoreLanguageTagIdentityTest {
 		assertEquals(Optional.of(profile.payloadLanguage(tag)),
 				((Literal) valueStore.getValue(id)).getLanguage(),
 				"extended-language payload follows the selected format");
+	}
+
+	/**
+	 * {@code Literal.equals} compares tags as {@link String#equalsIgnoreCase} does, which equates more spellings than
+	 * {@link String#toLowerCase(Locale)} maps to one string: the long s and s, the two small sigmas, the micro sign and
+	 * mu, the dotted and dotless i. The model creates such literals, so they need one id as well.
+	 */
+	@Test
+	void everySpellingTheModelTreatsAsOneTagResolvesToOneId() throws IOException {
+		String[][] spellings = { { "\u017f", "S", "s" }, { "\u03c2", "\u03a3", "\u03c3" },
+				{ "el-\u03b1\u03c2", "el-\u0391\u03a3", "EL-\u03b1\u03c3" }, { "\u00b5", "\u039c", "\u03bc" },
+				{ "\u0131", "I", "\u0130" }, { "\u212a", "K", "k" }, { "\u00e9", "\u00c9" }, { "\u1e9e", "\u00df" },
+				{ "\ud801\udc00", "\ud801\udc28" } };
+		Map<Literal, Long> idByTerm = new LinkedHashMap<>();
+		for (String[] tags : spellings) {
+			for (String prefix : new String[] { "abc", LONG_LABEL }) {
+				for (int first = 0; first < tags.length; first++) {
+					String label = prefix + " " + tags[0] + first;
+					long id = store(VF.createLiteral(label, tags[first]));
+					assertNull(idByTerm.put(VF.createLiteral(label, tags[tags.length - 1]), id), "one label per case");
+					for (String spelling : tags) {
+						Literal variant = VF.createLiteral(label, spelling);
+						String description = "'" + spelling + "' after storing '" + tags[first] + "'";
+						assertEquals(VF.createLiteral(label, tags[first]), variant, "model equality, " + description);
+						valueStore.clearCaches();
+						assertEquals(id, valueStore.getId(variant), "cold lookup, " + description);
+						valueStore.clearCaches();
+						assertEquals(id, store(variant), "create, " + description);
+						assertEquals(variant, valueStore.getValue(id), "stored term, " + description);
+					}
+				}
+			}
+		}
+		reopen();
+		for (Map.Entry<Literal, Long> entry : idByTerm.entrySet()) {
+			assertEquals(entry.getValue(), valueStore.getId(entry.getKey()), "reopened, " + entry.getKey());
+		}
+	}
+
+	@Test
+	void tagsTheModelKeepsApartStayDistinct() throws IOException {
+		String[][] distinct = { { "\u00df", "ss" }, { "\u00e9", "e" }, { "\u0130", "i\u0307" }, { "\u03c3", "s" } };
+		for (String[] tags : distinct) {
+			Literal stored = VF.createLiteral("apart " + tags[0], tags[0]);
+			Literal other = VF.createLiteral("apart " + tags[0], tags[1]);
+			assertNotEquals(stored, other, "model equality of " + tags[0] + " and " + tags[1]);
+			long id = store(stored);
+			valueStore.clearCaches();
+			assertEquals(LmdbValue.UNKNOWN_ID, valueStore.getId(other), tags[1] + " is not " + tags[0]);
+			assertNotEquals(id, store(other), tags[1] + " gets its own id");
+		}
 	}
 
 	@Test

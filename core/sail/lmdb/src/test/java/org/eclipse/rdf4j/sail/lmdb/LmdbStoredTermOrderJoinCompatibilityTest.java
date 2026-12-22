@@ -42,10 +42,16 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryResult;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.rio.helpers.NTriplesUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+/**
+ * A current-format store gives every RDF term exactly one id and scans its indexes in id order, and its comparator
+ * compares those ids. The order it offers therefore holds for a key of any kind, literals included, and a tie is term
+ * equality. A legacy store has no such identity and offers no order, so its joins do not merge.
+ */
 class LmdbStoredTermOrderJoinCompatibilityTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
@@ -60,13 +66,13 @@ class LmdbStoredTermOrderJoinCompatibilityTest {
 	Path directory;
 
 	@Test
-	void literalObjectJoinFallsBackAndMatchesOrdinaryAcrossFormats() throws Exception {
+	void literalObjectJoinMergesStoredIdsAndMatchesOrdinaryAcrossFormats() throws Exception {
 		Observation modernOrdinary = execute("modern-ordinary", false, false);
 		Observation modernOptimized = execute("modern-optimized", false, true);
 		Observation legacyOrdinary = execute("legacy-ordinary", true, false);
 		Observation legacyOptimized = execute("legacy-optimized", true, true);
 
-		System.out.println("literal-object key equality and conservative merge admission"
+		System.out.println("literal-object key equality and merge admission"
 				+ "\n  modern raw stored keys=" + modernOptimized.storedKeys
 				+ "\n  modern comparator result=" + modernOptimized.comparatorResult
 				+ "\n  modern ordinary bag=" + modernOrdinary.rows
@@ -80,7 +86,9 @@ class LmdbStoredTermOrderJoinCompatibilityTest {
 
 		assertThat(modernOptimized.storedKeys.get(0)).isEqualTo(modernOptimized.storedKeys.get(1));
 		assertThat(modernOptimized.comparatorResult).isZero();
-		assertThat(modernOptimized.plan).doesNotContain("InnerMergeJoinIterator");
+		assertMergesOnObjectOrder(modernOptimized.plan);
+		assertThat(modernOrdinary.plan).doesNotContain("InnerMergeJoinIterator");
+		assertThat(modernOrdinary.rows).containsExactly("\"same\"@en");
 		assertThat(modernOptimized.rows).containsExactlyElementsOf(modernOrdinary.rows);
 
 		assertThat(legacyOptimized.storedKeys.get(0)).isEqualTo(legacyOptimized.storedKeys.get(1));
@@ -157,12 +165,113 @@ class LmdbStoredTermOrderJoinCompatibilityTest {
 	}
 
 	@Test
-	void literalObjectKeysFallBackWhenTheComparatorOnlyCertifiesPredicateIris() throws Exception {
-		Observation ordinary = execute("literal-object-ordinary", false, false);
-		Observation optimized = execute("literal-object-optimized", false, true);
+	void objectKeysOfEveryKindMergeToTheRowsOfEqualTerms() throws Exception {
+		List<Value> values = new ArrayList<>(domainValues());
+		values.add(VF.createLiteral("1", XSD.INT));
+		values.add(VF.createLiteral("1.0", XSD.DECIMAL));
+		values.add(VF.createLiteral("NaN", XSD.DOUBLE));
+		values.add(VF.createLiteral("-0.0", XSD.DOUBLE));
+		values.add(VF.createLiteral("0.0", XSD.DOUBLE));
+		values.add(VF.createLiteral(-1));
+		values.add(VF.createLiteral("true", XSD.BOOLEAN));
+		values.add(VF.createLiteral("1", XSD.BOOLEAN));
+		values.add(VF.createLiteral("a label that is far too long for a short LMDB key ".repeat(3), "EN"));
+		values.add(VF.createLiteral("a label that is far too long for a short LMDB key ".repeat(3), "en"));
+		assertMergeJoinPairsEqualTerms("every-kind", values);
+	}
 
-		assertThat(optimized.rows).containsExactlyElementsOf(ordinary.rows);
-		assertThat(optimized.plan).doesNotContain("InnerMergeJoinIterator");
+	@Test
+	void languageTagsTheModelEquatesMergeToTheRowsOfEqualTerms() throws Exception {
+		List<Value> values = new ArrayList<>();
+		for (String tag : List.of("\u017f", "S", "s", "\u03c2", "\u03a3", "\u03c3", "\u00b5", "\u03bc", "\u0131", "I",
+				"\u0130", "i\u0307", "\u00df", "ss", "EN", "en")) {
+			values.add(VF.createLiteral("label", tag));
+			values.add(VF.createLiteral("label", tag, Literal.BaseDirection.LTR));
+		}
+		assertMergeJoinPairsEqualTerms("language-tags", values);
+	}
+
+	/**
+	 * Stores every value twice on the left and twice, in another order and with unmatched rows between, on the right.
+	 * The expected pairs come from the model's equality alone, so a merge that loses, repeats or invents a pair shows,
+	 * and so does an ordinary join that does.
+	 */
+	private void assertMergeJoinPairsEqualTerms(String name, List<Value> values) throws Exception {
+		List<Value> left = new ArrayList<>(values);
+		left.addAll(values);
+		List<Value> right = new ArrayList<>();
+		for (int index = values.size() - 1; index >= 0; index--) {
+			right.add(values.get(index));
+			right.add(VF.createLiteral("only on the right " + index));
+			right.add(values.get(index));
+		}
+		List<String> expected = new ArrayList<>();
+		for (int leftIndex = 0; leftIndex < left.size(); leftIndex++) {
+			for (int rightIndex = 0; rightIndex < right.size(); rightIndex++) {
+				if (left.get(leftIndex).equals(right.get(rightIndex))) {
+					expected.add("urn:stored-order:left:" + leftIndex + " urn:stored-order:right:" + rightIndex);
+				}
+			}
+		}
+
+		PairObservation ordinary = executePairs(name + "-ordinary", false, left, right);
+		PairObservation optimized = executePairs(name + "-optimized", true, left, right);
+
+		assertThat(ordinary.plan).doesNotContain("InnerMergeJoinIterator");
+		assertThat(ordinary.pairs).as("ordinary join").containsExactlyInAnyOrderElementsOf(expected);
+		assertMergesOnObjectOrder(optimized.plan);
+		assertThat(optimized.pairs).as("merge join").containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(optimized.spelledRows).as("the merge join returns the stored spelling of every key")
+				.containsExactlyInAnyOrderElementsOf(ordinary.spelledRows);
+	}
+
+	private static void assertMergesOnObjectOrder(String plan) {
+		assertThat(plan).containsOnlyOnce("InnerMergeJoinIterator");
+		assertThat(plan.split("\\[statementOrder: O]", -1)).as("both operands are scanned in object order: %s", plan)
+				.hasSize(3);
+	}
+
+	private PairObservation executePairs(String name, boolean experimental, List<Value> left, List<Value> right)
+			throws Exception {
+		Path storePath = directory.resolve(name);
+		Files.createDirectories(storePath);
+		LmdbStore store = new LmdbStore(storePath.toFile(), config(experimental));
+		store.setEvaluationStrategyFactory(new DefaultEvaluationStrategyFactory());
+		Repository repository = new SailRepository(store);
+		repository.init();
+		try {
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			try (RepositoryConnection connection = repository.getConnection()) {
+				connection.begin();
+				for (int index = 0; index < left.size(); index++) {
+					connection.add(VF.createIRI("urn:stored-order:left:" + index), LEFT, left.get(index));
+				}
+				for (int index = 0; index < right.size(); index++) {
+					connection.add(VF.createIRI("urn:stored-order:right:" + index), RIGHT, right.get(index));
+				}
+				connection.commit();
+			}
+			String query = "SELECT ?left ?right ?key WHERE { ?left <" + LEFT + "> ?key . ?right <" + RIGHT
+					+ "> ?key }";
+			List<String> pairs = new ArrayList<>();
+			List<String> spelledRows = new ArrayList<>();
+			try (RepositoryConnection connection = repository.getConnection()) {
+				try (var result = connection.prepareTupleQuery(QueryLanguage.SPARQL, query).evaluate()) {
+					while (result.hasNext()) {
+						BindingSet row = result.next();
+						String pair = row.getValue("left").stringValue() + " " + row.getValue("right").stringValue();
+						pairs.add(pair);
+						spelledRows.add(pair + " " + NTriplesUtil.toNTriplesString(row.getValue("key")));
+					}
+				}
+				String plan = connection.prepareTupleQuery(QueryLanguage.SPARQL, query)
+						.explain(Explanation.Level.Executed)
+						.toString();
+				return new PairObservation(pairs, spelledRows, plan);
+			}
+		} finally {
+			repository.shutDown();
+		}
 	}
 
 	private Observation execute(String name, boolean legacy, boolean experimental) throws Exception {
@@ -326,5 +435,8 @@ class LmdbStoredTermOrderJoinCompatibilityTest {
 	}
 
 	private record Observation(List<String> rows, String plan, List<Value> storedKeys, int comparatorResult) {
+	}
+
+	private record PairObservation(List<String> pairs, List<String> spelledRows, String plan) {
 	}
 }

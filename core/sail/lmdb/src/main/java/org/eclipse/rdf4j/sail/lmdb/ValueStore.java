@@ -91,7 +91,6 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -9331,8 +9330,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	static long utf8LengthUpperBound(String value) {
 		// One UTF-16 code unit uses at most three UTF-8 bytes; a surrogate pair uses four bytes for two units,
-		// and an unpaired surrogate is replaced by one byte. Locale.ROOT lowercasing has the same byte bound:
-		// its expanding mapping, U+0130 -> U+0069 U+0307, uses three bytes for one original code unit.
+		// and an unpaired surrogate is replaced by one byte. The canonical spelling of a language tag has the same
+		// bound: it maps every code point to one code point of the same number of code units.
 		return multiply(value.length(), 3L);
 	}
 
@@ -20667,7 +20666,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (!canonicalLanguageTags || language.isEmpty()) {
 			return language;
 		}
-		return Optional.of(language.get().toLowerCase(Locale.ROOT));
+		return Optional.of(ValueStoreRecordCodec.canonicalLanguageTag(language.get()));
 	}
 
 	private LmdbValue data2value(long id, byte[] data, LmdbValue value) throws IOException {
