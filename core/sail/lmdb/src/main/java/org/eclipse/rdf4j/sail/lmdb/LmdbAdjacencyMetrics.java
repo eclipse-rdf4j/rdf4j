@@ -126,6 +126,10 @@ final class LmdbAdjacencyMetrics {
 		}
 	}
 
+	long lookupHits() {
+		return lookupHits.sum();
+	}
+
 	void recordPlannerStatsHit() {
 		plannerStatsHits.increment();
 	}
@@ -388,7 +392,7 @@ final class LmdbAdjacencyMetrics {
 				emergencyGapFromRevision, activeViews, baseBytes, buildCounterBytes, buildOutputBytes,
 				javaMetadataBytes,
 				totalChargedBytes, highWaterBytes, configuredMaxBytes, detectedMemoryLimitBytes, effectiveMaxBytes,
-				lookupHits.sum(), plannerStatsHits.sum(), exactMisses.sum(), Map.copyOf(byReason), buildsStarted.sum(),
+				lookupHits(), plannerStatsHits.sum(), exactMisses.sum(), Map.copyOf(byReason), buildsStarted.sum(),
 				buildsCompleted.sum(),
 				buildsAborted.sum(),
 				shadowComparisons.sum(), shadowMismatches.sum(), activeBuildThreads.get(), desiredBuildThreads.get(),

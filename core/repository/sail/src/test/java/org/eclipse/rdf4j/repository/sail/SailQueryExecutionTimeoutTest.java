@@ -100,7 +100,7 @@ class SailQueryExecutionTimeoutTest {
 
 			@Override
 			public BindingSet next() {
-				view.bind(new String[0], null, new Utf8BindingSet.Term[0], 0);
+				view.bind(new String[0], null, new Utf8BindingSet.Term[0], 0, null);
 				return view;
 			}
 

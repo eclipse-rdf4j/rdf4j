@@ -80,6 +80,10 @@ test('results scroll with the page under a pinned header', async ({ page }) => {
 
 	await page.keyboard.press('End');
 	await expect(page.locator('#query-results tbody tr[data-query-row-index="399"]')).toBeInViewport();
+	await expect.poll(() => page.evaluate(() =>
+		document.documentElement.scrollHeight - window.innerHeight - window.scrollY)).toBeLessThanOrEqual(2);
+	await page.keyboard.press('Home');
+	await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
 });
 
 test('scrolling while the first result comes into view wins over the reveal', async ({ page }) => {

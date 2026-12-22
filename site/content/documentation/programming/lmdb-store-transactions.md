@@ -52,8 +52,8 @@ invalidated rather than allowed to proceed on a different native view.
 Existing LMDB format-2 stores keep reference-count repair disabled by default so opening and closing them preserves
 the marker schema understood by earlier versions. LMDB logs a warning with instructions to enable repair and a link to
 [issue #6095](https://github.com/eclipse-rdf4j/rdf4j/issues/6095), which describes historical component reference counts
-being reset across transactions. Corrected counting applies to new writes in either mode; repairing already persisted
-counts requires opting in:
+being reset across transactions. To allow dictionary reclamation once counts have been verified, opt in with
+the following setting.
 
 ```java
 LmdbStoreConfig config = new LmdbStoreConfig()
@@ -64,11 +64,15 @@ The corresponding RDF configuration property is
 `<http://rdf4j.org/config/sail/lmdb#legacyReferenceCountRepairEnabled> true`.
 
 While repair is disabled, RDF additions, removals, commits, and rollbacks retain their normal semantics. Dictionary
-reclamation is deferred because historical counts are unverified. With explicit `asyncValueCleanup=false`, removed-value
-candidates remain in the durable retirement queue. With the default asynchronous cleanup enabled, newly collected candidates retain
-its best-effort policy, and bounded producer capacity can fill while reclamation is disabled. Enabling repair reconstructs
-counts from live dictionary owners before checking statement liveness and reclaiming candidates. Deferred dictionary
-records can consume additional disk space.
+reclamation is deferred. With explicit `asyncValueCleanup=false`, removed-value candidates remain in the durable
+retirement queue. With the default asynchronous cleanup enabled, newly collected candidates follow a best-effort
+policy, and bounded producer capacity can fill while reclamation is disabled. Deferred dictionary records can
+consume additional disk space.
+
+Enabling repair does not rebuild counts on startup. If proof of exact counts is missing or stale, close the repository
+and run offline reconstruction before reopening it with repair enabled. RDF4J's internal maintenance entry point is
+`LmdbStore.reconstructReferenceCountsOffline(directory, config)`. It rebuilds counts from live dictionary owners.
+Reclamation also requires value GC to be enabled and checks that statements no longer use each candidate.
 
 Enabled repair uses integrity metadata that earlier reference-count readers cannot read. Before downgrading, close the
 store and reopen it once with `setLegacyReferenceCountRepairEnabled(false)`, then close it normally. Disabled mode
@@ -76,8 +80,9 @@ preserves an absent or historical one-byte marker. If a previous opener wrote re
 disabled mode removes that metadata without declaring the counts repaired, so an earlier repair reader sees an absent
 marker and performs its own atomic reconstruction. Unknown metadata schemas are rejected.
 
-Format-8 stores always retain reference-count repair, integrity validation, and dictionary reclamation regardless of
-this setting. This option does not change the persisted format or let RDF4J 6.1.0 open a format-8 store.
+Format-9 stores ignore the legacy repair setting. They also require verified counts for dictionary reclamation
+and offline reconstruction when proof is missing or stale. Changing the setting does not change the persisted format
+or let RDF4J 6.1.0 open a format-9 store.
 
 ## Map sizing and reader lifetime
 
@@ -113,12 +118,31 @@ all statements and namespace changes in a fresh transaction. Further writes or c
 transaction retain that retry error until rollback; retrying only its last operation would discard earlier intent.
 
 Buffered write intent can start a managed growth episode when projected allocated-page use reaches the configured soft
-threshold or a buffered operation has no exact estimate. The episode closes admission to new connection transactions and
-standalone queries, including new writers, and schedules phased growth rather than resizing synchronously at branch
-preflight. Already active logical writers finish first; this writer drain has no growth timeout. Existing readers may
-upgrade to writers during that phase. Upgrades after the transition to reader draining fail with a retryable transaction
-conflict. During ordinary growth, the coordinator starts the configured reader grace after the last logical writer
-finishes publication and cleanup.
+threshold or a buffered operation has no exact estimate. The coordinator pauses new transactions and standalone
+queries while it checks capacity. An isolated transaction that has only buffered changes and has not started a read
+can remain open throughout growth. Its changes stay private and it can still commit or roll back afterwards.
+A warning alone does not force a resize. When readers hold views, a private buffer can defer its advisory warning
+until prepare supplies the full estimate. Publication checks the actual write requirements again.
+
+A writer already in preparation can finish its commit or rollback. The coordinator also waits for queued and active
+native writers, including writes that can reach LMDB before prepare at isolation level `NONE`. Active read views
+and transaction snapshots remain protected. At `READ_COMMITTED` and `SNAPSHOT_READ`, a writer whose operation
+has released its last read view can continue buffering across growth.
+
+During writer drain, an already admitted writer can still prepare if an unprepared writer with a snapshot or a
+lower-level write operation is holding the drain open. This lets dependent operations finish. Otherwise a buffered writer
+waits at prepare, including the implicit prepare performed by `commit()`. Once reader drain begins, it must also
+wait before acquiring a new snapshot.
+
+Existing readers may upgrade to writers during the writer drain. Once upgrades are frozen, a transaction that has
+already read data gets a retryable conflict on its first write, even if it closed the result. An untouched transaction
+can instead wait for admission on its first write, just as it would at `begin()`.
+
+At `READ_COMMITTED` and `SNAPSHOT_READ`, direct writes, inferred writes and SPARQL updates can keep read datasets
+between mutations. An explicit update acquires its dataset when the update starts. During writer drain or commit recovery, LMDB
+can release idle mutation datasets and reopen them when a later mutation needs to read. Buffered changes stay
+private and callbacks are not repeated. A running query or update's `WHERE` result can still prevent growth, as
+can a `SNAPSHOT` or `SERIALIZABLE` writer's transaction snapshot.
 
 Projected estimates cannot guarantee capacity: native write costs can exceed them or include work that cannot be sized
 exactly. Unexpected exhaustion therefore still uses complete TripleStore replay or proactive dictionary growth when
@@ -142,7 +166,7 @@ Configure the reader grace with `LmdbStoreConfig.setMapGrowthReadDrainTimeoutMil
 milliseconds). Ordinary growth starts it after logical writers finish; emergency growth starts its own grace while the
 exhausted writer is suspended. Native work that remains after the grace still has to quiesce safely. Queries keep
 their original maximum execution time across admission, execution, lazy result consumption and replay. Waiting consumes
-that same budget without restarting it. Without a query timeout, admission waits interruptibly until growth finishes or
+that same budget without restarting it. Without a query timeout, admission waits interruptibly until admission reopens or
 the store shuts down. Starting a transaction has no independent transaction timeout. Setting
 the reader grace to `0` skips the grace period but does not disable the early admission warning or the writer drain.
 Configure eligible read retries with `LmdbStoreConfig.setReadOnlyReplayMaxRetries(...)` (default `3`); setting the retry

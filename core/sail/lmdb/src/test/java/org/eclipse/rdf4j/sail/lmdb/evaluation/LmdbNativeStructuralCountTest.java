@@ -23,6 +23,8 @@ import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryParseOptions;
+import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -919,6 +921,43 @@ class LmdbNativeStructuralCountTest {
 				long value = ((Literal) rows.next().getValue("c")).longValue();
 				assertThat(rows.hasNext()).isFalse();
 				return value;
+			}
+		}
+	}
+
+	@Test
+	void privateGraphVariablesRespectExplicitDefaultGraphAliases() {
+		int subjects = 257;
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:alias:p");
+			var q = vf.createIRI("urn:alias:q");
+			connection.begin();
+			for (int i = 0; i < subjects; i++) {
+				var subject = vf.createIRI("urn:alias:s" + i);
+				connection.add(subject, p, vf.createLiteral(i));
+				connection.add(subject, q, vf.createLiteral(i));
+			}
+			connection.commit();
+		}
+		var store = (LmdbStore) repository.getSail();
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+		try (var connection = repository.getConnection()) {
+			connection.setQueryParseOptions(QueryParseOptions.DEFAULT.withGraphAlgebraMode(GraphAlgebraMode.LEGACY));
+			for (String dataset : new String[] { "FROM NAMED <http://rdf4j.org/schema/rdf4j#nil>",
+					"FROM NAMED <http://www.openrdf.org/schema/sesame#nil>" }) {
+				var query = connection.prepareTupleQuery("""
+						PREFIX : <urn:alias:>
+						SELECT (COUNT(*) AS ?n) %s WHERE {
+						    GRAPH ?g { ?s :p ?x }
+						    GRAPH ?h { ?s :q ?y }
+						}
+						""".formatted(dataset));
+				try (var rows = query.evaluate()) {
+					assertThat(((Literal) rows.next().getValue("n")).longValue()).as(dataset).isEqualTo(subjects);
+					assertThat(rows.hasNext()).isFalse();
+				}
 			}
 		}
 	}

@@ -109,6 +109,8 @@ class LmdbProjectedCaptureLifetimeTest {
 			connection.add(subject, predicate, object);
 			var query = connection.prepareTupleQuery("SELECT ?o WHERE { ?s <urn:capture:property> ?o }");
 			store.values.watchedId = store.values.getId(object);
+			// Exercise lexical index reads of the watched ID before measuring synchronous UTF-8 capture.
+			assertTrue(AdjacencyEngagementTestAccess.buildNow(store));
 			for (int attempt = 0; attempt < 2; attempt++) {
 				try (var rows = query.evaluate()) {
 					((Utf8BindingSet.Source) rows).enableUtf8Results();
@@ -343,12 +345,13 @@ class LmdbProjectedCaptureLifetimeTest {
 		private volatile boolean armed;
 		private volatile boolean pauseFirstCapture;
 		private boolean batchCapture = true;
+		private final Thread queryThread = Thread.currentThread();
 		private long watchedId;
 		private int recordReads;
 
 		@Override
 		protected ByteBuffer id2data(ByteBuffer buffer, long id) {
-			if (watchedId != 0 && watchedId == id) {
+			if (Thread.currentThread() == queryThread && watchedId != 0 && watchedId == id) {
 				recordReads++;
 			}
 			return super.id2data(buffer, id);

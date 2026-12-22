@@ -14,8 +14,11 @@ package org.eclipse.rdf4j.model.impl;
 
 import java.io.IOException;
 import java.io.ObjectInputStream;
+import java.io.Serializable;
+import java.util.AbstractMap;
 import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
@@ -73,8 +76,16 @@ public class DynamicModel extends AbstractSet<Statement> implements Model {
 	private final ModelFactory modelFactory;
 
 	public DynamicModel(ModelFactory modelFactory) {
+		this(modelFactory, new LinkedHashMap<>());
+	}
+
+	private DynamicModel(ModelFactory modelFactory, Map<Statement, Statement> statements) {
 		this.modelFactory = modelFactory;
-		statements = new LinkedHashMap<>();
+		this.statements = statements;
+	}
+
+	static DynamicModel transactionBuffer(ModelFactory modelFactory) {
+		return new DynamicModel(modelFactory, new AppendIndex());
 	}
 
 	/**
@@ -101,6 +112,9 @@ public class DynamicModel extends AbstractSet<Statement> implements Model {
 
 	/** The retained statements when the current backing store preserves insertion order. */
 	SequencedCollection<? extends Statement> statementsInInsertionOrder() {
+		if (model == null && statements instanceof AppendIndex append) {
+			return append.values();
+		}
 		if (model == null && statements instanceof SequencedMap<Statement, Statement> ordered) {
 			return ordered.sequencedValues();
 		}
@@ -360,7 +374,9 @@ public class DynamicModel extends AbstractSet<Statement> implements Model {
 	@Override
 	public Iterator<Statement> iterator() {
 		boolean mapBacked = model == null;
-		Iterator<Statement> iterator = mapBacked ? statements.values().iterator() : model.iterator();
+		Iterator<Statement> iterator = mapBacked
+				? statements instanceof AppendIndex append ? append.iterator(this) : statements.values().iterator()
+				: model.iterator();
 		return new Iterator<>() {
 			@Override
 			public boolean hasNext() {
@@ -869,5 +885,222 @@ public class DynamicModel extends AbstractSet<Statement> implements Model {
 			return model.hashCode();
 		}
 		return super.hashCode();
+	}
+
+	/**
+	 * Transaction buffers are normally append/scan/discard. Keep their rows in insertion order and the hash and
+	 * one-based row number together in a flat table. Copy to the general-purpose map on the first deletion, custom
+	 * statement, or long probe chain. In particular, the pressure checks must still see the retained tail in order.
+	 */
+	private static final class AppendIndex extends AbstractMap<Statement, Statement> implements Serializable {
+
+		private static final long serialVersionUID = 1L;
+		private ArrayList<Statement> rows = new ArrayList<>();
+		private long[] slots = new long[16];
+		private LinkedHashMap<Statement, Statement> mutable;
+
+		@Override
+		public int size() {
+			return mutable != null ? mutable.size() : rows.size();
+		}
+
+		private static int hash(Object key) {
+			// Subjects and objects frequently have the same numeric suffix, leaving many
+			// equal low bits in the 31-based Statement hash. Mix before power-of-two indexing.
+			int h = key.hashCode();
+			h = (h ^ h >>> 16) * 0x85ebca6b;
+			h = (h ^ h >>> 13) * 0xc2b2ae35;
+			return h ^ h >>> 16;
+		}
+
+		@Override
+		public Statement putIfAbsent(Statement key, Statement value) {
+			if (mutable != null || key.getClass() != GenericStatement.class || rows.size() >= (1 << 29)) {
+				return materialize().putIfAbsent(key, value);
+			}
+			assert key == value;
+			int hash = hash(key);
+			int mask = slots.length - 1;
+			// Triangular probing visits every slot once in a power-of-two table.
+			int slot = hash & mask;
+			for (int step = 1; step <= 64; slot = (slot + step++) & mask) {
+				long entry = slots[slot];
+				if (entry == 0) {
+					if (rows.size() >= slots.length / 2) {
+						grow();
+						slot = free(slots, hash);
+					}
+					rows.add(key);
+					slots[slot] = ((long) hash << 32) | rows.size();
+					return null;
+				}
+				if ((int) (entry >>> 32) == hash) {
+					Statement row = rows.get((int) entry - 1);
+					if (key.equals(row)) {
+						return row;
+					}
+				}
+			}
+			return materialize().putIfAbsent(key, value);
+		}
+
+		private void grow() {
+			long[] larger = new long[slots.length * 2];
+			for (long entry : slots) {
+				if (entry != 0) {
+					larger[free(larger, (int) (entry >>> 32))] = entry;
+				}
+			}
+			slots = larger;
+		}
+
+		private static int free(long[] slots, int hash) {
+			int mask = slots.length - 1;
+			int slot = hash & mask;
+			int step = 0;
+			while (slots[slot] != 0) {
+				slot = (slot + ++step) & mask;
+			}
+			return slot;
+		}
+
+		@Override
+		public Statement get(Object key) {
+			if (mutable != null) {
+				return mutable.get(key);
+			}
+			if (key == null) {
+				return null;
+			}
+			int hash = hash(key);
+			int mask = slots.length - 1;
+			int step = 0;
+			for (int slot = hash & mask; slots[slot] != 0; slot = (slot + ++step) & mask) {
+				long entry = slots[slot];
+				if ((int) (entry >>> 32) == hash) {
+					Statement row = rows.get((int) entry - 1);
+					if (key.equals(row)) {
+						return row;
+					}
+				}
+			}
+			return null;
+		}
+
+		@Override
+		public boolean containsKey(Object key) {
+			return get(key) != null;
+		}
+
+		// Preserve the serial form of the ordinary DynamicModel; do not serialize the hash table.
+		private Object writeReplace() {
+			return snapshot();
+		}
+
+		private LinkedHashMap<Statement, Statement> snapshot() {
+			if (mutable != null) {
+				return mutable;
+			}
+			var result = LinkedHashMap.<Statement, Statement>newLinkedHashMap(rows.size());
+			for (Statement row : rows) {
+				result.put(row, row);
+			}
+			return result;
+		}
+
+		private LinkedHashMap<Statement, Statement> materialize() {
+			if (mutable == null) {
+				mutable = snapshot();
+				rows = null;
+				slots = null;
+			}
+			return mutable;
+		}
+
+		@Override
+		public Statement put(Statement key, Statement value) {
+			return materialize().put(key, value);
+		}
+
+		@Override
+		public Statement remove(Object key) {
+			return materialize().remove(key);
+		}
+
+		@Override
+		public void clear() {
+			if (mutable != null) {
+				mutable.clear();
+			} else {
+				rows.clear();
+				Arrays.fill(slots, 0L);
+			}
+		}
+
+		@Override
+		public Set<Entry<Statement, Statement>> entrySet() {
+			// Only requested for mutable key iteration (retainAll) or removal of a term.
+			return materialize().entrySet();
+		}
+
+		@Override
+		public SequencedCollection<Statement> values() {
+			return mutable != null ? mutable.sequencedValues() : rows;
+		}
+
+		private Iterator<Statement> iterator(DynamicModel owner) {
+			if (mutable != null) {
+				return mutable.values().iterator();
+			}
+			return new Iterator<>() {
+				private final long version = owner.statementVersion;
+				private final int initialSize = rows.size();
+				private Iterator<Statement> cursor = rows.iterator();
+				private int position;
+				private boolean switched;
+				private boolean canRemove;
+
+				// An equal custom replacement can materialize the map without a structural modification.
+				// Resume at the same ordinal only if no structural mutation invalidated that position.
+				private void switchCursor() {
+					if (version != owner.statementVersion || initialSize != size()) {
+						throw new ConcurrentModificationException();
+					}
+					cursor = materialize().values().iterator();
+					for (int i = 0; i < position; i++) {
+						cursor.next();
+					}
+					switched = true;
+				}
+
+				@Override
+				public boolean hasNext() {
+					return cursor.hasNext();
+				}
+
+				@Override
+				public Statement next() {
+					if (!switched && mutable != null) {
+						switchCursor();
+					}
+					Statement next = cursor.next();
+					position++;
+					canRemove = true;
+					return next;
+				}
+
+				@Override
+				public void remove() {
+					if (!canRemove) {
+						throw new IllegalStateException();
+					}
+					if (!switched) {
+						switchCursor();
+					}
+					cursor.remove();
+					canRemove = false;
+				}
+			};
+		}
 	}
 }

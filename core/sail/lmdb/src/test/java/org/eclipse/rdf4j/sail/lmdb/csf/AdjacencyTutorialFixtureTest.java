@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -79,6 +80,21 @@ class AdjacencyTutorialFixtureTest {
 					.containsExactly(fixture.image.bytes());
 			assertValidPage(key, fixture);
 		});
+	}
+
+	@Test
+	void storageGuideShowsTheSameSingletonPageAsTheTutorial() throws IOException {
+		Path guide = repositoryRoot()
+				.resolve("docs/LMDB Native Query Engine and Adjacency Index/storage-csf-format.md");
+		byte[] page = expectedPages().get("0:3").image.bytes();
+		var hex = HexFormat.ofDelimiter(" ");
+		var dump = new StringBuilder();
+		for (int offset = 0; offset < page.length; offset += 16) {
+			dump.append("%03x  ".formatted(offset))
+					.append(hex.formatHex(page, offset, Math.min(offset + 16, page.length)))
+					.append('\n');
+		}
+		assertThat(Files.readString(guide)).contains(dump.toString());
 	}
 
 	@Test

@@ -71,6 +71,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbBulkLoaderContractTest {
@@ -156,7 +157,7 @@ class LmdbBulkLoaderContractTest {
 	void nativeWriterRequiresExplicitTransactionLimits() throws Exception {
 		assertThat(NativeStoreWriter.class.getDeclaredMethod("write", Path.class, LmdbStoreConfig.class,
 				LmdbStoreFormat.class,
-				ValueStoreBulkRecords.Output.class, ResolvedIdQuadSpool.class, CanonicalStagedInput.class, long.class,
+				ValueStoreBulkRecords.Output.class, StatementCheckpoint.class, CanonicalStagedInput.class, long.class,
 				int.class, int.class, long.class, BulkCompression.class, BooleanSupplier.class,
 				BulkTaskScheduler.class, NativeStoreWriter.PreparationHook.class, BulkCapacityPolicy.class,
 				BulkCapacityPolicy.class, long.class, BulkLoadProgress.class, long[].class)).isNotNull();
@@ -1032,8 +1033,10 @@ class LmdbBulkLoaderContractTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void resumesFromNativeRunsAndReclaimsResolvedValues(boolean valueHashCache) throws Exception {
+	@CsvSource({ "false,60000,false", "true,0,true", "true,60000,false" })
+	void resumesFromNativeRunsAndReclaimsResolvedValues(boolean requested, long evictionInterval,
+			boolean valueHashCache)
+			throws Exception {
 		StringBuilder input = new StringBuilder();
 		for (int i = 0; i < 200; i++) {
 			input.append("<urn:native:s:")
@@ -1042,7 +1045,8 @@ class LmdbBulkLoaderContractTest {
 					.append(i)
 					.append("> .\n");
 		}
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc,psoc").setValueHashCacheEnabled(valueHashCache);
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,psoc").setValueHashCacheEnabled(requested)
+				.setValueEvictionInterval(evictionInterval);
 		Path target = temporaryDirectory.resolve("native-resume-store");
 		Path workspace = BulkLoadWorkspace.controlDirectory(target);
 		Path stateFile = workspace.resolve("state.properties");
@@ -1064,7 +1068,9 @@ class LmdbBulkLoaderContractTest {
 		assertThat(hashes).isRegularFile();
 		// Two hundred distinct subjects and objects each, plus one shared predicate.
 		Properties state = BulkLoadWorkspace.inspect(workspace);
-		assertThat(state).containsEntry("native.value-hashes.records", valueHashCache ? "401" : "0")
+		// Resume restores the request, while the native records reflect whether the cache can actually run.
+		assertThat(state).containsEntry("config.value-hash-cache", Boolean.toString(requested))
+				.containsEntry("native.value-hashes.records", valueHashCache ? "401" : "0")
 				.containsEntry("native.value-hashes.bytes", Long.toString(Files.size(hashes)));
 		if (valueHashCache) {
 			assertThat(Files.size(hashes)).isPositive();
@@ -1077,7 +1083,8 @@ class LmdbBulkLoaderContractTest {
 		assertThat(workspace.resolve("assigned-values.bin")).doesNotExist();
 		assertThat(workspace.resolve("resolved-value-components.bin")).doesNotExist();
 
-		var incompatible = new LmdbStoreConfig("spoc,psoc").setValueHashCacheEnabled(!valueHashCache);
+		var incompatible = new LmdbStoreConfig("spoc,psoc").setValueHashCacheEnabled(!requested)
+				.setValueEvictionInterval(evictionInterval);
 		assertThatThrownBy(() -> LmdbBulkLoader.builder(target, incompatible)
 				.partitionCount(8)
 				.maxOpenFiles(3)
@@ -1095,6 +1102,7 @@ class LmdbBulkLoaderContractTest {
 
 		assertThat(result.parsedStatements()).isEqualTo(200);
 		assertThat(result.storedStatements()).isEqualTo(200);
+		assertThat(Files.exists(target.resolve("values/hashes.dat"))).isEqualTo(valueHashCache);
 		assertThat(resumedProgress)
 				.anyMatch(snapshot -> snapshot.resumed() && snapshot.phase() == BulkLoadPhase.WRITE_GENERATION
 						&& snapshot.phaseNumber() == BulkLoadPhase.WRITE_GENERATION.ordinal() + 1
@@ -1113,7 +1121,7 @@ class LmdbBulkLoaderContractTest {
 				""";
 		Path target = temporaryDirectory.resolve("incremental-after-bulk-store");
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,psoc");
-		config.setValueHashCacheEnabled(valueHashCache);
+		config.setValueEvictionInterval(0).setValueHashCacheEnabled(valueHashCache);
 		config.setTripleTermIndexes("spoc,cspo,posc");
 		LmdbBulkLoader.builder(target, config)
 				.partitionCount(4)
@@ -1595,6 +1603,63 @@ class LmdbBulkLoaderContractTest {
 				.workers(128)
 				.build();
 		assertThat(ParallelStager.applicable(loader, List.of(RDFFormat.NTRIPLES))).isFalse();
+	}
+
+	@Test
+	void parallelStagingBoundsRetainedBuffersAcrossPartitions() throws Exception {
+		Path log = temporaryDirectory.resolve("staging.log");
+		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+		Process child = new ProcessBuilder(java, "-ea", "-Xmx96m", "-cp", System.getProperty("java.class.path"),
+				StagingHeapProbe.class.getName(), temporaryDirectory.resolve("staging").toString())
+						.redirectErrorStream(true)
+						.redirectOutput(log.toFile())
+						.start();
+		try {
+			assertThat(child.waitFor(60, TimeUnit.SECONDS)).as("staging finished").isTrue();
+			assertThat(child.exitValue()).as("staging output: %s", Files.readString(log)).isZero();
+		} finally {
+			child.destroyForcibly();
+			assertThat(child.waitFor(10, TimeUnit.SECONDS)).as("staging child terminated").isTrue();
+		}
+	}
+
+	static final class StagingHeapProbe {
+		static void main(String[] args) throws Exception {
+			Path target = Path.of(args[0]);
+			long budget = ParallelStager.MINIMUM_MEMORY_BUDGET_BYTES;
+			var loader = LmdbBulkLoader.builder(target, new LmdbStoreConfig("spoc,posc"))
+					.partitionCount(256)
+					.memoryBudgetBytes(budget)
+					.maxOpenFiles(10)
+					.workers(2)
+					.build();
+			assertThat(ParallelStager.applicable(loader, List.of(RDFFormat.NTRIPLES))).isTrue();
+
+			// Retaining both 384 KiB buffers in 160 partitions requires at least 120 MiB, even if
+			// no partition is touched by both workers. Generate each input lazily in its own block.
+			String prefix = "x".repeat(384 * 1024);
+			boolean[] seen = new boolean[loader.partitionCount()];
+			List<ParallelStager.Input> inputs = new ArrayList<>();
+			for (int i = 0; i < 1024 && inputs.size() < 160; i++) {
+				String suffix = Integer.toString(i);
+				byte[] key = CanonicalTermCodec.encode(SimpleValueFactory.getInstance().createLiteral(prefix + suffix));
+				int partition = (int) CanonicalTermCodec.routeHash64(key) & (seen.length - 1);
+				if (!seen[partition]) {
+					seen[partition] = true;
+					inputs.add(new ParallelStager.Input(() -> new ByteArrayInputStream(
+							("<urn:s> <urn:p> \"" + prefix + suffix + "\" .\n").getBytes(StandardCharsets.UTF_8)),
+							RDFFormat.NTRIPLES, suffix, null));
+				}
+			}
+			assertThat(inputs).hasSize(160);
+			try (var scheduler = new BulkTaskScheduler(loader.workers(), budget, loader.maxOpenFiles());
+					var workspace = BulkLoadWorkspace.open(target, null)) {
+				var staged = ParallelStager.stage(loader, workspace, scheduler, inputs, 512 * 1024);
+				assertThat(staged.statements()).isEqualTo(inputs.size());
+				assertThat(staged.componentRecords()).isEqualTo(3L * inputs.size());
+				staged.verifyComponentFiles();
+			}
+		}
 	}
 
 	@Test

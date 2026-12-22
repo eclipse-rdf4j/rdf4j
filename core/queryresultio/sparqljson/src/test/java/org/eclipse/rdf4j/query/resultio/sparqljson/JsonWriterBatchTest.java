@@ -515,7 +515,7 @@ class JsonWriterBatchTest {
 		public BindingSet next() {
 			var terms = terms(position++);
 			if (view != null && view.isPulling()) {
-				view.bind(COLUMNS, null, terms, count(terms));
+				view.bind(COLUMNS, null, terms, count(terms), null);
 				return view;
 			}
 			var ordinary = new MapBindingSet();

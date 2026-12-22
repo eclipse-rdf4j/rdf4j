@@ -159,9 +159,9 @@ function graphTraffic(page) {
 	page.on('response', response => {
 		const url = new URL(response.url());
 		if (url.pathname.endsWith('/graph')) {
-			response.headerValue('x-workbench-server-identity').then(identity => {
-				traffic.responses.push({ status: response.status(), identity });
-			});
+			// Record the response before page teardown can interrupt a second trip to the browser.
+			const identity = response.headers()['x-workbench-server-identity'];
+			traffic.responses.push({ query: response.request().postData(), status: response.status(), identity });
 		}
 	});
 	return traffic;
@@ -267,8 +267,11 @@ async function applyBlankBobFacet(page, traffic, scope) {
 	} else {
 		expect(query).not.toContain('GRAPH ');
 	}
+	const priorResponseCount = traffic.responses.length;
 	await queryWorkspace.getByRole('button', { name: 'Run query' }).click();
 	await expect.poll(() => traffic.queries.slice(priorQueryCount).some(candidate => candidate === query)).toBe(true);
+	await expect.poll(() => traffic.responses.slice(priorResponseCount))
+		.toContainEqual({ query, status: 200, identity: traffic.responses[0].identity });
 }
 
 test('stored blank nodes cross from Explore into another Graph tab and retain inspector actions responsively', async ({ context }) => {
@@ -352,7 +355,6 @@ for (const scope of ['default', 'named']) {
 		await setGraphScope(page, scope);
 		await findStoredAlice(page, traffic);
 		await applyBlankBobFacet(page, traffic, scope);
-		await expect.poll(() => traffic.responses.length).toBeGreaterThan(0);
 		expect(traffic.responses.every(response => response.status === 200 && response.identity)).toBe(true);
 	});
 }
@@ -450,10 +452,8 @@ test('mixed blank and IRI selections query together and paged expansion yields e
 			fs.writeFileSync(path.join(EVIDENCE_DIRECTORY, `${evidenceStem}-response.txt`), responseText);
 			expansionEvidence.afterResponse = await graphDiagnosticSnapshot(graphPage);
 			fs.writeFileSync(path.join(EVIDENCE_DIRECTORY, `${evidenceStem}-diagnostics.json`), JSON.stringify(expansionEvidence, null, 2));
-			await expect.poll(async () => {
-				const current = aliceNode.locator('.node-more');
-				return (await current.count()) === 0 || (await current.first().textContent()) !== before;
-			}, { timeout: 15000 }).toBe(true);
+			// Read presence and text together. The last page removes the badge as soon as it renders.
+			await expect.poll(() => badge.allTextContents(), { timeout: 15000 }).not.toEqual([before]);
 			expansionEvidence.settled = await graphDiagnosticSnapshot(graphPage);
 			fs.writeFileSync(path.join(EVIDENCE_DIRECTORY, `${evidenceStem}-diagnostics.json`), JSON.stringify(expansionEvidence, null, 2));
 		} catch (error) {

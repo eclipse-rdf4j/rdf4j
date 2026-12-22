@@ -162,8 +162,15 @@ record StatementRanges(Path path, long rows, int width, List<StatementRanges.Ran
 			var subjects = new Scatter(io, "spoc", width, 1, rows, this.subjects);
 			var contexts = new Contexts(io);
 			long count;
-			start(progress, "posc", poscPosition);
+			// Both indexes scan the checkpoint together. SPOC keeps collecting subjects during POSC append.
+			if (progress != null) {
+				for (int position = 1; position <= 2; position++) {
+					progress.startIndex(ProgressSnapshot.IndexFamily.STATEMENT,
+							position == poscPosition ? "posc" : "spoc", position, 2, ProgressSnapshot.IndexStage.SCAN);
+				}
+			}
 			try (var source = new Ordered(io, ranges, width, width)) {
+				source.prepareAppend(progress, "posc", poscPosition);
 				long[] previous = new long[4];
 				long[] spoc = new long[width];
 				boolean[] seen = { false };
@@ -189,8 +196,8 @@ record StatementRanges(Path path, long rows, int width, List<StatementRanges.Ran
 			}
 			complete(progress, "posc");
 			io.check();
-			start(progress, "spoc", 3 - poscPosition);
 			try (var source = new Ordered(io, subjects.finish(), width, 1)) {
+				source.prepareAppend(progress, "spoc", 3 - poscPosition);
 				if (store.appendExplicitIndex("spoc", io.forAppend(source::next), records, bytes) != count) {
 					throw new IOException("Statement index cardinality mismatch between POSC and SPOC");
 				}
@@ -198,13 +205,6 @@ record StatementRanges(Path path, long rows, int width, List<StatementRanges.Ran
 			complete(progress, "spoc");
 			contexts.append(store, records, bytes);
 			return count;
-		}
-	}
-
-	private static void start(BulkLoadProgress progress, String name, int number) {
-		if (progress != null) {
-			progress.startIndex(ProgressSnapshot.IndexFamily.STATEMENT, name, number, 2,
-					ProgressSnapshot.IndexStage.APPEND);
 		}
 	}
 
@@ -498,6 +498,19 @@ record StatementRanges(Path path, long rows, int width, List<StatementRanges.Ran
 			tuple = new long[width];
 		}
 
+		// Ordering and append are pipelined. Prepare just the first range before handing the stream
+		// to the native writer, as with the deferred final merge of a spool-backed index.
+		private void prepareAppend(BulkLoadProgress progress, String name, int position) throws IOException {
+			while (constant == null && sorted == null && !pending.isEmpty()) {
+				loadRange(progress, name);
+			}
+			if (progress != null) {
+				progress.completeIndex(ProgressSnapshot.IndexFamily.STATEMENT, name);
+				progress.startIndex(ProgressSnapshot.IndexFamily.STATEMENT, name, position, 2,
+						ProgressSnapshot.IndexStage.APPEND);
+			}
+		}
+
 		boolean next(long[] target) throws IOException {
 			while (true) {
 				if (constant != null) {
@@ -521,26 +534,39 @@ record StatementRanges(Path path, long rows, int width, List<StatementRanges.Ran
 				if (pending.isEmpty()) {
 					return false;
 				}
-				Range range = pending.removeFirst();
-				if (range.bit == -1) {
-					constant = new Reader(io, range, width);
-				} else if (range.rows > io.capacity(width)) {
-					try (Reader reader = new Reader(io, range, width)) {
-						split(reader, range);
-					}
-					discard(range);
-				} else {
-					long[] data = prefetched == null ? read(range) : consumePrefetch();
-					sorted = StatementRadix.sort(data, width, columns, io.scheduler, io.cancelled);
-					offset = 0;
-					prefetch();
-					discard(range);
-				}
+				loadRange(null, null);
 			}
 			if (width == 3) {
 				target[3] = 0;
 			}
 			return true;
+		}
+
+		private void loadRange(BulkLoadProgress progress, String name) throws IOException {
+			Range range = pending.removeFirst();
+			if (range.bit == -1) {
+				// Constant keys are already ordered. Only the streaming reader needs preparation.
+				if (progress != null) {
+					progress.indexStage(ProgressSnapshot.IndexFamily.STATEMENT, name,
+							ProgressSnapshot.IndexStage.MERGE);
+				}
+				constant = new Reader(io, range, width);
+			} else if (range.rows > io.capacity(width)) {
+				try (Reader reader = new Reader(io, range, width)) {
+					split(reader, range);
+				}
+				discard(range);
+			} else {
+				long[] data = prefetched == null ? read(range) : consumePrefetch();
+				if (progress != null) {
+					progress.indexStage(ProgressSnapshot.IndexFamily.STATEMENT, name,
+							ProgressSnapshot.IndexStage.MERGE);
+				}
+				sorted = StatementRadix.sort(data, width, columns, io.scheduler, io.cancelled);
+				offset = 0;
+				prefetch();
+				discard(range);
+			}
 		}
 
 		private long[] read(Range range) throws IOException {

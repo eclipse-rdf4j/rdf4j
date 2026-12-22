@@ -31,6 +31,15 @@ import org.eclipse.rdf4j.sail.SailException;
  */
 public abstract class BackingSailSource implements SailSource {
 
+	/**
+	 * A backend with an already bound transaction owner can defer advisory input capture until frozen staging. Logical
+	 * preparation, including conflict checks and writer reservations, still runs.
+	 */
+	@InternalUseOnly
+	protected boolean canDeferFrozenPreflight(Object writer) {
+		return false;
+	}
+
 	@Experimental
 	protected List<Statement> bufferStatementsForBranch(Iterable<? extends Statement> statements, int expectedSize,
 			Consumer<Resource> contextConsumer) {

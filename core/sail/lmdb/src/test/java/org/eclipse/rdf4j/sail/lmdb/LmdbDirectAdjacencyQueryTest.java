@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.within;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -306,12 +307,40 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	@Test
-	void statusCountsStoredValuesAndStatements() throws IOException {
+	void statusExposesOnlyMetadata() {
+		assertThat(LmdbStore.class.getMethods())
+				.filteredOn(method -> method.getName().equals("getStatus"))
+				.extracting(Method::getParameterCount)
+				.containsExactly(0);
+		assertThat(LmdbStore.Status.class.getMethods())
+				.extracting(Method::getName)
+				.doesNotContain("storedValueCount");
+	}
+
+	@Test
+	void statusReadsValueMetadataWithoutOpeningADictionaryReader() throws IOException {
 		openPreferStore();
+		var transactions = backing.valueStore().getTxnManager();
+		Thread caller = Thread.currentThread();
+		transactions.setAdmissionObserverForTest(txn -> {
+			if (Thread.currentThread() == caller) {
+				throw new AssertionError("Store status opened a dictionary reader");
+			}
+		});
+		try {
+			assertThat(sail.getStatus().values().indexes()).contains("spoc", "cspo");
+		} finally {
+			transactions.setAdmissionObserverForTest(null);
+		}
+	}
+
+	@Test
+	void statusReportsStorageAndStatementCounts() throws IOException {
+		openPreferStore();
+		assertThat(direct.awaitApplierIdleForTest(20, TimeUnit.SECONDS)).isTrue();
 		var status = sail.getStatus();
 		assertThat(status.explicitStatements()).isEqualTo(5);
 		assertThat(status.inferredStatements()).isZero();
-		assertThat(status.storedValueCount()).isEmpty();
 		assertThat(status.triples().indexes()).containsExactlyInAnyOrder("spoc", "posc");
 		assertThat(status.values().indexes()).contains("spoc", "cspo");
 		assertThat(status.triples().dataFileBytes())
@@ -329,17 +358,19 @@ class LmdbDirectAdjacencyQueryTest {
 		assertThat(adjacency.appliedRevision()).isEqualTo(adjacency.currentDataRevision());
 		assertThat(adjacency.totalChargedBytes()).isPositive().isLessThanOrEqualTo(adjacency.highWaterBytes());
 		assertThat(adjacency.effectiveMaxBytes()).isEqualTo(1L << 30);
-		// Two subjects, three predicates, two objects and one context. The integer is inline.
-		assertThat(sail.getStatus(true).storedValueCount()).hasValue(8);
+		var metrics = direct.snapshotMetrics();
+		assertThat(adjacency.baseRevision()).isEqualTo(metrics.baseRevision);
+		assertThat(adjacency.overlayGenerations()).isEqualTo(metrics.overlayGenerationCount);
+		assertThat(adjacency.lookupHits()).isEqualTo(metrics.lookupHits);
 		try (LmdbStoreConnection connection = (LmdbStoreConnection) sail.getConnection()) {
 			connection.begin();
 			connection.addInferredStatement(S1, P1, O2);
 			connection.commit();
 		}
-		var updated = sail.getStatus(true);
+		var updated = sail.getStatus();
+		assertThat(updated.explicitStatements()).isEqualTo(5);
 		assertThat(updated.inferredStatements()).isOne();
 		assertThat(updated.statementCount()).isEqualTo(6);
-		assertThat(updated.storedValueCount()).hasValue(8);
 		assertThat(status.statementCount()).isEqualTo(5);
 	}
 
@@ -382,18 +413,18 @@ class LmdbDirectAdjacencyQueryTest {
 		assertThatThrownBy(sail::getStatus).isInstanceOf(IllegalStateException.class);
 		repo = new SailRepository(sail);
 		repo.init();
-		assertThat(sail.getStatus().directAdjacency()).isEmpty();
-		assertThat(sail.getStatus(true).storedValueCount()).hasValue(0);
+		var empty = sail.getStatus();
+		assertThat(empty.directAdjacency()).isEmpty();
+		assertThat(empty.statementCount()).isZero();
 		try (var connection = repo.getConnection()) {
 			connection.add(S1, P1, F.createTripleTerm(S1, P1, F.createLiteral(42)));
 		}
-		var status = sail.getStatus(true);
+		var status = sail.getStatus();
 		assertThat(status.triples().indexes()).containsExactly("posc");
 		assertThat(status.values().indexes()).contains("posc", "spoc", "cspo");
 		assertThat(status.statementCount()).isOne();
-		// The non-inline literal also stores its datatype IRI. The triple term adds one further ID.
 		assertThat(sail.getBackingStore().valueStore().getId(F.createLiteral(42).getDatatype())).isPositive();
-		assertThat(status.storedValueCount()).hasValue(5);
+		assertThat(status.directAdjacency()).isEmpty();
 		repo.shutDown();
 		assertThatThrownBy(sail::getStatus).isInstanceOf(IllegalStateException.class);
 	}

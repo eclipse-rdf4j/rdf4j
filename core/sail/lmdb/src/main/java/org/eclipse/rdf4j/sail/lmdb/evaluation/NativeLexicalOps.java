@@ -620,8 +620,8 @@ final class NativeLexicalOps {
 			return iriPrefix(namespace, startsText, startsBytes, address, size, record, scratch);
 		}
 		Sink sink = sink();
-		for (int i = 0; i < namespace.length();) {
-			if ((i & 1023) == 0) {
+		for (int i = 0, points = 0; i < namespace.length(); points++) {
+			if (points % NativeCancellationToken.POLL_INTERVAL == 0) {
 				NativeCancellationToken.checkpoint();
 			}
 			int point = namespace.codePointAt(i);

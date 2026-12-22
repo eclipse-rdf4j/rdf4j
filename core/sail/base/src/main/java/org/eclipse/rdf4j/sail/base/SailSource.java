@@ -380,6 +380,15 @@ public interface SailSource extends SailClosable {
 	/** Backend-specific numeric demand. Implementations must not retain the input or any statements. */
 	@InternalUseOnly
 	interface NumericWriteEstimate {
+		/** Only a backend that owns the complete staged publication may authorize direct terminal application. */
+		@InternalUseOnly
+		interface Deferred extends NumericWriteEstimate {
+			boolean coversFrozenApplication(Object publication, Object writer);
+		}
+
+		/** Admission only. Re-evaluate on the next entry, even if the input generations are unchanged. */
+		Deferred DEFERRED = (publication, writer) -> false;
+
 		NumericWriteEstimate EMPTY = new NumericWriteEstimate() {
 		};
 	}

@@ -679,7 +679,10 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			while (last < head && last + 1 < state.gapFromRevision() && last - next + 1 < MAX_COALESCED_RECORDS) {
 				Record candidate = log.record(last + 1);
 				Kind candidateKind = candidate == null ? null : candidate.sealedKind();
-				if (candidateKind == null || candidateKind == Kind.OVERFLOWED) {
+				// Reclamation can give the same raw quad a different label. Keep its deletion and
+				// reinsertion in separate generations so they cannot cancel and leave stale page summaries.
+				if (candidateKind == null || candidateKind == Kind.OVERFLOWED
+						|| !record.sharesValueAssociation(candidate)) {
 					break;
 				}
 				if (candidateKind == Kind.DELTA) {

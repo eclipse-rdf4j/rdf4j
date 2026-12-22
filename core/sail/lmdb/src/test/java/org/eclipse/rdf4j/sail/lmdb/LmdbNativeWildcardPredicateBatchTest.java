@@ -1456,7 +1456,7 @@ class LmdbNativeWildcardPredicateBatchTest {
 						var reference = expected.get(position++);
 						assertThat(batch.bindingCount(row)).isEqualTo(reference.size());
 						for (int i = 0; i < batch.names().length; i++) {
-							assertThat(batch.terms(row)[i].toValue()).isEqualTo(reference.getValue(batch.names()[i]));
+							assertThat(batch.term(row, i).toValue()).isEqualTo(reference.getValue(batch.names()[i]));
 						}
 					}
 				}
@@ -1464,6 +1464,64 @@ class LmdbNativeWildcardPredicateBatchTest {
 			assertThat(position).isEqualTo(expected.size());
 			assertThat(transferred).isPositive();
 			writer.endQueryResult();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void writerResumesAfterOrdinaryPullAtPageBoundary(boolean generated, @TempDir File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(JANINO_PROPERTY, Boolean.toString(generated));
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		System.setProperty(KERNEL_INTERPRETER_PROPERTY, Boolean.toString(!generated));
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var a = vf.createIRI("urn:A");
+			var b = vf.createIRI("urn:B");
+			var predicate = vf.createIRI("urn:p");
+			connection.begin();
+			for (int i = 0; i < 256; i++) {
+				connection.add(a, predicate, vf.createLiteral(i + 1));
+			}
+			connection.commit();
+			// The second page starts with dictionary terms, then switches back to model values.
+			connection.begin();
+			for (int i = 0; i < 256; i++) {
+				connection.add(b, predicate, i < 128 ? vf.createIRI("urn:o" + i) : vf.createLiteral(i + 300));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(isIRI(?s)) }");
+			query.setForcedLmdbExecutionStrategy(generated ? "irKernelWildcard" : "irKernelWildcardInterpreted");
+			var expected = QueryResults.asList(query.evaluate());
+			assertThat(expected).hasSize(512);
+			assertThat(expected.get(255).getValue("s")).isEqualTo(a);
+			assertThat(expected.get(256).getValue("s")).isEqualTo(b);
+			assertThat(expected.get(256).getValue("o")).isInstanceOf(IRI.class);
+			assertThat(expected.get(384).getValue("o")).isInstanceOf(Literal.class);
+
+			for (boolean interleaved : new boolean[] { true, false }) {
+				var writer = new SPARQLResultsJSONWriter(OutputStream.nullOutputStream());
+				writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+				try (var result = query.evaluate()) {
+					writer.startQueryResult(result.getBindingNames());
+					try (var cursor = WriterBindingSet.forWriter(result, writer, result)) {
+						for (int i = 0; i < expected.size(); i++) {
+							// A callback can take a durable row while the writer still owns the previous page.
+							var source = interleaved && i == 256 ? result : cursor;
+							assertThat(source.hasNext()).isTrue();
+							var row = source.next();
+							assertThat(row).as("row %s, interleaved=%s", i, interleaved).isEqualTo(expected.get(i));
+							if (source == cursor) {
+								writer.handleSolution(row);
+							}
+						}
+						assertThat(cursor.hasNext()).isFalse();
+					}
+					writer.endQueryResult();
+				}
+			}
 		}
 	}
 

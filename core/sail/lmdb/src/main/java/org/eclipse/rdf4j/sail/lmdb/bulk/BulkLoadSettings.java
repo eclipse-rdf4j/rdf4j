@@ -32,7 +32,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
  * @param tripleTermIndexes       RDF-star term index specification
  * @param inlineLiterals          whether literal values are packed into IDs
  * @param orderedNumericIds       whether packed numeric IDs preserve numeric order
- * @param valueHashCache          whether hashes.dat is populated
+ * @param valueHashCache          whether the load requested a hash cache (value GC prevents population)
  * @param partitionCount          number of value partitions the staged files are laid out for
  * @param parserMode              parser selection used for staging
  * @param memoryBudgetBytes       working-memory budget

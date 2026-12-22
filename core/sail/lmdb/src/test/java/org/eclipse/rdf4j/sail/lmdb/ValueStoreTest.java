@@ -170,7 +170,7 @@ public class ValueStoreTest {
 	}
 
 	private LmdbStoreConfig hashCacheEnabledConfig() {
-		return new LmdbStoreConfig().setValueHashCacheEnabled(true);
+		return new LmdbStoreConfig().setValueEvictionInterval(0).setValueHashCacheEnabled(true);
 	}
 
 	@Test
@@ -423,6 +423,32 @@ public class ValueStoreTest {
 			countingValueStore.commit();
 		} finally {
 			countingValueStore.close();
+		}
+	}
+
+	@Test
+	void repeatedTermsBeyondTheCachePrefixSurviveCommitButNotRollback() throws Exception {
+		SimpleValueFactory factory = SimpleValueFactory.getInstance();
+		IRI predicate = factory.createIRI("urn:cache:predicate");
+		IRI first = factory.createIRI("urn:cache:first");
+		Value late = factory.createTripleTerm(first, predicate, factory.createLiteral("late"));
+		for (boolean commit : new boolean[] { false, true }) {
+			valueStore.startTransaction(true);
+			long firstId = valueStore.storeValue(first);
+			for (int i = 0; i < 8192; i++) {
+				valueStore.storeValue(factory.createBNode("prefix-" + i));
+			}
+			long lateId = valueStore.storeValue(late);
+			valueStore.clearCaches();
+			assertEquals(firstId, valueStore.storeValue(first));
+			assertEquals(lateId, valueStore.storeValue(late));
+			if (commit) {
+				valueStore.commit();
+			} else {
+				valueStore.rollback();
+			}
+			assertEquals(commit ? firstId : LmdbValue.UNKNOWN_ID, valueStore.getId(first));
+			assertEquals(commit ? lateId : LmdbValue.UNKNOWN_ID, valueStore.getId(late));
 		}
 	}
 
@@ -779,6 +805,32 @@ public class ValueStoreTest {
 		} finally {
 			countingValueStore.close();
 		}
+	}
+
+	@Test
+	void batchCapacityUsesDistinctTermsAndBoundsExtrapolation() {
+		assertEquals(20_000, ValueStore.valueCapacityHint(2_048, 1_024, 10_000, 100_000));
+		assertEquals(400_000, ValueStore.valueCapacityHint(2_048, 1_024, 200_000, 1_000_000));
+		assertEquals(9, ValueStore.valueCapacityHint(3, 1_024, Integer.MAX_VALUE, 100_000));
+		assertEquals(4_096, ValueStore.valueCapacityHint(2_048, 1_024, Integer.MAX_VALUE, 4_096));
+		assertEquals(0, ValueStore.valueCapacityHint(1, 0, 1, 4_096));
+	}
+
+	@Test
+	void hintedBatchesRetainOnlyCurrentTransactionIds() throws Exception {
+		Value first = Values.iri("urn:hint:first");
+		Value second = Values.iri("urn:hint:second");
+		long[] ids = new long[2];
+		valueStore.startTransaction(true);
+		valueStore.storeBatchValues(new Value[] { first, second }, ids, 2, 1, 10_000);
+		valueStore.rollback();
+
+		valueStore.startTransaction(true);
+		assertEquals(LmdbValue.UNKNOWN_ID, valueStore.getId(first, false));
+		valueStore.storeBatchValues(new Value[] { second, first }, ids, 2, 1, 10_000);
+		valueStore.commit();
+		assertEquals(second, valueStore.getValue(ids[0]));
+		assertEquals(first, valueStore.getValue(ids[1]));
 	}
 
 	@Test
@@ -2799,7 +2851,8 @@ public class ValueStoreTest {
 	@Test
 	public void testLateValueCompletionDoesNotRestoreRetiredCacheAssociation() throws Exception {
 		valueStore.close();
-		valueStore = createValueStore(hashCacheEnabledConfig().setAsyncValueCleanup(false));
+		valueStore = createValueStore(new LmdbStoreConfig().setValueHashCacheEnabled(true).setAsyncValueCleanup(false));
+		assertFalse(valueStore.valueHashCacheEnabled);
 		long id = storeBNodes("late-completion-original")[0];
 		LmdbValue original = valueStore.getLazyValue(id);
 		RevisionCollection collected = trackRevisionCollection(original);
@@ -2867,10 +2920,10 @@ public class ValueStoreTest {
 		assertNotEquals("The real values must have distinct hash codes", originalHash, replacementHash);
 		assertNotEquals(0, originalHash);
 		assertNotEquals(0, replacementHash);
-		long id = storeBNodes("hash-association-original")[0];
-		LmdbValue ready = valueStore.getLazyValue(id);
-		RevisionCollection collected = trackRevisionCollection(ready);
-		ready.init();
+		// With GC off a rolled-back allocation can still be reassigned to another value.
+		valueStore.startTransaction(true);
+		LmdbBNode ready = valueStore.createBNode("hash-association-original");
+		long id = valueStore.storeValue(ready);
 		assertEquals(originalHash, ready.hashCode());
 		if ("storeHash".equals(hashOperation)) {
 			valueStore.clearStoredHash(id);
@@ -2883,11 +2936,9 @@ public class ValueStoreTest {
 				hashThread.set(Thread.currentThread());
 				return ready.hashCode();
 			});
-			assertTrue("Hash access must capture the current, real dictionary revision before reclamation",
+			assertTrue("Hash access must capture the current, real dictionary revision before rollback",
 					revisionCaptured.await(5, TimeUnit.SECONDS));
-			retireValues(Set.of(id));
-			awaitReclamationEligibility(collected);
-			evictRetiredValues();
+			valueStore.rollback();
 			assertEquals("The replacement must physically reuse the original compound ID", id,
 					storeBNodes("hash-association-replacement")[0]);
 			releaseHashAccess.countDown();
@@ -5148,13 +5199,18 @@ public class ValueStoreTest {
 		valueStore.startTransaction(true);
 		firstId = valueStore.storeValue(first);
 		valueStore.commit();
-		valueStore.getLazyValue(firstId).hashCode();
+		assertEquals(firstHash, valueStore.getLazyValue(firstId).hashCode());
+		assertEquals(firstHash, valueStore.getStoredHash(firstId));
 
+		var gcConfig = new LmdbStoreConfig().setValueHashCacheEnabled(true);
+		reopenValueStore(gcConfig);
+		assertFalse(valueStore.valueHashCacheEnabled);
+		assertEquals(0, valueStore.getStoredHash(firstId));
 		valueStore.startTransaction(true);
 		valueStore.gcIds(Collections.singleton(firstId), new HashSet<>());
 		valueStore.commit();
 
-		reopenValueStore(hashCacheEnabledConfig());
+		reopenValueStore(gcConfig);
 		reclaimUnusedAfterExplicitMaintenance();
 
 		LmdbBNode second = valueStore.createBNode("hash-second");
@@ -5183,7 +5239,8 @@ public class ValueStoreTest {
 	@Test
 	public void testStaleBNodeHashCodeIgnoresReusedIdAfterClear() throws Exception {
 		valueStore.close();
-		valueStore = createValueStore(hashCacheEnabledConfig().setAsyncValueCleanup(false));
+		valueStore = createValueStore(new LmdbStoreConfig().setValueHashCacheEnabled(true).setAsyncValueCleanup(false));
+		assertFalse(valueStore.valueHashCacheEnabled);
 
 		LmdbBNode first = valueStore.createBNode("hash-first");
 		int firstHash = first.hashCode();

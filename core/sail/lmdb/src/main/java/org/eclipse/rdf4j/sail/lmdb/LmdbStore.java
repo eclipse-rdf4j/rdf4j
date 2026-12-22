@@ -30,7 +30,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
@@ -129,12 +128,12 @@ public class LmdbStore extends AbstractNotifyingSail
 	}
 
 	/**
-	 * Detached observations sampled independently during the call. The value count is empty unless requested. An empty
-	 * directAdjacency means the index is disabled.
+	 * Detached observations sampled independently during the call. An empty directAdjacency means the index is
+	 * disabled.
 	 */
 	@Experimental
 	public record Status(EnvironmentStatus triples, EnvironmentStatus values, long explicitStatements,
-			long inferredStatements, OptionalLong storedValueCount, Optional<DirectAdjacencyStatus> directAdjacency) {
+			long inferredStatements, Optional<DirectAdjacencyStatus> directAdjacency) {
 		/** Combined logical lengths of the two data files, excluding locks, auxiliary files and temporary files. */
 		public long dataFileBytes() {
 			return triples.dataFileBytes() + values.dataFileBytes();
@@ -146,30 +145,21 @@ public class LmdbStore extends AbstractNotifyingSail
 		}
 	}
 
-	/** Returns storage and adjacency diagnostics without scanning statements or dictionary records. */
-	@Experimental
-	public Status getStatus() {
-		return getStatus(false);
-	}
-
 	/**
-	 * Returns diagnostics for an initialized store. Requesting a stored value count scans the dictionary in a read
-	 * transaction and may delay writes or shutdown. Counts stored RDF value IDs including retained records and triple
-	 * terms, excluding namespace pointers and inline values. This is not a count of distinct terms in the current
-	 * graph.
+	 * Returns storage and adjacency diagnostics for an initialized store using metadata and counters. The work is
+	 * independent of the number of statements, dictionary records and overlay generations.
 	 */
 	@Experimental
-	public Status getStatus(boolean countStoredValues) {
+	public Status getStatus() {
 		initializationLock.readLock().lock();
 		try {
 			if (!isInitialized()) {
 				throw new IllegalStateException("LMDB store is not initialized");
 			}
 			LmdbSailStore store = initializedBackingStore();
-			var values = store.valueStore().status(countStoredValues);
+			var values = store.valueStore().status();
 			var triples = store.getTripleStore().status();
-			return new Status(triples.environment(), values.environment(), triples.explicit(), triples.inferred(),
-					values.count(),
+			return new Status(triples.environment(), values, triples.explicit(), triples.inferred(),
 					Optional.ofNullable(store.directAdjacencyStore()).map(LmdbDirectAdjacencyStore::status));
 		} catch (IOException failure) {
 			throw new SailException("Unable to read LMDB status", failure);

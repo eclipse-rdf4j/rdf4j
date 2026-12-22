@@ -39,7 +39,7 @@ public final class StreamingWritePreflight implements SailClosable {
 	private static final Logger logger = LoggerFactory.getLogger(StreamingWritePreflight.class);
 	private static final ThreadLocal<Frame> CURRENT = new ThreadLocal<>();
 	private final SailSource root;
-	private final Map<GroupKey, Registration> registrations = new LinkedHashMap<>();
+	private Map<GroupKey, Registration> registrations = Map.of();
 	private boolean running;
 	private boolean retirementRequested;
 	private final List<SailSource.WriteOwner> displacedOwners = new ArrayList<>();
@@ -112,8 +112,48 @@ public final class StreamingWritePreflight implements SailClosable {
 		failed(root, failure);
 	}
 
+	/** Never displace a live registration or bypass an enclosing publication. */
+	synchronized boolean idleForFrozenWrite() {
+		return CURRENT.get() == null && !running && registrations.isEmpty() && !retirementRequested;
+	}
+
 	SailClosable enter() {
 		return enter(false, null);
+	}
+
+	/** A staged, immutable publication can reuse its admission while its backend owns the entire attempt. */
+	SailClosable enterApplication(Object publication) {
+		Registration admission;
+		synchronized (this) {
+			admission = !running && CURRENT.get() == null && registrations.size() == 1
+					? registrations.values().iterator().next()
+					: null;
+			if (admission != null && admission.estimate instanceof SailSource.NumericWriteEstimate.Deferred) {
+				// Pin the owner and scope before invoking backend callbacks outside the monitor.
+				running = true;
+			} else {
+				admission = null;
+			}
+		}
+		if (admission != null) {
+			try {
+				var deferred = (SailSource.NumericWriteEstimate.Deferred) admission.estimate;
+				if (deferred.coversFrozenApplication(publication, admission.owner.owner())
+						&& admission.scope.isActive()) {
+					synchronized (this) {
+						if (retirementRequested) {
+							throw new SailConflictException("Write preflight was cancelled during admission");
+						}
+					}
+					return () -> finished(null);
+				}
+			} catch (RuntimeException | Error failure) {
+				closeResource(failure, () -> finished(failure));
+				throw failure;
+			}
+			finished(null);
+		}
+		return enter();
 	}
 
 	SailClosable enter(boolean nonblocking) {
@@ -126,6 +166,14 @@ public final class StreamingWritePreflight implements SailClosable {
 	}
 
 	private SailClosable enter(boolean nonblocking, Changeset preparing) {
+		return enter(nonblocking, preparing, null);
+	}
+
+	SailClosable enterPreparation(FrozenFlush.Context context) {
+		return enter(false, null, context);
+	}
+
+	private SailClosable enter(boolean nonblocking, Changeset preparing, FrozenFlush.Context context) {
 		if (!root.supportsStreamingWritePreflight()) {
 			return null;
 		}
@@ -154,13 +202,20 @@ public final class StreamingWritePreflight implements SailClosable {
 				throw new SailConflictException("Concurrent write preflight on the same buffered source");
 			}
 			running = true;
-			previous = new LinkedHashMap<>(registrations);
+			// While running, close only requests retirement. Replace the map atomically on success.
+			previous = registrations;
 		}
 		Graph graph = new Graph(nonblocking, root, preparing);
-		Map<GroupKey, Registration> candidates = new LinkedHashMap<>();
-		List<SailSource.WriteOwner> acquiredOwners = new ArrayList<>();
+		Map<GroupKey, Registration> candidates = new LinkedHashMap<>(2);
+		List<SailSource.WriteOwner> acquiredOwners = new ArrayList<>(1);
 		boolean committed = false;
 		try {
+			if (context != null && current == null && previous.isEmpty() && graph.deferFrozenPreparation(context)) {
+				Frame frame = new Frame(this, graph, null);
+				frame.validateAll();
+				CURRENT.set(frame);
+				return frame;
+			}
 			graph.captureFrozenContexts();
 			graph.collect(root, List.of(), null);
 			graph.validateInputs();
@@ -174,7 +229,9 @@ public final class StreamingWritePreflight implements SailClosable {
 					acquiredOwners.add(owner);
 				}
 				List<StatementInput.Generation> generations = group.input.generations();
-				SailSource.NumericWriteEstimate estimate = old != null && old.generations.equals(generations)
+				SailSource.NumericWriteEstimate estimate = old != null
+						&& !(old.estimate instanceof SailSource.NumericWriteEstimate.Deferred)
+						&& old.generations.equals(generations)
 						&& old.statementContributors.size() == group.statementContributors.size()
 						&& old.statementContributors.containsAll(group.statementContributors)
 								? old.estimate
@@ -195,8 +252,7 @@ public final class StreamingWritePreflight implements SailClosable {
 					throw nonblocking ? new Unavailable()
 							: new SailConflictException("Write preflight was cancelled during admission");
 				}
-				registrations.clear();
-				registrations.putAll(candidates);
+				registrations = candidates;
 				for (Map.Entry<GroupKey, Registration> entry : previous.entrySet()) {
 					if (!candidates.containsKey(entry.getKey())) {
 						// A displaced owner can still protect an earlier prepared reservation.
@@ -205,11 +261,13 @@ public final class StreamingWritePreflight implements SailClosable {
 				}
 				committed = true;
 			}
-			List<SailClosable> superseded = new ArrayList<>(previous.size());
-			for (Registration old : previous.values()) {
-				superseded.add(old.scope);
+			if (!previous.isEmpty()) {
+				List<SailClosable> superseded = new ArrayList<>(previous.size());
+				for (Registration old : previous.values()) {
+					superseded.add(old.scope);
+				}
+				deferRetired(superseded);
 			}
-			deferRetired(superseded);
 			CURRENT.set(frame);
 			return frame;
 		} catch (RuntimeException | Error failure) {
@@ -270,13 +328,17 @@ public final class StreamingWritePreflight implements SailClosable {
 	}
 
 	private List<SailClosable> detachRegistrations() {
-		List<SailClosable> retired = new ArrayList<>();
+		if (registrations.isEmpty() && displacedOwners.isEmpty()) {
+			retirementRequested = false;
+			return List.of();
+		}
+		List<SailClosable> retired = new ArrayList<>(2 * registrations.size() + displacedOwners.size());
 		for (Registration registration : registrations.values()) {
 			retired.add(registration.scope);
 			retired.add(registration.owner);
 		}
 		retired.addAll(displacedOwners);
-		registrations.clear();
+		registrations = Map.of();
 		displacedOwners.clear();
 		retirementRequested = false;
 		return retired;
@@ -493,7 +555,7 @@ public final class StreamingWritePreflight implements SailClosable {
 		private final Set<SailSource> terminals = identitySet();
 		private Set<SailSource> statementContributors = identitySet();
 		private final List<StatementInput> inputs = new ArrayList<>();
-		private CombinedInput input;
+		private StatementInput input;
 
 		private Group(GroupKey key, SailSource source) {
 			this.key = key;
@@ -502,15 +564,15 @@ public final class StreamingWritePreflight implements SailClosable {
 	}
 
 	private static final class Graph implements SailClosable {
-		private final Set<SailSource> sources = identitySet();
+		private final Set<SailSource> sources = Collections.newSetFromMap(new IdentityHashMap<>(8));
 		private final Set<SailSource> frontiers = identitySet();
 		private final Set<FrozenFlush.Context> frozenContexts = identitySet();
-		private final Set<CoordinatedSailSourceBranch> collected = identitySet();
-		private final Map<Changeset, StatementInput> inputs = new IdentityHashMap<>();
-		private final Map<CoordinatedSailSourceBranch, Set<Changeset>> members = new IdentityHashMap<>();
-		private final Map<CoordinatedSailSourceBranch, Set<Changeset>> preparing = new IdentityHashMap<>();
+		private final Map<CoordinatedSailSourceBranch, Object> memberships = new IdentityHashMap<>(4);
+		private final Map<Changeset, StatementInput> inputs = new IdentityHashMap<>(4);
+		private final Map<CoordinatedSailSourceBranch, Set<Changeset>> members = new IdentityHashMap<>(4);
+		private final Map<CoordinatedSailSourceBranch, Set<Changeset>> preparing = new IdentityHashMap<>(4);
 		private final List<Route> routes = new ArrayList<>();
-		private final Map<GroupKey, Group> groups = new LinkedHashMap<>();
+		private final Map<GroupKey, Group> groups = new LinkedHashMap<>(2);
 		private final boolean nonblocking;
 		private final AtomicReference<Throwable> failure = new AtomicReference<>();
 
@@ -522,6 +584,44 @@ public final class StreamingWritePreflight implements SailClosable {
 				selected.add(preparing);
 				this.preparing.put((CoordinatedSailSourceBranch) root, selected);
 			}
+		}
+
+		private boolean deferredPreparation;
+
+		// A frozen connection already owns the models and the writer identity. Keep the lexical frame
+		// for nested validation carriers, but collect inputs and register demand only if staging follows.
+		private boolean deferFrozenPreparation(FrozenFlush.Context context) {
+			Object writer = null;
+			Object capacity = null;
+			for (SailSource source : frontiers) {
+				if (source instanceof CoordinatedSailSourceBranch branch) {
+					Object owner = branch.frozenPreflightOwner(context);
+					if (owner == null
+							|| writer != null && (owner != writer || branch.writePreflightGroup() != capacity)) {
+						return false;
+					}
+					writer = owner;
+					capacity = branch.writePreflightGroup();
+				} else if (!(source instanceof CoordinatedUnionSailSource || source instanceof DelegatingSailSource)) {
+					return false;
+				}
+			}
+			if (writer == null) {
+				return false;
+			}
+			sources.addAll(frontiers);
+			for (SailSource source : frontiers) {
+				if (source instanceof CoordinatedSailSourceBranch branch) {
+					Object membership = branch.frozenMembership(context);
+					if (membership == null) {
+						throw new SailConflictException("The frozen transaction changed during preparation");
+					}
+					memberships.put(branch, membership);
+					sources.add(branch.streamingBacking());
+				}
+			}
+			deferredPreparation = true;
+			return true;
 		}
 
 		private void captureFrozenContexts() {
@@ -553,7 +653,7 @@ public final class StreamingWritePreflight implements SailClosable {
 			sources.add(source);
 			switch (source) {
 			case CoordinatedSailSourceBranch branch -> {
-				boolean first = collected.add(branch);
+				boolean first = !memberships.containsKey(branch);
 				CoordinatedSailSourceBranch.StreamingSnapshot snapshot = branch.streamingSnapshot(nonblocking,
 						requestedOwner,
 						first, frontiers.contains(branch), frozenContexts, preparing.getOrDefault(branch, Set.of()),
@@ -563,6 +663,7 @@ public final class StreamingWritePreflight implements SailClosable {
 				}
 				List<StatementInput> routed = new ArrayList<>();
 				if (first) {
+					memberships.put(branch, snapshot.frozenMembership());
 					Set<Changeset> own = identitySet();
 					members.put(branch, own);
 					for (CoordinatedSailSourceBranch.StreamingChange entry : snapshot.changes()) {
@@ -590,17 +691,26 @@ public final class StreamingWritePreflight implements SailClosable {
 		}
 
 		private void finishGroups() {
-			Map<Object, Set<Object>> knownOwners = new IdentityHashMap<>();
+			// Only ambiguous routes need a capacity-to-owner index. A frozen transaction normally
+			// routes both planes to the same known writer.
+			Map<Object, Set<Object>> knownOwners = null;
 			for (Route route : routes) {
-				if (route.owner != null) {
-					knownOwners.computeIfAbsent(route.source.writePreflightGroup(), ignored -> identitySet())
-							.add(route.owner);
+				if (route.owner == null && routes.size() > 1) {
+					knownOwners = new IdentityHashMap<>(4);
+					for (Route candidate : routes) {
+						if (candidate.owner != null) {
+							knownOwners
+									.computeIfAbsent(candidate.source.writePreflightGroup(), ignored -> identitySet())
+									.add(candidate.owner);
+						}
+					}
+					break;
 				}
 			}
 			for (Route route : routes) {
 				Object capacity = route.source.writePreflightGroup();
 				Object owner = route.owner;
-				Set<Object> known = knownOwners.get(capacity);
+				Set<Object> known = knownOwners == null ? null : knownOwners.get(capacity);
 				if (owner == null && known != null && known.size() == 1) {
 					owner = known.iterator().next();
 				}
@@ -616,11 +726,8 @@ public final class StreamingWritePreflight implements SailClosable {
 				}
 			}
 			for (Group group : groups.values()) {
-				// Copy into another identity set: semantic equals must not collapse distinct terminal capabilities.
-				Set<SailSource> contributors = identitySet();
-				contributors.addAll(group.statementContributors);
-				group.statementContributors = Collections.unmodifiableSet(contributors);
-				group.input = new CombinedInput(group.inputs);
+				group.statementContributors = Collections.unmodifiableSet(group.statementContributors);
+				group.input = group.inputs.size() == 1 ? group.inputs.getFirst() : new CombinedInput(group.inputs);
 			}
 		}
 
@@ -638,7 +745,10 @@ public final class StreamingWritePreflight implements SailClosable {
 		public void close() {
 			Throwable failure = null;
 			for (Group group : groups.values()) {
-				failure = closeResource(failure, group.input);
+				// Singleton inputs are already owned by the snapshot below.
+				if (group.input instanceof CombinedInput combined) {
+					failure = closeResource(failure, combined);
+				}
 				if (failure != null) {
 					recordFailure(failure);
 				}
@@ -658,10 +768,10 @@ public final class StreamingWritePreflight implements SailClosable {
 		private final StreamingWritePreflight owner;
 		private final Graph graph;
 		private final Frame previous;
-		private final Map<SailSource, Object> owners = new IdentityHashMap<>();
-		private final Map<Changeset, List<StatementInput.Generation>> expected = new IdentityHashMap<>();
-		private final Map<CoordinatedSailSourceBranch, Set<Changeset>> members = new IdentityHashMap<>();
-		private final Map<CoordinatedSailSourceBranch, Set<Changeset>> preparing = new IdentityHashMap<>();
+		private final Map<SailSource, Object> owners = new IdentityHashMap<>(4);
+		private final Map<Changeset, List<StatementInput.Generation>> expected = new IdentityHashMap<>(4);
+		private final Map<CoordinatedSailSourceBranch, Set<Changeset>> members;
+		private final Map<CoordinatedSailSourceBranch, Set<Changeset>> preparing;
 		private final Set<Changeset> retired = identitySet();
 		private List<Registration> admissions = List.of();
 		private Mutation permit;
@@ -673,16 +783,9 @@ public final class StreamingWritePreflight implements SailClosable {
 			this.graph = graph;
 			this.previous = previous;
 			graph.inputs.forEach((change, input) -> expected.put(change, input.generations()));
-			graph.members.forEach((source, changes) -> {
-				Set<Changeset> own = identitySet();
-				own.addAll(changes);
-				members.put(source, own);
-			});
-			graph.preparing.forEach((source, changes) -> {
-				Set<Changeset> selected = identitySet();
-				selected.addAll(changes);
-				preparing.put(source, selected);
-			});
+			// This frame exclusively owns the captured graph after collection.
+			members = graph.members;
+			preparing = graph.preparing;
 		}
 
 		private SailClosable nonblockingScope(boolean nonblocking) {
@@ -738,22 +841,19 @@ public final class StreamingWritePreflight implements SailClosable {
 			if (retired.contains(change)) {
 				return;
 			}
-			List<StatementInput.Generation> actual = List.of(change.statementGeneration());
 			List<StatementInput.Generation> generation = expected.get(change);
 			if (generation != null) {
-				if (!actual.equals(generation)) {
-					throw new InputGenerationConflictException(
-							"Uncovered logical changes arrived during write publication");
+				if (generation.size() == 1 && generation.getFirst().equals(change.statementGeneration())) {
+					return;
 				}
 			} else {
-				try (StatementInput input = change.statementInput()) {
-					if (input != null && input.hasChanges()) {
-						throw new InputGenerationConflictException(
-								"Uncovered logical changes arrived during write publication");
-					}
+				StatementInput.Generation empty = change.emptyWriteGeneration();
+				if (empty != null) {
+					expected.put(change, List.of(empty));
+					return;
 				}
-				expected.put(change, actual);
 			}
+			throw new InputGenerationConflictException("Uncovered logical changes arrived during write publication");
 		}
 
 		private void validateSource(SailSource source) {
@@ -772,20 +872,36 @@ public final class StreamingWritePreflight implements SailClosable {
 					// A route with no selected input owns neither membership nor a publication frontier.
 					return;
 				}
+				if (!failed && branch.retainsFrozenMembership(graph.memberships.get(branch))) {
+					return;
+				}
+				if (graph.deferredPreparation && graph.frontiers.contains(branch)) {
+					throw new SailConflictException("The frozen transaction changed during preparation");
+				}
 				branch.validateStreamingChanges(graph.nonblocking || nonblockingEntries > 0,
 						graph.frontiers.contains(branch),
 						preparing.getOrDefault(branch, Set.of()), current -> {
-							Set<Changeset> seen = identitySet();
+							if (!graph.frontiers.contains(branch)) {
+								// Private validation carriers have no published membership to reconcile.
+								for (Changeset change : current) {
+									checkGeneration(change);
+								}
+								return;
+							}
+							// Most branches carry a single change. A one-element membership check needs only ==.
+							Set<Changeset> seen = current.size() > 1 ? identitySet() : null;
 							for (Changeset change : current) {
 								// Let validate() classify nonblocking generation conflicts before recording frame
 								// failure.
 								checkGeneration(change);
-								seen.add(change);
+								if (seen != null) {
+									seen.add(change);
+								}
 							}
-							for (Changeset change : graph.frontiers.contains(branch)
-									? members.getOrDefault(branch, Set.of())
-									: Set.<Changeset>of()) {
-								if (!seen.contains(change) && !retired.contains(change)) {
+							for (Changeset change : members.getOrDefault(branch, Set.of())) {
+								boolean present = seen == null ? !current.isEmpty() && current.getFirst() == change
+										: seen.contains(change);
+								if (!present && !retired.contains(change)) {
 									throw new SailConflictException(
 											"Captured logical work disappeared during write publication");
 								}
@@ -815,15 +931,22 @@ public final class StreamingWritePreflight implements SailClosable {
 		}
 	}
 
-	private static final class CombinedInput implements StatementInput {
+	static final class CombinedInput implements StatementInput {
 		private final List<StatementInput> inputs;
 		private final List<Generation> generations;
 		private final SailSource.WritePreflight metadata;
 		private final boolean statements;
 		private final AtomicBoolean closed = new AtomicBoolean();
 
-		private CombinedInput(List<StatementInput> inputs) {
+		CombinedInput(List<StatementInput> inputs) {
 			this.inputs = List.copyOf(inputs);
+			if (inputs.size() == 1) {
+				StatementInput input = inputs.getFirst();
+				this.generations = List.copyOf(input.generations());
+				this.metadata = input.metadata();
+				this.statements = input.hasStatements();
+				return;
+			}
 			List<Generation> generations = new ArrayList<>();
 			List<SailSource.NamespaceUpdate> namespaces = new ArrayList<>();
 			Set<String> removed = new HashSet<>();
@@ -937,6 +1060,26 @@ public final class StreamingWritePreflight implements SailClosable {
 		}
 
 		@Override
+		public int frozenAdditionCount() {
+			// Never sample across unrelated generations or branches.
+			return inputs.size() == 1 ? inputs.getFirst().frozenAdditionCount() : -1;
+		}
+
+		@Override
+		public Additions knownAdditions() {
+			Additions total = Additions.UNKNOWN;
+			for (StatementInput input : inputs) {
+				Additions next = input.knownAdditions();
+				if (next.rows() > 0L) {
+					total = total.rows() == 0L ? next
+							: new Additions(total.rows() + Math.min(Long.MAX_VALUE - total.rows(), next.rows()),
+									total.namedContexts() || next.namedContexts());
+				}
+			}
+			return total;
+		}
+
+		@Override
 		public boolean isCurrent() {
 			for (StatementInput input : inputs) {
 				if (!input.isCurrent()) {
@@ -953,7 +1096,7 @@ public final class StreamingWritePreflight implements SailClosable {
 	}
 
 	private static <T> Set<T> identitySet() {
-		return Collections.newSetFromMap(new IdentityHashMap<>());
+		return Collections.newSetFromMap(new IdentityHashMap<>(4));
 	}
 
 	private static Throwable closeResource(Throwable primary, SailClosable resource) {

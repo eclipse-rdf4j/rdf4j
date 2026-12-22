@@ -367,11 +367,22 @@ class StatementRangesTest {
 		}).when(store).appendContexts(any(), anyInt(), anyLong());
 
 		Path scratch = Files.createDirectory(directory.resolve("scratch"));
-		try (var scheduler = new BulkTaskScheduler(4, 4L << 20, 3)) {
+		List<ProgressSnapshot> snapshots = new ArrayList<>();
+		try (var scheduler = new BulkTaskScheduler(4, 4L << 20, 3);
+				var progress = new BulkLoadProgress(directory, snapshots::add, 4, 3, true)) {
+			progress.startPhase(BulkLoadPhase.WRITE_GENERATION);
 			var restored = StatementRanges.restore(checkpoint, size, state);
-			assertThat(
-					restored.append(store, scratch, 4L << 20, compression, () -> false, scheduler, 13, 4096, null, 2))
-							.isEqualTo(spoc.size());
+			assertThat(restored.append(store, scratch, 4L << 20, compression, () -> false, scheduler, 13, 4096,
+					progress, 2)).isEqualTo(spoc.size());
+			assertThat(snapshots).allMatch(ProgressSnapshot::resumed);
+			assertThat(snapshots).anySatisfy(snapshot -> assertThat(snapshot.activeIndexes()).containsExactly(
+					new ProgressSnapshot.IndexProgress(ProgressSnapshot.IndexFamily.STATEMENT, "SPOC", 1, 2,
+							ProgressSnapshot.IndexStage.SCAN, false),
+					new ProgressSnapshot.IndexProgress(ProgressSnapshot.IndexFamily.STATEMENT, "POSC", 2, 2,
+							ProgressSnapshot.IndexStage.APPEND, false)));
+			assertThat(snapshots.getLast().activeIndexes()).isEmpty();
+			assertThat(snapshots.getLast().indexEvent()).isEqualTo(new ProgressSnapshot.IndexProgress(
+					ProgressSnapshot.IndexFamily.STATEMENT, "SPOC", 1, 2, ProgressSnapshot.IndexStage.APPEND, true));
 			assertThat(appended).containsExactlyInAnyOrder("posc", "spoc", "graphs");
 			assertThat(scheduler.reservedMemoryBytes()).isZero();
 			assertThat(scheduler.peakOpenFileHandles()).isLessThanOrEqualTo(3);

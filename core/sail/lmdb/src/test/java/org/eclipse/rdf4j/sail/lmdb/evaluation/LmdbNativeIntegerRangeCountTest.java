@@ -464,8 +464,12 @@ class LmdbNativeIntegerRangeCountTest {
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 			check(con, above, 0, true);
 			AdjacencyEngagementTestAccess.foldHead(store);
+			assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isZero();
+			// Both pushed and residual filters have exact ranks on this branch, including after a fold.
 			check(con, query, 3073, true);
 			check(con, distinct, 2048, true);
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			check(con, query, 3073, true);
 		} finally {
 			repo.shutDown();
 		}

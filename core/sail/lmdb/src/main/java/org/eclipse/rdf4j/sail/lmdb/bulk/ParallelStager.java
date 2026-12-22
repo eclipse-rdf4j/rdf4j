@@ -105,13 +105,19 @@ final class ParallelStager {
 		return CanonicalStatementStager.cacheCapacity(Math.max(1L, loader.memoryBudgetBytes() / loader.workers()));
 	}
 
+	// The task lease covers growth while parsing a block. Charge buffers kept between tasks to the
+	// committer instead, sharing a quarter of the load budget across all worker shards.
+	private static long retainedBufferBytesPerWorker(LmdbBulkLoader loader) {
+		return loader.memoryBudgetBytes() / 4 / loader.workers();
+	}
+
 	private static long commitMemoryBytes(LmdbBulkLoader loader, int blockBytes) {
 		long frontCacheBytes = Math.multiplyExact((long) frontCacheCapacity(loader), FRONT_CACHE_ENTRY_BYTES);
 		long heldBlocks = BulkTaskScheduler.maximumOutstandingTaskCount(loader.workers()) + 1L;
 		return Math.addExact(
 				Math.addExact(Math.multiplyExact(2L * loader.partitionCount(), outputBufferBytes(loader)),
 						Math.multiplyExact(heldBlocks, blockBytes)),
-				Math.multiplyExact((long) loader.workers(), frontCacheBytes));
+				Math.multiplyExact((long) loader.workers(), frontCacheBytes + retainedBufferBytesPerWorker(loader)));
 	}
 
 	static CanonicalStagedInput stage(LmdbBulkLoader loader, BulkLoadWorkspace workspace,
@@ -359,10 +365,6 @@ final class ParallelStager {
 		private BlockResult stage(Block block, BulkCodec componentCodec, BulkCodec valueCodec) throws IOException {
 			Arrays.fill(componentRecords, 0L);
 			Arrays.fill(lastKeyLengths, -1);
-			for (int partition = 0; partition < partitionCount; partition++) {
-				components[partition].reset();
-				values[partition].reset();
-			}
 			FastNTriplesParser parser = parsers.computeIfAbsent(block.input().format(), loader::fastParser);
 			parser.blankNodeScope(block.input().blankNodeScope());
 			long ordinalBase = block.sequence() << 32;
@@ -372,16 +374,19 @@ final class ParallelStager {
 							predicate, object, context));
 			byte[][] componentFrames = new byte[partitionCount][];
 			byte[][] valueFrames = new byte[partitionCount][];
+			long remaining = retainedBufferBytesPerWorker(loader);
 			for (int partition = 0; partition < partitionCount; partition++) {
 				RecordBuffer componentBuffer = components[partition];
 				if (componentBuffer.length > 0) {
 					componentFrames[partition] = BulkLz4.frame(componentBuffer.bytes, componentBuffer.length,
 							componentCodec);
 				}
+				remaining -= componentBuffer.reset(remaining);
 				RecordBuffer valueBuffer = values[partition];
 				if (valueBuffer.length > 0) {
 					valueFrames[partition] = BulkLz4.frame(valueBuffer.bytes, valueBuffer.length, valueCodec);
 				}
+				remaining -= valueBuffer.reset(remaining);
 			}
 			return new BlockResult(block.sequence(), statements, block.length(), componentFrames,
 					componentRecords.clone(), valueFrames);
@@ -437,17 +442,23 @@ final class ParallelStager {
 
 	/** Growable big-endian record buffer, reused across blocks. */
 	private static final class RecordBuffer {
-		private byte[] bytes = new byte[256];
+		private static final byte[] EMPTY = new byte[0];
+		private byte[] bytes = EMPTY;
 		private int length;
 
-		private void reset() {
+		// Frames own their bytes. Drop excess capacity before the task returns its memory lease.
+		private int reset(long remaining) {
 			length = 0;
+			if (bytes.length > remaining) {
+				bytes = EMPTY;
+			}
+			return bytes.length;
 		}
 
 		private void ensure(int additional) {
 			int required = Math.addExact(length, additional);
 			if (required > bytes.length) {
-				bytes = Arrays.copyOf(bytes, Math.max(required, bytes.length * 2));
+				bytes = Arrays.copyOf(bytes, Math.max(required, Math.max(256, bytes.length * 2)));
 			}
 		}
 
