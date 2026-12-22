@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.function.ObjLongConsumer;
+import java.util.function.ToIntFunction;
 import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
@@ -309,6 +310,23 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	public long[] lexicalCandidates(String needle, boolean lower) {
 		var summary = characters();
 		return summary == null ? null : summary.candidates(needle, lower);
+	}
+
+	@Override
+	public ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
+		var summary = characters();
+		return summary == null ? correctedBatches(null, needle, lower, checkpoint)
+				: summary.candidateBatches(needle, lower, checkpoint);
+	}
+
+	final ToIntFunction<long[]> correctedBatches(LmdbAdjacencyOverlaySet overlays, String needle, boolean lower,
+			Runnable checkpoint) {
+		if (plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || basePages() < 0) {
+			return null;
+		}
+		var domain = base.eager(summaryOrdinal(), plane);
+		return domain == null ? null
+				: LmdbLexicalChanges.batches(domain, overlays, summaryPredicate(), needle, lower, checkpoint);
 	}
 
 	@Override

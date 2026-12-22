@@ -22,6 +22,7 @@ import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -117,6 +118,39 @@ class LmdbAdjacencyPredicateFastPathTest {
 			assertThat(adjacency).isInstanceOf(LmdbDecodedNativeAdjacency.class);
 			assertCleanPartition(adjacency);
 		}
+	}
+
+	@Test
+	void decodedPartitionKeepsStreamingSearchAfterPromotion() {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (Fixture fixture = new Fixture();
+				var summary = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
+				var historical = fixture.view(2L, fixture.tombstone(1L, Q, incoming),
+						fixture.tombstone(3L, P, incoming));
+				var view = fixture.store.adjacency(historical, P, false, true)) {
+			assertThat(view).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+			summary.enableTrigrams(account);
+			char[] text = "Helmet".toCharArray();
+			for (int i = 0; i < 4097; i++) {
+				summary.add(ValueIds.createId(ValueIds.T_LITERAL, i + 1), text, text.length, text.length, 1);
+			}
+			when(fixture.base.characters(0, incoming)).thenReturn(summary);
+			assertThat(view.lexicalCandidates("helmet", true)).isNull();
+			var stream = view.lexicalCandidateBatches("helmet", true, () -> {
+			});
+			assertThat(stream).isNotNull();
+			long[] ids = new long[4096];
+			var found = new HashSet<Long>();
+			int count;
+			while ((count = stream.applyAsInt(ids)) > 0) {
+				for (int i = 0; i < count; i++) {
+					assertThat(found.add(ids[i])).isTrue();
+				}
+			}
+			assertThat(found).hasSize(4097);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test
