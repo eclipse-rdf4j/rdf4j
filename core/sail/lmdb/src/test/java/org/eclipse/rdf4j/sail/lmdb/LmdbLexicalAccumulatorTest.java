@@ -550,6 +550,105 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void largeSealedPostingsShareNativeSlabsAcrossReaderGenerations() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		int size = 450_000;
+		try (var reader = new LmdbLexicalAnchors(account)) {
+			try (var worker = new LmdbLexicalAnchors(account);
+					var published = new LmdbLexicalAnchors(account)) {
+				char[] word = "abcde".toCharArray();
+				for (int i = 0; i < size; i++) {
+					worker.add(((long) i << 8) + 9, word, word.length);
+				}
+				worker.sealWorker();
+				published.absorbWorker(worker);
+				assertEquals(published.bytes(), account.totalChargedBytes());
+				var layout = new LmdbLexicalAnchors.Layout();
+				published.recordLayout(layout);
+				assertTrue(layout.nativeBytes > 0);
+				assertEquals((1L << 20) + 512, layout.nativeReserved);
+				assertTrue(layout.nativeBytes < layout.nativeReserved);
+				long payload = layout.arrayBytes + layout.packedBytes;
+				// A large worker must reserve the entire final slab, including its unused tail.
+				assertTrue(published.bytes() > payload + (1L << 20) + (256L << 10), "missing slab reservation");
+				long before = account.totalChargedBytes();
+				reader.merge(published);
+				assertTrue(account.totalChargedBytes() - before < (2L << 20));
+			}
+			assertEquals(reader.bytes(), account.totalChargedBytes());
+			var matches = reader.candidates("abcde", null);
+			assertNotNull(matches);
+			long[] batch = new long[4096];
+			int seen = 0;
+			for (int n; (n = matches.applyAsInt(batch)) > 0;) {
+				for (int i = 0; i < n; i++) {
+					assertEquals(((long) seen++ << 8) + 9, batch[i]);
+				}
+			}
+			assertEquals(size, seen);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void slabRefusalFallsBackToHeapWithoutLosingCoverage() {
+		var account = new LmdbAdjacencyMemoryAccount(2_900_000);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			char[] word = "abcde".toCharArray();
+			for (int i = 0; i < 450_000; i++) {
+				worker.add(((long) i << 8) + 9, word, word.length);
+			}
+			worker.sealWorker();
+			var layout = new LmdbLexicalAnchors.Layout();
+			worker.recordLayout(layout);
+			assertEquals(0, layout.nativeReserved);
+			assertEquals(1, account.searchBudgetRefusals());
+			assertEquals(0, worker.incompleteBuckets());
+			assertEquals(worker.bytes(), account.totalChargedBytes());
+			var matches = worker.candidates("abcde", null);
+			assertNotNull(matches);
+			long[] batch = new long[4096];
+			int seen = 0;
+			for (int n; (n = matches.applyAsInt(batch)) > 0;) {
+				seen += n;
+			}
+			assertEquals(450_000, seen);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void nativePostingScanSurvivesLastReaderCloseAndRefundsEverySlab() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		var worker = new LmdbLexicalAnchors(account);
+		for (String token : List.of("abcde", "quiet", "snowy", "storm")) {
+			char[] word = token.toCharArray();
+			for (int i = 0; i < 250_000; i++) {
+				worker.add(((long) i << 8) + 9, word, word.length);
+			}
+		}
+		worker.sealWorker();
+		var layout = new LmdbLexicalAnchors.Layout();
+		worker.recordLayout(layout);
+		assertTrue(layout.nativeBytes > 1L << 20);
+		assertEquals(worker.bytes(), account.totalChargedBytes());
+		var closed = new AtomicBoolean();
+		var matches = worker.candidates("storm", () -> {
+			if (closed.compareAndSet(false, true)) {
+				worker.close();
+			}
+			assertTrue(account.totalChargedBytes() >= layout.nativeReserved);
+		});
+		long[] ids = new long[4096];
+		assertEquals(ids.length, matches.applyAsInt(ids));
+		assertEquals(0, account.totalChargedBytes());
+		assertThrows(IllegalStateException.class, () -> matches.applyAsInt(ids));
+	}
+
+	@Test
 	void sharedLongAnchorPayloadsRemainChargedAfterWorkerClose() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var merged = new LmdbLexicalAnchors(account)) {

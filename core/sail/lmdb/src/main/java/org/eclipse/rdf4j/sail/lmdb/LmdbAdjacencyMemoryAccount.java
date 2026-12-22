@@ -298,9 +298,17 @@ final class LmdbAdjacencyMemoryAccount {
 
 	// Search must leave room for compact copies of the raw summaries until publication.
 	// Track skipped speculative charges separately from hard account failures.
-	synchronized Charge tryChargeSearch(long bytes) {
+	Charge tryChargeSearch(long bytes) {
+		return tryChargeSearch(bytes, 0);
+	}
+
+	synchronized Charge tryChargeSearch(long heapBytes, long nativeBytes) {
+		if (heapBytes < 0 || nativeBytes < 0) {
+			throw new IllegalArgumentException("Negative lexical allocation");
+		}
+		long bytes = Math.addExact(heapBytes, nativeBytes);
 		long publication = chargedBytes(MemoryKind.BUILD_COUNTERS);
-		if (!fitsHeap(publication + bytes)) {
+		if (!fitsHeap(publication + heapBytes)) {
 			searchHeapRefusals++;
 			return null;
 		}

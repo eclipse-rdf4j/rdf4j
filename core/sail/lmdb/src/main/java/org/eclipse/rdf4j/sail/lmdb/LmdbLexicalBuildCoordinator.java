@@ -1186,7 +1186,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				+ "scanPages={} scanBytes={} anchorCoverage={}/{} trigramIndexes={} missingBlocks={} anchorBytes={} "
 				+ "incompleteBuckets={} searchHeapRefusals={} searchBudgetRefusals={} "
 				+ "anchorGroups={} anchorEvents={} anchorPackedSegments={} anchorPackedBytes={} anchorArrayBytes={} "
-				+ "anchorSlackBytes={} literalRows={}",
+				+ "anchorSlackBytes={} anchorNativeBytes={} anchorNativeReserved={} literalRows={}",
 				launched, pages, processed, eligible, installed, domains, keys, dictionary, inline, repeated, seeks,
 				advances, firstWork == 0 ? 0 : millis(firstWork - start), lastWork == 0 ? 0 : millis(lastWork - start),
 				millis(workerNanos), millis(workerCpu), scratch, table == null ? 0 : table.bytes, refusals,
@@ -1196,7 +1196,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				account.searchHeapRefusals() - initialSearchHeapRefusals,
 				account.searchBudgetRefusals() - initialSearchBudgetRefusals,
 				layout.groups, layout.events, layout.packedSegments, layout.packedBytes, layout.arrayBytes,
-				layout.slackBytes, literalRows);
+				layout.slackBytes, layout.nativeBytes, layout.nativeReserved, literalRows);
 	}
 
 	private static long millis(long nanos) {
