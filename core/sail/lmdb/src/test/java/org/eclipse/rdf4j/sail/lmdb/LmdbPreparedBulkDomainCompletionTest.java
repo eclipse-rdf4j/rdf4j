@@ -350,12 +350,16 @@ class LmdbPreparedBulkDomainCompletionTest {
 			} else {
 				assertEquals(List.of(), operations,
 						"complete bulk preparation must leave no startup scans or recovery");
-				assertEquals(before.triples().transactionId(), store.getBackingStore()
-						.getTripleStore()
-						.trustedTransactionId(), "no-work startup must retain the exact closed triple generation");
 				ValueStore values = (ValueStore) store.getBackingStore().getValueFactory();
-				assertEquals(values.lastTransactionId(), values.trustedClosedTransactionId(),
-						"the active dictionary must retain exact ownership after its legitimate bootstrap commit");
+				// A start-up worker makes the bootstrap commit and records its ownership after it.
+				LmdbTestUtil.observeAtRest(store, () -> {
+					assertEquals(before.triples().transactionId(), store.getBackingStore()
+							.getTripleStore()
+							.trustedTransactionId(), "no-work startup must retain the exact closed triple generation");
+					assertEquals(values.lastTransactionId(), values.trustedClosedTransactionId(),
+							"the active dictionary must retain exact ownership after its legitimate bootstrap commit");
+					return null;
+				});
 				assertEquals(0L, store.getMapGrowthCount());
 			}
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);

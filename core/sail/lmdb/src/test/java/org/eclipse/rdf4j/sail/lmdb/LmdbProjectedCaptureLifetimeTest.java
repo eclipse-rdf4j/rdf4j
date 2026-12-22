@@ -20,6 +20,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -30,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -57,7 +59,7 @@ class LmdbProjectedCaptureLifetimeTest {
 	@ParameterizedTest
 	@ValueSource(ints = { 0, 1024 })
 	void compactOutputReusesCommittedBytesWithinTheValueCacheEpoch(int cacheSize, @TempDir Path directory)
-			throws IOException {
+			throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setValueCacheSize(cacheSize);
@@ -70,6 +72,9 @@ class LmdbProjectedCaptureLifetimeTest {
 		try (var connection = repository.getConnection()) {
 			connection.add(subject, predicate, object);
 			var query = connection.prepareTupleQuery("SELECT ?o WHERE { ?s <urn:capture:property> ?o }");
+			// Both evaluations run in the same state of the store: no start-up maintenance is left.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 20, TimeUnit.SECONDS);
+			store.values.recordReader = Thread.currentThread();
 			store.values.watchedId = store.values.getId(object);
 			for (int attempt = 0; attempt < 2; attempt++) {
 				try (var rows = query.evaluate()) {
@@ -77,7 +82,8 @@ class LmdbProjectedCaptureLifetimeTest {
 					var row = assertInstanceOf(Utf8BindingSet.class, rows.next());
 					assertEquals(object, row.getValue("o"));
 					assertFalse(rows.hasNext());
-					assertEquals(attempt == 0 || cacheSize == 0 ? attempt + 1 : 1, store.values.recordReads);
+					assertEquals(attempt == 0 || cacheSize == 0 ? attempt + 1 : 1, store.values.recordReads.size(),
+							store.values::describeRecordReads);
 				}
 			}
 			connection.clear();
@@ -309,14 +315,29 @@ class LmdbProjectedCaptureLifetimeTest {
 		private volatile boolean pauseFirstCapture;
 		private boolean batchCapture = true;
 		private long watchedId;
-		private int recordReads;
+		private Thread recordReader;
+		/** The stack of each counted read, in order: a count alone does not tell which code read the record. */
+		private final List<StackTraceElement[]> recordReads = new ArrayList<>();
 
 		@Override
 		protected ByteBuffer id2data(ByteBuffer buffer, long id) {
-			if (watchedId != 0 && watchedId == id) {
-				recordReads++;
+			// Background maintenance may read the same record; only the evaluating thread's reads are the contract.
+			if (watchedId != 0 && watchedId == id && Thread.currentThread() == recordReader) {
+				recordReads.add(recordReader.getStackTrace());
 			}
 			return super.id2data(buffer, id);
+		}
+
+		private String describeRecordReads() {
+			var description = new StringBuilder("Reads of the projected record by the evaluating thread:");
+			for (int read = 0; read < recordReads.size(); read++) {
+				description.append("\nread ")
+						.append(read + 1)
+						.append(Arrays.stream(recordReads.get(read))
+								.map(frame -> "\n\tat " + frame)
+								.collect(Collectors.joining()));
+			}
+			return description.toString();
 		}
 
 		private CapturingValueStore(File directory, StoreProperties properties, LmdbStoreConfig config)

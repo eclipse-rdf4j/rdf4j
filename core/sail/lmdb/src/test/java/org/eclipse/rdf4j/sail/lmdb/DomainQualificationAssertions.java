@@ -91,11 +91,14 @@ public final class DomainQualificationAssertions {
 				System.out.println("QUALIFY_OPEN_READY=reopen=" + reopen + ", operations=" + operations);
 				if (canonicalComplete) {
 					assertEquals(List.of(), operations, "complete canonical output must need no startup scans");
-					assertEquals(prepared.triples().transactionId(),
-							store.getBackingStore().getTripleStore().trustedTransactionId(),
-							"prepared startup retains the exact owned closed triple transaction");
 					ValueStore values = (ValueStore) store.getBackingStore().getValueFactory();
-					assertEquals(values.lastTransactionId(), values.trustedClosedTransactionId());
+					LmdbTestUtil.observeAtRest(store, () -> {
+						assertEquals(prepared.triples().transactionId(),
+								store.getBackingStore().getTripleStore().trustedTransactionId(),
+								"prepared startup retains the exact owned closed triple transaction");
+						assertEquals(values.lastTransactionId(), values.trustedClosedTransactionId());
+						return null;
+					});
 					assertEquals(0L, store.getMapGrowthCount(), "no-work startup must preserve capacity");
 				}
 				assertPublicBags(store, repository, expected, predicates, "INITIAL_OR_COLD");

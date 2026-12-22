@@ -108,15 +108,20 @@ class LmdbRetirementSingleCallDrainTest {
 			}
 			List<Value> extraOrphans = new ArrayList<>();
 			List<Long> extraIds = new ArrayList<>();
-			values.startTransaction(true);
-			for (int i = 0; i < 6; i++) {
-				Value value = vf.createIRI("urn:single-call:additional-orphan-" + i);
-				extraOrphans.add(value);
-				extraIds.add(values.storeValue(value));
-			}
-			values.recordRetiredIds(extraIds, 0L);
-			values.commit();
-			assertNotNull(values.pollRetiredIds(Long.MAX_VALUE, 2));
+			// Closing the last pinned admission wakes the store's own drain worker, which writes to the value store
+			// under a publication. A transaction that is opened here directly has to hold that publication too.
+			LmdbTestUtil.observeAtRest(store, () -> {
+				values.startTransaction(true);
+				for (int i = 0; i < 6; i++) {
+					Value value = vf.createIRI("urn:single-call:additional-orphan-" + i);
+					extraOrphans.add(value);
+					extraIds.add(values.storeValue(value));
+				}
+				values.recordRetiredIds(extraIds, 0L);
+				values.commit();
+				assertNotNull(values.pollRetiredIds(Long.MAX_VALUE, 2));
+				return null;
+			});
 			backing.recoverRetiredValueIds();
 			assertFalse(backing.hasRetiredValueIds(), "one explicit call must drain all eligible rounds");
 			for (Value value : nestedOrphans) {

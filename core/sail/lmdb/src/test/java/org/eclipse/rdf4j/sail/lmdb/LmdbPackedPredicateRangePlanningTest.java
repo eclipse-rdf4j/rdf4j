@@ -183,11 +183,11 @@ class LmdbPackedPredicateRangePlanningTest {
 			assertTrue(backing.getCachedRdfTermDomain(IRI_PREDICATE).isPresent(), "committed heap guarantee");
 			assertTrue(triples.currentOwnedDomainTransaction() >= 0L, "owned triple transaction after commit");
 			assertTrue(values.currentOwnedDomainTransaction() >= 0L, "owned dictionary transaction after commit");
-			assertTrue(domains.getKnownRdfTermDomain(IRI_PREDICATE).isPresent(),
+			assertTrue(LmdbTestUtil.knownRdfTermDomain(store, IRI_PREDICATE).isPresent(),
 					() -> "qualified paired reader before rebuild: "
 							+ backing.getTripleStore().effectiveRdfTermDomainsVersion());
 			makeLmdbOptimizerReady(repository);
-			assertTrue(domains.getKnownRdfTermDomain(IRI_PREDICATE).isPresent(),
+			assertTrue(LmdbTestUtil.knownRdfTermDomain(store, IRI_PREDICATE).isPresent(),
 					() -> "qualified paired reader after rebuild: "
 							+ backing.getTripleStore().effectiveRdfTermDomainsVersion());
 		} finally {

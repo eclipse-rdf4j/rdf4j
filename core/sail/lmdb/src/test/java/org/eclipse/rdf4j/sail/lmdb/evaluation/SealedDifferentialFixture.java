@@ -205,8 +205,9 @@ final class SealedDifferentialFixture implements AutoCloseable {
 			addData.accept(c);
 			c.commit();
 		}
-		// The planner's choices depend on statistics that are published in the background; wait for them so that a
-		// shape takes the same route in every run.
+		// Waits for the index, value and adjacency workers. It does not wait for the Frontier statistics: their first
+		// build starts at least a second after the last commit and StartupStatus does not report it, so a query
+		// explained early is planned without them and a later one with them.
 		try {
 			LmdbTestUtil.awaitBackgroundMaintenance(store, 120, TimeUnit.SECONDS);
 		} catch (IOException failure) {
@@ -214,6 +215,18 @@ final class SealedDifferentialFixture implements AutoCloseable {
 		} catch (InterruptedException interrupted) {
 			Thread.currentThread().interrupt();
 			throw new IllegalStateException(interrupted);
+		}
+	}
+
+	/** The local store, for the failure messages of tests that pin a route. */
+	LmdbStore store() {
+		return store;
+	}
+
+	/** The number of explicit statements in the local store. */
+	long statementCount() {
+		try (SailRepositoryConnection c = repository.getConnection()) {
+			return c.size();
 		}
 	}
 

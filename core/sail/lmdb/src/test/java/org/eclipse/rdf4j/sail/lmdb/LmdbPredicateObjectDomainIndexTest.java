@@ -858,10 +858,7 @@ class LmdbPredicateObjectDomainIndexTest {
 	}
 
 	private static Optional<RdfTermDomain> knownGuarantee(SailRepository repository, IRI predicate) {
-		LmdbStore sail = (LmdbStore) repository.getSail();
-		LmdbPredicateObjectDomainSource source = (LmdbPredicateObjectDomainSource) sail.getBackingStore()
-				.getEvaluationStatistics();
-		return source.getKnownRdfTermDomain(predicate);
+		return LmdbTestUtil.knownRdfTermDomain((LmdbStore) repository.getSail(), predicate);
 	}
 
 	private static Optional<RdfTermDomain> cachedGuarantee(SailRepository repository, IRI predicate) throws Exception {

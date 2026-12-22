@@ -13,16 +13,21 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Optional;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -30,9 +35,13 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 
 public final class LmdbTestUtil {
 	private static final int DELETE_RETRY_ATTEMPTS = 5;
+	/** What the stores answer while their native identity cannot be read, see {@link #ownedIdentity}. */
+	private static final long UNREADABLE_NOW = -1L;
+	private static final long REFUSED = -2L;
 
 	private LmdbTestUtil() {
 	}
@@ -218,6 +227,79 @@ public final class LmdbTestUtil {
 			}
 			Thread.yield();
 		}
+	}
+
+	/**
+	 * Observes native transaction ids, revisions or dictionary entries while nothing can commit. After {@code init()}
+	 * the post-ready worker and the index workers commit on their own threads, and the value cleanup worker may commit
+	 * at any later time, so two reads of such a counter are only comparable when the start-up work has completed and
+	 * the publication that every later maintenance commit needs is held by the observer.
+	 */
+	static <T> T observeAtRest(LmdbStore store, Callable<T> observation) throws Exception {
+		awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+		if (!store.awaitIndexRebuild(30, TimeUnit.SECONDS)) {
+			throw new IOException("Timed out waiting for LMDB index maintenance: " + store.getStartupStatus());
+		}
+		try (SailClosable publication = store.getBackingStore().getExplicitSailSource().beginPublication()) {
+			return observation.call();
+		}
+	}
+
+	/**
+	 * Reads a predicate guarantee as the planner of a query sees it, under a paired read view, and repeats an "unknown"
+	 * that maintenance may have caused. The store answers "unknown" whenever it cannot check its native identity at
+	 * that instant: while a publication, a value store writer, a commit or a Frontier acknowledgement is active. That
+	 * is safe for a planner, but a test that reads once depends on the timing of those workers. An "unknown" is only
+	 * returned when the identity was readable, and the same, before and after the read.
+	 */
+	static Optional<RdfTermDomain> knownRdfTermDomain(LmdbStore store, IRI predicate) {
+		LmdbSailStore backing = store.getBackingStore();
+		TripleStore triples = backing.getTripleStore();
+		ValueStore values = (ValueStore) backing.getValueFactory();
+		LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) backing.getEvaluationStatistics();
+		long started = System.nanoTime();
+		try {
+			while (true) {
+				long triplesBefore = ownedIdentity(triples::currentOwnedDomainTransaction);
+				long valuesBefore = ownedIdentity(values::currentOwnedDomainTransaction);
+				Optional<RdfTermDomain> known;
+				try (LmdbSailStore.DatasetAdmission admission = backing
+						.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null)) {
+					LmdbSailStore.ReadView view = admission.view();
+					view.requireDictionaryTermSnapshot();
+					try (TripleStore.PlanningReadPin ignored = statistics.estimatorRuntime()
+							.pinPlanningReads(view.tripleTxn(), view.valueSnapshot())) {
+						known = statistics.getKnownRdfTermDomain(predicate);
+					}
+				}
+				if (known.isPresent() || triplesBefore != UNREADABLE_NOW && valuesBefore != UNREADABLE_NOW
+						&& triplesBefore == ownedIdentity(triples::currentOwnedDomainTransaction)
+						&& valuesBefore == ownedIdentity(values::currentOwnedDomainTransaction)) {
+					return known;
+				}
+				if (System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(30)) {
+					throw new IOException("The LMDB native identity did not become readable");
+				}
+				triples.awaitDomainIdentityReady();
+				values.awaitDomainIdentityReady();
+			}
+		} catch (IOException failure) {
+			throw new UncheckedIOException(failure);
+		}
+	}
+
+	/** A refused identity is an answer that waiting does not change, unlike one that is only unreadable now. */
+	private static long ownedIdentity(IdentityRead read) {
+		try {
+			return read.read();
+		} catch (IOException refused) {
+			return REFUSED;
+		}
+	}
+
+	@FunctionalInterface
+	private interface IdentityRead {
+		long read() throws IOException;
 	}
 
 	public static void deleteDir(File dataDir) {

@@ -258,7 +258,8 @@ class LmdbExplicitRetirementFailureTest {
 		boolean closeAllowed = true;
 		try {
 			repository.init();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			// The term index worker can commit after the post-ready work and would advance the generation below.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			LmdbSailStore backing = store.getBackingStore();
 			ProbeValues values = store.values.get();
 			var orphan = SimpleValueFactory.getInstance().createIRI("urn:retirement-native-commit:orphan");
@@ -364,7 +365,8 @@ class LmdbExplicitRetirementFailureTest {
 		SailRepository repository = new SailRepository(store);
 		try {
 			repository.init();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			// The term index worker can commit after the post-ready work and would advance the generation below.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			LmdbSailStore backing = store.getBackingStore();
 			ProbeValues values = store.values.get();
 			var orphan = values.createBNode("post-commit-queue-orphan");
@@ -419,7 +421,8 @@ class LmdbExplicitRetirementFailureTest {
 		SailRepository repository = new SailRepository(store);
 		try {
 			repository.init();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			// The term index worker can commit after the post-ready work and would advance the generation below.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			LmdbSailStore backing = store.getBackingStore();
 			ProbeValues values = store.values.get();
 			var orphan = values.createBNode("aborted-commit-queue-orphan");

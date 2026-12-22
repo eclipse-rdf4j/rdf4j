@@ -101,8 +101,11 @@ final class PairedDomainQualificationTestSupport {
 				assertDomainState(opened, expected, complete, phase, triples, values);
 			}
 		}
-		triples.trustedTransactionId();
-		assertEquals(values.lastTransactionId(), values.trustedClosedTransactionId());
+		LmdbTestUtil.observeAtRest(opened.store(), () -> {
+			triples.trustedTransactionId();
+			assertEquals(values.lastTransactionId(), values.trustedClosedTransactionId());
+			return null;
+		});
 	}
 
 	private static void assertDomainState(Opened opened, List<Statement> expected, boolean complete, String phase,

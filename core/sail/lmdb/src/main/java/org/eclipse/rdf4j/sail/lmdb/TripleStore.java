@@ -116,6 +116,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
@@ -715,6 +716,13 @@ class TripleStore implements Closeable {
 	private final Object capacityOrigin = new Object();
 	private long bulkMapGrowthCount;
 	private volatile long expectedNativeTransactionId = -1L;
+	/**
+	 * Makes a native commit and the record of its transaction ID one step for whoever compares the two. LMDB releases
+	 * its writer lock inside the commit, so a second writer of this store can begin before the first has recorded its
+	 * ID; its ownership check waits here for that record instead of taking the commit for a foreign one. A thread that
+	 * holds this lock never waits for LMDB's writer lock or for another lock of the store.
+	 */
+	private final ReentrantLock nativeOwnershipLock = new ReentrantLock();
 	/** Domain-only ownership established by a full paired scan when no general native proof exists. */
 	private volatile long scannedDomainTransactionId = -1L;
 	/** The current native attempt may extend that identity only after a proven write and a successful commit. */
@@ -791,6 +799,11 @@ class TripleStore implements Closeable {
 	 */
 	volatile Runnable beforeFrontierAcknowledgementCommitForTest;
 	volatile Runnable afterFrontierAcknowledgementCommitForTest;
+	/**
+	 * Inert test seam between a native commit of this store and the publication of its transaction ID as the expected
+	 * predecessor of the next writer. LMDB has already released its writer lock here. Null in production.
+	 */
+	volatile Runnable beforeNativeOwnershipPublicationForTest;
 
 	/** Coordinates recorded from the authoritative write transaction before its native handle is consumed. */
 	record StatementCommitReceipt(long generation, long epoch, long sequence, long revision) {
@@ -2519,11 +2532,29 @@ class TripleStore implements Closeable {
 	}
 
 	private void validateNativeWriterTransaction(long transaction) throws IOException {
-		if (expectedNativeTransactionId >= 0L
-				&& mdb_txn_id(transaction) != Math.addExact(expectedNativeTransactionId, 1L)) {
-			nativeOwnershipInvalidated = true;
-			throw new IOException("TripleStore observed an intervening native writer");
+		nativeOwnershipLock.lock();
+		try {
+			if (expectedNativeTransactionId >= 0L
+					&& mdb_txn_id(transaction) != Math.addExact(expectedNativeTransactionId, 1L)) {
+				nativeOwnershipInvalidated = true;
+				throw new IOException("TripleStore observed an intervening native writer");
+			}
+		} finally {
+			nativeOwnershipLock.unlock();
 		}
+	}
+
+	/**
+	 * Records an own commit as the transaction the next native writer has to follow. The caller has held
+	 * {@link #nativeOwnershipLock} since before that commit.
+	 */
+	private void publishOwnedNativeTransaction(long transactionId) {
+		assert nativeOwnershipLock.isHeldByCurrentThread() : "commit and record must be one step";
+		Runnable beforePublication = beforeNativeOwnershipPublicationForTest;
+		if (beforePublication != null) {
+			beforePublication.run();
+		}
+		expectedNativeTransactionId = transactionId;
 	}
 
 	private void clearPendingRdfTermDomainCacheUpdates() {
@@ -3031,12 +3062,18 @@ class TripleStore implements Closeable {
 	}
 
 	long trustedTransactionId() throws IOException {
-		long current = lastTransactionId();
-		if (nativeOwnershipInvalidated || expectedNativeTransactionId < 0L || current != expectedNativeTransactionId) {
-			nativeOwnershipInvalidated = true;
-			throw new IOException("TripleStore observed an unowned native transaction");
+		nativeOwnershipLock.lock();
+		try {
+			long current = lastTransactionId();
+			if (nativeOwnershipInvalidated || expectedNativeTransactionId < 0L
+					|| current != expectedNativeTransactionId) {
+				nativeOwnershipInvalidated = true;
+				throw new IOException("TripleStore observed an unowned native transaction");
+			}
+			return current;
+		} finally {
+			nativeOwnershipLock.unlock();
 		}
-		return current;
 	}
 
 	/** Non-mutating fresh ownership observation for optional domain evidence. */
@@ -5257,6 +5294,7 @@ class TripleStore implements Closeable {
 			throw new IOException("Interrupted while committing the LMDB index rebuild", e);
 		}
 		int result;
+		nativeOwnershipLock.lock();
 		try {
 			long transaction = writeTxn;
 			long committedTransactionId = mdb_txn_id(transaction);
@@ -5270,7 +5308,7 @@ class TripleStore implements Closeable {
 					// LMDB publishes no transaction for a writer without dirty pages, such as a rebuild batch that
 					// finds nothing left to write. Only a commit that advanced the environment is this owner's.
 					if (expectedNativeTransactionId >= 0L && lastTransactionId() == committedTransactionId) {
-						expectedNativeTransactionId = ownedTransaction;
+						publishOwnedNativeTransaction(ownedTransaction);
 					}
 					if (publishIndexGeneration) {
 						afterIndexManifestCommitBeforePublication();
@@ -5284,6 +5322,7 @@ class TripleStore implements Closeable {
 				}
 			}
 		} finally {
+			nativeOwnershipLock.unlock();
 			lockManager.unlockWrite(stamp);
 		}
 		if (result == MDB_MAP_FULL && autoGrow) {
@@ -9903,12 +9942,17 @@ class TripleStore implements Closeable {
 						state.latestSequence(), gapThrough,
 						Math.max(state.acknowledgedThroughSequence(), coveredSequence),
 						state.retainedMutationCount() - pruned, false));
+				// Held across the native commit that follows this callback, until its transaction ID is recorded.
+				nativeOwnershipLock.lock();
 				return new FrontierAcknowledgementCommit(mdb_txn_id(txn), state.latestSequence());
 			});
 			if (acknowledgement != null && expectedNativeTransactionId >= 0L) {
-				expectedNativeTransactionId = acknowledgement.epoch();
+				publishOwnedNativeTransaction(acknowledgement.epoch());
 			}
 		} finally {
+			if (nativeOwnershipLock.isHeldByCurrentThread()) {
+				nativeOwnershipLock.unlock();
+			}
 			independentWriterGate.release();
 		}
 		resetReadersAfterIndependentWrite();
@@ -12950,22 +12994,27 @@ class TripleStore implements Closeable {
 					? mdb_txn_id(transaction)
 					: -1L;
 			int result;
+			nativeOwnershipLock.lock();
 			try {
-				result = retirement == deferredDomainNativeWriter
-						? commitDeferredDomainNativeWriter(transaction, retirement)
-						: retirement.commit();
-			} finally {
-				if (retirement.consumed()) {
-					writeTxn = 0;
+				try {
+					result = retirement == deferredDomainNativeWriter
+							? commitDeferredDomainNativeWriter(transaction, retirement)
+							: retirement.commit();
+				} finally {
+					if (retirement.consumed()) {
+						writeTxn = 0;
+					}
 				}
-			}
-			if (result == MDB_SUCCESS && !retirement.committed()
-					|| result != MDB_SUCCESS && !retirement.consumed()) {
-				throw new IOException("Native writer returned without a matching consumption receipt");
-			}
-			completeScannedDomainWriter(transaction, scannedTransactionId, result);
-			if (result == MDB_SUCCESS && expectedNativeTransactionId >= 0L && !setupCommitWithoutNativeWrites) {
-				expectedNativeTransactionId = transactionId;
+				if (result == MDB_SUCCESS && !retirement.committed()
+						|| result != MDB_SUCCESS && !retirement.consumed()) {
+					throw new IOException("Native writer returned without a matching consumption receipt");
+				}
+				completeScannedDomainWriter(transaction, scannedTransactionId, result);
+				if (result == MDB_SUCCESS && expectedNativeTransactionId >= 0L && !setupCommitWithoutNativeWrites) {
+					publishOwnedNativeTransaction(transactionId);
+				}
+			} finally {
+				nativeOwnershipLock.unlock();
 			}
 			return result;
 		}
@@ -12978,12 +13027,17 @@ class TripleStore implements Closeable {
 		long scannedTransactionId = transaction != 0L && scannedDomainWriterTransaction == transaction
 				? mdb_txn_id(transaction)
 				: -1L;
-		int result = mdb_txn_commit(transaction);
-		completeScannedDomainWriter(transaction, scannedTransactionId, result);
-		if (result == MDB_SUCCESS && expectedNativeTransactionId >= 0L && !setupCommitWithoutNativeWrites) {
-			expectedNativeTransactionId = transactionId;
+		nativeOwnershipLock.lock();
+		try {
+			int result = mdb_txn_commit(transaction);
+			completeScannedDomainWriter(transaction, scannedTransactionId, result);
+			if (result == MDB_SUCCESS && expectedNativeTransactionId >= 0L && !setupCommitWithoutNativeWrites) {
+				publishOwnedNativeTransaction(transactionId);
+			}
+			return result;
+		} finally {
+			nativeOwnershipLock.unlock();
 		}
-		return result;
 	}
 
 	/** Record a successful native mutation only for this exact admitted write attempt. */

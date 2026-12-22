@@ -1268,13 +1268,15 @@ class LmdbDeferredDomainDurablePublicationTest {
 
 	/**
 	 * A native commit withholds domain evidence while it runs, and index maintenance still commits after the store is
-	 * ready. So the evidence is read once no start-up maintenance remains.
+	 * ready. So the evidence is read once the post-ready work and both index rebuilds have completed. A wait for all
+	 * maintenance would not end here: after a foreign dictionary commit the reference counts stay unverified.
 	 */
 	private static void assertReopen(Path directory, long predicateId) throws Exception {
 		LmdbStore reopened = new LmdbStore(directory.toFile(), config());
 		try {
 			reopened.init();
-			LmdbTestUtil.awaitBackgroundMaintenance(reopened, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitPostReadyInitialization(reopened, 30, TimeUnit.SECONDS);
+			assertTrue(reopened.awaitIndexRebuild(30, TimeUnit.SECONDS), () -> reopened.getStartupStatus().toString());
 			assertRows(reopened.getBackingStore());
 			assertEquals(RdfTermDomain.IRI, pairedDomain(reopened.getBackingStore(), predicateId).orElseThrow());
 		} finally {

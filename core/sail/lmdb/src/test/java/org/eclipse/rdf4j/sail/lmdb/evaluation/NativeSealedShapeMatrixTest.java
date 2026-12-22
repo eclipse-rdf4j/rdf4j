@@ -18,19 +18,30 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.MatchResult;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.sail.lmdb.LmdbFrontierTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbPageSizeTestSupport;
+import org.eclipse.rdf4j.sail.lmdb.LmdbPlanningFactsTestSupport;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -48,11 +59,15 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  * semantic projection boundary), {@code sealed} (a sealed projection around a native body), {@code refused} (the
  * boundary keeps the ordinary evaluator over native leaves, with the first refusal reason), {@code boundary} (the
  * boundary without a recorded refusal) or {@code generic} (generic fallback). The OPTIONAL containing MINUS pins
- * admission separately for its direct and assured-shared anti-join implementations. Re-run with
+ * admission separately for its direct and assured-shared anti-join implementations. The routes are pinned for stores
+ * with LMDB pages of 4096 bytes (what x86-64 Linux creates) and of 16384 bytes (Apple silicon), whichever machine runs
+ * the test, because the page size enters the planner's price of a seek and of a row. No shape is known to take another
+ * route per page size; one that does gets one line per page size. Re-run with
  * {@code -Drdf4j.lmdb.sealedShapeMatrix.update=true} to rewrite the fixture, then review the diff: a shape may move
  * from refused to sealed only together with the differential staying green.
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
+@ResourceLock(Resources.SYSTEM_ERR)
 // A shape's admission depends on the plan chosen for it (a MINUS planned as a materialized hash is another plan
 // node than a streaming one), so the plan must not depend on the default search's wall clock.
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
@@ -62,6 +77,13 @@ class NativeSealedShapeMatrixTest {
 	private static final Shape OPTIONAL_MINUS = shape("minus in an optional",
 			"SELECT ?s ?v ?w { ?s :p ?v OPTIONAL { ?s :u ?w MINUS { ?s :q ?x } } }");
 	private static final String UPDATE = "rdf4j.lmdb.sealedShapeMatrix.update";
+	/** Makes the native compiler print the operators it declines and the parts it leaves to the ordinary evaluator. */
+	private static final String COMPILER_REPORT = "rdf4j.lmdb.janinoCodegen.debug";
+	/** The metrics of an explanation that tell how a MINUS or a join was priced and how the search ended. */
+	private static final Pattern PLANNING_METRICS = Pattern.compile(
+			"\\b(?:optimizer\\.(?:semiAnti|frontier|cascades|planCache)\\w*"
+					+ "|planned(?:SemiAnti|Frontier|Physical|Selected)\\w*"
+					+ "|nativeSealedProjection\\w*)=[^,\\s)]+");
 
 	@TempDir
 	Path directory;
@@ -612,14 +634,14 @@ class NativeSealedShapeMatrixTest {
 			assertOptionalMinusAdmission(explain, SealedDifferentialFixture.sealedLine(explain) != null,
 					SealedDifferentialFixture.refusal(explain));
 		}
-		assertBagAndOrigins(shape);
+		assertBagAndOrigins(fixture, shape);
 		if (!shape.keys.isEmpty()) {
 			assertEquals(fixture.keySequence(shape.query, false, shape.keys),
 					fixture.keySequence(shape.query, true, shape.keys), "key sequence: " + shape.label);
 		}
 	}
 
-	private void assertBagAndOrigins(Shape shape) {
+	private static void assertBagAndOrigins(SealedDifferentialFixture fixture, Shape shape) {
 		assertEquals("", difference(fixture.bag(shape.query, false, null), fixture.bag(shape.query, true, null)),
 				"native bag equals ordinary bag: " + shape.label);
 		assertEquals("", difference(fixture.rowsWithProvenance(shape.query, false, null),
@@ -698,44 +720,28 @@ class NativeSealedShapeMatrixTest {
 	}
 
 	@Test
-	void everyShapeKeepsItsPinnedAdmission() throws IOException {
-		List<String> actual = new ArrayList<>();
+	void everyShapeKeepsItsPinnedAdmission() throws Exception {
+		boolean update = Boolean.getBoolean(UPDATE);
+		List<String> pinned = List.of(pinnedAdmissions().split("\n")), facts = new ArrayList<>();
+		List<String> small = admissions(4096, update ? List.of() : pinned, facts),
+				large = admissions(16384, update ? List.of() : pinned, facts), actual = new ArrayList<>();
 		actual.add("shape\troute\treason");
-		shapes().forEach(shape -> {
-			String explain = fixture.explain(shape.query, null);
-			boolean sealed = SealedDifferentialFixture.sealedLine(explain) != null;
-			String reason = SealedDifferentialFixture.refusal(explain);
-			String route = sealed ? "sealed"
-					: reason != null ? "refused"
-							: explain.contains("nativeProjectionBoundary") ? "boundary"
-									: explain.contains(LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK) ? "generic"
-											: "native";
-			if (shape.equals(OPTIONAL_MINUS)) {
-				assertOptionalMinusAdmission(explain, sealed, reason);
-				assertBagAndOrigins(shape);
-				actual.add(shape.label
-						+ "\tby MINUS implementation\tdirect: sealed, assured-shared anti-join: refused PLAN_RECIPE");
+		for (int i = 0; i < small.size(); i++) {
+			if (route(small.get(i)).equals(route(large.get(i)))) {
+				actual.add(small.get(i));
 			} else {
-				if (shape.query.equals(NAMED_GRAPH_QUERY) && sealed) {
-					assertTrue(explain.contains("c=?g#") && explain.contains("contexts=fixed(1)"),
-							"expected the native graph slot to read the one declared named graph");
-					reason = "one declared named graph";
-				}
-				actual.add(shape.label + "\t" + route + "\t" + (reason == null ? "" : reason));
+				actual.add(withPageSize(small.get(i), 4096));
+				actual.add(withPageSize(large.get(i), 16384));
 			}
-		});
+		}
 		String rendered = String.join("\n", actual) + "\n";
-		if (Boolean.getBoolean(UPDATE)) {
+		if (update) {
 			Files.writeString(Path.of("src/test/resources", FIXTURE), rendered, StandardCharsets.UTF_8);
 			return;
 		}
-		String expected;
-		try (InputStream in = getClass().getClassLoader().getResourceAsStream(FIXTURE)) {
-			expected = in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
-		}
 		// The route is pinned; the reason of a refused shape is documentation, because the planner may reach a
 		// refused shape through more than one rewrite (MINUS as an anti-join, a pattern proved empty).
-		List<String> pinned = List.of(expected.split("\n")), differing = new ArrayList<>();
+		List<String> differing = new ArrayList<>();
 		for (int i = 0; i < Math.max(pinned.size(), actual.size()); i++) {
 			String want = i < pinned.size() ? pinned.get(i) : "<none>",
 					got = i < actual.size() ? actual.get(i) : "<none>";
@@ -744,6 +750,134 @@ class NativeSealedShapeMatrixTest {
 			}
 		}
 		assertEquals(List.of(), differing, "sealed admission differs from " + FIXTURE + "; re-run with -D" + UPDATE
-				+ "=true to rewrite the fixture, then review the diff");
+				+ "=true to rewrite the fixture, then review the diff\n" + String.join("\n", facts) + "\n");
+	}
+
+	private String pinnedAdmissions() throws IOException {
+		try (InputStream in = getClass().getClassLoader().getResourceAsStream(FIXTURE)) {
+			return in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
+		}
+	}
+
+	private static String withPageSize(String line, int pageSize) {
+		int label = line.indexOf('\t');
+		return line.substring(0, label) + " [pages of " + pageSize + " bytes]" + line.substring(label);
+	}
+
+	/**
+	 * The admission line of every shape, taken from a store whose environments have pages of the given size. For a
+	 * shape whose route is not among the pinned ones, what the route depends on is added to the facts; no pinned line
+	 * at all means that nothing is compared.
+	 */
+	private List<String> admissions(int pageSize, List<String> pinned, List<String> facts) throws Exception {
+		Path root = Files.createDirectory(directory.resolve("pages-" + pageSize));
+		LmdbPageSizeTestSupport.createEmptyStore(root.resolve("local").toFile(),
+				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true), pageSize);
+		List<String> lines = new ArrayList<>();
+		Set<String> routes = pinned.stream()
+				.map(NativeSealedShapeMatrixTest::route)
+				.collect(Collectors.toUnmodifiableSet());
+		Map<Shape, String> unexpected = new LinkedHashMap<>();
+		long started = System.nanoTime();
+		try (SealedDifferentialFixture sized = new SealedDifferentialFixture(root.toFile())) {
+			// Without the published statistics a MINUS is priced in another way, and a background thread publishes them
+			// while the shapes are being planned: a route would depend on how fast the machine is.
+			assertTrue(LmdbFrontierTestAccess.settle(sized.store(), 60, TimeUnit.SECONDS),
+					"the Frontier statistics of the store must be published");
+			shapes().forEach(shape -> {
+				String explain = sized.explain(shape.query, null), line = admission(shape, explain);
+				lines.add(line);
+				if (!routes.isEmpty() && !routes.contains(route(line))
+						&& !routes.contains(route(withPageSize(line, pageSize)))) {
+					// The background publishes to the planner at any time, so its state is read right here.
+					unexpected.put(shape, "  planned " + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+							+ " ms after the store was opened: " + line + "\n  published then: "
+							+ LmdbPlanningFactsTestSupport.publishedState(sized.store()) + "\n  planned metrics: "
+							+ planningMetrics(explain));
+					System.out.println("Unexpected route, pages of " + pageSize + " bytes: " + line + "\n" + explain);
+				}
+			});
+			if (!unexpected.isEmpty()) {
+				addRouteFacts(sized, pageSize, unexpected, facts);
+			}
+			// After all routes were taken: what these evaluations teach the planner must not change a pinned route.
+			shapes().forEach(shape -> assertBagAndOrigins(sized, shape));
+		}
+		return lines;
+	}
+
+	/**
+	 * Explains every shape with an unexpected route twice more: at once, with the report of the native compiler, and
+	 * after the statistics of the committed data were published.
+	 */
+	private static void addRouteFacts(SealedDifferentialFixture sized, int pageSize, Map<Shape, String> unexpected,
+			List<String> facts) throws IOException {
+		facts.add("machine: " + LmdbPlanningFactsTestSupport.machine());
+		facts.add("store with pages of " + pageSize + " bytes: " + LmdbPlanningFactsTestSupport
+				.nativeStorage(sized.store(), sized.statementCount(), "spoc", "posc", "ospc"));
+		Map<Shape, String> reports = new HashMap<>();
+		for (Shape shape : unexpected.keySet()) {
+			reports.put(shape, compilerReport(sized, shape));
+		}
+		boolean settled = LmdbFrontierTestAccess.settle(sized.store(), 60, TimeUnit.SECONDS);
+		unexpected.forEach((shape, planned) -> {
+			String explain = sized.explain(shape.query, null);
+			facts.add(withPageSize(shape.label + "\t", pageSize).trim() + "\n" + planned + "\n  planned again: "
+					+ reports.get(shape) + "\n  planned with published statistics (" + settled + "): "
+					+ admission(shape, explain) + "\n  planned metrics: " + planningMetrics(explain));
+		});
+	}
+
+	/** The admission line of the shape and what the native compiler reports while it compiles it. */
+	private static String compilerReport(SealedDifferentialFixture sized, Shape shape) {
+		String previous = System.getProperty(COMPILER_REPORT), line;
+		PrintStream error = System.err;
+		ByteArrayOutputStream report = new ByteArrayOutputStream();
+		System.setProperty(COMPILER_REPORT, "true");
+		System.setErr(new PrintStream(report, true, StandardCharsets.UTF_8));
+		try {
+			line = admission(shape, sized.explain(shape.query, null));
+		} finally {
+			System.setErr(error);
+			if (previous == null) {
+				System.clearProperty(COMPILER_REPORT);
+			} else {
+				System.setProperty(COMPILER_REPORT, previous);
+			}
+		}
+		return line + "\n  compiler report: " + report.toString(StandardCharsets.UTF_8)
+				.lines()
+				.filter(text -> text.startsWith("[native-"))
+				.distinct()
+				.collect(Collectors.joining(" | "));
+	}
+
+	private static String planningMetrics(String explain) {
+		return PLANNING_METRICS.matcher(explain)
+				.results()
+				.map(MatchResult::group)
+				.distinct()
+				.collect(Collectors.joining(" "));
+	}
+
+	private static String admission(Shape shape, String explain) {
+		boolean sealed = SealedDifferentialFixture.sealedLine(explain) != null;
+		String reason = SealedDifferentialFixture.refusal(explain);
+		String route = sealed ? "sealed"
+				: reason != null ? "refused"
+						: explain.contains("nativeProjectionBoundary") ? "boundary"
+								: explain.contains(LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK) ? "generic"
+										: "native";
+		if (shape.equals(OPTIONAL_MINUS)) {
+			assertOptionalMinusAdmission(explain, sealed, reason);
+			return shape.label
+					+ "\tby MINUS implementation\tdirect: sealed, assured-shared anti-join: refused PLAN_RECIPE";
+		}
+		if (shape.query.equals(NAMED_GRAPH_QUERY) && sealed) {
+			assertTrue(explain.contains("c=?g#") && explain.contains("contexts=fixed(1)"),
+					"expected the native graph slot to read the one declared named graph");
+			reason = "one declared named graph";
+		}
+		return shape.label + "\t" + route + "\t" + (reason == null ? "" : reason);
 	}
 }

@@ -39,10 +39,14 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBEnvInfo;
@@ -56,7 +60,48 @@ import org.lwjgl.util.lmdb.MDBVal;
  */
 public final class LmdbPageSizeTestSupport {
 
+	/** Offset of the page size in a data file: the pad field of the free-page database in the first meta page. */
+	private static final int PAGE_SIZE_OFFSET = 16 + 24;
+
 	private LmdbPageSizeTestSupport() {
+	}
+
+	/**
+	 * Creates an empty, cleanly closed store whose two environments use pages of the given size. A store opened on the
+	 * directory afterwards keeps that size.
+	 */
+	public static void createEmptyStore(File directory, LmdbStoreConfig config, int pageSize)
+			throws IOException, InterruptedException {
+		LmdbStore store = new LmdbStore(directory, config);
+		try {
+			store.init();
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 60, TimeUnit.SECONDS);
+		} finally {
+			store.shutDown();
+		}
+		for (String name : new String[] { "values", "triples" }) {
+			File environment = new File(directory, name);
+			if (pageSize(environment.toPath().resolve("data.mdb")) != pageSize) {
+				rewrite(environment, pageSize);
+				Path original = directory.toPath().resolve(name + "-original-pages");
+				Files.delete(original.resolve("data.mdb"));
+				Files.deleteIfExists(original.resolve("lock.mdb"));
+				Files.delete(original);
+			}
+		}
+	}
+
+	/** The page size that the first meta page of an environment's data file records. */
+	static int pageSize(Path data) throws IOException {
+		ByteBuffer size = ByteBuffer.allocate(Integer.BYTES).order(ByteOrder.nativeOrder());
+		try (FileChannel channel = FileChannel.open(data, StandardOpenOption.READ)) {
+			while (size.hasRemaining()) {
+				if (channel.read(size, PAGE_SIZE_OFFSET + size.position()) < 0) {
+					throw new IOException("Truncated LMDB meta page: " + data);
+				}
+			}
+		}
+		return size.flip().getInt();
 	}
 
 	/**
