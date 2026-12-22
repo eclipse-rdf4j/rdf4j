@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -85,7 +86,7 @@ class LmdbTransactionIsolationRegressionTest {
 				assertEquals("urn:old:a:", a.getNamespace("a"));
 			} else {
 				try (var ns = a.getNamespaces()) {
-					var map = new java.util.HashMap<String, String>();
+					var map = new HashMap<String, String>();
 					ns.forEach(n -> map.put(n.getPrefix(), n.getName()));
 					assertEquals(Map.of("a", "urn:old:a:", "b", "urn:old:b:"), map);
 				}
