@@ -244,6 +244,40 @@ jobs:
         if: ${{ always() }}
         run: scripts/checkCopyrightPresent.sh
 
+  workbench-notices:
+    name: Regenerate the Workbench third-party notices
+    # Same steps as workbench-notices.yml, which only compares. This job publishes the regenerated reports, so that the
+    # checked-in snapshot can be refreshed from them when the shipped dependencies of the branch change.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6.0.1
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tools/workbench/package-lock.json
+      - name: Build supplemental license evidence
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/build-third-party-licenses.py
+      - name: Regenerate into a temporary directory
+        run: |
+          mvn -B -ntp -Dmaven.repo.local=.m2_repo -pl tools/workbench -am \
+            -Pquick,generate-third-party-notices "-Dnotices.outputDirectory=$RUNNER_TEMP/workbench-notices" package
+      - name: Upload the regenerated reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: workbench-notices
+          path: ${{ runner.temp }}/workbench-notices
+          if-no-files-found: warn
+
   failed-tests:
     name: All failed tests
     needs: [ lmdb-unit-tests, unit-tests, integration-tests, slow-tests, checks ]
