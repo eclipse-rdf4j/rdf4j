@@ -579,11 +579,25 @@ final class DrainGuardPlan implements SlotPlan {
 	final SlotPlan delegate;
 	final SlotPlan drained;
 	final Trigger trigger;
+	/**
+	 * Slots that must be bound where the guard is entered for the operand to be drained. A SERVICE whose endpoint the
+	 * absent driver row would have supplied is not reachable without that row, but it is when the entry supplies it.
+	 */
+	final long requiredEntryMask;
 
 	DrainGuardPlan(SlotPlan delegate, SlotPlan drained, Trigger trigger) {
+		this(delegate, drained, trigger, 0L);
+	}
+
+	DrainGuardPlan(SlotPlan delegate, SlotPlan drained, Trigger trigger, long requiredEntryMask) {
 		this.delegate = delegate;
 		this.drained = drained;
 		this.trigger = trigger;
+		this.requiredEntryMask = requiredEntryMask;
+	}
+
+	DrainGuardPlan withOperands(SlotPlan delegate, SlotPlan drained) {
+		return new DrainGuardPlan(delegate, drained, trigger, requiredEntryMask);
 	}
 
 	@Override
@@ -606,6 +620,9 @@ final class DrainGuardPlan implements SlotPlan {
 	DrainCost drainCost(RowState row, long mask) {
 		double rows = LmdbNativeCostVectors.rows(delegate, row, mask);
 		LmdbNativeWork.RowBounds bounds = LmdbNativeCostVectors.rowBounds(delegate, row, mask);
+		if ((requiredEntryMask & ~mask) != 0L) {
+			return new DrainCost(mask, 0D, new LmdbNativeWork.RowBounds(0D, 0D));
+		}
 		return switch (trigger) {
 		case BEFORE_FIRST_PULL -> new DrainCost(mask, 1D, LmdbNativeWork.RowBounds.ONE);
 		case AFTER_FIRST_ROW -> new DrainCost(mask | delegate.producedMask(),
@@ -625,6 +642,7 @@ final class DrainGuardPlan implements SlotPlan {
 	@Override
 	public RowCursor open(RowState row) throws IOException {
 		int entryMark = row.mark();
+		boolean drainable = (requiredEntryMask & ~row.boundMask()) == 0L;
 		RowCursor delegateCursor = delegate.open(row);
 		return new FactorizedRowCursor() {
 			private boolean first = true;
@@ -638,10 +656,13 @@ final class DrainGuardPlan implements SlotPlan {
 				if (row.cancellation.isCancellationRequested()) {
 					return false;
 				}
-				if (trigger == Trigger.BEFORE_FIRST_PULL) {
+				if (trigger == Trigger.BEFORE_FIRST_PULL && drainable) {
 					drain(row);
 				}
 				boolean result = delegateCursor.next();
+				if (!drainable) {
+					return result;
+				}
 				if (trigger == Trigger.AFTER_FIRST_ROW && result) {
 					drain(row);
 				} else if (trigger == Trigger.ON_EMPTY && !result && !row.cancellation.isCancellationRequested()) {

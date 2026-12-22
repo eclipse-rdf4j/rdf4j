@@ -18,6 +18,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.slotsOf;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -84,6 +85,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunction;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.BindingSetQueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.JoinQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LateralQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
@@ -1909,6 +1911,62 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		});
 	}
 
+	/**
+	 * The endpoint names that only a row of the left operand supplies to the non-silent SERVICEs of a compound right
+	 * operand, which has no more than one such name. The set is empty when the operand supplies every endpoint itself.
+	 * Returns {@code null} when the ordinary join has to decide what an absent left row leaves reachable: the operand
+	 * is not a tree of inner joins that reads the left row, or it also has a SERVICE that needs no left row.
+	 * <p>
+	 * An endpoint counts as supplied inside under the rule of the ordinary join: an operand joined before the SERVICE
+	 * can bind it.
+	 */
+	private Set<String> driverSuppliedEndpoints(TupleExpr left, TupleExpr right) {
+		if (!JoinQueryEvaluationStep.supportsOrderedLeft(left, right)) {
+			return null;
+		}
+		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withBindingValues(right,
+				EmptyBindingSet.getInstance(), context.getDataset());
+		Set<String> supplied = new HashSet<>();
+		Set<String> produced = new HashSet<>();
+		boolean producedKnown = true;
+		boolean reachableWithoutDriver = false;
+		ArrayDeque<TupleExpr> pending = new ArrayDeque<>();
+		pending.push(right);
+		while (!pending.isEmpty()) {
+			TupleExpr operand = pending.pop();
+			if (operand.getClass() == Join.class) {
+				if (TupleExprs.isVariableScopeChange(operand) || operand.isIndependentInputScope()) {
+					return null;
+				}
+				pending.push(((Join) operand).getRightArg());
+				pending.push(((Join) operand).getLeftArg());
+				continue;
+			}
+			if (operand instanceof Service service) {
+				if (service.isSilent() || service.getServiceRef().hasValue()) {
+					reachableWithoutDriver = true;
+				} else if (!producedKnown) {
+					return null;
+				} else {
+					String endpoint = service.getServiceRef().getName();
+					if (supplied.contains(endpoint) || !produced.contains(endpoint)) {
+						supplied.add(endpoint);
+					} else {
+						reachableWithoutDriver = true;
+					}
+				}
+			} else if (!canDiscardWithoutEvaluation(operand)) {
+				return null;
+			}
+			var outputs = analysis.outputFacts(operand);
+			producedKnown &= outputs.possibleOutputsKnown();
+			if (producedKnown) {
+				produced.addAll(outputs.possibleOutputs());
+			}
+		}
+		return supplied.size() > 1 || reachableWithoutDriver && !supplied.isEmpty() ? null : supplied;
+	}
+
 	private static boolean hasUnresolvedServiceEndpoint(TupleExpr operand) {
 		class Finder extends AbstractQueryModelVisitor<RuntimeException> {
 			boolean found;
@@ -2432,11 +2490,16 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			}
 			boolean rightDiscardable = canDiscardWithoutEvaluation(rightArg);
 			Service directService = !lexicalGraphFrame && rightArg instanceof Service service ? service : null;
-			if (!rightDiscardable && directService == null
-					&& (lexicalGraphFrame || hasUnresolvedServiceEndpoint(rightArg))) {
-				// The ordinary join owns reachability for a compound right operand, including variable SERVICE
-				// endpoints and the input frame used when no left row supplies one.
-				return null;
+			Set<String> driverEndpoints = Set.of();
+			if (!rightDiscardable && directService == null) {
+				if (!lexicalGraphFrame && hasUnresolvedServiceEndpoint(rightArg)) {
+					driverEndpoints = driverSuppliedEndpoints(leftArg, rightArg);
+				}
+				if (lexicalGraphFrame || driverEndpoints == null) {
+					// The ordinary join owns reachability for the other compound right operands, including the
+					// input frame used when no left row supplies one.
+					return null;
+				}
 			}
 			if (independentSubqueryRight && forceInteriorIslands) {
 				return island(join);
@@ -2488,16 +2551,22 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			}
 			if (!rightDiscardable && (directService == null || directService.getServiceRef().hasValue())) {
 				// These operands can evaluate with the join-entry bindings even when the driver supplies no row.
-				// A direct variable SERVICE uses the ordinary per-row native join.
+				// A direct variable SERVICE uses the ordinary per-row native join. An endpoint inside a compound
+				// operand that the driver supplies is not reachable without a driver row, unless the entry binds it.
+				long endpointMask = 0L;
+				for (String endpoint : driverEndpoints) {
+					endpointMask |= 1L << slot(endpoint);
+				}
 				if (left == EmptyPlan.INSTANCE) {
 					// A driver that is empty at compile time (for example a finite VALUES whose terms the store
 					// does not hold) gives no row, but the ordinary join still evaluates the operand once with the
 					// entry bindings. The guard does that on the first pull of the consumer and never before, so a
 					// result closed unpulled sends no request, and the join keeps the shape of the other drivers.
-					return new DrainGuardPlan(left, right, DrainGuardPlan.Trigger.ON_EMPTY);
+					return new DrainGuardPlan(left, right, DrainGuardPlan.Trigger.ON_EMPTY, endpointMask);
 				}
 				if (left != SingletonPlan.INSTANCE) {
-					return new JoinPlan(new DrainGuardPlan(left, right, DrainGuardPlan.Trigger.ON_EMPTY), right);
+					return new JoinPlan(
+							new DrainGuardPlan(left, right, DrainGuardPlan.Trigger.ON_EMPTY, endpointMask), right);
 				}
 			}
 			SlotPlan keyed = compileKeyedSubqueryJoin(join, leftArg, rightArg, left, right, lexicalGraphFrame);

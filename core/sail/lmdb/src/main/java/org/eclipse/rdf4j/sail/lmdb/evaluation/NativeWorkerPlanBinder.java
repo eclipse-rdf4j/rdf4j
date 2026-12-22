@@ -226,7 +226,7 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 			return new RowDistinctPlan(bind(distinct.arg), distinct.slots);
 		}
 		if (input instanceof DrainGuardPlan guard) {
-			return new DrainGuardPlan(bind(guard.delegate), bind(guard.drained), guard.trigger);
+			return guard.withOperands(bind(guard.delegate), bind(guard.drained));
 		}
 		if (input instanceof ExtensionPlan extension) {
 			CopyBinding[] bindings = extension.copies.clone();

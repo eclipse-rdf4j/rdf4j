@@ -352,7 +352,7 @@ final class LmdbNativeInteriorPlans {
 			SlotPlan delegate = resolve(guard.delegate, false, resolution);
 			SlotPlan drained = resolve(guard.drained, false, resolution);
 			return delegate == guard.delegate && drained == guard.drained ? plan
-					: new DrainGuardPlan(delegate, drained, guard.trigger);
+					: guard.withOperands(delegate, drained);
 		}
 		if (plan instanceof LateralPlan lateral) {
 			SlotPlan left = resolve(lateral.left, false, resolution);

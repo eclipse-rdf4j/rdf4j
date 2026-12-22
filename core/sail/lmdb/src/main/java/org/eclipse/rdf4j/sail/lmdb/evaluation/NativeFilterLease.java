@@ -419,7 +419,7 @@ final class NativeFilterLease {
 			return new RowDistinctPlan(borrow(distinct.arg), distinct.slots);
 		}
 		if (plan instanceof DrainGuardPlan guard) {
-			return new DrainGuardPlan(borrow(guard.delegate), borrow(guard.drained), guard.trigger);
+			return guard.withOperands(borrow(guard.delegate), borrow(guard.drained));
 		}
 		if (plan instanceof MinusPlan minus) {
 			return new MinusPlan(borrow(minus.left), borrow(minus.right), minus.sharedMask);
