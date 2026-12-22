@@ -15,13 +15,32 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.EmptyIteration;
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function.Determinism;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.ScalarEvaluationEffects;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.ScalarEvaluationEffects.Effect;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -42,13 +61,33 @@ class SpinFunctionTest {
 		assertThat(function.mustReturnDifferentResult()).isFalse();
 	}
 
+	/**
+	 * A SPIN function does not declare its determinism. The default policy plans an undeclared function like a built-in
+	 * function; the experimental policy, and a caller outside a query preparation, assume nothing about it.
+	 */
 	@Test
 	void registeredDeterministicFunctionStaysRepeatableForTheOptimizer() {
 		SpinFunction function = register(
 				function("urn:test:spin:upper", "SELECT ?r WHERE { BIND(UCASE(STR(?arg1)) AS ?r) }"));
+		FunctionCall call = new FunctionCall(function.getURI(), new Var("value"));
 
-		assertThat(ScalarEvaluationEffects.effectOf(new FunctionCall(function.getURI(), new Var("value"))))
+		assertThat(function.getDeterminism()).isEqualTo(Determinism.UNSPECIFIED);
+		assertThat(inOptimizer(QueryExecutionPolicy.DEFAULT, () -> ScalarEvaluationEffects.effectOf(call)))
 				.isEqualTo(Effect.REPEATABLE);
+		assertThat(inOptimizer(QueryExecutionPolicy.EXPERIMENTAL, () -> ScalarEvaluationEffects.effectOf(call)))
+				.isEqualTo(Effect.UNKNOWN);
+		assertThat(ScalarEvaluationEffects.effectOf(call)).isEqualTo(Effect.UNKNOWN);
+	}
+
+	@Test
+	void registeredVolatileFunctionIsVolatileForTheOptimizerUnderEveryPolicy() {
+		SpinFunction function = register(function("urn:test:spin:random", "SELECT ?r WHERE { BIND(RAND() AS ?r) }"));
+		FunctionCall call = new FunctionCall(function.getURI(), new Var("value"));
+
+		assertThat(inOptimizer(QueryExecutionPolicy.DEFAULT, () -> ScalarEvaluationEffects.effectOf(call)))
+				.isEqualTo(Effect.VOLATILE);
+		assertThat(inOptimizer(QueryExecutionPolicy.EXPERIMENTAL, () -> ScalarEvaluationEffects.effectOf(call)))
+				.isEqualTo(Effect.VOLATILE);
 	}
 
 	@Test
@@ -74,17 +113,44 @@ class SpinFunctionTest {
 		assertThat(caller.mustReturnDifferentResult()).isTrue();
 	}
 
+	/**
+	 * The body calls an undeclared function, itself, so its classification follows the policy as it does for a call of
+	 * that function from a query.
+	 */
 	@Test
 	void selfRecursiveBodyIsClassifiedWithoutUnboundedRecursion() {
 		SpinFunction recursive = register(function("urn:test:spin:recursive",
 				"SELECT ?r WHERE { BIND(IF(?arg1 > 0, <urn:test:spin:recursive>(?arg1 - 1), 0) AS ?r) }"));
 
-		assertThat(recursive.mustReturnDifferentResult()).isFalse();
+		assertThat(inOptimizer(QueryExecutionPolicy.DEFAULT, recursive::mustReturnDifferentResult)).isFalse();
+		assertThat(inOptimizer(QueryExecutionPolicy.EXPERIMENTAL, recursive::mustReturnDifferentResult)).isTrue();
+		assertThat(recursive.mustReturnDifferentResult()).isTrue();
+	}
+
+	@Test
+	void selfRecursiveBodyWithAVolatileExpressionIsVolatile() {
+		SpinFunction recursive = register(function("urn:test:spin:recursive",
+				"SELECT ?r WHERE { BIND(IF(RAND() > 0.5, <urn:test:spin:recursive>(?arg1 - 1), 0) AS ?r) }"));
+
+		assertThat(inOptimizer(QueryExecutionPolicy.DEFAULT, recursive::mustReturnDifferentResult)).isTrue();
 	}
 
 	@Test
 	void missingBodyIsNotAssumedRepeatable() {
 		assertThat(new SpinFunction("urn:test:spin:unparsed").mustReturnDifferentResult()).isTrue();
+	}
+
+	/** Classifies as an optimizer of a query that is prepared under the policy does. */
+	private static <T> T inOptimizer(QueryExecutionPolicy policy, Supplier<T> classification) {
+		EvaluationStrategy strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null, null);
+		strategy.setQueryExecutionPolicy(policy);
+		List<T> classified = new ArrayList<>();
+		QueryOptimizer classifier = (tupleExpr, dataset, bindings) -> classified.add(classification.get());
+		strategy.setOptimizerPipeline(() -> List.of(classifier));
+		strategy.optimize(new QueryRoot(new SingletonSet()), new EvaluationStatistics(),
+				EmptyBindingSet.getInstance());
+		assertThat(classified).hasSize(1);
+		return classified.getFirst();
 	}
 
 	private SpinFunction register(SpinFunction function) {
@@ -97,5 +163,19 @@ class SpinFunctionTest {
 		SpinFunction function = new SpinFunction(iri);
 		function.setParsedQuery(QueryParserUtil.parseQuery(QueryLanguage.SPARQL, body, null));
 		return function;
+	}
+
+	private static final class EmptyTripleSource implements TripleSource {
+
+		@Override
+		public CloseableIteration<? extends Statement> getStatements(Resource subject, IRI predicate, Value object,
+				Resource... contexts) {
+			return new EmptyIteration<>();
+		}
+
+		@Override
+		public ValueFactory getValueFactory() {
+			return SimpleValueFactory.getInstance();
+		}
 	}
 }

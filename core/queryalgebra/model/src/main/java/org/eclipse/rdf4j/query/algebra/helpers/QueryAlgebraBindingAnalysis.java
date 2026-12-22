@@ -814,8 +814,7 @@ public final class QueryAlgebraBindingAnalysis {
 			// selected whether this input includes a left row; a lexical SELECT boundary must not erase it.
 			ReadOnlyContext selected = input.selectLateralProjectionInput(List.of(projection.getProjectionElemList()));
 			return projection.isSubquery()
-					? selected.hideUnprojected(projection.getProjectionElemList())
-							.withScopeIdentity(nextScopeId(projection))
+					? selected.hideUnprojected(projection).withScopeIdentity(nextScopeId(projection))
 					: selected;
 		}
 		if (parent instanceof MultiProjection projection && child == projection.getArg()) {
@@ -2977,21 +2976,29 @@ public final class QueryAlgebraBindingAnalysis {
 		}
 
 		/**
-		 * A sub-SELECT exposes only the names it projects; a value another scope fixed stays unknown inside it. A
-		 * request's own binding is a query-wide constant and keeps flowing into the sub-SELECT.
+		 * A sub-SELECT exposes only the names it projects: a binding that another scope supplies for any other name is
+		 * neither guaranteed nor known inside it. A request's own binding is a query-wide constant and the parameter of
+		 * an enclosing GRAPH belongs to the evaluator; both keep flowing into the sub-SELECT.
 		 */
-		private ReadOnlyContext hideUnprojected(ProjectionElemList elements) {
-			MutableScope selected = null;
-			for (String name : fixedValues.keySet()) {
-				if (!externalValues.containsKey(name) && !TupleExprs.projectsSourceName(elements, name)) {
-					if (selected == null) {
-						selected = new MutableScope(this);
-					}
-					selected.remove(name);
-					selected.possible(name);
+		private ReadOnlyContext hideUnprojected(Projection projection) {
+			Set<String> hidden = new HashSet<>();
+			for (String name : guaranteedNames) {
+				if (!externalGuaranteedNames.contains(name) && !name.equals(projection.getInheritedGraphParameter())) {
+					hidden.add(name);
 				}
 			}
-			return selected == null ? this : selected.snapshot();
+			hidden.addAll(fixedValues.keySet());
+			hidden.removeIf(name -> externalValues.containsKey(name)
+					|| TupleExprs.projectsSourceName(projection.getProjectionElemList(), name));
+			if (hidden.isEmpty()) {
+				return this;
+			}
+			MutableScope selected = new MutableScope(this);
+			for (String name : hidden) {
+				selected.remove(name);
+				selected.possible(name);
+			}
+			return selected.snapshot();
 		}
 
 		private ReadOnlyContext selectLateralProjectionInput(List<ProjectionElemList> projections) {

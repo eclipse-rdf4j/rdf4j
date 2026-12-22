@@ -113,6 +113,35 @@ class LmdbSubSelectScopeTest {
 
 	@ParameterizedTest(name = "negated={0}")
 	@ValueSource(booleans = { false, true })
+	void filterOfSubSelectReadsTheFreshValueOfNonProjectedVariables(boolean negated) {
+		add(iri("a"), iri("r"), iri("b"));
+		add(iri("b"), iri("r"), iri("c"));
+		String query = PREFIX + """
+				SELECT ?x ?y WHERE {
+				  ?x :r ?y
+				  FILTER %s { SELECT ?z WHERE { ?x :r ?z . ?z :r ?y . FILTER (?x != ?z && ?z != ?y && ?x != ?y) } }
+				}
+				""".formatted(negated ? "NOT EXISTS" : "EXISTS");
+		assertRepeatedly(query, negated ? List.of()
+				: List.of("{x=urn:ex:a, y=urn:ex:b}", "{x=urn:ex:b, y=urn:ex:c}"));
+	}
+
+	@ParameterizedTest(name = "negated={0}")
+	@ValueSource(booleans = { false, true })
+	void nonProjectedVariableWithoutAPatternIsUnboundInTheFilterOfSubSelect(boolean negated) {
+		add(iri("a"), iri("p"), VF.createLiteral(1));
+		add(iri("c"), iri("r"), VF.createLiteral(2));
+		String query = PREFIX + """
+				SELECT ?s WHERE {
+				  ?s :p ?x
+				  FILTER %s { SELECT ?t WHERE { ?t :r ?v FILTER (BOUND(?x)) } }
+				}
+				""".formatted(negated ? "NOT EXISTS" : "EXISTS");
+		assertRepeatedly(query, negated ? List.of("{s=urn:ex:a}") : List.of());
+	}
+
+	@ParameterizedTest(name = "negated={0}")
+	@ValueSource(booleans = { false, true })
 	void existsOverLimitedSubSelectSubstitutesProjectedVariableBeforeTheLimit(boolean negated) {
 		add(iri("a"), iri("p"), VF.createLiteral(2));
 		add(iri("c"), iri("r"), VF.createLiteral(1));

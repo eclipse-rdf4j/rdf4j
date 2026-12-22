@@ -18,8 +18,11 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
@@ -102,19 +105,36 @@ public class NativeStoreRepositoryTest extends RepositoryTest {
 			});
 
 			List<Union> unions = new ArrayList<>();
+			List<Regex> regexes = new ArrayList<>();
+			List<String> functions = new ArrayList<>();
 			optimizedExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 				@Override
 				public void meet(Union union) {
 					unions.add(union);
 					super.meet(union);
 				}
+
+				@Override
+				public void meet(Regex regex) {
+					regexes.add(regex);
+					super.meet(regex);
+				}
+
+				@Override
+				public void meet(FunctionCall call) {
+					functions.add(call.getURI());
+					super.meet(call);
+				}
 			});
 			assertThat(unions).hasSize(1);
+			// One condition per branch: a case-insensitive REGEX stays, an anchored one becomes STRSTARTS.
 			if (caseInsensitive) {
-				assertThat(optimizedExpr.toString()).contains("Regex");
+				assertThat(regexes).as(optimizedExpr.toString()).hasSize(2);
+				assertThat(functions).as(optimizedExpr.toString()).isEmpty();
 			} else {
-				assertThat(optimizedExpr.toString())
-						.contains("FunctionCall (http://www.w3.org/2005/xpath-functions#starts-with)");
+				assertThat(regexes).as(optimizedExpr.toString()).isEmpty();
+				assertThat(functions).as(optimizedExpr.toString())
+						.containsExactly(FN.STARTS_WITH.stringValue(), FN.STARTS_WITH.stringValue());
 			}
 			assertThat(unions.getFirst().isVariableScopeChange()).as(optimizedExpr.toString()).isFalse();
 		}
