@@ -127,6 +127,12 @@ Browser uploads may be up to 10 GiB a file: the servlet container spools every p
 parser reads it as a stream, so a multi-gigabyte `.nq` or `.nq.gz` upload needs disk space there, not heap. An upload over the limit is answered with HTTP 413 and the limit. Form fields other than the upload are
 limited to 1 MiB each.
 
+Under Advanced settings, the Add page can relax the checks on the data: accept invalid IRIs, accept invalid RDF/XML
+names and attributes, and skip invalid N-Triples and N-Quads lines. It can also keep the blank node IDs in the data
+instead of making new ones; such a blank node is the same node as one with that ID already in the repository. All are
+off at first. RDF4J Server parses the data, so it has to support them (protocol version 13, RDF4J 6.2.0); an upload that
+uses one is refused before any data is sent to an older server.
+
 Graph requests are capped at 5,000 result rows and 60 seconds by default, including when callers omit or disable
 their own limits. The `graph-max-result-rows`, `graph-max-query-timeout`, and `graph-max-query-length` servlet init
 parameters configure these ceilings; the query length defaults to 150,000 characters and cannot exceed one million.

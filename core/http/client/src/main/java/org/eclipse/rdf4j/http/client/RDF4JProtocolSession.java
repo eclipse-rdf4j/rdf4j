@@ -52,6 +52,7 @@ import org.eclipse.rdf4j.http.client.spi.NameValuePair;
 import org.eclipse.rdf4j.http.client.spi.RDF4JHttpClient;
 import org.eclipse.rdf4j.http.client.spi.UriBuilder;
 import org.eclipse.rdf4j.http.protocol.LmdbForceableStrategy;
+import org.eclipse.rdf4j.http.protocol.ParserSettingParameters;
 import org.eclipse.rdf4j.http.protocol.Protocol;
 import org.eclipse.rdf4j.http.protocol.Protocol.Action;
 import org.eclipse.rdf4j.http.protocol.UnauthorizedException;
@@ -79,6 +80,7 @@ import org.eclipse.rdf4j.query.impl.TupleQueryResultBuilder;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultFormat;
 import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.config.RepositoryConfig;
+import org.eclipse.rdf4j.rio.ParserConfig;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.RDFHandler;
 import org.eclipse.rdf4j.rio.RDFHandlerException;
@@ -954,6 +956,20 @@ public class RDF4JProtocolSession extends SPARQLProtocolSession {
 		upload(contents, baseURI, dataFormat, overwrite, preserveNodeIds, Action.ADD, contexts);
 	}
 
+	/**
+	 * Uploads data that the server parses with the given settings on top of its own. The server has to support protocol
+	 * version 13; an older one ignores the settings.
+	 *
+	 * @throws IllegalArgumentException if one of the settings can not be sent to a server
+	 */
+	@InternalUseOnly
+	public void upload(InputStream contents, String baseURI, RDFFormat dataFormat, ParserConfig parserSettings,
+			Resource... contexts)
+			throws IOException, RDFParseException, RepositoryException, UnauthorizedException {
+		HttpRequestBody body = HttpRequestBody.ofStream(contents, dataFormat.getDefaultMIMEType(), -1);
+		upload(body, baseURI, false, false, Action.ADD, ParserSettingParameters.toParameters(parserSettings), contexts);
+	}
+
 	protected void upload(InputStream contents, String baseURI, RDFFormat dataFormat, boolean overwrite,
 			boolean preserveNodeIds, Action action, Resource... contexts)
 			throws IOException, RDFParseException, RepositoryException, UnauthorizedException {
@@ -1135,6 +1151,12 @@ public class RDF4JProtocolSession extends SPARQLProtocolSession {
 	protected void upload(HttpRequestBody reqBody, String baseURI, boolean overwrite, boolean preserveNodeIds,
 			Action action, Resource... contexts)
 			throws IOException, RDFParseException, RepositoryException, UnauthorizedException {
+		upload(reqBody, baseURI, overwrite, preserveNodeIds, action, Map.of(), contexts);
+	}
+
+	private void upload(HttpRequestBody reqBody, String baseURI, boolean overwrite, boolean preserveNodeIds,
+			Action action, Map<String, String> parserSettings, Resource... contexts)
+			throws IOException, RDFParseException, RepositoryException, UnauthorizedException {
 		Objects.requireNonNull(contexts,
 				"contexts argument may not be null; either the value should be cast to Resource or an empty array should be supplied");
 
@@ -1157,6 +1179,7 @@ public class RDF4JProtocolSession extends SPARQLProtocolSession {
 		if (preserveNodeIds) {
 			url.addParameter(Protocol.PRESERVE_BNODE_ID_PARAM_NAME, "true");
 		}
+		parserSettings.forEach(url::addParameter);
 
 		if (useTransaction) {
 			if (action == null) {

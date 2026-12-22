@@ -3424,6 +3424,12 @@ body.workbench-body .workbench-check {
 	font-weight: 400;
 }
 
+/* Checks that belong together stand under each other; their row height keeps them apart. */
+body.workbench-body .workbench-check-group {
+	display: grid;
+	align-content: start;
+}
+
 /* The labeled body owns the standard row; native check/radio glyphs remain
  * compact and centered within it, including beside inputs and action buttons. */
 body.workbench-body :is(.workbench-page-surface, .query-result-embedded) :is(.query-option, .workbench-check, .query-result-check, .workbench-choice),

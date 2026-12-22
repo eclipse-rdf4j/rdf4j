@@ -2405,6 +2405,44 @@ test('Add RDF puts Advanced settings in the Upload row, right of Upload', () => 
     assert.doesNotMatch(ownerTag, /workbench-form-subgroup/, 'in the row it adds no subgroup space above itself');
 });
 
+const ADD_PARSER_OPTIONS = {
+    'accept-invalid-iris': 'Accept invalid IRIs',
+    'accept-invalid-rdfxml': 'Accept invalid RDF/XML names and attributes',
+    'skip-invalid-lines': 'Skip invalid N-Triples and N-Quads lines',
+    'keep-blank-node-ids': 'Keep blank node IDs'
+};
+
+function addParserOption(markup, name) {
+    const input = markup.match(new RegExp('<input[^>]*name="?' + name + '"?[^>]*>'));
+    assert.ok(input, name + ' is a field of the Add form');
+    return input[0];
+}
+
+test('Add offers the parser options under Advanced settings, all off at first', () => {
+    const workbench = loadWorkbench();
+    const markup = flattenTemplateMarkup(workbench.views.pageTemplate({ viewId: 'add', metadata: {}, vars: [], rows: [] },
+        { basePath: '/workbench', repositoryId: 'repo-1', workbench: {} }, fakeRuntime()));
+    const advanced = markup.indexOf('id="add-import-settings"');
+    for (const [name, label] of Object.entries(ADD_PARSER_OPTIONS)) {
+        const input = addParserOption(markup, name);
+        assert.ok(markup.indexOf(input) > advanced, name + ' is one of the advanced settings');
+        assert.match(input, /type="checkbox"/);
+        assert.match(input, /value="true"/);
+        assert.match(input, /\?checked=false/);
+        assert.ok(markup.includes(label), label);
+    }
+});
+
+test('Add keeps the parser options of an upload that was refused', () => {
+    const workbench = loadWorkbench();
+    const markup = flattenTemplateMarkup(workbench.views.pageTemplate({
+        viewId: 'add', metadata: {}, vars: ['error-message', 'accept-invalid-iris', 'keep-blank-node-ids'],
+        rows: [['Broken', null, null], [null, 'true', null]], rowCount: 2
+    }, { basePath: '/workbench', repositoryId: 'repo-1', workbench: {} }, fakeRuntime()));
+    assert.match(addParserOption(markup, 'accept-invalid-iris'), /\?checked=true/);
+    assert.match(addParserOption(markup, 'keep-blank-node-ids'), /\?checked=false/);
+});
+
 test('Add lists approved server files as a separate selectable source', () => {
     const workbench = loadWorkbench();
     const model = {

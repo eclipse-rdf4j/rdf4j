@@ -3870,6 +3870,13 @@ namespace workbench {
             const serverFiles = rows.filter((row: any) => field(row, 'server-file-option'));
             const selectedIsolation = text(pageValue(model, 'transaction-setting__org.eclipse.rdf4j.common.transaction.IsolationLevel'));
             const error = pageErrorMessage(model);
+            // AddServlet turns each of these into Rio parser settings, for the server that parses the data.
+            const parserOptions = [
+                ['accept-invalid-iris', 'Accept invalid IRIs'],
+                ['accept-invalid-rdfxml', 'Accept invalid RDF/XML names and attributes'],
+                ['skip-invalid-lines', 'Skip invalid N-Triples and N-Quads lines'],
+                ['keep-blank-node-ids', 'Keep blank node IDs']
+            ];
             return h`${error ? callout(runtime, 'error', error) : ''}
                 ${systemRepositoryCallout(runtime, context)}
                 <form id="add-form" method="post" action="add" enctype="multipart/form-data" class="workbench-form-card"
@@ -3965,6 +3972,12 @@ namespace workbench {
                                         ${text(row['isolation-level-option-label']) || text(row['isolation-level-option'])}</option>`)}
                                 </select>
                                 <div class="hint">Choose the transaction isolation level used for this import.</div>
+                            </div>
+                            <div class="workbench-check-group" role="group" aria-label="Parser options">
+                                ${parserOptions.map(([name, label]: string[]) => h`<label class="workbench-check" for=${name}>
+                                    <input id=${name} name=${name} type="checkbox" value="true"
+                                        ?checked=${rows.some((row: any) => text(field(row, name)) === 'true')} />
+                                    <span>${label}</span></label>`)}
                             </div>
                         </div>`)}${submissionStatus(runtime, model, false)}</div>
                 </form>`;

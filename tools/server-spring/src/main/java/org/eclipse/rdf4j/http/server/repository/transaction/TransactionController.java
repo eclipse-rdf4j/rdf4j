@@ -355,7 +355,8 @@ public class TransactionController extends AbstractController implements Disposa
 			case ADD:
 				format = Rio.getParserFormatForMIMEType(request.getContentType())
 						.orElseThrow(Rio.unsupportedFormat(request.getContentType()));
-				transaction.add(request.getInputStream(), getRdfBaseURI(request), format, preserveNodeIds, contexts);
+				transaction.add(request.getInputStream(), getRdfBaseURI(request), format, preserveNodeIds,
+						ProtocolUtil.parseParserSettings(request), contexts);
 				break;
 			case DELETE:
 				format = Rio.getParserFormatForMIMEType(request.getContentType())

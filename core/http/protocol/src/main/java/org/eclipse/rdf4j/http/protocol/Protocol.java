@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.http.protocol;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.TripleTerm;
@@ -129,13 +130,14 @@ public abstract class Protocol {
 	 * Protocol version.
 	 *
 	 * <ul>
+	 * <li>13: since RDF4J 6.2.0</li>
 	 * <li>12: since RDF4J 3.5.0</li>
 	 * <li>11: since RDF4J 3.3.0</li>
 	 * <li>10: since RDF4J 3.1.0</li>
 	 * <li>9: since RDF4J 3.0.0</li>
 	 * </ul>
 	 */
-	public static final String VERSION = "12";
+	public static final String VERSION = "13";
 
 	/**
 	 * Parameter name for the 'subject' parameter of a statement query.
@@ -299,6 +301,15 @@ public abstract class Protocol {
 	 * @since 3.3.0
 	 */
 	public static final String TRANSACTION_SETTINGS_PREFIX = "transaction-setting__";
+
+	/**
+	 * Prefix of the parameters that change how the server parses the data of one upload. The rest of the name is the
+	 * key of a Rio parser setting and the value is {@code true} or {@code false}. Requires protocol version 13.
+	 *
+	 * @see ParserSettingParameters
+	 */
+	@InternalUseOnly
+	public static final String PARSER_SETTINGS_PREFIX = "parser-setting__";
 
 	/**
 	 * Parameter name for the action parameter used in transactions.
