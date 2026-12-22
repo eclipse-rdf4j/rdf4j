@@ -88,6 +88,7 @@ import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
 import org.eclipse.rdf4j.sail.helpers.SlowQuerySupport;
 import org.eclipse.rdf4j.sail.lmdb.RepositoryValueIteration.SourcePull;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeForceableStrategies;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbPhysicalExecutionReceipt;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
@@ -1297,11 +1298,13 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 	/**
 	 * The store whose result cache this evaluation uses: only when the caller asked for it, outside a transaction
-	 * (whose own changes the cache cannot see) and not while explaining a query.
+	 * (whose own changes the cache cannot see), not while explaining a query and not for a forced execution strategy,
+	 * which has to run.
 	 */
 	private LmdbSailStore resultCacheOwner(ExplainTupleExprCapture explanationCapture) {
 		SlowQueryContextHolder.SlowQueryContext context = SlowQueryContextHolder.get();
-		if (context == null || !context.isResultCacheRequested() || explanationCapture != null || isActive()) {
+		if (context == null || !context.isResultCacheRequested() || explanationCapture != null || isActive()
+				|| !LmdbNativeForceableStrategies.isNoForcing(context.getForcedExecutionStrategy())) {
 			return null;
 		}
 		return lmdbStore.getBackingStore();

@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
@@ -1232,6 +1233,7 @@ class ThemeQueryBenchmarkSmokeIT {
 			benchmark.setup();
 			initialized = true;
 			assertBenchmarkQueryCount(benchmark, Theme.MEDICAL_RECORDS, 0, 1);
+			assertExecutedStrategy(benchmark, "packedFtreeAggregate");
 		} finally {
 			if (initialized) {
 				benchmark.tearDown();
@@ -1359,6 +1361,23 @@ class ThemeQueryBenchmarkSmokeIT {
 		} finally {
 			restoreProperty(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY, previous);
 		}
+	}
+
+	/** Runs the benchmark query once more with telemetry and requires the strategy among the routes that ran. */
+	private static void assertExecutedStrategy(ThemeQueryBenchmark benchmark, String strategy) {
+		List<String> routes = new ArrayList<>();
+		benchmark.explainTelemetryTupleExpr().visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				String recorded = node.getStringMetricActual(TelemetryMetricNames.NATIVE_EXECUTION_PATH);
+				if (recorded != null) {
+					routes.addAll(Arrays.asList(recorded.split(" \\| ")));
+				}
+				super.meetNode(node);
+			}
+		});
+		assertTrue(routes.stream().anyMatch(route -> route.equals(strategy) || route.startsWith(strategy + "(")),
+				() -> "Expected the forced strategy " + strategy + " to run; executed routes=" + routes);
 	}
 
 	private static void assertBenchmarkQueryCount(ThemeQueryBenchmark benchmark, Theme theme, int queryIndex,

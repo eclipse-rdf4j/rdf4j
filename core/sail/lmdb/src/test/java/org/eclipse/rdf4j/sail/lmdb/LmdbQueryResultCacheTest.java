@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.io.Serializable;
@@ -38,6 +39,7 @@ import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
@@ -216,6 +218,34 @@ class LmdbQueryResultCacheTest {
 
 		assertThat(stats().stores()).isZero();
 		assertThat(stats().hits()).isZero();
+	}
+
+	@Test
+	void aForcedExecutionStrategyIsNotAnsweredFromTheCache(@TempDir Path nativeDirectory) {
+		repository.shutDown();
+		store = new LmdbStore(nativeDirectory.toFile(),
+				new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true));
+		repository = new SailRepository(store);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.add(VF.createIRI(NS, "p0"), RDF.TYPE, PERSON);
+			connection.add(VF.createIRI(NS, "p1"), RDF.TYPE, PERSON);
+		}
+		String people = "SELECT ?s WHERE { ?s a <" + PERSON + "> }";
+		List<String> cached = evaluate(people, true);
+		assertThat(cached).containsExactlyInAnyOrder(NS + "p0", NS + "p1");
+		assertThat(stats().stores()).isEqualTo(1);
+
+		// A query without DISTINCT offers no DISTINCT kernel; the cached rows must not hide that refusal.
+		assertThatThrownBy(() -> forced(people, "irKernelDistinct")).isInstanceOf(QueryEvaluationException.class)
+				.hasMessageContaining("could not be forced");
+		assertThat(forced(people, "nestedLoop")).containsExactlyInAnyOrderElementsOf(cached);
+		assertThat(stats().hits()).isZero();
+		assertThat(stats().stores()).isEqualTo(1);
+
+		// Both spellings of "no forced strategy" still read the cache.
+		assertThat(forced(people, "NOT_ACTIVATED")).isEqualTo(cached);
+		assertThat(forced(people, "")).isEqualTo(cached);
+		assertThat(stats().hits()).isEqualTo(2);
 	}
 
 	@Test
@@ -528,6 +558,14 @@ class LmdbQueryResultCacheTest {
 		try (RepositoryConnection connection = repository.getConnection()) {
 			SailTupleQuery tupleQuery = (SailTupleQuery) connection.prepareTupleQuery(QueryLanguage.SPARQL, query);
 			tupleQuery.setLmdbResultCacheRequested(cached);
+			return rows(tupleQuery);
+		}
+	}
+
+	private List<String> forced(String query, String strategy) {
+		try (RepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery tupleQuery = hinted(connection, query);
+			tupleQuery.setForcedLmdbExecutionStrategy(strategy);
 			return rows(tupleQuery);
 		}
 	}
