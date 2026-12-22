@@ -450,7 +450,7 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 		System.setProperty(LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, Long.toString(8L << 20));
 		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "true");
 		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
-				// This test requires a dictionary read during the manual fold. An idle asynchronous
+				// This test requires a dictionary read during the fold. An idle asynchronous
 				// retirement pass can acquire the resize barrier even after its producer queue drains.
 				.setAsyncValueCleanup(false)
 				.setDirectAdjacencyEnabled(true)
@@ -496,10 +496,19 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 						writer.remove((IRI) source.lazyValue(tail.neighborAt(0, i)), p, english);
 					}
 				}
-				writer.commit();
+				// Even with eager folding disabled, a large delta can trigger a policy fold
+				// immediately after confirmation, while the writer still owns the dictionary.
+				direct.pauseApplierForTest(true);
+				try {
+					writer.commit();
+					assertThat(direct.publishedStateForTest().base()).isSameAs(old);
+				} finally {
+					direct.pauseApplierForTest(false);
+				}
 				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 				direct.consolidateNowForTest();
 				var next = direct.publishedStateForTest().base();
+				assertThat(next.baseRevision()).isEqualTo(backing.getTripleStore().getDataRevision());
 				var domain = next.keyDomain(ordinal, in);
 				assertThat(domain.pageCount()).isEqualTo(initial.pageCount() - 1);
 				int[] shared = { 0 };
