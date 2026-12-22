@@ -19,8 +19,10 @@ import jdk.jfr.Description;
 import jdk.jfr.Enabled;
 import jdk.jfr.Event;
 import jdk.jfr.EventType;
+import jdk.jfr.FlightRecorder;
 import jdk.jfr.Label;
 import jdk.jfr.Name;
+import jdk.jfr.Registered;
 import jdk.jfr.StackTrace;
 
 /** Once-per-attempt demand evidence, including attempts which never produce a successful result. */
@@ -30,9 +32,20 @@ import jdk.jfr.StackTrace;
 @Category({ "RDF4J", "LMDB" })
 @StackTrace(false)
 @Enabled(false)
+@Registered(false)
 final class NativeAggregateExecutionEvent extends Event {
 
-	private static final EventType TYPE = EventType.getEventType(NativeAggregateExecutionEvent.class);
+	// As in NativeExecutionPhaseEvent, let class initialization finish before registration
+	// so a concurrent recording settings update cannot race the event type lookup.
+	private static final class Registration {
+		private static final EventType TYPE;
+
+		static {
+			FlightRecorder.register(NativeAggregateExecutionEvent.class);
+			TYPE = EventType.getEventType(NativeAggregateExecutionEvent.class);
+		}
+	}
+
 	private static final AtomicLong BOUNDARIES = new AtomicLong();
 
 	public long evaluationId;
@@ -50,7 +63,7 @@ final class NativeAggregateExecutionEvent extends Event {
 	}
 
 	static Descriptor describe(NativeGroupIteration owner, String strategy, NativeAggregatePhysicalPlan plan) {
-		if (!TYPE.isEnabled()) {
+		if (!Registration.TYPE.isEnabled()) {
 			return null;
 		}
 		StringBuilder demands = new StringBuilder();
