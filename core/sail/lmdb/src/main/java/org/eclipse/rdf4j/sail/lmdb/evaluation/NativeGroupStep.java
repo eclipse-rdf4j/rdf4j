@@ -109,6 +109,8 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 	/** Root-host compiles only: one evaluate() is one query evaluation, so generic fallbacks may prepare per call. */
 	boolean rootEvaluationScoped;
 	boolean terminalResultHandoff;
+	/** Whether the entry mapping is the row that an enclosing EXISTS substitutes, so its sub-selects may read it. */
+	boolean substitutedEntry;
 	private GenericSubplanDescriptor genericFallbackDescriptor;
 	NativePrimitiveInputSemantics inputSemantics = NativePrimitiveInputSemantics.NONE;
 	LmdbNativeInteriorPlans.Request consumerRequest;
@@ -895,6 +897,12 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 		return false;
 	}
 
+	private QueryEvaluationStep prepareGeneric(QueryEvaluationContext prepared) {
+		return substitutedEntry && NativeSubstitutedRowStep.containsSubSelect(originalExpr)
+				? NativeSubstitutedRowStep.of(genericFallbackDescriptor, strategy, prepared)
+				: genericFallbackDescriptor.genericPrecompile(strategy, prepared);
+	}
+
 	synchronized QueryEvaluationStep genericStep() {
 		if (genericFallbackDescriptor == null) {
 			genericFallbackDescriptor = GenericSubplanDescriptor.create(originalExpr, strategy, valuePositions);
@@ -902,11 +910,10 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 		if (rootEvaluationScoped && !genericFallbackDescriptor.shareableAcrossEvaluations()) {
 			// Query-scope state (NOW/BNODE/volatiles) present: this is called from evaluate(), and for a root step one
 			// evaluate() is one query evaluation, so compile the pinned snapshot fresh with a per-evaluation scope.
-			return genericFallbackDescriptor.genericPrecompile(strategy,
-					EvaluationScopedQueryEvaluationContext.create(context, strategy));
+			return prepareGeneric(EvaluationScopedQueryEvaluationContext.create(context, strategy));
 		}
 		if (genericStep == null) {
-			genericStep = genericFallbackDescriptor.genericPrecompile(strategy, context);
+			genericStep = prepareGeneric(context);
 		}
 		return genericStep;
 	}
@@ -919,7 +926,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 			return executionContext.genericStep(genericFallbackDescriptor, () -> {
 				QueryEvaluationContext scoped = executionContext
 						.genericContext(context, strategy);
-				return genericFallbackDescriptor.genericPrecompile(strategy, scoped);
+				return prepareGeneric(scoped);
 			});
 		}
 		return genericStep();

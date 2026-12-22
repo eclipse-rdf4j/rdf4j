@@ -371,6 +371,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 	QueryEvaluationStep genericStep;
 	/** Root-host compiles only: one evaluate() is one query evaluation, so generic fallbacks may prepare per call. */
 	boolean rootEvaluationScoped;
+	/** Whether the entry mapping is the row that an enclosing EXISTS substitutes, so its sub-selects may read it. */
+	boolean substitutedEntry;
 	private GenericSubplanDescriptor genericFallbackDescriptor;
 	NativePrimitiveInputSemantics inputSemantics = NativePrimitiveInputSemantics.NONE;
 	LmdbNativeInteriorPlans.Request consumerRequest;
@@ -506,6 +508,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 		this.entryPath = source.entryPath;
 		this.genericStep = sealedProjection == null ? source.genericStep : null;
 		this.rootEvaluationScoped = source.rootEvaluationScoped;
+		this.substitutedEntry = source.substitutedEntry;
 		this.genericFallbackDescriptor = sealedProjection == null ? source.genericFallbackDescriptor : null;
 		this.consumerRequest = source.consumerRequest;
 		this.consumerInput = source.consumerInput;
@@ -896,6 +899,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 				orderSlots, orderAscending, offset, limit, strictCompare, strategy, originalExpr, context, Set.of(),
 				null, null, selectedDistinct);
 		bound.inputSemantics = inputSemantics;
+		bound.substitutedEntry = substitutedEntry;
 		NativeResultStep executable = new NativeResultStep() {
 			@Override
 			public NativeResultCursor evaluateNative(BindingSet bindings) {
@@ -1062,6 +1066,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 		result.snapshotRows = snapshotRows;
 		result.entryPath = entryPath;
 		result.rootEvaluationScoped = rootEvaluationScoped;
+		result.substitutedEntry = substitutedEntry;
 		NativeRowsStep copy = sealedProjection == null ? result
 				: new NativeRowsStep(result, result.arg, sealedProjection);
 		return consumerDistinct ? copy.withConsumerDistinct() : copy;
@@ -1076,6 +1081,12 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 		return false;
 	}
 
+	private QueryEvaluationStep prepareGeneric(QueryEvaluationContext prepared) {
+		return substitutedEntry && NativeSubstitutedRowStep.containsSubSelect(originalExpr)
+				? NativeSubstitutedRowStep.of(genericFallbackDescriptor, strategy, prepared)
+				: genericFallbackDescriptor.genericPrecompile(strategy, prepared);
+	}
+
 	synchronized QueryEvaluationStep genericStep() {
 		if (sealedProjection != null)
 			return sealedProjection.semanticStep();
@@ -1085,11 +1096,10 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 		if (rootEvaluationScoped && !genericFallbackDescriptor.shareableAcrossEvaluations()) {
 			// Query-scope state (NOW/BNODE/volatiles) present: this is called from evaluate(), and for a root step one
 			// evaluate() is one query evaluation, so compile the pinned snapshot fresh with a per-evaluation scope.
-			return genericFallbackDescriptor.genericPrecompile(strategy,
-					EvaluationScopedQueryEvaluationContext.create(context, strategy));
+			return prepareGeneric(EvaluationScopedQueryEvaluationContext.create(context, strategy));
 		}
 		if (genericStep == null) {
-			genericStep = genericFallbackDescriptor.genericPrecompile(strategy, context);
+			genericStep = prepareGeneric(context);
 		}
 		return genericStep;
 	}
@@ -1104,7 +1114,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 			return executionContext.genericStep(genericFallbackDescriptor, () -> {
 				QueryEvaluationContext scoped = executionContext
 						.genericContext(context, strategy);
-				return genericFallbackDescriptor.genericPrecompile(strategy, scoped);
+				return prepareGeneric(scoped);
 			});
 		}
 		return genericStep();

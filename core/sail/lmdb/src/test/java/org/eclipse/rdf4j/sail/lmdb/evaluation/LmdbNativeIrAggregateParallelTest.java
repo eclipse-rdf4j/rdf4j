@@ -37,6 +37,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -48,16 +49,26 @@ import org.eclipse.rdf4j.model.util.Statements;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbFrontierTestAccess;
@@ -586,6 +597,8 @@ class LmdbNativeIrAggregateParallelTest {
 		// The sub-select of a MINUS arm reads the row as well: it removes the row's own ?probe, so nothing is left.
 		accepted.put(pattern + " MINUS " + limited, 0L);
 		accepted.put(pattern + " MINUS { SELECT ?probe WHERE { " + pattern + " } ORDER BY ?probe LIMIT 1 }", 599L);
+		// It does not project ?m, so it removes every ?probe that is a q3 value of any subject: 171 of the 600.
+		accepted.put(pattern + " MINUS { SELECT ?probe WHERE { ?m <" + EX + "q3> ?probe } }", 429L);
 		assertAll(accepted.entrySet().stream().<Executable>map(example -> () -> {
 			String query = "SELECT (COUNT(?v) AS ?c) WHERE { ?s <" + EX + "p> ?m . ?m <" + EX
 					+ "q> ?v . FILTER EXISTS { " + example.getKey() + " FILTER(?probe = ?v) } }";
@@ -602,6 +615,86 @@ class LmdbNativeIrAggregateParallelTest {
 					.as("interpreted: %s", query)
 					.isEqualTo(example.getValue());
 		}));
+	}
+
+	/**
+	 * A value without a native id sends a native sub-select to its ordinary form at run time. Inside an EXISTS body the
+	 * sub-selects of that form read the row by the same rule as the native ones.
+	 */
+	@Test
+	void ordinaryFormOfASubSelectInAnExistsBodyReadsTheProjectedNamesOfTheCurrentRow() throws Exception {
+		String values = "?m <" + EX + "q2> ?value";
+		String own = "?m <" + EX + "q3> ?rank . { SELECT ?m ?value WHERE { " + values
+				+ " } ORDER BY ?value LIMIT 1 }";
+		String all = "?m <" + EX + "q3> ?rank . { SELECT ?value WHERE { " + values + " } ORDER BY ?value LIMIT 1 }";
+		String optional = " OPTIONAL { ?m <" + EX + "q4> ?z }";
+		String union = " } UNION { ?m <" + EX + "q4> ?z }";
+		String group = "SELECT ?m ?z (MAX(?value) AS ?probe) WHERE { ";
+		String rows = "SELECT ?m ?z (?value AS ?probe) WHERE { ";
+		// Without a group the outer sub-select is a projection boundary, which prepares its operand for the row itself.
+		String boundary = "nativeProjectionBoundary";
+		assertAll(
+				() -> assertOrdinaryForm("genericFallback(optionalOnlyBinding)",
+						group + own + optional + " } GROUP BY ?m ?z", 37),
+				() -> assertOrdinaryForm("genericFallback(optionalOnlyBinding)",
+						group + all + optional + " } GROUP BY ?m ?z", 0),
+				() -> assertOrdinaryForm("genericFallback(unrepresentableEntry)",
+						group + "{ " + own + union + " } GROUP BY ?m ?z", 37),
+				() -> assertOrdinaryForm("genericFallback(unrepresentableEntry)",
+						group + "{ " + all + union + " } GROUP BY ?m ?z", 0),
+				() -> assertOrdinaryForm(boundary, rows + own + optional + " }", 37),
+				() -> assertOrdinaryForm(boundary, rows + all + optional + " }", 0),
+				() -> assertOrdinaryForm(boundary, rows + "{ " + own + union + " }", 37),
+				() -> assertOrdinaryForm(boundary, rows + "{ " + all + union + " }", 0));
+	}
+
+	/** Runs the sub-select for a row that binds ?m to a stored subject and ?z to a term that is not stored. */
+	private void assertOrdinaryForm(String path, String subSelect, int expected) throws Exception {
+		TupleExpr root = new SPARQLParser()
+				.parseQuery("SELECT * WHERE { ?m <" + EX + "q> ?v . FILTER EXISTS { { " + subSelect + " } } }", null)
+				.getTupleExpr();
+		List<Exists> conditions = new ArrayList<>();
+		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Exists node) {
+				conditions.add(node);
+			}
+		});
+		TupleExpr body = conditions.getFirst().getSubQuery();
+		List<TupleExpr> operators = new ArrayList<>();
+		body.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (node instanceof TupleExpr operator) {
+					operator.setExecutionSummaryEnabled(true);
+					operators.add(operator);
+				}
+				super.meetNode(node);
+			}
+		});
+		ValueFactory vf = repository.getValueFactory();
+		QueryBindingSet row = new QueryBindingSet();
+		row.addBinding("m", vf.createIRI(EX, "m5_1"));
+		row.addBinding("z", vf.createLiteral("not stored", "en"));
+		List<Integer> probes = new ArrayList<>();
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			LmdbNativeEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(
+					new SailDatasetTripleTermSource(vf, dataset), null, null, 0L, new EvaluationStatistics(), false);
+			QueryEvaluationStep step = strategy.withValuePositions(NativeValuePositionAnalysis.analyze(root),
+					() -> LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(body,
+							new QueryEvaluationContext.Minimal(null), strategy, (NativeLmdbQuerySource) dataset,
+							Set.of("m", "z"), Set.of(), true));
+			assertThat(step).as("native step of %s", subSelect).isNotNull();
+			try (var solutions = step.evaluate(row)) {
+				while (solutions.hasNext()) {
+					probes.add(((Literal) solutions.next().getValue("probe")).intValue());
+				}
+			}
+		}
+		assertThat(operators).as("execution paths of %s", subSelect)
+				.extracting(operator -> operator.getStringMetricActual(LmdbNativeExplain.EXECUTION_PATH))
+				.contains(path);
+		assertThat(probes).as(subSelect).containsExactly(expected);
 	}
 
 	@Test

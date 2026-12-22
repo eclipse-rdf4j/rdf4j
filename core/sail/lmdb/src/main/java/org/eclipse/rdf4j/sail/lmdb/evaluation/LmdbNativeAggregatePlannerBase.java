@@ -1519,7 +1519,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		varNames.addAll(names);
 		return new GenericEvalPlan(GenericSubplanDescriptor.create(expr, strategy), expr.getClass().getSimpleName(),
 				outSlots,
-				outNames, varNames, strategy, context, serviceJoinOperand);
+				outNames, varNames, strategy, context, serviceJoinOperand, entrySubstituted(expr));
 	}
 
 	/** {@code compileTuple} with the island fallback at a decline (M-A1b). */

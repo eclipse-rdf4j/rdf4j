@@ -26,11 +26,13 @@ import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LateralQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
@@ -56,9 +58,10 @@ final class NativeSubstitutedRowStep implements QueryEvaluationStep, LmdbNativeP
 	private final BiFunction<TupleExpr, Set<String>, QueryEvaluationStep> preparation;
 	private final Map<Domain, QueryEvaluationStep> steps = new ConcurrentHashMap<>();
 
-	private NativeSubstitutedRowStep(TupleExpr scope, boolean argumentOnly, LmdbNativeEvaluationStrategy strategy,
+	private NativeSubstitutedRowStep(GenericSubplanDescriptor scope, boolean argumentOnly,
+			LmdbNativeEvaluationStrategy strategy,
 			BiFunction<TupleExpr, Set<String>, QueryEvaluationStep> preparation) {
-		this.scope = GenericSubplanDescriptor.create(scope, strategy);
+		this.scope = scope;
 		this.argumentOnly = argumentOnly;
 		this.strategy = strategy;
 		this.preparation = preparation;
@@ -67,13 +70,23 @@ final class NativeSubstitutedRowStep implements QueryEvaluationStep, LmdbNativeP
 	/** @param preparation prepares the scoped operand, given the names of the row that its sub-selects may read */
 	static QueryEvaluationStep of(TupleExpr operand, LmdbNativeEvaluationStrategy strategy,
 			BiFunction<TupleExpr, Set<String>, QueryEvaluationStep> preparation) {
-		return new NativeSubstitutedRowStep(operand, false, strategy, preparation);
+		return new NativeSubstitutedRowStep(GenericSubplanDescriptor.create(operand, strategy), false, strategy,
+				preparation);
+	}
+
+	/** The described operand on ordinary operators only. */
+	static QueryEvaluationStep of(GenericSubplanDescriptor operand, LmdbNativeEvaluationStrategy strategy,
+			QueryEvaluationContext context) {
+		LmdbNativeEvaluationStrategy ordinary = strategy.genericOnlyView();
+		return new NativeSubstitutedRowStep(operand, false, ordinary,
+				(scoped, exposed) -> ordinary.precompile(scoped, context));
 	}
 
 	/** The argument of a projection, which hides every name of the row that it does not project. */
 	static QueryEvaluationStep argumentOf(Projection projection, LmdbNativeEvaluationStrategy strategy,
 			BiFunction<TupleExpr, Set<String>, QueryEvaluationStep> preparation) {
-		return new NativeSubstitutedRowStep(projection, true, strategy, preparation);
+		return new NativeSubstitutedRowStep(GenericSubplanDescriptor.create(projection, strategy), true, strategy,
+				preparation);
 	}
 
 	/** Whether a sub-select takes part in the rows of the operand. Conditions and remote bodies have their own rows. */
@@ -95,7 +108,7 @@ final class NativeSubstitutedRowStep implements QueryEvaluationStep, LmdbNativeP
 	/**
 	 * Whether a sub-select in the operand can give other rows when the names it projects have values beforehand. It
 	 * cannot when the values only select among the rows that it gives without them: its body joins and filters patterns
-	 * that always bind these names.
+	 * that always bind these names. A LIMIT or OFFSET, which stands above the projection, picks other rows.
 	 */
 	static boolean containsSubSelectWithOwnInput(TupleExpr operand) {
 		if (operand instanceof Projection projection) {
@@ -111,6 +124,9 @@ final class NativeSubstitutedRowStep implements QueryEvaluationStep, LmdbNativeP
 		}
 		if (operand instanceof Service) {
 			return false;
+		}
+		if (operand instanceof Slice && containsSubSelect(operand)) {
+			return true;
 		}
 		for (TupleExpr child : TupleExprs.getChildren(operand)) {
 			if (containsSubSelectWithOwnInput(child)) {

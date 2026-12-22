@@ -693,6 +693,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		groupStep.typeMatrix = typeMatrix;
 		groupStep.alternatives = List.copyOf(alternatives);
 		groupStep.rootEvaluationScoped = rootEvaluationScoped;
+		groupStep.substitutedEntry = entrySubstituted(group);
 		boolean countInput = groupSlots.length == 0 && aggregates.length > 0 && !sawComputedValueCopy
 				&& pendingAggregateExpressions.isEmpty();
 		for (AggregateSpec aggregate : aggregates) {
@@ -1002,6 +1003,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			return null;
 		}
 		rowsStep.rootEvaluationScoped = rootEvaluationScoped;
+		rowsStep.substitutedEntry = entrySubstituted(expr);
 		if (finalTupleResult && projection != null && orderElems.isEmpty() && limit < 0L && offset == 0L
 				&& !distinct && !reduced && pendingAggregateExpressions.isEmpty()) {
 			rowsStep.consumerRequest = LmdbNativeInteriorPlans.request(arg, stepSource, layout,
@@ -1090,8 +1092,12 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			LmdbNativeAggregateCompiler.LEFTJOIN_BARE_FRAGMENTS.incrementAndGet();
 		}
 		NativeLmdbQuerySource stepSource = invocationSource(planValueCatalog.build());
-		return NativeRowsStep.bareFragment(stepSource, arg, layout, sourceSlots, targetNames, strictCompare, strategy,
-				expr, context, optionalOnlyNames);
+		NativeBareRowsStep fragment = NativeRowsStep.bareFragment(stepSource, arg, layout, sourceSlots, targetNames,
+				strictCompare, strategy, expr, context, optionalOnlyNames);
+		if (fragment != null) {
+			fragment.bulk.substitutedEntry = entrySubstituted(expr);
+		}
+		return fragment;
 	}
 
 	private static boolean containsLeftJoin(SlotPlan plan) {

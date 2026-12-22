@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.Difference;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -83,17 +84,19 @@ final class GenericEvalPlan implements SlotPlan {
 	final LmdbNativeEvaluationStrategy strategy;
 	final QueryEvaluationContext compileContext;
 	private final boolean serviceJoinOperand;
+	/** Whether the island is part of an EXISTS body, whose current row is substituted and is no request input. */
+	private final boolean substitutedEntry;
 
 	GenericEvalPlan(GenericSubplanDescriptor descriptor, String nodeName, int[] outSlots, String[] outNames,
 			java.util.Set<String> varNames, LmdbNativeEvaluationStrategy strategy,
 			QueryEvaluationContext compileContext) {
-		this(descriptor, nodeName, outSlots, outNames, varNames, strategy, compileContext, false);
+		this(descriptor, nodeName, outSlots, outNames, varNames, strategy, compileContext, false, false);
 	}
 
 	GenericEvalPlan(GenericSubplanDescriptor descriptor, String nodeName, int[] outSlots, String[] outNames,
 			java.util.Set<String> varNames, LmdbNativeEvaluationStrategy strategy,
 			QueryEvaluationContext compileContext,
-			boolean serviceJoinOperand) {
+			boolean serviceJoinOperand, boolean substitutedEntry) {
 		this.descriptor = descriptor;
 		this.materializedDifference = descriptor.pinnedExpr() instanceof Difference difference
 				&& MinusQueryEvaluationStep.materializationSelected(difference) ? difference : null;
@@ -109,6 +112,7 @@ final class GenericEvalPlan implements SlotPlan {
 		this.strategy = strategy;
 		this.compileContext = compileContext;
 		this.serviceJoinOperand = serviceJoinOperand;
+		this.substitutedEntry = substitutedEntry;
 	}
 
 	@Override
@@ -285,6 +289,8 @@ final class GenericEvalPlan implements SlotPlan {
 	 */
 	private QueryBindingSet snapshotInput(RowState row) {
 		QueryBindingSet input = new QueryBindingSet(row.base);
+		QueryBindingSet siblings = substitutedEntry && !BindingSetOrigin.isTrackedInput(input) ? new QueryBindingSet()
+				: null;
 		long extra = row.boundMask() & ~row.baseBindingMask;
 		String[] slotNames = row.layout.slotNames();
 		while (extra != 0L) {
@@ -293,9 +299,26 @@ final class GenericEvalPlan implements SlotPlan {
 			Value value = row.source.lazyValue(row.slots[slot], row.layout.positionMask(slot));
 			if (value != null) {
 				input.setBinding(slotNames[slot], value);
+				if (siblings != null && (row.lexicalInputMask & 1L << slot) == 0L) {
+					siblings.setBinding(slotNames[slot], value);
+				}
 			}
 		}
+		if (siblings != null && !input.isEmpty()) {
+			// The names of the substituted row keep an unknown origin, as in withoutRequestAuthority.
+			BindingSetOrigin.set(input, BindingSetOrigin.of(BindingSetOrigin.requestInput(siblings)));
+		}
 		return input;
+	}
+
+	/**
+	 * The island is prepared as a tree of its own, and the entry of such a tree takes a mapping of untracked origin for
+	 * the request's input, which every sub-select may read. The row that an EXISTS substitutes is no such input: a
+	 * sub-select that does not project one of its names has a different variable of that name.
+	 */
+	private BindingSet withoutRequestAuthority(BindingSet input) {
+		return !substitutedEntry || input.isEmpty() || BindingSetOrigin.isTrackedInput(input) ? input
+				: BindingSetOrigin.with(input, BindingSetOrigin.of(input));
 	}
 
 	private BindingSet materializedInput(RowState row) {
@@ -303,7 +326,7 @@ final class GenericEvalPlan implements SlotPlan {
 		// LATERAL/EXISTS frame substitute bindings into the operands, even if a sibling uses the same name.
 		long extra = row.lexicalInputMask & row.boundMask() & ~row.baseBindingMask;
 		if (extra == 0L) {
-			return NativeEntryBindings.snapshot(row.base);
+			return withoutRequestAuthority(NativeEntryBindings.snapshot(row.base));
 		}
 		QueryBindingSet input = NativeEntryBindings.copyValues(row.base);
 		while (extra != 0L) {
@@ -312,7 +335,7 @@ final class GenericEvalPlan implements SlotPlan {
 			String name = row.layout.slotName(slot);
 			input.setBinding(name, row.view.getValue(name));
 		}
-		return input;
+		return withoutRequestAuthority(input);
 	}
 
 	long idOfOrIntern(RowState row, Value value, int targetSlot) {
