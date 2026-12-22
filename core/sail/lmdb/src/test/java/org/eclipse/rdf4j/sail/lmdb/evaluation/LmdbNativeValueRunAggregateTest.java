@@ -686,6 +686,21 @@ class LmdbNativeValueRunAggregateTest {
 				assertThat(new HashSet<>(labels)).hasSize(4097);
 				assertThat(labels.stream().filter("HeLmEt4096"::equals).count()).isEqualTo(2);
 			}
+			// One folded trigram spans two batches. Case-sensitive matching must still check the literal.
+			for (String expression : List.of("LCASE(STR(?label))", "STR(?label)")) {
+				String query = "SELECT ?label WHERE { ?item <urn:label> ?label FILTER(CONTAINS("
+						+ expression + ", 'hel')) }";
+				try (var result = actual.prepareTupleQuery(query).evaluate()) {
+					var labels = result.stream().map(row -> row.getValue("label").stringValue()).toList();
+					boolean folded = expression.startsWith("LCASE");
+					assertThat(labels).hasSize(folded ? 4103 : 5);
+					assertThat(labels.stream().filter("HeLmEt4096"::equals).count()).isEqualTo(folded ? 2 : 0);
+					assertThat(labels.stream().filter(value -> value.startsWith("hel elm")).count()).isEqualTo(5);
+				}
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(query)
+						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			}
 			String count = "SELECT (COUNT(*) AS ?n)" + body;
 			assertThat(languageCount(actual, count)).isEqualTo(4098);
 			for (String query : List.of(select, select + " LIMIT 1")) {

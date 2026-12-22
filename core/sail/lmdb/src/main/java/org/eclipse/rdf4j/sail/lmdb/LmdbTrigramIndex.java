@@ -437,7 +437,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			a = b;
 			b = last;
 		}
-		return anchors > 1 ? new Batches(large, anchors, checkpoint) : this.anchors.candidates(needle, checkpoint);
+		if (anchors < 2) {
+			var longer = this.anchors.candidates(needle, checkpoint);
+			if (longer != null || anchors == 0) {
+				return longer;
+			}
+		}
+		// Even a single complete folded posting bounds the residual scan. The driver
+		// still removes duplicate IDs across segments before the original filter runs.
+		return new Batches(large, anchors, checkpoint);
 	}
 
 	// Additional grams are optional constraints. Prefer the smallest complete input batches.

@@ -575,6 +575,51 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void singleCompleteTrigramStreamsPastOneBatch() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account);
+				var changed = LmdbTrigramIndex.create(account)) {
+			char[] text = "CoMx".toCharArray();
+			for (int i = 1; i <= 8193; i++) {
+				index.add(i, text, text.length, 2);
+			}
+			index.add(1, text, text.length, 1);
+			assertArrayEquals(new long[0], index.candidates("ǥcom", true));
+			for (String needle : List.of("com", "CoM", "comǥ")) {
+				boolean lower = !needle.equals("CoM");
+				assertNull(index.candidates(needle, lower));
+				var stream = index.candidateBatches(needle, lower, null);
+				assertNotNull(stream, needle);
+				long[] batch = new long[4096];
+				boolean[] seen = new boolean[8194];
+				int count = 0;
+				for (int n; (n = stream.applyAsInt(batch)) != 0;) {
+					assertTrue(n > 0);
+					for (int j = 0; j < n; j++) {
+						int id = Math.toIntExact(batch[j]);
+						assertTrue(id > 0 && id <= 8193);
+						assertFalse(seen[id]);
+						seen[id] = true;
+						count++;
+					}
+				}
+				// The unsupported suffix needs residual verification even with complete ID coverage.
+				assertEquals(8193, count);
+			}
+			changed.merge(index);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				changed.add(8194, text, text.length, 1);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			assertNull(changed.candidateBatches("com", true, null));
+			assertNotNull(index.candidateBatches("com", true, null));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void saturatedFoldedIntersectionSurvivesSegmentBoundariesAndRefusal() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var base = LmdbTrigramIndex.create(account);
