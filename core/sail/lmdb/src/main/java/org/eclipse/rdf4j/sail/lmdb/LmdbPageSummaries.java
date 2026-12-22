@@ -563,19 +563,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				continue;
 			}
 			if (stable) {
-				// Splits and merges affect page boundaries but leave logical root extrema and tag counts intact.
-				target.min = source.min;
-				target.max = source.max;
-				if (source.characters != null) {
-					target.characters = source.characters.retain();
-					target.bytes += target.characters.bytes();
-					bytes += target.characters.bytes();
-				}
-				if (source.languages != null) {
-					target.languages = source.languages.retain();
-					target.bytes += target.languages.bytes();
-					bytes += target.languages.bytes();
-				}
+				retainPredicateFacts(source, target);
 			}
 			long reads = worker == null ? 0 : worker.dictionaryReads();
 			var merger = new Merger(target, domain, worker, scratch);
@@ -635,7 +623,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					merger.discardAdjustment();
 				}
 			}
-			if (source != null && target.characters == null
+			if (source != null && target.characters == null && target.changes == null
 					&& direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
 				target.changes = LmdbLexicalChanges.fold(source, prefix, predicate, account);
 				if (target.changes != null) {
@@ -710,6 +698,27 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return table;
 	}
 
+	// Repartitioning unchanged weighted roots or filling missing pages changes only physical facts.
+	private void retainPredicateFacts(Plane source, Plane target) {
+		target.min = source.min;
+		target.max = source.max;
+		long retained = 0;
+		if (source.characters != null) {
+			target.characters = source.characters.retain();
+			retained += target.characters.bytes();
+		}
+		if (source.languages != null) {
+			target.languages = source.languages.retain();
+			retained += target.languages.bytes();
+		}
+		if (source.changes != null) {
+			target.changes = source.changes.retain();
+			retained += target.changes.bytes();
+		}
+		target.bytes += retained;
+		bytes += retained;
+	}
+
 	private void complete(LmdbInMemoryAdjacencyIndex base, LmdbPageSummaries old, LmdbLexicalAccumulator worker) {
 		long[] scratch = new long[IRI_WORDS];
 		for (int slot = 0; slot < planes.length; slot++) {
@@ -726,6 +735,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 					missingPages += domain.pageCount();
 				}
 				continue;
+			}
+			if (source != null) {
+				retainPredicateFacts(source, target);
 			}
 			var merger = new Merger(target, domain, worker, scratch);
 			for (int page = 0; page < target.pages;) {

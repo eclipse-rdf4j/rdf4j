@@ -30,12 +30,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	private static final int DIRECTORY_LIMIT = 2 * BATCH_SIZE;
 	private final LmdbCharacterSummary original;
 	private final long[] keys;
-	private final Charge charge;
+	private final LmdbAdjacencySharedCharge charge;
 
 	private LmdbLexicalChanges(LmdbCharacterSummary original, long[] keys, Charge charge) {
+		this.charge = new LmdbAdjacencySharedCharge(charge);
 		this.original = original.retain();
 		this.keys = keys;
-		this.charge = charge;
 	}
 
 	private static LmdbCharacterSummary postings(Plane source) {
@@ -82,10 +82,16 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return original.bytes() + charge.bytes();
 	}
 
+	LmdbLexicalChanges retain() {
+		charge.retain();
+		return this;
+	}
+
 	@Override
 	public void close() {
-		original.close();
-		charge.close();
+		if (charge.releaseLast()) {
+			original.close();
+		}
 	}
 
 	private static long[] collect(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, int capacity,

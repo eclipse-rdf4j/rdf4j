@@ -444,6 +444,69 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	@Test
+	void completingMissingPagesPreservesPredicateFactsAndPostingCorrections() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
+		when(base.predicateCatalog()).thenReturn(catalog);
+		when(catalog.size()).thenReturn(1L);
+		var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		var empty = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		for (int plane = 0; plane < 4; plane++) {
+			when(base.keyDomain(0, plane)).thenReturn(plane == 1 ? domain : empty);
+		}
+		when(domain.pageCount()).thenReturn(2L);
+		var worker = mock(LmdbLexicalAccumulator.class);
+		long literal = ValueIds.createId(ValueIds.T_LITERAL, 3);
+		when(worker.accept(literal, 1L)).thenReturn(true);
+		doAnswer(call -> {
+			long[] words = call.getArgument(0);
+			words[1] = 1;
+			return null;
+		}).when(worker).write(any(long[].class), eq(0));
+		for (boolean corrected : new boolean[] { false, true }) {
+			var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
+			when(domain.pageCursor(1, 2)).thenReturn(cursor);
+			when(cursor.advance()).thenReturn(true, false);
+			when(cursor.quads()).thenReturn(1L);
+			when(cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL)).thenReturn(1L);
+			when(cursor.roots()).thenReturn(1);
+			when(cursor.rootAt(0)).thenReturn(literal);
+			when(cursor.rootQuadCount(0)).thenReturn(1L);
+			var old = LmdbPageSummaries.create(1, account);
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[1] = 1;
+			assertThat(old.install(1, 2, 0, words, 0)).isTrue();
+			old.missingPages = 1;
+			var source = old.plane(1);
+			source.characters = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
+			source.characters.enableTrigrams(account);
+			if (corrected) {
+				source.changes = LmdbLexicalChanges.fold(source, mock(LmdbAdjacencyOverlaySet.class), PREDICATE,
+						account);
+				source.characters.close();
+				source.characters = null;
+				assertThat(source.changes).isNotNull();
+			} else {
+				source.min = 1;
+				source.max = 2;
+				source.languages = LmdbLanguageHistogram.create(account, MemoryKind.JAVA_METADATA);
+			}
+			try (var completed = LmdbPageSummaries.completed(base, old, worker, account)) {
+				assertThat(completed).isNotNull();
+				assertThat(completed.missingPages).isZero();
+				var repaired = completed.plane(1);
+				assertThat(repaired.characters).isSameAs(source.characters);
+				assertThat(repaired.languages).isSameAs(source.languages);
+				assertThat(repaired.changes).isSameAs(source.changes);
+				assertThat(repaired.min).isEqualTo(source.min);
+				assertThat(repaired.max).isEqualTo(source.max);
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void foldSharesAlignedBlocksAndRepacksShiftedPagesWithoutReusingHoles(@TempDir File directory) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		var previous = mock(LmdbInMemoryAdjacencyIndex.class);
