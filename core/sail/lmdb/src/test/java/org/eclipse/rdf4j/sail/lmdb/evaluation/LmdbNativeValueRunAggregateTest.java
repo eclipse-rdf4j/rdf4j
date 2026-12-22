@@ -750,6 +750,9 @@ class LmdbNativeValueRunAggregateTest {
 				actual.add(p, p, value);
 				actual.add(p, p, value, p);
 			}
+			actual.add(p, p, vf.createLiteral("İom", "en"));
+			actual.add(p, p, vf.createLiteral("xİm", "en"));
+			actual.add(p, p, vf.createLiteral("Klm", "en"));
 			actual.add(p, vf.createIRI("urn:type"), vf.createIRI("urn:company"));
 			actual.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
@@ -775,6 +778,21 @@ class LmdbNativeValueRunAggregateTest {
 				assertThat(languageCount(actual, query)).as(needle)
 						.isEqualTo(needle.equals("zxyzzq") ? 2 : needle.equals("zzqzxy") ? 4 : 0);
 			}
+			String folded = "CONTAINS(LCASE(STR(?o)), 'com')";
+			assertThat(languageCount(actual, template.formatted(folded))).isEqualTo(81002);
+			assertThat(actual.prepareTupleQuery(template.formatted(folded))
+					.explain(Explanation.Level.Telemetry)
+					.toString()).contains("predicateTrigramCountsActual=1")
+							.doesNotContain("lexicalCandidateScansActual=", "dictionaryBatchRootsActual=");
+			assertThat(languageCount(actual, template.formatted(folded + " && LANG(?o) = 'fr'"))).isZero();
+			assertThat(languageCount(actual, template.formatted(folded.replace("'com'", "'Com'")))).isZero();
+			for (var text : List.of("iom", "xim")) {
+				String expanded = template.formatted(folded.replace("com", text));
+				assertThat(languageCount(actual, expanded)).isZero();
+				assertThat(actual.prepareTupleQuery(expanded).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("predicateTrigramCountsActual=");
+			}
+			assertThat(languageCount(actual, template.formatted(folded.replace("com", "klm")))).isEqualTo(1);
 			String lower = "CONTAINS(LCASE(STR(?o)), 'helmet')";
 			String count = template.formatted(lower);
 			assertThat(languageCount(actual, count)).isEqualTo(4);

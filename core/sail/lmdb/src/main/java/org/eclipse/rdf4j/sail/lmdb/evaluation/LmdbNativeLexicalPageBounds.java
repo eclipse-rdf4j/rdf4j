@@ -436,6 +436,9 @@ final class LmdbNativeLexicalPageBounds {
 		var recipe = !bySubject && input.filterMask == 1L << slot
 				? LmdbNativeLexicalCandidates.recipe(input.filter, slot)
 				: null;
+		if (trigram == 0 && recipe != null) {
+			trigram = LmdbNativeLexicalCandidates.foldedCountKey(input.filter, recipe);
+		}
 		if (recipe == null && !postings && trigram == 0 && measure == null && languages == null
 				&& (predicate == null || bySubject && predicate.iriPrefix() == null)) {
 			return null;

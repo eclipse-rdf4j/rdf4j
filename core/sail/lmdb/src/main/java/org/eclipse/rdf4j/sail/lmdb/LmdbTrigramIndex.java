@@ -19,9 +19,9 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 
 /**
- * Case-sensitive triples, single-dot patterns and folded candidate lists. Blocks follow the immutable predicate
- * snapshot. A private builder writes its own blocks. Combining workers or starting a fold shares blocks until the first
- * write.
+ * Case-sensitive triples, single-dot patterns and folded counts with optional candidate lists. Blocks follow the
+ * immutable predicate snapshot. A private builder writes its own blocks. Combining workers or starting a fold shares
+ * blocks until the first write.
  */
 final class LmdbTrigramIndex implements AutoCloseable {
 	private static final int ASCII_LETTERS = 52;
@@ -149,6 +149,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (!compatible) {
 			return -1;
 		}
+		// The 0x5 prefix is outside the three-scalar key space and below learned literals.
+		// The low three bytes hold a lowercase ASCII trigram in reading order.
+		if ((key >>> 24) == 0x5000_0000_00L) {
+			int a = (int) (key >>> 16 & 255) - 'a';
+			int b = (int) (key >>> 8 & 255) - 'a';
+			int c = (int) (key & 255) - 'a';
+			return (a | b | c) < 0 || a >= 26 || b >= 26 || c >= 26 ? -1
+					: foldedBase + (a * foldedWidth + b) * foldedWidth + c;
+		}
 		long packed = key < 0 ? key & Long.MAX_VALUE : key - 1;
 		int first = letter((int) (packed >>> 42));
 		int last = letter((int) (packed & 0x1fffff));
@@ -227,12 +236,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			first = second;
 			second = last;
 			prev = c;
-			// A removal may leave a false positive. The reader validates visibility and the full expression.
+			int right = folded(c);
+			if ((left | mid | right) >= 0) {
+				mark(foldedBase + (left * foldedWidth + mid) * foldedWidth + right, id, delta);
+			}
 			if (delta > 0) {
-				int right = folded(c);
-				if ((left | mid | right) >= 0) {
-					mark(foldedBase + (left * foldedWidth + mid) * foldedWidth + right, id, 1);
-				}
 				// Three positional projections retain the two known scalars. Unlike regex dot,
 				// the omitted scalar may also be a line terminator or an indexed letter.
 				if (left != BEFORE_START) {
@@ -246,9 +254,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 						mark(pair(2, mid, right), id, 1);
 					}
 				}
-				left = mid;
-				mid = right;
 			}
+			left = mid;
+			mid = right;
 		}
 	}
 
@@ -495,7 +503,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private void mark(int index, long id, long delta) {
 		int slot = index & (WIDTH - 1);
 		int page = index >>> SHIFT;
-		if (index >= foldedBase && blocks[page] != null && blocks[page].sizes[slot] < 0) {
+		if (index >= wildcardBase && blocks[page] != null && blocks[page].sizes[slot] < 0) {
 			return;
 		}
 		Block block = writable(page);
@@ -503,11 +511,17 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return;
 		}
 		block.seen[slot] = stamp;
+		// Saturation and removals can invalidate enumeration without invalidating a
+		// weighted total. Positional wildcard lists carry no exact count.
+		if (index < wildcardBase) {
+			block.counts[slot] += delta;
+		}
 		if (index >= foldedBase) {
-			block.record(slot, id, index < wildcardBase ? batchLimit : 1);
+			if (delta > 0 && block.sizes[slot] >= 0) {
+				block.record(slot, id, index < wildcardBase ? batchLimit : 1);
+			}
 			return;
 		}
-		block.counts[slot] += delta;
 		if (block.counts[slot] == 0) {
 			block.sizes[slot] = 0;
 		} else if (delta > 0) {

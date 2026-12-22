@@ -15,6 +15,7 @@ import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
@@ -133,6 +134,35 @@ final class LmdbNativeLexicalCandidates {
 				Kind.CONTAINS, needle);
 		var recipe = stored == null || stored.slot() != slot ? null : stored.recipe();
 		return recipe != null && recipe.mode() != CaseMode.UPPER && recipe.supportsDefaultLocale() ? recipe : null;
+	}
+
+	// A candidate recipe can also come from a conjunct. Its count can replace the whole
+	// FILTER only for the direct CONTAINS(LCASE(STR(?o)), constant) expression.
+	static long foldedCountKey(NativeBooleanFilter filter, Recipe recipe) {
+		if (recipe.mode() != CaseMode.LOWER || recipe.needle().length() != 3) {
+			return 0;
+		}
+		filter = LmdbNativeStructuralPlan.inspect(filter);
+		if (filter instanceof FragmentTruthFilter fragment) {
+			filter = fragment.exactFilter();
+		}
+		if (!(filter instanceof LmdbNativeCompiledBoolean scalar)
+				|| !(scalar.scalarPlan().expression() instanceof FunctionCall contains)
+				|| !(contains.getArgs().getFirst() instanceof FunctionCall lower)
+				|| !(lower.getArgs().getFirst() instanceof Str)) {
+			return 0;
+		}
+		// English and root lowercase can expand dotted capital I to i plus a combining
+		// dot. A following letter would no longer be adjacent. Keep residual evaluation.
+		long key = 0x5000_0000_00L;
+		for (int i = 0; i < 3; i++) {
+			char c = recipe.needle().charAt(i);
+			if (c < 'a' || c > 'z' || c == 'i' && i < 2) {
+				return 0;
+			}
+			key = key << 8 | c;
+		}
+		return key;
 	}
 
 	static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row) {

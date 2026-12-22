@@ -53,6 +53,31 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void foldedCountsSurviveSaturationAndSignedEdits() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long com = 0x5000_0000_0063_6f6dL;
+		char[] label = "CoMcom".toCharArray();
+		try (var original = LmdbTrigramIndex.create(account, 0);
+				var second = LmdbTrigramIndex.create(account, 0);
+				var merged = LmdbTrigramIndex.create(account, 0)) {
+			for (int i = 1; i <= 65537; i++) {
+				original.add(i, label, label.length, 2);
+			}
+			assertNull(original.candidates("com", true));
+			assertEquals(131074, original.count(com));
+			second.add(70000, "COM".toCharArray(), 3, 5);
+			merged.merge(original);
+			merged.merge(second);
+			assertEquals(131079, merged.count(com));
+			merged.add(70000, "COM".toCharArray(), 3, -5);
+			merged.add(1, label, label.length, -1);
+			assertEquals(131073, merged.count(com));
+			assertEquals(131074, original.count(com));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void sampledBuildersShedLargePostingsBeforeLosingRareKeys() {
 		var account = new LmdbAdjacencyMemoryAccount(4L << 20);
 		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL / 32)) {
