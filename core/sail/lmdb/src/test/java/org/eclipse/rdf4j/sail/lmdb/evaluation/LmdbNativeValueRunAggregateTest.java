@@ -672,6 +672,26 @@ class LmdbNativeValueRunAggregateTest {
 							.contains("lexicalCandidateScansActual=1", "predicatePostingCountsActual=1");
 				}
 			}
+			// The incoming changes fit one verification batch even with earlier corrections.
+			// Include an unrelated predicate and a replacement with a nonmatching label.
+			var unrelated = vf.createIRI("urn:unrelated");
+			actual.begin();
+			actual.remove(item, label, vf.createLiteral("Helmet new 1", "en"));
+			for (int i = 0; i < 300; i++) {
+				actual.add(item, label, vf.createLiteral((i % 2 == 0 ? "Helmet " : "Sled ") + i, "en"));
+				actual.add(item, unrelated, vf.createLiteral("Helmet unrelated " + i, "en"));
+			}
+			actual.commit();
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			for (boolean fold : List.of(false, true)) {
+				if (fold) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				}
+				assertThat(languageCount(actual, count)).isEqualTo(4102 - 1 + 150);
+				assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+						.as("large mixed overlay, folded %s", fold)
+						.contains("lexicalCandidateScansActual=1", "predicatePostingCountsActual=1");
+			}
 		} finally {
 			repository.shutDown();
 		}

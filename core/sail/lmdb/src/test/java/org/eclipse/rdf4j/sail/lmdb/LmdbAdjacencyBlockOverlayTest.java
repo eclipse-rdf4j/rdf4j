@@ -102,6 +102,19 @@ class LmdbAdjacencyBlockOverlayTest {
 			when(excessive.latestRowCount()).thenReturn(255);
 			assertThat(LmdbLexicalChanges.batches(folded, excessive, 130, "helmet", true, null)).isNull();
 			assertThat(LmdbLexicalChanges.fold(folded, excessive, 130, account)).isNull();
+
+			// The previous two IDs count towards the caller's 4096-ID scratch, even if
+			// one might turn out to be duplicated. Reject before allocating or collecting.
+			var tooManyKeys = mock(LmdbAdjacencyOverlaySet.class);
+			when(tooManyKeys.latestRowCount()).thenReturn(5000);
+			when(tooManyKeys.latestRowCount(plane, 130, null)).thenReturn(4095);
+			assertThat(LmdbLexicalChanges.batches(folded, tooManyKeys, 130, "helmet", true, null)).isNull();
+			assertThat(LmdbLexicalChanges.fold(folded, tooManyKeys, 130, account)).isNull();
+			var tooManyRows = mock(LmdbAdjacencyOverlaySet.class);
+			when(tooManyRows.latestRowCount()).thenReturn(8193);
+			assertThat(LmdbLexicalChanges.batches(folded, tooManyRows, 130, "helmet", true, null)).isNull();
+			assertThat(LmdbLexicalChanges.fold(folded, tooManyRows, 130, account)).isNull();
+			verify(tooManyRows, never()).latestRowCount(plane, 130, null);
 		} finally {
 			overlays.release();
 		}

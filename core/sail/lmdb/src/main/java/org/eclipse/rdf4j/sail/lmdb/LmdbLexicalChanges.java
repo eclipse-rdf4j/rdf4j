@@ -23,8 +23,11 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
  * expression against its own dictionary. No count, weight or literal classification survives through this route.
  */
 final class LmdbLexicalChanges implements AutoCloseable {
-	// Bound total directory work before walking even unrelated rows.
-	private static final int LIMIT = 256;
+	// Small overlays need only one pass. For larger ones, bound both directory work (including
+	// unrelated edits) and the number of corrections emitted in the first 4096-ID batch.
+	private static final int SINGLE_PASS = 256;
+	private static final int BATCH_SIZE = 4096;
+	private static final int DIRECTORY_LIMIT = 2 * BATCH_SIZE;
 	private final LmdbCharacterSummary original;
 	private final long[] keys;
 	private final Charge charge;
@@ -39,9 +42,17 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return source.changes == null ? source.characters : source.changes.original;
 	}
 
-	private static int capacity(Plane source, LmdbAdjacencyOverlaySet rows) {
+	private static int capacity(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, Runnable checkpoint) {
 		int previous = source.changes == null ? 0 : source.changes.keys.length;
-		return rows.latestRowCount() > LIMIT - previous ? -1 : previous + rows.latestRowCount();
+		int total = rows.latestRowCount();
+		if (total > DIRECTORY_LIMIT) {
+			return -1;
+		}
+		if (total <= SINGLE_PASS - previous) {
+			return previous + total;
+		}
+		int incoming = rows.latestRowCount(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate, checkpoint);
+		return incoming == 0 || incoming > BATCH_SIZE - previous ? -1 : previous + incoming;
 	}
 
 	static LmdbLexicalChanges fold(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
@@ -50,7 +61,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (index == null || !index.hasTrigrams()) {
 			return null;
 		}
-		int capacity = capacity(source, rows);
+		int capacity = capacity(source, rows, predicate, null);
 		if (capacity < 0) {
 			return null;
 		}
@@ -60,7 +71,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return null;
 		}
 		try {
-			return new LmdbLexicalChanges(index, collect(source, rows, predicate, capacity), charge);
+			return new LmdbLexicalChanges(index, collect(source, rows, predicate, capacity, null), charge);
 		} catch (RuntimeException | Error failure) {
 			charge.close();
 			throw failure;
@@ -77,14 +88,19 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		charge.close();
 	}
 
-	private static long[] collect(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, int capacity) {
+	private static long[] collect(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, int capacity,
+			Runnable checkpoint) {
 		long[] changed = new long[capacity];
 		int[] count = { 0 };
 		if (source.changes != null) {
 			count[0] = source.changes.keys.length;
 			System.arraycopy(source.changes.keys, 0, changed, 0, count[0]);
 		}
+		boolean poll = checkpoint != null && rows.latestRowCount() > SINGLE_PASS;
 		rows.forEachLatestRow((generation, generationIndex, row) -> {
+			if (poll) {
+				checkpoint.run();
+			}
 			if (generation.rowPlaneAt(row) == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 					&& generation.rowPredicateAt(row) == predicate) {
 				changed[count[0]++] = generation.rowKeyAt(row);
@@ -106,7 +122,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (index == null || rows == null && source.changes == null) {
 			return null;
 		}
-		int capacity = rows == null ? 0 : capacity(source, rows);
+		int capacity = rows == null ? 0 : capacity(source, rows, predicate, checkpoint);
 		if (capacity < 0) {
 			return null;
 		}
@@ -115,7 +131,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (first == null && batches == null) {
 			return null;
 		}
-		long[] changed = rows == null ? source.changes.keys : collect(source, rows, predicate, capacity);
+		long[] changed = rows == null ? source.changes.keys : collect(source, rows, predicate, capacity, checkpoint);
 		return new ToIntFunction<>() {
 			private boolean pending = true;
 			private long[] single = first;
