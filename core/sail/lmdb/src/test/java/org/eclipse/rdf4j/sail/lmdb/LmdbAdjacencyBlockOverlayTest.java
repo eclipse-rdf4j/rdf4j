@@ -64,6 +64,51 @@ class LmdbAdjacencyBlockOverlayTest {
 	}
 
 	@Test
+	void foldedPostingsKeepOnlyOneCorrectionPerChangedKey() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		long first = ValueIds.createId(ValueIds.T_LITERAL, 57);
+		long second = ValueIds.createId(ValueIds.T_LITERAL, 58);
+		var update = generation(1, first, second);
+		when(update.rowPlaneAt(anyInt())).thenReturn(plane);
+		var overlays = indexed(update);
+		var header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+		header[1] = 1;
+		try (var next = LmdbPageSummaries.create(1, account)) {
+			assertThat(next.install(plane, 1, 0, header, 0)).isTrue();
+			var folded = next.plane(plane);
+			try (var initial = LmdbPageSummaries.create(1, account)) {
+				assertThat(initial.install(plane, 1, 0, header, 0)).isTrue();
+				var source = initial.plane(plane);
+				var kind = LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH;
+				source.characters = LmdbCharacterSummary.create(account, kind);
+				source.characters.enableTrigrams(account);
+				source.characters.add(first, "helmet".toCharArray(), 6, 6, 1);
+				long held = account.totalChargedBytes();
+				account.refuseKindForTest(kind);
+				assertThat(LmdbLexicalChanges.fold(source, overlays, 130, account)).isNull();
+				account.clearRefusalForTest();
+				assertThat(account.totalChargedBytes()).isEqualTo(held);
+				folded.changes = LmdbLexicalChanges.fold(source, overlays, 130, account);
+				assertThat(folded.changes).isNotNull();
+			}
+			var ids = new long[4096];
+			var stream = LmdbLexicalChanges.batches(folded, overlays, 130, "helmet", true, null);
+			assertThat(stream.applyAsInt(ids)).isEqualTo(2);
+			assertThat(ids[0]).isEqualTo(first);
+			assertThat(ids[1]).isEqualTo(second);
+			assertThat(stream.applyAsInt(ids)).isZero();
+			var excessive = mock(LmdbAdjacencyOverlaySet.class);
+			when(excessive.latestRowCount()).thenReturn(255);
+			assertThat(LmdbLexicalChanges.batches(folded, excessive, 130, "helmet", true, null)).isNull();
+			assertThat(LmdbLexicalChanges.fold(folded, excessive, 130, account)).isNull();
+		} finally {
+			overlays.release();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void interleavedEditsVisitTheOldBlockOnceAndKeepItsSnapshot() {
 		long[] even = new long[32];
 		long[] odd = new long[33];

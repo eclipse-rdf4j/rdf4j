@@ -654,6 +654,24 @@ class LmdbNativeValueRunAggregateTest {
 					.containsExactly("5", "4092");
 			assertThat(actual.prepareTupleQuery(distinctGroups).explain(Explanation.Level.Telemetry).toString())
 					.doesNotContain("predicateLanguageGroupsActual=");
+
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			for (int n = 1; n <= 2; n++) {
+				actual.begin();
+				actual.add(item, label, vf.createLiteral("Helmet new " + n, "en"));
+				actual.add(item, label, vf.createLiteral("HeLmEt" + n, "de"), graph);
+				actual.commit();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				for (boolean fold : List.of(false, true)) {
+					if (fold) {
+						AdjacencyEngagementTestAccess.foldHead(store);
+					}
+					assertThat(languageCount(actual, count)).isEqualTo(4098 + 2 * n);
+					assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+							.as("streamed search, commit %s, folded %s", n, fold)
+							.contains("lexicalCandidateScansActual=1", "predicatePostingCountsActual=1");
+				}
+			}
 		} finally {
 			repository.shutDown();
 		}
@@ -695,6 +713,8 @@ class LmdbNativeValueRunAggregateTest {
 			actual.add(item, sector, company, company);
 			actual.add(item, sector, other);
 			actual.add(other, sector, company);
+			var added = vf.createLiteral("Helmet visor", "en");
+			actual.add(item, vf.createIRI("urn:unrelated"), added);
 			actual.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String body = " WHERE { ?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
@@ -752,6 +772,38 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
 					.contains("lexicalCandidateScansActual=1", "lexicalCandidateIdsActual=2",
 							"predicatePostingCountsActual=1");
+
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			try (var pinned = repository.getConnection()) {
+				pinned.begin(IsolationLevels.SNAPSHOT);
+				assertThat(languageCount(pinned, count)).isEqualTo(2);
+				actual.begin();
+				actual.add(other, label, match);
+				actual.add(other, label, added);
+				actual.add(item, label, vf.createLiteral("unrelated"));
+				actual.commit();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				assertThat(languageCount(actual, count)).isEqualTo(4);
+				try (var rows = actual.prepareTupleQuery(select).evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("label")).toList())
+							.containsExactlyInAnyOrder(match, match, match, added);
+				}
+				assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+						.contains("lexicalCandidateScansActual=1", "predicatePostingCountsActual=1");
+				assertThat(actual.prepareTupleQuery(select).explain(Explanation.Level.Telemetry).toString())
+						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+				actual.remove(null, label, match);
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				assertThat(languageCount(actual, count)).isOne();
+				assertThat(languageCount(pinned, count)).isEqualTo(2);
+				AdjacencyEngagementTestAccess.foldHead(store);
+				assertThat(languageCount(actual, count)).isOne();
+				assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+						.as("postings after folding replacements and tombstones")
+						.contains("lexicalCandidateScansActual=1", "predicatePostingCountsActual=1");
+				assertThat(languageCount(pinned, count)).isEqualTo(2);
+				pinned.commit();
+			}
 		} finally {
 			repository.shutDown();
 		}

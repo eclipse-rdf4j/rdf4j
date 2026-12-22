@@ -238,7 +238,17 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	public ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
 		ensureOpen();
 		var summary = characters();
-		return summary == null ? null : summary.candidateBatches(needle, lower, checkpoint);
+		if (summary != null) {
+			return summary.candidateBatches(needle, lower, checkpoint);
+		}
+		if (baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+				|| !baseOnly && applicableGenerationCount != overlays.generationCount()) {
+			return null;
+		}
+		var domain = base.eager(basePredicateOrdinal, plane);
+		return domain == null ? null
+				: LmdbLexicalChanges.batches(domain, baseOnly ? null : overlays, predicate,
+						needle, lower, checkpoint);
 	}
 
 	@Override

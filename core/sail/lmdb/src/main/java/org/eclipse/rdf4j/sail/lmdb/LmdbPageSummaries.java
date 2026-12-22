@@ -164,6 +164,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	static final class Plane {
 		LmdbLanguageHistogram languages;
 		LmdbCharacterSummary characters;
+		LmdbLexicalChanges changes;
 		private final AtomicInteger refs = new AtomicInteger(1);
 		private final Charge directory;
 		private final Block[] blocks;
@@ -264,6 +265,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		void close() {
 			if (refs.decrementAndGet() == 0) {
+				if (changes != null) {
+					changes.close();
+				}
 				if (characters != null) {
 					characters.close();
 				}
@@ -613,6 +617,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 					}
 				} else {
 					merger.discardAdjustment();
+				}
+			}
+			if (source != null && target.characters == null
+					&& direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+				target.changes = LmdbLexicalChanges.fold(source, prefix, predicate, account);
+				if (target.changes != null) {
+					target.bytes += target.changes.bytes();
+					bytes += target.changes.bytes();
 				}
 			}
 			if (worker != null && !LmdbAdjacencyPlane.isOutgoing(direction)) {

@@ -136,7 +136,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		return summaries;
 	}
 
-	private LmdbPageSummaries.Plane eager(long ordinal, int plane) {
+	LmdbPageSummaries.Plane eager(long ordinal, int plane) {
 		var current = summaries;
 		return current == null ? null : current.plane(iriPrefixSlot(ordinal, plane));
 	}
