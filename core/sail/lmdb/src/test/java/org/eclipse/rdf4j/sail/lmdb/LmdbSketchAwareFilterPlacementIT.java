@@ -111,6 +111,7 @@ class LmdbSketchAwareFilterPlacementIT {
 	 * price per unit of planning work the search does the same work on every machine.
 	 */
 	private static final String PLANNING_NANOS_PER_WORK_UNIT = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit";
+	private static final String CASCADES_MODE = "rdf4j.optimizer.lmdb.cascades.mode";
 	private static final int CRITERIA_RETRY_ATTEMPTS = 10;
 	private static final int TEST_RERUN_ATTEMPTS = 10;
 	private static final int FULL_ATTEMPTS_PER_INVOCATION = 1;
@@ -125,12 +126,25 @@ class LmdbSketchAwareFilterPlacementIT {
 	}
 
 	// The query is expected to run in well under 1 ms, so AUTO stops at its minimum effort, before the VALUES
-	// alternative
-	// is chosen. The complete search shows which placement costs less.
+	// alternative is chosen. The complete search shows which placement costs less.
+	// The mode is set here because @SetSystemProperty does not restore the old value after a retried or parameterized
+	// test, and every later test of this JVM would be planned with the complete search.
 	@RetriedWithinTimeout
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	void optimizedQueryPushesBranchNameFilterOntoLocalPatternWhenFrontierReady(@TempDir File dataDir)
 			throws Exception {
+		String previousMode = System.setProperty(CASCADES_MODE, "exact");
+		try {
+			assertBranchNameFilterOnLocalPattern(dataDir);
+		} finally {
+			if (previousMode == null) {
+				System.clearProperty(CASCADES_MODE);
+			} else {
+				System.setProperty(CASCADES_MODE, previousMode);
+			}
+		}
+	}
+
+	private static void assertBranchNameFilterOnLocalPattern(File dataDir) throws Exception {
 		runPlannerTest(dataDir,
 				"optimizedQueryPushesBranchNameFilterOntoLocalPatternWhenFrontierReady", attemptDir -> {
 					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
