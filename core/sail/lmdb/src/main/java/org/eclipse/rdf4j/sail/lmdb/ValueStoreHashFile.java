@@ -27,6 +27,8 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.util.UninterruptibleFileAccess;
+
 final class ValueStoreHashFile implements AutoCloseable {
 
 	static final String FILE_NAME = "hashes.dat";
@@ -52,7 +54,10 @@ final class ValueStoreHashFile implements AutoCloseable {
 		file = new File(dir, FILE_NAME);
 		integrityFile = new File(dir, INTEGRITY_FILE_NAME);
 		prepareForOpen();
-		open();
+		UninterruptibleFileAccess.call(() -> {
+			open();
+			return null;
+		});
 	}
 
 	static boolean supportsId(long id) {
@@ -134,8 +139,12 @@ final class ValueStoreHashFile implements AutoCloseable {
 		}
 
 		long newSize = roundUp(requiredSize);
-		channel.write(java.nio.ByteBuffer.wrap(new byte[] { 0 }), newSize - 1);
-		mapSegments(newSize);
+		// Query threads store hashes too, and an interrupted one must not close the channel for the others.
+		UninterruptibleFileAccess.call(() -> {
+			channel.write(ByteBuffer.wrap(new byte[] { 0 }), newSize - 1);
+			mapSegments(newSize);
+			return null;
+		});
 	}
 
 	private void mapSegments(long targetSize) throws IOException {

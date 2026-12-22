@@ -12,7 +12,9 @@
 package org.eclipse.rdf4j.sail.lmdb.frontier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,10 +29,13 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.CRC32C;
 
 import org.junit.jupiter.api.Test;
@@ -334,6 +339,100 @@ class FrontierStatisticsShardTest {
 			}
 			assertEquals(ADAPTIVE_MAPPING_BLOCK_ROWS.length, shard.mappedDataBlockCount());
 		}
+	}
+
+	@Test
+	void interruptedFirstTouchesLeaveEveryBlockToOtherThreads(@TempDir Path directory) throws Exception {
+		Path path = writeAdaptiveMappingShard(directory.resolve("interrupted.fs2"), 7);
+		try (FrontierStatisticsShard shard = FrontierStatisticsShard.open(path)) {
+			FrontierStatisticsShard.ColumnReader column = shard.column(11);
+			long secondBlock = ADAPTIVE_MAPPING_BLOCK_ROWS[0];
+			// The second reader comes after an interrupt has already hit the channel of the shard.
+			Throwable firstFailure = readInterrupted(column, 0L);
+			Throwable secondFailure = readInterrupted(column, secondBlock);
+
+			assertAdaptiveMappingValues(column);
+			assertEquals(ADAPTIVE_MAPPING_BLOCK_ROWS.length, shard.mappedDataBlockCount());
+			assertNull(firstFailure, () -> "the first interrupted reader failed: " + firstFailure);
+			assertNull(secondFailure, () -> "the second interrupted reader failed: " + secondFailure);
+		}
+	}
+
+	@Test
+	void interruptedPromotionLeavesTheSharedMappingToOtherThreads(@TempDir Path directory) throws Exception {
+		Path path = writeAdaptiveMappingShard(directory.resolve("interrupted-promotion.fs2"), 0);
+		try (FrontierStatisticsShard shard = FrontierStatisticsShard.open(path)) {
+			FrontierStatisticsShard.ColumnReader column = shard.column(11);
+			long row = 0L;
+			for (int block = 0; block < 4; block++) {
+				assertEquals(adaptiveMappingValue(row), column.value(row));
+				row += ADAPTIVE_MAPPING_BLOCK_ROWS[block];
+			}
+			assertEquals(4, shard.mappedDataBlockCount());
+			// The fifth block is the first one that is served from the shared mapping.
+			Throwable failure = readInterrupted(column, row);
+
+			assertAdaptiveMappingValues(column);
+			assertEquals(ADAPTIVE_MAPPING_BLOCK_ROWS.length, shard.mappedDataBlockCount());
+			assertNull(failure, () -> "the interrupted reader failed: " + failure);
+		}
+	}
+
+	@Test
+	void shardOpenedByAnInterruptedThreadIsReadable(@TempDir Path directory) throws Exception {
+		Path path = writeAdaptiveMappingShard(directory.resolve("interrupted-open.fs2"), 0);
+		AtomicReference<FrontierStatisticsShard> opened = new AtomicReference<>();
+		Throwable failure = runInterrupted(() -> {
+			opened.set(FrontierStatisticsShard.open(path));
+			return null;
+		});
+		assertNull(failure, () -> "the interrupted thread could not open the shard: " + failure);
+
+		try (FrontierStatisticsShard shard = opened.get()) {
+			assertAdaptiveMappingValues(shard.column(11));
+		}
+	}
+
+	@Test
+	void blockCutOffAfterOpeningFailsForEveryReader(@TempDir Path directory) throws Exception {
+		Path path = writeAdaptiveMappingShard(directory.resolve("cut-off.fs2"), 7);
+		try (FrontierStatisticsShard shard = FrontierStatisticsShard.open(path)) {
+			FrontierStatisticsShard.ColumnReader column = shard.column(11);
+			try (FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE)) {
+				channel.truncate(FrontierStatisticsShard.HEADER_BYTES);
+			}
+
+			assertInstanceOf(IOException.class, readInterrupted(column, 0L));
+			assertThrows(IOException.class, () -> column.value(0L));
+			assertEquals(0, shard.mappedDataBlockCount());
+		}
+	}
+
+	private static Throwable readInterrupted(FrontierStatisticsShard.ColumnReader column, long row)
+			throws InterruptedException {
+		return runInterrupted(() -> {
+			assertEquals(adaptiveMappingValue(row), column.value(row));
+			return null;
+		});
+	}
+
+	/** Runs the action on a thread that is interrupted before it starts, and returns the failure of the action. */
+	private static Throwable runInterrupted(Callable<Void> action) throws InterruptedException {
+		AtomicReference<Throwable> failure = new AtomicReference<>();
+		AtomicBoolean stillInterrupted = new AtomicBoolean();
+		Thread thread = new Thread(() -> {
+			Thread.currentThread().interrupt();
+			try {
+				action.call();
+			} catch (Throwable thrown) {
+				failure.set(thrown);
+			}
+			stillInterrupted.set(Thread.currentThread().isInterrupted());
+		}, "interrupted-reader");
+		thread.start();
+		thread.join();
+		assertTrue(stillInterrupted.get(), "the thread must keep its interrupt status");
+		return failure.get();
 	}
 
 	private static void writeShard(Path path, long[] terms, long[] postings) throws IOException {

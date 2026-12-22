@@ -26,6 +26,8 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.zip.CRC32C;
 
+import org.eclipse.rdf4j.sail.lmdb.util.UninterruptibleFileAccess;
+
 /** One immutable, query-ready, lazily mapped Frontier Statistics V2 shard. */
 public final class FrontierStatisticsShard implements AutoCloseable {
 
@@ -77,6 +79,11 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 
 	public static FrontierStatisticsShard open(Path path) throws IOException {
 		Path normalized = Objects.requireNonNull(path, "path").toAbsolutePath().normalize();
+		// A shard that an interrupt made unreadable would look damaged, and startup deletes damaged generations.
+		return UninterruptibleFileAccess.call(() -> openNormalized(normalized));
+	}
+
+	private static FrontierStatisticsShard openNormalized(Path normalized) throws IOException {
 		FileChannel channel = FileChannel.open(normalized, StandardOpenOption.READ);
 		try {
 			long actualLength = channel.size();
@@ -639,6 +646,15 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 
 	}
 
+	/**
+	 * Every query thread that reads this shard maps through the same channel, and an interrupted thread that used the
+	 * channel itself would close it for all of them.
+	 */
+	private static MappedByteBuffer mapUninterruptibly(FileChannel channel, long offset, long length)
+			throws IOException {
+		return UninterruptibleFileAccess.call(() -> channel.map(FileChannel.MapMode.READ_ONLY, offset, length));
+	}
+
 	private static final class BlockReader implements MappingReference {
 
 		private final MappingContext mappingContext;
@@ -696,7 +712,7 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 				 * valueMask.
 				 */
 				int mappedLength = Math.addExact(dataLength, DATA_READ_AHEAD_BYTES);
-				dedicated = context.channel.map(FileChannel.MapMode.READ_ONLY, dataOffset, mappedLength);
+				dedicated = mapUninterruptibly(context.channel, dataOffset, mappedLength);
 				current = dedicated.order(ByteOrder.LITTLE_ENDIAN);
 			} else {
 				ByteBuffer window = shared.mappedData().duplicate();
@@ -817,7 +833,7 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 		private synchronized ByteBuffer mapData() throws IOException {
 			ByteBuffer current = data;
 			if (current == null) {
-				MappedByteBuffer mapped = channel.map(FileChannel.MapMode.READ_ONLY, dataOffset, mappedLength);
+				MappedByteBuffer mapped = mapUninterruptibly(channel, dataOffset, mappedLength);
 				current = mapped.order(ByteOrder.LITTLE_ENDIAN);
 				if (registry.registerMapping(this)) {
 					data = current;
