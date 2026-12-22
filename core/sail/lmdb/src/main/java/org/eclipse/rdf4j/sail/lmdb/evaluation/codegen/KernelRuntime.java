@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DynamicAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
@@ -100,6 +101,150 @@ public final class KernelRuntime {
 	@Experimental
 	@InternalUseOnly
 	public interface SuppressionDisabledControl {
+	}
+
+	/** Stack of run multiplicities for one blocking COUNT activation. */
+	@Experimental
+	@InternalUseOnly
+	public static final class CountWeights {
+		static final long OVERFLOW = -1L;
+		private final long[] factors;
+		private int size;
+
+		public CountWeights(int sites) {
+			factors = new long[sites];
+		}
+
+		public void enter(long multiplicity) {
+			factors[size++] = multiplicity;
+		}
+
+		public void leave() {
+			size--;
+		}
+
+		public int mark() {
+			return size;
+		}
+
+		/** Adds an arm-local accepted weight while preserving a later continuation's right to reject the whole arm. */
+		public long addSince(int mark, long subtotal) {
+			if (subtotal == OVERFLOW) {
+				return OVERFLOW;
+			}
+			try {
+				return Math.addExact(subtotal, productSince(mark, 1L));
+			} catch (ArithmeticException overflow) {
+				return OVERFLOW;
+			}
+		}
+
+		public long accepted(long multiplicity) {
+			// Only a complete accepted solution contributes. An arbitrarily large prefix can still be rejected.
+			return multiplicity > 0L ? productSince(0, multiplicity) : multiplicity;
+		}
+
+		private long productSince(int mark, long multiplicity) {
+			for (int i = mark; i < size; i++) {
+				long factor = factors[i];
+				if (factor == OVERFLOW) {
+					throw new ArithmeticException("long overflow");
+				}
+				multiplicity = Math.multiplyExact(multiplicity, factor);
+			}
+			return multiplicity;
+		}
+	}
+
+	/** A missing run is exact. An uncovered run must decline the blocking kernel before output. */
+	@InternalUseOnly
+	public static long requireCovered(long handle) {
+		if (handle == NativeAdjacency.NOT_COVERED) {
+			throw new IllegalStateException("Incomplete adjacency coverage in native kernel");
+		}
+		return handle;
+	}
+
+	/**
+	 * One entry per existential probe site. The caller owns the cursor for this binding of the kernel. Repeating a
+	 * correlation key after fan-out or a fill boundary requires neither a new lookup nor a neighbor read.
+	 */
+	@InternalUseOnly
+	public static final class RunPresence {
+		private long previous = -1L;
+		private boolean present;
+
+		public boolean test(NativeAdjacency.BoundRunCursor cursor, long key) {
+			if (key == -1L) {
+				return false;
+			}
+			if (previous != key) {
+				present = requireCovered(cursor.bind(key)) > 0L;
+				previous = key;
+			}
+			return present;
+		}
+	}
+
+	/** Exact size of the visible bound run in a snapshot-owned kernel adjacency view. */
+	@InternalUseOnly
+	public static long completeRunCount(NativeAdjacency adjacency, long key) {
+		if (key == -1L) {
+			return 0L;
+		}
+		long handle = requireCovered(adjacency.find(key));
+		return handle > 0L ? adjacency.size(handle) : 0L;
+	}
+
+	/** A closed edge contributes one occurrence per matching graph, or just its first witness in presence mode. */
+	@InternalUseOnly
+	public static long closedRunCount(NativeAdjacency adjacency, long key, long target, boolean seek,
+			boolean multiplicity, KernelCancellation cancellation) {
+		if (key == -1L || target == -1L) {
+			return 0L;
+		}
+		return matchingNeighbors(adjacency, requireCovered(adjacency.find(key)), target, seek, multiplicity,
+				cancellation);
+	}
+
+	/** Same closed-edge semantics when the predicate comes from a binding. */
+	@InternalUseOnly
+	public static long closedRunCount(DynamicAdjacency adjacency, long key, long predicate, long target,
+			boolean seek, boolean multiplicity, KernelCancellation cancellation) {
+		if (key == -1L || predicate == -1L || target == -1L) {
+			return 0L;
+		}
+		long handle = adjacency.runFor(key, predicate);
+		if (handle == DynamicAdjacency.NOT_COVERED) {
+			throw new IllegalStateException("dynamic adjacency refused a runtime predicate after kernel bind");
+		}
+		return matchingNeighbors(adjacency, handle, target, seek, multiplicity, cancellation);
+	}
+
+	private static long matchingNeighbors(RunView view, long handle, long target, boolean seek,
+			boolean multiplicity, KernelCancellation cancellation) {
+		if (handle <= 0L) {
+			return 0L;
+		}
+		long end = view.size(handle);
+		long start = seek ? view.lowerBound(handle, 0L, target, 0L) : -1L;
+		long count = 0L;
+		// Only a successful seek proves all matches form a contiguous block starting at this offset.
+		long first = Math.max(0L, start);
+		for (long i = first; i < end; i++) {
+			if (((i - first) & 1023L) == 0L) {
+				checkCancelled(cancellation);
+			}
+			if (view.neighborAt(handle, i) == target) {
+				if (!multiplicity) {
+					return 1L;
+				}
+				count++;
+			} else if (start >= 0L) {
+				break;
+			}
+		}
+		return count;
 	}
 
 	/**
@@ -657,7 +802,7 @@ public final class KernelRuntime {
 		throw KernelCancelledException.INSTANCE;
 	}
 
-	private static long mix(long key) {
+	static long mix(long key) {
 		key ^= key >>> 33;
 		key *= 0xFF51AFD7ED558CCDL;
 		key ^= key >>> 33;
@@ -1109,11 +1254,23 @@ public final class KernelRuntime {
 			next = newNext;
 		}
 
+		int observedRows() {
+			return payloadCount;
+		}
+
+		long observedBytes() {
+			return bytes(entries.length, next.length);
+		}
+
+		private long bytes(int buckets, int payloadRows) {
+			long bucketBytes = Math.multiplyExact((long) buckets, 8L * keyWidth + 8L + 1L + 4L);
+			long payloadBytes = Math.multiplyExact((long) payloadRows, 8L * payloadWidth + 4L);
+			return Math.addExact(bucketBytes, payloadBytes);
+		}
+
 		private void cover(int buckets, int payloadRows) {
 			if (memory != null) {
-				long bucketBytes = Math.multiplyExact((long) buckets, 8L * keyWidth + 8L + 1L + 4L);
-				long payloadBytes = Math.multiplyExact((long) payloadRows, 8L * payloadWidth + 4L);
-				memory.cover(Math.addExact(bucketBytes, payloadBytes));
+				memory.cover(bytes(buckets, payloadRows));
 			}
 		}
 	}

@@ -68,18 +68,19 @@ class VersionedIriBulkEncodingTest {
 		assertThat(namespaces).containsExactly("urn:canonical:nested:");
 	}
 
-	@Test
-	void unreleasedFormatSixCannotCreateANativeBulkGeneration() {
+	@ParameterizedTest
+	@ValueSource(ints = { 6, 7 })
+	void unsupportedFormatsCannotCreateANativeBulkGeneration(int version) {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc").setInlineLiterals(false);
 		Path generation = temporaryDirectory.resolve("unsupported-generation");
 		assertThatThrownBy(() -> {
 			try (LmdbNativeBulkStore ignored = new LmdbNativeBulkStore(generation, config,
-					LmdbStoreFormat.forBulkGeneration(6, config))) {
+					LmdbStoreFormat.forBulkGeneration(version, config))) {
 				// Unsupported output must be rejected before a native environment or directory is created.
 			}
 		})
 				.isInstanceOf(SailException.class)
-				.hasMessageContaining("Unsupported bulk LmdbStore format: 6");
+				.hasMessageContaining("Unsupported bulk LmdbStore format: " + version);
 		assertThat(generation).doesNotExist();
 	}
 

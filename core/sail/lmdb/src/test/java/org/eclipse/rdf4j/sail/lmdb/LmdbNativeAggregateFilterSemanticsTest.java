@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -88,6 +89,25 @@ public class LmdbNativeAggregateFilterSemanticsTest {
 				System.setProperty(NATIVE_FLAG, previous);
 			}
 		}
+	}
+
+	@Test
+	void distinctCountIncludesValuesFilledByOptional() {
+		String query = """
+				PREFIX : <http://example.com/>
+				SELECT (COUNT(DISTINCT ?v) AS ?c) WHERE {
+				  VALUES (?s ?v) { (:a "1") (:b UNDEF) }
+				  OPTIONAL { ?s :p ?v }
+				}
+				""";
+		assertThat(countResult(query, false)).isEqualTo(2);
+		long nativeBefore = KernelExecutionTestAccess.semanticNativeCompiles();
+		long hostedBefore = KernelExecutionTestAccess.hostedGenericCompiles();
+		long islandsBefore = KernelExecutionTestAccess.islandCompiles();
+		assertThat(countResult(query, true)).isEqualTo(2);
+		assertThat(KernelExecutionTestAccess.semanticNativeCompiles()).isGreaterThan(nativeBefore);
+		assertThat(KernelExecutionTestAccess.hostedGenericCompiles()).isEqualTo(hostedBefore);
+		assertThat(KernelExecutionTestAccess.islandCompiles()).isEqualTo(islandsBefore);
 	}
 
 	@Test

@@ -26,13 +26,13 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
  * <p>
  * Groups stream in unsigned raw-predicate order. The base reads raw IDs from the node-to-predicate projection and
  * post-base predicates merge by raw ID. This is exact for unordered graph-pattern evaluation; ordered requests decline
- * upstream. Holds one read-view lease released exactly once on close (invariant I14).
+ * upstream. A returned iterator holds one read-view lease released exactly once on close (invariant I14).
  */
 final class LmdbDirectNodeIterator implements RecordIterator {
 
 	private static final int CHUNK_EDGES = 256;
 
-	private final LmdbAdjacencyReadView view;
+	private final LmdbAdjacencyReadView ownedView;
 	private final LmdbInMemoryAdjacencyIndex base;
 	private final LmdbAdjacencyArenaCatalog baseCatalog;
 	private final ContextCatalog contextCatalog;
@@ -40,7 +40,7 @@ final class LmdbDirectNodeIterator implements RecordIterator {
 	private final LmdbNodePredicateIndex nodePredicateIndex;
 	private final ImmutablePagedQuadCsfIndex.RowCursor nodePredicateCursor;
 	private final InconsistencyListener inconsistencyListener;
-	private final LmdbAdjacencyLookupContext baseSearchContext;
+	private final LmdbAdjacencyLookupContext baseSearchContext = new LmdbAdjacencyLookupContext();
 	private final int plane;
 	private final long key;
 	private final long boundContext;
@@ -77,10 +77,6 @@ final class LmdbDirectNodeIterator implements RecordIterator {
 	private volatile boolean cancellationRequested;
 
 	/**
-	 * Retains one view lease for this iterator and releases it if construction fails. The caller has already proven
-	 * that no applicable pending table touches {@code (key, plane)}.
-	 */
-	/**
 	 * Notified once when the projection proves inconsistent with the authoritative rows. The iterator cannot recover on
 	 * its own — it has already emitted rows — so the owner degrades this capability and schedules the rebuild.
 	 */
@@ -104,13 +100,21 @@ final class LmdbDirectNodeIterator implements RecordIterator {
 
 	LmdbDirectNodeIterator(LmdbAdjacencyReadView view, int plane, long key, long boundContext, int direction,
 			long boundNeighbor, InconsistencyListener inconsistencyListener, CursorCancellation cancellation) {
+		this(view, plane, key, boundContext, direction, boundNeighbor, inconsistencyListener, cancellation, true);
+	}
+
+	private LmdbDirectNodeIterator(LmdbAdjacencyReadView view, int plane, long key, long boundContext, int direction,
+			long boundNeighbor, InconsistencyListener inconsistencyListener, CursorCancellation cancellation,
+			boolean retainView) {
 		this.cancellation = cancellation == null ? null : cancellation.forWorker();
 		this.boundNeighbor = boundNeighbor;
 		this.inconsistencyListener = inconsistencyListener;
-		view.retainLease();
+		ownedView = retainView ? view : null;
+		if (retainView) {
+			view.retainLease();
+		}
 		try {
 			pollCancellation();
-			this.view = view;
 			LmdbAdjacencyPublishedState state = view.state();
 			this.base = state.base();
 			this.baseCatalog = base.arenaCatalog();
@@ -122,7 +126,6 @@ final class LmdbDirectNodeIterator implements RecordIterator {
 			this.direction = direction;
 			this.nodePredicateIndex = base.nodePredicateIndex();
 			this.nodePredicateCursor = new ImmutablePagedQuadCsfIndex.RowCursor();
-			this.baseSearchContext = new LmdbAdjacencyLookupContext();
 			long localReference = nodePredicateIndex.findLocalReference(plane, key, baseSearchContext.csfCursor());
 			if (localReference == 0) {
 				this.baseGroupCount = 0;
@@ -158,7 +161,7 @@ final class LmdbDirectNodeIterator implements RecordIterator {
 			this.baseIndex = 0;
 			this.pos = 0;
 			this.end = 0;
-			if (boundContext > 0 && contextCatalog.ordinalForRaw(boundContext) < 0) {
+			if (boundContext > 0 && view.missingContext(boundContext)) {
 				// a bound context absent from the catalog proves no row can match anywhere
 				this.baseIndex = baseGroupCount;
 				for (int i = 0; i < applicable; i++) {
@@ -166,7 +169,7 @@ final class LmdbDirectNodeIterator implements RecordIterator {
 				}
 			}
 		} catch (RuntimeException | Error e) {
-			KernelRuntime.closeCursor(view::releaseLease, e);
+			KernelRuntime.closeCursor(this, e);
 			throw e;
 		}
 	}
@@ -434,14 +437,21 @@ final class LmdbDirectNodeIterator implements RecordIterator {
 		return total;
 	}
 
-	/** Page-header upper bound for planning; mixed pages may contain statements in other contexts. */
-	long countCandidateStatements() {
-		long total = 0;
-		while (advanceGroup()) {
-			total = Math.addExact(total, end);
-			pos = end;
+	/**
+	 * Count candidate rows under the caller's pin. Only the count escapes, so parallel readers need no extra lease on
+	 * their shared view. Mixed pages may include statements in other contexts.
+	 */
+	static long countCandidateStatements(LmdbAdjacencyReadView view, int plane, long key, long boundContext,
+			int direction, InconsistencyListener listener, CursorCancellation cancellation) {
+		try (var iterator = new LmdbDirectNodeIterator(view, plane, key, boundContext, direction, -1L, listener,
+				cancellation, false)) {
+			long total = 0;
+			while (iterator.advanceGroup()) {
+				total = Math.addExact(total, iterator.end);
+				iterator.pos = iterator.end;
+			}
+			return total;
 		}
-		return total;
 	}
 
 	/**
@@ -482,7 +492,13 @@ final class LmdbDirectNodeIterator implements RecordIterator {
 	public void close() {
 		if (!closed) {
 			closed = true;
-			view.releaseLease();
+			try {
+				baseSearchContext.close();
+			} finally {
+				if (ownedView != null) {
+					ownedView.releaseLease();
+				}
+			}
 		}
 	}
 }

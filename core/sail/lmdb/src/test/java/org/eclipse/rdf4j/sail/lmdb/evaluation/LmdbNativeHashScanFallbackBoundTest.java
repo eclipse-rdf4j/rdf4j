@@ -76,6 +76,7 @@ class LmdbNativeHashScanFallbackBoundTest {
 	private static final int PROBE_PER_SUBJECT = 64;
 	private static final int BUILD_ROWS = SUBJECTS * BUILD_PER_SUBJECT;
 	private static final int PROBE_ROWS = SUBJECTS * PROBE_PER_SUBJECT;
+	private static final double ESTIMATED_BUILD_ROWS = BUILD_ROWS / 4D;
 	private static final IRI BUILD = SimpleValueFactory.getInstance().createIRI(NS + "edge");
 	private static final IRI PROBE = SimpleValueFactory.getInstance().createIRI(NS + "edge");
 	private static final String QUERY = "SELECT ?value WHERE { ?s <" + PROBE + "> ?value . ?s <" + BUILD
@@ -162,7 +163,7 @@ class LmdbNativeHashScanFallbackBoundTest {
 		measure(1D);
 	}
 
-	private void measure(double estimateFraction) throws Exception {
+	private void measure(double prefixFraction) throws Exception {
 		Map<Value, Integer> expected = new LinkedHashMap<>();
 		for (int i = 0; i < SUBJECTS; i++) {
 			for (int j = 0; j < PROBE_PER_SUBJECT; j++) {
@@ -198,6 +199,8 @@ class LmdbNativeHashScanFallbackBoundTest {
 			assertThat(original.filters).isEmpty();
 			assertThat(template.optionalOnlyNames).isEmpty();
 			assertThat(template.snapshotRows).isFalse();
+			// Both operands scan the same predicate. Vary only the prefix estimate. Keep the independent
+			// second input below the build cap so both controls actually exercise a runtime refusal.
 			SlotPlan[] inputs = new SlotPlan[2];
 			for (int i = 0; i < inputs.length; i++) {
 				assertThat(original.children[i]).isInstanceOf(PatternPlan.class);
@@ -207,7 +210,7 @@ class LmdbNativeHashScanFallbackBoundTest {
 				assertThat(pattern.staticEstimate).isEqualTo(actualRows);
 				inputs[i] = new PatternPlan(pattern.s, pattern.p, pattern.o, pattern.c, pattern.contexts,
 						pattern.namedContextScope, pattern.statementOrder, pattern.indexName, pattern.range,
-						actualRows * estimateFraction, pattern.accessProfile);
+						i == 0 ? actualRows * prefixFraction : ESTIMATED_BUILD_ROWS, pattern.accessProfile);
 			}
 			NativeRowsStep step = new NativeRowsStep(template.source, new MultiJoinPlan(inputs, original.filters),
 					template.layout, template.sourceSlots, template.targetNames, template.distinct,
@@ -217,14 +220,18 @@ class LmdbNativeHashScanFallbackBoundTest {
 			RowState row = new RowState(step.source, step.layout, EmptyBindingSet.getInstance());
 			try {
 				assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, row.source, row.layout)).isTrue();
+				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(original, row))
+						.as("a build already known to exceed the cap must decline before lowering")
+						.isNull();
 				MultiJoinPlan join = (MultiJoinPlan) step.arg;
 				LmdbNativeHashJoin.KernelHashPlan planned = LmdbNativeKernelLowering.preferredRowHashPlan(join, row);
 				assertThat(planned).as("positive sampled inputs still admit the preferred real hash plan").isNotNull();
 				assertThat(planned.build.p.constant).isEqualTo(counted.buildPredicate);
-				assertThat(planned.buildRowsEstimate).isEqualTo(BUILD_ROWS * estimateFraction);
+				assertThat(planned.build).isSameAs(inputs[1]);
+				assertThat(planned.buildRowsEstimate).isEqualTo(ESTIMATED_BUILD_ROWS);
 				SlotPlan[] order = join.derivedPlanForLowering(row, 0L).order;
 				assertThat(order).hasSize(2);
-				assertThat(LmdbNativeCostVectors.rows(order[0], row, 0L)).isEqualTo(BUILD_ROWS * estimateFraction);
+				assertThat(LmdbNativeCostVectors.rows(order[0], row, 0L)).isEqualTo(PROBE_ROWS * prefixFraction);
 				LmdbNativeAccessFacts.Quote access = LmdbNativeAccessFacts.forPattern(planned.probe, row.source)
 						.quote(planned.probe.physicalMask(planned.build.producedMask()));
 				assertThat(access.selectedSource()).as("the nominal quote prefers the advertised adjacency")
@@ -299,10 +306,10 @@ class LmdbNativeHashScanFallbackBoundTest {
 			assertThat(counted.probeScanned).as("every real prefix row reopens the complete nonempty run")
 					.isGreaterThanOrEqualTo((long) BUILD_ROWS * PROBE_ROWS);
 			LmdbNativeCostVector features = selected.getFirst().features();
-			assertThat(features.expected(Feature.HASH_BUILD_ROW)).isEqualTo(BUILD_ROWS * estimateFraction);
+			assertThat(features.expected(Feature.HASH_BUILD_ROW)).isEqualTo(ESTIMATED_BUILD_ROWS);
 			long actualScanned = counted.buildScanned + counted.probeScanned;
 			System.out.printf("hash retry fraction=%.2f prefix=%d childOpens=%d rawScanned=%d quoteHigh=%.3f%n",
-					estimateFraction, counted.buildReturned, counted.probeOpens, actualScanned,
+					prefixFraction, counted.buildReturned, counted.probeOpens, actualScanned,
 					features.high(Feature.SCANNED_ROW));
 			assertThat(features.high(Feature.SCANNED_ROW))
 					.as("a sampled prefix cannot cap the actually reopened LMDB work")

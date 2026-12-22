@@ -226,6 +226,11 @@ class LmdbDirectAdjacencySnapshotTest {
 		LmdbAdjacencyMetrics.Snapshot metrics = direct.snapshotMetrics();
 		assertThat(metrics.pass1SourceVisits).isZero();
 		assertThat(metrics.pass3SourceVisits).isZero();
+		try (var connection = repo.getConnection()) {
+			assertThat(connection.hasStatement(S1, P1, O1, false, (IRI) null)).isTrue();
+			assertThat(connection.size((IRI) null)).isEqualTo(2);
+			assertThat(connection.hasStatement(null, null, null, false, (IRI) null)).isTrue();
+		}
 	}
 
 	@Test
@@ -262,7 +267,7 @@ class LmdbDirectAdjacencySnapshotTest {
 		direct.pauseApplierForTest(true);
 		try {
 			try (RepositoryConnection conn = repo.getConnection()) {
-				conn.add(S1, P1, O3);
+				conn.add(S1, P1, O3, G2);
 			}
 			NativeLmdbQuerySource dataset = dataset();
 			try {
@@ -275,6 +280,11 @@ class LmdbDirectAdjacencySnapshotTest {
 				assertThat(collect(dataset.statements(s1, p1, -1, -1))).hasSize(2);
 				assertThat(direct.snapshotMetrics().fallbacks(FallbackReason.PENDING_ROW))
 						.isGreaterThan(pendingBefore);
+				// The new graph is still missing from the published catalog.
+				long graph = dataset.idOf(G2);
+				assertThat(graph).isPositive();
+				assertThat(collect(dataset.statements(s1, p1, -1, graph))).hasSize(1);
+				assertThat(dataset.count(s1, p1, -1, graph)).isOne();
 				// untouched row keeps serving
 				assertThat(collect(dataset.statements(s2, p1, -1, -1))).hasSize(1);
 				assertThat(direct.snapshotMetrics().lookupHits).isGreaterThan(hitsBefore);
@@ -294,6 +304,26 @@ class LmdbDirectAdjacencySnapshotTest {
 			assertThat(direct.snapshotMetrics().lookupHits).isGreaterThan(hitsBefore);
 		} finally {
 			((org.eclipse.rdf4j.sail.base.SailDataset) dataset).close();
+		}
+	}
+
+	@Test
+	void selectedCatalogCannotExcludeAnUncoveredGraph() throws IOException {
+		openStore(DirectAdjacencyCoverage.SELECTED, List.of(P1));
+		try (RepositoryConnection conn = repo.getConnection()) {
+			conn.add(S1, P_NEW, O2, G2);
+		}
+		direct.awaitCommitCleanupForTest();
+		var source = dataset();
+		try {
+			long graph = source.idOf(G2);
+			assertThat(graph).isPositive();
+			assertThat(collect(source.statements(-1, source.idOf(P_NEW), -1, graph))).hasSize(1);
+			assertThat(collect(source.statements(-1, -1, -1, graph))).hasSize(1);
+			assertThat(source.count(-1, -1, -1, graph)).isOne();
+			assertThat(collect(source.statements(-1, source.idOf(P1), -1, graph))).isEmpty();
+		} finally {
+			((org.eclipse.rdf4j.sail.base.SailDataset) source).close();
 		}
 	}
 

@@ -42,6 +42,7 @@ final class LmdbNativeExplain {
 	/** Per admitted candidate, its expected feature counts: {@code tag=FEATURE:count|FEATURE:count,...}. */
 	static final String STRATEGY_PROPOSAL_FEATURES = "nativeStrategyProposalFeatures";
 	static final String DECISION_OUTCOME = "nativeDecisionOutcome";
+	static final String PHYSICAL_ACCESS_TRACE = "lmdbNativePhysicalAccessTrace";
 	/** One metric per decision: {@code nativeDecision.<point>.<n>}, with {@code n} counting that point on the node. */
 	static final String DECISION_PREFIX = "nativeDecision.";
 	/** A point that dispatches per entry row keeps its first decisions; the rest would only repeat them. */
@@ -404,6 +405,10 @@ final class LmdbNativeExplain {
 							: leftJoin.lexicalHashKeys ? "LexicalHashLeftJoin" : "LexicalReplayLeftJoin";
 			return kind + "(left=" + describe(leftJoin.left, slotNames, boundMask) + ", right="
 					+ describe(leftJoin.right, slotNames, boundMask) + ")";
+		}
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			return "OptionalConditionCheck(left=" + describe(check.left, slotNames, boundMask) + ", right="
+					+ describe(check.right, slotNames, boundMask | SlotPlan.assuredMask(check.left)) + ")";
 		}
 		if (plan instanceof LateralPlan lateral) {
 			return "Lateral(inputs=" + describeBoundMask(lateral.rightInputMask, slotNames) + ", left="

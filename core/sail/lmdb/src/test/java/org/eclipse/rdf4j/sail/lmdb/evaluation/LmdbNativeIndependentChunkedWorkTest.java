@@ -44,7 +44,7 @@ class LmdbNativeIndependentChunkedWorkTest {
 
 	@Test
 	void scaleChangesRootWaveWithoutChangingIndependentReplayWidth() {
-		ChunkedWork work = rootAndReplay().scaled(0.5D, 64)
+		ChunkedWork work = rootAndReplay().partitioned(2, 2D, 64)
 				.withChunkSetup(LmdbNativeCostVector.point(Feature.OPEN, 3D), 32);
 		LmdbNativeCostVector first = work.forSlice(1D, 100D);
 		assertThat(first.expected(Feature.BATCH_ROW)).isEqualTo(3.5D);
@@ -57,7 +57,7 @@ class LmdbNativeIndependentChunkedWorkTest {
 	void setupBeforeScalingRetainsItsExistingUnscaledContract() {
 		ChunkedWork work = rootAndReplay()
 				.withChunkSetup(LmdbNativeCostVector.point(Feature.OPEN, 3D), 32)
-				.scaled(0.5D, 64);
+				.partitioned(2, 2D, 64);
 		assertThat(work.forSlice(1D, 100D).expected(Feature.OPEN)).isEqualTo(3D);
 		assertThat(work.forSlice(1D, 100D).expected(Feature.GENERATED_ROW)).isEqualTo(2.5D);
 	}
@@ -105,7 +105,7 @@ class LmdbNativeIndependentChunkedWorkTest {
 				16D, false, false, work).ordered(true).distinct(true).withOutputRows(32D);
 		assertThat(copied.forSlice(1D).expected(Feature.BATCH_ROW)).isEqualTo(8D);
 		assertThat(copied.forSlice(1D).expected(Feature.GENERATED_ROW)).isEqualTo(5D);
-		ChunkedWork scaled = work.scaled(0.5D, 8)
+		ChunkedWork scaled = work.partitioned(2, 2D, 8)
 				.withChunkSetup(LmdbNativeCostVector.point(Feature.OPEN, 3D), 4);
 		assertThat(scaled.forSlice(1D, 32D).expected(Feature.BATCH_ROW)).isEqualTo(4D);
 		assertThat(scaled.forSlice(1D, 32D).expected(Feature.GENERATED_ROW)).isEqualTo(2.5D);

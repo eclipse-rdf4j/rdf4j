@@ -116,8 +116,8 @@ class LmdbNativeDistinctWitnessQuoteTest {
 	void unalignedDuplicateRetainedValuesHaveFewerKeysThanThePrunedTerminalInput() throws Exception {
 		Measured duplicateKeys = execute(100, true, false, true, false);
 		assertThat(duplicateKeys.outputRows()).isEqualTo(1);
-		assertThat(duplicateKeys.witnessProbes()).isEqualTo(ROOTS);
-		assertThat(duplicateKeys.witnessValues()).isLessThanOrEqualTo(ROOTS);
+		assertThat(duplicateKeys.witnessProbes()).as("all terminal rows share the same witness key").isOne();
+		assertThat(duplicateKeys.witnessValues()).isLessThanOrEqualTo(1);
 		assertThat(duplicateKeys.quote().expected(Feature.DISTINCT_UPDATE)).isEqualTo(ROOTS);
 		assertThat(duplicateKeys.quote().expected(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(1D);
 	}
@@ -126,8 +126,9 @@ class LmdbNativeDistinctWitnessQuoteTest {
 	void alignedDuplicateRetainedKeysAreAlsoSeparateFromThePrunedTerminalInput() throws Exception {
 		Measured duplicateKeys = execute(100, true, false, false, true);
 		assertThat(duplicateKeys.outputRows()).isEqualTo(ROOTS);
-		assertThat(duplicateKeys.witnessProbes()).isEqualTo(2 * ROOTS);
-		assertThat(duplicateKeys.witnessValues()).isLessThanOrEqualTo(2 * ROOTS);
+		assertThat(duplicateKeys.witnessProbes()).as("both terminal rows per root reuse its witness key")
+				.isEqualTo(ROOTS);
+		assertThat(duplicateKeys.witnessValues()).isLessThanOrEqualTo(ROOTS);
 		assertThat(duplicateKeys.quote().expected(Feature.DISTINCT_UPDATE)).isEqualTo(2D * ROOTS);
 		assertThat(duplicateKeys.quote().expected(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(ROOTS);
 	}
@@ -149,6 +150,58 @@ class LmdbNativeDistinctWitnessQuoteTest {
 			assertThat(fixture.source.recordReads).isZero();
 			assertThat(loweringMetrics()).as("cost-only proposals do not publish physical lowering engagement")
 					.containsExactly(before);
+		}
+	}
+
+	@Test
+	void aColdGeneratedQuoteRetainsTheInterpreterWorkThatActuallyServesItsOwnProducer() throws Exception {
+		try (Fixture fixture = new Fixture(100, false, 1)) {
+			fixture.set(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "true");
+			fixture.set(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "false");
+			fixture.set(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, Long.toString(Long.MAX_VALUE));
+			String requested = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT;
+			try (var proposal = LmdbNativeKernelExecution.proposeDistinctRows(fixture.join, fixture.row, null,
+					new int[] { 0, 1 }, false)) {
+				assertThat(proposal).isNotNull();
+				assertThat(proposal.costQuote()).isNotNull();
+				assertThat(proposal.costQuote().total().expected(Feature.GENERATED_ROW))
+						.as("this is a generated producer quote, not a generic legacy work placeholder")
+						.isPositive();
+				var candidate = LmdbNativeStrategyProposal.candidate(proposal);
+				var strategy = LmdbNativeStrategy.<Void, RowCursor>of(LmdbNativeDecisionPoint.ROW, requested,
+						ignored -> LmdbNativeAdmission.of(candidate));
+				long compiledBefore = LmdbNativeKernelExecution.COMPILED_BINDS.get();
+				long interpretedBefore = LmdbNativeKernelExecution.INTERPRETED_BINDS.get();
+				long emittedBefore = LmdbNativeKernelExecution.KERNEL_ROWS.get();
+				var selected = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW, List.of(strategy), null)
+						.dispatch(null);
+				assertThat(selected).isNotNull();
+				assertThat(selected.id()).isEqualTo(LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT_INTERPRETED);
+				assertThat(selected.expectedNanos()).isNaN();
+				assertThat(selected.observation()).isNull();
+				int outputs = 0;
+				try (RowCursor cursor = selected.value()) {
+					while (fixture.row.advance(cursor)) {
+						outputs++;
+					}
+				}
+				assertThat(outputs).isEqualTo(ROOTS);
+				assertThat(LmdbNativeKernelExecution.COMPILED_BINDS.get() - compiledBefore).isZero();
+				assertThat(LmdbNativeKernelExecution.INTERPRETED_BINDS.get() - interpretedBefore).isEqualTo(1L);
+				long interpretedRows = LmdbNativeKernelExecution.KERNEL_ROWS.get() - emittedBefore;
+				assertThat(interpretedRows).isEqualTo(ROOTS);
+				var quoted = selected.record()
+						.entries()
+						.stream()
+						.filter(entry -> entry.id().equals(requested))
+						.findFirst()
+						.orElseThrow()
+						.features();
+				assertThat(quoted.low(Feature.GENERATED_ROW)).isZero();
+				assertThat(quoted.high(Feature.INTERPRETED_ROW))
+						.as("the requested producer keeps a ceiling for its actual interpreted serving tier")
+						.isGreaterThanOrEqualTo(interpretedRows);
+			}
 		}
 	}
 
@@ -287,6 +340,36 @@ class LmdbNativeDistinctWitnessQuoteTest {
 				fixture.row.restore(empty);
 			}
 			assertThat(selected).hasSize(4);
+		}
+	}
+
+	@Test
+	void parallelDistinctKeepsTheSerialProducerCeilingWhenRootWorkCanBeSkewed() {
+		try (Fixture fixture = new Fixture(5_000, false, 5_000)) {
+			int workers = 4;
+			int[] retained = { 0, 1 };
+			double speedup = LmdbNativeStaticPrior.parallelSpeedup(
+					LmdbNativeStaticPrior.ParallelShape.rows(fixture.join, fixture.row, fixture.row.boundMask()),
+					workers);
+			assertThat(speedup).as("the fixture exercises a discounted expected worker phase").isGreaterThan(1D);
+			LmdbNativeCostQuote serial = LmdbNativeDistinctRowCostQuote.quote(fixture.join, fixture.row, retained,
+					true, 1);
+			LmdbNativeCostQuote parallel = LmdbNativeDistinctRowCostQuote.quote(fixture.join, fixture.row, retained,
+					true, workers);
+			assertThat(serial).isNotNull();
+			assertThat(parallel).isNotNull();
+			assertThat(parallel.total().expected(Feature.INTERPRETED_ROW))
+					.isCloseTo(serial.total().expected(Feature.INTERPRETED_ROW) / speedup, within(1e-8));
+			assertThat(parallel.total().expected(Feature.OUTPUT_MATERIALIZATION))
+					.isEqualTo(serial.total().expected(Feature.OUTPUT_MATERIALIZATION));
+			assertThat(parallel.startup().expected(Feature.OPEN)).isEqualTo(serial.startup().expected(Feature.OPEN));
+			assertThat(parallel.startup().expected(Feature.WORKER_START)).isEqualTo(workers);
+			for (Feature feature : List.of(Feature.SCANNED_ROW, Feature.INTERPRETED_ROW)) {
+				assertThat(serial.total().high(feature)).isFinite().isPositive();
+				assertThat(parallel.total().high(feature))
+						.as("root partitioning does not prove balanced %s work", feature)
+						.isGreaterThanOrEqualTo(serial.total().high(feature));
+			}
 		}
 	}
 

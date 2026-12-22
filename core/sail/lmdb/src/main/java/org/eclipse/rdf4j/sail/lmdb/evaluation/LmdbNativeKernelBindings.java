@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelScanner;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.TypeMatrixContext;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /**
  * Binding descriptor produced by {@code LmdbNativeKernelLowering} alongside a kernel IR tree (plan:
@@ -51,12 +52,19 @@ final class LmdbNativeKernelBindings {
 		 * zero-sized run would then wrongly produce a row, so the bound view must guarantee non-empty runs.
 		 */
 		final boolean needsNonEmptyKeys;
+		final NativeAccessRequirement requirement;
 
 		AdjacencyRequest(long predicate, boolean bySubject, boolean needsKeyEnum) {
 			this(predicate, bySubject, needsKeyEnum, false);
 		}
 
 		AdjacencyRequest(long predicate, boolean bySubject, boolean needsKeyEnum, boolean needsNonEmptyKeys) {
+			this(predicate, bySubject, needsKeyEnum, needsNonEmptyKeys, null);
+		}
+
+		AdjacencyRequest(long predicate, boolean bySubject, boolean needsKeyEnum, boolean needsNonEmptyKeys,
+				NativeAccessRequirement requirement) {
+			this.requirement = requirement;
 			this.predicate = predicate;
 			this.bySubject = bySubject;
 			this.needsKeyEnum = needsKeyEnum;
@@ -64,17 +72,26 @@ final class LmdbNativeKernelBindings {
 		}
 
 		AdjacencyRequest withNonEmptyKeys() {
-			return needsNonEmptyKeys ? this : new AdjacencyRequest(predicate, bySubject, needsKeyEnum, true);
+			if (needsNonEmptyKeys) {
+				return this;
+			}
+			var nonempty = requirement == null ? null
+					: new NativeAccessRequirement(requirement.scope(),
+							requirement.occurrence(), predicate, bySubject,
+							NativeAccessRequirement.Capability.NONEMPTY_KEYS);
+			return new AdjacencyRequest(predicate, bySubject, needsKeyEnum, true, nonempty);
 		}
 	}
 
 	/** One value-tier filter registration, index-aligned with the IR's {@code FilterValue.filterId}. */
 	static final class FilterHook {
 		final MaskedFilter source;
+		final KernelScalar.Binding scalar;
 		final int[] argSlots; // engine slots receiving testFilter's a0..aN, ascending mask order
 
 		FilterHook(MaskedFilter source, int[] argSlots) {
 			this.source = source;
+			this.scalar = source.filter.scalarBinding();
 			this.argSlots = argSlots;
 		}
 
@@ -104,6 +121,7 @@ final class LmdbNativeKernelBindings {
 		final int[] argSlots; // engine slots receiving arguments, ascending mask order
 		final CopyBinding copy;
 		final boolean startsSolution;
+		final boolean registerInput;
 
 		BindHook(CopyBinding copy, int[] argSlots) {
 			this(null, null, copy, argSlots, false);
@@ -130,6 +148,9 @@ final class LmdbNativeKernelBindings {
 			this.argSlots = argSlots;
 			this.startsSolution = startsSolution;
 			this.builtin = builtin;
+			var plan = scalarPlan();
+			registerInput = !startsSolution && (builtin == Builtin.NULL_PLACEHOLDER_TO_UNBOUND
+					|| plan != null && plan.effect() == EffectClass.PURE && workerBindable());
 		}
 
 		/** An internal slot representation conversion, independent of RDF expressions, sources and query scope. */
@@ -143,6 +164,15 @@ final class LmdbNativeKernelBindings {
 
 		BindHook withSolutionScope() {
 			return new BindHook(computed, computedValue, copy, argSlots, true);
+		}
+
+		boolean normalizesNullableInput() {
+			return builtin == Builtin.NULL_PLACEHOLDER_TO_UNBOUND;
+		}
+
+		LmdbNativeCompiledInlineId.BooleanIntegerIds booleanIntegerIds() {
+			LmdbNativeCompiledInlineId inline = copy == null ? computed : copy.computed;
+			return inline == null ? null : inline.booleanIntegerIds();
 		}
 
 		NativeScalarPlan scalarPlan() {
@@ -179,8 +209,8 @@ final class LmdbNativeKernelBindings {
 			if (copy != null && !copy.encounterOrderReplaySafe) {
 				return false;
 			}
-			return plan.effect() == org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass.PURE
-					|| plan.effect() == org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass.QUERY_STABLE;
+			return plan.effect() == EffectClass.PURE
+					|| plan.effect() == EffectClass.QUERY_STABLE;
 		}
 
 		BindHook bindForWorker(NativeScalarPlan.WorkerContext context) {
@@ -239,10 +269,17 @@ final class LmdbNativeKernelBindings {
 	static final class AggOut {
 		final AggregateSpec spec;
 		final int encoding;
+		/** The exact Boolean-integer producer in the per-attempt bind array, or -1 for the ordinary numeric path. */
+		final int booleanIntegerBind;
 
 		AggOut(AggregateSpec spec, int encoding) {
+			this(spec, encoding, -1);
+		}
+
+		AggOut(AggregateSpec spec, int encoding, int booleanIntegerBind) {
 			this.spec = spec;
 			this.encoding = encoding;
+			this.booleanIntegerBind = booleanIntegerBind;
 		}
 	}
 
@@ -267,19 +304,26 @@ final class LmdbNativeKernelBindings {
 		final long predicate;
 		final long key;
 		final boolean bySubject; // true: key at subject, domain = objects; false: key at object, domain = subjects
+		final NativeAccessRequirement requirement;
 
 		DomainRequest(long[] literal) {
 			this.literal = literal;
 			this.predicate = 0L;
 			this.key = 0L;
 			this.bySubject = true;
+			this.requirement = null;
 		}
 
 		DomainRequest(long predicate, long key, boolean bySubject) {
+			this(predicate, key, bySubject, null);
+		}
+
+		DomainRequest(long predicate, long key, boolean bySubject, NativeAccessRequirement requirement) {
 			this.literal = null;
 			this.predicate = predicate;
 			this.key = key;
 			this.bySubject = bySubject;
+			this.requirement = requirement;
 		}
 	}
 
@@ -408,7 +452,15 @@ final class LmdbNativeKernelBindings {
 	 * forced LMDB access is reserved for a matched benchmark shape that clearly beats the otherwise preferred adjacency
 	 * source and therefore cannot carry a competing order or range contract.
 	 */
-	record ScanSite(StatementOrder order, LmdbKeyRange range, boolean forceLmdb) {
+	record ScanSite(StatementOrder order, LmdbKeyRange range, boolean forceLmdb, int occurrence) {
+		ScanSite(StatementOrder order, LmdbKeyRange range, boolean forceLmdb) {
+			this(order, range, forceLmdb, -1);
+		}
+
+		ScanSite forOccurrence(int occurrence) {
+			return new ScanSite(order, range, forceLmdb, occurrence);
+		}
+
 		ScanSite(StatementOrder order, LmdbKeyRange range) {
 			this(order, range, false);
 		}
@@ -454,6 +506,25 @@ final class LmdbNativeKernelBindings {
 	final int distinctExpected;
 	/** Engine-side residual predicates run in-kernel through {@code hooks.testResidual} (M10 aggregate tier). */
 	final MaskedFilter[] kernelResiduals;
+
+	boolean mayReadDictionary() {
+		if (hooksRequired || filterHooks.length != 0 || kernelResiduals.length != 0 || !residualFilters.isEmpty()) {
+			return true;
+		}
+		for (BindHook hook : bindHooks) {
+			if (hook.builtin == BindHook.Builtin.NONE
+					&& (hook.computed != null || hook.computedValue != null
+							|| hook.copy != null && hook.copy.mayReadDictionary())) {
+				return true;
+			}
+		}
+		for (PlanRequest request : planRequests) {
+			if (SlotPlan.mayReadDictionary(request.plan)) {
+				return true;
+			}
+		}
+		return false;
+	}
 
 	LmdbNativeKernelBindings(AdjacencyRequest[] adjacencies, long[] constants, int[] entrySlotIds,
 			DomainRequest[] keyDomains, FilterHook[] filterHooks, int[] columnEngineSlots,
@@ -745,35 +816,39 @@ final class LmdbNativeKernelBindings {
 					.predicateCount()];
 			long[] predicateIds = new long[edges.length];
 			int accepted = 0;
-			for (int ordinal = 0; ordinal < candidates.predicateCount(); ordinal++) {
-				long predicate = candidates.predicateAt(ordinal);
-				int mark = row.mark();
-				boolean pass = false;
-				try {
-					if (row.bind(request.edgePredicateSlot(), predicate)) {
-						pass = true;
-						for (MaskedFilter filter : request.predicateFilters()) {
-							if (!filter.filter.accept(row)) {
-								pass = false;
-								break;
+			MaskedFilter[] predicateFilters = request.predicateFilters();
+			// Both serial and parallel kernels consume the predicate selection made by the coordinator.
+			try (var dictionaryReader = predicateFilters.length == 0 ? null : row.source.openWorkerDictionaryReader()) {
+				for (int ordinal = 0; ordinal < candidates.predicateCount(); ordinal++) {
+					long predicate = candidates.predicateAt(ordinal);
+					int mark = row.mark();
+					boolean pass = false;
+					try {
+						if (row.bind(request.edgePredicateSlot(), predicate)) {
+							pass = true;
+							for (MaskedFilter filter : predicateFilters) {
+								if (!filter.filter.accept(row)) {
+									pass = false;
+									break;
+								}
 							}
 						}
+					} finally {
+						row.rollback(mark);
 					}
-				} finally {
-					row.rollback(mark);
-				}
-				if (pass) {
-					NativeLmdbQuerySource.NativeAdjacency edge = probe.adjacency(predicate, true);
-					if (edge == null || !edge.runsNeighborOrdered() || !edge.supportsKeyEnumeration()) {
-						return null;
+					if (pass) {
+						NativeLmdbQuerySource.NativeAdjacency edge = probe.adjacency(predicate, true);
+						if (edge == null || !edge.runsNeighborOrdered() || !edge.supportsKeyEnumeration()) {
+							return null;
+						}
+						if (targetTypes != null && !mayContainResourceNeighbors(edge)) {
+							edge.close();
+							continue;
+						}
+						edges[accepted] = edge;
+						predicateIds[accepted] = predicate;
+						accepted++;
 					}
-					if (targetTypes != null && !mayContainResourceNeighbors(edge)) {
-						edge.close();
-						continue;
-					}
-					edges[accepted] = edge;
-					predicateIds[accepted] = predicate;
-					accepted++;
 				}
 			}
 			candidates.close();
@@ -882,14 +957,110 @@ final class LmdbNativeKernelBindings {
 	 */
 	NativeLmdbQuerySource.NativeAdjacency[] requestAdjacencies(NativeLmdbQuerySource.NativeProbe probe)
 			throws java.io.IOException {
-		NativeLmdbQuerySource.NativeAdjacency[] views = requestAdjacenciesPartial(probe);
+		return requestAdjacencies(probe, null);
+	}
+
+	NativeLmdbQuerySource.NativeAdjacency[] requestAdjacencies(NativeLmdbQuerySource.NativeProbe probe,
+			LmdbNativePhysicalAccessTrace.Attempt trace) throws java.io.IOException {
+		NativeLmdbQuerySource.NativeAdjacency[] views = requestAdjacenciesPartial(probe, trace);
 		for (NativeLmdbQuerySource.NativeAdjacency view : views) {
 			if (view == null) {
-				closeAdjacencies(views, null);
+				KernelRuntime.rethrowCloseFailure(closeAdjacencies(views, null));
 				return null;
 			}
 		}
 		return views;
+	}
+
+	/** Only an exhaustive assignment may be retried without falling back through another unpriced opener. */
+	boolean canPreflight(AccessAssignment assignment) {
+		var plans = assignment.plans();
+		if (plans.isEmpty() || plans.size() != adjacencies.length + scanSites.length + keyDomains.length
+				|| planRequests.length != 0 || nodePredicateRequests.length != 0
+				|| dynamicRequests.length != 0 || wildcardRequests.length != 0 || typeMatrixRequests.length != 0
+				|| nodeDomainIntersectionRequests.length != 0) {
+			return false;
+		}
+		boolean[] covered = new boolean[plans.size()];
+		for (var request : adjacencies) {
+			var selected = request.requirement;
+			if (selected == null || selected.occurrence() < 0 || selected.occurrence() >= covered.length
+					|| covered[selected.occurrence()] || selected.predicate() != request.predicate
+					|| selected.bySubject() != request.bySubject
+					|| request.needsKeyEnum != (selected.capability() != NativeAccessRequirement.Capability.VIEW)
+					|| request.needsNonEmptyKeys != (selected
+							.capability() == NativeAccessRequirement.Capability.NONEMPTY_KEYS)
+					|| !selected.equals(plans.get(selected.occurrence()).requirement())) {
+				return false;
+			}
+			covered[selected.occurrence()] = true;
+		}
+		for (var domain : keyDomains) {
+			var selected = domain.requirement;
+			if (domain.literal != null || selected == null || selected.occurrence() != 0 || covered[0]
+					|| selected.capability() != NativeAccessRequirement.Capability.DOMAIN
+					|| selected.predicate() != domain.predicate || selected.bySubject() != domain.bySubject
+					|| !selected.equals(plans.getFirst().requirement())) {
+				return false;
+			}
+			covered[0] = true;
+		}
+		for (var scan : scanSites) {
+			int index = scan.occurrence();
+			if (!scan.forceLmdb() || index < 0 || index >= covered.length || covered[index]
+					|| plans.get(index).kind() != PhysicalAccessPlan.Kind.LMDB_AUTO) {
+				return false;
+			}
+			covered[index] = true;
+		}
+		return true;
+	}
+
+	/** A slot owns its view. Even immutable backing storage may use mutable search and materialization buffers. */
+	NativeLmdbQuerySource.NativeAdjacency[] preflightAdjacencies(NativeLmdbQuerySource.NativeProbe probe,
+			RowState row, AccessAssignment assignment, LmdbNativePhysicalAccessTrace.Attempt trace) throws IOException {
+		if (!canPreflight(assignment)) {
+			throw new IllegalStateException("The lowered slots do not implement the selected physical access plan");
+		}
+		assignment.validateScope(row);
+		var views = new NativeLmdbQuerySource.NativeAdjacency[adjacencies.length];
+		try {
+			for (int i = 0; i < views.length; i++) {
+				row.cancellation.check();
+				var request = adjacencies[i];
+				views[i] = probe.adjacency(request.predicate, request.bySubject);
+				row.cancellation.check();
+				String reason = refusal(request, views[i]);
+				if (trace != null) {
+					trace.adjacency(i, reason);
+				}
+				if (reason != null) {
+					throw new NativeAccessRequirement.Refused(request.requirement, reason);
+				}
+			}
+			return views;
+		} catch (NativeAccessRequirement.Refused refused) {
+			Throwable cleanup = closeAdjacencies(views, null);
+			if (cleanup != null) {
+				cleanup.addSuppressed(refused);
+				KernelRuntime.rethrowCloseFailure(cleanup);
+			}
+			throw refused;
+		} catch (IOException | RuntimeException | Error failure) {
+			closeAdjacencies(views, failure);
+			throw failure;
+		}
+	}
+
+	private static String refusal(AdjacencyRequest request, NativeLmdbQuerySource.NativeAdjacency view) {
+		if (view == null) {
+			return "VIEW_UNAVAILABLE";
+		}
+		if (request.needsKeyEnum && (!view.supportsKeyEnumeration() || view.keyCount() < 0)) {
+			return "ENUMERATION_UNAVAILABLE";
+		}
+		// A demoted enumeration is an existence witness. Empty runs would invent phantom keys.
+		return request.needsNonEmptyKeys && !view.keysImplyNonEmptyRuns() ? "NONEMPTY_KEYS_UNAVAILABLE" : null;
 	}
 
 	/** Closes query-owned adjacency views, preserving all cleanup failures. */
@@ -922,25 +1093,29 @@ final class LmdbNativeKernelBindings {
 	 */
 	NativeLmdbQuerySource.NativeAdjacency[] requestAdjacenciesPartial(NativeLmdbQuerySource.NativeProbe probe)
 			throws java.io.IOException {
+		return requestAdjacenciesPartial(probe, null);
+	}
+
+	NativeLmdbQuerySource.NativeAdjacency[] requestAdjacenciesPartial(NativeLmdbQuerySource.NativeProbe probe,
+			LmdbNativePhysicalAccessTrace.Attempt trace) throws java.io.IOException {
 		NativeLmdbQuerySource.NativeAdjacency[] views = new NativeLmdbQuerySource.NativeAdjacency[adjacencies.length];
-		for (int i = 0; i < adjacencies.length; i++) {
-			AdjacencyRequest request = adjacencies[i];
-			NativeLmdbQuerySource.NativeAdjacency view = probe.adjacency(request.predicate, request.bySubject);
-			if (view == null) {
-				continue;
+		try {
+			for (int i = 0; i < adjacencies.length; i++) {
+				var request = adjacencies[i];
+				var view = probe.adjacency(request.predicate, request.bySubject);
+				views[i] = view;
+				String reason = refusal(request, view);
+				if (trace != null) {
+					trace.adjacency(i, reason);
+				}
+				if (view != null && reason != null) {
+					views[i] = null;
+					view.close();
+				}
 			}
-			if (request.needsKeyEnum && (!view.supportsKeyEnumeration() || view.keyCount() < 0)) {
-				view.close();
-				continue;
-			}
-			if (request.needsNonEmptyKeys && !view.keysImplyNonEmptyRuns()) {
-				// A demoted keys-only enumeration is an existence witness; a view that may expose zero-sized runs
-				// (the fallback key-run cursor's contract) would produce phantom keys, so it flows into the same
-				// unavailable-view ladder as a missing adjacency.
-				view.close();
-				continue;
-			}
-			views[i] = view;
+		} catch (IOException | RuntimeException | Error failure) {
+			closeAdjacencies(views, failure);
+			throw failure;
 		}
 		return views;
 	}
@@ -950,7 +1125,12 @@ final class LmdbNativeKernelBindings {
 	 * packed/native and LMDB fallbacks retain the exact copied representation.
 	 */
 	BoundDomains bindDomains(NativeLmdbQuerySource.NativeProbe probe, RowState row, String route)
-			throws java.io.IOException {
+			throws IOException {
+		return bindDomains(probe, row, route, null);
+	}
+
+	BoundDomains bindDomains(NativeLmdbQuerySource.NativeProbe probe, RowState row, String route,
+			LmdbNativePhysicalAccessTrace.Attempt trace) throws IOException {
 		long[][] values = new long[keyDomains.length][];
 		int[] offsets = new int[keyDomains.length];
 		int[] lengths = new int[keyDomains.length];
@@ -961,10 +1141,28 @@ final class LmdbNativeKernelBindings {
 				lengths[i] = request.literal.length;
 				continue;
 			}
-			BoundDomain nativeDomain = bindNativeDomain(probe, request);
+			BoundDomain nativeDomain;
+			try (var adjacency = probe.adjacency(request.predicate, request.bySubject)) {
+				if (adjacency == null && request.requirement != null) {
+					if (trace != null) {
+						trace.boundDomain(i, "DOMAIN_VIEW_UNAVAILABLE", null);
+					}
+					throw new NativeAccessRequirement.Refused(request.requirement, "DOMAIN_VIEW_UNAVAILABLE");
+				}
+				if (request.requirement != null) {
+					row.cancellation.check();
+				}
+				nativeDomain = adjacency == null ? null : readNativeDomain(adjacency, request);
+				if (nativeDomain == null && request.requirement != null) {
+					throw new IOException("Certified key domain lost coverage during execution");
+				}
+			}
 			NativeLmdbQuerySource.AdjacencyAccessObserver observer = row == null || row.runtimePlan == null ? null
 					: row.runtimePlan.adjacencyAccessAt(route + ".keyDomain[" + i + "]");
 			if (nativeDomain != null) {
+				if (trace != null && request.requirement != null) {
+					trace.boundDomain(i, null, (long) nativeDomain.length());
+				}
 				if (observer != null) {
 					observer.access(true,
 							"JANINO_KEY_DOMAIN_ADJACENCY[direction="
@@ -1002,45 +1200,39 @@ final class LmdbNativeKernelBindings {
 		return new BoundDomains(values, offsets, lengths);
 	}
 
-	private static BoundDomain bindNativeDomain(NativeLmdbQuerySource.NativeProbe probe, DomainRequest request)
-			throws java.io.IOException {
-		try (NativeLmdbQuerySource.NativeAdjacency adjacency = probe.adjacency(request.predicate,
-				request.bySubject)) {
-			if (adjacency == null) {
-				return null;
-			}
-			NativeLmdbQuerySource.NativeAdjacency.NeighborSlice borrowed = new NativeLmdbQuerySource.NativeAdjacency.NeighborSlice();
-			if (adjacency.borrowNeighbors(request.key, borrowed)) {
-				long[] borrowedValues = borrowed.values();
-				if (borrowedValues == null) {
-					return new BoundDomain(NO_DOMAIN_VALUES, 0, 0);
-				}
-				return new BoundDomain(borrowedValues, borrowed.offset(), borrowed.length());
-			}
-			long handle = adjacency.find(request.key);
-			if (handle == NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED) {
-				return null;
-			}
-			if (handle == NativeLmdbQuerySource.NativeAdjacency.NOT_FOUND) {
+	private static BoundDomain readNativeDomain(NativeLmdbQuerySource.NativeAdjacency adjacency,
+			DomainRequest request) throws IOException {
+		NativeLmdbQuerySource.NativeAdjacency.NeighborSlice borrowed = new NativeLmdbQuerySource.NativeAdjacency.NeighborSlice();
+		if (adjacency.borrowNeighbors(request.key, borrowed)) {
+			long[] borrowedValues = borrowed.values();
+			if (borrowedValues == null) {
 				return new BoundDomain(NO_DOMAIN_VALUES, 0, 0);
 			}
-			long size = adjacency.size(handle);
-			if (size < 0L || size > Integer.MAX_VALUE) {
-				throw new java.io.IOException("native key domain is too large to materialize: " + size);
-			}
-			long[] values = new long[(int) size];
-			int copied = 0;
-			while (copied < values.length) {
-				int batch = Math.min(values.length - copied, 8192);
-				int count = adjacency.copyNeighbors(handle, copied, batch, values, copied);
-				if (count <= 0 || count > batch) {
-					throw new java.io.IOException(
-							"native adjacency copied " + count + " of " + batch + " requested domain values");
-				}
-				copied += count;
-			}
-			return new BoundDomain(values, 0, values.length);
+			return new BoundDomain(borrowedValues, borrowed.offset(), borrowed.length());
 		}
+		long handle = adjacency.find(request.key);
+		if (handle == NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED) {
+			return null;
+		}
+		if (handle == NativeLmdbQuerySource.NativeAdjacency.NOT_FOUND) {
+			return new BoundDomain(NO_DOMAIN_VALUES, 0, 0);
+		}
+		long size = adjacency.size(handle);
+		if (size < 0L || size > Integer.MAX_VALUE) {
+			throw new java.io.IOException("native key domain is too large to materialize: " + size);
+		}
+		long[] values = new long[(int) size];
+		int copied = 0;
+		while (copied < values.length) {
+			int batch = Math.min(values.length - copied, 8192);
+			int count = adjacency.copyNeighbors(handle, copied, batch, values, copied);
+			if (count <= 0 || count > batch) {
+				throw new java.io.IOException(
+						"native adjacency copied " + count + " of " + batch + " requested domain values");
+			}
+			copied += count;
+		}
+		return new BoundDomain(values, 0, values.length);
 	}
 
 	/** Assembles the runtime context for {@code JaninoKernel.bind}, snapshotting correlated entry slot values. */

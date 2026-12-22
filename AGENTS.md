@@ -121,11 +121,8 @@ Always keep untracked artifacts!
 
 ## ExecPlans
 
-When writing complex features or significant refactors, use an ExecPlan (as described in PLANS.md) from design to implementation.
-
-## ExecPlans
-
-When writing complex features or significant refactors, use an ExecPlan (as described in PLANS.md) from design to implementation.
+For complex features or significant refactors, use an ExecPlan as described in `.agent/PLANS.md` from design through implementation.
+Keep ExecPlans local. Never stage or commit new or updated ExecPlans.
 
 ---
 
@@ -632,7 +629,7 @@ Immediately after creating any new Java source file, add the signature comment (
   * Else, use `GH-0000` and note the missing issue number in the final summary/handoff.
 * Do not interrupt feature work to ask for an issue number; complete the request first, then apply the best-available `GH-XXXX` label when/if branching/committing is needed.
 * Branch: `git checkout -b GH-XXXX-your-slug`
-* Stage: `git add -A` (ensure new Java files have the required header).
+* Stage only intended files with `git add -- <path>...`. Ensure new Java files have the required header. Review `git diff --cached` before committing to confirm it contains no new or updated ExecPlan content.
 * Optional: formatter + quick install.
 * Commit: `git commit -m "GH-XXXX <short imperative summary>"`
 * Push & PR: use the default template; fill all fields; include `Fixes #XXXX` when an issue exists (if using `GH-0000`, omit `Fixes #...` and note the missing issue number in the final summary/handoff).
@@ -907,7 +904,8 @@ rdf4j: root project
 
 ## Safety & Boundaries
 
-* Don’t commit or push unless explicitly asked.
+* You may commit your own verified changes locally within the requested scope without separate permission unless the user asks to keep changes uncommitted.
+* Push only when the user explicitly asks.
 * Don’t add new dependencies without explicit approval.
 * Never revert unrelated working tree changes
 

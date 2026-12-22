@@ -39,9 +39,13 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.ReadOperationClosedException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions.Morsel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashBuild;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRangeClaims.KeyWindowCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRangeClaims.KeyWindows;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -86,7 +90,15 @@ final class LmdbNativeParallelKernelRows {
 
 	/** Number of independent kernel instances for an adjacency root, shared with cost-only DISTINCT merge pricing. */
 	static long rootWindowCount(long rootKeys, int workers) {
-		return LmdbNativeKernelPartitions.rangeCount(rootKeys, workers, RANGES_PER_WORKER);
+		return rootWindowCount(rootKeys, workers, false);
+	}
+
+	static long rootWindowCount(long rootKeys, int workers, boolean ranked) {
+		return LmdbNativeKernelPartitions.rangeCount(rootKeys, workers, rangesPerWorker(ranked));
+	}
+
+	private static int rangesPerWorker(boolean ranked) {
+		return ranked ? 1 : RANGES_PER_WORKER;
 	}
 
 	/**
@@ -102,6 +114,18 @@ final class LmdbNativeParallelKernelRows {
 		}
 		long windows = rootWindowCount(exactRootKeys, quotedWorkers);
 		return (int) Math.max(1D, Math.min(FILL_ROWS, Math.ceil(totalWorkerOutputRows / windows)));
+	}
+
+	/** The worker copies each emitted ID to a packed page before the coordinator can consume any of it. */
+	static LmdbNativeCostVector pageCopyWork(int columns, double rows, LmdbNativeWork.RowBounds bounds) {
+		return LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.SCANNED_ROW, rows, bounds)
+				.scale(columns);
+	}
+
+	/** Two owner cancellation checks plus a binding check per column. Only consumed rows do this serial work. */
+	static LmdbNativeCostVector pageReadWork(int columns, double rows, LmdbNativeWork.RowBounds bounds) {
+		return LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.MEMBERSHIP_TEST, rows, bounds)
+				.scale(columns + 2);
 	}
 
 	/** Proposal and opener must agree on this heuristic, including exact DISTINCT forcing. */
@@ -151,7 +175,12 @@ final class LmdbNativeParallelKernelRows {
 		PartitionRoot root = PartitionRoot.find(lowered.kernel.pipeline);
 		if (graphShape != null && LmdbNativeComposedKernelPartitions.graphRoot(lowered.kernel, bindings) >= 0) {
 			return new RootQuote(LmdbNativeStaticPrior.parallelSpeedup(graphShape, workers),
-					LmdbNativeStaticPrior.parallelAdmission(graphShape));
+					LmdbNativeStaticPrior.parallelAdmission(graphShape), workers);
+		}
+		var subquery = LmdbNativeComposedKernelPartitions.subqueryWork(lowered, arg, row, workers, null);
+		if (subquery != null) {
+			return new RootQuote(LmdbNativeStaticPrior.parallelSpeedup(subquery.shape(), subquery.workers()),
+					subquery.setup(), subquery.workers(), subquery);
 		}
 		double rootRows = estimatedRootRows;
 		if (root.adjacency >= 0) {
@@ -185,7 +214,8 @@ final class LmdbNativeParallelKernelRows {
 			return RootQuote.SERIAL;
 		}
 		var shape = new LmdbNativeStaticPrior.ParallelShape(true, rootRows, false, 1D, Double.NaN);
-		return new RootQuote(LmdbNativeStaticPrior.parallelSpeedup(shape, workers), LmdbNativeCostVector.zero());
+		return new RootQuote(LmdbNativeStaticPrior.parallelSpeedup(shape, workers), LmdbNativeCostVector.zero(),
+				workers);
 	}
 
 	/** Automatic catalog partitioning requires a bare GRAPH and full demand. Subqueries schedule their own input. */
@@ -202,8 +232,13 @@ final class LmdbNativeParallelKernelRows {
 		};
 	}
 
-	record RootQuote(double speedup, LmdbNativeCostVector admission) {
-		private static final RootQuote SERIAL = new RootQuote(1D, LmdbNativeCostVector.zero());
+	record RootQuote(double speedup, LmdbNativeCostVector admission, int workerLimit,
+			LmdbNativeComposedKernelPartitions.SubqueryWork subquery) {
+		private RootQuote(double speedup, LmdbNativeCostVector admission, int workerLimit) {
+			this(speedup, admission, workerLimit, null);
+		}
+
+		private static final RootQuote SERIAL = new RootQuote(1D, LmdbNativeCostVector.zero(), Integer.MAX_VALUE);
 	}
 
 	private record PartitionRoot(int adjacency, int domain, int wildcard, int scan) {
@@ -242,8 +277,12 @@ final class LmdbNativeParallelKernelRows {
 		if (!enabled() || !LmdbNativeParallelPipelines.enabled()) {
 			return 1D;
 		}
-		int threads = LmdbNativeParallelPipelines.configuredThreads();
-		return threads >= 2 ? (double) threads * RANGES_PER_WORKER : 1D;
+		return expectedBuildReplays(LmdbNativeParallelPipelines.configuredThreads());
+	}
+
+	/** A quoted route owns its admitted worker count, independently of other globally enabled peers. */
+	static double expectedBuildReplays(int workers) {
+		return workers >= 2 ? (double) workers * RANGES_PER_WORKER : 1D;
 	}
 
 	/**
@@ -344,7 +383,11 @@ final class LmdbNativeParallelKernelRows {
 		int graphSite = composedForced || automaticGraph
 				? LmdbNativeComposedKernelPartitions.graphRoot(lowered.kernel, bindings)
 				: -1;
-		int subquerySite = composedForced && graphSite < 0 && !unionRoot
+		var automaticSubquery = !composedForced && quotedReservation != null && rank == null
+				? LmdbNativeComposedKernelPartitions.subqueryWork(lowered, arg, row, quotedReservation.grantedWorkers(),
+						null)
+				: null;
+		int subquerySite = (composedForced || automaticSubquery != null) && graphSite < 0 && !unionRoot
 				? LmdbNativeComposedKernelPartitions.boundedSubqueryRoot(lowered.kernel, bindings)
 				: -1;
 		boolean composedRoot = unionRoot || graphSite >= 0 || subquerySite >= 0;
@@ -379,6 +422,7 @@ final class LmdbNativeParallelKernelRows {
 			if (scanPartitions == null || scanPartitions.length < 2) {
 				return debugDecline(explainTarget, "root-scan-not-splittable");
 			}
+			desiredWorkers = Math.min(scanPartitions.length, desiredWorkers);
 		} else if (!composedRoot) {
 			rootKeys = rootAdjacency >= 0 ? queryViews[rootAdjacency].keyCount()
 					: rootDomain >= 0 ? domains.length(rootDomain)
@@ -420,7 +464,10 @@ final class LmdbNativeParallelKernelRows {
 		if (subquerySite >= 0) {
 			try {
 				subquery = LmdbNativeComposedKernelPartitions.prepareSubquery(workerKernel, bindings, row, subquerySite,
-						desiredWorkers, kernelFactory, quotedReservation);
+						desiredWorkers, kernelFactory, quotedReservation, queryViews,
+						!emit.distinct && mods.orderKeys == null
+								&& mods.limit < 0L && mods.offset == 0L && rank == null,
+						automaticSubquery);
 			} catch (IOException e) {
 				throw new QueryEvaluationException(e);
 			}
@@ -455,18 +502,29 @@ final class LmdbNativeParallelKernelRows {
 			if (reservation == null) {
 				return debugDecline(explainTarget, "task-budget");
 			}
-			int threads = composedWork == null ? reservation.grantedWorkers()
-					: Math.min(reservation.grantedWorkers(), composedWork.size());
+			// Binding can replace a preferred adjacency with a scan, or yield fewer composed ranges.
+			// Release the excess before opening any worker sources or replicating a private build.
+			reservation.limitTo(desiredWorkers);
+			int threads = reservation.grantedWorkers();
 			if (threads < 2) {
 				reservation.close();
 				return debugDecline(explainTarget, "task-budget");
 			}
 			NativeLmdbQuerySource.ParallelSource[] sources;
+			ConcurrentLinkedQueue<long[]> ranges;
 			try {
+				// Position immutable work before opening worker readers or reserving build memory. A
+				// failed or cancelled directory lookup owns only the task reservation at this point.
+				ranges = rootScan >= 0 || composedWork != null ? null
+						: LmdbNativeKernelPartitions.ranges(rootKeys, threads, rangesPerWorker(rank != null),
+								rootAdjacency < 0 || rank != null ? null : queryViews[rootAdjacency]);
 				sources = row.source.openParallelSources(threads);
 			} catch (IOException e) {
 				reservation.close();
 				return debugDecline(explainTarget, "snapshot-unavailable-" + e);
+			} catch (RuntimeException | Error failure) {
+				reservation.close();
+				throw failure;
 			}
 			if (sources == null) {
 				reservation.close();
@@ -490,7 +548,7 @@ final class LmdbNativeParallelKernelRows {
 			}
 			LmdbNativeKernelIr.Kernel workerKernelFinal = workerKernel;
 			Supplier<JaninoKernel> workerFactory = () -> kernelFactory.apply(workerKernelFinal);
-			RowCursor cursor = start(lowered, rootAdjacency, rootDomain, rootWildcard, rootScan, domains, rootKeys,
+			RowCursor cursor = start(lowered, rootAdjacency, rootDomain, rootWildcard, rootScan, domains, ranges,
 					scanPartitions,
 					sources, threads, row, workerFactory, composedWork, kernelFactory, reservation, emit,
 					distinctAuthority,
@@ -504,6 +562,28 @@ final class LmdbNativeParallelKernelRows {
 		}
 	}
 
+	// Experimental until paired timing demonstrates that the saved tail covers each extra kernel bind.
+	static final String DONATION_WINDOW_KEYS = "rdf4j.lmdb.nativeParallel.donationWindowKeys";
+	static final AtomicLong DONATION_GROUPS = new AtomicLong();
+
+	private static KeyWindows rowDonation(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency,
+			Queue<long[]> windows, RowState row, Emit emit, int workers, NativeParallelRank ranking) {
+		int keys = Integer.getInteger(DONATION_WINDOW_KEYS, 0);
+		if (keys <= 0 || rootAdjacency < 0 || windows == null || ranking != null
+				|| emit.distinct || emit.mods.orderKeys != null || emit.mods.offset != 0L || emit.mods.limit >= 0L
+				|| row.encounterOrderRequired || row.remainingDemand().bounded() || lowered.bindings.needsHooks()
+				|| !lowered.kernel.pipeline.stream()
+						.allMatch(node -> node instanceof EnumerateAdjKeys
+								|| node instanceof Probe)) {
+			return null;
+		}
+		var snapshot = row.source.accessMetadata().scope();
+		if (snapshot == null) {
+			return null;
+		}
+		return KeyWindows.create(windows, snapshot, workers, keys);
+	}
+
 	/**
 	 * Submits the workers and waits for the first output page (or a clean end, or a failure) before handing the cursor
 	 * to the caller: a pre-handoff failure cancels the group, releases every resource, and declines to the sequential
@@ -511,8 +591,8 @@ final class LmdbNativeParallelKernelRows {
 	 * page before handoff (order is a whole-result property) and returns a materialized cursor.
 	 */
 	private static RowCursor start(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency, int rootDomain,
-			int rootWildcard, int rootScan, LmdbNativeKernelBindings.BoundDomains domains, long rootKeys,
-			LmdbRootScanPartition[] scanPartitions,
+			int rootWildcard, int rootScan, LmdbNativeKernelBindings.BoundDomains domains,
+			ConcurrentLinkedQueue<long[]> ranges, LmdbRootScanPartition[] scanPartitions,
 			NativeLmdbQuerySource.ParallelSource[] sources, int threads, RowState row,
 			Supplier<JaninoKernel> kernelFactory, List<Morsel> composedWork,
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
@@ -520,9 +600,12 @@ final class LmdbNativeParallelKernelRows {
 			NativeTermAuthority distinctAuthority,
 			Reservation workerMemory, NativeParallelRank rank) {
 		// One work queue either way: key-ordinal windows over an adjacency or domain root, or planned scan ranges.
-		ConcurrentLinkedQueue<long[]> ranges = rootScan >= 0 || composedWork != null ? null
-				: LmdbNativeKernelPartitions.ranges(rootKeys, threads, rank == null ? RANGES_PER_WORKER : 1);
 		Queue<Morsel> composedQueue = composedWork == null ? null : new ConcurrentLinkedQueue<>(composedWork);
+		var donation = composedQueue == null ? rowDonation(lowered, rootAdjacency, ranges, row, emit, threads, rank)
+				: null;
+		if (donation != null) {
+			DONATION_GROUPS.incrementAndGet();
+		}
 		ConcurrentLinkedQueue<LmdbRootScanPartition> scanQueue = rootScan >= 0
 				? new ConcurrentLinkedQueue<>(java.util.Arrays.asList(scanPartitions))
 				: null;
@@ -537,6 +620,7 @@ final class LmdbNativeParallelKernelRows {
 		NativeExecutionContext.WorkerTasks tasks = new NativeExecutionContext.WorkerTasks(threads, reservation::close);
 		LmdbFusedSipFactorizedRuntime.Session fusedParent = LmdbFusedSipFactorizedRuntime.currentOrNull();
 		LmdbNativeProbeDeadline probeParent = LmdbNativeProbeDeadline.currentOrNull();
+		boolean dictionaryInput = rank != null || lowered.bindings.mayReadDictionary();
 		ArrayList<Future<?>> futures = new ArrayList<>(threads);
 		for (int w = 0; w < threads; w++) {
 			NativeLmdbQuerySource.ParallelSource source = sources[w];
@@ -572,13 +656,13 @@ final class LmdbNativeParallelKernelRows {
 					})) {
 						try {
 							activateWorkerContext(worker, replayContext, activationFailure);
-							try (LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
-									.inherit(fusedParent);
+							try (var dictionaryReader = dictionaryInput ? source.openWorkerDictionaryReader() : null;
+									LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
+											.inherit(fusedParent);
 									LmdbNativeProbeDeadline.Scope probeScope = LmdbNativeProbeDeadline
 											.inherit(probeParent);
 									NativeExecutionPhaseEvent.InputScope inputPhases = NativeExecutionPhaseEvent
 											.inputScope(row.cancellation);
-									var reader = rank == null ? null : source.openWorkerDictionaryReader();
 									var ranking = rank == null ? null
 											: rank.worker(workerIndex, source, workerCancellation)) {
 								NativeExecutionPhaseEvent.kernelInput(lowered.kernel, lowered.bindings,
@@ -589,7 +673,7 @@ final class LmdbNativeParallelKernelRows {
 										cancelled,
 										composedQueue, firstArm, morselFactory,
 										startup,
-										startupReported, replayContext, ranking);
+										startupReported, replayContext, ranking, workerIndex, donation);
 								if (failure.get() == null && !cancelled.get()) {
 									inputPhases.complete();
 								}
@@ -880,8 +964,9 @@ final class LmdbNativeParallelKernelRows {
 			Queue<Morsel> composedQueue, Morsel firstArm,
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
 			CountDownLatch startup, AtomicBoolean startupReported,
-			NativeExecutionContext.WorkerContext replayContext, NativeParallelRank.Worker ranking)
-			throws IOException, InterruptedException {
+			NativeExecutionContext.WorkerContext replayContext, NativeParallelRank.Worker ranking, int workerIndex,
+			KeyWindows donation) throws IOException, InterruptedException {
+		var physical = lowered.trace == null ? null : lowered.trace.worker(workerIndex);
 		LmdbNativeKernelBindings bindings = lowered.bindings;
 		RowState workerRow = new RowState(source, consumerRow.layout, consumerRow.base,
 				consumerRow.telemetryTarget, consumerRow.exactValuesMetrics, workerCancellation);
@@ -901,6 +986,7 @@ final class LmdbNativeParallelKernelRows {
 		JaninoKernel prefetchedKernel = null;
 		LmdbNativeKernelHooks hooks = null;
 		RowState residualRow = null;
+		var keyWindows = donation == null ? null : new KeyWindowCursor(donation, source);
 		Throwable primaryFailure = null;
 		try {
 			if (!NativeRowSeeder.seed(workerRow.slots, consumerRow.layout, consumerRow.base, source)) {
@@ -989,6 +1075,11 @@ final class LmdbNativeParallelKernelRows {
 					if (scanPartition == null) {
 						break;
 					}
+				} else if (keyWindows != null) {
+					range = keyWindows.next();
+					if (range == null) {
+						break;
+					}
 				} else {
 					range = ranges.poll();
 					if (range == null) {
@@ -1034,6 +1125,9 @@ final class LmdbNativeParallelKernelRows {
 					if (arm != null) {
 						arm.restrictPlan(context, bindings, workerRow);
 					}
+					if (physical != null) {
+						physical.bind(kernel.workCounters(), scanner);
+					}
 					LmdbNativeJaninoCodegen.bind(kernel, context, "irKernelParallel");
 					int filled;
 					while ((filled = LmdbNativeJaninoCodegen.fill(kernel, buffer, FILL_ROWS,
@@ -1045,12 +1139,16 @@ final class LmdbNativeParallelKernelRows {
 							ranking.add(buffer, kept, stride, bindings.columnEngineSlots, workerRow);
 						} else if (kept > 0
 								&& !offer(output, new Page(Arrays.copyOf(buffer, kept * stride), kept), failure,
-										cancelled)) {
+										cancelled, workerRow.cancellation)) {
 							return;
 						}
 					}
 				} finally {
 					kernel.close();
+				}
+				if (keyWindows != null) {
+					// The whole key window has completed, including its continuation and output handoff.
+					keyWindows.completed();
 				}
 			}
 			if (workerRow.cancellation.isCancellationRequested()) {
@@ -1060,7 +1158,7 @@ final class LmdbNativeParallelKernelRows {
 				if (ranking != null) {
 					ranking.finish();
 				}
-				offer(output, Page.END, failure, cancelled);
+				offer(output, Page.END, failure, cancelled, workerRow.cancellation);
 			}
 		} catch (KernelQueryCancelledException cancelledByQuery) {
 			boolean scopeOwned = replayContext.ownsCancellation(cancelledByQuery.origin());
@@ -1088,6 +1186,16 @@ final class LmdbNativeParallelKernelRows {
 				startup.countDown();
 			}
 			Throwable closeFailure = null;
+			try {
+				if (keyWindows != null) {
+					if (cancelled.get()) {
+						donation.claims().cancel();
+					}
+					keyWindows.close();
+				}
+			} catch (RuntimeException | Error problem) {
+				closeFailure = problem;
+			}
 			try {
 				if (prefetchedKernel != null) {
 					prefetchedKernel.close();
@@ -1147,6 +1255,9 @@ final class LmdbNativeParallelKernelRows {
 				}
 			} catch (RuntimeException | Error problem) {
 				closeFailure = addCloseFailure(closeFailure, problem);
+			}
+			if (physical != null) {
+				physical.done();
 			}
 			Throwable retainedFailure = closeFailure == null ? primaryFailure
 					: addCloseFailure(primaryFailure, closeFailure);
@@ -1219,11 +1330,13 @@ final class LmdbNativeParallelKernelRows {
 
 	/** Bounded hand-off with abort checks; false means the group is shutting down and the worker should stop. */
 	private static boolean offer(ArrayBlockingQueue<Page> output, Page page, AtomicReference<Throwable> failure,
-			AtomicBoolean cancelled) throws InterruptedException {
+			AtomicBoolean cancelled, NativeCancellationToken cancellation) throws InterruptedException {
 		while (!output.offer(page, 50, TimeUnit.MILLISECONDS)) {
 			if (cancelled.get() || failure.get() != null) {
 				return false;
 			}
+			// The repository may wait for this worker's read operation before closing the delegate.
+			cancellation.check();
 		}
 		return true;
 	}

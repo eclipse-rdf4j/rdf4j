@@ -159,6 +159,135 @@ class LmdbNativeExistsPhysicalQuoteTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "VALUES", "NOT_VALUES", "HIDDEN", "PAIR", "EMPTY", "SINGLETON" })
+	void inMemoryWitnessDoesNotProbeStorage(String shape) {
+		MetadataSource source = new MetadataSource();
+		RowState row = row(source);
+		try {
+			SlotPlan input = pattern(source, SUBJECT, NAME, Term.slot(1), FIRST_ROWS);
+			SlotPlan body = switch (shape) {
+			case "EMPTY" -> EmptyPlan.INSTANCE;
+			case "SINGLETON" -> SingletonPlan.INSTANCE;
+			case "PAIR" -> new ValuesPlan(new ValuesRow[] {
+					new ValuesRow(new int[] { SUBJECT, 1 }, new long[] { NAME, NICK }) });
+			default -> values(SUBJECT);
+			};
+			NativeBooleanFilter filter = shape.equals("HIDDEN") ? new ExistsFilter(body, Set.of("a"))
+					: new ExistsFilter(body);
+			if (shape.equals("NOT_VALUES")) {
+				filter = new NegatedNativeBooleanFilter(filter, true);
+			}
+			FilterPlan plan = new FilterPlan(input, filter, body.producedMask());
+			var witness = directWitness(plan, row);
+			Class<?> expectedNode = switch (shape) {
+			case "HIDDEN", "EMPTY" -> LmdbNativeKernelIr.EnumerateDomain.class;
+			case "SINGLETON" -> LmdbNativeKernelIr.EnumerateEntry.class;
+			case "PAIR" -> LmdbNativeKernelIr.FilterCompareId.class;
+			default -> LmdbNativeKernelIr.FilterInConstants.class;
+			};
+			assertThat(witness.negated).isEqualTo(shape.equals("NOT_VALUES"));
+			List<LmdbNativeKernelIr.Node> pipeline = new ArrayList<>();
+			LmdbNativeKernelIr.visitNodes(witness.pipeline, pipeline::add);
+			assertThat(pipeline).anyMatch(expectedNode::isInstance);
+
+			var base = kernelQuote(input, row);
+			var quote = kernelQuote(plan, row);
+			for (Feature feature : List.of(Feature.INDEX_SEEK, Feature.SCANNED_ROW, Feature.DECODED_ROW)) {
+				assertThat(quote.expected(feature)).as("no storage work for %s", feature)
+						.isEqualTo(base.expected(feature));
+			}
+			if (shape.equals("HIDDEN")) {
+				assertThat(quote.expected(Feature.GENERATED_ROW)).isGreaterThan(base.expected(Feature.GENERATED_ROW));
+				assertThat(quote.expected(Feature.MEMBERSHIP_TEST)).isZero();
+			} else if (body instanceof ValuesPlan) {
+				assertThat(quote.expected(Feature.MEMBERSHIP_TEST)).isPositive();
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void onlyGraphPatternsAddSeeksInsideACompositeWitness(boolean alias) {
+		MetadataSource source = new MetadataSource();
+		RowState row = row(source);
+		try {
+			SlotPlan input = pattern(source, SUBJECT, NAME, Term.constant(NICK), FIRST_ROWS);
+			SlotPlan first = pattern(source, SUBJECT, WITNESS, Term.slot(1), SECOND_ROWS);
+			SlotPlan second = pattern(source, 1, NICK, Term.constant(NAME), SECOND_ROWS);
+			SlotPlan body = alias
+					? new ExtensionPlan(new JoinPlan(first, second), new CopyBinding[] { CopyBinding.slot(2, 1) })
+					: new JoinPlan(first, values(1));
+			FilterPlan plan = new FilterPlan(input, new ExistsFilter(body), 1L << SUBJECT);
+			var witness = directWitness(plan, row);
+			assertThat(witness.pipeline).anyMatch(alias ? LmdbNativeKernelIr.BindAlias.class::isInstance
+					: LmdbNativeKernelIr.FilterInConstants.class::isInstance);
+			double inputs = LmdbNativeCostVectors.rows(input, row, 0L);
+			assertThat(inputs).isPositive();
+			var quote = kernelQuote(plan, row);
+			assertThat(quote.expected(Feature.INDEX_SEEK))
+					.isEqualTo(kernelQuote(input, row).expected(Feature.INDEX_SEEK) + inputs * (alias ? 2 : 1));
+			if (!alias) {
+				assertThat(quote.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(inputs);
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void joinWitnessPricesValuesAtItsLoweredDepth(boolean graphReady) {
+		MetadataSource source = new MetadataSource();
+		RowState row = row(source);
+		try {
+			SlotPlan input = pattern(source, SUBJECT, NAME, Term.constant(NICK), FIRST_ROWS);
+			// A pattern with neither endpoint available must wait until VALUES supplies its first key.
+			SlotPlan graph = pattern(source, graphReady ? SUBJECT : 2, WITNESS, Term.slot(1), SECOND_ROWS);
+			SlotPlan body = new MultiJoinPlan(new SlotPlan[] { graph, values(1) }, new MaskedFilter[0]);
+			FilterPlan plan = new FilterPlan(input, new ExistsFilter(body), graphReady ? 1L << SUBJECT : 0L);
+			var witness = directWitness(plan, row);
+			if (graphReady) {
+				assertThat(witness.pipeline).anyMatch(LmdbNativeKernelIr.FilterInConstants.class::isInstance);
+			} else {
+				assertThat(witness.pipeline).singleElement().isInstanceOf(LmdbNativeKernelIr.SipDomainProbe.class);
+			}
+			var quote = kernelQuote(plan, row);
+			assertThat(quote.expected(Feature.MEMBERSHIP_TEST))
+					.isEqualTo(graphReady ? LmdbNativeCostVectors.rows(input, row, 0L) : 0D);
+			if (!graphReady) {
+				assertThat(quote.expected(Feature.GENERATED_ROW))
+						.isGreaterThan(kernelQuote(input, row).expected(Feature.GENERATED_ROW));
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	private static ValuesPlan values(int slot) {
+		return new ValuesPlan(new ValuesRow[] {
+				new ValuesRow(new int[] { slot }, new long[] { NAME }),
+				new ValuesRow(new int[] { slot }, new long[] { NICK }) });
+	}
+
+	private static LmdbNativeKernelIr.Exists directWitness(FilterPlan plan, RowState row) {
+		var lowered = LmdbNativeKernelLowering.lowerRows(plan, row, null, false);
+		assertThat(lowered).isNotNull();
+		assertThat(lowered.bindings.filterHooks).isEmpty();
+		assertInterpretable(lowered);
+		return nodes(lowered).stream()
+				.filter(LmdbNativeKernelIr.Exists.class::isInstance)
+				.map(LmdbNativeKernelIr.Exists.class::cast)
+				.findFirst()
+				.orElseThrow();
+	}
+
+	private static LmdbNativeCostVector kernelQuote(SlotPlan plan, RowState row) {
+		return LmdbNativePlanExecutionProfile.kernelVector(plan, row, row.boundMask(), Feature.GENERATED_ROW);
+	}
+
 	@Test
 	void hiddenOuterBindingsDoNotMakeAnIndependentWitnessNullable() {
 		MetadataSource source = new MetadataSource();

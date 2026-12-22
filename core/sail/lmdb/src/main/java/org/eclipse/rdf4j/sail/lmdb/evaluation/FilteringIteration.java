@@ -318,6 +318,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	final NativeLmdbQuerySource source;
 	final SlotPlan arg;
 	final boolean replaySafe;
+	final boolean dictionaryInput;
 	final NativeSlotLayout layout;
 	final int[] sourceSlots;
 	final String[] targetNames;
@@ -389,6 +390,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		this.source = source;
 		this.arg = arg;
 		this.replaySafe = SlotPlan.encounterOrderReplaySafe(arg);
+		this.dictionaryInput = SlotPlan.mayReadDictionary(arg);
 		this.layout = layout;
 		this.sourceSlots = sourceSlots;
 		this.targetNames = targetNames;
@@ -1025,6 +1027,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				LmdbNativeDispatchLoop.Selection<List<BindingSet>> ordered = new LmdbNativeDispatchLoop<>(
 						LmdbNativeDecisionPoint.ORDER, orderedStrategies(row, base, values, comparator, emitCap),
 						originalExpr)
+								.trace(arg, row)
 								.sharedRow(row)
 								.forcing(forcedExecutionStrategyName())
 								.advice(LmdbNativeAdvisoryLearner.scope(row, arg))
@@ -1071,7 +1074,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			snapshots.cancellationPoll(row.cancellation::check);
 			long ordinal = 0L;
 			long[] packed = new long[sortLayout.liveToPlan.length];
-			try (RowCursor cursor = openSortInput(row, parallelInput)) {
+			try (RowCursor cursor = openSortInput(row, parallelInput).materializedRows()) {
 				while (row.advance(cursor)) {
 					sortLayout.pack(row.slots, packed);
 					snapshots.add(packed, ordinal++);
@@ -1232,7 +1235,10 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			snapshots.cancellationPoll(row.cancellation::check);
 			long[] packed = new long[sortLayout.liveToPlan.length];
 			long ordinal = 0L;
-			try (RowCursor cursor = openSortInput(row, parallelInput)) {
+			NativeUnorderedInput input = openSortInput(row, parallelInput);
+			try (RowCursor cursor = input.materializedRows();
+					var dictionaryReader = LmdbNativeKernelExecution.scopesDictionaryFills(input.cursor) ? null
+							: row.source.openWorkerDictionaryReader()) {
 				while (row.advance(cursor)) {
 					if (topKDistinct == null || topKDistinct.add(row.slots)) {
 						sortLayout.pack(row.slots, packed);
@@ -1293,12 +1299,12 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		return null;
 	}
 
-	private RowCursor openSortInput(RowState row, boolean parallelInput) throws IOException {
+	private NativeUnorderedInput openSortInput(RowState row, boolean parallelInput) throws IOException {
 		// Only the ranked merge carries worker range ordinals. If it cannot serve this subquery, the sort
 		// assigns ordinals as it reads. Taking pages in arrival order would change which ties survive the slice.
 		// This row belongs to the sort and must retain the requirement throughout lazy input consumption.
 		row.encounterOrderRequired |= parallelInput;
-		return openUnorderedInput(row).materializedRows();
+		return openUnorderedInput(row);
 	}
 
 	private static boolean safeTopKCapacity(long emitCap, int slotCount) {
@@ -1750,12 +1756,13 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			}
 		}
 		LmdbNativeOffers<NativeUnorderedInput> offers = new LmdbNativeOffers<NativeUnorderedInput>(
-				LmdbNativeDecisionPoint.ROW).fallbackEstimate(LmdbNativeCostVectors.sweepWork(row))
+				LmdbNativeDecisionPoint.ROW)
 						.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 		offerUnorderedStrategies(row, distinctPlan, multiJoin, correlatedEntry, retainedSlots, offers);
 		{
 			LmdbNativeDispatchLoop.Selection<NativeUnorderedInput> selection = new LmdbNativeDispatchLoop<>(
 					LmdbNativeDecisionPoint.ROW, offers.strategies(), originalExpr)
+							.trace(arg, row)
 							.demand(row.demand, distinct)
 							.sharedRow(row)
 							.forcing(forcedStrategy)
@@ -1810,55 +1817,96 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		LmdbNativeWork work = arg.estimateWork(row, row.boundMask());
 		LmdbNativeWork planning = LmdbNativeWork.planning(arg, row, row.boundMask());
 		double rows = LmdbNativeWork.rowsOut(arg, row, row.boundMask());
-		// an input nobody can price is quoted at the sweep it degrades to, never without a ceiling
-		LmdbNativeCostQuote quote = LmdbNativeCostQuote.ofWork(planning.known() ? planning
-				: work.known() ? work
-						: LmdbNativeCostVectors.sweepWork(row),
-				rows)
+		LmdbNativeCostQuote quote = LmdbNativeCostQuote.ofWork(LmdbNativeWork.ZERO, work, planning.point(), rows)
 				.ordered(true)
 				.withInputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 		List<LmdbNativeStrategy<Void, List<BindingSet>>> strategies = new ArrayList<>(5);
-		// A pending compiled kernel declines its own candidate. The independently offered interpreter can then
-		// serve under its actual tier, and neither serial candidate may silently open a parallel worker group.
-		boolean streamingKernel = LmdbNativeKernelExecution.orderedRowsMayStream(arg, row.boundMask(), orderSlots);
+		// A cold compiled kernel can recover through the interpreter under its actual serving identity.
+		// Both candidates quote that fallback envelope and retain serial worker ownership.
+		boolean streamingKernel = !LmdbNativeKernelExecution.hasFusionOpportunity(arg)
+				|| LmdbNativeKernelExecution.orderedRowsMayStream(arg, row.boundMask(), orderSlots);
 		if (streamingKernel) {
 			if (LmdbNativeKernelExecution.wildcardIrCandidate(arg) && row.source.mayHaveWildcardViews()) {
-				addOrderedKernelStrategies(strategies, row, values, quote, true);
+				addOrderedKernelStrategies(strategies, row, values, true);
 			}
-			addOrderedKernelStrategies(strategies, row, values, quote, false);
+			addOrderedKernelStrategies(strategies, row, values, false);
 		}
 		String factorizedTag = emitCap == Long.MAX_VALUE
 				? LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT
 				: LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_TOP_K;
-		LmdbNativeCostQuote orderedFactorized = orderedFactorizedQuote(row, emitCap, rows, quote);
+		boolean factorizedEnabled = orderedFactorizedEnabled();
+		boolean factorizedCorrelated = (arg.producedMask() & row.boundMask()) != 0L;
+		LmdbNativeCostQuote orderedFactorized = factorizedEnabled && !factorizedCorrelated
+				? orderedFactorizedQuote(row, emitCap, rows, quote)
+				: null;
 		LmdbNativeCostQuote factorizedQuote = orderedFactorized == null ? null
 				: orderedFactorized.withInputSpread(quote.inputSpread());
 		strategies.add(LmdbNativeStrategy.of(LmdbNativeDecisionPoint.ORDER, factorizedTag,
-				context -> factorizedQuote == null ? LmdbNativeAdmission.declined("not-multi-join")
-						: LmdbNativeAdmission.of(LmdbNativeCandidate.of(factorizedTag, factorizedQuote,
-								() -> tryEvaluateOrderedFactorized(base, values, comparator, emitCap)))));
+				context -> !factorizedEnabled ? LmdbNativeAdmission.declined("disabled")
+						: factorizedCorrelated ? LmdbNativeAdmission.declined("correlated-entry")
+								: factorizedQuote == null ? LmdbNativeAdmission.declined("not-multi-join")
+										: LmdbNativeAdmission.of(LmdbNativeCandidate.of(factorizedTag, factorizedQuote,
+												() -> tryEvaluateOrderedFactorized(base, values, comparator,
+														emitCap)))));
 		return strategies;
 	}
 
 	private void addOrderedKernelStrategies(List<LmdbNativeStrategy<Void, List<BindingSet>>> strategies, RowState row,
-			AggContext values, LmdbNativeCostQuote quote, boolean wildcard) {
+			AggContext values, boolean wildcard) {
 		String staticDecline = LmdbNativeKernelExecution.hasFusionOpportunity(arg) ? null : "no-fusion-opportunity";
 		if (LmdbNativeJaninoCodegen.enabled()) {
 			String tag = wildcard ? LmdbNativeAttemptMetrics.PATH_IR_KERNEL_WILDCARD
 					: LmdbNativeAttemptMetrics.PATH_IR_KERNEL;
 			strategies.add(LmdbNativeStrategy.of(LmdbNativeDecisionPoint.ORDER, tag,
 					context -> staticDecline != null ? LmdbNativeAdmission.declined(staticDecline)
-							: LmdbNativeAdmission.of(LmdbNativeCandidate.of(tag, quote,
-									() -> tryEvaluateOrderedKernel(row, values, false, wildcard)))));
+							: LmdbNativeAdmission.of(orderedKernelCandidate(row, values, tag, false, wildcard))));
 		}
 		if (LmdbNativeKernelInterpreter.enabled()) {
 			String tag = wildcard ? LmdbNativeAttemptMetrics.PATH_IR_KERNEL_WILDCARD_INTERPRETED
 					: LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED;
 			strategies.add(LmdbNativeStrategy.of(LmdbNativeDecisionPoint.ORDER, tag,
 					context -> staticDecline != null ? LmdbNativeAdmission.declined(staticDecline)
-							: LmdbNativeAdmission.of(LmdbNativeCandidate.of(tag, quote,
-									() -> tryEvaluateOrderedKernel(row, values, true, wildcard)))));
+							: LmdbNativeAdmission.of(orderedKernelCandidate(row, values, tag, true, wildcard))));
 		}
+	}
+
+	private LmdbNativeCandidate<List<BindingSet>> orderedKernelCandidate(RowState row, AggContext values, String tag,
+			boolean interpreted, boolean wildcard) {
+		// Only a resumable Emit can serve this bridge. Its retained ORDER keys are therefore empty; source
+		// accesses, private builds and execution tier are the ordinary row kernel's physical work.
+		LmdbNativeCostQuote input = cursorQuote(tag, row, null, true);
+		double consumed = limit < 0L ? Double.POSITIVE_INFINITY
+				: NativeSliceMath.limitPlusOffset(limit, Math.max(0L, offset));
+		LmdbNativeCostVector work = input.forSlice(consumed);
+		LmdbNativeCostVector.Builder total = LmdbNativeCostVector.builder();
+		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+			if (feature != LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION) {
+				total.add(feature, work.low(feature), work.expected(feature), work.high(feature));
+			}
+		}
+		// OFFSET is consumed inside the terminal, before the adapter creates a BindingSet. LIMIT bounds
+		// those allocations even when source selectivity leaves the physical input ceiling unknown.
+		double output = Double.isFinite(input.outputRows()) ? Math.max(0D, input.outputRows() - Math.max(0L, offset))
+				: Double.NaN;
+		double maximum = Math.max(0D,
+				LmdbNativeCostVectors.rowBounds(arg, row, row.boundMask()).high() - Math.max(0L, offset));
+		if (limit >= 0L) {
+			output = Math.min(output, limit);
+			maximum = Math.min(maximum, limit);
+		}
+		output = Math.min(output, maximum);
+		total.add(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, 0D,
+				Double.isFinite(output) ? output : 0D, maximum);
+		// This opener returns a complete list, so every quoted phase precedes its first consumer row.
+		LmdbNativeCostQuote quote = new LmdbNativeCostQuote(total.build(), LmdbNativeCostVector.zero(), output,
+				true, false).withInputSpread(input.inputSpread());
+		if (maximum == 0D) {
+			quote = quote.withProvenEmptyOutput();
+		}
+		return LmdbNativeStrategyProposal.candidate(new LmdbNativeStrategyProposal<List<BindingSet>>(
+				() -> tryEvaluateOrderedKernel(row, values, interpreted, wildcard), LmdbNativeWork.UNKNOWN,
+				LmdbNativeWork.ZERO, output, tag, () -> {
+				}).withCostQuote(quote));
 	}
 
 	/**
@@ -1915,7 +1963,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			// set-at-a-time form stays the ceiling when a frontier size is unknown
 			LmdbNativeLeapfrogQuote.Quote quote = LmdbNativeLeapfrogQuote.quote(leapfrog, row, row.boundMask());
 			LmdbNativeCostQuote costQuote = quote != null
-					? LmdbNativeCostQuote.streaming(quote.vector(), estimatedRows(row))
+					? quote.cost(estimatedRows(row), LmdbNativeCostVector.zero())
 					: LmdbNativeCostQuote.streaming(LmdbNativeCostVectors.setAtATime(arg, row, row.boundMask(),
 							LmdbNativeCostVector.Feature.INTERPRETED_ROW), estimatedRows(row));
 			arbiter.offer(() -> inputProposal(
@@ -1954,10 +2002,12 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				LmdbNativeKernelExecution.proposeWildcardRows(arg, row, originalExpr, false), this::acceptKernel));
 		arbiter.offer(() -> wrapCursorProposal(row,
 				LmdbNativeKernelExecution.proposeWildcardRows(arg, row, originalExpr, true), this::acceptKernel));
-		arbiter.offer(() -> wrapCursorProposal(row,
-				LmdbNativeKernelExecution.proposeRows(serialInput, row, originalExpr, false), this::acceptKernel));
-		arbiter.offer(() -> wrapCursorProposal(row,
-				LmdbNativeKernelExecution.proposeRows(serialInput, row, originalExpr, true), this::acceptKernel));
+		arbiter.offerScoped(exclusions -> wrapCursorProposal(row,
+				LmdbNativeKernelExecution.proposeRows(serialInput, row, originalExpr, false, exclusions),
+				this::acceptKernel, serialInput));
+		arbiter.offerScoped(exclusions -> wrapCursorProposal(row,
+				LmdbNativeKernelExecution.proposeRows(serialInput, row, originalExpr, true, exclusions),
+				this::acceptKernel, serialInput));
 		if (distinct && orderSlots.length == 0) {
 			// The DISTINCT-sinking kernel replaces input AND dedup in one cursor; it competes here instead of
 			// capturing by ladder position (which starved factorized/batch and generated no cost evidence). The
@@ -2096,7 +2146,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		MultiJoinPlan multiJoin = arg instanceof MultiJoinPlan join && join.children.length > 0 ? join : null;
 		try {
 			LmdbNativeOffers<NativeUnorderedInput> offers = new LmdbNativeOffers<NativeUnorderedInput>(
-					LmdbNativeDecisionPoint.ROW).fallbackEstimate(LmdbNativeCostVectors.sweepWork(row))
+					LmdbNativeDecisionPoint.ROW)
 							.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 			NativeTupleDistinctPlan distinctPlan = distinct ? LmdbNativeOrderPlanner.tuple(arg, sourceSlots, row)
 					: null;
@@ -2184,14 +2234,15 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			boolean directPatternBatch = arg instanceof PatternPlan pattern && pattern.p.isConstant();
 			LmdbNativeStrategyProposal<NativeUnorderedInput> direct = planProposal(
 					() -> openDirectBatch(row, capacity), LmdbNativeAttemptMetrics.PATH_BATCH, arg,
-					row, LmdbNativeCostVector.Feature.BATCH_ROW, directPatternBatch ? capacity : 1);
+					row, LmdbNativeCostVector.Feature.BATCH_ROW, capacity);
 			// Composed wildcard batches can be exposed as scalar cursors. Only this plain fixed-predicate
 			// pattern proves that the consumer filters a complete selected batch before returning its first key.
 			return directPatternBatch ? withOrdinaryRootDistinctTracker(direct, row, capacity) : direct;
 		}
 		boolean ordinaryBatch = proposal == null;
 		if (proposal == null) {
-			proposal = multiJoin.proposeBatch(row, capacity);
+			proposal = multiJoin.proposeBatch(row, capacity,
+					forcedIncludes(forcedExecutionStrategyName(), LmdbNativeAttemptMetrics.PATH_BATCH));
 		}
 		if (proposal == null) {
 			LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeAttemptMetrics.PATH_BATCH,
@@ -2465,6 +2516,12 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	private LmdbNativeStrategyProposal<NativeUnorderedInput> wrapCursorProposal(RowState row,
 			LmdbNativeStrategyProposal<RowCursor> proposal,
 			java.util.function.BiFunction<RowState, RowCursor, NativeUnorderedInput> accepter) {
+		return wrapCursorProposal(row, proposal, accepter, arg);
+	}
+
+	private LmdbNativeStrategyProposal<NativeUnorderedInput> wrapCursorProposal(RowState row,
+			LmdbNativeStrategyProposal<RowCursor> proposal,
+			java.util.function.BiFunction<RowState, RowCursor, NativeUnorderedInput> accepter, SlotPlan input) {
 		if (proposal == null) {
 			return null;
 		}
@@ -2476,8 +2533,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			}
 		}, proposal.work, proposal.startupWork, proposal.estRows, proposal.tag, proposal::close)
 				.withOptionalPlanningWork(proposal.planningWork())
+				.withAccesses(proposal.accesses)
 				.withCostQuote(proposal.costQuote() != null ? proposal.costQuote()
-						: cursorQuote(proposal.tag, row, proposal.parallelWorkers()))
+						: cursorQuote(proposal.tag, row, proposal, orderSlots.length == 0, input))
 				.withDominates(proposal.dominates()),
 				row);
 	}
@@ -2554,16 +2612,32 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		LmdbNativeStrategyProposal<NativeUnorderedInput> proposal = inputProposal(opener, tag,
 				plan.estimateWork(row, boundMask), rows)
 						.withPlanningWork(LmdbNativeWork.planning(plan, row, boundMask));
-		LmdbNativeCostVector producer = LmdbNativePlanExecutionProfile.profile(plan, row, boundMask, mode);
 		LmdbNativeCostVector materialization = LmdbNativeCostVectors.boundedRows(
 				LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, rows,
 				LmdbNativeCostVectors.rowBounds(plan, row, boundMask));
+		if (mode == LmdbNativePlanExecutionProfile.Mode.BATCH) {
+			LmdbNativeCostQuote selected = LmdbNativePlanExecutionProfile.selectedBatchQuote(plan, row, boundMask,
+					boundMask, producerBatchSize);
+			if (selected != null) {
+				// Keep the admitted producer's independent source/output clocks and any batch-preserving wrapper
+				// callbacks. Consumer BindingSets still follow requested demand rather than the producer page size.
+				return proposal.withCostQuote(new LmdbNativeCostQuote(selected.startup(),
+						selected.streaming().plus(materialization), selected.outputRows(), selected.ordered(),
+						selected.distinct(), selected.chunked(), selected.inputSpread(), selected.outputProvenEmpty()));
+			}
+			if (!(plan instanceof PatternPlan pattern && pattern.p.isConstant())) {
+				// Composed wildcard and native continuations do not prove this complete output-buffer contract.
+				producerBatchSize = 1;
+			}
+		}
+		var phases = LmdbNativePlanExecutionProfile.phases(plan, row, boundMask, mode, rowFeature);
+		LmdbNativeCostVector producer = phases.streaming();
 		// The plain direct pattern fills a complete selected batch before exposing its first output.
 		// Consumer BindingSets still follow requested demand, independently of that producer buffer.
 		LmdbNativeCostQuote quote = producerBatchSize > 1 && rows > 0D && Double.isFinite(rows)
-				? new LmdbNativeCostQuote(LmdbNativeCostVector.zero(), materialization, rows, false, false,
+				? new LmdbNativeCostQuote(phases.startup(), materialization, rows, false, false,
 						new LmdbNativeCostQuote.ChunkedWork(producer, rows, producerBatchSize))
-				: LmdbNativeCostQuote.streaming(producer.plus(materialization), rows);
+				: new LmdbNativeCostQuote(phases.startup(), producer.plus(materialization), rows, false, false);
 		return proposal.withCostQuote(quote);
 	}
 
@@ -2572,63 +2646,88 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	 * interpreted tiers an interpreted row, pipelines a batch row; parallel variants divide the streaming part by the
 	 * worker count and pay one worker start per worker; DISTINCT-sinking variants pay a distinct update per row.
 	 */
-	private LmdbNativeCostQuote cursorQuote(String tag, RowState row, int quotedWorkers) {
+	private LmdbNativeCostQuote cursorQuote(String tag, RowState row, LmdbNativeStrategyProposal<RowCursor> proposal,
+			boolean resumableRows) {
+		return cursorQuote(tag, row, proposal, resumableRows, arg);
+	}
+
+	private LmdbNativeCostQuote cursorQuote(String tag, RowState row, LmdbNativeStrategyProposal<RowCursor> proposal,
+			boolean resumableRows, SlotPlan input) {
+		int quotedWorkers = proposal == null ? 1 : proposal.parallelWorkers();
 		long boundMask = row.boundMask();
 		boolean pipelines = LmdbNativeAttemptMetrics.PATH_PARALLEL_PIPELINES.equals(tag);
 		LmdbNativeCostVector.Feature rowFeature = pipelines ? LmdbNativeCostVector.Feature.BATCH_ROW
 				: tag.contains("Interpreted") ? LmdbNativeCostVector.Feature.INTERPRETED_ROW
 						: LmdbNativeCostVector.Feature.GENERATED_ROW;
-		double rows = LmdbNativeWork.rowsOut(arg, row, boundMask);
+		double rows = LmdbNativeWork.rowsOut(input, row, boundMask);
 		boolean ordinarySerial = LmdbNativeAttemptMetrics.PATH_IR_KERNEL.equals(tag)
 				|| LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED.equals(tag);
 		boolean wildcardSerial = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_WILDCARD.equals(tag)
 				|| LmdbNativeAttemptMetrics.PATH_IR_KERNEL_WILDCARD_INTERPRETED.equals(tag);
 		boolean ordinaryParallel = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL.equals(tag)
 				|| LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED.equals(tag);
-		if ((ordinarySerial || ordinaryParallel) && orderSlots.length == 0) {
-			LmdbNativeCostQuote hash = ordinarySerial
-					? LmdbNativeKernelHashCostQuote.quote(arg, row, rowFeature, rows,
-							LmdbNativeKernelExecution.rowFillSize(replaySafe))
-					: LmdbNativeKernelHashCostQuote.parallelQuote(arg, row, rowFeature, rows, quotedWorkers);
+		if (ordinaryParallel && resumableRows) {
+			var hash = LmdbNativeKernelHashCostQuote.parallelQuote(input, row, rowFeature, rows, quotedWorkers);
 			if (hash != null) {
 				return hash;
 			}
 		}
-		// a kernel lowers EXISTS and MINUS bodies to witnesses and OPTIONAL to correlated probes; a pipeline runs
-		// the batch cursors; the interpreted tier walks the same IR as the compiled one
-		LmdbNativeCostVector streaming = pipelines
-				? LmdbNativePlanExecutionProfile.profile(arg, row, boundMask,
-						LmdbNativePlanExecutionProfile.Mode.BATCH)
-				: LmdbNativePlanExecutionProfile.kernelVector(arg, row, boundMask, rowFeature);
+		// Only ordinary serial row lowering owns a single private build across the complete producer tree.
+		var phases = ordinarySerial && resumableRows
+				? LmdbNativePlanExecutionProfile.serialRowPhases(input, row, rowFeature, rows,
+						proposal == null ? AccessAssignment.EMPTY : proposal.accesses)
+				: LmdbNativePlanExecutionProfile.phases(input, row, boundMask,
+						pipelines ? LmdbNativePlanExecutionProfile.Mode.BATCH
+								: LmdbNativePlanExecutionProfile.Mode.KERNEL,
+						rowFeature);
+		if (phases.kernelHash()) {
+			return LmdbNativeKernelHashCostQuote.quote(input, row, phases, rows,
+					LmdbNativeKernelExecution.rowFillSize(SlotPlan.encounterOrderReplaySafe(input)));
+		}
+		LmdbNativeCostVector streaming = phases.streaming();
 		if (tag.contains("Distinct")) {
 			streaming = streaming
 					.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.DISTINCT_UPDATE, rows,
-							LmdbNativeCostVectors.rowBounds(arg, row, boundMask)));
+							LmdbNativeCostVectors.rowBounds(input, row, boundMask)));
 		}
-		LmdbNativeCostVector startup = LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D);
-		var bounds = LmdbNativeCostVectors.rowBounds(arg, row, boundMask);
-		int columns = Long.bitCount(arg.producedMask());
+		LmdbNativeCostVector startup = phases.startup()
+				.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D));
+		var bounds = LmdbNativeCostVectors.rowBounds(input, row, boundMask);
+		int columns = Long.bitCount(input.producedMask());
 		int workers = 1;
 		if (pipelines || tag.contains("Parallel")) {
 			workers = quotedWorkers > 0 ? quotedWorkers
 					: Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers());
-			var shape = LmdbNativeStaticPrior.ParallelShape.rows(arg, row, boundMask);
+			var shape = LmdbNativeStaticPrior.ParallelShape.rows(input, row, boundMask);
 			double speedup;
 			if (ordinaryParallel && !shape.partitionable()) {
-				var quote = LmdbNativeParallelKernelRows.composedRootQuote(arg, row, shape.rootRows(), workers,
+				var quote = LmdbNativeParallelKernelRows.composedRootQuote(input, row, shape.rootRows(), workers,
 						rowFeature == LmdbNativeCostVector.Feature.INTERPRETED_ROW);
+				if (quote.workerLimit() < workers) {
+					proposal.limitParallelWorkers(quote.workerLimit());
+					workers = proposal.parallelWorkers();
+				}
 				speedup = quote.speedup();
-				startup = startup.plus(quote.admission());
+				if (quote.subquery() != null) {
+					var split = quote.subquery().phases(streaming, row, rowFeature);
+					startup = startup.plus(split.startup());
+					streaming = split.streaming();
+				} else {
+					startup = startup.plus(quote.admission());
+				}
 			} else {
 				speedup = LmdbNativeStaticPrior.parallelSpeedup(shape, workers);
 			}
 			if (ordinaryParallel) {
-				// Arrays.copyOf publishes packed IDs, without running a batch operator on each copied row.
-				streaming = streaming.plus(
-						LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.SCANNED_ROW, rows, bounds)
-								.scale(columns));
+				streaming = streaming.plus(LmdbNativeParallelKernelRows.pageCopyWork(columns, rows, bounds));
 			}
-			streaming = streaming.scale(1D / speedup);
+			streaming = LmdbNativeCostVectors.partitionedWorkerWork(streaming, workers, speedup);
+			if (tag.contains("Distinct")) {
+				// The specialized quote counts keys per window. Without that proof the query thread
+				// can see every input again, even after worker-private deduplication.
+				streaming = streaming.plus(
+						LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.DISTINCT_UPDATE, rows, bounds));
+			}
 			startup = startup.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, workers));
 		}
 		// Consumer output is not worker-private and does not inherit producer-page rounding. A sampled output
@@ -2636,17 +2735,14 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		LmdbNativeCostVector materialization = LmdbNativeCostVectors.boundedRows(
 				LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, rows, bounds);
 		if (ordinaryParallel) {
-			// The coordinator checks owner cancellation on entry and before advancing the page. It then
-			// checks and binds each emitted column. This work stays serial and grows with OPTIONAL fanout.
-			materialization = materialization
-					.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.MEMBERSHIP_TEST, rows, bounds)
-							.scale(columns + 2));
+			materialization = materialization.plus(LmdbNativeParallelKernelRows.pageReadWork(columns, rows, bounds));
 		}
 		// Both serial families use the same buffered KernelRowCursor. A wildcard-view family is not permission
 		// to quote fractional producer work before that buffer has been filled.
-		int fillRows = ordinarySerial || wildcardSerial ? LmdbNativeKernelExecution.rowFillSize(replaySafe)
-				: ordinaryParallel ? parallelRowPageSize(arg, row, rows, workers) : 0;
-		if (orderSlots.length == 0 && fillRows > 1 && onlyBufferedPatternWork(arg)
+		int fillRows = ordinarySerial || wildcardSerial
+				? LmdbNativeKernelExecution.rowFillSize(SlotPlan.encounterOrderReplaySafe(input))
+				: ordinaryParallel ? parallelRowPageSize(input, row, rows, workers) : 0;
+		if (resumableRows && fillRows > 1 && onlyBufferedPatternWork(input)
 				&& rows > 0D && Double.isFinite(rows)) {
 			// The row bridge fills a complete producer buffer before exposing its first row. BindingSet output
 			// still follows consumed demand in its explicit streaming interval, never rounded to this buffer.
@@ -3726,10 +3822,11 @@ final class NativeUnorderedInput implements AutoCloseable {
 			long started = observing.beginPull();
 			boolean advanced = row.advance(cursor);
 			observing.endPull(started);
+			observing.emitted(advanced ? 1L : 0L);
 			return advanced;
 		} catch (IOException | RuntimeException | Error failure) {
 			if (observing != null) {
-				observing.failed();
+				observing.failed(failure);
 			}
 			// This input owns the attempt even if its row later restores or replaces the mutable carrier pointer.
 			// Keep a trial-private failure local until its arbiter decides whether it escapes.
@@ -3757,14 +3854,21 @@ final class NativeUnorderedInput implements AutoCloseable {
 			long started = observing.beginPull();
 			int filled = row.fill(batchCursor, batch);
 			observing.endPull(started);
+			observing.emitted(filled == 0 ? 0L : batch.selectedCount);
 			return filled;
 		} catch (IOException | RuntimeException | Error failure) {
 			if (observing != null) {
-				observing.failed();
+				observing.failed(failure);
 			}
 			failScalarFilterAttempt(failure, false);
 			throw failure;
 		}
+	}
+
+	LmdbNativeCostObservation takeObservation() {
+		var result = observation;
+		observation = null;
+		return result;
 	}
 
 	void markExhausted() {
@@ -3792,6 +3896,7 @@ final class NativeUnorderedInput implements AutoCloseable {
 			return;
 		}
 		closed = true;
+		long cleanup = observation == null ? 0L : observation.beginCleanup();
 		Throwable failure = KernelRuntime.closeResource(batchCursor, null);
 		batchCursor = null;
 		failure = KernelRuntime.closeResource(cursor, failure);
@@ -3821,8 +3926,8 @@ final class NativeUnorderedInput implements AutoCloseable {
 		} else if (selectedInputAccepted && scalarFilterAttempt != null) {
 			scalarFilterAttempt.accept();
 		}
-		if (failure == null && completed && selectedInputAccepted && observation != null) {
-			observation.completed();
+		if (observation != null) {
+			observation.closed(completed && selectedInputAccepted, false, failure, cleanup);
 		}
 		if (scalarFilterAttempt != null && row.scalarFilterAttempt == scalarFilterAttempt) {
 			row.scalarFilterAttempt = scalarFilterAttempt.parent();
@@ -4144,7 +4249,10 @@ final class NativeRowsIteration
 		while (!closed) {
 			cancellation.check();
 			if (batchIndex >= batch.selectedCount) {
-				int filled = unorderedInput.fill();
+				int filled;
+				try (var dictionaryReader = step.dictionaryInput ? row.source.openWorkerDictionaryReader() : null) {
+					filled = unorderedInput.fill();
+				}
 				batch = unorderedInput.batch;
 				cancellation.check();
 				if (filled == 0) {
@@ -4306,6 +4414,9 @@ final class NativeRowsIteration
 				activeRow.failScalarFilterAttempt(cancellation, true);
 			}
 		}
+		// The outer owner must also close the runtime plan and input phases before a run can train the learner.
+		var observation = activeInput == null ? null : activeInput.takeObservation();
+		long cleanup = observation == null ? 0L : observation.beginCleanup();
 		if (activeInput != null) {
 			failure = KernelRuntime.closeResource(() -> activeInput.close(completed), failure);
 		} else {
@@ -4354,6 +4465,10 @@ final class NativeRowsIteration
 			}
 		}
 		failure = KernelRuntime.closeResource(inputPhases, failure);
+		if (observation != null) {
+			observation.closed(completed && activeInput.selectedInputAccepted, remainingLimit == 0L,
+					failure == null ? cancellation : failure, cleanup);
+		}
 		if (failure != null) {
 			failScalarFilterAttempt(failure);
 		}

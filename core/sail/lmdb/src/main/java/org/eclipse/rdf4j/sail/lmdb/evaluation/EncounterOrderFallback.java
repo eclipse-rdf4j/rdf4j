@@ -15,6 +15,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -28,10 +30,15 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
@@ -447,6 +454,9 @@ final class AggContext {
 	final ValueComparator comparator;
 	final boolean encounterOrderChanging;
 	final boolean deferDistinctValueAggregates;
+	private final LmdbNativeTermAuthority inlineNumericAuthority;
+	private ValueStore inlineNumericStore;
+	private boolean inlineNumericStoreResolved;
 	private final KernelRuntime.MemoryAccount memory;
 	private final KernelRuntime.AggregateMemory ownedMemory;
 	private final long valueCacheLimit;
@@ -493,6 +503,7 @@ final class AggContext {
 				: QueryExecutionPolicy.DEFAULT, cacheCalendarKeys ? this::reserveCalendarKey : null);
 		this.termAuthority = source instanceof SyntheticValueSource ? ((SyntheticValueSource) source).keyAuthority()
 				: null;
+		this.inlineNumericAuthority = source instanceof SyntheticValueSource synthetic ? synthetic.authority() : null;
 		this.encounterOrderChanging = encounterOrderChanging;
 		this.deferDistinctValueAggregates = deferDistinctValueAggregates;
 		this.ownedMemory = memory == null && source instanceof SyntheticValueSource synthetic
@@ -505,6 +516,30 @@ final class AggContext {
 				? Math.min(MAX_VALUE_CACHE_BYTES, account.regularBudgetBytes() / VALUE_CACHE_BUDGET_DIVISOR)
 				: MAX_VALUE_CACHE_BYTES;
 		this.comparator.setStrict(strictCompare);
+	}
+
+	private static boolean validatedInlineNumerics(ValueStore store) {
+		LmdbStoreFormat format = store.getFormat();
+		// The current writer verifies lexical round trips and all derived-integer facets before inlining.
+		return store.inlinesLiterals() && format != null && format.getVersion() == LmdbStoreFormat.CURRENT_VERSION;
+	}
+
+	boolean ownsValidatedInlineId(long id) {
+		if (source == null || id == UNKNOWN || id == NULL_CONTEXT_ID || !ValueIds.isInlined(id)
+				|| termAuthority != null
+						&& (inlineNumericAuthority == null || termAuthority.kind(id) != NativeIdKind.STORE)) {
+			return false;
+		}
+		if (!inlineNumericStoreResolved) {
+			NativeLmdbQuerySource dictionary = inlineNumericAuthority == null ? source
+					: ((SyntheticValueSource) source).delegate;
+			if (dictionary.idSpace() instanceof ValueStore store && validatedInlineNumerics(store)
+					&& (termAuthority == null || inlineNumericAuthority.ownsStoreIds(store))) {
+				inlineNumericStore = store;
+			}
+			inlineNumericStoreResolved = true;
+		}
+		return inlineNumericStore != null;
 	}
 
 	private boolean reserveCalendarKey(long bytes) {
@@ -741,12 +776,19 @@ final class AggContext {
 
 @Experimental
 final class AggState {
+	static final int INTEGER_SCALE = -1;
+	private static final long[] POWERS_OF_TEN = {
+			1L, 10L, 100L, 1_000L, 10_000L, 100_000L, 1_000_000L, 10_000_000L, 100_000_000L, 1_000_000_000L,
+			10_000_000_000L, 100_000_000_000L, 1_000_000_000_000L, 10_000_000_000_000L, 100_000_000_000_000L,
+			1_000_000_000_000_000L, 10_000_000_000_000_000L, 100_000_000_000_000_000L, 1_000_000_000_000_000_000L
+	};
 	private static final LongHashSet[] NO_DISTINCT_SETS = new LongHashSet[0];
 	private static final boolean[] NO_CHANNEL_FLAGS = new boolean[0];
 	private static final long[] NO_CHANNEL_IDS = new long[0];
 
 	final AggregateSpec[] specs;
 	final AggContext ctx;
+	/** COUNT counters, or a compact SUM/AVG coefficient when the matching subtotal slot contains a scale. */
 	final long[] counts;
 	final AggregateDistinctChannels distinctChannels;
 	final LongHashSet[] channelSets;
@@ -755,9 +797,9 @@ final class AggState {
 	final long[] channelLastIds;
 	/** Per-spec aliases retained for the factorized and parallel HASH-only paths. */
 	final LongHashSet[] distinctSets;
-	/** SUM/AVG running sums; null until the first numeric value of that spec. */
-	Literal[] sums;
-	/** AVG value counts (also incremented for non-numeric literals, matching the generic collector). */
+	/** SUM/AVG running sums as a literal or a compact coefficient's cached integer scale. */
+	Object[] sums;
+	/** AVG counts for groups with a numeric subtotal. */
 	long[] avgCounts;
 	/** MIN/MAX current extreme values. */
 	Value[] extremes;
@@ -851,7 +893,7 @@ final class AggState {
 			this.concatItems = new long[specs.length];
 		}
 		if (anyValueTyped) {
-			this.sums = new Literal[specs.length];
+			this.sums = new Object[specs.length];
 			this.avgCounts = new long[specs.length];
 			this.extremes = new Value[specs.length];
 			this.extremeIds = new long[specs.length];
@@ -960,10 +1002,6 @@ final class AggState {
 		if (specs[index].kind == AggKind.GROUP_CONCAT && externalConcats != null
 				&& externalConcats[index] != null) {
 			externalConcats[index].add(value, weight);
-		} else if (weight == 1L && specs[index].kind == AggKind.SUM) {
-			addSum(index, value);
-		} else if (weight == 1L && specs[index].kind == AggKind.AVG) {
-			addAvg(index, value);
 		} else {
 			addWeighted(index, value, weight);
 		}
@@ -976,12 +1014,27 @@ final class AggState {
 	}
 
 	Literal sumValue(int index) {
-		return boundedValues == null ? sums == null ? null : sums[index] : (Literal) boundedValues.get(index);
+		if (boundedValues != null) {
+			return (Literal) boundedValues.get(index);
+		}
+		Object sum = sums == null ? null : sums[index];
+		return sum instanceof Integer scale ? compactSum(counts[index], scale) : (Literal) sum;
+	}
+
+	long retainedSumBytes(int index) {
+		if (boundedValues != null) {
+			return AggContext.ownedValueBytes(boundedValues.get(index));
+		}
+		return sums != null && sums[index] instanceof Literal literal ? AggContext.ownedValueBytes(literal) : 0L;
 	}
 
 	void setSumValue(int index, Literal value) {
 		if (boundedValues == null) {
-			reservePrefixReplacement(sums[index], value);
+			Object previous = sums[index];
+			reservePrefixReplacement(previous instanceof Literal literal ? literal : null, value);
+			if (previous instanceof Integer) {
+				counts[index] = 0L;
+			}
 			sums[index] = value;
 		} else {
 			boundedValues.set(index, value);
@@ -1175,14 +1228,9 @@ final class AggState {
 		case COUNT:
 			counts[i]++;
 			break;
-		case SUM:
+		case SUM, AVG:
 			if (!deferredDistinctValueAggregate(i)) {
-				addSum(i, value);
-			}
-			break;
-		case AVG:
-			if (!deferredDistinctValueAggregate(i)) {
-				addAvg(i, value);
+				addNumericInput(i, value, 1L);
 			}
 			break;
 		case MIN:
@@ -1226,18 +1274,6 @@ final class AggState {
 		return left == right || ctx.termAuthority != null && ctx.termAuthority.sameRdfTerm(left, right);
 	}
 
-	void addSum(int i, long id) {
-		if (typeErrors[i]) {
-			return;
-		}
-		Literal literal = numericLiteral(ctx, id, specs[i].positionMask);
-		if (literal == null) {
-			typeErrors[i] = true;
-			return;
-		}
-		setSumValue(i, addNumeric(sumValue(i), literal));
-	}
-
 	/**
 	 * Resolves one dictionary id to a numeric literal using the same acceptance and encounter-order rules as every
 	 * native value aggregate. The exact Janino sidecar uses this too so it cannot drift from the ordinary aggregate.
@@ -1247,16 +1283,17 @@ final class AggState {
 	}
 
 	static Literal numericLiteral(AggContext context, long id, int positionMask) {
-		Value value = context.value(id, positionMask);
-		if (!value.isLiteral()) {
+		if (!(context.value(id, positionMask) instanceof Literal literal)) {
 			return null;
 		}
-		Literal literal = (Literal) value;
 		CoreDatatype.XSD coreDatatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
-		if (coreDatatype == null || !coreDatatype.isNumericDatatype()) {
+		if (coreDatatype == null || !coreDatatype.isNumericDatatype()
+				|| QueryOperands.validatedNumericOperand(literal, coreDatatype) == null) {
 			return null;
 		}
-		context.preserveFloatingEncounterOrder(literal);
+		if (context.encounterOrderChanging && coreDatatype.isFloatingPointDatatype()) {
+			context.preserveFloatingEncounterOrder(literal);
+		}
 		return literal;
 	}
 
@@ -1302,14 +1339,9 @@ final class AggState {
 			case COUNT:
 				counts[i] = FactorizedTail.addCounts(counts[i], extra);
 				break;
-			case SUM:
+			case SUM, AVG:
 				if (!deferredDistinctValueAggregate(i)) {
-					addSumWeighted(i, value, extra);
-				}
-				break;
-			case AVG:
-				if (!deferredDistinctValueAggregate(i)) {
-					addAvgWeighted(i, value, extra);
+					addNumericInput(i, value, extra);
 				}
 				break;
 			case MIN:
@@ -1338,11 +1370,8 @@ final class AggState {
 		case COUNT:
 			counts[i] = FactorizedTail.addCounts(counts[i], weight);
 			break;
-		case SUM:
-			addSumWeighted(i, id, weight);
-			break;
-		case AVG:
-			addAvgWeighted(i, id, weight);
+		case SUM, AVG:
+			addNumericInput(i, id, weight);
 			break;
 		case MIN:
 			addExtreme(i, id, true);
@@ -1377,15 +1406,11 @@ final class AggState {
 			return false;
 		}
 		if (spec.kind == AggKind.SUM || spec.kind == AggKind.AVG) {
-			Value value = context.value(id, spec.positionMask);
-			if (!(value instanceof Literal literal)) {
-				return false;
+			if (context.ownsValidatedInlineId(id) && (packedDecimalScale(id) >= 0
+					|| LmdbNativeValueCodec.inlineInteger(id) != LmdbNativeValueCodec.NO_INLINE_INTEGER)) {
+				return true;
 			}
-			CoreDatatype.XSD type = literal.getCoreDatatype().asXSDDatatypeOrNull();
-			if (type == null || !type.isNumericDatatype()) {
-				return false;
-			}
-			context.preserveFloatingEncounterOrder(literal);
+			return numericLiteral(context, id, spec.positionMask) != null;
 		}
 		return true;
 	}
@@ -1530,82 +1555,108 @@ final class AggState {
 		}
 	}
 
-	private void addSumWeighted(int i, long id, long weight) {
-		if (typeErrors[i]) {
+	private void addNumericInput(int index, long id, long copies) {
+		if (typeErrors[index]) {
 			return;
 		}
-		Value v = ctx.value(id, specs[i].positionMask);
-		if (!v.isLiteral()) {
-			typeErrors[i] = true;
+		if (addInlineNumber(index, id, copies)) {
+			countNumericInput(index, copies);
 			return;
 		}
-		Literal literal = (Literal) v;
-		CoreDatatype.XSD coreDatatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
-		if (coreDatatype != null && coreDatatype.isNumericDatatype()) {
-			addNumericCopies(i, literal, weight);
-		} else {
-			typeErrors[i] = true;
-		}
-	}
-
-	private void addAvgWeighted(int i, long id, long weight) {
-		if (typeErrors[i]) {
+		Literal addend = numericLiteral(ctx, id, specs[index].positionMask);
+		if (addend == null) {
+			typeErrors[index] = true;
 			return;
 		}
-		Value v = ctx.value(id, specs[i].positionMask);
-		if (v.isLiteral()) {
-			Literal literal = (Literal) v;
-			CoreDatatype.XSD coreDatatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
-			if (coreDatatype != null && coreDatatype.isNumericDatatype()) {
-				addNumericCopies(i, literal, weight);
-			} else {
-				typeErrors[i] = true;
-			}
-			avgCounts[i] = FactorizedTail.addCounts(avgCounts[i], weight);
-		} else {
-			typeErrors[i] = true;
-		}
-	}
-
-	private void addNumericCopies(int index, Literal addend, long copies) {
-		ctx.preserveFloatingEncounterOrder(addend);
-		Literal subtotal = sumValue(index);
-		if (copies == 1L) {
-			setSumValue(index, addNumeric(subtotal, addend));
-		} else if (specs[index].reducer.canFoldWeight(subtotal, addend, true)) {
-			Literal product = MathUtil.compute(addend, AggContext.integerLiteral(copies), MathExpr.MathOp.MULTIPLY);
-			setSumValue(index, addNumeric(subtotal, product));
-		} else {
-			// Once either operand is floating-point, each addition must be rounded separately.
-			for (long copy = 0L; copy < copies; copy++) {
-				ctx.cancellation.poll((int) copy);
-				LmdbNativeProbeDeadline.poll((int) copy);
+		try {
+			Literal subtotal = sumValue(index);
+			if (copies == 1L) {
 				subtotal = addNumeric(subtotal, addend);
+			} else if (specs[index].reducer.canFoldWeight(subtotal, addend, true)) {
+				Literal product = MathUtil.compute(addend, AggContext.integerLiteral(copies), MathExpr.MathOp.MULTIPLY);
+				subtotal = addNumeric(subtotal, product);
+			} else {
+				// Once either operand is floating-point, each addition must be rounded separately.
+				for (long copy = 0L; copy < copies; copy++) {
+					ctx.cancellation.poll((int) copy);
+					LmdbNativeProbeDeadline.poll((int) copy);
+					subtotal = addNumeric(subtotal, addend);
+				}
 			}
 			setSumValue(index, subtotal);
+			countNumericInput(index, copies);
+		} catch (ValueExprEvaluationException typeError) {
+			typeErrors[index] = true;
 		}
 	}
 
-	void addAvg(int i, long id) {
-		if (typeErrors[i]) {
-			return;
+	private void countNumericInput(int index, long copies) {
+		if (specs[index].kind == AggKind.AVG) {
+			avgCounts[index] = FactorizedTail.addCounts(avgCounts[index], copies);
 		}
-		Value v = ctx.value(id, specs[i].positionMask);
-		if (v.isLiteral()) {
-			Literal literal = (Literal) v;
-			CoreDatatype.XSD coreDatatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
-			if (coreDatatype != null && coreDatatype.isNumericDatatype()) {
-				ctx.preserveFloatingEncounterOrder(literal);
-				Literal current = sumValue(i);
-				Literal sum = current == null ? AggContext.INTEGER_ZERO : current;
-				setSumValue(i, MathUtil.compute(sum, literal, MathExpr.MathOp.PLUS));
-			} else {
-				typeErrors[i] = true;
-			}
-			avgCounts[i]++;
-		} else {
-			typeErrors[i] = true;
+	}
+
+	private boolean addInlineNumber(int index, long id, long copies) {
+		if (boundedValues != null || sums[index] instanceof Literal || !ctx.ownsValidatedInlineId(id)) {
+			return false;
 		}
+		int scale = packedDecimalScale(id);
+		if (scale >= 0) {
+			return addCompact(index, LmdbNativeValueCodec.inlineDecimalCoefficient(id), scale, copies);
+		}
+		long integer = LmdbNativeValueCodec.inlineInteger(id);
+		return integer != LmdbNativeValueCodec.NO_INLINE_INTEGER && addCompact(index, integer, INTEGER_SCALE, copies);
+	}
+
+	private static int packedDecimalScale(long id) {
+		return ValueIds.getIdType(id) == ValueIds.T_DECIMAL ? LmdbNativeValueCodec.inlineDecimalScale(id) : -1;
+	}
+
+	private boolean addCompact(int index, long coefficient, int scale, long copies) {
+		Object previous = sums[index];
+		if (boundedValues != null || previous instanceof Literal) {
+			return false;
+		}
+		int oldScale = previous instanceof Integer compact ? compact : INTEGER_SCALE;
+		int resultScale = Math.max(oldScale, scale);
+		long subtotal;
+		try {
+			subtotal = addScaled(previous == null ? 0L : counts[index], oldScale, coefficient, scale, copies);
+		} catch (ArithmeticException overflow) {
+			// The exact fallback applies this contribution to the original subtotal once.
+			return false;
+		}
+		counts[index] = subtotal;
+		sums[index] = resultScale;
+		return true;
+	}
+
+	static long addScaled(long subtotal, int oldScale, long coefficient, int scale, long copies) {
+		long term = Math.multiplyExact(coefficient, copies);
+		if (oldScale < scale) {
+			subtotal = raiseScale(subtotal, oldScale, scale);
+		} else if (scale < oldScale) {
+			term = raiseScale(term, scale, oldScale);
+		}
+		return Math.addExact(subtotal, term);
+	}
+
+	static long raiseScale(long coefficient, int from, int to) {
+		int sourceScale = Math.max(0, from);
+		if (coefficient == 0L || to <= sourceScale) {
+			return coefficient;
+		}
+		int increase = to - sourceScale;
+		if (increase >= POWERS_OF_TEN.length) {
+			throw new ArithmeticException("long overflow");
+		}
+		return Math.multiplyExact(coefficient, POWERS_OF_TEN[increase]);
+	}
+
+	static Literal compactSum(long coefficient, int scale) {
+		return scale == INTEGER_SCALE
+				? SimpleValueFactory.getInstance().createLiteral(BigInteger.valueOf(coefficient))
+				: SimpleValueFactory.getInstance().createLiteral(BigDecimal.valueOf(coefficient, scale));
 	}
 
 	void addExtreme(int i, long id, boolean min) {
@@ -1687,11 +1738,7 @@ final class AggState {
 	}
 
 	private void addDeferredDistinctValue(int index, long value) {
-		if (specs[index].kind == AggKind.SUM) {
-			addSum(index, value);
-		} else {
-			addAvg(index, value);
-		}
+		addNumericInput(index, value, 1L);
 	}
 
 	/**
@@ -1772,7 +1819,8 @@ final class AggState {
 	}
 
 	private void mergeSum(int i, AggState other) {
-		Literal otherSum = other.sumValue(i);
+		Integer otherScale = other.sums != null && other.sums[i] instanceof Integer scale ? scale : null;
+		Literal otherSum = otherScale == null ? other.sumValue(i) : null;
 		if (otherSum != null) {
 			ctx.preserveFloatingEncounterOrder(otherSum);
 		}
@@ -1781,6 +1829,12 @@ final class AggState {
 		}
 		if (typeErrors[i]) {
 			return;
+		}
+		if (otherScale != null) {
+			if (addCompact(i, other.counts[i], otherScale, 1L)) {
+				return;
+			}
+			otherSum = other.sumValue(i);
 		}
 		if (otherSum == null) {
 			return;

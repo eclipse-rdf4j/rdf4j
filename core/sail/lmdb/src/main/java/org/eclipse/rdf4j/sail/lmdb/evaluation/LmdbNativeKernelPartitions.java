@@ -16,6 +16,7 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -900,10 +901,107 @@ final class LmdbNativeKernelPartitions {
 		return Math.min(total, (long) threads * rangesPerWorker);
 	}
 
+	/**
+	 * Root windows may use immutable prefix estimates, computed on the coordinator before any worker opens a cursor.
+	 * Other domains need only quotient and remainder, even at Long.MAX_VALUE.
+	 */
+	static final class OrdinalWindows {
+		private final int count;
+		private final long width;
+		private final long remainder;
+		private final long[] cuts;
+		private final AtomicInteger next = new AtomicInteger();
+
+		OrdinalWindows(long units, int count) {
+			this(units, count, null);
+		}
+
+		OrdinalWindows(long units, int count, NativeLmdbQuerySource.NativeAdjacency directory) {
+			if (count < 0 || count > units || (count == 0 && units != 0L)) {
+				throw new IllegalArgumentException("invalid number of windows for traversal domain");
+			}
+			this.count = count;
+			width = count == 0 ? 0L : units / count;
+			remainder = count == 0 ? 0L : units % count;
+			cuts = weightedCuts(directory, units, count);
+		}
+
+		private static long[] weightedCuts(NativeLmdbQuerySource.NativeAdjacency directory, long units, int count) {
+			if (directory == null || count < 2 || units == count || count == Integer.MAX_VALUE) {
+				return null;
+			}
+			long mass = directory.estimatedWorkBeforeKey(units);
+			// Every enumerated key has a row. A unit-weight directory needs no additional lookups.
+			if (mass <= units || directory.estimatedWorkBeforeKey(0) != 0L) {
+				return null;
+			}
+			long[] cuts = new long[count + 1];
+			cuts[count] = units;
+			for (int i = 1; i < count; i++) {
+				// Multiply only the remainder by the int-sized window number before division.
+				long target = (mass / count) * i + ((mass % count) * i) / count;
+				long low = cuts[i - 1] + 1;
+				long high = units - (count - i);
+				while (low < high) {
+					long middle = low + ((high - low) >>> 1);
+					long weight = directory.estimatedWorkBeforeKey(middle);
+					if (weight < 0 || weight > mass) {
+						return null;
+					}
+					if (weight < target) {
+						low = middle + 1;
+					} else {
+						high = middle;
+					}
+				}
+				// Estimates affect placement only. Leave a nonempty interval for every remaining worker claim.
+				cuts[i] = low;
+			}
+			return cuts;
+		}
+
+		int count() {
+			return count;
+		}
+
+		boolean claim(long[] target) {
+			int ordinal;
+			do {
+				ordinal = next.get();
+				if (ordinal == count) {
+					return false;
+				}
+			} while (!next.compareAndSet(ordinal, ordinal + 1));
+			if (cuts != null) {
+				target[0] = cuts[ordinal];
+				target[1] = cuts[ordinal + 1];
+				return true;
+			}
+			long from = width * ordinal + Math.min(remainder, ordinal);
+			target[0] = from;
+			target[1] = from + width + (ordinal < remainder ? 1L : 0L);
+			return true;
+		}
+	}
+
 	/** Contiguous ordinal windows {@code [from, to)} covering {@code [0, total)}, over-partitioned for stealing. */
 	static ConcurrentLinkedQueue<long[]> ranges(long total, int threads, int rangesPerWorker) {
+		return ranges(total, threads, rangesPerWorker, null);
+	}
+
+	static ConcurrentLinkedQueue<long[]> ranges(long total, int threads, int rangesPerWorker,
+			NativeLmdbQuerySource.NativeAdjacency directory) {
 		ConcurrentLinkedQueue<long[]> ranges = new ConcurrentLinkedQueue<>();
 		long chunkCount = rangeCount(total, threads, rangesPerWorker);
+		if (directory != null && chunkCount < Integer.MAX_VALUE) {
+			var windows = new OrdinalWindows(total, (int) chunkCount, directory);
+			for (int i = 0; i < windows.count(); i++) {
+				long[] pair = new long[2];
+				windows.claim(pair);
+				ranges.add(pair);
+			}
+			return ranges;
+		}
 		if (chunkCount == 0L) {
 			return ranges;
 		}
@@ -1216,6 +1314,135 @@ final class LmdbNativeKernelPartitions {
 				throw new ParallelKernelDecline("page-window-source-unavailable");
 			}
 			return cursor;
+		}
+	}
+
+	/**
+	 * Exposes only the window {@code [lo, hi)} of the run of one key; every other key reads through unchanged. Used to
+	 * split one heavy run across parallel workers. The run handle of the windowed key is remembered when
+	 * {@link #find(long)} resolves it, because handles are stable per key and opaque. A view instance belongs to one
+	 * worker and is not thread safe. Borrowed-slice, factor-source, key-enumeration and page capabilities are left at
+	 * their unsupported defaults so that callers read the run through the offset-based methods below.
+	 */
+	static final class RunWindowView implements NativeLmdbQuerySource.NativeAdjacency {
+		private final NativeLmdbQuerySource.NativeAdjacency delegate;
+		private final long key;
+		private final long lo;
+		private final long hi;
+		private long windowHandle = Long.MIN_VALUE;
+
+		RunWindowView(NativeLmdbQuerySource.NativeAdjacency delegate, long key, long lo, long hi) {
+			this.delegate = Objects.requireNonNull(delegate, "delegate");
+			if (lo < 0L || hi < lo) {
+				throw new IllegalArgumentException("invalid run window: [" + lo + ", " + hi + ")");
+			}
+			this.key = key;
+			this.lo = lo;
+			this.hi = hi;
+		}
+
+		@Override
+		public long find(long probe) {
+			long handle = delegate.find(probe);
+			if (probe == key && handle > 0L) {
+				windowHandle = handle;
+			}
+			return handle;
+		}
+
+		@Override
+		public int findBatch(long[] keys, int keyOffset, int count, long[] runHandles, int runOffset) {
+			int found = delegate.findBatch(keys, keyOffset, count, runHandles, runOffset);
+			for (int i = 0; i < count; i++) {
+				if (keys[keyOffset + i] == key && runHandles[runOffset + i] > 0L) {
+					windowHandle = runHandles[runOffset + i];
+				}
+			}
+			return found;
+		}
+
+		@Override
+		public boolean runsNeighborOrdered() {
+			return delegate.runsNeighborOrdered();
+		}
+
+		@Override
+		public long size(long runHandle) {
+			long size = delegate.size(runHandle);
+			if (runHandle != windowHandle) {
+				return size;
+			}
+			return Math.max(0L, Math.min(hi, size) - lo);
+		}
+
+		@Override
+		public long neighborAt(long runHandle, long runOffset) {
+			return delegate.neighborAt(runHandle, shift(runHandle, runOffset));
+		}
+
+		@Override
+		public long contextAt(long runHandle, long runOffset) {
+			return delegate.contextAt(runHandle, shift(runHandle, runOffset));
+		}
+
+		@Override
+		public int copyNeighbors(long runHandle, long runOffset, int length, long[] target, int targetOffset) {
+			return delegate.copyNeighbors(runHandle, shift(runHandle, runOffset), clamp(runHandle, runOffset, length),
+					target, targetOffset);
+		}
+
+		@Override
+		public int copyContexts(long runHandle, long runOffset, int length, long[] target, int targetOffset) {
+			return delegate.copyContexts(runHandle, shift(runHandle, runOffset), clamp(runHandle, runOffset, length),
+					target, targetOffset);
+		}
+
+		@Override
+		public long lowerBound(long runHandle, long fromOffset, long neighbor, long context) {
+			long found = delegate.lowerBound(runHandle, shift(runHandle, fromOffset), neighbor, context);
+			if (found < 0L || runHandle != windowHandle) {
+				return found;
+			}
+			return Math.min(Math.max(0L, found - lo), size(runHandle));
+		}
+
+		@Override
+		public void contextSpan(long runHandle, long fromOffset, ContextSpan target) {
+			delegate.contextSpan(runHandle, shift(runHandle, fromOffset), target);
+			if (runHandle == windowHandle) {
+				target.set(Math.min(target.end(), Math.min(hi, delegate.size(runHandle))) - lo,
+						target.hasCommonContext() ? target.commonContext() : -1L);
+			}
+		}
+
+		@Override
+		public long neighborInContextSpan(long runHandle, long offset) {
+			return delegate.neighborInContextSpan(runHandle, shift(runHandle, offset));
+		}
+
+		@Override
+		public long contextInContextSpan(long runHandle, long offset) {
+			return delegate.contextInContextSpan(runHandle, shift(runHandle, offset));
+		}
+
+		@Override
+		public int copyContextSpan(long runHandle, long fromOffset, int length, long[] neighbors, int neighborOffset,
+				long[] contexts, int contextOffset) {
+			return delegate.copyContextSpan(runHandle, shift(runHandle, fromOffset),
+					clamp(runHandle, fromOffset, length),
+					neighbors, neighborOffset, contexts, contextOffset);
+		}
+
+		private long shift(long runHandle, long offset) {
+			return runHandle == windowHandle ? offset + lo : offset;
+		}
+
+		/** Keeps a bulk read inside the window; a read of a foreign run is not limited. */
+		private int clamp(long runHandle, long offset, int length) {
+			if (runHandle != windowHandle) {
+				return length;
+			}
+			return (int) Math.max(0L, Math.min(length, size(runHandle) - offset));
 		}
 	}
 

@@ -20,6 +20,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -29,8 +30,9 @@ import static org.mockserver.model.HttpRequest.request;
 import static org.mockserver.model.HttpResponse.response;
 
 import java.io.InputStream;
-import java.lang.ref.WeakReference;
 import java.net.URL;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -250,6 +252,7 @@ public class HTTPRepositoryConnectionTest {
 		RDF4JProtocolSession activeSession = mock(RDF4JProtocolSession.class);
 		RDF4JProtocolSession fallbackSession = mock(RDF4JProtocolSession.class);
 		TupleQueryResult result = mock(TupleQueryResult.class);
+		when(result.getBindingNames()).thenReturn(List.of("s"));
 		TestHTTPRepository repository = new TestHTTPRepository(fallbackSession);
 		HTTPRepositoryConnection connection = new HTTPRepositoryConnection(repository, activeSession);
 		HTTPTupleQuery query = new HTTPTupleQuery(connection, QueryLanguage.SPARQL,
@@ -259,8 +262,8 @@ public class HTTPRepositoryConnectionTest {
 		ExecutorService executor = Executors.newSingleThreadExecutor();
 
 		repository.init();
-		when(activeSession.sendTupleQuery(any(), any(), any(), any(), anyBoolean(), anyInt(),
-				(WeakReference<?>) isNull(), any(Binding[].class)))
+		when(activeSession.sendTupleQueryWithResponseCleanup(any(), any(), any(), any(), anyBoolean(),
+				anyInt(), any(Runnable.class), any(Binding[].class)))
 						.thenAnswer(invocation -> {
 							queryStarted.countDown();
 							assertThat(allowQueryToFinish.await(5, TimeUnit.SECONDS)).isTrue();
@@ -277,9 +280,12 @@ public class HTTPRepositoryConnectionTest {
 			assertThat(queryStarted.await(5, TimeUnit.SECONDS)).isTrue();
 			repository.cancelQuery("query-123");
 			allowQueryToFinish.countDown();
-			assertThat((Object) future.get(5, TimeUnit.SECONDS)).isSameAs(result);
+			try (TupleQueryResult returned = future.get(5, TimeUnit.SECONDS)) {
+				assertThat(returned.getBindingNames()).isSameAs(result.getBindingNames());
+			}
+			verify(result).close();
 
-			verify(activeSession).cancelQuery("query-123");
+			verify(activeSession).cancelQuery(startsWith("query-123~"));
 			verify(fallbackSession, never()).cancelQuery(anyString());
 		} finally {
 			executor.shutdownNow();
@@ -293,6 +299,7 @@ public class HTTPRepositoryConnectionTest {
 		RDF4JProtocolSession activeSession = mock(RDF4JProtocolSession.class);
 		RDF4JProtocolSession fallbackSession = mock(RDF4JProtocolSession.class);
 		GraphQueryResult result = mock(GraphQueryResult.class);
+		when(result.getNamespaces()).thenReturn(Map.of("example", "urn:example:"));
 		TestHTTPRepository repository = new TestHTTPRepository(fallbackSession);
 		HTTPRepositoryConnection connection = new HTTPRepositoryConnection(repository, activeSession);
 		HTTPGraphQuery query = new HTTPGraphQuery(connection, QueryLanguage.SPARQL,
@@ -302,8 +309,8 @@ public class HTTPRepositoryConnectionTest {
 		ExecutorService executor = Executors.newSingleThreadExecutor();
 
 		repository.init();
-		when(activeSession.sendGraphQuery(any(), any(), any(), any(), anyBoolean(), anyInt(),
-				(WeakReference<?>) isNull(), any(Binding[].class)))
+		when(activeSession.sendGraphQueryWithResponseCleanup(any(), any(), any(), any(), anyBoolean(),
+				anyInt(), any(Runnable.class), any(Binding[].class)))
 						.thenAnswer(invocation -> {
 							queryStarted.countDown();
 							assertThat(allowQueryToFinish.await(5, TimeUnit.SECONDS)).isTrue();
@@ -320,9 +327,12 @@ public class HTTPRepositoryConnectionTest {
 			assertThat(queryStarted.await(5, TimeUnit.SECONDS)).isTrue();
 			repository.cancelQuery("query-124");
 			allowQueryToFinish.countDown();
-			assertThat((Object) future.get(5, TimeUnit.SECONDS)).isSameAs(result);
+			try (GraphQueryResult returned = future.get(5, TimeUnit.SECONDS)) {
+				assertThat(returned.getNamespaces()).isSameAs(result.getNamespaces());
+			}
+			verify(result).close();
 
-			verify(activeSession).cancelQuery("query-124");
+			verify(activeSession).cancelQuery(startsWith("query-124~"));
 			verify(fallbackSession, never()).cancelQuery(anyString());
 		} finally {
 			executor.shutdownNow();
@@ -362,7 +372,7 @@ public class HTTPRepositoryConnectionTest {
 			allowQueryToFinish.countDown();
 			assertThat(future.get(5, TimeUnit.SECONDS)).isTrue();
 
-			verify(activeSession).cancelQuery("query-125");
+			verify(activeSession).cancelQuery(startsWith("query-125~"));
 			verify(fallbackSession, never()).cancelQuery(anyString());
 		} finally {
 			executor.shutdownNow();

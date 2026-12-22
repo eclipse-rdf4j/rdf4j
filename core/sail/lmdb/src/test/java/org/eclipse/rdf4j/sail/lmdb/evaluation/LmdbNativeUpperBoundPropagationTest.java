@@ -47,8 +47,9 @@ class LmdbNativeUpperBoundPropagationTest {
 				new CopyBinding[] { CopyBinding.constant(0, 1L) });
 		LmdbNativeCostVector actual = LmdbNativePlanExecutionProfile.profile(
 				new UnionPlan(unknown, assignment), null, 0L, Mode.SEQUENTIAL);
-		assertThat(actual.expected(Feature.INTERPRETED_ROW))
+		assertThat(actual.low(Feature.INTERPRETED_ROW))
 				.isEqualTo(LmdbNativePlanExecutionProfile.GENERIC_ROW_PREMIUM);
+		assertThat(actual.expected(Feature.INTERPRETED_ROW)).isNaN();
 		assertThat(actual.high(Feature.SCANNED_ROW)).isPositive().isInfinite();
 	}
 

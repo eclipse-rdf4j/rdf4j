@@ -521,6 +521,53 @@ public class ValueStoreTest {
 	}
 
 	@Test
+	void rollbackInvalidatesOnlyFreshAssignmentsAcrossFamilies() throws Exception {
+		SimpleValueFactory factory = SimpleValueFactory.getInstance();
+		IRI predicate = factory.createIRI("urn:fresh:predicate");
+		IRI subject = factory.createIRI("urn:fresh:subject");
+		Literal literal = factory.createLiteral("a previously committed literal");
+		Value[] committed = { predicate, subject, literal };
+		valueStore.startTransaction(true);
+		ValueStore.FreshValueSession session = valueStore.startFreshValueSessionIfEmpty();
+		assertNotNull(session);
+		ValueStore.FreshValueAssignment first = valueStore.assignFreshValues(session, committed, new int[] { 0 });
+		persistFreshAssignment(session, first);
+
+		valueStore.startTransaction(true);
+		IRI nextPredicate = factory.createIRI("urn:fresh:nextPredicate");
+		IRI nextSubject = factory.createIRI("urn:fresh:nextSubject");
+		TripleTerm inner = factory.createTripleTerm(factory.createBNode(), nextPredicate,
+				factory.createLiteral("pending", factory.createIRI("urn:fresh:datatype")));
+		TripleTerm outer = factory.createTripleTerm(nextSubject, predicate, inner);
+		Value[] pending = { nextPredicate, outer, inner, inner.getSubject(), inner.getObject(), nextSubject };
+		ValueStore.FreshValueAssignment second = valueStore.assignFreshValues(session, pending, new int[] { 0 });
+		ValueStore.FreshValueEncoder encoder = valueStore.freshValueEncoder(session, second);
+		ValueStore.PreparedValueBatch prepared;
+		while ((prepared = encoder.next(2)) != null) {
+			valueStore.persistPreparedValues(prepared);
+			prepared.releasePersistenceData();
+		}
+		// The committed subject falls between the new reserved predicate and the new ordinary IRI.
+		assertTrue(ValueIds.referenceOrdinal(second.ids()[0]) < ValueIds.referenceOrdinal(first.ids()[1]));
+		assertTrue(ValueIds.referenceOrdinal(first.ids()[1]) < ValueIds.referenceOrdinal(second.ids()[5]));
+		List<LmdbValue> provisional = new ArrayList<>();
+		for (long id : second.ids()) {
+			provisional.add(valueStore.getLazyValue(id));
+		}
+		List<LmdbValue> retained = new ArrayList<>();
+		for (long id : first.ids()) {
+			retained.add(valueStore.getLazyValue(id));
+		}
+		valueStore.rollback();
+		valueStore.rollbackFreshValueTransaction(session);
+
+		assertEquals(Arrays.asList(committed), retained);
+		for (LmdbValue value : provisional) {
+			assertThrows(SailException.class, value::init);
+		}
+	}
+
+	@Test
 	public void assignedFreshPredicateIdsOverflowIntoTheRegularUriSequence() throws Exception {
 		SimpleValueFactory valueFactory = SimpleValueFactory.getInstance();
 		Value[] values = new Value[67];

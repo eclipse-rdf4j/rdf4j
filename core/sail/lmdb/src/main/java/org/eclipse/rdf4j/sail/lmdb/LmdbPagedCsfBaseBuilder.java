@@ -50,6 +50,7 @@ final class LmdbPagedCsfBaseBuilder {
 	private static final long MODELED_WORKER_SCRATCH_BYTES = 1L << 20;
 	private static final long MODELED_RANGE_METADATA_BYTES = 128;
 	private static final int MIN_STAGING_BYTES = 1 << 16;
+	static final String DEGREE_SYNOPSIS_DIRECTIONS_PROPERTY = "rdf4j.lmdb.adjacency.degreeSynopsis.directions";
 	private static final Logger log = LoggerFactory.getLogger(LmdbPagedCsfBaseBuilder.class);
 	private static final ImmutablePagedQuadCsfIndex.MemoryReservation UNCHARGED_RESERVATION = () -> {
 	};
@@ -247,6 +248,17 @@ final class LmdbPagedCsfBaseBuilder {
 				dictionaryArena = null;
 				csf.close();
 				csf = null;
+				try {
+					index.buildDegreeSynopses(account, Integer.getInteger(DEGREE_SYNOPSIS_DIRECTIONS_PROPERTY, 0),
+							() -> {
+								if (Thread.currentThread().isInterrupted()) {
+									throw new CancellationException("adjacency degree synopsis build cancelled");
+								}
+							});
+				} catch (RuntimeException | Error failure) {
+					index.close();
+					throw failure;
+				}
 				if (metrics != null) {
 					metrics.recordCursorTelemetry(sourceFamily.telemetry());
 					metrics.finishParallelBuild(System.nanoTime() - started);

@@ -134,7 +134,9 @@ public class LmdbNativeRuntimeInternerLifetimeTest {
 				new QueryEvaluationContext.Minimal((Dataset) null), strategy, (NativeLmdbQuerySource) dataset);
 		assertThat(step)
 				.as("the computed-group-key aggregate must compile natively (precondition for this lifetime test)")
-				.isInstanceOf(NativeGroupStep.class);
+				.isInstanceOf(NativeBindingAssignmentGuardStep.class);
+		QueryEvaluationStep nativeStep = ((NativeBindingAssignmentGuardStep) step).compiledNativeStep();
+		assertThat(nativeStep).isInstanceOf(NativeGroupStep.class);
 
 		List<String> first = drain(step);
 		List<String> second = drain(step);
@@ -147,7 +149,7 @@ public class LmdbNativeRuntimeInternerLifetimeTest {
 				.as("a compiled step evaluated twice must return identical results")
 				.isEqualTo(first);
 
-		NativeLmdbQuerySource compiledSource = ((NativeGroupStep) step).source;
+		NativeLmdbQuerySource compiledSource = ((NativeGroupStep) nativeStep).source;
 		assertThat(retainedMapEntries(compiledSource))
 				.as("compiled-plan state must retain no runtime-interned values once evaluations are closed "
 						+ "(runtime interning belongs to the per-evaluation NativeExecutionContext)")

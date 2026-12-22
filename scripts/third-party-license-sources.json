@@ -149,19 +149,19 @@
       "sha256": "45f2c6a3c7ea4f21ea205b701a8b794e66e219fe3ecb04499fe64c341d4cfa9c"
     },
     {
-      "id": "maven:io.opentelemetry:opentelemetry-api:1.66.0",
-      "url": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-api/1.66.0/opentelemetry-api-1.66.0-sources.jar",
-      "sha256": "8309e5950e8f06ca699b58e82bfa42df77bd8553bd9da9c778cba54057316b29"
+      "id": "maven:io.opentelemetry:opentelemetry-api:1.67.0",
+      "url": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-api/1.67.0/opentelemetry-api-1.67.0-sources.jar",
+      "sha256": "15494206fbc71b4807ed73e3d9c753f1ce5e34b1bb42558bb05cec4ef30d7b91"
     },
     {
-      "id": "maven:io.opentelemetry:opentelemetry-common:1.66.0",
-      "url": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-common/1.66.0/opentelemetry-common-1.66.0-sources.jar",
-      "sha256": "d4be807f84c2f7cb8acc1f5ecca04ec0312453429946d26a33e331e1c94c3b36"
+      "id": "maven:io.opentelemetry:opentelemetry-common:1.67.0",
+      "url": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-common/1.67.0/opentelemetry-common-1.67.0-sources.jar",
+      "sha256": "e5b8b06055bfab81282211a606559a7f10c2213fc8fd9e98daf3fb8b676158c4"
     },
     {
-      "id": "maven:io.opentelemetry:opentelemetry-context:1.66.0",
-      "url": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-context/1.66.0/opentelemetry-context-1.66.0-sources.jar",
-      "sha256": "6d78432825359de3aa253e524fee3059dbbe70adf219c6abffa756924113c693"
+      "id": "maven:io.opentelemetry:opentelemetry-context:1.67.0",
+      "url": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-context/1.67.0/opentelemetry-context-1.67.0-sources.jar",
+      "sha256": "b1ef70e590d4013db262c8284f1b0ca2df1078a17bf71805a371106d16b90a5a"
     },
     {
       "id": "maven:io.sgr:s2-geometry-library-java:1.0.0",
@@ -544,38 +544,38 @@
       "profile": "jvm-sources"
     },
     {
-      "path": "scripts/third-party-licenses/opentelemetry-api-1.66.0/pom.xml",
-      "sha256": "ded33d1dc3cc7588ee13f59c5e854b611f71f21795add100f900110639c8adb8",
-      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-api/1.66.0/opentelemetry-api-1.66.0.pom"
+      "path": "scripts/third-party-licenses/opentelemetry-api-1.67.0/pom.xml",
+      "sha256": "8b9700627a7ff18a2415fe2b4cfe6f5b33c27e72cf36aa332e82c4b5be016f2b",
+      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-api/1.67.0/opentelemetry-api-1.67.0.pom"
     },
     {
-      "path": "scripts/third-party-licenses/opentelemetry-api-1.66.0/source-notices.txt",
-      "sha256": "36ad6e93616a325fae8c2555ebad4631d5c74c4a23190f98ad42db47012fccab",
-      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-api/1.66.0/opentelemetry-api-1.66.0-sources.jar",
+      "path": "scripts/third-party-licenses/opentelemetry-api-1.67.0/source-notices.txt",
+      "sha256": "713f5fab81fa5e0b5b12fe7d962b06a0b25b553669d1e68b2b2c9fec0d8b177b",
+      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-api/1.67.0/opentelemetry-api-1.67.0-sources.jar",
       "recipe": "source-notices",
       "profile": "jvm-sources"
     },
     {
-      "path": "scripts/third-party-licenses/opentelemetry-common-1.66.0/pom.xml",
-      "sha256": "6702363ac44d37d0fc0fd6bbe96e303f1acf1cfbc374e54b7a36e7a867be9c35",
-      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-common/1.66.0/opentelemetry-common-1.66.0.pom"
+      "path": "scripts/third-party-licenses/opentelemetry-common-1.67.0/pom.xml",
+      "sha256": "7a1ced21ec6f194488f4c06a8b3d99f286e703e49cb310e1d0bbab89431a9008",
+      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-common/1.67.0/opentelemetry-common-1.67.0.pom"
     },
     {
-      "path": "scripts/third-party-licenses/opentelemetry-common-1.66.0/source-notices.txt",
-      "sha256": "7a81c5df9f482d895861646916a36f38640c200bdf4064e9387a2e81c98d3af1",
-      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-common/1.66.0/opentelemetry-common-1.66.0-sources.jar",
+      "path": "scripts/third-party-licenses/opentelemetry-common-1.67.0/source-notices.txt",
+      "sha256": "923925c3989776f63d9bcf6681778af4c96615d02994037abded114b9db6c5ca",
+      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-common/1.67.0/opentelemetry-common-1.67.0-sources.jar",
       "recipe": "source-notices",
       "profile": "jvm-sources"
     },
     {
-      "path": "scripts/third-party-licenses/opentelemetry-context-1.66.0/pom.xml",
-      "sha256": "cfd98a78463e56275f60832079284dc3e989953db83fb2363207f1ee2384b945",
-      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-context/1.66.0/opentelemetry-context-1.66.0.pom"
+      "path": "scripts/third-party-licenses/opentelemetry-context-1.67.0/pom.xml",
+      "sha256": "e2788168fd666c5ea181ed6733635b4b8ee56697482585e5725fe8a2ee5e6f39",
+      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-context/1.67.0/opentelemetry-context-1.67.0.pom"
     },
     {
-      "path": "scripts/third-party-licenses/opentelemetry-context-1.66.0/source-notices.txt",
+      "path": "scripts/third-party-licenses/opentelemetry-context-1.67.0/source-notices.txt",
       "sha256": "2420e47754dab13870302f2ee654c9c17d44e272a0a6ae2b87b7a4e3cfe455d2",
-      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-context/1.66.0/opentelemetry-context-1.66.0-sources.jar",
+      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-context/1.67.0/opentelemetry-context-1.67.0-sources.jar",
       "recipe": "source-notices",
       "profile": "jvm-sources"
     },
@@ -1092,23 +1092,23 @@
       "profile": "jvm-sources"
     },
     {
-      "path": "scripts/third-party-licenses/opentelemetry-api-1.66.0/source-notice-origins.json",
-      "sha256": "9edd7e1ba59feb2be5074130ad83236f414a60a80ed0f51314fdf4cec9ccff33",
-      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-api/1.66.0/opentelemetry-api-1.66.0-sources.jar",
+      "path": "scripts/third-party-licenses/opentelemetry-api-1.67.0/source-notice-origins.json",
+      "sha256": "58c44b955effa6db8abb24674ca48e0c01804e298be29a934ac856fdf8190f4c",
+      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-api/1.67.0/opentelemetry-api-1.67.0-sources.jar",
       "recipe": "source-notice-origins",
       "profile": "jvm-sources"
     },
     {
-      "path": "scripts/third-party-licenses/opentelemetry-common-1.66.0/source-notice-origins.json",
-      "sha256": "50e62369fc5836e28ae7aa6b20963a4735e710e34c7166a490704061fbb6a7e5",
-      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-common/1.66.0/opentelemetry-common-1.66.0-sources.jar",
+      "path": "scripts/third-party-licenses/opentelemetry-common-1.67.0/source-notice-origins.json",
+      "sha256": "41aea0b9547689ef7213727a84993f6687651b6b81de5aae67c1bc729929718c",
+      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-common/1.67.0/opentelemetry-common-1.67.0-sources.jar",
       "recipe": "source-notice-origins",
       "profile": "jvm-sources"
     },
     {
-      "path": "scripts/third-party-licenses/opentelemetry-context-1.66.0/source-notice-origins.json",
-      "sha256": "f39c9a929def15adb9a860b11e3b1bbd672d48f0cc795c9f4771c688a6238625",
-      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-context/1.66.0/opentelemetry-context-1.66.0-sources.jar",
+      "path": "scripts/third-party-licenses/opentelemetry-context-1.67.0/source-notice-origins.json",
+      "sha256": "ee366b24392cec065c840f5bc6bf2330a1005e31e65c36f3c24734770d54881a",
+      "source": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-context/1.67.0/opentelemetry-context-1.67.0-sources.jar",
       "recipe": "source-notice-origins",
       "profile": "jvm-sources"
     },

@@ -93,7 +93,7 @@ public final class TypeMatrixTargetBatch {
 	}
 
 	public long targetHandle(int group) {
-		return targetHandles[group];
+		return KernelRuntime.requireCovered(targetHandles[group]);
 	}
 
 	public int groupStart(int group) {

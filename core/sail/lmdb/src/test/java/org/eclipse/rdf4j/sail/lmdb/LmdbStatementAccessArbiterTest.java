@@ -16,13 +16,45 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiter.Decision;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiter.RuntimeEvidence;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiter.Source;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
 import org.junit.jupiter.api.Test;
 
 class LmdbStatementAccessArbiterTest {
+
+	@Test
+	void unrelatedReadersDoNotWaitOnTheSharedEvidenceMonitor() throws Exception {
+		var evidence = new RuntimeEvidence();
+		try (var executor = Executors.newSingleThreadExecutor()) {
+			synchronized (evidence) {
+				var completed = executor.submit(() -> {
+					evidence.decide(7L, 0, 1D, 1, 1D).completed(5L, 1D);
+					evidence.decide(7L, 0, 1D, 1, 1D).censored();
+					return evidence.decide(7L, 0, 1D, 1, 1D).source();
+				});
+				assertThat(completed.get(3, TimeUnit.SECONDS)).isEqualTo(Source.ADJACENCY);
+				assertThat(evidence.completedCount(0)).isOne();
+				assertThat(evidence.censoredCount(0)).isOne();
+			}
+		}
+	}
+
+	@Test
+	void disjointBoundsBypassContradictoryFeedback() {
+		var evidence = warm(0L, 500L, 1L);
+		assertThat(evidence.decide(0L, 0, 1D, 1, 1D).source()).isEqualTo(Source.LMDB);
+		assertThat(evidence.decide(0L, 0, 1D, 1, 3D)).isSameAs(Decision.ADJACENCY);
+	}
 
 	@Test
 	void observationPreservesBulkAccessPhysicalCountersAndSingleClose() {
@@ -112,11 +144,15 @@ class LmdbStatementAccessArbiterTest {
 				throw closeFailure;
 			}
 		};
-		RecordIterator observed = LmdbStatementAccessArbiter.observed(source, (used, reason, order, s, p, o, c) -> {
-		}, true);
+		RuntimeEvidence evidence = new RuntimeEvidence();
+		RecordIterator observed = LmdbStatementAccessArbiter.measured(source, evidence.decide(0L, 0, 1D, 1, 1D),
+				0L, 1D, (used, reason, order, s, p, o, c) -> {
+				});
 		assertThat(catchThrowable(observed::close)).isSameAs(counterFailure);
 		observed.close();
 		assertThat(closes).hasValue(1);
+		assertThat(evidence.censoredCount(0)).isOne();
+		assertThat(evidence.completedCount(0)).isZero();
 		assertThat(counterFailure.getSuppressed()).containsExactly(closeFailure);
 	}
 
@@ -154,33 +190,66 @@ class LmdbStatementAccessArbiterTest {
 	@Test
 	void adjacencyIsTheStructuralPreferenceUntilLmdbStrictlyDominates() {
 		assertThat(LmdbStatementAccessArbiter.choose(10, 10, 10, 10))
-				.isEqualTo(LmdbStatementAccessArbiter.Source.ADJACENCY);
+				.isEqualTo(Source.ADJACENCY);
 		assertThat(LmdbStatementAccessArbiter.choose(5, 20, 10, 30))
-				.isEqualTo(LmdbStatementAccessArbiter.Source.ADJACENCY);
+				.isEqualTo(Source.ADJACENCY);
 		assertThat(LmdbStatementAccessArbiter.choose(0, Double.POSITIVE_INFINITY, 0,
 				Double.POSITIVE_INFINITY))
-						.isEqualTo(LmdbStatementAccessArbiter.Source.ADJACENCY);
+						.isEqualTo(Source.ADJACENCY);
 		assertThat(LmdbStatementAccessArbiter.choose(100, 120, 5, 20))
-				.isEqualTo(LmdbStatementAccessArbiter.Source.LMDB);
+				.isEqualTo(Source.LMDB);
+	}
+
+	@Test
+	void strictDominanceBeatsContradictoryWarmEvidence() {
+		RuntimeEvidence fasterLmdb = warm(0L, 1_000L, 10L);
+		RuntimeEvidence fasterAdjacency = warm(0L, 10L, 1_000L);
+		assertThat(List.of(fasterLmdb.decide(0L, 0, 1D, 1, 10D).source(),
+				fasterAdjacency.decide(0L, 0, 10D, 1, 1D).source()))
+						.containsExactly(Source.ADJACENCY, Source.LMDB);
 	}
 
 	@Test
 	void warmedRuntimeEvidenceCanOverrideTheStructuralPreference() {
-		assertThat(LmdbStatementAccessArbiter.choose(10, 20, 10, 20,
-				100, 120, 5, 20, true))
-						.isEqualTo(LmdbStatementAccessArbiter.Source.LMDB);
+		RuntimeEvidence evidence = warm(0L, 1_000L, 10L);
+		assertThat(evidence.decide(0L, 0, 1D, 1, 1D).source()).isEqualTo(Source.LMDB);
+	}
+
+	@Test
+	void disjointChoicesBypassEvidenceAndTimingEvenForANewerEpoch() {
+		RuntimeEvidence evidence = warm(17L, 1_000L, 10L);
+		assertThat(evidence.decide(18L, 0, 1D, 1, 10D)).isSameAs(Decision.ADJACENCY);
+		assertThat(evidence.decide(18L, 0, 10D, 1, 1D)).isSameAs(Decision.LMDB);
+		assertThat(evidence.decide(17L, 0, 1D, 1, 1D).source()).isEqualTo(Source.LMDB);
+		assertThat(evidence.completedCount(0)).isEqualTo(8L);
+		assertThat(evidence.completedCount(1)).isEqualTo(8L);
+	}
+
+	@Test
+	void touchingAndUnknownIntervalsRemainEligibleForSampling() {
+		RuntimeEvidence evidence = new RuntimeEvidence();
+		assertThat(evidence.decide(0L, 0, 3D, 1, 5D).sampled()).isTrue();
+		assertThat(evidence.decide(0L, 0, 5D, 1, 3D).sampled()).isTrue();
+		assertThat(evidence.decide(0L, 0, 0D, 1, 0D).sampled()).isTrue();
+		assertThat(evidence.decide(0L, 0, 0D, 1, 1D)).isSameAs(Decision.ADJACENCY);
+		for (double unknown : new double[] { -1D, Double.NaN, Double.POSITIVE_INFINITY }) {
+			assertThat(LmdbStatementAccessArbiter.workLow(unknown)).isZero();
+			assertThat(LmdbStatementAccessArbiter.workHigh(unknown)).isEqualTo(Double.POSITIVE_INFINITY);
+			assertThat(evidence.decide(0L, 0, unknown, 1, 1D).sampled()).isTrue();
+			assertThat(evidence.decide(0L, 0, 1D, 1, unknown).sampled()).isTrue();
+		}
 	}
 
 	@Test
 	void candidateArgumentOrderDoesNotAffectSelection() {
 		assertThat(LmdbStatementAccessArbiter.choose(
-				LmdbStatementAccessArbiter.Source.ADJACENCY, 100, 120,
-				LmdbStatementAccessArbiter.Source.LMDB, 5, 20))
-						.isEqualTo(LmdbStatementAccessArbiter.Source.LMDB);
+				Source.ADJACENCY, 100, 120,
+				Source.LMDB, 5, 20))
+						.isEqualTo(Source.LMDB);
 		assertThat(LmdbStatementAccessArbiter.choose(
-				LmdbStatementAccessArbiter.Source.LMDB, 5, 20,
-				LmdbStatementAccessArbiter.Source.ADJACENCY, 100, 120))
-						.isEqualTo(LmdbStatementAccessArbiter.Source.LMDB);
+				Source.LMDB, 5, 20,
+				Source.ADJACENCY, 100, 120))
+						.isEqualTo(Source.LMDB);
 	}
 
 	@Test
@@ -188,7 +257,7 @@ class LmdbStatementAccessArbiterTest {
 		AtomicInteger adjacencyOpens = new AtomicInteger();
 		AtomicInteger lmdbOpens = new AtomicInteger();
 		RecordIterator winner = LmdbStatementAccessArbiter.open(
-				LmdbStatementAccessArbiter.Source.ADJACENCY,
+				Source.ADJACENCY,
 				() -> {
 					adjacencyOpens.incrementAndGet();
 					return EmptyRecordIterator.INSTANCE;
@@ -205,7 +274,7 @@ class LmdbStatementAccessArbiterTest {
 
 	@Test
 	void earlyCloseIsCensoredRatherThanCompletedEvidence() {
-		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
+		RuntimeEvidence evidence = new RuntimeEvidence();
 		int variantKey = 0;
 		RecordIterator measured = LmdbStatementAccessArbiter.measured(new RecordIterator() {
 			private boolean emitted;
@@ -222,7 +291,7 @@ class LmdbStatementAccessArbiterTest {
 			@Override
 			public void close() {
 			}
-		}, evidence, variantKey, 0L, 2D);
+		}, evidence.decide(0L, variantKey, 2D, 1, 2D), 0L, 2D, null);
 
 		assertThat(measured.next()).isNotNull();
 		measured.close();
@@ -233,9 +302,11 @@ class LmdbStatementAccessArbiterTest {
 
 	@Test
 	void measuredRatesCalibrateTheWorkEstimateUsedForSelection() {
-		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
+		RuntimeEvidence evidence = new RuntimeEvidence();
 		for (int sample = 0; sample < 8; sample++) {
-			evidence.completed(0, 30_000_000_000L, 100D);
+			evidence.decide(0L, 0, 100D, 1, 100D).completed(30_000_000_000L, 100D);
+		}
+		for (int sample = 0; sample < 8; sample++) {
 			RecordIterator measured = LmdbStatementAccessArbiter.measured(new RecordIterator() {
 				@Override
 				public long[] next() {
@@ -250,74 +321,222 @@ class LmdbStatementAccessArbiterTest {
 				@Override
 				public void close() {
 				}
-			}, evidence, 1, 10_000_000_000L, 100D);
+			}, evidence.decide(0L, 0, 100D, 1, 100D), 10_000_000_000L, 100D, null);
 			assertThat(measured.next()).isNull();
 			measured.close();
 		}
-		assertThat(evidence.choose(10D, 20D, 0, 100D, 10D, 20D, 1, 100D))
-				.isEqualTo(LmdbStatementAccessArbiter.Source.LMDB);
+		assertThat(evidence.decide(0L, 0, 100D, 1, 100D).source())
+				.isEqualTo(Source.LMDB);
 	}
 
 	@Test
 	void repeatedDecisionsLearnTheUnobservedFasterAlternative() {
-		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
+		RuntimeEvidence evidence = new RuntimeEvidence();
 		for (int sample = 0; sample < 32; sample++) {
-			LmdbStatementAccessArbiter.Source selected = evidence.choose(10D, 20D, 0, 1D, 10D, 20D, 1, 1D);
-			boolean adjacency = selected == LmdbStatementAccessArbiter.Source.ADJACENCY;
-			evidence.completed(adjacency ? 0 : 1, adjacency ? 1_000L : 10L, 1D);
+			Decision selected = evidence.decide(0L, 0, 1D, 1, 1D);
+			boolean adjacency = selected.source() == Source.ADJACENCY;
+			selected.completed(adjacency ? 1_000L : 10L, 1D);
 		}
 		assertThat(evidence.completedCount(0)).isGreaterThanOrEqualTo(8L);
 		assertThat(evidence.completedCount(1)).isGreaterThanOrEqualTo(8L);
-		assertThat(evidence.choose(10D, 20D, 0, 1D, 10D, 20D, 1, 1D))
-				.isEqualTo(LmdbStatementAccessArbiter.Source.LMDB);
+		assertThat(evidence.decide(0L, 0, 1D, 1, 1D).source())
+				.isEqualTo(Source.LMDB);
 	}
 
 	@Test
 	void alternativeSamplingStopsWhenEveryAlternativeIsCensored() {
-		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
+		RuntimeEvidence evidence = new RuntimeEvidence();
 		for (int sample = 0; sample < 64; sample++) {
-			LmdbStatementAccessArbiter.Source selected = evidence.choose(10D, 20D, 0, 1D, 10D, 20D, 1, 1D);
-			if (selected == LmdbStatementAccessArbiter.Source.ADJACENCY) {
-				evidence.completed(0, 100L, 1D);
+			Decision selected = evidence.decide(0L, 0, 1D, 1, 1D);
+			if (selected.source() == Source.ADJACENCY) {
+				selected.completed(100L, 1D);
 			} else {
-				evidence.censored(1);
+				selected.censored();
 			}
 		}
 		assertThat(evidence.censoredCount(1)).isEqualTo(8L);
 		assertThat(evidence.completedCount(1)).isZero();
-		assertThat(evidence.choose(10D, 20D, 0, 1D, 10D, 20D, 1, 1D))
-				.isEqualTo(LmdbStatementAccessArbiter.Source.ADJACENCY);
+		assertThat(evidence.decide(0L, 0, 1D, 1, 1D).source())
+				.isEqualTo(Source.ADJACENCY);
 	}
 
 	@Test
 	void repeatedDecisionsRetainTheMeasuredFasterPreferredCandidate() {
-		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
+		RuntimeEvidence evidence = new RuntimeEvidence();
 		for (int sample = 0; sample < 32; sample++) {
-			LmdbStatementAccessArbiter.Source selected = evidence.choose(10D, 20D, 0, 1D, 10D, 20D, 1, 1D);
-			boolean adjacency = selected == LmdbStatementAccessArbiter.Source.ADJACENCY;
-			evidence.completed(adjacency ? 0 : 1, adjacency ? 10L : 1_000L, 1D);
+			Decision selected = evidence.decide(0L, 0, 1D, 1, 1D);
+			boolean adjacency = selected.source() == Source.ADJACENCY;
+			selected.completed(adjacency ? 10L : 1_000L, 1D);
 		}
 		assertThat(evidence.completedCount(1)).isGreaterThanOrEqualTo(8L);
-		assertThat(evidence.choose(10D, 20D, 0, 1D, 10D, 20D, 1, 1D))
-				.isEqualTo(LmdbStatementAccessArbiter.Source.ADJACENCY);
+		assertThat(evidence.decide(0L, 0, 1D, 1, 1D).source())
+				.isEqualTo(Source.ADJACENCY);
 	}
 
 	@Test
-	void warmedEvidenceDoesNotCrossAdjacencyPublicationRegimes() throws Exception {
-		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
-		int adjacencyKey = 0;
-		int lmdbKey = 1;
-		for (int sample = 0; sample < 8; sample++) {
-			evidence.completed(17L, adjacencyKey, 1_000L, 1D);
-			evidence.completed(17L, lmdbKey, 10L, 1D);
+	void warmedEvidenceDoesNotCrossAdjacencyPublicationRegimes() {
+		RuntimeEvidence evidence = new RuntimeEvidence(() -> true);
+		completePreferred(evidence, 17L, 1_000L);
+		for (Decision alternative : reserveAlternatives(evidence, 17L)) {
+			alternative.completed(10L, 1D);
 		}
-		assertThat(evidence.choose(17L, 10D, 20D, adjacencyKey, 1D, 10D, 20D, lmdbKey, 1D))
-				.isEqualTo(LmdbStatementAccessArbiter.Source.LMDB);
+		Decision oldRefresh = evidence.decide(17L, 0, 1D, 1, 1D);
+		assertThat(oldRefresh.source()).isEqualTo(Source.LMDB);
+		assertThat(oldRefresh.sampled()).isTrue();
+		assertThat(evidence.decide(18L, 0, 1D, 1, 1D).source()).isEqualTo(Source.ADJACENCY);
 
-		assertThat(evidence.choose(18L, 10D, 20D, adjacencyKey, 1D, 10D, 20D, lmdbKey, 1D))
-				.isEqualTo(LmdbStatementAccessArbiter.Source.ADJACENCY);
-		evidence.completed(17L, lmdbKey, 1L, 1D);
-		assertThat(evidence.choose(18L, 10D, 20D, adjacencyKey, 1D, 10D, 20D, lmdbKey, 1D))
-				.isEqualTo(LmdbStatementAccessArbiter.Source.ADJACENCY);
+		oldRefresh.completed(1L, 1D);
+		assertThat(evidence.decide(17L, 0, 1D, 1, 1D)).isSameAs(Decision.ADJACENCY);
+		assertThat(evidence.decide(18L, 0, 1D, 1, 1D).source()).isEqualTo(Source.ADJACENCY);
+		assertThat(evidence.completedCount(1)).isZero();
+	}
+
+	@Test
+	void outstandingExplorationDoesNotConsumeNextEpochsBudget() {
+		RuntimeEvidence evidence = new RuntimeEvidence();
+		completePreferred(evidence, 17L, 1_000L);
+		List<Decision> old = reserveAlternatives(evidence, 17L);
+		completePreferred(evidence, 18L, 1_000L);
+		List<Decision> current = reserveAlternatives(evidence, 18L);
+		old.forEach(Decision::censored);
+		assertThat(evidence.censoredCount(1)).isZero();
+		current.forEach(decision -> decision.completed(10L, 1D));
+		assertThat(evidence.decide(18L, 0, 1D, 1, 1D).source()).isEqualTo(Source.LMDB);
+	}
+
+	@Test
+	void explorationStopsAtEightOutstandingAndAcceptsReverseCompletionOrder() {
+		RuntimeEvidence evidence = new RuntimeEvidence();
+		completePreferred(evidence, 0L, 1_000L);
+		List<Decision> trials = reserveAlternatives(evidence, 0L);
+		for (Decision trial : trials.reversed()) {
+			assertThat(evidence.decide(0L, 0, 1D, 1, 1D)).isSameAs(Decision.ADJACENCY);
+			trial.completed(10L, 1D);
+		}
+		assertThat(evidence.completedCount(1)).isEqualTo(8L);
+		assertThat(evidence.decide(0L, 0, 1D, 1, 1D).source()).isEqualTo(Source.LMDB);
+	}
+
+	@Test
+	void simultaneousAlternativeCompletionsCannotStrandWarmup() throws Exception {
+		RuntimeEvidence evidence = new RuntimeEvidence();
+		completePreferred(evidence, 0L, 1_000L);
+		List<Decision> trials = reserveAlternatives(evidence, 0L);
+		CyclicBarrier start = new CyclicBarrier(trials.size());
+		try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+			List<Future<Void>> results = new ArrayList<>();
+			for (Decision trial : trials) {
+				results.add(executor.submit(() -> {
+					start.await();
+					trial.completed(10L, 1D);
+					return null;
+				}));
+			}
+			for (Future<Void> result : results) {
+				result.get();
+			}
+		}
+		assertThat(evidence.completedCount(1)).isEqualTo(8L);
+		assertThat(evidence.decide(0L, 0, 1D, 1, 1D).source()).isEqualTo(Source.LMDB);
+	}
+
+	@Test
+	void racingReservationsCannotOverspendExploration() throws Exception {
+		RuntimeEvidence evidence = new RuntimeEvidence();
+		completePreferred(evidence, 0L, 1_000L);
+		List<Decision> trials = new ArrayList<>();
+		CyclicBarrier start = new CyclicBarrier(32);
+		try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+			List<Future<Decision>> results = new ArrayList<>();
+			for (int index = 0; index < start.getParties(); index++) {
+				results.add(executor.submit(() -> {
+					start.await();
+					return evidence.decide(0L, 0, 1D, 1, 1D);
+				}));
+			}
+			for (Future<Decision> result : results) {
+				Decision decision = result.get();
+				if (decision.source() == Source.LMDB) {
+					trials.add(decision);
+				} else {
+					assertThat(decision).isSameAs(Decision.ADJACENCY);
+				}
+			}
+		}
+		assertThat(trials).hasSizeBetween(1, 8);
+		for (int index = trials.size(); index < 8; index++) {
+			trials.add(evidence.decide(0L, 0, 1D, 1, 1D));
+		}
+		assertThat(trials).doesNotHaveDuplicates().allMatch(trial -> trial.source() == Source.LMDB);
+		assertThat(evidence.decide(0L, 0, 1D, 1, 1D)).isSameAs(Decision.ADJACENCY);
+		trials.forEach(trial -> trial.completed(10L, 1D));
+		assertThat(evidence.decide(0L, 0, 1D, 1, 1D).source()).isEqualTo(Source.LMDB);
+	}
+
+	@Test
+	void mixedCensorshipExhaustsExplorationAndStopsTimingBothArms() {
+		RuntimeEvidence evidence = new RuntimeEvidence(() -> true);
+		completePreferred(evidence, 0L, 1_000L);
+		List<Decision> trials = reserveAlternatives(evidence, 0L);
+		trials.getFirst().censored();
+		trials.subList(1, 8).forEach(decision -> decision.completed(10L, 1D));
+		assertThat(evidence.censoredCount(1)).isOne();
+		assertThat(evidence.completedCount(1)).isEqualTo(7L);
+		assertThat(evidence.decide(0L, 0, 1D, 1, 1D)).isSameAs(Decision.ADJACENCY);
+	}
+
+	@Test
+	void occasionalSamplesRecoverFromCensoredPreferredAccessAndRefreshTheWinner() {
+		AtomicBoolean refresh = new AtomicBoolean();
+		RuntimeEvidence evidence = new RuntimeEvidence(refresh::get);
+		for (int count = 0; count < 8; count++) {
+			evidence.decide(0L, 0, 1D, 1, 1D).censored();
+		}
+		assertThat(evidence.censoredCount(0)).isEqualTo(8L);
+		assertThat(evidence.decide(0L, 0, 1D, 1, 1D)).isSameAs(Decision.ADJACENCY);
+		refresh.set(true);
+		completePreferred(evidence, 0L, 1_000L);
+		reserveAlternatives(evidence, 0L).forEach(decision -> decision.completed(10L, 1D));
+		refresh.set(false);
+		Decision unsampled = evidence.decide(0L, 0, 1D, 1, 1D);
+		assertThat(unsampled).isSameAs(Decision.LMDB);
+		RecordIterator raw = EmptyRecordIterator.INSTANCE;
+		assertThat(LmdbStatementAccessArbiter.measured(raw, unsampled, 0L, 1D, null)).isSameAs(raw);
+		var reusable = new LmdbStatementAccessArbiter.ReusableMeasurement();
+		assertThat(reusable.wrap(raw, unsampled, 0L, 1D, null)).isSameAs(raw);
+
+		refresh.set(true);
+		Decision sample = evidence.decide(0L, 0, 1D, 1, 1D);
+		assertThat(sample.sampled()).isTrue();
+		sample.completed(100_000L, 1D);
+		assertThat(evidence.completedCount(1)).isEqualTo(9L);
+		assertThat(evidence.decide(0L, 0, 1D, 1, 1D).source()).isEqualTo(Source.ADJACENCY);
+	}
+
+	private static RuntimeEvidence warm(long regime, long adjacencyNanos, long lmdbNanos) {
+		RuntimeEvidence evidence = new RuntimeEvidence();
+		completePreferred(evidence, regime, adjacencyNanos);
+		reserveAlternatives(evidence, regime).forEach(decision -> decision.completed(lmdbNanos, 1D));
+		return evidence;
+	}
+
+	private static void completePreferred(RuntimeEvidence evidence, long regime, long nanos) {
+		for (int index = 0; index < 8; index++) {
+			Decision decision = evidence.decide(regime, 0, 1D, 1, 1D);
+			assertThat(decision.source()).isEqualTo(Source.ADJACENCY);
+			assertThat(decision.sampled()).isTrue();
+			decision.completed(nanos, 1D);
+		}
+	}
+
+	private static List<Decision> reserveAlternatives(RuntimeEvidence evidence, long regime) {
+		List<Decision> trials = new ArrayList<>();
+		for (int index = 0; index < 8; index++) {
+			Decision decision = evidence.decide(regime, 0, 1D, 1, 1D);
+			assertThat(decision.source()).isEqualTo(Source.LMDB);
+			assertThat(decision.sampled()).isTrue();
+			trials.add(decision);
+		}
+		return trials;
 	}
 }

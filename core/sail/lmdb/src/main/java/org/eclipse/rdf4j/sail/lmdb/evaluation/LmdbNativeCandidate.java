@@ -20,20 +20,36 @@ import java.util.function.DoubleSupplier;
 
 /**
  * One admitted way of executing a decision point: a strategy (or one of its variants) with the quote it stands behind
- * and the opener that binds it. Opening may still return null, which is a bind-time decline; the dispatch loop then
- * drops the candidate and re-selects among the rest.
+ * and the opener that binds it. Binding can succeed, decline this candidate or report a scoped capability refusal.
  *
- * @param id         the strategy tag, as explanations, forcing and metrics know it
- * @param quote      the candidate's cost and benefit quote
- * @param opener     binds the candidate; null means it cannot bind for this row
- * @param release    frees resources reserved while proposing when the candidate is not opened
- * @param lastResort true for a candidate that is considered only when nothing else opened
- * @param dominates  ids of strategies this candidate structurally dominates at this decision point: whenever both are
- *                   admitted, the dominated one is eliminated regardless of price
- * @param physical   work or resource evidence carried from the same executable proposal
+ * @param id           the strategy tag, as explanations, forcing and metrics know it
+ * @param price        complete or partial work for the candidate
+ * @param opener       binds the candidate; null means it cannot bind for this row
+ * @param release      frees resources reserved while proposing when the candidate is not opened
+ * @param lastResort   true for a candidate that is considered only when nothing else opened
+ * @param dominates    ids of strategies this candidate structurally dominates at this decision point: whenever both are
+ *                     admitted, the dominated one is eliminated regardless of price
+ * @param physical     work or resource evidence carried from the same executable proposal
+ * @param requirements the exact prestart capabilities required by the proposal
  */
-record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> opener, Runnable release,
-		boolean lastResort, Set<String> dominates, PhysicalEvidence physical, Completion completion) {
+record LmdbNativeCandidate<T>(String id, CandidatePrice price, Opener<T> opener, Runnable release,
+		boolean lastResort, Set<String> dominates, PhysicalEvidence physical, Completion completion,
+		Set<NativeAccessRequirement> requirements) {
+
+	sealed interface CandidatePrice permits Priced, Partial {
+		LmdbNativeCostQuote work();
+
+		static CandidatePrice of(LmdbNativeCostQuote work) {
+			Objects.requireNonNull(work, "work");
+			return work.hasExpectedWork() ? new Priced(work) : new Partial(work);
+		}
+	}
+
+	record Priced(LmdbNativeCostQuote work) implements CandidatePrice {
+	}
+
+	record Partial(LmdbNativeCostQuote work) implements CandidatePrice {
+	}
 
 	enum Boundary {
 		ROW,
@@ -93,14 +109,36 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 		T open() throws IOException;
 	}
 
+	sealed interface OpenOutcome<T> permits Opened, Declined {
+	}
+
+	record Opened<T>(T value) implements OpenOutcome<T> {
+	}
+
+	record Declined<T>(NativeAccessRequirement.Refused refusal) implements OpenOutcome<T> {
+	}
+
+	OpenOutcome<T> bind() throws IOException {
+		try {
+			T value = opener.open();
+			return value == null ? new Declined<>(null) : new Opened<>(value);
+		} catch (NativeAccessRequirement.Refused refusal) {
+			if (refusal.getSuppressed().length != 0 || !requirements.contains(refusal.requirement())) {
+				throw refusal;
+			}
+			return new Declined<>(refusal);
+		}
+	}
+
 	LmdbNativeCandidate {
 		Objects.requireNonNull(id, "id");
-		Objects.requireNonNull(quote, "quote");
+		Objects.requireNonNull(price, "price");
 		Objects.requireNonNull(physical, "physical evidence");
 		Objects.requireNonNull(opener, "opener");
 		release = release == null ? () -> {
 		} : release;
 		dominates = dominates == null ? Set.of() : Set.copyOf(dominates);
+		requirements = Set.copyOf(requirements);
 	}
 
 	static <T> LmdbNativeCandidate<T> of(String id, LmdbNativeCostQuote quote, Opener<T> opener) {
@@ -108,52 +146,72 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 	}
 
 	static <T> LmdbNativeCandidate<T> of(String id, LmdbNativeCostQuote quote, Opener<T> opener, Runnable release) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, false, Set.of(), PhysicalEvidence.PARTIAL,
-				Completion.ROWS);
+		return new LmdbNativeCandidate<>(id, CandidatePrice.of(quote), opener, release, false, Set.of(),
+				PhysicalEvidence.PARTIAL, Completion.ROWS, Set.of());
+	}
+
+	LmdbNativeCostQuote quote() {
+		return price.work();
 	}
 
 	LmdbNativeCandidate<T> withInputSpread(LmdbNativeRowSpread spread) {
-		return new LmdbNativeCandidate<>(id, quote.withInputSpread(spread), opener, release, lastResort, dominates,
-				physical, completion);
+		return new LmdbNativeCandidate<>(id, CandidatePrice.of(quote().withInputSpread(spread)), opener, release,
+				lastResort, dominates, physical, completion, requirements);
 	}
 
 	LmdbNativeCandidate<T> asLastResort() {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, true, dominates, physical, completion);
+		return new LmdbNativeCandidate<>(id, price, opener, release, true, dominates, physical, completion,
+				requirements);
 	}
 
 	LmdbNativeCandidate<T> dominating(Set<String> ids) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, ids, physical, completion);
+		return new LmdbNativeCandidate<>(id, price, opener, release, lastResort, ids, physical, completion,
+				requirements);
 	}
 
 	LmdbNativeCandidate<T> withPhysicalEvidence(PhysicalEvidence evidence) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, evidence, completion);
+		return new LmdbNativeCandidate<>(id, price, opener, release, lastResort, dominates, evidence, completion,
+				requirements);
 	}
 
 	LmdbNativeCandidate<T> withCompletion(Completion selected) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, physical, selected);
+		return new LmdbNativeCandidate<>(id, price, opener, release, lastResort, dominates, physical, selected,
+				requirements);
+	}
+
+	LmdbNativeCandidate<T> requiring(Set<NativeAccessRequirement> selected) {
+		return selected.isEmpty() ? this
+				: new LmdbNativeCandidate<>(id, price, opener, release, lastResort, dominates, physical, completion,
+						selected);
 	}
 
 	LmdbNativeCostVector consumed(double rows, boolean distinctConsumer) {
+		return consumed(rows, distinctConsumer, true);
+	}
+
+	LmdbNativeCostVector consumed(double rows, boolean distinctConsumer, boolean inferMaterialization) {
+		LmdbNativeCostQuote quote = quote();
 		double wanted = LmdbNativeSelector.consumableRows(quote, rows, distinctConsumer);
 		if (wanted <= 0D) {
-			return quote.forSlice(wanted);
+			return quote.forSlice(wanted, inferMaterialization);
 		}
 		return switch (completion.boundary()) {
-		case ROW -> quote.forSlice(wanted);
-		case FULL_INPUT -> completion.fullInputWork(quote.forSlice(-1D));
+		case ROW -> quote.forSlice(wanted, inferMaterialization);
+		case FULL_INPUT -> completion.fullInputWork(quote.forSlice(-1D, inferMaterialization));
 		case GROUP_PREFIX -> {
 			LmdbNativeCostQuote priced = Double.isFinite(completion.outputs())
 					? quote.withOutputRows(completion.outputs())
 					: quote;
 			double units = Math.ceil(wanted / completion.outputsPerRun());
 			double consumed = units * completion.outputsPerRun() + completion.lookahead();
-			yield forGroupedPrefix(priced, consumed);
+			yield forGroupedPrefix(priced, consumed, inferMaterialization);
 		}
 		};
 	}
 
-	private LmdbNativeCostVector forGroupedPrefix(LmdbNativeCostQuote priced, double wanted) {
-		LmdbNativeCostVector normal = priced.forSlice(wanted);
+	private LmdbNativeCostVector forGroupedPrefix(LmdbNativeCostQuote priced, double wanted,
+			boolean inferMaterialization) {
+		LmdbNativeCostVector normal = priced.forSlice(wanted, inferMaterialization);
 		if (completion.rowWorkFraction() == 1D) {
 			return normal;
 		}
