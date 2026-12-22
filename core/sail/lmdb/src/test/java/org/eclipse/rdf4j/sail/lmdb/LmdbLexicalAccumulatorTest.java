@@ -404,6 +404,36 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void publicationReturnsUnusedPostingCapacityWithoutLosingCandidates() {
+		for (boolean constrained : new boolean[] { false, true }) {
+			var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+			try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL)) {
+				char[] word = "abcde".toCharArray();
+				long[] expected = new long[2049];
+				for (int i = 0; i < expected.length; i++) {
+					expected[i] = ((long) i << 8) + 9;
+					index.add(expected[i], word, word.length, 1);
+				}
+				long before = account.totalChargedBytes();
+				try (var pressure = constrained ? account.tryCharge(MemoryKind.JAVA_METADATA, account.availableBytes())
+						: null) {
+					if (constrained) {
+						assertNotNull(pressure);
+					}
+					index.sealWorker();
+					index.sealWorker();
+				}
+				var layout = new LmdbLexicalAnchors.Layout();
+				index.recordAnchorLayout(layout);
+				assertEquals(constrained ? 8188 : 0, layout.slackBytes);
+				assertEquals(before - (constrained ? 0 : 8188), account.totalChargedBytes());
+				assertArrayEquals(expected, index.candidates("abcde", true));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
 	void packedLayoutReconcilesArraySlackAndReservations() {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
 		try (var worker = new LmdbLexicalAnchors(account);
@@ -412,7 +442,11 @@ class LmdbLexicalAccumulatorTest {
 			for (int i = 0; i < 2049; i++) {
 				worker.add(((long) i << 8) + 9, word, word.length);
 			}
-			worker.sealWorker();
+			// Preserve the untrimmed layout when there is no room for a second payload.
+			try (var pressure = account.tryCharge(MemoryKind.JAVA_METADATA, account.availableBytes())) {
+				assertNotNull(pressure);
+				worker.sealWorker();
+			}
 			published.absorbWorker(worker);
 			var layout = new LmdbLexicalAnchors.Layout();
 			worker.recordLayout(layout);

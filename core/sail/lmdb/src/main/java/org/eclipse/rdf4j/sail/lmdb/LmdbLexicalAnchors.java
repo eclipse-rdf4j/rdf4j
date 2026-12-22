@@ -40,6 +40,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// Start tracking at the same population as the unpacked writer. Only bytes is charged.
 	private long packedSavings;
 	private boolean missing;
+	private boolean allocationRefused;
 	// Track large populations only. A bucket includes every colliding feature. Its value is
 	// an admission counter since promotion, never a cardinality or a truth guarantee.
 	private static final int BUCKETS = 1 << (Integer.SIZE - SHIFT);
@@ -243,6 +244,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					}
 					segment = grow(base, segment);
 					if (segment == null) {
+						allocationRefused = true;
 						if (frequencies != null) {
 							frequencies[bucket] = INCOMPLETE;
 							continue;
@@ -346,11 +348,37 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	void sealWorker() {
-		for (Segment head : groups.values()) {
-			if (!head.sealed) {
-				Arrays.sort(head.ids, 0, head.size);
-				head.sealed = true;
+		for (var entry : groups.entrySet()) {
+			Segment head = entry.getValue();
+			if (head.sealed) {
+				continue;
 			}
+			Arrays.sort(head.ids, 0, head.size);
+			head.sealed = true;
+			// A full segment leaves its 2048-slot writer behind for the next event.
+			// Avoid copying for less than a segment header's worth of savings.
+			long slack = (long) (head.ids.length - head.size) * Integer.BYTES;
+			if (allocationRefused || slack < 256) {
+				continue;
+			}
+			var charge = LmdbTrigramIndex.reserve(account, 256L + (long) head.size * Integer.BYTES);
+			if (charge == null) {
+				// Optional shrinking must not keep retrying under pressure.
+				allocationRefused = true;
+				continue;
+			}
+			try {
+				var trimmed = new Segment(charge, Arrays.copyOf(head.ids, head.size), null, head.next);
+				trimmed.size = head.size;
+				trimmed.sealed = true;
+				entry.setValue(trimmed);
+			} catch (RuntimeException | Error failure) {
+				charge.close();
+				throw failure;
+			}
+			bytes -= slack;
+			packedSavings += slack;
+			head.charge.close();
 		}
 	}
 
