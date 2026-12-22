@@ -782,6 +782,21 @@ class LmdbNativeValueRunAggregateTest {
 					.evaluate()) {
 				assertThat(result.stream().map(binding -> binding.getValue("item")).toList()).containsExactly(other);
 			}
+			String joinedCount = join.replace("SELECT ?item ?label", "SELECT (COUNT(*) AS ?n)")
+					.replace("<urn:type>", "<urn:sector>");
+			// Two graph matches on each side. The other subject shares the sector but has no matching label.
+			assertThat(languageCount(actual, joinedCount)).isEqualTo(4);
+			assertThat(languageCount(actual, joinedCount.replace("COUNT(*)", "COUNT(DISTINCT ?label)")))
+					.isEqualTo(1);
+			assertThat(actual.prepareTupleQuery(joinedCount).explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalCandidateScansActual=1", "lexicalCandidateIdsActual=2",
+							"joinedPostingCountsActual=1")
+					.containsPattern("nativeRowTermDomainInputRowsActual=2\\b")
+					.containsPattern("nativeRowTermDomainEvaluationsActual=2\\b");
+			String absent = joinedCount.replace("<urn:sector>", "<urn:country>");
+			assertThat(languageCount(actual, absent)).isZero();
+			assertThat(actual.prepareTupleQuery(absent).explain(Explanation.Level.Telemetry).toString())
+					.contains("joinedPostingCountsActual=1");
 			String count = "SELECT (COUNT(*) AS ?n)" + body;
 			assertThat(languageCount(actual, count)).isEqualTo(2);
 			for (String query : List.of(select, join, select + " LIMIT 1")) {
@@ -804,6 +819,8 @@ class LmdbNativeValueRunAggregateTest {
 				actual.commit();
 				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 				assertThat(languageCount(actual, count)).isEqualTo(4);
+				assertThat(languageCount(actual, joinedCount)).isEqualTo(6);
+				assertThat(languageCount(pinned, joinedCount)).isEqualTo(4);
 				try (var rows = actual.prepareTupleQuery(select).evaluate()) {
 					assertThat(rows.stream().map(row -> row.getValue("label")).toList())
 							.containsExactlyInAnyOrder(match, match, match, added);
@@ -815,9 +832,13 @@ class LmdbNativeValueRunAggregateTest {
 				actual.remove(null, label, match);
 				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 				assertThat(languageCount(actual, count)).isOne();
+				assertThat(languageCount(actual, joinedCount)).isOne();
+				assertThat(languageCount(pinned, joinedCount)).isEqualTo(4);
 				assertThat(languageCount(pinned, count)).isEqualTo(2);
 				AdjacencyEngagementTestAccess.foldHead(store);
 				assertThat(languageCount(actual, count)).isOne();
+				assertThat(languageCount(actual, joinedCount)).isOne();
+				assertThat(languageCount(pinned, joinedCount)).isEqualTo(4);
 				assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
 						.as("postings after folding replacements and tombstones")
 						.contains("lexicalCandidateScansActual=1", "predicatePostingCountsActual=1");

@@ -166,9 +166,16 @@ final class LmdbNativeLexicalCandidates {
 	}
 
 	static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row) {
+		return resolve(view, recipe, row, true);
+	}
+
+	static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row, boolean allowStream) {
 		row.cursorCancellation().checkpointNow();
 		long[] ids = view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
 		if (ids == null) {
+			if (!allowStream) {
+				return null;
+			}
 			var batches = view.lexicalCandidateBatches(recipe.needle(), recipe.mode() == CaseMode.LOWER,
 					row.cursorCancellation()::checkpointNow);
 			if (batches == null) {
@@ -182,10 +189,15 @@ final class LmdbNativeLexicalCandidates {
 		}
 		// A late NOT_COVERED must decline the whole attempt before the first row or filter outcome escapes.
 		long[] handles = new long[ids.length];
+		long remaining = LIMIT;
 		for (int i = 0; i < ids.length; i++) {
 			row.cancellation.poll(i);
 			long handle = view.find(ids[i]);
 			if (handle != NativeAdjacency.NOT_FOUND && handle <= 0) {
+				return null;
+			}
+			// A few labels may still be hubs. Bound subject probes before evaluating any filters.
+			if (!allowStream && handle > 0 && (remaining -= view.size(handle)) < 0) {
 				return null;
 			}
 			handles[i] = handle;

@@ -408,6 +408,77 @@ final class LmdbNativeLexicalPageBounds {
 		}
 	}
 
+	/** A selective label posting can also drive a count over a fixed-object subject join. */
+	static BigInteger joinedCount(MultiJoinPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+		if (aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT || aggregates[0].distinct
+				|| !aggregates[0].isWildcardCount() || row.pageProgram != null
+				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		var start = LmdbNativeLexicalCandidates.Start.match(input);
+		if (start == null || start.probe() != LmdbNativeLexicalCandidates.Probe.JOIN
+				|| !LmdbNativeValueRunExtrema.unrestricted(start.labels())
+				|| !start.filter().capabilities().replaySafe()
+				|| start.check().p.constant <= 0 || start.check().o.constant <= 0 || start.check().o.hasSlot()) {
+			return null;
+		}
+		int slot = start.labels().o.slot;
+		var recipe = LmdbNativeLexicalCandidates.recipe(start.filter(), slot);
+		if (recipe == null) {
+			return null;
+		}
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+				.reserveIfAvailable(LmdbNativeLexicalCandidates.WORKSPACE_BYTES)) {
+			if (memory == null) {
+				return null;
+			}
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var labels = probe.adjacency(start.labels().p.constant, false);
+					var check = probe.adjacency(start.check().p.constant, false)) {
+				if (labels == null || check == null || !check.runsNeighborOrdered()) {
+					return null;
+				}
+				long handle = check.find(start.check().o.constant);
+				if (handle <= 0) {
+					return null;
+				}
+				var candidates = LmdbNativeLexicalCandidates.resolve(labels, recipe, row, false);
+				if (candidates == null) {
+					return null;
+				}
+				// Each label context contributes the entire matching subject range on the other side.
+				// The check run is sorted by unsigned subject then context, so two seeks include all graphs.
+				BigInteger total = BigInteger.ZERO;
+				long last = -1L;
+				long copies = 0;
+				int probes = 0;
+				while (candidates.advance(labels, row, slot, start.filter())) {
+					for (long i = 0; i < candidates.weight(); i++) {
+						row.cancellation.poll(probes++);
+						long subject = labels.neighborAt(candidates.handle(), i);
+						if (subject != last) {
+							long first = check.lowerBound(handle, 0, subject, 0);
+							if (first < 0) {
+								return null;
+							}
+							long after = check.lowerBound(handle, first, subject + 1, 0);
+							if (after < first) {
+								return null;
+							}
+							copies = after - first;
+							last = subject;
+						}
+						if (copies != 0) {
+							total = total.add(BigInteger.valueOf(copies));
+						}
+					}
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "joinedPostingCountsActual", 1);
+				return total;
+			}
+		}
+	}
+
 	static BigInteger count(FilterPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
 		var pattern = countPattern(input, aggregates, row);
 		if (pattern == null) {
