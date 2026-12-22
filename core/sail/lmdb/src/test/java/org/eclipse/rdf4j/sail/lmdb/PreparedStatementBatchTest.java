@@ -79,6 +79,7 @@ class PreparedStatementBatchTest {
 		PreparedStatementBatch prepared = builder.build();
 
 		assertEquals(3, prepared.values().length);
+		assertEquals(0, prepared.tripleTermCount());
 		assertArrayEquals(new int[] { 0, 1, 2, -1, 0, 1, 2, -1 }, prepared.quads());
 	}
 
@@ -101,6 +102,23 @@ class PreparedStatementBatchTest {
 		assertSame(tripleObject, prepared.values()[4]);
 		assertSame(triple, prepared.values()[5]);
 		assertEquals(statement, prepared.getFirst());
+	}
+
+	@Test
+	void countsDistinctNestedTermsAcrossEqualAndRepeatedValues() {
+		IRI subject = VF.createIRI("urn:subject");
+		IRI predicate = VF.createIRI("urn:predicate");
+		TripleTerm inner = VF.createTripleTerm(subject, predicate, VF.createLiteral("inner"));
+		TripleTerm outer = VF.createTripleTerm(subject, predicate, inner);
+		TripleTerm equalOuter = VF.createTripleTerm(subject, predicate,
+				VF.createTripleTerm(subject, predicate, VF.createLiteral("inner")));
+		PreparedStatementBatch prepared = PreparedStatementBatch.copyOf(
+				List.of(VF.createStatement(subject, predicate, outer)), 1, ignored -> {
+				});
+		assertFalse(prepared.add(VF.createStatement(subject, predicate, equalOuter)));
+		assertTrue(prepared.add(VF.createStatement(VF.createIRI("urn:other"), predicate, inner)));
+		assertEquals(2, prepared.tripleTermCount());
+		assertEquals(2, java.util.Arrays.stream(prepared.values()).filter(TripleTerm.class::isInstance).count());
 	}
 
 	@Test

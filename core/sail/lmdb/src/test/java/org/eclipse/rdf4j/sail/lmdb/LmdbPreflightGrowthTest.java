@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -439,16 +440,24 @@ class LmdbPreflightGrowthTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(ints = { 4, 1024, 1 << 30 })
-	void preparedClosureForecastCoversSharedNestedValues(int operationSize, @TempDir File dataDir) {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setTripleDBSize(1024L * 1024L)
-				.setValueDBSize(1024L * 1024L)
+	@CsvSource(delimiter = ';', nullValues = "default", value = { "4;1;1;default;true", "1024;1;1;default;true",
+			"1073741824;1;1;default;true", "4;1;1;spoc,cspo,posc;true", "4;32;256;default;true",
+			"4;1;1;default;false" })
+	void preparedClosureForecastCoversSharedNestedValues(int operationSize, int tripleMapMiB, int valueMapMiB,
+			String termIndexes, boolean namespace, @TempDir File dataDir) {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setTripleDBSize(tripleMapMiB * 1024L * 1024L)
+				.setValueDBSize(valueMapMiB * 1024L * 1024L)
 				.setBulkOperationSize(operationSize)
 				.setForceSync(false);
+		if (termIndexes != null) {
+			config.setTripleTermIndexes(termIndexes);
+		}
 		ProbeStore store = new ProbeStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try {
+			store.firstNativeValueMap.set(0L);
+			store.preparedValueReservation.set(0L);
 			IRI predicate = VF.createIRI("urn:preflight:predicate");
 			IRI graph = VF.createIRI("urn:preflight:graph");
 			Value shared = VF.createTripleTerm(graph, predicate,
@@ -457,7 +466,9 @@ class LmdbPreflightGrowthTest {
 				long replaysBefore = store.getBackingStore().growthMetricsSnapshot().statementReplays();
 				connection.begin(IsolationLevels.READ_COMMITTED);
 				connection.add(graph, predicate, shared, graph);
-				connection.setNamespace("forecast", "urn:preflight:");
+				if (namespace) {
+					connection.setNamespace("forecast", "urn:preflight:");
+				}
 				for (int row = 0; row < 2050; row++) {
 					Value value = row % 2 == 0 ? shared
 							: VF.createTripleTerm(graph, predicate,
@@ -468,9 +479,12 @@ class LmdbPreflightGrowthTest {
 				connection.commit();
 				assertTrue(store.preparedReservations.get() > 0, "the real fresh prepared native route must be used");
 				assertEquals(replaysBefore, store.getBackingStore().growthMetricsSnapshot().statementReplays(),
-						"the native prepared closure must fit before its first write across operation boundaries");
+						() -> "the native prepared closure must fit before its first write across operation boundaries; metrics="
+								+ store.getBackingStore().growthMetricsSnapshot() + ", first value map="
+								+ store.firstNativeValueMap.get() + ", native reservation="
+								+ store.preparedValueReservation.get());
 				assertEquals(2051, connection.size());
-				assertEquals("urn:preflight:", connection.getNamespace("forecast"));
+				assertEquals(namespace ? "urn:preflight:" : null, connection.getNamespace("forecast"));
 				assertTrue(connection.hasStatement(graph, predicate, shared, false, graph));
 			}
 		} finally {
@@ -480,9 +494,56 @@ class LmdbPreflightGrowthTest {
 		reopened.init();
 		try (SailRepositoryConnection connection = reopened.getConnection()) {
 			assertEquals(2051, connection.size());
-			assertEquals("urn:preflight:", connection.getNamespace("forecast"));
+			assertEquals(namespace ? "urn:preflight:" : null, connection.getNamespace("forecast"));
 		} finally {
 			reopened.shutDown();
+		}
+	}
+
+	@Test
+	void nestedForecastDoesNotGrowNonfreshDictionaryWithNoStatements(@TempDir File dataDir) throws IOException {
+		long valueMapBytes = 256L << 20;
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setTripleDBSize(32L << 20)
+				.setValueDBSize(valueMapBytes)
+				.setValueEvictionInterval(0)
+				.setBulkOperationSize(4)
+				.setForceSync(false);
+		ProbeStore store = new ProbeStore(dataDir, config);
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			IRI predicate = VF.createIRI("urn:preflight:predicate");
+			IRI graph = VF.createIRI("urn:preflight:graph");
+			connection.begin(IsolationLevels.READ_COMMITTED);
+			connection.add(graph, predicate, VF.createLiteral("retained dictionary seed"), graph);
+			connection.commit();
+			connection.begin(IsolationLevels.READ_COMMITTED);
+			connection.clear();
+			connection.commit();
+			assertEquals(0, connection.size());
+			assertFalse(store.getBackingStore().valueStore().canStartFreshValueSession(),
+					"the empty statement store still has a nonfresh dictionary");
+			store.firstNativeValueMap.set(0L);
+			store.preparedReservations.set(0);
+			long replaysBefore = store.getBackingStore().growthMetricsSnapshot().statementReplays();
+			connection.begin(IsolationLevels.READ_COMMITTED);
+			connection.setNamespace("forecast", "urn:preflight:");
+			for (int row = 0; row < 2050; row++) {
+				Value value = VF.createTripleTerm(graph, predicate,
+						VF.createTripleTerm(graph, predicate, VF.createLiteral("new nested payload " + row)));
+				connection.add(VF.createIRI("urn:preflight:ordinary:" + row), predicate, value, graph);
+			}
+			connection.commit();
+			assertEquals(2050, connection.size());
+			assertEquals("urn:preflight:", connection.getNamespace("forecast"));
+			assertEquals(0, store.preparedReservations.get(),
+					"only a fresh dictionary uses a full closure reservation");
+			assertEquals(valueMapBytes, store.firstNativeValueMap.get(),
+					"an ordinary prepared batch must not reserve the entire fresh dictionary closure");
+			assertEquals(valueMapBytes, store.getBackingStore().valueStore().mapSizeBytes());
+			assertEquals(replaysBefore, store.getBackingStore().growthMetricsSnapshot().statementReplays());
+		} finally {
+			repository.shutDown();
 		}
 	}
 
@@ -687,6 +748,7 @@ class LmdbPreflightGrowthTest {
 		private final AtomicLong estimatedTripleRows = new AtomicLong();
 		private final AtomicLong sampleForecast = new AtomicLong(-1L);
 		private final AtomicInteger preparedReservations = new AtomicInteger();
+		private final AtomicLong preparedValueReservation = new AtomicLong();
 		private final AtomicLong firstNativeValueMap = new AtomicLong();
 		private final AtomicInteger legacyEstimates = new AtomicInteger();
 		private final boolean legacy;
@@ -736,6 +798,11 @@ class LmdbPreflightGrowthTest {
 						public void startTransaction(boolean resize) throws IOException {
 							firstNativeValueMap.compareAndSet(0L, mapSizeBytes());
 							super.startTransaction(resize);
+						}
+
+						@Override
+						void observePreparedValueReservationForTest(long requiredBytes) {
+							preparedValueReservation.compareAndSet(0L, requiredBytes);
 						}
 
 						@Override
