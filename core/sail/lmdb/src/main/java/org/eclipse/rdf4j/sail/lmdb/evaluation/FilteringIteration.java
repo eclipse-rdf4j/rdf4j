@@ -1880,14 +1880,21 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	private NativeUnorderedInput openLexicalStart(RowState row, LmdbNativeLexicalCandidates.Start start)
 			throws IOException {
-		var cursor = LmdbNativePageFilterCursor.open(start.labels(), start.filter(), start.mask(), row, true);
+		var cursor = LmdbNativePageFilterCursor.open(start, row);
 		if (cursor == null) {
 			return null;
 		}
 		RowCursor rows = cursor;
 		try {
 			MultiJoinPlan joined = null;
-			if (start.check() != null) {
+			if (start.probe() == LmdbNativeLexicalCandidates.Probe.EXISTS) {
+				rows = new JoinCursor(cursor, start.check(), row, 1L << start.labels().s.slot);
+			} else if (start.probe() == LmdbNativeLexicalCandidates.Probe.OPTIONAL) {
+				// The unfiltered predicate estimate can imply millions of probes. Do not build
+				// a sweep of the right arm before seeing a single verified candidate.
+				rows = new LeftJoinCursor(cursor, start.check(), row, start.labels().producedMask(), row.boundMask(),
+						Double.NaN, Double.NaN, Double.NaN);
+			} else if (start.check() != null) {
 				joined = new MultiJoinPlan(new SlotPlan[] { start.labels(), start.check() }, new MaskedFilter[0]);
 				rows = joined.openChainFrom(joined.derivedPlan(row), cursor, 2, row);
 			}

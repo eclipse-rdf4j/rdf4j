@@ -42,12 +42,38 @@ final class LmdbNativeLexicalCandidates {
 		this.handles = handles;
 	}
 
-	// Only commute two plain inner patterns, with an assured shared subject and a fixed object on the check.
+	enum Probe {
+		NONE,
+		JOIN,
+		OPTIONAL,
+		EXISTS
+	}
+
+	// Only commute plain inner patterns with an assured shared subject and a fixed object on the check.
 	// The object filter runs once before the check. Neither the cached order nor its placement is mutated.
-	record Start(PatternPlan labels, NativeBooleanFilter filter, long mask, PatternPlan check) {
+	record Start(PatternPlan labels, NativeBooleanFilter filter, long mask, PatternPlan check, Probe probe) {
 		static Start match(SlotPlan input) {
 			if (input instanceof FilterPlan filter && filter.arg instanceof PatternPlan pattern) {
-				return new Start(pattern, filter.filter, filter.filterMask, null);
+				// The existential label is local. Each matching subject probes the original
+				// pattern exactly once, regardless of the number of labels or contexts.
+				if (pattern.plainPredicate() && pattern.s.hasSlot() && pattern.o.isConstant()
+						&& LmdbNativeStructuralPlan.inspect(filter.filter) instanceof ExistsFilter exists
+						&& exists.retainedBindingNames == null && exists.subPlan instanceof FilterPlan inner
+						&& inner.arg instanceof PatternPlan labels && labels.plainPredicate()
+						&& labels.s.hasSlot() && labels.s.slot == pattern.s.slot && labels.o.hasSlot()
+						&& inner.filterMask == (1L << labels.o.slot)) {
+					return new Start(labels, inner.filter, inner.filterMask, pattern, Probe.EXISTS);
+				}
+				return new Start(pattern, filter.filter, filter.filterMask, null, Probe.NONE);
+			}
+			// Only change the access path below OPTIONAL. Keep the right side correlated and
+			// leave scoped or independently evaluated right operands to the general planner.
+			if (input instanceof LeftJoinPlan optional && optional.lexicalSharedSlots == null
+					&& optional.lexicalProblemSlots == null && optional.left instanceof FilterPlan filter
+					&& filter.arg instanceof PatternPlan labels && optional.right instanceof PatternPlan right
+					&& right.plainPredicate() && right.s.hasSlot() && right.s.slot == labels.s.slot
+					&& right.o.hasSlot() && right.o.slot != labels.o.slot) {
+				return new Start(labels, filter.filter, filter.filterMask, right, Probe.OPTIONAL);
 			}
 			if (!(input instanceof MultiJoinPlan join) || join.children.length != 2 || join.filters.length != 1
 					|| !(join.children[0] instanceof PatternPlan first)
@@ -60,7 +86,7 @@ final class LmdbNativeLexicalCandidates {
 			var check = labels == first ? second : first;
 			var condition = join.filters[0];
 			return check.o.isConstant() && labels.o.hasSlot() && condition.mask == (1L << labels.o.slot)
-					? new Start(labels, condition.filter, condition.mask, check)
+					? new Start(labels, condition.filter, condition.mask, check, Probe.JOIN)
 					: null;
 		}
 	}

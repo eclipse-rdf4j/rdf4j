@@ -36,6 +36,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	private NativeAdjacency view;
 	private AdjacencyPageCursor pages;
 	private LmdbNativeLexicalCandidates candidates;
+	private NativeExpressionDomain.Membership subjects;
+	private long[] subjectKey;
 	private long ordinal;
 	private int rows;
 	private int nextRow;
@@ -63,11 +65,17 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 
 	static LmdbNativePageFilterCursor tryOpen(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row)
 			throws IOException {
-		return open(input, filter, mask, row, false);
+		return open(input, filter, mask, row, false, false);
 	}
 
-	static LmdbNativePageFilterCursor open(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row,
-			boolean postingsOnly) throws IOException {
+	static LmdbNativePageFilterCursor open(LmdbNativeLexicalCandidates.Start start, RowState row) throws IOException {
+		return open(start.labels(), start.filter(), start.mask(), row, true,
+				start.probe() == LmdbNativeLexicalCandidates.Probe.EXISTS);
+	}
+
+	private static LmdbNativePageFilterCursor open(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row,
+			boolean postingsOnly, boolean witness) throws IOException {
+		// cleanInput verifies canonical backing IDs, even through a synthetic query wrapper.
 		if (!(input instanceof PatternPlan pattern) || !pattern.s.hasSlot() || pattern.statementOrder != null
 				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)
 				|| (mask != (1L << pattern.o.slot) && mask != (1L << pattern.s.slot))
@@ -126,6 +134,15 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 					}
 				}
 			}
+			if (witness) {
+				try {
+					cursor.subjects = new NativeExpressionDomain.Membership(1,
+							row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), row.cancellation);
+				} catch (KernelRuntime.AllocationDeniedException denied) {
+					return null;
+				}
+				cursor.subjectKey = new long[1];
+			}
 			if (row.runtimePlan != null) {
 				row.runtimePlan.adjacencyAccessAt(LmdbNativeExplain.describe(pattern, row.layout))
 						.selected(true,
@@ -159,14 +176,21 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 			row.cursorCancellation().checkpointNow();
 		}
 		if (candidates != null) {
-			if (remaining == 0) {
-				if (!candidates.advance(view, row, pattern.o.slot, filter)) {
-					return false;
+			do {
+				if (remaining == 0) {
+					if (!candidates.advance(view, row, pattern.o.slot, filter)) {
+						return false;
+					}
+					root = candidates.id();
+					remaining = candidates.weight();
 				}
-				root = candidates.id();
-				remaining = candidates.weight();
-			}
-			neighbor = view.neighborAt(candidates.handle(), candidates.weight() - remaining);
+				neighbor = view.neighborAt(candidates.handle(), candidates.weight() - remaining);
+				remaining--;
+				if (subjects == null) {
+					break;
+				}
+				subjectKey[0] = neighbor;
+			} while (!subjects.add(subjectKey, neighbor));
 		} else {
 			while (remaining == 0) {
 				if (nextFiber == fibers && !advanceObject()) {
@@ -175,13 +199,13 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 				neighbor = pages.neighborAt(nextRow - 1, nextFiber);
 				remaining = pages.fiberContextCount(nextRow - 1, nextFiber++);
 			}
+			remaining--;
 		}
 		mark = row.mark();
-		if (!row.bind(pattern.o.slot, bySubject ? neighbor : root)
+		if ((subjects == null && !row.bind(pattern.o.slot, bySubject ? neighbor : root))
 				|| !row.bind(pattern.s.slot, bySubject ? root : neighbor)) {
 			throw new IllegalStateException("Unexpected bound slot on an unrestricted adjacency scan");
 		}
-		remaining--;
 		return true;
 	}
 
@@ -293,6 +317,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	}
 
 	private Throwable release(Throwable failure) {
+		failure = KernelRuntime.closeResource(subjects, failure);
 		failure = KernelRuntime.closeResource(program, failure);
 		failure = KernelRuntime.closeResource(pages, failure);
 		failure = KernelRuntime.closeResource(view, failure);

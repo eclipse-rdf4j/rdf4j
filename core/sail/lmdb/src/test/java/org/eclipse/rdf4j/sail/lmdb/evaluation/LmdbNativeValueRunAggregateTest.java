@@ -635,6 +635,12 @@ class LmdbNativeValueRunAggregateTest {
 			actual.add(item, label, match, company);
 			actual.add(other, vf.createIRI("urn:unrelated"), match);
 			actual.add(item, type, company);
+			actual.add(other, vf.createIRI("urn:country"), company);
+			var sector = vf.createIRI("urn:sector");
+			actual.add(item, sector, company);
+			actual.add(item, sector, company, company);
+			actual.add(item, sector, other);
+			actual.add(other, sector, company);
 			actual.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String body = " WHERE { ?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
@@ -648,6 +654,39 @@ class LmdbNativeValueRunAggregateTest {
 								assertThat(binding.getValue("label")).isEqualTo(match);
 							});
 				}
+			}
+			String optional = "SELECT ?item ?label ?country WHERE { ?item <urn:label> ?label . "
+					+ "FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) OPTIONAL { ?item <urn:country> ?country } }";
+			try (var result = actual.prepareTupleQuery(optional).evaluate()) {
+				assertThat(result.stream().toList()).hasSize(2).allSatisfy(binding -> {
+					assertThat(binding.getValue("item")).isEqualTo(item);
+					assertThat(binding.getValue("label")).isEqualTo(match);
+					assertThat(binding.hasBinding("country")).isFalse();
+				});
+			}
+			assertThat(actual.prepareTupleQuery(optional).explain(Explanation.Level.Telemetry).toString())
+					.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			String exists = "SELECT ?item WHERE { ?item <urn:type> <urn:company> . FILTER EXISTS { "
+					+ "?item <urn:label> ?label . FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) } }";
+			try (var result = actual.prepareTupleQuery(exists).evaluate()) {
+				assertThat(result.stream().toList()).singleElement()
+						.satisfies(binding -> assertThat(binding.getValue("item")).isEqualTo(item));
+			}
+			assertThat(actual.prepareTupleQuery(exists).explain(Explanation.Level.Telemetry).toString())
+					.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			String populated = optional.replace("<urn:country>", "<urn:sector>");
+			try (var result = actual.prepareTupleQuery(populated).evaluate()) {
+				assertThat(result.stream().map(binding -> binding.getValue("country")).toList())
+						.containsExactlyInAnyOrder(company, company, company, company, other, other);
+			}
+			String repeated = exists.replace("<urn:type>", "<urn:sector>");
+			try (var result = actual.prepareTupleQuery(repeated).evaluate()) {
+				assertThat(result.stream().map(binding -> binding.getValue("item")).toList())
+						.containsExactly(item, item);
+			}
+			try (var result = actual.prepareTupleQuery(repeated.replace("FILTER EXISTS", "FILTER NOT EXISTS"))
+					.evaluate()) {
+				assertThat(result.stream().map(binding -> binding.getValue("item")).toList()).containsExactly(other);
 			}
 			String count = "SELECT (COUNT(*) AS ?n)" + body;
 			assertThat(languageCount(actual, count)).isEqualTo(2);
