@@ -115,7 +115,7 @@ service: finite anchor of absent values, no shared variable	sealed
 service: finite anchor of present values before it	sealed	
 service: empty values before it	sealed	
 service: inside a minus	refused	NODE_CLASS:Service
-service: inside an exists	refused	NODE_CLASS:Service
+service: inside an exists	refused	CONDITION_NAME
 subselect: plain	sealed	
 subselect: distinct	sealed	
 subselect: ordered slice	sealed	
