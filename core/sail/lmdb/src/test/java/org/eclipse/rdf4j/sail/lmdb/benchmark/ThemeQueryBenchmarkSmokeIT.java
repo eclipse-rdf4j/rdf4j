@@ -368,11 +368,7 @@ class ThemeQueryBenchmarkSmokeIT {
 	}
 
 	private static void assertBenchmarkQueryCount(ThemeQueryBenchmark benchmark, Theme theme, int queryIndex) {
-		long expected = expectedBenchmarkResult(theme, queryIndex);
-		for (int repetition = 1; repetition <= QUERY_EXECUTION_REPETITIONS; repetition++) {
-			assertEquals(expected, benchmark.executeQuery(), "Unexpected benchmark result for " + theme + " query "
-					+ queryIndex + " on repetition " + repetition + " of " + QUERY_EXECUTION_REPETITIONS);
-		}
+		assertBenchmarkQueryCount(benchmark, theme, queryIndex, QUERY_EXECUTION_REPETITIONS);
 	}
 
 	private static long expectedBenchmarkResult(Theme theme, int queryIndex) {
@@ -1367,9 +1363,10 @@ class ThemeQueryBenchmarkSmokeIT {
 
 	private static void assertBenchmarkQueryCount(ThemeQueryBenchmark benchmark, Theme theme, int queryIndex,
 			int repetitions) {
-		long expected = ThemeQueryCatalog.expectedCountFor(theme, queryIndex);
+		// executeQuery checks the number of rows itself and returns the ?count value where the catalog records one
+		long expected = expectedBenchmarkResult(theme, queryIndex);
 		for (int repetition = 1; repetition <= repetitions; repetition++) {
-			assertEquals(expected, benchmark.executeQuery(), "Unexpected row count for " + theme + " query "
+			assertEquals(expected, benchmark.executeQuery(), "Unexpected benchmark result for " + theme + " query "
 					+ queryIndex + " on repetition " + repetition + " of " + repetitions);
 		}
 	}

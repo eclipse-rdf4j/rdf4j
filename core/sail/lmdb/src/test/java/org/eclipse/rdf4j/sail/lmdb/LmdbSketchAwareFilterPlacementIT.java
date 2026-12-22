@@ -80,6 +80,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.RetryingTest;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbSketchAwareFilterPlacementIT {
 
@@ -104,6 +105,12 @@ class LmdbSketchAwareFilterPlacementIT {
 	private static final String GRID_SUBSTATION_NAME_FILTER = "substation-name-filter";
 	private static final String GRID_FEEDS_LABEL = "grid-feeds";
 	private static final String GRID_TRANSFORMER_TYPE_LABEL = "transformer-type";
+	/**
+	 * For tests that ask which of two costed alternatives is cheaper. The default AUTO search allows a short query
+	 * about 2 ms on the clock and can publish its first plan before the VALUES alternative has a price. With a fixed
+	 * price per unit of planning work the search does the same work on every machine.
+	 */
+	private static final String PLANNING_NANOS_PER_WORK_UNIT = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit";
 	private static final int CRITERIA_RETRY_ATTEMPTS = 10;
 	private static final int TEST_RERUN_ATTEMPTS = 10;
 	private static final int FULL_ATTEMPTS_PER_INVOCATION = 1;
@@ -117,7 +124,11 @@ class LmdbSketchAwareFilterPlacementIT {
 	private @interface RetriedWithinTimeout {
 	}
 
+	// The query is expected to run in well under 1 ms, so AUTO stops at its minimum effort, before the VALUES
+	// alternative
+	// is chosen. The complete search shows which placement costs less.
 	@RetriedWithinTimeout
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	void optimizedQueryPushesBranchNameFilterOntoLocalPatternWhenFrontierReady(@TempDir File dataDir)
 			throws Exception {
 		runPlannerTest(dataDir,
@@ -317,6 +328,7 @@ class LmdbSketchAwareFilterPlacementIT {
 
 	@Test
 	@Timeout(45)
+	@SetSystemProperty(key = PLANNING_NANOS_PER_WORK_UNIT, value = "1000")
 	void finiteFilterAnchorKeepsItsAccessPathAfterDisconnectedPrefix(@TempDir File dataDir) throws Exception {
 		runPlannerTest(dataDir, "finiteFilterAnchorKeepsItsAccessPathAfterDisconnectedPrefix", attemptDir -> {
 			LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
@@ -361,6 +373,7 @@ class LmdbSketchAwareFilterPlacementIT {
 
 	@Test
 	@Timeout(45)
+	@SetSystemProperty(key = PLANNING_NANOS_PER_WORK_UNIT, value = "1000")
 	void manyFiniteValuesAnchorsStayNearConsumingPattern(@TempDir File dataDir) throws Exception {
 		runPlannerTest(dataDir, "manyFiniteValuesAnchorsStayNearConsumingPattern", attemptDir -> {
 			LmdbStoreConfig config = frontierConfig()
@@ -655,13 +668,14 @@ class LmdbSketchAwareFilterPlacementIT {
 			}
 
 			Filter recordedOnFilter = findFirstRecordedOnFilter(latestOptimized);
-			Filter samplingFilter = recordedOnFilter == null ? recordedOnBackgroundSampleFilter() : recordedOnFilter;
-			EvaluationStatistics.FilterPassEstimate estimate = store.getBackingStore()
-					.getEvaluationStatistics()
-					.estimateFilterPass(samplingFilter);
-			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.SAMPLED, estimate.getSource(),
-					"Expected background sampling to make the recordedOn range available to planning; sampledRequests="
-							+ sampledRequests[0]);
+			Filter samplingFilter = recordedOnBackgroundSampleFilter();
+			// Store evidence answers only for an expression whose graph domain is known, as it is for every planned
+			// query: ask through the same admission as planning.
+			withAdmittedFilterStatistics(store, new QueryRoot(samplingFilter), PlanningGraphDomain.defaultGraph(),
+					statistics -> assertEquals(EvaluationStatistics.FilterPassEstimate.Source.SAMPLED,
+							statistics.estimateFilterPass(samplingFilter).getSource(),
+							"Expected background sampling to make the recordedOn range available to planning; "
+									+ "sampledRequests=" + sampledRequests[0]));
 			assertNotNull(recordedOnFilter,
 					"Expected the non-finite recordedOn range to remain a local runtime filter\n"
 							+ latestOptimizedText);

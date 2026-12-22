@@ -514,11 +514,8 @@ public class ThemeQueryBenchmark {
 				return level;
 			}
 		}
-		try {
-			return Explanation.Level.valueOf(trimmed.toUpperCase(Locale.ROOT));
-		} catch (IllegalArgumentException e) {
-			return Explanation.Level.Timed;
-		}
+		// An unknown name must fail: another level would run and print a different explanation than the one asked for.
+		return Explanation.Level.valueOf(trimmed);
 	}
 
 	private static boolean isQueryInterrupted(Throwable throwable) {
