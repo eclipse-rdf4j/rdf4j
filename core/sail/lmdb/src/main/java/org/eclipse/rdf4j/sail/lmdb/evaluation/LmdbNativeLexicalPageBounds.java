@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.function.ObjLongConsumer;
@@ -26,6 +27,7 @@ import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
@@ -442,6 +444,18 @@ final class LmdbNativeLexicalPageBounds {
 				if (handle <= 0) {
 					return null;
 				}
+				var condition = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(start.filter()),
+						slot);
+				var operation = condition == null ? null : condition.pageOperation();
+				long key = operation == null ? 0 : operation.countKey();
+				if (key != 0) {
+					long hits = labels.trigramCount(key);
+					if (hits > check.size(handle)) {
+						try (var outgoing = probe.adjacency(start.labels().p.constant, true)) {
+							return countFromSubjects(row, start, check, handle, outgoing, hits, memory);
+						}
+					}
+				}
 				var candidates = LmdbNativeLexicalCandidates.resolve(labels, recipe, row, memory, check.size(handle));
 				if (candidates == null) {
 					return null;
@@ -477,6 +491,93 @@ final class LmdbNativeLexicalPageBounds {
 				return total;
 			}
 		}
+	}
+
+	// A common substring can have far more hits than the fixed-object side has labels. Use
+	// its count only to bound work. It cannot tell us which joined labels satisfy the filter.
+	private static BigInteger countFromSubjects(RowState row, LmdbNativeLexicalCandidates.Start start,
+			NativeAdjacency check, long handle, NativeAdjacency outgoing, long hits, Reservation memory) {
+		long rows = check.size(handle);
+		if (outgoing == null || rows > 1 << 20 || !memory.tryGrowIfAvailable(rows * Long.BYTES + 32L)) {
+			return null;
+		}
+		// Retain one handle per subject occurrence, including every matching graph.
+		// Reject an uncovered key or excessive fanout before reading a single literal.
+		long[] handles = new long[(int) rows];
+		int runs = 0;
+		long work = 0;
+		for (int i = 0; i < rows; i++) {
+			row.cancellation.poll(i);
+			long run = outgoing.find(check.neighborAt(handle, i));
+			if (run == NativeAdjacency.NOT_FOUND) {
+				continue;
+			}
+			if (run <= 0) {
+				return null;
+			}
+			long size = outgoing.size(run);
+			if (size > hits - work) {
+				return null;
+			}
+			work += size;
+			handles[runs++] = run;
+		}
+		int capacity = (int) Math.min(work, 1 << 16);
+		// Include the temporary workspace for sorting. ID proximity is only a locality hint.
+		if (!memory.tryGrowIfAvailable(2L * capacity * Long.BYTES + 128L)) {
+			return null;
+		}
+		long[] ids = new long[capacity];
+		int used = 0;
+		long total = 0;
+		for (int i = 0; i < runs; i++) {
+			row.cancellation.poll(i);
+			long run = handles[i];
+			long size = outgoing.size(run);
+			for (long at = 0; at < size;) {
+				row.cursorCancellation().checkpointNow();
+				int length = (int) Math.min(size - at, capacity - used);
+				int copied = outgoing.copyNeighbors(run, at, length, ids, used);
+				if (copied <= 0) {
+					return null;
+				}
+				at += copied;
+				used += copied;
+				if (used == capacity) {
+					total += countSortedLabels(row, start, ids, used);
+					used = 0;
+				}
+			}
+		}
+		if (used != 0) {
+			total += countSortedLabels(row, start, ids, used);
+		}
+		return BigInteger.valueOf(total);
+	}
+
+	private static long countSortedLabels(RowState row, LmdbNativeLexicalCandidates.Start start, long[] ids, int used) {
+		Arrays.sort(ids, 0, used);
+		long total = 0;
+		int at = 0;
+		while (at < used) {
+			int first = at;
+			long id = ids[at++];
+			while (at < used && ids[at] == id) {
+				row.cancellation.poll(at);
+				at++;
+			}
+			row.cancellation.poll(first);
+			int mark = row.mark();
+			try {
+				if (row.bind(start.labels().o.slot, id) && start.filter().acceptRun(row, at - first)) {
+					total += at - first;
+				}
+			} finally {
+				row.rollback(mark);
+			}
+		}
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "joinedLabelBatchesActual", 1);
+		return total;
 	}
 
 	static BigInteger count(FilterPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {

@@ -46,6 +46,65 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValueRunAggregateTest {
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void commonSubstringCountsCompanyLabelsInDictionaryOrder(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var actual = repository.getConnection()) {
+			var vf = actual.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var type = vf.createIRI("urn:type");
+			var company = vf.createIRI("urn:company");
+			var other = vf.createIRI("urn:other");
+			var graph = vf.createIRI("urn:g");
+			actual.begin();
+			for (int i = 0; i < 262144; i++) {
+				actual.add(other, label, vf.createLiteral("common unrelated " + i, "en"));
+			}
+			for (int i = 0; i < 1024; i++) {
+				var item = vf.createIRI("urn:company-" + i);
+				actual.add(item, type, company);
+				if (i % 2 == 0) {
+					actual.add(item, type, company, graph);
+				}
+				actual.add(item, label, vf.createLiteral("common name", "en"));
+				actual.add(item, label, vf.createLiteral("common name", "en"), graph);
+				actual.add(item, label, vf.createLiteral("Company name", "de"));
+			}
+			actual.add(vf.createIRI("urn:no-label"), type, company);
+			var extra = vf.createIRI("urn:extra");
+			actual.add(extra, type, vf.createIRI("urn:boundary"));
+			for (int i = 0; i < 65537; i++) {
+				actual.add(extra, label, vf.createLiteral("common unrelated " + i, "en"));
+			}
+			var hub = vf.createIRI("urn:hub");
+			actual.add(other, type, hub);
+			actual.add(other, type, hub, graph);
+			actual.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = "SELECT (COUNT(*) AS ?n) WHERE { ?item <urn:type> <urn:company> . "
+					+ "?item <urn:label> ?label FILTER(CONTAINS(STR(?label), 'com')) }";
+			assertThat(languageCount(actual, query)).isEqualTo(3072);
+			assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+					.contains("joinedLabelBatchesActual=1")
+					.containsPattern("nativeRowTermDomainInputRowsActual=2\\b");
+			String boundary = query.replace("<urn:company>", "<urn:boundary>");
+			assertThat(languageCount(actual, boundary)).isEqualTo(65537);
+			assertThat(actual.prepareTupleQuery(boundary).explain(Explanation.Level.Telemetry).toString())
+					.contains("joinedLabelBatchesActual=2");
+			String fanout = query.replace("<urn:company>", "<urn:hub>");
+			assertThat(languageCount(actual, fanout)).isEqualTo(524288);
+			assertThat(actual.prepareTupleQuery(fanout).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("joinedLabelBatchesActual=");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
