@@ -113,9 +113,13 @@ public class ShaclRepositoryValidator {
 	 * @param dataset    the graphs of the data repository to validate
 	 * @param shapesRepo repository holding the shapes
 	 * @return the validation report
+	 * @throws IllegalArgumentException if a graph of the dataset is named by a blank node. Only graphs with an IRI as
+	 *                                  name are supported, as a blank node can not be referred to in a query on another
+	 *                                  repository.
 	 */
 	public ValidationReport validate(Repository dataRepo, Dataset dataset, Repository shapesRepo) {
 		Objects.requireNonNull(dataset, "dataset");
+		requireGraphsWithIriName(dataset);
 		return validateRepositories(dataRepo, dataset, shapesRepo);
 	}
 
@@ -140,9 +144,12 @@ public class ShaclRepositoryValidator {
 	 * @param dataset  the graphs of the data repository to validate
 	 * @param shapes   the SHACL shapes
 	 * @return the validation report
+	 * @throws IllegalArgumentException if a graph of the dataset is named by a blank node, see
+	 *                                  {@link #validate(Repository, Dataset, Repository)}
 	 */
 	public ValidationReport validate(Repository dataRepo, Dataset dataset, Model shapes) {
 		Objects.requireNonNull(dataset, "dataset");
+		requireGraphsWithIriName(dataset);
 		return validateModel(dataRepo, dataset, shapes);
 	}
 
@@ -236,6 +243,26 @@ public class ShaclRepositoryValidator {
 			dataset.addNamedGraph(namedGraph);
 		}
 		return dataset;
+	}
+
+	/**
+	 * A blank node can not be referred to in a query on another repository, so a graph that is named by a blank node
+	 * can not be validated. This is checked up front, as the dataset can not be used with the IRI based API otherwise.
+	 */
+	private static void requireGraphsWithIriName(Dataset dataset) {
+		for (Resource graph : dataset.getDefaultGraphResources()) {
+			requireIri(graph);
+		}
+		for (Resource graph : dataset.getNamedGraphResources()) {
+			requireIri(graph);
+		}
+	}
+
+	private static void requireIri(Resource graph) {
+		if (!graph.isIRI()) {
+			throw new IllegalArgumentException(
+					"Only graphs with an IRI as name can be validated, the dataset contains the graph " + graph);
+		}
 	}
 
 	private ValidationQuery generateValidationQuery(Shape shape, Resource[] dataGraph) {

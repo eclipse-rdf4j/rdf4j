@@ -12,6 +12,7 @@
 
 package org.eclipse.rdf4j.sail.shacl;
 
+import static org.eclipse.rdf4j.model.util.Values.bnode;
 import static org.eclipse.rdf4j.model.util.Values.iri;
 import static org.eclipse.rdf4j.model.util.Values.literal;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -980,6 +981,55 @@ class ShaclRepositoryValidatorTest {
 		assertEquals(Set.of(EX + "alice"), focusNodes(validator.validate(data, dataset(GRAPH_A, GRAPH_B), shapes)));
 		// the shape is for graph a, which is not part of the dataset: nothing outside of the dataset is read
 		assertTrue(validator.validate(data, dataset(GRAPH_B), shapes).conforms());
+	}
+
+	// a blank node can not be referred to when the data repository is another service, so only graphs with an IRI as
+	// name are supported, for every shape
+
+	@Test
+	void datasetWithABlankNodeDefaultGraphIsRejected() throws IOException {
+		SimpleDataset dataset = dataset(GRAPH_A);
+		dataset.addDefaultGraph(bnode("dataGraph"));
+
+		assertBlankNodeGraphIsRejected(dataset);
+	}
+
+	@Test
+	void datasetWithABlankNodeNamedGraphIsRejected() throws IOException {
+		SimpleDataset dataset = dataset(GRAPH_A);
+		dataset.addNamedGraph(bnode("namedGraph"));
+
+		assertBlankNodeGraphIsRejected(dataset);
+	}
+
+	private static void assertBlankNodeGraphIsRejected(SimpleDataset dataset) throws IOException {
+		ShaclRepositoryValidator validator = new ShaclRepositoryValidator();
+		Repository data = repository();
+
+		// shapes that are linked to a data graph, shapes without a link and the shapes as a model
+		Repository linkedShapes = repository();
+		try (RepositoryConnection conn = linkedShapes.getConnection()) {
+			conn.add(new StringReader("""
+					@prefix sh: <http://www.w3.org/ns/shacl#> .
+					@prefix ex: <http://example.com/ns#> .
+					@prefix rsx: <http://rdf4j.org/shacl-extensions#> .
+					@prefix g: <http://example.com/graphs#> .
+
+					[] a rsx:DataAndShapesGraphLink ; rsx:dataGraph g:a ; rsx:shapesGraph g:shapes .
+
+					g:shapes {
+					  ex:PersonShape a sh:NodeShape ;
+					    sh:targetClass ex:Person ;
+					    sh:property [ sh:path ex:name ; sh:minCount 1 ] .
+					}
+					"""), "", RDFFormat.TRIG);
+		}
+		Repository shapes = repositoryWith(MIN_COUNT_SHAPE);
+		Model shapesModel = Rio.parse(new StringReader(MIN_COUNT_SHAPE), "", RDFFormat.TURTLE);
+
+		assertThrows(IllegalArgumentException.class, () -> validator.validate(data, dataset, linkedShapes));
+		assertThrows(IllegalArgumentException.class, () -> validator.validate(data, dataset, shapes));
+		assertThrows(IllegalArgumentException.class, () -> validator.validate(data, dataset, shapesModel));
 	}
 
 	@Test
