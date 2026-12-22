@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.And;
@@ -82,6 +83,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 
 /**
@@ -1234,10 +1236,13 @@ final class NativeSealedProjection {
 					if (variable.isConstant()) {
 						// compileTerm accepts broader fixed probes. Without a real dictionary this capability takes
 						// only the IRI part of the owning termSafeAbsenceProof, without decoding values or granting
-						// external BNode authority. With one, a literal constant is an exact id probe as well; a
-						// triple term stays refused.
+						// external BNode authority. With one, a literal constant and a blank node of this dictionary
+						// (GRAPH <_:g>) are exact id probes as well; a blank node of a remote endpoint and a triple
+						// term stay refused.
 						if (!(variable.getValue() instanceof IRI)
-								&& !(storeIds && variable.getValue() instanceof org.eclipse.rdf4j.model.Literal))
+								&& !(storeIds && variable.getValue() instanceof org.eclipse.rdf4j.model.Literal)
+								&& !(storeIds && variable.getValue() instanceof BNode
+										&& !RemoteBNode.containsRemoteIdentity(variable.getValue())))
 							return why.no(Refusal.NON_IRI_CONSTANT);
 						continue;
 					}
@@ -1798,6 +1803,13 @@ final class NativeSealedProjection {
 					} else if (node instanceof JoinPlan join) {
 						pending.push(new PhysicalVisit(join.right, false));
 						pending.push(new PhysicalVisit(join.left, false));
+					} else if (node instanceof NativeAliasJoinPlan alias) {
+						// The inner join of rows that copy a slot (BIND(?s AS ?f)) with an operand that reads the copy.
+						// Its inverted and memoized routes give the rows of this original join with the same ids in the
+						// same slots, are taken only when the entry frame binds none of the copied slots, and share the
+						// operands walked here.
+						pending.push(new PhysicalVisit(alias.original.right, false));
+						pending.push(new PhysicalVisit(alias.original.left, false));
 					} else if (node instanceof LeftJoinPlan optional) {
 						if (optional.right instanceof FilterPlan) {
 							// A FilterPlan is admitted only as the direct right child of a LeftJoinPlan.
@@ -1891,6 +1903,8 @@ final class NativeSealedProjection {
 						possible |= proof.possible.get(child);
 				} else if (node instanceof JoinPlan join) {
 					possible = proof.possible.get(join.left) | proof.possible.get(join.right);
+				} else if (node instanceof NativeAliasJoinPlan alias) {
+					possible = proof.possible.get(alias.original.left) | proof.possible.get(alias.original.right);
 				} else if (node instanceof LeftJoinPlan optional) {
 					possible = proof.possible.get(optional.left) | proof.possible.get(optional.right);
 					if (optional.right instanceof FilterPlan)
@@ -2055,6 +2069,9 @@ final class NativeSealedProjection {
 			} else if (node instanceof JoinPlan join) {
 				pending.push(new PlanFrame(join.right, input | physical.possible.get(join.left)));
 				pending.push(new PlanFrame(join.left, input));
+			} else if (node instanceof NativeAliasJoinPlan alias) {
+				pending.push(new PlanFrame(alias.original.right, input | physical.possible.get(alias.original.left)));
+				pending.push(new PlanFrame(alias.original.left, input));
 			} else if (node instanceof LeftJoinPlan optional) {
 				if (optional.lexicalSharedSlots != null || optional.lexicalCondition != null)
 					return why.deny(Refusal.PLAN_OPTIONAL);

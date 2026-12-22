@@ -83,6 +83,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 
 @Experimental
 abstract class LmdbNativeAggregatePlannerBase {
@@ -675,7 +676,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 						Value value = binding.getValue();
 						long id = idOf(value, layout.positionMask(binding.getName()));
 						boolean unknown = id == UNKNOWN;
-						boolean unsafeEligible = !unknown && !termProbeSafeId(id, value)
+						boolean unsafeEligible = !unknown && !valuesProbeSafeId(id, value)
 								&& !patternOrCopyVars.contains(binding.getName());
 						if (unknown && !termSafeAbsenceProof(value)
 								&& patternOrCopyVars.contains(binding.getName())) {
@@ -704,6 +705,23 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 */
 	static boolean termProbeSafeId(long id, Value value) {
 		return id != UNKNOWN && termSafeAbsenceProof(value);
+	}
+
+	/**
+	 * Whether this known id can stand for the VALUES cell {@code value} in the plan. Besides the ids that are safe in
+	 * every store ({@link #termProbeSafeId}), a language-tagged literal has exactly one id in a store that writes
+	 * canonical language tags. The canonical spelling of an ASCII tag is its lower case, so the cell must be spelled
+	 * that way too: the id then resolves to the very term the query wrote. Any other tag keeps the guarded path.
+	 */
+	boolean valuesProbeSafeId(long id, Value value) {
+		if (termProbeSafeId(id, value)) {
+			return true;
+		}
+		return id != UNKNOWN && value instanceof Literal literal && source.idSpace() instanceof ValueStore store
+				&& store.usesCanonicalLanguageTags()
+				&& literal.getLanguage()
+						.filter(tag -> tag.chars().allMatch(unit -> unit <= 0x7F && (unit < 'A' || unit > 'Z')))
+						.isPresent();
 	}
 
 	/**
