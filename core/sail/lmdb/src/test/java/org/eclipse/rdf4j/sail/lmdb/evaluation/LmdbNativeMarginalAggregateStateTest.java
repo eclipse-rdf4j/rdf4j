@@ -52,8 +52,8 @@ class LmdbNativeMarginalAggregateStateTest {
 				state.finishDistinctValueAggregate(1);
 				state.finishDistinctValueAggregate(2);
 				assertEquals(2L, state.count(0));
-				assertEquals(BigInteger.valueOf(3L), state.sums[1].integerValue());
-				assertEquals(BigInteger.valueOf(3L), state.sums[2].integerValue());
+				assertEquals(BigInteger.valueOf(3L), state.sumValue(1).integerValue());
+				assertEquals(BigInteger.valueOf(3L), state.sumValue(2).integerValue());
 				assertEquals(2L, state.avgCounts[2]);
 				assertEquals(0L, state.count(3), "unrelated wildcard channels are not updated by a marginal");
 			} finally {
@@ -75,8 +75,8 @@ class LmdbNativeMarginalAggregateStateTest {
 			state.addProjected(row, 7L, new int[] { 0, 1 }, new int[0]);
 			row.slots[0] = 0L;
 			state.addProjected(row, 999L, new int[] { 0, 1 }, new int[0]);
-			assertEquals(BigInteger.valueOf(14L), state.sums[0].integerValue());
-			assertEquals(BigInteger.valueOf(14L), state.sums[1].integerValue());
+			assertEquals(BigInteger.valueOf(14L), state.sumValue(0).integerValue());
+			assertEquals(BigInteger.valueOf(14L), state.sumValue(1).integerValue());
 			assertEquals(7L, state.avgCounts[1]);
 			assertEquals(0L, state.count(2));
 			assertThrows(IllegalArgumentException.class,

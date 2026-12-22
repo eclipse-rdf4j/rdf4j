@@ -214,6 +214,14 @@ public class FactorMarginalKernelTest {
 			while ((n = k.fill(out, 3)) != 0)
 				for (int i = 0; i < n; i++)
 					result.add(Arrays.copyOfRange(out, i * ir.stride(), (i + 1) * ir.stride()));
+			eq(1L, k.workCounters().planRowsOpens());
+			Aggregate aggregate = (Aggregate) ir.terminal;
+			for (int channel = 0; channel < aggregate.outputs.length; channel++) {
+				if (aggregate.outputs[channel].kind == AGG_COUNT_STAR) {
+					int offset = aggregate.outputOffset(channel);
+					eq(result.stream().mapToLong(row -> row[offset]).sum(), k.workCounters().aggregateInputRows());
+				}
+			}
 			result.sort((a, b) -> {
 				for (int i = 0; i < a.length; i++) {
 					int c = Long.compare(a[i], b[i]);

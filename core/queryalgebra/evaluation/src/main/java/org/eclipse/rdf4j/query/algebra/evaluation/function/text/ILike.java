@@ -99,7 +99,7 @@ public class ILike extends TextFunction {
 				return false;
 			}
 		}
-		while (p < pattern.length && pattern[p] == '%') {
+		while (p < pattern.length && pattern[p] == '%' && escape != '%') {
 			p++;
 		}
 		return p == pattern.length;

@@ -84,6 +84,10 @@ record LmdbNativeWork(double low, double high) {
 		return Double.isFinite(high);
 	}
 
+	double point() {
+		return known() && low == high ? low : Double.NaN;
+	}
+
 	LmdbNativeWork plus(LmdbNativeWork other) {
 		return new LmdbNativeWork(low + other.low, high + other.high);
 	}
@@ -132,6 +136,33 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	static RowBounds rowBounds(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			return rowBounds(check.left, row, boundMask);
+		}
+		if (plan instanceof MultiValuePatternPlan multi) {
+			return LmdbNativeMultiValueCosts.bounds(multi, row, boundMask);
+		}
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			RowBounds probe = rowBounds(keyed.probe, row, boundMask);
+			if (probe.high() == 0D) {
+				return RowBounds.ZERO;
+			}
+			// Compiled probes assure their key. Retain the general replay envelope for a nullable/custom probe.
+			if (((boundMask | SlotPlan.assuredMask(keyed.probe)) & 1L << keyed.keySlot) != 0L
+					&& (row == null || row.summaryCell(keyed.keySlot) == null)) {
+				return new RowBounds(0D, probe.high());
+			}
+			return probe.times(rowBounds(keyed.subPlan, row, row == null ? 0L : row.baseBindingMask));
+		}
+		if (plan instanceof OrderedUnionPlan union) {
+			return rowBounds(union.left, row, boundMask).plus(rowBounds(union.right, row, boundMask));
+		}
+		if (plan instanceof EntryBindingCompatibilityPlan entry) {
+			return new RowBounds(0D, rowBounds(entry.arg, row, boundMask & ~entry.restoredMask).high());
+		}
+		if (plan instanceof DrainGuardPlan guard) {
+			return rowBounds(guard.delegate, row, boundMask);
+		}
 		if (plan instanceof EmptyPlan) {
 			return RowBounds.ZERO;
 		}
@@ -192,8 +223,16 @@ record LmdbNativeWork(double low, double high) {
 	 * join chain.
 	 */
 	static double rowsOut(SlotPlan plan, RowState row, long boundMask) {
-		if (plan instanceof PatternPlan) {
-			double rows = ((PatternPlan) plan).workRowsForBoundMask(boundMask, row == null ? null : row.source);
+		if (plan instanceof PathPlan path) {
+			// An unknown hypothetical frame must not fall back to a physically occupied but hidden endpoint.
+			double rows = path.estimateRows(row, boundMask);
+			return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
+		}
+		if (plan instanceof PatternPlan pattern) {
+			if (pattern.knownEmpty(row, boundMask)) {
+				return 0D;
+			}
+			double rows = pattern.workRowsForBoundMask(boundMask, row == null ? null : row.source);
 			return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
 		}
 		// The two terminal plans have exactly known cardinalities that SlotPlan.estimate does not report, because
@@ -209,25 +248,7 @@ record LmdbNativeWork(double low, double high) {
 			MultiJoinPlan.OrderedPlan ordered = multiJoin.derivedPlan(boundMask);
 			return rowsOnlyChain(ordered.order, ordered.order.length, row, boundMask);
 		}
-		if (plan instanceof MultiValuePatternPlan multi && multi.alternatives.length > 0) {
-			// each alternative is one pattern with its constant in place: their rows add up under the bound mask
-			// (the plan's own estimate reports its unbound static size whatever is bound: medical q4 and q7 quoted
-			// two billion rows for every strategy, 2026-11-03); a bound constrained slot selects one of them
-			double sum = 0D;
-			for (PatternPlan alternative : multi.alternatives) {
-				double rows = rowsOut(alternative, row, boundMask);
-				if (Double.isNaN(rows)) {
-					sum = Double.NaN;
-					break;
-				}
-				sum += rows;
-			}
-			if (!Double.isNaN(sum)) {
-				return multi.constrainedSlot >= 0 && (boundMask & (1L << multi.constrainedSlot)) != 0L
-						? sum / multi.alternatives.length
-						: sum;
-			}
-		}
+
 		// The dedicated channel first: it uses NaN for unknown, so it can distinguish "no idea" from "very many".
 		double declared = plan.estimateRows(row, boundMask);
 		if (Double.isFinite(declared) && declared >= 0D) {
@@ -249,6 +270,48 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	private static ExpectedEstimate expectedEstimate(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			return new ExpectedEstimate(rowsOut(check.left, row, boundMask),
+					LmdbNativeOptionalConditionCosts.expectedWork(check, row, boundMask));
+		}
+		if (plan instanceof MultiValuePatternPlan multi) {
+			return new ExpectedEstimate(rowsOut(multi, row, boundMask),
+					LmdbNativeMultiValueCosts.expectedWork(multi, row, boundMask));
+		}
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return new ExpectedEstimate(rowsOut(keyed, row, boundMask),
+					LmdbNativeKeyedSubqueryCosts.expectedWork(keyed, row, boundMask));
+		}
+		if (plan instanceof OrderedUnionPlan union) {
+			ExpectedEstimate left = expectedEstimate(union.left, row, boundMask);
+			ExpectedEstimate right = expectedEstimate(union.right, row, boundMask);
+			double rows = addRows(left.rows(), right.rows());
+			return new ExpectedEstimate(rows, addExpected(addExpected(left.work(), right.work()),
+					multiplyExpected(rows, union.mergeRowWork(row))));
+		}
+		if (plan instanceof EntryBindingCompatibilityPlan entry) {
+			ExpectedEstimate input = expectedEstimate(entry.arg, row, boundMask & ~entry.restoredMask);
+			return new ExpectedEstimate(input.rows(), addExpected(input.work(),
+					multiplyExpected(input.rows(), 2D * entry.slots.length)));
+		}
+		if (plan instanceof DrainGuardPlan guard) {
+			ExpectedEstimate delegate = expectedEstimate(guard.delegate, row, boundMask);
+			var drain = guard.drainCost(row, boundMask);
+			return new ExpectedEstimate(delegate.rows(), addExpected(delegate.work(),
+					multiplyExpected(expectedWork(guard.drained, row, drain.mask()), drain.opens())));
+		}
+		if (plan instanceof PathPlan path && !path.estimateWork(row, boundMask).known()) {
+			return new ExpectedEstimate(rowsOut(path, row, boundMask),
+					LmdbNativePathCosts.expectedOptimizedWork(path, row, boundMask));
+		}
+		if (plan instanceof GeneralPathPlan path) {
+			return new ExpectedEstimate(rowsOut(path, row, boundMask),
+					LmdbNativePathCosts.expectedGeneralWork(path, row, boundMask));
+		}
+		if (plan instanceof ZeroLengthPathPlan path) {
+			return new ExpectedEstimate(rowsOut(path, row, boundMask),
+					LmdbNativePathCosts.expectedZeroLengthWork(path, row, boundMask));
+		}
 		if (plan instanceof EmptyPlan || plan instanceof SingletonPlan) {
 			return new ExpectedEstimate(plan instanceof EmptyPlan ? 0D : 1D, 0D);
 		}
@@ -270,11 +333,35 @@ record LmdbNativeWork(double low, double high) {
 			return new ExpectedEstimate(input.rows(),
 					addExpected(input.work(), multiplyExpected(input.rows(), extension.copies.length)));
 		}
+		if (plan instanceof RowDistinctPlan distinct) {
+			ExpectedEstimate input = expectedEstimate(distinct.arg, row, boundMask);
+			return new ExpectedEstimate(rowsOut(distinct, row, boundMask), addExpected(input.work(), input.rows()));
+		}
 		if (plan instanceof JoinPlan join) {
 			return expectedJoinEstimate(join.left, join.right, row, boundMask, false);
 		}
 		if (plan instanceof LeftJoinPlan leftJoin) {
-			return expectedJoinEstimate(leftJoin.left, leftJoin.right, row, boundMask, true);
+			if (leftJoin.lexicalSharedSlots != null && leftJoin.lexicalProblemSlots == null) {
+				ExpectedEstimate left = expectedEstimate(leftJoin.left, row, boundMask);
+				ExpectedEstimate right = expectedEstimate(leftJoin.right, row, boundMask);
+				return new ExpectedEstimate(rowsOut(leftJoin, row, boundMask), addExpected(left.work(), right.work()));
+			}
+			ExpectedEstimate left = expectedEstimate(leftJoin.left, row, leftJoin.leftBoundMask(row, boundMask));
+			if (left.rows() == 0D) {
+				return left;
+			}
+			ExpectedEstimate right = expectedEstimate(leftJoin.right, row, leftJoin.rightBoundMask(boundMask));
+			double work = right.work();
+			if (leftJoin.hasIndependentRetry(row, boundMask)) {
+				ExpectedEstimate retry = expectedEstimate(leftJoin.right, row, leftJoin.retryBoundMask(row, boundMask));
+				work = addExpected(work, multiplyExpected(LeftJoinPlan.retryFraction(right.rows()), retry.work()));
+			}
+			return new ExpectedEstimate(leftJoin.expectedRows(row, boundMask, left.rows(), right.rows()),
+					addExpected(left.work(), multiplyExpected(left.rows(), work)));
+		}
+		if (plan instanceof LateralPlan lateral) {
+			return expectedJoinEstimate(lateral.left, lateral.right, row, boundMask,
+					lateral.rightCostingRow(row, boundMask), lateral.rightBoundMask(boundMask), false);
 		}
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			return expectedMultiJoinEstimate(multiJoin, row, boundMask);
@@ -286,19 +373,25 @@ record LmdbNativeWork(double low, double high) {
 			}
 			if (minus.sharedMask == 0L) {
 				// A disjoint RHS is drained once after the first left row, then its verdict is reused.
-				ExpectedEstimate right = expectedEstimate(minus.right, row, boundMask);
+				ExpectedEstimate right = expectedEstimate(minus.right, row,
+						MinusPlan.independentBoundMask(row, boundMask));
 				return new ExpectedEstimate(left.rows(), addExpected(left.work(), right.work()));
 			}
-			ExpectedEstimate right = expectedEstimate(minus.right, row, boundMask | minus.left.producedMask());
+			ExpectedEstimate right = expectedEstimate(minus.right, row,
+					minus.rightBoundMask(row, boundMask | minus.left.producedMask()));
 			return new ExpectedEstimate(left.rows(),
 					addExpected(left.work(), multiplyExpected(left.rows(), right.work())));
 		}
+		if (plan instanceof NativeAliasJoinPlan alias) {
+			return expectedEstimate(alias.select(row, boundMask), row, boundMask);
+		}
+		if (plan instanceof NativeAliasJoinMemoPlan memo) {
+			return new ExpectedEstimate(rowsOut(memo, row, boundMask),
+					LmdbNativeAliasMemoCosts.expectedWork(memo, row, boundMask));
+		}
 		double rows = rowsOut(plan, row, boundMask);
 		LmdbNativeWork quote = plan.estimateWork(row, boundMask);
-		if (quote.known()) {
-			return new ExpectedEstimate(rows, midpoint(quote));
-		}
-		return new ExpectedEstimate(rows, Double.NaN);
+		return new ExpectedEstimate(rows, quote.point());
 	}
 
 	private static ExpectedEstimate expectedPatternEstimate(PatternPlan pattern, RowState row, long boundMask) {
@@ -308,19 +401,28 @@ record LmdbNativeWork(double low, double high) {
 			return new ExpectedEstimate(rows, 0D);
 		}
 		NativeLmdbQuerySource source = row == null ? null : row.source;
+		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forRow(pattern, row);
+		int physicalMask = pattern.physicalMask(boundMask);
 		double work;
 		if (pattern.hasDirectEstimateForBoundMask(boundMask, source)
 				&& expectedRowsRepresentScannedRows(pattern, boundMask)) {
-			work = addExpected(SEEK, rows);
-		} else if (quote.known()) {
-			work = midpoint(quote);
+			work = addExpected(facts == null ? SEEK : facts.setupWork(physicalMask), rows);
+		} else if (facts != null) {
+			// Physical bounds retain the whole pinned source. Planning still uses the selected access's
+			// sampled prefix/fanout expectation rather than the midpoint of that complete-open ceiling.
+			work = facts.expectedWork(physicalMask);
 		} else {
-			work = Double.isFinite(rows) && rows >= 0D ? addExpected(SEEK, rows) : Double.NaN;
+			// With no physical profile, estimate the logical statements API's seek and matching rows.
+			// An unknown match population leaves the work unknown as well.
+			work = addExpected(SEEK, rows);
 		}
 		return new ExpectedEstimate(rows, work);
 	}
 
 	private static double patternRowsOut(PatternPlan pattern, RowState row, long boundMask) {
+		if (pattern.knownEmpty(row, boundMask)) {
+			return 0D;
+		}
 		double rows = pattern.workRowsForBoundMask(boundMask, row == null ? null : row.source);
 		return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
 	}
@@ -349,11 +451,20 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	private static ExpectedEstimate expectedMultiJoinEstimate(MultiJoinPlan plan, RowState row, long boundMask) {
-		MultiJoinPlan.OrderedPlan ordered = plan.derivedPlan(boundMask);
+		return expectedOrderedJoin(plan.derivedPlan(boundMask), row, boundMask);
+	}
+
+	static double expectedOrderedJoinWork(MultiJoinPlan.OrderedPlan ordered, RowState row, long boundMask) {
+		ExpectedEstimate estimate = expectedOrderedJoin(ordered, row, boundMask);
+		return Double.isFinite(estimate.rows()) ? estimate.work() : Double.NaN;
+	}
+
+	private static ExpectedEstimate expectedOrderedJoin(MultiJoinPlan.OrderedPlan ordered, RowState row,
+			long boundMask) {
 		ExpectedChain chain = expectedChain(ordered.order, ordered.order.length, row, boundMask);
 		double expected = chain.estimatedWork();
-		for (int filter = 0; filter < plan.filters.length; filter++) {
-			int prefixLength = Math.max(0, Math.min(ordered.order.length, ordered.filterDepth[filter] + 1));
+		for (int depth : ordered.filterDepth) {
+			int prefixLength = Math.max(0, Math.min(ordered.order.length, depth + 1));
 			double rowsAtFilter = prefixLength == 0 ? 1D : chain.rowsAtDepth()[prefixLength - 1];
 			expected = addExpected(expected, rowsAtFilter);
 		}
@@ -362,19 +473,62 @@ record LmdbNativeWork(double low, double high) {
 
 	private static ExpectedEstimate expectedJoinEstimate(SlotPlan left, SlotPlan right, RowState row, long boundMask,
 			boolean leftJoin) {
+		return expectedJoinEstimate(left, right, row, boundMask, boundMask | left.producedMask(), leftJoin);
+	}
+
+	private static ExpectedEstimate expectedJoinEstimate(SlotPlan left, SlotPlan right, RowState row, long boundMask,
+			long rightBoundMask, boolean leftJoin) {
+		return expectedJoinEstimate(left, right, row, boundMask, row, rightBoundMask, leftJoin);
+	}
+
+	private static ExpectedEstimate expectedJoinEstimate(SlotPlan left, SlotPlan right, RowState row, long boundMask,
+			RowState rightRow, long rightBoundMask, boolean leftJoin) {
 		ExpectedEstimate leftEstimate = expectedEstimate(left, row, boundMask);
 		if (leftEstimate.rows() == 0D) {
 			return new ExpectedEstimate(0D, leftEstimate.work());
 		}
-		ExpectedEstimate rightEstimate = expectedEstimate(right, row, boundMask | left.producedMask());
+		ExpectedEstimate rightEstimate = rightRow == row
+				? expectedRepeatedEstimate(right, row, rightBoundMask, leftEstimate.rows())
+				: expectedEstimate(right, rightRow, rightBoundMask);
 		double rightMultiplier = leftJoin ? Math.max(1D, rightEstimate.rows()) : rightEstimate.rows();
 		double rows = multiplyRows(leftEstimate.rows(), rightMultiplier);
-		double work = addExpected(leftEstimate.work(), multiplyExpected(leftEstimate.rows(), rightEstimate.work()));
+		if (rightRow == row && rightBoundMask == (boundMask | left.producedMask())) {
+			var exact = LmdbNativeKeyedSelectivity.estimate(left, right, row, boundMask);
+			if (exact != null) {
+				rows = leftJoin ? exact.leftRows() : exact.innerRows();
+			}
+		}
+		double rightWork = rightRow == row ? rightEstimate.work()
+				: multiplyExpected(leftEstimate.rows(), rightEstimate.work());
+		double work = addExpected(leftEstimate.work(), rightWork);
 		return new ExpectedEstimate(rows, work);
 	}
 
-	private static double midpoint(LmdbNativeWork work) {
-		return work.low * 0.5D + work.high * 0.5D;
+	/** Transparent operators repeat their own work while the nested keyed provider retains its attempt cache. */
+	private static ExpectedEstimate expectedRepeatedEstimate(SlotPlan plan, RowState row, long mask, double opens) {
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return new ExpectedEstimate(rowsOut(keyed, row, mask),
+					LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row, mask, opens));
+		}
+		SlotPlan input;
+		double perRow;
+		if (plan instanceof FilterPlan filter) {
+			input = filter.arg;
+			perRow = 1D;
+		} else if (plan instanceof ExtensionPlan extension) {
+			input = extension.arg;
+			perRow = extension.copies.length;
+		} else if (plan instanceof RowDistinctPlan distinct) {
+			input = distinct.arg;
+			perRow = 1D;
+		} else {
+			ExpectedEstimate estimate = expectedEstimate(plan, row, mask);
+			return new ExpectedEstimate(estimate.rows(), multiplyExpected(opens, estimate.work()));
+		}
+		ExpectedEstimate estimate = expectedRepeatedEstimate(input, row, mask, opens);
+		double rows = plan instanceof RowDistinctPlan ? rowsOut(plan, row, mask) : estimate.rows();
+		return new ExpectedEstimate(rows, addExpected(estimate.work(),
+				multiplyExpected(opens, multiplyExpected(estimate.rows(), perRow))));
 	}
 
 	private static double addExpected(double left, double right) {
@@ -447,7 +601,8 @@ record LmdbNativeWork(double low, double high) {
 		double rows = 1D;
 		long mask = boundMask;
 		for (int i = 0; i < length; i++) {
-			double childRows = rowsOut(children[i], row, mask);
+			double childRows = rowsOut(children[i], row, mask)
+					* LmdbNativeFanOutFacts.chainHitProbability(children, i, children[i], row, boundMask, mask);
 			rows = Double.isFinite(rows) && Double.isFinite(childRows) ? rows * childRows : Double.NaN;
 			mask |= children[i].producedMask();
 		}
@@ -462,10 +617,10 @@ record LmdbNativeWork(double low, double high) {
 		long mask = boundMask;
 		for (int i = 0; i < length; i++) {
 			SlotPlan child = children[i];
-			ExpectedEstimate estimate = expectedEstimate(child, row, mask);
-			double childRows = estimate.rows();
-			double expectedChild = multiplyExpected(estimatedRows, estimate.work());
-			estimatedWork = addExpected(estimatedWork, expectedChild);
+			ExpectedEstimate estimate = expectedRepeatedEstimate(child, row, mask, estimatedRows);
+			double childRows = estimate.rows()
+					* LmdbNativeFanOutFacts.chainHitProbability(children, i, children[i], row, boundMask, mask);
+			estimatedWork = addExpected(estimatedWork, estimate.work());
 			estimatedRows = multiplyExpected(estimatedRows, childRows);
 			rows = Double.isFinite(rows) && Double.isFinite(childRows) ? rows * childRows : Double.NaN;
 			rowsAtDepth[i] = rows;
@@ -502,6 +657,36 @@ record LmdbNativeWork(double low, double high) {
 	 * of work, and it never narrows a conservative quote.
 	 */
 	static LmdbNativeWork planning(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			return exact(LmdbNativeOptionalConditionCosts.expectedWork(check, row, boundMask));
+		}
+		if (plan instanceof MultiValuePatternPlan multi) {
+			return LmdbNativeMultiValueCosts.planning(multi, row, boundMask);
+		}
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return exact(LmdbNativeKeyedSubqueryCosts.expectedWork(keyed, row, boundMask));
+		}
+		if (plan instanceof OrderedUnionPlan union) {
+			return planning(union.left, row, boundMask).plus(planning(union.right, row, boundMask))
+					.plus(exact(union.mergeRowWork(row)).times(rowsOut(union, row, boundMask)));
+		}
+		if (plan instanceof EntryBindingCompatibilityPlan entry) {
+			return planningPerRow(entry.arg, row, boundMask & ~entry.restoredMask, 2D * entry.slots.length);
+		}
+		if (plan instanceof DrainGuardPlan guard) {
+			var drain = guard.drainCost(row, boundMask);
+			return planning(guard.delegate, row, boundMask)
+					.plus(planning(guard.drained, row, drain.mask()).times(drain.opens()));
+		}
+		if (plan instanceof PathPlan path && !path.estimateWork(row, boundMask).known()) {
+			return exact(LmdbNativePathCosts.expectedOptimizedWork(path, row, boundMask));
+		}
+		if (plan instanceof GeneralPathPlan path) {
+			return exact(LmdbNativePathCosts.expectedGeneralWork(path, row, boundMask));
+		}
+		if (plan instanceof ZeroLengthPathPlan path) {
+			return exact(LmdbNativePathCosts.expectedZeroLengthWork(path, row, boundMask));
+		}
 		if (plan instanceof EmptyPlan || plan instanceof SingletonPlan) {
 			return ZERO;
 		}
@@ -521,29 +706,54 @@ record LmdbNativeWork(double low, double high) {
 			return planningPerRow(extension.arg, row, boundMask, extension.copies.length);
 		}
 		if (plan instanceof RowDistinctPlan distinct) {
-			return planning(distinct.arg, row, boundMask);
+			return planningPerRow(distinct.arg, row, boundMask, 1D);
 		}
 		if (plan instanceof JoinPlan join) {
 			return planningProbeChain(join.left, join.right, row, boundMask);
 		}
 		if (plan instanceof LeftJoinPlan leftJoin) {
-			return planningProbeChain(leftJoin.left, leftJoin.right, row, boundMask);
+			if (leftJoin.lexicalSharedSlots != null && leftJoin.lexicalProblemSlots == null) {
+				return planning(leftJoin.left, row, boundMask).plus(planning(leftJoin.right, row, boundMask));
+			}
+			long leftMask = leftJoin.leftBoundMask(row, boundMask);
+			LmdbNativeWork left = planning(leftJoin.left, row, leftMask);
+			double leftRows = planningRows(leftJoin.left, row, leftMask);
+			if (Double.isNaN(leftRows)) {
+				return left.known() ? atLeast(left.low()) : UNKNOWN;
+			}
+			LmdbNativeWork probes = planning(leftJoin.right, row, leftJoin.rightBoundMask(boundMask));
+			if (leftJoin.hasIndependentRetry(row, boundMask)) {
+				probes = probes.plus(planning(leftJoin.right, row, leftJoin.retryBoundMask(row, boundMask))
+						.times(leftJoin.retryFraction(row, boundMask)));
+			}
+			return left.plus(probes.times(leftRows));
 		}
 		if (plan instanceof LateralPlan lateral) {
-			return planningProbeChain(lateral.left, lateral.right, row, boundMask);
+			return planningProbeChain(lateral.left, lateral.right, row, boundMask,
+					lateral.rightCostingRow(row, boundMask), lateral.rightBoundMask(boundMask));
 		}
 		if (plan instanceof MinusPlan minus) {
-			return planningProbeChain(minus.left, minus.right, row, boundMask);
+			if (minus.sharedMask == 0L) {
+				LmdbNativeWork left = planning(minus.left, row, boundMask);
+				double leftRows = planningRows(minus.left, row, boundMask);
+				if (Double.isNaN(leftRows)) {
+					return left.known() ? atLeast(left.low()) : UNKNOWN;
+				}
+				return left.plus(planning(minus.right, row, MinusPlan.independentBoundMask(row, boundMask))
+						.times(Math.min(1D, leftRows)));
+			}
+			return planningProbeChain(minus.left, minus.right, row, boundMask,
+					minus.rightBoundMask(row, boundMask | minus.left.producedMask()));
 		}
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			MultiJoinPlan.OrderedPlan ordered = multiJoin.derivedPlan(boundMask);
 			return planningChain(ordered.order, ordered.order.length, row, boundMask);
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
-			return planning(alias.original, row, boundMask);
+			return planning(alias.select(row, boundMask), row, boundMask);
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
-			return planning(memo.original, row, boundMask);
+			return exact(LmdbNativeAliasMemoCosts.expectedWork(memo, row, boundMask));
 		}
 		return plan.estimateWork(row, boundMask);
 	}
@@ -555,9 +765,9 @@ record LmdbNativeWork(double low, double high) {
 		}
 		// The planning quote sees the index set: a probe that no index covers is priced as the sweep it will run,
 		// and the adjacency path is priced when it can serve the shape.
-		LmdbNativeAccessFacts facts = row == null ? null : LmdbNativeAccessFacts.forPattern(pattern, row.source);
+		LmdbNativeAccessFacts facts = row == null ? null : LmdbNativeAccessFacts.forRow(pattern, row);
 		if (facts != null) {
-			return exact(facts.quote(pattern.physicalMask(boundMask)).expected());
+			return exact(facts.expectedWork(pattern.physicalMask(boundMask)));
 		}
 		double rows = planningRows(pattern, row, boundMask);
 		if (Double.isNaN(rows)) {
@@ -574,6 +784,9 @@ record LmdbNativeWork(double low, double high) {
 	 */
 	private static double planningRows(SlotPlan plan, RowState row, long boundMask) {
 		if (plan instanceof PatternPlan pattern) {
+			if (pattern.knownEmpty(row, boundMask)) {
+				return 0D;
+			}
 			double rows = pattern.estimateForBoundMask(boundMask, row == null ? null : row.source);
 			return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
 		}
@@ -591,14 +804,49 @@ record LmdbNativeWork(double low, double high) {
 
 	/** Planning quote of a two-sided plan that drives the left side once and re-probes the right per left row. */
 	static LmdbNativeWork planningProbeChain(SlotPlan left, SlotPlan right, RowState row, long boundMask) {
+		return planningProbeChain(left, right, row, boundMask, boundMask | left.producedMask());
+	}
+
+	private static LmdbNativeWork planningProbeChain(SlotPlan left, SlotPlan right, RowState row, long boundMask,
+			long rightBoundMask) {
+		return planningProbeChain(left, right, row, boundMask, row, rightBoundMask);
+	}
+
+	private static LmdbNativeWork planningProbeChain(SlotPlan left, SlotPlan right, RowState row, long boundMask,
+			RowState rightRow, long rightBoundMask) {
 		LmdbNativeWork leftWork = planning(left, row, boundMask);
 		double leftRows = planningRows(left, row, boundMask);
 		if (!leftWork.known() || Double.isNaN(leftRows)) {
 			// The left side still has to run, so keep whatever floor it established.
 			return leftWork.known() ? atLeast(leftWork.low()) : UNKNOWN;
 		}
-		LmdbNativeWork rightWork = planning(right, row, boundMask | left.producedMask());
+		if (rightRow == row) {
+			return leftWork.plus(planningRepeatedWork(right, row, rightBoundMask, leftRows));
+		}
+		LmdbNativeWork rightWork = planning(right, rightRow, rightBoundMask);
 		return leftWork.plus(rightWork.times(leftRows));
+	}
+
+	private static LmdbNativeWork planningRepeatedWork(SlotPlan plan, RowState row, long mask, double opens) {
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return exact(LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row, mask, opens));
+		}
+		SlotPlan input;
+		double perRow;
+		if (plan instanceof FilterPlan filter) {
+			input = filter.arg;
+			perRow = 1D;
+		} else if (plan instanceof ExtensionPlan extension) {
+			input = extension.arg;
+			perRow = extension.copies.length;
+		} else if (plan instanceof RowDistinctPlan distinct) {
+			input = distinct.arg;
+			perRow = 1D;
+		} else {
+			return planning(plan, row, mask).times(opens);
+		}
+		return planningRepeatedWork(input, row, mask, opens)
+				.plus(exact(rowsOut(input, row, mask) * perRow).times(opens));
 	}
 
 	/**
@@ -617,7 +865,7 @@ record LmdbNativeWork(double low, double high) {
 			if (!childWork.known() || Double.isNaN(childRows)) {
 				return UNKNOWN;
 			}
-			work = work.plus(childWork.times(rows));
+			work = work.plus(planningRepeatedWork(child, row, mask, rows));
 			rows *= childRows;
 			if (!Double.isFinite(rows)) {
 				return UNKNOWN;
@@ -749,17 +997,21 @@ record LmdbNativeWork(double low, double high) {
 	private static double probeWork(SlotPlan child, long entryMask, NativeLmdbQuerySource source, RowState row,
 			double rowsPerProbe) {
 		if (child instanceof PatternPlan pattern) {
-			LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, source);
+			if (pattern.knownEmpty(row, entryMask)) {
+				return 0D;
+			}
+			LmdbNativeAccessFacts facts = row == null ? LmdbNativeAccessFacts.forPattern(pattern, source)
+					: LmdbNativeAccessFacts.forRow(pattern, row);
 			if (facts != null) {
-				return facts.quote(pattern.physicalMask(entryMask)).expected();
+				return facts.expectedWork(pattern.physicalMask(entryMask));
 			}
 		}
 		return LmdbNativeWork.SEEK + rowsPerProbe;
 	}
 
 	private static double childEstimate(SlotPlan child, long entryMask, NativeLmdbQuerySource source, RowState row) {
-		if (child instanceof PatternPlan) {
-			return ((PatternPlan) child).estimateForBoundMask(entryMask, source);
+		if (child instanceof PatternPlan pattern) {
+			return pattern.knownEmpty(row, entryMask) ? 0D : pattern.estimateForBoundMask(entryMask, source);
 		}
 		return row != null ? child.estimate(row) : Double.POSITIVE_INFINITY;
 	}

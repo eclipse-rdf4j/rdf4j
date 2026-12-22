@@ -36,25 +36,11 @@ import org.eclipse.rdf4j.sail.shacl.ast.Shape;
 public class W3cRepositoryComplianceTest extends AbstractW3cComplianceTest {
 
 	private static final Set<String> TESTS_FAILING_DUE_TO_MISSING_FEATURES = Set.of(
-			"/core/complex/personexample.ttl",
 			"/core/complex/shacl-shacl.ttl",
-			"/core/node/and-001.ttl",
-			"/core/node/and-002.ttl",
-			"/core/node/closed-001.ttl",
-			"/core/node/closed-002.ttl",
 			"/core/node/disjoint-001.ttl",
 			"/core/node/equals-001.ttl",
-			"/core/node/in-001.ttl",
-			"/core/node/maxExclusive-001.ttl",
-			"/core/node/maxInclusive-001.ttl",
-			"/core/node/minExclusive-001.ttl",
-			"/core/node/minInclusive-001.ttl",
-			"/core/node/minInclusive-002.ttl",
-			"/core/node/minInclusive-003.ttl",
-			"/core/node/node-001.ttl",
 			"/core/node/not-001.ttl",
 			"/core/node/not-002.ttl",
-			"/core/node/or-001.ttl",
 			"/core/node/xone-001.ttl",
 			"/core/node/xone-duplicate.ttl",
 			"/core/path/path-complex-001.ttl",
@@ -63,42 +49,39 @@ public class W3cRepositoryComplianceTest extends AbstractW3cComplianceTest {
 			"/core/path/path-zeroOrMore-001.ttl",
 			"/core/path/path-zeroOrOne-001.ttl",
 			"/core/property/and-001.ttl",
-			"/core/property/datatype-001.ttl",
 			"/core/property/datatype-003.ttl",
 			"/core/property/disjoint-001.ttl",
 			"/core/property/equals-001.ttl",
-			"/core/property/in-001.ttl",
 			"/core/property/lessThan-001.ttl",
 			"/core/property/lessThan-002.ttl",
 			"/core/property/lessThanOrEquals-001.ttl",
-			"/core/property/maxExclusive-001.ttl",
-			"/core/property/maxInclusive-001.ttl",
-			"/core/property/maxLength-001.ttl",
-			"/core/property/minExclusive-001.ttl",
-			"/core/property/minExclusive-002.ttl",
-			"/core/property/minLength-001.ttl",
-			"/core/property/node-001.ttl",
 			"/core/property/not-001.ttl",
 			"/core/property/or-001.ttl",
 			"/core/property/or-datatypes-001.ttl",
-			"/core/property/pattern-001.ttl",
-			"/core/property/pattern-002.ttl",
 			"/core/property/qualifiedMinCountDisjoint-001.ttl",
 			"/core/property/qualifiedValueShape-001.ttl",
 			"/core/property/qualifiedValueShapesDisjoint-001.ttl",
-			"/core/property/uniqueLang-001.ttl",
 			"/core/property/uniqueLang-002.ttl",
-			"/core/targets/targetClassImplicit-001.ttl"
+			"/core/targets/targetClassImplicit-001.ttl",
+			// SHACL-SPARQL test suite (w3c/sparql)
+			"/sparql/component/optional-001.ttl",
+			"/sparql/component/propertyValidator-select-001.ttl",
+			"/sparql/component/validator-001.ttl",
+			"/sparql/pre-binding/pre-binding-006.ttl",
+			"/sparql/pre-binding/shapesGraph-001.ttl",
+			"/sparql/pre-binding/unsupported-sparql-001.ttl",
+			"/sparql/pre-binding/unsupported-sparql-002.ttl",
+			"/sparql/pre-binding/unsupported-sparql-003.ttl",
+			"/sparql/pre-binding/unsupported-sparql-004.ttl",
+			"/sparql/pre-binding/unsupported-sparql-005.ttl",
+			"/sparql/pre-binding/unsupported-sparql-006.ttl"
 	);
 
 	private static final Set<String> TESTS_FAILING_DUE_TO_DEVIATING_VALIDATION_RESULTS = Set.of(
 			"/core/misc/severity-002.ttl",
-			"/core/node/class-002.ttl",
-			"/core/node/datatype-001.ttl",
 			"/core/node/hasValue-001.ttl",
-			"/core/node/maxLength-001.ttl",
-			"/core/node/minLength-001.ttl",
-			"/core/node/pattern-001.ttl",
+			"/core/node/maxExclusive-001.ttl",
+			"/core/node/minExclusive-001.ttl",
 			"/core/path/path-complex-002.ttl",
 			"/core/path/path-strange-001.ttl",
 			"/core/path/path-strange-002.ttl"
@@ -116,7 +99,7 @@ public class W3cRepositoryComplianceTest extends AbstractW3cComplianceTest {
 
 	@Override
 	protected Model validate(URL resourceName) throws IOException {
-		SailRepository data = new SailRepository(new MemoryStore());
+		SailRepository data = new SailRepository(createDataStore());
 		try {
 			try (RepositoryConnection connection = data.getConnection()) {
 				connection.add(resourceName, "http://example.org/", RDFFormat.TRIG);

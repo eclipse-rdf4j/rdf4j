@@ -194,7 +194,7 @@ class LmdbNativePackedProjectionPrefetchQuoteTest {
 			LmdbNativeCostQuote quote = parallelQuote(fixture, fixture.join, new int[] { 0, 1 }, false);
 			double unit = quote.total().expected(Feature.GENERATED_ROW) / 16D;
 			LmdbNativeCostQuote.ChunkedWork scaled = quote.chunked()
-					.scaled(0.5D, 8)
+					.partitioned(2, 2D, 8)
 					.withChunkSetup(LmdbNativeCostVector.point(Feature.BRANCH_OPEN, 2D), 8);
 			assertThat(scaled.forSlice(1D, 16D).expected(Feature.GENERATED_ROW))
 					.isCloseTo(2.5D * unit, within(1e-10));

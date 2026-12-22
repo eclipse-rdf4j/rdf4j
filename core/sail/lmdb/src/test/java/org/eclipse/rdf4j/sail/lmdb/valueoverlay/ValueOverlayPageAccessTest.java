@@ -13,10 +13,13 @@ package org.eclipse.rdf4j.sail.lmdb.valueoverlay;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -28,6 +31,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import com.sun.management.ThreadMXBean;
 
 class ValueOverlayPageAccessTest {
 
@@ -71,11 +77,93 @@ class ValueOverlayPageAccessTest {
 				assertTrue(ValueStoreRecordVisitor.visit(source, record -> {
 					escaped.set(record);
 					byte[] lexical = Arrays.copyOfRange(expected, 3, expected.length);
+					assertThrows(IndexOutOfBoundsException.class, () -> record.lexicalByteAt(-1));
+					assertEquals(-1, record.lexicalByteAt(lexical.length));
+					assertEquals(-1, record.lexicalByteAt(lexical.length + 1));
+					assertEquals(lexical[0] & 255, record.lexicalByteAt(0));
+					assertFalse(record.lexicalStartsWith(Arrays.copyOf(lexical, lexical.length + 1)));
 					assertTrue(record.lexicalEquals(lexical));
 					assertEquals(5, record.datatypeId());
 				}));
 				assertThrows(IllegalStateException.class, () -> escaped.get().kind());
 			}
+		}
+	}
+
+	@Test
+	void lexicalEndDoesNotHideInvalidAccess() {
+		byte[] bytes = literal("a");
+		RecordByteAccess broken = new RecordByteAccess() {
+			@Override
+			public int length() {
+				return bytes.length;
+			}
+
+			@Override
+			public int byteAt(int index) {
+				if (index == 3) {
+					throw new IndexOutOfBoundsException("in-range access failed");
+				}
+				return bytes[index] & 255;
+			}
+		};
+		assertTrue(ValueStoreRecordVisitor.visit(broken, record -> {
+			assertThrows(IndexOutOfBoundsException.class, () -> record.lexicalByteAt(0));
+			assertThrows(IndexOutOfBoundsException.class, () -> record.lexicalStartsWith(new byte[] { 'a' }));
+		}));
+	}
+
+	@Test
+	void tokenCopiesPreserveForwardAndBackwardReads() {
+		PhysicalRecord[] records = records(PageCodec.Mode.TOKEN);
+		byte[] expected = records[0].bytes();
+		try (NativeSlabAllocator allocator = new NativeSlabAllocator(1 << 20)) {
+			long handle = allocator.copy(page(PageCodec.Mode.TOKEN, records));
+			RecordByteAccess source = PageCodec.openRecord(allocator, handle, 0);
+			byte[] actual = new byte[expected.length];
+			int chunkSize = 32;
+			for (int from = 0; from < actual.length; from += chunkSize) {
+				source.copy(from, actual, from, Math.min(chunkSize, actual.length - from));
+			}
+			assertArrayEquals(expected, actual);
+			assertEquals(-1, source.byteAtOrEnd(actual.length));
+
+			int suffixStart = actual.length / 2;
+			for (RecordByteAccess reader : new RecordByteAccess[] { source,
+					PageCodec.openRecord(allocator, handle, 0) }) {
+				byte[] suffix = new byte[actual.length - suffixStart];
+				reader.copy(suffixStart, suffix, 0, suffix.length);
+				assertArrayEquals(Arrays.copyOfRange(expected, suffixStart, actual.length), suffix);
+				assertEquals(expected[0] & 255, reader.byteAt(0));
+				assertEquals(expected[actual.length - 1] & 255, reader.byteAt(actual.length - 1));
+			}
+		}
+	}
+
+	@Test
+	void tokenLexicalEndDoesNotAllocateExceptions() {
+		assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		PhysicalRecord[] records = records(PageCodec.Mode.TOKEN);
+		int end = records[0].bytes().length - 3;
+		try (NativeSlabAllocator allocator = new NativeSlabAllocator(1 << 20)) {
+			long handle = allocator.copy(page(PageCodec.Mode.TOKEN, records));
+			long[] allocated = new long[3];
+			for (int pass = 0; pass < allocated.length; pass++) {
+				int sample = pass;
+				assertTrue(ValueStoreRecordVisitor.visit(PageCodec.openRecord(allocator, handle, 0), record -> {
+					// Include both discovery of the end and subsequent reads with a known length.
+					int sum = 0;
+					long before = bean.getCurrentThreadAllocatedBytes();
+					for (int i = 0; i < 256; i++) {
+						sum += record.lexicalByteAt(end);
+					}
+					allocated[sample] = bean.getCurrentThreadAllocatedBytes() - before;
+					assertEquals(-256, sum);
+				}));
+			}
+			assertEquals(0L, Arrays.stream(allocated).min().orElseThrow(), "bytes allocated at end of token label");
 		}
 	}
 
@@ -141,12 +229,25 @@ class ValueOverlayPageAccessTest {
 		badCommand[payload] = (byte) 255;
 		assertCorrupt(badCommand, true);
 		// One-record TOKEN page whose sole encoded byte claims a 128-byte literal run.
-		byte[] truncatedRun = new byte[65];
-		ByteBuffer h = ByteBuffer.wrap(truncatedRun).order(ByteOrder.LITTLE_ENDIAN);
-		h.putInt(0, PageCodec.MAGIC).putShort(4, (short) 1).put(6, (byte) 1).put(7, (byte) 2);
-		h.putShort(10, (short) 5).putInt(12, 1).putInt(16, 48).putInt(20, 64).putInt(24, 1).putInt(28, 65);
-		h.put(36, (byte) 1).put(48, (byte) 1).put(64, (byte) 191);
-		assertCorrupt(truncatedRun, true);
+		assertCorrupt(tokenPage(new byte[] { (byte) 191 }), true);
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 191, 255 })
+	void rejectsCorruptTokenAfterFailedRead(int command) {
+		byte[] page = tokenPage(new byte[] { 64, 'a', (byte) command, 64, 'b' });
+		if (command == 0) {
+			// The only dictionary token claims an endpoint beyond the dictionary.
+			ByteBuffer.wrap(page).order(ByteOrder.LITTLE_ENDIAN).putShort(39, (short) 65535);
+		}
+		try (NativeSlabAllocator allocator = new NativeSlabAllocator(1 << 20)) {
+			RecordByteAccess source = PageCodec.openRecord(allocator, allocator.copy(page), 0);
+			assertEquals('a', source.byteAt(0));
+			IllegalStateException first = assertThrows(IllegalStateException.class, () -> source.byteAt(1));
+			IllegalStateException copy = assertThrows(IllegalStateException.class,
+					() -> source.copy(1, new byte[1], 0, 1));
+			assertEquals(first.getMessage(), copy.getMessage());
+		}
 	}
 
 	@Test
@@ -194,6 +295,21 @@ class ValueOverlayPageAccessTest {
 				assertThrows(IndexOutOfBoundsException.class, () -> source.byteAt(expected.length));
 			}
 		}
+	}
+
+	private static byte[] tokenPage(byte[] encodedRecord) {
+		byte[] page = new byte[64 + encodedRecord.length];
+		ByteBuffer header = ByteBuffer.wrap(page).order(ByteOrder.LITTLE_ENDIAN);
+		int bits = Integer.SIZE - Integer.numberOfLeadingZeros(encodedRecord.length);
+		header.putInt(0, PageCodec.MAGIC).putShort(4, (short) 1).put(6, (byte) bits).put(7, (byte) 2);
+		header.putShort(10, (short) 5)
+				.putInt(12, 1)
+				.putInt(16, 48)
+				.putInt(20, 64)
+				.putInt(24, encodedRecord.length)
+				.putInt(28, page.length);
+		header.put(36, (byte) 1).putLong(48, encodedRecord.length).put(64, encodedRecord);
+		return page;
 	}
 
 	private static void assertCorrupt(byte[] page, boolean readLength) {

@@ -107,17 +107,25 @@ class LmdbNativePackedFtreeFilteredSliceQuoteTest {
 	void aParallelWaveKeepsFilteredRootPopulationsAndCompleteRunBounds() throws Exception {
 		LmdbNativeCostQuote serial = firstRow(2_999L, 3_000L).quote();
 		int wave = 2 * LmdbNativePackedFtree.ROOT_BATCH_SIZE;
-		LmdbNativeCostQuote.ChunkedWork construction = serial.chunked().scaled(0.5D, wave);
+		LmdbNativeCostQuote.ChunkedWork construction = serial.chunked().partitioned(2, 2D, wave);
 		assertThat(construction.rootCount()).isEqualTo(3_000D);
 		assertThat(construction.acceptedRootCount()).isEqualTo(2D);
 		assertThat(construction.batchSize()).isEqualTo(wave);
-		assertThat(construction.rawRootWork()).isEqualTo(serial.chunked().rawRootWork().scale(0.5D));
-		assertThat(construction.descendantWork()).isEqualTo(serial.chunked().descendantWork().scale(0.5D));
+		for (Feature feature : Feature.values()) {
+			assertThat(construction.rawRootWork().expected(feature))
+					.isEqualTo(serial.chunked().rawRootWork().expected(feature) / 2D);
+			assertThat(construction.rawRootWork().high(feature))
+					.isEqualTo(serial.chunked().rawRootWork().high(feature));
+			assertThat(construction.descendantWork().expected(feature))
+					.isEqualTo(serial.chunked().descendantWork().expected(feature) / 2D);
+			assertThat(construction.descendantWork().high(feature))
+					.isEqualTo(serial.chunked().descendantWork().high(feature));
+		}
 		assertThat(construction.vector().expected(Feature.OPEN))
 				.isEqualTo(serial.chunked().vector().expected(Feature.OPEN));
 		LmdbNativeCostQuote parallel = new LmdbNativeCostQuote(serial.startup(), serial.streaming().scale(0.5D),
 				serial.outputRows(), false, false, construction);
-		assertThat(construction.rawRootWork().high(Feature.SCANNED_ROW)).isEqualTo(1_500D);
+		assertThat(construction.rawRootWork().high(Feature.SCANNED_ROW)).isEqualTo(3_000D);
 		// The exact root directory remains bounded, but sampled child fan-out is not a physical ceiling.
 		assertThat(parallel.forSlice(1D).high(Feature.SCANNED_ROW)).isInfinite();
 		assertThat(parallel.forSlice(1D).expected(Feature.MEMBERSHIP_TEST)).isGreaterThanOrEqualTo(1D);

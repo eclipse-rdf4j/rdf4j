@@ -18,6 +18,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.Serial;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -28,16 +29,19 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.AbstractBindingSet;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleBinding;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.ValueStoreRevision;
@@ -47,7 +51,7 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 /** Immutable projected native ids that materialize RDF values only when a caller reads a binding. */
 @Experimental
 @InternalUseOnly
-public final class NativeProjectedBindingSet extends AbstractBindingSet {
+public final class NativeProjectedBindingSet extends AbstractBindingSet implements Utf8BindingSet {
 
 	/** Serial form of detached Sail results before the addition of compact snapshot metadata. */
 	@Serial
@@ -73,6 +77,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet {
 	final int size;
 	Set<String> bindingNames;
 	private transient boolean fullyCaptured;
+	private Term[] utf8;
 	private transient boolean hasCapturedValue;
 	private transient boolean detachedProjection;
 	/**
@@ -1033,7 +1038,78 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet {
 		return -1;
 	}
 
+	@Override
+	public Term[] utf8Terms() {
+		return utf8;
+	}
+
+	@Override
+	public String columnName(int index) {
+		return names[index];
+	}
+
+	/** Check the same source and shadowing rules as detached capture before borrowing a dictionary reader. */
+	public Object utf8Snapshot(ValueResolutionScope scope) {
+		if (source == null || hasCapturedValue) {
+			return null;
+		}
+		Object snapshot = source.projectedValueSnapshot();
+		return snapshot != null && source.withProjectedValueAccess(scope,
+				access -> access.snapshot() == snapshot && access.detachedProjectionEpoch() >= 0) ? snapshot : null;
+	}
+
+	/** Detach complete rows only. A declined row still has its original source, IDs and model values. */
+	public int captureUtf8(Object[] rows, int from, int to, LongFunction<Term> resolve) {
+		var current = source;
+		int index = from;
+		while (index < to) {
+			var row = index == from ? this : (NativeProjectedBindingSet) rows[index];
+			if (row.utf8 == null) {
+				if (row.source != current || row.hasCapturedValue) {
+					break;
+				}
+				Term[] terms = new Term[row.ids.length];
+				for (int i = 0; i < terms.length; i++) {
+					long id = row.ids[i];
+					if (isBound(id)) {
+						terms[i] = resolve.apply(id);
+						if (terms[i] == null) {
+							return index - from;
+						}
+					}
+				}
+				row.utf8 = terms;
+				row.source = null;
+			}
+			index++;
+		}
+		return index - from;
+	}
+
+	// Detached rows can be read by multiple consumers. Publish the decoded value once, without putting
+	// a lock on either ordinary native capture or the writer's direct access to the UTF-8 terms.
+	private synchronized Value utf8Value(int index) {
+		Value value = values[index];
+		if (value == null) {
+			var factory = SimpleValueFactory.getInstance();
+			Term term = utf8[index];
+			String lexical = new String(term.lexical(), StandardCharsets.UTF_8);
+			value = switch (term.type()) {
+			case IRI -> factory.createIRI(lexical);
+			case BNode -> factory.createBNode(lexical);
+			case Literal -> factory.createLiteral(lexical);
+			default -> throw new IllegalStateException("Unexpected UTF-8 projection");
+			};
+			values[index] = value;
+			MATERIALIZED_VALUES.increment();
+		}
+		return value;
+	}
+
 	Value value(int index) {
+		if (utf8 != null) {
+			return utf8Value(index);
+		}
 		Value value = values[index];
 		if (value == null) {
 			long id = ids[index];

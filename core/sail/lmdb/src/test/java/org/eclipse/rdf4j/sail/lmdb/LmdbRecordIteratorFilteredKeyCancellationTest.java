@@ -137,7 +137,9 @@ class LmdbRecordIteratorFilteredKeyCancellationTest {
 				}
 				var measurement = new LmdbStatementAccessArbiter.ReusableMeasurement();
 				var delayed = new DelayedCancellation(retained);
-				RecordIterator previous = measurement.wrap(delayed, null, 0, 0L, Double.NaN);
+				NativeLmdbQuerySource.AdjacencyAccessObserver observer = (used, reason, order, s, p, o, c) -> {
+				};
+				RecordIterator previous = measurement.observe(delayed, observer, false);
 				var cancellation = requester.submit(() -> previous.requestCancellation());
 				long nextPredicate = selectedPredicate + 1;
 				RecordIterator successor;
@@ -145,7 +147,7 @@ class LmdbRecordIteratorFilteredKeyCancellationTest {
 					await(delayed.forwarding);
 					previous.close();
 					tripleStore.resetTriples(txn, retained, 1L, nextPredicate, 1L, 1L, true);
-					successor = measurement.wrap(delayed, null, 0, 0L, Double.NaN);
+					successor = measurement.observe(delayed, observer, false);
 				} finally {
 					delayed.resume.countDown();
 				}

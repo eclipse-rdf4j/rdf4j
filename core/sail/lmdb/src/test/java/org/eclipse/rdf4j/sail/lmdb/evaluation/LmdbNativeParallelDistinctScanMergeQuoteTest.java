@@ -48,6 +48,78 @@ import org.junit.jupiter.api.parallel.Resources;
 class LmdbNativeParallelDistinctScanMergeQuoteTest {
 
 	@Test
+	void pipelinePricesAndReservesOnlyTheTwoActualRanges() throws Exception {
+		try (Fixture fixture = new Fixture(2)) {
+			System.setProperty("rdf4j.lmdb.parallel.threads", "8");
+			System.setProperty("rdf4j.lmdb.parallel.maxTasks", "8");
+			var step = new NativeRowsStep(fixture.evaluation, fixture.join, fixture.row.layout, new int[] { 1 },
+					new String[] { "a" }, false, new int[0], new boolean[0], 0L, -1L, false, null, null, null,
+					Set.of(), null, null);
+			try (var proposal = LmdbNativeParallelPipelines.propose(step, fixture.row)) {
+				assertThat(proposal).isNotNull();
+				assertThat(LmdbNativeStrategyProposal.quote(proposal).startup().expected(Feature.WORKER_START))
+						.isEqualTo(2D);
+				assertThat(fixture.source.plans.get()).isOne();
+				assertThat(fixture.source.opened.get()).isZero();
+			}
+		}
+	}
+
+	@Test
+	void scanFallbackReleasesSurplusKernelWorkersBeforeOpeningSnapshots() throws Exception {
+		try (Fixture fixture = new Fixture(2)) {
+			System.setProperty("rdf4j.lmdb.parallel.threads", "8");
+			System.setProperty("rdf4j.lmdb.parallel.maxTasks", "8");
+			try (var proposal = LmdbNativeKernelExecution.proposeParallelDistinctRows(fixture.join, fixture.row,
+					null, new int[] { 1 }, true)) {
+				assertThat(proposal.parallelWorkers()).isEqualTo(8);
+				try (RowCursor cursor = proposal.open()) {
+					assertThat(cursor).isNotNull();
+					assertThat(fixture.source.opened.get()).isEqualTo(2);
+					try (var capacity = LmdbNativeParallelPipelines.tryReserveTasks(false, 6)) {
+						assertThat(capacity.grantedWorkers()).isEqualTo(6);
+					}
+					List<Long> keys = new ArrayList<>();
+					while (cursor.next()) {
+						keys.add(fixture.row.slots[1]);
+					}
+					assertThat(keys).containsExactlyInAnyOrder(100L, 101L);
+				}
+				assertThat(fixture.source.closed.get()).isEqualTo(2);
+			}
+		}
+	}
+
+	@Test
+	void distinctWithAnExtensionPaysForBothLocalDeduplicationAndGlobalMerge() throws Exception {
+		try (Fixture fixture = new Fixture(2)) {
+			var input = new ExtensionPlan(fixture.join, new CopyBinding[0]);
+			int[] retained = { 0, 1, 2 };
+			String tag = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT_PARALLEL_INTERPRETED;
+			LmdbNativeEvaluationStrategy strategy = mock(LmdbNativeEvaluationStrategy.class);
+			when(strategy.forcedExecutionStrategyName()).thenReturn(tag);
+			NativeRowsStep step = new NativeRowsStep(fixture.evaluation, input, fixture.row.layout, retained,
+					new String[] { "s", "a", "b" }, true, new int[0], new boolean[0], 0L, -1L, false, strategy,
+					null, null, Set.of(), null, null);
+			List<LmdbNativeDecisionRecord.Entry> selected = new ArrayList<>();
+			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> selected.add(
+					record.entries().stream().filter(entry -> entry.id().equals(id)).findFirst().orElseThrow()));
+			int count = 0;
+			try (NativeUnorderedInput rows = step.openUnorderedInput(fixture.row)) {
+				while (rows.advance()) {
+					count++;
+				}
+			} finally {
+				LmdbNativeDispatchLoop.observeSelections(null);
+			}
+			assertThat(count).isEqualTo(32);
+			assertThat(selected).singleElement().extracting(LmdbNativeDecisionRecord.Entry::id).isEqualTo(tag);
+			// Two workers receive no speed-up at this cardinality. Every surviving triple is unique.
+			assertThat(selected.getFirst().features().expected(Feature.DISTINCT_UPDATE)).isEqualTo(2D * count);
+		}
+	}
+
+	@Test
 	void explicitlyScanLoweredKernelHasTheSamePrivatePartitionKeysWithoutAnAdjacencyAttempt() throws Exception {
 		try (Fixture fixture = new Fixture(2)) {
 			LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerDistinctRows(

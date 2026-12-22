@@ -37,7 +37,6 @@ final class NativeTermDomainPlan implements SlotPlan {
 
 	static final String PATH = "termDomain";
 	private static final int IO_BYTES = 512;
-	private static final long WORKSPACE_BYTES = 24L << 10;
 	final SlotPlan original;
 	final SlotPlan input;
 	final CopyBinding[] recipes;
@@ -116,17 +115,13 @@ final class NativeTermDomainPlan implements SlotPlan {
 	RowCursor tryOpen(RowState row) throws IOException {
 		try {
 			return open(row);
-		} catch (MemoryRefusal refusal) {
+		} catch (KernelRuntime.AllocationDeniedException refusal) {
 			if (refusal.getSuppressed().length != 0) {
 				throw refusal;
 			}
 			LmdbNativeAttemptMetrics.recordDecline(explainTarget, PATH, "query-memory-refusal");
 			return null;
 		}
-	}
-
-	private static final class MemoryRefusal extends RuntimeException {
-		private static final long serialVersionUID = 1L;
 	}
 
 	private static NativeScalarPlan scalarPlan(CopyBinding copy) {
@@ -241,32 +236,26 @@ final class NativeTermDomainPlan implements SlotPlan {
 			previousKey = new long[keyWidth];
 			evaluated = new long[slots];
 			result = new long[slots + 2];
-			NativeExecutionContext owner = row.source instanceof SyntheticValueSource synthetic
-					? synthetic.executionContext()
-					: null;
-			memory = KernelRuntime.AggregateMemory.forLedger(owner == null ? null : owner.memoryLedger(),
+			var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+			memory = KernelRuntime.AggregateMemory.forLedger(ledger,
 					"term-domain-workspace");
 			long runBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 2L);
-			long workspace = Math.addExact(WORKSPACE_BYTES + 8L * (width + keyWidth + 2L * slots + 2L),
-					Math.multiplyExact(2L, runBytes));
+			long rowsBytes = Long.BYTES * (width + keyWidth + 2L * slots + 2L);
 			try {
 				projected = openProjectedInput();
 				if (projected != null) {
 					// The complete dependency prefix is already unique. No membership or encounter sort is needed.
-					if (!memory.tryReserve(IO_BYTES + 8L * (width + keyWidth + 2L * slots + 2L))) {
-						throw new MemoryRefusal();
-					}
+					memory.reserve(IO_BYTES + rowsBytes);
 					projectedPhase = NativeExecutionPhaseEvent.startDetached("termDomain", row.cancellation);
 					return;
 				}
-				if (!memory.tryReserve(workspace)) {
-					throw new MemoryRefusal();
-				}
+				// This covers the cursor and both initial arenas. Sort readers and writers claim their own workspace.
+				memory.reserve(rowsBytes + 2L * 4096L);
 				events = new NativeSpillSort(width, keyWidth, this::compareKeys, -1,
-						LmdbNativeAttemptMetrics.direct(), runBytes, this::poll, IO_BYTES);
+						LmdbNativeAttemptMetrics.direct(), runBytes, this::poll, IO_BYTES, true, ledger, 4096L);
 				output = new NativeSpillSort(result.length, result.length,
 						(a, ao, b, bo) -> Long.compare(a[ao], b[bo]), -1,
-						LmdbNativeAttemptMetrics.direct(), runBytes, this::poll, IO_BYTES);
+						LmdbNativeAttemptMetrics.direct(), runBytes, this::poll, IO_BYTES, true, ledger, 4096L);
 				build();
 			} catch (IOException | RuntimeException | Error failure) {
 				NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(this, failure));

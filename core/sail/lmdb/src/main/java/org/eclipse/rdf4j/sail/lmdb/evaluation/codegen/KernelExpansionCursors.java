@@ -173,42 +173,54 @@ public final class KernelExpansionCursors {
 	 */
 	@Experimental
 	public static final class Path extends Values {
+		private final long start;
 		private NativeAdjacency adjacency;
-		private KernelRuntime.LongHashSet emitted;
-		private KernelRuntime.LongHashSet queued;
-		private long[] stack = new long[16];
+		private KernelRuntime.LongHashSet discovered;
+		private long[] stack;
 		private long[] contexts;
 		private final ContextSpan contextSpan = new ContextSpan();
 		private long spanStart = -1L;
 		private int top;
 		private long handle, position, end;
 		private boolean initial;
+		private boolean positiveStartPending;
+		private boolean incomplete;
 
 		public Path(NativeAdjacency adjacency, long start, int minHops, long[] contexts,
 				KernelCancellation cancellation) {
 			super(cancellation);
 			if (minHops != 0 && minHops != 1)
 				throw new IllegalArgumentException("only p* / p+ is supported");
+			this.start = start;
 			this.adjacency = Objects.requireNonNull(adjacency);
-			this.contexts = Objects.requireNonNull(contexts).clone();
-			Runnable cancellationPoll = KernelRuntime.cancellationPoll(cancellation);
-			emitted = new KernelRuntime.LongHashSet(16, null, null, cancellationPoll);
-			queued = new KernelRuntime.LongHashSet(16, null, null, cancellationPoll);
+			Objects.requireNonNull(contexts);
 			if (start == -1L) {
 				done = true;
 				return;
 			}
+			this.contexts = contexts.clone();
+			stack = new long[16];
+			discovered = new KernelRuntime.LongHashSet(16, null, null, KernelRuntime.cancellationPoll(cancellation));
 			stack[top++] = start;
-			queued.add(start);
+			discovered.add(start);
+			// The start is always queued. Only p+ waits to return it until an eligible edge leads back to it.
+			positiveStartPending = minHops == 1;
 			if (minHops == 0) {
 				initial = true;
 				value = start;
-				emitted.add(start);
 			}
 		}
 
 		@Override
 		public boolean next() {
+			boolean found = advance();
+			if (!found && incomplete) {
+				throw new IllegalStateException("Incomplete adjacency coverage in native path");
+			}
+			return found;
+		}
+
+		private boolean advance() {
 			if (done)
 				return false;
 			KernelRuntime.checkCancelled(cancellation);
@@ -241,12 +253,15 @@ public final class KernelExpansionCursors {
 					position = at + 1L;
 					long neighbor = contexts.length == 0 ? adjacency.neighborAt(handle, at)
 							: adjacency.neighborInContextSpan(handle, at);
-					if (queued.add(neighbor)) {
+					if (discovered.add(neighbor)) {
 						if (top == stack.length)
 							stack = Arrays.copyOf(stack, Math.multiplyExact(top, 2));
 						stack[top++] = neighbor;
+						value = neighbor;
+						return true;
 					}
-					if (emitted.add(neighbor)) {
+					if (positiveStartPending && neighbor == start) {
+						positiveStartPending = false;
 						value = neighbor;
 						return true;
 					}
@@ -258,6 +273,7 @@ public final class KernelExpansionCursors {
 				poll();
 				long node = stack[--top];
 				handle = adjacency.find(node);
+				incomplete |= handle == NativeAdjacency.NOT_COVERED;
 				position = 0;
 				spanStart = -1L;
 				contextSpan.set(0L, -1L);
@@ -265,12 +281,22 @@ public final class KernelExpansionCursors {
 			}
 		}
 
+		long countRemaining() {
+			long count = 0L;
+			while (advance()) {
+				count = Math.incrementExact(count);
+			}
+			return incomplete ? -1L : count;
+		}
+
 		@Override
 		public void close() {
 			super.close();
 			adjacency = null;
-			emitted = null;
-			queued = null;
+			if (discovered != null) {
+				discovered.close();
+				discovered = null;
+			}
 			stack = contexts = null;
 		}
 	}
@@ -339,7 +365,7 @@ public final class KernelExpansionCursors {
 				positions[i] = 0;
 				if (keys[i] == -1L)
 					return;
-				handles[i] = views[i].find(keys[i]);
+				handles[i] = KernelRuntime.requireCovered(views[i].find(keys[i]));
 				if (handles[i] <= 0L)
 					return;
 				sizes[i] = views[i].size(handles[i]);

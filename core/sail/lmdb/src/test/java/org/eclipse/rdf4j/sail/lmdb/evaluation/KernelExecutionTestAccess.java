@@ -69,6 +69,10 @@ public final class KernelExecutionTestAccess {
 		return LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
 	}
 
+	public static long packedParallelRowRuns() {
+		return LmdbNativePackedMorsels.ROW_RUNS.get();
+	}
+
 	/** Public optimized explanations include conditional candidates unless they are explicitly ineligible. */
 	public static Set<String> eligibleStrategies(GenericPlanNode node) {
 		Set<String> strategies = new LinkedHashSet<>();

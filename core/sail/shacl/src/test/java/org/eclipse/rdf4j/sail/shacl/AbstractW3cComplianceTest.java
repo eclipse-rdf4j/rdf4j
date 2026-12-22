@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.shacl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -31,6 +32,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import org.eclipse.rdf4j.common.exception.RDF4JException;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Model;
@@ -38,8 +40,10 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.util.Models;
+import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.model.vocabulary.SHACL;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.rio.RDFFormat;
@@ -84,8 +88,23 @@ abstract class AbstractW3cComplianceTest {
 	// the expected ones, e.g. to create the sets of expected failures for a new validator
 	private static final boolean PRINT_FAILING = Boolean.getBoolean("shacl.w3c.printFailing");
 
+	/**
+	 * A store for the data of a test case. The queries of the test cases must not call remote endpoints, e.g. the
+	 * SERVICE of a SPARQL constraint, so the store refuses to resolve a SERVICE.
+	 */
+	protected static MemoryStore createDataStore() {
+		MemoryStore dataStore = new MemoryStore();
+		dataStore.setFederatedServiceResolver(serviceUrl -> {
+			throw new QueryEvaluationException("SERVICE is not available in the tests: " + serviceUrl);
+		});
+		return dataStore;
+	}
+
+	// the test suites that are run: SHACL core and SHACL-SPARQL
+	private static final String[] MANIFESTS = { "w3c/core/manifest.ttl", "w3c/sparql/manifest.ttl" };
+
 	public static Stream<Arguments> data() {
-		return getTestFiles().stream()
+		return getTestFiles(MANIFESTS).stream()
 				.sorted(Comparator.comparing(URL::toString))
 				.map(Arguments::of);
 	}
@@ -136,12 +155,16 @@ abstract class AbstractW3cComplianceTest {
 		}
 	}
 
-	private static Set<URL> getTestFiles() {
+	private static Set<URL> getTestFiles(String... manifestResources) {
 
 		Set<URL> testFiles = new HashSet<>();
 
 		Deque<URL> manifests = new ArrayDeque<>();
-		manifests.add(AbstractW3cComplianceTest.class.getClassLoader().getResource("w3c/core/manifest.ttl"));
+		for (String manifestResource : manifestResources) {
+			URL manifest = AbstractW3cComplianceTest.class.getClassLoader().getResource(manifestResource);
+			assertNotNull(manifest, "Manifest not found: " + manifestResource);
+			manifests.add(manifest);
+		}
 
 		while (!manifests.isEmpty()) {
 
@@ -204,6 +227,28 @@ abstract class AbstractW3cComplianceTest {
 
 	private void runTest(URL resourceName) throws IOException {
 		W3C_shaclTestValidate expected = new W3C_shaclTestValidate(resourceName);
+
+		if (expected.failure) {
+			// mf:result sht:Failure: the validation must not produce a report, it has to fail. A query that is rejected
+			// is a failure, an error while the query is evaluated is not: the query was executed and the error only
+			// happens to occur, e.g. for a SERVICE that can not be reached.
+			try {
+				validate(resourceName);
+			} catch (RDF4JException e) {
+				for (Throwable cause = e; cause != null; cause = cause.getCause() == cause ? null : cause.getCause()) {
+					if (cause instanceof QueryEvaluationException) {
+						throw new UnsupportedFeatureError(
+								"The query was not rejected, it failed during evaluation: " + e);
+					}
+				}
+				if (DEBUG) {
+					System.out.println("W3C test case: " + resourceName);
+					System.out.println("Expected failure, the validation failed with " + e);
+				}
+				return;
+			}
+			throw new UnsupportedFeatureError("The validation was expected to fail, but it produced a report");
+		}
 
 		Model actual = validate(resourceName);
 
@@ -292,6 +337,10 @@ abstract class AbstractW3cComplianceTest {
 			SailRepository sailRepository = Utils.getSailRepository(filename, RDFFormat.TURTLE);
 			try {
 				try (SailRepositoryConnection connection = sailRepository.getConnection()) {
+					failure = connection.hasStatement(null, MF_RESULT, SHT_FAILURE, false);
+					if (failure) {
+						return;
+					}
 					try (Stream<Statement> stream = connection.getStatements(null, SHACL.CONFORMS, null).stream()) {
 						conforms = stream
 								.map(Statement::getObject)
@@ -306,9 +355,16 @@ abstract class AbstractW3cComplianceTest {
 			}
 		}
 
+		private static final IRI MF_RESULT = Values
+				.iri("http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#result");
+		private static final IRI SHT_FAILURE = Values.iri("http://www.w3.org/ns/shacl-test#Failure");
+
 		String filename;
 
 		boolean conforms;
+
+		// the expected result is sht:Failure, the validation must fail instead of producing a report
+		boolean failure;
 
 		Model results;
 	}

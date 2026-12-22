@@ -54,12 +54,61 @@ import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.base.SailSource;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
 import org.mockito.invocation.InvocationOnMock;
 
 class LmdbMemoryOverflowMigrationTest {
+
+	private static volatile byte[] garbage;
+
+	@Test
+	void largeSnapshotMigratesAfterReclaimablePressure(@TempDir Path root) throws Exception {
+		runInConstrainedHeap("large-snapshot", "-Xms128m", "-Xmn16m", "-XX:+UseSerialGC", "-XX:-DisableExplicitGC",
+				"-XX:+ExitOnOutOfMemoryError", "--enable-native-access=ALL-UNNAMED", "-Djava.io.tmpdir=" + root);
+	}
+
+	private static void largeSnapshot() throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var subject = vf.createIRI("urn:s");
+		var predicate = vf.createIRI("urn:p");
+		var prefix = "x".repeat(64 * 1024);
+		var store = new LmdbStore(new File(System.getProperty("java.io.tmpdir"), "store"),
+				new LmdbStoreConfig("spoc").setValueDBSize(256L << 20)) {
+			int spills;
+
+			@Override
+			LmdbSailStore createOverflowStore(File directory, boolean useSketchBasedJoinEstimator) throws IOException {
+				spills++;
+				return super.createOverflowStore(directory, useSketchBasedJoinEstimator);
+			}
+		};
+		store.init();
+		try (var cleanup = LmdbTestUtil.onClose(store::shutDown); var connection = store.getConnection()) {
+			connection.begin(IsolationLevels.SNAPSHOT);
+			int batch = AbstractMemoryOverflowModel.BATCH_SIZE;
+			for (int i = 0; i < 2 * batch; i++) {
+				if (i == batch) {
+					// A full GC can restore the reserve once. The next live batch cannot fit alongside the first.
+					garbage = new byte[28 << 20];
+					garbage = null;
+				}
+				connection.addStatement(subject, predicate, vf.createLiteral(prefix + i));
+				if (i == batch) {
+					assertThat(store.spills).isZero();
+				}
+			}
+			assertThat(store.spills).isOne();
+			assertThat(connection.hasStatement(subject, predicate, vf.createLiteral(prefix + 0), false)).isTrue();
+			assertThat(connection.hasStatement(subject, predicate, vf.createLiteral(prefix + (2 * batch - 1)), false))
+					.isTrue();
+			connection.rollback();
+			assertThat(connection.size()).isZero();
+		}
+	}
 
 	@Test
 	void failedStoreCreationCleansOwnedDirectoryAndRetainsModel() throws Exception {
@@ -106,6 +155,10 @@ class LmdbMemoryOverflowMigrationTest {
 			throw new IllegalArgumentException("Expected one pressure probe name");
 		}
 		System.out.println("RUNTIME_MAX_MEMORY_BYTES=" + Runtime.getRuntime().maxMemory());
+		if (args[0].equals("large-snapshot")) {
+			largeSnapshot();
+			return;
+		}
 		if (!args[0].endsWith("-after-prefix")) {
 			// The single-statement fixtures probe spill mechanics, so each statement forms a spillable batch.
 			AbstractMemoryOverflowModel.BATCH_SIZE = 1;
@@ -205,7 +258,7 @@ class LmdbMemoryOverflowMigrationTest {
 		});
 	}
 
-	private static void runInConstrainedHeap(String probe) throws Exception {
+	private static void runInConstrainedHeap(String probe, String... vmOptions) throws Exception {
 		String classpath = System.getProperty("surefire.test.class.path");
 		if (classpath == null || classpath.isBlank()) {
 			classpath = System.getProperty("java.class.path");
@@ -213,10 +266,13 @@ class LmdbMemoryOverflowMigrationTest {
 		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
 		String mockitoAgent = Path.of(Mockito.class.getProtectionDomain().getCodeSource().getLocation().toURI())
 				.toString();
-		Process process = new ProcessBuilder(java, "-Xmx128m", "-javaagent:" + mockitoAgent, "-cp", classpath,
-				LmdbMemoryOverflowMigrationTest.class.getName(), probe)
-						.redirectErrorStream(true)
-						.start();
+		var command = new ArrayList<>(List.of(java, "-Xmx128m"));
+		command.addAll(List.of(vmOptions));
+		command.addAll(List.of("-javaagent:" + mockitoAgent, "-cp", classpath,
+				LmdbMemoryOverflowMigrationTest.class.getName(), probe));
+		Process process = new ProcessBuilder(command)
+				.redirectErrorStream(true)
+				.start();
 		String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
 		int exitCode = process.waitFor();
 		System.out.print(output);

@@ -1375,7 +1375,7 @@ class SailSourceBranch implements RootBranch {
 				if (prepared != carrier || !ownership.isActive()) {
 					throw new SailConflictException("The buffered preparation changed during backing validation");
 				}
-				publication.validate();
+				publication.validate(nonblocking);
 			} finally {
 				semaphore.unlock();
 			}
@@ -1430,18 +1430,27 @@ class SailSourceBranch implements RootBranch {
 		}
 
 		/** Caller holds the branch guard through validation and application. */
-		private void validate() {
-			if (prepared != carrier || !ownsPreparation(carrier) || changes.size() != generations.size()) {
+		private void validate(boolean nonblocking) {
+			if (prepared != carrier || !ownsPreparation(carrier)) {
 				throw new SailConflictException("Buffered changes changed after publication preparation");
+			}
+			if (changes.size() != generations.size()) {
+				throw staleInput(nonblocking, "Buffered changes changed after publication preparation");
 			}
 			Iterator<Changeset> current = changes.iterator();
 			for (PreparedGeneration generation : generations) {
 				Changeset change = current.next();
 				if (change != generation.change() || !change.statementGeneration().equals(generation.statements())
 						|| change.observationRevision() != generation.observations()) {
-					throw new SailConflictException("Buffered generations changed after publication preparation");
+					throw staleInput(nonblocking, "Buffered generations changed after publication preparation");
 				}
 			}
+		}
+
+		// Another writer can append a generation or merge into an existing one while the guard is released.
+		// An automatic flush can cancel before application and leave both writes queued for the next flush.
+		private static RuntimeException staleInput(boolean nonblocking, String message) {
+			return nonblocking ? new Busy() : new SailConflictException(message);
 		}
 
 		private Throwable cancel(Throwable failure) {
@@ -1626,7 +1635,7 @@ class SailSourceBranch implements RootBranch {
 			if (!preparation.isEmpty()) {
 				semaphore.lock();
 				try {
-					preparation.validate();
+					preparation.validate(false);
 					applicationStarted = true;
 					try {
 						flushLocked();
@@ -1954,7 +1963,7 @@ class SailSourceBranch implements RootBranch {
 				if (!preparation.isEmpty() && semaphore.tryLock()) {
 					try {
 						if (observers.isEmpty()) {
-							preparation.validate();
+							preparation.validate(true);
 							applicationStarted = true;
 							try {
 								flushLocked();

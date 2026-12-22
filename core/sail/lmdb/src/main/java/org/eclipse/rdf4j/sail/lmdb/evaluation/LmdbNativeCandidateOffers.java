@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.util.Set;
 
 /**
  * The surface a dispatch site offers its strategies through. {@link LmdbNativeOffers} collects them for the
@@ -27,10 +28,23 @@ abstract class LmdbNativeCandidateOffers<T> {
 		LmdbNativeStrategyProposal<T> propose() throws IOException;
 	}
 
+	@FunctionalInterface
+	interface ScopedProposer<T> {
+		LmdbNativeStrategyProposal<T> propose(Set<NativeAccessRequirement> exclusions) throws IOException;
+	}
+
 	abstract LmdbNativeCandidateOffers<T> offer(Proposer<T> proposer) throws IOException;
 
 	LmdbNativeCandidateOffers<T> offer(String id, Proposer<T> proposer) throws IOException {
 		return offer(proposer);
+	}
+
+	LmdbNativeCandidateOffers<T> offerScoped(ScopedProposer<T> proposer) throws IOException {
+		return offerScoped(null, proposer);
+	}
+
+	LmdbNativeCandidateOffers<T> offerScoped(String id, ScopedProposer<T> proposer) throws IOException {
+		return offer(id, () -> proposer.propose(Set.of()));
 	}
 
 	abstract LmdbNativeCandidateOffers<T> terminalFallback(Proposer<T> proposer);

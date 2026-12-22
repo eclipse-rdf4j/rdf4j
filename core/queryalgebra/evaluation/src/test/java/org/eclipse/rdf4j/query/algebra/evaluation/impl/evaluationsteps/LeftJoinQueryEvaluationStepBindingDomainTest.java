@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.AbstractList;
 import java.util.ArrayList;
@@ -20,13 +21,20 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.SingletonIteration;
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.AbstractBindingSet;
+import org.eclipse.rdf4j.query.AbstractTupleQueryResultHandler;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Projection;
@@ -41,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.iterator.BadlyDesignedLeftJoin
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.LeftJoinIterator;
 import org.eclipse.rdf4j.query.impl.BindingSetSnapshots;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
 import org.eclipse.rdf4j.repository.sparql.query.InsertBindingSetCursor;
@@ -68,6 +77,72 @@ class LeftJoinQueryEvaluationStepBindingDomainTest {
 			assertThat(input.getBindingNames()).contains("y");
 			assertThat(input.hasBinding("y")).isFalse();
 			assertOptionalResult(input, LeftJoinIterator.class.getSimpleName());
+		}
+	}
+
+	@Test
+	void interruptedOptionalCannotReportAPartialResultAsComplete() {
+		var subject = VF.createIRI("urn:s");
+		var predicate = VF.createIRI("urn:p");
+		var statements = List.of("one", "two", "three")
+				.stream()
+				.map(label -> VF.createStatement(subject, predicate, VF.createLiteral(label)))
+				.toList();
+		var storage = new EmptyTripleSource() {
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource s, IRI p, Value o,
+					Resource... contexts) {
+				return new CloseableIteratorIteration<>(statements.iterator()) {
+					int emitted;
+
+					@Override
+					public Statement next() {
+						emitted++;
+						return super.next();
+					}
+
+					@Override
+					public boolean hasNext() {
+						if (emitted == 1) {
+							Thread.currentThread().interrupt();
+						}
+						return super.hasNext();
+					}
+
+					@Override
+					protected void handleClose() {
+						Thread.interrupted();
+					}
+				};
+			}
+		};
+		var expression = (QueryRoot) new SPARQLParser()
+				.parseQuery("SELECT ?x WHERE { VALUES ?s { <urn:s> } OPTIONAL { ?s ?predicate ?x } }", null)
+				.getTupleExpr();
+		var incoming = new ListBindingSet(List.of("predicate"), predicate);
+		var rows = new DefaultEvaluationStrategy(storage, null).precompile(expression).evaluate(incoming);
+		var handler = new AbstractTupleQueryResultHandler() {
+			final List<String> received = new ArrayList<>();
+			boolean completed;
+
+			@Override
+			public void handleSolution(BindingSet bindings) {
+				received.add(bindings.getValue("x").stringValue());
+			}
+
+			@Override
+			public void endQueryResult() {
+				completed = true;
+			}
+		};
+		try {
+			assertThatThrownBy(() -> QueryResults.report(new IteratingTupleQueryResult(List.of("x"), rows), handler))
+					.isInstanceOf(QueryInterruptedException.class);
+			assertThat(Thread.currentThread().isInterrupted()).isTrue();
+			assertThat(handler.received).containsExactly("one");
+			assertThat(handler.completed).isFalse();
+		} finally {
+			Thread.interrupted();
 		}
 	}
 

@@ -343,6 +343,33 @@ public class LmdbNativeDifferentialFuzzTest {
 		return s + " " + p + " " + o + " . ";
 	}
 
+	@ParameterizedTest
+	@ValueSource(longs = { SEED + 94, SEED + 95, SEED + 96 })
+	void nullableAssignmentsAcrossOptionalBoundaries(long seed) {
+		Random random = new Random(seed);
+		List<String> operands = List.of(
+				"?s :p1 ?match",
+				"{ ?s :p2 ?match } UNION { ?s :p3 ?match }",
+				"GRAPH ?g { ?s :p4 ?match }",
+				"?s :edge+ ?match MINUS { ?match :edge :s7 }",
+				"?s :p5 ?match FILTER EXISTS { ?s :p1 ?other }",
+				"{ SELECT ?s ?match WHERE { ?s :edge ?match OPTIONAL { ?match :p2 ?extra } } }");
+		for (String operand : operands) {
+			String prefix = CALENDAR_PREFIX + "PREFIX : <" + EX + ">\n";
+			String values = "VALUES (?s ?n ?x) { (:s0 1.5 UNDEF) (:s0 1.5 UNDEF) (:s1 -1.5 4)"
+					+ " (:s" + random.nextInt(16) + " " + random.nextInt(-2, 3) + ".5 UNDEF) } ";
+			String optional = " OPTIONAL { " + operand + " FILTER(xsd:integer(?n) > 0) } ";
+			String body = values + optional + "BIND(COALESCE(?x, ?n) AS ?assigned)";
+			assertSameResults(prefix + "SELECT DISTINCT ?s ?assigned WHERE { " + body + " }");
+			assertSameResults(prefix + "SELECT ?s (COUNT(DISTINCT ?assigned) AS ?count) WHERE { "
+					+ body + " } GROUP BY ?s");
+			// Observing the match and its multiplicity forbids dropping duplicate right rows.
+			assertSameResults(prefix + "SELECT ?s ?x ?match ?assigned WHERE { " + body + " }");
+			assertOrderedResults(prefix + "SELECT DISTINCT ?s ?assigned WHERE { " + body
+					+ " } ORDER BY ?assigned ?s OFFSET 1 LIMIT 2", "assigned", "s");
+		}
+	}
+
 	@Test
 	public void randomBasicGraphPatterns() {
 		Random random = new Random(SEED + 1);

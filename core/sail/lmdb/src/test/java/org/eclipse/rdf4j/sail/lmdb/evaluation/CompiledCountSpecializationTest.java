@@ -92,7 +92,10 @@ public class CompiledCountSpecializationTest {
 	}
 
 	private static Bound compiled(Kernel k, long[] constants) throws Exception {
-		JaninoKernel result = KernelCompilationTestSupport.compile(k);
+		return bind(KernelCompilationTestSupport.compile(k), constants);
+	}
+
+	private static Bound bind(JaninoKernel result, long[] constants) {
 		result.bind(new KernelContext(null, constants, new long[0], null, null, null,
 				new KernelPlan[] { new Rows(new long[0][], new long[0]) }, 16));
 		return new Bound(result);
@@ -102,8 +105,8 @@ public class CompiledCountSpecializationTest {
 	public void specializationIsCapturedInShapeWithoutCapturingValues() {
 		List<Node> guards = List.of(new FilterRangeUnsigned(Operand.col(1), 0, 1));
 		Kernel on = make(guards, 2, true), off = make(guards, 2, false);
-		assertTrue(on.compiledCountSpecialization);
-		assertFalse(off.compiledCountSpecialization);
+		assertTrue(on.countSpecialization);
+		assertFalse(off.countSpecialization);
 		assertNotEquals(on.shapeKey(), off.shapeKey());
 		String first = LmdbNativeKernelEmitter.emit(on);
 		assertTrue(first.contains("private long factorSum"));
@@ -145,7 +148,10 @@ public class CompiledCountSpecializationTest {
 			for (int trial = 0; trial < 7; trial++) {
 				long[] constants = { EXTREMES[trial], EXTREMES[6 - trial], EXTREMES[(trial + 2) % 7],
 						random.nextLong() };
-				try (Bound bound = compiled(k, constants)) {
+				try (Bound bound = compiled(k, constants);
+						Bound interpreted = bind(LmdbNativeKernelInterpreter.forAggregate(k), constants)) {
+					KernelFactorPredicate fallback = assertInstanceOf(KernelFactorPredicate.class,
+							interpreted.kernel());
 					JaninoKernel kernel = bound.kernel();
 					KernelFactorPredicate predicate = (KernelFactorPredicate) kernel;
 					int width = factorPlan(k).scalarOutputs.length;
@@ -179,6 +185,7 @@ public class CompiledCountSpecializationTest {
 										expected = Math.addExact(expected, weights[i]);
 								}
 								assertEquals(expected, predicate.sum(mask, columns, prefix, weights, new long[n], n));
+								assertEquals(expected, fallback.sum(mask, columns, prefix, weights, new long[n], n));
 							}
 						}
 					}
@@ -270,20 +277,22 @@ public class CompiledCountSpecializationTest {
 	@Test
 	public void boundedSumSupportsMaximumCardinalityAndValidatesTails() throws Exception {
 		Kernel k = make(List.of(new FilterRangeUnsigned(Operand.col(0), 0, 1)), 1, true);
-		try (Bound bound = compiled(k, new long[] { 0, -1 })) {
-			JaninoKernel c = bound.kernel();
-			KernelFactorPredicate predicate = (KernelFactorPredicate) c;
-			long[][] input = { { 0, -1, Long.MIN_VALUE } };
-			long[] weights = { Long.MAX_VALUE - 2, 1, 1 };
-			long[] untouched = { 71, 72, 73 };
-			assertEquals(Long.MAX_VALUE, predicate.sum(1, input, new long[1], weights, untouched, 3));
-			assertArrayEquals(new long[] { 71, 72, 73 }, untouched);
-			assertThrows(IndexOutOfBoundsException.class,
-					() -> predicate.sum(1, input, new long[1], weights, untouched, 4));
-			assertThrows(IndexOutOfBoundsException.class,
-					() -> predicate.sum(1, new long[][] { { 1 } }, new long[1], weights, untouched, 3));
-			assertThrows(IndexOutOfBoundsException.class,
-					() -> predicate.sum(1, input, new long[1], weights, untouched, -1));
+		for (boolean generated : new boolean[] { false, true }) {
+			try (Bound bound = bind(generated ? KernelCompilationTestSupport.compile(k)
+					: LmdbNativeKernelInterpreter.forAggregate(k), new long[] { 0, -1 })) {
+				KernelFactorPredicate predicate = (KernelFactorPredicate) bound.kernel();
+				long[][] input = { { 0, -1, Long.MIN_VALUE } };
+				long[] weights = { Long.MAX_VALUE - 2, 1, 1 };
+				long[] untouched = { 71, 72, 73 };
+				assertEquals(Long.MAX_VALUE, predicate.sum(1, input, new long[1], weights, untouched, 3));
+				assertArrayEquals(new long[] { 71, 72, 73 }, untouched);
+				assertThrows(IndexOutOfBoundsException.class,
+						() -> predicate.sum(1, input, new long[1], weights, untouched, 4));
+				assertThrows(IndexOutOfBoundsException.class,
+						() -> predicate.sum(1, new long[][] { { 1 } }, new long[1], weights, untouched, 3));
+				assertThrows(IndexOutOfBoundsException.class,
+						() -> predicate.sum(1, input, new long[1], weights, untouched, -1));
+			}
 		}
 	}
 
@@ -294,7 +303,7 @@ public class CompiledCountSpecializationTest {
 			guards.add(new FilterCompareId(false, Operand.col(0), Operand.constant(0)));
 		Kernel k = make(guards, 1, true);
 		assertNotNull(k.factorCountGuards);
-		assertFalse(k.compiledCountSpecialization);
+		assertFalse(k.countSpecialization);
 		assertFalse(LmdbNativeKernelEmitter.emit(k).contains("private long factorSum"));
 	}
 
@@ -361,9 +370,9 @@ public class CompiledCountSpecializationTest {
 						exec.bind(new KernelContext(null, new long[] { Long.MIN_VALUE, -1 }, new long[] { entry }, null,
 								null, null,
 								new KernelPlan[] { source }, 16));
-						if (generated)
-							assertEquals(expected, ((KernelFactorPredicate) exec).sum(3, new long[][] { values },
-									new long[1], weights, new long[4], 4));
+						KernelFactorPredicate predicate = assertInstanceOf(KernelFactorPredicate.class, exec);
+						assertEquals(expected, predicate.sum(3, new long[][] { values },
+								new long[1], weights, new long[4], 4));
 						long[] out = new long[1];
 						assertEquals(1, exec.fill(out, 1));
 						assertEquals(expected, out[0]);

@@ -1190,7 +1190,7 @@ class LmdbLegacyIndexDiscoveryTest {
 
 	private SailRepository repository() throws Exception {
 		if (!Files.exists(directory.resolve("values/data.mdb"))) {
-			// Legacy encoding tests require a genuine v2 generation; the new-store contract is v7.
+			// Legacy encoding tests require a genuine v2 generation. New stores use the canonical format.
 			extract("v2-empty-inline-false.zip", directory);
 		}
 		return new SailRepository(new LmdbStore(directory.toFile(), new LmdbStoreConfig().setInlineLiterals(false)));

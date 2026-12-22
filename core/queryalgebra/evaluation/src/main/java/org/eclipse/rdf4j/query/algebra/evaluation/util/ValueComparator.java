@@ -16,13 +16,17 @@ import java.lang.ref.WeakReference;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.LongPredicate;
 
 import javax.xml.datatype.DatatypeConstants;
 import javax.xml.datatype.Duration;
 import javax.xml.datatype.XMLGregorianCalendar;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -46,13 +50,23 @@ public class ValueComparator implements Comparator<Value> {
 
 	private boolean strict = true;
 	private final boolean exactCalendarTies;
+	private final LongPredicate reserveCalendarBytes;
+	private final Map<String, CalendarSortKey> calendarKeys;
 
 	public ValueComparator() {
 		this(QueryExecutionPolicy.DEFAULT);
 	}
 
 	public ValueComparator(QueryExecutionPolicy policy) {
+		this(policy, null);
+	}
+
+	/** A sort-confined comparator. The caller owns and releases the budget for the lifetime of this sort. */
+	@InternalUseOnly
+	public ValueComparator(QueryExecutionPolicy policy, LongPredicate reserveCalendarBytes) {
 		exactCalendarTies = Objects.requireNonNull(policy).experimentalQueryOptimizations();
+		this.reserveCalendarBytes = reserveCalendarBytes;
+		this.calendarKeys = reserveCalendarBytes == null ? null : new HashMap<>();
 	}
 
 	@Override
@@ -170,10 +184,26 @@ public class ValueComparator implements Comparator<Value> {
 	 */
 	private int compareCalendars(Literal leftLit, CoreDatatype.XSD leftDatatype, Literal rightLit,
 			CoreDatatype.XSD rightDatatype) {
-		CalendarSortKeyCache cache = CALENDAR_SORT_KEY_CACHE.get();
-		CalendarSortKey left = cache.get(leftLit, leftDatatype);
-		CalendarSortKey right = cache.get(rightLit, rightDatatype);
+		CalendarSortKey left = calendarKey(leftLit, leftDatatype);
+		CalendarSortKey right = calendarKey(rightLit, rightDatatype);
 		return strict ? left.compareStrict(right, exactCalendarTies) : left.compareStandard(right, exactCalendarTies);
+	}
+
+	private CalendarSortKey calendarKey(Literal literal, CoreDatatype.XSD datatype) {
+		if (calendarKeys != null) {
+			String label = literal.getLabel();
+			CalendarSortKey key = calendarKeys.get(label);
+			if (key != null && key.matches(literal, datatype)) {
+				return key;
+			}
+			// Budget two normalized boundaries, their arbitrary precision fields, the lexical form and map entry.
+			if (key == null && reserveCalendarBytes.test(384L + 6L * label.length())) {
+				key = CalendarSortKey.create(literal, datatype);
+				calendarKeys.put(label, key);
+				return key;
+			}
+		}
+		return CALENDAR_SORT_KEY_CACHE.get().get(literal, datatype);
 	}
 
 	private static final class CalendarSortKey {

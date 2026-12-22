@@ -84,6 +84,17 @@ public class LmdbParallelPrefixRunGroupsTest {
 	}
 
 	@Test
+	void disabledParallelismNeverForksPrefixGroups() {
+		disable("rdf4j.lmdb.parallel.enabled");
+		System.setProperty(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, "0");
+		openSmallRepository();
+		long before = LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get();
+		assertThat(countByBinding("SELECT ?p (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?p", "p"))
+				.isEqualTo(Map.of(EX + "knows", 3L, EX + "likes", 2L, EX + "tag", 1L));
+		assertThat(LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get()).isEqualTo(before);
+	}
+
+	@Test
 	public void countStarPerPredicateRunsParallel() {
 		System.setProperty(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, "0");
 		openSmallRepository();

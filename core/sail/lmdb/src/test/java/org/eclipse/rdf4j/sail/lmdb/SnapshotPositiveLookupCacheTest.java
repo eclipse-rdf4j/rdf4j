@@ -1087,7 +1087,7 @@ class SnapshotPositiveLookupCacheTest {
 
 		private Fixture(Path directory, LmdbStoreConfig config) throws IOException {
 			// These capture counters distinguish legacy split getters from lexical fingerprint validation.
-			// Format 7 only reads stringValue(); its cache contract is covered by ValueStoreCanonicalIriTest.
+			// Canonical encoding only reads stringValue(). ValueStoreCanonicalIriTest covers its cache contract.
 			values = new ValueStore(directory.resolve("values").toFile(),
 					new StoreProperties().setVersion(Integer.toString(LmdbStoreFormat.LEGACY_VERSION)), config);
 			try {

@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.array.GenerateSeries;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.encoding.Hmac;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.json.JsonSupport;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.math.DecimalFormat;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Mod;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Round;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Sign;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Trunc;
@@ -47,6 +48,37 @@ import org.junit.jupiter.api.Test;
 
 class ScalarExtensionRegressionTest {
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	void numericArgumentsRespectXmlWhitespaceAndDatatypeFacets() {
+		Literal integer = VF.createLiteral("\t+005\r", CoreDatatype.XSD.UNSIGNED_BYTE);
+		Literal decimal = VF.createLiteral(" 1.25\n", CoreDatatype.XSD.DECIMAL);
+		Literal step = VF.createLiteral(" -2 ", CoreDatatype.XSD.INTEGER);
+		assertThat(new DecimalFormat().evaluate(VF, integer, VF.createLiteral("00")).getLabel()).isEqualTo("05");
+		assertThat(new Trunc().evaluate(VF, decimal, VF.createLiteral(" 1 ", CoreDatatype.XSD.INT)).getLabel())
+				.isEqualTo("1.2");
+		assertThat(new Round().evaluate(VF, integer, step).integerValue()).isZero();
+		assertThat(new GenerateSeries().evaluate(VF, integer, VF.createLiteral(1), step).getLabel())
+				.isEqualTo("[5,3,1]");
+		assertThat(new Sign().evaluate(VF, VF.createLiteral(" -INF ", CoreDatatype.XSD.FLOAT)).intValue())
+				.isEqualTo(-1);
+		for (String invalid : List.of(" 256 ", " 1 2 ", "\u20031")) {
+			assertThatThrownBy(() -> new Sign().evaluate(VF, VF.createLiteral(invalid, CoreDatatype.XSD.UNSIGNED_BYTE)))
+					.isInstanceOf(ValueExprEvaluationException.class);
+		}
+	}
+
+	@Test
+	void mixedArithmeticAndSeriesUseDeclaredFloatPrecision() {
+		Literal one = VF.createLiteral("1.00000001", CoreDatatype.XSD.FLOAT);
+		Literal zero = VF.createLiteral("-1e-50", CoreDatatype.XSD.FLOAT);
+		assertThat(new Sign().evaluate(VF, zero).intValue()).isZero();
+		assertThat(new Mod().evaluate(VF, one, VF.createLiteral(1.0)).doubleValue()).isZero();
+		assertThat(GenerateSeries.series(new GenerateSeries(), VF, one, VF.createLiteral(2)))
+				.containsExactly(VF.createLiteral(1f), VF.createLiteral(2f));
+		assertThatThrownBy(() -> GenerateSeries.series(new GenerateSeries(), VF, one, one, zero))
+				.isInstanceOf(ValueExprEvaluationException.class);
+	}
 
 	@Test
 	void malformedNumbersRaiseEvaluationErrors() {
