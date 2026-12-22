@@ -442,10 +442,13 @@ final class LmdbNativeParallelKernelAggregate {
 				quotedReservation.limitTo(desiredWorkers);
 			}
 		} else if (!composedRoot) {
+			long minimumPages = pageProducer && rootAdjacency >= 0
+					? minimumPageUnits(lowered, rootProducer, queryViews[rootAdjacency].pageCount(), desiredWorkers)
+					: 2L * desiredWorkers;
 			try {
 				if (rootAdjacency >= 0) {
 					partitionPlan = LmdbNativeKernelPartitions.planAdjacency(rootAdjacency, queryViews[rootAdjacency],
-							pageProducer, requireContexts, 2L * desiredWorkers);
+							pageProducer, requireContexts, minimumPages);
 				} else if (rootWildcard >= 0 && rootWildcardWindow) {
 					NativeLmdbQuerySource.WildcardAdjacency wildcard = queryVariableViews.wildcards()[rootWildcard];
 					LmdbNativeKernelIr.Operand runtimePredicate = LmdbNativeKernelPartitions
@@ -475,7 +478,7 @@ final class LmdbNativeParallelKernelAggregate {
 				if (rootAdjacency >= 0) {
 					int adjacencyIndex = rootAdjacency;
 					NativeLmdbQuerySource.NativeAdjacency adjacency = queryViews[adjacencyIndex];
-					partitionPlan = preferRootPartitions(partitionPlan, 2L * desiredWorkers,
+					partitionPlan = preferRootPartitions(partitionPlan, minimumPages,
 							() -> LmdbNativeKernelPartitions.planAdjacency(adjacencyIndex, adjacency, false,
 									requireContexts));
 				} else if (rootWildcard >= 0 && rootWildcardWindow) {
@@ -516,7 +519,9 @@ final class LmdbNativeParallelKernelAggregate {
 					return debugDecline(explainTarget, "quoted-worker-group-exceeds-root-units");
 				}
 				desiredWorkers = (int) Math.min(desiredWorkers, rootKeys);
-			} else if (rootKeys < 2L * desiredWorkers) {
+			} else if (rootKeys < (partitionPlan != null && partitionPlan.usesPages()
+					? minimumPages
+					: 2L * desiredWorkers)) {
 				return debugDecline(explainTarget, "root-too-small");
 			}
 		}
@@ -654,6 +659,33 @@ final class LmdbNativeParallelKernelAggregate {
 		LmdbNativeWeightedPipeline weighted = kernel.countPlan.weights();
 		return schedule != null && schedule.aggregate && schedule.layout.additivePageWeights()
 				&& (weighted == null || !weighted.overlaps(kernel.pipeline, schedule.firstIndex, schedule.nextIndex));
+	}
+
+	// Splitting a lexical page into root ordinals loses its learned mask and prevents
+	// first-use learning. One intact page per worker is enough for these filters.
+	static long minimumPageUnits(LmdbNativeKernelLowering.Lowered lowered, LmdbNativeKernelIr.Node root,
+			long pages, int workers) {
+		long ordinary = 2L * workers;
+		if (pages < workers || pages >= ordinary) {
+			return ordinary;
+		}
+		var schedule = lowered.kernel.producerSchedules.forNode(root);
+		var site = schedule == null ? null : schedule.pageSite(lowered.kernel);
+		if (site == null || site.filter() < 0) {
+			return ordinary;
+		}
+		var hook = lowered.bindings.filterHooks[site.filter()];
+		if (hook.argSlots.length != 1) {
+			return ordinary;
+		}
+		int slot = hook.argSlots[0];
+		var predicate = LmdbNativePagePredicate.compile(hook.source.filter, slot);
+		if (predicate != null) {
+			return predicate.requiresLexicalBounds() ? workers : ordinary;
+		}
+		// Learning a membership mask does not require a static lexical bound.
+		var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(hook.source.filter), slot);
+		return filter != null && (filter.pageOperation() != null || filter.tree() != null) ? workers : ordinary;
 	}
 
 	static boolean ownsCompleteAdjacencyGroups(List<LmdbNativeKernelIr.Node> pipeline, Aggregate aggregate,
