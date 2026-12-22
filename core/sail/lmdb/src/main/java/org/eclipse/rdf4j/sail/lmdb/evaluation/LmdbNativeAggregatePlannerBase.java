@@ -75,6 +75,7 @@ import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.QuerySafetySnapshot;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -138,6 +139,11 @@ abstract class LmdbNativeAggregatePlannerBase {
 	boolean islandsSuppressed;
 	/** Compiling the demand copy of a sealed projection, whose native step runs only for an empty caller frame. */
 	boolean sealedRowRoot;
+	/**
+	 * Whether the entry mapping of this scope is part of the row that an enclosing EXISTS substitutes. This scope can
+	 * be compiled from a copy without its original parents, so the compiler passes the fact on.
+	 */
+	boolean substitutedEntry;
 	/** Whether this compile produced at least one interior generic island (drives the hybrid plan class). */
 	boolean sawIsland;
 	/**
@@ -1471,8 +1477,18 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return island(expr, restrictTo, false);
 	}
 
+	/** Whether the entry mapping of the node's scope is part of the row that an enclosing EXISTS substitutes. */
+	boolean entrySubstituted(TupleExpr node) {
+		return substitutedEntry || BindingScopeAnalysis.isPartOfSubQuery(node);
+	}
+
 	private SlotPlan island(TupleExpr expr, Set<String> restrictTo, boolean serviceJoinOperand) {
 		if (!islandsEnabled || islandsSuppressed) {
+			return null;
+		}
+		if (entrySubstituted(expr) && NativeSubstitutedRowStep.containsSubSelectWithOwnInput(expr)) {
+			// The input of an island mixes the substituted row with the rows of its siblings, which a sub-select must
+			// not see. The ordinary evaluator owns an EXISTS as a whole when the row can change its sub-select.
 			return null;
 		}
 		Set<String> names = expr.getBindingNames();

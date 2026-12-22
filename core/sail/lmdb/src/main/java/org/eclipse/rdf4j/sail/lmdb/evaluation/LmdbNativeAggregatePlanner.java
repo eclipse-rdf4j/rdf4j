@@ -130,11 +130,6 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	 * is therefore evaluated per distinct outer value) even though this scope binds nothing for it.
 	 */
 	Set<String> inheritedLateralFrameInputNames = Set.of();
-	/**
-	 * Whether the entry mapping of this scope is part of the row that an enclosing EXISTS substitutes. This scope can
-	 * be compiled from a copy without its original parents, so the compiler passes the fact on.
-	 */
-	boolean substitutedEntry;
 	/** Identity of the aggregate that feeds the outer result without buffering another operator's input. */
 	Group terminalResultGroup;
 	/** Exact compiled Extension elements executed by the semantic BindingSet tier rather than slot copies. */
@@ -247,8 +242,16 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				&& !templates.contains(node)) {
 			return null;
 		}
-		return new AggregateRootStack(new NativeSubSelectScopeBoundaryStep(compiled.step, node, context,
-				strategy, source, templates), compiled.group);
+		boolean substituted = entrySubstituted(node);
+		Projection boundary = boundaryProjection(node);
+		if (substituted && boundary != null && compiled.step instanceof NativeResultStep physical
+				&& physical.requiresPhysicalResults()
+				&& NativeSubstitutedRowStep.containsSubSelect(boundary.getArg())) {
+			// The full-value fallback of this boundary is an ordinary step without the substitution of its sub-selects.
+			return null;
+		}
+		return new AggregateRootStack(new NativeSubSelectScopeBoundaryStep(compiled.step, node,
+				substitutedNames(node, boundary, substituted), context, strategy, source, templates), compiled.group);
 	}
 
 	private AggregateRootStack compileAggregateRootNode(TupleExpr node,
@@ -3009,6 +3012,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			});
 			frameInputNames.addAll(lexicalBindingAnalysis.contextAt(expr).maybeBoundNames());
 			frameInputNames.retainAll(observed);
+			Projection boundary = boundaryProjection(expr);
+			if (boundary != null && boundary.isSubquery() && entrySubstituted(expr)) {
+				// A name that the sub-select does not project is a different variable inside it.
+				frameInputNames.retainAll(substitutedNames(expr, boundary, true));
+			}
 			frameInputNames.retainAll(slots.keySet());
 			// LATERAL's original-domain preparation below owns its conditional direct-SELECT projection rule.
 			// Keep those inputs on that existing proof rather than treating them as ordinary inherited names.
@@ -3052,11 +3060,6 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		strategy.recordGenericLabelBridge(graph.getArg());
 		return new NativeGraphPlan(graph, context, strategy, source, outSlots, outNames, frameSlots, frameNames,
 				inheritedFrameInputNames, lateral, entrySubstituted(graph));
-	}
-
-	/** Whether the entry mapping of the node's scope is part of the row that an enclosing EXISTS substitutes. */
-	private boolean entrySubstituted(TupleExpr node) {
-		return substitutedEntry || BindingScopeAnalysis.isPartOfSubQuery(node);
 	}
 
 	/**

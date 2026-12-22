@@ -40,10 +40,14 @@ final class NativeSubSelectScopeBoundaryStep implements NativeResultStep, LmdbNa
 	private final Set<String> outputs;
 	private final QueryEvaluationStep fullValueFallback;
 
-	NativeSubSelectScopeBoundaryStep(QueryEvaluationStep unit, TupleExpr expression, QueryEvaluationContext context,
-			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, Templates templates) {
+	/**
+	 * @param substitutedNames names of the entry mapping that an enclosing LATERAL or EXISTS substitutes into the unit
+	 */
+	NativeSubSelectScopeBoundaryStep(QueryEvaluationStep unit, TupleExpr expression, Set<String> substitutedNames,
+			QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source,
+			Templates templates) {
 		this.unit = unit;
-		this.substitutedNames = Set.copyOf(BindingScopeAnalysis.lateralSubstitutedNames(expression));
+		this.substitutedNames = Set.copyOf(substitutedNames);
 		this.outputs = Set.copyOf(expression.getBindingNames());
 		// A collision with an externally supplied RDF term requires real RDF compatibility, not length equality.
 		// Pin the ordinary implementation at preparation, before input. Its detached root is wrapped exactly once

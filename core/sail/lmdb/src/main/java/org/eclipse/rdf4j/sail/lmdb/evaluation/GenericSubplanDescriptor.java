@@ -15,13 +15,16 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
@@ -138,6 +141,16 @@ final class GenericSubplanDescriptor {
 	QueryEvaluationStep precompileRuntimeSubtree(LmdbNativeEvaluationStrategy strategy,
 			QueryEvaluationContext context) {
 		return precompileRuntimeSubtree(this.<TupleExpr>pinnedExpr(), strategy, context);
+	}
+
+	/** As above, for a subtree whose sub-selects read these names of the entry mapping where they project them. */
+	QueryEvaluationStep precompileRuntimeSubtree(LmdbNativeEvaluationStrategy strategy,
+			QueryEvaluationContext context, Set<String> exposedNames) {
+		if (exposedNames.isEmpty()) {
+			return precompileRuntimeSubtree(strategy, context);
+		}
+		return precompileCopy(pinnedExpr(), strategy, copy -> strategy.precompileRuntimeSubtree(
+				new Lateral(new SingletonSet(), copy, exposedNames).getRightArg(), context));
 	}
 
 	/** One view into the same pinned template; only its selected preparation owns a mutable subtree clone. */

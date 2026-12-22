@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
@@ -76,8 +77,7 @@ class NativeSubSelectScopePresentNullAuthorityTest {
 		assertSame(OUTER_Y, ordinary.getValue("y"));
 
 		NativeSubSelectScopeBoundaryStep nativeBoundary = new NativeSubSelectScopeBoundaryStep(unit, expression,
-				context,
-				null, null, null);
+				Set.of(), context, null, null, null);
 		BindingSet nativeResult;
 		try (NativeResultCursor rows = nativeBoundary.evaluateNative(input)) {
 			NativeResultRow row = rows.next();

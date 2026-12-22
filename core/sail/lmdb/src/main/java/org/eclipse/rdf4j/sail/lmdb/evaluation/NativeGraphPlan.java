@@ -332,7 +332,15 @@ final class NativeGraphPlan implements SlotPlan {
 							activeGraph, strategy, source, inheritedFrameInputs, lateralFrameInputs,
 							substitutedEntry);
 					// Supported bodies retain native compilation under this exact active graph.
-					return nativeBody != null ? nativeBody : strategy.precompile(body, activeGraph);
+					if (nativeBody != null) {
+						return nativeBody;
+					}
+					if (substitutedEntry && NativeSubstitutedRowStep.containsSubSelect(body)) {
+						LmdbNativeEvaluationStrategy ordinary = strategy.genericOnlyView();
+						return NativeSubstitutedRowStep.of(body, ordinary,
+								(operand, exposed) -> ordinary.precompile(operand, activeGraph));
+					}
+					return strategy.precompile(body, activeGraph);
 				}, () -> {
 					var catalog = NativeWorkerTripleSource.openIndexedCatalog(evaluationSource);
 					return catalog == null ? tripleSource.getContextIDs() : catalog;

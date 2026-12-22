@@ -530,7 +530,8 @@ final class LmdbNativeAggregateCompiler {
 		if (!NativeRootPipeline.enabled() && NativeRootPipeline.needsProjectionModifiers(expr)) {
 			return new CompileResult(null, LmdbNativeExplain.KIND_ROW, false, false);
 		}
-		QueryEvaluationStep semanticProjection = NativeRootPipeline.projectionBoundary(expr, context, strategy, source);
+		QueryEvaluationStep semanticProjection = NativeRootPipeline.projectionBoundary(expr, context, strategy, source,
+				substitutedEntry);
 		if (semanticProjection != null) {
 			return new CompileResult(semanticProjection, LmdbNativeExplain.KIND_ROW, false, false);
 		}
@@ -571,7 +572,8 @@ final class LmdbNativeAggregateCompiler {
 			if (step == null && NativeRootPipeline.enabled()) {
 				// Modifier stacks are peeled before the ordinary row compiler: an aggregate projection beneath
 				// ORDER/SLICE must reach the aggregate entry point, not be mistaken for computed BIND expressions.
-				var pipeline = NativeRootPipeline.tryCompile(expr, context, strategy, source, rootEvaluation);
+				var pipeline = NativeRootPipeline.tryCompile(expr, context, strategy, source, rootEvaluation,
+						substitutedEntry);
 				if (pipeline != null) {
 					step = pipeline.step();
 					semanticAssignments = pipeline.semanticAssignments();

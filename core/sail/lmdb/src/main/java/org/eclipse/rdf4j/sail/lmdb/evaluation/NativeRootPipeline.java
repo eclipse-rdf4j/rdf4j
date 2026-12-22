@@ -100,7 +100,8 @@ final class NativeRootPipeline {
 	}
 
 	static Compiled tryCompile(TupleExpr expr, QueryEvaluationContext context,
-			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluationScoped) {
+			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluationScoped,
+			boolean substitutedEntry) {
 		TupleExpr node = expr;
 		if (node instanceof QueryRoot) {
 			node = ((QueryRoot) node).getArg();
@@ -129,6 +130,7 @@ final class NativeRootPipeline {
 
 		LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(context, strategy, source);
 		planner.rootEvaluationScoped = rootEvaluationScoped;
+		planner.substitutedEntry = substitutedEntry;
 		planner.terminalResultGroup = rootEvaluationScoped ? LmdbNativeAggregateCompiler.terminalResultGroup(expr)
 				: null;
 		QueryEvaluationStep step = planner.compileAggregateModifierInput(node);
@@ -163,7 +165,7 @@ final class NativeRootPipeline {
 	 * cases cannot be flattened into a slot-key DISTINCT/ORDER that observes earlier projection occurrences.
 	 */
 	static QueryEvaluationStep projectionBoundary(TupleExpr expression, QueryEvaluationContext context,
-			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source) {
+			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean substitutedEntry) {
 		// Aggregate roots already use the semantic typed Group -> Extension -> Projection stack, which carries
 		// exact invocation authority and lexical summaries without forcing RDF materialization.
 		if (LmdbNativeAggregateCompiler.hasGroupOnModifierSpine(expression)) {
@@ -198,14 +200,19 @@ final class NativeRootPipeline {
 				}
 			}
 		}
-		QueryEvaluationStep child = EvaluationScopedSubtree.prepare(projection.getArg(),
-				strategy.exactOriginView(source), context, scopedKeys, strategy);
+		boolean substitutedOperand = substitutedEntry
+				&& NativeSubstitutedRowStep.containsSubSelect(projection.getArg());
+		QueryEvaluationStep child = substitutedOperand
+				? substitutedArgument(projection, strategy.exactOriginView(source), context, scopedKeys)
+				: EvaluationScopedSubtree.prepare(projection.getArg(),
+						strategy.exactOriginView(source), context, scopedKeys, strategy);
 		QueryEvaluationStep projected = new NativeBindingSetProjectionStep(child, projection, context);
 		QueryEvaluationStep result = null;
 		// An ORDER BY over projected variables directly above the projection, with the slice above it, can run
 		// inside the sealed row step: it sorts slot rows (or keeps the best offset+limit of them) instead of turning
 		// every row into a binding set for the sort stage. The ordinary component keeps the same modifiers.
-		int absorbable = NativeSealedProjection.absorbableModifiers(wrappers, projection);
+		// A sealed plan has no entry row, so an operand that reads the row of an enclosing EXISTS is never sealed.
+		int absorbable = substitutedOperand ? 0 : NativeSealedProjection.absorbableModifiers(wrappers, projection);
 		if (absorbable > 0 && strategy.stagesOnDisk() && !(absorbable == 2
 				&& boundedTopK((Slice) wrappers.get(wrappers.size() - 2)))) {
 			// the in-row sort of the sealed step is a heap buffer: an unbounded sort goes through the staged order
@@ -221,11 +228,25 @@ final class NativeRootPipeline {
 			}
 		}
 		if (result == null) {
-			projected = NativeSealedProjection.tryCompile(expression, projection, context, strategy, source,
-					projected);
+			if (!substitutedOperand) {
+				projected = NativeSealedProjection.tryCompile(expression, projection, context, strategy, source,
+						projected);
+			}
 			result = wrappers.isEmpty() ? projected : compose(projected, wrappers, keys, strategy, source, context);
 		}
 		return new ProjectionBoundary(result, expression, invocationSource(source, strategy, context), strategy);
+	}
+
+	private static QueryEvaluationStep substitutedArgument(org.eclipse.rdf4j.query.algebra.Projection projection,
+			LmdbNativeEvaluationStrategy ordinary, QueryEvaluationContext context, boolean scopedKeys) {
+		return NativeSubstitutedRowStep.argumentOf(projection, ordinary, (argument, exposedNames) -> {
+			GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(argument, ordinary);
+			boolean shareable = descriptor.shareableAcrossEvaluations();
+			QueryEvaluationStep shared = shareable ? ordinary.precompileRuntimeSubtree(argument, context) : null;
+			return shareable && !scopedKeys ? shared
+					: new EvaluationScopedSubtree(shareable ? null : descriptor, shared, ordinary, context,
+							argument.getClass().getSimpleName(), null, null, exposedNames);
+		});
 	}
 
 	/** A disabled modifier pipeline must decline a fusion it cannot implement, then use its semantic native child. */
@@ -288,10 +309,19 @@ final class NativeRootPipeline {
 		/** The query's own argument and its place in the query's measurements; null if nothing measures it. */
 		private final TupleExpr measured;
 		private final Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> measuring;
+		/** Names of the entry mapping that an enclosing EXISTS substitutes into the sub-selects of the argument. */
+		private final Set<String> exposedNames;
 
 		private EvaluationScopedSubtree(GenericSubplanDescriptor descriptor, QueryEvaluationStep shared,
 				LmdbNativeEvaluationStrategy strategy, QueryEvaluationContext compileContext, String nodeName,
 				TupleExpr measured, Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> measuring) {
+			this(descriptor, shared, strategy, compileContext, nodeName, measured, measuring, Set.of());
+		}
+
+		private EvaluationScopedSubtree(GenericSubplanDescriptor descriptor, QueryEvaluationStep shared,
+				LmdbNativeEvaluationStrategy strategy, QueryEvaluationContext compileContext, String nodeName,
+				TupleExpr measured, Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> measuring,
+				Set<String> exposedNames) {
 			this.descriptor = descriptor;
 			this.shared = shared;
 			this.strategy = strategy;
@@ -299,6 +329,7 @@ final class NativeRootPipeline {
 			this.nodeName = nodeName;
 			this.measured = measured;
 			this.measuring = measuring;
+			this.exposedNames = exposedNames;
 		}
 
 		/**
@@ -355,7 +386,7 @@ final class NativeRootPipeline {
 		 * argument is still a nested one, which keeps the bindings of its parent row.
 		 */
 		private QueryEvaluationStep prepareScoped(EvaluationScopedQueryEvaluationContext scope) {
-			return descriptor.precompileRuntimeSubtree(strategy, scope.withEnclosingProjection(true));
+			return descriptor.precompileRuntimeSubtree(strategy, scope.withEnclosingProjection(true), exposedNames);
 		}
 
 		@Override

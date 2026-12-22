@@ -573,6 +573,19 @@ class LmdbNativeIrAggregateParallelTest {
 				600L);
 		accepted.put("{ SELECT ?probe WHERE { " + pattern + " } ORDER BY ?probe LIMIT 1 }", 1L);
 		accepted.put("{ SELECT ?probe WHERE { " + first + " } }", 1L);
+		// Every level projects ?m.
+		accepted.put("{ SELECT ?m ?probe WHERE { { SELECT ?m ?probe WHERE { " + limited + " } } } }", 600L);
+		accepted.put("{ SELECT ?m ?probe WHERE { { SELECT ?m (MAX(?value) AS ?probe) WHERE { ?m <" + EX
+				+ "q2> ?value } GROUP BY ?m LIMIT 1 } } }", 600L);
+		// An alias is a new name, so this level does not project ?m.
+		accepted.put("{ SELECT (?m AS ?key) ?probe WHERE { " + first + " } }", 1L);
+		// The middle or the innermost level does not project ?m, so the levels below read all of its values.
+		accepted.put("{ SELECT ?m ?probe WHERE { { SELECT ?probe WHERE { " + first + " } } } }", 1L);
+		accepted.put("{ SELECT ?m ?probe WHERE { { SELECT ?probe WHERE { " + pattern
+				+ " } ORDER BY ?probe LIMIT 1 } } }", 1L);
+		// The sub-select of a MINUS arm reads the row as well: it removes the row's own ?probe, so nothing is left.
+		accepted.put(pattern + " MINUS " + limited, 0L);
+		accepted.put(pattern + " MINUS { SELECT ?probe WHERE { " + pattern + " } ORDER BY ?probe LIMIT 1 }", 599L);
 		assertAll(accepted.entrySet().stream().<Executable>map(example -> () -> {
 			String query = "SELECT (COUNT(?v) AS ?c) WHERE { ?s <" + EX + "p> ?m . ?m <" + EX
 					+ "q> ?v . FILTER EXISTS { " + example.getKey() + " FILTER(?probe = ?v) } }";
