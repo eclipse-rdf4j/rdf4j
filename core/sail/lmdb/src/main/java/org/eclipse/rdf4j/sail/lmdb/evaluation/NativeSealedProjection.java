@@ -357,17 +357,21 @@ final class NativeSealedProjection {
 		// in every evaluation; the semantic route does that (EvaluationScopedSubtree), a sealed plan is compiled once.
 		// A SERVICE is an island of the plan and is prepared again in every evaluation by the island itself
 		// (NativeExecutionContext.genericStep), so only the rest of the body must be share-safe.
-		// An ORDER BY directly below the projection sorts the full body rows before the projection drops or renames
-		// anything. It is run by the row step (as an absorbed ORDER BY is) only where sorting before the projection
-		// and after it give one sequence: the projection is the identity over plain names, every sort key is one of
-		// them, and (checked once the body is proved) the body binds no other name, so the rows that tie on every key
-		// are ordered by the same visible bindings in both places.
-		Order innerOrder = absorbed.isEmpty() && projection.getArg().getClass() == Order.class
-				? (Order) projection.getArg()
-				: null;
+		// A slice directly below the projection (a CONSTRUCT with a LIMIT) counts rows, and the projection keeps their
+		// number and their order: the row step runs it after its sort, as it runs a slice above the projection. The
+		// slice of a sub-select belongs to that unit, which has its own rule.
+		Slice innerSlice = absorbed.isEmpty() && projection.getArg().getClass() == Slice.class
+				&& subSelect(projection.getArg()) == null ? (Slice) projection.getArg() : null;
+		TupleExpr innerArg = innerSlice == null ? projection.getArg() : innerSlice.getArg();
+		// An ORDER BY below the projection (directly, or below that slice) sorts the full body rows before the
+		// projection drops or renames anything. It is run by the row step (as an absorbed ORDER BY is) only where
+		// sorting before the projection and after it give one sequence: the projection is the identity over plain
+		// names, every sort key is one of them, and (checked once the body is proved) the body binds no other name, so
+		// the rows that tie on every key are ordered by the same visible bindings in both places.
+		Order innerOrder = absorbed.isEmpty() && innerArg.getClass() == Order.class ? (Order) innerArg : null;
 		if (innerOrder != null && !identityOrder(innerOrder, names, targets, observed))
 			return why.no(Refusal.NODE_CLASS, innerOrder);
-		TupleExpr bodyArg = innerOrder == null ? projection.getArg() : innerOrder.getArg();
+		TupleExpr bodyArg = innerOrder == null ? innerArg : innerOrder.getArg();
 		// A bare sub-select that projects exactly what this projection takes from it, in the same order, adds
 		// nothing to its argument's rows: the row compiler returns no row step for a body that is one island, so the
 		// argument is proved and compiled in its place (as a unit body: its root may carry the unit's scope flag).
@@ -427,11 +431,13 @@ final class NativeSealedProjection {
 		NativeGraphFusion.linkLogicalOrigins(bodyArg, copy.getArg());
 		NativeValuePositionAnalysis positions = strategy.copyValuePositions(bodyArg, copy.getArg());
 		// Modifiers the row step runs itself: the ORDER BY directly above the projection, keyed by projected
-		// variables, and a slice directly above it. The demand copy has no alias, so a key is its source name.
+		// variables, and a slice directly above it, or the ones below the projection. The demand copy has no alias, so
+		// a key is its source name.
 		String[] keyNames = {};
 		boolean[] keyAscending = {};
 		long expectedOffset = 0L, expectedLimit = -1L;
 		TupleExpr root = copy;
+		Slice slice = innerSlice;
 		if (!absorbed.isEmpty() || innerOrder != null) {
 			Order order = innerOrder != null ? innerOrder : (Order) absorbed.get(absorbed.size() - 1);
 			keyNames = new String[order.getElements().size()];
@@ -445,11 +451,13 @@ final class NativeSealedProjection {
 			}
 			root = new Order(copy, keys);
 			if (absorbed.size() > 1) {
-				Slice slice = (Slice) absorbed.get(0);
-				expectedOffset = slice.hasOffset() ? slice.getOffset() : 0L;
-				expectedLimit = slice.hasLimit() ? slice.getLimit() : -1L;
-				root = new Slice(root, slice.getOffset(), slice.getLimit());
+				slice = (Slice) absorbed.get(0);
 			}
+		}
+		if (slice != null) {
+			expectedOffset = slice.hasOffset() ? slice.getOffset() : 0L;
+			expectedLimit = slice.hasLimit() ? slice.getLimit() : -1L;
+			root = new Slice(root, slice.getOffset(), slice.getLimit());
 		}
 		TupleExpr rowRoot = root;
 		QueryEvaluationStep compiled = strategy.withValuePositions(positions, () -> {
@@ -489,8 +497,8 @@ final class NativeSealedProjection {
 		if (!(rows.source instanceof SyntheticValueSource carrier) || carrier.delegate != source)
 			return why.no(Refusal.PLAN_OUTPUT);
 		TupleExpr observer = expression instanceof QueryRoot queryRoot ? queryRoot.getArg() : expression;
-		boolean witnessEligible = storeIds && innerOrder == null && observer instanceof Distinct distinct
-				&& distinct.getArg() == projection
+		boolean witnessEligible = storeIds && innerOrder == null && innerSlice == null
+				&& observer instanceof Distinct distinct && distinct.getArg() == projection
 				&& rows.arg instanceof MultiJoinPlan join && join.filters.length == 0
 				&& Arrays.stream(join.children).allMatch(PatternPlan.class::isInstance);
 		RowProjection output = new RowProjection(names, targets, demanded, rows.sourceSlots, rows.layout, source,
