@@ -23,6 +23,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -34,6 +35,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -272,6 +274,11 @@ class LmdbNativeAdvisoryLearnerTest {
 		return repository;
 	}
 
+	/** A run whose access source is replaced while it opens is no evidence for the price that was quoted. */
+	private static void awaitBackgroundWork(SailRepository repository) throws Exception {
+		LmdbTestUtil.awaitBackgroundMaintenance((LmdbStore) repository.getSail(), 60, TimeUnit.SECONDS);
+	}
+
 	private static void load(SailRepository repository) {
 		ValueFactory vf = SimpleValueFactory.getInstance();
 		try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -358,6 +365,7 @@ class LmdbNativeAdvisoryLearnerTest {
 		assertThat(samples(directory)).as("a LIMIT that stops early is not a complete run").isZero();
 
 		repository = store(directory);
+		awaitBackgroundWork(repository);
 		try {
 			for (int run = 0; run < 5; run++) {
 				assertThat(drain(repository, FULL_RUN)).isEqualTo(200L);
@@ -369,6 +377,7 @@ class LmdbNativeAdvisoryLearnerTest {
 		long afterFirstRestart = samples(directory);
 
 		repository = store(directory);
+		awaitBackgroundWork(repository);
 		try {
 			assertThat(drain(repository, FULL_RUN)).isEqualTo(200L);
 		} finally {

@@ -22,6 +22,7 @@ import java.io.File;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
@@ -270,6 +271,10 @@ class LmdbFiniteProbeExactnessLabelTest {
 	 */
 	private static CascadesPlan planInOwnedRead(LmdbStore store, TupleExpr input, OptimizationGoal goal)
 			throws Exception {
+		// The store publishes its deferred term domains after the first commit, on its own thread. A publication in the
+		// middle of planning ends the current read that the probes belong to, and the planner then prices another
+		// route.
+		LmdbTestUtil.awaitPostReadyInitialization(store, 60, TimeUnit.SECONDS);
 		LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 				.getEvaluationStatistics();
 		LmdbEstimatorRuntime runtime = statistics.estimatorRuntime();

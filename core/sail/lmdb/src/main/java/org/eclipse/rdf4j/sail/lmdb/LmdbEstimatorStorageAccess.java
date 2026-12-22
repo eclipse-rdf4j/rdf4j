@@ -268,7 +268,14 @@ final class LmdbEstimatorStorageAccess {
 			return snapshotReadRowsQualified(subject, predicate, object, context, repeatedComponentPairMask, selection,
 					ownedView);
 		}
-		if (selection.population() != LmdbFrontierReadPopulation.STORE_DEFAULTS
+		LmdbFrontierReadPopulation population = selection.population();
+		int planes = selection.planeMask();
+		if (planes == 0 || !selection.isCurrent()) {
+			// Both answers depend on a current read, and a publication can end that after the check above.
+			return snapshotReadRowsQualified(subject, predicate, object, context, repeatedComponentPairMask, selection,
+					ownedView);
+		}
+		if (population != LmdbFrontierReadPopulation.STORE_DEFAULTS
 				|| ownedView != null && !selection.ownsAdmittedView(ownedView)) {
 			return null;
 		}
@@ -278,7 +285,6 @@ final class LmdbEstimatorStorageAccess {
 				|| org.eclipse.rdf4j.model.vocabulary.SESAME.NIL.equals(context)) {
 			return null;
 		}
-		int planes = selection.planeMask();
 		if (statistics != null && statisticsMode != FrontierEstimatorMode.OFF) {
 			FrontierLeafProbe probe = LmdbFrontierProbeFactory.probe(valueStore, subject, predicate, object, context,
 					planes, repeatedComponentPairMask);

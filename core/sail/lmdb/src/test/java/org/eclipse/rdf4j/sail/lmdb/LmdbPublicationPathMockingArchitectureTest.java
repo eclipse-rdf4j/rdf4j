@@ -32,8 +32,8 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 
 /**
- * Guards the zero-allocation runtime feedback publication path against Mockito instrumentation leaking across test
- * classes.
+ * Guards the zero-allocation runtime feedback publication path, and the per-row paths whose allocation a test measures,
+ * against Mockito instrumentation leaking across test classes.
  * <p>
  * Mockito's inline mock maker retransforms the bytecode of every class it mocks or spies (and of that class's
  * supertypes) for the rest of the forked test JVM. From then on every call on an ordinary instance of that class first
@@ -59,6 +59,13 @@ class LmdbPublicationPathMockingArchitectureTest {
 			"RuntimeFeedbackTarget",
 			"InvocationAggregateView");
 
+	/**
+	 * Classes that a native operator calls once per row and whose allocation a test measures
+	 * ({@code LmdbNativeRootPipelineTest#variableOnlyFullSortKeepsAllocationGrowthWithinCompactBufferBudget}): a full
+	 * sort asks the scope for each row whether it tracks solution occurrences.
+	 */
+	static final List<String> ROW_PATH_TYPES = List.of("BlankNodeAllocationScope");
+
 	private static final String MOCKING_CALL = "(?<![\\w$])(?:Mockito\\s*\\.\\s*)?(?:mock|spy|mockStatic|mockConstruction"
 			+ "|mockConstructionWithAnswer)\\s*\\(";
 	private static final String TYPE_ARGUMENTS = "(?:\\s*<[^;{}()]*>)?";
@@ -79,8 +86,8 @@ class LmdbPublicationPathMockingArchitectureTest {
 			}
 		}
 		assertEquals(List.of(), violations,
-				"Mockito mocks/spies of publication-path classes retransform them for the whole test JVM and make "
-						+ "runtime feedback publication allocate in every later test; use a package-private "
+				"Mockito mocks/spies of publication-path and row-path classes retransform them for the whole test JVM "
+						+ "and make each call on them allocate in every later test; use a package-private "
 						+ "observer hook or a hand-written subclass instead");
 	}
 
@@ -96,6 +103,7 @@ class LmdbPublicationPathMockingArchitectureTest {
 		assertDetected("@Spy private final PlanLifecycleStore lifecycle = new PlanLifecycleStore();");
 		assertDetected("void test(@Mock RuntimeFeedbackTarget target) {}");
 		assertDetected("FrontierLearningModel model = spy(new FrontierLearningModel());");
+		assertDetected("var allocation = spy(new BlankNodeAllocationScope());");
 		assertDetected("var accumulator = (RuntimeFeedbackAccumulator) spy(accumulator());");
 		assertDetected("try (var mocked = mockConstruction(PlanLifecycleStore.class)) {}");
 		assertDetected("List<InvocationAggregateView> views = List.of(mock(InvocationAggregateView.class));");
@@ -110,9 +118,13 @@ class LmdbPublicationPathMockingArchitectureTest {
 		assertNotDetected("LmdbOperatorFeedbackStats stats = open();\nverify(stats).reset();");
 	}
 
+	private static List<String> guardedTypes() {
+		return Stream.concat(PUBLICATION_PATH_TYPES.stream(), ROW_PATH_TYPES.stream()).toList();
+	}
+
 	static List<String> findPublicationPathMocking(String source) {
 		String code = stripCommentsAndLiterals(source);
-		String type = "\\b(?:[\\w$]+\\s*\\.\\s*)*(" + String.join("|", PUBLICATION_PATH_TYPES) + ")\\b";
+		String type = "\\b(?:[\\w$]+\\s*\\.\\s*)*(" + String.join("|", guardedTypes()) + ")\\b";
 		Set<String> findings = new LinkedHashSet<>();
 
 		collect(findings, code, MOCKING_CALL + "\\s*" + type + "\\s*\\.\\s*class\\b", "mocks %s.class");

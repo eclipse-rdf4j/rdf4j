@@ -33,6 +33,8 @@ import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment.RepeatableBindingSetSource;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -61,6 +63,39 @@ class LmdbValuesCacheOwnershipBoundaryTest {
 		assertSame(callerRows, source.getBindingSets());
 		assertSame(row, callerRows.getFirst());
 		assertSame(value, row.getValue("value"));
+	}
+
+	/**
+	 * Named-graph quad access and the costing of GRAPH joins read VALUES rows only from a source marked as repeatable.
+	 * A cached plan whose copy lost the marker is executed with another, far more expensive join than the plan it is a
+	 * copy of.
+	 */
+	@Test
+	void copiedValuesAreRepeatableExactlyWhenTheirSourceIs() {
+		BindingSet row = new ListBindingSet(List.of("value"), VF.createLiteral("ordinary"));
+		BindingSetAssignment marked = assignment(BindingSetAssignment.snapshotBindingSets(List.of(row)));
+		BindingSetAssignment template = (BindingSetAssignment) LmdbCacheValueCopies.CODEC.prepareCacheSource(marked);
+		assertInstanceOf(RepeatableBindingSetSource.class, template.getBindingSets());
+		assertEquals(marked, template);
+		BindingSetAssignment leased = (BindingSetAssignment) LmdbCacheValueCopies.copyForExecution(template);
+		assertInstanceOf(RepeatableBindingSetSource.class, leased.getBindingSets());
+		assertEquals(marked, leased);
+
+		BindingSetAssignment unmarked = assignment(List.of(row));
+		assertFalse(((BindingSetAssignment) LmdbCacheValueCopies.CODEC.prepareCacheSource(unmarked))
+				.getBindingSets() instanceof RepeatableBindingSetSource);
+	}
+
+	@Test
+	void aResultCacheKeyLeavesTheEvaluatedValuesRepeatable() {
+		BindingSet row = new ListBindingSet(List.of("value"), VF.createLiteral("ordinary"));
+		BindingSetAssignment marked = assignment(BindingSetAssignment.snapshotBindingSets(List.of(row)));
+		assertNotNull(LmdbQueryResultCache.Key.prepare(marked, null, EmptyBindingSet.getInstance(), false));
+		assertInstanceOf(RepeatableBindingSetSource.class, marked.getBindingSets());
+
+		BindingSetAssignment unmarked = assignment(List.of(row));
+		assertNotNull(LmdbQueryResultCache.Key.prepare(unmarked, null, EmptyBindingSet.getInstance(), false));
+		assertFalse(unmarked.getBindingSets() instanceof RepeatableBindingSetSource);
 	}
 
 	@Test

@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Value;
@@ -32,13 +33,18 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
+// A plan whose search the 2 ms wall clock stopped is planned again, not served from the cache: the work clock makes the
+// search outcome independent of the speed of the machine.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbCurrentAliasCacheIdentityTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void exactPreparedCacheRetainsTheCurrentVisibleValue(boolean trusted, @TempDir Path directory) {
+	void exactPreparedCacheRetainsTheCurrentVisibleValue(boolean trusted, @TempDir Path directory)
+			throws Exception {
 		Object origin = new Object();
 		BNode first = trusted ? remote("current-a-", origin) : VF.createBNode("current-a");
 		BNode second = trusted ? remote("current-b-", origin) : VF.createBNode("current-b");
@@ -46,18 +52,24 @@ class LmdbCurrentAliasCacheIdentityTest {
 		if (trusted) {
 			assertTrue(RemoteBNode.sameTrustedIdentity((RemoteBNode) first, (RemoteBNode) second));
 		}
-		SailRepository repository = new SailRepository(new LmdbStore(directory.toFile()));
+		LmdbStore store = new LmdbStore(directory.toFile());
+		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try (var connection = repository.getConnection()) {
 			connection.add(VF.createIRI("urn:current:s"), VF.createIRI("urn:current:p"), VF.createLiteral("left"));
 			connection.add(VF.createIRI("urn:current:s"), VF.createIRI("urn:current:q"), VF.createLiteral("right"));
+			// The store publishes deferred term domains on its own thread after the first commit. A plan made before
+			// that
+			// is planned again after it.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 60, TimeUnit.SECONDS);
 			TupleQuery query = connection.prepareTupleQuery("SELECT ?value WHERE { "
 					+ "?s <urn:current:p> ?o . ?s <urn:current:q> ?other . BIND(?input AS ?value) }");
 			query.setBinding("input", first);
 			assertCurrentValue(query, first, trusted);
 			TupleExpr warmed = (TupleExpr) query.explain(Explanation.Level.Optimized).tupleExpr();
 			assertEquals("true", warmed.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"),
-					"the same prepared input must prove the real native cache route before rebinding");
+					"the same prepared input must prove the real native cache route before rebinding: "
+							+ warmed.getStringMetricsPlanned());
 			for (BNode current : List.of(second, first, second)) {
 				query.setBinding("input", current);
 				assertCurrentValue(query, current, trusted);

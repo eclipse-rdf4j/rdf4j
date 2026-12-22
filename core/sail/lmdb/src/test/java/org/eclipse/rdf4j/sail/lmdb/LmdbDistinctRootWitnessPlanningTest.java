@@ -110,7 +110,8 @@ class LmdbDistinctRootWitnessPlanningTest {
 			assertThat(count(distinct)).isEqualTo(32);
 			var plan = group(distinct, Explanation.Level.Optimized);
 			assertThat(plan.getStringMetricPlanned("optimizer.nativeGroupPricedArms"))
-					.as("GROUP must price first-witness traversal together with its ordinary input")
+					.as("GROUP must price first-witness traversal together with its ordinary input%n%s%n%s%n%s",
+							store.getStartupStatus(), plan.getStringMetricsPlanned(), plan)
 					.contains(WITNESS, "nestedLoop");
 			var executed = group(distinct, Explanation.Level.Telemetry);
 			assertThat(executed.getStringMetricActual("nativeBoundPlanningOffers")).contains(WITNESS);

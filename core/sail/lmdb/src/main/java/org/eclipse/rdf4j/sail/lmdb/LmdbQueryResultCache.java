@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment.RepeatableBindingSetSource;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -62,7 +63,10 @@ final class LmdbQueryResultCache {
 					for (BindingSet row : assignment.getBindingSets()) {
 						rows.add(row == null ? null : BindingSetSnapshots.copyOf(row));
 					}
-					assignment.setBindingSets(rows);
+					// The evaluation reads these rows too, and some GRAPH plans only accept a marked source.
+					assignment.setBindingSets(assignment.getBindingSets() instanceof RepeatableBindingSetSource
+							? BindingSetAssignment.snapshotBindingSets(rows)
+							: rows);
 				}
 			});
 			return of(expression, dataset, bindings, includeInferred);

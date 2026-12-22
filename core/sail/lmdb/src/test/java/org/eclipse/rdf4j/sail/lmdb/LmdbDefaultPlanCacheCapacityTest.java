@@ -91,7 +91,8 @@ class LmdbDefaultPlanCacheCapacityTest {
 					hit = root.getArg().getStringMetricPlanned("optimizer.pipelinePlanCacheHit");
 				}
 				if (!"true".equals(hit)) {
-					plannedAgain.add(text);
+					TupleExpr metrics = plan instanceof QueryRoot root ? root.getArg() : plan;
+					plannedAgain.add(text + " " + metrics.getStringMetricsPlanned());
 				}
 			}
 			assertEquals(List.of(), plannedAgain, plannedAgain.size() + " of " + SHAPES + " shapes were planned again");

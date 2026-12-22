@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.algebra.Avg;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment.RepeatableBindingSetSource;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Coalesce;
 import org.eclipse.rdf4j.query.algebra.Compare;
@@ -489,7 +490,11 @@ public final class LmdbCacheValueCopies {
 					}
 					rows.add(new ListBindingSet(names, rowValues));
 				}
-				List<BindingSet> copiedRows = List.copyOf(rows);
+				// A source that declared itself repeatable must still say so in the copy. Named-graph quad access and
+				// the costing of GRAPH joins refuse unmarked rows, so a cached plan would run another join.
+				List<BindingSet> copiedRows = assignment.getBindingSets() instanceof RepeatableBindingSetSource
+						? BindingSetAssignment.snapshotBindingSets(rows)
+						: List.copyOf(rows);
 				BindingSetAssignment copiedAssignment = (BindingSetAssignment) target;
 				copiedAssignment.setBindingSets(copiedRows);
 				if (copiedRows.isEmpty()) {
@@ -821,7 +826,8 @@ public final class LmdbCacheValueCopies {
 				names(account, value.getPossibleBindingNames());
 				names(account, value.getAssuredBindingNames());
 				Collection<?> rows = (Collection<?>) value.getBindingSets();
-				account.add(rows, 48L + 8L * rows.size());
+				// A repeatable snapshot is a list in two wrappers.
+				account.add(rows, (rows instanceof RepeatableBindingSetSource ? 112L : 48L) + 8L * rows.size());
 				for (BindingSet row : value.getBindingSets()) {
 					// Our private ListBindingSet owns name/value lists, their vectors, and a bounded lazy names set.
 					account.add(row, 384L + 96L * row.getBindingNames().size());

@@ -101,6 +101,9 @@ public class LmdbNativeCorrelatedBodyQuoteTest {
 		}
 	}
 
+	/** Encounters whose condition has one of the two codes of the IN filter. */
+	private static final double IN_DOMAIN_TESTS = 2000D;
+
 	private static final String COUNT_MINUS = "PREFIX ex: <" + EX + ">\n"
 			+ "SELECT (COUNT(DISTINCT ?enc) AS ?count) WHERE {\n"
 			+ "  ?enc a ex:Encounter ; ex:hasCondition ?cond .\n"
@@ -178,7 +181,11 @@ public class LmdbNativeCorrelatedBodyQuoteTest {
 		String kernel = features.containsKey("irKernel") ? "irKernel" : "irKernelInterpreted";
 		assertThat(features).as("a kernel at the same decision: %s", features).containsKey(kernel);
 		assertThat(features.get(kernel).getOrDefault("BRANCH_OPEN", 0D)).isZero();
-		assertThat(features.get(kernel).getOrDefault("MEMBERSHIP_TEST", 0D)).isZero();
+		// The kernel reads the code of each condition once and tests it against the IN values: one domain test for each
+		// of
+		// the 2,000 rows. A memo lookup for each row, as the sequential path has, would come on top of these.
+		assertThat(features.get(kernel).getOrDefault("MEMBERSHIP_TEST", 0D)).as("kernel: %s", features)
+				.isEqualTo(IN_DOMAIN_TESTS);
 		assertThat(costs.get("nestedLoop")).as("prices: %s", costs).isGreaterThanOrEqualTo(1.2D * costs.get(kernel));
 	}
 
@@ -199,7 +206,11 @@ public class LmdbNativeCorrelatedBodyQuoteTest {
 		assertThat(features.get(kernel).getOrDefault("INDEX_SEEK", 0D)).as("kernel: %s", features)
 				.isGreaterThan(0D);
 		assertThat(features.get(kernel).getOrDefault("BRANCH_OPEN", 0D)).isZero();
-		assertThat(features.get(kernel).getOrDefault("MEMBERSHIP_TEST", 0D)).isZero();
+		// The kernel reads the code of each condition once and tests it against the IN values: one domain test for each
+		// of
+		// the 2,000 rows. A memo lookup for each row, as the sequential path has, would come on top of these.
+		assertThat(features.get(kernel).getOrDefault("MEMBERSHIP_TEST", 0D)).as("kernel: %s", features)
+				.isEqualTo(IN_DOMAIN_TESTS);
 		assertThat(costs.get("nestedLoop")).as("prices: %s", costs).isGreaterThanOrEqualTo(1.2D * costs.get(kernel));
 		// the ordered DISTINCT groups, where offered, drain the same input sequentially: never a flat row count
 		// without its access work

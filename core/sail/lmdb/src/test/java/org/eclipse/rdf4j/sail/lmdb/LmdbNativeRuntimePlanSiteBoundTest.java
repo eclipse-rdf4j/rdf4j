@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -98,9 +99,10 @@ class LmdbNativeRuntimePlanSiteBoundTest {
 		}
 	}
 
-	private static SailRepository repository(File directory, int properties) {
-		SailRepository repository = new SailRepository(new LmdbStore(directory,
-				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)));
+	private static SailRepository repository(File directory, int properties) throws Exception {
+		LmdbStore store = new LmdbStore(directory,
+				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true));
+		SailRepository repository = new SailRepository(store);
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			connection.begin(IsolationLevels.NONE);
 			ThemeDataSetGenerator.generateRealEstate(ThemeDataSetGenerator.realEstateConfig()
@@ -110,6 +112,8 @@ class LmdbNativeRuntimePlanSiteBoundTest {
 					.withAmenityCount(60), new RDFInserter(connection));
 			connection.commit();
 		}
+		// Both stores are compared in the same state: with the statistics and the adjacency index of the loaded data.
+		LmdbTestUtil.awaitBackgroundMaintenance(store, 120, TimeUnit.SECONDS);
 		return repository;
 	}
 }
