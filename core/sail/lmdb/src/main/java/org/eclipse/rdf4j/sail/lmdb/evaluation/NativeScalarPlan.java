@@ -517,7 +517,7 @@ final class NativeScalarPlan {
 				return false;
 			}
 			field = candidate;
-			if (key >= 0 && key <= field.maximumKey()) {
+			if (key >= field.minimumKey() && key <= field.maximumKey()) {
 				if (field.maximumKey() < Long.SIZE) {
 					members |= 1L << key;
 				} else {
@@ -619,6 +619,12 @@ final class NativeScalarPlan {
 		if ("TZ".equals(uri)) {
 			return CalendarField.TZ;
 		}
+		if (DTF.epoch.stringValue().equals(uri)) {
+			return CalendarField.EPOCH;
+		}
+		if (DTF.epochMillis.stringValue().equals(uri)) {
+			return CalendarField.EPOCH_MILLIS;
+		}
 		if (DTF.dayOfWeek.stringValue().equals(uri)) {
 			return CalendarField.DAY_OF_WEEK;
 		}
@@ -680,8 +686,9 @@ final class NativeScalarPlan {
 			return null;
 		}
 		var value = LmdbNativeValueCodec.fromValue(constant);
+		int scale = field == CalendarField.SECONDS || field == CalendarField.EPOCH ? 3 : 0;
 		return value.error() || !value.numeric() || value.floatingValue() != null ? null
-				: LmdbNativePredicateProof.fixedCut(field == CalendarField.SECONDS ? 3 : 0, op, value.decimalValue());
+				: LmdbNativePredicateProof.fixedCut(scale, op, value.decimalValue());
 	}
 
 	enum IntegerTransform {

@@ -64,6 +64,24 @@ public final class KernelRuntime {
 		return month <= 2 ? ordinal : ordinal - (leap((int) bits & 8191) ? 1 : 2);
 	}
 
+	/** Millisecond key for dtf:epoch and dtf:epochMillis on a validated packed date or date-time. */
+	@InternalUseOnly
+	public static long packedEpochMillis(long id) {
+		long bits = ValueIds.getValue(id);
+		int prior = ((int) bits & 8191) - 1;
+		// Days before the year, plus the one-based ordinal. 1970-01-01 is ordinal 719163.
+		int days = prior * 365 + prior / 4 - prior / 100 + prior / 400 + packedDayOfYear(bits) - 719163;
+		int zone = (int) (bits >>> 49) & 127;
+		// Only these epoch functions interpret a missing timezone as UTC.
+		long midnight = days * 86400000L - (zone == 127 ? 0 : (zone - 64) * 900000L);
+		if (ValueIds.getIdType(id) == ValueIds.T_DATE) {
+			return midnight;
+		}
+		int fraction = (int) (bits >>> 39) & 1023;
+		return midnight + ((bits >>> 22) & 31) * 3600000L + ((bits >>> 27) & 63) * 60000L
+				+ ((bits >>> 33) & 63) * 1000L + (fraction < 1000 ? fraction : 0);
+	}
+
 	private static boolean leap(int year) {
 		return (year & 3) == 0 && (year % 100 != 0 || year % 400 == 0);
 	}

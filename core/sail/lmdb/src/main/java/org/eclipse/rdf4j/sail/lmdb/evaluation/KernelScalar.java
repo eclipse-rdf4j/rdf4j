@@ -210,13 +210,16 @@ final class KernelScalar {
 		QUARTER(4),
 		DAY_OF_WEEK(7),
 		DAY_OF_YEAR(366),
-		WEEK(53);
+		WEEK(53),
+		// Signed milliseconds for years 1 through 8191, including the largest timezone offset.
+		EPOCH(1L << 48),
+		EPOCH_MILLIS(1L << 48);
 
 		private final int shift;
 		private final int mask;
-		private final int maximum;
+		private final long maximum;
 
-		CalendarField(int maximum) {
+		CalendarField(long maximum) {
 			this.shift = -1;
 			this.mask = 0;
 			this.maximum = maximum;
@@ -228,13 +231,18 @@ final class KernelScalar {
 			this.maximum = mask;
 		}
 
-		int maximumKey() {
+		long minimumKey() {
+			return this == EPOCH || this == EPOCH_MILLIS ? -maximum : 0;
+		}
+
+		long maximumKey() {
 			return this == SECONDS ? mask * 1000 + 999 : maximum;
 		}
 
 		long extract(long id) {
 			if (shift < 0) {
 				return switch (this) {
+				case EPOCH, EPOCH_MILLIS -> KernelRuntime.packedEpochMillis(id);
 				case DAY_OF_YEAR -> KernelRuntime.packedDayOfYear(id >>> 7);
 				case DAY_OF_WEEK -> KernelRuntime.packedDayOfWeek(id >>> 7);
 				case WEEK -> KernelRuntime.packedIsoWeek(id >>> 7);
@@ -254,6 +262,7 @@ final class KernelScalar {
 		String expression() {
 			if (shift < 0) {
 				return switch (this) {
+				case EPOCH, EPOCH_MILLIS -> "KernelRuntime.packedEpochMillis(a0)";
 				case DAY_OF_YEAR -> "KernelRuntime.packedDayOfYear(a0 >>> 7)";
 				case DAY_OF_WEEK -> "KernelRuntime.packedDayOfWeek(a0 >>> 7)";
 				case WEEK -> "KernelRuntime.packedIsoWeek(a0 >>> 7)";

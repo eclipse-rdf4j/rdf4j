@@ -1009,7 +1009,8 @@ class LmdbNativeKernelIrEmitterTest {
 			long bits = date.getYear() | (long) date.getMonthValue() << 13 | (long) date.getDayOfMonth() << 17
 					| 1023L << 39 | 64L << 49;
 			long id = ValueIds.createId(ValueIds.T_DATETIME, bits);
-			if (KernelScalar.CalendarField.QUARTER.extract(id) != date.get(IsoFields.QUARTER_OF_YEAR)
+			if (KernelScalar.CalendarField.EPOCH_MILLIS.extract(id) != date.toEpochDay() * 86400000L
+					|| KernelScalar.CalendarField.QUARTER.extract(id) != date.get(IsoFields.QUARTER_OF_YEAR)
 					|| KernelScalar.CalendarField.DAY_OF_YEAR.extract(id) != date.getDayOfYear()
 					|| KernelScalar.CalendarField.DAY_OF_WEEK.extract(id) != date.getDayOfWeek().getValue()
 					|| KernelScalar.CalendarField.WEEK.extract(id) != date.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR)) {
@@ -1024,7 +1025,8 @@ class LmdbNativeKernelIrEmitterTest {
 		long bits = 2021L | 1L << 13 | 1L << 17 | 1023L << 39 | 64L << 49;
 		long id = ValueIds.createId(ValueIds.T_DATETIMESTAMP, bits);
 		for (var field : List.of(KernelScalar.CalendarField.WEEK, KernelScalar.CalendarField.DAY_OF_YEAR,
-				KernelScalar.CalendarField.DAY_OF_WEEK, KernelScalar.CalendarField.QUARTER)) {
+				KernelScalar.CalendarField.DAY_OF_WEEK, KernelScalar.CalendarField.QUARTER,
+				KernelScalar.CalendarField.EPOCH, KernelScalar.CalendarField.EPOCH_MILLIS)) {
 			var instruction = new KernelScalar.PackedField(field, CompareOp.EQ, false, 0, -1);
 			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
 			var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));

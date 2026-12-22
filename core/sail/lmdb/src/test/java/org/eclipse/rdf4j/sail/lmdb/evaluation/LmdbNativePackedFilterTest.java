@@ -660,6 +660,67 @@ class LmdbNativePackedFilterTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void epochFiltersFuseSignedMillisecondsAcrossStrategies(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var s = VF.createIRI("urn:s");
+		var p = VF.createIRI("urn:when");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (String label : List.of("1969-12-31T23:59:59.999Z", "1970-01-01T05:30:00+05:30",
+						"1970-01-01T00:00:00.001", "2000-02-29T18:00:00-03:30")) {
+					con.add(s, p, VF.createLiteral(label, CoreDatatype.XSD.DATETIME));
+				}
+				con.add(s, p, VF.createLiteral("1969-12-31T23:59:59.999Z", CoreDatatype.XSD.DATETIME),
+						VF.createIRI("urn:g"));
+				con.add(s, p, VF.createLiteral("1970-01-01", CoreDatatype.XSD.DATE));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String millis = "<" + DTF.epochMillis + ">(?o)";
+			String seconds = "<" + DTF.epoch + ">(?o)";
+			for (String filter : List.of(millis + " < 0", "-0.0005 >= " + seconds,
+					seconds + " IN (-0.001,0,0.001,0.0015)", millis + " NOT IN (-1,1)",
+					millis + " >= -0.5", seconds + " = 0.0005", seconds + " > 951859799.999")) {
+				for (String strategy : List.of("irKernel", "irKernelInterpreted", "batch", "nestedLoop", "count",
+						"irAggregate", "irAggregateInterpreted")) {
+					boolean count = strategy.equals("count");
+					String text = (count || strategy.startsWith("irAggregate")
+							? "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)"
+							: "SELECT ?s ?o")
+							+ " WHERE { ?s <urn:when> ?o FILTER (" + filter + ") }";
+					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+					if (!count) {
+						query.setForcedLmdbExecutionStrategy(strategy);
+					}
+					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+						assertThat(QueryResults.asList(a)).as("%s %s", strategy, filter)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					String plan = query.explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan).as("%s %s", strategy, filter)
+							.contains(count ? "calendarFusedRootsActual=5" : "calendarFusedValuesActual=");
+					if (strategy.startsWith("ir")) {
+						assertThat(plan).contains("calendarDirectComparisonsActual=", "nativeExecutionPath=" + strategy)
+								.doesNotContain("nativeExecutionPath=" + strategy + "Interpreted");
+					}
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void calendarFieldsFuseWithoutNormalizingTheTimezone(@TempDir File directory) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
@@ -735,7 +796,8 @@ class LmdbNativePackedFilterTest {
 			}
 			for (String filter : List.of("TZ(?o) IN ('Z', 1 / 0)", "TZ(?o) = 'Z'@en",
 					"TZ(<http://www.w3.org/2001/XMLSchema#date>(?o)) = '-00:00'",
-					"<" + DTF.dayOfWeek + ">(?o) = 2E0",
+					"<" + DTF.dayOfWeek + ">(?o) = 2E0", "<" + DTF.epoch + ">(?o) >= 1E0",
+					"<" + DTF.epochMillis + ">(?o) IN (1, 1 / 0)",
 					"<" + DTF.week + ">(?o) IN (1, 1 / 0)", "YEAR(?o) = 2020E0", "MONTH(?o) NOT IN (2, \"invalid\")",
 					"YEAR(?o) IN (1000,1100,1200,1300,1400,1500,1600,1700,2020)",
 					"YEAR(?o) NOT IN (2020, 2019, 2018, 2017, 2024E0)",
@@ -772,6 +834,7 @@ class LmdbNativePackedFilterTest {
 				}
 				for (String filter : List.of("YEAR(?o) = 2020", "!(HOURS(?o) = 12)",
 						"YEAR(?o) IN (2019,2020)", "TZ(?o) != 'Z'", "<" + DTF.week + ">(?o) = 1",
+						"<" + DTF.epoch + ">(?o) > 1577836800.001", "<" + DTF.epochMillis + ">(?o) >= 0",
 						"SECONDS(?o) NOT IN (15.250,15.251)")) {
 					String text = "SELECT ?o WHERE { ?s <urn:when> ?o FILTER (" + filter + ") }";
 					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
