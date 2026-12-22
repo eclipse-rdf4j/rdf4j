@@ -84,13 +84,19 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			var ordered = vf.createIRI("urn:ordered");
 			var repeated = vf.createIRI("urn:repeated");
+			var scattered = vf.createIRI("urn:scattered");
 			for (int i = 0; i < 32768; i++) {
 				var item = vf.createIRI("urn:ordered-" + i);
 				actual.add(item, type, ordered);
 				var duplicate = vf.createIRI("urn:repeated-" + i);
 				actual.add(duplicate, type, repeated);
+				var distinct = vf.createIRI("urn:scattered-" + i);
+				actual.add(distinct, type, scattered);
 				for (int k = 0; k < 4; k++) {
 					int index = i * 4 + k;
+					// An odd multiplier permutes the existing dictionary IDs without any reuse.
+					int shuffled = (index * 7919) & 262143;
+					actual.add(distinct, label, vf.createLiteral("common unrelated " + shuffled, "en"));
 					String prefix = index % 16 == 0 ? "common " : "Company ";
 					actual.add(item, label, vf.createLiteral(prefix + index, "en"));
 					actual.add(duplicate, label, vf.createLiteral(prefix + (index % 4096), "en"));
@@ -118,6 +124,10 @@ class LmdbNativeValueRunAggregateTest {
 			String local = query.replace("<urn:company>", "<urn:ordered>");
 			assertThat(languageCount(actual, local)).isEqualTo(8192);
 			assertThat(actual.prepareTupleQuery(local).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("joinedLabelBatchesActual=");
+			String dispersed = query.replace("<urn:company>", "<urn:scattered>");
+			assertThat(languageCount(actual, dispersed)).isEqualTo(131072);
+			assertThat(actual.prepareTupleQuery(dispersed).explain(Explanation.Level.Telemetry).toString())
 					.doesNotContain("joinedLabelBatchesActual=");
 			String fanout = query.replace("<urn:company>", "<urn:hub>");
 			assertThat(languageCount(actual, fanout)).isEqualTo(524288);
