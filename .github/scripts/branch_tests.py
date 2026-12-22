@@ -27,6 +27,10 @@ BUILD_PROBLEMS = re.compile(
     r'There was an error in the forked process|BUILD FAILURE|Could not resolve dependencies|OutOfMemoryError')
 REACTOR_PROBLEM = re.compile(r'\[INFO\] .*\.{3,} (FAILURE|SKIPPED)')
 BUILD_FAILED = re.compile(r'BUILD FAILURE|\[INFO\] .*\.{3,} FAILURE')
+# A fork that was killed or crashed leaves no report for its tests, and with --fail-never the reactor still says SUCCESS.
+FORK_PROBLEM = re.compile(
+    r'COMPILATION ERROR|The forked VM terminated|There was a timeout|Crashed tests|'
+    r'There was an error in the forked process|OutOfMemoryError')
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 MAX_COPIED_CLASSES = 400
 
@@ -103,7 +107,7 @@ def report(job, exit_file, maven_log, out_dir):
     tests, flaky, failed, files = read_reports()
     # With --fail-never Maven exits with 0 after a failed module: the log says whether the build failed.
     problems = build_problems(maven_log)
-    broken = maven_exit != 0 or any(BUILD_FAILED.search(line) for line in problems)
+    broken = maven_exit != 0 or any(BUILD_FAILED.search(line) or FORK_PROBLEM.search(line) for line in problems)
     if not broken:
         problems = []
     os.makedirs(out_dir, exist_ok=True)
