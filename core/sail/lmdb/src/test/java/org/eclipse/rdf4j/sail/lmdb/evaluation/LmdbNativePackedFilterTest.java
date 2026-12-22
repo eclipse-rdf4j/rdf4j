@@ -141,7 +141,8 @@ class LmdbNativePackedFilterTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "decimal", "integerDecimal", "decimalInteger", "boolean", "float", "double", "floatDouble",
-			"integerFloat", "floatInteger", "integerDouble", "doubleInteger", "date", "dateTime", "stamp",
+			"integerFloat", "floatInteger", "integerDouble", "doubleInteger", "decimalFloat", "floatDecimal",
+			"decimalDouble", "doubleDecimal", "date", "dateTime", "stamp",
 			"zonedDateTime",
 			"zonedStamp", "string" })
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
@@ -183,6 +184,21 @@ class LmdbNativePackedFilterTest {
 					case "decimal" -> List.of(VF.createLiteral(new BigDecimal("-987654321.1")),
 							VF.createLiteral(new BigDecimal("1.2")), VF.createLiteral(new BigDecimal("1.2000")),
 							VF.createLiteral(new BigDecimal("1.1999")));
+					case "decimalFloat", "floatDecimal", "decimalDouble", "doubleDecimal" -> {
+						if (family.startsWith("decimal") == p.equals(left)) {
+							yield List.of("-14073748835532.8", "-1.0", "0.0", "0.0001", "0.1", "1.20", "1.2000",
+									"16777217.0001", "14073748835532.7")
+									.stream()
+									.map(x -> VF.createLiteral(new BigDecimal(x)))
+									.toList();
+						}
+						boolean single = family.equals("decimalFloat") || family.equals("floatDecimal");
+						yield List.of(-14073748835532.8, -1.0, single ? -0.0 : Double.MIN_VALUE, 0.0, 0.0001,
+								0.1, 1.2, 0x1p24, 14073748835532.7, Double.POSITIVE_INFINITY, Double.NaN)
+								.stream()
+								.map(x -> single ? VF.createLiteral(x.floatValue()) : VF.createLiteral(x.doubleValue()))
+								.toList();
+					}
 					case "integerFloat", "floatInteger", "integerDouble", "doubleInteger" -> {
 						boolean integer = family.startsWith("integer") == p.equals(left);
 						if (integer) {
@@ -306,7 +322,8 @@ class LmdbNativePackedFilterTest {
 			}
 			var exception = switch (family) {
 			case "boolean" -> VF.createLiteral("invalid", CoreDatatype.XSD.BOOLEAN);
-			case "integerDecimal", "decimalInteger" -> VF.createLiteral(new BigDecimal("1.00001"));
+			case "decimalFloat", "floatDecimal", "decimalDouble", "doubleDecimal", "integerDecimal", "decimalInteger" ->
+				VF.createLiteral(new BigDecimal("1.00001"));
 			case "decimal" -> VF.createLiteral(new BigDecimal("1.20001"));
 			case "float" -> VF.createLiteral(1.0);
 			case "integerFloat", "floatInteger", "integerDouble", "doubleInteger", "double", "floatDouble" ->

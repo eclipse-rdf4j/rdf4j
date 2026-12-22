@@ -113,12 +113,20 @@ final class KernelScalar {
 		}
 
 		private double promoted(int type, long id) {
+			if (type == ValueIds.T_DECIMAL) {
+				double value = PackedDecimal.floatingCoefficient(id);
+				return singlePrecision() ? (float) value : value;
+			}
 			if (type != ValueIds.T_ORD_INTEGER) {
 				return floatingValue(type, id);
 			}
 			// Round directly to the other operand's precision. A double intermediate can change float ties.
 			long value = ValueIds.orderedIntegerValue(id);
-			return firstType == ValueIds.T_FLOAT || secondType == ValueIds.T_FLOAT ? (float) value : (double) value;
+			return singlePrecision() ? (float) value : (double) value;
+		}
+
+		private boolean singlePrecision() {
+			return firstType == ValueIds.T_FLOAT || secondType == ValueIds.T_FLOAT;
 		}
 
 		private long key(int type, long id) {
@@ -149,6 +157,10 @@ final class KernelScalar {
 		private String operand(int type, String id) {
 			if (normalizeZones) {
 				return "KernelRuntime.packedEpochMillis(" + id + ")";
+			}
+			if (type == ValueIds.T_DECIMAL && (floating(firstType) || floating(secondType))) {
+				String value = PackedDecimal.floatingExpression(scales, id);
+				return singlePrecision() ? "((float)" + value + ")" : value;
 			}
 			if (type == ValueIds.T_ORD_INTEGER && (floating(firstType) || floating(secondType))) {
 				// Java binary numeric promotion performs the long-to-float or long-to-double conversion.
@@ -400,8 +412,31 @@ final class KernelScalar {
 					+ index + ")";
 		}
 
+		// Both inputs are exact in binary64. For divisor d <= 10000 and float ulp <= 1, a non-tie
+		// is at least 1/(2d) float ulps from a midpoint. For larger ulps the midpoint is integral,
+		// so the gap is at least 1/d in absolute units, above the division error (<= 2^47 * 2^-53 / d).
+		private static double floatingCoefficient(long id) {
+			return (double) LmdbNativeValueCodec.inlineDecimalCoefficient(id)
+					/ POWERS[LmdbNativeValueCodec.inlineDecimalScale(id)];
+		}
+
+		private static String floatingExpression(int scales, String id) {
+			int first = Integer.numberOfTrailingZeros(scales);
+			String divisor = POWERS[first] + ".0";
+			for (int remaining = scales & (scales - 1); remaining != 0; remaining &= remaining - 1) {
+				int scale = Integer.numberOfTrailingZeros(remaining);
+				divisor = "((" + id + " >>> 7 & 255L) == " + scale + " ? " + POWERS[scale] + ".0 : "
+						+ divisor + ")";
+			}
+			return "(" + rawCoefficient(id) + " / " + divisor + ")";
+		}
+
+		private static String rawCoefficient(String id) {
+			return "((" + id + " >>> 16) ^ -((" + id + " >>> 15) & 1L))";
+		}
+
 		private static String coefficient(int scales, String id) {
-			String coefficient = "((" + id + " >>> 16) ^ -((" + id + " >>> 15) & 1L))";
+			String coefficient = rawCoefficient(id);
 			int target = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales);
 			if (Integer.bitCount(scales) > 1) {
 				String factor = "1";

@@ -918,13 +918,11 @@ final class LmdbNativePredicateProof {
 			if (type == other.type) {
 				return zone == other.zone || dateTime();
 			}
-			return type == ValueIds.T_ORD_INTEGER && other.acceptsInteger()
-					|| other.type == ValueIds.T_ORD_INTEGER && acceptsInteger()
-					|| KernelScalar.floating(type) && KernelScalar.floating(other.type);
+			return numeric() && other.numeric();
 		}
 
-		private boolean acceptsInteger() {
-			return type == ValueIds.T_DECIMAL || KernelScalar.floating(type);
+		private boolean numeric() {
+			return type == ValueIds.T_ORD_INTEGER || type == ValueIds.T_DECIMAL || KernelScalar.floating(type);
 		}
 
 		boolean normalizeZones(PairDomain other) {
