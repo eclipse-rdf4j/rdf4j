@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -36,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.junit.jupiter.api.Test;
@@ -45,6 +47,53 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 
 final class LmdbNativePageFilterCursorTest {
+	@ParameterizedTest
+	@ValueSource(strings = { "memory", "uncovered", "hub", "interrupted", "fit" })
+	void preflightJoinedBatchesBeforeReadingValues(String path) {
+		var view = mock(NativeAdjacency.class);
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var batches = new AtomicInteger();
+		when(view.lexicalCandidateBatches(eq("helmet"), eq(true), any())).thenReturn(ids -> {
+			switch (batches.incrementAndGet()) {
+			case 1:
+				ids[0] = 101;
+				return 1;
+			case 2:
+				ids[0] = 102;
+				return path.equals("interrupted") ? -1 : 1;
+			default:
+				return 0;
+			}
+		});
+		when(view.find(101)).thenReturn(1L);
+		when(view.find(102)).thenReturn(path.equals("uncovered") ? NativeAdjacency.NOT_COVERED : 2L);
+		when(view.size(1)).thenReturn(4096L);
+		when(view.size(2)).thenReturn(path.equals("hub") ? 2L : 1L);
+		long budget = path.equals("memory") ? LmdbNativeLexicalCandidates.WORKSPACE_BYTES : 1L << 20;
+		var manager = LmdbQueryMemoryManager.createForTesting(budget, budget);
+		var recipe = new LmdbNativeStringMatcher.Recipe("helmet", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.LOWER);
+		try (var ledger = manager.openQuery();
+				var memory = ledger.reserveIfAvailable(LmdbNativeLexicalCandidates.WORKSPACE_BYTES)) {
+			assertThat(memory).isNotNull();
+			var candidates = LmdbNativeLexicalCandidates.resolve(view, recipe, row, memory, 4097);
+			assertThat(candidates != null).isEqualTo(path.equals("fit"));
+			assertThat(batches.get()).isEqualTo(switch (path) {
+			case "memory" -> 0;
+			case "interrupted" -> 2;
+			default -> 3;
+			});
+			if (path.equals("memory") || path.equals("interrupted")) {
+				verify(view, never()).find(anyLong());
+			} else {
+				verify(view).find(102);
+			}
+		}
+		assertThat(manager.usedBytes()).isZero();
+	}
+
 	@ParameterizedTest
 	@DefaultLocale("en")
 	@ValueSource(strings = { "projection", "join", "batch", "limit", "count", "empty", "uncovered", "oversized",

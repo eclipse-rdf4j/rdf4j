@@ -442,7 +442,7 @@ final class LmdbNativeLexicalPageBounds {
 				if (handle <= 0) {
 					return null;
 				}
-				var candidates = LmdbNativeLexicalCandidates.resolve(labels, recipe, row, false);
+				var candidates = LmdbNativeLexicalCandidates.resolve(labels, recipe, row, memory, check.size(handle));
 				if (candidates == null) {
 					return null;
 				}

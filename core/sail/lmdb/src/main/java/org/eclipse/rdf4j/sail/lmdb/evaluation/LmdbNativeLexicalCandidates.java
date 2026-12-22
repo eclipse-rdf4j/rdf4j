@@ -17,6 +17,7 @@ import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Recipe;
@@ -26,6 +27,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 /** A snapshot-local incoming scan. Postings only select candidates, never establish the FILTER result. */
 final class LmdbNativeLexicalCandidates {
 	private static final int LIMIT = 4096;
+	// At most one MiB of optional ID and handle storage per joined count.
+	private static final int MAX_JOIN_KEYS = (1 << 20) / (2 * Long.BYTES);
 	// Three posting/intersection buffers and one run handle per candidate, with headers.
 	static final long WORKSPACE_BYTES = 4L * LIMIT * Long.BYTES + 256L;
 
@@ -38,7 +41,7 @@ final class LmdbNativeLexicalCandidates {
 
 	private LmdbNativeLexicalCandidates(long[] ids, long[] handles, ToIntFunction<long[]> batches) {
 		this.batches = batches;
-		size = batches == null ? ids.length : 0;
+		size = batches == null ? handles.length : 0;
 		this.ids = ids;
 		this.handles = handles;
 	}
@@ -166,44 +169,66 @@ final class LmdbNativeLexicalCandidates {
 	}
 
 	static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row) {
-		return resolve(view, recipe, row, true);
+		return resolve(view, recipe, row, null, 0);
 	}
 
-	static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row, boolean allowStream) {
+	static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row,
+			Reservation joinMemory, long checkRows) {
 		row.cursorCancellation().checkpointNow();
 		long[] ids = view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
+		int count;
+		int limit = LIMIT;
 		if (ids == null) {
-			if (!allowStream) {
-				return null;
-			}
 			var batches = view.lexicalCandidateBatches(recipe.needle(), recipe.mode() == CaseMode.LOWER,
 					row.cursorCancellation()::checkpointNow);
 			if (batches == null) {
 				return null;
 			}
-			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
-			return new LmdbNativeLexicalCandidates(new long[LIMIT], new long[LIMIT], batches);
-		}
-		if (ids.length > LIMIT) {
-			return null;
+			if (joinMemory == null) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
+				return new LmdbNativeLexicalCandidates(new long[LIMIT], new long[LIMIT], batches);
+			}
+			// Beyond the small-list path, decline if even the candidate IDs outnumber the
+			// statements on the fixed-object side. Never evaluate a partial candidate set.
+			limit = (int) Math.min(MAX_JOIN_KEYS, Math.max(LIMIT, checkRows));
+			if (!joinMemory.tryGrowIfAvailable(2L * limit * Long.BYTES + 64L)) {
+				return null;
+			}
+			ids = new long[limit];
+			long[] batch = new long[LIMIT];
+			count = 0;
+			int n;
+			while ((n = batches.applyAsInt(batch)) != 0) {
+				row.cursorCancellation().checkpointNow();
+				if (n < 0 || n > limit - count) {
+					return null;
+				}
+				System.arraycopy(batch, 0, ids, count, n);
+				count += n;
+			}
+		} else {
+			count = ids.length;
+			if (count > LIMIT) {
+				return null;
+			}
 		}
 		// A late NOT_COVERED must decline the whole attempt before the first row or filter outcome escapes.
-		long[] handles = new long[ids.length];
-		long remaining = LIMIT;
-		for (int i = 0; i < ids.length; i++) {
+		long[] handles = new long[count];
+		long remaining = limit;
+		for (int i = 0; i < count; i++) {
 			row.cancellation.poll(i);
 			long handle = view.find(ids[i]);
 			if (handle != NativeAdjacency.NOT_FOUND && handle <= 0) {
 				return null;
 			}
 			// A few labels may still be hubs. Bound subject probes before evaluating any filters.
-			if (!allowStream && handle > 0 && (remaining -= view.size(handle)) < 0) {
+			if (joinMemory != null && handle > 0 && (remaining -= view.size(handle)) < 0) {
 				return null;
 			}
 			handles[i] = handle;
 		}
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
-		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", ids.length);
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", count);
 		return new LmdbNativeLexicalCandidates(ids, handles, null);
 	}
 

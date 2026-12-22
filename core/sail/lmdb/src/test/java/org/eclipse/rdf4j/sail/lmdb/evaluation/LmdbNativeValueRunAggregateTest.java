@@ -576,6 +576,14 @@ class LmdbNativeValueRunAggregateTest {
 			actual.add(item, label, vf.createLiteral("winte inter", "en"));
 			actual.add(item, label, vf.createLiteral("sledding"));
 			actual.add(item, label, vf.createLiteral("Sledding", "en-gb"));
+			var type = vf.createIRI("urn:type");
+			var company = vf.createIRI("urn:company");
+			actual.add(item, type, company);
+			actual.add(item, type, company, graph);
+			actual.add(item, type, vf.createIRI("urn:small"));
+			for (int i = 0; i < 8192; i++) {
+				actual.add(vf.createIRI("urn:company-" + i), type, company);
+			}
 			actual.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String body = " WHERE { ?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
@@ -595,6 +603,15 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
 					.contains("lexicalCandidateScansActual=1", "predicatePostingCountsActual=1");
+
+			String joined = count.replace("WHERE {", "WHERE { ?item <urn:type> <urn:company> .");
+			assertThat(languageCount(actual, joined)).isEqualTo(8196);
+			assertThat(actual.prepareTupleQuery(joined).explain(Explanation.Level.Telemetry).toString())
+					.contains("joinedPostingCountsActual=1", "lexicalCandidateScansActual=1");
+			String small = joined.replace("<urn:company>", "<urn:small>");
+			assertThat(languageCount(actual, small)).isEqualTo(4098);
+			assertThat(actual.prepareTupleQuery(small).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("joinedPostingCountsActual=");
 
 			// The mixed trigram and aæx collide. The residual must reject the second
 			// candidate while preserving both contexts of the matching label.
@@ -688,6 +705,9 @@ class LmdbNativeValueRunAggregateTest {
 					AdjacencyEngagementTestAccess.foldHead(store);
 				}
 				assertThat(languageCount(actual, count)).isEqualTo(4102 - 1 + 150);
+				assertThat(languageCount(actual, joined)).isEqualTo(8502);
+				assertThat(actual.prepareTupleQuery(joined).explain(Explanation.Level.Telemetry).toString())
+						.contains("joinedPostingCountsActual=1");
 				assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
 						.as("large mixed overlay, folded %s", fold)
 						.contains("lexicalCandidateScansActual=1", "predicatePostingCountsActual=1");
