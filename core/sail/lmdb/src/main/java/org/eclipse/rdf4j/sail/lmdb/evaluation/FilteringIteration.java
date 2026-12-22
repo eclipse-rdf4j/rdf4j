@@ -3237,7 +3237,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 				estimatedRows(row), false, false, physical.existsOpens());
 		quote = unorderedRootConsumerQuote(quote, physical.emittedRows(), factorized.derived.order, row, 1,
 				physical.emittedRowsHigh());
-		return inputProposal(filters -> {
+		LmdbNativeStrategyProposal<NativeUnorderedInput> proposal = inputProposal(filters -> {
 			MultiJoinPlan execution = filters.borrow(multiJoin);
 			LmdbNativeFactorizedRows rebound = LmdbNativeFactorizedRows.tryCreate(execution, filters.borrow(derived),
 					row, row.boundMask(), retainedSlots, distinct, 0L, metrics);
@@ -3245,6 +3245,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 		},
 				LmdbNativeAttemptMetrics.PATH_FACTORIZED_ROWS, workEstimate(cost), estimatedRows(row))
 						.withCostQuote(quote);
+		// Only a counted branch replays a binding set; every other row gets one of its own.
+		return countingBranch ? proposal : proposal.withScalarProjectedRows();
 	}
 
 	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeBatch(RowState row, MultiJoinPlan multiJoin,

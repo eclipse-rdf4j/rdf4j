@@ -46,7 +46,7 @@ record LmdbComposedBatchProgram(String shape, List<Leg> leaves, List<String> col
 			String incumbent)
 			implements Serializable {
 		LmdbNativeCostQuote quote() {
-			return incumbent.equals(MERGE) ? merge.quote() : hash.quote(false);
+			return incumbent.equals(MERGE) ? merge.quote() : hash.quote(NativeBatch.configuredRows());
 		}
 
 		double peakRows() {
@@ -161,7 +161,7 @@ record LmdbComposedBatchProgram(String shape, List<Leg> leaves, List<String> col
 				var merge = LmdbNativeMergeJoin.forecast(join, compiled.row, legs, joined);
 				var arms = new ArrayList<LmdbNativePricedStrategy.Offer>(2);
 				if (hash != null) {
-					arms.add(new LmdbNativePricedStrategy.Offer(HASH, hash.quote(false)));
+					arms.add(new LmdbNativePricedStrategy.Offer(HASH, hash.quote(NativeBatch.configuredRows())));
 				}
 				if (merge != null) {
 					arms.add(new LmdbNativePricedStrategy.Offer(MERGE, merge.quote()));
@@ -175,8 +175,13 @@ record LmdbComposedBatchProgram(String shape, List<Leg> leaves, List<String> col
 				}
 				var pair = new Pair(leaf, hash, merge, arms.get(rank.winner()).id());
 				pairs.add(pair);
-				startup = startup.plus(pair.quote().startup());
-				streaming = streaming.plus(pair.quote().streaming());
+				var quote = LmdbFrontierRowProgram.withOpens(pair.quote(), 2d * profile.sources());
+				startup = startup.plus(quote.startup());
+				streaming = streaming.plus(quote.streaming());
+				if (quote.chunked() != null) {
+					// This consumer drains every arm, so the pages of one join need no rounding of their own.
+					streaming = streaming.plus(quote.chunked().vector());
+				}
 				peak += pair.peakRows();
 				shape.append("JSS");
 				leaf += 2;
@@ -237,7 +242,7 @@ record LmdbComposedBatchProgram(String shape, List<Leg> leaves, List<String> col
 
 	static LmdbNativeCostQuote project(LmdbNativeCostQuote inner, double rows) {
 		return new LmdbNativeCostQuote(inner.startup(), inner.streaming().plus(projectedRows(rows)), rows, false,
-				false);
+				false, inner.chunked(), inner.inputSpread(), inner.outputProvenEmpty());
 	}
 
 	private static LmdbNativeCostVector projectedRows(double rows) {

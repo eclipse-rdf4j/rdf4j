@@ -357,27 +357,34 @@ final class LmdbNativeHashJoin {
 			return Math.max(leftRows, rightRows);
 		}
 
-		LmdbNativeCostQuote quote(boolean materialize) {
-			var build = scan(buildRows()).add(Feature.HASH_BUILD_ROW, 0d, buildRows(),
-					LmdbNativeCostQuote.UNBOUNDED_COUNT);
-			var probe = scan(probeRows()).add(Feature.HASH_PROBE, 0d, probeRows(),
-					LmdbNativeCostQuote.UNBOUNDED_COUNT)
-					.add(Feature.BATCH_ROW, 0d, outputRows,
-							LmdbNativeCostQuote.UNBOUNDED_COUNT);
-			if (materialize) {
-				probe.add(Feature.OUTPUT_MATERIALIZATION, 0d, outputRows,
-						LmdbNativeCostQuote.UNBOUNDED_COUNT);
-			}
-			return new LmdbNativeCostQuote(build.build(), probe.build(), outputRows, false, false);
+		/**
+		 * The price of the hash join at the planner's own row counts. Those are estimates, so nothing bounds the
+		 * inputs, and the row join that would run after an abandoned build has an unknown price.
+		 */
+		LmdbNativeCostQuote quote(int capacity) {
+			int page = Math.max(1, capacity);
+			return costQuote(new JoinWork(buildRows(), probeRows(), outputRows, outputRows, RowBounds.UNKNOWN,
+					RowBounds.UNKNOWN, RowBounds.UNKNOWN, scan(buildRows()), scan(probeRows()),
+					rows(Feature.BATCH_ROW, outputRows, RowBounds.UNKNOWN), LmdbNativeCostVector.zero(),
+					unknownRowJoin(), maximumBuildRows(), true), page, page);
 		}
 
-		private LmdbNativeCostVector.Builder scan(double rows) {
+		private LmdbNativeCostVector scan(double rows) {
 			return LmdbNativeCostVector.builder()
-					.add(Feature.OPEN, sources)
 					.add(Feature.INDEX_SEEK, sources)
 					.add(Feature.SCANNED_ROW, 0d, rows, LmdbNativeCostQuote.UNBOUNDED_COUNT)
 					.add(Feature.DECODED_ROW, 0d, rows, LmdbNativeCostQuote.UNBOUNDED_COUNT)
-					.add(Feature.BATCH_ROW, 0d, rows, LmdbNativeCostQuote.UNBOUNDED_COUNT);
+					.add(Feature.BATCH_ROW, 0d, rows, LmdbNativeCostQuote.UNBOUNDED_COUNT)
+					.build();
+		}
+
+		private static LmdbNativeCostVector unknownRowJoin() {
+			var work = LmdbNativeCostVector.builder();
+			for (Feature feature : new Feature[] { Feature.INDEX_SEEK, Feature.SCANNED_ROW, Feature.DECODED_ROW,
+					Feature.INTERPRETED_ROW, Feature.BATCH_ROW }) {
+				work.add(feature, 0D, Double.NaN, LmdbNativeCostQuote.UNBOUNDED_COUNT);
+			}
+			return work.build();
 		}
 
 		boolean admitted() {
@@ -414,7 +421,7 @@ final class LmdbNativeHashJoin {
 			return null;
 		}
 		LmdbNativeCostQuote quote = scans == null ? costQuote(plan, plan.filters, candidate, row, capacity)
-				: scans.quote(false);
+				: scans.quote(capacity);
 		return new LmdbNativeStrategyProposal<>(
 				filters -> candidate.open(filters.borrow(plan), row, capacity, executionReceipt),
 				forced || scans != null ? operationWork(quote.total()) : candidate.estCost,
@@ -422,7 +429,6 @@ final class LmdbNativeHashJoin {
 						.withCostQuote(quote);
 	}
 
-	/** The raw build completes first; probe hashing and filtered output are produced in complete pages. */
 	private static LmdbNativeCostQuote costQuote(SlotPlan plan, MaskedFilter[] filters, Candidate candidate,
 			RowState row, int capacity) {
 		return costQuote(plan, filters, candidate, row, row.boundMask(), row.boundMask(), capacity);
@@ -453,19 +459,11 @@ final class LmdbNativeHashJoin {
 		int limit = Math.max(1, candidate.maxBuildRows);
 		LmdbNativeCostVector buildWork = LmdbNativePlanExecutionProfile.profile(build, row, mask, assuredMask,
 				build instanceof PatternPlan ? Mode.BATCH : Mode.SEQUENTIAL);
-		LmdbNativeCostVector insertion = rows(Feature.HASH_BUILD_ROW, Math.min(buildRows, limit),
-				new RowBounds(0D, Math.min(buildBounds.high(), limit)), row);
 		LmdbNativeCostVector probeWork = LmdbNativePlanExecutionProfile.profile(probe, row, mask, assuredMask,
 				Mode.BATCH);
-		// build() opens the probe cursor even for an empty table; only pulling and hashing require a build row.
-		LmdbNativeCostVector probeOpen = LmdbNativeCostVector.point(Feature.INDEX_SEEK,
-				probeWork.low(Feature.INDEX_SEEK));
-		probeWork = LmdbNativeCostQuote.remainder(probeWork, probeOpen)
-				.plus(LmdbNativeCostVectors.perInputRow(Feature.HASH_PROBE, 1D, probe, row, mask));
-		probeWork = LmdbNativeCostVectors.firstOpen(probeWork, buildRows, buildBounds);
 		LmdbNativeCostVector output = outputWork(plan, filters, row, mask, outputRows, outputBounds);
-		LmdbNativeCostVector startup = buildWork.plus(insertion).plus(probeOpen);
-		LmdbNativeCostVector fallback = LmdbNativeCostVector.zero();
+		LmdbNativeCostVector fallbackStartup = null;
+		LmdbNativeCostVector fallbackStream = null;
 		if (byteAdmissionEnabled() || buildBounds.high() > limit) {
 			// A preflight can refuse without opening the build, or a partial build can be discarded before the
 			// untouched row-tier join is opened. Retain both physical routes without claiming sampled counts.
@@ -480,27 +478,68 @@ final class LmdbNativeHashJoin {
 			LmdbNativeCostVector fallbackOutput = groupedOutput
 					? outputWork(plan, filters, row, mask, logicalRows, logicalBounds)
 					: output;
-			LmdbNativeCostVector fallbackStream = fallbackPhases.streaming().plus(fallbackOutput);
+			fallbackStartup = fallbackPhases.startup();
+			fallbackStream = fallbackPhases.streaming().plus(fallbackOutput);
+		}
+		int page = Math.max(1, capacity);
+		return costQuote(new JoinWork(buildRows, probeRows, logicalRows, outputRows, buildBounds, probeBounds,
+				outputBounds, buildWork, probeWork, output, fallbackStartup, fallbackStream, limit,
+				build instanceof PatternPlan), page, groupedOutput ? 1 : page)
+						.withInputSpread(LmdbNativeCostVectors.rowSpread(plan, row, mask));
+	}
+
+	/**
+	 * Rows and work of one hash join, as the opened source or the planner's scans supply them.
+	 *
+	 * @param buildWork       reading the build input, without inserting it
+	 * @param probeWork       reading the probe input, without hashing it
+	 * @param fallbackStartup work before the first row of the row join that replaces an abandoned build, or
+	 *                        {@code null} when the build is proven to complete
+	 * @param rawBuildPages   whether the build reads whole pages of raw quads before it inserts them
+	 */
+	private record JoinWork(double buildRows, double probeRows, double logicalRows, double outputRows,
+			RowBounds buildBounds, RowBounds probeBounds, RowBounds outputBounds, LmdbNativeCostVector buildWork,
+			LmdbNativeCostVector probeWork, LmdbNativeCostVector output, LmdbNativeCostVector fallbackStartup,
+			LmdbNativeCostVector fallbackStream, int limit, boolean rawBuildPages) {
+	}
+
+	/** The raw build completes first; probe hashing and filtered output are produced in complete pages. */
+	private static LmdbNativeCostQuote costQuote(JoinWork join, int page, int outputPage) {
+		double buildRows = join.buildRows();
+		double probeRows = join.probeRows();
+		double outputRows = join.outputRows();
+		RowBounds buildBounds = join.buildBounds();
+		int limit = join.limit();
+		LmdbNativeCostVector buildWork = join.buildWork();
+		LmdbNativeCostVector output = join.output();
+		LmdbNativeCostVector insertion = rows(Feature.HASH_BUILD_ROW, Math.min(buildRows, limit),
+				new RowBounds(0D, Math.min(buildBounds.high(), limit)));
+		// build() opens the probe cursor even for an empty table; only pulling and hashing require a build row.
+		LmdbNativeCostVector probeOpen = LmdbNativeCostVector.point(Feature.INDEX_SEEK,
+				join.probeWork().low(Feature.INDEX_SEEK));
+		LmdbNativeCostVector probeWork = LmdbNativeCostQuote.remainder(join.probeWork(), probeOpen)
+				.plus(rows(Feature.HASH_PROBE, probeRows, join.probeBounds()));
+		probeWork = LmdbNativeCostVectors.firstOpen(probeWork, buildRows, buildBounds);
+		LmdbNativeCostVector startup = buildWork.plus(insertion).plus(probeOpen);
+		LmdbNativeCostVector fallback = LmdbNativeCostVector.zero();
+		if (join.fallbackStartup() != null) {
 			if (Double.isFinite(buildRows) && buildRows > limit) {
 				// The expected build already exceeds the row cap: price the discarded prefix and actual fallback.
 				LmdbNativeCostVector setup = LmdbNativeCostVector.point(Feature.INDEX_SEEK,
 						buildWork.low(Feature.INDEX_SEEK));
 				LmdbNativeCostVector partial = setup.plus(discardedBuildPrefix(
 						LmdbNativeCostQuote.remainder(buildWork, setup), limit + 1D, buildRows,
-						build instanceof PatternPlan)).plus(insertion);
-				LmdbNativeCostVector fallbackStartup = partial.plus(fallbackPhases.startup());
+						join.rawBuildPages())).plus(insertion);
+				LmdbNativeCostVector fallbackStartup = partial.plus(join.fallbackStartup());
 				LmdbNativeCostVector preferred = startup.plus(probeWork).plus(output);
 				return new LmdbNativeCostQuote(optionalFloor(fallbackStartup),
-						fallbackStream.plus(possible(preferred)), logicalRows, false, false)
-								.withInputSpread(LmdbNativeCostVectors.rowSpread(plan, row, mask));
+						join.fallbackStream().plus(possible(preferred)), join.logicalRows(), false, false);
 			}
-			startup = optionalFloor(startup.plus(possible(fallbackPhases.startup())));
-			fallback = possible(fallbackStream);
+			startup = optionalFloor(startup.plus(possible(join.fallbackStartup())));
+			fallback = possible(join.fallbackStream());
 		}
 		LmdbNativeCostQuote quote;
 		if (Double.isFinite(probeRows) && probeRows >= 0D && Double.isFinite(outputRows) && outputRows > 0D) {
-			int page = Math.max(1, capacity);
-			int outputPage = groupedOutput ? 1 : page;
 			ChunkedWork probes = new ChunkedWork(probeWork, probeRows, page)
 					.withBufferedConsumer(outputRows, outputPage);
 			ChunkedWork joined = new ChunkedWork(output, outputRows, outputPage);
@@ -509,13 +548,12 @@ final class LmdbNativeHashJoin {
 		} else {
 			quote = new LmdbNativeCostQuote(startup, probeWork.plus(output).plus(fallback), outputRows, false, false);
 		}
-		quote = quote.withInputSpread(LmdbNativeCostVectors.rowSpread(plan, row, mask));
-		return outputBounds.high() == 0D ? quote.withProvenEmptyOutput() : quote;
+		return join.outputBounds().high() == 0D ? quote.withProvenEmptyOutput() : quote;
 	}
 
 	private static LmdbNativeCostVector outputWork(SlotPlan plan, MaskedFilter[] filters, RowState row, long mask,
 			double count, RowBounds bounds) {
-		LmdbNativeCostVector output = rows(Feature.BATCH_ROW, count, bounds, row);
+		LmdbNativeCostVector output = rows(Feature.BATCH_ROW, count, bounds);
 		long available = mask | plan.producedMask();
 		for (MaskedFilter filter : filters) {
 			// The batch filter or factor restriction inspects rows published by this producer, independently
@@ -544,9 +582,9 @@ final class LmdbNativeHashJoin {
 		return prefix.build();
 	}
 
-	private static LmdbNativeCostVector rows(Feature feature, double expected, RowBounds bounds, RowState row) {
+	private static LmdbNativeCostVector rows(Feature feature, double expected, RowBounds bounds) {
 		return Double.isFinite(expected) ? LmdbNativeCostVectors.boundedRows(feature, expected, bounds)
-				: LmdbNativeCostVectors.perRow(feature, expected, row);
+				: LmdbNativeCostVectors.perRow(feature, expected);
 	}
 
 	private static LmdbNativeCostVector optionalFloor(LmdbNativeCostVector work) {

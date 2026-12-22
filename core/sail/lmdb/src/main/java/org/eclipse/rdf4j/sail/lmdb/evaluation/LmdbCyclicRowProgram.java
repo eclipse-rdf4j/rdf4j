@@ -27,7 +27,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRowCatalog.Operations;
 /** Competes the per-level physical leapfrog search with the actual ROW producers of the same projected BGP. */
 record LmdbCyclicRowProgram(List<Leg> legs, List<String> outputs, String topology, String levels, String nestedOrder,
 		List<SourceFact> sourceFacts, LmdbNativeCostQuote leapfrog, LmdbNativeCostQuote nested,
-		double peakFrontierRows, LmdbFrontierRowProgram serial) implements LmdbNativeRowCatalog.GuardedProgram {
+		double peakFrontierRows, LmdbFrontierRowProgram serial, LmdbNativeLeapfrogQuote.Work work)
+		implements LmdbNativeRowCatalog.GuardedProgram {
 	private static final String WCOJ = LmdbNativeAttemptMetrics.PATH_WCOJ;
 	private static final String NESTED = LmdbNativeAttemptMetrics.PATH_NESTED_LOOP;
 
@@ -35,6 +36,14 @@ record LmdbCyclicRowProgram(List<Leg> legs, List<String> outputs, String topolog
 		legs = List.copyOf(legs);
 		outputs = List.copyOf(outputs);
 		sourceFacts = List.copyOf(sourceFacts);
+	}
+
+	/** Without the undivided work the leapfrog price keeps the workers it was made with. */
+	LmdbCyclicRowProgram(List<Leg> legs, List<String> outputs, String topology, String levels, String nestedOrder,
+			List<SourceFact> sourceFacts, LmdbNativeCostQuote leapfrog, LmdbNativeCostQuote nested,
+			double peakFrontierRows, LmdbFrontierRowProgram serial) {
+		this(legs, outputs, topology, levels, nestedOrder, sourceFacts, leapfrog, nested, peakFrontierRows, serial,
+				null);
 	}
 
 	/** These quantities qualify the retained forecasts. They do not certify output or memory bounds. */
@@ -69,21 +78,33 @@ record LmdbCyclicRowProgram(List<Leg> legs, List<String> outputs, String topolog
 			return null;
 		}
 		double rows = request.outputRows();
-		var materialization = LmdbNativeCostVectors.boundedRows(Feature.OUTPUT_MATERIALIZATION, rows,
-				LmdbNativeWork.RowBounds.UNKNOWN);
-		var leapfrog = new LmdbNativeCostQuote(input.frontiers.startup(),
-				input.frontiers.streaming().plus(materialization), rows, false, false);
+		var materialization = materialization(rows);
+		var leapfrog = input.frontiers.cost(rows, materialization);
 		var ordinary = LmdbNativeCostQuote.streaming(LmdbNativePlanExecutionProfile.profile(join, row, 0L,
 				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL).plus(materialization), rows);
 		return new Prepared(
 				new LmdbCyclicRowProgram(input.legs, outputs, input.topology, input.levels, input.nestedOrder,
-						input.facts, leapfrog, ordinary, input.frontiers.peakFrontierRows(), null),
+						input.facts, leapfrog, ordinary, input.frontiers.peakFrontierRows(), null, input.work),
 				lowered);
 	}
 
-	/** The producer's level work can be consumed by either ROW or a weighted GROUP. */
+	private static LmdbNativeCostVector materialization(double rows) {
+		return LmdbNativeCostVectors.boundedRows(Feature.OUTPUT_MATERIALIZATION, rows,
+				LmdbNativeWork.RowBounds.UNKNOWN);
+	}
+
+	/** The leapfrog price with the workers that are free now, which can be more or fewer than while planning. */
+	LmdbNativeCostQuote leapfrog(RowState row) {
+		double rows = leapfrog.outputRows();
+		return work == null ? leapfrog : work.quote(row).cost(rows, materialization(rows));
+	}
+
+	/**
+	 * The producer's level work can be consumed by either ROW or a weighted GROUP. {@code frontiers} is that work with
+	 * the workers that were free while planning.
+	 */
 	record Input(List<Leg> legs, String topology, String levels, String nestedOrder, List<SourceFact> facts,
-			LmdbNativeLeapfrogQuote.Quote frontiers) implements Serializable {
+			LmdbNativeLeapfrogQuote.Quote frontiers, LmdbNativeLeapfrogQuote.Work work) implements Serializable {
 	}
 
 	static Input price(PackedPhysicalInput frame, List<LmdbNativeRowCatalog.Leaf> leaves, MultiJoinPlan join,
@@ -105,12 +126,13 @@ record LmdbCyclicRowProgram(List<Leg> legs, List<String> outputs, String topolog
 			return null;
 		}
 		var observations = facts(join, row);
-		var quote = observations == null ? null : LmdbNativeLeapfrogQuote.quote(shape, row, 0L);
+		var work = observations == null ? null : LmdbNativeLeapfrogQuote.work(shape, row, 0L);
+		var quote = work == null ? null : work.quote(row);
 		if (quote == null || !Double.isFinite(quote.peakFrontierRows()) || !Double.isFinite(quote.rows())) {
 			return null;
 		}
 		return new Input(List.copyOf(legs), topology, signature(shape, row), order(join.derivedPlan(row).order, row),
-				observations, quote);
+				observations, quote, work);
 	}
 
 	static boolean matches(TupleExpr occurrence, MultiJoinPlan join, RowState row, List<Leg> legs,
@@ -203,7 +225,7 @@ record LmdbCyclicRowProgram(List<Leg> legs, List<String> outputs, String topolog
 
 	LmdbCyclicRowProgram withSerial(LmdbFrontierRowProgram base) {
 		return new LmdbCyclicRowProgram(legs, outputs, topology, levels, nestedOrder, sourceFacts, leapfrog, nested,
-				peakFrontierRows, base);
+				peakFrontierRows, base, work);
 	}
 
 	LmdbNativeRowCatalog.Decision decision(IntPredicate admits) {
@@ -241,7 +263,7 @@ record LmdbCyclicRowProgram(List<Leg> legs, List<String> outputs, String topolog
 		boolean sameOrdinaryOrder = nestedOrder.equals(order(join.derivedPlan(row).order, row));
 		return new LmdbNativeRowCatalog.BoundProgram(proposal -> {
 			if (WCOJ.equals(proposal.tag)) {
-				return leapfrog;
+				return leapfrog(row);
 			}
 			if (retainedSerial != null && serial.arms().contains(proposal.tag)) {
 				var before = proposal.costQuote();
@@ -300,7 +322,8 @@ record LmdbCyclicRowProgram(List<Leg> legs, List<String> outputs, String topolog
 
 	@Override
 	public long estimatedRetainedBytes() {
-		return 5200L + 2L * executableProgramIdentity().length() + 480L * legs.size()
+		return 5200L + (work == null ? 0L : 640L * (4L + work.after().size()))
+				+ 2L * executableProgramIdentity().length() + 480L * legs.size()
 				+ (serial == null ? 0L : serial.estimatedRetainedBytes());
 	}
 }

@@ -530,6 +530,36 @@ public class LmdbNativeFactorizedTailAggregationTest {
 		return query.append('}').toString();
 	}
 
+	/** Every branch is enumerated, so the factorized rows are one binding set each, as in the nested loop. */
+	@Test
+	public void enumeratedFactorizedRowsAreChargedForTheSameResultRowsAsTheNestedLoop() {
+		SailRepository store = new SailRepository(new LmdbStore(new File(dataDir, "enumerated"),
+				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+						.setDirectAdjacencyEnabled(false)));
+		try (SailRepositoryConnection conn = store.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			IRI p1 = vf.createIRI(EX, "p1");
+			IRI p2 = vf.createIRI(EX, "p2");
+			conn.begin();
+			for (int hub = 0; hub < 3000; hub++) {
+				IRI s = vf.createIRI(EX, "s" + hub);
+				for (int i = 0; i < 3; i++) {
+					conn.add(s, p1, vf.createLiteral(hub + i * 1000));
+					conn.add(s, p2, vf.createLiteral(hub + i * 700));
+				}
+			}
+			conn.commit();
+			Map<String, Map<String, Double>> features = NativeProposalFeatures.offering(
+					conn.prepareTupleQuery(star("*", "")).explain(Explanation.Level.Telemetry).toGenericPlanNode(),
+					"factorizedRows");
+			assertThat(features).containsKey("nestedLoop");
+			assertThat(features.get("factorizedRows").get("OUTPUT_MATERIALIZATION")).as("%s", features)
+					.isEqualTo(features.get("nestedLoop").get("OUTPUT_MATERIALIZATION"));
+		} finally {
+			store.shutDown();
+		}
+	}
+
 	@Test
 	public void sumOverPrefixSlotWithCountingBranchesEngagesFactorizedTail() {
 		// ?n0 is bound in the prefix (one per hub); the branches contribute pure multiplicity, so the

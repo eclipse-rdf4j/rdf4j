@@ -91,7 +91,9 @@ final class LmdbNativeMergeJoin {
 		if (candidate == null) {
 			return null;
 		}
-		LmdbNativeCostQuote quote = retained != null && retained.matches(candidate, row) ? retained.quote()
+		// The retained populations replace the source's own estimates; the work they imply is priced here either way.
+		LmdbNativeCostQuote quote = retained != null && retained.matches(candidate, row)
+				? costQuote(plan, candidate, row, capacity, retained.populations())
 				: costQuote(plan, candidate, row, capacity);
 		return new LmdbNativeStrategyProposal<>(filters -> candidate.open(filters.borrow(plan), row), candidate.estCost,
 				LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN)
@@ -109,13 +111,43 @@ final class LmdbNativeMergeJoin {
 				: costQuote(plan.join, candidate, row, NativeBatch.rowsForDemand(row.remainingDemand()));
 	}
 
+	/** Estimated rows of both inputs and of the join, and the mean rows one key has on each side. */
+	record Populations(double leftRows, double rightRows, double outputRows, double leftRun, double rightRun)
+			implements Serializable {
+
+		/** Left rows after the first of their run, each of which reads an overflowing right run again. */
+		double repeatedLeftRows(int limit) {
+			if (!Double.isFinite(leftRows) || !Double.isFinite(outputRows) || !(leftRun > limit && rightRun > limit)) {
+				return 0D;
+			}
+			double matchedLeft = Math.min(leftRows, outputRows / rightRun);
+			return Math.max(0D, matchedLeft - matchedLeft / leftRun);
+		}
+	}
+
 	private static LmdbNativeCostQuote costQuote(MultiJoinPlan plan, Candidate candidate, RowState row, int capacity) {
 		long mask = row.boundMask();
 		PatternPlan left = candidate.left.plan;
 		PatternPlan right = candidate.right.plan;
-		double leftRows = LmdbNativeCostVectors.rows(left, row, mask);
-		double rightRows = LmdbNativeCostVectors.rows(right, row, mask);
-		double outputRows = LmdbNativeWork.rowsOut(plan, row, mask);
+		return costQuote(plan, candidate, row, capacity,
+				new Populations(LmdbNativeCostVectors.rows(left, row, mask),
+						LmdbNativeCostVectors.rows(right, row, mask), LmdbNativeWork.rowsOut(plan, row, mask),
+						LmdbNativeCostVectors.rows(left, row, mask | candidate.keyMask),
+						LmdbNativeCostVectors.rows(right, row, mask | candidate.keyMask)));
+	}
+
+	/**
+	 * The one price of this producer. A planning forecast and the opened join differ only in who estimated the
+	 * populations; the scans and every bound come from the compiled patterns.
+	 */
+	private static LmdbNativeCostQuote costQuote(MultiJoinPlan plan, Candidate candidate, RowState row, int capacity,
+			Populations populations) {
+		long mask = row.boundMask();
+		PatternPlan left = candidate.left.plan;
+		PatternPlan right = candidate.right.plan;
+		double leftRows = populations.leftRows();
+		double rightRows = populations.rightRows();
+		double outputRows = populations.outputRows();
 		LmdbNativeWork.RowBounds leftBounds = LmdbNativeCostVectors.rowBounds(left, row, mask);
 		LmdbNativeWork.RowBounds rightBounds = LmdbNativeCostVectors.rowBounds(right, row, mask);
 		LmdbNativeWork.RowBounds outputBounds = new LmdbNativeWork.RowBounds(0D,
@@ -134,12 +166,14 @@ final class LmdbNativeMergeJoin {
 		rightWork = LmdbNativeCostVector.consumed(LmdbNativeCostVector.zero(),
 				LmdbNativeCostQuote.remainder(rightWork, rightOpen), 1D);
 
-		double leftRun = LmdbNativeCostVectors.rows(left, row, mask | candidate.keyMask);
-		double rightRun = LmdbNativeCostVectors.rows(right, row, mask | candidate.keyMask);
+		double leftRun = populations.leftRun();
+		double rightRun = populations.rightRun();
 		int limit = Math.max(1, candidate.maxRunRows);
-		LmdbNativeCostVector output = LmdbNativeCostVectors.perInputRow(Feature.BATCH_ROW, 1D, plan, row, mask)
-				.plus(rescanWork(candidate, row, mask, leftRows, outputRows, leftRun, rightRun, leftBounds,
-						rightBounds));
+		LmdbNativeCostVector output = LmdbNativeCostVectors
+				.boundedRows(Feature.BATCH_ROW, outputRows,
+						Double.isFinite(outputRows) ? LmdbNativeCostVectors.rowBounds(plan, row, mask)
+								: LmdbNativeWork.RowBounds.UNKNOWN)
+				.plus(rescanWork(candidate, row, mask, populations, leftBounds, rightBounds));
 		// FilterBatchCursor wraps the joined batches. Even a predicate that only reads one side runs on every
 		// emitted combination, not at its nested-loop placement depth.
 		long available = mask | plan.producedMask();
@@ -208,25 +242,19 @@ final class LmdbNativeMergeJoin {
 	private record PendingInput(LmdbNativeCostVector pending, LmdbNativeCostVector remaining, double rows) {
 	}
 
-	private static LmdbNativeCostVector rescanWork(Candidate candidate, RowState row, long mask, double leftRows,
-			double outputRows, double leftRun, double rightRun, LmdbNativeWork.RowBounds leftBounds,
-			LmdbNativeWork.RowBounds rightBounds) {
+	private static LmdbNativeCostVector rescanWork(Candidate candidate, RowState row, long mask,
+			Populations populations, LmdbNativeWork.RowBounds leftBounds, LmdbNativeWork.RowBounds rightBounds) {
 		int limit = Math.max(1, candidate.maxRunRows);
 		// Small mean runs do not prove that no key exceeds the buffer. A full side that fits does prove it.
 		if (leftBounds.high() <= limit || rightBounds.high() <= limit) {
 			return LmdbNativeCostVector.zero();
-		}
-		double repeats = 0D;
-		if (Double.isFinite(leftRows) && Double.isFinite(outputRows) && leftRun > limit && rightRun > limit) {
-			double matchedLeft = Math.min(leftRows, outputRows / rightRun);
-			repeats = Math.max(0D, matchedLeft - matchedLeft / leftRun);
 		}
 		LmdbNativeWork.RowBounds repetitions = new LmdbNativeWork.RowBounds(0D, Math.max(0D, leftBounds.high() - 1D));
 		// The first left row uses the already-open right stream; every further row in an oversized run opens
 		// the whole right key again. These are physical scans and seeks, in addition to output copying.
 		return LmdbNativeCostVectors.repeated(
 				LmdbNativeCostVectors.plan(candidate.right.plan, row, mask | candidate.keyMask, Feature.BATCH_ROW),
-				repeats, repetitions);
+				populations.repeatedLeftRows(limit), repetitions);
 	}
 
 	private static Candidate tryPlan(MultiJoinPlan plan, RowState row) {
@@ -235,7 +263,8 @@ final class LmdbNativeMergeJoin {
 
 	/** Source-qualified key order and full scalar batch work, without a cursor or a run allocation. */
 	record Forecast(String leftIndex, String rightIndex, List<String> keys, int sources,
-			int runCapacity, LmdbNativeCostQuote quote, double peakRows) implements Serializable {
+			int runCapacity, Populations populations, LmdbNativeCostQuote quote, double peakRows)
+			implements Serializable {
 		boolean matches(Candidate candidate, RowState row) {
 			var profile = row.source.indexAccessProfile();
 			if (profile == null || profile.sources() != sources || !leftIndex.equals(candidate.left.plan.indexName)
@@ -285,26 +314,13 @@ final class LmdbNativeMergeJoin {
 			return null;
 		}
 		int cap = candidate.maxRunRows;
-		// When both sides overflow, the opened cursor rescans the right run for each remaining left row.
-		double repeats = Math.min(firstRun, secondRun) > cap
-				? Math.max(0d, legs.get(0).rows() * (1d - 1d / Math.max(1d, firstRun)))
-				: 0d;
-		double extraVisits = repeats * secondRun;
-		if (!Double.isFinite(extraVisits)) {
+		var populations = new Populations(legs.get(0).rows(), legs.get(1).rows(), outputs, firstRun, secondRun);
+		if (!Double.isFinite(populations.repeatedLeftRows(Math.max(1, cap)) * secondRun)) {
 			return null;
 		}
-		var feature = Feature.BATCH_ROW;
-		var scan = LmdbNativeCostVectors.plan(candidate.left.plan, row, 0L, feature)
-				.plus(LmdbNativeCostVectors.plan(candidate.right.plan, row, 0L, feature));
-		var extra = LmdbNativeCostVector.builder()
-				.add(Feature.OPEN, 2d * profile.sources())
-				.add(Feature.INDEX_SEEK, 0d, repeats, LmdbNativeCostQuote.UNBOUNDED_COUNT)
-				.add(Feature.SCANNED_ROW, 0d, extraVisits, LmdbNativeCostQuote.UNBOUNDED_COUNT)
-				.add(Feature.DECODED_ROW, 0d, extraVisits, LmdbNativeCostQuote.UNBOUNDED_COUNT)
-				.add(feature, 0d, outputs, LmdbNativeCostQuote.UNBOUNDED_COUNT)
-				.build();
 		return new Forecast(candidate.left.plan.indexName, candidate.right.plan.indexName, List.copyOf(keys),
-				profile.sources(), candidate.maxRunRows, LmdbNativeCostQuote.streaming(scan.plus(extra), outputs),
+				profile.sources(), cap, populations,
+				costQuote(join, candidate, row, NativeBatch.configuredRows(), populations),
 				Math.min(cap, firstRun) + Math.min(cap, secondRun) + 2d);
 	}
 

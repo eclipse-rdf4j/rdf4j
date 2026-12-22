@@ -108,7 +108,6 @@ public record LmdbFactorizedGroupProgram(List<Leg> scans, String topology, Strin
 			if (branch == null) {
 				return null;
 			}
-			tail.add(Feature.OPEN, profile.sources());
 			if (depth < prefix) {
 				double emitted = prefixRows * branch.expectedRows();
 				if (!finite(emitted) || !finite(prefixRows * profile.sources())) {

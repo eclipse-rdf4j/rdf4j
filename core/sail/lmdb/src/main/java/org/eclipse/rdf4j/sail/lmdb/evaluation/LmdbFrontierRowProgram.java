@@ -120,7 +120,8 @@ record LmdbFrontierRowProgram(List<Leg> legs, List<String> columns, List<String>
 		if (independent != null) {
 			families.add(LmdbNativeAttemptMetrics.BATCH_HASH_JOIN);
 			offers.add(new LmdbNativePricedStrategy.Offer(LmdbNativeAttemptMetrics.BATCH_HASH_JOIN,
-					independent.quote(true)));
+					besideScalarArms(independent.quote(NativeBatch.configuredRows()), request.outputRows(),
+							2d * independent.sources())));
 		}
 		if (cyclic != null) {
 			offers.add(new LmdbNativePricedStrategy.Offer(LmdbNativeAttemptMetrics.PATH_WCOJ, cyclic.leapfrog()));
@@ -128,7 +129,7 @@ record LmdbFrontierRowProgram(List<Leg> legs, List<String> columns, List<String>
 		if (merge != null) {
 			families.add(LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN);
 			offers.add(new LmdbNativePricedStrategy.Offer(LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN,
-					LmdbComposedBatchProgram.project(merge.quote(), request.outputRows())));
+					besideScalarArms(merge.quote(), request.outputRows(), 2d * merge.sources())));
 		}
 		var rank = LmdbNativeSelector.rank(offers, LmdbNativeStaticPrior.DEFAULT, -1d);
 		if (rank.winner() < 0 || !Double.isFinite(rank.expectedNanos()[rank.winner()])) {
@@ -165,8 +166,8 @@ record LmdbFrontierRowProgram(List<Leg> legs, List<String> columns, List<String>
 		var incumbent = cyclic != null && LmdbNativeAttemptMetrics.PATH_WCOJ.equals(leading)
 				? cyclic.operations(leading)
 				: LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN.equals(leading)
-						? LmdbComposedBatchProgram.operations(merge.quote().total(), request.outputRows(),
-								merge.peakRows())
+						? LmdbComposedBatchProgram.operations(offers.get(rank.winner()).quote().total(),
+								request.outputRows(), merge.peakRows())
 						: LmdbNativeAttemptMetrics.BATCH_HASH_JOIN.equals(leading)
 								? new LmdbNativeRowCatalog.Operations(independent.leftRows() + independent.rightRows(),
 										2d * independent.sources(),
@@ -177,6 +178,19 @@ record LmdbFrontierRowProgram(List<Leg> legs, List<String> columns, List<String>
 										0d, 0d, 0d, 0d, request.outputRows(), 0d, legs.size());
 		return new LmdbNativeRowCatalog.Decision(STRATEGY, leading, offers.size(), offers.size(),
 				rank.expectedNanos()[rank.winner()], cyclic == null ? program : cyclic.withSerial(program), incumbent);
+	}
+
+	/** A two-scan batch join next to the scalar arms, which charge every cursor and every result they create. */
+	private static LmdbNativeCostQuote besideScalarArms(LmdbNativeCostQuote join, double outputRows,
+			double opens) {
+		return LmdbComposedBatchProgram.project(withOpens(join, opens), outputRows);
+	}
+
+	/** Both inputs of a batch join are opened before its first row. */
+	static LmdbNativeCostQuote withOpens(LmdbNativeCostQuote join, double opens) {
+		return new LmdbNativeCostQuote(join.startup().plus(LmdbNativeCostVector.point(Feature.OPEN, opens)),
+				join.streaming(), join.outputRows(), join.ordered(), join.distinct(), join.chunked(),
+				join.inputSpread(), join.outputProvenEmpty(), join.fullDrain());
 	}
 
 	static Leg leg(Leaf leaf, NativeLmdbQuerySource source) {
@@ -432,12 +446,18 @@ record LmdbFrontierRowProgram(List<Leg> legs, List<String> columns, List<String>
 				return proposal;
 			}
 			if (LmdbNativeAttemptMetrics.BATCH_HASH_JOIN.equals(proposal.tag)) {
-				applied |= independent != null;
-				return proposal;
+				if (independent == null) {
+					return proposal;
+				}
+				applied = true;
+				return proposal.withCostQuote(withOpens(proposal.costQuote(), 2d * independent.sources()));
 			}
 			if (LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN.equals(proposal.tag)) {
-				applied |= ordered != null;
-				return proposal;
+				if (ordered == null) {
+					return proposal;
+				}
+				applied = true;
+				return proposal.withCostQuote(withOpens(proposal.costQuote(), 2d * ordered.sources()));
 			}
 			Access access = LmdbNativeAttemptMetrics.PATH_NESTED_LOOP.equals(proposal.tag) ? ordinary : lowering;
 			if (access == null) {

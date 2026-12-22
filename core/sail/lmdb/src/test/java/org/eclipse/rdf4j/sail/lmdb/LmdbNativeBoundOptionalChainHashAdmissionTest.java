@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.model.vocabulary.SKOS;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailQuery;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -212,6 +214,25 @@ class LmdbNativeBoundOptionalChainHashAdmissionTest {
 		// An index scan can read one more row to find the end of its range.
 		assertThat(scannedRows(telemetry)).as("scanned rows\n%s", telemetry)
 				.isBetween(adjacency ? 0L : statements, adjacency ? 0L : statements + lookups);
+	}
+
+	/** Every strategy hands on the same rows, one binding set each, so one row estimate has to price them all. */
+	@ParameterizedTest(name = "adjacency={0}")
+	@ValueSource(booleans = { false, true })
+	void everyStrategyIsChargedForTheSameResultRows(boolean adjacency) throws Exception {
+		SailRepository repository = open(adjacency, LARGE);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			GenericPlanNode plan = connection.prepareTupleQuery(Q2)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			Map<String, Map<String, Double>> quotes = NativeProposalFeatures.offering(plan, "packedFtree(serial)");
+			assertThat(quotes).containsKeys("packedFtree(serial)", "irKernel", "nestedLoop");
+			Map<String, Double> resultRows = new HashMap<>();
+			quotes.forEach((strategy, counts) -> resultRows.put(strategy,
+					counts.getOrDefault("OUTPUT_MATERIALIZATION", 0D)));
+			assertThat(Set.copyOf(resultRows.values())).as("result rows by strategy: %s, prices %s", resultRows,
+					NativeProposalFeatures.costs(plan, "packedFtree(serial)")).hasSize(1);
+		}
 	}
 
 	@ParameterizedTest(name = "adjacency={0} {1}")

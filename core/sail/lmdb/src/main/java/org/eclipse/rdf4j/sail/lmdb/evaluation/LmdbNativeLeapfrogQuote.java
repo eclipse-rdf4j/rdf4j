@@ -13,6 +13,8 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.Serializable;
+import java.util.ArrayList;
+import java.util.List;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLeapfrogJoin.Shape;
@@ -43,6 +45,76 @@ final class LmdbNativeLeapfrogQuote {
 	}
 
 	/**
+	 * The join's work before it is divided among workers. The tasks that are free differ between two moments, so a
+	 * price that outlives its planning call keeps this and asks for its quote again.
+	 *
+	 * @param before the chain before the core
+	 * @param after  the chain after the core and the rows it hands on, in the order they are added
+	 */
+	record Work(LmdbNativeCostVector before, Core core, List<LmdbNativeCostVector> after, double rows, int chained)
+			implements Serializable {
+
+		/** The price with the workers that {@code row}'s query would be granted now. */
+		Quote quote(RowState row) {
+			Quote divided = core.divided(row);
+			LmdbNativeCostVector total = before.plus(divided.streaming());
+			for (LmdbNativeCostVector work : after) {
+				total = total.plus(work);
+			}
+			return new Quote(divided.startup(), total, rows, divided.peakFrontierRows() + chained);
+		}
+	}
+
+	/**
+	 * The levels of the core.
+	 *
+	 * @param startup         what the coordinator does before the first row
+	 * @param reentry         what the coordinator does for every entry after the first
+	 * @param shared          what workers can divide
+	 * @param candidates      values of the shared level, per entry
+	 * @param depth           levels from the shared one to the last
+	 * @param tuples          rows of the core per entry
+	 * @param coordinatorRows frontier rows the coordinator holds
+	 * @param retained        frontier rows of all levels
+	 */
+	private record Core(LmdbNativeCostVector startup, LmdbNativeCostVector reentry, LmdbNativeCostVector shared,
+			double entries, double candidates, int depth, double tuples, double coordinatorRows, double retained)
+			implements Serializable {
+
+		double rows() {
+			return entries * tuples;
+		}
+
+		Quote serial() {
+			return new Quote(startup, reentry.plus(shared), rows(), retained);
+		}
+
+		Quote divided(RowState row) {
+			int desired = LmdbNativeLeapfrogJoin.parallelWorkers(row, candidates, depth);
+			if (desired < 2) {
+				return serial();
+			}
+			try (var capacity = LmdbNativeParallelPipelines.quoteTasks(true, desired)) {
+				if (capacity == null) {
+					return serial();
+				}
+				int workers = capacity.grantedWorkers();
+				var shape = new LmdbNativeStaticPrior.ParallelShape(true, candidates, false, 1D, tuples);
+				double speedup = LmdbNativeStaticPrior.parallelSpeedup(shape, workers);
+				LmdbNativeCostVector worker = LmdbNativeCostVectors.partitionedWorkerWork(shared, workers, speedup);
+				// One queue entry per distinct binding, irrespective of the number of context copies.
+				LmdbNativeCostVector exchange = LmdbNativeCostVectors.perRow(Feature.BATCH_ROW, rows());
+				LmdbNativeCostVector starts = LmdbNativeCostVector.point(Feature.WORKER_START, workers);
+				double once = Math.min(entries, 1D);
+				return new Quote(startup.plus(starts.scale(once)),
+						reentry.plus(starts.scale(entries - once)).plus(worker).plus(exchange), rows(),
+						// every worker holds its own frontiers of the levels below the shared one
+						coordinatorRows + workers * (retained - coordinatorRows));
+			}
+		}
+	}
+
+	/**
 	 * A frontier is a primitive long array: sorting one measured 1.2 to 2.4 ns per n log2 n unit (1200 to 120000 ids,
 	 * 2026-11-03) against the 22 ns prior of a row sort, so its sort is charged at this share of a row sort.
 	 */
@@ -53,10 +125,16 @@ final class LmdbNativeLeapfrogQuote {
 
 	/** The quote, or null when a frontier size is unknown (the caller keeps its set-at-a-time ceiling). */
 	static Quote quote(Shape shape, RowState row, long boundMask) {
+		Work work = work(shape, row, boundMask);
+		return work == null ? null : work.quote(row);
+	}
+
+	/** The work behind {@link #quote}, or null when a frontier size is unknown. */
+	static Work work(Shape shape, RowState row, long boundMask) {
 		if (shape == null || row == null || row.source == null) {
 			return null;
 		}
-		LmdbNativeCostVector total = LmdbNativeCostVector.zero();
+		LmdbNativeCostVector before = LmdbNativeCostVector.zero();
 		double prefixRows = 1D;
 		long mask = boundMask;
 		for (SlotPlan child : shape.before()) {
@@ -64,16 +142,17 @@ final class LmdbNativeLeapfrogQuote {
 			if (Double.isNaN(rows)) {
 				return null;
 			}
-			total = total.plus(LmdbNativeCostVectors.plan(child, row, mask, Feature.INTERPRETED_ROW).scale(prefixRows));
+			before = before
+					.plus(LmdbNativeCostVectors.plan(child, row, mask, Feature.INTERPRETED_ROW).scale(prefixRows));
 			prefixRows *= rows;
 			mask |= child.producedMask();
 		}
-		Quote core = core(shape.core(), shape.pushed(), row, mask, prefixRows,
-				order(shape.core(), shape.pushed(), row, mask), true);
+		Core core = levels(shape.core(), shape.pushed(), row, mask, prefixRows,
+				order(shape.core(), shape.pushed(), row, mask));
 		if (core == null) {
 			return null;
 		}
-		total = total.plus(core.streaming());
+		var after = new ArrayList<LmdbNativeCostVector>(shape.after().length + 1);
 		double rows = core.rows();
 		for (PatternPlan pattern : shape.core()) {
 			mask |= pattern.producedMask();
@@ -83,14 +162,13 @@ final class LmdbNativeLeapfrogQuote {
 			if (Double.isNaN(childRows)) {
 				return null;
 			}
-			total = total.plus(LmdbNativeCostVectors.plan(child, row, mask, Feature.INTERPRETED_ROW).scale(rows));
+			after.add(LmdbNativeCostVectors.plan(child, row, mask, Feature.INTERPRETED_ROW).scale(rows));
 			rows *= childRows;
 			mask |= child.producedMask();
 		}
-		total = total.plus(LmdbNativeCostVectors.perRow(Feature.INTERPRETED_ROW,
+		after.add(LmdbNativeCostVectors.perRow(Feature.INTERPRETED_ROW,
 				rows * Math.max(1, shape.chained().length + 1)));
-		return new Quote(core.startup(), total, rows, core.peakFrontierRows() + shape.before().length
-				+ shape.after().length);
+		return new Work(before, core, List.copyOf(after), rows, shape.before().length + shape.after().length);
 	}
 
 	static final String ORDER_SEARCH_PROPERTY = "rdf4j.lmdb.wcoj.orderSearch.enabled";
@@ -108,7 +186,7 @@ final class LmdbNativeLeapfrogQuote {
 	 * The greedy order of {@link LmdbNativeLeapfrogJoin.LeapfrogCursor#chooseOrder} ranks slots by how many patterns
 	 * they connect and by the row counts of those patterns. What a level costs depends on other things: how many
 	 * distinct keys its frontiers hold, which frontiers the plan caches for every entry, and how many prefixes reach
-	 * it. So every order that keeps each new slot connected to an earlier one is priced with {@link #core}, and the
+	 * it. So every order that keeps each new slot connected to an earlier one is priced with {@link #levels}, and the
 	 * cheapest is taken. The greedy order stays when a price is unknown, when no order is cheaper, or when the core has
 	 * more free slots than the search covers.
 	 */
@@ -123,12 +201,12 @@ final class LmdbNativeLeapfrogQuote {
 				|| row.source == null) {
 			return greedy;
 		}
-		Quote incumbent = core(patterns, pushed, row, boundMask, 1d, greedy, false);
+		Core incumbent = levels(patterns, pushed, row, boundMask, 1d, greedy);
 		if (incumbent == null) {
 			return greedy;
 		}
 		int[][] best = { greedy };
-		double[] bestNanos = { LmdbNativeStaticPrior.DEFAULT.expected(incumbent.vector()) };
+		double[] bestNanos = { LmdbNativeStaticPrior.DEFAULT.expected(incumbent.serial().vector()) };
 		searchOrders(patterns, pushed, row, boundMask, freeMask, new int[greedy.length], 0, best, bestNanos);
 		return best[0];
 	}
@@ -136,9 +214,9 @@ final class LmdbNativeLeapfrogQuote {
 	private static void searchOrders(PatternPlan[] patterns, MaskedFilter[] pushed, RowState row, long boundMask,
 			long remaining, int[] order, int depth, int[][] best, double[] bestNanos) {
 		if (remaining == 0L) {
-			Quote quote = core(patterns, pushed, row, boundMask, 1d, order, false);
-			if (quote != null) {
-				double nanos = LmdbNativeStaticPrior.DEFAULT.expected(quote.vector());
+			Core core = levels(patterns, pushed, row, boundMask, 1d, order);
+			if (core != null) {
+				double nanos = LmdbNativeStaticPrior.DEFAULT.expected(core.serial().vector());
 				// a clear margin: equal prices keep the incumbent, so the choice does not depend on rounding
 				if (nanos < bestNanos[0] * 0.999d) {
 					bestNanos[0] = nanos;
@@ -167,9 +245,10 @@ final class LmdbNativeLeapfrogQuote {
 		}
 	}
 
-	/** The core's levels, entered {@code entries} times from the chain before it. */
+	/** The core on one thread, entered {@code entries} times from the chain before it. */
 	static Quote core(PatternPlan[] patterns, MaskedFilter[] pushed, RowState row, long boundMask, double entries) {
-		return core(patterns, pushed, row, boundMask, entries, order(patterns, pushed, row, boundMask), false);
+		Core core = levels(patterns, pushed, row, boundMask, entries, order(patterns, pushed, row, boundMask));
+		return core == null ? null : core.serial();
 	}
 
 	/**
@@ -177,11 +256,12 @@ final class LmdbNativeLeapfrogQuote {
 	 * coordinator builds the levels up to the first one that can be shared among workers, even under a LIMIT; the first
 	 * entry's part of that work is startup.
 	 */
-	private static Quote core(PatternPlan[] patterns, MaskedFilter[] pushed, RowState row, long boundMask,
-			double entries, int[] order, boolean parallel) {
+	private static Core levels(PatternPlan[] patterns, MaskedFilter[] pushed, RowState row, long boundMask,
+			double entries, int[] order) {
 		NativeLmdbQuerySource source = row.source;
 		if (order.length == 0 || entries == 0d) {
-			return new Quote(LmdbNativeCostVector.zero(), LmdbNativeCostVector.zero(), entries, 0d);
+			return new Core(LmdbNativeCostVector.zero(), LmdbNativeCostVector.zero(), LmdbNativeCostVector.zero(),
+					entries, 0d, 0, 1d, 0d, 0d);
 		}
 		// prefixes[d]: distinct prefixes after level d, per entry of level 0
 		double[] prefixes = new double[order.length];
@@ -332,29 +412,7 @@ final class LmdbNativeLeapfrogQuote {
 			}
 			boundSoFar = afterLevel;
 		}
-		double rows = entries * tuples;
-		int desired = parallel
-				? LmdbNativeLeapfrogJoin.parallelWorkers(row, prefixes[dispatch], order.length - dispatch)
-				: 0;
-		if (desired < 2) {
-			return new Quote(startup, reentry.plus(total), rows, retained);
-		}
-		try (var capacity = LmdbNativeParallelPipelines.quoteTasks(true, desired)) {
-			if (capacity == null) {
-				return new Quote(startup, reentry.plus(total), rows, retained);
-			}
-			int workers = capacity.grantedWorkers();
-			var shape = new LmdbNativeStaticPrior.ParallelShape(true, prefixes[dispatch], false, 1D, tuples);
-			double speedup = LmdbNativeStaticPrior.parallelSpeedup(shape, workers);
-			LmdbNativeCostVector worker = LmdbNativeCostVectors.partitionedWorkerWork(total, workers, speedup);
-			// One queue entry per distinct binding, irrespective of the number of context copies.
-			LmdbNativeCostVector exchange = LmdbNativeCostVectors.perRow(Feature.BATCH_ROW, rows);
-			LmdbNativeCostVector starts = LmdbNativeCostVector.point(Feature.WORKER_START, workers);
-			double once = Math.min(entries, 1D);
-			return new Quote(startup.plus(starts.scale(once)),
-					reentry.plus(starts.scale(entries - once)).plus(worker).plus(exchange), rows,
-					// every worker holds its own frontiers of the levels below the shared one
-					coordinatorRows + workers * (retained - coordinatorRows));
-		}
+		return new Core(startup, reentry, total, entries, prefixes[dispatch], order.length - dispatch, tuples,
+				coordinatorRows, retained);
 	}
 }

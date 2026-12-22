@@ -65,11 +65,13 @@ class LmdbFrontierRowProgramTest {
 
 	@Test
 	void independentHashScansChargeTheirOpenedPlaneCursors() {
-		var quote = new LmdbNativeHashJoin.IndependentScans(40d, 120d, 300d, 2).quote(true);
+		var scans = new LmdbNativeHashJoin.IndependentScans(40d, 120d, 300d, 2);
+		var quote = LmdbFrontierRowProgram.withOpens(scans.quote(256), 4d);
 		var opens = LmdbNativeCostVector.Feature.OPEN;
 		var seeks = LmdbNativeCostVector.Feature.INDEX_SEEK;
-		assertThat(quote.startup().expected(opens)).as("build side opens each physical plane once").isEqualTo(2d);
-		assertThat(quote.streaming().expected(opens)).as("probe side opens each physical plane once").isEqualTo(2d);
+		assertThat(quote.startup().expected(opens)).as("both sides open each physical plane before the first row")
+				.isEqualTo(4d);
+		assertThat(quote.total().expected(opens)).as("no cursor is charged twice").isEqualTo(4d);
 		assertThat(quote.total().expected(seeks)).as("positioning remains a separate cost").isEqualTo(4d);
 	}
 

@@ -161,14 +161,27 @@ public record LmdbRowConsumerProgram(List<String> columns, double rows, String e
 		return true;
 	}
 
-	/** Reprice only the outer scalar allocation in the reader's quote. Factorized replay allocates per header. */
+	/**
+	 * Reprice only the binding sets the reader creates from the producer's rows. A quote without a price for them
+	 * leaves them to the selector, which charges one per row at the engine's own row estimate. Factorized replay
+	 * allocates per header and keeps its own number.
+	 */
 	<T> LmdbNativeStrategyProposal<T> attach(LmdbNativeStrategyProposal<T> proposal) {
 		var quote = proposal.costQuote();
-		if (quote == null || quote.outputProvenEmpty() || !proposal.hasScalarProjectedRows()) {
+		if (quote == null || quote.outputProvenEmpty()) {
+			return proposal;
+		}
+		var allocation = Feature.OUTPUT_MATERIALIZATION;
+		if (quote.total().high(allocation) == 0d) {
+			var output = LmdbNativeCostVectors.boundedRows(allocation, rows, LmdbNativeWork.RowBounds.UNKNOWN);
+			return proposal.withCostQuote(new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(output),
+					quote.outputRows(), quote.ordered(), quote.distinct(), quote.chunked(), quote.inputSpread(), false,
+					quote.fullDrain() == null ? null : quote.fullDrain().plus(output)));
+		}
+		if (!proposal.hasScalarProjectedRows()) {
 			return proposal;
 		}
 		var streaming = quote.streaming();
-		var allocation = Feature.OUTPUT_MATERIALIZATION;
 		double low = streaming.low(allocation);
 		double high = streaming.high(allocation);
 		double point = Math.clamp(Math.max(0d, rows - quote.startup().expected(allocation)), low, high);

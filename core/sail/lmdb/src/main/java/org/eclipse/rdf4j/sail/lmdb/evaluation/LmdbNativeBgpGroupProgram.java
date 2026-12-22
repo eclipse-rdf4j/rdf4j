@@ -369,7 +369,9 @@ public record LmdbNativeBgpGroupProgram(List<Family> families, List<String> ids,
 		}
 	}
 
-	private record Cyclic(LmdbCyclicRowProgram.Input input, String reducer, Arm leapfrog) implements Family {
+	/** {@code updates} is the reducer's own work, which does not depend on how the join is divided. */
+	private record Cyclic(LmdbCyclicRowProgram.Input input, String reducer, LmdbNativeCostVector updates,
+			Arm leapfrog) implements Family {
 		static Cyclic prepare(Frame frame) {
 			if (frame.leaves.size() < 3 || !LmdbNativeLeapfrogJoin.enabled()) {
 				return null;
@@ -391,9 +393,10 @@ public record LmdbNativeBgpGroupProgram(List<Family> families, List<String> ids,
 				}
 			}
 			double tuples = input.frontiers().rows();
-			var physical = reducerQuote(frame, input.frontiers().vector(), tuples);
+			var updates = reducerQuote(frame, LmdbNativeCostVector.zero(), tuples).total();
+			var physical = input.frontiers().cost(frame.resultRows, updates);
 			var reducer = LmdbGroupDecisionProgram.reducerSignature(frame.keys, frame.specs, frame.row.layout);
-			return new Cyclic(input, reducer,
+			return new Cyclic(input, reducer, updates,
 					new Arm(WCOJ, physical, retainedRows(frame, tuples) + input.frontiers().peakFrontierRows()));
 		}
 
@@ -412,7 +415,9 @@ public record LmdbNativeBgpGroupProgram(List<Family> families, List<String> ids,
 							input.levels(), input.facts())) {
 				return null;
 			}
-			return (proposal, actual) -> WCOJ.equals(proposal.tag) ? leapfrog.quote() : null;
+			return (proposal, actual) -> WCOJ.equals(proposal.tag)
+					? input.work().quote(row).cost(leapfrog.quote().outputRows(), updates)
+					: null;
 		}
 
 		@Override
@@ -449,7 +454,8 @@ public record LmdbNativeBgpGroupProgram(List<Family> families, List<String> ids,
 
 		@Override
 		public long estimatedRetainedBytes() {
-			return 7200L + 2L * executableProgramIdentity().length() + 480L * input.legs().size();
+			return 7200L + 640L * (5L + input.work().after().size()) + 2L * executableProgramIdentity().length()
+					+ 480L * input.legs().size();
 		}
 	}
 }
