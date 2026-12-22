@@ -199,9 +199,21 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 
 	@Test
 	void foldAdjustsOnlyChangedLiteralWeights() throws Exception {
+		checkLiteralWeightSwap(false);
+	}
+
+	@Test
+	void dictionaryResizeDuringWeightSwapPreservesPinnedCounts() throws Exception {
+		checkLiteralWeightSwap(true);
+	}
+
+	private void checkLiteralWeightSwap(boolean contend) throws Exception {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "true");
 		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				// Control the dictionary barrier explicitly. Background retirement may otherwise
+				// acquire it between applying the change and reading the two literals.
+				.setAsyncValueCleanup(contend)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setDirectAdjacencyMaxBytes(1L << 30));
@@ -242,6 +254,23 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 					writer.add(s, p, swap ? english : french, G1);
 					writer.commit();
 					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					if (contend) {
+						var barrier = backing.valueStore().getTxnManager().lockManager();
+						long stamp = barrier.writeLock();
+						try {
+							direct.consolidateNowForTest();
+						} finally {
+							barrier.unlockWrite(stamp);
+						}
+						var folded = direct.publishedStateForTest().base();
+						assertThat(folded.baseRevision()).isEqualTo(backing.getTripleStore().getDataRevision());
+						assertThat(folded.languages(ordinal, in)).isNull();
+						assertThat(lexicalRows(writer, query).getFirst().getValue("n").stringValue()).isEqualTo("2");
+						assertThat(old.languages(ordinal, in).count("fr")).isEqualTo(102);
+						assertThat(old.lexicalLengthSum(ordinal, in, old.keyDomain(ordinal, in).pageCount(), -1))
+								.isEqualTo(718);
+						return;
+					}
 					direct.consolidateNowForTest();
 					var next = direct.publishedStateForTest().base();
 					assertThat(next.languages(ordinal, in)).isNotNull();
