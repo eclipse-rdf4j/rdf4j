@@ -518,6 +518,28 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 
 	@Test
 	void sampledFeaturesLeaveRoomForUnsampledPostings() throws Exception {
+		checkSamplingBudget(0, LmdbLexicalAnchors.ALL / 4);
+	}
+
+	@Test
+	void sampledFeaturesReservePublicationSpace() throws Exception {
+		// 32 MiB less 12 MiB of raw counters and 12 MiB required for publication.
+		// Of the remaining 8 MiB, at most half is forecast for sampled features.
+		checkSamplingBudget(12L << 20, LmdbLexicalAnchors.ALL / 16);
+	}
+
+	@Test
+	void searchForecastHonorsHeapAndAccountIndependently() {
+		long gib = 1L << 30;
+		assertThat(LmdbLexicalBuildCoordinator.searchHeadroom(12 * gib, 12 * gib, gib)).isEqualTo(7 * gib);
+		assertThat(LmdbLexicalBuildCoordinator.searchHeadroom(12 * gib, 20 * gib, gib)).isEqualTo(11 * gib);
+		assertThat(LmdbLexicalBuildCoordinator.searchHeadroom(gib, 20 * gib, gib)).isZero();
+		assertThat(LmdbLexicalBuildCoordinator.searchHeadroom(12 * gib, 2 * gib, gib)).isZero();
+		assertThat(LmdbLexicalBuildCoordinator.searchHeadroom(Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE - 1))
+				.isZero();
+	}
+
+	private void checkSamplingBudget(long counters, int maximum) throws Exception {
 		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
 		var previous = logger.getLevel();
 		var events = new ListAppender<ILoggingEvent>();
@@ -531,8 +553,9 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		when(index.keyDomain(0, 1)).thenReturn(objects);
 		when(index.keyDomain(0, 3)).thenReturn(mock(ImmutablePagedQuadCsfIndex.KeyDomain.class));
 		when(objects.keyCount()).thenReturn(1L << 20);
-		try (var coordinator = new LmdbLexicalBuildCoordinator(mock(ValueStore.LexicalBuildSnapshot.class),
-				account, 1, 0, 1, System.nanoTime())) {
+		try (var hold = account.tryCharge(MemoryKind.BUILD_COUNTERS, counters);
+				var coordinator = new LmdbLexicalBuildCoordinator(mock(ValueStore.LexicalBuildSnapshot.class),
+						account, 1, 0, 1, System.nanoTime())) {
 			coordinator.finish(index);
 			coordinator.install(mock(LmdbInMemoryAdjacencyIndex.class), 1);
 			String report = events.list.stream()
@@ -542,7 +565,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 					.orElseThrow();
 			int coverage = Integer.parseInt(report.split("anchorCoverage=")[1].split("/")[0]);
 			// 64 bytes per key at full sampling. The other features do not shrink with this sample.
-			assertThat(coverage).isPositive().isLessThanOrEqualTo(LmdbLexicalAnchors.ALL / 4);
+			assertThat(coverage).isPositive().isLessThanOrEqualTo(maximum);
 		} finally {
 			logger.setLevel(previous);
 			logger.detachAppender(events);

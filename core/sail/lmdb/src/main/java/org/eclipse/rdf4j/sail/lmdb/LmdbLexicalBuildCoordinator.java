@@ -631,10 +631,23 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			}
 		}
 		Runtime vm = Runtime.getRuntime();
-		long available = Math.min(account.availableBytes(), vm.maxMemory() - vm.totalMemory() + vm.freeMemory());
+		long available = searchHeadroom(account.availableBytes(),
+				vm.maxMemory() - vm.totalMemory() + vm.freeMemory(), account.chargedBytes(MemoryKind.BUILD_COUNTERS));
 		return keys == 0 ? 0
 				: (int) Math.min(LmdbLexicalAnchors.ALL,
 						(double) (available / 2) / keys / 64 * LmdbLexicalAnchors.ALL);
+	}
+
+	// A single failed growth can invalidate a fingerprint for the entire build. Forecast
+	// using the same publication margin as tryChargeSearch (twice that margin on heap
+	// because fitsHeap allows a copy). Leave a quarter of free heap for allocation churn
+	// between collections. This is a sampling estimate, not a separate lexical budget.
+	static long searchHeadroom(long remaining, long freeHeap, long publication) {
+		long heap = freeHeap - freeHeap / 4;
+		if (publication >= remaining || publication > heap / 2) {
+			return 0;
+		}
+		return Math.min(remaining - publication, heap - 2 * publication);
 	}
 
 	private boolean collectTrigrams(int slot) {
