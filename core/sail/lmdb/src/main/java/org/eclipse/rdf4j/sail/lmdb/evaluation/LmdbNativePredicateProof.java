@@ -863,6 +863,8 @@ final class LmdbNativePredicateProof {
 	}
 
 	private record PairDomain(int type, int zone, int scales) {
+		private static final int VARIABLE_OFFSET = -1;
+
 		static PairDomain from(NativeAdjacency view) {
 			if (view.hasOrderedIntegerDomain()) {
 				return new PairDomain(ValueIds.T_ORD_INTEGER, 0, 0);
@@ -882,19 +884,40 @@ final class LmdbNativePredicateProof {
 			}
 			// Calendar bounds independently certify one packed type and a common explicit timezone.
 			var bounds = view.calendarBounds();
-			return bounds == null ? null : new PairDomain(bounds.type(), bounds.zone(), 0);
+			if (bounds != null) {
+				return new PairDomain(bounds.type(), bounds.zone(), 0);
+			}
+			if (datatype == CoreDatatype.XSD.DATETIME || datatype == CoreDatatype.XSD.DATETIMESTAMP) {
+				// Every statement must carry an explicit offset. An absent timezone can make
+				// an ordinary comparison indeterminate and must never be treated as UTC here.
+				var totals = view.calendarTotals();
+				if (totals != null && totals.withTimezone() > 0
+						&& totals.withTimezone() == view.objectKindCount(1 << ValueIds.TERM_KIND_LITERAL, false)) {
+					int type = datatype == CoreDatatype.XSD.DATETIME ? ValueIds.T_DATETIME : ValueIds.T_DATETIMESTAMP;
+					return new PairDomain(type, VARIABLE_OFFSET, 0);
+				}
+			}
+			return null;
+		}
+
+		private boolean dateTime() {
+			return type == ValueIds.T_DATETIME || type == ValueIds.T_DATETIMESTAMP;
 		}
 
 		PairDomain combine(PairDomain other) {
-			if (other == null || type != other.type || zone != other.zone) {
+			if (other == null || type != other.type || zone != other.zone && !dateTime()) {
 				return null;
 			}
-			return new PairDomain(type, zone, scales | other.scales);
+			return new PairDomain(type, zone == other.zone ? zone : VARIABLE_OFFSET, scales | other.scales);
 		}
 
 		boolean comparable(PairDomain other) {
-			return type == other.type && zone == other.zone || KernelScalar.floating(type)
+			return type == other.type && (zone == other.zone || dateTime()) || KernelScalar.floating(type)
 					&& KernelScalar.floating(other.type);
+		}
+
+		boolean normalizeZones(PairDomain other) {
+			return dateTime() && (zone == VARIABLE_OFFSET || zone != other.zone);
 		}
 	}
 
@@ -944,7 +967,8 @@ final class LmdbNativePredicateProof {
 			return input;
 		}
 		var op = first == pair.leftSlot ? pair.op : LmdbNativeAggregatePatternCompiler.reverseRangeOperator(pair.op);
-		var proof = new KernelScalar.OrderedPair(op, left.type, right.type, left.scales | right.scales);
+		var proof = new KernelScalar.OrderedPair(op, left.type, right.type, left.scales | right.scales,
+				left.normalizeZones(right));
 		var fused = new OrderedPairFilter(first, second, proof,
 				LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget) ? row.telemetryTarget : null);
 		return replaceFilter(input, original, fused, mask, row, false);

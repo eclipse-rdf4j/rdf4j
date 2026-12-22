@@ -140,7 +140,8 @@ class LmdbNativePackedFilterTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "decimal", "float", "double", "floatDouble", "date", "dateTime", "stamp", "string" })
+	@ValueSource(strings = { "decimal", "float", "double", "floatDouble", "date", "dateTime", "stamp", "zonedDateTime",
+			"zonedStamp", "string" })
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
@@ -180,6 +181,13 @@ class LmdbNativePackedFilterTest {
 					}
 					case "date" -> List.of(VF.createLiteral("2001-12-31Z", CoreDatatype.XSD.DATE),
 							VF.createLiteral("2002-01-01Z", CoreDatatype.XSD.DATE));
+					case "zonedDateTime", "zonedStamp" -> List.of("1969-12-31T23:59:59.999Z",
+							"1970-01-01T05:30:00+05:30", "1969-12-31T10:00:00-14:00",
+							"1970-01-01T14:00:00.001+14:00", "2000-02-29T23:59:59.999-03:30")
+							.stream()
+							.map(x -> VF.createLiteral(x, family.equals("zonedStamp") ? CoreDatatype.XSD.DATETIMESTAMP
+									: CoreDatatype.XSD.DATETIME))
+							.toList();
 					case "dateTime", "stamp" -> List.of("2001-12-31T23:59:59.999Z", "2002-01-01T00:00:00Z",
 							"2002-01-01T00:00:00.0Z", "2002-01-01T00:00:00.001Z")
 							.stream()
@@ -236,11 +244,33 @@ class LmdbNativePackedFilterTest {
 			}
 
 			if (family.equals("dateTime")) {
-				// Each side has a uniform offset, but comparing civil fields across offsets is unsafe.
+				// Different civil fields denote the same instant after offset normalization.
 				for (String route : List.of("irKernelInterpreted", "irKernel")) {
 					checkPair(actual, generic,
 							"SELECT ?s ?x ?y WHERE { ?s <urn:left> ?x . ?s <urn:offset> ?y FILTER (?x = ?y) }",
-							route, false);
+							route, true);
+				}
+				var third = VF.createIRI("urn:third");
+				var unknownZone = VF.createLiteral("2002-01-01T00:00:00", CoreDatatype.XSD.DATETIME);
+				for (var con : List.of(actual, generic)) {
+					con.add(subject, third, VF.createLiteral("2002-01-01T00:00:00Z", CoreDatatype.XSD.DATETIME));
+					con.add(subject, third, VF.createLiteral("2002-01-01T01:00:00+01:00", CoreDatatype.XSD.DATETIME));
+				}
+				// The third producer can bind x first, even if the join discards its unzoned value.
+				for (boolean add : List.of(true, false)) {
+					for (var con : List.of(actual, generic)) {
+						if (add) {
+							con.add(subject, third, unknownZone);
+						} else {
+							con.remove(subject, third, unknownZone);
+						}
+					}
+					AdjacencyEngagementTestAccess.foldHead(store);
+					for (String route : List.of("irKernel", "irKernelInterpreted")) {
+						checkPair(actual, generic,
+								"SELECT ?s ?x ?y WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y . ?s <urn:third> ?x FILTER (?x < ?y) }",
+								route, !add);
+					}
 				}
 			}
 			var exception = switch (family) {
@@ -248,6 +278,8 @@ class LmdbNativePackedFilterTest {
 			case "float" -> VF.createLiteral(1.0);
 			case "double", "floatDouble" -> VF.createLiteral(-0.0);
 			case "date" -> VF.createLiteral("2001-12-31", CoreDatatype.XSD.DATE);
+			case "zonedDateTime" -> VF.createLiteral("1970-01-01T00:00:00", CoreDatatype.XSD.DATETIME);
+			case "zonedStamp" -> VF.createLiteral("1970-01-01T00:00:00.0001Z", CoreDatatype.XSD.DATETIMESTAMP);
 			case "dateTime" -> VF.createLiteral("2002-01-01T01:00:00+01:00", CoreDatatype.XSD.DATETIME);
 			case "stamp" -> VF.createLiteral("2002-01-01T01:00:00+01:00", CoreDatatype.XSD.DATETIMESTAMP);
 			case "string" -> VF.createLiteral("dictionary");
@@ -265,7 +297,7 @@ class LmdbNativePackedFilterTest {
 				for (String route : List.of("irKernelInterpreted", "irKernel")) {
 					checkPair(actual, generic,
 							"SELECT ?s ?x ?y WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y FILTER (?x = ?y) }",
-							route, !add);
+							route, !add || family.equals("dateTime") || family.equals("stamp"));
 				}
 			}
 		} finally {

@@ -916,6 +916,7 @@ class LmdbNativeKernelIrEmitterTest {
 				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DOUBLE, ValueIds.T_DOUBLE, 0),
 				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DATE, ValueIds.T_DATE, 0),
 				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DATETIME, ValueIds.T_DATETIME, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DATETIME, ValueIds.T_DATETIME, 0, true),
 				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_SHORTSTRING, ValueIds.T_SHORTSTRING, 0))) {
 			var filter = new FilterValue(0, new Operand[] { Operand.col(0), Operand.col(1) }, true, null, binding,
 					pair);

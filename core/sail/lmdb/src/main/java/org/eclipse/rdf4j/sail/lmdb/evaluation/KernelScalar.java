@@ -93,7 +93,12 @@ final class KernelScalar {
 	}
 
 	/** Both encodings and the operator follow ascending hook slot order. Scales cover both decimal inputs. */
-	record OrderedPair(CompareOp op, int firstType, int secondType, int scales) implements PackedInstruction {
+	record OrderedPair(CompareOp op, int firstType, int secondType, int scales, boolean normalizeZones)
+			implements PackedInstruction {
+		OrderedPair(CompareOp op, int firstType, int secondType, int scales) {
+			this(op, firstType, secondType, scales, false);
+		}
+
 		OrderedPair(CompareOp op) {
 			this(op, ValueIds.T_ORD_INTEGER, ValueIds.T_ORD_INTEGER, 0);
 		}
@@ -107,6 +112,9 @@ final class KernelScalar {
 		}
 
 		private long key(long id) {
+			if (normalizeZones) {
+				return KernelRuntime.packedEpochMillis(id);
+			}
 			return switch (firstType) {
 			case ValueIds.T_ORD_INTEGER -> ValueIds.getValue(id);
 			case ValueIds.T_DECIMAL -> PackedDecimal.orderKey(scales, id);
@@ -127,12 +135,15 @@ final class KernelScalar {
 		}
 
 		private String operand(int type, String id) {
+			if (normalizeZones) {
+				return "KernelRuntime.packedEpochMillis(" + id + ")";
+			}
 			return type == ValueIds.T_DECIMAL ? PackedDecimal.coefficient(scales, id) : javaOperand(type, op, id);
 		}
 
 		@Override
 		public void key(StringBuilder key) {
-			key.append("orderedPair(")
+			key.append(normalizeZones ? "instantPair(" : "orderedPair(")
 					.append(op.name())
 					.append(',')
 					.append(firstType)
