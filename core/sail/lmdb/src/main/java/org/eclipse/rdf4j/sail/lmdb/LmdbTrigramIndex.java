@@ -29,6 +29,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private static final int POSTING_LIMIT = 4096;
 	// Bound the number of batches revisited by a probe, independent of the shared memory account.
 	private static final int MAX_BATCHES = 16;
+	private int batchLimit;
 	private final int[] extra;
 	private final int letters;
 	private final int literals;
@@ -67,8 +68,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	static Charge reserve(LmdbAdjacencyMemoryAccount account, long bytes) {
-		return LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
-				? account.tryCharge(MemoryKind.LEXICAL_SEARCH, bytes)
+		// The page builder holds the raw summaries until publication. Keep room for their
+		// compact copies both in the heap and in the account, including its parent.
+		long publication = account.chargedBytes(MemoryKind.BUILD_COUNTERS);
+		return LmdbAdjacencyMemoryAccount.fitsHeap(publication + bytes)
+				? account.tryChargeKeepingHeadroom(MemoryKind.LEXICAL_SEARCH, bytes, publication)
 				: null;
 	}
 
@@ -97,6 +101,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		try {
 			var index = new LmdbTrigramIndex(account, charge, extra, size);
 			index.anchors.restrict(coverage);
+			// The same pressure estimate must govern the much larger folded posting lists.
+			// Always allow the short list. Additional batches compete with page publication.
+			index.batchLimit = Math.max(1, coverage * MAX_BATCHES / LmdbLexicalAnchors.ALL);
 			return index;
 		} catch (RuntimeException | Error failure) {
 			charge.close();
@@ -497,14 +504,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		block.seen[slot] = stamp;
 		if (index >= foldedBase) {
-			block.record(slot, id, true, index < wildcardBase);
+			block.record(slot, id, index < wildcardBase ? batchLimit : 1);
 			return;
 		}
 		block.counts[slot] += delta;
 		if (block.counts[slot] == 0) {
 			block.sizes[slot] = 0;
 		} else if (delta > 0) {
-			block.record(slot, id, false, false);
+			block.record(slot, id, 0);
 		}
 	}
 
@@ -551,6 +558,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			compatible = false;
 			return;
 		}
+		batchLimit = Math.min(batchLimit, part.batchLimit);
 		if (!part.anchors.empty()) {
 			if (anchors.empty()) {
 				anchors.close();
@@ -573,7 +581,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				} else {
 					Block dest = writable(b);
 					if (dest != null) {
-						dest.merge(source, foldedBase - (b << SHIFT), wildcardBase - (b << SHIFT));
+						dest.merge(source, foldedBase - (b << SHIFT), wildcardBase - (b << SHIFT), batchLimit);
 					}
 				}
 			}
@@ -665,7 +673,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 
-		private void append(int slot, long id, boolean segment) {
+		private void append(int slot, long id, int batches) {
 			Posting old = postings[slot];
 			int size = old == null ? LIMIT : old.size;
 			if (old != null && old.ids[size - 1] == id) {
@@ -675,7 +683,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				int capacity = old == null || size == old.ids.length ? size * 2 : old.ids.length;
 				boolean seal = capacity > POSTING_LIMIT;
 				if (seal) {
-					if (!segment || old.sealed != null && old.sealed.count >= MAX_BATCHES - 1) {
+					if (batches <= 1 || old.sealed != null && old.sealed.count >= batches - 1) {
 						invalidate(slot);
 						return;
 					}
@@ -723,7 +731,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 		// Saturation forfeits the list, never the count. Deletions can leave stale candidates.
 		// Consumers must confirm visibility before reading a label and use its current run size.
-		void record(int slot, long id, boolean expand, boolean segment) {
+		void record(int slot, long id, int batches) {
 			int size = sizes[slot];
 			if (size < 0) {
 				return;
@@ -734,8 +742,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					return;
 				}
 			}
-			if (size == LIMIT && id != 0 && expand) {
-				append(slot, id, segment);
+			if (size == LIMIT && id != 0 && batches > 0) {
+				append(slot, id, batches);
 			} else if (size == LIMIT || id == 0) {
 				invalidate(slot);
 			} else {
@@ -744,7 +752,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 
-		void merge(Block source, int firstFolded, int firstWildcard) {
+		void merge(Block source, int firstFolded, int firstWildcard, int batches) {
 			for (int i = 0; i < WIDTH; i++) {
 				counts[i] += source.counts[i];
 				if (source.sizes[i] < 0) {
@@ -758,13 +766,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 							continue;
 						}
 						for (int j = 0; j < POSTING_LIMIT && sizes[i] >= 0; j++) {
-							record(i, batch.id(j), true, true);
+							record(i, batch.id(j), batches);
 						}
 					}
 					int length = list == null ? source.sizes[i] : list.size;
 					for (int j = 0; j < length && sizes[i] >= 0; j++) {
-						record(i, list == null ? source.ids[i * LIMIT + j] : list.ids[j], i >= firstFolded,
-								i < firstWildcard);
+						record(i, list == null ? source.ids[i * LIMIT + j] : list.ids[j],
+								i < firstFolded ? 0 : i < firstWildcard ? batches : 1);
 					}
 				}
 			}

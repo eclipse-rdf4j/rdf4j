@@ -36,6 +36,38 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbLexicalAccumulatorTest {
 	@Test
+	void postingGrowthProtectsLivePublicationWorkspace() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var counters = account.tryCharge(MemoryKind.BUILD_COUNTERS, 400000);
+				var posting = LmdbTrigramIndex.reserve(account, 300000)) {
+			assertNotNull(counters);
+			assertNull(posting);
+			try (var publication = account.tryCharge(MemoryKind.JAVA_METADATA, 400000)) {
+				assertNotNull(publication);
+			}
+		}
+		try (var later = LmdbTrigramIndex.reserve(account, 900000)) {
+			assertNotNull(later);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void sampledBuildersShedLargePostingsBeforeLosingRareKeys() {
+		var account = new LmdbAdjacencyMemoryAccount(4L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL / 32)) {
+			char[] common = "abab".toCharArray();
+			for (int i = 1; i <= 4097; i++) {
+				index.add(i, common, common.length, 1);
+			}
+			index.add(5000, "xyz".toCharArray(), 3, 1);
+			assertArrayEquals(new long[] { 5000 }, index.candidates("xyz", true));
+			assertNull(index.candidateBatches("abab", true, null));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void anEmptyPartialWorkerCannotProveAbsenceForOmittedPrefixes() {
 		var account = new LmdbAdjacencyMemoryAccount(4L << 20);
 		try (var all = new LmdbLexicalAnchors(account);

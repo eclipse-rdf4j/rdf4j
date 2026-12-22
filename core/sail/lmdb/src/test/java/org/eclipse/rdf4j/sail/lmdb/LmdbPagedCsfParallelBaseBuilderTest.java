@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
@@ -362,6 +363,26 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 
 	@Test
 	void lexicalRootVisitsAreIndependentOfDictionaryReads() throws Exception {
+		checkPublication(Publication.COMPLETE);
+	}
+
+	@Test
+	void failedTablePublicationReportsRefusal() throws Exception {
+		checkPublication(Publication.NO_TABLE);
+	}
+
+	@Test
+	void failedPagePublicationReportsRefusal() throws Exception {
+		checkPublication(Publication.NO_PAGE);
+	}
+
+	private enum Publication {
+		COMPLETE,
+		NO_TABLE,
+		NO_PAGE
+	}
+
+	private void checkPublication(Publication publication) throws Exception {
 		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
 		var previous = logger.getLevel();
 		var events = new ListAppender<ILoggingEvent>();
@@ -394,10 +415,24 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			for (int i = 0; i < 4; i++) {
 				when(base.keyDomain(0, i)).thenReturn(i == 0 ? domain : empty);
 			}
-			coordinator.install(base, 1);
-			var attached = ArgumentCaptor.forClass(LmdbPageSummaries.class);
-			verify(base).attachSummaries(attached.capture());
-			attached.getValue().close();
+			if (publication == Publication.NO_TABLE) {
+				account.refuseKindForTest(MemoryKind.JAVA_METADATA);
+			}
+			// Leave exactly enough space for the single-predicate table.
+			try (var pressure = publication == Publication.NO_PAGE
+					? account.tryCharge(MemoryKind.JAVA_METADATA, account.availableBytes() - 168)
+					: null) {
+				coordinator.install(base, 1);
+			}
+			if (publication != Publication.NO_TABLE) {
+				var attached = ArgumentCaptor.forClass(LmdbPageSummaries.class);
+				verify(base).attachSummaries(attached.capture());
+				attached.getValue().close();
+			}
+			if (publication != Publication.COMPLETE) {
+				assertThat(events.list.stream().map(ILoggingEvent::getFormattedMessage))
+						.anyMatch(message -> message.contains("installed=0") && message.contains("refusals=1"));
+			}
 			assertThat(events.list.stream().map(ILoggingEvent::getFormattedMessage))
 					.anyMatch(message -> message.contains("keys=2 dictionaryReads=0"));
 		} finally {

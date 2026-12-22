@@ -70,7 +70,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private long lastWork;
 	private long workerNanos;
 	private long workerCpu;
-	private int refusals;
+	private long refusals;
 	private int peakActive;
 	private int completedRanges;
 	private final Plane[] planes = { new Plane(), new Plane(), new Plane(), new Plane() };
@@ -996,9 +996,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (!enabled()) {
 			return;
 		}
-		LmdbPageSummaries table = !discarded && !mapIncomplete && processed > 0
-				? LmdbPageSummaries.create(predicateCount, account)
-				: null;
+		boolean publish = !discarded && !mapIncomplete && processed > 0;
+		LmdbPageSummaries table = publish ? LmdbPageSummaries.create(predicateCount, account) : null;
+		if (publish && table == null) {
+			refusals++;
+		}
 		boolean attached = false;
 		try {
 			install(base, predicateCount, table);
@@ -1041,12 +1043,16 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						}
 						int i = f.offset;
 						boolean iri = f.data[i + WORDS - 1] != 0;
+						boolean eligiblePage = iri || f.data[i + 1] != 0;
 						if (!table.install(slot, expected, page, f.data, i)) {
+							if (eligiblePage) {
+								refusals++;
+							}
 							complete = false;
 							continue;
 						}
 						installed++;
-						if (iri || f.data[i + 1] != 0) {
+						if (eligiblePage) {
 							installedEligible++;
 						}
 						if (!iri && f.runs != null && f.runs[i / WORDS] != null) {
@@ -1120,12 +1126,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		logger.info("Adjacency lexical: workers={} pages={} processed={} eligible={} installed={} domains={} keys={} "
 				+ "dictionaryReads={} inlineReads={} repeats={} seeks={} advances={} firstMillis={} lastMillis={} "
 				+ "workerMillis={} cpuMillis={} scratchBytes={} retainedBytes={} refusals={} discarded={} peakActive={} installedEligible={} "
-				+ "scanPages={} scanBytes={} literalRows={}",
+				+ "scanPages={} scanBytes={} anchorCoverage={}/{} literalRows={}",
 				launched, pages, processed, eligible, installed, domains, keys, dictionary, inline, repeated, seeks,
 				advances, firstWork == 0 ? 0 : millis(firstWork - start), lastWork == 0 ? 0 : millis(lastWork - start),
 				millis(workerNanos), millis(workerCpu), scratch, table == null ? 0 : table.bytes, refusals,
 				discarded || mapIncomplete, peakActive, installedEligible,
-				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes, literalRows);
+				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes,
+				anchorCoverage, LmdbLexicalAnchors.ALL, literalRows);
 	}
 
 	private static long millis(long nanos) {
