@@ -93,6 +93,75 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void saturatedAndRefusedFingerprintsLeaveOtherAnchorsComplete() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var worker = new LmdbLexicalAnchors(account);
+				var sibling = new LmdbLexicalAnchors(account);
+				var fold = new LmdbLexicalAnchors(account)) {
+			char[] frequent = "abcde".toCharArray();
+			worker.add(9, "quiet".toCharArray(), 5);
+			for (int i = 1; i <= 600000; i++) {
+				worker.add(((long) i << 8) + 9, frequent, 5);
+			}
+			assertNull(worker.candidates("abcde", null));
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			worker.add(1L << 42, "snowy".toCharArray(), 5);
+			account.clearRefusalForTest();
+			assertNull(worker.candidates("snowy", null));
+			sibling.add(265, "snowy".toCharArray(), 5);
+			sibling.add(521, "quiet".toCharArray(), 5);
+			worker.sealWorker();
+			sibling.sealWorker();
+			sibling.absorbWorker(worker);
+			assertNull(sibling.candidates("snowy", null));
+			fold.merge(sibling);
+			assertNull(fold.candidates("abcde", null));
+			assertNull(fold.candidates("snowy", null));
+			long[] ids = new long[3];
+			assertEquals(2, fold.candidates("abcde snowy quiet", null).applyAsInt(ids));
+			assertArrayEquals(new long[] { 9, 521, 0 }, ids);
+			assertEquals(1, account.refusedCount());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void largeWorkersMergeIndependentRefusalsAndReleaseTheirCounters() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var first = new LmdbLexicalAnchors(account)) {
+			try (var second = new LmdbLexicalAnchors(account)) {
+				char[] word = "abcde".toCharArray();
+				for (int i = 1; i <= 300000; i++) {
+					first.add(((long) i << 8) + 9, word, 5);
+					second.add(((long) i << 8) + 17, word, 5);
+				}
+				first.add(9, "quiet".toCharArray(), 5);
+				second.add(17, "quiet".toCharArray(), 5);
+				account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				first.add(1L << 42, "snowy".toCharArray(), 5);
+				second.add(1L << 42, "storm".toCharArray(), 5);
+				first.sealWorker();
+				second.sealWorker();
+				first.absorbWorker(second);
+				assertEquals(2, account.refusedCount());
+				assertEquals(account.totalChargedBytes(), first.bytes() + second.bytes());
+			}
+			assertEquals(account.totalChargedBytes(), first.bytes());
+			assertNull(first.candidates("snowy", null));
+			assertNull(first.candidates("storm", null));
+			long[] ids = new long[2];
+			assertEquals(2, first.candidates("quiet", null).applyAsInt(ids));
+			assertArrayEquals(new long[] { 9, 17 }, ids);
+			try (var refusedCopy = new LmdbLexicalAnchors(account)) {
+				refusedCopy.merge(first);
+				assertNull(refusedCopy.candidates("quiet", null));
+				assertNotNull(first.candidates("quiet", null));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void phraseBoundarySurvivesSparseFiveLetterSampling() {
 		var account = new LmdbAdjacencyMemoryAccount(4L << 20);
 		try (var left = new LmdbLexicalAnchors(account);

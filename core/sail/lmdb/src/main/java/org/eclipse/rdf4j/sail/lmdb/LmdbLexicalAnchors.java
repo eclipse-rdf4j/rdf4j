@@ -37,6 +37,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private final AtomicInteger owners = new AtomicInteger(1);
 	private long bytes;
 	private boolean missing;
+	// Track large populations only. A bucket includes every colliding feature. Its value is
+	// an admission counter since promotion, never a cardinality or a truth guarantee.
+	private static final int BUCKETS = 1 << (Integer.SIZE - SHIFT);
+	private static final long TRACKING_BYTES = 256L + BUCKETS * Integer.BYTES;
+	private static final int INCOMPLETE = 1 << 18;
+	private Charge tracking;
+	private int[] frequencies;
 
 	LmdbLexicalAnchors(LmdbAdjacencyMemoryAccount account) {
 		this.account = account;
@@ -52,7 +59,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	boolean empty() {
-		return !missing && coverage == ALL && groups.isEmpty();
+		return !missing && frequencies == null && coverage == ALL && groups.isEmpty();
 	}
 
 	LmdbLexicalAnchors retain() {
@@ -136,6 +143,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				continue;
 			}
 			previous = key;
+			int bucket = key >>> SHIFT;
+			if (frequencies != null && (frequencies[bucket] == INCOMPLETE || ++frequencies[bucket] == INCOMPLETE)) {
+				continue;
+			}
 			if (segment == null) {
 				segment = groups.get(base);
 			}
@@ -144,8 +155,16 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				return;
 			}
 			if (segment == null || segment.sealed || segment.size == segment.ids.length) {
+				if (frequencies == null && bytes >= TRACKING_BYTES && !track()) {
+					discard();
+					return;
+				}
 				segment = grow(base, segment);
 				if (segment == null) {
+					if (frequencies != null) {
+						frequencies[bucket] = INCOMPLETE;
+						continue;
+					}
 					discard();
 					return;
 				}
@@ -184,6 +203,46 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return next;
 	}
 
+	private boolean track() {
+		var charge = LmdbTrigramIndex.reserve(account, TRACKING_BYTES);
+		if (charge == null) {
+			return false;
+		}
+		try {
+			frequencies = new int[BUCKETS];
+			tracking = charge;
+			bytes += charge.bytes();
+			return true;
+		} catch (RuntimeException | Error failure) {
+			charge.close();
+			throw failure;
+		}
+	}
+
+	private boolean mergeCoverage(LmdbLexicalAnchors part, boolean consume) {
+		if (part.frequencies == null) {
+			return true;
+		}
+		if (frequencies == null) {
+			if (consume) {
+				tracking = part.tracking;
+				frequencies = part.frequencies;
+				bytes += tracking.bytes();
+				part.bytes -= tracking.bytes();
+				part.tracking = null;
+				part.frequencies = null;
+				return true;
+			}
+			if (!track()) {
+				return false;
+			}
+		}
+		for (int i = 0; i < BUCKETS; i++) {
+			frequencies[i] = Math.min(INCOMPLETE, frequencies[i] + part.frequencies[i]);
+		}
+		return true;
+	}
+
 	void sealWorker() {
 		for (Segment head : groups.values()) {
 			if (!head.sealed) {
@@ -200,7 +259,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			throw new IllegalStateException("Cannot consume shared lexical segments");
 		}
 		restrict(part.coverage);
-		if (missing || part.missing) {
+		if (missing || part.missing || !mergeCoverage(part, true)) {
 			discard();
 			return;
 		}
@@ -218,8 +277,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				tail.next = previous;
 			}
 		}
-		bytes += part.bytes;
-		part.bytes = 0;
+		bytes += part.bytes - (part.tracking == null ? 0 : part.tracking.bytes());
+		part.bytes = part.tracking == null ? 0 : part.tracking.bytes();
 	}
 
 	// Borrow only immutable payloads. Copy the writer's partial head without mutating a published source.
@@ -228,7 +287,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return;
 		}
 		restrict(part.coverage);
-		if (part.missing) {
+		if (part.missing || !mergeCoverage(part, false)) {
 			discard();
 			return;
 		}
@@ -294,6 +353,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			} else {
 				continue;
 			}
+			if (frequencies != null && frequencies[key >>> SHIFT] == INCOMPLETE) {
+				continue;
+			}
 			int at = 0;
 			while (at < count && keys[at] != key) {
 				at++;
@@ -327,6 +389,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 		}
 		groups.clear();
+		if (tracking != null) {
+			tracking.close();
+			tracking = null;
+			frequencies = null;
+		}
 		bytes = 0;
 	}
 
