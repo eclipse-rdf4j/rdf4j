@@ -16,7 +16,6 @@ import java.util.Locale;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
-import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 
 /**
  * Case-sensitive triples, single-dot patterns and folded counts with optional candidate lists. Blocks follow the
@@ -71,12 +70,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	static Charge reserve(LmdbAdjacencyMemoryAccount account, long bytes) {
-		// The page builder holds the raw summaries until publication. Keep room for their
-		// compact copies both in the heap and in the account, including its parent.
-		long publication = account.chargedBytes(MemoryKind.BUILD_COUNTERS);
-		return LmdbAdjacencyMemoryAccount.fitsHeap(publication + bytes)
-				? account.tryChargeKeepingHeadroom(MemoryKind.LEXICAL_SEARCH, bytes, publication)
-				: null;
+		return account.tryChargeSearch(bytes);
 	}
 
 	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account) {
@@ -116,6 +110,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	long anchorBytes() {
 		return anchors.bytes();
+	}
+
+	int incompleteBuckets() {
+		return anchors.incompleteBuckets();
 	}
 
 	int missingBlocks() {

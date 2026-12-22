@@ -58,6 +58,23 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return bytes;
 	}
 
+	// Count unavailable buckets in the published union once, even if several workers
+	// lost the same fingerprint. Unsampled prefixes are reported by coverage separately.
+	int incompleteBuckets() {
+		if (missing) {
+			return BUCKETS;
+		}
+		int count = 0;
+		if (frequencies != null) {
+			for (int frequency : frequencies) {
+				if (frequency == INCOMPLETE) {
+					count++;
+				}
+			}
+		}
+		return count;
+	}
+
 	boolean empty() {
 		return !missing && frequencies == null && coverage == ALL && groups.isEmpty();
 	}

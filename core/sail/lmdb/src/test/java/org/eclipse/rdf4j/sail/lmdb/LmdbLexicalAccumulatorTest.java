@@ -104,6 +104,7 @@ class LmdbLexicalAccumulatorTest {
 				worker.add(((long) i << 8) + 9, frequent, 5);
 			}
 			assertNull(worker.candidates("abcde", null));
+			assertEquals(1, worker.incompleteBuckets());
 			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
 			worker.add(1L << 42, "snowy".toCharArray(), 5);
 			account.clearRefusalForTest();
@@ -117,6 +118,12 @@ class LmdbLexicalAccumulatorTest {
 			fold.merge(sibling);
 			assertNull(fold.candidates("abcde", null));
 			assertNull(fold.candidates("snowy", null));
+			assertEquals(2, fold.incompleteBuckets());
+			assertEquals(1, account.searchBudgetRefusals());
+			assertEquals(0, account.searchHeapRefusals());
+			assertNull(account.tryChargeSearch(Runtime.getRuntime().maxMemory()));
+			assertEquals(1, account.searchHeapRefusals());
+			assertEquals(1, account.searchBudgetRefusals());
 			long[] ids = new long[3];
 			assertEquals(2, fold.candidates("abcde snowy quiet", null).applyAsInt(ids));
 			assertArrayEquals(new long[] { 9, 521, 0 }, ids);

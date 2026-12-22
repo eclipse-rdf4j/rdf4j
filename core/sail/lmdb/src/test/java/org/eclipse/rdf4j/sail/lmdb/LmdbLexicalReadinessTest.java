@@ -140,6 +140,7 @@ class LmdbLexicalReadinessTest {
 			assertThat(messages)
 					.anyMatch(line -> line.startsWith("Adjacency lexical: ")
 							&& line.contains(" trigramIndexes=0 missingBlocks=0 anchorBytes=0 ")
+							&& line.contains(" incompleteBuckets=0 searchHeapRefusals=0 searchBudgetRefusals=0 ")
 							&& line.endsWith(" literalRows=3000"));
 		} finally {
 			logger.detachAppender(events);

@@ -81,6 +81,8 @@ final class LmdbAdjacencyMemoryAccount {
 	private long refusedBytes;
 
 	private long refusedCount;
+	private long searchHeapRefusals;
+	private long searchBudgetRefusals;
 
 	private MemoryKind refusedKindForTest;
 
@@ -292,6 +294,29 @@ final class LmdbAdjacencyMemoryAccount {
 	 */
 	boolean tryReserve(MemoryKind kind, long bytes) {
 		return tryReserve(kind, bytes, 0);
+	}
+
+	// Search must leave room for compact copies of the raw summaries until publication.
+	// Track skipped speculative charges separately from hard account failures.
+	synchronized Charge tryChargeSearch(long bytes) {
+		long publication = chargedBytes(MemoryKind.BUILD_COUNTERS);
+		if (!fitsHeap(publication + bytes)) {
+			searchHeapRefusals++;
+			return null;
+		}
+		Charge charge = tryChargeKeepingHeadroom(MemoryKind.LEXICAL_SEARCH, bytes, publication);
+		if (charge == null) {
+			searchBudgetRefusals++;
+		}
+		return charge;
+	}
+
+	synchronized long searchHeapRefusals() {
+		return searchHeapRefusals;
+	}
+
+	synchronized long searchBudgetRefusals() {
+		return searchBudgetRefusals;
 	}
 
 	/** A speculative workspace charge that leaves room for output in this account and its parent. */

@@ -42,6 +42,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private final int workers;
 	private final int limit;
 	private final long start;
+	private final long initialSearchHeapRefusals;
+	private final long initialSearchBudgetRefusals;
 	private final Fragment[] fragments;
 	private final Charge overhead;
 	private final long[] winners;
@@ -95,6 +97,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			int workers, int ranges, int predicates, long start) {
 		this.snapshot = snapshot;
 		this.account = account;
+		initialSearchHeapRefusals = account.searchHeapRefusals();
+		initialSearchBudgetRefusals = account.searchBudgetRefusals();
 		runsBudget = new LmdbLexicalRuns.Budget(account);
 		this.workers = workers;
 		this.start = start;
@@ -1024,6 +1028,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long domains = 0;
 		long trigramIndexes = 0;
 		long missingBlocks = 0;
+		long incompleteBuckets = 0;
 		long anchorBytes = 0;
 		for (Fragment f : fragments) {
 			if (f != null) {
@@ -1078,6 +1083,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						if (domain.characters.hasTrigrams()) {
 							trigramIndexes++;
 							missingBlocks += domain.characters.missingBlocks();
+							incompleteBuckets += domain.characters.incompleteBuckets();
 							anchorBytes += domain.characters.anchorBytes();
 						}
 						domain.bytes += domain.characters.bytes();
@@ -1135,13 +1141,16 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		logger.info("Adjacency lexical: workers={} pages={} processed={} eligible={} installed={} domains={} keys={} "
 				+ "dictionaryReads={} inlineReads={} repeats={} seeks={} advances={} firstMillis={} lastMillis={} "
 				+ "workerMillis={} cpuMillis={} scratchBytes={} retainedBytes={} refusals={} discarded={} peakActive={} installedEligible={} "
-				+ "scanPages={} scanBytes={} anchorCoverage={}/{} trigramIndexes={} missingBlocks={} anchorBytes={} literalRows={}",
+				+ "scanPages={} scanBytes={} anchorCoverage={}/{} trigramIndexes={} missingBlocks={} anchorBytes={} "
+				+ "incompleteBuckets={} searchHeapRefusals={} searchBudgetRefusals={} literalRows={}",
 				launched, pages, processed, eligible, installed, domains, keys, dictionary, inline, repeated, seeks,
 				advances, firstWork == 0 ? 0 : millis(firstWork - start), lastWork == 0 ? 0 : millis(lastWork - start),
 				millis(workerNanos), millis(workerCpu), scratch, table == null ? 0 : table.bytes, refusals,
 				discarded || mapIncomplete, peakActive, installedEligible,
 				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes,
-				anchorCoverage, LmdbLexicalAnchors.ALL, trigramIndexes, missingBlocks, anchorBytes, literalRows);
+				anchorCoverage, LmdbLexicalAnchors.ALL, trigramIndexes, missingBlocks, anchorBytes, incompleteBuckets,
+				account.searchHeapRefusals() - initialSearchHeapRefusals,
+				account.searchBudgetRefusals() - initialSearchBudgetRefusals, literalRows);
 	}
 
 	private static long millis(long nanos) {
