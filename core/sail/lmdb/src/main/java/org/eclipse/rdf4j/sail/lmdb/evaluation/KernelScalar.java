@@ -104,12 +104,21 @@ final class KernelScalar {
 		}
 
 		boolean matches(long first, long second) {
-			if (floating(firstType)) {
-				return LmdbNativeExpressionOps.compareDoubleValues(floatingValue(firstType, first),
-						floatingValue(secondType, second), op);
+			if (floating(firstType) || floating(secondType)) {
+				return LmdbNativeExpressionOps.compareDoubleValues(promoted(firstType, first),
+						promoted(secondType, second), op);
 			}
 			return LmdbNativeExpressionOps.compareOrdering(Long.compare(key(firstType, first), key(secondType, second)),
 					op);
+		}
+
+		private double promoted(int type, long id) {
+			if (type != ValueIds.T_ORD_INTEGER) {
+				return floatingValue(type, id);
+			}
+			// Round directly to the other operand's precision. A double intermediate can change float ties.
+			long value = ValueIds.orderedIntegerValue(id);
+			return firstType == ValueIds.T_FLOAT || secondType == ValueIds.T_FLOAT ? (float) value : (double) value;
 		}
 
 		private long key(int type, long id) {
@@ -140,6 +149,10 @@ final class KernelScalar {
 		private String operand(int type, String id) {
 			if (normalizeZones) {
 				return "KernelRuntime.packedEpochMillis(" + id + ")";
+			}
+			if (type == ValueIds.T_ORD_INTEGER && (floating(firstType) || floating(secondType))) {
+				// Java binary numeric promotion performs the long-to-float or long-to-double conversion.
+				return "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)";
 			}
 			if (type == ValueIds.T_ORD_INTEGER && scales != 0) {
 				return PackedDecimal.integerExpression(scales, id);

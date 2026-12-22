@@ -141,7 +141,8 @@ class LmdbNativePackedFilterTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "decimal", "integerDecimal", "decimalInteger", "boolean", "float", "double", "floatDouble",
-			"date", "dateTime", "stamp", "zonedDateTime",
+			"integerFloat", "floatInteger", "integerDouble", "doubleInteger", "date", "dateTime", "stamp",
+			"zonedDateTime",
 			"zonedStamp", "string" })
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
@@ -182,6 +183,24 @@ class LmdbNativePackedFilterTest {
 					case "decimal" -> List.of(VF.createLiteral(new BigDecimal("-987654321.1")),
 							VF.createLiteral(new BigDecimal("1.2")), VF.createLiteral(new BigDecimal("1.2000")),
 							VF.createLiteral(new BigDecimal("1.1999")));
+					case "integerFloat", "floatInteger", "integerDouble", "doubleInteger" -> {
+						boolean integer = family.startsWith("integer") == p.equals(left);
+						if (integer) {
+							// One above a float midpoint. Going through double first rounds to the wrong float.
+							long above = (1L << 54) + (1L << 30) + 1;
+							yield List.of(-(1L << 55), -above, -1L, 0L, 16777216L, 16777217L,
+									9007199254740993L, above, (1L << 55) - 1)
+									.stream()
+									.map(x -> VF.createLiteral(x.longValue()))
+									.toList();
+						}
+						boolean single = family.equals("integerFloat") || family.equals("floatInteger");
+						yield List.of(-0x1p54, -1.0, single ? -0.0 : Double.MIN_VALUE, 0.0, 0x1p24, 0x1p53, 0x1p54,
+								Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, Double.NaN)
+								.stream()
+								.map(x -> single ? VF.createLiteral(x.floatValue()) : VF.createLiteral(x.doubleValue()))
+								.toList();
+					}
 					case "float", "double", "floatDouble" -> {
 						boolean single = family.equals("float") || family.equals("floatDouble") && p.equals(left);
 						// Negative zero is dictionary-backed for doubles. Check it separately below.
@@ -290,7 +309,8 @@ class LmdbNativePackedFilterTest {
 			case "integerDecimal", "decimalInteger" -> VF.createLiteral(new BigDecimal("1.00001"));
 			case "decimal" -> VF.createLiteral(new BigDecimal("1.20001"));
 			case "float" -> VF.createLiteral(1.0);
-			case "double", "floatDouble" -> VF.createLiteral(-0.0);
+			case "integerFloat", "floatInteger", "integerDouble", "doubleInteger", "double", "floatDouble" ->
+				VF.createLiteral(-0.0);
 			case "date" -> VF.createLiteral("2001-12-31", CoreDatatype.XSD.DATE);
 			case "zonedDateTime" -> VF.createLiteral("1970-01-01T00:00:00", CoreDatatype.XSD.DATETIME);
 			case "zonedStamp" -> VF.createLiteral("1970-01-01T00:00:00.0001Z", CoreDatatype.XSD.DATETIMESTAMP);
