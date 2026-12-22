@@ -242,7 +242,15 @@ public class DescribeIteration extends LookAheadIteration<BindingSet> {
 		Var objVar = Var.of(VARNAME_OBJECT, object);
 
 		StatementPattern pattern = new StatementPattern(subjVar, predVar, objVar);
-		return strategy.evaluate(pattern, parentBindings);
+		// The described node takes the place of a caller's binding of the same name instead of contradicting it.
+		QueryBindingSet input = new QueryBindingSet(parentBindings);
+		if (subject != null) {
+			input.removeBinding(VARNAME_SUBJECT);
+		}
+		if (object != null) {
+			input.removeBinding(VARNAME_OBJECT);
+		}
+		return strategy.evaluate(pattern, input);
 	}
 
 	private CloseableIteration<BindingSet> evaluateExpansion(Value subject, Value object) {

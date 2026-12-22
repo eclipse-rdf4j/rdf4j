@@ -853,31 +853,19 @@ final class LmdbAdjacencyDeltaApplier {
 		if (count < 0) {
 			count = LmdbAdjacencyDeltaGeneration.countNeighbors(old.catalog, old.handle);
 		}
-		var run = new LmdbAdjacencyRunCodec.RunCursor();
-		LmdbAdjacencyRunCodec.resolve(old.catalog, old.handle, run);
+		var run = new OldPairs(old);
 		long position = 0;
 		for (int i = 0; i < mutations.size();) {
 			long neighbor = mutations.neighborAt(i);
-			// The context-aware CSF lower bound walks intervening extents. Only the first occurrence
-			// of this neighbor matters here, so seek by ordinal across the entire remaining run.
-			long high = run.edgeCount();
-			while (position < high) {
-				long middle = (position + high) >>> 1;
-				if (Long.compareUnsigned(LmdbAdjacencyRunCodec.neighborAt(run, middle), neighbor) < 0) {
-					position = middle + 1;
-				} else {
-					high = middle;
-				}
-			}
-			boolean present = position < run.edgeCount() && LmdbAdjacencyRunCodec.neighborAt(run, position) == neighbor;
+			position = run.seek(position, neighbor);
+			boolean present = position < run.edgeCount() && run.neighborAt(position) == neighbor;
 			boolean remains = present;
 			boolean added = false;
 			do {
 				added |= mutations.addAt(i);
-				if (!added && remains
-						&& LmdbAdjacencyRunCodec.contextAt(old.contexts, run, position) == mutations.contextAt(i)) {
+				if (!added && remains && run.contextAt(position) == mutations.contextAt(i)) {
 					position++;
-					remains = position < run.edgeCount() && LmdbAdjacencyRunCodec.neighborAt(run, position) == neighbor;
+					remains = position < run.edgeCount() && run.neighborAt(position) == neighbor;
 				}
 				i++;
 			} while (i < mutations.size() && mutations.neighborAt(i) == neighbor);
@@ -887,6 +875,73 @@ final class LmdbAdjacencyDeltaApplier {
 			}
 		}
 		return count;
+	}
+
+	/**
+	 * Reads an old row forward in windows. A single pair costs as much to decode as everything before it on its page.
+	 */
+	private static final class OldPairs {
+		private static final int WINDOW = 4_096;
+		private final LmdbAdjacencyRunCodec.RunCursor run = new LmdbAdjacencyRunCodec.RunCursor();
+		private final ContextCatalog catalog;
+		private final long[] neighbors;
+		private final long[] contexts;
+		private long from;
+		private int size;
+
+		OldPairs(OldRun old) {
+			LmdbAdjacencyRunCodec.resolve(old.catalog, old.handle, run);
+			catalog = old.contexts;
+			int window = (int) Math.min(WINDOW, run.edgeCount());
+			neighbors = new long[window];
+			contexts = new long[window];
+		}
+
+		long edgeCount() {
+			return run.edgeCount();
+		}
+
+		long neighborAt(long ordinal) {
+			return neighbors[load(ordinal)];
+		}
+
+		long contextAt(long ordinal) {
+			return contexts[load(ordinal)];
+		}
+
+		private int load(long ordinal) {
+			if (ordinal < from || ordinal >= from + size) {
+				from = ordinal;
+				size = LmdbAdjacencyRunCodec.copy(catalog, run, ordinal, neighbors.length, neighbors, 0, contexts, 0);
+			}
+			return (int) (ordinal - from);
+		}
+
+		/** The first ordinal from {@code position} on whose neighbor is not below {@code neighbor}. */
+		long seek(long position, long neighbor) {
+			long low = position;
+			long high = edgeCount();
+			if (low < high) {
+				load(low);
+				boolean loaded = Long.compareUnsigned(neighbors[size - 1], neighbor) >= 0;
+				if (loaded) {
+					high = from + size - 1;
+				} else {
+					low = from + size;
+				}
+				while (low < high) {
+					long middle = (low + high) >>> 1;
+					long found = loaded ? neighbors[(int) (middle - from)]
+							: LmdbAdjacencyRunCodec.neighborAt(run, middle);
+					if (Long.compareUnsigned(found, neighbor) < 0) {
+						low = middle + 1;
+					} else {
+						high = middle;
+					}
+				}
+			}
+			return low;
+		}
 	}
 
 	private final class RowMutations implements LmdbAdjacencySupernodeRewriter.SortedMutationSource {

@@ -91,6 +91,13 @@ public final class KernelContext {
 		return this;
 	}
 
+	/** The coordinator holds the reservation for this kernel's buffers, so the kernel itself reserves nothing. */
+	public KernelContext withPrepaidMemory() {
+		this.memoryLedger = null;
+		this.memoryLedgerSupplier = null;
+		return this;
+	}
+
 	public org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.QueryLedger groupMemoryLedger() {
 		if (memoryLedger == null && memoryLedgerSupplier != null)
 			memoryLedger = memoryLedgerSupplier.get();

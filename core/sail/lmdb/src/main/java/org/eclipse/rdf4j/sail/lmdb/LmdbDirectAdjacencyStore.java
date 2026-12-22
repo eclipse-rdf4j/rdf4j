@@ -41,6 +41,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongPredicate;
 
@@ -836,13 +837,18 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	/** Waits until the applier has nothing queued, requested or in flight on a worker. */
 	boolean awaitApplierIdleForTest(long timeout, TimeUnit unit) {
 		long deadline = System.nanoTime() + unit.toNanos(timeout);
-		while (!applier.idle() || !awaitWorkersIdleForTest(1, TimeUnit.MILLISECONDS)) {
+		while (lexicalJobHoldsFold() || !applier.idle() || !awaitWorkersIdleForTest(1, TimeUnit.MILLISECONDS)) {
 			if (System.nanoTime() > deadline) {
 				return false;
 			}
 			Thread.onSpinWait();
 		}
 		return true;
+	}
+
+	private boolean lexicalJobHoldsFold() {
+		var state = applierState();
+		return eagerFolding && state.overlays() != null && state.base() != null && state.base().lexicalActiveForTest();
 	}
 
 	boolean buildInFlightForTest() {
@@ -1085,7 +1091,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			if (base == null || overlays == null) {
 				return AdjacencyCompactionPlan.none();
 			}
-			if (eagerFolding) {
+			// A fold replaces the base and would discard the unfinished work of its lexical job.
+			if (eagerFolding && !base.lexicalPending()) {
 				return AdjacencyCompactionPlan.fold(overlays.generationCount());
 			}
 			LmdbAdjacencyArenaCatalog catalog = base.arenaCatalog();
@@ -1802,7 +1809,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 		private void rebuildSummaries(LmdbInMemoryAdjacencyIndex previous, LmdbInMemoryAdjacencyIndex updated,
 				LmdbAdjacencyOverlaySet prefix) {
-			if (previous.summaries() == null) {
+			// Without a table there is nothing to extend, unless this is the first data in an empty store.
+			if (previous.summaries() == null && (previous.incidenceCount() > 0 || !supportsLexicalJobs())) {
 				return;
 			}
 			updated.beginSummaries(account);
@@ -1966,7 +1974,12 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			}
 			if (base != null && base != previous.base()) {
 				if (next.status() == AdjacencyState.Status.SERVING) {
-					base.startLexical();
+					if (next.overlays() == null && !base.lexicalPending() && base.lacksSummaries()
+							&& supportsLexicalJobs()) {
+						base.deferLexical(LmdbLexicalBuildCoordinator.completing(account,
+								() -> completeSummaries(base)));
+					}
+					base.startLexical(applier::requestCompaction);
 				}
 				// a freshly built base supersedes any corrupt projection, so this capability comes back
 				nodePredicateInconsistent.set(false);
@@ -1977,6 +1990,44 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 						account.repositoryId(), base.baseRevision(), next.appliedRevision(),
 						account.memoryUsageSummary());
 			}
+		}
+
+		/**
+		 * Adds the lexical facts that a base still lacks. A fold leaves pages out while a commit holds the dictionary,
+		 * and a base whose own job was cancelled has no facts at all. Its ids may name other values once a newer commit
+		 * is confirmed, so this gives up then: the fold of that commit starts the next job.
+		 */
+		private String completeSummaries(LmdbInMemoryAdjacencyIndex base) throws IOException {
+			var thread = Thread.currentThread();
+			long revision = base.baseRevision();
+			// Try again after 10, 20, 40, 80 ... ms, up to ten seconds.
+			for (int tick = 0; tick <= 1024 && !thread.isInterrupted() && log.headRevision() == revision; tick++) {
+				if (tick > 0) {
+					LockSupport.parkNanos(this, TimeUnit.MILLISECONDS.toNanos(10));
+				}
+				if (Integer.bitCount(tick) > 1) {
+					continue;
+				}
+				try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS,
+						LmdbLexicalAccumulator.WORKER_BYTES + 1024);
+						var snapshot = scratch == null ? null : valueStore.tryLexicalBuildSnapshot();
+						var worker = snapshot == null || log.headRevision() != revision
+								? null
+								: snapshot.openWorker(thread::isInterrupted)) {
+					if (worker != null) {
+						base.completeSummaries(worker, account);
+						if (!worker.unavailable()) {
+							return base.lacksSummaries() ? "partial" : "ready";
+						}
+					}
+				}
+			}
+			return thread.isInterrupted() ? "cancelled" : "incomplete";
+		}
+
+		private boolean supportsLexicalJobs() {
+			return valueStore != null && !valueStore.getFormat().isLegacy()
+					&& LmdbLexicalBuildCoordinator.workerLimit() > 0;
 		}
 
 		private LmdbAdjacencyGenerationTransition toGenerationTransition(Transition transition) {

@@ -6946,8 +6946,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				long pageEnd = global + pageQuads;
 				if (fromOrdinal < pageEnd) {
 					int localFrom = (int) Math.max(0L, fromOrdinal - global);
-					int pageCopied = reader.copyFibersFromQuadOffset(row, localFrom, length - copied,
+					int requested = length - copied;
+					int pageCopied = reader.copyFibersFromQuadOffset(row, localFrom, requested,
 							neighborTarget, neighborOffset + copied, multiplicityTarget, multiplicityOffset + copied);
+					boolean filled = pageCopied == requested;
 					if (copied > 0 && pageCopied > 0
 							&& neighborTarget[neighborOffset + copied - 1] == neighborTarget[neighborOffset + copied]) {
 						multiplicityTarget[multiplicityOffset + copied - 1] = Math.addExact(
@@ -6962,6 +6964,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 						pageCopied--;
 					}
 					copied += pageCopied;
+					if (filled) {
+						// Merging at the seam frees a place, but this page may still hold fibers for the next call.
+						break;
+					}
 				}
 				global = pageEnd;
 				pageId = nextExtentPageId(pageId);

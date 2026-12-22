@@ -2961,6 +2961,12 @@ class LmdbSailStore implements SailStore {
 	private boolean startCleanupOnCheckpoint;
 	private final AtomicLong valueCleanupWriterWaitNanos = new AtomicLong();
 	private final AtomicLong valueCleanupMaintenanceCommits = new AtomicLong();
+	/**
+	 * The dictionary revision that async cleanup started last, and the data revision at that moment. No snapshot was
+	 * open then, so a value handed out in this dictionary revision or later needs nothing that was retired by then.
+	 */
+	private long valueCleanupRevision;
+	private long valueCleanupHorizon = -1L;
 	private final AtomicLong writerOwnerContentionWaitNanos = new AtomicLong();
 	private final ReplayRetirementExecutor replayRetirementExecutor = new ReplayRetirementExecutor();
 	private final ThreadLocal<Runnable> replayRetirementOwner = new ThreadLocal<>();
@@ -8898,12 +8904,14 @@ class LmdbSailStore implements SailStore {
 				int maximum = asyncValueCleanupCoordinator.batchSize();
 				boolean checkpoint = ids == null && valueStore.hasCheckpointRanges();
 				if (ids == null) {
-					if (valueStore.hasCleanupValueProtection()) {
+					long oldestInUse = valueStore.oldestProtectedRevisionId();
+					if (oldestInUse < valueCleanupRevision) {
 						// One escaped lazy value can retain every later dictionary epoch. Do not create an
 						// unbounded epoch history by repeatedly doing forward GC behind that protection.
 						return false;
 					}
-					RetirementDrain retired = processRetiredValueIds(Long.MAX_VALUE, maximum);
+					RetirementDrain retired = processRetiredValueIds(
+							oldestInUse == Long.MAX_VALUE ? Long.MAX_VALUE : valueCleanupHorizon, maximum);
 					if (retired != RetirementDrain.EMPTY) {
 						valueCleanupMaintenanceCommits.incrementAndGet();
 					}
@@ -8913,6 +8921,13 @@ class LmdbSailStore implements SailStore {
 					if (!checkpoint) {
 						int visited = valueStore.reclaimPersistedUnusedIdsBatch(maximum);
 						if (visited > 0) {
+							valueCleanupMaintenanceCommits.incrementAndGet();
+						}
+						if (retired == RetirementDrain.EMPTY && valueStore.hasRetiredIds()) {
+							// These wait for the values in use. The store itself refers to its current revision, so
+							// the values handed out in it only count as released once a new one has begun.
+							valueCleanupRevision = valueStore.startNewRevision();
+							valueCleanupHorizon = tripleStore.getDataRevision();
 							valueCleanupMaintenanceCommits.incrementAndGet();
 						}
 						return valueStore.lastBoundedUnusedReclamationMadeProgress();
