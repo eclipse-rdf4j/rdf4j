@@ -123,6 +123,9 @@ class ApacheRedirectPolicyTest {
 				.sslContext(tls)
 				.followRedirects(follow)
 				.socketTimeoutMs(3000)
+				.maxConnectionsPerRoute(1)
+				.maxConnectionsTotal(1)
+				.connectionRequestTimeoutMs(2000)
 				.maxRedirects(3)
 				.build());
 	}
@@ -146,6 +149,56 @@ class ApacheRedirectPolicyTest {
 		try (var client = client(true)) {
 			assertThat(get(client, url(secure, "/down"))).isEqualTo(200);
 			assertThat(hits).hasValue(1);
+		}
+	}
+
+	@Test
+	void snapshotsPolicyBeforeSendingTheInitialRequest() throws Exception {
+		System.setProperty(RedirectPolicy.ALLOWED_DOMAINS, "localhost");
+		plain.createContext("/change-policy", exchange -> {
+			try (exchange) {
+				System.setProperty(RedirectPolicy.ALLOWED_DOMAINS, "127.0.0.1");
+				exchange.getResponseHeaders()
+						.add("Location",
+								"http://127.0.0.1:" + plain.getAddress().getPort() + "/target");
+				exchange.sendResponseHeaders(302, -1);
+			}
+		});
+		try (var client = client(true)) {
+			assertThatThrownBy(() -> get(client, url(plain, "/change-policy")))
+					.isInstanceOf(IOException.class)
+					.hasStackTraceContaining("domain");
+			assertThat(hits).hasValue(0);
+			// A later operation on the same client picks up the new configuration.
+			assertThat(get(client, url(plain, "/change-policy"))).isEqualTo(200);
+			assertThat(hits).hasValue(1);
+		}
+	}
+
+	@Test
+	void keepsPolicySnapshotAcross408Retries() throws Exception {
+		System.setProperty(RedirectPolicy.ALLOWED_DOMAINS, "localhost");
+		AtomicInteger attempts = new AtomicInteger();
+		plain.createContext("/retry-policy", exchange -> {
+			try (exchange) {
+				if (attempts.incrementAndGet() == 1) {
+					System.setProperty(RedirectPolicy.ALLOWED_DOMAINS, "127.0.0.1");
+					exchange.sendResponseHeaders(408, -1);
+				} else {
+					exchange.getResponseHeaders()
+							.add("Location",
+									"http://127.0.0.1:" + plain.getAddress().getPort() + "/target");
+					exchange.sendResponseHeaders(302, -1);
+				}
+			}
+		});
+		try (var client = client(true)) {
+			assertThatThrownBy(() -> get(client, url(plain, "/retry-policy")))
+					.isInstanceOf(IOException.class)
+					.hasStackTraceContaining("domain");
+			assertThat(attempts).hasValue(2);
+			assertThat(hits).hasValue(0);
+			assertThat(get(client, url(plain, "/target"))).isEqualTo(200);
 		}
 	}
 

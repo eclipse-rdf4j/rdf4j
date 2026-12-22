@@ -108,7 +108,9 @@ public class JdkRDF4JHttpClient implements RDF4JHttpClient {
 				HttpResponse<InputStream> response = httpClient.send(jdkRequest, BodyHandlers.ofInputStream());
 				int status = response.statusCode();
 				String location = response.headers().firstValue("Location").orElse(null);
-				if (policy == null || !isRedirect(status) || location == null || !repeatable) {
+				boolean get = ((status == 301 || status == 302) && "POST".equals(jdkRequest.method()))
+						|| (status == 303 && !"HEAD".equals(jdkRequest.method()));
+				if (policy == null || !isRedirect(status) || location == null || (!repeatable && !get)) {
 					return new JdkHttpClientResponse(response);
 				}
 				// A redirect response belongs to this loop, including when validation or request construction fails.
@@ -116,15 +118,8 @@ public class JdkRDF4JHttpClient implements RDF4JHttpClient {
 					if (redirects >= config.getMaxRedirects()) {
 						throw new ProtocolException("Maximum redirects exceeded");
 					}
-					URI target;
-					try {
-						target = jdkRequest.uri().resolve(location);
-					} catch (IllegalArgumentException e) {
-						throw new ProtocolException("Invalid redirect location");
-					}
+					URI target = jdkRequest.uri().resolve(location);
 					policy.check(jdkRequest.uri().getScheme(), target.getScheme(), target.getHost());
-					boolean get = ((status == 301 || status == 302) && "POST".equals(jdkRequest.method()))
-							|| (status == 303 && !"HEAD".equals(jdkRequest.method()));
 					boolean sameAuthority = sameAuthority(jdkRequest.uri(), target);
 					HttpRequest.Builder redirected = HttpRequest.newBuilder(jdkRequest,
 							(name, value) -> (sameAuthority || !isSensitiveHeader(name))
@@ -133,6 +128,8 @@ public class JdkRDF4JHttpClient implements RDF4JHttpClient {
 							.uri(target);
 					if (get) {
 						redirected.method("GET", BodyPublishers.noBody());
+						// The redirected request has no body, so subsequent redirects no longer require replay.
+						repeatable = true;
 					}
 					if (timeout != null) {
 						Duration remaining = timeout.minusNanos(System.nanoTime() - started);
@@ -142,6 +139,10 @@ public class JdkRDF4JHttpClient implements RDF4JHttpClient {
 						redirected.timeout(remaining);
 					}
 					jdkRequest = redirected.build();
+				} catch (IllegalArgumentException e) {
+					ProtocolException invalidRedirect = new ProtocolException("Invalid redirect location");
+					invalidRedirect.initCause(e);
+					throw invalidRedirect;
 				}
 			}
 

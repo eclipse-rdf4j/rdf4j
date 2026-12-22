@@ -31,6 +31,7 @@ import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.client5.http.protocol.HttpClientContext;
 import org.apache.hc.client5.http.ssl.DefaultClientTlsStrategy;
 import org.apache.hc.client5.http.ssl.NoopHostnameVerifier;
 import org.apache.hc.core5.http.ConnectionClosedException;
@@ -169,6 +170,12 @@ public class ApacheHC5RDF4JHttpClientFactory implements RDF4JHttpClientFactory {
 	 */
 	static final class ConfigurableRedirectStrategy extends DefaultRedirectStrategy {
 		private static final String POLICY = ConfigurableRedirectStrategy.class.getName() + ".policy";
+
+		static HttpClientContext newContext(RedirectPolicy policy) {
+			HttpClientContext context = HttpClientContext.create();
+			context.setAttribute(POLICY, policy);
+			return context;
+		}
 
 		@Override
 		public URI getLocationURI(HttpRequest request, HttpResponse response, HttpContext context)

@@ -83,6 +83,67 @@ class JdkRedirectPolicyTest {
 	}
 
 	@Test
+	void unusableRedirectLocationsRaiseCheckedProtocolErrors() throws Exception {
+		System.setProperty(RedirectPolicy.ALLOWED_PROTOCOLS, "http,https,file");
+		String[] locations = { "file:/not-contacted", "http:/missing-host", "http://[invalid" };
+		try (var client = client(true)) {
+			for (int i = 0; i < locations.length; i++) {
+				String path = "/invalid" + i;
+				String location = locations[i];
+				plain.createContext(path, exchange -> {
+					try (exchange) {
+						exchange.getResponseHeaders().add("Location", location);
+						exchange.sendResponseHeaders(302, -1);
+					}
+				});
+				assertThatThrownBy(() -> get(client, url(plain, path)))
+						.as(location)
+						.isInstanceOf(java.net.ProtocolException.class);
+			}
+			assertThat(hits).hasValue(0);
+			assertThat(get(client, url(plain, "/target"))).isEqualTo(200);
+		}
+	}
+
+	@Test
+	void followsSingleUsePostWhenRedirectDropsTheBody() throws Exception {
+		for (int code : new int[] { 301, 302, 303 }) {
+			redirect(plain, "/stream" + code, code, url(plain, "/after-stream" + code));
+			redirect(plain, "/after-stream" + code, 307, url(plain, "/target"));
+			try (var client = client(true);
+					var stream = new java.io.FilterInputStream(
+							new java.io.ByteArrayInputStream("payload".getBytes(StandardCharsets.UTF_8))) {
+					};
+					var response = client.execute(HttpRequest.newBuilder("POST", url(plain, "/stream" + code))
+							.body(HttpRequestBody.ofStream(stream, "text/plain", 7))
+							.build())) {
+				assertThat(response.getStatusCode()).as("status %s", code).isEqualTo(200);
+				assertThat(new String(response.getBodyAsStream().readAllBytes(), StandardCharsets.UTF_8))
+						.isEqualTo("GET:");
+			}
+		}
+		assertThat(hits).hasValue(3);
+	}
+
+	@Test
+	void doesNotReplaySingleUsePostOn307Or308() throws Exception {
+		for (int code : new int[] { 307, 308 }) {
+			redirect(plain, "/stream" + code, code, url(plain, "/target"));
+			try (var client = client(true);
+					var stream = new java.io.FilterInputStream(
+							new java.io.ByteArrayInputStream("payload".getBytes(StandardCharsets.UTF_8))) {
+					};
+					var response = client.execute(HttpRequest.newBuilder("POST", url(plain, "/stream" + code))
+							.body(HttpRequestBody.ofStream(stream, "text/plain", 7))
+							.build())) {
+				assertThat(response.getStatusCode()).isEqualTo(code);
+				response.getBodyAsStream().readAllBytes();
+			}
+		}
+		assertThat(hits).hasValue(0);
+	}
+
+	@Test
 	void rejectsSuppliedClientsThatWouldBypassRedirectChecks() {
 		try (var automatic = java.net.http.HttpClient.newBuilder()
 				.followRedirects(java.net.http.HttpClient.Redirect.ALWAYS)
