@@ -16,9 +16,11 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -159,10 +161,123 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		if (tripleTermSource == null) {
 			return NativeLmdbQuerySource.super.tripleTerms(subj, pred, obj);
 		}
-		// Triple terms live in the value dictionary shared by every member's idSpace. Scan that
-		// dictionary once: concatenating the explicit/inferred statement sources would duplicate
-		// each global triple term and invent multiplicity that is not present in the RDF value space.
-		return tripleTermSource.tripleTerms(subj, pred, obj, cancellation);
+
+		// Each member now certifies membership in its own statement plane. Shared terms occur only once.
+		List<RecordIterator> terms = new ArrayList<>();
+		try {
+			for (NativeLmdbQuerySource source : sources) {
+				if (source.supportsTripleTermScan()) {
+					terms.add(source.tripleTerms(subj, pred, obj, cancellation));
+				}
+			}
+		} catch (IOException | RuntimeException | Error failure) {
+			closeIterators(terms, failure);
+			throw failure;
+		}
+		return new RecordIterator() {
+			private final Set<Long> seen = new HashSet<>();
+			private final long[] generations = terms.stream()
+					.mapToLong(RecordIterator::cancellationGeneration)
+					.toArray();
+			private int member;
+			private boolean closed;
+			private long matched;
+			private long duplicates;
+
+			@Override
+			public long[] next() {
+				if (closed) {
+					return null;
+				}
+				try {
+					while (member < terms.size()) {
+						long[] record = terms.get(member).next();
+						if (record == null) {
+							terms.get(member++).close();
+						} else if (seen.add(record[TripleIndex.CONTEXT_IDX])) {
+							matched++;
+							return record;
+						} else {
+							duplicates++;
+						}
+					}
+					close();
+					return null;
+				} catch (RuntimeException | Error failure) {
+					try {
+						close();
+					} catch (RuntimeException | Error cleanup) {
+						addSuppressed(failure, cleanup);
+					}
+					throw failure;
+				}
+			}
+
+			@Override
+			public void close() {
+				if (!closed) {
+					closed = true;
+					Throwable failure = null;
+					for (RecordIterator term : terms) {
+						try {
+							term.close();
+						} catch (RuntimeException | Error cleanup) {
+							if (failure == null) {
+								failure = cleanup;
+							} else {
+								addSuppressed(failure, cleanup);
+							}
+						}
+					}
+					throwUnchecked(failure);
+				}
+			}
+
+			@Override
+			public boolean requestCancellation() {
+				boolean requested = false;
+				for (int i = 0; i < terms.size(); i++) {
+					requested |= RecordIterator.forwardCancellation(terms.get(i), generations[i]);
+				}
+				return requested;
+			}
+
+			@Override
+			public String getIndexName() {
+				return terms.isEmpty() ? "" : terms.getFirst().getIndexName();
+			}
+
+			@Override
+			public long getSourceRowsScannedActual() {
+				long scanned = 0;
+				for (RecordIterator term : terms) {
+					long count = term.getSourceRowsScannedActual();
+					if (count < 0) {
+						return -1;
+					}
+					scanned += count;
+				}
+				return scanned;
+			}
+
+			@Override
+			public long getSourceRowsFilteredActual() {
+				long filtered = duplicates;
+				for (RecordIterator term : terms) {
+					long count = term.getSourceRowsFilteredActual();
+					if (count < 0) {
+						return -1;
+					}
+					filtered += count;
+				}
+				return filtered;
+			}
+
+			@Override
+			public long getSourceRowsMatchedActual() {
+				return matched;
+			}
+		};
 	}
 
 	@Override

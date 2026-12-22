@@ -1322,7 +1322,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	 * each. A branch that is frozen, prepared or suspended, or has no generation that can still be written, gives the
 	 * observations a generation of their own through an ordinary sink.
 	 */
-	private void publishObservations(IsolationLevel level, Set<Changeset.SimpleStatementPattern> patterns) {
+	private void publishObservations(IsolationLevel level, ReaderObservations.Batch observations) {
 		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 			semaphore.lock();
 			try {
@@ -1333,7 +1333,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 				Changeset newest = changes.peekLast();
 				if (newest != null && frozenBatch == null && suspendedWrites == 0 && prepared == null
 						&& !newest.isFrozen() && StreamingWritePreflight.canCompress(this)) {
-					newest.observeAll(patterns);
+					observations.publishTo(newest);
 					return;
 				}
 			} finally {
@@ -1342,7 +1342,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 		}
 		SailSink sink = sink(level);
 		try {
-			sink.observeAll(patterns);
+			observations.publishTo(sink);
 			sink.flush();
 		} finally {
 			sink.close();
@@ -2754,7 +2754,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 						? statementBufferSource.serializablePublicationVersion()
 						: -1;
 				for (Changeset change : staged) {
-					if (change.hasStatementChanges()) {
+					if (change.hasWriteChanges()) {
 						for (Changeset other : pending) {
 							if (other != validationCarrier && !context.ownsValidationCarrier(other)) {
 								other.prepend(change, version);
@@ -3313,7 +3313,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			}
 			// Reusable carriers remain pending until close so that intervening publications are still validated.
 			// Publish the exact incoming generation before compression can combine it with any older prefix.
-			if (incoming.hasStatementChanges()) {
+			if (incoming.hasWriteChanges()) {
 				for (Changeset other : pending) {
 					if (other != change) {
 						other.prepend(incoming);

@@ -113,6 +113,8 @@ public abstract class Changeset implements SailSink, ModelFactory {
 	 * observed by {@link ObservingSailDataset}.
 	 */
 	private volatile Set<SimpleStatementPattern> observed;
+	/** A null entry observes the whole namespace map. The statement set also marks this carrier as observed. */
+	private Set<String> observedNamespaces;
 	private long observationRevision;
 
 	private volatile boolean closed;
@@ -256,6 +258,7 @@ public abstract class Changeset implements SailSink, ModelFactory {
 				closed = true;
 				refbacks = null;
 				observed = null;
+				observedNamespaces = null;
 				prependLock.acquireUninterruptibly();
 				try {
 					history = prepend;
@@ -296,9 +299,11 @@ public abstract class Changeset implements SailSink, ModelFactory {
 	/** Validates the original boundary without acquiring another branch's preparation reservation. */
 	void validateReadBoundary() {
 		Set<SimpleStatementPattern> observations;
+		Set<String> namespaces;
 		ModelWriteState state = acquireModelReadLock();
 		try {
 			observations = observed == null ? null : new HashSet<>(observed);
+			namespaces = observedNamespaces == null ? null : new HashSet<>(observedNamespaces);
 		} finally {
 			state.unlockReader();
 		}
@@ -320,6 +325,13 @@ public abstract class Changeset implements SailSink, ModelFactory {
 				for (HistoryLease preceding : history.leases) {
 					if (preceding.matches(subj, pred, obj, contexts)) {
 						throw new SailConflictException("Observed State has Changed");
+					}
+				}
+			}
+			if (namespaces != null) {
+				for (HistoryLease preceding : history.leases) {
+					if (preceding.matchesNamespaces(namespaces)) {
+						throw new SailConflictException("Observed namespaces have changed");
 					}
 				}
 			}
@@ -399,7 +411,7 @@ public abstract class Changeset implements SailSink, ModelFactory {
 			ModelWriteState state = changeset.acquireModelReadLock();
 			HistoryLease lease;
 			try {
-				if (!hasStatementChanges(state)) {
+				if (!hasWriteChanges(state)) {
 					return;
 				}
 				lease = new HistoryLease(changeset.publicationIdentity, state, publicationVersion);
@@ -694,6 +706,29 @@ public abstract class Changeset implements SailSink, ModelFactory {
 			return new HistoryLease(identity, state, publicationVersion);
 		}
 
+		private boolean matchesNamespaces(Set<String> prefixes) {
+			SailModelCleanup.beginLock();
+			state.readWriteLock.readLock();
+			try {
+				if (state.namespaceCleared) {
+					return true;
+				}
+				for (String prefix : prefixes) {
+					if (prefix == null) {
+						return state.addedNamespaces != null && !state.addedNamespaces.isEmpty()
+								|| state.removedPrefixes != null && !state.removedPrefixes.isEmpty();
+					}
+					if (state.addedNamespaces != null && state.addedNamespaces.containsKey(prefix)
+							|| state.removedPrefixes != null && state.removedPrefixes.contains(prefix)) {
+						return true;
+					}
+				}
+				return false;
+			} finally {
+				state.unlockReader();
+			}
+		}
+
 		private boolean matches(Resource subj, IRI pred, Value obj, Resource[] contexts) {
 			while (true) {
 				SailModelCleanup.beginLock();
@@ -755,15 +790,18 @@ public abstract class Changeset implements SailSink, ModelFactory {
 	/** Carries the original read boundary into a fresh writer after acknowledgement seals its former model. */
 	void copyValidationTo(SailSink destination) {
 		Set<SimpleStatementPattern> observations;
+		Set<String> namespaces;
 		ModelWriteState state = acquireModelReadLock();
 		try {
 			observations = observed == null ? null : new HashSet<>(observed);
+			namespaces = observedNamespaces == null ? null : new HashSet<>(observedNamespaces);
 		} finally {
 			state.unlockReader();
 		}
 		if (observations != null) {
 			destination.observeAll(observations);
 		}
+		sinkNamespaceObservations(namespaces, destination);
 		if (destination instanceof Changeset changeset) {
 			copyHistoryTo(changeset);
 		}
@@ -882,6 +920,39 @@ public abstract class Changeset implements SailSink, ModelFactory {
 			writeLock.unlockWriter();
 		}
 
+	}
+
+	@Override
+	@InternalUseOnly
+	public void observeNamespaces(String... prefixes) {
+		ModelWriteState writeLock = acquireObservationWriteLock();
+		try {
+			observationRevision++;
+			if (observed == null) {
+				// All existing lifecycle and preparation checks use this marker, even for metadata-only reads.
+				observed = new HashSet<>();
+			}
+			if (observedNamespaces == null) {
+				observedNamespaces = new HashSet<>();
+			}
+			if (prefixes.length == 0) {
+				observedNamespaces.add(null);
+			} else {
+				Collections.addAll(observedNamespaces, prefixes);
+			}
+		} finally {
+			writeLock.unlockWriter();
+		}
+	}
+
+	private static void sinkNamespaceObservations(Set<String> prefixes, SailSink sink) {
+		if (prefixes != null) {
+			if (prefixes.contains(null)) {
+				sink.observeNamespaces();
+			} else {
+				sink.observeNamespaces(prefixes.toArray(String[]::new));
+			}
+		}
 	}
 
 	@Override
@@ -1136,6 +1207,7 @@ public abstract class Changeset implements SailSink, ModelFactory {
 		ModelWriteState previous = this.modelWriteState;
 		this.sinkIsolationLevel = from.sinkIsolationLevel;
 		this.observed = observations;
+		this.observedNamespaces = from.observedNamespaces == null ? null : new HashSet<>(from.observedNamespaces);
 		this.observationRevision = from.observationRevision;
 		this.inheritedMutationBarriers = List.of();
 		this.transferred = false;
@@ -1203,6 +1275,7 @@ public abstract class Changeset implements SailSink, ModelFactory {
 			Changeset changeset = newClone();
 			changeset.sinkIsolationLevel = sinkIsolationLevel;
 			changeset.observed = observed == null ? null : new HashSet<>(observed);
+			changeset.observedNamespaces = observedNamespaces == null ? null : new HashSet<>(observedNamespaces);
 			changeset.observationRevision = observationRevision;
 			return changeset;
 		} finally {
@@ -2642,6 +2715,7 @@ public abstract class Changeset implements SailSink, ModelFactory {
 			try {
 				if (observed != null) {
 					sink.observeAll(observed);
+					sinkNamespaceObservations(observedNamespaces, sink);
 				}
 			} finally {
 				readLock.unlockReader();

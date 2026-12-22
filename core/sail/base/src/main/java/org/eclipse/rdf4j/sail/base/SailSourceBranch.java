@@ -1022,7 +1022,7 @@ class SailSourceBranch implements RootBranch {
 	}
 
 	/** Adds a closed reader's observations to the newest generation, or starts the first generation with them. */
-	private void publishObservations(IsolationLevel level, Set<Changeset.SimpleStatementPattern> patterns) {
+	private void publishObservations(IsolationLevel level, ReaderObservations.Batch observations) {
 		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 			semaphore.lock();
 			try {
@@ -1046,7 +1046,7 @@ class SailSourceBranch implements RootBranch {
 					newest.setSinkIsolationLevel(level);
 					changes.add(newest);
 				}
-				newest.observeAll(patterns);
+				observations.publishTo(newest);
 			} finally {
 				semaphore.unlock();
 			}
@@ -1796,7 +1796,7 @@ class SailSourceBranch implements RootBranch {
 			changes.add(incoming);
 			// Reusable carriers remain pending until close so that intervening publications are still validated.
 			// Publish the exact incoming generation before compression can combine it with any older prefix.
-			if (incoming.hasStatementChanges()) {
+			if (incoming.hasWriteChanges()) {
 				for (Changeset other : pending) {
 					if (other != change) {
 						other.prepend(incoming);

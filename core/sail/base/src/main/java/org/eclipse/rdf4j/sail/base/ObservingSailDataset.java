@@ -16,8 +16,10 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Namespace;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.sail.SailException;
 
@@ -94,6 +96,26 @@ class ObservingSailDataset extends DelegatingSailDataset {
 	public CloseableIteration<? extends Resource> getContextIDs() throws SailException {
 		observer.observe(null, null, null);
 		return super.getContextIDs();
+	}
+
+	@Override
+	public String getNamespace(String prefix) throws SailException {
+		observer.observeNamespaces(prefix);
+		return super.getNamespace(prefix);
+	}
+
+	@Override
+	public CloseableIteration<? extends Namespace> getNamespaces() throws SailException {
+		observer.observeNamespaces();
+		return super.getNamespaces();
+	}
+
+	@Override
+	public CloseableIteration<? extends TripleTerm> getTriples(Resource subj, IRI pred, Value obj)
+			throws SailException {
+		// A matching term may be nested inside a value referenced by any statement, including a future insertion.
+		observer.observe(null, null, null);
+		return super.getTriples(subj, pred, obj);
 	}
 
 	@Override
