@@ -16,11 +16,9 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashSet;
 import java.util.List;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
-import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -32,6 +30,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
+import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
@@ -48,16 +47,13 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 
 	private final List<NativeLmdbQuerySource> sources;
 	private final List<NativeLmdbQuerySource> activeSources;
-	private final NativeLmdbQuerySource tripleTermSource;
+	private final boolean supportsTripleTerms;
 	private final Object idSpace;
 
 	private CompositeNativeLmdbQuerySource(List<NativeLmdbQuerySource> sources, Object idSpace) {
 		this.sources = sources;
 		this.activeSources = sources.stream().filter(NativeLmdbQuerySource::hasStatementsInSource).toList();
-		this.tripleTermSource = sources.stream()
-				.filter(NativeLmdbQuerySource::supportsTripleTermScan)
-				.findFirst()
-				.orElse(null);
+		this.supportsTripleTerms = activeSources.stream().allMatch(NativeLmdbQuerySource::supportsTripleTermScan);
 		this.idSpace = idSpace;
 	}
 
@@ -147,7 +143,7 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 
 	@Override
 	public boolean supportsTripleTermScan() {
-		return tripleTermSource != null;
+		return supportsTripleTerms;
 	}
 
 	@Override
@@ -158,27 +154,41 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	@Override
 	public RecordIterator tripleTerms(long subj, long pred, long obj, CursorCancellation cancellation)
 			throws IOException {
-		if (tripleTermSource == null) {
+		if (!supportsTripleTerms) {
 			return NativeLmdbQuerySource.super.tripleTerms(subj, pred, obj);
 		}
+		if (activeSources.isEmpty()) {
+			return EmptyRecordIterator.INSTANCE;
+		}
+		if (activeSources.size() == 1) {
+			return activeSources.getFirst().tripleTerms(subj, pred, obj, cancellation);
+		}
 
-		// Each member now certifies membership in its own statement plane. Shared terms occur only once.
-		List<RecordIterator> terms = new ArrayList<>();
+		List<RecordIterator> terms = new ArrayList<>(activeSources.size());
+		boolean ordered;
 		try {
-			for (NativeLmdbQuerySource source : sources) {
-				if (source.supportsTripleTermScan()) {
-					terms.add(source.tripleTerms(subj, pred, obj, cancellation));
-				}
+			for (NativeLmdbQuerySource source : activeSources) {
+				terms.add(source.tripleTerms(subj, pred, obj, cancellation));
 			}
+			String index = terms.getFirst().getIndexName();
+			ordered = index != null && OrderedRecordIterator.isPhysicalIndexName(index)
+					&& terms.stream().allMatch(term -> index.equals(term.getIndexName()));
 		} catch (IOException | RuntimeException | Error failure) {
 			closeIterators(terms, failure);
 			throw failure;
 		}
+		// A common physical index orders all four fields. Equal terms are adjacent even when the term ID
+		// is not the leading field. The merge takes ownership of the cursors, including on failure.
+		List<RecordIterator> inputs = ordered
+				? List.of(OrderedRecordIterator.merge(terms, StatementOrder.C, cancellation))
+				: terms;
 		return new RecordIterator() {
-			private final Set<Long> seen = new HashSet<>();
-			private final long[] generations = terms.stream()
+			private final long[] generations = inputs.stream()
 					.mapToLong(RecordIterator::cancellationGeneration)
 					.toArray();
+			private final RecordCursorCancellation request = RecordCursorCancellation.active();
+			private volatile ProbeSelection probe;
+			private long previousId;
 			private int member;
 			private boolean closed;
 			private long matched;
@@ -190,44 +200,69 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 					return null;
 				}
 				try {
-					while (member < terms.size()) {
-						long[] record = terms.get(member).next();
+					CursorCancellation worker = cancellation == null ? null : cancellation.forWorker();
+					while (member < inputs.size()) {
+						request.checkpoint(worker);
+						long[] record = inputs.get(member).next();
 						if (record == null) {
-							terms.get(member++).close();
-						} else if (seen.add(record[TripleIndex.CONTEXT_IDX])) {
-							matched++;
-							return record;
-						} else {
-							duplicates++;
+							inputs.get(member++).close();
+							continue;
 						}
+						long id = record[TripleIndex.CONTEXT_IDX];
+						if (ordered ? matched != 0 && previousId == id : inEarlierPlane(record, worker)) {
+							duplicates++;
+							continue;
+						}
+						request.checkpoint(worker);
+						previousId = id;
+						matched++;
+						return record;
 					}
+					request.sealExhaustion();
+					request.checkpoint(worker);
 					close();
 					return null;
+				} catch (IOException e) {
+					QueryEvaluationException failure = new QueryEvaluationException(e);
+					KernelRuntime.closeCursor(this, failure);
+					throw failure;
 				} catch (RuntimeException | Error failure) {
-					try {
-						close();
-					} catch (RuntimeException | Error cleanup) {
-						addSuppressed(failure, cleanup);
-					}
+					KernelRuntime.closeCursor(this, failure);
 					throw failure;
 				}
+			}
+
+			// Different or unknown index orders cannot be merged. Give each term to the first plane
+			// containing it, probing all three components instead of retaining every emitted ID.
+			private boolean inEarlierPlane(long[] row, CursorCancellation worker) throws IOException {
+				for (int i = 0; i < member; i++) {
+					try (RecordIterator lookup = activeSources.get(i)
+							.tripleTerms(row[TripleIndex.SUBJ_IDX],
+									row[TripleIndex.PRED_IDX], row[TripleIndex.OBJ_IDX], worker)) {
+						probe = new ProbeSelection(lookup, lookup.cancellationGeneration());
+						request.checkpoint(worker);
+						long[] candidate = lookup.next();
+						if (candidate != null && candidate[TripleIndex.CONTEXT_IDX] == row[TripleIndex.CONTEXT_IDX]) {
+							return true;
+						}
+					} finally {
+						probe = null;
+					}
+				}
+				return false;
+			}
+
+			private record ProbeSelection(RecordIterator iterator, long generation) {
 			}
 
 			@Override
 			public void close() {
 				if (!closed) {
 					closed = true;
+					request.close();
 					Throwable failure = null;
-					for (RecordIterator term : terms) {
-						try {
-							term.close();
-						} catch (RuntimeException | Error cleanup) {
-							if (failure == null) {
-								failure = cleanup;
-							} else {
-								addSuppressed(failure, cleanup);
-							}
-						}
+					for (; member < inputs.size(); member++) {
+						failure = KernelRuntime.closeResource(inputs.get(member), failure);
 					}
 					throwUnchecked(failure);
 				}
@@ -235,16 +270,22 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 
 			@Override
 			public boolean requestCancellation() {
-				boolean requested = false;
-				for (int i = 0; i < terms.size(); i++) {
-					requested |= RecordIterator.forwardCancellation(terms.get(i), generations[i]);
+				if (!request.request()) {
+					return false;
 				}
-				return requested;
+				for (int i = 0; i < inputs.size(); i++) {
+					RecordIterator.forwardCancellation(inputs.get(i), generations[i]);
+				}
+				ProbeSelection current = probe;
+				if (current != null) {
+					RecordIterator.forwardCancellation(current.iterator(), current.generation());
+				}
+				return true;
 			}
 
 			@Override
 			public String getIndexName() {
-				return terms.isEmpty() ? "" : terms.getFirst().getIndexName();
+				return ordered ? inputs.getFirst().getIndexName() : "";
 			}
 
 			@Override

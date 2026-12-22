@@ -4241,8 +4241,14 @@ class TripleStore implements Closeable {
 	/** Reference membership in the caller's snapshot and statement plane, without a fresh reader. */
 	boolean hasTripleTermReference(Txn txn, long term, boolean explicit, CursorCancellation cancellation)
 			throws IOException {
+		return hasTripleTermReference(txn, txn.lease(), term, explicit, cancellation);
+	}
+
+	boolean hasTripleTermReference(Txn txn, long expectedLease, long term, boolean explicit,
+			CursorCancellation cancellation) throws IOException {
 		CursorCancellation probe = cancellation == null ? null : cancellation.forWorker();
 		return withGeneration(txn, generation -> {
+			txn.ensureSnapshotValid(expectedLease);
 			if (probe != null) {
 				probe.checkpoint();
 			}

@@ -13333,6 +13333,26 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			private boolean closed;
 
 			@Override
+			public String getIndexName() {
+				return iterator.getIndexName();
+			}
+
+			@Override
+			public long getSourceRowsScannedActual() {
+				return iterator.getSourceRowsScannedActual();
+			}
+
+			@Override
+			public long getSourceRowsMatchedActual() {
+				return iterator.getSourceRowsMatchedActual();
+			}
+
+			@Override
+			public long getSourceRowsFilteredActual() {
+				return iterator.getSourceRowsFilteredActual();
+			}
+
+			@Override
 			public long[] next() {
 				return iterator.next();
 			}

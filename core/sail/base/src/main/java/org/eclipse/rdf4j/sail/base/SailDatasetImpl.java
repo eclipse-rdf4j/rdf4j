@@ -483,35 +483,12 @@ class SailDatasetImpl implements SailDataset, TreeOwnedDataset {
 	@Override
 	public CloseableIteration<? extends TripleTerm> getTriples(Resource subj, IRI pred, Value obj)
 			throws SailException {
-		return lifetime.open(() -> {
-			// Committed candidates are already live in the backing plane. Private additions cannot retire them.
-			if (changes.stream().noneMatch(change -> change.isStatementCleared() || change.hasDeprecated())) {
-				return tripleCandidates(subj, pred, obj);
-			}
-			var candidates = tripleCandidates(subj, pred, obj);
-			return new ReportingCursor<TripleTerm>(candidates) {
-				@Override
-				TripleTerm advance() {
-					while (candidates.hasNext()) {
-						TripleTerm candidate = candidates.next();
-						if (tripleReferenced(candidate)) {
-							return candidate;
-						}
-					}
-					return null;
-				}
-
-				@Override
-				protected void handleClose() {
-					candidates.close();
-				}
-			};
-		});
+		return lifetime.open(() -> tripleCandidates(subj, pred, obj));
 	}
 
 	/** Candidate values include committed terms and the nested values of private additions. */
 	private CloseableIteration<? extends TripleTerm> tripleCandidates(Resource subj, IRI pred, Value obj) {
-
+		boolean removals = changes.stream().anyMatch(change -> change.isStatementCleared() || change.hasDeprecated());
 		int first = firstStatementGeneration(changes.size());
 		CloseableIteration<? extends TripleTerm> base = first == 0 ? derivedFrom.getTriples(subj, pred, obj)
 				: new EmptyIteration<>();
@@ -520,8 +497,15 @@ class SailDatasetImpl implements SailDataset, TreeOwnedDataset {
 				private final Set<TripleTerm> seen = new HashSet<>();
 				private int source = first == 0 ? -1 : first - 2;
 				private boolean baseDone;
-				private CloseableIteration<Statement> approved;
+				private volatile CloseableIteration<? extends Statement> rows;
+				private volatile CloseableIteration<? extends Statement> probe;
+				private boolean finalView;
 				private final ArrayDeque<TripleTerm> pending = new ArrayDeque<>();
+
+				@Override
+				public boolean requestCancellation() {
+					return !isClosed() && CooperativeCancellation.forwardAll(base, rows, probe);
+				}
 
 				@Override
 				TripleTerm advance() {
@@ -542,8 +526,8 @@ class SailDatasetImpl implements SailDataset, TreeOwnedDataset {
 							if (candidate.getObject() instanceof TripleTerm nested) {
 								pending.addLast(nested);
 							}
-						} else if (approved != null && approved.hasNext()) {
-							Statement statement = approved.next();
+						} else if (rows != null && rows.hasNext()) {
+							Statement statement = rows.next();
 							if (statement.getObject() instanceof TripleTerm triple) {
 								pending.addLast(triple);
 							}
@@ -551,33 +535,57 @@ class SailDatasetImpl implements SailDataset, TreeOwnedDataset {
 								pending.addLast(triple);
 							}
 						} else {
-							if (approved != null) {
-								CloseableIteration<Statement> exhausted = approved;
-								approved = null;
+							if (rows != null) {
+								CloseableIteration<? extends Statement> exhausted = rows;
+								rows = null;
 								exhausted.close();
 							}
-							if (++source >= changes.size()) {
+							if (finalView || ++source >= changes.size()) {
 								return null;
 							}
-							approved = changes.get(source)
+							rows = changes.get(source)
 									.openApprovedStatements(null, null, null, new Resource[0]);
 						}
-						if (candidate != null && matches(candidate, subj, pred, obj)
-								&& seen.add(candidate)) {
+						if (candidate == null || !matches(candidate, subj, pred, obj) || !seen.add(candidate)) {
+							continue;
+						}
+						if (!removals || finalView || referenced(null, candidate)
+								|| candidate instanceof Resource resource && referenced(resource, null)) {
 							return candidate;
 						}
+						// A missing direct reference may still be nested. Looking up its parents through
+						// getTriples scans the whole store on some backends. Instead, switch once to the
+						// surviving statements and keep deduplicating against the terms already emitted.
+						seen.remove(candidate);
+						pending.clear();
+						closeSources();
+						finalView = true;
+						rows = statements(null, null, null, new Resource[0], changes.size());
+					}
+				}
+
+				private boolean referenced(Resource subject, Value object) {
+					try (var references = statements(subject, null, object, new Resource[0], changes.size())) {
+						probe = references;
+						return references.hasNext();
+					} finally {
+						probe = null;
 					}
 				}
 
 				@Override
 				protected void handleClose() {
+					closeSources();
+				}
+
+				private void closeSources() {
 					Throwable failure = null;
 					if (!baseDone) {
 						baseDone = true;
 						failure = closeCursor(base, failure);
 					}
-					CloseableIteration<Statement> cursor = approved;
-					approved = null;
+					CloseableIteration<? extends Statement> cursor = rows;
+					rows = null;
 					failure = closeCursor(cursor, failure);
 					rethrow(failure);
 				}
@@ -586,43 +594,6 @@ class SailDatasetImpl implements SailDataset, TreeOwnedDataset {
 			closeCursor(base, failure);
 			throw failure;
 		}
-	}
-
-	private boolean tripleReferenced(TripleTerm term) {
-		var pending = new ArrayDeque<TripleTerm>();
-		Set<TripleTerm> seen = new HashSet<>();
-		pending.add(term);
-		while (!pending.isEmpty()) {
-			TripleTerm candidate = pending.removeFirst();
-			if (!seen.add(candidate)) {
-				continue;
-			}
-			try (var references = statements(null, null, candidate, new Resource[0], changes.size())) {
-				if (references.hasNext()) {
-					return true;
-				}
-			}
-			if (candidate instanceof Resource resource) {
-				try (var references = statements(resource, null, null, new Resource[0], changes.size())) {
-					if (references.hasNext()) {
-						return true;
-					}
-				}
-			}
-			try (var parents = tripleCandidates(null, null, candidate)) {
-				while (parents.hasNext()) {
-					pending.addLast(parents.next());
-				}
-			}
-			if (candidate instanceof Resource resource) {
-				try (var parents = tripleCandidates(resource, null, null)) {
-					while (parents.hasNext()) {
-						pending.addLast(parents.next());
-					}
-				}
-			}
-		}
-		return false;
 	}
 
 	private static boolean matches(TripleTerm triple, Resource subj, IRI pred, Value obj) {
