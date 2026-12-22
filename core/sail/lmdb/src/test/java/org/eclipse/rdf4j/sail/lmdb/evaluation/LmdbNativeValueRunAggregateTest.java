@@ -557,8 +557,14 @@ class LmdbNativeValueRunAggregateTest {
 				} else if (i >= 80000 && i < 80000 + 8457) {
 					prefix = "WiNtEr";
 				}
+				if (i >= 100000 && i < 104097) {
+					prefix = "loXhg";
+				}
 				actual.add(item, label, vf.createLiteral(prefix + i, i < 5 ? "de" : "en"));
 			}
+			actual.add(item, label, vf.createLiteral("LoǤHG", "en"));
+			actual.add(item, label, vf.createLiteral("LoǤHG", "en"), graph);
+			actual.add(item, label, vf.createLiteral("aæx", "en"));
 			actual.add(item, label, vf.createLiteral("HeLmEt4096", "en"), graph);
 			for (int i = 0; i < 283; i++) {
 				actual.add(item, label, vf.createLiteral("WiNtEr" + (80000 + i), "en"), graph);
@@ -585,6 +591,20 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
 					.contains("lexicalCandidateScansActual=1", "predicatePostingCountsActual=1");
+
+			// The mixed trigram and aæx collide. The residual must reject the second
+			// candidate while preserving both contexts of the matching label.
+			String mixed = select.replace("helmet", "loǥhg");
+			try (var result = actual.prepareTupleQuery(mixed).evaluate()) {
+				assertThat(result.stream().map(row -> row.getValue("label").stringValue()).toList())
+						.containsExactly("LoǤHG", "LoǤHG");
+			}
+			assertThat(actual.prepareTupleQuery(mixed).explain(Explanation.Level.Telemetry).toString())
+					.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			String mixedCount = count.replace("helmet", "loǥhg");
+			assertThat(languageCount(actual, mixedCount)).isEqualTo(2);
+			assertThat(actual.prepareTupleQuery(mixedCount).explain(Explanation.Level.Telemetry).toString())
+					.contains("predicatePostingCountsActual=1");
 
 			String longer = select.replace("helmet", "winter");
 			try (var result = actual.prepareTupleQuery(longer).evaluate()) {

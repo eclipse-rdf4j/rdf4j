@@ -407,6 +407,35 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void saturatedWildcardsRecoverMixedUnicodeCandidates() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var base = LmdbTrigramIndex.create(account);
+				var delta = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			for (int id = 1; id <= 4097; id++) {
+				base.add(id, "loXhg".toCharArray(), 5, 1);
+			}
+			base.add(5000, "LoǤHG".toCharArray(), 5, 1);
+			base.add(5001, "o🐾H".toCharArray(), 4, 1);
+			base.add(5002, "oΣh".toCharArray(), 3, 1);
+			assertArrayEquals(new long[] { 5000 }, base.candidates("loǥhg", true));
+			assertArrayEquals(new long[] { 5001 }, base.candidates("o🐾h", false));
+			assertArrayEquals(new long[] { 5002 }, base.candidates("oςh", true));
+			// A colliding fingerprint must add a candidate, never a proven match.
+			delta.add(5003, "aæx".toCharArray(), 3, 1);
+			fold.merge(base);
+			fold.merge(delta);
+			assertArrayEquals(new long[] { 5000, 5003 }, fold.candidates("loǥhg", true));
+			assertArrayEquals(new long[] { 5000 }, base.candidates("loǥhg", true));
+			for (int id = 6000; id < 10100; id++) {
+				fold.add(id, "oǥh".toCharArray(), 3, 1);
+			}
+			assertNull(fold.candidates("loǥhg", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void foldedIntersectionSharesPinnedListsAndFallsBackAfterSaturation() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var pinned = LmdbTrigramIndex.create(account);

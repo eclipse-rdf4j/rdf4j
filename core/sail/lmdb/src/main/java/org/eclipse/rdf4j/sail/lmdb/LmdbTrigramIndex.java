@@ -36,6 +36,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private final int foldedBase;
 	private final int foldedWidth;
 	private final int wildcardBase;
+	private static final int MIXED_BUCKETS = 1 << 14;
+	private final int mixedBase;
 	private static final int BEFORE_START = -2;
 	private static final int SHIFT = 7;
 	private static final int WIDTH = 1 << SHIFT;
@@ -61,6 +63,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		foldedBase = literals + letters * letters;
 		foldedWidth = 26 + extra.length;
 		wildcardBase = foldedBase + foldedWidth * foldedWidth * foldedWidth;
+		mixedBase = wildcardBase + 3 * foldedWidth * foldedWidth;
 		blocks = new Block[size];
 		borrowed = new boolean[size];
 		missing = new boolean[size];
@@ -93,7 +96,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		int n = ASCII_LETTERS + extra.length;
 		int f = 26 + extra.length;
-		int size = (n * n * (n + 1) + f * f * (f + 3) + WIDTH - 1) >>> SHIFT;
+		int size = (n * n * (n + 1) + f * f * (f + 3) + MIXED_BUCKETS + WIDTH - 1) >>> SHIFT;
 		var charge = reserve(account, 768L + size * 10L);
 		if (charge == null) {
 			return null;
@@ -235,7 +238,6 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			first = second;
 			second = last;
-			prev = c;
 			int right = folded(c);
 			if ((left | mid | right) >= 0) {
 				mark(foldedBase + (left * foldedWidth + mid) * foldedWidth + right, id, delta);
@@ -255,9 +257,34 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					}
 				}
 			}
+			if (delta > 0 && prev >= 128 && asciiPair(left, right)) {
+				int position = mixed(left, prev, right);
+				if (position >= 0) {
+					mark(position, id, 1);
+				}
+			}
+			prev = c;
 			left = mid;
 			mid = right;
 		}
+	}
+
+	private static boolean asciiPair(int a, int b) {
+		return a >= 0 && a < 26 && b >= 0 && b < 26;
+	}
+
+	// Preserve all three scalars when common wildcard pairs saturate. A collision can only
+	// add candidates. Never use these buckets for a count or to establish a positive match.
+	private int mixed(int a, int middle, int b) {
+		int scalar = Character.toLowerCase(middle);
+		if (scalar < 128) {
+			return -1;
+		}
+		if (scalar == 0x3c2) {
+			scalar = 0x3c3;
+		}
+		long triple = ((long) ('a' + a) << 42) | ((long) scalar << 21) | ('a' + b);
+		return mixedBase + ((int) LmdbLexicalAnchors.mix(triple) & (MIXED_BUCKETS - 1));
 	}
 
 	private int pair(int shape, int a, int b) {
@@ -323,12 +350,19 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		long[] result = new long[POSTING_LIMIT];
 		long[] next = new long[POSTING_LIMIT];
-		int size = -1, a = BEFORE_START, b = BEFORE_START;
+		int size = -1, a = BEFORE_START, b = BEFORE_START, previous = -1;
 		for (int i = 0; i < needle.length();) {
 			int c = needle.codePointAt(i);
 			i += Character.charCount(c);
 			int last = folded(c);
 			int n = copyFolded(a, b, last, size < 0 ? result : next);
+			if (n < 0 && compatible && previous >= 128 && asciiPair(a, last)) {
+				int position = mixed(a, previous, last);
+				if (position >= 0) {
+					n = copyList(position, size < 0 ? result : next);
+				}
+			}
+			previous = c;
 			a = b;
 			b = last;
 			if (n < 0) {

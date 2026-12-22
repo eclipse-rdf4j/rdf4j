@@ -75,7 +75,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return copy;
 	}
 
-	private static long mix(long word) {
+	static long mix(long word) {
 		word = (word ^ (word >>> 30)) * 0xbf58476d1ce4e5b9L;
 		word = (word ^ (word >>> 27)) * 0x94d049bb133111ebL;
 		return word ^ (word >>> 31);
