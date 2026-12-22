@@ -48,10 +48,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private short stamp;
 	private long bytes;
 	private boolean compatible = true;
+	private LmdbLexicalAnchors anchors;
 
 	private LmdbTrigramIndex(LmdbAdjacencyMemoryAccount account, Charge directory, int[] extra, int size) {
 		this.account = account;
 		this.directory = directory;
+		anchors = new LmdbLexicalAnchors(account);
 		this.extra = extra;
 		letters = ASCII_LETTERS + extra.length;
 		literals = letters * letters * letters;
@@ -71,6 +73,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account) {
+		return create(account, LmdbLexicalAnchors.ALL);
+	}
+
+	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account, int coverage) {
 		String configured = System.getProperty("rdf4j.lmdb.adjacency.trigramExtraCharacters", "");
 		int[] extra = configured.codePoints()
 				.filter(c -> ascii(c) < 0)
@@ -89,7 +95,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return null;
 		}
 		try {
-			return new LmdbTrigramIndex(account, charge, extra, size);
+			var index = new LmdbTrigramIndex(account, charge, extra, size);
+			index.anchors.restrict(coverage);
+			return index;
 		} catch (RuntimeException | Error failure) {
 			charge.close();
 			throw failure;
@@ -97,7 +105,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	long bytes() {
-		long retained = bytes;
+		long retained = bytes + anchors.bytes();
 		for (Block block : blocks) {
 			if (block != null) {
 				retained += block.postingBytes;
@@ -183,6 +191,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	void add(long id, char[] text, int units, long delta) {
 		if (units < 3 || delta == 0) {
 			return;
+		}
+		if (delta > 0 && units >= 5) {
+			anchors = anchors.writable();
+			anchors.add(id, text, units);
 		}
 		if (++stamp == 0) {
 			for (int b = 0; b < blocks.length; b++) {
@@ -365,7 +377,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			a = b;
 			b = last;
 		}
-		return anchors > 1 ? new Batches(large, anchors, checkpoint) : null;
+		return anchors > 1 ? new Batches(large, anchors, checkpoint) : this.anchors.candidates(needle, checkpoint);
 	}
 
 	// Additional grams are optional constraints. Prefer the smallest complete input batches.
@@ -539,6 +551,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			compatible = false;
 			return;
 		}
+		if (!part.anchors.empty()) {
+			if (anchors.empty()) {
+				anchors.close();
+				anchors = part.anchors.retain();
+			} else {
+				anchors = anchors.writable();
+				anchors.merge(part.anchors);
+			}
+		}
 		for (int b = 0; b < blocks.length; b++) {
 			Block source = part.blocks[b];
 			if (part.missing[b]) {
@@ -566,6 +587,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				block.release();
 			}
 		}
+		anchors.close();
 		directory.close();
 	}
 

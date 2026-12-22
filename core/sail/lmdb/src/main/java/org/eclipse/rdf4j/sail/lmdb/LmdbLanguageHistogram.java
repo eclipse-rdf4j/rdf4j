@@ -201,12 +201,19 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		private final LmdbCharacterSummary[] characters;
 		private final Worker next;
 		private final IntPredicate collectTrigrams;
+		private final int coverage;
 
 		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next) {
 			this(account, length, next, slot -> false);
 		}
 
 		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next, IntPredicate collectTrigrams) {
+			this(account, length, next, collectTrigrams, LmdbLexicalAnchors.ALL);
+		}
+
+		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next, IntPredicate collectTrigrams,
+				int coverage) {
+			this.coverage = coverage;
 			this.account = account;
 			this.next = next;
 			this.collectTrigrams = collectTrigrams;
@@ -232,7 +239,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			if (characters[slot] == null) {
 				characters[slot] = LmdbCharacterSummary.create(account, MemoryKind.BUILD_COUNTERS);
 				if (characters[slot] != null && collectTrigrams.test(slot)) {
-					characters[slot].enableTrigrams(account);
+					characters[slot].enableTrigrams(account, coverage);
 				}
 			}
 			return characters[slot];

@@ -608,6 +608,29 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 	private LmdbLanguageHistogram.Worker languageWorkers;
 	private ImmutablePagedQuadCsfIndex sealed;
+	private int anchorCoverage;
+
+	// Estimate admission once across the incoming domains. Allow for long labels, builder slack
+	// and coexistence with the merged generation. Every allocation still needs a live reservation.
+	private int anchorCoverage(ImmutablePagedQuadCsfIndex index) {
+		if (index == null) {
+			return 0;
+		}
+		long keys = 0;
+		for (int p = 0; p < index.predicateCount(); p++) {
+			for (int plane = 1; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane += 2) {
+				long count = index.keyDomain(p, plane).keyCount();
+				if (runsBudget.prefersCounts(count)) {
+					keys += count;
+				}
+			}
+		}
+		Runtime vm = Runtime.getRuntime();
+		long available = Math.min(account.availableBytes(), vm.maxMemory() - vm.totalMemory() + vm.freeMemory());
+		return keys == 0 ? 0
+				: (int) Math.min(LmdbLexicalAnchors.ALL,
+						(double) available / keys / 64 * LmdbLexicalAnchors.ALL);
+	}
 
 	private boolean collectTrigrams(int slot) {
 		return sealed != null && runsBudget.prefersCounts(sealed.keyDomain(slot / 4, slot % 4).keyCount());
@@ -615,7 +638,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 	private synchronized LmdbLanguageHistogram.Worker newLanguageWorker() {
 		languageWorkers = new LmdbLanguageHistogram.Worker(account, winners.length, languageWorkers,
-				this::collectTrigrams);
+				this::collectTrigrams, anchorCoverage);
 		return languageWorkers;
 	}
 
@@ -944,6 +967,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (!enabled()) {
 			return;
 		}
+		anchorCoverage = anchorCoverage(index);
 		sealed = index;
 		generationStart = System.nanoTime();
 		if (idle == 0 && !discarded && !mapIncomplete) {

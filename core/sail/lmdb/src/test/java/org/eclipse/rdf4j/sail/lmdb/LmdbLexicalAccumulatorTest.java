@@ -36,6 +36,135 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbLexicalAccumulatorTest {
 	@Test
+	void anEmptyPartialWorkerCannotProveAbsenceForOmittedPrefixes() {
+		var account = new LmdbAdjacencyMemoryAccount(4L << 20);
+		try (var all = new LmdbLexicalAnchors(account);
+				var part = new LmdbLexicalAnchors(account);
+				var merged = new LmdbLexicalAnchors(account)) {
+			part.restrict(LmdbLexicalAnchors.ALL / 2);
+			String selected = null, excluded = null;
+			for (char c = 'a'; c <= 'z'; c++) {
+				String word = c + "bcde";
+				if (part.candidates(word, null) == null) {
+					excluded = word;
+				} else {
+					selected = word;
+				}
+			}
+			assertNotNull(selected);
+			assertNotNull(excluded);
+			part.add(265, excluded.toCharArray(), 5);
+			assertFalse(part.empty());
+			all.add(9, selected.toCharArray(), 5);
+			all.add(521, excluded.toCharArray(), 5);
+			merged.merge(all);
+			merged.merge(part);
+			assertNull(merged.candidates(excluded, null));
+			assertNotNull(all.candidates(excluded, null));
+			long[] ids = new long[2];
+			assertEquals(1, merged.candidates(selected, null).applyAsInt(ids));
+			assertEquals(9, ids[0]);
+			assertEquals(1, merged.candidates(excluded + " " + selected, null).applyAsInt(ids));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void fiveLetterCandidatesSurviveFoldingAndDeclineOnRefusal() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var worker = new LmdbLexicalAnchors(account);
+				var merged = new LmdbLexicalAnchors(account)) {
+			worker.add(9, "SnOwY".toCharArray(), 5);
+			merged.merge(worker);
+			long[] ids = new long[2];
+			var candidates = merged.candidates("snowy", null);
+			assertNotNull(candidates);
+			assertEquals(1, candidates.applyAsInt(ids));
+			assertEquals(9, ids[0]);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			merged.add(265, "snowy".toCharArray(), 5);
+			assertNull(merged.candidates("snowy", null));
+			assertNotNull(worker.candidates("snowy", null));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void intersectLongAnchorsWithinEachOrdinalRange() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var merged = new LmdbLexicalAnchors(account)) {
+			for (int i = 1; i <= 32769; i++) {
+				merged.add(((long) i << 8) + 9, "winter".toCharArray(), 6);
+			}
+			try (var worker = new LmdbLexicalAnchors(account)) {
+				char[] whole = "WINTERjacket".toCharArray();
+				worker.add(265, whole, whole.length);
+				worker.add((32769L << 8) + 9, whole, whole.length);
+				merged.merge(worker);
+			}
+			var matches = merged.candidates("winterjacket", null);
+			long[] batch = new long[3];
+			assertEquals(2, matches.applyAsInt(batch));
+			assertArrayEquals(new long[] { 265, (32769L << 8) + 9, 0 }, batch);
+			assertEquals(0, matches.applyAsInt(batch));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void sharedLongAnchorPayloadsRemainChargedAfterWorkerClose() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var merged = new LmdbLexicalAnchors(account)) {
+			try (var worker = new LmdbLexicalAnchors(account)) {
+				char[] word = "winter".toCharArray();
+				for (int i = 1; i <= 4097; i++) {
+					worker.add(((long) i << 8) + 9, word, word.length);
+				}
+				merged.merge(worker);
+			}
+			assertEquals(account.totalChargedBytes(), merged.bytes());
+			long[] batch = new long[4096];
+			var ids = merged.candidates("winter", () -> {
+			});
+			assertEquals(4096, ids.applyAsInt(batch));
+			assertEquals(1, ids.applyAsInt(batch));
+			assertEquals(0, ids.applyAsInt(batch));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void longSearchUsesIndependentAnchorsAfterAllTriplesOverflow() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var merged = LmdbTrigramIndex.create(account)) {
+			try (var one = LmdbTrigramIndex.create(account);
+					var two = LmdbTrigramIndex.create(account)) {
+				char[] common = "hel elm lme met win int nte ter".toCharArray();
+				for (int i = 1; i <= 65537; i++) {
+					(i % 2 == 0 ? one : two).add(((long) i << 8) + 9, common, common.length, 1);
+				}
+				char[] both = "Safety HELMET for Winter".toCharArray();
+				one.add(9, both, both.length, 2);
+				two.add(9, both, both.length, 1);
+				two.add(Long.MIN_VALUE + 9, "winter".toCharArray(), 6, 1);
+				merged.merge(one);
+				merged.merge(two);
+			}
+			assertNull(merged.candidates("hel", true));
+			assertArrayEquals(new long[] { 9 }, merged.candidates("helmet", true));
+			assertArrayEquals(new long[] { Long.MIN_VALUE + 9, 9 }, merged.candidates("winter", true));
+			assertArrayEquals(new long[0], merged.candidates("zzzxxx", true));
+			try (var copy = LmdbTrigramIndex.create(account)) {
+				copy.merge(merged);
+				copy.add(265, "HELMET".toCharArray(), 6, 1);
+				assertArrayEquals(new long[] { 9, 265 }, copy.candidates("helmet", true));
+				assertArrayEquals(new long[] { 9 }, merged.candidates("helmet", true));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void repeatedIdsAcrossSealedBatchesAreVerifiedOnlyOnce() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var index = LmdbTrigramIndex.create(account)) {

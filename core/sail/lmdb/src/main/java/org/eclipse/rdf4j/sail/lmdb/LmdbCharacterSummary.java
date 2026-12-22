@@ -57,8 +57,12 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	void enableTrigrams(LmdbAdjacencyMemoryAccount account) {
+		enableTrigrams(account, LmdbLexicalAnchors.ALL);
+	}
+
+	void enableTrigrams(LmdbAdjacencyMemoryAccount account, int coverage) {
 		if (weight == 0 && trigrams == null) {
-			trigrams = LmdbTrigramIndex.create(account);
+			trigrams = LmdbTrigramIndex.create(account, coverage);
 		}
 	}
 

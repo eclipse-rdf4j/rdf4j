@@ -551,9 +551,19 @@ class LmdbNativeValueRunAggregateTest {
 			actual.begin();
 			for (int i = 0; i < 262144; i++) {
 				String prefix = i < 4097 ? "HeLmEt" : i < 4102 ? "hel elm lme met" : "other";
+				// Independently saturate every constituent trigram of a second search.
+				if (i >= 5000 && i < 5000 + 65537) {
+					prefix = "win int nte ter";
+				} else if (i >= 80000 && i < 80000 + 8457) {
+					prefix = "WiNtEr";
+				}
 				actual.add(item, label, vf.createLiteral(prefix + i, "en"));
 			}
 			actual.add(item, label, vf.createLiteral("HeLmEt4096", "en"), graph);
+			for (int i = 0; i < 283; i++) {
+				actual.add(item, label, vf.createLiteral("WiNtEr" + (80000 + i), "en"), graph);
+			}
+			actual.add(item, label, vf.createLiteral("winte inter", "en"));
 			actual.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String body = " WHERE { ?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
@@ -573,6 +583,23 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
 					.contains("lexicalCandidateScansActual=1", "predicatePostingCountsActual=1");
+
+			String longer = select.replace("helmet", "winter");
+			try (var result = actual.prepareTupleQuery(longer).evaluate()) {
+				var labels = result.stream().map(row -> row.getValue("label").stringValue()).toList();
+				assertThat(labels).hasSize(8740).allMatch(value -> value.startsWith("WiNtEr"));
+				assertThat(new HashSet<>(labels)).hasSize(8457);
+			}
+			for (String query : List.of(longer, longer + " LIMIT 1")) {
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(query)
+						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			}
+			String longerCount = count.replace("helmet", "winter");
+			assertThat(languageCount(actual, longerCount)).isEqualTo(8740);
+			assertThat(actual.prepareTupleQuery(longerCount).explain(Explanation.Level.Telemetry).toJson())
+					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*8458\\b")
+					.containsPattern("\"predicatePostingCountsActual\"\\s*:\\s*1\\b");
 		} finally {
 			repository.shutDown();
 		}
