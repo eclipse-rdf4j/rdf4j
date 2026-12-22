@@ -843,6 +843,8 @@ class LmdbFrozenSpillReplayTest {
 		long mainValueResizesBeforeCommit = 0;
 		try {
 			repository.init();
+			// The start-up worker still opens its own write transactions after init(); they are not main attempts.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			store.getBackingStore().enableMultiThreading = false;
 			probe.resetRuntimeCounts();
 			before = store.getBackingStore().growthMetricsSnapshot();
