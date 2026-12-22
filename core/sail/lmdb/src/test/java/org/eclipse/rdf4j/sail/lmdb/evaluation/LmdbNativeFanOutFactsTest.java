@@ -87,6 +87,30 @@ class LmdbNativeFanOutFactsTest {
 	}
 
 	@Test
+	void repeatedKeysOfAChainBringNoNewKeysToTheNextStep() {
+		StatsSource source = new StatsSource(100_000L)
+				.predicateByObject(P1, 300D, 30L)
+				.predicate(P2, 2D, 5_000L)
+				.predicateByObject(P2, 2D, 5_000L)
+				.predicate(P3, 1D, 5_000L);
+		PatternPlan second = new PatternPlan(Term.slot(A), Term.constant(P2), Term.slot(X), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 10_000D);
+		PatternPlan third = new PatternPlan(Term.slot(X), Term.constant(P3), Term.slot(Y), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 5_000D);
+		SlotPlan[] order = { star(P1, A, 9_000D), second, third };
+		for (int prefixLength = 2; prefixLength <= 3; prefixLength++) {
+			LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, 3, prefixLength, row(source), 0L,
+					Double.NaN);
+			assertThat(facts.depth(1).distinctKeys()).isEqualTo(30D);
+			assertThat(facts.depth(2).prefixRows()).isEqualTo(18_000D);
+			// 9000 rows repeat 30 values of ?a, and each value leads to the same two values of ?x every time
+			assertThat(facts.depth(2).distinctKeys()).as("prefix of %s", prefixLength).isEqualTo(60D);
+			assertThat(facts.depth(2).hitProbability()).isEqualTo(1D);
+			assertThat(facts.enumeratedRows()).isEqualTo(18_000D);
+		}
+	}
+
+	@Test
 	void aBranchKeyedByTwoPrefixSlotsGetsNoMemoCredit() {
 		PatternPlan closing = new PatternPlan(Term.slot(A), Term.constant(P4), Term.slot(S), Term.unbound(),
 				ContextConstraint.UNRESTRICTED, false, 9_000D);
