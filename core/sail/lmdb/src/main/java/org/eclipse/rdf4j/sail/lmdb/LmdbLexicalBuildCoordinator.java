@@ -1021,6 +1021,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long installed = 0;
 		long installedEligible = 0;
 		long domains = 0;
+		long trigramIndexes = 0;
+		long missingBlocks = 0;
+		long anchorBytes = 0;
 		for (Fragment f : fragments) {
 			if (f != null) {
 				f.offset = 0;
@@ -1071,6 +1074,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					domain.languages = languageWorkers.combine(slot, quads);
 					domain.characters = languageWorkers.combineCharacters(slot, quads);
 					if (domain.characters != null) {
+						if (domain.characters.hasTrigrams()) {
+							trigramIndexes++;
+							missingBlocks += domain.characters.missingBlocks();
+							anchorBytes += domain.characters.anchorBytes();
+						}
 						domain.bytes += domain.characters.bytes();
 						table.bytes += domain.characters.bytes();
 					}
@@ -1126,13 +1134,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		logger.info("Adjacency lexical: workers={} pages={} processed={} eligible={} installed={} domains={} keys={} "
 				+ "dictionaryReads={} inlineReads={} repeats={} seeks={} advances={} firstMillis={} lastMillis={} "
 				+ "workerMillis={} cpuMillis={} scratchBytes={} retainedBytes={} refusals={} discarded={} peakActive={} installedEligible={} "
-				+ "scanPages={} scanBytes={} anchorCoverage={}/{} literalRows={}",
+				+ "scanPages={} scanBytes={} anchorCoverage={}/{} trigramIndexes={} missingBlocks={} anchorBytes={} literalRows={}",
 				launched, pages, processed, eligible, installed, domains, keys, dictionary, inline, repeated, seeks,
 				advances, firstWork == 0 ? 0 : millis(firstWork - start), lastWork == 0 ? 0 : millis(lastWork - start),
 				millis(workerNanos), millis(workerCpu), scratch, table == null ? 0 : table.bytes, refusals,
 				discarded || mapIncomplete, peakActive, installedEligible,
 				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes,
-				anchorCoverage, LmdbLexicalAnchors.ALL, literalRows);
+				anchorCoverage, LmdbLexicalAnchors.ALL, trigramIndexes, missingBlocks, anchorBytes, literalRows);
 	}
 
 	private static long millis(long nanos) {

@@ -184,6 +184,44 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return next;
 	}
 
+	void sealWorker() {
+		for (Segment head : groups.values()) {
+			if (!head.sealed) {
+				Arrays.sort(head.ids, 0, head.size);
+				head.sealed = true;
+			}
+		}
+	}
+
+	// Only unpublished, exclusive workers can splice chains. Each segment retains
+	// its original reservation, including slack for the map entry and partial head.
+	void absorbWorker(LmdbLexicalAnchors part) {
+		if (part == this || owners.get() != 1 || part.owners.get() != 1 || account != part.account) {
+			throw new IllegalStateException("Cannot consume shared lexical segments");
+		}
+		restrict(part.coverage);
+		if (missing || part.missing) {
+			discard();
+			return;
+		}
+		var entries = part.groups.entrySet().iterator();
+		while (entries.hasNext()) {
+			var entry = entries.next();
+			Segment head = entry.getValue();
+			Segment previous = groups.put(entry.getKey(), head);
+			entries.remove();
+			if (previous != null) {
+				Segment tail = head;
+				while (tail.next != null) {
+					tail = tail.next;
+				}
+				tail.next = previous;
+			}
+		}
+		bytes += part.bytes;
+		part.bytes = 0;
+	}
+
 	// Borrow only immutable payloads. Copy the writer's partial head without mutating a published source.
 	void merge(LmdbLexicalAnchors part) {
 		if (missing) {
@@ -296,7 +334,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		final LmdbAdjacencySharedCharge charge;
 		LmdbAdjacencySharedCharge payload;
 		final int[] ids;
-		final Segment next;
+		Segment next;
 		int size;
 		boolean sealed;
 

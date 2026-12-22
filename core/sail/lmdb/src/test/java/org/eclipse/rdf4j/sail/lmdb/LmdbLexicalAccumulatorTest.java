@@ -588,6 +588,34 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void completedWorkersPublishPostingsWithoutAnotherSearchReservation() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true);
+		long key = ((long) 'c' << 42 | (long) 'o' << 21 | 'm') + 1;
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, first, slot -> true)) {
+			char[] text = "com abcdefghij xy".toCharArray();
+			first.characters(1).add(257, text, text.length, text.length, 700);
+			last.characters(1).add(513, text, text.length, text.length, 800);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			assertNull(last.combineCharacters(1, 1499));
+			try (var result = last.combineCharacters(1, 1500)) {
+				assertTrue(result.anchorBytes() > 0);
+				assertEquals(0, result.missingBlocks());
+				assertEquals(1500, result.trigram(key));
+				assertArrayEquals(new long[] { 257, 513 }, result.candidates("com", true));
+				var batch = result.candidateBatches("abcdefghij xy", true, null);
+				assertNotNull(batch);
+				long[] ids = new long[2];
+				assertEquals(2, batch.applyAsInt(ids));
+				assertArrayEquals(new long[] { 257, 513 }, ids);
+				assertEquals(0, batch.applyAsInt(ids));
+				assertEquals(0, account.refusedCount());
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void weightedTrigramsSurviveFoldCopiesAndDeclineIncompleteWorkers() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		var first = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true);

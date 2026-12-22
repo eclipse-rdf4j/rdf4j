@@ -114,6 +114,20 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
+	long anchorBytes() {
+		return anchors.bytes();
+	}
+
+	int missingBlocks() {
+		int count = 0;
+		for (boolean absent : missing) {
+			if (absent) {
+				count++;
+			}
+		}
+		return count;
+	}
+
 	long bytes() {
 		long retained = bytes + anchors.bytes();
 		for (Block block : blocks) {
@@ -600,14 +614,28 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return blocks[b];
 	}
 
+	void sealWorker() {
+		anchors.sealWorker();
+	}
+
+	void absorbWorker(LmdbTrigramIndex part) {
+		merge(part, true);
+	}
+
 	// The source is sealed before merging. Its per-label stamps are never reused by the destination.
 	void merge(LmdbTrigramIndex part) {
+		merge(part, false);
+	}
+
+	private void merge(LmdbTrigramIndex part, boolean consume) {
 		if (!part.compatible || !Arrays.equals(extra, part.extra)) {
 			compatible = false;
 			return;
 		}
 		batchLimit = Math.min(batchLimit, part.batchLimit);
-		if (!part.anchors.empty()) {
+		if (consume) {
+			anchors.absorbWorker(part.anchors);
+		} else if (!part.anchors.empty()) {
 			if (anchors.empty()) {
 				anchors.close();
 				anchors = part.anchors.retain();

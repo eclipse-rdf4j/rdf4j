@@ -245,31 +245,47 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			return characters[slot];
 		}
 
+		// Publication is terminal for this slot. Check the complete population before taking
+		// any worker index. An incomplete attempt leaves the builders intact.
 		LmdbCharacterSummary combineCharacters(int slot, long quads) {
 			if (quads < 1024) {
 				return null;
 			}
 			LmdbCharacterSummary result = null;
-			for (Worker w = this; w != null; w = w.next) {
-				var part = w.characters == null ? null : w.characters[slot];
-				if (part != null) {
+			boolean complete = true;
+			boolean retained = false;
+			try {
+				for (Worker w = this; w != null; w = w.next) {
+					var part = w.characters == null ? null : w.characters[slot];
+					if (part == null) {
+						continue;
+					}
 					if (result == null) {
 						result = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
 						if (result == null) {
 							return null;
 						}
-						if (part.hasTrigrams()) {
-							result.enableTrigrams(account);
-						}
 					}
 					result.merge(part);
+					complete &= part.hasTrigrams();
+				}
+				if (result == null || !result.covers(quads)) {
+					return null;
+				}
+				if (complete) {
+					for (Worker w = this; w != null; w = w.next) {
+						if (w.characters != null && w.characters[slot] != null) {
+							result.takePostings(w.characters[slot]);
+						}
+					}
+				}
+				retained = true;
+				return result;
+			} finally {
+				if (!retained && result != null) {
+					result.close();
 				}
 			}
-			if (result != null && !result.covers(quads)) {
-				result.close();
-				return null;
-			}
-			return result;
 		}
 
 		LmdbLanguageHistogram combine(int slot, long quads) {

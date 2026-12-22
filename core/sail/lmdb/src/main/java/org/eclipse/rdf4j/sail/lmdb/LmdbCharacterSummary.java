@@ -52,6 +52,14 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		return charge.bytes() + (trigrams == null ? 0 : trigrams.bytes());
 	}
 
+	long anchorBytes() {
+		return trigrams == null ? 0 : trigrams.anchorBytes();
+	}
+
+	int missingBlocks() {
+		return trigrams == null ? 0 : trigrams.missingBlocks();
+	}
+
 	boolean hasTrigrams() {
 		return trigrams != null;
 	}
@@ -144,6 +152,22 @@ final class LmdbCharacterSummary implements AutoCloseable {
 			sums[at] += position * delta;
 			sums[at + 1] += (points - position - 1) * delta;
 			sums[at + 4] += delta;
+		}
+	}
+
+	// Called only after all lexical builders have joined. Fold copies still borrow
+	// immutable blocks through merge and cannot consume a published generation.
+	void takePostings(LmdbCharacterSummary worker) {
+		var index = worker.trigrams;
+		worker.trigrams = null;
+		if (trigrams == null) {
+			trigrams = index;
+			trigrams.sealWorker();
+		} else {
+			try (index) {
+				index.sealWorker();
+				trigrams.absorbWorker(index);
+			}
 		}
 	}
 
