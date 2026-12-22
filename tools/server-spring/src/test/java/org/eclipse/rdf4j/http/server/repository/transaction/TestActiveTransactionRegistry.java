@@ -12,17 +12,18 @@
 
 package org.eclipse.rdf4j.http.server.repository.transaction;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -32,6 +33,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
+import org.mockito.invocation.InvocationOnMock;
+import org.mockito.stubbing.Answer;
 
 import com.google.common.base.Ticker;
 
@@ -62,6 +65,7 @@ public class TestActiveTransactionRegistry {
 	@AfterEach
 	public void tearDown() {
 		client.shutdownNow();
+		registry.setOperationTimeout(0);
 		registry.setTicker(Ticker.systemTicker());
 	}
 
@@ -115,23 +119,191 @@ public class TestActiveTransactionRegistry {
 		}
 	}
 
+	@Test
+	public void keepsTransactionWithALongOperationWhenNoOperationTimeoutIsSet() throws Exception {
+		BlockedCall commit = new BlockedCall();
+		Mockito.doAnswer(commit).when(connection).commit();
+
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		try {
+			Future<Void> committed = client.submit(() -> {
+				txn.commit();
+				return null;
+			});
+			commit.awaitStart();
+
+			for (int expiry = 0; expiry < 20; expiry++) {
+				expireIdleTransactions();
+			}
+
+			assertFalse(txn.isClosed(), "the transaction was closed while its commit was running");
+			assertSame(txn, registry.getTransaction(txn.getID()));
+
+			commit.finish();
+			committed.get(10, TimeUnit.SECONDS);
+			registry.deregister(txn);
+		} finally {
+			commit.finish();
+			txn.close();
+		}
+	}
+
+	@Test
+	public void keepsTransactionWhoseOperationIsUnderTheOperationTimeout() throws Exception {
+		registry.setOperationTimeout(operationTimeoutOfExpiries(3));
+		BlockedCall commit = new BlockedCall();
+		Mockito.doAnswer(commit).when(connection).commit();
+
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		try {
+			Future<Void> committed = client.submit(() -> {
+				txn.commit();
+				return null;
+			});
+			commit.awaitStart();
+
+			expireIdleTransactions();
+			expireIdleTransactions();
+
+			assertFalse(txn.isClosed(), "the transaction was closed before its commit reached the operation timeout");
+			assertSame(txn, registry.getTransaction(txn.getID()));
+
+			commit.finish();
+			committed.get(10, TimeUnit.SECONDS);
+			registry.deregister(txn);
+		} finally {
+			commit.finish();
+			txn.close();
+		}
+	}
+
+	@Test
+	public void closesTransactionWhoseOperationOutlastsTheOperationTimeout() throws Exception {
+		registry.setOperationTimeout(operationTimeoutOfExpiries(2));
+		BlockedCall commit = new BlockedCall();
+		Mockito.doAnswer(commit).when(connection).commit();
+
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		try {
+			Future<Void> committed = client.submit(() -> {
+				txn.commit();
+				return null;
+			});
+			commit.awaitStart();
+
+			expireIdleTransactions();
+			assertFalse(txn.isClosed(), "the transaction was closed before its commit reached the operation timeout");
+
+			expireIdleTransactions();
+			expireIdleTransactions();
+
+			assertTrue(txn.isClosed(), "the transaction outlived the operation timeout");
+			assertThrows(RepositoryException.class, () -> registry.getTransaction(txn.getID()));
+			// closing the transaction interrupts the operation, so the request that waits for it returns
+			assertThrows(ExecutionException.class, () -> committed.get(10, TimeUnit.SECONDS));
+			assertTrue(commit.wasInterrupted(), "the commit was not interrupted");
+		} finally {
+			commit.finish();
+			txn.close();
+		}
+	}
+
+	@Test
+	public void countsTheOperationTimeoutFromTheOperationThatIsInFlight() throws Exception {
+		registry.setOperationTimeout(operationTimeoutOfExpiries(2));
+		BlockedCall first = new BlockedCall();
+		BlockedCall second = new BlockedCall();
+		Mockito.doAnswer(first).doAnswer(second).when(connection).prepare();
+
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		try {
+			Future<Void> prepared = client.submit(() -> {
+				txn.prepare();
+				return null;
+			});
+			first.awaitStart();
+			expireIdleTransactions();
+			first.finish();
+			prepared.get(10, TimeUnit.SECONDS);
+
+			Future<Void> preparedAgain = client.submit(() -> {
+				txn.prepare();
+				return null;
+			});
+			second.awaitStart();
+			// the transaction has now had an operation in flight at two expiries, but not the same one
+			expireIdleTransactions();
+
+			assertFalse(txn.isClosed(), "the time of an operation that had finished counted against the next one");
+			assertSame(txn, registry.getTransaction(txn.getID()));
+
+			second.finish();
+			preparedAgain.get(10, TimeUnit.SECONDS);
+			registry.deregister(txn);
+		} finally {
+			first.finish();
+			second.finish();
+			txn.close();
+		}
+	}
+
+	@Test
+	public void operationTimeoutPropertyIsANumberOfSecondsAndAnythingElseMeansNoLimit() {
+		assertEquals(120, ActiveTransactionRegistry.parseOperationTimeout("120"));
+		assertEquals(120, ActiveTransactionRegistry.parseOperationTimeout(" 120 "));
+		assertEquals(0, ActiveTransactionRegistry.parseOperationTimeout(null));
+		assertEquals(0, ActiveTransactionRegistry.parseOperationTimeout(""));
+		assertEquals(0, ActiveTransactionRegistry.parseOperationTimeout("0"));
+		assertEquals(0, ActiveTransactionRegistry.parseOperationTimeout("-5"));
+		assertEquals(0, ActiveTransactionRegistry.parseOperationTimeout("soon"));
+	}
+
+	/** An operation timeout that an operation in flight reaches at the given expiry of its transaction. */
+	private int operationTimeoutOfExpiries(int expiries) {
+		return Math.toIntExact(expiries * registry.getTimeout(TimeUnit.SECONDS));
+	}
+
 	/** Moves the registry's clock past its timeout and runs the cleanup its scheduler runs. */
 	private void expireIdleTransactions() {
-		ticker.advance(registry.getTimeout(TimeUnit.NANOSECONDS) + 1);
+		ticker.advance(registry.getTimeout(TimeUnit.NANOSECONDS) + 1, TimeUnit.NANOSECONDS);
 		registry.cleanUpSecondaryCache();
 	}
 
-	private static final class ManualTicker extends Ticker {
+	/** A call on the connection that stays in flight until the test lets it finish. */
+	private static final class BlockedCall implements Answer<Void> {
 
-		private final AtomicLong nanos = new AtomicLong(System.nanoTime());
+		private final CountDownLatch started = new CountDownLatch(1);
+
+		private final CountDownLatch finish = new CountDownLatch(1);
+
+		private volatile boolean interrupted;
 
 		@Override
-		public long read() {
-			return nanos.get();
+		public Void answer(InvocationOnMock invocation) throws InterruptedException {
+			started.countDown();
+			try {
+				finish.await();
+			} catch (InterruptedException e) {
+				interrupted = true;
+				throw e;
+			}
+			return null;
 		}
 
-		void advance(long nanoseconds) {
-			nanos.addAndGet(nanoseconds);
+		void awaitStart() throws InterruptedException {
+			assertTrue(started.await(10, TimeUnit.SECONDS), "the operation did not start");
+		}
+
+		void finish() {
+			finish.countDown();
+		}
+
+		boolean wasInterrupted() {
+			return interrupted;
 		}
 	}
 }

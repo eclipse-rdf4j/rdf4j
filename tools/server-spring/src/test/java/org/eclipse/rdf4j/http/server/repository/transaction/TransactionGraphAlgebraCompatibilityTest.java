@@ -43,7 +43,7 @@ class TransactionGraphAlgebraCompatibilityTest {
 			System.setProperty(GRAPH_ALGEBRA_MODE, "LEGACY");
 			transaction.executeUpdate(QueryLanguage.SPARQL,
 					"INSERT { <urn:result> <urn:p> <urn:o> } WHERE { GRAPH <urn:missing> {} }",
-					null, true, null, Map.of());
+					null, true, 0, null, Map.of());
 			transaction.commit();
 			try (var connection = repository.getConnection()) {
 				assertThat(connection.size()).isEqualTo(1);
@@ -76,7 +76,7 @@ class TransactionGraphAlgebraCompatibilityTest {
 				transaction.begin();
 				transaction.executeUpdate(QueryLanguage.SPARQL,
 						"INSERT { <urn:result> <urn:p> <urn:o> } WHERE { GRAPH <urn:missing> {} }",
-						null, true, null, Map.of());
+						null, true, 0, null, Map.of());
 				transaction.commit();
 			}
 			try (var connection = repository.getConnection()) {

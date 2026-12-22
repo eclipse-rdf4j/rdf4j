@@ -397,10 +397,24 @@ public class TransactionController extends AbstractController implements Disposa
 					ErrorInfo errInfo = new ErrorInfo(ErrorType.MALFORMED_DATA, parseFailure.getMessage());
 					throw new ClientHTTPException(SC_BAD_REQUEST, errInfo.toString());
 				}
+				if (action == Action.UPDATE && stoppedByTimeLimit(e)) {
+					// as an update outside a transaction reports it, so the client can tell it from a failure
+					throw new ServerHTTPException(SC_SERVICE_UNAVAILABLE, "update execution took too long", e);
+				}
 				throw new ServerHTTPException(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
 						"Transaction handling error: " + e.getMessage(), e);
 			}
 		}
+	}
+
+	/** Whether the failure is an operation that ran into its {@code timeout}. */
+	private static boolean stoppedByTimeLimit(Throwable failure) {
+		for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+			if (cause instanceof QueryInterruptedException) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -719,15 +733,7 @@ public class TransactionController extends AbstractController implements Disposa
 		// determine if inferred triples should be included in query evaluation
 		boolean includeInferred = ProtocolUtil.parseBooleanParam(request, INCLUDE_INFERRED_PARAM_NAME, true);
 
-		String timeout = request.getParameter(Protocol.TIMEOUT_PARAM_NAME);
-		int maxQueryTime = 0;
-		if (timeout != null) {
-			try {
-				maxQueryTime = Integer.parseInt(timeout);
-			} catch (NumberFormatException e) {
-				throw new ClientHTTPException(SC_BAD_REQUEST, "Invalid timeout value: " + timeout);
-			}
-		}
+		int maxQueryTime = ProtocolUtil.parseTimeoutParam(request);
 
 		// build a dataset, if specified
 		String[] defaultGraphURIs = request.getParameterValues(DEFAULT_GRAPH_PARAM_NAME);
@@ -851,6 +857,8 @@ public class TransactionController extends AbstractController implements Disposa
 		// determine if inferred triples should be included in query evaluation
 		boolean includeInferred = ProtocolUtil.parseBooleanParam(request, INCLUDE_INFERRED_PARAM_NAME, true);
 
+		final int maxExecutionTime = ProtocolUtil.parseTimeoutParam(request);
+
 		// build a dataset, if specified
 		String[] defaultRemoveGraphURIs = request.getParameterValues(REMOVE_GRAPH_PARAM_NAME);
 		String[] defaultInsertGraphURIs = request.getParameterValues(INSERT_GRAPH_PARAM_NAME);
@@ -949,7 +957,8 @@ public class TransactionController extends AbstractController implements Disposa
 				}
 			}
 
-			transaction.executeUpdate(queryLn, sparqlUpdateString, baseURI, includeInferred, dataset, bindings);
+			transaction.executeUpdate(queryLn, sparqlUpdateString, baseURI, includeInferred, maxExecutionTime, dataset,
+					bindings);
 
 			return new ModelAndView(EmptySuccessView.getInstance());
 		} catch (UpdateExecutionException | InterruptedException | ExecutionException | RepositoryException e) {

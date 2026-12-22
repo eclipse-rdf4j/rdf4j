@@ -45,6 +45,27 @@ public enum ActiveTransactionRegistry {
 	/** The clock that expires idle transactions. Tests replace it to expire a transaction without waiting. */
 	private volatile Ticker ticker = Ticker.systemTicker();
 
+	/** What the secondary cache and the transactions read the time from, so that a test moves both. */
+	private final Ticker clock = new Ticker() {
+		@Override
+		public long read() {
+			return ticker.read();
+		}
+	};
+
+	/**
+	 * System property for the most seconds an operation of a transaction may stay in flight. A transaction with an
+	 * operation in flight does not expire, however long its client has been silent, until that operation has been in
+	 * flight this long. The transaction is then closed, which interrupts the operation. Unset or 0 means no limit.
+	 * <p>
+	 * The limit is checked when the transaction would otherwise expire, so an operation is stopped up to one registry
+	 * timeout and cleanup interval after it reaches the limit.
+	 */
+	static final String OPERATION_TIMEOUT_PROPERTY = "rdf4j.server.txn.registry.operationTimeout";
+
+	/** The most seconds an operation may stay in flight before its transaction is closed, or 0 for no limit. */
+	private volatile int operationTimeout;
+
 	/**
 	 * Configurable system property {@code rdf4j.server.txn.registry.timeout} for specifying the transaction cache
 	 * timeout (in seconds).
@@ -98,6 +119,7 @@ public enum ActiveTransactionRegistry {
 						Protocol.CACHE_TIMEOUT_PROPERTY, Protocol.DEFAULT_TIMEOUT);
 			}
 		}
+		operationTimeout = parseOperationTimeout(System.getProperty(OPERATION_TIMEOUT_PROPERTY));
 		primaryCache = CacheBuilder.newBuilder()
 				.removalListener((RemovalNotification<UUID, Transaction> notification) -> {
 					UUID transactionId = notification.getKey();
@@ -119,13 +141,16 @@ public enum ActiveTransactionRegistry {
 						final Transaction entry = notification.getValue();
 						logger.debug("expired transaction to be removed {}", transactionId);
 						synchronized (primaryCache) {
-							if (entry.hasActiveOperations()) {
+							if (entry.hasActiveOperations() && !exceedsOperationTimeout(entry)) {
 								// A client waiting for an operation to return, such as a long commit, does not
 								// ping. Closing the transaction now would interrupt that operation.
 								getSecondaryCache().put(transactionId, entry);
 								logger.debug("kept expired transaction {} with an operation in flight", transactionId);
 							} else {
-								// no operation active, we can decommission this entry
+								if (entry.hasActiveOperations()) {
+									warnOfOperationTimeout(entry);
+								}
+								// no operation active, or one that has been for too long: decommission this entry
 								primaryCache.invalidate(transactionId);
 								logger.debug("deregistered expired transaction {}", transactionId);
 								try {
@@ -139,12 +164,7 @@ public enum ActiveTransactionRegistry {
 					}
 				})
 				.expireAfterAccess(timeout, TimeUnit.SECONDS)
-				.ticker(new Ticker() {
-					@Override
-					public long read() {
-						return ticker.read();
-					}
-				})
+				.ticker(clock)
 				.build();
 		cleaupSecondaryCacheScheduler = Executors.newSingleThreadScheduledExecutor((
 
@@ -189,6 +209,46 @@ public enum ActiveTransactionRegistry {
 		this.ticker = ticker;
 	}
 
+	/** Sets the most seconds an operation may stay in flight, or 0 for no limit. */
+	void setOperationTimeout(int seconds) {
+		this.operationTimeout = seconds;
+	}
+
+	/**
+	 * Reads a value of {@link #OPERATION_TIMEOUT_PROPERTY}.
+	 *
+	 * @return the limit in seconds, or 0 for no limit, which is also what a value that is no positive integer gives
+	 */
+	static int parseOperationTimeout(String configuredValue) {
+		if (configuredValue == null || configuredValue.isBlank()) {
+			return 0;
+		}
+		try {
+			int seconds = Integer.parseInt(configuredValue.trim());
+			if (seconds >= 0) {
+				return seconds;
+			}
+		} catch (NumberFormatException e) {
+			// reported below
+		}
+		LoggerFactory.getLogger(ActiveTransactionRegistry.class)
+				.warn("Expected a number of seconds, 0 or more, for property {} but found '{}'. "
+						+ "Operations will have no time limit.", OPERATION_TIMEOUT_PROPERTY, configuredValue);
+		return 0;
+	}
+
+	private void warnOfOperationTimeout(Transaction transaction) {
+		logger.warn(
+				"closing transaction {}: an operation has been in flight for {} seconds, the limit set with {} is {}",
+				transaction.getID(), TimeUnit.NANOSECONDS.toSeconds(transaction.longestActiveOperationNanos()),
+				OPERATION_TIMEOUT_PROPERTY, operationTimeout);
+	}
+
+	private boolean exceedsOperationTimeout(Transaction transaction) {
+		int limit = operationTimeout;
+		return limit > 0 && transaction.longestActiveOperationNanos() >= TimeUnit.SECONDS.toNanos(limit);
+	}
+
 	/**
 	 * @param txn
 	 */
@@ -196,6 +256,7 @@ public enum ActiveTransactionRegistry {
 		synchronized (primaryCache) {
 			Transaction existingTxn = primaryCache.getIfPresent(txn.getID());
 			if (existingTxn == null) {
+				txn.setClock(clock);
 				primaryCache.put(txn.getID(), txn);
 				secondaryCache.put(txn.getID(), txn);
 				logger.debug("registered transaction {} ", txn.getID());
