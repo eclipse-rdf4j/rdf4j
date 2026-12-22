@@ -328,6 +328,33 @@ import org.eclipse.rdf4j.http.client.util.HttpClientBuilders;
 repo.setHttpClient(RDF4JHttpClients.newDefaultClient(HttpClientBuilders.getSslTrustAllConfig()));
 ```
 
+##### Redirect policy
+
+The built-in JDK and Apache HTTP clients and `RDFLoader.load(URL, ...)` check redirect destinations using these JVM system properties:
+
+| System property | Default | Description |
+|---|---|---|
+| `org.eclipse.rdf4j.http.redirect.allowedProtocols` | `http,https` | Comma-separated destination protocol names. Replaces the default list. An empty value denies all redirects. |
+| `org.eclipse.rdf4j.http.redirect.allowedDomains` | Unset: any host | Comma-separated exact destination host names or IP literals. An empty value denies all redirect destinations. |
+| `org.eclipse.rdf4j.http.redirect.allowHttpsToHttp` | `false` | Set to `true` to permit HTTPS-to-HTTP redirects, subject to both allowlists. Otherwise these redirects throw an exception. |
+
+For example, to follow redirects only to two known HTTPS endpoints, start the JVM with:
+
+```text
+-Dorg.eclipse.rdf4j.http.redirect.allowedProtocols=https
+-Dorg.eclipse.rdf4j.http.redirect.allowedDomains=data.example.org,archive.example.org
+```
+
+List entries are trimmed and matched case-insensitively. Domain matching ignores a trailing DNS dot and normalizes international domain names to ASCII. A domain entry does not include its subdomains: list each host explicitly. Wildcards, URL paths, ports and URL schemes are not accepted in the domain list. IPv6 literals may be bracketed; different textual IPv6 spellings are separate entries. No DNS resolution is performed for matching. Invalid configuration throws an exception rather than disabling the restriction.
+
+Every followed hop is checked before the destination is contacted. With defaults, HTTP-to-HTTP, HTTP-to-HTTPS and HTTPS-to-HTTPS redirects are allowed; HTTPS-to-HTTP is rejected. A rejected redirect raises a protocol exception (`IOException`, possibly wrapping the protocol error for Apache), rather than returning the redirect response as a successful result. An operation keeps the same policy throughout its redirect chain; set the properties before making requests.
+
+These settings restrict redirect destinations, not the URL supplied initially. A domain allowlist is not an IP-address or DNS-rebinding firewall. Redirects disabled using `RDF4JHttpClientConfig.followRedirects(false)` or `HttpURLConnection.setFollowRedirects(false)` for RDFLoader remain disabled. Existing credential-forwarding restrictions still apply, and single-use HTTP request bodies are not replayed automatically.
+
+RDFLoader can opt into additional protocols supported by the JVM, for example `http,https,file`. A hostless destination such as a local `file:` URL is rejected whenever a domain allowlist is configured. The HTTP clients remain limited to HTTP(S), even if additional protocols are listed. Direct file loads are unchanged.
+
+When constructing `JdkRDF4JHttpClient` directly with a custom JDK `HttpClient`, configure the supplied client with `HttpClient.Redirect.NEVER`. The RDF4J adapter follows redirects after checking the policy; a client with automatic redirects enabled is rejected to prevent bypassing those checks.
+
 ##### Thread pool
 
 The session uses a caching thread pool executor to handle multithreaded
