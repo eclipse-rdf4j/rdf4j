@@ -304,7 +304,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 		}
 		for (int i = 0; i < BUCKETS; i++) {
-			frequencies[i] = Math.min(INCOMPLETE, frequencies[i] + part.frequencies[i]);
+			// Merging keeps every posting. Only a writer that skipped an ID can invalidate coverage.
+			int left = frequencies[i];
+			int right = part.frequencies[i];
+			frequencies[i] = left == INCOMPLETE || right == INCOMPLETE
+					? INCOMPLETE
+					: Math.min(INCOMPLETE - 1, left + right);
 		}
 		return true;
 	}

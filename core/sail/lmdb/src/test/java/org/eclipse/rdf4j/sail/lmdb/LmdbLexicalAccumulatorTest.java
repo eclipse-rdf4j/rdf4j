@@ -22,6 +22,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -128,6 +129,46 @@ class LmdbLexicalAccumulatorTest {
 			assertEquals(2, fold.candidates("abcde snowy quiet", null).applyAsInt(ids));
 			assertArrayEquals(new long[] { 9, 521, 0 }, ids);
 			assertEquals(1, account.refusedCount());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void completeWorkerPostingsSurviveCombinedFrequencySaturation() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var first = new LmdbLexicalAnchors(account);
+				var second = new LmdbLexicalAnchors(account);
+				var copy = new LmdbLexicalAnchors(account)) {
+			char[] word = "abcde".toCharArray();
+			int size = 450_000;
+			for (int i = 0; i < size; i++) {
+				first.add(((long) i << 8) + 9, word, word.length);
+				second.add(((long) (size + i) << 8) + 9, word, word.length);
+			}
+			first.sealWorker();
+			second.sealWorker();
+			assertEquals(0, first.incompleteBuckets());
+			assertEquals(0, second.incompleteBuckets());
+			copy.merge(first);
+			copy.merge(second);
+			first.absorbWorker(second);
+			for (var merged : List.of(first, copy)) {
+				assertEquals(0, merged.incompleteBuckets());
+				var matches = merged.candidates("abcde", null);
+				assertNotNull(matches);
+				long[] batch = new long[4096];
+				int seen = 0;
+				for (int n; (n = matches.applyAsInt(batch)) > 0;) {
+					for (int i = 0; i < n; i++) {
+						assertEquals(((long) seen++ << 8) + 9, batch[i]);
+					}
+				}
+				assertEquals(2 * size, seen);
+			}
+			// A subsequent writer that actually skips an ID must invalidate its own posting.
+			copy.add(((long) (2 * size) << 8) + 9, word, word.length);
+			assertNull(copy.candidates("abcde", null));
+			assertNotNull(first.candidates("abcde", null));
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}
