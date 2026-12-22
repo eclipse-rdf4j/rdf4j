@@ -21,7 +21,7 @@ import java.util.function.ToIntFunction;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 
 /**
- * Retain sampled five-letter windows and long phrases across a word boundary. One threshold applies to all IDs in the
+ * Retain sampled five-letter windows, phrases, long runs and Han pairs. One threshold applies to all IDs in the
  * generation. Every matching label must select the same features as the needle. A skipped prefix supplies no
  * information. Fingerprint collisions, stale IDs and separated windows require verification with the original filter.
  */
@@ -104,18 +104,65 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return feature(Long.MIN_VALUE | (letters & ((1L << 60) - 1)));
 	}
 
-	private boolean include(long window) {
-		return coverage == ALL || (mix(window & 0xffffffL) >>> 48) < coverage;
+	// A writer is exclusive, while each query needs its own cursor. The low offset bits of
+	// every feature are zero, so -1 unambiguously signals the absence of a constraint.
+	private final Windows writer = new Windows();
+
+	private static final class Windows {
+		private int run;
+		private int han;
+		private long letters;
+		private long window;
+		private long wide;
+		private int extra;
+
+		void reset() {
+			run = han = 0;
+			letters = window = wide = 0;
+		}
+
+		int takeExtra() {
+			int result = extra;
+			extra = -1;
+			return result;
+		}
+
+		int advance(int cp, int coverage) {
+			extra = -1;
+			int c = Character.toLowerCase(cp);
+			if (c < 'a' || c > 'z') {
+				run = c == ' ' && run >= BEFORE_SPACE ? -AFTER_SPACE : 0;
+				int first = han;
+				han = c >= 0x3400 && c <= 0x9fff ? c : 0;
+				return first != 0 && han != 0 ? feature(1L << 61 | (long) first << 16 | han) : -1;
+			}
+			han = 0;
+			letters = (letters << 5) | (c - 'a');
+			window = (window >>> 8) | ((long) c << 32);
+			// A shift of four flushes all preceding text after sixteen letters. Collisions
+			// only widen the candidate set. Keep the five-letter feature for shorter needles.
+			wide = (wide << 4) ^ c;
+			if (++run == 0) {
+				run = AFTER_SPACE;
+				return phrase(letters);
+			}
+			if (run >= 16) {
+				extra = feature(wide);
+			}
+			if (run >= 5 && (coverage == ALL || (mix(window & 0xffffffL) >>> 48) < coverage)) {
+				return feature(window);
+			}
+			return takeExtra();
+		}
 	}
 
 	// Strip the ordinal bits only. The complete high part and low eight type bits are retained
 	// even for mixed ID encodings. No assumption about the order of a worker's input is needed.
 	void add(long id, char[] text, int units) {
-		if (missing || units < 5 || coverage == 0) {
+		if (missing || units < 2 || coverage == 0) {
 			return;
 		}
-		long window = 0, letters = 0;
-		int run = 0;
+		writer.reset();
 		long base = id & ~OFFSET;
 		int offset = (int) (id >>> 8) & MASK;
 		int previous = -1;
@@ -123,53 +170,39 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		for (int i = 0; i < units;) {
 			int cp = Character.codePointAt(text, i, units);
 			i += Character.charCount(cp);
-			int c = Character.toLowerCase(cp);
-			if (c < 'a' || c > 'z') {
-				run = c == ' ' && run >= BEFORE_SPACE ? -AFTER_SPACE : 0;
-				continue;
-			}
-			letters = (letters << 5) | (c - 'a');
-			window = (window >>> 8) | ((long) c << 32);
-			int key;
-			if (++run == 0) {
-				run = AFTER_SPACE;
-				key = phrase(letters);
-			} else if (run >= 5 && include(window)) {
-				key = feature(window);
-			} else {
-				continue;
-			}
-			if (key == previous) {
-				continue;
-			}
-			previous = key;
-			int bucket = key >>> SHIFT;
-			if (frequencies != null && (frequencies[bucket] == INCOMPLETE || ++frequencies[bucket] == INCOMPLETE)) {
-				continue;
-			}
-			if (segment == null) {
-				segment = groups.get(base);
-			}
-			if (id == 0) {
-				discard();
-				return;
-			}
-			if (segment == null || segment.sealed || segment.size == segment.ids.length) {
-				if (frequencies == null && bytes >= TRACKING_BYTES && !track()) {
-					discard();
-					return;
+			for (int key = writer.advance(cp, coverage); key != -1; key = writer.takeExtra()) {
+				if (key == previous) {
+					continue;
 				}
-				segment = grow(base, segment);
+				previous = key;
+				int bucket = key >>> SHIFT;
+				if (frequencies != null && (frequencies[bucket] == INCOMPLETE || ++frequencies[bucket] == INCOMPLETE)) {
+					continue;
+				}
 				if (segment == null) {
-					if (frequencies != null) {
-						frequencies[bucket] = INCOMPLETE;
-						continue;
-					}
+					segment = groups.get(base);
+				}
+				if (id == 0) {
 					discard();
 					return;
 				}
+				if (segment == null || segment.sealed || segment.size == segment.ids.length) {
+					if (frequencies == null && bytes >= TRACKING_BYTES && !track()) {
+						discard();
+						return;
+					}
+					segment = grow(base, segment);
+					if (segment == null) {
+						if (frequencies != null) {
+							frequencies[bucket] = INCOMPLETE;
+							continue;
+						}
+						discard();
+						return;
+					}
+				}
+				segment.ids[segment.size++] = key | offset;
 			}
-			segment.ids[segment.size++] = key | offset;
 		}
 	}
 
@@ -330,38 +363,23 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		if (missing || coverage == 0) {
 			return null;
 		}
-		long window = 0, letters = 0;
-		int run = 0;
+		var reader = new Windows();
 		int[] keys = new int[4];
 		int count = 0;
 		for (int i = 0; i < needle.length() && count < keys.length;) {
 			int cp = needle.codePointAt(i);
 			i += Character.charCount(cp);
-			int c = Character.toLowerCase(cp);
-			if (c < 'a' || c > 'z') {
-				run = c == ' ' && run >= BEFORE_SPACE ? -AFTER_SPACE : 0;
-				continue;
-			}
-			letters = (letters << 5) | (c - 'a');
-			window = (window >>> 8) | ((long) c << 32);
-			int key;
-			if (++run == 0) {
-				run = AFTER_SPACE;
-				key = phrase(letters);
-			} else if (run >= 5 && include(window)) {
-				key = feature(window);
-			} else {
-				continue;
-			}
-			if (frequencies != null && frequencies[key >>> SHIFT] == INCOMPLETE) {
-				continue;
-			}
-			int at = 0;
-			while (at < count && keys[at] != key) {
-				at++;
-			}
-			if (at == count) {
-				keys[count++] = key;
+			for (int key = reader.advance(cp, coverage); key != -1 && count < keys.length; key = reader.takeExtra()) {
+				if (frequencies != null && frequencies[key >>> SHIFT] == INCOMPLETE) {
+					continue;
+				}
+				int at = 0;
+				while (at < count && keys[at] != key) {
+					at++;
+				}
+				if (at == count) {
+					keys[count++] = key;
+				}
 			}
 		}
 		return count == 0 ? null : new Matches(groups.entrySet().iterator(), Arrays.copyOf(keys, count), checkpoint);

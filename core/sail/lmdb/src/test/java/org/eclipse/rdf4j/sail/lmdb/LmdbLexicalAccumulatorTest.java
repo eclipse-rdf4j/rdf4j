@@ -162,6 +162,35 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void longWindowsAndHanPairsSurviveSkippedPrefixes() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			worker.restrict(1);
+			char[] word = "zzABCDEFGHIJKLMNopqrst!".toCharArray();
+			char[] broken = "abcdefgh ijklmnopqrst".toCharArray();
+			char[] pair = "東京".toCharArray();
+			worker.add(9, word, word.length);
+			worker.add(265, broken, broken.length);
+			worker.add(521, pair, pair.length);
+			worker.add(777, "東京駅".toCharArray(), 3);
+			worker.add(1033, "東🐾京".toCharArray(), 4);
+			worker.sealWorker();
+			long[] ids = new long[3];
+			var hits = worker.candidates("abcdefghijklmnop", null);
+			assertNotNull(hits);
+			assertEquals(1, hits.applyAsInt(ids));
+			assertEquals(9, ids[0]);
+			assertEquals(1, worker.candidates("bcdefghijklmnopqrst", null).applyAsInt(ids));
+			assertEquals(2, worker.candidates("東京", null).applyAsInt(ids));
+			assertArrayEquals(new long[] { 521, 777, 0 }, ids);
+			assertNull(worker.candidates("東", null));
+			assertNull(worker.candidates("東 京", null));
+			assertNull(worker.candidates("ab", null));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void phraseBoundarySurvivesSparseFiveLetterSampling() {
 		var account = new LmdbAdjacencyMemoryAccount(4L << 20);
 		try (var left = new LmdbLexicalAnchors(account);

@@ -127,7 +127,7 @@ final class LmdbNativeLexicalCandidates {
 			return null;
 		}
 		String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
-		if (needle == null || needle.length() < 3 || needle.length() > 64) {
+		if (needle == null || needle.length() < 2 || needle.length() > 64) {
 			return null;
 		}
 		var stored = LmdbNativeExpressionCompiler.storedString(call.getArgs().getFirst(), plan.frozenSlotResolver(),

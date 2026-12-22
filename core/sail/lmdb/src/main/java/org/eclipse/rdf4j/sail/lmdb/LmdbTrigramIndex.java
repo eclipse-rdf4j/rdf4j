@@ -221,11 +221,20 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return size;
 	}
 
+	private static boolean hasHanPair(char[] text, int units) {
+		for (int i = 1; i < units; i++) {
+			if (text[i - 1] >= 0x3400 && text[i - 1] <= 0x9fff && text[i] >= 0x3400 && text[i] <= 0x9fff) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	void add(long id, char[] text, int units, long delta) {
-		if (units < 3 || delta == 0) {
+		if (units < 2 || delta == 0) {
 			return;
 		}
-		if (delta > 0 && units >= 5) {
+		if (delta > 0 && (units >= 5 || hasHanPair(text, units))) {
 			anchors = anchors.writable();
 			anchors.add(id, text, units);
 		}

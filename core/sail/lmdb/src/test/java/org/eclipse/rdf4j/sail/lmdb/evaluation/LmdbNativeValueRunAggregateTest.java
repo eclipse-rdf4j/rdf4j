@@ -565,6 +565,10 @@ class LmdbNativeValueRunAggregateTest {
 			actual.add(item, label, vf.createLiteral("LoǤHG", "en"));
 			actual.add(item, label, vf.createLiteral("LoǤHG", "en"), graph);
 			actual.add(item, label, vf.createLiteral("aæx", "en"));
+			actual.add(item, label, vf.createLiteral("東京"));
+			actual.add(item, label, vf.createLiteral("東京"), graph);
+			actual.add(item, label, vf.createLiteral("東京都", "ja"));
+			actual.add(item, label, vf.createLiteral("東 京"));
 			actual.add(item, label, vf.createLiteral("HeLmEt4096", "en"), graph);
 			for (int i = 0; i < 283; i++) {
 				actual.add(item, label, vf.createLiteral("WiNtEr" + (80000 + i), "en"), graph);
@@ -604,6 +608,18 @@ class LmdbNativeValueRunAggregateTest {
 			String mixedCount = count.replace("helmet", "loǥhg");
 			assertThat(languageCount(actual, mixedCount)).isEqualTo(2);
 			assertThat(actual.prepareTupleQuery(mixedCount).explain(Explanation.Level.Telemetry).toString())
+					.contains("predicatePostingCountsActual=1");
+
+			String han = select.replace("LCASE(STR(?label))", "STR(?label)").replace("helmet", "東京");
+			try (var result = actual.prepareTupleQuery(han).evaluate()) {
+				assertThat(result.stream().map(row -> row.getValue("label").stringValue()).toList())
+						.containsExactlyInAnyOrder("東京", "東京", "東京都");
+			}
+			assertThat(actual.prepareTupleQuery(han).explain(Explanation.Level.Telemetry).toString())
+					.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			String hanCount = han.replace("SELECT ?item ?label", "SELECT (COUNT(*) AS ?n)");
+			assertThat(languageCount(actual, hanCount)).isEqualTo(3);
+			assertThat(actual.prepareTupleQuery(hanCount).explain(Explanation.Level.Telemetry).toString())
 					.contains("predicatePostingCountsActual=1");
 
 			String longer = select.replace("helmet", "winter");
