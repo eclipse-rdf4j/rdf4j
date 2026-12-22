@@ -187,8 +187,18 @@ public class DefaultCollectionFactory implements CollectionFactory {
 
 		@Override
 		public boolean equals(Object other) {
-			return this == other
-					|| other instanceof BindingSetHashKey that && Objects.equals(bindingSet, that.bindingSet);
+			return this == other || other instanceof BindingSetHashKey that
+					&& Objects.equals(bindingSet, that.bindingSet) && samePublicHash(bindingSet, that.bindingSet);
+		}
+
+		/**
+		 * A class whose instances only equal each other (such as the pairs of a property path) has its own hash, which
+		 * keeps it apart from a generic BindingSet with the same bindings in a HashSet, although the generic one calls
+		 * itself equal. The private hash cannot tell them apart, so compare the public hashes. Within one class equal
+		 * elements have equal hashes by contract.
+		 */
+		private static boolean samePublicHash(BindingSet left, BindingSet right) {
+			return left == null || left.getClass() == right.getClass() || left.hashCode() == right.hashCode();
 		}
 
 		private static int strongHash(BindingSet bindingSet) {

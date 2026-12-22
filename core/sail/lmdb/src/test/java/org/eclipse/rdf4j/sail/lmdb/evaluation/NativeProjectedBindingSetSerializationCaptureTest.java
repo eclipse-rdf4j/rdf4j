@@ -91,7 +91,8 @@ class NativeProjectedBindingSetSerializationCaptureTest {
 
 			repository.shutDown();
 			repositoryClosed = true;
-			Path outputDirectory = Path.of(System.getProperty("rdf4j.test.tmpRoot"))
+			// Every Surefire fork has its own java.io.tmpdir below the module's build directory, where the row is kept.
+			Path outputDirectory = Path.of(System.getProperty("java.io.tmpdir"))
 					.resolve("native-projected-row-object-stream");
 			Files.createDirectories(outputDirectory);
 			Path status = outputDirectory.resolve("capture-status.txt");

@@ -25,6 +25,7 @@ import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -132,13 +133,26 @@ public class TestConfigTemplate {
 			Model rendered = Rio.parse(new StringReader(template.render(Map.of())), "", RDFFormat.TURTLE);
 
 			assertAll(
-					() -> assertFrontierTemplateProperty(template, rendered, "sketchEstimatorEnabled",
-							"Sketch estimator enabled", "false"),
+					() -> assertNoRetiredSketchSetting(template, rendered),
 					() -> assertFrontierTemplateProperty(template, rendered, "frontierEstimatorMode",
 							"Frontier estimator mode", "AUTHORITATIVE"),
 					() -> assertFrontierTemplateProperty(template, rendered, "frontierSynopsisBudgetBytes",
 							"Frontier synopsis budget bytes", "536870912"));
 		}
+	}
+
+	/** LmdbStoreConfig ignores the settings of the retired sketch estimator, so the template must not offer them. */
+	private static void assertNoRetiredSketchSetting(ConfigTemplate template, Model rendered) {
+		assertEquals(List.of(), template.getVariableMap()
+				.keySet()
+				.stream()
+				.filter(name -> name.toLowerCase(Locale.ROOT).contains("sketch"))
+				.toList(), "Retired LMDB template variables");
+		assertEquals(List.of(), rendered.predicates()
+				.stream()
+				.map(IRI::getLocalName)
+				.filter(name -> name.toLowerCase(Locale.ROOT).contains("sketch"))
+				.toList(), "Retired LMDB template properties");
 	}
 
 	private static void assertFrontierTemplateProperty(ConfigTemplate template, Model rendered, String propertyName,

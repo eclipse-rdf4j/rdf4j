@@ -184,10 +184,8 @@ class FactorSourceLifetimeCapabilityTest {
 	@Test
 	void stableExternalSourcesReachNestedExpandedCloseBeforeAnotherProjectionPrefix() throws Exception {
 		RowState row = rowWithCopySlot();
-		String tmpRoot = System.getProperty("rdf4j.test.tmpRoot");
-		if (tmpRoot == null)
-			throw new IllegalStateException("mvnf must provide the isolated RDF4J test temp root");
-		Path receiptPath = Path.of(tmpRoot).resolve("stable-expanded-reader-close.txt");
+		// Every Surefire fork has its own java.io.tmpdir below the module's build directory, where the receipt is kept.
+		Path receiptPath = Path.of(System.getProperty("java.io.tmpdir")).resolve("stable-expanded-reader-close.txt");
 		try (Scope scope = new Scope()) {
 			Stable producer = new Stable(scope, false, false);
 			assertTrue(producer.borrowedSourcesSurviveAdvance());
