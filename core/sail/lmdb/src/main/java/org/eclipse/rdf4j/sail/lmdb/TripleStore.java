@@ -153,6 +153,7 @@ import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.CardinalityEstimate;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.IndexShape;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.RankedRange;
+import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbSnapshotMetaUnavailableException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierMutation;
@@ -6193,8 +6194,11 @@ class TripleStore implements Closeable {
 	private LmdbPageCardinalityEstimator.ReadView exactReadView(Txn txn) {
 		try {
 			return exactIndexReader.readTransaction(txn.get(), mappingGeneration.get());
-		} catch (IOException unavailable) {
-			logger.debug("Exact statement page mapping unavailable; using the pinned LMDB cursor", unavailable);
+		} catch (LmdbSnapshotMetaUnavailableException expected) {
+			logger.debug("Exact statement page access skipped: {}", expected.getMessage());
+			return null;
+		} catch (IOException failure) {
+			logger.warn("Exact statement page access failed; using the pinned LMDB cursor", failure);
 			return null;
 		}
 	}
@@ -8667,7 +8671,8 @@ class TripleStore implements Closeable {
 	 * <p>
 	 * With {@code pageCardinalityEstimator} enabled, the normal path uses the bounded page-walking estimator. Disabling
 	 * it selects the RDF4J 5.3.2 cursor sampler, as does setting {@value #DISABLE_PAGE_WALKING_ESTIMATOR_PROPERTY} to
-	 * {@code true} or encountering an unexpected failure in the page-walking path. The system property provides an
+	 * {@code true}, reading a snapshot that is older than both LMDB meta pages, or encountering an unexpected failure
+	 * in the page-walking path. Only the unexpected failure is logged as a warning. The system property provides an
 	 * operational override for stores whose repository configuration still enables page walking.
 	 * </p>
 	 */
@@ -8715,12 +8720,14 @@ class TripleStore implements Closeable {
 						secondaryFailure);
 				return primary;
 			}
+		} catch (LmdbSnapshotMetaUnavailableException expected) {
+			logger.debug("Page cardinality estimate skipped, using the RDF4J 5.3.2 sampler: {}", expected.getMessage());
 		} catch (IOException | RuntimeException e) {
 			logger.warn("Page cardinality estimator failed for index {}, falling back to the RDF4J 5.3.2 sampler",
 					new String(primaryIndex.getFieldSeq()), e);
-			return CardinalityEstimate.unqualified(
-					cardinalityUsingRdf4j532Estimator(stack, transaction, selected, subj, pred, obj, context));
 		}
+		return CardinalityEstimate.unqualified(
+				cardinalityUsingRdf4j532Estimator(stack, transaction, selected, subj, pred, obj, context));
 	}
 
 	/**
@@ -9356,11 +9363,11 @@ class TripleStore implements Closeable {
 
 	/** A snapshot may outlive both committed meta pages. Its range then has no price; the ordinary route answers. */
 	private LmdbPageCardinalityEstimator.ReadView graphRangeReadView(LmdbPageCardinalityEstimator estimator,
-			long transaction) {
+			long transaction) throws IOException {
 		try {
 			return estimator.readTransaction(transaction, mappingGeneration.get());
-		} catch (IOException unavailable) {
-			logger.debug("LMDB page metadata is unavailable for GRAPH range pricing", unavailable);
+		} catch (LmdbSnapshotMetaUnavailableException expected) {
+			logger.debug("GRAPH range pricing skipped: {}", expected.getMessage());
 			return null;
 		}
 	}

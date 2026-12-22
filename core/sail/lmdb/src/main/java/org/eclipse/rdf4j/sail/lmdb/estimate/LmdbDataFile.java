@@ -132,6 +132,8 @@ final class LmdbDataFile implements Closeable {
 	 * LMDB alternates between two meta pages. Reading whichever page has the greatest transaction id would race a
 	 * writer and could combine a newer tree root with the caller's older read view. The exact transaction is preferred;
 	 * the newest older meta is accepted because read-only transactions can legitimately outlive later commits.
+	 *
+	 * @throws LmdbSnapshotMetaUnavailableException when both meta pages are valid and newer than the read transaction
 	 */
 	LmdbMeta readMetaForTxn(long pinnedTxnId) throws IOException {
 		LmdbMeta meta0 = readMetaPage(0);
@@ -151,6 +153,10 @@ final class LmdbDataFile implements Closeable {
 			}
 		}
 		if (selected == null) {
+			if (meta0 != null && meta1 != null) {
+				throw new LmdbSnapshotMetaUnavailableException("Both LMDB meta pages (txn " + meta0.txnId() + " and "
+						+ meta1.txnId() + ") are newer than pinned txn " + pinnedTxnId + " in " + dataFile);
+			}
 			throw new IOException("No valid LMDB meta page for pinned txn " + pinnedTxnId + " in " + dataFile);
 		}
 

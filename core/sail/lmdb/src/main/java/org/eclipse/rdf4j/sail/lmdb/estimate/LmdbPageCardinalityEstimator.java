@@ -287,6 +287,8 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 	 * resetting or ending the transaction, and exclude environment resize/close throughout it, as LMDB requires for all
 	 * mapped pointers. Closing this scope does not close the transaction or unmap any memory. The estimator must remain
 	 * open until the scope is closed.
+	 *
+	 * @throws LmdbSnapshotMetaUnavailableException when two later commits have replaced the transaction's meta page
 	 */
 	public ReadView readTransaction(long readTxn) throws IOException {
 		if (readTxn == 0L) {
@@ -308,6 +310,8 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 	 * A matching transaction ID and generation certify the immutable mapping bounds already checked during discovery,
 	 * so a managed cache hit validates the environment and transaction without querying map bounds again.
 	 * </p>
+	 *
+	 * @throws LmdbSnapshotMetaUnavailableException when two later commits have replaced the transaction's meta page
 	 */
 	public ReadView readTransaction(long readTxn, long mappingGeneration) throws IOException {
 		if (readTxn == 0L) {
