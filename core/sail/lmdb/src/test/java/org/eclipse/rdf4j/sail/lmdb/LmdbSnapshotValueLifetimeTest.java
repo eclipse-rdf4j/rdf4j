@@ -73,6 +73,7 @@ import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.RepeatedTest;
@@ -2070,6 +2071,8 @@ class LmdbSnapshotValueLifetimeTest {
 		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc")
 				// This case checks durable intents and exact foreground publication transaction counts.
 				.setAsyncValueCleanup(false)
+				// A statistics publication acknowledges the mutation journal in a TripleStore commit of its own.
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
 				.setForceSync(true)
 				.setTripleDBSize(mapSize)
 				.setValueDBSize(mapSize));
@@ -2081,6 +2084,9 @@ class LmdbSnapshotValueLifetimeTest {
 		store.init();
 		try {
 			LmdbGcTestMaintenance.awaitPostReady(store);
+			// Every start commits the state of both index layouts on threads of their own, also after READY.
+			assertTrue(store.awaitIndexRebuild(10, TimeUnit.SECONDS),
+					"native index maintenance must finish before native transaction ids are compared");
 			TripleStore tripleStore = tripleStoreOf(store);
 			ValueStore valueStore = valueStoreOf(store);
 			long initialTripleMapSize = mapSize(tripleStore);

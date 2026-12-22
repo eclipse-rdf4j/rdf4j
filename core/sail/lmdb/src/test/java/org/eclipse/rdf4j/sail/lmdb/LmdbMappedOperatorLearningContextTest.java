@@ -705,6 +705,9 @@ class LmdbMappedOperatorLearningContextTest {
 					assertEquals(FrontierStatisticsAvailability.READY,
 							store.rebuildFrontierStatistics().availability());
 				}
+				// A reopened store opens its statistics after init() has returned and plans without them until then.
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
+				String storeState = stage == 0 ? "new store" : "reopened store";
 				try (var connection = repository.getConnection()) {
 					for (int temperature = 0; temperature < 2; temperature++) {
 						assertEquals(List.of("urn:test:s1", "urn:test:s2", "urn:test:s3"),
@@ -733,7 +736,8 @@ class LmdbMappedOperatorLearningContextTest {
 					});
 					assertTrue(contracts.stream()
 							.anyMatch(contract -> contract.descriptor() instanceof LmdbRuntimeFeedbackDescriptor),
-							"the real connection must exercise native mapped feedback contracts");
+							() -> "the real connection must exercise native mapped feedback contracts, " + storeState
+									+ ": " + plan);
 					assertTrue(
 							contracts.stream()
 									.anyMatch(contract -> contract.admits(RuntimeFeedbackContract.ADMIT_LOGICAL)),

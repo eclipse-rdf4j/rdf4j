@@ -407,6 +407,9 @@ class LmdbDeferredDomainDurablePublicationTest {
 		files.holdFinalThroughInterrupt.set(true);
 		files.guardWithdrawal.set(true);
 		try (Fixture fixture = Fixture.open(directory, files)) {
+			// A native commit of the index maintenance would supersede the prepared publication. The interrupted owner
+			// would then stop in the wait before its next scan instead of in the withdrawal save examined here.
+			fixture.drainIndependentIndexMaintenance();
 			fixture.start();
 			try {
 				fixture.awaitForcedProfileSave();
