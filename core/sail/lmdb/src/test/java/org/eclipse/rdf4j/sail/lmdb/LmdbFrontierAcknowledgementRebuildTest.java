@@ -18,7 +18,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -144,6 +147,65 @@ class LmdbFrontierAcknowledgementRebuildTest {
 					() -> assertEquals(revision, harness.frontierPlanningRevision(),
 							"the Frontier planning revision must not move without a statement change"));
 		}
+	}
+
+	/**
+	 * The acknowledgement of a delta is visible to every new reader before the service records it as a commit that
+	 * changed no statement. An explicit rebuild that starts in between must not replace the generation.
+	 */
+	@Test
+	void anExplicitRebuildDuringADeltaAcknowledgementIsAlreadyCovered() throws Exception {
+		CountDownLatch committed = new CountDownLatch(1);
+		CountDownLatch recording = new CountDownLatch(1);
+		try (Harness harness = new Harness(directory, true, false, false)) {
+			harness.load();
+			FrontierStatisticsStatus base = harness.store.rebuildFrontierStatistics();
+			assertEquals(FrontierStatisticsAvailability.READY, base.availability());
+			harness.addOneStatement();
+			TripleStore triples = harness.backing().getTripleStore();
+			triples.afterFrontierAcknowledgementCommitForTest = () -> {
+				committed.countDown();
+				Harness.await(recording);
+			};
+			try {
+				harness.runsAdmitted.countDown();
+				assertTrue(committed.await(WAIT_SECONDS, TimeUnit.SECONDS),
+						"COVERAGE_PREREQUISITE: the delta's acknowledgement committed");
+				FrontierStatisticsStatus delta = harness.backing().frontierStatisticsStatus();
+				assertAll(
+						() -> assertEquals(0, harness.baseEntries.get(),
+								"COVERAGE_PREREQUISITE: the background refresh took the delta path"),
+						() -> assertTrue(delta.generationId() > base.generationId(),
+								"COVERAGE_PREREQUISITE: the delta was published"));
+
+				FutureTask<FrontierStatisticsStatus> rebuild = new FutureTask<>(
+						harness.store::rebuildFrontierStatistics);
+				Thread rebuilding = Thread.ofPlatform().daemon().name("explicit-frontier-rebuild").start(rebuild);
+				awaitCompletionOrRebuildLock(rebuild, rebuilding);
+				recording.countDown();
+				FrontierStatisticsStatus explicit = rebuild.get(WAIT_SECONDS, TimeUnit.SECONDS);
+				assertAll(
+						() -> assertEquals(delta.generationId(), explicit.generationId(),
+								"a rebuild during the acknowledgement must not publish a new generation"),
+						() -> assertEquals(delta.coveredEpoch(), explicit.coveredEpoch()));
+			} finally {
+				recording.countDown();
+				triples.afterFrontierAcknowledgementCommitForTest = null;
+			}
+		}
+	}
+
+	private static void awaitCompletionOrRebuildLock(Future<?> rebuild, Thread rebuilding) {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+		while (!rebuild.isDone() && !waitsForRebuildLock(rebuilding)) {
+			assertTrue(System.nanoTime() < deadline, "the rebuild must complete or wait for the publication");
+			Thread.onSpinWait();
+		}
+	}
+
+	private static boolean waitsForRebuildLock(Thread thread) {
+		return thread.getState() == Thread.State.WAITING && Arrays.stream(thread.getStackTrace())
+				.anyMatch(frame -> frame.getMethodName().equals("lockForFrontierAdmission"));
 	}
 
 	@Test

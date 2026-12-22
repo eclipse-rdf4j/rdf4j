@@ -12296,7 +12296,23 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
+	/**
+	 * Publishes one delta, or retries later while an explicit rebuild runs. Both extend the current generation, and an
+	 * acknowledgement is visible to readers before the service records it: a rebuild that read its snapshot in between
+	 * would replace a generation that still describes the store, and older pinned readers would lose their statistics.
+	 */
 	private DeltaRefreshResult refreshFrontierStatisticsDelta() {
+		if (!frontierRebuildLock.tryLock()) {
+			return DeltaRefreshResult.RETRY;
+		}
+		try {
+			return publishFrontierStatisticsDelta();
+		} finally {
+			frontierRebuildLock.unlock();
+		}
+	}
+
+	private DeltaRefreshResult publishFrontierStatisticsDelta() {
 		LmdbStatisticsService service = statisticsService;
 		FrontierStatisticsBuildConfig buildConfig = statisticsBuildConfig;
 		if (service == null || buildConfig == null || closing) {
