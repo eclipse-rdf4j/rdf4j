@@ -36,6 +36,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private final LmdbAdjacencyMemoryAccount account;
 	private final AtomicInteger owners = new AtomicInteger(1);
 	private long bytes;
+	// Start tracking at the same population as the unpacked writer. Only bytes is charged.
+	private long packedSavings;
 	private boolean missing;
 	// Track large populations only. A bucket includes every colliding feature. Its value is
 	// an admission counter since promotion, never a cardinality or a truth guarantee.
@@ -204,7 +206,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					return;
 				}
 				if (segment == null || segment.sealed || segment.size == segment.ids.length) {
-					if (frequencies == null && bytes >= TRACKING_BYTES && !track()) {
+					if (frequencies == null && bytes + packedSavings >= TRACKING_BYTES && !track()) {
 						discard();
 						return;
 					}
@@ -224,21 +226,35 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private Segment grow(long base, Segment old) {
-		boolean resize = old != null && !old.sealed && old.size < CAPACITY;
-		int capacity = resize ? old.size * 2 : old == null || old.sealed ? 16 : CAPACITY;
+		boolean resize = old != null && !old.sealed;
+		if (resize && old.size == CAPACITY) {
+			// The exclusive writer can reuse its buffer. Charge only the immutable packed copy.
+			var reservation = LmdbTrigramIndex.reserve(account, 256L + Segment.PACKED_BYTES);
+			if (reservation == null) {
+				return null;
+			}
+			try {
+				old.next = old.pack(reservation);
+				old.size = 0;
+				bytes += reservation.bytes();
+				packedSavings += CAPACITY * Integer.BYTES - Segment.PACKED_BYTES;
+				return old;
+			} catch (RuntimeException | Error failure) {
+				reservation.close();
+				throw failure;
+			}
+		}
+		int capacity = resize ? old.size * 2 : 16;
 		var charge = LmdbTrigramIndex.reserve(account, 256L + (long) capacity * Integer.BYTES);
 		if (charge == null) {
 			return null;
 		}
 		Segment next;
 		try {
-			next = new Segment(charge, new int[capacity], resize ? old.next : old);
+			next = new Segment(charge, new int[capacity], null, resize ? old.next : old);
 			if (resize) {
 				System.arraycopy(old.ids, 0, next.ids, 0, old.size);
 				next.size = old.size;
-			} else if (old != null && !old.sealed) {
-				Arrays.sort(old.ids, 0, old.size);
-				old.sealed = true;
 			}
 			groups.put(base, next);
 		} catch (RuntimeException | Error e) {
@@ -328,6 +344,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 		}
 		bytes += part.bytes - (part.tracking == null ? 0 : part.tracking.bytes());
+		packedSavings += part.packedSavings;
+		part.packedSavings = 0;
 		part.bytes = part.tracking == null ? 0 : part.tracking.bytes();
 	}
 
@@ -353,7 +371,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				boolean retained = false;
 				try {
 					int[] ids = source.sealed ? source.ids : Arrays.copyOf(source.ids, source.size);
-					Segment copy = new Segment(charge, ids, groups.get(base));
+					Segment copy = new Segment(charge, ids, source.packed, groups.get(base));
 					if (source.sealed) {
 						source.payload.retain();
 						retained = true;
@@ -365,6 +383,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					copy.sealed = true;
 					groups.put(base, copy);
 					bytes += charge.bytes() + (retained ? source.payload.bytes() : 0);
+					if (source.packed != null) {
+						packedSavings += CAPACITY * Integer.BYTES - Segment.PACKED_BYTES;
+					}
 				} catch (RuntimeException | Error e) {
 					if (retained) {
 						source.payload.close();
@@ -430,38 +451,82 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			frequencies = null;
 		}
 		bytes = 0;
+		packedSavings = 0;
 	}
 
 	private static final class Segment {
+		private static final int DIRECTORY = 256 * Short.BYTES;
+		private static final int PACKED_BYTES = DIRECTORY + 3 * CAPACITY;
 		final LmdbAdjacencySharedCharge charge;
 		LmdbAdjacencySharedCharge payload;
 		final int[] ids;
+		final byte[] packed;
 		Segment next;
 		int size;
 		boolean sealed;
 
-		Segment(Charge reservation, int[] ids, Segment next) {
+		Segment(Charge reservation, int[] ids, byte[] packed, Segment next) {
 			this.charge = new LmdbAdjacencySharedCharge(reservation);
 			payload = charge;
 			this.ids = ids;
+			this.packed = packed;
 			this.next = next;
+		}
+
+		// Signed sort puts byte 0x80 first. Store the exclusive end of each high-byte
+		// run and retain all remaining 24 bits, including the full 14-bit ID offset.
+		Segment pack(Charge reservation) {
+			Arrays.sort(ids);
+			byte[] data = new byte[PACKED_BYTES];
+			int at = 0;
+			int out = DIRECTORY;
+			for (int prefix = 0; prefix < 256; prefix++) {
+				while (at < size && ((ids[at] >>> 24) ^ 128) == prefix) {
+					int value = ids[at++];
+					data[out++] = (byte) (value >>> 16);
+					data[out++] = (byte) (value >>> 8);
+					data[out++] = (byte) value;
+				}
+				data[2 * prefix] = (byte) (at >>> 8);
+				data[2 * prefix + 1] = (byte) at;
+			}
+			Segment result = new Segment(reservation, null, data, next);
+			result.sealed = true;
+			result.size = size;
+			return result;
+		}
+
+		private int end(int prefix) {
+			return ((packed[2 * prefix] & 255) << 8) | (packed[2 * prefix + 1] & 255);
+		}
+
+		private int suffix(int i) {
+			int at = DIRECTORY + 3 * i;
+			return ((packed[at] & 255) << 16) | ((packed[at + 1] & 255) << 8) | (packed[at + 2] & 255);
 		}
 
 		void collect(int key, long[] bits) {
 			int from = 0;
+			int limit = size;
+			if (packed != null) {
+				int prefix = (key >>> 24) ^ 128;
+				from = prefix == 0 ? 0 : end(prefix - 1);
+				limit = end(prefix);
+				key &= 0xffffff;
+			}
 			if (sealed) {
-				int end = size;
+				int end = limit;
 				while (from < end) {
 					int mid = (from + end) >>> 1;
-					if (ids[mid] < key) {
+					if ((packed == null ? ids[mid] : suffix(mid)) < key) {
 						from = mid + 1;
 					} else {
 						end = mid;
 					}
 				}
 			}
-			for (int i = from; i < size; i++) {
-				int offset = ids[i] ^ key;
+			for (int i = from; i < limit; i++) {
+				int offset = (packed == null ? ids[i] : suffix(i)) ^ key;
 				if ((offset & ~MASK) == 0) {
 					bits[offset >>> 6] |= 1L << offset;
 				} else if (sealed) {

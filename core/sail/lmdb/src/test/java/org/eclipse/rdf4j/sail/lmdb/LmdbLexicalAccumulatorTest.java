@@ -312,6 +312,38 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void fullAnchorSegmentsRetainEveryOffsetWithinBudget() {
+		var account = new LmdbAdjacencyMemoryAccount(60000);
+		String[] words = new String[1 << 14];
+		try (var copy = new LmdbLexicalAnchors(account)) {
+			try (var worker = new LmdbLexicalAnchors(account)) {
+				for (int i = words.length - 1; i >= 0; i--) {
+					char[] letters = "aaaaa".toCharArray();
+					for (int n = i, j = 0; n > 0; n /= 26, j++) {
+						letters[j] += n % 26;
+					}
+					words[i] = new String(letters);
+					worker.add(Long.MIN_VALUE | ((long) i << 8) | 9, letters, letters.length);
+				}
+				assertEquals(0, account.searchBudgetRefusals());
+				worker.sealWorker();
+				copy.merge(worker);
+				assertEquals(0, account.searchBudgetRefusals());
+			}
+			assertEquals(account.totalChargedBytes(), copy.bytes());
+			long[] batch = new long[words.length];
+			for (int i = 0; i < words.length; i++) {
+				var stream = copy.candidates(words[i], null);
+				assertNotNull(stream);
+				int count = stream.applyAsInt(batch);
+				long expected = Long.MIN_VALUE | ((long) i << 8) | 9;
+				assertTrue(Arrays.binarySearch(batch, 0, count, expected) >= 0, words[i]);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void sharedLongAnchorPayloadsRemainChargedAfterWorkerClose() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var merged = new LmdbLexicalAnchors(account)) {
