@@ -81,9 +81,10 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 					null, null, null, Set.of(), null, null);
 			List<LmdbNativeDecisionTestAccess.Captured> candidates = new ArrayList<>();
 			try (AutoCloseable capture = LmdbNativeDecisionTestAccess.capture(candidates);
-					NativeUnorderedInput input = step.openUnorderedInput(fixture.row)) {
+					NativeUnorderedInput input = step.openUnorderedInput(fixture.row);
+					RowCursor selected = input.materializedRows()) {
 				int rows = 0;
-				while (input.advance()) {
+				while (selected.next()) {
 					rows++;
 				}
 				assertThat(rows).isEqualTo(32);
@@ -428,10 +429,13 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 				null, null, null, Set.of(), null, null);
 		List<LmdbNativeDecisionTestAccess.Captured> candidates = new ArrayList<>();
 		try (AutoCloseable capture = LmdbNativeDecisionTestAccess.capture(candidates);
-				NativeUnorderedInput input = step.openUnorderedInput(row)) {
-			while (input.advance()) {
-				// Drain whichever candidate the selector chose; the complete inventory is the contract here.
+				NativeUnorderedInput input = step.openUnorderedInput(row);
+				RowCursor selected = input.materializedRows()) {
+			int rows = 0;
+			while (selected.next()) {
+				rows++;
 			}
+			assertThat(rows).isEqualTo(16);
 			assertThat(candidates.stream()
 					.filter(LmdbNativeDecisionTestAccess.Captured::admitted)
 					.map(LmdbNativeDecisionTestAccess.Captured::id))
