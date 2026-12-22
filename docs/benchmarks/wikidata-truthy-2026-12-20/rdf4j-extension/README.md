@@ -1,5 +1,7 @@
 # RDF4J extension
 
+See the [22 December full run](routes-2026-12-22.md) for all 18 results.
+
 These 18 Wikidata Truthy queries measure label search in different SPARQL
 contexts. Score them separately from [SPARQLoscope's 105 queries](../README.md).
 The extension has its own [ordered SHA-256 manifest](inputs.sha256). No upstream
