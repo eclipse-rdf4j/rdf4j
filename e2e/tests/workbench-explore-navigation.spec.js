@@ -314,8 +314,8 @@ test('10,005-row listing uses independent requests, local pages, and one explici
 	const key = (section, kind, scope = '') => `${section}:${kind}:${scope}`;
 	const required = [
 		...['label', 'comment', ...roles].map(section => key(section, 'rows')),
-		...roles.slice(0, 3).flatMap(section => ['default', 'named'].map(scope => key(section, 'count', scope))),
-		key('graph', 'count')
+		// The fixture is a physical store, which counts a role in every graph with one request.
+		...roles.map(section => key(section, 'count'))
 	];
 	const fallback = [...required, ...optional.flatMap(section => ['rows', 'count'].map(kind => key(section, kind)))];
 	const requestKey = ({ url }) => key(url.searchParams.get('section'), url.searchParams.get('kind'), url.searchParams.get('scope') || '');

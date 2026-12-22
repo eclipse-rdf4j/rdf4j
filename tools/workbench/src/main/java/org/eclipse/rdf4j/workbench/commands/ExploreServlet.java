@@ -305,6 +305,7 @@ public class ExploreServlet extends TupleServlet {
 				throw new BadRequestException("Missing parameter: resource");
 			}
 			boolean physical = physical(handle);
+			selection.requireRoleCountScope(physical);
 			if (!operation.publish(handle, () -> {
 				builder.start(selection.variables());
 				builder.metadata("explore-resource", WorkbenchValueEncoder.encode(resource));
@@ -648,8 +649,9 @@ public class ExploreServlet extends TupleServlet {
 			}
 			String scope = hasRequestParameter(req, "scope") ? req.getParameter("scope") : null;
 			if (count && section.role() && section != Section.GRAPH) {
-				if (!"default".equals(scope) && !"named".equals(scope)) {
-					throw new BadRequestException("A role count requires default or named scope");
+				// Whether a scope is due depends on the repository, which requireRoleCountScope checks.
+				if (scope != null && !"default".equals(scope) && !"named".equals(scope)) {
+					throw new BadRequestException("A role count scope must be default or named");
 				}
 			} else if (scope != null && !(count && section == Section.GRAPH && "named".equals(scope))) {
 				throw new BadRequestException("Scope is not valid for this Explore request");
@@ -664,6 +666,15 @@ public class ExploreServlet extends TupleServlet {
 			int limit = section.scalar() ? 1
 					: "more".equals(load) ? ExploreQuery.MORE_LIMIT : ExploreQuery.INITIAL_LIMIT;
 			return new SectionRequest(section, count, scope, limit);
+		}
+
+		/** A physical store counts a role in every graph at once. Any other repository counts each scope apart. */
+		void requireRoleCountScope(boolean physical) throws BadRequestException {
+			if (count && section.role() && section != Section.GRAPH && physical != (scope == null)) {
+				throw new BadRequestException(physical
+						? "A role count on this repository covers every graph and takes no scope"
+						: "A role count requires default or named scope");
+			}
 		}
 
 		String[] variables() {
