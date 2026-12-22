@@ -822,6 +822,9 @@
 			<plugin>
 				<artifactId>maven-failsafe-plugin</artifactId>
 				<configuration>
+					<!-- As for the unit tests: at the root's 30 minutes failsafe stops the fork before it has run
+					     half of this module's integration test classes, and the rest get no report. -->
+					<forkedProcessTimeoutInSeconds>${rdf4j.lmdb.test.runTimeoutSeconds}</forkedProcessTimeoutInSeconds>
 					<systemPropertyVariables>
 						<junit.jupiter.execution.timeout.default>10 m</junit.jupiter.execution.timeout.default>
 						<junit.jupiter.execution.timeout.mode.default>enabled</junit.jupiter.execution.timeout.mode.default>
