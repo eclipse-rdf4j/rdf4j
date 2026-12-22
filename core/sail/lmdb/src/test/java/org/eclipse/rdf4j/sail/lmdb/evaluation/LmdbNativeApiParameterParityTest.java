@@ -45,7 +45,11 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
-/** Compares raw invocation semantics with optimized public repository parameters before native adaptation. */
+/**
+ * Compares raw invocation semantics with optimized public repository parameters before native adaptation. A raw
+ * invocation starts from the input mapping, so its projection copies a mapped name that no operand produces. A public
+ * parameter is folded into the query instead: a projected name that no operand produces stays unbound.
+ */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeApiParameterParityTest {
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
@@ -73,68 +77,69 @@ class LmdbNativeApiParameterParityTest {
 	}
 
 	@Test
-	void projectedFreeRequestParameterSurvivesNativeEvaluation() throws Exception {
+	void projectedFreeRequestParameterIsReadOnlyByItsCopy() throws Exception {
 		String query = "SELECT ?s ?external ?copy WHERE { ?s <urn:api:copy> ?o . BIND(?external AS ?copy) }";
 		MapBindingSet input = binding("external", VF.createIRI("urn:api:not-in-store"));
 		List<String> expected = raw(query, input);
 		assertEquals(List.of("copy=urn:api:not-in-store|external=urn:api:not-in-store|s=urn:api:copySubject"),
 				expected);
-		assertRepositories(query, input, expected);
+		assertRepositories(query, input, List.of("copy=urn:api:not-in-store|s=urn:api:copySubject"));
 	}
 
 	@Test
-	void freeProjectionParameterDoesNotRequireABindProducer() throws Exception {
+	void freeProjectionParameterWithoutAProducerStaysUnbound() throws Exception {
 		String query = "SELECT ?s ?external WHERE { ?s <urn:api:copy> ?o }";
-		assertParameterQuery(query, "external=urn:api:not-in-store|s=urn:api:copySubject");
+		assertParameterQuery(query, "external=urn:api:not-in-store|s=urn:api:copySubject", "s=urn:api:copySubject");
 	}
 
 	@Test
 	void orderedDistinctAliasKeepsItsRequestValue() throws Exception {
 		String query = "SELECT DISTINCT ?s ?external (?external AS ?renamed) "
 				+ "WHERE { ?s <urn:api:copy> ?o } ORDER BY ?s ?renamed";
-		assertParameterQuery(query, "external=urn:api:not-in-store|renamed=urn:api:not-in-store|s=urn:api:copySubject");
+		assertParameterQuery(query, "external=urn:api:not-in-store|renamed=urn:api:not-in-store|s=urn:api:copySubject",
+				"renamed=urn:api:not-in-store|s=urn:api:copySubject");
 	}
 
 	@Test
 	void failedAndSuccessfulLocalBindsMaskTheFreeParameter() throws Exception {
 		assertParameterQuery("SELECT ?s ?external WHERE { ?s <urn:api:copy> ?o BIND(1 / 0 AS ?external) }",
-				"s=urn:api:copySubject");
+				"s=urn:api:copySubject", "s=urn:api:copySubject");
 		assertParameterQuery("SELECT ?s ?external WHERE { ?s <urn:api:copy> ?o BIND('local' AS ?external) }",
-				"external=local|s=urn:api:copySubject");
+				"external=local|s=urn:api:copySubject", "external=local|s=urn:api:copySubject");
 	}
 
 	@Test
-	void closedProjectionExportsOnlyPermittedRequestSources() throws Exception {
+	void parameterOutsideAClosedProjectionStaysUnbound() throws Exception {
 		assertParameterQuery("SELECT ?s ?external WHERE { { SELECT ?s WHERE { ?s <urn:api:copy> ?o } } }",
-				"external=urn:api:not-in-store|s=urn:api:copySubject", false);
+				"external=urn:api:not-in-store|s=urn:api:copySubject", "s=urn:api:copySubject", false);
 	}
 
 	@Test
-	void subqueryProjectionCanExportItsFreeRequestSource() throws Exception {
+	void freeParameterOfASubqueryProjectionStaysUnbound() throws Exception {
 		assertParameterQuery("SELECT ?s ?external WHERE { { SELECT ?s ?external WHERE { ?s <urn:api:copy> ?o } } }",
-				"external=urn:api:not-in-store|s=urn:api:copySubject", false);
+				"external=urn:api:not-in-store|s=urn:api:copySubject", "s=urn:api:copySubject", false);
 	}
 
 	@Test
-	void aggregateProjectionCanExportAFreeRequestSource() throws Exception {
+	void freeParameterBesideAnAggregateStaysUnbound() throws Exception {
 		String invalid = "SELECT ?external (COUNT(?s) AS ?count) WHERE { ?s <urn:api:copy> ?o }";
 		org.junit.jupiter.api.Assertions.assertThrows(org.eclipse.rdf4j.query.MalformedQueryException.class,
 				() -> QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, invalid, null),
 				"an ungrouped column must remain a parser error");
 		assertParameterQuery("SELECT ?external ?count WHERE { { SELECT (COUNT(?s) AS ?count) "
 				+ "WHERE { ?s <urn:api:copy> ?o } } }",
-				"count=1|external=urn:api:not-in-store", false);
+				"count=1|external=urn:api:not-in-store", "count=1", false);
 	}
 
-	private void assertParameterQuery(String query, String expectedRow) throws Exception {
-		assertParameterQuery(query, expectedRow, true);
+	private void assertParameterQuery(String query, String rawRow, String publicRow) throws Exception {
+		assertParameterQuery(query, rawRow, publicRow, true);
 	}
 
-	private void assertParameterQuery(String query, String expectedRow, boolean requireNativeRoot) throws Exception {
+	private void assertParameterQuery(String query, String rawRow, String publicRow, boolean requireNativeRoot)
+			throws Exception {
 		MapBindingSet input = binding("external", VF.createIRI("urn:api:not-in-store"));
-		List<String> expected = List.of(expectedRow);
-		assertEquals(expected, raw(query, input), "independent raw projection contract: " + query);
-		assertRepositories(query, input, expected, requireNativeRoot);
+		assertEquals(List.of(rawRow), raw(query, input), "independent raw projection contract: " + query);
+		assertRepositories(query, input, List.of(publicRow), requireNativeRoot);
 	}
 
 	private void assertRepositories(String query, BindingSet input, List<String> expected) throws Exception {

@@ -64,6 +64,8 @@ final class NativeGraphPlan implements SlotPlan {
 	private final String[] frameInputNames;
 	private final Set<String> inheritedFrameInputs;
 	private final Set<String> lateralFrameInputs;
+	/** Whether the entry mapping is part of the row that an enclosing EXISTS substitutes. */
+	private final boolean substitutedEntry;
 	private final Predicate<Resource> catalogPartition;
 	private final NativeGraphWork work;
 	private final long produced;
@@ -73,13 +75,21 @@ final class NativeGraphPlan implements SlotPlan {
 			NativeLmdbQuerySource source, int[] outSlots, String[] outNames, int[] frameInputSlots,
 			String[] frameInputNames, Set<String> inheritedFrameInputs, Set<String> lateralFrameInputs) {
 		this(graph, structural, strategy, source, outSlots, outNames, frameInputSlots, frameInputNames,
-				inheritedFrameInputs, lateralFrameInputs, null);
+				inheritedFrameInputs, lateralFrameInputs, false);
+	}
+
+	NativeGraphPlan(Graph graph, QueryEvaluationContext structural, LmdbNativeEvaluationStrategy strategy,
+			NativeLmdbQuerySource source, int[] outSlots, String[] outNames, int[] frameInputSlots,
+			String[] frameInputNames, Set<String> inheritedFrameInputs, Set<String> lateralFrameInputs,
+			boolean substitutedEntry) {
+		this(graph, structural, strategy, source, outSlots, outNames, frameInputSlots, frameInputNames,
+				inheritedFrameInputs, lateralFrameInputs, substitutedEntry, null);
 	}
 
 	private NativeGraphPlan(Graph graph, QueryEvaluationContext structural, LmdbNativeEvaluationStrategy strategy,
 			NativeLmdbQuerySource source, int[] outSlots, String[] outNames, int[] frameInputSlots,
 			String[] frameInputNames, Set<String> inheritedFrameInputs, Set<String> lateralFrameInputs,
-			Predicate<Resource> catalogPartition) {
+			boolean substitutedEntry, Predicate<Resource> catalogPartition) {
 		this.graph = graph;
 		this.memoIdentity = this;
 		this.filterAttempt = null;
@@ -92,6 +102,7 @@ final class NativeGraphPlan implements SlotPlan {
 		this.frameInputNames = frameInputNames;
 		this.inheritedFrameInputs = Set.copyOf(inheritedFrameInputs);
 		this.lateralFrameInputs = Set.copyOf(lateralFrameInputs);
+		this.substitutedEntry = substitutedEntry;
 		this.catalogPartition = catalogPartition;
 		this.work = catalogPartition == null ? null : NativeGraphWork.of(graph);
 		long produced = 0L;
@@ -120,6 +131,7 @@ final class NativeGraphPlan implements SlotPlan {
 		this.frameInputNames = source.frameInputNames;
 		this.inheritedFrameInputs = source.inheritedFrameInputs;
 		this.lateralFrameInputs = source.lateralFrameInputs;
+		this.substitutedEntry = source.substitutedEntry;
 		this.catalogPartition = source.catalogPartition;
 		this.work = source.work;
 		this.produced = source.produced;
@@ -172,7 +184,8 @@ final class NativeGraphPlan implements SlotPlan {
 				strategy.copyValuePositions(graph, copy));
 		WORKER_BINDINGS.incrementAndGet();
 		NativeGraphPlan bound = new NativeGraphPlan(copy, structural, workerStrategy, worker.source(), outSlots,
-				outNames, frameInputSlots, frameInputNames, inheritedFrameInputs, lateralFrameInputs, catalogPartition);
+				outNames, frameInputSlots, frameInputNames, inheritedFrameInputs, lateralFrameInputs, substitutedEntry,
+				catalogPartition);
 		return filterAttempt == null ? bound : bound.withFilterAttempt(filterAttempt);
 	}
 
@@ -302,7 +315,8 @@ final class NativeGraphPlan implements SlotPlan {
 
 	private NativeGraphPlan singlePass(Predicate<Resource> partition) {
 		NativeGraphPlan exclusive = new NativeGraphPlan(graph, structural, strategy, source, outSlots, outNames,
-				frameInputSlots, frameInputNames, inheritedFrameInputs, lateralFrameInputs, resource -> {
+				frameInputSlots, frameInputNames, inheritedFrameInputs, lateralFrameInputs, substitutedEntry,
+				resource -> {
 					// One hasNext() may reject the rest of a cached or explicit catalog without opening a body.
 					NativeCancellationToken.checkCurrent();
 					return partition.test(resource);
@@ -315,7 +329,8 @@ final class NativeGraphPlan implements SlotPlan {
 		return (GraphQueryEvaluationStep) GraphQueryEvaluationStep.supply(graph, tripleSource, scoped,
 				(body, activeGraph) -> {
 					QueryEvaluationStep nativeBody = LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(body,
-							activeGraph, strategy, source, inheritedFrameInputs, lateralFrameInputs);
+							activeGraph, strategy, source, inheritedFrameInputs, lateralFrameInputs,
+							substitutedEntry);
 					// Supported bodies retain native compilation under this exact active graph.
 					return nativeBody != null ? nativeBody : strategy.precompile(body, activeGraph);
 				}, () -> {

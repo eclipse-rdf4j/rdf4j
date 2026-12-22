@@ -130,6 +130,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	 * is therefore evaluated per distinct outer value) even though this scope binds nothing for it.
 	 */
 	Set<String> inheritedLateralFrameInputNames = Set.of();
+	/**
+	 * Whether the entry mapping of this scope is part of the row that an enclosing EXISTS substitutes. This scope can
+	 * be compiled from a copy without its original parents, so the compiler passes the fact on.
+	 */
+	boolean substitutedEntry;
 	/** Identity of the aggregate that feeds the outer result without buffering another operator's input. */
 	Group terminalResultGroup;
 	/** Exact compiled Extension elements executed by the semantic BindingSet tier rather than slot copies. */
@@ -524,6 +529,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		next.terminalResultGroup = terminalResultGroup;
 		next.inheritedFrameInputNames = inheritedFrameInputNames;
 		next.inheritedLateralFrameInputNames = inheritedLateralFrameInputNames;
+		next.substitutedEntry = substitutedEntry;
 		next.sawIsland = sawIsland;
 		next.slotBudgetExceeded = slotBudgetExceeded;
 		return next;
@@ -704,6 +710,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			Set<String> lateralInputs = Set.copyOf(inheritedLateralFrameInputNames);
 			Set<String> lateralNames = Set.copyOf(lateralFrameInputNames);
 			boolean rootScoped = rootEvaluationScoped;
+			boolean substituted = entrySubstituted(group);
 			groupStep.fullValueCompiler = () -> {
 				Group copied = group.clone();
 				NativeGraphFusion.linkLogicalOrigins(group, copied);
@@ -714,6 +721,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 					compiler.inheritedLateralFrameInputNames = lateralInputs;
 					compiler.lateralFrameInputNames = lateralNames;
 					compiler.rootEvaluationScoped = rootScoped;
+					compiler.substitutedEntry = substituted;
 					compiler.inheritedInputSemantics = groupStep.inputSemantics;
 					QueryEvaluationStep candidate = compiler.compileGroup(copied,
 							havingCondition == null ? null : havingCondition.clone(), originalExpr);
@@ -3043,7 +3051,26 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		// deferred body cannot be certified by the root's native/generic label-scope admission check.
 		strategy.recordGenericLabelBridge(graph.getArg());
 		return new NativeGraphPlan(graph, context, strategy, source, outSlots, outNames, frameSlots, frameNames,
-				inheritedFrameInputNames, lateral);
+				inheritedFrameInputNames, lateral, entrySubstituted(graph));
+	}
+
+	/** Whether the entry mapping of the node's scope is part of the row that an enclosing EXISTS substitutes. */
+	private boolean entrySubstituted(TupleExpr node) {
+		return substitutedEntry || BindingScopeAnalysis.isPartOfSubQuery(node);
+	}
+
+	/**
+	 * The names of the entry mapping that are in scope inside a sub-select: those an enclosing LATERAL declares and,
+	 * inside an EXISTS body, those the sub-select projects.
+	 */
+	private static Set<String> substitutedNames(TupleExpr subSelect, Projection boundary, boolean entrySubstituted) {
+		Set<String> names = new LinkedHashSet<>(BindingScopeAnalysis.lateralSubstitutedNames(subSelect));
+		if (entrySubstituted && boundary != null) {
+			for (ProjectionElem element : boundary.getProjectionElemList().getElements()) {
+				names.add(element.getName());
+			}
+		}
+		return names;
 	}
 
 	private SlotPlan compileNativeSubquery(TupleExpr sourceExpr, String[] frameInputNames,
@@ -3095,8 +3122,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			}
 			nestedLateralFrameInputNames = Collections.unmodifiableSet(lateralInputs);
 		}
+		boolean substituted = entrySubstituted(sourceExpr);
 		NativeSubqueryPlan.BoundExecution prepared = prepareNativeSubquery(pinnedBody, context, strategy, source,
-				nestedFrameInputNames, nestedLateralFrameInputNames, declaredLateralInputs);
+				nestedFrameInputNames, nestedLateralFrameInputNames, declaredLateralInputs, substituted);
 		if (prepared == null) {
 			return null;
 		}
@@ -3145,7 +3173,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				return NativeContextSelection.withGuardedSelectors(recipeGuard,
 						() -> workerStrategy.withValuePositions(positions,
 								() -> prepareNativeSubquery(workerDescriptor, workerContext, workerStrategy,
-										worker.source(), recipeFrames, recipeLateralFrames, recipeDeclaredInputs)));
+										worker.source(), recipeFrames, recipeLateralFrames, recipeDeclaredInputs,
+										substituted)));
 			};
 		}
 		long assured = 0L;
@@ -3164,16 +3193,17 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				privateParameters.toArray(String[]::new), boundary, prepared.context(), pinnedBody.facts(),
 				workerFactory, prepared.lateralStepFactory(), canDiscardWithoutEvaluation(expr),
 				LmdbNativeCostVectors.algebraRowLimit(expr), assured,
-				BindingScopeAnalysis.lateralSubstitutedNames(sourceExpr));
+				substitutedNames(sourceExpr, boundary, substituted));
 	}
 
 	/** One lexical preparation recipe, bound independently to the coordinator or an actual worker authority. */
 	private static NativeSubqueryPlan.BoundExecution prepareNativeSubquery(GenericSubplanDescriptor pinned,
 			QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source,
-			Set<String> frameInputs, Set<String> lateralFrames, Set<String> declaredLateralInputs) {
+			Set<String> frameInputs, Set<String> lateralFrames, Set<String> declaredLateralInputs,
+			boolean substitutedEntry) {
 		TupleExpr expr = pinned.pinnedExpr();
 		QueryEvaluationStep step = pinned.prepare(() -> LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(expr,
-				context, strategy, source, frameInputs, lateralFrames));
+				context, strategy, source, frameInputs, lateralFrames, substitutedEntry));
 		if (step == null) {
 			return null;
 		}
@@ -3198,7 +3228,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 						() -> strategy.withValuePositions(positions,
 								() -> LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(scoped,
 										evaluationContext, strategy, source, selectedFrames,
-										selectedLateralFrames)));
+										selectedLateralFrames, substitutedEntry)));
 				if (nativeStep != null) {
 					return nativeStep;
 				}

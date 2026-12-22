@@ -73,7 +73,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 	private final String[] privateGraphParameters;
 	private final boolean[] graphFrameInputs;
 	private final Projection projection;
-	/** Names of the entry mapping that an enclosing LATERAL substitutes into this sub-select. */
+	/** Names of the entry mapping that an enclosing LATERAL or EXISTS substitutes into this sub-select. */
 	private final Set<String> substitutedNames;
 	private final QueryEvaluationContext context;
 	private final long producedMask;
@@ -159,7 +159,8 @@ final class NativeSubqueryPlan implements SlotPlan {
 	/**
 	 * @param assuredMask      output slots that every emitted row binds; callers derive it from the lexical subquery
 	 *                         algebra. Slots that are not output slots are ignored.
-	 * @param substitutedNames names of the entry mapping that an enclosing LATERAL substitutes into the subquery
+	 * @param substitutedNames names of the entry mapping that an enclosing LATERAL or EXISTS substitutes into the
+	 *                         subquery
 	 */
 	NativeSubqueryPlan(QueryEvaluationStep step, int[] outSlots, String[] outNames, int[] frameInputSlots,
 			String[] frameInputNames, String[] frameParameterNames, String[] privateGraphParameters,
@@ -708,8 +709,8 @@ final class NativeSubqueryPlan implements SlotPlan {
 
 	/**
 	 * The part of an entry mapping that is in scope inside this boundary. A sub-select sees request constants, GRAPH
-	 * parameters and names an enclosing LATERAL substitutes. Every other name is compared with the solutions of the
-	 * whole sub-select, after its grouping and slice, when the cursor binds them to the outer row.
+	 * parameters and names an enclosing LATERAL or EXISTS substitutes. Every other name is compared with the solutions
+	 * of the whole sub-select, after its grouping and slice, when the cursor binds them to the outer row.
 	 */
 	private BindingSet visibleBindings(BindingSet entry) {
 		if (entry.isEmpty() || projection == null || !projection.isSubquery()) {

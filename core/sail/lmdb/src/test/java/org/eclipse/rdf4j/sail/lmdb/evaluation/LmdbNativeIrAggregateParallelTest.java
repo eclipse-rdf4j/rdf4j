@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.atMost;
@@ -33,6 +34,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -73,6 +75,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -549,6 +552,43 @@ class LmdbNativeIrAggregateParallelTest {
 		assertThat(NativeSubqueryPlan.WORKER_BINDINGS.get())
 				.as("the actual workers must prepare the LATERAL lexical producer")
 				.isGreaterThan(subqueriesBefore);
+	}
+
+	/**
+	 * An EXISTS body is evaluated with the current row substituted. A sub-select in it reads the names of that row that
+	 * it projects before its LIMIT, also through a group, GRAPH and a further sub-select. A name that one of the
+	 * enclosing sub-selects does not project is a different variable inside it.
+	 */
+	@Test
+	void limitedSubSelectsOfAnExistsBodyReadTheProjectedNamesOfTheCurrentRow() {
+		String pattern = "?m <" + EX + "q2> ?probe";
+		String limited = "{ SELECT ?m ?probe WHERE { " + pattern + " } LIMIT 1 }";
+		String first = "{ SELECT ?m ?probe WHERE { " + pattern + " } ORDER BY ?probe LIMIT 1 }";
+		Map<String, Long> accepted = new LinkedHashMap<>();
+		accepted.put(limited, 600L);
+		accepted.put("{ " + limited + " FILTER(?probe >= 0) }", 600L);
+		accepted.put("{ SELECT ?m ?probe WHERE { " + limited + " } }", 600L);
+		accepted.put("GRAPH ?graph { " + limited + " FILTER(?probe >= 0) }", 600L);
+		accepted.put("{ SELECT ?m (MAX(?value) AS ?probe) WHERE { ?m <" + EX + "q2> ?value } GROUP BY ?m LIMIT 1 }",
+				600L);
+		accepted.put("{ SELECT ?probe WHERE { " + pattern + " } ORDER BY ?probe LIMIT 1 }", 1L);
+		accepted.put("{ SELECT ?probe WHERE { " + first + " } }", 1L);
+		assertAll(accepted.entrySet().stream().<Executable>map(example -> () -> {
+			String query = "SELECT (COUNT(?v) AS ?c) WHERE { ?s <" + EX + "p> ?m . ?m <" + EX
+					+ "q> ?v . FILTER EXISTS { " + example.getKey() + " FILTER(?probe = ?v) } }";
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+			assertThat(count(query, null)).as("ordinary: %s", query).isEqualTo(example.getValue());
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+			System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "false");
+			System.setProperty("rdf4j.lmdb.parallel.enabled", "false");
+			System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "true");
+			assertThat(count(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE)).as("generated: %s", query)
+					.isEqualTo(example.getValue());
+			System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "false");
+			assertThat(count(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED))
+					.as("interpreted: %s", query)
+					.isEqualTo(example.getValue());
+		}));
 	}
 
 	@Test

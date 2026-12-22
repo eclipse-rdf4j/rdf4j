@@ -3286,7 +3286,7 @@ class LmdbNativeKernelLoweringTest {
 		try (var compiler = mockStatic(LmdbNativeAggregateCompiler.class)) {
 			QueryEvaluationStep scope = bindings -> QueryEvaluationStep.EMPTY_ITERATION;
 			compiler.when(() -> LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(slice, context, strategy,
-					source, Set.of(), Set.of())).thenReturn(scope);
+					source, Set.of(), Set.of(), false)).thenReturn(scope);
 			var root = planner.compileTuple(slice, false);
 			assertTrue(root instanceof NativeSubqueryPlan);
 			assertEquals(1L, root.producedMask());
