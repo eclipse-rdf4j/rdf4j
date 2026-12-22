@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.TripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -36,6 +38,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -69,6 +72,42 @@ class LmdbTransactionIsolationRegressionTest {
 		var repo = new SailRepository(new LmdbStore(dir.toFile(), config));
 		repo.init();
 		return repo;
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void insertDataImportsObserveMissingNamespaces(boolean namespacesExist, @TempDir Path dir) {
+		var repo = repository(dir);
+		try (var seed = repo.getConnection(); var a = repo.getConnection(); var b = repo.getConnection()) {
+			if (namespacesExist) {
+				seed.prepareUpdate("INSERT DATA {}").execute();
+				assertEquals(RDF.NAMESPACE, seed.getNamespace("rdf"));
+			} else {
+				assertNull(seed.getNamespace("rdf"));
+			}
+			a.begin(IsolationLevels.SERIALIZABLE);
+			b.begin(IsolationLevels.SERIALIZABLE);
+			a.prepareUpdate("INSERT DATA { <urn:acid:a> <urn:acid:p> <urn:acid:o> }").execute();
+			b.prepareUpdate("INSERT DATA { <urn:acid:b> <urn:acid:p> <urn:acid:o> }").execute();
+			assertEquals(1, a.size());
+			assertTrue(b.hasStatement(B, P, O, false));
+			a.commit();
+			if (namespacesExist) {
+				b.commit();
+			} else {
+				var conflict = assertThrows(RepositoryException.class, b::commit,
+						"the first publication changed prefixes that both DATA imports read as absent");
+				assertInstanceOf(SailConflictException.class, conflict.getCause());
+				assertTrue(conflict.getCause().getMessage().contains("namespaces"));
+				b.rollback();
+			}
+			assertEquals(RDF.NAMESPACE, seed.getNamespace("rdf"));
+			assertTrue(seed.hasStatement(A, P, O, false));
+			assertEquals(namespacesExist, seed.hasStatement(B, P, O, false));
+			assertEquals(namespacesExist ? 2 : 1, seed.size());
+		} finally {
+			repo.shutDown();
+		}
 	}
 
 	@ParameterizedTest

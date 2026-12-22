@@ -228,6 +228,9 @@ public class SerializableTest {
 
 	@Test
 	public void test_afterInsertDataPattern() {
+		// DATA imports default prefixes through read-if-absent namespace writes. Establish them first so this test
+		// exercises independent statement writes without a shared negative namespace read.
+		a.prepareUpdate(QueryLanguage.SPARQL, "INSERT DATA {}", NS).execute();
 		a.begin(level);
 		b.begin(level);
 		a.prepareUpdate(QueryLanguage.SPARQL, "INSERT DATA { <picasso> a <Painter> }", NS).execute();

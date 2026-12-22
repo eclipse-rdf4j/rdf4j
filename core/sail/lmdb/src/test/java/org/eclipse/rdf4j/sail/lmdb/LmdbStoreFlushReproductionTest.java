@@ -1784,10 +1784,8 @@ class LmdbStoreFlushReproductionTest {
 					"the reader that resumes after rollback sees no statement from the abandoned transaction");
 			try (SailDataset dataset = source.dataset(IsolationLevels.SNAPSHOT_READ);
 					CloseableIteration<? extends TripleTerm> terms = dataset.getTriples(null, null, null)) {
-				assertTrue(terms.hasNext(),
-						"an earlier quoted term durably checkpointed for map growth may remain orphaned");
-				assertEquals(earlierTerm, terms.next());
-				assertFalse(terms.hasNext());
+				assertFalse(terms.hasNext(),
+						"a dictionary term checkpointed for map growth must stay hidden after statement rollback");
 			}
 		} finally {
 			try {
