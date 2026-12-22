@@ -2566,9 +2566,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		if (cursor == null) {
 			return null;
 		}
+		// Parallel execution already recorded its actual worker route when opening the cursor.
 		String route = LmdbNativeKernelExecution.openedRowRoute(cursor);
-		LmdbNativeExplain.recordExecutionPath(originalExpr,
-				route == null ? LmdbNativeAttemptMetrics.PATH_IR_KERNEL : route);
+		LmdbNativeExplain.recordExecutionPath(originalExpr, route);
 		return NativeUnorderedInput.rows(row, cursor);
 	}
 
@@ -2580,12 +2580,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		if (cursor == null) {
 			return null;
 		}
+		// Parallel execution already recorded its actual worker route when opening the cursor.
 		String route = LmdbNativeKernelExecution.openedRowRoute(cursor);
-		LmdbNativeExplain.recordExecutionPath(originalExpr,
-				route == null
-						? LmdbNativeJaninoCodegen.enabled() ? LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT
-								: LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT_INTERPRETED
-						: route);
+		LmdbNativeExplain.recordExecutionPath(originalExpr, route);
 		NativeUnorderedInput input = NativeUnorderedInput.rows(row, cursor);
 		input.dedupMode = NativeUnorderedInput.DedupMode.HANDLED;
 		return input;

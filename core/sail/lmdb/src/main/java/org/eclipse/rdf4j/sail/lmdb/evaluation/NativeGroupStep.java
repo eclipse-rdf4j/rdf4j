@@ -2469,6 +2469,12 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			LmdbNativeAttemptMetrics.captureDecline(tag, "below-threshold");
 			return null;
 		}
+		// A bound adjacency probe has no independent root ranges to assign to workers.
+		if (LmdbNativeKernelPartitions
+				.partitionableRootProducer(admission.lowered().kernel.pipeline) instanceof LmdbNativeKernelIr.Probe) {
+			LmdbNativeAttemptMetrics.captureDecline(tag, "root-not-partitionable");
+			return null;
+		}
 		LmdbNativeParallelPipelines.TaskReservation reservation = LmdbNativeParallelPipelines.quoteTasks(true,
 				LmdbNativeKernelExecution.parallelProposalWorkers());
 		if (reservation == null) {

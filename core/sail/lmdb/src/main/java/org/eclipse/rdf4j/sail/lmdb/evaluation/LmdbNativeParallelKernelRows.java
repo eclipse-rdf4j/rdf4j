@@ -439,7 +439,7 @@ final class LmdbNativeParallelKernelRows {
 					return debugDecline(explainTarget, "quoted-worker-group-exceeds-root-units");
 				}
 				desiredWorkers = (int) Math.min(desiredWorkers, rootKeys);
-			} else if (rootKeys < 2L * desiredWorkers) {
+			} else if (rootKeys < (composedForced ? desiredWorkers : 2L * desiredWorkers)) {
 				return debugDecline(explainTarget, "root-too-small");
 			}
 		}

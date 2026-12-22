@@ -519,10 +519,13 @@ final class LmdbNativeParallelKernelAggregate {
 					return debugDecline(explainTarget, "quoted-worker-group-exceeds-root-units");
 				}
 				desiredWorkers = (int) Math.min(desiredWorkers, rootKeys);
-			} else if (rootKeys < (partitionPlan != null && partitionPlan.usesPages()
-					? minimumPages
-					: 2L * desiredWorkers)) {
-				return debugDecline(explainTarget, "root-too-small");
+			} else {
+				long minimumUnits = partitionPlan != null && partitionPlan.usesPages() ? minimumPages
+						: 2L * desiredWorkers;
+				// An explicit request needs one independent unit per worker, even below the automatic cost floor.
+				if (rootKeys < (composedForced ? desiredWorkers : minimumUnits)) {
+					return debugDecline(explainTarget, "root-too-small");
+				}
 			}
 		}
 		// The workers re-seed from the entry bindings; a live row carrying additional correlated slots would not be
