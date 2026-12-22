@@ -44,6 +44,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.benchmark.common.BenchmarkQuery;
 import org.eclipse.rdf4j.benchmark.common.ThemeQueryCatalog;
 import org.eclipse.rdf4j.benchmark.common.plan.QueryPlanCapture;
 import org.eclipse.rdf4j.benchmark.common.plan.QueryPlanCaptureContext;
@@ -79,18 +80,37 @@ class QueryPlanSnapshotCliTest {
 	Path temporary;
 
 	private MockedStatic<ThemeDataSetGenerator> themeFixture;
+	private MockedStatic<ThemeQueryCatalog> catalogFixture;
 
 	@BeforeEach
 	void useBoundedRealThemeDataForCliContracts() {
 		// These are CLI/plan/serialization contracts, not default benchmark-scale generation tests.
 		// Generate every real theme with explicit small configs; benchmark-common retains default-scale coverage.
 		themeFixture = smallThemeConfigurations();
+		catalogFixture = medicalCatalogForSmallThemes();
 	}
 
 	@AfterEach
 	void restoreThemeConfigurationFactories() {
+		if (catalogFixture != null) {
+			catalogFixture.close();
+		}
 		if (themeFixture != null) {
 			themeFixture.close();
+		}
+	}
+
+	@Test
+	void medicalCatalogProfileReproducesTheCatalogNumbersForDefaultData() {
+		catalogFixture.close();
+		catalogFixture = null;
+		MedicalRecordsCatalogProfile profile = new MedicalRecordsCatalogProfile();
+		ThemeDataSetGenerator.generateMedicalRecords(new ThemeDataSetGenerator.MedicalConfig(), profile);
+		for (int index = 0; index < ThemeQueryCatalog.QUERY_COUNT; index++) {
+			assertEquals(ThemeQueryCatalog.expectedCountFor(Theme.MEDICAL_RECORDS, index), profile.rowCount(index),
+					"Row count of medical query " + index);
+			assertEquals(ThemeQueryCatalog.expectedCountBindingValueFor(Theme.MEDICAL_RECORDS, index),
+					profile.countBindingValue(index), "?count of medical query " + index);
 		}
 	}
 
@@ -114,8 +134,8 @@ class QueryPlanSnapshotCliTest {
 			expectedGraphCounts.put(graph, (long) model.size());
 			rows += model.size();
 		}
-		assertEquals(11, physicalThemes);
-		assertTrue(rows > 11 && rows < 100_000, "Bounded real fixture row count: " + rows);
+		assertEquals(12, physicalThemes);
+		assertTrue(rows > 12 && rows < 100_000, "Bounded real fixture row count: " + rows);
 		QueryPlanSnapshotCliOptions options = QueryPlanSnapshotCli.parseArgs(new String[] {
 				"--no-interactive", "--store", "memory", "--theme", "MEDICAL_RECORDS", "--query-index", "0"
 		});
@@ -270,6 +290,15 @@ class QueryPlanSnapshotCliTest {
 							.build();
 					QueryPlanSnapshot fresh = capture.capture(context, () -> connection.prepareTupleQuery(query));
 					QueryPlanSnapshot cached = capture.capture(context, () -> connection.prepareTupleQuery(query));
+					// The store's own maintenance after the commits can overlap a planning, whose plan the cache then
+					// does not keep. The fresh capture is the last one that was planned, before the first served one.
+					long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+					while (!servedFromPlanCache(cached) && System.nanoTime() < deadline) {
+						fresh = cached;
+						cached = capture.capture(context, () -> connection.prepareTupleQuery(query));
+					}
+					assertFalse(servedFromPlanCache(fresh), "the fresh capture is planned");
+					assertTrue(servedFromPlanCache(cached), "the second capture is served from the plan cache");
 					TupleExpr served = (TupleExpr) connection.prepareTupleQuery(query)
 							.explain(Explanation.Level.Optimized)
 							.tupleExpr();
@@ -284,6 +313,13 @@ class QueryPlanSnapshotCliTest {
 		} finally {
 			deleteDir(lmdbDataDirectory);
 		}
+	}
+
+	private static boolean servedFromPlanCache(QueryPlanSnapshot snapshot) {
+		return "true".equals(snapshot.getExplanations()
+				.get("optimized")
+				.getDebugMetrics()
+				.get("optimizer.pipelinePlanCacheHit"));
 	}
 
 	@Test
@@ -1169,7 +1205,8 @@ class QueryPlanSnapshotCliTest {
 			});
 
 			cliThread = Thread.ofPlatform().start(() -> {
-				try {
+				// A static mock is confined to the thread that opened it.
+				try (var ignored = smallThemeConfigurations()) {
 					cli.run(options);
 				} catch (Throwable e) {
 					failure.set(e);
@@ -2253,6 +2290,15 @@ class QueryPlanSnapshotCliTest {
 							.withIndicationsPerDrug(2)
 							.withDrugsPerCombination(2)
 							.withComparatorCount(4));
+			generators.when(ThemeDataSetGenerator::sparseConfig)
+					.thenAnswer(ignored -> new ThemeDataSetGenerator.SparseConfig().withPersonCount(32)
+							.withOrganizationCount(4)
+							.withDepartmentsPerOrganization(2)
+							.withOffersPerDepartment(2)
+							.withReviewFanout(4)
+							.withKnowsFanout(4)
+							.withEmployeeFanout(4)
+							.withEventFanout(4));
 			generators.when(ThemeDataSetGenerator::adaptiveFilterPlacementConfig)
 					.thenAnswer(ignored -> new ThemeDataSetGenerator.AdaptiveFilterPlacementConfig().withProbeCount(32)
 							.withQualifyingProbeCount(8)
@@ -2272,6 +2318,30 @@ class QueryPlanSnapshotCliTest {
 			} catch (RuntimeException | Error cleanupFailure) {
 				failure.addSuppressed(cleanupFailure);
 			}
+			throw failure;
+		}
+	}
+
+	/** The catalog numbers describe the default medical data, so the small data needs its own. */
+	private static MockedStatic<ThemeQueryCatalog> medicalCatalogForSmallThemes() {
+		MedicalRecordsCatalogProfile profile = new MedicalRecordsCatalogProfile();
+		ThemeDataSetGenerator.generateMedicalRecords(ThemeDataSetGenerator.medicalConfig(), profile);
+		List<BenchmarkQuery> queries = new ArrayList<>(ThemeQueryCatalog.QUERY_COUNT);
+		for (int index = 0; index < ThemeQueryCatalog.QUERY_COUNT; index++) {
+			queries.add(profile.benchmarkQuery(index));
+		}
+		MockedStatic<ThemeQueryCatalog> catalog = mockStatic(ThemeQueryCatalog.class, CALLS_REAL_METHODS);
+		try {
+			for (int i = 0; i < ThemeQueryCatalog.QUERY_COUNT; i++) {
+				int index = i;
+				catalog.when(() -> ThemeQueryCatalog.benchmarkQueryFor(Theme.MEDICAL_RECORDS, index))
+						.thenReturn(queries.get(index));
+				catalog.when(() -> ThemeQueryCatalog.expectedCountBindingValueFor(Theme.MEDICAL_RECORDS, index))
+						.thenReturn(profile.countBindingValue(index));
+			}
+			return catalog;
+		} catch (RuntimeException | Error failure) {
+			catalog.close();
 			throw failure;
 		}
 	}

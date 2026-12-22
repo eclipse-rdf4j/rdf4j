@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -284,6 +285,60 @@ class FactorizedTupleExprEvaluatorTest {
 			assertTrue(factorized.cacheEntries() < 32L,
 					() -> "expected one reusable right relation, retained " + factorized.cacheEntries()
 							+ " cache entries");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void nestedOptionalMatchIsRejectedByTheOuterRowInsteadOfDropped() {
+		ValueFactory vf = SimpleValueFactory.getInstance();
+		String namespace = "urn:factorized-nested-optional:";
+		IRI a = vf.createIRI(namespace, "a");
+		IRI b = vf.createIRI(namespace, "b");
+
+		SailRepository repository = new SailRepository(new MemoryStore());
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			connection.add(a, vf.createIRI(namespace, "outer"), vf.createLiteral(1));
+			connection.add(a, vf.createIRI(namespace, "outer"), vf.createLiteral(2));
+			connection.add(b, vf.createIRI(namespace, "middle"), vf.createLiteral("m"));
+			connection.add(b, vf.createIRI(namespace, "inner"), vf.createLiteral(1));
+
+			// The inner OPTIONAL always binds ?shared to 1, so the row with ?shared = 2 has no match for ?b.
+			TupleQuery query = connection.prepareTupleQuery("""
+					PREFIX ex: <urn:factorized-nested-optional:>
+					SELECT * WHERE {
+					  ?a ex:outer ?shared .
+					  OPTIONAL {
+					    ?b ex:middle ?middle .
+					    OPTIONAL { ?b ex:inner ?shared . }
+					  }
+					}
+					""");
+			TupleExpr tupleExpr = ((SailTupleQuery) query).getParsedQuery().getTupleExpr().clone();
+			FactorizedSolutionBagFingerprint enumerated;
+			long rowsWithoutMatch = 0L;
+			try (TupleQueryResult result = query.evaluate()) {
+				enumerated = new FactorizedSolutionBagFingerprint(result.getBindingNames());
+				while (result.hasNext()) {
+					BindingSet row = result.next();
+					enumerated.add(row);
+					if (!row.hasBinding("b")) {
+						rowsWithoutMatch++;
+						assertEquals(vf.createLiteral(2), row.getValue("shared"));
+					}
+				}
+			}
+			List<String> bindingNames = tupleExpr.getBindingNames()
+					.stream()
+					.filter(bindingName -> !bindingName.startsWith("_const_"))
+					.toList();
+			FactorizedTupleExprEvaluator.Evaluation factorized = new FactorizedTupleExprEvaluator(connection,
+					bindingNames).evaluate(tupleExpr);
+
+			assertEquals(1L, rowsWithoutMatch);
+			assertEquals(enumerated.fingerprint(), factorized.fingerprint());
+			assertEquals(2L, factorized.fingerprint().rowCount());
 		} finally {
 			repository.shutDown();
 		}

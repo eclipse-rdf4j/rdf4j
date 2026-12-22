@@ -51,6 +51,17 @@ class JavaProcessWorkerLauncherTest {
 	}
 
 	@Test
+	void waitsForTheExitValueAfterTheProcessHandleHasEnded() throws Exception {
+		WorkerLauncher.WorkerProcess worker = JavaProcessWorkerLauncher.wrap(new ExitValuePendingProcess());
+
+		assertTrue(worker.isAlive());
+		assertFalse(worker.waitFor(Duration.ZERO));
+		assertTrue(worker.waitFor(Duration.ofSeconds(1)));
+		assertEquals(3, worker.exitValue());
+		assertFalse(worker.isAlive());
+	}
+
+	@Test
 	void launchesDirectCliAndPreservesFailureAndTimeoutArtifacts() throws Exception {
 		Path directory = Files.createTempDirectory("rdf4j-java-worker-launcher-");
 		try {
@@ -230,6 +241,73 @@ class JavaProcessWorkerLauncherTest {
 		@Override
 		public boolean isAlive() {
 			return false;
+		}
+
+		@Override
+		public ProcessHandle toHandle() {
+			return handle;
+		}
+	}
+
+	/** A process whose handle has ended while its exit value becomes available only to a caller that waits. */
+	private static final class ExitValuePendingProcess extends Process {
+
+		private final LateInspectionFailureHandle handle = new LateInspectionFailureHandle(1L, false);
+		private boolean exitValueAvailable;
+
+		private ExitValuePendingProcess() {
+			handle.alive = false;
+		}
+
+		@Override
+		public OutputStream getOutputStream() {
+			return OutputStream.nullOutputStream();
+		}
+
+		@Override
+		public InputStream getInputStream() {
+			return InputStream.nullInputStream();
+		}
+
+		@Override
+		public InputStream getErrorStream() {
+			return InputStream.nullInputStream();
+		}
+
+		@Override
+		public int waitFor() {
+			exitValueAvailable = true;
+			return exitValue();
+		}
+
+		@Override
+		public boolean waitFor(long timeout, TimeUnit unit) {
+			if (timeout > 0L) {
+				exitValueAvailable = true;
+			}
+			return exitValueAvailable;
+		}
+
+		@Override
+		public int exitValue() {
+			if (!exitValueAvailable) {
+				throw new IllegalThreadStateException("process hasn't exited");
+			}
+			return 3;
+		}
+
+		@Override
+		public void destroy() {
+		}
+
+		@Override
+		public Process destroyForcibly() {
+			return this;
+		}
+
+		@Override
+		public boolean isAlive() {
+			return !exitValueAvailable;
 		}
 
 		@Override

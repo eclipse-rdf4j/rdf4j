@@ -98,6 +98,8 @@ final class FactorizedTupleExprEvaluator {
 	private final QueryEvaluationContext valueEvaluationContext;
 	private final IdentityHashMap<TupleExpr, Map<InvocationKey, SummaryTable>> cache = new IdentityHashMap<>();
 	private final IdentityHashMap<Join, Map<List<String>, TupleExpr>> connectivityOrderedJoins = new IdentityHashMap<>();
+	private final IdentityHashMap<LeftJoin, Set<String>> unassuredOptionalNames = new IdentityHashMap<>();
+	private Set<String> existenceInputNames = Set.of();
 
 	private long statementRowsScanned;
 	private long cacheHits;
@@ -179,10 +181,15 @@ final class FactorizedTupleExprEvaluator {
 		} else if (expression instanceof Group group) {
 			result = evaluateAggregateGroup(group, inputBindings, groupNames);
 		} else if (expression instanceof LeftJoin leftJoin) {
-			result = leftJoin.getCondition() == null
-					? evaluateBinary(leftJoin, leftJoin.getLeftArg(), leftJoin.getRightArg(), inputBindings,
-							groupNames, true)
-					: evaluateConditionalLeftJoin(leftJoin, inputBindings, groupNames);
+			Set<String> withheldNames = withheldInputNames(leftJoin, inputBindings);
+			if (!withheldNames.isEmpty()) {
+				result = evaluateLeftJoinBeforeInput(leftJoin, inputBindings, groupNames, withheldNames);
+			} else {
+				result = leftJoin.getCondition() == null
+						? evaluateBinary(leftJoin, leftJoin.getLeftArg(), leftJoin.getRightArg(), inputBindings,
+								groupNames, true)
+						: evaluateConditionalLeftJoin(leftJoin, inputBindings, groupNames);
+			}
 		} else if (expression instanceof Join join) {
 			result = join instanceof LocalJoin
 					? evaluateBinary(join, join.getLeftArg(), join.getRightArg(), inputBindings, groupNames, false)
@@ -210,6 +217,74 @@ final class FactorizedTupleExprEvaluator {
 			cachedSummaryGroups = Math.addExact(cachedSummaryGroups, result.groups.size());
 		}
 		return result;
+	}
+
+	/**
+	 * Input bindings that the OPTIONAL part or its condition reads although the left side does not always bind them.
+	 * Supplying one of them early could turn a match into a missing match, which keeps a left row that the enclosing
+	 * join has to reject. Bindings that EXISTS substitutes are constants of its pattern and stay supplied.
+	 */
+	private Set<String> withheldInputNames(LeftJoin leftJoin, Map<String, Value> inputBindings) {
+		Set<String> unassuredNames = unassuredOptionalNames.computeIfAbsent(leftJoin, ignored -> {
+			Set<String> names = new LinkedHashSet<>(leftJoin.getRightArg().getBindingNames());
+			if (leftJoin.getCondition() != null) {
+				names.addAll(VarNameCollector.process(leftJoin.getCondition()));
+			}
+			names.removeAll(leftJoin.getLeftArg().getAssuredBindingNames());
+			names.removeAll(fixedBindingNames(leftJoin));
+			return names;
+		});
+		if (unassuredNames.isEmpty() || inputBindings.isEmpty()) {
+			return Set.of();
+		}
+		Set<String> withheldNames = new LinkedHashSet<>(unassuredNames);
+		withheldNames.retainAll(inputBindings.keySet());
+		withheldNames.removeAll(existenceInputNames);
+		return withheldNames;
+	}
+
+	private SummaryTable evaluateLeftJoinBeforeInput(LeftJoin leftJoin, Map<String, Value> inputBindings,
+			List<String> parentGroupNames, Set<String> withheldNames) {
+		Map<String, Value> suppliedBindings = new LinkedHashMap<>(inputBindings);
+		suppliedBindings.keySet().removeAll(withheldNames);
+		Set<String> comparedNames = new LinkedHashSet<>(withheldNames);
+		comparedNames.retainAll(leftJoin.getBindingNames());
+		Set<String> groupNames = new LinkedHashSet<>(comparedNames);
+		addRequiredGroupNames(groupNames, leftJoin, suppliedBindings, parentGroupNames);
+
+		SummaryTable table = evaluate(leftJoin, suppliedBindings, groupNames);
+		SummaryTable output = new SummaryTable(parentGroupNames);
+		for (Map.Entry<GroupKey, Moments> entry : table.groups.entrySet()) {
+			boolean compatible = true;
+			for (String name : comparedNames) {
+				Value value = table.value(entry.getKey(), name);
+				if (value != null && !value.equals(inputBindings.get(name))) {
+					compatible = false;
+					break;
+				}
+			}
+			if (!compatible) {
+				continue;
+			}
+			Map<String, Value> bindings = new LinkedHashMap<>(inputBindings);
+			addGroupBindings(bindings, table, entry.getKey());
+			// Every grouped name is either requested by the parent or bound by the input, so its token is theirs.
+			output.add(key(parentGroupNames, bindings), entry.getValue().rowCount, entry.getValue().laneSums);
+		}
+		return output;
+	}
+
+	private SummaryTable evaluateExistenceSubquery(TupleExpr subquery, Map<String, Value> inputBindings,
+			Collection<String> groupNames) {
+		Set<String> outerInputNames = existenceInputNames;
+		Set<String> inputNames = new LinkedHashSet<>(outerInputNames);
+		inputNames.addAll(inputBindings.keySet());
+		existenceInputNames = inputNames;
+		try {
+			return evaluate(subquery, inputBindings, groupNames);
+		} finally {
+			existenceInputNames = outerInputNames;
+		}
 	}
 
 	private static boolean isAggregateProjectionWrapper(Extension extension) {
@@ -487,7 +562,8 @@ final class FactorizedTupleExprEvaluator {
 			throw unsupported(filter, "filter condition is not a stable scalar expression");
 		}
 		if (filter.getArg() instanceof LeftJoin leftJoin && leftJoin.getCondition() == null
-				&& !containsSubquery(filter.getCondition())) {
+				&& !containsSubquery(filter.getCondition())
+				&& withheldInputNames(leftJoin, inputBindings).isEmpty()) {
 			return evaluateOuterFilteredLeftJoin(filter, leftJoin, inputBindings, parentGroupNames);
 		}
 
@@ -550,7 +626,8 @@ final class FactorizedTupleExprEvaluator {
 			filters.add(filter);
 			descendant = filter.getArg();
 		}
-		if (!(descendant instanceof LeftJoin leftJoin) || leftJoin.getCondition() != null) {
+		if (!(descendant instanceof LeftJoin leftJoin) || leftJoin.getCondition() != null
+				|| !withheldInputNames(leftJoin, inputBindings).isEmpty()) {
 			return null;
 		}
 
@@ -625,7 +702,7 @@ final class FactorizedTupleExprEvaluator {
 		for (Map.Entry<GroupKey, Moments> leftEntry : leftTable.groups.entrySet()) {
 			Map<String, Value> existenceInput = new LinkedHashMap<>(inputBindings);
 			addGroupBindings(existenceInput, leftTable, leftEntry.getKey());
-			SummaryTable existenceTable = evaluate(driver.predicate().subQuery(), existenceInput,
+			SummaryTable existenceTable = evaluateExistenceSubquery(driver.predicate().subQuery(), existenceInput,
 					driver.rightNames());
 			if (existenceTable.groups.isEmpty()) {
 				continue;
@@ -704,8 +781,8 @@ final class FactorizedTupleExprEvaluator {
 						existenceBindings.put(bindingName, bindings.getValue(bindingName));
 					}
 				}
-				boolean exists = !evaluate(filter.existencePredicate().subQuery(), existenceBindings, List.of()).groups
-						.isEmpty();
+				boolean exists = !evaluateExistenceSubquery(filter.existencePredicate().subQuery(), existenceBindings,
+						List.of()).groups.isEmpty();
 				if (exists == filter.existencePredicate().negated()) {
 					return false;
 				}
@@ -771,7 +848,7 @@ final class FactorizedTupleExprEvaluator {
 					bindings.put(childGroupName, value);
 				}
 			}
-			boolean exists = !evaluate(predicate.subQuery(), bindings, List.of()).groups.isEmpty();
+			boolean exists = !evaluateExistenceSubquery(predicate.subQuery(), bindings, List.of()).groups.isEmpty();
 			if (exists == predicate.negated()) {
 				continue;
 			}
@@ -1465,7 +1542,9 @@ final class FactorizedTupleExprEvaluator {
 		for (int i = 0; i < relevantNames.size(); i++) {
 			values[i] = inputBindings.get(relevantNames.get(i));
 		}
-		return new InvocationKey(groupNames, relevantNames, values);
+		List<String> substitutedNames = new ArrayList<>(relevantNames);
+		substitutedNames.retainAll(existenceInputNames);
+		return new InvocationKey(groupNames, relevantNames, substitutedNames, values);
 	}
 
 	private static List<String> normalizedGroupNames(TupleExpr expression, Map<String, Value> inputBindings,
@@ -1991,12 +2070,15 @@ final class FactorizedTupleExprEvaluator {
 	private static final class InvocationKey {
 		private final List<String> groupNames;
 		private final List<String> inputNames;
+		private final List<String> substitutedNames;
 		private final Value[] inputValues;
 		private final int hash;
 
-		private InvocationKey(List<String> groupNames, List<String> inputNames, Value[] inputValues) {
+		private InvocationKey(List<String> groupNames, List<String> inputNames, List<String> substitutedNames,
+				Value[] inputValues) {
 			this.groupNames = groupNames;
 			this.inputNames = List.copyOf(inputNames);
+			this.substitutedNames = List.copyOf(substitutedNames);
 			this.inputValues = inputValues.clone();
 			this.hash = 31 * (31 * groupNames.hashCode() + this.inputNames.hashCode())
 					+ Arrays.hashCode(this.inputValues);
@@ -2005,7 +2087,8 @@ final class FactorizedTupleExprEvaluator {
 		@Override
 		public boolean equals(Object other) {
 			return this == other || other instanceof InvocationKey key && groupNames.equals(key.groupNames)
-					&& inputNames.equals(key.inputNames) && Arrays.equals(inputValues, key.inputValues);
+					&& inputNames.equals(key.inputNames) && substitutedNames.equals(key.substitutedNames)
+					&& Arrays.equals(inputValues, key.inputValues);
 		}
 
 		@Override

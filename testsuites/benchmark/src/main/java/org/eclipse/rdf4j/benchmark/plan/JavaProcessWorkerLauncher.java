@@ -153,10 +153,11 @@ final class JavaProcessWorkerLauncher implements WorkerLauncher {
 						.filter(ProcessHandle::isAlive)
 						.findFirst()
 						.orElse(null);
-				if (liveProcess == null) {
-					return true;
-				}
 				long remainingNanos = timeoutNanos - Math.max(0L, System.nanoTime() - startedNanos);
+				if (liveProcess == null) {
+					// A handle stops being alive before the exit value of its Process is available.
+					return process.waitFor(Math.max(0L, remainingNanos), TimeUnit.NANOSECONDS);
+				}
 				if (remainingNanos <= 0L) {
 					return false;
 				}
@@ -177,7 +178,7 @@ final class JavaProcessWorkerLauncher implements WorkerLauncher {
 			if (!inspectionAvailable && knownProcessTree.size() == 1) {
 				return process.isAlive();
 			}
-			return knownProcessTree.stream().anyMatch(ProcessHandle::isAlive);
+			return process.isAlive() || knownProcessTree.stream().anyMatch(ProcessHandle::isAlive);
 		}
 
 		@Override
