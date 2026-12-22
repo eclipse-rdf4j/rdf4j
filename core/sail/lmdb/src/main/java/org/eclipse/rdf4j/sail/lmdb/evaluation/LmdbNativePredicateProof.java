@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.function.LongToIntFunction;
 
@@ -653,10 +654,8 @@ final class LmdbNativePredicateProof {
 			return input;
 		}
 		if (Long.bitCount(mask) == 2 && producers instanceof MultiJoinPlan join
-				&& LmdbNativeStructuralPlan.inspect(filter) instanceof OrderedSlotCompareFilter pair
-				&& pair.batchReadMask() == mask && pair.capabilities().effects() == EffectClass.PURE
 				&& LmdbAdjacencyAggregatePlan.enabled() && LmdbNativeStructuralPlan.cleanInput(row)) {
-			return specializePair(input, join, row, filter, pair, mask);
+			return specializePair(input, join, row, filter, mask);
 		}
 		if (Long.bitCount(mask) != 1 || !LmdbAdjacencyAggregatePlan.enabled()
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
@@ -930,22 +929,120 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
+	/** Pure, total tests on two certified producers, in the original Boolean evaluation order. */
+	sealed interface PairCondition {
+		boolean matches(long first, long second);
+
+		KernelScalar.PackedInstruction lower(LongToIntFunction constants);
+	}
+
+	private record PairComparison(KernelScalar.OrderedPair instruction) implements PairCondition {
+		@Override
+		public boolean matches(long first, long second) {
+			return instruction.matches(first, second);
+		}
+
+		@Override
+		public KernelScalar.PackedInstruction lower(LongToIntFunction constants) {
+			return instruction;
+		}
+	}
+
+	private record PairOperand(boolean secondSlot, PackedCondition condition) implements PairCondition {
+		@Override
+		public boolean matches(long first, long second) {
+			return condition.matches(secondSlot ? second : first);
+		}
+
+		@Override
+		public KernelScalar.PackedInstruction lower(LongToIntFunction constants) {
+			var test = condition.lower(constants);
+			return secondSlot ? new KernelScalar.SecondOperand(test) : test;
+		}
+	}
+
+	private record PairBranch(boolean and, PairCondition left, PairCondition right) implements PairCondition {
+		@Override
+		public boolean matches(long first, long second) {
+			boolean result = left.matches(first, second);
+			return result == and ? right.matches(first, second) : result;
+		}
+
+		@Override
+		public KernelScalar.PackedInstruction lower(LongToIntFunction constants) {
+			return new KernelScalar.PairJunction(and, left.lower(constants), right.lower(constants));
+		}
+	}
+
+	// Bind unary subexpressions while the corresponding producer view is open. Requiring identical
+	// tests from every first binder avoids reopening views or retaining snapshot-dependent objects.
+	private static boolean certifyOperands(NativeBooleanFilter filter, long mask, int slot, NativeAdjacency view,
+			IdentityHashMap<NativeBooleanFilter, PackedCondition> operands, int depth) {
+		var node = LmdbNativeStructuralPlan.inspect(filter);
+		long reads = node.batchReadMask();
+		if (node.capabilities().effects() != EffectClass.PURE || reads <= 0 || (reads & ~mask) != 0) {
+			return false;
+		}
+		if (reads != mask) {
+			if (reads != (1L << slot)) {
+				return true;
+			}
+			var proof = singleInput(node, slot, depth);
+			var test = proof == null || proof.kinds() != null ? null : proof.bind(view, true);
+			if (test == null) {
+				return false;
+			}
+			var prior = operands.putIfAbsent(node, test);
+			return prior == null || prior.equals(test);
+		}
+		return node instanceof OrderedSlotCompareFilter || depth > 0 && node instanceof BooleanCombinationFilter branch
+				&& certifyOperands(branch.left, mask, slot, view, operands, depth - 1)
+				&& certifyOperands(branch.right, mask, slot, view, operands, depth - 1);
+	}
+
+	private static PairCondition pairCondition(NativeBooleanFilter filter, int first, PairDomain left, PairDomain right,
+			IdentityHashMap<NativeBooleanFilter, PackedCondition> operands) {
+		var node = LmdbNativeStructuralPlan.inspect(filter);
+		var unary = operands == null ? null : operands.get(node);
+		if (unary != null) {
+			return new PairOperand(node.batchReadMask() != (1L << first), unary);
+		}
+		if (node instanceof BooleanCombinationFilter branch) {
+			return new PairBranch(branch.conjunction, pairCondition(branch.left, first, left, right, operands),
+					pairCondition(branch.right, first, left, right, operands));
+		}
+		var pair = (OrderedSlotCompareFilter) node;
+		var op = first == pair.leftSlot ? pair.op : LmdbNativeAggregatePatternCompiler.reverseRangeOperator(pair.op);
+		return new PairComparison(new KernelScalar.OrderedPair(op, left.type, right.type, left.scales | right.scales,
+				left.normalizeZones(right)));
+	}
+
 	private static SlotPlan specializePair(SlotPlan input, MultiJoinPlan join, RowState row,
-			NativeBooleanFilter original, OrderedSlotCompareFilter pair, long mask) throws IOException {
+			NativeBooleanFilter original, long mask) throws IOException {
+		var root = LmdbNativeStructuralPlan.inspect(original);
+		if (!(root instanceof OrderedSlotCompareFilter || root instanceof BooleanCombinationFilter)
+				|| root.capabilities().effects() != EffectClass.PURE || root.batchReadMask() != mask) {
+			return input;
+		}
 		if (mask < 0 || input != join && join.filters.length != 0 || (join.producedMask & mask) != mask) {
 			return input;
 		}
 		// Every possible first binder must supply the certified encoding, even if another pattern
 		// would eventually eliminate its exceptional values. Join order is chosen independently.
+		// An index range preserves a universal value guarantee, never the population or its weights.
 		for (var child : join.children) {
 			long bound = child.producedMask() & mask;
 			if (!(child instanceof PatternPlan pattern) || bound != 0
-					&& (!LmdbNativeValueRunExtrema.unrestricted(pattern) || bound != (1L << pattern.o.slot))) {
+					&& (!LmdbNativeValueRunExtrema.unrestrictedExceptRange(pattern)
+							|| bound != (1L << pattern.o.slot))) {
 				return input;
 			}
 		}
-		int first = Math.min(pair.leftSlot, pair.rightSlot);
-		int second = Math.max(pair.leftSlot, pair.rightSlot);
+		int first = Long.numberOfTrailingZeros(mask);
+		int second = Long.numberOfTrailingZeros(mask & (mask - 1));
+		var operands = root instanceof BooleanCombinationFilter
+				? new IdentityHashMap<NativeBooleanFilter, PackedCondition>(1 << MAX_LOGIC_DEPTH)
+				: null;
 		var domains = new PairDomain[2];
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
 			if (memory == null) {
@@ -963,7 +1060,8 @@ final class LmdbNativePredicateProof {
 					try (var view = probe.adjacency(pattern.p.constant, false)) {
 						var domain = view == null ? null : PairDomain.from(view);
 						domains[index] = domains[index] == null ? domain : domains[index].combine(domain);
-						if (domains[index] == null) {
+						if (domains[index] == null || operands != null
+								&& !certifyOperands(root, mask, pattern.o.slot, view, operands, MAX_LOGIC_DEPTH)) {
 							return input;
 						}
 					}
@@ -975,9 +1073,7 @@ final class LmdbNativePredicateProof {
 		if (left == null || right == null || !left.comparable(right)) {
 			return input;
 		}
-		var op = first == pair.leftSlot ? pair.op : LmdbNativeAggregatePatternCompiler.reverseRangeOperator(pair.op);
-		var proof = new KernelScalar.OrderedPair(op, left.type, right.type, left.scales | right.scales,
-				left.normalizeZones(right));
+		var proof = pairCondition(root, first, left, right, operands);
 		var fused = new OrderedPairFilter(first, second, proof,
 				LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget) ? row.telemetryTarget : null);
 		return replaceFilter(input, original, fused, mask, row, false);
@@ -1009,7 +1105,7 @@ final class LmdbNativePredicateProof {
 		return new FilterPlan(((FilterPlan) input).arg, fused, mask);
 	}
 
-	record OrderedPairFilter(int first, int second, KernelScalar.OrderedPair proof, TupleExpr telemetry)
+	record OrderedPairFilter(int first, int second, PairCondition proof, TupleExpr telemetry)
 			implements NativeBooleanFilter {
 		private boolean matches(long a, long b) {
 			if (telemetry != null) {

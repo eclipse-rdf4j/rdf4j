@@ -4559,7 +4559,7 @@ final class LmdbNativeKernelLowering {
 			} else if (bits == 2 && delegate instanceof LmdbNativePredicateProof.OrderedPairFilter pair
 					&& pair.batchReadMask() == mask && binding != null
 					&& binding.operation() == KernelScalar.Operation.PACKED) {
-				instruction = pair.proof();
+				instruction = pair.proof().lower(this::constantIndex);
 			}
 			placeFilter(new LmdbNativeKernelIr.FilterValue(filterId, args, filterReusable(delegate),
 					delegate.pageProof(argSlots), binding, instruction, maskShape(delegate, argSlots)), filterDepth);

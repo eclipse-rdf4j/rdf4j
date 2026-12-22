@@ -1043,7 +1043,7 @@ class LmdbNativeKernelIrEmitterTest {
 			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
 			var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
 			String source = LmdbNativeKernelEmitter.emit(ir);
-			assertTrue(source.contains(field.expression()));
+			assertTrue(source.contains(field.expression("a0")));
 			assertFalse(source.contains("hooks.testScalar("));
 			var execution = KernelCompilationTestSupport.compile(ir);
 			try {

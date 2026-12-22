@@ -95,6 +95,23 @@ class LmdbNativePackedFilterTest {
 					}
 				}
 			}
+			// Both filters are necessary. Either one alone admits additional solutions.
+			for (String filters : List.of("FILTER (?x < ?y) FILTER (?x > 7)",
+					"FILTER (?x > 7) FILTER (?x < ?y)",
+					"FILTER (?y > ?x && ?y < 32)",
+					"FILTER (?y > ?x && ?y < 42)",
+					"FILTER (?x < ?y || ?y = -2)",
+					"FILTER ((?x < ?y && ?y > 20) || (?y < ?x && ?x < -20))")) {
+				String body = " WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y " + filters + " }";
+				for (String route : List.of("irKernelInterpreted", "irKernel", "irKernelParallel",
+						"irKernelParallelInterpreted", "nestedLoop", "batch")) {
+					checkPair(actual, generic, "SELECT ?s ?x ?y" + body, route, true);
+				}
+				for (String route : List.of("irAggregateInterpreted", "irAggregate", "irAggregateParallel",
+						"irAggregateParallelInterpreted")) {
+					checkPair(actual, generic, "SELECT (COUNT(*) AS ?n)" + body, route, true);
+				}
+			}
 			var exception = VF.createLiteral(BigDecimal.valueOf(25, 1));
 			var s = VF.createIRI("urn:s2");
 			var third = VF.createIRI("urn:third");
@@ -130,6 +147,9 @@ class LmdbNativePackedFilterTest {
 							"irAggregate")) {
 						String select = route.startsWith("irAggregate") ? "SELECT (COUNT(*) AS ?n)" : "SELECT ?s ?x ?y";
 						checkPair(actual, generic, select + body, route, !insert);
+						checkPair(actual, generic, select
+								+ " WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y FILTER (?x < ?y && ?y > 1) }",
+								route, !insert);
 					}
 				}
 			}
@@ -367,11 +387,18 @@ class LmdbNativePackedFilterTest {
 					.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
 		}
 		String plan = query.explain(Explanation.Level.Telemetry).toString();
-		assertThat(plan).as(text).contains("nativeExecutionPath=" + route + ",");
+		if (route.startsWith("irKernelParallel")) {
+			// Row telemetry lists both the kernel and the parallel wrapper in nativeExecutionPath.
+			assertThat(plan).as(text)
+					.contains("strategy: " + route + "\n")
+					.containsPattern("nativeIrParallelWorkersWithNonZeroWorkActual=[1-4]\\b");
+		} else {
+			assertThat(plan).as(text).contains("nativeExecutionPath=" + route + ",");
+		}
 		assertThat(plan.contains("packedFusedValuesActual=")).as("%s %s", route, text).isEqualTo(packed);
 		assertThat(plan.contains("packedDirectComparisonsActual=")).as("%s %s", route, text)
 				.isEqualTo(packed && route.startsWith("ir"));
-		if (route.contains("Parallel")) {
+		if (route.startsWith("irAggregateParallel")) {
 			assertThat(plan).containsPattern("nativeIrParallelWorkersStartedActual=[2-4]\\b");
 		}
 	}

@@ -86,6 +86,13 @@ final class KernelScalar {
 	sealed interface PackedExpression extends PackedInstruction {
 		boolean test(long id, long[] constants);
 
+		String javaExpression(String id);
+
+		@Override
+		default String javaExpression() {
+			return javaExpression("a0");
+		}
+
 		@Override
 		default boolean test(long first, long second, long[] constants) {
 			return test(first, constants);
@@ -191,6 +198,56 @@ final class KernelScalar {
 		}
 	}
 
+	record SecondOperand(PackedExpression test) implements PackedInstruction {
+		@Override
+		public boolean test(long first, long second, long[] constants) {
+			return test.test(second, constants);
+		}
+
+		@Override
+		public String javaExpression() {
+			return test.javaExpression("a1");
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			test.key(key.append("second("));
+			key.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			test.requirements(requirements);
+		}
+	}
+
+	record PairJunction(boolean and, PackedInstruction left, PackedInstruction right) implements PackedInstruction {
+		@Override
+		public boolean test(long first, long second, long[] constants) {
+			boolean result = left.test(first, second, constants);
+			return result == and ? right.test(first, second, constants) : result;
+		}
+
+		@Override
+		public String javaExpression() {
+			return "(" + left.javaExpression() + (and ? " && " : " || ") + right.javaExpression() + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append(and ? "pairAnd(" : "pairOr(");
+			left.key(key);
+			right.key(key.append(','));
+			key.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			left.requirements(requirements);
+			right.requirements(requirements);
+		}
+	}
+
 	record PackedNot(PackedExpression operand) implements PackedExpression {
 		@Override
 		public boolean test(long id, long[] constants) {
@@ -198,8 +255,8 @@ final class KernelScalar {
 		}
 
 		@Override
-		public String javaExpression() {
-			return "!(" + operand.javaExpression() + ")";
+		public String javaExpression(String id) {
+			return "!(" + operand.javaExpression(id) + ")";
 		}
 
 		@Override
@@ -222,8 +279,8 @@ final class KernelScalar {
 		}
 
 		@Override
-		public String javaExpression() {
-			return "(" + left.javaExpression() + (and ? " && " : " || ") + right.javaExpression() + ")";
+		public String javaExpression(String id) {
+			return "(" + left.javaExpression(id) + (and ? " && " : " || ") + right.javaExpression(id) + ")";
 		}
 
 		@Override
@@ -301,22 +358,22 @@ final class KernelScalar {
 			return field * 1000 + (fraction < 1000 ? fraction : 0);
 		}
 
-		String expression() {
+		String expression(String id) {
 			if (shift < 0) {
 				return switch (this) {
-				case EPOCH, EPOCH_MILLIS -> "KernelRuntime.packedEpochMillis(a0)";
-				case DAY_OF_YEAR -> "KernelRuntime.packedDayOfYear(a0 >>> 7)";
-				case DAY_OF_WEEK -> "KernelRuntime.packedDayOfWeek(a0 >>> 7)";
-				case WEEK -> "KernelRuntime.packedIsoWeek(a0 >>> 7)";
-				case QUARTER -> "((((a0 >>> 20) & 15L) + 2L) / 3L)";
+				case EPOCH, EPOCH_MILLIS -> "KernelRuntime.packedEpochMillis(" + id + ")";
+				case DAY_OF_YEAR -> "KernelRuntime.packedDayOfYear(" + id + " >>> 7)";
+				case DAY_OF_WEEK -> "KernelRuntime.packedDayOfWeek(" + id + " >>> 7)";
+				case WEEK -> "KernelRuntime.packedIsoWeek(" + id + " >>> 7)";
+				case QUARTER -> "((((" + id + " >>> 20) & 15L) + 2L) / 3L)";
 				default -> throw new AssertionError(this);
 				};
 			}
-			String field = "((a0 >>> " + shift + ") & " + mask + "L)";
+			String field = "((" + id + " >>> " + shift + ") & " + mask + "L)";
 			if (this != SECONDS) {
 				return field;
 			}
-			String fraction = "((a0 >>> 46) & 1023L)";
+			String fraction = "((" + id + " >>> 46) & 1023L)";
 			return "(" + field + " * 1000L + (" + fraction + " < 1000L ? " + fraction + " : 0L))";
 		}
 	}
@@ -338,8 +395,8 @@ final class KernelScalar {
 		}
 
 		@Override
-		public String javaExpression() {
-			String key = field.expression();
+		public String javaExpression(String id) {
+			String key = field.expression(id);
 			if (baseIndex >= 0) {
 				// Java masks the shift distance. Reject offsets outside this window before shifting.
 				String offset = "(" + key + " - c" + baseIndex + ")";
@@ -407,8 +464,8 @@ final class KernelScalar {
 		}
 
 		@Override
-		public String javaExpression() {
-			return "(" + coefficient(scales, "a0") + " " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " c"
+		public String javaExpression(String id) {
+			return "(" + coefficient(scales, id) + " " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " c"
 					+ index + ")";
 		}
 
@@ -479,8 +536,9 @@ final class KernelScalar {
 		}
 
 		@Override
-		public String javaExpression() {
-			String length = "(((int)(a0 >>> 7) & 255) - Long.bitCount((a0 >>> 15) & ~(a0 >>> 14) & " + HIGH + "L))";
+		public String javaExpression(String id) {
+			String length = "(((int)(" + id + " >>> 7) & 255) - Long.bitCount((" + id + " >>> 15) & ~(" + id
+					+ " >>> 14) & " + HIGH + "L))";
 			return "((c" + index + " & (1L << " + length + ")) != 0L)";
 		}
 
@@ -522,13 +580,13 @@ final class KernelScalar {
 		}
 
 		@Override
-		public String javaExpression() {
+		public String javaExpression(String id) {
 			if (width == 0 || width > 6) {
 				return width == 0 ? "true" : "false";
 			}
-			String size = "((int)(a0 >>> 7) & 255)";
+			String size = "((int)(" + id + " >>> 7) & 255)";
 			if (kind == Kind.STARTS) {
-				return "(" + size + " >= " + width + " && (a0 >>> (15 + ("
+				return "(" + size + " >= " + width + " && (" + id + " >>> (15 + ("
 						+ size + " - " + width + ") * 8)) == c" + index + ")";
 			}
 			long mask = (1L << (8 * width)) - 1;
@@ -543,7 +601,7 @@ final class KernelScalar {
 						.append(size)
 						.append(" >= ")
 						.append(i + width)
-						.append(" && ((a0 >>> ")
+						.append(" && ((" + id + " >>> ")
 						.append(15 + 8 * i)
 						.append(") & ")
 						.append(mask)
@@ -613,20 +671,21 @@ final class KernelScalar {
 		}
 
 		@Override
-		public String javaExpression() {
+		public String javaExpression(String id) {
 			String operator = op.getSymbol();
 			if (op == CompareOp.EQ) {
 				operator = "==";
 			}
 			String threshold = "c" + constantIndex;
 			if (upperIndex >= 0) {
-				return (op == CompareOp.NE ? "!" : "") + "((a0 >> 7) >= " + threshold + " && (a0 >> 7) < c"
+				return (op == CompareOp.NE ? "!" : "") + "((" + id + " >> 7) >= " + threshold + " && (" + id
+						+ " >> 7) < c"
 						+ upperIndex + ")";
 			}
 			if (floating(type)) {
 				threshold = "Double.longBitsToDouble(" + threshold + ")";
 			}
-			return "(" + javaOperand(type, op, "a0") + " " + operator + " " + threshold + ")";
+			return "(" + javaOperand(type, op, id) + " " + operator + " " + threshold + ")";
 		}
 	}
 
