@@ -93,6 +93,44 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void phraseBoundarySurvivesSparseFiveLetterSampling() {
+		var account = new LmdbAdjacencyMemoryAccount(4L << 20);
+		try (var left = new LmdbLexicalAnchors(account);
+				var right = new LmdbLexicalAnchors(account);
+				var merged = new LmdbLexicalAnchors(account)) {
+			left.restrict(1);
+			right.restrict(1);
+			char[] name = "aBcDefGhIj Xylophone".toCharArray();
+			left.add(257, name, name.length);
+			char[] other = "abcdefghijkl xx".toCharArray();
+			left.add(513, other, other.length);
+			for (String gap : new String[] { "  ", "!", " x ", "🐾" }) {
+				char[] split = ("abcdefghij" + gap + "xy").toCharArray();
+				left.add(1025, split, split.length);
+			}
+			char[] longer = "zzABCDEFGHIJ xY".toCharArray();
+			right.add(769, longer, longer.length);
+			merged.merge(left);
+			merged.merge(right);
+			String needle = "abcdefghij xy";
+			assertNull(merged.candidates("abcdefghij", null));
+			var hits = merged.candidates(needle, null);
+			assertNotNull(hits);
+			long[] ids = new long[3];
+			assertEquals(2, hits.applyAsInt(ids));
+			assertArrayEquals(new long[] { 257, 769, 0 }, ids);
+			assertEquals(0, hits.applyAsInt(ids));
+			assertEquals(1, left.candidates(needle, null).applyAsInt(ids));
+			try (var refused = new LmdbLexicalAnchors(account)) {
+				refused.restrict(0);
+				merged.merge(refused);
+				assertNull(merged.candidates(needle, null));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void anEmptyPartialWorkerCannotProveAbsenceForOmittedPrefixes() {
 		var account = new LmdbAdjacencyMemoryAccount(4L << 20);
 		try (var all = new LmdbLexicalAnchors(account);

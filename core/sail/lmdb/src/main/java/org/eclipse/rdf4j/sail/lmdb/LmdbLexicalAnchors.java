@@ -21,9 +21,9 @@ import java.util.function.ToIntFunction;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 
 /**
- * Retain five-letter windows by folded prefix. One threshold applies to all IDs in the generation. Every matching label
- * must select the same features as the needle. A skipped prefix supplies no information. Fingerprint collisions, stale
- * IDs and separated windows require verification with the original filter.
+ * Retain sampled five-letter windows and long phrases across a word boundary. One threshold applies to all IDs in the
+ * generation. Every matching label must select the same features as the needle. A skipped prefix supplies no
+ * information. Fingerprint collisions, stale IDs and separated windows require verification with the original filter.
  */
 final class LmdbLexicalAnchors implements AutoCloseable {
 	static final int ALL = 1 << 16;
@@ -85,6 +85,18 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return (int) mix(window) << SHIFT;
 	}
 
+	// Ten letters before a space and two after fit in sixty bits. The asymmetric
+	// split limits postings for ordinary short words. A longer left word has the
+	// same suffix. Keep this feature independent of the five-letter sample.
+	// A negative run counts down the remaining letters after the space.
+	// At zero emit the phrase and resume normal sampling in the new word.
+	private static final int BEFORE_SPACE = 10;
+	private static final int AFTER_SPACE = 2;
+
+	private static int phrase(long letters) {
+		return feature(Long.MIN_VALUE | (letters & ((1L << 60) - 1)));
+	}
+
 	private boolean include(long window) {
 		return coverage == ALL || (mix(window & 0xffffffL) >>> 48) < coverage;
 	}
@@ -95,7 +107,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		if (missing || units < 5 || coverage == 0) {
 			return;
 		}
-		long window = 0;
+		long window = 0, letters = 0;
 		int run = 0;
 		long base = id & ~OFFSET;
 		int offset = (int) (id >>> 8) & MASK;
@@ -106,14 +118,20 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			i += Character.charCount(cp);
 			int c = Character.toLowerCase(cp);
 			if (c < 'a' || c > 'z') {
-				run = 0;
+				run = c == ' ' && run >= BEFORE_SPACE ? -AFTER_SPACE : 0;
 				continue;
 			}
+			letters = (letters << 5) | (c - 'a');
 			window = (window >>> 8) | ((long) c << 32);
-			if (++run < 5 || !include(window)) {
+			int key;
+			if (++run == 0) {
+				run = AFTER_SPACE;
+				key = phrase(letters);
+			} else if (run >= 5 && include(window)) {
+				key = feature(window);
+			} else {
 				continue;
 			}
-			int key = feature(window);
 			if (key == previous) {
 				continue;
 			}
@@ -212,10 +230,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	ToIntFunction<long[]> candidates(String needle, Runnable checkpoint) {
-		if (missing) {
+		if (missing || coverage == 0) {
 			return null;
 		}
-		long window = 0;
+		long window = 0, letters = 0;
 		int run = 0;
 		int[] keys = new int[4];
 		int count = 0;
@@ -224,19 +242,26 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			i += Character.charCount(cp);
 			int c = Character.toLowerCase(cp);
 			if (c < 'a' || c > 'z') {
-				run = 0;
+				run = c == ' ' && run >= BEFORE_SPACE ? -AFTER_SPACE : 0;
 				continue;
 			}
+			letters = (letters << 5) | (c - 'a');
 			window = (window >>> 8) | ((long) c << 32);
-			if (++run >= 5 && include(window)) {
-				int key = feature(window);
-				int at = 0;
-				while (at < count && keys[at] != key) {
-					at++;
-				}
-				if (at == count) {
-					keys[count++] = key;
-				}
+			int key;
+			if (++run == 0) {
+				run = AFTER_SPACE;
+				key = phrase(letters);
+			} else if (run >= 5 && include(window)) {
+				key = feature(window);
+			} else {
+				continue;
+			}
+			int at = 0;
+			while (at < count && keys[at] != key) {
+				at++;
+			}
+			if (at == count) {
+				keys[count++] = key;
 			}
 		}
 		return count == 0 ? null : new Matches(groups.entrySet().iterator(), Arrays.copyOf(keys, count), checkpoint);
