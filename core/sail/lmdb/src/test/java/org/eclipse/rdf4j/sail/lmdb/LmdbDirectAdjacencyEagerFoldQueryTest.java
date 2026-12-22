@@ -267,6 +267,9 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 		System.setProperty(LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, Long.toString(32L << 20));
 		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "true");
 		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				// This test requires the fold worker to read a literal. An asynchronous
+				// cleanup pass can otherwise reserve the dictionary resize barrier.
+				.setAsyncValueCleanup(false)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setDirectAdjacencyMaxBytes(4L << 30));
@@ -357,6 +360,56 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 		repository.shutDown();
 		repository = null;
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void dictionaryResizeDuringFoldDeclinesStaleLiteralWeights() throws Exception {
+		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		repository = new SailRepository(store);
+		var p = iri("label");
+		var label = VF.createLiteral("🌲abc", "en-gb");
+		int in = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		try (var writer = repository.getConnection()) {
+			writer.begin();
+			for (int i = 0; i < 1024; i++) {
+				writer.add(iri("s" + i), p, label);
+			}
+			writer.commit();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.eagerFoldingForTest(false);
+			long id;
+			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+				id = ((NativeLmdbQuerySource) dataset).idOf(p);
+			}
+			try (var pinned = direct.acquire(backing.getTripleStore().getDataRevision())) {
+				var old = pinned.state().base();
+				long ordinal = old.bindPredicate(id);
+				assertThat(old.languages(ordinal, in).count("en-gb")).isEqualTo(1024);
+				writer.add(iri("extra"), p, label);
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isOne();
+				var barrier = backing.valueStore().getTxnManager().lockManager();
+				long stamp = barrier.writeLock();
+				try {
+					direct.consolidateNowForTest();
+				} finally {
+					barrier.unlockWrite(stamp);
+				}
+				var next = direct.publishedStateForTest().base();
+				assertThat(next.baseRevision()).isEqualTo(backing.getTripleStore().getDataRevision());
+				assertThat(next.languages(ordinal, in)).isNull();
+				assertThat(next.characters(ordinal, in)).isNull();
+				assertThat(old.languages(ordinal, in).count("en-gb")).isEqualTo(1024);
+				String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <" + p + "> ?o FILTER (LANG(?o) = 'en-gb') }";
+				assertThat(lexicalRows(writer, query).getFirst().getValue("n").stringValue()).isEqualTo("1025");
+			}
+		}
 	}
 
 	@Test
