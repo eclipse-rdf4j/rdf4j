@@ -114,7 +114,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	LmdbLexicalAnchors retain() {
-		owners.incrementAndGet();
+		int current;
+		do {
+			current = owners.get();
+			if (current == 0 || current == Integer.MAX_VALUE) {
+				throw new IllegalStateException("Cannot retain lexical anchors with " + current + " owners");
+			}
+		} while (!owners.compareAndSet(current, current + 1));
 		return this;
 	}
 
@@ -511,7 +517,14 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	@Override
 	public void close() {
-		if (owners.decrementAndGet() == 0) {
+		int current;
+		do {
+			current = owners.get();
+			if (current == 0) {
+				throw new IllegalStateException("Lexical anchors already released");
+			}
+		} while (!owners.compareAndSet(current, current - 1));
+		if (current == 1) {
 			clear();
 		}
 	}
@@ -617,7 +630,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
-	private static final class Matches implements ToIntFunction<long[]> {
+	private final class Matches implements ToIntFunction<long[]> {
 		private final Iterator<Map.Entry<Long, Segment>> groups;
 		private final int[] keys;
 		private final long[] other;
@@ -635,6 +648,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 		@Override
 		public int applyAsInt(long[] ids) {
+			// A checkpoint can close the owning view. Pin only while reading a batch so that
+			// abandoning the stream after LIMIT never requires an extra close.
+			retain();
+			try {
+				return readBatch(ids);
+			} finally {
+				close();
+			}
+		}
+
+		private int readBatch(long[] ids) {
 			int used = 0;
 			while (used < ids.length) {
 				if (word == bits.length) {

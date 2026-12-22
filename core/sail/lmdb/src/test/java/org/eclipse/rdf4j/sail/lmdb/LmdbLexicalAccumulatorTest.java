@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -24,6 +25,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -493,6 +495,57 @@ class LmdbLexicalAccumulatorTest {
 				assertTrue(Arrays.binarySearch(batch, 0, count, expected) >= 0, words[i]);
 			}
 		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void postingBatchKeepsSealedPayloadAliveThroughLastReaderClose() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		var reader = new LmdbLexicalAnchors(account);
+		try (var worker = new LmdbLexicalAnchors(account);
+				var published = new LmdbLexicalAnchors(account)) {
+			char[] word = "abcde".toCharArray();
+			for (int i = 0; i < 2049; i++) {
+				worker.add(((long) i << 8) + 9, word, word.length);
+			}
+			worker.sealWorker();
+			published.absorbWorker(worker);
+			reader.merge(published);
+		}
+		long retained = account.totalChargedBytes();
+		assertTrue(retained > 0);
+		var closed = new AtomicBoolean();
+		var matches = reader.candidates("abcde", () -> {
+			if (closed.compareAndSet(false, true)) {
+				reader.close();
+			}
+			assertEquals(retained, account.totalChargedBytes());
+		});
+		long[] ids = new long[2049];
+		assertEquals(ids.length, matches.applyAsInt(ids));
+		for (int i = 0; i < ids.length; i++) {
+			assertEquals(((long) i << 8) + 9, ids[i]);
+		}
+		assertTrue(closed.get());
+		assertEquals(0, account.totalChargedBytes());
+		assertThrows(IllegalStateException.class, reader::retain);
+		assertThrows(IllegalStateException.class, reader::close);
+		assertThrows(IllegalStateException.class, () -> matches.applyAsInt(ids));
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void cancelledPostingBatchReleasesItsPinEvenAfterReaderClose() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		var reader = new LmdbLexicalAnchors(account);
+		reader.add(9, "abcde".toCharArray(), 5);
+		reader.sealWorker();
+		var matches = reader.candidates("abcde", () -> {
+			reader.close();
+			assertTrue(account.totalChargedBytes() > 0);
+			throw new CancellationException();
+		});
+		assertThrows(CancellationException.class, () -> matches.applyAsInt(new long[1]));
 		assertEquals(0, account.totalChargedBytes());
 	}
 
