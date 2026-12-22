@@ -279,6 +279,32 @@ public class ValueStoreTest {
 	}
 
 	@Test
+	void repeatedTermsBeyondTheCachePrefixSurviveCommitButNotRollback() throws Exception {
+		SimpleValueFactory factory = SimpleValueFactory.getInstance();
+		IRI predicate = factory.createIRI("urn:cache:predicate");
+		IRI first = factory.createIRI("urn:cache:first");
+		Value late = factory.createTripleTerm(first, predicate, factory.createLiteral("late"));
+		for (boolean commit : new boolean[] { false, true }) {
+			valueStore.startTransaction(true);
+			long firstId = valueStore.storeValue(first);
+			for (int i = 0; i < 8192; i++) {
+				valueStore.storeValue(factory.createBNode("prefix-" + i));
+			}
+			long lateId = valueStore.storeValue(late);
+			valueStore.clearCaches();
+			assertEquals(firstId, valueStore.storeValue(first));
+			assertEquals(lateId, valueStore.storeValue(late));
+			if (commit) {
+				valueStore.commit();
+			} else {
+				valueStore.rollback();
+			}
+			assertEquals(commit ? firstId : LmdbValue.UNKNOWN_ID, valueStore.getId(first));
+			assertEquals(commit ? lateId : LmdbValue.UNKNOWN_ID, valueStore.getId(late));
+		}
+	}
+
+	@Test
 	public void freshPreparedValuesPreserveInlineIdsHashCollisionsAndTripleTerms() throws Exception {
 		SimpleValueFactory valueFactory = SimpleValueFactory.getInstance();
 		Literal inlined = valueFactory.createLiteral(true);
@@ -631,6 +657,32 @@ public class ValueStoreTest {
 		} finally {
 			countingValueStore.close();
 		}
+	}
+
+	@Test
+	void batchCapacityUsesDistinctTermsAndBoundsExtrapolation() {
+		assertEquals(20_000, ValueStore.valueCapacityHint(2_048, 1_024, 10_000, 100_000));
+		assertEquals(400_000, ValueStore.valueCapacityHint(2_048, 1_024, 200_000, 1_000_000));
+		assertEquals(9, ValueStore.valueCapacityHint(3, 1_024, Integer.MAX_VALUE, 100_000));
+		assertEquals(4_096, ValueStore.valueCapacityHint(2_048, 1_024, Integer.MAX_VALUE, 4_096));
+		assertEquals(0, ValueStore.valueCapacityHint(1, 0, 1, 4_096));
+	}
+
+	@Test
+	void hintedBatchesRetainOnlyCurrentTransactionIds() throws Exception {
+		Value first = Values.iri("urn:hint:first");
+		Value second = Values.iri("urn:hint:second");
+		long[] ids = new long[2];
+		valueStore.startTransaction(true);
+		valueStore.storeBatchValues(new Value[] { first, second }, ids, 2, 1, 10_000);
+		valueStore.rollback();
+
+		valueStore.startTransaction(true);
+		assertEquals(LmdbValue.UNKNOWN_ID, valueStore.getId(first, false));
+		valueStore.storeBatchValues(new Value[] { second, first }, ids, 2, 1, 10_000);
+		valueStore.commit();
+		assertEquals(second, valueStore.getValue(ids[0]));
+		assertEquals(first, valueStore.getValue(ids[1]));
 	}
 
 	@Test

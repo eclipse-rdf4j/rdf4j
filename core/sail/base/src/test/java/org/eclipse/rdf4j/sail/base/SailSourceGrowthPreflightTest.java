@@ -132,6 +132,27 @@ class SailSourceGrowthPreflightTest {
 	}
 
 	@Test
+	void activeWarningSkipsRepeatedCapacityChecksButNotRenewalOrFinalPreflight() throws Exception {
+		RecordingSource backing = new RecordingSource("root", new ArrayList<>());
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
+		IRI predicate = VF.createIRI("urn:growth-preflight:p");
+		try (branch; SailSink changes = branch.sink(IsolationLevels.NONE)) {
+			for (int i = 0; i < 3 * WARNING_OPERATIONS; i++) {
+				if (i == 2 * WARNING_OPERATIONS) {
+					assertEquals(1, backing.capacityChecks, "an active lease already covers this warning");
+					backing.expired = true;
+				}
+				changes.approve(VF.createIRI("urn:growth-preflight:" + i), predicate, VF.createLiteral(i), null);
+			}
+			assertEquals(2, backing.capacityChecks);
+			assertEquals(2, backing.writeWarningCount, "an expired warning must be replaced");
+			changes.flush();
+			branch.prepare();
+			assertEquals(3 * WARNING_OPERATIONS, backing.preflightStatements.getFirst().size());
+		}
+	}
+
+	@Test
 	void namespaceAndClearOnlyChangesStillStartPreflight() throws Exception {
 		RecordingSource backing = new RecordingSource("root", new ArrayList<>());
 		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
@@ -217,6 +238,8 @@ class SailSourceGrowthPreflightTest {
 		private final List<String> events;
 		private final List<List<Statement>> preflightStatements = new ArrayList<>();
 		private int writeWarningCount;
+		private int capacityChecks;
+		private boolean expired;
 
 		private RecordingSource(String name, List<String> events) {
 			this.name = name;
@@ -242,6 +265,7 @@ class SailSourceGrowthPreflightTest {
 
 		@Override
 		public boolean shouldPreflightWrite(long bufferedOperations, boolean hasUnestimatedOperations) {
+			capacityChecks++;
 			return hasUnestimatedOperations || bufferedOperations >= WARNING_OPERATIONS;
 		}
 
@@ -251,10 +275,21 @@ class SailSourceGrowthPreflightTest {
 		}
 
 		@Override
-		public SailClosable beginWriteWarning() {
+		public WriteWarning beginWriteWarning(Object writeOwner) {
 			writeWarningCount++;
+			expired = false;
 			events.add(name + ":warning");
-			return () -> events.add(name + ":warning-close");
+			return new WriteWarning() {
+				@Override
+				public boolean isActive() {
+					return !expired;
+				}
+
+				@Override
+				public void close() {
+					events.add(name + ":warning-close");
+				}
+			};
 		}
 
 		@Override
