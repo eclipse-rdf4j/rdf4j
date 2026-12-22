@@ -134,6 +134,7 @@ export function FindField({ nodes, busy, inputRef, onReveal, onSearchRepository,
             </ul>
           ) : <p className="graph-find-empty">{upToDate ? "No matches in the loaded graph" : "Finding loaded nodes…"}</p>}
           <button type="button" className="graph-find-repository" disabled={busy}
+            onMouseDown={(event) => event.preventDefault()}
             onClick={searchRepository} title={busy ? "Available when the current query is done" : term.trim()}>
             <Icon name="search" />{exactResource ? "Load this resource" : "Search entire repository"}
           </button>

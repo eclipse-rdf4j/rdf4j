@@ -68,6 +68,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -354,6 +355,13 @@ class LmdbSailStore implements SailStore {
 		private volatile boolean closed;
 		/** Set once under the coordinator lock; read lock-free by the per-statement fast path. */
 		private volatile boolean writing;
+		/** Guarded by the coordinator lock. A completed operation read still counts as a transaction read. */
+		private boolean readStarted;
+		// Includes pending registrations and child operations. A closed listener probe no longer pins the map.
+		private int openViews;
+		private boolean waitingForFirstWrite;
+		// Guarded by the coordinator lock. Preparation can retain writer authority through commit or rollback.
+		private boolean preparing;
 		/** A connection retains its producer until this logical transaction requests completion. */
 		private volatile boolean cleanupProducerAdmitted;
 		/** Only NONE may yield physical writers after publishing a complete paired chunk. */
@@ -388,7 +396,24 @@ class LmdbSailStore implements SailStore {
 		}
 
 		void markWriteIntent() {
-			mapGrowthCoordinator.markWriteIntent(this);
+			mapGrowthCoordinator.markWriteIntent(this, true);
+		}
+
+		void beginPrepare() {
+			if (writing) {
+				mapGrowthCoordinator.beginPrepare(this);
+			}
+		}
+
+		/** Only a connection's private changes can survive remapping without a read or native reservation. */
+		private boolean bufferingOnly() {
+			if (preparing || openViews != 0 || !(owner instanceof LmdbStoreConnection connection)) {
+				return false;
+			}
+			LmdbStoreConnection.WriteAttempt attempt = connection.writeAttempt();
+			return attempt != null && attempt.isolation() != IsolationLevels.NONE
+					&& connection.valueCleanupGeneration() == this
+					&& (!readStarted || connection.canReleaseMutationDataset(this));
 		}
 
 		boolean cleanupProducerAdmitted() {
@@ -411,7 +436,7 @@ class LmdbSailStore implements SailStore {
 		private volatile MapResizeKind invalidatedKind;
 		private MapGrowthToken dictionaryTermReplayToken;
 		private volatile MapGrowthToken dictionaryMembershipConflictToken;
-		private boolean pending = true;
+		private volatile boolean pending = true;
 
 		private ReadViewLease(MapGrowthObserver observer, ReadAttemptLease attempt, Object nativeOwner) {
 			this.observer = observer;
@@ -639,7 +664,6 @@ class LmdbSailStore implements SailStore {
 		private MapGrowthMetrics.Episode metrics;
 		private int attempts;
 		private boolean growthStarted;
-		private boolean admissionClosed = true;
 		private boolean quiescenceRunning;
 		private boolean dictionaryMembershipFrozen;
 		private long frozenDictionaryMapGeneration;
@@ -647,6 +671,8 @@ class LmdbSailStore implements SailStore {
 		private Thread quiescenceThread;
 		private MapResizeKind kind;
 		private boolean managed;
+		// An unanticipated statement replay owns its resize. The driver only owes readers replacement snapshots.
+		private boolean replayOnly;
 		private volatile GrowthPhase phase = GrowthPhase.DRAIN_WRITERS;
 		private long tripleRetryDemand;
 		private long valueRetryDemand;
@@ -730,7 +756,7 @@ class LmdbSailStore implements SailStore {
 			lock.lock();
 			try {
 				expireAdmissionWarning();
-				return episode != null && episode.admissionClosed;
+				return episode != null;
 			} finally {
 				lock.unlock();
 			}
@@ -738,7 +764,7 @@ class LmdbSailStore implements SailStore {
 
 		private void expireAdmissionWarning() {
 			GrowthEpisode current = episode;
-			if (current != null && !current.managed && !current.growthStarted && current.admissionClosed
+			if (current != null && !current.managed && !current.growthStarted
 					&& LmdbSailStore.remainingNanos(current.deadlineNanos) <= 0) {
 				episode = null;
 				changed.signalAll();
@@ -762,6 +788,7 @@ class LmdbSailStore implements SailStore {
 					awaitAttemptAdmission(owner);
 				} else {
 					awaitViewAdmission(ancestor);
+					ancestor.readStarted = true;
 				}
 				if (nextAttemptGeneration == Long.MAX_VALUE) {
 					throw new SailException("LMDB transaction attempt generation exhausted");
@@ -779,7 +806,7 @@ class LmdbSailStore implements SailStore {
 		}
 
 		private ReadViewLease registerView(MapGrowthObserver observer, ReadAttemptLease requestedAttempt,
-				Object nativeOwner) throws SailException {
+				Object nativeOwner, boolean pairedSnapshot) throws SailException {
 			lock.lock();
 			try {
 				ReadAttemptLease attempt = requestedAttempt;
@@ -793,9 +820,22 @@ class LmdbSailStore implements SailStore {
 					attempt = transactions.get(nativeOwner);
 				}
 				awaitViewAdmission(attempt);
+				// Always honor growth admission first. A read waiting for publication owns no native
+				// reservations and must not appear as a pending pin to that same publisher.
+				if (pairedSnapshot) {
+					ensureNamespacePersistenceCertain();
+					checkPublicationAdmission();
+					if ((publicationVersion & 1L) != 0 || pendingDictionaryCheckpointGeneration != 0L) {
+						return null;
+					}
+				}
 				MapGrowthObserver effectiveObserver = observer != null ? observer
 						: attempt == null ? null : attempt.observer;
 				ReadViewLease lease = new ReadViewLease(effectiveObserver, attempt, nativeOwner);
+				if (lease.writerDependency != null) {
+					lease.writerDependency.readStarted = true;
+					lease.writerDependency.openViews++;
+				}
 				views.put(lease, Boolean.TRUE);
 				if (attempt != null) {
 					attempt.historicalViews.put(lease, Boolean.TRUE);
@@ -817,6 +857,10 @@ class LmdbSailStore implements SailStore {
 		}
 
 		private void awaitAttemptAdmission(Object requestedOwner) throws SailException {
+			awaitAttemptAdmission(requestedOwner, false);
+		}
+
+		private void awaitAttemptAdmission(Object requestedOwner, boolean preparing) throws SailException {
 			long waitStartNanos = 0;
 			boolean waited = false;
 			try {
@@ -824,8 +868,13 @@ class LmdbSailStore implements SailStore {
 				while (episode != null) {
 					expireAdmissionWarning();
 					checkAdmission();
-					if (episode == null || !episode.admissionClosed
-							|| !episode.managed && episode.owner == requestedOwner) {
+					if (episode == null || !episode.managed && episode.owner == requestedOwner) {
+						return;
+					}
+					// An unprepared snapshot holder or direct branch can keep the drain open while it waits
+					// for another admitted connection to finish. That connection must be able to prepare.
+					if (preparing && episode.phase == GrowthPhase.DRAIN_WRITERS
+							&& hasBlockingWriterOtherThan(requestedOwner, true)) {
 						return;
 					}
 					if (episode.managed && (activeReadView.get() != null
@@ -874,7 +923,7 @@ class LmdbSailStore implements SailStore {
 				checkAdmission();
 				while (episode != null) {
 					expireAdmissionWarning();
-					if (episode == null || !episode.admissionClosed) {
+					if (episode == null) {
 						return;
 					}
 					// During the advisory WARNING phase, existing attempts must continue opening the nested views
@@ -887,9 +936,18 @@ class LmdbSailStore implements SailStore {
 							: !episode.growthStarted || episode.quiescenceRunning;
 					ReadAttemptLease dependency = attempt == null ? null
 							: attempt.ancestor == null ? attempt : attempt.ancestor;
-					boolean frozenWriter = episode.phase == GrowthPhase.EMERGENCY && dependency != null
-							&& dependency.owner != episode.owner && dependency.writing
-							&& !dependency.completed && !dependency.failed;
+					// An untouched transaction queued for its first write has yielded its old admission.
+					// A concurrent read on that connection must not pin the epoch the write is waiting to retire.
+					if (dependency != null && dependency.waitingForFirstWrite) {
+						awaitAttemptAdmission(dependency.owner);
+						return;
+					}
+					// After writer drain, even an existing buffered writer must wait for its first snapshot.
+					// Otherwise ownedBy would exempt the new pin from the reader drain already in progress.
+					boolean frozenWriter = dependency != null && dependency.owner != episode.owner
+							&& dependency.writing && !dependency.completed && !dependency.failed
+							&& (episode.phase == GrowthPhase.EMERGENCY
+									|| episode.managed && episode.phase != GrowthPhase.DRAIN_WRITERS);
 					boolean admittedDescendant = attempt != null && !attempt.closed && attempts.containsKey(attempt)
 							&& descendantAdmissionOpen && !frozenWriter
 							&& (attempt.owner == episode.owner || episode.preexistingAttempts.containsKey(attempt)
@@ -965,7 +1023,7 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
-		private void markWriteIntent(ReadAttemptLease attempt) {
+		private void markWriteIntent(ReadAttemptLease attempt, boolean mayWait) {
 			if (attempt.writing) {
 				// Every statement of a writing transaction re-enters here. The upgrade check and the growth signal
 				// already happened on the first intent, so only the admission checks remain. Taking the lock and
@@ -982,14 +1040,57 @@ class LmdbSailStore implements SailStore {
 				if (attempt.completed || transactions.get(attempt.owner) != attempt) {
 					throw new SailException("The LMDB transaction attempt has already finished");
 				}
-				if (!attempt.writing && episode != null && (episode.phase == GrowthPhase.EMERGENCY
+				if (!attempt.writing && episode != null && (attempt.waitingForFirstWrite
+						|| episode.phase == GrowthPhase.EMERGENCY
 						|| episode.managed && (episode.phase != GrowthPhase.DRAIN_WRITERS
 								|| episode.parkedAttempts.containsKey(attempt)))) {
-					throw new SailConflictException(
-							"LMDB map growth has frozen transaction upgrades; retry the transaction");
+					awaitFirstWrite(attempt, mayWait);
 				}
 				attempt.writing = true;
 				changed.signalAll();
+			} finally {
+				lock.unlock();
+			}
+		}
+
+		private void awaitFirstWrite(ReadAttemptLease attempt, boolean mayWait) {
+			Thread caller = Thread.currentThread();
+			if (!mayWait || attempt.readStarted || attempt.waitingForFirstWrite
+					|| episode.parkedAttempts.containsKey(attempt) || episode.owner == attempt.owner
+					|| caller == growthThread || caller == tripleStoreOwnerThread || caller == episode.quiescenceThread
+					|| callbackAdmission.get() != null || replayRetirementOwner.get() != null
+					|| activeReadView.get() != null || activeReadResourceContext.get().active != null
+					|| currentWriterOwner() != null || preparedWriteContexts.containsKey(caller)
+					|| sinkStoreAccessLock.isHeldByCurrentThread() || publicationGate.isHeldByCurrentThread()) {
+				throw new SailConflictException(
+						"LMDB map growth has frozen transaction upgrades; retry the transaction");
+			}
+			// No snapshot or write depends on the old map. Wait as a new entrant, without joining
+			// the set of logical writers the growth driver must drain.
+			attempt.waitingForFirstWrite = true;
+			try {
+				awaitAttemptAdmission(attempt.owner);
+			} finally {
+				attempt.waitingForFirstWrite = false;
+			}
+			if (attempt.completed || transactions.get(attempt.owner) != attempt) {
+				throw new SailException("The LMDB transaction attempt has already finished");
+			}
+		}
+
+		/** Serialize with the last writer check before prepare takes branch or publication locks. */
+		private void beginPrepare(ReadAttemptLease attempt) {
+			lock.lock();
+			try {
+				if (episode != null && episode.owner != attempt.owner && attempt.bufferingOnly()
+						&& (episode.managed || episode.phase == GrowthPhase.EMERGENCY)
+						&& !directWriters.containsKey(attempt.owner) && !queuedWriters.containsKey(attempt.owner)) {
+					awaitAttemptAdmission(attempt.owner, true);
+				}
+				if (attempt.completed || transactions.get(attempt.owner) != attempt) {
+					throw new SailException("The LMDB transaction attempt has already finished");
+				}
+				attempt.preparing = true;
 			} finally {
 				lock.unlock();
 			}
@@ -1029,8 +1130,17 @@ class LmdbSailStore implements SailStore {
 		}
 
 		private boolean nativeWriterAdmissionFrozen(Object owner) {
-			return episode != null && episode.admissionClosed && episode.phase == GrowthPhase.EMERGENCY
-					&& episode.owner != owner;
+			if (episode == null || episode.owner == owner) {
+				return false;
+			}
+			if (episode.phase == GrowthPhase.EMERGENCY
+					|| episode.replayOnly && episode.phase == GrowthPhase.RESERVE_REPLAYS) {
+				return true;
+			}
+			// A parked NONE writer may have waited for an older token. Its next grant must honor this one.
+			ReadAttemptLease attempt = transactions.get(owner);
+			return episode.managed && episode.phase != GrowthPhase.DRAIN_WRITERS
+					&& attempt != null && attempt.writing;
 		}
 
 		/** A buffered intent cannot become a native/publication reservation while another owner resizes. */
@@ -1102,13 +1212,34 @@ class LmdbSailStore implements SailStore {
 			try {
 				ReadAttemptLease attempt = transactions.get(owner);
 				if (attempt != null) {
-					markWriteIntent(attempt);
+					// A sink can already hold store locks. Only the connection's initial intent may wait.
+					markWriteIntent(attempt, false);
 				} else if (!directWriters.containsKey(owner) && !queuedWriters.containsKey(owner)
 						&& !bufferedWriters.containsKey(owner)) {
 					awaitAttemptAdmission(owner);
 				}
 				bufferedWriters.merge(owner, 1, Math::addExact);
 				changed.signalAll();
+			} finally {
+				lock.unlock();
+			}
+		}
+
+		/** Called under writerOwnerMonitor. Never wait for an episode while holding owner exclusion. */
+		private WriterRegistration tryRetainWriter(Object owner) {
+			lock.lock();
+			try {
+				if (Thread.currentThread() == growthThread || !directWriters.containsKey(owner)
+						|| nativeWriterAdmissionFrozen(owner)) {
+					return null;
+				}
+				checkAdmission(owner);
+				// Retirement addresses individual leases by generation. The new scope may outlive its parent.
+				WriterRegistration registration = new WriterRegistration(transactions.get(owner), true);
+				ensureWriterRegistrationActive(registration);
+				directWriters.merge(owner, 1, Math::addExact);
+				registration.acquired = true;
+				return registration;
 			} finally {
 				lock.unlock();
 			}
@@ -1189,7 +1320,7 @@ class LmdbSailStore implements SailStore {
 			lock.lock();
 			try {
 				if (shuttingDown || growthFailure != null || nativeWriterAdmissionFrozen(owner)
-						|| episode != null && episode.admissionClosed && !transactions.containsKey(owner)
+						|| episode != null && !transactions.containsKey(owner)
 								&& !directWriters.containsKey(owner) && !queuedWriters.containsKey(owner)
 								&& !bufferedWriters.containsKey(owner)) {
 					return null;
@@ -1203,11 +1334,21 @@ class LmdbSailStore implements SailStore {
 		}
 
 		private boolean hasWriters() {
-			if (!directWriters.isEmpty() || !queuedWriters.isEmpty() || !bufferedWriters.isEmpty()) {
-				return true;
+			return !directWriters.isEmpty() || !queuedWriters.isEmpty() || hasBlockingWriterOtherThan(null, false);
+		}
+
+		private boolean hasBlockingWriterOtherThan(Object owner, boolean unpreparedOnly) {
+			// Branches also register write intent. A direct or nested branch with no connection lease
+			// has no prepare boundary here, so it must retain its existing protection.
+			for (Object buffered : bufferedWriters.keySet()) {
+				if (buffered != owner && !transactions.containsKey(buffered)) {
+					return true;
+				}
 			}
 			for (ReadAttemptLease attempt : transactions.values()) {
-				if (attempt.writing && !attempt.nativeCheckpointParked && !attempt.completed && !attempt.failed) {
+				if (attempt.owner != owner && attempt.writing && !attempt.nativeCheckpointParked
+						&& !attempt.completed && !attempt.failed && (!unpreparedOnly || !attempt.preparing)
+						&& !attempt.bufferingOnly()) {
 					return true;
 				}
 			}
@@ -1241,6 +1382,29 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
+		/** The views of other unfinished writing transactions that make {@link #certifyEmergency} refuse growth. */
+		private List<ReadViewLease> writerDependentViews() {
+			lock.lock();
+			try {
+				List<ReadViewLease> blocking = new ArrayList<>();
+				for (ReadViewLease view : views.keySet()) {
+					if (blocksEmergency(view)) {
+						blocking.add(view);
+					}
+				}
+				return blocking;
+			} finally {
+				lock.unlock();
+			}
+		}
+
+		private boolean blocksEmergency(ReadViewLease view) {
+			ReadAttemptLease dependency = view.writerDependency;
+			return dependency != null && dependency.writing && !dependency.completed && !dependency.failed
+					&& (view.pending || view.hasNativePin(MapResizeKind.TRIPLE_STORE)
+							|| view.hasNativePin(MapResizeKind.VALUE_STORE));
+		}
+
 		private void certifyEmergency(Object owner) throws LmdbTransactionRetryException {
 			lock.lock();
 			try {
@@ -1252,10 +1416,7 @@ class LmdbSailStore implements SailStore {
 					}
 				}
 				for (ReadViewLease view : views.keySet()) {
-					ReadAttemptLease dependency = view.writerDependency;
-					if (dependency != null && dependency.writing && !dependency.completed && !dependency.failed
-							&& (view.pending || view.hasNativePin(MapResizeKind.TRIPLE_STORE)
-									|| view.hasNativePin(MapResizeKind.VALUE_STORE))) {
+					if (blocksEmergency(view)) {
 						throw new LmdbTransactionRetryException(
 								"capacity recovery cannot retire a writer-dependent borrowed snapshot", null);
 					}
@@ -1302,6 +1463,26 @@ class LmdbSailStore implements SailStore {
 
 		private MapGrowthAttempt begin(Object requestedOwner) throws IOException {
 			return begin(requestedOwner, 0L);
+		}
+
+		private MapGrowthAttempt beginStatementReplay(Object owner, long generation) throws IOException {
+			lock.lock();
+			try {
+				// A frozen batch can hit hard capacity without an earlier growth warning. Readers still
+				// need classification after grace expires and replacement snapshots before admission reopens.
+				// A buffered writer alone has no snapshot to replace and must not hold admission closed.
+				if (episode == null && views.keySet()
+						.stream()
+						.anyMatch(view -> view.observer != null
+								&& view.attempt != null && !view.attempt.closed && !ownedBy(view, owner))) {
+					certifyEmergency(owner);
+					startManagedGrowth();
+					episode.replayOnly = true;
+				}
+				return begin(owner, generation);
+			} finally {
+				lock.unlock();
+			}
 		}
 
 		/** Projected growth has no replay certificate: its sole-participant proof and freeze must be atomic. */
@@ -1416,6 +1597,21 @@ class LmdbSailStore implements SailStore {
 			return beginWarning(requestedOwner, 0L, 0L, false);
 		}
 
+		private MapGrowthAttempt beginBufferedWarning(Object owner) throws IOException {
+			lock.lock();
+			try {
+				// A private buffer no longer keeps a warning alive until publication. With readers present,
+				// avoid repeated speculative drains before prepare supplies the complete size estimate.
+				ReadAttemptLease attempt = transactions.get(owner);
+				if (episode == null && !views.isEmpty() && attempt != null && attempt.bufferingOnly()) {
+					return null;
+				}
+				return beginWarning(owner);
+			} finally {
+				lock.unlock();
+			}
+		}
+
 		private ProjectedWriteScope registerProjectedWrite(Object owner, long tripleUsedBytes, long valueUsedBytes) {
 			lock.lock();
 			try {
@@ -1514,17 +1710,7 @@ class LmdbSailStore implements SailStore {
 						return false;
 					}
 				}
-				for (Object bufferedOwner : bufferedWriters.keySet()) {
-					if (bufferedOwner != owner) {
-						return false;
-					}
-				}
-				for (ReadAttemptLease attempt : transactions.values()) {
-					if (attempt.owner != owner && attempt.writing && !attempt.completed && !attempt.failed) {
-						return false;
-					}
-				}
-				return true;
+				return !hasBlockingWriterOtherThan(owner, false);
 			} finally {
 				lock.unlock();
 			}
@@ -1593,6 +1779,15 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
+		private void startManagedGrowth() throws IOException {
+			GrowthEpisode requestedEpisode = createEpisode(new Object(), true);
+			episode = requestedEpisode;
+			requestedEpisode.managed = true;
+			requestedEpisode.deadlineNanos = Long.MAX_VALUE;
+			changePhase(requestedEpisode, GrowthPhase.DRAIN_WRITERS);
+			growthExecutor.execute(() -> driveGrowth(requestedEpisode));
+		}
+
 		private MapGrowthAttempt beginWarning(Object requestedOwner, long tripleDemand, long valueDemand,
 				boolean exhausted)
 				throws IOException {
@@ -1610,15 +1805,15 @@ class LmdbSailStore implements SailStore {
 					return null;
 				}
 				if (episode == null) {
-					episode = createEpisode(new Object(), true);
-					episode.managed = true;
-					episode.deadlineNanos = Long.MAX_VALUE;
-					changePhase(episode, GrowthPhase.DRAIN_WRITERS);
-					GrowthEpisode requestedEpisode = episode;
-					growthExecutor.execute(() -> driveGrowth(requestedEpisode));
+					startManagedGrowth();
 				}
 				if (!episode.managed) {
 					return null;
+				}
+				// A separate growth request still requires the normal writer drain and reserve checks.
+				if (episode.replayOnly && episode.phase == GrowthPhase.EMERGENCY
+						&& (exhausted || owner != episode.owner)) {
+					episode.replayOnly = false;
 				}
 				episode.tripleProjectedDemand = Math.max(episode.tripleProjectedDemand, tripleDemand);
 				episode.valueProjectedDemand = Math.max(episode.valueProjectedDemand, valueDemand);
@@ -1651,17 +1846,54 @@ class LmdbSailStore implements SailStore {
 					valueStore.mapSizeBytes(), valueStore.committedHighWaterBytes());
 		}
 
+		/**
+		 * Called with the coordinator locked. Pending views signal us when ready, and child query views are never
+		 * retired.
+		 */
+		private void awaitWriterDrain(GrowthEpisode current) throws InterruptedException {
+			List<ReadViewLease> candidates = new ArrayList<>();
+			while (episode == current && !shuttingDown && (current.replayOnly ? current.attempts > 1 : hasWriters())) {
+				if (current.phase == GrowthPhase.DRAIN_WRITERS) {
+					for (ReadViewLease view : views.keySet()) {
+						ReadAttemptLease attempt = view.writerDependency;
+						if (!view.pending && blocksEmergency(view) && attempt == view.attempt
+								&& !attempt.preparing && attempt.owner instanceof LmdbStoreConnection connection
+								&& connection.canReleaseMutationDataset(attempt)) {
+							candidates.add(view);
+						}
+					}
+				}
+				if (candidates.isEmpty()) {
+					changed.await();
+					continue;
+				}
+				// Never acquire connection locks under the coordinator. A successful close signals changed
+				// before we reacquire the lock, so recheck the drain directly in that case.
+				lock.unlock();
+				try {
+					for (ReadViewLease view : candidates) {
+						requestIdleViewRelease(null, view);
+					}
+				} finally {
+					lock.lock();
+				}
+				if (episode == current && !shuttingDown && candidates.stream().noneMatch(ReadViewLease::isClosed)) {
+					// A mutation can finish using its cached dataset without closing it or signaling the coordinator.
+					changed.awaitNanos(TimeUnit.MILLISECONDS.toNanos(10));
+				}
+				candidates.clear();
+			}
+		}
+
 		private void driveGrowth(GrowthEpisode requestedEpisode) {
 			Throwable failure = null;
 			lock.lock();
 			try {
 				growthThread = Thread.currentThread();
-				while (episode == requestedEpisode && !shuttingDown && hasWriters()) {
-					changed.await();
-				}
+				awaitWriterDrain(requestedEpisode);
 				if (episode != requestedEpisode || shuttingDown) {
 					failure = new CancellationException("LMDB growth task stopped");
-				} else {
+				} else if (!requestedEpisode.replayOnly) {
 					// This transition freezes upgrades in the same critical section as the last writer's removal.
 					changePhase(requestedEpisode, GrowthPhase.DRAIN_READERS);
 					requestedEpisode.deadlineNanos = System.nanoTime() + readDrainTimeoutNanos;
@@ -1670,11 +1902,13 @@ class LmdbSailStore implements SailStore {
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 				failure = e;
+			} catch (RuntimeException | Error releaseFailure) {
+				failure = releaseFailure;
 			} finally {
 				lock.unlock();
 			}
 			try {
-				if (failure == null) {
+				if (failure == null && !requestedEpisode.replayOnly) {
 					long tripleOccupied = tripleStore.occupiedBytes();
 					long valueOccupied = valueStore.occupiedBytes();
 					// An emergency resize precedes authoritative commit. Commit can allocate additional pages;
@@ -2006,7 +2240,7 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
-		private void reserveParkedSnapshots(GrowthEpisode requestedEpisode) {
+		private void reserveParkedSnapshots(GrowthEpisode requestedEpisode) throws IOException {
 			while (true) {
 				List<ReadAttemptLease> parked;
 				lock.lock();
@@ -2083,6 +2317,9 @@ class LmdbSailStore implements SailStore {
 			lock.lock();
 			try {
 				if (views.remove(lease) != null) {
+					if (lease.writerDependency != null) {
+						lease.writerDependency.openViews--;
+					}
 					if (lease.pending) {
 						lease.pending = false;
 						pendingViews--;
@@ -2594,6 +2831,11 @@ class LmdbSailStore implements SailStore {
 				if (episode == requestedEpisode && requestedEpisode.managed) {
 					if (--requestedEpisode.attempts == 1) {
 						requestedEpisode.owner = new Object();
+						if (requestedEpisode.replayOnly) {
+							// Keep queued publishers out until parked readers own the just-committed snapshot.
+							changePhase(requestedEpisode, GrowthPhase.RESERVE_REPLAYS);
+							return;
+						}
 						// The emergency native transition has finished. Old detached views retain their own token;
 						// remaining admitted writers and readers may declare membership during the next writer grace.
 						requestedEpisode.dictionaryMembershipFrozen = false;
@@ -2606,6 +2848,7 @@ class LmdbSailStore implements SailStore {
 				if (episode == requestedEpisode && requestedEpisode.growthStarted
 						&& --requestedEpisode.attempts == 0) {
 					episode = null;
+					mapGrowthMetrics.transition(GrowthPhase.OPEN);
 					changed.signalAll();
 				}
 			} finally {
@@ -2715,6 +2958,7 @@ class LmdbSailStore implements SailStore {
 	private final boolean asyncValueCleanup;
 	private ValueRetirementCoordinator retirementCoordinator;
 	private AsyncValueRetirementCoordinator asyncValueCleanupCoordinator;
+	private boolean startCleanupOnCheckpoint;
 	private final AtomicLong valueCleanupWriterWaitNanos = new AtomicLong();
 	private final AtomicLong valueCleanupMaintenanceCommits = new AtomicLong();
 	private final AtomicLong writerOwnerContentionWaitNanos = new AtomicLong();
@@ -4345,6 +4589,12 @@ class LmdbSailStore implements SailStore {
 	private volatile long publicationSequence;
 	/** Pairs a reader may lose to publications before it excludes them with the publication gate. */
 	private static final int OPTIMISTIC_PAIRING_ATTEMPTS = 3;
+	// Experimental: an aborted publication may leave unreferenced lexical rows, as after dictionary commit
+	// but before triple commit. Do not enable by default without a durable cleanup policy.
+	private static final int LEXICAL_CHECKPOINT_MIN_STATEMENTS = 8192;
+	private final boolean lexicalCheckpoints = Boolean.getBoolean("rdf4j.lmdb.experimental.lexicalCheckpoints");
+	/** How long growth waits for other writing transactions to release the views they keep for their mutations. */
+	private static final long IDLE_VIEW_RELEASE_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(1);
 	private volatile long pendingDictionaryCheckpointGeneration;
 	private volatile Thread pendingDictionaryCheckpointThread;
 	// Per-transaction thread locals are cleared with set(null), not remove(): remove() drops the thread's map entry,
@@ -4364,7 +4614,7 @@ class LmdbSailStore implements SailStore {
 	private volatile long namespaceGeneration;
 	private final Object writerOwnerMonitor = new Object();
 	private final IdentityHashMap<WriterLease, Boolean> activeWriterLeases = new IdentityHashMap<>();
-	private Object writerOwner;
+	private volatile Object writerOwner;
 	private int writerOwnerReferences;
 	private final ConcurrentHashMap<Thread, PreparedWriteContext> preparedWriteContexts = new ConcurrentHashMap<>();
 	private volatile Object storeTransactionOwner;
@@ -4534,8 +4784,9 @@ class LmdbSailStore implements SailStore {
 			if (activeWriterLeases.isEmpty()) {
 				return;
 			}
-			if (storeTxnStarted.get() && storeTransactionOwner == attempt.owner) {
-				// A failed cleanup still owns native state. Keep its reservation until that native owner retires.
+			if ((storeTxnStarted.get() && storeTransactionOwner == attempt.owner)
+					|| namespaceTransactionOwner == attempt.owner) {
+				// The outer publication may still have to commit or roll back native work or staged namespaces.
 				return;
 			}
 			retired = activeWriterLeases.keySet()
@@ -4589,7 +4840,7 @@ class LmdbSailStore implements SailStore {
 
 	private final class PublicationContext {
 		private final Object owner;
-		private final WriterLease writerLease;
+		private WriterLease writerLease;
 		private final boolean ownsOwner;
 		private int depth = 1;
 		private boolean changed;
@@ -5437,8 +5688,6 @@ class LmdbSailStore implements SailStore {
 						.append(current.phase)
 						.append(" managed=")
 						.append(current.managed)
-						.append(" admissionClosed=")
-						.append(current.admissionClosed)
 						.append(" growthStarted=")
 						.append(current.growthStarted)
 						.append(" references=")
@@ -5560,7 +5809,64 @@ class LmdbSailStore implements SailStore {
 			throw new LmdbTransactionRetryException("capacity recovery requires a certified internal continuation",
 					null);
 		}
-		mapGrowthCoordinator.certifyEmergency(owner);
+		afterReleasingIdleWriterViews(owner, () -> {
+			mapGrowthCoordinator.certifyEmergency(owner);
+			return null;
+		});
+	}
+
+	@FunctionalInterface
+	private interface GrowthStep<T> {
+		T run() throws IOException;
+	}
+
+	/**
+	 * Runs a growth step that refuses to proceed while another unfinished writing transaction holds a read view, after
+	 * asking those transactions to release the views they only keep for their next mutation. The wait is bounded and
+	 * only continues while every blocking view is being opened, in use by a mutation, or was just released. A view that
+	 * has to stay open fails the step at once.
+	 */
+	private <T> T afterReleasingIdleWriterViews(Object owner, GrowthStep<T> step) throws IOException {
+		long deadline = System.nanoTime() + IDLE_VIEW_RELEASE_TIMEOUT_NANOS;
+		long backoffNanos = TimeUnit.MICROSECONDS.toNanos(20);
+		boolean retriedWithoutBlocker = false;
+		while (true) {
+			try {
+				return step.run();
+			} catch (LmdbTransactionRetryException refused) {
+				List<ReadViewLease> blocking = mapGrowthCoordinator.writerDependentViews();
+				if (blocking.isEmpty()) {
+					// Either the last blocker has just gone, or the refusal has another reason.
+					if (retriedWithoutBlocker) {
+						throw refused;
+					}
+					retriedWithoutBlocker = true;
+					continue;
+				}
+				retriedWithoutBlocker = false;
+				for (ReadViewLease view : blocking) {
+					if (!requestIdleViewRelease(owner, view) && !view.closed) {
+						throw refused;
+					}
+				}
+				if (System.nanoTime() - deadline >= 0 || Thread.currentThread().isInterrupted()) {
+					throw refused;
+				}
+				LockSupport.parkNanos(backoffNanos);
+				backoffNanos = Math.min(backoffNanos * 2, TimeUnit.MILLISECONDS.toNanos(2));
+			}
+		}
+	}
+
+	/** Returns whether the view is or soon may be released. No coordinator lock is held while a connection is asked. */
+	private boolean requestIdleViewRelease(Object owner, ReadViewLease view) {
+		if (view.closed || view.pending) {
+			return true;
+		}
+		ReadAttemptLease attempt = view.writerDependency;
+		return attempt == view.attempt && attempt.owner != owner
+				&& attempt.owner instanceof LmdbStoreConnection connection
+				&& connection.releaseIdleMutationDataset(attempt, view);
 	}
 
 	private MapGrowthAttempt awaitNativeGrowthGrant(MapResizeKind kind, WriterTransaction transaction)
@@ -5852,7 +6158,9 @@ class LmdbSailStore implements SailStore {
 		RetainedFlushPublication retained = new RetainedFlushPublication(context, scope, batch);
 		context.retainedFlush = retained;
 		try {
+			retained.staging = true;
 			retained.coverage = FrozenReplayCoverage.stage(batch);
+			retained.staging = false;
 			FrozenReplayCoverage coverage = retained.coverage;
 			boolean targetsMatch = coverage != null && !coverage.targets().isEmpty() && coverage.acceptsOwner(owner);
 			if (targetsMatch) {
@@ -5872,7 +6180,13 @@ class LmdbSailStore implements SailStore {
 				sinkStoreAccessLock.unlock();
 			}
 			if (retained.eligible) {
+				if (lexicalCheckpoints && owner instanceof LmdbStoreConnection) {
+					retained.frozenAdditions = coverage.frozenAdditionCount();
+				}
 				coverage.releaseAttemptCleanup();
+			} else if (retained.additions != null) {
+				// Re-enter preflight on the already staged graph before considering projected growth.
+				FrozenReplayCoverage.stage(batch);
 			}
 			return retained;
 		} catch (RuntimeException | Error failure) {
@@ -5891,6 +6205,12 @@ class LmdbSailStore implements SailStore {
 		private final SailSource.FlushBatch batch;
 		private final long commitGeneration = tripleStore.getNativeCommitGeneration();
 		private FrozenReplayCoverage coverage;
+		private int frozenAdditions;
+		private boolean staging;
+		private StatementInput.Additions additions;
+		private boolean preparedImportCandidate;
+		private boolean sizePreparedBatch;
+		private long tripleHint;
 		private boolean eligible;
 		private boolean committed;
 		private boolean closed;
@@ -6018,6 +6338,15 @@ class LmdbSailStore implements SailStore {
 			long generation, MapResizeKind kind, long projectedUsedBytes) {
 	}
 
+	// Store-scoped capability. It retains neither the transaction nor its buffered input.
+	private final SailSource.NumericWriteEstimate.Deferred stagedEstimate = (publication, writer) -> {
+		PublicationContext context = publicationContext.get();
+		return context != null && context.owner == writer && context.depth == 1 && !context.failed
+				&& !context.writerLease.closed && context.retainedFlush != null && context.retainedFlush.eligible
+				&& !context.retainedFlush.closed && !context.retainedFlush.committed
+				&& context.retainedFlush.coverage.publicationOwner() == publication;
+	};
+
 	private boolean frozenReplayPublication(Object owner) {
 		PublicationContext context = publicationContext.get();
 		return context != null && context.owner == owner && context.retainedFlush != null
@@ -6084,13 +6413,11 @@ class LmdbSailStore implements SailStore {
 		return temporary;
 	}
 
-	@InternalUseOnly
 	/**
-	 * Grows the native maps for the demand a flush projected at prepare time before that flush starts its first native
-	 * write. Between native transactions a resize needs no abort, so a correctly projected flush is never replayed. The
-	 * retained statement replay stays as the fallback for underestimated demand, and nothing changes while another
-	 * writer or a read view participates.
+	 * Grow before opening a writer using a registered forecast or the certified batch's row count. Underestimates still
+	 * use retained replay. A competing participant prevents speculative resizing.
 	 */
+	@InternalUseOnly
 	void growForProjectedWrite(Object owner) throws SailException {
 		if (!autoGrow) {
 			return;
@@ -6105,34 +6432,71 @@ class LmdbSailStore implements SailStore {
 		}
 		long tripleDemand = mapGrowthCoordinator.unboundProjectedDemand(owner, MapResizeKind.TRIPLE_STORE);
 		long valueDemand = mapGrowthCoordinator.unboundProjectedDemand(owner, MapResizeKind.VALUE_STORE);
-		if (tripleDemand <= 0L && valueDemand <= 0L || !mapGrowthCoordinator.soleParticipant(owner)) {
+		if (!mapGrowthCoordinator.soleParticipant(owner)) {
 			return;
 		}
 		try {
-			long tripleEstimate = Math.max(0L, tripleDemand - tripleStore.occupiedBytes());
-			long valueEstimate = Math.max(0L, valueDemand - valueStore.occupiedBytes());
-			boolean triples = tripleEstimate > 0L && tripleStore.requiresResizeForEstimatedWrite(tripleEstimate);
-			boolean values = valueEstimate > 0L && valueStore.requiresResizeForEstimatedWrite(valueEstimate);
-			if (!triples && !values) {
-				return;
-			}
-			MapGrowthAttempt growth = mapGrowthCoordinator.beginProjectedWrite(owner);
-			if (growth == null) {
-				// A participant appeared after the estimate: keep the retained replay fallback.
-				return;
-			}
-			try (growth) {
-				if (triples) {
-					growth.requestQuiescence(MapResizeKind.TRIPLE_STORE);
-					tripleStore.growMapForEstimatedWrite(tripleEstimate, growth);
+			long tripleEstimate;
+			long valueEstimate;
+			long reserve = tripleStore.projectedIndexReserve();
+			if (tripleDemand > 0L || valueDemand > 0L) {
+				tripleEstimate = Math.max(0L, tripleDemand - tripleStore.occupiedBytes());
+				valueEstimate = Math.max(0L, valueDemand - valueStore.occupiedBytes());
+			} else {
+				if (!frozenReplayPublication(owner)) {
+					return;
 				}
-				if (values) {
-					growth.requestQuiescence(MapResizeKind.VALUE_STORE);
-					valueStore.growMapForEstimatedWrite(valueEstimate, growth);
+				RetainedFlushPublication retained = publicationContext.get().retainedFlush;
+				if (retained.additions == null) {
+					tripleEstimate = reserve;
+					valueEstimate = 0;
+				} else {
+					long rows = retained.additions.rows();
+					tripleEstimate = retained.tripleHint;
+					boolean namedContexts = retained.additions.namedContexts();
+					boolean prepared = retained.preparedImportCandidate && !mayHaveInferred;
+					valueEstimate = prepared ? valueStore.frozenWriteHint(rows, true, namedContexts)
+							: valueStore.ordinaryFrozenWriteHint(rows, bulkOperationSize, namedContexts);
+					// Cached high water is advisory. The native writer still checks every reservation.
+					if (reserve == 0 && !tripleStore.growthLikely(tripleEstimate)
+							&& !valueStore.growthLikely(valueEstimate)) {
+						return;
+					}
+					if (prepared && (!tripleStore.isEmpty() || !valueStore.canStartFreshValueSession())) {
+						valueEstimate = valueStore.ordinaryFrozenWriteHint(rows, bulkOperationSize, namedContexts);
+					} else if (prepared && retained.coverage.frozenAdditionCount() == rows) {
+						// A single prepared batch will know the exact number of distinct terms before native start.
+						retained.sizePreparedBatch = true;
+						valueEstimate = 0L;
+					}
 				}
 			}
+			growForEstimates(owner, Math.max(tripleEstimate, reserve), valueEstimate);
 		} catch (IOException e) {
 			throw new SailException("Unable to grow the LMDB maps for the projected buffered write", e);
+		}
+	}
+
+	private void growForEstimates(Object owner, long tripleEstimate, long valueEstimate) throws IOException {
+		boolean triples = tripleEstimate > 0L && tripleStore.requiresResizeForEstimatedWrite(tripleEstimate);
+		boolean values = valueEstimate > 0L && valueStore.requiresResizeForEstimatedWrite(valueEstimate);
+		if (!triples && !values) {
+			return;
+		}
+		MapGrowthAttempt growth = mapGrowthCoordinator.beginProjectedWrite(owner);
+		if (growth == null) {
+			// A participant appeared after the estimate: keep the retained replay fallback.
+			return;
+		}
+		try (growth) {
+			if (triples) {
+				growth.requestQuiescence(MapResizeKind.TRIPLE_STORE);
+				tripleStore.growMapForEstimatedWrite(tripleEstimate, growth);
+			}
+			if (values) {
+				growth.requestQuiescence(MapResizeKind.VALUE_STORE);
+				valueStore.growMapForEstimatedWrite(valueEstimate, growth);
+			}
 		}
 	}
 
@@ -6149,7 +6513,8 @@ class LmdbSailStore implements SailStore {
 		retained.checkActive();
 		try {
 			if (retained.growth == null) {
-				retained.growth = mapGrowthCoordinator.begin(owner, certificate.generation());
+				retained.growth = afterReleasingIdleWriterViews(owner,
+						() -> mapGrowthCoordinator.beginStatementReplay(owner, certificate.generation()));
 			}
 			MapGrowthAttempt growth = retained.growth;
 			growth.startStatementReplay(certificate.generation());
@@ -6600,6 +6965,20 @@ class LmdbSailStore implements SailStore {
 			// Another connection waits until an initial run import holding the store has completed.
 			awaitInitialRunImport(owner);
 		}
+		// Only the current owner can retain authority without joining the queue. Recheck the hint under
+		// the same monitor and lock order used for promotion and release.
+		if (writerOwner == owner) {
+			synchronized (writerOwnerMonitor) {
+				if (writerOwner == owner) {
+					checkPublicationAdmission(owner);
+					WriterRegistration retained = mapGrowthCoordinator.tryRetainWriter(owner);
+					if (retained != null) {
+						writerOwnerReferences++;
+						return new WriterLease(owner, retained);
+					}
+				}
+			}
+		}
 		WriterRegistration registration = mapGrowthCoordinator.registerWriter(owner);
 		boolean acquired = false;
 		try {
@@ -6739,28 +7118,23 @@ class LmdbSailStore implements SailStore {
 		}
 		publicationGate.lock();
 		try {
-			if (pendingDictionaryCheckpointGeneration == transactionGeneration) {
-				publicationSequence++;
-				pendingDictionaryCheckpointGeneration = 0L;
-				pendingDictionaryCheckpointThread = null;
-				publicationCompleted.signalAll();
+			if (pendingDictionaryCheckpointGeneration != transactionGeneration) {
+				return;
 			}
+			publicationSequence++;
+			pendingDictionaryCheckpointGeneration = 0L;
+			pendingDictionaryCheckpointThread = null;
+			publicationCompleted.signalAll();
 		} finally {
 			publicationGate.unlock();
 		}
+		// Synchronous stores need no background worker until a real checkpoint has left durable work.
+		if (startCleanupOnCheckpoint && valueStore.hasCheckpointRanges()) {
+			asyncValueCleanupCoordinator.start();
+		}
 	}
 
-	private long awaitStablePublication() throws SailException {
-		ensureNamespacePersistenceCertain();
-		// The version is odd from the moment the first publication begins until the last one has been finalized, and
-		// it and the pending checkpoint are volatile. A reader that finds no publication and no checkpoint has
-		// nothing to wait for, and takes no gate to learn that: its caller checks the version it returns, and the
-		// rest of this state, again under the gate before it starts a snapshot.
-		long stable = publicationVersion;
-		if ((stable & 1L) == 0L && pendingDictionaryCheckpointGeneration == 0L) {
-			checkPublicationAdmission();
-			return stable;
-		}
+	private void awaitStablePublication() throws SailException {
 		publicationGate.lock();
 		try {
 			checkPublicationAdmission();
@@ -6777,7 +7151,6 @@ class LmdbSailStore implements SailStore {
 				}
 				checkPublicationAdmission();
 			}
-			return publicationVersion;
 		} finally {
 			publicationGate.unlock();
 		}
@@ -6846,12 +7219,17 @@ class LmdbSailStore implements SailStore {
 			// Check this self-deadlock boundary before growth admission can wait for the same writer to finish.
 			throw retryDictionaryCheckpointAdmission();
 		}
-		ReadViewLease growthLease = mapGrowthCoordinator.registerView(observer, readAttempt, currentWriterOwner());
-		boolean handedOff = false;
-		try {
-			int straddled = 0;
-			while (true) {
-				long expectedPublicationVersion = awaitStablePublication();
+		int straddled = 0;
+		while (true) {
+			ReadViewLease growthLease = mapGrowthCoordinator.registerView(observer, readAttempt, currentWriterOwner(),
+					true);
+			if (growthLease == null) {
+				awaitStablePublication();
+				continue;
+			}
+			long expectedPublicationVersion = publicationVersion;
+			boolean handedOff = false;
+			try {
 				// Both native snapshots must belong to one publication. Normally the reader proves that afterwards:
 				// it starts them without the gate and keeps them only if the publication sequence did not move
 				// meanwhile. A reader that keeps losing to publications falls back to excluding them with the gate.
@@ -6925,10 +7303,10 @@ class LmdbSailStore implements SailStore {
 				} catch (IOException e) {
 					throw new SailException("Unable to admit an LMDB read snapshot", e);
 				}
-			}
-		} finally {
-			if (!handedOff) {
-				growthLease.release();
+			} finally {
+				if (!handedOff) {
+					growthLease.release();
+				}
 			}
 		}
 	}
@@ -7168,8 +7546,10 @@ class LmdbSailStore implements SailStore {
 			boolean disposableCleanup = asyncValueCleanup && temporaryOverflow;
 			retirementCoordinator = disposableCleanup ? new ValueRetirementCoordinator.Disposable()
 					: new ValueRetirementCoordinator.Durable(valueStore);
-			if (!disposableCleanup
-					&& (asyncValueCleanup || AsyncValueRetirementCoordinator.hasSpool(dataDir.toPath()))) {
+			boolean startCleanup = asyncValueCleanup || valueStore.hasCheckpointRanges()
+					|| AsyncValueRetirementCoordinator.hasSpool(dataDir.toPath());
+			startCleanupOnCheckpoint = !startCleanup && lexicalCheckpoints && !disposableCleanup;
+			if (!disposableCleanup && (startCleanup || startCleanupOnCheckpoint)) {
 				asyncValueCleanupCoordinator = new AsyncValueRetirementCoordinator(dataDir.toPath(), config, valueStore,
 						new AsyncValueRetirementCoordinator.Processor() {
 							@Override
@@ -7231,7 +7611,7 @@ class LmdbSailStore implements SailStore {
 			return;
 		}
 		postReadyStatus = "RUNNING";
-		if (asyncValueCleanupCoordinator != null) {
+		if (asyncValueCleanupCoordinator != null && !startCleanupOnCheckpoint) {
 			asyncValueCleanupCoordinator.start();
 		}
 		// Handed over only now: a pending scheduling tells a new store's committers that the housekeeping below will
@@ -7426,7 +7806,7 @@ class LmdbSailStore implements SailStore {
 
 	long createOnlineSnapshot(Path targetDir, boolean compact, Runnable afterTransactionIdCaptured) throws IOException {
 		// Keep this non-replayable copy pending through growth admission, before the sink/native barriers.
-		ReadViewLease admission = mapGrowthCoordinator.registerView(null, null, null);
+		ReadViewLease admission = mapGrowthCoordinator.registerView(null, null, null, false);
 		try {
 			sinkStoreAccessLock.lock();
 			try {
@@ -7728,28 +8108,43 @@ class LmdbSailStore implements SailStore {
 		return estimatorConfig;
 	}
 
+	private Throwable rollbackNativeStores() {
+		Throwable failure = null;
+		try {
+			valueStore.rollback(storeNativeTransaction);
+		} catch (Throwable cleanupFailure) {
+			failure = cleanupFailure;
+		}
+		try {
+			if (multiThreadingActive) {
+				rollbackAsyncTransaction();
+				if (asyncRollbackException != null) {
+					throw new SailException("Failed to abort the asynchronous TripleStore transaction",
+							asyncRollbackException);
+				}
+			} else {
+				tripleStore.rollback(storeNativeTransaction);
+			}
+		} catch (Throwable cleanupFailure) {
+			failure = retainRollbackFailure(failure, cleanupFailure);
+		}
+		return failure;
+	}
+
+	private static void throwRollbackFailure(Throwable failure) {
+		if (failure != null) {
+			logger.warn("Failed to rollback LMDB transaction", failure);
+			if (failure instanceof Error error) {
+				throw error;
+			}
+			throw failure instanceof SailException sailException ? sailException : new SailException(failure);
+		}
+	}
+
 	void rollback() throws SailException {
 		sinkStoreAccessLock.lock();
 		try {
-			Throwable failure = null;
-			try {
-				valueStore.rollback(storeNativeTransaction);
-			} catch (Throwable cleanupFailure) {
-				failure = cleanupFailure;
-			}
-			try {
-				if (multiThreadingActive) {
-					rollbackAsyncTransaction();
-					if (asyncRollbackException != null) {
-						throw new SailException("Failed to abort the asynchronous TripleStore transaction",
-								asyncRollbackException);
-					}
-				} else {
-					tripleStore.rollback(storeNativeTransaction);
-				}
-			} catch (Throwable cleanupFailure) {
-				failure = retainRollbackFailure(failure, cleanupFailure);
-			}
+			Throwable failure = rollbackNativeStores();
 			try {
 				restorePublishedNamespaces();
 			} catch (Throwable cleanupFailure) {
@@ -7764,13 +8159,7 @@ class LmdbSailStore implements SailStore {
 			} catch (Throwable cleanupFailure) {
 				failure = retainRollbackFailure(failure, cleanupFailure);
 			}
-			if (failure != null) {
-				logger.warn("Failed to rollback LMDB transaction", failure);
-				if (failure instanceof Error error) {
-					throw error;
-				}
-				throw failure instanceof SailException sailException ? sailException : new SailException(failure);
-			}
+			throwRollbackFailure(failure);
 		} finally {
 			if (dictionaryCommitSucceeded) {
 				valueStore.commitFreshValueTransaction(freshValueSession);
@@ -7901,6 +8290,16 @@ class LmdbSailStore implements SailStore {
 			PublicationContext context = publicationContext.get();
 			if (failPublication && context != null && context.owner == owner) {
 				context.fail();
+			}
+			// A buffered connection can finish without ever preparing a native writer. Its branch and
+			// producer still retire in rollbackInternal, but there is no physical attempt to abort here.
+			if (owner instanceof LmdbStoreConnection && !storeTxnStarted.get() && storeTransactionOwner == null
+					&& namespaceTransactionOwner == null && storeReplayDecision == null
+					&& storeNativeTransaction == null && !multiThreadingActive) {
+				// Both stores still receive logical rollback with fresh cleanup tickets. Leave shared
+				// bookkeeping alone because another writer may already be preparing its attempt.
+				throwRollbackFailure(rollbackNativeStores());
+				return;
 			}
 			if ((storeTxnStarted.get() && storeTransactionOwner != owner)
 					|| (namespaceTransactionOwner != null && namespaceTransactionOwner != owner)) {
@@ -8497,6 +8896,7 @@ class LmdbSailStore implements SailStore {
 				}
 				ownsCompletion = true;
 				int maximum = asyncValueCleanupCoordinator.batchSize();
+				boolean checkpoint = ids == null && valueStore.hasCheckpointRanges();
 				if (ids == null) {
 					if (valueStore.hasCleanupValueProtection()) {
 						// One escaped lazy value can retain every later dictionary epoch. Do not create an
@@ -8510,26 +8910,39 @@ class LmdbSailStore implements SailStore {
 					if (retired == RetirementDrain.PROGRESSED) {
 						return true;
 					}
-					int visited = valueStore.reclaimPersistedUnusedIdsBatch(maximum);
-					if (visited > 0) {
-						valueCleanupMaintenanceCommits.incrementAndGet();
+					if (!checkpoint) {
+						int visited = valueStore.reclaimPersistedUnusedIdsBatch(maximum);
+						if (visited > 0) {
+							valueCleanupMaintenanceCommits.incrementAndGet();
+						}
+						return valueStore.lastBoundedUnusedReclamationMadeProgress();
 					}
-					return valueStore.lastBoundedUnusedReclamationMadeProgress();
 				}
 				WriterTransaction transaction = new WriterTransaction();
 				try {
-					valueStore.startTransaction(true, transaction);
-					if (!identity.isCurrent()) {
+					if (checkpoint) {
+						valueStore.startCheckpointCleanup(transaction);
+					} else {
+						valueStore.startTransaction(true, transaction);
+					}
+					if (!checkpoint && !identity.isCurrent()) {
 						// Recheck under the owning Sail's publication coordination. An incarnation change
 						// before acquisition invalidates the whole old batch, even if it passed queue inspection.
 						valueStore.rollback(transaction);
 						return true;
 					}
 					Set<Long> roots = new HashSet<>();
-					for (int i = 0; i < size; i++) {
-						roots.add(ids[i]);
+					if (checkpoint) {
+						if (!valueStore.collectCheckpointCandidates(roots, maximum)) {
+							valueStore.rollback(transaction);
+							return false;
+						}
+					} else {
+						for (int i = 0; i < size; i++) {
+							roots.add(ids[i]);
+						}
 					}
-					if (asyncValueCleanup && !valueStore.hasCleanupValueProtection()) {
+					if (checkpoint || asyncValueCleanup && !valueStore.hasCleanupValueProtection()) {
 						// Clear any legacy intent for exactly these guarded IDs in this same transaction. An older
 						// durable intent must not survive a direct retirement and eventual numeric-ID recycling.
 						valueStore.removeAsyncRetiredIds(roots);
@@ -9735,6 +10148,23 @@ class LmdbSailStore implements SailStore {
 		return new LmdbSailSource(false, writerOwner);
 	}
 
+	/** Recheck after writer admission, before borrowing the connection's private inputs. */
+	boolean canBorrowAdditions(Object owner) {
+		if (currentWriterOwner() != owner || publicationContext.get() != null || storeTxnStarted.get()
+				|| namespaceTransactionOwner != null || storeReplayDecision != null
+				|| !tripleStore.hasPrivateWriteCapacity()) {
+			return false;
+		}
+		// Prepare publishes nothing. Honor the admission checks without starting a publication epoch.
+		publicationGate.lock();
+		try {
+			checkPublicationAdmission(owner);
+			return !publicationFinalizing && activePublications == 0 && (publicationVersion & 1L) == 0;
+		} finally {
+			publicationGate.unlock();
+		}
+	}
+
 	TripleStore getTripleStore() {
 		return tripleStore;
 	}
@@ -10415,10 +10845,14 @@ class LmdbSailStore implements SailStore {
 	private static final class SourceWriterOwner {
 	}
 
+	private static boolean freshImportEligible(boolean explicit, IsolationLevel level) {
+		return explicit && (IsolationLevels.NONE.equals(level) || IsolationLevels.READ_COMMITTED.equals(level));
+	}
+
 	private final class LmdbSailSource extends BackingSailSource {
 		@Override
 		public boolean requiresWriteCoordination() {
-			// A write must be sized against the mapped files, and may have to grow them, before it is published.
+			// Writer ownership and map growth must be coordinated even when the input is replayable.
 			return true;
 		}
 
@@ -10521,6 +10955,17 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		protected boolean canDeferFrozenPreflight(Object writer) {
+			if (!autoGrow || !(writer instanceof LmdbStoreConnection connection) || !connection.hasFrozenWriteBatch()
+					|| !belongsTo(LmdbSailStore.this, writer) || currentWriterOwner() != writer) {
+				return false;
+			}
+			PublicationContext context = publicationContext.get();
+			return context == null || context.owner == writer && context.depth == 1 && !context.failed
+					&& !context.writerLease.closed && context.retainedFlush != null && context.retainedFlush.staging;
+		}
+
+		@Override
 		public boolean supportsStreamingWritePreflight() {
 			return true;
 		}
@@ -10537,9 +10982,70 @@ class LmdbSailStore implements SailStore {
 				input.validate();
 				return SailSource.NumericWriteEstimate.EMPTY;
 			}
+			if (autoGrow && input.hasStatements() && currentWriterOwner() instanceof LmdbStoreConnection owner
+					&& owner.hasFrozenWriteBatch() && belongsTo(LmdbSailStore.this, owner)) {
+				// Prepare and staging precede certification. A deferred registration retains the writer but
+				// cannot mask an ineligible graph when preflight re-enters before terminal application.
+				PublicationContext context = publicationContext.get();
+				if (context == null || frozenReplayPublication(owner)) {
+					input.validate();
+					return SailSource.NumericWriteEstimate.DEFERRED;
+				}
+				// Explicit and inferred sources sharing a dictionary need their combined lexical
+				// forecast before either writer starts. Preserve that forecast at staging.
+				if (context.retainedFlush != null && context.retainedFlush.staging
+						&& statementContributors.size() == 1) {
+					RetainedFlushPublication retained = context.retainedFlush;
+					retained.additions = input.knownAdditions();
+					LmdbStoreConnection.WriteAttempt attempt = owner.writeAttempt();
+					retained.preparedImportCandidate = preparedStatementBatchesEnabled
+							&& retained.additions.rows() >= PREPARED_BATCH_MIN_STATEMENTS
+							&& attempt != null && attempt.isolation() != IsolationLevels.NONE
+							&& statementContributors.iterator().next() instanceof LmdbSailSource source
+							&& freshImportEligible(source.explicit, attempt.isolation());
+					// Compute only numeric demand here. The input and its metadata belong to this preflight.
+					SailSource.WritePreflight metadata = input.metadata();
+					retained.tripleHint = tripleStore.estimateWriteBytes(retained.additions.rows(), metadata);
+					if (metadata.hasChanges()) {
+						retained.tripleHint = LmdbUtil.saturatedAdd(retained.tripleHint,
+								namespaceStore.estimateEncodedSnapshotBytes(metadata));
+					}
+					input.validate();
+					return stagedEstimate;
+				}
+			}
 			SailSource.WritePreflight metadata = input.metadata();
+			// Never replace the native reservation or replay journal. Only the value-map forecast is sampled,
+			// for one frozen connection input. Triple-map demand uses the complete deduplicated count.
+			int additions = autoGrow && !storeTxnStarted.get() && currentWriterOwner() instanceof LmdbStoreConnection
+					&& !metadata.hasChanges() ? input.frozenAdditionCount() : -1;
+			// A smaller input cannot be dispatched as a prepared import. Avoid opening the empty-store
+			// probes solely to discard their result after preflight.
+			boolean fresh = (additions < 0 || additions >= PREPARED_BATCH_MIN_STATEMENTS)
+					&& shouldProjectPreparedImport(statementContributors);
+			if (additions > 0) {
+				try {
+					LmdbStoreConnection owner = (LmdbStoreConnection) currentWriterOwner();
+					LmdbStoreConnection.WriteAttempt attempt = owner.writeAttempt();
+					// A checkpoint-free ordinary SERIALIZABLE flush still reserves and validates each native
+					// value batch. Do not extrapolate a separate fresh-import structural footprint here.
+					boolean projectsFreshImport = fresh && (attempt == null
+							|| !IsolationLevels.SERIALIZABLE.equals(attempt.isolation()));
+					int ordinaryRows = additions < PREPARED_BATCH_MIN_STATEMENTS || fresh && !projectsFreshImport
+							? Math.min(additions, bulkOperationSize)
+							: 0;
+					long sampled = valueStore.sampleWriteBytes(input, additions, projectsFreshImport, ordinaryRows);
+					if (sampled >= 0L) {
+						long triples = tripleStore.estimateWriteBytes(additions, metadata);
+						input.validate();
+						return new LmdbNumericWriteEstimate(triples, sampled, 0L, false, false);
+					}
+				} catch (IOException failure) {
+					throw new SailException("Unable to sample buffered LMDB dictionary capacity", failure);
+				}
+			}
 			long[] statementCount = new long[1];
-			ValueStore.PreparedWriteProjection preparedProjection = shouldProjectPreparedImport(statementContributors)
+			ValueStore.PreparedWriteProjection preparedProjection = fresh
 					? valueStore.new PreparedWriteProjection()
 					: null;
 			long valueDelta = valueStore.estimateWriteBytes(input, statement -> {
@@ -10626,7 +11132,7 @@ class LmdbSailStore implements SailStore {
 		public SailSource.WriteWarning beginWriteWarning(Object requestedOwner) throws SailException {
 			Object owner = writeOwner(requestedOwner);
 			try {
-				MapGrowthAttempt warning = beginMapGrowthWarning(owner);
+				MapGrowthAttempt warning = mapGrowthCoordinator.beginBufferedWarning(owner);
 				if (warning == null) {
 					return SailSource.WriteWarning.inactive();
 				}
@@ -10705,8 +11211,9 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public SailSource.WritePreflightScope beginWritePreflight(SailSource.NumericWriteEstimate estimate,
 				Object requestedOwner) throws SailException {
-			if (estimate == SailSource.NumericWriteEstimate.EMPTY) {
-				// Read-only validation retains its logical owner, but does not create native capacity demand.
+			if (estimate == SailSource.NumericWriteEstimate.EMPTY
+					|| estimate instanceof SailSource.NumericWriteEstimate.Deferred) {
+				// Retain logical ownership without registering a native capacity forecast.
 				return super.beginWritePreflight(estimate, requestedOwner);
 			}
 			if (!(estimate instanceof LmdbNumericWriteEstimate numericEstimate)) {
@@ -10952,8 +11459,7 @@ class LmdbSailStore implements SailStore {
 			this.directWriterOwner = sourceWriterOwner;
 			this.explicit = explicit;
 			this.freshImportEligible = !(requestedWriterOwner instanceof PrivateModelWriterOwner)
-					&& explicit && level != null
-					&& (IsolationLevels.NONE.equals(level) || IsolationLevels.READ_COMMITTED.equals(level));
+					&& freshImportEligible(explicit, level);
 			this.adaptiveBulkWrites = bulkOperationSize > 0 && sketchBasedJoinEstimator == null
 					&& level != null && IsolationLevels.NONE.isCompatibleWith(level);
 			this.fixedWriterOwner = requestedWriterOwner;
@@ -10993,6 +11499,15 @@ class LmdbSailStore implements SailStore {
 			checkWriteAttemptAdmission();
 			PublicationContext publication = publicationContext.get();
 			Object owner = writerOwner();
+			if (publication != null && publication.owner == owner && !publication.writerLease.closed
+					&& owner instanceof LmdbStoreConnection connection) {
+				// The publication lease prevents detachment of this transaction's admitted producer.
+				// Direct sinks still need to recheck ownership after acquiring their own lease below.
+				ReadAttemptLease generation = connection.valueCleanupGeneration();
+				if (generation != null && generation.cleanupProducerAdmitted()) {
+					return;
+				}
+			}
 			while (true) {
 				// This fallback is deliberately nonblocking: direct sinks may already retain a snapshot/publication.
 				admitValueCleanupProducer(owner, false);
@@ -11595,6 +12110,29 @@ class LmdbSailStore implements SailStore {
 		private long approveAllBulk(Iterable<? extends Statement> approved, Resource... overrideContexts) {
 			Statement last = null;
 
+			PublicationContext publication = publicationContext.get();
+			if (publication != null && publication.retainedFlush != null && publication.retainedFlush.sizePreparedBatch
+					&& publication.owner == writerOwner() && explicit && overrideContexts.length == 0
+					&& approved instanceof Collection<?> rows
+					&& rows.size() == publication.retainedFlush.additions.rows() && !storeTxnStarted.get()) {
+				// This publication already holds writer authority. Build once, before entering a native continuation,
+				// so remapping can release the model read lock and the normal approval can reuse the same batch.
+				checkWriteAttemptAdmission();
+				PreparedStatementBatch batch = preparedBatch(approved, overrideContexts, rows.size());
+				if (batch != null) {
+					publication.retainedFlush.sizePreparedBatch = false;
+					long hint = valueStore.preparedValueHint(batch.values().length);
+					if (valueStore.growthLikely(hint)) {
+						try (var suspension = SailWriteContinuation.suspend(sinkStoreAccessLock)) {
+							growForEstimates(publication.owner, 0L, hint);
+						} catch (IOException e) {
+							throw new SailException("Unable to grow the LMDB dictionary for the prepared import", e);
+						}
+					}
+					approved = batch;
+				}
+			}
+
 			acquireMutationStoreAccess();
 			try (SailWriteContinuation.Scope continuation = beginNativeContinuation()) {
 				// A supplied set fitting one configured operation has no later batch to overlap with ingestion.
@@ -11605,6 +12143,12 @@ class LmdbSailStore implements SailStore {
 				if (prepared == null) {
 					invalidateFreshValueSession();
 				}
+				boolean lexicalPrefix = lexicalCheckpoints && explicit && !storeTxnStarted.get()
+						&& remainingHint >= LEXICAL_CHECKPOINT_MIN_STATEMENTS && overrideContexts.length == 0
+						&& prepared == null && pendingPreparedApprovals == null && pendingBulkAdd == null
+						&& pendingFreshValueBatches.isEmpty() && namespaceTransactionOwner == null
+						&& frozenReplayPublication(writerOwner())
+						&& publicationContext.get().retainedFlush.frozenAdditions == remainingHint;
 				startTransaction(remainingHint > bulkOperationSize);
 				flushPendingBulkAdd();
 				if (prepared != null) {
@@ -11617,6 +12161,10 @@ class LmdbSailStore implements SailStore {
 				// Predicate and context ids resolved by earlier batches of this approval stay valid for the whole
 				// native lineage: an in-place resize commits them and every abort unwinds out of this method.
 				BatchValueCache resolved = new BatchValueCache();
+				if (lexicalPrefix && freshValueSession == null) {
+					resolved.lexicalWriter = storeNativeTransaction;
+				}
+				resolved.statementHint = remainingHint;
 
 				for (Iterator<? extends Statement> statements = approved.iterator(); statements.hasNext();) {
 					Statement statement = statements.next();
@@ -12035,13 +12583,15 @@ class LmdbSailStore implements SailStore {
 				storeNativeTransaction = null;
 			}
 			if (storeReplayDecision == null) {
-				storeReplayDecision = tripleStore.prepareReplayDecision();
-				storeReplayDecisionOwner = owner;
-				if (nativeCheckpoints) {
-					storeReplayDecision = storeReplayDecision.forNativeCheckpoints();
-				} else if (frozenReplayPublication(owner)) {
-					storeReplayDecision = storeReplayDecision.forFrozenReplay();
+				if (!nativeCheckpoints && frozenReplayPublication(owner)) {
+					storeReplayDecision = tripleStore.frozenReplayDecision();
+				} else {
+					storeReplayDecision = tripleStore.prepareReplayDecision();
+					if (nativeCheckpoints) {
+						storeReplayDecision = storeReplayDecision.forNativeCheckpoints();
+					}
 				}
+				storeReplayDecisionOwner = owner;
 				if (storeNativeTransaction == null) {
 					storeNativeTransaction = new WriterTransaction();
 				}
@@ -12156,6 +12706,8 @@ class LmdbSailStore implements SailStore {
 
 		/** Dictionary ids already resolved earlier within one bulk approval's native lineage. */
 		private static final class BatchValueCache {
+			private WriterTransaction lexicalWriter;
+			private int statementHint;
 			private final HashMap<IRI, Long> predicates = new HashMap<>();
 			private final HashMap<Resource, Long> contexts = new HashMap<>();
 		}
@@ -12231,8 +12783,25 @@ class LmdbSailStore implements SailStore {
 					}
 				}
 			}
-			if (!storeFreshNoneValues(values, ids, valueCount)) {
-				valueStore.storeValues(values, ids, valueCount);
+			if (resolved.lexicalWriter != null) {
+				// Triple terms have independently readable dictionary indexes. No part of a batch containing
+				// such a term, nor any subsequent batch in this lineage, may be checkpointed early.
+				for (int i = 0; i < valueCount; i++) {
+					if (values[i].isTripleTerm()) {
+						resolved.lexicalWriter = null;
+						break;
+					}
+				}
+			}
+			if (resolved.lexicalWriter != null) {
+				valueStore.storeLexicalPrefix(values, ids, valueCount, resolved.lexicalWriter);
+			} else if (!storeFreshNoneValues(values, ids, valueCount)) {
+				if (resolved.statementHint > 0) {
+					valueStore.storeBatchValues(values, ids, valueCount, batch.size, resolved.statementHint);
+					resolved.statementHint = 0;
+				} else {
+					valueStore.storeValues(values, ids, valueCount);
+				}
 			}
 			for (int i = 0; i < batch.size; i++) {
 				Statement statement = batch.statements[i];
@@ -12727,6 +13296,12 @@ class LmdbSailStore implements SailStore {
 					awaitGrowthEnd(token);
 					// Reacquire physical ownership before restoring Java locks needed by competing publications.
 					controller.acquireMutationLease();
+					// Parking also retired the outer publication's lease. The sink releases its own at flush,
+					// but no other owner may finalize the resumed work before the outer scope closes.
+					PublicationContext publication = publicationContext.get();
+					if (publication != null && publication.owner == state.owner && publication.writerLease.closed) {
+						publication.writerLease = acquireWriterLease(state.owner);
+					}
 				}
 			} finally {
 				state.parked = false;

@@ -564,6 +564,7 @@ class TripleStore implements Closeable {
 	private final int namespacesDbi;
 	private int pageSize;
 	private final boolean autoGrow;
+	private final boolean maintainIndexReserve;
 	private final MapGrowthPolicy growthPolicy;
 	private final boolean pageWalkingEstimatorEnabled;
 	private volatile long mapSize;
@@ -705,6 +706,7 @@ class TripleStore implements Closeable {
 		boolean forceSync = config.getForceSync();
 		boolean noReadahead = config.getNoReadahead();
 		this.autoGrow = config.getAutoGrow();
+		this.maintainIndexReserve = autoGrow && config.getTripleDBSize() >= (512L << 20);
 		this.growthPolicy = new MapGrowthPolicy(config.getMapGrowthThreshold());
 		this.pageWalkingEstimatorEnabled = config.getPageCardinalityEstimator()
 				&& !Boolean.getBoolean(DISABLE_PAGE_WALKING_ESTIMATOR_PROPERTY);
@@ -6282,12 +6284,33 @@ class TripleStore implements Closeable {
 		}
 	}
 
+	/** Active and online-build indexes share one map. Ignore reusable pages pinned by old readers. */
+	private long indexReserve(long mib) {
+		return (mib << 20) * (indexes.size() + stagingIndexes.size());
+	}
+
+	boolean hasPrivateWriteCapacity() {
+		return autoGrow && mapSize - committedHighWaterBytes >= indexReserve(100);
+	}
+
+	long projectedIndexReserve() {
+		if (!maintainIndexReserve || committedHighWaterBytes == Long.MAX_VALUE) {
+			return 0;
+		}
+		long reserve = indexReserve(110);
+		return mapSize - committedHighWaterBytes < reserve ? reserve : 0;
+	}
+
 	long mapSizeBytes() {
 		return mapSize;
 	}
 
 	boolean retainsGrowthReserve() throws IOException {
 		return growthPolicy.retainsGrowthReserve(mapSize, occupiedBytes());
+	}
+
+	boolean growthLikely(long estimatedBytes) {
+		return growthPolicy.requiresGrowth(mapSize, committedHighWaterBytes, estimatedBytes);
 	}
 
 	long committedHighWaterBytes() {
@@ -8328,6 +8351,10 @@ class TripleStore implements Closeable {
 
 	public void startTransaction() throws IOException {
 		startTransaction(prepareReplayDecision());
+	}
+
+	TxnReplayPolicy.Decision frozenReplayDecision() {
+		return TxnReplayPolicy.Decision.frozenReplay(replayPolicy);
 	}
 
 	TxnReplayPolicy.Decision prepareReplayDecision() {

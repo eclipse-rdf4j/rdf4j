@@ -71,6 +71,14 @@ public class SnapshotSailStore implements SailStore {
 				(level, observe) -> datasetInSnapshot(true, level, observe), this::retainSerializableHistory);
 	}
 
+	/**
+	 * Closing one observer can need the shared root lock while its sibling still pins the backing dataset. Take that
+	 * lock before detaching either observer, or leave both for the prepared publisher to release itself.
+	 */
+	SailClosable tryLockForDatasetRelease() {
+		return snapshotAcquisition.tryLock() ? snapshotAcquisition::unlock : null;
+	}
+
 	@Override
 	public void prepareDataset(IsolationLevel level) {
 		backingStore.prepareDataset(level);
