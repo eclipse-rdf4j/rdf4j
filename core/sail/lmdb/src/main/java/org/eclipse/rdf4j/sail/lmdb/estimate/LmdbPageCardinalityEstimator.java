@@ -249,7 +249,7 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 	private boolean closed;
 	private IndexConfiguration indexConfiguration;
 
-	/** File-channel fallback constructor, retained for compatibility and standalone tests. */
+	/** File-read fallback constructor, retained for compatibility and standalone tests. */
 	public LmdbPageCardinalityEstimator(File dataMdbFile) throws IOException {
 		this(dataMdbFile, 0L);
 	}
