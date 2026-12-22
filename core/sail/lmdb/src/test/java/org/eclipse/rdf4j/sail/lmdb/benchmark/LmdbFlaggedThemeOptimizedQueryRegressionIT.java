@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.queryrender.sparql.TupleExprIRRenderer;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.util.RDFInserter;
+import org.eclipse.rdf4j.sail.lmdb.LmdbPlannerAwait;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Disabled;
@@ -113,6 +114,10 @@ class LmdbFlaggedThemeOptimizedQueryRegressionIT {
 			LmdbStore store = new LmdbStore(preparedStore.storeDirectory().toFile(), ConfigUtil.createConfig());
 			SailRepository repository = new SailRepository(store);
 			try {
+				// The reopened store loads its persisted statistics on its own thread. A plan made before that is
+				// priced without them, and this test is about the plan that is priced with them.
+				repository.init();
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 				OptimizerSnapshot snapshot = explainOptimized(repository, expectation(Theme.HIGHLY_CONNECTED, 10));
 				String plan = snapshot.plan();
 				String renderedQuery = snapshot.renderedQuery();

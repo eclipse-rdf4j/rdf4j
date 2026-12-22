@@ -62,6 +62,10 @@ class LmdbNativeRuntimePlanSiteBoundTest {
 		SailRepository large = repository(new File(directory, "large"), 4000);
 		try {
 			String query = ThemeQueryCatalog.queryFor(Theme.REAL_ESTATE, 4);
+			// The plan of irAggregate, and with it the number of its access sites, depends on whether the store has
+			// published its Frontier statistics (13 entries) or not yet (14). Both stores have to be in the same state.
+			LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured((LmdbStore) small.getSail());
+			LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured((LmdbStore) large.getSail());
 			for (String route : ROUTES) {
 				String smallPlan = executed(small, query, route);
 				String largePlan = executed(large, query, route);
