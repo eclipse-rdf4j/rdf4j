@@ -112,6 +112,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return anchors.bytes();
 	}
 
+	void recordAnchorLayout(LmdbLexicalAnchors.Layout layout) {
+		anchors.recordLayout(layout);
+	}
+
 	int incompleteBuckets() {
 		return anchors.incompleteBuckets();
 	}

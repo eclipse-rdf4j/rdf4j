@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.ToIntFunction;
 
@@ -75,6 +76,36 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 		}
 		return count;
+	}
+
+	// Published layout only. Each posting event occupies one position, even if another
+	// feature or worker also recorded the same object. Array bytes include slack.
+	static final class Layout {
+		long groups;
+		long events;
+		long packedSegments;
+		long packedBytes;
+		long arrayBytes;
+		long slackBytes;
+	}
+
+	void recordLayout(Layout layout) {
+		layout.groups += groups.size();
+		for (var head : groups.values()) {
+			for (var part = head; part != null; part = part.next) {
+				if (Thread.currentThread().isInterrupted()) {
+					throw new CancellationException("lexical publication interrupted");
+				}
+				layout.events += part.size;
+				if (part.packed != null) {
+					layout.packedSegments++;
+					layout.packedBytes += part.packed.length;
+				} else {
+					layout.arrayBytes += (long) part.ids.length * Integer.BYTES;
+					layout.slackBytes += (long) (part.ids.length - part.size) * Integer.BYTES;
+				}
+			}
+		}
 	}
 
 	boolean empty() {

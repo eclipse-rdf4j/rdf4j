@@ -56,6 +56,12 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		return trigrams == null ? 0 : trigrams.anchorBytes();
 	}
 
+	void recordAnchorLayout(LmdbLexicalAnchors.Layout layout) {
+		if (trigrams != null) {
+			trigrams.recordAnchorLayout(layout);
+		}
+	}
+
 	int incompleteBuckets() {
 		return trigrams == null ? 0 : trigrams.incompleteBuckets();
 	}

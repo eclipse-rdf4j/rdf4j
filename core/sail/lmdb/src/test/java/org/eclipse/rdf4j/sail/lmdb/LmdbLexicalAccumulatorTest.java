@@ -404,6 +404,33 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void packedLayoutReconcilesArraySlackAndReservations() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var worker = new LmdbLexicalAnchors(account);
+				var published = new LmdbLexicalAnchors(account)) {
+			char[] word = "abcde".toCharArray();
+			for (int i = 0; i < 2049; i++) {
+				worker.add(((long) i << 8) + 9, word, word.length);
+			}
+			worker.sealWorker();
+			published.absorbWorker(worker);
+			var layout = new LmdbLexicalAnchors.Layout();
+			worker.recordLayout(layout);
+			assertEquals(0, layout.events);
+			published.recordLayout(layout);
+			assertEquals(1, layout.groups);
+			assertEquals(2049, layout.events);
+			assertEquals(1, layout.packedSegments);
+			assertEquals(6656, layout.packedBytes);
+			assertEquals(8192, layout.arrayBytes);
+			assertEquals(8188, layout.slackBytes);
+			assertEquals(layout.packedBytes + layout.arrayBytes + 2 * 256, published.bytes());
+			assertEquals(published.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void fullAnchorSegmentsRetainEveryOffsetWithinBudget() {
 		var account = new LmdbAdjacencyMemoryAccount(60000);
 		String[] words = new String[1 << 14];

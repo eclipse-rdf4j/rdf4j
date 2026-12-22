@@ -1065,6 +1065,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long missingBlocks = 0;
 		long incompleteBuckets = 0;
 		long anchorBytes = 0;
+		var layout = new LmdbLexicalAnchors.Layout();
 		for (Fragment f : fragments) {
 			if (f != null) {
 				f.offset = 0;
@@ -1120,6 +1121,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 							missingBlocks += domain.characters.missingBlocks();
 							incompleteBuckets += domain.characters.incompleteBuckets();
 							anchorBytes += domain.characters.anchorBytes();
+							if (logger.isInfoEnabled()) {
+								domain.characters.recordAnchorLayout(layout);
+							}
 						}
 						domain.bytes += domain.characters.bytes();
 						table.bytes += domain.characters.bytes();
@@ -1180,7 +1184,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				+ "dictionaryReads={} inlineReads={} repeats={} seeks={} advances={} firstMillis={} lastMillis={} "
 				+ "workerMillis={} cpuMillis={} scratchBytes={} retainedBytes={} refusals={} discarded={} peakActive={} installedEligible={} "
 				+ "scanPages={} scanBytes={} anchorCoverage={}/{} trigramIndexes={} missingBlocks={} anchorBytes={} "
-				+ "incompleteBuckets={} searchHeapRefusals={} searchBudgetRefusals={} literalRows={}",
+				+ "incompleteBuckets={} searchHeapRefusals={} searchBudgetRefusals={} "
+				+ "anchorGroups={} anchorEvents={} anchorPackedSegments={} anchorPackedBytes={} anchorArrayBytes={} "
+				+ "anchorSlackBytes={} literalRows={}",
 				launched, pages, processed, eligible, installed, domains, keys, dictionary, inline, repeated, seeks,
 				advances, firstWork == 0 ? 0 : millis(firstWork - start), lastWork == 0 ? 0 : millis(lastWork - start),
 				millis(workerNanos), millis(workerCpu), scratch, table == null ? 0 : table.bytes, refusals,
@@ -1188,7 +1194,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes,
 				anchorCoverage, LmdbLexicalAnchors.ALL, trigramIndexes, missingBlocks, anchorBytes, incompleteBuckets,
 				account.searchHeapRefusals() - initialSearchHeapRefusals,
-				account.searchBudgetRefusals() - initialSearchBudgetRefusals, literalRows);
+				account.searchBudgetRefusals() - initialSearchBudgetRefusals,
+				layout.groups, layout.events, layout.packedSegments, layout.packedBytes, layout.arrayBytes,
+				layout.slackBytes, literalRows);
 	}
 
 	private static long millis(long nanos) {
