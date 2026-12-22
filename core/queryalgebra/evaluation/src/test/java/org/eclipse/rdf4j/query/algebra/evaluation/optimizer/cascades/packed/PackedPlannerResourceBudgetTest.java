@@ -492,6 +492,98 @@ class PackedPlannerResourceBudgetTest {
 	}
 
 	@Test
+	void resourceLimitedDependentPlanIsPublishedWithoutACostEvent() {
+		PackedQuery query = PackedQueryCodec.encode(chain(2));
+		PackedSearchBudget budget = new PackedSearchBudget(
+				new PackedPlannerLimits(Long.MAX_VALUE, Long.MAX_VALUE, 0L));
+		PackedMemo memo = new PackedMemo(query, 130, 4, 4, 4, 4, 8, budget);
+		int rootGroupId = memo.logicalGroupId(query.rootRelId());
+		int anyPropertyId = memo.anyPropertyId();
+		int[] noChildren = new int[0];
+		int physical = memo.addPhysicalAlternative(rootGroupId, PackedRelOp.JOIN, 0, anyPropertyId, 7,
+				noChildren, 0, 0);
+		int winnerId = memo.offerWinnerWithMetadata(rootGroupId, anyPropertyId, 0, 0, 0, physical, 0, 3.0d, 2.0d,
+				2.0d, noChildren, 0, 0);
+		PackedCostEstimate destination = new PackedCostEstimate();
+
+		assertDoesNotThrow(() -> memo.publishDependentPlanInput(winnerId, 0, destination));
+
+		assertThat(destination.plannedDoubleMetric("optimizer.dependentCostEventCount", Double.NaN)).isOne();
+		assertThat(destination.plannedDoubleMetric("optimizer.dependentCostEventOrdinal", Double.NaN))
+				.as("a winner without metadata has no costing event")
+				.isZero();
+		assertThat(destination.plannedDoubleMetric("plannedDependentSubqueryObjectiveCost", Double.NaN))
+				.as("the winner still has its price")
+				.isEqualTo(2.0d);
+		assertThat(destination.plannedDoubleMetric("plannedDependentSubqueryContainsIndependentHash", 0.0d))
+				.isZero();
+	}
+
+	@Test
+	void resourceLimitedDependentPlanStillReportsTheHashJoinBelowIt() {
+		PackedQuery query = PackedQueryCodec.encode(chain(2));
+		PackedSearchBudget budget = new PackedSearchBudget(
+				new PackedPlannerLimits(Long.MAX_VALUE, Long.MAX_VALUE));
+		PackedMemo memo = new PackedMemo(query, 130, 4, 4, 4, 4, 8, budget);
+		int rootRelationId = query.rootRelId();
+		int rootGroupId = memo.logicalGroupId(rootRelationId);
+		int childGroupId = memo.logicalGroupId(query.relChild(rootRelationId, 0));
+		int anyPropertyId = memo.anyPropertyId();
+		int[] noChildren = new int[0];
+		int childPhysical = memo.addPhysicalAlternative(childGroupId, PackedRelOp.STATEMENT_PATTERN, 0,
+				anyPropertyId, 1, noChildren, 0, 0);
+		PackedCostEstimate childEstimate = new PackedCostEstimate();
+		childEstimate.setRows(1.0d, 1.0d);
+		childEstimate.putPlannedStringMetric("optimizer.physicalJoinImplementation", "independent-hash");
+		int childMetadataId = memo.addPhysicalMetadata(childEstimate, 1.0d, 1.0d);
+		int childWinnerId = memo.offerWinnerWithMetadata(childGroupId, anyPropertyId, 0, 0, 0, childPhysical,
+				childMetadataId, 1.0d, 1.0d, 1.0d, noChildren, 0, 0);
+		budget.markResourceLimitReached();
+		int parentPhysical = memo.addPhysicalAlternative(rootGroupId, PackedRelOp.FILTER, 0, anyPropertyId, 7,
+				new int[] { childGroupId }, 0, 1);
+		int parentWinnerId = memo.offerWinnerWithMetadata(rootGroupId, anyPropertyId, 0, 0, 0, parentPhysical, 0,
+				1.0d, 2.0d, 2.0d, new int[] { childWinnerId }, 0, 1);
+		PackedCostEstimate destination = new PackedCostEstimate();
+
+		assertThat(childMetadataId).isPositive();
+		assertDoesNotThrow(() -> memo.publishDependentPlanInput(parentWinnerId, 0, destination));
+
+		assertThat(destination.plannedDoubleMetric("plannedDependentSubqueryContainsIndependentHash", 0.0d))
+				.as("the missing metadata of the parent does not hide its child")
+				.isOne();
+	}
+
+	/**
+	 * The provider takes the rest of the planner's memory while it prices the dependent pattern for the first, second,
+	 * ... outer prefix. That winner then has no metadata row. The planner must still return a plan.
+	 */
+	@Test
+	void memoryLimitWhilePricingTheDependentPatternReturnsAPlan() {
+		SimpleValueFactory values = SimpleValueFactory.getInstance();
+		StatementPattern dependent = new StatementPattern(Var.of("v1"),
+				Var.of("probePredicate", values.createIRI("urn:resource-probe"), true, true),
+				Var.of("probeValue"));
+		int exhaustedSearches = 0;
+		for (int pricing = 1; pricing <= 8; pricing++) {
+			TupleExpr outer = new Join(factor(values, 0), factor(values, 1));
+			MemoryExhaustingModel model = new MemoryExhaustingModel(dependent, pricing);
+
+			PackedPlanningResult result = PackedCascadesPlanner.optimize(
+					new Filter(outer, new Not(new Exists(dependent.clone()))), OptimizationGoal.root(),
+					new PackedPlannerLimits(Long.MAX_VALUE, Long.MAX_VALUE), model);
+
+			assertThat(result.selectedPlan().getBindingNames()).as("pricing %s", pricing).contains("v0", "v2");
+			if (!model.exhausted) {
+				break;
+			}
+			exhaustedSearches++;
+			assertThat(result.completionStatus()).as("pricing %s", pricing)
+					.isEqualTo(PackedSearchCompletionStatus.INCOMPLETE_RESOURCE_LIMIT);
+		}
+		assertThat(exhaustedSearches).as("searches that reached the memory limit").isPositive();
+	}
+
+	@Test
 	void incompleteResourceResultNeverSatisfiesExactPlanCacheLookup() {
 		PackedPlanCache cache = new PackedPlanCache(8, 1);
 		PackedPlanCache.Context context = new PackedPlanCache.Context(1L, 2L, 3L, 4L, 5L, 6L, 7L);
@@ -517,6 +609,68 @@ class PackedPlannerResourceBudgetTest {
 				.as("a transient incomplete flight result must not become an exact cache entry")
 				.isFalse();
 		assertThat(second.metrics().queryTemplateCacheHit()).isTrue();
+	}
+
+	/** Prices every pattern and uses up the retained memory at the given pricing of the dependent pattern. */
+	private static final class MemoryExhaustingModel implements PackedCostModel {
+		private final StatementPattern dependent;
+		private final int exhaustingPricing;
+		private int contextualPricings;
+		private boolean exhausted;
+
+		private MemoryExhaustingModel(StatementPattern dependent, int exhaustingPricing) {
+			this.dependent = dependent;
+			this.exhaustingPricing = exhaustingPricing;
+		}
+
+		@Override
+		public double estimateRows(PackedQueryView query, int relationId) {
+			return Double.NaN;
+		}
+
+		@Override
+		public PackedCostSession openSession(PackedQueryView query, PackedProviderWork work,
+				PackedProviderMemory memory) {
+			return new PackedCostSession() {
+
+				@Override
+				public void estimateLeaf(int relationId, PackedCostContext context, PackedCostEstimate output) {
+					if (!query.isStatementPattern(relationId)) {
+						return;
+					}
+					output.setRows(10.0d, 10.0d);
+					output.setInclusivePhysicalCost(10.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d);
+				}
+
+				@Override
+				public void appendFactor(int relationId, PackedCostContext context, PackedCostEstimate output) {
+					estimateLeaf(relationId, context, output);
+					if (query.isStatementPattern(relationId)
+							&& query.materializeRelation(relationId).equals(dependent)
+							&& ++contextualPricings == exhaustingPricing) {
+						exhaust(memory, output);
+					}
+				}
+
+				@Override
+				public void refineOperator(int relationId, PackedCostContext context, PackedCostEstimate output) {
+					// The planner's own operator prices are sufficient.
+				}
+			};
+		}
+
+		private void exhaust(PackedProviderMemory memory, PackedCostEstimate output) {
+			for (long bytes = Long.MAX_VALUE; bytes > 0L; bytes >>>= 1) {
+				while (memory.tryReserve(bytes)) {
+					// Take everything that is left.
+				}
+			}
+			// More metrics than the metadata arena has room for, so that this row needs memory.
+			for (int ordinal = 0; ordinal < 4096; ordinal++) {
+				output.putPlannedDoubleMetric("test.metric." + ordinal, ordinal);
+			}
+			exhausted = true;
+		}
 	}
 
 	private static TupleExpr chain(int factorCount) {

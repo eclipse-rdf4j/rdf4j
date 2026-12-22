@@ -2368,9 +2368,9 @@ final class PackedMemo implements AutoCloseable {
 		}
 		double priorCount = destination.plannedDoubleMetric("optimizer.dependentCostEventCount", 0.0d);
 		if (priorCount == 0.0d) {
-			int metadataId = winnerPhysicalMetadataId(winnerId);
+			// A winner that was offered after the retained-byte limit has no metadata row and therefore no event.
 			destination.putPlannedDoubleMetric("optimizer.dependentCostEventOrdinal",
-					physicalMetadata.costEventId(metadataId));
+					selectedEventForWinner(winnerId));
 			destination.putPlannedDoubleMetric("plannedDependentSubqueryOutputRows", winnerOutputRows(winnerId));
 		}
 		destination.putPlannedDoubleMetric("optimizer.dependentCostEventCount", priorCount + 1.0d);
@@ -2525,7 +2525,8 @@ final class PackedMemo implements AutoCloseable {
 
 	private boolean winnerContainsPlannedMetric(int winnerId, String name, String value) {
 		int metadataId = winnerPhysicalMetadataId(winnerId);
-		for (int ordinal = 0; ordinal < physicalMetadata.plannedStringMetricCount(metadataId); ordinal++) {
+		int metricCount = metadataId == 0 ? 0 : physicalMetadata.plannedStringMetricCount(metadataId);
+		for (int ordinal = 0; ordinal < metricCount; ordinal++) {
 			if (name.equals(physicalMetadata.plannedStringMetricName(metadataId, ordinal))
 					&& value.equals(physicalMetadata.plannedStringMetricValue(metadataId, ordinal))) {
 				return true;
