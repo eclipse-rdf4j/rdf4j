@@ -350,8 +350,12 @@ final class NativeRootPipeline {
 			return step != null ? step : prepareScoped(scope);
 		}
 
+		/**
+		 * The pinned argument is detached from the projection it feeds. Its view says so: a projection inside the
+		 * argument is still a nested one, which keeps the bindings of its parent row.
+		 */
 		private QueryEvaluationStep prepareScoped(EvaluationScopedQueryEvaluationContext scope) {
-			return descriptor.precompileRuntimeSubtree(strategy, scope);
+			return descriptor.precompileRuntimeSubtree(strategy, scope.withEnclosingProjection(true));
 		}
 
 		@Override

@@ -113,7 +113,8 @@ public final class GraphFrameBindings implements Serializable {
 
 	/**
 	 * Applies source graph-frame metadata only for names whose mapping was actually accepted by the target. Metadata on
-	 * an unbound or schema-rejected source name cannot qualify an equal target value.
+	 * an unbound or schema-rejected source name cannot qualify an equal target value. A sibling input that either row
+	 * cleared stays cleared until its name is written, so a scalar cannot read the withheld outer value again.
 	 */
 	public static MutableBindingSet overlayWrittenMappings(MutableBindingSet target, BindingSet source,
 			Collection<String> writtenNames) {
@@ -122,11 +123,11 @@ public final class GraphFrameBindings implements Serializable {
 
 	public static MutableBindingSet overlayWrittenMappings(MutableBindingSet target, BindingSet source,
 			GraphFrameBindings sourceFrames, Collection<String> writtenNames) {
-		if (writtenNames.isEmpty()) {
+		if (writtenNames.isEmpty() && sourceFrames.clearedInputs().isEmpty()) {
 			return target;
 		}
 		GraphFrameBindings targetFrames = from(target);
-		if (targetFrames.parameters.isEmpty() && sourceFrames.parameters.isEmpty()) {
+		if (targetFrames.isEmpty() && sourceFrames.isEmpty()) {
 			return target;
 		}
 		Map<String, Value> combined = new HashMap<>(targetFrames.parameters);
@@ -142,16 +143,26 @@ public final class GraphFrameBindings implements Serializable {
 				}
 			}
 		}
-		GraphFrameBindings updated = combined.isEmpty() ? EMPTY : new GraphFrameBindings(combined);
+		Set<ClearedInput> cleared = targetFrames.clearedInputs();
+		if (!cleared.isEmpty()) {
+			cleared = new HashSet<>(cleared);
+			cleared.removeIf(input -> writtenNames.contains(input.name()));
+		}
+		if (!sourceFrames.clearedInputs().isEmpty()) {
+			cleared = new HashSet<>(cleared);
+			cleared.addAll(sourceFrames.clearedInputs());
+		}
+		GraphFrameBindings updated = combined.isEmpty() && cleared.isEmpty() ? EMPTY
+				: new GraphFrameBindings(combined, cleared);
 		if (target instanceof MutableCarrier carrier) {
 			carrier.setGraphFrameBindings(updated);
 			return target;
 		}
-		if (updated.parameters.isEmpty()) {
+		if (updated.isEmpty()) {
 			// An immutable carrier may still expose its old frame through the target after an accepted overwrite.
 			// Keep an explicit empty view only when it masks such an existing frame; ordinary rows stay
 			// allocation-free.
-			return targetFrames.parameters.isEmpty() ? target : new SuppliedBindings(target, EMPTY);
+			return targetFrames.isEmpty() ? target : new SuppliedBindings(target, EMPTY);
 		}
 		return new SuppliedBindings(target, updated);
 	}

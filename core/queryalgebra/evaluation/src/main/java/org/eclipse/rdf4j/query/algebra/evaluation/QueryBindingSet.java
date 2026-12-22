@@ -83,7 +83,7 @@ public class QueryBindingSet extends AbstractBindingSet implements MutableBindin
 	public void addAll(BindingSet bindingSet) {
 		boolean trackOrigin = origin != null || BindingSetOrigin.tracked(bindingSet);
 		GraphFrameBindings sourceFrames = GraphFrameBindings.from(bindingSet);
-		boolean trackFrames = graphFrames != null || !sourceFrames.retainedParametersForTransport().isEmpty();
+		boolean trackFrames = graphFrames != null || sourceFrames != GraphFrameBindings.EMPTY;
 		Collection<String> writtenNames = trackOrigin || trackFrames ? actualBindingNames(bindingSet) : Set.of();
 		copyValues(bindingSet);
 		if (trackOrigin && !writtenNames.isEmpty()) {

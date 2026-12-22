@@ -1057,7 +1057,7 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 		replayOwner = null;
 		GraphFrameBindings sourceFrames = GraphFrameBindings.from(other);
 		boolean trackOrigin = origin != null || BindingSetOrigin.tracked(other);
-		boolean trackFrames = graphFrames != null || !sourceFrames.retainedParametersForTransport().isEmpty();
+		boolean trackFrames = graphFrames != null || sourceFrames != GraphFrameBindings.EMPTY;
 		List<String> writtenNames = trackOrigin || trackFrames || reportWrittenNames ? new ArrayList<>() : null;
 		if (other.bindingNames == bindingNames) {
 			for (int i = 0; i < bindingNames.length; i++) {

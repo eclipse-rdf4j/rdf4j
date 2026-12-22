@@ -385,7 +385,7 @@ final class LmdbNativeKernelHashCostQuote {
 		long mask = row.boundMask();
 		double prefixRows = 1D;
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
-		for (SlotPlan child : input.derivedPlanForLowering(row, mask).order) {
+		for (SlotPlan child : input.derivedPlanForLowering(row, mask, false).order) {
 			PatternPlan pattern = (PatternPlan) child;
 			double rows = LmdbNativeCostVectors.rows(pattern, row, mask);
 			if (!finite(rows)) {
