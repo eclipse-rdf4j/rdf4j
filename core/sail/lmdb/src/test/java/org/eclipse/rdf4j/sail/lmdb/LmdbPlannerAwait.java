@@ -23,6 +23,7 @@ import org.awaitility.core.ConditionTimeoutException;
 import org.awaitility.core.ThrowingRunnable;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierFallbackReason;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsStatus;
 
@@ -90,9 +91,13 @@ public final class LmdbPlannerAwait {
 
 	public static void awaitFrontierStatisticsIfConfigured(LmdbStore store, Duration atMost) {
 		if (store.getBackingStore().frontierStatisticsConfigured()) {
-			awaitPlannerAssertion("LMDB Frontier statistics ready", atMost,
-					() -> assertEquals(FrontierStatisticsAvailability.READY,
-							frontierStatisticsStatus(store).availability()));
+			awaitPlannerAssertion("LMDB Frontier statistics ready", atMost, () -> {
+				FrontierStatisticsStatus status = frontierStatisticsStatus(store);
+				assertEquals(FrontierStatisticsAvailability.READY, status.availability());
+				// A generation built before the last statement commit is available too, but does not describe the
+				// store.
+				assertEquals(FrontierFallbackReason.NONE, status.fallbackReason(), status::toString);
+			});
 		}
 	}
 

@@ -9574,6 +9574,16 @@ class TripleStore implements Closeable {
 		if (frontierJournalDisabledMutationRecorded) {
 			return;
 		}
+		recordUnretainedFrontierMutations();
+		frontierJournalDisabledMutationRecorded = true;
+	}
+
+	/**
+	 * Advances the journal sequence once for statement changes that are not kept as journal rows, and marks the journal
+	 * as incomplete up to that sequence. Statistics built before this transaction then no longer cover the store, and
+	 * only a complete base, never a delta, can cover it again.
+	 */
+	private void recordUnretainedFrontierMutations() throws IOException {
 		if (writeTxn == 0L) {
 			throw new IOException("Frontier mutation must be recorded in an active LMDB write transaction");
 		}
@@ -9586,7 +9596,6 @@ class TripleStore implements Closeable {
 		frontierJournalGapThroughSequence = frontierJournalSequence;
 		frontierJournalRetainedMutationCount = 0L;
 		frontierJournalMetadataDirty = true;
-		frontierJournalDisabledMutationRecorded = true;
 	}
 
 	private void appendFrontierMutation(boolean insertion, boolean explicit, long subject, long predicate, long object,
@@ -11538,7 +11547,8 @@ class TripleStore implements Closeable {
 	 * Writes the merged runs of an initial run import into this store's empty indexes within the active write
 	 * transaction. One thread per index merges that index's runs, skipping duplicate quads, and encodes the keys; this
 	 * thread appends them with {@code MDB_APPEND}. Each distinct quad is counted for its context and recorded in the
-	 * fan-out statistics exactly as a regular insert would.
+	 * fan-out statistics exactly as a regular insert would. The Frontier mutation journal gets one gap for the whole
+	 * import instead of a row per quad.
 	 *
 	 * @param runsByIndex the run files of each active index, in the order of {@link #initialImportFieldOrders()}
 	 * @return the number of distinct statements written
@@ -11589,6 +11599,9 @@ class TripleStore implements Closeable {
 			if (added > 0) {
 				nativeMutation = true;
 				tripleMutation = true;
+				// The rows are not journaled one by one. Statistics that were built while the store was still empty
+				// must not pass for current after this commit.
+				recordUnretainedFrontierMutations();
 			}
 			logAddedStatements((int) Math.min(Integer.MAX_VALUE, added));
 			return added;

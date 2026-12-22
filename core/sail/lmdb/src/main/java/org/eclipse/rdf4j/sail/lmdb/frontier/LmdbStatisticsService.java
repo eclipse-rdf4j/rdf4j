@@ -687,8 +687,7 @@ public final class LmdbStatisticsService implements AutoCloseable {
 	/**
 	 * Whether the published generation describes the LMDB snapshot with these coordinates exactly: its own snapshot, or
 	 * a later one separated from it only by commits recorded through {@link #recordMetadataOnlyCommit(long, long)}
-	 * without a gap. An equal journal sequence alone is no such proof, because an initial run import writes statements
-	 * without advancing it.
+	 * without a gap. An equal journal sequence alone is not accepted as such proof.
 	 */
 	public boolean describesSnapshot(long snapshotEpoch, long snapshotSequence) {
 		FrontierStatisticsGeneration observed = current;

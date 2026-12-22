@@ -318,7 +318,8 @@ class LmdbSubSelectDirectLookupEstimateTest {
 				super.meet(node);
 			}
 		});
-		assertTrue(offenders.isEmpty(), offenders.toString());
+		assertTrue(offenders.isEmpty(),
+				() -> offenders + "\nFrontier statistics: " + LmdbPlannerAwait.frontierStatisticsStatus(store));
 	}
 
 	private static boolean containsUnboundedTypeTypeJoin(TupleExpr tupleExpr) {

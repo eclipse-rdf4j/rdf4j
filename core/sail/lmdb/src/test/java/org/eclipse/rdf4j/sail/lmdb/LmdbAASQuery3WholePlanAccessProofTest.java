@@ -131,6 +131,9 @@ class LmdbAASQuery3WholePlanAccessProofTest {
 		Files.createDirectory(evidence);
 		String oldMode = System.setProperty(LmdbCascadesOptimizer.MODE_PROPERTY, "budgeted");
 		String oldBudget = System.setProperty(LmdbCascadesOptimizer.BUDGET_PROPERTY, "256");
+		// The work budget is the bound under test. The default 500 ms deadline would otherwise stop the search on a
+		// slow machine before it has a priced plan, and the unpriced fallback plan would be judged instead.
+		String oldTimeout = System.setProperty(LmdbCascadesOptimizer.TIMEOUT_MILLIS_PROPERTY, "600000");
 		LmdbStore store = new LmdbStore(dataDirectory.toFile(), new LmdbStoreConfig("spoc,ospc,psoc"));
 		SailRepository repository = new SailRepository(store);
 		try {
@@ -177,7 +180,10 @@ class LmdbAASQuery3WholePlanAccessProofTest {
 												double selectedPlannedWork = selected
 														.getDoubleMetricPlanned("plannedCostWorkRows");
 												assertTrue(Double.isFinite(selectedPlannedWork)
-														&& selectedPlannedWork > 0.0d);
+														&& selectedPlannedWork > 0.0d,
+														() -> "planned work " + selectedPlannedWork + ", metrics "
+																+ selected.getStringMetricsPlanned() + ":\n"
+																+ selected);
 												assertEquals(LmdbCascadesOptimizer.PLANNER_ID,
 														selected.getStringMetricPlanned("plannerId"));
 												assertEquals(0.0d, selected
@@ -282,6 +288,7 @@ class LmdbAASQuery3WholePlanAccessProofTest {
 			} finally {
 				restore(LmdbCascadesOptimizer.MODE_PROPERTY, oldMode);
 				restore(LmdbCascadesOptimizer.BUDGET_PROPERTY, oldBudget);
+				restore(LmdbCascadesOptimizer.TIMEOUT_MILLIS_PROPERTY, oldTimeout);
 			}
 		}
 	}
