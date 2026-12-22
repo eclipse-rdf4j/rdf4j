@@ -62,18 +62,10 @@ public class LmdbServiceReplayIT {
 	private static final long TRIPLE_GROWTH_VALUE_MAP_SIZE = 128L * 1024L * 1024L;
 	private static final long VALUE_GROWTH_MAP_SIZE = 32L * 1024L * 1024L;
 	private static final double GROWTH_THRESHOLD = 0.10d;
-	private static final int TRIPLE_GROWTH_INDEX_COUNT = 2;
-	private static final int TRIPLE_INDEX_NODE_SIZE_BYTES = 8;
-	private static final int TRIPLE_INDEX_NODE_SLOT_BYTES = 2;
-	private static final int MINIMUM_VARINT_BYTES = 1;
-	private static final int TRIPLE_INDEX_KEY_COMPONENTS = 4;
-	private static final long MINIMUM_TRIPLE_INDEX_BYTES_PER_ROW = TRIPLE_GROWTH_INDEX_COUNT
-			* (TRIPLE_INDEX_NODE_SIZE_BYTES + TRIPLE_INDEX_NODE_SLOT_BYTES
-					+ TRIPLE_INDEX_KEY_COMPONENTS * MINIMUM_VARINT_BYTES);
-	private static final long TRIPLE_GROWTH_SOFT_WATERMARK_BYTES = (long) Math
-			.ceil(TRIPLE_GROWTH_MAP_SIZE * GROWTH_THRESHOLD);
-	private static final int TRIPLE_GROWTH_STATEMENT_COUNT = Math.toIntExact(
-			Math.floorDiv(TRIPLE_GROWTH_SOFT_WATERMARK_BYTES, MINIMUM_TRIPLE_INDEX_BYTES_PER_ROW) + 1);
+	// Chunked indexes no longer have a fixed leaf entry per logical statement. Use a sparse,
+	// deterministic vocabulary join that crosses the soft watermark without exhausting the dictionary.
+	private static final int TRIPLE_GROWTH_VOCABULARY = 8192;
+	private static final int TRIPLE_GROWTH_STATEMENT_COUNT = 262144;
 	private static final String REPOSITORY_ID = "lmdb-service-replay";
 	private static final IRI SUBJECT = Values.iri("urn:rdf4j:lmdb-service-replay:subject");
 	private static final IRI VALUE_PREDICATE = Values.iri("urn:rdf4j:lmdb-service-replay:value");
@@ -317,17 +309,13 @@ public class LmdbServiceReplayIT {
 	}
 
 	private static Model growthStatements(int count) {
-		// For the configured ordinary spoc and posc DBIs, each unique row occupies one leaf entry per index.
-		// Each entry has the 8-byte LmdbFormat.NODE_SIZE, a 2-byte leaf slot, and four nonempty varints of at least
-		// one byte each. The derived count therefore exceeds the 10% soft watermark even at minimum key encoding.
-		// Reuse a Cartesian vocabulary so this fixture grows the TripleStore without independently exhausting the
-		// dictionary map.
+		// Each subject has distinct, dispersed neighbors and the object side has the same fanout.
+		// The limited vocabulary separates triple-index pressure from dictionary pressure.
 		Model statements = new LinkedHashModel();
-		int subjectCount = Math.max(1, (int) Math.ceil(Math.sqrt(count)));
-		int objectCount = Math.max(1, Math.toIntExact((count + (long) subjectCount - 1) / subjectCount));
 		for (int i = 0; i < count; i++) {
-			int subjectIndex = i / objectCount;
-			int objectIndex = i % objectCount;
+			int subjectIndex = i % TRIPLE_GROWTH_VOCABULARY;
+			int objectIndex = (subjectIndex * 7919 + (i / TRIPLE_GROWTH_VOCABULARY) * 257)
+					% TRIPLE_GROWTH_VOCABULARY;
 			statements.add(Values.iri("urn:rdf4j:lmdb-service-replay:growth:subject:" + subjectIndex),
 					GROWTH_PREDICATE,
 					Values.iri("urn:rdf4j:lmdb-service-replay:growth:object:" + objectIndex));

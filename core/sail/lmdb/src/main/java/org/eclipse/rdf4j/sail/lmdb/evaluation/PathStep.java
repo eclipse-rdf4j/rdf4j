@@ -125,6 +125,7 @@ final class PathPlan implements SlotPlan {
 	final int objSlot;
 	final long objConst;
 	final boolean zeroLength;
+	private final ZeroLengthPathPlan identityMembership;
 	final double staticEstimate;
 	final long producedMask;
 
@@ -136,6 +137,11 @@ final class PathPlan implements SlotPlan {
 
 	PathPlan(PatternPlan scope, PathStep[] steps, int subjSlot, long subjConst, int objSlot, long objConst,
 			boolean zeroLength) {
+		this(scope, steps, subjSlot, subjConst, objSlot, objConst, zeroLength, null);
+	}
+
+	PathPlan(PatternPlan scope, PathStep[] steps, int subjSlot, long subjConst, int objSlot, long objConst,
+			boolean zeroLength, ZeroLengthPathPlan identityMembership) {
 		if (steps.length == 0) {
 			throw new IllegalArgumentException("native path requires at least one step");
 		}
@@ -148,6 +154,7 @@ final class PathPlan implements SlotPlan {
 		this.objSlot = objSlot;
 		this.objConst = objConst;
 		this.zeroLength = zeroLength;
+		this.identityMembership = identityMembership;
 		double estimate = 0D;
 		for (PathStep alternative : steps) {
 			if (!Double.isFinite(alternative.staticEstimate)) {
@@ -276,6 +283,14 @@ final class PathPlan implements SlotPlan {
 		long target = endpointId(objSlot, objConst, row);
 		if (start == NULL_CONTEXT_ID || target == NULL_CONTEXT_ID) {
 			// Zero is the row tier's occupied-but-unbound assignment-error marker, never an RDF path endpoint.
+			return EmptyCursor.INSTANCE;
+		}
+		// Ordinary row bindings are not query-term substitution. An endpoint outside the scoped graph cannot
+		// participate in a constant-predicate path, including its zero-length arm.
+		if (identityMembership != null
+				&& identityMembership.requiresNodeMembership(start != UNKNOWN, target != UNKNOWN)
+				&& ((start != UNKNOWN && !identityMembership.isGraphNode(row, start))
+						|| (target != UNKNOWN && target != start && !identityMembership.isGraphNode(row, target)))) {
 			return EmptyCursor.INSTANCE;
 		}
 		NativeExecutionPhaseEvent.activateInput("scan", row.cancellation);

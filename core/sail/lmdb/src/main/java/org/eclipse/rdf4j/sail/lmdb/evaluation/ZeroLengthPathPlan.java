@@ -144,7 +144,7 @@ final class ZeroLengthPathPlan implements SlotPlan {
 	}
 
 	/** Ordinary Join bindings restrict a variable domain; they do not turn variables into query constants. */
-	private boolean isGraphNode(RowState row, long identity) throws IOException {
+	boolean isGraphNode(RowState row, long identity) throws IOException {
 		row.cancellation.check();
 		if (ctxIds != null && ctxIds.length == 0) {
 			return false;
