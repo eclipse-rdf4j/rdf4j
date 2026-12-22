@@ -102,6 +102,7 @@ class LmdbCancellationReadLineageTest {
 			AtomicInteger aCloses = new AtomicInteger();
 			AtomicInteger bCloses = new AtomicInteger();
 			AtomicInteger bCallbacks = new AtomicInteger();
+			AtomicInteger aCloseSignals = new AtomicInteger();
 			AtomicInteger identities = new AtomicInteger();
 			CountDownLatch workEntered = new CountDownLatch(1);
 			CountDownLatch releaseWork = new CountDownLatch(1);
@@ -212,12 +213,19 @@ class LmdbCancellationReadLineageTest {
 
 									@Override
 									public boolean requestCancellation() {
+										if (sourceA) {
+											// Nobody requests the cancellation of A. Closing A tells A's own source to
+											// stop, once and before that source is closed.
+											if (calledByResult("requestCancellation") || !calledByResult("handleClose"))
+												throw new AssertionError("the request for B reached A's source");
+											if (aCloses.get() != 0)
+												throw new AssertionError("A's source was told to stop after its close");
+											aCloseSignals.incrementAndGet();
+											return super.requestCancellation();
+										}
 										if (!sourceB)
 											throw new AssertionError("the callback reached a different source");
-										callbackReplayable.set(StackWalker.getInstance()
-												.walk(frames -> frames.anyMatch(frame -> frame.getClassName()
-														.endsWith("LmdbStoreConnection$ReplayableIteration")
-														&& frame.getMethodName().equals("requestCancellation"))));
+										callbackReplayable.set(calledByResult("requestCancellation"));
 										bCallbacks.incrementAndGet();
 										callbackEntered.countDown();
 										callbackOrReturn.countDown();
@@ -364,6 +372,9 @@ class LmdbCancellationReadLineageTest {
 				if (bCloses.get() != 1 || bCallbacks.get() != 1 || (a != null && aCloses.get() != 1)) {
 					throw new AssertionError("source/callback cleanup was not exactly once");
 				}
+				if (aCloseSignals.get() != (a == null ? 0 : 1)) {
+					throw new AssertionError("closing A must tell A's source to stop exactly once");
+				}
 				LmdbGcTestMaintenance.awaitNoPinnedTripleSnapshot(store);
 			} catch (Throwable failure) {
 				primary = failure;
@@ -463,6 +474,14 @@ class LmdbCancellationReadLineageTest {
 			if (primary != null)
 				throw new AssertionError("read-lineage probe failed", primary);
 			System.out.println("READ_LINEAGE_COMPLETE " + mode);
+		}
+
+		/** Whether the named method of a query result of the connection is on the calling stack. */
+		private static boolean calledByResult(String method) {
+			return StackWalker.getInstance()
+					.walk(frames -> frames.anyMatch(frame -> frame.getClassName()
+							.endsWith("LmdbStoreConnection$ReplayableIteration")
+							&& frame.getMethodName().equals(method)));
 		}
 
 		private static void settlePull(Future<?> future) throws Exception {

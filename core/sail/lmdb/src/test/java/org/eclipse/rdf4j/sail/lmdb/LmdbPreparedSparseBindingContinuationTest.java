@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +47,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPreparedBindingTestSupport;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPreparedBindingTestSupport.CostEvent;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -61,9 +63,14 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbPreparedSparseBindingContinuationTest {
 	private static final String MEMBER = "https://schema.org/memberOf";
 
-	@ParameterizedTest(name = "preparedSource={0}")
+	/**
+	 * Both inputs are the form that the pipeline prepares, as every request plans it: the prepared tree itself, and an
+	 * independent copy that carries only the captured entry proof. The unprepared query is no input for this test: its
+	 * UNION is one join argument below the ANTI, so its search space has no continuation after the ANTI.
+	 */
+	@ParameterizedTest(name = "copiedSource={0}")
 	@ValueSource(booleans = { false, true })
-	void actualPlannerPreservesNativeQuantitiesAfterFreshAliasAntiSelection(boolean preparedSource,
+	void actualPlannerPreservesNativeQuantitiesAfterFreshAliasAntiSelection(boolean copiedSource,
 			@TempDir Path directory) {
 		loadSparse(directory);
 		LmdbStore store = new LmdbStore(directory.toFile(), storeConfig());
@@ -79,20 +86,20 @@ class LmdbPreparedSparseBindingContinuationTest {
 				TupleExpr parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
 						ThemeQueryCatalog.queryFor(Theme.SPARSE, 6), null).getTupleExpr();
 				TupleExpr complete = parsed instanceof QueryRoot ? parsed : new QueryRoot(parsed);
-				TupleExpr rawReference = complete.clone();
-				// Only this explicit RAW reference bypasses request-bound preparation; it retains real native entry
-				// proof.
-				LmdbValueIdFilter.preserveEffectiveKinds(rawReference);
-				PlanningGraphDomains.capture(rawReference, PlanningGraphDomain.defaultGraph());
 				var pipeline = new LmdbQueryOptimizerPipeline(strategy, source, statistics);
 				pipeline.withPreparedQueryEntry(complete, null, EmptyBindingSet.getInstance(), (prepared, cascades) -> {
-					TupleExpr input = preparedSource ? prepared : rawReference;
+					TupleExpr input = prepared;
+					if (copiedSource) {
+						input = prepared.clone();
+						LmdbValueIdFilter.preserveEffectiveKinds(input);
+						PlanningGraphDomains.capture(input, PlanningGraphDomain.defaultGraph());
+					}
 					String sourceDigest = digest(input.toString());
 					// Production chooses the goal, budget, native model, typed implementation, order, and winner.
 					var outcome = cascades.optimizeWithResult(input, null, EmptyBindingSet.getInstance());
 					assertNotNull(outcome.cascadesPlan(), "COVERAGE_PREREQUISITE: actual planner fell back");
 					TupleExpr selected = outcome.installedPlan();
-					String provenance = (preparedSource ? "PREPARED" : "RAW_REFERENCE")
+					String provenance = (copiedSource ? "PREPARED_COPY" : "PREPARED")
 							+ ";sourceSha=" + sourceDigest + ";mode=" + outcome.mode()
 							+ ";goal=" + outcome.goal() + ";metrics=" + outcome.cascadesPlan().metrics();
 					List<Continuation> continuations = continuations(selected);
@@ -135,7 +142,16 @@ class LmdbPreparedSparseBindingContinuationTest {
 			DefaultEvaluationStrategy strategy, String provenance) {
 		Filter prefix = continuation.prefix();
 		StatementPattern member = continuation.member();
-		Set<String> supplied = Set.copyOf(prefix.getAssuredBindingNames());
+		// getAssuredBindingNames() never names the target of a BIND, because its expression can fail. The binding
+		// analysis also proves the targets whose expression cannot: here, a copy of an assured variable.
+		var facts = QueryAlgebraBindingAnalysis.withBindingValues(prefix, EmptyBindingSet.getInstance())
+				.outputFacts(prefix);
+		assertTrue(facts.guaranteedOutputsKnown(), "the selected prefix must have known output bindings");
+		Set<String> supplied = Set.copyOf(facts.guaranteedOutputs());
+		Set<String> assuredVariables = new HashSet<>(prefix.getAssuredBindingNames());
+		assuredVariables.removeAll(constantNames(prefix));
+		assertTrue(supplied.containsAll(assuredVariables),
+				() -> "the analysis must keep every assured variable: " + assuredVariables + " in " + supplied);
 		String lookup = member.getObjectVar().getName();
 		String future = member.getSubjectVar().getName();
 		assertTrue(supplied.contains(lookup), "actual algebra assures the supplied lookup binding");
@@ -161,15 +177,22 @@ class LmdbPreparedSparseBindingContinuationTest {
 		double rows = append.number("prefixRows");
 		assertTrue(Double.isFinite(rows) && rows > 0.0d);
 		assertEquals(selection.number("rows"), rows, 0.0d, "actual callback R must describe selected input rows");
-		// Same native physical producer boundary as physicalFallback: no finite values, logical population, or factors.
+		// Same native physical producer boundary as physicalFallback: no finite values and no logical population. Since
+		// 1f5ad11c98 it receives the prefix factors, which bound the distinct values of the supplied inputs and are
+		// declared not to describe the prefix rows.
+		List<TupleExpr> factors = joinFactors(prefix.getArg());
+		assertEquals(append.prefix().size(), factors.size(), "each scheduled prefix relation is one join factor");
 		var context = JoinFactorCostModel.CostContext.forOptimization(supplied, rows, Double.NaN, true, true,
-				Map.of(), List.of()).withPrefixFactorsDescribeCurrentRows(false);
+				Map.of(), factors).withPrefixFactorsDescribeCurrentRows(false);
 		var producer = runtime.factorCost(member, context).orElseThrow();
 		assertEquals(JoinFactorCostModel.RowScope.FOR_CONTEXT, producer.getRowScope(),
 				"COVERAGE_PREREQUISITE: native declaration must own ROW for the supplied full context");
 		assertTrue(producer.hasPhysicalAccessPath());
 		assertTrue(producer.isRepeatedInvocationsCosted());
 		double invocations = producer.getDoubleMetrics().get("plannedRepeatedInvocations");
+		// The planner prices scans, seeks, opens and result production on separate axes; WORK is their sum.
+		double typedWork = producer.getAccessRowsBeforeFilter() * invocations + invocations + invocations
+				+ producer.getOutputRows();
 		String evidence = provenance + ";assured=" + supplied + ";futureAbsent=" + future
 				+ ";aliases=" + aliases + ";algorithm=" + prefix.getStringMetricPlanned("optimizer.semiAntiAlgorithm")
 				+ ";selection=" + selection.fields() + ";append=" + append.fields()
@@ -178,7 +201,7 @@ class LmdbPreparedSparseBindingContinuationTest {
 		System.out.println("PREPARED_ACTUAL_PLANNER_CONTINUATION " + evidence);
 		assertAll(evidence,
 				() -> assertEquals(producer.getOutputRows(), append.number("rows"), 0.0d, "native-owned full ROW"),
-				() -> assertEquals(producer.getWorkRows(), append.number("work"), 0.0d, "native scalar WORK"),
+				() -> assertEquals(typedWork, append.number("work"), 0.0d, "native typed WORK"),
 				() -> assertEquals(invocations, append.number("invocations"), 0.0d, "native invocation quantity"),
 				() -> assertEquals(producer.getAccessRowsBeforeFilter(), append.number("accessRows"), 0.0d,
 						"native access rows per invocation"),
@@ -189,6 +212,30 @@ class LmdbPreparedSparseBindingContinuationTest {
 				() -> assertEquals(invocations, append.number("opens"), 0.0d, "native open quantity"),
 				() -> assertEquals(producer.getStringMetrics().get("plannedIndexName"), append.text("index")),
 				() -> assertEquals(producer.getStringMetrics().get("plannedIndexAccessMode"), append.text("mode")));
+	}
+
+	/** The relations of a tree of inner joins, from left to right. */
+	private static List<TupleExpr> joinFactors(TupleExpr source) {
+		if (!(source instanceof Join join)) {
+			return List.of(source);
+		}
+		List<TupleExpr> result = new ArrayList<>(joinFactors(join.getLeftArg()));
+		result.addAll(joinFactors(join.getRightArg()));
+		return result;
+	}
+
+	/** A statement pattern also reports the names of its constants, which are no variables of the query. */
+	private static Set<String> constantNames(TupleExpr source) {
+		Set<String> result = new HashSet<>();
+		source.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Var variable) {
+				if (variable.hasValue()) {
+					result.add(variable.getName());
+				}
+			}
+		});
+		return result;
 	}
 
 	private static List<String> freshAliases(TupleExpr source) {

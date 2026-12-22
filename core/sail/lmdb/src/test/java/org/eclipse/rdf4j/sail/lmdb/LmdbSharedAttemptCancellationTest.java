@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -36,6 +37,7 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
@@ -67,11 +69,24 @@ class LmdbSharedAttemptCancellationTest {
 	@EnumSource(CloseOrder.class)
 	void nestedCarrierRetainsItsSharedAttempt(CloseOrder order, @TempDir(cleanup = CleanupMode.NEVER) Path path)
 			throws Exception {
+		runProbe(order, true, path);
+	}
+
+	/** Closing a carrier tells its own source to stop; the carrier that shares its attempt keeps delivering rows. */
+	@ParameterizedTest
+	@EnumSource(CloseOrder.class)
+	void nestedCarrierKeepsReadingAfterTheOtherCloses(CloseOrder order,
+			@TempDir(cleanup = CleanupMode.NEVER) Path path) throws Exception {
+		runProbe(order, false, path);
+	}
+
+	private static void runProbe(CloseOrder order, boolean cancelSurvivor, Path path) throws Exception {
 		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
 		String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-		Path log = path.resolve("shared-attempt-" + order + ".log");
+		Path log = path.resolve("shared-attempt-" + order + "-" + cancelSurvivor + ".log");
 		Process child = new ProcessBuilder(java, "-cp", classpath, Probe.class.getName(),
-				path.resolve("store").toString(), order.name()).redirectErrorStream(true)
+				path.resolve("store").toString(), order.name(), Boolean.toString(cancelSurvivor))
+						.redirectErrorStream(true)
 						.redirectOutput(log.toFile())
 						.start();
 		System.out.println("SHARED_ATTEMPT_CHILD pid=" + child.pid() + " evidence=" + log);
@@ -88,6 +103,9 @@ class LmdbSharedAttemptCancellationTest {
 
 		public static void main(String[] args) throws Exception {
 			CloseOrder order = CloseOrder.valueOf(args[1]);
+			boolean cancelSurvivor = Boolean.parseBoolean(args[2]);
+			int survivingRole = order == CloseOrder.OWNER_FIRST ? 2 : 1;
+			int closingRole = 3 - survivingRole;
 			AtomicReference<SailConnection> connectionRef = new AtomicReference<>();
 			AtomicReference<CloseableIteration<? extends BindingSet>> borrowerRef = new AtomicReference<>();
 			AtomicReference<LmdbSailStore.ReadViewLease> ownerView = new AtomicReference<>();
@@ -98,6 +116,7 @@ class LmdbSharedAttemptCancellationTest {
 			AtomicInteger ownerCloses = new AtomicInteger();
 			AtomicInteger borrowerCloses = new AtomicInteger();
 			AtomicInteger callbacks = new AtomicInteger();
+			AtomicIntegerArray closeSignals = new AtomicIntegerArray(3);
 			AtomicBoolean createBorrower = new AtomicBoolean();
 			CountDownLatch callbackEntered = new CountDownLatch(1);
 			CountDownLatch releaseCallback = new CountDownLatch(1);
@@ -165,13 +184,22 @@ class LmdbSharedAttemptCancellationTest {
 
 									@Override
 									public boolean requestCancellation() {
-										int expectedRole = order == CloseOrder.OWNER_FIRST ? 2 : 1;
-										if (role != expectedRole) {
-											throw new AssertionError("callback reached the wrong result source");
+										// A result that is closed first tells its own source to stop. Every other
+										// callback comes from the request, which only the survivor receives.
+										boolean closeSignal = calledByResult("handleClose");
+										if (closeSignal) {
+											if ((role == 1 ? ownerCloses : borrowerCloses).get() != 0) {
+												throw new AssertionError("a source was told to stop after its close");
+											}
+											closeSignals.incrementAndGet(role);
+										} else {
+											if (!cancelSurvivor || role != survivingRole) {
+												throw new AssertionError("callback reached the wrong result source");
+											}
+											callbacks.incrementAndGet();
+											callbackEntered.countDown();
+											await(releaseCallback);
 										}
-										callbacks.incrementAndGet();
-										callbackEntered.countDown();
-										await(releaseCallback);
 										LmdbSailStore.ReadViewLease view = role == 1 ? ownerView.get()
 												: borrowerView.get();
 										if (view == null
@@ -185,7 +213,8 @@ class LmdbSharedAttemptCancellationTest {
 													"admitted callback lost its shared value-resolution owner");
 										}
 										view.ensureNativeSnapshotsValid();
-										return true;
+										// The close reaches the real source; the request stays with this fixture.
+										return !closeSignal || super.requestCancellation();
 									}
 
 									@Override
@@ -247,31 +276,47 @@ class LmdbSharedAttemptCancellationTest {
 				if (!(surviving instanceof CooperativeCancellation cancellation)) {
 					throw new AssertionError("FIXTURE: surviving carrier is not cancellable");
 				}
-				request = worker.submit(cancellation::requestCancellation);
-				if (!callbackEntered.await(10, TimeUnit.SECONDS)) {
-					throw new AssertionError("FIXTURE: cancellation did not enter surviving source");
+				if (cancelSurvivor) {
+					request = worker.submit(cancellation::requestCancellation);
+					if (!callbackEntered.await(10, TimeUnit.SECONDS)) {
+						throw new AssertionError("FIXTURE: cancellation did not enter surviving source");
+					}
 				}
 				closing.close();
-				if (survivingCloses.get() != 0 || request.isDone()) {
+				if (survivingCloses.get() != 0 || request != null && request.isDone()) {
 					throw new AssertionError("closing the other carrier retired the admitted callback");
+				}
+				if (closeSignals.get(closingRole) != 1 || closeSignals.get(survivingRole) != 0) {
+					throw new AssertionError("closing one carrier must tell exactly its own source to stop, once");
 				}
 				if (!ownerValueScope.get().isOpen()) {
 					throw new AssertionError("closing one carrier retired the shared value-resolution owner");
 				}
 				System.out.println("HIT_SHARED_ATTEMPT_CALLBACK_WITH_OTHER_CARRIER_CLOSED " + order);
 				releaseCallback.countDown();
-				if (!request.get(10, TimeUnit.SECONDS)) {
-					throw new AssertionError("surviving callback was declined");
+				if (cancelSurvivor) {
+					if (!request.get(10, TimeUnit.SECONDS)) {
+						throw new AssertionError("surviving callback was declined");
+					}
+					request = null;
+					if (!cancellation.requestCancellation() || callbacks.get() != 2) {
+						throw new AssertionError("a still-live sibling must accept cancellation after the first exits");
+					}
+					requireCancelled(surviving);
+					if (survivingCloses.get() != 0) {
+						throw new AssertionError("the refused read must leave the source to its owner's close");
+					}
+				} else {
+					if (!surviving.hasNext()) {
+						throw new AssertionError("a still-live sibling lost its second row");
+					}
+					surviving.next();
 				}
-				request = null;
-				if (!cancellation.requestCancellation() || callbacks.get() != 2) {
-					throw new AssertionError("a still-live sibling must accept cancellation after the first exits");
-				}
-				if (!surviving.hasNext()) {
-					throw new AssertionError("a still-live sibling lost its second row");
-				}
-				surviving.next();
 				surviving.close();
+				if (closeSignals.get(closingRole) != 1 || closeSignals.get(survivingRole) != 1
+						|| callbacks.get() != (cancelSurvivor ? 2 : 0)) {
+					throw new AssertionError("each source must be told to stop exactly once by its own close");
+				}
 				if (cancellation.requestCancellation()) {
 					throw new AssertionError("a retired carrier must not resurrect its attempt");
 				}
@@ -335,6 +380,23 @@ class LmdbSharedAttemptCancellationTest {
 				throw new AssertionError("shared-attempt probe failed", primary);
 			}
 			System.out.println("SHARED_ATTEMPT_COMPLETE " + order);
+		}
+
+		/** Whether the named method of a query result of the connection is on the calling stack. */
+		private static boolean calledByResult(String method) {
+			return StackWalker.getInstance()
+					.walk(frames -> frames.anyMatch(frame -> frame.getClassName()
+							.endsWith("LmdbStoreConnection$ReplayableIteration")
+							&& frame.getMethodName().equals(method)));
+		}
+
+		private static void requireCancelled(CloseableIteration<? extends BindingSet> result) {
+			try {
+				result.hasNext();
+			} catch (QueryInterruptedException cancelled) {
+				return;
+			}
+			throw new AssertionError("a result that accepted its cancellation must not be read further");
 		}
 
 		private static TupleExpr parse(IRI predicate) throws Exception {

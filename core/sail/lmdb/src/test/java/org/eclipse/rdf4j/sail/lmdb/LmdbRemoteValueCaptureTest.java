@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -23,6 +24,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
 
+import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
@@ -137,7 +139,7 @@ class LmdbRemoteValueCaptureTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "subject", "object", "context" })
+	@ValueSource(strings = { "subject", "object" })
 	void actualCompiledStatementKeepsTheSuppliedRemoteValue(String position, @TempDir Path directory) {
 		RemoteBNode remote = remote();
 		SailRepository repository = new SailRepository(new LmdbStore(directory.toFile()));
@@ -146,14 +148,8 @@ class LmdbRemoteValueCaptureTest {
 			Resource subject = position.equals("subject") ? VF.createBNode(remote.getID())
 					: VF.createIRI("urn:capture:s");
 			Value object = position.equals("object") ? VF.createBNode(remote.getID()) : VF.createLiteral("present");
-			Resource context = position.equals("context") ? VF.createBNode(remote.getID())
-					: VF.createIRI("urn:capture:g");
-			connection.add(subject, VF.createIRI("urn:capture:p"), object, context);
-			String body = switch (position) {
-			case "subject" -> "?input <urn:capture:p> ?hit";
-			case "object" -> "?hit <urn:capture:p> ?input";
-			default -> "GRAPH ?input { ?hit <urn:capture:p> ?o }";
-			};
+			connection.add(subject, VF.createIRI("urn:capture:p"), object, VF.createIRI("urn:capture:g"));
+			String body = position.equals("subject") ? "?input <urn:capture:p> ?hit" : "?hit <urn:capture:p> ?input";
 			var query = connection.prepareTupleQuery("SELECT ?input ?hit WHERE { " + body + " }");
 			query.setBinding("input", remote);
 			for (int attempt = 0; attempt < 3; attempt++) {
@@ -161,6 +157,39 @@ class LmdbRemoteValueCaptureTest {
 					assertTrue(rows.hasNext(), "a stored bound statement must execute the actual native lookup");
 					assertTrusted(remote, rows.next().getValue("input"));
 					assertTrue(!rows.hasNext());
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	/** A remote blank node names no local graph, also when a local graph has the same blank node ID. */
+	@Test
+	void actualCompiledGraphLookupSeparatesTheRemoteValueFromTheLocalGraph(@TempDir Path directory) {
+		RemoteBNode remote = remote();
+		SailRepository repository = new SailRepository(new LmdbStore(directory.toFile()));
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			BNode graph = VF.createBNode(remote.getID());
+			Resource subject = VF.createIRI("urn:capture:s");
+			connection.add(subject, VF.createIRI("urn:capture:p"), VF.createLiteral("present"), graph);
+			var query = connection.prepareTupleQuery(
+					"SELECT ?input ?hit WHERE { GRAPH ?input { ?hit <urn:capture:p> ?o } }");
+			// Alternating the two equal values shows that neither inherits the lookup that was compiled for the other.
+			for (int attempt = 0; attempt < 3; attempt++) {
+				query.setBinding("input", remote);
+				try (var rows = query.evaluate()) {
+					assertFalse(rows.hasNext(), "a remote blank node must not select a local graph");
+				}
+				query.setBinding("input", graph);
+				try (var rows = query.evaluate()) {
+					assertTrue(rows.hasNext(), "the local blank node must select its stored graph");
+					var row = rows.next();
+					assertEquals(graph, row.getValue("input"));
+					assertFalse(row.getValue("input") instanceof RemoteBNode);
+					assertEquals(subject, row.getValue("hit"));
+					assertFalse(rows.hasNext());
 				}
 			}
 		} finally {

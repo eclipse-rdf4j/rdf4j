@@ -74,6 +74,19 @@ class LmdbHashJoinInputFrameTest {
 	@Test
 	void lazyNativeRequestInputYieldsToIndependentLocalOutputAndSurvivesClose(@TempDir File directory)
 			throws Exception {
+		long id;
+		CapturingStore loading = new CapturingStore(directory);
+		SailRepository loadingRepository = new SailRepository(loading);
+		loadingRepository.init();
+		try (var connection = loadingRepository.getConnection()) {
+			connection.add(VF.createIRI("urn:hash:subject"), VF.createIRI("urn:hash:predicate"),
+					VF.createLiteral("ambient"));
+			id = loading.values.getId(VF.createLiteral("ambient"), false);
+			assertThat(id).isNotNegative();
+		} finally {
+			loadingRepository.shutDown();
+		}
+		// A store opened on its own has not cached the decoded literal, so its lazy value is an unread shell.
 		CapturingStore store = new CapturingStore(directory);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
@@ -82,12 +95,8 @@ class LmdbHashJoinInputFrameTest {
 		LmdbLiteral ambient;
 		try {
 			try (var connection = repository.getConnection()) {
-				connection.add(VF.createIRI("urn:hash:subject"), VF.createIRI("urn:hash:predicate"),
-						VF.createLiteral("ambient"));
-				long id = store.values.getId(VF.createLiteral("ambient"), false);
-				assertThat(id).isNotNegative();
-				// A real mapped native ID with its store revision creates an ordinary uninitialized native shell.
-				ambient = new LmdbLiteral(store.values.getRevision(), id);
+				// The store hands out its lazy values with the promise that they stay readable after its close.
+				ambient = (LmdbLiteral) store.values.getLazyValue(id);
 				assertThat(ambient.isInitialized()).isFalse();
 				SailTupleQuery query = connection.prepareTupleQuery(QueryLanguage.SPARQL, SHADOW_QUERY, null);
 				query.setBinding("x", ambient);
@@ -98,6 +107,7 @@ class LmdbHashJoinInputFrameTest {
 				String local = retained.getFirst().getValue("x").stringValue();
 				assertThat(local).startsWith("local:");
 				assertThat(retained).allSatisfy(row -> assertThat(row.getValue("x").stringValue()).isEqualTo(local));
+				assertThat(ambient.isInitialized()).as("a request value that no row uses is not decoded").isFalse();
 				direct = evaluateForcedHash(store, new LmdbLiteral(store.values.getRevision(), id), false);
 				assertThat(direct.rows()).hasSize(2);
 				assertThat(direct.rows()).allSatisfy(row -> assertThat(row.getValue("x").stringValue())
@@ -106,6 +116,7 @@ class LmdbHashJoinInputFrameTest {
 		} finally {
 			repository.shutDown();
 		}
+		assertThat(ambient.isInitialized()).as("closing the store decodes the lazy values it handed out").isTrue();
 		assertThat(ambient.getLabel()).isEqualTo("ambient");
 		assertThat(direct.capturedNative().stringValue()).isEqualTo("ambient");
 		assertThat(direct.rows()).allSatisfy(row -> assertThat(row.getValue("x").stringValue()).isEqualTo("local:1"));

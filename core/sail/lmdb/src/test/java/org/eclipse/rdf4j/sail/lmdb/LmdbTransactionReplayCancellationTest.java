@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
@@ -51,11 +52,14 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.CleanupMode;
 import org.junit.jupiter.api.io.TempDir;
 
-/** A replay claim must retire its old delegates before a new cancellation can capture one. */
+/**
+ * A replay claim must retire its old delegates before a new cancellation can capture one. The result itself still
+ * accepts the request: it delivers nothing more, while the other result of the transaction is replayed and read.
+ */
 @Timeout(value = 75, unit = TimeUnit.SECONDS)
 class LmdbTransactionReplayCancellationTest {
 	@Test
-	void claimedTransactionReplayRejectsCancellationOfSiblingOldDelegate(
+	void claimedTransactionReplayKeepsCancellationFromSiblingOldDelegate(
 			@TempDir(cleanup = CleanupMode.NEVER) Path path) throws Exception {
 		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
 		String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
@@ -126,6 +130,10 @@ class LmdbTransactionReplayCancellationTest {
 								return new IterationWrapper<BindingSet>(source) {
 									@Override
 									public boolean requestCancellation() {
+										if (calledByResult("handleClose")) {
+											// The close of the result that is read after the replay, not the request.
+											return super.requestCancellation();
+										}
 										callbackIdentity.set(identity);
 										callbackEntered.countDown();
 										await(releaseCallback);
@@ -220,7 +228,7 @@ class LmdbTransactionReplayCancellationTest {
 				CooperativeCancellation sibling = (CooperativeCancellation) (firstId == 1 ? second : first);
 				System.out.println("HIT_TRANSACTION_REPLAY_FIRST_CLOSE first=" + firstId);
 				cancellation = workers.submit(sibling::requestCancellation);
-				// Either the callback enters (the bug) or admission returns false without invoking it.
+				// Either the callback enters (the bug) or the result accepts the request without invoking it.
 				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
 				while (callbackEntered.getCount() != 0 && !cancellation.isDone()) {
 					if (System.nanoTime() >= deadline)
@@ -240,9 +248,27 @@ class LmdbTransactionReplayCancellationTest {
 				System.out.println("REPLAY_CANCEL_OBSERVED callback=" + entered + " accepted=" + accepted
 						+ " callbackId=" + callbackIdentity.get() + " closedDuringCallback=" + retiredDuringCallback
 						+ " lostNativePin=" + callbackLostNativePin.get());
-				if (accepted || entered || retiredDuringCallback || callbackLostNativePin.get()) {
+				if (entered || retiredDuringCallback || callbackLostNativePin.get()) {
 					throw new AssertionError(
 							"a claimed transaction replay admitted cancellation of its retiring sibling delegate");
+				}
+				if (!accepted) {
+					throw new AssertionError("an open result must accept its cancellation during a replay");
+				}
+				int opened = identities.get();
+				requireCancelled((CloseableIteration<?>) sibling);
+				if (identities.get() != opened) {
+					throw new AssertionError("a cancelled result must not be replayed");
+				}
+				CloseableIteration<? extends BindingSet> replayed = firstId == 1 ? first : second;
+				if (!replayed.hasNext() || !replayed.next()
+						.getValue("s")
+						.stringValue()
+						.equals("urn:replay:s" + firstId)) {
+					throw new AssertionError("the cancellation of one result must not stop its replayed sibling");
+				}
+				if (replayed.hasNext() || identities.get() != opened + 1) {
+					throw new AssertionError("the other result must be replayed once and deliver its row once");
 				}
 				System.out.println("REPLAY_CANCELLATION_COMPLETE");
 			} catch (Throwable failure) {
@@ -316,6 +342,23 @@ class LmdbTransactionReplayCancellationTest {
 			}
 			if (primary != null)
 				throw new AssertionError("transaction replay cancellation probe failed", primary);
+		}
+
+		/** Whether the named method of a query result of the connection is on the calling stack. */
+		private static boolean calledByResult(String method) {
+			return StackWalker.getInstance()
+					.walk(frames -> frames.anyMatch(frame -> frame.getClassName()
+							.endsWith("LmdbStoreConnection$ReplayableIteration")
+							&& frame.getMethodName().equals(method)));
+		}
+
+		private static void requireCancelled(CloseableIteration<?> result) {
+			try {
+				result.hasNext();
+			} catch (QueryInterruptedException cancelled) {
+				return;
+			}
+			throw new AssertionError("a result that accepted its cancellation must not be read further");
 		}
 
 		private static Throwable merge(Throwable primary, Throwable extra) {
