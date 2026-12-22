@@ -375,7 +375,7 @@ final class NativeSealedProjection {
 				&& identityUnit((Projection) bodyArg, names, targets);
 		if (identityUnit)
 			bodyArg = ((Projection) bodyArg).getArg();
-		if (!GenericSubplanDescriptor.create(withoutServices(bodyArg), strategy).shareableAcrossEvaluations()) {
+		if (!GenericSubplanDescriptor.createWhole(withoutServices(bodyArg), strategy).shareableAcrossEvaluations()) {
 			return why.no(Refusal.EVALUATION_SCOPED);
 		}
 		BodyProof proof = plainBody(bodyArg, observed, storeIds, Set.of(), identityUnit, why);
@@ -1110,10 +1110,24 @@ final class NativeSealedProjection {
 					domains.put(node, new Domain(produced, 0L, 0L));
 					continue;
 				}
-				BodyProof inner = plainBody(unit.getArg(), Collections.unmodifiableSet(projected), storeIds, Set.of(),
-						true, why);
+				// An ORDER BY below the unit's projection has a key the projection drops. It changes no row and no
+				// local name; the unit's own row step sorts the full body rows before it projects and slices them.
+				Order unitOrder = unit.getArg().getClass() == Order.class ? (Order) unit.getArg() : null;
+				if (unitOrder != null && (unitOrder.isIndependentInputScope()
+						|| !storeIds && !LmdbNativeExplain.hasOwnLogicalOrigin(unitOrder)))
+					return why.no(Refusal.NODE_CLASS, unitOrder);
+				BodyProof inner = plainBody(unitOrder == null ? unit.getArg() : unitOrder.getArg(),
+						Collections.unmodifiableSet(projected), storeIds, Set.of(), true, why);
 				if (inner == null)
 					return null;
+				if (unitOrder != null)
+					for (var key : unitOrder.getElements()) {
+						Set<String> keyNames = valueNames(key.getExpr(), projected, why);
+						if (keyNames == null)
+							return null;
+						if (!inner.possibleNames().containsAll(keyNames))
+							return why.no(Refusal.NODE_CLASS, unitOrder);
+					}
 				for (Filter unitFilter : unitFilters) {
 					// The same conditions as a Filter node of a body; its argument binds the projected names.
 					if (!unitFilter.getRequiredInputBindingNames().isEmpty()

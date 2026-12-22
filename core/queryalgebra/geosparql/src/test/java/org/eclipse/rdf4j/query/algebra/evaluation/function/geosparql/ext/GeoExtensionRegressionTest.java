@@ -29,6 +29,36 @@ class GeoExtensionRegressionTest {
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 
 	@Test
+	void transformKeepsElevationAndMeasuresAcrossProjectionAndIdentity() {
+		Transform transform = new Transform();
+		for (String target : List.of(GeoSupport.CRS84, GeoSupport.EPSG_4326, GeoSupport.EPSG_3857)) {
+			var transformed = transform.evaluate(VF, wkt("LINESTRING ZM (1 2 3 4, 5 6 7 8)"), VF.createIRI(target));
+			var coordinates = GeoSupport.parse(transform, transformed).geometry().getCoordinates();
+			assertThat(coordinates).extracting(c -> c.getZ()).containsExactly(3.0, 7.0);
+			assertThat(coordinates).extracting(c -> c.getM()).containsExactly(4.0, 8.0);
+		}
+		Literal point = wkt("POINT Z (1 2 3)");
+		assertThat(new AsGeoJson().evaluate(VF, transform.evaluate(VF, point, VF.createIRI(GeoSupport.CRS84))))
+				.isEqualTo(new AsGeoJson().evaluate(VF, point));
+	}
+
+	@Test
+	void geoJsonOrientsNestedRingsAfterAxisSwap() {
+		var shape = wkt("<" + GeoSupport.EPSG_4326 + "> GEOMETRYCOLLECTION (POLYGON "
+				+ "((0 0,4 0,4 4,0 4,0 0),(1 1,1 2,2 2,2 1,1 1)))");
+		assertThat(new AsGeoJson().evaluate(VF, shape).getLabel())
+				.contains("[[[0,0],[4,0],[4,4],[0,4],[0,0]],[[1,1],[1,2],[2,2],[2,1],[1,1]]]");
+	}
+
+	@Test
+	void geoJsonRejectsNonFiniteCoordinates() {
+		for (String shape : List.of("POINT (NaN 2)", "LINESTRING (0 0,1 1e400)", "POINT Z (1 2 -1e400)")) {
+			assertThatThrownBy(() -> new AsGeoJson().evaluate(VF, wkt(shape)))
+					.isInstanceOf(ValueExprEvaluationException.class);
+		}
+	}
+
+	@Test
 	void closestPointAlignsCrsUnitsAndAxisOrder() {
 		ClosestPoint closest = new ClosestPoint();
 		Literal line = wkt("LINESTRING (-10 0,10 0)");

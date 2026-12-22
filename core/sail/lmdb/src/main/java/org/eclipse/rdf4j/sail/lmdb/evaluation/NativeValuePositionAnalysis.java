@@ -135,9 +135,48 @@ final class NativeValuePositionAnalysis {
 	}
 
 	NativeValuePositionAnalysis copySubtree(QueryModelNode original, QueryModelNode copy) {
-		IdentityHashMap<QueryModelNode, Map<String, Integer>> copiedScopes = new IdentityHashMap<>();
-		IdentityHashMap<Group, Map<String, Integer>> copiedInputs = new IdentityHashMap<>();
-		copyScopes(original, copy, copiedScopes, copiedInputs);
+		return copySubtree(original, copy, false);
+	}
+
+	/** A detached fallback also needs the FILTER input selected before detaching the tree. */
+	static NativeValuePositionAnalysis copyForFallback(TupleExpr original, TupleExpr copy,
+			NativeValuePositionAnalysis positions) {
+		if (positions == null) {
+			NativeGraphFusion.preserveLexicalScopes(original, copy);
+			return null;
+		}
+		return positions.copySubtree(original, copy, true);
+	}
+
+	private NativeValuePositionAnalysis copySubtree(QueryModelNode original, QueryModelNode copy,
+			boolean preserveFilters) {
+		// Pair children in encounter order. Reuse the same two visitors and buffers for the entire copy.
+		var originals = new NodeQueue(original);
+		var copies = new NodeQueue(copy);
+		var copiedScopes = new IdentityHashMap<QueryModelNode, Map<String, Integer>>();
+		var copiedInputs = new IdentityHashMap<Group, Map<String, Integer>>();
+		for (int i = 0; i < originals.nodes.size(); i++) {
+			QueryModelNode node = originals.nodes.get(i);
+			QueryModelNode target = copies.nodes.get(i);
+			Map<String, Integer> masks = scopes.get(node);
+			if (masks == null && node instanceof TupleExpr tuple) {
+				masks = masksFor(tuple);
+			}
+			if (masks != null) {
+				copiedScopes.put(target, masks);
+			}
+			if (node instanceof Group group && target instanceof Group copiedGroup && groupInputs.containsKey(group)) {
+				copiedInputs.put(copiedGroup, groupInputs.get(group));
+			}
+			if (preserveFilters && node instanceof Filter filter && target instanceof Filter copiedFilter) {
+				FilterBindingScope.preserve(copiedFilter, FilterBindingScope.resolve(filter));
+			}
+			node.visitChildren(originals);
+			target.visitChildren(copies);
+			if (originals.nodes.size() != copies.nodes.size()) {
+				throw new IllegalArgumentException("algebra copy has a different child shape");
+			}
+		}
 		return new NativeValuePositionAnalysis(copiedScopes, copiedInputs,
 				aggregateDemands.copySubtree(original, copy), fullAggregateValues);
 	}
@@ -163,38 +202,17 @@ final class NativeValuePositionAnalysis {
 				fullAggregateValues);
 	}
 
-	private void copyScopes(QueryModelNode original, QueryModelNode copy,
-			IdentityHashMap<QueryModelNode, Map<String, Integer>> copiedScopes,
-			IdentityHashMap<Group, Map<String, Integer>> copiedInputs) {
-		Map<String, Integer> masks = scopes.get(original);
-		if (masks == null && original instanceof TupleExpr tuple) {
-			masks = masksFor(tuple);
-		}
-		if (masks != null) {
-			copiedScopes.put(copy, masks);
-		}
-		if (original instanceof Group group && copy instanceof Group copiedGroup && groupInputs.containsKey(group)) {
-			copiedInputs.put(copiedGroup, groupInputs.get(group));
-		}
-		List<QueryModelNode> originals = children(original);
-		List<QueryModelNode> copies = children(copy);
-		if (originals.size() != copies.size()) {
-			throw new IllegalArgumentException("algebra copy has a different child shape");
-		}
-		for (int i = 0; i < originals.size(); i++) {
-			copyScopes(originals.get(i), copies.get(i), copiedScopes, copiedInputs);
-		}
-	}
+	private static final class NodeQueue extends AbstractQueryModelVisitor<RuntimeException> {
+		private final List<QueryModelNode> nodes = new ArrayList<>();
 
-	private static List<QueryModelNode> children(QueryModelNode node) {
-		List<QueryModelNode> children = new ArrayList<>();
-		node.visitChildren(new AbstractQueryModelVisitor<RuntimeException>() {
-			@Override
-			protected void meetNode(QueryModelNode child) {
-				children.add(child);
-			}
-		});
-		return children;
+		NodeQueue(QueryModelNode root) {
+			nodes.add(root);
+		}
+
+		@Override
+		protected void meetNode(QueryModelNode child) {
+			nodes.add(child);
+		}
 	}
 
 	private static final class Symbol {

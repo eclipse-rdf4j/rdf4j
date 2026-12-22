@@ -927,9 +927,9 @@ class LmdbPhysicalWorkPricingRegressionTest {
 
 	@Test
 	void adaptiveProposalKeepsStartupExpectedInsideTotalExpected() {
-		LmdbNativeStrategyProposal<Object> proposal = new LmdbNativeStrategyProposal<>(() -> null,
-				LmdbNativeWork.between(0D, 100D), LmdbNativeWork.between(90D, 100D), 100D,
-				"nestedLoop", null);
+		LmdbNativeStrategyProposal<Object> proposal = new LmdbNativeStrategyProposal<Object>(() -> null,
+				LmdbNativeWork.between(0D, 100D), LmdbNativeWork.exact(95D), 100D,
+				"nestedLoop", null).withPlanningWork(LmdbNativeWork.exact(75D));
 
 		NativePhysicalWorkQuote estimate = proposal.typedQuote();
 
@@ -949,18 +949,15 @@ class LmdbPhysicalWorkPricingRegressionTest {
 		LmdbNativeStrategyProposal<Object> proposal = new LmdbNativeStrategyProposal<>(() -> null,
 				LmdbNativeWork.exact(100D), LmdbNativeWork.UNKNOWN, 100D, "nestedLoop", null);
 
-		NativePhysicalWorkQuote estimate = proposal.typedQuote();
-
-		assertThat(estimate).isNotNull();
-		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
-			assertThat(estimate.startup().low(feature)).as("unknown startup low stays within total for %s", feature)
-					.isLessThanOrEqualTo(estimate.total().low(feature));
-			assertThat(estimate.startup().expected(feature))
-					.as("unknown startup expected stays within total for %s", feature)
-					.isLessThanOrEqualTo(estimate.total().expected(feature));
-			assertThat(estimate.startup().high(feature)).as("unknown startup high stays within total for %s", feature)
-					.isLessThanOrEqualTo(estimate.total().high(feature));
-		}
+		assertThat(proposal.typedQuote()).isNull();
+		var partial = LmdbNativeStrategyProposal.quote(proposal);
+		var visits = LmdbNativeCostVector.Feature.INTERPRETED_ROW;
+		assertThat(partial.startup().low(visits)).isZero();
+		assertThat(partial.startup().expected(visits)).isNaN();
+		assertThat(partial.startup().high(visits)).isEqualTo(100D);
+		assertThat(partial.total().low(visits)).isEqualTo(100D);
+		assertThat(partial.total().expected(visits)).isEqualTo(100D);
+		assertThat(partial.total().high(visits)).isEqualTo(100D);
 	}
 
 	@Test

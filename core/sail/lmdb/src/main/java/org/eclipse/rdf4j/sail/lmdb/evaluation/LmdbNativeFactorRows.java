@@ -144,6 +144,9 @@ final class LmdbNativeFactorRows {
 		if (input instanceof Scalar scalar) {
 			return scalar.input;
 		}
+		if (input instanceof MultiJoinPlan.SelectedFactors selected) {
+			return expressionProducer(selected.selected.value());
+		}
 		return input instanceof Filter filter ? expressionProducer(filter.input) : null;
 	}
 

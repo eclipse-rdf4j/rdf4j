@@ -26,7 +26,8 @@ public final class OptionalConditionEvaluation {
 	public static boolean canPrefilter(LeftJoin join) {
 		// Prefiltering changes condition frequency and may skip the entire RHS. Placement volatility metadata alone
 		// cannot authorize either change: both the condition and skipped evaluation need the audited effect proof.
-		if (!join.hasCondition() || !AlgebraEvaluationSafety.isRepeatable(join.getCondition())
+		if (!join.hasCondition() || join.isConditionRequiresMatch()
+				|| !AlgebraEvaluationSafety.isRepeatable(join.getCondition())
 				|| !AlgebraEvaluationSafety.isRepeatable(join.getRightArg())) {
 			return false;
 		}

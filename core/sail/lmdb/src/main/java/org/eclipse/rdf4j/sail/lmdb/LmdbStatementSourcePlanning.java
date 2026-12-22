@@ -123,10 +123,10 @@ record LmdbStatementSourcePlanning(long storeId, long transactionId, long epoch,
 	}
 
 	boolean prefersAdjacency() {
-		return LmdbStatementAccessArbiter.choose(LmdbSailStore.workLow(adjacencyWork),
-				LmdbSailStore.workHigh(adjacencyWork),
-				LmdbSailStore.workLow(btreeWork),
-				LmdbSailStore.workHigh(btreeWork)) == LmdbStatementAccessArbiter.Source.ADJACENCY;
+		return LmdbStatementAccessArbiter.choose(LmdbStatementAccessArbiter.workLow(adjacencyWork),
+				LmdbStatementAccessArbiter.workHigh(adjacencyWork),
+				LmdbStatementAccessArbiter.workLow(btreeWork),
+				LmdbStatementAccessArbiter.workHigh(btreeWork)) == LmdbStatementAccessArbiter.Source.ADJACENCY;
 	}
 
 	@Override

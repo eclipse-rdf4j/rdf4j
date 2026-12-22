@@ -371,7 +371,8 @@ class LmdbNativeHashJoinBatchTest {
 		assertThat(rows(unionQuery)).isEqualTo(generic);
 		// Whether the ordinary arm builds its own table is the planner's cost decision; the contract is that the
 		// nullable union never becomes a bushy build.
-		assertThat(LmdbNativeHashJoin.BUSHY_BUILDS.get()).isZero();
+		assertThat(LmdbNativeHashJoin.BUSHY_BUILDS.get()).as("the nullable UNION cannot build a keyed table")
+				.isZero();
 		assertThat(LmdbNativeHashJoin.BUSHY_ABORTS.get()).isZero();
 	}
 

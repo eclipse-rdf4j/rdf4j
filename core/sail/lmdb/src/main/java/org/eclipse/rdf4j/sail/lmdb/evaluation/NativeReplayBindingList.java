@@ -85,8 +85,8 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 				NativeExecutionContext context = owner.source instanceof SyntheticValueSource synthetic
 						? synthetic.executionContext()
 						: null;
-				replay = new NativeResultReplay(row.schema(), context, owner.cancellation, ledger,
-						Math.max(8192L, NativeCountGroupStore.configuredMaxBytes()), false)
+				replay = new NativeResultReplay(row.schema(), context, owner.cancellation, ledger, false,
+						NativeResultReplay.Mode.REQUIRED)
 								.resolvingStoreTermsWith(owner.source);
 			}
 			replay.append(row);
@@ -144,7 +144,7 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 
 	/** Drain a completed aggregate while its kernel, hooks and value authority are still owned by its caller. */
 	static List<BindingSet> copyCompleted(BindingRows rows, NativeGroupIteration owner,
-			LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill) {
+			LmdbQueryMemoryManager.QueryLedger ledger, boolean required) {
 		return copy(new NativeResultCursor() {
 			private int tick;
 
@@ -176,22 +176,29 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 			public void close() {
 				rows.close();
 			}
-		}, owner, ledger, allowSpill, owner.terminalResultHandoff);
+		}, owner, ledger, outputMode(owner, required));
 	}
 
 	static List<BindingSet> copy(NativeResultCursor input, NativeGroupIteration owner,
 			LmdbQueryMemoryManager.QueryLedger ledger) {
-		return copy(input, owner, ledger, true, false);
+		return copy(input, owner, ledger, NativeResultReplay.Mode.REQUIRED);
 	}
 
 	/** Use only after the aggregate's input and reduction have completed. */
 	static List<BindingSet> copyCompleted(NativeResultCursor input, NativeGroupIteration owner,
-			LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill) {
-		return copy(input, owner, ledger, allowSpill, owner.terminalResultHandoff);
+			LmdbQueryMemoryManager.QueryLedger ledger, boolean required) {
+		return copy(input, owner, ledger, outputMode(owner, required));
+	}
+
+	private static NativeResultReplay.Mode outputMode(NativeGroupIteration owner, boolean required) {
+		if (owner.terminalResultHandoff) {
+			return required ? NativeResultReplay.Mode.TERMINAL_REQUIRED : NativeResultReplay.Mode.TERMINAL_CANDIDATE;
+		}
+		return required ? NativeResultReplay.Mode.REQUIRED : NativeResultReplay.Mode.CANDIDATE;
 	}
 
 	private static List<BindingSet> copy(NativeResultCursor input, NativeGroupIteration owner,
-			LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill, boolean completedResult) {
+			LmdbQueryMemoryManager.QueryLedger ledger, NativeResultReplay.Mode mode) {
 		if (owner.rankedOutput != null) {
 			try (Builder result = owner.collectResults()) {
 				result.drain(input);
@@ -207,10 +214,8 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 				NativeExecutionContext enclosingOwner = owner.source instanceof SyntheticValueSource synthetic
 						? synthetic.executionContext()
 						: null;
-				replay = new NativeResultReplay(row.schema(), context, owner.cancellation, ledger,
-						Math.max(8192L, NativeCountGroupStore.configuredMaxBytes()), enclosingOwner, allowSpill,
-						completedResult)
-								.resolvingStoreTermsWith(owner.source);
+				replay = new NativeResultReplay(row.schema(), context, owner.cancellation, ledger, enclosingOwner, mode)
+						.resolvingStoreTermsWith(owner.source);
 				int tick = 0;
 				do {
 					owner.cancellation.poll(tick);
@@ -302,7 +307,7 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 		private int tick;
 		private final NativeExecutionPhaseEvent.Coalesced render = NativeExecutionPhaseEvent.coalesced("render",
 				cancellation);
-		private NativeResultRow next;
+		private int remaining = size;
 		private boolean exhausted;
 
 		private Reader(NativeResultCursor cursor) {
@@ -315,10 +320,9 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 				return false;
 			}
 			try {
-				if (next == null) {
-					next = cursor.next();
-				}
-				if (next == null) {
+				cancellation.poll(tick);
+				LmdbNativeProbeDeadline.poll(tick++);
+				if (remaining == 0) {
 					render.complete();
 					close();
 					return false;
@@ -337,12 +341,10 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 			}
 			render.start();
 			try {
+				BindingSet row = cursor.next().toBindingSet();
+				remaining--;
 				cancellation.poll(tick);
 				LmdbNativeProbeDeadline.poll(tick++);
-				BindingSet row = next.toBindingSet();
-				cancellation.poll(tick);
-				LmdbNativeProbeDeadline.poll(tick++);
-				next = null;
 				return row;
 			} catch (Throwable failure) {
 				NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(this, failure));
@@ -354,7 +356,6 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 		public void close() {
 			if (!exhausted) {
 				exhausted = true;
-				next = null;
 				synchronized (NativeReplayBindingList.this) {
 					readers.remove(this);
 				}

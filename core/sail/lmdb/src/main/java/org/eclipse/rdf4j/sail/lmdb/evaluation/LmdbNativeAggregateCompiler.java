@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.model.vocabulary.SESAME;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.Extension;
+import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.Join;
@@ -142,7 +143,19 @@ final class LmdbNativeAggregateCompiler {
 
 	static QueryEvaluationStep tryCompile(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source) {
-		return recordCompiledFragment(expr, compile(expr, context, strategy, source, false));
+		CompileResult result = compile(expr, context, strategy, source, false);
+		NativeBindingAssignmentGuardStep.Analysis assignments = result.assignments;
+		if (assignments.internallyOccupied()) {
+			return null;
+		}
+		if (result.step != null) {
+			if (!NativeBindingAssignmentGuardStep.canGuard(result.step, assignments, expr)) {
+				return null;
+			}
+			result = new CompileResult(NativeBindingAssignmentGuardStep.guard(result.step, assignments, expr, context,
+					strategy, source), result.kind, result.capacityExceeded, result.sawIsland, assignments);
+		}
+		return recordCompiledFragment(expr, result);
 	}
 
 	static QueryEvaluationStep tryCompileSelectedGraphPath(TupleExpr expr, QueryEvaluationContext context,
@@ -261,7 +274,15 @@ final class LmdbNativeAggregateCompiler {
 		try {
 			CompileResult result = compile(expr, context, strategy, source, false, inheritedFrameInputNames,
 					inheritedLateralFrameInputNames);
-			return result.step != null && !result.sawIsland ? result.step : null;
+			NativeBindingAssignmentGuardStep.Analysis assignments = result.assignments;
+			if (assignments.internallyOccupied()) {
+				return null;
+			}
+			if (result.step == null || result.sawIsland
+					|| !NativeBindingAssignmentGuardStep.canGuard(result.step, assignments, expr)) {
+				return null;
+			}
+			return NativeBindingAssignmentGuardStep.guard(result.step, assignments, expr, context, strategy, source);
 		} finally {
 			compileStack.remove(expr);
 			if (compileStack.isEmpty()) {
@@ -323,20 +344,32 @@ final class LmdbNativeAggregateCompiler {
 	private static CompileOutcome compileRoot(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean finalTupleResult) {
 		CompileResult result = compile(expr, context, strategy, source, true, Set.of(), Set.of(), finalTupleResult);
+		NativeBindingAssignmentGuardStep.Analysis assignments = result.assignments;
+		if (assignments.internallyOccupied()) {
+			return CompileOutcome.unsupported("bind-target-occupied");
+		}
 		if (result.step == null) {
 			if (result.capacityExceeded) {
 				return CompileOutcome.capacity();
 			}
 			return CompileOutcome.unsupported("root-shape");
 		}
+		if (strategy.hasUnsafeLabeledRoot()) {
+			return CompileOutcome.unsupported("labeled-generic-bridge");
+		}
+		if (!NativeBindingAssignmentGuardStep.canGuard(result.step, assignments, expr)) {
+			return CompileOutcome.unsupported("bind-target-physical-result");
+		}
+		QueryEvaluationStep guarded = NativeBindingAssignmentGuardStep.guard(result.step, assignments, expr, context,
+				strategy, source);
 		if (LmdbNativeExplain.recordsExecutionPaths(expr)) {
-			LmdbNativeExplain.mark(expr, result.kind, physicalPlan(result.step));
+			LmdbNativeExplain.mark(expr, result.kind, physicalPlan(guarded));
 		}
 		if (!LmdbNativeExplain.KIND_BGP.equals(result.kind)) {
 			COMPILED.incrementAndGet();
 		}
-		LmdbNativeStrategyPreview.inspect(result.step);
-		return CompileOutcome.supported(result.step, result.kind);
+		LmdbNativeStrategyPreview.inspect(guarded);
+		return CompileOutcome.supported(guarded, result.kind);
 	}
 
 	/** Typed root compiler disposition; UNSUPPORTED is temporary and must be absent at the closure gate. */
@@ -409,11 +442,15 @@ final class LmdbNativeAggregateCompiler {
 		if (!context.allowsDirectVariableReads() || QueryEvaluationUtility.hasScopedExtensionFunctions(expr)) {
 			return fallback;
 		}
-		if (!QueryEvaluationUtility.hasUnpinnedFunctions(expr)) {
+		var tupleCalls = strategy.tupleCalls(expr);
+		if (tupleCalls != LmdbPreparedFunctions.TupleCalls.UNPINNED_LOCAL
+				&& !QueryEvaluationUtility.hasUnpinnedFunctions(expr)) {
 			return QueryEvaluationUtility.requiresIndependentMinusReplay(expr) ? fallback : prepare.apply(expr);
 		}
-		TupleExpr bound = expr.clone();
-		QueryEvaluationUtility.pinPreparedFunctions(bound);
+		TupleExpr copy = expr.clone();
+		TupleExpr bound = tupleCalls == LmdbPreparedFunctions.TupleCalls.NONE
+				? QueryEvaluationUtility.pinPreparedFunctions(copy)
+				: LmdbPreparedFunctions.pin(copy);
 		if (QueryEvaluationUtility.hasScopedExtensionFunctions(bound)
 				|| QueryEvaluationUtility.requiresIndependentMinusReplay(bound)) {
 			return fallback;
@@ -442,7 +479,7 @@ final class LmdbNativeAggregateCompiler {
 		CompileResult result = NativeSubSelectScopeBoundaryStep.Templates.during(physical.expression(), strategy,
 				() -> strategy.withValuePositions(physical.positions(),
 						() -> NativeContextSelection.withGuard(guard,
-								() -> compilePhysical(physical.expression(), context, strategy, source,
+								() -> compilePhysical(physical.expression(), expr, context, strategy, source,
 										rootEvaluation, inheritedFrameInputNames, inheritedLateralFrameInputNames,
 										finalTupleResult))));
 		if (guard != null && guard.declined()
@@ -454,15 +491,17 @@ final class LmdbNativeAggregateCompiler {
 							inheritedLateralFrameInputNames, finalTupleResult));
 		}
 		if (result.step != null && !physical.guardedSelectors().isEmpty()) {
+			strategy.recordGuardedSelector();
 			QueryEvaluationStep guarded = new NativeGraphAliasGuardStep(result.step, physical.guardedSelectors(),
 					() -> compile(expr, context, strategy, source, rootEvaluation, inheritedFrameInputNames,
 							inheritedLateralFrameInputNames, finalTupleResult).step);
-			return new CompileResult(guarded, result.kind, result.capacityExceeded, result.sawIsland);
+			return new CompileResult(guarded, result.kind, result.capacityExceeded, result.sawIsland,
+					result.assignments);
 		}
 		return result;
 	}
 
-	private static CompileResult compilePhysical(TupleExpr expr, QueryEvaluationContext context,
+	private static CompileResult compilePhysical(TupleExpr expr, TupleExpr prepared, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluation,
 			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames,
 			boolean finalTupleResult) {
@@ -484,6 +523,7 @@ final class LmdbNativeAggregateCompiler {
 		if (semanticProjection != null) {
 			return new CompileResult(semanticProjection, LmdbNativeExplain.KIND_ROW, false, false);
 		}
+		Set<ExtensionElem> semanticAssignments = Set.of();
 		QueryEvaluationStep step = null;
 		String kind = LmdbNativeExplain.KIND_ROW;
 		if (expr instanceof Filter && ((Filter) expr).getArg() instanceof Group) {
@@ -496,6 +536,9 @@ final class LmdbNativeAggregateCompiler {
 			step = NativeDescribeStep.tryCompile(expr, context, strategy, source);
 			if (step == null) {
 				step = compiler.compileAggregateRoot(expr);
+				if (step != null) {
+					semanticAssignments = compiler.semanticAssignments();
+				}
 			}
 			if (step == null) {
 				step = compiler.compileMultiProjectionRoot(expr);
@@ -517,7 +560,11 @@ final class LmdbNativeAggregateCompiler {
 			if (step == null && NativeRootPipeline.enabled()) {
 				// Modifier stacks are peeled before the ordinary row compiler: an aggregate projection beneath
 				// ORDER/SLICE must reach the aggregate entry point, not be mistaken for computed BIND expressions.
-				step = NativeRootPipeline.tryCompile(expr, context, strategy, source, rootEvaluation);
+				var pipeline = NativeRootPipeline.tryCompile(expr, context, strategy, source, rootEvaluation);
+				if (pipeline != null) {
+					step = pipeline.step();
+					semanticAssignments = pipeline.semanticAssignments();
+				}
 			}
 			if (step == null && !rowRootAttempted) {
 				// the aggregate attempt above may have declined after freezing its planner's layout
@@ -543,7 +590,10 @@ final class LmdbNativeAggregateCompiler {
 			// A native host around at least one generic island (M-A1b): the hybrid plan class.
 			kind = LmdbNativeExplain.KIND_HYBRID;
 		}
-		return new CompileResult(step, kind, compiler.slotBudgetExceeded, compiler.sawIsland);
+		return new CompileResult(step, kind, compiler.slotBudgetExceeded, compiler.sawIsland,
+				step == null ? NativeBindingAssignmentGuardStep.Analysis.NONE
+						: NativeBindingAssignmentGuardStep.analyze(expr, strategy.assignmentCandidates(expr),
+								semanticAssignments, prepared));
 	}
 
 	/** Only a Group feeding the outer result through non-buffering wrappers may fund completed output. */
@@ -587,7 +637,11 @@ final class LmdbNativeAggregateCompiler {
 		return null;
 	}
 
-	private record CompileResult(QueryEvaluationStep step, String kind, boolean capacityExceeded, boolean sawIsland) {
+	private record CompileResult(QueryEvaluationStep step, String kind, boolean capacityExceeded, boolean sawIsland,
+			NativeBindingAssignmentGuardStep.Analysis assignments) {
+		private CompileResult(QueryEvaluationStep step, String kind, boolean capacityExceeded, boolean sawIsland) {
+			this(step, kind, capacityExceeded, sawIsland, NativeBindingAssignmentGuardStep.Analysis.NONE);
+		}
 	}
 
 	static boolean validValueForField(Value value, NativePatternField field) {

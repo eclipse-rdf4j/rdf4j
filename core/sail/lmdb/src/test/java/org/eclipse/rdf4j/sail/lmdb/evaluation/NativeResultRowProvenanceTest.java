@@ -60,13 +60,10 @@ class NativeResultRowProvenanceTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void localOverlayAuthoritySurvivesLazyProvenanceReceipt(boolean spill) {
-		String old = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, spill ? "16384" : "1048576");
-		long files = NativeLazyResultReplay.OPEN_FILES.get(), spills = NativeLazyResultReplay.SPILLS.get();
+	void localOverlayAuthoritySurvivesLazyProvenanceReceipt(boolean large) {
 		NativeExecutionContext context = new NativeExecutionContext();
 		var ledger = context.memoryLedger();
-		Frame source = frame(spill ? "payload".repeat(2048) : "tiny", remote());
+		Frame source = frame(large ? "payload".repeat(2048) : "tiny", remote());
 		QueryBindingSet target = new QueryBindingSet(source.row());
 		MapBindingSet localMapping = new MapBindingSet();
 		localMapping.addBinding("written", VF.createIRI("urn:row-origin:written"));
@@ -86,12 +83,12 @@ class NativeResultRowProvenanceTest {
 			assertNull(reader.next());
 			assertEquals(2, producer.position);
 			assertEquals(1, producer.closes);
-			assertEquals(spill, NativeLazyResultReplay.SPILLS.get() > spills);
-		} finally {
-			restore(old);
 		}
-		assertEquals(files, NativeLazyResultReplay.OPEN_FILES.get());
 		assertEquals(0L, ledger.usedBytes());
+		if (large) {
+			NativeLazyReplayBudgetControlTest.assertRefusedBySmallLedger(List.of(augmented.row(), augmented.row()),
+					"payload", "privateGraph", "written");
+		}
 	}
 
 	@Test
@@ -112,20 +109,19 @@ class NativeResultRowProvenanceTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void eagerReplayPreservesTheSelectedDescriptorInResidentAndSpilledRows(boolean spill) {
+	void eagerReplayPreservesTheSelectedDescriptorInSmallAndLargeRows(boolean large) {
 		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(4L << 20, 4L << 20);
 		NativeExecutionContext context = new NativeExecutionContext();
-		String payload = spill ? "payload".repeat(2048) : "tiny";
+		String payload = large ? "payload".repeat(2048) : "tiny";
 		Frame first = frame(payload, remote()), second = frame(payload, remote());
 		assertEquals(first.row(), second.row(), "ordinary row equality must stay independent of descriptor identity");
 		assertFalse(RemoteBNode.sameTrustedIdentity(first.hidden(), second.hidden()));
 		try (context; var ledger = memory.openQuery()) {
-			try (NativeResultReplay replay = new NativeResultReplay(SCHEMA, context, context.cancellation(), ledger,
-					spill ? 16_384L : 1L << 20)) {
+			try (NativeResultReplay replay = new NativeResultReplay(SCHEMA, context, context.cancellation(),
+					ledger)) {
 				replay.append(NativeResultRow.fromBindingSet(SCHEMA, first.row()));
 				replay.append(NativeResultRow.fromBindingSet(SCHEMA, second.row()));
 				replay.finish();
-				assertEquals(spill, replay.spilled());
 				for (int pass = 0; pass < 2; pass++) {
 					try (NativeResultCursor reader = replay.cursor()) {
 						assertFrame(first, reader.next().toBindingSet());
@@ -137,17 +133,18 @@ class NativeResultRowProvenanceTest {
 			assertEquals(0L, ledger.usedBytes(), "row and descriptor reservations retire with the replay");
 		}
 		assertEquals(0L, memory.usedBytes());
+		if (large) {
+			NativeLazyReplayBudgetControlTest.assertRefusedBySmallLedger(List.of(first.row(), second.row()),
+					"payload", "privateGraph");
+		}
 	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void lazyReplayKeepsSourceDescriptorsAcrossAdvancementAndSpill(boolean spill) {
-		String old = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, spill ? "16384" : "1048576");
-		long files = NativeLazyResultReplay.OPEN_FILES.get(), spills = NativeLazyResultReplay.SPILLS.get();
+	void lazyReplayKeepsSourceDescriptorsAcrossAdvancementAndReopening(boolean large) {
 		NativeExecutionContext context = new NativeExecutionContext();
 		var ledger = context.memoryLedger();
-		String payload = spill ? "payload".repeat(2048) : "tiny";
+		String payload = large ? "payload".repeat(2048) : "tiny";
 		Frame first = frame(payload, remote()), second = frame(payload, remote());
 		Producer producer = new Producer(List.of(first.row(), second.row()), context.cancellation());
 		try (context;
@@ -163,30 +160,27 @@ class NativeResultRowProvenanceTest {
 			}
 			assertEquals(2, producer.position);
 			assertEquals(1, producer.closes);
-			assertEquals(spill, NativeLazyResultReplay.SPILLS.get() > spills);
-		} finally {
-			restore(old);
 		}
 		assertEquals(0L, ledger.usedBytes());
-		assertEquals(files, NativeLazyResultReplay.OPEN_FILES.get());
+		if (large) {
+			NativeLazyReplayBudgetControlTest.assertRefusedBySmallLedger(List.of(first.row(), second.row()),
+					"payload", "privateGraph");
+		}
 	}
 
 	static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> unknownModes() {
 		return java.util.stream.Stream.of(false, true)
 				.flatMap(lazy -> java.util.stream.Stream.of(false, true)
-						.map(spill -> org.junit.jupiter.params.provider.Arguments.of(lazy, spill)));
+						.map(large -> org.junit.jupiter.params.provider.Arguments.of(lazy, large)));
 	}
 
-	@ParameterizedTest(name = "lazy={0}, spill={1}")
+	@ParameterizedTest(name = "lazy={0}, large={1}")
 	@org.junit.jupiter.params.provider.MethodSource("unknownModes")
-	void replayDoesNotPromoteTrackedUnknownAtANewRequestEntry(boolean lazy, boolean spill) {
-		String old = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, spill ? "16384" : "1048576");
-		long files = NativeLazyResultReplay.OPEN_FILES.get(), spills = NativeLazyResultReplay.SPILLS.get();
+	void replayDoesNotPromoteTrackedUnknownAtANewRequestEntry(boolean lazy, boolean large) {
 		NativeExecutionContext context = new NativeExecutionContext();
 		var ledger = context.memoryLedger();
 		MapBindingSet plain = new MapBindingSet();
-		plain.addBinding("payload", VF.createLiteral(spill ? "payload".repeat(2048) : "tiny"));
+		plain.addBinding("payload", VF.createLiteral(large ? "payload".repeat(2048) : "tiny"));
 		BindingSet tracked = BindingSetOrigin.with(plain, BindingSetOrigin.of(EmptyBindingSet.getInstance()));
 		assertFalse(BindingSetOrigin.of(BindingSetOrigin.requestInput(tracked)).isRequest("payload"),
 				"real entry deliberately does not promote a tracked UNKNOWN source");
@@ -201,12 +195,10 @@ class NativeResultRowProvenanceTest {
 						producer);
 			} else {
 				eager = new NativeResultReplay(new NativeResultRow.Schema("payload"), context, context.cancellation(),
-						ledger,
-						spill ? 16_384L : 1L << 20);
+						ledger);
 				eager.append(NativeResultRow.fromBindingSet(tracked));
 				eager.append(NativeResultRow.fromBindingSet(plain));
 				eager.finish();
-				assertEquals(spill, eager.spilled());
 			}
 			try (NativeResultCursor reader = lazy ? deferred.cursor(context.cancellation()) : eager.cursor()) {
 				BindingSet first = reader.next().toBindingSet(), second = reader.next().toBindingSet();
@@ -218,9 +210,6 @@ class NativeResultRowProvenanceTest {
 						"the common untracked row must not acquire a synthetic tracked origin");
 				assertNull(reader.next());
 			}
-			if (lazy) {
-				assertEquals(spill, NativeLazyResultReplay.SPILLS.get() > spills);
-			}
 		} finally {
 			if (deferred != null) {
 				deferred.close();
@@ -229,21 +218,19 @@ class NativeResultRowProvenanceTest {
 				eager.close();
 			}
 			context.close();
-			restore(old);
 		}
-		assertEquals(files, NativeLazyResultReplay.OPEN_FILES.get());
 		assertEquals(0L, ledger.usedBytes());
 		if (lazy) {
 			assertEquals(2, producer.position);
 			assertEquals(1, producer.closes);
 		}
+		if (large) {
+			NativeLazyReplayBudgetControlTest.assertRefusedBySmallLedger(List.of(tracked, plain), "payload");
+		}
 	}
 
 	@Test
-	void cancellationAfterOneRowRetiresDescriptorSpillAndProducerWithoutAnotherPull() {
-		String old = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "16384");
-		long files = NativeLazyResultReplay.OPEN_FILES.get();
+	void cancellationAfterOneRowRetiresDescriptorReplayAndProducerWithoutAnotherPull() {
 		NativeExecutionContext context = new NativeExecutionContext();
 		var ledger = context.memoryLedger();
 		Frame first = frame("payload".repeat(2048), remote());
@@ -258,61 +245,55 @@ class NativeResultRowProvenanceTest {
 			assertTrue(replay.requestCancellation());
 			assertThrows(KernelQueryCancelledException.class, reader::next);
 			assertEquals(before, producer.position, "cancellation cannot replay or consume another source row");
-		} finally {
-			restore(old);
 		}
 		assertEquals(1, producer.closes);
 		assertEquals(1, producer.cancellations);
 		assertEquals(0L, ledger.usedBytes());
-		assertEquals(files, NativeLazyResultReplay.OPEN_FILES.get());
 	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void manyDistinctAuthoritiesRemainBoundedWithAndWithoutAQueryLedger(boolean withLedger) {
-		assertAuthorityBudget(withLedger, false);
+	void manyDistinctAuthoritiesRemainBoundedWithAndWithoutAnExecutionContext(boolean withContext) {
+		assertAuthorityBudget(withContext, false);
 	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void largeAuthorityNamesRemainBoundedBeforeDictionaryPublication(boolean withLedger) {
-		assertAuthorityBudget(withLedger, true);
+	void largeAuthorityNamesRemainBoundedWithAndWithoutAnExecutionContext(boolean withContext) {
+		assertAuthorityBudget(withContext, true);
 	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void identicalPayloadWithoutAuthorityCompletesBySpillingUnderTheSamePolicies(boolean withLedger) {
+	void identicalPayloadWithoutAuthorityCompletesUnderTheSameLedger(boolean withContext) {
 		String old = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
 		LmdbQueryMemoryManager prior = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(49_152L, 49_152L);
 		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "65536");
-		if (withLedger) {
+		if (withContext) {
 			LmdbNativeHashJoin.queryMemoryOverride = memory;
 		}
-		long files = NativeLazyResultReplay.OPEN_FILES.get(), spills = NativeLazyResultReplay.SPILLS.get();
-		NativeExecutionContext context = withLedger ? new NativeExecutionContext() : null;
+		NativeExecutionContext context = withContext ? new NativeExecutionContext() : null;
+		var ledger = withContext ? context.memoryLedger() : memory.openQuery();
 		NativeCancellationToken cancellation = context == null ? new NativeCancellationToken() : context.cancellation();
-		Value payload = VF.createLiteral("p".repeat(32768));
 		java.util.ArrayList<BindingSet> rows = new java.util.ArrayList<>();
 		for (int index = 0; index < 64; index++) {
 			MapBindingSet row = new MapBindingSet();
-			row.addBinding("payload", payload);
+			row.addBinding("payload", budgetPayload(index));
 			rows.add(row);
 		}
 		Producer producer = new Producer(rows, cancellation);
-		try (NativeLazyResultReplay replay = new NativeLazyResultReplay(new String[] { "payload" }, context,
-				cancellation, producer)) {
+		try (NativeLazyResultReplay replay = budgetReplay(context, cancellation, producer, ledger)) {
 			try (NativeResultCursor reader = replay.cursor(cancellation)) {
 				int count = 0;
 				for (NativeResultRow next; (next = reader.next()) != null; count++) {
-					assertEquals(payload, next.cell("payload").value());
+					assertEquals(budgetPayload(count), next.cell("payload").value());
 				}
 				assertEquals(rows.size(), count,
-						"ordinary large payload must complete, independent of metadata admission");
+						"the payload of the authority tests must complete, independent of metadata admission");
 			}
 			assertEquals(rows.size(), producer.position);
 			assertEquals(1, producer.closes);
-			assertTrue(NativeLazyResultReplay.SPILLS.get() > spills, "the control really spills under the same policy");
 		} finally {
 			if (context != null) {
 				context.close();
@@ -320,22 +301,48 @@ class NativeResultRowProvenanceTest {
 			LmdbNativeHashJoin.queryMemoryOverride = prior;
 			restore(old);
 		}
-		assertEquals(files, NativeLazyResultReplay.OPEN_FILES.get());
-		if (withLedger) {
-			assertEquals(0L, memory.usedBytes());
+		assertEquals(0L, ledger.usedBytes());
+		assertEquals(0L, memory.usedBytes());
+	}
+
+	@Test
+	void replayWithoutAQueryLedgerIsRefusedBeforeItsFirstPull() {
+		NativeCancellationToken cancellation = new NativeCancellationToken();
+		Producer producer = new Producer(List.of(new MapBindingSet()), cancellation);
+		NullPointerException implicit = assertThrows(NullPointerException.class,
+				() -> new NativeLazyResultReplay(new String[] { "payload" }, null, cancellation, producer));
+		assertEquals("lazy result replay requires a query memory ledger", implicit.getMessage());
+		NullPointerException explicit = assertThrows(NullPointerException.class,
+				() -> new NativeLazyResultReplay(new String[] { "payload" }, null, cancellation, producer, null, null));
+		assertEquals("lazy result replay requires a query memory ledger", explicit.getMessage());
+		assertEquals(0, producer.position);
+	}
+
+	@Test
+	void payloadLargerThanTheLedgerIsRefusedWithoutAnotherPull() {
+		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(49_152L, 49_152L);
+		MapBindingSet row = new MapBindingSet();
+		row.addBinding("payload", VF.createLiteral("p".repeat(32768)));
+		try (NativeExecutionContext context = new NativeExecutionContext(); var ledger = memory.openQuery()) {
+			Producer producer = new Producer(java.util.Collections.nCopies(64, row), context.cancellation());
+			QueryEvaluationException failure = assertThrows(QueryEvaluationException.class,
+					() -> new NativeLazyResultReplay(new String[] { "payload" }, context, context.cancellation(),
+							producer, ledger, null));
+			assertEquals("Lazy result replay row refused by query memory ledger", failure.getMessage());
+			assertEquals(1, producer.position, "refused input is never retried or advanced");
+			assertEquals(1, producer.closes);
+			assertEquals(0L, ledger.usedBytes());
 		}
+		assertEquals(0L, memory.usedBytes());
 	}
 
 	@Test
 	void realMemoryReclamationCancellationStopsMetadataPreflightBeforePublication() {
-		String old = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
 		LmdbQueryMemoryManager prior = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(65_536L, 65_536L);
 		LmdbNativeHashJoin.queryMemoryOverride = memory;
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "65536");
 		NativeExecutionContext context = new NativeExecutionContext();
 		var ledger = context.memoryLedger();
-		long files = NativeLazyResultReplay.OPEN_FILES.get();
 		MapBindingSet request = new MapBindingSet();
 		request.addBinding("external", VF.createIRI("urn:metadata-cancel:" + "x".repeat(8192)));
 		QueryBindingSet row = new QueryBindingSet();
@@ -369,24 +376,22 @@ class NativeResultRowProvenanceTest {
 			assertEquals(1, producer.position);
 			assertEquals(1, producer.closes);
 			assertEquals(0L, ledger.usedBytes());
-			assertEquals(files, NativeLazyResultReplay.OPEN_FILES.get());
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = prior;
-			restore(old);
 		}
 		assertEquals(0L, memory.usedBytes());
 	}
 
-	private static void assertAuthorityBudget(boolean withLedger, boolean largeNames) {
+	private static void assertAuthorityBudget(boolean withContext, boolean largeNames) {
 		String old = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
 		LmdbQueryMemoryManager prior = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(49_152L, 49_152L);
 		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "65536");
-		if (withLedger) {
+		if (withContext) {
 			LmdbNativeHashJoin.queryMemoryOverride = memory;
 		}
-		long files = NativeLazyResultReplay.OPEN_FILES.get();
-		NativeExecutionContext context = withLedger ? new NativeExecutionContext() : null;
+		NativeExecutionContext context = withContext ? new NativeExecutionContext() : null;
+		var ledger = withContext ? context.memoryLedger() : memory.openQuery();
 		NativeCancellationToken cancellation = context == null ? new NativeCancellationToken() : context.cancellation();
 		RuntimeException cleanup = new IllegalStateException("owned metadata-budget cleanup");
 		java.util.ArrayList<BindingSet> frames = new java.util.ArrayList<>();
@@ -398,22 +403,23 @@ class NativeResultRowProvenanceTest {
 							VF.createIRI("urn:row-origin:" + index + ":" + "x".repeat(8192)));
 			parameter.addBinding(name, value);
 			QueryBindingSet row = new QueryBindingSet();
-			row.addBinding("payload", VF.createLiteral("p".repeat(32768)));
+			row.addBinding("payload", budgetPayload(index));
 			frames.add(BindingSetOrigin.with(row, BindingSetOrigin.of(BindingSetOrigin.optimizationInput(parameter))));
 		}
 		Producer producer = new Producer(frames, cancellation);
 		producer.closeFailure = cleanup;
-		try (NativeLazyResultReplay replay = new NativeLazyResultReplay(new String[] { "payload" }, context,
-				cancellation, producer)) {
+		try (NativeLazyResultReplay replay = budgetReplay(context, cancellation, producer, ledger)) {
 			QueryEvaluationException failure;
 			try (NativeResultCursor reader = replay.cursor(cancellation)) {
 				failure = assertThrows(QueryEvaluationException.class, () -> {
 					while (reader.next() != null) {
 					}
 				},
-						"retained authority must be bounded even when AggregateMemory has no ledger");
+						"retained authority must be bounded even without an execution context");
 			}
 			assertTrue(producer.position > 0 && producer.position < frames.size(), "refusal settles a consumed prefix");
+			assertEquals("Lazy result replay provenance refused by query memory ledger", failure.getMessage(),
+					"the authority exceeds the budget, not the small payload");
 			assertArrayEquals(new Throwable[] { cleanup }, failure.getSuppressed());
 			int consumed = producer.position;
 			assertSame(failure, assertThrows(QueryEvaluationException.class, () -> replay.cursor(cancellation)));
@@ -426,10 +432,8 @@ class NativeResultRowProvenanceTest {
 			restore(old);
 		}
 		assertEquals(1, producer.closes);
-		assertEquals(files, NativeLazyResultReplay.OPEN_FILES.get());
-		if (withLedger) {
-			assertEquals(0L, memory.usedBytes());
-		}
+		assertEquals(0L, ledger.usedBytes());
+		assertEquals(0L, memory.usedBytes());
 	}
 
 	@Test
@@ -453,6 +457,19 @@ class NativeResultRowProvenanceTest {
 		assertTrue(supplied.parameterValue("hidden") == replacement);
 		assertFalse(RemoteBNode.sameTrustedIdentity(original.hidden(), replacement));
 		assertTrue(hidden(original.row()) == original.hidden(), "the source authority remains immutable");
+	}
+
+	/** With a context, the replay finds the ledger itself. Without one, its creator must supply the ledger. */
+	private static NativeLazyResultReplay budgetReplay(NativeExecutionContext context,
+			NativeCancellationToken cancellation, Producer producer, LmdbQueryMemoryManager.QueryLedger ledger) {
+		String[] names = { "payload" };
+		return context != null ? new NativeLazyResultReplay(names, context, cancellation, producer)
+				: new NativeLazyResultReplay(names, null, cancellation, producer, ledger, null);
+	}
+
+	/** Small enough that all rows of the budget tests fit, so only their authority can exceed the budget. */
+	private static Value budgetPayload(int index) {
+		return VF.createLiteral("payload:" + index);
 	}
 
 	private record Frame(BindingSet row, RemoteBNode hidden) {

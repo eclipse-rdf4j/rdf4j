@@ -55,13 +55,14 @@ class LmdbGenericStatementAccessTelemetryTest {
 		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
 		LmdbStatementAccessArbiter.ReusableMeasurement reusable = new LmdbStatementAccessArbiter.ReusableMeasurement();
 		ReportingRecords records = new ReportingRecords(new long[] { 5, 2, 3 }, null, null, null);
-		RecordIterator first = reusable.wrap(records, evidence, 0, 0L, 5D);
+		RecordIterator first = reusable.wrap(records, evidence.decide(0L, 0, 5D, 1, 5D), 0L, 5D, null);
 		assertAxes(first, 5L, 2L, 3L);
 		exhaust(first);
 		first.close();
 		assertAxes(first, 5L, 2L, 3L);
 		assertThat(first.getIndexName()).isEqualTo("spoc");
-		RecordIterator second = reusable.wrap(EmptyRecordIterator.INSTANCE, evidence, 0, 0L, 1D);
+		RecordIterator second = reusable.wrap(EmptyRecordIterator.INSTANCE,
+				evidence.decide(0L, 0, 1D, 1, 1D), 0L, 1D, null);
 		assertAxes(second, -1L, -1L, -1L);
 		assertThat(second.getIndexName()).isEmpty();
 		second.close();
@@ -229,7 +230,8 @@ class LmdbGenericStatementAccessTelemetryTest {
 
 	private static RecordIterator measured(RecordIterator records,
 			LmdbStatementAccessArbiter.RuntimeEvidence evidence, AdjacencyAccessObserver observer) {
-		return LmdbStatementAccessArbiter.measured(records, evidence, 0L, 0, 0L, 5D, observer, false);
+		return LmdbStatementAccessArbiter.measured(records, evidence.decide(0L, 0, 5D, 1, 5D), 0L, 5D,
+				observer);
 	}
 
 	private static void exhaust(RecordIterator measured) {

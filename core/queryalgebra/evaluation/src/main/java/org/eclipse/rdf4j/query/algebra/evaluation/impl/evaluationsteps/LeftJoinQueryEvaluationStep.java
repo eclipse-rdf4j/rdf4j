@@ -206,7 +206,7 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 			if (!problemNames.isEmpty()) {
 				PreparedRestrictionPlan independentPlan = plan;
 				plan = plan.withOpener((input, owner) -> problemNames.stream().anyMatch(input::hasBinding)
-						? RestrictionCompiler.replayInvocation(standard, input, strategy.getCollectionFactory(),
+						? RestrictionCompiler.replayInvocation(context, standard, input,
 								restrictionCapturer, leftJoin)
 						: independentPlan.open(input, owner));
 			}
@@ -1195,9 +1195,11 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 		if (joinCondition == null) {
 			return prepareRightArg;
 		} else if (canEvaluateConditionBasedOnLeftHandSide(join)
+				&& !TupleExprs.requiresIndependentEvaluation(join.getRightArg())
 				&& QueryEvaluationUtility.canDiscardWithoutEvaluation(join.getRightArg())) {
 			// pre-filtering skips right-hand evaluation for rejected left solutions, which is only permitted
-			// when the skipped operand cannot raise an observable query-fatal error
+			// when the skipped operand cannot raise an observable query-fatal error. An independently scoped operand
+			// must first supply a compatible row: its condition may fail the query, but not for an unmatched left row
 			return new PreFilterQueryEvaluationStep(
 					prepareRightArg,
 					new ScopedQueryValueEvaluationStep(join.getAssuredBindingNames(), joinCondition),

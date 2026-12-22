@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
@@ -21,7 +22,10 @@ import java.util.List;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -29,19 +33,59 @@ import org.junit.jupiter.api.parallel.Resources;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class NativeLazyReplayBudgetControlTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+	private static final long SMALL_LEDGER_BYTES = 16_384L;
+
+	/**
+	 * A replay keeps its rows in query memory only. Rows whose first payload alone exceeds a 16 KiB ledger are refused
+	 * by every replay owner with its own exception. The input is closed, never retried, and leaves no claim behind.
+	 */
+	static void assertRefusedBySmallLedger(List<BindingSet> rows, String... names) {
+		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(SMALL_LEDGER_BYTES, SMALL_LEDGER_BYTES);
+		NativeResultRow.Schema schema = new NativeResultRow.Schema(names);
+		try (NativeExecutionContext context = new NativeExecutionContext(); var ledger = memory.openQuery()) {
+			Producer producer = new Producer(rows, context.cancellation());
+			QueryEvaluationException lazy = assertThrows(QueryEvaluationException.class,
+					() -> new NativeLazyResultReplay(names, context, context.cancellation(), producer, ledger, null));
+			assertEquals("Lazy result replay row refused by query memory ledger", lazy.getMessage());
+			assertEquals(1, producer.position, "a refused row is never retried or advanced past");
+			assertEquals(1, producer.closes);
+			assertEquals(0L, ledger.usedBytes(), "a refused lazy replay leaves no claim");
+			try (NativeResultReplay required = new NativeResultReplay(schema, context, context.cancellation(),
+					ledger)) {
+				NativeResultReplay.MemoryRefusal refusal = assertThrows(NativeResultReplay.MemoryRefusal.class,
+						() -> required.append(NativeResultRow.fromBindingSet(schema, rows.getFirst())));
+				assertEquals("Result replay row refused by query memory ledger", refusal.getMessage());
+				assertThrows(IllegalStateException.class, required::finish, "a refused result cannot be published");
+				assertEquals(0L, ledger.usedBytes(), "a refused required replay leaves no claim");
+			}
+			try (NativeResultReplay candidate = new NativeResultReplay(schema, context, context.cancellation(), ledger,
+					true, NativeResultReplay.Mode.CANDIDATE)) {
+				assertThrows(KernelRuntime.AllocationDeniedException.class,
+						() -> candidate.append(NativeResultRow.fromBindingSet(schema, rows.getFirst())));
+				assertThrows(IllegalStateException.class, candidate::finish, "a declined result cannot be published");
+				assertEquals(0L, ledger.usedBytes(), "a declined candidate leaves no claim");
+			}
+		}
+		assertEquals(0L, memory.usedBytes());
+	}
 
 	@Test
-	void metadataFreeLargeRowsSpillWithinSixteenKiBPolicy() {
+	void metadataFreeLargeRowsAreRefusedByASixteenKiBLedger() {
+		MapBindingSet row = new MapBindingSet();
+		row.addBinding("payload", VF.createLiteral("payload".repeat(2048)));
+		assertRefusedBySmallLedger(List.of(row, row), "payload");
+	}
+
+	@Test
+	void metadataFreeLargeRowsStayInQueryMemoryUnderASixteenKiBGroupPolicy() {
 		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
 		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "16384");
-		long files = NativeLazyResultReplay.OPEN_FILES.get();
-		long spills = NativeLazyResultReplay.SPILLS.get();
 		NativeExecutionContext context = new NativeExecutionContext();
 		var ledger = context.memoryLedger();
 		try (context) {
 			Value payload = VF.createLiteral("payload".repeat(2048));
 			assertTrue(NativeRuntimeValueTable.retainedValueBytes(payload, 0) > 8192L,
-					"the two-row result cannot fit in the lazy replay's post-workspace resident share");
+					"the two-row result cannot fit in the group policy as plain values");
 			MapBindingSet first = new MapBindingSet();
 			first.addBinding("payload", payload);
 			MapBindingSet second = new MapBindingSet();
@@ -57,8 +101,7 @@ class NativeLazyReplayBudgetControlTest {
 				assertNull(reader.next());
 				assertEquals(2, producer.position);
 				assertEquals(1, producer.closes);
-				assertTrue(NativeLazyResultReplay.SPILLS.get() > spills,
-						"metadata-free rows are accepted by spilling at the same 16 KiB limit");
+				assertTrue(ledger.usedBytes() > 0L, "the replay charges its rows to the query ledger while it is open");
 			}
 		} finally {
 			if (previous == null) {
@@ -67,7 +110,6 @@ class NativeLazyReplayBudgetControlTest {
 				System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
 			}
 		}
-		assertEquals(files, NativeLazyResultReplay.OPEN_FILES.get());
 		assertEquals(0L, ledger.usedBytes());
 	}
 

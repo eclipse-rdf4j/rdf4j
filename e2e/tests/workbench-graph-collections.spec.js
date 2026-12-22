@@ -336,6 +336,7 @@ test('a new layout picks up the moving paths of a network with loops and paralle
 });
 
 test('a layout chosen from the dot overview finishes moving before the cards appear', async ({page}) => {
+    await page.clock.install();
     const {pageErrors} = await openGraph(page);
     const scene = page.locator('.graph-explorer');
     await settled(scene.locator('.graph-node').first());
@@ -344,22 +345,20 @@ test('a layout chosen from the dot overview finishes moving before the cards app
     for (let step = 0; step < 30 && !await dots.count(); step++) await zoomOut.click();
     await expect(dots).toBeVisible();
     await scene.getByLabel('Choose graph layout').click();
-    await scene.evaluate(element => {
-        const drawn = new Set();
-        const observe = () => {
-            const canvas = element.querySelector('.large-graph-interactive');
-            if (!canvas) {
-                element.setAttribute('data-moving-dot-frames', String(drawn.size));
-                return;
-            }
-            if (element.textContent.includes('Arranged in a square.')) drawn.add(canvas.getAttribute('data-frames'));
-            requestAnimationFrame(observe);
-        };
-        requestAnimationFrame(observe);
-    });
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
     await scene.getByRole('button', {name: 'Square', exact: true}).click();
+    await expect(scene.getByText('Arranged in a square.', {exact: true})).toBeVisible();
+    // Sample each draw directly. The cards can appear before a separate animation callback reports its count.
+    const drawn = new Set();
+    await expect.poll(async () => {
+        await page.clock.runFor(16);
+        const frame = await scene.evaluate(element =>
+            element.querySelector('.large-graph-interactive')?.getAttribute('data-frames'));
+        if (frame) drawn.add(frame);
+        return frame === undefined;
+    }, {intervals: [0]}).toBe(true);
     await expect(scene.locator('.graph-node').first()).toBeVisible();
-    expect(Number(await scene.getAttribute('data-moving-dot-frames'))).toBeGreaterThan(2);
+    expect(drawn.size).toBeGreaterThan(2);
     expect(pageErrors).toEqual([]);
 });
 
@@ -368,6 +367,7 @@ for (const motion of ['no-preference', 'reduce']) {
             'Organize network animates a list graph with Values on', async ({ page }) => {
         const { data, entryLinks, owner, publishes } = publicationUnion();
         await page.emulateMedia({ reducedMotion: motion });
+        await page.clock.install();
         const { pageErrors } = await openGraph(page, [binding(owner, RDF + 'type', publishes), ...data]);
         const explorer = page.locator('.graph-explorer');
         const values = explorer.getByRole('button', { name: 'Show values and types as nodes' });
@@ -389,6 +389,8 @@ for (const motion of ['no-preference', 'reduce']) {
         const displaced = await ownerCard.getAttribute('transform');
         await explorer.getByLabel('Choose graph layout').click();
 
+        // Advance one animation frame at a time so a busy browser cannot skip the intermediate routes.
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
         await explorer.evaluate((element, { ownerId, edgeId, head }) => {
             const frames = new Map();
             const capture = () => {
@@ -424,6 +426,12 @@ for (const motion of ['no-preference', 'reduce']) {
         }, { ownerId, edgeId: JSON.stringify(entryLinks[0]), head });
         await explorer.getByRole('button', { name: 'Organize network', exact: true }).click();
         await expect(explorer.getByText('Organized the network.')).toBeVisible();
+        const canvas = explorer.locator('.canvas-wrap');
+        if (motion === 'no-preference') await expect(canvas).toHaveAttribute('data-layout-motion', '');
+        await expect.poll(async () => {
+            await page.clock.runFor(16);
+            return canvas.getAttribute('data-layout-motion');
+        }, { intervals: [0] }).toBeNull();
         await expect(explorer.locator('.edge.show-label')).toHaveCount(11);
         await expect(union.locator('path')).toBeVisible();
         await expect(ownerCard).not.toHaveAttribute('transform', displaced);

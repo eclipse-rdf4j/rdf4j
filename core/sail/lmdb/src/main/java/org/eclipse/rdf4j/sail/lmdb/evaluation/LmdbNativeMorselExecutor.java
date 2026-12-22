@@ -18,6 +18,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntConsumer;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.ReadOperationClosedException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
@@ -32,11 +33,18 @@ final class LmdbNativeMorselExecutor<T> implements AutoCloseable {
 		void run(int index, LmdbNativeMorselExecutor<T> execution) throws Exception;
 	}
 
+	@FunctionalInterface
+	interface RangeWorker<T, I> {
+		void run(int index, LmdbNativeRangeClaims<I>.Claim claim, LmdbNativeMorselExecutor<T> execution)
+				throws Exception;
+	}
+
 	final NativeCancellationToken cancellation;
 	private final ArrayBlockingQueue<T> output;
 	private final NativeExecutionContext.WorkerTasks finished;
 	private final int workers;
 	private volatile Throwable failure;
+	private volatile LmdbNativeRangeClaims<?> rangeClaims;
 	private boolean started;
 	private boolean closed;
 	private volatile boolean reported;
@@ -97,6 +105,31 @@ final class LmdbNativeMorselExecutor<T> implements AutoCloseable {
 		}
 	}
 
+	/** Runs an ordered set of immutable windows through the same cancellation and bounded exchange. */
+	<I> void startRanges(Executor executor, LmdbNativeRangeClaims<I> claims, RangeWorker<T, I> task,
+			IntConsumer onHelperRequest) throws IOException {
+		if (started || closed) {
+			throw new IllegalStateException("morsel execution already started or closed");
+		}
+		Objects.requireNonNull(executor, "executor");
+		Objects.requireNonNull(task, "task");
+		rangeClaims = Objects.requireNonNull(claims, "claims");
+		start(executor, (index, running) -> {
+			Runnable idle = onHelperRequest == null ? null : () -> onHelperRequest.accept(index);
+			while (!running.stopped()) {
+				try (var claim = claims.take(idle)) {
+					if (claim == null || running.stopped()) {
+						return;
+					}
+					task.run(index, claim, running);
+					if (!running.stopped() && !claim.exhausted()) {
+						throw new IllegalStateException("Range worker returned before completing its claim");
+					}
+				}
+			}
+		});
+	}
+
 	/** Only this worker's attributed control flow is cancellation; cleanup failures remain failures. */
 	private boolean ownedWorkerStop(Throwable problem, NativeExecutionContext.WorkerTasks.Task worker,
 			NativeExecutionContext.WorkerContext context) {
@@ -118,6 +151,10 @@ final class LmdbNativeMorselExecutor<T> implements AutoCloseable {
 
 	void stop() {
 		cancellation.requestCancellation();
+		var claims = rangeClaims;
+		if (claims != null) {
+			claims.cancel();
+		}
 	}
 
 	private synchronized void fail(Throwable problem) {

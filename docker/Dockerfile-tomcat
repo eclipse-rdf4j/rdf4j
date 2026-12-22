@@ -1,30 +1,32 @@
 # Temp to reduce image size
-FROM ubuntu:noble AS temp
+FROM tomcat:11.0-jdk25-temurin-noble AS base
+FROM base AS temp
 
 ARG OTEL_JAVAAGENT_VERSION=2.14.0
 ARG OTEL_JAVAAGENT_SHA256=16f8e28fa1ddcd56ed85bf633bd1d1fbc78ea7c4cc50e8c5726b2a319f5058c8
-
-RUN  apt-get clean && apt-get update && apt-get install -y unzip curl
 
 COPY ignore/rdf4j.zip /tmp/rdf4j.zip
 
 WORKDIR /tmp
 
-RUN unzip -q /tmp/rdf4j.zip
+RUN jar xf /tmp/rdf4j.zip
 
 # bundle the OpenTelemetry Java agent so it is available offline at container startup;
 # activated conditionally by entrypoint-tomcat.sh, see there. The checksum is pinned to guard
 # against a corrupted/tampered download; update it together with OTEL_JAVAAGENT_VERSION, e.g.:
 #   curl -fsSL "https://repo1.maven.org/maven2/io/opentelemetry/javaagent/opentelemetry-javaagent/<version>/opentelemetry-javaagent-<version>.jar.sha256"
-RUN curl -fsSL -o /tmp/opentelemetry-javaagent.jar \
-	"https://repo1.maven.org/maven2/io/opentelemetry/javaagent/opentelemetry-javaagent/${OTEL_JAVAAGENT_VERSION}/opentelemetry-javaagent-${OTEL_JAVAAGENT_VERSION}.jar" && \
-	echo "${OTEL_JAVAAGENT_SHA256}  /tmp/opentelemetry-javaagent.jar" | sha256sum -c -
+ADD --checksum=sha256:${OTEL_JAVAAGENT_SHA256} --chmod=0644 \
+	https://repo1.maven.org/maven2/io/opentelemetry/javaagent/opentelemetry-javaagent/${OTEL_JAVAAGENT_VERSION}/opentelemetry-javaagent-${OTEL_JAVAAGENT_VERSION}.jar \
+	/tmp/opentelemetry-javaagent.jar
 
 # Final workbench
-FROM tomcat:11.0-jdk25-temurin-noble
+FROM base
 MAINTAINER Bart Hanssens (bart.hanssens@bosa.fgov.be)
 
-RUN apt-get clean && apt-get update && apt-get upgrade -y && apt-get clean
+ARG SKIP_TOMCAT_APT_UPGRADE=false
+RUN if [ "$SKIP_TOMCAT_APT_UPGRADE" != true ]; then \
+	apt-get clean && apt-get update && apt-get upgrade -y && apt-get clean; \
+	fi
 
 ENV JAVA_OPTS="-Xmx2g --add-modules=jdk.incubator.vector"
 ENV CATALINA_OPTS="-Dorg.eclipse.rdf4j.appdata.basedir=/var/rdf4j -Dorg.eclipse.rdf4j.rio.jsonld_secure_mode=false -Drdf4j.query.breaker.enabled=true"

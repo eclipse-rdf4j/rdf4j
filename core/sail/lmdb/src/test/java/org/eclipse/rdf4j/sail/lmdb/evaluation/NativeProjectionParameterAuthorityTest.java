@@ -114,7 +114,7 @@ class NativeProjectionParameterAuthorityTest {
 			try (var source = new org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration<>(
 					java.util.List.of(context.queryBase()).iterator());
 					var result = new org.eclipse.rdf4j.query.algebra.evaluation.iterator.ProjectionIterator(projection,
-							source, parent, evaluationContext, java.util.Set.of("external"))) {
+							source, parent, evaluationContext)) {
 				assertEquals(java.util.List.of(new MapBindingSet()),
 						org.eclipse.rdf4j.query.QueryResults.asList(result),
 						"local source authority blocks mapped parent recovery at the real projection boundary");

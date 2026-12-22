@@ -12,6 +12,12 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
@@ -29,6 +35,12 @@ final class LmdbStatementAccessArbiter {
 	static final int TRAVERSAL_SPILL_SORT = 6;
 	static final int TRAVERSAL_NATIVE_INDEX = 7;
 
+	private static final int MIN_COMPLETIONS = 8;
+	/** Decisions a preferred candidate loses in a row before it is selected again, doubling up to the maximum. */
+	private static final int RETRY_AFTER = 64;
+	private static final int RETRY_AFTER_MAX = 1024;
+	/** A preferred candidate measured more than this many times slower than its alternative is left alone. */
+	private static final double RETRY_MAX_RATIO = 4D;
 	private static final int SOURCE_COUNT = 2;
 	private static final int BINDING_MASK_COUNT = 16;
 	private static final int ORDER_CLASS_COUNT = 5;
@@ -51,26 +63,16 @@ final class LmdbStatementAccessArbiter {
 	private LmdbStatementAccessArbiter() {
 	}
 
-	static Source choose(double adjacencyLow, double adjacencyHigh, double lmdbLow, double lmdbHigh) {
-		return choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh,
-				Double.NaN, Double.NaN, Double.NaN, Double.NaN, false);
+	static double workLow(double work) {
+		return Double.isFinite(work) && work > 0D ? work * 0.75D : 0D;
 	}
 
-	static Source choose(double adjacencyLow, double adjacencyHigh, double lmdbLow, double lmdbHigh,
-			double measuredAdjacencyLow, double measuredAdjacencyHigh,
-			double measuredLmdbLow, double measuredLmdbHigh, boolean measuredReady) {
-		if (measuredReady) {
-			if (beats(measuredLmdbLow, measuredLmdbHigh, measuredAdjacencyLow)) {
-				return Source.LMDB;
-			}
-			if (beats(measuredAdjacencyLow, measuredAdjacencyHigh, measuredLmdbLow)) {
-				return Source.ADJACENCY;
-			}
-		}
-		if (beats(lmdbLow, lmdbHigh, adjacencyLow)) {
-			return Source.LMDB;
-		}
-		return Source.ADJACENCY;
+	static double workHigh(double work) {
+		return Double.isFinite(work) && work >= 0D ? work * 1.25D : Double.POSITIVE_INFINITY;
+	}
+
+	static Source choose(double adjacencyLow, double adjacencyHigh, double lmdbLow, double lmdbHigh) {
+		return beats(lmdbLow, lmdbHigh, adjacencyLow) ? Source.LMDB : Source.ADJACENCY;
 	}
 
 	static Source choose(Source firstSource, double firstLow, double firstHigh,
@@ -107,26 +109,19 @@ final class LmdbStatementAccessArbiter {
 				* TRAVERSAL_COUNT + traversal;
 	}
 
-	static RecordIterator measured(RecordIterator iterator, RuntimeEvidence evidence, int variantKey,
-			long openNanos, double estimatedWork) {
-		return measured(iterator, evidence, 0L, variantKey, openNanos, estimatedWork);
-	}
-
-	static RecordIterator measured(RecordIterator iterator, RuntimeEvidence evidence, long regime, int variantKey,
-			long openNanos, double estimatedWork) {
-		return measured(iterator, evidence, regime, variantKey, openNanos, estimatedWork, null, false);
-	}
-
-	static RecordIterator measured(RecordIterator iterator, RuntimeEvidence evidence, long regime, int variantKey,
-			long openNanos, double estimatedWork, AdjacencyAccessObserver observer, boolean adjacency) {
-		return new MeasuredRecordIterator(iterator, evidence, regime, variantKey, openNanos, estimatedWork, observer,
-				adjacency);
+	static RecordIterator measured(RecordIterator iterator, Decision decision, long openNanos, double estimatedWork,
+			AdjacencyAccessObserver observer) {
+		if (!decision.sampled() && observer == null) {
+			return iterator;
+		}
+		MeasuredRecordIterator measured = new MeasuredRecordIterator();
+		measured.reset(iterator, decision, openNanos, estimatedWork, observer);
+		return measured;
 	}
 
 	/** Records actual source work without teaching the arbiter from a route that did not arbitrate. */
 	static RecordIterator observed(RecordIterator iterator, AdjacencyAccessObserver observer, boolean adjacency) {
-		return observer == null ? iterator
-				: new MeasuredRecordIterator(iterator, null, 0L, 0, 0L, Double.NaN, observer, adjacency);
+		return measured(iterator, adjacency ? Decision.ADJACENCY : Decision.LMDB, 0L, Double.NaN, observer);
 	}
 
 	/** The physical reporter of a newly opened cursor, including after the measurement wrapper closes. */
@@ -145,25 +140,21 @@ final class LmdbStatementAccessArbiter {
 
 	/** Probe-owned measurement wrapper that preserves iterator reuse across repeated retained-probe opens. */
 	static final class ReusableMeasurement {
-		private final MeasuredRecordIterator measured = new MeasuredRecordIterator();
+		private MeasuredRecordIterator measured;
 
 		RecordIterator observe(RecordIterator iterator, AdjacencyAccessObserver observer, boolean adjacency) {
-			return observer == null ? iterator : wrap(iterator, null, 0L, 0, 0L, Double.NaN, observer, adjacency);
+			return wrap(iterator, adjacency ? Decision.ADJACENCY : Decision.LMDB, 0L, Double.NaN, observer);
 		}
 
-		RecordIterator wrap(RecordIterator iterator, RuntimeEvidence evidence, int variantKey,
-				long openNanos, double estimatedWork) {
-			return wrap(iterator, evidence, 0L, variantKey, openNanos, estimatedWork);
-		}
-
-		RecordIterator wrap(RecordIterator iterator, RuntimeEvidence evidence, long regime, int variantKey,
-				long openNanos, double estimatedWork) {
-			return wrap(iterator, evidence, regime, variantKey, openNanos, estimatedWork, null, false);
-		}
-
-		RecordIterator wrap(RecordIterator iterator, RuntimeEvidence evidence, long regime, int variantKey,
-				long openNanos, double estimatedWork, AdjacencyAccessObserver observer, boolean adjacency) {
-			measured.reset(iterator, evidence, regime, variantKey, openNanos, estimatedWork, observer, adjacency);
+		RecordIterator wrap(RecordIterator iterator, Decision decision, long openNanos, double estimatedWork,
+				AdjacencyAccessObserver observer) {
+			if (!decision.sampled() && observer == null) {
+				return iterator;
+			}
+			if (measured == null) {
+				measured = new MeasuredRecordIterator();
+			}
+			measured.reset(iterator, decision, openNanos, estimatedWork, observer);
 			return measured;
 		}
 	}
@@ -180,219 +171,319 @@ final class LmdbStatementAccessArbiter {
 		return !Double.isNaN(low) && low >= 0D;
 	}
 
-	/** Store-scoped fixed primitive posterior. Synchronization occurs once per decision and once per iterator close. */
-	static final class RuntimeEvidence {
-		private static final long MIN_COMPLETIONS = 8L;
-		private final long[] completions = new long[EVIDENCE_SLOTS];
-		private final long[] censors = new long[EVIDENCE_SLOTS];
-		private final long[] alternativeSamples = new long[EVIDENCE_SLOTS];
-		private final double[] rateSums = new double[EVIDENCE_SLOTS];
-		private final double[] rateSquareSums = new double[EVIDENCE_SLOTS];
-		private final long[] regimes = new long[EVIDENCE_SLOTS];
-		/** Set once a candidate's first samples were dropped because its alternative was sampled after them. */
-		private final boolean[] remeasured = new boolean[EVIDENCE_SLOTS];
-		/**
-		 * Sampling the structurally preferred candidate again after measurements overruled it. A candidate that lost is
-		 * not selected, so nothing would correct its measured rate and one noisy period would overrule the preference
-		 * for good. After {@link #RESAMPLE_AFTER} warmed decisions lost in a row the preferred candidate is selected
-		 * for the next {@link #MIN_COMPLETIONS} decisions; the distance doubles while it keeps losing, up to
-		 * {@link #RESAMPLE_AFTER_MAX}, and starts over once it wins. Its new samples are kept apart and replace the old
-		 * ones when there are {@link #MIN_COMPLETIONS} of them, so a scan that never completes changes nothing. A
-		 * candidate measured more than {@link #RESAMPLE_MAX_RATIO} times slower is left alone.
-		 * <p>
-		 * The alternative is deliberately not sampled again while the preferred candidate holds: the rate of a scan is
-		 * not its whole price (the two sources deliver a root scan in different orders, which a top-K above it can pay
-		 * for several times over), so measurements get one bounded chance to overrule the preference, not a standing
-		 * one.
-		 */
-		private static final int RESAMPLE_AFTER = 64;
-		private static final int RESAMPLE_AFTER_MAX = 1024;
-		private static final double RESAMPLE_MAX_RATIO = 4D;
-		private final int[] losses = new int[EVIDENCE_SLOTS];
-		private final int[] resampleAfter = new int[EVIDENCE_SLOTS];
-		private final byte[] resampleRemaining = new byte[EVIDENCE_SLOTS];
-		private final boolean[] resampling = new boolean[EVIDENCE_SLOTS];
-		private final byte[] freshCompletions = new byte[EVIDENCE_SLOTS];
-		private final double[] freshRateSums = new double[EVIDENCE_SLOTS];
-		private final double[] freshRateSquareSums = new double[EVIDENCE_SLOTS];
+	/** Unsampled choices and ordinary sample targets are shared. Each exploratory decision has exactly one owner. */
+	static final class Decision {
+		static final Decision ADJACENCY = new Decision(Source.ADJACENCY, null);
+		static final Decision LMDB = new Decision(Source.LMDB, null);
 
-		synchronized Source choose(double adjacencyLow, double adjacencyHigh, int adjacencyKey,
-				double adjacencyWork, double lmdbLow, double lmdbHigh, int lmdbKey, double lmdbWork) {
-			return choose(0L, adjacencyLow, adjacencyHigh, adjacencyKey, adjacencyWork, lmdbLow, lmdbHigh, lmdbKey,
-					lmdbWork);
+		private final Source source;
+		private final Cell target;
+		private volatile double trialRate = Double.NaN;
+
+		private Decision(Source source, Cell target) {
+			this.source = source;
+			this.target = target;
 		}
 
-		synchronized Source choose(long regime, double adjacencyLow, double adjacencyHigh, int adjacencyKey,
-				double adjacencyWork, double lmdbLow, double lmdbHigh, int lmdbKey, double lmdbWork) {
+		Source source() {
+			return source;
+		}
+
+		boolean sampled() {
+			return target != null;
+		}
+
+		void completed(long activeNanos, double actualWork) {
+			if (activeNanos < 0L || !(actualWork > 0D) || !Double.isFinite(actualWork)) {
+				censored();
+				return;
+			}
+			double rate = activeNanos / actualWork;
+			report(Double.isFinite(rate) ? rate : -1D);
+		}
+
+		void censored() {
+			report(-1D);
+		}
+
+		private void report(double rate) {
+			if (target == null) {
+				return;
+			}
+			if (this == target.sample) {
+				Stats previous = target.stats.get();
+				target.stats.compareAndSet(previous, previous.withSample(rate));
+			} else if (target.retry != null) {
+				target.retry.report(rate);
+			} else {
+				// A lost aggregate update would permanently waste one of just eight exploratory completions.
+				trialRate = rate;
+				target.publishTrials();
+			}
+		}
+	}
+
+	/** Welford's running variance. Keep the interval calculation off the decision path. */
+	private static final class Stats {
+		private static final Stats EMPTY = new Stats(0L, 0L, 0D, 0D);
+
+		private final long completions;
+		private final long censors;
+		private final double mean;
+		private final double squaredDeviations;
+		private final double low;
+		private final double high;
+
+		private Stats(long completions, long censors, double mean, double squaredDeviations) {
+			this.completions = completions;
+			this.censors = censors;
+			this.mean = mean;
+			this.squaredDeviations = squaredDeviations;
+			double radius = completions < MIN_COMPLETIONS ? Double.POSITIVE_INFINITY
+					: 2D * Math.sqrt(Math.max(0D, squaredDeviations) / (completions - 1L) / completions);
+			low = Math.max(0D, mean - radius);
+			high = mean + radius;
+		}
+
+		private Stats withSample(double rate) {
+			if (rate < 0D) {
+				return new Stats(completions, censors + 1L, mean, squaredDeviations);
+			}
+			double delta = rate - mean;
+			double updatedMean = mean + delta / (completions + 1L);
+			return new Stats(completions + 1L, censors, updatedMean, squaredDeviations + delta * (rate - updatedMean));
+		}
+	}
+
+	/** A decision holds this epoch's cell directly, so late closes can only update detached evidence. */
+	private static final class Cell {
+		private final long regime;
+		private final AtomicReference<Stats> stats = new AtomicReference<>(Stats.EMPTY);
+		private final Decision sample;
+		private final Decision[] trials;
+		private final AtomicInteger reservations;
+		/** The preferred candidate only: set once its first samples were dropped. */
+		private final AtomicBoolean remeasured;
+		private final Retry retry;
+
+		private Cell(long regime, Source source) {
+			this.regime = regime;
+			sample = new Decision(source, this);
+			remeasured = source == Source.ADJACENCY ? new AtomicBoolean() : null;
+			retry = source == Source.ADJACENCY ? new Retry(this) : null;
+			if (source == Source.LMDB) {
+				reservations = new AtomicInteger();
+				trials = new Decision[MIN_COMPLETIONS];
+				for (int index = 0; index < trials.length; index++) {
+					trials[index] = new Decision(source, this);
+				}
+			} else {
+				reservations = null;
+				trials = null;
+			}
+		}
+
+		/**
+		 * The preferred candidate is sampled first, in the first requests of a store, and its alternative only after
+		 * it. A rate of that first period (cold code, cold pages) is no comparison for a rate of the next one, so the
+		 * preferred candidate is measured once more, after the alternative, before measurements may overrule it.
+		 */
+		private boolean tryRemeasure() {
+			if (remeasured.get() || !remeasured.compareAndSet(false, true)) {
+				return false;
+			}
+			stats.set(Stats.EMPTY);
+			return true;
+		}
+
+		private Decision tryExplore() {
+			// Charge at selection, including in-flight and censored probes. Never retry or recycle a reservation.
+			int index = reservations.get();
+			return index < trials.length && reservations.compareAndSet(index, index + 1)
+					? trials[index]
+					: Decision.ADJACENCY;
+		}
+
+		private void publishTrials() {
+			// Each owner stores its volatile result before scanning. The last writer sees all eight results.
+			// Concurrent complete scans produce the same snapshot, so only one needs to succeed.
+			if (reservations.get() < trials.length) {
+				return;
+			}
+			int completed = 0;
+			double mean = 0D;
+			double squaredDeviations = 0D;
+			for (Decision trial : trials) {
+				double rate = trial.trialRate;
+				if (Double.isNaN(rate)) {
+					return;
+				}
+				if (rate >= 0D) {
+					completed++;
+					double delta = rate - mean;
+					mean += delta / completed;
+					squaredDeviations += delta * (rate - mean);
+				}
+			}
+			stats.compareAndSet(Stats.EMPTY, new Stats(completed, trials.length - completed, mean, squaredDeviations));
+		}
+	}
+
+	/**
+	 * Sampling the preferred candidate again after measurements overruled it. A candidate that lost is not selected, so
+	 * nothing would correct its measured rate and one noisy period would overrule the preference for good. After
+	 * {@link #RETRY_AFTER} decisions lost in a row it is therefore selected for the next {@link #MIN_COMPLETIONS}
+	 * decisions; the distance doubles while it keeps losing, up to {@link #RETRY_AFTER_MAX}, and starts over once it
+	 * wins. The new samples are kept apart and replace the old ones when there are {@link #MIN_COMPLETIONS} of them, so
+	 * a scan that never completes changes nothing.
+	 * <p>
+	 * The alternative is deliberately not sampled again while the preferred candidate holds: the rate of a scan is not
+	 * its whole price (the two sources deliver rows in different orders, which an operator above can pay for several
+	 * times over), so measurements get one bounded chance to overrule the preference, not a standing one.
+	 */
+	private static final class Retry {
+		private final Cell cell;
+		private final Decision sample;
+		private final AtomicReference<Stats> fresh = new AtomicReference<>(Stats.EMPTY);
+		private final AtomicInteger window = new AtomicInteger();
+		/** Racing decisions may lose a count here, which only moves the next window. */
+		private final AtomicInteger losses = new AtomicInteger();
+		private final AtomicInteger distance = new AtomicInteger(RETRY_AFTER);
+
+		private Retry(Cell cell) {
+			this.cell = cell;
+			sample = new Decision(Source.ADJACENCY, cell);
+		}
+
+		/** One decision that measurements took from the preferred candidate: true when it is selected nevertheless. */
+		private boolean lost(double preferredWork, double alternativeWork) {
+			int open = window.get();
+			if (open > 0) {
+				return window.compareAndSet(open, open - 1);
+			}
+			if (!(preferredWork <= RETRY_MAX_RATIO * alternativeWork)) {
+				return false;
+			}
+			int count = losses.getOpaque();
+			int after = distance.getOpaque();
+			if (count < after) {
+				losses.setOpaque(count + 1);
+				return false;
+			}
+			if (!window.compareAndSet(0, MIN_COMPLETIONS - 1)) {
+				return false;
+			}
+			losses.setOpaque(0);
+			distance.setOpaque(Math.min(after * 2, RETRY_AFTER_MAX));
+			return true;
+		}
+
+		private void won() {
+			if (losses.getOpaque() != 0) {
+				losses.setOpaque(0);
+			}
+			if (distance.getOpaque() != RETRY_AFTER) {
+				distance.setOpaque(RETRY_AFTER);
+			}
+		}
+
+		private void report(double rate) {
+			if (rate < 0D) {
+				Stats previous = cell.stats.get();
+				cell.stats.compareAndSet(previous, previous.withSample(rate));
+				return;
+			}
+			// At most one window of decisions competes here, so no sample is dropped.
+			Stats updated = fresh.updateAndGet(previous -> previous.withSample(rate));
+			if (updated.completions >= MIN_COMPLETIONS && fresh.compareAndSet(updated, Stats.EMPTY)) {
+				cell.stats.set(updated);
+			}
+		}
+	}
+
+	/** Store-scoped, bounded learning. A competing install or update never makes the reader retry. */
+	static final class RuntimeEvidence {
+		private final AtomicReferenceArray<Cell> cells = new AtomicReferenceArray<>(EVIDENCE_SLOTS);
+		private final BooleanSupplier refresh;
+
+		RuntimeEvidence() {
+			this(() -> ThreadLocalRandom.current().nextInt(8) == 0);
+		}
+
+		RuntimeEvidence(BooleanSupplier refresh) {
+			this.refresh = refresh;
+		}
+
+		Decision decide(long regime, int adjacencyKey, double adjacencyWork, int lmdbKey, double lmdbWork) {
+			double adjacencyLow = workLow(adjacencyWork);
+			double adjacencyHigh = workHigh(adjacencyWork);
+			double lmdbLow = workLow(lmdbWork);
+			double lmdbHigh = workHigh(lmdbWork);
+			if (beats(lmdbLow, lmdbHigh, adjacencyLow)) {
+				return Decision.LMDB;
+			}
+			if (beats(adjacencyLow, adjacencyHigh, lmdbLow)) {
+				return Decision.ADJACENCY;
+			}
 			if (adjacencyKey % TRAVERSAL_COUNT == TRAVERSAL_ROOT) {
 				// A root scan (the predicate bound, subject and object free) drives everything above it, and the two
 				// sources deliver it in different orders: by subject, or by object. What that order costs above the
 				// scan (a top-K, the locality of the probes it feeds) is no part of a measured scan rate, and a choice
 				// made from the samples of one store's first requests differs from one run to the next. A root scan
 				// therefore keeps the structural preference, and its alternative is never sampled.
-				return LmdbStatementAccessArbiter.choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh);
+				return Decision.ADJACENCY;
 			}
-			boolean current = activate(adjacencyKey, regime) & activate(lmdbKey, regime);
-			if (!current) {
-				return LmdbStatementAccessArbiter.choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh);
+
+			Cell adjacency = activate(adjacencyKey, regime, Source.ADJACENCY);
+			Cell lmdb = activate(lmdbKey, regime, Source.LMDB);
+			if (adjacency == null || lmdb == null) {
+				return Decision.ADJACENCY;
 			}
-			boolean warmed = completions[adjacencyKey] >= MIN_COMPLETIONS && completions[lmdbKey] >= MIN_COMPLETIONS;
-			if (warmed) {
-				// The structurally preferred candidate is sampled first, in the first requests of a store, and its
-				// alternative only after it. A rate of that first period (cold code, cold pages) is no comparison for
-				// a rate of the next one, and a candidate that lost is not sampled again, so it would keep that rate.
-				// Measure the candidate sampled first once more, now after the alternative.
-				Source preferred = LmdbStatementAccessArbiter.choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh);
-				int preferredKey = preferred == Source.ADJACENCY ? adjacencyKey : lmdbKey;
-				int alternativeKey = preferred == Source.ADJACENCY ? lmdbKey : adjacencyKey;
-				if (alternativeSamples[alternativeKey] != 0L && !remeasured[preferredKey]) {
-					remeasured[preferredKey] = true;
-					completions[preferredKey] = 0L;
-					rateSums[preferredKey] = 0D;
-					rateSquareSums[preferredKey] = 0D;
-					warmed = false;
-				}
+			Stats preferred = adjacency.stats.get();
+			if (preferred.completions < MIN_COMPLETIONS) {
+				return preferred.censors < MIN_COMPLETIONS || refresh.getAsBoolean()
+						? adjacency.sample
+						: Decision.ADJACENCY;
 			}
-			if (!warmed) {
-				Source preferred = LmdbStatementAccessArbiter.choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh);
-				int preferredKey = preferred == Source.ADJACENCY ? adjacencyKey : lmdbKey;
-				int alternativeKey = preferred == Source.ADJACENCY ? lmdbKey : adjacencyKey;
-				// Overlapping structural estimates cannot warm both candidates by repeatedly choosing the same one.
-				// After observing the preferred candidate, collect at most the existing minimum sample budget from
-				// its alternative. Count decisions, including censored/in-flight requests, to bound the extra work.
-				if (completions[preferredKey] >= MIN_COMPLETIONS
-						&& completions[alternativeKey] < MIN_COMPLETIONS
-						&& alternativeSamples[alternativeKey] < MIN_COMPLETIONS
-						&& valid(adjacencyLow, adjacencyHigh) && valid(lmdbLow, lmdbHigh)
-						&& !beats(adjacencyLow, adjacencyHigh, lmdbLow)
-						&& !beats(lmdbLow, lmdbHigh, adjacencyLow)) {
-					alternativeSamples[alternativeKey]++;
-					return preferred == Source.ADJACENCY ? Source.LMDB : Source.ADJACENCY;
-				}
-				return preferred;
+			Stats alternative = lmdb.stats.get();
+			if (alternative.completions < MIN_COMPLETIONS) {
+				return lmdb.tryExplore();
 			}
-			double adjacencyMean = mean(adjacencyKey) * Math.max(1D, adjacencyWork);
-			double lmdbMean = mean(lmdbKey) * Math.max(1D, lmdbWork);
-			double adjacencyRadius = radius(adjacencyKey) * Math.max(1D, adjacencyWork);
-			double lmdbRadius = radius(lmdbKey) * Math.max(1D, lmdbWork);
-			Source winner = LmdbStatementAccessArbiter.choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh,
-					Math.max(0D, adjacencyMean - adjacencyRadius), adjacencyMean + adjacencyRadius,
-					Math.max(0D, lmdbMean - lmdbRadius), lmdbMean + lmdbRadius, true);
-			if (resampleRemaining[adjacencyKey] > 0) {
-				resampleRemaining[adjacencyKey]--;
-				return Source.ADJACENCY;
+			if (adjacency.tryRemeasure()) {
+				return adjacency.sample;
 			}
-			if (resampleRemaining[lmdbKey] > 0) {
-				resampleRemaining[lmdbKey]--;
-				return Source.LMDB;
+			double adjacencyScale = Math.max(1D, adjacencyWork);
+			double lmdbScale = Math.max(1D, lmdbWork);
+			boolean useLmdb = beats(alternative.low * lmdbScale, alternative.high * lmdbScale,
+					preferred.low * adjacencyScale);
+			if (!useLmdb) {
+				adjacency.retry.won();
+			} else if (adjacency.retry.lost(preferred.mean * adjacencyScale, alternative.mean * lmdbScale)) {
+				return adjacency.retry.sample;
 			}
-			int winnerKey = winner == Source.ADJACENCY ? adjacencyKey : lmdbKey;
-			int loserKey = winner == Source.ADJACENCY ? lmdbKey : adjacencyKey;
-			double winnerMean = winner == Source.ADJACENCY ? adjacencyMean : lmdbMean;
-			double loserMean = winner == Source.ADJACENCY ? lmdbMean : adjacencyMean;
-			losses[winnerKey] = 0;
-			resampleAfter[winnerKey] = 0;
-			Source preferred = LmdbStatementAccessArbiter.choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh);
-			if (winner == preferred || !(loserMean <= RESAMPLE_MAX_RATIO * winnerMean)) {
-				return winner;
+			if (refresh.getAsBoolean()) {
+				return useLmdb ? lmdb.sample : adjacency.sample;
 			}
-			int after = resampleAfter[loserKey] == 0 ? RESAMPLE_AFTER : resampleAfter[loserKey];
-			if (losses[loserKey] < after) {
-				losses[loserKey]++;
-				return winner;
-			}
-			losses[loserKey] = 0;
-			resampleAfter[loserKey] = Math.min(after * 2, RESAMPLE_AFTER_MAX);
-			if (!resampling[loserKey]) {
-				resampling[loserKey] = true;
-				freshCompletions[loserKey] = 0;
-				freshRateSums[loserKey] = 0D;
-				freshRateSquareSums[loserKey] = 0D;
-			}
-			resampleRemaining[loserKey] = (byte) (MIN_COMPLETIONS - 1L);
-			return winner == Source.ADJACENCY ? Source.LMDB : Source.ADJACENCY;
+			return useLmdb ? Decision.LMDB : Decision.ADJACENCY;
 		}
 
-		synchronized void completed(int key, long activeNanos, double actualWork) {
-			completed(0L, key, activeNanos, actualWork);
-		}
-
-		synchronized void completed(long regime, int key, long activeNanos, double actualWork) {
-			if (activeNanos < 0L || !(actualWork > 0D) || !Double.isFinite(actualWork)) {
-				return;
+		private Cell activate(int key, long regime, Source source) {
+			Cell current = cells.get(key);
+			if (current != null && current.regime >= regime) {
+				return current.regime == regime ? current : null;
 			}
-			if (!activate(key, regime)) {
-				return;
-			}
-			double rate = activeNanos / actualWork;
-			if (resampling[key]) {
-				freshCompletions[key]++;
-				freshRateSums[key] += rate;
-				freshRateSquareSums[key] += rate * rate;
-				if (freshCompletions[key] >= MIN_COMPLETIONS) {
-					completions[key] = freshCompletions[key];
-					rateSums[key] = freshRateSums[key];
-					rateSquareSums[key] = freshRateSquareSums[key];
-					resampling[key] = false;
-				}
-				return;
-			}
-			completions[key]++;
-			rateSums[key] += rate;
-			rateSquareSums[key] += rate * rate;
+			Cell next = new Cell(regime, source);
+			return cells.compareAndSet(key, current, next) ? next : null;
 		}
 
-		synchronized void censored(int key) {
-			censored(0L, key);
+		long completedCount(int key) {
+			Cell cell = cells.get(key);
+			return cell == null ? 0L : cell.stats.get().completions;
 		}
 
-		synchronized void censored(long regime, int key) {
-			if (!activate(key, regime)) {
-				return;
-			}
-			censors[key]++;
-		}
-
-		synchronized long completedCount(int key) {
-			return completions[key];
-		}
-
-		synchronized long censoredCount(int key) {
-			return censors[key];
-		}
-
-		private double mean(int key) {
-			return rateSums[key] / completions[key];
-		}
-
-		private double radius(int key) {
-			long count = completions[key];
-			double mean = mean(key);
-			double variance = count <= 1L ? Double.POSITIVE_INFINITY
-					: Math.max(0D, (rateSquareSums[key] - count * mean * mean) / (count - 1L));
-			return Double.isFinite(variance) ? 2D * Math.sqrt(variance / count) : Double.POSITIVE_INFINITY;
-		}
-
-		private boolean activate(int key, long regime) {
-			long current = regimes[key];
-			if (current == regime) {
-				return true;
-			}
-			if (current > regime) {
-				return false;
-			}
-			regimes[key] = regime;
-			completions[key] = 0L;
-			remeasured[key] = false;
-			losses[key] = 0;
-			resampleAfter[key] = 0;
-			resampleRemaining[key] = 0;
-			resampling[key] = false;
-			censors[key] = 0L;
-			alternativeSamples[key] = 0L;
-			rateSums[key] = 0D;
-			rateSquareSums[key] = 0D;
-			return true;
+		long censoredCount(int key) {
+			Cell cell = cells.get(key);
+			return cell == null ? 0L : cell.stats.get().censors;
 		}
 	}
 
@@ -400,42 +491,28 @@ final class LmdbStatementAccessArbiter {
 		private volatile RecordIterator delegate;
 		private long delegateGeneration;
 		private final RecordCursorCancellation selection = new RecordCursorCancellation();
-		private RuntimeEvidence evidence;
-		private long regime;
-		private int variantKey;
+		private Decision decision;
 		private double estimatedWork;
 		private long activeNanos;
 		private long rows;
 		private boolean exhausted;
 		private AdjacencyAccessObserver observer;
-		private boolean adjacency;
 		private String closedIndexName = "";
 		private long closedScanned = -1L;
 		private long closedMatched = -1L;
 		private long closedFiltered = -1L;
 
-		private MeasuredRecordIterator() {
-		}
-
-		private MeasuredRecordIterator(RecordIterator delegate, RuntimeEvidence evidence, long regime, int variantKey,
-				long openNanos, double estimatedWork, AdjacencyAccessObserver observer, boolean adjacency) {
-			reset(delegate, evidence, regime, variantKey, openNanos, estimatedWork, observer, adjacency);
-		}
-
-		private void reset(RecordIterator delegate, RuntimeEvidence evidence, long regime, int variantKey,
-				long openNanos, double estimatedWork, AdjacencyAccessObserver observer, boolean adjacency) {
+		private void reset(RecordIterator delegate, Decision decision, long openNanos, double estimatedWork,
+				AdjacencyAccessObserver observer) {
 			if (this.delegate != null) {
 				throw new IllegalStateException("measurement iterator is still open");
 			}
-			this.evidence = evidence;
-			this.regime = regime;
-			this.variantKey = variantKey;
+			this.decision = decision;
 			this.activeNanos = Math.max(0L, openNanos);
 			this.estimatedWork = estimatedWork;
 			this.rows = 0L;
 			this.exhausted = false;
 			this.observer = observer;
-			this.adjacency = adjacency;
 			this.closedIndexName = "";
 			this.closedScanned = -1L;
 			this.closedMatched = -1L;
@@ -543,11 +620,11 @@ final class LmdbStatementAccessArbiter {
 		}
 
 		private long startTiming() {
-			return evidence == null ? 0L : System.nanoTime();
+			return decision.sampled() ? System.nanoTime() : 0L;
 		}
 
 		private void finishTiming(long started) {
-			if (evidence != null) {
+			if (decision.sampled()) {
 				activeNanos += System.nanoTime() - started;
 			}
 		}
@@ -586,70 +663,41 @@ final class LmdbStatementAccessArbiter {
 			long scanned = -1L;
 			long matched = -1L;
 			long filtered = -1L;
+			// Metadata is optional reporting; its failure cannot abandon the delegate this call owns.
+			try {
+				closedIndexName = owned.getIndexName();
+			} catch (RuntimeException | Error metadataFailure) {
+				failure = retainCloseFailure(failure, metadataFailure);
+			}
+			try {
+				scanned = owned.getSourceRowsScannedActual();
+				closedScanned = scanned;
+			} catch (RuntimeException | Error metadataFailure) {
+				failure = retainCloseFailure(failure, metadataFailure);
+			}
+			try {
+				matched = owned.getSourceRowsMatchedActual();
+				closedMatched = matched;
+			} catch (RuntimeException | Error metadataFailure) {
+				failure = retainCloseFailure(failure, metadataFailure);
+			}
+			try {
+				filtered = owned.getSourceRowsFilteredActual();
+				closedFiltered = filtered;
+			} catch (RuntimeException | Error metadataFailure) {
+				failure = retainCloseFailure(failure, metadataFailure);
+			}
 			long started = startTiming();
 			try {
-				try {
-					closedIndexName = owned.getIndexName();
-				} catch (RuntimeException | Error metadataFailure) {
-					failure = retainCloseFailure(failure, metadataFailure);
-				}
-				try {
-					scanned = owned.getSourceRowsScannedActual();
-					closedScanned = scanned;
-				} catch (RuntimeException | Error metadataFailure) {
-					failure = retainCloseFailure(failure, metadataFailure);
-				}
-				try {
-					matched = owned.getSourceRowsMatchedActual();
-					closedMatched = matched;
-				} catch (RuntimeException | Error metadataFailure) {
-					failure = retainCloseFailure(failure, metadataFailure);
-				}
-				try {
-					filtered = owned.getSourceRowsFilteredActual();
-					closedFiltered = filtered;
-				} catch (RuntimeException | Error metadataFailure) {
-					failure = retainCloseFailure(failure, metadataFailure);
-				}
-			} finally {
-				// Metadata is optional reporting; its failure cannot abandon the delegate this call owns.
-
-				try {
-					owned.close();
-				} catch (RuntimeException | Error closeFailure) {
-					failure = retainCloseFailure(failure, closeFailure);
-				} finally {
-					finishTiming(started);
-				}
+				owned.close();
+			} catch (RuntimeException | Error closeFailure) {
+				failure = retainCloseFailure(failure, closeFailure);
 			}
-			long actualScanned = scanned >= 0L ? scanned : rows;
-			long actualMatched = matched >= 0L ? matched : rows;
-			long actualFiltered = filtered >= 0L ? filtered : Math.max(0L, actualScanned - actualMatched);
+			finishTiming(started);
 			try {
-				try {
-					if (evidence != null && exhausted) {
-						// Calibrate the same work units used by choose(). Actual scan counts remain telemetry: using
-						// them here would penalize a selective index whenever the shared cardinality estimate is high,
-						// while an iterator without scan telemetry would be calibrated against the estimate instead.
-						double calibrationWork = Double.isFinite(estimatedWork) && estimatedWork > 0D
-								? Math.max(1D, estimatedWork)
-								: Math.max(1L, actualScanned);
-						evidence.completed(regime, variantKey, activeNanos, calibrationWork);
-					} else if (evidence != null) {
-						evidence.censored(regime, variantKey);
-					}
-				} catch (RuntimeException | Error evidenceFailure) {
-					failure = retainCloseFailure(failure, evidenceFailure);
-				}
-			} finally {
-				if (completedObserver != null) {
-					try {
-						completedObserver.measurement(adjacency, actualScanned, actualMatched, actualFiltered,
-								!exhausted, scanned >= 0L);
-					} catch (RuntimeException | Error observerFailure) {
-						failure = retainCloseFailure(failure, observerFailure);
-					}
-				}
+				reportMeasurement(completedObserver, scanned, matched, filtered);
+			} catch (RuntimeException | Error observerFailure) {
+				failure = retainCloseFailure(failure, observerFailure);
 			}
 			if (failure instanceof RuntimeException exception) {
 				throw exception;
@@ -667,6 +715,28 @@ final class LmdbStatementAccessArbiter {
 				primary.addSuppressed(next);
 			}
 			return primary;
+		}
+
+		private void reportMeasurement(AdjacencyAccessObserver completedObserver, long scanned, long matched,
+				long filtered) {
+			long actualScanned = scanned >= 0L ? scanned : rows;
+			long actualMatched = matched >= 0L ? matched : rows;
+			long actualFiltered = filtered >= 0L ? filtered : Math.max(0L, actualScanned - actualMatched);
+			if (decision.sampled() && exhausted) {
+				// Calibrate the same work units used by decide(). Actual scan counts remain telemetry: using
+				// them here would penalize a selective index whenever the shared cardinality estimate is high,
+				// while an iterator without scan telemetry would be calibrated against the estimate instead.
+				double calibrationWork = Double.isFinite(estimatedWork) && estimatedWork > 0D
+						? Math.max(1D, estimatedWork)
+						: Math.max(1L, actualScanned);
+				decision.completed(activeNanos, calibrationWork);
+			} else if (decision.sampled()) {
+				decision.censored();
+			}
+			if (completedObserver != null) {
+				completedObserver.measurement(decision.source() == Source.ADJACENCY, actualScanned, actualMatched,
+						actualFiltered, !exhausted, scanned >= 0L);
+			}
 		}
 	}
 }

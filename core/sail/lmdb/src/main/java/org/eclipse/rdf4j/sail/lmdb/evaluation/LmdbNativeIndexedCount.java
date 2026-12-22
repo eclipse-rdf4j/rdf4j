@@ -171,6 +171,36 @@ final class LmdbNativeIndexedCount {
 		return prepared == null ? estimateWork(row) : prepared.work();
 	}
 
+	/** A count with residual filters can walk the whole index, even when very few statements match. */
+	boolean hasCoveringPrefix(RowState row) {
+		if (pattern.accessProfile == null) {
+			return false;
+		}
+		int mask = pattern.physicalMask(row.boundMask());
+		if (contexts != null) {
+			mask |= LmdbNativeAccessFacts.CONTEXT;
+		} else if (pattern.namedContextScope && pattern.c.lookup(row.slots) == UNKNOWN) {
+			// Counting all named graphs also requires a separate count of the default graph.
+			return false;
+		}
+		return pattern.accessProfile.prefixMask(null, mask) == mask;
+	}
+
+	/** A residual count pays for the pattern access, without handing each match to a row reducer. */
+	LmdbNativeCostQuote scanQuote(RowState row) {
+		if (pattern.accessProfile == null
+				|| contexts == null && pattern.namedContextScope && pattern.c.lookup(row.slots) == UNKNOWN) {
+			return null;
+		}
+		return new LmdbNativeCostQuote(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D),
+				LmdbNativeCostVectors.pattern(pattern, row, row.boundMask()), 1D, false, false);
+	}
+
+	/** Plain predicate scans without adjacency use the same unordered LMDB index as countBatch. */
+	boolean sharesSerialScan() {
+		return pattern.plainPredicate() && pattern.accessProfile != null && !pattern.accessProfile.adjacencyPossible();
+	}
+
 	NativeAggregatePhysicalPlan physicalPlan(PreparedCount prepared) {
 		if (prepared == null) {
 			return null;

@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
@@ -140,6 +141,15 @@ class NativePrimitiveNullExpressionDomainTest {
 			var strategy = new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false)
 					.forWorker(source);
 			var compiled = LmdbNativeAggregateCompiler.tryCompile(group, context, strategy, source);
+			if (suffix.equals("BIND_WRITE")) {
+				// Only the ordinary Extension replaces a value that an earlier assignment of the same fragment wrote.
+				assertNull(compiled, "a target written twice in one fragment stays with the ordinary operators");
+				try (var rows = strategy.precompileRuntimeSubtree(group, context).evaluate(bindings)) {
+					assertEquals(expected, QueryResults.asList(rows));
+				}
+				assertEquals(source.opened, source.closed);
+				return;
+			}
 			assertNotNull(compiled, "the aggregate consumer is the normal owning primitive input route");
 			assertTrue(compiled instanceof LmdbNativePhysicalPlan);
 			String plan = ((LmdbNativePhysicalPlan) compiled).nativePhysicalPlan();

@@ -114,6 +114,12 @@ final class LmdbNativeStrategyPreview {
 				QueryExplanationContext.withRuntimeCondition("Compatible left and right OPTIONAL bindings are required",
 						() -> inspect(join.lexicalCondition));
 			}
+		} else if (plan instanceof OptionalConditionCheckPlan check) {
+			inspect(check.left, demand);
+			inspect(check.right, NativeRowDemand.FIRST);
+			for (NativeBooleanFilter condition : check.conditions) {
+				inspect(condition);
+			}
 		} else if (plan instanceof LateralPlan join) {
 			inspect(join.left, demand);
 			QueryExplanationContext.withRuntimeCondition("Outer LATERAL row bindings are required",

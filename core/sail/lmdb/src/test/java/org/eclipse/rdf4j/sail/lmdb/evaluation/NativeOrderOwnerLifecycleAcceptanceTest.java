@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.UUID;
@@ -44,6 +45,7 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -113,9 +115,16 @@ class NativeOrderOwnerLifecycleAcceptanceTest {
 		RegisteredFunctions registrations = register(producer, observer);
 		try {
 			var source = SealedBoundaryTestSupport.source(NativeCompositeOriginFixture.miniData());
-			Literal compileTimeNow = NativeCompositeOriginFixture.VF.createLiteral("2026-11-02T00:00:00Z",
-					XSD.DATETIME);
-			QueryEvaluationContext compileContext = new QueryEvaluationContext.Minimal(compileTimeNow, null);
+			// A time the caller sets stays fixed for every evaluation, so the compile-time context has a running clock.
+			AtomicInteger clockReads = new AtomicInteger();
+			SimpleValueFactory clock = new SimpleValueFactory() {
+				@Override
+				public Literal createLiteral(Date date) {
+					return createLiteral("2026-11-02T00:00:" + (10 + clockReads.getAndIncrement()) + "Z", XSD.DATETIME);
+				}
+			};
+			QueryEvaluationContext compileContext = new QueryEvaluationContext.Minimal(null, clock);
+			Literal compileTimeNow = compileContext.getNow();
 
 			QueryRoot nativeRoot = nowRoot(producer, observer, topK);
 			markOrderSummary(nativeRoot, topK);

@@ -90,9 +90,10 @@ class LmdbInitialRunImportTest {
 				addSubjects(writer, 0, 3_000);
 				assertThat(backing.isInitialRunImportActive()).as("the first NONE write claims the run import")
 						.isTrue();
-				assertThat(new File(directory, LmdbInitialRunImport.MARKER_FILE_NAME))
-						.as("an import in progress is marked on disk")
-						.exists();
+				assertThat(new File(directory, ".lmdb-initial-import-v8.incomplete"))
+						.as("a format-8 import must identify its own generation on disk")
+						.isFile();
+				assertThat(new File(directory, ".lmdb-initial-import-v7.incomplete")).doesNotExist();
 				writer.commit();
 			}
 			assertThat(backing.isInitialRunImportActive()).isFalse();

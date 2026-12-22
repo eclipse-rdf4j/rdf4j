@@ -41,7 +41,11 @@ interface LmdbNativePricedStrategy {
 
 	/** The work both cost searches charge this strategy for handing a consumer {@code rows} outputs. */
 	default LmdbNativeCostVector consumed(double rows, boolean distinctConsumer) {
-		return completion().consumed(quote(), rows, distinctConsumer);
+		return consumed(rows, distinctConsumer, true);
+	}
+
+	default LmdbNativeCostVector consumed(double rows, boolean distinctConsumer, boolean inferMaterialization) {
+		return completion().consumed(quote(), rows, distinctConsumer, inferMaterialization);
 	}
 
 	record Offer(String id, LmdbNativeCostQuote quote, boolean lastResort, Set<String> dominates, double inputObjective)

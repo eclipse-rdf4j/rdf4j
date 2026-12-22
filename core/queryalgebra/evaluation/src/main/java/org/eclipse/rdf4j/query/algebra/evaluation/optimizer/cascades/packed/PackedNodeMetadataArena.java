@@ -29,6 +29,8 @@ final class PackedNodeMetadataArena {
 	static final int UNKNOWN_OUTPUT_DOMAIN = 1 << 5;
 	static final int INDEPENDENT_INPUT_SCOPE = 1 << 6;
 	static final int CONTEXT_BINDING_ORIGIN_INHERITED = 1 << 7;
+	/** On a function call: its own failures, not those of its arguments, are all expression errors of one row. */
+	static final int FUNCTION_ERRORS_ROW_LOCAL = 1 << 8;
 	static final int SEMANTIC_ASSURED_SHARED_MINUS_FILTER = 1;
 	static final int PROJECTED_DISTINCT_WITNESS_CONSIDERED = 1 << 1;
 

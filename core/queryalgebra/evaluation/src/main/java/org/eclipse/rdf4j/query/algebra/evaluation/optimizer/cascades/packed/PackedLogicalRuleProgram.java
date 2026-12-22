@@ -4028,7 +4028,8 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 			andInto(observedRightBindings, live);
 			// A right-side BIND or projection can replace a visible left value even when it was already bound.
 			if (relationAssuresAll(leftId, observedRightBindings) && (empty(observedRightBindings)
-					|| preservesObservedBindings(rightId, observedRightBindings))) {
+					|| preservesObservedBindings(rightId, observedRightBindings))
+					&& scalarErrorsAreRowLocal(relations.payloadId(expressionId)) && errorsAreRowLocal(rightId)) {
 				optionalRemoved = true;
 				return pruneUnusedOptionals(leftId, live);
 			}
@@ -4050,6 +4051,77 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 			return rebuildBinaryIfChanged(expressionId, left, right);
 		}
 		return expressionId;
+	}
+
+	/**
+	 * Whether no expression of the relation can fail the whole query. Removing a relation that can would replace a
+	 * failure with a result. The caller has already proved the relation repeatable, which excludes SERVICE and unknown
+	 * operators, so only its expressions remain to be checked.
+	 */
+	private boolean errorsAreRowLocal(int expressionId) {
+		RelationPruningFacts facts = optionalPruningAnalysis.relation(expressionId);
+		if (facts.errorsRowLocal == 0) {
+			facts.errorsRowLocal = (byte) (errorsAreRowLocalUncached(expressionId) ? 1 : 2);
+		}
+		return facts.errorsRowLocal == 1;
+	}
+
+	private boolean errorsAreRowLocalUncached(int expressionId) {
+		int payloadId = relations.payloadId(expressionId);
+		boolean ownExpressions = switch (relations.operatorTag(expressionId)) {
+		case PackedRelOp.FILTER -> scalarErrorsAreRowLocal(filterCondition(expressionId));
+		case PackedRelOp.LEFT_JOIN -> scalarErrorsAreRowLocal(payloadId);
+		case PackedRelOp.EXTENSION, PackedRelOp.GROUP -> {
+			boolean elements = true;
+			for (int ordinal = 0; elements && ordinal < payloads.childCount(payloadId); ordinal++) {
+				int elementId = payloads.childGroupId(payloadId, ordinal);
+				elements = scalarErrorsAreRowLocal(payloads.semanticScopeId(elementId));
+			}
+			yield elements;
+		}
+		case PackedRelOp.ORDER -> {
+			boolean elements = true;
+			for (int ordinal = 0; elements && ordinal < payloads.childCount(payloadId); ordinal++) {
+				elements = scalarErrorsAreRowLocal(payloads.payloadId(payloads.childGroupId(payloadId, ordinal)));
+			}
+			yield elements;
+		}
+		default -> true;
+		};
+		if (!ownExpressions) {
+			return false;
+		}
+		for (int ordinal = 0; ordinal < relations.childCount(expressionId); ordinal++) {
+			if (!errorsAreRowLocal(relations.childGroupId(expressionId, ordinal))) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private boolean scalarErrorsAreRowLocal(int scalarId) {
+		if (scalarId == 0) {
+			return true;
+		}
+		int operator = scalars.operatorTag(scalarId);
+		if (operator == PackedScalarOp.FUNCTION_CALL
+				&& (metadata.scalarFlags(scalarId) & PackedNodeMetadataArena.FUNCTION_ERRORS_ROW_LOCAL) == 0) {
+			return false;
+		}
+		if (operator == PackedScalarOp.EXISTS || operator == PackedScalarOp.IN
+				|| operator == PackedScalarOp.COMPARE_ANY || operator == PackedScalarOp.COMPARE_ALL) {
+			int payloadId = scalars.payloadId(scalarId);
+			if (payloads.operatorTag(payloadId) != PackedPayloadOp.SUBQUERY_VALUE
+					|| !errorsAreRowLocal(payloads.childGroupId(payloadId, 0))) {
+				return false;
+			}
+		}
+		for (int ordinal = 0; ordinal < scalars.childCount(scalarId); ordinal++) {
+			if (!scalarErrorsAreRowLocal(scalars.childGroupId(scalarId, ordinal))) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private boolean preservesObservedBindings(int expressionId, long[] observed) {
@@ -5189,6 +5261,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 	private static final class RelationPruningFacts {
 		byte repeatable;
 		byte containsExists;
+		byte errorsRowLocal;
 		long[] outputs;
 		long[] referencedNames;
 		boolean referencesComplete;

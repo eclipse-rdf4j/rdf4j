@@ -155,6 +155,9 @@ final class NativeAggregateDemandAnalysis {
 	}
 
 	NativeAggregateDemandAnalysis copySubtree(QueryModelNode original, QueryModelNode copy) {
+		if (demands.isEmpty()) {
+			return this;
+		}
 		IdentityHashMap<GroupElem, Evidence> result = new IdentityHashMap<>();
 		if (!original.equals(copy) || !copy(original, copy, result)) {
 			// A rewritten rather than cloned tree has no proved definition correspondence.

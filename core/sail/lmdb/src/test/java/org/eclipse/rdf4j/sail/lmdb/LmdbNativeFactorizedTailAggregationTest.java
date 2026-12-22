@@ -699,7 +699,7 @@ public class LmdbNativeFactorizedTailAggregationTest {
 	}
 
 	@Test
-	public void factorizedTailCompetesWithCompiledAggregateKernel() throws InterruptedException {
+	public void factorizedTailCompetesWithCompiledAggregateKernel() throws Exception {
 		String query = "PREFIX ex: <" + EX + ">\n"
 				+ "SELECT ?s (SUM(?n0) AS ?sum) WHERE {\n"
 				+ "  ?s ex:pn0 ?n0 .\n"
@@ -714,6 +714,11 @@ public class LmdbNativeFactorizedTailAggregationTest {
 			System.setProperty("rdf4j.lmdb.janinoCodegen.thresholdRows", "0");
 			System.setProperty("rdf4j.lmdb.janinoCodegen.synchronous", "true");
 			JaninoPipelineTestAccess.resetAll();
+			// The statistics publication after setUp commits to the store. A query planned across that commit has no
+			// statement evidence, so its prices would describe a guessed store and not this fixture.
+			LmdbStore store = (LmdbStore) repository.getSail();
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+			assertThat(LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store)).isTrue();
 
 			GenericPlanNode plan;
 			try (SailRepositoryConnection conn = repository.getConnection()) {
@@ -723,11 +728,15 @@ public class LmdbNativeFactorizedTailAggregationTest {
 					.as("all eligible aggregate strategies must reach the common arbiter")
 					.contains("factorizedTail=")
 					.contains("irAggregate=");
-			// On this 20-statement fixture the measured selector prices the sequential group path (about 9 us)
+			// On this 20-statement fixture the measured selector prices the sequential group path (about 16 us)
 			// below the compiled aggregate kernel (about 0.2 ms) and the factorized tail (about 2.3 ms), so the
 			// free run executes the sequential path, whose execution path is its physical group representation.
 			assertThat(findStrategy(plan))
-					.as("the free run must select the sequential group path on a fixture this small")
+					.as("the free run must select the sequential group path on a fixture this small; "
+							+ "prices %s, work %s, decision %s",
+							findMetric(plan, "nativeStrategyProposalCosts"),
+							findMetric(plan, "nativeStrategyProposalFeatures"),
+							findMetric(plan, "nativeDecisionOutcome"))
 					.isEqualTo("singleSlotGroups");
 			assertThat(JaninoPipelineTestAccess.awaitCompilations(30, TimeUnit.SECONDS)).isTrue();
 			// Both specialists stay admitted and executable: forcing each one must run it.

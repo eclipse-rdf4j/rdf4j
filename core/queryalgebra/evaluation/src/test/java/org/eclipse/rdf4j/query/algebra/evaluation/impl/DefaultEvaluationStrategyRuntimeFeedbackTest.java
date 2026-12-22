@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Group;
@@ -294,6 +295,39 @@ class DefaultEvaluationStrategyRuntimeFeedbackTest {
 
 		assertThat(statistics.resolveCalls).isEqualTo(2L);
 		assertThat(statistics.recordCalls).isEqualTo(2L);
+	}
+
+	@Test
+	void aPreparedAlternativeThatNeverRanRecordsNoOutcome() {
+		BindingSetAssignment assignment = new BindingSetAssignment();
+		assignment.setBindingSets(List.of(EmptyBindingSet.getInstance(), EmptyBindingSet.getInstance()));
+		List<Long> recordedRows = new ArrayList<>();
+		EvaluationStatistics statistics = new EvaluationStatistics() {
+			@Override
+			public void recordOperatorOutcome(QueryModelNode node) {
+				if (node == assignment) {
+					recordedRows.add(node.getResultSizeActual());
+				}
+			}
+		};
+		DefaultEvaluationStrategy strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null, null, 0,
+				statistics, true) {
+			@Override
+			protected QueryEvaluationStep prepare(Distinct node, QueryEvaluationContext context) {
+				// an alternative that the operator does not choose
+				precompile(node.getArg(), context);
+				return super.prepare(node, context);
+			}
+		};
+
+		try (CloseableIteration<BindingSet> results = strategy.precompile(new QueryRoot(new Distinct(assignment)))
+				.evaluate(EmptyBindingSet.getInstance())) {
+			while (results.hasNext()) {
+				results.next();
+			}
+		}
+
+		assertThat(recordedRows).containsExactly(2L);
 	}
 
 	@Test

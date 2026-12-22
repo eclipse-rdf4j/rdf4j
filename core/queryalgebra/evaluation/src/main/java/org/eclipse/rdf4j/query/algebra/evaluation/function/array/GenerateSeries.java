@@ -69,9 +69,9 @@ public class GenerateSeries extends ArrayFunction {
 			kind = kind.promote(FunctionArgs.numericKind(step));
 		}
 		if (kind == NumericKind.INTEGER) {
-			BigInteger s = start.integerValue();
-			BigInteger e = stop.integerValue();
-			BigInteger step = args.length == 3 ? ((Literal) args[2]).integerValue() : BigInteger.ONE;
+			BigInteger s = FunctionArgs.toBigInteger(function, start);
+			BigInteger e = FunctionArgs.toBigInteger(function, stop);
+			BigInteger step = args.length == 3 ? FunctionArgs.toBigInteger(function, args[2]) : BigInteger.ONE;
 			if (step.signum() == 0) {
 				throw new ValueExprEvaluationException("step for " + function.getURI() + " must not be zero");
 			}

@@ -108,6 +108,11 @@ final class NativeKeyedSubqueryJoinPlan implements SlotPlan {
 		return subIsAlgebraLeft;
 	}
 
+	/** Shares the exact encounter-order gate with planning without opening either operand. */
+	JoinPlan orderedFallback(RowState row) {
+		return row != null && row.encounterOrderRequired ? subMajorJoin : null;
+	}
+
 	@Override
 	public long producedMask() {
 		return producedMask;
@@ -121,12 +126,13 @@ final class NativeKeyedSubqueryJoinPlan implements SlotPlan {
 
 	@Override
 	public RowCursor open(RowState row) throws IOException {
-		if (subMajorJoin != null && row.encounterOrderRequired) {
+		JoinPlan ordered = orderedFallback(row);
+		if (ordered != null) {
 			if (program != null) {
 				LmdbNativeExplain.setRuntimeMetric(explainTarget, "nativeKeyedSubqueryFallback",
 						"subquery-major encounter order");
 			}
-			return subMajorJoin.open(row);
+			return ordered.open(row);
 		}
 		NativeKeyedSubqueryProvider chosen = provider;
 		if (program != null && row.base.isEmpty() && row.boundMask() == 0L) {

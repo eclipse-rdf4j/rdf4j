@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVectors.TailMemo;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 @Experimental
@@ -159,13 +160,15 @@ final class FactorizedTail {
 		for (int b = 0; b < branches.length; b++) {
 			Branch branch = branches[b];
 			consumers[b] = consumer(b, branch.existenceOnly, branch.valueQuadPos.length,
-					branch.scanOnceAdmission == null ? -1 : branch.varyingSlot, specs, specBranch, tailGroupPos);
+					branch.scanOnceAdmission == null ? -1 : branch.varyingSlot, specs, specBranch, tailGroupPos,
+					branch.filters, branch.memoKeySlots, branch.memoEnabled, groupedMemoEnabled);
 		}
 		return consumers;
 	}
 
 	private static LmdbNativeCostVectors.TailBranch consumer(int branch, boolean exists, int valuePositions,
-			int scanOnceSlot, AggregateSpec[] specs, int[] specBranch, int tailGroupPos) {
+			int scanOnceSlot, AggregateSpec[] specs, int[] specBranch, int tailGroupPos, NativeBooleanFilter[] filters,
+			int[] memoKeySlots, boolean memoEnabled, boolean groupedMemoEnabled) {
 		var role = exists ? LmdbNativeCostVectors.BranchRole.EXISTS
 				: valuePositions > 0
 						? LmdbNativeCostVectors.BranchRole.ENUM
@@ -181,7 +184,10 @@ final class FactorizedTail {
 				}
 			}
 		}
-		return new LmdbNativeCostVectors.TailBranch(role, scanOnceSlot, valueSpecs, distinctSpecs);
+		TailMemo memo = groupedMemoEnabled ? TailMemo.GROUPED_PAIRS
+				: memoEnabled ? TailMemo.BRANCH_RESULT : TailMemo.NONE;
+		return new LmdbNativeCostVectors.TailBranch(role, scanOnceSlot, valueSpecs, distinctSpecs, filters,
+				memoKeySlots, memo);
 	}
 
 	/** Aggregate updates per prefix row: counts and prefix-valued specs fold the branch multiplicities. */
@@ -313,6 +319,18 @@ final class FactorizedTail {
 			this.derived = derived;
 			this.tail = tail;
 		}
+
+		LmdbNativeCostVector tailWork(MaskedFilter[] filters, RowState row, boolean grouped, double rowsOut,
+				int workers) {
+			return tailWork(filters, row, grouped, rowsOut, workers, false);
+		}
+
+		LmdbNativeCostVector tailWork(MaskedFilter[] filters, RowState row, boolean grouped, double rowsOut,
+				int workers, boolean externalRoot) {
+			return LmdbNativeCostVectors.factorizedTail(derived, filters, tail.prefixOnlyTailFilters,
+					tail.costBranches(), tail.rowSpecs(), grouped || tail.groupsByTail(), rowsOut, row, workers,
+					externalRoot, tail);
+		}
 	}
 
 	static Selection select(MultiJoinPlan plan, RowState row, int[] groupSlots, AggregateSpec[] aggregates,
@@ -389,7 +407,8 @@ final class FactorizedTail {
 			for (int b = 0; b < branches.length; b++) {
 				var branch = branches[b];
 				consumers[b] = consumer(b, branch.existsOnly, branch.valuePositions.length, branch.scanOnceSlot,
-						specs, specBranch, tailGroupPos);
+						specs, specBranch, tailGroupPos, branch.filters, branch.keySlots, branch.memoized,
+						groupedMemoEnabled);
 			}
 			return consumers;
 		}

@@ -193,6 +193,7 @@ test('Find uses the fixed blank reference as a SPARQL resource operand', async (
     const repositorySearch = page.getByRole('button', { name: 'Load this resource', exact: true });
     await expect(repositorySearch).toBeVisible();
     await repositorySearch.click();
+    await expect(find).toBeFocused();
 
     await expect.poll(() => postedQueries.some((query) => /VALUES \?source\s*\{\s*<_:alice>\s*\}/.test(query))).toBe(true);
     const searchQuery = postedQueries.find((query) => /VALUES \?source\s*\{\s*<_:alice>\s*\}/.test(query));

@@ -61,7 +61,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
-/** Domain-less prepared bulk output (format 7, guarantees disabled at load), opened and appended by current code. */
+/**
+ * Domain-less prepared bulk output (current format, guarantees disabled at load), opened and appended by current code.
+ */
 class LmdbHistoricalBulkDomainCompatibilityTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final String BASE = "urn:historical-domain:";
@@ -279,8 +281,8 @@ class LmdbHistoricalBulkDomainCompatibilityTest {
 	}
 
 	/**
-	 * Writes the loaded rows as a prepared format-7 bulk generation with predicate guarantees disabled. Such output has
-	 * no predicate-object domain authority, like historical pre-domain output, so every later opener must rebuild,
+	 * Writes the loaded rows as a prepared bulk generation with predicate guarantees disabled. Such output has no
+	 * predicate-object domain authority, like historical pre-domain output, so every later opener must rebuild,
 	 * withhold, or disable domains instead of trusting absent or stale facts.
 	 */
 	private static void generateDomainlessBulkStore(boolean inline, Path target) throws Exception {

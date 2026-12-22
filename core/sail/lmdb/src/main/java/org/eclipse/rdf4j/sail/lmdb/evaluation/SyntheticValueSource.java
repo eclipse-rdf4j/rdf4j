@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongSupplier;
@@ -32,6 +33,7 @@ import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
@@ -60,7 +62,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
  * going cold with every compiled plan or evaluation.
  */
 @Experimental
-class SyntheticValueSource implements NativeLmdbQuerySource {
+class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySource.AccessMetadata {
 	/**
 	 * The evaluation attached to this thread, in a per-thread cell. Attaching and detaching happen around every hasNext
 	 * and next of a native result, so they write the cell's field instead of adding and removing a thread-local entry
@@ -73,6 +75,8 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	final NativeLmdbQuerySource delegate;
 	final PlanValueCatalog catalog;
 	final QueryExecutionPolicy queryExecutionPolicy;
+	/** Prepared steps identify their query. Internal operators and runtime sources already have a caller. */
+	private final NativeExecutionContext.PreparedEntry entry;
 	/** Runtime interner of this evaluation; null on the compile-scoped carrier. */
 	private final NativeExecutionContext context;
 	private final LmdbNativeTermAuthority authority;
@@ -90,7 +94,12 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	SyntheticValueSource(NativeLmdbQuerySource delegate, PlanValueCatalog catalog, QueryExecutionPolicy policy) {
-		this(delegate, catalog, null, null, policy);
+		this(delegate, catalog, policy, null);
+	}
+
+	SyntheticValueSource(NativeLmdbQuerySource delegate, PlanValueCatalog catalog, QueryExecutionPolicy policy,
+			QueryEvaluationContext prepared) {
+		this(delegate, catalog, null, null, policy, prepared, null);
 	}
 
 	private SyntheticValueSource(NativeLmdbQuerySource delegate, PlanValueCatalog catalog,
@@ -100,15 +109,16 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 
 	private SyntheticValueSource(NativeLmdbQuerySource delegate, PlanValueCatalog catalog,
 			NativeExecutionContext context, Object syntheticIdSpace, QueryExecutionPolicy policy) {
-		this(delegate, catalog, context, syntheticIdSpace, policy, null);
+		this(delegate, catalog, context, syntheticIdSpace, policy, null, null);
 	}
 
 	private SyntheticValueSource(NativeLmdbQuerySource delegate, PlanValueCatalog catalog,
 			NativeExecutionContext context, Object syntheticIdSpace, QueryExecutionPolicy policy,
-			NativeFilterLease filterParent) {
+			QueryEvaluationContext prepared, NativeFilterLease filterParent) {
 		this.delegate = delegate;
 		this.catalog = catalog;
 		this.queryExecutionPolicy = policy;
+		this.entry = prepared == null ? null : new NativeExecutionContext.PreparedEntry(prepared);
 		this.context = context;
 		this.syntheticIdSpace = syntheticIdSpace;
 		this.filterParent = filterParent;
@@ -125,6 +135,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 		this.delegate = original.delegate;
 		this.catalog = original.catalog;
 		this.queryExecutionPolicy = original.queryExecutionPolicy;
+		this.entry = original.entry;
 		this.context = original.context;
 		this.authority = original.authority;
 		this.generatedKeyPlan = original.generatedKeyPlan;
@@ -145,10 +156,16 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 						: null;
 	}
 
+	/** A callback can run an independent prepared query with the same policy, even on the same dataset. */
+	private boolean canInherit(SyntheticValueSource parent) {
+		return parent != null && parent.queryExecutionPolicy == queryExecutionPolicy
+				&& (entry == null || parent.context.sharesQueryScope(entry));
+	}
+
 	/** A fresh evaluation-scoped instance over the same store and catalog, owning its own runtime interner. */
 	SyntheticValueSource forEvaluation() {
 		SyntheticValueSource active = ACTIVE_EVALUATION.get()[0];
-		if (active != null && active.queryExecutionPolicy == queryExecutionPolicy) {
+		if (canInherit(active)) {
 			if (active.delegate == delegate && active.catalog == catalog && active.generatedKeyAuthority == null) {
 				return active;
 			}
@@ -156,6 +173,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 					new NativeExecutionContext(active.context));
 			return active.filterParent == null ? child : new SyntheticValueSource(child, active.filterParent);
 		}
+		return new SyntheticValueSource(delegate, catalog, new NativeExecutionContext(queryExecutionPolicy, entry));
+	}
+
+	/** A complete generic fallback has no prepared native operators with which to share its entry. */
+	SyntheticValueSource independentEvaluation() {
 		return new SyntheticValueSource(delegate, catalog, new NativeExecutionContext(queryExecutionPolicy));
 	}
 
@@ -168,14 +190,14 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 		if (parent == null && context != null) {
 			parent = this;
 		}
-		if (parent != null && parent.queryExecutionPolicy == queryExecutionPolicy) {
+		if (canInherit(parent)) {
 			boolean shareTerms = parent.delegate == delegate && parent.catalog == catalog
 					&& parent.generatedKeyAuthority == null;
 			NativeExecutionContext invocation = new NativeExecutionContext(parent.context, bindings, shareTerms);
 			return new SyntheticValueSource(delegate, catalog, invocation, shareTerms ? parent.idSpace() : null,
-					queryExecutionPolicy, parent.filterParent);
+					queryExecutionPolicy, null, parent.filterParent);
 		}
-		NativeExecutionContext invocation = new NativeExecutionContext(queryExecutionPolicy);
+		NativeExecutionContext invocation = new NativeExecutionContext(queryExecutionPolicy, entry);
 		invocation.initializeQueryBase(bindings);
 		return new SyntheticValueSource(delegate, catalog, invocation);
 	}
@@ -192,7 +214,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 		NativeExecutionContext projectedContext = new NativeExecutionContext(context,
 				NativeEntryBindings.preserve(base, projected));
 		NativeFilterLease parent = filterParent == null ? activeFilterParent(context) : filterParent;
-		new SyntheticValueSource(delegate, catalog, projectedContext, idSpace(), queryExecutionPolicy, parent);
+		new SyntheticValueSource(delegate, catalog, projectedContext, idSpace(), queryExecutionPolicy, null, parent);
 		return projectedContext;
 	}
 
@@ -268,6 +290,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 		generatedKeyAuthority = new NativeGeneratedKeyAuthority(authority, context);
 	}
 
+	boolean acceptsInlineArithmetic() {
+		return context != null && !context.isClosed() && generatedKeyAuthority == null
+				&& !context.hasQueryScopedValues();
+	}
+
 	long internComputedValue(CopyBinding assignment, Value value, int positionMask) {
 		if (value == null) {
 			return UNKNOWN;
@@ -285,7 +312,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	long internComputedValue(CopyBinding assignment, LmdbNativeValueCodec.DecodedValue value, int positionMask,
-			RowState row) {
+			LmdbNativeSlotReader row) {
 		if (generatedKeyAuthority != null && generatedKeyPlan.discards(assignment)) {
 			return LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
 		}
@@ -314,15 +341,18 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 		SyntheticValueSource active = source instanceof SyntheticValueSource synthetic && synthetic.context != null
 				? synthetic
 				: null;
+		if (active == null) {
+			return EvaluationScope.UNCHANGED;
+		}
 		SyntheticValueSource[] cell = ACTIVE_EVALUATION.get();
 		SyntheticValueSource previous = cell[0];
-		if (active != null) {
-			if (parent != null) {
-				active = new SyntheticValueSource(active, parent);
-			}
-			cell[0] = active;
+		if (parent != null) {
+			active = new SyntheticValueSource(active, parent);
+		} else if (previous == active) {
+			return EvaluationScope.UNCHANGED;
 		}
-		return new EvaluationScope(cell, previous, active != null);
+		cell[0] = active;
+		return new EvaluationScope(cell, previous, true);
 	}
 
 	/** The exact already-attached invocation facade, or null; never creates or substitutes an owner. */
@@ -336,6 +366,8 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	static final class EvaluationScope implements AutoCloseable {
+		private static final EvaluationScope UNCHANGED = new EvaluationScope(null, null, false);
+
 		private final SyntheticValueSource[] cell;
 		private final SyntheticValueSource previous;
 		private final boolean changed;
@@ -477,6 +509,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	@Override
 	public boolean tryRetainDictionaryTermMembership() {
 		return delegate.tryRetainDictionaryTermMembership();
+	}
+
+	@Override
+	public SailClosable openWorkerDictionaryReader() {
+		return delegate.openWorkerDictionaryReader();
 	}
 
 	@Override
@@ -1008,6 +1045,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public boolean supportsBorrowedFactorCounts() {
+		return delegate.supportsBorrowedFactorCounts();
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return synthetic(predicate) ? OptionalLong.empty()
 				: delegate.adjacencyKeyDomainCardinality(predicate, bySubject);
@@ -1074,6 +1116,47 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	@Override
 	public OptionalLong exactPredicateCount(long predicate) {
 		return synthetic(predicate) ? OptionalLong.empty() : delegate.exactPredicateCount(predicate);
+	}
+
+	@Override
+	public AccessMetadata accessMetadata() {
+		return this;
+	}
+
+	@Override
+	public SnapshotScope scope() {
+		return backingAccessMetadata().scope();
+	}
+
+	@Override
+	public AccessStatistics statistics(StorageRequest request) {
+		return requestUsesBackingIds(request) ? backingAccessMetadata().statistics(request) : AccessStatistics.UNKNOWN;
+	}
+
+	@Override
+	public AccessCapabilities capabilities(StorageRequest request) {
+		return requestUsesBackingIds(request) ? backingAccessMetadata().capabilities(request)
+				: AccessCapabilities.UNKNOWN;
+	}
+
+	@Override
+	public DegreeFact degree(StorageRequest request, long key) {
+		return requestUsesBackingIds(request) && !synthetic(key) ? backingAccessMetadata().degree(request, key)
+				: DegreeFact.UNKNOWN;
+	}
+
+	@Override
+	public Optional<DegreeSynopsis> degreeSynopsis(StorageRequest request) {
+		return requestUsesBackingIds(request) ? backingAccessMetadata().degreeSynopsis(request) : Optional.empty();
+	}
+
+	private AccessMetadata backingAccessMetadata() {
+		AccessMetadata metadata = delegate.accessMetadata();
+		return metadata == null ? AccessMetadata.UNAVAILABLE : metadata;
+	}
+
+	private boolean requestUsesBackingIds(StorageRequest request) {
+		return !anySynthetic(request.subject(), request.predicate(), request.object(), request.context());
 	}
 
 	@Override
@@ -1145,6 +1228,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public ContextCatalog contextCatalog() {
+		return delegate.contextCatalog();
+	}
+
+	@Override
 	public ParallelSource[] openParallelSources(int count) throws IOException {
 		ParallelSource[] opened = delegate.openParallelSources(count);
 		if (opened == null) {
@@ -1212,7 +1300,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 		private SyntheticParallelSource(ParallelSource owned, PlanValueCatalog catalog,
 				NativeExecutionContext context, Object syntheticIdSpace, NativeGeneratedKeyPlan generatedKeyPlan,
 				QueryExecutionPolicy policy, NativeFilterLease filterParent) {
-			super(owned, catalog, context, syntheticIdSpace, policy, filterParent);
+			super(owned, catalog, context, syntheticIdSpace, policy, null, filterParent);
 			this.owned = owned;
 			// All sibling facades share the query-owned runtime table through the context, but each receives a
 			// delegate-bound
@@ -1220,11 +1308,6 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 			// themselves
 			// stay in the shared id space and therefore remain valid when partial results are merged before close.
 			installGeneratedKeyPolicy(generatedKeyPlan);
-		}
-
-		@Override
-		public SailClosable openWorkerDictionaryReader() {
-			return owned.openWorkerDictionaryReader();
 		}
 
 		@Override

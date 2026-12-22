@@ -75,9 +75,10 @@ final class LmdbFrontierReadScopes {
 	LmdbFrontierReadSelection frontierPlanningReadSelection(
 			org.eclipse.rdf4j.query.algebra.evaluation.TripleSource source) {
 		FrontierReadScope scope = frontierReadScope.get();
-		return scope != null && scope.selection().matchesSource(source) && scope.selection().isCurrent()
-				? scope.selection()
-				: LmdbFrontierReadSelection.UNAVAILABLE;
+		return scope != null && scope.selection().matchesSource(source)
+				&& (scope.selection().isCurrent() || scope.selection().isCountableSnapshot())
+						? scope.selection()
+						: LmdbFrontierReadSelection.UNAVAILABLE;
 	}
 
 	LmdbFrontierReadSelection currentFrontierReadSelection() {

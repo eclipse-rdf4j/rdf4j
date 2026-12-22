@@ -379,6 +379,9 @@ class LmdbDeferredFilterBoundaryControlTest {
 				triples.durableCommitBarrierForTesting = () -> {
 					throw injected;
 				};
+				// An idle reader pair of the snapshot before the commit: ordinary admission can lend it again
+				// afterwards.
+				fixture.backing().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT_READ).close();
 				RuntimeException failure;
 				try (var connection = fixture.repository.getConnection()) {
 					connection.begin();

@@ -77,9 +77,7 @@ class NativeProjectionGraphRestorationTest {
 		new Projection(projection, new ProjectionElemList());
 		QueryEvaluationStep source = ignored -> new SingletonIteration<>(narrowed);
 		List<BindingSet> expected;
-		try (var rows = new ProjectionIterator(projection, source.evaluate(parent), parent, context,
-				ProjectionIterator.parameterSources(projection.getArg(),
-						List.of(projection.getProjectionElemList())))) {
+		try (var rows = new ProjectionIterator(projection, source.evaluate(parent), parent, context)) {
 			expected = QueryResults.asList(rows);
 		}
 		assertEquals(1, expected.size());

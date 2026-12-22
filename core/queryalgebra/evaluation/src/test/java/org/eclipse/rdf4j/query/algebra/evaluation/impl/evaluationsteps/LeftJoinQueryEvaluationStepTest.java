@@ -64,6 +64,23 @@ class LeftJoinQueryEvaluationStepTest {
 	private static final SimpleValueFactory VALUE_FACTORY = SimpleValueFactory.getInstance();
 
 	@Test
+	void conditionThatRequiresAMatchIsNotEvaluatedForAnUnmatchedLeftRow() throws Exception {
+		LeftJoin source = new LeftJoin(statementPattern("root", "left"), statementPattern("root", "right"),
+				new ValueConstant(BooleanLiteral.TRUE));
+		source.setConditionRequiresMatch(true);
+		LeftJoin join = source.clone();
+		assertTrue(join.isConditionRequiresMatch());
+		QueryValueEvaluationStep condition = bindings -> {
+			throw new IllegalStateException("condition reached without a match");
+		};
+		QueryEvaluationStep unmatched = LeftJoinQueryEvaluationStep.determineRightEvaluationStep(join,
+				bindings -> QueryEvaluationStep.EMPTY_ITERATION, condition, join.getBindingNames());
+		try (var iteration = unmatched.evaluate(EmptyBindingSet.getInstance())) {
+			assertFalse(iteration.hasNext());
+		}
+	}
+
+	@Test
 	void pureLeftConditionStillPrefiltersOnceAndSkipsOnlyAuditedRightEvaluation() {
 		for (boolean accepted : List.of(false, true)) {
 			LeftJoin join = new LeftJoin(statementPattern("root", "left"), statementPattern("root", "right"),

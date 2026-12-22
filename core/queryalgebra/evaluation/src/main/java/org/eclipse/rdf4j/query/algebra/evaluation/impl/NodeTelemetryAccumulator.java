@@ -202,7 +202,8 @@ final class NodeTelemetryAccumulator {
 		if (runtimeFeedbackTarget.active()) {
 			EvaluationStatistics.publishRuntimeFeedbackTelemetry(node, runtimeFeedbackTarget);
 		}
-		if (publishOperatorOutcome && evaluationStatistics != null) {
+		// A prepared alternative that never ran has no outcome; the one that ran reports the operator.
+		if (publishOperatorOutcome && opens > 0L && evaluationStatistics != null) {
 			evaluationStatistics.recordOperatorOutcome(node);
 		}
 		QueryRuntimeTelemetryRegistry.record(node);

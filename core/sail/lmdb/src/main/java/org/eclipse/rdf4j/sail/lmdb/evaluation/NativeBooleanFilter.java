@@ -65,6 +65,11 @@ interface NativeBooleanFilter {
 	default void incompleteInput() {
 	}
 
+	/** Null keeps the full row protocol, including any unrecognized decorator. */
+	default KernelScalar.Binding scalarBinding() {
+		return null;
+	}
+
 	/** Attach immutable compiler proof before the predicate is published, preserving intrinsic specializations. */
 	default NativeBooleanFilter plannedBy(NativeScalarPlan plan) {
 		return plan == null ? this : new PlannedNativeBooleanFilter(this, plan);
@@ -176,6 +181,11 @@ final class PlannedNativeBooleanFilter implements NativeBooleanFilter {
 	@Override
 	public NativeScalarCosts.ScalarWork scalarWork() {
 		return NativeScalarCosts.filterWork(plan);
+	}
+
+	@Override
+	public KernelScalar.Binding scalarBinding() {
+		return delegate.scalarBinding();
 	}
 
 	@Override
@@ -434,6 +444,15 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 	}
 
 	@Override
+	public KernelScalar.Binding scalarBinding() {
+		var binding = delegate.scalarBinding();
+		// A kernel lowers from this template but runs its opened invocation, which records the decisions. The outcome
+		// here only marks the filter as observed.
+		return binding == null ? null : binding.observe(binding.evaluate(), accepted -> {
+		});
+	}
+
+	@Override
 	public NativeScalarCosts.ScalarWork scalarWork() {
 		return delegate.scalarWork();
 	}
@@ -613,9 +632,19 @@ final class CloseOnceNativeBooleanFilter implements NativeBooleanFilter {
 		delegate.recordDecision(accepted);
 	}
 
+	/** Planning may inspect the predicate. Its caller still owns and closes this wrapper. */
+	NativeBooleanFilter inspectDelegate() {
+		return delegate;
+	}
+
 	@Override
 	public void explainStrategies() {
 		LmdbNativeStrategyPreview.inspect(delegate);
+	}
+
+	@Override
+	public KernelScalar.Binding scalarBinding() {
+		return delegate.scalarBinding();
 	}
 
 	@Override
@@ -704,6 +733,7 @@ final class CloseOnceNativeBooleanFilter implements NativeBooleanFilter {
 
 @Experimental
 final class StatementPatternExistsFilter implements NativeBooleanFilter {
+	private final Supplier<State> stateFactory = State::new;
 	final Term s;
 	final Term p;
 	final Term o;
@@ -769,7 +799,7 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 	@Override
 	public boolean accept(RowState row) {
 		NativeExecutionContext execution = executionContext(row);
-		State state = execution == null ? new State() : execution.nativeState(this, State::new);
+		State state = execution == null ? new State() : execution.nativeState(this, stateFactory);
 		try {
 			return accept(row, state);
 		} finally {
@@ -865,7 +895,7 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 	@Override
 	public int selectBatch(NativeBatch batch, int[] sel, int n, RowState scratch) {
 		NativeExecutionContext execution = executionContext(scratch);
-		State state = execution == null ? new State() : execution.nativeState(this, State::new);
+		State state = execution == null ? new State() : execution.nativeState(this, stateFactory);
 		try {
 			int wildcard = state.selectWildcard(batch, sel, n, scratch, false);
 			if (wildcard >= 0) {
@@ -895,7 +925,7 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 
 	int selectBatchNegated(NativeBatch batch, int[] sel, int n, RowState scratch) {
 		NativeExecutionContext execution = executionContext(scratch);
-		State state = execution == null ? new State() : execution.nativeState(this, State::new);
+		State state = execution == null ? new State() : execution.nativeState(this, stateFactory);
 		try {
 			int wildcard = state.selectWildcard(batch, sel, n, scratch, true);
 			if (wildcard >= 0) {
@@ -1131,6 +1161,7 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 
 @Experimental
 final class ExistsFilter implements NativeBooleanFilter {
+	private final Supplier<State> stateFactory = State::new;
 	final SlotPlan subPlan;
 	final NativeExistsPatternCursor.Plan existsPlan;
 	private final long finiteWitnessInputs;
@@ -1203,7 +1234,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 	@Override
 	public boolean accept(RowState row) {
 		NativeExecutionContext execution = executionContext(row);
-		State state = execution == null ? new State() : execution.nativeState(this, State::new);
+		State state = execution == null ? new State() : execution.nativeState(this, stateFactory);
 		try {
 			return accept(state.conditionInput(row), state);
 		} finally {
@@ -1283,7 +1314,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			return NativeBooleanFilter.super.selectBatch(batch, sel, n, scratch);
 		}
 		NativeExecutionContext execution = executionContext(scratch);
-		State state = execution == null ? new State() : execution.nativeState(this, State::new);
+		State state = execution == null ? new State() : execution.nativeState(this, stateFactory);
 		KeyedMatches memo = state.memo();
 		memo.prepareBatch(batch, sel, n, memoSlots);
 		try {
@@ -1676,7 +1707,9 @@ final class CachedCompareFilter implements NativeBooleanFilter {
 	final Predicate<BindingSet> fallback;
 	final LmdbNativeValueCodec codec;
 	final LmdbNativeValueCodec.DecodedValue constantDecoded;
+	private LmdbNativeValueCodec.DecodedValue comparisonOperand;
 	final Long constantIntegerValue;
+	private final LmdbNativeInlineComparison inlineComparison;
 	final boolean constantStoreId;
 	final boolean checkBound;
 	final KeyedMatches memo = new KeyedMatches(1, 512).withVerdicts();
@@ -1733,6 +1766,8 @@ final class CachedCompareFilter implements NativeBooleanFilter {
 		this.codec = codec;
 		this.constantDecoded = constantDecoded;
 		this.constantIntegerValue = exactIntegerValue(constant, constantDecoded, constantStoreId);
+		this.inlineComparison = LmdbNativeInlineComparison.prepare(constantDecoded, op, constantOnLeft,
+				codec != null && codec.supportsModernCalendars());
 		this.constantStoreId = constantStoreId;
 		this.checkBound = checkBound;
 	}
@@ -1861,6 +1896,12 @@ final class CachedCompareFilter implements NativeBooleanFilter {
 			case NE -> cmp != 0;
 			};
 		}
+		if (inlineComparison != null && idKind == NativeIdKind.STORE && codec != null && codec.ownsInlineId(row, id)) {
+			Boolean match = inlineComparison.test(id);
+			if (match != null) {
+				return match;
+			}
+		}
 		if (stableAcrossEvaluations) {
 			Boolean cached = memo.memoGet(id);
 			if (cached != null) {
@@ -1868,12 +1909,28 @@ final class CachedCompareFilter implements NativeBooleanFilter {
 			}
 		}
 		if (codec != null && constantDecoded != null && !constantDecoded.error()) {
+			if (constantDecoded.decimalValue() != null && idKind == NativeIdKind.STORE
+					&& ValueIds.isCoreLiteralReference(id)) {
+				// In a column batch the candidate ID lives in the column, not the scratch row.
+				var candidate = codec.storedExactNumber(row, slot, id);
+				if (candidate != null && !candidate.error) {
+					int order = candidate.decimal.compareTo(constantDecoded.decimalValue());
+					boolean result = LmdbNativeExpressionOps.compareOrdering(constantOnLeft ? -order : order, op);
+					memo.memoPut(id, result);
+					return result;
+				}
+			}
 			LmdbNativeValueCodec.DecodedValue value = idKind == NativeIdKind.STORE
 					? codec.decode(id, row.positionMask(slot))
 					: decodeAuthoritative(authority, id);
+			// Keep the packed constant for inline comparisons and worker forks. Only the first fallback in
+			// this worker needs its spelling, and the calendar parser can then reuse the literal identity.
+			if (comparisonOperand == null) {
+				comparisonOperand = constantDecoded.asConstant();
+			}
 			Boolean result = constantOnLeft
-					? LmdbNativeExpressionCompiler.compareAsBoolean(constantDecoded, value, op, strict)
-					: LmdbNativeExpressionCompiler.compareAsBoolean(value, constantDecoded, op, strict);
+					? LmdbNativeExpressionCompiler.compareAsBoolean(comparisonOperand, value, op, strict)
+					: LmdbNativeExpressionCompiler.compareAsBoolean(value, comparisonOperand, op, strict);
 			if (result != null) {
 				if (stableAcrossEvaluations) {
 					memo.memoPut(id, result);

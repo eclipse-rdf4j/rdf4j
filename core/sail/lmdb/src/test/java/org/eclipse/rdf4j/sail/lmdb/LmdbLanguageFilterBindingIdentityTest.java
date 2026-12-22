@@ -89,7 +89,7 @@ class LmdbLanguageFilterBindingIdentityTest {
 			List<String> initialRows = rows(lmdb, query, queryTag, shape == 10);
 			assertEquals(LmdbStoreFormat.CURRENT_VERSION, store.getFormat().getVersion());
 			assertTrue(store.getFormat().usesCanonicalLanguageTags(),
-					"format 7 persists RDF language tags in its canonical lower-case representation");
+					"the current format persists RDF language tags in its canonical lower-case representation");
 			String storedProducerTag;
 			try (var connection = lmdb.getConnection();
 					var statements = connection.getStatements(subject, label, null)) {
@@ -99,7 +99,7 @@ class LmdbLanguageFilterBindingIdentityTest {
 				storedProducerTag = producer.getLanguage().orElseThrow();
 				assertEquals("abc", producer.getLabel());
 				assertEquals(storedTag.toLowerCase(Locale.ROOT), storedProducerTag,
-						"the current store's actual producer value follows its persisted format-7 policy");
+						"the current store's actual producer value follows its persisted format policy");
 				assertFalse(statements.hasNext(),
 						"the producer statement must have one unambiguous stored representative");
 			}

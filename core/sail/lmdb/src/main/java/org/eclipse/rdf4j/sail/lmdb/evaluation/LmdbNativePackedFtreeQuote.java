@@ -25,11 +25,11 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.UnaryPlan;
 /**
  * Prices a packed f-tree as its runtime works ({@link LmdbNativePackedFtree.Runtime}): the roots are enumerated once
  * (an adjacency key walk, one constant key's run, or a scan of the seed pattern), every tree edge is bound once per
- * parent lane and its neighbours copied as the child's lanes, a cycle-closing constraint edge is bound once per parent
- * lane and intersected against each candidate, unary and witness checks probe once per lane, filters run once per lane,
- * and every lane is packed once. Only an aggregate runs the subtree-count pass over those lanes. A row consumer pays
- * per logical row (the cursor replays the lanes' product); an aggregate pays one update per demanded lane that carries
- * a count, never per joined row.
+ * parent lane and its neighbours copied as the child's lanes unless an aggregate can use a borrowed terminal count. A
+ * cycle-closing constraint edge is bound once per parent lane and intersected against each candidate, unary and witness
+ * checks probe once per lane, filters run once per lane, and every lane is packed once. Only an aggregate runs the
+ * subtree-count pass over those lanes. A row consumer pays per logical row (the cursor replays the lanes' product); an
+ * aggregate pays one update per demanded lane that carries a count, never per joined row.
  */
 final class LmdbNativePackedFtreeQuote {
 
@@ -76,13 +76,17 @@ final class LmdbNativePackedFtreeQuote {
 				: plan.constants.length == 0 ? roots.access : withoutFloor(roots.access);
 		LmdbNativeCostVector rootWork = rootConstruction
 				.plus(LmdbNativeCostVectors.boundedRows(Feature.BATCH_ROW, roots.count, rootBounds))
-				.plus(checks(plan.root, roots.count, rootsPossible))
+				.plus(checks(plan, plan.root, roots.count, rootsPossible, row))
 				.plus(unaryChecks(plan.root, roots.count, roots.coveredPattern, row, boundMask, rootsPossible));
 		// a value-set filter on the root keeps one lane per accepted value
 		double rootLanes = Math.min(roots.count, acceptedValues(plan.root, roots.count));
 		lanes[plan.root.ordinal] = rootLanes;
-		LmdbNativeCostVector total = expand(plan.root, rootLanes, lanes, LmdbNativeCostVector.zero(), row, boundMask,
-				rootsPossible);
+		long summarySlots = site == Site.AGGREGATE && LmdbNativePackedFtree.borrowedFactorsEnabled()
+				&& row.source.supportsBorrowedFactorCounts() ? plan.variableMask & ~demandedMask
+						: 0L;
+		LmdbNativeCostVector total = expand(plan, plan.root, rootLanes, lanes, LmdbNativeCostVector.zero(), row,
+				boundMask,
+				rootsPossible, summarySlots);
 		if (total == null) {
 			return null;
 		}
@@ -207,9 +211,9 @@ final class LmdbNativePackedFtreeQuote {
 		long predicate = seed.pattern.p.constant;
 		if (seed.variableIsKey) {
 			OptionalLong domain = row.source.adjacencyKeyDomainCardinality(predicate, seed.bySubjectForVariableKey);
-			if (domain.isPresent()) {
+			if (knownCount(domain)) {
 				// The adjacency key directory is walked once, lazily in chunks.
-				double keys = Math.max(0D, domain.getAsLong());
+				double keys = domain.getAsLong();
 				return new Roots(keys, new LmdbNativeWork.RowBounds(keys, keys),
 						priceAccess ? LmdbNativeCostVectors.perRow(Feature.SCANNED_ROW, keys)
 								: LmdbNativeCostVector.zero(),
@@ -218,10 +222,10 @@ final class LmdbNativePackedFtreeQuote {
 			return null;
 		}
 		OptionalLong degree = row.source.exactDegree(predicate, seed.constantNeighbor, seed.bySubjectForConstantKey);
-		if (degree.isEmpty()) {
+		if (!knownCount(degree)) {
 			return null;
 		}
-		double count = Math.max(0D, degree.getAsLong());
+		double count = degree.getAsLong();
 		// A run's degree counts statements; context restrictions or duplicate neighbors may yield fewer root lanes.
 		return new Roots(count, new LmdbNativeWork.RowBounds(0D, count),
 				priceAccess ? LmdbNativeCostVectors.pattern(seed.pattern, row, boundMask) : LmdbNativeCostVector.zero(),
@@ -229,8 +233,9 @@ final class LmdbNativePackedFtreeQuote {
 	}
 
 	/** Expands every child of {@code node} given its {@code parentLanes}; null when a fan-out is unknown. */
-	private static LmdbNativeCostVector expand(NodePlan node, double parentLanes, double[] lanes,
-			LmdbNativeCostVector total, RowState row, long boundMask, boolean parentPossible) {
+	private static LmdbNativeCostVector expand(LmdbNativePackedFtree.Plan plan, NodePlan node, double parentLanes,
+			double[] lanes,
+			LmdbNativeCostVector total, RowState row, long boundMask, boolean parentPossible, long summarySlots) {
 		NativeLmdbQuerySource source = row.source;
 		for (NodePlan child : node.children) {
 			EdgePlan primary = child.primary;
@@ -241,11 +246,21 @@ final class LmdbNativePackedFtreeQuote {
 			}
 			OptionalLong primaryDomain = source.adjacencyKeyDomainCardinality(primary.pattern.p.constant,
 					primary.keyIsSubject);
-			boolean candidatesPossible = parentPossible && (primaryDomain.isEmpty() || primaryDomain.getAsLong() > 0L);
-			if (primaryDomain.isPresent()) {
-				// One directory lookup per parent lane, then a bulk copy of its neighbours.
-				total = total.plus(estimated(Feature.MEMBERSHIP_TEST, parentLanes, parentPossible))
-						.plus(estimated(Feature.SCANNED_ROW, parentLanes * degree, candidatesPossible));
+			boolean candidatesPossible = parentPossible
+					&& (!knownCount(primaryDomain) || primaryDomain.getAsLong() > 0L);
+			if (knownCount(primaryDomain)) {
+				total = total.plus(estimated(Feature.MEMBERSHIP_TEST, parentLanes, parentPossible));
+				if ((summarySlots & (1L << child.slot)) != 0L && child.borrowableTerminal()) {
+					// The parent reads the group count directly. No child lanes enter the subtree pass.
+					// Export can decline at bind time. Allow for a raw cursor and full materialization.
+					total = total.plus(estimated(Feature.BRANCH_OPEN, 0D, parentPossible))
+							.plus(estimated(Feature.INDEX_SEEK, 0D, parentPossible))
+							.plus(estimated(Feature.SCANNED_ROW, 0D, parentPossible))
+							.plus(estimated(Feature.DECODED_ROW, 0D, candidatesPossible))
+							.plus(estimated(Feature.BATCH_ROW, 0D, candidatesPossible));
+					continue;
+				}
+				total = total.plus(estimated(Feature.SCANNED_ROW, parentLanes * degree, candidatesPossible));
 			} else {
 				// a store cursor is opened and probed once per parent lane
 				total = total.plus(repeatedEstimate(LmdbNativeCostVectors.pattern(primary.pattern, row, mask)
@@ -274,7 +289,7 @@ final class LmdbNativePackedFtreeQuote {
 				accepted *= Math.min(1D, Math.max(0D, probability));
 			}
 			total = total.plus(unaryChecks(child, accepted, null, row, boundMask, candidatesPossible));
-			total = total.plus(checks(child, accepted, candidatesPossible))
+			total = total.plus(checks(plan, child, accepted, candidatesPossible, row))
 					.plus(estimated(Feature.BATCH_ROW, accepted, candidatesPossible));
 			// a value-set filter on this node keeps the lanes whose value is accepted: its share of the slot's
 			// domain (medical q2, 2026-11-03: a two-date filter at the root left 280 lanes of 50000)
@@ -286,7 +301,7 @@ final class LmdbNativePackedFtreeQuote {
 						: Math.min(accepted, values);
 			}
 			lanes[child.ordinal] = accepted;
-			total = expand(child, accepted, lanes, total, row, boundMask, candidatesPossible);
+			total = expand(plan, child, accepted, lanes, total, row, boundMask, candidatesPossible, summarySlots);
 			if (total == null) {
 				return null;
 			}
@@ -303,8 +318,8 @@ final class LmdbNativePackedFtreeQuote {
 				continue;
 			}
 			long unaryMask = boundMask | (1L << unary.slot);
-			if (row.source.adjacencyKeyDomainCardinality(unary.pattern.p.constant, unary.variableIsSubject)
-					.isPresent()) {
+			if (knownCount(
+					row.source.adjacencyKeyDomainCardinality(unary.pattern.p.constant, unary.variableIsSubject))) {
 				total = total.plus(estimated(Feature.MEMBERSHIP_TEST, lanes, possible))
 						.plus(estimated(Feature.SCANNED_ROW, lanes, possible));
 			} else {
@@ -331,14 +346,27 @@ final class LmdbNativePackedFtreeQuote {
 	}
 
 	/** Witness probes and filters of a node, once per lane. */
-	private static LmdbNativeCostVector checks(NodePlan node, double lanes, boolean possible) {
+	private static LmdbNativeCostVector checks(LmdbNativePackedFtree.Plan plan, NodePlan node, double lanes,
+			boolean possible, RowState row) {
 		LmdbNativeCostVector total = LmdbNativeCostVector.zero();
 		if (node.witnesses.length > 0) {
 			total = total.plus(estimated(Feature.INDEX_SEEK, lanes * node.witnesses.length, possible))
 					.plus(estimated(Feature.MEMBERSHIP_TEST, lanes * node.witnesses.length, possible));
 		}
-		if (node.filters.length > 0) {
-			total = total.plus(estimated(Feature.INTERPRETED_ROW, lanes * node.filters.length, possible));
+		if (possible && node.filters.length > 0) {
+			// Runtime.filtersAccept installs the fixed slots and the entire path before calling a predicate.
+			long available = row.boundMask();
+			for (int slot : plan.fixedSlots) {
+				available |= 1L << slot;
+			}
+			for (NodePlan current = node; current != null; current = current.parent) {
+				available |= 1L << current.slot;
+			}
+			double candidates = Double.isFinite(lanes) ? Math.max(0D, lanes) : Double.MAX_VALUE;
+			for (MaskedFilter filter : node.filters) {
+				total = total.plus(LmdbNativePlanExecutionProfile.nativeFilter(filter.filter, row, available,
+						candidates, LmdbNativeWork.RowBounds.UNKNOWN));
+			}
 		}
 		return total;
 	}
@@ -370,7 +398,12 @@ final class LmdbNativePackedFtreeQuote {
 		return result.build();
 	}
 
+	/** A negative metadata sentinel is unavailable information, never a proof of an empty relation. */
+	private static boolean knownCount(OptionalLong count) {
+		return count.isPresent() && count.getAsLong() >= 0L;
+	}
+
 	private static boolean served(NativeLmdbQuerySource source, EdgePlan edge) {
-		return source.adjacencyKeyDomainCardinality(edge.pattern.p.constant, edge.keyIsSubject).isPresent();
+		return knownCount(source.adjacencyKeyDomainCardinality(edge.pattern.p.constant, edge.keyIsSubject));
 	}
 }

@@ -22,6 +22,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.Planner;
@@ -350,7 +351,12 @@ final class LmdbNativeFactorAlgebra {
 					return opaque(plan, row);
 				}
 				SlotPlan left = new Boundary(optional.left);
-				SlotPlan right = new Boundary(optional.right);
+				// GRAPH and subqueries are already scalar boundaries. Keep them visible so the lexical join can
+				// borrow its once-evaluated rows instead of building a second replay.
+				SlotPlan right = optional.lexicalProblemSlots == null
+						&& (optional.right instanceof NativeSubqueryPlan || optional.right instanceof NativeGraphPlan)
+								? optional.right
+								: new Boundary(optional.right);
 				RowCursor cursor = optional.lexicalProblemSlots != null
 						? new LexicalFrameLeftJoinCursor(left, right, optional.lexicalProblemSlots, row)
 						: new LexicalLeftJoinCursor(left, right, optional.lexicalSharedSlots, optional.lexicalCondition,
@@ -1048,10 +1054,13 @@ final class LmdbNativeFactorAlgebra {
 		private final NativeProbe probe;
 		private final BoundRun[] runs;
 		private final FactorEnvironment factors;
+		private final TupleExpr telemetryTarget;
+		private long lookups;
 		private boolean ready;
 		private boolean closed;
 
 		private BoundPatterns(RowState row, int size) {
+			this.telemetryTarget = row.telemetryTarget;
 			this.probe = row.source.newProbe(row.cursorCancellation());
 			this.runs = new BoundRun[size];
 			this.factors = new FactorEnvironment(row.slots.length);
@@ -1107,6 +1116,7 @@ final class LmdbNativeFactorAlgebra {
 				if (count == NativeAdjacency.NOT_COVERED) {
 					return false;
 				}
+				lookups++;
 				if (count <= 0L) {
 					return true;
 				}
@@ -1143,6 +1153,7 @@ final class LmdbNativeFactorAlgebra {
 				return;
 			}
 			closed = true;
+			LmdbNativeExplain.addRuntimeMetric(telemetryTarget, LmdbNativePackedFtree.ADJACENCY_LOOKUPS, lookups);
 			factors.clear();
 			ready = false;
 			Throwable failure = null;

@@ -554,17 +554,17 @@ public final class Varint {
 	}
 
 	private static short getShortBigEndian(long address) {
-		short value = MemoryUtil.memGetShort(address);
+		short value = MemoryUtil.memGetShortUnaligned(address);
 		return NATIVE_LITTLE_ENDIAN ? Short.reverseBytes(value) : value;
 	}
 
 	private static int getIntBigEndian(long address) {
-		int value = MemoryUtil.memGetInt(address);
+		int value = MemoryUtil.memGetIntUnaligned(address);
 		return NATIVE_LITTLE_ENDIAN ? Integer.reverseBytes(value) : value;
 	}
 
 	private static long getLongBigEndian(long address) {
-		long value = MemoryUtil.memGetLong(address);
+		long value = MemoryUtil.memGetLongUnaligned(address);
 		return NATIVE_LITTLE_ENDIAN ? Long.reverseBytes(value) : value;
 	}
 

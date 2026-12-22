@@ -49,6 +49,8 @@ import org.eclipse.rdf4j.model.impl.SimpleNamespace;
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MalformedQueryException;
+import org.eclipse.rdf4j.query.QueryParseOptions;
+import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.algebra.AggregateFunctionCall;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
@@ -295,7 +297,7 @@ public class SPARQLParserTest {
 					GRAPH ex:g { ?s ex:p ?o }
 					GRAPH ex:g { ?s ex:q ?v }
 				}
-				""", null);
+				""", null, QueryParseOptions.DEFAULT.withGraphAlgebraMode(GraphAlgebraMode.GRAPH));
 
 		List<Graph> graphs = new ArrayList<>();
 		query.getTupleExpr().visit(new AbstractQueryModelVisitor<RuntimeException>() {

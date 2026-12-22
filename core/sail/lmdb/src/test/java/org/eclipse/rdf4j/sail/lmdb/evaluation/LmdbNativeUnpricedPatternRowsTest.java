@@ -29,8 +29,9 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 
 /**
- * Which patterns the native engine reads from the store instead of trusting the rows the planner wrote on them: only
- * the patterns nobody priced, in a plan whose root says that the plan has no price.
+ * Which patterns the native engine reads from the store instead of trusting the rows the planner wrote on them: the
+ * patterns whose rows the planner marked as a guess, and the patterns nobody priced in a plan whose root says that the
+ * plan has no price.
  */
 class LmdbNativeUnpricedPatternRowsTest {
 
@@ -71,6 +72,20 @@ class LmdbNativeUnpricedPatternRowsTest {
 
 		assertFalse(LmdbNativeCostVectors.annotatedWithoutEvidence(withAccessRows));
 		assertFalse(LmdbNativeCostVectors.annotatedWithoutEvidence(withItsOwnSource));
+	}
+
+	@Test
+	void aGuessedPatternOfAPricedPlanIsReadFromTheStore() {
+		// A provider can price the other patterns of a plan and have no evidence for this one.
+		StatementPattern pattern = unpricedLooking();
+		pattern.setStringMetricPlanned("optimizer.cascadesRowsWithoutEvidence", "true");
+		plan(pattern, "AVAILABLE");
+
+		assertTrue(LmdbNativeCostVectors.annotatedWithoutEvidence(pattern));
+		try (LmdbTestSystemProperties ignored = LmdbTestSystemProperties
+				.set(LmdbNativeCostVectors.STORE_ROWS_FOR_UNPRICED_PATTERNS_PROPERTY, "false")) {
+			assertFalse(LmdbNativeCostVectors.annotatedWithoutEvidence(pattern));
+		}
 	}
 
 	@Test

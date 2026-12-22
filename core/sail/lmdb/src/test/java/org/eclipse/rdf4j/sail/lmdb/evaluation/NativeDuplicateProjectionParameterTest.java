@@ -122,9 +122,9 @@ class NativeDuplicateProjectionParameterTest {
 	};
 
 	@Test
-	void distinctUsesTheFinalDuplicateTargetAfterRequestRecovery() {
+	void aLastOccurrenceThatNamesOnlyAHiddenParameterRemovesTheEarlierTarget() {
 		assertProjection(new ProjectionElemList(new ProjectionElem("x", "alias"),
-				new ProjectionElem("external", "alias")), List.of(row("alias", REQUEST)));
+				new ProjectionElem("external", "alias")), List.of(new MapBindingSet()));
 	}
 
 	@Test
@@ -140,7 +140,7 @@ class NativeDuplicateProjectionParameterTest {
 	}
 
 	@Test
-	void orderedCollapsedRequestIsDistinctBeforeOffsetAndLimit() {
+	void orderedRowsOfAHiddenParameterAreDistinctBeforeOffsetAndLimit() {
 		assertProjection(new ProjectionElemList(new ProjectionElem("x", "alias"),
 				new ProjectionElem("external", "alias")), List.of(), true, 1L, 1L);
 	}

@@ -15,7 +15,6 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
@@ -45,7 +44,6 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 	private final String[] sourceNames;
 	private final String[] targetNames;
 	private final boolean includeAllParentBindings;
-	private final Set<String> parameterSources;
 	private final Projection projection;
 	private final QueryEvaluationContext context;
 
@@ -57,8 +55,6 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 		this.arg = arg;
 		this.projection = projection;
 		this.context = context;
-		this.parameterSources = ProjectionIterator.parameterSources(projection.getArg(),
-				List.of(projection.getProjectionElemList()));
 		var elements = projection.getProjectionElemList().getElements();
 		this.sourceNames = new String[elements.size()];
 		this.targetNames = new String[elements.size()];
@@ -75,7 +71,6 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 		this.sourceNames = original.sourceNames;
 		this.targetNames = original.targetNames;
 		this.includeAllParentBindings = original.includeAllParentBindings;
-		this.parameterSources = original.parameterSources;
 		this.projection = original.projection;
 		this.context = original.context;
 	}
@@ -102,8 +97,7 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 
 	/** The row this projection hands to an ORDER BY above it, for one row of an invocation without input. */
 	BindingSet orderInputRow(BindingSet source) {
-		return project(source, EmptyBindingSet.getInstance(), sourceNames, targetNames, includeAllParentBindings,
-				parameterSources);
+		return project(source, EmptyBindingSet.getInstance(), sourceNames, targetNames, includeAllParentBindings);
 	}
 
 	/** Projection emits one row per input and can wrap an already ordered and sliced child. */
@@ -196,10 +190,9 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 		MapBindingSet.CompactLayout targets = compactTargets(bindings, targetNames, includeAllParentBindings);
 		return NativeResultSteps.mapBindings(NativeResultSteps.evaluate(arg, input, demand),
 				source -> targets == null
-						? project(source, bindings, sourceNames, targetNames, includeAllParentBindings,
-								parameterSources)
+						? project(source, bindings, sourceNames, targetNames, includeAllParentBindings)
 						: projectCompact(source, bindings, sourceNames, targetNames, includeAllParentBindings,
-								parameterSources, targets));
+								targets));
 	}
 
 	@Override
@@ -257,9 +250,6 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 				if (cell.state() != NativeResultCell.State.BOUND
 						&& !source.provenance().origin.isLocal(sourceNames[index])) {
 					Value value = !includeAllParentBindings ? bindings.getValue(sourceNames[index]) : null;
-					if (value == null && parameterSources.contains(sourceNames[index])) {
-						value = source.provenance().origin.parameterValue(sourceNames[index]);
-					}
 					cell = value == null ? NativeResultCell.unbound() : NativeResultCell.term(value);
 				}
 				// Every occurrence writes or removes its target, including later missing duplicate aliases.
@@ -332,14 +322,13 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 	}
 
 	static BindingSet projectCompact(BindingSet source, BindingSet parentBindings, String[] sourceNames,
-			String[] targetNames, boolean includeAllParentBindings, Set<String> parameterSources,
-			MapBindingSet.CompactLayout targets) {
+			String[] targetNames, boolean includeAllParentBindings, MapBindingSet.CompactLayout targets) {
 		BindingSetOrigin origin = BindingSetOrigin.of(source);
 		Value[] values = new Value[sourceNames.length];
 		int bound = 0;
 		for (int i = 0; i < values.length; i++) {
 			Value value = projectedValue(source, parentBindings, sourceNames[i], includeAllParentBindings,
-					parameterSources, origin);
+					origin);
 			if (value != null) {
 				values[i] = value;
 				bound++;
@@ -353,16 +342,11 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 
 	static BindingSet project(BindingSet source, BindingSet parentBindings, String[] sourceNames, String[] targetNames,
 			boolean includeAllParentBindings) {
-		return project(source, parentBindings, sourceNames, targetNames, includeAllParentBindings, Set.of());
-	}
-
-	static BindingSet project(BindingSet source, BindingSet parentBindings, String[] sourceNames,
-			String[] targetNames, boolean includeAllParentBindings, Set<String> parameterSources) {
 		QueryBindingSet result = includeAllParentBindings ? new QueryBindingSet(parentBindings) : new QueryBindingSet();
 		BindingSetOrigin origin = BindingSetOrigin.of(source);
 		for (int i = 0; i < sourceNames.length; i++) {
 			Value value = projectedValue(source, parentBindings, sourceNames[i], includeAllParentBindings,
-					parameterSources, origin);
+					origin);
 			if (value != null) {
 				result.setBinding(targetNames[i], value);
 			} else {
@@ -375,16 +359,9 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 	}
 
 	private static Value projectedValue(BindingSet source, BindingSet parentBindings, String name,
-			boolean includeAllParentBindings, Set<String> parameterSources, BindingSetOrigin origin) {
+			boolean includeAllParentBindings, BindingSetOrigin origin) {
 		Value value = source.getValue(name);
-		if (value == null && !origin.isLocal(name)) {
-			if (!includeAllParentBindings) {
-				value = parentBindings.getValue(name);
-			}
-			if (value == null && parameterSources.contains(name)) {
-				value = origin.parameterValue(name);
-			}
-		}
-		return value;
+		return value == null && !includeAllParentBindings && !origin.isLocal(name) ? parentBindings.getValue(name)
+				: value;
 	}
 }

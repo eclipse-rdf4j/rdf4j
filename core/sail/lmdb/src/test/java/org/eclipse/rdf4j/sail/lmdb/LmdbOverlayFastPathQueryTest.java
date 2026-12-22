@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -410,6 +411,40 @@ class LmdbOverlayFastPathQueryTest {
 				try (RepositoryConnection connection = repository.getConnection()) {
 					assertQueries(connection, true);
 				}
+			}
+		}
+	}
+
+	@Test
+	void wildcardOverlayCursorResumesAfterAnotherPredicateBinds() throws Exception {
+		commit(connection -> connection.add(E, P, C));
+		try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+			var source = (NativeLmdbQuerySource) dataset;
+			try (var probe = source.newProbe(); var wildcard = probe.wildcardAdjacency(true)) {
+				int first = wildcard.predicateOrdinal(source.idOf(P));
+				int second = wildcard.predicateOrdinal(source.idOf(Q));
+				wildcard.bind(first);
+				List<Long> expected = new ArrayList<>();
+				try (var roots = wildcard.openKeyRunCursor()) {
+					while (roots.advance()) {
+						expected.add(roots.key());
+					}
+				}
+				assertThat(expected).contains(source.idOf(E));
+				List<Long> actual = new ArrayList<>();
+				try (var suspended = wildcard.openKeyRunCursor()) {
+					assertThat(suspended.advance()).isTrue();
+					actual.add(suspended.key());
+					wildcard.bind(second);
+					try (var other = wildcard.openKeyRunCursor()) {
+						assertThat(other.advance()).isTrue();
+					}
+					wildcard.bind(first);
+					while (suspended.advance()) {
+						actual.add(suspended.key());
+					}
+				}
+				assertThat(actual).containsExactlyElementsOf(expected);
 			}
 		}
 	}

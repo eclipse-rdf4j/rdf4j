@@ -53,8 +53,10 @@ class MemoryOptimizedInitialBindingScopeTest {
 						Map.of("o", VF.createIRI("urn:initial-scope:s1")),
 						List.of(Map.of("s", VF.createIRI("urn:initial-scope:s1"),
 								"o", VF.createIRI("urn:initial-scope:s1")))),
-				new Example("parameter without producer", "SELECT ?o WHERE { VALUES ?seed { 1 } }", input,
-						List.of(Map.of("o", request))),
+				new Example("parameter without producer or reader", "SELECT ?o WHERE { VALUES ?seed { 1 } }", input,
+						List.of(Map.of())),
+				new Example("parameter with a folded reader", "SELECT ?o WHERE { VALUES ?seed { 1 } "
+						+ "FILTER(BOUND(?o)) }", input, List.of(Map.of("o", request))),
 				new Example("missing optional", "SELECT ?s ?o WHERE { OPTIONAL { ?s :p ?o } }",
 						Map.of("s", VF.createIRI("urn:initial-scope:absent")), List.of(Map.of())),
 				new Example("union unbound arm", "SELECT ?o WHERE { { ?s :p ?o } UNION { VALUES ?seed { 1 } } }",

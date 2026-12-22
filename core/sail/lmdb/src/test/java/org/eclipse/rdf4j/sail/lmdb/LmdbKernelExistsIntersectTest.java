@@ -138,7 +138,7 @@ class LmdbKernelExistsIntersectTest {
 	}
 
 	@ParameterizedTest(name = "janinoEnabled={0}, interpreterEnabled={1}, parallelEnabled={2}")
-	@CsvSource({ "false, true, false", "true, false, false", "true, true, true" })
+	@CsvSource({ "false, true, false", "true, false, false", "false, true, true", "true, true, true" })
 	void existsIntersectionAnswersTheDistinctNodeCount(boolean janinoEnabled, boolean interpreterEnabled,
 			boolean parallelEnabled, @TempDir Path dataDir) throws Exception {
 		String previousEnabled = System.getProperty("rdf4j.lmdb.janinoCodegen.enabled");
@@ -207,7 +207,8 @@ class LmdbKernelExistsIntersectTest {
 				}
 				// The parallel rung is priced at one worker start per worker, which no 512-entity fixture amortises
 				// against the serial intersection; the parallel arm is about that rung, so it forces it.
-				String forcedStrategy = parallelEnabled ? "irAggregateParallel" : null;
+				String parallelRoute = janinoEnabled ? "irAggregateParallel" : "irAggregateParallelInterpreted";
+				String forcedStrategy = parallelEnabled ? parallelRoute : null;
 				// The referrers themselves are subjects too, and none of them is referenced: expected distinct nodes
 				// with at least one outgoing triple AND at least one incoming reference are the first three quarters.
 				try (SailRepositoryConnection connection = repository.getConnection();
@@ -233,12 +234,10 @@ class LmdbKernelExistsIntersectTest {
 							plan.contains("nativeIrSelectedOperatorActual=EnumerateNodeDomainIntersection"),
 							"selected-operator telemetry must identify the IR root for serial and parallel execution:\n"
 									+ plan);
-					if (!janinoEnabled && interpreterEnabled && !parallelEnabled) {
-						Assertions.assertTrue(
-								plan.contains("nativeExecutionPath=irAggregateNodeDomainIntersectionInterpreted"),
-								"the interpreter tier must publish its distinct serial node-domain route tag:\n"
-										+ plan);
-					}
+					String serialRoute = "irAggregateNodeDomainIntersection" + (janinoEnabled ? "" : "Interpreted");
+					String expectedRoute = parallelEnabled ? parallelRoute : serialRoute;
+					Assertions.assertTrue(plan.matches("(?s).*nativeExecutionPath=" + expectedRoute + "\\b.*"),
+							"the selected node-domain tier must execute " + expectedRoute + ":\n" + plan);
 					if (janinoEnabled && interpreterEnabled) {
 						Assertions.assertTrue(
 								plan.contains("irAggregateNodeDomainIntersection=")
@@ -247,9 +246,7 @@ class LmdbKernelExistsIntersectTest {
 					}
 					Assertions.assertFalse(plan.contains("filter-not-forkable"),
 							"the set-level IR intersection must not retain the per-row wildcard EXISTS hook:\n" + plan);
-					if (janinoEnabled && parallelEnabled) {
-						Assertions.assertTrue(plan.contains("irAggregateParallel"),
-								"the compiled forced-parallel arm must execute a parallel IR aggregate:\n" + plan);
+					if (parallelEnabled) {
 						Assertions.assertTrue(
 								plan.matches(
 										"(?s).*nativeIrParallelWorkersWithNonZeroWorkActual=(?:[2-9]|[1-9][0-9]+).*"),

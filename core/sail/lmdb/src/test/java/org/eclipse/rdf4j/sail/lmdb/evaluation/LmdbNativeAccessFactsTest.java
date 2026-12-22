@@ -21,10 +21,13 @@ import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -279,7 +282,7 @@ class LmdbNativeAccessFactsTest {
 						.hasSizeGreaterThan(1);
 				int rows = 0;
 				try (var cursor = new LmdbNativeExchange.PartitionCursor(
-						new java.util.ArrayDeque<>(java.util.List.of(partitions)),
+						new LmdbNativeExchange.PartitionClaims(partitions, 1),
 						root, row, new java.util.concurrent.atomic.AtomicReference<>(),
 						new java.util.concurrent.atomic.AtomicBoolean())) {
 					while (cursor.next()) {
@@ -291,6 +294,47 @@ class LmdbNativeAccessFactsTest {
 						org.eclipse.rdf4j.query.explanation.TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE))
 								.as("the worker retained the selected physical index")
 								.isEqualTo(index);
+			}
+		}
+	}
+
+	@Test
+	void wildcardCountWithResidualFilteringKeepsRowAlternatives() throws IOException {
+		try (Fixture fixture = Fixture.open(directory.resolve("residual-count"), "spoc", false)) {
+			NativeLmdbQuerySource source = fixture.source;
+			long object = source.idOf(fixture.repository.getValueFactory().createIRI(NS + "o0"));
+			var profile = source.indexAccessProfile();
+			assertThat(profile.prefixMask(null, LmdbNativeAccessFacts.OBJECT)).isZero();
+			PatternPlan pattern = new PatternPlan(Term.slot(0), Term.slot(1), Term.constant(object), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, null, "", null, SUBJECTS / OBJECTS, profile);
+			NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "p", 1), null);
+			layout.freeze(List.of("s", "p"));
+			RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+			try (NativeGroupIteration owner = new NativeGroupIteration(source, pattern, layout, new int[0],
+					new AggregateSpec[] { AggregateSpec.star("count") }, false, row.base, null, null, false, null)) {
+				assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, source, layout)).isTrue();
+				var offers = new LmdbNativeOffers<List<BindingSet>>(LmdbNativeDecisionPoint.GROUP);
+				owner.offerCandidates(row, LmdbNativeAttemptMetrics.direct(), pattern, offers);
+				boolean offered = false;
+				for (var strategy : offers.strategies()) {
+					for (var candidate : strategy.admit(null).candidates()) {
+						try {
+							if (LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT.equals(candidate.id())) {
+								offered = true;
+								assertThat(candidate.quote().total().expected(LmdbNativeCostVector.Feature.SCANNED_ROW))
+										.as("the direct count pays for the same sweep as its competitors")
+										.isEqualTo(profile.entries());
+								assertThat(candidate.dominates()).as("counting can require a full index scan")
+										.isEmpty();
+							}
+						} finally {
+							candidate.release().run();
+						}
+					}
+				}
+				assertThat(offered).as("a scan-backed count is still legal").isTrue();
+			} finally {
+				row.memoryScope.close();
 			}
 		}
 	}
@@ -546,10 +590,11 @@ class LmdbNativeAccessFactsTest {
 				var profile = fixture.source.indexAccessProfile();
 				PatternPlan pattern = new PatternPlan(Term.slot(0), Term.slot(1), Term.slot(2), Term.slot(3),
 						ContextConstraint.UNRESTRICTED, false, null, "", null, profile.entries(), profile);
+				RowState row = fixture.row();
 				for (int mask = 0; mask < 16; mask++) {
 					int prefix = profile.prefixMask(null, mask);
 					int residual = mask & ~prefix;
-					LmdbNativeCostVector vector = LmdbNativeCostVectors.pattern(pattern, fixture.row(), mask);
+					LmdbNativeCostVector vector = LmdbNativeCostVectors.pattern(pattern, row, mask, mask);
 					String label = "indexes=" + indexes + ", mask=" + mask + ", prefix=" + prefix;
 					double scanned = vector.expected(LmdbNativeCostVector.Feature.SCANNED_ROW);
 					assertThat(scanned).as(label).isBetween(0D, (double) SUBJECTS);
@@ -562,8 +607,30 @@ class LmdbNativeAccessFactsTest {
 									org.assertj.core.data.Offset.offset(1e-9));
 					assertThat(vector.high(LmdbNativeCostVector.Feature.INDEX_SEEK)).as(label)
 							.isEqualTo(residual == 0 ? 1D : 1D + SUBJECTS);
+					assertNullableBindingsCoverEverySubset(label, pattern, row, mask, vector);
 				}
 			}
+		}
+	}
+
+	/** Bindings that are not assured keep the preferred expectation, and their bounds span every subset of them. */
+	private static void assertNullableBindingsCoverEverySubset(String label, PatternPlan pattern, RowState row,
+			int mask, LmdbNativeCostVector assured) {
+		LmdbNativeCostVector nullable = LmdbNativeCostVectors.pattern(pattern, row, mask, 0L);
+		for (var feature : new LmdbNativeCostVector.Feature[] { LmdbNativeCostVector.Feature.SCANNED_ROW,
+				LmdbNativeCostVector.Feature.INDEX_SEEK }) {
+			double low = assured.low(feature);
+			double high = assured.high(feature);
+			for (int subset = mask; subset != 0;) {
+				subset = (subset - 1) & mask;
+				LmdbNativeCostVector alternative = LmdbNativeCostVectors.pattern(pattern, row, subset, subset);
+				low = Math.min(low, alternative.low(feature));
+				high = Math.max(high, alternative.high(feature));
+			}
+			assertThat(nullable.expected(feature)).as("%s, nullable %s", label, feature)
+					.isEqualTo(assured.expected(feature));
+			assertThat(nullable.low(feature)).as("%s, nullable %s", label, feature).isEqualTo(low);
+			assertThat(nullable.high(feature)).as("%s, nullable %s", label, feature).isEqualTo(high);
 		}
 	}
 

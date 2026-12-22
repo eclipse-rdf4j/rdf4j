@@ -69,6 +69,10 @@ import org.mockito.Mockito;
 
 class LmdbBulkLoadTest {
 
+	// A leaked value minimum is observable only when it exceeds the triple map's platform-dependent default.
+	private static final long VALUE_MINIMUM_MIB = (new LmdbStoreConfig().getTripleDBSize() >> 20) + 64;
+	private static final long VALUE_MINIMUM_BYTES = VALUE_MINIMUM_MIB << 20;
+
 	@TempDir
 	Path temporaryDirectory;
 
@@ -120,7 +124,7 @@ class LmdbBulkLoadTest {
 				"--store", store.toString(),
 				"--input", input.toString(),
 				"--partitions", "4",
-				"--value-capacity", "min:64MiB",
+				"--value-capacity", "min:" + VALUE_MINIMUM_MIB + "MiB",
 				"--triple-capacity", "factor:2",
 				"--progress", "none"
 		}, new ByteArrayInputStream(new byte[0]), new PrintStream(standardOutput),
@@ -128,15 +132,14 @@ class LmdbBulkLoadTest {
 
 		assertThat(exitCode).as(standardError.toString(StandardCharsets.UTF_8)).isZero();
 		LmdbStoreConfig config = readStoreConfiguration(store);
-		long minimumCapacity = 64L * 1024 * 1024;
-		assertThat(config.getValueDBSize()).isGreaterThanOrEqualTo(minimumCapacity);
+		assertThat(config.getValueDBSize()).isGreaterThanOrEqualTo(VALUE_MINIMUM_BYTES);
 		assertThat(config.getTripleDBSize())
 				.as("a value-store minimum does not become a triple-store minimum")
-				.isLessThan(minimumCapacity);
+				.isLessThan(VALUE_MINIMUM_BYTES);
 		assertThat(config.getValueDBSize()).isEqualTo(persistedMapSize(store.resolve("values")));
 		assertThat(config.getTripleDBSize()).isEqualTo(persistedMapSize(store.resolve("triples")));
 		assertThat(standardOutput.toString(StandardCharsets.UTF_8))
-				.contains("value-capacity=min:" + minimumCapacity)
+				.contains("value-capacity=min:" + VALUE_MINIMUM_BYTES)
 				.contains("triple-capacity=factor:2")
 				.contains("config=" + store.resolve("config.ttl"));
 	}
@@ -692,7 +695,7 @@ class LmdbBulkLoadTest {
 		Path input = temporaryDirectory.resolve("input.nt");
 		Files.writeString(input, "<urn:subject> <urn:predicate> <urn:object> .\n");
 		Path store = temporaryDirectory.resolve("interactive-capacity-store");
-		String answers = String.join("\n", "unknown", "minimum size", "0", "64MiB",
+		String answers = String.join("\n", "unknown", "minimum size", "0", VALUE_MINIMUM_MIB + "MiB",
 				"factor", "NaN", "0.5", "1.5") + "\n";
 		ByteArrayOutputStream standardOutput = new ByteArrayOutputStream();
 		ByteArrayOutputStream standardError = new ByteArrayOutputStream();
@@ -713,10 +716,10 @@ class LmdbBulkLoadTest {
 				.contains("Minimum capacity bytes must be positive")
 				.contains("Capacity factor must be finite and at least 1");
 		LmdbStoreConfig config = readStoreConfiguration(store);
-		assertThat(config.getValueDBSize()).isGreaterThanOrEqualTo(64L * 1024 * 1024);
-		assertThat(config.getTripleDBSize()).isLessThan(64L * 1024 * 1024);
+		assertThat(config.getValueDBSize()).isGreaterThanOrEqualTo(VALUE_MINIMUM_BYTES);
+		assertThat(config.getTripleDBSize()).isLessThan(VALUE_MINIMUM_BYTES);
 		assertThat(standardOutput.toString(StandardCharsets.UTF_8))
-				.contains("value-capacity=min:67108864")
+				.contains("value-capacity=min:" + VALUE_MINIMUM_BYTES)
 				.contains("triple-capacity=factor:1.5");
 	}
 

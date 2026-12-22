@@ -171,7 +171,7 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 			List<LmdbNativeDecisionRecord> decisions = new ArrayList<>();
 			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> decisions.add(record));
 			Map<List<Value>, Long> bag = new LinkedHashMap<>();
-			try (BatchCursor cursor = fixture.join.openBatch(fixture.row, CAPACITY)) {
+			try (BatchCursor cursor = fixture.tailFirst().openBatch(fixture.row, CAPACITY)) {
 				NativeBatch batch = new NativeBatch(fixture.row.slots.length, CAPACITY);
 				while (cursor.fill(batch) > 0) {
 					for (int i = 0; i < batch.selectedCount; i++) {
@@ -202,7 +202,7 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 				List<LmdbNativeDecisionRecord> decisions = new ArrayList<>();
 				LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> decisions.add(record));
 				long multiplicities = 0;
-				try (LmdbNativeFactorCursor factors = fixture.join.openFactors(fixture.row, scalarDemand)) {
+				try (LmdbNativeFactorCursor factors = fixture.tailFirst().openFactors(fixture.row, scalarDemand)) {
 					assertThat(factors).isNotNull();
 					while (factors.next()) {
 						multiplicities += factors.factors().countProduct(-1L, factors.multiplicity());
@@ -246,7 +246,7 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 	void hashBuildAndProbeQuotesBoundThePhysicalInputsDespiteSamplingError(double sample) throws Exception {
 		try (Fixture fixture = new Fixture(sample, true);
 				LmdbNativeStrategyProposal<BatchCursor> proposal = LmdbNativeHashJoin.propose(fixture.join, fixture.row,
-						CAPACITY)) {
+						CAPACITY, true)) {
 			assertThat(proposal).isNotNull();
 			LmdbNativeCostVector quoted = proposal.costQuote().total();
 			try (BatchCursor cursor = proposal.open()) {
@@ -283,10 +283,11 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 			double expectedRows = sample * FANOUT;
 			assertThat(LmdbNativeWork.rowsOut(fixture.join, fixture.row, 0L)).isEqualTo(expectedRows);
 			double demand = limit < 0L ? -1D : (double) (offset + limit);
+			int expectedCapacity = demand < 0D ? CAPACITY : Math.max(1, (int) Math.min(CAPACITY, demand));
 			LmdbNativeCostVector producerFeatures;
 			try (LmdbNativeStrategyProposal<BatchCursor> producer = merge
-					? LmdbNativeMergeJoin.propose(fixture.join, fixture.row, CAPACITY)
-					: LmdbNativeHashJoin.propose(fixture.join, fixture.row, CAPACITY)) {
+					? LmdbNativeMergeJoin.propose(fixture.join, fixture.row, expectedCapacity)
+					: LmdbNativeHashJoin.propose(fixture.join, fixture.row, expectedCapacity, true)) {
 				assertThat(producer).isNotNull();
 				LmdbNativeCostQuote quote = producer.costQuote();
 				assertThat(quote.outputRows()).isEqualTo(expectedRows);
@@ -432,6 +433,14 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 			row.recomputeBoundMask();
 			join = new MultiJoinPlan(new SlotPlan[] { pattern(0, ROOT, 1, sample),
 					pattern(1, TAIL, 2, sample * FANOUT) }, new MaskedFilter[0]);
+		}
+
+		/**
+		 * The same join with the larger input first. Its chain looks up one root per tail row, which costs more than a
+		 * hash join, so ordinary admission offers the hash join too. From the root the chain is the cheapest plan.
+		 */
+		MultiJoinPlan tailFirst() {
+			return new MultiJoinPlan(new SlotPlan[] { join.children[1], join.children[0] }, new MaskedFilter[0]);
 		}
 
 		NativeRowsStep step(long offset, long limit) {

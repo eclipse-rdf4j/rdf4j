@@ -239,12 +239,19 @@ test.afterAll(async ({ request }) => {
 	}
 });
 
+async function waitForContexts(page, contextsUrl) {
+	await waitForRoute(page, 'contexts', { url: contextsUrl });
+	// Route readiness precedes the separate counts request. Leaving now could abort it in the browser.
+	const graph = page.locator('#contexts-results tbody tr').filter({ hasText: CONTEXT_IRI });
+	await expect(graph.locator('.workbench-count-cell')).toHaveText('8');
+}
+
 test('Contexts and result terms navigate through independently loaded Explore roles', async ({ page }) => {
 	await page.setViewportSize({ width: 1440, height: 1000 });
 	const health = monitorPage(page);
 	const contextsUrl = `${WORKBENCH_BASE_URL}/repositories/${REPOSITORY_ID}/contexts`;
 	await page.goto(contextsUrl, { waitUntil: 'domcontentloaded' });
-	await waitForRoute(page, 'contexts');
+	await waitForContexts(page, contextsUrl);
 	const graphLink = page.locator('#contexts-results table.data a').filter({ hasText: CONTEXT_IRI }).first();
 	await expect(graphLink).toBeVisible();
 	await graphLink.click();
@@ -282,13 +289,13 @@ test('invalid and empty resources remain recoverable', async ({ page }) => {
 	const health = monitorPage(page);
 	const contextsUrl = `${WORKBENCH_BASE_URL}/repositories/${REPOSITORY_ID}/contexts`;
 	await page.goto(contextsUrl, { waitUntil: 'domcontentloaded' });
-	await waitForRoute(page, 'contexts');
+	await waitForContexts(page, contextsUrl);
 	const invalid = `${WORKBENCH_BASE_URL}/repositories/${REPOSITORY_ID}/explore?resource=${encodeURIComponent('"unterminated')}`;
 	await page.goto(invalid, { waitUntil: 'domcontentloaded' });
 	await assertFailurePageHealth(page, health);
 	await capture(page, 'explore-invalid-resource', health);
 	await page.goBack();
-	await waitForRoute(page, 'contexts', { url: contextsUrl });
+	await waitForContexts(page, contextsUrl);
 	const empty = `${WORKBENCH_BASE_URL}/repositories/${REPOSITORY_ID}/explore?resource=${encodeURIComponent('<urn:explore:missing>')}`;
 	await page.goto(empty, { waitUntil: 'domcontentloaded' });
 	await waitForRoute(page, 'explore');

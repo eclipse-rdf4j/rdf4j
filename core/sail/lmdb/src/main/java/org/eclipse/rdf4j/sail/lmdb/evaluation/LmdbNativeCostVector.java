@@ -43,8 +43,7 @@ final class LmdbNativeCostVector implements java.io.Serializable {
 		OUTPUT_MATERIALIZATION,
 		GENERATED_SOURCE_BYTE_CACHE_MISS,
 		REPLAY_PUBLICATION_ROW,
-		REPLAY_WRITE_CELL,
-		REPLAY_READ_CELL
+		ADJACENCY_PROBE
 	}
 
 	private static final Feature[] FEATURES = Feature.values();
@@ -93,8 +92,30 @@ final class LmdbNativeCostVector implements java.io.Serializable {
 		return expected[feature.ordinal()];
 	}
 
+	boolean hasExpectedWork() {
+		for (double count : expected) {
+			if (Double.isNaN(count)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	double high(Feature feature) {
 		return high[feature.ordinal()];
+	}
+
+	/**
+	 * Expected entries read from the underlying relations. An index scan visits every entry it decodes. An adjacency
+	 * scan reports its rows as decoded and only its directory as scanned, so the larger of the two counts covers both.
+	 */
+	double expectedSourceReads() {
+		return Math.max(expected(Feature.SCANNED_ROW), expected(Feature.DECODED_ROW));
+	}
+
+	/** Expected positioned lookups: index seeks and probes of one adjacency run. */
+	double expectedPositionedLookups() {
+		return saturatedAdd(expected(Feature.INDEX_SEEK), expected(Feature.ADJACENCY_PROBE));
 	}
 
 	/** Retains producer work when an enclosing operator owns the named consumer operation. */
@@ -220,6 +241,17 @@ final class LmdbNativeCostVector implements java.io.Serializable {
 		return false;
 	}
 
+	/** Widens the proof without adding new expected work to the model. */
+	LmdbNativeCostVector withUnboundedUpper(Feature feature) {
+		int index = feature.ordinal();
+		if (Double.isInfinite(high[index])) {
+			return this;
+		}
+		double[] widened = high.clone();
+		widened[index] = Double.POSITIVE_INFINITY;
+		return new LmdbNativeCostVector(low, expected, widened);
+	}
+
 	double[] expectedArray() {
 		return expected.clone();
 	}
@@ -255,6 +287,9 @@ final class LmdbNativeCostVector implements java.io.Serializable {
 	}
 
 	private static double interpolate(double startup, double total, double fraction) {
+		if (fraction == 0D) {
+			return startup;
+		}
 		if (total <= startup) {
 			return total;
 		}
@@ -271,12 +306,16 @@ final class LmdbNativeCostVector implements java.io.Serializable {
 			throw new IllegalArgumentException("invalid feature-vector length");
 		}
 		for (int i = 0; i < FEATURES.length; i++) {
-			if (!Double.isFinite(low[i]) || !Double.isFinite(expected[i]) || Double.isNaN(high[i])
-					|| low[i] < 0.0 || expected[i] < low[i] || high[i] < expected[i]) {
+			if (!validCounts(low[i], expected[i], high[i])) {
 				throw new IllegalArgumentException("invalid bounds for " + FEATURES[i] + ": " + low[i] + "/"
 						+ expected[i] + "/" + high[i]);
 			}
 		}
+	}
+
+	private static boolean validCounts(double low, double expected, double high) {
+		return Double.isFinite(low) && low >= 0D && high >= low
+				&& (Double.isNaN(expected) || Double.isFinite(expected) && expected >= low && expected <= high);
 	}
 
 	/** Upper-bound arithmetic must not turn overflow or an unknown ceiling into a finite proof. */
@@ -291,12 +330,12 @@ final class LmdbNativeCostVector implements java.io.Serializable {
 
 	private static double saturatedAdd(double left, double right) {
 		double result = left + right;
-		return Double.isFinite(result) ? result : Double.MAX_VALUE;
+		return result == Double.POSITIVE_INFINITY ? Double.MAX_VALUE : result;
 	}
 
 	private static double saturatedMultiply(double left, double right) {
 		double result = left * right;
-		return Double.isFinite(result) ? result : Double.MAX_VALUE;
+		return result == Double.POSITIVE_INFINITY ? Double.MAX_VALUE : result;
 	}
 
 	@Override
@@ -358,14 +397,13 @@ final class LmdbNativeCostVector implements java.io.Serializable {
 
 		Builder add(Feature feature, double lower, double expectedCount, double upper) {
 			Objects.requireNonNull(feature, "feature");
-			if (!Double.isFinite(lower) || !Double.isFinite(expectedCount) || Double.isNaN(upper)
-					|| lower < 0.0 || expectedCount < lower || upper < expectedCount) {
+			if (!validCounts(lower, expectedCount, upper)) {
 				throw new IllegalArgumentException("invalid bounds " + lower + "/" + expectedCount + "/" + upper);
 			}
 			prepareMutation();
 			int index = feature.ordinal();
 			low[index] = saturatedAdd(low[index], lower);
-			expected[index] = saturatedAdd(expected[index], expectedCount);
+			expected[index] = saturatedAdd(expected[index], lower == upper ? lower : expectedCount);
 			high[index] = upperAdd(high[index], upper);
 			return this;
 		}

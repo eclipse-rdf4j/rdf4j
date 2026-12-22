@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
@@ -213,7 +214,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.iterator.FilterIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.GroupIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.MultiProjectionIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.PathIteration;
-import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ProjectionIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.StandardQueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
@@ -222,9 +222,11 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.OrderComparator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.XMLDatatypeMathUtil;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.LocalBNodeReferences;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
@@ -914,6 +916,97 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		}
 	}
 
+	/**
+	 * Prepares the ordinary operator of an expression that {@code owner} is compiling and tracks itself. This strategy
+	 * may be another view of the same query; its operands record their telemetry in the owner's compilation, which
+	 * publishes it once, when the owner's root closes.
+	 */
+	@InternalUseOnly
+	protected final QueryEvaluationStep precompileGenericOperator(TupleExpr expr, QueryEvaluationContext context,
+			DefaultEvaluationStrategy owner) {
+		RuntimeFeedbackCompilation previous = runtimeFeedbackCompilation.get();
+		RuntimeFeedbackCompilation active = owner.runtimeFeedbackCompilation.get();
+		if (active == null || active == previous) {
+			return active == null ? precompileGenericRuntimeSubtree(expr, context)
+					: precompileGenericPlanned(expr, context);
+		}
+		return withRuntimeFeedbackCompilation(active, () -> precompileGenericPlanned(expr, context));
+	}
+
+	/**
+	 * Prepares operators that run as part of the query {@code owner} is compiling, although this strategy, another view
+	 * of the same query, compiles them. They belong to the owner's compilation, so their telemetry and feedback are
+	 * published once, with the owner's root and its completion. Without an active compilation there is no root that
+	 * could publish them, and they stay a separate runtime subtree.
+	 *
+	 * @param trackedByOwner true if the owner instruments {@code expr} itself and only its operands are left to track
+	 */
+	@InternalUseOnly
+	protected final QueryEvaluationStep precompileForOwner(TupleExpr expr, QueryEvaluationContext context,
+			DefaultEvaluationStrategy owner, boolean trackedByOwner) {
+		RuntimeFeedbackCompilation active = owner.runtimeFeedbackCompilation.get();
+		if (active == null) {
+			return precompileRuntimeSubtree(expr, context);
+		}
+		return withRuntimeFeedbackCompilation(active,
+				() -> trackedByOwner ? precompileTupleExpr(expr, context) : precompile(expr, context));
+	}
+
+	/**
+	 * Announces to the compilation active on {@code owner} that an evaluation will prepare {@code expr} with this
+	 * strategy, after the compilation has ended. The first evaluation that prepares it through the returned function
+	 * adds its operators to the owner's compilation, as if they had been compiled with it. The function returns null,
+	 * without a preparation, for every other evaluation: a compilation publishes once, so nothing would report them.
+	 *
+	 * @return null if nothing measures the operators
+	 */
+	@InternalUseOnly
+	protected final Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> lateSubtreeForOwner(TupleExpr expr,
+			DefaultEvaluationStrategy owner) {
+		RuntimeFeedbackCompilation active = owner.runtimeFeedbackCompilation.get();
+		if (active == null || !active.resolvesTargets() || !measuresOperators(expr)) {
+			return null;
+		}
+		active.lateSubtrees = true;
+		AtomicBoolean claimed = new AtomicBoolean();
+		return preparation -> claimed.compareAndSet(false, true)
+				? active.extend(() -> withRuntimeFeedbackCompilation(active, preparation))
+				: null;
+	}
+
+	private boolean measuresOperators(TupleExpr expr) {
+		if (trackResultSize || trackTime) {
+			return true;
+		}
+		boolean[] measured = { false };
+		expr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				measured[0] |= node.isRuntimeTelemetryEnabled()
+						|| node instanceof TupleExpr && shouldTrackCostFeedback(node);
+				if (!measured[0]) {
+					super.meetNode(node);
+				}
+			}
+		});
+		return measured[0];
+	}
+
+	private QueryEvaluationStep withRuntimeFeedbackCompilation(RuntimeFeedbackCompilation compilation,
+			Supplier<QueryEvaluationStep> preparation) {
+		RuntimeFeedbackCompilation previous = runtimeFeedbackCompilation.get();
+		runtimeFeedbackCompilation.set(compilation);
+		try {
+			return preparation.get();
+		} finally {
+			if (previous == null) {
+				runtimeFeedbackCompilation.remove();
+			} else {
+				runtimeFeedbackCompilation.set(previous);
+			}
+		}
+	}
+
 	private QueryEvaluationStep precompileTupleEntry(TupleExpr expr, QueryEvaluationContext context, boolean generic,
 			boolean admitInvocationInputs) {
 		return precompileTupleEntry(expr, context, generic, admitInvocationInputs, null);
@@ -1015,17 +1108,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	@Override
 	public QueryEvaluationStep precompileRuntimeSubtree(TupleExpr expr, QueryEvaluationContext context) {
-		RuntimeFeedbackCompilation previousCompilation = runtimeFeedbackCompilation.get();
-		runtimeFeedbackCompilation.set(new RuntimeFeedbackCompilation(evaluationStatistics, false));
-		try {
-			return precompile(expr, context);
-		} finally {
-			if (previousCompilation == null) {
-				runtimeFeedbackCompilation.remove();
-			} else {
-				runtimeFeedbackCompilation.set(previousCompilation);
-			}
-		}
+		return withRuntimeFeedbackCompilation(new RuntimeFeedbackCompilation(evaluationStatistics, false),
+				() -> precompile(expr, context));
 	}
 
 	private QueryEvaluationStep precompileWithSafetySnapshot(TupleExpr expr, QueryEvaluationContext context,
@@ -1619,14 +1703,13 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	protected QueryEvaluationStep prepare(MultiProjection node, QueryEvaluationContext context)
 			throws QueryEvaluationException {
-		Set<String> parameterSources = ProjectionIterator.parameterSources(node.getArg(), node.getProjections());
 		QueryEvaluationStep arg = precompile(node.getArg(),
 				projectionSubstitutionContext(context, node.getProjections()));
 		return bindings -> {
 			CloseableIteration<BindingSet> evaluate = null;
 			try {
 				evaluate = arg.evaluate(bindings);
-				return new MultiProjectionIterator(node, evaluate, bindings, parameterSources);
+				return new MultiProjectionIterator(node, evaluate, bindings);
 			} catch (Throwable t) {
 				if (evaluate != null) {
 					evaluate.close();
@@ -2158,7 +2241,14 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			TupleFunctionRegistry registry) {
 		TupleFunction func = registry.get(expr.getURI())
 				.orElseThrow(() -> new QueryEvaluationException("Unknown tuple function '" + expr.getURI() + "'"));
+		return prepareResolvedTupleFunction(expr, context, func);
+	}
 
+	/** Prepares a tuple operator with the implementation already selected by the enclosing backend plan. */
+	@InternalUseOnly
+	protected final QueryEvaluationStep prepareResolvedTupleFunction(TupleFunctionCall expr,
+			QueryEvaluationContext context,
+			TupleFunction func) {
 		List<ValueExpr> args = expr.getArgs();
 		QueryValueEvaluationStep[] argSteps = new QueryValueEvaluationStep[args.size()];
 		BlankNodeEffects effects = BlankNodeEffects.of(func);
@@ -2747,7 +2837,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	private static boolean isNumeric(Value argValue) {
 		if (argValue instanceof Literal lit) {
 			CoreDatatype.XSD datatype = lit.getCoreDatatype().asXSDDatatypeOrNull();
-			return datatype != null && datatype.isNumericDatatype();
+			return datatype != null && datatype.isNumericDatatype()
+					&& QueryOperands.validatedNumericOperand(lit, datatype) != null;
 		} else {
 			return false;
 		}
@@ -3736,6 +3827,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		private NodeTelemetryAccumulator[] telemetry;
 		private Runnable[] publishers;
 		private boolean published;
+		/** An evaluation may still add operators, so the root must publish even if nothing is recorded yet. */
+		private boolean lateSubtrees;
 		private TupleExpr root;
 
 		private RuntimeFeedbackCompilation(EvaluationStatistics statistics, boolean resolveTargets) {
@@ -3788,7 +3881,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		}
 
 		private boolean hasPublishableData() {
-			return hasTargets()
+			return lateSubtrees || hasTargets()
 					|| (telemetry == null ? !mutableTelemetry.isEmpty() : telemetry.length > 0)
 					|| (publishers == null ? !mutablePublishers.isEmpty() : publishers.length > 0);
 		}
@@ -3808,12 +3901,38 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			}
 		}
 
-		private void publish(boolean rootCompleted) {
-			if (published) {
-				return;
+		/**
+		 * Adds operators that the running evaluation prepares, ahead of the enclosing ones as in one compilation: the
+		 * root is published last. Null if the compilation has not ended or is already published.
+		 */
+		private synchronized QueryEvaluationStep extend(Supplier<QueryEvaluationStep> preparation) {
+			if (published || targets == null) {
+				return null;
 			}
-			published = true;
-			freeze();
+			RuntimeFeedbackTarget[] enclosingTargets = targets;
+			NodeTelemetryAccumulator[] enclosingTelemetry = telemetry;
+			Runnable[] enclosingPublishers = publishers;
+			targets = null;
+			telemetry = null;
+			publishers = null;
+			try {
+				return preparation.get();
+			} finally {
+				mutableTargets.addAll(Arrays.asList(enclosingTargets));
+				mutableTelemetry.addAll(Arrays.asList(enclosingTelemetry));
+				mutablePublishers.addAll(Arrays.asList(enclosingPublishers));
+				freeze();
+			}
+		}
+
+		private void publish(boolean rootCompleted) {
+			synchronized (this) {
+				if (published) {
+					return;
+				}
+				published = true;
+				freeze();
+			}
 			for (Runnable publisher : publishers) {
 				publisher.run();
 			}

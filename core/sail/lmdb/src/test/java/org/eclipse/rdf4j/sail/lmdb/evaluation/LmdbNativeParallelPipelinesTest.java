@@ -90,6 +90,7 @@ public class LmdbNativeParallelPipelinesTest {
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String PARALLEL_FLAG = "rdf4j.lmdb.parallel.enabled";
 	private static final String WORK_THRESHOLD_FLAG = "rdf4j.lmdb.parallel.minWorkEstimate";
+	private static final String RANGE_PARTITION_FLAG = "rdf4j.lmdb.parallel.rangePartition.enabled";
 	private static final String THREADS_FLAG = "rdf4j.lmdb.parallel.threads";
 	private static final String MAX_TASKS_FLAG = "rdf4j.lmdb.parallel.maxTasks";
 	private static final String EXTERNAL_ROOT_CANDIDATE_FLAG = "rdf4j.lmdb.chunkPipeline.externalRoot.experimental";
@@ -105,7 +106,7 @@ public class LmdbNativeParallelPipelinesTest {
 	@BeforeEach
 	public void setUp() throws Exception {
 		previousProperties = snapshotProperties(NATIVE_FLAG, PARALLEL_FLAG, WORK_THRESHOLD_FLAG,
-				THREADS_FLAG,
+				THREADS_FLAG, RANGE_PARTITION_FLAG,
 				MAX_TASKS_FLAG, EXTERNAL_ROOT_CANDIDATE_FLAG, PACKED_FTREE_FLAG, KERNEL_INTERPRETER_FLAG);
 		System.setProperty(PARALLEL_FLAG, "true");
 		System.setProperty(WORK_THRESHOLD_FLAG, "0");
@@ -911,6 +912,8 @@ public class LmdbNativeParallelPipelinesTest {
 	@Timeout(60)
 	void closingResultCancelsWorkersDeniedBeforeNativeDelegateClose(boolean failWorker, boolean outputBackpressure)
 			throws Exception {
+		// The close gates require four workers. This tiny input supplies only two independent scan ranges.
+		System.setProperty(RANGE_PARTITION_FLAG, "false");
 		CountDownLatch workersEntered = new CountDownLatch(3);
 		CountDownLatch releaseWorkers = new CountDownLatch(1);
 		CountDownLatch delegateCloseEntered = new CountDownLatch(1);
@@ -1094,6 +1097,8 @@ public class LmdbNativeParallelPipelinesTest {
 	@Test
 	@Timeout(60)
 	void connectionShutdownInterruptAfterResultCloseDrainsBackpressuredWorkers() throws Exception {
+		// The close gates require four workers. This tiny input supplies only two independent scan ranges.
+		System.setProperty(RANGE_PARTITION_FLAG, "false");
 		CountDownLatch workersEntered = new CountDownLatch(3);
 		CountDownLatch releaseWorkers = new CountDownLatch(1);
 		CountDownLatch delegateCloseEntered = new CountDownLatch(1);

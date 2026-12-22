@@ -298,7 +298,7 @@ class LmdbLanguageTagReconcileWitnessTest {
 			connection.add(iri("s1"), iri("label"), ABC_UPPER);
 			connection.commit();
 		});
-		assertEquals(List.of(), steps, "format 7 keeps its existing no-scan shortcut");
+		assertEquals(List.of(), steps, "the current format keeps its existing no-scan shortcut");
 		assertNull(witness(store));
 		assertEquals(List.of(), session(store, new LmdbStoreConfig(), connection -> {
 		}));

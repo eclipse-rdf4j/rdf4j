@@ -18,15 +18,15 @@ import java.io.ObjectOutputStream;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.Iterator;
-import java.util.List;
 import java.util.Optional;
-import java.util.Queue;
 import java.util.Set;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 
@@ -49,7 +49,6 @@ import org.slf4j.LoggerFactory;
 
 import com.google.common.collect.MapMaker;
 import com.sun.management.GarbageCollectionNotificationInfo;
-import com.sun.management.GcInfo;
 
 @InternalUseOnly
 public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> extends AbstractModel
@@ -63,7 +62,7 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	// Use the same per-statement and triple-term estimates as LMDB's buffered-write admission budget.
 	private static final int ESTIMATED_BYTES_PER_STATEMENT = 128;
 	private static final int ESTIMATED_BYTES_PER_TRIPLE_TERM = 64;
-	// Reading the heap takes a JVM-wide lock, so between its other triggers a partial batch samples it this rarely.
+	// Reading the heap takes a JVM-wide lock, so between its other triggers an in-memory model samples it this rarely.
 	private static final int HEAP_SAMPLE_INTERVAL = 16;
 
 	/**
@@ -90,7 +89,26 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	@SuppressWarnings("StaticNonFinalField")
 	public static int MEMORY_THRESHOLD_LOW = 100;
 
-	private static volatile boolean overflow;
+	// The budget covers short-lived array payloads. Only a live heap sample can confirm recovery.
+	private static final int PROBE_BYTES = 64 * 1024;
+	private static final int PROBE_CHECKPOINT_BYTES = 8 * 1024 * 1024;
+	private static final int MAX_PROBE_BYTES = 96 * 1024 * 1024;
+	private static final long MIN_PROBE_HEADROOM = 24 * BYTES_PER_MIB;
+	private static final int PROBE_ALLOCATION_SLACK = 4 * 1024;
+	private static final ReentrantLock PROBE_LOCK = new ReentrantLock();
+	private static final long MAX_RECLAIM_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(25);
+	private static final long RECLAIM_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
+	private static final long GC_WINDOW_NANOS = TimeUnit.SECONDS.toNanos(1);
+	private static volatile long lastGcNanos;
+	private static volatile byte[] allocationProbe;
+	private static volatile Reclamation reclamation = Reclamation.READY;
+	private transient boolean retrySpill;
+
+	private enum Reclamation {
+		READY,
+		PROBED,
+		GC_REQUESTED
+	}
 
 	// To reduce the chance of OOM we will always overflow once we get close to running out of memory even if we think
 	// we have space for one more block. The limit is currently set at 32 MB for small heaps and 128 MB for large heaps.
@@ -114,81 +132,79 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 
 	private final SimpleValueFactory vf = SimpleValueFactory.getInstance();
 
-	private static final int[] GC_LOAD = new int[10];
-	private static int prevBucket;
-
-	private static volatile boolean highGcLoad = false;
-	private static final Queue<GcInfo> gcInfos = new ConcurrentLinkedQueue<>();
-
-	// if we are in a low memory situation and the GC load is low we will not overflow to disk size it is likely that
-	// the GC will be able to free up enough memory
-	private static volatile boolean lowMemLowGcSum = false;
+	private static final long GC_PRESSURE_LIMIT = 256 * BYTES_PER_MIB;
+	private static final long[] GC_LOAD = new long[10];
+	private static long previousBucket;
+	private static volatile boolean highGcLoad;
 
 	private final ReentrantLock lock = new ReentrantLock();
 
 	static {
-		List<GarbageCollectorMXBean> gcBeans = ManagementFactory.getGarbageCollectorMXBeans();
-		for (GarbageCollectorMXBean gcBean : gcBeans) {
-			NotificationEmitter emitter = (NotificationEmitter) gcBean;
-			emitter.addNotificationListener((notification, o) -> {
-
-				long currentBucket = (System.currentTimeMillis() / 100) % 10;
-				while (currentBucket != prevBucket) {
-					prevBucket = (prevBucket + 1) % 10;
-					GC_LOAD[prevBucket] = 0;
-				}
-
-				while (true) {
-					GcInfo poll = gcInfos.poll();
-					if (poll == null) {
-						break;
+		for (GarbageCollectorMXBean gcBean : ManagementFactory.getGarbageCollectorMXBeans()) {
+			if (gcBean instanceof NotificationEmitter emitter) {
+				emitter.addNotificationListener((notification, handback) -> {
+					if (GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION
+							.equals(notification.getType())) {
+						GarbageCollectionNotificationInfo info = GarbageCollectionNotificationInfo
+								.from((CompositeData) notification.getUserData());
+						recordGc(info.getGcInfo().getDuration());
 					}
-					GC_LOAD[(int) currentBucket] += (int) poll.getDuration();
-				}
-
-				// extract garbage collection information from notification.
-				GarbageCollectionNotificationInfo gcNotificationInfo = GarbageCollectionNotificationInfo
-						.from((CompositeData) notification.getUserData());
-				GcInfo gcInfo = gcNotificationInfo.getGcInfo();
-				gcInfos.add(gcInfo);
-				long gcSum = 0;
-				long gcMax = 0;
-				for (int i : GC_LOAD) {
-					gcSum += i;
-					if (i > gcMax) {
-						gcMax = i;
-					}
-				}
-
-				if (gcSum < gcMax * 1.3) {
-					gcSum -= (gcMax / 2);
-				}
-
-				double v = mbFree();
-				if (!highGcLoad && !lowMemLowGcSum && v < MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING
-						&& gcSum < MEMORY_THRESHOLD_LOW) {
-					lowMemLowGcSum = true;
-					return;
-				}
-
-				lowMemLowGcSum = false;
-
-				if (!highGcLoad && v < 256
-						&& (gcSum > MEMORY_THRESHOLD_HIGH || v < MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING)) {
-					logger.debug("High GC load detected. Free memory: {} MB, GC sum: {} ms in past 1000 ms", v, gcSum);
-					highGcLoad = true;
-				} else if ((v > 256 || gcSum < MEMORY_THRESHOLD_MEDIUM) && highGcLoad
-						&& v > MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING) {
-					logger.debug("GC load back to normal. Free memory: {} MB, GC sum: {} ms in past 1000 ms", v, gcSum);
-					highGcLoad = false;
-				}
-
-			}, null, null);
+				}, null, null);
+			}
 		}
 	}
 
-	private static double mbFree() {
-		return (double) availableHeapBytes() / BYTES_PER_MIB;
+	private static void recordGc(long duration) {
+		synchronized (GC_LOAD) {
+			long now = System.nanoTime();
+			long available = availableHeapBytes();
+			if (available >= GC_PRESSURE_LIMIT) {
+				// A collection that restored comfortable headroom ends the pressure episode. Its
+				// duration must not make the next low sample look like sustained GC pressure.
+				Arrays.fill(GC_LOAD, 0);
+				highGcLoad = false;
+				lastGcNanos = now;
+				rearmAfterRecovery(available);
+				return;
+			}
+			long bucket = Math.floorDiv(now, GC_WINDOW_NANOS / GC_LOAD.length);
+			// A quiet interval can span several turns of the ring. Never carry old pauses into a new window.
+			if (now - lastGcNanos >= GC_WINDOW_NANOS) {
+				highGcLoad = false;
+			}
+			for (long i = Math.max(previousBucket, bucket - GC_LOAD.length); i < bucket; i++) {
+				GC_LOAD[Math.floorMod(i + 1, GC_LOAD.length)] = 0;
+			}
+			previousBucket = bucket;
+			GC_LOAD[Math.floorMod(bucket, GC_LOAD.length)] += duration;
+			long sum = 0;
+			long max = 0;
+			for (long load : GC_LOAD) {
+				sum += load;
+				max = Math.max(max, load);
+			}
+			if (sum < max * 1.3) {
+				sum -= max / 2;
+			}
+			// Low headroom is checked live. It must never latch the independent sustained-GC signal.
+			if (sum < MEMORY_THRESHOLD_LOW
+					|| sum < MEMORY_THRESHOLD_MEDIUM && available >= minimumReserve()) {
+				highGcLoad = false;
+			} else if (sum > MEMORY_THRESHOLD_HIGH) {
+				highGcLoad = true;
+			}
+			lastGcNanos = now;
+			rearmAfterRecovery(available);
+		}
+	}
+
+	private static boolean recentGc() {
+		long last = lastGcNanos;
+		return last != 0 && System.nanoTime() - last < GC_WINDOW_NANOS;
+	}
+
+	private static long minimumReserve() {
+		return MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING * BYTES_PER_MIB;
 	}
 
 	/**
@@ -205,11 +221,11 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	private volatile boolean closed;
 
 	public AbstractMemoryOverflowModel() {
-		memory = new DynamicModel(new LinkedHashModelFactory(), true);
+		memory = DynamicModel.transactionBuffer(new LinkedHashModelFactory());
 	}
 
 	public AbstractMemoryOverflowModel(Set<Namespace> namespaces) {
-		memory = new DynamicModel(new LinkedHashModelFactory(), true);
+		this();
 		namespaces.forEach(memory::setNamespace);
 	}
 
@@ -252,12 +268,8 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	public synchronized boolean add(Resource subj, IRI pred, Value obj, Resource... contexts) {
 		checkMemoryOverflow(false);
 		Model delegate = getDelegate();
-		boolean added = spillPayload == null ? delegate.add(subj, pred, obj, contexts)
+		return spillPayload == null ? delegate.add(subj, pred, obj, contexts)
 				: spillPayload.trackGrowth(delegate, () -> delegate.add(subj, pred, obj, contexts));
-		if (added && delegate instanceof DynamicModel dynamicModel) {
-			dynamicModel.maybeRegisterLargeStatementSetForReuse(dynamicModel);
-		}
-		return added;
 	}
 
 	long count = 0;
@@ -266,49 +278,50 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	public synchronized boolean add(Statement st) {
 		Model delegate = getDelegate();
 		boolean batchBoundary = count++ % BATCH_SIZE == 0;
-		boolean partialBatchDue = delegate instanceof DynamicModel && partialBatchCheckDue(delegate.size());
-		if (batchBoundary || partialBatchDue) {
-			checkMemoryOverflow(partialBatchDue);
+		boolean sampleDue = delegate instanceof DynamicModel && memoryCheckDue(delegate.size());
+		if (batchBoundary || sampleDue) {
+			checkMemoryOverflow(sampleDue);
 			delegate = getDelegate();
 		}
 		Model appendTarget = delegate;
-		boolean add = spillPayload == null ? appendTarget.add(st)
+		return spillPayload == null ? appendTarget.add(st)
 				: spillPayload.trackGrowth(appendTarget, () -> appendTarget.add(st));
-		if (add && delegate instanceof DynamicModel dynamicModel) {
-			dynamicModel.maybeRegisterLargeStatementSetForReuse(dynamicModel);
-		}
-		return add;
 	}
 
 	@Override
 	public synchronized boolean addAll(Collection<? extends Statement> c) {
 		checkMemoryOverflow(false);
-		if (disk != null || c.size() <= BATCH_SIZE) {
+		if (disk != null) {
 			return addBatch(c);
-		} else {
-			boolean ret = false;
-			HashSet<Statement> buffer = new HashSet<>();
-			for (Statement st : c) {
-				buffer.add(st);
-				if (buffer.size() >= BATCH_SIZE) {
-					ret |= addBatch(buffer);
-					buffer.clear();
-					checkMemoryOverflow(false);
+		}
+		int interval = Math.min(HEAP_SAMPLE_INTERVAL, BATCH_SIZE);
+		int size = c.size();
+		if (size <= interval) {
+			// The entry check already counted one addition.
+			addsSinceHeapSample += Math.max(0, size - 1);
+			return addBatch(c);
+		}
+		// A lazy collection may allocate its payload as it advances. Bound the buffer by inputs, including
+		// duplicates, and preserve insertion order even if we spill partway through this collection.
+		boolean changed = false;
+		var buffer = new ArrayList<Statement>(interval);
+		for (Statement statement : c) {
+			buffer.add(statement);
+			if (buffer.size() >= interval) {
+				changed |= addBatch(buffer);
+				buffer.clear();
+				if (disk == null) {
+					checkMemoryOverflow(true);
 				}
 			}
-			if (!buffer.isEmpty()) {
-				ret |= addBatch(buffer);
-				buffer.clear();
-			}
-
-			if (ret && memory instanceof DynamicModel) {
-				((DynamicModel) memory).maybeRegisterLargeStatementSetForReuse((DynamicModel) memory);
-			}
-
-			return ret;
-
 		}
-
+		if (!buffer.isEmpty()) {
+			if (disk == null) {
+				addsSinceHeapSample += buffer.size();
+			}
+			changed |= addBatch(buffer);
+		}
+		return changed;
 	}
 
 	private boolean addBatch(Collection<? extends Statement> statements) {
@@ -476,33 +489,179 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 		}
 	}
 
-	private boolean partialBatchCheckDue(int size) {
-		if (size >= BATCH_SIZE) {
-			return nextPartialBatchCheckSize != Integer.MAX_VALUE;
-		}
+	private boolean memoryCheckDue(int size) {
+		boolean fullBatch = size >= BATCH_SIZE;
 		// Size is authoritative even when a live model view or iterator removed statements.
-		if (size < lastMemoryCheckSize || nextPartialBatchCheckSize == Integer.MAX_VALUE
+		if (size < lastMemoryCheckSize || fullBatch != (nextPartialBatchCheckSize == Integer.MAX_VALUE)
 				|| size >= nextPartialBatchCheckSize
 				|| MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING != lastMinimumAvailableMemory) {
 			return true;
 		}
-		if (spillPayload != null ? spillPayload.atLimit() : overflow || highGcLoad) {
+		if (spillPayload != null ? spillPayload.atLimit() : retrySpill || highGcLoad && recentGc()) {
 			return true;
 		}
-		// The triggers above cost nothing to test. A change in heap headroom alone is looked for at a sparse interval.
+		// Even after the first full batch, a collection may restore less space than the next batch needs.
 		if (++addsSinceHeapSample < HEAP_SAMPLE_INTERVAL) {
 			return false;
 		}
 		addsSinceHeapSample = 0;
-		return (spillPayload != null) != underMemoryPressure();
+		return (spillPayload != null) != underMemoryPressure(fullBatch);
 	}
 
-	private static boolean underMemoryPressure() {
-		return overflow || highGcLoad || availableHeapBytes() < MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING * BYTES_PER_MIB;
+	private static boolean sustainedGcPressure(long available) {
+		return highGcLoad && available < GC_PRESSURE_LIMIT && recentGc();
+	}
+
+	private static long probeThreshold(long reserve) {
+		// A configured reserve can exceed half the heap. In that case only probe at the reserve itself.
+		return 2 * reserve < MAX_HEAP_BYTES ? 2 * reserve : reserve;
+	}
+
+	// A GC can be the only observation of recovery between two bursts of writes. Serialize the live sample
+	// with each writer's claim, without making the notification thread wait for a probe or System.gc().
+	private static void rearmAfterRecovery(long available) {
+		assert Thread.holdsLock(GC_LOAD);
+		if (reclamation != Reclamation.READY && available >= probeThreshold(minimumReserve())
+				&& !sustainedGcPressure(available)) {
+			reclamation = Reclamation.READY;
+		}
+	}
+
+	private boolean underMemoryPressure(boolean fullBatch) {
+		if (retrySpill) {
+			return true;
+		}
+		long available = availableHeapBytes();
+		long reserve = minimumReserve();
+		if (available < reserve || sustainedGcPressure(available)) {
+			return true;
+		}
+		// Allow space for a copying collector to evacuate live objects before reaching the spill reserve.
+		// Only full batches participate in this early check. It never authorizes a spill on its own.
+		if (available < probeThreshold(reserve)) {
+			return fullBatch && reclamation == Reclamation.READY && recentGc();
+		}
+		if (reclamation != Reclamation.READY) {
+			synchronized (GC_LOAD) {
+				rearmAfterRecovery(availableHeapBytes());
+			}
+		}
+		return false;
+	}
+
+	private boolean confirmMemoryPressure() throws InterruptedException {
+		long reserve = minimumReserve();
+		if (retrySpill || reserve >= MAX_HEAP_BYTES) {
+			return true;
+		}
+		// Only one writer probes for the JVM. Other writers recheck the result before starting a disk store.
+		PROBE_LOCK.lockInterruptibly();
+		try {
+			long available;
+			boolean probe;
+			synchronized (GC_LOAD) {
+				available = availableHeapBytes();
+				probe = reclamation == Reclamation.READY && available < probeThreshold(reserve)
+						&& !sustainedGcPressure(available);
+				if (probe) {
+					reclamation = Reclamation.PROBED;
+				}
+			}
+			if (probe) {
+				available = probeForRecovery(available, reserve);
+			}
+			// A recent GC may already be finished. Only wait if a spill is imminent, even if an
+			// earlier write did the allocation probe. The fallback claim below covers all writers.
+			if (available < reserve && reclamation == Reclamation.PROBED) {
+				awaitRecovery(available, reserve);
+			}
+			// An early probe may have finished while we were still above the reserve. Allow one last
+			// attempt across all models if we subsequently cross it. The JVM can ignore the request.
+			boolean requestGc;
+			synchronized (GC_LOAD) {
+				available = availableHeapBytes();
+				requestGc = available < reserve && reclamation != Reclamation.GC_REQUESTED
+						&& !sustainedGcPressure(available);
+				if (requestGc) {
+					reclamation = Reclamation.GC_REQUESTED;
+				}
+			}
+			if (requestGc) {
+				System.gc();
+			}
+			return underMemoryPressure(false);
+		} finally {
+			PROBE_LOCK.unlock();
+		}
+	}
+
+	private static long probeForRecovery(long available, long reserve) throws InterruptedException {
+		// Preserve the reserve during an early probe and at least half of it during an imminent spill.
+		// Keep an extra MiB for coarse heap accounting, including G1 region boundaries.
+		boolean early = available >= reserve;
+		long target = early ? probeThreshold(reserve) : reserve;
+		long floor = Math.max(MIN_PROBE_HEADROOM, (early ? reserve : reserve / 2) + BYTES_PER_MIB);
+		try {
+			for (int issued = 0; issued < MAX_PROBE_BYTES; issued += PROBE_CHECKPOINT_BYTES) {
+				// Budget for array overhead and alignment before starting the next checkpoint.
+				long safeArrays = (available - floor) / (PROBE_BYTES + PROBE_ALLOCATION_SLACK);
+				int arrays = (int) Math.min(safeArrays, PROBE_CHECKPOINT_BYTES / PROBE_BYTES);
+				if (arrays <= 0) {
+					break;
+				}
+				for (int i = 0; i < arrays; i++) {
+					if (Thread.interrupted()) {
+						throw new InterruptedException();
+					}
+					// Publish only the latest array. Replacing it releases the previous one.
+					byte[] probe = new byte[PROBE_BYTES];
+					allocationProbe = probe;
+				}
+				available = availableHeapBytes();
+				if (available >= target || sustainedGcPressure(available) || reclamation != Reclamation.PROBED
+						|| arrays < PROBE_CHECKPOINT_BYTES / PROBE_BYTES) {
+					break;
+				}
+			}
+			return available;
+		} finally {
+			allocationProbe = null;
+		}
+	}
+
+	private static long emergencyFloor(long reserve) {
+		return Math.max(16 * BYTES_PER_MIB, reserve / 2);
+	}
+
+	private static void awaitRecovery(long available, long reserve) throws InterruptedException {
+		// A recent notification reports a completed collection. It only hints that a concurrent collector
+		// might return more space. Check live headroom without extending the deadline on new notifications.
+		long floor = emergencyFloor(reserve);
+		long start = System.nanoTime();
+		while (available < reserve && recentGc() && !sustainedGcPressure(available)) {
+			long parkNanos = recoveryParkNanos(System.nanoTime() - start);
+			if (parkNanos == 0) {
+				break;
+			}
+			LockSupport.parkNanos(parkNanos);
+			if (Thread.interrupted()) {
+				throw new InterruptedException();
+			}
+			long previous = available;
+			available = availableHeapBytes();
+			if (available < floor && available < previous) {
+				break;
+			}
+		}
+	}
+
+	static long recoveryParkNanos(long elapsedNanos) {
+		long remaining = MAX_RECLAIM_WAIT_NANOS - elapsedNanos;
+		return Math.max(0, Math.min(RECLAIM_POLL_NANOS, remaining));
 	}
 
 	/**
-	 * @param due whether the caller asked for the check or already found a partial batch due for one
+	 * @param due whether the caller asked for the check or already found a sample due
 	 */
 	private synchronized void checkMemoryOverflow(boolean due) {
 		try {
@@ -519,7 +678,7 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 					spillPayload = null;
 					return;
 				}
-				if (!due && size < BATCH_SIZE && !partialBatchCheckDue(size)) {
+				if (!due && size < BATCH_SIZE && !memoryCheckDue(size)) {
 					return;
 				}
 				// Sample at growing checkpoints, when a pressure signal changes, when additions cross the payload
@@ -529,7 +688,7 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 				addsSinceHeapSample = 0;
 				nextPartialBatchCheckSize = size < BATCH_SIZE ? (int) Math.min(2L * size, BATCH_SIZE)
 						: Integer.MAX_VALUE;
-				if (!underMemoryPressure()) {
+				if (!underMemoryPressure(size >= BATCH_SIZE)) {
 					spillPayload = null;
 					return;
 				}
@@ -552,14 +711,18 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 					}
 				}
 
-				// Do not delay a retry if a migration fails while the original model is still owned here.
 				spillPayload = null;
+				// A cancelled probe or failed migration must be reconsidered on the very next add.
+				int nextCheck = nextPartialBatchCheckSize;
 				nextPartialBatchCheckSize = 0;
-				logger.debug("Syncing triples to disk due to memory pressure or retry");
-				overflowToDisk();
-				if (!highGcLoad) {
-					overflow = false;
+				if (!confirmMemoryPressure()) {
+					nextPartialBatchCheckSize = nextCheck;
+					return;
 				}
+				logger.debug("Syncing triples to disk due to memory pressure or retry");
+				retrySpill = true;
+				overflowToDisk();
+				retrySpill = false;
 			} finally {
 				lock.unlock();
 			}
@@ -728,7 +891,6 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 		try {
 			lock.lockInterruptibly();
 			try {
-				overflow = true;
 				if (memory == null) {
 					assert disk != null;
 					return;
@@ -741,7 +903,6 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 				}
 
 				logger.debug("overflow synced to disk");
-				System.gc();
 			} finally {
 				lock.unlock();
 			}

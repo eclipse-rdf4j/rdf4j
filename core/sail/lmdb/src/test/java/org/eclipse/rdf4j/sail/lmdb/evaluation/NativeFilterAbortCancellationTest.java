@@ -191,7 +191,6 @@ class NativeFilterAbortCancellationTest {
 		AtomicReference<RuntimeException> observed = new AtomicReference<>();
 		NativeExecutionContext context = new NativeExecutionContext();
 		var ledger = context.memoryLedger();
-		long files = NativeLazyResultReplay.OPEN_FILES.get();
 		NativeFilterLease capture = NativeFilterLease.capture(context);
 		NativeBooleanFilter borrowed = capture.borrow(filter(filterCloses, cleanup));
 		NativeResultCursor producer = new NativeResultCursor() {
@@ -224,7 +223,6 @@ class NativeFilterAbortCancellationTest {
 					new String[] { "unused" }, context, context.cancellation(), producer, capture));
 			assertAll(() -> assertSame(cleanup, actual), () -> assertEquals(1, pulls.get()),
 					() -> assertEquals(1, producerCloses.get()), () -> assertEquals(1, filterCloses.get()),
-					() -> assertEquals(files, NativeLazyResultReplay.OPEN_FILES.get()),
 					() -> assertEquals(0L, ledger.usedBytes(), "abort cannot bypass remaining replay reservations"));
 			assertEvidence(control, observed.get(), cleanup);
 		} finally {

@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
@@ -86,7 +87,6 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
-import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
@@ -402,19 +402,28 @@ class GraphRestrictionJoinTest {
 		var empty = EmptyBindingSet.getInstance();
 		var presentNull = new QueryBindingSet();
 		presentNull.setBinding("z", null);
+		var outside = row(Map.of("z", iri("outside")));
+		var matching = row(Map.of("z", inside));
 		var expected = row(Map.of("s", a, "z", inside));
+		var written = strategy.precompile(root.clone());
 		new ScopeChangeOptimizer(strategy, source).optimize(root, null, empty);
 		var prepared = strategy.precompile(root);
-		for (BindingSet invocation : List.of(empty, row(Map.of("z", iri("outside"))), presentNull, empty)) {
+		for (BindingSet invocation : List.of(empty, outside, matching, presentNull, empty)) {
 			source.resetObservations();
+			// The invocation binds z for the whole query. The sub-select does not project z, which hides it inside the
+			// sub-select only: the dependent arm still reads it, so another z has no solution there. A name without a
+			// value restricts nothing.
+			var solutions = invocation == outside ? List.of() : List.of(expected);
 			try (var rows = prepared.evaluate(invocation)) {
-				assertThat(QueryResults.asList(rows)).containsExactly(expected);
+				assertThat(QueryResults.asList(rows)).isEqualTo(solutions);
 			}
 			assertThat(source.accesses.getFirst().predicate()).isEqualTo(invocation == empty ? q : PREDICATE);
-			// The projection drops caller-only z. Its dependent arm must obtain z from the original statement.
 			assertThat(source.accesses).filteredOn(access -> q.equals(access.predicate()))
 					.isNotEmpty()
-					.allMatch(access -> access.object() == null);
+					.allMatch(access -> Objects.equals(access.object(), invocation.getValue("z")));
+			try (var rows = written.evaluate(invocation)) {
+				assertThat(QueryResults.asList(rows)).as("join order as written").isEqualTo(solutions);
+			}
 		}
 	}
 
@@ -1473,19 +1482,29 @@ class GraphRestrictionJoinTest {
 	}
 
 	@Test
-	void optionalStatementOverwriteSurvivesFilterInlining() {
+	void optionalStatementValueSurvivesFilterInlining() {
 		IRI leftValue = iri("left");
 		var left = new BindingSetAssignment();
-		left.setBindingSets(List.of(row(Map.of("x", leftValue))));
+		left.setBindingSets(List.of(row(Map.of("x", leftValue)), row(Map.of())));
 		var pattern = new StatementPattern(Var.of("x", GRAPH), Var.of("p", PREDICATE, true, true), Var.of("o"));
 		var source = new RecordingTripleSource(List.of(), List.of(VF.createStatement(GRAPH, PREDICATE, leftValue)));
 		for (TupleExpr right : List.of(pattern, new Union(pattern.clone(), pattern.clone()))) {
-			var query = new QueryRoot(new Filter(new LeftJoin(left.clone(), right),
-					new SameTerm(Var.of("x"), new ValueConstant(GRAPH))));
-			var expected = evaluate(source, query.clone());
-			assertThat(expected).isNotEmpty().allMatch(bindings -> GRAPH.equals(bindings.getValue("x")));
-			new BindingSetAssignmentInlinerOptimizer().optimize(query, null, EmptyBindingSet.getInstance());
-			assertThat(evaluate(source, query)).containsExactlyElementsOf(expected);
+			// The optional arm supplies x only where the left row has none. A left row that binds x keeps its value, as
+			// ValuedProducerFixedOutputFactsTest pins for the pattern alone, so no row changes :left into :G.
+			int matches = right instanceof Union ? 2 : 1;
+			for (IRI wanted : List.of(GRAPH, leftValue)) {
+				var query = new QueryRoot(new Filter(new LeftJoin(left.clone(), right.clone()),
+						new SameTerm(Var.of("x"), new ValueConstant(wanted))));
+				var expected = evaluate(source, query.clone());
+				assertThat(expected).as("%s over %s", wanted, right.getSignature())
+						.allMatch(bindings -> wanted.equals(bindings.getValue("x")))
+						.hasSize(GRAPH.equals(wanted) || right instanceof StatementPattern ? matches : 1);
+				if (GRAPH.equals(wanted)) {
+					assertThat(expected).allMatch(bindings -> leftValue.equals(bindings.getValue("o")));
+				}
+				new BindingSetAssignmentInlinerOptimizer().optimize(query, null, EmptyBindingSet.getInstance());
+				assertThat(evaluate(source, query)).containsExactlyElementsOf(expected);
+			}
 		}
 	}
 
@@ -1716,15 +1735,34 @@ class GraphRestrictionJoinTest {
 	@Test
 	void missingGraphDoesNotEvaluateFallibleAggregates() {
 		var source = witnessedSource(List.of(GRAPH), List.of());
+		var missing = row(Map.of("g", iri("missing")));
+		var present = row(Map.of("g", GRAPH));
+		var failure = new QueryEvaluationException("unreadable decimal");
+		var unreadable = unreadableDecimal(failure);
 		for (var mode : GraphJoinOptimization.values()) {
 			for (String aggregate : List.of("SUM", "AVG")) {
 				String body = "GRAPH ?g { { SELECT (" + aggregate + "(?v) AS ?z) WHERE { "
 						+ "VALUES ?v { \"bad\"^^<" + XSD.DECIMAL + "> } } } }";
-				assertThat(evaluate(source, parse("?g ?z", body), null, row(Map.of("g", iri("missing"))), mode))
-						.as("%s in %s", aggregate, mode)
+				var query = parse("?g ?z", body);
+				assertThat(evaluate(source, query.clone(), null, missing, mode))
+						.as("%s of a malformed decimal in a missing graph in %s", aggregate, mode)
 						.isEmpty();
-				assertThatThrownBy(() -> evaluate(source, parse("?g ?z", body), null, row(Map.of("g", GRAPH)), mode))
-						.isInstanceOf(ValueExprEvaluationException.class);
+				assertThat(evaluate(source, query.clone(), null, present, mode))
+						.as("%s of a malformed decimal in an existing graph in %s", aggregate, mode)
+						.containsExactly(row(Map.of("g", GRAPH)));
+
+				query.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+					@Override
+					public void meet(BindingSetAssignment assignment) {
+						assignment.setBindingSets(List.of(row(Map.of("v", unreadable))));
+					}
+				});
+				assertThat(evaluate(source, query.clone(), null, missing, mode))
+						.as("%s of an unreadable decimal in a missing graph in %s", aggregate, mode)
+						.isEmpty();
+				assertThatThrownBy(() -> evaluate(source, query, null, present, mode))
+						.as("%s of an unreadable decimal in an existing graph in %s", aggregate, mode)
+						.isSameAs(failure);
 			}
 		}
 	}
@@ -1732,27 +1770,47 @@ class GraphRestrictionJoinTest {
 	@Test
 	void groupedSumPreservesUnselectedGroupFailures() {
 		var failure = new QueryEvaluationException("unreadable decimal");
-		var unreadable = new SimpleLiteral("1", XSD.DECIMAL) {
+		var other = iri("H");
+		var source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(iri("bad"), PREDICATE, unreadableDecimal(failure), GRAPH),
+				VF.createStatement(iri("good"), PREDICATE, VF.createLiteral(2), other)));
+		String body = "VALUES ?g { :H } { SELECT ?g (SUM(?v) AS ?sum) WHERE { GRAPH ?g { ?s :p ?v } } GROUP BY ?g }";
+		for (var mode : GraphJoinOptimization.values()) {
+			assertThatThrownBy(() -> optimizeAndEvaluate(source, body, mode)).as("SUM in %s", mode)
+					.isSameAs(failure);
+		}
+	}
+
+	@Test
+	void groupedAggregateTypeErrorsLeaveOtherBindingsIntact() {
+		var other = iri("H");
+		var source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(iri("bad"), PREDICATE, VF.createLiteral("bad", XSD.DECIMAL), GRAPH),
+				VF.createStatement(iri("good"), PREDICATE, VF.createLiteral(2), other)));
+		var expectedValues = Map.of("SUM", VF.createLiteral("2", XSD.INTEGER), "AVG",
+				VF.createLiteral("2", XSD.DECIMAL));
+		for (var aggregate : expectedValues.entrySet()) {
+			String grouped = "{ SELECT ?g (" + aggregate.getKey() + "(?v) AS ?result) "
+					+ "WHERE { GRAPH ?g { ?s :p ?v } } GROUP BY ?g }";
+			var healthy = row(Map.of("g", other, "result", aggregate.getValue()));
+			for (var mode : GraphJoinOptimization.values()) {
+				assertThat(optimizeAndEvaluate(source, "VALUES ?g { :G :H } " + grouped, mode))
+						.as("%s for malformed and healthy groups in %s", aggregate.getKey(), mode)
+						.containsExactlyInAnyOrder(row(Map.of("g", GRAPH)), healthy);
+				assertThat(optimizeAndEvaluate(source, "VALUES ?g { :H } " + grouped, mode))
+						.as("%s for the healthy group in %s", aggregate.getKey(), mode)
+						.containsExactly(healthy);
+			}
+		}
+	}
+
+	private static Literal unreadableDecimal(QueryEvaluationException failure) {
+		return new SimpleLiteral("1", XSD.DECIMAL) {
 			@Override
 			public BigDecimal decimalValue() {
 				throw failure;
 			}
 		};
-		for (var operand : List.of(VF.createLiteral("bad", XSD.DECIMAL), unreadable)) {
-			var source = witnessedSource(List.of(GRAPH, iri("H")), List.of(
-					VF.createStatement(iri("bad"), PREDICATE, operand, GRAPH),
-					VF.createStatement(iri("good"), PREDICATE, VF.createLiteral(2), iri("H"))));
-			for (var mode : GraphJoinOptimization.values()) {
-				String body = "VALUES ?g { :H } { SELECT ?g (SUM(?v) AS ?sum) WHERE { GRAPH ?g { ?s :p ?v } } GROUP BY ?g }";
-				var error = assertThatThrownBy(() -> optimizeAndEvaluate(source, body, mode)).as("SUM in %s", mode);
-				if (operand == unreadable) {
-					error.isSameAs(failure);
-				} else {
-					error.isInstanceOf(ValueExprEvaluationException.class)
-							.hasCauseInstanceOf(NumberFormatException.class);
-				}
-			}
-		}
 	}
 
 	@Test
@@ -1893,15 +1951,9 @@ class GraphRestrictionJoinTest {
 	@Test
 	void witnessOptionalCannotSkipADecoderFailureInAScalar() {
 		var failure = new QueryEvaluationException("decimal value unavailable");
-		var unreadable = new SimpleLiteral("1", XSD.DECIMAL) {
-			@Override
-			public BigDecimal decimalValue() {
-				throw failure;
-			}
-		};
 		var other = iri("H");
 		var source = witnessedSource(List.of(GRAPH, other), List.of(
-				VF.createStatement(iri("first"), PREDICATE, unreadable, GRAPH),
+				VF.createStatement(iri("first"), PREDICATE, unreadableDecimal(failure), GRAPH),
 				VF.createStatement(iri("second"), PREDICATE, VF.createLiteral(BigDecimal.TWO), other)));
 		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
 				GraphJoinOptimization.REQUIRE_RESTRICTED)) {

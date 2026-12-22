@@ -13,27 +13,42 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.stream.IntStream;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.LegacyPreflightSailStore;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.SailStore;
+import org.eclipse.rdf4j.sail.base.StatementInput;
+import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -43,6 +58,362 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbPreflightGrowthTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
+
+	@ParameterizedTest
+	@CsvSource({ "1, 1", "33, 32", "500, 32", "1000, 63", "1024, 64", "4096, 256", "1000000, 256" })
+	void advisoryForecastReadsOnlyItsBoundedPrefix(int count, int expected, @TempDir File dataDir)
+			throws IOException {
+		AtomicInteger reads = new AtomicInteger();
+		StatementInput input = mock(StatementInput.class);
+		IRI subject = VF.createIRI("urn:shared:s");
+		IRI predicate = VF.createIRI("urn:shared:p");
+		when(input.openCursor()).thenAnswer(call -> new CloseableIteratorIteration<>(
+				IntStream.range(0, count).mapToObj(i -> {
+					reads.incrementAndGet();
+					return VF.createStatement(subject, predicate, VF.createLiteral(i));
+				}).iterator()));
+		ValueStore values = new ValueStore(dataDir, new LmdbStoreConfig());
+		try {
+			assertTrue(values.sampleWriteBytes(input, count, false, Math.min(count, 1024)) >= 0);
+			assertEquals(expected, reads.get());
+		} finally {
+			values.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void ampleRunwaySkipsTrackingAndStillRecoversAnOversizedLiteral(boolean oversized, @TempDir File dataDir) {
+		ProbeStore store = new ProbeStore(dataDir, new LmdbStoreConfig().setValueDBSize(4L << 20));
+		IRI subject = VF.createIRI("urn:runway:subject");
+		IRI predicate = VF.createIRI("urn:runway:predicate");
+		Value value = VF.createLiteral(oversized ? "雪".repeat(2 << 20) : "tiny");
+		store.init();
+		try (var writer = store.getConnection()) {
+			var backing = store.getBackingStore();
+			long initialReplays = backing.growthMetricsSnapshot().statementReplays();
+			long tripleMap = backing.getTripleStore().mapSizeBytes();
+			store.adaptiveDecisions.set(0);
+			writer.begin(IsolationLevels.SNAPSHOT_READ);
+			writer.addStatement(subject, predicate, value);
+			writer.prepare();
+			writer.commit();
+			assertEquals(0, store.sampleCandidates.get());
+			assertEquals(0, store.streamedValueEstimates.get());
+			assertEquals(0, store.adaptiveDecisions.get());
+			assertEquals(oversized, backing.growthMetricsSnapshot().statementReplays() > initialReplays);
+			assertEquals(tripleMap, backing.getTripleStore().mapSizeBytes());
+			assertEquals(1, writer.size());
+			assertTrue(writer.hasStatement(subject, predicate, value, false));
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "64, 64", "1000, 64", "10000, 64", "10000, 1" })
+	void tripleRunwayDefersDictionaryDemandUntilPublication(int count, int tripleMiB,
+			@TempDir File dataDir) {
+		ProbeStore store = new ProbeStore(dataDir, new LmdbStoreConfig().setTripleDBSize((long) tripleMiB << 20)
+				.setValueDBSize(4L << 20)
+				.setForceSync(false));
+		IRI predicate = VF.createIRI("urn:runway:price");
+		store.init();
+		try (var writer = store.getConnection()) {
+			var backing = store.getBackingStore();
+			long replays = backing.growthMetricsSnapshot().statementReplays();
+			for (int batch = 0; batch < 3; batch++) {
+				store.sampleCandidates.set(0);
+				store.streamedValueEstimates.set(0);
+				store.adaptiveDecisions.set(0);
+				store.estimatedTripleRows.set(0);
+				writer.begin(IsolationLevels.SNAPSHOT_READ);
+				for (int i = 0; i < count; i++) {
+					writer.addStatement(VF.createIRI("urn:runway:" + batch + ":" + i), predicate, VF.createLiteral(i));
+				}
+				writer.addStatement(VF.createIRI("urn:runway:" + batch + ":0"), predicate, VF.createLiteral(0));
+				writer.prepare();
+				assertEquals(0, store.estimatedTripleRows.get(), "certified prepare defers numeric estimates");
+				assertEquals(0, store.sampleCandidates.get());
+				assertEquals(0, store.streamedValueEstimates.get());
+				if (batch == 1) {
+					writer.commit();
+					assertEquals(count, store.estimatedTripleRows.get(), "publication uses the deduplicated count");
+					assertEquals(0, store.sampleCandidates.get(), "certified replay needs no advisory traversal");
+					assertEquals(0, store.adaptiveDecisions.get(), "frozen replay needs no adaptive policy");
+				} else {
+					writer.rollback();
+					assertEquals(0, store.sampleCandidates.get());
+				}
+				assertEquals(batch == 0 ? 0 : count, writer.size());
+				assertEquals(batch == 1, writer.hasStatement(VF.createIRI("urn:runway:" + batch + ":0"),
+						predicate, VF.createLiteral(0), false));
+			}
+			assertEquals(replays, backing.growthMetricsSnapshot().statementReplays());
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "500, false", "1000, false", "1023, false", "1000, true", "1024, false", "4096, false",
+			"8191, false" })
+	void smallFrozenBatchesReserveBeforeWriting(int count, boolean seeded, @TempDir File dataDir) {
+		ProbeStore store = new ProbeStore(dataDir, new LmdbStoreConfig());
+		IRI predicate = VF.createIRI("urn:catalog:price");
+		IRI seed = VF.createIRI("urn:product:seed");
+		store.init();
+		try (var writer = store.getConnection()) {
+			if (seeded) {
+				writer.begin(IsolationLevels.SNAPSHOT_READ);
+				writer.addStatement(seed, predicate, VF.createLiteral(-1));
+				writer.commit();
+			}
+			var backing = store.getBackingStore();
+			long replays = backing.growthMetricsSnapshot().statementReplays();
+			long tripleMap = backing.getTripleStore().mapSizeBytes();
+			store.firstNativeValueMap.set(0L);
+			store.streamedValueEstimates.set(0);
+			writer.begin(IsolationLevels.SNAPSHOT_READ);
+			for (int i = 0; i < count; i++) {
+				writer.addStatement(VF.createIRI("urn:product:" + i), predicate, VF.createLiteral(i));
+			}
+			writer.addStatement(VF.createIRI("urn:product:0"), predicate, VF.createLiteral(0));
+			try (var publication = store.getBackingStore().beginPublication(writer)) {
+				writer.prepare();
+			}
+			writer.commit();
+			assertEquals(replays, backing.growthMetricsSnapshot().statementReplays(), "unexpected statement replay");
+			assertEquals(count, store.estimatedTripleRows.get());
+			assertEquals(tripleMap, backing.getTripleStore().mapSizeBytes());
+			assertEquals(count, store.sampleCandidates.get());
+			assertEquals(0, store.streamedValueEstimates.get());
+			assertEquals(count + (seeded ? 1 : 0), writer.size());
+			for (int i = 0; i < count; i++) {
+				assertTrue(
+						writer.hasStatement(VF.createIRI("urn:product:" + i), predicate, VF.createLiteral(i), false));
+			}
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "SNAPSHOT_READ, 1", "SNAPSHOT_READ, 32", "SNAPSHOT_READ, 33", "SNAPSHOT_READ, 1000",
+			"READ_COMMITTED, 1023", "SNAPSHOT_READ, 1024", "SNAPSHOT, 1024", "SERIALIZABLE, 1024" })
+	void smallRepeatedValuesDoNotForceMapGrowth(IsolationLevels isolation, int count, @TempDir File dataDir) {
+		ProbeStore store = new ProbeStore(dataDir, new LmdbStoreConfig());
+		store.init();
+		try (var writer = store.getConnection()) {
+			var values = store.getBackingStore().valueStore();
+			long initialMap = values.mapSizeBytes();
+			writer.begin(isolation);
+			for (int i = 0; i < count; i++) {
+				writer.addStatement(VF.createIRI("urn:shared:subject"), VF.createIRI("urn:shared:predicate"),
+						VF.createLiteral(i));
+			}
+			writer.commit();
+			assertEquals(0, store.preparedReservations.get());
+			assertEquals(initialMap, values.mapSizeBytes());
+			assertEquals(count, writer.size());
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 32 })
+	void smallBatchesRecoverWithOversizedValues(int outlier, @TempDir File dataDir) {
+		ProbeStore store = new ProbeStore(dataDir, new LmdbStoreConfig());
+		IRI predicate = VF.createIRI("urn:small:p");
+		IRI graph = VF.createIRI("urn:small:graph");
+		Value large = VF.createLiteral("雪".repeat(128 * 1024));
+		store.init();
+		try (var writer = store.getConnection()) {
+			writer.begin(IsolationLevels.SNAPSHOT_READ);
+			for (int i = 0; i < 500; i++) {
+				writer.addStatement(VF.createBNode("row" + i), predicate, i == outlier ? large : VF.createLiteral(i),
+						graph);
+			}
+			try (var publication = store.getBackingStore().beginPublication(writer)) {
+				writer.prepare();
+			}
+			assertEquals(500, store.sampleCandidates.get());
+			writer.commit();
+			assertEquals(outlier == 0, store.streamedValueEstimates.get() > 0);
+			assertEquals(500, writer.size(graph));
+			assertTrue(writer.hasStatement(VF.createBNode("row" + outlier), predicate, large, false, graph));
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void repeatedPrefixCanUnderestimateTheTailWithoutPublishingRolledBackRows(boolean oversized,
+			@TempDir File dataDir) {
+		long valueMap = (oversized ? 8L : 4L) << 20;
+		ProbeStore store = new ProbeStore(dataDir, new LmdbStoreConfig().setValueDBSize(valueMap));
+		IRI predicate = VF.createIRI("urn:tail:p");
+		// Split reservations let short IRIs fit. Make the unsampled tail itself exceed the map to require replay.
+		String suffix = oversized ? "x".repeat(Math.toIntExact(valueMap / (1000 - 64) + 1)) : "";
+		store.init();
+		try (var writer = store.getConnection()) {
+			var backing = store.getBackingStore();
+			long replays = backing.growthMetricsSnapshot().statementReplays();
+			// The prefix has two shared IRIs and inline objects. The tail needs two new IRIs per row.
+			for (int batch = 0; batch < 3; batch++) {
+				IRI shared = VF.createIRI("urn:prefix:" + batch);
+				writer.begin(IsolationLevels.SNAPSHOT_READ);
+				for (int i = 0; i < 1000; i++) {
+					if (i < 64) {
+						writer.addStatement(shared, predicate, VF.createLiteral(i));
+					} else {
+						writer.addStatement(VF.createIRI("urn:s:" + batch + ":" + i), predicate,
+								VF.createIRI("urn:o:" + batch + ":" + i + suffix));
+					}
+				}
+				try (var publication = store.getBackingStore().beginPublication(writer)) {
+					writer.prepare();
+				}
+				assertEquals(1000, store.sampleCandidates.get());
+				assertTrue(store.sampleForecast.get() >= 0);
+				if (batch == 1) {
+					writer.commit();
+					if (oversized) {
+						assertEquals(valueMap, store.firstNativeValueMap.get());
+						assertTrue(backing.growthMetricsSnapshot().statementReplays() > replays);
+					} else {
+						assertEquals(replays, backing.growthMetricsSnapshot().statementReplays());
+					}
+				} else {
+					writer.rollback();
+				}
+				assertEquals(batch == 0 ? 0 : 1000, writer.size());
+				assertEquals(batch == 1, writer.hasStatement(shared, predicate, VF.createLiteral(0), false));
+			}
+			assertTrue(writer.hasStatement(VF.createIRI("urn:s:1:999"), predicate, VF.createIRI("urn:o:1:999" + suffix),
+					false));
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void tinyWritesWithDictionaryRunwayDoNotDrainReaders(@TempDir File dataDir) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig().setTripleDBSize(128L << 20)
+				.setValueDBSize(64L << 20)
+				.setMapGrowthThreshold(0.125)
+				.setForceSync(false);
+		LmdbStore store = new LmdbStore(dataDir, config);
+		store.init();
+		// The reader of the startup maintenance would disable the projection that this test limits.
+		awaitStartupMaintenance(store);
+		try (var connection = store.getConnection()) {
+			LmdbSailStore backing = store.getBackingStore();
+			ValueStore values = backing.valueStore();
+			IRI predicate = VF.createIRI("urn:runway:price");
+			long watermark = (long) (values.mapSizeBytes() * config.getMapGrowthThreshold());
+			int row = 0;
+			while (values.occupiedBytes() < watermark * 2 / 3) {
+				assertTrue(row < watermark, "Unique rows must advance the dictionary high water");
+				connection.begin(IsolationLevels.SNAPSHOT_READ);
+				for (int i = 0; i < 10; i++) {
+					connection.addStatement(VF.createIRI("urn:runway:item:" + row), predicate, VF.createLiteral(row++));
+				}
+				connection.commit();
+			}
+			long before = backing.growthMetricsSnapshot().growthEpisodes();
+			for (int i = 0; i < 10; i++) {
+				connection.begin(IsolationLevels.SNAPSHOT_READ);
+				connection.addStatement(VF.createIRI("urn:runway:item:" + row), predicate, VF.createLiteral(row++));
+				connection.commit();
+			}
+			assertEquals(row, connection.size());
+			assertTrue(values.occupiedBytes() < watermark);
+			assertEquals(before, backing.growthMetricsSnapshot().growthEpisodes(),
+					"An ordinary dictionary insertion must not project a copy of the entire tree");
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "16, false", "1023, false", "16, true" })
+	void smallFrozenWritesNeedNoDistinctSketchUnlessRecordsAreLarge(int count, boolean oversized,
+			@TempDir File dataDir) {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setForceSync(false);
+		ProbeStore store = new ProbeStore(dataDir, config);
+		SailRepository repository = new SailRepository(store);
+		IRI predicate = VF.createIRI("urn:small:p");
+		IRI graph = VF.createIRI("urn:small:g");
+		Value value = VF.createLiteral(oversized ? "雪".repeat(16 * 1024) : "repeat");
+		Set<Statement> expected = new HashSet<>();
+		repository.init();
+		try (SailRepositoryConnection writer = repository.getConnection()) {
+			writer.begin(IsolationLevels.SERIALIZABLE);
+			for (int i = 0; i < count; i++) {
+				Statement row = VF.createStatement(VF.createIRI("urn:small:" + i), predicate, value,
+						i % 2 == 0 ? null : graph);
+				writer.add(row);
+				expected.add(row);
+			}
+			writer.add(expected.iterator().next());
+			prepareWithinPublication(store, writer);
+			assertEquals(count, store.estimatedTripleRows.get(), "count the frozen rows, not the add calls");
+			assertEquals(oversized, store.streamedValueEstimates.get() > 0, "reserve sketches for outliers");
+			writer.commit();
+		} finally {
+			repository.shutDown();
+		}
+
+		SailRepository reopened = new SailRepository(new LmdbStore(dataDir, config));
+		reopened.init();
+		try (SailRepositoryConnection reader = reopened.getConnection();
+				var rows = reader.getStatements(null, null, null, false)) {
+			while (rows.hasNext()) {
+				assertTrue(expected.remove(rows.next()), "extra, changed or repeated quad");
+			}
+			assertTrue(expected.isEmpty(), "missing committed quads");
+		} finally {
+			reopened.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false, false", "true, false", "false, true", "true, true" })
+	void sharedPreparedValuesFitWithoutSpeculativeDictionaryGrowth(boolean named, boolean recreate,
+			@TempDir File dataDir) {
+		long initialMap = 64L << 20;
+		ProbeStore store = new ProbeStore(dataDir, new LmdbStoreConfig("spoc,posc")
+				.setSketchEstimatorEnabled(false)
+				.setValueDBSize(initialMap)
+				.setForceSync(false));
+		IRI predicate = VF.createIRI("urn:cross:p");
+		IRI graph = named ? VF.createIRI("urn:cross:g") : null;
+		IRI[] terms = IntStream.range(0, 64).mapToObj(i -> VF.createIRI("urn:cross:" + i)).toArray(IRI[]::new);
+		store.init();
+		try (var writer = store.getConnection()) {
+			writer.begin(IsolationLevels.READ_COMMITTED);
+			for (IRI subject : terms) {
+				for (IRI object : terms) {
+					if (recreate) {
+						writer.addStatement(VF.createIRI(subject.stringValue()), VF.createIRI(predicate.stringValue()),
+								VF.createIRI(object.stringValue()), named ? VF.createIRI(graph.stringValue()) : null);
+					} else {
+						writer.addStatement(subject, predicate, object, graph);
+					}
+				}
+			}
+			writer.commit();
+			assertTrue(store.preparedReservations.get() > 0);
+			assertEquals(4096, writer.size());
+			assertEquals(initialMap, store.getBackingStore().valueStore().mapSizeBytes(),
+					"the prepared import needs dictionary entries for only 65 or 66 distinct terms");
+		} finally {
+			store.shutDown();
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -70,6 +441,46 @@ class LmdbPreflightGrowthTest {
 			assertEquals(legacy, store.legacyEstimates.get() > 0, "the requested preflight protocol must really run");
 			assertEquals(2050, connection.size());
 		} finally {
+			repository.shutDown();
+		}
+	}
+
+	/**
+	 * The startup qualification of the RDF term domains has scanned its snapshot and waits for the writer of the first
+	 * import. A waiting writer cannot observe the map, so the import must still grow it once, before its first write.
+	 */
+	@ParameterizedTest
+	@ValueSource(ints = { 4, 1024, 1 << 30 })
+	void queuedStartupMaintenanceKeepsTheForecastOfTheFirstImport(int operationSize, @TempDir File dataDir)
+			throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setTripleDBSize(1024L * 1024L)
+				.setValueDBSize(1024L * 1024L)
+				.setBulkOperationSize(operationSize)
+				.setForceSync(false);
+		StartupOverlap overlap = new StartupOverlap();
+		ProbeStore store = new ProbeStore(dataDir, config, false, overlap);
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			assertTrue(overlap.scanned.await(30, TimeUnit.SECONDS), "the startup maintenance must have scanned");
+			IRI predicate = VF.createIRI("urn:preflight:predicate");
+			connection.begin(IsolationLevels.READ_COMMITTED);
+			for (int row = 0; row < 2050; row++) {
+				connection.add(VF.createIRI("urn:preflight:row:" + row), predicate,
+						VF.createTripleTerm(predicate, predicate, VF.createLiteral("nested payload " + row)));
+			}
+			connection.commit();
+			assertTrue(overlap.waited, "the startup maintenance must have waited for the import");
+			assertTrue(store.preparedReservations.get() > 0, "the real fresh prepared native route must be used");
+			assertEquals(0, store.getBackingStore().growthMetricsSnapshot().statementReplays(),
+					"waiting maintenance must not disable the projected growth");
+			assertEquals(2050, connection.size());
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			assertFalse(store.getBackingStore().getTripleStore().hasDeferredRdfTermDomainStartup(),
+					"the maintenance must finish after the import");
+			assertEquals(2050, connection.size());
+		} finally {
+			overlap.writerAdmitted.countDown();
 			repository.shutDown();
 		}
 	}
@@ -122,6 +533,65 @@ class LmdbPreflightGrowthTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 32, 1024 })
+	void repeatedPrefixDoesNotHideDistinctTailFromPreflight(int batchSize, @TempDir File dataDir) {
+		LmdbStoreConfig config = new LmdbStoreConfig().setValueDBSize(10L << 20)
+				.setBulkOperationSize(batchSize)
+				.setForceSync(false);
+		ProbeStore store = new ProbeStore(dataDir, config);
+		store.init();
+		try (var connection = store.getConnection()) {
+			IRI predicate = VF.createIRI("urn:description");
+			IRI group = VF.createIRI("urn:group");
+			// Use an existing dictionary so a fresh import's separate capacity projection cannot mask the estimate.
+			connection.begin(IsolationLevels.READ_COMMITTED);
+			connection.addStatement(predicate, predicate, VF.createLiteral("seed"));
+			connection.commit();
+			MapGrowthMetrics.Snapshot before = store.getBackingStore().growthMetricsSnapshot();
+			store.firstNativeValueMap.set(0L);
+			store.streamedValueEstimates.set(0);
+			store.sampleCandidates.set(0);
+
+			// All labels occupy the same size bucket below the threshold for mandatory fingerprinting.
+			String label = "雪".repeat(1030);
+			Value common = VF.createLiteral(label + "0000");
+			connection.begin(IsolationLevels.READ_COMMITTED);
+			for (int i = 0; i < 1024; i++) {
+				connection.addStatement(VF.createIRI("urn:entry:" + i), predicate, common);
+			}
+			for (int i = 0; i < 2950; i++) {
+				connection.addStatement(group, predicate, VF.createLiteral(label + (1000 + i)));
+			}
+			connection.commit();
+
+			MapGrowthMetrics.Snapshot after = store.getBackingStore().growthMetricsSnapshot();
+			assertEquals(3975, connection.size());
+			assertTrue(after.valueStoreResizes() > before.valueStoreResizes());
+			assertTrue(store.firstNativeValueMap.get() > config.getValueDBSize());
+			assertEquals(0, store.streamedValueEstimates.get(), "certified writes must not scan the input");
+			assertEquals(0, store.sampleCandidates.get(), "the row count alone should suffice");
+			assertEquals(before.statementReplays(), after.statementReplays(),
+					"the distinct tail must fit without aborting and replaying the buffered write");
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void largeOrdinaryWriteUsesItsExistingPayloadBudgetForGrowth(@TempDir File dataDir) throws IOException {
+		ValueStore values = new ValueStore(dataDir, new LmdbStoreConfig().setValueDBSize(10L << 20));
+		try {
+			// The payload already covers a whole map of prior leaves and one native batch.
+			long rows = 200_000;
+			long payload = values.estimateAdvisoryWriteBytes(rows);
+			assertEquals(payload, values.ordinaryFrozenWriteHint(rows, 1024, false));
+			assertEquals(payload, values.ordinaryFrozenWriteHint(rows, 1024, true));
+		} finally {
+			values.close();
+		}
+	}
+
 	@Test
 	void nonFreshBulkKeepsOrdinaryNativeDispatch(@TempDir File dataDir) {
 		long initialMap = 64L << 20;
@@ -153,19 +623,196 @@ class LmdbPreflightGrowthTest {
 		}
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "1024, false", "4096, false", "8192, false", "8192, true", "16384, false" })
+	void ordinaryFrozenImportBudgetsOneNativeBatchBeforeTheFirstWrite(int count, boolean distinctQuads,
+			@TempDir File dataDir) {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setForceSync(false);
+		ProbeStore store = new ProbeStore(dataDir, config);
+		SailRepository repository = new SailRepository(store);
+		IRI predicate = VF.createIRI("urn:sample:predicate");
+		repository.init();
+		long initialReplays = store.getBackingStore().growthMetricsSnapshot().statementReplays();
+		try (SailRepositoryConnection writer = repository.getConnection()) {
+			writer.begin(IsolationLevels.SERIALIZABLE);
+			for (int row = 0; row < count; row++) {
+				IRI subject = VF.createIRI("urn:sample:s:" + row);
+				IRI object = VF.createIRI("urn:sample:o:" + row);
+				if (distinctQuads) {
+					writer.add(subject, VF.createIRI("urn:sample:p:" + row), object,
+							VF.createIRI("urn:sample:g:" + row));
+				} else {
+					writer.add(subject, predicate, object);
+				}
+			}
+			prepareWithinPublication(store, writer);
+			assertEquals(count, store.estimatedTripleRows.get(), "the triple forecast must still cover all rows");
+			writer.commit();
+			assertEquals(0, store.preparedReservations.get(), "ordinary batches, not the fresh prepared route");
+			assertEquals(initialReplays, store.getBackingStore().growthMetricsSnapshot().statementReplays());
+			assertEquals(count, store.sampleCandidates.get(), "the advisory value estimate should be bounded");
+			assertEquals(0, store.streamedValueEstimates.get());
+			assertEquals(count, writer.size());
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "1, false", "10, false", "2048, false", "10, true" })
+	void frozenAdditionsSampleSmallMapsWithoutExtrapolatingOversizedRows(long valueMapMiB, boolean oversizedPrefix,
+			@TempDir File dataDir) {
+		long valueMap = valueMapMiB << 20;
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setTripleDBSize(64L << 20)
+				.setValueDBSize(valueMap)
+				.setForceSync(false);
+		ProbeStore store = new ProbeStore(dataDir, config);
+		SailRepository repository = new SailRepository(store);
+		IRI predicate = VF.createIRI("urn:sample:predicate");
+		IRI graph = VF.createIRI("urn:sample:graph");
+		Set<Statement> expected = new HashSet<>();
+		int count = 8192;
+		int oversizedRow = oversizedPrefix ? 0 : count - 1;
+		repository.init();
+		TripleStore triples = store.getBackingStore().getTripleStore();
+		long initialTripleMap = triples.mapSizeBytes();
+		long initialReplays = store.getBackingStore().growthMetricsSnapshot().statementReplays();
+		store.firstNativeValueMap.set(0L);
+		store.tripleWriterStarts.set(0);
+		try (SailRepositoryConnection writer = repository.getConnection()) {
+			writer.begin(IsolationLevels.SERIALIZABLE);
+			for (int row = 0; row < count; row++) {
+				String label = row == oversizedRow ? "雪".repeat(128 * 1024) : "row:" + row;
+				Statement statement = VF.createStatement(VF.createIRI("urn:sample:" + row), predicate,
+						VF.createLiteral(label), row % 2 == 0 ? null : graph);
+				writer.add(statement);
+				expected.add(statement);
+			}
+			writer.add(expected.iterator().next());
+			prepareWithinPublication(store, writer);
+			assertEquals(count, store.sampleCandidates.get(), "size is deduplicated, not the number of calls");
+			assertEquals(!oversizedPrefix, store.sampleForecast.get() >= 0L);
+			assertEquals(oversizedPrefix, store.streamedValueEstimates.get() > 0);
+			assertEquals(count, store.estimatedTripleRows.get(), "triple forecast remains based on every row");
+			assertEquals(0L, store.firstNativeValueMap.get(), "logical prepare does not open a native value writer");
+			assertEquals(0, store.tripleWriterStarts.get(), "logical prepare does not open a native triple writer");
+			writer.commit();
+			assertEquals(initialReplays, store.getBackingStore().growthMetricsSnapshot().statementReplays());
+			assertEquals(valueMapMiB < 2048, store.firstNativeValueMap.get() > valueMap);
+			assertTrue(store.tripleWriterStarts.get() > 0);
+			assertEquals(initialTripleMap, triples.mapSizeBytes(), "value growth must not resize an ample triple map");
+		} finally {
+			repository.shutDown();
+		}
+
+		SailRepository reopened = new SailRepository(new LmdbStore(dataDir, config));
+		reopened.init();
+		try (SailRepositoryConnection reader = reopened.getConnection();
+				var statements = reader.getStatements(null, null, null, false)) {
+			while (statements.hasNext()) {
+				assertTrue(expected.remove(statements.next()), "extra, changed or repeated quad");
+			}
+			assertTrue(expected.isEmpty(), "missing committed quads");
+		} finally {
+			reopened.shutDown();
+		}
+	}
+
+	private static void awaitStartupMaintenance(LmdbStore store) {
+		try {
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+		} catch (IOException failure) {
+			throw new SailException(failure);
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new SailException(interrupted);
+		}
+		assertFalse(store.getBackingStore().getTripleStore().hasDeferredRdfTermDomainStartup());
+	}
+
+	// Standalone certified prepares defer advisory work. An existing publication requires
+	// the ordinary preflight path, so exercise the estimator under that admission scope.
+	private static void prepareWithinPublication(ProbeStore store, SailRepositoryConnection writer) {
+		try (var publication = store.getBackingStore().beginPublication(writer.getSailConnection())) {
+			writer.prepare();
+		}
+	}
+
+	/** Parks the startup maintenance between its scan and its writer admission until an import owns the writer. */
+	private static final class StartupOverlap {
+		private static final String POST_READY = "LmdbStore-PostReady";
+		private final CountDownLatch scanned = new CountDownLatch(1);
+		private final CountDownLatch writerAdmitted = new CountDownLatch(1);
+		private volatile boolean scanComplete;
+		private volatile boolean waited;
+
+		private void afterScan() {
+			if (!scanComplete || writerAdmitted.getCount() == 0
+					|| !Thread.currentThread().getName().equals(POST_READY)) {
+				return;
+			}
+			scanned.countDown();
+			try {
+				writerAdmitted.await();
+			} catch (InterruptedException interrupted) {
+				Thread.currentThread().interrupt();
+				throw new IllegalStateException("startup maintenance was interrupted", interrupted);
+			}
+		}
+
+		/** Returns once the maintenance is blocked on the monitor of the writer authority, which the caller owns. */
+		private void awaitWaitingMaintenance() {
+			writerAdmitted.countDown();
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+			while (!waited) {
+				assertTrue(System.nanoTime() < deadline, "the startup maintenance did not wait for the writer");
+				for (Thread thread : Thread.getAllStackTraces().keySet()) {
+					StackTraceElement[] stack = thread.getStackTrace();
+					waited |= thread.getName().equals(POST_READY) && stack.length > 0
+							&& stack[0].getClassName().equals(Object.class.getName())
+							&& stack[0].getMethodName().startsWith("wait");
+				}
+			}
+		}
+	}
+
 	private static final class ProbeStore extends LmdbStore {
+		private final AtomicInteger adaptiveDecisions = new AtomicInteger();
+		private final AtomicInteger sampleCandidates = new AtomicInteger();
+		private final AtomicInteger streamedValueEstimates = new AtomicInteger();
+		private final AtomicInteger tripleWriterStarts = new AtomicInteger();
+		private final AtomicLong estimatedTripleRows = new AtomicLong();
+		private final AtomicLong sampleForecast = new AtomicLong(-1L);
 		private final AtomicInteger preparedReservations = new AtomicInteger();
 		private final AtomicLong firstNativeValueMap = new AtomicLong();
 		private final AtomicInteger legacyEstimates = new AtomicInteger();
 		private final boolean legacy;
+		private final StartupOverlap overlap;
 
 		private ProbeStore(File directory, LmdbStoreConfig config) {
 			this(directory, config, false);
 		}
 
 		private ProbeStore(File directory, LmdbStoreConfig config, boolean legacy) {
+			this(directory, config, legacy, null);
+		}
+
+		private ProbeStore(File directory, LmdbStoreConfig config, boolean legacy, StartupOverlap overlap) {
 			super(directory, config);
 			this.legacy = legacy;
+			this.overlap = overlap;
+		}
+
+		/**
+		 * A new store qualifies its RDF term domains after init(), with a reader and a native triple writer of its own.
+		 * The probes would count that writer, and its reader legitimately makes an import skip the projected growth.
+		 */
+		@Override
+		public void init() throws SailException {
+			super.init();
+			if (overlap == null) {
+				awaitStartupMaintenance(this);
+			}
 		}
 
 		@Override
@@ -179,6 +826,21 @@ class LmdbPreflightGrowthTest {
 				throws IOException {
 			return new LmdbSailStore(directory, properties, config,
 					(dir, props, cfg) -> new ValueStore(dir, props, cfg) {
+						@Override
+						long sampleWriteBytes(StatementInput input, int count, boolean fresh, int initialBatch)
+								throws IOException {
+							sampleCandidates.set(count);
+							long forecast = super.sampleWriteBytes(input, count, fresh, initialBatch);
+							sampleForecast.set(forecast);
+							return forecast;
+						}
+
+						@Override
+						long estimateWriteBytes(StatementInput input, Consumer<Statement> observer) {
+							streamedValueEstimates.incrementAndGet();
+							return super.estimateWriteBytes(input, observer);
+						}
+
 						@Override
 						long estimateWriteBytes(SailSource.WritePreflight estimate) {
 							legacyEstimates.incrementAndGet();
@@ -199,7 +861,53 @@ class LmdbPreflightGrowthTest {
 							}
 							super.reservePreparedValueCapacity(session, batch);
 						}
-					}, TripleStore::new);
+					}, (dir, props, cfg, dictionary) -> new TripleStore(dir, props, cfg, dictionary) {
+						@Override
+						DeferredRdfTermDomainPlan scanDeferredRdfTermDomains(Txn triples,
+								ValueStore.ReadSnapshot snapshot) throws IOException {
+							DeferredRdfTermDomainPlan plan = super.scanDeferredRdfTermDomains(triples, snapshot);
+							if (overlap != null) {
+								overlap.scanComplete = true;
+							}
+							return plan;
+						}
+
+						@Override
+						long mapSizeBytes() {
+							// The maintenance reads the map size once its snapshot is closed, before it needs a writer.
+							if (overlap != null) {
+								overlap.afterScan();
+							}
+							return super.mapSizeBytes();
+						}
+
+						@Override
+						TxnReplayPolicy.Decision prepareReplayDecision() {
+							adaptiveDecisions.incrementAndGet();
+							return super.prepareReplayDecision();
+						}
+
+						@Override
+						void startTransaction(TxnReplayPolicy.Decision decision) throws IOException {
+							super.startTransaction(decision);
+							tripleWriterStarts.incrementAndGet();
+						}
+
+						@Override
+						long estimateWriteBytes(long count, SailSource.WritePreflight metadata) {
+							estimatedTripleRows.set(count);
+							return super.estimateWriteBytes(count, metadata);
+						}
+					}) {
+				@Override
+				FlushPublication beginPublication(Object owner, SailSource.FlushBatch batch) throws SailException {
+					FlushPublication publication = super.beginPublication(owner, batch);
+					if (overlap != null && !overlap.waited) {
+						overlap.awaitWaitingMaintenance();
+					}
+					return publication;
+				}
+			};
 		}
 	}
 
@@ -213,6 +921,7 @@ class LmdbPreflightGrowthTest {
 		LmdbStore store = new LmdbStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
+		awaitStartupMaintenance(store);
 		try {
 			IRI predicate = VF.createIRI("urn:test:p");
 			try (SailRepositoryConnection connection = repository.getConnection()) {

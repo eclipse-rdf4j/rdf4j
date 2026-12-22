@@ -128,8 +128,8 @@ class NativeProjectionSourceAuthorityTest {
 		default -> bindings;
 		});
 		Value expectedValue = switch (frame) {
-		case SOURCE_ONLY, SOURCE_DIFFERS_FROM_PARENT -> SOURCE;
-		case LOCALLY_MASKED, FAILED_LOCAL_PRODUCER -> null;
+		// A hidden parameter is only a read restriction: a projection copies the mapped parent, never the parameter.
+		case SOURCE_ONLY, SOURCE_DIFFERS_FROM_PARENT, PARENT_INVOCATION, LOCALLY_MASKED, FAILED_LOCAL_PRODUCER -> null;
 		default -> PARENT;
 		};
 		try (var rows = source.evaluate(parent)) {
@@ -150,9 +150,7 @@ class NativeProjectionSourceAuthorityTest {
 		}
 		List<BindingSet> expected = List.of(expectedValue == null ? new MapBindingSet() : row("out", expectedValue));
 		QueryEvaluationContext context = new QueryEvaluationContext.Minimal((Dataset) null);
-		try (var result = new ProjectionIterator(projection, source.evaluate(parent), parent, context,
-				ProjectionIterator.parameterSources(projection.getArg(),
-						List.of(projection.getProjectionElemList())))) {
+		try (var result = new ProjectionIterator(projection, source.evaluate(parent), parent, context)) {
 			assertEquals(expected, QueryResults.asList(result), "owning generic source/parent authority rules");
 		}
 		NativeBindingSetProjectionStep nativeProjection = new NativeBindingSetProjectionStep(source, projection);
@@ -180,11 +178,11 @@ class NativeProjectionSourceAuthorityTest {
 	}
 
 	@Test
-	void physicalProjectionUsesTheSourceRequestForItsFinalAliasOccurrence() {
+	void physicalProjectionRemovesAnEarlierTargetWhenItsLastOccurrenceIsOnlyAHiddenParameter() {
 		TupleExpr body = new Extension(new Projection(new SingletonSet(), new ProjectionElemList()),
 				new ExtensionElem(new ValueConstant(PARENT), "x"));
 		assertPhysicalOccurrence(body, new ProjectionElemList(new ProjectionElem("x", "out"),
-				new ProjectionElem("external", "out")), parameter(SOURCE), row("out", SOURCE));
+				new ProjectionElem("external", "out")), parameter(SOURCE), new MapBindingSet());
 	}
 
 	private static void assertPhysicalOccurrence(TupleExpr body, ProjectionElemList columns, BindingSet sourceInput,
@@ -196,9 +194,7 @@ class NativeProjectionSourceAuthorityTest {
 		QueryEvaluationStep source = ignored -> preparedSource.evaluate(sourceInput);
 		BindingSet parent = EmptyBindingSet.getInstance();
 		try (var result = new ProjectionIterator(projection, source.evaluate(parent), parent,
-				new QueryEvaluationContext.Minimal((Dataset) null),
-				ProjectionIterator.parameterSources(projection.getArg(),
-						List.of(projection.getProjectionElemList())))) {
+				new QueryEvaluationContext.Minimal((Dataset) null))) {
 			assertEquals(List.of(expected), QueryResults.asList(result), "ordinary per-occurrence projection");
 		}
 		NativeBindingSetProjectionStep nativeProjection = new NativeBindingSetProjectionStep(source, projection);

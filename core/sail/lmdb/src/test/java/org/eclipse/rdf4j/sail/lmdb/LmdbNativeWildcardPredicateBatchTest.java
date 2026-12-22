@@ -97,6 +97,82 @@ class LmdbNativeWildcardPredicateBatchTest {
 		System.clearProperty(LmdbDirectAdjacencyStore.NODE_PREDICATE_SERVE_PROPERTY);
 	}
 
+	@Test
+	void parallelWildcardResumesAfterEmptyInputTile(@TempDir File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(NATIVE_BATCH_ROWS_PROPERTY, "1");
+		System.setProperty(PARALLEL_PROPERTY, "true");
+		System.setProperty(PARALLEL_MIN_WORK_PROPERTY, "0");
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			connection.begin();
+			connection.add(vf.createIRI("urn:s"), vf.createIRI("urn:p"), vf.createIRI("urn:o"));
+			connection.add(vf.createIRI("urn:s"), vf.createIRI("urn:q"), vf.createIRI("urn:o"));
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		long rounds = LmdbNativeKernelIrTestAccess.wildcardParallelRounds();
+		assertWildcardExecutionParity("SELECT ?a ?p ?v WHERE { VALUES ?a { <urn:o> <urn:s> } ?a ?p ?v }",
+				List.of("a=urn:s|p=urn:p|v=urn:o", "a=urn:s|p=urn:q|v=urn:o"));
+		assertThat(LmdbNativeKernelIrTestAccess.wildcardParallelRounds() - rounds).isGreaterThan(1L);
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2 })
+	void parallelWildcardResumesSerialPredicateAfterWorkerRefusal(int batchRows, @TempDir File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(NATIVE_BATCH_ROWS_PROPERTY, Integer.toString(batchRows));
+		System.setProperty(PARALLEL_PROPERTY, "true");
+		System.setProperty(PARALLEL_MIN_WORK_PROPERTY, "0");
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+		System.setProperty(PARALLEL_MAX_TASKS_PROPERTY, "1");
+		int runSize = 6;
+		try (RepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			connection.begin();
+			for (String subject : List.of("urn:s", "urn:t")) {
+				for (int p = 0; p < 5; p++) {
+					for (int v = 0; v < runSize; v++) {
+						connection.add(vf.createIRI(subject), vf.createIRI("urn:p" + p), vf.createIRI("urn:v" + v));
+					}
+				}
+			}
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		String query = "SELECT ?a ?p ?v WHERE { VALUES ?a { <urn:s> <urn:t> } ?a ?p ?v }";
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
+		List<String> expected = allRows(query);
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+		List<String> actual = new ArrayList<>();
+		try (RepositoryConnection first = repository.getConnection();
+				RepositoryConnection second = repository.getConnection();
+				var result = wildcardQuery(first, query).evaluate()) {
+			// Each full tile covers batchRows predicates across batchRows roots.
+			for (int i = 0; i < batchRows * batchRows * runSize; i++) {
+				actual.add(canonicalRow(result.next()));
+			}
+			long rounds = LmdbNativeKernelIrTestAccess.wildcardParallelRounds();
+			try (var competing = wildcardQuery(second, query).evaluate()) {
+				assertThat(competing.hasNext()).isTrue();
+				assertThat(LmdbNativeKernelIrTestAccess.wildcardParallelRounds()).isGreaterThan(rounds);
+				// Hold the sole worker until the first query is inside a run or between two roots.
+				int serialRows = batchRows == 1 ? 1 : runSize;
+				for (int i = 0; i < serialRows; i++) {
+					actual.add(canonicalRow(result.next()));
+				}
+				assertThat(LmdbNativeKernelIrTestAccess.wildcardLastParallelDecline()).isEqualTo("task-budget");
+			}
+			rounds = LmdbNativeKernelIrTestAccess.wildcardParallelRounds();
+			while (result.hasNext()) {
+				actual.add(canonicalRow(result.next()));
+			}
+			assertThat(LmdbNativeKernelIrTestAccess.wildcardParallelRounds()).isGreaterThan(rounds);
+		}
+		assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "payload", "optional", "optional-single", "lateral", "fixed-optional",
 			"fixed-optional-single", "parallel-payload", "predicate-major" })
@@ -526,6 +602,29 @@ class LmdbNativeWildcardPredicateBatchTest {
 		assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded())
 				.as("pair presence should use positive run handles without reading neighbors")
 				.isEqualTo(payloadBefore);
+	}
+
+	@Test
+	void payloadSharesNodeWindowsBeyondPredicateCount(@TempDir File dataDir) {
+		open(dataDir);
+		System.setProperty(NATIVE_BATCH_ROWS_PROPERTY, "16");
+		System.setProperty(PARALLEL_PROPERTY, "true");
+		System.setProperty(PARALLEL_MIN_WORK_PROPERTY, "0");
+		System.setProperty(PARALLEL_STARTUP_WORK_PROPERTY, "1.0E12");
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "8");
+		System.setProperty(PARALLEL_MAX_TASKS_PROPERTY, "8");
+		long workersBefore = LmdbNativeKernelIrTestAccess.wildcardWorkers();
+		String query = "SELECT ?a ?p ?value WHERE { ?a a <" + NS + "SomeClass> . ?a ?p ?value }";
+		try (RepositoryConnection connection = repository.getConnection()) {
+			long statements = connection.size();
+			try (var result = connection.prepareTupleQuery(query).evaluate()) {
+				assertThat(result.hasNext()).isTrue();
+				assertThat(result.next().getValue("a")).isNotNull();
+				assertThat(LmdbNativeKernelIrTestAccess.wildcardWorkers()).isGreaterThanOrEqualTo(workersBefore + 8);
+				assertThat(1 + QueryResults.asList(result).size()).isEqualTo(96 * 3 + 48 + 9 + 1);
+			}
+			assertThat(connection.size()).isEqualTo(statements);
+		}
 	}
 
 	@Test
@@ -1362,7 +1461,7 @@ class LmdbNativeWildcardPredicateBatchTest {
 		open(dataDir, false);
 	}
 
-	private void open(File dataDir, boolean nodePredicateProjection) {
+	private void openEmpty(File dataDir, boolean nodePredicateProjection) {
 		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
 		System.setProperty(JANINO_PROPERTY, "false");
 		System.setProperty(JANINO_THRESHOLD_PROPERTY, "0");
@@ -1386,6 +1485,10 @@ class LmdbNativeWildcardPredicateBatchTest {
 		store = new LmdbStore(dataDir, config);
 		repository = new SailRepository(store);
 		repository.init();
+	}
+
+	private void open(File dataDir, boolean nodePredicateProjection) {
+		openEmpty(dataDir, nodePredicateProjection);
 		try (RepositoryConnection connection = repository.getConnection()) {
 			ValueFactory vf = connection.getValueFactory();
 			IRI type = vf.createIRI(NS, "SomeClass");

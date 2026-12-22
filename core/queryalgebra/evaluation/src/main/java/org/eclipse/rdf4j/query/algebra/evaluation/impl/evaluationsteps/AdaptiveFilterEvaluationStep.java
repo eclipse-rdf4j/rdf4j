@@ -84,6 +84,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRest
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler.AttachableStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionPlanProvider;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionReplayMemory;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.FilterCondition;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.FilterIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.PathVariableScope;
@@ -1717,6 +1718,11 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		@Override
 		public Comparator<Value> getComparator() {
 			return delegate.getComparator();
+		}
+
+		@Override
+		public RestrictionReplayMemory openRestrictionReplayMemory() {
+			return delegate.openRestrictionReplayMemory();
 		}
 
 		@Override

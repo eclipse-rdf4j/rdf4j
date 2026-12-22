@@ -62,11 +62,11 @@ class TupleFunctionApiInputPublicEntryTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void ordinaryPublicValuesUndefEstablishesTheQueryBindingOracle(boolean request) {
+	void ordinaryPublicValuesUndefDoesNotReadTheQueryBinding(boolean request) {
 		List<BindingSet> rows = publicValuesUndef(request);
 		assertEquals(1, rows.size());
-		assertEquals(request, rows.getFirst().hasBinding("value"));
-		assertEquals(request ? REQUEST : null, rows.getFirst().getValue("value"));
+		assertFalse(rows.getFirst().hasBinding("value"));
+		assertEquals(null, rows.getFirst().getValue("value"));
 	}
 
 	static Stream<Arguments> entries() {
@@ -79,10 +79,7 @@ class TupleFunctionApiInputPublicEntryTest {
 	@ParameterizedTest(name = "{0}, request={1}, output={2}")
 	@MethodSource("entries")
 	void actualPublicEntryRetainsTheRequestForANullContribution(Route route, boolean request, Output output) {
-		// No tuple implementation or optimizer is used by this independent VALUES UNDEF oracle.
-		List<BindingSet> undef = publicValuesUndef(request);
-		assertEquals(1, undef.size());
-		assertEquals(request ? REQUEST : null, undef.getFirst().getValue("value"));
+		// VALUES declares its column and reads nothing, while the call's result variable reads the caller's value.
 		try (Fixture fixture = new Fixture(output)) {
 			List<BindingSet> rows;
 			if (route == Route.SAIL_ALGEBRA) {

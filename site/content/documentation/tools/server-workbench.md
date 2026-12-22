@@ -402,6 +402,12 @@ The different types of repository are:
 
 More information can be found in the [Repository configuration and templates](/documentation/tools/repository-configuration/) section of the documentation.
 
+### Parallel SPARQL JSON responses
+
+The server streams compact SPARQL JSON results in order. Automatic mode uses four encoding workers when the JVM has at least eight available processors and a recent system CPU sample indicates at least four processors' worth of idle capacity. The response must have more than 65,536 rows, with the first 65,536 rows producing at least 4 MiB of JSON. At least half of the sampled rows must contain a literal. The server samples one row per 1,024 rows. It starts sending rows before deciding whether to use workers and continues serially when CPU load is unavailable or encoder workers are occupied.
+
+Set the JVM property `org.eclipse.rdf4j.server.json.workers` to `0` to disable parallel JSON encoding. Set it to `2` or `4` to request that many workers for eligible compact JSON responses and bypass automatic admission based on response size and CPU capacity. Set it to `auto` or leave it unset to use automatic selection.
+
 ### Logging Configuration
 
 Both RDF4J Server and RDF4J Workbench use the Logback logging framework. In its default configuration, all RDF4J Server log messages are sent to the log file `[RDF4J_DATA]/Server/logs/main.log` (and log messages for the Workbench to the same file in `[RDF4J_DATA]/Workbench` ).

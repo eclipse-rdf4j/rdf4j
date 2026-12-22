@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Function;
@@ -102,11 +103,11 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 				|| !LmdbValueIdFilter.coveredByLiteralTest(pattern, null)) {
 			return null;
 		}
-		Set<String> variables = new HashSet<>();
+		Set<String> seen = new HashSet<>();
 		for (Var var : pattern.getVarList()) {
-			if (!var.hasValue() && !variables.add(var.getName())) {
-				// A membership lookup only tests independent fields. An unbound repeated variable also
-				// requires equality between the matched fields, which the ordinary pattern cursor enforces.
+			if (!var.hasValue() && !seen.add(var.getName())) {
+				// A correlated term may also be unbound at runtime. The direct probe treats it as a wildcard
+				// and cannot enforce equality between repeated positions; PatternPlan.bind can.
 				return null;
 			}
 		}
@@ -378,6 +379,16 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		boolean strict = strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT;
 		for (int i = 0; i < copies.length; i++) {
 			PendingAggregateExpression pending = pendingAggregateExpressions.get(i);
+			// Keep fixed arguments as ordinary constant aliases. Structural reducers can then recognize the
+			// constant, and workers can merge DISTINCT sets using the same private column as other expressions.
+			Value constant = constantValue(pending.expression);
+			if (constant != null) {
+				long id = idOfExtensionConstant(constant, slotNames.get(pending.slot));
+				if (id != UNKNOWN) {
+					copies[i] = CopyBinding.constant(pending.slot, id);
+					continue;
+				}
+			}
 			LmdbNativeCompiledInlineId computed = LmdbNativeExpressionCompiler
 					.compileInlineId(pending.expression, source, this::slot, strict);
 			if (computed != null) {
@@ -423,7 +434,8 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			return null;
 		}
 		LeftJoin leftJoin = (LeftJoin) filter.getArg();
-		if (leftJoin.hasCondition() && !isNativeRepeatable(leftJoin.getCondition())) {
+		// The witness below tests only the outer filter. A separate join condition must also hold.
+		if (leftJoin.hasCondition()) {
 			return null;
 		}
 		Set<String> rightNames = rightOnlyBindingNames(leftJoin);
@@ -475,11 +487,17 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	}
 
 	NativeBooleanFilter compileBoolean(ValueExpr expr, long assuredMask) {
+		return compileBoolean(expr, assuredMask, expr instanceof And || expr instanceof Or
+				? Collections.newSetFromMap(new IdentityHashMap<>())
+				: null);
+	}
+
+	private NativeBooleanFilter compileBoolean(ValueExpr expr, long assuredMask, Set<ValueExpr> declined) {
 		// EXISTS-bearing expressions are exempt from the synthetic-var short-circuit (plan 22, Step 0): the guard's
 		// purpose — never raw-id-compare a plan-local synthetic id against store ids — is enforced recursively at every
 		// non-EXISTS leaf compiler. Exempting only an EXISTS at the root poisoned a surrounding AND/OR into one
 		// unintrospectable generic predicate, hiding both its ordinary local conditions and its witness sub-plan.
-		if (!containsExists(expr) && !syntheticVarNames.isEmpty()
+		if (!syntheticVarNames.isEmpty() && !containsExists(expr)
 				&& !Collections.disjoint(VarNameCollector.process(expr), syntheticVarNames)) {
 			// raw-id shortcuts (IN, sameTerm, = against constants) must never compare a plan-local
 			// synthetic id against a real store id; the generic path materializes values instead
@@ -494,15 +512,26 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 				return comparison.plannedBy(recipe);
 			}
 		}
-		if (expr instanceof And) {
-			NativeBooleanFilter left = compileBoolean(((And) expr).getLeftArg(), assuredMask);
-			NativeBooleanFilter right = compileBoolean(((And) expr).getRightArg(), assuredMask);
-			return left == null || right == null ? null : new BooleanCombinationFilter(left, right, true);
-		}
-		if (expr instanceof Or) {
-			NativeBooleanFilter left = compileBoolean(((Or) expr).getLeftArg(), assuredMask);
-			NativeBooleanFilter right = compileBoolean(((Or) expr).getRightArg(), assuredMask);
-			return left == null || right == null ? null : new BooleanCombinationFilter(left, right, false);
+		if (expr instanceof And || expr instanceof Or) {
+			BinaryValueOperator booleanExpr = (BinaryValueOperator) expr;
+			// A direct ID-only child cannot share text with its sibling. A nested comparison, however, can
+			// sit between two users of the same text and must not prevent compiling their common parent.
+			if (declined != null && !declined.contains(expr) && !isIdComparison(booleanExpr.getLeftArg())
+					&& !isIdComparison(booleanExpr.getRightArg())) {
+				var shared = LmdbNativeExpressionCompiler.compileSharedBoolean(expr, source, this::existingSlot,
+						strictCompare(), assuredMask, declined);
+				if (shared != null) {
+					return fragmentBacked(expr, shared);
+				}
+				// Only a partial compilation can leave independent children with useful sharing.
+				if (!declined.contains(expr)) {
+					declined = null;
+				}
+			}
+			NativeBooleanFilter left = compileBoolean(booleanExpr.getLeftArg(), assuredMask, declined);
+			NativeBooleanFilter right = compileBoolean(booleanExpr.getRightArg(), assuredMask, declined);
+			return left == null || right == null ? null
+					: new BooleanCombinationFilter(left, right, expr instanceof And);
 		}
 		if (expr instanceof Not && cannotProduceError(((Not) expr).getArg())) {
 			// Native leaves collapse type errors to false at the row gate. Negation is safe only when the
@@ -559,6 +588,17 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 
 		return guardConstantFalse(expr, fragmentBacked(expr, compileSemanticBoolean(expr)));
+	}
+
+	/** Keep a dedicated ID comparison available when it is a leaf in the planner's Boolean tree. */
+	private static boolean isIdComparison(ValueExpr expr) {
+		if (expr instanceof Compare compare) {
+			ValueExpr left = compare.getLeftArg();
+			ValueExpr right = compare.getRightArg();
+			return (left instanceof Var || left instanceof ValueConstant) && (right instanceof Var
+					|| right instanceof ValueConstant);
+		}
+		return false;
 	}
 
 	/**

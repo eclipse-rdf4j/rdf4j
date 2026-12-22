@@ -188,16 +188,18 @@ final class LmdbNativeDistinctRowCostQuote {
 			var delivery = LmdbNativeCostVectors.boundedRows(Feature.OUTPUT_MATERIALIZATION, terminalRows,
 					terminalBounds);
 			if (workers > 1) {
-				producer = producer.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(
-						LmdbNativeStaticPrior.ParallelShape.rows(original, row, row.boundMask()), workers));
+				producer = LmdbNativeCostVectors.partitionedWorkerWork(producer, workers,
+						LmdbNativeStaticPrior.parallelSpeedup(
+								LmdbNativeStaticPrior.ParallelShape.rows(original, row, row.boundMask()), workers));
 				startup = startup.plus(LmdbNativeCostVector.point(Feature.WORKER_START, workers));
 			}
 			return new LmdbNativeCostQuote(startup, producer.plus(delivery), terminalRows, false, false);
 		}
 
 		if (workers > 1) {
-			producer = producer.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(
-					LmdbNativeStaticPrior.ParallelShape.rows(original, row, row.boundMask()), workers));
+			producer = LmdbNativeCostVectors.partitionedWorkerWork(producer, workers,
+					LmdbNativeStaticPrior.parallelSpeedup(
+							LmdbNativeStaticPrior.ParallelShape.rows(original, row, row.boundMask()), workers));
 			merge = parallelMerge(original, lowered, row, terminalRows, keys, workers,
 					fallback.high(Feature.DISTINCT_UPDATE));
 			startup = startup.plus(LmdbNativeCostVector.point(Feature.WORKER_START, workers));
@@ -330,8 +332,7 @@ final class LmdbNativeDistinctRowCostQuote {
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
 		for (SlotPlan child : input.derivedPlanForLowering(row, mask).order) {
 			PatternPlan pattern = (PatternPlan) child;
-			LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row.source,
-					row.encounterOrderRequired);
+			LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forRow(pattern, row);
 			double rows = LmdbNativeWork.rowsOut(pattern, row, mask);
 			if (facts == null || !finite(rows)) {
 				return LmdbNativeCostVectors.unbounded();

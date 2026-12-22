@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 
@@ -30,14 +31,16 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 
 /** Scoped borrowed reader selection; neither a Dataset flag nor an epoch can construct an owned selection. */
 final class LmdbFrontierReadSelection {
-	static final LmdbFrontierReadSelection UNAVAILABLE = new LmdbFrontierReadSelection(null, null, null, null, null, 0,
-			LmdbFrontierReadPopulation.Selection.UNKNOWN, null, null, false);
+	static final LmdbFrontierReadSelection UNAVAILABLE = new LmdbFrontierReadSelection(null, null, null, null, null,
+			null, 0, LmdbFrontierReadPopulation.Selection.UNKNOWN, null, null, false);
 
 	private final LmdbEstimatorRuntime runtime;
 	private final TripleSource source;
 	private final TxnManager.Txn transaction;
 	private final ValueStore.ReadSnapshot dictionary;
 	private final LmdbFeedbackReadAuthority authority;
+	/** The reader behind this selection; the only claim that is left when {@link #authority} is missing or outdated. */
+	private final SnapshotRead snapshotRead;
 	private final int planeMask;
 	private final LmdbFrontierReadPopulation.Selection graphSelection;
 	private final NativeLmdbQuerySource adjacencySource;
@@ -55,17 +58,22 @@ final class LmdbFrontierReadSelection {
 	private record AdjacencyKeyDomains(long generation, long subjects, long objects) {
 	}
 
-	private LmdbFrontierReadSelection(LmdbEstimatorRuntime runtime, TripleSource source, TxnManager.Txn transaction,
-			ValueStore.ReadSnapshot dictionary, LmdbFeedbackReadAuthority authority, int planeMask,
-			LmdbFrontierReadPopulation.Selection graphSelection, NativeLmdbQuerySource adjacencySource,
-			LmdbPinnedReadTxnSource adjacencyOwner, boolean namedStatementIndexes) {
-		this(runtime, source, transaction, dictionary, authority, planeMask, graphSelection, adjacencySource,
-				adjacencyOwner, namedStatementIndexes, null, null);
+	/** Identity of the paired snapshot at admission: a renewed or released reader no longer matches it. */
+	private record SnapshotRead(List<LmdbPinnedReadTxnSource> owners, long lease, long version, long nativeEpoch,
+			long logicalRevision) {
 	}
 
 	private LmdbFrontierReadSelection(LmdbEstimatorRuntime runtime, TripleSource source, TxnManager.Txn transaction,
-			ValueStore.ReadSnapshot dictionary, LmdbFeedbackReadAuthority authority, int planeMask,
-			LmdbFrontierReadPopulation.Selection graphSelection, NativeLmdbQuerySource adjacencySource,
+			ValueStore.ReadSnapshot dictionary, LmdbFeedbackReadAuthority authority, SnapshotRead snapshotRead,
+			int planeMask, LmdbFrontierReadPopulation.Selection graphSelection, NativeLmdbQuerySource adjacencySource,
+			LmdbPinnedReadTxnSource adjacencyOwner, boolean namedStatementIndexes) {
+		this(runtime, source, transaction, dictionary, authority, snapshotRead, planeMask, graphSelection,
+				adjacencySource, adjacencyOwner, namedStatementIndexes, null, null);
+	}
+
+	private LmdbFrontierReadSelection(LmdbEstimatorRuntime runtime, TripleSource source, TxnManager.Txn transaction,
+			ValueStore.ReadSnapshot dictionary, LmdbFeedbackReadAuthority authority, SnapshotRead snapshotRead,
+			int planeMask, LmdbFrontierReadPopulation.Selection graphSelection, NativeLmdbQuerySource adjacencySource,
 			LmdbPinnedReadTxnSource adjacencyOwner, boolean namedStatementIndexes, FrontierStatisticsView admittedView,
 			LmdbFrontierReadSelection activeSelection) {
 		this.runtime = runtime;
@@ -73,6 +81,7 @@ final class LmdbFrontierReadSelection {
 		this.transaction = transaction;
 		this.dictionary = dictionary;
 		this.authority = authority;
+		this.snapshotRead = snapshotRead;
 		this.planeMask = planeMask;
 		this.graphSelection = graphSelection;
 		this.adjacencySource = adjacencySource;
@@ -114,10 +123,10 @@ final class LmdbFrontierReadSelection {
 		}
 		// A represented composition has at most two occurrences, so authority capture and this list stay bounded.
 		var planes = composition.orElseThrow().planeOccurrences();
-		LmdbFeedbackReadAuthority authority = LmdbFeedbackReadAuthority.capturePhysicalSource(runtime, source);
-		if (authority == null) {
+		if (planes.isEmpty()) {
 			return UNAVAILABLE;
 		}
+		LmdbFeedbackReadAuthority authority = LmdbFeedbackReadAuthority.capturePhysicalSource(runtime, source);
 		var owner = planes.getFirst().owner();
 		var transaction = owner.pinnedReadTxn().orElse(null);
 		var dictionary = owner.pinnedValueSnapshot().orElse(null);
@@ -125,6 +134,16 @@ final class LmdbFrontierReadSelection {
 				|| runtime.physicalTripleStore().borrowedPlanningTxn() != transaction
 				|| runtime.valueStore().borrowedPlanningSnapshot() != dictionary) {
 			return UNAVAILABLE;
+		}
+		SnapshotRead snapshotRead = new SnapshotRead(
+				planes.stream().map(LmdbPhysicalReadComposition.PlaneOccurrence::owner).toList(),
+				transaction.leaseId(), transaction.version(), transaction.nativeTransactionId(),
+				transaction.snapshotRevision());
+		if (authority == null) {
+			// Another writer, or the store's own maintenance, has a publication open or has finished one since this
+			// query's snapshot was taken. The store's current statistics are out of reach, the snapshot itself is not.
+			return new LmdbFrontierReadSelection(runtime, source, transaction, dictionary, null, snapshotRead, mask,
+					LmdbFrontierReadPopulation.select(dataset), null, null, false);
 		}
 		NativeLmdbQuerySource adjacencySource = null;
 		LmdbPinnedReadTxnSource adjacencyOwner = null;
@@ -146,12 +165,12 @@ final class LmdbFrontierReadSelection {
 			}
 		}
 		boolean namedIndexes = planes.stream().allMatch(plane -> plane.owner().supportsNamedStatementIndex());
-		return new LmdbFrontierReadSelection(runtime, source, transaction, dictionary, authority, mask,
+		return new LmdbFrontierReadSelection(runtime, source, transaction, dictionary, authority, snapshotRead, mask,
 				LmdbFrontierReadPopulation.select(dataset), adjacencySource, adjacencyOwner, namedIndexes);
 	}
 
 	int representedPlaneMask() {
-		return planeMask;
+		return authority == null ? 0 : planeMask;
 	}
 
 	boolean matchesStores(ValueStore values, TripleStore triples) {
@@ -170,6 +189,43 @@ final class LmdbFrontierReadSelection {
 						: admittedView.ready() && authority.isCurrentForAdmittedFrontierView());
 	}
 
+	/**
+	 * Whether the store's default population can still be counted in the paired snapshot this planning reads. The
+	 * counted rows are the rows the query will see, whatever other writers publish meanwhile, so this asks only for a
+	 * live reader and not for {@link #isCurrent() current} data. It admits no statistics of the store's present state,
+	 * no learned evidence and no publication of either.
+	 */
+	boolean isCountableSnapshot() {
+		if (runtime == null || snapshotRead == null
+				|| graphSelection.population() != LmdbFrontierReadPopulation.STORE_DEFAULTS
+				|| !runtime.frontierReadSelectionIsActive(activeSelection)
+				|| runtime.physicalTripleStore().borrowedPlanningTxn() != transaction
+				|| runtime.valueStore().borrowedPlanningSnapshot() != dictionary
+				|| !transaction.isLive(snapshotRead.lease()) || transaction.version() != snapshotRead.version()
+				|| transaction.nativeTransactionId() != snapshotRead.nativeEpoch()
+				|| transaction.snapshotRevision() != snapshotRead.logicalRevision()
+				|| !runtime.ownsQueryPlanningPair(transaction, dictionary)) {
+			return false;
+		}
+		for (LmdbPinnedReadTxnSource owner : snapshotRead.owners()) {
+			if (owner.pinnedReadTxn().orElse(null) != transaction
+					|| owner.pinnedValueSnapshot().orElse(null) != dictionary) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** Planes of a {@link #isCountableSnapshot() countable} snapshot, or 0. */
+	int countablePlaneMask() {
+		return isCountableSnapshot() ? planeMask : 0;
+	}
+
+	/** Whether this selection reads the given native snapshot and can count it. */
+	boolean countsSnapshot(long epoch) {
+		return isCountableSnapshot() && snapshotRead.nativeEpoch() == epoch;
+	}
+
 	record AdmittedView(FrontierStatisticsView view, LmdbFrontierReadSelection selection) {
 	}
 
@@ -182,8 +238,9 @@ final class LmdbFrontierReadSelection {
 		FrontierStatisticsView view = statistics.openView(transaction.nativeTransactionId());
 		try {
 			LmdbFrontierReadSelection admitted = view.ready() && isCurrent()
-					? new LmdbFrontierReadSelection(runtime, source, transaction, dictionary, authority, planeMask,
-							graphSelection, adjacencySource, adjacencyOwner, namedStatementIndexes, view, this)
+					? new LmdbFrontierReadSelection(runtime, source, transaction, dictionary, authority, snapshotRead,
+							planeMask, graphSelection, adjacencySource, adjacencyOwner, namedStatementIndexes, view,
+							this)
 					: UNAVAILABLE;
 			return new AdmittedView(view, admitted);
 		} catch (RuntimeException | Error failure) {

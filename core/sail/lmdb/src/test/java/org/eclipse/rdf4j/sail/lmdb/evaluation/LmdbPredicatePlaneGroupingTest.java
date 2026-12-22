@@ -36,10 +36,13 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 /** Query-level contract for grouping authoritative predicate-plane counts by a computed predicate property. */
 @Isolated("One test temporarily replaces the shared REPLACE function")
@@ -103,6 +106,32 @@ public class LmdbPredicatePlaneGroupingTest {
 							.contains("nativeAdjacencyNeighborIdsDecodedActual=0")
 							.contains("nativeAdjacencyContextIdsDecodedActual=0");
 		}
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void preparedPlaneTraversalKeepsAnEstimateWithoutProvingStorageWork() throws InterruptedException {
+		LmdbStore store = openRepository();
+		assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		List<LmdbNativeDecisionRecord.Entry> selected = new ArrayList<>();
+		LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
+			if (LmdbNativeAttemptMetrics.PATH_PREDICATE_PLANE_GROUPS.equals(id)) {
+				selected.add(
+						record.entries().stream().filter(entry -> id.equals(entry.id())).findFirst().orElseThrow());
+			}
+		});
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			assertThat(QueryResults.asList(planeQuery(connection, NAMESPACE_COUNTS).evaluate())).hasSize(3);
+		} finally {
+			LmdbNativeDispatchLoop.observeSelections(null);
+		}
+		assertThat(selected).singleElement().satisfies(entry -> {
+			assertThat(entry.features().low(Feature.OPEN)).isOne();
+			assertThat(entry.features().low(Feature.INTERPRETED_ROW)).isZero();
+			assertThat(entry.features().expected(Feature.INTERPRETED_ROW)).isPositive().isFinite();
+			assertThat(entry.quotedExpectedNanos()).isPositive().isFinite();
+			assertThat(entry.nanos().high()).as("the plane count cannot bound spill work").isPositive().isInfinite();
+		});
 	}
 
 	@Test

@@ -26,6 +26,7 @@ import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -114,6 +115,12 @@ class LmdbPositionRoutingIntegrationTest {
 
 		private ObservingStore(File directory, LmdbStoreConfig config) {
 			super(directory, config);
+		}
+
+		@Override
+		public ValueFactory getValueFactory() {
+			// Instrument only dictionary reads. Query expressions use the stock factory.
+			return SimpleValueFactory.getInstance();
 		}
 
 		@Override

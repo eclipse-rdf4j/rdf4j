@@ -314,7 +314,9 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 				.allMatch(filter -> filter.filter.capabilities().atPlacement(filter.mask).replaySafe())
 				&& hasExclusiveInput(join.children[0], selected);
 		case JoinPlan join -> hasExclusiveInput(join.left, selected);
-		case LeftJoinPlan join -> hasExclusiveInput(join.left, selected);
+		case LeftJoinPlan join -> (join.lexicalCondition == null || join.lexicalCondition.capabilities()
+				.atPlacement(join.lexicalConditionMask)
+				.replaySafe()) && hasExclusiveInput(join.left, selected);
 		case UnionPlan union -> hasExclusiveInput(union.left, selected) || hasExclusiveInput(union.right, selected);
 		default -> false;
 		};
@@ -368,9 +370,7 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 		}
 		if (input instanceof LeftJoinPlan join) {
 			SlotPlan left = bindExclusiveInput(join.left, row, demand);
-			return left == null ? null
-					: new LeftJoinPlan(left, join.right, join.lexicalSharedSlots,
-							join.lexicalHashKeys, join.lexicalProblemSlots);
+			return left == null ? null : join.withChildren(left, join.right);
 		}
 		if (input instanceof UnionPlan union) {
 			SlotPlan left = bindExclusiveInput(union.left, row, demand);

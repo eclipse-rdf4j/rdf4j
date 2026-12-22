@@ -50,7 +50,7 @@ class NativeBindingSetProjectionCompactTest {
 				BindingSet expected = NativeBindingSetProjectionStep.project(source, rowParent, SOURCES, TARGETS,
 						includeAllParentBindings);
 				BindingSet compact = NativeBindingSetProjectionStep.projectCompact(source, rowParent, SOURCES, TARGETS,
-						includeAllParentBindings, Set.of(), targets);
+						includeAllParentBindings, targets);
 				// Equality iterates the mapping, which acquires the compact MapBindingSet's writable view.
 				assertThat(BindingSetOrigin.unwrap(compact)).isInstanceOfSatisfying(MapBindingSet.class,
 						mapping -> assertThat(mapping.compactSnapshot()).isNotNull());
@@ -70,9 +70,9 @@ class NativeBindingSetProjectionCompactTest {
 		MapBindingSet.CompactLayout targets = NativeBindingSetProjectionStep.compactTargets(
 				parent, TARGETS, false);
 		MutableBindingSet first = (MutableBindingSet) NativeBindingSetProjectionStep.projectCompact(
-				bindings("a", RDF.ALT, "b", RDF.BAG), parent, SOURCES, TARGETS, false, Set.of(), targets);
+				bindings("a", RDF.ALT, "b", RDF.BAG), parent, SOURCES, TARGETS, false, targets);
 		BindingSet second = NativeBindingSetProjectionStep.projectCompact(bindings("a", RDF.ALT, "b", RDF.BAG),
-				parent, SOURCES, TARGETS, false, Set.of(), targets);
+				parent, SOURCES, TARGETS, false, targets);
 
 		first.setBinding("z", RDF.NIL);
 		first.removeBinding("x");
@@ -82,16 +82,15 @@ class NativeBindingSetProjectionCompactTest {
 	}
 
 	@Test
-	void compactProjectionRetainsAuthorizedParametersAndLocalAbsence() {
-		BindingSet parent = bindings("b", RDF.LIST);
-		BindingSet parameters = BindingSetOrigin.optimizationInput(bindings("a", RDF.ALT, "b", RDF.BAG));
+	void compactProjectionReadsTheParentButNeitherHiddenParametersNorLocallyAbsentNames() {
+		BindingSet parent = bindings("a", RDF.ALT, "b", RDF.LIST);
+		BindingSet parameters = BindingSetOrigin
+				.optimizationInput(bindings("a", RDF.NIL, "b", RDF.BAG, "c", RDF.REST));
 		BindingSet source = BindingSetOrigin.produced(parameters, Set.of("b"));
-		Set<String> parameterSources = Set.of("a", "b");
 		MapBindingSet.CompactLayout targets = NativeBindingSetProjectionStep.compactTargets(parent, TARGETS, false);
 		BindingSet compact = NativeBindingSetProjectionStep.projectCompact(source, parent, SOURCES, TARGETS, false,
-				parameterSources, targets);
-		BindingSet expected = NativeBindingSetProjectionStep.project(source, parent, SOURCES, TARGETS, false,
-				parameterSources);
+				targets);
+		BindingSet expected = NativeBindingSetProjectionStep.project(source, parent, SOURCES, TARGETS, false);
 
 		assertThat(compact.getBindingNames()).containsExactly("x");
 		assertThat(compact.getValue("x")).isSameAs(RDF.ALT);

@@ -60,6 +60,7 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -689,11 +690,9 @@ class LmdbRdfTermDomainStartupCapacityTest {
 			assertSame(probe.initiatingFailure, failure);
 			assertNotNull(probe.domainWorker, "the domain worker was reached");
 			assertTrue(probe.domainWorker.isInterrupted(), "growth and cleanup must retain interruption");
-			IOException helperFailure = probe.growthFailure.get();
-			assertNotNull(helperFailure, "the real virtual growth helper must report its failure");
-			assertInstanceOf(InterruptedException.class, helperFailure.getCause());
+			assertEquals(0, probe.growthCalls.get(), "an interrupted worker gets no writer authority for a resize");
 			Throwable contextualFailure = findThrowable(probe.initiatingFailure,
-					t -> t instanceof IOException && t.getCause() == helperFailure
+					t -> t instanceof IOException && t.getCause() instanceof InterruptedSailException
 							&& "Interrupted while growing the TripleStore map for domain initialization"
 									.equals(t.getMessage()));
 			assertNotNull(contextualFailure, "the failed growth acquisition must be suppressed");
@@ -837,7 +836,7 @@ class LmdbRdfTermDomainStartupCapacityTest {
 		private final AtomicInteger rollbackCleanupCalls = new AtomicInteger();
 		private final AtomicBoolean rollbackReleasedOwner = new AtomicBoolean();
 		private final AtomicReference<Throwable> observedCapacity = new AtomicReference<>();
-		private final AtomicReference<IOException> growthFailure = new AtomicReference<>();
+		private final AtomicInteger growthCalls = new AtomicInteger();
 		private Throwable rollbackCleanupFailure;
 		private Throwable scopeCleanupFailure;
 		private volatile Thread domainWorker;
@@ -1018,12 +1017,8 @@ class LmdbRdfTermDomainStartupCapacityTest {
 							@Override
 							boolean growMapForEstimatedWrite(long estimatedWriteBytes,
 									LmdbSailStore.MapGrowthAttempt growthAttempt) throws IOException {
-								try {
-									return super.growMapForEstimatedWrite(estimatedWriteBytes, growthAttempt);
-								} catch (IOException failure) {
-									probe.growthFailure.compareAndSet(null, failure);
-									throw failure;
-								}
+								probe.growthCalls.incrementAndGet();
+								return super.growMapForEstimatedWrite(estimatedWriteBytes, growthAttempt);
 							}
 
 							@Override

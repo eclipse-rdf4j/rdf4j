@@ -120,6 +120,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.MaterializeTupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.ScalarEvaluationEffects;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.BuiltinFunctionErrors;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
@@ -1483,6 +1484,10 @@ final class PackedQueryCodec {
 					: 0;
 			if (ScalarEvaluationEffects.reorderingIsSafe(expression)) {
 				flags |= PackedNodeMetadataArena.SCALAR_REORDERING_SAFE;
+			}
+			if (expression instanceof FunctionCall call
+					&& BuiltinFunctionErrors.areRowLocal(call, BuiltinFunctionErrors::constantValue)) {
+				flags |= PackedNodeMetadataArena.FUNCTION_ERRORS_ROW_LOCAL;
 			}
 			metadata.attachScalar(scalarId, retainAnnotations ? plannedMetricsPayload(expression) : 0, flags,
 					retainAnnotations ? expression.getResultSizeEstimate() : 0.0d,

@@ -19,9 +19,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Random;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -30,7 +32,9 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
@@ -39,6 +43,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.ArrayBindingBasedQueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.junit.jupiter.api.Assertions;
@@ -374,6 +379,115 @@ public class InnerMergeJoinTest {
 		assertEquals(toList(
 				"[[a=\"a1\";b=\"b1\";c=\"b_1\"], [a=\"a1\";b=\"b1\";c=\"b_12\"], [a=\"a3\";b=\"b31\";c=\"b_31\"], [a=\"a3\";b=\"b31\";c=\"b_32\"], [a=\"a3\";b=\"b31\";c=\"b_33\"], [a=\"a3\";b=\"b32\";c=\"b_31\"], [a=\"a3\";b=\"b32\";c=\"b_32\"], [a=\"a3\";b=\"b32\";c=\"b_33\"], [a=\"a3\";b=\"b33\";c=\"b_31\"], [a=\"a3\";b=\"b33\";c=\"b_32\"], [a=\"a3\";b=\"b33\";c=\"b_33\"]]"),
 				result);
+	}
+
+	/**
+	 * The SPARQL value order compares the spelling of a language tag, so other tags and labels lie between two
+	 * spellings of one term. They are the same term and join, whatever lies between them.
+	 */
+	@Test
+	public void joinsEqualLanguageLiteralsThatTheOrderSeparates() {
+		SimpleValueFactory vf = SimpleValueFactory.getInstance();
+		Value iri = vf.createIRI("urn:first");
+		Value plain = vf.createLiteral("label");
+		Value upper = vf.createLiteral("label", "EN");
+		Value lower = vf.createLiteral("label", "en");
+		Value otherLabel = vf.createLiteral("other", "EN");
+		Value otherTag = vf.createLiteral("label", "de");
+		Value unmatched = vf.createLiteral("zzz", "en");
+		Value number = vf.createLiteral(7);
+		List<Value> leftKeys = List.of(iri, plain, upper, upper, otherLabel, otherTag, lower, unmatched, number,
+				number);
+		List<Value> rightKeys = List.of(iri, iri, plain, upper, otherTag, lower, lower, number, number);
+
+		assertMergeEqualsNestedLoop(leftKeys, rightKeys);
+		assertMergeEqualsNestedLoop(rightKeys, leftKeys);
+		// The run is the last or the only part of either input.
+		assertMergeEqualsNestedLoop(List.of(upper), List.of(lower));
+		assertMergeEqualsNestedLoop(List.of(lower), List.of(upper, otherTag, lower));
+		assertMergeEqualsNestedLoop(List.of(plain, plain, upper, otherTag), List.of(plain, plain, lower));
+		assertMergeEqualsNestedLoop(List.of(unmatched), List.of(upper, lower));
+	}
+
+	@Test
+	public void joinsEqualTripleTermsWhoseLanguageLiteralsTheOrderSeparates() {
+		SimpleValueFactory vf = SimpleValueFactory.getInstance();
+		List<Value> leftKeys = new ArrayList<>();
+		List<Value> rightKeys = new ArrayList<>();
+		for (String subject : List.of("urn:a", "urn:b")) {
+			Resource resource = vf.createIRI(subject);
+			for (String tag : List.of("EN", "de", "en")) {
+				Value term = vf.createTripleTerm(resource, vf.createIRI("urn:p"), vf.createLiteral("label", tag));
+				leftKeys.add(term);
+				if (!"en".equals(tag)) {
+					rightKeys.add(term);
+				}
+			}
+		}
+		assertMergeEqualsNestedLoop(leftKeys, rightKeys);
+		assertMergeEqualsNestedLoop(rightKeys, leftKeys);
+	}
+
+	@Test
+	public void randomKeysJoinAsInANestedLoopUnderTheSparqlValueOrder() {
+		SimpleValueFactory vf = SimpleValueFactory.getInstance();
+		List<Value> domain = new ArrayList<>(List.of(vf.createIRI("urn:x"), vf.createLiteral("a"),
+				vf.createLiteral("1", CoreDatatype.XSD.INTEGER), vf.createLiteral("01", CoreDatatype.XSD.INTEGER),
+				vf.createLiteral("2", CoreDatatype.XSD.INTEGER)));
+		for (String label : List.of("a", "b")) {
+			for (String tag : List.of("EN", "En", "de", "en")) {
+				domain.add(vf.createLiteral(label, tag));
+			}
+		}
+		Random random = new Random(14);
+		for (int round = 0; round < 500; round++) {
+			assertMergeEqualsNestedLoop(randomKeys(domain, random), randomKeys(domain, random));
+		}
+	}
+
+	private static List<Value> randomKeys(List<Value> domain, Random random) {
+		return random.ints(random.nextInt(9), 0, domain.size()).mapToObj(domain::get).toList();
+	}
+
+	/** Compares the bag of joined rows, including the spelling of the key, which is the left row's. */
+	private void assertMergeEqualsNestedLoop(List<Value> leftKeys, List<Value> rightKeys) {
+		ValueComparator order = new ValueComparator();
+		List<BindingSet> left = keyedRows(leftKeys, "b", order);
+		List<BindingSet> right = keyedRows(rightKeys, "c", order);
+		List<String> expected = new ArrayList<>();
+		for (BindingSet leftRow : left) {
+			for (BindingSet rightRow : right) {
+				if (leftRow.getValue("a").equals(rightRow.getValue("a"))) {
+					expected.add(leftRow.getValue("a") + " " + leftRow.getValue("b") + " " + rightRow.getValue("c"));
+				}
+			}
+		}
+
+		List<String> actual = new ArrayList<>();
+		try (InnerMergeJoinIterator join = new InnerMergeJoinIterator(
+				new CloseableIteratorIteration<>(left.iterator()), new CloseableIteratorIteration<>(right.iterator()),
+				order, valueFunction, context)) {
+			while (join.hasNext()) {
+				BindingSet row = join.next();
+				actual.add(row.getValue("a") + " " + row.getValue("b") + " " + row.getValue("c"));
+			}
+		}
+		Collections.sort(expected);
+		Collections.sort(actual);
+		assertEquals(expected, actual, () -> "left " + leftKeys + " right " + rightKeys);
+	}
+
+	private List<BindingSet> keyedRows(List<Value> keys, String name, Comparator<Value> order) {
+		List<Value> sorted = new ArrayList<>(keys);
+		sorted.sort(order);
+		List<BindingSet> rows = new ArrayList<>();
+		for (int index = 0; index < sorted.size(); index++) {
+			ArrayBindingSet row = context.createBindingSet();
+			row.addBinding("a", sorted.get(index));
+			row.addBinding(name, getLiteral(name + index));
+			rows.add(row);
+		}
+		return rows;
 	}
 
 	private List<String> toList(String input) {

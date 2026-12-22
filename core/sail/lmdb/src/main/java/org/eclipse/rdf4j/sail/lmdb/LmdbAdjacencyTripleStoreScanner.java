@@ -237,7 +237,7 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 			return NO_SCAN_RANGES;
 		}
 
-		long[][] splitValues = tripleStore.planPrefixRunSplitValues(txn, prefixPlan, -1, -1, -1, -1,
+		long[][] splitValues = tripleStore.planBootstrapPrefixRunSplitValues(txn, prefixPlan, -1, -1, -1, -1,
 				explicit, targetRanges - 1, prefixPlan.prefixLength());
 		int minimumUsefulSplits = Math.min(targetRanges - 1, Math.max(1, targetRanges / 2));
 		if (splitValues == null || splitValues.length < minimumUsefulSplits) {
@@ -319,7 +319,8 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 	private void addWeightedPredicateSubRanges(List<ScanRange> target, LmdbPrefixRunPlan prefixPlan, boolean explicit,
 			boolean outgoing, long predicate, int partitions, byte[] groupLow, byte[] groupHigh, String indexName)
 			throws IOException {
-		long[][] splitValues = tripleStore.planPrefixRunSplitValues(txn, prefixPlan, -1, predicate, -1, -1, explicit,
+		long[][] splitValues = tripleStore.planBootstrapPrefixRunSplitValues(txn, prefixPlan, -1, predicate, -1, -1,
+				explicit,
 				partitions - 1, prefixPlan.prefixLength());
 		int minimumUsefulSplits = Math.min(partitions - 1, Math.max(1, partitions / 2));
 		if (splitValues == null || splitValues.length < minimumUsefulSplits) {
@@ -426,7 +427,7 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 		String indexName = prefixPlan.index().toString();
 		byte[] predicateLow = encodePrefix(new long[] { predicate });
 		byte[] predicateHigh = prefixSuccessor(predicateLow);
-		long[][] splitValues = tripleStore.planPrefixRunSplitValues(txn, prefixPlan, -1, predicate, -1, -1,
+		long[][] splitValues = tripleStore.planBootstrapPrefixRunSplitValues(txn, prefixPlan, -1, predicate, -1, -1,
 				explicit, targetPartitions - 1, prefixPlan.prefixLength());
 		int minimumUsefulSplits = Math.min(targetPartitions - 1, Math.max(1, targetPartitions / 2));
 		if (splitValues == null || splitValues.length < minimumUsefulSplits) {

@@ -35,20 +35,26 @@ import java.util.Objects;
  *                          estimated interval the selector reports and never the bounds of these vectors, which stay
  *                          what is proven.
  * @param outputProvenEmpty whether independent physical evidence proves that the producer emits no rows
+ * @param fullDrain         independently known full work when the split between startup and streaming is unknown
  */
 record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector streaming, double outputRows,
 		boolean ordered, boolean distinct, ChunkedWork chunked, LmdbNativeRowSpread inputSpread,
-		boolean outputProvenEmpty) implements java.io.Serializable {
+		boolean outputProvenEmpty, LmdbNativeCostVector fullDrain) implements java.io.Serializable {
 
 	/**
-	 * Explicit absent ceiling. No finite physical count, including Double.MAX_VALUE, collides with this value. Only the
-	 * upper feature axis may carry it; lower and expected counts remain finite.
+	 * Explicit absent ceiling. Only the upper feature axis may carry it. An absent expected count uses NaN.
 	 */
 	static final double UNBOUNDED_COUNT = Double.POSITIVE_INFINITY;
 
 	LmdbNativeCostQuote {
 		Objects.requireNonNull(startup, "startup");
 		Objects.requireNonNull(streaming, "streaming");
+	}
+
+	LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector streaming, double outputRows,
+			boolean ordered, boolean distinct, ChunkedWork chunked, LmdbNativeRowSpread inputSpread,
+			boolean outputProvenEmpty) {
+		this(startup, streaming, outputRows, ordered, distinct, chunked, inputSpread, outputProvenEmpty, null);
 	}
 
 	/** Existing strategies without chunked construction keep the same quote shape. */
@@ -116,6 +122,11 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 			return independent == null ? first : first.plus(independent.vector());
 		}
 
+		boolean hasExpectedWork() {
+			return rawRootWork.hasExpectedWork() && descendantWork.hasExpectedWork() && perChunkSetup.hasExpectedWork()
+					&& (independent == null || independent.hasExpectedWork());
+		}
+
 		private LmdbNativeCostVector ownVector() {
 			return rawRootWork.plus(descendantWork).plus(perChunkSetup.scale(setupCount()));
 		}
@@ -146,12 +157,15 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 
 		/**
 		 * A parallel wave changes this phase's width, not the physical chunks or surviving root population. Independent
-		 * phases earn the same throughput factor but retain their own widths; setup work keeps its existing scale.
+		 * phases earn the same expected throughput but retain their own widths and skew ceilings; setup work keeps its
+		 * existing scale.
 		 */
-		ChunkedWork scaled(double factor, int waveBatchSize) {
-			return new ChunkedWork(rawRootWork.scale(factor), descendantWork.scale(factor), rootCount,
+		ChunkedWork partitioned(int workers, double speedup, int waveBatchSize) {
+			return new ChunkedWork(LmdbNativeCostVectors.partitionedWorkerWork(rawRootWork, workers, speedup),
+					LmdbNativeCostVectors.partitionedWorkerWork(descendantWork, workers, speedup), rootCount,
 					acceptedRootCount, waveBatchSize, perChunkSetup, setupBatchSize,
-					independent == null ? null : independent.scaled(factor, independent.batchSize), bufferedConsumer);
+					independent == null ? null : independent.partitioned(workers, speedup, independent.batchSize),
+					bufferedConsumer);
 		}
 
 		LmdbNativeCostVector forSlice(double sliceRows, double outputRows) {
@@ -234,9 +248,7 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 	}
 
 	/**
-	 * Bridge from a legacy work interval: the interval is carried as {@code SCANNED_ROW} counts (low, midpoint, high)
-	 * so that strategies not yet converted to feature counts still take part in the same comparison. An infinite
-	 * ceiling becomes {@link #UNBOUNDED_COUNT}.
+	 * Bridge from a legacy work interval. An interval supplies a point only when its endpoints coincide.
 	 */
 	static LmdbNativeCostQuote ofWork(LmdbNativeWork work, double outputRows) {
 		return new LmdbNativeCostQuote(LmdbNativeCostVector.zero(), vectorOfWork(work), outputRows, false, false);
@@ -247,13 +259,17 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 		return new LmdbNativeCostQuote(vectorOfWork(startup), vectorOfWork(streaming), outputRows, false, false);
 	}
 
-	/** The middles of two intervals as an expectation, for work that has an estimate but no ceiling. */
-	static LmdbNativeCostQuote estimated(LmdbNativeWork startup, LmdbNativeWork streaming, double outputRows) {
-		return new LmdbNativeCostQuote(LmdbNativeCostVectors.expectationOnly(vectorOfWork(startup)),
-				LmdbNativeCostVectors.expectationOnly(vectorOfWork(streaming)), outputRows, false, false);
+	static LmdbNativeCostQuote ofWork(LmdbNativeWork startup, LmdbNativeWork streaming, double streamingExpected,
+			double outputRows) {
+		return new LmdbNativeCostQuote(vectorOfWork(startup), vectorOfWork(streaming, streamingExpected), outputRows,
+				false, false);
 	}
 
 	private static LmdbNativeCostVector vectorOfWork(LmdbNativeWork work) {
+		return vectorOfWork(work, Double.NaN);
+	}
+
+	private static LmdbNativeCostVector vectorOfWork(LmdbNativeWork work, double modeledPoint) {
 		if (work == null || work.equals(LmdbNativeWork.ZERO)) {
 			return LmdbNativeCostVector.zero();
 		}
@@ -261,33 +277,36 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 		// an absent or overflowed ceiling remains explicitly unbounded.
 		double low = Math.min(Double.MAX_VALUE, Math.max(0D, work.low()));
 		double high = work.known() ? Math.max(low, work.high()) : Math.max(low, UNBOUNDED_COUNT);
-		double expected = work.known() ? low + (high - low) / 2D : low;
+		double expected = work.known() && low == high ? low
+				: Double.isFinite(modeledPoint) && modeledPoint >= low && modeledPoint <= high ? modeledPoint
+						: Double.NaN;
 		return LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.SCANNED_ROW, low, expected, high);
 	}
 
 	LmdbNativeCostQuote ordered(boolean value) {
 		return new LmdbNativeCostQuote(startup, streaming, outputRows, value, distinct, chunked, inputSpread,
-				outputProvenEmpty);
+				outputProvenEmpty, fullDrain);
 	}
 
 	LmdbNativeCostQuote distinct(boolean value) {
 		return new LmdbNativeCostQuote(startup, streaming, outputRows, ordered, value, chunked, inputSpread,
-				outputProvenEmpty);
+				outputProvenEmpty, fullDrain);
 	}
 
 	LmdbNativeCostQuote withOutputRows(double rows) {
 		return new LmdbNativeCostQuote(startup, streaming, rows, ordered, distinct, chunked, inputSpread,
-				outputProvenEmpty && rows == 0D);
+				outputProvenEmpty && rows == 0D, fullDrain);
 	}
 
 	LmdbNativeCostQuote withInputSpread(LmdbNativeRowSpread spread) {
 		return new LmdbNativeCostQuote(startup, streaming, outputRows, ordered, distinct, chunked, spread,
-				outputProvenEmpty);
+				outputProvenEmpty, fullDrain);
 	}
 
 	/** A zero estimate is not sufficient; only an owned physical fact may establish an empty output. */
 	LmdbNativeCostQuote withProvenEmptyOutput() {
-		return new LmdbNativeCostQuote(startup, streaming, outputRows, ordered, distinct, chunked, inputSpread, true);
+		return new LmdbNativeCostQuote(startup, streaming, outputRows, ordered, distinct, chunked, inputSpread, true,
+				fullDrain);
 	}
 
 	/** {@code total} minus {@code startup} per feature and bound, retaining an unknown remainder ceiling. */
@@ -297,8 +316,11 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 			double low = Math.max(0D, total.low(feature) - startup.low(feature));
 			double expected = Math.max(low, total.expected(feature) - startup.expected(feature));
 			double high = Double.isInfinite(total.high(feature)) ? Double.POSITIVE_INFINITY
-					: Math.max(expected, total.high(feature)
+					: Math.max(low, total.high(feature)
 							- (Double.isFinite(startup.high(feature)) ? startup.high(feature) : 0D));
+			if (Double.isFinite(expected)) {
+				high = Math.max(expected, high);
+			}
 			if (high > 0D) {
 				builder.add(feature, low, expected, high);
 			}
@@ -308,8 +330,16 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 
 	/** Every feature of a complete run. */
 	LmdbNativeCostVector total() {
+		if (fullDrain != null) {
+			return fullDrain;
+		}
 		LmdbNativeCostVector total = startup.plus(streaming);
 		return chunked == null ? total : total.plus(chunked.vector());
+	}
+
+	boolean hasExpectedWork() {
+		return startup.hasExpectedWork() && streaming.hasExpectedWork()
+				&& (chunked == null || chunked.hasExpectedWork());
 	}
 
 	/**
@@ -319,6 +349,10 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 	 * streaming ceiling. Without a finite slice or a usable row estimate it is the total.
 	 */
 	LmdbNativeCostVector forSlice(double sliceRows) {
+		return forSlice(sliceRows, true);
+	}
+
+	LmdbNativeCostVector forSlice(double sliceRows, boolean inferMaterialization) {
 		boolean sliced = sliceRows >= 0D && Double.isFinite(outputRows) && outputRows > 0D && sliceRows < outputRows;
 		LmdbNativeCostVector vector;
 		if (sliceRows == 0D) {
@@ -333,7 +367,7 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 		} else {
 			vector = total();
 		}
-		return withOutputMaterialization(vector, sliceRows);
+		return inferMaterialization ? withOutputMaterialization(vector, sliceRows) : vector;
 	}
 
 	/**
@@ -347,7 +381,7 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 			return vector;
 		}
 		double high = sliceRows >= 0D && Double.isFinite(sliceRows) ? sliceRows : UNBOUNDED_COUNT;
-		double expected = Double.isFinite(outputRows) && outputRows > 0D ? Math.min(outputRows, high) : 0D;
+		double expected = Double.isFinite(outputRows) && outputRows >= 0D ? Math.min(outputRows, high) : Double.NaN;
 		return vector.plus(LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION,
 				0D, expected, high));
 	}

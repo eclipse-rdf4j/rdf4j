@@ -15,6 +15,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.LongSupplier;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAttemptMetrics.Terminal;
+
 /**
  * The time one selected strategy spends producing rows, reported to the {@link LmdbNativeAdvisoryLearner} when its run
  * completes. Only pulls are timed, so a slow consumer of the results is not charged to the strategy. The first pulls
@@ -37,7 +39,37 @@ final class LmdbNativeCostObservation {
 	private long pulls;
 	private long nanos;
 	private boolean completed;
-	private boolean failed;
+	private Terminal failed;
+	private LmdbNativePhysicalAccessTrace.Attempt trace;
+
+	void trace(LmdbNativePhysicalAccessTrace.Attempt attempt) {
+		this.trace = attempt;
+	}
+
+	void emitted(long rows) {
+		if (trace != null) {
+			trace.emitted(rows);
+		}
+	}
+
+	long beginCleanup() {
+		return trace == null ? 0L : System.nanoTime();
+	}
+
+	void closed(boolean exhausted, boolean demandSatisfied, Throwable failure, long cleanupStart) {
+		if (trace != null) {
+			trace.cleanup(System.nanoTime() - cleanupStart);
+		}
+		if (failure != null) {
+			failed(failure);
+		}
+		if (failed == null && exhausted) {
+			completed();
+		} else if (trace != null) {
+			trace.finish(failed != null ? failed
+					: demandSatisfied ? Terminal.DEMAND_SATISFIED : Terminal.CONSUMER_CLOSED, null);
+		}
+	}
 
 	LmdbNativeCostObservation(LmdbNativeAdvisoryLearner learner, LmdbNativeAdvisoryLearner.Key key,
 			double expectedNanos) {
@@ -65,6 +97,9 @@ final class LmdbNativeCostObservation {
 
 	/** Starts a pull; the result goes back to {@link #endPull(long)}. */
 	long beginPull() {
+		if (trace != null && learner == null) {
+			return 0L;
+		}
 		long pull = ++pulls;
 		return pull <= TIMED_PULLS || sampled() ? clock.getAsLong() : 0L;
 	}
@@ -85,14 +120,19 @@ final class LmdbNativeCostObservation {
 
 	/** The run reached the end of its rows. Reports once. */
 	void completed() {
-		if (!completed && !failed) {
+		if (!completed && failed == null) {
 			completed = true;
-			learner.observe(key, expectedNanos, nanos);
+			if (trace != null) {
+				trace.finish(Terminal.EXHAUSTED, null);
+			}
+			if (learner != null) {
+				learner.observe(key, expectedNanos, nanos);
+			}
 		}
 	}
 
-	void failed() {
-		failed = true;
+	void failed(Throwable failure) {
+		failed = LmdbNativePhysicalAccessTrace.failure(failure);
 	}
 
 	/** Times cursor pulls; only successful exhaustion and closing trains the learner. */
@@ -106,12 +146,13 @@ final class LmdbNativeCostObservation {
 				try {
 					NativeResultRow row = cursor.next();
 					endPull(started);
+					emitted(row == null ? 0L : 1L);
 					if (row == null) {
 						exhausted = true;
 					}
 					return row;
 				} catch (RuntimeException | Error failure) {
-					failed();
+					failed(failure);
 					throw failure;
 				}
 			}
@@ -128,20 +169,23 @@ final class LmdbNativeCostObservation {
 
 			@Override
 			public boolean requestCancellation() {
-				return cursor.requestCancellation();
+				boolean accepted = cursor.requestCancellation();
+				if (accepted) {
+					failed = Terminal.CANCELLED;
+				}
+				return accepted;
 			}
 
 			@Override
 			public void close() {
+				long cleanup = beginCleanup();
 				try {
 					cursor.close();
 				} catch (RuntimeException | Error failure) {
-					failed();
+					closed(false, false, failure, cleanup);
 					throw failure;
 				}
-				if (exhausted) {
-					completed();
-				}
+				closed(exhausted, false, null, cleanup);
 			}
 		};
 	}

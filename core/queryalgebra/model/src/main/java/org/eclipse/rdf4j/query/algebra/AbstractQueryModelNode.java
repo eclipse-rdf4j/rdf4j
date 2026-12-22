@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectInputStream.GetField;
 import java.io.ObjectOutputStream;
+import java.io.Serial;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -213,11 +214,13 @@ public abstract class AbstractQueryModelNode implements QueryModelNode, Variable
 		}
 	}
 
+	@Serial
 	private void writeObject(ObjectOutputStream output) throws IOException {
 		getStringMetricsPlanned();
 		output.defaultWriteObject();
 	}
 
+	@Serial
 	@SuppressWarnings("unchecked")
 	private void readObject(ObjectInputStream input) throws IOException, ClassNotFoundException {
 		GetField fields = input.readFields();

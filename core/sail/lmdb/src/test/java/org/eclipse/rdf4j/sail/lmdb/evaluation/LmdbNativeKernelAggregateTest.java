@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -35,11 +36,18 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -192,11 +200,9 @@ public class LmdbNativeKernelAggregateTest {
 	// two-key runtime fixture below proves the actual hash seam engages end to end.
 	private static final String HASH_JOIN_QUERY = "PREFIX ex: <" + EX + ">\n"
 			+ "SELECT ?a ?b ?l WHERE { ?a ex:knows ?b . ?b ex:label ?l }";
-	// Both variables are shared, so the kernel hash join runs with a two-column key and an EMPTY payload — the
-	// probe's multiplicity comes solely from the duplicate chain. The fixture has no mutual edges, so parity means
-	// both tiers agree on emptiness (and the shape still engages the seam).
+	// Both variables are shared, so the kernel hash join has a two-column key and no payload.
 	private static final String HASH_JOIN_TWO_KEY_QUERY = "PREFIX ex: <" + EX + ">\n"
-			+ "SELECT ?a ?b WHERE { ?a ex:knows ?b . ?b ex:knows ?a }";
+			+ "SELECT ?a ?b WHERE { ?a ex:peer ?b . ?b ex:peer ?a }";
 
 	// M10 row-rung EXISTS: the sticky EXISTS filter on a plain row shape must run as an in-kernel witness
 	// (ROW_EXISTS_LOWERINGS witness) instead of an engine-side residual, and match the generic evaluator.
@@ -311,6 +317,10 @@ public class LmdbNativeKernelAggregateTest {
 			for (int[] edge : edges) {
 				connection.add(vf.createIRI(EX + "p" + edge[0]), knows, vf.createIRI(EX + "p" + edge[1]));
 			}
+			IRI peer = vf.createIRI(EX + "peer");
+			connection.add(vf.createIRI(EX + "p0"), peer, vf.createIRI(EX + "p1"));
+			connection.add(vf.createIRI(EX + "p1"), peer, vf.createIRI(EX + "p0"));
+			connection.add(vf.createIRI(EX + "p1"), peer, vf.createIRI(EX + "p2"));
 			connection.add(vf.createIRI(EX + "p0"), dislikes, vf.createIRI(EX + "p9"));
 			connection.add(vf.createIRI(EX + "p6"), dislikes, vf.createIRI(EX + "p9"));
 			IRI label = vf.createIRI(EX + "label");
@@ -889,25 +899,31 @@ public class LmdbNativeKernelAggregateTest {
 		File privateDir = null;
 		SailRepository hashRepository = null;
 		try {
-			// The planner anchors a variable that the adjacency index proves to range over a few keys (here the nine
-			// subjects of ex:knows) with a VALUES driver, and a three-child join is not a two-pattern hash join. The
-			// proof exists once the adjacency base serves the subject domain, which this test's own warm-up (keyed
-			// probes) and the shared store's state decide. A store without direct adjacency gives no such proof, so the
-			// two-pattern join the hash lowering is about is the plan on every run.
+			// The planner anchors a variable that the adjacency index proves to range over a few keys with a VALUES
+			// driver, and a three-child join is not a two-pattern hash join. The proof exists once the adjacency base
+			// serves the subject domain, which the shared store's state decides. A store without direct adjacency gives
+			// no such proof, so the two-pattern join the hash lowering is about is the plan on every run.
 			privateDir = Files.createTempDirectory("rdf4j-hash-join").toFile();
-			hashRepository = new SailRepository(new LmdbStore(privateDir, new LmdbStoreConfig("spoc,ospc,psoc,posc")
+			LmdbStore store = new LmdbStore(privateDir, new LmdbStoreConfig("spoc,ospc,psoc,posc")
 					.setNativeEvaluationEnabled(true)
 					.setDirectAdjacencyEnabled(false)
-					.setForceSync(false)));
+					.setForceSync(false));
+			hashRepository = new SailRepository(store);
 			hashRepository.init();
 			ValueFactory vf = SimpleValueFactory.getInstance();
 			try (SailRepositoryConnection connection = hashRepository.getConnection()) {
 				connection.begin();
-				int[][] edges = { { 0, 1 }, { 1, 2 }, { 2, 0 }, { 3, 4 }, { 4, 5 }, { 5, 3 }, { 6, 7 }, { 7, 8 },
-						{ 0, 3 }, { 1, 4 }, { 8, 0 } };
+				int[][] edges = { { 0, 1 }, { 1, 0 }, { 1, 2 }, { 2, 3 }, { 3, 4 }, { 4, 5 }, { 5, 3 }, { 6, 7 },
+						{ 7, 8 }, { 0, 3 }, { 8, 0 } };
 				for (int[] edge : edges) {
-					connection.add(vf.createIRI(EX + "p" + edge[0]), vf.createIRI(EX + "knows"),
+					connection.add(vf.createIRI(EX + "p" + edge[0]), vf.createIRI(EX + "peer"),
 							vf.createIRI(EX + "p" + edge[1]));
+				}
+				// The hash join opens a second scan and saves one index seek per row, so it is the cheaper plan only
+				// from about a hundred edges on. These edges have no reverse edge and add no result.
+				for (int node = 9; node < 398; node++) {
+					connection.add(vf.createIRI(EX + "p" + node), vf.createIRI(EX + "peer"),
+							vf.createIRI(EX + "p" + (node + 1)));
 				}
 				connection.commit();
 			}
@@ -918,6 +934,22 @@ public class LmdbNativeKernelAggregateTest {
 			} finally {
 				System.setProperty(NATIVE_FLAG, "true");
 			}
+			assertEquals(2, expected.size());
+			List<TupleExpr> optimized = new ArrayList<>();
+			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
+				if (record.point() == LmdbNativeDecisionPoint.ROW) {
+					assertEquals(LmdbNativeAttemptMetrics.PATH_IR_KERNEL, id);
+					optimized.add(target.clone());
+				}
+			});
+			try {
+				assertEquals(expected,
+						rows(hashRepository, HASH_JOIN_TWO_KEY_QUERY, LmdbNativeAttemptMetrics.PATH_IR_KERNEL));
+			} finally {
+				LmdbNativeDispatchLoop.observeSelections(null);
+			}
+			assertEquals(1, optimized.size());
+			// Read the counter before the explicit lowering below, so that only the planner's own choice can raise it.
 			for (int round = 0; round < 300 && KernelExecutionTestAccess.hashJoinLowerings() == 0L; round++) {
 				rows(hashRepository, HASH_JOIN_TWO_KEY_QUERY, LmdbNativeAttemptMetrics.PATH_IR_KERNEL);
 			}
@@ -926,6 +958,10 @@ public class LmdbNativeKernelAggregateTest {
 							+ KernelExecutionTestAccess.planned() + ", declined="
 							+ KernelExecutionTestAccess.declined() + ", opened="
 							+ KernelExecutionTestAccess.opened() + ")");
+			// The same recipe over both access forms: this store serves scans only, the shared store has the views.
+			assertExplicitTwoKeyHash(hashRepository, optimized.getFirst(), true, expected);
+			assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+			assertExplicitTwoKeyHash(repository, optimized.getFirst(), false, expected);
 			assertEquals(expected, rows(hashRepository, HASH_JOIN_TWO_KEY_QUERY, null));
 		} finally {
 			if (hashRepository != null) {
@@ -940,6 +976,47 @@ public class LmdbNativeKernelAggregateTest {
 			restoreProperty("rdf4j.lmdb.parallel.enabled", parallel);
 			restoreProperty("rdf4j.lmdb.packedFtree.enabled", packed);
 			restoreProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, interpreter);
+		}
+	}
+
+	private static void assertExplicitTwoKeyHash(SailRepository target, TupleExpr expression, boolean preferScans,
+			List<String> expected) throws Exception {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) target.getSail())) {
+			var source = (NativeLmdbQuerySource) dataset;
+			var triples = new SailDatasetTripleTermSource(target.getValueFactory(), dataset);
+			var strategy = new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
+					new EvaluationStatistics(), false);
+			var compiled = LmdbNativeAggregateCompiler.tryCompile(expression,
+					new QueryEvaluationContext.Minimal(null), strategy, source);
+			// A projection without a proved row origin runs its row query as the sealed step below the boundary.
+			var step = compiled instanceof NativeRowsStep direct ? direct
+					: NativeSealedProjection
+							.sealedRowsStep(NativeRootPipeline.projectionBoundaryArgument(compiled));
+			assertNotNull(step);
+			var join = (MultiJoinPlan) step.arg;
+			var row = new RowState(step.source, step.layout, EmptyBindingSet.getInstance());
+			try {
+				assertTrue(LmdbNativeAggregateCompiler.initializeRow(row, row.base, row.source, row.layout));
+				var lowered = KernelCompilationTestSupport.lowerHashRows(join, row, expression,
+						(PatternPlan) join.children[0], preferScans);
+				assertNotNull(lowered);
+				List<LmdbNativeKernelIr.HashBuild> builds = new ArrayList<>();
+				LmdbNativeKernelIr.visitNodes(lowered.kernel.pipeline, node -> {
+					if (node instanceof LmdbNativeKernelIr.HashBuild build) {
+						builds.add(build);
+					}
+				});
+				assertEquals(1, builds.size());
+				assertEquals(2, builds.getFirst().keyCols.length);
+				assertEquals(0, builds.getFirst().payloadCols.length);
+				assertEquals(expected, KernelCompilationTestSupport.runRows(lowered, row, false, "a", "b")
+						.stream()
+						.map(result -> "a=" + result.getValue("a") + "|b=" + result.getValue("b"))
+						.sorted()
+						.toList());
+			} finally {
+				row.memoryScope.close();
+			}
 		}
 	}
 

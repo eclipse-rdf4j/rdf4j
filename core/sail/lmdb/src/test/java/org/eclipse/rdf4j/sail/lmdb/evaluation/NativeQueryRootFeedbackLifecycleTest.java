@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -48,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics.FilterPassEstimate;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -239,9 +241,9 @@ class NativeQueryRootFeedbackLifecycleTest {
 	void aBorrowedPublicQueryRootCannotCompleteItsStillOwnedParent(Transport transport) throws Exception {
 		try (Fixture fixture = new Fixture(directory)) {
 			assertEquals(List.of("32"), values(fixture.ordinary(queryRoot(COUNT_QUERY)), "count"));
-			Prepared prepared = fixture.prepare(queryRoot(COUNT_QUERY), true);
-			SyntheticValueSource parent = SyntheticValueSource.forInvocation((NativeLmdbQuerySource) fixture.dataset,
-					fixture.strategy.getQueryExecutionPolicy(), input());
+			var query = new QueryEvaluationContext.Minimal(null);
+			Prepared prepared = fixture.prepare(queryRoot(COUNT_QUERY), true, query);
+			SyntheticValueSource parent = fixture.openQuery(query);
 			try {
 				try (var scope = SyntheticValueSource.attachEvaluation(parent);
 						Opened rows = transport.open(prepared.step())) {
@@ -259,6 +261,28 @@ class NativeQueryRootFeedbackLifecycleTest {
 				parent.executionContext().close();
 			}
 			fixture.assertNoLearning();
+		}
+	}
+
+	/** A public root run inside another query's evaluation, as from a callback, is a query of its own. */
+	@ParameterizedTest
+	@EnumSource(Transport.class)
+	void aPublicQueryRootInsideAnotherQueryCompletesItsOwnInvocation(Transport transport) throws Exception {
+		try (Fixture fixture = new Fixture(directory)) {
+			Prepared prepared = fixture.prepare(queryRoot(COUNT_QUERY), true);
+			SyntheticValueSource other = fixture.openQuery(new QueryEvaluationContext.Minimal(null));
+			try (var owner = other.executionContext(); var scope = SyntheticValueSource.attachEvaluation(other)) {
+				try (Opened rows = transport.open(prepared.step())) {
+					assertEquals("32", rows.next().getValue("count").stringValue());
+					NativeExecutionContext inner = rows.context();
+					assertNotNull(inner);
+					assertNotSame(owner, inner.filterOutcomeOwner());
+					fixture.assertNoLearning();
+					assertNull(rows.next());
+				}
+				assertFalse(owner.isClosed());
+				fixture.assertLearned(prepared.filter(), INPUTS);
+			}
 		}
 	}
 
@@ -559,7 +583,18 @@ class NativeQueryRootFeedbackLifecycleTest {
 			return drain(ordinary.precompileFinalTupleResult(root));
 		}
 
+		/** An evaluation opened by some other step of the given query. */
+		SyntheticValueSource openQuery(QueryEvaluationContext query) {
+			return new SyntheticValueSource((NativeLmdbQuerySource) dataset, PlanValueCatalog.EMPTY,
+					strategy.getQueryExecutionPolicy(), query).forInvocation(input());
+		}
+
 		Prepared prepare(QueryRoot query, boolean summary) {
+			return prepare(query, summary, null);
+		}
+
+		/** With a context, the root belongs to that query; without one, the public entry creates its own. */
+		Prepared prepare(QueryRoot query, boolean summary, QueryEvaluationContext context) {
 			QueryRoot root = assertInstanceOf(QueryRoot.class, strategy.optimize(query, statistics,
 					EmptyBindingSet.getInstance()), "the Sail owning path retains the actual outer QueryRoot");
 			Group[] group = { null };
@@ -588,7 +623,8 @@ class NativeQueryRootFeedbackLifecycleTest {
 				}
 			});
 			assertNotNull(filter[0], "normal optimization retains the real residual FILTER population");
-			return new Prepared(root, group[0], filter[0], strategy.precompileFinalTupleResult(root));
+			return new Prepared(root, group[0], filter[0], context == null ? strategy.precompileFinalTupleResult(root)
+					: strategy.precompile(root, context));
 		}
 
 		void assertNoLearning() {

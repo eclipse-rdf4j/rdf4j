@@ -421,7 +421,11 @@ class LmdbNativePackedFtreeTest {
 					NativeAdjacency adjacency = probe.adjacency(P1, true);
 					LmdbNativePackedFtree.EdgeRuntime edge = new LmdbNativePackedFtree.EdgeRuntime(adjacency,
 							new LmdbNativePackedFtree.EdgePlan(pattern, 0, 1, true));
-					LmdbNativePackedFtree.DistinctRun run = new LmdbNativePackedFtree.DistinctRun(edge, edge.bind(1L));
+					int window = LmdbNativePackedFtree.DistinctRun.WINDOW;
+					LmdbNativePackedFtree.DistinctRun run = new LmdbNativePackedFtree.DistinctRun(
+							buffered ? new long[window] : null, 0, buffered ? new long[window] : null);
+					run.bind(edge, 0);
+					run.reset(edge.bind(1L));
 					graph.neighborPayloadReads = 0L;
 					assertTrue(run.seekAtLeast(17_380L));
 					assertEquals(17_380L, run.value);

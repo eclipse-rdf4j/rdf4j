@@ -493,14 +493,14 @@ class LmdbNativeGeneratedQueryCoverageTest {
 			Map.entry("DeepNest50 EMPTY_ROW_RULE", 31),
 			Map.entry("DeepNest50 NOT_ROOT", 39),
 			Map.entry("DeepNest50 NO_BRANCH_WITNESS", 118),
-			Map.entry("DeepNest50 PLAN_NODE_CLASS:GenericEvalPlan", 21),
-			Map.entry("DeepNest50 PLAN_NODE_CLASS:NativeSubqueryPlan", 110),
-			Map.entry("DeepNest50 PLAN_NOT_ROWS", 190),
-			Map.entry("DeepNest50 PLAN_OPTIONAL", 62),
-			Map.entry("DeepNest50 PLAN_RECIPE", 7),
-			Map.entry("DeepNest50 SCOPE_CHANGE:EmptySet", 2),
-			Map.entry("DeepNest50 SCOPE_CHANGE:Graph", 2779),
-			Map.entry("DeepNest50 null", 484),
+			Map.entry("DeepNest50 PLAN_NODE_CLASS:GenericEvalPlan", 23),
+			Map.entry("DeepNest50 PLAN_NODE_CLASS:NativeSubqueryPlan", 127),
+			Map.entry("DeepNest50 PLAN_NOT_ROWS", 37),
+			Map.entry("DeepNest50 PLAN_OPTIONAL", 69),
+			Map.entry("DeepNest50 PLAN_RECIPE", 11),
+			Map.entry("DeepNest50 SCOPE_CHANGE:EmptySet", 3),
+			Map.entry("DeepNest50 SCOPE_CHANGE:Graph", 2829),
+			Map.entry("DeepNest50 null", 556),
 			Map.entry("FilterBindValues null", 4),
 			Map.entry("GraphScoping null", 2),
 			Map.entry("GroupAlgebra null", 3),
@@ -511,8 +511,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 			Map.entry("SELECT+PATH null", 1200),
 			Map.entry("Service+Values null", 2),
 			Map.entry("Subqueries null", 1),
-			Map.entry("Subselect2 PLAN_NOT_ROWS", 1),
-			Map.entry("Subselect2 null", 1));
+			Map.entry("Subselect2 null", 2));
 
 	/** The few queries the kernels neither open nor decline as non-capability, with their pinned refusal. */
 	private static final Map<String, String> PINNED_REFUSALS = Map.of("fifty#1305", "EVALUATION_SCOPED");
@@ -668,6 +667,12 @@ class LmdbNativeGeneratedQueryCoverageTest {
 		assertThat(coverage.values().stream().mapToInt(count -> count.opened).sum())
 				.as("the shared corpus must exercise compiled Janino kernels")
 				.isPositive();
+	}
+
+	@Test
+	void cachedSubqueriesRetainTheirFusedCursorUntilTheLastReaderCloses() {
+		assertGeneratedParity(1392);
+		assertGeneratedParity(1421);
 	}
 
 	@Test

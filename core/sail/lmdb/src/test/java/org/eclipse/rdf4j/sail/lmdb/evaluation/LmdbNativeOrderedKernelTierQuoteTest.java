@@ -208,7 +208,7 @@ class LmdbNativeOrderedKernelTierQuoteTest {
 	}
 
 	@Test
-	void orderedAdmissionKeepsBoundMissingAndUncertainSortKeys() {
+	void orderedAdmissionKeepsBoundAndMissingKeysButDeclinesProducedComposedKeys() {
 		Fixture fixture = new Fixture();
 		assertThat(LmdbNativeKernelExecution.orderedRowsMayStream(fixture.input, 1L, new int[] { 0 }))
 				.as("an entry-bound sort key need not become an emitted kernel column")
@@ -218,7 +218,13 @@ class LmdbNativeOrderedKernelTierQuoteTest {
 				.isTrue();
 		SlotPlan composed = new JoinPlan(fixture.input.children[0], fixture.input.children[1]);
 		assertThat(LmdbNativeKernelExecution.orderedRowsMayStream(composed, 0L, new int[] { 0 }))
-				.as("the cheap gate must leave uncertain composed shapes to lowering")
+				.as("a produced composed sort key requires the same non-resumable order operator")
+				.isFalse();
+		assertThat(LmdbNativeKernelExecution.orderedRowsMayStream(composed, 1L, new int[] { 0 }))
+				.as("an entry-bound composed key leaves the delegated rows resumable")
+				.isTrue();
+		assertThat(LmdbNativeKernelExecution.orderedRowsMayStream(composed, 0L, new int[] { 3 }))
+				.as("a missing composed sort key adds no emitted ordering column")
 				.isTrue();
 	}
 

@@ -1166,8 +1166,13 @@ final class LmdbPackedCostModel
 		}
 	}
 
+	/** The selection for storage counts: they describe this query's snapshot even when that is no longer current. */
 	private LmdbFrontierReadSelection qualifiedReadSelection() {
-		return mappedReadCurrent() ? readSelection : LmdbFrontierReadSelection.UNAVAILABLE;
+		return mappedReadCurrent() || readSelection.matchesSource(frontierStatementSource)
+				&& executionSnapshotEpoch.isPresent()
+				&& readSelection.countsSnapshot(executionSnapshotEpoch.getAsLong())
+						? readSelection
+						: LmdbFrontierReadSelection.UNAVAILABLE;
 	}
 
 	LmdbPhysicalCostObjective physicalCostObjective(boolean qualified) {

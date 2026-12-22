@@ -22,11 +22,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
-import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
@@ -35,19 +35,23 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-/** The real shared ledger may be full while this replay still owns reclaimable resident payload. */
+/** The real shared ledger may be full while this replay still owns its payload. A replay never gives payload up. */
 class NativeReplayProducerAdmissionTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
-	private static final String PAYLOAD = "x".repeat(8192);
+	/** The replay compresses large labels. This one cannot shrink, so its full size stays charged to the ledger. */
+	private static final String PAYLOAD = new Random(42L).ints(8192, 0x4E00, 0xA000)
+			.collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
+			.toString();
 
 	@Test
-	void builderSpillsResidentPayloadBeforeRefusingASecondProducerAuthority() {
-		assertSecondProducerAdmission(true);
+	void builderAdmitsASecondProducerAuthorityBesideItsPayload() {
+		assertSecondProducerAdmission(16_384L, true);
 	}
 
-	@Test
-	void builderRefusalWithoutSpillWorkspaceIsTerminalAndPreservesCleanup() {
-		assertSecondProducerAdmission(false);
+	@ParameterizedTest(name = "free bytes={0}")
+	@ValueSource(longs = { 4608L, 1024L })
+	void builderRefusalOfASecondProducerAuthorityIsTerminalAndPreservesCleanup(long freeBytes) {
+		assertSecondProducerAdmission(freeBytes, false);
 	}
 
 	@Test
@@ -276,11 +280,11 @@ class NativeReplayProducerAdmissionTest {
 		Throwable denied = null;
 		NativeResultCursor unexpected = null;
 		try (var ledger = memory.openQuery();
-				var replay = new NativeResultReplay(new NativeResultRow.Schema("count"), null, token, ledger,
-						1048576L)) {
+				var replay = new NativeResultReplay(new NativeResultRow.Schema("count"), null, token, ledger)) {
 			replay.append(NativeResultRow.fromBindingSet(binding(PAYLOAD)));
 			replay.finish();
-			assertFalse(replay.spilled(), "the real large payload remains resident before reader pressure");
+			assertTrue(ledger.usedBytes() > PAYLOAD.length(),
+					"the real large payload remains in query memory before reader pressure");
 			try (NativeResultCursor first = replay.cursor();
 					var pressure = ledger.reserve(ledger.maxBytes() - ledger.usedBytes() - 128L,
 							new LmdbQueryMemoryManager.Reclaimable() {
@@ -328,7 +332,7 @@ class NativeReplayProducerAdmissionTest {
 		assertTrue(unexpected == null);
 	}
 
-	private static void assertSecondProducerAdmission(boolean spillFits) {
+	private static void assertSecondProducerAdmission(long freeBytes, boolean fits) {
 		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
 		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "1048576");
 		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(65536L, 65536L);
@@ -358,7 +362,7 @@ class NativeReplayProducerAdmissionTest {
 		NativeGroupIteration group = new NativeGroupIteration(source, SlotPlan.empty(), layout, new int[0],
 				new AggregateSpec[] { AggregateSpec.star("count") }, false, EmptyBindingSet.getInstance(), null, null,
 				false, null);
-		RuntimeException cleanup = spillFits ? null : new RuntimeException("second producer close");
+		RuntimeException cleanup = fits ? null : new RuntimeException("second producer close");
 		Producer firstRows = new Producer(first, PAYLOAD, null), secondRows = new Producer(second, "tail", cleanup);
 		try (var ledger = memory.openQuery();
 				NativeReplayBindingList.Builder builder = new NativeReplayBindingList.Builder(group, ledger)) {
@@ -367,16 +371,15 @@ class NativeReplayProducerAdmissionTest {
 			assertEquals(1, firstRows.closes);
 			assertEquals(0, firstResource.closes);
 			assertTrue(ledger.usedBytes() > PAYLOAD.length(), "the large first payload is resident before pressure");
-			// 4608 bytes admits the actual 4096-byte writer plus the tiny second row, but cannot admit the
-			// second producer's >5KiB real owner array/table. The local replay cap still has ample space.
-			long freeBytes = spillFits ? 4608L : 1024L;
+			// Every variant admits the tiny second row. The second producer's real owner array needs more than
+			// 5 KiB, which only the largest variant has. The payload already held cannot fund it.
 			try (var pressure = ledger.reserve(ledger.maxBytes() - ledger.usedBytes() - freeBytes, null)) {
 				assertNotNull(pressure, "ordinary independent query state creates the shared-ledger pressure");
 				long beforeSecond = ledger.usedBytes();
-				if (spillFits) {
+				if (fits) {
 					builder.drain(secondRows);
-					assertTrue(ledger.usedBytes() < beforeSecond,
-							"with no other reclaimer registered, releasing resident replay payload funds authority admission");
+					assertTrue(ledger.usedBytes() - beforeSecond > 4608L,
+							"the second authority is charged beside the payload that stays in query memory");
 					assertFalse(second.isClosed());
 					assertEquals(0, secondResource.closes);
 					List<BindingSet> result = builder.finish();
@@ -385,10 +388,10 @@ class NativeReplayProducerAdmissionTest {
 					group.close();
 					assertEquals(pressure.bytes(), ledger.usedBytes(), "all replay rows/readers/source handles retire");
 				} else {
-					QueryEvaluationException failure = assertThrows(QueryEvaluationException.class,
+					NativeResultReplay.MemoryRefusal failure = assertThrows(NativeResultReplay.MemoryRefusal.class,
 							() -> builder.drain(secondRows));
-					assertTrue(failure.getMessage().contains("memory"),
-							"the exact ledger admission is the initiating failure");
+					assertEquals("Result replay producer authority refused by query memory ledger",
+							failure.getMessage(), "the exact ledger admission is the initiating failure");
 					assertEquals(1, failure.getSuppressed().length);
 					assertSame(cleanup, failure.getSuppressed()[0]);
 					assertEquals(1, secondRows.position, "consumed input is never retried");

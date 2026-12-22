@@ -522,6 +522,7 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 		final AtomicInteger probes;
 		final Object identity;
 		LongFunction<Value> readValue = id -> SimpleValueFactory.getInstance().createIRI("urn:packed-quote:" + id);
+		Runnable beforeWindowPlanning;
 		Supplier<LmdbQueryMemoryManager.Reservation> reserveOnParallelOpen;
 		private LmdbQueryMemoryManager.Reservation pressure;
 
@@ -564,7 +565,9 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 
 				@Override
 				public NativeAdjacency adjacency(long predicate, boolean bySubject) {
-					return predicate == 1L || predicate == 2L ? new OneToOneAdjacency(predicate, bySubject) : null;
+					return predicate == 1L || predicate == 2L
+							? new OneToOneAdjacency(predicate, bySubject, beforeWindowPlanning)
+							: null;
 				}
 
 				@Override
@@ -664,7 +667,7 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 		}
 	}
 
-	private record OneToOneAdjacency(long predicate, boolean bySubject)
+	private record OneToOneAdjacency(long predicate, boolean bySubject, Runnable beforeWindowPlanning)
 			implements NativeLmdbQuerySource.NativeAdjacency {
 		@Override
 		public long find(long key) {
@@ -695,6 +698,14 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 		@Override
 		public boolean supportsKeyEnumeration() {
 			return true;
+		}
+
+		@Override
+		public long estimatedWorkBeforeKey(long ordinal) {
+			if (beforeWindowPlanning != null) {
+				beforeWindowPlanning.run();
+			}
+			return ordinal;
 		}
 
 		@Override

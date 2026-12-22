@@ -16,10 +16,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
-import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -33,13 +31,13 @@ class NativeProvenanceTableBudgetTest {
 		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(2048L, 2048L);
 		try (var ledger = memory.openQuery();
 				var replay = new NativeResultReplay(new NativeResultRow.Schema(), null,
-						new NativeCancellationToken(), ledger, 65536L)) {
+						new NativeCancellationToken(), ledger)) {
 			var tracked = BindingSetOrigin.with(new MapBindingSet(),
 					BindingSetOrigin.of(EmptyBindingSet.getInstance()));
-			QueryEvaluationException failure = assertThrows(QueryEvaluationException.class,
+			NativeResultReplay.MemoryRefusal failure = assertThrows(NativeResultReplay.MemoryRefusal.class,
 					() -> replay.append(NativeResultRow.fromBindingSet(tracked)),
 					"first publication must fund three backing tables, capture workspace and the exact tracked descriptor");
-			assertTrue(failure.getMessage().contains("Result provenance"));
+			assertEquals("Result replay provenance refused by query memory ledger", failure.getMessage());
 			assertEquals(0L, ledger.usedBytes(),
 					"failed admission releases owner and all preflight/table reservations");
 			assertThrows(IllegalStateException.class, replay::finish, "a refused descriptor cannot be published later");
@@ -52,7 +50,7 @@ class NativeProvenanceTableBudgetTest {
 		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(2048L, 2048L);
 		try (var ledger = memory.openQuery();
 				var replay = new NativeResultReplay(new NativeResultRow.Schema(), null,
-						new NativeCancellationToken(), ledger, 65536L)) {
+						new NativeCancellationToken(), ledger)) {
 			replay.append(NativeResultRow.fromBindingSet(EmptyBindingSet.getInstance()));
 			replay.finish();
 			try (var reader = replay.cursor()) {
@@ -68,7 +66,7 @@ class NativeProvenanceTableBudgetTest {
 		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(8192L, 8192L);
 		try (var ledger = memory.openQuery();
 				var replay = new NativeResultReplay(new NativeResultRow.Schema(), null,
-						new NativeCancellationToken(), ledger, 65536L)) {
+						new NativeCancellationToken(), ledger)) {
 			var tracked = BindingSetOrigin.with(new MapBindingSet(),
 					BindingSetOrigin.of(EmptyBindingSet.getInstance()));
 			replay.append(NativeResultRow.fromBindingSet(tracked));

@@ -153,6 +153,7 @@ class LmdbNativeFanOutFactsTest {
 		private final java.util.Map<Long, Stats> bySubject = new java.util.HashMap<>();
 		private final java.util.Map<Long, Stats> byObject = new java.util.HashMap<>();
 		private boolean adjacencyServed;
+		private IndexAccessProfile indexes;
 
 		StatsSource(long entries) {
 			this.entries = entries;
@@ -174,12 +175,21 @@ class LmdbNativeFanOutFactsTest {
 			return this;
 		}
 
+		/** The index prefixes this source offers; without a profile no index serves any binding. */
+		StatsSource indexes(IndexAccessProfile profile) {
+			this.indexes = profile;
+			return this;
+		}
+
 		private Stats stats(long predicate, boolean bySubject) {
 			return (bySubject ? this.bySubject : byObject).get(predicate);
 		}
 
 		@Override
 		public IndexAccessProfile indexAccessProfile() {
+			if (indexes != null) {
+				return indexes;
+			}
 			int[][] prefixes = new int[StatementOrder.values().length + 1][16];
 			for (int[] prefixRow : prefixes) {
 				Arrays.fill(prefixRow, -1);

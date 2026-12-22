@@ -120,6 +120,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.MaterializeTupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EvidenceGuarantee;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierEvidenceBundle;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.BuiltinFunctionErrors;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
@@ -237,8 +238,7 @@ final class PackedPlanMaterializer {
 		case PackedRelOp.DIFFERENCE -> new Difference(
 				relation(query, recipe, relChild(query, recipe, nodeId, 0)),
 				relation(query, recipe, relChild(query, recipe, nodeId, 1)));
-		case PackedRelOp.LEFT_JOIN -> new LeftJoin(relation(query, recipe, relChild(query, recipe, nodeId, 0)),
-				relation(query, recipe, relChild(query, recipe, nodeId, 1)), scalarNullable(query, payloadId));
+		case PackedRelOp.LEFT_JOIN -> leftJoin(query, recipe, nodeId, payloadId);
 		case PackedRelOp.SINGLETON_SET -> new SingletonSet();
 		case PackedRelOp.ZERO_LENGTH_PATH -> zeroLengthPath(query, payloadId);
 		case PackedRelOp.ARBITRARY_LENGTH_PATH -> arbitraryLengthPath(query, recipe, nodeId);
@@ -291,6 +291,18 @@ final class PackedPlanMaterializer {
 			}
 		}
 		return result;
+	}
+
+	/**
+	 * The packed query holds a filter of the optional side that reads left bindings as the condition of the join. Such
+	 * a filter runs only for a matching right row, so a condition that can fail the query must keep waiting for one.
+	 */
+	private static LeftJoin leftJoin(PackedQuery query, PackedPlanRecipe recipe, int nodeId, int payloadId) {
+		LeftJoin join = new LeftJoin(relation(query, recipe, relChild(query, recipe, nodeId, 0)),
+				relation(query, recipe, relChild(query, recipe, nodeId, 1)), scalarNullable(query, payloadId));
+		join.setConditionRequiresMatch(
+				join.hasCondition() && !BuiltinFunctionErrors.areRowLocal(join.getCondition()));
+		return join;
 	}
 
 	static void applyLogicalScope(TupleExpr result, int sourceFlags) {

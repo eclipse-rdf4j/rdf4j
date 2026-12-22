@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.collection.factory.api.CollectionFactory;
@@ -25,31 +26,46 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
+import org.eclipse.rdf4j.query.algebra.AggregateFunctionCall;
+import org.eclipse.rdf4j.query.algebra.AggregateOperator;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
+import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Exists;
+import org.eclipse.rdf4j.query.algebra.Extension;
+import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
+import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Now;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.AdaptiveFilterEvaluationStep;
@@ -60,11 +76,14 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionB
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeJoinOrdering;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.OrderComparator;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
+import org.eclipse.rdf4j.query.parser.sparql.aggregate.CustomAggregateFunctionRegistry;
+import org.eclipse.rdf4j.query.parser.sparql.aggregate.CustomAggregateNAryFunctionRegistry;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDistinctOrderMarker;
@@ -72,6 +91,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbEvaluationStrategy;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPartitionedDistinctSteps;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPreparedFilterOutcome;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 
 /**
  * Evaluation strategy that opportunistically replaces safe LMDB-local basic graph patterns with a native ID/slot
@@ -103,6 +123,7 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 
 	static final String SCOPE_RESTRICTION_PROPERTY = "rdf4j.lmdb.nativeScopeRestriction.enabled";
 
+	private final NativeLmdbQuerySource hostingSource;
 	private final NativeLmdbQuerySource nativeSource;
 	private final boolean nativeEnabled;
 	private final boolean forceRootGeneric;
@@ -130,6 +151,128 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	/** The enclosing generic join owns this temporary input hint only while its children are prepared. */
 	private final ThreadLocal<NativeUniformValuesJoin.Hint> scopedUniformValues = new ThreadLocal<>();
 	private final ScopedValue<ScopeRestrictionBoundaries> scopeRestrictionBoundaries = ScopedValue.newInstance();
+	private final ScopedValue<RootAdmission> rootAdmission = ScopedValue.newInstance();
+
+	private enum LabeledScope {
+		NONE,
+		SINGLE_EXTENSION,
+		/**
+		 * Only one ORDER key uses labels. The native sort stage compiles each key on its own, and a value compiled on
+		 * its own keeps its labels to itself, so two keys that use labels need the ordinary sort.
+		 */
+		SINGLE_ORDER_KEY,
+		UNPROVEN
+	}
+
+	private static final class RootAdmission extends NativeBindingAssignmentGuardStep.AssignmentCollector {
+		private final TupleExpr expression;
+		private final Dataset dataset;
+		private boolean hasOrder;
+		private boolean nullableDefaultContext;
+		/** The context variable of the query's only pattern, when its projection drops it and no operator reads it. */
+		private String hiddenDefaultContext;
+		private LmdbPreparedFunctions.TupleCalls tupleCalls = LmdbPreparedFunctions.TupleCalls.NONE;
+		private boolean insideService;
+		private boolean mayHaveLabeledEffects;
+		private LabeledScope labeledScope;
+		private boolean genericBridge;
+		private boolean guardedSelector;
+
+		private RootAdmission(TupleExpr expression, Dataset dataset) {
+			this.expression = expression;
+			this.dataset = dataset;
+			expression.visit(this);
+		}
+
+		@Override
+		public void meet(Order order) {
+			hasOrder = true;
+			super.meet(order);
+		}
+
+		@Override
+		public void meet(StatementPattern pattern) {
+			if (!nullableDefaultContext && pattern.getScope() == StatementPattern.Scope.DEFAULT_CONTEXTS) {
+				String name = TupleExprs.contextOnlyBindingName(pattern);
+				if (name != null && TupleExprs.canScanDefaultContext(pattern, dataset)) {
+					if (hidesContextAtOutput(pattern, name)) {
+						hiddenDefaultContext = name;
+					} else {
+						nullableDefaultContext = true;
+					}
+				}
+			}
+			super.meet(pattern);
+		}
+
+		/** A direct projection can drop the nullable slot before any operator can read or fill it. */
+		private boolean hidesContextAtOutput(StatementPattern pattern, String name) {
+			if (!(pattern.getParentNode() instanceof Projection projection) || projection.getArg() != pattern
+					|| projection.getProjectionContext() != null || projection.getInheritedGraphParameter() != null) {
+				return false;
+			}
+			for (var element : projection.getProjectionElemList().getElements()) {
+				if (name.equals(element.getName()) || name.equals(element.getProjectionAlias().orElse(null))
+						|| element.getSourceExpression() != null) {
+					return false;
+				}
+			}
+			// Keep the generic route across joins, subqueries and callbacks, including hidden inputs.
+			QueryModelNode child = projection;
+			while (child != expression) {
+				if (!(child.getParentNode() instanceof UnaryTupleOperator parent) || parent.getArg() != child
+						|| !(parent instanceof QueryRoot || parent instanceof Distinct || parent instanceof Reduced
+								|| parent instanceof Slice)) {
+					return false;
+				}
+				child = parent;
+			}
+			return true;
+		}
+
+		@Override
+		public void meet(Service service) {
+			boolean previous = insideService;
+			insideService = true;
+			try {
+				super.meet(service);
+			} finally {
+				insideService = previous;
+			}
+		}
+
+		@Override
+		public void meetOther(QueryModelNode node) {
+			if (node instanceof TupleFunctionCall call) {
+				tupleCalls = tupleCalls.include(call, insideService);
+			}
+			super.meetOther(node);
+		}
+
+		@Override
+		protected void meetNode(QueryModelNode node) {
+			mayHaveLabeledEffects = mayHaveLabeledEffects || node instanceof BlankNodeEffects.Provider
+					|| node instanceof BNodeGenerator || node instanceof FunctionCall
+					|| node instanceof TupleFunctionCall
+					|| node instanceof AggregateFunctionCall;
+			super.meetNode(node);
+		}
+
+		private LabeledScope labeledScope() {
+			if (!mayHaveLabeledEffects) {
+				return LabeledScope.NONE;
+			}
+			// Defer resolving extension effects until ORDER or a generic boundary needs them.
+			if (labeledScope == null) {
+				labeledScope = analyzeLabeledScope(expression);
+			}
+			return labeledScope;
+		}
+
+		private boolean hasLabeledEffects() {
+			return labeledScope() != LabeledScope.NONE;
+		}
+	}
 
 	NativeValuePositionAnalysis valuePositionSnapshot() {
 		NativeValuePositionAnalysis scoped = scopedValuePositions.get();
@@ -247,7 +390,10 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 		NativeLmdbQuerySource extracted = extractNativeSource(tripleSource);
 		// legacy stores without canonical language tags can hold two ids for one RDF term, so every id-keyed
 		// native path could diverge from the generic engine there — decline them entirely
-		this.nativeSource = extracted != null && extracted.hasCanonicalIds() ? extracted : null;
+		this.hostingSource = extracted != null && extracted.hasCanonicalIds() ? extracted : null;
+		this.nativeSource = hostingSource != null && usesNativeValueFactory(tripleSource, hostingSource)
+				? hostingSource
+				: null;
 		this.nativeEnabled = nativeEnabled;
 		this.requireExactOrigins = requireExactOrigins;
 		this.forceRootGeneric = Boolean.getBoolean("rdf4j.lmdb.nativeQueryEngine.forceRootGeneric");
@@ -616,6 +762,15 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 
 	@Override
 	protected QueryEvaluationStep precompileTupleExpr(TupleExpr expr, QueryEvaluationContext context) {
+		QueryEvaluationStep step = precompileWithScopeRestrictions(expr, context);
+		if (expr.getParentNode() instanceof Join join && join.getLeftArg() == expr
+				&& join.getRightArg() instanceof Service && GenericRootPlan.usesInvocationTime(context)) {
+			return GenericRootPlan.carryInvocation(step);
+		}
+		return step;
+	}
+
+	private QueryEvaluationStep precompileWithScopeRestrictions(TupleExpr expr, QueryEvaluationContext context) {
 		if (nativeEnabled && nativeSource != null && !forceRootGeneric && !scopeRestrictionBoundaries.isBound()
 				&& AdaptiveFilterEvaluationStep.includesScopeRestrictionRegion(context)) {
 			GraphJoinOptimization mode = getQueryExecutionPolicy().graphJoinOptimization();
@@ -626,6 +781,28 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 			}
 		}
 		return precompileAtValuePositions(expr, context);
+	}
+
+	@Override
+	protected QueryEvaluationStep prepare(TupleFunctionCall call, QueryEvaluationContext context) {
+		return prepareResolvedTupleFunction(call, context, LmdbPreparedFunctions.resolveRequired(call));
+	}
+
+	@Override
+	@InternalUseOnly
+	protected QueryValueEvaluationStep prepare(Now node, QueryEvaluationContext context) {
+		return GenericRootPlan.usesInvocationTime(context) ? GenericRootPlan.invocationTime()
+				: super.prepare(node, context);
+	}
+
+	@Override
+	public QueryValueEvaluationStep precompile(ValueExpr expr, QueryEvaluationContext context) {
+		// Preserve the public EvaluationStrategy contract while recording scalar callbacks compiled by LMDB.
+		QueryValueEvaluationStep prepared = super.precompile(expr, context);
+		if (rootAdmission.isBound() && prepared.blankNodeEffects().usesSolutionOccurrence()) {
+			rootAdmission.get().genericBridge = true;
+		}
+		return prepared;
 	}
 
 	private QueryEvaluationStep precompileAtValuePositions(TupleExpr expr, QueryEvaluationContext context) {
@@ -691,12 +868,18 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 						nativeSource);
 				if (nativeLeaf != null) {
 					return new NativeExactOriginStep(nativeLeaf,
-							new NativeSemanticOriginStep(expr, context, this, nativeSource), admission);
+							new NativeSemanticOriginStep(expr, context, this,
+									NativeRootPipeline.invocationSource(nativeSource, this, context)),
+							admission);
 				}
 			}
 			// Composite primitive rows have no actual branch/failed-BIND origin carrier. Preserve their semantic
 			// operators before consumption, recursively admitting only children with the same exact capability.
-			return super.precompileTupleExpr(expr, context);
+			// A retained root that reads NOW still needs a fresh time per execution, which only its host supplies.
+			return nativeEnabled && hostingSource != null && expr instanceof QueryRoot
+					&& NativeTupleFacts.containsQueryScopedState(expr)
+							? hostGenericRoot(expr, context, this, "exact-origin")
+							: super.precompileTupleExpr(expr, context);
 		}
 		if (nativeEnabled && nativeSource != null) {
 			if (keepsScopeRestrictionBoundary(expr)) {
@@ -724,6 +907,9 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 					return fullRowOriginBoundary(expr, aggregateStep, context, admission);
 				}
 			}
+		} else if (nativeEnabled && hostingSource != null && expr instanceof QueryRoot) {
+			// A custom factory requires generic operators, but a retained root still needs a fresh NOW per execution.
+			return hostGenericRoot(expr, context, this, "custom-value-factory");
 		}
 		return super.precompileTupleExpr(expr, context);
 	}
@@ -731,14 +917,31 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	/** Generic hosts also observe the exact authority of independently admitted, projection-less native children. */
 	private QueryEvaluationStep fullRowOriginBoundary(TupleExpr expression, QueryEvaluationStep step,
 			QueryEvaluationContext context, NativeExactOriginStep.Admission admission) {
-		if (!(step instanceof NativeRowsStep) || NativeBGPOrigin.hasProjection(expression)) {
+		// An assignment guard forwards the primitive rows of the step it protects.
+		QueryEvaluationStep rows = step instanceof NativeBindingAssignmentGuardStep guard ? guard.compiledNativeStep()
+				: step;
+		if (!(rows instanceof NativeRowsStep) || NativeBGPOrigin.hasProjection(expression)) {
 			return step;
 		}
 		LmdbNativeEvaluationStrategy semantic = exactOriginView(nativeSource);
 		return admission != null
-				? new NativeExactOriginStep(step, new NativeSemanticOriginStep(expression, context, this, nativeSource),
+				? new NativeExactOriginStep(step,
+						new NativeSemanticOriginStep(expression, context, this,
+								NativeRootPipeline.invocationSource(nativeSource, this, context)),
 						admission)
-				: semantic.precompileRuntimeSubtree(expression, context);
+				: semantic.precompileForOwner(expression, context, this, true);
+	}
+
+	/** Prepares an argument that {@code owner}'s native plan runs in the ordinary evaluator, in its compilation. */
+	QueryEvaluationStep precompileArgument(TupleExpr expr, QueryEvaluationContext context,
+			LmdbNativeEvaluationStrategy owner) {
+		return super.precompileForOwner(expr, context, owner, false);
+	}
+
+	/** An argument like that of {@link #precompileArgument}, but prepared by the evaluation; null if not measured. */
+	Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> lateArgument(TupleExpr expr,
+			LmdbNativeEvaluationStrategy owner) {
+		return super.lateSubtreeForOwner(expr, owner);
 	}
 
 	private boolean keepsScopeRestrictionBoundary(TupleExpr expr) {
@@ -866,33 +1069,95 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	 * ValuesPlan on an empty store). The gate keeps only the native proposals away from provably empty sources; the
 	 * host itself always runs, so no root query is ever silently hard-declined. In default mode the hosted generic step
 	 * is today's generic compilation, whose per-child recursion re-enters this strategy's {@code precompile} and keeps
-	 * claiming interior native fragments exactly as before.
+	 * claiming interior native fragments except when labelled blank-node effects require one generic occurrence scope.
 	 */
 	private QueryEvaluationStep compileHostedPlan(TupleExpr expr, QueryEvaluationContext context,
 			boolean finalTupleResult) {
+		RootAdmission admission = forceRootGeneric ? null : new RootAdmission(expr, context.getDataset());
+		// Sorting transports completed bindings. Any label lookups must remain inside one BIND stage or one sort key.
+		boolean labeledOrderScope = admission != null && admission.hasOrder
+				&& admission.labeledScope() == LabeledScope.UNPROVEN;
+		boolean nullableContextScope = admission != null && admission.nullableDefaultContext;
 		LmdbNativeAggregateCompiler.CompileOutcome outcome;
 		// Taken before compilation, which may rewrite the expression in place (see NativeExactOriginStep.Admission).
-		NativeExactOriginStep.Admission admission = NativeExactOriginStep.admit(expr);
+		NativeExactOriginStep.Admission originAdmission = NativeExactOriginStep.admit(expr);
 		if (forceRootGeneric) {
 			outcome = LmdbNativeAggregateCompiler.CompileOutcome.unsupported("forceRootGeneric");
+		} else if (labeledOrderScope) {
+			outcome = LmdbNativeAggregateCompiler.CompileOutcome.unsupported("labeled-order-scope");
+		} else if (nullableContextScope) {
+			outcome = LmdbNativeAggregateCompiler.CompileOutcome.unsupported("native-binding-assignment-scope");
 		} else if (keepsScopeRestrictionBoundary(expr)) {
 			outcome = LmdbNativeAggregateCompiler.CompileOutcome.unsupported("scope-restriction");
 		} else if (!nativeSource.hasStatementsInSource()) {
 			outcome = LmdbNativeAggregateCompiler.CompileOutcome.unsupported("known-empty-source");
 		} else {
-			outcome = finalTupleResult
-					? LmdbNativeAggregateCompiler.compileFinalTupleResult(expr, context, this, nativeSource)
-					: LmdbNativeAggregateCompiler.compileRoot(expr, context, this, nativeSource);
+			if (admission.hiddenDefaultContext != null) {
+				QueryEvaluationStep scan = compileWithoutHiddenContext(expr, context, admission.hiddenDefaultContext,
+						finalTupleResult);
+				if (scan != null) {
+					return scan;
+				}
+			}
+			outcome = ScopedValue.where(rootAdmission, admission)
+					.call(() -> finalTupleResult
+							? LmdbNativeAggregateCompiler.compileFinalTupleResult(expr, context, this, nativeSource)
+							: LmdbNativeAggregateCompiler.compileRoot(expr, context, this, nativeSource));
 		}
 		if (outcome.isSupported()) {
-			return fullRowOriginBoundary(expr, outcome.step(), context, admission);
+			return fullRowOriginBoundary(expr, outcome.step(), context, originAdmission);
 		}
-		// forceRootGeneric compiles through the claim-suppressed view so every lazy runtime precompile callback from
-		// generic operators lands on it; default mode keeps today's generic compilation, whose recursion re-enters
-		// this strategy and preserves the interior native fragment claims.
-		LmdbNativeEvaluationStrategy hostCompiler = forceRootGeneric ? genericOnlyView() : this;
-		GenericRootPlan hosted = new GenericRootPlan(hostCompiler.genericPrecompile(expr, context),
-				outcome.hostReason(), expr);
+		// A declined root with labels needs one label table across all its generic operators and callbacks.
+		// Suppress interior native claims, which would create a second table for the same solution occurrence.
+		LmdbNativeEvaluationStrategy hostCompiler = forceRootGeneric || labeledOrderScope || nullableContextScope
+				|| "bind-target-occupied".equals(outcome.reason())
+				|| "bind-target-physical-result".equals(outcome.reason())
+				|| admission.hasLabeledEffects() ? genericOnlyView() : this;
+		return hostGenericRoot(expr, context, hostCompiler, outcome.hostReason());
+	}
+
+	/**
+	 * Compiles a query over one pattern whose context variable no operator reads on a copy without the variable. The
+	 * default graph leaves the variable unbound, which the native physical grammar cannot represent for a runtime
+	 * selector; without the variable the same scan returns the same rows, one per matching graph.
+	 *
+	 * @return null when the copy has no native plan
+	 */
+	private QueryEvaluationStep compileWithoutHiddenContext(TupleExpr expr, QueryEvaluationContext context,
+			String contextName, boolean finalTupleResult) {
+		TupleExpr copy = expr.clone();
+		// Both correspondences are positional, so they are recorded before the variable is removed.
+		NativeGraphFusion.linkLogicalOrigins(expr, copy);
+		NativeValuePositionAnalysis positions = copyValuePositions(expr, copy);
+		copy.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(StatementPattern pattern) {
+				pattern.replaceChildNode(pattern.getContextVar(), null);
+			}
+		});
+		var outcome = ScopedValue.where(rootAdmission, new RootAdmission(copy, context.getDataset()))
+				.call(() -> withValuePositions(positions,
+						() -> finalTupleResult
+								? LmdbNativeAggregateCompiler.compileFinalTupleResult(copy, context, this, nativeSource)
+								: LmdbNativeAggregateCompiler.compileRoot(copy, context, this, nativeSource)));
+		if (!outcome.isSupported()) {
+			return null;
+		}
+		var step = new NativeHiddenContextStep(outcome.step(), contextName,
+				() -> hostGenericRoot(expr, context, this, "supplied-default-context"));
+		if (LmdbNativeExplain.recordsExecutionPaths(expr)) {
+			LmdbNativeExplain.mark(expr, outcome.kind(), step.nativePhysicalPlan());
+		}
+		return step;
+	}
+
+	private QueryEvaluationStep hostGenericRoot(TupleExpr expr, QueryEvaluationContext context,
+			LmdbNativeEvaluationStrategy hostCompiler, String reason) {
+		NativeLmdbQuerySource invocationSource = NativeTupleFacts.containsQueryScopedState(expr) ? hostingSource : null;
+		if (nativeSource == null && invocationSource == null) {
+			return super.precompileTupleExpr(expr, context);
+		}
+		GenericRootPlan hosted = new GenericRootPlan(expr, context, hostCompiler, invocationSource, reason, this);
 		LmdbNativeAggregateCompiler.HOSTED_GENERIC.incrementAndGet();
 		if (LmdbNativeExplain.recordsExecutionPaths(expr)) {
 			LmdbNativeExplain.mark(expr, LmdbNativeExplain.KIND_GENERIC_HOSTED, hosted.nativePhysicalPlan());
@@ -901,11 +1166,160 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 		return hosted;
 	}
 
+	LmdbPreparedFunctions.TupleCalls tupleCalls(TupleExpr expr) {
+		if (rootAdmission.isBound()) {
+			RootAdmission admission = rootAdmission.get();
+			if (admission.expression == expr) {
+				return admission.tupleCalls;
+			}
+			if (admission.tupleCalls == LmdbPreparedFunctions.TupleCalls.NONE) {
+				for (QueryModelNode ancestor = expr.getParentNode(); ancestor != null; ancestor = ancestor
+						.getParentNode()) {
+					if (ancestor == admission.expression) {
+						return LmdbPreparedFunctions.TupleCalls.NONE;
+					}
+				}
+			}
+		}
+		return LmdbPreparedFunctions.tupleCalls(expr);
+	}
+
+	NativeBindingAssignmentGuardStep.AssignmentCollector assignmentCandidates(TupleExpr expr) {
+		if (rootAdmission.isBound()) {
+			RootAdmission admission = rootAdmission.get();
+			if (admission.expression == expr) {
+				return admission;
+			}
+		}
+		// Function pinning or GRAPH lowering can produce another tree with different assignment identities.
+		return NativeBindingAssignmentGuardStep.collectAssignments(expr);
+	}
+
+	void recordGenericLabelBridge(QueryModelNode subtree) {
+		if (rootAdmission.isBound()) {
+			RootAdmission admission = rootAdmission.get();
+			admission.genericBridge = admission.genericBridge || analyzeLabeledScope(subtree) != LabeledScope.NONE;
+		}
+	}
+
+	void recordGuardedSelector() {
+		if (rootAdmission.isBound()) {
+			rootAdmission.get().guardedSelector = true;
+		}
+	}
+
+	boolean hasUnsafeLabeledRoot() {
+		if (!rootAdmission.isBound()) {
+			return false;
+		}
+		RootAdmission admission = rootAdmission.get();
+		// A single sort key with labels is the recorded bridge itself: nothing native shares its labels.
+		boolean unsafeBridge = admission.genericBridge && admission.labeledScope() != LabeledScope.SINGLE_ORDER_KEY;
+		return unsafeBridge || admission.guardedSelector && admission.hasLabeledEffects();
+	}
+
+	private static LabeledScope analyzeLabeledScope(QueryModelNode expr) {
+		class LabelFinder extends AbstractQueryModelVisitor<RuntimeException> {
+			/** The Extension or the OrderElem that uses every label seen so far. */
+			private QueryModelNode owner;
+			private boolean unproven;
+
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				unproven |= BlankNodeEffects.of(node).usesSolutionOccurrence();
+				if (node instanceof TupleFunctionCall call && call.getURI() != null) {
+					unproven |= BlankNodeEffects.of(LmdbPreparedFunctions.resolve(call)).usesSolutionOccurrence();
+				}
+				if (node instanceof AggregateFunctionCall call && call.getIRI() != null) {
+					var unary = CustomAggregateFunctionRegistry.getInstance().get(call.getIRI());
+					var nAry = CustomAggregateNAryFunctionRegistry.getInstance().get(call.getIRI());
+					Object selected = call.getArguments().size() == 1 && unary.isPresent() ? unary.get()
+							: nAry.orElse(null);
+					unproven |= BlankNodeEffects.of(selected).usesSolutionOccurrence();
+				}
+				super.meetNode(node);
+			}
+
+			@Override
+			public void meet(BNodeGenerator node) {
+				if (node.getNodeIdExpr() != null && !unproven) {
+					QueryModelNode user = labelOwner(node);
+					unproven = user == null || owner != null && owner != user;
+					owner = user;
+				}
+				super.meet(node);
+			}
+
+			@Override
+			public void meet(FunctionCall node) {
+				var function = QueryEvaluationUtility.resolveFunction(node).orElse(null);
+				unproven |= QueryEvaluationUtility.functionEffects(node, function).usesSolutionOccurrence();
+				super.meet(node);
+			}
+
+		}
+		LabelFinder labels = new LabelFinder();
+		expr.visit(labels);
+		if (labels.unproven) {
+			return LabeledScope.UNPROVEN;
+		}
+		if (labels.owner == null) {
+			return LabeledScope.NONE;
+		}
+		// The labels must belong to one stage of the root row stream. Keep the existing execution boundary when
+		// that stream comes from an effectful producer such as an asynchronous SERVICE.
+		boolean sortKey = labels.owner instanceof OrderElem;
+		UnaryTupleOperator stage = (UnaryTupleOperator) (sortKey ? labels.owner.getParentNode() : labels.owner);
+		TupleExpr input = stage.getArg();
+		boolean confined = hasOnlyRowModifiersAbove(stage, expr)
+				&& !QueryEvaluationUtility.hasUnpinnedFunctions(input) && QueryEvaluationUtility.isRepeatable(input);
+		if (!confined) {
+			return LabeledScope.UNPROVEN;
+		}
+		return sortKey ? LabeledScope.SINGLE_ORDER_KEY : LabeledScope.SINGLE_EXTENSION;
+	}
+
+	/** The Extension or ORDER key whose own expression contains the generator, or null for any other place. */
+	private static QueryModelNode labelOwner(BNodeGenerator generator) {
+		QueryModelNode parent = generator.getParentNode();
+		while (parent instanceof ValueExpr && !(parent instanceof AggregateOperator || parent instanceof TupleExpr)) {
+			parent = parent.getParentNode();
+		}
+		if (generator.getClass() != BNodeGenerator.class) {
+			return null;
+		}
+		if (parent instanceof ExtensionElem element && element.getParentNode() instanceof Extension extension
+				&& extension.getClass() == Extension.class) {
+			return extension;
+		}
+		return parent instanceof OrderElem && parent.getParentNode() instanceof Order order
+				&& order.getClass() == Order.class ? parent : null;
+	}
+
+	/** No operator on this argument path can supply additional input bindings to the stage. */
+	static boolean hasOnlyRowModifiersAbove(UnaryTupleOperator stage, QueryModelNode root) {
+		QueryModelNode child = stage;
+		while (child != root) {
+			if (!(child.getParentNode() instanceof UnaryTupleOperator parent) || parent.getArg() != child
+					|| TupleExprs.isVariableScopeChange(parent)) {
+				return false;
+			}
+			Class<?> operator = parent.getClass();
+			if (operator != QueryRoot.class && operator != Projection.class && operator != Order.class
+					&& operator != Slice.class && operator != Distinct.class && operator != Reduced.class
+					&& operator != Filter.class && operator != Extension.class) {
+				return false;
+			}
+			child = parent;
+		}
+		return true;
+	}
+
 	@Override
 	protected QueryEvaluationStep prepare(Slice node, QueryEvaluationContext context) {
 		if (nativeEnabled && nativeSource != null && NativeRootPipeline.requiresEagerSliceInput(node)) {
 			// A lazily opened native fragment could hide the argument's eager failure behind the zero limit.
-			return genericOnlyView().genericPrecompile(node, context);
+			return genericOnlyView().precompileOperator(node, context, this);
 		}
 		if (!nativeEnabled || nativeSource == null || keepsScopeRestrictionBoundary(node)
 				|| keepsGraphRestrictionBoundary(node, context) || !node.hasLimit() && !node.hasOffset()) {
@@ -997,6 +1411,17 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	@Override
 	public org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.BatchCorrelatedJoinProvider batchCorrelatedJoinProvider() {
 		return !requireExactOrigins && nativeEnabled && nativeSource != null ? LmdbNativeAccumulateJoin.INSTANCE : null;
+	}
+
+	/**
+	 * Prepares the ordinary operator of an expression that {@code owner} is compiling and tracks itself, unlike the
+	 * separate runtime subtree of {@link #genericPrecompile}.
+	 */
+	QueryEvaluationStep precompileOperator(TupleExpr expr, QueryEvaluationContext context,
+			LmdbNativeEvaluationStrategy owner) {
+		return AdaptiveFilterEvaluationStep.isPlanningContext(context)
+				? super.precompileGenericOperator(expr, context, owner)
+				: genericPrecompile(expr, context);
 	}
 
 	QueryEvaluationStep genericPrecompile(TupleExpr expr, QueryEvaluationContext context) {
@@ -1359,6 +1784,14 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 						work.countLookups(), group.getGroupElements().size(), true,
 						LmdbAdjacencyAggregatePlan.enabled() && LmdbAdjacencyRootCounter.hasCanonicalBacking(source),
 						work.reducerVisitsFloor());
+	}
+
+	private static boolean usesNativeValueFactory(TripleSource tripleSource, NativeLmdbQuerySource source) {
+		// Keep the engine's direct scalar evaluators for its standard factories. The generic path invokes a
+		// factory supplied by a Sail extension through the same TripleSource that the extension provided.
+		ValueFactory factory = tripleSource.getValueFactory();
+		return factory == SimpleValueFactory.getInstance()
+				|| factory != null && factory.getClass() == ValueStore.class && factory == source.idSpace();
 	}
 
 	private static NativeLmdbQuerySource extractNativeSource(TripleSource tripleSource) {

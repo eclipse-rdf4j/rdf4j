@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
@@ -293,7 +294,7 @@ class NativeCompositeOriginBoundaryTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void actualComponentRowsRetainPerRowEventsThroughResidentOrSpilledReplay(boolean spill) {
+	void actualComponentRowsRetainPerRowEventsThroughReplayOrAreRefusedBySmallLedger(boolean refused) {
 		List<Statement> data = new ArrayList<>();
 		for (int i = 0; i < 12; i++) {
 			data.add(NativeCompositeOriginFixture.VF.createStatement(NativeCompositeOriginFixture.iri("long" + i),
@@ -310,36 +311,50 @@ class NativeCompositeOriginBoundaryTest {
 				EmptyBindingSet.getInstance(), false);
 		assertEquals(12, expected.size());
 		var compiled = nativeStrategy(source, true).precompile(root);
-		var memory = LmdbQueryMemoryManager.createForTesting(4L << 20, 4L << 20);
+		long ledgerBytes = refused ? 16_384L : 4L << 20;
+		var memory = LmdbQueryMemoryManager.createForTesting(ledgerBytes, ledgerBytes);
 		var context = new NativeExecutionContext();
 		try (context; var ledger = memory.openQuery()) {
 			NativeResultRow.Schema replaySchema = new NativeResultRow.Schema("s", "o", "v");
-			try (NativeResultReplay replay = new NativeResultReplay(replaySchema,
-					context, context.cancellation(), ledger, spill ? 16_384L : 1L << 20)) {
-				try (NativeResultCursor producer = NativeResultSteps.open(compiled, EmptyBindingSet.getInstance())) {
-					replay.retainProducerAuthority(producer);
-					for (NativeResultRow row; (row = producer.next()) != null;) {
-						BindingSet semanticRow = row.toBindingSet();
-						Set<String> names = Set.copyOf(semanticRow.getBindingNames());
-						assertEquals(semanticRow.hasBinding("v") ? Set.of("s", "o", "v") : Set.of("s", "o"), names,
-								"each produced RDF row has only the expected semantic bindings before schema normalization");
-						replay.append(NativeResultRow.fromBindingSet(replaySchema, semanticRow));
+			try (NativeResultReplay replay = new NativeResultReplay(replaySchema, context, context.cancellation(),
+					ledger)) {
+				if (refused) {
+					var refusal = assertThrows(NativeResultReplay.MemoryRefusal.class,
+							() -> appendComponentRows(compiled, replaySchema, replay));
+					assertEquals("Result replay row refused by query memory ledger", refusal.getMessage());
+					assertThrows(IllegalStateException.class, replay::finish, "a refused result cannot be published");
+					assertEquals(0L, ledger.usedBytes(), "a refused replay leaves no claim before its owner closes it");
+				} else {
+					appendComponentRows(compiled, replaySchema, replay);
+					replay.finish();
+					for (int pass = 0; pass < 2; pass++) {
+						List<BindingSet> actual = new ArrayList<>();
+						try (NativeResultCursor reader = replay.cursor()) {
+							for (NativeResultRow row; (row = reader.next()) != null;)
+								actual.add(row.toBindingSet());
+						}
+						assertRows(expected, actual);
 					}
-				}
-				replay.finish();
-				assertEquals(spill, replay.spilled());
-				for (int pass = 0; pass < 2; pass++) {
-					List<BindingSet> actual = new ArrayList<>();
-					try (NativeResultCursor reader = replay.cursor()) {
-						for (NativeResultRow row; (row = reader.next()) != null;)
-							actual.add(row.toBindingSet());
-					}
-					assertRows(expected, actual);
 				}
 			}
 			assertEquals(0L, ledger.usedBytes());
 		}
+		assertEquals(0L, memory.usedBytes());
 		assertEquals(source.opened, source.closed);
+	}
+
+	private static void appendComponentRows(QueryEvaluationStep compiled, NativeResultRow.Schema replaySchema,
+			NativeResultReplay replay) {
+		try (NativeResultCursor producer = NativeResultSteps.open(compiled, EmptyBindingSet.getInstance())) {
+			replay.retainProducerAuthority(producer);
+			for (NativeResultRow row; (row = producer.next()) != null;) {
+				BindingSet semanticRow = row.toBindingSet();
+				Set<String> names = Set.copyOf(semanticRow.getBindingNames());
+				assertEquals(semanticRow.hasBinding("v") ? Set.of("s", "o", "v") : Set.of("s", "o"), names,
+						"each produced RDF row has only the expected semantic bindings before schema normalization");
+				replay.append(NativeResultRow.fromBindingSet(replaySchema, semanticRow));
+			}
+		}
 	}
 
 	@ParameterizedTest
@@ -620,7 +635,7 @@ class NativeCompositeOriginBoundaryTest {
 		Projection projection = new Projection(new SingletonSet(), new ProjectionElemList(new ProjectionElem("v")));
 		try (var input = new CloseableIteratorIteration<BindingSet>(List.of(source).iterator());
 				var rows = new ProjectionIterator(projection, input, parent,
-						new QueryEvaluationContext.Minimal((Dataset) null), Set.of("v"))) {
+						new QueryEvaluationContext.Minimal((Dataset) null))) {
 			BindingSet result = rows.next();
 			assertFalse(rows.hasNext());
 			return result;

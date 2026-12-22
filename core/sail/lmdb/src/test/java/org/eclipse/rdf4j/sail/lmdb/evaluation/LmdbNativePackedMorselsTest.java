@@ -257,6 +257,50 @@ class LmdbNativePackedMorselsTest {
 	}
 
 	@Test
+	void additiveCountCanSplitOneNeighborWithManyContexts() throws Exception {
+		System.setProperty(LmdbNativePackedMorsels.ROWS_PROPERTY, "1");
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var source = (NativeLmdbQuerySource) dataset;
+			var layout = new NativeSlotLayout(Map.of("value", 0), null);
+			layout.freeze(List.of("value"));
+			var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+			assertTrue(LmdbNativeAggregateCompiler.initializeRow(row, row.base, source, layout));
+			var vf = repository.getValueFactory();
+			var pattern = new PatternPlan(Term.constant(source.idOf(vf.createIRI(EX, "s0"))),
+					Term.constant(source.idOf(vf.createIRI(EX, "named"))), Term.slot(0), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, 3);
+			var input = new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]);
+			var counts = new AggregateSpec[] { AggregateSpec.star("n") };
+			int[] groups = { 0 };
+			long before = LmdbNativePackedMorsels.MORSELS.get();
+			var owner = new NativeGroupIteration(source, input, row.layout, groups, counts, false, row.base, null,
+					null, false, null);
+			try (owner) {
+				assertTrue(LmdbNativePackedMorsels.eligible(input, row));
+				var plan = LmdbNativePackedFtree.Planner.planForMorsels(input, row, groups, 2);
+				assertNotNull(plan);
+				try (var runtime = LmdbNativePackedFtree.Runtime.open(plan, row)) {
+					assertNotNull(runtime);
+					assertTrue(runtime.roots instanceof LmdbNativePackedFtree.RunRootProducer,
+							() -> runtime.roots.getClass().getSimpleName());
+					var morsels = runtime.planRootMorsels(1);
+					assertNotNull(morsels);
+					assertEquals(3, morsels.ranges.size);
+				}
+				var result = LmdbNativePackedMorsels.tryAggregate(input, row, groups, counts, owner, null);
+				assertNotNull(result);
+				assertEquals(1, result.size());
+				assertEquals("3", result.getFirst().getValue("n").stringValue());
+				assertEquals(3L, LmdbNativePackedMorsels.MORSELS.get() - before,
+						"each count-only partial owns one context of the same neighbor");
+			} finally {
+				owner.aggContext.close();
+				row.memoryScope.close();
+			}
+		}
+	}
+
+	@Test
 	void exhaustedTaskBudgetDeclinesBothPackedMorselQuotes() throws Exception {
 		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
 			var source = (NativeLmdbQuerySource) dataset;

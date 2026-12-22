@@ -139,6 +139,27 @@ class LmdbNativeAggregateCompositionTest {
 	}
 
 	@Test
+	void terminalSumPreservesAliasAndBoundFilterAfterDistinctWindow() {
+		String query = """
+				SELECT (SUM(?amount) AS ?total) {
+				  { SELECT DISTINCT ?number {
+				    { VALUES ?number { 3 3 4 4 5 6 } }
+				    UNION { VALUES ?number { 3 999 } }
+				  } OFFSET 1 LIMIT 2 }
+				  BIND(?number AS ?amount)
+				  FILTER(?amount > ?floor)
+				}
+				""";
+		// The slice contains 4 and 5. Filtering before slicing or losing the entry binding would change the sum.
+		List<BindingSet> expected = evaluate(query, false, null, 4);
+		assertThat(expected).hasSize(1);
+		assertThat(((Literal) expected.getFirst().getValue("total")).longValue()).isEqualTo(5);
+		long publications = NativeLazyResultReplay.PUBLICATIONS.get();
+		assertThat(evaluate(query, true, "nestedLoop", 4)).containsExactlyElementsOf(expected);
+		assertThat(NativeLazyResultReplay.PUBLICATIONS.get()).isEqualTo(publications);
+	}
+
+	@Test
 	void distinctSubqueryFeedsGroupedArithmeticAndOptionalWithoutReplay() {
 		assertSinglePassQuery(distinctGroupedArithmetic(EX + "missing"), GROUPS);
 	}
@@ -179,9 +200,9 @@ class LmdbNativeAggregateCompositionTest {
 		String query = sum("VALUES ?copy { 1 2 } OPTIONAL { " + GROUPED + " }");
 		List<BindingSet> expected = evaluate(query, false, null);
 		assertThat(((Literal) expected.getFirst().getValue("total")).longValue()).isEqualTo(4094);
-		long spills = NativeLazyResultReplay.SPILLS.get();
+		long publications = NativeLazyResultReplay.PUBLICATIONS.get();
 		assertThat(evaluate(query, true, "nestedLoop")).containsExactlyElementsOf(expected);
-		assertThat(NativeLazyResultReplay.SPILLS.get()).isGreaterThan(spills);
+		assertThat(NativeLazyResultReplay.PUBLICATIONS.get()).isGreaterThan(publications);
 	}
 
 	@Test
@@ -269,10 +290,11 @@ class LmdbNativeAggregateCompositionTest {
 		assertThat(((Literal) scalar.getValue("total")).longValue()).isEqualTo(total);
 		assertThat(((Literal) scalar.getValue("measured")).longValue()).isEqualTo(measured);
 		assertThat(((Literal) scalar.getValue("rows")).longValue()).isEqualTo(rows);
-		long spills = NativeLazyResultReplay.SPILLS.get();
+		long publications = NativeLazyResultReplay.PUBLICATIONS.get();
 		assertThat(evaluate(query, true, "nestedLoop")).containsExactlyElementsOf(expected);
-		assertThat(NativeLazyResultReplay.SPILLS.get()).as("the boundary's sub-select is replayed once for %s", query)
-				.isEqualTo(spills + 1);
+		assertThat(NativeLazyResultReplay.PUBLICATIONS.get())
+				.as("the boundary's sub-select is replayed once for %s", query)
+				.isEqualTo(publications + 1);
 
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
@@ -311,9 +333,10 @@ class LmdbNativeAggregateCompositionTest {
 		assertThat(((Literal) scalar.getValue("total")).longValue()).isEqualTo(total);
 		assertThat(((Literal) scalar.getValue("measured")).longValue()).isEqualTo(measured);
 		assertThat(((Literal) scalar.getValue("rows")).longValue()).isEqualTo(rows);
-		long spills = NativeLazyResultReplay.SPILLS.get();
+		long publications = NativeLazyResultReplay.PUBLICATIONS.get();
 		assertThat(evaluate(query, true, "nestedLoop")).containsExactlyElementsOf(expected);
-		assertThat(NativeLazyResultReplay.SPILLS.get()).as("the owned child does not publish replay").isEqualTo(spills);
+		assertThat(NativeLazyResultReplay.PUBLICATIONS.get()).as("the owned child does not publish replay")
+				.isEqualTo(publications);
 
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
@@ -389,11 +412,11 @@ class LmdbNativeAggregateCompositionTest {
 		List<BindingSet> expected = evaluate(query, false, null);
 		assertThat(expected).hasSize(1);
 		assertThat(((Literal) expected.getFirst().getValue("total")).longValue()).isEqualTo(total);
-		long spills = NativeLazyResultReplay.SPILLS.get();
+		long publications = NativeLazyResultReplay.PUBLICATIONS.get();
 		assertThat(evaluate(query, true, forced)).containsExactlyElementsOf(expected);
-		assertThat(NativeLazyResultReplay.SPILLS.get())
+		assertThat(NativeLazyResultReplay.PUBLICATIONS.get())
 				.as("subquery results are opened once without replay for %s", query)
-				.isEqualTo(spills);
+				.isEqualTo(publications);
 	}
 
 	/** The boundary route of a refused sub-select: the same rows as the ordinary evaluator and `replays` replays. */
@@ -401,11 +424,11 @@ class LmdbNativeAggregateCompositionTest {
 		List<BindingSet> expected = evaluate(query, false, null);
 		assertThat(expected).hasSize(1);
 		assertThat(((Literal) expected.getFirst().getValue("total")).longValue()).isEqualTo(total);
-		long spills = NativeLazyResultReplay.SPILLS.get();
+		long publications = NativeLazyResultReplay.PUBLICATIONS.get();
 		assertThat(evaluate(query, true, forced)).containsExactlyElementsOf(expected);
-		assertThat(NativeLazyResultReplay.SPILLS.get())
+		assertThat(NativeLazyResultReplay.PUBLICATIONS.get())
 				.as("the boundary's sub-select is replayed %s times for %s", replays, query)
-				.isEqualTo(spills + replays);
+				.isEqualTo(publications + replays);
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
 			if (forced != null) {
@@ -416,9 +439,16 @@ class LmdbNativeAggregateCompositionTest {
 	}
 
 	private List<BindingSet> evaluate(String query, boolean nativeEvaluation, String forced) {
+		return evaluate(query, nativeEvaluation, forced, null);
+	}
+
+	private List<BindingSet> evaluate(String query, boolean nativeEvaluation, String forced, Integer floor) {
 		System.setProperty(NATIVE, Boolean.toString(nativeEvaluation));
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+			if (floor != null) {
+				prepared.setBinding("floor", connection.getValueFactory().createLiteral(floor.intValue()));
+			}
 			if (forced != null) {
 				prepared.setForcedLmdbExecutionStrategy(forced);
 			}

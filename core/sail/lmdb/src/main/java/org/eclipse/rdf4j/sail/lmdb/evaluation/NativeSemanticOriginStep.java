@@ -35,7 +35,7 @@ final class NativeSemanticOriginStep implements QueryEvaluationStep {
 
 	NativeSemanticOriginStep(TupleExpr expression, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source) {
-		this(expression, context, strategy, source, GenericSubplanDescriptor.create(expression, strategy), null);
+		this(expression, context, strategy, source, GenericSubplanDescriptor.createWhole(expression, strategy), null);
 	}
 
 	/** Internal unit view shares a compile-time pinned root; its worker preparation still owns a fresh AST. */
@@ -84,7 +84,7 @@ final class NativeSemanticOriginStep implements QueryEvaluationStep {
 		if (enclosingProjection) {
 			// genericContext(structural, compiler) guarantees this query-scoped view while preserving every
 			// structural binding/GRAPH/substitution accessor and the actual shared NOW/BNODE services.
-			scoped = ((EvaluationScopedQueryEvaluationContext) scoped).withEnclosingProjection();
+			scoped = ((EvaluationScopedQueryEvaluationContext) scoped).withEnclosingProjection(true);
 		}
 		return new Prepared(evaluation, descriptor.precompileRuntimeSubtree(template, compiler, scoped));
 	}

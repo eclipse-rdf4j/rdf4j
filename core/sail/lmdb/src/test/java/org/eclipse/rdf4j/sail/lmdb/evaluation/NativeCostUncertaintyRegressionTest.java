@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTe
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.row;
 
 import java.nio.file.Path;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -83,30 +84,64 @@ class NativeCostUncertaintyRegressionTest {
 	}
 
 	@Test
-	void anIncompletePlaceholderRetainsUnknownWorkAndFallbackExpectation() {
+	void anIncompletePlaceholderKeepsItsWorkUnknown() {
 		LmdbNativeCostVector zero = LmdbNativeCostVector.zero();
 		LmdbNativeStrategyProposal<String> proposal = new LmdbNativeStrategyProposal<>(() -> "x",
 				LmdbNativeWork.UNKNOWN, "termDomain", () -> {
 				});
 		proposal.withIncompletePhysicalWork(NativePhysicalWorkQuote.of(zero, zero, 0D), "unpriced input");
-		LmdbNativeCostVector quoted = LmdbNativeStrategyProposal.quote(proposal, LmdbNativeWork.between(0D, 2_000D))
-				.forSlice(-1D);
+		LmdbNativeCostVector quoted = LmdbNativeStrategyProposal.quote(proposal).forSlice(-1D);
 		assertThat(quoted.high(Feature.SCANNED_ROW)).isInfinite();
-		assertThat(quoted.expected(Feature.SCANNED_ROW)).isPositive();
+		assertThat(quoted.expected(Feature.SCANNED_ROW)).isNaN();
+	}
+
+	@Test
+	void anUnpricedIrIntervalRetainsTheUnitsOfItsExecutionTier() {
+		try (var proposal = new LmdbNativeStrategyProposal<>(() -> "answer", LmdbNativeWork.between(10D, 100D),
+				LmdbNativeWork.ZERO, 1D, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED, () -> {
+				})) {
+			for (var vector : List.of(LmdbNativeStrategyProposal.quote(proposal).total(),
+					proposal.directTimingQuote().quote().total())) {
+				assertThat(vector.low(Feature.INTERPRETED_ROW)).isEqualTo(10D);
+				assertThat(vector.high(Feature.INTERPRETED_ROW)).isEqualTo(100D);
+				assertThat(vector.expected(Feature.INTERPRETED_ROW)).isNaN();
+				assertThat(vector.high(Feature.SCANNED_ROW)).isZero();
+			}
+		}
+	}
+
+	@Test
+	void anExecutableEstimateSurvivesAnUncertifiedPhysicalCeiling() {
+		var modeled = LmdbNativeCostQuote.streaming(
+				LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 5D, 30D, 50D), 1D);
+		try (var proposal = new LmdbNativeStrategyProposal<>(() -> "answer", LmdbNativeWork.UNKNOWN, "producer",
+				() -> {
+				})) {
+			proposal.withCostQuote(modeled)
+					.withIncompletePhysicalWork(
+							new NativePhysicalWorkQuote(modeled, NativePhysicalWorkEvidence.complete()),
+							"the producer did not certify its physical ceiling");
+
+			var price = LmdbNativeStrategyProposal.quote(proposal).total();
+			assertThat(price.low(Feature.SCANNED_ROW)).isEqualTo(5D);
+			assertThat(price.expected(Feature.SCANNED_ROW)).isEqualTo(30D);
+			assertThat(price.high(Feature.SCANNED_ROW)).isInfinite();
+		}
 	}
 
 	@Test
 	void incompletePartialWorkRetainsItsProvedFloorAndUsefulEstimate() {
 		LmdbNativeCostVector zero = LmdbNativeCostVector.zero();
-		LmdbNativeCostVector partial = LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 5D, 30D, 50D);
+		LmdbNativeCostVector partial = LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 5D, 30D, 50D)
+				.plus(LmdbNativeCostVector.point(Feature.DECODED_ROW, 8D));
 		LmdbNativeStrategyProposal<String> proposal = new LmdbNativeStrategyProposal<>(() -> "x",
 				LmdbNativeWork.UNKNOWN, "partial", () -> {
 				});
 		proposal.withIncompletePhysicalWork(NativePhysicalWorkQuote.of(zero, partial, 0D), "unpriced input");
-		LmdbNativeCostVector quoted = LmdbNativeStrategyProposal.quote(proposal, LmdbNativeWork.between(0D, 2_000D))
-				.forSlice(-1D);
+		LmdbNativeCostVector quoted = LmdbNativeStrategyProposal.quote(proposal).forSlice(-1D);
 		assertThat(quoted.low(Feature.SCANNED_ROW)).isEqualTo(5D);
-		assertThat(quoted.expected(Feature.SCANNED_ROW)).isGreaterThanOrEqualTo(30D);
+		assertThat(quoted.expected(Feature.SCANNED_ROW)).isNaN();
+		assertThat(quoted.expected(Feature.DECODED_ROW)).isEqualTo(8D);
 		assertThat(quoted.high(Feature.SCANNED_ROW)).isInfinite();
 	}
 

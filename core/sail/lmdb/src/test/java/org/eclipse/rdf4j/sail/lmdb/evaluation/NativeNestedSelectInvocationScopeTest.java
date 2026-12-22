@@ -111,6 +111,31 @@ class NativeNestedSelectInvocationScopeTest {
 		assertParity(parse(query), data(), input(frame, B), typed, 1L, empty, true, false);
 	}
 
+	@ParameterizedTest(name = "filtered top one, frame={0}, typed={1}")
+	@MethodSource("topOneFrames")
+	void filteredNestedTopOneJoinsOuterCompatibilityAfterGroupingAndLimit(String frame, boolean typed) {
+		String query = "SELECT ?result WHERE { { SELECT ?s (COUNT(*) AS ?result) WHERE { " + BODY
+				+ " } GROUP BY ?s ORDER BY ?s LIMIT 1 } FILTER(?result > 0) }";
+		boolean empty = frame.equals("UNTRACKED") || frame.equals("LOCAL");
+		assertParity(parse(query), data(), input(frame, B), typed, 1L, empty, true, false);
+	}
+
+	@ParameterizedTest(name = "filtered summary collision, frame={0}, matching={1}, typed={2}")
+	@MethodSource("summaryCollisions")
+	void filteredSummaryIsComparedWithTheInvocationAsAnRdfValue(String frame, boolean matching, boolean typed) {
+		MapBindingSet mapping = new MapBindingSet();
+		mapping.addBinding("cat", VF.createLiteral(matching ? "urn:aburn:ab" : "urn:acurn:ac"));
+		BindingSet input = switch (frame) {
+		case "UNTRACKED" -> mapping;
+		case "UNKNOWN" -> BindingSetOrigin.with(mapping, BindingSetOrigin.of(EmptyBindingSet.getInstance()));
+		case "LOCAL" -> BindingSetOrigin.produced(mapping, Set.of("cat"));
+		default -> BindingSetOrigin.requestInput(mapping);
+		};
+		String query = "SELECT (STRLEN(?cat) AS ?result) WHERE { { SELECT (GROUP_CONCAT(?o; SEPARATOR='') AS ?cat) "
+				+ "WHERE { " + BODY + " } } FILTER(STRLEN(?cat) > 0) }";
+		assertParity(parse(query), data(), input, typed, 12L, !matching && !frame.equals("REQUEST"), true, false);
+	}
+
 	@ParameterizedTest(name = "lowered GRAPH, typed={0}")
 	@ValueSource(booleans = { false, true })
 	void aSuppliedPrivateGraphStillCrossesTheIndependentSelectBoundary(boolean typed) {

@@ -246,8 +246,8 @@ record LmdbComposedBatchProgram(String shape, List<Leg> leaves, List<String> col
 	}
 
 	static LmdbNativeRowCatalog.Operations operations(LmdbNativeCostVector vector, double outputs, double peak) {
-		return new LmdbNativeRowCatalog.Operations(vector.expected(Feature.SCANNED_ROW),
-				vector.expected(Feature.INDEX_SEEK),
+		return new LmdbNativeRowCatalog.Operations(vector.expectedSourceReads(),
+				vector.expectedPositionedLookups(),
 				vector.expected(Feature.OPEN), vector.expected(Feature.INTERPRETED_ROW),
 				vector.expected(Feature.HASH_BUILD_ROW),
 				vector.expected(Feature.HASH_PROBE), 0d, outputs, 0d, peak);

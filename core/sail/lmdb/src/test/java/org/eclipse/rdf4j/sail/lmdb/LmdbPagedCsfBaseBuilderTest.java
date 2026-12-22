@@ -148,6 +148,9 @@ class LmdbPagedCsfBaseBuilderTest {
 			assertThat(keys.keyCount()).isEqualTo(2);
 			assertThat(keys.keyAt(0)).isEqualTo(id(1, 10));
 			assertThat(keys.keyAt(1)).isEqualTo(id(1, 12));
+			assertThat(keys.quadsBeforeKey(0)).isZero();
+			assertThat(keys.quadsBeforeKey(1)).isEqualTo(2);
+			assertThat(keys.quadsBeforeKey(2)).isEqualTo(3);
 			assertThat(base.findRunByOrdinal(id(1, 999), 0, predicate, null))
 					.isEqualTo(LmdbInMemoryAdjacencyIndex.NOT_FOUND);
 		}

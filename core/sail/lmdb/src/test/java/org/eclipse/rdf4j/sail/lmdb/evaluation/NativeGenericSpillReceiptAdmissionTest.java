@@ -80,7 +80,7 @@ class NativeGenericSpillReceiptAdmissionTest {
 		try (Fixture fixture = new Fixture(directory)) {
 			BindingSet original = frame(kind, new Object());
 			NativeRowsStep rows = fixture.compile();
-			SyntheticValueSource evaluation = SyntheticValueSource.forEvaluation(rows.source);
+			SyntheticValueSource evaluation = fixture.openQuery(rows);
 			try (NativeExecutionContext owner = evaluation.executionContext();
 					var active = SyntheticValueSource.attachEvaluation(evaluation)) {
 				owner.initializeQueryBase(original);
@@ -137,7 +137,7 @@ class NativeGenericSpillReceiptAdmissionTest {
 			BindingSet restored = spill(original);
 			assertSpilledAuthority(original, restored, FrameKind.LOCAL_ONLY);
 			NativeRowsStep rows = fixture.compile();
-			SyntheticValueSource evaluation = SyntheticValueSource.forEvaluation(rows.source);
+			SyntheticValueSource evaluation = fixture.openQuery(rows);
 			try (NativeExecutionContext owner = evaluation.executionContext();
 					var active = SyntheticValueSource.attachEvaluation(evaluation)) {
 				int before = fixture.source.operations.get();
@@ -164,7 +164,7 @@ class NativeGenericSpillReceiptAdmissionTest {
 		}
 		try (Fixture fixture = new Fixture(directory)) {
 			NativeRowsStep rows = fixture.compile();
-			SyntheticValueSource evaluation = SyntheticValueSource.forEvaluation(rows.source);
+			SyntheticValueSource evaluation = fixture.openQuery(rows);
 			try (NativeExecutionContext owner = evaluation.executionContext();
 					var active = SyntheticValueSource.attachEvaluation(evaluation)) {
 				owner.initializeQueryBase(original);
@@ -323,6 +323,16 @@ class NativeGenericSpillReceiptAdmissionTest {
 			Projection projection = new Projection(pattern,
 					new ProjectionElemList(new ProjectionElem("s"), new ProjectionElem("o")), false);
 			query = new QueryRoot(projection);
+		}
+
+		/**
+		 * An evaluation of the fixture's query, opened by another step of that query. The step under test is its child:
+		 * the step that opened an evaluation would start a new one when it is entered again.
+		 */
+		SyntheticValueSource openQuery(NativeRowsStep rows) {
+			PlanValueCatalog catalog = assertInstanceOf(SyntheticValueSource.class, rows.source).catalog;
+			return new SyntheticValueSource(source, catalog, rows.strategy.getQueryExecutionPolicy(), context)
+					.forEvaluation();
 		}
 
 		NativeRowsStep compile() {

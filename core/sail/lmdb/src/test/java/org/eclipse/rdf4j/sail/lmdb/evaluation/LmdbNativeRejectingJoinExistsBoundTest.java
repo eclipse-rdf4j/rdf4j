@@ -291,13 +291,26 @@ class LmdbNativeRejectingJoinExistsBoundTest {
 					new FilterPlan(pairs, ignored -> false, 0));
 			PatternPlan flag = pattern(source, 1, FLAG, 2, source.flagRows);
 			var finite = flagDomain(source, flag, new long[] { VALUE, iri(7201) });
-			double assured = LmdbNativeWork.chain(new SlotPlan[] { pairs, finite }, 2, row, 0L).estimatedWork();
+			double assured = LmdbNativeWork.chain(new SlotPlan[] { pairs, finite }, 2, row, 0L).estimatedWork()
+					- LmdbNativeWork.expectedWork(pairs, row, 0L);
+			double unboundReads = LmdbNativeCostVectors.plan(finite, row, 0L, Feature.INTERPRETED_ROW)
+					.high(Feature.SCANNED_ROW);
+			assertThat(unboundReads).as("an unbound lookup can read every accepted FLAG row")
+					.isGreaterThanOrEqualTo(source.acceptedFlagRows);
 			for (SlotPlan prefix : List.of(undef, optional)) {
 				assertThat(SlotPlan.assuredMask(prefix) & flag.producedMask()).isZero();
 				var plan = new MultiJoinPlan(new SlotPlan[] { prefix, finite }, new MaskedFilter[0]);
-				assertThat(LmdbNativeWork.chain(plan.children, 2, row, 0L).estimatedWork())
-						.as("the prefix can leave its lookup subject unbound")
-						.isGreaterThan(assured);
+				assertThat(LmdbNativeWork.chain(plan.children, 2, row, 0L).estimatedWork()
+						- LmdbNativeWork.expectedWork(prefix, row, 0L))
+								.as("the expected lookups follow the likely binding of each prefix row")
+								.isEqualTo(assured);
+				var quote = LmdbNativeCostVectors.plan(plan, row, 0L, Feature.INTERPRETED_ROW);
+				double prefixRows = LmdbNativeCostVectors.rowBounds(prefix, row, 0L).high();
+				assertThat(prefixRows).isEqualTo(2D);
+				assertThat(quote.high(Feature.SCANNED_ROW))
+						.as("the prefix can leave its lookup subject unbound on each of its rows")
+						.isGreaterThanOrEqualTo(prefixRows * unboundReads);
+				int before = source.recordReads;
 				int count = 0;
 				try (RowCursor cursor = plan.open(row)) {
 					while (cursor.next()) {
@@ -305,6 +318,8 @@ class LmdbNativeRejectingJoinExistsBoundTest {
 					}
 				}
 				assertThat(count).isEqualTo(prefix == undef ? 201 : 200);
+				assertThat((double) (source.recordReads - before)).as("the ceiling covers what the cursor really reads")
+						.isLessThanOrEqualTo(quote.high(Feature.SCANNED_ROW));
 				assertThat(row.boundMask()).isZero();
 			}
 		} finally {

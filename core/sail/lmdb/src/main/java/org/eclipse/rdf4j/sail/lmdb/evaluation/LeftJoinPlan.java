@@ -83,11 +83,55 @@ final class LeftJoinPlan implements SlotPlan {
 				lexicalCondition, lexicalConditionMask);
 	}
 
+	/** Dynamic problem bindings are hidden from the left arm, except explicit correlated scope inputs. */
+	long leftBoundMask(RowState row, long boundMask) {
+		return boundMask & ~problemMask(lexicalProblemSlots, row, boundMask);
+	}
+
+	/** The first right probe restores the operator-entry problem values alongside the left result. */
+	long rightBoundMask(long boundMask) {
+		return boundMask | left.producedMask();
+	}
+
+	/** A failed first probe clears only the hidden problem bindings, retaining the other left outputs. */
+	long retryBoundMask(RowState row, long boundMask) {
+		return rightBoundMask(boundMask) & ~problemMask(lexicalProblemSlots, row, boundMask);
+	}
+
+	boolean hasIndependentRetry(RowState row, long boundMask) {
+		return problemMask(lexicalProblemSlots, row, boundMask) != 0L;
+	}
+
+	/** A cardinality-based miss expectation; the separate retry bound still admits a miss on every left row. */
+	double retryFraction(RowState row, long boundMask) {
+		if (!hasIndependentRetry(row, boundMask)) {
+			return 0D;
+		}
+		double matches = LmdbNativeWork.rowsOut(right, row, rightBoundMask(boundMask));
+		return retryFraction(matches);
+	}
+
+	static double retryFraction(double matches) {
+		return Double.isFinite(matches) ? Math.max(0D, 1D - Math.min(1D, matches)) : 0D;
+	}
+
+	static long problemMask(int[] candidates, RowState row, long boundMask) {
+		if (candidates == null) {
+			return 0L;
+		}
+		long protectedMask = row != null && row.lexicalScopeDepth > 0 ? row.lexicalInputMask : 0L;
+		long problems = 0L;
+		for (int slot : candidates) {
+			problems |= 1L << slot;
+		}
+		return problems & boundMask & ~protectedMask;
+	}
+
 	@Override
 	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
 		if (lexicalSharedSlots != null || lexicalProblemSlots != null) {
 			// A lexical arm may eagerly materialize the right side, or hide and restore entry bindings before
-			// an additional independent probe. Its replay and spill work is not bounded by a single nested loop.
+			// an additional independent probe. Its replay work is not bounded by a single nested loop.
 			return LmdbNativeWork.UNKNOWN;
 		}
 		// The ordinary cursor can retain and replay right-side results rather than opening the complete right
@@ -100,14 +144,31 @@ final class LeftJoinPlan implements SlotPlan {
 
 	@Override
 	public double estimateRows(RowState row, long boundMask) {
-		double leftRows = LmdbNativeWork.rowsOut(left, row, boundMask);
-		if (Double.isNaN(leftRows)) {
-			return Double.NaN;
+		double exact = exactRows(row, boundMask);
+		if (Double.isFinite(exact)) {
+			return exact;
 		}
-		double rightPerProbe = LmdbNativeWork.rowsOut(right, row, boundMask | left.producedMask());
-		if (Double.isNaN(rightPerProbe)) {
-			return Double.NaN;
+		double leftRows = LmdbNativeWork.rowsOut(left, row, leftBoundMask(row, boundMask));
+		return Double.isNaN(leftRows) ? Double.NaN
+				: expectedRows(leftRows, LmdbNativeWork.rowsOut(right, row, rightBoundMask(boundMask)));
+	}
+
+	double expectedRows(RowState row, long boundMask, double leftRows, double rightPerProbe) {
+		double exact = exactRows(row, boundMask);
+		return Double.isFinite(exact) ? exact : expectedRows(leftRows, rightPerProbe);
+	}
+
+	private double exactRows(RowState row, long boundMask) {
+		if (lexicalSharedSlots == null && lexicalProblemSlots == null) {
+			var exact = LmdbNativeKeyedSelectivity.estimate(left, right, row, boundMask);
+			if (exact != null) {
+				return exact.leftRows();
+			}
 		}
+		return Double.NaN;
+	}
+
+	private static double expectedRows(double leftRows, double rightPerProbe) {
 		// Unlike an inner join, a left row with no match still emits once, so the multiplier is never below one.
 		double rows = leftRows * Math.max(1D, rightPerProbe);
 		return Double.isFinite(rows) ? rows : Double.NaN;
@@ -218,9 +279,10 @@ final class LexicalFrameLeftJoinCursor implements RowCursor {
 		this.problemSlots = new int[candidateProblemSlots.length];
 		this.problemValues = new long[candidateProblemSlots.length];
 		int count = 0;
+		long problemMask = LeftJoinPlan.problemMask(candidateProblemSlots, row, row.boundMask());
 		for (int slot : candidateProblemSlots) {
 			long value = row.slots[slot];
-			if (row.lexicalScopeDepth > 0 && (row.lexicalInputMask & 1L << slot) != 0L) {
+			if ((problemMask & 1L << slot) == 0L) {
 				// Correlated scope inputs are part of this OPTIONAL's semantic entry mapping. Hiding them would
 				// turn OPTIONAL inside EXISTS/LATERAL into an independent badly-designed OPTIONAL.
 				continue;
@@ -356,6 +418,7 @@ final class LexicalLeftJoinCursor implements RowCursor {
 	private final int[] sharedSlots;
 	private final int[] rightSlots;
 	private final NativeResultReplay rightRows;
+	private final NativeLazyResultReplay borrowedRows;
 	private NativeResultCursor right;
 	private int activeMark = -1;
 	private boolean haveLeft;
@@ -376,8 +439,21 @@ final class LexicalLeftJoinCursor implements RowCursor {
 			NativeBooleanFilter condition, RowState row) throws IOException {
 		this.row = row;
 		this.sharedSlots = sharedSlots;
-		this.rightSlots = slotsOf(rightPlan.producedMask());
-		this.rightRows = materializeRight(rightPlan);
+		NativeSubqueryPlan subquery = rightPlan instanceof NativeGraphPlan graph ? graph.replayPlan(row)
+				: rightPlan instanceof NativeSubqueryPlan plan ? plan : null;
+		if (subquery != null && subquery.independentOfOuterRow()
+				&& (row.boundMask() & rightPlan.producedMask()) == 0L
+				&& subquery.outSlots().length == Long.bitCount(rightPlan.producedMask())) {
+			// Without pre-bound output slots every solution survives the subquery's compatibility checks.
+			// Read its own physical column order, which may differ from the enclosing slot order.
+			rightSlots = subquery.outSlots();
+			borrowedRows = subquery.materializedSolutions(row);
+			rightRows = null;
+		} else {
+			rightSlots = slotsOf(rightPlan.producedMask());
+			rightRows = materializeRight(rightPlan);
+			borrowedRows = null;
+		}
 		try {
 			this.left = leftPlan.open(row);
 		} catch (IOException | RuntimeException | Error failure) {
@@ -400,8 +476,7 @@ final class LexicalLeftJoinCursor implements RowCursor {
 		// This replay belongs to the enclosing cursor. It must not retain a context whose source cleanup
 		// can itself be waiting for that cursor; external lexical readers retain their owners separately.
 		NativeResultReplay materialized = new NativeResultReplay(schema, context, row.cancellation,
-				row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()),
-				Math.max(8192L, NativeCountGroupStore.configuredMaxBytes()), false)
+				row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), false, NativeResultReplay.Mode.REQUIRED)
 						.resolvingStoreTermsWith(row.source);
 		int entryMark = row.mark();
 		try {
@@ -480,7 +555,7 @@ final class LexicalLeftJoinCursor implements RowCursor {
 					close();
 					return false;
 				}
-				right = rightRows.cursor();
+				right = borrowedRows == null ? rightRows.cursor() : borrowedRows.cursor(row.cancellation);
 				haveLeft = true;
 				matchedLeft = false;
 			}

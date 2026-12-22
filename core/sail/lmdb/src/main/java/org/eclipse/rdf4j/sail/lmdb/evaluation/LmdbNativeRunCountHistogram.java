@@ -361,6 +361,7 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 				if (splits == null || splits.length == 0) {
 					return null;
 				}
+				workers = reservation.limitTo(splits.length + 1);
 				NativeLmdbQuerySource.ParallelSource[] sources = source.openParallelSources(workers);
 				if (sources == null || sources.length < workers) {
 					closeAll(sources);
@@ -381,8 +382,11 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 					ConcurrentLinkedQueue<RangeWork> queue = new ConcurrentLinkedQueue<>();
 					if (adjacency) {
 						queue.add(new RangeWork(0, 1, false));
-						for (int first = 1; first < splits.length; first += ADJACENCY_STRIPE_RANGES) {
-							queue.add(new RangeWork(first, Math.min(splits.length, first + ADJACENCY_STRIPE_RANGES),
+						// Keep adjacent scans together, but retain several independent stripes per worker.
+						int stripe = Math.min(ADJACENCY_STRIPE_RANGES, Math.max(1,
+								(splits.length - 1) / (workers * LmdbNativeParallelPrefixRuns.RANGES_PER_WORKER)));
+						for (int first = 1; first < splits.length; first += stripe) {
+							queue.add(new RangeWork(first, Math.min(splits.length, first + stripe),
 									true));
 						}
 						queue.add(new RangeWork(splits.length, ranges, false));

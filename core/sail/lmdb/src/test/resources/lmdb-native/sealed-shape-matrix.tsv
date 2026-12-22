@@ -119,6 +119,9 @@ service: inside an exists	refused	NODE_CLASS:Service
 subselect: plain	sealed	
 subselect: distinct	sealed	
 subselect: ordered slice	sealed	
+subselect: sliced by a key it does not project	sealed	
+subselect: sliced by an optional key it does not project	sealed	
+subselect: the whole body, sliced by a key it does not project	sealed	
 subselect: with an optional inside	sealed	
 subselect: inside an optional	refused	PLAN_OPTIONAL
 subselect: inside an optional with a condition	refused	PLAN_RECIPE
@@ -225,8 +228,8 @@ path: negated property set inside a closure, variable endpoints	sealed
 subselect: around a closure with an optional inside	sealed	
 subselect: around a closure with a filter	sealed	
 subselect: around a closure, distinct above	sealed	
-subselect: around a closure, projected in another order	refused	PLAN_NOT_ROWS
-subselect: around a closure, a subset projected	refused	PLAN_NOT_ROWS
+subselect: around a closure, projected in another order	sealed	
+subselect: around a closure, a subset projected	sealed	
 subselect: around a closure in a constant graph	sealed	
 path: closures in the arms of a union, equal arms	sealed	
 path: closures in the arms of a union with a filter	refused	EXTENSION_SHAPE

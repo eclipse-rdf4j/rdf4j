@@ -50,6 +50,11 @@ final class LmdbOrderBlindTripleSource implements TripleSource {
 	}
 
 	@Override
+	public CloseableIteration<? extends Resource> getContextIDs() throws QueryEvaluationException {
+		return delegate.getContextIDs();
+	}
+
+	@Override
 	public Set<StatementOrder> getSupportedOrders(Resource subj, IRI pred, Value obj, Resource... contexts) {
 		return Set.of();
 	}

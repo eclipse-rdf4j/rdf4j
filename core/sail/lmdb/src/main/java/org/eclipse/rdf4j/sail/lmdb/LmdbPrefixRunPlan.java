@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.ExactWork;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 
 /**
  * Package-private description of a prefix-run scan over an LMDB statement index.
@@ -298,6 +299,21 @@ public final class LmdbPrefixRunPlan {
 
 	boolean rejectsEveryContext() {
 		return acceptedContexts != null && acceptedContexts.length == 0;
+	}
+
+	boolean excludesAll(ContextCatalog catalog, CursorCancellation cancellation) {
+		if (acceptedContexts == null) {
+			return namedContextsOnly && catalog.size() == 1;
+		}
+		for (long context : acceptedContexts) {
+			if (cancellation != null) {
+				cancellation.checkpoint();
+			}
+			if ((!namedContextsOnly || context != 0) && catalog.ordinalForRaw(context) >= 0) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	boolean acceptsContext(long context) {

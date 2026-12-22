@@ -14,16 +14,21 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CancellationSignal;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
@@ -58,8 +63,7 @@ public interface NativeLmdbQuerySource {
 
 	/** Poll the current native evaluation and speculative probe from an LMDB source operation. */
 	static void checkpointCancellation() {
-		NativeCancellationToken.checkCurrent();
-		LmdbNativeProbeDeadline.poll(0);
+		NativeCancellationToken.checkpoint();
 	}
 
 	/** Capture the active owner once when entering a native scan session. */
@@ -82,7 +86,8 @@ public interface NativeLmdbQuerySource {
 		LmdbNativeProbeDeadline deadline = LmdbNativeProbeDeadline.currentOrNull();
 		return token == null && deadline == null && countCancellation == CancellationSignal.NONE
 				? null
-				: new CursorCancellation(token, deadline, countCancellation);
+				: new CursorCancellation(token, deadline, countCancellation,
+						token == null ? null : token.memoryScope());
 	}
 
 	/** Delivers a wrapper's already-published local stop on the consuming thread. */
@@ -105,6 +110,7 @@ public interface NativeLmdbQuerySource {
 	/** Cancellation for native work and synchronous counts, including any private probe deadline. */
 	final class CursorCancellation {
 		private final NativeCancellationToken token;
+		private final LmdbNativeQueryMemoryScope memoryScope;
 		private final Thread workThread;
 		private final NativeCancellationToken.CursorWork work;
 		private final LmdbNativeProbeDeadline deadline;
@@ -113,14 +119,26 @@ public interface NativeLmdbQuerySource {
 		private volatile Runnable graphContinuationPoll;
 
 		private CursorCancellation(NativeCancellationToken token, LmdbNativeProbeDeadline deadline,
-				CancellationSignal countCancellation) {
+				CancellationSignal countCancellation, LmdbNativeQueryMemoryScope memoryScope) {
 			this.token = token;
+			this.memoryScope = memoryScope;
 			this.workThread = Thread.currentThread();
 			this.countCancellation = countCancellation;
 			this.work = token != null ? token.cursorWork(workThread)
 					: countCancellation == CancellationSignal.NONE ? null : new NativeCancellationToken.CursorWork();
 			this.deadline = deadline;
 			this.deadlineWork = deadline == null ? null : deadline.cursorWork(workThread);
+		}
+
+		static CursorCancellation forRow(RowState row) {
+			return new CursorCancellation(row.cancellation, LmdbNativeProbeDeadline.currentOrNull(),
+					CancellationSignal.NONE, row.memoryScope);
+		}
+
+		/** Shared memory owner for statement cursors that must sort their input. */
+		@InternalUseOnly
+		public LmdbQueryMemoryManager.QueryLedger queryMemoryLedger() {
+			return memoryScope == null ? null : memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
 		}
 
 		/** Returns the count signal when it can be polled on its own, or null when native polling is needed. */
@@ -205,7 +223,7 @@ public interface NativeLmdbQuerySource {
 		/** The same signals, with a work budget belonging to the worker that opens this scan. */
 		public CursorCancellation forWorker() {
 			return workThread == Thread.currentThread() ? this
-					: new CursorCancellation(token, deadline, countCancellation);
+					: new CursorCancellation(token, deadline, countCancellation, memoryScope);
 		}
 
 		/** Checks both signals on transfer of an already-open cursor, preserving both workers' countdowns. */
@@ -239,6 +257,19 @@ public interface NativeLmdbQuerySource {
 
 	/** Non-null only when this source preserves one statement and context relation across physical probes. */
 	default Runnable stableGraphRestrictionValidator() {
+		return null;
+	}
+
+	/**
+	 * An exact store catalog and its immutable snapshot identity. Equal snapshots enumerate the same context index in
+	 * the same order, so a reader can resume by ordinal on its own transaction after a shared cache is reclaimed.
+	 */
+	@InternalUseOnly
+	record ContextCatalog(Object snapshot, Supplier<CloseableIteration<? extends Resource>> open) {
+	}
+
+	/** Returns null when the source cannot supply the same named contexts as ordinary GRAPH enumeration. */
+	default ContextCatalog contextCatalog() {
 		return null;
 	}
 
@@ -280,6 +311,17 @@ public interface NativeLmdbQuerySource {
 	}
 
 	Value lazyValue(long id) throws QueryEvaluationException;
+
+	/**
+	 * Installs a thread-confined dictionary reader scope for synchronous input evaluation. A null result leaves
+	 * ordinary access in place, as does the default no-op scope. Close the scope on the calling thread before handing
+	 * control to the consumer.
+	 */
+	@InternalUseOnly
+	default SailClosable openWorkerDictionaryReader() {
+		return () -> {
+		};
+	}
 
 	/** Materializes a value using the complete static position mask of its lexical binding. */
 	default Value lazyValue(long id, int positionMask) throws QueryEvaluationException {
@@ -2747,6 +2789,14 @@ public interface NativeLmdbQuerySource {
 			return -1L;
 		}
 
+		/**
+		 * Monotone cumulative scan work for keys in [0, ordinal), in the same snapshot as {@link #keyCount()}. The end
+		 * ordinal is valid. Returns -1 when a cheap estimate is unavailable.
+		 */
+		default long estimatedWorkBeforeKey(long ordinal) {
+			return -1L;
+		}
+
 		/** The key at the given ordinal; only valid when {@link #supportsKeyEnumeration()} is true. */
 		default long keyAt(long keyOrdinal) {
 			throw new UnsupportedOperationException("key enumeration is not supported by this adjacency view");
@@ -2778,7 +2828,8 @@ public interface NativeLmdbQuerySource {
 		 * Opens a key-and-run cursor. The fallback is intentionally only one object per enumeration, not per key;
 		 * native implementations override it to preserve their physical row coordinates and avoid every
 		 * {@code keyAt -> find} round trip. It still emits every logical key when a fallback lookup returns no run,
-		 * exposing a zero-sized run so key-only consumers retain complete domain semantics.
+		 * exposing a zero-sized run for a known miss. An uncovered run allows key-only traversal but cannot supply a
+		 * multiplicity.
 		 */
 		default KeyRunCursor openKeyRunCursor() {
 			if (!supportsKeyEnumeration()) {
@@ -2815,6 +2866,7 @@ public interface NativeLmdbQuerySource {
 
 				@Override
 				public long runSize() {
+					KernelRuntime.requireCovered(handle);
 					return size;
 				}
 
@@ -2909,7 +2961,7 @@ public interface NativeLmdbQuerySource {
 		return OptionalDouble.empty();
 	}
 
-	/** Sampled distinct probe-key estimate for a predicate side — the cardinality behind {@link #meanFanOut}. */
+	/** Distinct probe-key evidence for a predicate side, from exact metadata or samples. */
 	default OptionalDouble distinctFanOutKeys(long predicate, boolean bySubject) {
 		return OptionalDouble.empty();
 	}
@@ -2933,6 +2985,15 @@ public interface NativeLmdbQuerySource {
 			return OptionalDouble.empty();
 		}
 		return OptionalDouble.of(Math.min(1D, distinct / candidateKeys));
+	}
+
+	/**
+	 * Whether a covered, fixed-predicate adjacency view supports borrowing terminal counts for planning. This does not
+	 * establish coverage or guarantee that a particular run will export a descriptor.
+	 */
+	@InternalUseOnly
+	default boolean supportsBorrowedFactorCounts() {
+		return false;
 	}
 
 	/** Exact distinct-key count for a revision-valid adjacency entry, used for cost admission before opening it. */
@@ -3031,6 +3092,132 @@ public interface NativeLmdbQuerySource {
 		return OptionalLong.empty();
 	}
 
+	/** Planning evidence from the same read state that will serve the access. */
+	@InternalUseOnly
+	default AccessMetadata accessMetadata() {
+		return AccessMetadata.UNAVAILABLE;
+	}
+
+	@InternalUseOnly
+	interface AccessMetadata {
+		AccessMetadata UNAVAILABLE = new AccessMetadata() {
+		};
+
+		/** Shared by verified reader forks. Null means the reader cannot certify reuse. */
+		default SnapshotScope scope() {
+			return null;
+		}
+
+		default AccessStatistics statistics(StorageRequest request) {
+			return AccessStatistics.UNKNOWN;
+		}
+
+		default AccessCapabilities capabilities(StorageRequest request) {
+			return AccessCapabilities.UNKNOWN;
+		}
+
+		default DegreeFact degree(StorageRequest request, long key) {
+			return DegreeFact.UNKNOWN;
+		}
+
+		default Optional<DegreeSynopsis> degreeSynopsis(StorageRequest request) {
+			return Optional.empty();
+		}
+	}
+
+	/** Identity of a pinned read state, with no reference to its resources. */
+	@InternalUseOnly
+	final class SnapshotScope {
+	}
+
+	/** Quad requests preserve graph multiplicity. Dataset requests may restrict or merge the graphs. */
+	@InternalUseOnly
+	enum GraphScope {
+		QUADS,
+		NAMED,
+		DATASET
+	}
+
+	/** Storage constraints shared by quote and bind. An unbound field uses {@link #UNKNOWN_ID}. */
+	@InternalUseOnly
+	record StorageRequest(long subject, long predicate, long object, long context, boolean bySubject,
+			GraphScope graphScope, StatementOrder order, LmdbKeyRange range) {
+		public StorageRequest {
+			Objects.requireNonNull(graphScope, "graph scope");
+		}
+	}
+
+	@InternalUseOnly
+	enum AccessEvidence {
+		SNAPSHOT_EXACT,
+		SAMPLED,
+		UNKNOWN
+	}
+
+	/** Row and distinct counts are exact when present. Sampled quantities retain their own provenance. */
+	@InternalUseOnly
+	record AccessStatistics(OptionalLong rows, OptionalLong distinctKeys, OptionalDouble conditionalMean,
+			OptionalDouble sampledDistinctKeys, AccessEvidence evidence) {
+		static final AccessStatistics UNKNOWN = new AccessStatistics(OptionalLong.empty(), OptionalLong.empty(),
+				OptionalDouble.empty(), OptionalDouble.empty(), AccessEvidence.UNKNOWN);
+	}
+
+	@InternalUseOnly
+	record KeyDegree(long key, long degree) {
+	}
+
+	/** A complete Bernoulli sample from the positive degrees covered by one read scope. */
+	@InternalUseOnly
+	record DegreeSynopsis(SnapshotScope scope, long seed, int hashVersion, double probability, long keys, long rows,
+			long largest, List<KeyDegree> sample, List<KeyDegree> heavy) {
+		public static final int HASH_VERSION = 1;
+
+		public DegreeSynopsis {
+			Objects.requireNonNull(scope, "scope");
+			if (!(probability > 0D && probability <= 1D) || keys < 0L || rows < keys || largest < 0L
+					|| probability == 1D && sample.size() != keys) {
+				throw new IllegalArgumentException("invalid degree synopsis population");
+			}
+			sample = List.copyOf(sample);
+			heavy = List.copyOf(heavy);
+		}
+
+		/** Stable sampling coordinate derived from a dictionary-local key. */
+		public static double inclusion(long seed, long key) {
+			long value = key ^ seed;
+			value = (value ^ value >>> 30) * 0xbf58476d1ce4e5b9L;
+			value = (value ^ value >>> 27) * 0x94d049bb133111ebL;
+			value ^= value >>> 31;
+			return (value >>> 11) * 0x1.0p-53;
+		}
+	}
+
+	/** Absence of a degree differs from an exact, covered miss with degree zero. */
+	@InternalUseOnly
+	record DegreeFact(OptionalLong exact, OptionalDouble estimated, AccessEvidence evidence) {
+		static final DegreeFact UNKNOWN = new DegreeFact(OptionalLong.empty(), OptionalDouble.empty(),
+				AccessEvidence.UNKNOWN);
+	}
+
+	@InternalUseOnly
+	enum AdjacencyRepresentation {
+		NONE,
+		PACKED_OR_DECODED
+	}
+
+	/** The pinned index chooser supplies one scan descriptor for this request. */
+	@InternalUseOnly
+	record IndexDescriptor(String name, int prefixMask, StatementOrder order, boolean appliesRange) {
+	}
+
+	/** Each capability is independent of the availability of population evidence. */
+	@InternalUseOnly
+	record AccessCapabilities(boolean knownKey, boolean allKeys, boolean enumerateKeys, boolean nonemptyKeys,
+			boolean windows, boolean aggregateCount, AdjacencyRepresentation representation, IndexDescriptor index) {
+		static final AccessCapabilities UNKNOWN = new AccessCapabilities(false, false, false, false, false, false,
+				AdjacencyRepresentation.NONE, null);
+	}
+
 	/**
 	 * A deferred exact predicate-count read from the same bounded snapshot metadata that its work quote describes.
 	 * Consumers must execute this plan instead of making a separate {@link #count(long, long, long, long)} call: that
@@ -3091,13 +3278,6 @@ public interface NativeLmdbQuerySource {
 	interface ParallelSource extends NativeLmdbQuerySource, java.io.Closeable {
 
 		long UNKNOWN_SNAPSHOT_ID = Long.MIN_VALUE;
-
-		/** Borrows a dictionary reader on the calling worker thread while it evaluates this source. */
-		@InternalUseOnly
-		default SailClosable openWorkerDictionaryReader() {
-			return () -> {
-			};
-		}
 
 		/**
 		 * Internal snapshot token used to reject mixed-epoch composite sibling families when available. Tokens are

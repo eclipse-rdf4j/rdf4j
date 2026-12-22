@@ -18,6 +18,9 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 @PackedHotPath
 final class PackedIncumbentSearch {
 
+	/** Marks a planned pattern whose rows no provider estimated, also when the plan as a whole has a price. */
+	private static final String ROWS_WITHOUT_EVIDENCE_METRIC = "optimizer.cascadesRowsWithoutEvidence";
+
 	private static final int LOGICAL_IMPLEMENTATION = 1;
 	private static final int FEATURE_LOGICAL_ALTERNATIVES = 1;
 	private static final int FEATURE_CORRELATED_PREDICATES = 1 << 1;
@@ -2167,6 +2170,11 @@ final class PackedIncumbentSearch {
 			return 1.0d;
 		}
 		if (operator == PackedRelOp.STATEMENT_PATTERN) {
+			// No provider knows this pattern. The search needs a figure to rank it, but its readers must be able to
+			// tell it from an estimate: the plan's price says nothing about the evidence behind one leaf.
+			if (costEstimate != null) {
+				costEstimate.putPlannedStringMetric(ROWS_WITHOUT_EVIDENCE_METRIC, "true");
+			}
 			return statementPatternRows(logicalExpressionId);
 		}
 		if (operator == PackedRelOp.BINDING_SET_ASSIGNMENT) {
@@ -2215,6 +2223,7 @@ final class PackedIncumbentSearch {
 		return childRows(0);
 	}
 
+	/** A figure from the number of bound terms alone; see {@link #ROWS_WITHOUT_EVIDENCE_METRIC}. */
 	private double statementPatternRows(int relationId) {
 		int payloadId = query.relPayload(relationId);
 		double rows = 1_000_000.0d;

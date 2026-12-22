@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Literal;
@@ -36,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.MultiProjection;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
@@ -47,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.BindingSetHashKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.BindingSetSpillFile;
+import org.eclipse.rdf4j.query.algebra.evaluation.iterator.MultiProjectionIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ProjectionIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
@@ -162,9 +165,14 @@ class OptimizationInputParameterAuthorityTest {
 	}
 
 	@Test
-	void optimizedNullableAndFailedProducersAreExcludedFromParameterOnlyProjection() {
-		ProjectionElemList projected = new ProjectionElemList(new ProjectionElem("o"), new ProjectionElem("free"));
+	void noProjectionExportsAParameterThatItsChildDidNotBind() {
+		Value value = VF.createLiteral("abc", "EN");
+		MapBindingSet supplied = new MapBindingSet(2);
+		supplied.addBinding("o", value);
+		supplied.addBinding("free", value);
+		BindingSet input = BindingSetOrigin.optimizationInput(supplied);
 		List<TupleExpr> children = List.of(
+				new SingletonSet(),
 				fixedStatement(),
 				new LeftJoin(new SingletonSet(), fixedStatement()),
 				new Union(new SingletonSet(), fixedStatement()),
@@ -174,32 +182,54 @@ class OptimizationInputParameterAuthorityTest {
 				new Projection(new Extension(new SingletonSet(), new ExtensionElem(Var.of("missing"), "o")),
 						new ProjectionElemList(new ProjectionElem("o"))));
 		for (TupleExpr child : children) {
-			assertEquals(Set.of("free"), ProjectionIterator.parameterSources(child, List.of(projected)),
-					child.getClass().getSimpleName());
+			Projection projection = new Projection(child,
+					new ProjectionElemList(new ProjectionElem("o"), new ProjectionElem("free")));
+			assertUnbound(new ProjectionIterator(projection, rows(input), input,
+					new QueryEvaluationContext.Minimal(null)), child);
+			MultiProjection multiple = new MultiProjection(child.clone(), List.of(
+					new ProjectionElemList(new ProjectionElem("o"), new ProjectionElem("free"))));
+			assertUnbound(new MultiProjectionIterator(multiple, rows(input), input), child);
 		}
-		assertEquals(Set.of("o", "free"),
-				ProjectionIterator.parameterSources(new SingletonSet(), List.of(projected)));
+	}
+
+	private static void assertUnbound(CloseableIteration<BindingSet> rows, TupleExpr child) {
+		String label = child.getClass().getSimpleName();
+		try (rows) {
+			BindingSet output = rows.next();
+			assertEquals(Set.of(), output.getBindingNames(), label);
+			for (String name : List.of("o", "free")) {
+				assertNull(output.getValue(name), label);
+				assertNull(BindingSetOrigin.of(output).parameterValue(name), label);
+				assertTrue(BindingSetOrigin.of(output).isLocal(name), label);
+			}
+			assertFalse(rows.hasNext(), label);
+		}
+	}
+
+	private static CloseableIteration<BindingSet> rows(BindingSet row) {
+		return new CloseableIteratorIteration<>(List.of(row).iterator());
 	}
 
 	@Test
-	void projectionAliasesExportValuesWithoutAcquiringRequestAuthority() {
+	void projectionAliasesExportMappedValuesButNotHiddenParameters() {
 		Value value = VF.createLiteral("abc", "EN");
-		BindingSet input = parameter(value);
-		Projection projection = new Projection(new SingletonSet(),
-				new ProjectionElemList(new ProjectionElem("o", "alias")));
-		Set<String> parameters = ProjectionIterator.parameterSources(projection.getArg(),
-				List.of(projection.getProjectionElemList()));
-		try (var rows = new ProjectionIterator(projection,
-				new CloseableIteratorIteration<>(List.of(input).iterator()), input,
-				new QueryEvaluationContext.Minimal(null), parameters)) {
-			BindingSet output = rows.next();
-			assertEquals(Set.of("alias"), output.getBindingNames());
-			assertSame(value, output.getValue("alias"));
-			assertTrue(BindingSetOrigin.of(output).isLocal("alias"));
-			assertFalse(BindingSetOrigin.of(output).isRequest("alias"));
-			assertNull(BindingSetOrigin.of(output).parameterValue("alias"));
-			assertNull(BindingSetOrigin.of(output).parameterValue("o"));
-			assertFalse(rows.hasNext());
+		MapBindingSet mapped = new MapBindingSet(1);
+		mapped.addBinding("o", value);
+		for (BindingSet input : List.of(BindingSetOrigin.requestInput(mapped), parameter(value))) {
+			boolean visible = input.hasBinding("o");
+			Projection projection = new Projection(new SingletonSet(),
+					new ProjectionElemList(new ProjectionElem("o", "alias")));
+			try (var rows = new ProjectionIterator(projection, rows(input), input,
+					new QueryEvaluationContext.Minimal(null))) {
+				BindingSet output = rows.next();
+				assertEquals(visible ? Set.of("alias") : Set.of(), output.getBindingNames());
+				assertSame(visible ? value : null, output.getValue("alias"));
+				assertTrue(BindingSetOrigin.of(output).isLocal("alias"));
+				assertFalse(BindingSetOrigin.of(output).isRequest("alias"));
+				assertNull(BindingSetOrigin.of(output).parameterValue("alias"));
+				assertNull(BindingSetOrigin.of(output).parameterValue("o"));
+				assertFalse(rows.hasNext());
+			}
 		}
 	}
 

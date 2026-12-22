@@ -211,16 +211,23 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		return objectTypePredicate != UNKNOWN;
 	}
 
+	/** Keep the modeled traversal count alongside its bounds. Bounds alone do not predict a price. */
+	record WorkEstimate(double expected, LmdbNativeWork bounds) {
+		static final WorkEstimate UNKNOWN = new WorkEstimate(Double.NaN, LmdbNativeWork.UNKNOWN);
+	}
+
 	/**
 	 * Physical work of the retained evaluator and its structural IR replacement. The matrix walks the edge statement
 	 * population once and probes the one or two type planes; pricing it as the product of the three input cardinalities
 	 * would make the row-enumerating join appear to describe this algorithm and can suppress the IR.
 	 */
-	LmdbNativeWork estimateWork() {
+	WorkEstimate estimateWork() {
 		var population = LmdbTypeMatrixGroupArm.Population.capture(source, subjectTypePredicate, objectTypePredicate,
 				predicateFilters.length > 0);
 		if (population != null) {
-			return population.work();
+			return new WorkEstimate(
+					Math.max(64D, population.edges() + population.sourceTypes() + population.targetTypes()),
+					population.work());
 		}
 		double edges = source.estimate(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN);
 		double sourceTypes = source.estimate(UNKNOWN, subjectTypePredicate, UNKNOWN, UNKNOWN);
@@ -229,10 +236,10 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 				: 0D;
 		if (!Double.isFinite(edges) || !Double.isFinite(sourceTypes) || !Double.isFinite(targetTypes)
 				|| edges < 0D || sourceTypes < 0D || targetTypes < 0D) {
-			return LmdbNativeWork.UNKNOWN;
+			return WorkEstimate.UNKNOWN;
 		}
 		double center = Math.max(64D, edges + sourceTypes + targetTypes);
-		return LmdbNativeWork.between(center * 0.5D, center * 2D);
+		return new WorkEstimate(center, LmdbNativeWork.between(center * 0.5D, center * 2D));
 	}
 
 	private static boolean resourceTermKind(int termKind) {
@@ -735,7 +742,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		}
 		acceptedOrdinals = Arrays.copyOf(acceptedOrdinals, acceptedCount);
 		try (LmdbNativeParallelPipelines.TaskReservation reservation = LmdbNativeParallelPipelines
-				.tryReserveTasks(true, desiredWorkers)) {
+				.tryReserveTasks(true, Math.min(desiredWorkers, (int) taskCountLong))) {
 			if (reservation == null || reservation.grantedWorkers() < 2) {
 				return null;
 			}
@@ -840,10 +847,10 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 			LmdbAdjacencyOptimizationTelemetry optimization) throws IOException {
 		OptionalLong typeRootCount = source.adjacencyKeyDomainCardinality(
 				reverseLinkage ? objectTypePredicate : subjectTypePredicate, true);
-		LmdbNativeWork sidewaysWork = typeRootCount.isPresent()
+		WorkEstimate sidewaysWork = typeRootCount.isPresent()
 				? morselWork(sidewaysWorkRows(sidewaysRoots, typeRootCount.getAsLong(), pageAdmission))
-				: LmdbNativeWork.UNKNOWN;
-		LmdbNativeWork pageWork = morselWork(pageWorkRows(pageAdmission));
+				: WorkEstimate.UNKNOWN;
+		WorkEstimate pageWork = morselWork(pageWorkRows(pageAdmission));
 		// Two morsel schedules compete on their quoted work; the cheaper opens, a declined one yields to the other.
 		TupleExpr origin = LmdbNativeExplain.logicalOrigin(originalExpr);
 		var group = origin instanceof Group g ? g
@@ -877,15 +884,18 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		} else if (PAGE_MORSEL_CANDIDATE.equals(winner)) {
 			PAGE_MORSEL_ARBITER_WINS.incrementAndGet();
 		}
-		recordMorselArbitration(winner, sidewaysWork, pageWork, pageAdmission);
+		recordMorselArbitration(winner, sidewaysWork.bounds(), pageWork.bounds(), pageAdmission);
 		if (declared != null && winner != null) {
 			LmdbPhysicalExecutionReceipt.record(group, selectedGroup.strategy(), winner, null);
 		}
 		return selected;
 	}
 
-	private static LmdbNativeStrategy<Void, List<BindingSet>> morselStrategy(String id, LmdbNativeWork work,
+	private static LmdbNativeStrategy<Void, List<BindingSet>> morselStrategy(String id, WorkEstimate work,
 			LmdbNativeCandidate.Opener<List<BindingSet>> opener) {
+		// Page and type statistics model traversal work independently of the number of result groups.
+		LmdbNativeCostQuote quote = LmdbNativeCostQuote.ofWork(LmdbNativeWork.ZERO, work.bounds(),
+				work.expected(), Double.NaN);
 		return new LmdbNativeStrategy<>() {
 			@Override
 			public String id() {
@@ -899,8 +909,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 
 			@Override
 			public LmdbNativeAdmission<List<BindingSet>> admit(Void context) {
-				return LmdbNativeAdmission.of(LmdbNativeCandidate.of(id,
-						LmdbNativeCostQuote.ofWork(work, Double.NaN), opener));
+				return LmdbNativeAdmission.of(LmdbNativeCandidate.of(id, quote, opener));
 			}
 		};
 	}
@@ -926,11 +935,11 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		return work.known() ? work.low() + ".." + work.high() : "UNKNOWN";
 	}
 
-	private static LmdbNativeWork morselWork(double workRows) {
+	private static WorkEstimate morselWork(double workRows) {
 		if (!Double.isFinite(workRows) || workRows < 0D) {
-			return LmdbNativeWork.UNKNOWN;
+			return WorkEstimate.UNKNOWN;
 		}
-		return LmdbNativeWork.between(workRows * 0.75D, workRows * 1.25D);
+		return new WorkEstimate(workRows, LmdbNativeWork.between(workRows * 0.75D, workRows * 1.25D));
 	}
 
 	private static double sidewaysWorkRows(long sidewaysRoots, long typeRoots,
@@ -1302,7 +1311,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		}
 		tasks.sort((left, right) -> Long.compareUnsigned(left.firstRoot, right.firstRoot));
 		try (LmdbNativeParallelPipelines.TaskReservation reservation = LmdbNativeParallelPipelines
-				.tryReserveTasks(true, desiredWorkers)) {
+				.tryReserveTasks(true, Math.min(desiredWorkers, tasks.size()))) {
 			if (reservation == null || reservation.grantedWorkers() < 2) {
 				return null;
 			}
@@ -1606,6 +1615,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 			if (morselCount < 2L) {
 				return null;
 			}
+			workers = reservation.limitTo((int) Math.min(workers, morselCount));
 
 			NativeLmdbQuerySource.ParallelSource[] sources = source.openParallelSources(workers);
 			if (sources == null || sources.length < workers) {
@@ -4404,6 +4414,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 			if (splits == null || splits.length == 0) {
 				return null;
 			}
+			workers = reservation.limitTo(splits.length + 1);
 			NativeLmdbQuerySource.ParallelSource[] sources = source.openParallelSources(workers);
 			if (sources == null || sources.length < workers) {
 				closeAll(sources);

@@ -158,9 +158,8 @@ public class BadlyDesignedLeftJoinIterator extends LookAheadIteration<BindingSet
 				if (isClosed()) {
 					return null;
 				}
-				if (Thread.interrupted()) {
-					Thread.currentThread().interrupt();
-					close();
+				if (Thread.currentThread().isInterrupted()) {
+					// LookAheadIteration closes the join and both inputs on exhaustion.
 					return null;
 				}
 				CancellationPoints.check(isCancellationRequested());

@@ -250,7 +250,7 @@ final class NativeSubSelectScopeBoundaryStep implements NativeResultStep, LmdbNa
 			}
 			// Called only during this planner's preparation of a summary-capable internal unit. Ordinary
 			// non-nested aggregates never clone/pin/classify/index a fallback template they cannot use.
-			pinned = GenericSubplanDescriptor.create(root, strategy);
+			pinned = GenericSubplanDescriptor.createWhole(root, strategy);
 			units = new IdentityHashMap<>();
 			List<TupleExpr> originals = tupleNodes(root), copies = tupleNodes(pinned.pinnedExpr());
 			if (originals.size() != copies.size()) {

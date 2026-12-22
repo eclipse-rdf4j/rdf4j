@@ -225,7 +225,7 @@ record LmdbCyclicRowProgram(List<Leg> legs, List<String> outputs, String topolog
 		var vector = (WCOJ.equals(arm) ? leapfrog : nested).total();
 		// Reusable statement probes are opened once per participating occurrence and plane.
 		double opens = vector.expected(Feature.OPEN);
-		return new Operations(vector.expected(Feature.SCANNED_ROW), vector.expected(Feature.INDEX_SEEK), opens,
+		return new Operations(vector.expectedSourceReads(), vector.expectedPositionedLookups(), opens,
 				vector.expected(Feature.INTERPRETED_ROW) + vector.expected(Feature.MEMBERSHIP_TEST),
 				vector.expected(Feature.HASH_BUILD_ROW), vector.expected(Feature.HASH_PROBE), 0d,
 				leapfrog.outputRows(), 0d, WCOJ.equals(arm) ? peakFrontierRows : legs.size());

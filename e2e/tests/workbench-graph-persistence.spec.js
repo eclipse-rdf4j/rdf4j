@@ -183,8 +183,8 @@ test('the Tools menu exposes all four graph persistence actions', async ({ page 
     await expect(explorer.getByRole('button', { name: 'Load and open', exact: true })).toBeVisible();
 });
 
-test('named snapshots persist per stable server and repository, support CRUD, and allow 256-character names', async ({ page }) => {
-    const explorer = await loadGraph(page);
+test('named snapshots persist per stable server and repository', async ({ page }) => {
+    await loadGraph(page);
     const app = page.locator('#workbench-app');
     const serverIdentity = await app.getAttribute('data-workbench-server-identity');
     expect(serverIdentity).toMatch(/^sha256:[a-f0-9]{64}/);
@@ -193,6 +193,22 @@ test('named snapshots persist per stable server and repository, support CRUD, an
     await page.reload();
     await waitForRoute(page, 'graph');
     await expect(page.locator('#workbench-app')).toHaveAttribute('data-workbench-server-identity', serverIdentity);
+    await expect(libraryRow(await openLibrary(page), 'Named graph')).toBeVisible();
+
+    const other = await openGraph(page, OTHER_REPOSITORY_ID);
+    const isolatedLibrary = await openLibrary(page);
+    await expect(isolatedLibrary.getByText('No saved graphs yet.')).toBeVisible();
+    await isolatedLibrary.getByRole('button', { name: 'Close open saved graph', exact: true }).click();
+    await expect(isolatedLibrary).toBeHidden();
+    await expect(other.locator('.graph-node')).toHaveCount(0);
+
+    await openGraph(page, REPOSITORY_ID);
+    await expect(libraryRow(await openLibrary(page), 'Named graph')).toBeVisible();
+});
+
+test('named snapshots support rename, 256-character names and independent deletion', async ({ page }) => {
+    await loadGraph(page);
+    await saveGraph(page, 'Named graph');
     const library = await openLibrary(page);
     const row = libraryRow(library, 'Named graph');
     await expect(row).toBeVisible();
@@ -202,16 +218,6 @@ test('named snapshots persist per stable server and repository, support CRUD, an
     await rename.getByRole('button', { name: 'Rename graph', exact: true }).click();
     await expect(libraryRow(library, 'Renamed graph')).toBeVisible();
 
-    const other = await openGraph(page, OTHER_REPOSITORY_ID);
-    await toolsOf(page).click();
-    await explorerOf(page).getByRole('button', { name: 'Open from browser', exact: true }).click();
-    const isolatedLibrary = dialogOf(page, 'Open saved graph');
-    await expect(isolatedLibrary.getByText('No saved graphs yet.')).toBeVisible();
-    await isolatedLibrary.getByRole('button', { name: 'Close open saved graph', exact: true }).click();
-    await expect(isolatedLibrary).toBeHidden();
-    await expect(other.locator('.graph-node')).toHaveCount(0);
-
-    await openGraph(page, REPOSITORY_ID);
     await loadGraph(page);
     const maximumName = 'G'.repeat(256);
     await saveGraph(page, maximumName);

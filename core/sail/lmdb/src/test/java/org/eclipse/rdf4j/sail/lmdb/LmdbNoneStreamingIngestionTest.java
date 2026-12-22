@@ -964,6 +964,70 @@ class LmdbNoneStreamingIngestionTest {
 	}
 
 	@Test
+	@Timeout(value = 30, unit = TimeUnit.SECONDS)
+	void parkedNoneWriterCannotResumeDuringNextReaderDrain(@TempDir Path dataDir) throws Exception {
+		AtomicReference<Object> owner = new AtomicReference<>();
+		AtomicReference<Runnable> duringDrain = new AtomicReference<>();
+		AtomicBoolean checked = new AtomicBoolean();
+		AtomicBoolean admitted = new AtomicBoolean();
+		Thread caller = Thread.currentThread();
+		LmdbStore sail = new LmdbStore(dataDir.toFile(), smallMaps()) {
+			@Override
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				LmdbSailStore.ValueStoreFactory values = (dir, props, settings) -> new ValueStore(dir, props,
+						settings) {
+					@Override
+					long occupiedBytes() throws IOException {
+						Runnable probe = duringDrain.getAndSet(null);
+						if (probe != null) {
+							probe.run();
+						}
+						return super.occupiedBytes();
+					}
+				};
+				return new LmdbSailStore(directory, properties, config, values, TripleStore::new) {
+					@Override
+					void awaitGrowthEnd(MapGrowthToken token) {
+						super.awaitGrowthEnd(token);
+						if (Thread.currentThread() != caller || owner.get() == null || checked.get()) {
+							return;
+						}
+						// The first token has ended, but the NONE continuation has not yet reclaimed its lease.
+						duringDrain.set(() -> {
+							assertEquals(GrowthPhase.DRAIN_READERS, growthMetricsSnapshot().currentPhase());
+							try (var publication = getExplicitSailSource().tryBeginPublication(owner.get())) {
+								admitted.set(publication != null);
+								checked.set(true);
+							}
+						});
+						try (var next = beginMapGrowthWarning(new Object())) {
+							super.awaitGrowthEnd(next.token());
+						} catch (IOException failure) {
+							throw new UncheckedIOException(failure);
+						}
+					}
+				};
+			}
+		};
+		SailRepository repository = new SailRepository(sail);
+		Set<Statement> expected = statements(STATEMENT_COUNT);
+		try (var writer = repository.getConnection()) {
+			writer.begin(IsolationLevels.NONE);
+			owner.set(writer.getSailConnection());
+			for (Statement row : expected) {
+				writer.add(row);
+			}
+			writer.commit();
+			assertTrue(checked.get(), "the second growth must run while the writer is parked");
+			assertFalse(admitted.get(), "the parked owner cannot acquire native authority during reader drain");
+			assertEquals(expected, readStatements(sail.getBackingStore()));
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	@Timeout(value = 90, unit = TimeUnit.SECONDS)
 	void noneGrowthReadsNativeDemandBeforeSuspendingWriterContinuation(@TempDir Path dataDir) throws Exception {
 		LmdbStoreConfig config = smallMaps();
@@ -5353,6 +5417,37 @@ class LmdbNoneStreamingIngestionTest {
 		assertNoneOuterPublicationCapacityOutcome(dataDir, 1, null, true, false);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@Timeout(value = 30, unit = TimeUnit.SECONDS)
+	void namespaceOnlyNoneCommitKeepsOuterPublicationExclusive(boolean fail, @TempDir Path dataDir)
+			throws Exception {
+		LmdbStore sail = new LmdbStore(dataDir.toFile(), streamingConfig());
+		SailRepository repository = new SailRepository(sail);
+		repository.init();
+		try (RepositoryConnection writer = repository.getConnection();
+				ExecutorService peer = Executors.newSingleThreadExecutor()) {
+			LmdbSailStore backing = sail.getBackingStore();
+			writer.begin(IsolationLevels.NONE);
+			SailConnection owner = ((SailRepositoryConnection) writer).getSailConnection();
+			try (SailClosable publication = backing.beginPublication(owner)) {
+				writer.setNamespace("outer", "urn:none-streaming:outer:");
+				writer.commit();
+				if (fail) {
+					SailSource.failPublication(publication);
+				}
+				assertFalse(peer.submit(() -> {
+					try (SailClosable other = backing.getExplicitSailSource().tryBeginPublication(new Object())) {
+						return other != null;
+					}
+				}).get(10, TimeUnit.SECONDS), "a staged namespace still belongs to the outer publication");
+			}
+			assertEquals(fail ? null : "urn:none-streaming:outer:", writer.getNamespace("outer"));
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	@Test
 	@Timeout(value = 90, unit = TimeUnit.SECONDS)
 	void terminalReplayFailureAfterNativePrefixDoesNotPublishOuterNoneRows(@TempDir Path dataDir) throws Exception {
@@ -5837,6 +5932,7 @@ class LmdbNoneStreamingIngestionTest {
 		boolean recoveryCommitReturned = false;
 		boolean outerFailureMarked = false;
 		boolean outerPublicationClosed = false;
+		boolean competingPublicationAdmitted = false;
 		int alignedCallsAfterRecovery = 0;
 		int alignedStatementsAfterRecovery = 0;
 		long capacityReplaysAfterRecovery = 0L;
@@ -5853,9 +5949,11 @@ class LmdbNoneStreamingIngestionTest {
 			assertNotNull(triples, "the instrumented TripleStore factory must be used");
 			growthEpisodesBefore = backing.growthMetricsSnapshot().growthEpisodes();
 
-			try (RepositoryConnection writer = repository.getConnection()) {
+			try (RepositoryConnection writer = repository.getConnection();
+					ExecutorService peer = Executors.newSingleThreadExecutor()) {
 				writer.begin(IsolationLevels.NONE);
 				SailConnection owner = ((SailRepositoryConnection) writer).getSailConnection();
+				SailClosable competing = null;
 				try (SailSource.PublicationScope outerPublication = (SailSource.PublicationScope) backing
 						.beginPublication(owner)) {
 					if (failOuterBeforeRecovery) {
@@ -5882,6 +5980,16 @@ class LmdbNoneStreamingIngestionTest {
 								failure.addSuppressed(cleanupFailure);
 							}
 						}
+					}
+					if (recoveryCommitReturned) {
+						// A maintenance writer may wake after commit but before this outer scope has settled.
+						competing = peer.submit(() -> backing.getExplicitSailSource().tryBeginPublication(new Object()))
+								.get(10, TimeUnit.SECONDS);
+						competingPublicationAdmitted = competing != null;
+					}
+				} finally {
+					if (competing != null) {
+						peer.submit(competing::close).get(10, TimeUnit.SECONDS);
 					}
 				}
 				outerPublicationClosed = true;
@@ -5939,6 +6047,7 @@ class LmdbNoneStreamingIngestionTest {
 		boolean observedRecoveryCommitReturned = recoveryCommitReturned;
 		boolean observedOuterFailureMarked = outerFailureMarked;
 		boolean observedOuterPublicationClosed = outerPublicationClosed;
+		boolean observedCompetingPublication = competingPublicationAdmitted;
 		int observedAlignedCallsAfterRecovery = alignedCallsAfterRecovery;
 		int observedAlignedStatementsAfterRecovery = alignedStatementsAfterRecovery;
 		int observedInjectedCapacityFailures = injectedCapacityFailuresAfterRecovery;
@@ -5954,6 +6063,8 @@ class LmdbNoneStreamingIngestionTest {
 		String observedReopenedRecoveredNamespace = reopenedRecoveredNamespace;
 		String observedReopenedFollowupNamespace = reopenedFollowupNamespace;
 		assertAll("NONE outer-publication retries retain exact failure and commit outcomes",
+				() -> assertFalse(observedCompetingPublication,
+						"the recovering outer publication must retain writer authority until it closes"),
 				() -> assertEquals(capacityFailures, observedInjectedCapacityFailures,
 						"each requested native MAP_FULL must occur after an aligned write prefix"),
 				() -> assertTrue(observedCapacityReplays > 0,

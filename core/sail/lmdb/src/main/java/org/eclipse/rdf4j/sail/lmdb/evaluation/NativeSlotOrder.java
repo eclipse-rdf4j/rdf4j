@@ -1427,8 +1427,16 @@ final class OrderedUnionPlan implements SlotPlan {
 
 	@Override
 	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
-		// Both arms are drained; the merge itself is one comparison per emitted row, already counted by the arms.
-		return left.estimateWork(row, boundMask).plus(right.estimateWork(row, boundMask));
+		return left.estimateWork(row, boundMask)
+				.plus(right.estimateWork(row, boundMask))
+				.plus(LmdbNativeWork.between(0D, mergeRowWork(row))
+						.times(LmdbNativeCostVectors.rowBounds(this, row, boundMask)));
+	}
+
+	/** Each row copies a branch head and its output bindings; comparisons stop at the first different key. */
+	double mergeRowWork(RowState row) {
+		return orderSlots.length + Long.bitCount(producedMask)
+				+ (row == null ? Long.bitCount(producedMask) : row.slots.length) + 1D;
 	}
 
 	@Override
@@ -1436,7 +1444,8 @@ final class OrderedUnionPlan implements SlotPlan {
 		double leftRows = LmdbNativeWork.rowsOut(left, row, boundMask);
 		double rightRows = LmdbNativeWork.rowsOut(right, row, boundMask);
 		// Merging preserves order; it does not drop rows.
-		return Double.isNaN(leftRows) || Double.isNaN(rightRows) ? Double.NaN : leftRows + rightRows;
+		return Double.isNaN(leftRows) || Double.isNaN(rightRows) ? Double.NaN
+				: Math.min(Double.MAX_VALUE, leftRows + rightRows);
 	}
 
 	@Override

@@ -76,8 +76,11 @@ class NativeAssignmentFactorAliasTest {
 		assertOrdinary(fixture, guard, guard ? 1L : 0L);
 		var strategy = strategy(fixture.source);
 		Group group = group(false);
-		NativeGroupStep step = assertInstanceOf(NativeGroupStep.class,
+		// The guard sends an invocation that supplies the assigned name to the ordinary operators; this one does not.
+		var guarded = assertInstanceOf(NativeBindingAssignmentGuardStep.class,
 				LmdbNativeAggregateCompiler.tryCompile(group, fixture.context, strategy, fixture.source));
+		assertFalse(guarded.occupied(fixture.input));
+		NativeGroupStep step = assertInstanceOf(NativeGroupStep.class, guarded.compiledNativeStep());
 		RowState row = new RowState(step.source, step.layout, fixture.input);
 		assertTrue(LmdbNativeAggregateCompiler.initializeRow(row, fixture.input, step.source, step.layout));
 		try {

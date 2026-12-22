@@ -124,7 +124,12 @@ public record LmdbDistinctConsumerProgram(boolean reduced, long predicate, int k
 			var streaming = current.streaming();
 			if (feature == Feature.OUTPUT_MATERIALIZATION) {
 				// The root adapter observes one binding set per already-certified distinct projected value.
-				revised.add(feature, Math.max(0d, runKeys - current.startup().expected(feature)));
+				double remaining = Math.max(0d, runKeys - current.startup().expected(feature));
+				if (Double.isNaN(remaining)) {
+					revised.add(feature, 0d, remaining, runKeys);
+				} else {
+					revised.add(feature, remaining);
+				}
 			} else if (feature == Feature.DISTINCT_UPDATE) {
 				revised.add(feature, 0d, membershipRows, Math.max(membershipRows, streaming.high(feature)));
 			} else {

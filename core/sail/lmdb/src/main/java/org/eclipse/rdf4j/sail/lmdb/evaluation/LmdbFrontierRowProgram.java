@@ -458,8 +458,14 @@ record LmdbFrontierRowProgram(List<Leg> legs, List<String> columns, List<String>
 					// The retained operator probes own one cursor per leg and plane. Keep distinct startup
 					// costs of the compiled producer when its proposal already attributes these opens.
 					double remaining = Math.max(0d, access.opens() - current.startup().expected(feature));
-					streaming.add(feature, Math.max(actual.low(feature), remaining),
-							Math.max(actual.expected(feature), remaining), Math.max(actual.high(feature), remaining));
+					if (Double.isNaN(remaining)) {
+						streaming.add(feature, actual.low(feature), remaining,
+								Math.max(actual.high(feature), access.opens()));
+					} else {
+						streaming.add(feature, Math.max(actual.low(feature), remaining),
+								Math.max(actual.expected(feature), remaining),
+								Math.max(actual.high(feature), remaining));
+					}
 					continue;
 				}
 				double point = switch (feature) {

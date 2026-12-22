@@ -242,18 +242,15 @@ class NativeResultBindingDomainTest {
 	}
 
 	static Stream<Arguments> replayModes() {
-		return Stream.of(false, true).flatMap(lazy -> Stream.of(false, true).map(spill -> Arguments.of(lazy, spill)));
+		return Stream.of(false, true).flatMap(lazy -> Stream.of(false, true).map(large -> Arguments.of(lazy, large)));
 	}
 
-	@ParameterizedTest(name = "lazy={0}, spill={1}")
+	@ParameterizedTest(name = "lazy={0}, large={1}")
 	@MethodSource("replayModes")
-	void residentAndSpilledRowsPreserveNullDomainWithoutConflatingSchemaAbsence(boolean lazy, boolean spill) {
-		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, spill ? "16384" : "1048576");
-		long files = NativeLazyResultReplay.OPEN_FILES.get(), spills = NativeLazyResultReplay.SPILLS.get();
+	void smallAndLargeRowsPreserveNullDomainWithoutConflatingSchemaAbsence(boolean lazy, boolean large) {
 		NativeExecutionContext context = new NativeExecutionContext();
 		var ledger = context.memoryLedger();
-		String payload = spill ? "payload".repeat(4096) : "tiny";
+		String payload = large ? "payload".repeat(4096) : "tiny";
 		List<BindingSet> inputs = List.of(frame("NULL", payload), frame("ABSENT", payload), frame("BOUND", payload));
 		Producer producer = new Producer(inputs, context.cancellation());
 		NativeResultReplay eager = null;
@@ -263,13 +260,11 @@ class NativeResultBindingDomainTest {
 				deferred = new NativeLazyResultReplay(new String[] { "payload", "marker" }, context,
 						context.cancellation(), producer);
 			} else {
-				eager = new NativeResultReplay(SCHEMA, context, context.cancellation(), ledger,
-						spill ? 16384L : 1048576L);
+				eager = new NativeResultReplay(SCHEMA, context, context.cancellation(), ledger);
 				for (BindingSet input : inputs) {
 					eager.append(NativeResultRow.fromBindingSet(SCHEMA, input));
 				}
 				eager.finish();
-				assertEquals(spill, eager.spilled());
 			}
 			for (int pass = 0; pass < 2; pass++) {
 				try (NativeResultCursor reader = lazy ? deferred.cursor(context.cancellation()) : eager.cursor()) {
@@ -280,7 +275,6 @@ class NativeResultBindingDomainTest {
 				}
 			}
 			if (lazy) {
-				assertEquals(spill, NativeLazyResultReplay.SPILLS.get() > spills);
 				assertEquals(3, producer.position);
 				assertEquals(1, producer.closes);
 			}
@@ -292,14 +286,11 @@ class NativeResultBindingDomainTest {
 				eager.close();
 			}
 			context.close();
-			if (previous == null) {
-				System.clearProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-			} else {
-				System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
-			}
 		}
 		assertEquals(0L, ledger.usedBytes());
-		assertEquals(files, NativeLazyResultReplay.OPEN_FILES.get());
+		if (large) {
+			NativeLazyReplayBudgetControlTest.assertRefusedBySmallLedger(inputs, "payload", "marker");
+		}
 	}
 
 	private static Group countGroup() {

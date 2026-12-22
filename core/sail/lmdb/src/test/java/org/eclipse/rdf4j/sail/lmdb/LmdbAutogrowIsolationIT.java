@@ -241,6 +241,9 @@ class LmdbAutogrowIsolationIT {
 					// This publication is strictly after reservation and cannot be hidden by another remap/replay.
 					writer.begin(IsolationLevels.READ_COMMITTED);
 					writer.add(published);
+					// LMDB rewrites the entire namespace snapshot. Keep this publication small by removing
+					// the oversized entry that forced the first resize before writing the new marker.
+					writer.clearNamespaces();
 					writer.setNamespace("after-reservation", "urn:lmdb-autogrow:published-after-reservation:");
 					writer.commit();
 					assertThat(writer.hasStatement(published, false)).isTrue();
@@ -254,6 +257,7 @@ class LmdbAutogrowIsolationIT {
 							.containsExactlyInAnyOrderElementsOf(expected);
 					assertThat(reader.getNamespace("after-reservation"))
 							.isEqualTo("urn:lmdb-autogrow:published-after-reservation:");
+					assertThat(reader.getNamespace("growth")).isNull();
 				}
 				reader.commit();
 			}

@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -19,8 +20,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -59,19 +64,39 @@ class LmdbNativeIntegerArithmeticTest {
 		}
 	}
 
+	/** The arithmetic relies on integer operands without a scale, so a cast must not hand it one. */
 	@Test
-	void anIntegerWrittenWithAScaleIsStillComputedAsItsIntegerValue() {
+	void aScaledDecimalCastToAnIntegerIsComputedAsItsIntegerValue() {
 		BigDecimal[] scaled = { new BigDecimal("5.0"), new BigDecimal("1E+3"), new BigDecimal("-7.00"),
 				new BigDecimal("0E-5"), new BigDecimal("12.9"), new BigDecimal("1E+30"), new BigDecimal("-3E+19"),
 				new BigDecimal("9E+18"), new BigDecimal("123456789012345678.5") };
 		for (BigDecimal left : scaled) {
 			for (BigDecimal right : scaled) {
 				for (MathOp op : INTEGER_OPS) {
-					assertExact(left, right, op, CoreDatatype.XSD.INTEGER, CoreDatatype.XSD.INT);
-					assertExact(left, BigDecimal.valueOf(3), op, CoreDatatype.XSD.LONG, CoreDatatype.XSD.INTEGER);
-					assertExact(BigDecimal.valueOf(-4), right, op, CoreDatatype.XSD.INT, CoreDatatype.XSD.INT);
+					assertExact(cast(left, CoreDatatype.XSD.INTEGER), left,
+							cast(right, CoreDatatype.XSD.INTEGER), right, op);
+					assertExact(cast(left, CoreDatatype.XSD.INTEGER), left,
+							LmdbNativeNumericValue.decimal(BigDecimal.valueOf(3), CoreDatatype.XSD.INT),
+							BigDecimal.valueOf(3), op);
 				}
 			}
+		}
+		assertExact(cast(new BigDecimal("12.9"), CoreDatatype.XSD.INT), new BigDecimal("12.9"),
+				cast(new BigDecimal("9E+18"), CoreDatatype.XSD.LONG), new BigDecimal("9E+18"), MathOp.MULTIPLY);
+	}
+
+	/** Such a literal is ill-typed; the registered operators raise an error for it too. */
+	@Test
+	void anIntegerLiteralWrittenWithAScaleIsNoOperand() {
+		SimpleValueFactory values = SimpleValueFactory.getInstance();
+		Literal one = values.createLiteral(BigInteger.ONE);
+		for (String label : new String[] { "5.0", "1E+3", "-7.00", "0E-5", "12.9" }) {
+			Literal illTyped = values.createLiteral(label, CoreDatatype.XSD.INTEGER);
+			for (MathOp op : INTEGER_OPS) {
+				assertThatThrownBy(() -> MathUtil.compute(illTyped, one, op)).as("%s %s 1", label, op)
+						.isInstanceOf(ValueExprEvaluationException.class);
+			}
+			assertThat(LmdbNativeNumericValue.from(LmdbNativeValueCodec.fromValue(illTyped)).error).as(label).isTrue();
 		}
 	}
 
@@ -98,8 +123,19 @@ class LmdbNativeIntegerArithmeticTest {
 		};
 	}
 
+	private static LmdbNativeNumericValue cast(BigDecimal value, CoreDatatype.XSD target) {
+		return LmdbNativeNumericValue.from(LmdbNativeNumericCast.convert(
+				LmdbNativeValueCodec.DecodedValue.decimal(value, CoreDatatype.XSD.DECIMAL), target));
+	}
+
 	private static void assertExact(BigDecimal left, BigDecimal right, MathOp op, CoreDatatype leftType,
 			CoreDatatype rightType) {
+		assertExact(LmdbNativeNumericValue.decimal(left, leftType), left,
+				LmdbNativeNumericValue.decimal(right, rightType), right, op);
+	}
+
+	private static void assertExact(LmdbNativeNumericValue leftOperand, BigDecimal left,
+			LmdbNativeNumericValue rightOperand, BigDecimal right, MathOp op) {
 		BigInteger l = left.toBigInteger();
 		BigInteger r = right.toBigInteger();
 		BigInteger expected = switch (op) {
@@ -109,8 +145,7 @@ class LmdbNativeIntegerArithmeticTest {
 		case DIVIDE -> throw new IllegalArgumentException("not an integer operation");
 		};
 
-		LmdbNativeNumericValue result = LmdbNativeExpressionOps.compute(
-				LmdbNativeNumericValue.decimal(left, leftType), LmdbNativeNumericValue.decimal(right, rightType), op);
+		LmdbNativeNumericValue result = LmdbNativeExpressionOps.compute(leftOperand, rightOperand, op);
 
 		String description = left + " " + op + " " + right;
 		assertThat(result.error).as(description).isFalse();

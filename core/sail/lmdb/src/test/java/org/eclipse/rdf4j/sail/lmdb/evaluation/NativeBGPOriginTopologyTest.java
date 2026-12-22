@@ -443,7 +443,7 @@ class NativeBGPOriginTopologyTest {
 		MapBindingSet parent = new MapBindingSet();
 		parent.addBinding("x", PARENT);
 		try (var input = new CloseableIteratorIteration<BindingSet>(List.of(reified).iterator());
-				var rows = new ProjectionIterator(projection, input, parent, context, Set.of("x"))) {
+				var rows = new ProjectionIterator(projection, input, parent, context)) {
 			return QueryResults.asList(rows);
 		}
 	}

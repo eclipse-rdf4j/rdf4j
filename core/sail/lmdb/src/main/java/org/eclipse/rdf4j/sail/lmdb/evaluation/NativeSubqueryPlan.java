@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -31,18 +32,21 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ProjectionQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
 import org.eclipse.rdf4j.query.explanation.QueryExplanationContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
  * Evaluation-scoped native lexical boundary. Ordinary subqueries and non-correlated variable-scope-changing graph
- * patterns are independent operands: they evaluate once against the query-entry bindings. Their visible solutions are
- * replayed when they can be observed by more than one consumer or surrounding row. Correlated {@code LATERAL} uses its
- * dedicated nested-loop plan.
+ * patterns are independent operands: they evaluate once against the query-entry bindings. A sub-select reads only the
+ * entry bindings that are in its scope; the others join its completed solutions. The visible solutions of an operand
+ * are replayed when they can be observed by more than one consumer or surrounding row. Correlated {@code LATERAL} uses
+ * its dedicated nested-loop plan.
  */
 @Experimental
 final class NativeSubqueryPlan implements SlotPlan {
@@ -69,9 +73,12 @@ final class NativeSubqueryPlan implements SlotPlan {
 	private final String[] privateGraphParameters;
 	private final boolean[] graphFrameInputs;
 	private final Projection projection;
+	/** Names of the entry mapping that an enclosing LATERAL substitutes into this sub-select. */
+	private final Set<String> substitutedNames;
 	private final QueryEvaluationContext context;
 	private final long producedMask;
 	private final NativeTupleFacts movementFacts;
+	private final long assuredMask;
 	private final WorkerFactory workerFactory;
 	private final boolean discardable;
 	private final long outputRowLimit;
@@ -79,6 +86,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 	private final NativeAggregateCostQuotes.Input physicalInput;
 	private final NativePhysicalResultPlan physicalRecipe;
 	private final BindingSet physicalBindings;
+	private final boolean singlePassRoot;
 
 	NativeSubqueryPlan(QueryEvaluationStep step, int[] outSlots, String[] outNames, int[] frameInputSlots,
 			String[] frameInputNames) {
@@ -133,6 +141,32 @@ final class NativeSubqueryPlan implements SlotPlan {
 			WorkerFactory workerFactory,
 			BiFunction<Set<String>, NativeExecutionContext, QueryEvaluationStep> lateralStepFactory,
 			boolean discardable, long outputRowLimit) {
+		this(step, outSlots, outNames, frameInputSlots, frameInputNames, frameParameterNames, privateGraphParameters,
+				projection, context, movementFacts, workerFactory, lateralStepFactory, discardable, outputRowLimit, 0L);
+	}
+
+	NativeSubqueryPlan(QueryEvaluationStep step, int[] outSlots, String[] outNames, int[] frameInputSlots,
+			String[] frameInputNames, String[] frameParameterNames, String[] privateGraphParameters,
+			Projection projection, QueryEvaluationContext context, NativeTupleFacts movementFacts,
+			WorkerFactory workerFactory,
+			BiFunction<Set<String>, NativeExecutionContext, QueryEvaluationStep> lateralStepFactory,
+			boolean discardable, long outputRowLimit, long assuredMask) {
+		this(step, outSlots, outNames, frameInputSlots, frameInputNames, frameParameterNames, privateGraphParameters,
+				projection, context, movementFacts, workerFactory, lateralStepFactory, discardable, outputRowLimit,
+				assuredMask, Set.of());
+	}
+
+	/**
+	 * @param assuredMask      output slots that every emitted row binds; callers derive it from the lexical subquery
+	 *                         algebra. Slots that are not output slots are ignored.
+	 * @param substitutedNames names of the entry mapping that an enclosing LATERAL substitutes into the subquery
+	 */
+	NativeSubqueryPlan(QueryEvaluationStep step, int[] outSlots, String[] outNames, int[] frameInputSlots,
+			String[] frameInputNames, String[] frameParameterNames, String[] privateGraphParameters,
+			Projection projection, QueryEvaluationContext context, NativeTupleFacts movementFacts,
+			WorkerFactory workerFactory,
+			BiFunction<Set<String>, NativeExecutionContext, QueryEvaluationStep> lateralStepFactory,
+			boolean discardable, long outputRowLimit, long assuredMask, Set<String> substitutedNames) {
 		this.movementFacts = movementFacts;
 		this.step = step;
 		this.memoIdentity = this;
@@ -149,6 +183,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 			graphFrameInputs[i] = graphParameters.contains(frameParameterNames[i]);
 		}
 		this.projection = projection;
+		this.substitutedNames = Set.copyOf(substitutedNames);
 		this.context = context;
 		this.workerFactory = workerFactory;
 		this.discardable = discardable;
@@ -157,11 +192,13 @@ final class NativeSubqueryPlan implements SlotPlan {
 		this.physicalInput = null;
 		this.physicalRecipe = null;
 		this.physicalBindings = null;
+		this.singlePassRoot = false;
 		long mask = 0L;
 		for (int slot : outSlots) {
 			mask |= 1L << slot;
 		}
 		this.producedMask = mask;
+		this.assuredMask = assuredMask & mask;
 	}
 
 	private NativeSubqueryPlan(NativeSubqueryPlan source, NativeFilterLease filters) {
@@ -176,9 +213,11 @@ final class NativeSubqueryPlan implements SlotPlan {
 		this.privateGraphParameters = source.privateGraphParameters;
 		this.graphFrameInputs = source.graphFrameInputs;
 		this.projection = source.projection;
+		this.substitutedNames = source.substitutedNames;
 		this.context = source.context;
 		this.producedMask = source.producedMask;
 		this.movementFacts = source.movementFacts;
+		this.assuredMask = source.assuredMask;
 		this.workerFactory = source.workerFactory;
 		this.discardable = source.discardable;
 		this.outputRowLimit = source.outputRowLimit;
@@ -186,14 +225,17 @@ final class NativeSubqueryPlan implements SlotPlan {
 		this.physicalInput = source.physicalInput;
 		this.physicalRecipe = source.physicalRecipe;
 		this.physicalBindings = source.physicalBindings;
+		this.singlePassRoot = source.singlePassRoot;
 	}
 
 	NativeSubqueryPlan withFilterAttempt(NativeFilterLease filters) {
 		return new NativeSubqueryPlan(this, filters);
 	}
 
+	/** Select a fixed physical recipe or keep the original step for the exclusive root consumer. */
 	private NativeSubqueryPlan(NativeSubqueryPlan original, NativePhysicalResultPlan recipe, BindingSet bindings) {
-		step = recipe.step();
+		singlePassRoot = recipe == null;
+		step = singlePassRoot ? original.step : recipe.step();
 		memoIdentity = this;
 		filterAttempt = original.filterAttempt;
 		outSlots = original.outSlots;
@@ -204,16 +246,43 @@ final class NativeSubqueryPlan implements SlotPlan {
 		privateGraphParameters = original.privateGraphParameters;
 		graphFrameInputs = original.graphFrameInputs;
 		projection = original.projection;
+		substitutedNames = original.substitutedNames;
 		context = original.context;
 		producedMask = original.producedMask;
 		movementFacts = original.movementFacts;
+		assuredMask = original.assuredMask;
 		workerFactory = original.workerFactory;
 		discardable = original.discardable;
 		outputRowLimit = original.outputRowLimit;
 		lateralStepFactory = null;
-		physicalInput = recipe.input();
+		physicalInput = singlePassRoot ? null : recipe.input();
 		physicalRecipe = recipe;
-		physicalBindings = NativeEntryBindings.copyValues(bindings);
+		physicalBindings = singlePassRoot ? null : NativeEntryBindings.copyValues(bindings);
+	}
+
+	/**
+	 * Ordered and snapshot rows have no bounded lexical recipe. A terminal consumer can read the original step once
+	 * through unary operators, preserving the step's ordering and inherited bindings. Stop at any join or branch where
+	 * another consumer may reopen the child.
+	 */
+	static SlotPlan forRowRoot(SlotPlan input) {
+		if (input instanceof ExtensionPlan extension
+				&& Arrays.stream(extension.copies).allMatch(copy -> copy.encounterOrderReplaySafe)) {
+			SlotPlan child = forRowRoot(extension.arg);
+			return child == extension.arg ? input : new ExtensionPlan(child, extension.copies);
+		}
+		if (input instanceof FilterPlan filter
+				&& filter.filter.capabilities().atPlacement(filter.filterMask).replaySafe()) {
+			SlotPlan child = forRowRoot(filter.arg);
+			return child == filter.arg ? input
+					: new FilterPlan(child, filter.filter, filter.filterMask, filter.termKindFilter);
+		}
+		if (input instanceof NativeSubqueryPlan subquery && subquery.independentJoinOperand()
+				&& subquery.step instanceof NativeRowsStep rows && (rows.orderSlots.length != 0 || rows.snapshotRows)
+				&& !subquery.requiresPhysicalResults()) {
+			return new NativeSubqueryPlan(subquery, null, null);
+		}
+		return input;
 	}
 
 	boolean workerBindable() {
@@ -238,7 +307,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 			return null;
 		}
 		NativeExecutionContext execution = executionContextOrNull(row);
-		BindingSet queryBase = execution == null ? row.base : execution.queryBase();
+		BindingSet queryBase = visibleBindings(execution == null ? row.base : execution.queryBase());
 		int[] remap = new int[rows.layout.slotNames().length];
 		Arrays.fill(remap, -1);
 		long projected = 0L;
@@ -249,7 +318,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 				return null;
 			}
 			String inputName = rows.layout.slotName(childSlot);
-			// The independent body uses the query entry frame, not bindings supplied by an enclosing cursor.
+			// The independent body uses its part of the query entry frame, not bindings of an enclosing cursor.
 			// A private inherited binding cannot be moved to a differently named slot in the outer frame.
 			Value inherited = queryBase.getValue(inputName);
 			if (inherited != null && (!inputName.equals(outNames[output])
@@ -265,7 +334,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 		}
 		return new PatternPlan(remap(pattern.s, remap), remap(pattern.p, remap), remap(pattern.o, remap),
 				remap(pattern.c, remap), pattern.contexts, pattern.namedContextScope, pattern.statementOrder,
-				pattern.indexName, pattern.range, pattern.staticEstimate, pattern.accessProfile);
+				pattern.indexName, pattern.range, pattern.staticEstimate, pattern.accessProfile, pattern.population);
 	}
 
 	private static NativeLmdbQuerySource statementSource(NativeLmdbQuerySource source) {
@@ -363,7 +432,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 		BindingSet input = frameBindings(row, execution.queryBase());
 		BindingSet body = NativeEntryBindings.preserve(input, projection == null ? input
 				: ProjectionQueryEvaluationStep.withInheritedGraphInput(projection, input, context));
-		NativePhysicalResultPlan recipe = inLexicalScope(row.source, row.cancellation,
+		NativePhysicalResultPlan recipe = inLexicalScope(row.source, row.cancellation, context, null,
 				() -> {
 					NativePhysicalResultPlan selected = boundedLexical ? nativeStep.boundedLexicalPlan(body, demand)
 							: nativeStep.physicalPlan(body, demand);
@@ -396,7 +465,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 		NativeSubqueryPlan result = new NativeSubqueryPlan(bound.step(), outSlots, outNames, frameInputSlots,
 				frameInputNames,
 				frameParameterNames, privateGraphParameters, projection, bound.context(), movementFacts, workerFactory,
-				bound.lateralStepFactory(), discardable, outputRowLimit);
+				bound.lateralStepFactory(), discardable, outputRowLimit, assuredMask, substitutedNames);
 		if (filterAttempt != null) {
 			result = result.withFilterAttempt(filterAttempt);
 		}
@@ -427,6 +496,11 @@ final class NativeSubqueryPlan implements SlotPlan {
 	@Override
 	public long producedMask() {
 		return producedMask;
+	}
+
+	/** Output slots bound on every emitted row, so a consumer need not treat them as possibly unbound. */
+	long assuredMask() {
+		return assuredMask;
 	}
 
 	/** Slots whose current outer-row values parameterize this boundary (the active GRAPH frame, LATERAL inputs). */
@@ -466,7 +540,10 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return open(row, filterAttempt);
 	}
 
-	RowCursor open(RowState row, NativeFilterLease filters) throws IOException {
+	private RowCursor open(RowState row, NativeFilterLease filters) throws IOException {
+		if (singlePassRoot && LmdbNativeProbeDeadline.currentOrNull() == null) {
+			return new NativeSubqueryCursor(this, row, openSinglePass(row, null, filters), null);
+		}
 		NativeLazyResultReplay state;
 		boolean ownsState = false;
 		if (frameInputSlots.length == 0) {
@@ -534,15 +611,41 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return frameFreeState(row).cursor(row.cancellation);
 	}
 
+	/** A lexical OPTIONAL drains the independent relation before opening its left operand. Borrow its cached rows. */
+	NativeLazyResultReplay materializedSolutions(RowState row) {
+		if (!independentOfOuterRow()) {
+			throw new IllegalStateException("Only a frame-independent relation can share its replay");
+		}
+		NativeLazyResultReplay state = frameFreeState(row);
+		state.includeFeedback(filterAttempt == null ? NativeFilterLease.parentOf(row) : filterAttempt);
+		try (NativeResultCursor cursor = state.cursor(row.cancellation)) {
+			while (cursor.next() != null) {
+				row.cancellation.check();
+			}
+		}
+		return state;
+	}
+
 	/** Called only by a selected, exclusive consumer after arbitration has accepted its recipe. */
 	NativeResultCursor openSinglePass(RowState row, Set<String> columns) {
+		return openSinglePass(row, columns, null);
+	}
+
+	/** @param filters the attempt that owns the producer's filter feedback, or null for the scope already in force */
+	private NativeResultCursor openSinglePass(RowState row, Set<String> columns, NativeFilterLease filters) {
 		NativeExecutionContext owner = executionContext(row);
-		return openScoped(row, frameBindings(row, owner.queryBase()), null, columns, null);
+		return openScoped(row, frameBindings(row, owner.queryBase()), null, columns, filters, false, null);
 	}
 
 	/** Adapt a producer with one owner to the same slot and binding checks as a shared reader. */
 	RowCursor openSinglePassRows(RowState row) {
 		return new NativeSubqueryCursor(this, row, openSinglePass(row, null), null);
+	}
+
+	RowCursor openSinglePassRowsWithParallelInput(RowState row) {
+		NativeExecutionContext owner = executionContext(row);
+		return new NativeSubqueryCursor(this, row,
+				openScoped(row, frameBindings(row, owner.queryBase()), null, null, null, true, null), null);
 	}
 
 	private NativeLazyResultReplay frameFreeState(RowState row) {
@@ -603,7 +706,28 @@ final class NativeSubqueryPlan implements SlotPlan {
 		}
 	}
 
-	private BindingSet frameBindings(RowState row, BindingSet base) {
+	/**
+	 * The part of an entry mapping that is in scope inside this boundary. A sub-select sees request constants, GRAPH
+	 * parameters and names an enclosing LATERAL substitutes. Every other name is compared with the solutions of the
+	 * whole sub-select, after its grouping and slice, when the cursor binds them to the outer row.
+	 */
+	private BindingSet visibleBindings(BindingSet entry) {
+		if (entry.isEmpty() || projection == null || !projection.isSubquery()) {
+			return entry;
+		}
+		Set<String> visible = new HashSet<>(substitutedNames);
+		visible.addAll(BindingSetOrigin.of(entry).requestNames());
+		for (String name : entry.getBindingNames()) {
+			if (GraphFrameBindings.isSupplied(entry, name)) {
+				visible.add(name);
+			}
+		}
+		BindingSet retained = BindingScopeAnalysis.retain(entry, visible);
+		return retained == entry ? entry : NativeEntryBindings.preserve(entry, retained);
+	}
+
+	private BindingSet frameBindings(RowState row, BindingSet entry) {
+		BindingSet base = visibleBindings(entry);
 		if (frameInputSlots.length == 0 && privateGraphParameters.length == 0) {
 			return base;
 		}
@@ -645,28 +769,45 @@ final class NativeSubqueryPlan implements SlotPlan {
 	}
 
 	private NativeLazyResultReplay prepareReplay(RowState row, BindingSet input, NativeExecutionContext owner) {
+		var ledger = owner == null ? row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()) : owner.memoryLedger();
 		NativeFilterLease capture = owner == null ? null : NativeFilterLease.capture(owner);
+		// A shared lazy producer can outlive the kernel that opened its first reader. Its cursors must
+		// charge their workspaces to an activation owned by the producer, on the same query ledger.
+		LmdbFusedSipFactorizedRuntime.Session session = null;
 		try {
-			NativeResultCursor producer = openScoped(row, input, owner, null, capture);
-			return new NativeLazyResultReplay(outNames, owner, row.cancellation, producer, capture);
+			session = LmdbFusedSipFactorizedRuntime.create(System.identityHashCode(memoIdentity), row);
+			try (var scope = LmdbFusedSipFactorizedRuntime.attach(session)) {
+				NativeResultCursor producer = openScoped(row, input, owner, null, capture, false, session);
+				return new NativeLazyResultReplay(outNames, owner, row.cancellation, producer, ledger, row.source,
+						capture);
+			}
 		} catch (RuntimeException | Error failure) {
 			if (capture != null) {
 				capture.abort(failure);
 			}
+			KernelRuntime.closeResource(session, failure);
 			throw failure;
 		}
 	}
 
 	private NativeResultCursor openScoped(RowState row, BindingSet input, NativeExecutionContext cachedOwner,
-			Set<String> columns, NativeFilterLease capture) {
+			Set<String> columns, NativeFilterLease feedback, boolean parallelInput,
+			LmdbFusedSipFactorizedRuntime.Session ownedSession) {
 		row.cancellation.check();
 		BindingSet bodyInput = NativeEntryBindings.preserve(input, projection == null ? input
 				: ProjectionQueryEvaluationStep.withInheritedGraphInput(projection, input, context));
 		NativeLmdbQuerySource source = row.source;
 		NativeCancellationToken cancellation = row.cancellation;
-		NativeRowDemand demand = row.remainingDemand();
-		NativeResultCursor delegate = inLexicalScope(source, cancellation, capture, () -> {
+		// An entry binding of an output name can reject rows without reporting it to a grouping producer.
+		NativeRowDemand demand = (row.baseBindingMask & producedMask) == 0L ? row.remainingDemand()
+				: row.remainingDemand().withoutGroupPrefixTrial();
+		NativeResultCursor delegate = inLexicalScope(source, cancellation, context, feedback, () -> {
 			QueryEvaluationStep prepared = preparedStep(row);
+			if (prepared instanceof NativeRowsStep rows && (parallelInput
+					|| rows.orderSlots.length != 0 && rows.limit > 0 && independentJoinOperand()
+							&& LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy() == null)) {
+				return rows.evaluateNativeWithParallelInput(bodyInput, demand);
+			}
 			return columns != null && prepared instanceof NativeResultStep nativeStep
 					? nativeStep.evaluateProjectedNative(bodyInput, columns, demand)
 					: NativeResultSteps.open(prepared, bodyInput, demand);
@@ -676,9 +817,10 @@ final class NativeSubqueryPlan implements SlotPlan {
 
 			@Override
 			public NativeResultRow next() {
-				try (NativeExecutionContext.ProducerScope ignored = cachedOwner == null ? null
-						: cachedOwner.borrowCachedProducer()) {
-					return inLexicalScope(source, cancellation, capture, () -> {
+				try (var scope = ownedSession == null ? null : LmdbFusedSipFactorizedRuntime.attach(ownedSession);
+						NativeExecutionContext.ProducerScope ignored = cachedOwner == null ? null
+								: cachedOwner.borrowCachedProducer()) {
+					return inLexicalScope(source, cancellation, context, feedback, () -> {
 						cancellation.check();
 						NativeResultRow next = delegate.next();
 						cancellation.check();
@@ -708,9 +850,11 @@ final class NativeSubqueryPlan implements SlotPlan {
 					return;
 				}
 				closed = true;
-				try (NativeExecutionContext.ProducerScope ignored = cachedOwner == null ? null
-						: cachedOwner.borrowCachedProducer()) {
-					inLexicalScope(source, cancellation, capture, () -> {
+				try (ownedSession;
+						var scope = ownedSession == null ? null : LmdbFusedSipFactorizedRuntime.attach(ownedSession);
+						NativeExecutionContext.ProducerScope ignored = cachedOwner == null ? null
+								: cachedOwner.borrowCachedProducer()) {
+					inLexicalScope(source, cancellation, context, feedback, () -> {
 						delegate.close();
 						return null;
 					});
@@ -729,20 +873,30 @@ final class NativeSubqueryPlan implements SlotPlan {
 				() -> lateralStepFactory.apply(originalDomain, execution));
 	}
 
-	private static <T> T inLexicalScope(NativeLmdbQuerySource source, NativeCancellationToken cancellation,
+	static <T> T inLexicalScope(NativeLmdbQuerySource source, NativeCancellationToken cancellation,
 			Supplier<T> action) {
-		return inLexicalScope(source, cancellation, null, action);
+		return inLexicalScope(source, cancellation, null, null, action);
+	}
+
+	/** Runs the action for one filter attempt, or under the attempt already in force when {@code feedback} is null. */
+	static <T> T inLexicalScope(NativeLmdbQuerySource source, NativeCancellationToken cancellation,
+			NativeFilterLease feedback, Supplier<T> action) {
+		return inLexicalScope(source, cancellation, null, feedback, action);
 	}
 
 	private static <T> T inLexicalScope(NativeLmdbQuerySource source, NativeCancellationToken cancellation,
-			NativeFilterLease capture, Supplier<T> action) {
+			QueryEvaluationContext context, NativeFilterLease feedback, Supplier<T> action) {
 		try (NativeCancellationToken.Scope cancellationScope = cancellation.enter();
-				SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource.attachEvaluation(source, capture)) {
+				SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource.attachEvaluation(source,
+						feedback)) {
 			// The enclosing decision owns forcing; children may select different physical operators. Restore the
 			// scope after every lazy advance and close, not only after constructing the child.
 			boolean nested = LmdbNativeEvaluationStrategy.enterKernelSubplan();
 			try {
-				return action.get();
+				NativeExecutionContext execution = source instanceof SyntheticValueSource synthetic
+						? synthetic.executionContext()
+						: null;
+				return execution == null ? action.get() : execution.withLexicalScope(context, action);
 			} finally {
 				LmdbNativeEvaluationStrategy.leaveKernelSubplan(nested);
 			}

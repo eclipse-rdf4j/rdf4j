@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
@@ -149,6 +150,13 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 			}
 		}
 		return true;
+	}
+
+	@Override
+	public SailClosable openWorkerDictionaryReader() {
+		// Only a single contributing statement source can certify the committed ID association.
+		NativeLmdbQuerySource active = onlyActiveSource();
+		return active == null ? null : active.openWorkerDictionaryReader();
 	}
 
 	@Override
@@ -885,6 +893,12 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public boolean supportsBorrowedFactorCounts() {
+		NativeLmdbQuerySource active = onlyActiveSource();
+		return active != null && active.supportsBorrowedFactorCounts();
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		if (activeSources.isEmpty()) {
 			return OptionalLong.of(0L);
@@ -917,7 +931,8 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	public OptionalLong exactDegree(long predicate, long key, boolean bySubject) {
 		NativeLmdbQuerySource active = onlyActiveSource();
 		if (active != null) {
-			return active.exactDegree(predicate, key, bySubject);
+			OptionalLong degree = active.exactDegree(predicate, key, bySubject);
+			return degree.isPresent() && degree.getAsLong() < 0L ? OptionalLong.empty() : degree;
 		}
 		if (activeSources.isEmpty()) {
 			return OptionalLong.empty();
@@ -929,7 +944,10 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 				return OptionalLong.empty();
 			}
 			long value = sourceDegree.getAsLong();
-			degree = Long.MAX_VALUE - degree < value ? Long.MAX_VALUE : degree + value;
+			if (value < 0L || Long.MAX_VALUE - degree < value) {
+				return OptionalLong.empty();
+			}
+			degree += value;
 		}
 		return OptionalLong.of(degree);
 	}
@@ -949,6 +967,13 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 			count += value;
 		}
 		return OptionalLong.of(count);
+	}
+
+	@Override
+	public AccessMetadata accessMetadata() {
+		NativeLmdbQuerySource active = onlyActiveSource();
+		// Several planes can share keys, and independent views can have different visibility.
+		return active == null ? AccessMetadata.UNAVAILABLE : active.accessMetadata();
 	}
 
 	@Override
@@ -1396,6 +1421,19 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public ContextCatalog contextCatalog() {
+		ContextCatalog shared = null;
+		for (NativeLmdbQuerySource source : activeSources) {
+			ContextCatalog catalog = source.contextCatalog();
+			if (catalog == null || shared != null && !shared.snapshot().equals(catalog.snapshot())) {
+				return null;
+			}
+			shared = catalog;
+		}
+		return shared;
+	}
+
+	@Override
 	public ParallelSource[] openParallelSources(int count) throws IOException {
 		NativeLmdbQuerySource active = onlyActiveSource();
 		if (active != null) {
@@ -1529,6 +1567,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		}
 
 		@Override
+		public ContextCatalog contextCatalog() {
+			return delegate.contextCatalog();
+		}
+
+		@Override
 		public synchronized void close() {
 			if (closed) {
 				return;
@@ -1602,6 +1645,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public LmdbNativeValueCodec nativeValueCodec() {
 			return delegate.nativeValueCodec();
+		}
+
+		@Override
+		public SailClosable openWorkerDictionaryReader() {
+			return delegate.openWorkerDictionaryReader();
 		}
 
 		@Override
@@ -1893,6 +1941,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		}
 
 		@Override
+		public boolean supportsBorrowedFactorCounts() {
+			return delegate.supportsBorrowedFactorCounts();
+		}
+
+		@Override
 		public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 			return delegate.adjacencyKeyDomainCardinality(predicate, bySubject);
 		}
@@ -1955,6 +2008,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public OptionalLong exactPredicateCount(long predicate) {
 			return delegate.exactPredicateCount(predicate);
+		}
+
+		@Override
+		public AccessMetadata accessMetadata() {
+			return delegate.accessMetadata();
 		}
 
 		@Override

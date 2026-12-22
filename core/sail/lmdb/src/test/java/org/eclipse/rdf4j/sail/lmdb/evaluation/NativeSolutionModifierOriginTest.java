@@ -494,7 +494,7 @@ class NativeSolutionModifierOriginTest {
 		parent.addBinding("v", HIT);
 		Projection projection = new Projection(new SingletonSet(), new ProjectionElemList(new ProjectionElem("v")));
 		try (var input = new CloseableIteratorIteration<BindingSet>(List.of(source).iterator());
-				var rows = new ProjectionIterator(projection, input, parent, CONTEXT, Set.of("v"))) {
+				var rows = new ProjectionIterator(projection, input, parent, CONTEXT)) {
 			BindingSet result = rows.next();
 			assertFalse(rows.hasNext());
 			return result;

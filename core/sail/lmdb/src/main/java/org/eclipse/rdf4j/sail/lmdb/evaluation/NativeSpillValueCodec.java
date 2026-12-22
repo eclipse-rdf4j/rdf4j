@@ -26,10 +26,9 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.RemoteBNode.CompactSpillScope;
-import org.eclipse.rdf4j.sail.lmdb.ValueStoreRevision;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
-/** Exact RDF spelling codec shared by payload spilling and physical result replay. One bounded I/O scratch buffer. */
+/** Exact RDF spelling codec for external operators. One bounded I/O scratch buffer. */
 final class NativeSpillValueCodec {
 	static final int BUFFER_BYTES = 1024;
 	private static final int TAG_SCOPED_BNODE = 0x7C;
@@ -38,16 +37,13 @@ final class NativeSpillValueCodec {
 	static final int TAG_STORE_TERM = 0x7D;
 	/** An xsd:integer literal whose canonical label fits a long: one primitive, replayed with the same label. */
 	static final int TAG_INTEGER_LITERAL = 0x7E;
-	private static final long NO_REVISION = Long.MIN_VALUE;
 	private final byte[] buffer = new byte[BUFFER_BYTES];
 	private final NativeCancellationToken cancellation;
 	private final UnaryOperator<Value> representative;
 	private final Runnable cooperativePoll;
 	private final NativeLmdbQuerySource termSource;
 	private final CompactSpillScope blankNodeOrigins;
-	/** Revision id of the dictionary generation the source resolves; learned from one probe, then compared. */
-	private long acceptedRevisionId = NO_REVISION;
-	private boolean revisionProbed;
+	private final NativeCompactTerms compactTerms;
 
 	NativeSpillValueCodec(NativeCancellationToken cancellation, UnaryOperator<Value> representative) {
 		this(cancellation, representative, null);
@@ -71,16 +67,7 @@ final class NativeSpillValueCodec {
 		this.representative = representative;
 		this.cooperativePoll = cooperativePoll;
 		this.termSource = termSource;
-	}
-
-	/** Readers own their I/O buffers and borrow only the writer's shared blank-node authority. */
-	NativeSpillValueCodec reader(NativeCancellationToken readerCancellation) {
-		return new NativeSpillValueCodec(readerCancellation, representative, cooperativePoll, termSource,
-				blankNodeOrigins);
-	}
-
-	void clearBlankNodeOrigins() {
-		blankNodeOrigins.clear();
+		this.compactTerms = termSource == null ? null : new NativeCompactTerms(termSource);
 	}
 
 	void write(DataOutput output, Value value) throws IOException {
@@ -89,13 +76,16 @@ final class NativeSpillValueCodec {
 
 	private void write(DataOutput output, Value value, int depth) throws IOException {
 		checkDepth(depth);
-		if (termSource != null && value instanceof LmdbValue term && storeTerm(term)) {
-			output.writeByte(TAG_STORE_TERM);
-			output.writeLong(term.getInternalID());
-			return;
+		if (compactTerms != null && value instanceof LmdbValue term) {
+			long id = compactTerms.storeId(term);
+			if (id != LmdbValue.UNKNOWN_ID) {
+				output.writeByte(TAG_STORE_TERM);
+				output.writeLong(id);
+				return;
+			}
 		}
 		if (value instanceof Literal literal && literal.getCoreDatatype() == CoreDatatype.XSD.INTEGER) {
-			long integer = canonicalLong(literal.getLabel());
+			long integer = NativeCompactTerms.canonicalLong(literal.getLabel());
 			if (integer != Long.MIN_VALUE) {
 				output.writeByte(TAG_INTEGER_LITERAL);
 				output.writeLong(integer);
@@ -220,62 +210,6 @@ final class NativeSpillValueCodec {
 				input.readBoolean(), input.readBoolean());
 		};
 		return blankNodeOrigins.restore(alias, origin);
-	}
-
-	/**
-	 * Whether {@code term} is a term of the codec's dictionary source: same value store and the same dictionary
-	 * generation the source resolves IDs against (learned once from a probe lookup, so a foreign or older-generation
-	 * native term keeps its exact lexical spelling).
-	 */
-	private boolean storeTerm(LmdbValue term) {
-		long id = term.getInternalID();
-		ValueStoreRevision revision = term.getValueStoreRevision();
-		if (id == LmdbValue.UNKNOWN_ID || revision == null || revision.getValueStore() == null
-				|| revision.getValueStore() != backingIdSpace(termSource)) {
-			return false;
-		}
-		if (!revisionProbed) {
-			revisionProbed = true;
-			Value probe = termSource.lazyValue(id);
-			if (probe instanceof LmdbValue resolved && resolved.getValueStoreRevision() != null
-					&& resolved.getValueStoreRevision().getValueStore() == revision.getValueStore()) {
-				acceptedRevisionId = resolved.getValueStoreRevision().getRevisionId();
-			}
-		}
-		return acceptedRevisionId != NO_REVISION && revision.getRevisionId() == acceptedRevisionId;
-	}
-
-	/**
-	 * The dictionary a source resolves store IDs against: a synthetic evaluation wrapper delegates every non-synthetic
-	 * ID to its backing source, so its terms carry that backing store's revision.
-	 */
-	private static Object backingIdSpace(NativeLmdbQuerySource source) {
-		return source instanceof SyntheticValueSource synthetic ? backingIdSpace(synthetic.delegate)
-				: source.idSpace();
-	}
-
-	/** The long whose decimal spelling is exactly {@code label}, or Long.MIN_VALUE when there is none. */
-	private static long canonicalLong(String label) {
-		int length = label.length();
-		if (length == 0 || length > 19) {
-			return Long.MIN_VALUE;
-		}
-		char first = label.charAt(0);
-		if (first == '+' || first == '0' && length > 1 || first == '-' && (length == 1 || label.charAt(1) == '0')) {
-			return Long.MIN_VALUE;
-		}
-		for (int i = first == '-' ? 1 : 0; i < length; i++) {
-			char c = label.charAt(i);
-			if (c < '0' || c > '9') {
-				return Long.MIN_VALUE;
-			}
-		}
-		try {
-			long parsed = Long.parseLong(label);
-			return parsed == Long.MIN_VALUE ? Long.MIN_VALUE : parsed;
-		} catch (NumberFormatException overflow) {
-			return Long.MIN_VALUE;
-		}
 	}
 
 	void writeString(DataOutput output, String text) throws IOException {

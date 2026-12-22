@@ -190,7 +190,7 @@ public final class LmdbProjectedJoinWitness implements PackedPhysicalStrategy.Pa
 	static LmdbNativeCostQuote withMembership(LmdbNativeCostQuote quote) {
 		double inputs = quote.total().expected(Feature.OUTPUT_MATERIALIZATION);
 		var updates = LmdbNativeCostVector.bounds(Feature.DISTINCT_UPDATE, 0D, inputs,
-				Math.max(inputs, quote.total().high(Feature.OUTPUT_MATERIALIZATION)));
+				quote.total().high(Feature.OUTPUT_MATERIALIZATION));
 		return new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(updates), quote.outputRows(),
 				quote.ordered(), quote.distinct(), quote.chunked(), quote.inputSpread(), quote.outputProvenEmpty());
 	}
@@ -202,9 +202,10 @@ public final class LmdbProjectedJoinWitness implements PackedPhysicalStrategy.Pa
 		var forecast = planned.total();
 		var actual = live.total();
 		for (var feature : Feature.values()) {
-			if (feature != Feature.DISTINCT_UPDATE && (forecast.expected(feature) != actual.expected(feature)
-					|| forecast.low(feature) != actual.low(feature)
-					|| forecast.high(feature) != actual.high(feature))) {
+			if (feature != Feature.DISTINCT_UPDATE
+					&& (Double.compare(forecast.expected(feature), actual.expected(feature)) != 0
+							|| forecast.low(feature) != actual.low(feature)
+							|| forecast.high(feature) != actual.high(feature))) {
 				return false;
 			}
 		}
@@ -224,11 +225,11 @@ public final class LmdbProjectedJoinWitness implements PackedPhysicalStrategy.Pa
 	}
 
 	public double scanned() {
-		return arms.get(best).quote().total().expected(Feature.SCANNED_ROW);
+		return arms.get(best).quote().total().expectedSourceReads();
 	}
 
 	public double seeks() {
-		return arms.get(best).quote().total().expected(Feature.INDEX_SEEK);
+		return arms.get(best).quote().total().expectedPositionedLookups();
 	}
 
 	public double outputRows() {

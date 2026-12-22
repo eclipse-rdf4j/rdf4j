@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -198,14 +199,19 @@ class NativeNestedAggregateProjectionAuthorityTest {
 			expected = QueryResults.asList(rows);
 		}
 		assertEquals(1, expected.size());
-		assertEquals(fullCat ? Set.of("external", "length", "cat") : Set.of("external", "length"),
-				expected.getFirst().getBindingNames());
-		assertEquals(EXTERNAL, expected.getFirst().getValue("external"));
+		// The projection copies a mapped caller value; a name that is only a hidden parameter stays unbound.
+		Set<String> names = new HashSet<>(fullCat ? Set.of("length", "cat") : Set.of("length"));
+		if (!metadataOnly) {
+			names.add("external");
+		}
+		assertEquals(names, expected.getFirst().getBindingNames());
+		assertEquals(metadataOnly ? null : EXTERNAL, expected.getFirst().getValue("external"));
 		assertEquals(expectedLength, ((Literal) expected.getFirst().getValue("length")).intValue());
 		if (fullCat) {
 			assertEquals("urn:ab", ((Literal) expected.getFirst().getValue("cat")).getLabel());
 		}
-		assertTrue(BindingSetOrigin.of(expected.getFirst()).isRequest("external"));
+		assertEquals(!metadataOnly, BindingSetOrigin.of(expected.getFirst()).isRequest("external"));
+		assertEquals(metadataOnly, BindingSetOrigin.of(expected.getFirst()).isLocal("external"));
 		assertTrue(BindingSetOrigin.of(expected.getFirst()).isLocal("length"));
 		if (failedTarget) {
 			assertFalse(expected.getFirst().hasBinding("bad"));
@@ -257,7 +263,8 @@ class NativeNestedAggregateProjectionAuthorityTest {
 		assertTrue(source.opened > openedBeforeNative,
 				"the native source advances after both the ordinary oracle and compilation");
 		assertEquals(source.opened, source.closed);
-		assertTrue(BindingSetOrigin.of(actual.getFirst()).isRequest("external"));
+		assertEquals(!metadataOnly, BindingSetOrigin.of(actual.getFirst()).isRequest("external"));
+		assertEquals(metadataOnly, BindingSetOrigin.of(actual.getFirst()).isLocal("external"));
 		assertTrue(BindingSetOrigin.of(actual.getFirst()).isLocal("length"));
 		if (failedTarget) {
 			assertFalse(actual.getFirst().hasBinding("bad"));

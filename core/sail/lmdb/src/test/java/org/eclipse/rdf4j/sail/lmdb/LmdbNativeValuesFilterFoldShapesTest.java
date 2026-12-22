@@ -44,6 +44,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
@@ -225,6 +226,149 @@ class LmdbNativeValuesFilterFoldShapesTest {
 				.as("the matching bag above must come from actual LMDB execution; planned diagnostics:\n" + planned)
 				.startsWith("LMDB native physical plan (executed)")
 				.contains("nativeExecutionPath=");
+	}
+
+	@Test
+	void distinctOptionalFillsNullableSharedColumns() {
+		for (String left : List.of(
+				"VALUES (?e ?v) { (ex:c1 \"DX-200\") (ex:c4 UNDEF) (ex:c4 UNDEF) }",
+				"{ ex:c1 ex:code ?v BIND(ex:c1 AS ?e) } UNION { VALUES ?e { ex:c4 } }",
+				"VALUES ?e { ex:c1 ex:c4 } OPTIONAL { ?e ex:code ?v FILTER(?v = \"DX-200\") }")) {
+			String query = PREFIXES + "SELECT DISTINCT ?v WHERE { " + left + " OPTIONAL { ?e ex:code ?v } }";
+			List<String> expected = rows(memoryRepository, query);
+			assertThat(expected).as(query).containsExactly("{v=\"DX-200\"}", "{v=\"DX-201\"}", "{v=\"DX-203\"}");
+			long nativeBefore = KernelExecutionTestAccess.semanticNativeCompiles();
+			long hostedBefore = KernelExecutionTestAccess.hostedGenericCompiles();
+			long islandsBefore = KernelExecutionTestAccess.islandCompiles();
+			List<String> actual = rows(lmdbRepository, query);
+			long nativeAfter = KernelExecutionTestAccess.semanticNativeCompiles();
+			long hostedAfter = KernelExecutionTestAccess.hostedGenericCompiles();
+			long islandsAfter = KernelExecutionTestAccess.islandCompiles();
+			assertThat(actual).as("%s%n%s", query, explain(query)).isEqualTo(expected);
+			assertThat(nativeAfter).isGreaterThan(nativeBefore);
+			assertThat(hostedAfter).isEqualTo(hostedBefore);
+			assertThat(islandsAfter).isEqualTo(islandsBefore);
+		}
+	}
+
+	@Test
+	void distinctPrunesReadOnlyOptionalThatReferencesNullableProjectedBinding() {
+		for (String condition : List.of("BOUND(?v)", "EXISTS { ?e ex:altCode ?v }")) {
+			String query = PREFIXES + "SELECT DISTINCT ?e ?v WHERE {"
+					+ " ?e a ex:Condition ."
+					+ " OPTIONAL { ?e ex:altCode ?v }"
+					+ " OPTIONAL { ?e ex:code ?ignored FILTER(" + condition + ") }"
+					+ " }";
+			List<String> expected = rows(memoryRepository, query);
+			assertThat(expected).as(query).isNotEmpty();
+			String rendered = explain(query);
+			assertThat(rows(lmdbRepository, query)).as("%s%n%s", query, rendered).isEqualTo(expected);
+			String physical = rendered.substring(0, rendered.indexOf("\nQuery explanation"));
+			assertThat(physical).as("the read-only OPTIONAL must be pruned:\n" + query)
+					.contains("NativeRows(arg=")
+					.doesNotContain("right=Filter(");
+		}
+	}
+
+	@ParameterizedTest(name = "direct adjacency = {0}")
+	@ValueSource(booleans = { true, false })
+	void distinctRetainsOptionalThatOverwritesAssuredProjectedBinding(boolean adjacency, @TempDir File other)
+			throws Exception {
+		SailRepository repository = lmdbRepository;
+		if (!adjacency) {
+			repository = new SailRepository(new LmdbStore(other, new LmdbStoreConfig("spoc,posc,ospc")
+					.setNativeEvaluationEnabled(true)
+					.setDirectAdjacencyEnabled(false)));
+			load(repository);
+		}
+		try {
+			String retained = PREFIXES + "SELECT DISTINCT ?e WHERE { ?e a ex:Condition }";
+			assertThat(rows(memoryRepository, retained)).as("the rows without the OPTIONAL").hasSize(6);
+			assertOverwritingOptional(repository, "BIND(?replacement AS ?e)", 3);
+			assertOverwritingOptional(repository, "OPTIONAL { BIND(?replacement AS ?e) }", 4);
+		} finally {
+			if (repository != lmdbRepository) {
+				repository.shutDown();
+			}
+		}
+	}
+
+	/**
+	 * The projection boundary owns the root, because ?e is the target of a BIND, and keeps the ordinary OPTIONAL and
+	 * BIND; only the leaves below them have native plans of their own.
+	 */
+	private static void assertOverwritingOptional(SailRepository repository, String assignment, int nativeCompiles) {
+		String query = PREFIXES + "SELECT DISTINCT ?e WHERE { ?e a ex:Condition . OPTIONAL { "
+				+ "VALUES ?replacement { ex:c1 ex:c2 } " + assignment + " } }";
+		List<String> expected = rows(memoryRepository, query);
+		assertThat(expected).as(query).hasSize(2);
+		long nativeBefore = KernelExecutionTestAccess.semanticNativeCompiles();
+		long hostedBefore = KernelExecutionTestAccess.hostedGenericCompiles();
+		long islandsBefore = KernelExecutionTestAccess.islandCompiles();
+		List<String> actual = rows(repository, query);
+		long nativeAfter = KernelExecutionTestAccess.semanticNativeCompiles();
+		long hostedAfter = KernelExecutionTestAccess.hostedGenericCompiles();
+		long islandsAfter = KernelExecutionTestAccess.islandCompiles();
+		String executed = explain(repository, Explanation.Level.Telemetry, query);
+		assertThat(actual).as("%s%n%s", query, executed).isEqualTo(expected);
+		assertThat(nativeAfter - nativeBefore).as("the boundary and its leaves:%n%s", executed)
+				.isEqualTo(nativeCompiles);
+		assertThat(hostedAfter).as("no generic root").isEqualTo(hostedBefore);
+		assertThat(islandsAfter).as("no generic island").isEqualTo(islandsBefore);
+		assertThat(executed).contains("nativeExecutionPath=nativeProjectionBoundary", "LeftJoin (", "Extension (");
+	}
+
+	@Test
+	void distinctDoesNotCollapseInputsBeforeUuid() {
+		for (String body : List.of("VALUES ?ignored { 1 1 }",
+				"ex:c4 a ex:Condition OPTIONAL { ex:c4 ex:code ?ignored }")) {
+			String query = PREFIXES + "SELECT DISTINCT ?id WHERE { " + body + " BIND(UUID() AS ?id) }";
+			assertThat(rows(memoryRepository, query)).as(query).hasSize(2).doesNotHaveDuplicates();
+			assertThat(rows(lmdbRepository, query)).as("%s%n%s", query, explain(query))
+					.hasSize(2)
+					.doesNotHaveDuplicates();
+		}
+	}
+
+	@Test
+	void joinedFiltersNeedTheSameValuesRow() {
+		String query = PREFIXES + """
+				SELECT DISTINCT ?e WHERE {
+				  VALUES ?t { "DX-200" "RX-1" }
+				  ?e ex:code ?code ; ex:altCode ?alt .
+				  FILTER(?code = ?t)
+				  FILTER(?alt = ?t)
+				}
+				""";
+		// c6 has both codes but no single ?t agrees with both.
+		assertThat(rows(memoryRepository, query)).isEmpty();
+		assertThat(rows(lmdbRepository, query)).as("%s%n%s", query, explain(query)).isEmpty();
+	}
+
+	@Test
+	void valuesUsedAsJoinKeyAndFilterOperandMustAgree() {
+		String query = PREFIXES + """
+				SELECT DISTINCT ?e WHERE {
+				  VALUES ?t { "DX-200" "RX-1" }
+				  ?e ex:code ?code ; ex:altCode ?t .
+				  FILTER(?code = ?t)
+				}
+				""";
+		assertThat(rows(memoryRepository, query)).isEmpty();
+		assertThat(rows(lmdbRepository, query)).as("%s%n%s", query, explain(query)).isEmpty();
+	}
+
+	@Test
+	void existsRequiresEqualityOfRepeatedUnboundVariables() {
+		String query = PREFIXES + """
+				SELECT ?e WHERE {
+				  VALUES (?e ?x) { (ex:c1 UNDEF) (ex:c2 ex:c2) }
+				  ?e a ex:Condition .
+				  FILTER EXISTS { ?x ex:code ?x }
+				}
+				""";
+		assertThat(rows(memoryRepository, query)).isEmpty();
+		assertThat(rows(lmdbRepository, query)).as("%s%n%s", query, explain(query)).isEmpty();
 	}
 
 	@Test

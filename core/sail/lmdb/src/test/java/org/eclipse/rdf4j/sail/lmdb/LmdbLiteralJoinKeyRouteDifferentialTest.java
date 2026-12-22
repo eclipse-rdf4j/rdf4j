@@ -111,8 +111,9 @@ class LmdbLiteralJoinKeyRouteDifferentialTest {
 					+ "\n  native experimental plan=" + nativeExperimental.executedPlan
 					+ "\n  native experimental bag=" + nativeExperimental.bag);
 
-			assertAll("format-7 literal join key provenance and semantics",
-					() -> assertThat(stored.formatVersion).as("the reproduction uses format 7").isEqualTo(7),
+			assertAll("current-format literal join key provenance and semantics",
+					() -> assertThat(stored.formatVersion).as("the reproduction uses the current format")
+							.isEqualTo(LmdbStoreFormat.CURRENT_VERSION),
 					() -> assertThat(stored.left.language).isEqualTo("\u017f"),
 					() -> assertThat(stored.right.language).isEqualTo("s"),
 					() -> assertThat(stored.left.internalId).isNotEqualTo(stored.right.internalId),

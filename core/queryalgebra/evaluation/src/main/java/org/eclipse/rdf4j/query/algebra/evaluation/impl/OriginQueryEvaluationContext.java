@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionReplayMemory;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 
 /** Keeps invocation origins across custom row factories while retaining their existing storage/access contracts. */
@@ -44,6 +45,11 @@ final class OriginQueryEvaluationContext implements QueryEvaluationContext {
 	@Override
 	public ActiveGraph getActiveGraph() {
 		return delegate.getActiveGraph();
+	}
+
+	@Override
+	public RestrictionReplayMemory openRestrictionReplayMemory() {
+		return delegate.openRestrictionReplayMemory();
 	}
 
 	@Override

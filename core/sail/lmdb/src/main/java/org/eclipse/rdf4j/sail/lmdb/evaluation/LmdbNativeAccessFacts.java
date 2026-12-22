@@ -66,10 +66,13 @@ final class LmdbNativeAccessFacts {
 	 * @param sourceRowsHigh         legacy source-population ceiling, including repeated fixed-context scans; this is
 	 *                               not a receipt for a later execution view
 	 * @param adjacencyDirectoryHigh directory-work ceiling with that source population, not sampled output rows
+	 * @param lmdbExpected           modeled work of the LMDB access, inside {@code lmdb}
+	 * @param adjacencyExpected      modeled work of the adjacency access, or NaN when it has no point estimate
+	 * @param quantities             the scoped quantities behind the modeled access features
 	 */
 	record Quote(int physicalMask, int prefixMask, int residualFields, double outputRows, double scannedRows,
 			LmdbNativeWork lmdb, LmdbNativeWork adjacency, double sourceRowsHigh, double adjacencyDirectoryHigh,
-			LmdbAccessQuantityQuote quantities) {
+			double lmdbExpected, double adjacencyExpected, LmdbAccessQuantityQuote quantities) {
 
 		Quote {
 			Objects.requireNonNull(lmdb, "lmdb");
@@ -77,9 +80,10 @@ final class LmdbNativeAccessFacts {
 		}
 
 		Quote(int physicalMask, int prefixMask, int residualFields, double outputRows, double scannedRows,
-				LmdbNativeWork lmdb, LmdbNativeWork adjacency, double sourceRowsHigh, double adjacencyDirectoryHigh) {
+				LmdbNativeWork lmdb, LmdbNativeWork adjacency, double sourceRowsHigh, double adjacencyDirectoryHigh,
+				double lmdbExpected, double adjacencyExpected) {
 			this(physicalMask, prefixMask, residualFields, outputRows, scannedRows, lmdb, adjacency, sourceRowsHigh,
-					adjacencyDirectoryHigh, LmdbAccessQuantityQuote.nativeCandidate(
+					adjacencyDirectoryHigh, lmdbExpected, adjacencyExpected, LmdbAccessQuantityQuote.nativeCandidate(
 							LmdbIndexAccessFeatures.of(physicalMask, prefixMask), outputRows, scannedRows, Double.NaN,
 							Double.NaN, -1, -1, sourceRowsHigh, residualFields, RESIDUAL_SEEK_SHARE));
 		}
@@ -89,13 +93,14 @@ final class LmdbNativeAccessFacts {
 				LmdbNativeWork lmdb, LmdbNativeWork adjacency) {
 			this(physicalMask, prefixMask, residualFields, outputRows, scannedRows, lmdb, adjacency,
 					Math.max(LmdbNativeCostQuote.UNBOUNDED_COUNT, Math.max(outputRows, scannedRows)),
-					LmdbNativeCostQuote.UNBOUNDED_COUNT);
+					LmdbNativeCostQuote.UNBOUNDED_COUNT, lmdb.point(),
+					adjacency == null ? Double.NaN : adjacency.point());
 		}
 
 		/** The same pinned-source bounds on a forced LMDB access, including an adjacency binding retry. */
 		Quote withoutAdjacency() {
 			return new Quote(physicalMask, prefixMask, residualFields, outputRows, scannedRows, lmdb, null,
-					sourceRowsHigh, adjacencyDirectoryHigh, quantities);
+					sourceRowsHigh, adjacencyDirectoryHigh, lmdbExpected, Double.NaN, quantities);
 		}
 
 		/** The source that gives the lower bound of {@link #combined()}. */
@@ -120,10 +125,9 @@ final class LmdbNativeAccessFacts {
 			return adjacency == null || lmdb.beats(adjacency) ? Source.LMDB : Source.ADJACENCY;
 		}
 
-		/** Point estimate for planning: the midpoint of the interval of the source that will be opened. */
+		/** The modeled work of the selected access, when its inputs support a point estimate. */
 		double expected() {
-			LmdbNativeWork selected = combined();
-			return (selected.low() + selected.high()) / 2D;
+			return selectedSource() == Source.LMDB ? lmdbExpected : adjacencyExpected;
 		}
 
 		/**
@@ -132,14 +136,35 @@ final class LmdbNativeAccessFacts {
 		 * share are pricing inputs, not observed cursor operations. Adjacency decodes rows and scans its directory.
 		 */
 		LmdbNativeCostVector vector(int sources, int scans) {
+			return vector(selectedSource(), sources, scans);
+		}
+
+		/** Runtime evidence or a declined adjacency open can select either admitted source. */
+		LmdbNativeCostVector vectorWithSourceBounds(int sources, int scans) {
+			LmdbNativeCostVector preferred = vector(sources, scans);
+			if (adjacency == null) {
+				return preferred;
+			}
+			Source alternateSource = selectedSource() == Source.ADJACENCY ? Source.LMDB : Source.ADJACENCY;
+			LmdbNativeCostVector alternate = vector(alternateSource, sources, scans);
+			LmdbNativeCostVector.Builder result = LmdbNativeCostVector.builder();
+			for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+				result.add(feature, Math.min(preferred.low(feature), alternate.low(feature)),
+						preferred.expected(feature),
+						Math.max(preferred.high(feature), alternate.high(feature)));
+			}
+			return result.build();
+		}
+
+		private LmdbNativeCostVector vector(Source selectedSource, int sources, int scans) {
 			LmdbNativeCostVector.Builder builder = LmdbNativeCostVector.builder();
 			var seeks = quantities.nativeSeeks(sources, scans, RESIDUAL_SEEK_SHARE);
-			if (selectedSource() == Source.ADJACENCY) {
+			if (selectedSource == Source.ADJACENCY) {
 				double rows = Math.max(0D, quantities.emittedRows().point());
-				double directory = Math.max(0D, adjacency.high() - rows);
+				double directory = Math.max(0D, adjacencyExpected - rows);
 				builder.add(LmdbNativeCostVector.Feature.INDEX_SEEK, seeks.lower())
 						.add(LmdbNativeCostVector.Feature.DECODED_ROW, 0D, rows, Math.max(rows, sourceRowsHigh))
-						.add(LmdbNativeCostVector.Feature.SCANNED_ROW, 0D, directory / 2D,
+						.add(LmdbNativeCostVector.Feature.SCANNED_ROW, 0D, directory,
 								Math.max(directory, adjacencyDirectoryHigh));
 				return builder.build();
 			}
@@ -156,13 +181,15 @@ final class LmdbNativeAccessFacts {
 	private final NativeLmdbQuerySource source;
 	private final IndexAccessProfile profile;
 	private final boolean encounterOrder;
+	private final boolean forceLmdb;
 
 	private LmdbNativeAccessFacts(PatternPlan pattern, NativeLmdbQuerySource source, IndexAccessProfile profile,
-			boolean encounterOrder) {
+			boolean encounterOrder, boolean forceLmdb) {
 		this.pattern = pattern;
 		this.source = source;
 		this.profile = profile;
 		this.encounterOrder = encounterOrder;
+		this.forceLmdb = forceLmdb;
 	}
 
 	/** Facts for {@code pattern}; the pattern's compiled access profile is used, or {@code null} when it has none. */
@@ -173,18 +200,69 @@ final class LmdbNativeAccessFacts {
 	static LmdbNativeAccessFacts forPattern(PatternPlan pattern, NativeLmdbQuerySource source, boolean encounterOrder) {
 		Objects.requireNonNull(pattern, "pattern");
 		return pattern.accessProfile == null ? null
-				: new LmdbNativeAccessFacts(pattern, source, pattern.accessProfile,
-						encounterOrder);
+				: new LmdbNativeAccessFacts(pattern, source, pattern.accessProfile, encounterOrder, false);
+	}
+
+	/** Access facts for the row cursor's selected source contract, including explicit persistent-index scans. */
+	static LmdbNativeAccessFacts forRow(PatternPlan pattern, RowState row) {
+		Objects.requireNonNull(pattern, "pattern");
+		return pattern.accessProfile == null ? null
+				: new LmdbNativeAccessFacts(pattern, row == null ? null : row.source, pattern.accessProfile,
+						row != null && row.encounterOrderRequired, row != null && row.directLmdbSweep);
+	}
+
+	/** Setup per physical source and actual context open, shared with the typed INDEX_SEEK feature. */
+	double setupWork(int physicalMask) {
+		int mask = physicalMask | constantMask();
+		int scans = pattern.contexts.isFixed() && (mask & CONTEXT) == 0 ? pattern.contexts.ids.length : 1;
+		return LmdbNativeWork.SEEK * profile.sources() * scans;
+	}
+
+	/**
+	 * Whole-access point cost in legacy work units. Adjacency's source-arbiter interval describes traversal only;
+	 * unlike the LMDB interval it does not already include the common per-open setup represented by INDEX_SEEK.
+	 */
+	double expectedWork(int physicalMask) {
+		Quote quote = quote(physicalMask);
+		return quote.expected() + (quote.selectedSource() == Source.ADJACENCY ? setupWork(physicalMask) : 0D);
+	}
+
+	/**
+	 * Complete-open work bounds from the pinned source, independently of the sampled planning interval. A concrete hot
+	 * key can contain the entire source even when the average prefix or adjacency run is small. An adjacency view may
+	 * also decline to bind, so a finite upper must cover the LMDB fallback as well as the preferred access.
+	 */
+	LmdbNativeWork physicalWork(int physicalMask) {
+		Quote quote = quote(physicalMask);
+		int mask = physicalMask | constantMask();
+		int scans = pattern.contexts.isFixed() && (mask & CONTEXT) == 0 ? pattern.contexts.ids.length : 1;
+		double seek = LmdbNativeWork.SEEK * profile.sources() * scans;
+		double visit = quote.residualFields() > 0 || pattern.range != null ? 1D + LmdbNativeWork.SEEK : 1D;
+		double high = Math.max(quote.lmdb().high(), seek + quote.sourceRowsHigh() * visit);
+		// With no bound field or range to restrict the walk, a complete source open visits every entry.
+		double low = quote.physicalMask() == 0 && pattern.range == null ? seek + quote.sourceRowsHigh()
+				: Math.min(seek, quote.lmdb().low());
+		if (quote.adjacency() != null) {
+			low = 0D;
+			high = Math.max(high, quote.sourceRowsHigh() + quote.adjacencyDirectoryHigh());
+		}
+		return LmdbNativeWork.between(low, high);
 	}
 
 	/** Prices the pattern with the given physical fields bound; constant terms are always bound. */
 	Quote quote(int physicalMask) {
+		return quoteWithPrefix(physicalMask, null);
+	}
+
+	/** A concrete storage request has already been resolved against the pinned index generation. */
+	Quote quoteWithPrefix(int physicalMask, Integer pinnedPrefix) {
 		int mask = physicalMask | constantMask();
+		boolean directLmdb = forcesLmdbCursor(mask);
 		int scans = pattern.contexts.isFixed() && (mask & CONTEXT) == 0 ? pattern.contexts.ids.length : 1;
 		if (pattern.contexts.isFixed()) {
 			mask |= CONTEXT;
 		}
-		int prefix = pattern.pricedPrefix(mask, source, encounterOrder);
+		int prefix = pinnedPrefix != null ? pinnedPrefix : pattern.pricedPrefix(mask, source, encounterOrder);
 		double retainedVisits = retainedVisits(mask, prefix);
 		double rows = Double.isFinite(retainedVisits) && retainedVisits >= 0d ? retainedVisits : rows(mask);
 		long features = LmdbIndexAccessFeatures.of(mask, prefix);
@@ -231,23 +309,31 @@ final class LmdbNativeAccessFacts {
 				// the prefix range is walked and filtered; its size is statistical when a fan-out is known, else
 				// bounded
 				// by the whole source
-				prefixPopulation = prefixRangeRows(prefix, entries);
+				prefixPopulation = prefixRangeRows(prefix, entries, scans);
 				scanned = LmdbAccessQuantityQuote.candidateRows(rows, prefixPopulation);
 				lmdbLow = seek;
 				lmdbHigh = seek + scanned * residualVisit;
 			}
 		}
 		LmdbNativeWork lmdb = LmdbNativeWork.between(lmdbLow, Math.max(lmdbLow, lmdbHigh));
+		double lmdbExpected = seek + scanned * (residualFields > 0 ? 1D + LmdbNativeWork.SEEK * RESIDUAL_SEEK_SHARE
+				: 1D);
+		if (prefix < 0 && pattern.statementOrder != null) {
+			lmdbExpected += sortWork(entries);
+		}
 		// Point estimates still choose and price the preferred access. Complete-open feature ceilings use the
 		// pinned source population instead: neither a sampled match count nor a mean fanout is an upper bound.
-		LmdbNativeWork adjacency = adjacency(mask, rows, scans);
-		LmdbNativeWork adjacencyCeiling = adjacency == null ? null : adjacency(mask, entries, scans);
-		double directoryHigh = adjacencyCeiling == null ? 0D : Math.max(0D, adjacencyCeiling.high() - entries);
+		double adjacencyExpected = directLmdb ? Double.NaN : adjacencyWork(mask, rows, scans, true);
+		LmdbNativeWork adjacency = Double.isFinite(adjacencyExpected)
+				? LmdbNativeWork.between(adjacencyExpected * 0.75D, adjacencyExpected * 1.25D)
+				: null;
+		double adjacencyCeiling = adjacency == null ? 0D : adjacencyWork(mask, entries, scans, false) * 1.25D;
+		double directoryHigh = Math.max(0D, adjacencyCeiling - entries);
 		LmdbAccessQuantityQuote quantities = LmdbAccessQuantityQuote.nativeCandidate(features, rows, scanned,
 				profile.entries(), prefixPopulation, profile.sources(), scans, entries, residualFields,
 				RESIDUAL_SEEK_SHARE);
 		return new Quote(mask, prefix, residualFields, rows, scanned, lmdb, adjacency, entries, directoryHigh,
-				quantities);
+				lmdbExpected, adjacencyExpected, quantities);
 	}
 
 	/** Only a complete, unaffected lookup has the same physical visits and output grain as the retained forecast. */
@@ -264,30 +350,49 @@ final class LmdbNativeAccessFacts {
 				pattern.o.constant);
 	}
 
-	/**
-	 * Rows in the index range selected by {@code prefix}: the predicate fan-out when the prefix fixes the predicate and
-	 * exactly one of subject or object, otherwise the whole source as an upper bound.
-	 */
-	private double prefixRangeRows(int prefix, double entries) {
+	private boolean forcesLmdbCursor(int mask) {
+		if (!forceLmdb) {
+			return false;
+		}
+		int outputFields = (pattern.s.hasSlot() ? SUBJECT : 0) | (pattern.p.hasSlot() ? PREDICATE : 0)
+				| (pattern.o.hasSlot() ? OBJECT : 0) | (pattern.c.hasSlot() ? CONTEXT : 0);
+		boolean singleContext = (mask & CONTEXT) != 0 || pattern.contexts.isFixed() && pattern.contexts.ids.length <= 1;
+		// PatternPlan checks a fully bound, single-context pattern with source.has before opening an iterator.
+		// That existence API keeps its ordinary source arbitration even on a row that forces LMDB cursors.
+		return (outputFields & ~mask) != 0 || !singleContext;
+	}
+
+	/** Only fields in the physical prefix restrict the walk. A residual key can filter it only afterwards. */
+	private double prefixRangeRows(int prefix, double entries, int scans) {
+		if ((prefix & PREDICATE) == 0 || !pattern.p.isConstant()) {
+			return entries;
+		}
+		long count = pattern.population.predicateRows();
+		double rows = count < 0 ? entries : Math.min(entries, (double) count * scans);
 		boolean subject = (prefix & SUBJECT) != 0;
 		boolean object = (prefix & OBJECT) != 0;
-		if ((prefix & PREDICATE) != 0 && pattern.p.isConstant() && subject != object && source != null) {
-			OptionalDouble fanOut = source.meanFanOut(pattern.p.constant, subject);
-			if (fanOut.isPresent() && Double.isFinite(fanOut.getAsDouble()) && fanOut.getAsDouble() >= 0D) {
-				return Math.min(entries, fanOut.getAsDouble());
+		if (subject != object) {
+			long degree = subject ? pattern.population.subjectDegree() : pattern.population.objectDegree();
+			if (degree >= 0) {
+				return Math.min(rows, (double) degree * scans);
+			}
+			if (source != null) {
+				OptionalDouble fanOut = source.meanFanOut(pattern.p.constant, subject);
+				if (fanOut.isPresent() && Double.isFinite(fanOut.getAsDouble()) && fanOut.getAsDouble() >= 0D) {
+					return Math.min(rows, fanOut.getAsDouble());
+				}
 			}
 		}
-		return entries;
+		return rows;
 	}
 
 	/**
 	 * The adjacency candidate, mirroring the store's own estimate (rows, plus the node or predicate directory when the
-	 * predicate is unbound, plus the merge or sort an order requires, plus context filtering), widened to the same 0.75
-	 * to 1.25 band the statement-access arbiter uses. Null when the adjacency index cannot serve the shape.
+	 * predicate is unbound, plus the merge or sort an order requires, plus context filtering).
 	 */
-	private LmdbNativeWork adjacency(int mask, double rows, int scans) {
+	private double adjacencyWork(int mask, double rows, int scans, boolean planning) {
 		if (!profile.adjacencyPossible()) {
-			return null;
+			return Double.NaN;
 		}
 		boolean predicateBound = (mask & PREDICATE) != 0;
 		boolean subjectBound = (mask & SUBJECT) != 0;
@@ -298,13 +403,13 @@ final class LmdbNativeAccessFacts {
 		if (!predicateBound) {
 			boolean nodeOrder = order == null || order == StatementOrder.P;
 			if (nodeOrder && subjectBound && profile.outgoingAdjacencyWork() >= 0L) {
-				work += profile.outgoingAdjacencyWork() * (double) scans;
+				work += nodeDirectoryWork(true, profile.outgoingAdjacencyWork(), planning) * scans;
 			} else if (nodeOrder && objectBound && profile.incomingAdjacencyWork() >= 0L) {
-				work += profile.incomingAdjacencyWork() * (double) scans;
+				work += nodeDirectoryWork(false, profile.incomingAdjacencyWork(), planning) * scans;
 			} else if (domain >= 0D) {
 				work += domain * scans;
 			} else {
-				return null;
+				return Double.NaN;
 			}
 		}
 		if (order == StatementOrder.S || order == StatementOrder.O) {
@@ -321,7 +426,19 @@ final class LmdbNativeAccessFacts {
 		if ((mask & CONTEXT) != 0) {
 			work += rows * 0.125D;
 		}
-		return LmdbNativeWork.between(work * 0.75D, work * 1.25D);
+		return work;
+	}
+
+	private double nodeDirectoryWork(boolean bySubject, long upper, boolean planning) {
+		if (planning && source != null) {
+			OptionalDouble mean = source.meanNodePredicates(bySubject);
+			if (mean.isPresent() && Double.isFinite(mean.getAsDouble()) && mean.getAsDouble() >= 0D) {
+				// A node-keyed access reads only that node's predicate directory. The profile upper spans the
+				// entire pinned directory and remains a physical ceiling, not the expected cost of every probe.
+				return Math.min(upper, mean.getAsDouble());
+			}
+		}
+		return upper;
 	}
 
 	private int constantMask() {

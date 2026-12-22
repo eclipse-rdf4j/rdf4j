@@ -779,10 +779,11 @@ class LmdbNativeFilterAttemptCompletionTest {
 	@Test
 	void nestedCompiledRowWithBorrowedQueryOwnerRemainsUnobserved() throws Exception {
 		try (Fixture fixture = new Fixture(directory)) {
-			QueryEvaluationStep step = fixture.quarterStep();
+			var query = new QueryEvaluationContext.Minimal((Dataset) null);
+			QueryEvaluationStep step = fixture.quarterStep(false, query);
 			NativeExecutionObservation.Capture capture = NativeExecutionObservation.begin(16, 256);
 			List<Integer> values = new ArrayList<>();
-			fixture.block(parent -> {
+			fixture.block(query, parent -> {
 				NativeExecutionContext owner = parent.evaluationScope().executionContext();
 				try (var sourceScope = SyntheticValueSource.attachEvaluation(parent.source);
 						var scope = capture.enter();
@@ -989,6 +990,28 @@ class LmdbNativeFilterAttemptCompletionTest {
 				parent.commit();
 			});
 			assertComplete(fixture.statistics, 8L, 0L);
+		}
+	}
+
+	@Test
+	void producerOpenedInTheEnclosingScopeNestsInTheSortThatBorrowedItsInput() throws Exception {
+		try (Fixture fixture = new Fixture(directory)) {
+			TrackingFilter semantic = new TrackingFilter();
+			RecordingNativeBooleanFilter template = fixture.recording(semantic);
+			fixture.block(row -> {
+				NativeFilterLease enclosing = new NativeFilterLease();
+				NativeFilterLease sort = new NativeFilterLease(enclosing);
+				NativeBooleanFilter input = sort.borrow(template);
+				NativeFilterLease producer = new NativeFilterLease(enclosing);
+				drainValues(row, producer.borrow(input), 6, false);
+				producer.commit();
+				sort.commit();
+				assertThat(fixture.statistics.typed).as("only the enclosing attempt publishes").isEmpty();
+				enclosing.commit();
+			});
+			assertComplete(fixture.statistics, 6L, 0L);
+			assertThat(semantic.accepts).hasValue(6);
+			assertThat(semantic.closes).hasValue(1);
 		}
 	}
 
@@ -1794,7 +1817,7 @@ class LmdbNativeFilterAttemptCompletionTest {
 					.as("the matrix and row candidate share the actual planner's recording predicate filter")
 					.isInstanceOf(RecordingNativeBooleanFilter.class);
 
-			fixture.block(parent -> {
+			fixture.block(context, parent -> {
 				try (var inherited = SyntheticValueSource.attachEvaluation(parent.source)) {
 					SyntheticValueSource evaluation = SyntheticValueSource.forEvaluation(step.source);
 					NativeExecutionContext child = evaluation.executionContext() == parent.evaluationScope()
@@ -5160,6 +5183,10 @@ class LmdbNativeFilterAttemptCompletionTest {
 		}
 
 		QueryEvaluationStep quarterStep(boolean summary) {
+			return quarterStep(summary, new QueryEvaluationContext.Minimal((Dataset) null));
+		}
+
+		QueryEvaluationStep quarterStep(boolean summary, QueryEvaluationContext query) {
 			var source = new SailDatasetTripleTermSource(repository.getValueFactory(), dataset);
 			var strategy = new LmdbNativeEvaluationStrategy(source, null, null, 0L, statistics, false);
 			strategy.setQueryExecutionPolicy(store.getQueryExecutionPolicy());
@@ -5168,8 +5195,8 @@ class LmdbNativeFilterAttemptCompletionTest {
 					null).getTupleExpr();
 			root.setExecutionSummaryEnabled(summary);
 			lastRoot = root;
-			var result = LmdbNativeAggregateCompiler.compileRoot(root,
-					new QueryEvaluationContext.Minimal((Dataset) null), strategy, (NativeLmdbQuerySource) dataset);
+			var result = LmdbNativeAggregateCompiler.compileRoot(root, query, strategy,
+					(NativeLmdbQuerySource) dataset);
 			assertThat(result.isSupported()).as("the actual retained native residual-filter step is required").isTrue();
 			return result.step();
 		}
@@ -5181,7 +5208,16 @@ class LmdbNativeFilterAttemptCompletionTest {
 		}
 
 		void block(RowAction action) {
-			SyntheticValueSource source = SyntheticValueSource.forEvaluation((NativeLmdbQuerySource) dataset);
+			block(SyntheticValueSource.forEvaluation((NativeLmdbQuerySource) dataset), action);
+		}
+
+		/** Runs the action inside an evaluation of {@code query}; only steps prepared for that query join it. */
+		void block(QueryEvaluationContext query, RowAction action) {
+			block(new SyntheticValueSource((NativeLmdbQuerySource) dataset, PlanValueCatalog.EMPTY,
+					store.getQueryExecutionPolicy(), query).forEvaluation(), action);
+		}
+
+		private void block(SyntheticValueSource source, RowAction action) {
 			// The same ordinary entry initialization performed by native evaluate(), required by real memo replay.
 			source.executionContext().initializeQueryBase(EmptyBindingSet.getInstance());
 			NativeSlotLayout layout = new NativeSlotLayout(Map.of(), null);

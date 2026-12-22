@@ -23,7 +23,6 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -53,6 +52,9 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbValueIdFilter;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 
 @Experimental
 abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePlannerBase {
@@ -175,8 +177,8 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		double estimate = rangedEstimate(base.staticEstimate, domain.minValue(), domain.maxValue(),
 				filter.operator, filter.constant);
 		return new PatternPlan(base.s, base.p, base.o, base.c, base.contexts, base.namedContextScope,
-				base.statementOrder, domain.indexFieldSeq(), range, estimate, base.accessProfile, base.accessSource,
-				base.selectedAccess);
+				base.statementOrder, domain.indexFieldSeq(), range, estimate, base.accessProfile, base.population,
+				base.accessSource, base.selectedAccess);
 	}
 
 	/**
@@ -471,12 +473,15 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		p = normalized[1];
 		o = normalized[2];
 		c = normalized[3];
-		if (provablyEmptyByAdjacency(s, p, o)) {
+		PatternPlan.Population pruning = pruningPopulation(s, p, o);
+		if (pruning.empty()) {
+			EXACT_EMPTY_PRUNES.incrementAndGet();
 			return null;
 		}
 		return new PatternPlan(s, p, o, c, contexts, isNamedContextScope(sp, c, contexts),
 				sp.getStatementOrder(), indexName(sp.getStatementOrder(), s, p, o, c), null,
-				staticEstimate(s, p, o, c, contexts), accessProfile(), source, sp);
+				staticEstimate(s, p, o, c, contexts), accessProfile(), costingPopulation(s, p, o, pruning), source,
+				sp);
 	}
 
 	SlotPlan compileMultiValueStatementPattern(StatementPattern pattern, String variable, long[] ids,
@@ -670,12 +675,17 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 
 	/** A detached GROUP quote already has the population of the selected physical scan. */
 	PatternPlan compileStatementPattern(StatementPattern sp, double frontierRows) {
-		return LmdbValueIdFilter.coveredByLiteralTest(sp, null) ? compileScan(sp, frontierRows) : null;
+		return LmdbValueIdFilter.coveredByLiteralTest(sp, null) ? compileScan(sp, frontierRows, false) : null;
+	}
+
+	/** One step of a repeated path, whose endpoints do not restrict the edges the path visits. */
+	PatternPlan compilePathStatementPattern(StatementPattern sp) {
+		return LmdbValueIdFilter.coveredByLiteralTest(sp, null) ? compileScan(sp, Double.NaN, true) : null;
 	}
 
 	/** Bulk algorithms may consume plain patterns. A restricted leaf exposes its checked rows to its parent. */
 	SlotPlan compileStoredRows(StatementPattern statement) {
-		PatternPlan scan = compileScan(statement, Double.NaN);
+		PatternPlan scan = compileScan(statement, Double.NaN, false);
 		if (scan == null) {
 			return SlotPlan.empty();
 		}
@@ -715,9 +725,20 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		public NativePredicateCapabilities capabilities() {
 			return NativePredicateCapabilities.snapshot(batchReadMask, true, true);
 		}
+
+		@Override
+		public boolean parallelWorkerForkable() {
+			return true;
+		}
+
+		@Override
+		public NativeBooleanFilter forkForParallelWorker() {
+			// Immutable ID test without counters or resources, so every worker can use the same instance.
+			return this;
+		}
 	}
 
-	private PatternPlan compileScan(StatementPattern sp, double frontierRows) {
+	private PatternPlan compileScan(StatementPattern sp, double frontierRows, boolean repeatedPathStep) {
 		ContextConstraint contexts = compileContextConstraint(sp, context.getDataset());
 		if (contexts == ContextConstraint.EMPTY) {
 			return null;
@@ -734,13 +755,22 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		p = normalized[1];
 		o = normalized[2];
 		c = normalized[3];
-		if (Double.isNaN(frontierRows) && provablyEmptyByAdjacency(s, p, o)) {
+		// The endpoints select an entire path, not every edge in the step's repeated relation.
+		Term populationSubject = repeatedPathStep ? Term.unbound() : s;
+		Term populationObject = repeatedPathStep ? Term.unbound() : o;
+		boolean detached = !Double.isNaN(frontierRows);
+		// The quote and the bound plan must read the same population, or the two prices of one producer differ. Only
+		// the bound plan is pruned: an empty scan still needs a price.
+		PatternPlan.Population population = pruningPopulation(populationSubject, p, populationObject);
+		if (!detached && population.empty()) {
+			EXACT_EMPTY_PRUNES.incrementAndGet();
 			return null;
 		}
 		return new PatternPlan(s, p, o, c, contexts, isNamedContextScope(sp, c, contexts),
 				sp.getStatementOrder(), indexName(sp.getStatementOrder(), s, p, o, c), null,
-				Double.isNaN(frontierRows) ? scanEstimate(sp, s, p, o, c, contexts) : frontierRows,
-				accessProfile(), source, sp);
+				detached ? frontierRows : scanEstimate(sp, populationSubject, p, populationObject, c, contexts),
+				accessProfile(),
+				costingPopulation(populationSubject, p, populationObject, population), source, sp);
 	}
 
 	/**
@@ -795,39 +825,45 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 				&& !(contextTerm.isConstant() && contextTerm.constant == NULL_CONTEXT_ID);
 	}
 
-	/**
-	 * Exact-empty pruning: an empty predicate plane or a constant endpoint's exact NOT_FOUND proof compiles to the
-	 * empty plan, letting existing empty-plan folding kill the enclosing subtree before execution. Both proofs cover
-	 * all contexts, so no context constraint or named-graph scope can resurrect a row. Unknown proofs leave the pattern
-	 * unchanged.
-	 */
-	private boolean provablyEmptyByAdjacency(Term s, Term p, Term o) {
-		if (!exactEmptyPruningEnabled() || !p.isConstant() || p.constant <= 0L) {
-			return false;
+	private PatternPlan.Population pruningPopulation(Term s, Term p, Term o) {
+		if (!p.isConstant() || p.constant <= 0L || !exactEmptyPruningEnabled()) {
+			return PatternPlan.Population.UNKNOWN;
 		}
-		OptionalLong predicateCount = source.exactPredicateCount(p.constant);
-		if (predicateCount.isPresent() && predicateCount.getAsLong() == 0L) {
-			EXACT_EMPTY_PRUNES.incrementAndGet();
-			return true;
+		long rows = source.exactPredicateCount(p.constant).orElse(-1L);
+		long outgoing = rows != 0 && s.isConstant() && s.constant > 0L
+				? source.exactDegree(p.constant, s.constant, true).orElse(-1L)
+				: -1L;
+		long incoming = rows != 0 && outgoing != 0 && o.isConstant() && o.constant > 0L
+				? source.exactDegree(p.constant, o.constant, false).orElse(-1L)
+				: -1L;
+		return new PatternPlan.Population(rows, outgoing, incoming);
+	}
+
+	/** All-graph work ceilings remain available when the execution shortcut is disabled. */
+	private PatternPlan.Population costingPopulation(Term s, Term p, Term o, PatternPlan.Population pruning) {
+		if (!p.isConstant() || p.constant <= 0L) {
+			return pruning;
 		}
-		if (s.isConstant() && s.constant > 0L) {
-			OptionalLong degree = source.exactDegree(p.constant, s.constant, true);
-			if (degree.isPresent()) {
-				if (degree.getAsLong() == 0L) {
-					EXACT_EMPTY_PRUNES.incrementAndGet();
-					return true;
-				}
-				return false;
-			}
+		var metadata = source.accessMetadata();
+		if (metadata == null || metadata == AccessMetadata.UNAVAILABLE) {
+			return pruning;
 		}
-		if (o.isConstant() && o.constant > 0L) {
-			OptionalLong degree = source.exactDegree(p.constant, o.constant, false);
-			if (degree.isPresent() && degree.getAsLong() == 0L) {
-				EXACT_EMPTY_PRUNES.incrementAndGet();
-				return true;
-			}
+		var outgoing = new StorageRequest(UNKNOWN, p.constant, UNKNOWN, UNKNOWN, true, GraphScope.QUADS, null, null);
+		long rows = pruning.predicateRows();
+		if (rows < 0L) {
+			rows = metadata.statistics(outgoing).rows().orElse(-1L);
 		}
-		return false;
+		long fromSubject = pruning.subjectDegree();
+		if (fromSubject < 0L && rows != 0L && s.isConstant() && s.constant > 0L) {
+			fromSubject = metadata.degree(outgoing, s.constant).exact().orElse(-1L);
+		}
+		long fromObject = pruning.objectDegree();
+		if (fromObject < 0L && rows != 0L && fromSubject != 0L && o.isConstant() && o.constant > 0L) {
+			var incoming = new StorageRequest(UNKNOWN, p.constant, UNKNOWN, UNKNOWN, false, GraphScope.QUADS, null,
+					null);
+			fromObject = metadata.degree(incoming, o.constant).exact().orElse(-1L);
+		}
+		return new PatternPlan.Population(rows, fromSubject, fromObject);
 	}
 
 	private String indexName(Term s, Term p, Term o, Term c) {

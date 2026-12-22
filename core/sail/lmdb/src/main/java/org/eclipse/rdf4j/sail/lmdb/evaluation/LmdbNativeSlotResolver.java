@@ -13,18 +13,18 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.math.BigDecimal;
 import java.math.MathContext;
+import java.math.RoundingMode;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
-import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
-import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 
@@ -37,6 +37,10 @@ interface LmdbNativeSlotResolver {
 interface LmdbNativeSlotReader {
 	long id(int slot);
 
+	default long unchangedStoredInputId(LmdbNativeValueCodec.DecodedValue value) {
+		return NativeLmdbQuerySource.UNKNOWN_ID;
+	}
+
 	/** Internal physical lane; ordinary readers carry RDF term IDs only. */
 	default NativeResultCell summaryCell(int slot) {
 		return null;
@@ -44,6 +48,11 @@ interface LmdbNativeSlotReader {
 
 	default int positionMask(int slot) {
 		return 0;
+	}
+
+	/** Whether the existing decoded path can reuse an input already memoized by this reader. */
+	default boolean hasDecodedValue(int slot, LmdbNativeValueCodec codec) {
+		return false;
 	}
 
 	/** Resolves one scalar input through this reader's authority before consulting a stored-value codec. */
@@ -118,6 +127,10 @@ interface LmdbNativeValueEvaluator {
 @Experimental
 interface LmdbNativeStringEvaluator {
 	String eval(LmdbNativeSlotReader row);
+
+	default boolean invocationShared() {
+		return false;
+	}
 }
 
 @Experimental
@@ -202,6 +215,11 @@ final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
 	@Override
 	public KernelTermKindProof pageProof(int[] argSlots) {
 		return scalarPlan == null ? null : scalarPlan.termKindProof(argSlots);
+	}
+
+	@Override
+	public KernelScalar.Binding scalarBinding() {
+		return KernelScalar.bind(this);
 	}
 
 	boolean accept(LmdbNativeSlotReader row) {
@@ -290,10 +308,15 @@ final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
 
 @Experimental
 final class LmdbNativeCompiledInlineId {
+	/** Exact store IDs for a Boolean-to-integer cast, bound to this evaluator's value format. */
+	record BooleanIntegerIds(long zero, long one) {
+	}
+
 	private final long requiredMask;
 	private final boolean encounterOrderReplaySafe;
 	private final LmdbNativeIdEvaluator evaluator;
 	private final NativeScalarPlan scalarPlan;
+	private final BooleanIntegerIds booleanIntegerIds;
 
 	LmdbNativeCompiledInlineId(long requiredMask, boolean encounterOrderReplaySafe,
 			LmdbNativeIdEvaluator evaluator) {
@@ -302,10 +325,16 @@ final class LmdbNativeCompiledInlineId {
 
 	LmdbNativeCompiledInlineId(long requiredMask, boolean encounterOrderReplaySafe,
 			LmdbNativeIdEvaluator evaluator, NativeScalarPlan scalarPlan) {
+		this(requiredMask, encounterOrderReplaySafe, evaluator, scalarPlan, null);
+	}
+
+	LmdbNativeCompiledInlineId(long requiredMask, boolean encounterOrderReplaySafe,
+			LmdbNativeIdEvaluator evaluator, NativeScalarPlan scalarPlan, BooleanIntegerIds booleanIntegerIds) {
 		this.requiredMask = requiredMask;
 		this.encounterOrderReplaySafe = encounterOrderReplaySafe;
 		this.evaluator = evaluator;
 		this.scalarPlan = scalarPlan;
+		this.booleanIntegerIds = booleanIntegerIds;
 	}
 
 	long requiredMask() {
@@ -318,6 +347,10 @@ final class LmdbNativeCompiledInlineId {
 
 	NativeScalarPlan scalarPlan() {
 		return scalarPlan;
+	}
+
+	BooleanIntegerIds booleanIntegerIds() {
+		return booleanIntegerIds;
 	}
 
 	boolean workerBindable() {
@@ -342,19 +375,30 @@ final class LmdbNativeCompiledTruth {
 	final long requiredMask;
 	final LmdbNativeTruthEvaluator evaluator;
 	private final NativeScalarPlan scalarPlan;
+	private final boolean invocationShared;
 
 	LmdbNativeCompiledTruth(long requiredMask, LmdbNativeTruthEvaluator evaluator) {
 		this(requiredMask, evaluator, null);
 	}
 
 	LmdbNativeCompiledTruth(long requiredMask, LmdbNativeTruthEvaluator evaluator, NativeScalarPlan scalarPlan) {
+		this(requiredMask, evaluator, scalarPlan, false);
+	}
+
+	LmdbNativeCompiledTruth(long requiredMask, LmdbNativeTruthEvaluator evaluator, NativeScalarPlan scalarPlan,
+			boolean invocationShared) {
 		this.requiredMask = requiredMask;
 		this.evaluator = evaluator;
 		this.scalarPlan = scalarPlan;
+		this.invocationShared = invocationShared;
 	}
 
 	NativeScalarPlan scalarPlan() {
 		return scalarPlan;
+	}
+
+	boolean invocationShared() {
+		return invocationShared;
 	}
 
 }
@@ -406,6 +450,10 @@ final class LmdbNativeCompiledString {
 
 	NativeScalarPlan scalarPlan() {
 		return scalarPlan;
+	}
+
+	boolean invocationShared() {
+		return evaluator.invocationShared();
 	}
 }
 
@@ -474,10 +522,9 @@ final class LmdbNativeNumericValue {
 		if (value.error() || !value.numeric()) {
 			return ERROR;
 		}
-		if (value.floatingValue() != null) {
-			return floating(value.floatingValue(), value.coreDatatype());
-		}
-		return decimal(value.decimalValue(), value.coreDatatype());
+		Double floating = value.floatingValue();
+		return new LmdbNativeNumericValue(false, value.decimalValue(), floating == null ? 0D : floating,
+				floating != null, value.coreDatatype());
 	}
 
 	static LmdbNativeNumericValue decimal(BigDecimal value) {
@@ -496,17 +543,26 @@ final class LmdbNativeNumericValue {
 		return new LmdbNativeNumericValue(false, null, value, true, coreDatatype);
 	}
 
+	boolean validFunctionOperand() {
+		return !error && coreDatatype instanceof CoreDatatype.XSD type && type.isNumericDatatype();
+	}
+
+	double asDouble() {
+		return floating ? doubleValue : decimal.doubleValue();
+	}
+
+	float asFloat() {
+		return floating ? (float) doubleValue : decimal.floatValue();
+	}
+
 	LmdbNativeValueCodec.DecodedValue asValue() {
 		if (error) {
 			return LmdbNativeValueCodec.DecodedValue.ERROR;
 		}
 		if (floating) {
-			// xsd:float renders through float precision like the generic value factory
-			String label = coreDatatype == CoreDatatype.XSD.FLOAT ? Float.toString((float) doubleValue)
-					: Double.toString(doubleValue);
-			return LmdbNativeValueCodec.DecodedValue.floating(label, doubleValue, coreDatatype);
+			return LmdbNativeValueCodec.DecodedValue.floating(doubleValue, coreDatatype);
 		}
-		return LmdbNativeValueCodec.DecodedValue.decimal(decimal.toPlainString(), decimal, coreDatatype);
+		return LmdbNativeValueCodec.DecodedValue.decimal(decimal, coreDatatype);
 	}
 }
 
@@ -515,8 +571,6 @@ final class LmdbNativeExpressionOps {
 
 	private LmdbNativeExpressionOps() {
 	}
-
-	private static final ValueFactory TERM_FACTORY = SimpleValueFactory.getInstance();
 
 	static Boolean compareAsBoolean(LmdbNativeValueCodec.DecodedValue left,
 			LmdbNativeValueCodec.DecodedValue right, Compare.CompareOp op, boolean strict) {
@@ -529,7 +583,18 @@ final class LmdbNativeExpressionOps {
 		if (left.error() || right.error()) {
 			return null;
 		}
-		return nativeCompare(left, right);
+		// ORDER BY and extrema sort by the actual language tag before comparing labels. Equality
+		// and string compatibility have different, case-insensitive language rules.
+		if (left.stringLiteral() && right.stringLiteral() && !left.language().equals(right.language())) {
+			return null;
+		}
+		Integer ordering = nativeCompare(left, right);
+		if (ordering != null) {
+			return ordering;
+		}
+		Integer calendar = LmdbNativePackedCalendar.compare(left, right);
+		// ORDER BY can break equal timeline positions by lexical identity.
+		return calendar == null || calendar == 0 ? null : calendar;
 	}
 
 	static LmdbNativeTruth compareValues(LmdbNativeValueCodec.DecodedValue left,
@@ -565,10 +630,18 @@ final class LmdbNativeExpressionOps {
 			};
 			return result ? LmdbNativeTruth.TRUE : LmdbNativeTruth.FALSE;
 		}
+		Integer calendar = LmdbNativePackedCalendar.compare(left, right);
+		if (calendar != null) {
+			return compareOrdering(calendar, op) ? LmdbNativeTruth.TRUE : LmdbNativeTruth.FALSE;
+		}
 		if (equalityOp) {
 			return rdfTermCompare(left, right, op, strict);
 		}
 		if (left.literal() && right.literal()) {
+			// An ill-typed number has no value to order, even when both operands denote the same RDF term.
+			if (left.invalidNumericLexical() || right.invalidNumericLexical()) {
+				return LmdbNativeTruth.ERROR;
+			}
 			// order comparisons the fast native comparison cannot decide (dates, booleans, durations, mixed
 			// datatypes, language-tagged pairs) delegate to the generic literal rules so both engines agree exactly
 			try {
@@ -628,16 +701,7 @@ final class LmdbNativeExpressionOps {
 	}
 
 	private static Literal asLiteral(LmdbNativeValueCodec.DecodedValue value) {
-		if (value.language().isPresent()) {
-			if (value.baseDirection() != Literal.BaseDirection.NONE) {
-				return TERM_FACTORY.createLiteral(value.label(), value.language().get(), value.baseDirection());
-			}
-			return TERM_FACTORY.createLiteral(value.label(), value.language().get());
-		}
-		if (value.datatypeIri() != null) {
-			return TERM_FACTORY.createLiteral(value.label(), TERM_FACTORY.createIRI(value.datatypeIri()));
-		}
-		return TERM_FACTORY.createLiteral(value.label());
+		return (Literal) LmdbNativeValueCodec.toValue(value);
 	}
 
 	/**
@@ -667,43 +731,9 @@ final class LmdbNativeExpressionOps {
 	}
 
 	/**
-	 * Mirrors the generic {@code MathUtil} exactly, including the SPARQL/XPath datatype promotion lattice (double &gt;
-	 * float &gt; decimal, integer division promotes to decimal, everything else integer-family stays
-	 * {@code xsd:integer}) and the exact-quotient-then-scale-24 division rule — the promotion became result-observable
-	 * once aggregates over expressions (M-F3) started materializing computed values.
+	 * Matches {@link MathUtil} promotion to double, float, decimal or integer. Integer division promotes to decimal.
+	 * Division keeps exact quotients and uses the configured decimal scale for nonterminating expansions.
 	 */
-	/**
-	 * The same integer as the arbitrary-precision path for two whole numbers of at most 18 digits, or null when an
-	 * operand is larger, carries a scale, or the result leaves 64 bits.
-	 */
-	private static LmdbNativeNumericValue longArithmetic(BigDecimal left, BigDecimal right, MathExpr.MathOp op) {
-		if (left.scale() != 0 || right.scale() != 0 || left.precision() > 18 || right.precision() > 18) {
-			return null;
-		}
-		long l = left.longValue();
-		long r = right.longValue();
-		long result;
-		switch (op) {
-		case PLUS:
-			// two values below 10^18 cannot leave 64 bits when added or subtracted
-			result = l + r;
-			break;
-		case MINUS:
-			result = l - r;
-			break;
-		case MULTIPLY:
-			long high = Math.multiplyHigh(l, r);
-			result = l * r;
-			if (high != result >> 63) {
-				return null;
-			}
-			break;
-		default:
-			return null;
-		}
-		return LmdbNativeNumericValue.decimal(BigDecimal.valueOf(result), CoreDatatype.XSD.INTEGER);
-	}
-
 	static LmdbNativeNumericValue compute(LmdbNativeNumericValue left, LmdbNativeNumericValue right,
 			MathExpr.MathOp op) {
 		CoreDatatype.XSD leftType = left.coreDatatype == null ? null : left.coreDatatype.asXSDDatatypeOrNull();
@@ -711,8 +741,8 @@ final class LmdbNativeExpressionOps {
 		boolean anyDouble = leftType == CoreDatatype.XSD.DOUBLE || rightType == CoreDatatype.XSD.DOUBLE;
 		boolean anyFloat = leftType == CoreDatatype.XSD.FLOAT || rightType == CoreDatatype.XSD.FLOAT;
 		if (anyDouble || (left.floating || right.floating) && !anyFloat) {
-			double l = left.floating ? left.doubleValue : left.decimal.doubleValue();
-			double r = right.floating ? right.doubleValue : right.decimal.doubleValue();
+			double l = left.asDouble();
+			double r = right.asDouble();
 			return switch (op) {
 			case PLUS -> LmdbNativeNumericValue.floating(l + r);
 			case MINUS -> LmdbNativeNumericValue.floating(l - r);
@@ -721,8 +751,8 @@ final class LmdbNativeExpressionOps {
 			};
 		}
 		if (anyFloat) {
-			float l = left.floating ? (float) left.doubleValue : left.decimal.floatValue();
-			float r = right.floating ? (float) right.doubleValue : right.decimal.floatValue();
+			float l = left.asFloat();
+			float r = right.asFloat();
 			return switch (op) {
 			case PLUS -> LmdbNativeNumericValue.floating(l + r, CoreDatatype.XSD.FLOAT);
 			case MINUS -> LmdbNativeNumericValue.floating(l - r, CoreDatatype.XSD.FLOAT);
@@ -730,28 +760,15 @@ final class LmdbNativeExpressionOps {
 			case DIVIDE -> LmdbNativeNumericValue.floating(l / r, CoreDatatype.XSD.FLOAT);
 			};
 		}
-		boolean decimalArithmetic = leftType == CoreDatatype.XSD.DECIMAL || rightType == CoreDatatype.XSD.DECIMAL
-				|| op == MathExpr.MathOp.DIVIDE;
+		// Integer operands already have scale zero. BigDecimal keeps compact coefficients in a long
+		// and widens on overflow, including when a chain crosses the signed long boundary and back.
+		CoreDatatype.XSD resultType = leftType == CoreDatatype.XSD.DECIMAL || rightType == CoreDatatype.XSD.DECIMAL
+				|| op == MathExpr.MathOp.DIVIDE ? CoreDatatype.XSD.DECIMAL : CoreDatatype.XSD.INTEGER;
 		try {
-			if (!decimalArithmetic) {
-				LmdbNativeNumericValue exact = longArithmetic(left.decimal, right.decimal, op);
-				if (exact != null) {
-					return exact;
-				}
-				java.math.BigInteger l = left.decimal.toBigInteger();
-				java.math.BigInteger r = right.decimal.toBigInteger();
-				java.math.BigInteger result = switch (op) {
-				case PLUS -> l.add(r);
-				case MINUS -> l.subtract(r);
-				case MULTIPLY -> l.multiply(r);
-				case DIVIDE -> throw new IllegalStateException("integer division promotes to decimal");
-				};
-				return LmdbNativeNumericValue.decimal(new BigDecimal(result), CoreDatatype.XSD.INTEGER);
-			}
 			return switch (op) {
-			case PLUS -> LmdbNativeNumericValue.decimal(left.decimal.add(right.decimal));
-			case MINUS -> LmdbNativeNumericValue.decimal(left.decimal.subtract(right.decimal));
-			case MULTIPLY -> LmdbNativeNumericValue.decimal(left.decimal.multiply(right.decimal));
+			case PLUS -> LmdbNativeNumericValue.decimal(left.decimal.add(right.decimal), resultType);
+			case MINUS -> LmdbNativeNumericValue.decimal(left.decimal.subtract(right.decimal), resultType);
+			case MULTIPLY -> LmdbNativeNumericValue.decimal(left.decimal.multiply(right.decimal), resultType);
 			case DIVIDE -> {
 				if (right.decimal.signum() == 0) {
 					yield LmdbNativeNumericValue.ERROR;
@@ -761,8 +778,8 @@ final class LmdbNativeExpressionOps {
 					// the generic MathUtil returns the exact quotient when it terminates
 					result = left.decimal.divide(right.decimal, MathContext.UNLIMITED);
 				} catch (ArithmeticException e) {
-					result = left.decimal.setScale(24, java.math.RoundingMode.HALF_UP)
-							.divide(right.decimal, java.math.RoundingMode.HALF_UP);
+					result = left.decimal.divide(right.decimal, MathUtil.getDecimalExpansionScale(),
+							RoundingMode.HALF_UP);
 				}
 				yield LmdbNativeNumericValue.decimal(result);
 			}
@@ -800,10 +817,11 @@ final class LmdbNativeExpressionOps {
 	private static int compareNumeric(LmdbNativeValueCodec.DecodedValue left,
 			LmdbNativeValueCodec.DecodedValue right) {
 		if (left.floatingValue() != null || right.floatingValue() != null) {
-			if (promotesToDouble(left, right)) {
-				return Double.compare(promoteToDouble(left), promoteToDouble(right));
-			}
-			return Float.compare(promoteToFloat(left), promoteToFloat(right));
+			boolean wide = promotesToDouble(left, right);
+			double l = wide ? promoteToDouble(left) : promoteToFloat(left);
+			double r = wide ? promoteToDouble(right) : promoteToFloat(right);
+			// Signed zeros tie in RDF4J ordering. Keep the total order for NaN.
+			return l == r ? 0 : Double.compare(l, r);
 		}
 		return left.decimalValue().compareTo(right.decimalValue());
 	}
@@ -836,10 +854,12 @@ final class LmdbNativeExpressionOps {
 	}
 
 	private static float promoteToFloat(LmdbNativeValueCodec.DecodedValue value) {
-		return value.floatingValue() != null ? value.floatingValue().floatValue() : value.decimalValue().floatValue();
+		Double floating = value.floatingValue();
+		return floating != null ? floating.floatValue()
+				: value.decimalValue().floatValue();
 	}
 
-	private static boolean compareDoubleValues(double left, double right, Compare.CompareOp op) {
+	static boolean compareDoubleValues(double left, double right, Compare.CompareOp op) {
 		return switch (op) {
 		case EQ -> left == right;
 		case NE -> left != right;
@@ -861,7 +881,7 @@ final class LmdbNativeExpressionOps {
 		};
 	}
 
-	private static boolean compareOrdering(int comparison, Compare.CompareOp op) {
+	static boolean compareOrdering(int comparison, Compare.CompareOp op) {
 		return switch (op) {
 		case EQ -> comparison == 0;
 		case NE -> comparison != 0;

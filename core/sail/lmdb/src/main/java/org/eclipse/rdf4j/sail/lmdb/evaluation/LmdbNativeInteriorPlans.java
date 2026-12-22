@@ -229,6 +229,9 @@ final class LmdbNativeInteriorPlans {
 		if (plan instanceof LeftJoinPlan optional) {
 			return contains(optional.left, seen) || contains(optional.right, seen);
 		}
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			return contains(check.left, seen) || contains(check.right, seen);
+		}
 		if (plan instanceof MinusPlan minus) {
 			return contains(minus.left, seen) || contains(minus.right, seen);
 		}
@@ -333,6 +336,12 @@ final class LmdbNativeInteriorPlans {
 			SlotPlan right = resolve(optional.right, false, resolution);
 			return left == optional.left && right == optional.right ? plan
 					: optional.withChildren(left, right);
+		}
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			SlotPlan left = resolve(check.left, false, resolution);
+			SlotPlan right = resolve(check.right, false, resolution);
+			return left == check.left && right == check.right ? plan
+					: new OptionalConditionCheckPlan(left, right, check.conditions);
 		}
 		if (plan instanceof MinusPlan minus) {
 			SlotPlan left = resolve(minus.left, false, resolution);

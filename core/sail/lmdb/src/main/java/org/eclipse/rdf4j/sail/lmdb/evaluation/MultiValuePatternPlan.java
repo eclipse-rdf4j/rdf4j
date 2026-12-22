@@ -212,34 +212,12 @@ final class MultiValuePatternPlan implements SlotPlan {
 
 	@Override
 	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
-		long relevant = producedMask | (fallback == null ? 0L : fallback.readOnlyMask());
-		boolean fixedShape = row != null && (boundMask & relevant & ~row.boundMask()) == 0L;
-		boolean membership = useMembership(row, boundMask,
-				fallback != null && ((fallback.producedMask() | fallback.readOnlyMask()) & boundMask) != 0L);
-		LmdbNativeWork scan = LmdbNativeWork.ZERO;
-		if (membershipEquivalent && (!fixedShape || membership)) {
-			var candidates = LmdbNativeWork.rowBounds(fallback, row, boundMask);
-			scan = fallback.estimateWork(row, boundMask)
-					.plus(LmdbNativeWork.between(candidates.low(), candidates.high()));
-			if (fixedShape) {
-				return scan;
-			}
-		}
-		long concrete = row != null && constrainedSlot >= 0 && (boundMask & 1L << constrainedSlot) != 0L
-				? row.slots[constrainedSlot]
-				: UNKNOWN;
-		LmdbNativeWork probes = LmdbNativeWork.ZERO;
-		for (int i = 0; i < alternatives.length; i++) {
-			if (concrete == UNKNOWN || constants[i] == concrete) {
-				probes = probes.plus(alternatives[i].estimateWork(row, boundMask));
-			}
-		}
-		if (concrete == UNKNOWN && constrainedSlot >= 0 && (boundMask & 1L << constrainedSlot) != 0L) {
-			// The upstream producer can bind a value outside the enumerated domain.
-			probes = LmdbNativeWork.between(0D, probes.high());
-		}
-		return fixedShape || !membershipEquivalent ? probes
-				: LmdbNativeWork.between(Math.min(probes.low(), scan.low()), Math.max(probes.high(), scan.high()));
+		return LmdbNativeMultiValueCosts.hard(this, row, boundMask);
+	}
+
+	@Override
+	public double estimateRows(RowState row, long boundMask) {
+		return LmdbNativeMultiValueCosts.rows(this, row, boundMask);
 	}
 
 	@Override

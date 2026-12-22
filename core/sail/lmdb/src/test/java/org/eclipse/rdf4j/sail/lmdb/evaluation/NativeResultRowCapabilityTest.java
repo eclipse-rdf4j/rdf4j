@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -27,6 +28,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleIRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
@@ -35,6 +37,7 @@ import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.base.SailDataset;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
@@ -58,15 +61,13 @@ class NativeResultRowCapabilityTest {
 	File directory;
 
 	static Stream<Arguments> modes() {
-		return Stream.of(false, true).flatMap(lazy -> Stream.of(false, true).map(spill -> Arguments.of(lazy, spill)));
+		return Stream.of(false, true).flatMap(lazy -> Stream.of(false, true).map(large -> Arguments.of(lazy, large)));
 	}
 
-	@ParameterizedTest(name = "lazy={0}, spill={1}")
+	@ParameterizedTest(name = "lazy={0}, large={1}")
 	@MethodSource("modes")
-	void replayKeepsExactCustomRemoteAndColdNativeAuthorityUntilAcceptedReaderCloses(boolean lazy, boolean spill)
+	void replayKeepsExactCustomRemoteAndColdNativeAuthorityUntilAcceptedReaderCloses(boolean lazy, boolean large)
 			throws Exception {
-		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, spill ? "16384" : "1048576");
 		LmdbStore store = new LmdbStore(directory,
 				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true));
 		SailRepository repository = new SailRepository(store);
@@ -78,7 +79,6 @@ class NativeResultRowCapabilityTest {
 		}
 		NativeExecutionContext context = new NativeExecutionContext();
 		var ledger = context.memoryLedger();
-		long files = NativeLazyResultReplay.OPEN_FILES.get(), spills = NativeLazyResultReplay.SPILLS.get();
 		OwnedDataset owner = context.nativeState(new Object(),
 				() -> new OwnedDataset(NativeQuerySourceAccess.openExplicitDataset(store)));
 		NativeLmdbQuerySource source = (NativeLmdbQuerySource) owner.dataset;
@@ -115,13 +115,17 @@ class NativeResultRowCapabilityTest {
 			capabilities.forEach(supplied::addBinding);
 			BindingSetOrigin origin = BindingSetOrigin.of(BindingSetOrigin.optimizationInput(supplied));
 			QueryBindingSet mapping = new QueryBindingSet();
-			mapping.addBinding("payload", VF.createLiteral(spill ? "payload".repeat(2048) : "tiny"));
+			mapping.addBinding("payload", VF.createLiteral(large ? "payload".repeat(2048) : "tiny"));
 			BindingSet frame = BindingSetOrigin.with(GraphFrameBindings.supply(mapping, "privateGraph", subject),
 					origin);
 			NativeResultRow.Schema schema = new NativeResultRow.Schema(NAMES);
 			for (Map.Entry<String, Value> entry : capabilities.entrySet()) {
 				assertTrue(BindingSetOrigin.of(frame).parameterValue(entry.getKey()) == entry.getValue(),
 						"the actual source frame already owns the real supplied value");
+			}
+			if (large) {
+				NativeLazyReplayBudgetControlTest.assertRefusedBySmallLedger(List.of(frame, frame), NAMES);
+				assertEquals(0, custom.lexicalReads, "a refused replay does not stringify opaque metadata either");
 			}
 			if (lazy) {
 				producer.rows = List.of(frame, frame);
@@ -130,12 +134,10 @@ class NativeResultRowCapabilityTest {
 						context.cancellation(), actualProducer));
 				reader = deferred.cursor(context.cancellation());
 			} else {
-				eager = new NativeResultReplay(schema, context, context.cancellation(), ledger,
-						spill ? 16_384L : 1L << 20);
+				eager = new NativeResultReplay(schema, context, context.cancellation(), ledger);
 				eager.append(NativeResultRow.fromBindingSet(schema, frame));
 				eager.append(NativeResultRow.fromBindingSet(schema, frame));
 				eager.finish();
-				assertEquals(spill, eager.spilled());
 				reader = eager.cursor();
 				eager.close();
 			}
@@ -155,9 +157,6 @@ class NativeResultRowCapabilityTest {
 						"opaque metadata is retained by an owned handle, not stringification");
 				assertEquals(0, owner.closes);
 			}
-			if (lazy) {
-				assertEquals(spill, NativeLazyResultReplay.SPILLS.get() > spills);
-			}
 			reader.close();
 			reader = null;
 			assertTrue(context.isClosed());
@@ -165,7 +164,6 @@ class NativeResultRowCapabilityTest {
 			if (lazy) {
 				assertEquals(1, producer.closes);
 			}
-			assertEquals(files, NativeLazyResultReplay.OPEN_FILES.get());
 			assertEquals(0L, ledger.usedBytes());
 		} finally {
 			if (reader != null) {
@@ -179,18 +177,12 @@ class NativeResultRowCapabilityTest {
 			}
 			context.close();
 			repository.shutDown();
-			if (previous == null) {
-				System.clearProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-			} else {
-				System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
-			}
 		}
 	}
 
 	@Test
 	void deepInitializedNativeMetadataIsBoundedWithoutRecursiveLexicalAccess() throws Exception {
-		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "16384");
+		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(16_384L, 16_384L);
 		LmdbStore store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc"));
 		SailRepository repository = new SailRepository(store);
 		repository.init();
@@ -199,12 +191,10 @@ class NativeResultRowCapabilityTest {
 			connection.add(subject, predicate, subject);
 		}
 		NativeExecutionContext context = new NativeExecutionContext();
-		var ledger = context.memoryLedger();
 		OwnedDataset owner = context.nativeState(new Object(),
 				() -> new OwnedDataset(NativeQuerySourceAccess.openExplicitDataset(store)));
 		NativeLmdbQuerySource source = (NativeLmdbQuerySource) owner.dataset;
-		long files = NativeLazyResultReplay.OPEN_FILES.get();
-		try {
+		try (var ledger = memory.openQuery()) {
 			long subjectId;
 			try (RecordIterator statements = source.statements(NativeLmdbQuerySource.UNKNOWN_ID,
 					NativeLmdbQuerySource.UNKNOWN_ID, NativeLmdbQuerySource.UNKNOWN_ID,
@@ -227,38 +217,32 @@ class NativeResultRowCapabilityTest {
 			BindingSet frame = BindingSetOrigin.with(row,
 					BindingSetOrigin.of(BindingSetOrigin.optimizationInput(request)));
 			SourceRows producer = new SourceRows(context, List.of(frame));
-			org.junit.jupiter.api.Assertions.assertThrows(org.eclipse.rdf4j.query.QueryEvaluationException.class,
+			QueryEvaluationException refusal = assertThrows(QueryEvaluationException.class,
 					() -> {
 						try (NativeLazyResultReplay replay = new NativeLazyResultReplay(new String[] { "payload" },
-								context,
-								context.cancellation(), producer);
+								context, context.cancellation(), producer, ledger, null);
 								NativeResultCursor reader = replay.cursor(context.cancellation())) {
 							while (reader.next() != null) {
 							}
 						}
-					}, "the real replay byte policy must bound deep native metadata without stack/string expansion");
+					}, "the query ledger must bound deep native metadata without stack/string expansion");
+			assertEquals("Lazy result replay provenance refused by query memory ledger", refusal.getMessage(),
+					"the metadata exceeds the ledger, not the tiny row");
 			assertEquals(1, producer.position);
 			assertEquals(1, producer.closes);
 			assertEquals(0, custom.lexicalReads, "sizing native triples cannot call an opaque child's lexical getter");
-			assertEquals(files, NativeLazyResultReplay.OPEN_FILES.get());
 			assertEquals(0L, ledger.usedBytes());
 		} finally {
 			context.close();
 			repository.shutDown();
-			if (previous == null) {
-				System.clearProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-			} else {
-				System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
-			}
 		}
 		assertEquals(1, owner.closes);
+		assertEquals(0L, memory.usedBytes());
 	}
 
 	@ParameterizedTest
 	@org.junit.jupiter.params.provider.ValueSource(booleans = { false, true })
-	void borrowedAggregateReplayRetiresBeforeItsEnclosingSourceWithoutARetainCycle(boolean spill) throws Exception {
-		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, spill ? "16384" : "1048576");
+	void borrowedAggregateReplayRetiresBeforeItsEnclosingSourceWithoutARetainCycle(boolean large) throws Exception {
 		LmdbStore store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc"));
 		SailRepository repository = new SailRepository(store);
 		repository.init();
@@ -287,7 +271,7 @@ class NativeResultRowCapabilityTest {
 			MapBindingSet request = new MapBindingSet();
 			request.addBinding("external", actualCapability);
 			QueryBindingSet value = new QueryBindingSet();
-			value.addBinding("count", VF.createLiteral(new java.math.BigInteger(spill ? "9".repeat(8192) : "1")));
+			value.addBinding("count", VF.createLiteral(new java.math.BigInteger(large ? "9".repeat(8192) : "1")));
 			BindingSet frame = BindingSetOrigin.with(value,
 					BindingSetOrigin.of(BindingSetOrigin.optimizationInput(request)));
 			assertTrue(BindingSetOrigin.of(frame).parameterValue("external") == actualCapability);
@@ -300,6 +284,7 @@ class NativeResultRowCapabilityTest {
 				java.util.Iterator<BindingSet> reader = rows.iterator();
 				assertTrue(reader.hasNext());
 				BindingSet result = reader.next();
+				assertEquals(value.getValue("count"), result.getValue("count"));
 				assertTrue(BindingSetOrigin.of(result).parameterValue("external") == actualCapability,
 						"borrowed replay retains the actual source capability until the enclosing owner closes");
 				assertEquals(0, datasetOwner.closes);
@@ -318,11 +303,6 @@ class NativeResultRowCapabilityTest {
 			group.close();
 			context.close();
 			repository.shutDown();
-			if (previous == null) {
-				System.clearProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-			} else {
-				System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
-			}
 		}
 	}
 

@@ -23,20 +23,28 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Map;
+import java.util.List;
+import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 @Experimental
-final class RightMemoProbe extends NativeOptionalReplayCache<long[][]> {
+final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 	static final int MAX_MEMO_ROWS = 1 << 14;
 	static final int MAX_SWEEP_KEY_SLOTS = 4;
-	private static final long[][] TOO_LARGE = new long[0][];
+	/** The probe itself, its map and its live recording cursor. */
+	private static final long WINDOW_BYTES = 256L;
+	private static final List<long[]> TOO_LARGE = new ArrayList<>(0);
 
 	final SlotPlan right;
-	final int keyCount;
 	final int[] replaySlots;
+	final long entryBytes;
+	final long rowBytes;
+	private final LmdbQueryMemoryManager.QueryLedger ledger;
+	/** One claim covers completed entries, the live recording and the sweep. Null while nothing is charged. */
+	private KernelRuntime.AggregateMemory memory;
 	/**
 	 * Plan-09 work item 5.3: when the left-side row estimate makes per-key fragment runs cost at least one key-unbound
 	 * sweep of the fragment, the fragment is executed ONCE with the correlated slots unbound and every probe (hit or
@@ -44,66 +52,33 @@ final class RightMemoProbe extends NativeOptionalReplayCache<long[][]> {
 	 */
 	int[] sweepKeySlots;
 	GroupKey sweepProbeKey;
-	HashMap<GroupKey, long[][]> sweptRows;
+	HashMap<GroupKey, ArrayList<long[]>> sweptRows;
 	boolean sweepPending;
-	/** Non-null only for a cost-admitted, query-budgeted support window. */
-	private LmdbQueryMemoryManager.AggregateReservation windowReservation;
+	/** Set for a cost-admitted support window, which reports its hits and stops capturing after one refusal. */
+	private boolean window;
 	boolean windowBudgetRefused;
 	long windowHits;
 
-	RightMemoProbe(SlotPlan right, int[] keySlots, int[] replaySlots) {
+	RightMemoProbe(SlotPlan right, int[] keySlots, int[] replaySlots, RowState row) {
 		super(keySlots, TOO_LARGE);
 		this.right = right;
-		this.keyCount = keySlots.length;
 		this.replaySlots = replaySlots;
+		ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		// Include the copied key, hash entry and bucket, list and its initial backing array.
+		entryBytes = 224L + Long.BYTES * (long) keySlots.length;
+		// Allow for the row header, the final weight and overlapping reference arrays during list growth.
+		rowBytes = 48L + Long.BYTES * (replaySlots.length + 1L);
 	}
 
 	/** Reuses the ordinary memo engine; the window owner has already priced its observed key domain. */
 	static RightMemoProbe forWindow(SlotPlan right, int[] keySlots, RowState row) {
-		LmdbQueryMemoryManager.AggregateReservation reservation = row.memoryScope
-				.ledger(LmdbNativeHashJoin.queryMemory())
-				.openAggregateReservation();
-		if (!reservation.tryReserve(256L)) {
-			reservation.close();
+		RightMemoProbe probe = new RightMemoProbe(right, keySlots, slotsOf(right.producedMask()), row);
+		if (!probe.reserve(WINDOW_BYTES)) {
+			probe.close();
 			return null;
 		}
-		try {
-			RightMemoProbe probe = new RightMemoProbe(right, keySlots, slotsOf(right.producedMask()));
-			probe.windowReservation = reservation;
-			return probe;
-		} catch (RuntimeException | Error failure) {
-			reservation.close();
-			throw failure;
-		}
-	}
-
-	private boolean reserveWindowKey() {
-		if (windowReservation == null) {
-			return true;
-		}
-		// Key object, copied id array, map node/buckets and bucket-list overhead, including resize peaks.
-		if (windowBudgetRefused || !windowReservation.tryReserve(192L + 8L * keyCount)) {
-			windowBudgetRefused = true;
-			return false;
-		}
-		return true;
-	}
-
-	boolean reserveWindowRow(long bytes) {
-		if (windowReservation == null) {
-			return true;
-		}
-		if (!windowReservation.tryReserve(bytes)) {
-			windowBudgetRefused = true;
-			return false;
-		}
-		return true;
-	}
-
-	void releaseWindowRows(long bytes) {
-		if (windowReservation != null && bytes != 0L) {
-			windowReservation.release(bytes);
-		}
+		probe.window = true;
+		return probe;
 	}
 
 	static RightMemoProbe tryCreate(SlotPlan right, long leftProducedMask, long readMask, RowState row,
@@ -128,7 +103,7 @@ final class RightMemoProbe extends NativeOptionalReplayCache<long[][]> {
 		if (replaySlots.length == 0) {
 			return null;
 		}
-		RightMemoProbe probe = new RightMemoProbe(right, slotsOf(readMask), replaySlots);
+		RightMemoProbe probe = new RightMemoProbe(right, slotsOf(readMask), replaySlots, row);
 		long correlatedMask = readMask & leftProducedMask;
 		// A sweep re-binds the key slots from the fragment's own rows, so every correlated slot must be produced by
 		// the fragment; a slot the fragment only reads (filter-only) cannot key the table. Entry-bound correlated
@@ -224,24 +199,61 @@ final class RightMemoProbe extends NativeOptionalReplayCache<long[][]> {
 					return null;
 				}
 			}
-			long[][] cached = sweptRows.get(sweepProbeKey.refill(row.slots, sweepKeySlots));
+			List<long[]> cached = sweptRows.get(sweepProbeKey.refill(row.slots, sweepKeySlots));
 			return cached == null ? EmptyCursor.INSTANCE : new MemoReplayCursor(row, replaySlots, cached);
 		}
-		long[][] cached = lookupRows(row.slots);
+		List<long[]> cached = lookupRows(row.slots);
 		if (isRejected(cached)) {
 			return null;
 		}
 		if (cached != null) {
-			if (windowReservation != null) {
+			if (window) {
 				windowHits++;
 			}
-			return cached.length == 0 ? EmptyCursor.INSTANCE : new MemoReplayCursor(row, replaySlots, cached);
+			return cached.isEmpty() ? EmptyCursor.INSTANCE : new MemoReplayCursor(row, replaySlots, cached);
 		}
-		if (!reserveWindowKey()) {
+		if (windowBudgetRefused || !reserve(entryBytes)) {
 			return null;
 		}
-		GroupKey storedKey = copyLookupKey();
-		return new MemoRecordingCursor(right.open(row), row, replaySlots, this, storedKey);
+		try {
+			GroupKey storedKey = copyLookupKey();
+			return new MemoRecordingCursor(right.open(row), row, replaySlots, this, storedKey);
+		} catch (IOException | RuntimeException | Error failure) {
+			releaseBytes(entryBytes);
+			throw failure;
+		}
+	}
+
+	/** Optional state uses free memory only, so a refusal here never reclaims another operator's state. */
+	boolean reserve(long bytes) {
+		if (memory == null) {
+			memory = KernelRuntime.AggregateMemory.forLedger(ledger, "optional-memo");
+		}
+		boolean admitted = memory.tryReserveIfAvailable(bytes);
+		if (!admitted && window) {
+			windowBudgetRefused = true;
+		}
+		return admitted;
+	}
+
+	@Override
+	long retainedBytes(List<long[]> rows) {
+		return entryBytes + rowBytes * rows.size();
+	}
+
+	@Override
+	void registerEviction(LongSupplier discard) {
+		if (memory != null) {
+			memory.evictCacheOnPressure(discard);
+		}
+	}
+
+	/** A no-op once this probe or the query ledger has closed, because closing already released every byte. */
+	@Override
+	void releaseBytes(long bytes) {
+		if (memory != null) {
+			memory.release(bytes);
+		}
 	}
 
 	/**
@@ -251,6 +263,9 @@ final class RightMemoProbe extends NativeOptionalReplayCache<long[][]> {
 	 */
 	private void sweep(RowState row) throws IOException {
 		sweepPending = false;
+		if (!reserve(256L + 2L * Long.BYTES * sweepKeySlots.length)) {
+			return;
+		}
 		long maxRows = sweepMaxRows();
 		long[] savedKeys = new long[sweepKeySlots.length];
 		for (int i = 0; i < sweepKeySlots.length; i++) {
@@ -258,19 +273,29 @@ final class RightMemoProbe extends NativeOptionalReplayCache<long[][]> {
 		}
 		HashMap<GroupKey, ArrayList<long[]>> collected = new HashMap<>();
 		GroupKey scratch = new GroupKey(new long[sweepKeySlots.length]);
-		boolean complete;
+		boolean complete = false;
 		int mark = row.mark();
 		try {
 			// With the correlated keys unbound the fragment is an uncorrelated join, which is exactly the batch
 			// strategies' territory (merge/hash: one scan per side) — per-row nested loops would re-probe the
 			// trailing patterns once per produced row and dominate the sweep.
-			BatchCursor batch = right instanceof MultiJoinPlan
-					? ((MultiJoinPlan) right).openBatch(row, NativeBatch.DEFAULT_ROWS)
-					: null;
-			if (batch != null) {
-				LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BATCHES.incrementAndGet();
-				complete = drainBatch(batch, row.slots.length, collected, scratch, maxRows);
-			} else {
+			long batchBytes = 128L + (long) row.slots.length * Long.BYTES
+					+ (long) NativeBatch.DEFAULT_ROWS * (Integer.BYTES + (long) row.slots.length * Long.BYTES);
+			if (right instanceof MultiJoinPlan multi && reserve(batchBytes)) {
+				try {
+					BatchCursor batch = multi.openBatch(row, NativeBatch.DEFAULT_ROWS);
+					if (batch != null) {
+						LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BATCHES.incrementAndGet();
+						complete = drainBatch(batch, row.slots.length, collected, scratch, maxRows);
+						if (!complete) {
+							return;
+						}
+					}
+				} finally {
+					releaseBytes(batchBytes);
+				}
+			}
+			if (!complete) {
 				complete = drainRows(row, collected, scratch, maxRows);
 			}
 		} finally {
@@ -278,16 +303,15 @@ final class RightMemoProbe extends NativeOptionalReplayCache<long[][]> {
 			for (int i = 0; i < sweepKeySlots.length; i++) {
 				row.replaceSlot(sweepKeySlots[i], savedKeys[i]);
 			}
+			if (!complete) {
+				// The sweep always precedes the first per-key recording.
+				clearMemory();
+			}
 		}
 		if (!complete) {
 			return;
 		}
-		HashMap<GroupKey, long[][]> table = new HashMap<>(collected.size() * 2);
-		for (Map.Entry<GroupKey, ArrayList<long[]>> entry : collected.entrySet()) {
-			ArrayList<long[]> bucket = entry.getValue();
-			table.put(entry.getKey(), bucket.toArray(new long[bucket.size()][]));
-		}
-		sweptRows = table;
+		sweptRows = collected;
 		sweepProbeKey = scratch;
 		LEFTJOIN_SWEEP_BUILDS.incrementAndGet();
 	}
@@ -308,7 +332,9 @@ final class RightMemoProbe extends NativeOptionalReplayCache<long[][]> {
 				if (!keyKnown || ++total > maxRows) {
 					return false;
 				}
-				record(row.slots, collected, scratch);
+				if (!record(row.slots, collected, scratch)) {
+					return false;
+				}
 			}
 		}
 		return true;
@@ -335,15 +361,20 @@ final class RightMemoProbe extends NativeOptionalReplayCache<long[][]> {
 					if (!keyKnown || ++total > maxRows) {
 						return false;
 					}
-					record(scratchRow, collected, scratch);
+					if (!record(scratchRow, collected, scratch)) {
+						return false;
+					}
 				}
 			}
 		}
 		return true;
 	}
 
-	private void record(long[] slots, HashMap<GroupKey, ArrayList<long[]>> collected, GroupKey scratch) {
+	private boolean record(long[] slots, HashMap<GroupKey, ArrayList<long[]>> collected, GroupKey scratch) {
 		ArrayList<long[]> bucket = collected.get(scratch.refill(slots, sweepKeySlots));
+		if (!reserve(rowBytes + (bucket == null ? entryBytes : 0L))) {
+			return false;
+		}
 		if (bucket == null) {
 			bucket = new ArrayList<>();
 			collected.put(scratch.storedCopy(), bucket);
@@ -353,16 +384,21 @@ final class RightMemoProbe extends NativeOptionalReplayCache<long[][]> {
 			values[i] = slots[replaySlots[i]];
 		}
 		bucket.add(values);
+		return true;
 	}
 
 	void close() {
-		clearEntries();
+		discardPublished();
 		if (sweptRows != null) {
 			sweptRows.clear();
 		}
-		if (windowReservation != null) {
-			windowReservation.close();
-			windowReservation = null;
+		clearMemory();
+	}
+
+	private void clearMemory() {
+		if (memory != null) {
+			memory.close();
+			memory = null;
 		}
 	}
 }
@@ -372,24 +408,21 @@ final class MemoRecordingCursor implements FactorizedRowCursor {
 	final RowCursor delegate;
 	final RowState row;
 	final int[] replaySlots;
-	final NativeOptionalReplayCache<long[][]> cache;
+	final RightMemoProbe cache;
 	final GroupKey key;
-	final RightMemoProbe owner;
 	ArrayList<long[]> rows = new ArrayList<>();
 	boolean finished;
 	boolean closed;
-	long reservedRows;
 	long physicalWeight = 1L;
 	long repeat;
 
 	MemoRecordingCursor(RowCursor delegate, RowState row, int[] replaySlots,
-			RightMemoProbe owner, GroupKey key) {
+			RightMemoProbe cache, GroupKey key) {
 		this.delegate = delegate;
 		this.row = row;
 		this.replaySlots = replaySlots;
-		this.cache = owner;
+		this.cache = cache;
 		this.key = key;
-		this.owner = owner;
 	}
 
 	@Override
@@ -419,13 +452,16 @@ final class MemoRecordingCursor implements FactorizedRowCursor {
 		if (rows == null) {
 			return;
 		}
-		// The payload array, its final weight, and both live reference arrays during list growth/toArray.
-		long bytes = 64L + 8L * (replaySlots.length + 1);
-		if (rows.size() >= RightMemoProbe.MAX_MEMO_ROWS || !owner.reserveWindowRow(bytes)) {
-			abandon();
+		if (rows.size() >= RightMemoProbe.MAX_MEMO_ROWS) {
+			cache.releaseBytes(cache.rowBytes * rows.size());
+			rows = null;
+			cache.reject(key);
 			return;
 		}
-		reservedRows += bytes;
+		if (!cache.reserve(cache.rowBytes)) {
+			discard();
+			return;
+		}
 		// The memo stores physical rows. Expanding or dropping their weights would change the result bag.
 		long[] values = new long[replaySlots.length + 1];
 		for (int i = 0; i < replaySlots.length; i++) {
@@ -448,7 +484,8 @@ final class MemoRecordingCursor implements FactorizedRowCursor {
 		}
 		finished = true;
 		if (rows != null) {
-			cache.publish(key, rows.toArray(new long[rows.size()][]));
+			cache.publish(key, rows);
+			rows = null;
 			LEFTJOIN_MEMO_MATERIALIZATIONS.incrementAndGet();
 		}
 	}
@@ -464,16 +501,15 @@ final class MemoRecordingCursor implements FactorizedRowCursor {
 			delegate.close();
 		} finally {
 			if (!finished && rows != null) {
-				abandon();
+				discard();
 			}
 		}
 	}
 
-	private void abandon() {
+	/** Drops an incomplete recording, so a later probe of the same key can start a new one. */
+	private void discard() {
+		cache.releaseBytes(cache.entryBytes + cache.rowBytes * rows.size());
 		rows = null;
-		cache.reject(key);
-		owner.releaseWindowRows(reservedRows);
-		reservedRows = 0L;
 	}
 }
 
@@ -481,12 +517,12 @@ final class MemoRecordingCursor implements FactorizedRowCursor {
 final class MemoReplayCursor implements FactorizedRowCursor {
 	final RowState row;
 	final int[] replaySlots;
-	final long[][] rows;
+	final List<long[]> rows;
 	int index;
 	int activeMark = -1;
 	long repeat;
 
-	MemoReplayCursor(RowState row, int[] replaySlots, long[][] rows) {
+	MemoReplayCursor(RowState row, int[] replaySlots, List<long[]> rows) {
 		this.row = row;
 		this.replaySlots = replaySlots;
 		this.rows = rows;
@@ -499,8 +535,8 @@ final class MemoReplayCursor implements FactorizedRowCursor {
 			return true;
 		}
 		release();
-		while (index < rows.length) {
-			long[] values = rows[index++];
+		while (index < rows.size()) {
+			long[] values = rows.get(index++);
 			int mark = row.mark();
 			if (bind(values)) {
 				activeMark = mark;
@@ -538,7 +574,7 @@ final class MemoReplayCursor implements FactorizedRowCursor {
 	public void close() {
 		repeat = 0L;
 		release();
-		index = rows.length;
+		index = rows.size();
 	}
 
 	void release() {

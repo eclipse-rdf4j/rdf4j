@@ -314,6 +314,15 @@ class NativeSealedShapeMatrixTest {
 						"SELECT ?c ?s { ?s :t ?c { SELECT DISTINCT ?c { ?x :l ?y . ?y :t ?c } } }"),
 				shape("subselect: ordered slice",
 						"SELECT ?s ?v ?w { ?s :p ?v { SELECT ?s ?w { ?s :q ?w } ORDER BY DESC(?w) LIMIT 5 } }"),
+				shape("subselect: sliced by a key it does not project",
+						"SELECT ?s ?v ?w { ?s :p ?v { SELECT ?s ?w { ?s :q ?w . ?s :u ?d } "
+								+ "ORDER BY DESC(?d) ?s ?w OFFSET 1 LIMIT 3 } }"),
+				shape("subselect: sliced by an optional key it does not project",
+						"SELECT ?s ?v ?w { ?s :p ?v { SELECT ?s ?w { ?s :q ?w OPTIONAL { ?s :u ?d } } "
+								+ "ORDER BY ?d ?s ?w OFFSET 1 LIMIT 3 } }"),
+				shape("subselect: the whole body, sliced by a key it does not project",
+						"SELECT ?s ?w { { SELECT ?s ?w { ?s :q ?w . ?s :u ?d } "
+								+ "ORDER BY DESC(?d) ?s ?w OFFSET 1 LIMIT 3 } }"),
 				shape("subselect: with an optional inside",
 						"SELECT ?s ?v ?w { ?s :p ?v { SELECT ?s ?w { ?s :u ?d OPTIONAL { ?s :q ?w } } } }"),
 				shape("subselect: inside an optional",

@@ -167,11 +167,11 @@ final class LmdbNativePackedMorsels {
 			return null;
 		}
 		Plan rootPlan = plan instanceof MultiJoinPlan join && patternsOnly(join) ? work.packed : null;
-		return new Capacity(reservation, work.roots, populations, rootPlan);
+		return new Capacity(reservation, work.roots, populations, rootPlan, work.speedupLimit());
 	}
 
 	record Capacity(LmdbNativeParallelPipelines.TaskReservation reservation, double roots,
-			List<RootPopulation> populations, Plan rootPlan)
+			List<RootPopulation> populations, Plan rootPlan, double speedupLimit)
 			implements AutoCloseable {
 		int workers() {
 			return reservation.grantedWorkers();
@@ -225,7 +225,22 @@ final class LmdbNativePackedMorsels {
 		}
 	}
 
-	record PartitionWork(double roots, double units, boolean weighted, Plan packed) {
+	/**
+	 * A whole-job fallback occupies one ordinal, but can represent many rows. Keep the ordinal count used for admission
+	 * separate from the work share used to bound throughput credit across UNION arms.
+	 */
+	record PartitionWork(double roots, double units, boolean weighted, Plan packed, double work, double largestClaim) {
+		/** Root ranges: each claim is one contiguous share of the roots. */
+		PartitionWork(double roots, double units, boolean weighted, Plan packed) {
+			this(roots, units, weighted, packed, roots, units > 0D ? Math.ceil(roots / units) : 0D);
+		}
+
+		static PartitionWork whole(SlotPlan plan, RowState row) {
+			double rows = LmdbNativeWork.rowsOut(plan, row, row.boundMask());
+			double work = Double.isFinite(rows) ? Math.max(1D, rows) : 1D;
+			return new PartitionWork(1D, 1D, false, null, work, work);
+		}
+
 		int desiredWorkers() {
 			// Compact key ranges have already been sized for the available workers.
 			if (units < 2D || !weighted && roots / 2D < LmdbNativePackedFtree.parallelMinRootsPerPartition()) {
@@ -236,7 +251,13 @@ final class LmdbNativePackedMorsels {
 		}
 
 		PartitionWork plus(PartitionWork other) {
-			return new PartitionWork(roots + other.roots, units + other.units, weighted || other.weighted, null);
+			return new PartitionWork(roots + other.roots, units + other.units, weighted || other.weighted, null,
+					work + other.work, Math.max(largestClaim, other.largestClaim));
+		}
+
+		double speedupLimit() {
+			return Double.isFinite(work) && largestClaim > 0D ? Math.max(1D, work / largestClaim)
+					: Double.POSITIVE_INFINITY;
 		}
 	}
 
@@ -254,6 +275,9 @@ final class LmdbNativePackedMorsels {
 					sum = sum.plus(partitionWork(alternatives[i], row, reads, populations));
 				return sum;
 			}
+			if (MultiValuePatternPlan.asMembershipRestriction(values) instanceof FilterPlan membership) {
+				return partitionWork(membership, row, reads, populations);
+			}
 		}
 		if (plan instanceof FilterPlan filter)
 			return partitionWork(filter.arg, row, reads | filter.groupedReadMask(), populations);
@@ -268,7 +292,7 @@ final class LmdbNativePackedMorsels {
 			return partitionWork(optional.left, row, -1L, populations);
 		if (plan instanceof MultiJoinPlan multi && !patternsOnly(multi)) {
 			SlotPlan[] order = multi.derivedPlan(row).order;
-			return order.length == 0 ? new PartitionWork(1D, 1D, false, null)
+			return order.length == 0 ? PartitionWork.whole(plan, row)
 					: partitionWork(order[0], row, -1L, populations);
 		}
 		MultiJoinPlan anchor = plan instanceof MultiJoinPlan multi ? multi
@@ -282,7 +306,7 @@ final class LmdbNativePackedMorsels {
 			if (populations != null) {
 				populations.add(RootPopulation.of(null, 1d));
 			}
-			return new PartitionWork(1D, 1D, false, null);
+			return PartitionWork.whole(plan, row);
 		}
 		double roots = partition.weighted() ? partition.weightedKeys
 				: LmdbNativePackedFtreeQuote.rootCount(packed, row);
@@ -570,6 +594,10 @@ final class LmdbNativePackedMorsels {
 			// An exact-values anchor enumerates one pattern per value, which is a UNION of those patterns.
 			for (PatternPlan alternative : values.enumeratedAlternatives(row))
 				split(alternative, row, reads, continuation, jobs);
+		} else if (plan instanceof MultiValuePatternPlan values
+				&& MultiValuePatternPlan.asMembershipRestriction(values) instanceof FilterPlan membership) {
+			// Without enumeration the anchor is one scan of the original pattern with a test of the exact values.
+			split(membership, row, reads, continuation, jobs);
 		} else if (plan instanceof FilterPlan filter) {
 			split(filter.arg, row, reads | filter.groupedReadMask(), child -> continuation.apply(
 					new FilterPlan(child, filter.filter, filter.filterMask, filter.termKindFilter)), jobs);
@@ -764,7 +792,7 @@ final class LmdbNativePackedMorsels {
 				return null;
 			}
 			MultiJoinPlan owned = bindMulti(job.specialized);
-			Plan packed = LmdbNativePackedFtree.Planner.rebindForWorker(job.packed, owned);
+			Plan packed = LmdbNativePackedFtree.Planner.rebindForWorker(job.packed, owned, row);
 			if (packed == null || packed.root.slot != job.packed.root.slot) {
 				throw new QueryEvaluationException("packed worker root differs from the planned morsel domain");
 			}
@@ -829,7 +857,7 @@ final class LmdbNativePackedMorsels {
 		final boolean marginal;
 		final boolean strict;
 		final NativeGroupIteration owner;
-		final boolean bounded, ordered, scalarReplay, compactCount;
+		final boolean bounded, ordered, scalarReplay, compactCount, additiveCounts;
 		final long rootReads;
 
 		AggregateProgram(SlotPlan input, int[] groupSlots, AggregateSpec[] aggregates, NativeGroupIteration owner,
@@ -842,6 +870,7 @@ final class LmdbNativePackedMorsels {
 			this.owner = owner;
 			this.bounded = usesOrderedAggregateStore(groups, specs);
 			this.compactCount = usesCompactCountExchange(row, groups, specs);
+			this.additiveCounts = specs.length > 0 && NativeGroupTable.pureCounts(specs);
 			this.ordered = Arrays.stream(specs)
 					.anyMatch(spec -> spec.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.ORDERED_CONCAT);
 			this.scalarReplay = Arrays.stream(specs)
@@ -981,7 +1010,7 @@ final class LmdbNativePackedMorsels {
 			long current = 0L;
 			if (table.single != null && table.single.sums != null) {
 				for (int index = 0; index < table.aggregates.length; index++) {
-					current = Math.addExact(current, AggContext.ownedValueBytes(table.single.sumValue(index)));
+					current = Math.addExact(current, table.single.retainedSumBytes(index));
 				}
 			}
 			if (current > previous) {
@@ -1008,6 +1037,7 @@ final class LmdbNativePackedMorsels {
 		final LmdbNativeProbeDeadline probeDeadline;
 		final NativeFilterLease owners;
 		final List<Job> jobs;
+		final boolean dictionaryInput;
 		final NativeLmdbQuerySource.ParallelSource[] sources;
 		final LmdbNativeParallelPipelines.TaskReservation reservation;
 		final LmdbNativeMorselExecutor<Page> execution;
@@ -1046,6 +1076,8 @@ final class LmdbNativePackedMorsels {
 			probeDeadline = LmdbNativeProbeDeadline.currentOrNull();
 			this.owners = owners;
 			this.jobs = jobs;
+			this.dictionaryInput = aggregate != null
+					|| jobs.stream().anyMatch(job -> SlotPlan.mayReadDictionary(job.template));
 			this.sources = sources;
 			this.reservation = reservation;
 			outputMemory = memory;
@@ -1273,7 +1305,7 @@ final class LmdbNativePackedMorsels {
 			started = true;
 			execution.start(LmdbNativeParallelPipelines.pool(), (index, executor) -> {
 				try (var noSpill = aggregate == null ? null : NativeExecutionContext.refuseAggregateSpill();
-						var dictionaryReader = aggregate == null ? null : sources[index].openWorkerDictionaryReader();
+						var dictionaryReader = dictionaryInput ? sources[index].openWorkerDictionaryReader() : null;
 						LmdbNativeProbeDeadline.Scope ignored = LmdbNativeProbeDeadline.inherit(probeDeadline);
 						NativeExecutionPhaseEvent.InputScope inputPhases = NativeExecutionPhaseEvent
 								.inputScope(execution.cancellation);
@@ -1338,7 +1370,10 @@ final class LmdbNativePackedMorsels {
 					}
 					long rootOrdinal = job.ordinalBase;
 					if (job.morsels != null) {
-						RootMorsels.Claim claim = job.morsels.claimWithOrdinal(worker.leaf.runtime);
+						// COUNT adds weights, even if a cut bisects several accepted contexts of a single
+						// neighbor. Keep the whole run for replay, distinct membership and ordered reductions.
+						RootMorsels.Claim claim = job.morsels.claimWithOrdinal(worker.leaf.runtime, sources.length,
+								aggregate != null && aggregate.additiveCounts);
 						if (claim == null)
 							continue;
 						rootOrdinal = Math.addExact(rootOrdinal, claim.from());

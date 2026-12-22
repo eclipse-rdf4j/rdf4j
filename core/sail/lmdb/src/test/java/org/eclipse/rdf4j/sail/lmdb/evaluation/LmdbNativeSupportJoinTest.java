@@ -88,7 +88,7 @@ class LmdbNativeSupportJoinTest {
 		Arrays.fill(row.slots, NativeLmdbQuerySource.UNKNOWN_ID);
 		row.bind(0, 1L);
 		SlotPlan weightedRight = weightedRight();
-		RightMemoProbe memo = new RightMemoProbe(weightedRight, new int[] { 0 }, new int[] { 2 });
+		RightMemoProbe memo = new RightMemoProbe(weightedRight, new int[] { 0 }, new int[] { 2 }, row);
 		try {
 			for (int pass = 0; pass < 2; pass++) {
 				long solutions = 0L;
@@ -109,7 +109,7 @@ class LmdbNativeSupportJoinTest {
 	void memoCaptureExpandsWeightsForPlainCursorConsumers() throws IOException {
 		RowState row = row(new CountingSource());
 		row.bind(0, 1L);
-		RightMemoProbe memo = new RightMemoProbe(weightedRight(), new int[] { 0 }, new int[] { 2 });
+		RightMemoProbe memo = new RightMemoProbe(weightedRight(), new int[] { 0 }, new int[] { 2 }, row);
 		try {
 			for (int pass = 0; pass < 2; pass++) {
 				long copies = 0L;
@@ -130,7 +130,7 @@ class LmdbNativeSupportJoinTest {
 	void memoReplayExpandsWeightsAfterAWeightedRecording() throws IOException {
 		RowState row = row(new CountingSource());
 		row.bind(0, 1L);
-		RightMemoProbe memo = new RightMemoProbe(weightedRight(), new int[] { 0 }, new int[] { 2 });
+		RightMemoProbe memo = new RightMemoProbe(weightedRight(), new int[] { 0 }, new int[] { 2 }, row);
 		try {
 			try (RowCursor recording = memo.open(row)) {
 				while (recording.next()) {

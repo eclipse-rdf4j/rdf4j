@@ -44,7 +44,6 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
-import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ProjectionIterator;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -231,16 +230,13 @@ class NativePathProjectionProvenanceContractTest {
 	}
 
 	@Test
-	void explicitProjectionRestoresAnUnproducedHiddenRequest(TestReporter reporter) {
+	void explicitProjectionLeavesAnUnproducedHiddenRequestUnbound(TestReporter reporter) {
 		TupleExpr query = parsed("SELECT ?x ?o WHERE { ex:a ex:p+ ?o }");
 		TupleExpr node = query instanceof QueryRoot root ? root.getArg() : query;
 		assertTrue(node instanceof Projection);
 		Projection projection = (Projection) node;
 		assertFalse(projection.getArg().getBindingNames().contains("x"),
 				"the path child cannot produce the projected request name");
-		assertTrue(ProjectionIterator.parameterSources(projection.getArg(),
-				List.of(projection.getProjectionElemList())).contains("x"),
-				"the real Projection parameter-source rule admits x only when the child cannot produce it");
 
 		Value first = VF.createIRI(EX + "b"), second = VF.createIRI(EX + "b");
 		assertEquals(first, second);
@@ -251,17 +247,13 @@ class NativePathProjectionProvenanceContractTest {
 			assertTrue(BindingSetOrigin.of(input).isRequest("x"));
 			assertSame(representative, BindingSetOrigin.of(input).parameterValue("x"));
 			Comparison observed = compare("explicitly projected hidden request", query, null, input, reporter);
-			Map<Map<String, Value>, Long> expected = new LinkedHashMap<>();
-			boundBag().forEach((row, weight) -> expected.put(
-					Map.of("x", representative, "o", row.get("o")), weight));
-			assertEquals(expected, observed.ordinary.bag(), "the actual projection restores x for every path row");
+			assertEquals(boundBag(), observed.ordinary.bag(),
+					"no operator reads x, so no path row takes the caller's value");
 			for (Run run : List.of(observed.ordinary, observed.nativeRows))
 				for (Row row : run.rows.keySet()) {
-					assertSame(representative, row.values.get("x"),
-							"the same invocation returns its projected request representative");
-					assertSame(representative, row.parameters.get("x"),
-							"the same owner retains the projected request representative");
-					assertTrue(row.requests.contains("x"), "the explicitly projected request keeps REQUEST authority");
+					assertFalse(row.values.containsKey("x"), "the projected name stays unbound");
+					assertFalse(row.requests.contains("x"), "an unbound target has no request authority");
+					assertTrue(row.locals.contains("x"), "the projection owns its unbound target");
 					assertTrue(row.locals.contains("o"), "the path producer keeps LOCAL authority for o");
 					assertFalse(row.requests.contains("o"), "the produced output has no request authority");
 				}

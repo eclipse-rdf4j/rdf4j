@@ -99,7 +99,7 @@
 		<wiremock.version>4.0.0-beta.39</wiremock.version>
 		<jetty.version>12.1.14</jetty.version>
 		<netty.version>4.2.19.Final</netty.version>
-		<opentelemetry.version>1.66.0</opentelemetry.version>
+		<opentelemetry.version>1.67.0</opentelemetry.version>
 		<bouncycastle.version>1.86</bouncycastle.version>
 		<testcontainers.version>2.0.5</testcontainers.version>
 		<mockito.javaagent>-javaagent:${settings.localRepository}/org/mockito/mockito-core/${mockito.version}/mockito-core-${mockito.version}.jar</mockito.javaagent>
@@ -353,6 +353,29 @@
 				<japicmp.skip>true</japicmp.skip>
 				<enforcer.skip>true</enforcer.skip>
 			</properties>
+			<build>
+				<pluginManagement>
+					<plugins>
+						<!-- Avoid recompressing nested archives during quick builds. -->
+						<plugin>
+							<groupId>org.apache.maven.plugins</groupId>
+							<artifactId>maven-assembly-plugin</artifactId>
+							<configuration>
+								<recompressZippedFiles>false</recompressZippedFiles>
+							</configuration>
+						</plugin>
+						<plugin>
+							<groupId>org.apache.maven.plugins</groupId>
+							<artifactId>maven-war-plugin</artifactId>
+							<configuration>
+								<archive>
+									<recompressAddedZips>false</recompressAddedZips>
+								</archive>
+							</configuration>
+						</plugin>
+					</plugins>
+				</pluginManagement>
+			</build>
 		</profile>
 		<profile>
 			<id>skipSlowTests</id>
@@ -1179,6 +1202,11 @@
 				<groupId>org.awaitility</groupId>
 				<artifactId>awaitility</artifactId>
 				<version>${awaitility.version}</version>
+			</dependency>
+			<dependency>
+				<groupId>org.xerial.snappy</groupId>
+				<artifactId>snappy-java</artifactId>
+				<version>1.1.10.9</version>
 			</dependency>
 			<dependency>
 				<groupId>org.assertj</groupId>

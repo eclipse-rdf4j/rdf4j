@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -304,8 +305,31 @@ class OptimizerRuleCatalogTest {
 	}
 
 	@Test
-	void generatedDocumentationMatchesManifestAndResearchInputs() throws Exception {
+	void generatedDocumentationMatchesManifest() throws Exception {
+		Class<?> renderer = loadClass(
+				"org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizerCatalogRenderer");
+		String expected = (String) invoke(renderer, null, "render");
+		Path generated = repositoryRoot().resolve("docs/query-optimizer/rewrite-and-optimization-catalog.md");
+		assertThat(generated).exists();
+		assertThat(Files.readString(generated)).isEqualTo(expected);
+
+		// The documentation names the research inputs by the hashes in the manifest, with or without the inputs.
+		Class<?> catalogType = loadCatalog();
+		for (String hashName : List.of("rewriteResearchSha256", "optimizerResearchSha256")) {
+			String hash = invokeString(catalogType, null, hashName);
+			assertThat(hash).as(hashName).matches("[0-9a-f]{64}");
+			assertThat(expected).as(hashName).contains("SHA-256: `" + hash + "`");
+		}
+	}
+
+	/**
+	 * The research inputs are private notes that are not part of the repository, so a clean checkout does not have the
+	 * folder. Where it exists, both inputs must exist and be the ones that the manifest was made from.
+	 */
+	@Test
+	void manifestHashesMatchResearchInputsWhereTheyArePresent() throws Exception {
 		Path root = repositoryRoot();
+		assumeTrue(Files.isDirectory(root.resolve("papers2")), "the untracked folder papers2 is not present");
 		Path rewriteResearch = root.resolve("papers2/papers/docs/sparql_query_rewrite_catalog.md");
 		Path optimizerResearch = root
 				.resolve("papers2/papers/docs/neumann-birler-umbra-query-optimizer-research.md");
@@ -314,13 +338,6 @@ class OptimizerRuleCatalogTest {
 				.isEqualTo(sha256(rewriteResearch));
 		assertThat(invokeString(catalogType, null, "optimizerResearchSha256"))
 				.isEqualTo(sha256(optimizerResearch));
-
-		Class<?> renderer = loadClass(
-				"org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizerCatalogRenderer");
-		String expected = (String) invoke(renderer, null, "render");
-		Path generated = root.resolve("docs/query-optimizer/rewrite-and-optimization-catalog.md");
-		assertThat(generated).exists();
-		assertThat(Files.readString(generated)).isEqualTo(expected);
 	}
 
 	@Test

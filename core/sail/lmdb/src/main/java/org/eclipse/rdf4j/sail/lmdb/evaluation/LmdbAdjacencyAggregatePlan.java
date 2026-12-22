@@ -68,13 +68,17 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	 */
 	private final long[] domainIds;
 	private final int domainField;
+	/** The probes that telemetry reports for the domain: its value count when a FILTER supplied it, otherwise zero. */
+	private final long domainProbes;
 
 	private LmdbAdjacencyAggregatePlan(PatternPlan pattern, int groupSlot, int groupField, long groupConstant,
 			CountChannel[] channels, long predicate, long subject, long object, long[] acceptedContexts,
-			boolean namedContextsOnly, NativeValuesFoldPlan[] identityGuards, long[] domainIds, int domainField) {
+			boolean namedContextsOnly, NativeValuesFoldPlan[] identityGuards, long[] domainIds, int domainField,
+			long domainProbes) {
 		this.identityGuards = identityGuards;
 		this.domainIds = domainIds;
 		this.domainField = domainField;
+		this.domainProbes = domainProbes;
 		this.pattern = pattern;
 		this.groupSlot = groupSlot;
 		this.groupField = groupField;
@@ -146,6 +150,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		}
 		long[] domainIds = null;
 		int domainField = -1;
+		long domainProbes = 0L;
 		if (input.domain != null) {
 			domainField = input.pattern.quadPositionOfSlot(input.domain.constrainedSlot);
 			boolean endpoint = domainField == TripleIndex.SUBJ_IDX || domainField == TripleIndex.OBJ_IDX;
@@ -164,6 +169,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				return null;
 			}
 			domainIds = input.domain.constants.clone();
+			domainProbes = input.domain.exactFilterRewrite ? input.domain.exactProbeCount : 0L;
 		}
 		long subject = input.pattern.s.isConstant() ? input.pattern.s.constant : UNKNOWN;
 		long object = input.pattern.o.isConstant() ? input.pattern.o.constant : UNKNOWN;
@@ -178,7 +184,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		}
 		return new LmdbAdjacencyAggregatePlan(input.pattern, groupSlots.length == 0 ? -1 : groupSlots[0],
 				group.field, group.constant, channels, predicate, subject, object, acceptedContexts,
-				input.pattern.namedContextScope, input.guards, domainIds, domainField);
+				input.pattern.namedContextScope, input.guards, domainIds, domainField, domainProbes);
 	}
 
 	private static void debug(String reason) {
@@ -492,7 +498,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		}
 		try (NativeExecutionPhaseEvent.Span scan = NativeExecutionPhaseEvent.inputStage("scan", row.cancellation)) {
 			List<BindingSet> result = predicate == UNKNOWN ? evaluateVariablePredicate(owner)
-					: evaluateFixedPredicate(owner, predicate);
+					: evaluateFixedPredicate(owner, row, predicate);
 			if (result != null) {
 				scan.complete();
 			}
@@ -502,10 +508,10 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		}
 	}
 
-	private List<BindingSet> evaluateFixedPredicate(NativeGroupIteration owner, long fixedPredicate)
+	private List<BindingSet> evaluateFixedPredicate(NativeGroupIteration owner, RowState row, long fixedPredicate)
 			throws IOException {
 		if (domainIds != null) {
-			return domainCounts(owner, fixedPredicate);
+			return domainCounts(owner, row, fixedPredicate);
 		}
 		if (subject != UNKNOWN || object != UNKNOWN) {
 			return fixedEndpointCounts(owner, fixedPredicate);
@@ -525,9 +531,10 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	}
 
 	/** Ungrouped counts over an exact endpoint domain: the sum of each value's fixed-endpoint fiber. */
-	private List<BindingSet> domainCounts(NativeGroupIteration owner, long fixedPredicate) throws IOException {
+	private List<BindingSet> domainCounts(NativeGroupIteration owner, RowState row, long fixedPredicate)
+			throws IOException {
 		if (groupSlot >= 0) {
-			return domainGroups(owner, fixedPredicate);
+			return domainGroups(owner, row, fixedPredicate);
 		}
 		long rows = 0L, subjects = 0L, objects = 0L;
 		for (long id : domainIds) {
@@ -542,11 +549,24 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 			subjects = Math.addExact(subjects, counts.subjects);
 			objects = Math.addExact(objects, counts.objects);
 		}
-		return List.of(binding(owner, UNKNOWN, new Counts(rows, subjects, rows > 0L ? 1L : 0L, objects)));
+		List<BindingSet> results = List.of(binding(owner, UNKNOWN,
+				new Counts(rows, subjects, rows > 0L ? 1L : 0L, objects)));
+		reportDomain(row, rows);
+		return results;
+	}
+
+	/** Reports the domain's probes and matched rows, once the answer is complete and no other strategy will run. */
+	private void reportDomain(RowState row, long matchedRows) {
+		if (row.exactValuesMetrics != null) {
+			row.exactValuesMetrics.recordProbes(domainProbes);
+			row.exactValuesMetrics.recordMatchedRows(matchedRows);
+			row.exactValuesMetrics.publish();
+		}
 	}
 
 	/** Grouped by the other endpoint: each group sums its rows and one run per domain value that reaches it. */
-	private List<BindingSet> domainGroups(NativeGroupIteration owner, long fixedPredicate) throws IOException {
+	private List<BindingSet> domainGroups(NativeGroupIteration owner, RowState row, long fixedPredicate)
+			throws IOException {
 		int rootField = domainField;
 		int neighborField = domainField == TripleIndex.SUBJ_IDX ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
 		LmdbPrefixRunPlan runPlan = contextual(owner.source.prefixRunPlan(new int[] { rootField, neighborField },
@@ -555,6 +575,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 			return null;
 		}
 		java.util.TreeMap<Long, long[]> groups = new java.util.TreeMap<>();
+		long matchedRows = 0L;
 		for (long id : domainIds) {
 			owner.cancellation.check();
 			try (LmdbPrefixRunCursor cursor = owner.source.prefixRuns(runPlan, UNKNOWN, fixedPredicate, UNKNOWN,
@@ -567,7 +588,9 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				}
 				while (cursor.next() && cursor.prefixValue(rootField) == id) {
 					long[] group = groups.computeIfAbsent(cursor.prefixValue(neighborField), key -> new long[2]);
-					group[0] = Math.addExact(group[0], cursor.runRowCount());
+					long runRows = cursor.runRowCount();
+					group[0] = Math.addExact(group[0], runRows);
+					matchedRows = Math.addExact(matchedRows, runRows);
 					group[1]++;
 				}
 			}
@@ -580,7 +603,9 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 						domainField == TripleIndex.SUBJ_IDX ? new Counts(rows, values, 1L, 1L)
 								: new Counts(rows, 1L, 1L, values)));
 			}
-			return results.finish();
+			List<BindingSet> complete = results.finish();
+			reportDomain(row, matchedRows);
+			return complete;
 		}
 	}
 

@@ -20,15 +20,18 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.collection.factory.impl.DefaultCollectionFactory;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.common.iteration.SingletonIteration;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
@@ -44,6 +47,97 @@ class RestrictionInvocationTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final BindingSet EMPTY = EmptyBindingSet.getInstance();
+
+	@Test
+	void refusalOnANestedTermReleasesTheAlreadyRetainedPrefix() {
+		var charged = new AtomicLong();
+		var closed = new AtomicInteger();
+		var context = new QueryEvaluationContext.Minimal(null) {
+			@Override
+			public RestrictionReplayMemory openRestrictionReplayMemory() {
+				return new RestrictionReplayMemory() {
+					@Override
+					public boolean tryReserve(long bytes) {
+						if (bytes > 4096 - charged.get()) {
+							return false;
+						}
+						charged.addAndGet(bytes);
+						return true;
+					}
+
+					@Override
+					public void close() {
+						charged.set(0);
+						closed.incrementAndGet();
+					}
+				};
+			}
+		};
+		var iri = VF.createIRI("urn:p");
+		var outer = new QueryBindingSet();
+		outer.setBinding("key", VF.createTripleTerm(iri, iri,
+				VF.createTripleTerm(iri, iri, VF.createLiteral("x".repeat(4096), "en"))));
+		var first = new QueryBindingSet();
+		first.setBinding("key", null);
+		var source = new CloseableIteratorIteration<BindingSet>(List.<BindingSet>of(first, outer).iterator());
+		var plan = RestrictionCompiler.replay("limit", assignment(), context, input -> source, () -> {
+			throw new AssertionError("Replay requested spillable storage");
+		});
+		try (var invocation = plan.open(EMPTY, InvocationOwner.forExecution(context));
+				var probe = invocation.probe(plan.layout().unrestricted())) {
+			assertThat(probe.next().hasBinding("key")).isTrue();
+			assertThat(charged.get()).isPositive();
+			assertThatThrownBy(probe::hasNext).isInstanceOf(QueryEvaluationException.class);
+			assertThat(charged.get()).isZero();
+			assertThat(source.isClosed()).isTrue();
+		}
+		assertThat(closed).hasValue(1);
+	}
+
+	@Test
+	void restrictionReplayNeverOpensSpillableStorage() {
+		var context = new QueryEvaluationContext.Minimal(null);
+		var reads = new AtomicInteger();
+		var closes = new AtomicInteger();
+		QueryEvaluationStep producer = input -> new LookAheadIteration<>() {
+			private final QueryBindingSet row = new QueryBindingSet();
+
+			@Override
+			protected BindingSet getNextElement() {
+				int index = reads.getAndIncrement();
+				if (index == 4097) {
+					return null;
+				}
+				row.setBinding("key", VF.createLiteral(index));
+				return row;
+			}
+
+			@Override
+			protected void handleClose() {
+				closes.incrementAndGet();
+			}
+		};
+		var plan = RestrictionCompiler.replay("test/memory", assignment(), context, producer, () -> {
+			throw new AssertionError("Replay requested spillable query storage");
+		});
+		var frame = plan.layout().unrestricted();
+		try (var invocation = plan.open(EMPTY, InvocationOwner.forExecution(context))) {
+			try (var prefix = invocation.probe(frame)) {
+				assertThat(prefix.next().getValue("key")).isEqualTo(VF.createLiteral(0));
+			}
+			assertThat(reads).hasValue(1);
+			for (int pass = 0; pass < 2; pass++) {
+				try (var rows = invocation.probe(frame)) {
+					for (int i = 0; i < 4097; i++) {
+						assertThat(rows.next().getValue("key")).isEqualTo(VF.createLiteral(i));
+					}
+					assertThat(rows.hasNext()).isFalse();
+				}
+			}
+			assertThat(reads).hasValue(4098);
+		}
+		assertThat(closes).hasValue(1);
+	}
 
 	@Test
 	void sharesOneLazyProducerAcrossOverlappingProbesAndSnapshotsMutableRows() {

@@ -264,6 +264,15 @@ final class NativeFilterLease {
 		}
 	}
 
+	private boolean isNestedIn(NativeFilterLease enclosing) {
+		for (NativeFilterLease ancestor = parent; ancestor != null; ancestor = ancestor.parent) {
+			if (ancestor == enclosing) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/** The prefix predicate combines the same filters already borrowed from the input plan. */
 	NativeBooleanFilter borrowPrefixRunFilter(NativeBooleanFilter filter) {
 		if (filter instanceof BooleanCombinationFilter combination && combination.conjunction) {
@@ -282,7 +291,9 @@ final class NativeFilterLease {
 			if (outer == this) {
 				return original;
 			}
-			if (parent != null && parent != outer) {
+			// A sort borrows its input before that input selects a producer in the enclosing scope. The producer's
+			// attempt is then nested in the sort's, whose own outcomes still end in the enclosing attempt.
+			if (parent != null && parent != outer && !outer.isNestedIn(parent)) {
 				throw new IllegalArgumentException("one native attempt cannot borrow unrelated attempts");
 			}
 			parent = outer;
@@ -334,6 +345,12 @@ final class NativeFilterLease {
 		}
 		SlotPlan result = borrowPlan(plan);
 		plans.put(plan, result);
+		if (result != plan) {
+			var trace = LmdbNativeDispatchLoop.physicalAttempt();
+			if (trace != null) {
+				trace.borrowed(plan, result);
+			}
+		}
 		return result;
 	}
 
@@ -384,6 +401,13 @@ final class NativeFilterLease {
 					leftJoin.lexicalHashKeys, leftJoin.lexicalProblemSlots,
 					leftJoin.lexicalCondition == null ? null : borrow(leftJoin.lexicalCondition),
 					leftJoin.lexicalConditionMask);
+		}
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			NativeBooleanFilter[] conditions = new NativeBooleanFilter[check.conditions.length];
+			for (int i = 0; i < conditions.length; i++) {
+				conditions[i] = borrow(check.conditions[i]);
+			}
+			return new OptionalConditionCheckPlan(borrow(check.left), borrow(check.right), conditions);
 		}
 		if (plan instanceof UnionPlan union) {
 			return new UnionPlan(borrow(union.left), borrow(union.right));
@@ -735,6 +759,16 @@ final class NativeFilterLease {
 		}
 
 		@Override
+		public KernelScalar.Binding scalarBinding() {
+			var binding = delegate.scalarBinding();
+			return binding == null ? null : binding.observe(input -> {
+				boolean accepted = binding.evaluate().test(input);
+				recordDecision(accepted);
+				return accepted;
+			}, this::recordDecision);
+		}
+
+		@Override
 		public int selectBatch(NativeBatch batch, int[] sel, int n, RowState row) {
 			int accepted = delegate.selectBatch(batch, sel, n, row);
 			passed += accepted;
@@ -882,6 +916,15 @@ final class NativeFilterLease {
 		public boolean accept(RowState row) {
 			use(row);
 			return entry.attempt.accept(row);
+		}
+
+		@Override
+		public KernelScalar.Binding scalarBinding() {
+			var binding = entry.attempt.scalarBinding();
+			return binding == null ? null : binding.observe(input -> {
+				use((RowState) null);
+				return binding.evaluate().test(input);
+			}, accepted -> use((RowState) null));
 		}
 
 		@Override

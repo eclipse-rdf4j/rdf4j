@@ -12,7 +12,6 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.coveringProfile;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.row;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
@@ -29,6 +28,7 @@ import java.util.Set;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.DistinctIteration;
+import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -378,6 +378,17 @@ class LmdbNativeFusedDistinctQuoteTest {
 			assertThat(LmdbNativeWork.rowsOut(fixture.join, fixture.row, fixture.row.boundMask()))
 					.as("the logical bag cardinality remains separate from physical emission counts")
 					.isEqualTo(SUBJECTS * fixture.source.fanout);
+			if (BATCH.equals(tag)) {
+				PatternPlan probe = (PatternPlan) fixture.join.children[1];
+				var access = LmdbNativeAccessFacts.forPattern(probe, fixture.row.source)
+						.quote(probe.physicalMask(1L));
+				assertThat(access.prefixMask()).as("a subject lookup retains only the predicate prefix").isEqualTo(2);
+				assertThat(access.residualFields()).as("the source really checks subjects inside that bucket")
+						.isEqualTo(1);
+				try (var hash = LmdbNativeHashJoin.propose(fixture.join, fixture.row, 16)) {
+					assertThat(hash).as("the complete build/probe quote must beat repeated residual scans").isNotNull();
+				}
+			}
 			List<LmdbNativeDecisionRecord.Entry> selected = observe(tag);
 			long physicalRows = 0L;
 			long logicalRows = 0L;
@@ -536,9 +547,18 @@ class LmdbNativeFusedDistinctQuoteTest {
 		}
 	}
 
-	/** A covering-index source with exact, independently enumerable statistics and no adjacency shortcuts. */
+	/**
+	 * Exact statistics and predicate/object lookup buckets, with subject/context checks inside the selected bucket. A
+	 * subject-only join probe really scans its predicate bucket; it is not a covering seek over just its matches. This
+	 * makes the complete hash build/probe route worthwhile without changing the logical DISTINCT fixture.
+	 */
 	private static final class CountingSource implements NativeLmdbQuerySource {
+		private record PredicateObject(long predicate, long object) {
+		}
+
 		final List<long[]> data = new ArrayList<>();
+		final Map<Long, List<long[]>> byPredicate = new LinkedHashMap<>();
+		final Map<PredicateObject, List<long[]>> byPredicateObject = new LinkedHashMap<>();
 		final int fanout;
 		int statementOpens;
 		int statementCloses;
@@ -546,9 +566,9 @@ class LmdbNativeFusedDistinctQuoteTest {
 		CountingSource(int fanout) {
 			this.fanout = fanout;
 			for (long subject = 1L; subject <= SUBJECTS; subject++) {
-				data.add(new long[] { subject, CITY, 1_001L + (subject - 1L) % KEYS, 0L });
+				add(new long[] { subject, CITY, 1_001L + (subject - 1L) % KEYS, 0L });
 				for (long friend = 0L; friend < fanout; friend++) {
-					data.add(new long[] { subject, KNOWS, 2_001L + (subject - 1L) * fanout + friend, 0L });
+					add(new long[] { subject, KNOWS, 2_001L + (subject - 1L) * fanout + friend, 0L });
 				}
 			}
 		}
@@ -576,9 +596,23 @@ class LmdbNativeFusedDistinctQuoteTest {
 			return value(id);
 		}
 
+		private void add(long[] record) {
+			data.add(record);
+			byPredicate.computeIfAbsent(record[1], ignored -> new ArrayList<>()).add(record);
+			byPredicateObject.computeIfAbsent(new PredicateObject(record[1], record[2]),
+					ignored -> new ArrayList<>()).add(record);
+		}
+
 		@Override
 		public IndexAccessProfile indexAccessProfile() {
-			return coveringProfile(data.size());
+			int[][] prefixes = new int[StatementOrder.values().length + 1][16];
+			for (int[] choices : prefixes) {
+				for (int mask = 0; mask < 16; mask++) {
+					// matches() can select P or PO. S and C remain residual checks in that selected bucket.
+					choices[mask] = (mask & 2) == 0 ? 0 : (mask & 4) == 0 ? 2 : 6;
+				}
+			}
+			return new IndexAccessProfile(data.size(), 1, prefixes, false, -1L, -1L, -1L);
 		}
 
 		@Override
@@ -607,7 +641,10 @@ class LmdbNativeFusedDistinctQuoteTest {
 		}
 
 		private List<long[]> matches(long subject, long predicate, long object, long context) {
-			return data.stream()
+			List<long[]> candidates = predicate == UNKNOWN_ID ? data
+					: object == UNKNOWN_ID ? byPredicate.getOrDefault(predicate, List.of())
+							: byPredicateObject.getOrDefault(new PredicateObject(predicate, object), List.of());
+			return candidates.stream()
 					.filter(record -> (subject == UNKNOWN_ID || subject == record[0])
 							&& (predicate == UNKNOWN_ID || predicate == record[1])
 							&& (object == UNKNOWN_ID || object == record[2])

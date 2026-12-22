@@ -67,7 +67,7 @@ class LmdbLegacyEstimatorV2CompatibilityTest {
 		}
 		assertEquals(FIXTURE_SHA256, sha256(archive));
 		Path original = evidence.resolve("original-store");
-		// The captured native store is unreleased format 6. Generate the same base row through the supported format-7
+		// The captured native store is unreleased format 6. Generate the same base row through the current format
 		// path, then graft the authentic v2 estimator files that no released writer could have paired with it.
 		generateStore(original);
 		Path legacy = original.resolve(LEGACY_DIRECTORY);

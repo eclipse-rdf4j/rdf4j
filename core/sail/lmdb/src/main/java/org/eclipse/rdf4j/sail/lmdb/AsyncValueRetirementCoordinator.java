@@ -274,6 +274,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 			try {
 				long remaining = admissionTimeoutNanos;
 				while (true) {
+					checkProducerGeneration(owner, generation);
 					Candidates existing = producers.get(owner);
 					if (existing != null && existing.ready) {
 						if (generation != null && existing.generation != generation) {
@@ -348,6 +349,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 				if (stopping || producers.get(owner) != initializer) {
 					throw new SailException("Async value cleanup stopped during writer admission");
 				}
+				checkProducerGeneration(owner, generation);
 				initializer.ready = true;
 				reserved = false;
 				changed.signalAll();
@@ -379,6 +381,14 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 					}
 				}
 			}
+		}
+	}
+
+	/** A delayed admission must not rebind a reused connection's producer after a wait or identity reservation. */
+	private static void checkProducerGeneration(Object owner, Object generation) {
+		if (generation != null && owner instanceof LmdbStoreConnection connection
+				&& connection.valueCleanupGeneration() != generation) {
+			throw new SailException("The LMDB transaction attempt has already finished");
 		}
 	}
 

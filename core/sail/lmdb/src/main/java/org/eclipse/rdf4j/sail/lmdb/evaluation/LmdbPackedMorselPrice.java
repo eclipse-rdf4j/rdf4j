@@ -26,7 +26,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedMorsels.RootPopula
 record LmdbPackedMorselPrice(List<RootPopulation> populations, LmdbNativeCostQuote serial,
 		double roots, double inputRows, double groups, int channels, boolean marginal, boolean marginalSetting,
 		long morselRows,
-		int quotedWorkers) implements Serializable {
+		int quotedWorkers, double speedupLimit) implements Serializable {
 	LmdbPackedMorselPrice {
 		populations = List.copyOf(populations);
 	}
@@ -106,7 +106,7 @@ record LmdbPackedMorselPrice(List<RootPopulation> populations, LmdbNativeCostQuo
 			var serial = new LmdbNativeCostQuote(startup, streaming, outputRows, false, false);
 			return new LmdbPackedMorselPrice(populations, serial, work.roots(), union.work().rows(),
 					keys == null ? -1d : outputRows, specs == null ? 0 : specs.length, marginal, settings.marginals(),
-					settings.morselRows(), capacity.grantedWorkers());
+					settings.morselRows(), capacity.grantedWorkers(), work.speedupLimit());
 		}
 	}
 
@@ -143,7 +143,7 @@ record LmdbPackedMorselPrice(List<RootPopulation> populations, LmdbNativeCostQuo
 
 	LmdbNativeCostQuote quote(int workers) {
 		var shape = new LmdbNativeStaticPrior.ParallelShape(true, roots, groups >= 0d, groups, inputRows);
-		return LmdbNativePackedFtree.parallelQuote(serial, shape, workers, false, channels);
+		return LmdbNativePackedFtree.parallelQuote(serial, shape, workers, speedupLimit, false, channels);
 	}
 
 	LmdbNativeCostQuote bind(LmdbNativePackedMorsels.Capacity capacity) {
@@ -174,8 +174,8 @@ record LmdbPackedMorselPrice(List<RootPopulation> populations, LmdbNativeCostQuo
 	LmdbNativeRowCatalog.Operations operations() {
 		var features = serial.total();
 		double partialGroups = groups < 0d ? 0d : groups * Math.max(0, quotedWorkers - 1);
-		return new LmdbNativeRowCatalog.Operations(features.expected(Feature.SCANNED_ROW),
-				features.expected(Feature.INDEX_SEEK), features.expected(Feature.OPEN),
+		return new LmdbNativeRowCatalog.Operations(features.expectedSourceReads(),
+				features.expectedPositionedLookups(), features.expected(Feature.OPEN),
 				features.expected(Feature.GROUP_UPDATE) + partialGroups * Math.max(1, channels),
 				features.expected(Feature.HASH_BUILD_ROW), features.expected(Feature.HASH_PROBE),
 				0d, serial.outputRows(), 0d, roots + partialGroups);

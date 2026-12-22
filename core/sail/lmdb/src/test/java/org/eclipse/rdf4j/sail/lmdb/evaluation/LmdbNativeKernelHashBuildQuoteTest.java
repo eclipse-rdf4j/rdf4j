@@ -73,7 +73,7 @@ class LmdbNativeKernelHashBuildQuoteTest {
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED;
 	private static final String NS = "urn:kernel-hash-build:";
 	private static final int BUILD_ROWS = 512;
-	private static final int PROBE_ROWS = 1024;
+	private static final int PROBE_ROWS = 8192;
 	private static final IRI VALUE = SimpleValueFactory.getInstance().createIRI(NS + "value");
 	private static final IRI BUILD = SimpleValueFactory.getInstance().createIRI(NS + "build");
 	private static final IRI PROBE = SimpleValueFactory.getInstance().createIRI(NS + "probe");
@@ -121,9 +121,9 @@ class LmdbNativeKernelHashBuildQuoteTest {
 			}
 		}
 		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-		// The hash build is the side the planner prices smaller (512 against 1024 rows). The planned row counts come
+		// The hash build is the side the planner prices smaller (512 against 8192 rows). The planned row counts come
 		// from the store's start-up statistics, which are published in the background after the load; a plan made
-		// before that carries a default estimate for the build pattern and can pick the 1024-row side to build.
+		// before that carries a default estimate for the build pattern and can pick the 8192-row side to build.
 		LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 		assertThat(LmdbFrontierTestAccess.settle(store, 30, TimeUnit.SECONDS)).isTrue();
 	}
@@ -169,6 +169,11 @@ class LmdbNativeKernelHashBuildQuoteTest {
 			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(optimized.expression(),
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, source);
 			assertThat(compiled).isInstanceOf(NativeRowsStep.class);
+			NativeHashQuoteTestFixture.assertSmallerFirstChainPreferred((NativeRowsStep) compiled);
+			TupleExpr physical = NativeHashQuoteTestFixture.probeFirst(optimized.expression(), PROBE);
+			compiled = LmdbNativeAggregateCompiler.tryCompile(physical,
+					new QueryEvaluationContext.Minimal((Dataset) null), strategy, source);
+			assertThat(compiled).isInstanceOf(NativeRowsStep.class);
 			NativeRowsStep step = (NativeRowsStep) compiled;
 			RowState row = new RowState(source, step.layout, EmptyBindingSet.getInstance());
 			try {
@@ -177,7 +182,7 @@ class LmdbNativeKernelHashBuildQuoteTest {
 				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan((MultiJoinPlan) step.arg, row))
 						.as("the original uncorrelated join is a preferred hash plan")
 						.isNotNull();
-				var lowered = LmdbNativeKernelLowering.lowerRows(step.arg, row, optimized.expression(), true);
+				var lowered = LmdbNativeKernelLowering.lowerRows(step.arg, row, physical, true);
 				assertThat(lowered).isNotNull();
 				List<LmdbNativeKernelIr.Node> nodes = new ArrayList<>();
 				LmdbNativeKernelIr.visitNodes(lowered.kernel.pipeline, nodes::add);
@@ -198,8 +203,6 @@ class LmdbNativeKernelHashBuildQuoteTest {
 	@ValueSource(ints = { 1, -1 })
 	void hashBuildWorkCannotBeProratedWithTheRequestedOutput(int limit) throws Exception {
 		LmdbNativeCostVector quote = measure(limit);
-		System.out.printf("hash limit=%d actualBuild=%d quotedBuild=%.3f high=%.3f%n", limit, BUILD_ROWS,
-				quote.expected(Feature.HASH_BUILD_ROW), quote.high(Feature.HASH_BUILD_ROW));
 		assertThat(quote.high(Feature.HASH_BUILD_ROW))
 				.as("the selected candidate must include the complete observed hash build even at LIMIT 1")
 				.isGreaterThanOrEqualTo(BUILD_ROWS);
@@ -245,6 +248,11 @@ class LmdbNativeKernelHashBuildQuoteTest {
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
 			assertThat(compiled).as("the ordinary compiler must retain the complete parsed row query")
 					.isInstanceOf(NativeRowsStep.class);
+			NativeHashQuoteTestFixture.assertSmallerFirstChainPreferred((NativeRowsStep) compiled);
+			parsed = NativeHashQuoteTestFixture.probeFirst(parsed, PROBE);
+			compiled = LmdbNativeAggregateCompiler.tryCompile(parsed,
+					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
+			assertThat(compiled).isInstanceOf(NativeRowsStep.class);
 			NativeRowsStep step = (NativeRowsStep) compiled;
 			assertThat(step.distinct).as("the ordinary producer retains a consumer-owned DISTINCT root")
 					.isEqualTo(distinct);
@@ -254,31 +262,9 @@ class LmdbNativeKernelHashBuildQuoteTest {
 				assertThat(step.arg).isInstanceOf(MultiJoinPlan.class);
 				MultiJoinPlan join = (MultiJoinPlan) step.arg;
 				assertThat(join.children).hasSize(2);
-				PatternPlan left = (PatternPlan) join.children[0], right = (PatternPlan) join.children[1];
-				LmdbNativeHashJoin.KernelHashPlan planned = LmdbNativeHashJoin.tryPlanKernel(join, left, right, row);
-				System.out.printf("hash admission=%s mask=%d replay=%.1f leftRows=%.3f rightRows=%.3f "
-						+ "leftWork=%s rightWork=%s leftExpected=%.3f rightExpected=%.3f leftOrder=%s rightOrder=%s%n",
-						planned != null, row.boundMask(), LmdbNativeParallelKernelRows.expectedBuildReplays(),
-						left.estimateForBoundMask(row.boundMask(), row.source),
-						right.estimateForBoundMask(row.boundMask(), row.source),
-						left.estimateWork(row, row.boundMask()), right.estimateWork(row, row.boundMask()),
-						LmdbNativeWork.expectedWork(left, row, row.boundMask()),
-						LmdbNativeWork.expectedWork(right, row, row.boundMask()), left.statementOrder,
-						right.statementOrder);
-				long mask = row.boundMask();
-				double prefix = 1D, chain = 0D;
-				for (SlotPlan child : join.derivedPlan(mask).order) {
-					PatternPlan pattern = (PatternPlan) child;
-					double work = LmdbNativeWork.expectedWork(pattern, row, mask);
-					double population = pattern.workRowsForBoundMask(mask, row.source);
-					System.out.printf("hash chain predicate=%d mask=%d direct=%s rows=%.6f work=%.3f prefix=%.3f%n",
-							pattern.p.constant, mask, pattern.hasDirectEstimateForBoundMask(mask, row.source),
-							population, work, prefix);
-					chain += prefix * work;
-					prefix *= population;
-					mask |= pattern.producedMask();
-				}
-				System.out.printf("hash diagnostic chain=%.3f%n", chain);
+				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(join, row))
+						.as("the explicit larger-probe-first chain justifies the real complete hash work")
+						.isNotNull();
 				LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(step.arg, row, parsed,
 						false);
 				assertThat(lowered).isNotNull();

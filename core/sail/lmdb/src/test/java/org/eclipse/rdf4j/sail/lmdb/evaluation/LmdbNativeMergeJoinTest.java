@@ -252,7 +252,9 @@ class LmdbNativeMergeJoinTest {
 		// runs are 10 rows per key: a cap of 4 forces the stream-tail + probe-rescan path
 		System.setProperty(LmdbNativeMergeJoin.MAX_RUN_ROWS_PROPERTY, "4");
 
-		assertThat(rows(MANY_TO_MANY_QUERY)).isEqualTo(generic).hasSize(2000);
+		// The corrected quote can reject this expensive shape in AUTO. Force the batch family to keep the
+		// overflow mechanics covered; with hash disabled, its admitted producer is the merge join.
+		assertThat(rows(MANY_TO_MANY_QUERY, "batch")).isEqualTo(generic).hasSize(2000);
 		assertThat(LmdbNativeMergeJoin.JOINS.get()).isOne();
 		assertThat(LmdbNativeMergeJoin.RUN_RESCANS.get()).isPositive();
 	}

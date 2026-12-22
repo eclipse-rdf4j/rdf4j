@@ -261,8 +261,14 @@ final class LmdbEstimatorStorageAccess {
 	LmdbPlanningCardinality packedReadRowsQualified(Resource subject, IRI predicate, Value object, Resource context,
 			int repeatedComponentPairMask, LmdbFrontierReadSelection selection,
 			org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView ownedView) {
-		if (selection == null || !selection.matchesStores(valueStore, tripleStore) || !selection.isCurrent()
-				|| selection.population() != LmdbFrontierReadPopulation.STORE_DEFAULTS
+		if (selection == null || !selection.matchesStores(valueStore, tripleStore)) {
+			return null;
+		}
+		if (!selection.isCurrent()) {
+			return snapshotReadRowsQualified(subject, predicate, object, context, repeatedComponentPairMask, selection,
+					ownedView);
+		}
+		if (selection.population() != LmdbFrontierReadPopulation.STORE_DEFAULTS
 				|| ownedView != null && !selection.ownsAdmittedView(ownedView)) {
 			return null;
 		}
@@ -286,7 +292,8 @@ final class LmdbEstimatorStorageAccess {
 					}
 				}
 				if (!selection.isCurrent()) {
-					return null;
+					return snapshotReadRowsQualified(subject, predicate, object, context, repeatedComponentPairMask,
+							selection, ownedView);
 				}
 				if (LmdbFrontierLeafAnswer.answered(statisticsMode, estimate)) {
 					return LmdbPlanningCardinality.fromFrontier(estimate.guarantee(), estimate.pointRows(),
@@ -297,15 +304,40 @@ final class LmdbEstimatorStorageAccess {
 				}
 			}
 		}
-		if (!selection.isCurrentForSharedEvidence()) {
-			return null;
-		}
-		LmdbPlanningCardinality physical = cardinalities == null ? null
+		LmdbPlanningCardinality physical = !selection.isCurrentForSharedEvidence() || cardinalities == null ? null
 				: cardinalities.estimateForPlanningQualified(subject, predicate, object, context,
 						repeatedComponentPairMask);
-		if (!selection.isCurrentForSharedEvidence() || physical == null) {
+		if (!selection.isCurrentForSharedEvidence()) {
+			// A publication started or finished while this estimate was made.
+			return snapshotReadRowsQualified(subject, predicate, object, context, repeatedComponentPairMask, selection,
+					ownedView);
+		}
+		return physical == null ? null : qualifyPlanes(physical, planes);
+	}
+
+	/**
+	 * Rows of the snapshot this query is pinned to, for a read that is no longer the store's current one. Dictionary
+	 * lookup, page walk and cache key all use the pinned pair, so the count is the one the query will meet; refusing it
+	 * would leave the planner with a guess from the number of bound terms. An authoritative Frontier keeps its own rule
+	 * for declined leaves, and an admitted view never falls back to this route.
+	 */
+	private LmdbPlanningCardinality snapshotReadRowsQualified(Resource subject, IRI predicate, Value object,
+			Resource context, int repeatedComponentPairMask, LmdbFrontierReadSelection selection,
+			org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView ownedView) {
+		int planes = selection.countablePlaneMask();
+		if (ownedView != null || planes == 0 || cardinalities == null
+				|| statistics != null && statisticsMode == FrontierEstimatorMode.AUTHORITATIVE
+				|| org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL.equals(context)
+				|| org.eclipse.rdf4j.model.vocabulary.SESAME.NIL.equals(context)) {
 			return null;
 		}
+		LmdbPlanningCardinality physical = cardinalities.estimateForPlanningQualified(subject, predicate, object,
+				context, repeatedComponentPairMask);
+		return physical == null || !selection.isCountableSnapshot() ? null : qualifyPlanes(physical, planes);
+	}
+
+	/** A storage count of both planes as the rows of the given planes, or {@code null} when it does not say. */
+	private LmdbPlanningCardinality qualifyPlanes(LmdbPlanningCardinality physical, int planes) {
 		// This legacy estimator explicitly counts BOTH planes. Its certified empty superset is also empty in either
 		// plane, but an ordinary positive BOTH point is not a single-plane point. The one exception is an explicit-only
 		// read of a store that has never held an inferred statement: the store itself answers its inferred cursor

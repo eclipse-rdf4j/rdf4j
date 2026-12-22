@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -326,6 +327,12 @@ public class LmdbNativeQueryExplanationTest {
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			ValueFactory vf = conn.getValueFactory();
 			conn.add(vf.createIRI(EX, "item1"), vf.createIRI(EX, "blocked"), vf.createIRI(EX, "reason1"));
+			// With only the four items, one scan of all items or of all names costs less than the domain's two lookups.
+			for (int i = 0; i < 100; i++) {
+				IRI other = vf.createIRI(EX, "other" + i);
+				conn.add(other, RDF.TYPE, vf.createIRI(EX, "Item"));
+				conn.add(other, vf.createIRI(EX, "name"), vf.createLiteral("Other " + i));
+			}
 		}
 		// The filter-only pipeline retains the statement order. Start its left input at the exact domain.
 		String left = physicalMinus ? "?s ex:name ?name ; a ex:Item" : "?s a ex:Item ; ex:name ?name";
@@ -623,14 +630,25 @@ public class LmdbNativeQueryExplanationTest {
 		String rendered = explain(Explanation.Level.Telemetry, query).toString();
 		String accesses = planSection(rendered, "    adjacencyAccess:\n", "    adjacencySIP:\n");
 
+		// The plan names an index for the root scan, so that index competes with the adjacency at its own price. A
+		// probe
+		// has no named index and goes to the adjacency directly.
+		assertThat(accessAttempts(accesses))
+				.as("the root and the four correlated direct probes are reported separately")
+				.containsExactly(
+						"IN_MEMORY_ADJACENCY CANDIDATE_ADJACENCY subject=UNBOUND exact opens=1",
+						"LMDB CANDIDATE_LMDB subject=UNBOUND exact opens=1",
+						"LMDB OUTRANKED_LMDB subject=UNBOUND exact opens=1",
+						"IN_MEMORY_ADJACENCY SELECTED_ADJACENCY subject=UNBOUND exact opens=1",
+						"IN_MEMORY_ADJACENCY CANDIDATE_ADJACENCY subject=BOUND "
+								+ "representative (aggregated by bound/unbound shape) opens=4",
+						"IN_MEMORY_ADJACENCY SELECTED_ADJACENCY subject=BOUND "
+								+ "representative (aggregated by bound/unbound shape) opens=4");
 		assertThat(accesses)
-				.as("two physical shapes should each report the two candidates, selected arm, and outranked arm")
-				.contains("0:")
-				.contains("7:")
-				.contains("opens: 4")
-				.contains("outcome: CANDIDATE")
-				.contains("outcome: SELECTED")
-				.contains("outcome: OUTRANKED")
+				.contains("reason: CANDIDATE_LMDB[index=posc,", "reason: OUTRANKED_LMDB[winner=ADJACENCY]")
+				.containsPattern("reason: CANDIDATE_ADJACENCY\\[variant=\\d+,direct=true\\]\nwhere: Pattern\\([^\n]*"
+						+ "o=\\?price#")
+				.contains("measurements:\nIN_MEMORY_ADJACENCY:\ncompleted: 5\n")
 				.doesNotContain("outcome: INELIGIBLE");
 	}
 
@@ -985,6 +1003,20 @@ public class LmdbNativeQueryExplanationTest {
 	}
 
 	@Test
+	public void telemetryExplanationCountsExactValuesProbedByTheAdjacencyAggregate() throws Exception {
+		assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		String query = "PREFIX ex: <" + EX + ">\n"
+				+ "SELECT (COUNT(*) AS ?count) WHERE { ?s a ex:Item . FILTER(?s IN (ex:item0, ex:item2)) }";
+
+		Explanation explanation = explain(Explanation.Level.Telemetry, query, "adjacencyAggregate");
+
+		assertThat(explanation.toString())
+				.contains("nativeExecutionPath=adjacencyAggregate")
+				.contains("nativeExactValuesProbesActual=2")
+				.contains("nativeExactValuesMatchedRowsActual=2");
+	}
+
+	@Test
 	public void exactValuesTelemetryExcludesMissingIdsBeforePhysicalProbing() {
 		String query = "PREFIX ex: <" + EX + ">\n"
 				+ "SELECT ?s WHERE { ?s a ex:Item . FILTER(?s IN (ex:item0, ex:missing)) }";
@@ -1122,6 +1154,18 @@ public class LmdbNativeQueryExplanationTest {
 		return node.getPlans()
 				.stream()
 				.anyMatch(child -> hasPlannedMetric(child, metricName, metricValue));
+	}
+
+	/** One line per reported access attempt: source, reason, whether the subject was bound, and the number of opens. */
+	private static List<String> accessAttempts(String accesses) {
+		return Pattern.compile("source: (\\w+)\noutcome: \\w+\nreason: (\\w+)[^\n]*\nwhere: [^\n]*\n"
+				+ "requestedOrder: [^\n]*\nsubject: (\\w+)[^\n]*\npredicate: [^\n]*\nobject: [^\n]*\n"
+				+ "context: [^\n]*\nbindingValues: ([^\n]*)\nopens: (\\d+)\n")
+				.matcher(accesses)
+				.results()
+				.map(match -> match.group(1) + ' ' + match.group(2) + " subject=" + match.group(3) + ' '
+						+ match.group(4) + " opens=" + match.group(5))
+				.toList();
 	}
 
 	private static String planSection(String rendered, String startMarker, String endMarker) {

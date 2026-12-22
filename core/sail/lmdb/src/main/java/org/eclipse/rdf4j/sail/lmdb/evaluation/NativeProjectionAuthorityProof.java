@@ -19,16 +19,21 @@ import java.util.Set;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
@@ -53,7 +58,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
  * differ by row.
  */
 final class NativeProjectionAuthorityProof {
-	private record Visit(TupleExpr node, boolean expanded, boolean inJoin) {
+	private record Visit(TupleExpr node, boolean expanded, boolean inJoin, boolean belowBinary) {
 	}
 
 	final Set<String> guaranteedLocal;
@@ -85,7 +90,7 @@ final class NativeProjectionAuthorityProof {
 
 	static NativeProjectionAuthorityProof of(TupleExpr root) {
 		ArrayDeque<Visit> pending = new ArrayDeque<>();
-		pending.push(new Visit(root, false, false));
+		pending.push(new Visit(root, false, false, false));
 		IdentityHashMap<TupleExpr, Set<String>> proven = new IdentityHashMap<>();
 		IdentityHashMap<TupleExpr, Set<String>> overwritten = new IdentityHashMap<>();
 		while (!pending.isEmpty()) {
@@ -97,6 +102,15 @@ final class NativeProjectionAuthorityProof {
 			if (proven.containsKey(node)) {
 				continue;
 			}
+			Set<String> counts = visit.belowBinary ? null : subqueryCounts(node);
+			if (counts != null) {
+				if (counts.size() > LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS) {
+					return null;
+				}
+				proven.put(node, counts);
+				overwritten.put(node, Set.of());
+				continue;
+			}
 			if (TupleExprs.isVariableScopeChange(node) || node.isIndependentInputScope()) {
 				return null;
 			}
@@ -105,15 +119,16 @@ final class NativeProjectionAuthorityProof {
 			}
 			Class<?> type = node.getClass();
 			if (!visit.expanded) {
-				pending.push(new Visit(node, true, visit.inJoin));
+				pending.push(new Visit(node, true, visit.inJoin, visit.belowBinary));
 				if (type == Join.class || type == Union.class || type == LeftJoin.class || type == Lateral.class) {
 					BinaryTupleOperator binary = (BinaryTupleOperator) node;
-					pending.push(new Visit(binary.getRightArg(), false, visit.inJoin || type == Join.class));
-					pending.push(new Visit(binary.getLeftArg(), false, visit.inJoin || type == Join.class));
+					pending.push(new Visit(binary.getRightArg(), false, visit.inJoin || type == Join.class, true));
+					pending.push(new Visit(binary.getLeftArg(), false, visit.inJoin || type == Join.class, true));
 				} else if (type == Filter.class || type == Extension.class || type == Order.class
 						|| type == Distinct.class
 						|| type == Reduced.class || type == Slice.class || type == QueryRoot.class) {
-					pending.push(new Visit(((UnaryTupleOperator) node).getArg(), false, visit.inJoin));
+					pending.push(new Visit(((UnaryTupleOperator) node).getArg(), false, visit.inJoin,
+							visit.belowBinary));
 				} else if (type != StatementPattern.class && type != BindingSetAssignment.class
 						&& type != SingletonSet.class && type != EmptySet.class) {
 					return null;
@@ -230,5 +245,53 @@ final class NativeProjectionAuthorityProof {
 			proven.put(node, Set.copyOf(names));
 		}
 		return new NativeProjectionAuthorityProof(proven.get(root));
+	}
+
+	/**
+	 * The outputs of a grouped sub-select that hold a COUNT, or null when the node is not such a sub-select. The group
+	 * computes a COUNT for each of its rows, whatever its input and its input mapping are, so the value is always bound
+	 * and local. Group keys and other aggregates get no proof here.
+	 */
+	private static Set<String> subqueryCounts(TupleExpr node) {
+		TupleExpr unit = node;
+		while (unit instanceof Slice || unit instanceof Order || unit instanceof Distinct || unit instanceof Reduced) {
+			unit = ((UnaryTupleOperator) unit).getArg();
+		}
+		if (!(unit instanceof Projection projection) || !projection.isSubquery()) {
+			return null;
+		}
+		HashSet<String> assigned = new HashSet<>();
+		TupleExpr input = projection.getArg();
+		while (input instanceof Extension || input instanceof Filter || input instanceof Order) {
+			if (input instanceof Extension extension) {
+				for (ExtensionElem element : extension.getElements()) {
+					if (TupleExprs.isEvaluatedExtensionElement(element)) {
+						assigned.add(element.getName());
+					}
+				}
+			}
+			input = ((UnaryTupleOperator) input).getArg();
+		}
+		if (!(input instanceof Group group)) {
+			return null;
+		}
+		HashSet<String> counts = new HashSet<>();
+		for (GroupElem element : group.getGroupElements()) {
+			if (element.getOperator() instanceof Count && !assigned.contains(element.getName())) {
+				counts.add(element.getName());
+			}
+		}
+		HashSet<String> outputs = new HashSet<>(), repeated = new HashSet<>(), seen = new HashSet<>();
+		for (ProjectionElem element : projection.getProjectionElemList().getElements()) {
+			String target = element.getProjectionAlias().orElse(element.getName());
+			if (!seen.add(target)) {
+				repeated.add(target);
+			}
+			if (counts.contains(element.getName())) {
+				outputs.add(target);
+			}
+		}
+		outputs.removeAll(repeated);
+		return Set.copyOf(outputs);
 	}
 }

@@ -105,6 +105,14 @@ public final class NativeQuerySourceAccess {
 		return sail.getBackingStore().valueStore().compressedValueOverlayMaintenanceStats();
 	}
 
+	/** Observes dictionary reader admissions until the caller clears the observer. */
+	public static void setDictionaryAdmissionObserver(LmdbStore sail, Runnable observer) {
+		sail.getBackingStore()
+				.valueStore()
+				.getTxnManager()
+				.setAdmissionObserverForTest(observer == null ? null : transaction -> observer.run());
+	}
+
 	/** Opens a dataset over the inferred source for tests that exercise both native statement planes. */
 	public static SailDataset openInferredDataset(LmdbStore sail) {
 		return sail.getBackingStore().getInferredSailSource().dataset(IsolationLevels.NONE);

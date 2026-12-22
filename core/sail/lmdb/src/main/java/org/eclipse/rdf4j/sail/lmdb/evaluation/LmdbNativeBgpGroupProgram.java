@@ -66,8 +66,8 @@ public record LmdbNativeBgpGroupProgram(List<Family> families, List<String> ids,
 
 		LmdbNativeRowCatalog.Operations operations() {
 			var total = quote.total();
-			return new LmdbNativeRowCatalog.Operations(total.expected(Feature.SCANNED_ROW),
-					total.expected(Feature.INDEX_SEEK),
+			return new LmdbNativeRowCatalog.Operations(total.expectedSourceReads(),
+					total.expectedPositionedLookups(),
 					total.expected(Feature.OPEN),
 					total.expected(Feature.GROUP_UPDATE) + total.expected(Feature.DISTINCT_UPDATE)
 							+ total.expected(Feature.MEMBERSHIP_TEST),

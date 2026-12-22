@@ -14,7 +14,11 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
-import java.lang.reflect.Field;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -34,20 +38,24 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
+@Isolated("Overrides the process-wide spill reserve")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class LmdbStoreModelLifecycleIT {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI COMMITTED_PREDICATE = VF.createIRI("urn:committed");
 	private static final IRI ROLLED_BACK_PREDICATE = VF.createIRI("urn:rolled-back");
+	private static final IRI NAMED_GRAPH = VF.createIRI("urn:lifecycle:graph");
 	private static final int PRELOADED_STATEMENTS = 16;
 	private static final int REMOVED_PRELOADED_STATEMENTS = 4;
-	private static final int COMMITTED_OVERFLOW_STATEMENTS = 64;
-	private static final int ROLLED_BACK_OVERFLOW_STATEMENTS = 32;
+	// Import a full batch, append another batch on disk and leave a partial batch for commit or rollback.
+	private static final int COMMITTED_OVERFLOW_STATEMENTS = 2 * AbstractMemoryOverflowModel.BATCH_SIZE + 64;
+	private static final int ROLLED_BACK_OVERFLOW_STATEMENTS = 2 * AbstractMemoryOverflowModel.BATCH_SIZE + 32;
 
 	Stream<IsolationLevel> isolationLevels() {
 		return Stream.of(IsolationLevels.READ_COMMITTED, IsolationLevels.SNAPSHOT_READ, IsolationLevels.SNAPSHOT,
@@ -65,17 +73,21 @@ class LmdbStoreModelLifecycleIT {
 	}
 
 	private void runLifecycleRound(File dataDir, IsolationLevel isolationLevel, int round) throws Exception {
-		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc"));
+		SpillObservingStore store = new SpillObservingStore(dataDir);
 		store.init();
 
-		try {
+		try (var cleanup = LmdbTestUtil.onClose(store::shutDown)) {
 			preloadStatements(store, round);
-			runLongLivedReaderRound(store, isolationLevel, round);
-			runRolledBackOverflowRound(store, isolationLevel, round);
-		} finally {
-			clearOverflowFlag();
-			store.shutDown();
+			int previous = AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING;
+			try {
+				AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = Integer.MAX_VALUE;
+				runLongLivedReaderRound(store, isolationLevel, round);
+				runRolledBackOverflowRound(store, isolationLevel, round);
+			} finally {
+				AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = previous;
+			}
 		}
+		store.assertSpillDirectoriesRemoved();
 
 		try {
 			assertPersistedState(dataDir, round);
@@ -94,7 +106,8 @@ class LmdbStoreModelLifecycleIT {
 		}
 	}
 
-	private void runLongLivedReaderRound(LmdbStore store, IsolationLevel isolationLevel, int round) throws Exception {
+	private void runLongLivedReaderRound(SpillObservingStore store, IsolationLevel isolationLevel, int round)
+			throws Exception {
 		CountDownLatch readerReady = new CountDownLatch(1);
 		CountDownLatch writerFinished = new CountDownLatch(1);
 		AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -128,19 +141,19 @@ class LmdbStoreModelLifecycleIT {
 			try (SailConnection connection = store.getConnection()) {
 				assertThat(readerReady.await(10, TimeUnit.SECONDS)).isTrue();
 				connection.begin(isolationLevel);
-				forceOverflowOnNextAdd();
 				for (int i = 0; i < REMOVED_PRELOADED_STATEMENTS; i++) {
 					connection.removeStatements(subject("preloaded", round, i), RDFS.LABEL, null);
 				}
+				LmdbSailStore before = store.lastSpill;
 				for (int i = 0; i < COMMITTED_OVERFLOW_STATEMENTS; i++) {
 					connection.addStatement(subject("committed", round, i), COMMITTED_PREDICATE,
-							VF.createLiteral("committed-" + round + "-" + i));
+							VF.createLiteral("committed-" + round + "-" + i), context(i));
 				}
+				store.assertNewSpill(before);
 				connection.commit();
 			} catch (Throwable t) {
 				failure.compareAndSet(null, t);
 			} finally {
-				clearOverflowFlag();
 				writerFinished.countDown();
 			}
 		}, "lmdb-lifecycle-writer-" + isolationLevel + "-" + round);
@@ -159,18 +172,17 @@ class LmdbStoreModelLifecycleIT {
 		}
 	}
 
-	private void runRolledBackOverflowRound(LmdbStore store, IsolationLevel isolationLevel, int round)
+	private void runRolledBackOverflowRound(SpillObservingStore store, IsolationLevel isolationLevel, int round)
 			throws Exception {
 		try (SailConnection connection = store.getConnection()) {
 			connection.begin(isolationLevel);
-			forceOverflowOnNextAdd();
+			LmdbSailStore before = store.lastSpill;
 			for (int i = 0; i < ROLLED_BACK_OVERFLOW_STATEMENTS; i++) {
 				connection.addStatement(subject("rolled-back", round, i), ROLLED_BACK_PREDICATE,
-						VF.createLiteral("rolled-back-" + round + "-" + i));
+						VF.createLiteral("rolled-back-" + round + "-" + i), context(i));
 			}
+			store.assertNewSpill(before);
 			connection.rollback();
-		} finally {
-			clearOverflowFlag();
 		}
 	}
 
@@ -180,51 +192,63 @@ class LmdbStoreModelLifecycleIT {
 
 		try (SailConnection connection = reopenedStore.getConnection()) {
 			connection.begin(IsolationLevels.NONE);
-			assertThat(connection.size())
-					.isEqualTo(PRELOADED_STATEMENTS - REMOVED_PRELOADED_STATEMENTS + COMMITTED_OVERFLOW_STATEMENTS);
-			assertThat(countStatements(connection, RDFS.LABEL))
-					.isEqualTo(PRELOADED_STATEMENTS - REMOVED_PRELOADED_STATEMENTS);
-			assertThat(countStatements(connection, COMMITTED_PREDICATE)).isEqualTo(COMMITTED_OVERFLOW_STATEMENTS);
-			assertThat(countStatements(connection, ROLLED_BACK_PREDICATE)).isZero();
-			assertThat(connection.hasStatement(subject("rolled-back", round, 0), ROLLED_BACK_PREDICATE, null, false))
-					.isFalse();
+			Set<Statement> remaining = new HashSet<>();
+			for (int i = REMOVED_PRELOADED_STATEMENTS; i < PRELOADED_STATEMENTS; i++) {
+				remaining.add(VF.createStatement(subject("preloaded", round, i), RDFS.LABEL,
+						VF.createLiteral("preloaded-" + i)));
+			}
+			for (int i = 0; i < COMMITTED_OVERFLOW_STATEMENTS; i++) {
+				remaining.add(VF.createStatement(subject("committed", round, i), COMMITTED_PREDICATE,
+						VF.createLiteral("committed-" + round + "-" + i), context(i)));
+			}
+			assertThat(connection.size()).isEqualTo(remaining.size());
+			try (CloseableIteration<? extends Statement> statements = connection.getStatements(null, null, null,
+					false)) {
+				while (statements.hasNext()) {
+					Statement actual = statements.next();
+					assertThat(remaining.remove(actual)).as("unexpected or duplicate persisted quad: %s", actual)
+							.isTrue();
+				}
+			}
+			assertThat(remaining).as("missing persisted quads").isEmpty();
 			connection.commit();
 		} finally {
 			reopenedStore.shutDown();
 		}
 	}
 
-	private long countStatements(SailConnection connection, IRI predicate) throws Exception {
-		try (CloseableIteration<? extends Statement> statements = connection.getStatements(null, predicate, null,
-				false)) {
-			long count = 0;
-			while (statements.hasNext()) {
-				statements.next();
-				count++;
-			}
-			return count;
-		}
+	private static IRI context(int index) {
+		return index % 2 == 0 ? null : NAMED_GRAPH;
 	}
 
 	private static IRI subject(String prefix, int round, int index) {
 		return VF.createIRI("urn:" + prefix + ":" + round + ":" + index);
 	}
 
-	private static void forceOverflowOnNextAdd() {
-		setOverflowFlag(true);
-	}
+	private static final class SpillObservingStore extends LmdbStore {
+		private final List<File> spillDirectories = new ArrayList<>();
+		private LmdbSailStore lastSpill;
 
-	private static void clearOverflowFlag() {
-		setOverflowFlag(false);
-	}
+		SpillObservingStore(File directory) {
+			super(directory, new LmdbStoreConfig("spoc"));
+		}
 
-	private static void setOverflowFlag(boolean value) {
-		try {
-			Field overflowField = AbstractMemoryOverflowModel.class.getDeclaredField("overflow");
-			overflowField.setAccessible(true);
-			overflowField.setBoolean(null, value);
-		} catch (ReflectiveOperationException e) {
-			throw new RuntimeException(e);
+		@Override
+		LmdbSailStore createOverflowStore(File directory) throws IOException {
+			lastSpill = super.createOverflowStore(directory);
+			spillDirectories.add(directory);
+			return lastSpill;
+		}
+
+		private void assertNewSpill(LmdbSailStore previous) {
+			assertThat(lastSpill).as("the current transaction must spill").isNotNull().isNotSameAs(previous);
+			assertThat(lastSpill.noneIngestionMetrics().checkpoints()).as("published spill data").isPositive();
+		}
+
+		private void assertSpillDirectoriesRemoved() {
+			for (File directory : spillDirectories) {
+				assertThat(directory).doesNotExist();
+			}
 		}
 	}
 }

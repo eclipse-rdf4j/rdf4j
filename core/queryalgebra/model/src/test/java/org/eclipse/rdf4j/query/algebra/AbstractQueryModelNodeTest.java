@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.lang.reflect.Method;
@@ -229,6 +230,25 @@ public class AbstractQueryModelNodeTest {
 
 		assertNull(statementPattern.getStringMetricPlanned("optimizer.explanation"));
 		assertEquals(0, calls.get());
+	}
+
+	@Test
+	void deserializationDiscardsMetadataAndAllowsNewEntries() throws IOException, ClassNotFoundException {
+		String key = "optimizer-state";
+		var node = new SingletonSet();
+		node.setQueryModelMetadata(key, new Object());
+		var bytes = new ByteArrayOutputStream();
+		try (var output = new ObjectOutputStream(bytes)) {
+			output.writeObject(node);
+		}
+		try (var input = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+			var decoded = (SingletonSet) input.readObject();
+			assertNull(decoded.getQueryModelMetadata(key));
+			assertNull(decoded.clone().getQueryModelMetadata(key));
+			Object newValue = new Object();
+			decoded.setQueryModelMetadata(key, newValue);
+			assertSame(newValue, decoded.getQueryModelMetadata(key));
+		}
 	}
 
 	private static Object metadata(QueryModelNode node, Object key) throws Exception {

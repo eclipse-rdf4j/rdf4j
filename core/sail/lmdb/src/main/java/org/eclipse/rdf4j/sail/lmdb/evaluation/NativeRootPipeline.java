@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -21,6 +22,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -43,6 +45,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.Distinct;
+import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
@@ -93,12 +96,10 @@ final class NativeRootPipeline {
 		return !"false".equalsIgnoreCase(System.getProperty(ENABLED_FLAG));
 	}
 
-	static QueryEvaluationStep tryCompile(TupleExpr expr, QueryEvaluationContext context,
-			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source) {
-		return tryCompile(expr, context, strategy, source, true);
+	record Compiled(QueryEvaluationStep step, Set<ExtensionElem> semanticAssignments) {
 	}
 
-	static QueryEvaluationStep tryCompile(TupleExpr expr, QueryEvaluationContext context,
+	static Compiled tryCompile(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluationScoped) {
 		TupleExpr node = expr;
 		if (node instanceof QueryRoot) {
@@ -131,6 +132,7 @@ final class NativeRootPipeline {
 		planner.terminalResultGroup = rootEvaluationScoped ? LmdbNativeAggregateCompiler.terminalResultGroup(expr)
 				: null;
 		QueryEvaluationStep step = planner.compileAggregateModifierInput(node);
+		Set<ExtensionElem> semanticAssignments = step == null ? Set.of() : planner.semanticAssignments();
 		if (step == null) {
 			step = planner.compileMultiProjectionRoot(node);
 		}
@@ -142,7 +144,18 @@ final class NativeRootPipeline {
 			return null;
 		}
 
-		return compose(step, wrappers, compiledOrderKeys, strategy, source);
+		return new Compiled(compose(step, wrappers, compiledOrderKeys, strategy, source, context), semanticAssignments);
+	}
+
+	/**
+	 * The source of one prepared step that can open a query evaluation. Each such step has its own entry: a step whose
+	 * enclosing evaluation belongs to the same query joins it, and an independent query run from a callback does not. A
+	 * source that already belongs to an evaluation has its caller and stays as it is.
+	 */
+	static NativeLmdbQuerySource invocationSource(NativeLmdbQuerySource source, LmdbNativeEvaluationStrategy strategy,
+			QueryEvaluationContext context) {
+		return source instanceof SyntheticValueSource ? source
+				: new SyntheticValueSource(source, PlanValueCatalog.EMPTY, strategy.getQueryExecutionPolicy(), context);
 	}
 
 	/**
@@ -186,7 +199,7 @@ final class NativeRootPipeline {
 			}
 		}
 		QueryEvaluationStep child = EvaluationScopedSubtree.prepare(projection.getArg(),
-				strategy.exactOriginView(source), context, scopedKeys);
+				strategy.exactOriginView(source), context, scopedKeys, strategy);
 		QueryEvaluationStep projected = new NativeBindingSetProjectionStep(child, projection, context);
 		QueryEvaluationStep result = null;
 		// An ORDER BY over projected variables directly above the projection, with the slice above it, can run
@@ -202,17 +215,17 @@ final class NativeRootPipeline {
 			List<TupleExpr> inner = wrappers.subList(wrappers.size() - absorbable, wrappers.size());
 			List<TupleExpr> outer = wrappers.subList(0, wrappers.size() - absorbable);
 			QueryEvaluationStep ordered = NativeSealedProjection.tryCompileOrdered(expression, projection, context,
-					strategy, source, compose(projected, inner, keys, strategy, source, false), inner);
+					strategy, source, compose(projected, inner, keys, strategy, source, context, false), inner);
 			if (ordered != null) {
-				result = outer.isEmpty() ? ordered : compose(ordered, outer, keys, strategy, source);
+				result = outer.isEmpty() ? ordered : compose(ordered, outer, keys, strategy, source, context);
 			}
 		}
 		if (result == null) {
 			projected = NativeSealedProjection.tryCompile(expression, projection, context, strategy, source,
 					projected);
-			result = wrappers.isEmpty() ? projected : compose(projected, wrappers, keys, strategy, source);
+			result = wrappers.isEmpty() ? projected : compose(projected, wrappers, keys, strategy, source, context);
 		}
-		return new ProjectionBoundary(result, expression, source, strategy);
+		return new ProjectionBoundary(result, expression, invocationSource(source, strategy, context), strategy);
 	}
 
 	/** A disabled modifier pipeline must decline a fusion it cannot implement, then use its semantic native child. */
@@ -272,29 +285,43 @@ final class NativeRootPipeline {
 		private final LmdbNativeEvaluationStrategy strategy;
 		private final QueryEvaluationContext compileContext;
 		private final String nodeName;
+		/** The query's own argument and its place in the query's measurements; null if nothing measures it. */
+		private final TupleExpr measured;
+		private final Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> measuring;
 
 		private EvaluationScopedSubtree(GenericSubplanDescriptor descriptor, QueryEvaluationStep shared,
-				LmdbNativeEvaluationStrategy strategy, QueryEvaluationContext compileContext, String nodeName) {
+				LmdbNativeEvaluationStrategy strategy, QueryEvaluationContext compileContext, String nodeName,
+				TupleExpr measured, Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> measuring) {
 			this.descriptor = descriptor;
 			this.shared = shared;
 			this.strategy = strategy;
 			this.compileContext = compileContext;
 			this.nodeName = nodeName;
+			this.measured = measured;
+			this.measuring = measuring;
 		}
 
 		/**
 		 * Share-safety is classified on the pinned snapshot, as for every other generic subtree: an unpinned call
 		 * outside a preparation phase is a conservative barrier, which would needlessly re-prepare share-safe calls.
+		 *
+		 * @param owner the strategy compiling the query, in whose compilation the argument's operators are measured
 		 */
 		static QueryEvaluationStep prepare(TupleExpr expression, LmdbNativeEvaluationStrategy strategy,
-				QueryEvaluationContext context, boolean scopedKeys) {
+				QueryEvaluationContext context, boolean scopedKeys, LmdbNativeEvaluationStrategy owner) {
 			String nodeName = expression.getClass().getSimpleName();
 			GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(expression, strategy);
+			TupleExpr measured = LmdbNativeExplain.copiedFrom(expression);
 			if (!descriptor.shareableAcrossEvaluations()) {
-				return new EvaluationScopedSubtree(descriptor, null, strategy, context, nodeName);
+				return new EvaluationScopedSubtree(descriptor, null, strategy, context, nodeName, measured,
+						strategy.lateArgument(measured, owner));
 			}
-			QueryEvaluationStep step = strategy.precompileRuntimeSubtree(expression, context);
-			return scopedKeys ? new EvaluationScopedSubtree(null, step, strategy, context, nodeName) : step;
+			QueryEvaluationStep step = measured == expression
+					? strategy.precompileArgument(expression, context, owner)
+					: descriptor.prepareOriginal(measured, strategy,
+							() -> strategy.precompileArgument(measured, context, owner));
+			return scopedKeys ? new EvaluationScopedSubtree(null, step, strategy, context, nodeName, null, null)
+					: step;
 		}
 
 		@Override
@@ -304,15 +331,27 @@ final class NativeRootPipeline {
 			if (execution == null) {
 				// No native evaluation owns this call, so it is its own query scope: never the compile-time one.
 				return (shared != null ? shared
-						: descriptor.precompileRuntimeSubtree(strategy,
-								EvaluationScopedQueryEvaluationContext.create(compileContext, strategy)))
+						: prepareScoped((EvaluationScopedQueryEvaluationContext) EvaluationScopedQueryEvaluationContext
+								.create(compileContext, strategy)))
 										.evaluate(bindings);
 			}
 			QueryEvaluationStep step = shared != null ? shared
-					: execution.queryScopedGenericStep(descriptor, () -> descriptor.precompileRuntimeSubtree(strategy,
-							execution.genericContext(compileContext, strategy)));
+					: execution.queryScopedGenericStep(descriptor,
+							() -> prepareMeasured(execution.genericContext(compileContext, strategy)));
 			// The boundary owns the context's lifetime; these rows only expose it to the keys that consume them.
 			return new NativeContextClosingIteration(step.evaluate(bindings), execution, false, active);
+		}
+
+		/** The first evaluation runs the query's own operators, which report it; later ones run copies. */
+		private QueryEvaluationStep prepareMeasured(EvaluationScopedQueryEvaluationContext scope) {
+			QueryEvaluationStep step = measuring == null || !descriptor.hasFunctionsOf(measured) ? null
+					: measuring.apply(() -> descriptor.prepareOriginal(measured, strategy,
+							() -> strategy.precompile(measured, scope)));
+			return step != null ? step : prepareScoped(scope);
+		}
+
+		private QueryEvaluationStep prepareScoped(EvaluationScopedQueryEvaluationContext scope) {
+			return descriptor.precompileRuntimeSubtree(strategy, scope);
 		}
 
 		@Override
@@ -440,14 +479,14 @@ final class NativeRootPipeline {
 
 	private static QueryEvaluationStep compose(QueryEvaluationStep step, List<TupleExpr> wrappers,
 			Map<Order, OrderSpec> compiledOrderKeys, LmdbNativeEvaluationStrategy strategy,
-			NativeLmdbQuerySource source) {
-		return compose(step, wrappers, compiledOrderKeys, strategy, source, true);
+			NativeLmdbQuerySource source, QueryEvaluationContext context) {
+		return compose(step, wrappers, compiledOrderKeys, strategy, source, context, true);
 	}
 
 	/** @param counted false for the ordinary alternative of a step that runs these modifiers itself */
 	private static QueryEvaluationStep compose(QueryEvaluationStep step, List<TupleExpr> wrappers,
 			Map<Order, OrderSpec> compiledOrderKeys, LmdbNativeEvaluationStrategy strategy,
-			NativeLmdbQuerySource source, boolean counted) {
+			NativeLmdbQuerySource source, QueryEvaluationContext context, boolean counted) {
 		StringBuilder stages = new StringBuilder();
 		boolean strict = strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT;
 		boolean topK = false;
@@ -455,7 +494,9 @@ final class NativeRootPipeline {
 			TupleExpr wrapper = wrappers.get(i);
 			String description;
 			if (wrapper instanceof Slice slice) {
-				QueryEvaluationStep ranked = boundedTopK(slice) ? sliceThroughProjection(step, slice, source) : null;
+				QueryEvaluationStep ranked = boundedTopK(slice)
+						? sliceThroughProjection(step, slice, invocationSource(source, strategy, context))
+						: null;
 				if (ranked == null) {
 					step = new NativeSliceStep(step, slice.getOffset(), slice.getLimit());
 					description = "Slice(offset=" + slice.getOffset() + ", limit=" + slice.getLimit() + ")";
@@ -474,7 +515,7 @@ final class NativeRootPipeline {
 				long retained = Math.max(0L, slice.getOffset()) + slice.getLimit();
 				step = new NativeTopKStep(step, compiledOrderKeys.get(order), strict,
 						strategy.getQueryExecutionPolicy(), Math.max(0L, slice.getOffset()), slice.getLimit(),
-						retained, source).withGroupedInput();
+						retained, invocationSource(source, strategy, context)).withGroupedInput();
 				description = "TopK(offset=" + Math.max(0L, slice.getOffset()) + ", limit=" + slice.getLimit()
 						+ ", keys=" + order.getElements().size() + ")";
 				topK = true;
@@ -557,6 +598,9 @@ final class NativeRootPipeline {
 			QueryEvaluationContext context) {
 		OrderKey[] keys = new OrderKey[order.getElements().size()];
 		boolean stableKeys = true;
+		// Direct preparation compiles a copy whose functions are already pinned.
+		Order prepared = LmdbNativeExplain.logicalOrigin(order) instanceof Order origin
+				&& origin.getElements().size() == keys.length ? origin : order;
 		for (int i = 0; i < keys.length; i++) {
 			OrderElem element = order.getElements().get(i);
 			ValueExpr expression = element.getExpr();
@@ -566,11 +610,12 @@ final class NativeRootPipeline {
 			}
 			// Use ordinary preparation's policy on the original node. Pinning an unpinned call here must not
 			// silently promote the selected volatile comparison boundary to the stable one.
-			stableKeys &= expression instanceof Var || QueryEvaluationUtility.isRepeatable(expression);
+			stableKeys &= expression instanceof Var
+					|| QueryEvaluationUtility.isRepeatable(prepared.getElements().get(i).getExpr());
 			String variable = expression instanceof Var var && !var.hasValue() ? var.getName() : null;
 			if (variable != null) {
 				keys[i] = new OrderKey(NativeBindingSetValueCompiler.compile(expression, strategy, context),
-						element.isAscending(), variable, Set.of(variable));
+						element.isAscending(), variable, Set.of(variable), false);
 			} else {
 				// A constant key stays a key: rows that tie on every key are ordered by their contents, exactly as
 				// ordinary ORDER orders them, so the sort is never a no-op.
@@ -580,7 +625,9 @@ final class NativeRootPipeline {
 				NativeBindingSetValueEvaluator evaluator = inputs == null
 						? NativeBindingSetValueCompiler.compile(expression, strategy, context)
 						: descriptor.prepare(() -> NativeBindingSetValueCompiler.compile(pinned, strategy, context));
-				keys[i] = new OrderKey(evaluator, element.isAscending(), null, inputs);
+				// Only a pinned builtin scalar proved safe to discard may be skipped when an earlier sort key
+				// decides the comparison. Volatile and extension callbacks still run once per input occurrence.
+				keys[i] = new OrderKey(evaluator, element.isAscending(), null, inputs, canDiscardScalar(pinned));
 			}
 		}
 		return new OrderSpec(keys, strategy, context, stableKeys);
@@ -998,46 +1045,87 @@ final class NativeRootPipeline {
 	}
 
 	/**
-	 * One retained row with its order-key values evaluated once. Integer literals additionally carry their numeric
-	 * value so the dominant aggregate case (ORDER BY a COUNT) compares without reparsing labels; any other key pair
-	 * falls back to the exact {@link ValueComparator}.
+	 * One staged row with its order-key values evaluated once. A complete sort keeps nothing else: its sort is stable,
+	 * so it needs no arrival number. A secondary key that is safe to discard is evaluated by the first comparison that
+	 * reaches it, and at most once.
 	 */
-	private static final class OrderEntry {
+	private static class OrderEntry {
 		final BindingSet row;
-		final Value[] values;
-		final long[] integers;
-		final long integerMask;
-		final long sequence;
-		final BlankNodeAllocationScope.SolutionSnapshot labels;
+		/** The value of a single order key, or an {@code Object[]} with one element for each of several keys. */
+		private final Object keys;
 
-		OrderEntry(BindingSet row, Value[] values, long sequence, BlankNodeAllocationScope.SolutionSnapshot labels,
-				boolean integerKeys) {
+		OrderEntry(BindingSet row, Object keys) {
 			this.row = row;
-			this.values = values;
+			this.keys = keys;
+		}
+
+		final Object key(int index) {
+			return keys instanceof Object[] values ? values[index] : keys;
+		}
+
+		void resolveDeferredKey(int index, Value value) {
+			((Object[]) keys)[index] = value;
+		}
+
+		BlankNodeAllocationScope.SolutionSnapshot labels() {
+			return null;
+		}
+	}
+
+	/**
+	 * An entry of a bounded selection, or of a row that carries blank node labels through the sort. For a bounded
+	 * selection, integer literals additionally carry their numeric value so the dominant aggregate case (ORDER BY a
+	 * COUNT) compares without reparsing labels; any other key pair falls back to the exact {@link ValueComparator}.
+	 */
+	private static final class RankedOrderEntry extends OrderEntry {
+		private final boolean integerKeys;
+		private final int keyCount;
+		long[] integers;
+		long integerMask;
+		final long sequence;
+		private final BlankNodeAllocationScope.SolutionSnapshot labels;
+
+		RankedOrderEntry(BindingSet row, Object keys, int keyCount, long sequence,
+				BlankNodeAllocationScope.SolutionSnapshot labels, boolean integerKeys) {
+			super(row, keys);
+			this.keyCount = keyCount;
 			this.sequence = sequence;
 			this.labels = labels;
-			long[] integers = null;
-			long mask = 0L;
-			for (int i = 0; integerKeys && i < values.length && i < Long.SIZE; i++) {
-				if (values[i] instanceof Literal literal
-						&& literal.getCoreDatatype() == CoreDatatype.XSD.INTEGER) {
-					String label = literal.getLabel();
-					if (label.length() <= 18) {
-						try {
-							long parsed = Long.parseLong(label);
-							if (integers == null) {
-								integers = new long[values.length];
-							}
-							integers[i] = parsed;
-							mask |= 1L << i;
-						} catch (NumberFormatException ignored) {
-							// not a plain integer label: the exact comparator decides
+			this.integerKeys = integerKeys;
+			for (int i = 0; integerKeys && i < keyCount && i < Long.SIZE; i++) {
+				captureInteger(i);
+			}
+		}
+
+		@Override
+		void resolveDeferredKey(int index, Value value) {
+			super.resolveDeferredKey(index, value);
+			if (integerKeys && index < Long.SIZE) {
+				captureInteger(index);
+			}
+		}
+
+		@Override
+		BlankNodeAllocationScope.SolutionSnapshot labels() {
+			return labels;
+		}
+
+		private void captureInteger(int index) {
+			if (key(index) instanceof Literal literal && literal.getCoreDatatype() == CoreDatatype.XSD.INTEGER) {
+				String label = literal.getLabel();
+				if (label.length() <= 18) {
+					try {
+						long parsed = Long.parseLong(label);
+						if (integers == null) {
+							integers = new long[keyCount];
 						}
+						integers[index] = parsed;
+						integerMask |= 1L << index;
+					} catch (NumberFormatException ignored) {
+						// not a plain integer label: the exact comparator decides
 					}
 				}
 			}
-			this.integers = integers;
-			this.integerMask = mask;
 		}
 	}
 
@@ -1538,21 +1626,24 @@ final class NativeRootPipeline {
 	/** One ORDER invocation's captured keys, exact payload tie comparator and producer occurrence state. */
 	private static final class OrderState {
 		private static final Logger LOGGER = LoggerFactory.getLogger(OrderComparator.class);
+		/** The place of a secondary key that no comparison has needed yet. */
+		private static final Object DEFERRED_KEY = new Object();
 		private final OrderSpec spec;
 		private final NativeExecutionContext executionContext;
 		private final ValueComparator values;
 		private final OrderComparator contents;
 		private final BlankNodeAllocationScope scope;
 		private final Object boundary = new Object();
-		private final boolean integerKeys;
+		/** A bounded selection compares arrival numbers and parsed integers; a complete sort is stable by itself. */
+		private final boolean boundedSelection;
 		private final Runnable checkpoint;
 		private boolean comparisonNeedsOwnerCheck;
 
 		OrderState(OrderSpec spec, boolean strict, QueryExecutionPolicy policy,
-				NativeExecutionContext executionContext, boolean integerKeys, Runnable checkpoint) {
+				NativeExecutionContext executionContext, boolean boundedSelection, Runnable checkpoint) {
 			this.spec = spec;
 			this.executionContext = executionContext;
-			this.integerKeys = integerKeys;
+			this.boundedSelection = boundedSelection;
 			this.checkpoint = checkpoint;
 			this.values = new ValueComparator(policy);
 			this.values.setStrict(strict);
@@ -1566,23 +1657,49 @@ final class NativeRootPipeline {
 			// Stable keys (variables and constants) allocate no blank node, and while the allocation scope tracks no
 			// solution occurrence this row has no labelled blank node to carry through the sort either.
 			if (spec.stableKeys() && !scope.tracksSolutions()) {
-				Value[] keys = new Value[spec.keys().length];
-				for (int i = 0; i < keys.length; i++) {
-					checkpoint.run();
-					keys[i] = spec.keys()[i].value(row, executionContext);
-					checkpoint.run();
-				}
-				return new OrderEntry(row, keys, sequence, null, integerKeys);
+				return entry(row, captureKeys(row), sequence, null);
 			}
 			try (var ignored = scope.visitSolutionOccurrence(row, boundary)) {
-				Value[] keys = new Value[spec.keys().length];
-				for (int i = 0; i < keys.length; i++) {
-					checkpoint.run();
-					keys[i] = spec.keys()[i].value(row, executionContext);
-					checkpoint.run();
-				}
-				return new OrderEntry(row, keys, sequence, scope.snapshotCurrentSolution(), integerKeys);
+				Object keys = captureKeys(row);
+				return entry(row, keys, sequence, scope.snapshotCurrentSolution());
 			}
+		}
+
+		private OrderEntry entry(BindingSet row, Object keys, long sequence,
+				BlankNodeAllocationScope.SolutionSnapshot labels) {
+			return boundedSelection || labels != null
+					? new RankedOrderEntry(row, keys, spec.keys().length, sequence, labels, boundedSelection)
+					: new OrderEntry(row, keys);
+		}
+
+		/** The only key's value, or the values of all keys in the form that {@link OrderEntry} keeps. */
+		private Object captureKeys(BindingSet row) {
+			if (spec.keys().length == 1) {
+				return captureKey(row, 0);
+			}
+			Object[] keys = new Object[spec.keys().length];
+			for (int i = 0; i < keys.length; i++) {
+				keys[i] = i > 0 && spec.keys()[i].discardableSecondary() ? DEFERRED_KEY : captureKey(row, i);
+			}
+			return keys;
+		}
+
+		private Value captureKey(BindingSet row, int index) {
+			checkpoint.run();
+			Value value = spec.keys()[index].value(row, executionContext);
+			checkpoint.run();
+			return value;
+		}
+
+		/** The input is still open while its rows are compared, and a deferred key has no query-fatal error. */
+		private Value key(OrderEntry entry, int index) {
+			Object key = entry.key(index);
+			if (key == DEFERRED_KEY) {
+				Value value = spec.keys()[index].value(entry.row, executionContext);
+				entry.resolveDeferredKey(index, value);
+				return value;
+			}
+			return (Value) key;
 		}
 
 		int compare(OrderEntry left, OrderEntry right) {
@@ -1604,15 +1721,13 @@ final class NativeRootPipeline {
 				// delegates to OrderComparator. Key evaluation stays outside either comparison boundary.
 				compared = compareKeysAndContents(left, right);
 			}
-			return compared != 0 ? compared : Long.compare(left.sequence, right.sequence);
+			return compared != 0 || !boundedSelection ? compared
+					: Long.compare(((RankedOrderEntry) left).sequence, ((RankedOrderEntry) right).sequence);
 		}
 
 		private int compareKeysAndContents(OrderEntry left, OrderEntry right) {
 			for (int i = 0; i < spec.keys().length; i++) {
-				long bit = 1L << i;
-				int compared = i < Long.SIZE && (left.integerMask & right.integerMask & bit) != 0L
-						? Long.compare(left.integers[i], right.integers[i])
-						: values.compare(left.values[i], right.values[i]);
+				int compared = compareKey(left, right, i);
 				if (compared != 0) {
 					return spec.keys()[i].ascending() ? compared : -compared;
 				}
@@ -1621,19 +1736,33 @@ final class NativeRootPipeline {
 			return contents.compare(left.row, right.row);
 		}
 
+		private int compareKey(OrderEntry left, OrderEntry right, int index) {
+			Value leftKey = key(left, index);
+			Value rightKey = key(right, index);
+			if (boundedSelection && index < Long.SIZE) {
+				RankedOrderEntry rankedLeft = (RankedOrderEntry) left;
+				RankedOrderEntry rankedRight = (RankedOrderEntry) right;
+				if ((rankedLeft.integerMask & rankedRight.integerMask & 1L << index) != 0L) {
+					return Long.compare(rankedLeft.integers[index], rankedRight.integers[index]);
+				}
+			}
+			return values.compare(leftKey, rightKey);
+		}
+
 		boolean comparisonNeedsOwnerCheck() {
 			return comparisonNeedsOwnerCheck;
 		}
 
 		void restore(OrderEntry entry) {
-			if (entry.labels != null) {
-				scope.restoreSolution(entry.row, entry.labels);
+			BlankNodeAllocationScope.SolutionSnapshot labels = entry.labels();
+			if (labels != null) {
+				scope.restoreSolution(entry.row, labels);
 			}
 		}
 	}
 
 	private record OrderKey(NativeBindingSetValueEvaluator evaluator, boolean ascending, String variable,
-			Set<String> rankedInputs) {
+			Set<String> rankedInputs, boolean discardableSecondary) {
 		private Value value(NativeResultRow row, BindingSet bindings, NativeExecutionContext executionContext) {
 			if (variable == null) {
 				return value(bindings, executionContext);
@@ -1643,8 +1772,7 @@ final class NativeRootPipeline {
 		}
 
 		private Value value(BindingSet bindings, NativeExecutionContext executionContext) {
-			NativeValueOutcome outcome = evaluator.evaluate(bindings, executionContext);
-			return outcome.isBound() ? outcome.value() : null;
+			return evaluator.evaluateOrNull(bindings, executionContext);
 		}
 	}
 
@@ -1688,7 +1816,9 @@ final class NativeRootPipeline {
 		private boolean retirementCompleted;
 		private Thread retirementThread;
 		private Throwable cleanupFailure;
-		private List<OrderEntry> rows;
+		/** The staged entries fill the first {@code size} places; a published entry is dropped. */
+		private OrderEntry[] rows;
+		private int size;
 		private int index;
 		private OrderState order;
 		/** Actual source EOF, independent of an empty/short-circuited output. */
@@ -1729,7 +1859,7 @@ final class NativeRootPipeline {
 				checkLocalStop();
 				synchronized (this) {
 					if (!closed && !cancellationRequested) {
-						result = index < rows.size();
+						result = index < size;
 					}
 				}
 				if (!result) {
@@ -1771,7 +1901,7 @@ final class NativeRootPipeline {
 				OrderEntry entry;
 				synchronized (this) {
 					checkLocalStop();
-					entry = index < rows.size() ? rows.get(index) : null;
+					entry = index < size ? rows[index] : null;
 				}
 				if (entry == null) {
 					checkOwner();
@@ -1787,7 +1917,7 @@ final class NativeRootPipeline {
 					checkOwner();
 					synchronized (this) {
 						checkLocalStop();
-						index++;
+						rows[index++] = null;
 						result = entry.row;
 						published = true;
 					}
@@ -1829,7 +1959,7 @@ final class NativeRootPipeline {
 			if (rows != null) {
 				return;
 			}
-			List<OrderEntry> staged = List.of();
+			OrderEntry[] staged = new OrderEntry[0];
 			Throwable primary = null;
 			try {
 				checkpoint();
@@ -1854,20 +1984,26 @@ final class NativeRootPipeline {
 			synchronized (this) {
 				checkLocalStop();
 				rows = staged;
-				index = (int) Math.min(rows.size(), offset);
+				index = (int) Math.min(size, offset);
 			}
 		}
 
-		private List<OrderEntry> fullSort() {
-			List<OrderEntry> staged = new ArrayList<>();
+		private OrderEntry[] fullSort() {
+			OrderEntry[] staged = new OrderEntry[16];
+			int count = 0;
 			while (hasInput()) {
-				staged.add(order.capture(source.next(), staged.size()));
+				OrderEntry entry = order.capture(source.next(), count);
+				if (count == staged.length) {
+					staged = Arrays.copyOf(staged, (int) Math.min(2L * count, Integer.MAX_VALUE));
+				}
+				staged[count++] = entry;
 			}
-			staged.sort(this::compare);
+			Arrays.sort(staged, 0, count, this::compare);
+			size = count;
 			return staged;
 		}
 
-		private List<OrderEntry> topK() {
+		private OrderEntry[] topK() {
 			Comparator<OrderEntry> ordering = this::compare;
 			PriorityQueue<OrderEntry> heap = new PriorityQueue<>(Math.min(retained, 1 << 16) + 1,
 					ordering.reversed());
@@ -1881,8 +2017,9 @@ final class NativeRootPipeline {
 					heap.add(entry);
 				}
 			}
-			List<OrderEntry> staged = new ArrayList<>(heap);
-			staged.sort(ordering);
+			OrderEntry[] staged = heap.toArray(new OrderEntry[0]);
+			Arrays.sort(staged, ordering);
+			size = staged.length;
 			return staged;
 		}
 

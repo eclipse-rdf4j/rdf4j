@@ -544,6 +544,7 @@ public abstract class AbstractQueryRequestHandler implements QueryRequestHandler
 			} else if (factory instanceof BooleanQueryResultWriterFactory) {
 				BooleanQueryResultWriter booleanWriter = ((BooleanQueryResultWriterFactory) factory)
 						.getWriter(heartbeat.getOutputStream());
+				QueryResultView.configureJsonFormatting(booleanWriter);
 				writer = booleanWriter;
 				heartbeat.start(booleanWriter);
 			} else if (factory instanceof RDFWriterFactory) {

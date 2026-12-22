@@ -228,7 +228,7 @@ class ValueStoreCacheTest {
 
 	/**
 	 * The datatype cache serves a dictionary where the datatype of a literal is an ordinary record that every decoded
-	 * literal refers to: format 2. With core-datatype literal references (format 7) an xsd:* literal carries its
+	 * literal refers to: format 2. With core-datatype literal references (modern formats) an xsd:* literal carries its
 	 * datatype in its ID and decoding it needs no datatype lookup at all, so the premise exists only in format 2. The
 	 * value cache is switched off (size 0) so that it cannot keep the datatype either (it is four-way set associative
 	 * since GH-6498, 65f86cc5d0, so a size of one no longer collides).
