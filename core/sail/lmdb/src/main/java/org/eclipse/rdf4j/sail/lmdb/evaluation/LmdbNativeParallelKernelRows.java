@@ -52,6 +52,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRangeClaims.KeyWindowCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRangeClaims.KeyWindows;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelProjectionCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
@@ -525,7 +526,8 @@ final class LmdbNativeParallelKernelRows {
 				ranges = null;
 				if (rootScan < 0 && composedWork == null) {
 					var view = rootAdjacency < 0 || rank != null ? null : queryViews[rootAdjacency];
-					if (view != null && unrestrictedRows(row, emit) && !bindings.adjacencies[rootAdjacency].bySubject
+					if (view != null && hashBytesPerWorker == 0L && unrestrictedRows(row, emit)
+							&& !bindings.adjacencies[rootAdjacency].bySubject
 							&& LmdbNativeKernelPartitions.integerShardFilter(lowered, false)) {
 						ranges = LmdbNativeKernelPartitions.pageRanges(rootAdjacency, view, threads,
 								rangesPerWorker(false));
@@ -551,6 +553,20 @@ final class LmdbNativeParallelKernelRows {
 			// Hash-build kernels replicate the table per worker. Reserve the conservative physical ceiling for every
 			// replica before starting a worker, so an underestimated input cannot exceed the shared ledger later.
 			Reservation workerMemory = subquery == null ? null : subquery.memory();
+			if (pageWindows) {
+				// A worker that is refused its buffer enumerates keys instead, which a page window cannot do, and by
+				// then other workers have delivered rows. Hold one buffer per worker, or hand out key windows.
+				int retained = lowered.kernel.producerSchedules
+						.forNode(LmdbNativeKernelPartitions.partitionableRootProducer(lowered.kernel.pipeline))
+						.retainedColumns();
+				workerMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserve(threads * KernelProjectionCursor.bufferBytes(retained), null);
+				if (workerMemory == null) {
+					pageWindows = false;
+					ranges = LmdbNativeKernelPartitions.ranges(rootKeys, threads, rangesPerWorker(false),
+							queryViews[rootAdjacency]);
+				}
+			}
 			if (hashBytesPerWorker > 0L) {
 				long hashBytes = hashBytesPerWorker > Long.MAX_VALUE / threads
 						? Long.MAX_VALUE
@@ -1163,6 +1179,9 @@ final class LmdbNativeParallelKernelRows {
 					}
 					var context = bindings.context(windowViews, windowDomains, workerRow, hooks, scanner,
 							windowVariableViews);
+					if (pageWindows) {
+						context.withPrepaidMemory();
+					}
 					if (arm != null) {
 						arm.restrictPlan(context, bindings, workerRow);
 					}

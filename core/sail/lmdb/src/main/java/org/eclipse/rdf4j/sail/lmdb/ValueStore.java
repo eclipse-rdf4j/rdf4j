@@ -1082,6 +1082,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private int termIndexManifestDbi;
 	// database with unused IDs
 	private int unusedDbi;
+	/** The last revision in {@code unused_ids} that dates from before this store was opened, 0 if there is none. */
+	private long inheritedUnusedRevision;
 	// database with free IDs
 	private int freeDbi;
 	// database with internal reference counts for IRIs and namespaces
@@ -1709,6 +1711,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					throw new IllegalArgumentException("invalid complete persisted unused key");
 				}
 				ValueStoreRevision.Default.ensureRevisionAfter(priorRevision);
+				inheritedUnusedRevision = priorRevision;
 				setNewRevision();
 			} catch (RuntimeException malformed) {
 				throw new IOException("Cannot establish a safe ValueStore revision boundary from unused_ids",
@@ -2321,7 +2324,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		try {
 			transaction.invoke(() -> startTransaction(false, DictionaryTransactionPurpose.BOUNDED_RECLAMATION));
 			boolean enabled = isValueReclamationEnabled();
-			boolean protectedValues = enabled && (cleanupReservations != 0L || lazyRevisions.hasProtectedValues());
+			boolean protectedValues = enabled && (cleanupReservations != 0L || lazyRevisions.hasReservations());
 			long occupied = enabled && !protectedValues ? LmdbUtil.getNewSize(pageSize, writeTxn, 0L) : -1L;
 			boolean capacityRequired = enabled && !protectedValues
 					&& growthPolicy.hardCapacityRequired(mapSize, occupied, requiredBytes);
@@ -2334,7 +2337,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 			UnusedReclamationPass pass;
 			try (MemoryStack stack = stackPush()) {
-				pass = freeUnusedIdsAndValues(stack, writeTxn, null, valueIdLivenessChecker, maxVisitedRecords);
+				pass = freeUnusedIdsAndValues(stack, writeTxn, null, valueIdLivenessChecker, maxVisitedRecords,
+						oldestProtectedRevisionId());
 			}
 			observeBoundedUnusedReclamationForTest("visited", requiredBytes, occupied, mapSize, pass.visited());
 			transaction.invoke(this::commit);
@@ -2360,6 +2364,31 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	/** Lazy values or explicit dictionary scopes may outlive their statement snapshot. */
 	boolean hasCleanupValueProtection() {
 		return lazyRevisions.hasProtectedValues();
+	}
+
+	/** The first revision with {@link #hasCleanupValueProtection() protected} values, or {@link Long#MAX_VALUE}. */
+	long oldestProtectedRevisionId() {
+		return lazyRevisions.oldestProtectedRevisionId();
+	}
+
+	/** Commits an unchanged dictionary to begin a revision that no value handed out so far belongs to. */
+	long startNewRevision() throws IOException {
+		WriterTransaction transaction = new WriterTransaction();
+		try {
+			transaction.invoke(() -> startTransaction(false, DictionaryTransactionPurpose.BOUNDED_RECLAMATION));
+			invalidateRevisionOnCommit = true;
+			transaction.invoke(this::commit);
+			return revision.getRevisionId();
+		} catch (IOException | RuntimeException | Error failure) {
+			try {
+				rollback(transaction);
+			} catch (IOException | RuntimeException | Error cleanup) {
+				if (cleanup != failure) {
+					failure.addSuppressed(cleanup);
+				}
+			}
+			throw failure;
+		}
 	}
 
 	int cleanupEpochCountForTest() {
@@ -6086,6 +6115,22 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		boolean hasProtectedValues() {
 			synchronized (unusedRevisionIds) {
 				return protectedReservations() != 0L || legacyEpochs != 0L;
+			}
+		}
+
+		boolean hasReservations() {
+			synchronized (unusedRevisionIds) {
+				return protectedReservations() != 0L;
+			}
+		}
+
+		long oldestProtectedRevisionId() {
+			synchronized (unusedRevisionIds) {
+				ValueEpoch oldest = oldestEpoch;
+				// Only the current epoch is registered without being protected.
+				boolean unprotected = oldest == null
+						|| oldest == currentEpoch && !oldest.legacy && oldest.reserved() == 0L;
+				return unprotected ? Long.MAX_VALUE : oldest.revisionId;
 			}
 		}
 
@@ -13067,7 +13112,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			if (acquire) {
 				windowStamp = txnManager.lockManager().tryReadLock();
 				if (windowStamp == 0) {
-					return null;
+					throw new ValueReadAdmissionException();
 				}
 				ownership.lock();
 			}
@@ -16444,14 +16489,19 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private void freeUnusedIdsAndValues(MemoryStack stack, long txn, Set<Long> revisionIds,
 			ValueIdLivenessChecker livenessChecker) throws IOException {
-		freeUnusedIdsAndValues(stack, txn, revisionIds, livenessChecker, Integer.MAX_VALUE);
+		freeUnusedIdsAndValues(stack, txn, revisionIds, livenessChecker, Integer.MAX_VALUE, Long.MAX_VALUE);
 	}
 
 	private record UnusedReclamationPass(int visited, boolean progress) {
 	}
 
+	/**
+	 * A value in use never refers to an ID that was retired in a revision before its own. {@code inUseFrom} is the
+	 * first revision with values in use. While there are any, IDs that were retired before this store was opened are
+	 * kept as well: after a crash a statement can still refer to one of them, and so can the values read from it.
+	 */
 	private UnusedReclamationPass freeUnusedIdsAndValues(MemoryStack stack, long txn, Set<Long> revisionIds,
-			ValueIdLivenessChecker livenessChecker, int maxVisitedRecords) throws IOException {
+			ValueIdLivenessChecker livenessChecker, int maxVisitedRecords, long inUseFrom) throws IOException {
 		if (!isValueReclamationEnabled() || cleanupReservations != 0L) {
 			return new UnusedReclamationPass(0, false);
 		}
@@ -16486,14 +16536,18 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			for (Long revisionId : revisionIds) {
 				// iterate all unused IDs for revision
 				revIdBb.clear();
-				Varint.writeUnsigned(revIdBb, revisionId);
+				Varint.writeUnsigned(revIdBb,
+						revisionId == 0L && inUseFrom != Long.MAX_VALUE ? inheritedUnusedRevision + 1L : revisionId);
 				revIdVal.mv_data(revIdBb.flip());
 				int rc = mdb_cursor_get(unusedIdsCursor, revIdVal, dataVal, MDB_SET_RANGE);
 				if (rc == MDB_SUCCESS) {
 					do {
-						visited++;
 						ByteBuffer keyBb = revIdVal.mv_data();
 						long revisionOfId = Varint.readUnsigned(keyBb);
+						if (revisionId == 0L && revisionOfId >= inUseFrom) {
+							break;
+						}
+						visited++;
 						if (revisionId == 0L || revisionOfId == revisionId) {
 							idVal.mv_data(keyBb);
 							long id = Varint.readUnsigned(keyBb, keyBb.position() + 1);

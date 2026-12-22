@@ -450,7 +450,8 @@ final class LmdbNativeFactorizedRows {
 				|| root.rejectsNullContextAtBind()) {
 			return null;
 		}
-		if (!root.s.hasSlot() || !root.o.hasSlot()) {
+		// A slot fixed to a constant still filters the edges, which a key enumeration never reads.
+		if (!root.s.hasSlot() || !root.o.hasSlot() || root.s.isConstant() || root.o.isConstant()) {
 			return null;
 		}
 		long fresh = split.fresh[0];

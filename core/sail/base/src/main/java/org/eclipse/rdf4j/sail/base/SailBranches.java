@@ -82,6 +82,16 @@ final class SailBranches {
 		return source instanceof BackingSailSource && !source.requiresWriteCoordination();
 	}
 
+	/**
+	 * The explicit and the inferred changes of a transaction, in the order in which its store has to receive them. A
+	 * plain store keeps one row per statement, so the explicit changes go first: the removal of an explicit statement
+	 * must not take away the inferred one that replaces it. A coordinated store keeps the two kinds apart and drops the
+	 * inferred row when the explicit one is written, so there the explicit changes go last.
+	 */
+	static SailSource transactionUnion(SailSource explicit, SailSource inferred) {
+		return explicit.requiresWriteCoordination() ? union(inferred, explicit) : union(explicit, inferred);
+	}
+
 	/** One source presenting two sources, such as the explicit and the inferred statements of a transaction. */
 	static SailSource union(SailSource primary, SailSource additional) {
 		if (!primary.requiresWriteCoordination() && !additional.requiresWriteCoordination()) {

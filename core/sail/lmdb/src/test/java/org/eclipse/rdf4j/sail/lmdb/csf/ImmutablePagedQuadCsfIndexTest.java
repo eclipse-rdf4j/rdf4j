@@ -1272,6 +1272,42 @@ class ImmutablePagedQuadCsfIndexTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2, 3, 4, 5 })
+	void fiberBatchesKeepEveryNeighborWhenAPageSeamSplitsOne(int batch) {
+		long row = id(1, 7);
+		long[] expected = { id(1, 20), id(1, 21), id(1, 22), id(1, 23) };
+		try (ImmutablePagedQuadCsfIndex index = buildFragments(0, 0, List.of(
+				List.of(new Row(row, new long[] { id(1, 20) }, new long[] { 0 })),
+				List.of(new Row(row, new long[] { id(1, 20), id(1, 21), id(1, 22) }, new long[] { id(1, 1), 0, 0 })),
+				List.of(new Row(row, new long[] { id(1, 23) }, new long[] { 0 }))),
+				new boolean[] { false, true, true })) {
+			var cursor = index.keyDomain(0, 0).cursor(0, 1);
+			assertThat(cursor.advance()).isTrue();
+			assertThat(cursor.edgeCount()).isEqualTo(5);
+			List<Long> neighbors = new ArrayList<>();
+			List<Long> multiplicities = new ArrayList<>();
+			long[] keys = new long[batch];
+			long[] weights = new long[batch];
+			for (long start = 0; start < cursor.edgeCount();) {
+				int copied = cursor.copyFibers(start, batch, keys, 0, weights, 0);
+				assertThat(copied).isPositive();
+				for (int i = 0; i < copied; i++) {
+					start += weights[i];
+					int last = neighbors.size() - 1;
+					if (last >= 0 && neighbors.get(last) == keys[i]) {
+						multiplicities.set(last, multiplicities.get(last) + weights[i]);
+					} else {
+						neighbors.add(keys[i]);
+						multiplicities.add(weights[i]);
+					}
+				}
+			}
+			assertThat(longs(neighbors)).containsExactly(expected);
+			assertThat(longs(multiplicities)).containsExactly(2, 1, 1, 1);
+		}
+	}
+
 	@Test
 	void repeatedFiberBatchesResumeAtTheLastExtent() {
 		int count = 80000;

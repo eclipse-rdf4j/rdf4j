@@ -210,6 +210,31 @@ class LmdbPagedCsfBaseBuilderTest {
 	}
 
 	@Test
+	void manyDifferentIriPrefixesKeepOnlyTheNewestOnes() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			int plane = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+			long ordinal = base.bindPredicate(id(1, 5));
+			long pages = base.keyDomain(ordinal, plane).pageCount();
+			long initial = account.totalChargedBytes();
+			for (int i = 100; i < 200; i++) {
+				base.publishIriPrefixDecision(ordinal, plane, pages, 0, "urn:prefix:" + i, -1);
+			}
+			long retained = base.lexicalBytes();
+			for (int i = 200; i < 900; i++) {
+				base.publishIriPrefixDecision(ordinal, plane, pages, 0, "urn:prefix:" + i, -1);
+				assertThat(base.iriPrefixDecision(ordinal, plane, 0, "urn:prefix:" + i)).isEqualTo(-1);
+			}
+			assertThat(base.lexicalBytes()).as("bytes kept after 800 prefixes instead of 100").isEqualTo(retained);
+			assertThat(base.iriPrefixDecision(ordinal, plane, 0, "urn:prefix:100")).isZero();
+			assertThat(base.iriPrefixDecision(ordinal, plane, 0, "urn:prefix:896")).isEqualTo(-1);
+			assertThat(account.totalChargedBytes() - initial).isEqualTo(retained);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void partialIriPrefixWeightsCannotProveBooleanDecisionsOrOtherPrefixes() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
 		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),

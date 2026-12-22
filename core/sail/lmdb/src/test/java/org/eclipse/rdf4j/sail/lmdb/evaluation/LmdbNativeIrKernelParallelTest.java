@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -502,6 +503,52 @@ class LmdbNativeIrKernelParallelTest {
 		assertThat(rows(query)).containsExactlyInAnyOrderElementsOf(expected);
 		assertThat(NativeParallelRank.RANK_RUNS.get()).isEqualTo(before + 1);
 		assertThat(NativeParallelRank.WORKER_RUNS.get()).isEqualTo(workers + 4);
+	}
+
+	/** A page window cannot list its keys, so a worker must never be refused its row buffer halfway. */
+	@Test
+	void integerFilterKeepsEveryRowWhenWorkerBuffersAreRefused() {
+		int total = 40_000;
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var number = vf.createIRI(EX, "number");
+			connection.begin();
+			for (int i = 0; i < total; i++) {
+				connection.add(vf.createIRI(EX, "numbered" + i), number, vf.createLiteral(i / 2));
+			}
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+		String query = "SELECT ?s ?o WHERE { ?s <" + EX + "number> ?o FILTER(?o != 5 && ?o != 96) }";
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			// The second budget holds the buffer of one worker out of four.
+			for (int budget : new int[] { 1 << 20, 19_200 }) {
+				var memory = LmdbQueryMemoryManager.createForTesting(budget, budget);
+				LmdbNativeHashJoin.queryMemoryOverride = memory;
+				long runs = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
+				int found = 0;
+				try (var connection = repository.getConnection(); var others = memory.openQuery()) {
+					SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+					prepared.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL);
+					try (var results = prepared.evaluate()) {
+						while (results.hasNext()) {
+							results.next();
+							if (found++ == 0) {
+								// Another query takes what is left while the workers still have windows to open.
+								others.reserve(memory.maxBytes() - memory.usedBytes(), null);
+							}
+						}
+					}
+				}
+				assertThat(found).as("budget %d", budget).isEqualTo(total - 4);
+				assertThat(LmdbNativeParallelKernelRows.PARALLEL_RUNS.get()).as("budget %d", budget)
+						.isEqualTo(runs + 1);
+				assertThat(memory.usedBytes()).isZero();
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
 	}
 
 	@Test

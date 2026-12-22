@@ -60,6 +60,8 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private static final int PAGE_BOUND_WORDS = 5;
 	private volatile LmdbPageSummaries summaries;
 	private volatile LmdbLexicalBuildCoordinator pendingLexical;
+	private volatile Runnable lexicalDone;
+	private volatile boolean lexicalActive;
 	private volatile String lexicalStatus = "unavailable";
 	private long[][] lexicalBounds;
 
@@ -89,15 +91,27 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 
 	void deferLexical(LmdbLexicalBuildCoordinator job) {
 		pendingLexical = job;
+		lexicalActive = true;
 		lexicalStatus = "pending";
 	}
 
-	void startLexical() {
+	/** Starts the pending job, if there is one. {@code done} runs once it has ended, whatever the outcome. */
+	void startLexical(Runnable done) {
 		var job = pendingLexical;
 		if (job != null) {
+			lexicalDone = done;
 			lexicalStatus = "building";
 			job.start(this);
 		}
+	}
+
+	boolean lexicalPending() {
+		return pendingLexical != null;
+	}
+
+	/** Test seam: also true between the end of the job and its callback. */
+	boolean lexicalActiveForTest() {
+		return lexicalActive;
 	}
 
 	void awaitLexicalForTest() throws InterruptedException {
@@ -117,6 +131,11 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	void lexicalFinished(String status) {
 		lexicalStatus = status;
 		pendingLexical = null;
+		var done = lexicalDone;
+		if (done != null) {
+			done.run();
+		}
+		lexicalActive = false;
 	}
 
 	String lexicalDiagnostics() {
@@ -134,6 +153,18 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 
 	LmdbPageSummaries summaries() {
 		return summaries;
+	}
+
+	boolean lacksSummaries() {
+		var current = summaries;
+		return current == null ? incidenceCount > 0 : current.missingPages > 0;
+	}
+
+	void completeSummaries(LmdbLexicalAccumulator worker, LmdbAdjacencyMemoryAccount account) {
+		var completed = LmdbPageSummaries.completed(this, summaries, worker, account);
+		if (completed != null) {
+			summaries = completed;
+		}
 	}
 
 	LmdbPageSummaries.Plane eager(long ordinal, int plane) {
@@ -353,15 +384,23 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		return false;
 	}
 
+	private static final int MAX_IRI_PREFIXES = 16;
+
+	/** Model uncompressed references for the holder (three references and two flags) and String. */
+	private static long iriPrefixBytes(String prefix, long pages) {
+		return 48L + 32L + LmdbPredicateLabelSynopsis.arrayBytes(prefix.length(), Character.BYTES)
+				+ LmdbPredicateLabelSynopsis.arrayBytes(pages, Long.BYTES);
+	}
+
 	/**
-	 * Keep a budgeted list of STR(IRI) prefixes on each immutable predicate plane. An unrelated query can still scan
-	 * normally but cannot evict a sibling worker's evidence. Prefix comparison is exact, including non-ASCII IRIs.
+	 * Keep a budgeted list of the newest STR(IRI) prefixes on each immutable predicate plane, newest first. Queries
+	 * without evidence of their own scan normally. Prefix comparison is exact, including non-ASCII IRIs.
 	 */
 	private static final class IriPrefixPages {
 		final String prefix;
 		// Zero is unknown, ±1 are uniform decisions. A partial page stores its matched quad count plus one.
 		final long[] decisions;
-		final IriPrefixPages next;
+		IriPrefixPages next;
 		boolean accepted;
 		boolean rejected;
 
@@ -508,6 +547,9 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		}
 		IriPrefixPages head = iriPrefixes == null ? null : iriPrefixes[slot];
 		IriPrefixPages proof = head;
+		IriPrefixPages oldest = null;
+		IriPrefixPages beforeOldest = null;
+		int retained = 0;
 		while (proof != null) {
 			if (proof.decisions.length != pages || proof.implies(proof.decisions[(int) page], prefix) != 0) {
 				return;
@@ -518,20 +560,26 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 				}
 				break;
 			}
+			beforeOldest = oldest;
+			oldest = proof;
+			retained++;
 			proof = proof.next;
 		}
 		if (proof == null) {
+			boolean full = retained >= MAX_IRI_PREFIXES;
 			int slots = (int) predicateCatalog.size() * LmdbAdjacencyPlane.PLANE_COUNT;
-			// Model uncompressed references for the holder (three references and two flags) and String.
-			long growth = 48L + 32L + LmdbPredicateLabelSynopsis.arrayBytes(prefix.length(), Character.BYTES)
-					+ LmdbPredicateLabelSynopsis.arrayBytes(pages, Long.BYTES)
+			long size = iriPrefixBytes(prefix, pages);
+			long growth = size - (full ? iriPrefixBytes(oldest.prefix, pages) : 0)
 					+ (iriPrefixes == null ? LmdbPredicateLabelSynopsis.arrayBytes(slots, Long.BYTES) : 0);
 			long original = metadataCharge.bytes();
-			if (!LmdbAdjacencyMemoryAccount.fitsHeap(growth) || !metadataCharge.adjustTo(original + growth)) {
+			if (!LmdbAdjacencyMemoryAccount.fitsHeap(size) || !metadataCharge.adjustTo(original + growth)) {
 				return;
 			}
 			try {
 				proof = new IriPrefixPages(prefix, (int) pages, head);
+				if (full) {
+					beforeOldest.next = null;
+				}
 				if (iriPrefixes == null) {
 					iriPrefixes = new IriPrefixPages[slots];
 				}
