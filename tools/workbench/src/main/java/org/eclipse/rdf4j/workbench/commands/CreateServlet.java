@@ -14,7 +14,6 @@ package org.eclipse.rdf4j.workbench.commands;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -29,8 +28,6 @@ import org.eclipse.rdf4j.common.io.IOUtil;
 import org.eclipse.rdf4j.federated.repository.FedXRepositoryConfigBuilder;
 import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Resource;
-import org.eclipse.rdf4j.model.impl.LinkedHashModel;
-import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.util.Models;
 import org.eclipse.rdf4j.model.vocabulary.CONFIG;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
@@ -41,10 +38,6 @@ import org.eclipse.rdf4j.repository.config.RepositoryConfig;
 import org.eclipse.rdf4j.repository.config.RepositoryConfigException;
 import org.eclipse.rdf4j.repository.config.RepositoryConfigSchema;
 import org.eclipse.rdf4j.repository.manager.RepositoryInfo;
-import org.eclipse.rdf4j.rio.RDFFormat;
-import org.eclipse.rdf4j.rio.RDFParser;
-import org.eclipse.rdf4j.rio.Rio;
-import org.eclipse.rdf4j.rio.helpers.StatementCollector;
 import org.eclipse.rdf4j.workbench.base.TransformationServlet;
 import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicy;
 import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicyLoader;
@@ -167,17 +160,12 @@ public class CreateServlet extends TransformationServlet {
 					Arrays.asList(req.getParameterValues("memberID")));
 		} else {
 			CreateTemplateConfig template = getCreateTemplate(type);
-			newID = updateRepositoryConfig(template.render(getTemplateValues(req, template))).getID();
+			newID = updateRepositoryConfig(template.bind(getTemplateValues(req, template))).getID();
 		}
 		return newID;
 	}
 
-	RepositoryConfig updateRepositoryConfig(final String configString) throws IOException, RDF4JException {
-		final Model graph = new LinkedHashModel();
-		final RDFParser rdfParser = Rio.createParser(RDFFormat.TURTLE, SimpleValueFactory.getInstance());
-		rdfParser.setRDFHandler(new StatementCollector(graph));
-		rdfParser.parse(new StringReader(configString), CONFIG.NAMESPACE);
-
+	RepositoryConfig updateRepositoryConfig(final Model graph) throws RDF4JException {
 		Resource res = Models.subject(graph.getStatements(null, RDF.TYPE, CONFIG.Rep.Repository))
 				.orElseGet(() -> Models.subject(graph.getStatements(null, RDF.TYPE, RepositoryConfigSchema.REPOSITORY))
 						.orElseThrow(() -> new RepositoryException(

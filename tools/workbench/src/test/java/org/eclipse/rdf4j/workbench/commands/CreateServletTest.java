@@ -23,6 +23,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.StringReader;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -37,10 +38,17 @@ import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.common.exception.RDF4JException;
 import org.eclipse.rdf4j.common.xml.DocumentUtil;
+import org.eclipse.rdf4j.model.Model;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.util.Models;
+import org.eclipse.rdf4j.model.vocabulary.CONFIG;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.repository.config.ConfigTemplate;
 import org.eclipse.rdf4j.repository.config.RepositoryConfig;
 import org.eclipse.rdf4j.repository.manager.LocalRepositoryManager;
 import org.eclipse.rdf4j.repository.sail.config.SailRepositoryConfig;
+import org.eclipse.rdf4j.rio.RDFFormat;
+import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicy;
 import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicyLoader;
@@ -71,6 +79,9 @@ public class CreateServletTest {
 	static File datadir;
 
 	static CreateServlet servlet;
+
+	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+	private static final String LMDB = "http://rdf4j.org/config/sail/lmdb#";
 
 	private static final int FEDERATE_ORDER = 170;
 
@@ -164,10 +175,19 @@ public class CreateServletTest {
 			localServlet.setRepositoryManager(new LocalRepositoryManager(repositoryDir));
 
 			RepositoryConfig config = localServlet
-					.updateRepositoryConfig(template.render(defaultTemplateValues(template)));
+					.updateRepositoryConfig(template.bind(defaultTemplateValues(template)));
 
 			assertThat(config.getID()).isNotBlank();
 			assertThat(config.getTitle()).isNotBlank();
+		}
+	}
+
+	@Test
+	void allBuiltInBoundDefaultsAreIsomorphicToLegacyRenderedDefaults() throws Exception {
+		for (CreateTemplateConfig template : CreateTemplateConfig.loadBuiltin()) {
+			Model legacy = Rio.parse(new StringReader(CreateServlet.getConfigTemplate(template.getType())
+					.render(defaultTemplateValues(template))), CONFIG.NAMESPACE, RDFFormat.TURTLE);
+			assertThat(Models.isomorphic(legacy, template.bind(Map.of()))).as(template.getType()).isTrue();
 		}
 	}
 
@@ -213,7 +233,7 @@ public class CreateServletTest {
 		assertThat(bulkOperationSize.getName()).isEqualTo("Bulk operation size");
 		assertThat(bulkOperationSize.getSize()).isEqualTo(16);
 
-		String rendered = template.render(Map.ofEntries(
+		Model rendered = template.bind(Map.ofEntries(
 				Map.entry("Repository ID", "lmdb-inline"),
 				Map.entry("Repository title", "LMDB inline"),
 				Map.entry("Query Iteration Cache sync threshold", "512"),
@@ -235,13 +255,16 @@ public class CreateServletTest {
 				Map.entry("Direct adjacency index enabled", "true"),
 				Map.entry("Compressed value overlay enabled", "true")));
 
-		assertThat(rendered)
-				.contains("lmdb:bulkOperationSize 0")
-				.contains("lmdb:nativeEvaluationEnabled true")
-				.contains("lmdb:directAdjacencyEnabled true")
-				.contains("lmdb:valueOverlayEnabled true")
-				.contains("20971520")
-				.doesNotContain("Triple DB size[len=16]");
+		assertThat(rendered.contains(null, VF.createIRI(LMDB, "bulkOperationSize"), VF.createLiteral("0", XSD.INTEGER)))
+				.isTrue();
+		assertThat(rendered.contains(null, VF.createIRI(LMDB, "nativeEvaluationEnabled"), VF.createLiteral(true)))
+				.isTrue();
+		assertThat(rendered.contains(null, VF.createIRI(LMDB, "directAdjacencyEnabled"), VF.createLiteral(true)))
+				.isTrue();
+		assertThat(rendered.contains(null, VF.createIRI(LMDB, "valueOverlayEnabled"), VF.createLiteral(true))).isTrue();
+		assertThat(
+				rendered.contains(null, VF.createIRI(LMDB, "tripleDBSize"), VF.createLiteral("20971520", XSD.INTEGER)))
+						.isTrue();
 	}
 
 	@Test
@@ -250,7 +273,7 @@ public class CreateServletTest {
 				"# @workbench.template label=\"Synthetic\" order=1",
 				"@prefix ex: <urn:test:> .",
 				"[] ex:persist {%Persist|true|false%} ;",
-				"   ex:mode {%Query Evaluation Mode|STANDARD|STRICT%} ."));
+				"   ex:mode \"{%Query Evaluation Mode|STANDARD|STRICT%}\" ."));
 
 		assertThat(field(template, "Persist").getControl()).isEqualTo(CreateTemplateConfig.FieldControl.RADIO);
 		assertThat(field(template, "Query Evaluation Mode").getControl())
@@ -322,7 +345,8 @@ public class CreateServletTest {
 
 		try (var in = getClass().getResourceAsStream("/configFiles/memory-legacy.ttl")) {
 			String legacyConfigString = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-			RepositoryConfig config = servlet.updateRepositoryConfig(legacyConfigString);
+			RepositoryConfig config = servlet.updateRepositoryConfig(
+					Rio.parse(new StringReader(legacyConfigString), CONFIG.NAMESPACE, RDFFormat.TURTLE));
 
 			assertThat(config.getID()).isEqualTo("legacy");
 			assertThat(config.getTitle()).isEqualTo("Legacy Test Repository");
@@ -338,7 +362,8 @@ public class CreateServletTest {
 
 		try (var in = getClass().getResourceAsStream("/configFiles/memory.ttl")) {
 			String legacyConfigString = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-			RepositoryConfig config = servlet.updateRepositoryConfig(legacyConfigString);
+			RepositoryConfig config = servlet.updateRepositoryConfig(
+					Rio.parse(new StringReader(legacyConfigString), CONFIG.NAMESPACE, RDFFormat.TURTLE));
 
 			assertThat(config.getID()).isEqualTo("test");
 			assertThat(config.getTitle()).isEqualTo("test store");
@@ -354,7 +379,8 @@ public class CreateServletTest {
 		try (var in = getClass().getResourceAsStream("/configFiles/memory-legacy.ttl")) {
 			System.setProperty(property, "true");
 			String legacyConfigString = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-			RepositoryConfig config = servlet.updateRepositoryConfig(legacyConfigString);
+			RepositoryConfig config = servlet.updateRepositoryConfig(
+					Rio.parse(new StringReader(legacyConfigString), CONFIG.NAMESPACE, RDFFormat.TURTLE));
 
 			assertThat(config.getID()).isEqualTo("legacy");
 			assertThat(config.getTitle()).isEqualTo("Legacy Test Repository");
@@ -426,8 +452,8 @@ public class CreateServletTest {
 
 	@Test
 	public void testLmdbTemplateShouldRenderConfiguredLmdbSettings() throws IOException {
-		String rendered = CreateServlet.getCreateTemplate("lmdb")
-				.render(Map.ofEntries(
+		Model rendered = CreateServlet.getCreateTemplate("lmdb")
+				.bind(Map.ofEntries(
 						Map.entry("Repository ID", "lmdb-custom"),
 						Map.entry("Repository title", "LMDB custom"),
 						Map.entry("Triple indexes", "spoc,opsc"),
@@ -465,49 +491,21 @@ public class CreateServletTest {
 		SailRepositoryConfig sailRepositoryConfig = (SailRepositoryConfig) config.getRepositoryImplConfig();
 		Object sailConfig = sailRepositoryConfig.getSailImplConfig();
 
-		assertThat(rendered)
-				.contains("iterationCacheSyncThreshold")
-				.contains("12345")
-				.contains("tripleIndexes")
-				.contains("spoc,opsc")
-				.contains("tripleDBSize")
-				.contains("20971520")
-				.contains("valueDBSize")
-				.contains("31457280")
-				.contains("forceSync")
-				.contains("true")
-				.contains("valueCacheSize")
-				.contains("777")
-				.contains("valueIDCacheSize")
-				.contains("333")
-				.contains("namespaceCacheSize")
-				.contains("111")
-				.contains("namespaceIDCacheSize")
-				.contains("222")
-				.contains("autoGrow")
-				.contains("false")
-				.doesNotContain("appendMode")
-				.contains("noReadahead")
-				.contains("pageCardinalityEstimator")
-				.contains("valueEvictionInterval")
-				.contains("15000")
-				.contains("valueHashCacheEnabled")
-				.contains("inlineLiterals")
-				.contains("sketchEstimatorEnabled")
-				.contains("sketchEstimatorSubjectBucketCount")
-				.contains("sketchEstimatorPredicateBucketCount")
-				.contains("sketchEstimatorObjectBucketCount")
-				.contains("sketchEstimatorContextBucketCount")
-				.contains("sketchEstimatorContextPairSketchesEnabled")
-				.contains("sketchEstimatorThrottleEveryN")
-				.contains("sketchEstimatorThrottleMillis")
-				.contains("optimizerSamplingEnabled")
-				.contains("optimizerSamplingMaxMillis")
-				.contains("optimizerSamplingMaxRows")
-				.contains("backgroundRawSamplingEnabled")
-				.contains("backgroundRawSamplingMaxMillisPerCycle")
-				.contains("defaultQueryEvaluationMode")
-				.contains("STRICT");
+		assertThat(rendered.contains(null, VF.createIRI(CONFIG.NAMESPACE, "sail.iterationCacheSyncThreshold"),
+				VF.createLiteral("12345", XSD.INTEGER))).isTrue();
+		assertThat(rendered.contains(null, VF.createIRI(LMDB, "tripleIndexes"), VF.createLiteral("spoc,opsc")))
+				.isTrue();
+		assertThat(
+				rendered.contains(null, VF.createIRI(LMDB, "tripleDBSize"), VF.createLiteral("20971520", XSD.INTEGER)))
+						.isTrue();
+		assertThat(
+				rendered.contains(null, VF.createIRI(LMDB, "valueDBSize"), VF.createLiteral("31457280", XSD.INTEGER)))
+						.isTrue();
+		assertThat(rendered.contains(null, VF.createIRI(LMDB, "forceSync"), VF.createLiteral(true))).isTrue();
+		assertThat(rendered.contains(null, VF.createIRI(LMDB, "autoGrow"), VF.createLiteral(false))).isTrue();
+		assertThat(rendered.predicates()).doesNotContain(VF.createIRI(LMDB, "appendMode"));
+		assertThat(rendered.contains(null, VF.createIRI(CONFIG.NAMESPACE, "sail.defaultQueryEvaluationMode"),
+				VF.createLiteral("STRICT"))).isTrue();
 
 		assertThat(invokeBooleanGetter(sailConfig, "getNoReadahead")).isTrue();
 		assertThat(invokeBooleanGetter(sailConfig, "getValueHashCacheEnabled")).isTrue();
