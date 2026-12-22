@@ -18369,9 +18369,8 @@ class LmdbSailStore implements SailStore {
 						} else {
 							direct = iterator.next() == null ? 0 : 1;
 							if (access.decision().sampled()) {
-								long scanned = iterator.getSourceRowsScannedActual();
-								work = scanned >= 0L ? Math.max(1L, scanned)
-										: direct == 1 ? 1D : Math.max(1D, access.work());
+								// The same units as the B-tree side below: the work this decision was priced at.
+								work = direct == 1 ? 1D : Math.max(1D, access.work());
 							}
 						}
 					}

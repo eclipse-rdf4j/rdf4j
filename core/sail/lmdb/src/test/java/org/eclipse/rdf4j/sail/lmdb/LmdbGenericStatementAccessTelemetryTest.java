@@ -63,10 +63,11 @@ class LmdbGenericStatementAccessTelemetryTest {
 		assertThat(first.getIndexName()).isEqualTo("spoc");
 		RecordIterator second = reusable.wrap(EmptyRecordIterator.INSTANCE,
 				evidence.decide(0L, 0, 1D, 1, 1D), 0L, 1D, null);
-		assertAxes(second, -1L, -1L, -1L);
+		// An empty cursor knows that it read nothing. The counts of the first probe must be gone all the same.
+		assertAxes(second, 0L, 0L, 0L);
 		assertThat(second.getIndexName()).isEmpty();
 		second.close();
-		assertAxes(second, -1L, -1L, -1L);
+		assertAxes(second, 0L, 0L, 0L);
 		assertThat(second.getIndexName()).isEmpty();
 		assertThat(evidence.completedCount(0)).isOne();
 		assertThat(evidence.censoredCount(0)).isOne();

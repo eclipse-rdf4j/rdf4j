@@ -29,6 +29,22 @@ public final class EmptyRecordIterator implements RecordIterator {
 		return null;
 	}
 
+	/** Nothing was read, which is known; it is not an unknown count. */
+	@Override
+	public long getSourceRowsScannedActual() {
+		return 0L;
+	}
+
+	@Override
+	public long getSourceRowsMatchedActual() {
+		return 0L;
+	}
+
+	@Override
+	public long getSourceRowsFilteredActual() {
+		return 0L;
+	}
+
 	@Override
 	public void close() {
 		// no-op
