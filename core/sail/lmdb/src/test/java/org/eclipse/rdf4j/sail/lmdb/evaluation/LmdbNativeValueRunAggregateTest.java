@@ -557,13 +557,15 @@ class LmdbNativeValueRunAggregateTest {
 				} else if (i >= 80000 && i < 80000 + 8457) {
 					prefix = "WiNtEr";
 				}
-				actual.add(item, label, vf.createLiteral(prefix + i, "en"));
+				actual.add(item, label, vf.createLiteral(prefix + i, i < 5 ? "de" : "en"));
 			}
 			actual.add(item, label, vf.createLiteral("HeLmEt4096", "en"), graph);
 			for (int i = 0; i < 283; i++) {
 				actual.add(item, label, vf.createLiteral("WiNtEr" + (80000 + i), "en"), graph);
 			}
 			actual.add(item, label, vf.createLiteral("winte inter", "en"));
+			actual.add(item, label, vf.createLiteral("sledding"));
+			actual.add(item, label, vf.createLiteral("Sledding", "en-gb"));
 			actual.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String body = " WHERE { ?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
@@ -600,6 +602,22 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(actual.prepareTupleQuery(longerCount).explain(Explanation.Level.Telemetry).toJson())
 					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*8458\\b")
 					.containsPattern("\"predicatePostingCountsActual\"\\s*:\\s*1\\b");
+			String groups = "SELECT ?language (COUNT(*) AS ?count)" + body
+					+ " GROUP BY (LANG(?label) AS ?language) ORDER BY ?language";
+			var grouped = languageGroups(actual, groups);
+			assertThat(grouped).extracting(row -> row.getValue("language").stringValue()).containsExactly("de", "en");
+			assertThat(grouped).extracting(row -> row.getValue("count").stringValue()).containsExactly("5", "4093");
+			assertThat(actual.prepareTupleQuery(groups).explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalCandidateScansActual=1", "predicateLanguageGroupsActual=2");
+			assertThat(languageGroups(actual, groups.replace("helmet", "sledding")))
+					.extracting(row -> row.getValue("language").stringValue())
+					.containsExactly("", "en-gb");
+			assertThat(languageGroups(actual, groups.replace("helmet", "zzzwontmatch"))).isEmpty();
+			String distinctGroups = groups.replace("COUNT(*)", "COUNT(DISTINCT ?label)");
+			assertThat(languageGroups(actual, distinctGroups)).extracting(row -> row.getValue("count").stringValue())
+					.containsExactly("5", "4092");
+			assertThat(actual.prepareTupleQuery(distinctGroups).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("predicateLanguageGroupsActual=");
 		} finally {
 			repository.shutDown();
 		}

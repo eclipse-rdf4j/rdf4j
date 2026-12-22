@@ -14,7 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.function.ObjLongConsumer;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -207,7 +209,11 @@ final class LmdbNativeLexicalPageBounds {
 	static List<BindingSet> languageGroups(SlotPlan input, int group, String name, AggregateSpec[] aggregates,
 			RowState row) throws IOException {
 		if (!(input instanceof ExtensionPlan extension) || extension.copies.length != 1
-				|| extension.copies[0].targetSlot != group || !(extension.arg instanceof PatternPlan pattern)
+				|| extension.copies[0].targetSlot != group) {
+			return null;
+		}
+		var filter = extension.arg instanceof FilterPlan filtered ? filtered : null;
+		if (!((filter == null ? extension.arg : filter.arg) instanceof PatternPlan pattern)
 				|| !LmdbNativeValueRunExtrema.unrestricted(pattern) || group == pattern.o.slot
 				|| group == pattern.s.slot
 				|| aggregates.length == 0 || !LmdbAdjacencyAggregatePlan.enabled()
@@ -229,10 +235,18 @@ final class LmdbNativeLexicalPageBounds {
 				return null;
 			}
 		}
+		int slot = pattern.o.slot;
+		var recipe = filter != null && filter.filterMask == (1L << slot)
+				? LmdbNativeLexicalCandidates.recipe(filter.filter, slot)
+				: null;
+		if (filter != null && recipe == null) {
+			return null;
+		}
 		// Bound materialized output independently of the number of dictionary records.
 		int limit = 1024;
 		// Reserve one extra entry to detect a larger provider and decline without partial output.
-		long bytes = 65536L + (limit + 1L) * (768L + 128L * aggregates.length);
+		long bytes = 65536L + (limit + 1L) * (768L + 128L * aggregates.length)
+				+ (filter == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES + 384L * limit);
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
 			if (memory == null) {
 				return null;
@@ -241,7 +255,10 @@ final class LmdbNativeLexicalPageBounds {
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, false)) {
 				var results = new ArrayList<BindingSet>();
-				if (view == null || !view.visitLanguageCounts((tag, weight) -> {
+				if (view == null) {
+					return null;
+				}
+				ObjLongConsumer<String> emit = (tag, weight) -> {
 					row.cancellation.check();
 					if (results.size() <= limit) {
 						var result = new QueryBindingSet(1 + aggregates.length);
@@ -252,14 +269,43 @@ final class LmdbNativeLexicalPageBounds {
 						}
 						results.add(result);
 					}
-				}) || results.size() > limit) {
-					return null;
+				};
+				if (filter == null) {
+					if (!view.visitLanguageCounts(emit) || results.size() > limit) {
+						return null;
+					}
+				} else {
+					var candidates = LmdbNativeLexicalCandidates.resolve(view, recipe, row);
+					if (candidates == null || !groupCandidates(candidates, view, row, filter, slot, limit, emit)) {
+						return null;
+					}
 				}
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLanguageGroupsActual",
 						results.size());
 				return results;
 			}
 		}
+	}
+
+	// The posting only identifies possible roots. Evaluate the complete filter first, then count
+	// every visible statement of a verified literal once, including repeated contexts.
+	private static boolean groupCandidates(LmdbNativeLexicalCandidates candidates, NativeAdjacency view, RowState row,
+			FilterPlan filter, int slot, int limit, ObjLongConsumer<String> emit) {
+		var counts = new LinkedHashMap<String, Long>();
+		var tagCase = row.source.queryExecutionPolicy().langTagCase();
+		while (candidates.advance(view, row, slot, filter.filter)) {
+			if (!(row.source.lazyValue(candidates.id(), ValuePosition.OBJECT) instanceof Literal literal)) {
+				return false;
+			}
+			String language = tagCase.format(literal.getLanguage().orElse(""));
+			if (language.length() > 63 || counts.size() == limit && !counts.containsKey(language)) {
+				return false;
+			}
+			counts.merge(language, candidates.weight(), Math::addExact);
+		}
+		row.cancellation.check();
+		counts.forEach(emit::accept);
+		return true;
 	}
 
 	static PatternPlan countPattern(FilterPlan input, AggregateSpec[] aggregates, RowState row) {
