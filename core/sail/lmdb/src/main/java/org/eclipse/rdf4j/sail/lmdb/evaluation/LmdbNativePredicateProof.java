@@ -871,6 +871,9 @@ final class LmdbNativePredicateProof {
 			}
 			var histogram = view.literalHistogram();
 			var datatype = inlineType(view, histogram);
+			if (datatype == CoreDatatype.XSD.BOOLEAN) {
+				return new PairDomain(ValueIds.T_BOOLEAN, 0, 0);
+			}
 			if (datatype == CoreDatatype.XSD.DECIMAL) {
 				// A signed 48-bit coefficient scaled by at most 10^4 still fits in a long.
 				int scales = histogram.packedDecimalScales();
@@ -912,8 +915,12 @@ final class LmdbNativePredicateProof {
 		}
 
 		boolean comparable(PairDomain other) {
-			return type == other.type && (zone == other.zone || dateTime()) || KernelScalar.floating(type)
-					&& KernelScalar.floating(other.type);
+			if (type == other.type) {
+				return zone == other.zone || dateTime();
+			}
+			return type == ValueIds.T_DECIMAL && other.type == ValueIds.T_ORD_INTEGER
+					|| type == ValueIds.T_ORD_INTEGER && other.type == ValueIds.T_DECIMAL
+					|| KernelScalar.floating(type) && KernelScalar.floating(other.type);
 		}
 
 		boolean normalizeZones(PairDomain other) {

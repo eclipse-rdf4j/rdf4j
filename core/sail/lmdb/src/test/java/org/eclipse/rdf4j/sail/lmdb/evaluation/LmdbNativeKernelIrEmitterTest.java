@@ -908,6 +908,9 @@ class LmdbNativeKernelIrEmitterTest {
 		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
 		var keys = new LinkedHashSet<String>();
 		for (var pair : List.of(new KernelScalar.OrderedPair(CompareOp.LE),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_BOOLEAN, ValueIds.T_BOOLEAN, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_ORD_INTEGER, ValueIds.T_DECIMAL, 31),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DECIMAL, ValueIds.T_ORD_INTEGER, 31),
 				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DECIMAL, ValueIds.T_DECIMAL, 1),
 				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DECIMAL, ValueIds.T_DECIMAL, 31),
 				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_FLOAT, ValueIds.T_FLOAT, 0),

@@ -140,7 +140,8 @@ class LmdbNativePackedFilterTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "decimal", "float", "double", "floatDouble", "date", "dateTime", "stamp", "zonedDateTime",
+	@ValueSource(strings = { "decimal", "integerDecimal", "decimalInteger", "boolean", "float", "double", "floatDouble",
+			"date", "dateTime", "stamp", "zonedDateTime",
 			"zonedStamp", "string" })
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
@@ -167,6 +168,17 @@ class LmdbNativePackedFilterTest {
 				con.begin();
 				for (var p : List.of(left, right)) {
 					var literals = switch (family) {
+					case "boolean" -> List.of(VF.createLiteral(false), VF.createLiteral(true));
+					case "integerDecimal", "decimalInteger" -> {
+						boolean integer = family.equals("integerDecimal") == p.equals(left);
+						yield integer
+								? List.of(VF.createLiteral(-(1L << 55)), VF.createLiteral(-1),
+										VF.createLiteral(0), VF.createLiteral(1), VF.createLiteral((1L << 55) - 1))
+								: List.of("-14073748835532.8", "-1.0001", "0.0", "1.00", "1.0001", "14073748835532.7")
+										.stream()
+										.map(x -> VF.createLiteral(new BigDecimal(x)))
+										.toList();
+					}
 					case "decimal" -> List.of(VF.createLiteral(new BigDecimal("-987654321.1")),
 							VF.createLiteral(new BigDecimal("1.2")), VF.createLiteral(new BigDecimal("1.2000")),
 							VF.createLiteral(new BigDecimal("1.1999")));
@@ -274,6 +286,8 @@ class LmdbNativePackedFilterTest {
 				}
 			}
 			var exception = switch (family) {
+			case "boolean" -> VF.createLiteral("invalid", CoreDatatype.XSD.BOOLEAN);
+			case "integerDecimal", "decimalInteger" -> VF.createLiteral(new BigDecimal("1.00001"));
 			case "decimal" -> VF.createLiteral(new BigDecimal("1.20001"));
 			case "float" -> VF.createLiteral(1.0);
 			case "double", "floatDouble" -> VF.createLiteral(-0.0);

@@ -108,18 +108,21 @@ final class KernelScalar {
 				return LmdbNativeExpressionOps.compareDoubleValues(floatingValue(firstType, first),
 						floatingValue(secondType, second), op);
 			}
-			return LmdbNativeExpressionOps.compareOrdering(Long.compare(key(first), key(second)), op);
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(key(firstType, first), key(secondType, second)),
+					op);
 		}
 
-		private long key(long id) {
+		private long key(int type, long id) {
 			if (normalizeZones) {
 				return KernelRuntime.packedEpochMillis(id);
 			}
-			return switch (firstType) {
-			case ValueIds.T_ORD_INTEGER -> ValueIds.getValue(id);
+			return switch (type) {
+			case ValueIds.T_BOOLEAN -> ValueIds.getValue(id);
+			case ValueIds.T_ORD_INTEGER -> scales == 0 ? ValueIds.getValue(id)
+					: PackedDecimal.integerKey(scales, id);
 			case ValueIds.T_DECIMAL -> PackedDecimal.orderKey(scales, id);
 			case ValueIds.T_SHORTSTRING -> stringKey(op, id);
-			default -> LmdbNativePackedCalendar.orderKey(firstType, ValueIds.getValue(id));
+			default -> LmdbNativePackedCalendar.orderKey(type, ValueIds.getValue(id));
 			};
 		}
 
@@ -137,6 +140,9 @@ final class KernelScalar {
 		private String operand(int type, String id) {
 			if (normalizeZones) {
 				return "KernelRuntime.packedEpochMillis(" + id + ")";
+			}
+			if (type == ValueIds.T_ORD_INTEGER && scales != 0) {
+				return PackedDecimal.integerExpression(scales, id);
 			}
 			return type == ValueIds.T_DECIMAL ? PackedDecimal.coefficient(scales, id) : javaOperand(type, op, id);
 		}
@@ -343,6 +349,22 @@ final class KernelScalar {
 	/** Compare at the largest proven scale without changing the ID or its observable lexical scale. */
 	record PackedDecimal(int scales, CompareOp op, int index) implements PackedExpression {
 		private static final int[] POWERS = { 1, 10, 100, 1000, 10000 };
+
+		// Only for comparison with a packed decimal. Its signed 48-bit coefficient is strictly
+		// inside these sentinels at every supported scale. Multiplying either by 10^4 fits a long.
+		private static final long LIMIT = 1L << 48;
+
+		private static long integerKey(int scales, long id) {
+			long integer = ValueIds.orderedIntegerValue(id);
+			int target = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales);
+			return Math.max(-LIMIT, Math.min(LIMIT, integer)) * POWERS[target];
+		}
+
+		private static String integerExpression(int scales, String id) {
+			String integer = "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)";
+			int target = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales);
+			return "(Math.max(-" + LIMIT + "L, Math.min(" + LIMIT + "L, " + integer + ")) * " + POWERS[target] + "L)";
+		}
 
 		static boolean matches(int scales, CompareOp op, long id, long threshold) {
 			return LmdbNativeExpressionOps.compareOrdering(Long.compare(orderKey(scales, id), threshold), op);
