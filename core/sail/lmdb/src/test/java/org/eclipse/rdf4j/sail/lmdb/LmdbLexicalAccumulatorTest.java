@@ -365,6 +365,28 @@ class LmdbLexicalAccumulatorTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	private static long[] collectCandidates(LmdbTrigramIndex index, String needle) {
+		long[] small = index.candidates(needle, true);
+		if (small != null) {
+			return small;
+		}
+		var stream = index.candidateBatches(needle, true, null);
+		if (stream == null) {
+			return null;
+		}
+		long[] batch = new long[4096];
+		long[] result = new long[4096];
+		int size = 0;
+		int n;
+		while ((n = stream.applyAsInt(batch)) != 0) {
+			assertTrue(n > 0 && n <= result.length - size);
+			System.arraycopy(batch, 0, result, size, n);
+			size += n;
+		}
+		Arrays.sort(result, 0, size);
+		return Arrays.copyOf(result, size);
+	}
+
 	@Test
 	void longSearchUsesIndependentAnchorsAfterAllTriplesOverflow() {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
@@ -383,14 +405,14 @@ class LmdbLexicalAccumulatorTest {
 				merged.merge(two);
 			}
 			assertNull(merged.candidates("hel", true));
-			assertArrayEquals(new long[] { 9 }, merged.candidates("helmet", true));
-			assertArrayEquals(new long[] { Long.MIN_VALUE + 9, 9 }, merged.candidates("winter", true));
+			assertArrayEquals(new long[] { 9 }, collectCandidates(merged, "helmet"));
+			assertArrayEquals(new long[] { Long.MIN_VALUE + 9, 9 }, collectCandidates(merged, "winter"));
 			assertArrayEquals(new long[0], merged.candidates("zzzxxx", true));
 			try (var copy = LmdbTrigramIndex.create(account)) {
 				copy.merge(merged);
 				copy.add(265, "HELMET".toCharArray(), 6, 1);
-				assertArrayEquals(new long[] { 9, 265 }, copy.candidates("helmet", true));
-				assertArrayEquals(new long[] { 9 }, merged.candidates("helmet", true));
+				assertArrayEquals(new long[] { 9, 265 }, collectCandidates(copy, "helmet"));
+				assertArrayEquals(new long[] { 9 }, collectCandidates(merged, "helmet"));
 			}
 		}
 		assertEquals(0, account.totalChargedBytes());
@@ -443,19 +465,19 @@ class LmdbLexicalAccumulatorTest {
 					first.add(1L + i * grams.length + g, label, label.length, 1);
 				}
 			}
-			assertArrayEquals(new long[0], first.candidates("helmet", true));
+			assertArrayEquals(new long[0], collectCandidates(first, "helmet"));
 			// Both IDs satisfy every gram, but only one passes the complete expression.
 			char[] separated = "hel elm lme met".toCharArray();
 			first.add(20000, separated, separated.length, 1);
-			assertArrayEquals(new long[] { 20000 }, first.candidates("helmet", true));
+			assertArrayEquals(new long[] { 20000 }, collectCandidates(first, "helmet"));
 			second.add(20001, "HelMet".toCharArray(), 6, 3);
 			merged.merge(first);
 			merged.merge(second);
 			// The 4,097th ID in every list must survive intersection even when the result
 			// of enumerating an individual gram would exceed the consumer's workspace.
-			assertArrayEquals(new long[] { 20000, 20001 }, merged.candidates("helmet", true));
-			assertArrayEquals(new long[] { 20000 }, first.candidates("helmet", true));
-			assertArrayEquals(new long[] { 20001 }, second.candidates("helmet", true));
+			assertArrayEquals(new long[] { 20000, 20001 }, collectCandidates(merged, "helmet"));
+			assertArrayEquals(new long[] { 20000 }, collectCandidates(first, "helmet"));
+			assertArrayEquals(new long[] { 20001 }, collectCandidates(second, "helmet"));
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}
@@ -474,10 +496,10 @@ class LmdbLexicalAccumulatorTest {
 					base.add(Long.MIN_VALUE + ((long) i << 32) + g + 1, label, label.length, 1);
 				}
 			}
-			assertArrayEquals(new long[0], base.candidates("helmet", true));
+			assertArrayEquals(new long[0], collectCandidates(base, "helmet"));
 			base.add(65535, "HeLmEt".toCharArray(), 6, 2);
 			base.add(65536, "HELMET".toCharArray(), 6, 3);
-			assertArrayEquals(new long[] { 65535, 65536 }, base.candidates("helmet", true));
+			assertArrayEquals(new long[] { 65535, 65536 }, collectCandidates(base, "helmet"));
 			changed.merge(base);
 			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
 			try {
@@ -486,8 +508,8 @@ class LmdbLexicalAccumulatorTest {
 				account.clearRefusalForTest();
 			}
 			// No complete anchor remains in the new generation. The old snapshot still owns its lists.
-			assertNull(changed.candidates("helmet", true));
-			assertArrayEquals(new long[] { 65535, 65536 }, base.candidates("helmet", true));
+			assertNull(collectCandidates(changed, "helmet"));
+			assertArrayEquals(new long[] { 65535, 65536 }, collectCandidates(base, "helmet"));
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}
@@ -514,14 +536,14 @@ class LmdbLexicalAccumulatorTest {
 				right.add(300, "HELM".toCharArray(), 4, 1);
 				merged.merge(left);
 				merged.merge(right);
-				assertArrayEquals(new long[] { 300, inside }, right.candidates("helm", true));
+				assertArrayEquals(new long[] { 300, inside }, collectCandidates(right, "helm"));
 			}
-			assertArrayEquals(new long[] { 7, 300, inside }, merged.candidates("helm", true));
+			assertArrayEquals(new long[] { 7, 300, inside }, collectCandidates(merged, "helm"));
 			try (var folded = LmdbTrigramIndex.create(account)) {
 				folded.merge(merged);
 				folded.add(400, "hELm".toCharArray(), 4, 1);
-				assertArrayEquals(new long[] { 7, 300, 400, inside }, folded.candidates("helm", true));
-				assertArrayEquals(new long[] { 7, 300, inside }, merged.candidates("helm", true));
+				assertArrayEquals(new long[] { 7, 300, 400, inside }, collectCandidates(folded, "helm"));
+				assertArrayEquals(new long[] { 7, 300, inside }, collectCandidates(merged, "helm"));
 			}
 		}
 		assertEquals(0, account.totalChargedBytes());

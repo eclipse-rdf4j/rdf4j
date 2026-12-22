@@ -411,23 +411,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				break;
 			}
 		}
-		if (size < 0) {
-			var batches = candidateBatches(needle, lower, null);
-			if (batches == null) {
-				return null;
-			}
-			size = 0;
-			int n;
-			while ((n = batches.applyAsInt(next)) != 0) {
-				if (n < 0 || n > POSTING_LIMIT - size) {
-					return null;
-				}
-				System.arraycopy(next, 0, result, size, n);
-				size += n;
-			}
-			Arrays.sort(result, 0, size);
-		}
-		return Arrays.copyOf(result, size);
+		// Leave sealed intersections to the caller's cancellable stream. Probing for a small
+		// result here would scan the postings twice whenever the first batch overflows.
+		return size < 0 ? null : Arrays.copyOf(result, size);
 	}
 
 	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint) {

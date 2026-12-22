@@ -121,6 +121,40 @@ class LmdbAdjacencyPredicateFastPathTest {
 	}
 
 	@Test
+	void sealedIntersectionOnlyRunsInCancellableStream() {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (Fixture fixture = new Fixture();
+				var summary = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
+				var historical = fixture.view(2L, fixture.tombstone(1L, Q, incoming),
+						fixture.tombstone(3L, P, incoming));
+				var view = fixture.store.adjacency(historical, P, false, true)) {
+			summary.enableTrigrams(account);
+			int id = 1;
+			for (String gram : List.of("hel", "elm", "lme", "met")) {
+				char[] text = gram.toCharArray();
+				for (int i = 0; i < 4096; i++) {
+					summary.add(ValueIds.createId(ValueIds.T_LITERAL, id++), text, text.length, text.length, 1);
+				}
+			}
+			long match = ValueIds.createId(ValueIds.T_LITERAL, id);
+			summary.add(match, "Helmet".toCharArray(), 6, 6, 1);
+			when(fixture.base.characters(0, incoming)).thenReturn(summary);
+			// Even a one-ID intersection would require walking sealed blocks without a checkpoint here.
+			assertThat(view.lexicalCandidates("helmet", true)).isNull();
+			var checked = new AtomicBoolean();
+			var stream = view.lexicalCandidateBatches("helmet", true, () -> checked.set(true));
+			assertThat(stream).isNotNull();
+			long[] ids = new long[4096];
+			assertThat(stream.applyAsInt(ids)).isOne();
+			assertThat(ids[0]).isEqualTo(match);
+			assertThat(stream.applyAsInt(ids)).isZero();
+			assertThat(checked).isTrue();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void decodedPartitionKeepsStreamingSearchAfterPromotion() {
 		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
