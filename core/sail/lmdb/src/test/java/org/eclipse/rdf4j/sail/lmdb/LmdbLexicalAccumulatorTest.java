@@ -1119,6 +1119,46 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void multiplicityChangePreservesPinnedLongPostings(@TempDir File dir) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long id = store.storeValue(store.createLiteral("comet across the night sky", "en"));
+			store.commit();
+			long key = ((long) 'c' << 42 | (long) 'o' << 21 | 'm') + 1;
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false);
+					var original = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+				original.enableTrigrams(account);
+				worker.collectCharacters(original);
+				worker.reset();
+				assertTrue(worker.accept(id, 4));
+				worker.collectCharacters(null);
+				assertTrue(original.anchorBytes() > 0);
+				try (var copy = original.copyForFold(account)) {
+					assertTrue(worker.reweightPredicate(id, 3, null, copy));
+					assertEquals(7, copy.trigram(key));
+					assertEquals(original.anchorBytes(), copy.anchorBytes());
+					assertTrue(worker.reweightPredicate(id, -2, null, copy));
+					assertEquals(5, copy.trigram(key));
+					assertEquals(4, original.trigram(key));
+					for (var generation : new LmdbCharacterSummary[] { original, copy }) {
+						long[] ids = new long[2];
+						var postings = generation.candidateBatches("comet", true, null);
+						assertEquals(1, postings.applyAsInt(ids));
+						assertEquals(id, ids[0]);
+						assertEquals(0, postings.applyAsInt(ids));
+					}
+				}
+			}
+		} finally {
+			store.close();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void foldKeepsSaturatedPageWeightsUnknownAndHistogramExact(@TempDir File dir) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(2048);
 		var store = newDictionary(dir);

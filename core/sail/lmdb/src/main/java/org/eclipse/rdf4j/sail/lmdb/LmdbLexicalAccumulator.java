@@ -172,7 +172,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			return false;
 		}
 		if (summary != null) {
-			summary.add(lastId, current, units, points, delta);
+			summary.reweight(current, units, points, delta);
 		}
 		return true;
 	}

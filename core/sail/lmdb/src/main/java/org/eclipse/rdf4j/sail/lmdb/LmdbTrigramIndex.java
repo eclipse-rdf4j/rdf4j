@@ -231,10 +231,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	void add(long id, char[] text, int units, long delta) {
+		adjust(id, text, units, delta, delta > 0);
+	}
+
+	void adjust(long id, char[] text, int units, long delta, boolean recordId) {
 		if (units < 2 || delta == 0) {
 			return;
 		}
-		if (delta > 0 && (units >= 5 || hasHanPair(text, units))) {
+		if (recordId && (units >= 5 || hasHanPair(text, units))) {
 			anchors = anchors.writable();
 			anchors.add(id, text, units);
 		}
@@ -253,37 +257,37 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			int last = letter(c);
 			if (first >= 0 && last >= 0) {
 				if (second >= 0) {
-					mark((first * letters + second) * letters + last, id, delta);
+					mark((first * letters + second) * letters + last, id, delta, recordId);
 				}
 				if (prev != '\n' && prev != '\r' && prev != 0x85 && prev != 0x2028 && prev != 0x2029) {
-					mark(literals + first * letters + last, 0, delta);
+					mark(literals + first * letters + last, 0, delta, recordId);
 				}
 			}
 			first = second;
 			second = last;
 			int right = folded(c);
 			if ((left | mid | right) >= 0) {
-				mark(foldedBase + (left * foldedWidth + mid) * foldedWidth + right, id, delta);
+				mark(foldedBase + (left * foldedWidth + mid) * foldedWidth + right, id, delta, recordId);
 			}
-			if (delta > 0) {
+			if (recordId) {
 				// Three positional projections retain the two known scalars. Unlike regex dot,
 				// the omitted scalar may also be a line terminator or an indexed letter.
 				if (left != BEFORE_START) {
 					if ((left | mid) >= 0) {
-						mark(pair(0, left, mid), id, 1);
+						mark(pair(0, left, mid), id, 1, true);
 					}
 					if ((left | right) >= 0) {
-						mark(pair(1, left, right), id, 1);
+						mark(pair(1, left, right), id, 1, true);
 					}
 					if ((mid | right) >= 0) {
-						mark(pair(2, mid, right), id, 1);
+						mark(pair(2, mid, right), id, 1, true);
 					}
 				}
 			}
-			if (delta > 0 && prev >= 128 && asciiPair(left, right)) {
+			if (recordId && prev >= 128 && asciiPair(left, right)) {
 				int position = mixed(left, prev, right);
 				if (position >= 0) {
-					mark(position, id, 1);
+					mark(position, id, 1, true);
 				}
 			}
 			prev = c;
@@ -557,7 +561,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
-	private void mark(int index, long id, long delta) {
+	private void mark(int index, long id, long delta, boolean recordId) {
 		int slot = index & (WIDTH - 1);
 		int page = index >>> SHIFT;
 		if (index >= wildcardBase && blocks[page] != null && blocks[page].sizes[slot] < 0) {
@@ -574,14 +578,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			block.counts[slot] += delta;
 		}
 		if (index >= foldedBase) {
-			if (delta > 0 && block.sizes[slot] >= 0) {
+			if (recordId && block.sizes[slot] >= 0) {
 				block.record(slot, id, index < wildcardBase ? batchLimit : 1);
 			}
 			return;
 		}
 		if (block.counts[slot] == 0) {
 			block.sizes[slot] = 0;
-		} else if (delta > 0) {
+		} else if (recordId) {
 			block.record(slot, id, 0);
 		}
 	}
