@@ -461,6 +461,9 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 		var english = VF.createLiteral("🌲abc", "en-gb");
 		int in = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		try (var writer = repository.getConnection()) {
+			// This is the uncontended repair case. Startup queries also access the dictionary
+			// and may still be running when the first connection is returned.
+			assertThat(store.awaitQueryWarmup(Duration.ofSeconds(20))).as("startup query completion").isTrue();
 			// Delete by physical neighbor ID. Transaction insertion order need not match the stored order.
 			writer.begin();
 			for (int i = 0; i < subjects; i++) {
@@ -479,6 +482,8 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 			try (var pinned = direct.acquire(backing.getTripleStore().getDataRevision())) {
 				var old = pinned.state().base();
 				long ordinal = old.bindPredicate(id);
+				assertThat(old.languages(ordinal, in)).as("language coverage before tail removal").isNotNull();
+				assertThat(old.languages(ordinal, in).count("en-gb")).isEqualTo(subjects);
 				var initial = old.keyDomain(ordinal, in);
 				assertThat(initial.pageCount()).isGreaterThan(1);
 				var tail = initial.pageCursor(initial.pageCount() - 1, initial.pageCount());
