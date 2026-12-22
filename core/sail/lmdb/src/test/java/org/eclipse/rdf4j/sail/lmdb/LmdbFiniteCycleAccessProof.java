@@ -21,6 +21,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -94,7 +95,8 @@ public final class LmdbFiniteCycleAccessProof {
 					+ "\nselectedDomains=" + finiteDomains(selected) + "\nmapped=" + mapped(selected));
 			assertMandatoryDomainsRetained(expectedDomains, finiteDomains(selected));
 			assertTrue(mapped(selected),
-					"the actual selected tree needs READY mapped evidence and no V1/whole-session replay");
+					() -> "the actual selected tree needs READY mapped evidence and no V1/whole-session replay: "
+							+ estimateEvidence(selected));
 			owner.assertStable(dataset);
 			Prepared chosen = prepare(store, plain, observed, selected, evidenceDirectory, "selected");
 			Prepared control = includeBroadControl
@@ -349,7 +351,7 @@ public final class LmdbFiniteCycleAccessProof {
 				String disposition = node.getStringMetricPlanned("plannedFrontierDisposition");
 				ready[0] |= "ready".equals(node.getStringMetricPlanned("plannedFrontierStatus"))
 						&& "mapped_statistics".equals(node.getStringMetricPlanned("plannedFrontierDisposition"))
-						&& source != null && source.startsWith("frontier-v2-")
+						&& mappedSource(source)
 						&& node.getDoubleMetricPlanned("plannedFrontierGenerationId") > 0.0d;
 				invalid[0] |= "whole-session-failure"
 						.equals(node.getStringMetricPlanned("optimizer.frontierSessionFallbackDisposition"))
@@ -362,6 +364,36 @@ public final class LmdbFiniteCycleAccessProof {
 			}
 		});
 		return ready[0] && !invalid[0];
+	}
+
+	/**
+	 * A source can name two estimates joined by "+". The one in front can be the exact count of every binding of a
+	 * small domain, which is stronger than the sampled Frontier estimate it replaces.
+	 */
+	private static boolean mappedSource(String source) {
+		return source != null && Arrays.stream(source.split("\\+"))
+				.anyMatch(part -> part.startsWith("frontier-v2-")
+						|| LmdbPackedCostModel.FINITE_DOMAIN_EXACT_SOURCE.equals(part));
+	}
+
+	private static List<String> estimateEvidence(TupleExpr tree) {
+		List<String> result = new ArrayList<>();
+		tree.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (node instanceof TupleExpr) {
+					result.add(node.getClass().getSimpleName()
+							+ ":source=" + node.getStringMetricPlanned("plannedEstimateSource")
+							+ ":status=" + node.getStringMetricPlanned("plannedFrontierStatus")
+							+ ":disposition=" + node.getStringMetricPlanned("plannedFrontierDisposition")
+							+ ":generation=" + node.getDoubleMetricPlanned("plannedFrontierGenerationId")
+							+ ":fallback="
+							+ node.getStringMetricPlanned("optimizer.frontierSessionFallbackDisposition"));
+				}
+				node.visitChildren(this);
+			}
+		});
+		return result;
 	}
 
 	private static List<String> algorithms(TupleExpr tree) {

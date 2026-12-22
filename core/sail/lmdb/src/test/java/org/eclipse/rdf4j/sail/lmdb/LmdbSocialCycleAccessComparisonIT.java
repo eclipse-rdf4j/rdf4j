@@ -596,6 +596,11 @@ class LmdbSocialCycleAccessComparisonIT {
 	}
 
 	private static final class ProbeState extends ThemeQueryPlanRunBenchmark.BaseState {
+		ProbeState() {
+			// The bounds describe index lookups per pattern. The native engine does not report counters per pattern.
+			nativeEvaluationEnabled = false;
+		}
+
 		LmdbBenchmarkQueryPlan selected() {
 			return LmdbBenchmarkQueryPlan.prepare(store, connection, query, 60, true,
 					RuntimeTelemetryMode.SAMPLED_FULL);

@@ -170,12 +170,15 @@ class LmdbPharmaNativeRegressionInvestigationIT {
 	}
 
 	private static void assertEvidence(QueryEvidence evidence) {
-		assertFalse(evidence.storeState().supportsJoinEstimation(),
-				evidence.label() + " unexpectedly supports join estimation");
+		// Without Frontier the cost model still counts rows in the store's own indexes, so it can estimate joins.
+		assertTrue(evidence.storeState().supportsJoinEstimation(),
+				evidence.label() + " should estimate joins from the store's indexes");
 		assertEquals(FrontierStatisticsAvailability.NO_GENERATION, evidence.storeState().frontierAvailability(),
 				evidence.label() + " should run with Frontier disabled");
-		assertFalse(evidence.storeState().optimizerPipelineClass().contains("LmdbQueryOptimizerPipeline"),
-				evidence.label() + " should not use the LMDB optimizer pipeline");
+		assertEquals("<factory-default>", evidence.storeState().optimizerPipelineClass(),
+				evidence.label() + " should leave the choice of pipeline to the factory");
+		assertTrue(evidence.optimized().explanation().contains("plannerId=lmdb-packed-cascades"),
+				evidence.label() + " should be planned by the packed planner");
 		assertNoFrontierPlannerMarkers(evidence);
 		assertFiniteAnchorPlan(evidence);
 		assertNativePhysicalPlanDoesNotStartFromClinicalTrial(evidence);

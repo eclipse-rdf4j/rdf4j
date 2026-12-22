@@ -647,6 +647,19 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		}
 	}
 
+	/**
+	 * A REDUCED that takes the place of a DISTINCT gets the planned metrics of that node, but not its feedback
+	 * contract: it can emit rows that the DISTINCT removes. The population record of the DISTINCT has no owner there
+	 * and is removed.
+	 */
+	static void dropUnownedPopulationRecord(TupleExpr node) {
+		if (node.getRuntimeFeedbackContract() == null
+				&& node.getStringMetricPlanned(LmdbRuntimeFeedbackDescriptor.SEMANTIC_POPULATION_STATUS) != null) {
+			clearMappedPopulationRecord(node);
+			node.setStringMetricPlanned(LmdbRuntimeFeedbackDescriptor.SEMANTIC_POPULATION_STATUS, "unavailable");
+		}
+	}
+
 	private static void invalidateUnprovedLocalFeedback(TupleExpr node) {
 		clearMappedPopulationRecord(node);
 		node.setResultSizeEstimate(-1.0d);

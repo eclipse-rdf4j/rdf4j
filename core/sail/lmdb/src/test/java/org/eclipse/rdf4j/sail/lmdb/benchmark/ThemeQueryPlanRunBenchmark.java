@@ -268,6 +268,12 @@ public class ThemeQueryPlanRunBenchmark {
 		/** Negative leaves the deprecated V1 query-memory setting absent so V2 uses its global heap default. */
 		public long frontierHeapBudgetBytes = -1L;
 
+		/**
+		 * Not a benchmark parameter: a test that counts index accesses needs the ordinary evaluator, which reports
+		 * them.
+		 */
+		protected boolean nativeEvaluationEnabled = true;
+
 //		@Param({ QUERY_VARIANT_FILTER })
 		public String queryVariant;
 
@@ -503,6 +509,7 @@ public class ThemeQueryPlanRunBenchmark {
 
 		private LmdbStoreConfig createStoreConfig() {
 			LmdbStoreConfig config = ConfigUtil.createConfig();
+			config.setNativeEvaluationEnabled(nativeEvaluationEnabled);
 			config.setSketchEstimatorEvidenceMode("snapshot-only");
 			config.setOptimizerSamplingMaxMillis(OPTIMIZATION_TIMEOUT_MILLIS);
 			if (frontierHeapBudgetBytes >= 0L) {

@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -24,14 +25,18 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -40,6 +45,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.CascadesPlanningException;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.junit.jupiter.api.Test;
 
 class LmdbCascadesRootMetadataInstallationTest {
@@ -297,6 +303,54 @@ class LmdbCascadesRootMetadataInstallationTest {
 		assertSame(original, LmdbCascadesOptimizer.replaceRoot(original, original));
 		assertSame(original, LmdbCascadesOptimizer.replaceRoot(original, null));
 		assertSame(contract, original.getRuntimeFeedbackContract());
+	}
+
+	@Test
+	void reducedThatReplacesADistinctDropsThePopulationRecordOfTheDistinct() {
+		Distinct distinct = new Distinct(orderedProjection());
+		stampRefusal(distinct);
+		distinct.setStringMetricPlanned("optimizer.cascadesApplied", "true");
+		QueryRoot root = new QueryRoot(distinct);
+
+		finalizeOrderAndLimit(root);
+
+		Reduced reduced = assertInstanceOf(Reduced.class, root.getArg());
+		assertNull(reduced.getRuntimeFeedbackContract(), "REDUCED can emit rows that DISTINCT removes");
+		assertNull(reduced.getStringMetricPlanned(DISPOSITION),
+				"A population record without its contract cannot be authenticated");
+		assertNull(reduced.getStringMetricPlanned("optimizer.frontierMappedSessionRefusalReason"));
+		assertEquals(-1.0d, reduced.getDoubleMetricPlanned(GENERATION));
+		assertEquals("unavailable",
+				reduced.getStringMetricPlanned(LmdbRuntimeFeedbackDescriptor.SEMANTIC_POPULATION_STATUS));
+		assertFalse(LmdbRuntimeFeedbackDescriptor.allowsFeedback(reduced, RuntimeFeedbackContract.ADMIT_LOGICAL));
+		assertEquals("true", reduced.getStringMetricPlanned("optimizer.cascadesApplied"),
+				"The planner diagnostics of the replaced root stay on the new one");
+		assertEquals(19L, reduced.getLongMetricPlanned("selected-long"));
+	}
+
+	@Test
+	void reducedWithItsOwnContractKeepsItsPopulationRecord() {
+		Reduced reduced = new Reduced(orderedProjection());
+		RuntimeFeedbackContract contract = stampRefusal(reduced);
+		QueryRoot root = new QueryRoot(reduced);
+
+		finalizeOrderAndLimit(root);
+
+		assertSame(reduced, root.getArg());
+		assertSame(contract, reduced.getRuntimeFeedbackContract());
+		assertEquals("population-refused", reduced.getStringMetricPlanned(DISPOSITION));
+		assertEquals(17.0d, reduced.getDoubleMetricPlanned(GENERATION));
+		assertEquals(3.0d, reduced.getResultSizeEstimate());
+	}
+
+	private static void finalizeOrderAndLimit(QueryRoot root) {
+		LmdbQueryOptimizerPipeline.finalizeOrderAndLimit(root, null, EmptyBindingSet.getInstance(), null, false,
+				LmdbQueryOptimizerPipeline.Finalization.NATIVE);
+	}
+
+	private static Projection orderedProjection() {
+		return new Projection(new Order(storage(), new OrderElem(Var.of("s"))),
+				new ProjectionElemList(new ProjectionElem("s"), new ProjectionElem("o")));
 	}
 
 	private static ValueConstant literal(boolean value) {

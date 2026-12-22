@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
@@ -554,6 +555,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		} finally {
 			LmdbPlanningWallClockCuts.endPlanning();
 		}
+		dropUnownedReducedRecords(tupleExpr);
 		annotatePipelineCacheHit(tupleExpr, false);
 		return tupleExpr;
 	}
@@ -562,8 +564,19 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		if (tupleExpr != null) {
 			StandardQueryOptimizerPipeline.getFilterInValuesOptimizer().optimize(tupleExpr, dataset, bindings);
 			ORDER_LIMIT_OPTIMIZER.optimize(tupleExpr, dataset, bindings);
+			dropUnownedReducedRecords(tupleExpr);
 		}
 		return tupleExpr;
+	}
+
+	private static void dropUnownedReducedRecords(TupleExpr tupleExpr) {
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Reduced node) {
+				LmdbCascadesOptimizer.dropUnownedPopulationRecord(node);
+				super.meet(node);
+			}
+		});
 	}
 
 	static TupleExpr finalizeOrderAndLimit(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings,
@@ -574,6 +587,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 			for (QueryOptimizer optimizer : optimizers) {
 				optimizer.optimize(tupleExpr, dataset, optimizerInputBindings(optimizer, bindings));
 			}
+			dropUnownedReducedRecords(tupleExpr);
 		}
 		return tupleExpr;
 	}

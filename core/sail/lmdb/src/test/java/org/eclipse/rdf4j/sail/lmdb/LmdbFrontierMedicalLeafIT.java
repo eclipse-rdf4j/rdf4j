@@ -74,12 +74,15 @@ class LmdbFrontierMedicalLeafIT {
 
 	private static final class MedicalState extends ThemeQueryPlanRunBenchmark.BaseState {
 
+		/** The theme data is in a named graph, and exactRows counts the statements of every graph. */
+		private static final LmdbFrontierReadPopulation POPULATION = LmdbFrontierReadPopulation.STORE_DEFAULTS;
+
 		private FrontierLeafEstimate estimate(Literal date) {
 			LmdbEstimatorRuntime runtime = runtime();
 			StatementPattern pattern = new StatementPattern(
 					Var.of("encounter"), Var.of("recordedOn", RECORDED_ON), Var.of("date", date));
 			FrontierLeafProbe probe = LmdbFrontierProbeFactory.probeForLineage(
-					runtime.valueStore(), pattern, FrontierLeafProbe.EXPLICIT);
+					runtime.valueStore(), pattern, FrontierLeafProbe.EXPLICIT, POPULATION);
 			assertNotNull(probe);
 			assertNotNull(runtime.statisticsService());
 			return runtime.statisticsService().estimateLeafCurrent(probe);
@@ -90,12 +93,12 @@ class LmdbFrontierMedicalLeafIT {
 			StatementPattern predicatePattern = new StatementPattern(
 					Var.of("encounter"), Var.of("recordedOn", RECORDED_ON), Var.of("date"));
 			FrontierLeafProbe predicateProbe = LmdbFrontierProbeFactory.probeForLineage(
-					runtime.valueStore(), predicatePattern, FrontierLeafProbe.EXPLICIT);
+					runtime.valueStore(), predicatePattern, FrontierLeafProbe.EXPLICIT, POPULATION);
 			assertNotNull(predicateProbe);
 			StatementPattern objectPattern = new StatementPattern(
 					Var.of("encounter"), Var.of("recordedOn"), Var.of("date", Values.literal("2024-01-01", XSD.DATE)));
 			FrontierLeafProbe objectProbe = LmdbFrontierProbeFactory.probeForLineage(
-					runtime.valueStore(), objectPattern, FrontierLeafProbe.EXPLICIT);
+					runtime.valueStore(), objectPattern, FrontierLeafProbe.EXPLICIT, POPULATION);
 			assertNotNull(objectProbe);
 			FrontierLeafEstimate predicateRows = runtime.statisticsService().estimateLeafCurrent(predicateProbe);
 			FrontierLeafEstimate objectRows = runtime.statisticsService().estimateLeafCurrent(objectProbe);

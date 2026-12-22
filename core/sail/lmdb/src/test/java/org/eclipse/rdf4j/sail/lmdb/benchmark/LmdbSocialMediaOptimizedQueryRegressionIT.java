@@ -43,6 +43,7 @@ class LmdbSocialMediaOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.SOCIAL_MEDIA.name();
 		state.z_queryIndex = 9;
+		state.useOrdinaryEvaluator();
 
 		state.loadSelectedThemeOnly = true;
 		state.rebuildStoreBeforeSetup = true;
@@ -114,6 +115,7 @@ class LmdbSocialMediaOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.SOCIAL_MEDIA.name();
 		state.z_queryIndex = 10;
+		state.useOrdinaryEvaluator();
 
 		state.loadSelectedThemeOnly = true;
 		state.rebuildStoreBeforeSetup = true;
@@ -185,6 +187,14 @@ class LmdbSocialMediaOptimizedQueryRegressionIT {
 	}
 
 	private static final class RunQueryPlanState extends ThemeQueryPlanRunBenchmark.BaseState {
+
+		/**
+		 * The access proof counts the reads of an observing triple source. The native engine runs the plain plan but
+		 * not the observed one, so the two executions could not be compared.
+		 */
+		private void useOrdinaryEvaluator() {
+			nativeEvaluationEnabled = false;
+		}
 
 		private PlanSnapshot planSnapshot() {
 			return planSnapshot(query);

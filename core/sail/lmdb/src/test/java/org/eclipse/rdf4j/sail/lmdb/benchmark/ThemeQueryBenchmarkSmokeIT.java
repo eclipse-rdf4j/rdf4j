@@ -57,6 +57,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 import org.openjdk.jmh.annotations.Fork;
 
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
@@ -244,7 +245,10 @@ class ThemeQueryBenchmarkSmokeIT {
 		}
 	}
 
+	// The test asks which of two costed alternatives is cheaper. The default AUTO search stops on the clock and can
+	// publish its first plan before the VALUES alternative has a price.
 	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	void medicalQ7FilterInBenchmarkPlanKeepsValuesLookupWithSelectiveAntiFilter() throws Exception {
 		ThemeQueryBenchmark benchmark = newBenchmark(Theme.MEDICAL_RECORDS, 7);
 		benchmark.setup();
@@ -401,13 +405,17 @@ class ThemeQueryBenchmarkSmokeIT {
 				StatementPattern handledByPattern = findPatternByLabel(optimized, MEDICAL_HANDLED_BY_LABEL);
 				// Both lookups carry a cost for their position. The selective recordedOn date filter leads the join,
 				// so the type lookup is a bound probe rather than the scan it used to be; handledBy still follows it
-				// with ?enc bound, which keeps its cost below its unbound row estimate.
+				// with ?enc bound. The cost of a pattern covers all its lookups, so one lookup has to cost less than
+				// the
+				// rows of the pattern; a scan would pay for them in its only invocation.
 				assertTrue(typePattern.getCostEstimate() >= 0 && handledByPattern.getCostEstimate() >= 0,
 						"Expected the reordered q2 patterns to carry costs for the reordered bindings; type="
 								+ typePattern.getCostEstimate() + ", handledBy=" + handledByPattern.getCostEstimate());
-				assertTrue(handledByPattern.getCostEstimate() < handledByPattern.getResultSizeEstimate(),
+				double lookups = handledByPattern.getDoubleMetricPlanned("plannedRepeatedInvocations");
+				assertTrue(lookups > 1.0d
+						&& handledByPattern.getCostEstimate() / lookups < handledByPattern.getResultSizeEstimate(),
 						"Expected the handledBy lookup to be costed with ?enc bound by the preceding type lookup; cost="
-								+ handledByPattern.getCostEstimate() + ", rows="
+								+ handledByPattern.getCostEstimate() + ", lookups=" + lookups + ", rows="
 								+ handledByPattern.getResultSizeEstimate());
 			} finally {
 				benchmark.tearDown();

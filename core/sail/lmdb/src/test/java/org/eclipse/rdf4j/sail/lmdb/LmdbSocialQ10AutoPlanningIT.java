@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -49,7 +50,8 @@ import org.junit.jupiter.api.io.TempDir;
  * SOCIAL_MEDIA q10 in the default (auto) mode on the theme data, with the theme benchmark's planning configuration. Its
  * written-order region contains a dependent candidate whose right-side work is legitimately unknown once the bounded
  * search stops inside a nested contextual costing. Cascades must keep that candidate unpriced and still install its own
- * plan; it must never fall back to the pipeline plan because an unknown price reached the reopen arithmetic.
+ * plan; it must never fall back to the pipeline plan because an unknown price reached the reopen arithmetic. The
+ * installed plan itself has a price: the unknown candidate shows in the comparison, which stays incomplete.
  */
 class LmdbSocialQ10AutoPlanningIT {
 	private static final String MODE = "rdf4j.optimizer.lmdb.cascades.mode";
@@ -105,10 +107,16 @@ class LmdbSocialQ10AutoPlanningIT {
 						() -> "Cascades fell back to the pipeline plan: "
 								+ root.getStringMetricPlanned("optimizer.cascadesFallbackReason"));
 				assertEquals("true", root.getStringMetricPlanned("optimizer.cascadesApplied"));
-				assertEquals("UNAVAILABLE", root.getStringMetricPlanned("optimizer.cascadesPriceAvailability"),
-						"the candidate with unknown right-side work must stay unpriced");
+				assertEquals("AVAILABLE", root.getStringMetricPlanned("optimizer.cascadesPriceAvailability"),
+						"the installed plan must have a price");
+				double objective = root.getDoubleMetricPlanned(TelemetryMetricNames.PLANNED_OBJECTIVE_SCORE);
+				assertTrue(Double.isFinite(objective) && objective >= 0.0d,
+						() -> "an unknown price must not reach the installed plan: " + objective);
 				assertEquals("UNAVAILABLE_COST",
-						root.getStringMetricPlanned("optimizer.cascadesCostComparisonCompleteness"));
+						root.getStringMetricPlanned("optimizer.cascadesCostComparisonCompleteness"),
+						() -> "the candidate with unknown right-side work must stay unpriced; completeness="
+								+ root.getStringMetricPlanned("optimizer.cascadesCompleteness") + ", limitCauses="
+								+ root.getStringMetricPlanned("optimizer.cascadesLimitCauses"));
 			}
 		} finally {
 			if (repository != null) {

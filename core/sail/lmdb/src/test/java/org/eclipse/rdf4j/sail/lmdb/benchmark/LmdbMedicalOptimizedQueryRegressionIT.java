@@ -47,6 +47,8 @@ import org.eclipse.rdf4j.queryrender.sparql.TupleExprIRRenderer;
 import org.eclipse.rdf4j.sail.lmdb.LmdbBenchmarkQueryPlan;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbMedicalOptimizedQueryRegressionIT {
 	private static final String CASCADES_MODE_PROPERTY = "rdf4j.optimizer.lmdb.cascades.mode";
@@ -60,9 +62,12 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 			"plannedInnerJoin(?:ContextualRight|Output)Rows=([0-9]+(?:\\.[0-9]+)?(?:E[+-]?[0-9]+)?)([KMB])?");
 	private static final double MAX_SAFE_CONTEXTUAL_INNER_JOIN_ROWS = 100_000_000.0d;
 
-	@Test
+	// AUTO may stop on the clock, but it has to say so. The complete search has no such way out.
+	@ParameterizedTest
+	@ValueSource(strings = { "auto", "exact" })
 	@Timeout(180)
-	void medicalQ1CompletesWithoutMultiplyingContextualFiniteLookups() throws Exception {
+	void medicalQ1CompletesWithoutMultiplyingContextualFiniteLookups(String mode) throws Exception {
+		String previousMode = System.setProperty(CASCADES_MODE_PROPERTY, mode);
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 1;
@@ -76,13 +81,23 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 			String plan = snapshot.plan();
 
 			assertAll(
-					() -> assertEquals("COMPLETE", snapshot.completeness(),
-							"MEDICAL q1 must report exact optimizer completion instead of hiding pending work\n"
-									+ plan),
+					() -> {
+						if ("exact".equals(mode)) {
+							assertEquals("COMPLETE", snapshot.completeness(),
+									"MEDICAL q1 must report exact optimizer completion instead of hiding pending work\n"
+											+ plan);
+						} else {
+							assertCompleteOrDeclaredBoundedAuto(snapshot, "MEDICAL q1");
+						}
+					},
 					() -> assertNoHugeContextualInnerJoin(plan));
 		} finally {
-			state.disableTelemetryTeardown();
-			state.tearDown();
+			try {
+				state.disableTelemetryTeardown();
+				state.tearDown();
+			} finally {
+				restoreProperty(CASCADES_MODE_PROPERTY, previousMode);
+			}
 		}
 	}
 
@@ -449,8 +464,7 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 			assertEquals(16_352L, state.evaluateCurrentQueryAndAssertExpectedResult());
 			List<TupleExpr> actual = semiAntiNodes(state.telemetryPlan());
 			assertEquals(1, actual.size());
-			assertEquals("materialized-hash", actual.getFirst().getStringMetricActual("actualSemiAntiAlgorithm"));
-			assertEquals(1L, actual.getFirst().getLongMetricActual("actualSemiAntiIteratorOpens"));
+			assertOneMaterializedBuild(actual.getFirst());
 		} finally {
 			try {
 				state.disableTelemetryTeardown();
@@ -458,6 +472,19 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 			} finally {
 				restoreProperty(CASCADES_MODE_PROPERTY, previousMode);
 			}
+		}
+	}
+
+	/** The native engine and the ordinary evaluator record the same materialized build under different names. */
+	private static void assertOneMaterializedBuild(TupleExpr semiAnti) {
+		if (semiAnti.getStringMetricActual("nativeExecutionPath") != null) {
+			assertEquals("materialized-minus/bounded-native-hash",
+					semiAnti.getStringMetricActual("nativeExecutionPath"));
+			assertEquals(1L, semiAnti.getLongMetricActual("nativeMinusIndependentBuildCount"));
+			assertEquals(0L, semiAnti.getLongMetricActual("nativeMinusSpillCount"));
+		} else {
+			assertEquals("materialized-hash", semiAnti.getStringMetricActual("actualSemiAntiAlgorithm"));
+			assertEquals(1L, semiAnti.getLongMetricActual("actualSemiAntiIteratorOpens"));
 		}
 	}
 
