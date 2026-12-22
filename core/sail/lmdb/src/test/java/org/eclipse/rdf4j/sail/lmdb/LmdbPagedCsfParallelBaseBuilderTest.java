@@ -517,6 +517,41 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	@Test
+	void sampledFeaturesLeaveRoomForUnsampledPostings() throws Exception {
+		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
+		var previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		events.start();
+		logger.addAppender(events);
+		logger.setLevel(Level.INFO);
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var index = mock(ImmutablePagedQuadCsfIndex.class);
+		var objects = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		when(index.predicateCount()).thenReturn(1);
+		when(index.keyDomain(0, 1)).thenReturn(objects);
+		when(index.keyDomain(0, 3)).thenReturn(mock(ImmutablePagedQuadCsfIndex.KeyDomain.class));
+		when(objects.keyCount()).thenReturn(1L << 20);
+		try (var coordinator = new LmdbLexicalBuildCoordinator(mock(ValueStore.LexicalBuildSnapshot.class),
+				account, 1, 0, 1, System.nanoTime())) {
+			coordinator.finish(index);
+			coordinator.install(mock(LmdbInMemoryAdjacencyIndex.class), 1);
+			String report = events.list.stream()
+					.map(ILoggingEvent::getFormattedMessage)
+					.filter(line -> line.startsWith("Adjacency lexical: "))
+					.findFirst()
+					.orElseThrow();
+			int coverage = Integer.parseInt(report.split("anchorCoverage=")[1].split("/")[0]);
+			// 64 bytes per key at full sampling. The other features do not shrink with this sample.
+			assertThat(coverage).isPositive().isLessThanOrEqualTo(LmdbLexicalAnchors.ALL / 4);
+		} finally {
+			logger.setLevel(previous);
+			logger.detachAppender(events);
+			events.stop();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void inactivePlanesHaveZeroStartAndEndTimes() {
 		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
 		var previous = logger.getLevel();

@@ -610,8 +610,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private ImmutablePagedQuadCsfIndex sealed;
 	private int anchorCoverage;
 
-	// Estimate admission once across the incoming domains. Allow for long labels, builder slack
-	// and coexistence with the merged generation. Every allocation still needs a live reservation.
+	// Forecast 64 bytes per key at full five-letter coverage. Plan against half the remaining
+	// space because phrase anchors, short postings and page summaries compete even at low
+	// sampling rates. This only selects the sample. All features draw on the same live budget.
 	private int anchorCoverage(ImmutablePagedQuadCsfIndex index) {
 		if (index == null) {
 			return 0;
@@ -629,7 +630,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long available = Math.min(account.availableBytes(), vm.maxMemory() - vm.totalMemory() + vm.freeMemory());
 		return keys == 0 ? 0
 				: (int) Math.min(LmdbLexicalAnchors.ALL,
-						(double) available / keys / 64 * LmdbLexicalAnchors.ALL);
+						(double) (available / 2) / keys / 64 * LmdbLexicalAnchors.ALL);
 	}
 
 	private boolean collectTrigrams(int slot) {
