@@ -169,6 +169,34 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void selectiveTailDisplacesFrequentPrefixWithoutLosingEarlierIds() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			// The only match predates frequency tracking. A zero sample count does not prove absence.
+			worker.add(9, "ABCDEFGhijkl".toCharArray(), 12);
+			char[] prefix = "abcdefgh".toCharArray();
+			for (int i = 1; i <= 100000; i++) {
+				worker.add(((long) i << 8) + 9, prefix, prefix.length);
+			}
+			worker.sealWorker();
+			var stream = worker.candidates("abcdefghijkl", null);
+			assertNotNull(stream);
+			long[] ids = new long[4096];
+			int candidates = 0;
+			int n;
+			while ((n = stream.applyAsInt(ids)) != 0) {
+				assertTrue(n > 0);
+				if (candidates == 0) {
+					assertEquals(9, ids[0]);
+				}
+				candidates += n;
+			}
+			assertEquals(1, candidates);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void emptyGroupsSkipRemainingAnchorProbes() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var worker = new LmdbLexicalAnchors(account)) {

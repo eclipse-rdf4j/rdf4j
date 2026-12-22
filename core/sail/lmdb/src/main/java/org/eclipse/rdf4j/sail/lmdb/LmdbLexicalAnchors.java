@@ -404,23 +404,40 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		var reader = new Windows();
 		int[] keys = new int[4];
 		int count = 0;
-		for (int i = 0; i < needle.length() && count < keys.length;) {
+		int scanned = 0;
+		for (int i = 0; i < needle.length();) {
+			if ((++scanned & 1023) == 0 && checkpoint != null) {
+				checkpoint.run();
+			}
 			int cp = needle.codePointAt(i);
 			i += Character.charCount(cp);
-			for (int key = reader.advance(cp, coverage); key != -1 && count < keys.length; key = reader.takeExtra()) {
-				if (frequencies != null && frequencies[key >>> SHIFT] == INCOMPLETE) {
+			for (int key = reader.advance(cp, coverage); key != -1; key = reader.takeExtra()) {
+				int frequency = frequency(key);
+				if (frequency == INCOMPLETE) {
 					continue;
 				}
+				// Counts start at promotion and include collisions. Use them only to rank
+				// complete probes, including those with no sampled occurrences.
 				int at = 0;
-				while (at < count && keys[at] != key) {
+				while (at < count && keys[at] != key && frequency(keys[at]) <= frequency) {
 					at++;
 				}
-				if (at == count) {
-					keys[count++] = key;
+				if (at == keys.length || at < count && keys[at] == key) {
+					continue;
+				}
+				count = Math.min(count + 1, keys.length);
+				System.arraycopy(keys, at, keys, at + 1, count - at - 1);
+				keys[at] = key;
+				if (count == keys.length && frequency(keys[count - 1]) == 0) {
+					return new Matches(groups.entrySet().iterator(), keys, checkpoint);
 				}
 			}
 		}
 		return count == 0 ? null : new Matches(groups.entrySet().iterator(), Arrays.copyOf(keys, count), checkpoint);
+	}
+
+	private int frequency(int key) {
+		return frequencies == null ? 0 : frequencies[key >>> SHIFT];
 	}
 
 	private void discard() {
