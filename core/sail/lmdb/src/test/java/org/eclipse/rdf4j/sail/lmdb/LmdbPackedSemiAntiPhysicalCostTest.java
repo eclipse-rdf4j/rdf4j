@@ -129,7 +129,7 @@ class LmdbPackedSemiAntiPhysicalCostTest {
 	}
 
 	@Test
-	void nullableCompatibilityLeavesThePhysicalByteFootprintUnknown() {
+	void nullableCompatibilityReservesTheKeyAndTheSetOfComparedNames() {
 		var right = new Union(Fixture.pattern("right"), new SingletonSet());
 		var call = PackedCostTestSupport.difference(defaultGraph(), Fixture.pattern("left"), right);
 		var costing = new LmdbMappedSemiAntiCosting(nativeMappedModel(), call.query());
@@ -138,8 +138,20 @@ class LmdbPackedSemiAntiPhysicalCostTest {
 		assertTrue(costing.refine(call.differenceRelationId(), new int[0], null,
 				call.standaloneContext(10, 10, 0, 0), output, true));
 		assertEquals(10, output.peakMemoryRows());
-		assertTrue(Double.isNaN(output.plannedDoubleMetric("plannedCostPeakMemoryBytes", Double.NaN)));
-		assertTrue(Double.isNaN(output.plannedDoubleMetric("plannedSemiAntiRhsReservationBytes", Double.NaN)));
+		// The sides share two names: node, and predicate, whose variable has a value but is not a constant, so every
+		// row of the pattern binds it. With the set of compared names a tuple is three words wide:
+		// key buffer 256 + 16 * 3 = 304, workspace 4096, arena of 16 entries 256 + 16 * (17 + 8 * 3) = 912, and
+		// 24 for each of the 10 keys = 240. A word more or less is 16 + 16 * 8 = 144 bytes.
+		double reserved = reservedBytes(3, 10);
+		assertEquals(304 + 4096 + 912 + 240, reserved);
+		assertEquals(reserved, output.plannedDoubleMetric("plannedCostPeakMemoryBytes", Double.NaN));
+		assertEquals(reserved, output.plannedDoubleMetric("plannedSemiAntiRhsReservationBytes", Double.NaN));
+	}
+
+	private static double reservedBytes(int width, double keys) {
+		return NativeMembershipFootprint.estimate(width, keys, MinusQueryEvaluationStep.maxMaterializedRightRows(),
+				NativeCountGroupStore.configuredMaxBytes(), NativeMembershipFootprint.configuredQueryBytes())
+				.peakBytes();
 	}
 
 	@ParameterizedTest
@@ -202,7 +214,7 @@ class LmdbPackedSemiAntiPhysicalCostTest {
 
 	@ParameterizedTest
 	@EnumSource(StatementPattern.Scope.class)
-	void defaultGraphContextIsAnUnsizedCompatibilityKey(StatementPattern.Scope scope) {
+	void defaultGraphContextIsAKeyThatCanBeUnbound(StatementPattern.Scope scope) {
 		var left = new StatementPattern(scope, Var.of("ls"), Var.of("lp"), Var.of("lo"), Var.of("g"));
 		var right = new StatementPattern(scope, Var.of("rs"), Var.of("rp"), Var.of("ro"), Var.of("g"));
 		var call = PackedCostTestSupport.difference(defaultGraph(), left, right);
@@ -213,8 +225,9 @@ class LmdbPackedSemiAntiPhysicalCostTest {
 			assertTrue(costing.refine(call.differenceRelationId(), new int[0], null,
 					call.standaloneContext(10, 10, 0, 0), output, true));
 			boolean assured = storeDefaults && scope == StatementPattern.Scope.NAMED_CONTEXTS;
-			assertEquals(assured, Double.isFinite(output.plannedDoubleMetric(
-					"plannedSemiAntiRhsReservationBytes", Double.NaN)), scope + ", store defaults " + storeDefaults);
+			// The graph name of a row from the default graph is unbound, so the names a tuple compares join its key.
+			assertEquals(reservedBytes(assured ? 1 : 2, 10), output.plannedDoubleMetric(
+					"plannedSemiAntiRhsReservationBytes", Double.NaN), scope + ", store defaults " + storeDefaults);
 		}
 	}
 

@@ -31,6 +31,8 @@ final class NativeBoundedDistinct implements AutoCloseable {
 	private final LmdbQueryMemoryManager.QueryLedger ledger;
 	private final KernelRuntime.AggregateMemory memory;
 	private final int[] slots;
+	/** Whether the key tuples end with a group number, see {@link #addToGroup}. */
+	private final boolean grouped;
 	private final long[] key;
 	private final NativeExpressionDomain.Membership membership;
 	private final long maxResidentKeys;
@@ -44,12 +46,19 @@ final class NativeBoundedDistinct implements AutoCloseable {
 
 	NativeBoundedDistinct(AggContext context, int[] rowSlots, NativeCancellationToken cancellation,
 			LmdbQueryMemoryManager.QueryLedger ledger, long maxResidentKeys) {
+		this(context, rowSlots, cancellation, ledger, maxResidentKeys, false);
+	}
+
+	/** {@code grouped} memberships hold several independent sets of tuples under one reservation. */
+	NativeBoundedDistinct(AggContext context, int[] rowSlots, NativeCancellationToken cancellation,
+			LmdbQueryMemoryManager.QueryLedger ledger, long maxResidentKeys, boolean grouped) {
 		this.context = context;
+		this.grouped = grouped;
 		this.maxResidentKeys = maxResidentKeys;
 		this.cancellation = cancellation;
 		this.ledger = ledger;
 		this.memory = KernelRuntime.AggregateMemory.forLedger(ledger);
-		int width = rowSlots == null ? 1 : rowSlots.length;
+		int width = (rowSlots == null ? 1 : rowSlots.length) + (grouped ? 1 : 0);
 		NativeExpressionDomain.Membership acquired = null;
 		try {
 			memory.reserve(NativeMembershipFootprint.keyBufferBytes(width));
@@ -83,9 +92,35 @@ final class NativeBoundedDistinct implements AutoCloseable {
 		return membership.contains(key);
 	}
 
+	/**
+	 * Adds the values the row has in the selected slots to one of the sets. Bit {@code i} of {@code selected} stands
+	 * for the i-th slot this membership reads; a slot that is not selected is absent from the tuple.
+	 */
+	boolean addToGroup(long[] row, long selected, long group) {
+		readKey(row, selected, group);
+		return membership.add(key, UNKNOWN, maxResidentKeys);
+	}
+
+	boolean groupContains(long[] row, long selected, long group) {
+		readKey(row, selected, group);
+		return membership.contains(key);
+	}
+
+	private void readKey(long[] row, long selected, long group) {
+		check();
+		if (!grouped) {
+			throw new IllegalStateException("The membership has no groups");
+		}
+		for (int index = 0; index < slots.length; index++) {
+			cancellation.poll(index);
+			key[index] = (selected >>> index & 1L) == 0L ? UNKNOWN : canonical(row[slots[index]]);
+		}
+		key[slots.length] = group;
+	}
+
 	private void readKey(long[] row) {
 		check();
-		if (slots == null) {
+		if (slots == null || grouped) {
 			throw new IllegalStateException("Scalar membership requires one term");
 		}
 		for (int index = 0; index < slots.length; index++) {

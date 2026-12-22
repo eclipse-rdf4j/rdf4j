@@ -1812,8 +1812,8 @@ final class NativeSealedProjection {
 						pending.push(new PhysicalVisit(minus.right, false));
 						pending.push(new PhysicalVisit(minus.left, false));
 					} else if (node instanceof MaterializedMinusPlan minus) {
-						// The bounded hash of the same logical MINUS: the right operand is read once into a set of
-						// key tuples and the left rows pass through unchanged when their tuple is not in it. A run
+						// The bounded hash of the same logical MINUS: the right operand is read into sets of key
+						// tuples and the left rows pass through unchanged when no compatible tuple is in them. A run
 						// that cannot take the primitive path (an entry binding, a lexical scope) runs the ordinary
 						// MINUS, whose rows the logical proof describes. Its fallback operand is not a plan node of
 						// this tree and is not walked.
@@ -2085,7 +2085,9 @@ final class NativeSealedProjection {
 				pending.push(new PlanFrame(minus.right, input | physical.possible.get(minus.left)));
 				pending.push(new PlanFrame(minus.left, input));
 			} else if (node instanceof MaterializedMinusPlan minus) {
-				pending.push(new PlanFrame(minus.right, input | physical.possible.get(minus.left)));
+				// The right operand is read from its own copy of the entry row, taken before the left side is opened,
+				// so no left binding can reach it.
+				pending.push(new PlanFrame(minus.right, input));
 				pending.push(new PlanFrame(minus.left, input));
 			} else if (node instanceof DrainGuardPlan guard) {
 				// The drained operand runs from the guard's entry frame (an ON_EMPTY drain first rolls the row

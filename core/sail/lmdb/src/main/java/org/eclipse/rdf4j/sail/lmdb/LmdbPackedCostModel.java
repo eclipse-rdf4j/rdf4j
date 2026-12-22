@@ -476,11 +476,12 @@ final class LmdbPackedCostModel
 		return nativeStatementReader;
 	}
 
-	Set<String> assuredIndependentMembershipKeys(Difference minus) {
+	/** The comparison domain of the MINUS as a root invocation sees it, or null when it is not known. */
+	MinusQueryEvaluationStep.IndependentComparisonDomain independentComparisonDomain(Difference minus) {
 		var input = EmptyBindingSet.getInstance();
 		var analysis = datasetUsesStoreDefaults ? QueryAlgebraBindingAnalysis.withBindingValues(minus, input, null)
 				: QueryAlgebraBindingAnalysis.withBindingValues(minus, input);
-		return MinusQueryEvaluationStep.assuredIndependentComparisonBindingNames(minus, analysis);
+		return MinusQueryEvaluationStep.independentComparisonDomain(minus, analysis);
 	}
 
 	long providerVersion() {

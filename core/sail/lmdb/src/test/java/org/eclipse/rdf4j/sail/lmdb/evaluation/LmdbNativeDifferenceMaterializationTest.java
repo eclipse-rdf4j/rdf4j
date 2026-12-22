@@ -974,7 +974,8 @@ class LmdbNativeDifferenceMaterializationTest {
 			assertTrue(step instanceof LmdbNativePhysicalPlan,
 					() -> "expected an explained native aggregate plan, got " + step.getClass().getName());
 			String plan = ((LmdbNativePhysicalPlan) step).nativePhysicalPlan();
-			String expectedAlgorithm = QUERY.equals(query) ? "bounded-native-hash" : "bounded-hash";
+			String expectedAlgorithm = QUERY.equals(query) ? "bounded-native-hash"
+					: "bounded-native-compatibility-hash";
 			assertTrue(plan.contains("MaterializedMinus(algorithm=" + expectedAlgorithm),
 					() -> "expected the correct materialized MINUS strategy for this input domain, got " + plan);
 			List<BindingSet> actual = evaluate(step);
@@ -985,15 +986,11 @@ class LmdbNativeDifferenceMaterializationTest {
 							+ step.getClass().getName() + ", planned=" + KernelExecutionTestAccess.aggPlanned()
 							+ ", opened=" + KernelExecutionTestAccess.aggOpened() + ", blocked accesses="
 							+ source.blockedAccesses + ", result=" + actual);
-			if ("bounded-native-hash".equals(expectedAlgorithm)) {
-				assertEquals(1L, difference.getLongMetricActual("nativeMinusIndependentBuildCount"),
-						() -> "the native Difference must complete one independent RHS build; standalone native RHS opened "
-								+ nativeReferenceBlockedOpens + " blocked scans; materialized Difference opened "
-								+ source.nativeBlockedStatementOpens + " blocked scans");
-			} else {
-				assertEquals(ordinaryRightOpens, source.genericBlockedAccesses,
-						"the UNDEF compatibility path must start the independent generic RHS exactly once");
-			}
+			// The left row without a value has nothing to compare, so it needs no build of its own.
+			assertEquals(1L, difference.getLongMetricActual("nativeMinusIndependentBuildCount"),
+					() -> "the native Difference must complete one independent RHS build; standalone native RHS opened "
+							+ nativeReferenceBlockedOpens + " blocked scans; materialized Difference opened "
+							+ source.nativeBlockedStatementOpens + " blocked scans");
 		} finally {
 			restoreProperties(savedProperties);
 			SlowQueryContextHolder.restore(previous);

@@ -12,24 +12,46 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
 
-/** A materialized MINUS with a nonempty, always-bound comparison domain. */
+/**
+ * A MINUS whose right operand is read into a bounded membership and whose left rows are probed against it.
+ * <p>
+ * When both operands bind every shared name on every row, a left row is removed exactly when its key tuple is in the
+ * membership. When a shared name can be unbound, a left row is removed by a right row that binds at least one of the
+ * names the left row binds and has equal values for all names both bind. The membership then holds one group of tuples
+ * per set of names a left row was seen to bind: the right operand is read once for the group, and every right row adds
+ * the values it has for those names. The probes of a left row are as many as the different sets of names the right rows
+ * shared with it, which is one unless the right operand leaves names unbound.
+ */
 final class MaterializedMinusPlan implements SlotPlan {
 	final SlotPlan left;
 	final SlotPlan right;
 	final GenericEvalPlan compatibility;
 	final int[] keys;
+	private final boolean assuredKeys;
 
-	MaterializedMinusPlan(SlotPlan left, SlotPlan right, GenericEvalPlan compatibility, long sharedMask) {
+	/** {@code assuredKeys} tells whether both operands bind every slot of the nonempty mask on every row. */
+	MaterializedMinusPlan(SlotPlan left, SlotPlan right, GenericEvalPlan compatibility, long sharedMask,
+			boolean assuredKeys) {
 		this.left = left;
 		this.right = right;
 		this.compatibility = compatibility;
 		keys = LmdbNativeAggregateCompiler.slotsOf(sharedMask);
+		this.assuredKeys = assuredKeys;
+	}
+
+	/** The name of the primitive path in plans and in execution records. */
+	String algorithm() {
+		return assuredKeys ? "bounded-native-hash" : "bounded-native-compatibility-hash";
 	}
 
 	@Override
@@ -64,11 +86,11 @@ final class MaterializedMinusPlan implements SlotPlan {
 		try {
 			membership = new NativeBoundedDistinct(terms, keys, row.cancellation,
 					row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()),
-					MinusQueryEvaluationStep.maxMaterializedRightRows());
+					MinusQueryEvaluationStep.maxMaterializedRightRows(), !assuredKeys);
 		} catch (KernelRuntime.AllocationDeniedException refusal) {
 			terms.close();
 			// Neither operand has been opened. The ordinary bounded MINUS can still honor the same selection.
-			LmdbNativeExplain.recordStrategyDecline(compatibility.materializedDifference, "bounded-native-hash",
+			LmdbNativeExplain.recordStrategyDecline(compatibility.materializedDifference, algorithm(),
 					"workspace");
 			return compatibility.open(row);
 		} catch (RuntimeException | Error failure) {
@@ -79,11 +101,11 @@ final class MaterializedMinusPlan implements SlotPlan {
 		try {
 			rightRow = row.fork();
 			LmdbNativeExplain.recordExecutionPath(compatibility.materializedDifference,
-					"materialized-minus/bounded-native-hash");
+					"materialized-minus/" + algorithm());
 			return new Cursor(row, rightRow, terms, membership, left.open(row));
 		} catch (IOException | RuntimeException | Error failure) {
 			try (membership) {
-				LmdbNativeExplain.recordMaterializedMinusBuild(compatibility.materializedDifference, membership, false,
+				LmdbNativeExplain.recordMaterializedMinusBuild(compatibility.materializedDifference, membership, 0L,
 						0L);
 				if (rightRow != null) {
 					rightRow.closeDecodedInputs();
@@ -102,7 +124,11 @@ final class MaterializedMinusPlan implements SlotPlan {
 		private final NativeBoundedDistinct membership;
 		private final RowCursor leftRows;
 		private long hashInputRows;
-		private boolean built;
+		private long completedBuilds;
+		/** Per set of bound left keys: the sets of names the right rows share with it. Bits are key positions. */
+		private Map<Long, long[]> overlapsByLeftKeys;
+		private long lastLeftKeys;
+		private long[] lastOverlaps;
 		private boolean closed;
 
 		Cursor(RowState row, RowState rightRow, AggContext terms, NativeBoundedDistinct membership,
@@ -118,17 +144,7 @@ final class MaterializedMinusPlan implements SlotPlan {
 		public boolean next() throws IOException {
 			try {
 				while (!closed && leftRows.next()) {
-					if (!built) {
-						RowCursor projected = right.openProjected(rightRow, keys);
-						try (RowCursor rows = projected == null ? right.open(rightRow) : projected) {
-							while (rows.next()) {
-								hashInputRows++;
-								membership.add(rightRow.slots);
-							}
-						}
-						built = true;
-					}
-					if (!membership.contains(row.slots)) {
+					if (!(assuredKeys ? hasEqualKeys() : hasCompatibleKeys())) {
 						return true;
 					}
 				}
@@ -143,6 +159,93 @@ final class MaterializedMinusPlan implements SlotPlan {
 			}
 		}
 
+		private boolean hasEqualKeys() throws IOException {
+			if (completedBuilds == 0L) {
+				try (RowCursor rows = openRight()) {
+					while (rows.next()) {
+						hashInputRows++;
+						membership.add(rightRow.slots);
+					}
+				}
+				completedBuilds++;
+			}
+			return membership.contains(row.slots);
+		}
+
+		private boolean hasCompatibleKeys() throws IOException {
+			long leftKeys = boundKeys(row);
+			if (leftKeys == 0L) {
+				// The row shares no name with any right row.
+				return false;
+			}
+			if (leftKeys != lastLeftKeys) {
+				if (overlapsByLeftKeys == null) {
+					overlapsByLeftKeys = new HashMap<>();
+				}
+				long[] overlaps = overlapsByLeftKeys.get(leftKeys);
+				if (overlaps == null) {
+					overlaps = buildGroup(leftKeys);
+					overlapsByLeftKeys.put(leftKeys, overlaps);
+				}
+				lastLeftKeys = leftKeys;
+				lastOverlaps = overlaps;
+			}
+			for (long overlap : lastOverlaps) {
+				if (membership.groupContains(row.slots, overlap, leftKeys)) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		/** Reads the right operand once for the left rows that bind exactly the given keys. */
+		private long[] buildGroup(long leftKeys) throws IOException {
+			long[] overlaps = new long[1];
+			int count = 0;
+			int tick = 0;
+			int entry = rightRow.mark();
+			try (RowCursor rows = openRight()) {
+				while (rows.next()) {
+					row.cancellation.poll(++tick);
+					hashInputRows++;
+					long overlap = boundKeys(rightRow) & leftKeys;
+					if (overlap == 0L) {
+						continue;
+					}
+					membership.addToGroup(rightRow.slots, overlap, leftKeys);
+					int known = 0;
+					while (known < count && overlaps[known] != overlap) {
+						known++;
+					}
+					if (known == count) {
+						if (count == overlaps.length) {
+							overlaps = Arrays.copyOf(overlaps, 2 * count);
+						}
+						overlaps[count++] = overlap;
+					}
+				}
+			} finally {
+				rightRow.rollback(entry);
+			}
+			completedBuilds++;
+			return Arrays.copyOf(overlaps, count);
+		}
+
+		private RowCursor openRight() throws IOException {
+			RowCursor projected = right.openProjected(rightRow, keys);
+			return projected == null ? right.open(rightRow) : projected;
+		}
+
+		private long boundKeys(RowState input) {
+			long bound = 0L;
+			for (int position = 0; position < keys.length; position++) {
+				if (IdCapability.BOUND.test(input.slots[keys[position]])) {
+					bound |= 1L << position;
+				}
+			}
+			return bound;
+		}
+
 		@Override
 		public long multiplicity() {
 			return leftRows instanceof FactorizedRowCursor weighted ? weighted.multiplicity() : 1L;
@@ -154,7 +257,7 @@ final class MaterializedMinusPlan implements SlotPlan {
 				closed = true;
 				try (leftRows; membership) {
 					LmdbNativeExplain.recordMaterializedMinusBuild(compatibility.materializedDifference, membership,
-							built, hashInputRows);
+							completedBuilds, hashInputRows);
 					rightRow.closeDecodedInputs();
 				} finally {
 					terms.close();

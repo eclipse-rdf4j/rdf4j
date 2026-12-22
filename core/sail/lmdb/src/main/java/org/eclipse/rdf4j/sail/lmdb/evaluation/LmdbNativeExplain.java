@@ -352,7 +352,7 @@ final class LmdbNativeExplain {
 	}
 
 	/** Per logical MINUS: native membership memory, spills, builds, and rows offered to the hash input. */
-	static void recordMaterializedMinusBuild(TupleExpr expr, NativeBoundedDistinct membership, boolean built,
+	static void recordMaterializedMinusBuild(TupleExpr expr, NativeBoundedDistinct membership, long completedBuilds,
 			long hashInputRows) {
 		expr = logicalOrigin(expr);
 		if (!recordsExecutionPaths(expr)) {
@@ -367,7 +367,7 @@ final class LmdbNativeExplain {
 					Math.max(expr.getLongMetricActual(peak), membership.canonicalMembershipPeakBytes()));
 			expr.setLongMetricActual(spills,
 					Math.max(0L, expr.getLongMetricActual(spills)) + (membership.membershipSpilled() ? 1L : 0L));
-			expr.setLongMetricActual(builds, Math.max(0L, expr.getLongMetricActual(builds)) + (built ? 1L : 0L));
+			expr.setLongMetricActual(builds, Math.max(0L, expr.getLongMetricActual(builds)) + completedBuilds);
 			expr.setLongMetricActual(inputs,
 					Math.max(0L, expr.getLongMetricActual(inputs)) + Math.max(0L, hashInputRows));
 		}
@@ -625,7 +625,7 @@ final class LmdbNativeExplain {
 		}
 		if (plan instanceof MaterializedMinusPlan minus) {
 			// The left arm is where the folded VALUES / exact-domain drive sits, so the plan text must show it.
-			return "MaterializedMinus(algorithm=bounded-native-hash, right=independent, keys="
+			return "MaterializedMinus(algorithm=" + minus.algorithm() + ", right=independent, keys="
 					+ describeSlots(minus.keys, slotNames) + ", fallback=bounded-hash, left="
 					+ describe(minus.left, slotNames, boundMask, description) + ")";
 		}

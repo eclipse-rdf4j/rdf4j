@@ -15,12 +15,14 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep.IndependentComparisonDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedQueryView;
@@ -51,7 +53,7 @@ final class LmdbMappedSemiAntiCosting {
 
 	private final LmdbPackedCostModel costModel;
 	private final PackedQueryView query;
-	private final Map<Integer, String[]> materializedKeyNames = new HashMap<>();
+	private final Map<Integer, Optional<IndependentComparisonDomain>> comparisonDomains = new HashMap<>();
 	private final Map<Integer, Double> relationRows = new HashMap<>();
 	private final Map<DistinctKey, LmdbPackedCostModel.MappedDistinctProfile> distinctRows = new HashMap<>();
 	private final Map<LogicalSelectivityKey, LmdbPackedCostModel.MappedSemiAntiEstimate> mappedSelectivities = new HashMap<>();
@@ -87,33 +89,60 @@ final class LmdbMappedSemiAntiCosting {
 		double rightRows = finiteNonNegative(context.rightInputRows()) ? context.rightInputRows() : 1.0d;
 		PackedCostEstimate independent = context.independentRightCost();
 		double accessWork = independent == null ? rightRows : independent.workRows();
-		double materializationPartitions = rightRows == 0.0d && accessWork == 0.0d ? 0.0d : 1.0d;
+		double rowDemand = query.rowDemand(relationId);
+		IndependentComparisonDomain domain = comparisonDomains.computeIfAbsent(relationId,
+				ignored -> Optional.ofNullable(costModel.independentComparisonDomain(difference))).orElse(null);
+		if (domain != null && domain.disjoint()) {
+			// No row of the right side can share a name with a left row, so there is no key to hash and no row to
+			// remove. The left rows pass through and no algorithm is selected.
+			output.setLocalPhysicalCost(0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d,
+					Math.min(output.outputRows(), rowDemand), 0.0d, 0.0d);
+			output.putPlannedStringMetric("plannedMinusComparison", "disjoint");
+			return;
+		}
+		// The right side is built in full whatever the consumer reads; only the left rows read are probed.
+		double readRows = LmdbSemiAntiPhysicalCost.outerRowsRead(outerRows, output.outputRows(), rowDemand);
+		// The native membership reads the right side once per set of shared names a left row binds, and probes once
+		// per set of names a right row shares with it. Both are one when both sides bind every shared name. The
+		// statistics do not tell which names are unbound together, so otherwise the largest numbers are charged.
+		boolean nullableKeys = domain != null && !domain.assured() && costModel.mayPlanNativeMembership();
+		double builds = nullableKeys
+				? Math.min(bindingPatterns(domain.names(), domain.leftUnassured()), Math.max(1.0d, readRows))
+				: 1.0d;
+		double probesPerRow = nullableKeys
+				? Math.min(bindingPatterns(domain.names(), domain.rightUnassured()), Math.max(1.0d, rightRows))
+				: 1.0d;
+		double buildRows = saturatedMultiply(rightRows, builds);
+		double probeRows = saturatedMultiply(readRows, probesPerRow);
+		double repeatedAccess = builds == 1.0d ? 0.0d
+				: saturatedMultiply(builds - 1.0d, finiteNonNegative(accessWork) ? accessWork : rightRows);
+		double materializationPartitions = rightRows == 0.0d && accessWork == 0.0d ? 0.0d : builds;
 		NativeMembershipFootprint footprint = null;
 		double spillLookups = 0;
 		if (costModel.mayPlanNativeMembership() && context.correlationMaskId() == 0
 				&& (context.prefixRelationCount() == 0 || context.prefixRelationCount() == 1
 						&& context.prefixRelationId(0) == query.childRelationId(relationId, 0))) {
-			String[] keys = materializedKeyNames.computeIfAbsent(relationId,
-					ignored -> materializedKeyNames(difference));
+			String[] keys = materializedKeyNames(difference, domain);
 			if (keys.length > 0 && finiteNonNegative(context.rightInputRows())) {
 				int rhs = query.childRelationId(relationId, 1);
 				var distinct = cachedExpressionDistinct(rhs, difference.getRightArg(), keys, rightRows);
-				double projectedKeys = Math.min(rightRows, distinct.hasPoint() ? distinct.point() : rightRows);
-				footprint = NativeMembershipFootprint.estimate(keys.length, outerRows == 0 ? 0 : projectedKeys,
-						MinusQueryEvaluationStep.maxMaterializedRightRows(), NativeCountGroupStore.configuredMaxBytes(),
-						NativeMembershipFootprint.configuredQueryBytes());
+				double projectedKeys = saturatedMultiply(builds,
+						Math.min(rightRows, distinct.hasPoint() ? distinct.point() : rightRows));
+				footprint = NativeMembershipFootprint.estimate(keys.length + (nullableKeys ? 1 : 0),
+						outerRows == 0 ? 0 : projectedKeys, MinusQueryEvaluationStep.maxMaterializedRightRows(),
+						NativeCountGroupStore.configuredMaxBytes(), NativeMembershipFootprint.configuredQueryBytes());
 				if (footprint != null && footprint.expectsSpill()) {
 					// The triggering key is checked in memory. Every subsequent offer probes disk, including
 					// duplicates. Introduction order is unknown after any nonempty in-memory prefix.
 					long resident = footprint.residentDistinctKeys();
-					double upper = Math.max(0, rightRows - resident - 1);
+					double upper = Math.max(0, buildRows - resident - 1);
 					double lower = resident == 0 ? upper : Math.max(0, projectedKeys - resident - 1);
 					output.putPlannedDoubleMetric("plannedSemiAntiDiskBuildProbesLower", lower);
 					output.putPlannedDoubleMetric("plannedSemiAntiDiskBuildProbesUpper", upper);
 					output.putPlannedDoubleMetric("plannedSemiAntiDiskIndexInsertions", projectedKeys);
 					output.putPlannedStringMetric("plannedSemiAntiDiskBuildProbePriceSource",
 							resident == 0 ? "every-offer-after-first" : "upper-estimate-for-unknown-key-order");
-					spillLookups = saturatedAdd(projectedKeys, upper, outerRows);
+					spillLookups = saturatedAdd(projectedKeys, upper, saturatedMultiply(outerRows, probesPerRow));
 				}
 				if (footprint == null) {
 					output.putPlannedStringMetric("plannedSemiAntiMemoryScope",
@@ -124,23 +153,20 @@ final class LmdbMappedSemiAntiCosting {
 						: "one-key-per-estimated-right-row");
 			}
 		}
-		// The right side is built in full whatever the consumer reads; only the left rows read are probed.
-		double rowDemand = query.rowDemand(relationId);
-		double readRows = LmdbSemiAntiPhysicalCost.outerRowsRead(outerRows, output.outputRows(), rowDemand);
-		double objective = addKnownWork(accessWork, saturatedAdd(rightRows, readRows, spillLookups));
-		// The structural Difference has an explicit RHS child. The packed search composes its
-		// access price, so only the compatibility workspace is local to this operator.
+		double objective = addKnownWork(accessWork, saturatedAdd(repeatedAccess, buildRows, probeRows, spillLookups));
+		// The structural Difference has an explicit RHS child. The packed search composes the price of reading it
+		// once, so only the workspace and any further read are local to this operator.
 		output.setLocalPhysicalCost(
-				0.0d,
+				repeatedAccess,
 				spillLookups,
 				0.0d,
 				0.0d,
-				rightRows,
-				readRows,
+				buildRows,
+				probeRows,
 				0.0d,
 				Math.min(output.outputRows(), rowDemand),
 				0.0d,
-				rightRows);
+				buildRows);
 		if (readRows < outerRows) {
 			output.putPlannedDoubleMetric("plannedRowDemand", rowDemand);
 			output.putPlannedDoubleMetric("plannedCorrelationOuterRowsRead", readRows);
@@ -172,13 +198,20 @@ final class LmdbMappedSemiAntiCosting {
 				PackedQueryView.SEMI_ANTI_MATERIALIZED);
 	}
 
-	private String[] materializedKeyNames(Difference difference) {
-		if (!QueryEvaluationUtility.isRepeatable(difference)
+	/** The number of different subsets of the names a row can bind when only the unassured ones can be missing. */
+	private static double bindingPatterns(Set<String> names, Set<String> unassured) {
+		double patterns = Math.scalb(1.0d, unassured.size());
+		// A row that binds none of the names has nothing to compare and takes no part.
+		return unassured.size() == names.size() ? patterns - 1.0d : patterns;
+	}
+
+	private String[] materializedKeyNames(Difference difference, IndependentComparisonDomain domain) {
+		if (domain == null || !QueryEvaluationUtility.isRepeatable(difference)
 				|| QueryEvaluationUtility.usesMappingParameterizedEvaluation(difference)) {
 			return NO_BINDINGS;
 		}
-		Set<String> keys = costModel.assuredIndependentMembershipKeys(difference);
-		if (keys.isEmpty() || keys.size() > Long.SIZE) {
+		Set<String> keys = domain.names();
+		if (keys.size() + (domain.assured() ? 0 : 1) > Long.SIZE) {
 			return NO_BINDINGS;
 		}
 		return keys.stream().sorted().toArray(String[]::new);

@@ -2648,6 +2648,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			boolean materialize = selectedMaterialization && !compilingLexicalExistsWitness
 					&& !replayableGroupInputRequested;
 			GenericEvalPlan compatibility = null;
+			boolean assuredKeys = true;
 			if (materialize) {
 				if (!(island(difference) instanceof GenericEvalPlan fallback)) {
 					return null;
@@ -2656,12 +2657,19 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				if (!fallback.descriptor.repeatable() || fallback.descriptor.mappingParameterized()) {
 					return fallback;
 				}
-				comparisonNames = MinusQueryEvaluationStep.assuredIndependentComparisonBindingNames(difference,
+				var domain = MinusQueryEvaluationStep.independentComparisonDomain(difference,
 						QueryAlgebraBindingAnalysis.withBindingValues(difference, EmptyBindingSet.getInstance(),
 								context.getDataset()));
-				if (comparisonNames.isEmpty()) {
+				if (domain == null || domain.names().size() >= Long.SIZE) {
 					return fallback;
 				}
+				assuredKeys = domain.assured();
+				// Without a name both operands can bind there is no key to hash. The ordinary MINUS below then
+				// removes nothing, or compares the names that an entry mapping supplies to both operands.
+				materialize = !domain.disjoint();
+				comparisonNames = materialize ? domain.names()
+						: MinusQueryEvaluationStep.comparisonBindingNames(difference.getLeftArg(),
+								difference.getRightArg());
 			} else {
 				comparisonNames = MinusQueryEvaluationStep.comparisonBindingNames(difference.getLeftArg(),
 						difference.getRightArg());
@@ -2692,7 +2700,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 						|| SlotPlan.requiresPhysicalCells(right)) {
 					return compatibility;
 				}
-				return new MaterializedMinusPlan(left, right, compatibility, comparisonMask);
+				return new MaterializedMinusPlan(left, right, compatibility, comparisonMask, assuredKeys);
 			}
 			if (comparisonMask == 0L && canDiscardWithoutEvaluation(difference.getRightArg())) {
 				return left;

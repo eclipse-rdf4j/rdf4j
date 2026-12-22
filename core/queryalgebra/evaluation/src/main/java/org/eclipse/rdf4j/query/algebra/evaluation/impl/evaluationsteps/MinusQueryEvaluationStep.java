@@ -164,28 +164,56 @@ public class MinusQueryEvaluationStep implements QueryEvaluationStep {
 	}
 
 	/**
-	 * Exact hash keys for an invocation with an empty entry frame, or an empty set if there are no such keys. An
-	 * algebra name that one operand cannot emit on its own, such as a constant statement lookup name, cannot contribute
-	 * to compatibility. Every remaining shared name must be bound by both operands on every row.
+	 * The comparison domain of a MINUS that is entered without input bindings: the names both operands can bind on
+	 * their own, and those among them that a row of the operand can leave unbound.
 	 */
 	@InternalUseOnly
-	public static Set<String> assuredIndependentComparisonBindingNames(Difference minus,
+	public record IndependentComparisonDomain(Set<String> names, Set<String> leftUnassured,
+			Set<String> rightUnassured) {
+
+		private static final IndependentComparisonDomain DISJOINT = new IndependentComparisonDomain(Set.of(), Set.of(),
+				Set.of());
+
+		/** No row of one operand can share a name with a row of the other, so the MINUS removes nothing. */
+		public boolean disjoint() {
+			return names.isEmpty();
+		}
+
+		/** Both operands bind every name on every row, so equal key tuples are exactly the compatible rows. */
+		public boolean assured() {
+			return leftUnassured.isEmpty() && rightUnassured.isEmpty();
+		}
+	}
+
+	/**
+	 * The comparison domain for an invocation with an empty entry frame, or {@code null} when the outputs of an operand
+	 * are not known. An algebra name that one operand cannot emit on its own, such as a constant statement lookup name,
+	 * cannot contribute to compatibility.
+	 */
+	@InternalUseOnly
+	public static IndependentComparisonDomain independentComparisonDomain(Difference minus,
 			QueryAlgebraBindingAnalysis analysis) {
-		Set<String> keys = sharedOutputBindingNames(minus.getLeftArg(), minus.getRightArg());
-		if (keys.isEmpty()) {
-			return Set.of();
+		Set<String> names = sharedOutputBindingNames(minus.getLeftArg(), minus.getRightArg());
+		if (names.isEmpty()) {
+			return IndependentComparisonDomain.DISJOINT;
 		}
 		var left = analysis.outputFacts(minus.getLeftArg(), analysis.rootContext());
 		var right = analysis.outputFacts(minus.getRightArg(), analysis.rootContext());
 		if (!left.possibleOutputsKnown() || !right.possibleOutputsKnown() || !left.guaranteedOutputsKnown()
 				|| !right.guaranteedOutputsKnown()) {
-			return Set.of();
+			return null;
 		}
-		keys.retainAll(left.possibleOutputs());
-		keys.retainAll(right.possibleOutputs());
-		return left.guaranteedOutputs().containsAll(keys) && right.guaranteedOutputs().containsAll(keys)
-				? Set.copyOf(keys)
-				: Set.of();
+		names.retainAll(left.possibleOutputs());
+		names.retainAll(right.possibleOutputs());
+		if (names.isEmpty()) {
+			return IndependentComparisonDomain.DISJOINT;
+		}
+		Set<String> leftUnassured = new HashSet<>(names);
+		leftUnassured.removeAll(left.guaranteedOutputs());
+		Set<String> rightUnassured = new HashSet<>(names);
+		rightUnassured.removeAll(right.guaranteedOutputs());
+		return new IndependentComparisonDomain(Set.copyOf(names), Set.copyOf(leftUnassured),
+				Set.copyOf(rightUnassured));
 	}
 
 	@Override

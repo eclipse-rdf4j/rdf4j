@@ -30,11 +30,11 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 /**
- * The planner may run a MINUS as the bounded materialized hash (a MaterializedMinusPlan: the right operand is read once
- * into a set of canonical key tuples, the left rows pass through when their key tuple is not in the set, and a run that
- * cannot take the primitive path runs the ordinary MINUS). The plan is the same logical Difference the sealed proof
- * already admits as a MinusPlan, so under the projection boundary the choice of the implementation must not decide the
- * route. The ordinary evaluator without the marker is the reference for rows and per-row origin facts.
+ * The planner may run a MINUS as the bounded materialized hash (a MaterializedMinusPlan: the right operand is read into
+ * sets of canonical key tuples, the left rows pass through when no compatible tuple is in them, and a run that cannot
+ * take the primitive path runs the ordinary MINUS). The plan is the same logical Difference the sealed proof already
+ * admits as a MinusPlan, so under the projection boundary the choice of the implementation must not decide the route.
+ * The ordinary evaluator without the marker is the reference for rows and per-row origin facts.
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class NativeSealedMaterializedMinusTest {
@@ -53,9 +53,9 @@ class NativeSealedMaterializedMinusTest {
 	}
 
 	/**
-	 * label, query, whether the planner can select the materialized hash for the shape. It selects it only for a
-	 * repeatable right operand with assured shared keys on both sides; for the other shapes marking the MINUS would
-	 * build a plan the planner never emits (an island), so they run unmarked as the neighbours that stay on the
+	 * label, query, whether the MINUS is marked. The planner selects the materialized hash whenever the two sides can
+	 * share a name, also when a side can leave it unbound. Without a name in common it selects nothing; a mark there
+	 * stands for a plan made by another version and must not cost the route. The unmarked neighbours stay on the
 	 * MinusPlan.
 	 */
 	static Stream<Arguments> shapes() {
@@ -78,6 +78,11 @@ class NativeSealedMaterializedMinusTest {
 						"SELECT ?s ?v { ?s :p ?v MINUS { ?s :q ?w OPTIONAL { ?s :l ?z } } }", true),
 				Arguments.of("right binds names the result never shows",
 						"SELECT ?s ?v ?w { ?s :p ?v OPTIONAL { ?s :l ?w } MINUS { ?s :q ?w } }", false),
+				Arguments.of("right binds names the result never shows, marked",
+						"SELECT ?s ?v ?w { ?s :p ?v OPTIONAL { ?s :l ?w } MINUS { ?s :q ?w } }", true),
+				Arguments.of("shared name unbound on some left rows, marked",
+						"SELECT ?s ?w { ?s :q ?v OPTIONAL { ?s :l ?w } MINUS { ?w :q ?z } }", true),
+				Arguments.of("no shared variable, marked", "SELECT ?s ?v { ?s :q ?v MINUS { ?x :l ?y } }", true),
 				Arguments.of("shared name unbound on some left rows",
 						"SELECT ?s ?w { ?s :q ?v OPTIONAL { ?s :l ?w } MINUS { ?w :q ?z } }", false),
 				Arguments.of("no shared variable", "SELECT ?s ?v { ?s :q ?v MINUS { ?x :l ?y } }", false),
