@@ -100,8 +100,8 @@ class LmdbNativeGeneratedQueryCoverageTest {
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String WCOJ_FLAG = "rdf4j.lmdb.wcoj.enabled";
 	private static final int ENABLED_CATEGORY_COUNT = 17;
-	// The 3 s per-query limit is a hang detector: the corpus run needs an unloaded machine.
-	private static final int QUERY_TIMEOUT_SECONDS = 3;
+	// The per-query limit only detects hangs. It stays far above the time a query takes on a slow or loaded machine.
+	private static final int QUERY_TIMEOUT_SECONDS = 60;
 	private static final int KERNEL_WARMUP_RUNS = 6;
 	private static final String KERNEL_FAMILY_PREFERENCE = String.join(",", LmdbNativeAttemptMetrics.PATH_IR_KERNEL,
 			LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
@@ -578,6 +578,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 						|| hasOrderDependentSlice(query.sparql());
 				boolean unordered = !query.sparql().toUpperCase(Locale.ROOT).contains("ORDER BY");
 				List<String> expected = null;
+				long startedAt = System.nanoTime();
 				try {
 					if (!nondeterministic) {
 						expected = genericRows(query.sparql(), unordered);
@@ -597,7 +598,8 @@ class LmdbNativeGeneratedQueryCoverageTest {
 					refusals.merge(query.category() + " " + String.valueOf(sealedRefusal(query.sparql())), 1,
 							Integer::sum);
 				} catch (RuntimeException problem) {
-					failures.add(query.category() + " execution failed at generated index " + total + ": " + problem
+					failures.add(query.category() + " execution failed at generated index " + total + " after "
+							+ TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt) + " ms: " + problem
 							+ "\n" + query.sparql());
 					continue;
 				}

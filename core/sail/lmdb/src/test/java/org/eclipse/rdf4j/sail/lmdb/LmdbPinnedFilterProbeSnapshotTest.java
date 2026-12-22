@@ -102,7 +102,7 @@ class LmdbPinnedFilterProbeSnapshotTest {
 	}
 
 	@Test
-	void sameInvocationNestingRestoresAfterCallbackFailure(@TempDir File directory) {
+	void sameInvocationNestingRestoresAfterCallbackFailure(@TempDir File directory) throws Exception {
 		ProbeStore store = new ProbeStore(directory);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
@@ -128,11 +128,18 @@ class LmdbPinnedFilterProbeSnapshotTest {
 									})));
 					assertFalse(store.triples.planningReadsPinned());
 					assertNull(store.values.borrowedPlanningSnapshot());
+					// Background maintenance may commit at any time, so current is a range of transactions here. The
+					// closed scope's own snapshot is older than all of it.
+					long before = store.triples.lastTransactionId();
+					assertTrue(outer.pinned.pinnedReadTxn().orElseThrow().nativeTransactionId() < before);
+					assertTrue(inner.pinned.pinnedReadTxn().orElseThrow().nativeTransactionId() <= before);
 					try (LmdbSailStore.DatasetAdmission current = store.getBackingStore()
 							.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null)) {
-						assertEquals(inner.pinned.pinnedReadTxn().orElseThrow().nativeTransactionId(),
-								current.view().tripleTxn().nativeTransactionId(),
-								"a closed planning scope must restore ordinary current admission");
+						long admitted = current.view().tripleTxn().nativeTransactionId();
+						long after = store.triples.lastTransactionId();
+						assertTrue(before <= admitted && admitted <= after,
+								"a closed planning scope must restore ordinary current admission: " + admitted
+										+ " is not in " + before + ".." + after);
 					}
 				}
 			}

@@ -9336,8 +9336,10 @@ class TripleStore implements Closeable {
 					ordinaryNamedUnion ? -1L : context, selectedFilter);
 			MDBStat stat = MDBStat.malloc(stack);
 			E(mdb_stat(handle, index.getDB(explicit), stat));
-			try (LmdbPageCardinalityEstimator.ReadView view = estimator.readTransaction(handle,
-					mappingGeneration.get())) {
+			try (LmdbPageCardinalityEstimator.ReadView view = graphRangeReadView(estimator, handle)) {
+				if (view == null) {
+					return Optional.empty();
+				}
 				String database = index.getName(explicit);
 				var raw = view.estimateEntriesWithQuality(database, lower, lower.length, upper, upper.length,
 						rawMatcher, Integer.bitCount(rawResidualMask));
@@ -9350,6 +9352,17 @@ class TripleStore implements Closeable {
 						planeIndexCostProfile(stat), repeat, stat.ms_entries() == 0L ? 0.0d : 1.0d));
 			}
 		});
+	}
+
+	/** A snapshot may outlive both committed meta pages. Its range then has no price; the ordinary route answers. */
+	private LmdbPageCardinalityEstimator.ReadView graphRangeReadView(LmdbPageCardinalityEstimator estimator,
+			long transaction) {
+		try {
+			return estimator.readTransaction(transaction, mappingGeneration.get());
+		} catch (IOException unavailable) {
+			logger.debug("LMDB page metadata is unavailable for GRAPH range pricing", unavailable);
+			return null;
+		}
 	}
 
 	private static LmdbGraphDistinctAccess.PhysicalRows graphPhysicalRows(LmdbPageCardinalityEstimator.Estimate value) {

@@ -22,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -29,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.ToLongFunction;
 
@@ -606,6 +609,41 @@ class LmdbGraphDistinctSelectedDomainTest {
 		}
 	}
 
+	/**
+	 * LMDB keeps two meta pages, so a snapshot has no page metadata left after two later commits. The query must then
+	 * use its ordinary route on the same snapshot, not fail.
+	 */
+	@Test
+	void snapshotOlderThanBothMetaPagesUsesTheOrdinaryRoute(@TempDir File dataDir) throws Exception {
+		try (Fixture fixture = new Fixture(dataDir)) {
+			fixture.loadRepeatedNamedGraphs();
+			Map<BindingSet, Integer> expected = fixture.directRows(fixture.memory, EmptyBindingSet.getInstance());
+			try (PreparedGraph prepared = new PreparedGraph(fixture, DISTINCT, source -> {
+				// The snapshot is open and planning has not read its metadata yet.
+				long pinned = lastTransactionId(fixture.store);
+				for (int commit = 0; commit < 2; commit++) {
+					fixture.nativeConnection.add(VF.createIRI("urn:selected:later:" + commit),
+							VF.createIRI("urn:selected:p:later"), VF.createIRI("urn:selected:o:later"), G1);
+				}
+				assertTrue(lastTransactionId(fixture.store) >= pinned + 2,
+						"both meta pages must be newer than the snapshot");
+				return source;
+			})) {
+				assertEquals(expected, prepared.rows(EmptyBindingSet.getInstance()));
+				assertFalse("selected".equals(prepared.pattern.getStringMetricPlanned(GRAPH_SKIP_DECISION)),
+						"without page metadata the physical access has no price and must not be selected");
+			}
+		}
+	}
+
+	private static long lastTransactionId(LmdbStore store) {
+		try {
+			return store.getBackingStore().getTripleStore().lastTransactionId();
+		} catch (IOException failure) {
+			throw new UncheckedIOException(failure);
+		}
+	}
+
 	private enum OpaqueAlgebra {
 		GRAPH,
 		STATEMENT_PATTERN
@@ -1025,6 +1063,8 @@ class LmdbGraphDistinctSelectedDomainTest {
 				nativeConnection.commit();
 				memoryConnection.commit();
 			}
+			// Two start-up commits after a query's snapshot take away its page metadata and so its selected access.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 60, TimeUnit.SECONDS);
 			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 			LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 		}

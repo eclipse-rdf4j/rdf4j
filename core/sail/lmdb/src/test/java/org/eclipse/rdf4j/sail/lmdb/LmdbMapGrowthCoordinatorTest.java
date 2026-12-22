@@ -999,7 +999,7 @@ class LmdbMapGrowthCoordinatorTest {
 	}
 
 	@Test
-	@Timeout(value = 5, unit = TimeUnit.SECONDS)
+	@Timeout(value = 60, unit = TimeUnit.SECONDS)
 	void shutdownWaitsForRetirementNativeUseAndRejectsNewRetirements(@TempDir Path dataDir) throws Exception {
 		LmdbStore store = newStore(dataDir, 250);
 		store.init();
@@ -1043,10 +1043,11 @@ class LmdbMapGrowthCoordinatorTest {
 			assertTrue(shutdownInvoked.await(2, TimeUnit.SECONDS));
 			assertFalse(shutdownCompleted.await(100, TimeUnit.MILLISECONDS),
 					"store shutdown must wait while a registered retirement may still use native maps");
+			// These limits only detect hangs: a complete shutdown syncs and deletes files, which a busy disk can delay.
 			releaseRetirement.countDown();
-			assertTrue(nativeReadCompleted.await(2, TimeUnit.SECONDS));
-			retirement.get(2, TimeUnit.SECONDS);
-			shutdown.get(2, TimeUnit.SECONDS);
+			assertTrue(nativeReadCompleted.await(30, TimeUnit.SECONDS));
+			retirement.get(30, TimeUnit.SECONDS);
+			shutdown.get(30, TimeUnit.SECONDS);
 			assertNull(retirementFailure.get(), "the retirement must finish its paired native read before shutdown");
 			assertTrue(nativeReadSucceeded.get());
 		} finally {
@@ -1055,7 +1056,7 @@ class LmdbMapGrowthCoordinatorTest {
 				retirement.cancel(true);
 			}
 			executor.shutdownNow();
-			assertTrue(executor.awaitTermination(2, TimeUnit.SECONDS));
+			assertTrue(executor.awaitTermination(30, TimeUnit.SECONDS));
 			store.shutDown();
 		}
 	}

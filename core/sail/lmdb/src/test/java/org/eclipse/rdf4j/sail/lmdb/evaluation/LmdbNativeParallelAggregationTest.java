@@ -751,8 +751,12 @@ public class LmdbNativeParallelAggregationTest {
 	public void allPatternParallelCatastrophicCancellationPreservesGenericEncounterOrder() {
 		addCancellationSequence("parallelCancellationControl", vf -> new Literal[] { vf.createLiteral(10),
 				vf.createLiteral(-10), vf.createLiteral(1) });
-		addCancellationSequence("parallelCancellationFloating", vf -> new Literal[] { vf.createLiteral(1.0e16d),
-				vf.createLiteral(-1.0e16d), vf.createLiteral(1.0d) });
+		// The two patterns cost about the same, so the plan may start with either. With the values in index order, both
+		// starts deliver them in the same sequence, and one exact sum is due whatever the plan.
+		Literal[] encounter = inIndexOrder("parallelCancellationOrder", vf -> new Literal[] {
+				vf.createLiteral(1.0e16d), vf.createLiteral(-1.0e16d), vf.createLiteral(1.0d) });
+		addCancellationSequence("parallelCancellationFloating", vf -> encounter);
+		double expectedSum = encounter[0].doubleValue() + encounter[1].doubleValue() + encounter[2].doubleValue();
 
 		String controlQuery = cancellationSequenceQuery("parallelCancellationControl");
 		long controlBefore = LmdbNativeParallelAggregation.PARALLEL_RUNS.get();
@@ -776,10 +780,9 @@ public class LmdbNativeParallelAggregationTest {
 		assertThat(result).singleElement().satisfies(row -> {
 			Literal sum = (Literal) row.getValue("sum");
 			assertThat(sum.getCoreDatatype()).isEqualTo(CoreDatatype.XSD.DOUBLE);
-			// This unordered three-value multiset has two possible IEEE-754 fold results.
-			// Exact prefix-order behavior is checked separately through the actual GROUP fallback entry.
-			assertThat(sum.getLabel()).isIn("0.0", "1.0");
-			assertThat(sum.doubleValue()).isIn(0.0d, 1.0d);
+			// Other orders of these three values fold to a different sum.
+			assertThat(sum.getLabel()).isEqualTo(Double.toString(expectedSum));
+			assertThat(sum.doubleValue()).isEqualTo(expectedSum);
 		});
 		List<String> actual = serializedRows(result);
 		assertThat(actual).isEqualTo(rowsWithProperty(PARALLEL_FLAG, "false", query));
@@ -1144,6 +1147,26 @@ public class LmdbNativeParallelAggregationTest {
 				connection.add(node, valuePredicate, values[i]);
 			}
 			connection.commit();
+		}
+	}
+
+	/** The values in the order in which an index scan over their predicate delivers them. */
+	private Literal[] inIndexOrder(String family, Function<ValueFactory, Literal[]> valuesFactory) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI subject = vf.createIRI(EX, family + "/subject");
+			IRI predicate = vf.createIRI(EX, family + "Value");
+			Literal[] values = valuesFactory.apply(vf);
+			for (Literal value : values) {
+				connection.add(subject, predicate, value);
+			}
+			try (var statements = connection.getStatements(subject, predicate, null, false)) {
+				Literal[] ordered = statements.stream()
+						.map(statement -> (Literal) statement.getObject())
+						.toArray(Literal[]::new);
+				assertThat(ordered).containsExactlyInAnyOrder(values);
+				return ordered;
+			}
 		}
 	}
 

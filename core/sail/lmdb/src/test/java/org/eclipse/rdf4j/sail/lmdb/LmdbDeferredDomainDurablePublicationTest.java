@@ -732,7 +732,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 		long predicateId;
 		try (AutoCloseable ignored = repository::shutDown) {
 			repository.init();
-			LmdbTestUtil.awaitPostReadyInitialization(seed, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(seed, 30, TimeUnit.SECONDS);
 			try (var connection = repository.getConnection()) {
 				connection.begin();
 				connection.add(S, P, O);
@@ -803,7 +803,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 		LmdbStore reopened = new LmdbStore(directory.toFile(), settings);
 		try (AutoCloseable ignored = reopened::shutDown) {
 			reopened.init();
-			LmdbTestUtil.awaitPostReadyInitialization(reopened, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(reopened, 30, TimeUnit.SECONDS);
 			assertOnlyPredicateValue(reopened.getBackingStore(), P, literal);
 			assertOnlyPredicateValue(reopened.getBackingStore(), unrelated, literal);
 			assertEquals(mixed, pairedDomain(reopened.getBackingStore(), predicateId).orElseThrow(),
@@ -825,7 +825,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 		long predicateId;
 		try (AutoCloseable ignored = repository::shutDown) {
 			repository.init();
-			LmdbTestUtil.awaitPostReadyInitialization(seed, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(seed, 30, TimeUnit.SECONDS);
 			try (var connection = repository.getConnection()) {
 				connection.begin();
 				connection.add(S, P, O);
@@ -909,7 +909,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 		LmdbStore reopened = new LmdbStore(directory.toFile(), settings);
 		try (AutoCloseable ignored = reopened::shutDown) {
 			reopened.init();
-			LmdbTestUtil.awaitPostReadyInitialization(reopened, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(reopened, 30, TimeUnit.SECONDS);
 			assertPredicateValues(reopened.getBackingStore(), java.util.Set.of(O, literal, later));
 			assertEquals(updated, pairedDomain(reopened.getBackingStore(), predicateId).orElseThrow());
 		}
@@ -925,7 +925,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 		long predicateId;
 		try (AutoCloseable ignored = repository::shutDown) {
 			repository.init();
-			LmdbTestUtil.awaitPostReadyInitialization(seed, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(seed, 30, TimeUnit.SECONDS);
 			try (var connection = repository.getConnection()) {
 				connection.add(S, P, O);
 			}
@@ -987,7 +987,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 		long predicateId;
 		try (AutoCloseable ignored = repository::shutDown) {
 			repository.init();
-			LmdbTestUtil.awaitPostReadyInitialization(seed, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(seed, 30, TimeUnit.SECONDS);
 			try (var connection = repository.getConnection()) {
 				connection.begin();
 				connection.add(S, P, canonical);
@@ -1072,7 +1072,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 		LmdbStore reopened = new LmdbStore(directory.toFile(), settings);
 		try (AutoCloseable ignored = reopened::shutDown) {
 			reopened.init();
-			LmdbTestUtil.awaitPostReadyInitialization(reopened, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(reopened, 30, TimeUnit.SECONDS);
 			assertOnlyPredicateValue(reopened.getBackingStore(), P, canonical);
 			assertOnlyPredicateValue(reopened.getBackingStore(), retainedOwner, noncanonical);
 			assertEquals(RdfTermDomain.classify(canonical),
@@ -1266,11 +1266,15 @@ class LmdbDeferredDomainDurablePublicationTest {
 		}
 	}
 
+	/**
+	 * A native commit withholds domain evidence while it runs, and index maintenance still commits after the store is
+	 * ready. So the evidence is read once no start-up maintenance remains.
+	 */
 	private static void assertReopen(Path directory, long predicateId) throws Exception {
 		LmdbStore reopened = new LmdbStore(directory.toFile(), config());
 		try {
 			reopened.init();
-			LmdbTestUtil.awaitPostReadyInitialization(reopened, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(reopened, 30, TimeUnit.SECONDS);
 			assertRows(reopened.getBackingStore());
 			assertEquals(RdfTermDomain.IRI, pairedDomain(reopened.getBackingStore(), predicateId).orElseThrow());
 		} finally {

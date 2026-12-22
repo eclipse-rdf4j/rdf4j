@@ -36,6 +36,7 @@ import static org.lwjgl.util.lmdb.LMDB.MDB_CURRENT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_MAP_FULL;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
+import static org.lwjgl.util.lmdb.LMDB.MDB_NOSYNC;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTFOUND;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTLS;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
@@ -51,7 +52,6 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_env_create;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_open;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_set_mapsize;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_set_maxdbs;
-import static org.lwjgl.util.lmdb.LMDB.mdb_env_stat;
 import static org.lwjgl.util.lmdb.LMDB.mdb_get;
 import static org.lwjgl.util.lmdb.LMDB.mdb_put;
 import static org.lwjgl.util.lmdb.LMDB.mdb_stat;
@@ -5061,9 +5061,10 @@ public class ValueStoreTest {
 		}
 	}
 
-	@Test
-	public void testLegacyRebuildMapFullAbortsAndRetriesAfterGrowth() throws Exception {
-		MapFullRebuildFixture fixture = createMapFullRebuildFixture("constrained");
+	@ParameterizedTest
+	@ValueSource(ints = { 4096, 16384 })
+	public void testLegacyRebuildMapFullAbortsAndRetriesAfterGrowth(int pageSize) throws Exception {
+		MapFullRebuildFixture fixture = createMapFullRebuildFixture("constrained", pageSize, false);
 		File constrainedDir = fixture.directory();
 		byte[] authoritativeBefore = authoritativeDictionaryDigest(constrainedDir);
 		// The first failed attempt commits partial counts until MDB_MAP_FULL, which leaves no room for another open's
@@ -5092,9 +5093,10 @@ public class ValueStoreTest {
 	 * the batch writers. A third reopen would fail with a raw MDB_MAP_FULL in the store's own bootstrap commit; that is
 	 * a store-open failure, not a reconstruction failure, so this test stops after the second attempt.
 	 */
-	@Test
-	public void testLegacyRebuildMapFullAfterReopenReportsMarkerCommitCapacity() throws Exception {
-		MapFullRebuildFixture fixture = createMapFullRebuildFixture("constrained-reopen");
+	@ParameterizedTest
+	@ValueSource(ints = { 4096, 16384 })
+	public void testLegacyRebuildMapFullAfterReopenReportsMarkerCommitCapacity(int pageSize) throws Exception {
+		MapFullRebuildFixture fixture = createMapFullRebuildFixture("constrained-reopen", pageSize, true);
 		File constrainedDir = fixture.directory();
 		byte[] authoritativeBefore = authoritativeDictionaryDigest(constrainedDir);
 		long untrustedId = fixture.datatypeIds()[fixture.datatypeIds().length - 1];
@@ -5134,12 +5136,17 @@ public class ValueStoreTest {
 		assertGrowthCompletesReconstruction(fixture);
 	}
 
-	/** A closed fixed-map store with untrusted ref_counts input, filled to STARTUP_HEADROOM_PAGES short of full. */
+	/** A closed fixed-map store with untrusted ref_counts input, filled to a small headroom short of full. */
 	private record MapFullRebuildFixture(File directory, LmdbStoreConfig config, long[] datatypeIds,
 			long[] literalIds, long nestedId) {
 	}
 
-	private MapFullRebuildFixture createMapFullRebuildFixture(String name) throws IOException {
+	/**
+	 * @param stopSecondAttemptAtMarker leave the space that {@link #headroomThatStopsTheSecondAttempt} finds instead of
+	 *                                  the plain startup headroom
+	 */
+	private MapFullRebuildFixture createMapFullRebuildFixture(String name, int pageSize,
+			boolean stopSecondAttemptAtMarker) throws IOException {
 		valueStore.close();
 		File constrainedDir = new File(dataDir, name);
 		LmdbStoreConfig config = new LmdbStoreConfig().setValueDBSize(8L * 1024 * 1024).setAutoGrow(false);
@@ -5161,23 +5168,108 @@ public class ValueStoreTest {
 		long actualMapSize = valueStore.mapSizeBytes();
 		assertEquals(LmdbStoreFormat.CURRENT_VERSION, valueStore.getFormat().getVersion());
 		valueStore.close();
+		LmdbPageSizeTestSupport.rewrite(constrainedDir, pageSize);
 		long cleanTransaction = assertClosedCleanRefCountMarker(constrainedDir);
 		replaceClosedRefCount(constrainedDir, actualMapSize, datatypeIds[referenceCount - 1], 17);
 		assertClosedExternalRefCountInput(constrainedDir, cleanTransaction, datatypeIds[referenceCount - 1], 17);
 		// Bounded startup defers reconstruction to explicit offline maintenance, but every open still makes one small
 		// bootstrap commit. Record the untrusted input once with ample capacity, measure the remaining capacity on a
-		// disposable copy, then leave the real map STARTUP_HEADROOM_PAGES pages of filler records short of full: enough
+		// disposable copy, then leave the real map a small headroom of filler records short of full: enough
 		// for the maintenance store's startup commit, too little for the offline reconstruction, which must then reach
 		// MDB_MAP_FULL.
 		new ValueStore(constrainedDir, config).close();
-		int headroom = startupHeadroomFillers(closedNativePageSize(constrainedDir, actualMapSize));
+		int headroom = startupHeadroomFillers(pageSize);
 		File capacityProbe = new File(dataDir, name + "-capacity-probe");
 		copyClosedNativeStore(constrainedDir, capacityProbe);
 		int capacity = fillClosedNativeMap(capacityProbe, actualMapSize, Integer.MAX_VALUE);
 		assertTrue("the fixed map must hold more filler records than the startup headroom", capacity > headroom);
+		if (stopSecondAttemptAtMarker) {
+			headroom = headroomThatStopsTheSecondAttempt(constrainedDir, config, actualMapSize, capacity, headroom,
+					datatypeIds[referenceCount - 1]);
+		}
 		assertEquals("the real fill stops short of the measured capacity", capacity - headroom,
 				fillClosedNativeMap(constrainedDir, actualMapSize, capacity - headroom));
 		return new MapFullRebuildFixture(constrainedDir, config, datatypeIds, literalIds, nestedId);
+	}
+
+	/**
+	 * Finds the smallest free space, in filler records and from {@code minimum} up, in which the first reconstruction
+	 * attempt commits a count batch and the second one runs out of space before its count writers. A count batch needs
+	 * a number of bytes, but every commit also rewrites a number of whole pages, so the space differs between page
+	 * sizes and cannot be converted from one to the other. Each candidate is tried on a disposable copy. Only the state
+	 * is selected here; what the second attempt reports is left to the test.
+	 */
+	private int headroomThatStopsTheSecondAttempt(File store, LmdbStoreConfig config, long actualMapSize, int capacity,
+			int minimum, long untrustedId) throws IOException {
+		for (int headroom = minimum; headroom < capacity; headroom++) {
+			File trial = new File(dataDir, store.getName() + "-headroom-" + headroom);
+			copyClosedNativeStore(store, trial);
+			assertEquals("the trial fill stops short of the measured capacity", capacity - headroom,
+					fillClosedNativeMap(trial, actualMapSize, capacity - headroom));
+			IOException firstFailure = reconstructionFailure(new ValueStore(trial, config));
+			if (firstFailure == null) {
+				throw new AssertionError("the reconstruction completes with " + headroom + " free filler records, and "
+						+ "no smaller space stops the second attempt at its marker commit");
+			}
+			if (!isCapacityFailure(firstFailure)) {
+				throw firstFailure;
+			}
+			boolean found = committedCountBatch(trial, untrustedId) && secondAttemptStopsAtMarker(trial, config);
+			LmdbTestUtil.deleteDir(trial);
+			if (found) {
+				return headroom;
+			}
+		}
+		throw new AssertionError("no free space stops the second attempt at its marker commit");
+	}
+
+	private boolean committedCountBatch(File directory, long untrustedId) throws IOException {
+		Map<Long, Long> counts = closedNativeRefCounts(directory);
+		return !counts.isEmpty() && counts.getOrDefault(untrustedId, 0L) != 17L;
+	}
+
+	private static boolean secondAttemptStopsAtMarker(File directory, LmdbStoreConfig config) throws IOException {
+		ValueStore reopened;
+		try {
+			reopened = new ValueStore(directory, config);
+		} catch (IOException full) {
+			if (isCapacityFailure(full)) {
+				// Not even the commit that every open makes fits.
+				return false;
+			}
+			throw full;
+		}
+		IOException failure = reconstructionFailure(reopened);
+		if (failure == null) {
+			return false;
+		}
+		if (!isCapacityFailure(failure)) {
+			throw failure;
+		}
+		String phase = failure.getCause() == null ? "" : failure.getCause().getMessage();
+		return !phase.endsWith("during the mutation") && !phase.endsWith("during native commit");
+	}
+
+	/** Runs the offline reconstruction, closes the store and returns the failure, or null if it completed. */
+	private static IOException reconstructionFailure(ValueStore store) throws IOException {
+		try {
+			store.reconstructReferenceCountsOffline();
+			return null;
+		} catch (IOException failure) {
+			return failure;
+		} finally {
+			store.close();
+		}
+	}
+
+	private static boolean isCapacityFailure(Throwable failure) {
+		for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+			if (cause instanceof LmdbUtil.LmdbException nativeFailure && nativeFailure.errorCode == MDB_MAP_FULL
+					|| cause.getClass().getSimpleName().equals("RefCountRecoveryMapFullException")) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static void assertRefCountRecoveryCapacityFailure(IOException failure) {
@@ -5481,52 +5573,32 @@ public class ValueStoreTest {
 	private static final int FILLER_VALUE_BYTES = 2048;
 
 	/**
-	 * LMDB pages the map-full rebuild fixture leaves free for the maintenance store's open. The lower bound is the
-	 * bootstrap commit every open makes, a page-count cost (its copy-on-write path); the upper bound is the offline
-	 * reconstruction, which rewrites ref_counts for 8,192 values, a byte-volume cost. Only 16 KiB pages were measured,
-	 * where 7 fillers share a leaf page: the open failed with 1 or 2 fillers left (0.3 pages); the reconstruction
-	 * reached MDB_MAP_FULL with 3 to 64 fillers left (0.4 to 9.1 pages, about 150 KB) and completed with 96 (13.7
-	 * pages). Two pages is the geometric middle of the 0.4 to 9.1 page window. With 4 KiB pages the same byte volume
-	 * spans four times as many pages, which would widen the upper margin if the open still needs less than two pages.
-	 * Pages of 4, 8 and 64 KiB are unmeasured.
+	 * Free space the map-full rebuild fixture leaves for the maintenance store. The lower bounds are the bootstrap
+	 * commit every open makes and, for the marker test, the first count batch; the upper bound is the offline
+	 * reconstruction, which rewrites ref_counts for 8,192 values. Measured with 16 KiB pages, where 7 fillers share a
+	 * leaf page: the open failed with 1 or 2 fillers left; the reconstruction reached MDB_MAP_FULL with 3 to 64 fillers
+	 * left (about 150 KB) and completed with 96. 32 KiB is two pages there, the geometric middle. With 4 KiB pages,
+	 * neither two free pages nor 32 KiB hold the first count batch, so the marker test only starts its search here.
 	 */
-	private static final int STARTUP_HEADROOM_PAGES = 2;
+	private static final int STARTUP_HEADROOM_BYTES = 32 * 1024;
 
 	/**
-	 * Converts {@link #STARTUP_HEADROOM_PAGES} into filler records with LMDB's leaf layout (mdb.c, PAGEHDRSZ = 16): a
+	 * Converts {@link #STARTUP_HEADROOM_BYTES} into filler records with LMDB's leaf layout (mdb.c, PAGEHDRSZ = 16): a
 	 * node of NODESIZE (8) + key + value bytes stays inline while it is at most me_nodemax, which is (pageSize - 16) /
 	 * 2 rounded down to even, minus 2; then (pageSize - 16) / (node + 2) inline nodes with their 2-byte index slots
 	 * share one leaf page. A larger node moves its value to (16 - 1 + value) / pageSize + 1 overflow pages. For 2 KiB
-	 * values this gives 14 fillers with 16 KiB pages and 2 with 4 KiB pages.
+	 * values this gives 14 fillers with 16 KiB pages and 8 with 4 KiB pages.
 	 */
 	private static int startupHeadroomFillers(int pageSize) {
+		int headroomPages = Math.ceilDiv(STARTUP_HEADROOM_BYTES, pageSize);
 		int pageHeader = 16;
 		int node = 8 + Integer.BYTES + FILLER_VALUE_BYTES;
 		int nodeMax = (((pageSize - pageHeader) / 2) & -2) - 2;
 		if (node > nodeMax) {
 			int overflowPages = (pageHeader - 1 + FILLER_VALUE_BYTES) / pageSize + 1;
-			return Math.ceilDiv(STARTUP_HEADROOM_PAGES, overflowPages);
+			return Math.ceilDiv(headroomPages, overflowPages);
 		}
-		return STARTUP_HEADROOM_PAGES * ((pageSize - pageHeader) / (node + 2));
-	}
-
-	private static int closedNativePageSize(File directory, long actualMapSize) throws IOException {
-		long env;
-		try (MemoryStack stack = stackPush()) {
-			PointerBuffer pointer = stack.mallocPointer(1);
-			E(mdb_env_create(pointer));
-			env = pointer.get(0);
-		}
-		try (MemoryStack stack = stackPush()) {
-			E(mdb_env_set_maxdbs(env, 18));
-			E(mdb_env_set_mapsize(env, actualMapSize));
-			E(mdb_env_open(env, directory.getAbsolutePath(), MDB_NOTLS, 0664));
-			MDBStat stat = MDBStat.calloc(stack);
-			E(mdb_env_stat(env, stat));
-			return stat.ms_psize();
-		} finally {
-			mdb_env_close(env);
-		}
+		return headroomPages * ((pageSize - pageHeader) / (node + 2));
 	}
 
 	private static void copyClosedNativeStore(File source, File target) throws IOException {
@@ -5540,7 +5612,7 @@ public class ValueStoreTest {
 		}
 	}
 
-	/** Writes filler records, one per raw transaction, until the limit or actual MDB_MAP_FULL. */
+	/** Writes filler records, one per raw transaction, until the limit or MDB_MAP_FULL. No file sync is needed. */
 	private int fillClosedNativeMap(File directory, long actualMapSize, int limit) throws IOException {
 		long env;
 		try (MemoryStack stack = stackPush()) {
@@ -5551,7 +5623,7 @@ public class ValueStoreTest {
 		try {
 			E(mdb_env_set_maxdbs(env, 18));
 			E(mdb_env_set_mapsize(env, actualMapSize));
-			E(mdb_env_open(env, directory.getAbsolutePath(), MDB_NOTLS, 0664));
+			E(mdb_env_open(env, directory.getAbsolutePath(), MDB_NOTLS | MDB_NOSYNC, 0664));
 			// Every writer in this fixed-map fixture uses the owner's captured physical map size.
 			int maximumEntries = Math.toIntExact(Math.min(limit, actualMapSize / FILLER_VALUE_BYTES + 1L));
 			int written = 0;
