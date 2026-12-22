@@ -89,7 +89,8 @@ class LmdbCreateTemplateTest {
 		CreateTemplateConfig template = CreateServlet.getCreateTemplate(type);
 		assertThat(template.getFields()).noneMatch(field -> field.getProperty() != null
 				&& field.getProperty().startsWith("lmdb:sketchEstimator"));
-		assertThat(template.render(defaultValues(template))).doesNotContain("lmdb:sketchEstimator");
+		assertThat(template.bind(defaultValues(template)).predicates()).noneMatch(
+				predicate -> predicate.stringValue().startsWith("http://rdf4j.org/config/sail/lmdb#sketchEstimator"));
 	}
 
 	@ParameterizedTest(name = "{0}")
@@ -156,7 +157,9 @@ class LmdbCreateTemplateTest {
 			assertThat(lmdb.getPredicateGuaranteeIndexEnabled()).isFalse();
 			assertThat(lmdb.getPredicateGuaranteeIndexAutoRebuild()).isFalse();
 			assertThat(lmdb.getPredicateGuaranteeExcludedPredicateSet()).containsExactly("urn:workbench:volatile");
-			assertThat(template.render(values)).doesNotContain("lmdb:sketchEstimatorEnabled");
+			assertThat(template.bind(values)
+					.contains(null,
+							iri("http://rdf4j.org/config/sail/lmdb#sketchEstimatorEnabled"), null)).isFalse();
 		} finally {
 			manager.shutDown();
 		}
@@ -351,7 +354,7 @@ class LmdbCreateTemplateTest {
 			Map<String, String> values) throws IOException {
 		CreateServlet servlet = new CreateServlet();
 		servlet.setRepositoryManager(manager);
-		return servlet.updateRepositoryConfig(template.render(values));
+		return servlet.updateRepositoryConfig(template.bind(values));
 	}
 
 	private static LmdbStoreConfig innermostLmdbConfig(RepositoryConfig config) {
