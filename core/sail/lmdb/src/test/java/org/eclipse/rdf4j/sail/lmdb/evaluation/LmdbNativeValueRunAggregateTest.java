@@ -48,6 +48,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbNativeValueRunAggregateTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
 	void commonSubstringCountsCompanyLabelsInDictionaryOrder(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -81,6 +82,20 @@ class LmdbNativeValueRunAggregateTest {
 			for (int i = 0; i < 65537; i++) {
 				actual.add(extra, label, vf.createLiteral("common unrelated " + i, "en"));
 			}
+			var ordered = vf.createIRI("urn:ordered");
+			var repeated = vf.createIRI("urn:repeated");
+			for (int i = 0; i < 32768; i++) {
+				var item = vf.createIRI("urn:ordered-" + i);
+				actual.add(item, type, ordered);
+				var duplicate = vf.createIRI("urn:repeated-" + i);
+				actual.add(duplicate, type, repeated);
+				for (int k = 0; k < 4; k++) {
+					int index = i * 4 + k;
+					String prefix = index % 16 == 0 ? "common " : "Company ";
+					actual.add(item, label, vf.createLiteral(prefix + index, "en"));
+					actual.add(duplicate, label, vf.createLiteral(prefix + (index % 4096), "en"));
+				}
+			}
 			var hub = vf.createIRI("urn:hub");
 			actual.add(other, type, hub);
 			actual.add(other, type, hub, graph);
@@ -96,6 +111,14 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(languageCount(actual, boundary)).isEqualTo(65537);
 			assertThat(actual.prepareTupleQuery(boundary).explain(Explanation.Level.Telemetry).toString())
 					.contains("joinedLabelBatchesActual=2");
+			String reused = query.replace("<urn:company>", "<urn:repeated>");
+			assertThat(languageCount(actual, reused)).isEqualTo(8192);
+			assertThat(actual.prepareTupleQuery(reused).explain(Explanation.Level.Telemetry).toString())
+					.contains("joinedLabelBatchesActual=2");
+			String local = query.replace("<urn:company>", "<urn:ordered>");
+			assertThat(languageCount(actual, local)).isEqualTo(8192);
+			assertThat(actual.prepareTupleQuery(local).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("joinedLabelBatchesActual=");
 			String fanout = query.replace("<urn:company>", "<urn:hub>");
 			assertThat(languageCount(actual, fanout)).isEqualTo(524288);
 			assertThat(actual.prepareTupleQuery(fanout).explain(Explanation.Level.Telemetry).toString())
