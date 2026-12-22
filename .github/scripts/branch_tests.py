@@ -24,8 +24,9 @@ import xml.etree.ElementTree as ET
 
 BUILD_PROBLEMS = re.compile(
     r'COMPILATION ERROR|Failed to execute goal|The forked VM terminated|There was a timeout|Crashed tests|'
-    r'ExecutionException|BUILD FAILURE|Could not resolve dependencies|OutOfMemoryError')
+    r'There was an error in the forked process|BUILD FAILURE|Could not resolve dependencies|OutOfMemoryError')
 REACTOR_PROBLEM = re.compile(r'\[INFO\] .*\.{3,} (FAILURE|SKIPPED)')
+BUILD_FAILED = re.compile(r'BUILD FAILURE|\[INFO\] .*\.{3,} FAILURE')
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 MAX_COPIED_CLASSES = 400
 
@@ -85,7 +86,8 @@ def build_problems(maven_log):
         with open(maven_log, errors='replace') as log:
             for line in log:
                 line = ANSI.sub('', line.rstrip())
-                if (BUILD_PROBLEMS.search(line) or REACTOR_PROBLEM.search(line)) and line not in lines:
+                reported = line.startswith(('[ERROR]', '[WARNING]')) and BUILD_PROBLEMS.search(line)
+                if (reported or BUILD_FAILED.search(line) or REACTOR_PROBLEM.search(line)) and line not in lines:
                     lines.append(line[:400])
     except OSError as problem:
         lines.append('Maven log not readable: %s' % problem)
@@ -99,7 +101,11 @@ def report(job, exit_file, maven_log, out_dir):
     except (OSError, ValueError):
         maven_exit = -1
     tests, flaky, failed, files = read_reports()
-    problems = build_problems(maven_log) if maven_exit != 0 else []
+    # With --fail-never Maven exits with 0 after a failed module: the log says whether the build failed.
+    problems = build_problems(maven_log)
+    broken = maven_exit != 0 or any(BUILD_FAILED.search(line) for line in problems)
+    if not broken:
+        problems = []
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, 'failed-tests-%s.tsv' % job), 'w') as out:
         for module, name, kind, message in failed:
@@ -125,7 +131,7 @@ def report(job, exit_file, maven_log, out_dir):
     if summary:
         with open(summary, 'a') as out:
             out.write('### %s\n\n```\n%s\n```\n' % (lines[0], '\n'.join(lines[1:]) or 'no failed tests'))
-    return 1 if failed or maven_exit != 0 else 0
+    return 1 if failed or broken else 0
 
 
 def summary(directory, needs_json):

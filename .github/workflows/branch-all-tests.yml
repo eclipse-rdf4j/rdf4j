@@ -1,9 +1,9 @@
 name: Branch all tests
 
 # Temporary. Pull request 5826 conflicts with its base branch, so "PR verify" does not run for this branch. This workflow
-# runs the unit, integration and slow tests of the branch on every push. A failed test does not stop a job or the modules
-# that depend on it: each job lists its failed tests at its end, and the last job lists those of all jobs and fails if
-# there are any. Remove this file and .github/scripts/branch_tests.py before the branch is merged.
+# runs the unit, integration and slow tests of the branch on every push. Neither a failed test nor a failed module stops
+# a job or the modules that depend on it: each job lists its failed tests and build problems at its end, and the last job
+# lists those of all jobs and fails if there are any. Remove this file and .github/scripts/branch_tests.py before the branch is merged.
 
 on:
   push:
@@ -21,7 +21,7 @@ concurrency:
 
 env:
   MAVEN_TEST_FLAGS: >-
-    -B --fail-at-end -Dmaven.test.failure.ignore=true -Dsurefire.failIfNoSpecifiedTests=false
+    -B --fail-never -Dmaven.test.failure.ignore=true -Dsurefire.failIfNoSpecifiedTests=false
     -Dmaven.javadoc.skip -Djapicmp.skip -Denforcer.skip -Danimal.sniffer.skip
 
 jobs:
