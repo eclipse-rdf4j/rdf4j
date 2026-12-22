@@ -242,7 +242,11 @@ class LmdbSailStoreEstimatorPersistenceTest {
 	void closeWritesSampledFilterSelectivitySidecarAndReloadsItAfterRestart(@TempDir File dataDir)
 			throws Exception {
 		Filter sampledFilter = firstFilter(SAMPLED_FILTER_QUERY);
+		// An idle async cleanup pass may open a publication even when there is no cleanup work.
+		// Such a publication correctly prevents a concurrent sample from entering the shared cache.
+		// This fixture tests persistence of a completed sample rather than that admission race.
 		LmdbStoreConfig config = sketchEnabledConfig("spoc")
+				.setAsyncValueCleanup(false)
 				.setOptimizerSamplingEnabled(false)
 				.setBackgroundRawSamplingMaxMillisPerCycle(0L);
 
@@ -250,6 +254,7 @@ class LmdbSailStoreEstimatorPersistenceTest {
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		double sampledPassRatioBeforeShutdown;
+		long sampledEvidenceBeforeShutdown;
 		try {
 			loadNameData(repository);
 			assertTrue(store.awaitSketchesReady(10, TimeUnit.SECONDS));
@@ -267,6 +272,8 @@ class LmdbSailStoreEstimatorPersistenceTest {
 			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.SAMPLED, estimate.getSource(),
 					"Expected sampled filter selectivity before shutdown");
 			sampledPassRatioBeforeShutdown = estimate.getPassRatio();
+			sampledEvidenceBeforeShutdown = estimate.getEvidenceCount();
+			assertTrue(sampledEvidenceBeforeShutdown > 0L, "The cached estimate must retain sampling evidence");
 		} finally {
 			repository.shutDown();
 		}
@@ -287,6 +294,7 @@ class LmdbSailStoreEstimatorPersistenceTest {
 			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.SAMPLED, estimate.getSource(),
 					"Expected sampled filter selectivity to survive LMDB restart");
 			assertEquals(sampledPassRatioBeforeShutdown, estimate.getPassRatio(), 0.00001d);
+			assertEquals(sampledEvidenceBeforeShutdown, estimate.getEvidenceCount());
 		} finally {
 			reopened.shutDown();
 		}
