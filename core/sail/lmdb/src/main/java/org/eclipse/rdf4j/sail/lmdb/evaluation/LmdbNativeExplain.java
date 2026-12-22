@@ -168,11 +168,15 @@ final class LmdbNativeExplain {
 		if (expr == null || strategy == null || reason == null || !recordsExecutionPaths(expr)) {
 			return;
 		}
-		String decline = strategy + ":" + reason;
 		synchronized (expr) {
 			StrategyDeclineSummary summary = expr.getStringMetricActual(STRATEGY_DECLINES) == null
 					? null
 					: (StrategyDeclineSummary) expr.getQueryModelMetadata(STRATEGY_DECLINE_SUMMARY_KEY);
+			// The right operand of a join is opened once per left row and declines the same way each time.
+			if (summary != null && summary.covers(strategy, reason)) {
+				return;
+			}
+			String decline = strategy + ":" + reason;
 			StrategyDeclineSummary updated = summary == null
 					? StrategyDeclineSummary.first(decline)
 					: summary.add(decline);
@@ -775,6 +779,21 @@ final class LmdbNativeExplain {
 
 		private static StrategyDeclineSummary first(String decline) {
 			return new StrategyDeclineSummary(new String[] { decline }, false);
+		}
+
+		/** Whether the summary cannot change by this decline. Builds no text. */
+		private boolean covers(String strategy, String reason) {
+			if (truncated) {
+				return true;
+			}
+			for (String decline : declines) {
+				if (decline.length() == strategy.length() + 1 + reason.length() && decline.startsWith(strategy)
+						&& decline.charAt(strategy.length()) == ':'
+						&& decline.startsWith(reason, strategy.length() + 1)) {
+					return true;
+				}
+			}
+			return false;
 		}
 
 		private StrategyDeclineSummary add(String decline) {
