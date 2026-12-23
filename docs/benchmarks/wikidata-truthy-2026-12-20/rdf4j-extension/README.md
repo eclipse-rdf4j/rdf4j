@@ -1,6 +1,7 @@
 # RDF4J extension
 
-See the [16 GiB heap results](coverage-ce537c67.md) and the
+See [native postings and identifiers](native-c786ac98.md) for all 141 queries,
+including first-use and repeat times. See the [16 GiB heap results](coverage-ce537c67.md) and the
 [earlier 22 December run](routes-2026-12-22.md) for all 18 results.
 
 These 18 Wikidata Truthy queries measure label search in different SPARQL
