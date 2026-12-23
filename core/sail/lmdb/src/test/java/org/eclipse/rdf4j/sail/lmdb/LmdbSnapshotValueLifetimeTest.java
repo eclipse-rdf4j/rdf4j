@@ -2064,6 +2064,96 @@ class LmdbSnapshotValueLifetimeTest {
 		}
 	}
 
+	/**
+	 * The drain that a reader's release wakes has removed the last record but not committed: the queue already looks
+	 * empty to everyone else. Only the publication owner knows that this commit is behind it, and from then on an empty
+	 * transaction leaves the ValueStore environment alone.
+	 */
+	@Test
+	@Timeout(value = 60, unit = TimeUnit.SECONDS)
+	void queueThatLooksEmptyBeforeTheDrainCommitsIsSettledOnlyForThePublicationOwner(@TempDir File dataDir)
+			throws Exception {
+		HeldRetirementDrainStore store = new HeldRetirementDrainStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc")
+				.setAsyncValueCleanup(false)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
+				.setForceSync(true));
+		IRI subject = VF.createIRI("urn:snapshot-lifetime:uncommitted-drain-subject");
+		Value object = VF.createLiteral("uncommitted drain value");
+		AtomicReference<Throwable> observerFailure = new AtomicReference<>();
+		Thread observer = null;
+		store.init();
+		try {
+			LmdbGcTestMaintenance.awaitPostReady(store);
+			assertTrue(store.awaitIndexRebuild(10, TimeUnit.SECONDS), "the start-up commits must be finished");
+			LmdbSailStore backing = store.getBackingStore();
+			ValueStore values = backing.valueStore();
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				writer.addStatement(subject, PREDICATE, object);
+				writer.commit();
+			}
+			SailDataset pinnedReader = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT_READ);
+			try {
+				// The dataset pins its native snapshot with its first read.
+				try (CloseableIteration<? extends Statement> statements = pinnedReader.getStatements(subject, PREDICATE,
+						object)) {
+					assertTrue(statements.hasNext());
+				}
+				try (SailConnection writer = store.getConnection()) {
+					writer.begin(IsolationLevels.SNAPSHOT);
+					writer.removeStatements(subject, PREDICATE, object);
+					writer.commit();
+				}
+				assertTrue(backing.hasRetiredValueIds(), "the pinned reader keeps the removed values queued");
+				store.holdNextDrain.set(true);
+			} finally {
+				pinnedReader.close();
+			}
+			assertTrue(store.drainUncommitted.await(10, TimeUnit.SECONDS),
+					"the release of the reader must start a drain on a thread of its own");
+			assertFalse(backing.hasRetiredValueIds(), "the open transaction already counts as an empty queue");
+			long uncommitted = values.lastTransactionId();
+
+			observer = new Thread(() -> {
+				try {
+					LmdbGcTestMaintenance.drainRetirementsUntilCommitted(backing);
+				} catch (Throwable failure) {
+					observerFailure.set(failure);
+				}
+			}, "retirement-commit-observer");
+			observer.start();
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+			while (!hasStackFrame(observer.getStackTrace(), LmdbSailStore.class.getName(), "acquireWriterLease")) {
+				assertTrue(observer.isAlive(), "the observer must not return before the drain has committed");
+				assertTrue(System.nanoTime() < deadline, "the observer must wait for the owner of the publication");
+				Thread.onSpinWait();
+			}
+			assertEquals(uncommitted, values.lastTransactionId(), "the drain is still held before its commit");
+			store.releaseDrain.countDown();
+			observer.join(TimeUnit.SECONDS.toMillis(10));
+			assertFalse(observer.isAlive(), "the observer must return after the drain has committed");
+			assertNull(observerFailure.get());
+
+			long settled = values.lastTransactionId();
+			assertTrue(settled > uncommitted, "the commit of the drain must be behind the observer");
+			assertFalse(backing.hasRetiredValueIds());
+			assertEquals(LmdbValue.UNKNOWN_ID, values.getId(subject), "the removed subject must be reclaimed");
+			assertTrue(store.drainEnded.await(10, TimeUnit.SECONDS), "the drain must end");
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				writer.commit();
+			}
+			assertEquals(settled, values.lastTransactionId(),
+					"neither the ended drain nor an empty transaction may commit the ValueStore environment");
+		} finally {
+			store.releaseDrain.countDown();
+			if (observer != null) {
+				observer.join(TimeUnit.SECONDS.toMillis(10));
+			}
+			store.shutDown();
+		}
+	}
+
 	@Test
 	void retirementWaitsForOldestPinnedReaderThenDrainsAfterClose(@TempDir File dataDir) throws Exception {
 		// Keep this test independent of resize fallback. The small-map test below covers forced invalidation.
@@ -2157,7 +2247,9 @@ class LmdbSnapshotValueLifetimeTest {
 			long oldestPinnedRevision = tripleStore.getTxnManager().minPinnedSnapshotRevision();
 			assertTrue(oldestPinnedRevision == Long.MAX_VALUE || oldestPinnedRevision >= tripleStore.getDataRevision(),
 					"all remaining readers must be at or beyond the removal generation before reclamation");
-			LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
+			// Releasing the last older reader also wakes a drain on a thread of its own. Its commit must be behind us
+			// before native transaction ids are compared.
+			LmdbGcTestMaintenance.drainRetirementsUntilCommitted(store.getBackingStore());
 			assertFalse(store.getBackingStore().hasRetiredValueIds(),
 					"the deleting connection's detached snapshot must not pin IDs beyond publication");
 			long tripleTxnIdBeforeEmpty = lastTxnId(tripleStore.env);
@@ -2691,6 +2783,41 @@ class LmdbSnapshotValueLifetimeTest {
 								}
 							}
 							return super.estimatePersistedUnusedBatchWriteBytes(maximum);
+						}
+					}, TripleStore::new);
+		}
+	}
+
+	/** Holds one durable retirement drain after it has emptied the queue and before it commits. */
+	private static final class HeldRetirementDrainStore extends LmdbStore {
+		private final AtomicBoolean holdNextDrain = new AtomicBoolean();
+		private final CountDownLatch drainUncommitted = new CountDownLatch(1);
+		private final CountDownLatch releaseDrain = new CountDownLatch(1);
+		private final CountDownLatch drainEnded = new CountDownLatch(1);
+
+		private HeldRetirementDrainStore(File dataDir, LmdbStoreConfig config) {
+			super(dataDir, config);
+		}
+
+		@Override
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config,
+					(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties, valueConfig) {
+						@Override
+						void removeRetiredIds(RetiredValueIdStore.DrainBatch batch) throws IOException {
+							super.removeRetiredIds(batch);
+							if (holdNextDrain.getAndSet(false)) {
+								drainUncommitted.countDown();
+								LmdbSnapshotValueLifetimeTest.await(releaseDrain);
+							}
+						}
+
+						@Override
+						void durableRetirementDrainEndedForTest() {
+							if (drainUncommitted.getCount() == 0) {
+								drainEnded.countDown();
+							}
 						}
 					}, TripleStore::new);
 		}
