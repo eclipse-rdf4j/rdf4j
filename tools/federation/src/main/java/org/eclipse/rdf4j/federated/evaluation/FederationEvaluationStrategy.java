@@ -128,11 +128,17 @@ import org.eclipse.rdf4j.query.MalformedQueryException;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.algebra.DescribeOperator;
+import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Service;
+import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
@@ -970,6 +976,29 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 			Value selection = name.hasValue() ? name.getValue() : bindings.getValue(name.getName());
 			return (selection == null ? enumerated : fixed).evaluate(bindings);
 		};
+	}
+
+	/**
+	 * The pattern of an ASK query or of an update has no projection of its own. A projection inside it, such as that of
+	 * an optional path step, has to keep the bindings of the operand that it is joined with.
+	 */
+	@Override
+	protected QueryEvaluationStep prepare(Projection projection, QueryEvaluationContext context)
+			throws QueryEvaluationException {
+		if (isOperand(projection) && !ProjectionIterator.hasEnclosingProjection(projection, context)) {
+			context = new DatasetQueryEvaluationContext(context, context.getDataset(), true);
+		}
+		return super.prepare(projection, context);
+	}
+
+	private static boolean isOperand(Projection projection) {
+		for (QueryModelNode node = projection.getParentNode(); node != null; node = node.getParentNode()) {
+			if (!(node instanceof QueryRoot || node instanceof Slice || node instanceof Distinct
+					|| node instanceof Reduced || node instanceof Order || node instanceof DescribeOperator)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static boolean hasScopedContext(QueryEvaluationContext context) {
