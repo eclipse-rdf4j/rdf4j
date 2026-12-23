@@ -24,7 +24,6 @@ import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
-import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Filter;
@@ -239,6 +238,24 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 		addMappedBoundVariableEvidence(pattern, context, frontierProbe, candidates);
 		context.requireAdmittedRead();
 		return candidates;
+	}
+
+	@Override
+	public double distinctValues(StatementPattern pattern, String variable, EstimateContext context) {
+		context.requireAdmittedRead();
+		FrontierLeafProbe probe = authoritative() && context.nativeEvidenceAllowed()
+				? frontierProbe(pattern, context)
+				: null;
+		if (probe == null) {
+			return Double.NaN;
+		}
+		for (int component = 0; component < 4; component++) {
+			// A repeated variable has the same values in each of its positions.
+			if (variable.equals(variableName(LmdbFrontierProbeFactory.componentVariable(pattern, component)))) {
+				return mappedDistinct(context, probe, component);
+			}
+		}
+		return Double.NaN;
 	}
 
 	private void addMappedBoundVariableEvidence(StatementPattern pattern, EstimateContext context,
@@ -648,25 +665,9 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 	private Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> estimateFiniteSurface(
 			BindingSetAssignment anchor, TupleExpr accessKernel) {
 		if (exactFiniteSurfaceProvider != null) {
-			return exactFiniteSurfaceProvider.estimate(finiteRelation(anchor), accessKernel);
+			return exactFiniteSurfaceProvider.estimate(LmdbFiniteRelationEstimates.relation(anchor), accessKernel);
 		}
 		return finiteJoinSurfaceEstimator.estimate(List.of(anchor), accessKernel, Map.of());
-	}
-
-	private static FiniteRelationEstimate finiteRelation(BindingSetAssignment assignment) {
-		List<String> variables = assignment.getBindingNames().stream().sorted().toList();
-		List<List<Value>> rows = new ArrayList<>();
-		Iterable<BindingSet> bindingSets = assignment.getBindingSets();
-		if (bindingSets != null) {
-			for (BindingSet bindingSet : bindingSets) {
-				List<Value> row = new ArrayList<>(variables.size());
-				for (String variable : variables) {
-					row.add(bindingSet.getValue(variable));
-				}
-				rows.add(row);
-			}
-		}
-		return FiniteRelationEstimate.fromRows(variables, rows, "finite-values");
 	}
 
 	@FunctionalInterface

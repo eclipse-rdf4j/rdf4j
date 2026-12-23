@@ -97,6 +97,10 @@ final class LmdbPrefixEvidenceResolver {
 	 * statement pattern in it that has the fewest. Without the bound a prefix without variable evidence is taken to
 	 * carry a different value in every row, and a join with it is then estimated at the rows of the joined factor
 	 * however often the prefix repeats a value.
+	 *
+	 * <p>
+	 * The estimate of a single pattern gives a variable without evidence one value per row as well. That is no count of
+	 * its values: the statistics are asked for them, and the rows remain the bound only when they cannot answer.
 	 */
 	private BagEstimate withValueDomainBounds(BagEstimate prefix, TupleExpr expression, List<TupleExpr> factors,
 			double rows, CostContext cost, EstimateContext context, LmdbEstimatorOptimizationScope scope) {
@@ -106,6 +110,7 @@ final class LmdbPrefixEvidenceResolver {
 			if (!(factor instanceof StatementPattern pattern) || !LmdbPlanningGraphEvidence.allows(factor)) {
 				continue;
 			}
+			EstimateContext leafContext = null;
 			BagEstimate leaf = null;
 			for (Var variable : pattern.getVarList()) {
 				if (variable == null || variable.hasValue() || variable.getName() == null
@@ -113,11 +118,20 @@ final class LmdbPrefixEvidenceResolver {
 					continue;
 				}
 				if (leaf == null) {
-					leaf = rawEstimate(List.of(factor), cost, context, scope);
+					TupleExpr standalone = LmdbEstimatorExpressionSupport.join(List.of(factor));
+					leafContext = prefixContext(standalone, cost, context);
+					leaf = engine.estimate(standalone, leafContext, scope);
 					context.requireAdmittedRead();
 				}
 				VariableEstimate evidence = leaf.variable(variable.getName());
 				double distinct = evidence.boundRows() > 0.0d ? evidence.distinctRows() : Double.NaN;
+				if (distinct > 1.0d && distinct >= leaf.rows()) {
+					double counted = engine.distinctValues(pattern, variable.getName(), leafContext);
+					context.requireAdmittedRead();
+					if (counted >= 1.0d && counted < distinct) {
+						distinct = counted;
+					}
+				}
 				if (Double.isFinite(distinct) && distinct >= 1.0d) {
 					if (bounds == null) {
 						bounds = new LinkedHashMap<>();
@@ -146,7 +160,11 @@ final class LmdbPrefixEvidenceResolver {
 	private BagEstimate rawEstimate(List<TupleExpr> factors, CostContext cost, EstimateContext context,
 			LmdbEstimatorOptimizationScope scope) {
 		TupleExpr prefixExpression = LmdbEstimatorExpressionSupport.join(factors);
-		EstimateContext prefixContext = rootContext.apply(prefixExpression)
+		return engine.estimate(prefixExpression, prefixContext(prefixExpression, cost, context), scope);
+	}
+
+	private EstimateContext prefixContext(TupleExpr prefixExpression, CostContext cost, EstimateContext context) {
+		return rootContext.apply(prefixExpression)
 				.withAdmittedRead(context.admittedRead())
 				.withFilterReadContext(context.filterReadContext() == null ? null
 						: context.filterReadContext().forExpression(prefixExpression))
@@ -154,7 +172,6 @@ final class LmdbPrefixEvidenceResolver {
 				.withMetricsPreference(EstimateContext.MetricsPreference.NONE)
 				.withExactProbePermission(cost.getEstimationTier() != null
 						&& cost.getEstimationTier().allowsExactEstimates());
-		return engine.estimate(prefixExpression, prefixContext, scope);
 	}
 
 	FiniteRelationEstimate finiteBindings(Map<String, Set<Value>> values) {

@@ -34,7 +34,8 @@ final class LmdbFiniteRelationEstimates {
 	private LmdbFiniteRelationEstimates() {
 	}
 
-	static BagEstimate finiteRelation(BindingSetAssignment assignment, EstimateContext context) {
+	/** The rows of a literal VALUES table, with its variables in name order. */
+	static FiniteRelationEstimate relation(BindingSetAssignment assignment) {
 		List<String> variables = assignment.getBindingNames().stream().sorted().toList();
 		List<List<Value>> rows = new ArrayList<>();
 		Iterable<BindingSet> bindingSets = assignment.getBindingSets();
@@ -47,7 +48,12 @@ final class LmdbFiniteRelationEstimates {
 				rows.add(row);
 			}
 		}
-		FiniteRelationEstimate relation = FiniteRelationEstimate.fromRows(variables, rows, "finite-values");
+		return FiniteRelationEstimate.fromRows(variables, rows, "finite-values");
+	}
+
+	static BagEstimate finiteRelation(BindingSetAssignment assignment, EstimateContext context) {
+		FiniteRelationEstimate relation = relation(assignment);
+		List<String> variables = relation.variables();
 		BagEstimate local = BagEstimate.exact(relation.rows(), "finite-values").withFiniteRelation(relation);
 		double invocations = Math.max(context.invocationCount(), context.prefixEstimate().rows());
 		if (invocations <= 1.0d || relation.rows() == 0.0d) {

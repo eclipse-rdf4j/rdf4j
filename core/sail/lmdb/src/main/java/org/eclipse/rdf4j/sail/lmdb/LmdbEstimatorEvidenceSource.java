@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.util.List;
 import java.util.Optional;
 
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
@@ -29,6 +30,11 @@ interface LmdbEstimatorEvidenceSource {
 
 	default BagEstimate refineResolvedLeaf(TupleExpr expression, EstimateContext context, BagEstimate resolved) {
 		return resolved;
+	}
+
+	/** The distinct values of {@code variable} in {@code pattern}, or NaN when no statistics count them. */
+	default double distinctValues(StatementPattern pattern, String variable, EstimateContext context) {
+		return Double.NaN;
 	}
 
 	default Optional<JoinEvidence> joinEvidence(TupleExpr left, TupleExpr right, EstimateContext context) {

@@ -85,6 +85,11 @@ final class LmdbEstimationEngine {
 		return estimateQualified(expression, context, scope).estimate();
 	}
 
+	/** The distinct values of {@code variable} in {@code pattern}, or NaN when no statistics count them. */
+	double distinctValues(StatementPattern pattern, String variable, EstimateContext context) {
+		return evidenceSource.distinctValues(pattern, variable, context);
+	}
+
 	ResolvedEstimate estimateQualified(TupleExpr expression, EstimateContext context,
 			LmdbEstimatorOptimizationScope scope) {
 		return new Session(scope).estimateQualified(Objects.requireNonNull(expression, "expression"),

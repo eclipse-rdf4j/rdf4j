@@ -32,6 +32,8 @@ import org.eclipse.rdf4j.benchmark.common.ThemeQueryCatalog;
 import org.eclipse.rdf4j.benchmark.rio.util.ThemeDataSetGenerator;
 import org.eclipse.rdf4j.benchmark.rio.util.ThemeDataSetGenerator.Theme;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.Filter;
@@ -40,6 +42,7 @@ import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
@@ -86,6 +89,7 @@ class LmdbPreparedSparseBindingContinuationTest {
 				TupleExpr parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
 						ThemeQueryCatalog.queryFor(Theme.SPARSE, 6), null).getTupleExpr();
 				TupleExpr complete = parsed instanceof QueryRoot ? parsed : new QueryRoot(parsed);
+				double storedRowsPerLookup = storedRowsPerObject(source, store.getValueFactory().createIRI(MEMBER));
 				var pipeline = new LmdbQueryOptimizerPipeline(strategy, source, statistics);
 				pipeline.withPreparedQueryEntry(complete, null, EmptyBindingSet.getInstance(), (prepared, cascades) -> {
 					TupleExpr input = prepared;
@@ -107,7 +111,7 @@ class LmdbPreparedSparseBindingContinuationTest {
 							+ " continuation immediately after a typed fresh-alias ANTI; no semantic-red claim: "
 							+ provenance + "\n" + selected);
 					for (Continuation continuation : continuations) {
-						check(selected, continuation, runtime, strategy, provenance);
+						check(selected, continuation, runtime, strategy, storedRowsPerLookup, provenance);
 					}
 					return null;
 				});
@@ -139,7 +143,7 @@ class LmdbPreparedSparseBindingContinuationTest {
 	}
 
 	private static void check(TupleExpr selected, Continuation continuation, LmdbEstimatorRuntime runtime,
-			DefaultEvaluationStrategy strategy, String provenance) {
+			DefaultEvaluationStrategy strategy, double storedRowsPerLookup, String provenance) {
 		Filter prefix = continuation.prefix();
 		StatementPattern member = continuation.member();
 		// getAssuredBindingNames() never names the target of a BIND, because its expression can fail. The binding
@@ -205,6 +209,9 @@ class LmdbPreparedSparseBindingContinuationTest {
 				() -> assertEquals(invocations, append.number("invocations"), 0.0d, "native invocation quantity"),
 				() -> assertEquals(producer.getAccessRowsBeforeFilter(), append.number("accessRows"), 0.0d,
 						"native access rows per invocation"),
+				// The statistics sample the distinct organizations: they estimate 1,105 for the 1,000 here.
+				() -> assertEquals(storedRowsPerLookup, append.number("accessRows"), storedRowsPerLookup * 0.15d,
+						"the stored memberOf statements per organization"),
 				() -> assertEquals(producer.getAccessRowsBeforeFilter() * invocations, append.number("sequential"),
 						0.0d,
 						"native scanned rows"),
@@ -222,6 +229,19 @@ class LmdbPreparedSparseBindingContinuationTest {
 		List<TupleExpr> result = new ArrayList<>(joinFactors(join.getLeftArg()));
 		result.addAll(joinFactors(join.getRightArg()));
 		return result;
+	}
+
+	private static double storedRowsPerObject(TripleSource source, IRI predicate) {
+		long rows = 0L;
+		Set<Value> objects = new HashSet<>();
+		try (var statements = source.getStatements(null, predicate, null)) {
+			while (statements.hasNext()) {
+				objects.add(statements.next().getObject());
+				rows++;
+			}
+		}
+		assertTrue(rows > 0L, "COVERAGE_PREREQUISITE: no stored statement of the continuation");
+		return (double) rows / objects.size();
 	}
 
 	/** A statement pattern also reports the names of its constants, which are no variables of the query. */
