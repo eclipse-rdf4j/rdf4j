@@ -1207,6 +1207,9 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 				&& canMaterializeSmallLiteralFilterAnchor(filter, condition, anchor, bindingName)) {
 			BindingSetAssignment materialized = annotateFiniteAnchor(filter, condition,
 					expandFiniteAnchor(filter, condition, anchor, bindingName), bindingName);
+			// The rows are distinct values of one variable and take the place of the filter, as the rows of the packed
+			// finite-filter rule do. The native engine may fold them into one index probe per value.
+			materialized.setLongMetricPlanned(TelemetryMetricNames.OPTIMIZER_EXACT_VALUES, 1L);
 			IRI guaranteePredicate = consumedGuaranteePredicate(filter, condition, materialized, bindingName);
 			if (guaranteePredicate != null) {
 				// The filter is dropped (and the anchor expanded) on the strength of this predicate's guarantee:

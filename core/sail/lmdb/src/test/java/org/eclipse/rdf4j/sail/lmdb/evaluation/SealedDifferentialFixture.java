@@ -43,6 +43,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceRes
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.StrictEvaluationStrategyFactory;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
@@ -356,6 +357,14 @@ final class SealedDifferentialFixture implements AutoCloseable {
 				input.forEach(tq::setBinding);
 			}
 			return tq.explain(Explanation.Level.Telemetry).toString();
+		}
+	}
+
+	/** The plan tree of one native execution with its counters. */
+	GenericPlanNode executedPlan(String query) {
+		System.setProperty(FLAG, "true");
+		try (SailRepositoryConnection c = repository.getConnection()) {
+			return prepare(c, query, true).explain(Explanation.Level.Telemetry).toGenericPlanNode();
 		}
 	}
 

@@ -199,7 +199,7 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 		}
 		if (input instanceof NativeAliasJoinMemoPlan memo) {
 			return new NativeAliasJoinMemoPlan(
-					new JoinPlan(bind(memo.original.left), bind(memo.original.right), filters));
+					new JoinPlan(bind(memo.original.left), bind(memo.original.right), filters), memo.firstMatchOnly);
 		}
 		if (input instanceof JoinPlan join) {
 			return new JoinPlan(bind(join.left), bind(join.right), filters);

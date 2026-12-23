@@ -368,14 +368,13 @@ public class LmdbNativeQueryExplanationTest {
 
 		String rendered = explain(Explanation.Level.Optimized, query).toString();
 
-		// The planner leads the inner path with the optimizer-produced finite domain itself (a two-row VALUES leaf
-		// whose
-		// variable is the ?name pattern's object), so the ?name probes are the per-value probes an ExactDomainDrive
-		// would issue; no row is read before the domain.
+		// The optimizer puts the two names in the place of the filter and marks them as exact values, so the native
+		// compiler folds them into the ?name pattern: one index probe per name leads the inner path, and no row is
+		// read before the domain.
 		assertThat(rendered)
 				.as("a null-rejected OPTIONAL join must become an inner path driven by the exact domain")
-				.containsPattern("MultiJoin\\(order=\\[Values\\(rows=2\\) -> Pattern\\(s=\\?s#\\d+, p=const\\(\\d+\\), "
-						+ "o=\\?name#\\d+")
+				.containsPattern("MultiJoin\\(order=\\[ExactDomainDrive\\(slot=\\?name#\\d+, arity=2, "
+						+ "access=per-value-index")
 				.doesNotContain("LeftJoin(");
 	}
 

@@ -507,15 +507,15 @@ final class NativeSealedProjection {
 		RowProjection output = new RowProjection(names, targets, demanded, rows.sourceSlots, rows.layout, source,
 				carrier.catalog, semantic, rows.arg, inputs, proof.localRules(), witnessEligible);
 		if (!witnessEligible && innerOrder == null && absorbed.isEmpty()
-				&& observer instanceof Distinct distinctObserver
-				&& distinctObserver.getArg() == projection && output.factsFollowVisibleRow()
+				&& projection.getParentNode() instanceof Distinct && output.factsFollowVisibleRow()
 				&& rows.orderSlots.length == 0 && rows.offset == 0L && rows.limit < 0L
 				&& SlotPlan.encounterOrderReplaySafe(rows.arg)
 				&& QueryEvaluationUtility.isRepeatableWithinPreparation(copy)
 				&& QueryEvaluationUtility.canDiscardWithoutEvaluation(copy)) {
 			// The projection's DISTINCT consumer deduplicates on the visible names, all of them demanded source slots
 			// that the rewrite retains: private mandatory components become existence witnesses (see the obligation
-			// in LmdbNativeDistinctOptionalWitnesses). The rows, their first occurrences and their facts are unchanged.
+			// in LmdbNativeDistinctOptionalWitnesses). The rows, their first occurrences and their facts are unchanged,
+			// and so is what a slice above the DISTINCT keeps.
 			long retained = NativeSlotOrder.mask(rows.sourceSlots);
 			for (String name : rows.optionalOnlyNames) {
 				Integer optional = rows.layout.slot(name);
@@ -927,6 +927,25 @@ final class NativeSealedProjection {
 	}
 
 	/**
+	 * Whether the condition reads its row as it is. A FILTER in a group of its own resolves its condition in the names
+	 * of that group. A name outside them that the condition declares itself (a variable of an EXISTS pattern) is hidden
+	 * from it, which changes nothing when no row this body evaluates can bind that name.
+	 */
+	private static boolean conditionSeesRow(Filter filter, Set<String> visible) {
+		if (FilterBindingScope.allowsAllConditionBindings(filter))
+			return true;
+		FilterBindingScope.ConditionBindingReads reads = FilterBindingScope
+				.conditionBindingReads(filter.getCondition());
+		if (!reads.complete())
+			return false;
+		Set<String> resolved = FilterBindingScope.resolve(filter).bindingNames();
+		for (String name : reads.bindingNames())
+			if (visible.contains(name) && !resolved.contains(name))
+				return false;
+		return true;
+	}
+
+	/**
 	 * A computed BIND expression: any value expression without a tuple expression, with a complete read set. Whether
 	 * the native engine computes it itself is decided by the physical proof, which admits only a native computed copy.
 	 */
@@ -1057,6 +1076,11 @@ final class NativeSealedProjection {
 		// Where a computed target is a local name although it is unbound (see guarded): on every row of its Extension,
 		// which above an OPTIONAL or UNION is every row of that arm.
 		IdentityHashMap<TupleExpr, Map<Integer, List<Long>>> localRules = new IdentityHashMap<>();
+		// Nodes the planner proved empty, with every operator above them that then gives no row either. The native
+		// compiler folds each of them to its empty plan, so no copy, computed target or condition of theirs is a node
+		// of
+		// the plan, and none of them is evaluated.
+		Set<TupleExpr> withoutRows = Collections.newSetFromMap(new IdentityHashMap<>());
 		// Whether a node can give a row that binds no name, where that is known exactly (VALUES); for every other
 		// node a domain that assures no name stands for "it can".
 		IdentityHashMap<TupleExpr, Boolean> emptyRows = new IdentityHashMap<>();
@@ -1169,7 +1193,7 @@ final class NativeSealedProjection {
 				for (Filter unitFilter : unitFilters) {
 					// The same conditions as a Filter node of a body; its argument binds the projected names.
 					if (!unitFilter.getRequiredInputBindingNames().isEmpty()
-							|| !FilterBindingScope.allowsAllConditionBindings(unitFilter))
+							|| !conditionSeesRow(unitFilter, projected))
 						return why.no(Refusal.CONDITION_NAME);
 					Set<String> readNames = filterNames(unitFilter.getCondition(), projected, storeIds, projected, why);
 					if (readNames == null)
@@ -1339,6 +1363,7 @@ final class NativeSealedProjection {
 			if (type == EmptySet.class) {
 				// A pattern the planner proved empty: no row, so no name and no producer event.
 				domains.put(node, new Domain(0L, 0L, 0L));
+				withoutRows.add(node);
 				continue;
 			}
 			if (type == Service.class && storeIds) {
@@ -1384,6 +1409,14 @@ final class NativeSealedProjection {
 				if (!visit.after) {
 					pending.push(new Visit(node, true));
 					pending.push(new Visit(extension.getArg(), false));
+					continue;
+				}
+				if (withoutRows.contains(extension.getArg())) {
+					// The targets stay known: the input semantics of the projection cover every assignment of the body.
+					for (ExtensionElem element : extension.getElements())
+						targets.add(element.getName());
+					domains.put(node, new Domain(0L, 0L, 0L));
+					withoutRows.add(node);
 					continue;
 				}
 				Domain input = domains.get(extension.getArg());
@@ -1476,21 +1509,25 @@ final class NativeSealedProjection {
 					pending.push(new Visit(filter.getArg(), false));
 					continue;
 				}
+				if (withoutRows.contains(filter.getArg())) {
+					domains.put(node, new Domain(0L, 0L, 0L));
+					withoutRows.add(node);
+					continue;
+				}
 				// A filter passes its argument's rows through: same possible, assured and resource names, and no
 				// producer event. Every name it reads must be one its own argument can bind; a relocated filter that
 				// reads a name of an enclosing operand, and a condition that cannot observe all its inputs through its
 				// scope, keep the semantic route.
 				Domain input = domains.get(filter.getArg());
 				long computed = computedMasks.getOrDefault(filter.getArg(), 0L);
-				if (!filter.getRequiredInputBindingNames().isEmpty()
-						|| !FilterBindingScope.allowsAllConditionBindings(filter))
-					return why.no(Refusal.CONDITION_NAME);
 				// The pattern of an EXISTS in this condition is correlated with the row: it may read every name the
 				// argument can bind, and every name this body itself inherited.
 				Set<String> visible = new HashSet<>(inherited);
 				for (Map.Entry<String, Integer> slot : slots.entrySet())
 					if ((input.possible & 1L << slot.getValue()) != 0L)
 						visible.add(slot.getKey());
+				if (!filter.getRequiredInputBindingNames().isEmpty() || !conditionSeesRow(filter, visible))
+					return why.no(Refusal.CONDITION_NAME);
 				Set<String> names = filterNames(filter.getCondition(), observed, storeIds, visible, why);
 				if (names == null)
 					return null;
@@ -1522,6 +1559,11 @@ final class NativeSealedProjection {
 						return why.no(Refusal.NODE_CLASS, node);
 					pending.push(new Visit(node, true));
 					pending.push(new Visit(graph.getArg(), false));
+					continue;
+				}
+				if (withoutRows.contains(graph.getArg())) {
+					domains.put(node, new Domain(0L, 0L, 0L));
+					withoutRows.add(node);
 					continue;
 				}
 				Domain input = domains.get(graph.getArg());
@@ -1601,6 +1643,18 @@ final class NativeSealedProjection {
 				pending.push(new Visit(node, true));
 				pending.push(new Visit(right, false));
 				pending.push(new Visit(left, false));
+				continue;
+			}
+			if (type == Union.class && (withoutRows.contains(left) || withoutRows.contains(right))) {
+				// The rows of the other arm are the rows of the UNION.
+				TupleExpr arm = withoutRows.contains(left) ? right : left;
+				if (withoutRows.contains(arm))
+					withoutRows.add(node);
+				computedMasks.put(node, computedMasks.getOrDefault(arm, 0L));
+				localRules.put(node, localRules.getOrDefault(arm, Map.of()));
+				if (emptyRows.containsKey(arm))
+					emptyRows.put(node, emptyRows.get(arm));
+				domains.put(node, domains.get(arm));
 				continue;
 			}
 			Domain a = domains.get(left), b = domains.get(right);
@@ -1768,7 +1822,7 @@ final class NativeSealedProjection {
 			Set<String> possibleNames, Set<String> assuredNames, int subSelects, boolean generalPaths, int graphs,
 			int services) {
 		boolean hasAssignments() {
-			return !recipes.isEmpty() || !computedRecipes.isEmpty();
+			return !targets.isEmpty();
 		}
 
 		boolean hasComputed() {

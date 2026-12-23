@@ -388,7 +388,7 @@ final class NativeFilterLease {
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
 			return new NativeAliasJoinMemoPlan(
-					new JoinPlan(borrow(memo.original.left), borrow(memo.original.right), this));
+					new JoinPlan(borrow(memo.original.left), borrow(memo.original.right), this), memo.firstMatchOnly);
 		}
 		if (plan instanceof JoinPlan join) {
 			// Reapply relational identity/flattening while cloning the attempt. Otherwise an unused VALUES

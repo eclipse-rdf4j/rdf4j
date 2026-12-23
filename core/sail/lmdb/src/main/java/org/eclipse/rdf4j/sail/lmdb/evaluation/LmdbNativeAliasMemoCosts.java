@@ -46,6 +46,12 @@ final class LmdbNativeAliasMemoCosts {
 		double keys = expectedKeys(left, row, mask, keyMask, leftRows);
 		RowBounds rightBounds = LmdbNativeCostVectors.rowBounds(right, row, rightMask);
 		double rightRows = finiteRows(LmdbNativeCostVectors.rows(right, row, rightMask));
+		double rightHigh = rightBounds.high();
+		if (memo.firstMatchOnly) {
+			// One row of each fragment is kept and replayed. Reading the fragment is part of its own body.
+			rightRows = Math.min(1D, rightRows);
+			rightHigh = Math.min(1D, rightHigh);
+		}
 		// A complete first probe is unavoidable once a left row exists. All later probes can be replayed;
 		// allocation refusal can instead reopen the source for every left row.
 		RowBounds opens = new RowBounds(Math.min(1D, leftBounds.low()), leftBounds.high());
@@ -53,7 +59,7 @@ final class LmdbNativeAliasMemoCosts {
 				nativeBody(right, row, rightMask, assuredMask | SlotPlan.assuredMask(left)), keys, opens));
 		double captured = multiply(keys, rightRows);
 		double replayed = multiply(Math.max(0D, leftRows - keys), rightRows);
-		double rowHigh = LmdbNativeCostVector.upperMultiply(leftBounds.high(), rightBounds.high());
+		double rowHigh = LmdbNativeCostVector.upperMultiply(leftBounds.high(), rightHigh);
 		work = work.plus(LmdbNativeCostVector.builder()
 				.add(Feature.HASH_PROBE, 0D, leftRows, leftBounds.high())
 				.add(Feature.HASH_BUILD_ROW, 0D, keys, leftBounds.high())

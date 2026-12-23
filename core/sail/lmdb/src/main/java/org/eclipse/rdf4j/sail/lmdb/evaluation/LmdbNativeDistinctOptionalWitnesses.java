@@ -18,7 +18,10 @@ import java.util.Map;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelLowering.WitnessComponents;
 
-/** Removes unobserved mandatory multiplicity from the ordinary OPTIONAL row route under a projected DISTINCT. */
+/**
+ * Removes unobserved mandatory multiplicity from the ordinary OPTIONAL row route and from alias joins under a projected
+ * DISTINCT.
+ */
 final class LmdbNativeDistinctOptionalWitnesses {
 
 	private LmdbNativeDistinctOptionalWitnesses() {
@@ -27,7 +30,22 @@ final class LmdbNativeDistinctOptionalWitnesses {
 	static SlotPlan rewrite(SlotPlan plan, long retained) {
 		// The DISTINCT-sinking kernel already owns this optimization for basic graph patterns. A native OPTIONAL
 		// needs the ordinary kernel and its external DISTINCT, so place its witnesses in the shared slot plan.
-		return hasOptional(plan) ? rewriteScoped(plan, retained) : plan;
+		boolean optional = hasOptional(plan);
+		return optional || hasAliasJoin(plan) ? rewriteScoped(plan, retained, optional) : plan;
+	}
+
+	/** The rows of an alias join leave the kernel through its fragment memo, which no DISTINCT is sunk into. */
+	private static boolean hasAliasJoin(SlotPlan plan) {
+		return switch (plan) {
+		case NativeAliasJoinPlan alias -> true;
+		case LeftJoinPlan optional -> hasAliasJoin(optional.left) || hasAliasJoin(optional.right);
+		case JoinPlan join -> hasAliasJoin(join.left) || hasAliasJoin(join.right);
+		case UnionPlan union -> hasAliasJoin(union.left) || hasAliasJoin(union.right);
+		case MinusPlan minus -> hasAliasJoin(minus.left) || hasAliasJoin(minus.right);
+		case FilterPlan filter -> hasAliasJoin(filter.arg);
+		case ExtensionPlan extension -> hasAliasJoin(extension.arg);
+		default -> false;
+		};
 	}
 
 	private static boolean hasOptional(SlotPlan plan) {
@@ -42,45 +60,46 @@ final class LmdbNativeDistinctOptionalWitnesses {
 		};
 	}
 
-	private static SlotPlan rewriteScoped(SlotPlan plan, long retained) {
+	private static SlotPlan rewriteScoped(SlotPlan plan, long retained, boolean patterns) {
 		return switch (plan) {
 		case LeftJoinPlan optional when optional.lexicalProblemSlots == null && optional.lexicalSharedSlots == null -> {
-			SlotPlan left = rewriteOperand(optional.left, optional.right, retained);
-			SlotPlan right = rewriteOperand(optional.right, optional.left, retained);
+			SlotPlan left = rewriteOperand(optional.left, optional.right, retained, patterns);
+			SlotPlan right = rewriteOperand(optional.right, optional.left, retained, patterns);
 			yield left == optional.left && right == optional.right ? plan : new LeftJoinPlan(left, right);
 		}
 		case JoinPlan join -> {
-			SlotPlan left = rewriteOperand(join.left, join.right, retained);
-			SlotPlan right = rewriteOperand(join.right, join.left, retained);
+			SlotPlan left = rewriteOperand(join.left, join.right, retained, patterns);
+			SlotPlan right = rewriteOperand(join.right, join.left, retained, patterns);
 			yield left == join.left && right == join.right ? plan : new JoinPlan(left, right);
 		}
 		case UnionPlan union -> {
-			SlotPlan left = rewriteScoped(union.left, retained);
-			SlotPlan right = rewriteScoped(union.right, retained);
+			SlotPlan left = rewriteScoped(union.left, retained, patterns);
+			SlotPlan right = rewriteScoped(union.right, retained, patterns);
 			yield left == union.left && right == union.right ? plan : new UnionPlan(left, right);
 		}
 		case MinusPlan minus -> {
-			SlotPlan left = rewriteOperand(minus.left, minus.right, retained | minus.sharedMask);
-			SlotPlan right = rewriteOperand(minus.right, minus.left, minus.sharedMask);
+			SlotPlan left = rewriteOperand(minus.left, minus.right, retained | minus.sharedMask, patterns);
+			SlotPlan right = rewriteOperand(minus.right, minus.left, minus.sharedMask, patterns);
 			yield left == minus.left && right == minus.right ? plan : new MinusPlan(left, right, minus.sharedMask);
 		}
 		case FilterPlan filter when filter.groupedReadMask() >= 0L -> {
-			SlotPlan arg = rewriteScoped(filter.arg, retained | filter.groupedReadMask());
+			SlotPlan arg = rewriteScoped(filter.arg, retained | filter.groupedReadMask(), patterns);
 			yield arg == filter.arg ? plan
 					: new FilterPlan(arg, filter.filter, filter.filterMask, filter.termKindFilter);
 		}
-		case ExtensionPlan extension -> rewriteExtension(extension, retained);
-		case MultiJoinPlan join -> rewritePatterns(join, retained);
+		case ExtensionPlan extension -> rewriteExtension(extension, retained, patterns);
+		case NativeAliasJoinPlan alias -> alias.forDistinct(retained);
+		case MultiJoinPlan join when patterns -> rewritePatterns(join, retained);
 		default -> plan;
 		};
 	}
 
-	private static SlotPlan rewriteOperand(SlotPlan plan, SlotPlan sibling, long retained) {
+	private static SlotPlan rewriteOperand(SlotPlan plan, SlotPlan sibling, long retained, boolean patterns) {
 		long reads = LmdbNativeAggregateCompiler.memoReadMask(sibling);
-		return reads < 0L ? plan : rewriteScoped(plan, retained | reads | sibling.producedMask());
+		return reads < 0L ? plan : rewriteScoped(plan, retained | reads | sibling.producedMask(), patterns);
 	}
 
-	private static SlotPlan rewriteExtension(ExtensionPlan extension, long retained) {
+	private static SlotPlan rewriteExtension(ExtensionPlan extension, long retained, boolean patterns) {
 		for (CopyBinding copy : extension.copies) {
 			if (copy.computed != null || copy.computedValue != null || copy.semanticValue != null) {
 				return extension;
@@ -90,7 +109,7 @@ final class LmdbNativeDistinctOptionalWitnesses {
 				retained |= 1L << copy.sourceSlot;
 			}
 		}
-		SlotPlan arg = rewriteScoped(extension.arg, retained);
+		SlotPlan arg = rewriteScoped(extension.arg, retained, patterns);
 		return arg == extension.arg ? extension : new ExtensionPlan(arg, extension.copies);
 	}
 

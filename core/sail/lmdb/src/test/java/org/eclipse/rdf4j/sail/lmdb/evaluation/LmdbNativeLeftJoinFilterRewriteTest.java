@@ -16,15 +16,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.lmdb.LmdbFrontierTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -295,6 +298,55 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
 	}
 
 	/**
+	 * Once the statistics know the kinds of the objects of the predicate, the optimizer itself puts the constants in
+	 * the place of the filter, before the join planner runs. The fold must not depend on whether the statistics of the
+	 * first commits were published before the query was planned.
+	 */
+	@Test
+	public void topLevelLiteralEqualityDisjunctionFoldsWhenTheStatisticsAreKnown() {
+		assertThat(LmdbFrontierTestAccess.settle((LmdbStore) repository.getSail(), 60, TimeUnit.SECONDS)).isTrue();
+		String query = "PREFIX ex: <" + EX + ">\n"
+				+ "SELECT (COUNT(?a) AS ?count) WHERE {\n"
+				+ "  ?a ex:name ?n .\n"
+				+ "  FILTER(?n = \"user0\" || ?n = \"user4b\" || ?n = \"user5\")\n"
+				+ "}";
+		long before = LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS.get();
+		assertSameAsGeneric(query);
+		assertThat(LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS.get())
+				.as("a string-literal OR-of-equalities must fold into per-value index probes")
+				.isGreaterThan(before);
+		assertThat(rows(query)).containsExactly("[count=\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>]");
+	}
+
+	/**
+	 * With known statistics numeric constants stand for every stored term of the same value. All those terms are
+	 * counted, and the filter-pushdown counter still counts string constants only.
+	 */
+	@Test
+	public void numericEqualityDisjunctionCountsEveryTermOfTheValueWhenTheStatisticsAreKnown() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			IRI number = vf.createIRI(EX, "number");
+			conn.begin();
+			conn.add(vf.createIRI(EX, "user0"), number, vf.createLiteral("1", XSD.INTEGER));
+			conn.add(vf.createIRI(EX, "user1"), number, vf.createLiteral("1", XSD.INT));
+			conn.add(vf.createIRI(EX, "user2"), number, vf.createLiteral("2", XSD.INTEGER));
+			conn.add(vf.createIRI(EX, "user3"), number, vf.createLiteral("3", XSD.INTEGER));
+			conn.commit();
+		}
+		assertThat(LmdbFrontierTestAccess.settle((LmdbStore) repository.getSail(), 60, TimeUnit.SECONDS)).isTrue();
+		String query = "PREFIX ex: <" + EX + ">\n"
+				+ "SELECT (COUNT(?a) AS ?count) WHERE {\n"
+				+ "  ?a ex:number ?n .\n"
+				+ "  FILTER(?n = 1 || ?n = 2)\n"
+				+ "}";
+		long before = LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS.get();
+		assertSameAsGeneric(query);
+		assertThat(LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS.get()).isEqualTo(before);
+		assertThat(rows(query)).containsExactly("[count=\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>]");
+	}
+
+	/**
 	 * The soundness predicate itself: a language-tagged literal is NOT probe-safe.
 	 *
 	 * {@code valueProbeSafeId} exists to admit only ids whose value-equality coincides with term-identity, because
@@ -357,8 +409,8 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
 
 	/**
 	 * The q8 shape end-to-end: the OPTIONAL's IN filter becomes exact name probes that seed the triangle join. A list
-	 * of at most 64 names is a small proved domain: the optimizer anchors it as a finite VALUES leaf joined with the
-	 * name pattern (bound object, so each name is an exact probe) before the native compiler ever sees a filter.
+	 * of at most 64 names is a small proved domain: the optimizer puts the names in the place of the filter and marks
+	 * them as exact values, and the native compiler folds them into the name pattern.
 	 */
 	@Test
 	public void triangleSeedsFromExactNameProbes() {
@@ -367,12 +419,12 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			assertThat(conn.prepareTupleQuery(TRIANGLE_Q8_SHAPE).explain(Explanation.Level.Optimized).toString())
 					.as("the optional-name IN filter seeds the join as exact name probes")
-					.containsPattern("Values\\(rows=3\\) -> Pattern\\(s=\\?a#0, p=const\\(\\d+\\), o=\\?optName#1, "
-							+ "c=\\*, contexts=any, indexName=posc");
+					.containsPattern("left=ExactDomainDrive\\(slot=\\?optName#1, arity=3, access=per-value-index, "
+							+ "index=posc");
 		}
 		assertThat(LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS.get())
-				.as("a finite VALUES anchor leaves nothing for the native compiler to push into the pattern")
-				.isEqualTo(before);
+				.as("triangle's optional-name IN filter folded into exact pattern probes")
+				.isGreaterThan(before);
 	}
 
 	/** Numeric IN candidates value-collapse across lexical forms; they must NOT fold into term-exact probes. */

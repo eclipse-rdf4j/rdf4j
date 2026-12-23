@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.Literal;
@@ -291,6 +292,9 @@ class LmdbNativeAdjacencyTopKTest {
 			assertThat(complete).hasSize(1024);
 			System.setProperty(property, "16384");
 			Path trace = directory.resolve("physical-group-top-k.jfr");
+			// The strategies the bounded query selected and their prices, for the message of a failed assertion.
+			List<String> decisions = new CopyOnWriteArrayList<>();
+			LmdbNativeDispatchLoop.observeDecisions((record, label) -> decisions.add(record.describe(label)));
 			try (Recording recording = new Recording()) {
 				recording.enable(NativeExecutionPhaseEvent.class).withThreshold(Duration.ZERO);
 				recording.enable(MEMORY_USAGE).withThreshold(Duration.ZERO);
@@ -302,8 +306,10 @@ class LmdbNativeAdjacencyTopKTest {
 				assertThat(bounded).containsExactlyElementsOf(complete.subList(3, 13));
 				assertThat(bounded).allSatisfy(row -> assertThat(row.getBindingNames())
 						.containsExactlyInAnyOrder("resource", "count", "sample"));
+			} finally {
+				LmdbNativeDispatchLoop.observeDecisions(null);
 			}
-			assertBoundedExecution(trace, "physical-group-top-k", "physical grouped TopK");
+			assertBoundedExecution(trace, "physical-group-top-k", "physical grouped TopK", decisions);
 		} finally {
 			repository.shutDown();
 			restoreProperty(property, previous);
@@ -378,11 +384,17 @@ class LmdbNativeAdjacencyTopKTest {
 	}
 
 	private static void assertBoundedExecution(Path trace, String phase, String owner) throws IOException {
+		assertBoundedExecution(trace, phase, owner, List.of());
+	}
+
+	private static void assertBoundedExecution(Path trace, String phase, String owner, List<String> decisions)
+			throws IOException {
 		List<RecordedEvent> events = RecordingFile.readAllEvents(trace);
 		assertThat(events.stream()
 				.filter(event -> event.hasField("phase"))
 				.map(event -> event.getString("phase"))
 				.toList())
+						.as("native decisions: %s", decisions)
 						.doesNotContain("spill")
 						.contains(phase);
 		assertThat(events.stream()

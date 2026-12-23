@@ -17,10 +17,18 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -28,7 +36,10 @@ import java.util.stream.Stream;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.SealedDifferentialFixture.Row;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -39,6 +50,7 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The statement query of the graph explorer: every statement whose subject or object, copied to {@code ?focus} by a
@@ -126,6 +138,19 @@ class NativeSealedAliasJoinTest {
 				Arguments.of("blank node as the object of a pattern", focus(statement, "?focus :kind <_:paint> .")));
 	}
 
+	/** A facet condition that is false on every row: no statement has the type. */
+	@ParameterizedTest(name = "{0}")
+	@ValueSource(strings = { "FILTER(false || EXISTS { GRAPH :g1 { ?focus :absent ?type . } VALUES ?type { :hub } })",
+			"FILTER(false || EXISTS { GRAPH :g1 { ?focus :near ?type . } VALUES ?type { :absent } })" })
+	void aFacetThatNoStatementHasRunsInTheSealedProjection(String condition) {
+		String query = focus("GRAPH :g1 { ?source ?predicate ?target . }", condition);
+		String explain = fixture.explain(query, null);
+		assertAll(
+				() -> assertEquals(Map.of(), fixture.bag(query, false, null), "ordinary bag"),
+				() -> assertEquals(Map.of(), fixture.bag(query, true, null), "native bag"),
+				() -> assertNull(SealedDifferentialFixture.refusal(explain), "refusal of the sealed proof"));
+	}
+
 	/** Without a semantic projection boundary the same join runs natively without a proof. */
 	static Stream<Arguments> queriesWithoutABoundary() {
 		return Stream.of(
@@ -136,8 +161,48 @@ class NativeSealedAliasJoinTest {
 								+ "?b :label ?v }"));
 	}
 
+	/** A DISTINCT that observes a value of the facet pattern, or a name that only some statements bind. */
+	static Stream<Arguments> queriesThatReadTheFacet() {
+		return Stream.of(
+				Arguments.of("facet value", "SELECT DISTINCT ?source ?v { ?source :near ?target "
+						+ "BIND(?target AS ?focus) ?focus :rating ?v }"),
+				Arguments.of("alias", "SELECT DISTINCT ?focus ?predicate { ?source ?predicate ?target "
+						+ "BIND(?target AS ?focus) ?focus :rating ?v }"),
+				Arguments.of("graph shared by both patterns", "SELECT DISTINCT ?source ?g { GRAPH ?g { "
+						+ "?source :near ?target BIND(?source AS ?focus) ?focus :rating ?v } }"),
+				Arguments.of("graph that one arm leaves to the facet", "SELECT DISTINCT ?source ?g { "
+						+ "{ ?source :near ?target } UNION { GRAPH ?g { ?source :near ?target } } "
+						+ "BIND(?source AS ?focus) GRAPH ?g { ?focus :rating ?v } }"),
+				Arguments.of("condition on the facet value", "SELECT DISTINCT ?source { ?source :near ?target "
+						+ "BIND(?target AS ?focus) ?focus :rating ?v FILTER(?v > 197) }"));
+	}
+
+	/**
+	 * The arms the planner proves empty (a statement subject is never a literal, and no statement of a graph has a type
+	 * nobody has), and the facet that is tested by an EXISTS: its pattern declares a variable the row does not have.
+	 */
+	static Stream<Arguments> queriesWithAnEmptyArm() {
+		String statement = "GRAPH :g1 { ?source ?predicate ?target . }";
+		String type = "FILTER(false || EXISTS { GRAPH :g1 { ?focus :near ?facetTypeValue0 . } "
+				+ "VALUES ?facetTypeValue0 { %s } })";
+		String absent = "EXISTS { GRAPH :g1 { ?focus :absent ?facetTypeValue0 . } VALUES ?facetTypeValue0 { :hub } }";
+		return Stream.of(
+				Arguments.of("literal focus in a named graph", focus(statement, "FILTER(isLiteral(?focus))")),
+				Arguments.of("literal focus of one datatype in a named graph",
+						focus(statement, "FILTER(isLiteral(?focus) && datatype(?focus) = xsd:int)")),
+				Arguments.of("literal focus of one language in a named graph",
+						focus(statement, "FILTER(isLiteral(?focus) && lcase(lang(?focus)) = \"en\")")),
+				Arguments.of("different copies in the empty arm",
+						"SELECT DISTINCT ?source ?a ?b { { " + statement
+								+ " BIND(?source AS ?a) FILTER(isLiteral(?a)) } UNION { " + statement
+								+ " BIND(?target AS ?b) FILTER(isLiteral(?b)) } }"),
+				Arguments.of("type in a named graph", focus(statement, String.format(type, ":hub"))),
+				Arguments.of("type nobody has in a named graph",
+						focus(statement, "FILTER(isLiteral(?focus) || " + absent + ")")));
+	}
+
 	static Stream<Arguments> queries() {
-		return Stream.concat(hubQueries(), smallQueries());
+		return Stream.of(hubQueries(), smallQueries(), queriesWithAnEmptyArm()).flatMap(queries -> queries);
 	}
 
 	@ParameterizedTest(name = "{0}")
@@ -154,7 +219,7 @@ class NativeSealedAliasJoinTest {
 	}
 
 	@ParameterizedTest(name = "{0}")
-	@MethodSource("queriesWithoutABoundary")
+	@MethodSource({ "queriesWithoutABoundary", "queriesThatReadTheFacet" })
 	void anAliasJoinWithoutABoundaryKeepsItsRows(String label, String query) {
 		Map<Row, Integer> ordinary = fixture.rowsWithProvenance(query, false, null);
 		assertFalse(ordinary.isEmpty(), "the differential must not be vacuous");
@@ -176,5 +241,102 @@ class NativeSealedAliasJoinTest {
 		// Two UNION arms, each over at most two scopes that each read the statements and the ratings.
 		long bound = 4L * (fixture.statementCount() + RATING_STATEMENTS);
 		assertTrue(rows <= bound, "scanned " + rows + " rows, expected at most " + bound);
+	}
+
+	/**
+	 * The DISTINCT above the join observes the statement only. A statement about the hub joins every rating of the hub
+	 * and nothing tells those rows apart, so one of them is enough in either join order.
+	 */
+	@ParameterizedTest(name = "right operand first: {0}")
+	@ValueSource(booleans = { false, true })
+	void aStatementOfTheHubIsHandedToTheDistinctOnce(boolean inverted) throws IOException {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(fixture.store())) {
+			NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
+			SlotPlan statements = new ExtensionPlan(pattern(Term.slot(0), Term.slot(1), Term.slot(2)),
+					new CopyBinding[] { CopyBinding.slot(3, 0) });
+			SlotPlan ratings = pattern(Term.slot(3), Term.constant(source.idOf(iri("rating"))), Term.slot(4));
+			NativeAliasJoinPlan join = (NativeAliasJoinPlan) NativeAliasJoinPlan.create(statements, ratings);
+			NativeAliasJoinPlan observed = (NativeAliasJoinPlan) LmdbNativeDistinctOptionalWitnesses.rewrite(join,
+					0b111L);
+			Set<List<Long>> ordinary = new HashSet<>(rows(join.original, source));
+			List<List<Long>> rows = rows(inverted ? observed.inverted : observed.memoized, source);
+			assertAll(
+					() -> assertEquals(ordinary, new HashSet<>(rows), "distinct statements"),
+					() -> assertTrue(rows.size() <= fixture.statementCount(), "handed out " + rows.size() + " rows for "
+							+ fixture.statementCount() + " statements"),
+					() -> assertSame(join, LmdbNativeDistinctOptionalWitnesses.rewrite(join, 0b10111L),
+							"a DISTINCT that observes the rating needs every rating"));
+		}
+	}
+
+	/** A slice above the DISTINCT counts what the DISTINCT gives out, so it does not need the equal rows either. */
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("hubQueries")
+	void theJoinHandsOutOneRowPerStatementBelowASlice(String label, String query) {
+		String limited = query + " LIMIT 60";
+		assertAll(
+				() -> assertTrue(fixture.explain(query, null).contains("CorrelatedFragmentMemo(firstMatchOnly"),
+						"first match of the whole result"),
+				() -> assertTrue(fixture.explain(limited, null).contains("CorrelatedFragmentMemo(firstMatchOnly"),
+						"first match below the slice"),
+				() -> assertEquals(60, fixture.bag(limited, true, null).size(), "rows of the slice"),
+				() -> assertTrue(fixture.bag(query, false, null)
+						.keySet()
+						.containsAll(fixture.bag(limited, true, null).keySet()), "rows of the whole result"));
+	}
+
+	private static PatternPlan pattern(Term subject, Term predicate, Term object) {
+		return new PatternPlan(subject, predicate, object, Term.unbound(), ContextConstraint.UNRESTRICTED, false, 1D);
+	}
+
+	/** The subject, predicate and object of every row. */
+	private static List<List<Long>> rows(SlotPlan plan, NativeLmdbQuerySource source) throws IOException {
+		List<String> names = List.of("source", "predicate", "target", "focus", "rating");
+		Map<String, Integer> slots = new HashMap<>();
+		names.forEach(name -> slots.put(name, slots.size()));
+		NativeSlotLayout layout = new NativeSlotLayout(slots, null);
+		layout.freeze(names);
+		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		row.recomputeBoundMask();
+		List<List<Long>> rows = new ArrayList<>();
+		try (RowCursor cursor = plan.open(row)) {
+			while (cursor.next()) {
+				rows.add(List.of(row.slots[0], row.slots[1], row.slots[2]));
+			}
+		} finally {
+			row.closeDecodedInputs();
+			row.memoryScope.close();
+		}
+		return rows;
+	}
+
+	/**
+	 * The counters of the facet condition belong to the operator below the projection, not to the root of the
+	 * explanation, whose rows come from the slice.
+	 */
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("hubQueries")
+	void theFacetConditionIsCountedOncePerRating(String label, String query) {
+		GenericPlanNode plan = fixture.executedPlan(query + " LIMIT 300");
+		long inputs = sumLongMetric(plan, "nativeRowTermDomainInputRowsActual");
+		long evaluations = sumLongMetric(plan, "nativeRowTermDomainEvaluationsActual");
+		// Two UNION arms, each over at most two scopes that each read the ratings.
+		long bound = 4L * RATING_STATEMENTS;
+		assertAll(
+				() -> assertTrue(inputs > 0L && inputs <= bound, "condition inputs " + inputs + ", bound " + bound),
+				() -> assertTrue(evaluations > 0L && evaluations <= bound,
+						"condition evaluations " + evaluations + ", bound " + bound));
+	}
+
+	private static long sumLongMetric(GenericPlanNode node, String metric) {
+		Map<String, Long> metrics = node.getLongMetricsActual();
+		long total = metrics == null ? 0L : metrics.getOrDefault(metric, 0L);
+		if (node.getPlans() != null) {
+			for (GenericPlanNode child : node.getPlans()) {
+				total += sumLongMetric(child, metric);
+			}
+		}
+		return total;
 	}
 }

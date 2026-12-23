@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -40,8 +41,12 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  * many shapes that is.
  */
 // A plan whose search the 2 ms wall clock stopped is kept for repeat refinement, not served as final: the work clock
-// makes the search outcome repeatable on a loaded machine.
+// makes the search outcome repeatable on a loaded machine. The maximum planning time is a real clock even then, and on
+// a slow machine it cut the background refresh of a six-pattern join that its work limit ends otherwise. Such a refresh
+// gives no ranked plan, so the cache retires the kept one for the next foreground search (LmdbPlanDecisionCache,
+// needsForegroundComparison), which is not what this test is about.
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "600000")
 class LmdbDefaultPlanCacheCapacityTest {
 
 	private static final int SHAPES = 40;
@@ -77,10 +82,13 @@ class LmdbDefaultPlanCacheCapacityTest {
 				}
 				LmdbTestUtil.awaitBackgroundMaintenance(store, 120, TimeUnit.SECONDS);
 			}
-			// One pass plans whatever the last run made stale; the pass after it is the one a client repeats.
+			// One pass plans whatever the last run made stale; the pass after it is the one a client repeats. A plan
+			// that the pass finds stale but usable is refreshed in the background, which belongs to the first pass too.
 			for (String text : texts) {
 				connection.prepareTupleQuery(text).explain(Explanation.Level.Optimized);
 			}
+			assertTrue(LmdbFrontierTestAccess.awaitPlanRefreshesIdle(store, 120, TimeUnit.SECONDS),
+					"the plan refreshes of the first pass must end");
 			List<String> plannedAgain = new ArrayList<>();
 			for (String text : texts) {
 				TupleExpr plan = (TupleExpr) connection.prepareTupleQuery(text)
@@ -91,8 +99,9 @@ class LmdbDefaultPlanCacheCapacityTest {
 					hit = root.getArg().getStringMetricPlanned("optimizer.pipelinePlanCacheHit");
 				}
 				if (!"true".equals(hit)) {
-					TupleExpr metrics = plan instanceof QueryRoot root ? root.getArg() : plan;
-					plannedAgain.add(text + " " + metrics.getStringMetricsPlanned());
+					// The root carries the reason of the cache, the node below it the outcome of the search.
+					plannedAgain.add(text + " " + plan.getStringMetricsPlanned()
+							+ (plan instanceof QueryRoot root ? " " + root.getArg().getStringMetricsPlanned() : ""));
 				}
 			}
 			assertEquals(List.of(), plannedAgain, plannedAgain.size() + " of " + SHAPES + " shapes were planned again");

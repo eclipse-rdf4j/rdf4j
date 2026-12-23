@@ -555,7 +555,8 @@ final class LmdbNativeExplain {
 					+ ", originalOrderMemo=" + describe(alias.memoized, slotNames, boundMask, description) + ")";
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
-			return "CorrelatedFragmentMemo(" + describe(memo.original, slotNames, boundMask, description) + ")";
+			return "CorrelatedFragmentMemo(" + (memo.firstMatchOnly ? "firstMatchOnly, " : "")
+					+ describe(memo.original, slotNames, boundMask, description) + ")";
 		}
 		if (plan instanceof JoinPlan) {
 			JoinPlan join = (JoinPlan) plan;
