@@ -12,6 +12,8 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.atMost;
@@ -28,6 +30,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.TreeSet;
+import java.util.concurrent.CancellationException;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -61,6 +64,68 @@ class LmdbAdjacencyBlockOverlayTest {
 			when(generation.rowPredicateAt(i)).thenReturn(130L);
 		}
 		return generation;
+	}
+
+	private static LmdbAdjacencyOverlaySet incomingRange(long revision, int start, int count) {
+		var update = mock(LmdbAdjacencyDeltaGeneration.class);
+		when(update.revision()).thenReturn(revision);
+		when(update.rowCount()).thenReturn((long) count);
+		when(update.rowPlaneAt(anyInt())).thenReturn(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+		when(update.rowPredicateAt(anyInt())).thenReturn(130L);
+		when(update.rowKeyAt(anyInt())).thenAnswer(call -> ValueIds.createId(ValueIds.T_LITERAL,
+				start + call.<Integer>getArgument(0)));
+		return indexed(update);
+	}
+
+	@Test
+	void repeatedEditsConsumeOnlyDistinctCorrectionSlots() {
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var initial = incomingRange(1, 1, 2049);
+		var overlapping = incomingRange(2, 2, 4095);
+		var extra = incomingRange(3, 4097, 1);
+		var header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+		header[1] = 1;
+		try (var table = LmdbPageSummaries.create(3, account)) {
+			for (int i = 0; i < 3; i++) {
+				assertThat(table.install(plane + 4 * i, 1, 0, header, 0)).isTrue();
+			}
+			var source = table.plane(plane);
+			source.characters = LmdbCharacterSummary.create(account,
+					LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH);
+			source.characters.enableTrigrams(account);
+			source.characters.add(ValueIds.createId(ValueIds.T_LITERAL, 1), "helmet".toCharArray(), 6, 6, 1);
+			var first = table.plane(plane + 4);
+			first.changes = LmdbLexicalChanges.fold(source, initial, 130, account);
+			assertThat(first.changes).isNotNull();
+			var next = table.plane(plane + 8);
+			long before = account.totalChargedBytes();
+			next.changes = LmdbLexicalChanges.fold(first, overlapping, 130, account);
+			assertThat(next.changes).isNotNull();
+			for (var stream : List.of(LmdbLexicalChanges.batches(first, overlapping, 130, "helmet", true, null),
+					LmdbLexicalChanges.batches(next, null, 130, "helmet", true, null),
+					LmdbLexicalChanges.batches(next, overlapping, 130, "helmet", true, null))) {
+				long[] ids = new long[4096];
+				assertThat(stream.applyAsInt(ids)).isEqualTo(ids.length);
+				for (int i = 0; i < ids.length; i++) {
+					assertThat(ids[i]).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL, i + 1));
+				}
+				assertThat(stream.applyAsInt(ids)).isZero();
+			}
+			assertThatThrownBy(() -> LmdbLexicalChanges.batches(next, overlapping, 130, "helmet", true, () -> {
+				throw new CancellationException();
+			})).isInstanceOf(CancellationException.class);
+			assertThat(LmdbLexicalChanges.fold(next, extra, 130, account)).isNull();
+			assertThat(LmdbLexicalChanges.batches(next, extra, 130, "helmet", true, null)).isNull();
+			// Keep only the final ID array and its metadata charged after the temporary collection buffer dies.
+			long payload = 4096L * Long.BYTES;
+			assertThat(account.totalChargedBytes() - before).isBetween(payload, payload + 512);
+		} finally {
+			initial.release();
+			overlapping.release();
+			extra.release();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test
@@ -103,18 +168,20 @@ class LmdbAdjacencyBlockOverlayTest {
 			assertThat(LmdbLexicalChanges.batches(folded, excessive, 130, "helmet", true, null)).isNull();
 			assertThat(LmdbLexicalChanges.fold(folded, excessive, 130, account)).isNull();
 
-			// The previous two IDs count towards the caller's 4096-ID scratch, even if
-			// one might turn out to be duplicated. Reject before allocating or collecting.
-			var tooManyKeys = mock(LmdbAdjacencyOverlaySet.class);
-			when(tooManyKeys.latestRowCount()).thenReturn(5000);
-			when(tooManyKeys.latestRowCount(plane, 130, null)).thenReturn(4095);
-			assertThat(LmdbLexicalChanges.batches(folded, tooManyKeys, 130, "helmet", true, null)).isNull();
-			assertThat(LmdbLexicalChanges.fold(folded, tooManyKeys, 130, account)).isNull();
+			// These 4095 keys are disjoint from the two retained IDs.
+			var tooManyKeys = incomingRange(2, 100, 4095);
+			try {
+				assertThat(LmdbLexicalChanges.batches(folded, tooManyKeys, 130, "helmet", true, null)).isNull();
+				assertThat(LmdbLexicalChanges.fold(folded, tooManyKeys, 130, account)).isNull();
+			} finally {
+				tooManyKeys.release();
+			}
 			var tooManyRows = mock(LmdbAdjacencyOverlaySet.class);
 			when(tooManyRows.latestRowCount()).thenReturn(8193);
 			assertThat(LmdbLexicalChanges.batches(folded, tooManyRows, 130, "helmet", true, null)).isNull();
 			assertThat(LmdbLexicalChanges.fold(folded, tooManyRows, 130, account)).isNull();
 			verify(tooManyRows, never()).latestRowCount(plane, 130, null);
+			verify(tooManyRows, never()).forEachLatestRow(any());
 		} finally {
 			overlays.release();
 		}
