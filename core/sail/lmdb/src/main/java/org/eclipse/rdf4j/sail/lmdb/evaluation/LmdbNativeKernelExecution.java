@@ -1377,8 +1377,9 @@ final class LmdbNativeKernelExecution {
 					rows, workers, true));
 		}
 		return Boolean.FALSE.equals(wildcardFamily)
-				? proposal.withDominates(ordinaryKernelDominates(interpretedTier))
-				: proposal;
+				&& !LmdbNativeLexicalCandidates.Start.prefersWildcard(arg, row)
+						? proposal.withDominates(ordinaryKernelDominates(interpretedTier))
+						: proposal;
 	}
 
 	/**

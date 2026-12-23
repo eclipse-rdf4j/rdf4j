@@ -601,6 +601,16 @@ final class LmdbAdjacencyPlaneStatistics {
 		return created;
 	}
 
+	// Never flatten an overlay just to compare otherwise tied access paths.
+	OptionalLong largestIncomingPredicate(boolean explicit) {
+		PredicateDomain domain = predicateDomain;
+		if (domain == null) {
+			return OptionalLong.empty();
+		}
+		int ordinal = explicit ? domain.explicitIncoming : domain.inferredIncoming;
+		return ordinal < 0 ? OptionalLong.empty() : OptionalLong.of(domain.predicateAt(ordinal));
+	}
+
 	record NodeProfile(double meanDegree, double meanPredicates) {
 	}
 
@@ -608,6 +618,8 @@ final class LmdbAdjacencyPlaneStatistics {
 	static final class PredicateDomain {
 		private final long[] predicates;
 		private final NodeProfile[] profiles = new NodeProfile[PLANE_COUNT];
+		private final int explicitIncoming;
+		private final int inferredIncoming;
 
 		private PredicateDomain(long[] predicates, long[] quadCounts, long[] keyCounts) {
 			this.predicates = predicates;
@@ -615,6 +627,8 @@ final class LmdbAdjacencyPlaneStatistics {
 			double[] quads = new double[PLANE_COUNT];
 			double[] pairs = new double[PLANE_COUNT];
 			double[] largest = new double[PLANE_COUNT];
+			int explicit = -1;
+			int inferred = -1;
 			for (int i = 0; i < quadCounts.length; i++) {
 				if (quadCounts[i] < 0 || keyCounts[i] < 0) {
 					throw new IllegalArgumentException("negative base plane count at " + i);
@@ -622,8 +636,17 @@ final class LmdbAdjacencyPlaneStatistics {
 				int plane = i % PLANE_COUNT;
 				quads[plane] += quadCounts[i];
 				pairs[plane] += keyCounts[i];
-				largest[plane] = Math.max(largest[plane], keyCounts[i]);
+				if (keyCounts[i] > largest[plane]) {
+					largest[plane] = keyCounts[i];
+					if (plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+						explicit = i / PLANE_COUNT;
+					} else if (plane == LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED) {
+						inferred = i / PLANE_COUNT;
+					}
+				}
 			}
+			explicitIncoming = explicit;
+			inferredIncoming = inferred;
 			for (int plane = 0; plane < PLANE_COUNT; plane++) {
 				if (quads[plane] == 0D) {
 					profiles[plane] = new NodeProfile(0D, 0D);

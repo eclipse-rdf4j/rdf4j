@@ -1028,6 +1028,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public OptionalLong largestIncomingPredicate() {
+		return backingAccessMetadata().largestIncomingPredicate();
+	}
+
+	@Override
 	public LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
 		return synthetic(predicate) ? null : backingAccessMetadata().lexicalPostings(predicate, needle, lower);
 	}

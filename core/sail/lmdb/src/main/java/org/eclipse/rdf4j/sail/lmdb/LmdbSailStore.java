@@ -15277,6 +15277,12 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public OptionalLong largestIncomingPredicate() {
+			return scope() == null ? OptionalLong.empty()
+					: directAdjacency.largestIncomingPredicate(exactAdjacencyView(false), explicit);
+		}
+
+		@Override
 		public LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
 			return scope() == null ? null
 					: directAdjacency.lexicalPostings(exactAdjacencyView(false), predicate, explicit, needle, lower);
@@ -18320,6 +18326,13 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public SnapshotScope scope() {
 			return withNativeSourceRead(() -> snapshotScope);
+		}
+
+		@Override
+		public OptionalLong largestIncomingPredicate() {
+			return withNativeSourceRead(() -> directEligible()
+					? directAdjacency.largestIncomingPredicate(adjacencyView, explicit)
+					: OptionalLong.empty());
 		}
 
 		@Override

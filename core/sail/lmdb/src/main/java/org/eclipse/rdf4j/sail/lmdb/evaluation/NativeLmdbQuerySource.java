@@ -3443,6 +3443,11 @@ public interface NativeLmdbQuerySource {
 			return OptionalLong.empty();
 		}
 
+		/** Advisory predicate with most object keys in the cached full catalog. Never a coverage proof. */
+		default OptionalLong largestIncomingPredicate() {
+			return OptionalLong.empty();
+		}
+
 		/** Incoming object postings without opening a cursor. Null when no complete driver can be priced. */
 		default LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
 			return null;

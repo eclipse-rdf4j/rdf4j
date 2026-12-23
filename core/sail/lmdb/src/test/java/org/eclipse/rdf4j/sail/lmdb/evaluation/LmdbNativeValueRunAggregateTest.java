@@ -150,6 +150,33 @@ class LmdbNativeValueRunAggregateTest {
 					}
 				}
 			}
+			String optional = query.replace("SELECT ?s", "SELECT ?x ?s")
+					.replace(" }", " OPTIONAL { ?s <urn:small> ?x } }");
+			for (String strategy : List.of("auto", "irKernelWildcard", "irKernelWildcardInterpreted")) {
+				var joined = (SailTupleQuery) connection.prepareTupleQuery(optional);
+				if (!strategy.equals("auto")) {
+					joined.setForcedLmdbExecutionStrategy(strategy);
+				}
+				try (var result = joined.evaluate()) {
+					assertThat(result.stream()
+							.map(r -> r.getValue("s").stringValue() + " "
+									+ r.getValue("p").stringValue() + " " + r.getValue("o").stringValue() + " "
+									+ (r.hasBinding("x") ? r.getValue("x").stringValue() : "-"))
+							.toList())
+									.containsExactlyInAnyOrder("urn:i262143 urn:large Bergen -",
+											"urn:i262144 urn:large Bergen -",
+											"urn:i0 urn:small Bergen Bergen");
+				}
+				assertThat(joined.explain(Explanation.Level.Telemetry).toString()).as(strategy)
+						.containsPattern("lexicalCandidateIdsActual=1\\b")
+						.containsPattern("nativeIrValueFilterEvaluationsActual=3\\b");
+			}
+			var unindexed = connection.prepareTupleQuery(optional.replace("Bergen", " / "));
+			try (var result = unindexed.evaluate()) {
+				assertThat(result.stream().map(r -> r.getValue("s").stringValue()).toList()).containsExactly("urn:i1");
+			}
+			assertThat(unindexed.explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("lexicalCandidateScansActual=");
 			// An empty posting on the large plane must not hide a new match on the small one.
 			connection.add(vf.createIRI("urn:new"), small, vf.createLiteral("Tromso"));
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);

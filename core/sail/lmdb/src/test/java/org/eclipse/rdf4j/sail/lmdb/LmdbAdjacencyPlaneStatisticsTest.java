@@ -51,7 +51,11 @@ class LmdbAdjacencyPlaneStatisticsTest {
 		delta.add(uri(2), outgoing, 6, 3);
 		delta.add(uri(2), incoming, 6, 1);
 		var updated = base.with(delta.build());
+		assertThat(updated.largestIncomingPredicate(true)).isEmpty();
 		var domain = updated.predicateDomain();
+		assertThat(updated.largestIncomingPredicate(true)).hasValue(uri(2));
+		assertThat(updated.largestIncomingPredicate(false)).hasValue(uri(1));
+		assertThat(base.largestIncomingPredicate(true)).hasValue(uri(1));
 		assertThat(domain.nodeProfile(outgoing)).isEqualTo(new NodeProfile(2D, 1D));
 		assertThat(domain.nodeProfile(incoming)).isEqualTo(new NodeProfile(6D, 1D));
 		assertThat(domain.nodeProfile(LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED)).isEqualTo(new NodeProfile(4D, 1D));
@@ -65,6 +69,7 @@ class LmdbAdjacencyPlaneStatisticsTest {
 		var base = LmdbAdjacencyPlaneStatistics.base(new long[] { uri(1) }, new long[] { 1, 1, 0, 0 },
 				new long[] { 0, 1, 0, 0 });
 		var domain = base.predicateDomain();
+		assertThat(base.largestIncomingPredicate(false)).isEmpty();
 		assertThat(domain.nodeProfile(LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT)).isNull();
 		assertThat(domain.nodeProfile(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT)).isEqualTo(new NodeProfile(1D, 1D));
 		assertThat(domain.nodeProfile(LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED)).isEqualTo(new NodeProfile(0D, 0D));

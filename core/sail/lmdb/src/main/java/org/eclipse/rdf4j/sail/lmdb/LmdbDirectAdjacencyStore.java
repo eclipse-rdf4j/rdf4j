@@ -4445,6 +4445,12 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return view.state().planeStatistics().predicateDomain().nodeProfile(plane(bySubject, explicit));
 	}
 
+	OptionalLong largestIncomingPredicate(LmdbAdjacencyReadView view, boolean explicit) {
+		return plannerStatsEnabled() && exactFullSnapshot(view)
+				? view.state().planeStatistics().largestIncomingPredicate(explicit)
+				: OptionalLong.empty();
+	}
+
 	/** The predicate plane catalog's size when {@code view} is an exact, fully covering snapshot; else empty. */
 	OptionalLong predicateDomainCardinality(LmdbAdjacencyReadView view) {
 		if (view == null || !view.servesSnapshot() || closed || options.mode() != DirectAdjacencyMode.PREFER

@@ -630,6 +630,49 @@ final class LmdbNativeLexicalCandidates {
 					+ " before verification, subject to coverage and memory at execution";
 		}
 
+		// Break a serial scan tie only when a complete posting can avoid root evaluations.
+		// Sampling one cached plane keeps proposal work independent of the number of predicates.
+		static boolean prefersWildcard(SlotPlan input, RowState row) {
+			if (!(input instanceof LeftJoinPlan optional) || row.remainingDemand().bounded()
+					|| !LmdbNativeKernelExecution.filteredWildcardScan(optional.left, row)
+					|| !LmdbNativeStructuralPlan.cleanInput(row)) {
+				return false;
+			}
+			var start = match(input);
+			if (start == null || start.probe != Probe.OPTIONAL || start.mask != (1L << start.labels.o.slot)
+					|| !start.filter.capabilities().replaySafe()) {
+				return false;
+			}
+			var search = recipe(start.filter, start.labels.o.slot);
+			var metadata = row.source.accessMetadata();
+			if (search == null || metadata == null) {
+				return false;
+			}
+			var predicate = metadata.largestIncomingPredicate();
+			if (predicate.isEmpty()) {
+				return false;
+			}
+			long id = predicate.getAsLong();
+			var profile = metadata.lexicalPostings(id, search.needle(), search.mode() == CaseMode.LOWER);
+			if (profile == null || profile.maximumIds() > PageCandidates.CAPACITY) {
+				return false;
+			}
+			long keys = row.source.adjacencyKeyDomainCardinality(id, false).orElse(0);
+			long saved = keys - profile.maximumIds();
+			if (saved <= 0) {
+				return false;
+			}
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double setup = prior.coefficient(Feature.OPEN)
+					+ prior.coefficient(Feature.SCANNED_ROW)
+							* (profile.minimumReads() + (double) profile.smallListEntries())
+					+ prior.coefficient(Feature.SORT_N_LOG2_N) * profile.sortUnits()
+					+ prior.coefficient(Feature.MEMBERSHIP_TEST) * profile.searchSteps();
+			double evaluation = prior.coefficient(Feature.GENERATED_ROW)
+					+ prior.expected(NativeScalarCosts.additionalFilter(start.filter));
+			return setup < saved * evaluation;
+		}
+
 		static Start match(SlotPlan input) {
 			if (input instanceof FilterPlan filter && filter.arg instanceof PatternPlan pattern) {
 				// The existential label is local. Each matching subject probes the original
