@@ -18,6 +18,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.function.IntPredicate;
@@ -46,6 +47,95 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValueRunAggregateTest {
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+	void irPrunesOutgoingLabelsAfterSubjectSelection(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var type = vf.createIRI("urn:type");
+			var company = vf.createIRI("urn:company");
+			var graph = vf.createIRI("urn:graph");
+			var expected = new ArrayList<String>();
+			connection.begin();
+			for (int i = 0; i < 262144; i++) {
+				var subject = vf.createIRI("urn:i" + i);
+				String prefix = i % 2560 == 0 ? "HeLMeT "
+						: i % 32 == 1 ? "helmer elmet "
+								: i % 2 == 0 ? "hel elm lme met " : "other ";
+				var value = vf.createLiteral(prefix + i, "en");
+				connection.add(subject, label, value);
+				if (i % 5 == 0) {
+					connection.add(subject, label, value, graph);
+				}
+				if (i % 3 == 0) {
+					connection.add(subject, type, company);
+					if (i % 2560 == 0) {
+						expected.add(prefix + i);
+						expected.add(prefix + i);
+					}
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String select = "SELECT ?item ?label WHERE { ?item <urn:type> <urn:company> . ?item <urn:label> ?label "
+					+ "FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
+			for (var strategy : List.of("irKernel", "irKernelInterpreted")) {
+				var query = (SailTupleQuery) connection.prepareTupleQuery(select);
+				query.setForcedLmdbExecutionStrategy(strategy);
+				try (var rows = query.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
+							.containsExactlyInAnyOrderElementsOf(expected);
+				}
+				String json = query.explain(Explanation.Level.Telemetry).toJson();
+				assertThat(json).as(strategy)
+						.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*8295\\b")
+						.containsPattern("\"nativeIrValueFilterEvaluationsActual\"\\s*:\\s*3347\\b");
+			}
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			try (var pinned = repository.getConnection()) {
+				pinned.begin(IsolationLevels.SNAPSHOT);
+				assertThat(pinned.size()).isPositive();
+				connection.begin();
+				connection.remove(vf.createIRI("urn:i0"), label, vf.createLiteral("HeLMeT 0", "en"));
+				connection.add(vf.createIRI("urn:i3"), label, vf.createLiteral("Blue Helmet", "en"));
+				connection.commit();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				var updated = new ArrayList<>(expected);
+				updated.removeIf("HeLMeT 0"::equals);
+				updated.add("Blue Helmet");
+				for (boolean folded : List.of(false, true)) {
+					if (folded) {
+						AdjacencyEngagementTestAccess.foldHead(store);
+					}
+					for (var reader : List.of(pinned, connection)) {
+						for (var strategy : List.of("irKernel", "irKernelInterpreted")) {
+							var query = (SailTupleQuery) reader.prepareTupleQuery(select);
+							query.setForcedLmdbExecutionStrategy(strategy);
+							try (var rows = query.evaluate()) {
+								assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
+										.as("%s folded=%s pinned=%s", strategy, folded, reader == pinned)
+										.containsExactlyInAnyOrderElementsOf(reader == pinned ? expected : updated);
+							}
+						}
+					}
+				}
+				pinned.commit();
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	@Test
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")

@@ -2161,6 +2161,7 @@ final class LmdbNativeKernelExecution {
 					? new LmdbNativeKernelHooks(row, lowered.bindings)
 					: null;
 			if (hooks != null) {
+				domains = hooks.restrictLexicalJoin(lowered.kernel, domains, probe, row);
 				LmdbNativeKernelIr.OutputMods mods = lowered.kernel.terminal.mods;
 				if (mods.orderKeys != null && mods.valueOrder) {
 					hooks.orderComparatorStrict(lowered.strictOrderCompare);

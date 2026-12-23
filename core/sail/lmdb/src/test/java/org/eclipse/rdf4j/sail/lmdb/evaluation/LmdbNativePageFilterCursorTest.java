@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -50,6 +51,70 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 
 final class LmdbNativePageFilterCursorTest {
+	@ParameterizedTest
+	@DefaultLocale("en")
+	@ValueSource(strings = { "fit", "memory", "small", "first", "absent", "uncovered", "hub", "empty", "cancel" })
+	void lexicalSubjectRestrictionPreservesBorrowedSlices(String path) throws Exception {
+		var view = mock(NativeAdjacency.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		if (!path.equals("absent")) {
+			when(probe.adjacency(55, false)).thenReturn(view);
+		}
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		when(memory.tryReserve(anyLong())).thenReturn(!path.equals("memory"));
+		when(view.lexicalCandidates("helmet", true))
+				.thenReturn(path.equals("empty") ? new long[0] : new long[] { 101, 102 });
+		when(view.find(101)).thenReturn(1L);
+		when(view.find(102)).thenReturn(path.equals("uncovered") ? NativeAdjacency.NOT_COVERED : 2L);
+		when(view.size(1)).thenReturn(path.equals("hub") ? 5000L : 2L);
+		when(view.size(2)).thenReturn(1L);
+		when(view.neighborAt(1, 0)).thenReturn(12L);
+		when(view.neighborAt(1, 1)).thenReturn(12L);
+		when(view.neighborAt(2, 0)).thenReturn(24L);
+		if (path.equals("cancel")) {
+			when(view.neighborAt(2, 0)).thenThrow(new CancellationException());
+		}
+		long[] keys = new long[5000];
+		Arrays.fill(keys, 33);
+		keys[0] = keys[4999] = 12;
+		keys[1] = 24;
+		keys[100] = keys[101] = 12;
+		long[] before = keys.clone();
+		if (path.equals("first")) {
+			row.demand = NativeRowDemand.FIRST;
+		}
+		var original = new BoundDomains(new long[][] { keys }, new int[] { 1 },
+				new int[] { path.equals("small") ? 5 : 4998 });
+		var recipe = new LmdbNativeStringMatcher.Recipe("helmet", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.LOWER);
+		if (path.equals("cancel")) {
+			assertThatThrownBy(
+					() -> LmdbNativeLexicalCandidates.restrictSubjects(original, recipe, row, probe, 55, memory))
+							.isInstanceOf(CancellationException.class);
+		} else {
+			var result = LmdbNativeLexicalCandidates.restrictSubjects(original, recipe, row, probe, 55, memory);
+			if (path.equals("fit")) {
+				assertThat(result.length(0)).isEqualTo(3);
+				assertThat(result.valueAt(0, 0)).isEqualTo(24);
+				assertThat(result.valueAt(0, 1)).isEqualTo(12);
+				assertThat(result.valueAt(0, 2)).isEqualTo(12);
+			} else if (path.equals("empty")) {
+				assertThat(result.length(0)).isZero();
+			} else {
+				assertThat(result).isSameAs(original);
+			}
+		}
+		assertThat(keys).containsExactly(before);
+		if (path.equals("small") || path.equals("first")) {
+			verify(probe, never()).adjacency(55, false);
+		} else if (!path.equals("absent")) {
+			verify(view).close();
+		}
+	}
+
 	@ParameterizedTest
 	@DefaultLocale("en")
 	@ValueSource(strings = { "memory", "overflow", "interrupted", "cancelled", "absent", "empty", "fit" })
