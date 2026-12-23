@@ -25,7 +25,7 @@ def workload(root=ROOT, *, identifiers=False, misses=False, outside=False):
     elif misses:
         directory, start, size = "misses", 25, 4
     elif outside:
-        directory, start, size = "outside", 29, 4
+        directory, start, size = "outside", 29, 8
     else:
         directory, start, size = "queries", 1, 18
     manifest = "inputs.sha256" if directory == "queries" else directory + ".sha256"
@@ -65,7 +65,7 @@ def answer(number, data):
         return json.dumps(result)
     if "08" <= number <= "14" or number in {"16", "18", "20", "22", "24", "26", "28", "30", "32"}:
         header = "?count"
-    elif number in {"19", "21", "23", "25", "27", "29", "31"}:
+    elif number in {"19", "21", "23", "25", "27", "29", "31", "33", "34", "35", "36"}:
         header = "?item\t?identifier"
     else:
         header = {"05": "?item\t?label\t?country", "07": "?item", "15": "?language\t?count"}.get(
@@ -82,7 +82,8 @@ def answer(number, data):
         value = str(len(lines) - 1)
     if number in {"25", "26", "27", "28"} and int(value) != 0:
         raise ValueError(f"Expected zero matches for query {number}")
-    expected = {"29": 1712, "30": 9894, "31": 0, "32": 0}.get(number)
+    expected = {"29": 1712, "30": 9894, "31": 0, "32": 0,
+                "33": 663, "34": 346, "35": 0, "36": 0}.get(number)
     if expected is not None and int(value) != expected:
         raise ValueError(f"Expected {expected} matches for query {number}, got {value}")
     if len(lines) - 1 > {"04": 25, "17": 100}.get(number, len(lines)):
@@ -91,7 +92,7 @@ def answer(number, data):
 
 
 def signature(number, data, value):
-    if number in {"01", "02", "03", "05", "07", "19", "21", "23", "25", "27", "29", "31"}:
+    if number in {"01", "02", "03", "05", "07", "19", "21", "23", "25", "27", "29", "31", "33", "34", "35", "36"}:
         return Counter(data.split(b"\n")[1:-1])
     if number == "15":
         return data
@@ -139,7 +140,7 @@ if __name__ == "__main__":
     parser.add_argument("--repeats", type=int, default=3)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--misses", action="store_true", help="Run only verified misses 25–28")
-    group.add_argument("--outside", action="store_true", help="Run only outside-alphabet searches 29–32")
+    group.add_argument("--outside", action="store_true", help="Run only outside-alphabet searches 29–36")
     group.add_argument("--identifiers", action="store_true", help="Run only identifier searches 19–24")
     args = parser.parse_args()
     measure(f"http://127.0.0.1:{args.port}/rdf4j-server/repositories/truthy",

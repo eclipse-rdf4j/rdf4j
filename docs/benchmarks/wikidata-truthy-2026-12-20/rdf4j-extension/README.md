@@ -112,7 +112,7 @@ Blank nodes give no STR match. Count each trigram once per ID.
 | [28](misses/28-isbn-near.rq) | `978-80-249-4534-8` | One digit differs from `978-80-249-4534-7`. Every trigram occurs somewhere, with no common ID. |
 
 The [outside-alphabet workload](outside.sha256) uses only Cyrillic letters,
-spaces and colons. None of these characters belongs to the default alphabet
+spaces, colons, slashes and en dashes. None of these characters belongs to the default alphabet
 or the digit and punctuation extensions shown here. The needles also avoid
 Han pairs and ASCII-letter anchors. Record any custom alphabet that changes
 this coverage.
@@ -121,7 +121,7 @@ For predicates admitted to trigram indexing with at most 2,097,152 object
 keys at build time, three consecutive unconfigured non-ASCII letters can
 share a 14-bit candidate bucket with other trigrams. Check the executed
 plan for queries 29 and 31. A bucket can include unrelated identifiers,
-so the original filter must verify candidates. Queries 30 and 32 remain
+so the original filter must verify candidates. Queries 30, 32 and 33–36 remain
 fallback controls for these alphabets. Missing coverage or a saturated
 bucket cannot prove absence.
 
@@ -131,6 +131,15 @@ bucket cannot prove absence.
 | [30](outside/30-inventory-punctuation.rq) | ` : ` (one space on each side) | 9,774 | 9,894 |
 | [31](outside/31-inventory-cyrillic-miss.rq) | `ЭРЖЖ` | 0 | 0 |
 | [32](outside/32-inventory-punctuation-miss.rq) | ` : : ` (three spaces and two colons) | 0 | 0 |
+| [33](outside/33-inventory-slash.rq) | ` / ` | 560 | 663 |
+| [34](outside/34-inventory-dash.rq) | ` – ` | 346 | 346 |
+| [35](outside/35-inventory-slash-miss.rq) | ` / / / ` | 0 | 0 |
+| [36](outside/36-inventory-dash-miss.rq) | ` – – ` | 0 | 0 |
+
+Queries 33–36 return item and identifier bindings. Every slash or en dash
+(U+2013) has a space on each side, including at the ends of the needle.
+Query 33 checks that repeated identifiers retain all their items. Compare
+queries 29–32 separately when using results from the original four queries.
 
 The runner checks the last column on every request. A direct scan of all
 1,732,780 P217 statements in this Truthy snapshot tested the original strings

@@ -1,0 +1,5 @@
+PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+SELECT ?item ?identifier WHERE {
+  ?item wdt:P217 ?identifier .
+  FILTER(CONTAINS(STR(?identifier), " – "))
+}

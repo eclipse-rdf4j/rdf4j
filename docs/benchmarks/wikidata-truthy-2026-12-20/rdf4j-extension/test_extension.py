@@ -135,7 +135,7 @@ class ExtensionTest(unittest.TestCase):
 
     def test_outside_alphabet(self):
         queries = ext.workload(outside=True)
-        self.assertEqual(["29", "30", "31", "32"], [name[:2] for name, _ in queries])
+        self.assertEqual([str(i) for i in range(29, 37)], [name[:2] for name, _ in queries])
         for name, query in queries:
             needle = query.decode().split('"')[1]
             self.assertGreaterEqual(len(needle), 3)
@@ -143,7 +143,13 @@ class ExtensionTest(unittest.TestCase):
             self.assertFalse(any(0x3400 <= ord(c) <= 0x9fff for c in needle))
             empty = b"?count\n0\n" if b"COUNT(" in query else b"?item\t?identifier\n"
             hit = b"?count\n1\n" if b"COUNT(" in query else b"?item\t?identifier\na\tx\n"
-            expected = {"29": 1712, "30": 9894, "31": 0, "32": 0}[name[:2]]
+            expected = {"29": 1712, "30": 9894, "31": 0, "32": 0,
+                        "33": 663, "34": 346, "35": 0, "36": 0}[name[:2]]
+            if name[:2] >= "33":
+                self.assertLessEqual(set(needle), set(" /–"))
+                self.assertIn(b"SELECT ?item ?identifier", query)
+                self.assertNotEqual(ext.signature(name[:2], hit, "1"),
+                                    ext.signature(name[:2], hit.replace(b"a\t", b"b\t"), "1"))
             if expected:
                 data = (f"?count\n{expected}\n".encode() if b"COUNT(" in query
                         else empty + b"a\tx\n" * expected)
