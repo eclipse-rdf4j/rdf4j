@@ -357,6 +357,24 @@ public class OrderIteratorTest {
 	}
 
 	@Test
+	public void limitCountsARowOfSeveralSpilledRunsOnce() {
+		Comparator<BindingSet> byValue = Comparator.comparingInt(row -> ((Literal) row.getValue("value")).intValue());
+		List<BindingSet> input = new ArrayList<>();
+		for (int value : new int[] { 1, 1, 1, 1, 1, 1, 3, 2 }) {
+			MapBindingSet row = new MapBindingSet();
+			row.addBinding("value", SimpleValueFactory.getInstance().createLiteral(value));
+			input.add(row);
+		}
+		try (OrderIterator sorting = new OrderIterator(new IterationStub(input.iterator()), byValue, 3, true, 2)) {
+			List<Integer> values = new ArrayList<>();
+			while (sorting.hasNext()) {
+				values.add(((Literal) sorting.next().getValue("value")).intValue());
+			}
+			assertEquals(List.of(1, 2, 3), values);
+		}
+	}
+
+	@Test
 	@Timeout(value = 30, unit = TimeUnit.SECONDS)
 	public void sortFailureWaitsForInFlightReplayAwareComparator() throws Exception {
 		int workerCount = Math.min(8, ForkJoinPool.getCommonPoolParallelism());
