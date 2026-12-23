@@ -136,12 +136,16 @@ class LmdbNativePredicateProofTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "1")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
 	void streamsDisjointBandsBeyondPointBudget(@TempDir File dir) {
 		checkDisjointBands(dir);
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "1")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void streamsGeneratedDisjointBands(@TempDir File dir) {
@@ -149,6 +153,8 @@ class LmdbNativePredicateProofTest {
 	}
 
 	private static void checkDisjointBands(File dir) {
+		// One builder and sixteen full single-page shards keep the exact pruning work independent of CPU count.
+		final int scores = 16 * 1024;
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -160,7 +166,7 @@ class LmdbNativePredicateProofTest {
 			var p = vf.createIRI("urn:score");
 			for (var con : List.of(actual, expected)) {
 				con.begin();
-				for (int i = 0; i < 8192; i++) {
+				for (int i = 0; i < scores; i++) {
 					con.add(vf.createIRI("urn:s" + i), p, vf.createLiteral(i));
 				}
 				con.add(vf.createIRI("urn:s8000"), vf.createIRI("urn:tag"), vf.createIRI("urn:selected"));
@@ -179,9 +185,10 @@ class LmdbNativePredicateProofTest {
 				if (keys <= 32) {
 					assertThat(plan).contains("integerProbeKeysActual=" + keys);
 				} else {
-					assertThat(plan).contains("passFraction=" + ((keys + 1) / 8193.0), "integerRangeBandsActual=2",
-							"lexicalPagesConsideredActual=2,", "nativeAdjacencyShardsRejectedActual=14,",
-							"outputRowsActual=" + (keys + 1))
+					assertThat(plan)
+							.contains("passFraction=" + ((keys + 1) / (scores + 1.0)), "integerRangeBandsActual=2",
+									"lexicalPagesConsideredActual=2,", "nativeAdjacencyShardsRejectedActual=14,",
+									"outputRowsActual=" + (keys + 1))
 							.doesNotContain("integerProbeKeysActual=");
 					if (!plan.contains("strategy: batch")) {
 						assertThat(plan).contains("nativeIrPagesVisitedActual=2,",
@@ -222,14 +229,14 @@ class LmdbNativePredicateProofTest {
 					con.add(vf.createIRI("urn:another"), p, vf.createLiteral(8000));
 				}
 				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
-				check(fresh, expected, bands, 35, "passFraction=" + (35.0 / 8194));
+				check(fresh, expected, bands, 35, "passFraction=" + (35.0 / (scores + 2)));
 				AdjacencyEngagementTestAccess.foldHead(store);
 				assertThat(rows(old)).containsExactlyInAnyOrderElementsOf(before);
 				assertThat(old.explain(Explanation.Level.Telemetry).toString())
-						.contains("passFraction=" + (34.0 / 8193));
+						.contains("passFraction=" + (34.0 / (scores + 1)));
 				pinned.commit();
 			}
-			check(fresh, expected, bands, 35, "passFraction=" + (35.0 / 8194));
+			check(fresh, expected, bands, 35, "passFraction=" + (35.0 / (scores + 2)));
 		} finally {
 			repo.shutDown();
 			generic.shutDown();
