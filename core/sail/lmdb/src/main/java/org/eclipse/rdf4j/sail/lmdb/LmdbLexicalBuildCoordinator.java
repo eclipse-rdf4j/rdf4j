@@ -666,13 +666,17 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		return Math.min(remaining - publication, heap - 2 * publication);
 	}
 
-	private boolean collectTrigrams(int slot) {
-		return sealed != null && runsBudget.prefersCounts(sealed.keyDomain(slot / 4, slot % 4).keyCount());
+	private long trigramKeys(int slot) {
+		if (sealed == null) {
+			return 0;
+		}
+		long keys = sealed.keyDomain(slot / 4, slot % 4).keyCount();
+		return runsBudget.prefersCounts(keys) ? keys : 0;
 	}
 
 	private synchronized LmdbLanguageHistogram.Worker newLanguageWorker() {
 		languageWorkers = new LmdbLanguageHistogram.Worker(account, winners.length, languageWorkers,
-				this::collectTrigrams, anchorCoverage);
+				this::trigramKeys, anchorCoverage);
 		return languageWorkers;
 	}
 
@@ -1129,7 +1133,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					}
 				}
 				if (plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && complete && languageWorkers != null
-						&& domain != null && domain.literals < expected && collectTrigrams(slot)) {
+						&& domain != null && domain.literals < expected && trigramKeys(slot) > 0) {
 					domain.changes = LmdbLexicalChanges.mixedPages(domain, base.keyDomain(p, plane), languageWorkers,
 							slot, account);
 					if (domain.changes != null) {

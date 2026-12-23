@@ -1171,6 +1171,58 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void outsideLettersShareCandidateBucketsAcrossFolds() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var base = LmdbTrigramIndex.create(account);
+				var delta = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			base.add(1, "ЭРЖЭРЖ".toCharArray(), 6, 7);
+			base.add(2, "𐐀ΟΣ".toCharArray(), 4, 1);
+			assertArrayEquals(new long[] { 1 }, base.candidates("ЭРЖ", false));
+			assertArrayEquals(new long[] { 2 }, base.candidates("𐐨ος", true));
+			assertEquals(1, base.profile("эрж", true).maximumIds());
+			assertNull(base.candidates(" : ", false));
+			assertNull(base.candidates("123", false));
+			assertNull(base.candidates("ЭР", false));
+			assertEquals(-1, base.count(((long) 'Э' << 42 | (long) 'Р' << 21 | 'Ж') + 1));
+			// Same 14-bit bucket as эрж. Verification must still reject this value.
+			delta.add(3, "йоы".toCharArray(), 3, 1);
+			fold.merge(base);
+			fold.merge(delta);
+			assertArrayEquals(new long[] { 1, 3 }, fold.candidates("эрж", true));
+			assertArrayEquals(new long[0], fold.candidates("эржж", true));
+			for (int id = 4; id <= 4100; id++) {
+				fold.add(id, "ЭРЖ".toCharArray(), 3, 1);
+			}
+			assertNull(fold.candidates("эрж", true));
+			assertNull(fold.profile("эрж", true));
+			assertArrayEquals(new long[] { 1 }, base.candidates("эрж", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void partialOutsideLetterCoverageCannotRejectMatches() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var small = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 1L << 21);
+				var large = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, (1L << 21) + 1);
+				var fold = LmdbTrigramIndex.create(account)) {
+			small.add(1, "ЭРЖ".toCharArray(), 3, 1);
+			large.add(2, "ЭРЖ".toCharArray(), 3, 1);
+			large.add(3, "abc".toCharArray(), 3, 1);
+			assertNull(large.profile("эрж", true));
+			assertNull(large.candidates("ЭРЖ", false));
+			fold.merge(small);
+			fold.merge(large);
+			assertNull(fold.candidates("ЭРЖ", false));
+			assertNull(fold.profile("эрж", true));
+			assertArrayEquals(new long[] { 3 }, fold.candidates("abc", false));
+			assertArrayEquals(new long[] { 1 }, small.candidates("ЭРЖ", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void saturatedWildcardsRecoverMixedUnicodeCandidates() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var base = LmdbTrigramIndex.create(account);

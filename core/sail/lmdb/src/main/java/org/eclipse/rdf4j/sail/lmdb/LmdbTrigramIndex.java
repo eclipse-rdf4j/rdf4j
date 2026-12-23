@@ -32,6 +32,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// Bound the number of batches revisited by a probe, independent of the shared memory account.
 	private static final int MAX_BATCHES = 16;
 	private int batchLimit;
+	private boolean outsideLetters;
 	private final int[] extra;
 	private final int letters;
 	private final int literals;
@@ -81,6 +82,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account, int coverage) {
+		return create(account, coverage, 0);
+	}
+
+	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account, int coverage, long keys) {
 		String configured = System.getProperty("rdf4j.lmdb.adjacency.trigramExtraCharacters", "");
 		int[] extra = configured.codePoints()
 				.filter(c -> ascii(c) < 0)
@@ -101,6 +106,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		try {
 			var index = new LmdbTrigramIndex(account, charge, extra, size);
 			index.anchors.restrict(coverage);
+			// On large multilingual predicates supplemental windows saturate the shared
+			// directory. Allow at most 128 input keys per bucket on average at build time.
+			index.outsideLetters = keys <= 128L * MIXED_BUCKETS;
 			// The same pressure estimate must govern the much larger folded posting lists.
 			// Always allow the short list. Additional batches compete with page publication.
 			index.batchLimit = Math.max(1, coverage * MAX_BATCHES / LmdbLexicalAnchors.ALL);
@@ -163,7 +171,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// lowercase class when the lowercase scalar is present in the configured alphabet.
 	private int folded(int c) {
 		int scalar = c < 128 ? c : Character.toLowerCase(c);
-		int slot = letter(scalar == 0x3c2 ? 0x3c3 : scalar);
+		if (scalar == 0x3c2) {
+			scalar = 0x3c3;
+		}
+		int slot = letter(scalar);
+		// Keep unconfigured letters negative for the ordinary folded and pair paths.
+		// The complement carries the full scalar and cannot alias -1 or BEFORE_START.
+		if (slot < 0 && outsideLetters && scalar >= 128 && Character.isLetter(scalar)) {
+			return ~scalar;
+		}
 		return slot >= 26 ? slot - 26 : slot;
 	}
 
@@ -289,8 +305,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					}
 				}
 			}
-			if (recordId && prev >= 128 && asciiPair(left, right)) {
-				int position = mixed(left, prev, right);
+			if (recordId && prev >= 128) {
+				int position = fingerprint(left, mid, right, prev);
 				if (position >= 0) {
 					mark(position, id, 1, true);
 				}
@@ -307,7 +323,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	// Preserve all three scalars when common wildcard pairs saturate. A collision can only
 	// add candidates. Never use these buckets for a count or to establish a positive match.
-	private int mixed(int a, int middle, int b) {
+	private int fingerprint(int a, int mid, int b, int middle) {
+		if (a < BEFORE_START && mid < BEFORE_START && b < BEFORE_START) {
+			return bucket(~a, ~mid, ~b);
+		}
+		if (middle < 128 || !asciiPair(a, b)) {
+			return -1;
+		}
 		int scalar = Character.toLowerCase(middle);
 		if (scalar < 128) {
 			return -1;
@@ -315,7 +337,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (scalar == 0x3c2) {
 			scalar = 0x3c3;
 		}
-		long triple = ((long) ('a' + a) << 42) | ((long) scalar << 21) | ('a' + b);
+		return bucket('a' + a, scalar, 'a' + b);
+	}
+
+	private int bucket(int first, int middle, int last) {
+		long triple = ((long) first << 42) | ((long) middle << 21) | last;
 		return mixedBase + ((int) LmdbLexicalAnchors.mix(triple) & (MIXED_BUCKETS - 1));
 	}
 
@@ -385,8 +411,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	private int windowSize(int a, int b, int last, int previous, long[] output) {
 		int n = copyFolded(a, b, last, output);
-		if (n < 0 && compatible && previous >= 128 && asciiPair(a, last)) {
-			int position = mixed(a, previous, last);
+		if (n < 0 && compatible) {
+			int position = fingerprint(a, b, last, previous);
 			if (position >= 0) {
 				return copyList(position, output);
 			}
@@ -778,6 +804,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return;
 		}
 		batchLimit = Math.min(batchLimit, part.batchLimit);
+		outsideLetters &= part.outsideLetters;
 		if (consume) {
 			anchors.absorbWorker(part.anchors);
 		} else if (!part.anchors.empty()) {

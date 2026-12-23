@@ -90,7 +90,7 @@ as well as timings. A matching result alone does not prove index use.
 ## Verified misses and searches outside the alphabet
 
 Run these optional workloads separately. Neither changes the existing manifests.
-The runner checks expected zero versus nonzero on every response, including
+The runner checks the expected counts on every response, including
 first use. These expectations refer to the pinned Truthy snapshot. A newer
 dataset could contain a previously absent string.
 
@@ -115,7 +115,15 @@ The [outside-alphabet workload](outside.sha256) uses only Cyrillic letters,
 spaces and colons. None of these characters belongs to the default alphabet
 or the digit and punctuation extensions shown here. The needles also avoid
 Han pairs and ASCII-letter anchors. Record any custom alphabet that changes
-this coverage. An unsupported lookup must fall back safely even for misses.
+this coverage.
+
+For predicates admitted to trigram indexing with at most 2,097,152 object
+keys at build time, three consecutive unconfigured non-ASCII letters can
+share a 14-bit candidate bucket with other trigrams. Check the executed
+plan for queries 29 and 31. A bucket can include unrelated identifiers,
+so the original filter must verify candidates. Queries 30 and 32 remain
+fallback controls for these alphabets. Missing coverage or a saturated
+bucket cannot prove absence.
 
 | Query | Inventory substring | Distinct matching object IDs | Expected rows or COUNT(*) |
 | --- | --- | ---: | ---: |

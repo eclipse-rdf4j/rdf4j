@@ -76,7 +76,8 @@ class LmdbNativeValueRunAggregateTest {
 			for (int i = 0; i < 262144; i++) {
 				var subject = vf.createIRI("urn:i" + i);
 				connection.add(subject, inventory,
-						vf.createLiteral((i == 0 || i == 196608 ? "GRO0824." : "codes-") + i));
+						vf.createLiteral((i == 0 || i == 196608 ? "GRO0824."
+								: i == 1 ? "ЭРЖ" : i == 2 ? "йоы" : "codes-") + i));
 			}
 			connection.commit();
 			var logger = (Logger) LoggerFactory
@@ -106,12 +107,21 @@ class LmdbNativeValueRunAggregateTest {
 					connection.begin();
 					connection.remove(first, inventory, iri);
 					connection.add(first, inventory, vf.createLiteral("new-GRO0824"));
+					connection.add(first, inventory, vf.createLiteral("ЭРЖ3"));
 					connection.commit();
 					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 				} else if (step == 2) {
 					AdjacencyEngagementTestAccess.foldHead(store);
 				}
 				for (var reader : List.of(pinned, connection)) {
+					var unicode = reader.prepareTupleQuery(query.replace("gro0824", "эрж"));
+					try (var rows = unicode.evaluate()) {
+						var expected = step == 0 || reader == pinned ? List.of("ЭРЖ1") : List.of("ЭРЖ1", "ЭРЖ3");
+						assertThat(rows.stream().map(r -> r.getValue("id").stringValue()).toList())
+								.containsExactlyInAnyOrderElementsOf(expected);
+					}
+					assertThat(unicode.explain(Explanation.Level.Telemetry).toString())
+							.contains("LEXICAL_CANDIDATES");
 					var select = reader.prepareTupleQuery(query);
 					try (var rows = select.evaluate()) {
 						assertThat(rows.stream().map(r -> r.getValue("id").stringValue()).toList())
