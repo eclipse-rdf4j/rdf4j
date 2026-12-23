@@ -28,7 +28,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// Small overlays need only one pass. For larger ones, bound both directory work (including
 	// unrelated edits) and the number of corrections emitted in the first 4096-ID batch.
 	private static final int SINGLE_PASS = 256;
-	private static final int BATCH_SIZE = 4096;
+	static final int BATCH_SIZE = 4096;
 	private static final int DIRECTORY_LIMIT = 2 * BATCH_SIZE;
 	private final LmdbCharacterSummary original;
 	private final long[] keys;
@@ -58,8 +58,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return incoming == 0 || incoming > BATCH_SIZE - previous ? -1 : previous + incoming;
 	}
 
-	// The builder never collects character postings from a page containing non-literals.
-	// Treat every root of those pages as unknown, including any literals sharing the page.
+	// Mixed pages contribute their literal roots to the same postings as pure pages.
+	// Require their full quad weight before pruning. Other terms always need verification.
 	// Only the candidate stream can use the result. Counts still require complete coverage.
 	static LmdbLexicalChanges mixedPages(Plane plane, KeyDomain domain, LmdbLanguageHistogram.Worker workers,
 			int slot, LmdbAdjacencyMemoryAccount account) {
@@ -88,10 +88,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					// A failed literal page could have contributed a partial set of weights.
 					return null;
 				}
-				covered -= cursor.quads();
+				covered -= cursor.quads() - cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL);
 				for (int i = 0; i < cursor.roots(); i++) {
 					long id = cursor.rootAt(i);
-					if (used > 0 && keys[used - 1] == id) {
+					if (ValueIds.termKind(id) == ValueIds.TERM_KIND_LITERAL
+							|| used > 0 && keys[used - 1] == id) {
 						continue;
 					}
 					if (used == keys.length) {

@@ -92,7 +92,8 @@ class LmdbNativeValueRunAggregateTest {
 				assertThat(events.list.stream().map(ILoggingEvent::getFormattedMessage))
 						.anyMatch(line -> line.startsWith("Adjacency lexical:") && line.contains(" trigramIndexes=1 ")
 								&& line.matches(".* anchorBytes=[1-9][0-9]* .*")
-								&& line.matches(".* anchorEvents=[1-9][0-9]* .*"));
+								&& line.matches(".* anchorEvents=[1-9][0-9]* .*")
+								&& line.endsWith(" literalRows=262144"));
 			} finally {
 				logger.setLevel(previous);
 				logger.detachAppender(events);
@@ -114,6 +115,15 @@ class LmdbNativeValueRunAggregateTest {
 					AdjacencyEngagementTestAccess.foldHead(store);
 				}
 				for (var reader : List.of(pinned, connection)) {
+					var miss = reader.prepareTupleQuery(query.replace("gro0824", "эржж"));
+					try (var rows = miss.evaluate()) {
+						assertThat(rows.hasNext()).isFalse();
+					}
+					if (step == 0 || reader == pinned) {
+						// Only the IRI and blank node lack literal postings on the initial revision.
+						assertThat(miss.explain(Explanation.Level.Telemetry).toString())
+								.containsPattern("lexicalCandidateIdsActual=2\\b");
+					}
 					var unicode = reader.prepareTupleQuery(query.replace("gro0824", "эрж"));
 					try (var rows = unicode.evaluate()) {
 						var expected = step == 0 || reader == pinned ? List.of("ЭРЖ1") : List.of("ЭРЖ1", "ЭРЖ3");

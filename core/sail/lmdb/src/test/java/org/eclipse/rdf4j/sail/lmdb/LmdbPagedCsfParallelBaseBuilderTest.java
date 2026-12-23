@@ -444,6 +444,54 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@Test
+	void mixedPagesRequireEveryLiteralContribution() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		int slot = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		when(domain.keyCount()).thenReturn(3L);
+		when(domain.quadsBeforeKey(3L)).thenReturn(1031L);
+		var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
+		when(domain.pageCursor(1, 2)).thenReturn(cursor);
+		when(cursor.advance()).thenReturn(true);
+		when(cursor.quads()).thenReturn(7L);
+		when(cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL)).thenReturn(5L);
+		when(cursor.roots()).thenReturn(2);
+		long resource = ValueIds.createId(ValueIds.T_URI, 2);
+		long mixed = ValueIds.createId(ValueIds.T_LITERAL, 3);
+		when(cursor.rootAt(0)).thenReturn(resource);
+		when(cursor.rootAt(1)).thenReturn(mixed);
+		try (var workers = new LmdbLanguageHistogram.Worker(account, 4, null, i -> true);
+				var table = LmdbPageSummaries.create(1, account)) {
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[1] = 1;
+			assertThat(table.install(slot, 2, 0, words, 0)).isTrue();
+			words[1] = 0;
+			words[5] = -1;
+			assertThat(table.install(slot, 2, 1, words, 0)).isTrue();
+			var plane = table.plane(slot);
+			var summary = workers.characters(slot);
+			summary.add(ValueIds.createId(ValueIds.T_LITERAL, 1), "other".toCharArray(), 5, 5, 1024);
+			assertThat(summary.admitMixedPage(4096)).isTrue();
+			assertThat(summary.admitMixedPage(1)).isFalse();
+			long before = account.totalChargedBytes();
+			assertThat(LmdbLexicalChanges.mixedPages(plane, domain, workers, slot, account)).isNull();
+			assertThat(account.totalChargedBytes()).isEqualTo(before);
+			summary.add(mixed, "helmet".toCharArray(), 6, 6, 5);
+			plane.changes = LmdbLexicalChanges.mixedPages(plane, domain, workers, slot, account);
+			assertThat(plane.changes).isNotNull();
+			assertThat(plane.characters).isNull();
+			var stream = LmdbLexicalChanges.batches(plane, null, PREDICATE, "helmet", true, null);
+			long[] ids = new long[4096];
+			assertThat(stream.applyAsInt(ids)).isOne();
+			assertThat(ids[0]).isEqualTo(resource);
+			assertThat(stream.applyAsInt(ids)).isOne();
+			assertThat(ids[0]).isEqualTo(mixed);
+			assertThat(stream.applyAsInt(ids)).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	@ParameterizedTest
 	@CsvSource({ "4095", "4096", "4097" })
 	void mixedPageCorrectionsRespectBatchAndReaderLimits(int distinct) {

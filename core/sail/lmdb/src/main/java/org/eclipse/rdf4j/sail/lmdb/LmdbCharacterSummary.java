@@ -27,6 +27,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	private static final long BYTES = 232L + WORDS * Long.BYTES;
 	private final long[] sums = new long[WORDS];
 	private int next;
+	private int mixedRoots;
 	private final LmdbAdjacencySharedCharge charge;
 	private LmdbTrigramIndex trigrams;
 	private long weight;
@@ -69,6 +70,15 @@ final class LmdbCharacterSummary implements AutoCloseable {
 
 	int missingBlocks() {
 		return trigrams == null ? 0 : trigrams.missingBlocks();
+	}
+
+	// Limit speculative work on heterogeneous predicates to one correction batch per worker.
+	boolean admitMixedPage(int roots) {
+		if (trigrams == null || roots > LmdbLexicalChanges.BATCH_SIZE - mixedRoots) {
+			return false;
+		}
+		mixedRoots += roots;
+		return true;
 	}
 
 	boolean hasTrigrams() {

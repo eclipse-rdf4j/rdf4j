@@ -680,6 +680,37 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		return languageWorkers;
 	}
 
+	private int collectMixedPage(Chunk chunk, LmdbLexicalAccumulator acc, LmdbLanguageHistogram.Worker languages,
+			LmdbLexicalRuns.Builder runs) throws IOException {
+		if (chunk.fragment.plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || !chunk.characters
+				|| trigramKeys(chunk.slot) == 0) {
+			return 0;
+		}
+		var cursor = chunk.cursor;
+		long literals = cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL);
+		if (literals == 0 || literals == cursor.quads()) {
+			return 0;
+		}
+		var summary = languages.characters(chunk.slot);
+		if (summary == null || !summary.admitMixedPage(cursor.roots())) {
+			return 0;
+		}
+		int accepted = 0;
+		acc.collectRuns(null);
+		try {
+			for (int i = 0; i < cursor.roots() && !acc.unavailable(); i++) {
+				long id = cursor.rootAt(i);
+				if (ValueIds.termKind(id) == ValueIds.TERM_KIND_LITERAL
+						&& acc.collectMixedLiteral(id, cursor.rootQuadCount(i), summary)) {
+					accepted++;
+				}
+			}
+			return accepted;
+		} finally {
+			acc.collectRuns(runs);
+		}
+	}
+
 	private void run() {
 		long cpu = cpuTime();
 		try (LmdbLexicalAccumulator acc = snapshot.openWorker(() -> stop);
@@ -729,6 +760,14 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					acc.beginWindow();
 					try {
 						result = reducePage(cursor, acc, fragment.data, offset, iris, resources);
+						if (!resources && (iri || result < 0)) {
+							int mixed = collectMixedPage(chunk, acc, languages, runs);
+							literals += mixed;
+							// An IRI pass already visits every root, including the skipped literals.
+							if (!iri) {
+								roots += mixed;
+							}
+						}
 					} finally {
 						acc.endWindow();
 					}
@@ -812,7 +851,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	}
 
 	// Called under the coordinator lock at page or chunk completion. Count physical literal roots
-	// only on successful pages, regardless of their statement weights or eventual publication.
+	// from successful pages and mixed-page posting reads, independent of their statement weights.
 	private void recordLiteralRows(long rows) {
 		long previous = literalRows;
 		literalRows += rows;

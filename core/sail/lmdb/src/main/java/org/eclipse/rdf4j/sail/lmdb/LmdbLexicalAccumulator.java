@@ -126,6 +126,16 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		reader.endWindow();
 	}
 
+	// Called after writing the page facts. A mixed page contributes only to candidate
+	// postings, never to the page extrema, language histogram or compressed literal runs.
+	boolean collectMixedLiteral(long id, long weight, LmdbCharacterSummary summary) throws IOException {
+		if (!prepare(id, false)) {
+			return false;
+		}
+		summary.add(id, current, units, points, weight);
+		return true;
+	}
+
 	boolean acceptIri(long id) throws IOException {
 		if (id <= 0 || ValueIds.getIdType(id) != ValueIds.T_URI || !prepare(id, true) || units > MAX_UNITS) {
 			return false;
