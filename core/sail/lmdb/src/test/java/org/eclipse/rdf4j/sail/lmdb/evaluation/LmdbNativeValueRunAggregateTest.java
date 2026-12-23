@@ -99,6 +99,7 @@ class LmdbNativeValueRunAggregateTest {
 				String json = query.explain(Explanation.Level.Telemetry).toJson();
 				assertThat(json).as(strategy)
 						.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*8295\\b")
+						.containsPattern("\"nativeIrLexicalDomainBufferRowsActual\"\\s*:\\s*8192\\b")
 						.containsPattern("\"nativeIrValueFilterEvaluationsActual\"\\s*:\\s*3347\\b");
 			}
 			AdjacencyEngagementTestAccess.eagerFolding(store, false);

@@ -327,78 +327,181 @@ final class LmdbNativeLexicalCandidates {
 
 	// Build a necessary subject set from the reverse direction on the same snapshot.
 	// Only the original outgoing probe and FILTER establish a match or its multiplicity.
-	static BoundDomains restrictSubjects(BoundDomains domains, Recipe recipe, RowState row,
-			NativeLmdbQuerySource.NativeProbe probe, long predicate, KernelRuntime.MemoryAccount owner)
-			throws IOException {
-		int length = domains.length(0);
-		if (length <= LIMIT || row.remainingDemand().bounded() || row.encounterOrderRequired
-				|| !LmdbAdjacencyAggregatePlan.enabled()) {
-			return domains;
+	/** One serial binding attempt. A refusal must not reopen the candidate stream after copying. */
+	static final class SubjectRestriction {
+		private final Recipe recipe;
+		private final RowState row;
+		private final NativeLmdbQuerySource.NativeProbe probe;
+		private final long predicate;
+		private final KernelRuntime.MemoryAccount owner;
+		private boolean attempted;
+
+		SubjectRestriction(Recipe recipe, RowState row, NativeLmdbQuerySource.NativeProbe probe, long predicate,
+				KernelRuntime.MemoryAccount owner) {
+			this.recipe = recipe;
+			this.row = row;
+			this.probe = probe;
+			this.predicate = predicate;
+			this.owner = owner;
 		}
-		try (var incoming = probe.adjacency(predicate, false)) {
-			if (incoming == null) {
+
+		BoundDomains beforeCopy(NativeAdjacency source, long handle, int length, NativeAdjacency.NeighborSlice borrowed)
+				throws IOException {
+			if (length <= DOMAIN_BLOCK) {
+				return null;
+			}
+			attempted = true;
+			return reduce(null, source, handle, length, borrowed);
+		}
+
+		BoundDomains afterBinding(BoundDomains domains) throws IOException {
+			return attempted ? domains : reduce(domains, null, 0, domains.length(0), null);
+		}
+
+		private BoundDomains reduce(BoundDomains domains, NativeAdjacency source, long run, int length,
+				NativeAdjacency.NeighborSlice borrowed)
+				throws IOException {
+			if (length <= LIMIT || row.remainingDemand().bounded() || row.encounterOrderRequired
+					|| !LmdbAdjacencyAggregatePlan.enabled()) {
 				return domains;
 			}
-			try (var scratch = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
-					.reserveIfAvailable(WORKSPACE_BYTES)) {
-				if (scratch == null) {
+			try (var incoming = probe.adjacency(predicate, false)) {
+				if (incoming == null) {
 					return domains;
 				}
-				var candidates = resolve(incoming, recipe, row, scratch, length);
-				if (candidates == null) {
-					return domains;
-				}
-				int count = 0;
-				for (long handle : candidates.handles) {
-					if (handle > 0) {
-						count += Math.toIntExact(incoming.size(handle));
+				try (var scratch = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserveIfAvailable(WORKSPACE_BYTES)) {
+					if (scratch == null) {
+						return domains;
 					}
-				}
-				if (count >= length || !scratch.tryGrowIfAvailable(64L + count * Long.BYTES)) {
-					return domains;
-				}
-				long[] subjects = new long[count];
-				int used = 0;
-				for (long handle : candidates.handles) {
-					if (handle > 0) {
-						long weight = incoming.size(handle);
-						for (int i = 0; i < weight; i++) {
-							row.cancellation.poll(used);
-							subjects[used++] = incoming.neighborAt(handle, i);
+					var candidates = resolve(incoming, recipe, row, scratch, length);
+					if (candidates == null) {
+						return domains;
+					}
+					int count = 0;
+					for (long handle : candidates.handles) {
+						if (handle > 0) {
+							count += Math.toIntExact(incoming.size(handle));
 						}
 					}
-				}
-				Arrays.sort(subjects);
-				// A domain may borrow its backing array and may contain repeated subjects.
-				// Copy in original order and abandon the entire reduction if it cannot fit.
-				int capacity = Math.min(MAX_JOIN_KEYS, length);
-				long bytes = 256L + capacity * Long.BYTES;
-				if (!owner.tryReserve(bytes)) {
-					return domains;
-				}
-				boolean retained = false;
-				try {
-					long[] reduced = new long[capacity];
-					int kept = 0;
-					for (int i = 0; i < length; i++) {
-						row.cancellation.poll(i);
-						long id = domains.valueAt(0, i);
-						if (Arrays.binarySearch(subjects, id) >= 0) {
-							if (kept == capacity) {
-								return domains;
+					if (count >= length || !scratch.tryGrowIfAvailable(64L + count * Long.BYTES)) {
+						return domains;
+					}
+					long[] subjects = new long[count];
+					int used = 0;
+					for (long handle : candidates.handles) {
+						if (handle > 0) {
+							long weight = incoming.size(handle);
+							for (int i = 0; i < weight; i++) {
+								row.cancellation.poll(used);
+								subjects[used++] = incoming.neighborAt(handle, i);
 							}
-							reduced[kept++] = id;
 						}
 					}
-					var result = new BoundDomains(new long[][] { reduced }, new int[1], new int[] { kept });
-					retained = true;
-					return result;
-				} finally {
-					if (!retained) {
-						owner.release(bytes);
+					if (source != null) {
+						if (borrowed == null && !scratch.tryGrowIfAvailable(64L + DOMAIN_BLOCK * Long.BYTES)) {
+							return null;
+						}
+						// Sort in the same unsigned order as the physical neighbor run.
+						for (int i = 0; i < count; i++) {
+							subjects[i] ^= Long.MIN_VALUE;
+						}
+					}
+					Arrays.sort(subjects);
+					// A domain may borrow its backing array and may contain repeated subjects.
+					// Copy in original order and abandon the entire reduction if it cannot fit.
+					int capacity = Math.min(MAX_JOIN_KEYS, length);
+					long bytes = 256L + capacity * Long.BYTES;
+					if (!owner.tryReserve(bytes)) {
+						return domains;
+					}
+					boolean retained = false;
+					try {
+						long[] reduced = new long[capacity];
+						int kept = 0;
+						if (source != null) {
+							kept = intersectOrdered(source, run, length, subjects, reduced, borrowed);
+							if (kept < 0) {
+								return null;
+							}
+						} else {
+							for (int i = 0; i < length; i++) {
+								row.cancellation.poll(i);
+								long id = domains.valueAt(0, i);
+								if (Arrays.binarySearch(subjects, id) >= 0) {
+									if (kept == capacity) {
+										return domains;
+									}
+									reduced[kept++] = id;
+								}
+							}
+						}
+						var result = new BoundDomains(new long[][] { reduced }, new int[1], new int[] { kept });
+						retained = true;
+						return result;
+					} finally {
+						if (!retained) {
+							owner.release(bytes);
+						}
 					}
 				}
 			}
+		}
+
+		private static final int DOMAIN_BLOCK = 8192;
+
+		// Keep a matching key live across a block edge. Each context on the driver side
+		// contributes a row even if many candidate labels share the same subject.
+		private int intersectOrdered(NativeAdjacency source, long run, int length, long[] subjects, long[] reduced,
+				NativeAdjacency.NeighborSlice borrowed)
+				throws IOException {
+			long[] block = borrowed == null ? new long[DOMAIN_BLOCK] : borrowed.values();
+			int kept = 0;
+			int next = 0;
+			for (int from = 0; from < length && next < subjects.length;) {
+				row.cursorCancellation().checkpointNow();
+				int batch = Math.min(length - from, DOMAIN_BLOCK);
+				int offset = borrowed == null ? 0 : borrowed.offset() + from;
+				int n = borrowed == null ? source.copyNeighbors(run, from, batch, block, 0) : batch;
+				if (n <= 0 || n > batch) {
+					throw new IOException("Invalid domain block length " + n + " for " + batch);
+				}
+				from += n;
+				n += offset;
+				int low = offset;
+				while (next < subjects.length && subjects[next] <= (block[n - 1] ^ Long.MIN_VALUE)) {
+					row.cancellation.poll(next);
+					long key = subjects[next];
+					int high = n;
+					while (low < high) {
+						int mid = (low + high) >>> 1;
+						if ((block[mid] ^ Long.MIN_VALUE) < key) {
+							low = mid + 1;
+						} else {
+							high = mid;
+						}
+					}
+					while (low < n && (block[low] ^ Long.MIN_VALUE) == key) {
+						if (kept == reduced.length) {
+							return -1;
+						}
+						reduced[kept++] = block[low++];
+					}
+					if (low == n) {
+						break;
+					}
+					do {
+						next++;
+					} while (next < subjects.length && subjects[next] == key);
+				}
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativeIrLexicalDomainBufferRowsActual",
+					DOMAIN_BLOCK);
+			if (borrowed != null) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativeIrLexicalDomainBorrowedRowsActual",
+						length);
+			}
+			return kept;
 		}
 	}
 

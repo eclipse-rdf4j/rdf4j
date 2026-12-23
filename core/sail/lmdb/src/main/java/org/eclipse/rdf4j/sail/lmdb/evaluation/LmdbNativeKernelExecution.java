@@ -2115,8 +2115,15 @@ final class LmdbNativeKernelExecution {
 				return null;
 			}
 
+			boolean needsHooks = lowered.bindings.needsHooks() || lowered.kernel.requirements.hooks;
+			LmdbNativeLexicalCandidates.SubjectRestriction restriction = null;
+			if (parallelExecution == ParallelExecution.DISABLE && needsHooks
+					&& lowered.bindings.keyDomains.length == 1) {
+				hooks = new LmdbNativeKernelHooks(row, lowered.bindings);
+				restriction = hooks.restrictLexicalJoin(lowered.kernel, 1, probe, row);
+			}
 			LmdbNativeKernelBindings.BoundDomains domains = lowered.bindings.bindDomains(probe, row, route,
-					lowered.trace);
+					lowered.trace, restriction);
 			if (!orderedInputsAvailable(lowered, views, domains)) {
 				// The aligned dedup tier is compiled against grouped emission; a bind-time input that cannot promise
 				// its order must not run that shape. The ordinary ladder remains exact.
@@ -2157,11 +2164,14 @@ final class LmdbNativeKernelExecution {
 				return null;
 			}
 
-			hooks = lowered.bindings.needsHooks() || lowered.kernel.requirements.hooks
-					? new LmdbNativeKernelHooks(row, lowered.bindings)
-					: null;
+			if (hooks == null && needsHooks) {
+				hooks = new LmdbNativeKernelHooks(row, lowered.bindings);
+				restriction = hooks.restrictLexicalJoin(lowered.kernel, domains.count(), probe, row);
+			}
+			if (restriction != null) {
+				domains = restriction.afterBinding(domains);
+			}
 			if (hooks != null) {
-				domains = hooks.restrictLexicalJoin(lowered.kernel, domains, probe, row);
 				LmdbNativeKernelIr.OutputMods mods = lowered.kernel.terminal.mods;
 				if (mods.orderKeys != null && mods.valueOrder) {
 					hooks.orderComparatorStrict(lowered.strictOrderCompare);

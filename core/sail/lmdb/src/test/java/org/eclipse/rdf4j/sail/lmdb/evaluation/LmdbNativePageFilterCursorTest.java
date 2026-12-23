@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -51,6 +52,88 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 
 final class LmdbNativePageFilterCursorTest {
+	@ParameterizedTest
+	@DefaultLocale("en")
+	@ValueSource(strings = { "boundary", "borrow", "partial", "overflow", "cancel", "refuse" })
+	void orderedLexicalDomainKeepsRepeatedSubjectsAcrossBlocks(String path) throws Exception {
+		var incoming = mock(NativeAdjacency.class);
+		var source = mock(NativeAdjacency.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		when(probe.adjacency(55, false)).thenReturn(incoming);
+		when(incoming.lexicalCandidates("helmet", true)).thenReturn(new long[] { 101 });
+		when(incoming.find(101)).thenReturn(1L);
+		when(incoming.size(1)).thenReturn(4L);
+		when(incoming.neighborAt(1, 0)).thenReturn(Long.MIN_VALUE);
+		when(incoming.neighborAt(1, 1)).thenReturn(7L);
+		when(incoming.neighborAt(1, 2)).thenReturn(7L);
+		when(incoming.neighborAt(1, 3)).thenReturn(12L);
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		when(memory.tryReserve(anyLong())).thenReturn(!path.equals("refuse"));
+		var recipe = new LmdbNativeStringMatcher.Recipe("helmet", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.LOWER);
+		var restriction = new LmdbNativeLexicalCandidates.SubjectRestriction(recipe, row, probe, 55, memory);
+		var calls = new AtomicInteger();
+		int length = 70000;
+		when(source.copyNeighbors(eq(9L), anyLong(), anyInt(), any(long[].class), eq(0))).thenAnswer(call -> {
+			int from = Math.toIntExact((long) call.getArgument(1));
+			int n = call.getArgument(2);
+			long[] block = call.getArgument(3);
+			assertThat(block.length).isEqualTo(8192);
+			if (calls.incrementAndGet() == 2 && path.equals("cancel")) {
+				throw new CancellationException();
+			}
+			if (path.equals("partial")) {
+				n = Math.min(n, 1024);
+			}
+			for (int i = 0; i < n; i++) {
+				int at = from + i;
+				block[i] = path.equals("overflow") ? 7
+						: at < 8191 ? 5
+								: at < 8194 ? 7
+										: at < 16383 ? 11 : at == 16383 ? Long.MIN_VALUE : Long.MIN_VALUE + 1;
+			}
+			return n;
+		});
+		if (path.equals("cancel")) {
+			assertThatThrownBy(() -> restriction.beforeCopy(source, 9, length, null))
+					.isInstanceOf(CancellationException.class);
+			verify(memory).release(anyLong());
+		} else {
+			NativeAdjacency.NeighborSlice slice = null;
+			if (path.equals("borrow")) {
+				slice = new NativeAdjacency.NeighborSlice();
+				long[] values = new long[length + 2];
+				values[0] = values[length + 1] = 7;
+				Arrays.fill(values, 1, length + 1, 5);
+				Arrays.fill(values, 8192, 8195, 7);
+				Arrays.fill(values, 8195, 16384, 11);
+				Arrays.fill(values, 16385, length + 1, Long.MIN_VALUE + 1);
+				values[16384] = Long.MIN_VALUE;
+				slice.bind(values, 1, length);
+			}
+			var result = restriction.beforeCopy(source, 9, length, slice);
+			if (path.equals("overflow") || path.equals("refuse")) {
+				assertThat(result).isNull();
+				if (path.equals("overflow")) {
+					verify(memory).release(anyLong());
+				} else {
+					assertThat(calls.get()).isZero();
+				}
+				var fallback = new BoundDomains(new long[][] { new long[length] }, new int[1], new int[] { length });
+				assertThat(restriction.afterBinding(fallback)).isSameAs(fallback);
+			} else {
+				assertThat(result.length(0)).isEqualTo(4);
+				assertThat(Arrays.copyOf(result.values[0], 4)).containsExactly(7, 7, 7, Long.MIN_VALUE);
+				assertThat(calls.get()).isEqualTo(path.equals("borrow") ? 0 : path.equals("partial") ? 17 : 3);
+			}
+		}
+		verify(probe).adjacency(55, false);
+		verify(incoming).close();
+	}
+
 	@ParameterizedTest
 	@DefaultLocale("en")
 	@ValueSource(strings = { "fit", "memory", "small", "first", "absent", "uncovered", "hub", "empty", "cancel" })
@@ -92,10 +175,12 @@ final class LmdbNativePageFilterCursorTest {
 				LmdbNativeStringMatcher.CaseMode.LOWER);
 		if (path.equals("cancel")) {
 			assertThatThrownBy(
-					() -> LmdbNativeLexicalCandidates.restrictSubjects(original, recipe, row, probe, 55, memory))
-							.isInstanceOf(CancellationException.class);
+					() -> new LmdbNativeLexicalCandidates.SubjectRestriction(recipe, row, probe, 55, memory)
+							.afterBinding(original))
+									.isInstanceOf(CancellationException.class);
 		} else {
-			var result = LmdbNativeLexicalCandidates.restrictSubjects(original, recipe, row, probe, 55, memory);
+			var result = new LmdbNativeLexicalCandidates.SubjectRestriction(recipe, row, probe, 55, memory)
+					.afterBinding(original);
 			if (path.equals("fit")) {
 				assertThat(result.length(0)).isEqualTo(3);
 				assertThat(result.valueAt(0, 0)).isEqualTo(24);

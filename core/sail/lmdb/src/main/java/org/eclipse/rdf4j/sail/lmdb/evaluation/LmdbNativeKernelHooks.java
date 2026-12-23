@@ -16,7 +16,6 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeValueCodec.NO_INLINE_INTEGER;
 
-import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Arrays;
@@ -390,21 +389,20 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	// Bind only the final, mandatory domain-probe shape. A matching slot number alone
 	// cannot prove provenance across a union, optional arm or correlated subplan.
-	LmdbNativeKernelBindings.BoundDomains restrictLexicalJoin(LmdbNativeKernelIr.Kernel kernel,
-			LmdbNativeKernelBindings.BoundDomains domains, NativeLmdbQuerySource.NativeProbe probe, RowState row)
-			throws IOException {
-		if (domains.count() != 1 || kernel.pipeline.size() != 2
+	LmdbNativeLexicalCandidates.SubjectRestriction restrictLexicalJoin(LmdbNativeKernelIr.Kernel kernel,
+			int domainCount, NativeLmdbQuerySource.NativeProbe probe, RowState row) {
+		if (domainCount != 1 || kernel.pipeline.size() != 2
 				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join)
 				|| !(kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.FilterValue filter)
 				|| !filter.reusable || filter.args.length != 1
 				|| filter.args[0].kind != LmdbNativeKernelIr.Operand.COL || filter.args[0].index != join.valueCol
 				|| !adjacencyRequests[join.probeAdjacency].bySubject || !LmdbNativeStructuralPlan.cleanInput(row)) {
-			return domains;
+			return null;
 		}
 		var hook = filters[filter.filterId];
 		var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0]);
-		return recipe == null ? domains
-				: LmdbNativeLexicalCandidates.restrictSubjects(domains, recipe, row,
+		return recipe == null ? null
+				: new LmdbNativeLexicalCandidates.SubjectRestriction(recipe, row,
 						probe, adjacencyRequests[join.probeAdjacency].predicate, memory);
 	}
 
