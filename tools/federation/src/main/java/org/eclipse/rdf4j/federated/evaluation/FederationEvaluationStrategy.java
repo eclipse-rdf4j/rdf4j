@@ -376,8 +376,7 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 	 */
 	private static final List<QueryOptimizer> standardOptimizers = List.of(
 			StandardQueryOptimizerPipeline.BINDING_ASSIGNER,
-			StandardQueryOptimizerPipeline.BINDING_SET_ASSIGNMENT_INLINER,
-			StandardQueryOptimizerPipeline.DISJUNCTIVE_CONSTRAINT_OPTIMIZER);
+			StandardQueryOptimizerPipeline.BINDING_SET_ASSIGNMENT_INLINER);
 
 	public FederationEvaluationStrategy(FederationContext federationContext) {
 		super(new org.eclipse.rdf4j.query.algebra.evaluation.TripleSource() {
@@ -431,6 +430,10 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 		// so that the calls are never treated as statement patterns some member would have to answer
 		StandardQueryOptimizerPipeline.TUPLE_FUNCTION_MAGIC_PROPERTY_OPTIMIZER.optimize(query, queryDataset, bindings);
 
+		// This replaces an EXISTS beside a constant condition by a copy. It has to run before the patterns of the query
+		// are collected, because a copy made later has no sources.
+		new ConstantOptimizer(this).optimize(query, queryDataset, bindings);
+
 		GenericInfoOptimizer info = new GenericInfoOptimizer(queryInfo, members);
 
 		// collect information and perform generic optimizations
@@ -450,8 +453,6 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 		for (QueryOptimizer optimizer : standardOptimizers) {
 			optimizer.optimize(query, queryDataset, bindings);
 		}
-
-		new ConstantOptimizer(this).optimize(query, queryDataset, bindings); // maybe remove this optimizer later
 
 		/*
 		 * TODO add some generic optimizers: - FILTER ?s=1 && ?s=2 => EmptyResult - Remove variables that are not
