@@ -300,6 +300,81 @@ class LmdbNativeValuesFilterFoldShapesTest {
 				.isLessThan(algebra.indexOf("BindingSetAssignment ("));
 	}
 
+	/**
+	 * Under a duplicate-insensitive head a value table may shrink to a plain restriction, but never to nothing: each of
+	 * two restrictions on one statement pattern has to keep its own variable.
+	 */
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("restrictionPairs")
+	void everyRestrictionOnOnePatternIsApplied(String body, List<String> expected) {
+		String query = PREFIXES + body;
+		assertThat(rows(memoryRepository, query)).as("MemoryStore:\n%s", query).isEqualTo(expected);
+		assertThat(rows(lmdbRepository, query)).as("%s\n%s", query, explain(query)).isEqualTo(expected);
+	}
+
+	static Stream<Arguments> restrictionPairs() {
+		List<String> coded = List.of("{e=" + EX + "c1}", "{e=" + EX + "c4}", "{e=" + EX + "c5}", "{e=" + EX + "c6}",
+				"{e=" + EX + "m1}");
+		String pattern = "?e ?p ?v ";
+		String in = "FILTER(?p IN (ex:code, ex:altCode)) FILTER(?v IN (\"DX-200\", \"DX-203\")) ";
+		String values = "VALUES ?p { ex:code ex:altCode } VALUES ?v { \"DX-200\" \"DX-203\" } ";
+		String count = "\"5\"^^<" + XSD.INTEGER + ">";
+		return Stream.of(
+				Arguments.of("SELECT DISTINCT ?e { " + pattern + in + "}", coded),
+				Arguments.of("SELECT DISTINCT ?e { " + values + pattern + "}", coded),
+				Arguments.of("SELECT DISTINCT ?e { " + pattern + values + "}", coded),
+				Arguments.of("SELECT ?e { " + pattern + in + "} GROUP BY ?e", coded),
+				Arguments.of("SELECT (COUNT(DISTINCT ?e) AS ?n) { " + pattern + in + "}", List.of("{n=" + count + "}")),
+				Arguments.of("SELECT (COUNT(*) AS ?n) { " + pattern + in + "}", List.of("{n=" + count + "}")),
+				Arguments.of("SELECT (COUNT(?e) AS ?n) (COUNT(DISTINCT ?e) AS ?d) { " + values + pattern + "}",
+						List.of("{d=" + count + ", n=" + count + "}")),
+				Arguments.of("SELECT DISTINCT ?p { " + pattern + "FILTER(?e = ex:c4) FILTER(?v = \"DX-201\") }",
+						List.of("{p=" + EX + "code}")),
+				Arguments.of("SELECT DISTINCT ?p { " + pattern + "FILTER(?e = ex:c4 && ?v = \"DX-200\") }", List.of()),
+				Arguments.of("SELECT DISTINCT ?e { " + pattern + "FILTER(?p IN (ex:severity)) FILTER(?v > 4) }",
+						List.of("{e=" + EX + "c5}")),
+				Arguments.of("SELECT DISTINCT ?e { " + pattern
+						+ "FILTER(?p = ex:category) FILTER(?v = ex:cat1 || ?v = ex:cat3) }",
+						List.of("{e=" + EX + "c1}", "{e=" + EX + "c3}", "{e=" + EX + "c4}")));
+	}
+
+	/** A range filter on an OPTIONAL is moved into its statement pattern, past the other restrictions in there. */
+	@Test
+	void restrictionsInsideAnOptionalSurviveARangeFilterOnIt() {
+		SailRepository nativeStore = new SailRepository(new LmdbStore(new File(directory, "range-over-optional"),
+				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+						.setDirectAdjacencyEnabled(true)));
+		SailRepository genericStore = new SailRepository(new MemoryStore());
+		try {
+			for (Repository repository : List.of(nativeStore, genericStore)) {
+				try (RepositoryConnection connection = repository.getConnection()) {
+					// only a predicate whose objects are all small xsd:integer values gets an ordered range scan
+					connection.prepareUpdate(PREFIXES + """
+							INSERT DATA {
+							  ex:a ex:size 1 ; ex:kind ex:k1 . ex:b ex:size 2 ; ex:kind ex:k2 .
+							  ex:c ex:size 3 ; ex:kind ex:k3 . ex:d ex:size 4 ; ex:kind ex:k1 .
+							  ex:box ex:holds ex:a , ex:b , ex:c , ex:d .
+							}
+							""").execute();
+				}
+			}
+			for (String optional : List.of(
+					"?e ex:size ?n FILTER(?e IN (ex:c, ex:d))",
+					"?e ex:size ?n VALUES ?e { ex:c ex:d }")) {
+				String query = PREFIXES + "SELECT DISTINCT ?n WHERE { ?box ex:holds ?x OPTIONAL { " + optional
+						+ " } FILTER(?n <= 3) }";
+				List<String> expected = rows(genericStore, query);
+				assertThat(expected).as("MemoryStore:\n%s", query).isNotEmpty();
+				String plan = explain(nativeStore, query);
+				assertThat(plan).as("the range must be part of the scan:\n%s", query).contains("range=posc[");
+				assertThat(rows(nativeStore, query)).as("%s\n%s", query, plan).isEqualTo(expected);
+			}
+		} finally {
+			nativeStore.shutDown();
+			genericStore.shutDown();
+		}
+	}
+
 	static Stream<Arguments> shapes() {
 		List<Arguments> shapes = new ArrayList<>();
 

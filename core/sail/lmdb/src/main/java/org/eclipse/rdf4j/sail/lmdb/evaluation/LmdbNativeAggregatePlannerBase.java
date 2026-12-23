@@ -28,6 +28,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.IRI;
@@ -352,6 +353,8 @@ abstract class LmdbNativeAggregatePlannerBase {
 	abstract NativeBooleanFilter compileBoolean(ValueExpr expr, long assuredMask);
 
 	abstract long placeableFilterMask(ValueExpr condition);
+
+	abstract Set<String> filterConditionInputNames(Filter filter);
 
 	/**
 	 * Applies RDF4J's assignment-error contract to every copy in one Extension node. SPARQL Extend returns the input
@@ -1236,6 +1239,25 @@ abstract class LmdbNativeAggregatePlannerBase {
 		java.util.HashSet<String> required = new java.util.HashSet<>(base);
 		required.addAll(extra);
 		return required;
+	}
+
+	/** Compiles below an operator that reads {@code observed}, so duplicate-insensitive pruning keeps those names. */
+	<T> T requiring(Set<String> observed, Supplier<T> compilation) {
+		Set<String> previousRequired = requiredAggregateNames;
+		requiredAggregateNames = withRequired(previousRequired, observed);
+		try {
+			return compilation.get();
+		} finally {
+			requiredAggregateNames = previousRequired;
+		}
+	}
+
+	static Set<String> extensionInputNames(Extension extension) {
+		HashSet<String> names = new HashSet<>();
+		for (ExtensionElem elem : extension.getElements()) {
+			names.addAll(VarNameCollector.process(elem.getExpr()));
+		}
+		return names;
 	}
 
 	/**

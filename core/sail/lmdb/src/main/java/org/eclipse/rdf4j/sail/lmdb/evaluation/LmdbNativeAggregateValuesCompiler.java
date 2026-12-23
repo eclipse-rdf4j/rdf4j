@@ -181,10 +181,11 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			return new DomainDrivenPlan(SlotPlan.singleton(), false);
 		}
 		if (expr instanceof Join join) {
-			DomainDrivenPlan left = compileJoinTreeWithoutExactValues(join.getLeftArg(), exactValues, domain,
-					logicalProbeCount, duplicateInsensitive);
-			DomainDrivenPlan right = compileJoinTreeWithoutExactValues(join.getRightArg(), exactValues, domain,
-					logicalProbeCount, duplicateInsensitive);
+			Set<String> observed = observedAcrossNames(join.getLeftArg(), join.getRightArg());
+			DomainDrivenPlan left = requiring(observed, () -> compileJoinTreeWithoutExactValues(join.getLeftArg(),
+					exactValues, domain, logicalProbeCount, duplicateInsensitive));
+			DomainDrivenPlan right = requiring(observed, () -> compileJoinTreeWithoutExactValues(join.getRightArg(),
+					exactValues, domain, logicalProbeCount, duplicateInsensitive));
 			if (left == null || right == null) {
 				return null;
 			}
@@ -416,20 +417,11 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		if (expr instanceof Join join) {
 			// same retained-name discipline as the ordinary join compiler: bindings one operand produces and the other
 			// observes must survive each operand's own duplicate-insensitive pruning
-			Set<String> shared = observedAcrossNames(join.getLeftArg(), join.getRightArg());
-			Set<String> previousRequired = requiredAggregateNames;
-			DomainDrivenPlan left;
-			DomainDrivenPlan right;
-			try {
-				requiredAggregateNames = withRequired(previousRequired, shared);
-				left = compileFoldingValues(join.getLeftArg(), leaf, values, valuesVariable, folds, wrapperFold,
-						wrapperPushed, duplicateInsensitive);
-				requiredAggregateNames = withRequired(previousRequired, shared);
-				right = compileFoldingValues(join.getRightArg(), leaf, values, valuesVariable, folds, wrapperFold,
-						wrapperPushed, duplicateInsensitive);
-			} finally {
-				requiredAggregateNames = previousRequired;
-			}
+			Set<String> observed = observedAcrossNames(join.getLeftArg(), join.getRightArg());
+			DomainDrivenPlan left = requiring(observed, () -> compileFoldingValues(join.getLeftArg(), leaf, values,
+					valuesVariable, folds, wrapperFold, wrapperPushed, duplicateInsensitive));
+			DomainDrivenPlan right = requiring(observed, () -> compileFoldingValues(join.getRightArg(), leaf, values,
+					valuesVariable, folds, wrapperFold, wrapperPushed, duplicateInsensitive));
 			if (left == null || right == null) {
 				return null;
 			}
@@ -453,8 +445,9 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			if (!FilterBindingScope.allowsAllConditionBindings(filter)) {
 				return null;
 			}
-			DomainDrivenPlan arg = compileFoldingValues(filter.getArg(), leaf, values, valuesVariable, folds,
-					wrapperFold, wrapperPushed, duplicateInsensitive);
+			DomainDrivenPlan arg = requiring(filterConditionInputNames(filter),
+					() -> compileFoldingValues(filter.getArg(), leaf, values, valuesVariable, folds, wrapperFold,
+							wrapperPushed, duplicateInsensitive));
 			if (arg == null) {
 				return null;
 			}
@@ -523,12 +516,12 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		if (expr == values) {
 			return SlotPlan.singleton();
 		}
-		if (expr instanceof Join) {
-			Join join = (Join) expr;
-			SlotPlan left = compileJoinTreeWithoutValues(join.getLeftArg(), values, folded, duplicateInsensitive,
-					pushed);
-			SlotPlan right = compileJoinTreeWithoutValues(join.getRightArg(), values, folded, duplicateInsensitive,
-					pushed);
+		if (expr instanceof Join join) {
+			Set<String> observed = observedAcrossNames(join.getLeftArg(), join.getRightArg());
+			SlotPlan left = requiring(observed, () -> compileJoinTreeWithoutValues(join.getLeftArg(), values, folded,
+					duplicateInsensitive, pushed));
+			SlotPlan right = requiring(observed, () -> compileJoinTreeWithoutValues(join.getRightArg(), values,
+					folded, duplicateInsensitive, pushed));
 			return left == null || right == null ? null : SlotPlan.join(left, right);
 		}
 		if (!pushed[0] && expr.getBindingNames().contains(folded.filteredVariable)) {
@@ -622,18 +615,18 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			return compileMultiValueStatementPattern(pattern, variable, ids, values, true, true,
 					exactFilterRewrite, exactProbeCount);
 		}
-		if (expr instanceof Join) {
-			Join join = (Join) expr;
-			SlotPlan leftConstrained = compileTupleWithConstantFilter(join.getLeftArg(), variable, ids, values,
-					duplicateInsensitive, exactFilterRewrite, exactProbeCount);
+		if (expr instanceof Join join) {
+			Set<String> observed = observedAcrossNames(join.getLeftArg(), join.getRightArg());
+			SlotPlan leftConstrained = requiring(observed, () -> compileTupleWithConstantFilter(join.getLeftArg(),
+					variable, ids, values, duplicateInsensitive, exactFilterRewrite, exactProbeCount));
 			if (leftConstrained != null) {
-				SlotPlan right = compileTuple(join.getRightArg(), duplicateInsensitive);
+				SlotPlan right = requiring(observed, () -> compileTuple(join.getRightArg(), duplicateInsensitive));
 				return right == null ? null : SlotPlan.join(leftConstrained, right);
 			}
-			SlotPlan rightConstrained = compileTupleWithConstantFilter(join.getRightArg(), variable, ids, values,
-					duplicateInsensitive, exactFilterRewrite, exactProbeCount);
+			SlotPlan rightConstrained = requiring(observed, () -> compileTupleWithConstantFilter(join.getRightArg(),
+					variable, ids, values, duplicateInsensitive, exactFilterRewrite, exactProbeCount));
 			if (rightConstrained != null) {
-				SlotPlan left = compileTuple(join.getLeftArg(), duplicateInsensitive);
+				SlotPlan left = requiring(observed, () -> compileTuple(join.getLeftArg(), duplicateInsensitive));
 				// The exact domain is the selective producer. Put it first so its reverse adjacency becomes a
 				// genuine sideways-information source instead of probing it once for every row produced by the
 				// unconstrained prefix. Inner joins are commutative under bag semantics too; the exact constant domain
@@ -647,8 +640,9 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			if (!FilterBindingScope.allowsAllConditionBindings(filter)) {
 				return null;
 			}
-			SlotPlan arg = compileTupleWithConstantFilter(filter.getArg(), variable, ids, values, duplicateInsensitive,
-					exactFilterRewrite, exactProbeCount);
+			SlotPlan arg = requiring(filterConditionInputNames(filter),
+					() -> compileTupleWithConstantFilter(filter.getArg(), variable, ids, values, duplicateInsensitive,
+							exactFilterRewrite, exactProbeCount));
 			if (arg == null) {
 				return null;
 			}
@@ -659,8 +653,9 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		}
 		if (expr instanceof Extension) {
 			Extension extension = (Extension) expr;
-			SlotPlan arg = compileTupleWithConstantFilter(extension.getArg(), variable, ids, values,
-					duplicateInsensitive, exactFilterRewrite, exactProbeCount);
+			SlotPlan arg = requiring(extensionInputNames(extension),
+					() -> compileTupleWithConstantFilter(extension.getArg(), variable, ids, values,
+							duplicateInsensitive, exactFilterRewrite, exactProbeCount));
 			if (arg == null) {
 				return null;
 			}
