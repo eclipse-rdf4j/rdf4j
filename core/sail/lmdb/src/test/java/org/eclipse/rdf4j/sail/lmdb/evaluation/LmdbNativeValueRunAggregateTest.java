@@ -322,12 +322,23 @@ class LmdbNativeValueRunAggregateTest {
 		return aggregate.explain(Explanation.Level.Telemetry).toString();
 	}
 
-	@ParameterizedTest
-	@ValueSource(ints = { 256, 1024 })
+	@Test
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "0123456789.-")
-	void correctsMixedInventoryPagesAcrossFolds(int adjacencyMiB, @TempDir File dir) {
+	void correctsMixedInventoryPagesAcrossFolds(@TempDir File dir) {
+		checkMixedInventoryPagesAcrossFolds(256, dir);
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "0123456789.-")
+	void correctsMixedInventoryPagesAcrossFoldsWithLargerBudget(@TempDir File dir) {
+		checkMixedInventoryPagesAcrossFolds(1024, dir);
+	}
+
+	private void checkMixedInventoryPagesAcrossFolds(int adjacencyMiB, File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
