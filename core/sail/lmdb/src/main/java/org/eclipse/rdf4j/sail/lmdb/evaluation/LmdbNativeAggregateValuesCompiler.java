@@ -76,7 +76,8 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			return null;
 		}
 		FoldedValueSet folded = extractFoldedValuesFilter(filter.getCondition(), values);
-		if (folded == null || requiredAggregateNames.contains(folded.valuesVariable)) {
+		if (folded == null || requiredAggregateNames.contains(folded.valuesVariable)
+				|| referencesOutside(filter.getArg(), values, folded.valuesVariable)) {
 			return null;
 		}
 
@@ -391,6 +392,15 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		return expr.getBindingNames().contains(variable) || VarNameCollector.process(expr).contains(variable);
 	}
 
+	/** Whether an operand of the join tree other than {@code leaf} binds or reads the variable. */
+	private static boolean referencesOutside(TupleExpr tree, TupleExpr leaf, String variable) {
+		if (tree instanceof Join join) {
+			return referencesOutside(join.getLeftArg(), leaf, variable)
+					|| referencesOutside(join.getRightArg(), leaf, variable);
+		}
+		return tree != leaf && references(tree, variable);
+	}
+
 	private DomainDrivenPlan compileFoldingValues(TupleExpr expr, ValuesLeaf leaf, BindingSetAssignment values,
 			String valuesVariable, IdentityHashMap<Filter, FoldedValueSet> folds, FoldedValueSet wrapperFold,
 			boolean[] wrapperPushed, boolean duplicateInsensitive) {
@@ -555,7 +565,8 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		}
 		FoldedValueSet folded = extractFoldedValuesFilter(filter.getCondition(),
 				(BindingSetAssignment) filter.getArg());
-		if (folded == null || requiredAggregateNames.contains(folded.valuesVariable)) {
+		if (folded == null || requiredAggregateNames.contains(folded.valuesVariable)
+				|| references(dataExpr, folded.valuesVariable)) {
 			return null;
 		}
 

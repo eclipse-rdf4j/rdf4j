@@ -42,6 +42,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Pins where the LMDB native planner must fold a multi-row {@code VALUES} table that is consumed only by an equality
@@ -373,6 +374,22 @@ class LmdbNativeValuesFilterFoldShapesTest {
 			nativeStore.shutDown();
 			genericStore.shutDown();
 		}
+	}
+
+	/** The folded VALUES variable is also bound by the other side of the join, so it has to agree there as well. */
+	@ParameterizedTest(name = "{0}")
+	@ValueSource(strings = {
+			"VALUES ?t { \"DX-200\" \"RX-1\" } { ?e ex:code ?v . "
+					+ "{ ?e ex:altCode ?t } UNION { ?e ex:severity ?n FILTER(?n != 4) } } FILTER(?v = ?t)",
+			"?e ex:code ?v OPTIONAL { ?e ex:altCode ?t } VALUES ?t { \"DX-200\" \"RX-1\" } FILTER(?v = ?t)",
+			"?e ex:code ?v . VALUES ?t { \"DX-200\" \"DX-203\" } FILTER(?v = ?t) VALUES ?t { \"DX-200\" \"DX-201\" }",
+			"?e ex:code ?v . VALUES ?t { \"DX-200\" \"DX-203\" } FILTER(?v = ?t || ?v = \"DX-203\") "
+					+ "VALUES ?t { \"DX-200\" } FILTER(?v != \"DX-203\")" })
+	void foldedValuesVariableKeepsItsOtherBindings(String body) {
+		List<String> expected = List.of("{e=" + EX + "c1}", "{e=" + EX + "c5}", "{e=" + EX + "m1}");
+		String query = PREFIXES + "SELECT DISTINCT ?e { " + body + " }";
+		assertThat(rows(memoryRepository, query)).as("MemoryStore:\n%s", query).isEqualTo(expected);
+		assertThat(rows(lmdbRepository, query)).as("%s\n%s", query, explain(query)).isEqualTo(expected);
 	}
 
 	static Stream<Arguments> shapes() {
