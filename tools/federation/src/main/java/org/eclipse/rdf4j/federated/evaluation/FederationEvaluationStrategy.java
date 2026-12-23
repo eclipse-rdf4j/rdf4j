@@ -127,10 +127,13 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MalformedQueryException;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.DescribeOperator;
+import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -161,7 +164,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.LocalBNodeReferences;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
-import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.FallbackDataset;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -1270,21 +1272,22 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 		} else {
 			// Check whether optional join is "well designed" as defined in section
 			// 4.2 of "Semantics and Complexity of SPARQL", 2006, Jorge Pérez et al.
-			VarNameCollector optionalVarCollector = new VarNameCollector();
-			leftJoin.getRightArg().visit(optionalVarCollector);
+			Set<String> optionalNames = getUnassignedNames(leftJoin.getRightArg());
 			if (leftJoin.hasCondition()) {
-				leftJoin.getCondition().visit(optionalVarCollector);
+				optionalNames.addAll(getUnassignedNames(leftJoin.getCondition()));
 			}
 
 			Set<String> leftBindingNames = leftJoin.getLeftArg().getBindingNames();
-			Set<String> problemVars = retainAll(optionalVarCollector.getVarNames(), leftBindingNames);
+			Set<String> problemVars = retainAll(optionalNames, leftBindingNames);
 
 			QueryEvaluationStep leftPrepared = precompile(leftJoin.getLeftArg(), context);
 			// left join is "well designed"
 			ControlledWorkerScheduler<BindingSet> scheduler = federationContext.getManager().getLeftJoinScheduler();
 			return bindings -> {
 
-				if (problemVars.containsAll(bindings.getBindingNames())) {
+				// With bindings this step usually runs for one row of an enclosing join. It must not wait for the
+				// shared left join workers then, because all of them may be waiting for the consumer of that join.
+				if (bindings.isEmpty()) {
 					var leftIter = leftPrepared.evaluate(bindings);
 					return executeLeftJoin(scheduler, leftIter, leftJoin, bindings, leftJoin.getQueryInfo(), context);
 				} else {
@@ -1298,16 +1301,45 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 							leftJoin,
 							preCompiledRight,
 							joinCondition,
-							problemVars);
+							leftJoin.getBindingNames());
+					leftJoin.setAlgorithm(BadlyDesignedLeftJoinIterator.class.getSimpleName());
 					return new BadlyDesignedLeftJoinIterator(
-							FederationEvaluationStrategy.this,
-							leftJoin,
+							leftPrepared,
 							bindings,
 							problemVarsClone,
 							rightEvaluationStep);
 				}
 			};
 		}
+	}
+
+	/**
+	 * The variables of an expression, without those that a query binding has already replaced by its value. This value
+	 * can be a blank node, which has another alias in each result and must not be compared with it.
+	 */
+	private static Set<String> getUnassignedNames(QueryModelNode expression) {
+		Set<String> names = new HashSet<>();
+		expression.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>(true) {
+			@Override
+			public void meet(Var variable) {
+				if (!variable.hasValue()) {
+					names.add(variable.getName());
+				}
+			}
+
+			// VALUES and BIND name their variables without a Var node
+			@Override
+			public void meet(BindingSetAssignment assignment) {
+				names.addAll(assignment.getBindingNames());
+			}
+
+			@Override
+			public void meet(ExtensionElem element) {
+				names.add(element.getName());
+				super.meet(element);
+			}
+		});
+		return names;
 	}
 
 	private Set<String> retainAll(Set<String> problemVars, Set<String> leftBindingNames) {
