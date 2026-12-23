@@ -296,9 +296,30 @@ final class LmdbNativeLexicalCandidates {
 			}
 			// Seek independently on each page, including continuations and clipped ranges.
 			// Keep matching IDs in place so every physical fragment retains its own weight.
+			if (size == 0 || count == 0) {
+				return mask;
+			}
 			int at = 0;
+			if (page.orderedRowIds()) {
+				long first = page.firstRow() ^ Long.MIN_VALUE;
+				long last = page.lastRow() ^ Long.MIN_VALUE;
+				if (ids[size - 1] < first || ids[0] > last) {
+					return mask;
+				}
+				int found = Arrays.binarySearch(ids, 0, size, first);
+				at = found < 0 ? ~found : found;
+				if (ids[at] > last) {
+					return mask;
+				}
+				// Prefer point probes only when their worst-case root reads fit a linear pass.
+				int probes = count / (Integer.SIZE - Integer.numberOfLeadingZeros(count));
+				if (size - at <= probes || ids[at + probes] > last) {
+					selectSparse(page, count, at, last);
+					return mask;
+				}
+			}
 			long previous = Long.MIN_VALUE;
-			for (int i = 0; i < count && size != 0; i++) {
+			for (int i = 0; i < count; i++) {
 				long id = page.rowAt(i) ^ Long.MIN_VALUE;
 				if (id < previous || at < size && ids[at] < id) {
 					int found = Arrays.binarySearch(ids, id < previous ? 0 : at, size, id);
@@ -310,6 +331,27 @@ final class LmdbNativeLexicalCandidates {
 				previous = id;
 			}
 			return mask;
+		}
+
+		private void selectSparse(AdjacencyPageCursor page, int count, int at, long last) {
+			int low = 0;
+			for (; at < size && ids[at] <= last && low < count; at++) {
+				long wanted = ids[at];
+				int high = count;
+				while (low < high) {
+					int mid = (low + high) >>> 1;
+					long id = page.rowAt(mid) ^ Long.MIN_VALUE;
+					if (id < wanted) {
+						low = mid + 1;
+					} else if (id > wanted) {
+						high = mid;
+					} else {
+						mask[mid >>> 6] |= 1L << mid;
+						low = mid + 1;
+						break;
+					}
+				}
+			}
 		}
 	}
 

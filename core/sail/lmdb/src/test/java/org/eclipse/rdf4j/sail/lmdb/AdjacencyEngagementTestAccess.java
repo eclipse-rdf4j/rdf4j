@@ -18,6 +18,9 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 
 /**
  * Test-scope bridge so tests and benchmarks outside {@code org.eclipse.rdf4j.sail.lmdb} can observe direct-adjacency
@@ -32,6 +35,11 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 public final class AdjacencyEngagementTestAccess {
 
 	private AdjacencyEngagementTestAccess() {
+	}
+
+	/** Exercise the actual direct page adapter with a counted physical cursor. */
+	public static AdjacencyPageCursor directPage(ImmutablePagedQuadCsfIndex.PageCursor page) {
+		return new LmdbDirectNativeAdjacency.DirectPageCursor(page, LmdbStoreFormat.forNewStore(new LmdbStoreConfig()));
 	}
 
 	/** Exercise the ordinary scan when the optional membership allocation is refused on this fixture's store. */

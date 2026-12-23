@@ -17,8 +17,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -42,7 +44,9 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
@@ -365,6 +369,133 @@ final class LmdbNativePageFilterCursorTest {
 		} else if (!path.equals("absent")) {
 			verify(view).close();
 		}
+	}
+
+	@Test
+	void wildcardCandidatesReleaseBeforeChangingPlanes() {
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var planes = mock(NativeLmdbQuerySource.WildcardAdjacency.class);
+		var view = mock(NativeAdjacency.class);
+		var page = mock(AdjacencyPageCursor.class);
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		long bytes = LmdbNativeLexicalCandidates.PageCandidates.BYTES;
+		var retained = new AtomicInteger();
+		when(memory.tryReserve(bytes)).thenAnswer(call -> {
+			assertThat(retained.getAndIncrement()).isZero();
+			return true;
+		});
+		doAnswer(call -> {
+			assertThat(retained.decrementAndGet()).isZero();
+			return null;
+		}).when(memory).release(bytes);
+		var ordinal = new AtomicInteger();
+		when(planes.boundPredicateOrdinal()).thenAnswer(call -> ordinal.get());
+		when(planes.predicateAt(anyInt())).thenAnswer(call -> 55L + ordinal.get());
+		when(planes.lexicalPlane()).thenReturn(view);
+		when(view.keyCount()).thenReturn(1024L);
+		when(metadata.lexicalPostings(anyLong(), eq("helmet"), eq(false)))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(1, 0, 1, 0, 0));
+		when(page.rowAt(0)).thenReturn(2L);
+		when(view.lexicalCandidates("helmet", false)).thenReturn(new long[] { 2 }, new long[0])
+				.thenThrow(new CancellationException());
+		var recipe = new LmdbNativeStringMatcher.Recipe("helmet", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.NONE);
+		try (var program = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, recipe, row, memory)) {
+			assertThat(program.candidateRows(page, 1)[0]).isOne();
+			assertThat(program.candidateRows(page, 1)[0]).isOne();
+			verify(view).lexicalCandidates("helmet", false);
+			ordinal.incrementAndGet();
+			assertThat(program.candidateRows(page, 1)[0]).isZero();
+			ordinal.incrementAndGet();
+			assertThatThrownBy(() -> program.candidateRows(page, 1)).isInstanceOf(CancellationException.class);
+		}
+		assertThat(retained.get()).isZero();
+		verify(memory, times(3)).release(bytes);
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2, 63, 64, 65, 1024 })
+	void candidateMasksAgreeWithUnsignedEnumeration(int count) {
+		var view = mock(NativeAdjacency.class);
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		when(memory.tryReserve(anyLong())).thenReturn(true);
+		var physical = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
+		var page = AdjacencyEngagementTestAccess.directPage(physical);
+		long first = Long.MAX_VALUE - count;
+		when(physical.roots()).thenReturn(count);
+		when(physical.firstRoot()).thenReturn(first);
+		when(physical.lastRoot()).thenReturn(first + 2L * (count - 1));
+		when(physical.rootAt(anyInt())).thenAnswer(call -> first + 2L * call.<Integer>getArgument(0));
+		var recipe = new LmdbNativeStringMatcher.Recipe("helmet", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.NONE);
+		for (int stride : new int[] { 1, 3, 17, 67, 257 }) {
+			var expected = new long[16];
+			var keys = new ArrayList<Long>();
+			for (int i = 0; i < count; i += stride) {
+				keys.add(first + 2L * i + 1);
+				keys.add(first + 2L * i);
+				keys.add(first + 2L * i);
+				expected[i >>> 6] |= 1L << i;
+			}
+			when(view.lexicalCandidates("helmet", false))
+					.thenReturn(keys.stream().mapToLong(Long::longValue).toArray());
+			try (var program = LmdbNativePageProgram.create(view, row, null)) {
+				program.candidates(55, recipe, memory);
+				assertThat(program.candidateRows(page, count)).as("stride %s", stride).containsExactly(expected);
+			}
+		}
+	}
+
+	@Test
+	void orderedCandidatePagesSkipGapsAndSeekSparseMatches() {
+		var view = mock(NativeAdjacency.class);
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		long bytes = LmdbNativeLexicalCandidates.PageCandidates.BYTES;
+		when(memory.tryReserve(bytes)).thenReturn(true);
+		long min = Long.MIN_VALUE;
+		when(view.lexicalCandidates("helmet", false)).thenReturn(new long[] { min + 2000, min, min - 1, min + 2 });
+		var recipe = new LmdbNativeStringMatcher.Recipe("helmet", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.NONE);
+		var physical = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
+		var page = AdjacencyEngagementTestAccess.directPage(physical);
+		var reads = new AtomicInteger();
+		long[] first = { min + 100 };
+		when(physical.roots()).thenReturn(1024);
+		when(physical.firstRoot()).thenAnswer(call -> first[0]);
+		when(physical.lastRoot()).thenAnswer(call -> first[0] + 1023);
+		when(physical.rootAt(anyInt())).thenAnswer(call -> {
+			reads.incrementAndGet();
+			return first[0] + call.<Integer>getArgument(0);
+		});
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.candidates(55, recipe, memory);
+			assertThat(program.candidateRows(page, 1024)).containsOnly(0L);
+			assertThat(reads.get()).as("gap between postings").isZero();
+			first[0] = min - 64;
+			var mask = program.candidateRows(page, 1024);
+			assertThat(mask[0]).isEqualTo(Long.MIN_VALUE);
+			assertThat(mask[1]).isEqualTo(5L);
+			assertThat(Arrays.stream(mask).map(Long::bitCount).sum()).isEqualTo(3);
+			assertThat(reads.getAndSet(0)).isLessThanOrEqualTo(36);
+			first[0] = min + 977;
+			assertThat(program.candidateRows(page, 1024)[15]).isEqualTo(Long.MIN_VALUE);
+			assertThat(reads.getAndSet(0)).isLessThanOrEqualTo(12);
+			first[0] = min + 2000;
+			assertThat(program.candidateRows(page, 1024)[0]).isEqualTo(1);
+			assertThat(reads.get()).isLessThanOrEqualTo(12);
+		}
+		verify(memory).release(bytes);
 	}
 
 	@ParameterizedTest

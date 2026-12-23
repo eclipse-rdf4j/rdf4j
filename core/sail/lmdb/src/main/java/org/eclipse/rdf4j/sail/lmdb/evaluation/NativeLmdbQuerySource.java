@@ -2043,6 +2043,12 @@ public interface NativeLmdbQuerySource {
 
 			long firstRow();
 
+			/** Exact first/last fences and strictly increasing unsigned IDs within this physical page. */
+			@InternalUseOnly
+			default boolean orderedRowIds() {
+				return false;
+			}
+
 			/** Last physical root, including the prefix of any run continuing on the next page. */
 			@InternalUseOnly
 			default long lastRow() {

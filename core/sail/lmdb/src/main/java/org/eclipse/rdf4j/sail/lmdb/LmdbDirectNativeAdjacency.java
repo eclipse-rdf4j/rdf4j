@@ -1362,6 +1362,12 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		}
 
 		@Override
+		public boolean orderedRowIds() {
+			// Overlay pages are contiguous base slices or a single replacement root.
+			return true;
+		}
+
+		@Override
 		public long firstRow() {
 			return partial() ? rowAt(0) : delegate.firstRoot();
 		}
