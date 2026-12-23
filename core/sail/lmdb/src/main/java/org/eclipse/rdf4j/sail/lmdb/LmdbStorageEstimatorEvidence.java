@@ -142,9 +142,7 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 				|| context.admittedRead() != null && !context.admittedRead().sharedEvidenceCurrent()) {
 			return resolved;
 		}
-		BagEstimate enriched = LmdbAdjacencyPlannerEvidence.enrich(pattern, resolved, adjacencySelection.get());
-		return cardinalities == null ? enriched
-				: cardinalities.withSampledKeys(pattern, context.boundNames(), enriched);
+		return LmdbAdjacencyPlannerEvidence.enrich(pattern, resolved, adjacencySelection.get());
 	}
 
 	@Override

@@ -8831,23 +8831,6 @@ class TripleStore implements Closeable {
 		return new LmdbPlanningCardinality(rows, false, matches, unrepeatedUpper, true, scanned);
 	}
 
-	/** Reads one component of the first rows of a pattern, of both planes, and returns how many rows there were. */
-	int sampleComponent(long subj, long pred, long obj, long context, int component, long[] values)
-			throws IOException {
-		int rows = 0;
-		try (Txn txn = planningReadTxn()) {
-			for (boolean explicit : new boolean[] { true, false }) {
-				try (RecordIterator records = getTriples(txn, subj, pred, obj, context, explicit)) {
-					long[] quad;
-					while (rows < values.length && (quad = records.next()) != null) {
-						values[rows++] = quad[component];
-					}
-				}
-			}
-		}
-		return rows;
-	}
-
 	static int repeatedComponentPairMask(int leftComponentIndex, int rightComponentIndex) {
 		if (leftComponentIndex == rightComponentIndex) {
 			return 0;
