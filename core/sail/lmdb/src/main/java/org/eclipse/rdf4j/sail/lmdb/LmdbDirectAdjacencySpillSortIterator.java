@@ -37,6 +37,7 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 	private static final int RUNS_PER_LEVEL = 16;
 
 	private volatile RecordIterator input;
+	private final LmdbSourceRowTotals finished = new LmdbSourceRowTotals();
 	private final String indexName;
 	private final int[] sortComponents;
 	private static final int MIN_IO_BYTES = 512;
@@ -86,6 +87,21 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 	@Override
 	public String getIndexName() {
 		return indexName;
+	}
+
+	@Override
+	public long getSourceRowsScannedActual() {
+		return finished.scannedWith(input);
+	}
+
+	@Override
+	public long getSourceRowsMatchedActual() {
+		return finished.matchedWith(input);
+	}
+
+	@Override
+	public long getSourceRowsFilteredActual() {
+		return finished.filteredWith(input);
 	}
 
 	@Override
@@ -149,6 +165,7 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 
 		RecordIterator exhausted = input;
 		input = null;
+		finished.add(exhausted);
 		exhausted.close();
 		checkpointCancellation();
 		if (runs.isEmpty()) {
@@ -515,6 +532,7 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 		Throwable failure = primary;
 		RecordIterator owned = input;
 		input = null;
+		finished.add(owned);
 		failure = KernelRuntime.closeResource(owned, failure);
 		if (merger != null) {
 			try {

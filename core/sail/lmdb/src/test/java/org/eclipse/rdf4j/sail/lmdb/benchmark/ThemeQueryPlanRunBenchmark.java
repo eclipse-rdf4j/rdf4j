@@ -468,8 +468,23 @@ public class ThemeQueryPlanRunBenchmark {
 
 		private void prepareFrontier() throws IOException {
 			repository.init();
+			awaitPredicateValueRanges();
 			if (storeConfig.getFrontierEstimatorMode() != FrontierEstimatorMode.OFF) {
 				BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "theme plan/run benchmark setup");
+			}
+		}
+
+		/**
+		 * A store that has just been opened loads the value ranges of its predicates in the background. Until then the
+		 * planner cannot turn a filter on numbers, such as {@code FILTER(?value IN (50, 60, 70))}, into a lookup of
+		 * these values, so the plan would depend on how far the store has come.
+		 */
+		private void awaitPredicateValueRanges() throws IOException {
+			try {
+				LmdbTestUtil.awaitPostReadyInitialization(store, 120, TimeUnit.SECONDS);
+			} catch (InterruptedException interrupted) {
+				Thread.currentThread().interrupt();
+				throw new IOException("interrupted while waiting for the initialization of the store", interrupted);
 			}
 		}
 

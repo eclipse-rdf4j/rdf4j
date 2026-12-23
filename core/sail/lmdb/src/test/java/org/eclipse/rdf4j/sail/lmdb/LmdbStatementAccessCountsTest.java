@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 
 import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
+import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
@@ -31,6 +32,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** A statement lookup reports how many rows it read, whether the B-tree or the direct adjacency answers it. */
@@ -83,6 +86,71 @@ class LmdbStatementAccessCountsTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	/** Lookups of any predicate combine one cursor per predicate, in the order that is asked for. */
+	@ParameterizedTest
+	@NullSource
+	@EnumSource(names = { "S", "P", "O", "C" })
+	void aLookupOfAnyPredicateReportsTheRowsOfAllItsCursors(StatementOrder order) throws Exception {
+		SailRepository repository = store(true);
+		try {
+			LmdbStore store = load(repository, true);
+			LmdbDirectAdjacencyStore adjacency = store.getBackingStore().directAdjacencyStore();
+			long revision = store.getBackingStore().getTripleStore().getDataRevision();
+			try (LmdbAdjacencyReadView view = adjacency.acquire(revision)) {
+				int all = FANOUT * FANOUT + 1;
+				RecordIterator complete = adjacency.tryOpenUniversal(view, order, -1L, -1L, -1L, -1L, true);
+				assertThat(complete).as("the adjacency answers a scan in order %s", order).isNotNull();
+				int rows = 0;
+				while (complete.next() != null) {
+					rows++;
+				}
+				assertThat(rows).isEqualTo(all);
+				assertCounts(complete, all);
+				complete.close();
+				assertCounts(complete, all);
+
+				RecordIterator stopped = adjacency.tryOpenUniversal(view, order, -1L, -1L, -1L, -1L, true);
+				assertThat(stopped.next()).isNotNull();
+				long read = stopped.getSourceRowsScannedActual();
+				assertThat(read).isBetween(1L, (long) all);
+				stopped.close();
+				assertCounts(stopped, read);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void aSortOfACursorThatCountsNothingReportsNoCount() {
+		RecordIterator uncounted = new RecordIterator() {
+			private int left = 3;
+
+			@Override
+			public long[] next() {
+				return left == 0 ? null : new long[] { left--, 1L, 1L, 0L };
+			}
+
+			@Override
+			public void close() {
+			}
+		};
+		try (RecordIterator sorted = new LmdbDirectAdjacencySpillSortIterator(uncounted, StatementOrder.S)) {
+			assertCounts(sorted, -1L);
+			while (sorted.next() != null) {
+				assertCounts(sorted, -1L);
+			}
+			assertCounts(sorted, -1L);
+		}
+	}
+
+	private static void assertCounts(RecordIterator cursor, long rows) {
+		String kind = cursor.getClass().getSimpleName();
+		assertThat(cursor.getSourceRowsScannedActual()).as("scanned by %s", kind).isEqualTo(rows);
+		assertThat(cursor.getSourceRowsMatchedActual()).as("matched by %s", kind).isEqualTo(rows);
+		assertThat(cursor.getSourceRowsFilteredActual()).as("filtered by %s", kind).isEqualTo(Math.min(rows, 0L));
 	}
 
 	private static GenericPlanNode statementPattern(GenericPlanNode node) {
