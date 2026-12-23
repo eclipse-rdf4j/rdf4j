@@ -110,6 +110,9 @@ final class PatternPayloadProbe {
 		if (disabled) {
 			return null;
 		}
+		if (!pattern.boundConstantsAgree(row)) {
+			return PayloadCursor.miss(row);
+		}
 		int boundIdx = boundIdx(row);
 		if (boundIdx < 0) {
 			return null;

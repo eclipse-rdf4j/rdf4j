@@ -2182,10 +2182,7 @@ final class LmdbNativeKernelLowering {
 		 * entry row, never from its column.
 		 */
 		private boolean keepsInheritedColumns(List<Node> arm, int[] columnsBefore, int[] restoredColumns) {
-			BitSet written = new BitSet();
-			for (Node node : arm) {
-				node.produced(written);
-			}
+			BitSet written = producedColumns(arm);
 			for (int column : restoredColumns) {
 				written.clear(column);
 			}
@@ -2196,6 +2193,14 @@ final class LmdbNativeKernelLowering {
 				}
 			}
 			return true;
+		}
+
+		private static BitSet producedColumns(List<Node> nodes) {
+			BitSet columns = new BitSet();
+			for (Node node : nodes) {
+				node.produced(columns);
+			}
+			return columns;
 		}
 
 		private LeftGroup traceOptional(SlotPlan arm, int adjacency, LeftGroup group) {
@@ -5662,6 +5667,8 @@ final class LmdbNativeKernelLowering {
 			int outerDepth = witnessCols.outerDepth;
 			long assuredLocalInEveryBranch = -1L;
 			boolean nullableOuterCorrelation = witnessCols.nullableOuterCorrelation;
+			BitSet inheritedColumns = new BitSet();
+			witnessCols.values().forEach(inheritedColumns::set);
 			for (SlotPlan arm : new SlotPlan[] { union.left, union.right }) {
 				WitnessColumns branchColumns = new WitnessColumns(witnessCols);
 				List<Node> branch = new ArrayList<>();
@@ -5669,6 +5676,11 @@ final class LmdbNativeKernelLowering {
 					if (reason == null) {
 						reason = "agg:witness-union-empty-branch";
 					}
+					return false;
+				}
+				if (producedColumns(branch).intersects(inheritedColumns)) {
+					// Union clears every column its branches write, also one that an earlier witness pattern owns.
+					reason = "agg:witness-union-branch-writes-enclosing-column";
 					return false;
 				}
 				outerDepth = Math.max(outerDepth, branchColumns.outerDepth);

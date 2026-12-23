@@ -1984,6 +1984,11 @@ final class LmdbNativePackedFtree {
 						|| !collectFixed(pattern.o, fixedBindings) || !collectFixed(pattern.c, fixedBindings)) {
 					return null;
 				}
+			}
+			// One pattern can fix a slot that another leaves free, as a group with its own filter does. The free one
+			// must probe with the same constant, or its values would never be compared with it.
+			patterns.replaceAll(pattern -> withFixed(pattern, fixedBindings));
+			for (PatternPlan pattern : patterns) {
 				int sSlot = variableSlot(pattern.s);
 				int oSlot = variableSlot(pattern.o);
 				if (sSlot >= 0 && oSlot >= 0) {
@@ -2259,6 +2264,20 @@ final class LmdbNativePackedFtree {
 			}
 			Long previous = fixed.putIfAbsent(term.slot, term.constant);
 			return previous == null || previous.longValue() == term.constant;
+		}
+
+		private static PatternPlan withFixed(PatternPlan pattern, Map<Integer, Long> fixed) {
+			Term s = withFixed(pattern.s, fixed);
+			Term o = withFixed(pattern.o, fixed);
+			return s == pattern.s && o == pattern.o ? pattern
+					: new PatternPlan(s, pattern.p, o, pattern.c, pattern.contexts, pattern.namedContextScope,
+							pattern.statementOrder, pattern.indexName, pattern.range, pattern.staticEstimate,
+							pattern.accessProfile);
+		}
+
+		private static Term withFixed(Term term, Map<Integer, Long> fixed) {
+			Long value = variableSlot(term) < 0 ? null : fixed.get(term.slot);
+			return value == null ? term : Term.constantSlot(term.slot, value);
 		}
 
 		private static long pairKey(int left, int right) {
