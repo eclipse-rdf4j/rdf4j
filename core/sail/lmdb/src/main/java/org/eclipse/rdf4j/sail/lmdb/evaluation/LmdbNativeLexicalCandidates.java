@@ -256,8 +256,7 @@ final class LmdbNativeLexicalCandidates {
 			return probes + evaluations * filterCost < traversal;
 		}
 
-		// Price complete, materialized intersections on the same scale as ordinary full scans.
-		// Sealed streams need a separate price for deduplication and short-circuiting.
+		// Price the posting driver before opening it. Only the array path sorts all inputs up front.
 		Offer offer(RowState row) {
 			if (probe != Probe.NONE || row.remainingDemand().bounded()
 					|| !LmdbNativePageFilterCursor.eligible(labels, filter, mask, row)
@@ -271,7 +270,7 @@ final class LmdbNativeLexicalCandidates {
 			var metadata = row.source.accessMetadata();
 			var profile = metadata == null || metadata.scope() == null ? null
 					: metadata.lexicalPostings(labels.p.constant, search.needle(), search.mode() == CaseMode.LOWER);
-			if (profile == null || profile.maximumIds() > LIMIT || profile.minimumReads() != 0) {
+			if (profile == null) {
 				return null;
 			}
 			long ids = profile.maximumIds();
@@ -283,18 +282,20 @@ final class LmdbNativeLexicalCandidates {
 			// Mean fanout prices expansion only. All remaining statements could belong to these IDs.
 			double rows = Math.min(statements, ids * ((double) statements / objects));
 			double high = ids == 0 ? 0 : statements - Math.max(0, objects - ids);
+			boolean streamed = profile.minimumReads() > 0;
 			var setup = LmdbNativeCostVector.builder()
 					.add(Feature.OPEN, 1)
-					.add(Feature.SCANNED_ROW, 0, profile.smallListEntries(), profile.smallListEntries())
-					.build();
-			var work = LmdbNativeCostVector.builder()
+					.add(Feature.SCANNED_ROW, 0, profile.smallListEntries(), profile.smallListEntries());
+			var work = LmdbNativeCostVector.builder();
+			(streamed ? work : setup).add(Feature.SORT_N_LOG2_N, 0, profile.sortUnits(), profile.sortUnits());
+			work.add(Feature.SCANNED_ROW, profile.minimumReads())
+					.add(Feature.MEMBERSHIP_TEST, 0, profile.searchSteps(), profile.searchSteps())
 					.add(Feature.ADJACENCY_PROBE, 0, ids, ids)
 					.add(Feature.INTERPRETED_ROW, 0, ids, ids)
 					.add(NativeScalarCosts.additionalFilter(filter).scale(ids))
 					.add(Feature.SCANNED_ROW, 0, rows, high)
-					.add(Feature.OUTPUT_MATERIALIZATION, 0, rows, high)
-					.build();
-			return new Offer(this, new LmdbNativeCostQuote(setup, work, rows, false, false), ids);
+					.add(Feature.OUTPUT_MATERIALIZATION, 0, rows, high);
+			return new Offer(this, new LmdbNativeCostQuote(setup.build(), work.build(), rows, false, false), ids);
 		}
 
 		// Only immutable metadata is available to Optimized explain. Never bind a subject

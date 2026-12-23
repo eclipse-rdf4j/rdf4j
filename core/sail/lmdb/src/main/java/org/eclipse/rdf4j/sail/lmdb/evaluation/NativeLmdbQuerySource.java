@@ -3395,7 +3395,8 @@ public interface NativeLmdbQuerySource {
 	 * their total entries estimate preparation work separately from mandatory streaming reads.
 	 */
 	@InternalUseOnly
-	record LexicalPostingProfile(long maximumIds, long minimumReads, long smallListEntries) {
+	record LexicalPostingProfile(long maximumIds, long minimumReads, long smallListEntries, long sortUnits,
+			long searchSteps) {
 	}
 
 	@InternalUseOnly

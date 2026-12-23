@@ -475,7 +475,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (!compatible || !supported(needle, lower)) {
 			return null;
 		}
-		long entries = 0;
+		long entries = 0, sorting = 0;
 		int bound = Integer.MAX_VALUE, a = BEFORE_START, b = BEFORE_START, previous = -1;
 		for (int i = 0; i < needle.length();) {
 			int c = needle.codePointAt(i);
@@ -484,6 +484,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			int n = windowSize(a, b, last, previous, null);
 			if (n >= 0) {
 				entries += n;
+				sorting += sortUnits(n);
 				bound = Math.min(bound, n);
 				if (bound == 0) {
 					break;
@@ -494,16 +495,36 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			b = last;
 		}
 		if (bound != Integer.MAX_VALUE) {
-			return new LexicalPostingProfile(bound, 0, entries);
+			return new LexicalPostingProfile(bound, 0, entries, sorting, 0);
 		}
 		Posting[] large = new Posting[4];
 		// With fewer than two lists the longer-window index may take precedence at open.
-		if (sealedAnchors(needle, large) < 2) {
+		int anchors = sealedAnchors(needle, large);
+		if (anchors < 2) {
 			return null;
 		}
 		Posting driver = large[0];
-		return new LexicalPostingProfile((long) driver.sealed.count * POSTING_LIMIT + driver.size,
-				driver.minimumReads(), 0);
+		long blocks = driver.sealed.count;
+		long ids = blocks * POSTING_LIMIT + driver.size;
+		long probes = 0;
+		for (int i = 1; i < anchors; i++) {
+			probes += (long) large[i].sealed.count * POSTING_LIMIT + large[i].size;
+		}
+		// Each batch sorts only its own IDs. The duplicate pass probes all newer driver IDs.
+		// Model overlapping ID ranges and surviving batches. Early exits can only reduce this work.
+		long duplicates = driver.minimumReads() - ids;
+		long searches = (duplicates + blocks * probes) * searchDepth(POSTING_LIMIT)
+				+ probes * searchDepth(driver.size);
+		return new LexicalPostingProfile(ids, driver.minimumReads(), 0,
+				blocks * sortUnits(POSTING_LIMIT) + sortUnits(driver.size), searches);
+	}
+
+	private static int searchDepth(int size) {
+		return Integer.SIZE - Integer.numberOfLeadingZeros(size);
+	}
+
+	private static long sortUnits(int size) {
+		return size <= 1 ? 0 : (long) size * searchDepth(size - 1);
 	}
 
 	// Additional grams are optional constraints. Prefer the smallest complete input batches.

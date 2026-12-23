@@ -48,6 +48,67 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValueRunAggregateTest {
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void ranksStreamedPostingsByPhysicalWork(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			connection.begin();
+			var small = vf.createIRI("urn:small");
+			for (int i = 0; i < 262144; i++) {
+				var subject = vf.createIRI("urn:i" + i);
+				var value = vf.createLiteral((i < 5000 ? "Alpine " : "") + (i < 65536 ? "Helmet " : "other ") + i,
+						"en");
+				connection.add(subject, label, value);
+				if (i < 32768) {
+					connection.add(subject, small, value);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = "SELECT ?item ?label WHERE { ?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), '%s')) }";
+			var uncovered = connection.prepareTupleQuery(query.formatted("helmet").replace("urn:label", "urn:small"));
+			assertThat(uncovered.explain(Explanation.Level.Optimized).toString())
+					.contains("Posting coverage and cost must be checked at execution");
+			try (var rows = uncovered.evaluate()) {
+				assertThat(rows.stream().count()).isEqualTo(32768);
+			}
+			var dense = connection.prepareTupleQuery(query.formatted("helmet"));
+			assertThat(dense.explain(Explanation.Level.Optimized).toString())
+					.contains("nestedLoop(lexical)", "at most 65536 candidate")
+					.doesNotContain("Would select now: nestedLoop(lexical)", "nestedLoop (direct)");
+			try (var rows = dense.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("item")).distinct().count()).isEqualTo(65536);
+			}
+			assertThat(dense.explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("lexicalCandidateScansActual=", "LEXICAL_CANDIDATES");
+			var sparse = connection.prepareTupleQuery(query.formatted("alpine"));
+			assertThat(sparse.explain(Explanation.Level.Optimized).toString())
+					.contains("Would select now: nestedLoop(lexical)", "at most 5000 candidate");
+			try (var rows = sparse.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("item")).distinct().count()).isEqualTo(5000);
+			}
+			var telemetry = sparse.explain(Explanation.Level.Telemetry);
+			assertThat(telemetry.toString()).contains("LEXICAL_CANDIDATES");
+			assertThat(telemetry.toJson()).containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*5000\\b");
+			var empty = connection.prepareTupleQuery(query.formatted("zzzz"));
+			assertThat(empty.explain(Explanation.Level.Optimized).toString())
+					.contains("Would select now: nestedLoop(lexical)", "at most 0 candidate");
+			try (var rows = empty.evaluate()) {
+				assertThat(rows.hasNext()).isFalse();
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	@DefaultLocale("en")

@@ -1818,7 +1818,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			}
 		}
 		LmdbNativeLexicalCandidates.Offer lexical = null;
-		// Complete small lists compete with scans. Keep runtime-only access for other shapes.
+		// Complete posting lists compete with scans. Keep runtime-only access for other shapes.
 		// Keep all ordinary offers available if the snapshot or the lookup cannot prove coverage.
 		if (forcedStrategy == null && !correlatedEntry && orderSlots.length == 0 && !row.encounterOrderRequired
 				&& !LmdbNativeStrategyPreview.active()) {
@@ -1851,7 +1851,11 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			}
 		}
 		var offers = rowOffers(row, distinctPlan, multiJoin, correlatedEntry, retainedSlots, lexical);
-		{
+		var previous = row.pricedLexicalPattern;
+		try {
+			if (lexical != null) {
+				row.pricedLexicalPattern = lexical.start().labels();
+			}
 			LmdbNativeDispatchLoop.Selection<NativeUnorderedInput> selection = new LmdbNativeDispatchLoop<>(
 					LmdbNativeDecisionPoint.ROW, offers.strategies(), originalExpr)
 							.trace(arg, row)
@@ -1879,6 +1883,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			}
 			selected.acceptScalarFilterAttempt();
 			return selected;
+		} finally {
+			row.pricedLexicalPattern = previous;
 		}
 	}
 
