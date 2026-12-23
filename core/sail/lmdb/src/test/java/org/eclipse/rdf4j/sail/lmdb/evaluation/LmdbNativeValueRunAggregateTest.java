@@ -63,6 +63,7 @@ class LmdbNativeValueRunAggregateTest {
 			var vf = connection.getValueFactory();
 			var label = vf.createIRI("urn:label");
 			var type = vf.createIRI("urn:type");
+			var every = vf.createIRI("urn:every");
 			var company = vf.createIRI("urn:company");
 			var graph = vf.createIRI("urn:graph");
 			var expected = new ArrayList<String>();
@@ -73,6 +74,7 @@ class LmdbNativeValueRunAggregateTest {
 						: i % 32 == 1 ? "helmer elmet "
 								: i % 2 == 0 ? "hel elm lme met " : "other ";
 				var value = vf.createLiteral(prefix + i, "en");
+				connection.add(subject, every, company);
 				connection.add(subject, label, value);
 				if (i % 5 == 0) {
 					connection.add(subject, label, value, graph);
@@ -89,6 +91,23 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String select = "SELECT ?item ?label WHERE { ?item <urn:type> <urn:company> . ?item <urn:label> ?label "
 					+ "FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
+			var automatic = connection.prepareTupleQuery(select);
+			try (var rows = automatic.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
+						.containsExactlyInAnyOrderElementsOf(expected);
+			}
+			assertThat(automatic.explain(Explanation.Level.Telemetry).toJson())
+					.containsPattern("\"lexicalSubjectChecksOpenedActual\"\\s*:\\s*1\\b")
+					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*8295\\b")
+					.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*2766\\b");
+			var universal = connection.prepareTupleQuery(select.replace("<urn:type>", "<urn:every>"));
+			try (var rows = universal.evaluate()) {
+				assertThat(rows.stream().count()).isEqualTo(206);
+			}
+			assertThat(universal.explain(Explanation.Level.Telemetry).toJson())
+					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*8295\\b")
+					.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*8295\\b")
+					.containsPattern("\"lexicalSubjectChecksOpenedActual\"\\s*:\\s*0\\b");
 			for (var strategy : List.of("irKernel", "irKernelInterpreted")) {
 				var query = (SailTupleQuery) connection.prepareTupleQuery(select);
 				query.setForcedLmdbExecutionStrategy(strategy);
@@ -119,9 +138,11 @@ class LmdbNativeValueRunAggregateTest {
 						AdjacencyEngagementTestAccess.foldHead(store);
 					}
 					for (var reader : List.of(pinned, connection)) {
-						for (var strategy : List.of("irKernel", "irKernelInterpreted")) {
+						for (var strategy : List.of("auto", "irKernel", "irKernelInterpreted")) {
 							var query = (SailTupleQuery) reader.prepareTupleQuery(select);
-							query.setForcedLmdbExecutionStrategy(strategy);
+							if (!strategy.equals("auto")) {
+								query.setForcedLmdbExecutionStrategy(strategy);
+							}
 							try (var rows = query.evaluate()) {
 								assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
 										.as("%s folded=%s pinned=%s", strategy, folded, reader == pinned)

@@ -34,6 +34,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	private LmdbNativePageProgram program;
 	private NativeProbe probe;
 	private NativeAdjacency view;
+	private NativeAdjacency subjectCheck;
+	private long requiredObject;
 	private AdjacencyPageCursor pages;
 	private LmdbNativeLexicalCandidates candidates;
 	private NativeExpressionDomain.Membership subjects;
@@ -65,16 +67,16 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 
 	static LmdbNativePageFilterCursor tryOpen(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row)
 			throws IOException {
-		return open(input, filter, mask, row, false, false);
+		return open(input, filter, mask, row, null);
 	}
 
 	static LmdbNativePageFilterCursor open(LmdbNativeLexicalCandidates.Start start, RowState row) throws IOException {
-		return open(start.labels(), start.filter(), start.mask(), row, true,
-				start.probe() == LmdbNativeLexicalCandidates.Probe.EXISTS);
+		return open(start.labels(), start.filter(), start.mask(), row, start);
 	}
 
 	private static LmdbNativePageFilterCursor open(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row,
-			boolean postingsOnly, boolean witness) throws IOException {
+			LmdbNativeLexicalCandidates.Start start) throws IOException {
+		boolean postingsOnly = start != null;
 		// cleanInput verifies canonical backing IDs, even through a synthetic query wrapper.
 		if (!(input instanceof PatternPlan pattern) || !pattern.s.hasSlot() || pattern.statementOrder != null
 				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)
@@ -134,7 +136,12 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 					}
 				}
 			}
-			if (witness) {
+			if (start != null && start.probe() == LmdbNativeLexicalCandidates.Probe.JOIN) {
+				cursor.openSubjectCheck(start.check());
+				LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "lexicalSubjectChecksOpenedActual",
+						cursor.subjectCheck == null ? 0 : 1);
+			}
+			if (start != null && start.probe() == LmdbNativeLexicalCandidates.Probe.EXISTS) {
 				try {
 					cursor.subjects = new NativeExpressionDomain.Membership(1,
 							row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), row.cancellation);
@@ -166,6 +173,23 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		}
 	}
 
+	private void openSubjectCheck(PatternPlan check) throws IOException {
+		if (row.remainingDemand().bounded() || check.p.constant <= 0 || check.o.constant <= 0 || check.o.hasSlot()) {
+			return;
+		}
+		// Counts do not prove overlap. When the fixed object occurs at least as often as there
+		// are label subjects, leave all probes to the join. Otherwise sample the actual misses.
+		long degree = check.population.objectDegree();
+		if (degree >= 0) {
+			var subjects = row.source.adjacencyKeyDomainCardinality(pattern.p.constant, true);
+			if (subjects.isPresent() && degree >= subjects.getAsLong()) {
+				return;
+			}
+		}
+		subjectCheck = probe.adjacency(check.p.constant, true);
+		requiredObject = check.o.constant;
+	}
+
 	@Override
 	public boolean next() {
 		restore();
@@ -178,7 +202,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		if (candidates != null) {
 			do {
 				if (remaining == 0) {
-					if (!candidates.advance(view, row, pattern.o.slot, filter)) {
+					if (!candidates.advance(view, row, pattern.o.slot, filter, subjectCheck, requiredObject)) {
 						return false;
 					}
 					root = candidates.id();
@@ -320,6 +344,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		failure = KernelRuntime.closeResource(subjects, failure);
 		failure = KernelRuntime.closeResource(program, failure);
 		failure = KernelRuntime.closeResource(pages, failure);
+		failure = KernelRuntime.closeResource(subjectCheck, failure);
 		failure = KernelRuntime.closeResource(view, failure);
 		failure = KernelRuntime.closeResource(probe, failure);
 		return KernelRuntime.closeResource(memory, failure);

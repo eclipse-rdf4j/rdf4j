@@ -32,6 +32,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 /** A snapshot-local incoming scan. Postings only select candidates, never establish the FILTER result. */
 final class LmdbNativeLexicalCandidates {
 	private static final int LIMIT = 4096;
+	private static final int UNPRODUCTIVE_PROBES = 32;
+	private static final int SAMPLE_INTERVAL = 64;
 	// At most one MiB of optional ID and handle storage per joined count.
 	private static final int MAX_JOIN_KEYS = (1 << 20) / (2 * Long.BYTES);
 	// Three posting/intersection buffers and one run handle per candidate, with headers.
@@ -131,6 +133,7 @@ final class LmdbNativeLexicalCandidates {
 	private int size;
 	private int index = -1;
 	private long weight;
+	private int remainingProbes = UNPRODUCTIVE_PROBES;
 
 	private LmdbNativeLexicalCandidates(long[] ids, long[] handles, ToIntFunction<long[]> batches) {
 		this.batches = batches;
@@ -506,6 +509,11 @@ final class LmdbNativeLexicalCandidates {
 	}
 
 	boolean advance(NativeAdjacency view, RowState row, int slot, NativeBooleanFilter filter) {
+		return advance(view, row, slot, filter, null, 0);
+	}
+
+	boolean advance(NativeAdjacency view, RowState row, int slot, NativeBooleanFilter filter,
+			NativeAdjacency subjectCheck, long requiredObject) {
 		while (true) {
 			if (++index >= size) {
 				if (batches == null || (size = batches.applyAsInt(ids)) == 0) {
@@ -525,7 +533,7 @@ final class LmdbNativeLexicalCandidates {
 				continue;
 			}
 			weight = view.size(handles[index]);
-			if (weight == 0) {
+			if (weight == 0 || subjectCheck != null && skipLabel(view, subjectCheck, requiredObject)) {
 				continue;
 			}
 			int mark = row.mark();
@@ -537,6 +545,45 @@ final class LmdbNativeLexicalCandidates {
 				row.rollback(mark);
 			}
 		}
+	}
+
+	// A second lookup rarely pays for itself when almost every subject qualifies. Sample
+	// periodically so a dense prefix cannot suppress pruning throughout a selective tail.
+	// Skipping the precheck leaves both the original filter and the mandatory join intact.
+	private boolean skipLabel(NativeAdjacency labels, NativeAdjacency check, long requiredObject) {
+		if (--remainingProbes < 0 && remainingProbes > -SAMPLE_INTERVAL) {
+			return false;
+		}
+		if (excludedSubject(labels, check, requiredObject)) {
+			remainingProbes = UNPRODUCTIVE_PROBES;
+			return true;
+		}
+		if (remainingProbes < 0) {
+			remainingProbes = 0;
+		}
+		return false;
+	}
+
+	// Before reading a label, a mandatory constant-object pattern can reject its only subject.
+	// Across contexts the equal endpoints prove one subject only on an ordered run. More
+	// subjects, incomplete coverage and multi-valued checks stay with the ordinary join.
+	private boolean excludedSubject(NativeAdjacency labels, NativeAdjacency check, long requiredObject) {
+		long first;
+		if (weight == 1) {
+			first = labels.neighborAt(handles[index], 0);
+		} else {
+			if (!labels.runsNeighborOrdered()) {
+				return false;
+			}
+			// The sequential accessor may materialize the whole run for a single endpoint.
+			first = labels.neighborInContextSpan(handles[index], 0);
+			if (labels.neighborInContextSpan(handles[index], weight - 1) != first) {
+				return false;
+			}
+		}
+		long run = check.find(first);
+		return run == NativeAdjacency.NOT_FOUND
+				|| run > 0 && check.size(run) == 1 && check.neighborAt(run, 0) != requiredObject;
 	}
 
 	boolean streamed() {
