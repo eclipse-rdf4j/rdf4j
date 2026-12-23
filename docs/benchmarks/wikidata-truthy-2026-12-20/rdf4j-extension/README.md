@@ -1,6 +1,7 @@
 # RDF4J extension
 
-See [native postings and identifiers](native-c786ac98.md) for all 141 queries,
+See [repeated catalogue searches](native-326c890b.md) for the latest results
+and [native postings and identifiers](native-c786ac98.md) for all 141 queries,
 including first-use and repeat times. See the [16 GiB heap results](coverage-ce537c67.md) and the
 [earlier 22 December run](routes-2026-12-22.md) for all 18 results.
 
