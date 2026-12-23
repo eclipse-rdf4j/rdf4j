@@ -231,10 +231,25 @@ class LmdbStoredTermOrderJoinCompatibilityTest {
 				.hasSize(3);
 	}
 
+	/**
+	 * Loads the two sides in separate sessions of the store. Within one session the store finds the id of an equal
+	 * value in maps that use the model's equality; only a reopened store has to find it through the stored record.
+	 */
 	private PairObservation executePairs(String name, boolean experimental, List<Value> left, List<Value> right)
 			throws Exception {
 		Path storePath = directory.resolve(name);
 		Files.createDirectories(storePath);
+		Repository leftSession = new SailRepository(new LmdbStore(storePath.toFile(), config(experimental)));
+		leftSession.init();
+		try (RepositoryConnection connection = leftSession.getConnection()) {
+			connection.begin();
+			for (int index = 0; index < left.size(); index++) {
+				connection.add(VF.createIRI("urn:stored-order:left:" + index), LEFT, left.get(index));
+			}
+			connection.commit();
+		} finally {
+			leftSession.shutDown();
+		}
 		LmdbStore store = new LmdbStore(storePath.toFile(), config(experimental));
 		store.setEvaluationStrategyFactory(new DefaultEvaluationStrategyFactory());
 		Repository repository = new SailRepository(store);
@@ -243,9 +258,6 @@ class LmdbStoredTermOrderJoinCompatibilityTest {
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			try (RepositoryConnection connection = repository.getConnection()) {
 				connection.begin();
-				for (int index = 0; index < left.size(); index++) {
-					connection.add(VF.createIRI("urn:stored-order:left:" + index), LEFT, left.get(index));
-				}
 				for (int index = 0; index < right.size(); index++) {
 					connection.add(VF.createIRI("urn:stored-order:right:" + index), RIGHT, right.get(index));
 				}

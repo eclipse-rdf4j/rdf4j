@@ -1128,36 +1128,43 @@ class LmdbInitialNoneImportAccelerationTest {
 		sail.init();
 		try {
 			awaitAccelerators(sail, false, true);
-			int baselineScans = scans.get();
-			holdNextCompletion.set(true);
-			try (var writer = sail.getConnection()) {
-				writer.begin(IsolationLevels.NONE);
-				writer.addStatement(VF.createIRI("urn:initial-none:first-request"), PREDICATE,
-						VF.createLiteral("clear"));
-				writer.flush();
-				writer.clear();
-				writer.commit();
-			}
-			assertThat(oldScanComplete.await(10, TimeUnit.SECONDS)).isTrue();
-			try (var writer = sail.getConnection()) {
-				writer.begin(IsolationLevels.NONE);
-				interruptNextDeferral.set(true);
-				writer.addStatement(VF.createIRI("urn:initial-none:new-request"), PREDICATE,
-						VF.createLiteral("discard"));
-				try {
-					assertThatThrownBy(writer::commit).hasRootCauseInstanceOf(InterruptedException.class);
-				} finally {
-					Thread.interrupted();
+			// The first import retires values. Their asynchronous cleanup may legally retire the overlay at any later
+			// time (see queuedCleanupCanRetireRebuiltTerminalOverlayWithoutLosingCommittedData), so hold it back while
+			// the rebuild is observed.
+			try (PausedCleanup cleanup = new PausedCleanup(sail)) {
+				int baselineScans = scans.get();
+				holdNextCompletion.set(true);
+				try (var writer = sail.getConnection()) {
+					writer.begin(IsolationLevels.NONE);
+					writer.addStatement(VF.createIRI("urn:initial-none:first-request"), PREDICATE,
+							VF.createLiteral("clear"));
+					writer.flush();
+					writer.clear();
+					writer.commit();
 				}
-				assertThat(interruptNextDeferral).as("the newer initial request reached actual deferral").isFalse();
-				writer.rollback();
-			}
-			releaseCompletion.countDown();
-			awaitAccelerators(sail, false, true);
-			assertThat(scans.get()).as("the old successful completion must unblock a fresh requested native scan")
-					.isGreaterThanOrEqualTo(baselineScans + 2);
-			try (var reader = sail.getConnection()) {
-				assertThat(reader.size()).isZero();
+				assertThat(cleanup.entered.await(10, TimeUnit.SECONDS)).as("cleanup of the cleared values is held")
+						.isTrue();
+				assertThat(oldScanComplete.await(10, TimeUnit.SECONDS)).isTrue();
+				try (var writer = sail.getConnection()) {
+					writer.begin(IsolationLevels.NONE);
+					interruptNextDeferral.set(true);
+					writer.addStatement(VF.createIRI("urn:initial-none:new-request"), PREDICATE,
+							VF.createLiteral("discard"));
+					try {
+						assertThatThrownBy(writer::commit).hasRootCauseInstanceOf(InterruptedException.class);
+					} finally {
+						Thread.interrupted();
+					}
+					assertThat(interruptNextDeferral).as("the newer initial request reached actual deferral").isFalse();
+					writer.rollback();
+				}
+				releaseCompletion.countDown();
+				awaitAccelerators(sail, false, true);
+				assertThat(scans.get()).as("the old successful completion must unblock a fresh requested native scan")
+						.isGreaterThanOrEqualTo(baselineScans + 2);
+				try (var reader = sail.getConnection()) {
+					assertThat(reader.size()).isZero();
+				}
 			}
 		} finally {
 			Thread.interrupted();

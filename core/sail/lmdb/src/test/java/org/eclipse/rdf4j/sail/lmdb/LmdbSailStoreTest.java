@@ -2238,6 +2238,8 @@ public class LmdbSailStoreTest {
 		LmdbStore store = new LmdbStore(new File(dataDir, "prestart-source"), options);
 		store.init();
 		try {
+			// The start-up worker publishes the initial RDF term domains in a native commit of its own.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			LmdbSailStore backing = store.getBackingStore();
 			backing.enableMultiThreading = false;
 			Statement prepared = F.createStatement(F.createIRI("urn:prestart:s"), F.createIRI("urn:prestart:p"),
@@ -2262,6 +2264,75 @@ public class LmdbSailStoreTest {
 				assertEquals("urn:prestart:", dataset.getNamespace("prestart"));
 			}
 		} finally {
+			store.shutDown();
+		}
+	}
+
+	/** The order that {@code directSourceFlushPublishesPreparedAndNamespaceWorkBeforeNativeStart} has to exclude. */
+	@Test
+	@Timeout(60)
+	void startupDomainCommitAfterInitPublishesNoneOfTheSinksWork() throws Exception {
+		CountDownLatch releaseStartup = new CountDownLatch(1);
+		LmdbStoreConfig options = new LmdbStoreConfig("spoc,posc").setBulkOperationSize(256)
+				.setSketchEstimatorEnabled(false);
+		LmdbStore store = new LmdbStore(new File(dataDir, "startup-domain-commit"), options) {
+			@Override
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(directory, properties, config,
+						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
+								valueConfig, false, null, LmdbStoreFormat.fromProperties(valueProperties, valueConfig),
+								true),
+						(tripleDir, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDir,
+								tripleProperties, tripleConfig, values) {
+							@Override
+							DeferredRdfTermDomainPlan scanDeferredRdfTermDomains(TxnManager.Txn triples,
+									ValueStore.ReadSnapshot snapshot) throws IOException {
+								try {
+									if (!releaseStartup.await(30, TimeUnit.SECONDS)) {
+										throw new IOException("the test did not release the start-up worker");
+									}
+								} catch (InterruptedException interrupted) {
+									Thread.currentThread().interrupt();
+									throw new IOException("start-up gate interrupted", interrupted);
+								}
+								return super.scanDeferredRdfTermDomains(triples, snapshot);
+							}
+						});
+			}
+		};
+		store.init();
+		try {
+			LmdbSailStore backing = store.getBackingStore();
+			backing.enableMultiThreading = false;
+			TripleStore triples = backing.getTripleStore();
+			Statement prepared = F.createStatement(F.createIRI("urn:prestart:s"), F.createIRI("urn:prestart:p"),
+					F.createLiteral("prepared"));
+			try (SailSink sink = backing.getExplicitSailSource().sink(IsolationLevels.NONE)) {
+				sink.approve(prepared);
+				sink.flush();
+			}
+			long before = triples.getNativeCommitGeneration();
+			// Its first mutation gives a sink the writer lease until the flush, so the commit has to come before it.
+			releaseStartup.countDown();
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+			assertEquals("the start-up worker's own commit", before + 1, triples.getNativeCommitGeneration());
+			try (SailSink sink = backing.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
+				sink.setNamespace("prestart", "urn:prestart:");
+				assertEquals(before + 1, triples.getNativeCommitGeneration());
+				try (SailDataset dataset = backing.getExplicitSailSource().dataset(IsolationLevels.NONE)) {
+					assertNull(dataset.getNamespace("prestart"));
+				}
+				sink.flush();
+			}
+			assertTrue(triples.getNativeCommitGeneration() > before + 1);
+			try (SailDataset dataset = backing.getExplicitSailSource().dataset(IsolationLevels.NONE);
+					CloseableIteration<? extends Statement> rows = dataset.getStatements(null, null, null)) {
+				assertEquals(List.of(prepared), Iterations.asList(rows));
+				assertEquals("urn:prestart:", dataset.getNamespace("prestart"));
+			}
+		} finally {
+			releaseStartup.countDown();
 			store.shutDown();
 		}
 	}

@@ -4937,6 +4937,8 @@ class LmdbNoneStreamingIngestionTest {
 			assertNotNull(triples, "the instrumented TripleStore factory must be used");
 			MapGrowthMetrics.Snapshot before = backing.growthMetricsSnapshot();
 			Object owner = new Object();
+			// The start-up worker still commits metadata after init(); wait so the baseline is stable.
+			LmdbTestUtil.awaitPostReadyInitialization(sail, 30, TimeUnit.SECONDS);
 			long generationBeforeNamespace = triples.getNativeCommitGeneration();
 			try (SailSink sink = backing.getExplicitSailSource(owner).sink(IsolationLevels.NONE)) {
 				sink.setNamespace("pending-recovery", "urn:none-streaming:pending-recovery:");
