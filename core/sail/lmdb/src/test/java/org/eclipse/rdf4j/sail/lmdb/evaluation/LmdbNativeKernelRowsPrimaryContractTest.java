@@ -344,7 +344,7 @@ class LmdbNativeKernelRowsPrimaryContractTest {
 		Throwable initiatingFailure = null;
 		try {
 			assertThat(cursor.next()).as("a real first page must escape before the body failure is enabled").isTrue();
-			fixture.releaseFailure.countDown();
+			fixture.releaseFailureOnceThePrimaryWorkerIsAtItsGate();
 			assertThat(fixture.failedProbeClosed.await(10L, TimeUnit.SECONDS))
 					.as("the failing worker probe must close before the owner closes the cursor")
 					.isTrue();
@@ -529,7 +529,7 @@ class LmdbNativeKernelRowsPrimaryContractTest {
 		Throwable observed;
 		try {
 			assertThat(cursor.next()).as("a real first page must escape before the source failure is enabled").isTrue();
-			fixture.releaseFailure.countDown();
+			fixture.releaseFailureOnceThePrimaryWorkerIsAtItsGate();
 			observed = catchThrowable(() -> {
 				while (cursor.next()) {
 					assertThat(fixture.row.slots[0]).isBetween(1L, (long) ROOTS);
@@ -622,6 +622,17 @@ class LmdbNativeKernelRowsPrimaryContractTest {
 				}
 				throw problem;
 			}
+		}
+
+		/**
+		 * The first page can come from the peer alone. Once released, the peer takes the remaining root windows and
+		 * fills the output queue, so a primary worker that starts later never reaches the probe that fails.
+		 */
+		private void releaseFailureOnceThePrimaryWorkerIsAtItsGate() throws InterruptedException {
+			assertThat(primaryEntered.await(10L, TimeUnit.SECONDS))
+					.as("the primary worker must be at its failing probe before the peer may go on")
+					.isTrue();
+			releaseFailure.countDown();
 		}
 
 		private void assertReleased() {

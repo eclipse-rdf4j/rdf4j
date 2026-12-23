@@ -46,6 +46,9 @@ class LmdbPlanCacheRepeatedFilterQueryTest {
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 	private static final String PIPELINE_CACHE_HIT = "optimizer.pipelinePlanCacheHit";
 	private static final String LOOKUP_REASON = "optimizer.planCacheRefreshReason";
+	/** Why the plan of an execution that planned was, or was not, kept. */
+	private static final String ADMISSION = "optimizer.planCacheAdmission";
+	private static final String REVISION_MOVED = "optimizer.planCacheRevisionMoved";
 	/** A FILTER query of the audit corpus (a mixed AAS and medical join with FILTER(?value > ...)). */
 	private static final String QUERY_ID = "audit-q104";
 
@@ -61,7 +64,8 @@ class LmdbPlanCacheRepeatedFilterQueryTest {
 			for (int execution = 1; execution <= 4; execution++) {
 				TupleExpr plan = execute(connection, query);
 				outcomes.add(plan.getStringMetricPlanned(PIPELINE_CACHE_HIT) + ":"
-						+ plan.getStringMetricPlanned(LOOKUP_REASON));
+						+ plan.getStringMetricPlanned(LOOKUP_REASON) + "/" + plan.getStringMetricPlanned(ADMISSION)
+						+ "/" + plan.getStringMetricPlanned(REVISION_MOVED));
 			}
 
 			assertEquals("false", outcomes.get(0).substring(0, outcomes.get(0).indexOf(':')),
@@ -117,8 +121,11 @@ class LmdbPlanCacheRepeatedFilterQueryTest {
 	}
 
 	private static SailRepository repository(File dataDir) {
+		// The first execution samples the filter while it is planned. A sample that reaches the default limit, 2 ms on
+		// the clock, keeps that plan out of the cache by design, so the limit is out of reach here.
 		LmdbStore store = new LmdbStore(dataDir,
-				new LmdbStoreConfig().setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE));
+				new LmdbStoreConfig().setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
+						.setOptimizerSamplingMaxMillis(2_000L));
 		store.setExperimentalQueryOptimizations(true);
 		SailRepository repository = new SailRepository(store);
 		repository.init();

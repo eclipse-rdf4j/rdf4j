@@ -50,6 +50,8 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.base.SailClosable;
+import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.helpers.DirectoryLockManager;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -186,8 +188,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 			try {
 				fixture.awaitForcedProfileSave();
 				try (var source = fixture.backing.getExplicitSailSource();
-						var publication = source.tryBeginPublication()) {
-					assertNotNull(publication, "hold final qualification while another property save completes");
+						var publication = holdQualification(source)) {
 					files.release.countDown();
 					var withdrawal = fixture.workers.submit(() -> RdfTermDomainQualification.withdraw(
 							fixture.properties, null));
@@ -288,8 +289,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 				fixture.awaitForcedProfileSave();
 				java.util.concurrent.Future<?> withdrawal;
 				try (var source = fixture.backing.getExplicitSailSource();
-						var publication = source.tryBeginPublication()) {
-					assertNotNull(publication, "hold qualification during the competing save");
+						var publication = holdQualification(source)) {
 					files.release.countDown();
 					withdrawal = fixture.workers.submit(() -> {
 						files.forceTarget.set(Thread.currentThread());
@@ -333,8 +333,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 			try {
 				fixture.awaitForcedProfileSave();
 				try (var source = fixture.backing.getExplicitSailSource();
-						var publication = source.tryBeginPublication()) {
-					assertNotNull(publication, "hold qualification during the failing save");
+						var publication = holdQualification(source)) {
 					files.release.countDown();
 					files.forceFailure.set(fault);
 					var withdrawal = fixture.workers.submit(() -> {
@@ -367,6 +366,15 @@ class LmdbDeferredDomainDurablePublicationTest {
 			}
 		}
 		assertReopen(directory, predicateId);
+	}
+
+	/**
+	 * Holds the publication, which the final qualification needs. It waits for its turn: the value cleanup worker,
+	 * which starts together with the domain maintenance, takes the publication for a moment in each of its idle passes,
+	 * and a non-blocking attempt that meets one of them is refused.
+	 */
+	private static SailClosable holdQualification(SailSource source) {
+		return source.beginPublication();
 	}
 
 	/** Hit proof: the worker has either published or reached its attempted conservative withdrawal. */
