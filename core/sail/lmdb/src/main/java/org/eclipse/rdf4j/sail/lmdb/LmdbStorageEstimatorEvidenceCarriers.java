@@ -24,5 +24,13 @@ record ExactDistinctCountSketch(double distinctRows, double rowMass) implements 
 	}
 }
 
+/** A number of distinct values estimated from a sample of rows; it makes no claim to be exact. */
+record SampledDistinctCountSketch(double distinctRows, double rowMass) implements DistributionSketch {
+	@Override
+	public OptionalDouble totalRows() {
+		return OptionalDouble.of(rowMass);
+	}
+}
+
 record MissingIriComparison(String variableName, IRI constant) {
 }
