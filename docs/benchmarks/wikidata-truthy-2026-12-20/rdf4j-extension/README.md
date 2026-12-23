@@ -117,15 +117,18 @@ or the digit and punctuation extensions shown here. The needles also avoid
 Han pairs and ASCII-letter anchors. Record any custom alphabet that changes
 this coverage. An unsupported lookup must fall back safely even for misses.
 
-| Query | Inventory substring | Distinct matching object IDs |
-| --- | --- | ---: |
-| [29](outside/29-inventory-cyrillic.rq) | `ЭРЖ` | 1,711 |
-| [30](outside/30-inventory-punctuation.rq) | ` : ` (one space on each side) | 9,774 |
-| [31](outside/31-inventory-cyrillic-miss.rq) | `ЭРЖЖ` | 0 |
-| [32](outside/32-inventory-punctuation-miss.rq) | ` : : ` (three spaces and two colons) | 0 |
+| Query | Inventory substring | Distinct matching object IDs | Expected rows or COUNT(*) |
+| --- | --- | ---: | ---: |
+| [29](outside/29-inventory-cyrillic.rq) | `ЭРЖ` | 1,711 | 1,712 |
+| [30](outside/30-inventory-punctuation.rq) | ` : ` (one space on each side) | 9,774 | 9,894 |
+| [31](outside/31-inventory-cyrillic-miss.rq) | `ЭРЖЖ` | 0 | 0 |
+| [32](outside/32-inventory-punctuation-miss.rq) | ` : : ` (three spaces and two colons) | 0 | 0 |
 
-These distinct ID counts describe the source data. Several items can share
-an identifier, so projected rows and COUNT(*) can exceed the positive counts.
+The runner checks the last column on every request. A direct scan of all
+1,732,780 P217 statements in this Truthy snapshot tested the original strings
+with case-sensitive substring matching. It skipped blank nodes, for which
+`STR` raises an error. Counting each matching statement preserves items
+that share an inventory number.
 
 ## Configuring the in-memory trigram alphabet
 

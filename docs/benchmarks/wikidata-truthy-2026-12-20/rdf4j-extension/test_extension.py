@@ -143,7 +143,14 @@ class ExtensionTest(unittest.TestCase):
             self.assertFalse(any(0x3400 <= ord(c) <= 0x9fff for c in needle))
             empty = b"?count\n0\n" if b"COUNT(" in query else b"?item\t?identifier\n"
             hit = b"?count\n1\n" if b"COUNT(" in query else b"?item\t?identifier\na\tx\n"
-            positive = name[:2] in {"29", "30"}
-            self.assertEqual(str(int(positive)), ext.answer(name[:2], hit if positive else empty))
+            expected = {"29": 1712, "30": 9894, "31": 0, "32": 0}[name[:2]]
+            if expected:
+                data = (f"?count\n{expected}\n".encode() if b"COUNT(" in query
+                        else empty + b"a\tx\n" * expected)
+                self.assertEqual(str(expected), ext.answer(name[:2], data))
+                with self.assertRaises(ValueError):
+                    ext.answer(name[:2], empty)
+            else:
+                self.assertEqual("0", ext.answer(name[:2], empty))
             with self.assertRaises(ValueError):
-                ext.answer(name[:2], empty if positive else hit)
+                ext.answer(name[:2], hit)

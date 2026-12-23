@@ -80,10 +80,11 @@ def answer(number, data):
         value = lines[1]
     else:
         value = str(len(lines) - 1)
-    if number in {"25", "26", "27", "28", "31", "32"} and int(value) != 0:
+    if number in {"25", "26", "27", "28"} and int(value) != 0:
         raise ValueError(f"Expected zero matches for query {number}")
-    if number in {"29", "30"} and int(value) == 0:
-        raise ValueError(f"Expected matches for query {number}")
+    expected = {"29": 1712, "30": 9894, "31": 0, "32": 0}.get(number)
+    if expected is not None and int(value) != expected:
+        raise ValueError(f"Expected {expected} matches for query {number}, got {value}")
     if len(lines) - 1 > {"04": 25, "17": 100}.get(number, len(lines)):
         raise ValueError("LIMIT exceeded")
     return value
