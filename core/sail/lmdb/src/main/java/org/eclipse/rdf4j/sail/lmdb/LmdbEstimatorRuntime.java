@@ -474,6 +474,11 @@ final class LmdbEstimatorRuntime {
 		return storageAccess.dataRevision();
 	}
 
+	/** See {@link LmdbEstimatorStorageAccess#statementSequence()}. */
+	long planningStatementSequence() {
+		return storageAccess.statementSequence();
+	}
+
 	/** The durable publication head, even while estimator reads remain pinned to an older snapshot. */
 	long committedDataRevision() {
 		TripleStore store = physicalTripleStore();
@@ -506,17 +511,7 @@ final class LmdbEstimatorRuntime {
 	}
 
 	TripleStore.IndexCostProfile indexCostProfile(String indexFieldSequence, int planeMask) throws IOException {
-		TripleStore triples = physicalTripleStore();
-		var txn = triples.borrowedPlanningTxn();
-		if (txn == null) {
-			return null;
-		}
-		return switch (planeMask) {
-		case FrontierLeafProbe.EXPLICIT -> triples.indexCostProfile(txn, indexFieldSequence, true);
-		case FrontierLeafProbe.INFERRED -> triples.indexCostProfile(txn, indexFieldSequence, false);
-		case FrontierLeafProbe.BOTH_PLANES -> triples.indexCostProfile(indexFieldSequence, true);
-		default -> null;
-		};
+		return storageAccess.indexCostProfile(indexFieldSequence, planeMask);
 	}
 
 	/**

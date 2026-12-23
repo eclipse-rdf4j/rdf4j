@@ -255,6 +255,45 @@ class LmdbFrontierAcknowledgementRebuildTest {
 	}
 
 	/**
+	 * A restart forgets which commits after the publication were metadata-only. They changed no statement, so the
+	 * published generation still describes the reopened store.
+	 */
+	@Test
+	void anExplicitRebuildAfterAReopenReplacesTheGenerationOnlyWhenStatementsChanged() throws Exception {
+		long generation;
+		try (Harness first = new Harness(directory, true, false, false)) {
+			first.load();
+			FrontierStatisticsStatus published = first.store.rebuildFrontierStatistics();
+			assertEquals(FrontierStatisticsAvailability.READY, published.availability());
+			assertTrue(first.snapshotCoordinates()[0] > published.coveredEpoch(),
+					"COVERAGE_PREREQUISITE: the first session committed the acknowledgement");
+			generation = published.generationId();
+		}
+
+		try (Harness second = new Harness(directory, true, false, false)) {
+			assertTrue(second.backing().awaitFrontierStatisticsReady(TimeUnit.SECONDS.toMillis(WAIT_SECONDS)),
+					"the reopened store published the persisted generation");
+			assertEquals(generation, second.backing().frontierStatisticsStatus().generationId(),
+					"COVERAGE_PREREQUISITE: the restart kept the generation");
+			long revision = second.frontierPlanningRevision();
+
+			FrontierStatisticsStatus reopened = second.store.rebuildFrontierStatistics();
+			assertAll(
+					() -> assertEquals(generation, reopened.generationId(),
+							"an explicit rebuild of an unchanged reopened store must not publish a new generation"),
+					() -> assertEquals(revision, second.frontierPlanningRevision(),
+							"the Frontier planning revision must not move without a statement change"));
+
+			second.addOneStatement();
+			FrontierStatisticsStatus changed = second.store.rebuildFrontierStatistics();
+			assertAll(
+					() -> assertTrue(changed.generationId() > generation,
+							"a changed statement needs a new generation"),
+					() -> assertEquals(reopened.coveredSequence() + 1L, changed.coveredSequence()));
+		}
+	}
+
+	/**
 	 * Owns a store whose background Frontier work the test sequences: scheduled refreshes can be held before they
 	 * start, the base rebuild a scheduled refresh decided on can be held before it competes for the rebuild lock, and
 	 * journal acknowledgements can fail as if the process stopped right after a publication.

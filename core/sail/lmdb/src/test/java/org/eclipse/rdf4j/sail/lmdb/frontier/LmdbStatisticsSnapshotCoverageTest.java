@@ -211,6 +211,29 @@ class LmdbStatisticsSnapshotCoverageTest {
 		assertTrue(service.describesSnapshot(8L, 7L));
 	}
 
+	// A restart forgets the recorded commits. The unchanged sequence then speaks for the statements, and the row counts
+	// tell the statistics of a store that was still empty when an older build imported into it.
+	@Test
+	void theOpeningSnapshotIsDescribedOnlyAtTheCoveredSequenceWithTheCountedRows() throws Exception {
+		service = openService();
+		assertFalse(service.recordOpeningSnapshot(0L, 0L, 0L, 0L), "nothing is published");
+		service.publish(generation(1L, 5L));
+
+		assertFalse(service.recordOpeningSnapshot(9L, 6L, 0L, 0L), "a later sequence holds other statements");
+		assertFalse(service.recordOpeningSnapshot(9L, 4L, 0L, 0L), "an earlier sequence holds other statements");
+		assertFalse(service.recordOpeningSnapshot(4L, 5L, 0L, 0L), "an older snapshot is not described");
+		assertFalse(service.recordOpeningSnapshot(9L, 5L, 3L, 0L), "explicit rows the generation never counted");
+		assertFalse(service.recordOpeningSnapshot(9L, 5L, 0L, 3L), "inferred rows the generation never counted");
+		assertFalse(service.describesSnapshot(9L, 5L), "a refused snapshot is not described");
+
+		assertTrue(service.recordOpeningSnapshot(9L, 5L, 0L, 0L));
+		assertTrue(service.describesSnapshot(9L, 5L));
+		assertFalse(service.describesSnapshot(10L, 5L), "commit 10 is unknown");
+		service.recordStoreCommit(9L, 5L, System.currentTimeMillis());
+		assertTrue(service.recordMetadataOnlyCommit(10L, 5L));
+		assertTrue(service.describesSnapshot(10L, 5L), "the opening acknowledgement extends the opened snapshot");
+	}
+
 	private LmdbStatisticsService openService() throws IOException {
 		return LmdbStatisticsService.open(directory,
 				new FrontierStatisticsHeapGovernor(

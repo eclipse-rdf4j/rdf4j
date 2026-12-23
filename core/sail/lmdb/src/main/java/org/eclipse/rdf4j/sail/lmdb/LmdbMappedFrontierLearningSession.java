@@ -98,6 +98,8 @@ final class LmdbMappedFrontierLearningSession {
 	private final boolean datasetUsesStoreDefaults;
 	private final int planeMask;
 	private final LmdbEstimatorRuntime.PlanningRevisions revisions;
+	/** The data epoch of every learned key; see {@link LmdbEstimatorRuntime#planningStatementSequence()}. */
+	private final long statementSequence;
 	private final LmdbPhysicalCostObjective physicalCostObjective;
 	private final LogicalBasis[] logicalBases;
 	private final LeoOperatorKey[] learningKeys;
@@ -138,6 +140,7 @@ final class LmdbMappedFrontierLearningSession {
 		this.revisions = captured == null
 				? new LmdbEstimatorRuntime.PlanningRevisions(0L, 0L, 0L, 0L)
 				: captured;
+		this.statementSequence = runtime.planningStatementSequence();
 		this.physicalCostObjective = physicalCostObjective;
 		this.logicalBases = new LogicalBasis[query.relationCount() + 1];
 		this.learningKeys = new LeoOperatorKey[logicalBases.length];
@@ -392,7 +395,7 @@ final class LmdbMappedFrontierLearningSession {
 						: output.evidenceGuarantee()).name().toLowerCase(Locale.ROOT);
 		// Exact source/frame are in eventKey. Applicability fingerprints are hints only for that already exact key.
 		LearningApplicability applicability = new LearningApplicability(0L, 0L, bucket,
-				Math.max(0L, revisions.dataRevision()), Math.max(0L, revisions.frontierRevision()),
+				statementSequence, Math.max(0L, revisions.frontierRevision()),
 				SEMANTIC_POPULATION_MODEL_EPOCH);
 		String normalized = algorithm.toLowerCase(Locale.ROOT);
 		double capacity = output.plannedDoubleMetric("optimizer.semiAntiCacheCapacity", Double.NaN);
@@ -515,7 +518,7 @@ final class LmdbMappedFrontierLearningSession {
 				+ (features.hasKnownRangeWidth() ? "|range:known" : "|range:unknown")
 				+ "|guarantee:" + guarantee.name().toLowerCase(Locale.ROOT);
 		LearningApplicability applicability = new LearningApplicability(bindingShape, correlationContract, bucket,
-				Math.max(0L, revisions.dataRevision()), Math.max(0L, revisions.frontierRevision()),
+				statementSequence, Math.max(0L, revisions.frontierRevision()),
 				SEMANTIC_POPULATION_MODEL_EPOCH);
 
 		String algorithm = firstNonBlank(output.plannedStringMetric("optimizer.semiAntiAlgorithm"),

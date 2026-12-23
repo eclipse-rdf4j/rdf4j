@@ -24,6 +24,8 @@ import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * Unified lifecycle for disk-resident, directly queryable Frontier Statistics V2 generations.
  *
@@ -686,8 +688,9 @@ public final class LmdbStatisticsService implements AutoCloseable {
 
 	/**
 	 * Whether the published generation describes the LMDB snapshot with these coordinates exactly: its own snapshot, or
-	 * a later one separated from it only by commits recorded through {@link #recordMetadataOnlyCommit(long, long)}
-	 * without a gap. An equal journal sequence alone is not accepted as such proof.
+	 * a later one separated from it only by commits recorded through {@link #recordMetadataOnlyCommit(long, long)} or
+	 * {@link #recordOpeningSnapshot(long, long, long, long)} without a gap. An equal journal sequence alone is not
+	 * accepted as such proof.
 	 */
 	public boolean describesSnapshot(long snapshotEpoch, long snapshotSequence) {
 		FrontierStatisticsGeneration observed = current;
@@ -697,6 +700,39 @@ public final class LmdbStatisticsService implements AutoCloseable {
 		FrontierStatisticsManifest manifest = observed.manifest();
 		return snapshotSequence == manifest.coveredSequence() && snapshotEpoch >= manifest.coveredEpoch()
 				&& snapshotEpoch <= metadataOnlyThroughEpoch(manifest);
+	}
+
+	/**
+	 * Records the snapshot a store was opened with. Which earlier commits were metadata-only is not kept across a
+	 * restart, but every commit that changes a statement advances the journal sequence, so at the covered sequence the
+	 * opened snapshot holds the statements the generation describes. The exception is a store filled by a build whose
+	 * initial import did not advance the sequence: its statistics may be those of the empty store. The row counts of
+	 * the two statement planes tell those apart, because the generation counts them exactly.
+	 *
+	 * @return {@code true} when the generation describes the opened snapshot
+	 */
+	@InternalUseOnly
+	public synchronized boolean recordOpeningSnapshot(long epoch, long sequence, long explicitRows,
+			long inferredRows) {
+		try (FrontierStatisticsLease lease = acquireCurrent()) {
+			if (!lease.ready() || sequence != lease.coveredSequence() || epoch < lease.coveredEpoch()
+					|| !countsExactly(lease, FrontierLeafProbe.EXPLICIT, explicitRows)
+					|| !countsExactly(lease, FrontierLeafProbe.INFERRED, inferredRows)) {
+				return false;
+			}
+			metadataOnlyCommits = new MetadataOnlyCommits(lease.coveredEpoch(), sequence, epoch);
+			return true;
+		}
+	}
+
+	private boolean countsExactly(FrontierStatisticsLease lease, int plane, long rows) {
+		FrontierLeafEstimate total;
+		try {
+			total = lease.estimateLeaf(new FrontierLeafProbe(plane, 0, 0L, 0L, 0L, 0L));
+		} catch (IOException | RuntimeException failure) {
+			total = failedLeafEstimate(failure);
+		}
+		return total.guarantee() == FrontierLeafEstimate.Guarantee.EXACT && total.pointRows() == rows;
 	}
 
 	private long metadataOnlyThroughEpoch(FrontierStatisticsManifest manifest) {

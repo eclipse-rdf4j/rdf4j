@@ -9756,6 +9756,11 @@ class TripleStore implements Closeable {
 		return txnManager.doWith((stack, txn) -> readFrontierJournalSequence(stack, txn));
 	}
 
+	/** The latest statement mutation sequence of the pinned planning view, or of the store when no view is pinned. */
+	long planningFrontierMutationSequence() throws IOException {
+		return planningRead(this::readFrontierJournalSequence);
+	}
+
 	private void flushFrontierJournalMetadata() throws IOException {
 		if (!frontierJournalMetadataDirty) {
 			return;

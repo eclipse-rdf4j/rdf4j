@@ -16,12 +16,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 
 import java.lang.management.ManagementFactory;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
@@ -50,6 +53,7 @@ import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class DefaultEvaluationStrategyRuntimeFeedbackTest {
 
@@ -803,45 +807,77 @@ class DefaultEvaluationStrategyRuntimeFeedbackTest {
 		assertThat(statistics.recordCalls).isZero();
 	}
 
+	/**
+	 * Counts in a JVM of its own that only interprets: every execution then allocates exactly what its bytecode
+	 * allocates. With the optimizing compiler the count depends on when it replaces or abandons the code: single
+	 * executions are charged some extra bytes, on either side of the comparison and also without feedback, and objects
+	 * that do not outlive an execution are no longer counted. A test that mocked a node before this one in the shared
+	 * test JVM would add to the counts too.
+	 */
 	@Test
-	void compiledFeedbackAddsNoPostPrecompileAllocation() {
-		final int warmupExecutions = 8_192;
-		final int measuredExecutions = 4_096;
-		QueryEvaluationStep[] baseline = precompiledAssignments(false, warmupExecutions + measuredExecutions);
-		QueryEvaluationStep[] observed = precompiledAssignments(true, warmupExecutions + measuredExecutions);
-
-		execute(baseline, 0, warmupExecutions);
-		execute(observed, 0, warmupExecutions);
-
-		com.sun.management.ThreadMXBean threadMxBean = (com.sun.management.ThreadMXBean) ManagementFactory
-				.getThreadMXBean();
-		assertThat(threadMxBean.isThreadAllocatedMemorySupported()).isTrue();
-		boolean allocationTrackingEnabled = threadMxBean.isThreadAllocatedMemoryEnabled();
+	void compiledFeedbackAddsNoPostPrecompileAllocation(@TempDir Path directory) throws Exception {
+		Path output = directory.resolve("allocation.log");
+		ProcessBuilder builder = new ProcessBuilder(
+				Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-Xint", "-ea", "-cp",
+				System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+				FeedbackAllocation.class.getName()).redirectErrorStream(true).redirectOutput(output.toFile());
+		builder.environment().keySet().removeAll(Set.of("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"));
+		Process process = builder.start();
 		try {
-			if (!allocationTrackingEnabled) {
-				threadMxBean.setThreadAllocatedMemoryEnabled(true);
-			}
-			long baselineBytes = allocatedBytes(threadMxBean, baseline, warmupExecutions, measuredExecutions);
-			long observedBytes = allocatedBytes(threadMxBean, observed, warmupExecutions, measuredExecutions);
+			boolean finished = process.waitFor(5, TimeUnit.MINUTES);
+			String log = Files.readString(output);
+			assertThat(finished).as("the measuring JVM has ended: %s", log).isTrue();
+			assertThat(process.exitValue()).as(log).isZero();
+			assertThat(log).contains(FeedbackAllocation.MEASURED);
+		} finally {
+			process.destroyForcibly();
+			process.waitFor(10, TimeUnit.SECONDS);
+		}
+	}
 
+	/** The program of the measuring JVM. */
+	static final class FeedbackAllocation {
+		private static final String MEASURED = "feedback allocation measured";
+		// The first executions load and link classes.
+		private static final int WARMUP_EXECUTIONS = 64;
+		private static final int MEASURED_EXECUTIONS = 1_024;
+
+		public static void main(String[] args) {
+			RecordingEvaluationStatistics observedStatistics = new RecordingEvaluationStatistics();
+			int executions = WARMUP_EXECUTIONS + MEASURED_EXECUTIONS;
+			QueryEvaluationStep[] baseline = precompiledAssignments(false, executions,
+					new RecordingEvaluationStatistics());
+			QueryEvaluationStep[] observed = precompiledAssignments(true, executions, observedStatistics);
+			execute(baseline, 0, WARMUP_EXECUTIONS);
+			execute(observed, 0, WARMUP_EXECUTIONS);
+
+			com.sun.management.ThreadMXBean threadMxBean = (com.sun.management.ThreadMXBean) ManagementFactory
+					.getThreadMXBean();
+			assertThat(threadMxBean.isThreadAllocatedMemorySupported()).isTrue();
+			threadMxBean.setThreadAllocatedMemoryEnabled(true);
+			// The first read of the counter may itself allocate.
+			allocatedBytes(threadMxBean, baseline, 0, 0);
+			long baselineBytes = allocatedBytes(threadMxBean, baseline, WARMUP_EXECUTIONS, MEASURED_EXECUTIONS);
+			long observedBytes = allocatedBytes(threadMxBean, observed, WARMUP_EXECUTIONS, MEASURED_EXECUTIONS);
+
+			assertThat(baselineBytes).as("the counter counts").isPositive();
+			assertThat(observedStatistics.recordCalls).as("every execution published its feedback")
+					.isEqualTo(executions);
 			assertThat(observedBytes)
 					.as("ordinary learned feedback must add no allocation after precompile; baseline=%s, observed=%s",
 							baselineBytes, observedBytes)
 					.isLessThanOrEqualTo(baselineBytes);
-		} finally {
-			if (!allocationTrackingEnabled) {
-				threadMxBean.setThreadAllocatedMemoryEnabled(false);
-			}
+			System.out.println(MEASURED + ": baseline=" + baselineBytes + ", observed=" + observedBytes);
 		}
 	}
 
-	private static QueryEvaluationStep[] precompiledAssignments(boolean feedbackEnabled, int count) {
+	private static QueryEvaluationStep[] precompiledAssignments(boolean feedbackEnabled, int count,
+			RecordingEvaluationStatistics statistics) {
 		GuardedBindingSetAssignment assignment = trackedAssignment();
 		if (!feedbackEnabled) {
 			assignment.setRuntimeFeedbackContract(null);
 			assignment.setCostFeedbackTrackingEnabled(false);
 		}
-		RecordingEvaluationStatistics statistics = new RecordingEvaluationStatistics();
 		DefaultEvaluationStrategy strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null, null, 0,
 				statistics);
 		QueryEvaluationStep[] compiled = new QueryEvaluationStep[count];

@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
 
+import org.apache.commons.io.FileUtils;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -44,6 +45,7 @@ class LmdbFrontierInitialImportCoverageTest {
 	private static final String NS = "urn:frontier-initial-import:";
 	private static final IRI NAME = VF.createIRI(NS + "name");
 	private static final int ROWS = 3_000;
+	private static final String STATISTICS_DIRECTORY = "frontier-statistics-v2";
 
 	@TempDir
 	Path directory;
@@ -94,6 +96,77 @@ class LmdbFrontierInitialImportCoverageTest {
 			assertDescribesTheImport(statistics.estimateLeafCurrent(probe), backing);
 		} finally {
 			store.shutDown();
+		}
+	}
+
+	/**
+	 * Builds before the initial import advanced the journal left statistics of the empty store behind that claim the
+	 * sequence of the filled one. An equal sequence must not stop an explicit rebuild from replacing such statistics.
+	 * Two stores that each took one import have the same sequence, so the statistics of one stand in for them here.
+	 */
+	@Test
+	@Timeout(180)
+	void anExplicitRebuildReplacesStatisticsThatCountOtherStatementsAtTheSameSequence() throws Exception {
+		Path other = directory.resolve("other");
+		Path filled = directory.resolve("filled");
+		FrontierStatisticsStatus foreign = importAndRebuild(other, 10);
+		FrontierStatisticsStatus own = importAndRebuild(filled, ROWS);
+		assertEquals(own.coveredSequence(), foreign.coveredSequence(), "COVERAGE_PREREQUISITE: equal sequences");
+		Path statistics = filled.resolve(STATISTICS_DIRECTORY);
+		FileUtils.deleteDirectory(statistics.toFile());
+		FileUtils.copyDirectory(other.resolve(STATISTICS_DIRECTORY).toFile(), statistics.toFile());
+
+		LmdbStore store = open(filled);
+		try {
+			LmdbSailStore backing = store.getBackingStore();
+			assertEquals(foreign.generationId(), backing.frontierStatisticsStatus().generationId(),
+					"COVERAGE_PREREQUISITE: the store opened with the other statistics");
+			long[] snapshot = backing.getTripleStore().snapshotCoordinates();
+			assertEquals(foreign.coveredSequence(), snapshot[1], "COVERAGE_PREREQUISITE: equal sequences");
+			assertTrue(snapshot[0] >= foreign.coveredEpoch(), "COVERAGE_PREREQUISITE: not an older snapshot");
+			FrontierStatisticsStatus rebuilt = store.rebuildFrontierStatistics();
+			assertEquals(FrontierStatisticsAvailability.READY, rebuilt.availability());
+			long predicateId = ((ValueStore) backing.getValueFactory()).getId(NAME);
+			assertDescribesTheImport(((LmdbEstimatorRuntimeProvider) backing.getEvaluationStatistics())
+					.estimatorRuntime()
+					.statisticsService()
+					.estimateLeafCurrent(new FrontierLeafProbe(FrontierLeafProbe.BOTH_PLANES,
+							FrontierLeafProbe.PREDICATE, 0L, predicateId, 0L, 0L)),
+					backing);
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	private static FrontierStatisticsStatus importAndRebuild(Path target, int rows) throws Exception {
+		LmdbStore store = open(target);
+		try {
+			importRows(store, rows);
+			assertEquals(1L, store.getBackingStore().initialRunImportsCompleted(),
+					"COVERAGE_PREREQUISITE: the import was written from sorted runs");
+			FrontierStatisticsStatus status = store.rebuildFrontierStatistics();
+			assertEquals(FrontierStatisticsAvailability.READY, status.availability());
+			return status;
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	private static LmdbStore open(Path target) throws Exception {
+		LmdbStore store = new LmdbStore(target.toFile(), new LmdbStoreConfig("spoc,posc")
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE));
+		store.init();
+		LmdbTestUtil.awaitPostReadyInitialization(store, 60, TimeUnit.SECONDS);
+		return store;
+	}
+
+	private static void importRows(LmdbStore store, int rows) {
+		try (LmdbStoreConnection writer = (LmdbStoreConnection) store.getConnection()) {
+			writer.begin(IsolationLevels.NONE);
+			for (int row = 0; row < rows; row++) {
+				writer.addStatement(VF.createIRI(NS + "person/" + row), NAME, VF.createLiteral("Name " + row));
+			}
+			writer.commit();
 		}
 	}
 

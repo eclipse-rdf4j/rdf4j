@@ -9008,6 +9008,10 @@ class LmdbSailStore implements SailStore {
 			long latestSequence = journalState.latestSequence();
 			StoreSnapshotCoordinates snapshot = currentStoreSnapshotCoordinates(reader);
 			opened.recordStoreCommit(snapshot.physicalSnapshotEpoch(), latestSequence, System.currentTimeMillis());
+			// The epoch and the sequence are read from one snapshot. A commit before the counts can only refuse it.
+			opened.recordOpeningSnapshot(snapshot.physicalSnapshotEpoch(), snapshot.statementMutationStamp(),
+					tripleStore.countTriples(reader, -1L, -1L, -1L, -1L, true),
+					tripleStore.countTriples(reader, -1L, -1L, -1L, -1L, false));
 			FrontierStatisticsStatus status = opened.status();
 			if (!storeTxnStarted.get() && status.availability() == FrontierStatisticsAvailability.READY
 					&& !journalState.requiresBaseRebuildAfter(status.coveredSequence())) {

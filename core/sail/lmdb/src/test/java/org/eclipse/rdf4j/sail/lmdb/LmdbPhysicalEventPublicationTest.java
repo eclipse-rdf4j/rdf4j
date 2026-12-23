@@ -550,12 +550,13 @@ class LmdbPhysicalEventPublicationTest {
 		var descriptor = (LmdbPhysicalEventFeedbackDescriptor) contract.descriptor();
 		LearningApplicability current = descriptor.applicability();
 		// The dataset's physical snapshot epoch may differ from its pinned logical planning revision.
-		assertEquals(context.runtime().snapshotVersion(), current.dataEpoch());
+		// The learned key carries the durable statement sequence, the publication contract the data revision.
+		assertEquals(context.runtime().planningStatementSequence(), current.dataEpoch());
 		assertEquals(leaf.dataEpoch(), current.dataEpoch());
 		assertEquals(leaf.catalogEpoch(), current.catalogEpoch());
 		assertEquals(leaf.semanticModelEpoch(), current.modelEpoch());
 		assertEquals(leaf.contractDataEpoch(), contract.dataEpoch());
-		assertEquals(current.dataEpoch(), contract.dataEpoch());
+		assertEquals(context.runtime().snapshotVersion(), contract.dataEpoch());
 		assertEquals(leaf.feedbackModelEpoch(), contract.modelEpoch());
 		assertEquals(current.externalForm(), candidate.output().plannedStringMetric("optimizer.learningApplicability"));
 	}
@@ -696,10 +697,10 @@ class LmdbPhysicalEventPublicationTest {
 		EventIdentity identity = eventIdentity(candidate.output());
 		Candidate repeated = context.candidate(PREDICATE, false);
 		assertPhysicalOnly(repeated.output());
-		long dataEpoch = context.runtime().snapshotVersion();
+		long dataEpoch = context.runtime().planningStatementSequence();
 		long snapshotEpoch = context.tripleSource().getSnapshotEpoch().orElseThrow();
 		assertEquals(dataEpoch, identity.applicability().dataEpoch(),
-				"the independently qualified event must describe the same data revision as its actual reader");
+				"the independently qualified event must describe the same statements as its actual reader");
 		return new PlaneCapture(dataEpoch, snapshotEpoch, subjects, identity,
 				eventIdentity(repeated.output()), candidate.output().outputRows());
 	}

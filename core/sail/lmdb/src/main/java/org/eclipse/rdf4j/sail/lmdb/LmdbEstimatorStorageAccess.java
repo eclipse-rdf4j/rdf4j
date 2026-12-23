@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.function.BooleanSupplier;
@@ -84,6 +85,23 @@ final class LmdbEstimatorStorageAccess {
 	}
 
 	/**
+	 * Durable identity of the planned statements, for learned evidence that is kept across a restart. Unlike
+	 * {@link #dataRevision()} it has the same value after reopening an unchanged store: the data revision is seeded
+	 * from the native transaction id, which metadata commits such as a Frontier acknowledgement advance too. The
+	 * learned sidecar is accepted on the same sequence.
+	 */
+	long statementSequence() {
+		if (tripleStore == null) {
+			return 0L;
+		}
+		try {
+			return tripleStore.planningFrontierMutationSequence();
+		} catch (IOException e) {
+			throw new UncheckedIOException("Could not read the LMDB statement mutation sequence for planning", e);
+		}
+	}
+
+	/**
 	 * No present or future planning presents a data revision below this one: every live pinned reader is at or above
 	 * it, and an unpinned or new reader plans at the committed revision. {@link Long#MIN_VALUE} when unknown.
 	 */
@@ -112,6 +130,21 @@ final class LmdbEstimatorStorageAccess {
 			throw new IOException("LMDB triple store is unavailable");
 		}
 		return tripleStore.indexCostProfile(indexFieldSequence, mayHaveInferred());
+	}
+
+	/** The cost profile of one statement plane, read in the planning transaction; none without such a transaction. */
+	TripleStore.IndexCostProfile indexCostProfile(String indexFieldSequence, int planeMask) throws IOException {
+		TripleStore triples = tripleStore;
+		var txn = triples.borrowedPlanningTxn();
+		if (txn == null) {
+			return null;
+		}
+		return switch (planeMask) {
+		case FrontierLeafProbe.EXPLICIT -> triples.indexCostProfile(txn, indexFieldSequence, true);
+		case FrontierLeafProbe.INFERRED -> triples.indexCostProfile(txn, indexFieldSequence, false);
+		case FrontierLeafProbe.BOTH_PLANES -> triples.indexCostProfile(indexFieldSequence, true);
+		default -> null;
+		};
 	}
 
 	/**

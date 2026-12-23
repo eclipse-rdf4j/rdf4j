@@ -67,6 +67,10 @@ public final class FrontierStatisticsLease implements AutoCloseable {
 		return generation == null ? -1L : generation.manifest().coveredEpoch();
 	}
 
+	long coveredSequence() {
+		return generation == null ? -1L : generation.manifest().coveredSequence();
+	}
+
 	public FrontierStatisticsShard shard(int shardId) {
 		requireReady();
 		return generation.shard(shardId);
