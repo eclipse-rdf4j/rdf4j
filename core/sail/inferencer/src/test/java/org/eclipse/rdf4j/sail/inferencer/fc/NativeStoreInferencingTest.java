@@ -21,10 +21,12 @@ import java.util.stream.Stream;
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
+import org.eclipse.rdf4j.repository.RepositoryResult;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.NotifyingSail;
 import org.eclipse.rdf4j.sail.Sail;
@@ -118,6 +120,38 @@ public class NativeStoreInferencingTest extends InferencingTest {
 			update(repository, null, "DELETE DATA { :rex a :Animal }");
 			boolean implied = !update.startsWith("DELETE");
 			assertTypes(repository, 0, implied ? 1 : 0, "after removing the assertion");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	static Stream<Arguments> stacksAndReaders() {
+		return Stream.of(Stack.values())
+				.flatMap(stack -> Stream.of(false, true).map(includeInferred -> Arguments.of(stack, includeInferred)));
+	}
+
+	@ParameterizedTest
+	@MethodSource("stacksAndReaders")
+	void impliedStatementSurvivesTheRemovalOfItsAssertionDuringARead(Stack stack, boolean includeInferred) {
+		Repository repository = stack.open(dataDir);
+		try {
+			update(repository, null, "INSERT DATA { :Dog rdfs:subClassOf :Animal . :rex a :Dog, :Animal }");
+			assertTypes(repository, 1, 1, "the type is asserted and implied");
+
+			try (RepositoryConnection reader = repository.getConnection();
+					RepositoryResult<Statement> open = reader.getStatements(null, null, null, includeInferred)) {
+				open.next();
+				update(repository, null, "DELETE DATA { :rex a :Animal }");
+				assertTypes(repository, 0, 1, "while a result is open");
+			}
+			assertTypes(repository, 0, 1, "after closing the result");
+		} finally {
+			repository.shutDown();
+		}
+
+		repository = stack.open(dataDir);
+		try {
+			assertTypes(repository, 0, 1, "after reopening the store");
 		} finally {
 			repository.shutDown();
 		}

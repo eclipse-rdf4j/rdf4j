@@ -93,6 +93,16 @@ final class SailBranches {
 		return explicit.requiresWriteCoordination() ? union(inferred, explicit) : union(explicit, inferred);
 	}
 
+	/**
+	 * Applies the order of {@link #transactionUnion} to changes that the roots of a store still buffer, because readers
+	 * can delay the automatic flush of one root and not of the other.
+	 */
+	static void publishInOrder(RootBranch explicit, RootBranch inferred) {
+		if (explicit instanceof SailSourceBranch first && inferred instanceof SailSourceBranch second) {
+			first.publishBefore(second);
+		}
+	}
+
 	/** One source presenting two sources, such as the explicit and the inferred statements of a transaction. */
 	static SailSource union(SailSource primary, SailSource additional) {
 		if (!primary.requiresWriteCoordination() && !additional.requiresWriteCoordination()) {
