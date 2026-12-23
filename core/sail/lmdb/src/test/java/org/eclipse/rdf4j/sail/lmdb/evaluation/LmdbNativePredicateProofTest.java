@@ -36,6 +36,107 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbNativePredicateProofTest {
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
+	void streamsDisjointBandsBeyondPointBudget(@TempDir File dir) {
+		checkDisjointBands(dir);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void streamsGeneratedDisjointBands(@TempDir File dir) {
+		checkDisjointBands(dir);
+	}
+
+	private static void checkDisjointBands(File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:score");
+			for (var con : List.of(actual, expected)) {
+				con.begin();
+				for (int i = 0; i < 8192; i++) {
+					con.add(vf.createIRI("urn:s" + i), p, vf.createLiteral(i));
+				}
+				con.add(vf.createIRI("urn:s8000"), vf.createIRI("urn:tag"), vf.createIRI("urn:selected"));
+				con.add(vf.createIRI("urn:s8000"), p, vf.createLiteral(8000), vf.createIRI("urn:g"));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (int keys : new int[] { 31, 32, 33, 128 }) {
+				String query = "SELECT ?s ?o WHERE { ?s <urn:score> ?o FILTER ((?o >= 100 && ?o < 116)"
+						+ " || (?o >= 8000 && ?o < " + (8000 + keys - 16) + ")) }";
+				var prepared = actual.prepareTupleQuery(query);
+				assertThat(rows(prepared)).hasSize(keys + 1)
+						.containsExactlyInAnyOrderElementsOf(rows(expected.prepareTupleQuery(query)));
+				String plan = prepared.explain(Explanation.Level.Telemetry).toString();
+
+				if (keys <= 32) {
+					assertThat(plan).contains("integerProbeKeysActual=" + keys);
+				} else {
+					assertThat(plan).contains("passFraction=" + ((keys + 1) / 8193.0), "integerRangeBandsActual=2",
+							"lexicalPagesConsideredActual=2,", "nativeAdjacencyShardsRejectedActual=14,",
+							"outputRowsActual=" + (keys + 1))
+							.doesNotContain("integerProbeKeysActual=");
+					if (!plan.contains("strategy: batch")) {
+						assertThat(plan).contains("nativeIrPagesVisitedActual=2,",
+								"nativeIrRowsPackedActual=" + (keys + 1) + ",");
+					}
+				}
+				if (keys == 33) {
+					String score = "?s <urn:score> ?o";
+					String tag = "?s <urn:tag> ?t";
+					for (String join : List.of(score + " . " + tag, tag + " . " + score)) {
+						String joined = query.replace(score, join);
+						var tuple = actual.prepareTupleQuery(joined);
+						assertThat(rows(tuple)).hasSize(2)
+								.containsExactlyInAnyOrderElementsOf(rows(expected.prepareTupleQuery(joined)));
+						assertThat(tuple.explain(Explanation.Level.Telemetry).toString())
+								.doesNotContain("integerRangeBandsActual=");
+					}
+					assertThat(actual.prepareBooleanQuery(query.replace("SELECT ?s ?o", "ASK")).evaluate()).isTrue();
+					for (String selection : List.of("(COUNT(*) AS ?n)", "(COUNT(DISTINCT ?o) AS ?n)",
+							"?o (COUNT(*) AS ?n)")) {
+						String aggregate = query.replace("?s ?o WHERE", selection + " WHERE")
+								+ (selection.startsWith("?o") ? " GROUP BY ?o" : "");
+						assertThat(rows(actual.prepareTupleQuery(aggregate)))
+								.containsExactlyInAnyOrderElementsOf(rows(expected.prepareTupleQuery(aggregate)));
+					}
+				}
+			}
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String bands = "SELECT ?s ?o WHERE { ?s <urn:score> ?o FILTER ((?o >= 100 && ?o < 116)"
+					+ " || (?o >= 8000 && ?o < 8017)) }";
+			var fresh = actual.prepareTupleQuery(bands);
+			try (var pinned = repo.getConnection()) {
+				pinned.begin(IsolationLevels.SNAPSHOT);
+				var old = pinned.prepareTupleQuery(bands);
+				var before = rows(old);
+				assertThat(before).hasSize(34);
+				for (var con : List.of(actual, expected)) {
+					con.add(vf.createIRI("urn:another"), p, vf.createLiteral(8000));
+				}
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				check(fresh, expected, bands, 35, "passFraction=" + (35.0 / 8194));
+				AdjacencyEngagementTestAccess.foldHead(store);
+				assertThat(rows(old)).containsExactlyInAnyOrderElementsOf(before);
+				assertThat(old.explain(Explanation.Level.Telemetry).toString())
+						.contains("passFraction=" + (34.0 / 8193));
+				pinned.commit();
+			}
+			check(fresh, expected, bands, 35, "passFraction=" + (35.0 / 8194));
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void promotedProbesWithGenerationEnabled(@TempDir File dir) {

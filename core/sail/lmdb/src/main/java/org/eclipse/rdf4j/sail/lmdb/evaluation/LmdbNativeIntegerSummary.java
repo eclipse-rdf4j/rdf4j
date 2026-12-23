@@ -570,7 +570,34 @@ final class LmdbNativeIntegerSummary {
 						&& first.s.hasSlot() && first.o.hasSlot()) {
 					incumbent = first.population.predicateRows();
 				}
-				int count = collectKeys(row, view, ranges, keys, incumbent, decimal);
+				// Disjoint integer preimages have additive quad ranks. Check the whole point budget
+				// before enumerating any keys, then reuse the ranks for probing or pricing the fused scan.
+				ObjectRangeCounts[] ranks = null;
+				if (!decimal && exceptions.length == 0 && ranges.size() > 1 && input instanceof FilterPlan single) {
+					ranks = new ObjectRangeCounts[ranges.size()];
+					long roots = 0;
+					long quads = 0;
+					for (int i = 0; i < ranks.length; i++) {
+						row.cancellation.check();
+						var part = view.objectRangeCounts(ranges.get(i));
+						if (part == null) {
+							return input;
+						}
+						ranks[i] = part;
+						roots = Math.addExact(roots, part.roots());
+						quads = Math.addExact(quads, part.quads());
+					}
+					if (roots > keys.length) {
+						long total = view.integerSummaryCount(false);
+						if (quads > 0 && quads < total) {
+							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerRangeBandsActual",
+									ranks.length);
+							return new FilterPlan(pattern, filter, mask, single.termKindFilter, (double) quads / total);
+						}
+						return input;
+					}
+				}
+				int count = collectKeys(row, view, ranges, keys, incumbent, decimal, ranks);
 				if (count < 0) {
 					return input;
 				}
@@ -599,13 +626,14 @@ final class LmdbNativeIntegerSummary {
 	}
 
 	private static int collectKeys(RowState row, NativeAdjacency view, List<LmdbKeyRange> ranges, long[] keys,
-			long incumbent, boolean decimal) {
+			long incumbent, boolean decimal, ObjectRangeCounts[] ranks) {
 		int count = 0;
 		long rows = 0;
-		for (var range : ranges) {
+		for (int band = 0; band < ranges.size(); band++) {
+			var range = ranges.get(band);
 			row.cancellation.check();
 			// Require bounded rank admission before asking for the merged key domain.
-			var part = view.objectRangeCounts(range);
+			var part = ranks == null ? view.objectRangeCounts(range) : ranks[band];
 			if (part == null || part.roots() > keys.length - count) {
 				return -1;
 			}

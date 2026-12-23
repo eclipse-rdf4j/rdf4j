@@ -188,6 +188,8 @@ final class FilterPlan implements SlotPlan {
 	private final long groupedReads;
 	/** Optional exact term-kind condition retained from the filter algebra for page-grain prefiltering. */
 	final LmdbNativeTermKindFilter termKindFilter;
+	/** Cost hint on an execution-local copy only. The original filter still runs on every surviving row. */
+	final double snapshotPassFraction;
 
 	FilterPlan(SlotPlan arg, NativeBooleanFilter filter, long filterMask) {
 		this(arg, filter, filterMask, null);
@@ -195,6 +197,12 @@ final class FilterPlan implements SlotPlan {
 
 	FilterPlan(SlotPlan arg, NativeBooleanFilter filter, long filterMask,
 			LmdbNativeTermKindFilter termKindFilter) {
+		this(arg, filter, filterMask, termKindFilter, Double.NaN);
+	}
+
+	FilterPlan(SlotPlan arg, NativeBooleanFilter filter, long filterMask,
+			LmdbNativeTermKindFilter termKindFilter, double snapshotPassFraction) {
+		this.snapshotPassFraction = snapshotPassFraction;
 		this.arg = arg;
 		this.filter = filter;
 		this.filterMask = filterMask;

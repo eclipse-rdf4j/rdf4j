@@ -141,7 +141,9 @@ final class LmdbNativeFilteredScanQuote {
 		SlotPlan input = plan;
 		double pass = elided ? 1D : Double.NaN;
 		while (input instanceof FilterPlan filter) {
-			pass = combine(pass, passFraction(filter.filter));
+			pass = combine(pass, Double.isFinite(filter.snapshotPassFraction)
+					? filter.snapshotPassFraction
+					: passFraction(filter.filter));
 			input = filter.arg;
 		}
 		if (input instanceof MultiJoinPlan join) {

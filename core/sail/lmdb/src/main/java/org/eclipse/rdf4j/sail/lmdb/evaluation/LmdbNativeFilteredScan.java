@@ -66,7 +66,9 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 					|| (filter.mask & ~pattern.producedMask) != 0L) {
 				return null;
 			}
-			double ratio = LmdbNativeFilteredScanQuote.passFraction(filter.filter);
+			double ratio = original instanceof FilterPlan single && single.arg == pattern
+					&& Double.isFinite(single.snapshotPassFraction) ? single.snapshotPassFraction
+							: LmdbNativeFilteredScanQuote.passFraction(filter.filter);
 			if (Double.isFinite(ratio)) {
 				pass *= ratio;
 			}
