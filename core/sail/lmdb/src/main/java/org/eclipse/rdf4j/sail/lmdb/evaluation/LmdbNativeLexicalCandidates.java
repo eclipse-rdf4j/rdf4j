@@ -156,7 +156,7 @@ final class LmdbNativeLexicalCandidates {
 		// Compare the incremental posting open with driving the fixed object and probing labels.
 		// Both alternatives still pay for the result rows. Leave uncertain cases to the existing
 		// posting path. The mean fanout is a price only and never excludes a binding.
-		boolean preferBoundLabels(RowState row) {
+		boolean preferBoundLabels(RowState row) throws IOException {
 			if (probe != Probe.JOIN || row.remainingDemand().bounded()) {
 				return false;
 			}
@@ -179,7 +179,38 @@ final class LmdbNativeLexicalCandidates {
 			double evaluations = checks * ((double) rows / subjects);
 			double filterCost = prior.coefficient(Feature.INTERPRETED_ROW)
 					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
-			return probes + evaluations * filterCost < startup;
+			if (probes + evaluations * filterCost >= startup) {
+				return false;
+			}
+			if (rows == subjects) {
+				return true;
+			}
+			// A rare type can select a subject with thousands of labels. Only inspect the
+			// tiny driver admitted above. Charge both this check and the eventual probes.
+			double cost = 2 * probes;
+			if (cost >= startup) {
+				return false;
+			}
+			try (var lookup = row.source.newProbe(row.cursorCancellation());
+					var selected = lookup.adjacency(check.p.constant, false)) {
+				if (selected == null) {
+					return false;
+				}
+				long handle = selected.find(check.o.constant);
+				if (handle <= 0 || selected.size(handle) != checks) {
+					return false;
+				}
+				for (int i = 0; i < checks; i++) {
+					row.cancellation.poll(i);
+					long subject = selected.neighborInContextSpan(handle, i);
+					long degree = row.source.exactDegree(labels.p.constant, subject, true).orElse(-1L);
+					cost += degree * filterCost;
+					if (degree < 0 || cost >= startup) {
+						return false;
+					}
+				}
+				return true;
+			}
 		}
 
 		static Start match(SlotPlan input) {

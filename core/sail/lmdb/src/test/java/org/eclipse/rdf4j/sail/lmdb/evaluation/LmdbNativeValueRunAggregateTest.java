@@ -50,6 +50,53 @@ class LmdbNativeValueRunAggregateTest {
 	@Test
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void pricesLabelsOfSelectedSubjectsUnderSkew(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var type = vf.createIRI("urn:type");
+			var hub = vf.createIRI("urn:hub");
+			var small = vf.createIRI("urn:i32768");
+			connection.begin();
+			for (int i = 0; i < 262144; i++) {
+				var subject = i < 32768 ? hub : vf.createIRI("urn:i" + i);
+				String prefix = i == 0 || i == 32768 ? "Helmet " : "other ";
+				connection.add(subject, label, vf.createLiteral(prefix + i, "en"));
+			}
+			connection.add(hub, type, vf.createIRI("urn:large"));
+			connection.add(small, type, vf.createIRI("urn:small"));
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = "SELECT ?item ?label WHERE { ?item <urn:type> <%s> . ?item <urn:label> ?label "
+					+ "FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
+			for (boolean large : List.of(true, false)) {
+				var select = connection.prepareTupleQuery(query.formatted(large ? "urn:large" : "urn:small"));
+				try (var rows = select.evaluate()) {
+					assertThat(rows.stream().toList()).singleElement().satisfies(row -> {
+						assertThat(row.getValue("item")).isEqualTo(large ? hub : small);
+						assertThat(row.getValue("label").stringValue()).isEqualTo(large ? "Helmet 0" : "Helmet 32768");
+					});
+				}
+				String plan = select.explain(Explanation.Level.Telemetry).toString();
+				if (large) {
+					assertThat(plan).contains("LEXICAL_CANDIDATES", "lexicalCandidateIdsActual=2");
+				} else {
+					assertThat(plan).containsPattern("rowsScannedActual: 2\\b").doesNotContain("LEXICAL_CANDIDATES");
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
