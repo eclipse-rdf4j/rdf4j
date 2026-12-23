@@ -12,6 +12,8 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
@@ -23,6 +25,7 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.CardinalityEstimate;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
@@ -38,6 +41,11 @@ final class LmdbStatementPatternCardinalitySource {
 	/** Keys the bounded exact walk may examine when settling a sampled zero (unknown is never collapsed to zero). */
 	static final long ZERO_ESCALATION_MAX_KEYS = 8_192L;
 
+	private static final int KEY_SAMPLE_MAX_ROWS = 1_024;
+	private static final int KEY_SAMPLE_LOOKUPS = 32;
+	private static final int KEY_SAMPLE_MIN_KEYS = 8;
+	/** Marks a sampled count in the key of the distinct cache, beside the component bits of the exact ones. */
+	private static final int KEY_SAMPLE_MASK = 1 << 8;
 	private static final int SHARED_CACHE_MAX_ENTRIES = 262_144;
 	private static final Map<SharedCardinalityKey, LmdbPlanningCardinality> SHARED_CARDINALITY_CACHE = new ConcurrentHashMap<>();
 	private static final Map<SharedExactCardinalityKey, Double> SHARED_EXACT_CARDINALITY_CACHE = new ConcurrentHashMap<>();
@@ -317,6 +325,122 @@ final class LmdbStatementPatternCardinalitySource {
 			return OptionalDouble.empty();
 		}
 		return estimateDistinctCursorSkip(pattern, Set.of(variableName), maximumPrefixes);
+	}
+
+	/**
+	 * Gives a variable that the prefix binds the number of its distinct values, where neither Frontier nor the
+	 * adjacency supplied one. Without it every row counts as a key of its own, and the pattern joins as if each key had
+	 * one row.
+	 */
+	BagEstimate withSampledKeys(StatementPattern pattern, Set<String> boundNames, BagEstimate resolved) {
+		BagEstimate result = resolved;
+		for (Var variable : new Var[] { pattern.getSubjectVar(), pattern.getObjectVar() }) {
+			String name = variable == null || variable.hasValue() ? null : variable.getName();
+			if (name == null || !boundNames.contains(name) || result.variable(name).sketch() != null
+					|| result.sketchRelation(Set.of(name)).isPresent()
+					|| result.finiteRelation(Set.of(name)).isPresent()) {
+				continue;
+			}
+			double keys = estimateDistinctFromSample(pattern, name).orElse(0.0d);
+			if (keys > 0.0d && keys < result.rows()) {
+				result = result.withSketchRelation(Set.of(name), new ExactDistinctCountSketch(keys, result.rows()));
+			}
+		}
+		return result;
+	}
+
+	/**
+	 * Distinct subjects or objects of a pattern, estimated from a small sample of its rows for a store that has no
+	 * statistics to ask: at most {@link #KEY_SAMPLE_MAX_ROWS} rows are read, and {@link #KEY_SAMPLE_LOOKUPS} of them
+	 * are looked up. A key of {@code c} rows is met {@code c} times as often as a key of one row, so the mean of
+	 * {@code 1 / c} over sampled rows is the number of keys per row, whichever index the rows come from. A pattern that
+	 * ends within the limit is counted. The rows come from the start of the range, so a store whose first keys differ
+	 * from the rest is misjudged. A sample of fewer than {@link #KEY_SAMPLE_MIN_KEYS} keys that hold less than half of
+	 * the rows says nothing: it may have met only the one large key that the range starts with.
+	 */
+	private OptionalDouble estimateDistinctFromSample(StatementPattern pattern, String variableName) {
+		if (pattern == null || tripleStore == null || variableName == null
+				|| pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || pattern.getContextVar() != null
+				|| repeatedComponentPairMask(pattern) != 0) {
+			return OptionalDouble.empty();
+		}
+		int component = isUnbound(pattern.getSubjectVar(), variableName) ? TripleStore.SUBJ_IDX
+				: isUnbound(pattern.getObjectVar(), variableName) ? TripleStore.OBJ_IDX : -1;
+		if (component < 0) {
+			return OptionalDouble.empty();
+		}
+		try {
+			long[] prefix = { resolveId(constantValue(pattern.getSubjectVar())),
+					resolveId(constantValue(pattern.getPredicateVar())),
+					resolveId(constantValue(pattern.getObjectVar())), LmdbValue.UNKNOWN_ID };
+			if (prefix[TripleStore.SUBJ_IDX] == Long.MIN_VALUE || prefix[TripleStore.PRED_IDX] == Long.MIN_VALUE
+					|| prefix[TripleStore.OBJ_IDX] == Long.MIN_VALUE) {
+				return OptionalDouble.of(0.0d);
+			}
+			long dataRevision = tripleStore.planningDataRevision();
+			SharedDistinctCardinalityKey key = new SharedDistinctCardinalityKey(tripleStoreIdentity, dataRevision,
+					prefix[TripleStore.SUBJ_IDX], prefix[TripleStore.PRED_IDX], prefix[TripleStore.OBJ_IDX],
+					prefix[TripleStore.CONTEXT_IDX], KEY_SAMPLE_MASK | 1 << component);
+			DistinctCardinalityProbe cached = SHARED_DISTINCT_CARDINALITY_CACHE.get(key);
+			if (cached != null) {
+				return cached.cardinality();
+			}
+			OptionalDouble sampled = sampleDistinct(prefix, component);
+			DistinctCardinalityProbe probe = sampled.isPresent()
+					? DistinctCardinalityProbe.complete(Math.round(sampled.getAsDouble()))
+					: DistinctCardinalityProbe.incomplete(KEY_SAMPLE_MAX_ROWS);
+			if (tripleStore.planningDataRevision() == dataRevision) {
+				cacheSharedDistinctCardinality(key, probe);
+			}
+			return probe.cardinality();
+		} catch (IOException e) {
+			return OptionalDouble.empty();
+		}
+	}
+
+	private OptionalDouble sampleDistinct(long[] prefix, int component) throws IOException {
+		// Both the sample and the lookups must be plain prefix reads: a component behind a gap in the index costs a
+		// walk
+		// over rows that do not match.
+		int bound = TripleIndex.boundMask(prefix[TripleStore.SUBJ_IDX], prefix[TripleStore.PRED_IDX],
+				prefix[TripleStore.OBJ_IDX], prefix[TripleStore.CONTEXT_IDX]);
+		int lookup = bound | 1 << component;
+		if (tripleStore.bestIndexPrefixMask(bound) != bound || tripleStore.bestIndexPrefixMask(lookup) != lookup) {
+			return OptionalDouble.empty();
+		}
+		long[] keys = new long[KEY_SAMPLE_MAX_ROWS];
+		int rows = tripleStore.sampleComponent(prefix[TripleStore.SUBJ_IDX], prefix[TripleStore.PRED_IDX],
+				prefix[TripleStore.OBJ_IDX], prefix[TripleStore.CONTEXT_IDX], component, keys);
+		if (rows < keys.length) {
+			return OptionalDouble.of(Arrays.stream(keys, 0, rows).distinct().count());
+		}
+		CardinalityEstimate population = tripleStore.planningCardinalityEstimate(prefix[TripleStore.SUBJ_IDX],
+				prefix[TripleStore.PRED_IDX], prefix[TripleStore.OBJ_IDX], prefix[TripleStore.CONTEXT_IDX]);
+		int stride = keys.length / KEY_SAMPLE_LOOKUPS;
+		Map<Long, Double> rowsByKey = new HashMap<>();
+		double keysPerRow = 0.0d;
+		for (int sample = 0; sample < KEY_SAMPLE_LOOKUPS; sample++) {
+			long value = keys[sample * stride];
+			Double rowsOfKey = rowsByKey.get(value);
+			if (rowsOfKey == null) {
+				long[] probe = prefix.clone();
+				probe[component] = value;
+				rowsOfKey = Math.max(1.0d, tripleStore.planningCardinalityEstimate(probe[TripleStore.SUBJ_IDX],
+						probe[TripleStore.PRED_IDX], probe[TripleStore.OBJ_IDX], probe[TripleStore.CONTEXT_IDX])
+						.entries());
+				rowsByKey.put(value, rowsOfKey);
+			}
+			keysPerRow += 1.0d / rowsOfKey / KEY_SAMPLE_LOOKUPS;
+		}
+		double sampledRows = rowsByKey.values().stream().mapToDouble(Double::doubleValue).sum();
+		if (rowsByKey.size() < KEY_SAMPLE_MIN_KEYS && sampledRows < population.entries() / 2.0d) {
+			return OptionalDouble.empty();
+		}
+		return OptionalDouble.of(Math.max(rowsByKey.size(), population.entries() * keysPerRow));
+	}
+
+	private static boolean isUnbound(Var variable, String name) {
+		return variable != null && !variable.hasValue() && name.equals(variable.getName());
 	}
 
 	private double estimate(StatementPattern pattern, boolean planning) {
