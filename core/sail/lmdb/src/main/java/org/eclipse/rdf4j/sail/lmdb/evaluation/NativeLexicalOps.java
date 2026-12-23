@@ -134,6 +134,19 @@ final class NativeLexicalOps {
 		return (((long) needle[start] << 42) | ((long) needle[start + 1] << 21) | needle[start + 2]) + 1;
 	}
 
+	// Row enumeration still needs positions when a weighted count is available. The count key
+	// packs 4–10 ASCII letters or digits in 60 bits. Tag 7 is disjoint from punctuation (6)
+	// and the shorter scalar keys below. Keep the high bit for STR coercion.
+	long rowMembershipKey(boolean str) {
+		if (pipeline == null && hasMandatoryTriples()) {
+			long key = countKey();
+			if (key != 0) {
+				return key | 0x1000_0000_0000_0000L | (str ? Long.MIN_VALUE : 0L);
+			}
+		}
+		return membershipKey(str);
+	}
+
 	// Membership is independent of the predicate's weighted character and trigram counts.
 	// Nonzero digits distinguish lengths and leading NULs. Four tags times (0x110001)^3 fits
 	// below the sign bit, which distinguishes STR coercion from literal-only evaluation.

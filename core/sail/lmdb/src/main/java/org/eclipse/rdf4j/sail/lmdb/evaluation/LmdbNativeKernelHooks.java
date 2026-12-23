@@ -430,6 +430,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		boolean reduceLengths = false;
 		NativeLexicalOps scan = null;
 		long membershipKey = 0;
+		long rowKey = 0;
 		LmdbNativeStructuralFilter.MaskTree tree = null;
 		if (filter >= 0) {
 			var hook = filters[filter];
@@ -447,6 +448,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				scan = single == null ? null : single.pageOperation();
 				if (scan != null) {
 					membershipKey = scan.membershipKey(single.str());
+					rowKey = membershipKey != 0 ? membershipKey : scan.rowMembershipKey(single.str());
 				}
 				tree = single == null ? null : single.tree();
 			}
@@ -496,11 +498,15 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				program.membership(tree, maskInputs, filters[filter].source.filter);
 			}
 		} else if (program != null && scan != null) {
-			if (membershipKey != 0) {
+			if (rowKey != 0) {
 				if (matchingRows == null && memory.tryReserve(160L)) {
 					matchingRows = new long[16];
 				}
-				program.membership(membershipKey, matchingRows);
+				if (membershipKey != 0) {
+					program.membership(membershipKey, matchingRows);
+				} else {
+					program.rowMembership(rowKey, matchingRows);
+				}
 			}
 			program.scan(scan, filter < 0 ? null : filters[filter].source.filter);
 			if (!adjacencyRequests[adjacency].bySubject) {

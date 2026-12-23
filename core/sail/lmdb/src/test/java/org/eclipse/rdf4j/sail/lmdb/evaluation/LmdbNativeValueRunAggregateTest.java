@@ -2032,6 +2032,10 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(NativeLexicalOps.before("x").membershipKey(str)).isZero();
 			assertThat(NativeLexicalOps.contains("").membershipKey(str)).isZero();
 			assertThat(NativeLexicalOps.contains("abcd").membershipKey(str)).isZero();
+			for (String needle : List.of("8020", "08020", "3RJ00", "3rj00", "0123456789")) {
+				assertThat(keys.add(NativeLexicalOps.contains(needle).rowMembershipKey(str))).as(needle).isTrue();
+			}
+			assertThat(NativeLexicalOps.contains("01234567890").rowMembershipKey(str)).isZero();
 			for (String needle : List.of(" / / / ", " – – ", " – –", " – – \0", "\0 – – ", "\u207f".repeat(7))) {
 				long key = NativeLexicalOps.contains(needle).membershipKey(str);
 				assertThat(key).as(needle).isNotZero();
@@ -2039,6 +2043,61 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			assertThat(NativeLexicalOps.contains(" / / / / ").membershipKey(str)).isZero();
 			assertThat(NativeLexicalOps.contains(" / 🐾 ").membershipKey(str)).isZero();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void reusesAlphanumericFilterPositionsAfterCompleteScans(String strategy, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:catalogue");
+			connection.begin();
+			for (int i = 0; i < 4097; i++) {
+				var label = vf.createLiteral("inventory " + i + (i % 5 == 0 ? " 08020 3RJ00" : " 8020"));
+				connection.add(vf.createIRI("urn:s" + i), p, label);
+				if (i % 4 == 0) {
+					connection.add(vf.createIRI("urn:other" + i), p, label);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String needle : List.of("08020", "8020", "3RJ00", "3rj00")) {
+				String query = "SELECT ?s ?o WHERE { ?s <urn:catalogue> ?o FILTER(CONTAINS(STR(?o),'" + needle
+						+ "')) }";
+				int expected = needle.equals("8020") ? 4097 + 1025 : needle.equals("3rj00") ? 0 : 820 + 205;
+				for (String suffix : List.of(" LIMIT 1", "")) {
+					var select = (SailTupleQuery) connection.prepareTupleQuery(query + suffix);
+					select.setIncludeInferred(false);
+					select.setLmdbResultCacheRequested(false);
+					if (suffix.isEmpty()) {
+						select.setForcedLmdbExecutionStrategy(strategy);
+					}
+					try (var rows = select.evaluate()) {
+						int seen = 0;
+						while (rows.hasNext()) {
+							assertThat(rows.next().getValue("o").stringValue()).contains(needle);
+							seen++;
+						}
+						assertThat(seen).isEqualTo(suffix.isEmpty() ? expected : Math.min(1, expected));
+					}
+					if (suffix.isEmpty()) {
+						assertThat(select.explain(Explanation.Level.Telemetry).toString()).as(needle)
+								.contains("lexicalMembershipPagesActual=")
+								.doesNotContain("nativeIrValueFilterEvaluationsActual=");
+					}
+				}
+			}
+		} finally {
+			repo.shutDown();
 		}
 	}
 

@@ -92,7 +92,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 	long singleKey() {
 		var operation = pageOperation();
-		return operation == null ? 0 : operation.membershipKey(str);
+		return operation == null ? 0 : operation.rowMembershipKey(str);
 	}
 
 	NativeLexicalOps pageOperation() {

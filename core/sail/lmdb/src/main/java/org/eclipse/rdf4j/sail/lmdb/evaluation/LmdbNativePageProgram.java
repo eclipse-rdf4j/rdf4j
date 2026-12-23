@@ -96,9 +96,17 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (candidates == null) {
 			return null;
 		}
-		// A pruned page cannot train a complete dictionary summary from its survivors.
+		// A pruned page cannot train complete membership or dictionary bounds from its survivors.
+		captureRows = 0;
 		learning = null;
 		return candidates.select(page, count);
+	}
+
+	private boolean rowOnly;
+
+	void rowMembership(long key, long[] scratch) {
+		membership(key, scratch);
+		rowOnly = true;
 	}
 
 	private long membershipAccepted;
@@ -190,7 +198,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
-		int hits = mask == null || scanFilter == null ? -1 : loadMatches(pageOrdinal, page.rowCount(), false);
+		int hits = rowOnly || mask == null || scanFilter == null ? -1
+				: loadMatches(pageOrdinal, page.rowCount(), false);
 		if (hits >= 0) {
 			int rows = page.rowCount();
 			long quads = page.quadCount();
@@ -224,7 +233,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (scan == null) {
 			return -1;
 		}
-		int rows = mask == null || scanFilter == null ? 0 : page.rowCount();
+		int rows = rowOnly || mask == null || scanFilter == null ? 0 : page.rowCount();
 		boolean learn = rows > 0 && rows <= mask.length * Long.SIZE;
 		if (learn) {
 			Arrays.fill(mask, 0, (rows + 63) >>> 6, 0L);
