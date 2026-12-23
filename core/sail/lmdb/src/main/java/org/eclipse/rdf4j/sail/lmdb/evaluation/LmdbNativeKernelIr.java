@@ -2952,12 +2952,18 @@ final class LmdbNativeKernelIr {
 
 		@Override
 		void produced(BitSet columns) {
+			BitSet arms = new BitSet();
 			for (Node node : left) {
-				node.produced(columns);
+				node.produced(arms);
 			}
 			for (Node node : right) {
-				node.produced(columns);
+				node.produced(arms);
 			}
+			// The arms use the problem columns as scratch storage; the caller's values are back on every exit.
+			for (int column : problemCols) {
+				arms.clear(column);
+			}
+			columns.or(arms);
 		}
 
 		@Override
