@@ -445,9 +445,29 @@ final class NativeGroupTable implements AutoCloseable {
 			}
 			break;
 		}
-		case TUPLE_COUNTS:
-			// the count fast path is only built by direct-add callers (allowCountFastPath)
-			throw new IllegalStateException("factorized aggregation over a counts-only table");
+		case TUPLE_COUNTS: {
+			// the tail writes its counts into an AggState; this mode has none per group, so one scratch state is reused
+			if (spareGroupState == null) {
+				spareGroupState = newGroupState();
+			}
+			if (tail.aggregate(row, spareGroupState)) {
+				int group = tuples.findOrInsert(row.slots, groupSlots, true, beforeGroupInsert);
+				int required = Math.multiplyExact(group + 1, aggregates.length);
+				if (required > tupleCounts.length) {
+					tupleCounts = Arrays.copyOf(tupleCounts, Math.max(required, tupleCounts.length << 1));
+				}
+				long[] contribution = spareGroupState.counts;
+				int offset = group * aggregates.length;
+				for (int i = 0; i < contribution.length; i++) {
+					tupleCounts[offset + i] = FactorizedTail.addCounts(tupleCounts[offset + i], contribution[i]);
+				}
+				Arrays.fill(contribution, 0L);
+			}
+			if (rowMetrics) {
+				primitiveCountRows++;
+			}
+			break;
+		}
 		}
 	}
 
