@@ -16,6 +16,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
@@ -23,6 +26,7 @@ import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleIRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.sail.SailConflictException;
@@ -165,6 +169,83 @@ class MemoryStoreTransactionSnapshotTest {
 			assertEquals(explicit + 1, count(reader, null, false), "explicit statements at " + level);
 			assertEquals(all + 2, count(reader, null, true), "all statements at " + level);
 			reader.rollback();
+		}
+	}
+
+	@Test
+	void otherConnectionsNeverReadHalfOfACommit() {
+		for (IsolationLevel level : List.of(IsolationLevels.READ_COMMITTED, IsolationLevels.SNAPSHOT,
+				IsolationLevels.SERIALIZABLE)) {
+			int before = count(reader, null, true);
+			AtomicBoolean committing = new AtomicBoolean();
+			Set<Integer> seen = new TreeSet<>();
+			// The commit writes one of the statements after the other, and looks up their values as it does.
+			Runnable read = () -> {
+				if (committing.compareAndSet(true, false)) {
+					seen.add(count(reader, null, true));
+					committing.set(true);
+				}
+			};
+			writer.begin(level);
+			writer.addStatement(OTHER, RDF.TYPE, new ObservedIRI("urn:snapshot:explicit-" + level, read));
+			writer.addInferredStatement(OTHER, RDF.TYPE, new ObservedIRI("urn:snapshot:inferred-" + level, read));
+			writer.prepare();
+			committing.set(true);
+			writer.commit();
+			committing.set(false);
+
+			assertEquals(Set.of(before), seen, "statements that a reader sees during a commit at " + level);
+			assertEquals(before + 2, count(reader, null, true), "statements after a commit at " + level);
+		}
+	}
+
+	@Test
+	void changesOfOneKindAreVisibleAfterAnotherTransactionEndedBetweenPrepareAndCommit() {
+		for (boolean inferred : new boolean[] { false, true }) {
+			IRI type = inferred ? INFERRED : EXPLICIT;
+			// A reader that validates what it read advances the version of the store when it commits.
+			reader.begin(IsolationLevels.SERIALIZABLE);
+			assertEquals(0, count(reader, OTHER, true));
+
+			writer.begin(IsolationLevels.SERIALIZABLE);
+			assertEquals(0, count(writer, OTHER, true));
+			if (inferred) {
+				writer.addInferredStatement(OTHER, RDF.TYPE, type);
+			} else {
+				writer.addStatement(OTHER, RDF.TYPE, type);
+			}
+			reader.prepare();
+			writer.prepare();
+			reader.commit();
+			writer.commit();
+
+			assertEquals(1, count(reader, OTHER, true), "added statements of type " + type);
+			writer.begin();
+			if (inferred) {
+				writer.removeInferredStatement(OTHER, RDF.TYPE, type);
+			} else {
+				writer.removeStatements(OTHER, RDF.TYPE, type);
+			}
+			writer.commit();
+			assertEquals(0, count(reader, OTHER, true), "statements of type " + type + " after their removal");
+		}
+	}
+
+	private static final class ObservedIRI extends SimpleIRI {
+		private static final long serialVersionUID = 1L;
+		private final transient Runnable onUse;
+
+		private ObservedIRI(String iri, Runnable onUse) {
+			super(iri);
+			this.onUse = onUse;
+		}
+
+		@Override
+		public String getNamespace() {
+			if (onUse != null) {
+				onUse.run();
+			}
+			return super.getNamespace();
 		}
 	}
 

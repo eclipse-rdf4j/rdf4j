@@ -89,7 +89,7 @@ public class MemoryStoreConnection extends SailSourceConnection implements Threa
 	@Override
 	protected void commitInternal() throws SailException {
 		try {
-			super.commitInternal();
+			transactionSources.commitTogether(super::commitInternal);
 		} finally {
 			transactionSources.endTransaction();
 		}

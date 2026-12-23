@@ -169,6 +169,10 @@ class MemorySailStore implements SailStore {
 
 	private static final class MutationOwner {
 		boolean cancelled;
+		/** Whether the flushes of both sources belong to one commit, which other readers must see as a whole. */
+		boolean committing;
+		/** The version that the flushes of a commit reached, not yet visible to other readers. */
+		int flushedVersion;
 	}
 
 	private static class OwnedSegment {
@@ -218,6 +222,11 @@ class MemorySailStore implements SailStore {
 			super.finish(completed);
 			originals.clear();
 		}
+	}
+
+	/** Caller holds the registry guard. */
+	private void publishFlushedVersion(MutationOwner owner) {
+		currentSnapshot = Math.max(currentSnapshot, owner.flushedVersion);
 	}
 
 	/** Caller owns the transaction lock and registry guard; no live sink can mutate an abandoned segment. */
@@ -377,6 +386,25 @@ class MemorySailStore implements SailStore {
 			if (version != null) {
 				version.end();
 				version = null;
+			}
+		}
+
+		/**
+		 * Runs a commit that flushes the explicit and the inferred changes one after the other, and makes them visible
+		 * together, when the last sink of the transaction gives up the write lock.
+		 */
+		void commitTogether(Runnable commit) {
+			MutationOwner committer = owner;
+			synchronized (preparedSinks) {
+				committer.committing = true;
+			}
+			try {
+				commit.run();
+			} finally {
+				synchronized (preparedSinks) {
+					committer.committing = false;
+					publishFlushedVersion(committer);
+				}
 			}
 		}
 
@@ -975,7 +1003,7 @@ class MemorySailStore implements SailStore {
 							|| namespaces != null && namespaces.state == SegmentState.PENDING;
 					if (pending && mutationSegment != null && mutationSegment.owner == writeOwner) {
 						invalidateCache();
-						currentSnapshot = mutationSegment.snapshot;
+						advanceTo(mutationSegment.snapshot);
 						flushedSnapshot = mutationSegment.snapshot;
 						requireCleanup |= !mutationSegment.deprecations.isEmpty();
 						// Only published statements admit their blank nodes as stored; an abandoned segment never does.
@@ -991,7 +1019,7 @@ class MemorySailStore implements SailStore {
 						flushedSnapshot = segment.snapshot;
 					} else if (mutationSegment == null) {
 						// Preserve empty preparation's snapshot boundary without publishing another sink's rows.
-						currentSnapshot = Math.max(currentSnapshot, nextSnapshot);
+						advanceTo(Math.max(currentSnapshot, nextSnapshot));
 					}
 					if (pending && namespaceSegment != null && namespaceSegment.owner == writeOwner) {
 						namespaceSegment.finish(SegmentState.COMMITTED);
@@ -1005,6 +1033,28 @@ class MemorySailStore implements SailStore {
 					scheduleSnapshotCleanup();
 					requireCleanup = false;
 				}
+			}
+		}
+
+		/** Caller holds the registry guard. */
+		private void advanceTo(int version) {
+			if (writeOwner.committing) {
+				// A source without changes may have prepared at an older version than the one that has them.
+				writeOwner.flushedVersion = Math.max(writeOwner.flushedVersion, version);
+			} else {
+				currentSnapshot = version;
+			}
+		}
+
+		/** Caller holds the registry guard and, unless this sink never took it, still the write lock. */
+		private void publishCommitOfLastSink() {
+			if (writeOwner.committing) {
+				for (MemorySailSink sink : preparedSinks.keySet()) {
+					if (sink != this && sink.writeOwner == writeOwner) {
+						return;
+					}
+				}
+				publishFlushedVersion(writeOwner);
 			}
 		}
 
@@ -1062,6 +1112,7 @@ class MemorySailStore implements SailStore {
 							failure.addSuppressed(namespaceFailure);
 						}
 					}
+					publishCommitOfLastSink();
 				}
 			} catch (RuntimeException | Error undoFailure) {
 				failure = undoFailure;
