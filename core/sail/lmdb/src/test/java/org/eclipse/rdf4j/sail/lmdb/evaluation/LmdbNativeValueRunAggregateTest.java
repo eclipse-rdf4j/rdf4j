@@ -19,6 +19,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.function.IntPredicate;
@@ -128,7 +129,16 @@ class LmdbNativeValueRunAggregateTest {
 			connection.begin();
 			for (int i = 0; i < 262144; i++) {
 				var subject = vf.createIRI("urn:i" + i);
-				String prefix = i == 0 ? "Helmet rare " : i % 8 == 0 ? "Helmet " : "other ";
+				String prefix = i == 0 ? "Helmet rare "
+						: i % 2048 == 128 ? "Helmet narrow "
+								: i % 8 == 0 ? "Helmet " : "other ";
+				if (i >= 64 && i < 2112) {
+					var member = vf.createIRI("urn:member");
+					connection.add(subject, member, company);
+					if (repeatedGraphs && i == 128) {
+						connection.add(subject, member, company, graph);
+					}
+				}
 				var value = vf.createLiteral(prefix + i, "en");
 				connection.add(subject, label, value);
 				if (repeatedGraphs && i % 4 == 0) {
@@ -164,6 +174,39 @@ class LmdbNativeValueRunAggregateTest {
 									: List.of("Helmet rare 0"));
 				}
 				assertThat(labels.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("lexicalCandidateScansActual=", "lexicalCandidateIdsActual=");
+				assertThat(refused.usedBytes()).isZero();
+			} finally {
+				LmdbNativeHashJoin.queryMemoryOverride = previous;
+			}
+			String joined = query.replace("urn:type", "urn:member");
+			var frequent = connection.prepareTupleQuery(joined.formatted("helmet"));
+			assertThat(frequent.explain(Explanation.Level.Optimized).toString())
+					.contains("nestedLoop(lexical)", "at most 32768 candidate")
+					.doesNotContain("Would select now: nestedLoop(lexical)", "nestedLoop (direct)");
+			try (var rows = frequent.evaluate()) {
+				assertThat(rows.stream().count()).isEqualTo(repeatedGraphs ? 514 : 256);
+			}
+			assertThat(frequent.explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=");
+			var selective = connection.prepareTupleQuery(joined.formatted("narrow"));
+			assertThat(selective.explain(Explanation.Level.Optimized).toString())
+					.contains("Would select now: nestedLoop(lexical) (direct)", "at most 128 candidate",
+							"bound subject probes");
+			try (var rows = selective.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
+						.containsExactlyElementsOf(Collections.nCopies(repeatedGraphs ? 4 : 1, "Helmet narrow 128"));
+			}
+			assertThat(selective.explain(Explanation.Level.Telemetry).toString())
+					.contains("LEXICAL_CANDIDATES", "lexicalCandidateIdsActual=128");
+			LmdbNativeHashJoin.queryMemoryOverride = refused;
+			try {
+				try (var rows = selective.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
+							.containsExactlyElementsOf(
+									Collections.nCopies(repeatedGraphs ? 4 : 1, "Helmet narrow 128"));
+				}
+				assertThat(selective.explain(Explanation.Level.Telemetry).toString())
 						.doesNotContain("lexicalCandidateScansActual=", "lexicalCandidateIdsActual=");
 				assertThat(refused.usedBytes()).isZero();
 			} finally {

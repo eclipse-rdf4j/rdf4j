@@ -1862,6 +1862,23 @@ final class LmdbNativeKernelExecution {
 		}
 	}
 
+	// An assigned access path still needs hook memory before the first row.
+	// Only a clean reservation refusal here can safely return to the proposal ladder.
+	private static LmdbNativeKernelHooks tryOpenRowHooks(RowState row, LmdbNativeKernelBindings bindings) {
+		try {
+			return new LmdbNativeKernelHooks(row, bindings);
+		} catch (LmdbNativeKernelPartitions.ParallelKernelDecline refusal) {
+			if (!refusal.memoryRefusal || refusal.getSuppressed().length != 0) {
+				throw refusal;
+			}
+			DECLINED.incrementAndGet();
+			if (row.runtimePlan != null) {
+				row.runtimePlan.janinoDeclined(refusal.getMessage());
+			}
+			return null;
+		}
+	}
+
 	private static RowCursor tryOpenRowsAttempt(SlotPlan arg, RowState row, TupleExpr originalExpr, boolean preferScans,
 			int[] distinctSlots, OrderedMods ordered, Set<Long> scanPredicates,
 			boolean scanVariablePredicates, ParallelExecution parallelExecution, KernelTier requestedTier,
@@ -2119,7 +2136,10 @@ final class LmdbNativeKernelExecution {
 			LmdbNativeLexicalCandidates.SubjectRestriction restriction = null;
 			if (parallelExecution == ParallelExecution.DISABLE && needsHooks
 					&& lowered.bindings.keyDomains.length == 1) {
-				hooks = new LmdbNativeKernelHooks(row, lowered.bindings);
+				hooks = tryOpenRowHooks(row, lowered.bindings);
+				if (hooks == null) {
+					return null;
+				}
 				restriction = hooks.restrictLexicalJoin(lowered.kernel, 1, probe, row);
 			}
 			LmdbNativeKernelBindings.BoundDomains domains = lowered.bindings.bindDomains(probe, row, route,
@@ -2165,7 +2185,10 @@ final class LmdbNativeKernelExecution {
 			}
 
 			if (hooks == null && needsHooks) {
-				hooks = new LmdbNativeKernelHooks(row, lowered.bindings);
+				hooks = tryOpenRowHooks(row, lowered.bindings);
+				if (hooks == null) {
+					return null;
+				}
 				restriction = hooks.restrictLexicalJoin(lowered.kernel, domains.count(), probe, row);
 			}
 			if (restriction != null) {

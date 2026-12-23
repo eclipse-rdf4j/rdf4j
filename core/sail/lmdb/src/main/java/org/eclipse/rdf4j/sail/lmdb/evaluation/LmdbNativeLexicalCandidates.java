@@ -151,7 +151,7 @@ final class LmdbNativeLexicalCandidates {
 		EXISTS
 	}
 
-	record Offer(Start start, LmdbNativeCostQuote quote, long ids) {
+	record Offer(Start start, LmdbNativeCostQuote quote, long ids, boolean preferDirect) {
 		static final String TAG = "nestedLoop(lexical)";
 	}
 
@@ -258,7 +258,7 @@ final class LmdbNativeLexicalCandidates {
 
 		// Price the posting driver before opening it. Only the array path sorts all inputs up front.
 		Offer offer(RowState row) {
-			if (probe != Probe.NONE || row.remainingDemand().bounded()
+			if ((probe != Probe.NONE && probe != Probe.JOIN) || row.remainingDemand().bounded()
 					|| !LmdbNativePageFilterCursor.eligible(labels, filter, mask, row)
 					|| mask != (1L << labels.o.slot)) {
 				return null;
@@ -274,6 +274,12 @@ final class LmdbNativeLexicalCandidates {
 				return null;
 			}
 			long ids = profile.maximumIds();
+			// Preserve runtime degree checks for tiny correlated inputs, the direct
+			// empty/singleton route and the existing mandatory-read dominance test.
+			if (probe == Probe.JOIN && (ids <= 1 || check.population.objectDegree() <= 0
+					|| startup(row) != null || preferBoundTraversal(row, profile.minimumReads()))) {
+				return null;
+			}
 			long statements = labels.population.predicateRows();
 			long objects = row.source.adjacencyKeyDomainCardinality(labels.p.constant, false).orElse(0);
 			if (statements <= 0 || objects <= 0 || objects > statements) {
@@ -293,9 +299,35 @@ final class LmdbNativeLexicalCandidates {
 					.add(Feature.ADJACENCY_PROBE, 0, ids, ids)
 					.add(Feature.INTERPRETED_ROW, 0, ids, ids)
 					.add(NativeScalarCosts.additionalFilter(filter).scale(ids))
-					.add(Feature.SCANNED_ROW, 0, rows, high)
-					.add(Feature.OUTPUT_MATERIALIZATION, 0, rows, high);
-			return new Offer(this, new LmdbNativeCostQuote(setup.build(), work.build(), rows, false, false), ids);
+					.add(Feature.SCANNED_ROW, 0, rows, high);
+			double boundCost = 0;
+			if (probe == Probe.JOIN) {
+				long subjects = row.source.adjacencyKeyDomainCardinality(labels.p.constant, true).orElse(0);
+				if (subjects <= 0 || subjects > statements) {
+					return null;
+				}
+				long checks = check.population.objectDegree();
+				// Use the same mean fanout as startup, but compare the full posting
+				// price against only the bound probes and their filter evaluations.
+				var prior = LmdbNativeStaticPrior.DEFAULT;
+				boundCost = (1D + checks) * prior.coefficient(Feature.ADJACENCY_PROBE)
+						+ checks * ((double) statements / subjects) * (prior.coefficient(Feature.INTERPRETED_ROW)
+								+ prior.expected(NativeScalarCosts.additionalFilter(filter)));
+				// Budget the optional early rejection and the mandatory join independently.
+				// The latter can multiply a label when the fixed object occurs in multiple graphs.
+				if (checks < subjects) {
+					work.add(Feature.ADJACENCY_PROBE, 0, ids, ids);
+				}
+				work.add(Feature.ADJACENCY_PROBE, 0, rows, high);
+				rows *= (double) checks / subjects;
+				high *= checks;
+			}
+			work.add(Feature.OUTPUT_MATERIALIZATION, 0, rows, high);
+			var quote = new LmdbNativeCostQuote(setup.build(), work.build(), rows, false, false);
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			boolean direct = boundCost > 0
+					&& prior.expected(quote.startup()) + prior.expected(quote.streaming()) < boundCost;
+			return new Offer(this, quote, ids, direct);
 		}
 
 		// Only immutable metadata is available to Optimized explain. Never bind a subject
