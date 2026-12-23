@@ -1142,6 +1142,12 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 	protected QueryEvaluationStep prepareNJoin(NJoin join, QueryEvaluationContext context)
 			throws QueryEvaluationException {
 
+		// The join optimizer replaces joins with an empty operand. It does not see an operand that was inside a filter
+		// then, or that belongs to a path.
+		if (join.getArgs().stream().anyMatch(EmptyResult.class::isInstance)) {
+			return bindings -> new EmptyIteration<>();
+		}
+
 		QueryEvaluationStep resultProvider = precompile(join.getArg(0), context);
 
 		ControlledWorkerScheduler<BindingSet> joinScheduler = federationContext.getManager().getJoinScheduler();
