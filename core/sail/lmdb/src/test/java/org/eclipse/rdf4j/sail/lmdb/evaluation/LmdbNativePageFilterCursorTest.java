@@ -372,6 +372,79 @@ final class LmdbNativePageFilterCursorTest {
 	}
 
 	@Test
+	void sharedPostingIsSnapshotBoundWithPrivateMasksAndOneOwner() {
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		when(metadata.largestIncomingPredicate()).thenReturn(OptionalLong.of(55));
+		assertThat(LmdbNativeLexicalCandidates.SharedPosting.create(row)).isNull();
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		var planes = mock(NativeLmdbQuerySource.WildcardAdjacency.class);
+		var view = mock(NativeAdjacency.class);
+		when(planes.predicateAt(0)).thenReturn(55L);
+		when(planes.lexicalPlane()).thenReturn(view);
+		when(view.keyCount()).thenReturn(1024L);
+		when(metadata.lexicalPostings(eq(55L), any(), eq(false)))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(1, 0, 1, 0, 0));
+		when(view.lexicalCandidates("helmet", false)).thenThrow(new CancellationException())
+				.thenReturn(new long[] { 2 }, new long[] { 3 });
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowAt(0)).thenReturn(2L, 3L);
+		var recipe = new LmdbNativeStringMatcher.Recipe("helmet", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.NONE);
+		var worker = mock(KernelRuntime.MemoryAccount.class);
+		long window = LmdbNativeLexicalCandidates.PageCandidates.WINDOW_BYTES;
+		long full = LmdbNativeLexicalCandidates.PageCandidates.BYTES;
+		when(worker.tryReserve(window)).thenReturn(true, true, false);
+		when(worker.tryReserve(full)).thenReturn(true);
+		try (var shared = LmdbNativeLexicalCandidates.SharedPosting.create(row)) {
+			try (var cancelled = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, recipe, row, worker,
+					shared)) {
+				assertThatThrownBy(() -> cancelled.candidateRows(page, 1)).isInstanceOf(CancellationException.class);
+				assertThat(ledger.usedBytes()).isZero();
+			}
+			try (var first = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, recipe, row, worker, shared);
+					var second = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, recipe, row, worker,
+							shared);
+					var refused = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, recipe, row, worker,
+							shared)) {
+				var mask = first.candidateRows(page, 1);
+				assertThat(second.candidateRows(page, 1)[0]).isZero();
+				assertThat(mask[0]).isOne();
+				assertThat(refused.candidateRows(page, 1)).isNull();
+			}
+			var other = new LmdbNativeStringMatcher.Recipe("bergen", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
+					LmdbNativeStringMatcher.CaseMode.NONE);
+			try (var different = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, other, row, worker,
+					shared)) {
+				assertThat(different.candidateRows(page, 1)).isNull();
+			}
+			verify(worker, times(3)).tryReserve(window);
+			verify(worker, times(2)).release(window);
+			assertThat(ledger.usedBytes()).isEqualTo(full);
+			verify(view, times(2)).lexicalCandidates("helmet", false);
+			when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+			try (var changed = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, recipe, row, worker,
+					shared)) {
+				assertThat(changed.candidateRows(page, 1)[0]).isOne();
+			}
+			verify(worker).release(full);
+			verify(view, times(3)).lexicalCandidates("helmet", false);
+		}
+		assertThat(ledger.usedBytes()).isZero();
+		ledger.close();
+		try (var shared = LmdbNativeLexicalCandidates.SharedPosting.create(row);
+				var refused = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, recipe, row, worker, shared)) {
+			assertThat(refused.candidateRows(page, 1)).isNull();
+		}
+		verify(view, times(3)).lexicalCandidates("helmet", false);
+	}
+
+	@Test
 	void wildcardCandidatesReleaseBeforeChangingPlanes() {
 		var layout = new NativeSlotLayout(Map.of("o", 0), null);
 		layout.freeze(List.of("o"));

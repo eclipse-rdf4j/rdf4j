@@ -2430,6 +2430,9 @@ final class LmdbNativeParallelKernelAggregate {
 		PartitionedGroups groups = null;
 		CompletedRanges completed = null;
 		LmdbNativeKernelHooks mergeHooks = null;
+		var sharedPosting = rootWildcard >= 0 && lowered.bindings.filterHooks.length > 0
+				? LmdbNativeLexicalCandidates.SharedPosting.create(row)
+				: null;
 		OrderedCollector orderedCollector = null;
 		Throwable primaryFailure = null;
 		List<BindingSet> retainedResults = null;
@@ -2498,7 +2501,7 @@ final class LmdbNativeParallelKernelAggregate {
 										ranges, taskQueue, kernelFactory, morselFactory, failure, peerStop, worker,
 										telemetry,
 										row.memoryScope, memory, workerKernel.stride(), collector, exchange,
-										workerCompletion, donation);
+										workerCompletion, donation, sharedPosting);
 								return null;
 							});
 							if (failure.get() == null && !peerStop.get()) {
@@ -2526,6 +2529,10 @@ final class LmdbNativeParallelKernelAggregate {
 					emitter, submissionFailure, failure, peerStop);
 			if (firstProblem != null) {
 				return recoverOrRethrow(firstProblem, emitter.explainTarget, true);
+			}
+			// No cursor survives drainWorkers. Return the posting budget before the merge starts.
+			if (sharedPosting != null) {
+				sharedPosting.close();
 			}
 			telemetry.beginMerge();
 			closeWorkerMemories(workerMemory);
@@ -2607,6 +2614,7 @@ final class LmdbNativeParallelKernelAggregate {
 			throw problem;
 		} finally {
 			Throwable cleanupFailure = null;
+			cleanupFailure = KernelRuntime.closeResource(sharedPosting, cleanupFailure);
 			cleanupFailure = KernelRuntime.closeResource(orderedCollector, cleanupFailure);
 			if (mergeHooks != null) {
 				try {
@@ -3089,7 +3097,8 @@ final class LmdbNativeParallelKernelAggregate {
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
 			AtomicReference<Throwable> failure, AtomicBoolean peerStop, int worker, ParallelTelemetry telemetry,
 			LmdbNativeQueryMemoryScope memoryScope, PartialMemory memory, int stride, OrderedCollector collector,
-			PartialExchange exchange, CompletedRanges completion, KeyWindows donation)
+			PartialExchange exchange, CompletedRanges completion, KeyWindows donation,
+			LmdbNativeLexicalCandidates.SharedPosting sharedPosting)
 			throws IOException, InterruptedException {
 		var physical = lowered.trace == null ? null : lowered.trace.worker(worker);
 		boolean completeRanges = completion != null;
@@ -3228,6 +3237,7 @@ final class LmdbNativeParallelKernelAggregate {
 										cancellationPoll)
 								: null;
 						if (hooks != null) {
+							hooks.sharedPosting = sharedPosting;
 							// Worker-side MIN/MAX winners must order under the consumer's strict/extended mode too.
 							hooks.orderComparatorStrict(lowered.strictOrderCompare);
 						}

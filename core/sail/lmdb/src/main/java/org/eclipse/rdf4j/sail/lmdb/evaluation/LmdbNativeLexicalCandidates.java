@@ -135,17 +135,90 @@ final class LmdbNativeLexicalCandidates {
 		}
 	}
 
+	/** Owned by one parallel evaluation until all its workers have joined. Never retain a borrowed plane. */
+	static final class SharedPosting implements AutoCloseable {
+		private final NativeLmdbQuerySource.SnapshotScope scope;
+		private final long predicate;
+		private final LmdbNativeQueryMemoryScope memory;
+		private Reservation reservation;
+		private Recipe recipe;
+		private PageCandidates loaded;
+
+		static SharedPosting create(RowState row) {
+			var metadata = row.source.accessMetadata();
+			var scope = metadata == null ? null : metadata.scope();
+			if (scope == null) {
+				return null;
+			}
+			// A large plane is likely to span several ranges. Keep the retained cost independent of fanout.
+			var largest = metadata.largestIncomingPredicate();
+			return largest.isPresent() ? new SharedPosting(scope, largest.getAsLong(), row.memoryScope) : null;
+		}
+
+		private SharedPosting(NativeLmdbQuerySource.SnapshotScope scope, long predicate,
+				LmdbNativeQueryMemoryScope memory) {
+			this.scope = scope;
+			this.predicate = predicate;
+			this.memory = memory;
+		}
+
+		private synchronized PageCandidates borrow(NativeAdjacency view, Recipe requested, RowState row,
+				KernelRuntime.MemoryAccount worker) {
+			row.cursorCancellation().checkpointNow();
+			if (loaded == null) {
+				var claim = memory.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(PageCandidates.BYTES);
+				if (claim == null) {
+					return null;
+				}
+				try {
+					loaded = PageCandidates.load(view, predicate, requested, row);
+					if (loaded == null) {
+						return null;
+					}
+					reservation = claim;
+					recipe = requested;
+				} finally {
+					if (loaded == null) {
+						claim.close();
+					}
+				}
+			}
+			if (recipe.mode() != requested.mode() || recipe.kind() != requested.kind()
+					|| !recipe.needle().equals(requested.needle())) {
+				return null;
+			}
+			// Only the sorted IDs (or rejection bits) are immutable. Each window writes its own mask and counters.
+			return worker.tryReserve(PageCandidates.WINDOW_BYTES) ? new PageCandidates(loaded) : null;
+		}
+
+		@Override
+		public void close() {
+			if (reservation != null) {
+				loaded = null;
+				reservation.close();
+				reservation = null;
+			}
+		}
+	}
+
 	/** Retain at most one complete predicate mask, even when the scan visits thousands of predicates. */
 	static final class WildcardCandidates implements KernelHooks.PageProgram {
 		private final NativeLmdbQuerySource.WildcardAdjacency wildcard;
 		private final Recipe recipe;
 		private final RowState row;
 		private final KernelRuntime.MemoryAccount memory;
+		private final SharedPosting shared;
 		private int ordinal = -1;
 		private PageCandidates candidates;
 
 		WildcardCandidates(NativeLmdbQuerySource.WildcardAdjacency wildcard, Recipe recipe, RowState row,
 				KernelRuntime.MemoryAccount memory) {
+			this(wildcard, recipe, row, memory, null);
+		}
+
+		WildcardCandidates(NativeLmdbQuerySource.WildcardAdjacency wildcard, Recipe recipe, RowState row,
+				KernelRuntime.MemoryAccount memory, SharedPosting shared) {
+			this.shared = shared;
 			this.wildcard = wildcard;
 			this.recipe = recipe;
 			this.row = row;
@@ -170,7 +243,12 @@ final class LmdbNativeLexicalCandidates {
 					var cost = metadata.lexicalPostings(predicate, recipe.needle(), recipe.mode() == CaseMode.LOWER);
 					if (cost != null && cost.maximumIds() < view.keyCount()
 							&& (!row.remainingDemand().bounded() || cost.minimumReads() == 0)) {
-						candidates = PageCandidates.open(view, predicate, recipe, row, memory);
+						if (shared != null && predicate == shared.predicate && metadata.scope() == shared.scope
+								&& cost.maximumIds() <= PageCandidates.CAPACITY) {
+							candidates = shared.borrow(view, recipe, row, memory);
+						} else {
+							candidates = PageCandidates.open(view, predicate, recipe, row, memory);
+						}
 					}
 				}
 			}
@@ -184,8 +262,9 @@ final class LmdbNativeLexicalCandidates {
 
 		private void release() {
 			if (candidates != null) {
+				long charge = candidates.charge;
 				candidates = null;
-				memory.release(PageCandidates.BYTES);
+				memory.release(charge);
 			}
 		}
 
@@ -199,35 +278,53 @@ final class LmdbNativeLexicalCandidates {
 	static final class PageCandidates {
 		private static final int CAPACITY = 4 * LIMIT;
 		static final long BYTES = WORKSPACE_BYTES + (long) CAPACITY * Long.BYTES + 512;
-		private final long[] ids = new long[CAPACITY];
+		static final long WINDOW_BYTES = 256;
+		private final long charge;
+		private final long[] ids;
 		private final long[] mask = new long[16];
 		private int size;
 		private boolean rejectionOnly;
 		private long rejected;
+
+		private PageCandidates() {
+			charge = BYTES;
+			ids = new long[CAPACITY];
+		}
+
+		private PageCandidates(PageCandidates loaded) {
+			charge = WINDOW_BYTES;
+			ids = loaded.ids;
+			size = loaded.size;
+			rejectionOnly = loaded.rejectionOnly;
+		}
 
 		static PageCandidates open(NativeAdjacency view, long predicate, Recipe recipe, RowState row,
 				KernelRuntime.MemoryAccount memory) {
 			if (!memory.tryReserve(BYTES)) {
 				return null;
 			}
-			boolean retained = false;
+			PageCandidates result = null;
 			try {
-				var result = new PageCandidates();
-				if (!result.read(view, predicate, recipe, row)) {
-					return null;
-				}
-				if (!result.rejectionOnly) {
-					Arrays.sort(result.ids, 0, result.size);
-					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
-					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", result.size);
-				}
-				retained = true;
+				result = load(view, predicate, recipe, row);
 				return result;
 			} finally {
-				if (!retained) {
+				if (result == null) {
 					memory.release(BYTES);
 				}
 			}
+		}
+
+		private static PageCandidates load(NativeAdjacency view, long predicate, Recipe recipe, RowState row) {
+			var result = new PageCandidates();
+			if (!result.read(view, predicate, recipe, row)) {
+				return null;
+			}
+			if (!result.rejectionOnly) {
+				Arrays.sort(result.ids, 0, result.size);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", result.size);
+			}
+			return result;
 		}
 
 		private boolean read(NativeAdjacency view, long predicate, Recipe recipe, RowState row) {

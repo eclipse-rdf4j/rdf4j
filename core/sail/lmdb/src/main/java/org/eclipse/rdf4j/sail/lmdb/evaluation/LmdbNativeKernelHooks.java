@@ -89,6 +89,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final MaskedFilter[] residuals;
 	private final ValueComparator comparator;
 	private final HookMemory memory;
+	LmdbNativeLexicalCandidates.SharedPosting sharedPosting;
 	private long stringExtremaIncumbentId;
 	private int stringExtremaIncumbentPosition;
 	private long stringExtremaIncumbentBytes;
@@ -415,7 +416,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0]);
 		return recipe == null ? null
-				: new LmdbNativeLexicalCandidates.WildcardCandidates(view, recipe, scratch, memory);
+				: new LmdbNativeLexicalCandidates.WildcardCandidates(view, recipe, scratch, memory, sharedPosting);
 	}
 
 	@Override

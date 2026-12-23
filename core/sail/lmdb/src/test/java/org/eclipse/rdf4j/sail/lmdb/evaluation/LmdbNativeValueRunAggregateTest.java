@@ -195,8 +195,22 @@ class LmdbNativeValueRunAggregateTest {
 					}
 					assertThat(aggregate.explain(Explanation.Level.Telemetry).toString())
 							.as("%s grouped=%s", strategy, grouped)
-							.containsPattern("nativeIr(?:Parallel)?RootsVisitedActual=3\\b");
+							.containsPattern("nativeIr(?:Parallel)?RootsVisitedActual=3\\b")
+							.containsPattern("lexicalCandidateScansActual=1\\b")
+							.containsPattern("lexicalCandidateIdsActual=1\\b");
 				}
+			}
+			for (String column : List.of("?p", "?o")) {
+				var distinct = connection.prepareTupleQuery(query.replace("SELECT ?s ?p ?o",
+						"SELECT (COUNT(DISTINCT " + column + ") AS ?n)"));
+				try (var result = distinct.evaluate()) {
+					assertThat(result.next().getValue("n").stringValue()).isEqualTo(column.equals("?p") ? "2" : "1");
+					assertThat(result.hasNext()).isFalse();
+				}
+				assertThat(distinct.explain(Explanation.Level.Telemetry).toString())
+						.containsPattern("lexicalCandidateScansActual=1\\b")
+						.containsPattern("lexicalCandidateIdsActual=1\\b")
+						.containsPattern("nativeIr(?:Parallel)?RootsVisitedActual=3\\b");
 			}
 			// No character in either needle supplies an anchor. The small plane alone contains the hit.
 			for (String needle : List.of(" / ", " / / / ")) {
