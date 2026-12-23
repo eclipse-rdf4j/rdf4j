@@ -547,7 +547,8 @@ class LmdbLegacyIndexDiscoveryTest {
 				.as("the authentic baseline's partial OSPC index")
 				.isEqualTo(1);
 
-		assertInitializationRejectedWithoutMutation("Statement indexes contain different record counts");
+		assertInitializationRejectedWithoutMutation("Statement indexes contain different record counts:"
+				+ " {ospc=1, posc=4, spoc=4}" + LegacyStoreDiscovery.UNSAVED_INDEXES_HELP);
 	}
 
 	@Test
@@ -1071,6 +1072,17 @@ class LmdbLegacyIndexDiscoveryTest {
 		}
 	}
 
+	/** 6.1.0 does not fill an index that is added to the list, and no record on disk tells which index is complete. */
+	@Test
+	void incompleteIndexIsRefusedWithInstructionsThatRecoverTheStore() throws Exception {
+		extract("v2-610-explicit-statements.zip", directory);
+		writeToListedIndexes(false, "spoc", "posc");
+
+		assertListRejectedWithoutMutation("spoc,posc,ospc", "{ospc=4, posc=5, spoc=5}");
+		assertStatementsInEveryIndex(5, "spoc,posc", "spoc,posc,ospc");
+		assertThat(LmdbCompatibilityFixtures.nativeTripleEntryCount(directory, "ospcospc")).isEqualTo(5);
+	}
+
 	@Test
 	void tableOfATermIndexNoLongerListedIsNotRead() throws Exception {
 		extract("v2-610-custom.zip", directory);
@@ -1088,12 +1100,12 @@ class LmdbLegacyIndexDiscoveryTest {
 	/** 6.1.0 saves the list that a store was created with if it is the default one, and does not update it later. */
 	@ParameterizedTest
 	@CsvSource(nullValues = "none", delimiter = '|', value = {
-			"false | none      | different record counts",
-			"false | spoc,posc | different record counts",
-			"false | spoc,ospc | different record counts",
-			"true  | none      | different record counts",
+			"false | none      | {ospc=1, posc=4, spoc=5}",
+			"false | spoc,posc | {posc=4, spoc=5}",
+			"false | spoc,ospc | {ospc=1, spoc=5}",
+			"true  | none      | {ospc=1, posc=4, spoc=4}",
 			"true  | spoc,posc | indexes posc and spoc hold different statements",
-			"true  | spoc,ospc | different record counts" })
+			"true  | spoc,ospc | {ospc=1, spoc=4}" })
 	void savedDefaultListDoesNotShowWhichIndexesWereMaintained(boolean replace, String indexes, String difference)
 			throws Exception {
 		extract("v2-610-explicit-terms.zip", directory);
@@ -1113,7 +1125,7 @@ class LmdbLegacyIndexDiscoveryTest {
 		extract("v2-610-explicit-statements.zip", directory);
 		writeToListedIndexes(false, "posc", "ospc");
 
-		assertListRejectedWithoutMutation("spoc,cspo", "different record counts");
+		assertListRejectedWithoutMutation("spoc,cspo", "{ospc=5, posc=5, spoc=4}");
 		assertStatementsInEveryIndex(5, "posc,ospc", "spoc,cspo");
 	}
 
@@ -1144,7 +1156,8 @@ class LmdbLegacyIndexDiscoveryTest {
 				new LmdbStoreConfig(indexes).setInlineLiterals(false)));
 		try {
 			assertThat(assertThrows(RuntimeException.class, repository::init)).rootCause()
-					.hasMessageContaining(difference);
+					.hasMessageContaining(difference)
+					.hasMessageContaining(LegacyStoreDiscovery.UNSAVED_INDEXES_HELP);
 		} finally {
 			repository.shutDown();
 		}

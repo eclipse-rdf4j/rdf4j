@@ -97,6 +97,17 @@ final class LegacyStoreDiscovery {
 	private static final byte[] STATEMENT_BUILD_KEY = "triple-index-build".getBytes(StandardCharsets.US_ASCII);
 	private static final byte[] TERM_BUILD_KEY = "term-index-build".getBytes(StandardCharsets.US_ASCII);
 
+	/**
+	 * Two histories of index lists can leave the same tables behind, one with a statement and one after its deletion.
+	 * Only the user knows which list was in use when.
+	 */
+	static final String UNSAVED_INDEXES_HELP = ". RDF4J 6.1 neither fills an index that is added to the list"
+			+ " of an existing store nor updates one that is no longer listed, and it does not record which index is"
+			+ " complete. The store was not changed. Copy it, and then open it once with only the indexes that were in"
+			+ " every list, from the first to the one that was last used (the default list is spoc,posc). This clears the"
+			+ " tables of all other indexes. After that, they can be listed again and are rebuilt. If no index was in every"
+			+ " list, export the statements with RDF4J 6.1, one index at a time";
+
 	private LegacyStoreDiscovery() {
 	}
 
@@ -172,7 +183,7 @@ final class LegacyStoreDiscovery {
 				validateKnownDatabases(valuesDatabases, triplesDatabases, physicalStatementIndexes, physicalTermIndexes,
 						properties, legacy, retirementQueue);
 				validateActiveIndexCounts(stack, valuesTxn, triplesTxn, valuesDatabases, triplesDatabases,
-						statementIndexes, termIndexes);
+						statementIndexes, termIndexes, unrecordedIndexes);
 				if (unrecordedIndexes && statementIndexes.size() > 1) {
 					validateSameStatements(stack, triplesTxn, triplesDatabases, statementIndexes);
 				}
@@ -354,7 +365,7 @@ final class LegacyStoreDiscovery {
 			throw new IOException("Native triple-term manifest disagrees with named index databases");
 		}
 		validateActiveIndexCounts(stack, valuesTxn, triplesTxn, valueDatabases, tripleDatabases,
-				activeStatements, activeTerms);
+				activeStatements, activeTerms, false);
 		validateDescriptor(StoreProperties.INDEXES_KEY, properties.getTripleIndexes(), activeStatements, true, true);
 		validateDescriptor(StoreProperties.TRIPLE_TERM_INDEXES_KEY, properties.getTripleTermIndexes(), activeTerms,
 				true, true);
@@ -446,12 +457,13 @@ final class LegacyStoreDiscovery {
 	}
 
 	private static void validateActiveIndexCounts(MemoryStack stack, long valuesTxn, long triplesTxn,
-			Map<String, Integer> values, Map<String, Integer> triples, Set<String> statements, Set<String> terms)
-			throws IOException {
+			Map<String, Integer> values, Map<String, Integer> triples, Set<String> statements, Set<String> terms,
+			boolean unrecordedIndexes) throws IOException {
 		for (boolean explicit : new boolean[] { false, true }) {
 			Map<String, Long> counts = statementCounts(stack, triplesTxn, triples, statements, explicit);
 			if (new HashSet<>(counts.values()).size() > 1) {
-				throw new IOException("Statement indexes contain different record counts");
+				String message = "Statement indexes contain different record counts";
+				throw new IOException(unrecordedIndexes ? message + ": " + counts + UNSAVED_INDEXES_HELP : message);
 			}
 		}
 		long forwardCount = databaseEntries(stack, valuesTxn,
@@ -521,9 +533,8 @@ final class LegacyStoreDiscovery {
 				if (spec.equals(first)) {
 					expected = hash;
 				} else if (hash != expected) {
-					throw new IOException("Statement indexes " + first + " and " + spec + " hold different statements."
-							+ " RDF4J 6.1 stops updating an index that is no longer listed: open the store with the"
-							+ " index list that was last used");
+					throw new IOException("Statement indexes " + first + " and " + spec + " hold different statements"
+							+ UNSAVED_INDEXES_HELP);
 				}
 			}
 		}
