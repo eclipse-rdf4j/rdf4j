@@ -1307,6 +1307,7 @@ final class LmdbNativeFactorizedRows {
 		final GroupKey probeKey;
 		FactorizedTail.MemoBudget memoBudget;
 		NativeLmdbQuerySource.NativeProbe probe;
+		private PatternCursor probeCursor;
 		long[] enumScratch;
 		long enumScratchReservedValues;
 		LongHashSet enumRefusedKeyHashes;
@@ -1334,6 +1335,8 @@ final class LmdbNativeFactorizedRows {
 		private void openProbe(RowState row) throws IOException {
 			if (probe == null) {
 				probe = row.source.newProbe(row.cursorCancellation());
+				// Sequential tail scans close each iterator before the next probe resets this wrapper.
+				probeCursor = new PatternCursor();
 			}
 			if (checkedMembership) {
 				return;
@@ -1446,7 +1449,7 @@ final class LmdbNativeFactorizedRows {
 			}
 			openProbe(row);
 			long count = 0L;
-			try (PatternCursor cursor = pattern.openRaw(row, probe)) {
+			try (PatternCursor cursor = pattern.openRaw(row, probe, probeCursor)) {
 				while (true) {
 					int rows = cursor.fill(buffer, BATCH_ROWS);
 					if (rows == 0) {
@@ -1671,7 +1674,7 @@ final class LmdbNativeFactorizedRows {
 				return collectLexical(row);
 			}
 			openProbe(row);
-			try (PatternCursor cursor = pattern.openRaw(row, probe)) {
+			try (PatternCursor cursor = pattern.openRaw(row, probe, probeCursor)) {
 				boolean existsOnly = role == ROLE_EXISTS;
 				// without per-quad checks an existence probe needs exactly one record
 				int batchRows = existsOnly && filters.length == 0 && !rejectNullContext ? 1 : BATCH_ROWS;
@@ -1751,6 +1754,7 @@ final class LmdbNativeFactorizedRows {
 			Throwable failure = null;
 			NativeLmdbQuerySource.NativeProbe ownedProbe = probe;
 			probe = null;
+			probeCursor = null;
 			if (ownedProbe != null) {
 				try {
 					ownedProbe.close();
