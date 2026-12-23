@@ -17,9 +17,18 @@ sys.path.insert(0, str(ROOT.parent))
 from measure import check_repository
 
 
-def workload(root=ROOT, *, identifiers=False):
-    directory, manifest, start, size = (
-        ("identifiers", "identifiers.sha256", 19, 6) if identifiers else ("queries", "inputs.sha256", 1, 18))
+def workload(root=ROOT, *, identifiers=False, misses=False, outside=False):
+    if sum((identifiers, misses, outside)) > 1:
+        raise ValueError("Select only one RDF4J extension workload")
+    if identifiers:
+        directory, start, size = "identifiers", 19, 6
+    elif misses:
+        directory, start, size = "misses", 25, 4
+    elif outside:
+        directory, start, size = "outside", 29, 4
+    else:
+        directory, start, size = "queries", 1, 18
+    manifest = "inputs.sha256" if directory == "queries" else directory + ".sha256"
     entries = (root / manifest).read_text().splitlines()
     paths = sorted((root / directory).glob("*.rq"))
     if len(entries) != size or len(paths) != size:
@@ -54,9 +63,9 @@ def answer(number, data):
         if type(result) is not bool:
             raise ValueError("Missing ASK boolean")
         return json.dumps(result)
-    if "08" <= number <= "14" or number in {"16", "18", "20", "22", "24"}:
+    if "08" <= number <= "14" or number in {"16", "18", "20", "22", "24", "26", "28", "30", "32"}:
         header = "?count"
-    elif number in {"19", "21", "23"}:
+    elif number in {"19", "21", "23", "25", "27", "29", "31"}:
         header = "?item\t?identifier"
     else:
         header = {"05": "?item\t?label\t?country", "07": "?item", "15": "?language\t?count"}.get(
@@ -68,14 +77,20 @@ def answer(number, data):
     if header == "?count":
         if len(lines) != 2 or not lines[1].isascii() or not lines[1].isdigit():
             raise ValueError("Expected one nonnegative count")
-        return lines[1]
+        value = lines[1]
+    else:
+        value = str(len(lines) - 1)
+    if number in {"25", "26", "27", "28", "31", "32"} and int(value) != 0:
+        raise ValueError(f"Expected zero matches for query {number}")
+    if number in {"29", "30"} and int(value) == 0:
+        raise ValueError(f"Expected matches for query {number}")
     if len(lines) - 1 > {"04": 25, "17": 100}.get(number, len(lines)):
         raise ValueError("LIMIT exceeded")
-    return str(len(lines) - 1)
+    return value
 
 
 def signature(number, data, value):
-    if number in {"01", "02", "03", "05", "07", "19", "21", "23"}:
+    if number in {"01", "02", "03", "05", "07", "19", "21", "23", "25", "27", "29", "31"}:
         return Counter(data.split(b"\n")[1:-1])
     if number == "15":
         return data
@@ -121,7 +136,11 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path, help="New extension output TSV")
     parser.add_argument("--port", type=int, default=18897)
     parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--identifiers", action="store_true", help="Run only identifier searches 19–24")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--misses", action="store_true", help="Run only verified misses 25–28")
+    group.add_argument("--outside", action="store_true", help="Run only outside-alphabet searches 29–32")
+    group.add_argument("--identifiers", action="store_true", help="Run only identifier searches 19–24")
     args = parser.parse_args()
     measure(f"http://127.0.0.1:{args.port}/rdf4j-server/repositories/truthy",
-            workload(identifiers=args.identifiers), args.output, args.repeats)
+            workload(identifiers=args.identifiers, misses=args.misses, outside=args.outside),
+            args.output, args.repeats)

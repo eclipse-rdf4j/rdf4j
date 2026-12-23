@@ -61,8 +61,7 @@ mean and median of those medians in milliseconds.
 
 Run [19–24](identifiers.sha256) separately to test digits, punctuation and
 mixed case on five Wikidata properties. The default command still runs only
-the 18 label queries. Keep all three scores separate, including the upstream
-105 queries. Record execution order and the configured trigram alphabet.
+the 18 label queries. Score each suite independently of the upstream 105 queries. Record execution order and the configured trigram alphabet.
 
 ```sh
 python3 -B extension.py identifiers.tsv --identifiers --port 18897 --repeats 3
@@ -87,6 +86,46 @@ For an alphabet comparison, run once with the default configuration and
 again on a fresh build with `-Drdf4j.lmdb.adjacency.trigramExtraCharacters=0123456789.-`.
 Compare answers, candidate counts, fallback routes, build cost and memory
 as well as timings. A matching result alone does not prove index use.
+
+## Verified misses and searches outside the alphabet
+
+Run these optional workloads separately. Neither changes the existing manifests.
+The runner checks expected zero versus nonzero on every response, including
+first use. These expectations refer to the pinned Truthy snapshot. A newer
+dataset could contain a previously absent string.
+
+```sh
+python3 -B extension.py misses.tsv --misses --port 18897 --repeats 3
+python3 -B extension.py outside.tsv --outside --port 18897 --repeats 3
+```
+
+The [misses](misses.sha256) distinguish three reasons for a zero result.
+The checks below used a direct scan of the corresponding POSC object IDs,
+including 1,528,985 inventory IDs, 218,173 ISSN IDs and 253,591 ISBN-13 IDs.
+Blank nodes give no STR match. Count each trigram once per ID.
+
+| Query | Substring | What the scan established |
+| --- | --- | --- |
+| [25](misses/25-inventory-repeated.rq) | `0022.gro0824.iiii` | One lowercased inventory value contains all the distinct trigrams but ends with three i’s. Check the complete needle after intersection. |
+| [26](misses/26-inventory-unseen.rq) | `013RJ009048ZQX` | Inventory number `013RJ009048` exists, but the case-sensitive trigram `ZQX` is absent. |
+| [27](misses/27-issn-near.rq) | `0090-0215` | One digit differs from `0090-0214`. Every trigram occurs somewhere, with no common ID. |
+| [28](misses/28-isbn-near.rq) | `978-80-249-4534-8` | One digit differs from `978-80-249-4534-7`. Every trigram occurs somewhere, with no common ID. |
+
+The [outside-alphabet workload](outside.sha256) uses only Cyrillic letters,
+spaces and colons. None of these characters belongs to the default alphabet
+or the digit and punctuation extensions shown here. The needles also avoid
+Han pairs and ASCII-letter anchors. Record any custom alphabet that changes
+this coverage. An unsupported lookup must fall back safely even for misses.
+
+| Query | Inventory substring | Distinct matching object IDs |
+| --- | --- | ---: |
+| [29](outside/29-inventory-cyrillic.rq) | `ЭРЖ` | 1,711 |
+| [30](outside/30-inventory-punctuation.rq) | ` : ` (one space on each side) | 9,774 |
+| [31](outside/31-inventory-cyrillic-miss.rq) | `ЭРЖЖ` | 0 |
+| [32](outside/32-inventory-punctuation-miss.rq) | ` : : ` (three spaces and two colons) | 0 |
+
+These distinct ID counts describe the source data. Several items can share
+an identifier, so projected rows and COUNT(*) can exceed the positive counts.
 
 ## Configuring the in-memory trigram alphabet
 

@@ -107,3 +107,43 @@ class ExtensionTest(unittest.TestCase):
                 (root / "identifiers" / (key + ".rq")).write_bytes(query + b" ")
             with self.assertRaises(ValueError):
                 ext.workload(root, identifiers=True)
+
+    @patch("extension.check_repository")
+    @patch("extension.request")
+    def test_verified_misses(self, request, check):
+        queries = ext.workload(misses=True)
+        self.assertEqual(["25", "26", "27", "28"], [name[:2] for name, _ in queries])
+        with self.assertRaises(ValueError):
+            ext.workload(identifiers=True, misses=True)
+
+        def fake(endpoint, query, ask, body):
+            data = b"?count\n0\n" if b"COUNT(" in query else b"?item\t?identifier\n"
+            body.write_bytes(data)
+            return 1.0, len(data)
+
+        request.side_effect = fake
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "misses.tsv"
+            ext.measure("url", queries, output, 1)
+            with output.open() as report:
+                rows = list(csv.DictReader(report, delimiter="\t"))
+            self.assertEqual(["0"] * 8, [row["answer"] for row in rows])
+        for name, query in queries:
+            body = b"?count\n1\n" if b"COUNT(" in query else b"?item\t?identifier\na\tx\n"
+            with self.assertRaisesRegex(ValueError, "Expected zero"):
+                ext.answer(name[:2], body)
+
+    def test_outside_alphabet(self):
+        queries = ext.workload(outside=True)
+        self.assertEqual(["29", "30", "31", "32"], [name[:2] for name, _ in queries])
+        for name, query in queries:
+            needle = query.decode().split('"')[1]
+            self.assertGreaterEqual(len(needle), 3)
+            self.assertFalse(set(needle.lower()) & set("abcdefghijklmnopqrstuvwxyz0123456789.,-æøåǥ"))
+            self.assertFalse(any(0x3400 <= ord(c) <= 0x9fff for c in needle))
+            empty = b"?count\n0\n" if b"COUNT(" in query else b"?item\t?identifier\n"
+            hit = b"?count\n1\n" if b"COUNT(" in query else b"?item\t?identifier\na\tx\n"
+            positive = name[:2] in {"29", "30"}
+            self.assertEqual(str(int(positive)), ext.answer(name[:2], hit if positive else empty))
+            with self.assertRaises(ValueError):
+                ext.answer(name[:2], empty if positive else hit)
