@@ -436,12 +436,12 @@ class ThemeQueryBenchmarkSmokeIT {
 			TupleExpr optimized = benchmark.explainOptimizedTupleExpr();
 			List<TupleExpr> joinArgs = joinArgsWithLimitBindingSetAssignment(optimized);
 			assertTrue(!joinArgs.isEmpty(),
-					"Expected optimized medical q5 plan to retain the unused singleton VALUES ?limit; plan="
-							+ optimized);
+					"Expected optimized medical q5 plan to retain the unused singleton VALUES ?limit; "
+							+ searchSummary(optimized) + "; plan=" + optimized);
 			assertTrue(joinArgs.getFirst() instanceof BindingSetAssignment assignment
 					&& assignment.getBindingNames().contains("limit") && hasExactlyOneBindingSet(assignment),
-					"Expected optimized medical q5 VALUES ?limit to lead its join segment; plan="
-							+ optimized);
+					"Expected optimized medical q5 VALUES ?limit to lead its join segment; "
+							+ searchSummary(optimized) + "; plan=" + optimized);
 		} finally {
 			benchmark.tearDown();
 		}
@@ -1450,6 +1450,26 @@ class ThemeQueryBenchmarkSmokeIT {
 			}
 		}
 		return count == 1;
+	}
+
+	/** How far the planner's search came, which the printed plan does not say. */
+	private static String searchSummary(TupleExpr optimized) {
+		List<String> searches = new ArrayList<>();
+		optimized.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (node.getStringMetricPlanned("optimizer.cascadesCompleteness") != null) {
+					searches.add("mode=" + node.getStringMetricPlanned("optimizer.cascadesMode")
+							+ ", completeness=" + node.getStringMetricPlanned("optimizer.cascadesCompleteness")
+							+ ", limits=" + node.getStringMetricPlanned("optimizer.cascadesLimitCauses")
+							+ ", autoStop=" + node.getStringMetricPlanned("optimizer.cascadesAutoStop")
+							+ ", workUnits=" + node.getDoubleMetricPlanned("optimizer.cascadesWorkUnits")
+							+ ", planCacheHit=" + node.getStringMetricPlanned("optimizer.cascadesPlanCacheHit"));
+				}
+				super.meetNode(node);
+			}
+		});
+		return "search=" + searches;
 	}
 
 	private static List<TupleExpr> joinArgsWithLimitBindingSetAssignment(TupleExpr tupleExpr) {

@@ -18,8 +18,11 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 @PackedHotPath
 final class PackedIncumbentSearch {
 
-	/** Marks a planned pattern whose rows no provider estimated, also when the plan as a whole has a price. */
-	private static final String ROWS_WITHOUT_EVIDENCE_METRIC = "optimizer.cascadesRowsWithoutEvidence";
+	/**
+	 * Marks a planned pattern whose rows no provider estimated, also when the plan as a whole has a price, and a join
+	 * whose rows rest on a fixed share of the product because the distinct values of a join variable are unknown.
+	 */
+	static final String ROWS_WITHOUT_EVIDENCE_METRIC = "optimizer.cascadesRowsWithoutEvidence";
 
 	private static final int LOGICAL_IMPLEMENTATION = 1;
 	private static final int FEATURE_LOGICAL_ALTERNATIVES = 1;
@@ -68,10 +71,14 @@ final class PackedIncumbentSearch {
 	private final int singleCanonicalJoinRegionRoot;
 	private boolean resumingDetachedCheckpoint;
 	private boolean comparingInitialRootMinusImplementations;
+	/** Whether the join rows of the last call of outputRows or keyedOutputRows rest on a fixed share. */
+	private boolean guessedJoinRows;
 	private int estimatedRootWinner;
 	private long lastRootNanos = -1L;
 	private int workUnits;
 	private int mandatoryIncumbentOffers;
+	/** The generated finite joins that were priced with the first plan, or {@code null} while there are none. */
+	private boolean[] finiteFilterSeeds;
 	private PackedCascadesPlanner.ProviderWorkBinding providerWork;
 
 	PackedIncumbentSearch(PackedQuery query, PackedMemo memo, PackedSearchBudget budget,
@@ -225,6 +232,10 @@ final class PackedIncumbentSearch {
 			} else {
 				rootWinnerId = offerLogicalImplementation(logicalExpressionId, anyPropertyId, !hasLogicalAlternatives);
 			}
+			if (hasLogicalAlternatives && budget.autoSearchEnabled() && exploreReorderings && costSession != null
+					&& query.relOperator(logicalExpressionId) == PackedRelOp.FILTER) {
+				seedFiniteFilterAccess(logicalExpressionId, anyPropertyId);
+			}
 			if (!hasLogicalAlternatives
 					&& logicalExpressionId != prioritizedCanonicalJoinRegion
 					&& (prioritizedCanonicalJoinRegions == null
@@ -261,7 +272,9 @@ final class PackedIncumbentSearch {
 				}
 				int preparedWinnerId = resumingDetachedCheckpoint
 						? preparedWinnerForExpression(logicalExpressionId, anyPropertyId)
-						: 0;
+						: finiteRelationIsPriced(logicalExpressionId)
+								? memo.findWinner(logicalGroupId(logicalExpressionId), anyPropertyId, 0, 0, 0)
+								: 0;
 				rootWinnerId = preparedWinnerId != 0
 						? preparedWinnerId
 						: offerLogicalImplementation(logicalExpressionId, anyPropertyId, false);
@@ -1046,6 +1059,9 @@ final class PackedIncumbentSearch {
 		int groupId = logicalGroupId(logicalExpressionId);
 		costEstimate.clear();
 		double outputRows = outputRows(logicalExpressionId, childCount);
+		if (guessedJoinRows) {
+			markGuessedJoinRows(logicalExpressionId, outputRows);
+		}
 		budget.markUnavailableCostComparison();
 		int physicalExpressionId = memo.addPhysicalAlternative(groupId, query.relOperator(logicalExpressionId),
 				query.relPayload(logicalExpressionId), anyPropertyId, LOGICAL_IMPLEMENTATION, logicalExpressionId,
@@ -1175,8 +1191,10 @@ final class PackedIncumbentSearch {
 				&& memo.winnerHasContextualOutputRows(childWinnerIds[1])
 				&& !memo.winnerHasComponentOutputRows(childWinnerIds[1]);
 		double outputRows = completeAppend ? childRows(1) : outputRows(logicalExpressionId, childCount);
+		double guessedRows = !completeAppend && guessedJoinRows ? outputRows : Double.NaN;
 		int joinEvidence = completeAppend ? winnerEvidenceStateId(childWinnerIds[1]) : 0;
-		double totalCost = saturatedAdd(childCost, localWork(logicalExpressionId, outputRows));
+		double localWork = localWork(logicalExpressionId, outputRows);
+		double totalCost = saturatedAdd(childCost, localWork);
 		if (costSession != null && childCount == 0 && costEstimate.hasExplicitPhysicalCost()) {
 			totalCost = costSession.objectiveScore(costEstimate);
 		}
@@ -1184,6 +1202,7 @@ final class PackedIncumbentSearch {
 		boolean physicalJoinCostRefined = false;
 		if (childCount != 0 && costSession != null) {
 			double unrefinedTotalCost = totalCost;
+			int initialEvidence = costEstimate.evidenceStateId();
 			refineOperator(logicalExpressionId, childCount, outputRows, totalCost, rightOperand, joinEvidence);
 			int boundaryWinner = 0;
 			if (costEstimate.unaryBoundaryRelationId() != 0) {
@@ -1198,6 +1217,24 @@ final class PackedIncumbentSearch {
 			boolean logicalComponentRefinement = costEstimate.hasComponentOutputRows();
 			if (!logicalComponentRefinement && finiteNonNegative(costEstimate.outputRows())) {
 				outputRows = costEstimate.outputRows();
+			}
+			if (Double.compare(outputRows, guessedRows) == 0) {
+				// The provider left the fixed share as it was, so a known distinct count is the better source.
+				double keyedRows = keyedOutputRows(logicalExpressionId);
+				if (!Double.isNaN(keyedRows)) {
+					// Work that was only a copy of the rows follows them.
+					if (Double.compare(localWork, Math.max(1.0d, outputRows)) == 0) {
+						unrefinedTotalCost = saturatedAdd(childCost, Math.max(1.0d, keyedRows));
+						totalCost = unrefinedTotalCost;
+					}
+					// The plan reports the rows of the event that priced the operator, so these rows need their own.
+					costEstimate.setEvidenceStateId(initialEvidence);
+					refineOperator(logicalExpressionId, childCount, keyedRows, unrefinedTotalCost, rightOperand,
+							joinEvidence);
+					guessedRows = guessedJoinRows ? keyedRows : Double.NaN;
+					outputRows = !costEstimate.hasComponentOutputRows()
+							&& finiteNonNegative(costEstimate.outputRows()) ? costEstimate.outputRows() : keyedRows;
+				}
 			}
 			double physicalJoinCost = Double.NaN;
 			if (query.relOperator(logicalExpressionId) == PackedRelOp.JOIN && childCount == 2) {
@@ -1311,6 +1348,9 @@ final class PackedIncumbentSearch {
 				query.relOperator(logicalExpressionId), query.relPayload(logicalExpressionId), anyPropertyId,
 				LOGICAL_IMPLEMENTATION, logicalExpressionId, childGroupIds, 0, childCount);
 		double retainedWork = Math.max(1.0d, childCount == 0 ? totalCost - childCost : totalCost);
+		if (costSession != null && Double.compare(outputRows, guessedRows) == 0) {
+			markGuessedJoinRows(logicalExpressionId, outputRows);
+		}
 		int metadataId = costSession == null
 				? memo.addScalarPhysicalMetadata(outputRows, retainedWork)
 				: memo.addPhysicalMetadata(costEstimate, outputRows, retainedWork);
@@ -1596,12 +1636,20 @@ final class PackedIncumbentSearch {
 					memo.winnerTotalCost(childWinnerIds[1]));
 			estimate(logicalExpressionId);
 			double outputRows = outputRows(logicalExpressionId, 2);
+			double guessedRows = guessedJoinRows ? outputRows : Double.NaN;
 			double logicalTotalCost = saturatedAdd(childCost,
 					localWork(logicalExpressionId, outputRows));
 			refineOperator(logicalExpressionId, 2, outputRows, logicalTotalCost, childWinnerIds[1], 0);
 			boolean componentRefinement = costEstimate.hasComponentOutputRows();
 			if (!componentRefinement && finiteNonNegative(costEstimate.outputRows())) {
 				outputRows = costEstimate.outputRows();
+			}
+			if (Double.compare(outputRows, guessedRows) == 0) {
+				double keyedRows = keyedOutputRows(logicalExpressionId);
+				outputRows = Double.isNaN(keyedRows) ? outputRows : keyedRows;
+				if (guessedJoinRows) {
+					markGuessedJoinRows(logicalExpressionId, outputRows);
+				}
 			}
 			if (componentRefinement) {
 				costEstimate.setComponentOutputRowsPreservingPhysicalCost(outputRows);
@@ -1713,7 +1761,7 @@ final class PackedIncumbentSearch {
 	private PackedFilterRules filterRules() {
 		if (filterRules == null) {
 			filterRules = new PackedFilterRules(query, memo, new PackedRuleState(query.relationCount(), 1),
-					selectedRowsByGroup, costSession);
+					selectedRowsByGroup, costSession, joinEnumerator.joinKeyCounts());
 		}
 		return filterRules;
 	}
@@ -1798,6 +1846,51 @@ final class PackedIncumbentSearch {
 		return incumbentWinnerId;
 	}
 
+	/**
+	 * Prices the finite relation of a filter in front of the accesses the filter reads, before any parent of the filter
+	 * is priced. AUTO can stop as soon as the root has a price, and a stopped search prices no parent again. Whether
+	 * its plan tests {@code FILTER(?x IN (...))} on every row or looks the values up would then depend on the time the
+	 * first plan had taken. Only a recipe over patterns and other finite relations is priced here: that is one step for
+	 * every access. A recipe over another operator searches inside that operator, and waits for the seeds.
+	 */
+	private void seedFiniteFilterAccess(int filterExpressionId, int anyPropertyId) {
+		for (int alternative = memo.firstLogicalExpression(logicalGroupId(filterExpressionId)); alternative != 0
+				&& alternative <= query.relationCount(); alternative = memo.nextLogicalExpression(alternative)) {
+			if (!isGeneratedFiniteJoin(alternative)) {
+				continue;
+			}
+			int anchorGroup = query.relChild(alternative, 0);
+			if (memo.findWinner(anchorGroup, anyPropertyId, 0, 0, 0) == 0
+					&& !prepareLogicalGroup(anchorGroup, anyPropertyId)
+					|| memo.findWinner(query.relChild(alternative, 1), anyPropertyId, 0, 0, 0) == 0) {
+				continue;
+			}
+			PackedJoinEnumerator seedEnumerator = PackedJoinEnumerator.forSession(query, memo, selectedRowsByGroup,
+					budget, costSession, joinEnumerator.joinKeyCounts());
+			if (!seedEnumerator.isFiniteRecipeOverAccesses(alternative)) {
+				continue;
+			}
+			workUnits += seedEnumerator.seedMandatoryBinaryAnchor(alternative);
+			workUnits += seedEnumerator.seedAnchored(alternative);
+			if (seedEnumerator.emittedCompleteOrder()) {
+				if (finiteFilterSeeds == null) {
+					finiteFilterSeeds = new boolean[query.relationCount() + 1];
+				}
+				finiteFilterSeeds[alternative] = true;
+			}
+		}
+	}
+
+	private boolean isFiniteFilterSeeded(int relation) {
+		return finiteFilterSeeds != null && finiteFilterSeeds[relation];
+	}
+
+	/** Whether {@link #seedFiniteFilterAccess} already priced this finite relation, which has no inputs to change. */
+	private boolean finiteRelationIsPriced(int relation) {
+		return finiteFilterSeeds != null && query.relOperator(relation) == PackedRelOp.BINDING_SET_ASSIGNMENT
+				&& preparedLogicalGroups[logicalGroupId(relation)] == 2;
+	}
+
 	private void seedAccessEnablingAlternatives() {
 		boolean[] seededGroups = new boolean[query.relationCount() + 1];
 		/*
@@ -1808,11 +1901,12 @@ final class PackedIncumbentSearch {
 		for (int logicalExpressionId = 1; logicalExpressionId <= query.relationCount(); logicalExpressionId++) {
 			if (query.relOperator(logicalExpressionId) != PackedRelOp.JOIN
 					|| (query.relRuleMask(logicalExpressionId)
-							& PackedRuleProofs.FINITE_FILTER_VALUES) == 0L) {
+							& PackedRuleProofs.FINITE_FILTER_VALUES) == 0L
+					|| isFiniteFilterSeeded(logicalExpressionId)) {
 				continue;
 			}
 			PackedJoinEnumerator seedEnumerator = PackedJoinEnumerator.forSession(query, memo, selectedRowsByGroup,
-					budget, costSession);
+					budget, costSession, joinEnumerator.joinKeyCounts());
 			workUnits += seedEnumerator.seedMandatoryBinaryAnchor(logicalExpressionId);
 		}
 
@@ -1830,9 +1924,14 @@ final class PackedIncumbentSearch {
 			if (operator == PackedRelOp.JOIN
 					&& (query.relRuleMask(logicalExpressionId)
 							& PackedRuleProofs.FINITE_FILTER_VALUES) != 0L) {
-				seedEnumerator = PackedJoinEnumerator.forSession(query, memo, selectedRowsByGroup, budget,
-						costSession);
-				emittedWork = seedEnumerator.seedAnchored(logicalExpressionId);
+				if (isFiniteFilterSeeded(logicalExpressionId)) {
+					// The order over more than one access was published with the first plan.
+					seededGroups[groupId] = query.relChildCount(query.relChild(logicalExpressionId, 1)) != 0;
+				} else {
+					seedEnumerator = PackedJoinEnumerator.forSession(query, memo, selectedRowsByGroup, budget,
+							costSession, joinEnumerator.joinKeyCounts());
+					emittedWork = seedEnumerator.seedAnchored(logicalExpressionId);
+				}
 				if (budget.autoSearchEnabled() && isGeneratedFiniteJoin(logicalExpressionId)) {
 					budget.finishOpportunity();
 				}
@@ -2123,6 +2222,7 @@ final class PackedIncumbentSearch {
 	}
 
 	private double outputRows(int logicalExpressionId, int childCount) {
+		guessedJoinRows = false;
 		int operator = query.relOperator(logicalExpressionId);
 		if (operator == PackedRelOp.SLICE && childCount == 1) {
 			return query.sliceOutputRows(query.relPayload(logicalExpressionId), childRows(0));
@@ -2181,10 +2281,7 @@ final class PackedIncumbentSearch {
 			return query.payloadChildCount(query.relPayload(logicalExpressionId));
 		}
 		if (operator == PackedRelOp.JOIN && childCount == 2) {
-			int leftGroup = childGroupIds[0];
-			int rightGroup = childGroupIds[1];
-			return PackedJoinEnumerator.joinRows(childRows(0), childRows(1),
-					query.masksIntersect(query.relOutputMaskId(leftGroup), query.relOutputMaskId(rightGroup)));
+			return shareOfProduct(childRows(0), childRows(1));
 		}
 		if (operator == PackedRelOp.GROUP && childCount == 1) {
 			double inputRows = childRows(0);
@@ -2203,24 +2300,56 @@ final class PackedIncumbentSearch {
 			return childRows(0);
 		}
 		if (operator == PackedRelOp.LEFT_JOIN && childCount == 2) {
-			double leftRows = childRows(0);
-			double rightRows = childRows(1);
-			double join = PackedJoinEnumerator.joinRows(leftRows, rightRows,
-					query.masksIntersect(query.relOutputMaskId(childGroupIds[0]),
-							query.relOutputMaskId(childGroupIds[1])));
-			// An OPTIONAL is left-driven: every left row survives and only multiplies through its
-			// matching right rows. The raw product estimate compounds across nested OPTIONAL/JOIN
-			// chains until costs saturate, so bound the per-left-row fanout.
-			double fanoutCap = Math.max(1.0d, leftRows) * Math.max(1.0d, Math.sqrt(Math.max(1.0d, rightRows)));
-			if (!Double.isFinite(fanoutCap)) {
-				fanoutCap = Double.MAX_VALUE;
-			}
-			return Math.max(leftRows, Math.min(join, fanoutCap));
+			return leftJoinRows(shareOfProduct(childRows(0), childRows(1)));
 		}
 		if (childCount == 0) {
 			return 1.0d;
 		}
 		return childRows(0);
+	}
+
+	/** The fixed share of the product of the two children, for a join whose rows nobody has estimated yet. */
+	private double shareOfProduct(double leftRows, double rightRows) {
+		boolean connected = query.masksIntersect(query.relOutputMaskId(childGroupIds[0]),
+				query.relOutputMaskId(childGroupIds[1]));
+		double rows = PackedJoinEnumerator.joinRows(leftRows, rightRows, connected);
+		guessedJoinRows = connected && rows > 0.0d;
+		return rows;
+	}
+
+	private double leftJoinRows(double joinedRows) {
+		double leftRows = childRows(0);
+		double rightRows = childRows(1);
+		// An OPTIONAL is left-driven: every left row survives and only multiplies through its
+		// matching right rows. The raw product estimate compounds across nested OPTIONAL/JOIN
+		// chains until costs saturate, so bound the per-left-row fanout.
+		double fanoutCap = Math.max(1.0d, leftRows) * Math.max(1.0d, Math.sqrt(Math.max(1.0d, rightRows)));
+		if (!Double.isFinite(fanoutCap)) {
+			fanoutCap = Double.MAX_VALUE;
+		}
+		return Math.max(leftRows, Math.min(joinedRows, fanoutCap));
+	}
+
+	/**
+	 * The rows of a join or OPTIONAL of the two children from the distinct counts of the variables they share, NaN when
+	 * none is known. Asks the provider, so only when it did not estimate the operator; see {@link PackedJoinKeyCounts}.
+	 */
+	private double keyedOutputRows(int logicalExpressionId) {
+		double rows = joinEnumerator.joinKeyCounts()
+				.joinRows(childGroupIds[0], childGroupIds[1], childRows(0),
+						childRows(1));
+		if (Double.isNaN(rows)) {
+			return Double.NaN;
+		}
+		guessedJoinRows = joinEnumerator.joinKeyCounts().guessed();
+		return query.relOperator(logicalExpressionId) == PackedRelOp.LEFT_JOIN ? leftJoinRows(rows) : rows;
+	}
+
+	/** Says so in the plan, except for an OPTIONAL that has just the rows of its left side: these are no guess. */
+	private void markGuessedJoinRows(int logicalExpressionId, double outputRows) {
+		if (query.relOperator(logicalExpressionId) != PackedRelOp.LEFT_JOIN || outputRows > childRows(0)) {
+			costEstimate.putPlannedStringMetric(ROWS_WITHOUT_EVIDENCE_METRIC, "true");
+		}
 	}
 
 	/** A figure from the number of bound terms alone; see {@link #ROWS_WITHOUT_EVIDENCE_METRIC}. */

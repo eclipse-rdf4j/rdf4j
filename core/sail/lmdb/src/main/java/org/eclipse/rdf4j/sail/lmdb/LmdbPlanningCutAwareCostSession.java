@@ -98,6 +98,16 @@ final class LmdbPlanningCutAwareCostSession implements PackedCostSession {
 	}
 
 	@Override
+	public boolean suppliesDistinctBindingRows() {
+		return delegate.suppliesDistinctBindingRows();
+	}
+
+	@Override
+	public double distinctBindingRows(int relationId, int component) {
+		return delegate.distinctBindingRows(relationId, component);
+	}
+
+	@Override
 	public boolean wantsSelectedInput(int relationId) {
 		return delegate.wantsSelectedInput(relationId);
 	}

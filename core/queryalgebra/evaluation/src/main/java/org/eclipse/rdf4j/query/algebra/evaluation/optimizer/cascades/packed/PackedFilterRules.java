@@ -26,6 +26,7 @@ final class PackedFilterRules {
 	private final PackedRuleState ruleState;
 	private final double[] selectedRowsByGroup;
 	private final PackedCostSession costSession;
+	private final PackedJoinKeyCounts joinKeyCounts;
 	private final int[] unaryGroup = new int[1];
 	private final int[] unaryWinner = new int[1];
 	private final int[] binaryGroups = new int[2];
@@ -40,12 +41,13 @@ final class PackedFilterRules {
 	private final RuleApplicabilityResult applicability = new RuleApplicabilityResult();
 
 	PackedFilterRules(PackedQuery query, PackedMemo memo, PackedRuleState ruleState,
-			double[] selectedRowsByGroup, PackedCostSession costSession) {
+			double[] selectedRowsByGroup, PackedCostSession costSession, PackedJoinKeyCounts joinKeyCounts) {
 		this.query = query;
 		this.memo = memo;
 		this.ruleState = ruleState;
 		this.selectedRowsByGroup = selectedRowsByGroup;
 		this.costSession = costSession;
+		this.joinKeyCounts = joinKeyCounts;
 	}
 
 	int apply(int filterExpressionId) {
@@ -226,11 +228,11 @@ final class PackedFilterRules {
 		int rootPhysicalId = memo.addPhysicalAlternative(rootGroupId, PackedRelOp.JOIN, 0, anyPropertyId,
 				physicalImplementationForm, rootLogicalId, binaryGroups, 0, 2);
 		double otherRows = selectedRowsByGroup[otherGroupId];
+		double leftInputRows = leftContains ? filteredRows : otherRows;
+		double rightInputRows = leftContains ? otherRows : filteredRows;
 		boolean connected = query.masksIntersect(query.relOutputMaskId(leftRelationId),
 				query.relOutputMaskId(rightRelationId));
-		double physicalOutputRows = PackedJoinEnumerator.joinRows(
-				leftContains ? filteredRows : otherRows,
-				leftContains ? otherRows : filteredRows, connected);
+		double physicalOutputRows = PackedJoinEnumerator.joinRows(leftInputRows, rightInputRows, connected);
 		double leftRows = memo.winnerOutputRows(binaryWinners[0]);
 		double rightRows = memo.winnerOutputRows(binaryWinners[1]);
 		rootEstimate.clear();
@@ -250,6 +252,16 @@ final class PackedFilterRules {
 			costSession.refineOperator(joinExpressionId, costContext, rootEstimate);
 			if (!rootEstimate.hasComponentOutputRows() && finiteNonNegative(rootEstimate.outputRows())) {
 				outputRows = rootEstimate.outputRows();
+			}
+			if (connected && Double.compare(outputRows, physicalOutputRows) == 0) {
+				// The provider left the fixed share as it was, so a known distinct count is the better source.
+				double keyedRows = joinKeyCounts.joinRows(leftRelationId, rightRelationId, leftInputRows,
+						rightInputRows);
+				if (!Double.isNaN(keyedRows)) {
+					PackedJoinEnumerator.replaceFallbackRows(rootEstimate, physicalOutputRows, keyedRows);
+					outputRows = keyedRows;
+					physicalOutputRows = keyedRows;
+				}
 			}
 			rootEstimate.setOutputRowsPreservingPhysicalCost(outputRows);
 			PackedPhysicalJoinCosting.refine(costSession, physicalImplementation, costContext, rootEstimate);

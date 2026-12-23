@@ -122,6 +122,29 @@ public interface PackedCostSession extends AutoCloseable {
 	}
 
 	/**
+	 * Whether {@link #distinctBindingRows(int, int)} can have answers at all. The planner admits one unit of provider
+	 * work before each question, so it does not ask a provider that never answers.
+	 */
+	@InternalUseOnly
+	default boolean suppliesDistinctBindingRows() {
+		return false;
+	}
+
+	/**
+	 * The number of distinct values the variable at {@code component} (0 to 3: subject, predicate, object, context) of
+	 * a statement pattern takes over all rows of that pattern, read alone and without any filter, or {@link Double#NaN}
+	 * when the provider does not know it. For a property path of arbitrary length only the endpoints, 0 and 2, are
+	 * asked, and the count is the one that divides the rows of the path into the rows of one value. The planner uses it
+	 * for the rows of a join that no provider estimated as a whole: the rows of one input times the rows the pattern
+	 * holds per value of the join variable. It asks at most once for each pattern and component of a query. The default
+	 * knows no count.
+	 */
+	@InternalUseOnly
+	default double distinctBindingRows(int relationId, int component) {
+		return Double.NaN;
+	}
+
+	/**
 	 * Whether this native session can refine implementation-specific join candidates after logical operator costing.
 	 *
 	 * <p>
@@ -261,6 +284,16 @@ final class ScalarPackedCostSession implements PackedCostSession {
 	}
 
 	@Override
+	public boolean suppliesDistinctBindingRows() {
+		return model.suppliesDistinctBindingRows();
+	}
+
+	@Override
+	public double distinctBindingRows(int relationId, int component) {
+		return model.distinctBindingRows(query, relationId, component);
+	}
+
+	@Override
 	public void appendFactor(int relationId, PackedCostContext context, PackedCostEstimate output) {
 		double isolatedRows = output.outputRows();
 		model.estimate(query, relationId, context, output);
@@ -379,6 +412,17 @@ final class WorkAdmittedPackedCostSession implements PackedCostSession {
 			work.require(1L);
 		}
 		return answered;
+	}
+
+	@Override
+	public boolean suppliesDistinctBindingRows() {
+		return delegate.suppliesDistinctBindingRows();
+	}
+
+	@Override
+	public double distinctBindingRows(int relationId, int component) {
+		work.require(1L);
+		return delegate.distinctBindingRows(relationId, component);
 	}
 
 	@Override
@@ -615,6 +659,16 @@ final class EventSourcingPackedCostSession implements PackedCostSession {
 	@Override
 	public boolean estimateSet(int relationId, PackedCostContext context, PackedCostEstimate output) {
 		return delegate.estimateSet(relationId, context, output);
+	}
+
+	@Override
+	public boolean suppliesDistinctBindingRows() {
+		return delegate.suppliesDistinctBindingRows();
+	}
+
+	@Override
+	public double distinctBindingRows(int relationId, int component) {
+		return delegate.distinctBindingRows(relationId, component);
 	}
 
 	@Override
@@ -883,6 +937,16 @@ final class ProofAwarePackedCostSession implements PackedCostSession {
 	@Override
 	public boolean estimateSet(int relationId, PackedCostContext context, PackedCostEstimate output) {
 		return delegate.estimateSet(relationId, context, output);
+	}
+
+	@Override
+	public boolean suppliesDistinctBindingRows() {
+		return delegate.suppliesDistinctBindingRows();
+	}
+
+	@Override
+	public double distinctBindingRows(int relationId, int component) {
+		return delegate.distinctBindingRows(relationId, component);
 	}
 
 	@Override

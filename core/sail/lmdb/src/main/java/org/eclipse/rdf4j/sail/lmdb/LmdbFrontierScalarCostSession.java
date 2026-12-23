@@ -71,6 +71,16 @@ final class LmdbFrontierScalarCostSession implements PackedCostSession {
 	}
 
 	@Override
+	public boolean suppliesDistinctBindingRows() {
+		return scalar.suppliesDistinctBindingRows();
+	}
+
+	@Override
+	public double distinctBindingRows(int relationId, int component) {
+		return scalar.distinctBindingRows(relationId, component);
+	}
+
+	@Override
 	public boolean wantsSelectedInput(int relationId) {
 		return scalar.wantsSelectedInput(relationId);
 	}

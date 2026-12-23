@@ -579,7 +579,7 @@ final class PackedWinnerTable {
 			int tieBreakRank, double startupCost, double totalCost, double comparisonCost, double peakMemoryRows,
 			boolean robustComparisonPrimary, int[] candidateChildren, int childOffset, int childCount) {
 		if (candidateIsBetter(winnerId, comparisonTier, physicalExpressionId, tieBreakRank, startupCost, totalCost,
-				comparisonCost, peakMemoryRows, robustComparisonPrimary)
+				comparisonCost, peakMemoryRows, robustComparisonPrimary, candidateChildren, childOffset, childCount)
 				|| refreshesSameExecutableFallback(winnerId, comparisonTier, physicalExpressionId, physicalMetadataId,
 						tieBreakRank, startupCost, totalCost, comparisonCost, peakMemoryRows,
 						robustComparisonPrimary, candidateChildren,
@@ -690,12 +690,14 @@ final class PackedWinnerTable {
 		if (candidatePriced) {
 			if (candidateIsBetter(retained, comparisonTiers[candidate], physicalExpressionIds[candidate],
 					tieBreakRanks[candidate], startupCosts[candidate], totalCosts[candidate],
-					comparisonCosts[candidate], peakMemoryRows[candidate], comparisonCostPrimary[candidate] != 0)) {
+					comparisonCosts[candidate], peakMemoryRows[candidate], comparisonCostPrimary[candidate] != 0,
+					childWinnerIds, childStarts[candidate], childCounts[candidate])) {
 				return CHILD_BETTER;
 			}
 			return candidateIsBetter(candidate, comparisonTiers[retained], physicalExpressionIds[retained],
 					tieBreakRanks[retained], startupCosts[retained], totalCosts[retained], comparisonCosts[retained],
-					peakMemoryRows[retained], comparisonCostPrimary[retained] != 0)
+					peakMemoryRows[retained], comparisonCostPrimary[retained] != 0, childWinnerIds,
+					childStarts[retained], childCounts[retained])
 							? CHILD_NOT_AT_LEAST_AS_GOOD
 							: CHILD_EQUAL;
 		}
@@ -710,7 +712,7 @@ final class PackedWinnerTable {
 
 	private boolean candidateIsBetter(int winnerId, int comparisonTier, int physicalExpressionId, int tieBreakRank,
 			double startupCost, double totalCost, double comparisonCost, double peakMemoryRows,
-			boolean robustComparisonPrimary) {
+			boolean robustComparisonPrimary, int[] candidateChildren, int childOffset, int childCount) {
 		boolean candidatePriced = !Double.isNaN(totalCost);
 		boolean retainedPriced = !Double.isNaN(totalCosts[winnerId]);
 		if (candidatePriced != retainedPriced) {
@@ -756,8 +758,61 @@ final class PackedWinnerTable {
 		if (comparison != 0) {
 			return comparison < 0;
 		}
+		comparison = compareSpineRows(candidateChildren, childOffset, childCount, winnerId);
+		if (comparison != 0) {
+			return comparison < 0;
+		}
 		comparison = Integer.compare(physicalExpressionId, physicalExpressionIds[winnerId]);
 		return comparison < 0;
+	}
+
+	/**
+	 * Orders two plans of one group that are equal in price by the output rows along their left inputs. A plan without
+	 * a left spine, that is, one that is not binary, comes first. Of two binary plans the one with the longer spine
+	 * comes first: a shorter one has a join as its right input, whose rows do not show on the spine. Of two spines of
+	 * one length, the one with the smaller count at the earliest position where they differ comes first, counted from
+	 * the first input on. 0 when they agree; the physical expression then decides.
+	 *
+	 * <p>
+	 * Each step compares a value that belongs to one plan alone, so the order is a strict weak order also in a group
+	 * that holds unary and binary plans, and the winner does not depend on the order of the offers.
+	 */
+	private int compareSpineRows(int[] candidateChildren, int childOffset, int childCount, int winnerId) {
+		int candidate = childCount == 2 ? retainedWinner(candidateChildren[childOffset]) : 0;
+		int retained = leftInput(winnerId);
+		if (candidate == 0 || retained == 0) {
+			return Integer.compare(Math.min(candidate, 1), Math.min(retained, 1));
+		}
+		int comparison = Integer.compare(spineLength(retained), spineLength(candidate));
+		if (comparison != 0) {
+			return comparison;
+		}
+		for (; candidate != retained; candidate = leftInput(candidate), retained = leftInput(retained)) {
+			// The rows that the group publishes for the plan; see PackedMemo.winnerOutputRows.
+			int positionComparison = Double.compare(startupCosts[candidate], startupCosts[retained]);
+			if (positionComparison != 0) {
+				// The walk goes from the last input to the first, so the earliest difference is the one that stays.
+				comparison = positionComparison;
+			}
+		}
+		return comparison;
+	}
+
+	private int spineLength(int winnerId) {
+		int length = 0;
+		for (int current = winnerId; current != 0; current = leftInput(current)) {
+			length++;
+		}
+		return length;
+	}
+
+	/** The left input of a binary plan, 0 for any other plan. */
+	private int leftInput(int winnerId) {
+		return childCounts[winnerId] == 2 ? retainedWinner(childWinnerIds[childStarts[winnerId]]) : 0;
+	}
+
+	private int retainedWinner(int winnerId) {
+		return winnerId > 0 && winnerId <= size ? winnerId : 0;
 	}
 
 	private static int originalPlanPreference(int tieBreakRank) {

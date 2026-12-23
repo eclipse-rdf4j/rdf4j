@@ -713,6 +713,66 @@ final class LmdbPackedCostModel
 		return true;
 	}
 
+	/** With mapped statistics the projected distinct counts answer, without them a bounded walk of an index. */
+	@Override
+	public boolean suppliesDistinctBindingRows() {
+		return datasetUsesStoreDefaults && (statisticsView == null ? scalarExactDistinctJoinEnabled()
+				: runtime.frontierSettings().mode() == FrontierEstimatorMode.AUTHORITATIVE);
+	}
+
+	/**
+	 * Distinct values of one variable of a pattern: the projected distinct count of the mapped statistics when they own
+	 * the planning, otherwise the exact count that a bounded walk of an index can finish.
+	 */
+	@Override
+	public double distinctBindingRows(PackedQueryView query, int relationId, int component) {
+		if (!suppliesDistinctBindingRows() || !query.graphDomain(relationId).allowsNativeEvidence()) {
+			return Double.NaN;
+		}
+		if (query.isArbitraryLengthPath(relationId)) {
+			return materializeRelation(query, relationId) instanceof ArbitraryLengthPath path
+					? distinctPathEndpoints(path, component == 0 ? path.getSubjectVar() : path.getObjectVar())
+					: Double.NaN;
+		}
+		if (!query.isStatementPattern(relationId)) {
+			return Double.NaN;
+		}
+		double distinct = Double.NaN;
+		if (statisticsView == null) {
+			String name = variableName(query, relationId, component);
+			if (name != null) {
+				// The transition of one pattern row from one prefix row is 1 / distinct.
+				distinct = 1.0d / runtime.scalarExactDistinctTransitionRows(
+						annotatedStatementPattern(query, relationId), name, 1.0d, 1.0d);
+			}
+		} else {
+			FrontierLeafProbe probe = LmdbFrontierProbeFactory.probeForLineage(runtime.valueStore(),
+					query.materializeRelation(relationId), mappedPlaneMask(), mappedReadPopulation());
+			if (probe != null) {
+				distinct = mappedProjectedDistinct(probe, component);
+			}
+		}
+		return Double.isFinite(distinct) && distinct > 0.0d ? distinct : Double.NaN;
+	}
+
+	/**
+	 * The rows of the path with nothing bound over its rows for one value of the endpoint. That is not the number of
+	 * nodes: both figures are estimates, and only their quotient gives a join the rows that a lookup would return.
+	 */
+	private double distinctPathEndpoints(ArbitraryLengthPath path, Var endpoint) {
+		double rows = pathRows(path, Set.of());
+		double rowsOfOneValue = pathRows(path, Set.of(endpoint.getName()));
+		double distinct = rows / Math.max(1.0d, rowsOfOneValue);
+		return Double.isFinite(distinct) && distinct > 0.0d ? distinct : Double.NaN;
+	}
+
+	private double pathRows(ArbitraryLengthPath path, Set<String> boundNames) {
+		return factorCost(path, JoinFactorCostModel.CostContext.forOptimization(boundNames, 1.0d, Double.NaN,
+				!boundNames.isEmpty(), true, Map.of(), List.of()))
+						.map(JoinFactorCostModel.FactorCostEstimate::getOutputRows)
+						.orElse(Double.NaN);
+	}
+
 	private boolean estimateMappedSet(PackedQueryView query, int relationId, PackedCostContext context,
 			PackedCostEstimate output) {
 		if (runtime.frontierSettings().mode() != FrontierEstimatorMode.AUTHORITATIVE) {

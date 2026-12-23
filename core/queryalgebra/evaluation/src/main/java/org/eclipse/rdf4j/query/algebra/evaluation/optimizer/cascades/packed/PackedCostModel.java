@@ -87,6 +87,18 @@ public interface PackedCostModel {
 		return false;
 	}
 
+	/** Model-side counterpart of {@link PackedCostSession#suppliesDistinctBindingRows()}. */
+	@InternalUseOnly
+	default boolean suppliesDistinctBindingRows() {
+		return false;
+	}
+
+	/** Model-side counterpart of {@link PackedCostSession#distinctBindingRows(int, int)}. */
+	@InternalUseOnly
+	default double distinctBindingRows(PackedQueryView query, int relationId, int component) {
+		return Double.NaN;
+	}
+
 	/**
 	 * Refines a completed non-leaf estimate after the packed planner has costed its children.
 	 * <p>

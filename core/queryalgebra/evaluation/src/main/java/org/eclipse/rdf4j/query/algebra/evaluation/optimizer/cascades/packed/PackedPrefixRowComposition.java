@@ -25,6 +25,7 @@ final class PackedPrefixRowComposition {
 	private final boolean[] connectedToFactor;
 	private final boolean[] consumed;
 	private double factorContributionRows;
+	private boolean fallbackRowsUsed;
 
 	PackedPrefixRowComposition(PackedQuery query) {
 		this.query = query;
@@ -46,11 +47,14 @@ final class PackedPrefixRowComposition {
 				factorRelationId);
 		boolean providerRows = estimate.hasContextualOutputRows() && finiteNonNegative(estimate.outputRows());
 		double effectiveRows = fallbackRows;
+		fallbackRowsUsed = true;
 		if (providerRows) {
 			if (!estimate.hasComponentOutputRows()) {
 				effectiveRows = estimate.outputRows();
+				fallbackRowsUsed = false;
 			} else if (finiteNonNegative(unrelatedRows)) {
 				effectiveRows = saturatedMultiply(unrelatedRows, estimate.outputRows());
+				fallbackRowsUsed = false;
 			}
 		}
 		if (prefixCount == 0) {
@@ -74,6 +78,11 @@ final class PackedPrefixRowComposition {
 
 	double factorContributionRows() {
 		return factorContributionRows;
+	}
+
+	/** Whether the last effective rows are the caller's fallback because the provider gave none for the prefix. */
+	boolean fallbackRowsUsed() {
+		return fallbackRowsUsed;
 	}
 
 	/**

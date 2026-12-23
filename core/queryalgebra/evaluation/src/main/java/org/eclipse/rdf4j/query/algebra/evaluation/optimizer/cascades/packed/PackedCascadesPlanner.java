@@ -1593,6 +1593,24 @@ public final class PackedCascadesPlanner {
 		}
 
 		@Override
+		public boolean suppliesDistinctBindingRows() {
+			try {
+				return delegate.suppliesDistinctBindingRows();
+			} catch (PackedCheckpointRejectedException failure) {
+				throw new ReplayProviderFailure(failure);
+			}
+		}
+
+		@Override
+		public double distinctBindingRows(int relationId, int component) {
+			try {
+				return delegate.distinctBindingRows(relationId, component);
+			} catch (PackedCheckpointRejectedException failure) {
+				throw new ReplayProviderFailure(failure);
+			}
+		}
+
+		@Override
 		public boolean wantsSelectedInput(int relationId) {
 			try {
 				return delegate.wantsSelectedInput(relationId);

@@ -233,6 +233,17 @@ final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
 	}
 
 	@Override
+	public boolean suppliesDistinctBindingRows() {
+		return delegate.suppliesDistinctBindingRows();
+	}
+
+	@Override
+	public double distinctBindingRows(int relationId, int component) {
+		requireCurrentRead();
+		return delegate.distinctBindingRows(relationId, component);
+	}
+
+	@Override
 	public boolean wantsSelectedInput(int relationId) {
 		return mappedCostModel.wantsSelectedInput(query, relationId);
 	}
