@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
@@ -152,6 +153,35 @@ final class LmdbNativeLexicalCandidates {
 	// Only commute plain inner patterns with an assured shared subject and a fixed object on the check.
 	// The object filter runs once before the check. Neither the cached order nor its placement is mutated.
 	record Start(PatternPlan labels, NativeBooleanFilter filter, long mask, PatternPlan check, Probe probe) {
+		// Compare the incremental posting open with driving the fixed object and probing labels.
+		// Both alternatives still pay for the result rows. Leave uncertain cases to the existing
+		// posting path. The mean fanout is a price only and never excludes a binding.
+		boolean preferBoundLabels(RowState row) {
+			if (probe != Probe.JOIN || row.remainingDemand().bounded()) {
+				return false;
+			}
+			long checks = check.population.objectDegree();
+			long rows = labels.population.predicateRows();
+			if (checks <= 0 || rows <= 0) {
+				return false;
+			}
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double startup = prior.coefficient(Feature.OPEN);
+			double probeCost = prior.coefficient(Feature.ADJACENCY_PROBE);
+			double probes = (1D + checks) * probeCost;
+			if (probes >= startup) {
+				return false;
+			}
+			long subjects = row.source.adjacencyKeyDomainCardinality(labels.p.constant, true).orElse(0);
+			if (subjects <= 0 || subjects > rows) {
+				return false;
+			}
+			double evaluations = checks * ((double) rows / subjects);
+			double filterCost = prior.coefficient(Feature.INTERPRETED_ROW)
+					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
+			return probes + evaluations * filterCost < startup;
+		}
+
 		static Start match(SlotPlan input) {
 			if (input instanceof FilterPlan filter && filter.arg instanceof PatternPlan pattern) {
 				// The existential label is local. Each matching subject probes the original

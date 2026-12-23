@@ -97,6 +97,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		if (recipe == null && !canScanPages) {
 			return null;
 		}
+		if (start != null && start.preferBoundLabels(row)) {
+			return null;
+		}
 		long bytes = 65536L + 4096L + (recipe == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
 		var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
 		if (memory == null) {

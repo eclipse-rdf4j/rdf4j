@@ -87,6 +87,7 @@ class LmdbNativeValueRunAggregateTest {
 					}
 				}
 			}
+			connection.add(vf.createIRI("urn:i0"), vf.createIRI("urn:rare"), company);
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String select = "SELECT ?item ?label WHERE { ?item <urn:type> <urn:company> . ?item <urn:label> ?label "
@@ -108,6 +109,21 @@ class LmdbNativeValueRunAggregateTest {
 					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*8295\\b")
 					.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*8295\\b")
 					.containsPattern("\"lexicalSubjectChecksOpenedActual\"\\s*:\\s*0\\b");
+			// The rare side binds one subject with two graph occurrences of the same label.
+			String rareQuery = select.replace("<urn:type>", "<urn:rare>");
+			String reversed = rareQuery.replace("?item <urn:rare> <urn:company> . ?item <urn:label> ?label",
+					"?item <urn:label> ?label . ?item <urn:rare> <urn:company>");
+			for (var text : List.of(rareQuery, reversed)) {
+				var rare = connection.prepareTupleQuery(text);
+				try (var rows = rare.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
+							.containsExactly("HeLMeT 0", "HeLMeT 0");
+				}
+				assertThat(rare.explain(Explanation.Level.Telemetry).toString())
+						.contains("outputRowsActual=2", "subject: BOUND[")
+						.containsPattern("rowsScannedActual: 3\\b")
+						.doesNotContain("lexicalCandidateScansActual=", "LEXICAL_CANDIDATES");
+			}
 			for (var strategy : List.of("irKernel", "irKernelInterpreted")) {
 				var query = (SailTupleQuery) connection.prepareTupleQuery(select);
 				query.setForcedLmdbExecutionStrategy(strategy);
@@ -138,6 +154,9 @@ class LmdbNativeValueRunAggregateTest {
 						AdjacencyEngagementTestAccess.foldHead(store);
 					}
 					for (var reader : List.of(pinned, connection)) {
+						try (var rows = reader.prepareTupleQuery(rareQuery).evaluate()) {
+							assertThat(rows.stream().count()).isEqualTo(reader == pinned ? 2 : 0);
+						}
 						for (var strategy : List.of("auto", "irKernel", "irKernelInterpreted")) {
 							var query = (SailTupleQuery) reader.prepareTupleQuery(select);
 							if (!strategy.equals("auto")) {
