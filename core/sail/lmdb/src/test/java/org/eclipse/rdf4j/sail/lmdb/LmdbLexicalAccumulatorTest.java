@@ -157,6 +157,44 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void inlineOnlyBlocksKeepFoldedBoundaryExpansionUnderPressure() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		char[] text = "abc".toCharArray();
+		try (var base = LmdbTrigramIndex.create(account);
+				var delta = LmdbTrigramIndex.create(account)) {
+			base.add(1, text, 3, 2);
+			base.finishPublication();
+			long before = account.totalChargedBytes() - delta.bytes();
+			try (var fold = base.emptyForFold(account)) {
+				fold.merge(base);
+				// Literal and dot slots never expand. The first folded block straddles the dot boundary.
+				try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes() - 6656)) {
+					assertNotNull(held);
+					fold.adjust(1, text, 3, 1, false);
+					assertEquals(3, fold.count(key));
+					assertEquals(0, fold.missingBlocks());
+					assertArrayEquals(new long[] { 1 }, fold.candidates("abc", false));
+				}
+				for (int id = 2; id <= 7; id++) {
+					delta.add(id, text, 3, 1);
+				}
+				delta.finishPublication();
+				fold.merge(delta);
+				assertEquals(9, fold.count(key));
+				assertArrayEquals(new long[] { 1, 2, 3, 4, 5, 6, 7 }, fold.candidates("abc", true));
+				assertEquals(-1, fold.candidates(key, new long[4]));
+				assertArrayEquals(new long[] { 1, 2, 3, 4, 5, 6, 7 }, fold.candidates("abc", false));
+				assertArrayEquals(new long[] { 1 }, base.candidates("abc", true));
+				assertEquals(2, base.count(key));
+			}
+			assertEquals(before + delta.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void reweightRetainsInlinePostingIdsUnderPressure() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;

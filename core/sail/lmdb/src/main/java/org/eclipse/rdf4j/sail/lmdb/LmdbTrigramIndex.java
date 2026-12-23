@@ -46,7 +46,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private static final int SHIFT = 7;
 	private static final int WIDTH = 1 << SHIFT;
 	private static final int LIMIT = 4;
-	private static final long POSTING_PAYLOAD = 384L + WIDTH * (Long.BYTES + Short.BYTES + 1);
+	private static final long BLOCK_PAYLOAD = 384L + WIDTH * (Short.BYTES + 1);
 	private static final long INLINE_BYTES = 128L + WIDTH * Long.BYTES * LIMIT;
 	private final LmdbAdjacencyMemoryAccount account;
 	private final Charge directory;
@@ -896,14 +896,17 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		// A boundary block still needs counts for the weighted slots before the first wildcard.
 		boolean weighted = (b << SHIFT) < wildcardBase;
-		long payload = POSTING_PAYLOAD + (weighted ? WIDTH * Long.BYTES : 0);
+		// Only folded and later slots can grow past the inline IDs. Keep the directory
+		// for the entire block containing the first folded slot, even if it starts with dots.
+		boolean expandable = b >= (foldedBase >>> SHIFT);
+		long payload = BLOCK_PAYLOAD + (weighted ? WIDTH * Long.BYTES : 0) + (expandable ? WIDTH * Long.BYTES : 0);
 		var charge = reserve(account, old == null ? payload + INLINE_BYTES : payload);
 		if (charge == null) {
 			discard(b);
 			return null;
 		}
 		try {
-			blocks[b] = new Block(account, charge, old, weighted, firstMixedSlot(b));
+			blocks[b] = new Block(account, charge, old, weighted, expandable, firstMixedSlot(b));
 		} catch (RuntimeException | Error failure) {
 			charge.close();
 			throw failure;
@@ -1016,8 +1019,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	private static final class Block {
+		private static final Posting[] INLINE_ONLY = new Posting[0];
 		private final Object owner = new Object();
-		private final Posting[] postings = new Posting[WIDTH];
+		private final Posting[] postings;
 		private long postingBytes;
 		private final LmdbAdjacencyMemoryAccount account;
 		private final LmdbAdjacencySharedCharge charge;
@@ -1033,9 +1037,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		private boolean borrowedIds;
 
 		Block(LmdbAdjacencyMemoryAccount account, Charge reservation, Block original, boolean weighted,
-				int firstMixed) {
+				boolean expandable, int firstMixed) {
 			this.account = account;
 			charge = new LmdbAdjacencySharedCharge(reservation);
+			postings = expandable ? new Posting[WIDTH] : INLINE_ONLY;
 			counts = weighted ? (original == null ? new long[WIDTH] : original.counts.clone()) : null;
 			sizes = original == null ? new byte[WIDTH] : original.sizes.clone();
 			if (original == null) {
@@ -1047,7 +1052,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				idCharge.retain();
 				borrowedIds = true;
 				System.arraycopy(original.stampsOrMasks, firstMixed, stampsOrMasks, firstMixed, WIDTH - firstMixed);
-				for (int i = 0; i < WIDTH; i++) {
+				for (int i = 0; i < postings.length; i++) {
 					if (original.postings[i] != null) {
 						postings[i] = original.postings[i];
 						postings[i].charge.retain();
@@ -1098,7 +1103,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// real matches. Drop its storage even when a previous generation still owns it.
 		private void invalidate(int slot) {
 			sizes[slot] = -1;
-			var old = postings[slot];
+			var old = postings == INLINE_ONLY ? null : postings[slot];
 			if (old != null) {
 				postings[slot] = null;
 				postingBytes -= old.bytes();
@@ -1196,7 +1201,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				if (source.sizes[i] < 0) {
 					invalidate(i);
 				} else {
-					var list = source.postings[i];
+					var list = source.postings == INLINE_ONLY ? null : source.postings[i];
 					for (var batch = list == null ? null : list.sealed; batch != null
 							&& sizes[i] >= 0; batch = batch.previous) {
 						var current = postings[i];
