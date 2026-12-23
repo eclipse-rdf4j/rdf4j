@@ -724,6 +724,29 @@ keywordQuery.setBinding("keyword", literal(keyword));
 TupleQueryResult keywordQueryResult = keywordQuery.evaluate();
 ```
 
+A query can also list values for the bound variable in a `VALUES` clause. The binding and the clause must then agree:
+
+```java
+TupleQuery mailQuery = con.prepareTupleQuery(
+    "SELECT ?person ?mail WHERE { VALUES ?person { ex:alice ex:bob } ?person ex:mail ?mail . }");
+
+// bob and carol are IRIs. Bob is in the list, so the result holds only Bob's e-mail addresses.
+mailQuery.setBinding("person", bob);
+
+// Carol is not in the list, so the result is empty.
+mailQuery.setBinding("person", carol);
+```
+
+The binding limits the graph patterns that use the variable. It does not filter the `VALUES` clause itself:
+
+- If no other pattern uses the variable, the query returns every row of the `VALUES` clause.
+- If only an `OPTIONAL` pattern uses it, a `VALUES` row with a different value stays in the result, without a match for the `OPTIONAL` part.
+- `UNDEF` in the `VALUES` clause agrees with every binding.
+
+The same rules apply to updates, where a conflict in a required pattern means that nothing changes, and to `$name` parameters in the REST API.
+
+A `SPARQLRepository` sends the binding to the endpoint as part of the query or update text. A query throws an `UnsupportedOperationException` if the `VALUES` clause lists `UNDEF` or any value other than the bound one. In an update, do not bind a variable that is also in a `VALUES` clause: the value replaces the variable there too, and the text is no longer valid SPARQL.
+
 #### Selecting GRAPH algebra for extension compatibility
 
 `QueryParseOptions` can select `AUTO`, `LEGACY`, or `GRAPH` algebra for subsequent query and update preparations. AUTO is resolved by the local evaluation path; standalone parsing retains legacy algebra. Use an explicit LEGACY setting when an extension cannot consume the new `Graph` node. See [GRAPH algebra compatibility](../graph-algebra-compatibility/) for policy precedence, historical limitations, and remote repository boundaries.
