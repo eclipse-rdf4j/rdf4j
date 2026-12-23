@@ -1796,22 +1796,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		// records the binding produced by a successful path solution.
 		int subjSlot = first.subjTerm.slot >= 0 ? first.subjTerm.slot : slot(alp.getSubjectVar().getName());
 		int objSlot = first.objTerm.slot >= 0 ? first.objTerm.slot : slot(alp.getObjectVar().getName());
-		boolean zeroLength = alp.getMinLength() == 0L;
-		ZeroLengthPathPlan membership = null;
-		if (zeroLength) {
-			Var subject = alp.getSubjectVar();
-			Var object = alp.getObjectVar();
-			long[] enumerationContexts = pathEnumerationContexts(alp.getContextVar());
-			if (enumerationContexts == DECLINED_CONTEXTS) {
-				return null;
-			}
-			membership = new ZeroLengthPathPlan(subjSlot, first.subjTerm.constant, objSlot, first.objTerm.constant,
-					enumerationContexts, subject.isConstant() || object.isConstant(),
-					context.getSubstitutionBindingNames().contains(subject.getName()),
-					context.getSubstitutionBindingNames().contains(object.getName()));
-		}
 		return new PathPlan(first.pattern, steps, subjSlot, first.subjTerm.constant, objSlot,
-				first.objTerm.constant, zeroLength, membership);
+				first.objTerm.constant, alp.getMinLength() == 0L,
+				context.getSubstitutionBindingNames().contains(alp.getSubjectVar().getName()),
+				context.getSubstitutionBindingNames().contains(alp.getObjectVar().getName()));
 	}
 
 	private boolean compilePathAlternatives(TupleExpr expression, Var subjVar, Var objVar,
@@ -3414,7 +3402,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			return null;
 		}
 		return new GeneralPathPlan(step, stepSubjSlot, stepObjSlot, (int) subj[0], subj[1], (int) obj[0], obj[1],
-				alp.getMinLength(), enumerationContexts, contextSlot, contextConst);
+				alp.getMinLength(), enumerationContexts, contextSlot, contextConst,
+				context.getSubstitutionBindingNames().contains(subjName),
+				context.getSubstitutionBindingNames().contains(objName));
 	}
 
 	/** Conservative upper bound: false proves every successful path step must consume a statement. */

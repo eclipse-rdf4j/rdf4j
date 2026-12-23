@@ -22,6 +22,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -836,16 +837,20 @@ class LmdbPreflightGrowthTest {
 	}
 
 	@Test
-	void bulkFlushGrowsMapsBeforeWritingInsteadOfReplaying(@TempDir File dataDir) {
+	void bulkFlushGrowsMapsBeforeWritingInsteadOfReplaying(@TempDir File dataDir)
+			throws IOException, InterruptedException {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc");
 		config.setTripleDBSize(1024L * 1024L);
 		config.setValueDBSize(1024L * 1024L);
 		config.setAutoGrow(true);
 		config.setForceSync(false);
+		// This test isolates projected growth by the sole writer, not concurrent cleanup admission.
+		config.setAsyncValueCleanup(false);
 		LmdbStore store = new LmdbStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try {
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			IRI predicate = VF.createIRI("urn:test:p");
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				connection.begin(IsolationLevels.READ_COMMITTED);

@@ -13,22 +13,18 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.CancellationException;
 
-import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.lwjgl.system.MemoryStack;
 
 /**
  * Tests for {@link TripleStore#planRootScanPartitions} using existing index keys whose half-open ranges tile a
@@ -82,212 +78,6 @@ public class TripleStoreRangePartitionTest {
 		assertThat(partitioned).hasSameSizeAs(full);
 		for (int i = 0; i < full.size(); i++) {
 			assertThat(partitioned.get(i)).containsExactly(full.get(i));
-		}
-	}
-
-	@Test
-	void adjacentCutsInsideOneChunkAreExactAndSkipEarlierRows() throws Exception {
-		tripleStore.startTransaction();
-		store(1, 5, 51, 0, true);
-		for (int subject = 1; subject <= 19; subject++) {
-			store(subject, 10, 51, subject % 2, true);
-		}
-		store(1, 15, 51, 0, true);
-		tripleStore.commit();
-		assertThat(tripleStore.explicitIndexChunkCounts().get("posc")).isEqualTo(1L);
-
-		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
-			for (int target : new int[] { 8, 19, 100 }) {
-				var partitions = tripleStore.planRootScanPartitions(txn, -1, 10, -1, -1, true, target);
-				assertThat(partitions).hasSize(Math.min(19, target));
-				int subject = 1;
-				for (var partition : partitions) {
-					try (var rows = tripleStore.getTriplesRange(txn, -1, 10, -1, -1, true, partition.range())) {
-						int first = subject;
-						for (long[] row; (row = rows.next()) != null; subject++) {
-							assertThat(row).containsExactly(subject, 10, 51, subject % 2);
-						}
-						assertThat(subject - first).isBetween(19 / partitions.length, 1 + (18 / partitions.length));
-						assertThat(partition.estimatedRows()).isEqualTo(subject - first);
-						// At most one row beyond the partition to detect its exclusive end.
-						assertThat(rows.getSourceRowsScannedActual()).isBetween(partition.estimatedRows(),
-								partition.estimatedRows() + 1);
-					}
-				}
-				assertThat(subject).isEqualTo(20);
-			}
-			for (long p : new long[] { 1, 5, 9, 11, 15, 20 }) {
-				var partitions = tripleStore.planRootScanPartitions(txn, -1, p, -1, -1, true, 8);
-				assertThat(partitions).hasSize(1);
-				assertThat(partitions[0].estimatedRows()).isEqualTo(p == 5 || p == 15 ? 1L : 0L);
-			}
-		}
-	}
-
-	@Test
-	void clippedLogicalRanksUseOnlyBoundaryChunksAndHonourCancellation() throws Exception {
-		tripleStore.startTransaction();
-		for (long subject = 1; subject <= 4096; subject++) {
-			store(subject, 10, 51, 0, true);
-		}
-		tripleStore.commit();
-		var index = tripleStore.getIndexes()
-				.stream()
-				.filter(i -> i.toString().equals("posc"))
-				.findFirst()
-				.orElseThrow();
-		try (Txn txn = tripleStore.getTxnManager().createReadTxn();
-				MemoryStack stack = MemoryStack.stackPush();
-				var cursor = new LogicalIndexCursor(stack, txn.get(), index.getDB(true),
-						index.getIndexSplitPosition())) {
-			long[] low = { 10, 51, 7, 0 };
-			long[] high = { 10, 51, 4093, 0 };
-			var ranges = cursor.partitionByRank(low, high, 8, () -> false);
-			assertThat(ranges).hasSize(8);
-			long subject = 7;
-			for (var range : ranges) {
-				assertThat(range.firstKey())
-						.containsExactly(LmdbExactPrefixRunCursor.encodePrefix(new long[] { 10, 51, subject, 0 }));
-				assertThat(range.estimatedRows()).isBetween(510L, 511L);
-				subject += range.estimatedRows();
-			}
-			assertThat(subject).isEqualTo(4094);
-			assertThat(cursor.chunksRead()).isLessThanOrEqualTo(2L + ranges.size());
-			assertThatThrownBy(() -> cursor.partitionByRank(low, high, 8, () -> true))
-					.isInstanceOf(CancellationException.class);
-			assertThat(cursor.seekCeiling(low)).containsExactly(low);
-		}
-	}
-
-	@Test
-	void wideSkewUsesBoundedAnchorHintsWithoutClaimingRowWeights() throws Exception {
-		int exactRows = LogicalIndexCursor.MAX_EXACT_RANK_CHUNKS * Chunks.MAX_CHUNK_SIZE;
-		int total = exactRows + 2048;
-		for (int start : new int[] { 0, exactRows }) {
-			int size = start == 0 ? exactRows : total - start;
-			long[] s = new long[size];
-			long[] p = new long[size];
-			long[] o = new long[size];
-			long[] c = new long[size];
-			for (int i = 0; i < size; i++) {
-				s[i] = start + i + 1;
-				p[i] = 10;
-				o[i] = s[i] > total - 32 ? 9_000_000 : 51;
-			}
-			tripleStore.startTransaction();
-			tripleStore.storeTriplesAligned(s, p, o, c, size, true);
-			tripleStore.commit();
-			if (start == 0) {
-				assertThat(tripleStore.explicitIndexChunkCounts().get("posc"))
-						.isEqualTo((long) LogicalIndexCursor.MAX_EXACT_RANK_CHUNKS);
-				try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
-					var ranges = tripleStore.planRootScanPartitions(txn, -1, 10, -1, -1, true, 16);
-					assertThat(ranges).hasSize(16);
-					assertThat(ranges).allSatisfy(r -> assertThat(r.estimatedRows()).isEqualTo(exactRows / 16));
-				}
-			}
-		}
-
-		assertThat(tripleStore.explicitIndexChunkCounts().get("posc"))
-				.isGreaterThan((long) LogicalIndexCursor.MAX_EXACT_RANK_CHUNKS);
-		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
-			// Fail in the exact count and again while selecting an anchor. Both failures must escape and all
-			// resources must be released so the same reader can immediately replan and scan.
-			for (int stop : new int[] { 4, LogicalIndexCursor.MAX_EXACT_RANK_CHUNKS + 3 }) {
-				int[] polls = { 0 };
-				var cancellation = new CancellationException("cancel rank");
-				try (var ignored = QueryExecutionContext.activateReplaySafepoint(() -> {
-					if (++polls[0] == stop) {
-						throw cancellation;
-					}
-				})) {
-					assertThatThrownBy(() -> tripleStore.planRootScanPartitions(txn, -1, 10, -1, -1, true, 16))
-							.hasRootCause(cancellation);
-				}
-			}
-			var partitions = tripleStore.planRootScanPartitions(txn, -1, 10, -1, -1, true, 16);
-			assertThat(partitions).hasSize(16);
-			int next = 1;
-			for (var partition : partitions) {
-				assertThat(partition.estimatedRows()).isEqualTo(-1L);
-				int start = next;
-				try (var rows = tripleStore.getTriplesRange(txn, -1, 10, -1, -1, true, partition.range())) {
-					for (long[] row; (row = rows.next()) != null; next++) {
-						assertThat(row).containsExactly(next, 10, next > total - 32 ? 9_000_000 : 51, 0);
-					}
-					assertThat(rows.getSourceRowsScannedActual()).isBetween((long) next - start,
-							(long) next - start + 1);
-				}
-				assertThat(next - start).isBetween(1, total / 4);
-			}
-			assertThat(next).isEqualTo(total + 1);
-			var plan = tripleStore.prefixRunPlan(txn, new int[] { TripleIndex.OBJ_IDX }, -1, 10, -1, -1);
-			assertThat(tripleStore.planPrefixRunSplitValues(txn, plan, -1, 10, -1, -1, true, 16, plan.prefixLength()))
-					.isDeepEqualTo(new long[][] { { 10, 9_000_000 } });
-		}
-	}
-
-	@Test
-	void wideCutsBalancePackedAndSingletonChunksWithoutLeakingPhysicalWeights(@TempDir File directory)
-			throws Exception {
-		// Half the rows share one context and pack 32 to a chunk, the rest occupy one chunk apiece.
-		// Equal physical ranks hand almost the entire first half to a single worker.
-		assertBalancedContextRange(directory, 65_536, 1, 32_768);
-	}
-
-	@Test
-	void wideCutsFindACompactRunBetweenSingletons(@TempDir File directory) throws Exception {
-		// This run holds one eighth of all rows but less than one percent of all chunk anchors.
-		assertBalancedContextRange(directory, 131_072, 40_034, 16_384);
-	}
-
-	private static long contextFor(int subject, int begin, int length) {
-		if (subject < begin) {
-			return subject - 1;
-		}
-		return Math.max(begin - 1, subject - length);
-	}
-
-	private static void assertBalancedContextRange(File directory, int total, int firstPacked, int length)
-			throws Exception {
-		int batch = 16_384;
-		int target = 32;
-		try (var store = new TripleStore(directory, new LmdbStoreConfig("cpos"), null)) {
-			long[] subjects = new long[batch];
-			long[] predicates = new long[batch];
-			long[] objects = new long[batch];
-			long[] contexts = new long[batch];
-			Arrays.fill(predicates, 10L);
-			Arrays.fill(objects, 51L);
-			for (int start = 0; start < total; start += batch) {
-				for (int i = 0; i < batch; i++) {
-					subjects[i] = start + i + 1;
-					contexts[i] = contextFor(start + i + 1, firstPacked, length);
-				}
-				store.startTransaction();
-				store.storeTriplesAligned(subjects, predicates, objects, contexts, batch, true);
-				store.commit();
-			}
-
-			try (Txn txn = store.getTxnManager().createReadTxn()) {
-				var ranges = store.planRootScanPartitions(txn, -1, -1, -1, -1, true, target);
-				assertThat(ranges).hasSize(target);
-				int next = 1;
-				for (var range : ranges) {
-					assertThat(range.estimatedRows()).isEqualTo(-1L);
-					int begin = next;
-					try (var rows = store.getTriplesRange(txn, -1, -1, -1, -1, true, range.range())) {
-						for (long[] row; (row = rows.next()) != null; next++) {
-							assertThat(row).containsExactly(next, 10, 51,
-									contextFor(next, firstPacked, length));
-						}
-						assertThat(rows.getSourceRowsScannedActual()).isBetween((long) next - begin,
-								(long) next - begin + 1);
-					}
-					assertThat(next - begin).isBetween(1, 2 * total / target);
-				}
-				assertThat(next).isEqualTo(total + 1);
-			}
 		}
 	}
 

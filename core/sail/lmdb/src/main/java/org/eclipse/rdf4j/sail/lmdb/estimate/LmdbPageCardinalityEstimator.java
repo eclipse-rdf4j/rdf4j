@@ -332,15 +332,7 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 		@InternalUseOnly
 		public List<RankedRange> partitionByRank(String dbName, byte[] first, byte[] last, int partitions)
 				throws IOException {
-			return partitionByRank(dbName, first, last, partitions, () -> false, null);
-		}
-
-		/** With a chunk measure, adjust physical cuts for sampled occupancy and return unknown logical weights. */
-		@InternalUseOnly
-		public List<RankedRange> partitionByRank(String dbName, byte[] first, byte[] last, int partitions,
-				BooleanSupplier cancelled, ChunkRowMeasure chunks) throws IOException {
 			SnapshotCache current = openSnapshot();
-			LmdbBtreeRangeCounter.checkCancelled(cancelled);
 			if (current.meta.txnId() != current.txnId) {
 				return null;
 			}
@@ -348,7 +340,7 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 			if (db == null || db.isEmpty() || db.flags() != 0) {
 				return null;
 			}
-			return exactCounter(current, dbName).partitionByRank(db, first, last, partitions, cancelled, chunks);
+			return exactCounter(current, dbName).partitionByRank(db, first, last, partitions);
 		}
 
 		public long totalEntries(String dbName) throws IOException {

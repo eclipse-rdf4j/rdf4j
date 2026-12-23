@@ -217,6 +217,8 @@ class TripleStore implements Closeable {
 	private static final byte[] INFERRED_STATEMENT_COUNT_KEY = "statement-counts-inferred"
 			.getBytes(StandardCharsets.US_ASCII);
 	private static final long STATEMENT_COUNTS_VERSION = 1L;
+	/** Predicate runs spanning at most this many chunks are weighted by their exact row count. */
+	private static final long EXACT_PREDICATE_COUNT_MAX_CHUNKS = 64L;
 	static final String NAMESPACE_DATABASE_NAME = "namespaces";
 	static final byte[] NAMESPACE_FORMAT_KEY = "format".getBytes(StandardCharsets.US_ASCII);
 	static final byte[] NAMESPACE_SNAPSHOT_KEY = "snapshot".getBytes(StandardCharsets.US_ASCII);
@@ -4430,7 +4432,7 @@ class TripleStore implements Closeable {
 			// Bisect over logical tuples, not chunk anchors: a chunk holds up to MAX_CHUNK_SIZE statements, and a
 			// range covered by a single chunk must still be divisible.
 			long[][] bounds = logicalRangeBounds(cursor, index, subj, pred, obj, context);
-			if (bounds == null || Arrays.equals(bounds[0], bounds[1])) {
+			if (bounds == null) {
 				return result;
 			}
 			long[] first = bounds[0];
@@ -4496,11 +4498,15 @@ class TripleStore implements Closeable {
 			throw new SailException(e);
 		}
 		try (MemoryStack stack = MemoryStack.stackPush()) {
-			long txn = txnRef.get();
 			if (isChunked(index)) {
-				return planChunkRanges(stack, txnRef, index, subj, pred, obj, context, explicit, targetPartitions,
-						tupleLength);
+				// Chunk keys are chunk anchors and page ranks count chunks, not rows: plan over logical tuples instead.
+				try (LogicalIndexCursor cursor = new LogicalIndexCursor(stack, txnRef.get(), index.getDB(explicit),
+						index.getIndexSplitPosition())) {
+					return planLogicalScanRanges(stack, txnRef, cursor, index, subj, pred, obj, context, explicit,
+							targetPartitions, tupleLength);
+				}
 			}
+			long txn = txnRef.get();
 			int dbi = index.getDB(explicit);
 
 			MDBVal maxKey = MDBVal.malloc(stack);
@@ -4596,6 +4602,62 @@ class TripleStore implements Closeable {
 		}
 	}
 
+	/**
+	 * The first and the last row (index-order tuples) of the pattern's range, or {@code null} when the range holds
+	 * fewer than two distinct rows.
+	 */
+	private static long[][] logicalRangeBounds(LogicalIndexCursor cursor, TripleIndex index, long subj, long pred,
+			long obj, long context) throws IOException {
+		long[][] ends = logicalRangeEnds(cursor, index, subj, pred, obj, context);
+		if (ends == null || Arrays.compareUnsigned(ends[0], ends[1]) >= 0) {
+			return null;
+		}
+		return ends;
+	}
+
+	/**
+	 * The first and the last row (index-order tuples) of the pattern's range, equal when the range holds one row, or
+	 * {@code null} when it holds none.
+	 */
+	private static long[][] logicalRangeEnds(LogicalIndexCursor cursor, TripleIndex index, long subj, long pred,
+			long obj, long context) throws IOException {
+		long[] min = new long[4];
+		long[] max = new long[4];
+		index.getMinEntry(min, subj, pred, obj, context);
+		index.getMaxEntry(max, subj, pred, obj, context);
+		if (context == ValueIds.NULL_CONTEXT) {
+			int[] indexMap = index.getIndexMap();
+			for (int i = 0; i < indexMap.length; i++) {
+				if (indexMap[i] == TripleIndex.CONTEXT_IDX) {
+					max[i] = ValueIds.NULL_CONTEXT;
+					break;
+				}
+			}
+		}
+		long[] found = cursor.seekCeiling(min);
+		if (found == null || Arrays.compareUnsigned(found, max) > 0) {
+			return null;
+		}
+		long[] first = found.clone();
+		found = cursor.seekCeiling(max);
+		if (found == null || Arrays.compareUnsigned(found, max) != 0) {
+			found = cursor.floorBelow(max);
+		}
+		if (found == null || Arrays.compareUnsigned(found, first) < 0) {
+			return null;
+		}
+		return new long[][] { first, found.clone() };
+	}
+
+	private static byte[] encodeEntry(long[] entry) {
+		ByteBuffer buffer = ByteBuffer.allocate(TripleIndex.MAX_KEY_LENGTH);
+		Varint.writeListUnsigned(buffer, entry);
+		buffer.flip();
+		byte[] key = new byte[buffer.remaining()];
+		buffer.get(key);
+		return key;
+	}
+
 	/** Round down to whole runs. On a repeated quantile within a heavy run, seek its immediate successor. */
 	private static List<RankedRange> alignRuns(List<RankedRange> ranges, int width, long cursor, ByteBuffer buffer,
 			MDBVal key, MDBVal value, byte[] last) throws IOException {
@@ -4642,153 +4704,113 @@ class TripleStore implements Closeable {
 		return Arrays.copyOf(raw, length);
 	}
 
-	private List<RankedRange> planChunkRanges(MemoryStack stack, Txn txnRef, TripleIndex index, long subj, long pred,
-			long obj, long context, boolean explicit, int targetPartitions, int tupleLength) throws IOException {
-		try (LogicalIndexCursor cursor = new LogicalIndexCursor(stack, txnRef.get(), index.getDB(explicit),
-				index.getIndexSplitPosition())) {
-			long[][] bounds = logicalRangeBounds(cursor, index, subj, pred, obj, context);
-			if (bounds == null) {
-				return List.of(new RankedRange(null, 0L));
-			}
-			long[] firstValues = bounds[0];
-			long[] lastValues = bounds[1];
-			if (Arrays.equals(firstValues, lastValues)) {
-				return List.of(new RankedRange(encodeEntry(firstValues), 1L));
-			}
-			// Only price a verified read snapshot, as on the plain-key path. Page ranks themselves count
-			// physical anchors, not logical rows, so use the pinned chunk cursor for both ranking passes.
-			if (exactIndexReader != null && txnRef.isReadOnly()) {
-				try (var view = exactReadView(txnRef)) {
-					if (view != null) {
-						var cancelled = exactIndexCancellation(NativeLmdbQuerySource.captureCursorCancellation());
-						var ranked = cursor.partitionByRank(firstValues, lastValues, targetPartitions, cancelled);
-						if (ranked != null) {
-							return alignChunkRuns(ranked, tupleLength, cursor, lastValues);
+	/**
+	 * The chunked-index counterpart of {@link #planScanRanges}, planned over rows instead of chunk anchors. Page ranks
+	 * of a chunked index count chunks: their cuts are chunk anchors, which are rows too, and their weights are scaled
+	 * by the index's mean rows per chunk. Without exact page access, or when no chunk anchor falls inside the range, it
+	 * interpolates between the first and last rows and snaps every cut to a row.
+	 */
+	private List<RankedRange> planLogicalScanRanges(MemoryStack stack, Txn txnRef, LogicalIndexCursor cursor,
+			TripleIndex index, long subj, long pred, long obj, long context, boolean explicit, int targetPartitions,
+			int tupleLength) throws IOException {
+		long[][] ends = logicalRangeEnds(cursor, index, subj, pred, obj, context);
+		if (ends == null) {
+			return List.of(new RankedRange(null, 0L));
+		}
+		long[] first = ends[0];
+		long[] last = ends[1];
+		if (Arrays.equals(first, last)) {
+			return List.of(new RankedRange(encodeEntry(first), 1L));
+		}
+		if (exactIndexReader != null && txnRef.isReadOnly()) {
+			try (var view = exactReadView(txnRef)) {
+				if (view != null) {
+					String name = index.getName(explicit);
+					List<RankedRange> ranked = view.partitionByRank(name, encodeEntry(first), encodeEntry(last),
+							targetPartitions);
+					// A range within one chunk has no anchor to cut at: cut between its rows instead.
+					if (ranked != null && ranked.size() > 1) {
+						long chunks = view.totalEntries(name);
+						double rowsPerChunk = chunks > 0
+								? (double) readStatementCount(stack, txnRef.get(), explicit) / chunks
+								: 1D;
+						List<RankedRange> rows = new ArrayList<>(ranked.size());
+						for (RankedRange range : ranked) {
+							rows.add(new RankedRange(range.firstKey(),
+									Math.max(1L, Math.round(range.estimatedRows() * rowsPerChunk))));
 						}
-						// A wide range would make two linear walks more expensive than splitting the work.
-						// Use existing anchors as cuts, adjusting their spacing for sampled chunk occupancy.
-						// The pinned plane count can reveal a missed packed run, but says nothing about
-						// a predicate, context or other subset. Never count a subrange just to plan it.
-						long planeRows = boundMask(subj, pred, obj, context) == 0
-								? readStatementCount(stack, txnRef.get(), explicit)
-								: -1L;
-						int split = index.getIndexSplitPosition();
-						var hints = view.partitionByRank(index.getName(explicit), encodeEntry(firstValues),
-								encodeEntry(lastValues), targetPartitions, cancelled, new ChunkRowMeasure() {
-									@Override
-									public long measure(ByteBuffer key, ByteBuffer value) throws IOException {
-										return ChunkRowMeasure.pack(Chunks.tupleCount(value, 4, split), 0);
-									}
-
-									@Override
-									public long databaseRows() {
-										return planeRows;
-									}
-								});
-						if (hints != null && hints.size() > 1) {
-							return alignChunkRuns(hints, tupleLength, cursor, lastValues);
-						}
+						return alignLogicalRuns(rows, tupleLength, cursor, last);
 					}
 				}
 			}
-
-			// Older readers may outlive both meta pages. Keep the original logical interpolation fallback.
-			long[] splitValues = new long[4];
-			long[] previous = firstValues;
-			List<RankedRange> splits = new ArrayList<>();
-			splits.add(new RankedRange(encodeEntry(previous), -1L));
-			for (int i = 1; i < targetPartitions; i++) {
-				bucketStart((double) i / targetPartitions, firstValues, lastValues, splitValues);
-				long[] snapped = cursor.seekCeiling(splitValues);
-				if (snapped == null || Arrays.compareUnsigned(snapped, lastValues) > 0) {
-					break;
-				}
-				if (Arrays.compareUnsigned(snapped, previous) > 0) {
-					previous = snapped.clone();
-					splits.add(new RankedRange(encodeEntry(previous), -1L));
-				}
-			}
-			return alignChunkRuns(splits, tupleLength, cursor, lastValues);
 		}
+		List<RankedRange> splits = new ArrayList<>();
+		splits.add(new RankedRange(encodeEntry(first), -1L));
+		long[] splitValues = new long[4];
+		long[] previous = first;
+		for (int i = 1; i < targetPartitions; i++) {
+			bucketStart((double) i / targetPartitions, first, last, splitValues);
+			long[] snapped = cursor.seekCeiling(splitValues);
+			if (snapped == null) {
+				break; // interpolated tuple is past the end of the index
+			}
+			// keep only splits strictly inside (first, last]: a split == last still yields a non-empty right
+			// partition holding exactly that row
+			if (Arrays.compareUnsigned(snapped, previous) <= 0) {
+				continue;
+			}
+			if (Arrays.compareUnsigned(snapped, last) > 0) {
+				break;
+			}
+			previous = snapped.clone();
+			splits.add(new RankedRange(encodeEntry(previous), -1L));
+		}
+		return alignLogicalRuns(splits, tupleLength, cursor, last);
 	}
 
-	private static List<RankedRange> alignChunkRuns(List<RankedRange> ranges, int width, LogicalIndexCursor cursor,
+	/** {@link #alignRuns} over rows of a chunked index: a repeated run prefix seeks the first row of the next run. */
+	private static List<RankedRange> alignLogicalRuns(List<RankedRange> ranges, int width, LogicalIndexCursor cursor,
 			long[] last) throws IOException {
 		if (width == 4 || ranges.size() < 2) {
 			return ranges;
 		}
-		List<RankedRange> aligned = new ArrayList<>();
+		List<RankedRange> aligned = new ArrayList<>(ranges.size());
+		long[] row = new long[4];
 		long[] previous = null;
 		for (RankedRange range : ranges) {
-			byte[] raw = range.firstKey();
-			long[] target = new long[4];
-			Varint.readListUnsigned(ByteBuffer.wrap(raw), target);
-			Arrays.fill(target, width, 4, 0L);
-			if (previous != null && Arrays.compareUnsigned(previous, target) > 0) {
+			byte[] key = range.firstKey();
+			Varint.readListUnsigned(ByteBuffer.wrap(key), row);
+			long[] prefix = Arrays.copyOf(row, width);
+			if (previous != null && Arrays.compareUnsigned(previous, prefix) > 0) {
 				continue;
 			}
-			if (Arrays.equals(previous, target)) {
-				int field = width - 1;
-				while (field >= 0 && target[field] == Long.MAX_VALUE) {
-					target[field--] = 0L;
-				}
-				if (field < 0) {
+			if (Arrays.equals(previous, prefix)) {
+				long[] successor = runSuccessor(prefix);
+				if (successor == null) {
 					break;
 				}
-				target[field]++;
-				long[] next = cursor.seekCeiling(target);
-				if (next == null || Arrays.compareUnsigned(next, last) > 0) {
+				long[] found = cursor.seekCeiling(successor);
+				if (found == null || Arrays.compareUnsigned(found, last) > 0) {
 					break;
 				}
-				raw = encodeEntry(next);
-				System.arraycopy(next, 0, target, 0, width);
+				key = encodeEntry(found);
+				prefix = Arrays.copyOf(found, width);
 			}
-			aligned.add(new RankedRange(raw, -1L));
-			previous = target;
+			aligned.add(new RankedRange(key, -1L));
+			previous = prefix;
 		}
 		return aligned;
 	}
 
-	/**
-	 * The first and the last row (index-order tuples) of the pattern's range, or {@code null} for an empty range.
-	 */
-	private static long[][] logicalRangeBounds(LogicalIndexCursor cursor, TripleIndex index, long subj, long pred,
-			long obj, long context) throws IOException {
-		long[] min = new long[4];
-		long[] max = new long[4];
-		index.getMinEntry(min, subj, pred, obj, context);
-		index.getMaxEntry(max, subj, pred, obj, context);
-		if (context == ValueIds.NULL_CONTEXT) {
-			int[] indexMap = index.getIndexMap();
-			for (int i = 0; i < indexMap.length; i++) {
-				if (indexMap[i] == TripleIndex.CONTEXT_IDX) {
-					max[i] = ValueIds.NULL_CONTEXT;
-					break;
-				}
+	/** The smallest row after every row that starts with {@code prefix}, or {@code null} when none can exist. */
+	private static long[] runSuccessor(long[] prefix) {
+		long[] successor = Arrays.copyOf(prefix, 4);
+		for (int i = prefix.length - 1; i >= 0; i--) {
+			if (++successor[i] != 0) {
+				return successor;
 			}
 		}
-		long[] found = cursor.seekCeiling(min);
-		if (found == null || Arrays.compareUnsigned(found, max) > 0) {
-			return null;
-		}
-		long[] first = found.clone();
-		found = cursor.seekCeiling(max);
-		if (found == null || Arrays.compareUnsigned(found, max) != 0) {
-			found = cursor.floorBelow(max);
-		}
-		if (found == null || Arrays.compareUnsigned(first, found) > 0) {
-			return null;
-		}
-		return new long[][] { first, found.clone() };
-	}
-
-	private static byte[] encodeEntry(long[] entry) {
-		ByteBuffer buffer = ByteBuffer.allocate(TripleIndex.MAX_KEY_LENGTH);
-		Varint.writeListUnsigned(buffer, entry);
-		buffer.flip();
-		byte[] key = new byte[buffer.remaining()];
-		buffer.get(key);
-		return key;
+		return null;
 	}
 
 	private static byte[] copyKey(MDBVal keyData) {
@@ -5135,14 +5157,14 @@ class TripleStore implements Closeable {
 	 * count instead of ranges of equal key space. On a predicate-leading index the first key of a predicate marks the
 	 * boundary between two predicates' runs, so the difference of two approximate key ranks is the approximate size of
 	 * the run between them, in entries; entries are chunks, so the sizes are scaled to statements by the plane's exact
-	 * statement count. Ranks come from a B-tree descent over the pinned snapshot's pages
-	 * ({@link LmdbPageCardinalityEstimator#estimateEntryRanks}), which costs one page read per tree level per predicate
-	 * rather than one per statement.
+	 * statement count, except for runs of a few chunks, whose footers are counted exactly. Ranks come from a B-tree
+	 * descent over the pinned snapshot's pages ({@link LmdbPageCardinalityEstimator#estimateEntryRanks}), which costs
+	 * one page read per tree level per predicate rather than one per statement.
 	 * <p>
-	 * {@code txnRef} is only read for its transaction id, so the estimate describes exactly the snapshot the caller is
-	 * scanning. {@code null} is returned — meaning "carry on without weights" — when the page cardinality estimator is
-	 * disabled, when no configured index is predicate-leading, or when reading the data file fails; the estimate is an
-	 * optimisation and never a correctness input.
+	 * {@code txnRef} supplies the transaction id and the short-run counts, so the estimate describes exactly the
+	 * snapshot the caller is scanning. {@code null} is returned — meaning "carry on without weights" — when the page
+	 * cardinality estimator is disabled, when no configured index is predicate-leading, or when reading the data file
+	 * fails; the estimate is an optimisation and never a correctness input.
 	 */
 	long[] approximatePredicateStatementCounts(Txn txnRef, boolean explicit, long[] sortedPredicates) {
 		LmdbPageCardinalityEstimator estimator = pageEstimator;
@@ -5183,13 +5205,32 @@ class TripleStore implements Closeable {
 				predicateStartKeys[i] = toArray(keyBuffer);
 			}
 			long[] ranks = estimator.estimateEntryRanks(txnId, dbName, predicateStartKeys);
-			// Ranks count LMDB entries, which are chunks of up to Chunks.MAX_CHUNK_SIZE statements: scale them by
-			// the exact statements per entry of this plane.
-			double rowsPerEntry = (double) rows / total;
+			// Ranks count LMDB entries, which are chunks of up to Chunks.MAX_CHUNK_SIZE statements. A short run's
+			// partly filled chunks are far from the plane's average fill: a predicate with six statements in one chunk
+			// must not be weighted like a full chunk. Count the few footers of short runs exactly, and scale the
+			// remaining runs by the statements per entry that the exact counts leave over.
+			boolean chunked = isChunked(predicateLeading);
 			long[] counts = new long[sortedPredicates.length];
+			long[] entries = new long[sortedPredicates.length];
+			boolean[] exact = new boolean[sortedPredicates.length];
+			long scaledRows = rows;
+			long scaledEntries = total;
 			for (int i = 0; i < counts.length; i++) {
 				long end = i + 1 < ranks.length ? ranks[i + 1] : total;
-				counts[i] = Math.round(Math.max(0, end - ranks[i]) * rowsPerEntry);
+				entries[i] = Math.max(0, end - ranks[i]);
+				if (chunked && entries[i] <= EXACT_PREDICATE_COUNT_MAX_CHUNKS) {
+					exact[i] = true;
+					counts[i] = exactRangeRows(txnRef, predicateLeading, explicit, predicateStartKeys[i],
+							i + 1 < counts.length ? predicateStartKeys[i + 1] : null);
+					scaledRows -= counts[i];
+					scaledEntries -= entries[i];
+				}
+			}
+			double rowsPerEntry = scaledEntries > 0 ? (double) Math.max(0, scaledRows) / scaledEntries : 0D;
+			for (int i = 0; i < counts.length; i++) {
+				if (!exact[i]) {
+					counts[i] = Math.round(entries[i] * rowsPerEntry);
+				}
 			}
 			return counts;
 		} catch (InterruptedException e) {
@@ -5198,6 +5239,19 @@ class TripleStore implements Closeable {
 		} catch (IOException | RuntimeException e) {
 			logger.debug("Approximate predicate statement counts unavailable on index {}", predicateLeading, e);
 			return null;
+		}
+	}
+
+	/** The exact number of rows with a key in {@code [lower, upper)} on a chunked index of the pinned snapshot. */
+	private long exactRangeRows(Txn txnRef, TripleIndex index, boolean explicit, byte[] lower, byte[] upper)
+			throws IOException, InterruptedException {
+		long readStamp = txnRef.lockManager().readLock();
+		try {
+			return ChunkedExactIndexCounter
+					.count(txnRef.get(), index, explicit, lower, upper, Thread.currentThread()::isInterrupted)
+					.entries();
+		} finally {
+			txnRef.lockManager().unlockRead(readStamp);
 		}
 	}
 

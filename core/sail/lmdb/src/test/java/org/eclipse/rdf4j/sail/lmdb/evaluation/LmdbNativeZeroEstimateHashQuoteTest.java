@@ -122,11 +122,11 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 							connection.add(subject(i), filler, VALUE);
 						}
 					}
-					// The chunk writer may reorder writes within a transaction by key. Publish the filler first
-					// so its observations cannot interleave with the build predicate's observations.
-					connection.commit();
-					connection.begin();
 				}
+				// A commit can record its rows in index order rather than insertion order: commit the fillers first so
+				// that every build triple is observed after the sampler is full.
+				connection.commit();
+				connection.begin();
 				for (int i = 0; i <= BUILD_ROWS; i++) {
 					connection.add(subject(i), BUILD, VALUE);
 				}

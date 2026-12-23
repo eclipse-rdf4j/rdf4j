@@ -116,6 +116,7 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 	private boolean fetchNext;
 	private boolean remove;
 	private final long[] startTuple = new long[4];
+	private final long[] lowTuple = new long[4];
 	private long[] resumeExclusive;
 	private LmdbKeyRange range;
 	private long sourceRowsScannedActual;
@@ -580,21 +581,19 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		int result;
 		boolean seek = useIndex || resumeExclusive != null || !Arrays.equals(startTuple, state.minTuple)
 				|| range != null && range.lowKey() != null;
+		long[] chunkTarget = startTuple;
 		if (seek) {
-			// A partition can start inside a chunk. Clamp the logical seek as well as the LMDB anchor seek,
-			// otherwise the decoder will feed every worker the earlier rows in its first chunk.
-			if (range != null && range.decodedBounds() != null) {
-				range.decodedBounds().clampLowerBound(startTuple);
-			}
 			state.minKeyBuf.clear();
 			for (long value : startTuple) {
 				Varint.writeUnsigned(state.minKeyBuf, value);
 			}
 			state.minKeyBuf.flip();
-			if (range != null && range.decodedBounds() == null && range.lowKey() != null
+			if (range != null && range.lowKey() != null
 					&& compareKeyBuffer(range.lowKey()) < 0) {
 				state.minKeyBuf.clear();
 				state.minKeyBuf.put(range.lowKey()).flip();
+				// A partition can start inside a chunk: skip its rows below the low key without scanning them.
+				chunkTarget = decodeLowTuple(range.lowKey());
 			}
 			state.keyData.mv_data(state.minKeyBuf);
 			result = cursorGet(MDB_SET_KEY);
@@ -617,10 +616,22 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		if (result == MDB_SUCCESS) {
 			resetChunk();
 			if (seek) {
-				state.chunkInput.seek(startTuple);
+				state.chunkInput.seek(chunkTarget);
 			}
 		}
 		return result;
+	}
+
+	/**
+	 * The smallest tuple whose key is at or above {@code lowKey}. Fields a shorter key leaves out are zero, the least
+	 * unsigned value, so every stored tuple with that key prefix still compares at or above the result.
+	 */
+	private long[] decodeLowTuple(byte[] lowKey) {
+		ByteBuffer key = ByteBuffer.wrap(lowKey);
+		for (int i = 0; i < lowTuple.length; i++) {
+			lowTuple[i] = key.hasRemaining() ? Varint.readUnsigned(key) : 0L;
+		}
+		return lowTuple;
 	}
 
 	private int compareEntryToKey(long[] entry, byte[] key) {

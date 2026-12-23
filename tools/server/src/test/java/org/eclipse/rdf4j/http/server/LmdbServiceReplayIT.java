@@ -29,6 +29,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -143,6 +144,9 @@ public class LmdbServiceReplayIT {
 							.isZero();
 				}
 
+				// Build the fixture before opening the gate; the deadline measures the write and replay.
+				Model triplePressure = tripleGrowth ? growthStatements(TRIPLE_GROWTH_STATEMENT_COUNT) : null;
+
 				// The SERVICE endpoint variable is read from LMDB, forcing the local snapshot lookup before the gate.
 				String query = "SELECT ?value ?remoteValue WHERE { "
 						+ "<" + SUBJECT + "> <" + VALUE_PREDICATE + "> ?value . "
@@ -178,7 +182,7 @@ public class LmdbServiceReplayIT {
 					try (RepositoryConnection writer = repository.getConnection()) {
 						writer.begin();
 						if (tripleGrowth) {
-							writer.add(growthStatements(TRIPLE_GROWTH_STATEMENT_COUNT));
+							writer.add(triplePressure);
 						} else {
 							writer.add(overflowSubject, GROWTH_PREDICATE, Values.literal(growthLiteral));
 						}
@@ -277,7 +281,8 @@ public class LmdbServiceReplayIT {
 				printGrowthFailureDiagnostic("SERVICE replay acceptance deadline expired", failure, growthMetrics);
 				throw failure;
 			}
-			Thread.onSpinWait();
+			// Avoid repeatedly allocating a complete growth metrics snapshot while the writer uploads the fixture.
+			LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
 		}
 	}
 

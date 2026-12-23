@@ -12,7 +12,6 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.eclipse.rdf4j.sail.lmdb.LmdbUtil.E;
-import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_LAST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTFOUND;
@@ -25,12 +24,7 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_open;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.CancellationException;
-import java.util.function.BooleanSupplier;
 
-import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.RankedRange;
 import org.eclipse.rdf4j.sail.lmdb.util.ChunkInput;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -52,8 +46,6 @@ import org.lwjgl.util.lmdb.MDBVal;
 final class LogicalIndexCursor implements AutoCloseable {
 
 	private static final int TUPLE_LENGTH = 4;
-	// One count pass and at most one cut pass. Never scan the entire index just to split a wide query.
-	static final int MAX_EXACT_RANK_CHUNKS = 512;
 
 	private final int splitPoint;
 	private final long cursor;
@@ -81,108 +73,30 @@ final class LogicalIndexCursor implements AutoCloseable {
 	 * @return that tuple, or {@code null} when every stored tuple is smaller
 	 */
 	long[] seekCeiling(long[] target) throws IOException {
-		if (!positionAnchor(target)) {
+		encodeSeekKey(target);
+		int rc = getChecked(MDB_SET_RANGE);
+		int predecessor = rc == MDB_SUCCESS ? getChecked(MDB_PREV) : getChecked(MDB_LAST);
+		if (predecessor == MDB_SUCCESS) {
+			// The tuples of the chunk starting before the seek key may still reach it.
+			loadChunk();
+			if (chunk.seek(target) >= 0) {
+				// seek leaves the found tuple pending; consume it so that next() continues after it
+				return chunk.next();
+			}
+			return nextChunkFirstTuple();
+		}
+		if (rc != MDB_SUCCESS) {
+			chunkLoaded = false;
+			return null;
+		}
+		// The seek key sorts before every chunk; restore the position that the failed step back left undefined.
+		keyVal.mv_data(seekKey);
+		if (getChecked(MDB_SET_RANGE) != MDB_SUCCESS) {
+			chunkLoaded = false;
 			return null;
 		}
 		loadChunk();
-		// seek leaves the found tuple pending; consume it so that next() continues after it.
-		return chunk.seek(target) >= 0 ? chunk.next() : nextChunkFirstTuple();
-	}
-
-	/** Seek the anchor at or before the target, or the first anchor if the target precedes the index. */
-	private boolean positionAnchor(long[] target) throws IOException {
-		chunkLoaded = false;
-		encodeSeekKey(target);
-		if (getChecked(MDB_SET_RANGE) != MDB_SUCCESS) {
-			return getChecked(MDB_LAST) == MDB_SUCCESS;
-		}
-		// At an exact anchor hit no earlier chunk can contain the requested row.
-		return keyVal.mv_data().equals(seekKey) || getChecked(MDB_PREV) == MDB_SUCCESS
-				|| getChecked(MDB_FIRST) == MDB_SUCCESS;
-	}
-
-	/**
-	 * Rank existing inclusive endpoints on one pinned read cursor. Count whole chunks by footer, clipping the first and
-	 * last chunks to their actual row offsets. On the second pass decode only chunks that contain a cut, once even if
-	 * several cuts land in the same chunk. Return null if a wider range requires bounded anchor hints.
-	 */
-	List<RankedRange> partitionByRank(long[] first, long[] last, int partitions, BooleanSupplier cancelled)
-			throws IOException {
-		int end = offsetOf(last) + 1;
-		ByteBuffer endAnchor = ByteBuffer.allocate(keyVal.mv_data().remaining()).put(keyVal.mv_data()).flip();
-		int skip = offsetOf(first);
-		long rows = (long) end - skip;
-		int chunks = 1; // includes the terminal chunk whose logical offset was measured above
-		while (!keyVal.mv_data().equals(endAnchor)) {
-			checkCancellation(cancelled);
-			if (++chunks > MAX_EXACT_RANK_CHUNKS) {
-				return null;
-			}
-			rows = Math.addExact(rows, Chunks.tupleCount(dataVal.mv_data(), TUPLE_LENGTH, splitPoint));
-			requireNextAnchor();
-		}
-		if (rows <= 0 || partitions <= 0) {
-			throw new IOException("Invalid logical row range or partition count");
-		}
-		int count = (int) Math.min(rows, partitions);
-		long base = rows / count;
-		long remainder = rows % count;
-		List<RankedRange> ranges = new ArrayList<>(count);
-		long target = 0;
-		long before = -skip;
-		if (!positionAnchor(first)) {
-			throw new IOException("Missing first anchor while partitioning the pinned index");
-		}
-		while (true) {
-			checkCancellation(cancelled);
-			int size = Chunks.tupleCount(dataVal.mv_data(), TUPLE_LENGTH, splitPoint);
-			long after = Math.addExact(before, size);
-			if (target < after) {
-				loadChunk();
-				for (int i = 0; target < after && i < size; i++) {
-					long[] tuple = chunk.next();
-					if (tuple == null) {
-						throw new IOException("Statement chunk is shorter than its footer");
-					}
-					if (before + i == target) {
-						long weight = base + (ranges.size() < remainder ? 1 : 0);
-						ranges.add(new RankedRange(LmdbExactPrefixRunCursor.encodePrefix(tuple), weight));
-						target += weight;
-						if (target == rows) {
-							return ranges;
-						}
-					}
-				}
-			}
-			before = after;
-			requireNextAnchor();
-		}
-	}
-
-	private int offsetOf(long[] target) throws IOException {
-		if (positionAnchor(target)) {
-			loadChunk();
-			int offset = 0;
-			for (long[] tuple; (tuple = chunk.next()) != null; offset++) {
-				if (compare(tuple, target) == 0) {
-					return offset;
-				}
-			}
-		}
-		throw new IOException("Missing logical endpoint while partitioning the pinned index");
-	}
-
-	private void requireNextAnchor() throws IOException {
-		chunkLoaded = false;
-		if (getChecked(MDB_NEXT) != MDB_SUCCESS) {
-			throw new IOException("Truncated statement index while partitioning the pinned range");
-		}
-	}
-
-	private static void checkCancellation(BooleanSupplier cancelled) {
-		if (cancelled.getAsBoolean()) {
-			throw new CancellationException("Logical statement partitioning cancelled");
-		}
+		return chunk.next();
 	}
 
 	/**

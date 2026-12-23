@@ -578,178 +578,44 @@ final class LmdbBtreeRangeCounter {
 	 * adjacent IDs differ by orders of magnitude. The enclosing transaction pins all pages. Work is bounded by the
 	 * number of requested ranges times tree depth, independent of the number of rows in a run.
 	 */
-	List<RankedRange> partitionByRank(LmdbDb db, byte[] first, byte[] last, int partitions, BooleanSupplier cancelled,
-			ChunkRowMeasure chunks) throws IOException {
+	List<RankedRange> partitionByRank(LmdbDb db, byte[] first, byte[] last, int partitions) throws IOException {
 		double start = estimateRankFraction(db, first, first.length);
 		double end = estimateRankFraction(db, last, last.length, true);
-		Density[] samples = null;
-		if (chunks != null) {
-			if (!(end > start)) {
-				return null;
-			}
-			boolean expectPacked = chunks.databaseRows() > db.entries()
-					&& Arrays.compareUnsigned(first, rankSlot(db, 0D).key()) <= 0
-					&& Arrays.compareUnsigned(last, rankSlot(db, 1D).key()) >= 0;
-			samples = sampleChunkDensities(db, start, end, chunks, cancelled, expectPacked);
-			if (samples == null) {
-				return null;
-			}
-		}
 		List<RankedRange> ranges = new ArrayList<>();
 		byte[] previous = first;
 		double previousRank = start;
-		int bin = 0;
 		for (int i = 1; i < partitions; i++) {
-			checkCancelled(cancelled);
 			double fraction = start + (end - start) * i / partitions;
-			if (samples != null) {
-				double target = samples[samples.length - 1].mass * i / partitions;
-				while (bin < samples.length - 1 && samples[bin].mass < target) {
-					bin++;
+			LmdbPage page = rankPage(db.rootPgno());
+			double rank = 0D;
+			double scale = 1D;
+			for (int depth = 1; page.isBranch(); depth++) {
+				if (depth >= db.depth() || page.numKeys == 0) {
+					throw new IOException("Invalid branch in statement index at page " + page.expectedPgno);
 				}
-				Density sample = samples[bin];
-				fraction = sample.end - (sample.mass - target) / sample.rowsPerRank;
+				scale /= page.numKeys;
+				int child = Math.clamp((int) ((fraction - rank) / scale), 0, page.numKeys - 1);
+				rank += child * scale;
+				page = rankPage(page.branchPgnoAt(page.nodeOffset(child)));
 			}
-			RankSlot slot = rankSlot(db, fraction);
-			byte[] key = slot.key();
+			ensureOuterLeaf(page);
+			if (page.numKeys == 0) {
+				throw new IOException("Empty leaf in statement index at page " + page.expectedPgno);
+			}
+			scale /= page.numKeys;
+			int entry = Math.clamp((int) ((fraction - rank) / scale), 0, page.numKeys - 1);
+			byte[] key = new byte[page.keySizeAt(page.nodeOffset(entry))];
+			page.copyKey(entry, key);
 			if (Arrays.compareUnsigned(previous, key) >= 0 || Arrays.compareUnsigned(key, last) > 0) {
 				continue;
 			}
-			long weight = samples == null ? Math.max(1L, Math.round((slot.rank - previousRank) * db.entries())) : -1L;
-			ranges.add(new RankedRange(previous, weight));
+			double boundary = rank + entry * scale;
+			ranges.add(new RankedRange(previous, Math.max(1L, Math.round((boundary - previousRank) * db.entries()))));
 			previous = key;
-			previousRank = slot.rank;
+			previousRank = boundary;
 		}
-		long weight = samples == null ? Math.max(1L, Math.round((end - previousRank) * db.entries())) : -1L;
-		ranges.add(new RankedRange(previous, weight));
+		ranges.add(new RankedRange(previous, Math.max(1L, Math.round((end - previousRank) * db.entries()))));
 		return ranges;
-	}
-
-	private record RankSlot(LmdbPage page, int entry, double rank, double width) {
-		byte[] key() throws IOException {
-			byte[] key = new byte[page.keySizeAt(page.nodeOffset(entry))];
-			page.copyKey(entry, key);
-			return key;
-		}
-	}
-
-	private RankSlot rankSlot(LmdbDb db, double fraction) throws IOException {
-		LmdbPage page = rankPage(db.rootPgno());
-		double rank = 0D;
-		double scale = 1D;
-		for (int depth = 1; page.isBranch(); depth++) {
-			if (depth >= db.depth() || page.numKeys == 0) {
-				throw new IOException("Invalid branch in statement index at page " + page.expectedPgno);
-			}
-			scale /= page.numKeys;
-			int child = Math.clamp((int) ((fraction - rank) / scale), 0, page.numKeys - 1);
-			rank += child * scale;
-			page = rankPage(page.branchPgnoAt(page.nodeOffset(child)));
-		}
-		ensureOuterLeaf(page);
-		if (page.numKeys == 0) {
-			throw new IOException("Empty leaf in statement index at page " + page.expectedPgno);
-		}
-		scale /= page.numKeys;
-		int entry = Math.clamp((int) ((fraction - rank) / scale), 0, page.numKeys - 1);
-		return new RankSlot(page, entry, rank + entry * scale, scale);
-	}
-
-	// Sample about once per two leaves. Small slices need fewer probes but narrow, packed runs can
-	// be invisible between coarse samples in a large index. Reserve another 31 to refine detected jumps.
-	private static final int MIN_CHUNK_STRATA = 64;
-	private static final int MAX_CHUNK_STRATA = 256;
-	private static final int EXTRA_DENSITY_PROBES = 31;
-
-	private record Density(double end, double rowsPerRank, double mass) {
-	}
-
-	/**
-	 * A slot covers 1/(product of fanouts along its path) of the rank axis. Its logical density is therefore rows/slot
-	 * width, not just rows per chunk. A region of full chunks can occupy very little of the axis beside a region of
-	 * singletons. Bisect the largest observed mass discontinuities under a fixed budget. Only the choice of cuts is
-	 * approximate: every cut is still a real key in the pinned snapshot.
-	 */
-	private Density[] sampleChunkDensities(LmdbDb db, double start, double end, ChunkRowMeasure chunks,
-			BooleanSupplier cancelled, boolean expectPacked) throws IOException {
-		int strata = Math.clamp((long) Math.ceil((end - start) * db.leafPages() / 2),
-				MIN_CHUNK_STRATA, MAX_CHUNK_STRATA);
-		double[] positions = new double[strata + 1 + EXTRA_DENSITY_PROBES];
-		double[] density = new double[positions.length];
-		double stride = (end - start) / strata;
-
-		// One extra midpoint pass only if the exact full-plane count proves that all-singleton
-		// observations missed a packed run. Reuse every pilot sample. At most 2 * 256 + 1 + 31 probes.
-		for (int pass = 0; pass < 2; pass++) {
-			for (int i = pass; i <= strata; i += pass + 1) {
-				double position = i == strata ? Math.nextDown(end) : start + i * stride;
-				checkCancelled(cancelled);
-				RankSlot slot = rankSlot(db, position);
-				long[] measured = decodeLeafSlice(slot.page, slot.entry, slot.entry + 1, chunks);
-				if (measured == null || measured[1] <= 0) {
-					return null;
-				}
-				expectPacked &= measured[1] == 1;
-				positions[i] = position;
-				density[i] = measured[1] / slot.width;
-			}
-			if (!expectPacked || pass != 0) {
-				break;
-			}
-			strata *= 2;
-			stride /= 2;
-			positions = interleave(positions, strata);
-			density = interleave(density, strata);
-		}
-		int count = strata + 1;
-		while (count < positions.length) {
-			int index = count;
-			double largest = 0;
-			for (int j = 1; j < count; j++) {
-				double span = positions[j] - positions[j - 1];
-				double jump = Math.abs(density[j] - density[j - 1]);
-				if (span > stride / 128 && jump > Math.min(density[j], density[j - 1]) / 4
-						&& span * jump > largest) {
-					largest = span * jump;
-					index = j;
-				}
-			}
-			if (index == count) {
-				break;
-			}
-			double position = (positions[index - 1] + positions[index]) / 2;
-			checkCancelled(cancelled);
-			RankSlot slot = rankSlot(db, position);
-			long[] measured = decodeLeafSlice(slot.page, slot.entry, slot.entry + 1, chunks);
-			if (measured == null || measured[1] <= 0) {
-				return null;
-			}
-			System.arraycopy(positions, index, positions, index + 1, count - index);
-			System.arraycopy(density, index, density, index + 1, count - index);
-			positions[index] = position;
-			density[index] = measured[1] / slot.width;
-			count++;
-		}
-
-		// Integrate the nearest sample over each bin, then invert the cumulative mass at each desired cut.
-		Density[] result = new Density[count];
-		double mass = 0;
-		double lower = start;
-		for (int i = 0; i < count; i++) {
-			double upper = i == count - 1 ? end : (positions[i] + positions[i + 1]) / 2;
-			mass += (upper - lower) * density[i];
-			result[i] = new Density(upper, density[i], mass);
-			lower = upper;
-		}
-		return result;
-	}
-
-	private static double[] interleave(double[] samples, int strata) {
-		double[] expanded = new double[strata + 1 + EXTRA_DENSITY_PROBES];
-		for (int i = 0; i <= strata; i += 2) {
-			expanded[i] = samples[i / 2];
-		}
-		return expanded;
 	}
 
 	private LmdbPage rankPage(long pgno) throws IOException {

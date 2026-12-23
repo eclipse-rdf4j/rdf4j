@@ -66,53 +66,6 @@ class LmdbBtreeRangeCounterTest {
 	}
 
 	@Test
-	void onlyACertifiedWholePlaneCanDemandAnExtraDensityPass(@TempDir Path tempDir) throws Exception {
-		TreeFile tree = writeSingleBranchTree(tempDir.resolve("data.mdb"), 128, 1,
-				LmdbBtreeRangeCounterTest::statementKey);
-		try (LmdbDataFile file = new LmdbDataFile(tree.path.toFile(), tree.meta.byteOrder(), PAGE_SIZE)) {
-			var counter = new LmdbBtreeRangeCounter(file, tree.meta);
-			class Measure implements ChunkRowMeasure {
-				long total = -1L;
-				int probes;
-				boolean found;
-
-				@Override
-				public long measure(ByteBuffer key, ByteBuffer value) {
-					probes++;
-					boolean packed = key.get(key.position()) == 9; // between the pilot's even-numbered anchors
-					found |= packed;
-					return ChunkRowMeasure.pack(packed ? 32 : 1, 0);
-				}
-
-				@Override
-				public long databaseRows() {
-					return total;
-				}
-			}
-			var chunks = new Measure();
-			byte[] last = statementKey(127);
-			counter.partitionByRank(tree.db, statementKey(0), last, 8, () -> false, chunks);
-			assertEquals(65, chunks.probes, "unknown row total must not trigger a second pass");
-			assertFalse(chunks.found);
-			chunks.total = tree.db.entries() + 31;
-			chunks.probes = 0;
-			counter.partitionByRank(tree.db, statementKey(32), last, 8, () -> false, chunks);
-			assertEquals(65, chunks.probes, "whole-plane metadata cannot certify this subrange");
-			assertFalse(chunks.found);
-			chunks.probes = 0;
-			assertThrows(CancellationException.class, () -> counter.partitionByRank(tree.db,
-					statementKey(0), last, 8, () -> chunks.probes >= 67, chunks));
-			assertEquals(67, chunks.probes, "cancellation must interrupt the midpoint pass");
-			chunks.probes = 0;
-			chunks.found = false;
-			var cuts = counter.partitionByRank(tree.db, statementKey(0), last, 8, () -> false, chunks);
-			assertTrue(chunks.found);
-			assertTrue(chunks.probes >= 129 && chunks.probes <= 160);
-			assertTrue(cuts.stream().allMatch(range -> range.estimatedRows() == -1L));
-		}
-	}
-
-	@Test
 	void returnsWholeDatabaseCountFromMetadata(@TempDir Path tempDir) throws Exception {
 		TreeFile tree = writeSingleBranchTree(tempDir.resolve("data.mdb"), LARGE_RANGE_LEAVES, 1,
 				LmdbBtreeRangeCounterTest::statementKey);
