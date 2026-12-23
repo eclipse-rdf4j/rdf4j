@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.lwjgl.util.lmdb.LMDB.MDB_MAP_FULL;
+import static org.lwjgl.util.lmdb.LMDB.mdb_env_close;
 import static org.lwjgl.util.lmdb.LMDB.mdb_txn_abort;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -2268,11 +2269,19 @@ public class LmdbSailStoreTest {
 		}
 	}
 
-	/** The order that {@code directSourceFlushPublishesPreparedAndNamespaceWorkBeforeNativeStart} has to exclude. */
-	@Test
+	/**
+	 * The order that {@code directSourceFlushPublishesPreparedAndNamespaceWorkBeforeNativeStart} has to exclude. The
+	 * start-up worker publishes the RDF term domains for one pair of statement and dictionary snapshots. The start-up
+	 * cleanup of the dictionary's term indexes commits on a thread of its own, without the writer lease. If it commits
+	 * before the domains are certified, the worker has to rebuild them for the new pair in a second commit.
+	 */
+	@ParameterizedTest(name = "dictionary cleanup commits during the publication: {0}")
+	@ValueSource(booleans = { false, true })
 	@Timeout(60)
-	void startupDomainCommitAfterInitPublishesNoneOfTheSinksWork() throws Exception {
+	void startupDomainCommitAfterInitPublishesNoneOfTheSinksWork(boolean cleanupDuringPublication) throws Exception {
 		CountDownLatch releaseStartup = new CountDownLatch(1);
+		CountDownLatch releaseCleanup = new CountDownLatch(1);
+		AtomicBoolean commitCleanupAfterNextDomainCommit = new AtomicBoolean();
 		LmdbStoreConfig options = new LmdbStoreConfig("spoc,posc").setBulkOperationSize(256)
 				.setSketchEstimatorEnabled(false);
 		LmdbStore store = new LmdbStore(new File(dataDir, "startup-domain-commit"), options) {
@@ -2282,21 +2291,45 @@ public class LmdbSailStoreTest {
 				return new LmdbSailStore(directory, properties, config,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig, false, null, LmdbStoreFormat.fromProperties(valueProperties, valueConfig),
-								true),
-						(tripleDir, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDir,
-								tripleProperties, tripleConfig, values) {
+								true) {
 							@Override
-							DeferredRdfTermDomainPlan scanDeferredRdfTermDomains(TxnManager.Txn triples,
-									ValueStore.ReadSnapshot snapshot) throws IOException {
+							void beforeTermIndexMaintenanceForTest() throws InterruptedException {
+								releaseCleanup.await();
+							}
+						},
+						(tripleDir, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDir,
+								tripleProperties, tripleConfig, values, new TripleStore.EnvironmentLifecycle() {
+									@Override
+									public void afterOpen(long environment) {
+									}
+
+									/** Runs on the worker between its domain commit and the check of the pair. */
+									@Override
+									public void sync(long environment) throws IOException {
+										TripleStore.EnvironmentLifecycle.super.sync(environment);
+										if (commitCleanupAfterNextDomainCommit.compareAndSet(true, false)) {
+											releaseCleanup.countDown();
+											awaitTermIndexCleanup(values);
+										}
+									}
+
+									@Override
+									public void close(long environment) {
+										mdb_env_close(environment);
+									}
+								}) {
+							/** The worker asks this before it opens a read view, so the gate pins no snapshot. */
+							@Override
+							boolean hasDeferredRdfTermDomainStartup() {
 								try {
 									if (!releaseStartup.await(30, TimeUnit.SECONDS)) {
-										throw new IOException("the test did not release the start-up worker");
+										throw new IllegalStateException("the start-up worker was not released");
 									}
 								} catch (InterruptedException interrupted) {
 									Thread.currentThread().interrupt();
-									throw new IOException("start-up gate interrupted", interrupted);
+									throw new IllegalStateException("start-up gate interrupted", interrupted);
 								}
-								return super.scanDeferredRdfTermDomains(triples, snapshot);
+								return super.hasDeferredRdfTermDomainStartup();
 							}
 						});
 			}
@@ -2306,6 +2339,10 @@ public class LmdbSailStoreTest {
 			LmdbSailStore backing = store.getBackingStore();
 			backing.enableMultiThreading = false;
 			TripleStore triples = backing.getTripleStore();
+			if (!cleanupDuringPublication) {
+				releaseCleanup.countDown();
+				awaitTermIndexCleanup(backing.valueStore());
+			}
 			Statement prepared = F.createStatement(F.createIRI("urn:prestart:s"), F.createIRI("urn:prestart:p"),
 					F.createLiteral("prepared"));
 			try (SailSink sink = backing.getExplicitSailSource().sink(IsolationLevels.NONE)) {
@@ -2314,18 +2351,20 @@ public class LmdbSailStoreTest {
 			}
 			long before = triples.getNativeCommitGeneration();
 			// Its first mutation gives a sink the writer lease until the flush, so the commit has to come before it.
+			commitCleanupAfterNextDomainCommit.set(cleanupDuringPublication);
 			releaseStartup.countDown();
 			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
-			assertEquals("the start-up worker's own commit", before + 1, triples.getNativeCommitGeneration());
+			long afterStartup = before + (cleanupDuringPublication ? 2 : 1);
+			assertEquals("the start-up worker's own commits", afterStartup, triples.getNativeCommitGeneration());
 			try (SailSink sink = backing.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
 				sink.setNamespace("prestart", "urn:prestart:");
-				assertEquals(before + 1, triples.getNativeCommitGeneration());
+				assertEquals(afterStartup, triples.getNativeCommitGeneration());
 				try (SailDataset dataset = backing.getExplicitSailSource().dataset(IsolationLevels.NONE)) {
 					assertNull(dataset.getNamespace("prestart"));
 				}
 				sink.flush();
 			}
-			assertTrue(triples.getNativeCommitGeneration() > before + 1);
+			assertTrue(triples.getNativeCommitGeneration() > afterStartup);
 			try (SailDataset dataset = backing.getExplicitSailSource().dataset(IsolationLevels.NONE);
 					CloseableIteration<? extends Statement> rows = dataset.getStatements(null, null, null)) {
 				assertEquals(List.of(prepared), Iterations.asList(rows));
@@ -2333,7 +2372,17 @@ public class LmdbSailStoreTest {
 			}
 		} finally {
 			releaseStartup.countDown();
+			releaseCleanup.countDown();
 			store.shutDown();
+		}
+	}
+
+	private static void awaitTermIndexCleanup(ValueStore values) throws IOException {
+		try {
+			assertTrue(values.indexRebuildStatus(), values.awaitIndexRebuild(30, TimeUnit.SECONDS));
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new IOException("Interrupted while awaiting the term index cleanup", interrupted);
 		}
 	}
 
