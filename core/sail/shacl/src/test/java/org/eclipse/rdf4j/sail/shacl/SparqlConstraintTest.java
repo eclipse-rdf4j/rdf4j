@@ -16,6 +16,10 @@ import static org.junit.Assert.assertThrows;
 
 import java.io.IOException;
 import java.io.StringReader;
+import java.util.Arrays;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.query.Update;
 import org.eclipse.rdf4j.repository.RepositoryException;
@@ -114,8 +118,9 @@ public class SparqlConstraintTest {
 			// assert exception is thrown
 			RepositoryException repositoryException = assertThrows(RepositoryException.class, update::execute);
 			Throwable cause = repositoryException.getCause().getCause();
+			// the order of the bindings in the message is not specified, so compare it as a set
 			Assertions.assertEquals(
-					"org.eclipse.rdf4j.sail.shacl.ast.ShaclSparqlConstraintFailureException: The ?failure variable was true for <http://example.com/ns#InvalidCountry> in shape <http://example.com/ns#LanguageExampleShape> with result resultBindingSet: [this=http://example.com/ns#InvalidCountry;value=http://example.com/ns#invalidValue;failure=\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>;path=http://example.com/ns#germanLabel] and dataGraph: [] and query:PREFIX schema: <http://schema.org/> \n"
+					"org.eclipse.rdf4j.sail.shacl.ast.ShaclSparqlConstraintFailureException: The ?failure variable was true for <http://example.com/ns#InvalidCountry> in shape <http://example.com/ns#LanguageExampleShape> with result resultBindingSet: [BINDINGS] and dataGraph: [] and query:PREFIX schema: <http://schema.org/> \n"
 							+
 							"PREFIX ex: <http://example.com/ns#> \n" +
 							"\n" +
@@ -126,11 +131,21 @@ public class SparqlConstraintTest {
 							"  \t\t\t\t$this ex:germanLabel ?value .\n" +
 							"  \t\t\t\tBIND(isIri(?value) as ?failure)\n" +
 							"  \t\t\t}\n" +
-							"  \t\t\t",
-					cause.toString());
+							"  \t\t\t\nSORTED=failure=\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>;path=http://example.com/ns#germanLabel;this=http://example.com/ns#InvalidCountry;value=http://example.com/ns#invalidValue",
+					normalizeBindingOrder(cause.toString()));
 
 		}
 
+	}
+
+	private static String normalizeBindingOrder(String message) {
+		Matcher matcher = Pattern.compile("resultBindingSet: \\[(.*?)\\] and dataGraph").matcher(message);
+		if (!matcher.find()) {
+			return message;
+		}
+		String sorted = Arrays.stream(matcher.group(1).split(";")).sorted().collect(Collectors.joining(";"));
+		return message.substring(0, matcher.start(1)) + "BINDINGS" + message.substring(matcher.end(1))
+				+ "\nSORTED=" + sorted;
 	}
 
 }
