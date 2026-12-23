@@ -49,8 +49,10 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
  */
 final class NativeGraphQuery {
 
+	/** @param matchable false if no statement can match, see {@link QueryAlgebraUtil#hasPossibleOperands} */
 	record Prepared(String queryString, BindingSet graphBindings, BindingSet resultBindings,
-			FilterValueExpr filter, boolean existenceCheck, Dataset dataset, Set<Value> selectedGraphIdentities) {
+			FilterValueExpr filter, boolean existenceCheck, Dataset dataset, Set<Value> selectedGraphIdentities,
+			boolean matchable) {
 	}
 
 	private NativeGraphQuery() {
@@ -154,7 +156,8 @@ final class NativeGraphQuery {
 			});
 		}
 		return new Prepared(text, graphBindings, bindings, evaluated.get() ? null : filter, existenceCheck,
-				dataset, selectedGraphIdentities(expression));
+				dataset, selectedGraphIdentities(expression),
+				QueryAlgebraUtil.hasPossibleOperands(expression, bindings));
 	}
 
 	static Prepared boundJoin(StatementPattern statement, List<BindingSet> bindings) {
@@ -166,7 +169,7 @@ final class NativeGraphQuery {
 		// Batched filters run after row-index conversion, where all original input bindings are available.
 		return new Prepared(text, graphBindings, EmptyBindingSet.getInstance(), null, false,
 				statement instanceof QueryRef query ? query.getExecutionDataset() : null,
-				selectedGraphIdentities(statement));
+				selectedGraphIdentities(statement), true);
 	}
 
 	/** Exact values already selected by GRAPH can be attributed to the member that evaluates their native binding. */

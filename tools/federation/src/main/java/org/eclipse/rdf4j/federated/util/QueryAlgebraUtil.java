@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.federated.algebra.FedXTupleExpr;
 import org.eclipse.rdf4j.federated.algebra.FilterTuple;
 import org.eclipse.rdf4j.federated.algebra.FilterValueExpr;
 import org.eclipse.rdf4j.federated.algebra.NTuple;
+import org.eclipse.rdf4j.federated.algebra.TripleRefJoinGroup;
 import org.eclipse.rdf4j.federated.algebra.VariableExpr;
 import org.eclipse.rdf4j.federated.exception.IllegalQueryException;
 import org.eclipse.rdf4j.model.IRI;
@@ -106,15 +107,55 @@ public class QueryAlgebraUtil {
 	}
 
 	/**
+	 * Whether every value known for a subject, predicate or graph may stand in that position. RDF has no statement
+	 * with, for example, a literal as predicate, so an expression with such a value matches nothing. It can also not be
+	 * written as a SPARQL query or passed to the repository API.
+	 *
+	 * @param expr     the statement or group of statements
+	 * @param bindings the bindings, must not be null, use {@link EmptyBindingSet} instead
+	 * @return false if the expression cannot match any statement
+	 */
+	@InternalUseOnly
+	public static boolean hasPossibleOperands(TupleExpr expr, BindingSet bindings) {
+		if (expr instanceof ExclusiveGroup group) {
+			return group.getExclusiveExpressions().stream().allMatch(member -> hasPossibleOperands(member, bindings));
+		}
+		if (expr instanceof TripleRefJoinGroup group) {
+			return hasPossibleOperands(group.getTripleRefStatementPattern(), bindings)
+					&& group.getStatementPatterns().stream().allMatch(member -> hasPossibleOperands(member, bindings));
+		}
+		if (expr instanceof StatementPattern statement) {
+			Value subject = getVarValue(statement.getSubjectVar(), bindings);
+			Value predicate = getVarValue(statement.getPredicateVar(), bindings);
+			Value graph = getVarValue(statement.getContextVar(), bindings);
+			return (subject == null || subject instanceof Resource) && (predicate == null || predicate instanceof IRI)
+					&& (graph == null || graph instanceof Resource);
+		}
+		return true;
+	}
+
+	/**
 	 * The bindings with which a statement or group of statements is evaluated: those of the input row, and the values
 	 * that a filter has fixed for variables of the expression.
 	 *
 	 * @param expr     the statement or group of statements
 	 * @param bindings the bindings of the input row, must not be null, use {@link EmptyBindingSet} instead
-	 * @return the bindings, or null if no statement can match because the row has another value for a fixed variable
+	 * @return the bindings, or null if no statement can match. This is the case if the row has another value for a
+	 *         fixed variable, or a value that {@link #hasPossibleOperands(TupleExpr, BindingSet) is not possible} in
+	 *         its position.
 	 */
 	@InternalUseOnly
 	public static BindingSet getInputBindings(TupleExpr expr, BindingSet bindings) {
+		BindingSet input = withFixedValues(expr, bindings);
+		return input != null && hasPossibleOperands(expr, input) ? input : null;
+	}
+
+	/**
+	 * Like {@link #getInputBindings(TupleExpr, BindingSet)}, for a caller that has to validate the values before it can
+	 * ignore those that are not possible.
+	 */
+	@InternalUseOnly
+	public static BindingSet withFixedValues(TupleExpr expr, BindingSet bindings) {
 		if (!(expr instanceof FilterTuple filtered) || filtered.getBoundFilters() == null) {
 			return bindings;
 		}

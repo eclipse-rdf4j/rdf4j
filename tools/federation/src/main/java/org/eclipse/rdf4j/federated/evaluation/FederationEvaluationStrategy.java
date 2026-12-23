@@ -30,6 +30,7 @@ import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.iteration.FilterIteration;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
@@ -890,7 +891,7 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 			sources = ((TripleRefJoinGroup) expression).getStatementSources();
 		}
 		return bindings -> {
-			BindingSet input = QueryAlgebraUtil.getInputBindings(expression, bindings);
+			BindingSet input = QueryAlgebraUtil.withFixedValues(expression, bindings);
 			return input == null ? new EmptyIteration<>()
 					: evaluateNativeAtStatementSources(NativeGraphQuery.select(expression, input), sources,
 							query.getQueryInfo());
@@ -1761,6 +1762,9 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 	/** Applies the OPTIONAL condition before a candidate marks its input row as matched. */
 	public CloseableIteration<BindingSet> evaluateLeftBoundJoinStatementPattern(
 			StatementTupleExpr stmt, List<BindingSet> bindings, Predicate<BindingSet> condition) {
+		if (QueryAlgebraUtil.getInputBindings((TupleExpr) stmt, EmptyBindingSet.getInstance()) == null) {
+			return new CloseableIteratorIteration<>(bindings.iterator());
+		}
 		if (hasBlankNodeBindings(stmt, bindings)) {
 			return evaluateBindingsIndividually(stmt, bindings, true, condition);
 		}

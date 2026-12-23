@@ -169,6 +169,9 @@ public class SailTripleSource extends TripleSourceBase {
 			throws RepositoryException, MalformedQueryException,
 			QueryEvaluationException {
 
+		if (!QueryAlgebraUtil.hasPossibleOperands(stmt, bindings)) {
+			return false;
+		}
 		if (EndpointIdentity.localStore(endpoint) != null && requiresPreparedQuery(stmt, dataset)) {
 			return hasPreparedStatements(stmt, bindings, queryInfo,
 					typed -> QueryStringUtil.askQueryString(stmt, typed, null), dataset);
