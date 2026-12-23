@@ -1261,6 +1261,37 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void mixedFingerprintMasksSurviveCollisionsAndRollover() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var base = LmdbTrigramIndex.create(account);
+				var delta = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			// Bucket 6928, suffixes 12 and 9. An absent suffix can reject the entire list.
+			base.add(1, "ЭРЖ".toCharArray(), 3, 1);
+			assertArrayEquals(new long[0], base.candidates("йоы", false));
+			assertEquals(0, base.profile("йоы", true).maximumIds());
+			// The first mixed block overlaps wildcard slots. Bucket 4 uses the sign bit.
+			base.add(2, "бяк".toCharArray(), 3, 1);
+			for (int i = 0; i < 65536; i++) {
+				base.add(3, "ab".toCharArray(), 2, 1);
+			}
+			assertArrayEquals(new long[] { 2 }, base.candidates("бяк", false));
+			assertArrayEquals(new long[] { 1 }, base.candidates("эрж", true));
+			delta.add(4, "йоыЭРЖ".toCharArray(), 6, 1);
+			assertArrayEquals(new long[] { 4 }, delta.candidates("эрж", true));
+			assertArrayEquals(new long[] { 4 }, delta.candidates("йоы", true));
+			fold.merge(base);
+			fold.add(5, "йоы".toCharArray(), 3, 1);
+			assertArrayEquals(new long[] { 1, 5 }, fold.candidates("эрж", true));
+			assertArrayEquals(new long[0], base.candidates("йоы", false));
+			fold.merge(delta);
+			assertArrayEquals(new long[] { 1, 4, 5 }, fold.candidates("йоы", true));
+			assertArrayEquals(new long[] { 2 }, fold.candidates("бяк", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void outsideLettersShareCandidateBucketsAcrossFolds() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var base = LmdbTrigramIndex.create(account);
@@ -1280,6 +1311,7 @@ class LmdbLexicalAccumulatorTest {
 			fold.merge(base);
 			fold.merge(delta);
 			assertArrayEquals(new long[] { 1, 3 }, fold.candidates("эрж", true));
+			assertArrayEquals(new long[] { 1, 3 }, fold.candidates("йоы", true));
 			assertArrayEquals(new long[0], fold.candidates("эржж", true));
 			for (int id = 4; id <= 4100; id++) {
 				fold.add(id, "ЭРЖ".toCharArray(), 3, 1);

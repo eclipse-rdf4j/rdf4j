@@ -39,7 +39,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private final int foldedBase;
 	private final int foldedWidth;
 	private final int wildcardBase;
-	private static final int MIXED_BUCKETS = 1 << 14;
+	private static final int MIXED_BITS = 14;
+	private static final int MIXED_BUCKETS = 1 << MIXED_BITS;
 	private final int mixedBase;
 	private static final int BEFORE_START = -2;
 	private static final int SHIFT = 7;
@@ -266,7 +267,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (++stamp == 0) {
 			for (int b = 0; b < blocks.length; b++) {
 				if (!borrowed[b] && blocks[b] != null) {
-					Arrays.fill(blocks[b].seen, (short) 0);
+					Arrays.fill(blocks[b].stampsOrMasks, 0, firstMixedSlot(b), (short) 0);
 				}
 			}
 			stamp++;
@@ -306,9 +307,17 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 			}
 			if (recordId && prev >= 128) {
-				int position = fingerprint(left, mid, right, prev);
-				if (position >= 0) {
-					mark(position, id, 1, true);
+				int hash = fingerprint(left, mid, right, prev);
+				if (hash >= 0) {
+					int position = mixedBase + (hash & (MIXED_BUCKETS - 1));
+					var block = writable(position >>> SHIFT);
+					if (block != null) {
+						int slot = position & (WIDTH - 1);
+						// Different windows of one ID can share the bucket but need distinct bits.
+						// record deduplicates IDs. Keep collecting bits even after list saturation.
+						block.stampsOrMasks[slot] |= suffixBit(hash);
+						block.record(slot, id, 1);
+					}
 				}
 			}
 			prev = c;
@@ -323,9 +332,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	// Preserve all three scalars when common wildcard pairs saturate. A collision can only
 	// add candidates. Never use these buckets for a count or to establish a positive match.
-	private int fingerprint(int a, int mid, int b, int middle) {
+	private static int fingerprint(int a, int mid, int b, int middle) {
 		if (a < BEFORE_START && mid < BEFORE_START && b < BEFORE_START) {
-			return bucket(~a, ~mid, ~b);
+			return mixedHash(~a, ~mid, ~b);
 		}
 		if (middle < 128 || !asciiPair(a, b)) {
 			return -1;
@@ -337,12 +346,20 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (scalar == 0x3c2) {
 			scalar = 0x3c3;
 		}
-		return bucket('a' + a, scalar, 'a' + b);
+		return mixedHash('a' + a, scalar, 'a' + b);
 	}
 
-	private int bucket(int first, int middle, int last) {
+	private static int mixedHash(int first, int middle, int last) {
 		long triple = ((long) first << 42) | ((long) middle << 21) | last;
-		return mixedBase + ((int) LmdbLexicalAnchors.mix(triple) & (MIXED_BUCKETS - 1));
+		return (int) LmdbLexicalAnchors.mix(triple) & (MIXED_BUCKETS * Short.SIZE - 1);
+	}
+
+	private static int suffixBit(int hash) {
+		return 1 << (hash >>> MIXED_BITS);
+	}
+
+	private int firstMixedSlot(int page) {
+		return Math.clamp(mixedBase - (page << SHIFT), 0, WIDTH);
 	}
 
 	private int pair(int shape, int a, int b) {
@@ -412,8 +429,17 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private int windowSize(int a, int b, int last, int previous, long[] output) {
 		int n = copyFolded(a, b, last, output);
 		if (n < 0 && compatible) {
-			int position = fingerprint(a, b, last, previous);
-			if (position >= 0) {
+			int hash = fingerprint(a, b, last, previous);
+			if (hash >= 0) {
+				int position = mixedBase + (hash & (MIXED_BUCKETS - 1));
+				int page = position >>> SHIFT;
+				if (missing[page]) {
+					return -1;
+				}
+				Block block = blocks[page];
+				if (block == null || (block.stampsOrMasks[position & (WIDTH - 1)] & suffixBit(hash)) == 0) {
+					return 0;
+				}
 				return copyList(position, output);
 			}
 		}
@@ -748,10 +774,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return;
 		}
 		Block block = writable(page);
-		if (block == null || block.seen[slot] == stamp) {
+		if (block == null || block.stampsOrMasks[slot] == stamp) {
 			return;
 		}
-		block.seen[slot] = stamp;
+		block.stampsOrMasks[slot] = stamp;
 		// Saturation and removals can invalidate enumeration without invalidating a
 		// weighted total. Positional wildcard lists carry no exact count.
 		if (index < wildcardBase) {
@@ -795,7 +821,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return null;
 		}
 		try {
-			blocks[b] = new Block(account, charge, old, weighted);
+			blocks[b] = new Block(account, charge, old, weighted, firstMixedSlot(b));
 		} catch (RuntimeException | Error failure) {
 			charge.close();
 			throw failure;
@@ -857,7 +883,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				} else {
 					Block dest = writable(b);
 					if (dest != null) {
-						dest.merge(source, foldedBase - (b << SHIFT), wildcardBase - (b << SHIFT), batchLimit);
+						dest.merge(source, foldedBase - (b << SHIFT), wildcardBase - (b << SHIFT), firstMixedSlot(b),
+								batchLimit);
 					}
 				}
 			}
@@ -913,17 +940,21 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		private final LmdbAdjacencyMemoryAccount account;
 		private final LmdbAdjacencySharedCharge charge;
 		private final long[] counts;
-		private final short[] seen = new short[WIDTH];
+		// Below mixedBase these are temporary per-label stamps. Mixed slots instead retain
+		// a union of hash suffixes for the lifetime of the block, including across folds.
+		private final short[] stampsOrMasks = new short[WIDTH];
 		private final byte[] sizes;
 		private final long[] ids;
 
-		Block(LmdbAdjacencyMemoryAccount account, Charge reservation, Block original, boolean weighted) {
+		Block(LmdbAdjacencyMemoryAccount account, Charge reservation, Block original, boolean weighted,
+				int firstMixed) {
 			this.account = account;
 			charge = new LmdbAdjacencySharedCharge(reservation);
 			counts = weighted ? (original == null ? new long[WIDTH] : original.counts.clone()) : null;
 			sizes = original == null ? new byte[WIDTH] : original.sizes.clone();
 			ids = original == null ? new long[WIDTH * LIMIT] : original.ids.clone();
 			if (original != null) {
+				System.arraycopy(original.stampsOrMasks, firstMixed, stampsOrMasks, firstMixed, WIDTH - firstMixed);
 				for (int i = 0; i < WIDTH; i++) {
 					if (original.postings[i] != null) {
 						postings[i] = original.postings[i];
@@ -1035,10 +1066,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 
-		void merge(Block source, int firstFolded, int firstWildcard, int batches) {
+		void merge(Block source, int firstFolded, int firstWildcard, int firstMixed, int batches) {
 			for (int i = 0; i < WIDTH; i++) {
 				if (i < firstWildcard) {
 					counts[i] += source.counts[i];
+				}
+				if (i >= firstMixed) {
+					stampsOrMasks[i] |= source.stampsOrMasks[i];
 				}
 				if (source.sizes[i] < 0) {
 					invalidate(i);
