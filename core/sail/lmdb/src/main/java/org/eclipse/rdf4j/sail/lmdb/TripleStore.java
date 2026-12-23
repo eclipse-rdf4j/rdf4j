@@ -217,6 +217,8 @@ class TripleStore implements Closeable {
 	private static final byte[] INFERRED_STATEMENT_COUNT_KEY = "statement-counts-inferred"
 			.getBytes(StandardCharsets.US_ASCII);
 	private static final long STATEMENT_COUNTS_VERSION = 1L;
+	/** Predicate runs spanning at most this many chunks are weighted by their exact row count. */
+	private static final long EXACT_PREDICATE_COUNT_MAX_CHUNKS = 64L;
 	static final String NAMESPACE_DATABASE_NAME = "namespaces";
 	static final byte[] NAMESPACE_FORMAT_KEY = "format".getBytes(StandardCharsets.US_ASCII);
 	static final byte[] NAMESPACE_SNAPSHOT_KEY = "snapshot".getBytes(StandardCharsets.US_ASCII);
@@ -5153,14 +5155,14 @@ class TripleStore implements Closeable {
 	 * count instead of ranges of equal key space. On a predicate-leading index the first key of a predicate marks the
 	 * boundary between two predicates' runs, so the difference of two approximate key ranks is the approximate size of
 	 * the run between them, in entries; entries are chunks, so the sizes are scaled to statements by the plane's exact
-	 * statement count. Ranks come from a B-tree descent over the pinned snapshot's pages
-	 * ({@link LmdbPageCardinalityEstimator#estimateEntryRanks}), which costs one page read per tree level per predicate
-	 * rather than one per statement.
+	 * statement count, except for runs of a few chunks, whose footers are counted exactly. Ranks come from a B-tree
+	 * descent over the pinned snapshot's pages ({@link LmdbPageCardinalityEstimator#estimateEntryRanks}), which costs
+	 * one page read per tree level per predicate rather than one per statement.
 	 * <p>
-	 * {@code txnRef} is only read for its transaction id, so the estimate describes exactly the snapshot the caller is
-	 * scanning. {@code null} is returned — meaning "carry on without weights" — when the page cardinality estimator is
-	 * disabled, when no configured index is predicate-leading, or when reading the data file fails; the estimate is an
-	 * optimisation and never a correctness input.
+	 * {@code txnRef} supplies the transaction id and the short-run counts, so the estimate describes exactly the
+	 * snapshot the caller is scanning. {@code null} is returned — meaning "carry on without weights" — when the page
+	 * cardinality estimator is disabled, when no configured index is predicate-leading, or when reading the data file
+	 * fails; the estimate is an optimisation and never a correctness input.
 	 */
 	long[] approximatePredicateStatementCounts(Txn txnRef, boolean explicit, long[] sortedPredicates) {
 		LmdbPageCardinalityEstimator estimator = pageEstimator;
@@ -5201,13 +5203,32 @@ class TripleStore implements Closeable {
 				predicateStartKeys[i] = toArray(keyBuffer);
 			}
 			long[] ranks = estimator.estimateEntryRanks(txnId, dbName, predicateStartKeys);
-			// Ranks count LMDB entries, which are chunks of up to Chunks.MAX_CHUNK_SIZE statements: scale them by
-			// the exact statements per entry of this plane.
-			double rowsPerEntry = (double) rows / total;
+			// Ranks count LMDB entries, which are chunks of up to Chunks.MAX_CHUNK_SIZE statements. A short run's
+			// partly filled chunks are far from the plane's average fill: a predicate with six statements in one chunk
+			// must not be weighted like a full chunk. Count the few footers of short runs exactly, and scale the
+			// remaining runs by the statements per entry that the exact counts leave over.
+			boolean chunked = isChunked(predicateLeading);
 			long[] counts = new long[sortedPredicates.length];
+			long[] entries = new long[sortedPredicates.length];
+			boolean[] exact = new boolean[sortedPredicates.length];
+			long scaledRows = rows;
+			long scaledEntries = total;
 			for (int i = 0; i < counts.length; i++) {
 				long end = i + 1 < ranks.length ? ranks[i + 1] : total;
-				counts[i] = Math.round(Math.max(0, end - ranks[i]) * rowsPerEntry);
+				entries[i] = Math.max(0, end - ranks[i]);
+				if (chunked && entries[i] <= EXACT_PREDICATE_COUNT_MAX_CHUNKS) {
+					exact[i] = true;
+					counts[i] = exactRangeRows(txnRef, predicateLeading, explicit, predicateStartKeys[i],
+							i + 1 < counts.length ? predicateStartKeys[i + 1] : null);
+					scaledRows -= counts[i];
+					scaledEntries -= entries[i];
+				}
+			}
+			double rowsPerEntry = scaledEntries > 0 ? (double) Math.max(0, scaledRows) / scaledEntries : 0D;
+			for (int i = 0; i < counts.length; i++) {
+				if (!exact[i]) {
+					counts[i] = Math.round(entries[i] * rowsPerEntry);
+				}
 			}
 			return counts;
 		} catch (InterruptedException e) {
@@ -5216,6 +5237,19 @@ class TripleStore implements Closeable {
 		} catch (IOException | RuntimeException e) {
 			logger.debug("Approximate predicate statement counts unavailable on index {}", predicateLeading, e);
 			return null;
+		}
+	}
+
+	/** The exact number of rows with a key in {@code [lower, upper)} on a chunked index of the pinned snapshot. */
+	private long exactRangeRows(Txn txnRef, TripleIndex index, boolean explicit, byte[] lower, byte[] upper)
+			throws IOException, InterruptedException {
+		long readStamp = txnRef.lockManager().readLock();
+		try {
+			return ChunkedExactIndexCounter
+					.count(txnRef.get(), index, explicit, lower, upper, Thread.currentThread()::isInterrupted)
+					.entries();
+		} finally {
+			txnRef.lockManager().unlockRead(readStamp);
 		}
 	}
 
