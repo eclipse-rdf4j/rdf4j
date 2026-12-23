@@ -293,6 +293,18 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 	@ParameterizedTest
 	@ValueSource(ints = { 0, 2048 })
 	void splitAndMergePreserveLogicalContributions(int suffix) throws Exception {
+		verifySplitAndMerge(suffix, 1025L);
+	}
+
+	@Test
+	void splitBoundaryRootAvoidsRereadingItsNeighbors() throws Exception {
+		// A single build range places the expanded object last on a full page.
+		// Parallel builds can cut through that page and put the object in the middle.
+		System.setProperty(LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, "1");
+		verifySplitAndMerge(2048, 2L);
+	}
+
+	private void verifySplitAndMerge(int suffix, long splitReadLimit) throws Exception {
 		System.setProperty(LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, Long.toString(32L << 20));
 		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "true");
 		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
@@ -363,16 +375,30 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 					assertThat(next.characters(ordinal, in).covers(suffix + weight)).isTrue();
 					assertThat(next.characters(ordinal, in).sum('b', CharacterMeasure.CONTAINS)).isEqualTo(weight);
 					assertThat(next.summaries().reweightedRoots).isOne();
-					// The split may repack one mixed page. Neither the unchanged suffix nor the
-					// singleton's continuation fragments require a fresh lookup per physical page.
+					// Only an interior cut needs to redistribute facts between two residual pages.
 					assertThat(next.summaries().incomingFoldReads)
-							.isBetween(1L, split && suffix > 0 ? 1025L : 1L);
+							.isBetween(1L, split && suffix > 0 ? splitReadLimit : 1L);
 					var cursor = domain.pageCursor();
 					long page = 0;
 					while (cursor.advance()) {
 						long length = 0;
+						long french = 0;
+						long[] bounds = new long[12];
+						assertThat(next.lexicalBounds(ordinal, in, domain.pageCount(), page, bounds, false)).isTrue();
 						for (int i = 0; i < cursor.roots(); i++) {
-							length += cursor.rootQuadCount(i) * (cursor.rootAt(i) == englishId ? 4 : 8);
+							boolean englishRow = cursor.rootAt(i) == englishId;
+							long degree = cursor.rootQuadCount(i);
+							length += degree * (englishRow ? 4 : 8);
+							if (!englishRow) {
+								french += degree;
+							}
+						}
+						assertThat(bounds[10] >>> 42).isEqualTo(french);
+						if (french > 0 && length == french * 8) {
+							assertThat(bounds[8]).isNotEqualTo(englishId);
+							assertThat(bounds[9]).isNotEqualTo(englishId);
+							assertThat(bounds[4] >>> 32).isLessThanOrEqualTo(8);
+							assertThat((int) bounds[4]).isGreaterThanOrEqualTo(8);
 						}
 						assertThat(next.lexicalLengthSum(ordinal, in, domain.pageCount(), page++)).isEqualTo(length);
 					}

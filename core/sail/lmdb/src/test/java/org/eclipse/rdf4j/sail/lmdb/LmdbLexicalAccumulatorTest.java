@@ -2193,6 +2193,55 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void boundaryRemovalPreservesOnlyProvenWinnersAndWeights(@TempDir File dir) throws Exception {
+		var store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long low = store.storeValue(store.createLiteral("apple"));
+			long middle = store.storeValue(store.createLiteral("banana"));
+			long high = store.storeValue(store.createLiteral("orange"));
+			long first = store.storeValue(store.createLiteral("abc", "fr"));
+			long last = store.storeValue(store.createLiteral("xyz", "fr"));
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false)) {
+				long[] words = new long[12];
+				worker.reset();
+				assertTrue(worker.accept(low, 2));
+				assertTrue(worker.accept(middle, 3));
+				assertTrue(worker.accept(high, 4));
+				worker.write(words, 0);
+				assertTrue(worker.removeBoundaryRoot(middle, 3, words));
+				assertEquals(low, words[0]);
+				assertEquals(high, words[1]);
+				assertEquals(34, words[5]);
+				assertTrue(worker.removeBoundaryRoot(high, 4, words));
+				assertEquals(0, words[0]);
+				assertEquals(-1, words[1]);
+				assertEquals(10, words[5]);
+
+				worker.reset();
+				assertTrue(worker.accept(first, 2));
+				assertTrue(worker.accept(last, 3));
+				worker.write(words, 0);
+				assertTrue(worker.removeBoundaryRoot(first, 2, words));
+				assertEquals(9, words[5]);
+				assertEquals(0, words[8]);
+				assertEquals(0, words[9]);
+				assertEquals(3, words[10] >>> 42);
+
+				worker.reset();
+				assertTrue(worker.accept(first, 2));
+				assertTrue(worker.accept(low, 1));
+				worker.write(words, 0);
+				assertFalse(worker.removeBoundaryRoot(first, 2, words));
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void foldKeepsSaturatedPageWeightsUnknownAndHistogramExact(@TempDir File dir) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(2048);
 		var store = newDictionary(dir);

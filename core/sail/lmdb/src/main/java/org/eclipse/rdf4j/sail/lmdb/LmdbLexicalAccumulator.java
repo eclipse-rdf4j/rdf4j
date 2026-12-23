@@ -197,10 +197,34 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		if (words[5] < -change || change > Long.MAX_VALUE - words[5]) {
 			return false;
 		}
-		if (!adjustPredicate(delta, histogram, characters)) {
+		return adjustPredicate(delta, histogram, characters) && adjustPageWeights(delta, words);
+	}
+
+	// The logical update has already been applied to the predicate. Only subtract the
+	// old physical contribution from an unpublished copy of the page.
+	boolean removeBoundaryRoot(long id, long weight, long[] words) throws IOException {
+		if (weight <= 0 || !prepare(id, false) || words[5] < weight * points) {
 			return false;
 		}
-		words[5] += change;
+		// A mixed page might lose its only language tag. Require proof that all
+		// remaining values are tagged if the removed value was tagged.
+		if (language && words[8] == 0) {
+			return false;
+		}
+		// Prefix and length bounds and character masks still enclose the subset.
+		// Winner IDs, in contrast, must actually occur on the new page.
+		if (words[0] == id || words[1] == id) {
+			words[0] = 0;
+			words[1] = -1;
+		}
+		if (words[8] == id || words[9] == id) {
+			words[8] = words[9] = 0;
+		}
+		return adjustPageWeights(-weight, words);
+	}
+
+	private boolean adjustPageWeights(long delta, long[] words) {
+		words[5] += delta * points;
 		if (words[6] < 0 && language && tagSize == 2) {
 			int code = tagCode();
 			if (code >= 0) {

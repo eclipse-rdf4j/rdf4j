@@ -938,6 +938,26 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 
+		// One old page split into a residual page and continuation fragments.
+		// An interior split cannot distribute page totals across both residuals.
+		private boolean reuseBoundary(PageCursor old, PageCursor current) throws IOException {
+			int rows = current.roots();
+			if (rows == 0) {
+				return false;
+			}
+			int skip = old.firstRoot() == current.firstRoot() ? 0 : 1;
+			for (int i = 0; i < rows; i++) {
+				if ((i % 128 == 0 && worker.stopped()) || old.rootAt(i + skip) != current.rootAt(i)
+						|| old.rootQuadCount(i + skip) != current.rootQuadCount(i)) {
+					return false;
+				}
+			}
+			int removed = skip == 0 ? rows : 0;
+			var block = original.block(oldPosition);
+			System.arraycopy(block.data, block.offset(oldPosition), words, 0, block.literalWidth());
+			return worker.removeBoundaryRoot(old.rootAt(removed), old.rootQuadCount(removed), words);
+		}
+
 		private boolean adjustPage(PageCursor old, PageCursor current) throws IOException {
 			var block = original.block(oldPosition);
 			System.arraycopy(block.data, block.offset(oldPosition), words, 0, block.literalWidth());
@@ -968,15 +988,19 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (end > position && worker != null && !worker.unavailable()) {
 				var cursor = domain.pageCursor(position, end);
 				var old = before == null ? null : before.pageCursor(oldPosition, oldEnd);
+				PageCursor split = null;
 				try {
 					while (cursor.advance() && !worker.unavailable()) {
 						Arrays.fill(words, 0L);
 						if (old != null) {
-							if (oldEnd - oldPosition != end - position || !old.advance()
+							boolean hasOld = old.advance();
+							if (!hasOld || oldEnd - oldPosition != end - position
 									|| old.roots() != cursor.roots() || old.firstRoot() != cursor.firstRoot()
 									|| old.lastRoot() != cursor.lastRoot()) {
 								if (!adjustGap(oldEnd, end)) {
 									discardAdjustment();
+								} else if (hasOld && oldEnd == oldPosition + 1 && end > position + 1) {
+									split = old;
 								}
 							} else if (!worker.stopped() && adjustPage(old, cursor)) {
 								if (write(target, position, words, 0)) {
@@ -989,8 +1013,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 								discardAdjustment();
 								Arrays.fill(words, 0L);
 							}
-							// A changed layout needs fresh physical facts, independent of the logical proof.
 							old = null;
+						}
+						if (split != null && split.roots() == cursor.roots() + 1) {
+							if (reuseBoundary(split, cursor)) {
+								if (write(target, position, words, 0)) {
+									copiedPages++;
+								}
+								position++;
+								split = null;
+								continue;
+							}
+							Arrays.fill(words, 0L);
 						}
 						if (LmdbLexicalBuildCoordinator.reducePage(cursor, worker, words)
 								&& write(target, position, words, 0)) {
