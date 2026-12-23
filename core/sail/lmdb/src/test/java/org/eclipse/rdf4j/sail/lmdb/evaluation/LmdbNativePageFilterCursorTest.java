@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongConsumer;
 
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.model.vocabulary.FN;
@@ -402,7 +403,7 @@ final class LmdbNativePageFilterCursorTest {
 		var recipe = new LmdbNativeStringMatcher.Recipe("helmet", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
 				LmdbNativeStringMatcher.CaseMode.LOWER);
 		try (var program = LmdbNativePageProgram.create(view, row, null)) {
-			program.candidates(recipe, memory);
+			program.candidates(55, recipe, memory);
 			if (path.equals("cancelled")) {
 				assertThatThrownBy(() -> program.candidateRows(page, 65)).isInstanceOf(CancellationException.class);
 			} else if (path.equals("fit") || path.equals("empty")) {
@@ -423,6 +424,84 @@ final class LmdbNativePageFilterCursorTest {
 		} else {
 			verify(memory).release(bytes);
 		}
+	}
+
+	@ParameterizedTest
+	@DefaultLocale("en")
+	@ValueSource(strings = { "complete", "refused", "cancelled", "tooLarge", "unknown" })
+	void oversizedPageIntersectionRequiresCompleteDriver(String path) {
+		var view = mock(NativeAdjacency.class);
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		if (!path.equals("unknown")) {
+			long bound = path.equals("tooLarge") ? 65537L : 65536L;
+			when(metadata.lexicalPostings(55, "helmet", true))
+					.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(bound, bound, 0, 0, 0));
+		}
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		long bytes = LmdbNativeLexicalCandidates.PageCandidates.BYTES;
+		when(memory.tryReserve(bytes)).thenReturn(true);
+		var stream = mock(NativeAdjacency.LexicalPostingBatches.class);
+		when(view.lexicalCandidateBatches(eq("helmet"), eq(true), any())).thenReturn(stream);
+		var emitted = new AtomicInteger();
+		when(stream.applyAsInt(any())).thenAnswer(call -> {
+			long[] batch = call.getArgument(0);
+			int base = emitted.getAndAdd(batch.length);
+			if (base >= 16384) {
+				batch[0] = Long.MIN_VALUE;
+				return base == 16384 ? 1 : 0;
+			}
+			for (int i = 0; i < batch.length; i++) {
+				batch[i] = base + i + 1;
+			}
+			return batch.length;
+		});
+		when(stream.visitDriver(any())).thenAnswer(call -> {
+			LongConsumer visitor = call.getArgument(0);
+			visitor.accept(1L);
+			if (path.equals("cancelled")) {
+				throw new CancellationException();
+			}
+			if (path.equals("refused")) {
+				return false;
+			}
+			for (long id = 2; id <= 16384; id++) {
+				visitor.accept(id);
+			}
+			visitor.accept(Long.MIN_VALUE);
+			return true;
+		});
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowAt(anyInt())).thenReturn(65537L);
+		when(page.rowAt(0)).thenReturn(1L);
+		when(page.rowAt(64)).thenReturn(Long.MIN_VALUE);
+		var recipe = new LmdbNativeStringMatcher.Recipe("helmet", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.LOWER);
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.candidates(55, recipe, memory);
+			if (path.equals("cancelled")) {
+				assertThatThrownBy(() -> program.candidateRows(page, 65)).isInstanceOf(CancellationException.class);
+			} else if (path.equals("complete")) {
+				long[] selected = program.candidateRows(page, 65);
+				assertThat(selected[0]).isEqualTo(1L);
+				assertThat(selected[1]).isEqualTo(1L);
+				assertThat(program.matchingRows(0, 65)).isNull();
+				verify(memory, never()).release(anyLong());
+			} else {
+				assertThat(program.candidateRows(page, 65)).isNull();
+				assertThat(program.candidateRows(page, 65)).isNull();
+			}
+		}
+		if (path.equals("unknown") || path.equals("tooLarge")) {
+			verify(stream, never()).visitDriver(any());
+		} else {
+			verify(stream).visitDriver(any());
+		}
+		verify(memory).release(bytes);
 	}
 
 	@ParameterizedTest

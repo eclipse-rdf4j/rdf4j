@@ -196,6 +196,8 @@ class LmdbNativeValueRunAggregateTest {
 	@ValueSource(booleans = { false, true })
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	void pricesPostingTraversalAgainstBoundSubjectProbes(boolean repeatedGraphs, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -229,6 +231,10 @@ class LmdbNativeValueRunAggregateTest {
 				}
 				var value = vf.createLiteral(prefix + i, "en");
 				connection.add(subject, label, value);
+				if (!repeatedGraphs && i == 1) {
+					// Avoid a price tie between the two standalone scan directions.
+					connection.add(vf.createIRI("urn:shared"), label, value);
+				}
 				if (repeatedGraphs && i % 4 == 0) {
 					connection.add(subject, label, value, graph);
 				}
@@ -344,6 +350,22 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(common.explain(Explanation.Level.Telemetry).toString())
 					.containsPattern("rowsScannedActual: " + (repeatedGraphs ? 144 : 128) + "\\b")
 					.doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=");
+			if (!repeatedGraphs) {
+				String all = query.formatted("helmet").replace("?item <urn:type> <urn:company> . ", "");
+				for (String strategy : List.of("irKernel", "irKernelInterpreted")) {
+					var projection = (SailTupleQuery) connection.prepareTupleQuery(all);
+					projection.setForcedLmdbExecutionStrategy(strategy);
+					try (var results = projection.evaluate()) {
+						var matches = results.stream().map(r -> r.getValue("label").stringValue()).toList();
+						assertThat(matches).hasSize(32767)
+								.doesNotHaveDuplicates()
+								.allMatch(text -> text.startsWith("Helmet "));
+					}
+					assertThat(projection.explain(Explanation.Level.Telemetry).toJson()).as(strategy)
+							.contains("lexicalPostingRejectsActual")
+							.containsPattern("\"nativeIrValueFilterEvaluationsActual\"\\s*:\\s*[345][0-9]{4}\\b");
+				}
+			}
 			if (repeatedGraphs) {
 				try (var pinned = repository.getConnection()) {
 					pinned.begin(IsolationLevels.SNAPSHOT);

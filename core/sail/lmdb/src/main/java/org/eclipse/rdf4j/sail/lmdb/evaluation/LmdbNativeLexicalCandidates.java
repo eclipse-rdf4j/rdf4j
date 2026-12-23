@@ -52,6 +52,12 @@ final class LmdbNativeLexicalCandidates {
 			this.memory = memory;
 		}
 
+		private static boolean bounded(NativeLmdbQuerySource.LexicalPostingProfile profile) {
+			// Keep at least four bits per possible driver ID. A zero read cost denotes a small list.
+			return profile != null && profile.minimumReads() > 0 && profile.maximumIds() > 0
+					&& profile.maximumIds() <= WORDS * 16L;
+		}
+
 		static PostingFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row) throws IOException {
 			if (!LmdbNativeValueRunExtrema.unrestricted(pattern) || !filter.capabilities().replaySafe()
 					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source) || row.remainingDemand().bounded()
@@ -66,7 +72,7 @@ final class LmdbNativeLexicalCandidates {
 			boolean lower = search.mode() == CaseMode.LOWER;
 			long predicate = pattern.p.constant;
 			var profile = metadata.lexicalPostings(predicate, search.needle(), lower);
-			if (profile == null || profile.minimumReads() == 0 || profile.maximumIds() > WORDS * 16L) {
+			if (!bounded(profile)) {
 				return null;
 			}
 			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L);
@@ -99,6 +105,10 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private void add(long id) {
+			add(bits, id);
+		}
+
+		private static void add(long[] bits, long id) {
 			long hash = hash(id);
 			int first = (int) (hash >>> 46);
 			int second = (int) (hash >>> 28) & MASK;
@@ -107,6 +117,10 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		boolean rejects(long id) {
+			return rejects(bits, id);
+		}
+
+		private static boolean rejects(long[] bits, long id) {
 			long hash = hash(id);
 			int first = (int) (hash >>> 46);
 			int second = (int) (hash >>> 28) & MASK;
@@ -126,8 +140,10 @@ final class LmdbNativeLexicalCandidates {
 		private final long[] ids = new long[CAPACITY];
 		private final long[] mask = new long[16];
 		private int size;
+		private boolean rejectionOnly;
+		private long rejected;
 
-		static PageCandidates open(NativeAdjacency view, Recipe recipe, RowState row,
+		static PageCandidates open(NativeAdjacency view, long predicate, Recipe recipe, RowState row,
 				KernelRuntime.MemoryAccount memory) {
 			if (!memory.tryReserve(BYTES)) {
 				return null;
@@ -135,12 +151,14 @@ final class LmdbNativeLexicalCandidates {
 			boolean retained = false;
 			try {
 				var result = new PageCandidates();
-				if (!result.read(view, recipe, row)) {
+				if (!result.read(view, predicate, recipe, row)) {
 					return null;
 				}
-				Arrays.sort(result.ids, 0, result.size);
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", result.size);
+				if (!result.rejectionOnly) {
+					Arrays.sort(result.ids, 0, result.size);
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", result.size);
+				}
 				retained = true;
 				return result;
 			} finally {
@@ -150,7 +168,7 @@ final class LmdbNativeLexicalCandidates {
 			}
 		}
 
-		private boolean read(NativeAdjacency view, Recipe recipe, RowState row) {
+		private boolean read(NativeAdjacency view, long predicate, Recipe recipe, RowState row) {
 			row.cursorCancellation().checkpointNow();
 			boolean lower = recipe.mode() == CaseMode.LOWER;
 			long[] small = view.lexicalCandidates(recipe.needle(), lower);
@@ -166,8 +184,21 @@ final class LmdbNativeLexicalCandidates {
 			while ((count = stream.applyAsInt(batch)) != 0) {
 				row.cursorCancellation().checkpointNow();
 				if (!append(batch, count)) {
-					// No page has been skipped. Decline the entire incomplete prefix.
-					return false;
+					// Never filter using a partial intersection. Reuse its storage for a complete
+					// necessary posting only when the additional traversal is bounded.
+					if (count <= 0 || count > batch.length
+							|| !(stream instanceof NativeAdjacency.LexicalPostingBatches list)
+							|| row.remainingDemand().bounded()) {
+						return false;
+					}
+					var metadata = row.source.accessMetadata();
+					var profile = metadata == null ? null : metadata.lexicalPostings(predicate, recipe.needle(), lower);
+					if (!PostingFilter.bounded(profile)) {
+						return false;
+					}
+					Arrays.fill(ids, 0, PostingFilter.WORDS, 0L);
+					rejectionOnly = list.visitDriver(id -> PostingFilter.add(ids, id));
+					return rejectionOnly;
 				}
 			}
 			return true;
@@ -183,11 +214,25 @@ final class LmdbNativeLexicalCandidates {
 			return true;
 		}
 
+		long rejected() {
+			return rejected;
+		}
+
 		long[] select(AdjacencyPageCursor page, int count) {
 			if (count > mask.length * Long.SIZE) {
 				return null;
 			}
 			Arrays.fill(mask, 0);
+			if (rejectionOnly) {
+				for (int i = 0; i < count; i++) {
+					if (PostingFilter.rejects(ids, page.rowAt(i))) {
+						rejected++;
+					} else {
+						mask[i >>> 6] |= 1L << i;
+					}
+				}
+				return mask;
+			}
 			// Seek independently on each page, including continuations and clipped ranges.
 			// Keep matching IDs in place so every physical fragment retains its own weight.
 			int at = 0;

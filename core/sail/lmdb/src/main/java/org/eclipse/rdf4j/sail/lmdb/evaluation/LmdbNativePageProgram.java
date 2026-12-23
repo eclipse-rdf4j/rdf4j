@@ -72,11 +72,13 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		this.inputs = inputs;
 	}
 
+	private long candidatePredicate;
 	private LmdbNativeStringMatcher.Recipe candidateRecipe;
 	private KernelRuntime.MemoryAccount candidateMemory;
 	private LmdbNativeLexicalCandidates.PageCandidates candidates;
 
-	void candidates(LmdbNativeStringMatcher.Recipe recipe, KernelRuntime.MemoryAccount memory) {
+	void candidates(long predicate, LmdbNativeStringMatcher.Recipe recipe, KernelRuntime.MemoryAccount memory) {
+		candidatePredicate = predicate;
 		candidateRecipe = recipe;
 		candidateMemory = memory;
 	}
@@ -88,7 +90,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (candidateRecipe != null) {
 			var recipe = candidateRecipe;
 			candidateRecipe = null;
-			candidates = LmdbNativeLexicalCandidates.PageCandidates.open(view, recipe, row, candidateMemory);
+			candidates = LmdbNativeLexicalCandidates.PageCandidates.open(view, candidatePredicate, recipe, row,
+					candidateMemory);
 		}
 		if (candidates == null) {
 			return null;
@@ -585,8 +588,12 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		learning = null;
 		iriPage = null;
 		if (candidates != null) {
+			long rejected = candidates.rejected();
 			candidates = null;
 			candidateMemory.release(LmdbNativeLexicalCandidates.PageCandidates.BYTES);
+			if (rejected != 0) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", rejected);
+			}
 		}
 		row.pageProgram = null;
 		var target = row.telemetryTarget;

@@ -499,7 +499,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			var hook = filters[filter];
 			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0]);
 			if (recipe != null) {
-				program.candidates(recipe, memory);
+				program.candidates(adjacencyRequests[adjacency].predicate, recipe, memory);
 			}
 		}
 		return program;
