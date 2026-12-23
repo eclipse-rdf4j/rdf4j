@@ -190,7 +190,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			if (left == null || right == null) {
 				return null;
 			}
-			if (right.driven && !left.driven) {
+			if (right.driven && !left.driven && !dependsOn(join.getRightArg(), join.getLeftArg())) {
 				return new DomainDrivenPlan(SlotPlan.join(right.plan, left.plan), true);
 			}
 			return new DomainDrivenPlan(SlotPlan.join(left.plan, right.plan), left.driven || right.driven);
@@ -435,7 +435,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			if (left == null || right == null) {
 				return null;
 			}
-			if (right.driven() && !left.driven()) {
+			if (right.driven() && !left.driven() && !dependsOn(join.getRightArg(), join.getLeftArg())) {
 				// the exact domain is the selective producer; inner joins commute, so lead with it
 				return new DomainDrivenPlan(SlotPlan.join(right.plan(), left.plan()), true);
 			}
@@ -634,17 +634,13 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 				SlotPlan right = requiring(observed, () -> compileTuple(join.getRightArg(), duplicateInsensitive));
 				return right == null ? null : SlotPlan.join(leftConstrained, right);
 			}
-			SlotPlan rightConstrained = requiring(observed, () -> compileTupleWithConstantFilter(join.getRightArg(),
-					variable, ids, values, duplicateInsensitive, exactFilterRewrite, exactProbeCount));
-			if (rightConstrained != null) {
-				SlotPlan left = requiring(observed, () -> compileTuple(join.getLeftArg(), duplicateInsensitive));
-				// The exact domain is the selective producer. Put it first so its reverse adjacency becomes a
-				// genuine sideways-information source instead of probing it once for every row produced by the
-				// unconstrained prefix. Inner joins are commutative under bag semantics too; the exact constant domain
-				// is deduplicated before this method, so this reordering preserves every statement multiplicity.
-				return left == null ? null : SlotPlan.join(rightConstrained, left);
-			}
-			return null;
+			// The exact domain is the selective producer. Put it first so its reverse adjacency becomes a
+			// genuine sideways-information source instead of probing it once for every row produced by the
+			// unconstrained prefix. Inner joins are commutative under bag semantics too; the exact constant domain
+			// is deduplicated before this method, so this reordering preserves every statement multiplicity.
+			return joinDrivenByRight(join, observed, duplicateInsensitive, () -> compileTupleWithConstantFilter(
+					join.getRightArg(), variable, ids, values, duplicateInsensitive, exactFilterRewrite,
+					exactProbeCount));
 		}
 		if (expr instanceof Filter) {
 			Filter filter = (Filter) expr;

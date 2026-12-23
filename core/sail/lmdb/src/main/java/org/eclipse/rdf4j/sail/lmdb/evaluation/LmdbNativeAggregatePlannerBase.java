@@ -49,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.AggregateOperator;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.Avg;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
+import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Count;
@@ -1250,6 +1251,67 @@ abstract class LmdbNativeAggregatePlannerBase {
 		} finally {
 			requiredAggregateNames = previousRequired;
 		}
+	}
+
+	/** Whether {@code operand} can read a value that only {@code other} binds, so that it must not run first. */
+	static boolean dependsOn(TupleExpr operand, TupleExpr other) {
+		HashSet<String> reads = new HashSet<>();
+		collectOuterReads(operand, reads);
+		reads.removeAll(operand.getAssuredBindingNames());
+		reads.retainAll(other.getBindingNames());
+		return !reads.isEmpty();
+	}
+
+	/**
+	 * Collects the names that {@code node} reads and that its own patterns can leave unbound. A nested group, the right
+	 * side of an OPTIONAL and the right side of a MINUS cannot see the values of another operand. Running such a group
+	 * after the operand that binds the name could show it the value.
+	 */
+	private static void collectOuterReads(TupleExpr node, Set<String> reads) {
+		if (TupleExprs.isVariableScopeChange(node)) {
+			return;
+		}
+		if (node instanceof Join || node instanceof Union) {
+			collectOuterReads(((BinaryTupleOperator) node).getLeftArg(), reads);
+			collectOuterReads(((BinaryTupleOperator) node).getRightArg(), reads);
+			return;
+		}
+		if (node instanceof LeftJoin || node instanceof Difference) {
+			collectOuterReads(((BinaryTupleOperator) node).getLeftArg(), reads);
+			return;
+		}
+		HashSet<String> names = new HashSet<>();
+		if (node instanceof Filter filter) {
+			names.addAll(VarNameCollector.process(filter.getCondition()));
+			names.removeAll(filter.getArg().getAssuredBindingNames());
+			collectOuterReads(filter.getArg(), reads);
+		} else if (node instanceof Extension extension) {
+			names.addAll(extensionInputNames(extension));
+			names.removeAll(extension.getArg().getAssuredBindingNames());
+			collectOuterReads(extension.getArg(), reads);
+		} else {
+			names.addAll(VarNameCollector.process(node));
+			names.removeAll(node.getAssuredBindingNames());
+		}
+		reads.addAll(names);
+	}
+
+	/**
+	 * Joins a right operand compiled around a selective scan with the left one. The scan drives the join, unless the
+	 * right operand reads a value that only the left one binds. That operand must run second, and it must also be
+	 * compiled second, because a name has no slot before the operand that binds it was compiled.
+	 */
+	SlotPlan joinDrivenByRight(Join join, Set<String> observed, boolean duplicateInsensitive,
+			Supplier<SlotPlan> constrainedRight) {
+		Supplier<SlotPlan> compileLeft = () -> compileTuple(join.getLeftArg(), duplicateInsensitive);
+		if (dependsOn(join.getRightArg(), join.getLeftArg())) {
+			SlotPlan left = requiring(observed, compileLeft);
+			SlotPlan right = left == null ? null : requiring(observed, constrainedRight);
+			return right == null ? null : SlotPlan.join(left, right);
+		}
+		SlotPlan right = requiring(observed, constrainedRight);
+		SlotPlan left = right == null ? null : requiring(observed, compileLeft);
+		return left == null ? null : SlotPlan.join(right, left);
 	}
 
 	static Set<String> extensionInputNames(Extension extension) {

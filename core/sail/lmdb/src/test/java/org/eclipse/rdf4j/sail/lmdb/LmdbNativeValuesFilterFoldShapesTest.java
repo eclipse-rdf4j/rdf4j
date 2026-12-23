@@ -361,7 +361,9 @@ class LmdbNativeValuesFilterFoldShapesTest {
 			}
 			for (String optional : List.of(
 					"?e ex:size ?n FILTER(?e IN (ex:c, ex:d))",
-					"?e ex:size ?n VALUES ?e { ex:c ex:d }")) {
+					"?e ex:size ?n VALUES ?e { ex:c ex:d }",
+					"?e ex:size ?n ; ex:kind ?k VALUES ?t { ex:k2 ex:k3 } FILTER(?k = ?t)",
+					"?e ex:size ?n . ?f ex:kind ?k VALUES ?t { ex:k2 ex:k3 } FILTER(?k != ?t)")) {
 				String query = PREFIXES + "SELECT DISTINCT ?n WHERE { ?box ex:holds ?x OPTIONAL { " + optional
 						+ " } FILTER(?n <= 3) }";
 				List<String> expected = rows(genericStore, query);
@@ -390,6 +392,52 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		String query = PREFIXES + "SELECT DISTINCT ?e { " + body + " }";
 		assertThat(rows(memoryRepository, query)).as("MemoryStore:\n%s", query).isEqualTo(expected);
 		assertThat(rows(lmdbRepository, query)).as("%s\n%s", query, explain(query)).isEqualTo(expected);
+	}
+
+	/** Moving the restricted operand to the front must not evaluate its filter before {@code ?t} has a value. */
+	@ParameterizedTest(name = "{0}")
+	@ValueSource(strings = {
+			"FILTER(?e IN (ex:c1, ex:c6, ex:m3))",
+			"VALUES ?u { ex:c1 ex:c6 ex:m3 } FILTER(?e = ?u)" })
+	void filterOfARestrictedOperandStillSeesTheOtherOperand(String restriction) {
+		String query = PREFIXES + "SELECT DISTINCT ?e { VALUES ?t { \"DX-200\" \"DX-203\" } "
+				+ "OPTIONAL { ?e ex:altCode ?a } FILTER(?v != ?t) " + restriction + " ?e ex:code ?v }";
+		assertThat(rows(lmdbRepository, query)).as("%s\n%s", query, explain(query))
+				.containsExactly("{e=" + EX + "c6}", "{e=" + EX + "m3}");
+	}
+
+	/** An operand can only read a name whose slot exists, so the operand that binds it has to be compiled first. */
+	@Test
+	void filterBetweenTwoPatternsOfAnOptionalSurvivesARestrictionOnTheSecondOne() {
+		String query = PREFIXES + "SELECT DISTINCT ?b { ?p a ex:Patient OPTIONAL { ?x ex:category ?a . "
+				+ "?y ex:category ?b FILTER(?a != ?b) } FILTER(?b IN (ex:cat1, ex:cat2)) }";
+		assertThat(rows(lmdbRepository, query)).as("%s\n%s", query, explain(query))
+				.containsExactly("{b=" + EX + "cat1}", "{b=" + EX + "cat2}");
+	}
+
+	/**
+	 * The filter of the nested group does not see the {@code ?d} of the group around it, so the restriction on
+	 * {@code ?p} can still make the nested group run first. No row has a {@code ?d} inside the nested group.
+	 */
+	@ParameterizedTest(name = "{0}")
+	@ValueSource(strings = { "", " UNION { ?b ex:none ?c . ?c ?p ?c }" })
+	void restrictedNestedGroupDoesNotReadTheOtherOperand(String otherArm) {
+		String exists = "EXISTS { ?a ?d ?c . FILTER(?p = ex:knows) { ?b ?p ?b . FILTER(?d != ex:x) "
+				+ "{ ?b ?p ?d } UNION { ?c ex:tag ?c } { ?b ?d ?c } UNION { ?b ?p ?b } }" + otherArm + " }";
+		SailRepository store = new SailRepository(new LmdbStore(new File(directory, "nested-" + otherArm.length()),
+				new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)));
+		try {
+			try (RepositoryConnection connection = store.getConnection()) {
+				connection.prepareUpdate(PREFIXES + "INSERT DATA { ex:a ex:knows ex:b ; ex:tag ex:a . "
+						+ "ex:b ex:knows ex:b }").execute();
+			}
+			String query = PREFIXES + "SELECT ?a ?b { ?a ?p ?b . FILTER " + exists + " }";
+			assertThat(rows(store, query)).as("%s\n%s", query, explain(store, query)).isEmpty();
+			query = PREFIXES + "SELECT ?a ?b { ?a ?p ?b . FILTER NOT " + exists + " }";
+			assertThat(rows(store, query)).as("%s\n%s", query, explain(store, query)).hasSize(3);
+		} finally {
+			store.shutDown();
+		}
 	}
 
 	static Stream<Arguments> shapes() {

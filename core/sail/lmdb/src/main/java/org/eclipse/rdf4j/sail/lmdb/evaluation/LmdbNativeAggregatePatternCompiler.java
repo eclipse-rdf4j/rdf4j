@@ -210,13 +210,8 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 				SlotPlan right = requiring(observed, () -> compileTuple(join.getRightArg(), duplicateInsensitive));
 				return right == null ? null : SlotPlan.join(leftRange, right);
 			}
-			SlotPlan rightRange = requiring(observed, () -> compileTupleWithRangeFilter(join.getRightArg(), condition,
-					variable, duplicateInsensitive));
-			if (rightRange != null) {
-				SlotPlan left = requiring(observed, () -> compileTuple(join.getLeftArg(), duplicateInsensitive));
-				return left == null ? null : SlotPlan.join(rightRange, left);
-			}
-			return null;
+			return joinDrivenByRight(join, observed, duplicateInsensitive, () -> compileTupleWithRangeFilter(
+					join.getRightArg(), condition, variable, duplicateInsensitive));
 		}
 		if (expr instanceof Extension) {
 			Extension extension = (Extension) expr;
