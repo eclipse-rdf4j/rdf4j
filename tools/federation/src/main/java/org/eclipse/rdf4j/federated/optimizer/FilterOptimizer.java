@@ -305,6 +305,13 @@ public class FilterOptimizer extends AbstractSimpleQueryModelVisitor<Optimizatio
 					node.visitChildren(this);
 				}
 				handleFilter((FilterTuple) node, filterExpr);
+			} else if (node instanceof NUnion) {
+				for (TupleExpr alternative : ((NUnion) node).getArgs()) {
+					int addedBefore = added;
+					alternative.visit(this);
+					// the filter is still needed if an alternative has no place for it, e.g. an empty path
+					isStatic |= added == addedBefore;
+				}
 			} else if (node instanceof StatementTupleExpr) {
 				return;
 			} else {

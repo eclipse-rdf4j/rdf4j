@@ -107,6 +107,15 @@ class FedXPathFilterTest {
 		assertRows(federation, "SELECT * { :n2 (:q/((:p|:q)+))+ ?y }", "y=:n4", "y=:n5");
 	}
 
+	@ParameterizedTest(name = "{0} members, SPARQL text: {1}")
+	@CsvSource({ "1, false", "1, true", "2, false", "2, true" })
+	void filterIsKeptForAlternativesWithoutPlaceForIt(int members, boolean sparqlText) throws IOException {
+		Repository federation = federation(members, sparqlText, ONE, TWO);
+		assertRows(federation, "SELECT * { ?x :p? ?y FILTER(?x = :n1) }", "x=:n1 y=:n1", "x=:n1 y=:n2");
+		assertRows(federation, "SELECT * { ?x :p? ?y FILTER(?y != :n1 && ?x = :n1) }", "x=:n1 y=:n2");
+		assertRows(federation, "SELECT * { { ?x :p ?y } UNION { ?x :q ?w } FILTER(?y = :n2) }", "x=:n1 y=:n2");
+	}
+
 	private static void assertRows(Repository federation, String query, String... expected) {
 		List<String> rows = new ArrayList<>();
 		try (RepositoryConnection connection = federation.getConnection()) {
