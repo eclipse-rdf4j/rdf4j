@@ -118,6 +118,12 @@ public interface PackedStatementPatternSemanticsCodec {
 		return new UnsupportedCascadesOperatorException(operatorType, path);
 	}
 
+	/** Whether a planning failure is the packed planner's refusal of an operator or value it does not support. */
+	@InternalUseOnly
+	static boolean isUnsupportedOperator(Throwable failure) {
+		return failure instanceof UnsupportedCascadesOperatorException;
+	}
+
 	/** Captures before the single generic clone; each copied occurrence is authenticated before restoration. */
 	default TupleExpr cloneWithSemantics(TupleExpr source) {
 		if (this == NONE) {

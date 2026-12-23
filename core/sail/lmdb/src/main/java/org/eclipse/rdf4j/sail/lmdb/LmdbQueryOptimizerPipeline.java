@@ -811,6 +811,8 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		Optional<LmdbPlannerServices> services = LmdbPlannerServices.from(invocationStatistics);
 		if (services.isPresent() && services.get().valueStore() != null) {
 			optimizers.add(new LmdbValueLookupOptimizer(services.get().valueStore()));
+		} else {
+			optimizers.add(new LmdbConstantTermOptimizer());
 		}
 		optimizers.add(COMPARE_OPTIMIZER);
 		optimizers.add(CONJUNCTIVE_CONSTRAINT_SPLITTER);

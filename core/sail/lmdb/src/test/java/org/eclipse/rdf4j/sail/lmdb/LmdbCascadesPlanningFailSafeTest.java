@@ -29,10 +29,14 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
@@ -48,6 +52,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
@@ -56,6 +61,12 @@ import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 /**
  * Fail-safe planning in the LMDB optimizer: any planner {@link RuntimeException} (not only
@@ -355,6 +366,77 @@ class LmdbCascadesPlanningFailSafeTest {
 		}
 	}
 
+	@Test
+	void unsupportedOperatorIsRecordedWithoutAWarning(@TempDir File dataDir) {
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc"));
+		store.init();
+		try {
+			TupleExpr query = new QueryRoot(new OpaqueTuple(supportedJoin()));
+			LmdbCascadesOptimizer optimizer = new LmdbCascadesOptimizer(
+					store.getBackingStore().getEvaluationStatistics(), false);
+
+			List<ILoggingEvent> events = plannerEvents(
+					() -> optimizer.optimizeWithResult(query, null, EmptyBindingSet.getInstance()));
+
+			assertEquals("true", query.getStringMetricPlanned("optimizer.cascadesFallback"));
+			assertEquals(1, events.size(), events::toString);
+			assertEquals(Level.DEBUG, events.get(0).getLevel(), "a refusal by design repeats for every such query");
+			assertNull(events.get(0).getThrowableProxy(), "the reason names the operator; the trace adds nothing");
+			assertTrue(events.get(0).getFormattedMessage().contains("Unsupported Cascades operator"),
+					events.get(0)::getFormattedMessage);
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void unexpectedPlanningFailureStaysAWarningWithItsTrace(@TempDir File dataDir) {
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc"));
+		store.init();
+		try {
+			BindingSetAssignment values = new BindingSetAssignment();
+			values.setBindingNames(Set.of("a"));
+			values.setBindingSets(List.of(new UnreadableRow()));
+			TupleExpr query = new QueryRoot(new Join(values, supportedJoin()));
+			LmdbCascadesOptimizer optimizer = new LmdbCascadesOptimizer(
+					store.getBackingStore().getEvaluationStatistics(), false);
+
+			List<ILoggingEvent> events = plannerEvents(
+					() -> optimizer.optimizeWithResult(query, null, EmptyBindingSet.getInstance()));
+
+			assertEquals("true", query.getStringMetricPlanned("optimizer.cascadesFallback"));
+			assertEquals(1, events.size(), events::toString);
+			assertEquals(Level.WARN, events.get(0).getLevel());
+			assertNotNull(events.get(0).getThrowableProxy());
+			assertEquals("unexpected planner defect", events.get(0).getThrowableProxy().getMessage());
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	/** The fallback messages that this thread logs while the action runs. */
+	private static List<ILoggingEvent> plannerEvents(Runnable action) {
+		Logger logger = (Logger) LoggerFactory.getLogger(LmdbCascadesOptimizer.class);
+		Level previousLevel = logger.getLevel();
+		ListAppender<ILoggingEvent> appender = new ListAppender<>();
+		appender.start();
+		logger.setLevel(Level.DEBUG);
+		logger.addAppender(appender);
+		try {
+			action.run();
+		} finally {
+			logger.detachAppender(appender);
+			logger.setLevel(previousLevel);
+			appender.stop();
+		}
+		String thread = Thread.currentThread().getName();
+		return List.copyOf(appender.list)
+				.stream()
+				.filter(event -> thread.equals(event.getThreadName())
+						&& event.getFormattedMessage().contains("falling back to the pipeline-normalized plan"))
+				.toList();
+	}
+
 	// Cancellation is not a planner failure: a planning failure observed while the query thread is interrupted must
 	// abort the query instead of executing the fallback plan, and must not be counted as a fallback.
 	@Test
@@ -415,6 +497,21 @@ class LmdbCascadesPlanningFailSafeTest {
 		@Override
 		public <X extends Exception> void visit(QueryModelVisitor<X> visitor) throws X {
 			visitor.meetOther(this);
+		}
+	}
+
+	/** Fails when the planner reads its value, like a defect in the search would. */
+	private static final class UnreadableRow extends ListBindingSet {
+
+		private static final long serialVersionUID = 1L;
+
+		private UnreadableRow() {
+			super(List.of("a"), VF.createIRI("urn:a"));
+		}
+
+		@Override
+		public Value getValue(String bindingName) {
+			throw new IllegalStateException("unexpected planner defect");
 		}
 	}
 }

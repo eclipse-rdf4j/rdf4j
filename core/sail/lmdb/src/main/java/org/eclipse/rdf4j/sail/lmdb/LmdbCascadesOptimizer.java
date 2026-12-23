@@ -68,6 +68,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanQualityAuditResult;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlannerLimits;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderCacheIdentity;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedStatementPatternSemanticsCodec;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
@@ -242,8 +243,14 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 				// the query.
 				assert tupleExpr.equals(detachedPreparedSource)
 						: "packed cascades planning mutated the input tree before failing";
-				logger.warn("Packed cascades planning failed; falling back to the pipeline-normalized plan: {}",
-						failure.getMessage(), failure);
+				if (PackedStatementPatternSemanticsCodec.isUnsupportedOperator(failure)) {
+					// A refusal by design repeats for every query of the same kind. The explanation records it.
+					logger.debug("Packed cascades planning declined; falling back to the pipeline-normalized plan: {}",
+							failure.getMessage());
+				} else {
+					logger.warn("Packed cascades planning failed; falling back to the pipeline-normalized plan: {}",
+							failure.getMessage(), failure);
+				}
 				annotateCascadesFallback(tupleExpr, failure);
 				selectedPlan = null;
 			}
