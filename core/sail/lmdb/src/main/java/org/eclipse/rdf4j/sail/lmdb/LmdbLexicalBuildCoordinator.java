@@ -630,32 +630,39 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private ImmutablePagedQuadCsfIndex sealed;
 	private int anchorCoverage;
 
-	// Use the whole predicate rather than each worker fragment. Compressed runs can speed up
-	// scans but cannot select individual IDs. A larger runs allowance must not remove that
-	// access path. The coverage forecast and live search reservations still bound allocations.
-	private static boolean eligibleForPostings(long keys) {
-		return keys >= 262144;
-	}
+	private static final long MIN_POSTING_KEYS = 262144;
+	private long minimumPostingKeys = MIN_POSTING_KEYS;
 
-	// Forecast 64 bytes per key at full five-letter coverage. Plan against half the remaining
-	// space because phrase anchors, short postings and page summaries compete even at low
-	// sampling rates. This only selects the sample. All features draw on the same live budget.
+	// Forecast 64 bytes per key at full sampling, leaving half of the available space for
+	// unsampled features. Each eligible domain also needs its own directory and partial lists,
+	// which do not shrink with the sample. If the combined forecast exceeds available space,
+	// prioritize domains too large for the run cache. Otherwise keep the smaller predicates
+	// eligible even when more heap would allow their entire scan to use compressed runs.
 	private int anchorCoverage(ImmutablePagedQuadCsfIndex index) {
 		if (index == null) {
 			return 0;
 		}
+		long priorityMinimum = Math.max(MIN_POSTING_KEYS, runsBudget.estimatedKeyCapacity() + 1);
 		long keys = 0;
+		long priorityKeys = 0;
 		for (int p = 0; p < index.predicateCount(); p++) {
 			for (int plane = 1; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane += 2) {
 				long count = index.keyDomain(p, plane).keyCount();
-				if (eligibleForPostings(count)) {
+				if (count >= MIN_POSTING_KEYS) {
 					keys += count;
+					if (count >= priorityMinimum) {
+						priorityKeys += count;
+					}
 				}
 			}
 		}
 		Runtime vm = Runtime.getRuntime();
 		long available = searchHeadroom(account.availableBytes(),
 				vm.maxMemory() - vm.totalMemory() + vm.freeMemory(), account.chargedBytes(MemoryKind.BUILD_COUNTERS));
+		if (keys > available / 2 / 64) {
+			minimumPostingKeys = priorityMinimum;
+			keys = priorityKeys;
+		}
 		return keys == 0 ? 0
 				: (int) Math.min(LmdbLexicalAnchors.ALL,
 						(double) (available / 2) / keys / 64 * LmdbLexicalAnchors.ALL);
@@ -678,7 +685,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return 0;
 		}
 		long keys = sealed.keyDomain(slot / 4, slot % 4).keyCount();
-		return eligibleForPostings(keys) ? keys : 0;
+		return keys >= minimumPostingKeys ? keys : 0;
 	}
 
 	private synchronized LmdbLanguageHistogram.Worker newLanguageWorker() {

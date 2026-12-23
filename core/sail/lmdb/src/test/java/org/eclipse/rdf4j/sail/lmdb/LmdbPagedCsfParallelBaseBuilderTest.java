@@ -725,23 +725,45 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 				.isZero();
 	}
 
+	@Test
+	void competingPredicatesPreserveLargeDomainSamplingUnderPressure() throws Exception {
+		// At 64 bytes per key, the large domain alone needs 512 MiB before sampling.
+		// Sixty-four more posting directories and their partially filled heads cannot fit too.
+		int coverage = samplingCoverage(512L << 20, 0, 8L << 20, 64);
+		assertThat(coverage).isGreaterThan(LmdbLexicalAnchors.ALL / 4).isLessThanOrEqualTo(LmdbLexicalAnchors.ALL / 2);
+	}
+
 	private void checkSamplingBudget(long counters, int maximum) throws Exception {
+		int coverage = samplingCoverage(32L << 20, counters, 1L << 20, 0);
+		// 64 bytes per key at full sampling. The other features do not shrink with this sample.
+		assertThat(coverage).isPositive().isLessThanOrEqualTo(maximum);
+	}
+
+	private int samplingCoverage(long budget, long counters, long primaryKeys, int neighbours) throws Exception {
 		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
 		var previous = logger.getLevel();
 		var events = new ListAppender<ILoggingEvent>();
 		events.start();
 		logger.addAppender(events);
 		logger.setLevel(Level.INFO);
-		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var account = new LmdbAdjacencyMemoryAccount(budget);
 		var index = mock(ImmutablePagedQuadCsfIndex.class);
 		var objects = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
-		when(index.predicateCount()).thenReturn(1);
+		when(index.predicateCount()).thenReturn(1 + neighbours);
 		when(index.keyDomain(0, 1)).thenReturn(objects);
 		when(index.keyDomain(0, 3)).thenReturn(mock(ImmutablePagedQuadCsfIndex.KeyDomain.class));
-		when(objects.keyCount()).thenReturn(1L << 20);
+		when(objects.keyCount()).thenReturn(primaryKeys);
+		var other = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		var empty = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		when(other.keyCount()).thenReturn(262144L);
+		for (int p = 1; p <= neighbours; p++) {
+			when(index.keyDomain(p, 1)).thenReturn(other);
+			when(index.keyDomain(p, 3)).thenReturn(empty);
+		}
+		int coverage;
 		try (var hold = account.tryCharge(MemoryKind.BUILD_COUNTERS, counters);
 				var coordinator = new LmdbLexicalBuildCoordinator(mock(ValueStore.LexicalBuildSnapshot.class),
-						account, 1, 0, 1, System.nanoTime())) {
+						account, 1, 0, 1 + neighbours, System.nanoTime())) {
 			coordinator.finish(index);
 			coordinator.install(mock(LmdbInMemoryAdjacencyIndex.class), 1);
 			String report = events.list.stream()
@@ -749,15 +771,14 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 					.filter(line -> line.startsWith("Adjacency lexical: "))
 					.findFirst()
 					.orElseThrow();
-			int coverage = Integer.parseInt(report.split("anchorCoverage=")[1].split("/")[0]);
-			// 64 bytes per key at full sampling. The other features do not shrink with this sample.
-			assertThat(coverage).isPositive().isLessThanOrEqualTo(maximum);
+			coverage = Integer.parseInt(report.split("anchorCoverage=")[1].split("/")[0]);
 		} finally {
 			logger.setLevel(previous);
 			logger.detachAppender(events);
 			events.stop();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+		return coverage;
 	}
 
 	@Test

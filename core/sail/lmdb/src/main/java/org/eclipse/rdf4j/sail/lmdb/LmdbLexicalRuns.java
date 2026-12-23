@@ -52,6 +52,11 @@ final class LmdbLexicalRuns {
 			remaining = limit;
 		}
 
+		// At an estimated 32 bytes per key, even the entire run cache cannot cover larger domains.
+		long estimatedKeyCapacity() {
+			return limit / 32;
+		}
+
 		// Rank by charged bytes per dictionary lookup avoided. Require at least a twofold improvement
 		// before displacing an earlier page, so similar pages never churn as workers finish out of order.
 		private synchronized Charge reserve(long bytes, int bucket) {
