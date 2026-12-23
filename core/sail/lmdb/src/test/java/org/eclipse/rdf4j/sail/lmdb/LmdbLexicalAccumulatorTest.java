@@ -1372,6 +1372,36 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "012")
+	void lexicalWorkersShareOneAlphabetAcrossLazySlots() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true);
+		first.characters(1).add(7, "012".toCharArray(), 3, 3, 700);
+		System.setProperty("rdf4j.lmdb.adjacency.trigramExtraCharacters", "345");
+		account.refuseKindForTest(MemoryKind.BUILD_COUNTERS);
+		var refused = new LmdbLanguageHistogram.Worker(account, 4, first, slot -> true);
+		account.clearRefusalForTest();
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, refused, slot -> true);
+				var replacement = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true)) {
+			assertNull(refused.characters(1));
+			last.characters(1).add(9, "012".toCharArray(), 3, 3, 800);
+			last.characters(3).add(11, "012".toCharArray(), 3, 3, 1200);
+			replacement.characters(1).add(12, "345".toCharArray(), 3, 3, 1300);
+			try (var combined = last.combineCharacters(1, 1500);
+					var late = last.combineCharacters(3, 1200);
+					var fresh = replacement.combineCharacters(1, 1300)) {
+				assertEquals(1500, combined.trigram(((long) '0' << 42 | (long) '1' << 21 | '2') + 1));
+				assertArrayEquals(new long[] { 7, 9 }, combined.candidates("012", false));
+				assertArrayEquals(new long[] { 11 }, late.candidates("012", false));
+				assertNull(late.candidates("345", false));
+				assertNull(fresh.candidates("012", false));
+				assertArrayEquals(new long[] { 12 }, fresh.candidates("345", false));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void outsideLettersShareCandidateBucketsAcrossFolds() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var base = LmdbTrigramIndex.create(account);

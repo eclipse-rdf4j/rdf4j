@@ -19,6 +19,7 @@ import java.util.function.ObjLongConsumer;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Alphabet;
 
 /** Worker-local during construction. Only complete, immutable quad histograms reach readers. */
 final class LmdbLanguageHistogram implements AutoCloseable {
@@ -203,6 +204,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		private final Worker next;
 		private final IntToLongFunction trigramKeys;
 		private final int coverage;
+		private final Alphabet alphabet;
 
 		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next) {
 			this(account, length, next, slot -> false);
@@ -218,9 +220,21 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			this.account = account;
 			this.next = next;
 			this.trigramKeys = trigramKeys;
-			directory = account.tryCharge(MemoryKind.BUILD_COUNTERS, 128L + 16L * length);
-			slots = directory == null ? null : new LmdbLanguageHistogram[length];
-			characters = directory == null ? null : new LmdbCharacterSummary[length];
+			// The first admitted worker owns the shared alphabet until the whole chain closes.
+			var inherited = next == null ? null : next.alphabet;
+			String configured = inherited == null ? Alphabet.configuration() : "";
+			directory = account.tryCharge(MemoryKind.BUILD_COUNTERS,
+					128L + 16L * length + (configured.isEmpty() ? 0 : Alphabet.BYTES));
+			try {
+				alphabet = inherited == null && directory != null ? Alphabet.of(configured) : inherited;
+				slots = directory == null ? null : new LmdbLanguageHistogram[length];
+				characters = directory == null ? null : new LmdbCharacterSummary[length];
+			} catch (RuntimeException | Error failure) {
+				if (directory != null) {
+					directory.close();
+				}
+				throw failure;
+			}
 		}
 
 		LmdbLanguageHistogram plane(int slot) {
@@ -241,7 +255,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 				characters[slot] = LmdbCharacterSummary.create(account, MemoryKind.BUILD_COUNTERS);
 				long keys = characters[slot] == null ? 0 : trigramKeys.applyAsLong(slot);
 				if (keys > 0) {
-					characters[slot].enableTrigrams(account, coverage, keys);
+					characters[slot].enableTrigrams(account, coverage, keys, alphabet);
 				}
 			}
 			return characters[slot];

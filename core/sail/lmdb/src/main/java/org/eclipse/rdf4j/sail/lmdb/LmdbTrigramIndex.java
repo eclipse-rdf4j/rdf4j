@@ -87,13 +87,35 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account, int coverage, long keys) {
-		String configured = System.getProperty("rdf4j.lmdb.adjacency.trigramExtraCharacters", "");
-		int[] extra = configured.codePoints()
-				.filter(c -> ascii(c) < 0)
-				.distinct()
-				.limit(MAX_EXTRA + 1)
-				.sorted()
-				.toArray();
+		return create(account, coverage, keys, Alphabet.of(Alphabet.configuration()));
+	}
+
+	/** One immutable assignment for all lazy predicate slots in a lexical build. */
+	static final class Alphabet {
+		static final long BYTES = 80L + Integer.BYTES * (MAX_EXTRA + 2);
+		private static final Alphabet DEFAULT = new Alphabet("");
+		private final int[] extra;
+
+		static String configuration() {
+			return System.getProperty("rdf4j.lmdb.adjacency.trigramExtraCharacters", "");
+		}
+
+		static Alphabet of(String configured) {
+			return configured.isEmpty() ? DEFAULT : new Alphabet(configured);
+		}
+
+		private Alphabet(String configured) {
+			extra = configured.codePoints()
+					.filter(c -> ascii(c) < 0)
+					.distinct()
+					.limit(MAX_EXTRA + 1)
+					.sorted()
+					.toArray();
+		}
+	}
+
+	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account, int coverage, long keys, Alphabet alphabet) {
+		int[] extra = alphabet.extra;
 		if (extra.length > MAX_EXTRA) {
 			return null;
 		}
