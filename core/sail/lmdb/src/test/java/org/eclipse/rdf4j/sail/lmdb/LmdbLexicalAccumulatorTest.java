@@ -18,9 +18,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -38,7 +40,71 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
+import com.sun.management.ThreadMXBean;
+
 class LmdbLexicalAccumulatorTest {
+	@Test
+	void smallCandidateListsAvoidFullBatchScratch() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		var bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] common = "abc".toCharArray();
+			for (int id = 1; id <= 4095; id++) {
+				index.add(id, common, common.length, 1);
+			}
+			index.add(4200, "Helmet".toCharArray(), 6, 1);
+			assertArrayEquals(new long[] { 4200 }, index.candidates("helmet", true));
+			assertNull(index.candidates(" : ", false));
+			assertEquals(4095, index.candidates("abc", false).length);
+			assertArrayEquals(new long[0], index.candidates("abcd", false));
+			var absent = index.profile("abcd", false);
+			assertEquals(0, absent.maximumIds());
+			assertEquals(0, absent.smallListEntries());
+			assertEquals(0, absent.sortUnits());
+			for (String needle : List.of("helmet", "zzz", " : ", "abcd")) {
+				for (int pass = 0; pass < 2; pass++) {
+					long before = bean.getCurrentThreadAllocatedBytes();
+					int hits = 0;
+					for (int i = 0; i < 128; i++) {
+						long[] ids = index.candidates(needle, false);
+						hits += ids == null ? -1 : ids.length;
+					}
+					long bytes = (bean.getCurrentThreadAllocatedBytes() - before) / 128;
+					assertEquals(needle.equals("helmet") ? 128 : needle.equals(" : ") ? -128 : 0, hits);
+					if (pass == 1) {
+						assertTrue(bytes < 4096, () -> needle + " allocated " + bytes + " bytes per lookup");
+					}
+				}
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void candidateScratchHandlesLaterLargerListsAndDuplicateIds() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] complete = "abcdef".toCharArray();
+			for (long id : new long[] { 9, 7, 6, 5, 2, 7 }) {
+				index.add(id, complete, complete.length, 1);
+			}
+			for (int id = 10; id < 100; id++) {
+				index.add(id, "cde".toCharArray(), 3, 1);
+			}
+			long[] expected = { 2, 5, 6, 7, 9 };
+			assertArrayEquals(expected, index.candidates("abcdef", false));
+			assertArrayEquals(expected, index.candidates("cdef", false));
+			long[] copy = index.candidates("abc", false);
+			assertArrayEquals(expected, copy);
+			copy[0] = 42;
+			assertArrayEquals(expected, index.candidates("abc", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@Test
 	void postingGrowthProtectsLivePublicationWorkspace() {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);

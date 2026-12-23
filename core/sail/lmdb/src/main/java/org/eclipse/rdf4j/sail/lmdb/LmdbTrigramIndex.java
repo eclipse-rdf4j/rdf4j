@@ -424,8 +424,17 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (!supported(needle, lower)) {
 			return null;
 		}
-		long[] result = new long[POSTING_LIMIT];
-		long[] next = new long[POSTING_LIMIT];
+		// Read only the immutable directory before touching IDs. Even a late empty window
+		// proves absence. Incomplete lists still impose no constraint on the candidates.
+		var lists = smallLists(needle);
+		if (lists == null) {
+			return null;
+		}
+		if (lists.bound == 0) {
+			return new long[0];
+		}
+		long[] result = new long[lists.first];
+		long[] next = lists.scratch == 0 ? null : new long[lists.scratch];
 		int size = -1, a = BEFORE_START, b = BEFORE_START, previous = -1;
 		for (int i = 0; i < needle.length();) {
 			int c = needle.codePointAt(i);
@@ -458,7 +467,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		// Leave sealed intersections to the caller's cancellable stream. Probing for a small
 		// result here would scan the postings twice whenever the first batch overflows.
-		return size < 0 ? null : Arrays.copyOf(result, size);
+		return size == result.length ? result : Arrays.copyOf(result, size);
 	}
 
 	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint) {
@@ -498,10 +507,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return anchors;
 	}
 
-	LexicalPostingProfile profile(String needle, boolean lower) {
-		if (!compatible || !supported(needle, lower)) {
-			return null;
-		}
+	private record SmallLists(int first, int scratch, int bound, long entries, long sorting) {
+		private static final SmallLists EMPTY = new SmallLists(0, 0, 0, 0, 0);
+	}
+
+	// Only complete, unsealed lists can be copied. Their raw sizes bound the sorted,
+	// deduplicated output. Reuse one scratch array across all subsequent windows.
+	private SmallLists smallLists(String needle) {
+		int first = 0, scratch = 0;
 		long entries = 0, sorting = 0;
 		int bound = Integer.MAX_VALUE, a = BEFORE_START, b = BEFORE_START, previous = -1;
 		for (int i = 0; i < needle.length();) {
@@ -509,20 +522,33 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			i += Character.charCount(c);
 			int last = folded(c);
 			int n = windowSize(a, b, last, previous, null);
-			if (n >= 0) {
+			if (n == 0) {
+				return SmallLists.EMPTY;
+			}
+			if (n > 0) {
+				if (first == 0) {
+					first = n;
+				} else {
+					scratch = Math.max(scratch, n);
+				}
 				entries += n;
 				sorting += sortUnits(n);
 				bound = Math.min(bound, n);
-				if (bound == 0) {
-					break;
-				}
 			}
 			previous = c;
 			a = b;
 			b = last;
 		}
-		if (bound != Integer.MAX_VALUE) {
-			return new LexicalPostingProfile(bound, 0, entries, sorting, 0);
+		return first == 0 ? null : new SmallLists(first, scratch, bound, entries, sorting);
+	}
+
+	LexicalPostingProfile profile(String needle, boolean lower) {
+		if (!compatible || !supported(needle, lower)) {
+			return null;
+		}
+		var lists = smallLists(needle);
+		if (lists != null) {
+			return new LexicalPostingProfile(lists.bound, 0, lists.entries, lists.sorting, 0);
 		}
 		Posting[] large = new Posting[4];
 		// With fewer than two lists the longer-window index may take precedence at open.
