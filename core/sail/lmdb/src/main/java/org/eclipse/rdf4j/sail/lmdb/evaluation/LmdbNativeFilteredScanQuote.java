@@ -153,6 +153,12 @@ final class LmdbNativeFilteredScanQuote {
 			input = join.children[0];
 		}
 		double rows = LmdbNativeWork.rowsOut(input, row, row.boundMask());
+		if (direction != null && direction.posting() != null && rows > 0D && Double.isFinite(rows)) {
+			// Each rejected object accounts for at least one statement. Price all other predicates as
+			// possible hits. This estimate cannot prove emptiness or reduce the full-scan ceiling.
+			double possible = Math.max(0D, rows - direction.posting().savedRoots()) / rows;
+			pass = Double.isFinite(pass) ? Math.min(pass, possible) : possible;
+		}
 		if (row.runtimePlan != null) {
 			row.runtimePlan.filteredScanEstimate(prefix == null ? rows : Math.max(rows, prefix.inputs), pass,
 					prefix == null ? 0L : prefix.inputs,
@@ -242,7 +248,20 @@ final class LmdbNativeFilteredScanQuote {
 					&& (direction.pattern().p.isConstant() || LmdbWildcardPredicateBatch.enabled());
 			boolean fused = oriented && direction.rootFilters() == direction.filters().size();
 			boolean same = !oriented || direction.bySubject() && direction.rootFilters() == 0;
-			proposal.withCostQuote(quote(original.startup(), scaled(original.streaming()), candidates, pass,
+			var startup = original.startup();
+			var streaming = scaled(original.streaming());
+			double inspected = candidates;
+			double residualPass = pass;
+			if (fused && direction.posting() != null) {
+				startup = startup.plus(direction.posting().setup());
+				// Only the batch seek skips whole runs. Preserve the common expected output population
+				// when scaling its input work, including the cost of packing and returning every match.
+				inspected = Math.min(candidates, Math.max(1D, candidates - direction.posting().savedRoots()));
+				residualPass = Math.min(1D, pass * candidates / inspected);
+				streaming = LmdbNativeCostVector.consumed(LmdbNativeCostVector.zero(), streaming,
+						inspected / candidates);
+			}
+			proposal.withCostQuote(quote(startup, streaming, inspected, residualPass,
 					fused ? 1 : width, fused ? first : 1, fused ? direction.run() : 1D, batch, fused,
 					same ? prefix : null, first, Feature.GENERATED_ROW,
 					LmdbNativeCostVector.zero(), LmdbNativeCostVector.zero()));

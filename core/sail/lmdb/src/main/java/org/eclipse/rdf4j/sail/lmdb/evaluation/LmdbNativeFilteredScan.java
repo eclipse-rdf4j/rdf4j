@@ -21,7 +21,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /** Physical direction of one standalone, freely enumerable pattern. Never carries an open view. */
 record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, boolean bySubject,
-		int rootFilters, double run) {
+		int rootFilters, double run, LmdbNativeLexicalCandidates.PostingWork posting) {
+
+	LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, boolean bySubject,
+			int rootFilters, double run) {
+		this(pattern, filters, bySubject, rootFilters, run, null);
+	}
 
 	static LmdbNativeFilteredScan choose(SlotPlan plan, RowState row, long seenInputs, long seenMatches) {
 		boolean elided = plan instanceof PatternPlan standalone && standalone.p.isConstant();
@@ -84,6 +89,13 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 			return null;
 		}
 		var demand = row.remainingDemand();
+		if (demand.bounded() && !pattern.p.isConstant() && reverse.rootFilters == 1 && both.size() == 1
+				&& both.getFirst().mask == (1L << pattern.o.slot) && LmdbNativeStructuralPlan.cleanInput(row)) {
+			var posting = LmdbNativeLexicalCandidates.Start.incoming(both.getFirst().filter, pattern.o.slot, row, true);
+			if (posting != null) {
+				return new LmdbNativeFilteredScan(pattern, both, false, 1, reverse.run, posting);
+			}
+		}
 		double requested = demand.bounded() ? Math.min(rows * pass, demand.rows()) : rows * pass;
 		double inputs = pass > 0D ? Math.min(rows, Math.ceil(requested / pass)) : rows;
 		double forwardInputs = inputs;

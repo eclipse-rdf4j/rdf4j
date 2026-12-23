@@ -77,6 +77,9 @@ class LmdbNativeValueRunAggregateTest {
 			for (int i = 0; i < 262145; i++) {
 				connection.add(vf.createIRI("urn:i" + i), large, i >= 262143 ? match : vf.createLiteral("codes-" + i));
 			}
+			connection.add(vf.createIRI("urn:north"), large, vf.createLiteral("north fjord"));
+			connection.add(vf.createIRI("urn:south"), large, vf.createLiteral("south fjord"));
+			connection.add(vf.createIRI("urn:upper"), large, vf.createLiteral("upper FJORD"));
 			connection.add(vf.createIRI("urn:i0"), small, match);
 			connection.add(vf.createIRI("urn:i1"), small, vf.createLiteral("Berg / "));
 			connection.commit();
@@ -177,9 +180,37 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			assertThat(unindexed.explain(Explanation.Level.Telemetry).toString())
 					.doesNotContain("lexicalCandidateScansActual=");
+			String ask = query.replace("SELECT ?s ?p ?o", "ASK");
+			var missing = connection.prepareBooleanQuery(ask.replace("Bergen", "zzz"));
+			assertThat(missing.evaluate()).isFalse();
+			assertThat(missing.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateScansActual=1\\b")
+					.containsPattern("nativeRowTermDomainEvaluationsActual=2\\b");
+			// A case-folded posting is only a necessary condition for this case-sensitive search.
+			assertThat(connection.prepareBooleanQuery(ask.replace("Bergen", "bergen")).evaluate()).isFalse();
+			assertThat(connection.prepareBooleanQuery(ask).evaluate()).isTrue();
+			assertThat(connection.prepareBooleanQuery(ask.replace("Bergen", " / ")).evaluate()).isTrue();
+			var limited = (SailTupleQuery) connection.prepareTupleQuery(query + " LIMIT 3");
+			limited.setForcedLmdbExecutionStrategy("batch");
+			try (var result = limited.evaluate()) {
+				assertThat(result.stream().map(r -> r.getValue("s").stringValue()).toList())
+						.containsExactlyInAnyOrder("urn:i262143", "urn:i262144", "urn:i0");
+			}
+			assertThat(limited.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateIdsActual=1\\b")
+					.containsPattern("nativeRowTermDomainEvaluationsActual=3\\b");
+			var multiple = (SailTupleQuery) connection.prepareTupleQuery(query.replace("Bergen", "fjord") + " LIMIT 4");
+			multiple.setForcedLmdbExecutionStrategy("batch");
+			try (var result = multiple.evaluate()) {
+				assertThat(result.stream().map(r -> r.getValue("s").stringValue()).toList())
+						.containsExactlyInAnyOrder("urn:north", "urn:south");
+			}
+			assertThat(multiple.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateIdsActual=3\\b");
 			// An empty posting on the large plane must not hide a new match on the small one.
 			connection.add(vf.createIRI("urn:new"), small, vf.createLiteral("Tromso"));
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(connection.prepareBooleanQuery(ask.replace("Bergen", "Tromso")).evaluate()).isTrue();
 			var other = connection.prepareTupleQuery(query.replace("Bergen", "Tromso"));
 			try (var result = other.evaluate()) {
 				assertThat(result.stream().map(r -> r.getValue("s").stringValue()).toList()).containsExactly("urn:new");

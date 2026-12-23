@@ -28,6 +28,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Recipe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.Demand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.DuplicatePolicy;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.Scope;
@@ -3147,6 +3149,9 @@ final class LmdbWildcardPredicateBatch {
 		private final NativeLmdbQuerySource.WildcardAdjacency adjacency;
 		private final NativeLmdbQuerySource.NativeAdjacency fixed;
 		private final LmdbNativeFilteredScan scan;
+		private final Recipe search;
+		private long[] candidates;
+		private int candidateIndex;
 		private final PredicateMajorParallelScan parallelScan;
 		private final long[] entrySlots;
 		private final int restrictedPredicateOrdinal;
@@ -3173,6 +3178,7 @@ final class LmdbWildcardPredicateBatch {
 			this.adjacency = adjacency;
 			this.fixed = fixed;
 			this.scan = scan;
+			this.search = scan != null && scan.posting() != null ? scan.posting().search() : null;
 			this.parallelScan = fixed == null ? new PredicateMajorParallelScan(shape, row, adjacency.predicateCount())
 					: null;
 			this.entrySlots = row.slots.clone();
@@ -3355,6 +3361,9 @@ final class LmdbWildcardPredicateBatch {
 					return true;
 				}
 				closeKeys();
+				if (candidates != null && openCandidate()) {
+					continue;
+				}
 				if (fixed != null || !openNextPredicate()) {
 					close();
 					return false;
@@ -3379,8 +3388,71 @@ final class LmdbWildcardPredicateBatch {
 					PREDICATES_EXHAUSTED.incrementAndGet();
 					continue;
 				}
+				if (search != null && loadCandidates()) {
+					if (openCandidate()) {
+						return true;
+					}
+					continue;
+				}
 				keys = adjacency.openKeyRunCursor();
 				return true;
+			}
+		}
+
+		private boolean loadCandidates() {
+			var plane = adjacency.lexicalPlane();
+			var metadata = row.source.accessMetadata();
+			if (plane == null || metadata == null || !plane.supportsKeyEnumeration()
+					|| plane.keyCount() != adjacency.keyCount()) {
+				return false;
+			}
+			boolean lower = search.mode() == CaseMode.LOWER;
+			var profile = metadata.lexicalPostings(predicate(), search.needle(), lower);
+			if (!LmdbNativeLexicalCandidates.smallPosting(profile) || profile.maximumIds() >= plane.keyCount()
+					|| !memory.claim(LmdbNativeLexicalCandidates.WORKSPACE_BYTES)) {
+				return false;
+			}
+			try {
+				row.cursorCancellation().checkpointNow();
+				candidates = plane.lexicalCandidates(search.needle(), lower);
+				if (candidates == null) {
+					return false;
+				}
+				candidateIndex = 0;
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", candidates.length);
+				return true;
+			} finally {
+				if (candidates == null) {
+					memory.release(LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
+				}
+			}
+		}
+
+		// The posting is a superset. Seek each visible object once, then use the ordinary root filter
+		// and payload cursor so every subject and context survives even across output batch boundaries.
+		private boolean openCandidate() {
+			var plane = adjacency.lexicalPlane();
+			while (candidateIndex < candidates.length) {
+				row.cancellation.poll(candidateIndex);
+				long id = candidates[candidateIndex++];
+				long ordinal = plane.lowerBoundKeyOrdinal(id);
+				if (ordinal < adjacency.keyCount() && adjacency.keyAt(ordinal) == id) {
+					keys = adjacency.openKeyRunCursor(ordinal, ordinal + 1);
+					if (keys == null) {
+						throw new IllegalStateException("Unavailable wildcard cursor for a visible posting key");
+					}
+					return true;
+				}
+			}
+			releaseCandidates();
+			return false;
+		}
+
+		private void releaseCandidates() {
+			if (candidates != null) {
+				candidates = null;
+				memory.release(LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
 			}
 		}
 
@@ -3411,6 +3483,7 @@ final class LmdbWildcardPredicateBatch {
 				failure = KernelRuntime.closeResource(adjacency, failure);
 				failure = KernelRuntime.closeResource(fixed, failure);
 				failure = KernelRuntime.closeResource(probe, failure);
+				releaseCandidates();
 				if (scan != null) {
 					for (int i = 0; i < scan.rootFilters(); i++) {
 						failure = KernelRuntime.closeResource(scan.filters().get(i).filter::close, failure);

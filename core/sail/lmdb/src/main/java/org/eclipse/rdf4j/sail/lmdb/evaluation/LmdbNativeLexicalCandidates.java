@@ -388,6 +388,9 @@ final class LmdbNativeLexicalCandidates {
 		}
 	}
 
+	record PostingWork(Recipe search, long savedRoots, LmdbNativeCostVector setup) {
+	}
+
 	// Only commute plain inner patterns with an assured shared subject and a fixed object on the check.
 	// The object filter runs once before the check. Neither the cached order nor its placement is mutated.
 	record Start(PatternPlan labels, NativeBooleanFilter filter, long mask, PatternPlan check, Probe probe) {
@@ -643,34 +646,43 @@ final class LmdbNativeLexicalCandidates {
 					|| !start.filter.capabilities().replaySafe()) {
 				return false;
 			}
-			var search = recipe(start.filter, start.labels.o.slot);
+			return incoming(start.filter, start.labels.o.slot, row, false) != null;
+		}
+
+		static PostingWork incoming(NativeBooleanFilter filter, int objectSlot, RowState row, boolean batch) {
+			var search = recipe(filter, objectSlot);
 			var metadata = row.source.accessMetadata();
 			if (search == null || metadata == null) {
-				return false;
+				return null;
 			}
 			var predicate = metadata.largestIncomingPredicate();
 			if (predicate.isEmpty()) {
-				return false;
+				return null;
 			}
 			long id = predicate.getAsLong();
 			var profile = metadata.lexicalPostings(id, search.needle(), search.mode() == CaseMode.LOWER);
-			if (profile == null || profile.maximumIds() > PageCandidates.CAPACITY) {
-				return false;
+			if (profile == null || profile.maximumIds() > PageCandidates.CAPACITY
+					|| batch && !smallPosting(profile)) {
+				return null;
 			}
 			long keys = row.source.adjacencyKeyDomainCardinality(id, false).orElse(0);
 			long saved = keys - profile.maximumIds();
 			if (saved <= 0) {
-				return false;
+				return null;
 			}
 			var prior = LmdbNativeStaticPrior.DEFAULT;
-			double setup = prior.coefficient(Feature.OPEN)
-					+ prior.coefficient(Feature.SCANNED_ROW)
-							* (profile.minimumReads() + (double) profile.smallListEntries())
-					+ prior.coefficient(Feature.SORT_N_LOG2_N) * profile.sortUnits()
-					+ prior.coefficient(Feature.MEMBERSHIP_TEST) * profile.searchSteps();
+			var work = LmdbNativeCostVector.builder()
+					.add(Feature.OPEN, 1)
+					.add(Feature.SCANNED_ROW, profile.minimumReads() + (double) profile.smallListEntries())
+					.add(Feature.SORT_N_LOG2_N, profile.sortUnits())
+					.add(Feature.MEMBERSHIP_TEST, profile.searchSteps());
+			if (batch) {
+				work.add(Feature.ADJACENCY_PROBE, profile.maximumIds());
+			}
+			var setup = work.build();
 			double evaluation = prior.coefficient(Feature.GENERATED_ROW)
-					+ prior.expected(NativeScalarCosts.additionalFilter(start.filter));
-			return setup < saved * evaluation;
+					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
+			return prior.expected(setup) < saved * evaluation ? new PostingWork(search, saved, setup) : null;
 		}
 
 		static Start match(SlotPlan input) {
@@ -710,6 +722,12 @@ final class LmdbNativeLexicalCandidates {
 					? new Start(labels, condition.filter, condition.mask, check, Probe.JOIN)
 					: null;
 		}
+	}
+
+	// Bounded consumers must not drain a large streaming intersection before returning a first row.
+	static boolean smallPosting(NativeLmdbQuerySource.LexicalPostingProfile profile) {
+		return profile != null && profile.minimumReads() == 0 && profile.smallListEntries() <= LIMIT
+				&& profile.maximumIds() <= LIMIT;
 	}
 
 	static Recipe recipe(NativeBooleanFilter filter, int slot) {
