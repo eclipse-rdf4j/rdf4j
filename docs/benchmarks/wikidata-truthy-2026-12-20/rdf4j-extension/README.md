@@ -57,6 +57,37 @@ separately from the per-query upper medians of measured repeats. The extension
 summary gives each query one vote and reports sum, arithmetic mean, geometric
 mean and median of those medians in milliseconds.
 
+## Identifier searches
+
+Run [19–24](identifiers.sha256) separately to test digits, punctuation and
+mixed case on five Wikidata properties. The default command still runs only
+the 18 label queries. Keep all three scores separate, including the upstream
+105 queries. Record execution order and the configured trigram alphabet.
+
+```sh
+python3 -B extension.py identifiers.tsv --identifiers --port 18897 --repeats 3
+```
+
+| Query | Direct property | Substring | Result | Example matching item |
+| --- | --- | --- | --- | --- |
+| [19](identifiers/19-inventory-folded.rq) | Inventory number P217 | `gro0824` after LCASE | Item and identifier | Q122922936 |
+| [20](identifiers/20-inventory-mixed.rq) | Inventory number P217 | `3RJ00` | Count | Q114897659 |
+| [21](identifiers/21-catalogue-digits.rq) | Catalogue code P528 | `08020` | Item and identifier | Q111338670 |
+| [22](identifiers/22-isbn-13.rq) | ISBN-13 P212 | `978-80-2` | Count | Q122100755 |
+| [23](identifiers/23-issn.rq) | ISSN P236 | `90-02` | Item and identifier | Q96326275 |
+| [24](identifiers/24-orcid.rq) | ORCID P496 | `-7773-` | Count | Q87609356 |
+
+The example items come from the benchmark snapshot. Query 19 matches
+`0022.GRO0824.III`. Queries 20–24 use case-sensitive CONTAINS over STR.
+Preserve leading zeros and separators. Some objects are blank nodes, so
+the filter must preserve expression errors. Check projected answers as
+unordered multisets of complete TSV rows and compare counts exactly.
+
+For an alphabet comparison, run once with the default configuration and
+again on a fresh build with `-Drdf4j.lmdb.adjacency.trigramExtraCharacters=0123456789.-`.
+Compare answers, candidate counts, fallback routes, build cost and memory
+as well as timings. A matching result alone does not prove index use.
+
 ## Configuring the in-memory trigram alphabet
 
 The default alphabet includes ASCII a–z and A–Z. To extend it, set the following

@@ -17,15 +17,17 @@ sys.path.insert(0, str(ROOT.parent))
 from measure import check_repository
 
 
-def workload(root=ROOT):
-    entries = (root / "inputs.sha256").read_text().splitlines()
-    paths = sorted((root / "queries").glob("*.rq"))
-    if len(entries) != 18 or len(paths) != len(entries):
-        raise ValueError("Expected 18 RDF4J extension queries")
+def workload(root=ROOT, *, identifiers=False):
+    directory, manifest, start, size = (
+        ("identifiers", "identifiers.sha256", 19, 6) if identifiers else ("queries", "inputs.sha256", 1, 18))
+    entries = (root / manifest).read_text().splitlines()
+    paths = sorted((root / directory).glob("*.rq"))
+    if len(entries) != size or len(paths) != size:
+        raise ValueError(f"Expected {size} RDF4J extension queries in {directory}")
     queries = []
-    for index, (path, line) in enumerate(zip(paths, entries), 1):
+    for index, (path, line) in enumerate(zip(paths, entries), start):
         query = path.read_bytes()
-        if (line.split() != [hashlib.sha256(query).hexdigest(), "queries/" + path.name]
+        if (line.split() != [hashlib.sha256(query).hexdigest(), directory + "/" + path.name]
                 or not path.name.startswith(f"{index:02}-")):
             raise ValueError(f"Query manifest mismatch at {path}")
         queries.append((path.stem, query))
@@ -52,8 +54,13 @@ def answer(number, data):
         if type(result) is not bool:
             raise ValueError("Missing ASK boolean")
         return json.dumps(result)
-    header = {"05": "?item\t?label\t?country", "07": "?item", "15": "?language\t?count"}.get(
-        number, "?count" if "08" <= number <= "14" or number in {"16", "18"} else "?item\t?label")
+    if "08" <= number <= "14" or number in {"16", "18", "20", "22", "24"}:
+        header = "?count"
+    elif number in {"19", "21", "23"}:
+        header = "?item\t?identifier"
+    else:
+        header = {"05": "?item\t?label\t?country", "07": "?item", "15": "?language\t?count"}.get(
+            number, "?item\t?label")
     lines = data.decode().removesuffix("\n").split("\n")
     if (not data.endswith(b"\n") or lines[0] != header
             or any(line.count("\t") != header.count("\t") or not line for line in lines[1:])):
@@ -68,7 +75,7 @@ def answer(number, data):
 
 
 def signature(number, data, value):
-    if number in {"01", "02", "03", "05", "07"}:
+    if number in {"01", "02", "03", "05", "07", "19", "21", "23"}:
         return Counter(data.split(b"\n")[1:-1])
     if number == "15":
         return data
@@ -114,6 +121,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path, help="New extension output TSV")
     parser.add_argument("--port", type=int, default=18897)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--identifiers", action="store_true", help="Run only identifier searches 19–24")
     args = parser.parse_args()
     measure(f"http://127.0.0.1:{args.port}/rdf4j-server/repositories/truthy",
-            workload(), args.output, args.repeats)
+            workload(identifiers=args.identifiers), args.output, args.repeats)

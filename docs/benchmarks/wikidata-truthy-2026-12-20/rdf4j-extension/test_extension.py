@@ -82,3 +82,28 @@ class ExtensionTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ext.measure("url", [ext.workload()[7]], out, 2)
             self.assertEqual([out], list(out.parent.iterdir()))
+
+    def test_identifier_searches(self):
+        queries = ext.workload(identifiers=True)
+        self.assertEqual(["19", "20", "21", "22", "23", "24"], [key[:2] for key, _ in queries])
+        for (key, query), prop in zip(queries, ["217", "217", "528", "212", "236", "496"]):
+            self.assertIn(f"wdt:P{prop} ?identifier".encode(), query)
+            self.assertIn(b"CONTAINS(", query)
+            number = key[:2]
+            if number in {"20", "22", "24"}:
+                self.assertEqual("7", ext.answer(number, b"?count\n7\n"))
+            else:
+                a = b"?item\t?identifier\na\tx\nb\ty\na\tx\n"
+                b = b"?item\t?identifier\nb\ty\na\tx\nb\ty\n"
+                self.assertEqual("3", ext.answer(number, a))
+                self.assertNotEqual(ext.signature(number, a, "3"), ext.signature(number, b, "3"))
+                with self.assertRaises(ValueError):
+                    ext.answer(number, b"?item\t?label\na\tx\n")
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / "identifiers.sha256").write_bytes((ext.ROOT / "identifiers.sha256").read_bytes())
+            (root / "identifiers").mkdir()
+            for key, query in queries:
+                (root / "identifiers" / (key + ".rq")).write_bytes(query + b" ")
+            with self.assertRaises(ValueError):
+                ext.workload(root, identifiers=True)
