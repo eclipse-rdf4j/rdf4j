@@ -4878,7 +4878,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return format.referenceId(idType, ordinal, coreDatatype);
 	}
 
-	private static int referenceFamily(int type) {
+	static int referenceFamily(int type) {
 		return type == ValueIds.T_CORE_LITERAL ? ValueIds.T_LITERAL : type;
 	}
 
