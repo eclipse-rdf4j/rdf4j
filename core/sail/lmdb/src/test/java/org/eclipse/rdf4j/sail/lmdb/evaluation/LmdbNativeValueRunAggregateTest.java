@@ -85,6 +85,26 @@ class LmdbNativeValueRunAggregateTest {
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String query = "SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o), 'Bergen')) }";
+			var bound = connection.prepareTupleQuery(query);
+			bound.setBinding("p", large);
+			try (var result = bound.evaluate()) {
+				assertThat(result.stream().map(r -> {
+					assertThat(r.getValue("p")).isEqualTo(large);
+					assertThat(r.getValue("o")).isEqualTo(match);
+					return r.getValue("s").stringValue();
+				}).toList()).containsExactlyInAnyOrder("urn:i262143", "urn:i262144");
+			}
+			assertThat(bound.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateIdsActual=1\\b")
+					.containsPattern("nativeRowTermDomainEvaluationsActual=1\\b");
+			bound.setBinding("p", small);
+			try (var result = bound.evaluate()) {
+				var only = result.next();
+				assertThat(only.getValue("p")).isEqualTo(small);
+				assertThat(only.getValue("s").stringValue()).isEqualTo("urn:i0");
+				assertThat(only.getValue("o")).isEqualTo(match);
+				assertThat(result.hasNext()).isFalse();
+			}
 			var control = connection.prepareTupleQuery(query.replace("?s ?p ?o FILTER", "?s <urn:large> ?o FILTER"));
 			assertThat(control.explain(Explanation.Level.Telemetry).toString())
 					.containsPattern("lexicalCandidateIdsActual=1\\b");

@@ -75,7 +75,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	}
 
 	static boolean eligible(PatternPlan pattern, NativeBooleanFilter filter, long mask, RowState row) {
-		return pattern.s.hasSlot() && pattern.statementOrder == null && LmdbNativeValueRunExtrema.unrestricted(pattern)
+		return pattern.fixedPredicateScan() && pattern.p.constant > 0
+				&& pattern.s.hasSlot() && !pattern.s.isConstant() && pattern.o.hasSlot() && !pattern.o.isConstant()
 				&& (mask == (1L << pattern.o.slot) || mask == (1L << pattern.s.slot))
 				&& !row.encounterOrderRequired && !row.preserveScanDirection && !row.directLmdbSweep
 				&& row.pageProgram == null && filter.capabilities().replaySafe()
@@ -231,7 +232,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 			remaining--;
 		}
 		mark = row.mark();
-		if ((subjects == null && !row.bind(pattern.o.slot, bySubject ? neighbor : root))
+		if ((pattern.p.bindConstant && !row.bind(pattern.p.slot, pattern.p.constant))
+				|| (subjects == null && !row.bind(pattern.o.slot, bySubject ? neighbor : root))
 				|| !row.bind(pattern.s.slot, bySubject ? root : neighbor)) {
 			throw new IllegalStateException("Unexpected bound slot on an unrestricted adjacency scan");
 		}

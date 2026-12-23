@@ -602,7 +602,12 @@ final class PatternPlan implements SlotPlan {
 
 	/** Fixed predicate and no graph, range, equality or ordering that needs separate lowering. */
 	boolean plainPredicate() {
-		return p.isConstant() && !p.hasSlot() && !s.bindConstant && !o.bindConstant && !hasRepeatedSlot()
+		return !p.hasSlot() && fixedPredicateScan();
+	}
+
+	/** Also permits a named constant when the producer emits the predicate binding. */
+	boolean fixedPredicateScan() {
+		return p.isConstant() && !s.bindConstant && !o.bindConstant && !hasRepeatedSlot()
 				&& !namedContextScope && !contexts.isFixed() && !c.isConstant() && !c.hasSlot()
 				&& statementOrder == null && range == null;
 	}
