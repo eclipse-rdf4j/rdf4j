@@ -67,14 +67,22 @@ the 18 label queries. Score each suite independently of the upstream 105 queries
 python3 -B extension.py identifiers.tsv --identifiers --port 18897 --repeats 3
 ```
 
-| Query | Direct property | Substring | Result | Example matching item |
-| --- | --- | --- | --- | --- |
-| [19](identifiers/19-inventory-folded.rq) | Inventory number P217 | `gro0824` after LCASE | Item and identifier | Q122922936 |
-| [20](identifiers/20-inventory-mixed.rq) | Inventory number P217 | `3RJ00` | Count | Q114897659 |
-| [21](identifiers/21-catalogue-digits.rq) | Catalogue code P528 | `08020` | Item and identifier | Q111338670 |
-| [22](identifiers/22-isbn-13.rq) | ISBN-13 P212 | `978-80-2` | Count | Q122100755 |
-| [23](identifiers/23-issn.rq) | ISSN P236 | `90-02` | Item and identifier | Q96326275 |
-| [24](identifiers/24-orcid.rq) | ORCID P496 | `-7773-` | Count | Q87609356 |
+| Query | Direct property | Substring | Result | Expected rows or count | Example matching item |
+| --- | --- | --- | --- | ---: | --- |
+| [19](identifiers/19-inventory-folded.rq) | Inventory number P217 | `gro0824` after LCASE | Item and identifier | 3 | Q122922936 |
+| [20](identifiers/20-inventory-mixed.rq) | Inventory number P217 | `3RJ00` | Count | 92 | Q114897659 |
+| [21](identifiers/21-catalogue-digits.rq) | Catalogue code P528 | `08020` | Item and identifier | 2,646 | Q111338670 |
+| [22](identifiers/22-isbn-13.rq) | ISBN-13 P212 | `978-80-2` | Count | 39,835 | Q122100755 |
+| [23](identifiers/23-issn.rq) | ISSN P236 | `90-02` | Item and identifier | 26 | Q96326275 |
+| [24](identifiers/24-orcid.rq) | ORCID P496 | `-7773-` | Count | 199 | Q87609356 |
+
+The runner validates each response against a direct POSC scan of the five
+properties on the pinned snapshot. The scan counts matching statements and
+skips blank nodes. For nonempty two-column results in queries 19–36, the
+runner also checks the SHA-256 of the complete TSV bindings sorted by byte
+value. It excludes the header, preserves duplicates and joins rows with LF
+without a trailing LF. This check assumes RDF4J's TSV serialization.
+Validation runs after the timed HTTP request.
 
 The example items come from the benchmark snapshot. Query 19 matches
 `0022.GRO0824.III`. Queries 20–24 use case-sensitive CONTAINS over STR.

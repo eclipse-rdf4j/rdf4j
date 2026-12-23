@@ -160,3 +160,29 @@ class ExtensionTest(unittest.TestCase):
                 self.assertEqual("0", ext.answer(name[:2], empty))
             with self.assertRaises(ValueError):
                 ext.answer(name[:2], hit)
+
+    @patch("extension.check_repository")
+    @patch("extension.request")
+    def test_identifier_first_response(self, request, check):
+        queries = ext.workload(identifiers=True)
+        header = b"?item\t?identifier\n"
+        rows = [f'<http://www.wikidata.org/entity/Q{item}>\t"{prefix}.GRO0824.III"\n'.encode()
+                for item, prefix in [(22231887, "0000"), (122922936, "0022"), (124384366, "2014")]]
+
+        def fake(endpoint, query, ask, body):
+            data = next(replies)
+            body.write_bytes(data)
+            return 1.0, len(data)
+
+        request.side_effect = fake
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            for n, (name, query) in enumerate(queries):
+                # A repeatable wrong answer must fail before the second request.
+                bad = b"?count\n7\n" if b"COUNT(" in query else header + b"".join(rows[:2] + rows[:1])
+                replies = iter([bad, bad])
+                with self.assertRaisesRegex(ValueError, name):
+                    ext.measure("url", [(name, query)], root / f"bad{n}.tsv", 1)
+                self.assertEqual(next(replies), bad)
+            replies = iter([header + b"".join(rows), header + b"".join(reversed(rows))])
+            ext.measure("url", queries[:1], root / "permuted.tsv", 1)

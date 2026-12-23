@@ -99,6 +99,30 @@ def signature(number, data, value):
     return value
 
 
+# Direct POSC scan of the pinned Truthy snapshot. Each digest covers sorted TSV
+# bindings, with duplicates, excluding the header and final line terminator.
+IDENTIFIER_ROWS = {
+    "19": "a2fc25266590ed673051aaf8dba4919614f21aeccc98ee6d1efab492cd02c417",
+    "21": "b645e5a7a8cd7824a9b9cbc1146267567f3ec5a502cdcc15edd57dfd26c0a145",
+    "23": "58910beba979df252203cf7ef1187b15c6e06de329ef5f965b709868e95e8835",
+    "29": "665b9172c36beac13b094352fae2c00fa037a5f900bf61afc76e18d1fc195829",
+    "33": "147219f57e58e966c09df0f58eae3b076853210be30ad9855db9d945ff69f931",
+    "34": "51ce8c67752f7958eee8004137fcb1d0bcff9366ed5747d51145b3a89a8aa6be",
+}
+
+
+def check_identifiers(name, data, value):
+    number = name[:2]
+    expected = {"19": 3, "20": 92, "21": 2646, "22": 39835, "23": 26, "24": 199}.get(number)
+    if expected is not None and int(value) != expected:
+        raise ValueError(f"{name} expected {expected} matches, got {value}")
+    if number in IDENTIFIER_ROWS:
+        rows = data.removesuffix(b"\n").split(b"\n")[1:]
+        digest = hashlib.sha256(b"\n".join(sorted(rows))).hexdigest()
+        if digest != IDENTIFIER_ROWS[number]:
+            raise ValueError(f"{name} returned different identifier bindings")
+
+
 def measure(endpoint, queries, output, repeats):
     if repeats < 1:
         raise ValueError("At least one measured repeat is required")
@@ -117,6 +141,8 @@ def measure(endpoint, queries, output, repeats):
                 if size != len(data):
                     raise ValueError(f"Incomplete response for {name}")
                 value = answer(name[:2], data)
+                if name[:2] >= "19":
+                    check_identifiers(name, data, value)
                 writer.writerow([name, run, round(ms, 3), size, hashlib.sha256(data).hexdigest(), value])
                 log.flush()
                 if run == 0:
