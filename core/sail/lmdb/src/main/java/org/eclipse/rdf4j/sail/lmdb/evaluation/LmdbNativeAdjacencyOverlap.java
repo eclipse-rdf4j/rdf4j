@@ -29,6 +29,35 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageReque
 final class LmdbNativeAdjacencyOverlap {
 	private static final double MAX_CONSECUTIVE_INTEGER = 0x1p53;
 
+	// Every positive degree d contributes a nonnegative (d-q)(d-q-1) for integer q.
+	// At q = floor(mean) their sum is the excess over the most balanced distribution.
+	// No individual degree can spend more than that excess. Use only for pricing.
+	static long degreeCeiling(long rows, long keys, long squares) {
+		long ceiling = rows - keys + 1;
+		long q = rows / keys;
+		if (squares < rows || squares / rows < q) {
+			return ceiling;
+		}
+		long excess = squares - q * rows - (q + 1) * (rows % keys);
+		if (excess < 0) {
+			return ceiling;
+		}
+		return Math.min(ceiling, q + (long) (0.5D + Math.sqrt(excess + 0.25D)));
+	}
+
+	static long subjectDegreeCeiling(RowState row, long predicate, long rows, long subjects) {
+		if (rows == subjects) {
+			return 1;
+		}
+		var metadata = row.source.accessMetadata();
+		if (metadata == null || metadata.scope() == null) {
+			return rows - subjects + 1;
+		}
+		var request = new StorageRequest(UNKNOWN_ID, predicate, UNKNOWN_ID, UNKNOWN_ID, true, GraphScope.QUADS,
+				null, null);
+		return degreeCeiling(rows, subjects, metadata.exactDegreeSquareSum(request).orElse(-1L));
+	}
+
 	record Estimate(double lowerRows, OptionalDouble expectedRows, double upperRows, OptionalDouble variance,
 			int sampledMatches, boolean exact) {
 	}

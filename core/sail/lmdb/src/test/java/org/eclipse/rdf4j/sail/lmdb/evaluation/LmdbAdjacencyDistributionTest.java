@@ -37,6 +37,27 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 class LmdbAdjacencyDistributionTest {
+	@Test
+	void degreeCeilingCoversEveryPositiveDistribution() {
+		for (int a = 1; a <= 12; a++) {
+			for (int b = a; b <= 12; b++) {
+				for (int c = b; c <= 12; c++) {
+					for (int d = c; d <= 12; d++) {
+						long rows = a + b + c + d;
+						long squares = a * a + b * b + c * c + d * d;
+						assertThat(LmdbNativeAdjacencyOverlap.degreeCeiling(rows, 4, squares))
+								.isBetween((long) d, rows - 3);
+					}
+				}
+			}
+		}
+		assertThat(LmdbNativeAdjacencyOverlap.degreeCeiling(327680, 262144, 458752)).isEqualTo(2);
+		assertThat(LmdbNativeAdjacencyOverlap.degreeCeiling(327680, 262144, -1)).isEqualTo(65537);
+		long hub = 3_000_000_000L;
+		assertThat(LmdbNativeAdjacencyOverlap.degreeCeiling(hub + 99, 100, hub * hub + 99)).isEqualTo(hub);
+		assertThat(LmdbNativeAdjacencyOverlap.degreeCeiling(Long.MAX_VALUE, 2, -1)).isEqualTo(Long.MAX_VALUE - 1);
+	}
+
 	@ParameterizedTest
 	@CsvSource({ "false,1,33,64,64", "true,1,33,64,64", "false,32,2,200,280", "true,32,2,200,280" })
 	void sampledPrefixesAreNotPhysicalBounds(boolean ordered, int hubs, int degree, int singles, int omitted) {

@@ -232,7 +232,8 @@ final class LmdbNativeLexicalCandidates {
 			if (subjects <= 0 || subjects > rows) {
 				return false;
 			}
-			double evaluations = (double) checks * (rows - subjects + 1);
+			long ceiling = LmdbNativeAdjacencyOverlap.subjectDegreeCeiling(row, labels.p.constant, rows, subjects);
+			double evaluations = (double) checks * ceiling;
 			double filterCost = prior.coefficient(Feature.INTERPRETED_ROW)
 					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
 			return probes + evaluations * filterCost < traversal;

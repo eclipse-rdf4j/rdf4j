@@ -47,10 +47,11 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValueRunAggregateTest {
-	@Test
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
-	void pricesPostingTraversalAgainstBoundSubjectProbes(@TempDir File dir) {
+	void pricesPostingTraversalAgainstBoundSubjectProbes(boolean repeatedGraphs, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -61,11 +62,16 @@ class LmdbNativeValueRunAggregateTest {
 			var label = vf.createIRI("urn:label");
 			var type = vf.createIRI("urn:type");
 			var company = vf.createIRI("urn:company");
+			var graph = vf.createIRI("urn:graph");
 			connection.begin();
 			for (int i = 0; i < 262144; i++) {
 				var subject = vf.createIRI("urn:i" + i);
 				String prefix = i == 0 ? "Helmet rare " : i % 8 == 0 ? "Helmet " : "other ";
-				connection.add(subject, label, vf.createLiteral(prefix + i, "en"));
+				var value = vf.createLiteral(prefix + i, "en");
+				connection.add(subject, label, value);
+				if (repeatedGraphs && i % 4 == 0) {
+					connection.add(subject, label, value, graph);
+				}
 				if (i < 64) {
 					connection.add(subject, type, company);
 				}
@@ -77,18 +83,23 @@ class LmdbNativeValueRunAggregateTest {
 			var rare = connection.prepareTupleQuery(query.formatted("rare"));
 			try (var rows = rare.evaluate()) {
 				assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
-						.containsExactly("Helmet rare 0");
+						.containsExactlyElementsOf(repeatedGraphs ? List.of("Helmet rare 0", "Helmet rare 0")
+								: List.of("Helmet rare 0"));
 			}
 			assertThat(rare.explain(Explanation.Level.Telemetry).toString())
 					.contains("LEXICAL_CANDIDATES", "lexicalCandidateIdsActual=1");
 			var common = connection.prepareTupleQuery(query.formatted("helmet"));
+			var expected = new ArrayList<>(List.of("Helmet rare 0", "Helmet 8", "Helmet 16", "Helmet 24", "Helmet 32",
+					"Helmet 40", "Helmet 48", "Helmet 56"));
+			if (repeatedGraphs) {
+				expected.addAll(List.copyOf(expected));
+			}
 			try (var rows = common.evaluate()) {
 				assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
-						.containsExactlyInAnyOrder("Helmet rare 0", "Helmet 8", "Helmet 16", "Helmet 24", "Helmet 32",
-								"Helmet 40", "Helmet 48", "Helmet 56");
+						.containsExactlyInAnyOrderElementsOf(expected);
 			}
 			assertThat(common.explain(Explanation.Level.Telemetry).toString())
-					.containsPattern("rowsScannedActual: 128\\b")
+					.containsPattern("rowsScannedActual: " + (repeatedGraphs ? 144 : 128) + "\\b")
 					.doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=");
 		} finally {
 			repository.shutDown();
