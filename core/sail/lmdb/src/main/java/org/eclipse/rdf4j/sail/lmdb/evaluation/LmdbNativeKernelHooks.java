@@ -499,13 +499,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			}
 		} else if (program != null && scan != null) {
 			if (rowKey != 0) {
-				if (matchingRows == null && memory.tryReserve(160L)) {
-					matchingRows = new long[16];
-				}
 				if (membershipKey != 0) {
-					program.membership(membershipKey, matchingRows);
+					program.membership(membershipKey, matchingRows());
 				} else {
-					program.rowMembership(rowKey, matchingRows);
+					program.rowMembership(rowKey, matchingRows());
 				}
 			}
 			program.scan(scan, filter < 0 ? null : filters[filter].source.filter);
@@ -518,10 +515,21 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			var hook = filters[filter];
 			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0]);
 			if (recipe != null) {
+				long folded = LmdbNativeLexicalCandidates.foldedRowKey(hook.source.filter, recipe);
+				if (folded != 0) {
+					program.rowMembership(folded, matchingRows());
+				}
 				program.candidates(adjacencyRequests[adjacency].predicate, recipe, memory);
 			}
 		}
 		return program;
+	}
+
+	private long[] matchingRows() {
+		if (matchingRows == null && memory.tryReserve(160L)) {
+			matchingRows = new long[16];
+		}
+		return matchingRows;
 	}
 
 	LmdbNativeValueCodec.DictionaryBatch dictionaryBatch(NativeLexicalOps operation) {

@@ -1026,20 +1026,42 @@ final class LmdbNativeLexicalCandidates {
 		return recipe != null && recipe.mode() != CaseMode.UPPER && recipe.supportsDefaultLocale() ? recipe : null;
 	}
 
-	// A candidate recipe can also come from a conjunct. Its count can replace the whole
-	// FILTER only for the direct CONTAINS(LCASE(STR(?o)), constant) expression.
-	static long foldedCountKey(NativeBooleanFilter filter, Recipe recipe) {
-		if (recipe.mode() != CaseMode.LOWER || recipe.needle().length() != 3) {
-			return 0;
+	// A candidate recipe can come from just one conjunct. Only the complete
+	// CONTAINS(LCASE(STR(?o)), constant) expression can share exact results.
+	private static boolean directFoldedStr(NativeBooleanFilter filter, Recipe recipe) {
+		if (recipe.mode() != CaseMode.LOWER) {
+			return false;
 		}
 		filter = LmdbNativeStructuralPlan.inspect(filter);
 		if (filter instanceof FragmentTruthFilter fragment) {
 			filter = fragment.exactFilter();
 		}
-		if (!(filter instanceof LmdbNativeCompiledBoolean scalar)
-				|| !(scalar.scalarPlan().expression() instanceof FunctionCall contains)
-				|| !(contains.getArgs().getFirst() instanceof FunctionCall lower)
-				|| !(lower.getArgs().getFirst() instanceof Str)) {
+		return filter instanceof LmdbNativeCompiledBoolean scalar
+				&& scalar.scalarPlan().expression() instanceof FunctionCall contains
+				&& contains.getArgs().getFirst() instanceof FunctionCall lower
+				&& lower.getArgs().getFirst() instanceof Str;
+	}
+
+	static long foldedRowKey(NativeBooleanFilter filter, Recipe recipe) {
+		String needle = recipe.needle();
+		if (needle.length() > 8 || !directFoldedStr(filter, recipe)) {
+			return 0;
+		}
+		// NativeLexicalOps uses tag 6 with at most 57 payload bits for plain text.
+		// Bit 57 separates lowercase STR. A leading one preserves embedded and leading NULs.
+		long packed = 1;
+		for (int i = 0; i < needle.length(); i++) {
+			char c = needle.charAt(i);
+			if (c > 127) {
+				return 0;
+			}
+			packed = (packed << 7) | c;
+		}
+		return 0xe200_0000_0000_0000L | packed;
+	}
+
+	static long foldedCountKey(NativeBooleanFilter filter, Recipe recipe) {
+		if (recipe.needle().length() != 3 || !directFoldedStr(filter, recipe)) {
 			return 0;
 		}
 		// English and root lowercase can expand dotted capital I to i plus a combining

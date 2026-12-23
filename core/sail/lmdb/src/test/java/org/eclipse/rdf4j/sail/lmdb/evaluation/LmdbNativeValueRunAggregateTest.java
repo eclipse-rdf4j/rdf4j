@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.function.IntPredicate;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -2063,6 +2064,87 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			assertThat(NativeLexicalOps.contains(" / / / / ").membershipKey(str)).isZero();
 			assertThat(NativeLexicalOps.contains(" / 🐾 ").membershipKey(str)).isZero();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	@DefaultLocale("en")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void reusesLowercaseIdentifierPositionsAfterCompleteScans(String strategy, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:inventory");
+			connection.begin();
+			for (int i = 0; i < 4097; i++) {
+				var label = vf.createLiteral((i % 5 == 0 ? "GrO0824-I" : "GRO0825-I") + i);
+				connection.add(vf.createIRI("urn:s" + i), p, label);
+				if (i % 4 == 0) {
+					connection.add(vf.createIRI("urn:other" + i), p, label);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String lower = "SELECT ?s ?id WHERE { ?s <urn:inventory> ?id FILTER(CONTAINS(LCASE(STR(?id)), 'gro0824')";
+			// A necessary conjunct cannot learn the complete conjunction's truth under its own key.
+			checkIdentifierCount(connection, strategy, lower + " && STRENDS(STR(?id), '7')) }", 0);
+			for (String input : List.of("STR(?id)", "LCASE(STR(?id))", "STR(?id)")) {
+				boolean folded = input.startsWith("LCASE");
+				String query = "SELECT ?s ?id WHERE { ?s <urn:inventory> ?id FILTER(CONTAINS(" + input
+						+ ", 'gro0824')) }";
+				for (String suffix : List.of(" LIMIT 1", "")) {
+					var select = (SailTupleQuery) connection.prepareTupleQuery(query + suffix);
+					select.setIncludeInferred(false);
+					select.setLmdbResultCacheRequested(false);
+					if (suffix.isEmpty()) {
+						select.setForcedLmdbExecutionStrategy(strategy);
+					}
+					try (var rows = select.evaluate()) {
+						int seen = 0;
+						while (rows.hasNext()) {
+							assertThat(rows.next().getValue("id").stringValue()).startsWith("GrO0824-");
+							seen++;
+						}
+						assertThat(seen).isEqualTo(folded ? (suffix.isEmpty() ? 1025 : 1) : 0);
+					}
+					if (suffix.isEmpty()) {
+						assertThat(select.explain(Explanation.Level.Telemetry).toString()).as(input)
+								.contains("lexicalMembershipPagesActual=")
+								.doesNotContain("nativeIrValueFilterEvaluationsActual=");
+					}
+				}
+			}
+			checkIdentifierCount(connection, strategy, lower + " && STRENDS(STR(?id), '7')) }", 0);
+			String dotted = lower.replace("gro0824", "0824-i") + ") }";
+			checkIdentifierCount(connection, strategy, dotted, 1025);
+			// @DefaultLocale restores the original locale after each invocation.
+			Locale.setDefault(Locale.forLanguageTag("tr"));
+			checkIdentifierCount(connection, strategy, dotted, 0);
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	private static void checkIdentifierCount(SailRepositoryConnection connection, String strategy, String query,
+			int expected) {
+		var select = (SailTupleQuery) connection.prepareTupleQuery(query);
+		select.setIncludeInferred(false);
+		select.setLmdbResultCacheRequested(false);
+		select.setForcedLmdbExecutionStrategy(strategy);
+		try (var rows = select.evaluate()) {
+			int seen = 0;
+			while (rows.hasNext()) {
+				rows.next();
+				seen++;
+			}
+			assertThat(seen).as(query).isEqualTo(expected);
 		}
 	}
 
