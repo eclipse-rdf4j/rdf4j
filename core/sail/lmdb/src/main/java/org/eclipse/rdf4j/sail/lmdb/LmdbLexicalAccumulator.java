@@ -32,9 +32,11 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	// 96 KiB labels, 12 KiB tags, 4 KiB histogram, 4 KiB overlay chunk and headroom for the reader and cursor.
 	static final long WORKER_BYTES = 128L << 10;
 	private static final int MAX_UNITS = 16 << 10;
-	private final char[] current = new char[MAX_UNITS];
-	private final char[] minimum = new char[MAX_UNITS];
-	private final char[] maximum = new char[MAX_UNITS];
+	// Short folds rarely need full page scratch. Keep the worst-case worker reservation even before growth.
+	private static final int INITIAL_UNITS = 256;
+	private char[] current = new char[INITIAL_UNITS];
+	private char[] minimum = new char[INITIAL_UNITS];
+	private char[] maximum = new char[INITIAL_UNITS];
 	private final byte[] scratch = new byte[4096];
 	private final ValueStore.WorkerDictionaryReader reader;
 	private final LmdbStoreFormat format;
@@ -617,6 +619,12 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private boolean scan(long address, int size, ValueStoreRecordVisitor.Record record, long packed, int length) {
 		if (iri && size > (MAX_UNITS - length) * 3) {
 			return false;
+		}
+		// Each UTF-8 byte adds at most one UTF-16 unit. Preserve the cached IRI namespace and both page winners.
+		if (current.length < MAX_UNITS && size > current.length - length) {
+			current = Arrays.copyOf(current, MAX_UNITS);
+			minimum = Arrays.copyOf(minimum, MAX_UNITS);
+			maximum = Arrays.copyOf(maximum, MAX_UNITS);
 		}
 		int count = 0;
 		int point = 0;

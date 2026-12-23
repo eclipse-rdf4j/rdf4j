@@ -2536,6 +2536,42 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void shortFoldKeepsScratchSmallAndGrowthPreservesBothWinners(@TempDir File dir) throws Exception {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		var bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		ValueStore store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long low = store.storeValue(store.createLiteral("shared a"));
+			long high = store.storeValue(store.createLiteral("shared z"));
+			long middle = store.storeValue(store.createLiteral("shared m" + "🌲".repeat(1024)));
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var owner = snapshot.openWorker(() -> false)) {
+				long[] words = new long[6];
+				for (int i = 0; i < 2; i++) {
+					long before = bean.getCurrentThreadAllocatedBytes();
+					var worker = owner.pageAccumulator();
+					assertTrue(worker.accept(low, 2));
+					assertTrue(worker.accept(high, 1));
+					long allocated = bean.getCurrentThreadAllocatedBytes() - before;
+					assertTrue(worker.accept(middle, 3));
+					worker.write(words, 0);
+					assertEquals(low, words[0]);
+					assertEquals(high, words[1]);
+					assertEquals(3 * 8 + 3 * (8 + 1024), words[5]);
+					if (i != 0) {
+						assertTrue(allocated < 32 * 1024, () -> "Short fold allocated " + allocated + " bytes");
+					}
+				}
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void refusedPageCopiesKeepBoundsAndReleaseScratch(@TempDir File dir) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
 		ValueStore store = newDictionary(dir);
