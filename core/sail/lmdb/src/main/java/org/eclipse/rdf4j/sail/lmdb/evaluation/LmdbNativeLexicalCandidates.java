@@ -151,6 +151,10 @@ final class LmdbNativeLexicalCandidates {
 		EXISTS
 	}
 
+	record Offer(Start start, LmdbNativeCostQuote quote, long ids) {
+		static final String TAG = "nestedLoop(lexical)";
+	}
+
 	// Only commute plain inner patterns with an assured shared subject and a fixed object on the check.
 	// The object filter runs once before the check. Neither the cached order nor its placement is mutated.
 	record Start(PatternPlan labels, NativeBooleanFilter filter, long mask, PatternPlan check, Probe probe) {
@@ -250,6 +254,47 @@ final class LmdbNativeLexicalCandidates {
 			double filterCost = prior.coefficient(Feature.INTERPRETED_ROW)
 					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
 			return probes + evaluations * filterCost < traversal;
+		}
+
+		// Price complete, materialized intersections on the same scale as ordinary full scans.
+		// Sealed streams need a separate price for deduplication and short-circuiting.
+		Offer offer(RowState row) {
+			if (probe != Probe.NONE || row.remainingDemand().bounded()
+					|| !LmdbNativePageFilterCursor.eligible(labels, filter, mask, row)
+					|| mask != (1L << labels.o.slot)) {
+				return null;
+			}
+			var search = recipe(filter, labels.o.slot);
+			if (search == null) {
+				return null;
+			}
+			var metadata = row.source.accessMetadata();
+			var profile = metadata == null || metadata.scope() == null ? null
+					: metadata.lexicalPostings(labels.p.constant, search.needle(), search.mode() == CaseMode.LOWER);
+			if (profile == null || profile.maximumIds() > LIMIT || profile.minimumReads() != 0) {
+				return null;
+			}
+			long ids = profile.maximumIds();
+			long statements = labels.population.predicateRows();
+			long objects = row.source.adjacencyKeyDomainCardinality(labels.p.constant, false).orElse(0);
+			if (statements <= 0 || objects <= 0 || objects > statements) {
+				return null;
+			}
+			// Mean fanout prices expansion only. All remaining statements could belong to these IDs.
+			double rows = Math.min(statements, ids * ((double) statements / objects));
+			double high = ids == 0 ? 0 : statements - Math.max(0, objects - ids);
+			var setup = LmdbNativeCostVector.builder()
+					.add(Feature.OPEN, 1)
+					.add(Feature.SCANNED_ROW, 0, profile.smallListEntries(), profile.smallListEntries())
+					.build();
+			var work = LmdbNativeCostVector.builder()
+					.add(Feature.ADJACENCY_PROBE, 0, ids, ids)
+					.add(Feature.INTERPRETED_ROW, 0, ids, ids)
+					.add(NativeScalarCosts.additionalFilter(filter).scale(ids))
+					.add(Feature.SCANNED_ROW, 0, rows, high)
+					.add(Feature.OUTPUT_MATERIALIZATION, 0, rows, high)
+					.build();
+			return new Offer(this, new LmdbNativeCostQuote(setup, work, rows, false, false), ids);
 		}
 
 		// Only immutable metadata is available to Optimized explain. Never bind a subject

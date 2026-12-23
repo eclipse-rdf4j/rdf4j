@@ -506,6 +506,7 @@ entry LmdbNativeKernelIr.Kernel <init> <init> addColumns addFusedWrites addFused
 entry LmdbNativeKernelLowering recognizeHaving
 entry LmdbNativeLeapfrogJoin tryOpen
 entry LmdbNativeLeapfrogJoin.ParallelLeapfrog runWorker
+entry LmdbNativeLexicalCandidates.Start offer
 entry LmdbNativeMergeJoin propose tryOpen tryOpenOrdered
 entry LmdbNativeOffers offer offer offerScoped
 entry LmdbNativePackedFtree proposeParallelAggregate proposeParallelRows proposeRows proposeRows runPartitionWorker
@@ -829,6 +830,7 @@ registration NativeRowsStep.rowOffers LmdbNativeKernelExecution acceptKernel arb
 registration NativeRowsStep.rowOffers LmdbNativeKernelExecution acceptKernel arbiter arg direction offer originalExpr proposeWildcardRows row scan this wrapCursorProposal [true]
 registration NativeRowsStep.rowOffers LmdbNativeKernelExecution acceptKernel arbiter direction exclusions fixedScan offerScoped originalExpr proposeRows row serialInput this wrapCursorProposal [false]
 registration NativeRowsStep.rowOffers LmdbNativeKernelExecution acceptKernel arbiter direction exclusions fixedScan offerScoped originalExpr proposeRows row serialInput this wrapCursorProposal [true]
+registration NativeRowsStep.rowOffers LmdbNativeLexicalCandidates LmdbNativeWork TAG UNKNOWN arbiter inputProposal lexical offer openLexicalStart outputRows quote row start withCostQuote
 registration NativeRowsStep.rowOffers LmdbNativePackedFtree ROWS_PARALLEL arbiter arg distinct offer originalExpr proposeParallelRows retainedSlots row
 registration NativeRowsStep.rowOffers LmdbNativePackedFtree ROWS_PARALLEL arbiter distinct multiJoin offer originalExpr proposeParallelRows retainedSlots row
 registration NativeRowsStep.rowOffers LmdbNativePackedFtree ROWS_SERIAL SlotPlan arbiter distinct multiJoin offer originalExpr proposeRows retainedSlots row

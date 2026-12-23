@@ -475,6 +475,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (!compatible || !supported(needle, lower)) {
 			return null;
 		}
+		long entries = 0;
 		int bound = Integer.MAX_VALUE, a = BEFORE_START, b = BEFORE_START, previous = -1;
 		for (int i = 0; i < needle.length();) {
 			int c = needle.codePointAt(i);
@@ -482,14 +483,18 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			int last = folded(c);
 			int n = windowSize(a, b, last, previous, null);
 			if (n >= 0) {
+				entries += n;
 				bound = Math.min(bound, n);
+				if (bound == 0) {
+					break;
+				}
 			}
 			previous = c;
 			a = b;
 			b = last;
 		}
 		if (bound != Integer.MAX_VALUE) {
-			return new LexicalPostingProfile(bound, 0);
+			return new LexicalPostingProfile(bound, 0, entries);
 		}
 		Posting[] large = new Posting[4];
 		// With fewer than two lists the longer-window index may take precedence at open.
@@ -498,7 +503,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		Posting driver = large[0];
 		return new LexicalPostingProfile((long) driver.sealed.count * POSTING_LIMIT + driver.size,
-				driver.minimumReads());
+				driver.minimumReads(), 0);
 	}
 
 	// Additional grams are optional constraints. Prefer the smallest complete input batches.

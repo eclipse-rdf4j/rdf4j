@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -80,6 +81,33 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String query = "SELECT ?item ?label WHERE { ?item <urn:type> <urn:company> . ?item <urn:label> ?label "
 					+ "FILTER(CONTAINS(LCASE(STR(?label)), '%s')) }";
+			var labels = connection
+					.prepareTupleQuery(query.formatted("rare").replace("?item <urn:type> <urn:company> . ", ""));
+			assertThat(labels.explain(Explanation.Level.Optimized).toString())
+					.contains("Would select now: nestedLoop(lexical)", "LEXICAL_CANDIDATES", "at most 1 candidate")
+					.doesNotContain("nestedLoop (direct)", "lexicalCandidateScansActual=");
+			try (var rows = labels.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
+						.containsExactlyElementsOf(repeatedGraphs ? List.of("Helmet rare 0", "Helmet rare 0")
+								: List.of("Helmet rare 0"));
+			}
+			assertThat(labels.explain(Explanation.Level.Telemetry).toString())
+					.contains("LEXICAL_CANDIDATES", "lexicalCandidateIdsActual=1");
+			var refused = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+			var previous = LmdbNativeHashJoin.queryMemoryOverride;
+			LmdbNativeHashJoin.queryMemoryOverride = refused;
+			try {
+				try (var rows = labels.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
+							.containsExactlyElementsOf(repeatedGraphs ? List.of("Helmet rare 0", "Helmet rare 0")
+									: List.of("Helmet rare 0"));
+				}
+				assertThat(labels.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("lexicalCandidateScansActual=", "lexicalCandidateIdsActual=");
+				assertThat(refused.usedBytes()).isZero();
+			} finally {
+				LmdbNativeHashJoin.queryMemoryOverride = previous;
+			}
 			var rare = connection.prepareTupleQuery(query.formatted("rare"));
 			assertThat(rare.explain(Explanation.Level.Optimized).toString())
 					.contains("Would select now: nestedLoop (direct)", "LEXICAL_CANDIDATES", "at most 1 candidate")

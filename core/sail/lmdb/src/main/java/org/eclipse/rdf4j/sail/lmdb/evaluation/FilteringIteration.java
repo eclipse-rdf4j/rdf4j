@@ -1817,12 +1817,16 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				return openDirectScalarFilterAttempt(row, proposal);
 			}
 		}
-		// A complete, bounded posting list can drive this input without scanning either full predicate.
+		LmdbNativeLexicalCandidates.Offer lexical = null;
+		// Complete small lists compete with scans. Keep runtime-only access for other shapes.
 		// Keep all ordinary offers available if the snapshot or the lookup cannot prove coverage.
 		if (forcedStrategy == null && !correlatedEntry && orderSlots.length == 0 && !row.encounterOrderRequired
 				&& !LmdbNativeStrategyPreview.active()) {
 			var start = LmdbNativeLexicalCandidates.Start.match(arg);
-			if (start != null) {
+			if (start != null && !distinct) {
+				lexical = start.offer(row);
+			}
+			if (start != null && lexical == null) {
 				var input = openDirectScalarFilterAttempt(row, () -> openLexicalStart(row, start));
 				if (input != null) {
 					return input;
@@ -1846,7 +1850,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				}
 			}
 		}
-		var offers = rowOffers(row, distinctPlan, multiJoin, correlatedEntry, retainedSlots);
+		var offers = rowOffers(row, distinctPlan, multiJoin, correlatedEntry, retainedSlots, lexical);
 		{
 			LmdbNativeDispatchLoop.Selection<NativeUnorderedInput> selection = new LmdbNativeDispatchLoop<>(
 					LmdbNativeDecisionPoint.ROW, offers.strategies(), originalExpr)
@@ -2065,11 +2069,20 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	}
 
 	private LmdbNativeOffers<NativeUnorderedInput> rowOffers(RowState row, NativeTupleDistinctPlan distinctPlan,
-			MultiJoinPlan multiJoin, boolean correlatedEntry, int[] retainedSlots) throws IOException {
+			MultiJoinPlan multiJoin, boolean correlatedEntry, int[] retainedSlots,
+			LmdbNativeLexicalCandidates.Offer lexical) throws IOException {
 		var scan = LmdbNativeFilteredScanQuote.forPlan(arg, row, elidedScanFilter);
 		var arbiter = new LmdbNativeOffers<NativeUnorderedInput>(LmdbNativeDecisionPoint.ROW,
-				scan == null ? null : scan::price)
-						.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
+				scan == null ? null
+						: proposal -> LmdbNativeLexicalCandidates.Offer.TAG.equals(proposal.tag)
+								? proposal
+								: scan.price(proposal))
+										.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
+		if (lexical != null) {
+			arbiter.offer(() -> inputProposal(() -> openLexicalStart(row, lexical.start()),
+					LmdbNativeLexicalCandidates.Offer.TAG, LmdbNativeWork.UNKNOWN, lexical.quote().outputRows())
+							.withCostQuote(lexical.quote()));
+		}
 		SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(arg, row);
 		SlotPlan serialInput = direct == null ? arg : direct;
 		if (orderSlots.length == 0) {
@@ -2286,14 +2299,20 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		try {
 			NativeTupleDistinctPlan distinctPlan = distinct ? LmdbNativeOrderPlanner.tuple(arg, sourceSlots, row)
 					: null;
-			var offers = rowOffers(row, distinctPlan, multiJoin, (arg.producedMask() & row.boundMask()) != 0L,
-					orderSlots.length == 0 ? sourceSlots : sortLayout.liveToPlan);
+			LmdbNativeLexicalCandidates.Offer lexical = null;
 			String directTag = null;
 			String directReason = null;
 			if (forcedExecutionStrategyName() == null && (arg.producedMask() & row.boundMask()) == 0L
 					&& orderSlots.length == 0 && !row.encounterOrderRequired) {
 				var start = LmdbNativeLexicalCandidates.Start.match(arg);
-				if (start != null) {
+				if (start != null && !distinct) {
+					lexical = start.offer(row);
+				}
+				if (lexical != null) {
+					LmdbNativeStrategyPreview.runtime("lexical access", List.of(LmdbNativeLexicalCandidates.Offer.TAG),
+							"LEXICAL_CANDIDATES with at most " + lexical.ids()
+									+ " candidate IDs before verification, subject to coverage and memory at execution");
+				} else if (start != null) {
 					directReason = start.preview(row);
 					if (directReason != null) {
 						directTag = LmdbNativeAttemptMetrics.PATH_NESTED_LOOP;
@@ -2310,6 +2329,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					}
 				}
 			}
+			var offers = rowOffers(row, distinctPlan, multiJoin, (arg.producedMask() & row.boundMask()) != 0L,
+					orderSlots.length == 0 ? sourceSlots : sortLayout.liveToPlan, lexical);
 			new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW, offers.strategies(), originalExpr)
 					.demand(row.demand, distinct)
 					.label(orderSlots.length == 0 ? "row/join dispatch" : "row/join dispatch (ORDER BY fallback input)")

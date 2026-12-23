@@ -3390,9 +3390,12 @@ public interface NativeLmdbQuerySource {
 		return AccessMetadata.UNAVAILABLE;
 	}
 
-	/** Snapshot-local bounds for a lexical access path. Neither bound is a count of matching solutions. */
+	/**
+	 * Snapshot-local posting work, independent of solution cardinality. Small lists may stop intersecting early, so
+	 * their total entries estimate preparation work separately from mandatory streaming reads.
+	 */
 	@InternalUseOnly
-	record LexicalPostingProfile(long maximumIds, long minimumReads) {
+	record LexicalPostingProfile(long maximumIds, long minimumReads, long smallListEntries) {
 	}
 
 	@InternalUseOnly
