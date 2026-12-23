@@ -174,6 +174,9 @@ public class ThemeQueryBenchmark {
 
 	boolean loadOnlySelectedTheme;
 
+	/** Not a benchmark parameter: a test of learned row counts needs the ordinary evaluator, which reports them. */
+	boolean nativeEvaluationEnabled = true;
+
 	private SailRepository repository;
 
 	private LmdbStore store;
@@ -603,6 +606,7 @@ public class ThemeQueryBenchmark {
 
 	private LmdbStoreConfig createStoreConfig() {
 		LmdbStoreConfig config = ConfigUtil.createConfig();
+		config.setNativeEvaluationEnabled(nativeEvaluationEnabled);
 		config.setFrontierEstimatorMode(frontierEstimatorMode);
 		config.setValueOverlayEnabled(
 				Boolean.parseBoolean(System.getProperty(WAIT_FOR_VALUE_OVERLAY_PROPERTY, "false")));

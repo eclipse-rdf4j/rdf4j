@@ -15,7 +15,13 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
 
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchSnapshotIdentity;
 
 /** Reads benchmark sidecars through the production reader without exposing estimator internals. */
@@ -37,6 +43,40 @@ public final class LmdbPhysicalSidecarTestSupport {
 		LmdbOperatorFeedbackStats feedback = new LmdbOperatorFeedbackStats(estimatorPath,
 				() -> identity, () -> true, () -> mutationStamp);
 		return new Inventory(schema, feedback.physicalInventory().independentCells());
+	}
+
+	/**
+	 * The row-count observations the sidecar holds for the operators of a plan, by "logical digest|applicability
+	 * digest"; an operator whose cell holds none is left out.
+	 */
+	public static Map<String, Long> rowCountObservations(Path estimatorPath, TupleExpr plan) throws IOException {
+		Path sidecar = estimatorPath.resolveSibling(estimatorPath.getFileName() + ".operators");
+		SketchSnapshotIdentity identity;
+		long mutationStamp;
+		try (DataInputStream header = new DataInputStream(Files.newInputStream(sidecar))) {
+			header.readInt();
+			identity = SketchSnapshotIdentity.readFrom(header);
+			mutationStamp = header.readLong();
+		}
+		LmdbOperatorFeedbackStats feedback = new LmdbOperatorFeedbackStats(estimatorPath,
+				() -> identity, () -> true, () -> mutationStamp);
+		Map<String, Long> observations = new HashMap<>();
+		plan.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				RuntimeFeedbackContract contract = node.getRuntimeFeedbackContract();
+				if (contract != null && contract.descriptor() instanceof LmdbRuntimeFeedbackDescriptor key) {
+					FrontierLearningModel.PosteriorSnapshot posterior = feedback.logicalPosterior(key.logicalKey(),
+							key.applicability(), FrontierCostDimension.OUTPUT_ROWS);
+					if (posterior != null) {
+						observations.put(key.logicalKey().digest() + '|' + key.applicability().digest(),
+								posterior.exactEvidenceCount());
+					}
+				}
+				node.visitChildren(this);
+			}
+		});
+		return observations;
 	}
 
 	public record Inventory(int schema, int independentCells) {

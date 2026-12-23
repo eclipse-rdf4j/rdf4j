@@ -424,6 +424,15 @@ final class LmdbOperatorFeedbackStats {
 				|| !(contract.descriptor() instanceof LmdbRuntimeFeedbackDescriptor descriptor)) {
 			return RuntimeFeedbackTarget.NO_OP;
 		}
+		if (countsRowsOnly(contract)) {
+			if (frontierLearning.hasRowCountSupport(descriptor.logicalKey(), descriptor.applicability())) {
+				// The planner already uses the learned count, so counting the rows once more would only cost time.
+				return RuntimeFeedbackTarget.NO_OP;
+			}
+			// The rows of one operator are not a measurement of the plan that ran it.
+			descriptor = descriptor.withoutPlanExecutionToken();
+			contract = contract.withDescriptor(descriptor);
+		}
 		boolean resolveLogical = contract.admits(RuntimeFeedbackContract.ADMIT_LOGICAL)
 				|| contract.admits(RuntimeFeedbackContract.ADMIT_SEMI_ANTI);
 		boolean resolvePhysical = contract.admits(RuntimeFeedbackContract.ADMIT_PHYSICAL);
@@ -460,6 +469,14 @@ final class LmdbOperatorFeedbackStats {
 				learningModel, learningCells, lifecycleStore, lifecycle, exactFact,
 				filterStatistics, filterCells, runtimeTargetGeneration, learnedOutcome, publication, openInputNames);
 		return new BoundRuntimeFeedbackTarget(contract, destination);
+	}
+
+	/** Whether the contract is one of a native plan that can count the rows of the operator and nothing else. */
+	private static boolean countsRowsOnly(RuntimeFeedbackContract contract) {
+		int others = ~(RuntimeFeedbackContract.ADMIT_LOGICAL | RuntimeFeedbackContract.ORIGIN_CERTIFIED
+				| RuntimeFeedbackContract.EXACT_FACT_ELIGIBLE);
+		return contract.physicalImplementationId() == 0 && contract.admits(RuntimeFeedbackContract.ADMIT_LOGICAL)
+				&& (contract.admissionFlags() & others) == 0;
 	}
 
 	synchronized void publishRuntimeFeedbackTargets(RuntimeFeedbackTarget[] targets, int targetCount,

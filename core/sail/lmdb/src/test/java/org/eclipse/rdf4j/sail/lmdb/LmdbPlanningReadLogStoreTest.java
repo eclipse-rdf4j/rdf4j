@@ -433,11 +433,8 @@ class LmdbPlanningReadLogStoreTest {
 
 	@Test
 	// The point of this test is the mapped-bounds read of a learned logical estimate, which a single real query can
-	// only
-	// reach by repeating itself 48 times. n identical complete executions are one fact (ExactRepeatMode), so the
-	// feature
-	// calibration (32 observations per applicability) is not reached by repetition any more; the test pins the
-	// behaviour of the learner when every repeat counts.
+	// only reach by repeating itself. n identical complete executions are one fact by default (ExactRepeatMode); the
+	// test pins the behaviour of the learner when every repeat is another sample.
 	@org.junitpioneer.jupiter.SetSystemProperty(key = FrontierLearningModel.EXACT_REPEAT_PROPERTY, value = "off")
 	void aLearnedLogicalEstimateRecordsTheMappedBoundsCheckAndReplaysIt(@TempDir Path directory) throws Exception {
 		// Exact facts would answer the join's rows before its learned estimate; the planner caches are off so that

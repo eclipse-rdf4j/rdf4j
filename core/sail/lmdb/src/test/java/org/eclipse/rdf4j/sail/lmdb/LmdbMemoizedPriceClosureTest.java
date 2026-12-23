@@ -535,7 +535,7 @@ class LmdbMemoizedPriceClosureTest {
 		for (int observation = 0; observation < 32; observation++) {
 			RuntimeFeedbackTarget target = feedback.resolveRuntimeFeedbackTarget(contract);
 			assertTrue(target.active(), "this must be a genuine resolved physical/lifecycle lease");
-			// n identical complete observations are one fact and calibrate nothing (ExactRepeatMode): the 32
+			// n identical complete observations are one fact and stop at three (ExactRepeatMode): the 32
 			// observations that calibrate the applicability differ, in the work counters they report by one; the output
 			// rows stay the same fact (the test asserts the learned output is unchanged), so every learned resource
 			// dimension keeps 32 genuine samples as it had before.

@@ -1571,7 +1571,7 @@ class LmdbPlanCacheRevalidationTest {
 
 	/**
 	 * Publishes {@code count} completed executions of the key that observe about {@code rows} rows. n identical
-	 * complete observations of one key are one fact (FrontierLearningModel.ExactRepeatMode) and calibrate nothing, so a
+	 * complete observations of one key are one fact (FrontierLearningModel.ExactRepeatMode) and stop at three, so a
 	 * cell that is to hold many observations is taught alternating neighbouring values: observations that differ, which
 	 * is what a posterior test needs. A single observation is exactly {@code rows}.
 	 */

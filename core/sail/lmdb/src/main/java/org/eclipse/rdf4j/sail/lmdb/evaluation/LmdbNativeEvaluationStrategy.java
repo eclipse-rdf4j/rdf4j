@@ -68,6 +68,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceRes
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Now;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.RuntimeFeedbackTarget;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.AdaptiveFilterEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
@@ -942,6 +943,17 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> lateArgument(TupleExpr expr,
 			LmdbNativeEvaluationStrategy owner) {
 		return super.lateSubtreeForOwner(expr, owner);
+	}
+
+	/**
+	 * The target for the rows of an operator that the native plan being compiled runs inside one of its steps; not
+	 * active if nothing can be learned from them. A plan may be compiled from a copy of the query, so the target is
+	 * that of the query's own operator; an operator the lowering changed is not one the planner estimated.
+	 */
+	RuntimeFeedbackTarget rowCountTarget(TupleExpr expr) {
+		TupleExpr own = LmdbNativeExplain.copiedFrom(expr);
+		return LmdbNativeExplain.hasOwnLogicalOrigin(own) ? super.rowCountFeedbackTarget(own)
+				: RuntimeFeedbackTarget.NO_OP;
 	}
 
 	private boolean keepsScopeRestrictionBoundary(TupleExpr expr) {

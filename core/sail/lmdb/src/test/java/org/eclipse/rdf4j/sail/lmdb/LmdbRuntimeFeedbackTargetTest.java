@@ -169,6 +169,49 @@ class LmdbRuntimeFeedbackTargetTest {
 	}
 
 	@Test
+	void aRowCountIsNoLongerTakenOnceThePlannerCanUseIt(@TempDir Path tempDir) {
+		LmdbOperatorFeedbackStats statistics = new LmdbOperatorFeedbackStats(tempDir.resolve("feedback"));
+		RuntimeFeedbackContract contract = rowCountContract();
+		for (int run = 1; run <= 32; run++) {
+			RuntimeFeedbackTarget target = statistics.resolveRuntimeFeedbackTarget(contract);
+			assertTrue(target.active(), "run " + run);
+			countRows(statistics, target, 400L);
+		}
+
+		assertEquals(400.0d, statistics.exactCardinalityFact(LOGICAL, APPLICABILITY));
+		assertFalse(statistics.resolveRuntimeFeedbackTarget(contract).active(),
+				"32 complete runs are all the evidence the planner asks for");
+		assertTrue(statistics.resolveRuntimeFeedbackTarget(contract()).active(),
+				"an operator that also measures its work is still observed");
+		LearningApplicability nextRevision = new LearningApplicability(2L, 0L, "unconditional", 2L, 2L, 1L);
+		assertTrue(statistics.resolveRuntimeFeedbackTarget(contract.withDescriptor(
+				new LmdbRuntimeFeedbackDescriptor(null, null, LOGICAL, nextRevision, PHYSICAL))).active(),
+				"changed data has to be counted again");
+	}
+
+	@Test
+	void aRowCountTeachesNeitherThePhysicalCellNorThePlanThatRan(@TempDir Path tempDir) {
+		LmdbOperatorFeedbackStats statistics = new LmdbOperatorFeedbackStats(tempDir.resolve("feedback"));
+		LmdbPlanDecisionCache.PlanFamilyKey familyKey = new LmdbPlanDecisionCache.PlanFamilyKey(
+				"family", "dataset", "bindings", "unordered", "none", 1L, 1L, "environment");
+		LmdbPlanDecisionCache.PlanExecutionToken token = new LmdbPlanDecisionCache.PlanExecutionToken(
+				familyKey, 7L, 11L, 13L, 17L, true);
+		RuntimeFeedbackContract contract = rowCountContract();
+		RuntimeFeedbackContract stamped = contract.withDescriptor(
+				((LmdbRuntimeFeedbackDescriptor) contract.descriptor()).withPlanExecutionToken(token));
+		List<LmdbPlanDecisionCache.ExecutionObservation> observations = new ArrayList<>();
+		statistics.setPlanExecutionObserver(observations::add);
+
+		countRows(statistics, statistics.resolveRuntimeFeedbackTarget(stamped), 400L);
+
+		assertEquals(1L, statistics.logicalPosterior(LOGICAL, APPLICABILITY, FrontierCostDimension.OUTPUT_ROWS)
+				.exactEvidenceCount());
+		assertNull(statistics.physicalPosterior(LOGICAL, PHYSICAL, APPLICABILITY,
+				FrontierCostDimension.SOURCE_ROWS_SCANNED));
+		assertEquals(List.of(), observations, "the count of one operator does not measure the plan");
+	}
+
+	@Test
 	void conditionalExactFactIsNotVisibleAsStandaloneLogicalTruth(@TempDir Path tempDir) {
 		LmdbOperatorFeedbackStats statistics = new LmdbOperatorFeedbackStats(tempDir.resolve("feedback"));
 		LearningApplicability conditional = new LearningApplicability(
@@ -334,7 +377,7 @@ class LmdbRuntimeFeedbackTargetTest {
 		RuntimeFeedbackContract contract = contract();
 		RuntimeFeedbackTarget[] singleton = new RuntimeFeedbackTarget[1];
 		for (int observation = 0; observation < 32; observation++) {
-			// n identical complete observations are one fact and calibrate nothing (ExactRepeatMode), so the 32
+			// n identical complete observations are one fact and stop at three (ExactRepeatMode), so the 32
 			// observations that calibrate the applicability are different ones: 100 and 101 rows alternate.
 			long rows = 100L + observation % 2;
 			RuntimeFeedbackTarget target = statistics.resolveRuntimeFeedbackTarget(contract);
@@ -470,6 +513,26 @@ class LmdbRuntimeFeedbackTargetTest {
 			Thread.currentThread().interrupt();
 			throw new AssertionError(interrupted);
 		}
+	}
+
+	private static void countRows(LmdbOperatorFeedbackStats statistics, RuntimeFeedbackTarget target, long rows) {
+		target.open();
+		target.close(rows, Double.NaN, -1L, -1L, -1L, -1L, -1L, -1L, -1L, -1L,
+				EvaluationStatistics.TerminationClassification.EXHAUSTED);
+		statistics.publishRuntimeFeedbackTargets(new RuntimeFeedbackTarget[] { target }, 1, true);
+	}
+
+	/** The contract of a native plan that can count the rows of the operator and nothing else. */
+	private static RuntimeFeedbackContract rowCountContract() {
+		RuntimeFeedbackContract.PredictionVector rows = new RuntimeFeedbackContract.PredictionVector(1.0d, Double.NaN,
+				Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN,
+				Double.NaN, Double.NaN);
+		return new RuntimeFeedbackContract(
+				new LmdbRuntimeFeedbackDescriptor(null, null, LOGICAL, APPLICABILITY, PHYSICAL), rows, rows,
+				Double.NaN, Double.NaN, Double.NaN, Double.POSITIVE_INFINITY,
+				RuntimeFeedbackContract.SemanticKind.ORDINARY, RuntimeFeedbackContract.Algorithm.UNKNOWN,
+				RuntimeFeedbackContract.Access.UNKNOWN, 0, 2L, 2L, 1L,
+				RuntimeFeedbackContract.ADMIT_LOGICAL | RuntimeFeedbackContract.EXACT_FACT_ELIGIBLE);
 	}
 
 	private static RuntimeFeedbackContract contract() {

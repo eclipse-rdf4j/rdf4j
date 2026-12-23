@@ -2769,7 +2769,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 						|| SlotPlan.requiresPhysicalCells(right)) {
 					return compatibility;
 				}
-				return new MaterializedMinusPlan(left, right, compatibility, comparisonMask, assuredKeys);
+				return new MaterializedMinusPlan(left, right, compatibility, comparisonMask, assuredKeys,
+						strategy.rowCountTarget(difference.getRightArg()));
 			}
 			if (comparisonMask == 0L && canDiscardWithoutEvaluation(difference.getRightArg())) {
 				return left;

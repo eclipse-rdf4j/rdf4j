@@ -948,6 +948,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		if (active == null) {
 			return precompileRuntimeSubtree(expr, context);
 		}
+		if (!trackedByOwner) {
+			active.deliversCancellation = true;
+		}
 		return withRuntimeFeedbackCompilation(active,
 				() -> trackedByOwner ? precompileTupleExpr(expr, context) : precompile(expr, context));
 	}
@@ -968,10 +971,59 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			return null;
 		}
 		active.lateSubtrees = true;
+		active.deliversCancellation = true;
 		AtomicBoolean claimed = new AtomicBoolean();
 		return preparation -> claimed.compareAndSet(false, true)
 				? active.extend(() -> withRuntimeFeedbackCompilation(active, preparation))
 				: null;
+	}
+
+	/**
+	 * Adds to the running compilation a target for the number of rows of {@code expr} and for nothing else. It is for a
+	 * caller whose plan runs {@code expr} together with other operators in one step, but can still count the rows of
+	 * {@code expr}. The target admits no physical work, names no implementation, and is published with the root of the
+	 * compilation like every other target.
+	 *
+	 * @return {@link RuntimeFeedbackTarget#NO_OP} if the count would teach nothing; never null
+	 */
+	@InternalUseOnly
+	protected final RuntimeFeedbackTarget rowCountFeedbackTarget(TupleExpr expr) {
+		RuntimeFeedbackCompilation active = runtimeFeedbackCompilation.get();
+		if (active == null) {
+			return RuntimeFeedbackTarget.NO_OP;
+		}
+		active.deliversCancellation = true;
+		RuntimeFeedbackContract planned = expr.getRuntimeFeedbackContract();
+		if (!active.acceptsTargets() || planned == null
+				|| !planned.admits(RuntimeFeedbackContract.ADMIT_LOGICAL)
+				|| planned.admits(RuntimeFeedbackContract.DATABASE_EXACT) || !shouldTrackCostFeedback(expr)) {
+			return RuntimeFeedbackTarget.NO_OP;
+		}
+		RuntimeFeedbackTarget target = evaluationStatistics.resolveRuntimeFeedbackTarget(expr,
+				rowCountContract(planned));
+		if (target == null || !target.active()) {
+			return RuntimeFeedbackTarget.NO_OP;
+		}
+		active.add(target);
+		return target;
+	}
+
+	private static RuntimeFeedbackContract rowCountContract(RuntimeFeedbackContract planned) {
+		int flags = planned.admissionFlags() & (RuntimeFeedbackContract.ADMIT_LOGICAL
+				| RuntimeFeedbackContract.ORIGIN_CERTIFIED | RuntimeFeedbackContract.EXACT_FACT_ELIGIBLE);
+		return new RuntimeFeedbackContract(planned.descriptor(), rowsOnly(planned.rawPrediction()),
+				rowsOnly(planned.appliedPrediction()), planned.rawLogicalCardinality(),
+				planned.appliedLogicalCardinality(), RuntimeFeedbackContract.DependentPredictionVector.UNKNOWN,
+				RuntimeFeedbackContract.DependentPredictionVector.UNKNOWN, Double.NaN, Double.NaN, Double.NaN,
+				Double.POSITIVE_INFINITY, planned.semanticKind(), RuntimeFeedbackContract.Algorithm.UNKNOWN,
+				RuntimeFeedbackContract.Access.UNKNOWN, 0, planned.dataEpoch(), planned.catalogEpoch(),
+				planned.modelEpoch(), flags);
+	}
+
+	private static RuntimeFeedbackContract.PredictionVector rowsOnly(
+			RuntimeFeedbackContract.PredictionVector prediction) {
+		return new RuntimeFeedbackContract.PredictionVector(prediction.rows(), Double.NaN, Double.NaN, Double.NaN,
+				Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN);
 	}
 
 	private boolean measuresOperators(TupleExpr expr) {
@@ -1375,6 +1427,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 						: null;
 		if (preboundFeedbackIterator != null) {
 			return qes -> bindings -> {
+				if (publishRuntimeFeedback ? !compilation.beginEvaluation() : compilation.reevaluated) {
+					return qes.evaluate(bindings);
+				}
 				try {
 					return preboundFeedbackIterator.bind(qes.evaluate(bindings), bindings);
 				} catch (Throwable failure) {
@@ -1389,6 +1444,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				evaluationStatistics, timingEnabled, !runtimeFeedbackTarget.active(), runtimeFeedbackTarget);
 		compilation.add(telemetry);
 		return qes -> bindings -> {
+			if (publishRuntimeFeedback) {
+				compilation.beginEvaluation();
+			}
 			if (resultTelemetryEnabled) {
 				initializeResultAndCostFeedbackCounters(expr, runtimeFeedbackTarget.active());
 			}
@@ -1419,6 +1477,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			RuntimeFeedbackCompilation compilation) {
 		RuntimeFeedbackRootIterator preboundRootIterator = new RuntimeFeedbackRootIterator(compilation);
 		return bindings -> {
+			if (!compilation.beginEvaluation()) {
+				return qes.evaluate(bindings);
+			}
 			try {
 				return preboundRootIterator.bind(qes.evaluate(bindings));
 			} catch (Throwable failure) {
@@ -1465,6 +1526,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				evaluationStatistics, true, true);
 		compilation.add(telemetry);
 		return qes -> bindings -> {
+			if (publishRuntimeFeedback) {
+				compilation.beginEvaluation();
+			}
 			initializeTimeTelemetry(expr);
 			long started = telemetry.nanoTime();
 			CloseableIteration<BindingSet> iteration = null;
@@ -2933,15 +2997,16 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 		/*
 		 * As the feedback root: the outermost wrapper records the request so that the end of stream it causes publishes
-		 * as a cut, and declines delivery. A wrapper below it records nothing, so a re-invocable inner wrapper never
-		 * carries a request into a later open. Neither forwards: delivery stays exactly as before.
+		 * as a cut, and hands it on only to a plan that checks for it itself. A wrapper below it records nothing, so a
+		 * re-invocable inner wrapper never carries a request into a later open, and declines delivery.
 		 */
 		@Override
 		public boolean requestCancellation() {
-			if (outermost && active) {
-				cancellationRequested = true;
+			if (!outermost || !active) {
+				return false;
 			}
-			return false;
+			cancellationRequested = true;
+			return compilation.deliversCancellation && CooperativeCancellation.forward(iterator);
 		}
 
 		@Override
@@ -3830,6 +3895,11 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		/** An evaluation may still add operators, so the root must publish even if nothing is recorded yet. */
 		private boolean lateSubtrees;
 		private TupleExpr root;
+		/** The compiled plan checks for cancellation itself, so the root hands it a request. */
+		private volatile boolean deliversCancellation;
+		private final AtomicBoolean evaluated = new AtomicBoolean();
+		/** The compiled root was evaluated more than once, possibly at the same time. */
+		private volatile boolean reevaluated;
 
 		private RuntimeFeedbackCompilation(EvaluationStatistics statistics, boolean resolveTargets) {
 			this.statistics = statistics;
@@ -3838,6 +3908,27 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 		private boolean resolvesTargets() {
 			return resolveTargets;
+		}
+
+		/**
+		 * Begins an evaluation of the compiled root, before any of its operators is opened. Only the first one is
+		 * measured: a compilation publishes once, and the targets and the iterators bound to them serve one evaluation
+		 * at a time. Every later one runs the operators without them. If the first has not ended by then, its operators
+		 * are no longer all counted, so what it publishes is not complete.
+		 *
+		 * @return whether this evaluation is the measured one
+		 */
+		private boolean beginEvaluation() {
+			if (evaluated.compareAndSet(false, true)) {
+				return true;
+			}
+			reevaluated = true;
+			return false;
+		}
+
+		/** Whether a target can be added now: this compilation resolves targets and has not ended. */
+		private boolean acceptsTargets() {
+			return resolveTargets && targets == null;
 		}
 
 		private void add(RuntimeFeedbackTarget target) {
@@ -3926,11 +4017,13 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		}
 
 		private void publish(boolean rootCompleted) {
+			boolean complete;
 			synchronized (this) {
 				if (published) {
 					return;
 				}
 				published = true;
+				complete = rootCompleted && !reevaluated;
 				freeze();
 			}
 			for (Runnable publisher : publishers) {
@@ -3940,7 +4033,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				accumulator.publish();
 			}
 			if (statistics != null) {
-				statistics.publishRuntimeFeedbackTargets(targets, targets.length, rootCompleted);
+				statistics.publishRuntimeFeedbackTargets(targets, targets.length, complete);
 			}
 		}
 	}
@@ -3996,16 +4089,18 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		}
 
 		/*
-		 * Records the request so that the end of stream it causes publishes as a cut, and declines delivery: the
-		 * operators below never receive it, exactly as before this wrapper recorded requests, and the caller's own
-		 * escalation (a time limit interrupts and then closes) runs whatever this returns.
+		 * Records the request so that the end of stream it causes publishes as a cut. Ordinary operators never receive
+		 * it, exactly as before this wrapper recorded requests, and the caller's own escalation (a time limit
+		 * interrupts and then closes) runs whatever this returns. A plan with its own cancellation checks does receive
+		 * it, and stops as soon as it would without this wrapper.
 		 */
 		@Override
 		public boolean requestCancellation() {
-			if (active) {
-				cancellationRequested = true;
+			if (!active) {
+				return false;
 			}
-			return false;
+			cancellationRequested = true;
+			return compilation.deliversCancellation && CooperativeCancellation.forward(delegate);
 		}
 
 		@Override

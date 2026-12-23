@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
@@ -278,6 +279,55 @@ class DefaultEvaluationStrategyRuntimeFeedbackTest {
 	}
 
 	@Test
+	void anOverlappingEvaluationOfOneCompiledRootRunsUnmeasuredAndLeavesNothingComplete() {
+		// Without a QueryRoot the counting wrapper of the tracked node is itself the feedback root.
+		for (TupleExpr root : List.of(new QueryRoot(trackedAssignment()), trackedAssignment())) {
+			RecordingEvaluationStatistics statistics = new RecordingEvaluationStatistics();
+			QueryEvaluationStep compiled = new DefaultEvaluationStrategy(new EmptyTripleSource(), null, null, 0,
+					statistics).precompile(root);
+
+			try (CloseableIteration<BindingSet> first = compiled.evaluate(EmptyBindingSet.getInstance())) {
+				assertThat(first.hasNext()).isTrue();
+				try (CloseableIteration<BindingSet> second = compiled.evaluate(EmptyBindingSet.getInstance())) {
+					assertOneRow(second);
+				}
+				assertThat(statistics.recordCalls).as("the overlapping evaluation publishes nothing").isZero();
+				assertOneRow(first);
+			}
+
+			assertThat(statistics.recordCalls).isEqualTo(1L);
+			assertThat(statistics.lastObservation.rootCompleted())
+					.as("the operators of an overlapped evaluation are not all counted")
+					.isFalse();
+		}
+	}
+
+	@Test
+	void aLaterEvaluationOfOneCompiledRootKeepsTheFirstObservation() {
+		for (TupleExpr root : List.of(new QueryRoot(trackedAssignment()), trackedAssignment())) {
+			RecordingEvaluationStatistics statistics = new RecordingEvaluationStatistics();
+			QueryEvaluationStep compiled = new DefaultEvaluationStrategy(new EmptyTripleSource(), null, null, 0,
+					statistics).precompile(root);
+
+			for (int evaluation = 0; evaluation < 3; evaluation++) {
+				try (CloseableIteration<BindingSet> rows = compiled.evaluate(EmptyBindingSet.getInstance())) {
+					assertOneRow(rows);
+				}
+			}
+
+			assertThat(statistics.recordCalls).isEqualTo(1L);
+			assertThat(statistics.lastObservation.rootCompleted()).isTrue();
+			assertThat(statistics.lastObservation.opens()).isEqualTo(1L);
+		}
+	}
+
+	private static void assertOneRow(CloseableIteration<BindingSet> rows) {
+		assertThat(rows.hasNext()).isTrue();
+		assertThat(rows.next().getValue("value").stringValue()).isEqualTo("row");
+		assertThat(rows.hasNext()).isFalse();
+	}
+
+	@Test
 	void eachPrecompileResolvesFreshTargetsFromTheRetainedTypedContract() {
 		GuardedBindingSetAssignment assignment = trackedAssignment();
 		RecordingEvaluationStatistics statistics = new RecordingEvaluationStatistics();
@@ -481,6 +531,39 @@ class DefaultEvaluationStrategyRuntimeFeedbackTest {
 				.as("the outermost counting wrapper's recorded request censors the publication")
 				.isFalse();
 		assertThat(statistics.lastObservation.cancellations()).isEqualTo(1L);
+	}
+
+	@Test
+	void aPlanThatPreparesOperatorsWhileItRunsReceivesTheCancellationRequest() {
+		// Without a contract the plan has no counting wrapper of its own, and the root wrapper is directly above it.
+		GuardedBindingSetAssignment uncounted = trackedAssignment();
+		uncounted.setRuntimeFeedbackContract(null);
+		for (TupleExpr root : List.of(new QueryRoot(uncounted), trackedAssignment())) {
+			RecordingEvaluationStatistics statistics = new RecordingEvaluationStatistics();
+			AtomicBoolean planReceivedRequest = new AtomicBoolean();
+			DefaultEvaluationStrategy strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null, null, 0,
+					statistics) {
+				@Override
+				protected QueryEvaluationStep prepare(BindingSetAssignment node, QueryEvaluationContext context) {
+					assertThat(lateSubtreeForOwner(node, this)).as("the plan is measured").isNotNull();
+					BindingSet row = node.getBindingSets().iterator().next();
+					return bindings -> new EndlessRows(row, planReceivedRequest::get, planReceivedRequest);
+				}
+			};
+
+			try (CloseableIteration<BindingSet> results = strategy.precompile(root)
+					.evaluate(EmptyBindingSet.getInstance())) {
+				assertThat(results.hasNext()).isTrue();
+				results.next();
+				assertThat(results.hasNext()).as("the plan would go on without the request").isTrue();
+				assertThat(((CooperativeCancellation) results).requestCancellation()).isTrue();
+				assertThat(planReceivedRequest).isTrue();
+				assertThat(results.hasNext()).isFalse();
+			}
+
+			assertThat(statistics.publishCalls).isEqualTo(1L);
+			assertThat(statistics.lastRootCompleted).isFalse();
+		}
 	}
 
 	@Test
@@ -939,6 +1022,16 @@ class DefaultEvaluationStrategyRuntimeFeedbackTest {
 		private long resolveCalls;
 		private long recordCalls;
 		private InvocationAggregateView lastObservation;
+		private long publishCalls;
+		private boolean lastRootCompleted;
+
+		@Override
+		public void publishRuntimeFeedbackTargets(RuntimeFeedbackTarget[] targets, int targetCount,
+				boolean rootCompleted) {
+			publishCalls++;
+			lastRootCompleted = rootCompleted;
+			super.publishRuntimeFeedbackTargets(targets, targetCount, rootCompleted);
+		}
 
 		@Override
 		public RuntimeFeedbackTarget resolveRuntimeFeedbackTarget(QueryModelNode node,

@@ -43,11 +43,22 @@ final class FrontierLearningModel {
 	static final String EXACT_REPEAT_PROPERTY = "rdf4j.optimizer.lmdb.learning.exactRepeat";
 
 	/**
+	 * Kill switch: "false" makes an absorbed exact repeat add no calibration support. Read once per model, so a store
+	 * reads it when it opens. Support that repeats added before stays in the persisted calibration.
+	 */
+	static final String EXACT_REPEAT_SUPPORT_PROPERTY = "rdf4j.optimizer.lmdb.learning.exactRepeatSupport";
+
+	/**
 	 * How n identical complete exact observations of one posterior cell (whose key carries the data revision) are
 	 * counted. The default is FACT. OFF: every one is another sample (the behaviour before the rule). SATURATE: they
-	 * add evidence until the cell holds the gate's minimum of them, then are no-ops (no value, count or counter moves).
-	 * FACT: as SATURATE, and from then on the cell's planning-readable estimate is the observed fact itself, still
-	 * inside the evidence clamp.
+	 * add evidence until the cell holds the gate's minimum of them, then are absorbed: no value, count or counter of
+	 * the cell moves. FACT: as SATURATE, and from then on the cell's planning-readable estimate is the observed fact
+	 * itself, still inside the evidence clamp.
+	 * <p>
+	 * An absorbed repeat is still an execution in its applicability. It counts toward
+	 * {@link #MIN_CALIBRATION_OBSERVATIONS}, and only that far: otherwise a query repeated on unchanged data would
+	 * never reach the support without which its own evidence is not used. {@link #EXACT_REPEAT_SUPPORT_PROPERTY} turns
+	 * that off.
 	 */
 	enum ExactRepeatMode {
 		OFF,
@@ -141,16 +152,21 @@ final class FrontierLearningModel {
 	private final LinkedHashMap<LogicalCensorKey, CensoredObservationBounds> logicalCensored = new LinkedHashMap<>();
 	private final LinkedHashMap<PhysicalCensorKey, CensoredObservationBounds> physicalCensored = new LinkedHashMap<>();
 	private final int maximumKeys;
+	private final boolean exactRepeatSupport = !"false"
+			.equalsIgnoreCase(System.getProperty(EXACT_REPEAT_SUPPORT_PROPERTY, "true"));
 	private long revision;
 	private long generation;
 	/*
 	 * Version of everything a decision or the legacy posterior reads: advanced, never reset (not even by clear), in the
 	 * same critical section as and before every mutation that can change an estimate, its bounds or its gate class.
 	 * Creating or evicting an empty cell or an empty calibration does not advance it: either can only switch a gate
-	 * between INAPPLICABLE and INSUFFICIENT_SUPPORT, both without an estimate. The decay clock {@link #revision} moves
-	 * only together with such a mutation.
+	 * between INAPPLICABLE and INSUFFICIENT_SUPPORT, both without an estimate. An absorbed repeat that adds calibration
+	 * support advances it only when it completes the required support. The decay clock {@link #revision} moves only
+	 * together with such a mutation.
 	 */
 	private long planningVisibleMutations;
+	/* Dimension observations absorbed as exact repeats; compared before and after one execution's observations. */
+	private long absorbedExactRepeats;
 	/*
 	 * Version of what the legacy posterior ({@link #estimate}, {@link #posterior}) reads: advanced by every write to
 	 * the legacy key maps and, while any legacy posterior is held, by every move of the decay clock it is evaluated at.
@@ -292,6 +308,7 @@ final class FrontierLearningModel {
 			}
 		}
 		boolean posteriorChanged = false;
+		long absorbedBefore = absorbedExactRepeats;
 		boolean completeExact = observation.rootCompleted() && observation.earlySuccesses() == 0L
 				&& observation.partialCloses() == 0L && observation.cancellations() == 0L
 				&& observation.failures() == 0L;
@@ -385,14 +402,40 @@ final class FrontierLearningModel {
 					epoch, completeExact);
 		}
 		changed |= posteriorChanged;
+		boolean calibrates = applicability != null
+				&& (observation.exactLogicalCardinality() || observation.admissiblePhysicalWork());
 		if (posteriorChanged) {
-			if (applicability != null && (observation.exactLogicalCardinality()
-					|| observation.admissiblePhysicalWork())) {
+			if (calibrates) {
 				featureCalibration(applicability).observe(features);
 			}
 			advanceRevisionForTypedObservation(epoch);
+		} else if (calibrates && absorbedExactRepeats != absorbedBefore) {
+			changed |= supportCalibration(applicability, features);
 		}
 		return changed;
+	}
+
+	/**
+	 * Counts an execution whose observations were all absorbed as exact repeats toward the calibration support of its
+	 * applicability, until the applicability has the required support. No cell and no decay clock moves.
+	 *
+	 * @return whether the calibration changed
+	 */
+	private boolean supportCalibration(LearningApplicability applicability, LearningFeatureEnvelope features) {
+		if (!exactRepeatSupport) {
+			return false;
+		}
+		FeatureCalibration calibration = featureCalibration(applicability);
+		long observations = calibration.observationCount();
+		if (observations >= MIN_CALIBRATION_OBSERVATIONS) {
+			return false;
+		}
+		if (observations + 1L == MIN_CALIBRATION_OBSERVATIONS) {
+			// The gate of every cell of the applicability can open now.
+			planningVisibleMutations++;
+		}
+		calibration.observeRepeat(features);
+		return true;
 	}
 
 	/*
@@ -504,9 +547,12 @@ final class FrontierLearningModel {
 			return;
 		}
 		DimensionCounts counts = cell(logicalExact, new LogicalPosteriorKey(key, applicability));
+		long absorbedBefore = absorbedExactRepeats;
 		if (counts != null && observeAbsolute(counts, dimension, actual, epoch, completeExact)) {
 			featureCalibration(applicability).observe(features);
 			advanceRevisionForTypedObservation(epoch);
+		} else if (absorbedExactRepeats != absorbedBefore) {
+			supportCalibration(applicability, features);
 		}
 	}
 
@@ -540,9 +586,12 @@ final class FrontierLearningModel {
 		}
 		DimensionCounts counts = cell(physicalExact,
 				new PhysicalPosteriorKey(logicalKey, physicalKey, applicability));
+		long absorbedBefore = absorbedExactRepeats;
 		if (counts != null && observeResidual(counts, dimension, predicted, actual, epoch, completeExact)) {
 			featureCalibration(applicability).observe(features);
 			advanceRevisionForTypedObservation(epoch);
+		} else if (absorbedExactRepeats != absorbedBefore) {
+			supportCalibration(applicability, features);
 		}
 	}
 
@@ -566,6 +615,7 @@ final class FrontierLearningModel {
 		}
 		double value = Math.clamp(logError, -MAX_ABS_LOG_ERROR, MAX_ABS_LOG_ERROR);
 		if (counts.absorbsExactRepeat(dimension, value, completeExact)) {
+			absorbedExactRepeats++;
 			return false;
 		}
 		planningVisibleMutations++;
@@ -584,6 +634,7 @@ final class FrontierLearningModel {
 		}
 		double value = Math.min(logValue, MAX_ABS_LOG_ERROR);
 		if (counts.absorbsExactRepeat(dimension, value, completeExact)) {
+			absorbedExactRepeats++;
 			return false;
 		}
 		planningVisibleMutations++;
@@ -691,6 +742,17 @@ final class FrontierLearningModel {
 			return null;
 		}
 		return exactPosterior(logicalExact.get(new LogicalPosteriorKey(key, applicability)), dimension);
+	}
+
+	/**
+	 * Whether the cell and its applicability have all the observations the gate asks for before it lets the learned row
+	 * count be used.
+	 */
+	synchronized boolean hasRowCountSupport(LogicalLearningKey key, LearningApplicability applicability) {
+		PosteriorSnapshot rows = logicalPosterior(key, applicability, FrontierCostDimension.OUTPUT_ROWS);
+		FeatureCalibration calibration = featureCalibrations.get(applicability);
+		return rows != null && rows.exactEvidenceCount() >= MIN_EXACT_GATE_OBSERVATIONS && calibration != null
+				&& calibration.observationCount() >= MIN_CALIBRATION_OBSERVATIONS;
 	}
 
 	synchronized DimensionDecision physicalDecision(LogicalLearningKey logicalKey, PhysicalResidualKey physicalKey,
@@ -1278,7 +1340,8 @@ final class FrontierLearningModel {
 		model.physicalTableHighWaterEntries = physicalCount;
 		int calibrationCount = boundedCount(in.readInt(), MAX_KEYS * 4, "learning feature calibration");
 		for (int index = 0; index < calibrationCount; index++) {
-			model.featureCalibrations.put(LearningApplicability.readFrom(in), FeatureCalibration.readFrom(in));
+			model.featureCalibrations.put(LearningApplicability.readFrom(in),
+					FeatureCalibration.readFrom(in, model.exactRepeatSupport));
 		}
 		int logicalCensorCount = boundedCount(in.readInt(), MAX_KEYS * 4, "logical censored observation");
 		for (int index = 0; index < logicalCensorCount; index++) {
@@ -1731,6 +1794,12 @@ final class FrontierLearningModel {
 		private final double[] scores = new double[MAX_CALIBRATION_OBSERVATIONS];
 		private int size;
 		private int next;
+		/*
+		 * Samples that repeat an absorbed fact. They count as support but say nothing new about which features belong
+		 * to the applicability, so they do not count when an observation of other features asks to be admitted: the 32
+		 * repeats of one query must not close the applicability to every other expression in it.
+		 */
+		private int repeated;
 		private boolean rangeKnown;
 		private boolean initialized;
 		private boolean dirty = true;
@@ -1751,7 +1820,7 @@ final class FrontierLearningModel {
 			if (size > 0 && matchesMostRecent(features)) {
 				return true;
 			}
-			return size < MIN_CALIBRATION_OBSERVATIONS || distance(features) <= rejectionThreshold();
+			return size - repeated < MIN_CALIBRATION_OBSERVATIONS || distance(features) <= rejectionThreshold();
 		}
 
 		private boolean matchesMostRecent(LearningFeatureEnvelope features) {
@@ -1781,8 +1850,16 @@ final class FrontierLearningModel {
 			next = (next + 1) % MAX_CALIBRATION_OBSERVATIONS;
 			if (size < MAX_CALIBRATION_OBSERVATIONS) {
 				size++;
+			} else if (repeated > 0) {
+				repeated--;
 			}
 			dirty = true;
+		}
+
+		/** Adds a sample that repeats an absorbed fact; only called below the required support. */
+		void observeRepeat(LearningFeatureEnvelope features) {
+			observe(features);
+			repeated++;
 		}
 
 		double distance(LearningFeatureEnvelope features) {
@@ -1868,10 +1945,12 @@ final class FrontierLearningModel {
 			}
 		}
 
-		static FeatureCalibration readFrom(DataInputStream in) throws IOException {
+		static FeatureCalibration readFrom(DataInputStream in, boolean exactRepeatSupport) throws IOException {
 			int size = boundedCount(in.readInt(), MAX_CALIBRATION_OBSERVATIONS, "feature calibration observation");
 			boolean rangeKnown = in.readBoolean();
 			FeatureCalibration calibration = new FeatureCalibration();
+			// The file does not mark repeats: the samples of one point beyond a cell's minimum are taken for them.
+			Map<LearningFeatureEnvelope, Integer> occurrences = new HashMap<>();
 			for (int observation = 0; observation < size; observation++) {
 				double[] values = new double[LearningFeatureEnvelope.DIMENSION_COUNT];
 				for (int dimension = 0; dimension < values.length; dimension++) {
@@ -1880,7 +1959,12 @@ final class FrontierLearningModel {
 				try {
 					LearningFeatureEnvelope features = new LearningFeatureEnvelope(values[0], values[1], values[2],
 							rangeKnown ? values[3] : Double.NaN, values[4]);
-					calibration.observe(features);
+					if (exactRepeatSupport
+							&& occurrences.merge(features, 1, Integer::sum) > MIN_EXACT_GATE_OBSERVATIONS) {
+						calibration.observeRepeat(features);
+					} else {
+						calibration.observe(features);
+					}
 				} catch (IllegalArgumentException malformed) {
 					throw new IOException("Invalid persisted learning feature calibration", malformed);
 				}

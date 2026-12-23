@@ -77,6 +77,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.RuntimeFeedbackTarget;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ProjectionIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -546,7 +547,34 @@ final class NativeSealedProjection {
 			LmdbNativeExplain.mark(owner, LmdbNativeExplain.KIND_ROW,
 					"SealedProjection(" + sealed.nativePhysicalPlan() + ")");
 		}
-		return new Choice(sealed, semantic);
+		TupleExpr counted = resultRowsOperator(expression, projection);
+		return new Choice(sealed, semantic,
+				counted == null ? RuntimeFeedbackTarget.NO_OP : strategy.rowCountTarget(counted));
+	}
+
+	/**
+	 * The operator whose rows are, one for one, the result rows of the query: the first one below the projection that
+	 * is not itself a projection, an assignment or a sort. Null if a modifier above the projection keeps, stops or
+	 * merges rows, or if the operator is such a modifier or a grouping.
+	 */
+	private static TupleExpr resultRowsOperator(TupleExpr expression, Projection projection) {
+		if (!(expression instanceof QueryRoot root)) {
+			return null;
+		}
+		TupleExpr node = root.getArg();
+		while (node != projection) {
+			if (node.getClass() != Order.class) {
+				return null;
+			}
+			node = ((Order) node).getArg();
+		}
+		while (node.getClass() == Projection.class || node.getClass() == Extension.class
+				|| node.getClass() == Order.class) {
+			node = ((UnaryTupleOperator) node).getArg();
+		}
+		return node instanceof Distinct || node instanceof Reduced || node instanceof Slice || node instanceof Group
+				? null
+				: node;
 	}
 
 	private static String[] namesFor(NativeRowsStep rows) {
@@ -2173,15 +2201,17 @@ final class NativeSealedProjection {
 		return step instanceof Choice choice ? choice.nativeStep() : null;
 	}
 
-	private record Choice(NativeRowsStep nativeStep, QueryEvaluationStep semantic)
+	/** @param rowCount receives the number of rows of a completed native evaluation; the semantic one has its own */
+	private record Choice(NativeRowsStep nativeStep, QueryEvaluationStep semantic, RuntimeFeedbackTarget rowCount)
 			implements NativeResultStep, LmdbNativePhysicalPlan, NativeDistinctConsumerAware {
 		/** Only the native alternative learns of the DISTINCT consumer; the semantic alternative is untouched. */
 		@Override
 		public QueryEvaluationStep forDistinctConsumer() {
 			if (nativeStep.canServeDistinctConsumer()) {
-				return new Choice(nativeStep.withConsumerDistinct(), semantic);
+				return new Choice(nativeStep.withConsumerDistinct(), semantic, RuntimeFeedbackTarget.NO_OP);
 			}
-			return nativeStep.canServeGeneratedKeyConsumer() ? new Choice(nativeStep.withOwnDistinct(), semantic)
+			return nativeStep.canServeGeneratedKeyConsumer()
+					? new Choice(nativeStep.withOwnDistinct(), semantic, RuntimeFeedbackTarget.NO_OP)
 					: this;
 		}
 
@@ -2195,8 +2225,11 @@ final class NativeSealedProjection {
 			// Guard the actual visible entry, never RowState.base alone. Refusal precedes source opening and
 			// retains the original mapping/authority on the prepared semantic Projection branch. The sealed row
 			// step emits one final row per accepted row, so its consumer's demand is its own.
-			return nativeStep.supportsSealedDispatch(input) ? nativeStep.evaluate(input, demand)
-					: semantic.evaluate(input);
+			if (!nativeStep.supportsSealedDispatch(input)) {
+				return semantic.evaluate(input);
+			}
+			CloseableIteration<BindingSet> rows = nativeStep.evaluate(input, demand);
+			return rowCount.active() && !demand.bounded() ? new NativeRowCountIteration(rows, rowCount, input) : rows;
 		}
 
 		@Override

@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
@@ -35,6 +36,7 @@ import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.benchmark.common.ThemeQueryCatalog;
 import org.eclipse.rdf4j.benchmark.rio.util.ThemeDataSetGenerator.Theme;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Not;
@@ -65,6 +67,8 @@ class LmdbMedicalQ9PlanStabilityIT {
 	private static final int QUERY_INDEX = 9;
 	private static final int RUNS = 6;
 	private static final int LEARNING_SUPPORT_RUNS = 32;
+	/** The observations one cell takes from identical runs. */
+	private static final int NATIVE_LEARNING_RUNS = 3;
 	private static final int MAX_EXECUTION_TIME_SECONDS = 60;
 	// The oscillation produced ~7.5x execution excursions (220ms vs 1644ms); ordinary noise stays well below this.
 	private static final double MAX_EXECUTION_SLOWDOWN_VS_PRIOR_FASTEST = 5.0d;
@@ -241,12 +245,143 @@ class LmdbMedicalQ9PlanStabilityIT {
 		}
 	}
 
+	/**
+	 * The same training on the ordinary evaluator, the default of a store. It counts the rows of every operator, so a
+	 * completed q9 must leave learned state here whatever the native engine reports.
+	 */
+	@Test
+	@Timeout(value = 10, unit = TimeUnit.MINUTES)
+	void q9LearningOnTheOrdinaryEvaluatorSurvivesStoreRestart() throws Exception {
+		String previousProfile = System.setProperty(
+				LeoRolloutProfile.ROLLOUT_PROFILE_PROPERTY, "safe-cardinality-correction");
+		try (var ignored = BenchmarkJoinEstimatorSupport.forceDefaultPackedOptimizerMode()) {
+			deleteLearnedSidecars();
+			String query = ThemeQueryCatalog.queryFor(THEME, QUERY_INDEX);
+			long expectedCount = expectedCount(QUERY_INDEX);
+			TupleExpr trainedPlan;
+			Set<LearningIdentity> trainedIdentities;
+			ThemeQueryBenchmark trainer = newOrdinaryEvaluatorBenchmark();
+			trainer.setup();
+			try {
+				trainToMinimumSupport(trainer, query, expectedCount);
+				trainedPlan = trainer.explainOptimizedTupleExpr();
+				trainedIdentities = learnedLogicalIdentities(optimizedPlanText(trainedPlan));
+				assertTrue(!trainedIdentities.isEmpty(),
+						"The completed q9 execution must produce learned logical state");
+			} finally {
+				trainer.tearDown();
+			}
+
+			Path sidecar = learnedSidecar("join-estimator.rjes.operators");
+			assertTrue(Files.isRegularFile(sidecar), "Store shutdown must persist the learned-feedback sidecar");
+			LmdbPhysicalSidecarTestSupport.Inventory inventory = LmdbPhysicalSidecarTestSupport.read(
+					benchmarkStoreDirectory().resolve("join-estimator.rjes"));
+			assertTrue(inventory.independentCells() > 0,
+					"The actual q9 workload must persist its independent physical-event learning cells");
+			// That count includes cells that were only created. The file must hold the row counts, not just their keys.
+			Map<String, Long> persistedObservations = LmdbPhysicalSidecarTestSupport.rowCountObservations(
+					benchmarkStoreDirectory().resolve("join-estimator.rjes"), trainedPlan);
+			assertTrue(trainedIdentities.stream()
+					.anyMatch(identity -> persistedObservations.getOrDefault(
+							identity.logicalDigest() + '|' + identity.applicabilityDigest(), 0L) >= 3L),
+					() -> "A learned q9 cell must be persisted with its observations: " + trainedIdentities + " versus "
+							+ persistedObservations);
+			assertEquals(25, inventory.schema(),
+					"Independent physical-event cells require the tagged v25 sidecar");
+
+			ThemeQueryBenchmark restarted = newOrdinaryEvaluatorBenchmark();
+			restarted.setup();
+			try {
+				TupleExpr restartedOptimized = restarted.explainOptimizedTupleExpr();
+				String restartedPlan = optimizedPlanText(restartedOptimized);
+				Set<LearningIdentity> restoredIdentities = learnedLogicalIdentities(restartedPlan);
+				assertTrue(restoredIdentities.stream().anyMatch(trainedIdentities::contains),
+						() -> "Restart must restore q9's exact logical evidence: " + trainedIdentities + " versus "
+								+ restoredIdentities + "\n" + restartedPlan);
+				assertSafeQ9Plan(restartedOptimized);
+				assertEquals(expectedCount,
+						restarted.executeCountQuery(query, expectedCount, MAX_EXECUTION_TIME_SECONDS));
+			} finally {
+				restarted.tearDown();
+			}
+		} finally {
+			restoreProperty(LeoRolloutProfile.ROLLOUT_PROFILE_PROPERTY, previousProfile);
+		}
+	}
+
+	/**
+	 * What the native engine teaches about q9. It answers the query in one step below the aggregate, so of all its
+	 * operators only the right operand of the MINUS, which it reads completely into a hash, has a known row count. The
+	 * joins left of the MINUS and those inside its right operand stay unobserved, however often q9 runs.
+	 */
+	@Test
+	@Timeout(value = 10, unit = TimeUnit.MINUTES)
+	void nativeQ9TeachesOnlyTheRowsOfTheMinusRightOperand() throws Exception {
+		String previousProfile = System.setProperty(
+				LeoRolloutProfile.ROLLOUT_PROFILE_PROPERTY, "safe-cardinality-correction");
+		try (var ignored = BenchmarkJoinEstimatorSupport.forceDefaultPackedOptimizerMode()) {
+			deleteLearnedSidecars();
+			String query = ThemeQueryCatalog.queryFor(THEME, QUERY_INDEX);
+			long expectedCount = expectedCount(QUERY_INDEX);
+			TupleExpr plan;
+			ThemeQueryBenchmark benchmark = newBenchmark();
+			benchmark.setup();
+			try {
+				for (int run = 0; run < NATIVE_LEARNING_RUNS; run++) {
+					assertEquals(expectedCount,
+							benchmark.executeCountQuery(query, expectedCount, MAX_EXECUTION_TIME_SECONDS));
+				}
+				plan = benchmark.explainOptimizedTupleExpr();
+			} finally {
+				benchmark.tearDown();
+			}
+
+			String text = optimizedPlanText(plan);
+			LearningIdentity right = minusRightOperand(plan);
+			assertEquals(
+					Map.of(right.logicalDigest() + '|' + right.applicabilityDigest(), (long) NATIVE_LEARNING_RUNS),
+					LmdbPhysicalSidecarTestSupport.rowCountObservations(
+							benchmarkStoreDirectory().resolve("join-estimator.rjes"), plan),
+					() -> "Row counts learned from native runs of q9:\n" + text);
+			assertTrue(Set.of(right).containsAll(learnedLogicalIdentities(text)),
+					() -> "The planner can have learned rows for the MINUS right operand only:\n" + text);
+		} finally {
+			restoreProperty(LeoRolloutProfile.ROLLOUT_PROFILE_PROPERTY, previousProfile);
+		}
+	}
+
+	private static LearningIdentity minusRightOperand(TupleExpr plan) {
+		List<LearningIdentity> operands = new ArrayList<>();
+		plan.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Difference difference) {
+				TupleExpr right = difference.getRightArg();
+				operands.add(new LearningIdentity(
+						right.getStringMetricPlanned("optimizer.logicalLearningKeyDigest"),
+						right.getStringMetricPlanned("optimizer.learningApplicabilityDigest")));
+				super.meet(difference);
+			}
+		});
+		assertEquals(1, operands.size(), () -> "q9 must keep its one MINUS:\n" + optimizedPlanText(plan));
+		return operands.getFirst();
+	}
+
 	private static ThemeQueryBenchmark newBenchmark() {
 		ThemeQueryBenchmark benchmark = new ThemeQueryBenchmark();
 		benchmark.themeName = THEME.name();
 		benchmark.z_queryIndex = QUERY_INDEX;
 
 		benchmark.loadOnlySelectedTheme = true;
+		return benchmark;
+	}
+
+	/**
+	 * The native engine that the benchmark turns on answers all of q9 in one step and counts the rows of the MINUS
+	 * right operand only (see {@link #nativeQ9TeachesOnlyTheRowsOfTheMinusRightOperand}).
+	 */
+	private static ThemeQueryBenchmark newOrdinaryEvaluatorBenchmark() {
+		ThemeQueryBenchmark benchmark = newBenchmark();
+		benchmark.nativeEvaluationEnabled = false;
 		return benchmark;
 	}
 

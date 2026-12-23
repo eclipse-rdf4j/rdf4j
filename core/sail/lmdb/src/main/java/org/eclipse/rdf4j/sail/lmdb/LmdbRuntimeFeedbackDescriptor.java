@@ -75,6 +75,13 @@ record LmdbRuntimeFeedbackDescriptor(FrontierLearningKey legacyLogicalKey,
 						generalizedFilterSurfaceKey, token);
 	}
 
+	LmdbRuntimeFeedbackDescriptor withoutPlanExecutionToken() {
+		return planExecutionToken == null ? this
+				: new LmdbRuntimeFeedbackDescriptor(legacyLogicalKey, legacyPhysicalKey, logicalKey, applicability,
+						physicalKey, logicalGroupOrigin, featureEnvelope, exactFilterSurfaceKey,
+						generalizedFilterSurfaceKey);
+	}
+
 	/** Query-local typed certificate for the canonical factor set that produced a logical contract. */
 	record LogicalGroupOrigin(long highFingerprint, long lowFingerprint, int factorCount) {
 

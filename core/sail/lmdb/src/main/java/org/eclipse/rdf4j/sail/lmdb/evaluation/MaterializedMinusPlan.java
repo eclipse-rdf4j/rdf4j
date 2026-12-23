@@ -15,10 +15,14 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.RuntimeFeedbackTarget;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
 
@@ -38,13 +42,20 @@ final class MaterializedMinusPlan implements SlotPlan {
 	final GenericEvalPlan compatibility;
 	final int[] keys;
 	private final boolean assuredKeys;
+	private final RuntimeFeedbackTarget rightRowCount;
+	/** The target is not thread-safe and is published once, but workers may each build the set. */
+	private final AtomicBoolean rightRowsReported = new AtomicBoolean();
 
-	/** {@code assuredKeys} tells whether both operands bind every slot of the nonempty mask on every row. */
+	/**
+	 * {@code assuredKeys} tells whether both operands bind every slot of the nonempty mask on every row;
+	 * {@code rightRowCount} receives the number of rows of the right operand once a build has read all of them.
+	 */
 	MaterializedMinusPlan(SlotPlan left, SlotPlan right, GenericEvalPlan compatibility, long sharedMask,
-			boolean assuredKeys) {
+			boolean assuredKeys, RuntimeFeedbackTarget rightRowCount) {
 		this.left = left;
 		this.right = right;
 		this.compatibility = compatibility;
+		this.rightRowCount = rightRowCount;
 		keys = LmdbNativeAggregateCompiler.slotsOf(sharedMask);
 		this.assuredKeys = assuredKeys;
 	}
@@ -52,6 +63,16 @@ final class MaterializedMinusPlan implements SlotPlan {
 	/** The name of the primitive path in plans and in execution records. */
 	String algorithm() {
 		return assuredKeys ? "bounded-native-hash" : "bounded-native-compatibility-hash";
+	}
+
+	/** Reports the first complete build; an operand that is opened again has the same rows. */
+	private void reportRightRows(long rows) {
+		if (rightRowCount.active() && rightRowsReported.compareAndSet(false, true)) {
+			// The operand is only ever materialized for an entry that binds nothing (eligibleAt).
+			rightRowCount.open(EmptyBindingSet.getInstance());
+			rightRowCount.close(rows, Double.NaN, -1L, -1L, -1L, -1L, -1L, -1L, -1L, -1L,
+					EvaluationStatistics.TerminationClassification.EXHAUSTED);
+		}
 	}
 
 	@Override
@@ -167,7 +188,7 @@ final class MaterializedMinusPlan implements SlotPlan {
 						membership.add(rightRow.slots);
 					}
 				}
-				completedBuilds++;
+				buildCompleted(0L);
 			}
 			return membership.contains(row.slots);
 		}
@@ -203,6 +224,7 @@ final class MaterializedMinusPlan implements SlotPlan {
 			long[] overlaps = new long[1];
 			int count = 0;
 			int tick = 0;
+			long readBefore = hashInputRows;
 			int entry = rightRow.mark();
 			try (RowCursor rows = openRight()) {
 				while (rows.next()) {
@@ -227,8 +249,20 @@ final class MaterializedMinusPlan implements SlotPlan {
 			} finally {
 				rightRow.rollback(entry);
 			}
-			completedBuilds++;
+			buildCompleted(readBefore);
 			return Arrays.copyOf(overlaps, count);
+		}
+
+		/**
+		 * Every build reads the whole right operand, so the rows of one build are its row count: duplicates and rows
+		 * that share no bound name with the left row included. Asked for no multiplicity, a cursor over the keys alone
+		 * returns each of them.
+		 */
+		private void buildCompleted(long readBefore) {
+			completedBuilds++;
+			if (!row.cancellation.isCancellationRequested()) {
+				reportRightRows(hashInputRows - readBefore);
+			}
 		}
 
 		private RowCursor openRight() throws IOException {
