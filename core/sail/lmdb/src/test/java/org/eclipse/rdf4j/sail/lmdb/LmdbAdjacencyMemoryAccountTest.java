@@ -16,7 +16,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.management.ManagementFactory;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
@@ -27,12 +29,41 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 
+import com.sun.management.ThreadMXBean;
+
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 
 class LmdbAdjacencyMemoryAccountTest {
+
+	@Test
+	void retiringLexicalBlocksDoesNotAllocatePerRefund() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		var bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		var repository = new LmdbAdjacencyMemoryAccount(1L << 25);
+		var child = repository.childBudget(1L << 24);
+		Charge[] blocks = new Charge[4096];
+		for (int pass = 0; pass < 2; pass++) {
+			for (int i = 0; i < blocks.length; i++) {
+				blocks[i] = child.tryCharge(MemoryKind.LEXICAL_SEARCH, 4096);
+			}
+			assertThat(repository.chargedBytes(MemoryKind.LEXICAL_SEARCH)).isEqualTo(1L << 24);
+			long before = bean.getCurrentThreadAllocatedBytes();
+			for (Charge block : blocks) {
+				block.close();
+			}
+			long allocated = bean.getCurrentThreadAllocatedBytes() - before;
+			assertThat(child.totalChargedBytes()).isZero();
+			assertThat(repository.totalChargedBytes()).isZero();
+			if (pass > 0) {
+				assertThat(allocated).as("bytes allocated retiring 4096 lexical blocks").isLessThan(4096);
+			}
+		}
+	}
 
 	@Test
 	void trigramDirectoryCanUseRemainingAdjacencyBytes() {
