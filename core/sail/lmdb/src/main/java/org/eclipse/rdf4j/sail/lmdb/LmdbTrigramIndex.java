@@ -16,6 +16,7 @@ import java.util.Locale;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 
 /**
@@ -349,7 +350,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		int slot = position & (WIDTH - 1);
 		var list = block.postings[slot];
 		int size = list == null || block.sizes[slot] < 0 ? block.sizes[slot] : list.size;
-		if (size < 0 || size > output.length || list != null && list.sealed != null) {
+		if (size < 0 || list != null && list.sealed != null) {
+			return -1;
+		}
+		// The planner only needs an upper bound. Repeated IDs can make this an overestimate.
+		if (output == null) {
+			return size;
+		}
+		if (size > output.length) {
 			return -1;
 		}
 		System.arraycopy(list == null ? block.ids : list.ids, list == null ? slot * LIMIT : 0, output, 0, size);
@@ -374,6 +382,17 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		};
 	}
 
+	private int windowSize(int a, int b, int last, int previous, long[] output) {
+		int n = copyFolded(a, b, last, output);
+		if (n < 0 && compatible && previous >= 128 && asciiPair(a, last)) {
+			int position = mixed(a, previous, last);
+			if (position >= 0) {
+				return copyList(position, output);
+			}
+		}
+		return n;
+	}
+
 	long[] candidates(String needle, boolean lower) {
 		if (!supported(needle, lower)) {
 			return null;
@@ -385,13 +404,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			int c = needle.codePointAt(i);
 			i += Character.charCount(c);
 			int last = folded(c);
-			int n = copyFolded(a, b, last, size < 0 ? result : next);
-			if (n < 0 && compatible && previous >= 128 && asciiPair(a, last)) {
-				int position = mixed(a, previous, last);
-				if (position >= 0) {
-					n = copyList(position, size < 0 ? result : next);
-				}
-			}
+			int n = windowSize(a, b, last, previous, size < 0 ? result : next);
 			previous = c;
 			a = b;
 			b = last;
@@ -426,6 +439,19 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return null;
 		}
 		Posting[] large = new Posting[4];
+		int anchors = sealedAnchors(needle, large);
+		if (anchors < 2) {
+			var longer = this.anchors.candidates(needle, checkpoint);
+			if (longer != null || anchors == 0) {
+				return longer;
+			}
+		}
+		// Even a single complete folded posting bounds the residual scan. The driver
+		// still removes duplicate IDs across segments before the original filter runs.
+		return new Batches(large, anchors, checkpoint);
+	}
+
+	private int sealedAnchors(String needle, Posting[] large) {
 		int anchors = 0, a = BEFORE_START, b = BEFORE_START;
 		for (int i = 0; i < needle.length();) {
 			int c = needle.codePointAt(i);
@@ -442,15 +468,37 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			a = b;
 			b = last;
 		}
-		if (anchors < 2) {
-			var longer = this.anchors.candidates(needle, checkpoint);
-			if (longer != null || anchors == 0) {
-				return longer;
-			}
+		return anchors;
+	}
+
+	LexicalPostingProfile profile(String needle, boolean lower) {
+		if (!compatible || !supported(needle, lower)) {
+			return null;
 		}
-		// Even a single complete folded posting bounds the residual scan. The driver
-		// still removes duplicate IDs across segments before the original filter runs.
-		return new Batches(large, anchors, checkpoint);
+		int bound = Integer.MAX_VALUE, a = BEFORE_START, b = BEFORE_START, previous = -1;
+		for (int i = 0; i < needle.length();) {
+			int c = needle.codePointAt(i);
+			i += Character.charCount(c);
+			int last = folded(c);
+			int n = windowSize(a, b, last, previous, null);
+			if (n >= 0) {
+				bound = Math.min(bound, n);
+			}
+			previous = c;
+			a = b;
+			b = last;
+		}
+		if (bound != Integer.MAX_VALUE) {
+			return new LexicalPostingProfile(bound, 0);
+		}
+		Posting[] large = new Posting[4];
+		// With fewer than two lists the longer-window index may take precedence at open.
+		if (sealedAnchors(needle, large) < 2) {
+			return null;
+		}
+		Posting driver = large[0];
+		return new LexicalPostingProfile((long) driver.sealed.count * POSTING_LIMIT + driver.size,
+				driver.minimumReads());
 	}
 
 	// Additional grams are optional constraints. Prefer the smallest complete input batches.
@@ -490,11 +538,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 		@Override
 		public long minimumPostingReads() {
-			// Each sealed batch also checks the tail and all newer batches for duplicates.
-			// Later intersection probes may short-circuit, so leave them out of this floor.
-			Posting driver = lists[0];
-			long blocks = driver.sealed.count;
-			return (blocks + 1) * driver.size + blocks * (blocks + 1) / 2 * POSTING_LIMIT;
+			return lists[0].minimumReads();
 		}
 
 		@Override
@@ -709,6 +753,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			this.charge = new LmdbAdjacencySharedCharge(reservation);
 			this.ids = new long[capacity];
 			this.owner = owner;
+		}
+
+		long minimumReads() {
+			// Each sealed batch also checks the tail and all newer batches for duplicates.
+			// Later intersection probes may short-circuit, so leave them out of this floor.
+			long blocks = sealed.count;
+			return (blocks + 1) * size + blocks * (blocks + 1) / 2 * POSTING_LIMIT;
 		}
 
 		long bytes() {

@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.query.algebra.And;
@@ -156,35 +157,47 @@ final class LmdbNativeLexicalCandidates {
 		// Compare the incremental posting open with driving the fixed object and probing labels.
 		// Both alternatives still pay for the result rows. Leave uncertain cases to the existing
 		// posting path. The mean fanout is a price only and never excludes a binding.
-		boolean preferBoundLabels(RowState row) throws IOException {
+		private Startup startup(RowState row) {
 			if (probe != Probe.JOIN || row.remainingDemand().bounded()) {
-				return false;
+				return null;
 			}
 			long checks = check.population.objectDegree();
 			long rows = labels.population.predicateRows();
 			if (checks <= 0 || rows <= 0) {
-				return false;
+				return null;
 			}
 			var prior = LmdbNativeStaticPrior.DEFAULT;
 			double startup = prior.coefficient(Feature.OPEN);
 			double probeCost = prior.coefficient(Feature.ADJACENCY_PROBE);
 			double probes = (1D + checks) * probeCost;
 			if (probes >= startup) {
-				return false;
+				return null;
 			}
 			long subjects = row.source.adjacencyKeyDomainCardinality(labels.p.constant, true).orElse(0);
 			if (subjects <= 0 || subjects > rows) {
-				return false;
+				return null;
 			}
 			double evaluations = checks * ((double) rows / subjects);
 			double filterCost = prior.coefficient(Feature.INTERPRETED_ROW)
 					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
 			if (probes + evaluations * filterCost >= startup) {
-				return false;
+				return null;
 			}
-			if (rows == subjects) {
-				return true;
+			return new Startup(checks, probes, filterCost, startup, rows == subjects);
+		}
+
+		private record Startup(long checks, double probes, double filterCost, double budget, boolean unit) {
+		}
+
+		boolean preferBoundLabels(RowState row) throws IOException {
+			var estimate = startup(row);
+			if (estimate == null || estimate.unit) {
+				return estimate != null;
 			}
+			long checks = estimate.checks;
+			double startup = estimate.budget;
+			double filterCost = estimate.filterCost;
+			double probes = estimate.probes;
 			// A rare type can select a subject with thousands of labels. Only inspect the
 			// tiny driver admitted above. Charge both this check and the eventual probes.
 			double cost = 2 * probes;
@@ -216,14 +229,14 @@ final class LmdbNativeLexicalCandidates {
 		// Once the posting cursor is prepared, startup is sunk. Compare only unavoidable
 		// traversal with a conservative bound for a subject-driven join. Every other
 		// subject consumes at least one row, even when all excess labels belong to one hub.
-		boolean preferBoundTraversal(RowState row, NativeAdjacency.LexicalPostingBatches batches) {
+		boolean preferBoundTraversal(RowState row, long minimumReads) {
 			if (probe != Probe.JOIN || row.remainingDemand().bounded()) {
 				return false;
 			}
 			long checks = check.population.objectDegree();
 			long rows = labels.population.predicateRows();
 			var prior = LmdbNativeStaticPrior.DEFAULT;
-			double traversal = batches.minimumPostingReads() * prior.coefficient(Feature.SCANNED_ROW);
+			double traversal = minimumReads * prior.coefficient(Feature.SCANNED_ROW);
 			double probes = (1D + checks) * prior.coefficient(Feature.ADJACENCY_PROBE);
 			if (checks <= 0 || rows <= 0 || probes >= traversal) {
 				return false;
@@ -237,6 +250,49 @@ final class LmdbNativeLexicalCandidates {
 			double filterCost = prior.coefficient(Feature.INTERPRETED_ROW)
 					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
 			return probes + evaluations * filterCost < traversal;
+		}
+
+		// Only immutable metadata is available to Optimized explain. Never bind a subject
+		// run or allocate a posting cursor to decide what to report.
+		String preview(RowState row) {
+			if (!LmdbNativePageFilterCursor.eligible(labels, filter, mask, row) || mask != (1L << labels.o.slot)) {
+				return null;
+			}
+			var search = recipe(filter, labels.o.slot);
+			if (search == null) {
+				return null;
+			}
+			var estimate = startup(row);
+			if (estimate != null) {
+				if (!estimate.unit && estimate.probes * 2 < estimate.budget) {
+					LmdbNativeStrategyPreview.runtime("lexical access",
+							List.of("LEXICAL_CANDIDATES", "bound subject probes"),
+							"Selected subject degrees must be checked at execution");
+					return null;
+				}
+				if (estimate.unit) {
+					LmdbNativeStrategyPreview.direct("lexical access", "ordinary row offers",
+							"Unit-degree bound subject probes cost less than posting startup", null);
+					return null;
+				}
+			}
+			var metadata = row.source.accessMetadata();
+			var profile = metadata == null || metadata.scope() == null ? null
+					: metadata.lexicalPostings(labels.p.constant, search.needle(), search.mode() == CaseMode.LOWER);
+			if (profile == null) {
+				LmdbNativeStrategyPreview.runtime("lexical access",
+						List.of("LEXICAL_CANDIDATES", "ordinary row offers"),
+						"Posting coverage and cost must be checked at execution");
+				return null;
+			}
+			if (profile.minimumReads() > 0 && preferBoundTraversal(row, profile.minimumReads())) {
+				LmdbNativeStrategyPreview.direct("lexical access", "ordinary row offers",
+						"Prefer bound subject probes over " + profile.minimumReads() + " minimum posting reads", null);
+				return null;
+			}
+			return "LEXICAL_CANDIDATES with at most " + profile.maximumIds()
+					+ (profile.maximumIds() == 1 ? " candidate ID" : " candidate IDs")
+					+ " before verification, subject to coverage and memory at execution";
 		}
 
 		static Start match(SlotPlan input) {
@@ -373,7 +429,7 @@ final class LmdbNativeLexicalCandidates {
 				return null;
 			}
 			if (start != null && batches instanceof NativeAdjacency.LexicalPostingBatches postings
-					&& start.preferBoundTraversal(row, postings)) {
+					&& start.preferBoundTraversal(row, postings.minimumPostingReads())) {
 				return null;
 			}
 			if (joinMemory == null) {

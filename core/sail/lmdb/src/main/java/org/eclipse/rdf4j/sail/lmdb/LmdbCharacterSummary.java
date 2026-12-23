@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 
 /** Weighted contributions for one ASCII code point. Positions and lengths count Unicode scalars. */
@@ -82,6 +83,10 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		if (weight == 0 && trigrams == null) {
 			trigrams = LmdbTrigramIndex.create(account, coverage);
 		}
+	}
+
+	LexicalPostingProfile profile(String needle, boolean lower) {
+		return trigrams == null || weight < 0 ? null : trigrams.profile(needle, lower);
 	}
 
 	long[] candidates(String needle, boolean lower) {

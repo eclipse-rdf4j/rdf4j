@@ -2291,6 +2291,17 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			String directTag = null;
 			String directReason = null;
 			if (forcedExecutionStrategyName() == null && (arg.producedMask() & row.boundMask()) == 0L
+					&& orderSlots.length == 0 && !row.encounterOrderRequired) {
+				var start = LmdbNativeLexicalCandidates.Start.match(arg);
+				if (start != null) {
+					directReason = start.preview(row);
+					if (directReason != null) {
+						directTag = LmdbNativeAttemptMetrics.PATH_NESTED_LOOP;
+					}
+				}
+			}
+			if (directTag == null && forcedExecutionStrategyName() == null
+					&& (arg.producedMask() & row.boundMask()) == 0L
 					&& LmdbWildcardPredicateBatch.ownsExistenceParallelRound(arg, row)) {
 				try (var proposal = proposeBatch(row, null, false)) {
 					if (proposal != null) {

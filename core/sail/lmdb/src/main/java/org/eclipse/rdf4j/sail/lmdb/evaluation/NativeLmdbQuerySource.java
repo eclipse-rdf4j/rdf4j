@@ -3390,6 +3390,11 @@ public interface NativeLmdbQuerySource {
 		return AccessMetadata.UNAVAILABLE;
 	}
 
+	/** Snapshot-local bounds for a lexical access path. Neither bound is a count of matching solutions. */
+	@InternalUseOnly
+	record LexicalPostingProfile(long maximumIds, long minimumReads) {
+	}
+
 	@InternalUseOnly
 	interface AccessMetadata {
 		AccessMetadata UNAVAILABLE = new AccessMetadata() {
@@ -3411,6 +3416,11 @@ public interface NativeLmdbQuerySource {
 		 */
 		default OptionalLong exactDegreeSquareSum(StorageRequest request) {
 			return OptionalLong.empty();
+		}
+
+		/** Incoming object postings without opening a cursor. Null when no complete driver can be priced. */
+		default LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
+			return null;
 		}
 
 		default AccessCapabilities capabilities(StorageRequest request) {

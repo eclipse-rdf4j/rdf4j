@@ -74,17 +74,18 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		return open(start.labels(), start.filter(), start.mask(), row, start);
 	}
 
+	static boolean eligible(PatternPlan pattern, NativeBooleanFilter filter, long mask, RowState row) {
+		return pattern.s.hasSlot() && pattern.statementOrder == null && LmdbNativeValueRunExtrema.unrestricted(pattern)
+				&& (mask == (1L << pattern.o.slot) || mask == (1L << pattern.s.slot))
+				&& !row.encounterOrderRequired && !row.preserveScanDirection && !row.directLmdbSweep
+				&& row.pageProgram == null && filter.capabilities().replaySafe()
+				&& LmdbNativeStructuralPlan.cleanInput(row) && LmdbAdjacencyAggregatePlan.enabled();
+	}
+
 	private static LmdbNativePageFilterCursor open(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row,
 			LmdbNativeLexicalCandidates.Start start) throws IOException {
 		boolean postingsOnly = start != null;
-		// cleanInput verifies canonical backing IDs, even through a synthetic query wrapper.
-		if (!(input instanceof PatternPlan pattern) || !pattern.s.hasSlot() || pattern.statementOrder != null
-				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)
-				|| (mask != (1L << pattern.o.slot) && mask != (1L << pattern.s.slot))
-				|| row.encounterOrderRequired || row.preserveScanDirection || row.directLmdbSweep
-				|| row.pageProgram != null
-				|| !filter.capabilities().replaySafe()
-				|| !LmdbNativeStructuralPlan.cleanInput(row) || !LmdbAdjacencyAggregatePlan.enabled()) {
+		if (!(input instanceof PatternPlan pattern) || !eligible(pattern, filter, mask, row)) {
 			return null;
 		}
 		boolean bySubject = mask == (1L << pattern.s.slot);

@@ -1028,6 +1028,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
+		return synthetic(predicate) ? null : backingAccessMetadata().lexicalPostings(predicate, needle, lower);
+	}
+
+	@Override
 	public OptionalLong exactDegreeSquareSum(StorageRequest request) {
 		return requestUsesBackingIds(request) ? backingAccessMetadata().exactDegreeSquareSum(request)
 				: OptionalLong.empty();

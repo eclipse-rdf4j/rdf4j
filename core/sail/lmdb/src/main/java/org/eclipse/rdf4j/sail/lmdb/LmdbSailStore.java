@@ -167,6 +167,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeFact;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeSynopsis;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.IndexDescriptor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
@@ -15276,6 +15277,12 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
+			return scope() == null ? null
+					: directAdjacency.lexicalPostings(exactAdjacencyView(false), predicate, explicit, needle, lower);
+		}
+
+		@Override
 		public OptionalLong exactDegreeSquareSum(StorageRequest request) {
 			return scope() == null ? OptionalLong.empty()
 					: accessDegreeSquareSum(exactAdjacencyView(false), explicit, request);
@@ -18313,6 +18320,13 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public SnapshotScope scope() {
 			return withNativeSourceRead(() -> snapshotScope);
+		}
+
+		@Override
+		public LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
+			return withNativeSourceRead(() -> directEligible()
+					? directAdjacency.lexicalPostings(adjacencyView, predicate, explicit, needle, lower)
+					: null);
 		}
 
 		@Override

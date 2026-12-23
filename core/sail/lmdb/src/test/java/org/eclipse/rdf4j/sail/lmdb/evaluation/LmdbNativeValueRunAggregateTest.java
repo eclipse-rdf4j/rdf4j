@@ -81,6 +81,9 @@ class LmdbNativeValueRunAggregateTest {
 			String query = "SELECT ?item ?label WHERE { ?item <urn:type> <urn:company> . ?item <urn:label> ?label "
 					+ "FILTER(CONTAINS(LCASE(STR(?label)), '%s')) }";
 			var rare = connection.prepareTupleQuery(query.formatted("rare"));
+			assertThat(rare.explain(Explanation.Level.Optimized).toString())
+					.contains("Would select now: nestedLoop (direct)", "LEXICAL_CANDIDATES", "at most 1 candidate")
+					.doesNotContain("lexicalCandidateScansActual=", "nativeExecutionPath=");
 			try (var rows = rare.evaluate()) {
 				assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
 						.containsExactlyElementsOf(repeatedGraphs ? List.of("Helmet rare 0", "Helmet rare 0")
@@ -89,6 +92,9 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(rare.explain(Explanation.Level.Telemetry).toString())
 					.contains("LEXICAL_CANDIDATES", "lexicalCandidateIdsActual=1");
 			var common = connection.prepareTupleQuery(query.formatted("helmet"));
+			assertThat(common.explain(Explanation.Level.Optimized).toString())
+					.contains("minimum posting reads", "bound subject probes")
+					.doesNotContain("lexicalCandidateScansActual=", "nativeExecutionPath=");
 			var expected = new ArrayList<>(List.of("Helmet rare 0", "Helmet 8", "Helmet 16", "Helmet 24", "Helmet 32",
 					"Helmet 40", "Helmet 48", "Helmet 56"));
 			if (repeatedGraphs) {
@@ -135,6 +141,9 @@ class LmdbNativeValueRunAggregateTest {
 					+ "FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
 			for (boolean large : List.of(true, false)) {
 				var select = connection.prepareTupleQuery(query.formatted(large ? "urn:large" : "urn:small"));
+				assertThat(select.explain(Explanation.Level.Optimized).toString())
+						.contains("Selected subject degrees must be checked at execution")
+						.doesNotContain("Would select now: nestedLoop (direct)", "lexicalCandidateScansActual=");
 				try (var rows = select.evaluate()) {
 					assertThat(rows.stream().toList()).singleElement().satisfies(row -> {
 						assertThat(row.getValue("item")).isEqualTo(large ? hub : small);
@@ -233,6 +242,8 @@ class LmdbNativeValueRunAggregateTest {
 			for (var strategy : List.of("irKernel", "irKernelInterpreted")) {
 				var query = (SailTupleQuery) connection.prepareTupleQuery(select);
 				query.setForcedLmdbExecutionStrategy(strategy);
+				assertThat(query.explain(Explanation.Level.Optimized).toString())
+						.doesNotContain("LEXICAL_CANDIDATES", "lexical access");
 				try (var rows = query.evaluate()) {
 					assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
 							.containsExactlyInAnyOrderElementsOf(expected);
@@ -252,6 +263,9 @@ class LmdbNativeValueRunAggregateTest {
 				connection.add(vf.createIRI("urn:i3"), label, vf.createLiteral("Blue Helmet", "en"));
 				connection.commit();
 				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				assertThat(connection.prepareTupleQuery(select).explain(Explanation.Level.Optimized).toString())
+						.contains("Posting coverage and cost must be checked at execution")
+						.doesNotContain("Would select now: nestedLoop (direct)", "lexicalCandidateScansActual=");
 				var updated = new ArrayList<>(expected);
 				updated.removeIf("HeLMeT 0"::equals);
 				updated.add("Blue Helmet");

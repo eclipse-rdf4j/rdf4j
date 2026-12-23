@@ -63,6 +63,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -4335,6 +4336,17 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				&& view.snapshotRevision() == view.state().appliedRevision() && planeCovered(view, predicate)
 						? view.state().planeStatistics()
 						: null;
+	}
+
+	LexicalPostingProfile lexicalPostings(LmdbAdjacencyReadView view, long predicate, boolean explicit, String needle,
+			boolean lower) {
+		long ordinal = completeBasePredicateOrdinal(view, predicate, false);
+		int incoming = plane(false, explicit);
+		if (ordinal < 0 || hasApplicableRows(view, incoming, predicate)) {
+			return null;
+		}
+		var summary = view.base().characters(ordinal, incoming);
+		return summary == null ? null : summary.profile(needle, lower);
 	}
 
 	OptionalLong exactDegreeSquareSum(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
