@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -61,6 +62,13 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 	private static final Pattern CONTEXTUAL_INNER_JOIN_ROWS = Pattern.compile(
 			"plannedInnerJoin(?:ContextualRight|Output)Rows=([0-9]+(?:\\.[0-9]+)?(?:E[+-]?[0-9]+)?)([KMB])?");
 	private static final double MAX_SAFE_CONTEXTUAL_INNER_JOIN_ROWS = 100_000_000.0d;
+	/**
+	 * Loading all themes and building the statistics take up to three minutes on a CI runner. This limit only ends a
+	 * preparation that hangs; {@link #QUERY_PART_LIMIT} is the one for the query.
+	 */
+	private static final int COMPLETE_STORE_TEST_LIMIT_SECONDS = 600;
+	/** For everything a complete-store test does after the store is ready, which takes a few seconds. */
+	private static final Duration QUERY_PART_LIMIT = Duration.ofSeconds(30);
 
 	// AUTO may stop on the clock, but it has to say so. The complete search has no such way out.
 	@ParameterizedTest
@@ -236,7 +244,7 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 	}
 
 	@Test
-	@Timeout(180)
+	@Timeout(COMPLETE_STORE_TEST_LIMIT_SECONDS)
 	void medicalQ4CompleteStoreWithoutDphypRetainsCheapestCodeLookup() throws Exception {
 		String previousMode = System.setProperty(CASCADES_MODE_PROPERTY, "exact");
 		RunQueryPlanState state = new RunQueryPlanState();
@@ -249,6 +257,7 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 
 		try {
 			state.setup();
+			long queryStart = System.nanoTime();
 			ExplainedPlanSnapshot snapshot = state.explainedPlanSnapshot();
 			String plan = snapshot.plan();
 
@@ -257,6 +266,7 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 							"MEDICAL q4 must produce a complete optimizer result on the benchmark store\n"
 									+ snapshot.diagnostics() + "\n" + plan),
 					() -> assertFiniteCodeAlternativeOrCheaperBoundLookup(snapshot));
+			assertQueryPartWithinLimit(queryStart);
 		} finally {
 			try {
 				state.disableTelemetryTeardown();
@@ -311,7 +321,7 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 	}
 
 	@Test
-	@Timeout(180)
+	@Timeout(COMPLETE_STORE_TEST_LIMIT_SECONDS)
 	void medicalQ9CompleteStoreMaterializesAntiJoinAndCompletes() throws Exception {
 		String previousMode = System.setProperty(CASCADES_MODE_PROPERTY, "exact");
 		RunQueryPlanState state = new RunQueryPlanState();
@@ -325,6 +335,7 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 
 		try {
 			state.setup();
+			long queryStart = System.nanoTime();
 			ExplainedPlanSnapshot snapshot = state.explainedPlanSnapshot();
 			String plan = snapshot.plan();
 			List<TupleExpr> semiAntiNodes = semiAntiNodes(snapshot.optimized());
@@ -428,6 +439,7 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 						() -> "native hash input rows must remain proportional to the planned RHS: actual="
 								+ hashInputRows + ", planned=" + plannedRhsRows);
 			}
+			assertQueryPartWithinLimit(queryStart);
 		} finally {
 			try {
 				state.disableTelemetryTeardown();
@@ -473,6 +485,12 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 				restoreProperty(CASCADES_MODE_PROPERTY, previousMode);
 			}
 		}
+	}
+
+	private static void assertQueryPartWithinLimit(long startNanos) {
+		Duration elapsed = Duration.ofNanos(System.nanoTime() - startNanos);
+		assertTrue(elapsed.compareTo(QUERY_PART_LIMIT) <= 0,
+				() -> "planning and running the query took " + elapsed + " on a ready store");
 	}
 
 	/** The native engine and the ordinary evaluator record the same materialized build under different names. */

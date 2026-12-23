@@ -18,20 +18,26 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.sail.lmdb.LmdbFrontierTestAccess;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
@@ -42,8 +48,11 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class NativeSealedPlannedMinusTest {
+	private static final String PLANNER_MODE = "rdf4j.optimizer.lmdb.cascades.mode";
+	private static final String ASSURED_HASH = "materialized-minus/bounded-native-hash";
 	private static final String NULLABLE_HASH = "materialized-minus/bounded-native-compatibility-hash";
 	private static final String MATERIALIZED = "materialized-minus";
+	private static final Pattern BUILDS = Pattern.compile("nativeMinusIndependentBuildCount=(\\d+)");
 
 	@TempDir
 	File directory;
@@ -108,6 +117,64 @@ class NativeSealedPlannedMinusTest {
 		assertRemoves(false, projection, left, query);
 	}
 
+	/**
+	 * The shape of the theme query MEDICAL_RECORDS 9: the optional name is not shared, and both sides bind the one
+	 * shared name on every row. Such a MINUS compares whole keys and reads its right side once, in the plan of the
+	 * default search and in that of the complete one.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = { "auto", "exact" })
+	void anOptionalNameTheSidesDoNotShareKeepsTheHashOfAnAssuredKey(String plannerMode) {
+		String previousMode = System.setProperty(PLANNER_MODE, plannerMode);
+		try {
+			assertTheAssuredKeyIsHashedOnce();
+		} finally {
+			if (previousMode == null) {
+				System.clearProperty(PLANNER_MODE);
+			} else {
+				System.setProperty(PLANNER_MODE, previousMode);
+			}
+		}
+	}
+
+	private void assertTheAssuredKeyIsHashedOnce() {
+		String left = "VALUES ?code { :T0 :T1 } ?s :p ?v ; :l ?o . ?o :t ?class . FILTER(?class IN (:T0, :T1, :T2)) "
+				+ "OPTIONAL { ?s :n ?name }";
+		String right = "?s :l ?x . ?x :u ?d . FILTER(?d < 3)";
+		assertRemoves(true, "?s", left, "SELECT ?s { " + left + " MINUS { " + right + " } }");
+
+		String query = "SELECT (COUNT(DISTINCT ?s) AS ?count) { " + left + " MINUS { " + right + " } }";
+		String explain = fixture.explain(query, null);
+		assertEquals(fixture.bag(query, false, null), fixture.bag(query, true, null), "bag");
+		assertTrue(explain.contains(ASSURED_HASH), explain);
+		assertFalse(explain.contains(NULLABLE_HASH), explain);
+		assertEquals(1L, builds(explain), explain);
+	}
+
+	/** The rows with different sets of bound names alternate on the left, and each set still has only one build. */
+	@Test
+	void theRightSideIsReadOncePerSetOfSharedNamesTheLeftRowsBind() {
+		String projection = "?s ?w ?n";
+		String left = "?s :t ?c OPTIONAL { ?s :q ?w } OPTIONAL { ?s :n ?n }";
+		String query = "SELECT " + projection + " { " + left
+				+ " MINUS { ?y :l ?z OPTIONAL { ?y :q ?w } OPTIONAL { ?y :n ?n } } }";
+		var leftRows = fixture.bag("SELECT " + projection + " { " + left + " }", false, null);
+		Set<Set<String>> boundNames = new HashSet<>();
+		for (Map<String, Value> row : leftRows.keySet()) {
+			Set<String> bound = new HashSet<>(row.keySet());
+			bound.retainAll(Set.of("w", "n"));
+			if (!bound.isEmpty()) {
+				boundNames.add(bound);
+			}
+		}
+		assertEquals(Set.of(Set.of("w"), Set.of("n"), Set.of("w", "n")), boundNames, "the sets of this fixture");
+		assertTrue(leftRows.size() > 10 * boundNames.size(), "many left rows per set");
+
+		String explain = assertSealedWithOrdinaryRows(query);
+		assertTrue(explain.contains(NULLABLE_HASH), explain);
+		assertEquals(boundNames.size(), builds(explain), explain);
+	}
+
 	/** A value supplied with the query is no name the sides share by themselves, and it reaches both sides. */
 	@ParameterizedTest(name = "{0}")
 	@MethodSource("unassuredKeys")
@@ -118,6 +185,15 @@ class NativeSealedPlannedMinusTest {
 			var input = Map.<String, Value>of("s", SealedDifferentialFixture.iri(subject));
 			assertEquals(fixture.bag(query, false, input), fixture.bag(query, true, input), subject);
 		}
+	}
+
+	/** The number of times the only MINUS of the explained query read its right side. */
+	private static long builds(String explain) {
+		Matcher matcher = BUILDS.matcher(explain);
+		assertTrue(matcher.find(), explain);
+		long builds = Long.parseLong(matcher.group(1));
+		assertFalse(matcher.find(), explain);
+		return builds;
 	}
 
 	private String assertSealedWithOrdinaryRows(String query) {
