@@ -1053,11 +1053,35 @@ final class LmdbNativeLexicalCandidates {
 		for (int i = 0; i < needle.length(); i++) {
 			char c = needle.charAt(i);
 			if (c > 127) {
-				return 0;
+				return unicodeFoldedRowKey(needle);
 			}
 			packed = (packed << 7) | c;
 		}
 		return 0xe200_0000_0000_0000L | packed;
+	}
+
+	// The upper half of tag E is separate from both plain STR and folded ASCII.
+	// Three length bits leave 56 bits for the first scalar and lossless suffixes.
+	private static long unicodeFoldedRowKey(String needle) {
+		int count = needle.codePointCount(0, needle.length());
+		if (count > 6) {
+			return 0;
+		}
+		int first = needle.codePointAt(0);
+		long packed = first;
+		if (count > 1) {
+			int width = Math.min(21, 35 / (count - 1));
+			int mask = (1 << width) - 1;
+			for (int offset = Character.charCount(first); offset < needle.length();) {
+				int point = needle.codePointAt(offset);
+				if (((first ^ point) & ~mask) != 0) {
+					return 0;
+				}
+				packed = (packed << width) | (point & mask);
+				offset += Character.charCount(point);
+			}
+		}
+		return 0xe800_0000_0000_0000L | (packed << 3) | count;
 	}
 
 	static long foldedCountKey(NativeBooleanFilter filter, Recipe recipe) {

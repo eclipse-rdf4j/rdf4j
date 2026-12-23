@@ -2132,6 +2132,70 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	@DefaultLocale("en")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnsDistinctUnicodeLowercasePositions(String strategy, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:inventory");
+			connection.begin();
+			for (int i = 0; i < 4097; i++) {
+				String prefix = switch (i) {
+				case 0 -> "ЭРЖЖЖЖ";
+				case 1 -> "東亰";
+				case 2 -> "𐐀🌍";
+				default -> "GRO";
+				};
+				connection.add(vf.createIRI("urn:s" + i), p, vf.createLiteral(prefix + i));
+				if (i % 4 == 3) {
+					connection.add(vf.createIRI("urn:other" + i), p, vf.createLiteral(prefix + i));
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String needle : List.of("эрж", "東京", "東亰", "𐐨🌍")) {
+				String query = "SELECT ?s ?id WHERE { ?s <urn:inventory> ?id FILTER(CONTAINS(LCASE(STR(?id)), '"
+						+ needle + "')) }";
+				var select = (SailTupleQuery) connection.prepareTupleQuery(query);
+				select.setIncludeInferred(false);
+				select.setLmdbResultCacheRequested(false);
+				select.setForcedLmdbExecutionStrategy(strategy);
+				for (int pass = 0; pass < 2; pass++) {
+					try (var rows = select.evaluate()) {
+						List<String> subjects = rows.stream().map(row -> row.getValue("s").stringValue()).toList();
+						assertThat(subjects).as("%s pass %s", needle, pass).isEqualTo(switch (needle) {
+						case "эрж" -> List.of("urn:s0");
+						case "東京" -> List.of();
+						case "東亰" -> List.of("urn:s1");
+						default -> List.of("urn:s2");
+						});
+					}
+				}
+				assertThat(select.explain(Explanation.Level.Telemetry).toString()).as(needle)
+						.contains("lexicalMembershipPagesActual=")
+						.doesNotContain("nativeIrValueFilterEvaluationsActual=");
+			}
+			// The sixth scalar has only seven suffix bits. U+0436 and U+0636 share them.
+			String query = "SELECT ?s ?id WHERE { ?s <urn:inventory> ?id "
+					+ "FILTER(CONTAINS(LCASE(STR(?id)), 'эржжжж')) }";
+			for (int pass = 0; pass < 3; pass++) {
+				checkIdentifierCount(connection, strategy, query, 1);
+			}
+			checkIdentifierCount(connection, strategy, query.replace("эржжжж", "эржжжض"), 0);
+		} finally {
+			repo.shutDown();
+		}
+	}
+
 	@Test
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
