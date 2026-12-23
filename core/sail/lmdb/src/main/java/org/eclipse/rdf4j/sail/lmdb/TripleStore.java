@@ -3397,7 +3397,8 @@ class TripleStore implements Closeable {
 			writeTxn = 0;
 			result = mdb_txn_commit(transaction);
 			if (result == MDB_SUCCESS) {
-				if (expectedNativeTransactionId >= 0L) {
+				// A transaction that changed nothing leaves the native transaction number as it was.
+				if (expectedNativeTransactionId >= 0L && lastTransactionId() == ownedTransaction) {
 					expectedNativeTransactionId = ownedTransaction;
 				}
 				nativeCommitGeneration.incrementAndGet();
