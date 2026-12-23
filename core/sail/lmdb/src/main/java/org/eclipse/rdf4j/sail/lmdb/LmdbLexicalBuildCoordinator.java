@@ -1137,6 +1137,15 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						table.bytes += domain.languages.bytes();
 					}
 				}
+				if (plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && complete && languageWorkers != null
+						&& domain != null && domain.literals < expected && collectTrigrams(slot)) {
+					domain.changes = LmdbLexicalChanges.mixedPages(domain, base.keyDomain(p, plane), languageWorkers,
+							slot, account);
+					if (domain.changes != null) {
+						domain.bytes += domain.changes.bytes();
+						table.bytes += domain.changes.bytes();
+					}
+				}
 				if (!LmdbAdjacencyPlane.isOutgoing(plane) && complete && domain != null
 						&& domain.literals == expected && winners[at] != 0 && winners[at + 1] != 0) {
 					domain.min = winners[at];

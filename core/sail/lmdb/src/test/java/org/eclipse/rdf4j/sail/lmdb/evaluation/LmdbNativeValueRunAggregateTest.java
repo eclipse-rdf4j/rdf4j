@@ -52,6 +52,65 @@ class LmdbNativeValueRunAggregateTest {
 	@Test
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "0123456789.-")
+	void correctsMixedInventoryPagesAcrossFolds(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection(); var pinned = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var inventory = vf.createIRI("urn:inventory");
+			var first = vf.createIRI("urn:first");
+			var iri = vf.createIRI("urn:gro0824");
+			connection.begin();
+			connection.add(first, inventory, vf.createBNode());
+			connection.add(first, inventory, iri);
+			for (int i = 0; i < 262144; i++) {
+				var subject = vf.createIRI("urn:i" + i);
+				connection.add(subject, inventory,
+						vf.createLiteral((i == 0 || i == 196608 ? "GRO0824." : "code-") + i));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = "SELECT ?item ?id WHERE { ?item <urn:inventory> ?id "
+					+ "FILTER(CONTAINS(LCASE(STR(?id)), 'gro0824')) }";
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			assertThat(pinned.size()).isEqualTo(262146);
+			for (int step = 0; step < 3; step++) {
+				if (step == 1) {
+					connection.begin();
+					connection.remove(first, inventory, iri);
+					connection.add(first, inventory, vf.createLiteral("new-GRO0824"));
+					connection.commit();
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				} else if (step == 2) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				}
+				for (var reader : List.of(pinned, connection)) {
+					var select = reader.prepareTupleQuery(query);
+					try (var rows = select.evaluate()) {
+						assertThat(rows.stream().map(r -> r.getValue("id").stringValue()).toList())
+								.containsExactlyInAnyOrder("GRO0824.0", "GRO0824.196608",
+										step == 0 || reader == pinned ? "urn:gro0824" : "new-GRO0824");
+					}
+					assertThat(select.explain(Explanation.Level.Telemetry).toString())
+							.as("step=%s pinned=%s", step, reader == pinned)
+							.contains("LEXICAL_CANDIDATES");
+					assertThat(languageCount(reader, query.replace("?item ?id WHERE", "(COUNT(*) AS ?n) WHERE")))
+							.isEqualTo(3);
+				}
+			}
+			pinned.rollback();
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	void ranksStreamedPostingsByPhysicalWork(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

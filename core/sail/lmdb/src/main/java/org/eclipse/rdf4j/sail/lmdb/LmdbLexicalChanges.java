@@ -12,13 +12,15 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
+import java.util.concurrent.CancellationException;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 
 /**
- * Conservative correction to a complete incoming posting. Keep the original index and one flat set of touched IDs,
+ * Conservative correction to incoming postings. Keep the original index and one flat set of uncovered or touched IDs,
  * never a chain of prior generations. The reader checks visibility (including tombstones) and evaluates the full
  * expression against its own dictionary. No count, weight or literal classification survives through this route.
  */
@@ -53,6 +55,66 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		int incoming = rows.latestRowCount(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate, checkpoint);
 		return incoming == 0 || incoming > BATCH_SIZE - previous ? -1 : previous + incoming;
+	}
+
+	// The builder never collects character postings from a page containing non-literals.
+	// Treat every root of those pages as unknown, including any literals sharing the page.
+	// Only the candidate stream can use the result. Counts still require complete coverage.
+	static LmdbLexicalChanges mixedPages(Plane plane, KeyDomain domain, LmdbLanguageHistogram.Worker workers,
+			int slot, LmdbAdjacencyMemoryAccount account) {
+		if (plane.literals == 0 || plane.pages - plane.literals > BATCH_SIZE || plane.known != plane.pages) {
+			return null;
+		}
+		var charge = account.tryChargeSearch(192L + 2L * BATCH_SIZE * Long.BYTES);
+		if (charge == null) {
+			return null;
+		}
+		boolean retained = false;
+		try {
+			long[] keys = new long[BATCH_SIZE];
+			int used = 0;
+			long covered = domain.quadsBeforeKey(domain.keyCount());
+			for (int page = 0; page < plane.pages; page++) {
+				if ((page & 255) == 0 && Thread.currentThread().isInterrupted()) {
+					throw new CancellationException("lexical publication interrupted");
+				}
+				var block = plane.block(page);
+				if (block.literal(block.offset(page))) {
+					continue;
+				}
+				var cursor = domain.pageCursor(page, page + 1L);
+				if (!cursor.advance() || cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL) == cursor.quads()) {
+					// A failed literal page could have contributed a partial set of weights.
+					return null;
+				}
+				covered -= cursor.quads();
+				for (int i = 0; i < cursor.roots(); i++) {
+					long id = cursor.rootAt(i);
+					if (used > 0 && keys[used - 1] == id) {
+						continue;
+					}
+					if (used == keys.length) {
+						return null;
+					}
+					keys[used++] = id;
+				}
+			}
+			try (var index = workers.combineCharacters(slot, covered)) {
+				if (index == null || !index.hasTrigrams()) {
+					return null;
+				}
+				// The correction stream uses signed binary search even for unsigned CSF keys.
+				Arrays.sort(keys, 0, used);
+				var changes = new LmdbLexicalChanges(index, Arrays.copyOf(keys, used), charge);
+				charge.adjustTo(192L + (long) used * Long.BYTES);
+				retained = true;
+				return changes;
+			}
+		} finally {
+			if (!retained) {
+				charge.close();
+			}
+		}
 	}
 
 	static LmdbLexicalChanges fold(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
