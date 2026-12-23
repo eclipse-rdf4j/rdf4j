@@ -5578,24 +5578,31 @@ class LmdbSailStore implements SailStore {
 	private SailClosable enterPlanningReadView(ReadView requested) {
 		ReadViewLease lease = requested.growthLease;
 		ReadAttemptLease attempt = lease.attempt;
-		SailClosable retained = enterRetainedReadViews(attempt, attempt == null ? 0L : attempt.generation,
-				List.of(lease), lease, false);
 		Thread owner = Thread.currentThread();
-		return () -> {
-			if (Thread.currentThread() != owner) {
-				throw new IllegalStateException("A query planning view must close on its owning thread");
+		// Allocated before the view is entered: only this can leave it again.
+		var entered = new SailClosable() {
+			private SailClosable retained;
+
+			@Override
+			public void close() {
+				if (Thread.currentThread() != owner) {
+					throw new IllegalStateException("A query planning view must close on its owning thread");
+				}
+				retained.close();
 			}
-			retained.close();
 		};
+		entered.retained = enterRetainedReadViews(attempt, attempt == null ? 0L : attempt.generation,
+				List.of(lease), lease, false);
+		return entered;
 	}
 
 	/** A live unproved complete source must not borrow an enclosing query's view or resource candidates. */
 	private SailClosable maskPlanningReadView() {
 		ReadView previous = activeReadView.get();
 		Thread owner = Thread.currentThread();
-		SailClosable resources = enterReadResourceContext(List::of, false);
-		activeReadView.remove();
-		return new SailClosable() {
+		// Allocated before the view is masked: only this can restore it.
+		var masked = new SailClosable() {
+			private SailClosable resources;
 			private boolean closed;
 
 			@Override
@@ -5615,6 +5622,9 @@ class LmdbSailStore implements SailStore {
 				}
 			}
 		};
+		masked.resources = enterReadResourceContext(List::of, false);
+		activeReadView.remove();
+		return masked;
 	}
 
 	private SailClosable enterRetainedReadViews(ReadAttemptLease attempt, long generation,
@@ -5658,6 +5668,45 @@ class LmdbSailStore implements SailStore {
 				activeReadView.set(bound);
 			}
 			resourceBinding = enterReadResourceContext(() -> capturedViews);
+			// Still inside the try: when the closing action cannot be allocated, the views are given back below.
+			ReadView installed = bound;
+			SailClosable installedResourceBinding = Objects.requireNonNull(resourceBinding, "resourceBinding");
+			AtomicBoolean bindingClosed = new AtomicBoolean();
+			return () -> {
+				if (!bindingClosed.compareAndSet(false, true)) {
+					return;
+				}
+				Throwable failure = null;
+				try {
+					installedResourceBinding.close();
+				} catch (RuntimeException | Error cleanup) {
+					failure = cleanup;
+				}
+				if (installed != null && activeReadView.get() == installed) {
+					if (previous == null) {
+						activeReadView.set(null);
+					} else {
+						activeReadView.set(previous);
+					}
+				}
+				for (int i = retained.size() - 1; i >= 0; i--) {
+					try {
+						retained.get(i).close();
+					} catch (RuntimeException | Error cleanup) {
+						if (failure == null) {
+							failure = cleanup;
+						} else if (cleanup != failure) {
+							failure.addSuppressed(cleanup);
+						}
+					}
+				}
+				if (failure instanceof RuntimeException runtime) {
+					throw runtime;
+				}
+				if (failure instanceof Error error) {
+					throw error;
+				}
+			};
 		} catch (RuntimeException | Error failure) {
 			if (resourceBinding != null) {
 				try {
@@ -5686,44 +5735,6 @@ class LmdbSailStore implements SailStore {
 			}
 			throw failure;
 		}
-		ReadView installed = bound;
-		SailClosable installedResourceBinding = Objects.requireNonNull(resourceBinding, "resourceBinding");
-		AtomicBoolean bindingClosed = new AtomicBoolean();
-		return () -> {
-			if (!bindingClosed.compareAndSet(false, true)) {
-				return;
-			}
-			Throwable failure = null;
-			try {
-				installedResourceBinding.close();
-			} catch (RuntimeException | Error cleanup) {
-				failure = cleanup;
-			}
-			if (installed != null && activeReadView.get() == installed) {
-				if (previous == null) {
-					activeReadView.set(null);
-				} else {
-					activeReadView.set(previous);
-				}
-			}
-			for (int i = retained.size() - 1; i >= 0; i--) {
-				try {
-					retained.get(i).close();
-				} catch (RuntimeException | Error cleanup) {
-					if (failure == null) {
-						failure = cleanup;
-					} else if (cleanup != failure) {
-						failure.addSuppressed(cleanup);
-					}
-				}
-			}
-			if (failure instanceof RuntimeException runtime) {
-				throw runtime;
-			}
-			if (failure instanceof Error error) {
-				throw error;
-			}
-		};
 	}
 
 	DatasetAdmission beginDatasetAdmission(IsolationLevel level, ReadView transactionView,
@@ -5731,7 +5742,7 @@ class LmdbSailStore implements SailStore {
 		ReadView current = activeReadView.get();
 		if (current != null) {
 			current.ensureNativeSnapshotsValid();
-			return new DatasetAdmission(current.retain(), current, false);
+			return admitDataset(current.retain(), current, false);
 		}
 
 		ReadView view;
@@ -5741,10 +5752,25 @@ class LmdbSailStore implements SailStore {
 		} else {
 			view = createReadView(observer, readAttempt);
 		}
-		activeReadView.set(view);
 		// Outermost describes acquisition nesting, not whether this call created a new read view. A transaction-pinned
 		// view is still a top-level admission when no read view is active on this thread.
-		return new DatasetAdmission(view, null, true);
+		DatasetAdmission admission = admitDataset(view, null, true);
+		activeReadView.set(view);
+		return admission;
+	}
+
+	/** Takes over the caller's reference to the view; gives it back when the admission cannot be allocated. */
+	private DatasetAdmission admitDataset(ReadView view, ReadView previous, boolean outermost) {
+		try {
+			return new DatasetAdmission(view, previous, outermost);
+		} catch (Error failure) {
+			try {
+				view.close();
+			} catch (RuntimeException | Error cleanup) {
+				failure.addSuppressed(cleanup);
+			}
+			throw failure;
+		}
 	}
 
 	ReadView createTransactionReadView() throws SailException {
@@ -5793,6 +5819,10 @@ class LmdbSailStore implements SailStore {
 			replayRetirementOwner.set(retirement);
 			try {
 				retirement.run();
+			} catch (RuntimeException | Error failure) {
+				// Nobody asks this task for its outcome. The connection has given back what it held.
+				logger.error("LMDB read replay cleanup failed", failure);
+				throw failure;
 			} finally {
 				if (previous == null) {
 					replayRetirementOwner.remove();

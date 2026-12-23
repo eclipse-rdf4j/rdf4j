@@ -282,7 +282,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	private boolean repositoryExposureClosed;
 	private final Set<LmdbSailStore.ReadViewLease> pendingGrowthViews = Collections
 			.newSetFromMap(new IdentityHashMap<>());
-	private final List<Runnable> pendingDelegateCloses = new ArrayList<>();
+	/** The delegate closes that wait for the running reads to end, oldest first; guarded by readAttemptLock. */
+	private DelegateClose firstPendingDelegateClose;
+	private DelegateClose lastPendingDelegateClose;
 	private LmdbSailStore.MapResizeKind pendingGrowthKind = LmdbSailStore.MapResizeKind.TRIPLE_STORE;
 	private LmdbSailStore.MapGrowthToken pendingGrowthToken;
 	private volatile Throwable replayFailure;
@@ -424,7 +426,11 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			iterations = List.copyOf(repositoryValueIterations);
 			repositoryValueIterations.clear();
 		}
-		closeResources(null, iterations.stream().<Runnable>map(iteration -> iteration::close).toArray(Runnable[]::new));
+		Throwable failure = null;
+		for (int index = 0, size = iterations.size(); index < size; index++) {
+			failure = closeRetaining(iterations.get(index), failure);
+		}
+		throwCleanupFailure(failure);
 	}
 
 	/*---------*
@@ -508,8 +514,13 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			noneCheckpointRemoved = false;
 		} catch (RuntimeException | Error failure) {
 			if (newAttempt) {
-				closeResources(failure, this::closeValueResolutionScope, this::closeReadAttemptLease,
-						this::completeTransactionAdmission);
+				Throwable outcome = releaseReadAttempt(failure);
+				try {
+					completeTransactionAdmission();
+				} catch (RuntimeException | Error cleanup) {
+					outcome = retainCleanupFailure(outcome, cleanup);
+				}
+				throwCleanupFailure(outcome);
 			}
 			throw failure;
 		} finally {
@@ -937,13 +948,19 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 								: mapGrowthObserver;
 				LmdbSailStore.DatasetAdmission datasetAdmission = lmdbStore.getBackingStore()
 						.beginDatasetAdmission(level, readView, currentReadObserver, currentReadAttempt);
-				if (readScope != null) {
-					readScope.capture(datasetAdmission.readViewLease());
+				try {
+					if (readScope != null) {
+						readScope.capture(datasetAdmission.readViewLease());
+					}
+					SailClosable admission = datasetAdmission;
+					boolean outermost = SailSource.isOutermostDatasetAcquisition(admission);
+					writerOwner.close();
+					return SailSource.DatasetAcquisition.wrap(admission::close, outermost);
+				} catch (RuntimeException | Error failure) {
+					// The caller does not get the admission, so nobody else can take its view off this thread.
+					throwCleanupFailure(closeRetaining(datasetAdmission, failure));
+					throw failure;
 				}
-				SailClosable admission = datasetAdmission;
-				boolean outermost = SailSource.isOutermostDatasetAcquisition(admission);
-				writerOwner.close();
-				return SailSource.DatasetAcquisition.wrap(admission::close, outermost);
 			} catch (RuntimeException | Error failure) {
 				writerOwner.close();
 				throw failure;
@@ -1050,13 +1067,11 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				replayable.creatorSignal = creator;
 			}
 		} catch (RuntimeException | Error failure) {
-			OperationReadAttemptReference release = ownedReference;
-			ReplayPlanIteration<?> plan = sourcePlan;
-			closeResources(failure, iteration::close, () -> {
-				if (plan != null && plan != iteration) {
-					plan.close();
-				}
-			}, () -> closeOperationReadAttempt(release));
+			Throwable outcome = closeRetaining(iteration, failure);
+			if (sourcePlan != iteration) {
+				outcome = closeRetaining(sourcePlan, outcome);
+			}
+			throwCleanupFailure(releaseOperationReadAttempt(ownedReference, outcome));
 			throw failure;
 		}
 		CloseableIteration<T> registered = null;
@@ -1068,7 +1083,6 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					if (sourcePlan.growthToken != null) {
 						replayable.requestGrowth(sourcePlan.growthKind, sourcePlan.growthToken,
 								newIdentitySet(sourcePlan.readViews));
-						pendingResultReplays.add(replayable);
 					}
 				}
 				replayableIterations.add(replayable);
@@ -1093,12 +1107,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			}
 			return registered;
 		} catch (RuntimeException | Error failure) {
-			CloseableIteration<T> cleanup = registered;
-			closeResources(failure, () -> {
-				if (cleanup != null) {
-					cleanup.close();
-				}
-			}, replayable::close);
+			throwCleanupFailure(closeRetaining(replayable, closeRetaining(registered, failure)));
 			throw failure;
 		}
 	}
@@ -1286,14 +1295,19 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			}
 		};
 		ReplayPlanIteration<BindingSet> iteration = openReplayPlan(factory);
-		// Raw Sail iterations retain SailException so the repository boundary can perform its own conversion.
-		iteration.queryResult = true;
-		pendingEvaluationReplayPlan
-				.set(new ReplayPlan<>(factory, iteration.generation, iteration.readViews, iteration));
-		CloseableIteration<? extends BindingSet> result = withRawValues(iteration,
-				SailResultValueExtractor.BINDING_SETS);
-		return cacheKey == null ? result
-				: cacheOwner.queryResultCache().record(cacheKey, cacheRevision, cacheOwner::dataRevision, result);
+		try {
+			// Raw Sail iterations retain SailException so the repository boundary can perform its own conversion.
+			iteration.queryResult = true;
+			pendingEvaluationReplayPlan
+					.set(new ReplayPlan<>(factory, iteration.generation, iteration.readViews, iteration));
+			CloseableIteration<? extends BindingSet> result = withRawValues(iteration,
+					SailResultValueExtractor.BINDING_SETS);
+			return cacheKey == null ? result
+					: cacheOwner.queryResultCache().record(cacheKey, cacheRevision, cacheOwner::dataRevision, result);
+		} catch (RuntimeException | Error failure) {
+			throwCleanupFailure(closeRetaining(iteration, failure));
+			throw failure;
+		}
 	}
 
 	/**
@@ -1754,9 +1768,15 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			}
 		}
 		Throwable primary = null;
+		// What the current attempt holds, for the case that something fails before it is given back in its place.
+		boolean creating = false;
+		ReadExposureScope exposure = null;
+		CloseableIteration<? extends T> delegate = null;
 		try {
 			int attempts = 0;
 			while (true) {
+				exposure = null;
+				delegate = null;
 				throwIfCancelled(null);
 				prepareForReadAttempt();
 				long generation = beginReadCreation();
@@ -1769,14 +1789,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					}
 					continue;
 				}
-				ReadExposureScope exposure;
-				try {
-					exposure = beginReadExposureScope(null, operationAttempt);
-				} catch (RuntimeException | Error failure) {
-					endReadCreation();
-					throw failure;
-				}
-				CloseableIteration<? extends T> delegate = null;
+				creating = true;
+				exposure = beginReadExposureScope(null, operationAttempt);
 				Throwable failure = null;
 				try {
 					delegate = factory.open(exposure.valueScope);
@@ -1883,27 +1897,20 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 						}
 						if (failure == null) {
 							scopeFinished = true;
-							try {
-								closeResources(null, () -> endReadExposureScope(exposure), this::endReadCreation);
-							} catch (RuntimeException | Error caught) {
-								openReplayPlans.remove(plan);
-								failure = caught;
-							}
+							creating = false;
+							failure = endReadCreation(exposure, null);
 							if (failure == null) {
 								ownedReference = null;
 								return plan;
 							}
+							openReplayPlans.remove(plan);
 						}
 					}
 					if (!scopeFinished) {
-						try {
-							closeResources(null, () -> endReadExposureScope(exposure), this::endReadCreation);
-						} catch (RuntimeException | Error caught) {
-							if (failure == null) {
-								failure = caught;
-							} else if (failure != caught) {
-								failure.addSuppressed(caught);
-							}
+						creating = false;
+						Throwable ending = endReadCreation(exposure, null);
+						if (ending != null) {
+							failure = retainCleanupFailure(failure, ending);
 							retry = false;
 						}
 					}
@@ -1918,11 +1925,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 							delegate.close();
 						}
 					} catch (RuntimeException | Error closeFailure) {
-						if (failure == null) {
-							failure = closeFailure;
-						} else if (failure != closeFailure) {
-							failure.addSuppressed(closeFailure);
-						}
+						failure = retainCleanupFailure(failure, closeFailure);
 						retry = false;
 					}
 				}
@@ -1969,9 +1972,13 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			primary = failure;
 			throw failure;
 		} finally {
-			OperationReadAttemptReference release = ownedReference;
-			if (release != null) {
-				closeResources(primary, () -> closeOperationReadAttempt(release));
+			Throwable outcome = primary;
+			if (creating) {
+				outcome = closeRetaining(delegate, endReadCreation(exposure, outcome));
+			}
+			outcome = releaseOperationReadAttempt(ownedReference, outcome);
+			if (outcome != primary) {
+				throwCleanupFailure(outcome);
 			}
 		}
 	}
@@ -2042,6 +2049,13 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			endReadThread();
 			notifyReadAttemptWaiters();
 		}
+	}
+
+	/** Ends the scope and then the creation, whatever fails; returns the failure to report, or null. */
+	private Throwable endReadCreation(ReadExposureScope exposure, Throwable failure) {
+		Throwable outcome = endReadExposureScope(exposure, failure);
+		endReadCreation();
+		return outcome;
 	}
 
 	/** Called under readAttemptLock, before setup can block in native or captured-view admission. */
@@ -2131,21 +2145,20 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		}
 	}
 
-	private List<Runnable> endReadOperation() {
+	private DelegateClose endReadOperation() {
 		synchronized (readAttemptLock) {
-			return endReadOperationLocked();
+			return endReadOperationLocked(readThreadRegistration.get());
 		}
 	}
 
-	private List<Runnable> endReadOperationLocked() {
-		return endReadOperationLocked(readThreadRegistration.get());
-	}
-
-	private List<Runnable> endReadOperationLocked(boolean registered) {
-		return endReadOperationLocked(registered ? readThreadRegistration.get() : null);
-	}
-
-	private List<Runnable> endReadOperationLocked(ReadThreadRegistration registration) {
+	/**
+	 * Ends one read. When it was the last one, the delegate closes that waited for it are handed to the caller, which
+	 * must run them. Nothing here allocates: the count and the closes always change together.
+	 *
+	 * @param registration the calling thread's registration, or null when it stays registered or never was
+	 * @return the first of the closes to run, or null
+	 */
+	private DelegateClose endReadOperationLocked(ReadThreadRegistration registration) {
 		assert Thread.holdsLock(readAttemptLock);
 		if (--activeReadOperations < 0) {
 			throw new IllegalStateException("LMDB read-operation scope released more than once");
@@ -2153,11 +2166,11 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		if (registration != null) {
 			endReadThread(registration);
 		}
-		List<Runnable> deferred = activeReadOperations == 0 && !pendingDelegateCloses.isEmpty()
-				? List.copyOf(pendingDelegateCloses)
-				: List.of();
-		if (!deferred.isEmpty()) {
-			pendingDelegateCloses.clear();
+		DelegateClose deferred = null;
+		if (activeReadOperations == 0) {
+			deferred = firstPendingDelegateClose;
+			firstPendingDelegateClose = null;
+			lastPendingDelegateClose = null;
 		}
 		notifyReadAttemptWaiters();
 		return deferred;
@@ -2186,54 +2199,84 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		}
 	}
 
-	private void closeWhenIdle(Runnable close) {
-		boolean closeNow;
-		Runnable tracked = () -> {
+	/**
+	 * The close of a delegate that its result has given up, with the read attempt that the delegate needs until then.
+	 * It is allocated before the result gives the delegate up, because from then on it is counted.
+	 */
+	private final class DelegateClose {
+		private CloseableIteration<?> delegate;
+		private OperationReadAttemptReference reference;
+		/** The next close in the queue; guarded by readAttemptLock until the queue is handed over. */
+		private DelegateClose next;
+
+		private void run() {
+			Throwable failure;
 			try {
-				close.run();
+				failure = releaseOperationReadAttempt(reference, closeRetaining(delegate, null));
 			} finally {
 				synchronized (readAttemptLock) {
 					activeDelegateCloses--;
 					readAttemptLock.notifyAll();
 				}
+				// The caller may hold on to its closed result, and with it to this.
+				delegate = null;
+				reference = null;
+				next = null;
 			}
-		};
-		synchronized (readAttemptLock) {
-			activeDelegateCloses++;
-			closeNow = activeReadOperations == 0;
-			if (!closeNow) {
-				pendingDelegateCloses.add(tracked);
-			}
-		}
-		if (closeNow) {
-			tracked.run();
+			throwCleanupFailure(failure);
 		}
 	}
 
-	private static Throwable closeDeferredDelegates(List<Runnable> delegates, Throwable failure) {
-		return closeDeferredDelegatesWithOutcome(delegates, failure).failure();
+	/**
+	 * Counts a delegate close, and queues it while a read is running. Nothing here allocates.
+	 *
+	 * @return whether no read is running, so that the caller must run the close once it has left the monitor
+	 */
+	private boolean admitDelegateCloseLocked(DelegateClose close) {
+		assert Thread.holdsLock(readAttemptLock);
+		activeDelegateCloses++;
+		if (activeReadOperations == 0) {
+			return true;
+		}
+		if (lastPendingDelegateClose == null) {
+			firstPendingDelegateClose = close;
+		} else {
+			lastPendingDelegateClose.next = close;
+		}
+		lastPendingDelegateClose = close;
+		return false;
+	}
+
+	private static Throwable closeDeferredDelegates(DelegateClose first, Throwable failure) {
+		DelegateClose next;
+		for (DelegateClose close = first; close != null; close = next) {
+			next = close.next;
+			try {
+				close.run();
+			} catch (RuntimeException | Error cleanup) {
+				failure = retainCleanupFailure(failure, cleanup);
+			}
+		}
+		return failure;
 	}
 
 	private record DeferredCloseOutcome(Throwable failure, boolean failed) {
 		private static final DeferredCloseOutcome CLEAN = new DeferredCloseOutcome(null, false);
 	}
 
-	private static DeferredCloseOutcome closeDeferredDelegatesWithOutcome(List<Runnable> delegates,
-			Throwable failure) {
-		if (delegates.isEmpty() && failure == null) {
+	private static DeferredCloseOutcome closeDeferredDelegatesWithOutcome(DelegateClose first, Throwable failure) {
+		if (first == null && failure == null) {
 			return DeferredCloseOutcome.CLEAN;
 		}
 		boolean failed = false;
-		for (Runnable delegate : delegates) {
+		DelegateClose next;
+		for (DelegateClose close = first; close != null; close = next) {
+			next = close.next;
 			try {
-				delegate.run();
+				close.run();
 			} catch (RuntimeException | Error cleanup) {
 				failed = true;
-				if (failure == null) {
-					failure = cleanup;
-				} else if (cleanup != failure) {
-					failure.addSuppressed(cleanup);
-				}
+				failure = retainCleanupFailure(failure, cleanup);
 			}
 		}
 		return new DeferredCloseOutcome(failure, failed);
@@ -2286,32 +2329,16 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			scope.replaySafepoint = QueryExecutionContext.activateReplaySafepoint(scope, scope);
 			return scope;
 		} catch (RuntimeException | Error failure) {
-			if (scope.replaySafepoint != null) {
-				closeResources(failure, scope.replaySafepoint::close);
-			}
+			Throwable outcome = closeRetaining(scope.replaySafepoint, failure);
 			if (readThreadRegistration.get().exposure == scope) {
-				if (parent == null) {
-					readThreadRegistration.get().exposure = null;
-				} else {
-					readThreadRegistration.get().exposure = parent;
-				}
+				readThreadRegistration.get().exposure = parent;
 			}
 			synchronized (readAttemptLock) {
 				activeReadExposureScopes.remove(scope);
 			}
-			closeResources(failure, () -> {
-				if (scope.readResourceBinding != null) {
-					scope.readResourceBinding.close();
-				}
-			}, () -> {
-				if (scope.externalValueBinding != null) {
-					scope.externalValueBinding.close();
-				}
-			}, () -> {
-				if (scope.valueBinding != null) {
-					scope.valueBinding.close();
-				}
-			});
+			outcome = closeRetaining(scope.readResourceBinding, outcome);
+			outcome = closeRetaining(scope.externalValueBinding, outcome);
+			throwCleanupFailure(closeRetaining(scope.valueBinding, outcome));
 			throw failure;
 		}
 	}
@@ -2327,7 +2354,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 							isActive() ? transactionAdmissionLease : null);
 		} catch (RuntimeException | Error failure) {
 			if (attempt.ownsValueScope) {
-				closeResources(failure, attempt.valueScope::close);
+				throwCleanupFailure(closeRetaining(attempt.valueScope, failure));
 			}
 			throw failure;
 		}
@@ -2336,7 +2363,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				operationReadAttempts.add(attempt);
 			}
 		} catch (RuntimeException | Error failure) {
-			closeResources(failure, () -> closeOperationReadAttempt(attempt.initialReference));
+			throwCleanupFailure(releaseOperationReadAttempt(attempt.initialReference, failure));
 			throw failure;
 		}
 		return attempt;
@@ -2392,26 +2419,48 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			lease = attempt.lease;
 			notifyReadAttemptWaiters();
 		}
-		closeResources(null, () -> {
-			if (lease != null) {
-				lease.close();
-			}
-		}, () -> {
-			if (lease != null) {
+		// The reference is spent, so nothing would release what is left behind here.
+		Throwable failure = closeRetaining(lease, null);
+		if (lease != null) {
+			try {
 				lease.completeTransaction();
+			} catch (RuntimeException | Error cleanup) {
+				failure = retainCleanupFailure(failure, cleanup);
 			}
-		}, () -> {
-			if (attempt.ownsValueScope) {
-				attempt.valueScope.close();
+		}
+		if (attempt.ownsValueScope) {
+			failure = closeRetaining(attempt.valueScope, failure);
+		}
+		throwCleanupFailure(failure);
+	}
+
+	/** Releases a reference, if there is one; returns the failure to report, or null. */
+	private Throwable releaseOperationReadAttempt(OperationReadAttemptReference reference, Throwable failure) {
+		try {
+			closeOperationReadAttempt(reference);
+			return failure;
+		} catch (RuntimeException | Error cleanup) {
+			return retainCleanupFailure(failure, cleanup);
+		}
+	}
+
+	/** Ends a scope that was entered, if there is one; returns the failure to report, or null. */
+	private Throwable endReadExposureScope(ReadExposureScope scope, Throwable failure) {
+		if (scope != null) {
+			try {
+				endReadExposureScope(scope);
+			} catch (RuntimeException | Error cleanup) {
+				return retainCleanupFailure(failure, cleanup);
 			}
-		});
+		}
+		return failure;
 	}
 
 	private void endReadExposureScope(ReadExposureScope scope) {
 		if (readThreadRegistration.get().exposure != scope) {
 			throw new IllegalStateException("LMDB read-exposure scopes must close in nesting order");
 		}
-		Throwable failure = closeActivation(scope.replaySafepoint, null);
+		Throwable failure = closeRetaining(scope.replaySafepoint, null);
 		if (scope.parent == null) {
 			readThreadRegistration.get().exposure = null;
 		} else {
@@ -2420,9 +2469,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		synchronized (readAttemptLock) {
 			activeReadExposureScopes.remove(scope);
 		}
-		failure = closeActivation(scope.readResourceBinding, failure);
-		failure = closeActivation(scope.externalValueBinding, failure);
-		failure = closeActivation(scope.valueBinding, failure);
+		failure = closeRetaining(scope.readResourceBinding, failure);
+		failure = closeRetaining(scope.externalValueBinding, failure);
+		failure = closeRetaining(scope.valueBinding, failure);
 		if (failure instanceof RuntimeException runtime) {
 			throw runtime;
 		}
@@ -2544,7 +2593,6 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					}
 					if (!intersecting.isEmpty()) {
 						iteration.requestGrowth(kind, token, intersecting);
-						pendingResultReplays.add(iteration);
 					}
 				}
 			}
@@ -2602,7 +2650,6 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 							continue;
 						}
 						iteration.requestGrowth(kind, token, intersecting);
-						pendingResultReplays.add(iteration);
 						accepted = true;
 					}
 				}
@@ -2645,12 +2692,15 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	}
 
 	private ReplayCleanup scheduleReplayCleanupIfIdleLocked() {
-		boolean pendingResult = pendingResultReplays.stream()
-				.anyMatch(iteration -> !iteration.isClosed() && !iteration.attemptFinished && !iteration.observed
+		if (replayFailure != null || activeReadOperations != 0 || activeReadCreations != 0
+				|| activeDelegateCloses != 0 || replayInProgress || replayCleanup != null) {
+			return null;
+		}
+		// After the checks that allocate nothing: a replay that has just succeeded comes here as well.
+		if (!replayRequested && pendingResultReplays.stream()
+				.noneMatch(iteration -> !iteration.isClosed() && !iteration.attemptFinished && !iteration.observed
 						&& iteration.factory != null && iteration.growthToken != null
-						&& !iteration.replayInProgress && iteration.replayFailure == null);
-		if (replayFailure != null || !(replayRequested || pendingResult) || activeReadOperations != 0
-				|| activeReadCreations != 0 || activeDelegateCloses != 0 || replayInProgress || replayCleanup != null) {
+						&& !iteration.replayInProgress && iteration.replayFailure == null)) {
 			return null;
 		}
 		replayCleanup = new ReplayCleanup();
@@ -2659,43 +2709,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 	private boolean submitReplayCleanup(ReplayCleanup cleanup) {
 		try {
-			Future<?> future = lmdbStore.getBackingStore().submitReplayRetirement(() -> {
-				synchronized (readAttemptLock) {
-					if (cleanup.cancelled) {
-						return;
-					}
-					if (!isOpen()) {
-						replayCleanup = null;
-						readAttemptLock.notifyAll();
-						return;
-					}
-					beginReadThread();
-					cleanup.started = true;
-				}
-				try {
-					retirePendingReplayIfIdle();
-				} catch (RuntimeException | Error failure) {
-					// The growth callback must never hold up map replacement on branch cleanup. Surface the failure to
-					// the
-					// next connection operation and let the store use its bounded invalidation fallback.
-					synchronized (readAttemptLock) {
-						replayFailure = failure;
-						replayRequested = false;
-						readAttemptLock.notifyAll();
-					}
-				} finally {
-					ReplayCleanup reschedule;
-					synchronized (readAttemptLock) {
-						endReadThread();
-						replayCleanup = null;
-						reschedule = scheduleReplayCleanupIfIdleLocked();
-						readAttemptLock.notifyAll();
-					}
-					if (reschedule != null) {
-						submitReplayCleanup(reschedule);
-					}
-				}
-			});
+			Future<?> future = lmdbStore.getBackingStore().submitReplayRetirement(() -> runReplayCleanup(cleanup));
 			synchronized (readAttemptLock) {
 				cleanup.future = future;
 				if (cleanup.cancelled) {
@@ -2708,12 +2722,72 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				if (cleanup.cancelled) {
 					return true;
 				}
-				replayFailure = new SailException("LMDB store is closing; cannot retire a read attempt", rejected);
+				giveUpReplayCleanupLocked();
 				replayRequested = false;
-				replayCleanup = null;
-				readAttemptLock.notifyAll();
+				replayFailure = new SailException("LMDB store is closing; cannot retire a read attempt", rejected);
 			}
 			return false;
+		} catch (RuntimeException | Error failure) {
+			synchronized (readAttemptLock) {
+				// The executor can fail after it has queued the callback, which must then do nothing.
+				if (replayCleanup == cleanup && !cleanup.started) {
+					cleanup.cancelled = true;
+					giveUpReplayCleanupLocked();
+				}
+			}
+			throw failure;
+		}
+	}
+
+	/**
+	 * Gives up the current replay cleanup before it has begun. The replay stays requested: the next read does it, or a
+	 * pull that already waits for it.
+	 */
+	private void giveUpReplayCleanupLocked() {
+		assert Thread.holdsLock(readAttemptLock);
+		replayCleanup = null;
+		readAttemptLock.notifyAll();
+	}
+
+	private void runReplayCleanup(ReplayCleanup cleanup) {
+		synchronized (readAttemptLock) {
+			if (cleanup.cancelled) {
+				return;
+			}
+			if (!isOpen()) {
+				replayCleanup = null;
+				readAttemptLock.notifyAll();
+				return;
+			}
+			try {
+				beginReadThread();
+			} catch (RuntimeException | Error failure) {
+				giveUpReplayCleanupLocked();
+				throw failure;
+			}
+			cleanup.started = true;
+		}
+		try {
+			retirePendingReplayIfIdle();
+		} catch (RuntimeException | Error failure) {
+			// The growth callback must never hold up map replacement on branch cleanup. Surface the failure to the
+			// next connection operation and let the store use its bounded invalidation fallback.
+			synchronized (readAttemptLock) {
+				replayFailure = failure;
+				replayRequested = false;
+				readAttemptLock.notifyAll();
+			}
+		} finally {
+			ReplayCleanup reschedule;
+			synchronized (readAttemptLock) {
+				endReadThread();
+				replayCleanup = null;
+				readAttemptLock.notifyAll();
+				reschedule = scheduleReplayCleanupIfIdleLocked();
+			}
+			if (reschedule != null) {
+				submitReplayCleanup(reschedule);
+			}
 		}
 	}
 
@@ -2875,24 +2949,26 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 							|| iteration.observed || iteration.growthToken == null || iteration.replayFailure != null);
 					return;
 				}
+				// From here to the end of the monitor nothing allocates: a claim that is not followed by its replay
+				// would never be given back.
 				beginReadThread();
-				pendingResultReplays.removeAll(resultReplays);
-				for (ReplayableIteration<?> iteration : resultReplays) {
+				for (int index = 0, size = resultReplays.size(); index < size; index++) {
+					ReplayableIteration<?> iteration = resultReplays.get(index);
+					pendingResultReplays.remove(iteration);
 					iteration.replayInProgress = true;
 				}
-				growthViews = List.of();
-				openIterations = List.of();
 			}
 			if (transactionReplay) {
-				beginReadThread();
-				replayInProgress = true;
-				replayAttempts++;
-				readAttemptGeneration++;
 				growthViews = List.copyOf(pendingGrowthViews);
 				openIterations = replayableIterations.stream()
 						.filter(iteration -> !iteration.isClosed() && !iteration.attemptFinished)
 						.toList();
 				growthToken = pendingGrowthToken;
+				// As above, nothing allocates after this.
+				beginReadThread();
+				replayInProgress = true;
+				replayAttempts++;
+				readAttemptGeneration++;
 			}
 		}
 
@@ -2903,8 +2979,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				ReplayCleanup scheduleCleanup;
 				synchronized (readAttemptLock) {
 					endReadThread();
-					scheduleCleanup = scheduleReplayCleanupIfIdleLocked();
 					readAttemptLock.notifyAll();
+					scheduleCleanup = scheduleReplayCleanupIfIdleLocked();
 				}
 				if (scheduleCleanup != null) {
 					submitReplayCleanup(scheduleCleanup);
@@ -2941,24 +3017,24 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			} finally {
 				replayTransactionStart = false;
 			}
-		} catch (Throwable failure) {
-			for (ReplayableIteration<?> iteration : openIterations) {
-				iteration.closeDelegateForReplay();
-			}
-			releaseTransactionReadView();
+		} catch (RuntimeException | Error failure) {
 			synchronized (readAttemptLock) {
 				replayFailure = failure;
 			}
-			if (failure instanceof SailException sailFailure) {
-				throw sailFailure;
+			Throwable outcome = failure;
+			for (int index = 0, size = openIterations.size(); index < size; index++) {
+				try {
+					openIterations.get(index).closeDelegateForReplay();
+				} catch (RuntimeException | Error cleanup) {
+					outcome = retainCleanupFailure(outcome, cleanup);
+				}
 			}
-			if (failure instanceof RuntimeException runtimeFailure) {
-				throw runtimeFailure;
+			try {
+				releaseTransactionReadView();
+			} catch (RuntimeException | Error cleanup) {
+				outcome = retainCleanupFailure(outcome, cleanup);
 			}
-			if (failure instanceof Error error) {
-				throw error;
-			}
-			throw new SailException("Unable to recreate an LMDB read attempt", failure);
+			throwCleanupFailure(outcome);
 		} finally {
 			synchronized (readAttemptLock) {
 				endReadThread();
@@ -2970,16 +3046,24 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		}
 	}
 
+	/**
+	 * Retires the read of each of these results, which the caller has claimed for a replay. Every claim is given back,
+	 * also after an Error, which is thrown once all of them are.
+	 */
 	private void retireResultReplays(List<ReplayableIteration<?>> resultReplays) {
-		for (ReplayableIteration<?> iteration : resultReplays) {
+		Throwable error = null;
+		for (int index = 0, size = resultReplays.size(); index < size; index++) {
+			ReplayableIteration<?> iteration = resultReplays.get(index);
 			LmdbSailStore.MapGrowthToken token;
-			Set<LmdbSailStore.ReadViewLease> views;
 			synchronized (readAttemptLock) {
 				token = iteration.growthToken;
-				views = newIdentitySet(iteration.growthViews);
-				views.addAll(iteration.readViews());
 			}
 			try {
+				Set<LmdbSailStore.ReadViewLease> views;
+				synchronized (readAttemptLock) {
+					views = newIdentitySet(iteration.growthViews);
+					views.addAll(iteration.readViews());
+				}
 				for (LmdbSailStore.ReadViewLease view : views) {
 					view.abandonUnobserved();
 				}
@@ -3000,23 +3084,29 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				iteration.replayFailure = failure;
 			} catch (Error failure) {
 				iteration.replayFailure = failure;
-				throw failure;
+				error = retainCleanupFailure(error, failure);
 			} finally {
 				synchronized (readAttemptLock) {
-					if (iteration.growthToken == token) {
-						iteration.growthToken = null;
-						iteration.growthKind = null;
-						iteration.growthViews.clear();
-					} else if (!iteration.isClosed() && !iteration.attemptFinished && !iteration.observed
-							&& iteration.replayFailure == null && iteration.growthToken != null) {
-						// A newer episode may be accepted while this cleanup waits for its predecessor to end.
-						pendingResultReplays.add(iteration);
-					}
 					iteration.replayInProgress = false;
 					readAttemptLock.notifyAll();
+					if (iteration.growthToken == token) {
+						iteration.clearGrowth();
+					} else if (!iteration.isClosed() && !iteration.attemptFinished && !iteration.observed
+							&& iteration.replayFailure == null && iteration.growthToken != null) {
+						try {
+							// A newer episode may be accepted while this cleanup waits for its predecessor to end.
+							pendingResultReplays.add(iteration);
+						} catch (Error failure) {
+							// Without its place in the queue the newer replay would never come.
+							iteration.replayFailure = failure;
+							iteration.clearGrowth();
+							error = retainCleanupFailure(error, failure);
+						}
+					}
 				}
 			}
 		}
+		throwCleanupFailure(error);
 	}
 
 	private void retireSharedSnapshotsAfterReplay() throws SailException {
@@ -3029,11 +3119,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		try {
 			lmdbStore.getSailStore().getInferredSailSource().retireIdleSnapshot();
 		} catch (RuntimeException | Error retireFailure) {
-			if (failure == null) {
-				failure = retireFailure;
-			} else if (failure != retireFailure) {
-				failure.addSuppressed(retireFailure);
-			}
+			failure = retainCleanupFailure(failure, retireFailure);
 		}
 		if (failure instanceof SailException sailFailure) {
 			throw sailFailure;
@@ -3056,11 +3142,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		try {
 			lmdbStore.getSailStore().getInferredSailSource().retireSnapshotsPreservingBorrowers();
 		} catch (RuntimeException | Error retireFailure) {
-			if (failure == null) {
-				failure = retireFailure;
-			} else if (failure != retireFailure) {
-				failure.addSuppressed(retireFailure);
-			}
+			failure = retainCleanupFailure(failure, retireFailure);
 		}
 		if (failure instanceof SailException sailFailure) {
 			throw sailFailure;
@@ -3117,9 +3199,13 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				&& operationAttempt != null;
 		OperationReadAttemptReference ownedReference = ownsOperationAttempt ? operationAttempt.initialReference : null;
 		Throwable primary = null;
+		// What the current attempt holds, for the case that something fails before it is given back in its place.
+		boolean reading = false;
+		ReadExposureScope exposure = null;
 		try {
 			int retries = 0;
 			while (true) {
+				exposure = null;
 				throwIfCancelled(observationOwner);
 				boolean detachedResult = isDetachedAttemptResult(observationOwner);
 				prepareForReadAttempt(observationOwner);
@@ -3138,14 +3224,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					}
 					beginReadThread();
 					activeReadOperations++;
+					reading = true;
 				}
-				ReadExposureScope exposure;
-				try {
-					exposure = beginReadExposureScope(observationOwner, operationAttempt);
-				} catch (RuntimeException | Error failure) {
-					closeResources(failure, endReadOperation().toArray(Runnable[]::new));
-					throw failure;
-				}
+				exposure = beginReadExposureScope(observationOwner, operationAttempt);
 				int oldDepth = readThreadRegistration.get().scopeDepth;
 				readThreadRegistration.get().scopeDepth = oldDepth + 1;
 				T result = null;
@@ -3171,7 +3252,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				LmdbSailStore.MapGrowthToken growthToken;
 				LmdbSailStore.MapResizeKind growthKind;
 				List<LmdbSailStore.ReadViewLease> readViews = exposure.readViews();
-				List<Runnable> deferredCloses;
+				DelegateClose deferredCloses;
 				boolean retirePending;
 				synchronized (readAttemptLock) {
 					growthToken = exposure.growthToken();
@@ -3230,7 +3311,6 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 							affected = newIdentitySet(readViews);
 						}
 						observationOwner.requestGrowth(growthKind, growthToken, affected);
-						pendingResultReplays.add(observationOwner);
 						retry = true;
 					} else if (!detachedResult && retryableOutcome && (conflict || growthToken != null)
 							&& observationOwner == null
@@ -3280,17 +3360,14 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 							operationAttempt.sealed = true;
 						}
 					}
-					try {
-						endReadExposureScope(exposure);
-					} catch (RuntimeException | Error cleanup) {
+					Throwable ending = endReadExposureScope(exposure, null);
+					exposure = null;
+					if (ending != null) {
 						retry = false;
-						if (failure == null) {
-							failure = cleanup;
-						} else if (cleanup != failure) {
-							failure.addSuppressed(cleanup);
-						}
+						failure = retainCleanupFailure(failure, ending);
 					}
-					deferredCloses = endReadOperationLocked();
+					reading = false;
+					deferredCloses = endReadOperationLocked(readThreadRegistration.get());
 					retirePending = activeReadOperations == 0
 							&& (replayRequested || !pendingResultReplays.isEmpty());
 				}
@@ -3328,11 +3405,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					try {
 						retirePendingReplayIfIdle();
 					} catch (RuntimeException | Error cleanup) {
-						if (failure == null) {
-							failure = cleanup;
-						} else if (cleanup != failure) {
-							failure.addSuppressed(cleanup);
-						}
+						failure = retainCleanupFailure(failure, cleanup);
 					}
 				}
 				if (failure != null) {
@@ -3353,8 +3426,14 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			primary = failure;
 			throw failure;
 		} finally {
-			if (ownedReference != null) {
-				closeResources(primary, () -> closeOperationReadAttempt(ownedReference));
+			Throwable outcome = primary;
+			if (reading) {
+				outcome = endReadExposureScope(exposure, outcome);
+				outcome = closeDeferredDelegates(endReadOperation(), outcome);
+			}
+			outcome = releaseOperationReadAttempt(ownedReference, outcome);
+			if (outcome != primary) {
+				throwCleanupFailure(outcome);
 			}
 		}
 	}
@@ -3509,7 +3588,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			synchronized (readAttemptLock) {
 				// A callback may have queued close or replay work. Finish this phase normally so that work, including
 				// its failures, is handled before the next native pull begins.
-				return !owner.isClosed() && !owner.cancellationRequested && pendingDelegateCloses.isEmpty()
+				return !owner.isClosed() && !owner.cancellationRequested && firstPendingDelegateClose == null
 						&& !replayRequested && pendingResultReplays.isEmpty();
 			}
 		}
@@ -3520,7 +3599,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		 * been seen had it been queued a moment later: it is handled when this activation finishes either way.
 		 */
 		private boolean canContinueOnThisThread() {
-			return !owner.isClosed() && !owner.cancellationRequested && pendingDelegateCloses.isEmpty()
+			return !owner.isClosed() && !owner.cancellationRequested && firstPendingDelegateClose == null
 					&& !replayRequested && pendingResultReplays.isEmpty();
 		}
 
@@ -3547,17 +3626,21 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			}
 			registration.scopeDepth = oldDepth;
 			Throwable failure = primary;
-			if (foregroundScope != null) {
-				foregroundScope.exit();
+			try {
+				if (foregroundScope != null) {
+					foregroundScope.exit();
+				}
+			} catch (RuntimeException | Error cleanup) {
+				failure = retainCleanupFailure(failure, cleanup);
 			}
-			failure = closeActivation(readResourceBinding, failure);
+			failure = closeRetaining(readResourceBinding, failure);
 			if (valueScopeEntered) {
 				valueScopeEntered = false;
 				ValueResolutionScope.exitForeground(registration.foreground, previousValueScope);
 				previousValueScope = null;
 			}
 
-			List<Runnable> deferredCloses;
+			DelegateClose deferredCloses;
 			boolean retirePending;
 			synchronized (readAttemptLock) {
 				deferredCloses = endReadOperationLocked(registration);
@@ -3568,14 +3651,10 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				try {
 					retirePendingReplayIfIdle();
 				} catch (RuntimeException | Error cleanup) {
-					if (failure == null) {
-						failure = cleanup;
-					} else if (cleanup != failure) {
-						failure.addSuppressed(cleanup);
-					}
+					failure = retainCleanupFailure(failure, cleanup);
 				}
 			}
-			if (primary == null && failure != null) {
+			if (failure != primary) {
 				if (failure instanceof Error error) {
 					throw error;
 				}
@@ -3587,17 +3666,13 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		}
 	}
 
-	private static Throwable closeActivation(AutoCloseable activation, Throwable failure) {
-		if (activation != null) {
+	/** Closes a resource, if there is one; returns the failure to report, or null. */
+	private static Throwable closeRetaining(AutoCloseable resource, Throwable failure) {
+		if (resource != null) {
 			try {
-				activation.close();
+				resource.close();
 			} catch (Exception | Error cleanup) {
-				if (failure == null) {
-					return cleanup;
-				}
-				if (cleanup != failure) {
-					failure.addSuppressed(cleanup);
-				}
+				return retainCleanupFailure(failure, cleanup);
 			}
 		}
 		return failure;
@@ -3623,17 +3698,38 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		if (iteration == null || iteration.operationAttempt != null && iteration.operationAttempt.sealed) {
 			return;
 		}
-		synchronized (readAttemptLock) {
-			while (!isDetachedAttemptResultLocked(iteration)
-					&& (iteration.replayInProgress || iteration.growthToken != null)) {
-				try {
-					awaitReadAttemptChange();
-				} catch (InterruptedException e) {
-					Thread.currentThread().interrupt();
-					throw new SailException("Interrupted while waiting for LMDB result replay", e);
+		while (true) {
+			synchronized (readAttemptLock) {
+				while (true) {
+					// A closed result has left the queue: a replay that has not begun never comes.
+					if (isDetachedAttemptResultLocked(iteration) || !iteration.replayInProgress
+							&& (iteration.growthToken == null || iteration.closeClaimed)) {
+						return;
+					}
+					if (isResultReplayUnattendedLocked(iteration)) {
+						break;
+					}
+					try {
+						awaitReadAttemptChange();
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+						throw new SailException("Interrupted while waiting for LMDB result replay", e);
+					}
 				}
 			}
+			retirePendingReplayIfIdle();
 		}
+	}
+
+	/**
+	 * Whether a requested replay could begin and nobody is about to do it, because the read or the cleanup that had to
+	 * do it met an Error.
+	 */
+	private boolean isResultReplayUnattendedLocked(ReplayableIteration<?> iteration) {
+		assert Thread.holdsLock(readAttemptLock);
+		return !iteration.replayInProgress && pendingResultReplays.contains(iteration) && !replayInProgress
+				&& replayCleanup == null && activeReadOperations == 0 && activeReadCreations == 0
+				&& activeDelegateCloses == 0;
 	}
 
 	private void throwIfReadScopeRequestedReplay() throws SailException {
@@ -3777,14 +3873,20 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 	private void finishReadAttempt() throws SailException {
 		boolean interrupted = Thread.interrupted();
+		Throwable failure = null;
 		synchronized (readAttemptLock) {
-			for (ReplayableIteration<?> iteration : replayableIterations) {
-				iteration.markAttemptFinished(readAttemptGeneration);
-			}
-			for (OperationReadAttempt operationAttempt : operationReadAttempts) {
-				if (operationAttempt.transactionAdmission == transactionAdmissionLease) {
-					operationAttempt.sealed = true;
+			try {
+				for (ReplayableIteration<?> iteration : replayableIterations) {
+					iteration.markAttemptFinished(readAttemptGeneration);
 				}
+				for (OperationReadAttempt operationAttempt : operationReadAttempts) {
+					if (operationAttempt.transactionAdmission == transactionAdmissionLease) {
+						operationAttempt.sealed = true;
+					}
+				}
+			} catch (Error noIterator) {
+				// The caller gets it once the attempt has been drained and released.
+				failure = noIterator;
 			}
 			transactionFinished = true;
 			replayRequested = false;
@@ -3805,13 +3907,20 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				}
 			}
 		}
-		try {
-			closeResources(null, this::closeReadAttemptLease, this::closeValueResolutionScope);
-		} finally {
-			if (interrupted) {
-				Thread.currentThread().interrupt();
-			}
+		failure = releaseReadAttempt(failure);
+		if (interrupted) {
+			Thread.currentThread().interrupt();
 		}
+		throwCleanupFailure(failure);
+	}
+
+	/** Releases this transaction's read attempt and its values; returns the failure to report, or null. */
+	private Throwable releaseReadAttempt(Throwable failure) {
+		LmdbSailStore.ReadAttemptLease lease = readAttemptLease;
+		readAttemptLease = null;
+		ValueResolutionScope scope = valueResolutionScope;
+		valueResolutionScope = null;
+		return closeRetaining(scope, closeRetaining(lease, failure));
 	}
 
 	private static void closeResources(Throwable primary, Runnable... resources) {
@@ -3823,17 +3932,27 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				failure = retainCleanupFailure(failure, cleanup);
 			}
 		}
-		if (primary == null) {
+		if (failure != primary) {
 			throwCleanupFailure(failure);
 		}
 	}
 
+	/**
+	 * Returns the failure to report when {@code cleanup} was thrown after {@code failure}, or first when that is null:
+	 * {@code failure} with the other one attached to it. Attaching it can fail too, when there is no heap left. The
+	 * caller still has cleanup to do, so that is not thrown from here. It is returned unless {@code failure} is itself
+	 * an Error, so that an Error is reported in either case.
+	 */
 	private static Throwable retainCleanupFailure(Throwable failure, Throwable cleanup) {
 		if (failure == null) {
 			return cleanup;
 		}
 		if (failure != cleanup) {
-			failure.addSuppressed(cleanup);
+			try {
+				failure.addSuppressed(cleanup);
+			} catch (Error notAttached) {
+				return failure instanceof Error ? failure : notAttached;
+			}
 		}
 		return failure;
 	}
@@ -3842,24 +3961,12 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		if (failure instanceof Error error) {
 			throw error;
 		}
+		if (failure instanceof RuntimeException exception) {
+			throw exception;
+		}
 		if (failure != null) {
-			throw (RuntimeException) failure;
-		}
-	}
-
-	private void closeValueResolutionScope() {
-		ValueResolutionScope scope = valueResolutionScope;
-		valueResolutionScope = null;
-		if (scope != null) {
-			scope.close();
-		}
-	}
-
-	private void closeReadAttemptLease() {
-		LmdbSailStore.ReadAttemptLease lease = readAttemptLease;
-		readAttemptLease = null;
-		if (lease != null) {
-			lease.close();
+			// A delegate can throw a checked exception that its method does not declare.
+			throw new SailException("Unable to close an LMDB read resource", failure);
 		}
 	}
 
@@ -4187,156 +4294,81 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		@Override
 		public QueryExecutionContext.Activation activate() {
 			checkActive();
+			CapturedActivation activation = new CapturedActivation();
 			beginOperation();
 			try {
-				QueryExecutionContext.Activation nativeActivation = activateCaptured();
-				try {
-					return () -> closeResources(null, nativeActivation::close,
-							LmdbStoreConnection.this::endOperation);
-				} catch (RuntimeException | Error failure) {
-					closeResources(failure, nativeActivation::close);
-					throw failure;
-				}
+				activateCaptured(activation);
+				return activation;
 			} catch (RuntimeException | Error failure) {
-				closeResources(failure, LmdbStoreConnection.this::endOperation);
+				throwCleanupFailure(endOperationRetaining(failure));
 				throw failure;
 			}
 		}
 
-		private QueryExecutionContext.Activation activateCaptured() {
-			OperationReadAttemptReference admittedReference = null;
-			boolean readAdmitted = false;
+		private Throwable endOperationRetaining(Throwable failure) {
 			try {
-				synchronized (readAttemptLock) {
-					if (observationOwner != null && observationOwner.isClosed()) {
-						throw new ReadOperationClosedException(observationOwner);
-					}
-					if (operationAttempt != null && operationAttempt.closed) {
+				endOperation();
+				return failure;
+			} catch (RuntimeException | Error cleanup) {
+				return retainCleanupFailure(failure, cleanup);
+			}
+		}
+
+		private void activateCaptured(CapturedActivation activation) {
+			synchronized (readAttemptLock) {
+				if (observationOwner != null && observationOwner.isClosed()) {
+					throw new ReadOperationClosedException(observationOwner);
+				}
+				if (operationAttempt != null && operationAttempt.closed) {
+					throw new SailException("The dispatched LMDB read operation has already finished");
+				}
+				checkActive();
+				if (operationAttempt != null) {
+					activation.reference = retainOperationReadAttempt(operationAttempt);
+					if (activation.reference == null) {
 						throw new SailException("The dispatched LMDB read operation has already finished");
 					}
-					checkActive();
-					beginReadThread();
-					activeReadOperations++;
-					readAdmitted = true;
-					if (operationAttempt != null) {
-						admittedReference = retainOperationReadAttempt(operationAttempt);
-						if (admittedReference == null) {
-							throw new SailException("The dispatched LMDB read operation has already finished");
-						}
-					}
 				}
-			} catch (RuntimeException | Error failure) {
-				OperationReadAttemptReference release = admittedReference;
 				try {
-					if (readAdmitted) {
-						List<Runnable> deferredCloses;
-						synchronized (readAttemptLock) {
-							deferredCloses = endReadOperationLocked(false);
-						}
-						closeResources(failure, deferredCloses.toArray(Runnable[]::new));
-					}
-				} finally {
-					try {
-						closeResources(failure, () -> closeOperationReadAttempt(release));
-					} finally {
-						if (readAdmitted) {
-							synchronized (readAttemptLock) {
-								endReadThread();
-								readAttemptLock.notifyAll();
-							}
-						}
-					}
+					beginReadThread();
+				} catch (RuntimeException | Error failure) {
+					throwCleanupFailure(releaseOperationReadAttempt(activation.reference, failure));
+					throw failure;
 				}
-				throw failure;
+				activeReadOperations++;
 			}
-			OperationReadAttemptReference retainedReference = admittedReference;
-			SailClosable binding = null;
-			ReadExposureScope exposure = null;
-			int oldDepth = readThreadRegistration.get().scopeDepth;
+			activation.oldDepth = readThreadRegistration.get().scopeDepth;
 			try {
-				binding = lmdbStore.getBackingStore().enterCapturedReadViews(admission, generation, views, preferred);
-				exposure = beginReadExposureScope(observationOwner, operationAttempt, valueScope, true);
+				activation.binding = lmdbStore.getBackingStore()
+						.enterCapturedReadViews(admission, generation, views, preferred);
+				ReadExposureScope exposure = beginReadExposureScope(observationOwner, operationAttempt, valueScope,
+						true);
+				activation.exposure = exposure;
 				exposure.admissionAttempt = admission;
 				exposure.captureAll(views);
-				readThreadRegistration.get().scopeDepth = oldDepth + 1;
+				readThreadRegistration.get().scopeDepth = activation.oldDepth + 1;
 			} catch (RuntimeException | Error failure) {
-				if (exposure != null) {
-					try {
-						endReadExposureScope(exposure);
-					} catch (RuntimeException | Error cleanup) {
-						if (cleanup != failure) {
-							failure.addSuppressed(cleanup);
-						}
-					}
-				}
-				if (binding != null) {
-					try {
-						binding.close();
-					} catch (RuntimeException | Error cleanup) {
-						if (cleanup != failure) {
-							failure.addSuppressed(cleanup);
-						}
-					}
-				}
-				try {
-					List<Runnable> deferredCloses;
-					synchronized (readAttemptLock) {
-						deferredCloses = endReadOperationLocked(false);
-					}
-					closeResources(failure, deferredCloses.toArray(Runnable[]::new));
-				} finally {
-					try {
-						closeResources(failure, () -> closeOperationReadAttempt(retainedReference));
-					} finally {
-						synchronized (readAttemptLock) {
-							endReadThread();
-							readAttemptLock.notifyAll();
-						}
-					}
-				}
-				throw failure;
-			}
-			SailClosable retainedBinding = binding;
-			ReadExposureScope installedExposure = exposure;
-			try {
-				return () -> finishCapturedRead(installedExposure, retainedBinding, oldDepth, retainedReference);
-			} catch (RuntimeException | Error failure) {
-				try {
-					finishCapturedRead(installedExposure, retainedBinding, oldDepth, retainedReference);
-				} catch (RuntimeException | Error cleanup) {
-					if (cleanup != failure) {
-						failure.addSuppressed(cleanup);
-					}
-				}
+				throwCleanupFailure(finishCapturedRead(activation, failure));
 				throw failure;
 			}
 		}
 
-		private void finishCapturedRead(ReadExposureScope installedExposure, SailClosable retainedBinding,
-				int oldDepth, OperationReadAttemptReference retainedReference) {
-			List<Runnable> deferredCloses;
-			boolean retirePending;
-			Throwable failure = null;
+		/**
+		 * Gives back everything the activation holds, whatever fails.
+		 *
+		 * @param primary why the activation could not be entered, or null when it was
+		 * @return the failure to report, or null
+		 */
+		private Throwable finishCapturedRead(CapturedActivation activation, Throwable primary) {
+			Throwable failure = endReadExposureScope(activation.exposure, primary);
+			readThreadRegistration.get().scopeDepth = activation.oldDepth;
+			failure = closeRetaining(activation.binding, failure);
 			try {
-				endReadExposureScope(installedExposure);
-			} catch (RuntimeException | Error cleanup) {
-				failure = cleanup;
-			} finally {
-				readThreadRegistration.get().scopeDepth = oldDepth;
-			}
-			try {
-				retainedBinding.close();
-			} catch (RuntimeException | Error cleanup) {
-				if (failure == null) {
-					failure = cleanup;
-				} else if (cleanup != failure) {
-					failure.addSuppressed(cleanup);
-				}
-			}
-			try {
+				DelegateClose deferredCloses;
+				boolean retirePending;
 				synchronized (readAttemptLock) {
-					deferredCloses = endReadOperationLocked(false);
-					retirePending = activeReadOperations == 0
+					deferredCloses = endReadOperationLocked(null);
+					retirePending = primary == null && activeReadOperations == 0
 							&& (replayRequested || !pendingResultReplays.isEmpty()
 									|| !pendingPlanReplays.isEmpty());
 				}
@@ -4345,40 +4377,34 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					try {
 						retirePendingReplayIfIdle();
 					} catch (RuntimeException | Error cleanup) {
-						if (failure == null) {
-							failure = cleanup;
-						} else if (cleanup != failure) {
-							failure.addSuppressed(cleanup);
-						}
+						failure = retainCleanupFailure(failure, cleanup);
 					}
 				}
-			} catch (RuntimeException | Error cleanup) {
-				if (failure == null) {
-					failure = cleanup;
-				} else if (cleanup != failure) {
-					failure.addSuppressed(cleanup);
-				}
+				return releaseOperationReadAttempt(activation.reference, failure);
 			} finally {
-				try {
-					closeResources(failure, () -> closeOperationReadAttempt(retainedReference));
-				} catch (RuntimeException | Error cleanup) {
-					if (failure == null) {
-						failure = cleanup;
-					} else if (cleanup != failure) {
-						failure.addSuppressed(cleanup);
-					}
-				} finally {
-					synchronized (readAttemptLock) {
-						endReadThread();
-						readAttemptLock.notifyAll();
-					}
+				synchronized (readAttemptLock) {
+					endReadThread();
+					readAttemptLock.notifyAll();
 				}
 			}
-			if (failure instanceof RuntimeException runtime) {
-				throw runtime;
-			}
-			if (failure instanceof Error error) {
-				throw error;
+		}
+
+		/** What a worker thread holds while it reads for this context; allocated before any of it is taken. */
+		private final class CapturedActivation implements QueryExecutionContext.Activation {
+			private OperationReadAttemptReference reference;
+			private SailClosable binding;
+			private ReadExposureScope exposure;
+			private int oldDepth;
+
+			@Override
+			public void close() {
+				Throwable failure;
+				try {
+					failure = finishCapturedRead(this, null);
+				} catch (RuntimeException | Error unfinished) {
+					failure = unfinished;
+				}
+				throwCleanupFailure(endOperationRetaining(failure));
 			}
 		}
 	}
@@ -4470,12 +4496,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				super.handleClose();
 			} catch (RuntimeException | Error caught) {
 				failure = caught;
-				throw caught;
-			} finally {
-				if (reference != null) {
-					closeResources(failure, () -> closeOperationReadAttempt(reference));
-				}
 			}
+			throwCleanupFailure(releaseOperationReadAttempt(reference, failure));
 		}
 	}
 
@@ -4556,7 +4578,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		private final Supplier<QueryExecutionContext.WorkerScope> captureObservedWorkerScope = () -> observedWorkerScope(
 				this);
 		private final OperationReadAttempt operationAttempt;
-		private final OperationReadAttemptReference ownedReference;
+		/** Closes the delegate this result still has when it is closed itself; owns the result's read attempt. */
+		private final DelegateClose finalClose = new DelegateClose();
 		private volatile LmdbSailStore.ReadAttemptLease admissionAttempt;
 		private LmdbSailStore.MapGrowthToken growthToken;
 		private LmdbSailStore.MapResizeKind growthKind;
@@ -4629,24 +4652,35 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			this.attemptGeneration = generation;
 			this.readViews = List.copyOf(readViews);
 			this.operationAttempt = operationAttempt;
-			this.ownedReference = ownedReference;
+			this.finalClose.reference = ownedReference;
 			this.admissionAttempt = admissionAttempt;
 		}
 
+		/** Queues this result for a replay, unless its attempt has finished. */
 		private void requestGrowth(LmdbSailStore.MapResizeKind kind, LmdbSailStore.MapGrowthToken token,
 				Set<LmdbSailStore.ReadViewLease> views) {
+			assert Thread.holdsLock(readAttemptLock);
 			if (attemptFinished) {
 				return;
 			}
+			if (growthViews == Collections.<LmdbSailStore.ReadViewLease>emptySet()) {
+				growthViews = Collections.newSetFromMap(new IdentityHashMap<>());
+			}
+			growthViews.addAll(views);
+			pendingResultReplays.add(this);
+			// Last, because nothing here can fail: a pull waits while the token is set, and only the queue ends that.
 			if (growthToken != token) {
 				replayAttempts++;
 			}
 			growthKind = kind;
 			growthToken = token;
-			if (growthViews == Collections.<LmdbSailStore.ReadViewLease>emptySet()) {
-				growthViews = Collections.newSetFromMap(new IdentityHashMap<>());
-			}
-			growthViews.addAll(views);
+		}
+
+		private void clearGrowth() {
+			assert Thread.holdsLock(readAttemptLock);
+			growthToken = null;
+			growthKind = null;
+			growthViews.clear();
 		}
 
 		@Override
@@ -5201,22 +5235,20 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				} catch (RuntimeException | Error caught) {
 					failure = caught;
 				}
+			} catch (RuntimeException | Error caught) {
+				failure = caught;
 			} finally {
 				try {
 					if (admitted) {
-						List<Runnable> deferredCloses;
+						DelegateClose deferredCloses;
 						boolean retirePending;
 						synchronized (readAttemptLock) {
-							int remaining = activeCancellationDelegates.get(cancellation) - 1;
-							if (remaining == 0) {
-								activeCancellationDelegates.remove(cancellation);
-								if (activeCancellationDelegates.isEmpty()) {
-									activeCancellationDelegates = null;
-								}
-							} else {
-								activeCancellationDelegates.put(cancellation, remaining);
+							try {
+								releaseCancellationDelegate(cancellation);
+							} catch (RuntimeException | Error cleanup) {
+								failure = retainCleanupFailure(failure, cleanup);
 							}
-							deferredCloses = endReadOperationLocked(false);
+							deferredCloses = endReadOperationLocked(null);
 							retirePending = isOpen() && activeReadOperations == 0
 									&& (replayRequested || !pendingResultReplays.isEmpty()
 											|| !pendingPlanReplays.isEmpty());
@@ -5226,23 +5258,11 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 							try {
 								retirePendingReplayIfIdle();
 							} catch (RuntimeException | Error cleanup) {
-								if (failure == null) {
-									failure = cleanup;
-								} else if (cleanup != failure) {
-									failure.addSuppressed(cleanup);
-								}
-							}
-						}
-						try {
-							closeOperationReadAttempt(callbackReference);
-						} catch (RuntimeException | Error cleanup) {
-							if (failure == null) {
-								failure = cleanup;
-							} else if (cleanup != failure) {
-								failure.addSuppressed(cleanup);
+								failure = retainCleanupFailure(failure, cleanup);
 							}
 						}
 					}
+					failure = releaseOperationReadAttempt(callbackReference, failure);
 				} finally {
 					endCancellationCallback();
 				}
@@ -5261,6 +5281,19 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				}
 			}
 			return accepted;
+		}
+
+		private void releaseCancellationDelegate(CooperativeCancellation cancellation) {
+			assert Thread.holdsLock(readAttemptLock);
+			int remaining = activeCancellationDelegates.get(cancellation) - 1;
+			if (remaining == 0) {
+				activeCancellationDelegates.remove(cancellation);
+				if (activeCancellationDelegates.isEmpty()) {
+					activeCancellationDelegates = null;
+				}
+			} else {
+				activeCancellationDelegates.put(cancellation, remaining);
+			}
 		}
 
 		private boolean hasFinishedAttemptDelegate() {
@@ -5309,16 +5342,20 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		}
 
 		private void closeDelegateForReplay() {
-			CloseableIteration<? extends T> current;
-			OperationReadAttemptReference retention;
+			DelegateClose close = new DelegateClose();
+			boolean closeNow;
 			synchronized (readAttemptLock) {
-				current = delegate;
-				retention = retainDetachedDelegate(current);
+				CloseableIteration<? extends T> current = delegate;
+				close.reference = retainDetachedDelegate(current);
+				close.delegate = current;
 				delegate = null;
 				queryCapture = null;
 				readViews = List.of();
+				closeNow = current != null && admitDelegateCloseLocked(close);
 			}
-			closeDetachedDelegate(current, retention);
+			if (closeNow) {
+				close.run();
+			}
 		}
 
 		/** A detached delegate can still be closing after its carrier releases its own attempt reference. */
@@ -5334,27 +5371,26 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			return retention;
 		}
 
-		private void closeDetachedDelegate(CloseableIteration<?> current, OperationReadAttemptReference retention) {
-			if (current != null) {
-				closeWhenIdle(() -> closeResources(null, current::close, () -> closeOperationReadAttempt(retention)));
-			}
-		}
-
 		private void replaceDelegate(CloseableIteration<? extends T> replacement, long newGeneration,
 				List<LmdbSailStore.ReadViewLease> replacementViews,
 				LmdbSailStore.ReadAttemptLease replacementAdmission) {
-			CloseableIteration<? extends T> previous = null;
-			OperationReadAttemptReference retention = null;
+			DelegateClose close;
+			boolean closeNow = false;
 			boolean closed;
 			try {
+				close = new DelegateClose();
 				List<LmdbSailStore.ReadViewLease> stableViews = List.copyOf(replacementViews);
 				synchronized (readAttemptLock) {
 					// Closing and installing are competing claims on the same carrier. A check before this monitor
 					// cannot prevent close from removing the old delegate and then missing a later replacement.
 					closed = closeClaimed;
 					if (!closed) {
-						previous = delegate;
-						retention = previous == replacement ? null : retainDetachedDelegate(previous);
+						CloseableIteration<? extends T> previous = delegate;
+						boolean detached = previous != null && previous != replacement;
+						if (detached) {
+							close.reference = retainDetachedDelegate(previous);
+							close.delegate = previous;
+						}
 						generation = newGeneration;
 						attemptGeneration = newGeneration;
 						attemptFinished = false;
@@ -5362,20 +5398,18 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 						admissionAttempt = replacementAdmission;
 						delegate = replacement;
 						queryCapture = replacement instanceof ReplayPlanIteration<?> plan ? plan.queryCapture() : null;
+						closeNow = detached && admitDelegateCloseLocked(close);
 					}
 				}
+				if (closed) {
+					throw new SailException("The LMDB read result was closed while it was being replayed");
+				}
 			} catch (RuntimeException | Error failure) {
-				closeResources(failure, replacement::close);
+				throwCleanupFailure(closeRetaining(replacement, failure));
 				throw failure;
 			}
-			if (closed) {
-				SailException failure = new SailException(
-						"The LMDB read result was closed while it was being replayed");
-				closeResources(failure, replacement::close);
-				throw failure;
-			}
-			if (previous != replacement) {
-				closeDetachedDelegate(previous, retention);
+			if (closeNow) {
+				close.run();
 			}
 		}
 
@@ -5425,15 +5459,13 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				repositoryExposure = null;
 				replayableIterations.remove(this);
 				pendingResultReplays.remove(this);
-				// Keep the delegate alive while the close-time cancellation callback is admitted.
+				// Keep the delegate alive while the close-time cancellation callback is admitted: this read is running,
+				// so the close is queued behind it. A result is closed once, so both must happen here.
 				activeReadOperations++;
+				finalClose.delegate = current;
+				admitDelegateCloseLocked(finalClose);
 				readAttemptLock.notifyAll();
 			}
-			closeWhenIdle(() -> closeResources(null, () -> {
-				if (current != null) {
-					current.close();
-				}
-			}, () -> closeOperationReadAttempt(ownedReference)));
 			Throwable failure = null;
 			try {
 				if (signalCancellation) {
@@ -5441,13 +5473,12 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				}
 			} catch (RuntimeException | Error caught) {
 				failure = caught;
-			} finally {
-				List<Runnable> deferred;
-				synchronized (readAttemptLock) {
-					deferred = endReadOperationLocked(false);
-				}
-				failure = closeDeferredDelegates(deferred, failure);
 			}
+			DelegateClose deferred;
+			synchronized (readAttemptLock) {
+				deferred = endReadOperationLocked(null);
+			}
+			failure = closeDeferredDelegates(deferred, failure);
 			if (failure instanceof RuntimeException runtime) {
 				throw runtime;
 			}
@@ -5520,12 +5551,38 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 	@Override
 	protected void closeInternal() throws SailException {
+		// A connection is closed once, so each step runs whatever became of the ones before it.
+		Throwable failure = null;
 		try {
-			closeResources(null, this::closeRepositoryValueIterations, this::finishReadAttempt, super::closeInternal);
-		} finally {
-			lmdbStore.getBackingStore().completeWriterRollback(this);
-			releaseTransactionReadView();
-			completeTransactionAdmission();
+			closeRepositoryValueIterations();
+		} catch (RuntimeException | Error cleanup) {
+			failure = cleanup;
 		}
+		try {
+			finishReadAttempt();
+		} catch (RuntimeException | Error cleanup) {
+			failure = retainCleanupFailure(failure, cleanup);
+		}
+		try {
+			super.closeInternal();
+		} catch (RuntimeException | Error cleanup) {
+			failure = retainCleanupFailure(failure, cleanup);
+		}
+		try {
+			lmdbStore.getBackingStore().completeWriterRollback(this);
+		} catch (RuntimeException | Error cleanup) {
+			failure = retainCleanupFailure(failure, cleanup);
+		}
+		try {
+			releaseTransactionReadView();
+		} catch (RuntimeException | Error cleanup) {
+			failure = retainCleanupFailure(failure, cleanup);
+		}
+		try {
+			completeTransactionAdmission();
+		} catch (RuntimeException | Error cleanup) {
+			failure = retainCleanupFailure(failure, cleanup);
+		}
+		throwCleanupFailure(failure);
 	}
 }
