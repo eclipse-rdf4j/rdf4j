@@ -1237,6 +1237,30 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void candidateOnlyBlocksFitWithoutWeightedCounters() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var base = LmdbTrigramIndex.create(account);
+				var delta = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			long empty = base.bytes();
+			try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes() - 6144)) {
+				assertNotNull(held);
+				base.add(1, "ЭРЖ".toCharArray(), 3, 7);
+				assertArrayEquals(new long[] { 1 }, base.candidates("ЭРЖ", false));
+				assertTrue(base.bytes() - empty <= 6144);
+			}
+			delta.add(2, "ЭРЖ".toCharArray(), 3, 2);
+			fold.merge(base);
+			assertEquals(base.bytes(), fold.bytes());
+			fold.merge(delta);
+			assertArrayEquals(new long[] { 1, 2 }, fold.candidates("ЭРЖ", false));
+			assertArrayEquals(new long[] { 1 }, base.candidates("ЭРЖ", false));
+			assertEquals(base.bytes() + delta.bytes() + fold.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void outsideLettersShareCandidateBucketsAcrossFolds() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var base = LmdbTrigramIndex.create(account);
