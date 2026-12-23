@@ -470,6 +470,65 @@ class FilterInValuesOptimizerTest {
 		assertThat(evaluate(optimized, EmptyBindingSet.getInstance())).containsExactlyElementsOf(expected);
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "sameTerm", "equals", "in" })
+	void variableAssignedByAnExtensionIsFilteredAfterTheAssignment(String operation) throws Exception {
+		CountingSource source = new CountingSource();
+		IRI selected = VF.createIRI("urn:patient:3");
+		for (int i = 1; i <= 4; i++) {
+			source.add(VF.createIRI("urn:patient:" + i), FLAGS, VF.createLiteral("flag" + i));
+		}
+		ValueExpr condition = constantCondition(operation, "alias", selected);
+		// ?patient :flags ?code . BIND(?patient AS ?alias) FILTER(?alias = <urn:patient:3>)
+		QueryRoot root = new QueryRoot(new Filter(new Extension(pattern("patient", FLAGS, "code"),
+				new ExtensionElem(Var.of("patient"), "alias")), condition));
+
+		new FilterInValuesOptimizer().optimize(root, null, EmptyBindingSet.getInstance());
+
+		assertThat(evaluate(root, EmptyBindingSet.getInstance(), source)).singleElement().satisfies(row -> {
+			assertThat(row.getValue("patient")).isEqualTo(selected);
+			assertThat(row.getValue("alias")).isEqualTo(selected);
+		});
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "sameTerm", "equals", "in" })
+	void variableAssignedBelowAJoinIsFilteredAfterTheAssignment(String operation) throws Exception {
+		CountingSource source = new CountingSource();
+		IRI selected = VF.createIRI("urn:patient:3");
+		for (int i = 1; i <= 4; i++) {
+			source.add(VF.createIRI("urn:patient:" + i), FLAGS, VF.createLiteral("flag" + i));
+		}
+		// ?patient :flags ?code . BIND(?patient AS ?alias) ?alias :flags ?again . FILTER(?alias = <urn:patient:3>)
+		Extension assigned = new Extension(pattern("patient", FLAGS, "code"),
+				new ExtensionElem(Var.of("patient"), "alias"));
+		QueryRoot root = new QueryRoot(new Filter(new Join(assigned, pattern("alias", FLAGS, "again")),
+				constantCondition(operation, "alias", selected)));
+
+		new FilterInValuesOptimizer().optimize(root, null, EmptyBindingSet.getInstance());
+
+		assertThat(evaluate(root, EmptyBindingSet.getInstance(), source)).singleElement()
+				.satisfies(row -> assertThat(row.getValue("alias")).isEqualTo(selected));
+	}
+
+	@Test
+	void variableReadByAnExtensionIsStillAnchored() throws Exception {
+		CountingSource source = new CountingSource();
+		IRI selected = VF.createIRI("urn:patient:3");
+		for (int i = 1; i <= 4; i++) {
+			source.add(VF.createIRI("urn:patient:" + i), FLAGS, VF.createLiteral("flag" + i));
+		}
+		QueryRoot root = new QueryRoot(new Filter(new Extension(pattern("patient", FLAGS, "code"),
+				new ExtensionElem(Var.of("patient"), "alias")), constantCondition("equals", "patient", selected)));
+
+		new FilterInValuesOptimizer().optimize(root, null, EmptyBindingSet.getInstance());
+
+		assertThat(root.getArg()).isInstanceOf(Join.class);
+		assertThat(evaluate(root, EmptyBindingSet.getInstance(), source)).singleElement()
+				.satisfies(row -> assertThat(row.getValue("alias")).isEqualTo(selected));
+		assertThat(source.lookups(selected, FLAGS)).isEqualTo(1);
+	}
+
 	@Test
 	void correlatedPatternWithBoundSubjectKeepsTheInFilter() throws Exception {
 		CountingSource source = new CountingSource();
@@ -529,6 +588,15 @@ class FilterInValuesOptimizerTest {
 			}
 		}
 		return result;
+	}
+
+	private static ValueExpr constantCondition(String operation, String variable, Value value) {
+		return switch (operation) {
+		case "sameTerm" -> new SameTerm(Var.of(variable), new ValueConstant(value));
+		case "equals" -> new Compare(Var.of(variable), new ValueConstant(value), Compare.CompareOp.EQ);
+		case "in" -> in(variable, value, VF.createIRI("urn:absent"));
+		default -> throw new AssertionError(operation);
+		};
 	}
 
 	private static ListMemberOperator in(String variable, Value... values) {
