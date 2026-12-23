@@ -1449,6 +1449,11 @@ public interface NativeLmdbQuerySource {
 
 		int boundPredicateOrdinal();
 
+		/** Borrow the current complete plane for lexical pruning only. Invalid after bind or close. */
+		default NativeAdjacency lexicalPlane() {
+			return null;
+		}
+
 		long keyCount();
 
 		/** Largest unsigned root in the bound plane, or zero when the visible plane is empty. */

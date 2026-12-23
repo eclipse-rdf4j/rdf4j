@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Recipe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
@@ -130,6 +131,66 @@ final class LmdbNativeLexicalCandidates {
 		@Override
 		public void close() {
 			memory.close();
+		}
+	}
+
+	/** Retain at most one complete predicate mask, even when the scan visits thousands of predicates. */
+	static final class WildcardCandidates implements KernelHooks.PageProgram {
+		private final NativeLmdbQuerySource.WildcardAdjacency wildcard;
+		private final Recipe recipe;
+		private final RowState row;
+		private final KernelRuntime.MemoryAccount memory;
+		private int ordinal = -1;
+		private PageCandidates candidates;
+
+		WildcardCandidates(NativeLmdbQuerySource.WildcardAdjacency wildcard, Recipe recipe, RowState row,
+				KernelRuntime.MemoryAccount memory) {
+			this.wildcard = wildcard;
+			this.recipe = recipe;
+			this.row = row;
+			this.memory = memory;
+		}
+
+		@Override
+		public int decision(long pageOrdinal, AdjacencyPageCursor page) {
+			return 0;
+		}
+
+		@Override
+		public long[] candidateRows(AdjacencyPageCursor page, int count) {
+			int current = wildcard.boundPredicateOrdinal();
+			if (current != ordinal) {
+				release();
+				ordinal = current;
+				var view = wildcard.lexicalPlane();
+				var metadata = row.source.accessMetadata();
+				if (view != null && metadata != null) {
+					long predicate = wildcard.predicateAt(current);
+					var cost = metadata.lexicalPostings(predicate, recipe.needle(), recipe.mode() == CaseMode.LOWER);
+					if (cost != null && cost.maximumIds() < view.keyCount()
+							&& (!row.remainingDemand().bounded() || cost.minimumReads() == 0)) {
+						candidates = PageCandidates.open(view, predicate, recipe, row, memory);
+					}
+				}
+			}
+			return candidates == null ? null : candidates.select(page, count);
+		}
+
+		@Override
+		public void finishPage() {
+			// No learning from incomplete pages.
+		}
+
+		private void release() {
+			if (candidates != null) {
+				candidates = null;
+				memory.release(PageCandidates.BYTES);
+			}
+		}
+
+		@Override
+		public void close() {
+			release();
 		}
 	}
 

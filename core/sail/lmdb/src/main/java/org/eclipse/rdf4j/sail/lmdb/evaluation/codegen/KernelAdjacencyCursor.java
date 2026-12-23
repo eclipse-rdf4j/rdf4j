@@ -621,6 +621,19 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 		}
 	}
 
+	// Generated wildcard scans own page advancement. Share the interpreter's bit traversal
+	// without treating a candidate as proof of the filter or advancing any payload lane.
+	int nextWildcardRow(int start, int rows) {
+		if (pageProgram == null) {
+			return start;
+		}
+		if (start == 0) {
+			pageRows = rows;
+			matchingRows = pageProgram.candidateRows(pages, rows);
+		}
+		return selectPageRow(start) ? pageRow : rows;
+	}
+
 	private boolean selectPageRow(int start) {
 		if (matchingRows == null) {
 			pageRow = start;

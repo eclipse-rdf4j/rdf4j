@@ -1486,7 +1486,10 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						: KernelProjectionCursor.fixed(context.adjacencies[keys.adjacency]);
 			}
 			if (producer instanceof EnumerateWildcard wildcard) {
-				return KernelProjectionCursor.wildcard(context.wildcardAdjacencies[wildcard.view]);
+				int filter = schedule.wildcardFilter();
+				var view = context.wildcardAdjacencies[wildcard.view];
+				return filter < 0 ? KernelProjectionCursor.wildcard(view)
+						: KernelProjectionCursor.wildcard(view, hooks, filter);
 			}
 			if (producer instanceof Probe probe) {
 				return reusableOwner != null

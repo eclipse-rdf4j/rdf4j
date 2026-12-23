@@ -57,6 +57,79 @@ import ch.qos.logback.core.read.ListAppender;
 class LmdbNativeValueRunAggregateTest {
 	@Test
 	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+	void wildcardSearchCombinesIndexedAndUncoveredPredicates(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var large = vf.createIRI("urn:large");
+			var small = vf.createIRI("urn:small");
+			var match = vf.createLiteral("Bergen");
+			connection.begin();
+			for (int i = 0; i < 262145; i++) {
+				connection.add(vf.createIRI("urn:i" + i), large, i >= 262143 ? match : vf.createLiteral("codes-" + i));
+			}
+			connection.add(vf.createIRI("urn:i0"), small, match);
+			connection.add(vf.createIRI("urn:i1"), small, vf.createLiteral("Berg / "));
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = "SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o), 'Bergen')) }";
+			var control = connection.prepareTupleQuery(query.replace("?s ?p ?o FILTER", "?s <urn:large> ?o FILTER"));
+			assertThat(control.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateIdsActual=1\\b");
+			for (var strategy : List.of("auto", "irKernelWildcardInterpreted", "irKernelWildcard")) {
+				var search = (SailTupleQuery) connection.prepareTupleQuery(query);
+				if (!strategy.equals("auto")) {
+					search.setForcedLmdbExecutionStrategy(strategy);
+				}
+				try (var result = search.evaluate()) {
+					assertThat(result.stream()
+							.map(r -> r.getValue("s").stringValue() + " "
+									+ r.getValue("p").stringValue() + " " + r.getValue("o").stringValue())
+							.toList())
+									.containsExactlyInAnyOrder("urn:i262143 urn:large Bergen",
+											"urn:i262144 urn:large Bergen",
+											"urn:i0 urn:small Bergen");
+				}
+				var work = search.explain(Explanation.Level.Telemetry).toString();
+				assertThat(work).as(strategy)
+						.containsPattern("lexicalCandidateScansActual=1\\b")
+						.containsPattern("lexicalCandidateIdsActual=1\\b")
+						.containsPattern("nativeIrRootsVisitedActual=3\\b");
+				if (!strategy.equals("auto")) {
+					assertThat(work).contains(strategy.equals("irKernelWildcard") ? "nativeIrFusedWildcardScansActual=1"
+							: "nativeIrInterpretedWildcardScansActual=1");
+				}
+			}
+			// An empty posting on the large plane must not hide a new match on the small one.
+			connection.add(vf.createIRI("urn:new"), small, vf.createLiteral("Tromso"));
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			var other = connection.prepareTupleQuery(query.replace("Bergen", "Tromso"));
+			try (var result = other.evaluate()) {
+				assertThat(result.stream().map(r -> r.getValue("s").stringValue()).toList()).containsExactly("urn:new");
+			}
+			assertThat(other.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateScansActual=1\\b")
+					.containsPattern("nativeIrRootsVisitedActual=3\\b");
+			var punctuation = connection.prepareTupleQuery(query.replace("Bergen", " / "));
+			try (var result = punctuation.evaluate()) {
+				assertThat(result.stream().map(r -> r.getValue("s").stringValue()).toList()).containsExactly("urn:i1");
+			}
+			assertThat(punctuation.explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("lexicalCandidateScansActual=");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "0123456789.-")
 	void correctsMixedInventoryPagesAcrossFolds(@TempDir File dir) {

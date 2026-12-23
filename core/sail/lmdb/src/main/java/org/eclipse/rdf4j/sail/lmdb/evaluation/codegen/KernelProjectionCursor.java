@@ -447,6 +447,12 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		return sourceDone ? null : cursor.wildcardPage(planePredicate);
 	}
 
+	/** Next possible root for the generated wildcard loop, or the page size if none remain. */
+	@InternalUseOnly
+	public int nextWildcardRow(int start, int rows) {
+		return cursor.nextWildcardRow(start, rows);
+	}
+
 	/** Transfer the input program's state at a plane boundary so a later run-only plane cannot repeat it. */
 	@InternalUseOnly
 	public boolean nextWildcardPlane(boolean inputReady) {
@@ -765,6 +771,13 @@ public final class KernelProjectionCursor implements AutoCloseable {
 
 	public static Source wildcard(NativeLmdbQuerySource.WildcardAdjacency view) {
 		return new PlaneSource(null, null, view, null, -1L, -1L, false);
+	}
+
+	@InternalUseOnly
+	public static Source wildcard(NativeLmdbQuerySource.WildcardAdjacency view, KernelHooks hooks, int filter) {
+		var source = new PlaneSource(null, null, view, null, -1L, -1L, false);
+		source.pageProgram = hooks == null ? null : hooks.wildcardProgram(view, filter);
+		return source;
 	}
 
 	public static Source wildcardKeys(NativeLmdbQuerySource.WildcardAdjacency view, long predicate) {

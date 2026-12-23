@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 
@@ -35,7 +36,12 @@ public interface KernelHooks {
 		void reduce(long[][] inputs, int words);
 	}
 
-	/** Bound to one fixed incoming plane. A partial traversal must close without publishing its unfinished page. */
+	/** Worker-local pruning on the currently bound plane. Never replaces the original filter. */
+	default PageProgram wildcardProgram(NativeLmdbQuerySource.WildcardAdjacency view, int filter) {
+		return null;
+	}
+
+	/** A partial traversal must close without publishing its unfinished page. */
 	@InternalUseOnly
 	interface PageProgram extends AutoCloseable {
 		/** Negative rejects the page, zero retains ordinary execution, positive proves every key matches. */

@@ -4807,7 +4807,9 @@ final class LmdbNativeKernelEmitter {
 						: "KernelProjectionCursor.fixed(a" + keys.adjacency + ")";
 			}
 			if (producer instanceof EnumerateWildcard wildcard) {
-				return "KernelProjectionCursor.wildcard(wa" + wildcard.view + ")";
+				int filter = schedule.wildcardFilter();
+				return "KernelProjectionCursor.wildcard(wa" + wildcard.view
+						+ (filter < 0 ? "" : ", hooks, " + filter) + ")";
 			}
 			if (producer instanceof Probe probe) {
 				if (reusableProjection(schedule)) {

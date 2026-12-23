@@ -407,6 +407,18 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	}
 
 	@Override
+	public PageProgram wildcardProgram(NativeLmdbQuerySource.WildcardAdjacency view, int filter) {
+		var hook = filters[filter];
+		if (hook.argSlots.length != 1 || !hook.source.filter.capabilities().replaySafe()
+				|| !LmdbNativeStructuralPlan.cleanInput(scratch)) {
+			return null;
+		}
+		var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0]);
+		return recipe == null ? null
+				: new LmdbNativeLexicalCandidates.WildcardCandidates(view, recipe, scratch, memory);
+	}
+
+	@Override
 	public PageProgram pageProgram(NativeLmdbQuerySource.NativeAdjacency view, int adjacency, int filter, int bind) {
 		if (scratch.pageProgram != null || view.pageCount() <= 0
 				|| adjacencyRequests[adjacency].bySubject && filter < 0) {
