@@ -20,6 +20,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbLexicalMembershipTest {
 
@@ -130,8 +132,9 @@ class LmdbLexicalMembershipTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	@Test
-	void completePagesReapplySparseDenseAndComplementPositionsToNewWeights() {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void completePagesReapplySparseDenseAndComplementPositionsToNewWeights(boolean packed) {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
 		try (var summaries = LmdbPageSummaries.create(1, account)) {
 			for (int size : new int[] { 1, 63, 64, 65, 1023, 1024 }) {
@@ -153,7 +156,19 @@ class LmdbLexicalMembershipTest {
 						learned[i] = match ? 7L : 0L;
 						expected[i] = match ? i + 1L : 0L;
 					}
-					summaries.filterTrigram(0, page, key, learned, size, true);
+					if (packed) {
+						var words = new long[(size + 63) >>> 6];
+						Arrays.fill(words, -1L); // Unused bits from the previous page must be ignored.
+						for (int i = 0; i < size; i++) {
+							if (learned[i] == 0) {
+								words[i >>> 6] &= ~(1L << i);
+							}
+						}
+						summaries.publishTrigramMatches(0, page, key, words, size);
+						Arrays.fill(words, 0);
+					} else {
+						summaries.filterTrigram(0, page, key, learned, size, true);
+					}
 					Arrays.fill(learned, 0);
 					long[] mask = new long[(size + 63) >>> 6];
 					Arrays.fill(mask, -1L);

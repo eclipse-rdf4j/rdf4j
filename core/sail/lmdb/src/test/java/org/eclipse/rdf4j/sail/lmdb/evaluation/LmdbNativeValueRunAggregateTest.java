@@ -2132,6 +2132,99 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	void learnedLowercasePositionsRespectGraphAndRevision(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		try (var writer = repo.getConnection(); var pinned = repo.getConnection()) {
+			var vf = writer.getValueFactory();
+			var p = vf.createIRI("urn:inventory");
+			var g = vf.createIRI("urn:g");
+			var hit = vf.createLiteral("GrO0824");
+			var old = vf.createIRI("urn:old");
+			var other = vf.createIRI("urn:other");
+			writer.begin();
+			for (int i = 0; i < 4097; i++) {
+				writer.add(vf.createIRI("urn:s" + i), p, vf.createLiteral("GRO0825-" + i));
+			}
+			writer.add(old, p, hit);
+			var tag = vf.createIRI("urn:tag");
+			writer.add(old, tag, vf.createLiteral("old"));
+			writer.add(other, tag, vf.createLiteral("other"));
+			writer.add(other, p, vf.createLiteral("GRO0825-1"), g);
+			writer.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			String pattern = "?s <urn:inventory> ?id FILTER(CONTAINS(LCASE(STR(?id)), 'gro0824'))";
+			String all = "SELECT ?s ?id WHERE { " + pattern + " }";
+			String named = "SELECT ?s ?id WHERE { GRAPH <urn:g> { " + pattern + " } }";
+			var training = (SailTupleQuery) pinned.prepareTupleQuery(all);
+			training.setIncludeInferred(false);
+			training.setLmdbResultCacheRequested(false);
+			training.setForcedLmdbExecutionStrategy("irKernelInterpreted");
+			try (var rows = training.evaluate()) {
+				assertThat(rows.stream().count()).isOne();
+			}
+			assertThat(training.explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalMembershipPagesActual=");
+			writer.begin();
+			writer.remove(old, p, hit);
+			writer.remove(other, p, vf.createLiteral("GRO0825-1"), g);
+			writer.add(other, p, hit, g);
+			writer.add(old, p, vf.createLiteral("GRO0824-new"));
+			writer.commit();
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			for (boolean folded : List.of(false, true)) {
+				if (folded) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				}
+				for (var reader : List.of(pinned, writer)) {
+					for (String query : List.of(all, named)) {
+						var expected = new ArrayList<String>();
+						if (query.equals(all)) {
+							expected.add(reader == pinned ? "urn:old GrO0824" : "urn:old GRO0824-new");
+						}
+						if (reader == writer) {
+							expected.add("urn:other GrO0824");
+						}
+						for (String strategy : query.equals(named) ? List.of("auto")
+								: List.of("auto", "irKernel", "irKernelInterpreted")) {
+							// A single overlaid scan may decline fusion. Both possible matching subjects have one tag.
+							String input = strategy.equals("auto") ? query
+									: query.replace(pattern, pattern + " ?s <urn:tag> ?tag .");
+							var select = (SailTupleQuery) reader.prepareTupleQuery(input);
+							select.setIncludeInferred(false);
+							select.setLmdbResultCacheRequested(false);
+							if (!strategy.equals("auto")) {
+								select.setForcedLmdbExecutionStrategy(strategy);
+							}
+							try (var rows = select.evaluate()) {
+								assertThat(rows.stream()
+										.map(row -> row.getValue("s").stringValue() + " "
+												+ row.getValue("id").stringValue())
+										.toList())
+												.as("%s %s pinned=%s folded=%s", query, strategy, reader == pinned,
+														folded)
+												.containsExactlyInAnyOrderElementsOf(expected);
+							}
+						}
+					}
+				}
+			}
+			pinned.commit();
+		} finally {
+			repo.shutDown();
+		}
+	}
+
 	private static void checkIdentifierCount(SailRepositoryConnection connection, String strategy, String query,
 			int expected) {
 		var select = (SailTupleQuery) connection.prepareTupleQuery(query);

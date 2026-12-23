@@ -87,8 +87,9 @@ final class LmdbLexicalMembership {
 		return oldest;
 	}
 
-	private static boolean accepted(long[] data, boolean packed, int row) {
-		return packed ? (data[row >>> 6] & (1L << row)) != 0 : data[row] > 0;
+	private static long clippedWord(long bits, int word, int rows) {
+		int remaining = rows - (word << 6);
+		return remaining >= 64 ? bits : bits & ((1L << remaining) - 1);
 	}
 
 	static LmdbLexicalMembership learn(LmdbAdjacencyMemoryAccount account, LmdbLexicalMembership head,
@@ -110,14 +111,20 @@ final class LmdbLexicalMembership {
 		if (features == MAX_FEATURES && victim == null) {
 			return head;
 		}
+		int words = (rows + 63) >>> 6;
 		int hits = 0;
-		for (int i = 0; i < rows; i++) {
-			if (accepted(data, packed, i)) {
-				hits++;
+		if (packed) {
+			for (int i = 0; i < words; i++) {
+				hits += Long.bitCount(clippedWord(data[i], i, rows));
+			}
+		} else {
+			for (int i = 0; i < rows; i++) {
+				if (data[i] > 0) {
+					hits++;
+				}
 			}
 		}
 		int exceptions = Math.min(hits, rows - hits);
-		int words = (rows + 63) >>> 6;
 		boolean sparse = exceptions * Short.BYTES < words * Long.BYTES;
 		long bytes = 96L + (sparse ? exceptions * Short.BYTES : words * Long.BYTES);
 		long previous = entry == null ? 0 : entry.charge.bytes();
@@ -185,18 +192,37 @@ final class LmdbLexicalMembership {
 			if (sparse >= 0) {
 				exceptions = new short[sparse];
 				rejected = null;
+				if (sparse == 0) {
+					return;
+				}
 				int at = 0;
-				for (int i = 0; i < rows; i++) {
-					if (accepted(data, packed, i) != majority) {
-						exceptions[at++] = (short) i;
+				if (packed) {
+					for (int word = 0; word < ((rows + 63) >>> 6); word++) {
+						long bits = clippedWord(majority ? ~data[word] : data[word], word, rows);
+						while (bits != 0) {
+							exceptions[at++] = (short) ((word << 6) + Long.numberOfTrailingZeros(bits));
+							bits &= bits - 1;
+						}
+					}
+				} else {
+					for (int i = 0; i < rows; i++) {
+						if ((data[i] > 0) != majority) {
+							exceptions[at++] = (short) i;
+						}
 					}
 				}
 			} else {
 				exceptions = null;
 				rejected = new long[(rows + 63) >>> 6];
-				for (int i = 0; i < rows; i++) {
-					if (!accepted(data, packed, i)) {
-						rejected[i >>> 6] |= 1L << i;
+				if (packed) {
+					for (int word = 0; word < rejected.length; word++) {
+						rejected[word] = clippedWord(~data[word], word, rows);
+					}
+				} else {
+					for (int i = 0; i < rows; i++) {
+						if (data[i] <= 0) {
+							rejected[i >>> 6] |= 1L << i;
+						}
 					}
 				}
 			}
