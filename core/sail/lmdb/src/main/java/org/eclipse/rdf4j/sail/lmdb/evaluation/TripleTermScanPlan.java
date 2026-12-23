@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import java.io.IOException;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
@@ -79,6 +80,16 @@ final class TripleTermScanPlan implements SlotPlan {
 		long subj = subjSlot >= 0 ? row.slots[subjSlot] : subjConst;
 		long pred = predSlot >= 0 ? row.slots[predSlot] : predConst;
 		long obj = objSlot >= 0 ? row.slots[objSlot] : objConst;
+		long term = exprSlot >= 0 ? row.slots[exprSlot] : exprConst;
+		if (term != UNKNOWN) {
+			// The known triple term names the one entry that can match, so the others need not be enumerated.
+			if (!(row.source.lazyValue(term) instanceof TripleTerm known)) {
+				return EmptyCursor.INSTANCE;
+			}
+			subj = subj == UNKNOWN ? row.source.idOf(known.getSubject()) : subj;
+			pred = pred == UNKNOWN ? row.source.idOf(known.getPredicate()) : pred;
+			obj = obj == UNKNOWN ? row.source.idOf(known.getObject()) : obj;
+		}
 		// an entry-bound expression slot restricts by the term id; synthetic/interned ids can never match a stored
 		// term, which the synthetic guard in the source's tripleTerms handles by returning the empty iterator
 		RecordIterator terms = row.source.tripleTerms(subj, pred, obj, row.cursorCancellation());
