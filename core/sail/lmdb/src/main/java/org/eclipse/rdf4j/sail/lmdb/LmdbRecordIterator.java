@@ -18,11 +18,8 @@ import static org.eclipse.rdf4j.sail.lmdb.RecordCursorCancellation.CANCELLED;
 import static org.eclipse.rdf4j.sail.lmdb.RecordCursorCancellation.STATE_MASK;
 import static org.lwjgl.util.lmdb.LMDB.MDB_CURRENT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
-import static org.lwjgl.util.lmdb.LMDB.MDB_LAST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTFOUND;
-import static org.lwjgl.util.lmdb.LMDB.MDB_PREV;
-import static org.lwjgl.util.lmdb.LMDB.MDB_SET_KEY;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SET_RANGE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_close;
@@ -85,7 +82,6 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		private ChunkOutput chunkOutputCached;
 		private ByteBuffer chunkKeyBuffer;
 		private ByteBuffer chunkValueBuffer;
-		private boolean removeAnchor;
 
 		void close() {
 			if (cursor != 0) {
@@ -439,7 +435,7 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 			long[] current = state.chunkInput.next();
 			if (current == null) {
 				// A seek may skip a whole chunk without emitting a candidate, so empty transitions
-				// also consume budget. position() itself makes at most four native cursor calls.
+				// also consume budget. position() itself makes one native cursor call.
 				pollCandidate();
 				flush();
 				result = cursorGet(MDB_NEXT);
@@ -596,19 +592,9 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				chunkTarget = decodeLowTuple(range.lowKey());
 			}
 			state.keyData.mv_data(state.minKeyBuf);
-			result = cursorGet(MDB_SET_KEY);
-			if (result != MDB_SUCCESS) {
-				result = cursorGet(MDB_SET_RANGE);
-				if (result == MDB_SUCCESS) {
-					// The predecessor's value chunk can contain the requested tuple. If no predecessor exists,
-					// SET_RANGE's first key is already the inclusive successor and must not be skipped.
-					if (cursorGet(MDB_PREV) != MDB_SUCCESS) {
-						result = cursorGet(MDB_FIRST);
-					}
-				} else {
-					result = cursorGet(MDB_LAST);
-				}
-			}
+			// A chunk's key is its last tuple, so the first chunk whose key is at or above the target holds the first
+			// tuple at or above it; if there is none, every stored tuple is smaller.
+			result = cursorGet(MDB_SET_RANGE);
 		} else {
 			// A pooled cursor may still point at an earlier iterator's last key.
 			result = cursorGet(MDB_FIRST);
@@ -873,7 +859,6 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				state.chunkValueBuffer = null;
 			}
 			state.chunkOutput = null;
-			state.removeAnchor = false;
 			state.txnRef = null;
 			txnRef.getValuePool().free(state);
 		}
@@ -920,19 +905,23 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				state.chunkValueBuffer.clear();
 			}
 			state.chunkOutput.write(state.chunkKeyBuffer, state.chunkValueBuffer);
-			state.keyData.mv_data(state.chunkKeyBuffer.flip());
+			state.chunkKeyBuffer.flip();
+			// The key is the chunk's last tuple: it changes exactly when that tuple was removed. The cursor is still on
+			// the old chunk, and nothing lies between the new key and the old one, so the scan continues correctly
+			// from either.
+			boolean sameKey = state.keyData.mv_data().equals(state.chunkKeyBuffer);
+			state.keyData.mv_data(state.chunkKeyBuffer);
 			state.valueData.mv_data(state.chunkValueBuffer.flip());
-			if (state.removeAnchor) {
+			if (sameKey) {
+				E(mdb_cursor_put(state.cursor, state.keyData, state.valueData, MDB_CURRENT));
+			} else {
 				E(mdb_cursor_del(state.cursor, 0));
 				E(mdb_cursor_put(state.cursor, state.keyData, state.valueData, 0));
-			} else {
-				E(mdb_cursor_put(state.cursor, state.keyData, state.valueData, MDB_CURRENT));
 			}
 		} else {
 			E(mdb_cursor_del(state.cursor, 0));
 		}
 		state.chunkOutput = null;
-		state.removeAnchor = false;
 		return true;
 	}
 
@@ -958,7 +947,6 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 					index.toEntry(entry, state.quad[0], state.quad[1], state.quad[2], state.quad[3]);
 					state.chunkInput.seek(entry, state.chunkOutput::addTuple);
 					state.chunkInput.next();
-					state.removeAnchor = state.chunkOutput.size() == 0;
 				}
 				remove = true;
 			}

@@ -53,7 +53,7 @@ public class Chunks {
 
 	static final MpmcRingBuffer<ChunkOutput> chunkPool = new MpmcRingBuffer<>(16);
 
-	/** Counts the anchor and footer-declared suffix tuples without decompressing the chunk. */
+	/** Counts the key tuple and the footer-declared value tuples without decompressing the chunk. */
 	static int tupleCount(ByteBuffer value, int elements, int splitPoint) throws IOException {
 		if (!value.hasRemaining()) {
 			return 1;
@@ -111,40 +111,60 @@ public class Chunks {
 
 		keyVal.mv_data(keyScratch);
 
-		// One range seek finds both an equal anchor key and, through its predecessor, the chunk to insert into.
-		boolean hasExistingChunk = false;
-		ByteBuffer existingKey = null;
+		// A chunk's key is its last tuple, so the first chunk whose key is at or above the tuple is the only one whose
+		// range of tuples can contain it.
 		int rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
 		if (rc == MDB_SUCCESS) {
-			if (keyVal.mv_data().equals(keyScratch)) {
+			ByteBuffer ceilingKey = keyVal.mv_data();
+			if (ceilingKey.equals(keyScratch)) {
 				return MDB_KEYEXIST;
 			}
+			if (compareRegion(keyScratch, 0, ceilingKey, 0, keyPrefixLength) == 0) {
+				return insertBelowKey(cursor, elements, splitPoint, keyVal, dataVal, ceilingKey, dataVal.mv_data(),
+						tuple, keyScratch, valueScratch);
+			}
+			// The ceiling chunk belongs to a later prefix: only a predecessor with this prefix can take the tuple.
 			rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV));
 		} else {
 			rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_LAST));
 		}
 		if (rc == MDB_SUCCESS) {
-			existingKey = keyVal.mv_data();
-			if (compareRegion(keyScratch, 0, existingKey, 0, keyPrefixLength) == 0) {
-				if (compareRegion(keyScratch, 0, existingKey, 0,
-						Math.min(keyScratch.remaining(), existingKey.remaining())) > 0) {
-					hasExistingChunk = true;
+			ByteBuffer previousKey = keyVal.mv_data();
+			ByteBuffer previousData = dataVal.mv_data();
+			if (compareRegion(keyScratch, 0, previousKey, 0, keyPrefixLength) == 0
+					&& tupleCount(previousData, elements, splitPoint) < MAX_CHUNK_SIZE) {
+				// The tuple follows every tuple of this chunk: append it, which makes it the chunk's new key.
+				var chunk = getChunk(elements, splitPoint);
+				var existing = new ChunkInput(previousKey.duplicate(), previousData.duplicate(), elements,
+						splitPoint);
+				long[] existingTuple;
+				while ((existingTuple = existing.next()) != null) {
+					chunk.addTuple(existingTuple);
 				}
+				chunk.addTuple(tuple);
+				E(mdb_cursor_del(cursor, 0));
+				putChunk(cursor, keyVal, dataVal, chunk, keyScratch, valueScratch, 0);
+				chunkPool.offer(chunk);
+				return MDB_SUCCESS;
 			}
 		}
+		// No chunk with this prefix can take the tuple, or the preceding one is full: so ascending insertions still
+		// produce full chunks, start a new chunk.
+		putSingle(cursor, keyVal, dataVal, tuple, elements, keyScratch, valueScratch);
+		return MDB_SUCCESS;
+	}
 
-		if (!hasExistingChunk) {
-			keyVal.mv_data(keyScratch);
-			valueScratch.clear().limit(0);
-			dataVal.mv_data(valueScratch);
-			E(mdb_cursor_put(cursor, keyVal, dataVal, 0));
-			return MDB_SUCCESS;
-		}
-
-		ByteBuffer existingData = dataVal.mv_data();
+	/**
+	 * Inserts {@code tuple} into the chunk under the cursor, whose key is greater than the tuple, so the key stays the
+	 * chunk's last tuple. A full chunk is split evenly: the upper half keeps the key and is overwritten in place, the
+	 * lower half is written under its own last tuple.
+	 */
+	private static int insertBelowKey(long cursor, int elements, int splitPoint, MDBVal keyVal, MDBVal dataVal,
+			ByteBuffer existingKey, ByteBuffer existingData, long[] tuple, ByteBuffer keyScratch,
+			ByteBuffer valueScratch) throws IOException {
 		var existing = new ChunkInput(existingKey.duplicate(), existingData.duplicate(), elements, splitPoint);
 		if (tupleCount(existingData, elements, splitPoint) < MAX_CHUNK_SIZE) {
-			// The tuple fits into the selected chunk: rewrite it with the tuple inserted in order.
+			// The tuple fits into the chunk: rewrite it with the tuple inserted in order.
 			var chunk = getChunk(elements, splitPoint);
 			if (existing.seek(tuple, chunk::addTuple) == 0) {
 				chunkPool.offer(chunk);
@@ -155,27 +175,15 @@ public class Chunks {
 			while ((existingTuple = existing.next()) != null) {
 				chunk.addTuple(existingTuple);
 			}
-			// The anchor stays the first tuple and the cursor is still on its chunk.
 			putChunk(cursor, keyVal, dataVal, chunk, keyScratch, valueScratch, MDB_CURRENT);
 			chunkPool.offer(chunk);
 			return MDB_SUCCESS;
 		}
 
-		// The selected chunk is full. Probe without materialising tuples first.
-		int diff = existing.seek(tuple);
-		if (diff == 0) {
+		// The chunk is full. Probe without materialising tuples first.
+		if (existing.seek(tuple) == 0) {
 			return MDB_KEYEXIST;
 		}
-		if (diff < 0) {
-			// The tuple follows every tuple of the full chunk: keep that chunk unchanged and start a new one, so
-			// ascending insertions still produce full chunks.
-			keyVal.mv_data(keyScratch);
-			valueScratch.clear().limit(0);
-			dataVal.mv_data(valueScratch);
-			E(mdb_cursor_put(cursor, keyVal, dataVal, 0));
-			return MDB_SUCCESS;
-		}
-
 		// Split the full chunk evenly, so random insertions leave both halves room to grow.
 		existing = new ChunkInput(existingKey.duplicate(), existingData.duplicate(), elements, splitPoint);
 		var split = new EvenSplit(getChunk(elements, splitPoint), getChunk(elements, splitPoint),
@@ -186,12 +194,25 @@ public class Chunks {
 		while ((existingTuple = existing.next()) != null) {
 			split.accept(existingTuple);
 		}
-		// The first half keeps the anchor of the chunk under the cursor; the second half gets a new key.
-		putChunk(cursor, keyVal, dataVal, split.first, keyScratch, valueScratch, MDB_CURRENT);
-		putChunk(cursor, keyVal, dataVal, split.second, keyScratch, valueScratch, 0);
+		// The upper half keeps the key of the chunk under the cursor; the lower half gets a new, smaller key.
+		putChunk(cursor, keyVal, dataVal, split.second, keyScratch, valueScratch, MDB_CURRENT);
+		putChunk(cursor, keyVal, dataVal, split.first, keyScratch, valueScratch, 0);
 		chunkPool.offer(split.first);
 		chunkPool.offer(split.second);
 		return MDB_SUCCESS;
+	}
+
+	/** Writes {@code tuple} as a chunk of its own: its key is the tuple and its value is empty. */
+	private static void putSingle(long cursor, MDBVal keyVal, MDBVal dataVal, long[] tuple, int elements,
+			ByteBuffer keyScratch, ByteBuffer valueScratch) throws IOException {
+		keyScratch.clear();
+		for (int i = 0; i < elements; i++) {
+			Varint.writeUnsigned(keyScratch, tuple[i]);
+		}
+		keyVal.mv_data(keyScratch.flip());
+		valueScratch.clear().limit(0);
+		dataVal.mv_data(valueScratch);
+		E(mdb_cursor_put(cursor, keyVal, dataVal, 0));
 	}
 
 	/** Routes ordered tuples to a first chunk until it holds {@code firstSize} tuples, then to a second chunk. */
@@ -213,7 +234,7 @@ public class Chunks {
 	}
 
 	/**
-	 * Writes {@code chunk} under its anchor tuple, replacing an existing chunk with the same anchor. With
+	 * Writes {@code chunk} under its last tuple, replacing an existing chunk with the same key. With
 	 * {@code MDB_CURRENT} the cursor must be on that chunk, which LMDB then overwrites without searching the tree
 	 * again; the statement databases hold no duplicates, so the new value may differ in size.
 	 */
@@ -290,48 +311,20 @@ public class Chunks {
 
 		keyVal.mv_data(keyScratch);
 
-		ByteBuffer existingKey = null;
-		ByteBuffer existingData = null;
-		boolean isAnchorKey = false;
-		// One range seek lands on the tuple's own anchor key if there is one, else past the chunk that may hold it.
-		int rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
-		if (rc == MDB_SUCCESS && keyVal.mv_data().equals(keyScratch)) {
-			existingKey = keyVal.mv_data();
-			existingData = dataVal.mv_data();
+		// The first chunk whose key, its last tuple, is at or above the tuple is the only one that can hold it.
+		if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE)) != MDB_SUCCESS) {
+			return false;
+		}
+		ByteBuffer existingKey = keyVal.mv_data();
+		ByteBuffer existingData = dataVal.mv_data();
+		if (existingKey.equals(keyScratch)) {
 			if (existingData.remaining() == 0) {
 				E(mdb_cursor_del(cursor, 0));
 				return true;
 			}
-			isAnchorKey = true;
-		}
-
-		if (!isAnchorKey) {
-			boolean hasExistingChunk = false;
-			if (rc == MDB_SUCCESS) {
-				rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV));
-			} else {
-				rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_LAST));
-			}
-			if (rc == MDB_SUCCESS) {
-				existingKey = keyVal.mv_data();
-				if (compareRegion(keyScratch, 0, existingKey, 0, keyPrefixLength) == 0
-						&& compareRegion(keyScratch, 0, existingKey, 0,
-								Math.min(keyScratch.remaining(), existingKey.remaining())) > 0) {
-					hasExistingChunk = true;
-				}
-			}
-
-			if (!hasExistingChunk) {
-				return false;
-			}
-		}
-
-		if (existingData == null) {
-			existingData = dataVal.mv_data();
-		}
-
-		if (!isAnchorKey && new ChunkInput(existingKey.duplicate(), existingData.duplicate(), elements, splitPoint)
-				.seek(tuple) != 0) {
+		} else if (compareRegion(keyScratch, 0, existingKey, 0, keyPrefixLength) != 0
+				|| new ChunkInput(existingKey.duplicate(), existingData.duplicate(), elements, splitPoint)
+						.seek(tuple) != 0) {
 			// The tuple to delete is not present in the chunk.
 			return false;
 		}
@@ -342,8 +335,8 @@ public class Chunks {
 
 	/**
 	 * Removes the first tuple matching {@code pattern}, whose {@code -1} fields are wildcards and whose bound fields
-	 * form a prefix. Matches are contiguous in index order, so the first one lies either in the chunk starting before
-	 * the encoded prefix or in the first chunk starting at or after it.
+	 * form a prefix. Matches are contiguous in index order, so the first one is the first tuple at or above the encoded
+	 * prefix, which lies in the first chunk whose key is at or above that prefix.
 	 */
 	private static boolean deleteFirstPrefixMatch(long cursor, int elements, int splitPoint, MDBVal keyVal,
 			MDBVal dataVal, long[] pattern, ByteBuffer keyScratch, ByteBuffer valueScratch) throws IOException {
@@ -352,19 +345,6 @@ public class Chunks {
 			Varint.writeUnsigned(keyScratch, pattern[i]);
 		}
 		keyScratch.flip();
-		keyVal.mv_data(keyScratch);
-		int rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
-		boolean hasCeiling = rc == MDB_SUCCESS;
-		int predecessor = hasCeiling ? E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV))
-				: E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_LAST));
-		if (predecessor == MDB_SUCCESS && removeFirstMatchInChunk(cursor, elements, splitPoint, keyVal, dataVal,
-				pattern, keyScratch, valueScratch)) {
-			return true;
-		}
-		if (!hasCeiling) {
-			return false;
-		}
-		// removeFirstMatchInChunk leaves keyScratch untouched when it finds nothing, so it still holds the prefix.
 		keyVal.mv_data(keyScratch);
 		if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE)) != MDB_SUCCESS) {
 			return false;
@@ -394,6 +374,11 @@ public class Chunks {
 	 * Rewrites the chunk under the cursor without {@code removed}, one of its tuples. A chunk left with fewer than
 	 * {@link #MIN_CHUNK_SIZE} tuples is merged with its successor or, failing that, its predecessor when that chunk
 	 * shares the prefix before {@code splitPoint} and all tuples fit into one chunk.
+	 * <p>
+	 * The key of a chunk is its last tuple. The rewritten chunk keeps an existing key when its last tuple is still the
+	 * last tuple of the old chunk or of the merged successor, and is overwritten in place under it; every other entry
+	 * that took part is deleted.
+	 * </p>
 	 *
 	 * @param oldKey  the key of the chunk under the cursor
 	 * @param oldData the value of the chunk under the cursor
@@ -407,27 +392,39 @@ public class Chunks {
 			E(mdb_cursor_del(cursor, 0));
 			return;
 		}
-		long[] oldAnchor = readAnchor(oldKey, elements);
-		// The chunk key is its first tuple: removing that tuple removes the key as well.
-		boolean removesAnchor = compareTuples(oldAnchor, removed, elements) == 0;
+		long[] oldLast = readKey(oldKey, elements);
+		boolean removesKey = compareTuples(oldLast, removed, elements) == 0;
+
+		if (remaining >= MIN_CHUNK_SIZE && !removesKey) {
+			// The common case: the chunk keeps its key and the cursor is still on it.
+			var chunk = getChunk(elements, splitPoint);
+			var old = new ChunkInput(oldKey.duplicate(), oldData.duplicate(), elements, splitPoint);
+			long[] tuple;
+			while ((tuple = old.next()) != null) {
+				if (compareTuples(tuple, removed, elements) != 0) {
+					chunk.addTuple(tuple);
+				}
+			}
+			putChunk(cursor, keyVal, dataVal, chunk, keyScratch, valueScratch, MDB_CURRENT);
+			chunkPool.offer(chunk);
+			return;
+		}
 
 		// Pick a neighbour to merge with. Moving the cursor keeps all fetched chunk buffers valid until the first
 		// write below.
-		boolean cursorOnOld = true;
 		ByteBuffer nextKey = null;
 		ByteBuffer nextData = null;
 		ByteBuffer previousKey = null;
 		ByteBuffer previousData = null;
 		if (remaining < MIN_CHUNK_SIZE) {
-			cursorOnOld = false;
 			if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_NEXT)) == MDB_SUCCESS
-					&& fitsWith(remaining, keyVal.mv_data(), dataVal.mv_data(), oldAnchor, elements, splitPoint)) {
+					&& fitsWith(remaining, keyVal.mv_data(), dataVal.mv_data(), oldLast, elements, splitPoint)) {
 				nextKey = keyVal.mv_data();
 				nextData = dataVal.mv_data();
 			} else {
-				positionAt(cursor, keyVal, dataVal, oldAnchor, elements, keyScratch);
+				positionAt(cursor, keyVal, dataVal, oldLast, elements, keyScratch);
 				if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV)) == MDB_SUCCESS
-						&& fitsWith(remaining, keyVal.mv_data(), dataVal.mv_data(), oldAnchor, elements,
+						&& fitsWith(remaining, keyVal.mv_data(), dataVal.mv_data(), oldLast, elements,
 								splitPoint)) {
 					previousKey = keyVal.mv_data();
 					previousData = dataVal.mv_data();
@@ -436,8 +433,11 @@ public class Chunks {
 		}
 
 		var chunk = getChunk(elements, splitPoint);
+		long[] last = null;
 		long[] tuple;
+		long[] previousLast = null;
 		if (previousKey != null) {
+			previousLast = readKey(previousKey, elements);
 			var previous = new ChunkInput(previousKey.duplicate(), previousData.duplicate(), elements, splitPoint);
 			while ((tuple = previous.next()) != null) {
 				chunk.addTuple(tuple);
@@ -447,38 +447,47 @@ public class Chunks {
 		while ((tuple = old.next()) != null) {
 			if (compareTuples(tuple, removed, elements) != 0) {
 				chunk.addTuple(tuple);
+				last = tuple.clone();
 			}
 		}
+		long[] nextLast = null;
 		if (nextKey != null) {
+			nextLast = readKey(nextKey, elements);
 			var next = new ChunkInput(nextKey.duplicate(), nextData.duplicate(), elements, splitPoint);
 			while ((tuple = next.next()) != null) {
 				chunk.addTuple(tuple);
 			}
-			// The cursor is still on the successor, whose tuples are now copied.
-			E(mdb_cursor_del(cursor, 0));
+			last = nextLast;
 		}
 
-		// All tuples are copied, so the LMDB buffers are no longer needed. The old key survives only when it still
-		// anchors the rewritten chunk.
-		if (removesAnchor || previousKey != null) {
-			if (!cursorOnOld) {
-				positionAt(cursor, keyVal, dataVal, oldAnchor, elements, keyScratch);
+		// All tuples are copied, so the LMDB buffers are no longer needed. Delete every entry whose key does not
+		// survive as the key of the rewritten chunk, then write the chunk in place under a surviving key, or anew.
+		long[] survivor = null;
+		for (long[] key : new long[][] { previousLast, oldLast, nextLast }) {
+			if (key == null) {
+				continue;
 			}
-			E(mdb_cursor_del(cursor, 0));
+			if (compareTuples(key, last, elements) == 0) {
+				survivor = key;
+			} else {
+				positionAt(cursor, keyVal, dataVal, key, elements, keyScratch);
+				E(mdb_cursor_del(cursor, 0));
+			}
 		}
-		// Only an unmoved cursor on a surviving anchor can be overwritten in place.
-		putChunk(cursor, keyVal, dataVal, chunk, keyScratch, valueScratch,
-				cursorOnOld && !removesAnchor ? MDB_CURRENT : 0);
+		if (survivor != null) {
+			positionAt(cursor, keyVal, dataVal, survivor, elements, keyScratch);
+		}
+		putChunk(cursor, keyVal, dataVal, chunk, keyScratch, valueScratch, survivor != null ? MDB_CURRENT : 0);
 		chunkPool.offer(chunk);
 	}
 
-	/** Whether the chunk {@code key}/{@code data} shares {@code anchor}'s prefix and fits with {@code size} tuples. */
-	static boolean fitsWith(int size, ByteBuffer key, ByteBuffer data, long[] anchor, int elements,
+	/** Whether the chunk {@code key}/{@code data} shares {@code tuple}'s prefix and fits with {@code size} tuples. */
+	static boolean fitsWith(int size, ByteBuffer key, ByteBuffer data, long[] tuple, int elements,
 			int splitPoint) throws IOException {
 		int position = key.position();
 		for (int i = 0; i < splitPoint; i++) {
 			long value = Varint.readUnsigned(key, position);
-			if (value != anchor[i]) {
+			if (value != tuple[i]) {
 				return false;
 			}
 			position += Varint.calcLengthUnsigned(value);
@@ -486,23 +495,23 @@ public class Chunks {
 		return size + tupleCount(data, elements, splitPoint) <= MAX_CHUNK_SIZE;
 	}
 
-	/** Decodes a chunk key, which holds the chunk's first tuple in full. */
-	private static long[] readAnchor(ByteBuffer key, int elements) {
-		long[] anchor = new long[elements];
+	/** Decodes a chunk key, which holds the chunk's last tuple in full. */
+	static long[] readKey(ByteBuffer key, int elements) {
+		long[] tuple = new long[elements];
 		int position = key.position();
 		for (int i = 0; i < elements; i++) {
-			anchor[i] = Varint.readUnsigned(key, position);
-			position += Varint.calcLengthUnsigned(anchor[i]);
+			tuple[i] = Varint.readUnsigned(key, position);
+			position += Varint.calcLengthUnsigned(tuple[i]);
 		}
-		return anchor;
+		return tuple;
 	}
 
-	/** Positions the cursor on the chunk anchored at {@code anchor}, which must exist. */
-	private static void positionAt(long cursor, MDBVal keyVal, MDBVal dataVal, long[] anchor, int elements,
+	/** Positions the cursor on the chunk whose key is {@code key}, which must exist. */
+	private static void positionAt(long cursor, MDBVal keyVal, MDBVal dataVal, long[] key, int elements,
 			ByteBuffer keyScratch) throws IOException {
 		keyScratch.clear();
 		for (int i = 0; i < elements; i++) {
-			Varint.writeUnsigned(keyScratch, anchor[i]);
+			Varint.writeUnsigned(keyScratch, key[i]);
 		}
 		keyVal.mv_data(keyScratch.flip());
 		if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET)) != MDB_SUCCESS) {

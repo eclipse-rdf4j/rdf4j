@@ -5814,23 +5814,19 @@ class TripleStore implements Closeable {
 
 		keyVal.mv_data(keyScratch);
 
-		int rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET));
-		if (rc == MDB_SUCCESS) {
+		// A chunk's key is its last tuple: only the first chunk whose key is at or above the tuple can hold it.
+		if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE)) != MDB_SUCCESS) {
+			return false;
+		}
+		ByteBuffer key = keyVal.mv_data();
+		if (key.equals(keyScratch)) {
 			return true;
 		}
-		rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
-		if (rc == MDB_SUCCESS) {
-			E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV));
-		} else {
-			rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_LAST));
+		if (compareRegion(keyScratch, 0, key, 0, keyPrefixLength) != 0) {
+			return false;
 		}
-		if (rc == MDB_SUCCESS) {
-			if (compareRegion(keyScratch, 0, keyVal.mv_data(), 0, keyPrefixLength) == 0) {
-				chunkInput.reset(keyVal.mv_data(), dataVal.mv_data(), 4, splitPoint);
-				return chunkInput.seek(tuple) == 0;
-			}
-		}
-		return false;
+		chunkInput.reset(key, dataVal.mv_data(), 4, splitPoint);
+		return chunkInput.seek(tuple) == 0;
 	}
 
 	private boolean tripleExistsInMainIndex(long[] quad, boolean explicit) throws IOException {

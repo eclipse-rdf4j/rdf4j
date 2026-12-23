@@ -17,15 +17,16 @@ import java.nio.ByteBuffer;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 
 /**
- * Frozen copy of {@link ChunkOutput} as of commit 529e039197, used by {@link ChunkOutputGoldenTest} to prove that
- * optimizations of the encoder keep its output byte-identical. Never change this class: its output is the on-disk chunk
- * format.
+ * Frozen copy of {@link ChunkOutput}, used by {@link ChunkOutputGoldenTest} to prove that optimizations of the encoder
+ * keep its output byte-identical. Its output is the on-disk chunk format: change this class only together with a
+ * deliberate format change. It was taken at commit 529e039197 and changed once, on purpose, when chunks became keyed by
+ * their last tuple instead of their first (see {@code core/sail/lmdb/execplan-last-tuple-chunk-keys.md}).
  * <p>
  * Encodes sorted tuples into the split key/value chunk representation used by the LMDB store.
  * <p>
- * The first tuple is written in full to the key buffer. Remaining tuples share the prefix before the split point and
- * are written to the value buffer as delta-encoded suffix elements plus a footer describing the encoding used for each
- * element.
+ * The last tuple is written in full to the key buffer. The other tuples share the prefix before the split point and are
+ * written, in ascending order, to the value buffer as delta-encoded suffix elements, whose chain starts at the key
+ * tuple, plus a footer describing the encoding used for each element.
  * </p>
  */
 final class ReferenceChunkOutput {
@@ -50,7 +51,6 @@ final class ReferenceChunkOutput {
 	int tupleLength;
 	int valueElements;
 	int splitPoint;
-	boolean writeKey = true;
 	final int capacity;
 	int size;
 
@@ -89,8 +89,8 @@ final class ReferenceChunkOutput {
 	/**
 	 * Adds a tuple to the chunk.
 	 * <p>
-	 * The first tuple becomes the anchor tuple written to the key buffer. Later tuples must be supplied in sorted order
-	 * and contribute only their suffix elements to the value section.
+	 * Tuples must be supplied in sorted order. The last tuple added becomes the key tuple; the others contribute only
+	 * their suffix elements to the value section.
 	 * </p>
 	 *
 	 * @param tuple tuple to append
@@ -101,35 +101,21 @@ final class ReferenceChunkOutput {
 			return false;
 		}
 
-		if (writeKey) {
-			System.arraycopy(tuple, 0, keyTuple, 0, tupleLength);
-			writeKey = false;
-		} else {
-			if (CHECK_SORTED) {
-				for (int element = 0; element < valueElements; element++) {
-					if (valueTuplesIndex == 0) {
-						int diff = Long.compare(tuple[splitPoint + element], keyTuple[splitPoint + element]);
-						if (diff < 0) {
-							throw new IllegalArgumentException("Tuples must be added in sorted order");
-						} else if (diff > 0) {
-							break;
-						}
-					} else {
-						long prevValue = valueTuples[element * capacity + valueTuplesIndex - 1];
-						int diff = Long.compare(tuple[splitPoint + element], prevValue);
-						if (diff < 0) {
-							throw new IllegalArgumentException("Tuples must be added in sorted order");
-						} else if (diff > 0) {
-							break;
-						}
-					}
+		if (CHECK_SORTED && size > 0) {
+			for (int element = 0; element < valueElements; element++) {
+				int diff = Long.compare(tuple[splitPoint + element], keyTuple[splitPoint + element]);
+				if (diff < 0) {
+					throw new IllegalArgumentException("Tuples must be added in sorted order");
+				} else if (diff > 0) {
+					break;
 				}
 			}
-			for (int element = 0; element < valueElements; element++) {
-				valueTuples[element * capacity + valueTuplesIndex] = tuple[splitPoint + element];
-			}
-			valueTuplesIndex++;
 		}
+		for (int element = 0; element < valueElements; element++) {
+			valueTuples[element * capacity + valueTuplesIndex] = tuple[splitPoint + element];
+		}
+		valueTuplesIndex++;
+		System.arraycopy(tuple, 0, keyTuple, 0, tupleLength);
 		size++;
 		return true;
 	}
@@ -150,7 +136,7 @@ final class ReferenceChunkOutput {
 	 * buffers' byte order is never touched and no per-byte bounds checks are done on them.
 	 * </p>
 	 *
-	 * @param keyBuffer   buffer that receives the anchor tuple
+	 * @param keyBuffer   buffer that receives the last tuple
 	 * @param valueBuffer buffer that receives the delta-encoded suffix tuples and footer
 	 */
 	public void write(ByteBuffer keyBuffer, ByteBuffer valueBuffer) {
@@ -165,7 +151,7 @@ final class ReferenceChunkOutput {
 			return;
 		}
 
-		final int valueCount = valueTuplesIndex;
+		final int valueCount = valueTuplesIndex - 1; // every tuple but the last, which is the key
 		final int signBytes = (valueCount + 7) >>> 3;
 		final int signWordCount = (valueCount + 63) >>> 6;
 
@@ -325,7 +311,7 @@ final class ReferenceChunkOutput {
 			}
 			buf[pos++] = (byte) flagByte;
 		}
-		pos = writeVarint(buf, pos, valueTuplesIndex);
+		pos = writeVarint(buf, pos, valueCount);
 		int footerLength = pos - footerStart;
 		buf[pos++] = (byte) footerLength;
 
@@ -382,7 +368,6 @@ final class ReferenceChunkOutput {
 		this.tupleLength = tupleLength;
 		this.splitPoint = splitPoint;
 		this.valueElements = tupleLength - splitPoint;
-		this.writeKey = true;
 		this.size = 0;
 		this.valueTuplesIndex = 0;
 	}

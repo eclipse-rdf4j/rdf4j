@@ -3534,15 +3534,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				Varint.writeUnsigned(keyBytes, minimum[i]);
 			}
 			key.mv_data(keyBytes.flip());
+			// A chunk's key is its last tuple: the first chunk whose key is at or above the minimum holds the first
+			// candidate.
 			int rc = E(mdb_cursor_get(cursor, key, data, MDB_SET_RANGE));
-			if (rc == MDB_SUCCESS) {
-				rc = E(mdb_cursor_get(cursor, key, data, MDB_PREV));
-				if (rc == MDB_NOTFOUND) {
-					rc = E(mdb_cursor_get(cursor, key, data, MDB_FIRST));
-				}
-			} else {
-				rc = E(mdb_cursor_get(cursor, key, data, MDB_LAST));
-			}
 			while (rc == MDB_SUCCESS) {
 				ChunkInput input = termChunk(index, key, data);
 				if (input.seek(minimum) >= 0) {
@@ -4829,15 +4823,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					ByteBuffer seekKey = stack.malloc(afterSourceKey.length);
 					seekKey.put(afterSourceKey).flip();
 					key.mv_data(seekKey);
+					// A chunk's key is its last tuple: the first chunk whose key is at or above the resume key holds
+					// the next tuples to copy.
 					rc = mdb_cursor_get(cursor, key, value, MDB_SET_RANGE);
-					if (rc == MDB_SUCCESS) {
-						rc = E(mdb_cursor_get(cursor, key, value, MDB_PREV));
-						if (rc == MDB_NOTFOUND) {
-							rc = E(mdb_cursor_get(cursor, key, value, MDB_FIRST));
-						}
-					} else if (rc == MDB_NOTFOUND) {
-						rc = E(mdb_cursor_get(cursor, key, value, MDB_LAST));
-					}
 				}
 				if (rc != MDB_SUCCESS && rc != MDB_NOTFOUND) {
 					E(rc);

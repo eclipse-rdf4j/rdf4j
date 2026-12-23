@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.SplittableRandom;
 
 import org.eclipse.rdf4j.sail.lmdb.Chunks;
+import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -59,6 +60,104 @@ class ChunkInputRoundTripTest {
 			}
 		}
 		assertTrue(checked > 0);
+	}
+
+	@Test
+	void keyIsTheLastTuple() {
+		SplittableRandom random = new SplittableRandom(2312);
+		for (int round = 0; round < 200; round++) {
+			for (int splitPoint = 0; splitPoint < ELEMENTS; splitPoint++) {
+				long[][] tuples = generate(random, 1 + random.nextInt(Chunks.MAX_CHUNK_SIZE), splitPoint);
+				ByteBuffer key = encode(tuples, splitPoint, ByteOrder.BIG_ENDIAN, false)[0];
+				long[] decoded = new long[ELEMENTS];
+				for (int i = 0; i < ELEMENTS; i++) {
+					decoded[i] = Varint.readUnsigned(key);
+				}
+				assertArrayEquals(tuples[tuples.length - 1], decoded, "the chunk key must be its greatest tuple");
+				assertEquals(0, key.remaining());
+			}
+		}
+	}
+
+	@Test
+	void seeksToCeilingOfAnyTarget() {
+		SplittableRandom random = new SplittableRandom(2313);
+		for (int round = 0; round < 400; round++) {
+			for (int splitPoint = 0; splitPoint < ELEMENTS; splitPoint++) {
+				long[][] tuples = generate(random, 1 + random.nextInt(MAX_UNCACHED_TUPLES), splitPoint);
+				ByteOrder order = ORDERS[random.nextInt(ORDERS.length)];
+				ByteBuffer[] encoded = encode(tuples, splitPoint, order, random.nextBoolean());
+				for (int probe = 0; probe < 8; probe++) {
+					long[] target = randomTarget(random, tuples);
+					int expected = 0;
+					while (expected < tuples.length && Chunks.compareTuples(tuples[expected], target, ELEMENTS) < 0) {
+						expected++;
+					}
+					boolean withConsumer = random.nextBoolean();
+					ChunkInput input = new ChunkInput(encoded[0].duplicate().order(order),
+							encoded[1].duplicate().order(order), ELEMENTS, splitPoint);
+					int skipStart = 0;
+					if (random.nextInt(4) == 0 && tuples.length > 1) {
+						// consume a prefix first, as a scan does before it seeks
+						skipStart = random.nextInt(Math.min(expected + 1, tuples.length));
+						for (int i = 0; i < skipStart; i++) {
+							assertArrayEquals(tuples[i], Arrays.copyOf(input.next(), ELEMENTS));
+						}
+					}
+					long[][] skipped = new long[tuples.length][];
+					int[] skippedCount = { 0 };
+					int cmp = withConsumer
+							? input.seek(target, t -> skipped[skippedCount[0]++] = Arrays.copyOf(t, ELEMENTS))
+							: input.seek(target);
+					if (expected == tuples.length) {
+						assertEquals(-1, cmp, "a target above the key tuple lies beyond the chunk");
+					} else {
+						assertEquals(Integer.signum(Chunks.compareTuples(tuples[expected], target, ELEMENTS)),
+								Integer.signum(cmp));
+						assertArrayEquals(tuples[expected], Arrays.copyOf(input.current(), ELEMENTS));
+					}
+					if (withConsumer) {
+						assertEquals(Math.max(0, expected - skipStart), skippedCount[0]);
+						for (int i = 0; i < skippedCount[0]; i++) {
+							assertArrayEquals(tuples[skipStart + i], skipped[i]);
+						}
+					}
+					for (int i = expected; i < tuples.length; i++) {
+						assertArrayEquals(tuples[i], Arrays.copyOf(input.next(), ELEMENTS));
+					}
+					assertNull(input.next());
+					input.rewind();
+					verifyIteration(input, tuples);
+				}
+			}
+		}
+	}
+
+	/** A stored tuple, a neighbour of one that differs in its last element, or a tuple below or above all of them. */
+	private static long[] randomTarget(SplittableRandom random, long[][] tuples) {
+		long[] base = tuples[random.nextInt(tuples.length)].clone();
+		switch (random.nextInt(5)) {
+		case 0:
+			return base;
+		case 1:
+			if (base[ELEMENTS - 1] < Long.MAX_VALUE) {
+				base[ELEMENTS - 1]++;
+			}
+			return base;
+		case 2:
+			if (base[ELEMENTS - 1] > 0) {
+				base[ELEMENTS - 1]--;
+			}
+			return base;
+		case 3:
+			return new long[ELEMENTS];
+		default:
+			long[] above = tuples[tuples.length - 1].clone();
+			if (above[ELEMENTS - 1] < Long.MAX_VALUE) {
+				above[ELEMENTS - 1]++;
+			}
+			return above;
+		}
 	}
 
 	@Test

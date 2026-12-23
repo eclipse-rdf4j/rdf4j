@@ -26,9 +26,11 @@ import org.eclipse.rdf4j.sail.lmdb.Varint;
 /**
  * Decodes tuples from the split key/value chunk representation written by {@link ChunkOutput}.
  * <p>
- * The first tuple is read from the key buffer and later tuples are reconstructed from delta-encoded suffix elements in
- * the value buffer. All tuples are handed out through one reusable array: the array returned by {@link #next()} or
- * {@link #current()} is overwritten by the next call, so callers that keep a tuple must copy it.
+ * The key buffer holds the chunk's last (greatest) tuple. The other tuples are reconstructed, in ascending order, from
+ * delta-encoded suffix elements in the value buffer, whose delta chain starts at the key tuple; they are handed out
+ * first and the key tuple last. Because the key is the chunk's maximum, a target above it is known to lie beyond the
+ * chunk without decoding the value section. All tuples are handed out through one reusable array: the array returned by
+ * {@link #next()} or {@link #current()} is overwritten by the next call, so callers that keep a tuple must copy it.
  * </p>
  * <p>
  * The value section is stored column by column, so it is decoded column-wise in blocks of {@link #BLOCK_SIZE} tuples
@@ -74,7 +76,7 @@ public final class ChunkInput {
 	private ByteBuffer valueBuffer;
 	private int splitPoint;
 	private int elements;
-	private boolean readKey = true; // the next tuple to hand out is the key tuple
+	private boolean keyPending = true; // the key tuple, handed out after all value tuples, is still to come
 	private boolean keyDecoded; // keyTuple holds the decoded key tuple of the current chunk
 	private final long[] keyTuple = new long[MAX_ELEMENTS];
 	private final long[] tuple = new long[MAX_ELEMENTS]; // the tuple handed out to callers
@@ -95,7 +97,7 @@ public final class ChunkInput {
 	/**
 	 * Creates a chunk decoder for the supplied buffers.
 	 *
-	 * @param keyBuffer   buffer containing the anchor tuple
+	 * @param keyBuffer   buffer containing the chunk's last tuple
 	 * @param valueBuffer buffer containing the encoded suffix tuples
 	 * @param elements    number of elements in each tuple
 	 * @param splitPoint  index at which the tuple is split between key and value storage
@@ -143,53 +145,76 @@ public final class ChunkInput {
 
 	// Keep buffer decoding separate so the hasNext path in next() can inline into callers.
 	private long[] decodeNext() {
-		if (readKey) {
-			return decodeKey();
+		if (!keyPending || !decodeKey()) {
+			return null;
 		}
-		if (blockPos >= blockCount) {
-			if (valueTuplesIndex == -1 && !initValues()) {
-				return null;
-			}
-			if (valueTuplesIndex >= valueTuplesCount) {
-				return null;
-			}
-			decodeBlock();
+		if (blockPos < blockCount || nextValueBlock()) {
+			return emitFromBlock();
 		}
-		return emitFromBlock();
+		return emitKey();
 	}
 
 	/**
-	 * Hands out the key tuple. It is decoded from the key buffer only once per chunk; after {@link #rewind()} it is
-	 * copied from {@link #keyTuple}.
+	 * Decodes the next block of value tuples if any remain.
+	 *
+	 * @return whether the block now holds value tuples that were not handed out yet
 	 */
-	private long[] decodeKey() {
+	private boolean nextValueBlock() {
+		if (valueTuplesIndex == -1 && !initValues()) {
+			exhaustValues();
+			return false;
+		}
+		if (valueTuplesIndex >= valueTuplesCount) {
+			return false;
+		}
+		decodeBlock();
+		return true;
+	}
+
+	/**
+	 * Decodes the key tuple from the key buffer, once per chunk, and copies the shared prefix into {@link #tuple}:
+	 * every tuple of the chunk has that prefix, and value tuples only fill in the suffix columns.
+	 *
+	 * @return {@code false} if the chunk is empty
+	 */
+	private boolean decodeKey() {
+		if (keyDecoded) {
+			return true;
+		}
+		final ByteBuffer buf = keyBuffer;
+		if (!buf.hasRemaining()) {
+			return false;
+		}
 		final long[] k = keyTuple;
-		final int n = elements;
-		if (!keyDecoded) {
-			final ByteBuffer buf = keyBuffer;
+		for (int i = 0, n = elements; i < n; i++) {
 			if (!buf.hasRemaining()) {
-				return null;
+				throw new NoSuchElementException("No more elements in key buffer");
 			}
-			for (int i = 0; i < n; i++) {
-				if (!buf.hasRemaining()) {
-					throw new NoSuchElementException("No more elements in key buffer");
-				}
-				k[i] = Varint.readUnsigned(buf);
-			}
-			keyDecoded = true;
+			k[i] = Varint.readUnsigned(buf);
 		}
 		final long[] result = tuple;
-		// at most MAX_ELEMENTS longs: a plain loop beats System.arraycopy call overhead
-		for (int i = 0; i < n; i++) {
+		for (int i = 0, sp = splitPoint; i < sp; i++) {
 			result[i] = k[i];
 		}
-		readKey = false;
+		keyDecoded = true;
+		return true;
+	}
+
+	/** Hands out the key tuple, the chunk's last tuple; the shared prefix is already in place. */
+	private long[] emitKey() {
+		final long[] k = keyTuple;
+		final long[] result = tuple;
+		// at most MAX_ELEMENTS longs: a plain loop beats System.arraycopy call overhead
+		for (int i = splitPoint, n = elements; i < n; i++) {
+			result[i] = k[i];
+		}
+		keyPending = false;
 		return result;
 	}
 
 	/**
 	 * Assembles the next tuple from the decoded block. Only the suffix columns are taken from the block; the prefix
-	 * columns never change after the key tuple, so they are already in place.
+	 * columns are shared with the key tuple and were put in place by {@link #decodeKey()}.
 	 */
 	private long[] emitFromBlock() {
 		final int i = blockPos++;
@@ -264,7 +289,8 @@ public final class ChunkInput {
 		valueLimit = buf.limit();
 		bigEndian = buf.order() == ByteOrder.BIG_ENDIAN;
 
-		// Deltas of the first value tuple are relative to the key tuple.
+		// Deltas of the first value tuple are relative to the key tuple (the chunk's last tuple), so they are usually
+		// negative; later deltas are relative to the preceding value tuple.
 		final long[] keyTuple = this.keyTuple;
 		for (int e = 0; e < valueElements; e++) {
 			running[e] = keyTuple[splitPoint + e];
@@ -441,10 +467,10 @@ public final class ChunkInput {
 	 * @throws IllegalStateException if tuples were already read since the last reset
 	 */
 	public long countMatchingRows(long[] pattern) {
-		if (!readKey || hasNext || valueTuplesIndex != -1) {
+		if (!keyPending || hasNext || valueTuplesIndex != -1) {
 			throw new IllegalStateException("countMatchingRows must directly follow reset");
 		}
-		if (decodeKey() == null) {
+		if (!decodeKey()) {
 			exhaust();
 			return 0L;
 		}
@@ -528,10 +554,12 @@ public final class ChunkInput {
 	/**
 	 * Advances until the current tuple is greater than or equal to the target tuple.
 	 * <p>
-	 * The search runs directly on the column-major block. All tuples of a chunk share the same prefix
-	 * ({@code 0 .. splitPoint - 1}), so the prefix is compared once and only the suffix is compared per tuple. Without
-	 * a consumer, skipped tuples are never materialised and a chunk whose prefix is smaller than the target's is
-	 * skipped without decoding its value section at all.
+	 * The key tuple is the chunk's last and greatest tuple, so the target is first compared with it: a chunk whose key
+	 * is smaller than the target holds no candidate and is skipped without decoding its value section, and a target
+	 * equal to the key is found without decoding it either when no consumer is given. Otherwise the search runs
+	 * directly on the column-major block. All tuples of a chunk share the same prefix ({@code 0 .. splitPoint - 1}), so
+	 * the prefix is compared once and only the suffix is compared per tuple. Without a consumer, skipped tuples are
+	 * never materialised.
 	 * </p>
 	 *
 	 * @param targetTuple tuple to search for
@@ -553,25 +581,24 @@ public final class ChunkInput {
 			if (output != null) {
 				output.accept(t);
 			}
-		} else if (readKey) {
-			if (decodeKey() == null) {
-				return -1;
-			}
-			final int cmp = compareTuples(t, target, n);
-			if (cmp >= 0) {
-				hasNext = true;
-				return cmp;
-			}
-			if (output != null) {
-				output.accept(t);
-			}
+		}
+		if (!keyPending || !decodeKey()) {
+			// the key tuple, the chunk's last, was already handed out, or the chunk is empty
+			return -1;
 		}
 
-		// t holds the chunk's prefix (key tuple or a later tuple, the prefix is the same)
+		final long[] k = keyTuple;
 		final int sp = splitPoint;
-		final int pc = comparePrefix(t, target, sp);
-		if (pc < 0) {
-			// every remaining tuple of the chunk is smaller than the target
+		final int pc = comparePrefix(k, target, sp);
+		if (pc > 0) {
+			// every remaining tuple is greater than the target: the next one is the answer
+			decodeNext();
+			hasNext = true;
+			return compareTuples(t, target, n);
+		}
+		final int kc = pc < 0 ? -1 : compareTuples(k, target, n);
+		if (kc < 0) {
+			// the chunk's greatest tuple is smaller than the target, so every remaining tuple is
 			if (output == null) {
 				exhaust();
 			} else {
@@ -582,28 +609,26 @@ public final class ChunkInput {
 			}
 			return -1;
 		}
-		if (pc > 0) {
-			// only reachable if the caller already moved past the target with next(): the next tuple is the answer
-			if (decodeNext() == null) {
-				return -1;
-			}
-			hasNext = true;
-			return compareTuples(t, target, n);
+		if (kc == 0 && output == null) {
+			// the target is the key tuple: skip the value tuples without decoding them
+			exhaustValues();
+			return positionOnKey(0);
 		}
 
 		final int ve = valueElements;
 		if (ve == 0) {
-			return -1; // the key tuple was the only tuple and it was smaller
+			return positionOnKey(kc);
 		}
 		final long t0 = target[sp];
 		while (true) {
 			if (blockPos >= blockCount) {
 				if (valueTuplesIndex == -1 && !initValues()) {
-					return -1;
+					exhaustValues();
+					return positionOnKey(kc);
 				}
 				final int start = valueTuplesIndex;
 				if (start >= valueTuplesCount) {
-					return -1;
+					return positionOnKey(kc);
 				}
 				final int cnt = Math.min(BLOCK_SIZE, valueTuplesCount - start);
 				// The first suffix column is non-decreasing within a chunk, so its last value decides whether the
@@ -611,8 +636,9 @@ public final class ChunkInput {
 				decodeColumn(0, start, cnt);
 				final boolean blockTooSmall = block[cnt - 1] < t0;
 				if (blockTooSmall && output == null && start + cnt >= valueTuplesCount) {
-					exhaust(); // last block: the other columns never need decoding
-					return -1;
+					// last block: the other columns never need decoding, and the key tuple is the answer
+					exhaustValues();
+					return positionOnKey(kc);
 				}
 				for (int e = 1; e < ve; e++) {
 					decodeColumn(e, start, cnt);
@@ -641,6 +667,16 @@ public final class ChunkInput {
 			}
 			skipInBlock(cnt, output);
 		}
+	}
+
+	/**
+	 * Hands out the key tuple as the seek result once every value tuple was skipped; the key compares as {@code kc}
+	 * with the target, which is never negative here.
+	 */
+	private int positionOnKey(int kc) {
+		emitKey();
+		hasNext = true;
+		return kc;
 	}
 
 	/**
@@ -682,7 +718,15 @@ public final class ChunkInput {
 	 * {@link #rewind()} re-initialises the value section.
 	 */
 	private void exhaust() {
-		readKey = false;
+		keyPending = false;
+		exhaustValues();
+	}
+
+	/**
+	 * Marks every value tuple as consumed without decoding the rest of them; the key tuple, handed out last, is still
+	 * to come. A later {@link #rewind()} re-initialises the value section.
+	 */
+	private void exhaustValues() {
 		valueTuplesIndex = 0;
 		valueTuplesCount = 0;
 		blockPos = 0;
@@ -692,7 +736,7 @@ public final class ChunkInput {
 	/**
 	 * Resets this decoder so it can read a new chunk.
 	 *
-	 * @param keyBuffer   buffer containing the anchor tuple
+	 * @param keyBuffer   buffer containing the chunk's last tuple
 	 * @param valueBuffer buffer containing the encoded suffix tuples
 	 * @param elements    number of elements in each tuple
 	 * @param splitPoint  index at which the tuple is split between key and value storage
@@ -703,7 +747,7 @@ public final class ChunkInput {
 		this.elements = elements;
 		this.splitPoint = splitPoint;
 		this.valueElements = elements - splitPoint;
-		readKey = true;
+		keyPending = true;
 		keyDecoded = false;
 		valueTuplesIndex = -1;
 		blockPos = 0;
@@ -714,14 +758,14 @@ public final class ChunkInput {
 	/**
 	 * Rewinds this decoder to the start of the current chunk.
 	 * <p>
-	 * The key tuple is replayed from its cached copy. If the decoded block holds the chunk's value tuples from the
-	 * first one on (always the case for chunks of at most {@link Chunks#MAX_CHUNK_SIZE} tuples), it is replayed as
-	 * well; otherwise the value section is decoded again on demand.
+	 * If the decoded block holds the chunk's value tuples from the first one on (always the case for chunks of at most
+	 * {@link Chunks#MAX_CHUNK_SIZE} tuples), it is replayed; otherwise the value section is decoded again on demand.
+	 * The key tuple is replayed last from its cached copy.
 	 * </p>
 	 */
 	public void rewind() {
 		hasNext = false;
-		readKey = true;
+		keyPending = true;
 		blockPos = 0;
 		if (valueTuplesIndex <= 0 || valueTuplesIndex != blockCount) {
 			// not initialised, exhausted without decoding, or the block does not start at value tuple 0
