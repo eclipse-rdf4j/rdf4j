@@ -503,11 +503,12 @@ final class LmdbNativeProducerSchedule {
 
 	/** Only the first reusable test on an incoming root can prune before the wildcard loop. */
 	int wildcardFilter() {
-		if (producer instanceof EnumerateWildcard wildcard && !wildcard.bySubject && wildcard.keyCol >= 0
-				&& instructionGrains.length > 0 && instructionGrains[0] == ROOT
+		boolean incoming = producer instanceof EnumerateWildcard wildcard && !wildcard.bySubject
+				|| producer instanceof EnumerateAdjKeys keys && keys.wildcard && !keys.bySubject;
+		if (incoming && layout.rootCol >= 0 && instructionGrains.length > 0 && instructionGrains[0] == ROOT
 				&& programs.get(ROOT).getFirst() instanceof FilterValue filter && filter.reusable
 				&& filter.args.length == 1 && filter.args[0].kind == Operand.COL
-				&& filter.args[0].index == wildcard.keyCol) {
+				&& filter.args[0].index == layout.rootCol) {
 			return filter.filterId;
 		}
 		return -1;

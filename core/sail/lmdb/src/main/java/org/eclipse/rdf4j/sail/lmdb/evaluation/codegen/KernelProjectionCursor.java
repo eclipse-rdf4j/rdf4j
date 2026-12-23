@@ -781,7 +781,19 @@ public final class KernelProjectionCursor implements AutoCloseable {
 	}
 
 	public static Source wildcardKeys(NativeLmdbQuerySource.WildcardAdjacency view, long predicate) {
-		return predicate == -1L ? emptySource() : new PlaneSource(null, null, view, null, -1L, predicate, false);
+		return wildcardKeys(view, predicate, null, -1);
+	}
+
+	/** Bind the requested plane before consulting its lexical coverage, just as for an all-plane scan. */
+	@InternalUseOnly
+	public static Source wildcardKeys(NativeLmdbQuerySource.WildcardAdjacency view, long predicate,
+			KernelHooks hooks, int filter) {
+		if (predicate == -1L) {
+			return emptySource();
+		}
+		var source = new PlaneSource(null, null, view, null, -1L, predicate, false);
+		source.pageProgram = hooks == null ? null : hooks.wildcardProgram(view, filter);
+		return source;
 	}
 
 	public static Source predicates(NativeLmdbQuerySource.WildcardAdjacency view, long root) {

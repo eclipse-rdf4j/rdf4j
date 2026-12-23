@@ -105,8 +105,8 @@ class LmdbNativeValueRunAggregateTest {
 				assertThat(only.getValue("o")).isEqualTo(match);
 				assertThat(result.hasNext()).isFalse();
 			}
-			var listed = connection.prepareTupleQuery(query.replace("WHERE {",
-					"WHERE { VALUES ?p { <urn:large> <urn:small> <urn:large> }"));
+			String listedQuery = query.replace("WHERE {", "WHERE { VALUES ?p { <urn:large> <urn:small> <urn:large> }");
+			var listed = connection.prepareTupleQuery(listedQuery);
 			try (var result = listed.evaluate()) {
 				assertThat(result.stream()
 						.map(r -> r.getValue("s").stringValue() + " "
@@ -118,6 +118,14 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(listed.explain(Explanation.Level.Telemetry).toString())
 					.containsPattern("lexicalCandidateIdsActual=1\\b")
 					.containsPattern("nativeRowTermDomainEvaluationsActual=[1-3]\\b");
+			for (var strategy : List.of("auto", "irAggregateWildcard", "irAggregateWildcardInterpreted")) {
+				for (boolean grouped : List.of(false, true)) {
+					assertThat(checkWildcardCount(connection, listedQuery, strategy, grouped, 4))
+							.as("%s grouped=%s", strategy, grouped)
+							.containsPattern("nativeIrRootsVisitedActual=[34]\\b")
+							.containsPattern("lexicalCandidateIdsActual=[12]\\b");
+				}
+			}
 			var unbound = connection.prepareTupleQuery(query.replace("WHERE {",
 					"WHERE { VALUES ?p { <urn:large> UNDEF }"));
 			try (var result = unbound.evaluate()) {
@@ -176,24 +184,7 @@ class LmdbNativeValueRunAggregateTest {
 			for (var strategy : List.of("irAggregateParallel", "irAggregateParallelInterpreted", "auto",
 					"irAggregate", "irAggregateInterpreted")) {
 				for (boolean grouped : List.of(false, true)) {
-					String count = query.replace("SELECT ?s ?p ?o", grouped ? "SELECT ?p (COUNT(*) AS ?n)"
-							: "SELECT (COUNT(*) AS ?n)") + (grouped ? " GROUP BY ?p" : "");
-					var aggregate = (SailTupleQuery) connection.prepareTupleQuery(count);
-					if (!strategy.equals("auto")) {
-						aggregate.setForcedLmdbExecutionStrategy(strategy);
-					}
-					try (var result = aggregate.evaluate()) {
-						var rows = result.stream()
-								.map(r -> (grouped ? r.getValue("p").stringValue() + " " : "")
-										+ r.getValue("n").stringValue())
-								.toList();
-						if (grouped) {
-							assertThat(rows).containsExactlyInAnyOrder("urn:large 2", "urn:small 1");
-						} else {
-							assertThat(rows).containsExactly("3");
-						}
-					}
-					assertThat(aggregate.explain(Explanation.Level.Telemetry).toString())
+					assertThat(checkWildcardCount(connection, query, strategy, grouped, 2))
 							.as("%s grouped=%s", strategy, grouped)
 							.containsPattern("nativeIr(?:Parallel)?RootsVisitedActual=3\\b")
 							.containsPattern("lexicalCandidateScansActual=1\\b")
@@ -308,6 +299,27 @@ class LmdbNativeValueRunAggregateTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	private static String checkWildcardCount(SailRepositoryConnection connection, String query, String strategy,
+			boolean grouped, int largeMatches) {
+		String count = query.replace("SELECT ?s ?p ?o", grouped ? "SELECT ?p (COUNT(*) AS ?n)"
+				: "SELECT (COUNT(*) AS ?n)") + (grouped ? " GROUP BY ?p" : "");
+		var aggregate = (SailTupleQuery) connection.prepareTupleQuery(count);
+		if (!strategy.equals("auto")) {
+			aggregate.setForcedLmdbExecutionStrategy(strategy);
+		}
+		try (var result = aggregate.evaluate()) {
+			var rows = result.stream()
+					.map(r -> (grouped ? r.getValue("p").stringValue() + " " : "") + r.getValue("n").stringValue())
+					.toList();
+			if (grouped) {
+				assertThat(rows).containsExactlyInAnyOrder("urn:large " + largeMatches, "urn:small 1");
+			} else {
+				assertThat(rows).containsExactly(Integer.toString(largeMatches + 1));
+			}
+		}
+		return aggregate.explain(Explanation.Level.Telemetry).toString();
 	}
 
 	@Test

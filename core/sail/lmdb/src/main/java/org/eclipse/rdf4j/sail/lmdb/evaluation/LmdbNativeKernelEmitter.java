@@ -4801,10 +4801,12 @@ final class LmdbNativeKernelEmitter {
 							+ pageSite.filter() + ", " + pageSite.bind() + ", " + pageSite.reduce()
 							+ maskReducer(site, pageSite.filter()) + ")";
 				}
-				return keys.wildcard
-						? "KernelProjectionCursor.wildcardKeys(wa" + keys.adjacency + ", "
-								+ keys.runtimePredicate.token() + ")"
-						: "KernelProjectionCursor.fixed(a" + keys.adjacency + ")";
+				if (keys.wildcard) {
+					int filter = schedule.wildcardFilter();
+					return "KernelProjectionCursor.wildcardKeys(wa" + keys.adjacency + ", "
+							+ keys.runtimePredicate.token() + (filter < 0 ? "" : ", hooks, " + filter) + ")";
+				}
+				return "KernelProjectionCursor.fixed(a" + keys.adjacency + ")";
 			}
 			if (producer instanceof EnumerateWildcard wildcard) {
 				int filter = schedule.wildcardFilter();
