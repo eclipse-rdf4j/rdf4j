@@ -25,6 +25,8 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_get;
 import static org.lwjgl.util.lmdb.LMDB.mdb_put;
 
 import java.io.IOException;
+import java.lang.classfile.Attributes;
+import java.lang.classfile.ClassFile;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -127,6 +129,46 @@ public final class TripleStoreInitializationTest {
 				Txn reader = reopened.getTxnManager().createReadTxn()) {
 			assertEquals(75L, reopened.countTriples(reader, -1, -1, -1, -1, true));
 			assertEquals(33L, reopened.countTriples(reader, -1, -1, -1, -1, false));
+		}
+	}
+
+	@Test
+	void tripleDbSizeRemainsACompileTimeConstant() throws IOException {
+		try (var bytes = LmdbStoreConfig.class.getResourceAsStream("LmdbStoreConfig.class")) {
+			var field = ClassFile.of()
+					.parse(bytes.readAllBytes())
+					.fields()
+					.stream()
+					.filter(candidate -> candidate.fieldName().equalsString("TRIPLE_DB_SIZE"))
+					.findFirst()
+					.orElseThrow();
+			// Annotation defaults in client code require a ConstantValue attribute.
+			var constant = field.findAttribute(Attributes.constantValue());
+			assertTrue(constant.isPresent(), "TRIPLE_DB_SIZE must be a compile-time constant");
+			assertEquals(10L << 20, constant.orElseThrow().constant().constantValue());
+		}
+	}
+
+	@Test
+	void newStoreUsesArchitectureSpecificTripleDefault(@TempDir Path directory) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig();
+		long expected = (Pointer.POINTER_SIZE == 8 ? 512L : 10L) << 20;
+		assertEquals(10L << 20, config.getValueDBSize());
+		try (TripleStore store = new TripleStore(directory.toFile(), config, null)) {
+			assertEquals(expected, environmentStats(store).mapSize());
+			assertEquals(expected, config.getTripleDBSize());
+		}
+	}
+
+	@Test
+	void fixedMapHonorsDefaultAndExplicitSize(@TempDir Path directory) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig().setAutoGrow(false);
+		try (TripleStore store = new TripleStore(directory.toFile(), config, null)) {
+			assertEquals((Pointer.POINTER_SIZE == 8 ? 512L : 10L) << 20, environmentStats(store).mapSize());
+		}
+		config.setTripleDBSize(INITIAL_MAP_SIZE);
+		try (TripleStore store = new TripleStore(directory.resolve("explicit").toFile(), config, null)) {
+			assertEquals(INITIAL_MAP_SIZE, environmentStats(store).mapSize());
 		}
 	}
 
