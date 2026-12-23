@@ -527,7 +527,7 @@ public class LmdbStore extends AbstractNotifyingSail
 					: PreparedBulkStore.read(dataDir.toPath(), properties, config);
 			properties.preparedBulkStore = preparedBulkSnapshot;
 			if (preparedBulkSnapshot == null) {
-				LegacyStoreDiscovery.discover(dataDir, properties);
+				LegacyStoreDiscovery.discover(dataDir, properties, config);
 			}
 			format = loadedFormat != null ? loadedFormat : LmdbStoreFormat.resolve(dataDir, properties, config);
 			if (!properties.isLoaded() && !properties.hasNativeGeneration()) {
@@ -948,7 +948,7 @@ public class LmdbStore extends AbstractNotifyingSail
 			if (properties.isLoaded()) {
 				LmdbStoreFormat.resolve(directory, properties, config);
 			}
-			LegacyStoreDiscovery.verify(directory, properties);
+			LegacyStoreDiscovery.verify(directory, properties, config);
 		} finally {
 			lock.release();
 		}
