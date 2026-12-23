@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.federated.evaluation;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -127,6 +128,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MalformedQueryException;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.DescribeOperator;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Graph;
@@ -611,11 +613,17 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 
 		Set<Endpoint> relevantMembers = new HashSet<>();
 		List<StatementPattern> remaining = new ArrayList<>();
+		Map<StatementPattern, QueryRoot> pathProbes = new IdentityHashMap<>();
 		for (StatementPattern statement : info.getStatements()) {
 			StatementPattern probe = info.sourceSelectionPattern(statement);
 			if (statement.getParentNode() instanceof FedXArbitraryLengthPath path) {
 				relevantMembers.addAll(performSourceSelection(path, probe, members, cache, queryInfo));
 			} else {
+				StatementPattern anyStep = withoutPathEnds(statement, probe);
+				if (anyStep != null) {
+					pathProbes.put(statement, new QueryRoot(anyStep));
+					probe = anyStep;
+				}
 				remaining.add(probe);
 			}
 		}
@@ -624,8 +632,9 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 		relevantMembers.addAll(sourceSelection.getRelevantSources());
 		// Probe context variables must never enter the actual solution domain, including MINUS analysis.
 		for (StatementPattern statement : info.getStatements()) {
-			if (info.hasGraphProbe(statement)) {
-				TupleExpr selected = info.selectedGraphProbe(statement);
+			QueryRoot pathProbe = pathProbes.get(statement);
+			if (pathProbe != null || info.hasGraphProbe(statement)) {
+				TupleExpr selected = pathProbe != null ? pathProbe.getArg() : info.selectedGraphProbe(statement);
 				if (selected instanceof FedXStatementPattern annotated) {
 					FedXStatementPattern replacement;
 					if (statement instanceof TripleRefStatementPattern triple) {
@@ -646,6 +655,36 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 		}
 
 		return relevantMembers;
+	}
+
+	/**
+	 * Only the first step of a path starts at the value of its subject and only the last one ends at the value of its
+	 * object, so these values must not select the members for the other steps.
+	 *
+	 * @return the pattern of any step, or null if the statement has no such value
+	 */
+	private static StatementPattern withoutPathEnds(StatementPattern statement, StatementPattern probe) {
+		boolean subject = false;
+		boolean object = false;
+		for (QueryModelNode node = statement.getParentNode(); node != null; node = node.getParentNode()) {
+			if (node instanceof ArbitraryLengthPath path) {
+				subject |= isPathEnd(path, statement.getSubjectVar());
+				object |= isPathEnd(path, statement.getObjectVar());
+			}
+		}
+		if (!subject && !object) {
+			return null;
+		}
+		return new StatementPattern(probe.getScope(),
+				subject ? Var.of("fedx_path_subject") : probe.getSubjectVar().clone(),
+				probe.getPredicateVar().clone(),
+				object ? Var.of("fedx_path_object") : probe.getObjectVar().clone(),
+				clone(probe.getContextVar()));
+	}
+
+	private static boolean isPathEnd(ArbitraryLengthPath path, Var variable) {
+		return variable.hasValue() && (variable.getName().equals(path.getSubjectVar().getName())
+				|| variable.getName().equals(path.getObjectVar().getName()));
 	}
 
 	/**
@@ -706,7 +745,7 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 		return identifiedMembers;
 	}
 
-	private Var clone(Var var) {
+	private static Var clone(Var var) {
 		if (var == null) {
 			return null;
 		}

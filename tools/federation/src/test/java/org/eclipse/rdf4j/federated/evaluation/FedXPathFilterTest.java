@@ -92,6 +92,21 @@ class FedXPathFilterTest {
 				"w=:w2 x=:n2 y=:n2 z=:z2", "w=:w2 x=:n3 y=:n2 z=:z2");
 	}
 
+	@ParameterizedTest(name = "SPARQL text: {0}")
+	@ValueSource(booleans = { false, true })
+	void pathOfSeveralPatternsContinuesInOtherMembers(boolean sparqlText) throws IOException {
+		Repository federation = federation(sparqlText, ":n1 :p :n2 . :n3 :q :n4 .", ":n2 :q :n3 . :n4 :p :n5 .");
+		assertRows(federation, "SELECT * { :n1 (:p|:q)+ ?y }", "y=:n2", "y=:n3", "y=:n4", "y=:n5");
+		assertRows(federation, "SELECT * { :n1 (!(:r))+ ?y }", "y=:n2", "y=:n3", "y=:n4", "y=:n5");
+		assertRows(federation, "SELECT * { :n1 (:p?/:q?)+ ?y }", "y=:n1", "y=:n2", "y=:n3", "y=:n4", "y=:n5");
+		assertRows(federation, "SELECT * { ?x (:p|:q)+ :n5 }", "x=:n1", "x=:n2", "x=:n3", "x=:n4");
+		assertRows(federation, "SELECT * { :n2 (:p|:q)+ :n5 }", "");
+		assertRows(federation, "SELECT * { :n2 (:p|:q)+ :n1 }");
+		assertRows(federation, "SELECT * { :n1 (:p?/:q?)+ :n5 }", "");
+		assertRows(federation, "SELECT * { :n1 (:p/:q)+ ?y }", "y=:n3");
+		assertRows(federation, "SELECT * { :n2 (:q/((:p|:q)+))+ ?y }", "y=:n4", "y=:n5");
+	}
+
 	private static void assertRows(Repository federation, String query, String... expected) {
 		List<String> rows = new ArrayList<>();
 		try (RepositoryConnection connection = federation.getConnection()) {

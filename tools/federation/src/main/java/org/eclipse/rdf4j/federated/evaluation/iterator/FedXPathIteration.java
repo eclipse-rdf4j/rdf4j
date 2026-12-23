@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.StatementPattern.Scope;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -664,6 +665,17 @@ public class FedXPathIteration extends LookAheadIteration<BindingSet> {
 				Var replacementVar = createAnonVar(varName, null, true);
 				QueryModelNode parent = var.getParentNode();
 				parent.replaceChildNode(var, replacementVar);
+			}
+		}
+
+		@Override
+		public void meet(ProjectionElem element) {
+			// an optional step projects its end points, which must keep the names of the replaced variables
+			if (element.getName().equals(toBeReplaced.getName())) {
+				element.setName(replacement.getName());
+			}
+			if (element.getProjectionAlias().filter(toBeReplaced.getName()::equals).isPresent()) {
+				element.setProjectionAlias(replacement.getName());
 			}
 		}
 
