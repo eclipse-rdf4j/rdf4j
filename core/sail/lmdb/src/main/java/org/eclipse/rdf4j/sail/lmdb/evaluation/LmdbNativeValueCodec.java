@@ -1018,6 +1018,7 @@ final class LmdbNativeValueCodec {
 		private static final int RECENT_MATCHES = 8;
 		private final LiteralHeader header = new LiteralHeader();
 		private LiteralMatchMemo[] recentMatches;
+		private long[] recentIds;
 		private int nextMatch;
 		private LmdbNativeStringMatcher matcher;
 		private NativeLexicalOps operation;
@@ -1028,13 +1029,16 @@ final class LmdbNativeValueCodec {
 		private boolean strAccess;
 
 		private Decision rememberedDecision(Object matcherKey, Object generation, boolean strAccess, long id) {
-			if (recentMatches != null) {
-				for (LiteralMatchMemo entry : recentMatches) {
-					if (entry == null) {
-						break;
+			// A scan of distinct roots normally misses. Check contiguous IDs before chasing memo entries.
+			long[] ids = recentIds;
+			if (ids != null) {
+				for (int i = 0; i < ids.length; i++) {
+					if (ids[i] != id) {
+						continue;
 					}
-					if (entry.matcherKey == matcherKey && entry.generation == generation
-							&& entry.strAccess == strAccess && entry.id == id) {
+					LiteralMatchMemo entry = recentMatches[i];
+					if (entry != null && entry.matcherKey == matcherKey && entry.generation == generation
+							&& entry.strAccess == strAccess) {
 						return entry.decision;
 					}
 				}
@@ -1044,8 +1048,9 @@ final class LmdbNativeValueCodec {
 
 		private void rememberDecision(Object matcherKey, Object generation, boolean strAccess, long id,
 				Decision decision) {
-			if (recentMatches == null) {
+			if (recentIds == null) {
 				recentMatches = new LiteralMatchMemo[RECENT_MATCHES];
+				recentIds = new long[RECENT_MATCHES];
 			}
 			LiteralMatchMemo entry = recentMatches[nextMatch];
 			if (entry == null) {
@@ -1053,11 +1058,11 @@ final class LmdbNativeValueCodec {
 				recentMatches[nextMatch] = entry;
 			}
 			// Reuse a fixed number of entries on this thread, including for streams of unique values.
+			recentIds[nextMatch] = id;
 			nextMatch = (nextMatch + 1) % RECENT_MATCHES;
 			entry.matcherKey = matcherKey;
 			entry.generation = generation;
 			entry.strAccess = strAccess;
-			entry.id = id;
 			entry.decision = decision;
 		}
 
@@ -1123,7 +1128,6 @@ final class LmdbNativeValueCodec {
 	private static final class LiteralMatchMemo {
 		private Object matcherKey;
 		private Object generation;
-		private long id;
 		private boolean strAccess;
 		private Decision decision;
 	}
