@@ -43,6 +43,48 @@ public class SyntaxTreeBuilder {
     private int[] rawLineStarts;
     private final List<String> turtleDirectives = new ArrayList<String>();
 
+    /**
+     * Returns the bodies of the {@code #pragma} comments directly before the supplied token, in source order: the
+     * text after {@code #pragma}, trimmed. Other comments are skipped. Returns {@code null} without such comments.
+     */
+    private static List<String> pragmasBefore(Token token) {
+        List<String> pragmas = null;
+        for (Token special = token.specialToken; special != null; special = special.specialToken) {
+            String image = special.image;
+            if (image.startsWith("#pragma")
+                    && (image.length() == 7 || Character.isWhitespace(image.charAt(7)))) {
+                if (pragmas == null) {
+                    pragmas = new ArrayList<String>();
+                }
+                pragmas.add(0, image.substring(7).trim());
+            }
+        }
+        return pragmas;
+    }
+
+    /**
+     * Returns the bodies of the {@code #pragma} comments before the tokens from {@code first} up to and including
+     * {@code last}, in source order, or {@code null} without such comments.
+     */
+    private static List<String> pragmasUpTo(Token first, Token last) {
+        List<String> pragmas = null;
+        Token token = first;
+        while (token != null) {
+            List<String> before = pragmasBefore(token);
+            if (before != null) {
+                if (pragmas == null) {
+                    pragmas = new ArrayList<String>();
+                }
+                pragmas.addAll(before);
+            }
+            if (token == last) {
+                break;
+            }
+            token = token.next;
+        }
+        return pragmas;
+    }
+
     private boolean isTurtleDirective(String name) {
         Token next = getToken(1);
         return next.kind == LANGTAG && next.image.equalsIgnoreCase(name);
@@ -486,9 +528,12 @@ ASTUpdateContainer UpdateContainer():
 }
 
 ASTQueryContainer QueryContainer():
-{}
+{ Token first; }
 {
-	Prolog() Query() <EOF>
+	{ first = getToken(1); }
+	Prolog()
+	{ jjtThis.setPragmas(pragmasUpTo(first, getToken(1))); }
+	Query() <EOF>
 	{ return jjtThis; }
 }
 
@@ -776,6 +821,7 @@ Token GroupGraphPattern() #GraphPatternGroup :
 {Token endOfPatternToken; }
 {
 	<LBRACE>
+	{ jjtThis.setPragmas(pragmasBefore(getToken(1))); }
 	(
 	    SubSelect()
 	    |
@@ -866,7 +912,8 @@ void OptionalGraphPattern() :
 {
 	// Note: does not refer GroupGraphPattern() because constraints are not limited
 	// to the optional graph pattern, but can also reference the operator's LHS
-	<OPTIONAL> <LBRACE> (SubSelect() | GraphPattern()) <RBRACE>
+	<OPTIONAL> <LBRACE> { jjtThis.setPragmas(pragmasBefore(getToken(1))); }
+	(SubSelect() | GraphPattern()) <RBRACE>
 }
 
 void LateralGraphPattern() :
@@ -874,7 +921,8 @@ void LateralGraphPattern() :
 {
 	// Note: does not refer GroupGraphPattern() because constraints are not limited
 	// to the lateral graph pattern, but can also reference the operator's LHS
-	<LATERAL> <LBRACE> (SubSelect() | GraphPattern()) <RBRACE>
+	<LATERAL> <LBRACE> { jjtThis.setPragmas(pragmasBefore(getToken(1))); }
+	(SubSelect() | GraphPattern()) <RBRACE>
 }
 
 void GraphGraphPattern() :
