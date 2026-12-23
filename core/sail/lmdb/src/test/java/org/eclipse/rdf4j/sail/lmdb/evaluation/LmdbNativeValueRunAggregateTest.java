@@ -2032,6 +2032,13 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(NativeLexicalOps.before("x").membershipKey(str)).isZero();
 			assertThat(NativeLexicalOps.contains("").membershipKey(str)).isZero();
 			assertThat(NativeLexicalOps.contains("abcd").membershipKey(str)).isZero();
+			for (String needle : List.of(" / / / ", " – – ", " – –", " – – \0", "\0 – – ", "\u207f".repeat(7))) {
+				long key = NativeLexicalOps.contains(needle).membershipKey(str);
+				assertThat(key).as(needle).isNotZero();
+				assertThat(keys.add(key)).isTrue();
+			}
+			assertThat(NativeLexicalOps.contains(" / / / / ").membershipKey(str)).isZero();
+			assertThat(NativeLexicalOps.contains(" / 🐾 ").membershipKey(str)).isZero();
 		}
 	}
 
@@ -2055,6 +2062,11 @@ class LmdbNativeValueRunAggregateTest {
 				String text = (i % 2 == 0 ? "x" : "") + i + (i % 5 == 0 ? "🐾x!" : "") + (i % 3 == 0 ? "x" : "");
 				var label = vf.createLiteral(text, "en");
 				connection.add(subject, p, label);
+				var identifier = vf.createLiteral("inventory number " + i + (i % 5 == 0 ? " / / / " : " – "));
+				connection.add(subject, vf.createIRI("urn:delimiters"), identifier);
+				if (i % 4 == 0) {
+					connection.add(vf.createIRI("urn:other" + i), vf.createIRI("urn:delimiters"), identifier);
+				}
 				if (i % 4 == 0) {
 					connection.add(subject, p, label, p);
 				}
@@ -2097,6 +2109,30 @@ class LmdbNativeValueRunAggregateTest {
 					assertThat(count.explain(Explanation.Level.Telemetry).toString())
 							.contains("predicateCharacterCountsActual=1");
 				}
+				count.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+				assertPositionCount(count, expected);
+				assertThat(count.explain(Explanation.Level.Telemetry).toString())
+						.contains("lexicalMembershipPagesActual=")
+						.doesNotContain("dictionaryBatchRootsActual=");
+			}
+			for (String needle : List.of(" / / / ", " – – ")) {
+				String body = " WHERE { ?s <urn:delimiters> ?o FILTER(CONTAINS(STR(?o),'" + needle + "')) }";
+				var select = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?o" + body);
+				select.setIncludeInferred(false);
+				select.setForcedLmdbExecutionStrategy(strategy);
+				int expected = needle.contains("/") ? 820 + 205 : 0;
+				try (var rows = select.evaluate()) {
+					int seen = 0;
+					while (rows.hasNext()) {
+						assertThat(rows.next().getValue("o").stringValue()).contains(needle);
+						seen++;
+					}
+					assertThat(seen).isEqualTo(expected);
+				}
+				assertThat(select.explain(Explanation.Level.Telemetry).toString()).as(needle)
+						.contains("lexicalMembershipPagesActual=")
+						.doesNotContain("nativeIrValueFilterEvaluationsActual=");
+				var count = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + body);
 				count.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
 				assertPositionCount(count, expected);
 				assertThat(count.explain(Explanation.Level.Telemetry).toString())

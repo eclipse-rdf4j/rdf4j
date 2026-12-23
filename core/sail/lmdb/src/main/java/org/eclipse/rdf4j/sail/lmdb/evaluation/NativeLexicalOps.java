@@ -138,8 +138,25 @@ final class NativeLexicalOps {
 	// Nonzero digits distinguish lengths and leading NULs. Four tags times (0x110001)^3 fits
 	// below the sign bit, which distinguishes STR coercion from literal-only evaluation.
 	long membershipKey(boolean str) {
-		if (pipeline != null || needle.length == 0 || needle.length > 3) {
+		if (pipeline != null || needle.length == 0 || needle.length > 7) {
 			return 0;
+		}
+		if (needle.length > 3) {
+			// Keep longer alphanumeric needles on their existing weighted-count path.
+			if (kind != Kind.CONTAINS || countKey() != 0) {
+				return 0;
+			}
+			// Short keys below use less than 0x5000_0000_0000_0000 before STR. In a separate
+			// range, pack up to seven ASCII or General Punctuation characters losslessly.
+			// The leading one preserves length even for leading NULs. Never hash exact masks.
+			long bytes = 1;
+			for (int point : needle) {
+				if (point >= 128 && (point < 0x2000 || point > 0x207f)) {
+					return 0;
+				}
+				bytes = (bytes << 8) | (point < 128 ? point : point - 0x2000 + 128);
+			}
+			return 0x6000_0000_0000_0000L | bytes | (str ? Long.MIN_VALUE : 0L);
 		}
 		int tag = switch (kind) {
 		case CONTAINS -> 0;
